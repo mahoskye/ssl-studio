@@ -537,6 +537,7 @@ describe("View State: Folder Settings Activation, Local Layout Fallback, Dirty L
 		const fileA = `${rootA}/a.ssl`;
 		const fileB = `${rootB}/b.ssl`;
 		const savedCalls: string[] = [];
+		let diskFull = false;
 		const lockCalls: { path: string; readOnly?: boolean }[] = [];
 		const removedFolders: string[] = [];
 		let currentWs: Workspace = {
@@ -556,6 +557,7 @@ describe("View State: Folder Settings Activation, Local Layout Fallback, Dirty L
 					return { text: `// disk ${p}\n`, mtime: 100 };
 				}
 				if (method === "write") {
+					if (diskFull) throw new Error("ENOSPC: no space left on device");
 					savedCalls.push(String(args[0]));
 					return { mtime: 200 };
 				}
@@ -622,6 +624,19 @@ describe("View State: Folder Settings Activation, Local Layout Fallback, Dirty L
 					expect(await st.setFolderReadOnly(rootB, true)).toBe(false);
 					expect(seenButtons).toEqual(["Save & Lock", "Discard & Lock"]);
 					expect(lockCalls).toHaveLength(0);
+
+					// A save that fails MUST stop what was to follow it: the folder stays writable and open, the text unsaved.
+					diskFull = true;
+					chooseHandler = () => "Save & Lock";
+					expect(await st.setFolderReadOnly(rootB, true)).toBe(false);
+					expect(lockCalls).toHaveLength(0);
+					chooseHandler = () => "Save & Remove";
+					expect(await st.removeWorkspaceFolder(rootB)).toBe(false);
+					expect(removedFolders).toEqual([]);
+					flush();
+					expect(snapshot(st.state).dirty[st.canonical(fileB)]).toBe(true);
+					expect(st.documents.get(st.canonical(fileB))!.model.getValue()).toBe("// unsaved edit in B\n");
+					diskFull = false;
 
 					// STATE-04 (b): "Discard & Lock" reverts fileB and marks rootB read-only.
 					chooseHandler = () => "Discard & Lock";

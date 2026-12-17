@@ -1130,6 +1130,16 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 						expect(primaryModel.getValue()).toBe(":RETURN 'v2';\n");
 						expect(keptCalls.some((k) => k.path === primaryFile && k.source === "restore" && k.text === ":RETURN 'edited-now';\n")).toBe(true);
 
+						// Typed in while the comparison is open: restoring would write over that, so it is refused and the text stays
+						await ctrl.showSnapshot(ctrl.snapshots()[1]!);
+						flush();
+						const late = currentReviewSync();
+						expect(late).not.toBe(openRev);
+						primaryModel.setValue(":RETURN 'typed since';\n");
+						await expect(Promise.resolve(late!.onAccept(":RETURN 'v2';\n"))).rejects.toThrow("changed while the review was open");
+						expect(primaryModel.getValue()).toBe(":RETURN 'typed since';\n");
+						chooseHandler = () => KEEP;
+
 						// B2: live workspace-wide historyChanged("") resets baseRev & scrubKey cleanly
 						ctrl.setBaseRev(ctrl.snapToRev(ctrl.snapshots()[0]!));
 						flush();

@@ -2381,6 +2381,77 @@ describe("Cycle 3 Adversarial QA View Ratchets [REQ-03][REQ-06][REQ-15][REQ-16][
 		);
 	});
 
+	test("[REQ-16] a replace in an open file keeps the file in History first, and leaves it alone when that cannot be done", async () => {
+		const path = "/ws/app/Open.ssl";
+		const text = "needle := 1;\n";
+		let keepFails = true;
+		const calls: string[] = [];
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "searchScan") return { hits: [{ path, line: 1, column: 1, length: 6, text: "needle := 1;" }], timedOut: false, marks: { [path]: textMark(text) } };
+				if (method === "files") return [path];
+				if (method === "read") return { path, text, mtime: 1 };
+				if (method === "historyKeep") {
+					calls.push("keep");
+					if (keepFails) throw new Error("history is full");
+				}
+				if (method === "write") {
+					calls.push(`write ${args[1]}`);
+					return { mtime: 2 };
+				}
+				return null;
+			},
+			async () => {
+				resetSearchState();
+				const model = createFakeModel(text, "ssl", makeUri("file", path));
+				documents.set(path, { path, model: model as any, savedVersion: model.getAlternativeVersionId(), savedText: text, mtime: 1 });
+				setState((s) => {
+					s.messages = [];
+					s.workspace = { id: "/ws/app", root: "/ws/app", name: "app", folders: [{ path: "/ws/app", name: "app", primary: true, readOnly: false }] };
+					s.groups = [{ tabs: [path], active: path }];
+					s.dirty = {};
+				});
+				flush();
+				let hooks: any = null;
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					(Search as any)({ initialInputEl: makeFakeInput(), onTestHooks: (h: any) => (hooks = h) });
+				});
+				flush();
+				const replace = async () => {
+					showReplace("needle");
+					flush();
+					await Bun.sleep(25);
+					flush();
+					hooks.setReplacement("thread");
+					const run = hooks.replaceAll();
+					flush();
+					finishDialogOverlay(currentDialogOverlay()!, { button: "Replace", value: "" });
+					await run;
+					await Bun.sleep(20);
+					flush();
+				};
+				try {
+					await replace();
+					expect(model.getValue()).toBe(text);
+					expect(calls).toEqual(["keep"]);
+					expect(snapshot(state).messages.some((m) => m.text.includes("its copy for local history was not made"))).toBe(true);
+
+					keepFails = false;
+					await replace();
+					expect(model.getValue()).toBe("thread := 1;\n");
+					expect(calls).toEqual(["keep", "keep", "write thread := 1;\n"]);
+				} finally {
+					documents.delete(path);
+					model.dispose();
+					dispose();
+					resetSearchState();
+				}
+			},
+		);
+	});
+
 	test("C3-D3 [REQ-16][CTR-04] peer historyChanged WebSocket event triggers local historyChanged listeners", async () => {
 		const seen: string[] = [];
 		const off = historyChanged.listen((p) => seen.push(p));

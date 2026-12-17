@@ -961,6 +961,13 @@ The pin moved from 0.33.1, past 0.34.0
   many files changed and offers **Save all**. Before, the closed files were
   changed with nothing on screen, and saving the file at hand left the
   others on disk calling a name that was gone.
+- **A rename says which calls it did not reach.** The language server leaves
+  calls that come in with `:INCLUDE`, and methods called through `Me`, on
+  the old name. A notice that stays says how many there are, and **Show
+  them** finds them.
+- **Undoing a rename covers every file it changed.** Undo in one of them
+  asks about the others, as VS Code does. Before, it took back one file, and
+  **Save all** was still offered for the rest.
 
 ## Planned
 

@@ -91,6 +91,11 @@ jobs:
         if: ${{ !cancelled() && steps.check.conclusion != 'skipped' }}
         run: bun test
 
+      # That the tests notice a broken feature (ADR 0061). On one system: what is asked is about the tests.
+      - name: Breaks
+        if: ${{ !cancelled() && steps.check.conclusion == 'success' && runner.os == 'Linux' }}
+        run: bun scripts/breaks.ts
+
       - name: Release build
         run: hutch run build
 

@@ -38,7 +38,8 @@ import { DEFAULT_SQL_DIALECT, fixedSqlDialectFor, isSqlLanguage, sqlDialectInfo,
 import { isDataSourceName } from "../shared/lexicalTokens";
 import { sqlBodyStart } from "../shared/sqlDataSource";
 import { getPath, SERVER_DEFAULTS } from "../shared/styleProfile";
-import { clearUriDiagnostics, diagnostics, session } from "./lsp/session";
+import { clearUriDiagnostics, diagnostics, session, type Renamed } from "./lsp/session";
+import { followRename, showUses } from "./renames";
 import { changedRanges, FORMAT_WHOLE_UP_TO, minimalReplace } from "./lsp/edits";
 import { ask, choose } from "./dialogs";
 import { closeComparison, closeReplaceableReview, closeReview, closeReviewOutsideWorkspace, currentReviewSync, openReview, resolveReviewTargetPath } from "./editor/Review";
@@ -180,6 +181,9 @@ export function notify(text: string, kind: Message["kind"] = "info", action?: Me
 	// A note that offers something to do stays long enough to do it.
 	if (kind !== "error") setTimeout(() => dismiss(id), action ? 20000 : 4000);
 }
+
+/** The number of the notice just given, for whoever may have to take it back. */
+export const saidNow = () => nextMessage - 1;
 
 export const dismiss = (id: number) =>
 	setState((s) => {
@@ -2687,23 +2691,43 @@ session.ensureModel = async (uri) => {
  * as VS Code does it: without one, saving the file at hand left the others on disk calling a name that was gone,
  * with nothing on screen to say so. And it is said how many files changed, when any but the one at hand did.
  */
-session.onRenamed = (models, from, to) => {
-	const changed = [...docs.values()].filter((doc) => models.includes(doc.model)).map((doc) => doc.path);
+session.onRenamed = (rename) => followRename(rename, () => sayRenamed(rename));
+
+/** Whether an open document's text is not the one on disk, as it is this moment: `state.dirty` says it a little later. */
+export const isUnsaved = (path: string) => {
+	const doc = docs.get(path);
+	return Boolean(doc) && doc!.model.getAlternativeVersionId() !== doc!.savedVersion && doc!.model.getValue() !== doc!.savedText;
+};
+
+/** Opens what a rename changed, and says so. Gives the notices it said it with. */
+function sayRenamed({ files, from, to, left }: Renamed): number[] {
+	const changed = [...docs.values()].filter((doc) => files.some((each) => each.model === doc.model)).map((doc) => doc.path);
 	const cur = snapshot(state);
 	const at = cur.groups[cur.activeGroup]?.active;
+	const said: number[] = [];
+	const say: typeof notify = (...given) => (notify(...given), void said.push(saidNow()));
 	// A name put back as it was on disk leaves nothing to save, and needs no tab for it.
-	const unsaved = changed.filter((path) => cur.dirty[path]);
+	const unsaved = changed.filter(isUnsaved);
 	setState((s) => {
 		const g = s.groups[s.activeGroup] ?? s.groups[0];
 		for (const path of unsaved) if (g && !s.groups.some((each) => each.tabs.includes(path))) g.tabs.push(path);
 	});
-	if (!changed.some((path) => path !== at)) return;
-	const where = changed.length === 1 ? displayName(changed[0]!) : `${changed.length} files`;
-	const what = from ? `Renamed “${from}” to “${to}” in ${where}` : `Renamed to “${to}” in ${where}`;
-	if (!unsaved.length) return notify(`${what}.`);
-	const left = unsaved.length < changed.length ? `${unsaved.length} of them not saved yet` : `which ${changed.length === 1 ? "is" : "are"} not saved yet`;
-	notify(`${what}, ${left}.`, "info", { label: "Save all", run: () => void saveAll() });
-};
+	if (changed.some((path) => path !== at)) {
+		const where = changed.length === 1 ? displayName(changed[0]!) : `${changed.length} files`;
+		const what = from ? `Renamed “${from}” to “${to}” in ${where}` : `Renamed to “${to}” in ${where}`;
+		const yet = unsaved.length < changed.length ? `${unsaved.length} of them not saved yet` : `which ${changed.length === 1 ? "is" : "are"} not saved yet`;
+		if (!unsaved.length) say(`${what}.`);
+		else say(`${what}, ${yet}.`, "info", { label: "Save all", run: () => void saveAll() });
+	}
+	// The server does not follow every call. One that still asks for the old name fails when it is run, and nothing
+	// else here shows it: so it stays on screen until it is put away.
+	if (left?.length) {
+		const calls = `${left.length} call${left.length === 1 ? "" : "s"}`;
+		const count = new Set(left.map((each) => each.uri)).size;
+		say(`${calls} in ${count} file${count === 1 ? "" : "s"} still ${left.length === 1 ? "asks" : "ask"} for “${from}”: the rename did not reach ${left.length === 1 ? "it" : "them"}.`, "error", { label: "Show them", run: () => showUses(from) });
+	} else if (!left) say(`Whether other calls still ask for ${from ? `“${from}”` : "the old name"} was not checked: the language server did not say.`);
+	return said;
+}
 
 export type Reveal = { line: number; column?: number; endLine?: number; endColumn?: number; preserveFocus?: boolean };
 const pendingReveal = new Map<string, Reveal>();

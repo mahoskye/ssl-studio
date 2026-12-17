@@ -288,6 +288,7 @@ function createFakeModel(text: string, lang: string, uri: ReturnType<typeof make
 		_tabSize: 4,
 		_insertSpaces: false,
 		_pushedEdits: [] as any[][],
+		_lastAlt: 1000,
 		_changeListeners: new Set<(e: any) => void>(),
 		_disposeListeners: new Set<() => void>(),
 		getValue() {
@@ -396,8 +397,29 @@ function createFakeModel(text: string, lang: string, uri: ReturnType<typeof make
 			return this._disposed;
 		},
 		pushStackElement() {},
+		// One step back or forward for each push, as the editor's own model has it when each push is a step: the
+		// alternative version is the one the text had before, and the event says which way it went.
+		_past: [] as { value: string; alt: number }[],
+		_ahead: [] as { value: string; alt: number }[],
+		undo() {
+			this._step(this._past, this._ahead, { isUndoing: true });
+		},
+		redo() {
+			this._step(this._ahead, this._past, { isRedoing: true });
+		},
+		_step(from: { value: string; alt: number }[], to: { value: string; alt: number }[], way: object) {
+			const step = from.pop();
+			if (!step) return;
+			to.push({ value: this._value, alt: this._altVersion });
+			this._value = step.value;
+			this._version++;
+			this._altVersion = step.alt;
+			for (const cb of [...this._changeListeners]) cb({ changes: [], ...way });
+		},
 		pushEditOperations(_before: any[], edits: { range: FakeRange; text: string }[]) {
 			this._pushedEdits.push(edits);
+			this._past.push({ value: this._value, alt: this._altVersion });
+			this._ahead.length = 0;
 			const offsetOf = (line: number, col: number) => {
 				const ls = this.getLinesContent();
 				let off = 0;
@@ -409,7 +431,7 @@ function createFakeModel(text: string, lang: string, uri: ReturnType<typeof make
 				.sort((a, b) => b.from - a.from || b.to - a.to);
 			for (const e of placed) this._value = this._value.slice(0, e.from) + e.text + this._value.slice(e.to);
 			this._version++;
-			this._altVersion++;
+			this._altVersion = ++this._lastAlt;
 			for (const cb of [...this._changeListeners]) cb({ changes: edits.map((e) => ({ range: e.range, rangeLength: 0, text: e.text })) });
 			return null;
 		},
@@ -638,6 +660,7 @@ const {
 	save,
 	saveAll,
 	saveAllUnasked,
+	dismiss,
 	setDocumentLanguage,
 	setPrimaryFolder,
 	setState,
@@ -3427,6 +3450,8 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		(session as any).request = async (method: string, params: any) =>
 			method === "textDocument/prepareRename"
 				? { range: whole, placeholder: "Combine" }
+				: method === "ssl/callGraph"
+					? { nodes: [], edges: [] }
 				: { changes: Object.fromEntries(targets.map((path) => [makeUri("file", path).toString(), [{ range: whole, newText: params.newName }]])) };
 		/** The edits put in as the editor's own service does it: at once when the provider has answered. */
 		const rename = async (newName: string, apply = true) => {
@@ -3487,6 +3512,160 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		} finally {
 			(session as any).request = origRequest;
 		}
+	});
+
+	/** A rename of `Combine` in three files, put in as the editor's own service does it. `calls` are what the server's call graph has. */
+	const renameIn = async (calls: { path: string; line: number; character: number; resolved?: boolean }[], body: (tools: { models: () => any[]; texts: () => string[]; said: () => string[]; act: (label: string) => void }) => Promise<void>) => {
+		const all = ["/ws/Src.ssl", "/ws/PeerOne.ssl", "/ws/PeerTwo.ssl"];
+		const whole = { start: { line: 0, character: 0 }, end: { line: 0, character: 7 } };
+		rpcHandler = (method) => {
+			if (method === "read") return { text: "Combine();\n", mtime: 1, encoding: "utf-8" };
+			if (method === "write") return { mtime: 2, encoding: "utf-8" };
+			return null;
+		};
+		registerProviders();
+		const provider = renameProviders.get("ssl");
+		const uri = (path: string) => makeUri("file", path).toString();
+		const declared = { id: "combine", kind: "procedure", name: "Combine", container: uri(all[0]!), location: { uri: uri(all[0]!), range: { start: { line: 0, character: 0 }, end: { line: 5, character: 0 } } } };
+		const origRequest = session.request;
+		(session as any).request = async (method: string, params: any) => {
+			if (method === "textDocument/prepareRename") return { range: whole, placeholder: "Combine" };
+			if (method === "ssl/callGraph") {
+				return {
+					nodes: [declared, { id: "lost", kind: "unresolved", name: "combine" }],
+					edges: calls.map((c) => ({ from: "x", to: c.resolved ? "combine" : "lost", location: { uri: uri(c.path), range: { start: { line: c.line, character: c.character }, end: { line: c.line, character: c.character + 7 } } } })),
+				};
+			}
+			return { changes: Object.fromEntries(all.map((path) => [uri(path), [{ range: whole, newText: params.newName }]])) };
+		};
+		const models = () => all.map((path) => documents.get(path)?.model as any);
+		try {
+			await openFile(all[0]!);
+			flush();
+			const at = { lineNumber: 1, column: 3 };
+			await provider.resolveRenameLocation(models()[0], at);
+			const made = await provider.provideRenameEdits(models()[0], at, "Merge");
+			for (const e of made.edits) fakeModels.get(e.resource.toString()).pushEditOperations([], [{ range: e.textEdit.range, text: e.textEdit.text }]);
+			await sleep(10);
+			flush();
+			await body({
+				models,
+				texts: () => models().map((m) => m.getValue().split("(")[0]!),
+				said: () => snapshot(state).messages.map((m) => m.text),
+				act: (label) => snapshot(state).messages.find((m) => m.action?.label === label)!.action!.run(),
+			});
+		} finally {
+			(session as any).request = origRequest;
+		}
+	};
+
+	test("[REQ-05] a rename says how many calls it left on the old name, and keeps saying it", async () => {
+		const calls = [
+			{ path: "/ws/PeerOne.ssl", line: 0, character: 0, resolved: true }, // changed by the rename
+			{ path: "/ws/Other.ssl", line: 4, character: 9 },
+			{ path: "/ws/Other.ssl", line: 8, character: 9 },
+			{ path: "/ws/Src.ssl", line: 3, character: 2, resolved: true }, // known for a call of it, and left all the same
+		];
+		await renameIn(calls, async ({ said }) => {
+			expect(said()).toEqual([
+				"Renamed “Combine” to “Merge” in 3 files, which are not saved yet.",
+				"3 calls in 2 files still ask for “Combine”: the rename did not reach them.",
+			]);
+			const left = snapshot(state).messages[1]!;
+			expect([left.kind, left.action?.label]).toEqual(["error", "Show them"]);
+		});
+	});
+
+	test("[REQ-05] a rename that reached every call says nothing more", async () => {
+		await renameIn([{ path: "/ws/PeerOne.ssl", line: 0, character: 0, resolved: true }], async ({ said }) => {
+			expect(said()).toEqual(["Renamed “Combine” to “Merge” in 3 files, which are not saved yet."]);
+		});
+	});
+
+	test("[REQ-05] undoing a rename in one file asks about the others, and takes it back in all of them", async () => {
+		await renameIn([{ path: "/ws/Other.ssl", line: 4, character: 9 }], async ({ models, texts, said }) => {
+			const asked: unknown[] = [];
+			chooseHandler = (prompt, buttons) => (asked.push([prompt, buttons]), "Undo in all 3 files");
+			models()[0].undo();
+			await sleep(10);
+			flush();
+			expect(asked).toEqual([["Undo the rename of “Combine” to “Merge” in the 2 other files too?", ["Undo in all 3 files", "Only in Src.ssl"]]]);
+			expect(texts()).toEqual(["Combine", "Combine", "Combine"]);
+			// What was said of the rename is not so any more, and nothing is left to save.
+			expect(said()).toEqual(["“Combine” is back in all 3 files."]);
+
+			// And forward again: in all of them, without a question.
+			models()[0].redo();
+			await sleep(10);
+			flush();
+			expect(texts()).toEqual(["Merge", "Merge", "Merge"]);
+			expect(asked).toHaveLength(1);
+			expect(said().slice(-2)).toEqual([
+				"Renamed “Combine” to “Merge” in 3 files, which are not saved yet.",
+				"1 call in 1 file still asks for “Combine”: the rename did not reach it.",
+			]);
+
+			// Saved meanwhile: what is taken back has to be saved again, in every file.
+			await saveAll();
+			models()[1].undo();
+			await sleep(10);
+			flush();
+			expect(texts()).toEqual(["Combine", "Combine", "Combine"]);
+			expect(said().at(-1)).toBe("“Combine” is back in all 3 files, which are not saved yet.");
+			expect(snapshot(state).messages.at(-1)?.action?.label).toBe("Save all");
+		});
+	});
+
+	test("[REQ-05] a rename undone in one file only is said to stand in the others, with a way to undo it there", async () => {
+		await renameIn([], async ({ models, texts, said, act }) => {
+			// Cancel calls the undo off: the rename stands in every file, and that is said again.
+			chooseHandler = () => null;
+			models()[0].undo();
+			await sleep(10);
+			flush();
+			expect(texts()).toEqual(["Merge", "Merge", "Merge"]);
+			expect(said()).toEqual(["Renamed “Combine” to “Merge” in 3 files, which are not saved yet."]);
+
+			chooseHandler = (_prompt, buttons) => buttons![1]!;
+			models()[0].undo();
+			await sleep(10);
+			flush();
+			expect(texts()).toEqual(["Combine", "Merge", "Merge"]);
+			expect(said()).toEqual(["“Combine” is back in Src.ssl, and 2 files still have “Merge”: PeerOne.ssl; PeerTwo.ssl."]);
+			expect(snapshot(state).messages[0]!.kind).toBe("error");
+			act("Undo there too");
+			await sleep(10);
+			flush();
+			expect(texts()).toEqual(["Combine", "Combine", "Combine"]);
+			expect(said()).toEqual(["“Combine” is back in all 3 files."]);
+		});
+	});
+
+	test("[REQ-05] a file written in since the rename is not undone from elsewhere: it is named", async () => {
+		await renameIn([], async ({ models, texts, said }) => {
+			models()[1].pushEditOperations([], [{ range: new FakeRange(1, 10, 1, 10), text: "nOne" }]);
+			const asked: string[][] = [];
+			chooseHandler = (_prompt, buttons) => (asked.push(buttons!), buttons![0]!);
+			models()[0].undo();
+			await sleep(10);
+			flush();
+			expect(asked).toEqual([["Undo in 2 files", "Only in Src.ssl"]]);
+			expect(texts()).toEqual(["Combine", "Merge", "Combine"]);
+			expect(said()).toEqual(["“Combine” is back in 2 files, and 1 file still has “Merge”: PeerOne.ssl, changed since."]);
+
+			// Closed without saving, it has the name it had on disk, and is nothing to speak of.
+			snapshot(state).messages.forEach((m) => dismiss(m.id));
+			models()[0].redo();
+			await sleep(10);
+			await closeTab("/ws/PeerOne.ssl", 0, { discard: true });
+			flush();
+			snapshot(state).messages.forEach((m) => dismiss(m.id));
+			chooseHandler = (_prompt, buttons) => buttons![0]!;
+			models()[0].undo();
+			await sleep(10);
+			flush();
+			expect(said()).toEqual(["“Combine” is back in both files."]);
+		});
 	});
 
 	test("[REQ-24] [STATE-09] [ERR-14] C3-11: schemaHover clears caches on same-Primary reset, blocks late documentSymbols write-back across LSP restart, guards openSchemaAtCursor reset, and renders Cmd+Click on macOS", async () => {
@@ -3631,6 +3810,36 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		} finally {
 			disposeProject();
 			(globalThis as any).navigator = origNav;
+		}
+	});
+
+	test("[REQ-24] Copy for Designer puts the formatted text on the clipboard, and says so", async () => {
+		const path = "/ws/ForDesigner.ssl";
+		let copied = "";
+		rpcHandler = (method, args) => {
+			if (method === "read") return { text: "x:=1;\n", mtime: 1, encoding: "utf-8" };
+			if (method === "clipboard") {
+				copied = String(args[0]);
+				return true;
+			}
+			return null;
+		};
+		await openFile(path);
+		editors[0] = createFakeEditor({ model: documents.get(path)!.model });
+		setState((s) => {
+			s.lsp = { state: "running" };
+			s.messages = [];
+		});
+		flush();
+		const own = session.formatText;
+		try {
+			(session as any).formatText = async (text: string) => text.replace("x:=1;", "x := 1;");
+			runCommand("copy-designer");
+			await sleep(20);
+			expect(copied).toBe("x := 1;\n");
+			expect(snapshot(state).messages.at(-1)?.text).toBe("Copied the file, formatted, for Designer.");
+		} finally {
+			(session as any).formatText = own;
 		}
 	});
 

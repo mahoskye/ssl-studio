@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { flush } from "solid-js";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -141,6 +141,7 @@ function makeFakeModel(text: string, uriStr = "file:///ws/test.ssl", eol = "\n")
 	const model: any = {
 		uri,
 		getLanguageId: () => "ssl",
+		getAlternativeVersionId: () => 1,
 		isDisposed: () => disposed,
 		dispose: () => {
 			disposed = true;
@@ -1435,5 +1436,200 @@ describe.skipIf(!pinned)(`starlims-lsp ${LSP_PIN}: a rename to a name it will no
 		const edits = Object.values(made?.changes ?? {}).flat() as { newText: string }[];
 		expect(edits.length).toBe(3);
 		expect(edits.every((edit) => edit.newText === "dOut")).toBe(true);
+	});
+});
+
+// What a developer sees of the server while writing SSL: each feature asked of the editor's own provider, and answered
+// by the server itself. With any one of them switched off, every test still passed (found 2026-12-16): these are what
+// test/breaks.ts breaks.
+describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} answers them`, () => {
+	const lsp = pinned ? formatter(pinned) : null;
+	const uri = "file:///ws/features.ssl";
+	const SCRIPT = [
+		":PROCEDURE AddTwo;",
+		":PARAMETERS nFirst, nSecond;",
+		"",
+		"	:RETURN nFirst + nSecond;",
+		":ENDPROC;",
+		"",
+		":PROCEDURE Main;",
+		"	:DECLARE nSum, bBoth;",
+		"",
+		'	nSum := DoProc("AddTwo", {1, 2});',
+		"	bBoth := nSum > 1 AND nSum < 9;",
+		"",
+		'	:RETURN SubStr("abc", nSum, 2);',
+		":ENDPROC;",
+		"",
+	].join("\n");
+	const providers: Record<string, any> = {};
+	const opened: string[] = [];
+	let model: any;
+	let version = 1;
+	let undo = () => {};
+
+	/** Where a text stands in the script, as the editor counts: its line, and the column `into` it. */
+	const at = (text: string, into = 1) => {
+		const lines = SCRIPT.split("\n");
+		const line = lines.findIndex((each) => each.includes(text));
+		return { lineNumber: line + 1, column: lines[line]!.indexOf(text) + 1 + into };
+	};
+	const spot = (range: any) => `${range.startLineNumber}:${range.startColumn}-${range.endColumn}`;
+
+	beforeAll(async () => {
+		const { registerProviders, session: shared } = await import("../src/view/lsp/session");
+		const { monaco } = await import("../src/view/editor/monaco");
+		const languages = monaco.languages as any;
+		const names = ["Hover", "SignatureHelp", "Definition", "Reference", "FoldingRange", "InlayHints", "CodeAction", "DocumentHighlight", "SelectionRange", "Rename"];
+		const registered = names.map((name) => [`register${name}Provider`, languages[`register${name}Provider`]] as const);
+		for (const name of names) languages[`register${name}Provider`] = (language: string, given: any) => (language === "ssl" && (providers[name] = given), { dispose() {} });
+		registerProviders();
+		for (const [name, was] of registered) languages[name] = was;
+
+		const { request, ensureModel, capabilities } = shared;
+		shared.capabilities = await lsp!.capabilities();
+		(shared as any).request = (method: string, params: object) => lsp!.ask(method, params);
+		shared.ensureModel = async (path) => (opened.push(path), model);
+		undo = () => Object.assign(shared, { request, ensureModel, capabilities });
+		model = makeFakeModel(SCRIPT, uri);
+		model.getVersionId = () => version;
+		await lsp!.open(uri, SCRIPT);
+	});
+	afterAll(() => {
+		undo();
+		model?.dispose();
+		lsp?.stop();
+	});
+
+	test("hover says what a built-in function does, over its name", async () => {
+		const overName = at("SubStr", 2);
+		const hover = await providers.Hover.provideHover(model, overName);
+		expect(hover.contents[0].value).toContain("SubStr(sSource, [nStartPos], [nLength])");
+		expect(hover.contents[0].value).toContain("Extracts part of a string");
+		expect(await providers.Hover.provideHover(model, { lineNumber: 3, column: 1 })).toBeNull();
+	});
+
+	test("signature help names the arguments, and which one is being typed", async () => {
+		expect(providers.SignatureHelp.signatureHelpTriggerCharacters).toEqual(["(", ","]);
+		const help = async (text: string, into: number) => (await providers.SignatureHelp.provideSignatureHelp(model, at(text, into)))?.value;
+		const second = await help('"abc", nSum', 7);
+		expect(second.signatures[0].label).toStartWith("SubStr(sSource, [nStartPos], [nLength])");
+		expect(second.signatures[0].parameters.map((p: any) => p.label)).toEqual(["sSource", "nStartPos", "nLength"]);
+		expect(second.activeParameter).toBe(1);
+		expect((await help('"abc", nSum', 0)).activeParameter).toBe(0);
+	});
+
+	test("inlay hints name the arguments of a call, the project's own procedures too", async () => {
+		const { hints } = await providers.InlayHints.provideInlayHints(model, new MockRange(1, 1, 15, 1));
+		expect(hints.map((h: any) => `${h.position.lineNumber}:${h.position.column} ${h.label}`)).toEqual([
+			"10:17 sProcedureName:",
+			"10:27 aArguments:",
+			"10:28 nFirst:",
+			"10:31 nSecond:",
+			"13:17 sSource:",
+			"13:24 nStartPos:",
+			"13:30 nLength:",
+		]);
+	});
+
+	test("a call goes to its procedure, and the procedure finds its calls", async () => {
+		opened.length = 0;
+		const [definition] = await providers.Definition.provideDefinition(model, at('"AddTwo"', 2));
+		expect([definition.uri.toString(), spot(definition.range)]).toEqual([uri, "1:12-18"]);
+		// The file is read before the editor goes there: without that a closed one could not be shown.
+		expect(opened).toEqual([uri]);
+		const uses = async (includeDeclaration: boolean) => (await providers.Reference.provideReferences(model, at("AddTwo", 2), { includeDeclaration })).map((l: any) => spot(l.range));
+		expect(await uses(true)).toEqual(["1:12-18", "10:18-24"]);
+		expect(await uses(false)).toEqual(["10:18-24"]);
+	});
+
+	test("each procedure folds", async () => {
+		const folds = await providers.FoldingRange.provideFoldingRanges(model);
+		expect(folds.map((f: any) => [f.start, f.end])).toEqual([
+			[1, 5],
+			[7, 14],
+		]);
+	});
+
+	test("a name is highlighted where it is used, and Smart Select grows from it", async () => {
+		const marks = await providers.DocumentHighlight.provideDocumentHighlights(model, at("nSum :=", 1));
+		expect(marks.map((m: any) => spot(m.range))).toEqual(["8:11-15", "10:2-6", "11:11-15", "11:24-28", "13:24-28"]);
+		const [steps] = await providers.SelectionRange.provideSelectionRanges(model, [at("SubStr", 2)]);
+		expect(steps.map((s: any) => spot(s.range)).slice(0, 2)).toEqual(["13:10-16", "13:2-33"]);
+	});
+
+	const fixesAtAnd = () => {
+		const { lineNumber, column } = at("AND nSum");
+		return providers.CodeAction.provideCodeActions(model, new MockRange(lineNumber, column, lineNumber, column), {});
+	};
+
+	test("a quick fix is offered for a finding, with the edit that mends it", async () => {
+		const { actions } = await fixesAtAnd();
+		expect(actions[0].title).toBe("Replace 'AND' with '.AND.'");
+		expect(actions[0].isPreferred).toBe(true);
+		expect(actions[0].edit.edits.map((e: any) => [spot(e.textEdit.range), e.textEdit.text])).toEqual([["11:20-23", ".AND."]]);
+	});
+
+	test("an answer about a text that has changed since is dropped: its places are no longer these", async () => {
+		const { session: shared } = await import("../src/view/lsp/session");
+		const request = shared.request;
+		// A key is typed while the server works out its answer.
+		(shared as any).request = async (method: string, params: object) => {
+			const answer = await lsp!.ask(method, params);
+			version++;
+			return answer;
+		};
+		try {
+			expect((await fixesAtAnd()).actions).toEqual([]);
+			expect(await providers.DocumentHighlight.provideDocumentHighlights(model, at("nSum :=", 1))).toEqual([]);
+			expect(await providers.SelectionRange.provideSelectionRanges(model, [at("SubStr", 2)])).toEqual([]);
+		} finally {
+			(shared as any).request = request;
+		}
+	});
+
+	// The server leaves both of these on the old name (its catalog/features/rename.md). When it no longer does, this fails:
+	// then the edits are more, and there is less to say.
+	test("a rename tells of the calls it did not reach: through an :INCLUDE, and through Me", async () => {
+		const { session: shared } = await import("../src/view/lsp/session");
+		const texts = {
+			"file:///ws/Dates/Limits.ssl": ":PROCEDURE MaxDays;\n	:RETURN 730;\n:ENDPROC;\n",
+			"file:///ws/Dates/Walk.ssl": ':INCLUDE Dates.Limits;\n\n:PROCEDURE Walk;\n	:RETURN DoProc("MaxDays");\n:ENDPROC;\n',
+			// Its own procedure of that name, and its own call of it: nothing to do with the rename.
+			"file:///ws/Dates/Other.ssl": ':PROCEDURE MaxDays;\n	:RETURN 1;\n:ENDPROC;\n\n:PROCEDURE Use;\n	:RETURN DoProc("MaxDays");\n:ENDPROC;\n',
+			"file:///ws/Dates/Rule.ssl": ':CLASS Rule;\n\n:PROCEDURE Title;\n	:RETURN "Routine";\n:ENDPROC;\n\n:PROCEDURE Describe;\n	:RETURN Me:Title();\n:ENDPROC;\n',
+		};
+		const models = new Map<string, any>();
+		for (const [each, text] of Object.entries(texts)) {
+			await lsp!.open(each, text);
+			const made = makeFakeModel(text, each);
+			made.versions = 1;
+			made.getVersionId = made.getAlternativeVersionId = () => made.versions;
+			models.set(each, made);
+		}
+		const told: any[] = [];
+		const was = shared.onRenamed;
+		shared.onRenamed = (rename) => told.push(rename);
+		const rename = async (file: string, lineNumber: number, to: string) => {
+			const of = models.get(file);
+			const where = { lineNumber, column: 13 };
+			await providers.Rename.resolveRenameLocation(of, where);
+			const { edits } = await providers.Rename.provideRenameEdits(of, where, to);
+			for (const edit of edits) models.get(edit.resource.toString()).versions++;
+			await Bun.sleep(5);
+			return edits.length;
+		};
+		try {
+			expect(await rename("file:///ws/Dates/Limits.ssl", 1, "WalkLimit")).toBe(1);
+			expect(told.pop()).toMatchObject({ from: "MaxDays", to: "WalkLimit", left: [{ uri: "file:///ws/Dates/Walk.ssl", line: 3 }] });
+			expect(await rename("file:///ws/Dates/Rule.ssl", 3, "Heading")).toBe(1);
+			expect(told.pop()).toMatchObject({ from: "Title", to: "Heading", left: [{ uri: "file:///ws/Dates/Rule.ssl", line: 7 }] });
+			// One that has nobody else to call it leaves nothing.
+			expect(await rename("file:///ws/Dates/Walk.ssl", 3, "Stroll")).toBe(1);
+			expect(told.pop().left).toEqual([]);
+		} finally {
+			shared.onRenamed = was;
+			for (const each of models.values()) each.dispose();
+		}
 	});
 });

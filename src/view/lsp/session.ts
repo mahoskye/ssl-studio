@@ -4,6 +4,8 @@ import { createSignal, createStore, reconcile } from "solid-js";
 import { monaco } from "../editor/monaco";
 import { LEGEND, onSemanticThemeChange, refreshSemanticTokens, translateTokens } from "../editor/semantic";
 import { backend, on } from "../backend";
+import { callsLeft, type CallLeft } from "./callsLeft";
+import type { CallGraphIn } from "../graph/model";
 import { LspClient } from "./client";
 import { applyTextEdits, FORMAT_WHOLE_UP_TO, formattedParts, selectedLines, smallEdits, trimEdit, typedLead } from "./edits";
 import { decodeNameTokens, isDataSourceName, sanitizeLexTokens, type LexToken, type NameToken } from "../../shared/lexicalTokens";
@@ -224,6 +226,16 @@ export function publishFindings(model: monaco.editor.ITextModel, owner: string, 
 	}
 }
 
+/** A rename that was made: the documents it changed, the one it was asked in among them, each with the version of its text before. */
+export type Renamed = {
+	files: readonly { model: monaco.editor.ITextModel; was: number }[];
+	/** The old name, as the server gave it; empty when it did not. */
+	from: string;
+	to: string;
+	/** The calls that still ask for the old name. Null when the server could not say. */
+	left: readonly CallLeft[] | null;
+};
+
 export class LspSession {
 	readonly client = new LspClient();
 	private initialized: Promise<void> | null = null;
@@ -245,8 +257,8 @@ export class LspSession {
 	isPathReadOnly: (fsPath: string) => boolean = () => false;
 	/** Loads a model for a URI the server pointed at (definition, references). */
 	ensureModel: (uri: string) => Promise<monaco.editor.ITextModel | null> = async () => null;
-	/** Told of a rename once its edits are in: the documents it changed, the one it was asked in among them. */
-	onRenamed: (models: readonly monaco.editor.ITextModel[], from: string, to: string) => void = () => {};
+	/** Told of a rename once its edits are in. */
+	onRenamed: (rename: Renamed) => void = () => {};
 	/** Optional sink for LSP lifecycle & `window/logMessage` entries routed to the Output panel. */
 	onLog: (line: string, level?: "info" | "warn" | "error") => void = () => {};
 	/** Optional batched sink for multi-line LSP messages so bursts commit in a single store update. */
@@ -1524,6 +1536,12 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 	});
 	/** The name the server last said a rename is of, and in which document: what the editor's box opened with. */
 	let renaming = { uri: "", name: "" };
+	/**
+	 * The project's calls as they are while the editor's box is open. Asked for then, and not when the name is
+	 * entered: a large project takes the server a second, and the rename would wait for it.
+	 */
+	let callsBefore: Promise<CallGraphIn | null> = Promise.resolve(null);
+	const CALLS_WAIT = 3000;
 	monaco.languages.registerRenameProvider("ssl", {
 		async provideRenameEdits(model, position, newName) {
 			// A reason given back to the editor here goes to its notifications, and this editor's are written to the
@@ -1535,6 +1553,9 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 			}
 			const startEpoch = session.currentEpoch;
 			const edits: monaco.languages.IWorkspaceTextEdit[] = [];
+			const from = renaming.uri === model.uri.toString() ? renaming.name : "";
+			// Before the edits are asked for: what is waited for here must not stand between them and the text they are for.
+			const graph = await Promise.race([callsBefore, new Promise<null>((done) => setTimeout(() => done(null), CALLS_WAIT))]);
 			try {
 				const edit: any = await session.request("textDocument/rename", { ...doc(model), position: toPosition(position), newName });
 				if (model.isDisposed() || session.currentEpoch !== startEpoch) {
@@ -1580,14 +1601,14 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 			} catch (err: any) {
 				return refuse(renameFailure(err));
 			}
-			const from = renaming.uri === model.uri.toString() ? renaming.name : "";
 			if (!edits.length) return refuse(renameRefusal(from, newName));
+			const left = callsLeft(graph, from, edits.map((e) => ({ uri: e.resource.toString(), line: e.textEdit.range.startLineNumber - 1, start: e.textEdit.range.startColumn - 1, end: e.textEdit.range.endColumn - 1 })), (uri) => monaco.Uri.parse(uri).toString());
 			// The editor puts the edits in itself, at once when it has them, and tells nobody. It also drops them, if the
 			// rename was given up meanwhile. So what came of them is looked at just after: all of them in, or none.
-			const before = [...new Set(edits.map((e) => monaco.editor.getModel(e.resource)))].map((target) => ({ target, version: target?.getVersionId() }));
+			const before = [...new Set(edits.map((e) => monaco.editor.getModel(e.resource)))].map((target) => ({ target, version: target?.getVersionId(), was: target?.getAlternativeVersionId() ?? 0 }));
 			setTimeout(() => {
-				const changed = before.flatMap(({ target, version }) => (target && !target.isDisposed() && target.getVersionId() !== version ? [target] : []));
-				if (changed.length === before.length) session.onRenamed(changed, from, newName);
+				const files = before.flatMap(({ target, version, was }) => (target && !target.isDisposed() && target.getVersionId() !== version ? [{ model: target, was }] : []));
+				if (files.length === before.length) session.onRenamed({ files, from, to: newName, left });
 			});
 			return { edits };
 		},
@@ -1622,6 +1643,7 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 			const range = toRange(result.range ?? result);
 			const text = result.placeholder ?? model.getValueInRange(range);
 			renaming = { uri: model.uri.toString(), name: text };
+			callsBefore = session.request("ssl/callGraph", {}).then((graph) => (Array.isArray(graph?.nodes) && Array.isArray(graph?.edges) ? graph : null), () => null);
 			return { range, text };
 		},
 	});

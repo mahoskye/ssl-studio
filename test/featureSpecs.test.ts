@@ -2,11 +2,13 @@
 // writing site (site/). Ensures every Active spec maintains 1:1 traceability
 // between declared IDs (REQ/KNOB/CTR/STATE/ERR) and Section 6 verification
 // rows, every PASS ID is tagged in automated tests, docs/features/README.md
-// matches exact PASS counts, and site/ entries stay self-contained and clean.
+// says how many IDs have a break that a test notices (ADR 0061: PASS here only
+// means that a test names the ID), and site/ entries stay self-contained and clean.
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { checkTables } from "../src/shared/docTables";
+import { breaks } from "./breaks";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const FEATURES_DIR = join(REPO_ROOT, "docs", "features");
@@ -125,29 +127,15 @@ describe("Living feature specs CI traceability gate (docs/features/)", () => {
 		}
 	});
 
-	test("docs/features/README.md PASS (N/N) counts stay synchronized with each Active spec", () => {
-		const readmePath = join(FEATURES_DIR, "README.md");
-		const readme = readFileSync(readmePath, "utf8");
+	test("docs/features/README.md says of each feature how many of its IDs have a break that a test notices", () => {
+		const readme = readFileSync(join(FEATURES_DIR, "README.md"), "utf8");
 		expect(checkTables(readme)).toEqual([]);
-
-		const rowRe = /^\|\s*`W\d+`\s*\|\s*\[[^\]]+\]\(([^)]+\.md)\)\s*\|\s*`PASS \((\d+)\/(\d+)\)`\s*\|/gm;
-		let matched = 0;
-		for (const m of readme.matchAll(rowRe)) {
-			matched++;
-			const file = m[1]!;
-			const passShown = Number(m[2]);
-			const totalShown = Number(m[3]);
-			expect(existsSync(join(FEATURES_DIR, file))).toBe(true);
-			const spec = parseFeatureSpec(file);
-			const passActual = [...spec.verifiedRows.values()].filter((row) => row.status === "PASS").length;
-			expect(spec.isActive).toBe(true);
-			expect({ file, passShown, totalShown }).toEqual({
-				file,
-				passShown: passActual,
-				totalShown: spec.verifiedRows.size,
-			});
-		}
-		expect(matched).toBeGreaterThanOrEqual(18);
+		const shown = [...readme.matchAll(/^\|\s*`W\d+`\s*\|\s*\[[^\]]+\]\(([^)]+\.md)\)\s*\|\s*(\d+ of \d+)\s*\|/gm)].map((m) => [m[1]!, m[2]!]);
+		const are = specFiles.map((file) => {
+			const held = new Set(breaks.filter((each) => `${each.spec}.md` === file).map((each) => each.id));
+			return [file, `${held.size} of ${parseFeatureSpec(file).verifiedRows.size}`];
+		});
+		expect(shown.toSorted()).toEqual(are.toSorted());
 	});
 });
 

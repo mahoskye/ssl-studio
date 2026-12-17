@@ -2652,6 +2652,57 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		expect(openedPaths).toContain("/b/repo-b/src/OnlyInB.ssl");
 	});
 
+	test("[REQ-11] accepting a suggestion puts it in the open file or the one on disk, and never over a later change", async () => {
+		const root = "/ws-accept";
+		const openPath = `${root}/src/Open.ssl`;
+		const closedPath = `${root}/src/Closed.ssl`;
+		let onDisk = ":RETURN 1;\n";
+		const calls: string[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "read") return { path: String(args[0]), text: onDisk, mtime: 1 };
+			if (method === "historyKeep") return void calls.push(`keep ${args[0]}`);
+			if (method === "write") {
+				calls.push(`write ${args[0]}`);
+				onDisk = String(args[1]);
+				return { mtime: 2 };
+			}
+			return null;
+		};
+		const model = createFakeModel(":RETURN 1;\n", "ssl", makeUri("file", openPath));
+		documents.set(canonical(openPath), { path: openPath, model: model as any, savedVersion: model.getAlternativeVersionId(), savedText: ":RETURN 1;\n", mtime: 1 });
+		setState((s) => {
+			s.workspace = makeWorkspace({ root });
+			s.groups = [{ tabs: [openPath], active: openPath }];
+			s.activeGroup = 0;
+		});
+		flush();
+		const propose = async (path: string, code: string) => {
+			closeReview();
+			await reviewProposedEdit(`\`\`\`ssl\n${code}\n\`\`\``, path);
+			flush();
+			return currentReviewSync()!;
+		};
+		try {
+			const first = await propose(openPath, ":RETURN 2;");
+			await first.onAccept(first.proposed);
+			expect(model.getValue()).toBe(":RETURN 2;\n");
+			expect(calls).toEqual([]);
+
+			const late = await propose(openPath, ":RETURN 3;");
+			model.setValue(":RETURN 2;\n/* typed since;\n");
+			await expect(Promise.resolve(late.onAccept(late.proposed))).rejects.toThrow("was changed after this proposal was made");
+			expect(model.getValue()).toBe(":RETURN 2;\n/* typed since;\n");
+
+			// Not open: the file as it was goes into History before it is written.
+			const closed = await propose(closedPath, ":RETURN 4;");
+			await closed.onAccept(closed.proposed);
+			expect(onDisk).toBe(":RETURN 4;\n");
+			expect(calls).toEqual([`keep ${closedPath}`, `write ${closedPath}`]);
+		} finally {
+			documents.delete(canonical(openPath));
+		}
+	});
+
 	test("[C3-13][REQ-11][REQ-12][STATE-06][CTR-10] reviewProposedEdit aborts closed-file write if workspace resets during historyKeep", async () => {
 		const wsAB = makeWorkspace({
 			root: "/ws-c313-a",
