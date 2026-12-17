@@ -245,6 +245,8 @@ export class LspSession {
 	isPathReadOnly: (fsPath: string) => boolean = () => false;
 	/** Loads a model for a URI the server pointed at (definition, references). */
 	ensureModel: (uri: string) => Promise<monaco.editor.ITextModel | null> = async () => null;
+	/** Told of a rename once its edits are in: the documents it changed, the one it was asked in among them. */
+	onRenamed: (models: readonly monaco.editor.ITextModel[], from: string, to: string) => void = () => {};
 	/** Optional sink for LSP lifecycle & `window/logMessage` entries routed to the Output panel. */
 	onLog: (line: string, level?: "info" | "warn" | "error") => void = () => {};
 	/** Optional batched sink for multi-line LSP messages so bursts commit in a single store update. */
@@ -1578,7 +1580,15 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 			} catch (err: any) {
 				return refuse(renameFailure(err));
 			}
-			if (!edits.length) return refuse(renameRefusal(renaming.uri === model.uri.toString() ? renaming.name : "", newName));
+			const from = renaming.uri === model.uri.toString() ? renaming.name : "";
+			if (!edits.length) return refuse(renameRefusal(from, newName));
+			// The editor puts the edits in itself, at once when it has them, and tells nobody. It also drops them, if the
+			// rename was given up meanwhile. So what came of them is looked at just after: all of them in, or none.
+			const before = [...new Set(edits.map((e) => monaco.editor.getModel(e.resource)))].map((target) => ({ target, version: target?.getVersionId() }));
+			setTimeout(() => {
+				const changed = before.flatMap(({ target, version }) => (target && !target.isDisposed() && target.getVersionId() !== version ? [target] : []));
+				if (changed.length === before.length) session.onRenamed(changed, from, newName);
+			});
 			return { edits };
 		},
 		async resolveRenameLocation(model, position) {

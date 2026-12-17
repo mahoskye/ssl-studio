@@ -954,6 +954,14 @@ The pin moved from 0.33.1, past 0.34.0
 - **Formatted SQL inside strings changes once** in a project formatted before
   ([INSTALL](INSTALL.md)).
 
+## A rename shows every file it changed (2026-12-16)
+
+- **Renaming a name used in other files opens each of them** as an unsaved
+  tab, behind the one being written in, as VS Code does. A notice says how
+  many files changed and offers **Save all**. Before, the closed files were
+  changed with nothing on screen, and saving the file at hand left the
+  others on disk calling a name that was gone.
+
 ## Planned
 
 - **Review each panel not yet reviewed (2026-11-27).** Each gets an

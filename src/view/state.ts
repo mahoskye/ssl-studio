@@ -2682,6 +2682,29 @@ session.ensureModel = async (uri) => {
 	}
 };
 
+/**
+ * A rename across files changes files that are not open. Each gets a tab, unsaved, behind the one being written in,
+ * as VS Code does it: without one, saving the file at hand left the others on disk calling a name that was gone,
+ * with nothing on screen to say so. And it is said how many files changed, when any but the one at hand did.
+ */
+session.onRenamed = (models, from, to) => {
+	const changed = [...docs.values()].filter((doc) => models.includes(doc.model)).map((doc) => doc.path);
+	const cur = snapshot(state);
+	const at = cur.groups[cur.activeGroup]?.active;
+	// A name put back as it was on disk leaves nothing to save, and needs no tab for it.
+	const unsaved = changed.filter((path) => cur.dirty[path]);
+	setState((s) => {
+		const g = s.groups[s.activeGroup] ?? s.groups[0];
+		for (const path of unsaved) if (g && !s.groups.some((each) => each.tabs.includes(path))) g.tabs.push(path);
+	});
+	if (!changed.some((path) => path !== at)) return;
+	const where = changed.length === 1 ? displayName(changed[0]!) : `${changed.length} files`;
+	const what = from ? `Renamed “${from}” to “${to}” in ${where}` : `Renamed to “${to}” in ${where}`;
+	if (!unsaved.length) return notify(`${what}.`);
+	const left = unsaved.length < changed.length ? `${unsaved.length} of them not saved yet` : `which ${changed.length === 1 ? "is" : "are"} not saved yet`;
+	notify(`${what}, ${left}.`, "info", { label: "Save all", run: () => void saveAll() });
+};
+
 export type Reveal = { line: number; column?: number; endLine?: number; endColumn?: number; preserveFocus?: boolean };
 const pendingReveal = new Map<string, Reveal>();
 export const takeReveal = (path: string) => {

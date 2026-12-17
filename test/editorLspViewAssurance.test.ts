@@ -3408,6 +3408,87 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		expect(snapshot(state).dirty[closedPeer]).toBeFalsy();
 	});
 
+	test("[REQ-05] [STATE-09] a rename across files opens every file it changed as an unsaved tab, and says how many", async () => {
+		const src = "/ws/Src.ssl";
+		const peers = ["/ws/PeerOne.ssl", "/ws/PeerTwo.ssl"];
+		const all = [src, ...peers];
+		const written: string[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "read") return { text: "Combine();\n", mtime: 1, encoding: "utf-8" };
+			if (method === "write") return written.push(String(args[0])), { mtime: 2, encoding: "utf-8" };
+			return null;
+		};
+		registerProviders();
+		const provider = renameProviders.get("ssl");
+		const at = { lineNumber: 1, column: 3 };
+		const whole = { start: { line: 0, character: 0 }, end: { line: 0, character: 7 } };
+		const origRequest = session.request;
+		let targets = all;
+		(session as any).request = async (method: string, params: any) =>
+			method === "textDocument/prepareRename"
+				? { range: whole, placeholder: "Combine" }
+				: { changes: Object.fromEntries(targets.map((path) => [makeUri("file", path).toString(), [{ range: whole, newText: params.newName }]])) };
+		/** The edits put in as the editor's own service does it: at once when the provider has answered. */
+		const rename = async (newName: string, apply = true) => {
+			const model = documents.get(src)!.model;
+			await provider.resolveRenameLocation(model, at);
+			const made = await provider.provideRenameEdits(model, at, newName);
+			expect(made.rejectReason).toBeUndefined();
+			if (apply) for (const e of made.edits) fakeModels.get(e.resource.toString()).pushEditOperations([], [{ range: e.textEdit.range, text: e.textEdit.text }]);
+			await sleep(10);
+			flush();
+		};
+		const said = () => snapshot(state).messages.map((m) => m.text);
+		const tabs = () => snapshot(state).groups.map((g) => [...g.tabs]);
+		try {
+			await openFile(src);
+			flush();
+
+			// Asked for and then given up (Escape, or a key typed meanwhile): nothing was changed, opened or said.
+			await rename("Never", false);
+			expect(tabs()[0]).toEqual([src]);
+			expect(said()).toEqual([]);
+
+			// A rename that stays in the file at hand is plain to see there.
+			targets = [src];
+			await rename("MergeAnswers");
+			expect(tabs()[0]).toEqual([src]);
+			expect(said()).toEqual([]);
+
+			// One that reaches closed files: each has a tab, unsaved, behind the file that was being written in.
+			targets = all;
+			await rename("JoinAnswers");
+			expect(tabs()[0]).toEqual(all);
+			expect(snapshot(state).groups[0]!.active).toBe(src);
+			for (const path of all) expect(snapshot(state).dirty[path]).toBe(true);
+			expect(said()).toEqual(["Renamed “Combine” to “JoinAnswers” in 3 files, which are not saved yet."]);
+			expect(written).toEqual([]);
+
+			// The notice's button writes them all.
+			const { action } = snapshot(state).messages[0]!;
+			expect(action?.label).toBe("Save all");
+			action!.run();
+			await sleep(50);
+			flush();
+			expect(written.toSorted()).toEqual(all.toSorted());
+			for (const path of all) expect(snapshot(state).dirty[path]).toBeFalsy();
+
+			// A file that has its tab in the other group is not given a second one.
+			await closeTab(peers[0]!, 0);
+			await closeTab(peers[1]!, 0);
+			split();
+			flush();
+			await openFile(peers[0]!, { group: 1 });
+			await openFile(src, { group: 0 });
+			flush();
+			await rename("Combined");
+			expect(tabs().flat().filter((path) => path === peers[0])).toHaveLength(1);
+			expect(tabs()[0]).toContain(peers[1]!);
+		} finally {
+			(session as any).request = origRequest;
+		}
+	});
+
 	test("[REQ-24] [STATE-09] [ERR-14] C3-11: schemaHover clears caches on same-Primary reset, blocks late documentSymbols write-back across LSP restart, guards openSchemaAtCursor reset, and renders Cmd+Click on macOS", async () => {
 		const schemaProviders = getSchemaHoverProviders();
 		const wsAB = {
