@@ -19,8 +19,8 @@ export function pinnedServer(): string | null {
 	return null;
 }
 
-/** The language server over its standard streams, asked about one text at a time. `settings` are its `ssl` settings, where a test needs some. */
-export function formatter(path: string, settings?: object) {
+/** The language server over its standard streams, asked about one text at a time. `settings` are its `ssl` settings, and `rootUri` a folder on disk, where a test needs some. */
+export function formatter(path: string, settings?: object, rootUri = "file:///ws") {
 	const child = spawn(path, ["--stdio"], { stdio: ["pipe", "pipe", "ignore"] });
 	let buffer = Buffer.alloc(0);
 	let next = 0;
@@ -55,7 +55,7 @@ export function formatter(path: string, settings?: object) {
 			send({ id, method, params });
 		});
 	let count = 0;
-	const started = request("initialize", { processId: null, rootUri: "file:///ws", capabilities: {}, ...(settings && { initializationOptions: { ssl: settings } }) }).then(() => send({ method: "initialized", params: {} }));
+	const started = request("initialize", { processId: null, rootUri, capabilities: {}, ...(settings && { initializationOptions: { ssl: settings } }) }).then((result) => (send({ method: "initialized", params: {} }), result));
 	return {
 		/** As `LspSession.formatText` does it: the text opened under a name of its own, formatted, closed. */
 		async format(text: string, ending = ".ssl"): Promise<string> {
@@ -93,6 +93,23 @@ export function formatter(path: string, settings?: object) {
 			send({ method: "textDocument/didClose", params: { textDocument: { uri } } });
 			return answer;
 		},
+		/** Opens a text under the name given, and leaves it open. */
+		async open(uri: string, text: string): Promise<void> {
+			await started;
+			send({ method: "textDocument/didOpen", params: { textDocument: { uri, languageId: "ssl", version: 1, text } } });
+		},
+		/** A request as the app makes it, of a text that is open. */
+		async ask(method: string, params: object): Promise<any> {
+			await started;
+			return request(method, params);
+		},
+		/** What the app tells the server, in order with what it asks. */
+		async tell(method: string, params: object): Promise<void> {
+			await started;
+			send({ method, params });
+		},
+		/** What the server said of itself when it started. */
+		capabilities: async (): Promise<Record<string, any>> => (await started)?.capabilities ?? {},
 		stop: () => void child.kill(),
 	};
 }

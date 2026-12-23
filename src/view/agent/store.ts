@@ -1286,6 +1286,10 @@ on("agent", ({ type, data }) => {
 		});
 		return;
 	}
+	if (type === "models.updated") {
+		void refreshAgentModels();
+		return;
+	}
 	// Drop late streaming/tool events from an older turn epoch or another workspace.
 	const turnMatches = activeTurn !== null && activeTurn.epoch === turnEpoch && activeTurn.workspaceKey === activeWorkspaceKey;
 	if (!turnMatches) return;

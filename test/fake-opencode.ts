@@ -130,14 +130,18 @@ const server = Bun.serve({
 		const url = new URL(req.url);
 		if (req.headers.get("authorization") !== `Basic ${btoa(`opencode:${password}`)}`) return new Response("unauthorized", { status: 401 });
 		const path = url.pathname;
-		if (path === "/api/info") return Response.json({ data: { version } });
-		if (path === "/api/model")
-			return Response.json({
-				data: [
-					{ id: "openrouter/paid", modelID: "paid-model", providerID: "openrouter", name: "Paid", capabilities: { tools: true }, variants: [] },
-					{ id: "ollama/qwen3:14b", modelID: "qwen3:14b", providerID: "ollama", name: "Qwen3 14B", capabilities: { tools: true }, variants: [{ id: "no-thinking" }] },
-				],
-			});
+		if (path === "/api/info") {
+			if (process.env.FAKE_INFO_FAIL === "1") return new Response("service unavailable", { status: 503 });
+			return Response.json({ data: { version } });
+		}
+		if (path === "/api/model") {
+			const after = Number(process.env.FAKE_MODELS_AFTER_MS ?? 0);
+			const age = Date.now() - started;
+			const paid = { id: "openrouter/paid", modelID: "paid-model", providerID: "openrouter", name: "Paid", capabilities: { tools: true }, variants: [] };
+			const local = { id: "ollama/qwen3:14b", modelID: "qwen3:14b", providerID: "ollama", name: "Qwen3 14B", capabilities: { tools: true }, variants: [{ id: "no-thinking" }] };
+			const data = after > 0 ? (age >= after ? [paid, local] : age >= after / 2 ? [paid] : []) : [paid, local];
+			return Response.json({ data });
+		}
 		// A real server fills this in stages after it starts: nothing, the built-ins, then all.
 		if (path === "/api/skill") {
 			const after = Number(process.env.FAKE_SKILLS_AFTER_MS ?? 0);

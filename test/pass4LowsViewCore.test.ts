@@ -1175,6 +1175,38 @@ describe("ADR 0042: unsaved text is kept, and comes back when the folder is open
 		}
 	});
 
+	test("opening another file while a conflict review is open is refused, and overwriting closes the stale review", async () => {
+		resetAll();
+		forgetKeptRecord();
+		forgetTabs();
+		const { written } = backendOf(
+			{ [A]: { text: "changed elsewhere\n", mtime: 5 }, [B]: { text: "two\n", mtime: 1 } },
+			[{ path: A, text: "edited\n", saved: { text: "one\n", mtime: 1 } }],
+		);
+		await restoreTabs();
+		flush();
+		chooseHandler = () => "Compare";
+		expect(await save(A)).toBe(false);
+		flush();
+		expect(review()?.title).toContain("a.ssl");
+		expect(review()?.path).toBe(A);
+		expect(review()?.note).toContain("Keep mine and save");
+		expect(review()?.note).not.toContain("Accept keeps");
+
+		// Quick Open / Explorer calling openFile must not switch the active tab underneath the conflict review.
+		await openFile(B);
+		flush();
+		expect(snapshot(state).groups[0]!.active).toBe(A);
+		expect(notices().at(-1)).toBe("Accept or reject the open review before switching to another file.");
+
+		// Resolving the conflict via Overwrite closes the stale conflict review cleanly.
+		chooseHandler = () => "Overwrite the file on disk";
+		expect(await save(A)).toBe(true);
+		flush();
+		expect(review()).toBeNull();
+		expect(written[A]).toBe("edited\n");
+	});
+
 	test("a file that is gone comes back with its kept text, and saving puts the file back", async () => {
 		const { written } = backendOf({ [A]: null, [B]: null }, [
 			{ path: A, text: "edited\n", saved: { text: "one\n", mtime: 1 } },

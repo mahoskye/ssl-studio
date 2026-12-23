@@ -64,4 +64,13 @@ describe.skipIf(!server)(`starlims-lsp ${LSP_PIN}: the changed lines of a save a
 		const { out } = await saved(formatted, [[0, formatted.length - 1]]);
 		expect(out).toEqual(formatted);
 	});
+
+	test("editing one line inside a procedure formats only that line and leaves untouched messy lines in the same procedure intact", async () => {
+		const doc = [...FIRST];
+		// Only line 3 (`aRows:=sqlexecute("SELECT 1") ;`) changed; line 5 (`nA:=1 ;`) in the same procedure was not touched.
+		const { out } = await saved(doc, [[3, 3]]);
+		expect(out.some((line) => line.includes('\t\taRows := SQLExecute("SELECT 1");') || line.includes('\taRows := SQLExecute("SELECT 1");'))).toBe(true);
+		expect(out).toContain("nA:=1 ;");
+		expect(out).toContain(":IF nA>1;");
+	});
 });

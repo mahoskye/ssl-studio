@@ -954,6 +954,52 @@ The pin moved from 0.33.1, past 0.34.0
 - **Formatted SQL inside strings changes once** in a project formatted before
   ([INSTALL](INSTALL.md)).
 
+## A rename shows every file it changed (2026-12-16)
+
+- **Renaming a name used in other files opens each of them** as an unsaved
+  tab, behind the one being written in, as VS Code does. A notice says how
+  many files changed and offers **Save all**. Before, the closed files were
+  changed with nothing on screen, and saving the file at hand left the
+  others on disk calling a name that was gone.
+- **A rename says which calls it did not reach.** The language server leaves
+  calls that come in with `:INCLUDE`, and methods called through `Me`, on
+  the old name. A notice that stays says how many there are, and **Show
+  them** finds them.
+- **Undoing a rename covers every file it changed.** Undo in one of them
+  asks about the others, as VS Code does. Before, it took back one file, and
+  **Save all** was still offered for the rest.
+
+## Following calls, and fixes that finish (2026-12-17)
+
+- **Going to a procedure puts the cursor on its name,** from a call in
+  another file, a search for `#Name` and the call graph. Before, it went to
+  the start of the line, where Find All References found nothing and `F2` had
+  nothing to rename.
+- **Fix All makes every fix it can,** and says how many problems are left to
+  fix by hand. Before, of two fixes that touch it made one.
+- **A quick fix is not made in text that has changed** since it was offered,
+  and the app says so. Before, the edit landed where the code used to be.
+- **Each file is formatted in the style of its own folder,** by Save All too.
+- **Choosing the server's own style takes effect at once.** Before, the house
+  style stayed until the language server was started again.
+
+## starlims-lsp 0.36.0 and schema 1.12.0 (2026-12-22)
+
+- **The language server pin moves to 0.36.0** ([LSP-REQUESTS](LSP-REQUESTS.md)),
+  with the TextMate grammar synced from `ssl-style-guide` `schema-v1.12.0`
+  (`ssl-mcp-server` 1.19.0) and all eight new diagnostic codes wired into
+  repair hints.
+- **Plain strings are no longer mistaken for SQL** (`detectSQLStrings: false`
+  by default), while SQL passed to SQL functions or held in a single-use
+  local variable passed only to a SQL function still formats cleanly. Style
+  Profile bounds match the server's ranges (`maxLineLength` 0–200,
+  `blankLinesBetweenProcs` 0–3).
+- **Classes resolve across Go to Definition, Hover, References, Highlights,
+  and Completion,** 2-part `Category.Script` targets resolve by parent
+  folder name outside `Server Scripts/`, procedure rename follows `:INCLUDE`
+  callers, and `window/showMessage` warnings from the server now appear
+  directly as notices.
+
 ## Planned
 
 - **Review each panel not yet reviewed (2026-11-27).** Each gets an

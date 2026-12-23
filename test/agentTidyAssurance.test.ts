@@ -13,7 +13,7 @@ import { createBackend, type Host } from "../src/bun/backend";
 import { createFrameReader, frame, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES } from "../src/bun/frames";
 import { historyKey } from "../src/bun/history";
 import { dirs } from "../src/bun/paths";
-import { compareVersions, findOpencode, OPENCODE_RANGE, opencodeCommand, shimCommand, verbatim } from "../src/bun/tools";
+import { compareVersions, findOpencode, opencodeCommand, shimCommand, verbatim } from "../src/bun/tools";
 import { WorkspaceCollection } from "../src/bun/workspaceCollection";
 import { mergeMcpIntoOpencodeConfig, parseMcpConfigJson, validateAgentServerUrl } from "../src/shared/agentCustomizations";
 import { isLocalModelRef, LOCAL_PROVIDERS, parseModelRef } from "../src/shared/agentModels";
@@ -321,8 +321,8 @@ describe("Agent Backend Lifecycle, Sandbox, Guards & Error Recovery", () => {
 		const agent = new Agent((type, data) => events.push({ type, data }), () => ws, FAKE_BIN);
 		const statusOf = async (a: Agent) => (await a.call("status", [])) as AgentStatus;
 		try {
-			await withEnv({ FAKE_VERSION: "2.6.0" }, async () => {
-				await expect(agent.call("start", [])).rejects.toThrow(/outside the supported range/);
+			await withEnv({ FAKE_INFO_FAIL: "1" }, async () => {
+				await expect(agent.call("start", [])).rejects.toThrow(/503|service unavailable/i);
 				expect((await statusOf(agent)).state).toBe("failed");
 			});
 			// Explicit stop() must clear stale "failed" to "off".
@@ -331,18 +331,18 @@ describe("Agent Backend Lifecycle, Sandbox, Guards & Error Recovery", () => {
 			expect(events.at(-1)).toEqual({ type: "status", data: { state: "off" } });
 
 			// Re-fail, then trigger configure() change (serverConfig) -> must also clear stale "failed" to "off".
-			await withEnv({ FAKE_VERSION: "2.6.0" }, async () => {
-				await expect(agent.call("start", [])).rejects.toThrow(/outside the supported range/);
+			await withEnv({ FAKE_INFO_FAIL: "1" }, async () => {
+				await expect(agent.call("start", [])).rejects.toThrow(/503|service unavailable/i);
 				expect((await statusOf(agent)).state).toBe("failed");
 			});
 			agent.configure({ serverConfig: '{"provider":{"local":{"url":"http://127.0.0.1:11434"}}}' });
 			expect((await statusOf(agent)).state).toBe("off");
 
-			// Now start cleanly with a supported version.
-			await withEnv({ FAKE_VERSION: "2.3.1", FAKE_REPLY: "Recovered" }, async () => {
+			// Now start cleanly with any opencode version (including 2.6.7+).
+			await withEnv({ FAKE_VERSION: "2.6.7", FAKE_REPLY: "Recovered" }, async () => {
 				const st = (await agent.call("start", [])) as AgentStatus;
 				expect(st.state).toBe("ready");
-				expect(st.version).toBe("2.3.1");
+				expect(st.version).toBe("2.6.7");
 			});
 		} finally {
 			agent.dispose();
@@ -885,8 +885,7 @@ describe("SQLite AgentThreadsStore — B9 Recovery, Q1 Save Workspace As Migrati
 });
 
 describe("Tools Discovery & Content-Length Framing (REQ-20, CTR-12)", () => {
-	test("[REQ-20][ERR-01] compareVersions, shimCommand, verbatim, opencodeCommand, and findOpencode enforce version/URL rules", async () => {
-		expect(OPENCODE_RANGE).toEqual({ min: "2.2.5", below: "2.6.0" });
+	test("[REQ-20][ERR-01] compareVersions, shimCommand, verbatim, opencodeCommand, and findOpencode accept any opencode version and enforce URL rules", async () => {
 		expect(compareVersions("2.2.5", "2.2.5")).toBe(0);
 		expect(compareVersions("2.3.9", "2.4.0")).toBeLessThan(0);
 		expect(compareVersions("2.4.0", "2.4.0")).toBe(0);

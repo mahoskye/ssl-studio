@@ -407,9 +407,9 @@ Three standard LSP 3.16 requests implemented in `starlims-lsp` (catalog entries
 `feature.code_actions`, `feature.document_highlight`, `feature.selection_range`)
 and wired capability-gated in SSL Studio, so a server without them degrades
 cleanly. **All three are released in starlims-lsp 0.34.0 (2026-12-15)**
-(mahoskye/starlims-lsp#386). SSL Studio's pinned version is **0.35.0**
-(2026-12-15): 0.34.0 was skipped, because its Fix All could change what a
-script does.
+(mahoskye/starlims-lsp#386). SSL Studio's pinned version is **0.36.0**
+(2026-12-22; 0.34.0 was skipped because its Fix All could change what a
+script does).
 
 | Request | Method | Capability |
 | --- | --- | --- |
@@ -452,3 +452,37 @@ server the first three.
   strings does.
 - **False findings are gone:** `comment_swallows_code` on a line commented out
   with `/*/`, and `unused_variable` for a variable read only in a code block.
+
+## What 0.36.0 changed (2026-12-22)
+
+SSL Studio pins `starlims-lsp` **0.36.0**, syncs `ssl.tmLanguage.json` from
+`ssl-style-guide` `schema-v1.12.0` (`ssl-mcp-server` 1.19.0), and adds live
+contract checks in `test/lsp036Answers.test.ts`.
+
+- **Eight new diagnostic codes** (6 compile errors: `missing_semicolon`,
+  `datasource_repeated_parameters`, `unknown_method`,
+  `glued_logical_operator`, `duplicate_procedure`,
+  `builder_directive_left_in_sql`; 2 warnings: `comment_runs_into_code`,
+  `unknown_procedure`), all synced into `DIAGNOSTIC_HINTS` in
+  `src/shared/sslStarterPack.ts`.
+- **SQL string detection defaults to `false`**
+  (`ssl.format.sql.detectSQLStrings: false`), so prose strings starting with
+  SQL verbs stay untouched while SQL passed directly to SQL functions or held
+  in a single-use local passed only to a SQL function still formats cleanly.
+  `wholeStyle()` in `src/shared/styleProfile.ts` matches this default, and
+  Style Profile bounds match v0.36.0 validation (`maxLineLength` `0..200`,
+  `blankLinesBetweenProcs` `0..3`).
+- **Classes in Go to Definition, Hover, References, Highlight, and
+  Completion:** `Me:`, `Base:`, single-class `oObj:`, `:INHERIT`, and
+  `CreateUdObject` resolve natively.
+- **Cross-file navigation, `:INCLUDE` rename, and flat-folder resolution:**
+  `textDocument/definition` and `workspace/symbol` return procedure name
+  ranges directly (the IDE drops its 0.35.0 `onItsName` definition workaround
+  under ADR 0060, keeping `openAtName` for Call Graph nodes); 2-part
+  `Category.Script` targets resolve by parent folder name outside
+  `Server Scripts/`; procedure rename now follows `:INCLUDE` callers; and
+  `window/showMessage` warnings from the server (such as rename calls left
+  behind) are surfaced directly as persistent notices in the IDE.
+- **Linear large-file scaling and `:BEGININLINECODE` isolation (D23/D24):**
+  inline-code bodies stay verbatim across formatting, checks, and navigation,
+  and large-file formatting/symbol/code-action paths run in linear time.

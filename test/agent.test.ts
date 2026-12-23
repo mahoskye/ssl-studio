@@ -58,15 +58,23 @@ test("lists local models first and never defaults to a paid one", async () => {
 	expect(models.find((m) => m.providerID === "openrouter")!.local).toBe(false);
 });
 
-test("opencode 2.3 and 2.5 are within the range", async () => {
-	const { agent } = make({ FAKE_VERSION: "2.5.1" });
-	expect(await agent.call("start", [])).toMatchObject({ state: "ready", version: "2.5.1" });
+test("accepts any opencode version without version gating (2.5, 2.6.7, 3.0, pre-release, dev)", async () => {
+	for (const ver of ["2.5.1", "2.6.7", "3.0.0", "2.7.0-beta.1", "dev"]) {
+		const { agent } = make({ FAKE_VERSION: ver });
+		expect(await agent.call("start", [])).toMatchObject({ state: "ready", version: ver });
+		agent.dispose();
+	}
 });
 
-test("refuses a version outside the range", async () => {
-	const { agent, events } = make({ FAKE_VERSION: "2.6.0" });
-	await expect(agent.call("start", [])).rejects.toThrow(/outside the supported range/);
-	expect(events.at(-1)).toMatchObject({ type: "status", data: { state: "failed" } });
+test("waits for staged model providers to finish loading before returning models", async () => {
+	const { agent } = make({ FAKE_VERSION: "2.6.7", FAKE_MODELS_AFTER_MS: "500" });
+	try {
+		const models = await agent.models();
+		expect(models.some((m) => m.providerID === "openrouter")).toBe(true);
+		expect(models.some((m) => m.providerID === "ollama" && m.local)).toBe(true);
+	} finally {
+		delete process.env.FAKE_MODELS_AFTER_MS;
+	}
 });
 
 test("a turn that reaches for an unguarded helper is interrupted", async () => {

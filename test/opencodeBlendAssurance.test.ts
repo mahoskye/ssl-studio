@@ -25,7 +25,6 @@ import type { AgentPermissionProfile } from "../src/shared/protocol";
 import { Agent, buildSessionPermissions, readLocalOpencodeServiceFile } from "../src/bun/agent";
 import { CustomizationsStore } from "../src/bun/customizations";
 import { dirs } from "../src/bun/paths";
-import { OPENCODE_RANGE } from "../src/bun/tools";
 
 const FAKE = join(import.meta.dir, "fake-opencode.ts");
 const tempDirs: string[] = [];
@@ -389,8 +388,7 @@ describe("ADR 0057 local opencode service discovery & runtime endpoints", () => 
 		expect(readLocalOpencodeServiceFile(bigPath)).toBeNull();
 	});
 
-	test("[REQ-01][REQ-04][CTR-01][CTR-02] private opencode v2.5.1 serves agents, commands, reload, and reasoning stream", async () => {
-		expect(OPENCODE_RANGE).toEqual({ min: "2.2.5", below: "2.6.0" });
+	test("[REQ-01][REQ-04][CTR-01][CTR-02] private opencode v2.5.1+ serves agents, commands, reload, and reasoning stream", async () => {
 		const root = makeTempDir("ssl-agent-251-");
 		const events: { type: string; data: any }[] = [];
 		const savedVersion = process.env.FAKE_VERSION;

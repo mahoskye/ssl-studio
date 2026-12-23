@@ -58,6 +58,26 @@ export const SERVER_DEFAULTS = {
 	inlayHints: { enabled: true, minParameterCount: 2 },
 };
 
+/** The same for the options that Settings has no field for, and that settings.json can hold. */
+const SERVER_DEFAULTS_UNLISTED = {
+	format: { sql: { indentSize: 4, maxLineLength: 90, detectSQLStrings: false } },
+	diagnostics: { hungarianPrefixes: ["a", "b", "d", "fn", "n", "o", "s", "v"], globals: [], rules: {}, endpointPatterns: [] },
+};
+
+type Plain = Record<string, unknown>;
+const isPlain = (value: unknown): value is Plain => typeof value === "object" && value !== null && !Array.isArray(value);
+const over = (base: Plain, top: Plain): Plain => {
+	const out: Plain = { ...base };
+	for (const [key, value] of Object.entries(top)) out[key] = isPlain(value) && isPlain(out[key]) ? over(out[key], value) : value;
+	return out;
+};
+
+/**
+ * `ssl` settings with every option in them. The server keeps the value an option had when a change leaves it out, so
+ * a change that takes something away (the "server" preset after "house", a folder with fewer settings) has to name it.
+ */
+export const wholeStyle = (ssl: Plain): Plain => over(over(SERVER_DEFAULTS, SERVER_DEFAULTS_UNLISTED), ssl);
+
 export type Field =
 	| { path: string; label: string; kind: "boolean" }
 	| { path: string; label: string; kind: "number"; min?: number; max?: number }
@@ -69,11 +89,11 @@ export const SECTIONS: { title: string; fields: Field[] }[] = [
 		fields: [
 			{ path: "format.indentStyle", label: "Indent with", kind: "choice", options: ["tab", "space"] },
 			{ path: "format.indentSize", label: "Indent size (spaces)", kind: "number", min: 1, max: 8 },
-			{ path: "format.maxLineLength", label: "Line length", kind: "number", min: 40, max: 240 },
+			{ path: "format.maxLineLength", label: "Line length (0 is off)", kind: "number", min: 0, max: 200 },
 			{ path: "format.operatorSpacing", label: "Spaces around operators", kind: "boolean" },
 			{ path: "format.commaSpacing", label: "Space after commas", kind: "boolean" },
 			{ path: "format.semicolonEnforcement", label: "Add missing semicolons", kind: "boolean" },
-			{ path: "format.blankLinesBetweenProcs", label: "Blank lines between procedures", kind: "number", min: 0, max: 4 },
+			{ path: "format.blankLinesBetweenProcs", label: "Blank lines between procedures", kind: "number", min: 0, max: 3 },
 			{ path: "format.blankLineBetweenBlocks", label: "Blank line around blocks", kind: "boolean" },
 			{ path: "format.blankLinesBetweenSections", label: "Blank line between sections", kind: "boolean" },
 			{ path: "format.maxConsecutiveBlankLines", label: "Most blank lines in a row", kind: "number", min: 0, max: 5 },

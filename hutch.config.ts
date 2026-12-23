@@ -20,6 +20,8 @@ export default {
 		start: `hutch electrobun prepare && bun scripts/assets.ts && ${vite} && hutch electrobun dev`,
 		web: `bun scripts/assets.ts && ${vite} && bun src/bun/web.ts`,
 		test: "bun test",
+		// Breaks the app on purpose, in a copy, and checks that a test notices (ADR 0061).
+		breaks: "bun scripts/breaks.ts",
 		// Runs the desktop app on the sample workspace, checks it, writes selftest.json, quits.
 		// Settings and history go to .selftest/, not the user's own. Fails when a check fails.
 		selftest: `hutch electrobun prepare && bun scripts/assets.ts && ${vite} && bun scripts/selftest.ts`,

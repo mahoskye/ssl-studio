@@ -17,6 +17,8 @@ node node_modules/typescript/bin/tsc --noEmit -p .
 node node_modules/vite/bin/vite.js build
 ```
 
+When `test/breaks.test.ts` says that a break no longer fits, the code it was written for has changed: look at the entry in `test/breaks.ts` again, then run `bun scripts/breaks.ts --changed` (ADR 0061, `ssl-studio-qa`).
+
 When adding UI surfaces or tinted tokens, also write unit tests covering pure logic and WCAG AA contrast across all 27 built-in themes in `src/shared/themes.ts`.
 
 ## Source-Invariant Test Map

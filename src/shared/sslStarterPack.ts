@@ -60,6 +60,8 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"SSL comments end at the FIRST semicolon; remove any ';' inside comment text (use ',' or '-' instead) and end the comment with a single ';'.",
 	comment_swallows_code:
 		"An unclosed '/*' comment is swallowing code on following lines; terminate the comment with ';' on the line where it belongs.",
+	comment_runs_into_code:
+		"Terminate the '/*' comment with its own ';' so it does not run into and silently swallow the following statement.",
 	c_style_comment_closer:
 		"SSL comments close with ';' alone, never '*/' or '; */'.",
 
@@ -74,6 +76,8 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"SSL :CLASS runs to the end of the file and has no :ENDCLASS; closer; remove :ENDCLASS;.",
 	unexpected_token:
 		"Check for a missing ';' statement terminator, unbalanced delimiters, or stray punctuation near this token.",
+	missing_semicolon:
+		"End every SSL statement (including the last statement in a file and each SQL data-source header directive) with a semicolon ';'.",
 	unterminated_string:
 		"Close the string literal with its matching delimiter (\", ', or ]) before the end of the statement.",
 	unclosed_block:
@@ -88,6 +92,8 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"Use == (exact comparison) or = inside :IF/:WHILE/:CASE conditions, never the := assignment operator.",
 	bare_logical_operator:
 		"SSL logical operators require dots: .AND., .OR., and .NOT. (never bare AND, OR, NOT).",
+	glued_logical_operator:
+		"Add a space before .AND., .OR., or .NOT. after an identifier, number, or colon keyword (SSL reads `nA.AND.nB` as one identifier).",
 	not_preferred_operator:
 		"Prefer != over <> or # for inequality in STARLIMS 12 SSL.",
 	invalid_operator_sequence:
@@ -124,6 +130,12 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"Align the variable's Hungarian prefix (s string, n numeric, b boolean, d date, a array, o object, fn code block, v variant) with the type assigned to it.",
 
 	// Calls, procedures & classes
+	duplicate_procedure:
+		"Give each :PROCEDURE a unique name (case-insensitive) within the file and its :INCLUDEd scripts.",
+	unknown_procedure:
+		"Verify the DoProc, ExecFunction, or method target exists in this script, class hierarchy, or workspace.",
+	unknown_method:
+		"Call only declared methods (or built-in object methods) on Me:; declare the method or fix the spelling.",
 	direct_procedure_call:
 		"Bare Name(...) calls built-in functions only; invoke same-file procedures with DoProc(\"Name\", {args}) or external scripts with ExecFunction(\"Category.Script.Name\", {args}).",
 	doproc_in_class:
@@ -230,8 +242,12 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"Declare every `@paramName` used in a SQL data source in its header `:PARAMETERS` list with an inline `:=` default.",
 	datasource_sql_question_placeholder:
 		"SQL data-source bodies use `@paramName` placeholders (declared in `:PARAMETERS`), not positional `?`.",
+	datasource_repeated_parameters:
+		"Combine all data-source parameters into a single `:PARAMETERS` statement at the top of the `.ds` file.",
 	builder_directive_outside_datasource:
 		"Data-source builder directives (:DSN, :TABLENAME, :NULLASBLANK, :INVARIANTDATECOLUMNS) are only valid in `.ds` files.",
+	builder_directive_left_in_sql:
+		"Write `:DSN`, `:TABLENAME`, and `:NULLASBLANK` once with `:=` and a single-word value ending in `;` (e.g. `:NULLASBLANK := false;`, not `.F.`).",
 };
 
 /** Canonical list of all starlims-lsp rule codes with built-in repair hints. */

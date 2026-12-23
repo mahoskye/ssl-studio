@@ -2120,6 +2120,50 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 		}
 	});
 
+	test("[REQ-05] installKeys guards Monaco against a stray newline after Enter in F2 rename or QuickPick", () => {
+		if (!shellKeysInstalled) {
+			installKeys();
+			shellKeysInstalled = true;
+		}
+		const monacoRoot = new MockElement("div", "monaco-editor");
+		const nativeEdit = new MockElement("div", "native-edit-context");
+		const renameBox = new MockElement("div", "monaco-editor rename-box");
+		const renameInput = new MockInputElement("input");
+		renameInput.className = "rename-input";
+		monacoRoot.appendChild(nativeEdit);
+		monacoRoot.appendChild(renameBox);
+		renameBox.appendChild(renameInput);
+
+		const dispatch = (type: string, evt: Record<string, any>) => {
+			let prevented = false;
+			let stopped = false;
+			const wrapped = {
+				...evt,
+				preventDefault: () => { prevented = true; },
+				stopPropagation: () => { stopped = true; },
+				stopImmediatePropagation: () => { stopped = true; },
+			};
+			for (const fn of [...(winListeners.get(type) ?? [])]) {
+				fn(wrapped);
+				if (stopped) break;
+			}
+			return { prevented, stopped };
+		};
+
+		// Enter in Monaco's F2 rename input suppresses the trailing beforeinput/keypress newline on .native-edit-context.
+		dispatch("keydown", { key: "Enter", code: "Enter", isComposing: false, keyCode: 13, target: renameInput, getModifierState: () => false });
+		const strayBeforeInput = dispatch("beforeinput", { inputType: "insertParagraph", data: null, target: nativeEdit });
+		expect(strayBeforeInput.prevented).toBe(true);
+		expect(strayBeforeInput.stopped).toBe(true);
+		const strayKeyPress = dispatch("keypress", { key: "Enter", target: nativeEdit });
+		expect(strayKeyPress.prevented).toBe(true);
+
+		// A genuine Enter directly on .native-edit-context disarms the guard immediately.
+		dispatch("keydown", { key: "Enter", code: "Enter", isComposing: false, keyCode: 13, target: nativeEdit, getModifierState: () => false });
+		const realBeforeInput = dispatch("beforeinput", { inputType: "insertParagraph", data: null, target: nativeEdit });
+		expect(realBeforeInput.prevented).toBe(false);
+	});
+
 	test("[REQ-01][REQ-02][REQ-03][KNOB-04][KNOB-06] C3-10: same-Primary reset clears bottomByMode & outline/palette memory, and Splitter cancel skips onDragEnd", async () => {
 		const wsMulti: Workspace = {
 			id: "/ws/team.ssl-workspace",

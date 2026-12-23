@@ -528,11 +528,11 @@ describe("version comparison and Agent startup / synchronous dispose", () => {
 		expect(compareVersions("2.10.0", "2.4.0")).toBeGreaterThan(0);
 	});
 
-	test("Agent rejects pre-release and dev versions instead of letting NaN bypass OPENCODE_RANGE", async () => {
-		for (const badVersion of ["2.2.0-beta", "2.2.5-beta", "dev"]) {
-			process.env.FAKE_VERSION = badVersion;
+	test("Agent accepts newer, pre-release, and dev opencode versions without version gating (ADR 0062)", async () => {
+		for (const ver of ["2.6.7", "2.7.0-beta.1", "dev"]) {
+			process.env.FAKE_VERSION = ver;
 			activeAgent = new Agent(() => {}, () => rootTmp, fakeOpencode);
-			await expect(activeAgent.call("start", [])).rejects.toThrow(/outside the supported range/);
+			expect(await activeAgent.call("start", [])).toMatchObject({ state: "ready", version: ver });
 			activeAgent.dispose();
 			activeAgent = undefined;
 		}
