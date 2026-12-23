@@ -7,6 +7,7 @@ import { activeEditor, lastActiveMarkdownPath } from "./editor/EditorGroup";
 import { formatFenceInModel, formatNonSslModel, hadRecentFormatError, languageName } from "./editor/languages";
 import { pickLanguageMode } from "./editor/languagePicker";
 import { displayEditorKey, editorKeysOf, editorTakesKey, liveTakesKey, markdownKeysNow } from "./editor/editorKeys";
+import { installEditorEnterGuard } from "./editor/enterGuard";
 import { editorCommandLabel, isEditorCommand, LIVE_EDITOR_COMMANDS, sentenceCase } from "../shared/editorKeymap";
 import { activeLiveEditor, isInMarkdownTextEditor, saveMarkdownSyncAnchor } from "./editor/liveBridge";
 import { linkWritten } from "../shared/docLinks";
@@ -894,6 +895,7 @@ const NOT_LISTED_FROM_THE_EDITOR = new Set([
 	"editor.action.gotoLine",
 	"editor.action.quickOutline",
 	"editor.action.formatDocument",
+	"editor.action.fixAll",
 	"editor.action.toggleHighContrast",
 	"editor.action.inspectTokens",
 ]);
@@ -1021,19 +1023,39 @@ export async function fixAllActiveSslDocument() {
 	if (res.cancelled || workspaceResetEpoch() !== startWsEpoch || model.isDisposed() || model.getVersionId() !== version) return;
 	if (state.lsp.state !== "running") return;
 	if (isPathReadOnly(path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
-	if (!res.edits.length) {
-		return notify(`No auto-fixable SSL issues found in ${displayName(path)}.`);
-	}
+	/** Still the text that was asked about, in the workspace it was asked in. */
+	const unchanged = () => workspaceResetEpoch() === startWsEpoch && !model.isDisposed() && model.getVersionId() === version;
 	const current = model.getValue();
-	const next = applyTextEdits(current, res.edits);
+	let next = applyTextEdits(current, res.edits);
 	if (next === current) {
-		return notify(`No auto-fixable SSL issues found in ${displayName(path)}.`);
+		const left = await problemsLeft(current, path);
+		if (unchanged()) notify(`No auto-fixable SSL issues found in ${displayName(path)}.${left}`);
+		return;
+	}
+	let count = Math.max(1, res.fixedCount);
+	// What the first fixes left or brought out. They are made in a copy, so that one undo takes back all of it.
+	const rest = await session.scratchFixAll(next, path).catch(() => null);
+	if (!unchanged() || state.lsp.state !== "running") return;
+	if (rest) {
+		next = rest.text;
+		count += rest.fixedCount;
 	}
 	if (!applyText(path, next)) {
 		return notify(`Could not apply SSL fixes to ${displayName(path)}.`, "error");
 	}
-	const count = Math.max(1, res.fixedCount);
-	notify(`Fixed ${count} auto-fixable SSL ${count === 1 ? "issue" : "issues"} in ${displayName(path)}.`);
+	notify(`Fixed ${count} auto-fixable SSL ${count === 1 ? "issue" : "issues"} in ${displayName(path)}.${await problemsLeft(next, path)}`);
+}
+
+/** The server gives no more problems of a file than this. */
+const PROBLEMS_GIVEN = 100;
+
+/** What Fix All ends on: how many problems of the text are for the developer. Nothing where that cannot be known. */
+async function problemsLeft(text: string, path: string): Promise<string> {
+	const found = await session.analyze(text, path).catch(() => null);
+	if (!found || found.timedOut) return "";
+	const count = found.diagnostics.length;
+	if (!count) return " No problems are left.";
+	return count === 1 ? " 1 problem is left to fix by hand." : ` ${count}${count >= PROBLEMS_GIVEN ? " or more" : ""} problems are left to fix by hand.`;
 }
 
 /** Runs a command by id. `remember` puts it among the recently used, for the command list. */
@@ -3041,9 +3063,12 @@ const NOT_THE_EDITORS_TEXT = "textarea:not(.inputarea):not(.ime-text-area)";
 
 /** When the code editor was given the first key of one of its two-key shortcuts, while it waits for the second. */
 let editorChordAt = 0;
+let stopEnterGuard: (() => void) | null = null;
 
 export function installKeys() {
 	setFocusFallback(focusEditor);
+	stopEnterGuard?.();
+	stopEnterGuard = typeof window !== "undefined" ? installEditorEnterGuard(window) : null;
 	// The code editor's own command list and "go to line" are the app's boxes at the top of the window, on the
 	// editor's keys too, as in VS Code (ADR 0044). A command registered again under its id is the one the editor runs.
 	monaco.editor.addCommand({ id: "editor.action.quickCommand", run: () => runCommand("command-palette") });

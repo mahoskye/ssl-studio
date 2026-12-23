@@ -3887,7 +3887,7 @@ export function AgentPanel() {
 			<div class="agent-status">
 				<span class={`dot ${agent.status.state}`} aria-hidden="true" />
 				<span>
-					{agent.status.state === "ready" ? `opencode ${agent.status.version}` : agent.status.state === "starting" ? "Starting opencode…" : agent.status.state === "failed" ? "opencode failed" : state.info?.opencode?.ok ? "opencode is not running" : state.info?.opencode?.version ? `opencode ${state.info.opencode.version} cannot be used` : "opencode not found"}
+					{agent.status.state === "ready" ? (agent.status.version ? `opencode ${agent.status.version}` : "opencode ready") : agent.status.state === "starting" ? "Starting opencode…" : agent.status.state === "failed" ? "opencode failed" : state.info?.opencode?.ok ? "opencode is not running" : state.info?.opencode?.version ? `opencode ${state.info.opencode.version} cannot be used` : "opencode not found"}
 				</span>
 				<span class="spacer" />
 				<button
@@ -3903,7 +3903,7 @@ export function AgentPanel() {
 							: "Private"}
 				</button>
 			</div>
-			{/* Why it is off, when it is there and cannot be used: a version outside the range the adapter was written for. */}
+			{/* Why it is off, when startup failed or the configured server URL / binary could not be used. */}
 			<Show when={agent.status.message || (state.info?.opencode && !state.info.opencode.ok && state.info.opencode.message)}>
 				<p class="agent-note warn">{agent.status.message || state.info?.opencode?.message}</p>
 			</Show>

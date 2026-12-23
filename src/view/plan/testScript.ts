@@ -266,7 +266,7 @@ function runTestsWrite(path: string, targeted: boolean, explicitNodeIds?: readon
 					if (isPathReadOnly(full, snapshot(state).workspace) || isPathReadOnly(path, snapshot(state).workspace)) {
 						throw new Error(readOnlyPlanMessage(path, `write ${file}`, full) ?? `${file} is in a read-only workspace folder.`);
 					}
-					if (!planOf(path)) await openFile(path);
+					if (!planOf(path)) await openFile(path, { duringReview: true });
 					if (!active()) return;
 					const now = await readScript(file, root);
 					if (!active()) return;

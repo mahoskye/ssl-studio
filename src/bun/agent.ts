@@ -27,7 +27,7 @@ import {
 	type OpencodeOverlayInput,
 } from "../shared/agentCustomizations";
 import { extractReplyParts, type AgentAskInput, type AgentRuntime, type AgentRuntimeConfig, type AgentSkillInfo } from "./agentRuntime";
-import { compareVersions, OPENCODE_RANGE, opencodeCommand, verbatim } from "./tools";
+import { opencodeCommand, verbatim } from "./tools";
 import { isLocalModelRef, LOCAL_PROVIDERS, parseModelRef } from "../shared/agentModels";
 import { createRedactedLineStream } from "../shared/outputChannels";
 import { redactSecrets } from "../shared/redact";
@@ -432,6 +432,8 @@ export class Agent implements AgentRuntime {
 	private startEpoch = 0;
 	private workspaceEpoch = 0;
 	private skillsWarm = false;
+	private modelsWarm = false;
+	private modelsUpdatedTimer?: ReturnType<typeof setTimeout>;
 	private sessions = new Set<string>();
 	private interactiveSessions = new Set<string>();
 	private pendingPermissions = new Map<string, Map<string, string>>();
@@ -529,6 +531,7 @@ export class Agent implements AgentRuntime {
 			this.options.mcpServers = undefined;
 			this.options.opencodeOverlay = undefined;
 			this.skillsWarm = false;
+			this.modelsWarm = false;
 			if (!this.options.serverUrl && !this.options.useBackgroundService && this.status.state !== "off") {
 				this.stop();
 			}
@@ -787,10 +790,8 @@ export class Agent implements AgentRuntime {
 				killQuietly(spawned, this.command);
 				throw new Error("opencode start cancelled.");
 			}
-			const version: string = info?.data?.version ?? info?.version;
-			if (!version || !(compareVersions(version, OPENCODE_RANGE.min) >= 0) || !(compareVersions(version, OPENCODE_RANGE.below) < 0)) {
-				throw new Error(`opencode ${version ?? "(unknown version)"} is outside the supported range ${OPENCODE_RANGE.min} to below ${OPENCODE_RANGE.below}.`);
-			}
+			const rawVersion = info?.data?.version ?? info?.version;
+			const version = typeof rawVersion === "string" && rawVersion.trim() ? rawVersion.trim() : undefined;
 			// Await initial SSE headers acceptance (with clean timer cleanup) before reporting ready.
 			let sseTimer: ReturnType<typeof setTimeout> | undefined;
 			let sseResult: { ok: boolean; nonRetryable?: boolean; error?: string } = { ok: false };
@@ -832,6 +833,11 @@ export class Agent implements AgentRuntime {
 		this.workspaceEpoch++;
 		this.starting = undefined;
 		this.skillsWarm = false;
+		this.modelsWarm = false;
+		if (this.modelsUpdatedTimer !== undefined) {
+			clearTimeout(this.modelsUpdatedTimer);
+			this.modelsUpdatedTimer = undefined;
+		}
 		this.base = "";
 		this.auth = "";
 		this.activeSecrets = [];
@@ -1106,6 +1112,20 @@ export class Agent implements AgentRuntime {
 	}
 
 	private dispatch(event: { type: string; data?: any }) {
+		if (event.type === "model.updated" || event.type === "provider.updated") {
+			this.modelsWarm = false;
+			if (this.modelsUpdatedTimer === undefined) {
+				const epoch = this.startEpoch;
+				this.modelsUpdatedTimer = setTimeout(() => {
+					this.modelsUpdatedTimer = undefined;
+					if (!this.disposed && this.startEpoch === epoch && this.status.state === "ready") {
+						this.emit("models.updated", {});
+					}
+				}, 200);
+				this.modelsUpdatedTimer.unref?.();
+			}
+			return;
+		}
 		const sessionID = event.data?.sessionID ?? event.data?.form?.sessionID ?? event.data?.request?.sessionID;
 		if (typeof sessionID !== "string" || !sessionID || !this.sessions.has(sessionID)) return;
 		const isInteractive = this.interactiveSessions.has(sessionID);
@@ -1268,6 +1288,7 @@ export class Agent implements AgentRuntime {
 	async reload(): Promise<boolean> {
 		if (this.disposed || this.status.state !== "ready" || !this.base) return false;
 		this.skillsWarm = false;
+		this.modelsWarm = false;
 		try {
 			await this.api("POST", "/api/location/reload");
 			return true;
@@ -1344,15 +1365,35 @@ export class Agent implements AgentRuntime {
 		const sEpoch = this.startEpoch;
 		const abortSignal = this.reqAbort?.signal;
 		const path = `/api/model${this.locationQuery()}`;
+		const wantedRef = parseModelRef(this.options.model)?.normalized;
+		const hasWanted = (raw: any[]) =>
+			!wantedRef ||
+			raw.some((m) => {
+				const p = String(m?.providerID ?? "").trim().toLowerCase();
+				const id = String(m?.modelID ?? m?.id ?? "").trim().toLowerCase();
+				return Boolean(p && id && `${p}/${id}` === wantedRef);
+			});
+		const providerSig = (raw: any[]) =>
+			[...new Set(raw.map((m) => String(m?.providerID ?? "").trim().toLowerCase()).filter(Boolean))].sort().join(",");
 		let list = ((await this.api("GET", path, undefined, undefined, abortSignal))?.data ?? []) as any[];
-		// opencode v2.5+ warms location models lazily after the first touch (~0.5-1.5s).
-		if (list.length === 0) {
+		// opencode v2.5+ loads built-in cloud providers first, then custom/local providers (~0.5-1.5s later).
+		// When cold-starting (empty first response) or waiting for a configured model, wait for the provider set to settle.
+		if (list.length === 0 || (!this.modelsWarm && !hasWanted(list))) {
 			const deadline = Date.now() + 2_500;
-			while (list.length === 0 && Date.now() < deadline && !this.disposed && this.startEpoch === sEpoch && !abortSignal?.aborted) {
+			let lastSig = providerSig(list);
+			let steadySince = Date.now();
+			while (Date.now() < deadline && !this.disposed && this.startEpoch === sEpoch && !abortSignal?.aborted) {
 				await abortableSleep(150, abortSignal);
 				list = ((await this.api("GET", path, undefined, undefined, abortSignal))?.data ?? []) as any[];
+				const sig = providerSig(list);
+				if (sig !== lastSig) {
+					lastSig = sig;
+					steadySince = Date.now();
+				}
+				if (list.length > 0 && hasWanted(list) && Date.now() - steadySince >= 400) break;
 			}
 		}
+		if (list.length > 0) this.modelsWarm = true;
 		// Models the user says run on their own machines, whatever the provider (case-insensitive, trimmed).
 		const own = new Set(
 			(this.options.ownModels ?? [])

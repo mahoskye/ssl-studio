@@ -3,6 +3,7 @@ import { flush } from "solid-js";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import * as oniguruma from "vscode-oniguruma";
 import { Registry } from "vscode-textmate";
 import { LspProcess } from "../src/bun/lsp";
@@ -150,6 +151,10 @@ function makeFakeModel(text: string, uriStr = "file:///ws/test.ssl", eol = "\n")
 		getEOL: () => eol,
 		getValue: () => value,
 		getLineCount: () => lines().length,
+		getFullModelRange: () => {
+			const ls = lines();
+			return new MockRange(1, 1, ls.length, (ls[ls.length - 1]?.length ?? 0) + 1);
+		},
 		getLinesContent: () => lines(),
 		getValueLength: () => value.length,
 		getLineMaxColumn: (lineNumber: number) => (lines()[lineNumber - 1]?.length ?? 0) + 1,
@@ -1422,16 +1427,16 @@ describe("A data source shown as SQL is still the server's to read (ADR 0038)", 
 // The server itself: what the notice above rests on.
 const pinned = pinnedServer();
 
-describe.skipIf(!pinned)(`starlims-lsp ${LSP_PIN}: a rename to a name it will not take is answered with nothing`, () => {
+describe.skipIf(!pinned)(`starlims-lsp ${LSP_PIN}: a rename to a name it will not take is refused with a reason`, () => {
 	const lsp = pinned ? formatter(pinned) : null;
 	afterAll(() => lsp?.stop());
 	const SCRIPT = [":PROCEDURE AddDays;", ":PARAMETERS dStart, nCount;", ":DECLARE dResult;", "dResult := dStart + nCount;", ":RETURN dResult;", ":ENDPROC;", ""].join("\n");
 	const onResult = { line: 3, character: 2 };
 
-	test("no edits and no reason, for a keyword, a built-in name and what is no name; edits for a name it takes", async () => {
-		// Should the server come to give a reason (an error with its words), this fails with them, and the app
-		// already says a failure's words: the notice then needs nothing but this test rewritten.
-		for (const name of ["IF", "Len", "NIL", "my-var", "1 bad name"]) expect([name, await lsp!.rename(SCRIPT, onResult, name)]).toEqual([name, null]);
+	test("refusal with reason for a keyword, a built-in name and what is no name; edits for a name it takes", async () => {
+		for (const name of ["IF", "Len", "NIL", "my-var", "1 bad name"]) {
+			await expect(lsp!.rename(SCRIPT, onResult, name)).rejects.toThrow(`cannot rename: '${name}' is not a name rename gives`);
+		}
 		const made = await lsp!.rename(SCRIPT, onResult, "dOut");
 		const edits = Object.values(made?.changes ?? {}).flat() as { newText: string }[];
 		expect(edits.length).toBe(3);
@@ -1464,6 +1469,7 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 	].join("\n");
 	const providers: Record<string, any> = {};
 	const opened: string[] = [];
+	const said: string[] = [];
 	let model: any;
 	let version = 1;
 	let undo = () => {};
@@ -1483,7 +1489,7 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 		const names = ["Hover", "SignatureHelp", "Definition", "Reference", "FoldingRange", "InlayHints", "CodeAction", "DocumentHighlight", "SelectionRange", "Rename"];
 		const registered = names.map((name) => [`register${name}Provider`, languages[`register${name}Provider`]] as const);
 		for (const name of names) languages[`register${name}Provider`] = (language: string, given: any) => (language === "ssl" && (providers[name] = given), { dispose() {} });
-		registerProviders();
+		registerProviders((text) => said.push(text));
 		for (const [name, was] of registered) languages[name] = was;
 
 		const { request, ensureModel, capabilities } = shared;
@@ -1543,6 +1549,37 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 		expect(await uses(false)).toEqual(["10:18-24"]);
 	});
 
+	test("in another file too, a call goes to the name of its procedure, where the callers are found from", async () => {
+		const { session: shared } = await import("../src/view/lsp/session");
+		const texts = {
+			Add: ":PROCEDURE First;\n	:RETURN 1;\n:ENDPROC;\n\n:PROCEDURE AddDays;\n	:RETURN 2;\n:ENDPROC;\n",
+			Use: ':PROCEDURE Use;\n	:RETURN ExecFunction("Dates.Add.AddDays");\n:ENDPROC;\n',
+		};
+		// On disk, which is where the server finds a script that another one calls.
+		const folder = mkdtempSync(join(tmpdir(), "ssl-follow-"));
+		for (const [name, text] of Object.entries(texts)) writeFileSync(join(folder, `${name}.ssl`), text);
+		const own = formatter(pinned!, undefined, pathToFileURL(folder).href);
+		const { request, ensureModel } = shared;
+		const models = Object.entries(texts).map(([name, text]) => makeFakeModel(text, pathToFileURL(join(folder, `${name}.ssl`)).href));
+		const named = (of: string) => models.find((each) => each.uri.toString().endsWith(`/${of.split("/").at(-1)}`));
+		try {
+			for (const each of models) await own.open(each.uri.toString(), each.getValue());
+			while ((await own.ask("ssl/callGraph", {})).indexing) await Bun.sleep(10);
+			(shared as any).request = own.ask;
+			shared.ensureModel = async (path) => named(path);
+			const [found] = await providers.Definition.provideDefinition(named("Use.ssl"), { lineNumber: 2, column: 35 });
+			expect([named(found.uri.toString()), spot(found.range)]).toEqual([models[0], "5:12-19"]);
+			const there = { lineNumber: found.range.startLineNumber, column: found.range.startColumn };
+			const callers = await providers.Reference.provideReferences(models[0], there, { includeDeclaration: false });
+			expect(callers.map((l: any) => [named(l.uri.toString()), l.range.startLineNumber])).toEqual([[models[1], 2]]);
+		} finally {
+			Object.assign(shared, { request, ensureModel });
+			own.stop();
+			for (const each of models) each.dispose();
+			rmSync(folder, { recursive: true, force: true });
+		}
+	});
+
 	test("each procedure folds", async () => {
 		const folds = await providers.FoldingRange.provideFoldingRanges(model);
 		expect(folds.map((f: any) => [f.start, f.end])).toEqual([
@@ -1567,7 +1604,111 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 		const { actions } = await fixesAtAnd();
 		expect(actions[0].title).toBe("Replace 'AND' with '.AND.'");
 		expect(actions[0].isPreferred).toBe(true);
-		expect(actions[0].edit.edits.map((e: any) => [spot(e.textEdit.range), e.textEdit.text])).toEqual([["11:20-23", ".AND."]]);
+		const taken = await providers.CodeAction.resolveCodeAction(actions[0]);
+		expect(taken.edit.edits.map((e: any) => [spot(e.textEdit.range), e.textEdit.text])).toEqual([["11:20-23", ".AND."]]);
+	});
+
+	test("a quick fix taken after the text changed is not made, and that is said", async () => {
+		const { actions } = await fixesAtAnd();
+		version++;
+		said.length = 0;
+		expect((await providers.CodeAction.resolveCodeAction(actions[0])).edit).toBeUndefined();
+		expect(said).toEqual(["The text has changed since “Replace 'AND' with '.AND.'” was offered. Nothing was changed: open the list of fixes again."]);
+	});
+
+	test("resolving source.fixAll returns minimal line edits instead of replacing the whole file", async () => {
+		const { session: shared } = await import("../src/view/lsp/session");
+		const origScratch = shared.scratchFixAll;
+		const { s, own } = await realSession();
+		try {
+			shared.scratchFixAll = s.scratchFixAll.bind(s);
+			const { actions } = await providers.CodeAction.provideCodeActions(model, model.getFullModelRange(), { only: "source.fixAll" });
+			const fixAll = actions.find((a: any) => a.kind?.startsWith("source.fixAll"));
+			expect(fixAll).toBeDefined();
+			const taken = await providers.CodeAction.resolveCodeAction(fixAll);
+			expect(taken.edit.edits.length).toBeGreaterThan(0);
+			for (const each of taken.edit.edits) {
+				expect(each.textEdit.range.startLineNumber).toBeGreaterThan(1);
+				expect(each.textEdit.range.endLineNumber).toBeLessThan(model.getLineCount());
+			}
+		} finally {
+			shared.scratchFixAll = origScratch;
+			own.stop();
+		}
+	});
+
+	/** A session of its own with the real server behind it, for what is more than one request. */
+	const realSession = async (settings: object = {}) => {
+		const { LspSession } = await import("../src/view/lsp/session");
+		const own = formatter(pinned!, settings);
+		const s = new LspSession();
+		const capabilities = await own.capabilities();
+		Object.assign(s as any, { client: { request: own.ask, notify: own.tell }, initialized: Promise.resolve(), readyFlag: true, root: "/ws", capabilities });
+		return { s, own };
+	};
+
+	test("Fix All goes on until nothing is left that it can mend", async () => {
+		const { s, own } = await realSession();
+		try {
+			const text = ":PROCEDURE Run;\n:RETURN Helper(Helper(1));\n:ENDPROC;\n\n:PROCEDURE Helper;\n:PARAMETERS nValue;\n:RETURN nValue;\n:ENDPROC;\n";
+			const once = await own.ask("textDocument/codeAction", { textDocument: { uri: (await own.open("file:///ws/Once.ssl", text), "file:///ws/Once.ssl") }, range: { start: { line: 0, character: 0 }, end: { line: 8, character: 0 } }, context: { diagnostics: [], only: ["source.fixAll"] } });
+			// Overlapping nested direct calls: the server fixes one layer per pass. When it fixes both at once, this test needs another text.
+			expect(applyTextEdits(text, once[0].edit.changes["file:///ws/Once.ssl"])).not.toContain('DoProc("Helper", {DoProc("Helper", {1})})');
+			expect(await s.scratchFixAll(text)).toEqual({ text: text.replace("Helper(Helper(1))", 'DoProc("Helper", {DoProc("Helper", {1})})'), fixedCount: 2 });
+		} finally {
+			own.stop();
+		}
+	});
+
+	test("a file is formatted in the style of its own folder, and the next one in the active folder's again", async () => {
+		const { s, own } = await realSession();
+		try {
+			s.sslSettings = () => ({ format: { indentStyle: "tab" } });
+			s.sslSettingsForUri = (of) => (of?.includes("/ws/two/") ? { format: { indentStyle: "space", indentSize: 2 } } : s.sslSettings());
+			s.configure();
+			const text = ":PROCEDURE Run;\n:RETURN 1;\n:ENDPROC;\n";
+			for (const folder of ["one", "two"]) await own.open(`file:///ws/${folder}/Run.ssl`, text);
+			const indent = async (folder: string) => {
+				const edits = await s.request("textDocument/formatting", { textDocument: { uri: `file:///ws/${folder}/Run.ssl` }, options: { tabSize: 4, insertSpaces: false } });
+				return /\n(\s*):RETURN/.exec(applyTextEdits(text, edits ?? []))![1];
+			};
+			// All at once, as Save All does it, and text that is in no editor (Copy for Designer).
+			expect(await Promise.all([indent("one"), indent("two"), indent("one"), indent("two")])).toEqual(["\t", "  ", "\t", "  "]);
+			expect(await s.formatText(text, { tabSize: 4, insertSpaces: false }, "Run.ssl", "/ws/two")).toContain("\n  :RETURN");
+			expect(await s.formatText(text, { tabSize: 4, insertSpaces: false }, "Run.ssl", "/ws/one")).toContain("\n\t:RETURN");
+		} finally {
+			own.stop();
+		}
+	});
+
+	test("a style that is taken away is gone from the server, which then answers as one that never had it", async () => {
+		const { HOUSE_STYLE } = await import("../src/shared/styleProfile");
+		const text = ':PROCEDURE Run;\n:DECLARE total;\n\n\n\ntotal := 1; /* a note */;\nRunSQL("select a from b where c = 1");\n:RETURN "select SAMPLE_ID, STATUS, PRIORITY, RECEIVED_ON from DEMO_SAMPLES where STATUS = ? and PRIORITY = ? order by RECEIVED_ON";\n:ENDPROC;\n';
+		const answers = async ({ s, own }: Awaited<ReturnType<typeof realSession>>) => [
+			await s.formatText(text, { tabSize: 4, insertSpaces: false }),
+			(await own.ask("textDocument/codeAction", { textDocument: { uri: (await own.open("file:///ws/Run.ssl", text), "file:///ws/Run.ssl") }, range: { start: { line: 0, character: 0 }, end: { line: 9, character: 0 } }, context: { diagnostics: [] } })).map((a: any) => a.title),
+		];
+		const [fresh, after] = [await realSession(), await realSession(HOUSE_STYLE)];
+		try {
+			const plain = await answers(fresh);
+			expect(plain[0]).toContain(':RETURN "select SAMPLE_ID, STATUS, PRIORITY, RECEIVED_ON from DEMO_SAMPLES where STATUS = ? and PRIORITY = ? order by RECEIVED_ON";');
+			expect(await answers({ ...after, own: after.own })).not.toEqual(plain);
+			after.s.sslSettings = () => ({});
+			after.s.configure();
+			expect(await answers(after)).toEqual(plain);
+		} finally {
+			fresh.own.stop();
+			after.own.stop();
+		}
+	});
+
+	test("a window/showMessage warning from the language server reaches onShowMessage", async () => {
+		const { LspSession } = await import("../src/view/lsp/session");
+		const s = new LspSession();
+		const shown: { message: string; level: string }[] = [];
+		s.onShowMessage = (message, level) => shown.push({ message, level });
+		(s as any).client.receive(JSON.stringify({ jsonrpc: "2.0", method: "window/showMessage", params: { type: 2, message: "Rename left 2 calls of Total as written." } }));
+		expect(shown).toEqual([{ message: "Rename left 2 calls of Total as written.", level: "warn" }]);
 	});
 
 	test("an answer about a text that has changed since is dropped: its places are no longer these", async () => {

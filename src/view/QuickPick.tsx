@@ -16,7 +16,7 @@ import { Modal } from "./modal";
 import { isPlanPath } from "./plan/model";
 import { fileTier, filterCommands, isScript, matchWords, orderCommands, rankSymbols } from "./quickRank";
 import { csvColumns, mdSections, planStages, symbols as fileSymbols } from "./panels/Objects";
-import { activeDoc, activePath, canonical, documents, isInsideWorkspace, isPathReadOnly, markdownMode, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, canonical, documents, isInsideWorkspace, isPathReadOnly, markdownMode, onWorkspaceFullReset, openAtName, openFile, relativeInWorkspace, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { docs, isMarkdown, isTable } from "./project";
 import { csvDelimiterForPath, parseCsv } from "../shared/csv";
 import { findHeadingLine } from "../shared/markdownEdit";
@@ -577,7 +577,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 					label: s.name,
 					detail: `${s.containerName ? s.containerName + " · " : ""}${rel(path)}`,
 					readOnly: isPathReadOnly(path),
-					run: () => void openFile(path, { reveal: { line: r.start.line + 1, column: r.start.character + 1 } }),
+					run: () => void (r.start.character > 0 ? openFile(path, { reveal: { line: r.start.line + 1, column: r.start.character + 1 } }) : openAtName(path, r.start.line + 1)),
 				};
 			});
 

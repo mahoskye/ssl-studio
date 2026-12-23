@@ -621,8 +621,8 @@ describe("Backend & Shared Spec Contracts (CTR-01..14, ERR-01..12, KNOB-05/07)",
 		for (let i = 0; i < bytes.length; i += 7) read(bytes.subarray(i, i + 7));
 		expect(received).toEqual([valid1, valid2]);
 
-		// CTR-02 & KNOB-05: pinned 0.35.0 and configured lspPath first in search order.
-		expect(LSP_PIN).toBe("0.35.0");
+		// CTR-02 & KNOB-05: pinned 0.36.0 and configured lspPath first in search order.
+		expect(LSP_PIN).toBe("0.36.0");
 		const candidates = lspCandidates("/custom/starlims-lsp");
 		expect(candidates[0]).toBe("/custom/starlims-lsp");
 

@@ -10,6 +10,7 @@ import { LspClient } from "./client";
 import { applyTextEdits, FORMAT_WHOLE_UP_TO, formattedParts, selectedLines, smallEdits, trimEdit, typedLead } from "./edits";
 import { decodeNameTokens, isDataSourceName, sanitizeLexTokens, type LexToken, type NameToken } from "../../shared/lexicalTokens";
 import { isSqlLanguage } from "../../shared/format";
+import { wholeStyle } from "../../shared/styleProfile";
 import { splitLogLines } from "../../shared/outputChannels";
 import { baseName, hasControlChars, hasDotGitSegment, hasScratchSegment } from "../../shared/paths";
 
@@ -263,20 +264,29 @@ export class LspSession {
 	onLog: (line: string, level?: "info" | "warn" | "error") => void = () => {};
 	/** Optional batched sink for multi-line LSP messages so bursts commit in a single store update. */
 	onLogBatch?: (lines: string[], level?: "info" | "warn" | "error") => void;
+	/** Optional sink for `window/showMessage` notifications shown directly to the user (e.g. rename warnings). */
+	onShowMessage: (message: string, level: "info" | "warn" | "error") => void = () => {};
 
 	constructor() {
 		this.client.on("textDocument/publishDiagnostics", (params) => this.publish(params));
+		const levelOf = (params: any): "info" | "warn" | "error" => {
+			const type = Number(params?.type ?? 3);
+			return type === 1 ? "error" : type === 2 ? "warn" : "info";
+		};
 		const onServerMsg = (params: any) => {
 			if (typeof params?.message !== "string") return;
 			const lines = splitLogLines(params.message);
 			if (!lines.length) return;
-			const type = Number(params?.type ?? 3);
-			const level = type === 1 ? "error" : type === 2 ? "warn" : "info";
+			const level = levelOf(params);
 			if (this.onLogBatch) this.onLogBatch(lines, level);
 			else for (const line of lines) this.onLog(line, level);
 		};
 		this.client.on("window/logMessage", onServerMsg);
-		this.client.on("window/showMessage", onServerMsg);
+		this.client.on("window/showMessage", (params: any) => {
+			onServerMsg(params);
+			if (typeof params?.message !== "string" || !params.message.trim()) return;
+			this.onShowMessage(params.message.trim(), levelOf(params));
+		});
 		this.client.onRequest("workspace/configuration", (params) =>
 			(params?.items ?? []).map((item: { scopeUri?: string; section?: string }) => {
 				const ssl = this.sslSettingsForUri ? this.sslSettingsForUri(item.scopeUri) : this.sslSettings();
@@ -391,6 +401,7 @@ export class LspSession {
 		const workspaceFolders = this.folders.map((f) => ({ uri: monaco.Uri.file(f.path).toString(), name: f.name }));
 		const myEpoch = ++this.epoch;
 		this.readyFlag = false;
+		this.styleSent = wholeStyle(this.sslSettings());
 		this.resetVersions();
 		this.initialized = (async () => {
 			try {
@@ -531,25 +542,34 @@ export class LspSession {
 	async scratchFixAll(text: string, name = "text.ssl"): Promise<{ text: string; fixedCount: number }> {
 		await this.ready();
 		const myEpoch = this.epoch;
+		const given = text;
+		let count = 0;
 		const ending = (SCRATCH_EXT.exec(name)?.[1] ?? ".ssl").toLowerCase();
 		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/fixall-${++this.scratchCount}${ending}`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
 		try {
-			const lines = text.split("\n");
-			const lastLineIdx = Math.max(0, lines.length - 1);
-			const lastLineLen = (lines[lastLineIdx] ?? "").replace(/\r$/, "").length;
-			const raw = await this.client.request("textDocument/codeAction", {
-				textDocument: { uri },
-				range: { start: { line: 0, character: 0 }, end: { line: lastLineIdx, character: lastLineLen } },
-				context: { diagnostics: [], only: ["source.fixAll"] },
-			});
-			if (this.epoch !== myEpoch || !this.readyFlag) {
-				return { text, fixedCount: 0 };
+			// Asked again while it finds more: of two fixes that touch, the server makes one at a time, and one can
+			// bring out another. The limit is for fixes that would undo each other.
+			for (let pass = 1; pass <= FIX_ALL_PASSES; pass++) {
+				const lines = text.split("\n");
+				const lastLineIdx = Math.max(0, lines.length - 1);
+				const lastLineLen = (lines[lastLineIdx] ?? "").replace(/\r$/, "").length;
+				const raw = await this.client.request("textDocument/codeAction", {
+					textDocument: { uri },
+					range: { start: { line: 0, character: 0 }, end: { line: lastLineIdx, character: lastLineLen } },
+					context: { diagnostics: [], only: ["source.fixAll"] },
+				});
+				if (this.epoch !== myEpoch || !this.readyFlag) {
+					return { text: given, fixedCount: 0 };
+				}
+				const { edits, fixedCount } = pickSourceFixAllResult(raw, uri);
+				const next = edits.length ? applyTextEdits(text, edits) : text;
+				if (next === text) break;
+				count += Math.max(1, fixedCount);
+				text = next;
+				this.client.notify("textDocument/didChange", { textDocument: { uri, version: pass + 1 }, contentChanges: [{ text }] });
 			}
-			const { edits, fixedCount } = pickSourceFixAllResult(raw, uri);
-			if (!edits.length) return { text, fixedCount: 0 };
-			const next = applyTextEdits(text, edits);
-			return { text: next, fixedCount: next === text ? 0 : Math.max(1, fixedCount) };
+			return { text, fixedCount: text === given ? 0 : count };
 		} finally {
 			if (this.epoch === myEpoch && this.readyFlag) {
 				this.client.notify("textDocument/didClose", { textDocument: { uri } });
@@ -621,7 +641,29 @@ export class LspSession {
 
 	/** Sends a changed style profile; the server re-checks open documents. */
 	configure() {
-		if (this.readyFlag) this.client.notify("workspace/didChangeConfiguration", { settings: { ssl: this.sslSettings() } });
+		if (!this.readyFlag) return;
+		this.styleSent = wholeStyle(this.sslSettings());
+		this.client.notify("workspace/didChangeConfiguration", { settings: { ssl: this.styleSent } });
+	}
+
+	/** The settings the server has now: those it was started with, or last sent. */
+	private styleSent: Record<string, unknown> = {};
+
+	/**
+	 * Asks for a format in the style of the folder the document is in. The server has one set of settings, those of
+	 * the active file's folder, and a save of everything formatted each file by them. Where the document's own differ
+	 * they are sent just before the request, and the others put back just after it. The server takes what it is sent
+	 * in order, so all three go at once, and no other request comes between.
+	 */
+	private inStyleOf<T>(uri: string, ask: () => Promise<T>): Promise<T> {
+		const send = (format: unknown) => this.client.notify("workspace/didChangeConfiguration", { settings: { ssl: { format } } });
+		const own = this.sslSettingsForUri && wholeStyle(this.sslSettingsForUri(uri)).format;
+		const now = this.styleSent.format;
+		if (!own || !now || JSON.stringify(own) === JSON.stringify(now)) return ask();
+		send(own);
+		const answer = ask();
+		send(now);
+		return answer;
 	}
 
 	private scratchWaiters = new Map<string, (diagnostics: any[] | null) => void>();
@@ -763,7 +805,8 @@ export class LspSession {
 		const uri = monaco.Uri.file(`${baseRoot}/.ssl-studio/format-${++this.scratchCount}${ending}`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
 		try {
-			const edits = ((await this.client.request("textDocument/formatting", { textDocument: { uri }, options })) ?? []) as { range: Range; newText: string }[];
+			const ask = () => this.client.request("textDocument/formatting", { textDocument: { uri }, options });
+			const edits = ((await (folderRoot ? this.inStyleOf(uri, ask) : ask())) ?? []) as { range: Range; newText: string }[];
 			return applyTextEdits(text, edits);
 		} finally {
 			if (this.epoch === myEpoch && this.readyFlag) this.client.notify("textDocument/didClose", { textDocument: { uri } });
@@ -911,7 +954,9 @@ export class LspSession {
 
 	async request<T = any>(method: string, params: unknown): Promise<T> {
 		await this.ready();
-		return this.client.request<T>(method, params);
+		const ask = () => this.client.request<T>(method, params);
+		const uri = method === "textDocument/formatting" || method === "textDocument/rangeFormatting" ? (params as any)?.textDocument?.uri : undefined;
+		return uri ? this.inStyleOf(uri, ask) : ask();
 	}
 
 	/** The server's last answer for a document's symbols, by the document and its version. */
@@ -933,6 +978,22 @@ export class LspSession {
 			children: (s.children ?? []).map(convert),
 		});
 		return (await this.documentSymbolAnswer(model)).map(convert);
+	}
+
+	/**
+	 * Where the name is of the procedure whose statement is on a line (from 1), by the document's symbols.
+	 * The call graph points at a procedure by its line alone; from column 1 there is nothing to rename, and no callers are found.
+	 */
+	async nameOnLine(model: monaco.editor.ITextModel, line: number): Promise<monaco.IRange | null> {
+		const find = (symbols: any[]): any => {
+			for (const symbol of symbols) {
+				if (NAMED_KINDS.has(symbol.kind) && symbol.selectionRange?.start.line === line - 1) return symbol;
+				const inside = find(symbol.children ?? []);
+				if (inside) return inside;
+			}
+		};
+		const found = find(await this.documentSymbolAnswer(model));
+		return found ? toRange(found.selectionRange) : null;
 	}
 
 	/** The server's own answer for a document's symbols, asked once for each version of it. */
@@ -974,7 +1035,7 @@ export class LspSession {
 		const loose: WorkspaceSymbol[] = [];
 		const collect = (uri: string, symbols: any[]) => {
 			for (const symbol of symbols ?? []) {
-				if (symbol.kind === 12 || symbol.kind === 6) loose.push({ name: symbol.name, kind: symbol.kind, location: { uri, range: symbol.range } });
+				if (symbol.kind === 12 || symbol.kind === 6) loose.push({ name: symbol.name, kind: symbol.kind, location: { uri, range: symbol.selectionRange ?? symbol.range } });
 				else collect(uri, symbol.children);
 			}
 		};
@@ -1147,6 +1208,9 @@ function isServed(model: monaco.editor.ITextModel) {
 }
 const doc = (model: monaco.editor.ITextModel) => ({ textDocument: { uri: model.uri.toString() } });
 const quiet = <T>(work: Promise<T>, fallback: T) => work.catch(() => fallback);
+
+/** The protocol's numbers for a method, a constructor and a function. */
+const NAMED_KINDS = new Set([6, 9, 12]);
 
 async function locations(result: any, startEpoch = session.currentEpoch): Promise<monaco.languages.Location[]> {
 	const list = Array.isArray(result) ? result : result ? [result] : [];
@@ -1353,6 +1417,9 @@ function collectWorkspaceChanges(edit: any): [string, { range: Range; newText: s
 	return null;
 }
 
+/** How often Fix All asks for more at most. */
+const FIX_ALL_PASSES = 10;
+
 /** Extracts atomic same-document text edits for `targetUri` from a `source.fixAll` response array. */
 export function pickSourceFixAllResult(raw: unknown, targetUri: string): { edits: { range: Range; newText: string }[]; fixedCount: number } {
 	if (!Array.isArray(raw)) return { edits: [], fixedCount: 0 };
@@ -1409,7 +1476,7 @@ export function translateLspCodeActions(
 				break;
 			}
 			for (const e of list) {
-				workspaceEdits.push({ resource: model.uri, textEdit: { range: model.validateRange(toRange(e.range)), text: e.newText }, versionId: undefined });
+				workspaceEdits.push({ resource: model.uri, textEdit: { range: model.validateRange(toRange(e.range)), text: e.newText }, versionId: model.getVersionId() });
 			}
 		}
 		if (unsafe || !workspaceEdits.length) continue;
@@ -1732,9 +1799,35 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 			};
 		},
 	});
+	/** The edits of the fixes on offer, and the text they were made for. The editor asks for them when one is taken. */
+	const offered = new WeakMap<monaco.languages.CodeAction, { model: monaco.editor.ITextModel; version: number; edit?: monaco.languages.WorkspaceEdit }>();
 	monaco.languages.registerCodeActionProvider(
 		"ssl",
 		{
+			// The file can be read again from disk, or changed by the agent, while the list of fixes is open. The edit
+			// was then made where the text used to be.
+			async resolveCodeAction(action) {
+				const offer = offered.get(action);
+				if (!offer) return action;
+				const { model, version } = offer;
+				const changed = () => model.isDisposed() || model.getVersionId() !== version;
+				let edit = offer.edit;
+				if (!changed() && action.kind?.startsWith("source.fixAll")) {
+					// The editor's own Fix All: all of it, as minimal line edits so the cursor stays put.
+					const all = await session.scratchFixAll(model.getValue(), model.uri.path).catch(() => null);
+					if (all && !changed() && all.text !== model.getValue()) {
+						const minimal = toMinimalEdits(model, [{ range: toLspRange(model.getFullModelRange()), newText: all.text }]);
+						if (minimal.length) {
+							edit = { edits: minimal.map((textEdit) => ({ resource: model.uri, textEdit, versionId: version })) };
+						}
+					}
+				}
+				if (changed()) {
+					tell(`The text has changed since “${action.title}” was offered. Nothing was changed: open the list of fixes again.`);
+					return action;
+				}
+				return { ...action, edit };
+			},
 			async provideCodeActions(model, range, context, token) {
 				const empty = { actions: [] as monaco.languages.CodeAction[], dispose() {} };
 				if (token?.isCancellationRequested || !isServed(model) || model.isDisposed() || !session.supportsCodeActions()) return empty;
@@ -1754,10 +1847,11 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 				);
 				if (token?.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version || session.currentEpoch !== startEpoch) return empty;
 				if (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath)) return empty;
-				return {
-					actions: translateLspCodeActions(raw, model, session.isPathReadOnly),
-					dispose() {},
-				};
+				const actions = translateLspCodeActions(raw, model, session.isPathReadOnly).map(({ edit, ...action }) => {
+					offered.set(action, { model, version, edit });
+					return action;
+				});
+				return { actions, dispose() {} };
 			},
 		},
 		{ providedCodeActionKinds: ["quickfix", "source.fixAll"] },

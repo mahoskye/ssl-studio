@@ -1233,7 +1233,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 		(sessionMod.session.client as any).request = async (method: string) => {
 			if (method === "initialize") {
 				return {
-					serverInfo: { name: "starlims-lsp", version: "0.35.0" },
+					serverInfo: { name: "starlims-lsp", version: "0.36.0" },
 					capabilities: { experimental: { ssl: { callGraph: 1, syntaxTree: 1 } } },
 				};
 			}

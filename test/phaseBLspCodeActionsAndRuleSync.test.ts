@@ -447,7 +447,6 @@ describe("ADR 0059: DIAGNOSTIC_HINTS 1:1 sync with starlims-lsp canonical rule c
 			"equals_string_prefix",
 			"unqualified_class_field",
 			"legacy_error_resume",
-			"missing_semicolon",
 		]) {
 			expect(diagnosticFixHint(oldWrong)).toBeNull();
 		}
@@ -474,6 +473,14 @@ describe("ADR 0059: DIAGNOSTIC_HINTS 1:1 sync with starlims-lsp canonical rule c
 			"deprecated_keyword",
 			"mixed_error_handling_families",
 			"comment_termination",
+			"comment_runs_into_code",
+			"missing_semicolon",
+			"glued_logical_operator",
+			"duplicate_procedure",
+			"unknown_procedure",
+			"unknown_method",
+			"datasource_repeated_parameters",
+			"builder_directive_left_in_sql",
 			"endfor_invalid",
 			"endclass_invalid",
 			"sql_injection",
@@ -748,7 +755,7 @@ describe("ADR 0059: capability gating, single-doc safety & LSP 3.16 -> Monaco tr
 describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll & provider cancellation/clamping", () => {
 	test("[P2-1] LspSession.handleDown() (reset / server crash) clears stale capabilities and server info", () => {
 		const s = new LspSession();
-		s.server = { name: "starlims-lsp", version: "0.35.0" };
+		s.server = { name: "starlims-lsp", version: LSP_PIN };
 		s.capabilities = {
 			codeActionProvider: { codeActionKinds: ["quickfix", "source.fixAll"] },
 			documentHighlightProvider: true,
@@ -861,8 +868,9 @@ describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll 
 		];
 		const fixed = await s.scratchFixAll(":if bOk;\n", "sample.ssl");
 		expect(fixed).toEqual({ text: ":IF bOk;\n", fixedCount: 1 });
-		expect(notices.map((n) => n.method)).toEqual(["textDocument/didOpen", "textDocument/didClose"]);
-		expect(notices[0]!.uri).toBe(notices[1]!.uri);
+		// Told of the text with the fixes in, and asked once more.
+		expect(notices.map((n) => n.method)).toEqual(["textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"]);
+		expect(new Set(notices.map((n) => n.uri)).size).toBe(1);
 
 		// 2. Request rejection MUST still send didClose in finally!
 		notices.length = 0;
@@ -1194,6 +1202,7 @@ describe("ADR 0059: ReviewView Quick Fix behavioral mount, check refresh, Comman
 
 		const origFixAllEdits = session.fixAllEdits.bind(session);
 		const origSupportsFixAll = session.supportsFixAll.bind(session);
+		const { scratchFixAll, analyze } = session;
 		const prevLsp = snapshot(state).lsp;
 		const prevWs = snapshot(state).workspace;
 		const prevGroups = JSON.parse(JSON.stringify(snapshot(state).groups));
@@ -1239,11 +1248,24 @@ describe("ADR 0059: ReviewView Quick Fix behavioral mount, check refresh, Comman
 					edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: ":IF" }],
 				};
 			};
+			// What the first fixes brought out is mended with them, and the notice says what is left.
+			(session as any).scratchFixAll = async (text: string) => ({ text: text.replace(":ENDIF;", ":ENDIF; /* 2;"), fixedCount: 1 });
+			(session as any).analyze = async (text: string) => ({ diagnostics: text.includes("/* 2;") ? [{}, {}, {}] : [], symbols: [], timedOut: false });
 			await fixAllActiveSslDocument();
 			flush();
 			expect(awaitedFixAll).toBe(true);
-			expect(sslModel.getValue()).toBe(":IF bOk;\n:ENDIF;\n");
-			expect(lastNotice()).toContain("Fixed 1 auto-fixable SSL issue");
+			expect(sslModel.getValue()).toBe(":IF bOk;\n:ENDIF; /* 2;\n");
+			expect(lastNotice()).toBe("Fixed 2 auto-fixable SSL issues in demo.ssl. 3 problems are left to fix by hand.");
+
+			// Nothing to mend by itself is not the same as nothing wrong. An answer that did not come is not counted.
+			(session as any).fixAllEdits = async () => ({ edits: [], fixedCount: 0 });
+			await fixAllActiveSslDocument();
+			flush();
+			expect(lastNotice()).toBe("No auto-fixable SSL issues found in demo.ssl. 3 problems are left to fix by hand.");
+			(session as any).analyze = async () => ({ diagnostics: [], symbols: [], timedOut: true });
+			await fixAllActiveSslDocument();
+			flush();
+			expect(lastNotice()).toBe("No auto-fixable SSL issues found in demo.ssl.");
 
 			// 2. Cancelled mid-flight (edit or restart) exits silently with ZERO false "No auto-fixable SSL issues found" notice!
 			const beforeCount = snapshot(state).messages.length;
@@ -1288,6 +1310,7 @@ describe("ADR 0059: ReviewView Quick Fix behavioral mount, check refresh, Comman
 		} finally {
 			(session as any).fixAllEdits = origFixAllEdits;
 			(session as any).supportsFixAll = origSupportsFixAll;
+			Object.assign(session, { scratchFixAll, analyze });
 			documents.delete(scriptPath);
 			documents.delete(roPath);
 			documents.delete(mdPath);

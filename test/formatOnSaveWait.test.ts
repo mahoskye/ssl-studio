@@ -11,6 +11,7 @@ import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import {
 	FORMAT,
 	FORMATTED,
+	FakeRange,
 	PROCEDURE,
 	SILENT,
 	TYPED,
@@ -19,12 +20,14 @@ import {
 	connectTestRpc,
 	dirty,
 	disconnectTestRpc,
+	documents,
 	files,
 	formatOnSaveWait,
 	formatsTheLine,
 	handshake,
 	lsp,
 	openChanged,
+	openFile,
 	pushed,
 	readsRanges,
 	resetAll,
@@ -118,7 +121,7 @@ describe("a save does not wait on a language server that does not answer", () =>
 		expect(first.result).toBe(true);
 		expect(first.ms).toBeGreaterThanOrEqual(LONG - 20);
 		expect(files.written.map((w) => w.text)).toEqual([`${TYPED}\n${PROCEDURE}`]);
-		expect(asked("textDocument/documentSymbol").length).toBe(1);
+		expect(asked(FORMAT).length).toBe(1);
 		const once = said();
 		expect(once.length).toBe(1);
 
@@ -202,6 +205,49 @@ describe("a save does not wait on a language server that does not answer", () =>
 		expect(await save(path)).toBe(true);
 		expect(files.written.at(-1)!.text).toBe(`nTotal:=2;\n${FORMATTED}\n${PROCEDURE}`);
 		expect(asked(FORMAT).length).toBe(before);
+	});
+
+	test("format on save formats only the lines modified since last save, leaving untouched lines in the same procedure intact", async () => {
+		const path = "/ws/SameProc.ssl";
+		const savedOnDisk = [
+			":PROCEDURE Demo;",
+			"\t:DECLARE nA, nB;",
+			"\tnA:=1 ;",
+			"\tnB   :=   2 ;",
+			"\t:RETURN nA + nB;",
+			":ENDPROC;",
+			"",
+		].join("\n");
+		const afterEdit = savedOnDisk.replace("\tnA:=1 ;", "\tnA:=10 ;");
+		const wholeFormatted = [
+			":PROCEDURE Demo;",
+			"\t:DECLARE nA, nB;",
+			"\tnA := 10;",
+			"\tnB := 2;",
+			"\t:RETURN nA + nB;",
+			":ENDPROC;",
+			"",
+		].join("\n");
+		files.disk.set(path, { text: savedOnDisk, mtime: 1 });
+		await serverRuns((request) =>
+			request.method === "initialize"
+				? handshake
+				: request.method === FORMAT
+					? [{ range: { start: { line: 0, character: 0 }, end: { line: 6, character: 0 } }, newText: wholeFormatted }]
+					: SILENT,
+		);
+		await session.waitReady();
+		await openFile(path);
+		readsRanges(path);
+		// Edit only line 3 (`nA:=1 ;` -> `nA:=10 ;`), leaving messy line 4 (`nB   :=   2 ;`) in the same procedure untouched.
+		(documents.get(path)!.model as any).pushEditOperations([], [{ range: new FakeRange(3, 1, 3, 9), text: "\tnA:=10 ;" }], () => null);
+		flush();
+		expect(textOf(path)).toBe(afterEdit);
+
+		expect(await save(path)).toBe(true);
+		const written = files.written.at(-1)!.text;
+		expect(written).toContain("\tnA := 10;");
+		expect(written).toContain("\tnB   :=   2 ;");
 	});
 
 	test("“Save all” over a silent server waits the long time once, not once for every file", async () => {

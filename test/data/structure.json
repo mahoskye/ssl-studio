@@ -1,5 +1,5 @@
 {
- "server": "0.35.0",
+ "server": "0.36.0",
  "files": {
   "Regions.ssl": {
    "text": "/********************************************************************************\nDescription.. : Spike fixture: regions, procedures and control flow.\nParameters... : -\nReturns...... : -\nAuthor....... :\nDate......... : 2026-10-31\n********************************************************************************\n_______________________________________________________________________________\nModification. :\nAuthor....... :\nDate......... :\n_______________________________________________________________________________\n********************************************************************************/;\n\n/* region Validation;\n\n/*\n    Checks that a sample id is present and well formed.\n\n    sSampleId - the id to check\n    Returns .T. when the id is usable\n;\n:PROCEDURE IsUsableId;\n:PARAMETERS sSampleId;\n:DEFAULT sSampleId, \"\";\n\n:IF Empty(sSampleId);\n    :RETURN .F.;\n:ENDIF;\n\n:RETURN Len(sSampleId) <= 20;\n:ENDPROC;\n\n/* endregion;\n\n/* region Labels;\n\n/*\n    The label text for a status code.\n\n    nStatus - the status code\n    Returns the label\n;\n:PROCEDURE StatusLabel;\n:PARAMETERS nStatus;\n\n:DECLARE sLabel;\n\n:BEGINCASE;\n:CASE nStatus == 1;\n    sLabel := \"Logged\";\n:CASE nStatus == 2;\n    sLabel := \"Released\";\n:OTHERWISE;\n    sLabel := \"Unknown\";\n:ENDCASE;\n\n:RETURN sLabel;\n:ENDPROC;\n\n/* endregion;\n\n:REGION sqlPending;\n    SELECT ORDNO FROM ORDERS WHERE STATUS = ?\n:ENDREGION;\n",
@@ -15,7 +15,7 @@
       },
       "end": {
        "line": 33,
-       "character": 0
+       "character": 13
       }
      },
      "selectionRange": {
@@ -40,7 +40,7 @@
         },
         "end": {
          "line": 31,
-         "character": 0
+         "character": 9
         }
        },
        "selectionRange": {
@@ -94,7 +94,7 @@
       },
       "end": {
        "line": 60,
-       "character": 0
+       "character": 13
       }
      },
      "selectionRange": {
@@ -119,7 +119,7 @@
         },
         "end": {
          "line": 58,
-         "character": 0
+         "character": 9
         }
        },
        "selectionRange": {
@@ -926,7 +926,7 @@
       },
       "end": {
        "line": 42,
-       "character": 0
+       "character": 13
       }
      },
      "selectionRange": {
@@ -951,7 +951,7 @@
         },
         "end": {
          "line": 40,
-         "character": 0
+         "character": 9
         }
        },
        "selectionRange": {
@@ -1005,7 +1005,7 @@
       },
       "end": {
        "line": 74,
-       "character": 0
+       "character": 13
       }
      },
      "selectionRange": {
@@ -1030,7 +1030,7 @@
         },
         "end": {
          "line": 72,
-         "character": 0
+         "character": 9
         }
        },
        "selectionRange": {
@@ -1881,7 +1881,7 @@
       },
       "end": {
        "line": 30,
-       "character": 0
+       "character": 9
       }
      },
      "selectionRange": {
@@ -1933,7 +1933,7 @@
       },
       "end": {
        "line": 43,
-       "character": 0
+       "character": 9
       }
      },
      "selectionRange": {
@@ -2301,7 +2301,7 @@
       },
       "end": {
        "line": 9,
-       "character": 0
+       "character": 9
       }
      },
      "selectionRange": {

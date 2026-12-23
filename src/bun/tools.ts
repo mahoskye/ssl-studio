@@ -1,13 +1,12 @@
 // Finding the external tools: starlims-lsp (pinned, ADR 0003) and opencode
-// (a supported range, ADR 0004).
+// (any version with the HTTP service API, ADR 0062).
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { validateAgentServerUrl } from "../shared/agentCustomizations";
 import type { ToolStatus } from "../shared/protocol";
 
-export const LSP_PIN = "0.35.0";
-export const OPENCODE_RANGE = { min: "2.2.5", below: "2.6.0" };
+export const LSP_PIN = "0.36.0";
 const MAX_TOOL_STDOUT_BYTES = 64 * 1024;
 
 function isWindowsCmdShim(command: readonly string[]): boolean {
@@ -245,13 +244,8 @@ export async function findOpencode(serverUrl?: string, commandOverride?: string[
 		cmd = opencodeCommand(["--version"]);
 	}
 	const out = await run(cmd);
+	if (out === null) return { ok: false, message: "opencode not found on PATH: the Agent panel is off." };
 	// Reject IPv4 octets like 127.0.0.1 or 10.2.3.1 via both negative lookbehind and negative lookahead.
-	const version = out && /(?<![\d.])(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?!\.\d)\b/.exec(out)?.[1];
-	if (!version) return { ok: false, message: "opencode not found on PATH: the Agent panel is off." };
-	const inRange = compareVersions(version, OPENCODE_RANGE.min) >= 0 && compareVersions(version, OPENCODE_RANGE.below) < 0;
-	return {
-		ok: inRange,
-		version,
-		message: inRange ? undefined : `opencode ${version} is outside the supported range ${OPENCODE_RANGE.min} to below ${OPENCODE_RANGE.below}.`,
-	};
+	const version = /(?<![\d.])(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?!\.\d)\b/.exec(out)?.[1];
+	return { ok: true, ...(version ? { version } : {}) };
 }

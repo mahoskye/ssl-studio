@@ -48,7 +48,11 @@ export function followRename({ files: given, from, to }: Renamed, say: () => num
 	};
 	/** Why a file cannot go the same way from here; nothing when it can, its last step being the rename, or its undoing. */
 	const held = (each: Changed, back: boolean) =>
-		each.closed ? "closed" : isPathReadOnly(each.path, snapshot(state).workspace) ? "read-only" : each.model.getAlternativeVersionId() === (back ? each.now : each.was) ? "" : "changed since";
+		each.closed
+			? documents.has(each.path) ? "reopened since" : "closed"
+			: isPathReadOnly(each.path, snapshot(state).workspace)
+				? "read-only"
+				: each.model.getAlternativeVersionId() === (back ? each.now : each.was) ? "" : "changed since";
 	const ready = (back: boolean) => changed.filter((each) => each.has === back && !held(each, back));
 	const move = (back: boolean) => {
 		ours = true;
@@ -70,10 +74,11 @@ export function followRename({ files: given, from, to }: Renamed, say: () => num
 			const unsaved = back.some((each) => !each.closed && isUnsaved(each.path));
 			return tell(`${quoted} is back in ${all(back.length)}${unsaved ? ", which are not saved yet" : ""}.`, "info", unsaved ? { label: "Save all", run: () => void saveAll() } : undefined);
 		}
+		const backUnsaved = back.some((each) => !each.closed && isUnsaved(each.path));
 		const names = still.map((each) => [baseName(each.path), held(each, true)].filter(Boolean).join(", ")).join("; ");
 		const where = back.length === 1 ? baseName(back[0]!.path) : files(back.length);
 		tell(
-			`${quoted} is back in ${where}, and ${files(still.length)} still ${still.length === 1 ? "has" : "have"} “${to}”: ${names}.`,
+			`${quoted} is back in ${where}${backUnsaved ? " (not saved yet)" : ""}, and ${files(still.length)} still ${still.length === 1 ? "has" : "have"} “${to}”: ${names}.`,
 			"error",
 			ready(true).length
 				? { label: "Undo there too", run: () => (move(true), sayUndone()) }
@@ -89,7 +94,11 @@ export function followRename({ files: given, from, to }: Renamed, say: () => num
 		const can = ready(true);
 		if (can.length) {
 			const everywhere = can.length === others.length && changed.length > 2 ? `Undo in ${all(changed.length)}` : `Undo in ${changed.length === 2 ? "both files" : files(changed.length - others.length + can.length)}`;
-			const answer = await choose(`Undo the rename of ${quoted} to “${to}” in the ${others.length === 1 ? "other file" : `${others.length} other files`} too?`, [everywhere, `Only in ${baseName(at.path)}`]);
+			const question =
+				can.length === others.length
+					? `Undo the rename of ${quoted} to “${to}” in the ${can.length === 1 ? "other file" : `${can.length} other files`} too?`
+					: `Undo the rename of ${quoted} to “${to}” in the ${can.length === 1 ? "1 other file" : `${can.length} other files`} that can still be undone too?`;
+			const answer = await choose(question, [everywhere, `Only in ${baseName(at.path)}`]);
 			if (answer === everywhere) move(true);
 			// Cancel calls the undo off, in this file too, where it was made before this could be asked.
 			if (answer === null && !at.has && !held(at, false)) {

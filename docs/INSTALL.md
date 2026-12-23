@@ -4,8 +4,8 @@
 
 | | Needed for | Notes |
 | --- | --- | --- |
-| `starlims-lsp` 0.35.0 | everything SSL | Release builds carry it (`app/bin/starlims-lsp`). From source, put it on `PATH`, set `STARLIMS_LSP`, or set `lspPath` in Settings. Another version runs with a warning in the status bar. |
-| opencode 2.2.5 to 2.3.x | the Agent panel only | On `PATH`. The IDE starts its own private server; nothing is shared with opencode's background service. |
+| `starlims-lsp` 0.36.0 | everything SSL | Release builds carry it (`app/bin/starlims-lsp`). From source, put it on `PATH`, set `STARLIMS_LSP`, or set `lspPath` in Settings. Another version runs with a warning in the status bar. |
+| opencode | the Agent panel only | On `PATH` (any version speaking the HTTP service API, ADR 0062). Starts a private server by default, or attaches to the local background service / a configured URL. |
 | A local model | the Agent panel's default | Ollama through opencode's `ollama` provider, or any provider set in `agentServerConfig`. A paid provider is used only after you choose it. |
 | GTK 3, WebKitGTK 4.1, Ayatana AppIndicator, librsvg (Linux) | the window | Native Electrobun runtime libraries. Install the packages for your distribution below. |
 
@@ -25,10 +25,14 @@ writes it).
 
 ## Moving an existing project to this version
 
-Builds with `starlims-lsp` 0.35.0 format the SQL inside strings differently
-from builds with 0.33.1: its whitespace, its line breaks and the casing of
-names. Nothing outside strings changes, and formatting again changes nothing
-more. A script shows the difference the first time it is formatted.
+Builds with `starlims-lsp` 0.36.0 leave standalone prose/non-SQL strings
+untouched by default (`ssl.format.sql.detectSQLStrings: false`) while still
+formatting SQL passed directly to SQL functions or held in a single-use local
+passed only to a SQL function; SQL column/table names spelled like SQL words
+(`Count`, `Year`, `Level`, `Date`, `Key`, …) keep their casing. Builds since
+0.35.0 also lay out formatted SQL inside strings differently from 0.33.1.
+Formatting again changes nothing more. A script shows the difference the first
+time it is formatted.
 
 To keep it out of other work, format the project's scripts in one commit that
 holds nothing else, and list that commit in `.git-blame-ignore-revs`.
@@ -44,7 +48,7 @@ bun scripts/bundle-lsp.ts --download     # once per OS: the pinned language serv
 hutch run build                          # artifacts/ gets the installer and the update bundle
 ```
 
-`bundle-lsp.ts` without `--download` copies a local starlims-lsp 0.35.0
+`bundle-lsp.ts` without `--download` copies a local starlims-lsp 0.36.0
 instead. The build also writes `THIRD-PARTY-NOTICES.md` (the bundled
 packages' licenses) into the app.
 
@@ -130,5 +134,4 @@ On Windows:
 - the system webview is WebView2, which current Windows ships. M0 measured
   WebKitGTK only; run `hutch run selftest` on the machine once to check it.
 
-opencode there is 2.2.x (the user, 2026-11-01), inside the adapter's
-supported range (ADR 0004).
+SSL Studio accepts any `opencode` version that speaks its HTTP service API (ADR 0062).

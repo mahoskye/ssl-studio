@@ -2636,8 +2636,9 @@ setFormattingHost({
 	},
 	options: (path) => {
 		const s = resolveLiveSettingsForPath(path, snapshot(state).workspace);
+		const maxLen = Number(getPath(s.ssl, "format.maxLineLength") ?? SERVER_DEFAULTS.format.maxLineLength);
 		return {
-			printWidth: Number(getPath(s.ssl, "format.maxLineLength") ?? SERVER_DEFAULTS.format.maxLineLength),
+			printWidth: maxLen > 0 ? maxLen : SERVER_DEFAULTS.format.maxLineLength,
 			sqlDialect: s.sqlDialect ?? DEFAULT_SQL_DIALECT,
 			sqlKeywordCase: getPath(s.ssl, "format.sql.keywordCase") ?? SERVER_DEFAULTS.format.sql.keywordCase,
 		};
@@ -2754,6 +2755,17 @@ let lookedAt: string | null = null;
  */
 export const openedForALook = (path: string) => lookedAt === path;
 
+/** Opens a file at the procedure on a line (from 1), with the cursor on its name: F2 and Find All References work from there. */
+export async function openAtName(path: string, line: number) {
+	const epoch = workspaceResetEpoch();
+	const model = snapshot(state).lsp.state === "running" ? await session.ensureModel(monaco.Uri.file(path).toString()) : null;
+	const asked = model?.getLanguageId() === "ssl" ? session.nameOnLine(model, line).catch(() => null) : null;
+	// A server that is slow to answer does not hold up the file.
+	const name = asked && (await Promise.race([asked, new Promise<null>((done) => setTimeout(done, 500, null))]));
+	if (workspaceResetEpoch() !== epoch) return;
+	await openFile(path, { reveal: { line, column: name?.startColumn ?? 1 } });
+}
+
 /**
  * Opens a file in a tab and brings it to the front. With `preview` it is opened for a look, as one click in a list
  * does: it takes the place of the tab last opened that way, and its own tab is given up to the next. With `keep` a
@@ -2761,8 +2773,16 @@ export const openedForALook = (path: string) => lookedAt === path;
  * tab gets one that stays, and one that has a tab keeps it as it is: going to a place in a file looked at (a symbol,
  * a problem, back and forward) is still looking at it. Editing a tab, pinning it or moving it keeps it too.
  */
-export async function openFile(path: string, options: { group?: number; reveal?: Reveal; preview?: boolean; keep?: boolean } = {}) {
+export async function openFile(path: string, options: { group?: number; reveal?: Reveal; preview?: boolean; keep?: boolean; duringReview?: boolean } = {}) {
 	path = canonical(path);
+	const activeReview = currentReviewSync();
+	if (!options.duringReview && activeReview && !activeReview.compare && !activeReview.replaceable) {
+		const reviewTarget = resolveReviewTargetPath(activeReview.path, snapshot(state).workspace?.root, isInsideWorkspace, canonical);
+		if (!reviewTarget || canonical(reviewTarget) !== path) {
+			notify("Accept or reject the open review before switching to another file.");
+			return;
+		}
+	}
 	const startWs = snapshot(state).workspace;
 	const startRoot = startWs?.root;
 	const startEpoch = workspaceResetEpoch();
@@ -3505,8 +3525,14 @@ async function settleConflict(doc: Doc, unasked?: (why: string, asks?: boolean) 
 	const name = baseName(doc.path);
 	const answer = await choose(`${name} changed on disk after you opened it. Saving would replace what is there.`, ["Compare", "Overwrite the file on disk", "Reload from disk"], { danger: "Overwrite the file on disk" });
 	if (docs.get(doc.path) !== doc || doc.model.isDisposed()) return false;
-	if (answer === "Overwrite the file on disk") return true;
-	if (answer === "Reload from disk") await revert(doc.path);
+	if (answer === "Overwrite the file on disk") {
+		if (currentReviewSync()?.path && canonical(currentReviewSync()!.path!) === canonical(doc.path)) closeReview();
+		return true;
+	}
+	if (answer === "Reload from disk") {
+		if (currentReviewSync()?.path && canonical(currentReviewSync()!.path!) === canonical(doc.path)) closeReview();
+		await revert(doc.path);
+	}
 	if (answer === "Compare") void reviewConflict(doc, disk);
 	return false;
 }
@@ -3533,10 +3559,11 @@ function reviewConflict(doc: Doc, disk: { text: string; mtime: number; binary?: 
 	const openAsText = () => docs.get(doc.path) === doc && !doc.model.isDisposed() && !doc.binary;
 	return openReview({
 		title: `${name}: the file on disk, against your edits`,
+		path: doc.path,
 		original: disk.text,
 		proposed: shown,
 		language: doc.model.getLanguageId(),
-		note: "Left: the file as it is on disk now. Right: your edits, which you can change here. Accept keeps the right side and saves it over the file.",
+		note: "Left: the file as it is on disk now. Right: your edits, which you can change here. Keep mine and save keeps the right side and saves it over the file.",
 		acceptLabel: "Keep mine and save",
 		onAccept: async (text) => {
 			// What is still being typed in a cell or a field is part of the document as it is now.
@@ -3885,15 +3912,11 @@ async function formatChanged(doc: Doc, targetPath?: string) {
 		doc.model.getAlternativeVersionId() === version &&
 		(isUntitled(checkPath) || !isPathReadOnly(checkPath, snapshot(state).workspace));
 	const answered = (async () => {
-		// A lone line formats without its block's indentation: widen each range
-		// to the procedure the server says it is in.
-		const widened = widenToProcedures(ranges, await session.documentSymbols(doc.model).catch(() => []));
+		// Format only the lines changed since the last save (ADR 0037, ADR 0063): taken from a format of the whole
+		// document so block indentation and built-in casing match "Format document" without rewriting untouched lines.
+		const whole = doc.model.getValueLength() <= FORMAT_WHOLE_UP_TO ? await session.formatRangesAsDocument(doc.model, ranges, doc.model.getOptions()) : null;
 		if (!wanted()) return;
-		// Where the whole document is too large to format on every save, or its formatted text cannot be set beside
-		// it, the ranges are formatted on their own: the server then leaves out its whole-document passes.
-		const whole = doc.model.getValueLength() <= FORMAT_WHOLE_UP_TO ? await session.formatRangesAsDocument(doc.model, widened, doc.model.getOptions()) : null;
-		if (!wanted()) return;
-		const edits = whole ?? (await session.formatRanges(doc.model, widened, doc.model.getOptions(), true));
+		const edits = whole ?? (await session.formatRanges(doc.model, ranges, doc.model.getOptions(), true));
 		if (wanted() && edits.length) applyAsOneStep(doc.model, edits, "format-on-save");
 	})().then(
 		() => "answered" as const,
@@ -3950,32 +3973,6 @@ function applyAsOneStep(model: monaco.editor.ITextModel, edits: monaco.editor.II
 	model.pushStackElement();
 	model.pushEditOperations([], edits, () => null);
 	model.pushStackElement();
-}
-
-const PROCEDURE_KINDS = new Set([monaco.languages.SymbolKind.Function, monaco.languages.SymbolKind.Method, monaco.languages.SymbolKind.Constructor]);
-const MAX_WIDENED_LINES = 600;
-
-export function widenToProcedures(ranges: [number, number][], symbols: monaco.languages.DocumentSymbol[]): [number, number][] {
-	const procedures: [number, number][] = [];
-	const walk = (list: monaco.languages.DocumentSymbol[]) => {
-		for (const s of list) {
-			if (PROCEDURE_KINDS.has(s.kind)) procedures.push([s.range.startLineNumber - 1, s.range.endLineNumber - 1]);
-			else walk(s.children ?? []);
-		}
-	};
-	walk(symbols);
-	const widened = ranges.map(([start, end]): [number, number] => {
-		const p = procedures.find(([ps, pe]) => ps <= start && end <= pe && pe - ps < MAX_WIDENED_LINES);
-		return p ? [p[0], p[1]] : [start, end];
-	});
-	return widened
-		.sort((a, b) => a[0] - b[0])
-		.reduce<[number, number][]>((out, r) => {
-			const last = out.at(-1);
-			if (last && r[0] <= last[1] + 1) last[1] = Math.max(last[1], r[1]);
-			else out.push([...r]);
-			return out;
-		}, []);
 }
 
 /**
@@ -4555,6 +4552,7 @@ on("output", (entry) => {
 
 session.onLog = (line, level) => log(line, "lsp", level);
 session.onLogBatch = (lines, level) => logLines(lines, "lsp", level);
+session.onShowMessage = (message, level) => notify(message, level === "info" ? "info" : "error");
 
 let lastLoggedLspState = "";
 on("lspState", (lsp) => {

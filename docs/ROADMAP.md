@@ -969,6 +969,37 @@ The pin moved from 0.33.1, past 0.34.0
   asks about the others, as VS Code does. Before, it took back one file, and
   **Save all** was still offered for the rest.
 
+## Following calls, and fixes that finish (2026-12-17)
+
+- **Going to a procedure puts the cursor on its name,** from a call in
+  another file, a search for `#Name` and the call graph. Before, it went to
+  the start of the line, where Find All References found nothing and `F2` had
+  nothing to rename.
+- **Fix All makes every fix it can,** and says how many problems are left to
+  fix by hand. Before, of two fixes that touch it made one.
+- **A quick fix is not made in text that has changed** since it was offered,
+  and the app says so. Before, the edit landed where the code used to be.
+- **Each file is formatted in the style of its own folder,** by Save All too.
+- **Choosing the server's own style takes effect at once.** Before, the house
+  style stayed until the language server was started again.
+
+## starlims-lsp 0.36.0 and schema 1.12.0 (2026-12-22)
+
+- **The language server pin moves to 0.36.0** ([LSP-REQUESTS](LSP-REQUESTS.md)),
+  with the TextMate grammar synced from `ssl-style-guide` `schema-v1.12.0`
+  (`ssl-mcp-server` 1.19.0) and all eight new diagnostic codes wired into
+  repair hints.
+- **Plain strings are no longer mistaken for SQL** (`detectSQLStrings: false`
+  by default), while SQL passed to SQL functions or held in a single-use
+  local variable passed only to a SQL function still formats cleanly. Style
+  Profile bounds match the server's ranges (`maxLineLength` 0–200,
+  `blankLinesBetweenProcs` 0–3).
+- **Classes resolve across Go to Definition, Hover, References, Highlights,
+  and Completion,** 2-part `Category.Script` targets resolve by parent
+  folder name outside `Server Scripts/`, procedure rename follows `:INCLUDE`
+  callers, and `window/showMessage` warnings from the server now appear
+  directly as notices.
+
 ## Planned
 
 - **Review each panel not yet reviewed (2026-11-27).** Each gets an

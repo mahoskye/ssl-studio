@@ -3515,12 +3515,51 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 	});
 
 	/** A rename of `Combine` in three files, put in as the editor's own service does it. `calls` are what the server's call graph has. */
+	test("[REQ-06] a procedure opened from a search or the call graph has the cursor on its name", async () => {
+		const { openAtName, takeReveal } = await import("../src/view/state");
+		const was = { workspace: snapshot(state).workspace, lsp: snapshot(state).lsp };
+		setState((s) => {
+			s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws" }] } as any;
+			s.lsp = { state: "running" } as any;
+		});
+		flush();
+		rpcHandler = (method) => (method === "read" ? { text: ":PROCEDURE Other;\n:ENDPROC;\n:PROCEDURE Combine;\n:ENDPROC;\n", mtime: 1, encoding: "utf-8" } : null);
+		const { nameOnLine } = session;
+		const asked: number[] = [];
+		const landed = () => takeReveal("/ws/Named.ssl");
+		try {
+			(session as any).nameOnLine = async (_model: any, line: number) => (asked.push(line), { startLineNumber: line, startColumn: 12, endLineNumber: line, endColumn: 19 });
+			await openAtName("/ws/Named.ssl", 3);
+			flush();
+			expect(asked).toEqual([3]);
+			expect(landed()).toMatchObject({ line: 3, column: 12 });
+			// With no name to be had the file opens at the line all the same.
+			(session as any).nameOnLine = async () => {
+				throw new Error("no answer");
+			};
+			await openAtName("/ws/Named.ssl", 1);
+			flush();
+			expect(landed()).toMatchObject({ line: 1, column: 1 });
+		} finally {
+			Object.assign(session, { nameOnLine });
+			setState((s) => void Object.assign(s, was));
+			flush();
+		}
+	});
+
 	const renameIn = async (calls: { path: string; line: number; character: number; resolved?: boolean }[], body: (tools: { models: () => any[]; texts: () => string[]; said: () => string[]; act: (label: string) => void }) => Promise<void>) => {
 		const all = ["/ws/Src.ssl", "/ws/PeerOne.ssl", "/ws/PeerTwo.ssl"];
 		const whole = { start: { line: 0, character: 0 }, end: { line: 0, character: 7 } };
-		rpcHandler = (method) => {
-			if (method === "read") return { text: "Combine();\n", mtime: 1, encoding: "utf-8" };
-			if (method === "write") return { mtime: 2, encoding: "utf-8" };
+		const savedDisk = new Map<string, string>();
+		rpcHandler = (method, args) => {
+			if (method === "read") {
+				const p = String(args[0] ?? "");
+				return { text: savedDisk.get(p) ?? "Combine();\n", mtime: savedDisk.has(p) ? 2 : 1, encoding: "utf-8" };
+			}
+			if (method === "write") {
+				if (typeof args[0] === "string" && typeof args[1] === "string") savedDisk.set(args[0], args[1]);
+				return { mtime: 2, encoding: "utf-8" };
+			}
 			return null;
 		};
 		registerProviders();
@@ -3665,6 +3704,24 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 			await sleep(10);
 			flush();
 			expect(said()).toEqual(["“Combine” is back in both files."]);
+		});
+	});
+
+	test("[REQ-05] a caller saved, closed, and reopened before undo is named reopened since and the modal count matches", async () => {
+		await renameIn([], async ({ models, texts, said }) => {
+			await saveAll();
+			await closeTab("/ws/PeerOne.ssl", 0);
+			await openFile("/ws/PeerOne.ssl");
+			flush();
+			snapshot(state).messages.forEach((m) => dismiss(m.id));
+			const asked: [string, string[]][] = [];
+			chooseHandler = (prompt, buttons) => (asked.push([prompt, buttons!]), buttons![0]!);
+			models()[0].undo();
+			await sleep(10);
+			flush();
+			expect(asked).toEqual([["Undo the rename of “Combine” to “Merge” in the 1 other file that can still be undone too?", ["Undo in 2 files", "Only in Src.ssl"]]]);
+			expect(texts()).toEqual(["Combine", "Merge", "Combine"]);
+			expect(said()).toEqual(["“Combine” is back in 2 files (not saved yet), and 1 file still has “Merge”: PeerOne.ssl, reopened since."]);
 		});
 	});
 
