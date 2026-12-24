@@ -1,6 +1,6 @@
 # ADR 0026: The schema folder is kept by kind, and prompts are kept
 
-**Status:** Draft
+**Status:** Accepted
 **Date:** 2026-11-20
 **Decided by:** the user: "the schema directory would need to be split
 into multiple subdirectories", the database's schema "has to be its own
@@ -8,7 +8,8 @@ subdirectory", "there are other schema that we should include", and "we
 need another directory like the snippets but for prompts". Asked which
 other kinds the app should offer, the user chose Interfaces and Files.
 What each kind holds, how they are listed, and how a kept prompt is
-used are the agent's draft; the user has not reviewed them.
+used were the agent's draft. The user went through it on 2026-12-24: the
+project's prompts come first, and tables stay off until switched on.
 
 Under [ADR 0006](0006-a-project-has-settings-a-readme-and-an-agents-file.md)
 and [ADR 0012](0012-a-projects-work-is-written-down.md).
@@ -52,8 +53,8 @@ and [ADR 0012](0012-a-projects-work-is-written-down.md).
 - **Prompts are a kind of the knowledge base**, beside the snippets,
   in `knowledge/prompts/`: one Markdown file for each. Its heading is
   its name; the rest is the words put to the agent.
-- **A kept prompt is offered in the Agent panel**, under the app's own
-  questions, by its name. Choosing one puts its words in the question
+- **A kept prompt is offered in the Agent panel**, above the app's own
+  questions, by its name: the project chose it. Choosing one puts its words in the question
   box, to send as they are or to change first. Nothing is sent by
   choosing it.
 
@@ -77,8 +78,7 @@ and [ADR 0012](0012-a-projects-work-is-written-down.md).
 - Whether the agent is told a project's schema when it is asked about
   a script: the request to the language server for the tables a script
   uses is still open (LSP-REQUESTS, L6).
-- Whether a prompt can take the place of the app's own four questions,
-  or be put to the agent from the editor's menu.
+- Whether a prompt can be put to the agent from the editor's menu.
 - Forms and their layouts are not a kind here: front-end work is on
   hold.
 
@@ -182,3 +182,15 @@ longer stands as written:
   with no request sent to the server for it (`hasSchemaTables`,
   `src/shared/schemaIndex.ts`). That second point is how the first was
   read, not something the user said.
+
+**2026-12-24, as the user went through it:**
+
+- **The project's prompts come first**, under "Kept in this project". The
+  app's own four stay, below them, under "Questions to start from".
+- **The agent gets the tables only when that is switched on.** "+ Schema" in
+  the Agent panel attaches summaries of the project's schema to the next
+  question. It is off to begin with. That settles the
+  first point under "Not decided".
+- **A catalog is written when it is asked for**, and marked out of date
+  meanwhile ([ADR 0031](0031-manual-catalog-reconciliation.md)). Above, it
+  is still said to be written afresh whenever a file in its folder changes.

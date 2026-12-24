@@ -1,11 +1,12 @@
 // What git knows of the workspace, asked of the user's own git: what has
-// changed, a file as it was, and the steps of making a commit. Only what
-// stays on this machine: nothing here fetches, pulls or pushes, and nothing
-// rewrites what was committed.
+// changed, a file as it was, the steps of making a commit, and fetch, pull
+// and push when they are asked for (ADR 0022). A commit that is on a remote
+// is never rewritten, and nothing is ever forced.
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Subprocess } from "bun";
 import { parseStatus, type GitFile, type GitStatus } from "../shared/gitStatus";
+import { commits, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RemoteOptions } from "../shared/gitRemote";
 import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitStashResult, TicketGitCommit } from "../shared/protocol";
 import { decode, looksBinary } from "./encoding";
 
@@ -16,6 +17,8 @@ type RunOptions = { timeoutMs?: number; maxStdoutBytes?: number; cwd?: string; g
 const BATCH = 100;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const COMMIT_TIMEOUT_MS = 120_000;
+/** A step over the network: long enough for a sign-in window to be answered and a first fetch to come in. */
+const REMOTE_TIMEOUT_MS = 300_000;
 const MAX_STDOUT_BYTES = 20 * 1024 * 1024;
 const MAX_STDERR_BYTES = 1 * 1024 * 1024;
 const MAX_SYMLINK_DEPTH = 40;
@@ -115,6 +118,12 @@ export function holdsOwnRepository(path: string): boolean {
 		return false;
 	}
 }
+
+/**
+ * Git for Windows passes over a file whose whole path is longer than 260 characters unless it is told not to, with a
+ * warning on the side: it was in no list of changes, and a commit went out without it.
+ */
+const LONG_PATHS = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
 
 const SKIP_NESTED_GIT_SCAN = new Set(["node_modules", ".ssl-studio", ".hutch"]);
 
@@ -429,7 +438,9 @@ function parseCommitLogZ(
 			i++;
 			if (!status) continue;
 			let filePath: string | undefined;
+			let from: string | undefined;
 			if (status.startsWith("R") || status.startsWith("C")) {
+				from = tokens[i];
 				filePath = tokens[i + 1];
 				i += 2;
 			} else {
@@ -438,8 +449,8 @@ function parseCommitLogZ(
 			}
 			if (!filePath) continue;
 			const inWorkspace = !prefix || filePath.startsWith(prefix);
-			const rel = prefix && filePath.startsWith(prefix) ? filePath.slice(prefix.length) : filePath;
-			files.push({ status, path: rel, repoPath: filePath, inWorkspace });
+			const here = (path: string) => (prefix && path.startsWith(prefix) ? path.slice(prefix.length) : path);
+			files.push({ status, path: here(filePath), ...(from ? { from: here(from) } : {}), repoPath: filePath, inWorkspace });
 		}
 		if (!sha || !shortSha) continue;
 		if (filter && !filter(subject, body)) continue;
@@ -515,6 +526,20 @@ export class Git {
 		return next;
 	}
 
+	/**
+	 * Runs git beside the queue. For what talks to a remote and touches no file and no index: in the queue, a slow
+	 * network would have held up every other question, and the panel with it.
+	 */
+	private async aside(args: string[], options?: RunOptions): Promise<Ran> {
+		const timeoutMs = this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? REMOTE_TIMEOUT_MS : this.defaultTimeoutMs;
+		try {
+			return await this.spawn(args, { timeoutMs, ...options });
+		} catch (e: any) {
+			if (!/timed out after/.test(String(e?.message))) throw e;
+			return { code: 1, out: new Uint8Array(0), err: e.message };
+		}
+	}
+
 	private async spawn(args: string[], options?: RunOptions): Promise<Ran> {
 		if (this.disposed) throw new Error("git helper has been disposed.");
 		// Synchronous pre-spawn guard (e.g. read-only / closed-workspace check) runs inside the FIFO queue right before spawning (C3-2).
@@ -522,7 +547,7 @@ export class Git {
 		const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
 		const maxStdoutBytes = options?.maxStdoutBytes ?? this.defaultMaxStdoutBytes;
 		const cwd = options?.cwd ?? this.root;
-		const proc = Bun.spawn(["git", "--no-optional-locks", "--literal-pathspecs", "-C", cwd, ...args], {
+		const proc = Bun.spawn(["git", "--no-optional-locks", "--literal-pathspecs", ...LONG_PATHS, "-C", cwd, ...args], {
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -786,8 +811,10 @@ export class Git {
 				}
 			}
 		}
+		const remotes = status.upstream || status.detached || status.initial ? undefined : (await this.remotes()).length;
 		return {
 			...status,
+			...(remotes !== undefined ? { remotes } : {}),
 			...(stagedOutside ? { stagedOutside } : {}),
 			files: status.files.map((file): GitEntry => {
 				const crossFrom = !file.from && file.staged === "added" ? crossSubdirRenames.get(file.path) : undefined;
@@ -870,7 +897,8 @@ export class Git {
 	async ticketLog(ticketKey: string, limit = 30): Promise<TicketGitCommit[]> {
 		const cleanKey = ticketKey.trim();
 		if (!cleanKey || /[\x00-\x1f\x7f]/.test(cleanKey) || !(await this.repository())) return [];
-		const cap = Math.max(1, Math.min(100, Math.round(limit)));
+		const cap = Math.max(1, Math.min(1000, Math.round(limit)));
+		const literal = cleanKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 		const ran = await this.run([
 			"-c",
 			"core.quotePath=false",
@@ -878,16 +906,43 @@ export class Git {
 			"-n",
 			String(cap),
 			"-i",
-			"--fixed-strings",
-			`--grep=${cleanKey}`,
+			// The whole key is asked of git too: the commits it stops at are then this ticket's, and not those of every
+			// ticket whose key begins with it. A branch goes on with words: "Merge branch 'RGT-10-expiry-check'".
+			"--extended-regexp",
+			`--grep=(^|[^A-Za-z0-9_-])${literal}($|[^A-Za-z0-9_-]|[_-][A-Za-z])`,
 			"--format=%x1e%H%x1f%h%x1f%ct%x1f%an%x1f%s%x1f%b",
+			// A merge that names the ticket brought what the branch it was made on did not have.
+			"--diff-merges=first-parent",
 			"--name-status",
 			"-z",
 			"--",
 		]);
 		if (ran.code !== 0) return [];
-		const wordRe = new RegExp(`(?<![A-Za-z0-9_-])${cleanKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_-])`, "i");
-		return parseCommitLogZ(text(ran.out), this.prefix, true, (subject, body) => wordRe.test(subject) || wordRe.test(body));
+		const wordRe = new RegExp(`(?<![A-Za-z0-9_-])${literal}(?![A-Za-z0-9]|[_-](?![A-Za-z]))`, "i");
+		const commits = parseCommitLogZ(text(ran.out), this.prefix, true, (subject, body) => wordRe.test(subject) || wordRe.test(body));
+		// "Merge branch 'main' into RGT-10": the ticket's branch was brought up to date, with the work of others.
+		return commits.map((commit) => {
+			const into = /^(Merge\b.*)\sinto\s(\S+)$/.exec(commit.subject);
+			return into && wordRe.test(into[2]!) && !wordRe.test(into[1]!) ? { ...commit, files: [] } : commit;
+		});
+	}
+
+	/** The commits since a time (in ms) that renamed or removed files, with only those files, newest first. */
+	async movesSince(since: number): Promise<TicketGitCommit[]> {
+		if (!Number.isFinite(since) || !(await this.repository())) return [];
+		const ran = await this.run([
+			"-c",
+			"core.quotePath=false",
+			"log",
+			`--since=@${Math.max(0, Math.floor(since / 1000))}`,
+			"-M",
+			"--diff-filter=DR",
+			"--format=%x1e%H%x1f%h%x1f%ct%x1f%an%x1f%s",
+			"--name-status",
+			"-z",
+			"--",
+		]);
+		return ran.code === 0 ? parseCommitLogZ(text(ran.out), this.prefix, false) : [];
 	}
 
 	/** Recent local Git commits on HEAD with ref decorations, parent SHAs, and changed files (ADR 0022: local only). */
@@ -1341,5 +1396,186 @@ export class Git {
 			return { ok: true, message: out.split("\n")[0] || fallback };
 		}
 		return { ok: false, message: `Unsupported stash action: ${String(action)}` };
+	}
+
+	/** One value of git's configuration; "" when it is not set. */
+	private async setting(key: string): Promise<string> {
+		const ran = await this.run(["config", "--get", key]);
+		return ran.code === 0 ? text(ran.out).trim() : "";
+	}
+
+	/** The remotes this repository knows. A name git would read as an option is not one of them. */
+	async remotes(): Promise<string[]> {
+		if (!(await this.repository())) return [];
+		const ran = await this.run(["remote"]);
+		if (ran.code !== 0) return [];
+		return text(ran.out).split(/\r?\n/).map((name) => name.trim()).filter((name) => name && !name.startsWith("-"));
+	}
+
+	/** The branch that is checked out, and what it follows. Null when a commit is checked out by itself. */
+	private async branchHere(): Promise<{ name: string; remote: string; merge: string } | null> {
+		const ran = await this.run(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+		const name = text(ran.out).trim();
+		if (ran.code !== 0 || !name) return null;
+		return { name, remote: await this.setting(`branch.${name}.remote`), merge: (await this.setting(`branch.${name}.merge`)).replace(/^refs\/heads\//, "") };
+	}
+
+	/** How many commits are in the second and not in the first. */
+	private async missing(from: string, to: string): Promise<number> {
+		const ran = await this.run(["rev-list", "--count", `${from}..${to}`, "--"]);
+		return ran.code === 0 ? Number(text(ran.out).trim()) || 0 : 0;
+	}
+
+	private remoteBusy = false;
+	/** One step over the network at a time: a second push while the first waits for a sign-in would only wait too. */
+	private async withRemote(work: (remotes: string[]) => Promise<GitRemoteResult>): Promise<GitRemoteResult> {
+		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
+		if (this.remoteBusy) return { ok: false, message: "Git is still busy with the remote." };
+		this.remoteBusy = true;
+		try {
+			const remotes = await this.remotes();
+			if (!remotes.length) return { ok: false, message: "This repository has no remote yet. Add one in the terminal with git remote add origin and its address." };
+			return await work(remotes);
+		} finally {
+			this.remoteBusy = false;
+		}
+	}
+
+	private failed(step: "fetch" | "pull" | "push", ran: Ran): GitRemoteResult {
+		const said = [text(ran.out), ran.err].map((part) => part.trim()).filter(Boolean).join("\n");
+		return { ok: false, message: remoteTrouble(step, ran.err.trim() || said), said: withoutSecrets(said) };
+	}
+
+	/** Asks the remote what is new, and changes nothing in the folder. */
+	async fetch(guard?: () => void): Promise<GitRemoteResult> {
+		return this.withRemote(async () => {
+			const branch = await this.branchHere();
+			const remote = branch?.remote && branch.remote !== "." ? branch.remote : "";
+			const ran = await this.aside(remote ? ["fetch", "--end-of-options", remote] : ["fetch"], { guard });
+			if (ran.code !== 0) return this.failed("fetch", ran);
+			const waiting = branch?.merge ? await this.missing("HEAD", "@{upstream}") : 0;
+			return { ok: true, message: waiting ? `Fetched. ${commits(waiting)} to pull.` : "Fetched. Nothing new for this branch.", said: withoutSecrets(ran.err) };
+		});
+	}
+
+	/**
+	 * Brings in what the followed branch has. The network's part runs beside the queue; what came is then pulled
+	 * from this repository itself, so that the user's own `pull.rebase` and `pull.ff` count as they do in a terminal.
+	 */
+	async pull(options: RemoteOptions = {}, guard?: () => void): Promise<GitRemoteResult> {
+		return this.withRemote(async () => {
+			const branch = await this.branchHere();
+			if (!branch) return { ok: false, message: "A commit is checked out, not a branch: there is nothing to pull into." };
+			if (!branch.remote || !branch.merge) return { ok: false, message: `The branch ${branch.name} follows no branch on a remote, so there is nothing to pull.` };
+			if (branch.remote !== ".") {
+				const ran = await this.aside(["fetch", "--end-of-options", branch.remote], { guard });
+				if (ran.code !== 0) return this.failed("pull", ran);
+			}
+			const named = await this.run(["rev-parse", "--symbolic-full-name", "@{upstream}"]);
+			const upstream = text(named.out).trim();
+			if (named.code !== 0 || !upstream.startsWith("refs/")) return { ok: false, message: `${branch.remote} no longer has the branch ${branch.merge}.` };
+			const from = upstream.replace(/^refs\/(remotes|heads)\//, "");
+			const waiting = await this.missing("HEAD", upstream);
+			if (!waiting) return { ok: true, message: `Nothing to pull: ${from} has nothing new.` };
+			const ran = await this.run(["pull", "--no-edit", ...(options.merge ? ["--no-rebase"] : []), ".", upstream], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
+			if (ran.code === 0) return { ok: true, message: `Pulled ${commits(waiting)} from ${from}.`, said: text(ran.out).trim() };
+			const said = `${text(ran.out)}\n${ran.err}`.trim();
+			if (/^CONFLICT /m.test(said)) {
+				const next = /rebase --continue/.test(said) ? "stage them, then run git rebase --continue in the terminal" : "stage them and commit";
+				return { ok: false, stop: "conflict", message: `Pulled ${commits(waiting)} from ${from}, and some files are in conflict. Settle them, ${next}.`, said };
+			}
+			if (/Need to specify how to reconcile/i.test(said)) {
+				const here = await this.missing(upstream, "HEAD");
+				return { ok: false, stop: "diverged", message: `${from} has ${commits(waiting)} you don't have, and you have ${commits(here)} it doesn't have.`, said };
+			}
+			return this.failed("pull", ran);
+		});
+	}
+
+	/**
+	 * Sends the commits of the branch that is checked out, and of no other, whatever `push.default` would take along.
+	 * Never forced. A branch that follows one of another name (made from origin/main, say) is not pushed onto it: as
+	 * with git's own default, it is offered a branch of its own name.
+	 */
+	async push(options: RemoteOptions = {}, guard?: () => void): Promise<GitRemoteResult> {
+		return this.withRemote(async (remotes) => {
+			const branch = await this.branchHere();
+			if (!branch) return { ok: false, message: "A commit is checked out, not a branch: there is nothing to push." };
+			if ((await this.run(["rev-parse", "--quiet", "--verify", "HEAD"])).code !== 0) return { ok: false, message: "There is no commit to push yet." };
+			const elsewhere = (await this.setting(`branch.${branch.name}.pushRemote`)) || (await this.setting("remote.pushDefault"));
+			const followed = branch.remote && branch.remote !== "." && branch.merge ? branch.remote : "";
+			const toFollowed = branch.merge !== branch.name && /^(upstream|tracking)$/.test(await this.setting("push.default"));
+			let remote = followed;
+			let name = branch.name;
+			let publish = false;
+			if (elsewhere && elsewhere !== followed) remote = elsewhere;
+			else if (followed && toFollowed) name = branch.merge;
+			else if (!followed || branch.merge !== branch.name) {
+				if (!options.publish) {
+					const now = followed ? `follows ${followed}/${branch.merge}, not a branch of its own name` : "is not on a remote yet";
+					return { ok: false, stop: "publish", message: `The branch ${branch.name} ${now}.` };
+				}
+				if (options.remote && !remotes.includes(options.remote)) return { ok: false, message: `There is no remote named ${options.remote}.` };
+				remote = options.remote || followed || (remotes.length === 1 ? remotes[0]! : "");
+				if (!remote) return { ok: false, stop: "choose", message: "Which remote should it go to?", remotes };
+				publish = true;
+			}
+			if (remote.startsWith("-")) return { ok: false, message: `There is no remote named ${remote}.` };
+			const there = `refs/remotes/${remote}/${name}`;
+			const known = (await this.run(["rev-parse", "--quiet", "--verify", there])).code === 0;
+			const sending = known ? await this.missing(there, "HEAD") : 0;
+			const ran = await this.aside(["push", ...(publish ? ["--set-upstream"] : []), "--end-of-options", remote, `refs/heads/${branch.name}:refs/heads/${name}`], { guard });
+			if (ran.code !== 0) {
+				if (/\((non-fast-forward|fetch first)\)/.test(ran.err)) return { ok: false, stop: "behind", message: `${remote}/${name} has commits you don't have yet.`, said: withoutSecrets(ran.err) };
+				return this.failed("push", ran);
+			}
+			const said = withoutSecrets(ran.err);
+			if (/Everything up-to-date/i.test(said)) return { ok: true, message: `Nothing to push: ${remote}/${name} has everything.`, said };
+			return { ok: true, message: publish && !known ? `Pushed ${branch.name} to ${remote}. It follows ${remote}/${name} from now on.` : sending ? `Pushed ${commits(sending)} to ${remote}/${name}.` : `Pushed to ${remote}/${name}.`, said };
+		});
+	}
+
+	/** The last commit, and whether a remote has it, as far as this machine knows. Null before the first one. */
+	async lastCommit(): Promise<LastCommit | null> {
+		if (!(await this.repository())) return null;
+		const ran = await this.run(["log", "-1", "--format=%H%x1f%P%x1f%B"]);
+		if (ran.code !== 0) return null;
+		const [sha = "", parents = "", ...message] = text(ran.out).split("\x1f");
+		if (!sha.trim()) return null;
+		const held = await this.run(["for-each-ref", "--count=1", "--contains", sha.trim(), "--format=%(refname:short)", "refs/remotes"]);
+		// Not known is not "no": a commit is only changed when git says that no remote has it.
+		if (held.code !== 0) throw new Error(held.err.trim() || "git could not say whether the last commit is on a remote");
+		const onRemote = text(held.out).trim();
+		return { sha: sha.trim(), message: message.join("\x1f").trim(), parents: parents.split(" ").filter(Boolean).length, ...(onRemote ? { onRemote } : {}) };
+	}
+
+	/** The last commit, when it is still the one the user was shown and may still be changed; an error when not. */
+	private async mine(sha: string, step: "amend" | "undo"): Promise<LastCommit> {
+		const last = await this.lastCommit();
+		const problem = lastCommitProblem(last, step);
+		if (problem) throw new Error(`${problem}.`);
+		if (last!.sha !== sha) throw new Error("Another commit has been made since. Look at it first, then try again.");
+		return last!;
+	}
+
+	/** Makes the last commit again with what is staged now and this message. Only while no remote has it. */
+	async amend(message: string, sha: string, guard?: () => void): Promise<string> {
+		if (!message.trim()) throw new Error("A commit needs a message.");
+		await this.mine(sha, "amend");
+		const timeoutMs = this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs;
+		return (await this.done(["commit", "--amend", "-m", message], { timeoutMs, guard })).split("\n")[0] ?? "";
+	}
+
+	/** Takes the last commit back and leaves everything it held staged. No file changes. Gives its message. */
+	async undoCommit(sha: string, guard?: () => void): Promise<string> {
+		const last = await this.mine(sha, "undo");
+		if ((await this.run(["rev-parse", "--quiet", "--verify", "MERGE_HEAD"])).code === 0) throw new Error("A merge is not finished yet. Finish it first.");
+		if (last.parents) await this.done(["reset", "--soft", `${sha}^`], { guard });
+		else {
+			// The oldest commit of a shallow clone shows no parent either: it is not the first, and holds everything.
+			if ((await this.done(["rev-parse", "--is-shallow-repository"])).trim() === "true") throw new Error("This clone does not hold the commit before the last one, so it cannot be undone here.");
+			await this.done(["update-ref", "-d", "HEAD", sha], { guard });
+		}
+		return last.message;
 	}
 }

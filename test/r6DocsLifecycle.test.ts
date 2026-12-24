@@ -182,6 +182,11 @@ describe("Round 6 Waves 3.1 & 3.2 — Governance approvals & IQ/OQ/PQ Test Execu
 		expect(approvalIssue).toBeDefined();
 		expect(approvalIssue?.fix).toEqual({ kind: "record-approval", path: unapproved.path });
 
+		// A draft is not controlled for having a version: a new message layout starts at 1.
+		const layout = sampleDoc({ path: "/ws/schema/interfaces/Lot.md", name: "Lot.md", group: "schema", title: "Lot received", status: "draft", version: "1" });
+		const asks = (doc: typeof layout) => staleDocChecks([doc], Date.UTC(2026, 10, 20)).some((i) => i.fix?.kind === "record-approval");
+		expect([asks(layout), asks({ ...layout, status: "review" }), asks({ ...layout, changeControl: "CC-1" })]).toEqual([false, true, true]);
+
 		// Simulate stamping approval frontmatter + 4-column Revision History row
 		let text = [
 			"---",

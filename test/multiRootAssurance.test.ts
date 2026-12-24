@@ -2,7 +2,7 @@
 // for Multi-Root Workspaces (docs/features/multi-root-workspaces.md, ADR 0056).
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { BackendEvents } from "../src/shared/protocol";
@@ -33,6 +33,7 @@ import { startWebHost } from "../src/bun/web";
 import { SEARCH_LIMIT } from "../src/shared/searchPattern";
 import { heldAcrossPaths } from "../src/bun/workspace";
 import { WorkspaceCollection } from "../src/bun/workspaceCollection";
+import { takesNoNewFile } from "./machine";
 
 const tempDirs: string[] = [];
 
@@ -1188,14 +1189,13 @@ describe("Pass 1 QA Bug Ratchets (Red -> Green)", () => {
 					{ path: dirB, name: "beta", primary: false, readOnly: false },
 				]);
 				writeFileSync(wsFile, validText);
-				// Note: POSIX root bypasses 0444; lock parent dir (0555) when non-root POSIX so atomicWrite temp file creation fails deterministically.
-				// Windows chmodSync on directories does not block creating temp files inside the directory.
-				if (process.platform !== "win32" && process.getuid?.() !== 0) {
+				// The folder takes no new file, so the save's temporary file cannot be made.
+				{
 					const roDir = join(root, "ro-ws-dir");
 					mkdirSync(roDir);
 					const saved2 = (await backend.api.saveWorkspaceAs(roDir, "locked.ssl-workspace"))!;
 					wsFile = saved2.workspaceFile!;
-					chmodSync(roDir, 0o555);
+					const writable = takesNoNewFile(roDir);
 					try {
 						await expect(backend.api.addWorkspaceFolder(dirC)).rejects.toThrow();
 						expect((await backend.api.workspace())!.folders?.map((f) => f.path)).toEqual([dirA, dirB]);
@@ -1209,7 +1209,7 @@ describe("Pass 1 QA Bug Ratchets (Red -> Green)", () => {
 						await expect(backend.api.reorderWorkspaceFolders([dirB, dirA])).rejects.toThrow();
 						expect((await backend.api.workspace())!.folders?.map((f) => f.path)).toEqual([dirA, dirB]);
 					} finally {
-						chmodSync(roDir, 0o755);
+						writable();
 					}
 				}
 			} finally {

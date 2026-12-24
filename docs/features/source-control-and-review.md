@@ -1,19 +1,19 @@
 # Feature: Source Control & Review
 
 - **Status:** `Active`
-- **Area:** `src/bun/{git,backend}.ts`, `src/shared/{gitStatus,lineDiff}.ts`, `src/view/{git,StatusBar,commands,state,style.css}.*`, `src/view/panels/{Git,gitTree}.*`, `src/view/editor/{Review,reviewFlow,gitMarks}.*`
+- **Area:** `src/bun/{git,backend}.ts`, `src/shared/{gitStatus,gitRemote,lineDiff}.ts`, `src/view/{git,StatusBar,commands,state,style.css}.*`, `src/view/panels/{Git,gitTree}.*`, `src/view/editor/{Review,reviewFlow,gitMarks}.*`
 - **Last Verified:** `2026-12-13`
-- **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0020](../adr/0020-the-shell-does-what-vs-code-does-and-stays-its-own.md), [ADR 0022](../adr/0022-source-control-is-the-users-own-git-and-stays-on-this-machine.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0031](../adr/0031-manual-catalog-reconciliation.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0049](../adr/0049-the-status-bar-starts-with-the-services.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Explorer & Workspace Files](explorer-and-workspace-files.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+- **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0020](../adr/0020-the-shell-does-what-vs-code-does-and-stays-its-own.md), [ADR 0022](../adr/0022-source-control-is-the-users-own-git.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0031](../adr/0031-manual-catalog-reconciliation.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0049](../adr/0049-the-status-bar-starts-with-the-services.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Explorer & Workspace Files](explorer-and-workspace-files.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
 
 ---
 
 ## 1. Purpose & Scope
 
-**Problem solved:** STARLIMS developers track scripts, SQL data sources, registries, and working documents in local Git repositories and review diffs before staging, committing, restoring local history, resolving disk save conflicts, or accepting AI agent edits. Source Control & Review integrates the user's own local `git` executable (ADR 0022) for repository discovery, status, staging, committing, safe history-backed discarding, local branch switching, local stashing, single-line blame, and commit history inspection; draws live line-change marks in Monaco editor margins; and provides a unified, multi-format `ReviewView` (Side-by-Side, Inline, Rendered Markdown, and CSV/TSV Table) for read-only comparisons and guarded actionable reviews.
+**Problem solved:** STARLIMS developers track scripts, SQL data sources, registries, and working documents in local Git repositories and review diffs before staging, committing, restoring local history, resolving disk save conflicts, or accepting AI agent edits. Source Control & Review integrates the user's own local `git` executable (ADR 0022) for repository discovery, status, staging, committing, safe history-backed discarding, fetching, pulling and pushing when asked, changing the last commit while no remote has it, local branch switching, local stashing, single-line blame, and commit history inspection; draws live line-change marks in Monaco editor margins; and provides a unified, multi-format `ReviewView` (Side-by-Side, Inline, Rendered Markdown, and CSV/TSV Table) for read-only comparisons and guarded actionable reviews.
 
 **Non-goals (explicitly out of scope):**
-- Remote/network Git operations (`fetch`, `pull`, `push`, `clone`, remote management); all Git actions remain strictly on the local machine (ADR 0022).
-- Rewriting committed history (`commit --amend`, `reset`, `rebase`, `cherry-pick`, force checkout, `clean -f`) (ADR 0022).
+- Going to a remote unasked (no fetch on a timer), accounts or passwords in the app, forced pushes, `clone`, and managing remotes (ADR 0022).
+- Rewriting committed history beyond the last commit, or a commit a remote has (`rebase`, `cherry-pick`, `reset --hard`, force checkout, `clean -f`) (ADR 0022).
 - Built-in 3-way merge conflict resolution editor or hunk/line-level partial staging or reverting; files are edited in their own tabs (`docs/VSCODE-AUDIT.md`, ADR 0022).
 - Branch creation, deletion, or merging; branch UI switches among existing local `refs/heads/*` branches only.
 - Git gutter marks in CodeMirror 6 Markdown Live Preview (gutter marks attach to Monaco code editors only).
@@ -48,6 +48,10 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 | `REQ-18` | Shell & tree sync | Status / save/focus | Status bar branch + total count (repo breakdown tooltip), Activity badge, Explorer marks. |
 | `REQ-19` | Multi-repo Git UI | 2+ folders open | Stacks repos w/ unified drafts, overflow commit/draft, shared-repo paths, Primary drift/branch. |
 | `REQ-20` | Read-only Git APIs | History/Docs/Agent | Exposes `gitLog`, `gitShow`, `gitDiff`, `gitTags`, `gitHeadSha` & `gitRangeLog`. |
+| `REQ-21` | Fetch & pull | Button / cmd / menu | Fetches with the machine's sign-in; where both sides went on, a pull asks before it merges. |
+| `REQ-22` | Push & publish | Button / cmd / menu | Sends this branch only, never forced; behind it offers a pull, unpublished it asks first. |
+| `REQ-23` | Amend last commit | Cmd / menu | Adds what is staged and takes the new message; refused once a remote has the commit. |
+| `REQ-24` | Undo last commit | Cmd / menu | Leaves its changes staged and its message in the box; refused once a remote has the commit. |
 
 **Behavioral details:**
 - For `REQ-01` and `REQ-02`, `Git.repository(true)` checks `nearestDotGit(root)` on each `status()` or `init()` call so a folder initialized in a terminal (`git init`), cloned later, or stripped of `.git` is discovered without restarting the app, while avoiding redundant `rev-parse` spawns when `.git` has not moved. Paths inside a subdirectory workspace preserve leading spaces in both `--show-prefix` and `-z` filenames, and `git.diff()` defaults to `-- .` so parent-repository changes outside the workspace folder are never leaked.
@@ -55,6 +59,8 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 - For `REQ-04` and `REQ-05` (`C3-2`, `C3-7`), `unstagePaths()` and `Git.unstage()` include both sides of staged renames (including cross-subdir renames whose source lived outside the workspace folder inside `realTop`). `gitStage` / `gitUnstage` reject workspace root pathspecs, and all mutating Git RPCs re-verify workspace liveness and read-only blockers (including shared-repo siblings and nested RO folders) both before and inside locks/FIFO pre-spawn guards. `Git.commit()` respects the user's Git identity, signing, and hooks, returning git's first output line on success and surfacing git's full refusal text without clearing the commit message draft on failure; commit shortcut labels (`Cmd+Enter` on macOS, `Ctrl+Enter` elsewhere) use `displayKeyForPlatform` from `src/view/keys.ts`.
 - For `REQ-06` (`Q2`, `B8`), both single-file `discard()` and bulk `discardMany()` warn explicitly in the danger confirmation dialog when any target tracked file has open unsaved editor edits (`state.dirty[canon]`), wrap `backend.gitDiscard()` in `changingOnDisk()`, check `backend.sizes()` afterward to call `fileRemoved()` or `revert()`, fire `historyChanged`, and suppress duplicate `treeVersion` polling via `suppressedTreeVersion`. In the browser host (`!inApp`), `"Move to trash…"` is omitted from context menus and row buttons for untracked files, and bulk discard excludes untracked files upfront with a desktop-only notice before opening the confirmation modal.
 - For `REQ-08` and `REQ-09` (`Q1`, `Q3`, `B12`), before switching local branches (`gitSwitchBranchForRepo`) or running mutating stash actions (`push`, `pop`, `apply` in `gitStashForRepo`), open dirty documents belonging to the target repository trigger a `choose()` confirmation listing them (`Save all & continue`, `Continue without saving`, or `Cancel`). `resolveGitCommandRepo` matches `folderRoots` for merged shared-repo RO locks up front before prompting, and every async branch/stash/blame/discard/reconcile continuation checks workspace identity and mid-dialog RO state before mutating disk. After git mutates disk, open clean documents in that repo are reconciled immediately (reloaded if changed, removed if deleted) while dirty documents surface external-change conflicts if altered on disk, without triggering a duplicate `treeVersion` poll. Selecting a stash entry in `List stashes (N)` opens a follow-up QuickPick offering `Apply <ref>` / `Pop <ref>` (on writable repos, validated against `/^stash@\{\d+\}$/`) or copying its summary (on read-only repos).
+- For `REQ-21` and `REQ-22`, one button beside the branch says what is due (`remoteDue()`: Publish, Pull n, Push n) and is not there when nothing is. The network step runs beside the queue (`aside()`), so status and staging answer meanwhile; the merge of a pull runs inside it. `gitRemote` answers with where it stopped (`publish`, `choose`, `diverged`, `behind`, `conflict`) and `gitRemoteForRepo()` asks there. A branch that follows one of another name (made from `origin/main`) is published under its own.
+- For `REQ-23` and `REQ-24`, the commit is named by its SHA: one made meanwhile in a terminal is not changed in its place. The message box says that it is changing the last commit, takes the keyboard, and Cancel puts it back; words typed before stay.
 - For `REQ-10` (`Q7`), `git-blame-line` warns when the active file has unsaved edits (noting blame reflects saved disk lines) and distinguishes cursor lines past disk EOF from `"outside Git or untracked file"`.
 - For `REQ-11` (`B9`), Tree View folder rows support `onMenu` keyboard context menus (`ContextMenu` / `Shift+F10` / right-click) for folder-level Stage, Unstage, and Discard (ADR 0010), and Graph commit file rows support `ContextMenu` / `Shift+F10` matching Ticket commit rows.
 - For `REQ-12` (`Q6`), `Git.recentLog(25)` passes `-m -M --first-parent` and `Git.commitFile()` passes `-m -M --first-parent` on `diff-tree` so merge commits list and diff renamed files against parent 1; Graph commit rows omit `aria-expanded` when a commit has zero changed files.
@@ -78,16 +84,16 @@ Feature-owned settings, UI toggles, constants (`KNOB-*`), and technical/safety b
 | `KNOB-05` | `review.layout.csv` | `table` def | `review.layout.csv`: `"table"`, `"split"`, `"inline"`; invalid falls back. |
 | `KNOB-06` | Review diff filter | `false` def, `true` | Ephemeral `mdOnlyChanged` / `csvOnlyChanged` checkboxes hide unchanged rows. |
 | `KNOB-07` | Ticket log scope | `active` def, `file` | Switches Ticket commits between `activeTicket` and active file's linked ticket. |
-| `KNOB-08` | Caps & timeouts | Module constants | `100` batch; `30s`/`120s` timeout; `20 MiB` out; `500` rows; `4M` cells; `300/400ms`. |
-| `CTR-01` | Local-only Git | ADR 0022 env/argv | No shell, no remote/rewrite cmds; `GIT_TERMINAL_PROMPT=0`, `LC_MESSAGES=C`. |
+| `KNOB-08` | Caps & timeouts | Module constants | `100` batch; `30s`/`120s`/`300s`; `20 MiB` out; `500` rows; `4M` cells; `300/400ms`. |
+| `CTR-01` | Never-forced Git | ADR 0022 env/argv | No shell, force, rebase or hard reset; `GIT_TERMINAL_PROMPT=0`, `LC_MESSAGES=C`. |
 | `CTR-02` | Arg & ref safety | Strict validators | `--literal-pathspecs`, `--`, `--end-of-options`, branch/range/SHA/stash/path checks. |
 | `CTR-03` | Repo confinement | Workspace & `realTop` | `resolveGitForPath`, `resolveRepoTarget`, `resolveRealPath` (depth<=40), `rejectRoot`. |
 | `CTR-04` | Lossless parsing | Porcelain v2 & `-z` | Preserves spaces, leading spaces, UTF-8, quotes & C/octal escapes (`unquoteGitPath`). |
-| `CTR-05` | Serial & dispose | Per-folder FIFO | `this.last` serializes git commands; `dispose()` kills `active` procs & blocks new. |
+| `CTR-05` | Serial & dispose | Per-folder FIFO | `this.last` serializes all but fetch/push; `dispose()` kills `active` procs & blocks new. |
 | `CTR-06` | Discard backup | `alone` + `keep` | Serializes w/ saves; `History.keep` before `restore --worktree`; aborts on fail. |
 | `CTR-07` | Review XSS guard | `DOMPurify` config | Forbids active/media/SVG/form tags & `style`/`src`/`data-*`; blocks link nav; escapes FM. |
 | `CTR-08` | ReviewFlow FSM | `reviewFlow()` | Serial open queue, silent compare replace, prompt over actionable, re-entry locks. |
-| `CTR-09` | Git backend RPC | `BackendApi` (21) | All `git*` methods in `src/shared/protocol.ts` routed by workspace/repo target. |
+| `CTR-09` | Git backend RPC | `BackendApi` (26) | All `git*` methods in `src/shared/protocol.ts` routed by workspace/repo target. |
 | `CTR-10` | A11y & 27-theme AA | ARIA + `>=4.5:1` | Shape-distinct gutter marks, `tree`/`status`/`alert` ARIA, keyboard menus, 27-theme AA. |
 | `CTR-11` | Public hygiene | `AGENTS.md` | No work STARLIMS code, deployment hosts, staff names, transcripts, or credentials. |
 
@@ -128,6 +134,7 @@ Lifecycle states (`STATE-*`) and invalid-input / error-recovery paths (`ERR-*`).
 | `ERR-08` | Web-host trash | Hidden / notice | Browser host omits untracked trash actions & notifies upfront; tracked discard works. |
 | `ERR-09` | Review accept fail | Stay open + alert | Keeps ReviewView open w/ user's edits and error banner; retry or reject safely. |
 | `ERR-10` | Disposed Git/model | Clean stop | Kills running git procs, rejects new spawns; stops gutter mark timers/draws safely. |
+| `ERR-11` | Remote fails | Says why | Sign-in, no answer, refused: git's words, never with a password; nothing here has changed. |
 
 ---
 
@@ -143,6 +150,11 @@ Append-only log of changes from the initial design.
 | `2026-12-03` | Pass 2 QA ratchets | D7–D8 | Wrapped `.diff-sides`/`.diff-size` on narrow viewports; isolated multi-repo overflow init CTA. |
 | `2026-12-06` | Cycle 2 QA ratchets | C2-D1–D10 | Fixed RO/shared repos, Review/Start/MD/Plan focus, async staleness, Solid resets, merges & kill. |
 | `2026-12-13` | Cycle 3 QA ratchets | C3-1–C3-P2-4 | Fail-closed scan, RO TOCTOU, peer gitChanged, Review close/UNC, Cmd+Enter, reset & isolation. |
+| `2026-12-22` | Whole ticket key | Text contained in | `RGT-10` no longer finds the commits of `RGT-101` (ADR 0065). |
+| `2026-12-23` | Named branches | Merge not found | `RGT-10-expiry-check` is `RGT-10`'s; adding a key puts the cursor in the message. |
+| `2026-12-23` | Long paths | Left out unseen | Git on Windows is told of paths over 260 characters, which it passed over (0071). |
+| `2026-12-24` | Remote Git | Local only | Fetch, pull and push when asked, with the machine's git and sign-in (ADR 0022). |
+| `2026-12-24` | Last commit | No rewriting | It can be amended or undone while no remote has it (ADR 0022). |
 
 ---
 
@@ -172,6 +184,10 @@ Verified `2026-12-13` via Cycle 3 deterministic suites (Bun `1.4.4`, `LC_ALL=C` 
 | `REQ-18` | `PASS` | `unit, live-ui` | `test/gitReviewViewAssurance.test.ts`, `test/sourceControlVsCode.test.ts`, QA live-ui |
 | `REQ-19` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts` |
 | `REQ-20` | `PASS` | `unit, contract` | `test/gitReviewAssurance.test.ts`, `test/r6aAgentAndGitBackend.test.ts` |
+| `REQ-21` | `PASS` | `unit, live-ui` | `test/gitRemote.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-24 |
+| `REQ-22` | `PASS` | `unit, live-ui` | `test/gitRemote.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-24 |
+| `REQ-23` | `PASS` | `unit, live-ui` | `test/gitRemote.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-24 |
+| `REQ-24` | `PASS` | `unit, live-ui` | `test/gitRemote.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-24 |
 | `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-03` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), `test/r6AgentGitSearch.test.ts`, QA live-ui |
@@ -211,6 +227,7 @@ Verified `2026-12-13` via Cycle 3 deterministic suites (Bun `1.4.4`, `LC_ALL=C` 
 | `ERR-08` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts`, QA web-host live-ui |
 | `ERR-09` | `PASS` | `state-machine, ui` | `test/gitReviewAssurance.test.ts` (45-step FSM), `test/r6cGitReviewHistoryDiff.test.ts` |
 | `ERR-10` | `PASS` | `state-machine` | `test/gitReviewAssurance.test.ts` (Git dispose), `test/gitReviewViewAssurance.test.ts` (model dispose) |
+| `ERR-11` | `PASS` | `unit` | `test/gitRemote.test.ts` |
 
 ---
 

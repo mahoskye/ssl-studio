@@ -17,7 +17,7 @@ import { fileLinks, frontPaths, type DocLink } from "../shared/docLinks";
 import { checkTables } from "../shared/docTables";
 import { frontMatter, many, one, summaryOf, titleOf } from "../shared/frontMatter";
 import { documentHeadings, findHeadingLine } from "../shared/markdownEdit";
-import { buildDocNameIndex, lookupInIndex, nameForIndexed, namePlaces } from "../shared/namedLinks";
+import { buildDocNameIndex, lookupInIndex, nameForIndexed, namePlaces, namesakes } from "../shared/namedLinks";
 import { areaPath, CATALOG_AREAS, CATALOG_FILES_MAX, catalogItems, catalogTemplate, DOC_FOLDERS, fileItems, isCatalog, isFileArea, isPrompt, OPTIONAL_CATALOGS, SCHEMAS, STATE_FILE, toneOf, type AreaFolders, type DocArea, type FileArea } from "../shared/projectDocs";
 import { keysIn, rowsByTicket, ticketColumn } from "../shared/registryTickets";
 import { findUndocumentedSqlRefs, schemaDocKeys } from "../shared/schemaIndex";
@@ -1671,6 +1671,7 @@ export async function listDocs(
 			const places = summary?.names ?? [];
 			if (!places.length) continue;
 			const brokenWiki: { href: string; line: number; column: number; instead?: string }[] = [];
+			const unclear: NonNullable<DocFile["unclear"]> = [];
 			for (const place of places) {
 				if (IMAGE_EMBED_RE.test(place.name)) {
 					const direct = linkTarget(root, doc.path, place.name);
@@ -1682,7 +1683,13 @@ export async function listDocs(
 					}
 					continue;
 				}
-				if (lookupInIndex(place.name, docNameIndex)) continue;
+				if (lookupInIndex(place.name, docNameIndex)) {
+					// The document itself is no choice for a link in it: nobody writes a link to the page it stands on.
+					const others = namesakes(place.name, docNameIndex).filter((other) => other.path !== doc.path);
+					const choices = others.length > 1 || (others.length === 1 && lookupInIndex(place.name, docNameIndex) === doc) ? others.flatMap((other) => nameForIndexed(other, docNameIndex, root) ?? []) : [];
+					if (choices.length) unclear.push({ href: `${place.embed ? "!" : ""}[[${place.name}]]`, name: place.name, line: place.line, column: place.column, choices });
+					continue;
+				}
 				// Valid file transclusions / companion embeds (e.g. `![[samples/query.sql]]`, `![[notes.md]]`, `![[src/Mod/Script.ssl]]`) resolve on disk.
 				if (place.embed || /[\\/]|\.[a-z0-9]{1,8}$/i.test(place.name)) {
 					const relTarget = linkTarget(root, doc.path, place.name);
@@ -1693,6 +1700,7 @@ export async function listDocs(
 				brokenWiki.push({ href: `${place.embed ? "!" : ""}[[${place.name}]]`, line: place.line, column: place.column, ...(instead ? { instead } : {}) });
 			}
 			if (brokenWiki.length) doc.broken = [...(doc.broken ?? []), ...brokenWiki];
+			if (unclear.length) doc.unclear = unclear;
 		} catch {
 			// Skip unreadable files cleanly.
 		}

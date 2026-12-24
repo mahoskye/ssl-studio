@@ -8,6 +8,8 @@ import { callsLeft, type CallLeft } from "./callsLeft";
 import type { CallGraphIn } from "../graph/model";
 import { LspClient } from "./client";
 import { applyTextEdits, FORMAT_WHOLE_UP_TO, formattedParts, selectedLines, smallEdits, trimEdit, typedLead } from "./edits";
+import { blockWords, checksQuestion, keywordsOffered, NO_BLOCK_WORDS, outQuestion, underQuestion, type BlockWords } from "../../shared/blockIndent";
+import { newLineIndent } from "../../shared/formatterIndent";
 import { decodeNameTokens, isDataSourceName, sanitizeLexTokens, type LexToken, type NameToken } from "../../shared/lexicalTokens";
 import { isSqlLanguage } from "../../shared/format";
 import { wholeStyle } from "../../shared/styleProfile";
@@ -298,7 +300,7 @@ export class LspSession {
 		this.client.onAnswering((answering) => setLspAnswering(answering));
 		on("lspState", (state) => {
 			if (state.state === "restarting" || state.state === "stopped" || state.state === "failed") {
-				this.handleDown(state.state);
+				this.handleDown();
 			}
 			if (state.state === "running" && this.root) void this.ensureStarted(this.root, this.folders).catch(() => {});
 		});
@@ -329,7 +331,7 @@ export class LspSession {
 		return this.epoch;
 	}
 
-	private handleDown(reason: string) {
+	private handleDown() {
 		this.epoch++;
 		this.starting = false;
 		this.startKey = "";
@@ -339,7 +341,7 @@ export class LspSession {
 		setLspReadyEpoch(0);
 		this.initialized = null;
 		this.resetVersions();
-		this.client.rejectAll(reason);
+		this.client.rejectAll();
 		this.abortScratchWaiters();
 		this.clearLspDiagnostics();
 		// The next server is asked afresh.
@@ -353,7 +355,7 @@ export class LspSession {
 		this.folders = [];
 		this.server = null;
 		this.capabilities = {};
-		this.handleDown("reset");
+		this.handleDown();
 	}
 
 	private normalizeFolders(root: string, folders?: readonly { path: string; name?: string }[]): { path: string; name: string }[] {
@@ -811,6 +813,50 @@ export class LspSession {
 		} finally {
 			if (this.epoch === myEpoch && this.readyFlag) this.client.notify("textDocument/didClose", { textDocument: { uri } });
 		}
+	}
+
+	/**
+	 * What the server's keywords do to a block (shared/blockIndent.ts): each one it offers is put to its formatter and to
+	 * its checks. Some hundred short questions, asked of each server once, however many editors want to know.
+	 */
+	blockWords(): Promise<BlockWords> {
+		if (this.words?.epoch === this.epoch) return this.words.asked;
+		const mine = { epoch: this.epoch, asked: this.askBlockWords() };
+		this.words = mine;
+		mine.asked.catch(() => {
+			if (this.words === mine) this.words = null;
+		});
+		return mine.asked;
+	}
+	private words: { epoch: number; asked: Promise<BlockWords> } | null = null;
+
+	private async askBlockWords(): Promise<BlockWords> {
+		await this.ready();
+		const myEpoch = this.epoch;
+		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/keywords-${++this.scratchCount}.ssl`).toString();
+		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text: ":" } });
+		let words: string[];
+		try {
+			words = keywordsOffered(await this.client.request("textDocument/completion", { textDocument: { uri }, position: { line: 0, character: 1 } }));
+		} finally {
+			if (this.epoch === myEpoch && this.readyFlag) this.client.notify("textDocument/didClose", { textDocument: { uri } });
+		}
+		const format = (text: string) => this.formatText(text, { tabSize: 4, insertSpaces: false });
+		const under = await Promise.all(words.map((word) => format(underQuestion(word))));
+		const opener = words.find((_, i) => newLineIndent(under[i]!));
+		if (!opener) return NO_BLOCK_WORDS;
+		const [out, found] = await Promise.all([
+			Promise.all(words.map((word) => format(outQuestion(word, opener)))),
+			Promise.all(
+				words.map(async (word) => {
+					const { diagnostics, timedOut } = await this.analyze(checksQuestion(word));
+					// An answer that did not come says nothing of the word: taken as "no error", it was kept until the next start.
+					if (timedOut) throw new Error("the checks did not answer");
+					return diagnostics;
+				}),
+			),
+		]);
+		return blockWords(words.map((word, i) => ({ word, under: under[i]!, out: out[i]!, found: found[i]! })));
 	}
 
 	/** As `lspAnswering`, read now: for work that is not drawn (a save deciding how long to wait). */
@@ -1517,9 +1563,9 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 		async provideCompletionItems(model, position, context) {
 			if (!isServed(model)) return { suggestions: [] };
 			const result = await quiet(session.request("textDocument/completion", { ...doc(model), position: toPosition(position), context: completionContext(context) }), null);
-			// Closed while the server was asked (its tab shut, a scratch copy let go): there is no list to show, and
-			// reading the document now raised "Something went wrong".
-			if (model.isDisposed()) return { suggestions: [] };
+			// Closed while the server was asked (its tab shut, a scratch copy let go), or shorter now than where it was asked
+			// for (undone, read again from disk): there is no list to show, and reading the line raised "Something went wrong".
+			if (model.isDisposed() || position.lineNumber > model.getLineCount()) return { suggestions: [] };
 			const items = (result?.items ?? result ?? []) as any[];
 			const word = model.getWordUntilPosition(position);
 			const range = new monaco.Range(position.lineNumber, word.startColumn, position.lineNumber, word.endColumn);
@@ -1595,10 +1641,12 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 		async provideReferences(model, position, context) {
 			if (!isServed(model)) return [];
 			const startEpoch = session.currentEpoch;
-			return locations(
-				await quiet(session.request("textDocument/references", { ...doc(model), position: toPosition(position), context: { includeDeclaration: context.includeDeclaration } }), null),
-				startEpoch,
-			);
+			const ask = async (includeDeclaration: boolean) =>
+				locations(await quiet(session.request("textDocument/references", { ...doc(model), position: toPosition(position), context: { includeDeclaration } }), null), startEpoch);
+			const found = await ask(context.includeDeclaration);
+			// One place is all there is: where it is only the name's own, the editor went nowhere and said nothing. With
+			// none it says that no references were found.
+			return found.length === 1 && context.includeDeclaration && !(await ask(false)).length ? [] : found;
 		},
 	});
 	/** The name the server last said a rename is of, and in which document: what the editor's box opened with. */

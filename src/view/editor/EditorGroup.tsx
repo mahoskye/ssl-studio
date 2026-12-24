@@ -1,5 +1,6 @@
 // One editor group: a tab strip over one Monaco editor that shows the
 // group's active document. Two groups side by side make a split.
+import { shownPath } from "../../shared/osWords";
 import { DEFAULT_CODE_FONT, resolveFontStack } from "../../shared/fonts";
 import { canFormatNonSsl, fixedSqlDialectFor, SQL_DIALECTS, sqlDialectInfo } from "../../shared/format";
 import { createMiddleCloseTracker } from "../../shared/middleClickGuard";
@@ -12,7 +13,7 @@ import { tabShown } from "../recentTabs";
 import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
+import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
 import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
@@ -95,6 +96,8 @@ export function clearEditorViewStates(path?: string, groupIndex?: number) {
 /** The editor width, in pixels, from which the minimap is shown: under it, code at the line length would run beneath the map. */
 const MINIMAP_FROM = 640;
 export const editors: monaco.editor.IStandaloneCodeEditor[] = [];
+/** Counts each time an editor is put in `editors` or taken out, for what follows the editor in front. */
+export const [editorsFiled, setEditorsFiled] = createSignal(0);
 
 /** Resolves the editor group index owning `source` (including embedded widgets like Peek views inside a group editor). */
 export function editorGroupOf(source: monaco.editor.ICodeEditor | null | undefined): number | undefined {
@@ -430,8 +433,10 @@ export function EditorGroup(props: { index: number }) {
 		({ at, ed }) => {
 			if (!ed) return;
 			editors[at] = ed;
+			setEditorsFiled((n) => n + 1);
 			return () => {
 				if (editors[at] === ed) delete editors[at];
+				setEditorsFiled((n) => n + 1);
 			};
 		},
 	);
@@ -575,8 +580,15 @@ export function EditorGroup(props: { index: number }) {
 				if (updateCursor && at) s.cursor = { line: at.lineNumber, column: at.column };
 			});
 		});
+		/** Where the file is now, for the next time the folder is opened. Not while the editor goes from one file to another. */
+		const notePlace = () => {
+			const at = editor.getPosition();
+			if (!shown || !at || !isMonacoVisible() || editor.getModel() !== documents.get(shown)?.model) return;
+			rememberPlace(shown, { line: at.lineNumber, column: at.column, top: editor.getVisibleRanges()[0]?.startLineNumber ?? 1 });
+		};
 		editor.onDidScrollChange((e) => {
 			if (!e.scrollTopChanged) return;
+			notePlace();
 			if (e.scrollTop > 22 && !scrolled()) setScrolled(true);
 			else if (e.scrollTop < 6 && scrolled()) setScrolled(false);
 			if (shown && isMonacoVisible()) {
@@ -604,6 +616,7 @@ export function EditorGroup(props: { index: number }) {
 				});
 		});
 		editor.onDidChangeCursorPosition((e) => {
+			notePlace();
 			// A click into the other group gives this editor the keyboard and moves its cursor in one task, and the
 			// store's `activeGroup` (set on focus, just above) still reads as the old group until the next flush. The
 			// keyboard being here says the same thing sooner, so that first click is a place to go back to as well.
@@ -748,6 +761,16 @@ export function EditorGroup(props: { index: number }) {
 				if (doc) {
 					const view = viewStates.get(`${index}:${path}`) ?? lastViews.get(path!);
 					if (view) ed.restoreViewState(view);
+					else if (monacoShown) {
+						// The first time since the folder was opened: where it was left the last time.
+						const place = rememberedPlace(path!);
+						if (place) {
+							const lines = doc.model.getLineCount();
+							const line = Math.min(place.line, lines);
+							ed.setPosition({ lineNumber: line, column: Math.min(place.column, doc.model.getLineMaxColumn(line)) });
+							ed.setScrollTop(ed.getTopForLineNumber(Math.min(place.top, lines)), monaco.editor.ScrollType.Immediate);
+						}
+					}
 					const isActiveGroup = state.activeGroup === index;
 					const revealed = isActiveGroup && monacoShown ? reveal(path!) : undefined;
 					const keepExternalFocus = wasUnmounted && shouldPreserveExternalFocusOnMount(section, document.activeElement, document.body);
@@ -818,12 +841,16 @@ export function EditorGroup(props: { index: number }) {
 	);
 	const labels = () => tabLabels(groupTabs(), state.workspace);
 	const activate = (path: string, focus = false) => {
+		if (focus) {
+			frontTab(path, props.index);
+			queueMicrotask(() => tabs.get(path)?.focus());
+			return;
+		}
 		setState((s) => {
 			s.activeGroup = props.index;
 			const g = s.groups[props.index];
 			if (g) g.active = path;
 		});
-		if (focus) queueMicrotask(() => tabs.get(path)?.focus());
 	};
 	/** Left and Right walk the tabs, as in any tab strip; Delete closes one. */
 	const onTabKey = (e: KeyboardEvent, path: string) => {
@@ -1059,7 +1086,7 @@ export function EditorGroup(props: { index: number }) {
 	const folioAlert = (): { kind: "near" | "over"; text: string; icon?: "warning" | "question"; title?: string; onClick?: () => void } | null => {
 		const path = active();
 		if (!path) return null;
-		if (state.conflicts[path]) return { kind: "over", text: "Changed on disk" };
+		if (state.conflicts[path]) return { kind: "over", text: state.conflicts[path] === "gone" ? "No longer on disk" : "Changed on disk" };
 		if (path === activePath() && isSsl()) {
 			const s = scriptSize();
 			if (s) {
@@ -1241,12 +1268,16 @@ export function EditorGroup(props: { index: number }) {
 									tabEl = el;
 									tabs.set(path, el);
 								}}
-								title={`${isUntitled(path) ? `${base(path)} (unsaved buffer)` : path}${isPathReadOnly(path) ? "\nRead-only workspace folder" : ""}${state.conflicts[path] ? "\nChanged on disk since you opened it" : state.dirty[path] ? "\nUnsaved changes" : ""}${groupPreview() === path ? "\nOpened for a look: the next file clicked takes this tab. Double-click the tab, or press Enter on it, to keep it." : ""}`}
+								title={`${isUntitled(path) ? `${base(path)} (unsaved buffer)` : shownPath(path)}${isPathReadOnly(path) ? "\nRead-only workspace folder" : ""}${state.conflicts[path] === "gone" ? "\nNo longer on disk: saving puts it back" : state.conflicts[path] ? "\nChanged on disk since you opened it" : state.dirty[path] ? "\nUnsaved changes" : ""}${groupPreview() === path ? "\nOpened for a look: the next file clicked takes this tab. Double-click the tab, or press Enter on it, to keep it." : ""}`}
 								tabindex={active() === path ? 0 : -1}
-								aria-label={`${labels().get(path) ?? base(path)}${isPathReadOnly(path) ? ", read-only" : ""}${groupPreview() === path ? ", opened for a look" : ""}${groupPinned().includes(path) ? ", pinned" : ""}${state.conflicts[path] ? ", changed on disk" : state.dirty[path] ? ", unsaved changes" : ""}`}
+								aria-label={`${labels().get(path) ?? base(path)}${isPathReadOnly(path) ? ", read-only" : ""}${groupPreview() === path ? ", opened for a look" : ""}${groupPinned().includes(path) ? ", pinned" : ""}${state.conflicts[path] === "gone" ? ", no longer on disk" : state.conflicts[path] ? ", changed on disk" : state.dirty[path] ? ", unsaved changes" : ""}`}
 								aria-selected={active() === path ? "true" : "false"}
 								aria-haspopup="menu"
 								onKeyDown={(e) => e.target === e.currentTarget && onTabKey(e, path)}
+								// The keyboard goes to the file, as in VS Code. The arrow keys walk the tabs from Tab or Shift+Tab.
+								onClick={(e) => {
+									if (!(e.target as Element).closest("button")) focusRequest.fire("editor");
+								}}
 								onDblClick={() => keepTab(path, props.index)}
 								onContextMenu={(e) => {
 									e.preventDefault();
@@ -1284,7 +1315,7 @@ export function EditorGroup(props: { index: number }) {
 									<Icon name="lock" class="tab-lock" />
 								</Show>
 								<Show when={state.conflicts[path]}>
-									<span class="conflict-mark" aria-label="changed on disk">
+									<span class="conflict-mark" aria-label={state.conflicts[path] === "gone" ? "no longer on disk" : "changed on disk"}>
 										!
 									</span>
 								</Show>

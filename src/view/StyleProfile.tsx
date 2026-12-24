@@ -1,5 +1,6 @@
 // The style profile editor: the language server's `ssl` settings, per user,
 // per workspace, or per multi-root folder, with the house preset (decisions 0002, 0005, 0006, 0056).
+import { appMade } from "./editor/appMade";
 import { Icon } from "./Icon";
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "./asyncQuery";
@@ -753,7 +754,7 @@ export function StyleProfile() {
 					</h3>
 					<Show when={state.lsp.state === "running" && state.workspace} fallback={<p class="hint">The preview is formatted by the language server, and appears when it is running with a folder open.</p>}>
 						<Show when={!preview()?.error} fallback={<p class="hint">The sample could not be formatted: {preview()?.error}</p>}>
-							<pre class="block-code" style={{ "tab-size": String(previewTabSize()) }} innerHTML={preview()?.html ?? ""} />
+							<pre ref={appMade} class="block-code" style={{ "tab-size": String(previewTabSize()) }} innerHTML={preview()?.html ?? ""} />
 						</Show>
 					</Show>
 				</section>

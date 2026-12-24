@@ -1,7 +1,8 @@
 // Spec-derived deterministic backend, shared-helper, security-contract,
 // pairwise knob matrix, and seeded state-machine assurance tests for
 // Source Control & Review (docs/features/source-control-and-review.md).
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { removeFolder } from "./removeFolder";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -32,6 +33,7 @@ import {
 	resolveTicketCommitKey,
 } from "../src/view/panels/gitTree";
 import { diffCsvTables, filterDiffRows, reviewFlow } from "../src/view/editor/reviewFlow";
+import { linkFolder, unreadable, windows } from "./machine";
 
 const rootTmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-git-assurance-")));
 const gitCfgDir = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-git-assurance-cfg-")));
@@ -54,8 +56,8 @@ afterAll(() => {
 		if (v === undefined) delete process.env[k];
 		else process.env[k] = v;
 	}
-	rmSync(rootTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-	rmSync(gitCfgDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	removeFolder(rootTmp);
+	removeFolder(gitCfgDir);
 });
 
 function makeHost(opts: { kind?: "app" | "browser"; trash?: (path: string) => Promise<void> } = {}): Host {
@@ -97,6 +99,14 @@ const readRepo = (rel: string) => readFileSync(resolve(import.meta.dir, "..", re
 // =============================================================================
 // 1. Phase 2 Red->Green Backend & Shared Regressions
 // =============================================================================
+/** Has every git this process starts go through a wait: before its work, or in the place of it. Gives what undoes it. */
+function slowGit(ms: number, which: (command: string[]) => boolean, instead = false): () => void {
+	const start = Bun.spawn;
+	const wait = `await Bun.sleep(${ms}); ${instead ? "" : 'process.exit(await Bun.spawn(process.argv.slice(1), { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited);'}`;
+	const slow = spyOn(Bun, "spawn").mockImplementation(((command: string[], options: any) => start(command[0] === "git" && which(command) ? [process.execPath, "-e", wait, "--", ...command] : command, options)) as any);
+	return () => slow.mockRestore();
+}
+
 describe("Phase 2 Red->Green backend & shared regressions", () => {
 	test("[REQ-03][CTR-04] parseStatus tags tracked submodules (1 XY S...) with repository: true", () => {
 		const H = "0000000000000000000000000000000000000000";
@@ -556,7 +566,7 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		}
 	}, 30_000);
 
-	test.skipIf(!hasGit)("[CTR-01][CTR-02][CTR-05][CTR-11][ERR-07][ERR-10] ADR 0022 local-only contract, path/stash validators, dispose() kills active spawn, public hygiene", async () => {
+	test.skipIf(!hasGit)("[CTR-01][CTR-02][CTR-05][CTR-11][ERR-07][ERR-10] ADR 0022 never-forced contract, path/stash validators, dispose() kills active spawn, public hygiene", async () => {
 		// CTR-01: Behavioral gitEnv() + static ADR 0022 check on src/bun/git.ts
 		const env = gitEnv({ LC_ALL: "de_DE.UTF-8", LANGUAGE: "de", PATH: "/usr/bin" });
 		expect(env.GIT_TERMINAL_PROMPT).toBe("0");
@@ -566,7 +576,7 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		expect(env.LC_CTYPE).toBe("de_DE.UTF-8");
 		const gitSrc = readRepo("src/bun/git.ts");
 		expect(gitSrc).not.toMatch(/shell\s*:\s*true/);
-		for (const forbidden of [/\b(?:run|done)\s*\(\s*\[\s*"push"/, /"pull"/, /"fetch"/, /"clone"/, /"rebase"/, /"cherry-pick"/, /"--amend"/, /"--hard"/]) {
+		for (const forbidden of [/"--force/, /"-f"/, /"\+refs/, /"--mirror"/, /"--delete"/, /"clone"/, /"rebase"/, /"cherry-pick"/, /"--hard"/, /"clean"/]) {
 			expect(gitSrc).not.toMatch(forbidden);
 		}
 
@@ -986,7 +996,8 @@ describe("Deterministic seeded state machines", () => {
 		} finally {
 			git.dispose();
 		}
-	}, 30_000);
+		// Some 200 real git processes: 11 seconds on Windows with nothing else to do. The limit is there for one that hangs.
+	}, 120_000);
 
 	test("[REQ-16][CTR-08][STATE-09][ERR-09] reviewFlow seeded state machine preserves single-slot, edit-loss guard & accept-failure retention across 45 steps", async () => {
 		const SEED = 20261204;
@@ -1134,36 +1145,41 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 			expect(trashed).toEqual([]);
 			expect(existsSync(join(deepDir, ".git"))).toBe(true);
 
-			// 3. Unreadable child directory (0o000) & readable non-searchable 0o444 dir holding a `.git` file (C3-P2-3, POSIX non-root): fail closed
-			if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+			// 3. Unreadable child directory (0o000) & readable non-searchable 0o444 dir holding a `.git` file (C3-P2-3): fail closed
+			{
 				const unreadableParent = join(root, "locked-vendor");
 				const lockedChild = join(unreadableParent, "secret");
 				mkdirSync(join(lockedChild, ".git"), { recursive: true });
-				chmodSync(lockedChild, 0o000);
+				const readable = unreadable(lockedChild);
 				try {
-					expect(scanOwnRepositories(unreadableParent).truncated).toBe(true);
+					// Windows says that a name is there without listing the folder, and so the repository is found.
+					const scan = scanOwnRepositories(unreadableParent);
+					expect(scan.truncated || scan.repos.includes(lockedChild)).toBe(true);
 					expect(containsOwnRepository(unreadableParent)).toBe(true);
 					await expect(backend.api.gitDiscard(unreadableParent)).rejects.toThrow(/nested git repositories|repository of its own/i);
 					expect(trashed).toEqual([]);
 				} finally {
-					chmodSync(lockedChild, 0o755);
+					readable();
 				}
 
-				const parent444 = join(root, "vendor-444");
-				const worktree444 = join(parent444, "sub-worktree");
-				mkdirSync(worktree444, { recursive: true });
-				writeFileSync(join(worktree444, ".git"), "gitdir: ../elsewhere\n");
-				chmodSync(worktree444, 0o444);
-				try {
-					expect(scanOwnRepositories(worktree444).truncated).toBe(true);
-					expect(containsOwnRepository(worktree444)).toBe(true);
-					expect(scanOwnRepositories(parent444).truncated).toBe(true);
-					expect(containsOwnRepository(parent444)).toBe(true);
-					await expect(backend.api.gitDiscard(worktree444)).rejects.toThrow(/nested git repositories|repository of its own/i);
-					await expect(backend.api.gitDiscard(parent444)).rejects.toThrow(/nested git repositories|repository of its own/i);
-					expect(trashed).toEqual([]);
-				} finally {
-					chmodSync(worktree444, 0o755);
+				// A folder that can be listed and not gone into: Windows lets everyone go through a folder.
+				if (!windows) {
+					const parent444 = join(root, "vendor-444");
+					const worktree444 = join(parent444, "sub-worktree");
+					mkdirSync(worktree444, { recursive: true });
+					writeFileSync(join(worktree444, ".git"), "gitdir: ../elsewhere\n");
+					chmodSync(worktree444, 0o444);
+					try {
+						expect(scanOwnRepositories(worktree444).truncated).toBe(true);
+						expect(containsOwnRepository(worktree444)).toBe(true);
+						expect(scanOwnRepositories(parent444).truncated).toBe(true);
+						expect(containsOwnRepository(parent444)).toBe(true);
+						await expect(backend.api.gitDiscard(worktree444)).rejects.toThrow(/nested git repositories|repository of its own/i);
+						await expect(backend.api.gitDiscard(parent444)).rejects.toThrow(/nested git repositories|repository of its own/i);
+						expect(trashed).toEqual([]);
+					} finally {
+						chmodSync(worktree444, 0o755);
+					}
 				}
 			}
 		} finally {
@@ -1306,8 +1322,8 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 			}
 			expect(existsSync(join(plainInitDir, ".git"))).toBe(false);
 
-			// 5b. C3-P2-4 (POSIX): symlinked-subdir sibling outside lexical repo tree added RO live while mutation is queued in FIFO
-			if (process.platform !== "win32") {
+			// 5b. C3-P2-4: symlinked-subdir sibling outside lexical repo tree added RO live while mutation is queued in FIFO
+			{
 				await backend.api.removeWorkspaceFolder(pkgB);
 				await backend.api.gitUnstage([fileA]);
 				const outsideDir = join(rootTmp, "c3-p2-4-outside");
@@ -1315,18 +1331,8 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 				const linkPkgB = join(outsideDir, "link-pkgB");
 				symlinkSync(pkgB, linkPkgB, "dir");
 
-				const slowBin = join(rootTmp, "c3-p2-4-slow-git");
-				mkdirSync(slowBin, { recursive: true });
-				const realGitPath = Bun.which("git")!;
-				const shimPath = join(slowBin, "git");
-				writeFileSync(
-					shimPath,
-					`#!/bin/sh\nif [ "$4" = "log" ] || [ "$5" = "log" ] || [ "$6" = "log" ] || [ "$7" = "log" ]; then sleep 0.08; fi\nexec "${realGitPath}" "$@"\n`,
-				);
-				chmodSync(shimPath, 0o755);
-				const prevPath = process.env.PATH;
+				const atSpeed = slowGit(80, (command) => command.includes("log"));
 				try {
-					process.env.PATH = `${slowBin}:${prevPath ?? ""}`;
 					const blockerLog = backend.api.gitRecentLog(5, pkgA);
 					const queuedSymlinkStage = capture(backend.api.gitStage([fileA]));
 					await Promise.resolve();
@@ -1339,8 +1345,7 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 					if (!symlinkStageRes.ok) expect(symlinkStageRes.err.message).toMatch(/read-only/i);
 					expect((await backend.api.gitStatus(pkgA))!.files.some((f) => f.staged)).toBe(false);
 				} finally {
-					if (prevPath === undefined) delete process.env.PATH;
-					else process.env.PATH = prevPath;
+					atSpeed();
 				}
 			}
 
@@ -1563,22 +1568,17 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 		gDispose.dispose();
 		await expect(pStatus).rejects.toThrow(/disposed/i);
 
-		// 2. Deterministic timeout during repository() (C3-P2-2): slow fake git shim guarantees rev-parse times out & does NOT cache null
-		if (process.platform !== "win32") {
-			const slowBin = join(rootTmp, "c3-9-slow-bin");
-			mkdirSync(slowBin, { recursive: true });
-			const shim = join(slowBin, "git");
-			writeFileSync(shim, "#!/bin/sh\nsleep 0.25\n");
-			chmodSync(shim, 0o755);
-			const prevPath = process.env.PATH;
-			const gTimeout = new Git(root, 40);
+		// 2. Deterministic timeout during repository() (C3-P2-2): a git that answers late guarantees rev-parse times out & does NOT cache null
+		{
+			// Windows takes 60 ms to start git, and longer beside other tests.
+			const brief = windows ? 2500 : 40;
+			const gTimeout = new Git(root, brief);
+			const atSpeed = slowGit(brief * 6, () => true, true);
 			try {
-				process.env.PATH = `${slowBin}:${prevPath ?? ""}`;
 				await expect(gTimeout.repository()).rejects.toThrow(/timed out/i);
 				expect(gTimeout.peekTop()).toBeUndefined();
 			} finally {
-				if (prevPath === undefined) delete process.env.PATH;
-				else process.env.PATH = prevPath;
+				atSpeed();
 			}
 			// Same Git instance recovers cleanly once normal git is back on PATH (no poisoned null cache)
 			try {
@@ -1591,7 +1591,7 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 		}
 
 		// 3. Missing git binary (POSIX PATH pointing to empty dir, avoiding _PATH_DEFPATH fallback on empty string) rejects instead of masquerading as non-repo (ERR-01)
-		if (process.platform !== "win32") {
+		{
 			const emptyBin = join(rootTmp, "c3-9-empty-bin");
 			mkdirSync(emptyBin, { recursive: true });
 			const prevPath = process.env.PATH;
@@ -1615,11 +1615,11 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 		}
 	}, 30_000);
 
-	test.skipIf(!hasGit || process.platform === "win32")("[CTR-03][REQ-01][REQ-04][REQ-06][ERR-06] C3-11: symlinked-ancestor workspace root (macOS /var -> /private/var pattern) deduplicates shared repo, enforces RO, and runs stage/unstage/discard cleanly", async () => {
+	test.skipIf(!hasGit)("[CTR-03][REQ-01][REQ-04][REQ-06][ERR-06] C3-11: symlinked-ancestor workspace root (macOS /var -> /private/var pattern) deduplicates shared repo, enforces RO, and runs stage/unstage/discard cleanly", async () => {
 		const realContainer = join(rootTmp, "c3-11-real");
 		const linkContainer = join(rootTmp, "c3-11-link");
 		mkdirSync(realContainer, { recursive: true });
-		symlinkSync(realContainer, linkContainer, "dir");
+		linkFolder(realContainer, linkContainer);
 
 		const repoReal = join(realContainer, "mono");
 		mkdirSync(repoReal, { recursive: true });

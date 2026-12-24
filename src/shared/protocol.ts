@@ -27,6 +27,7 @@ import type {
 	DebugVariable,
 } from "./debugProtocol";
 import type { FormatDocumentRequest, FormatDocumentResult, SqlDialect } from "./format";
+import type { GitRemoteResult, LastCommit, RemoteOptions, RemoteStep } from "./gitRemote";
 import type { OutputChannelId, OutputLevel } from "./outputChannels";
 import type { TerminalCreateRequest, TerminalInfo, TerminalProfile } from "./terminal";
 import type { Groups, OpenText, SearchOptions } from "./searchPattern";
@@ -169,6 +170,8 @@ export type DocFile = {
 	 * where the file was moved to, most likely.
 	 */
 	broken?: { href: string; line: number; column: number; instead?: string }[];
+	/** Its links by a name that several documents answer to: which ones, the one it leads to first, each by a name that is its alone. */
+	unclear?: { href: string; name: string; line: number; column: number; choices: string[] }[];
 	/** A registry with a "ticket" column: each ticket its rows name, with how many rows it has and how many of them are done. */
 	forTickets?: { key: string; rows: number; done?: number }[];
 	/** Per-ticket code/script tokens extracted from registry columns (keyed by lowercase ticket key). */
@@ -286,7 +289,7 @@ export type KeptText = {
 	encoding?: string;
 };
 export type GitCommit = { sha: string; shortSha: string; time: number; author: string; subject: string; path: string };
-export type TicketGitCommit = { sha: string; shortSha: string; time: number; author: string; subject: string; files: { status: string; path: string; repoPath?: string; inWorkspace?: boolean }[] };
+export type TicketGitCommit = { sha: string; shortSha: string; time: number; author: string; subject: string; files: { status: string; path: string; from?: string; repoPath?: string; inWorkspace?: boolean }[] };
 export type GitGraphCommit = TicketGitCommit & { refs: string[]; parents: string[] };
 export type GitBlameLine = { sha: string; shortSha: string; author: string; date: string; summary: string; ticket?: string; filename?: string };
 export type GitBranchInfo = { name: string; current: boolean; upstream?: string; lastSubject?: string };
@@ -338,6 +341,8 @@ export type Settings = {
 	templatesFolder?: string;
 	/** Folder relative to workspace root for pasted/dropped Markdown image attachments (defaults to `<docs>/attachments`). */
 	attachmentsFolder?: string;
+	/** Who wrote a comment is written into the ticket's file when tickets are imported (ADR 0066). Off unless set. */
+	importCommentNames?: boolean;
 	/** The menu bar across the top of the window. Shown unless set to false. */
 	menuBar?: boolean;
 	/** Parameter names shown beside the arguments of a call. On unless set to false. */
@@ -541,6 +546,8 @@ export interface BackendApi {
 	gitLog(path: string, limit?: number): Promise<GitCommit[]>;
 	/** Local Git commits whose subject/body mentions `ticketKey`, with changed file paths (ADR 0022). */
 	gitTicketLog(ticketKey: string, limit?: number, repoRoot?: string): Promise<TicketGitCommit[]>;
+	/** The commits since a time (in ms) that renamed or removed files, with only those files, newest first. */
+	gitMovesSince(since: number, repoRoot?: string): Promise<TicketGitCommit[]>;
 	/** Recent local Git commits on HEAD with branch/tag refs, parent SHAs, and changed files (ADR 0022). */
 	gitRecentLog(limit?: number, repoRoot?: string): Promise<GitGraphCommit[]>;
 	/** Initializes a new local Git repository in the workspace folder (or `repoRoot`) when none encloses it (ADR 0022). */
@@ -565,6 +572,16 @@ export interface BackendApi {
 	gitCheckout(branch: string, repoRoot?: string): Promise<GitActionResult>;
 	/** Pushes, pops, applies (optionally by validated `stash@{n}` ref in `message`), or lists local Git stash entries. */
 	gitStash(action: "push" | "pop" | "apply" | "list", message?: string, repoRoot?: string): Promise<GitStashResult>;
+	/** The remotes the repository knows, by name. */
+	gitRemotes(repoRoot?: string): Promise<string[]>;
+	/** Fetches, pulls or pushes the branch that is checked out, with the user's own git and sign-in (ADR 0022). Never forced. */
+	gitRemote(step: RemoteStep, options?: RemoteOptions, repoRoot?: string): Promise<GitRemoteResult>;
+	/** The last commit, and whether a remote has it already. Null before the first. */
+	gitLastCommit(repoRoot?: string): Promise<LastCommit | null>;
+	/** Makes the last commit (`sha`) again with what is staged and this message; refused once a remote has it. */
+	gitAmend(message: string, sha: string, repoRoot?: string): Promise<string>;
+	/** Takes the last commit (`sha`) back, with what it held left staged, and gives its message; refused once a remote has it. */
+	gitUndoCommit(sha: string, repoRoot?: string): Promise<string>;
 	/** Puts files into the next commit as they are now; takes them out of it again. */
 	gitStage(paths: string[]): Promise<void>;
 	gitUnstage(paths: string[]): Promise<void>;
@@ -581,6 +598,12 @@ export interface BackendApi {
 	writeImage(path: string, base64: string): Promise<{ path: string; size: number }>;
 	/** Copies a file, or a folder and everything in it, to a path nothing is at yet. */
 	copy(from: string, to: string): Promise<void>;
+	/** The files copied last in the system's file manager, or here. Null where the system cannot be asked. */
+	filesOnClipboard(): Promise<{ path: string; kind: "file" | "dir" }[] | null>;
+	/** Puts files of the workspace on the system's clipboard, for its file manager to paste a copy of: what is then read back from there, or null when it could not. */
+	filesToClipboard(paths: string[]): Promise<string[] | null>;
+	/** Copies one of `filesOnClipboard` into the workspace, to a path nothing is at yet. */
+	copyFromClipboard(from: string, to: string): Promise<void>;
 	trash(path: string): Promise<void>;
 	search(query: string, options: SearchOptions): Promise<SearchHit[]>;
 	/**
@@ -813,6 +836,8 @@ export interface BackendApi {
 	selftestNote(report: object): Promise<void>;
 	/** Copies text with the app's clipboard; false when the host has none (the UI falls back). */
 	clipboard(text: string): Promise<boolean>;
+	/** Names the app's own window as the page is named; nothing in the browser host, whose tab reads the page's. */
+	windowTitle(text: string): Promise<void>;
 }
 
 export type BackendEvents = {
@@ -923,6 +948,8 @@ export type { AgentPermissionProfile };
 export type AgentThreadTurnMeta = {
 	ticket?: string;
 	codePath?: string;
+	/** The part of that file which went with the question, when it was not all of it. */
+	codePart?: string;
 	isCatalogPrompt?: boolean;
 };
 

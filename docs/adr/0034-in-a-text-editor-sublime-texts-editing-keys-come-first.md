@@ -1,12 +1,13 @@
 # ADR 0034: In a text editor, Sublime Text's keys for editing come first
 
-**Status:** Draft
+**Status:** Accepted
 **Date:** 2026-11-26
 **Decided by:** the user set the direction: the code editor is to feel like
 VS Code with IntelliSense and have Sublime Text's keybindings, and the
 keymap was to be done next. The rule below and the list of keys are the
-agent's, written from a review of the editor; the user has not reviewed
-each key.
+agent's, written from a review of the editor. The user went through it on
+2026-12-24: Sublime Text wins on Ctrl+J, Ctrl+Shift+M and Ctrl+Shift+D, and
+Ctrl+click adds a cursor.
 
 Under [ADR 0032](0032-design-precedents-and-interaction-standards.md)
 (keybindings: Sublime Text) and
@@ -134,5 +135,6 @@ shell: VS Code).
   in Settings since
   [ADR 0039](0039-the-code-editors-keys-can-be-changed-in-settings.md),
   which also says whose a key is once the user has given it away.
-- The keys for a Mac are written from Sublime Text's own list and have not
-  been run on one.
+- The keys for a Mac are written from Sublime Text's own list. The tests and
+  the desktop self-tests pass on a Mac (2026-12-24); nobody has typed with
+  the keys on one.

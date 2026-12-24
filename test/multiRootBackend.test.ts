@@ -281,7 +281,7 @@ describe("ADR 0056: Multi-root workspace lifecycle, read-only guards, and nested
 		// Symlinks inside writable parent: one pointing into sibling read-only folder, one into nested read-only subfolder!
 		const escapeLink = join(parentDir, "sneaky-link.ssl");
 		const nestedLink = join(parentDir, "nested-link.ssl");
-		if (process.platform !== "win32") {
+		{
 			symlinkSync(siblingRoFile, escapeLink);
 			symlinkSync(nestedRoFile, nestedLink);
 		}
@@ -309,7 +309,7 @@ describe("ADR 0056: Multi-root workspace lifecycle, read-only guards, and nested
 			await expect(backend.api.trash(nestedRo)).rejects.toThrow(/read-only|workspace root/i);
 
 			// 3. Symlinks from writable folder into read-only folders are blocked (both sibling escape and nested realpath!)
-			if (process.platform !== "win32") {
+			{
 				await expect(backend.api.write(escapeLink, "symlink-bypass")).rejects.toThrow(/outside the workspace|read-only/i);
 				await expect(backend.api.write(nestedLink, "nested-symlink-bypass")).rejects.toThrow(/read-only/i);
 			}

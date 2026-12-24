@@ -65,21 +65,21 @@ and crash recovery.
 | --- | --- | --- | --- |
 | `REQ-01` | Bento shell & title | ADR 0027, 0032 | Renders top bar, rail, side/bottom panes, center card, status bar, view-aware title. |
 | `REQ-02` | SplitView sashes | ADR 0020, 0032 | Pointer & keyboard drag resize panes; 50% snap hides; double-click resets sizes. |
-| `REQ-03` | Panel docking | ADR 0020, 0032 | 11 side panels dock left/right; context-gated `objects` & `palette` auto-show cleanly. |
+| `REQ-03` | Panel docking | ADR 0020, 0032 | 11 panels dock left/right; icons stay put, dimmed without content; code opens alone (0064, 0067). |
 | `REQ-04` | Narrow hosting | ADR 0032 | When `!canFitBothPanels`, right panels host in left slot; `reset`/move match `MenuBar`. |
 | `REQ-05` | Unified Top Bar | ADR 0020, 0032 | Home toggle, 7 menus, Back/Forward arrows, Command Center + ticket, layout controls. |
 | `REQ-06` | In-window MenuBar | ADR 0020, 0023 | 7 menus, `Alt`/`F10` nav, `Open Recent`, text-box edits; `menuBar:false` hides bar. |
 | `REQ-07` | Floating RowMenu | ADR 0023, 0032 | Anchored `Menu` & `RowMenu` clamp/flip in viewport, support submenus & kept-focus box. |
-| `REQ-08` | Unified QuickPick | ADR 0044, 0047 | Single palette routes prefixes, switches mode in place, plain `Home`/`End`, RO lock. |
+| `REQ-08` | Unified QuickPick | ADR 0044, 0047 | Single palette routes prefixes, switches mode in place, `Home`/`End`, RO lock; a typed name first. |
 | `REQ-09` | Modals & Queue | ADR 0009, 0032 | FIFO queue serializes `ask`, `choose`, `quickPick`, `quickPickMany`, file browser. |
 | `REQ-10` | Lean StatusBar | ADR 0048, 0049 | Services on left; quiet right side on `settings`/`customizations`/`graph`/`welcome`. |
 | `REQ-11` | Nav trail & mouse | ADR 0020, 0032 | 50-stop Back/Forward (`FAR=10`) across editors & center views (`Alt+Left/Right`, M4/5). |
-| `REQ-12` | Tabs & MRU walk | ADR 0020, 0032 | `CenterTabStrip` roving-tabindex tabs, pins, preview reuse, `Ctrl+Tab` MRU, reopen. |
-| `REQ-13` | Shortcut routing | ADR 0010, 0034 | Routes IME/modal/chord/Markdown/Debug/Terminal/Editor/Sublime-over-shell/Shell keys. |
+| `REQ-12` | Tabs & MRU walk | ADR 0020, 0032 | `CenterTabStrip` tabs, pins, preview reuse, `Ctrl+Tab` MRU, reopen; `Ctrl+W` closes what is in front. |
+| `REQ-13` | Shortcut routing | ADR 0010, 0034 | Routes IME/modal/chord/Markdown/Debug/Terminal/Editor/Shell keys; hints name only keys that work. |
 | `REQ-14` | Start & Welcome | ADR 0032 | `Start` & `.setup-bar` hide RO Primary writes; `Welcome` guards multi-root `Open now`. |
 | `REQ-15` | Quiet filter bar | ADR 0050 | `FilterBox` stays hidden behind funnel until invoked; `Down` jumps to rows below. |
 | `REQ-16` | Toasts & recovery | Confirmed | Deduped 5-toast stack; `RegionBoundary` isolates panes; root crash offers `Save all`. |
-| `REQ-17` | Desktop hot-exit | ADR 0042 | `fitWindow` clamps/cascades desktop window; `mayClose` flushes unsaved work silently. |
+| `REQ-17` | Desktop hot-exit | ADR 0042 | The window opens as it was left, else `fitWindow`; `mayClose` flushes unsaved work silently. |
 | `REQ-18` | Browser web host | Confirmed | Loopback HTTP/WS server injects meta token/CSP, confines static files, muxes LSP. |
 
 ### Behavioral Details
@@ -231,7 +231,7 @@ and crash recovery.
 | `KNOB-03` | `layout.dock` | `{}` | Per-panel `"left" \| "right"` dock override; falls back to `PANELS[i].home`. |
 | `KNOB-04` | `bottomMax/ByMode` | `false` / map | Session bottom maximize & per-mode memory (hidden on `settings`/`customizations`). |
 | `KNOB-05` | `menuBar` | `true` | `true` shows top bar; `false` unmounts bar & `F10` warns `MENU_HIDDEN` (scope `any`). |
-| `KNOB-06` | `outline/palette` | `"on"` | LocalStorage `outline.active:<root>` & `plan.palette.active:<root>` (`"on"\|"off"`). |
+| `KNOB-06` | `outline/palette` | `"on"` | `outline.active:<root>` (code: only if asked) & `plan.palette.active:<root>` (`"on"\|"off"`). |
 | `KNOB-07` | `view.*.mode` | mode defaults | LocalStorage `view.markdown.mode`, `view.plan.mode`, `view.table.text` (`viewModes`). |
 | `KNOB-08` | QuickPick prefix | none (files) | Leading `>`, `@`, `#`, `:`, `?`, facets, `#heading`, plus in-place shortcut switch. |
 | `KNOB-09` | `keys` / platform | `DEFAULT_KEYS` | User-only keymap; macOS `Cmd` labels (`C3-Q1` Opt A), physical `Ctrl` chords, `Cmd+-` guard. |
@@ -312,6 +312,21 @@ and crash recovery.
 | `2026-12-02` | Pass 3 ratchet | `REQ-01`, `STATE-05` | Raised Output `.bottom-bar` wrap to `<=520px` (`P3-1`), eliminating mid-width tab clip. |
 | `2026-12-06` | Cycle 2 ratchets | `REQ-01`..`ERR-07` | Ratcheted D-01..D-08, I-01/I-02, P2-1..P2-4 & P3-1 (shellEffects, BODY modal, <=260px tabs). |
 | `2026-12-08` | Cycle 3 ratchets | `REQ-01`..`ERR-07` | Ratcheted C3-1..C3-14, C3-P2-1..2 & C3-Q1 Opt A (macOS Cmd, resets, sash cancel, RO, paths). |
+| `2026-12-22` | Code opens alone | `REQ-03`, `KNOB-06` | The outline was shown twice and took a third of the window (ADR 0067). |
+| `2026-12-22` | Keys and hints | `REQ-12`, `REQ-13` | `Ctrl+Shift+H` replaces in files; no hint for a key the editor owns (ADR 0064). |
+| `2026-12-23` | Keyboard to editor | `REQ-12` | After a tab click or a close; `Ctrl+W` leaves a review as `Esc` does (ADR 0064). |
+| `2026-12-23` | Error card | `ERR-07` | Built without templates, since a fault in those kept it from showing. |
+| `2026-12-23` | Notices stay true | `REQ-09` | One goes when what it says is no longer so, and counts down (ADR 0070). |
+| `2026-12-23` | Room for a document | `REQ-03`, `KNOB-06` | No panel opens by itself where a document would keep under 340 px (ADR 0070). |
+| `2026-12-23` | The frame is still | `REQ-01` | A long document made the window scroll as a whole when its Links were shown. |
+| `2026-12-23` | Reset the layout | `REQ-04` | It was taken for closing the document panel by hand, which then stayed shut. |
+| `2026-12-23` | Back to the graph | `REQ-11` | A procedure that was renamed since is passed over; Back used to stay there. |
+| `2026-12-23` | Color Theme | `REQ-08` | A command with a list to choose from, as in VS Code (ADR 0070). |
+| `2026-12-23` | Keys on Windows | `REQ-06`, `REQ-13` | Alt alone, Alt+Tab and the browser's own keys; Alt+Shift+F, Ctrl+F4 (0071). |
+| `2026-12-23` | Keys on Linux | `REQ-13` | The page has the keyboard from the start; it took none until it was clicked (0071). |
+| `2026-12-23` | Window as left | `REQ-17`, `REQ-01` | Place, size and full screen kept; title and icon of the window; frame drawn at once (0071). |
+| `2026-12-23` | Two keys | `REQ-13` | ``Ctrl+` `` is the terminal in Markdown too; `Ctrl+Alt+I` asks the agent (0071, 0064). |
+| `2026-12-24` | Title on a Mac | `REQ-01` | Set without waiting: until macOS was done, no file was read or saved, at times for a minute. |
 
 ---
 

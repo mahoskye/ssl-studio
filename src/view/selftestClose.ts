@@ -23,8 +23,8 @@ export const CLOSE_MARK_LATE = "/* selftest: typed just before the close;";
 export const CLOSE_TOLD = ".selftest-kept";
 /** What is written in the document that has no file yet. */
 export const CLOSE_UNTITLED = "selftest: a document with no file yet\n";
-/** The language mode chosen for it after its text was kept: a script, which its name does not say. */
-export const CLOSE_LANGUAGE = "ssl";
+/** The language mode chosen for it after its text was kept: not SSL, which a new file is without being asked. */
+export const CLOSE_LANGUAGE = "sql";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(get: () => T | undefined | null | false, ms = 30_000): Promise<T> {
@@ -67,7 +67,7 @@ export async function selftestClose() {
 
 		// The runner waits for both texts to be kept as they were typed, and says so by a file it puts beside this one.
 		await toldToGoOn(path, "the text was kept as it was typed");
-		// The document with no file is made a script, and nothing is typed in it: its mode has to be kept all the same.
+		// The document with no file is made SQL, and nothing is typed in it: its mode has to be kept all the same.
 		if (!setDocumentLanguage(untitled, CLOSE_LANGUAGE)) throw new Error("the document with no file yet did not take a language mode");
 		// One more line, and no time for it to be kept as typed: the close has to keep it.
 		doc.model.applyEdits([{ range: new monaco.Range(1, 1, 1, 1), text: `${CLOSE_MARK_LATE}\n` }]);

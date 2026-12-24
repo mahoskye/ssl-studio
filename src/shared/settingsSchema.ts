@@ -82,6 +82,7 @@ export const SETTINGS_SCHEMA: readonly SettingMeta[] = [
 	{ key: "markdownReadingHighlight", category: "markdown", label: "Markdown reading highlight", description: "Subtly dim lines below the active cursor (or mouse pointer when reading) in Markdown Live and Read views", scope: "any", keywords: ["markdown", "focus", "dim", "reading"] },
 	{ key: "attachmentsFolder", category: "markdown", label: "Attachments folder", description: "Workspace folder where pasted or dropped Markdown images are saved; empty uses ticket folder or docs/attachments", scope: "any", keywords: ["images", "paste", "drop", "folder"] },
 	{ key: "templatesFolder", category: "markdown", label: "Templates folder", description: "Workspace folder for custom Markdown templates; empty uses docs/templates", scope: "any", keywords: ["templater", "templates", "folder"] },
+	{ key: "importCommentNames", category: "markdown", label: "Names in imported comments", description: "Who wrote a comment is written into the ticket's file. Off, the name stays in the ticket system: a file under Git keeps it for good", scope: "any", keywords: ["import", "jira", "tickets", "author", "privacy"] },
 
 	// SSL & Language Server
 	{ key: "lspPath", category: "ssl", label: "Language server program", description: "Leave empty to have it found automatically", scope: "user", keywords: ["starlims-lsp", "binary", "path", "executable"], userOnlyReason: "Executable paths can only be configured in User settings." },
@@ -186,6 +187,7 @@ export function defaultValueForSetting(key: keyof Settings): unknown {
 		case "wordWrap":
 		case "indentOnType":
 		case "agentUseBackgroundService":
+		case "importCommentNames":
 			return false;
 		case "rulerMargin":
 			return RULER_MARGIN;

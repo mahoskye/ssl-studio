@@ -33,8 +33,8 @@ export default {
 			...(has("vendor/THIRD-PARTY-NOTICES.md") ? { "vendor/THIRD-PARTY-NOTICES.md": "bin/STARLIMS-LSP-THIRD-PARTY-NOTICES.md" } : {}),
 		},
 		watchIgnore: ["dist/**"],
-		linux: { bundleCEF: false },
+		linux: { bundleCEF: false, icon: "assets/icon.png" },
 		mac: { bundleCEF: false },
-		win: { bundleCEF: false },
+		win: { bundleCEF: false, icon: "assets/icon.ico" },
 	},
 } satisfies ElectrobunConfig;

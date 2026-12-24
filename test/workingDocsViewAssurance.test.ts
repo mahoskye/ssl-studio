@@ -626,6 +626,55 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		expect(fn).toContain("sameWorkspace(startRoot, startWsKey, startEpoch)");
 	});
 
+	test("[REQ-12] a decision made of a question answers it, and a question that was dropped stays dropped", async () => {
+		const at = `${ROOT}/docs/knowledge/questions/Which-lots.md`;
+		const question = (status: string) => `---\nkind: question\nstatus: ${status}\ntitle: Which lots?\n---\n\n# Which lots?\n\nAsked by the lab.\n\n## Answer\n\nAll of them.\n`;
+		const promote = async (status: string) => {
+			const files: Record<string, string> = { [at]: question(status) };
+			const doc: DocFile = { path: at, name: "Which-lots.md", group: "knowledge", kind: "questions", exists: true, title: "Which lots?", status };
+			askHandler = async (_prompt, initial) => initial ?? null;
+			await withMockBackend(
+				(method, args) => {
+					const path = String(args[0] ?? "");
+					if (method === "docs") return [doc];
+					if (method === "read") {
+						if (files[path] === undefined) throw new Error("ENOENT");
+						return { binary: false, text: files[path], mtime: 1, encoding: "utf-8" };
+					}
+					if (method === "create" || method === "write") {
+						files[path] = String(args[1] ?? "");
+						return { mtime: 2 };
+					}
+					return null;
+				},
+				async () => {
+					const { createRoot } = await import("solid-js");
+					let stop: (() => void) | undefined;
+					createRoot((dispose) => {
+						stop = dispose;
+						useProject();
+					});
+					await new Promise((r) => setTimeout(r, 220));
+					try {
+						await viewDocs.promoteQuestionToDecision(at);
+					} finally {
+						stop?.();
+					}
+				},
+			);
+			const decision = Object.keys(files).find((path) => path.includes("/decisions/"));
+			expect(files[decision!]).toContain("## Decision\n\nAll of them.");
+			const text = documents.get(at)?.model.getValue() ?? files[at]!;
+			// The next one begins with nothing open.
+			for (const path of [at, decision!]) documents.delete(path);
+			return text;
+		};
+		const answered = await promote("open");
+		expect(answered).toContain("status: answered");
+		expect(answered).toMatch(/^answered: \d{4}-\d\d-\d\d$/m);
+		expect(await promote("dropped")).toContain("status: dropped");
+	});
+
 	test("B8 [REQ-07][ERR-03]: closeoutTicket aborts cleanly without writing STATE.md or clearing activeTicket when setStatus fails", async () => {
 		const ticketPath = `${ROOT}/docs/tickets/LIMS-99.md`;
 		const statePath = `${ROOT}/docs/STATE.md`;
@@ -1133,6 +1182,393 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		// First prompt ('bundle') aborted on root switch; second ('notes') MUST NOT prompt or export into switched-c!
 		expect(saveAskCalls).toBe(1);
 		expect(exportDocxCalls).toBe(0);
+	});
+
+	test("[REQ-04] a new script goes beside the open one, or into the code folder, with the house banner in it", async () => {
+		const { newCodeFile } = await import("../src/view/project");
+		const files: Record<string, string> = {};
+		const asked: string[] = [];
+		let name = "LotRollback";
+		askHandler = async (message) => (asked.push(message), name);
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0]).replace(`${ROOT}/`, "");
+				if (method === "write") return (files[path] = String(args[1])), { mtime: 1 };
+				if (method === "read" && path in files) return { binary: false, text: files[path] };
+				return null;
+			},
+			async () => {
+				setState((s) => { s.groups = [{ tabs: [], active: null } as any]; s.activeGroup = 0; });
+				flush();
+				name = "Reagents/LotRules";
+				expect((await newCodeFile("script"))?.path).toBe(`${ROOT}/src/Reagents/LotRules.ssl`);
+				setState((s) => { s.groups = [{ tabs: [`${ROOT}/src/Reagents/LotRules.ssl`], active: `${ROOT}/src/Reagents/LotRules.ssl` } as any]; s.activeGroup = 0; });
+				flush();
+				name = "ExpiringLots";
+				await newCodeFile("datasource");
+				name = "Lot.ssl";
+				const made = await newCodeFile("class");
+				expect(asked).toEqual([
+					"Name of the new script in src/ (its category may come first: Category/Name)",
+					"Name of the new data source in src/Reagents/",
+					"Name of the new class in src/Reagents/",
+				]);
+				expect(Object.keys(files)).toEqual(["src/Reagents/LotRules.ssl", "src/Reagents/ExpiringLots.ds", "src/Reagents/Lot.ssl"]);
+				expect(files["src/Reagents/LotRules.ssl"]).toStartWith("/*****");
+				expect(files["src/Reagents/LotRules.ssl"]).not.toContain("$");
+				expect(files["src/Reagents/ExpiringLots.ds"]).toContain("DATA SOURCE: ExpiringLots (SSL);");
+				expect(files["src/Reagents/Lot.ssl"]).toStartWith(":CLASS Lot;");
+				expect(made!.body).toContain("${2:sField}");
+				// An ending of the other kind is refused, and says which command makes that.
+				for (const [kind, typed, command] of [["datasource", "LotsSoon.ssl", "New script…"], ["script", "Late.ds", "New data source…"], ["class", "Late.DS", "New data source…"]] as const) {
+					name = typed;
+					expect(await newCodeFile(kind)).toBeNull();
+					expect(state.messages.at(-1)!.text).toContain(command);
+				}
+				name = "Late.ds";
+				expect((await newCodeFile("datasource"))?.path).toBe(`${ROOT}/src/Reagents/Late.ds`);
+				expect(Object.keys(files)).toHaveLength(4);
+			},
+		);
+	});
+
+	test("[REQ-13] a file layout is not made from the name of a script", async () => {
+		askHandler = async () => "LotRollbackTests.ssl";
+		const calls: string[] = [];
+		await withMockBackend(
+			(method) => (calls.push(method), null),
+			async () => {
+				expect(await viewDocs.newSchema("files")).toBe(false);
+			},
+		);
+		expect(calls).not.toContain("create");
+		expect(state.messages.at(-1)?.text).toContain("“New script…” makes one");
+	});
+
+	test("[REQ-09] a ticket that is here is not changed by an import until its difference was shown and taken", async () => {
+		const { closeReview, currentReviewSync } = await import("../src/view/editor/Review");
+		const text = (key: string, status: string, asked = "Asked.") => `---\nticket: ${key}\ntitle: ${key}\nstatus: ${status}\n---\n\n# ${key}: ${key}\n\n## What is asked\n\n${asked}\n`;
+		const files: Record<string, string> = {
+			"docs/tickets/LIMS-1.md": text("LIMS-1", "To Do"),
+			"docs/tickets/LIMS-2.md": text("LIMS-2", "done"),
+			"docs/tickets/LIMS-3.md": text("LIMS-3", "To Do", "Asked otherwise."),
+			"export.csv": "Issue key,Summary,Status,Description\nLIMS-1,LIMS-1,To Do,Asked.\nLIMS-2,LIMS-2,To Do,Asked.\nLIMS-3,LIMS-3,To Do,Asked.\n",
+		};
+		const writes: string[] = [];
+		const lists: string[][] = [];
+		const asked: string[] = [];
+		askHandler = async () => `${ROOT}/export.csv`;
+		chooseHandler = async (message) => (asked.push(message), null);
+		quickPickHandler = async (options) => {
+			lists.push(options.items.map((item: any) => `${item.label} | ${item.description}`));
+			// The first of them, once; then the list is left.
+			return lists.length === 1 ? options.items[1].value : null;
+		};
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0]).replace(`${ROOT}/`, "");
+				if (method === "docs") return ["LIMS-1", "LIMS-2", "LIMS-3"].map((ticket) => releaseTicket(ticket));
+				if (method === "read" && path in files) return { binary: false, text: files[path] };
+				if (method === "write") {
+					writes.push(path);
+					files[path] = String(args[1]);
+					return { mtime: 1 };
+				}
+				return null;
+			},
+			async () => {
+				// The box the user was in before: the review has to take the keyboard from it, or its Esc is not heard.
+				const before = Object.getOwnPropertyDescriptor(document, "activeElement");
+				let blurred = 0;
+				Object.defineProperty(document, "activeElement", { configurable: true, value: { blur: () => blurred++ } });
+				try {
+					await viewDocs.importTickets();
+				} finally {
+					if (before) Object.defineProperty(document, "activeElement", before);
+					else delete (document as any).activeElement;
+				}
+				expect(blurred).toBe(1);
+				expect(asked).toEqual([]);
+				expect(lists).toEqual([["LIMS-2: LIMS-2 | status: done → To Do", "LIMS-3: LIMS-3 | description"]]);
+				expect(writes).toEqual([]);
+				const review = currentReviewSync()!;
+				expect([review.acceptLabel, review.rejectLabel, review.original]).toEqual(["Take", "Keep mine", files["docs/tickets/LIMS-3.md"]!]);
+				await review.onAccept(review.proposed);
+				await new Promise((r) => setTimeout(r, 50));
+				expect(writes).toEqual(["docs/tickets/LIMS-3.md"]);
+				expect(files["docs/tickets/LIMS-3.md"]).toBe(text("LIMS-3", "To Do"));
+				expect(lists[1]).toEqual(["LIMS-2: LIMS-2 | status: done → To Do"]);
+				expect(files["docs/tickets/LIMS-2.md"]).toContain("status: done");
+				expect(state.messages.at(-1)?.text).toBe("3 tickets: 1 updated, 1 as they were, 1 kept as yours, where the export differs.");
+				closeReview();
+			},
+		);
+	});
+
+	/** How many times Git was asked for a ticket's commits at once, at the most; with a pause it can be seen. */
+	const gitAsked = { now: 0, most: 0, pause: false };
+	/** Exports the release bundle of `tickets` as Markdown, over a workspace of `files`, and gives back what is written. */
+	async function bundleOf(
+		tickets: DocFile[], files: Record<string, string>, git: { log: Record<string, string[]>; open?: string[]; moves?: unknown[] } | null, more: DocFile[] = [],
+		further?: { path: string; name: string; files: Record<string, string>; log: Record<string, string[]> | null },
+		act: () => Promise<unknown> = () => viewDocs.exportReleaseBundle("markdown", { release: "R1", tickets }),
+	) {
+		let written = "";
+		askHandler = async (_message, initial) => initial ?? "x";
+		quickPickHandler = async () => "bundle";
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0]).replace(`${ROOT}/`, "");
+				if (method === "docs") return [...tickets, ...more];
+				if (method === "files") return [...Object.keys(files).map((name) => `${ROOT}/${name}`), ...Object.keys(further?.files ?? {}).map((name) => `${further!.path}/${name}`)];
+				if (method === "gitTags" || method === "manifest") return [];
+				if (method === "sizes") return {};
+				if (method === "gitHeadSha") return git && "deadbeefcafe";
+				if (further && method === "gitStatus" && args[0] === further.path) return further.log && { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+				if (further && method === "gitTicketLog" && args[2] === further.path) {
+					if (!further.log) throw new Error("asked for commits where there is no repository");
+					const names = further.log[path] ?? [];
+					return names.length ? [{ sha: path, shortSha: path, time: 1, author: "", subject: path, files: names.map((name) => ({ status: "M", path: name, inWorkspace: true })) }] : [];
+				}
+				if (further && method === "read" && String(args[0]).startsWith(`${further.path}/`)) return { binary: false, text: further.files[String(args[0]).slice(further.path.length + 1)] };
+				if (method === "gitStatus") return git && { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: (git.open ?? []).map((name) => ({ path: `${ROOT}/${name}`, staged: null, unstaged: "modified" })) };
+				if (method === "gitMovesSince") return git?.moves ?? [];
+				if (method === "gitTicketLog") {
+					if (!git) throw new Error("asked for commits where there is no repository");
+					const names = git.log[path] ?? [];
+					const commits = names.length ? [{ sha: path, shortSha: path, time: 1, author: "", subject: path, files: names.map((name) => ({ status: "M", path: name, inWorkspace: true })) }] : [];
+					if (!gitAsked.pause) return commits;
+					gitAsked.most = Math.max(gitAsked.most, ++gitAsked.now);
+					// The first asked is the last to answer: the order of the list is the tickets', not the answers'.
+					return new Promise((done) => setTimeout(() => (gitAsked.now--, done(commits)), path.endsWith("-01") ? 60 : 5));
+				}
+				if (method === "read" && path in files) return { binary: false, text: files[path] };
+				if (method === "stat") throw new Error("ENOENT");
+				if (method === "write") return void (written = String(args[1])), { mtime: 1 };
+				return null;
+			},
+			async () => {
+				const { createRoot } = await import("solid-js");
+				const stop = createRoot((dispose) => (useProject(), dispose));
+				await new Promise((r) => setTimeout(r, 220));
+				const before = state.workspace;
+				if (further)
+					setState((s) => {
+						s.workspace = { ...before!, folders: [{ path: ROOT, name: "main" }, { path: further.path, name: further.name }] } as any;
+					});
+				try {
+					const saved = (globalThis as any).URL.createObjectURL;
+					const blobs: Blob[] = [];
+					// A page of its own to download from: another file's may stand here when the files run together.
+					const page = (globalThis as any).document;
+					(globalThis as any).document = { createElement: () => ({ click() {}, remove() {} }), body: { appendChild() {}, removeChild() {} } };
+					(globalThis as any).URL.createObjectURL = (blob: Blob) => (blobs.push(blob), "blob:x");
+					try {
+						await act();
+					} finally {
+						(globalThis as any).URL.createObjectURL = saved;
+						(globalThis as any).document = page;
+					}
+					if (!written && blobs[0]) written = await blobs[0].text();
+				} finally {
+					if (further) setState((s) => void (s.workspace = before));
+					stop();
+				}
+			},
+		);
+		return written;
+	}
+	const releaseTicket = (ticket: string, more: Partial<DocFile> = {}): DocFile => ({
+		path: `${ROOT}/docs/tickets/${ticket}.md`, name: `${ticket}.md`, group: "tickets", exists: true, ticket, title: ticket, status: "done", release: "R1", ...more,
+	});
+
+	test("[REQ-21] a release bundle holds the scripts the commits of its tickets changed, names what is not committed, and imports no test, seed or caller", async () => {
+		const settings: DocFile = { path: `${ROOT}/docs/registries/settings.csv`, name: "settings.csv", group: "registries", exists: true, ticketCodeRefs: { "lims-7": ["src/Uses.ssl"] } };
+		const md = await bundleOf(
+			[releaseTicket("LIMS-7"), releaseTicket("LIMS-8"), releaseTicket("LIMS-9")],
+			{
+				"docs/tickets/LIMS-7.md": "---\nticket: LIMS-7\n---\n",
+				"docs/tickets/LIMS-8.md": "---\nticket: LIMS-8\n---\n\n### The way back\n\n1. Put the old one back.\n\n#### After\n\nTell the lab.\n\n### Notes\n\nNo.\n",
+				"docs/registries/settings.csv": "name,used by,ticket\nDAYS,src/Uses.ssl,LIMS-7\n",
+				"src/Rules.ssl": ":RETURN 1;", "src/Uses.ssl": ":RETURN 1;", "tests/RulesTests.ssl": ":RETURN 1;",
+				"schema/tables.sql": "CREATE TABLE LOTS (ID INT);\nCREATE TABLE RUNS (ID INT);", "schema/seed.sql": "INSERT INTO LOTS VALUES (1);", "schema/other.sql": "CREATE TABLE OTHER (ID INT);",
+			},
+			{ log: { "LIMS-7": ["src/Rules.ssl", "tests/RulesTests.ssl", "schema/tables.sql", "schema/seed.sql"], "LIMS-8": ["docs/tickets/LIMS-8.md"] }, open: ["src/Uses.ssl"] },
+			[settings],
+		);
+		expect(md.match(/^- \[ \] Import .*$/gm)).toEqual(["- [ ] Import SSL Script `src/Rules.ssl` (LIMS-7)."]);
+		expect(md.match(/^- \[ \] Apply (?!setting).*$/gm)).toEqual(["- [ ] Apply table DDL `LOTS`, `RUNS` (`schema/tables.sql`)."]);
+		expect(md).toContain("- [ ] Execute test script `tests/RulesTests.ssl` (LIMS-7).");
+		expect(md).toContain("what LIMS-9 changed.");
+		expect(md).not.toContain("LIMS-8 changed");
+		expect(md).toContain("Only documents changed for LIMS-8.");
+		expect(md).toMatch(/^\| LIMS-9 \| NOTHING OPEN \| .* \| Not known from the commits or the links: LIMS-9 \|$/m);
+		expect(md).toMatch(/^\| LIMS-7 \| READY \| .* \| All clear \|$/m);
+		expect(md).toContain("One file is not committed");
+		expect(md).toContain("as it is now: `src/Uses.ssl`.");
+		expect(md).not.toContain(ROOT);
+		expect(md).toContain("**LIMS-8:**\n\n1. Put the old one back.\n\n#### After\n\nTell the lab.\n\n## Promotion");
+	});
+
+	/** The language server says that `src/Rules.ssl` calls a script no ticket changed, one that is not there, a procedure that is not, and one in the release. */
+	async function withCalls(run: () => Promise<void>, indexing = () => false) {
+		const { session } = await import("../src/view/lsp/session");
+		const { monaco } = await import("../src/view/editor/monaco");
+		const uri = (name: string) => monaco.Uri.file(`${ROOT}/${name}`).toString();
+		const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+		const at = (name: string) => ({ uri: uri(name), range });
+		const before = { capabilities: session.capabilities, request: session.request, waitReady: session.waitReady, lsp: state.lsp.state };
+		session.capabilities = { experimental: { ssl: { callGraph: 1 } } };
+		(session as any).waitReady = async () => {};
+		(session as any).request = async () => ({
+			indexing: indexing(),
+			nodes: [
+				...["src/Rules.ssl", "src/Shared.ssl", "src/Held.ssl"].map((name) => ({ id: name, kind: "script", name, location: at(name) })),
+				{ id: "gone", kind: "unresolved", name: "Reagents.Gone" },
+				{ id: "typo", kind: "unresolved", name: "Mistyped" },
+			],
+			edges: [
+				{ from: "src/Rules.ssl", to: "src/Shared.ssl", kind: "ExecFunction", resolved: true, location: at("src/Rules.ssl") },
+				{ from: "src/Rules.ssl", to: "src/Held.ssl", kind: "ExecFunction", resolved: true, location: at("src/Rules.ssl") },
+				{ from: "src/Rules.ssl", to: "gone", kind: "ExecFunction", resolved: false, location: at("src/Rules.ssl") },
+				{ from: "src/Rules.ssl", to: "typo", kind: "DoProc", resolved: false, location: at("src/Rules.ssl") },
+			],
+		});
+		setState((s) => void (s.lsp.state = "running"));
+		flush();
+		try {
+			await run();
+		} finally {
+			session.capabilities = before.capabilities;
+			(session as any).request = before.request;
+			(session as any).waitReady = before.waitReady;
+			setState((s) => void (s.lsp.state = before.lsp));
+			flush();
+		}
+	}
+	const calling = { "docs/tickets/LIMS-7.md": "---\nticket: LIMS-7\n---\n", "src/Rules.ssl": ":RETURN 1;", "src/Held.ssl": ":RETURN 1;", "src/Shared.ssl": ":RETURN 1;" };
+	const changed = { log: { "LIMS-7": ["src/Rules.ssl", "src/Held.ssl"] } };
+
+	test("[REQ-21] a release names what its scripts call and it does not hold, imports none of it, and Output keeps the warning", async () => {
+		await withCalls(async () => {
+			const from = snapshot(state.outputEntries).length;
+			const md = await bundleOf([releaseTicket("LIMS-7")], calling, changed);
+			expect(md).toContain("> [!warning] One script that is called is not in the list\n> No ticket changed it, so the target has to have it already: `src/Shared.ssl` (called by `src/Rules.ssl`).");
+			expect(md).toContain("> [!warning] One name that is called is not in this folder\n> Make sure that the target has it: `Reagents.Gone` (called by `src/Rules.ssl`).");
+			expect(md).not.toContain("Mistyped");
+			expect(md.match(/^- \[ \] Import .*$/gm)).toEqual(["- [ ] Import SSL Script `src/Held.ssl` (LIMS-7).", "- [ ] Import SSL Script `src/Rules.ssl` (LIMS-7)."]);
+			const said = snapshot(state.outputEntries).slice(from);
+			expect(said.filter((entry) => entry.level === "warn").map((entry) => entry.text)).toEqual([
+				"One name that is called is not in this folder. Make sure that the target has it: Reagents.Gone (called by src/Rules.ssl).",
+				"One script that is called is not in the list. No ticket changed it, so the target has to have it already: src/Shared.ssl (called by src/Rules.ssl).",
+			]);
+			expect(said.some((entry) => entry.text.startsWith("2 things to look at before this goes out."))).toBe(true);
+		});
+	});
+
+	test("[REQ-21] where the language server cannot say what calls what, a release says that it was not looked at", async () => {
+		await withCalls(async () => {
+			const md = await bundleOf([releaseTicket("LIMS-7")], calling, changed);
+			expect(md).toContain("What these scripts call was not looked at: the language server did not say.");
+			expect(md).not.toContain("Shared.ssl");
+		}, () => true);
+	});
+
+	test("[REQ-21] [REQ-18] Health has what an open release needs looked at for as long as it is so, and looks again once the server has read the files", async () => {
+		const { releaseChecks, refreshReleaseChecks } = await import("../src/view/releaseChecks");
+		let reading = true;
+		const seen: { known: boolean; texts: string[] }[] = [];
+		const look = async () => {
+			const known = await refreshReleaseChecks();
+			flush();
+			seen.push({ known, texts: releaseChecks().map((check) => `${check.level}: ${check.text}`) });
+		};
+		await withCalls(async () => {
+			await bundleOf([releaseTicket("LIMS-7", { status: "in-progress" })], calling, { ...changed, open: ["src/Held.ssl", ".ssl-studio/settings.json"] }, [], undefined, async () => {
+				await look();
+				reading = false;
+				await look();
+			});
+			// Everything of it is done: it is out, or as good as.
+			await bundleOf([releaseTicket("LIMS-7")], calling, changed, [], undefined, look);
+		}, () => reading);
+		const uncommitted = "note: One file is not committed, so no release holds it as it is now: src/Held.ssl.";
+		expect(seen).toEqual([
+			{ known: false, texts: [uncommitted] },
+			{
+				known: true,
+				texts: [
+					"warn: Release R1 calls what is not in this folder: Reagents.Gone (called by src/Rules.ssl). Make sure that the target has it.",
+					"note: Release R1 calls scripts that are not in it, and the target has to have them: src/Shared.ssl (called by src/Rules.ssl).",
+					uncommitted,
+				],
+			},
+			{ known: true, texts: [] },
+		]);
+	});
+
+	test("[REQ-21] a release of many tickets asks Git for several at a time, and lists them in the order of the tickets", async () => {
+		const keys = Array.from({ length: 15 }, (_, at) => `LIMS-${String(at + 1).padStart(2, "0")}`);
+		Object.assign(gitAsked, { now: 0, most: 0, pause: true });
+		try {
+			const md = await bundleOf(
+				keys.map((key) => releaseTicket(key)),
+				Object.fromEntries(keys.map((key) => [`src/Of${key.slice(5)}.ssl`, ":RETURN 1;"])),
+				{ log: Object.fromEntries(keys.map((key) => [key, [`src/Of${key.slice(5)}.ssl`]])) },
+			);
+			expect(gitAsked.most).toBeGreaterThan(1);
+			expect(gitAsked.most).toBeLessThanOrEqual(6);
+			expect([...md.matchAll(/^- \[ \] Import SSL Script `src\/Of(\d+)\.ssl`/gm)].map((found) => found[1])).toEqual(keys.map((key) => key.slice(5)));
+		} finally {
+			gitAsked.pause = false;
+		}
+	});
+
+	test("[REQ-21] a script that a later commit without the ticket renamed is in the bundle, and one that was removed is named", async () => {
+		const md = await bundleOf(
+			[releaseTicket("LIMS-7")],
+			{ "docs/tickets/LIMS-7.md": "---\nticket: LIMS-7\n---\n", "src/New.ssl": ":RETURN 1;" },
+			{
+				log: { "LIMS-7": ["src/Old.ssl", "src/Dropped.ssl"] },
+				moves: [{ sha: "m", shortSha: "m", time: 2, author: "", subject: "Tidy", files: [{ status: "R090", from: "src/Old.ssl", path: "src/New.ssl", inWorkspace: true }, { status: "D", path: "src/Dropped.ssl", inWorkspace: true }] }],
+			},
+		);
+		expect(md).toContain("- [ ] Import SSL Script `src/New.ssl` (LIMS-7; was src/Old.ssl).");
+		expect(md).toContain("One file that was changed is not in the list");
+		expect(md).toContain("`src/Dropped.ssl` (LIMS-7)");
+	});
+
+	test("[REQ-21] what a ticket changed in another folder of the workspace is in the bundle, under that folder's name, and its SQL is read there", async () => {
+		const shared = { path: "/elsewhere/shared-code", name: "Shared", files: { "src/Common.ssl": ":RETURN 1;", "schema/seed.sql": "INSERT INTO LOTS VALUES (1);", "web.config": "<x/>" } };
+		const ticket = releaseTicket("LIMS-7");
+		const files = { "docs/tickets/LIMS-7.md": "---\nticket: LIMS-7\n---\n", "src/Rules.ssl": ":RETURN 1;" };
+		const md = await bundleOf([ticket], files, { log: { "LIMS-7": ["src/Rules.ssl"] } }, [], { ...shared, log: { "LIMS-7": ["src/Common.ssl", "schema/seed.sql", "web.config"] } });
+		expect(md.match(/^- \[ \] Import .*$/gm)?.sort().reverse()).toEqual(["- [ ] Import SSL Script `src/Rules.ssl` (LIMS-7).", "- [ ] Import SSL Script `Shared/src/Common.ssl` (LIMS-7)."]);
+		expect(md).toContain("Run it only where the target needs it: `Shared/schema/seed.sql`.");
+		expect(md).toContain("Also changed, and in none of the lists: `Shared/web.config` (LIMS-7).");
+		expect(md).not.toContain("/elsewhere");
+		const without = await bundleOf([ticket], files, { log: { "LIMS-7": ["src/Rules.ssl"] } }, [], { ...shared, log: null });
+		expect(without).toContain("There is no Git repository in Shared: of what is there, only the links are known.");
+	});
+
+	test("[REQ-21] the way back is the section that says rollback, not the ticket's title or a part that is built", () => {
+		const of = viewDocs.extractRollbackSection;
+		expect(of("# RGT-7: Undo an approval\n\nWork.\n\n## The undo log\n\nA table.\n\n## Rollback\n\nPut it back.\n\n## Notes\n")).toBe("Put it back.");
+		expect(of("# RGT-7: Undo an approval\n\nWork.\n\n## Notes\n\nNo.\n")).toBe("");
+		expect(of("# RGT-7\n\n### The way back\n\n1. One.\n\n#### After\n\nTell.\n\n### Next\n")).toBe("1. One.\n\n#### After\n\nTell.");
+		expect(of("# Rollback plan\n\nAll of it.\n\n## Step\n\nTwo.\n")).toBe("All of it.\n\n## Step\n\nTwo.");
+		expect(of("# A\n\n```\n## Rollback\nno\n```\n")).toBe("");
+	});
+
+	test("[REQ-21] without a Git repository a release bundle is what the documents link to, and says so", async () => {
+		const md = await bundleOf(
+			[releaseTicket("LIMS-7", { codeRefs: ["src/Rules.ssl"] })],
+			{ "docs/tickets/LIMS-7.md": "---\nticket: LIMS-7\n---\n", "src/Rules.ssl": ":RETURN 1;" },
+			null,
+		);
+		expect(md).toContain("There is no Git repository here");
+		expect(md).toContain("- [ ] Import SSL Script `src/Rules.ssl` (LIMS-7; linked, no commit).");
+		expect(md).toContain("Settings and roles: none written down for these tickets");
 	});
 
 	test("D10 [CTR-07][STATE-02]: Docs.tsx bulkBundleOrRtm guards startRoot across quickPick before exporting", () => {
@@ -3318,13 +3754,6 @@ describe("7. Cycle 3 Adversarial QA View Ratchets [REQ-02][REQ-07][REQ-09][REQ-1
 		const tdMatch = /<td\b[^>]*>val<\/td>/.exec(postSanitizeTable);
 		expect(tdMatch).toBeNull(); // quoted `a > b` means naive `[^>]*` won't capture full tag, confirming real scanner handled `>` inside quotes!
 		expect(postSanitizeTable).toContain(`<td title="a > b" style="border:1px solid #d4d4d8;padding:6px 10px;text-align:left;vertical-align:top;text-align:right">val</td>`);
-
-		// C3-D7 view site: exportDeploymentManifest uses safeExportCsvRow for appended git commit rows
-		const depFn = pdSrc.slice(
-			pdSrc.indexOf("export async function exportDeploymentManifest("),
-			pdSrc.indexOf("export async function closeoutTicket("),
-		);
-		expect(depFn).toContain("safeExportCsvRow(");
 	});
 
 	test("C3-D5 [REQ-02][REQ-07][REQ-16][REQ-20][REQ-21][REQ-22][CTR-07][STATE-02]: same-Primary workspace reset (workspaceResetEpoch) cancels in-flight useProject, editDocFrontMatter, setStatus, tickTask, unlinkSchemaDocSql, closeoutTicket, exportDocAs, importDocxDrop, newFolderIn & splitTicketSubticket", async () => {

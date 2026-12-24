@@ -3,8 +3,9 @@
 // Covers Q1-Q7 view logic, BUG-1..6 view regressions, dirty-buffer launches,
 // async hydration races, memory-only secret binding, breakpoint edit sync,
 // multi-tab web host cleanup, ARIA/keyboard contracts, and 27-theme WCAG AA contrast.
+import { removeFolder } from "./removeFolder";
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createRoot, createSignal, flush, snapshot } from "solid-js";
@@ -370,10 +371,15 @@ afterAll(() => {
 		if (had) (globalThis as any)[k] = val;
 		else delete (globalThis as any)[k];
 	}
-	rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	removeFolder(tmpBase);
 });
 
 const repoRead = (rel: string) => readFileSync(resolve(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
+
+/** Waits for what the view does with several answers in a row. How long that takes is the machine's affair, and no test's. */
+async function until(what: () => boolean, ms = 5000) {
+	for (const end = Date.now() + ms; !what() && Date.now() < end; ) await Bun.sleep(5);
+}
 
 async function withMockBackendWs<T>(
 	handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
@@ -661,7 +667,7 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 					releaseHydrate = r;
 				});
 				debugStoreMod.syncDebugWorkspace(stateMod.canonical(wsFile), dirA, false, wsFile);
-				await Bun.sleep(10);
+				await until(() => persistedLoads.at(-1) === wsFile);
 				expect(persistedLoads.at(-1)).toBe(wsFile);
 
 				await debugStoreMod.toggleBreakpoint(fileB, 5);
@@ -676,7 +682,7 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 					selectedFixtures: [join(dirA, "schema", "database", "01.sql"), join(dirB, "schema", "database", "02.sql")],
 				});
 				hydratePromise = null;
-				await Bun.sleep(30);
+				await until(() => snapshot(debugStoreMod.debug).watches.length === 2 && persistedSaves.at(-1)?.expectedRoot === wsFile);
 
 				const merged = snapshot(debugStoreMod.debug);
 				expect(merged.breakpoints.map((b) => `${b.path}:${b.line}`).sort()).toEqual([`${fileA}:2`, `${fileB}:5`].sort());
@@ -704,7 +710,8 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 						capabilities: { supportsStepBack: true },
 					},
 				});
-				await Bun.sleep(40);
+				// The watches are asked for last, after the scopes and their variables.
+				await until(() => Boolean(snapshot(debugStoreMod.debug).watchResults["localWatch"]));
 				const pausedSnap = snapshot(debugStoreMod.debug);
 				expect(pausedSnap.scopes).toHaveLength(2);
 				expect(pausedSnap.expandedRefs[10]).toBe(true);
@@ -719,7 +726,7 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 					type: "state",
 					state: { sessionId: "dbg_p1", phase: "failed", backend: "dap-stdio", targetPath: fileA, targetKind: "script", frames: [], error: "Boom" },
 				});
-				await Bun.sleep(20);
+				await until(() => snapshot(debugStoreMod.debug).session.phase === "failed");
 				expect(snapshot(debugStoreMod.debug).session.phase).toBe("failed");
 				debugStoreMod.dismissDebugError();
 				expect(snapshot(debugStoreMod.debug).session.phase).toBe("idle");
@@ -861,8 +868,8 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 			dirs.config = prevDirs.config;
 			dirs.data = prevDirs.data;
 			dirs.state = prevDirs.state;
-			rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-			rmSync(xdgBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+			removeFolder(wsDir);
+			removeFolder(xdgBase);
 		}
 	});
 
@@ -1266,7 +1273,7 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 				releaseDirALoad({ breakpoints: [], watches: ["staleShouldIgnore"], recentParams: {}, selectedFixtures: null });
 				await Bun.sleep(15);
 				releaseWsFileLoad({ breakpoints: [], watches: ["migratedFromDb"], recentParams: {}, selectedFixtures: null });
-				await Bun.sleep(25);
+				await until(() => snapshot(debugStoreMod.debug).watches.includes("migratedFromDb"));
 
 				// Hydrating MUST have unblocked, merged both watches, and persisted subsequent edits under wsFile!
 				expect(snapshot(debugStoreMod.debug).watches).toEqual(["localEditDuringHydrate", "migratedFromDb"]);
@@ -1549,7 +1556,7 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 					}
 				});
 
-				await Bun.sleep(25);
+				await until(() => snapshot(debugStoreMod.debug).watches.includes("ws2Watch"));
 				// Confirm ws2 hydration completed cleanly after shared-Primary switch
 				expect(snapshot(debugStoreMod.debug).watches).toEqual(["ws2Watch"]);
 				expect(snapshot(debugStoreMod.debug).recentParams[`${stateMod.canonical(scriptA)}::`]?.[0]?.value).toBe("EQ-02");
@@ -1818,7 +1825,7 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 				expect(fireKey("F11", { shiftKey: true })).toBe(true);
 				expect(fireKey("F5")).toBe(true);
 				expect(fireKey("F5", { shiftKey: true })).toBe(true);
-				await Bun.sleep(25);
+				await until(() => ["debugStepOver", "debugStepInto", "debugStepOut", "debugContinue", "debugStop"].every((call) => rpcCalls.includes(call)));
 				expect(rpcCalls).toContain("debugStepOver");
 				expect(rpcCalls).toContain("debugStepInto");
 				expect(rpcCalls).toContain("debugStepOut");
@@ -1908,7 +1915,7 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 					s.workspace = ws;
 				});
 				debugStoreMod.syncDebugWorkspace(stateMod.canonical(winRoot), winRoot, false, winRoot);
-				await Bun.sleep(25);
+				await until(() => Object.keys(snapshot(debugStoreMod.debug).recentParams).length > 0);
 
 				const hydrated = snapshot(debugStoreMod.debug).recentParams;
 				const expectedKey = `${stateMod.canonical(winFileUpper)}::Main`;
@@ -2340,8 +2347,10 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 					});
 					debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, true, dirA);
 					flush();
-					await Bun.sleep(25);
-					flush();
+					await until(() => {
+						flush();
+						return ctrl.params()[0]?.value === "EQ-AC";
+					});
 
 					// Parameter form MUST drop stale locallyEditedKeys and hydrate cleanly to EQ-AC!
 					expect(ctrl.params().map((p) => [p.name, p.value])).toEqual([["sUnit", "EQ-AC"]]);
@@ -2400,7 +2409,8 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 					s.workspace = ws;
 				});
 				debugStoreMod.syncDebugWorkspace(stateMod.canonical(wsRoot), wsRoot, false, wsRoot);
-				await Bun.sleep(15);
+				// What was kept is read and sent first: sent later, it would stand between the two that are asked about.
+				await Bun.sleep(process.platform === "win32" ? 400 : 60);
 
 				await debugStoreMod.toggleBreakpoint(oldFile, 6);
 				debugStoreMod.saveRecentParams(`${stateMod.canonical(oldFile)}::Main`, [{ name: "n", type: "number", value: "1" }], true);
@@ -2600,8 +2610,8 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 			dirs.config = prevDirs.config;
 			dirs.data = prevDirs.data;
 			dirs.state = prevDirs.state;
-			rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-			rmSync(xdgBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+			removeFolder(wsDir);
+			removeFolder(xdgBase);
 		}
 	});
 

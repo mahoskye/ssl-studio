@@ -3,6 +3,7 @@
 // longest-realpath routing, deduplicated walking/watching/searching, and
 // .ssl-workspace / .code-workspace JSONC persistence.
 import { cpSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { cp, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
 import type { Entry, FileText, SearchHit, Settings, Workspace, WorkspaceFolder } from "../shared/protocol";
 import type { OpenText, SearchOptions } from "../shared/searchPattern";
@@ -557,6 +558,45 @@ export class WorkspaceCollection {
 							// Best-effort cleanup of partial cross-folder copy.
 						}
 					}
+					throw e;
+				}
+			},
+			this.root,
+		);
+	}
+
+	/**
+	 * Copies a file or folder in from outside the workspace, to a path nothing is at yet. What is copied from is only
+	 * read. Whether it may be asked for at all is the caller's to say (the backend takes only what is on the clipboard).
+	 */
+	async copyIn(from: string, to: string): Promise<void> {
+		const source = resolve(from);
+		if (this.findOwner(source)) return this.copy(source, to);
+		const target = this.assertWritable(to, "copy");
+		const allowed = () => {
+			if (this._closed) throw new Error("Workspace closed or changed.");
+			this.assertWritable(target, "copy");
+			this.assertNotGitMetadata(target, "copy");
+			if (this.holdsRoot(target)) throw new Error("cannot copy over a workspace root folder");
+		};
+		allowed();
+		if (basename(source).toLowerCase() === ".git") throw new Error("cannot copy Git repository metadata (.git)");
+		// A folder the workspace is in would be copied into its own copy, without end.
+		if (withSep(fileKey(target)).startsWith(withSep(fileKey(source))) || isPathInsideRoot(resolveRealPath(source), target)) throw new Error(`${basename(source)} holds this workspace and cannot be copied into it`);
+		await heldAcrossPaths(
+			[target],
+			async () => {
+				allowed();
+				if (lstatSync(target, { throwIfNoEntry: false })) throw new Error(`already exists: ${basename(target)}`);
+				lstatSync(source);
+				mkdirSync(dirname(target), { recursive: true });
+				markProcessOwnWrite(target);
+				try {
+					await cp(source, target, { recursive: true, errorOnExist: true, force: false });
+					markProcessOwnWrite(target);
+				} catch (e: any) {
+					// Something else made a file of that name meanwhile: it is not ours to take away.
+					if (e?.code !== "EEXIST" && e?.code !== "ERR_FS_CP_EEXIST") await rm(target, { recursive: true, force: true }).catch(() => {});
 					throw e;
 				}
 			},

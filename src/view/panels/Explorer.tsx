@@ -3,6 +3,7 @@
 // is on its menu (right-click, the menu key, Shift+F10), on F2 and Delete,
 // on Ctrl+X, Ctrl+C and Ctrl+V, and in the command palette. A row dragged
 // onto a folder is moved there, after asking.
+import { OS } from "../../shared/osWords";
 import { Icon } from "../Icon";
 import { FileMark } from "../FileMark";
 import { createEffect, createMemo, createSignal, createStore, For, onSettled, reconcile, Show, snapshot, untrack } from "solid-js";
@@ -78,6 +79,7 @@ import {
 	RENAME,
 	RENAME_FOLDER_LABEL,
 	retarget,
+	OPEN_IN_TERMINAL,
 	REVEAL_IN_FILE_MANAGER,
 	SCHEMA_FROM_SQL,
 	SET_PRIMARY_FOLDER,
@@ -86,8 +88,11 @@ import {
 	without,
 	type Action,
 } from "./explorerMenu";
-import { copyName, copyProblem, folderOf, moveProblem, type Clip } from "./explorerMoves";
+import { copyName, copyProblem, folderOf, moveProblem, pastedFromOutside, type Clip, type OutsideFile } from "./explorerMoves";
 import { chooseFromMenu } from "./RowMenu";
+import { submenuOrInline } from "../../shared/contextMenu";
+import { othersOf } from "../../shared/tabOrder";
+import { displayName } from "../state";
 import { showPanel } from "./registry";
 import { findInFolder } from "./Search";
 import { catalogsKeptFor, followRename, generateSchemaDocFromSql, renameTicket, trashTicket } from "../projectDocs";
@@ -223,12 +228,12 @@ export function nestedRepoTrashWarning(entryPath: string, repos: readonly string
 		return rel || baseName(p);
 	};
 	if (valid.length === 1 && sameExplorerPath(valid[0]!, entryPath)) {
-		return ` Warning: ${labelOf(valid[0]!)} is a Git repository of its own (.git); its history goes to the trash with it.`;
+		return ` Warning: ${labelOf(valid[0]!)} is a Git repository of its own (.git); its history goes to ${OS.theBin} with it.`;
 	}
 	const shown = valid.slice(0, 3).map((p) => `${labelOf(p)}/.git`).join(", ");
 	const more = valid.length > 3 ? ` and ${valid.length - 3} more` : "";
 	const count = valid.length === 1 ? "a nested Git repository" : `${valid.length} nested Git repositories`;
-	return ` Warning: contains ${count} (${shown}${more}); ${valid.length === 1 ? "its" : "their"} history goes to the trash with it.${incomplete}`;
+	return ` Warning: contains ${count} (${shown}${more}); ${valid.length === 1 ? "its" : "their"} history goes to ${OS.theBin} with it.${incomplete}`;
 }
 
 /** Maps Ctrl/Cmd chord keys on an Explorer row to Cut/Copy/Paste (by key letter or physical key code). */
@@ -417,6 +422,18 @@ const [focused, setFocused] = createSignal<Entry | null>(null);
 let tree: RowsApi | undefined;
 /** What was cut or copied in the tree, until something else is, or a cut is pasted. */
 const [clip, setClip] = createSignal<Clip | null>(null);
+/** What was copied last is being put on the system's clipboard: a paste waits for it, or it would find what was there before. */
+let offering: Promise<void> = Promise.resolve();
+/** Holds an entry for a paste here, and offers a copy of it to the system's file manager. A cut is offered as a copy too: only this app moves its files. */
+function holdForPaste(held: Clip) {
+	setClip(held);
+	offering = backend.filesToClipboard([held.path]).then(
+		(there) => void (there?.length && setClip((cur) => (cur === held ? { ...held, offered: there[0] } : cur))),
+		() => {},
+	);
+}
+/** Whether there may be something to paste: in the app the system's clipboard may hold files, which is found out when it is asked for. */
+const mayPaste = () => clip() !== null || state.info?.host === "app";
 /** The row being dragged. */
 let dragging: Entry | null = null;
 /** The folder a drag would move it into, were it let go now. */
@@ -860,9 +877,9 @@ async function rename(entry: Entry): Promise<string | null> {
 }
 
 async function trash(entry: Entry): Promise<string | null> {
-	if (!state.workspace || holdsRoot(allWorkspaceRoots(), entry.path)) return notify("The workspace folder itself cannot be moved to the trash from here.", "error"), null;
-	if (isPathReadOnly(entry.path)) return notify("Cannot move files inside a read-only workspace folder to the trash.", "error"), null;
-	if (!explorerHost.canTrash()) return notify("Move to trash is only available in the desktop app.", "error"), null;
+	if (!state.workspace || holdsRoot(allWorkspaceRoots(), entry.path)) return notify(`The workspace folder itself cannot be moved to ${OS.theBin} from here.`, "error"), null;
+	if (isPathReadOnly(entry.path)) return notify(`Cannot move files inside a read-only workspace folder to ${OS.theBin}.`, "error"), null;
+	if (!explorerHost.canTrash()) return notify(`${OS.moveToBin} is only available in the desktop app.`, "error"), null;
 	// Delegate ticket bundle files/folders to `trashTicket` so Layout 1 & Layout 2 folders are never stranded on disk.
 	const ticketDoc = ticketDocForEntry(entry);
 	if (ticketDoc?.ticketFolder) {
@@ -946,7 +963,7 @@ async function trash(entry: Entry): Promise<string | null> {
 			: "") +
 		siblingNote +
 		nestedRepoNote;
-	if ((await explorerPrompts.choose(`Move ${what} to the trash?${impact}`, [TRASH], { danger: TRASH })) !== TRASH) return null;
+	if ((await explorerPrompts.choose(`Move ${what} to ${OS.theBin}?${impact}`, [TRASH], { danger: TRASH })) !== TRASH) return null;
 	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(entry.path) || holdsRoot(allWorkspaceRoots(), entry.path) || isPathReadOnly(entry.path)) return null;
 	await backend.trash(entry.path);
 	if (!isExplorerOpCurrent(opCtx)) return null;
@@ -1021,11 +1038,50 @@ async function copyInto(from: { path: string; kind: "file" | "dir" }, into: stri
 	return to;
 }
 
-/** Puts what was cut or copied into the row's folder (the row itself, when it is one). */
+/** Copies files in that were copied in the system's file manager: each under its own name, or as "… copy" where that is taken. */
+async function pasteFromOutside(files: OutsideFile[], into: string): Promise<string | null> {
+	if (!isInsideWorkspace(into)) return null;
+	if (isPathReadOnly(into)) return notify("Cannot copy files into a read-only workspace folder.", "error"), null;
+	const opCtx = captureExplorerOpContext();
+	const there = new Set((await backend.list(into)).map((entry) => entry.name.toLowerCase()));
+	const taken = (name: string) => there.has(name.toLowerCase());
+	const made: string[] = [];
+	const failed: string[] = [];
+	for (const file of files) {
+		if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(into) || isPathReadOnly(into)) return null;
+		const name = baseName(file.path);
+		const to = joinPath(into, taken(name) ? copyName(name, taken, file.kind) : name);
+		try {
+			if (await heldFromBefore(to)) continue;
+			if (!isExplorerOpCurrent(opCtx)) return null;
+			await backend.copyFromClipboard(file.path, to);
+			there.add(baseName(to).toLowerCase());
+			made.push(to);
+			if (isExplorerOpCurrent(opCtx)) void scriptsCameTo(to, undefined, file.kind);
+		} catch (e) {
+			failed.push(`${name}: ${errorText(e)}`);
+		}
+	}
+	if (!isExplorerOpCurrent(opCtx)) return null;
+	if (made.length) {
+		expandAncestorsOf(made[0]!, into);
+		void changed(...made);
+		notify(`Copied ${made.length === 1 ? baseName(made[0]!) : `${made.length} files and folders`} into ${baseName(into)}.`);
+	}
+	if (failed.length) notify(`Could not copy ${failed.join("; ")}`, "error");
+	return made[0] ?? null;
+}
+
+/** Puts what was copied last, here or in the system's file manager, into the row's folder (the row itself, when it is one). */
 async function paste(onto: Entry): Promise<string | null> {
+	const pasteCtx = captureExplorerOpContext();
+	await offering;
+	const outside = pastedFromOutside(clip(), await backend.filesOnClipboard().catch(() => null));
+	if (!isExplorerOpCurrent(pasteCtx)) return null;
 	const held = clip();
-	if (!held) return notify("Nothing was cut or copied in the Explorer."), null;
 	const into = folderOf(onto);
+	if (outside) return pasteFromOutside(outside, into);
+	if (!held) return notify("There are no copied files to paste."), null;
 	if (!held.cut) return copyInto(held, into);
 	const opCtx = captureExplorerOpContext();
 	try {
@@ -1074,6 +1130,10 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 			const targetDir = entry.kind === "dir" ? entry.path : dirName(entry.path);
 			const rel = relativeInWorkspace(targetDir);
 			findInFolder(rel === "." ? "" : rel);
+			return;
+		}
+		if (action === OPEN_IN_TERMINAL) {
+			await (await import("../commands")).openTerminalIn(parent);
 			return;
 		}
 		if (action === ADD_FOLDER_TO_WORKSPACE) {
@@ -1159,7 +1219,7 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 			if (state.workspace && holdsRoot(allWorkspaceRoots(), entry.path)) notify(`The workspace folder itself cannot be ${action === CUT ? "cut" : "copied"} from here.`);
 			else if (action === CUT && isPathReadOnly(entry.path)) notify("Cannot cut files from a read-only workspace folder. Use Copy instead.", "error");
 			else {
-				setClip({ path: entry.path, kind: entry.kind, cut: action === CUT });
+				holdForPaste({ path: entry.path, kind: entry.kind, cut: action === CUT });
 				// Said, since nothing on screen shows a copy, and a cut row is only dimmed.
 				notify(action === CUT ? `${entry.name} is cut: paste it into a folder to move it there.` : `${entry.name} is copied: paste it into a folder.`);
 			}
@@ -1477,7 +1537,7 @@ async function rootFolderMenu(folder: WorkspaceFolder, at: Point) {
 	const entry: Entry = { name: folder.name, path: folder.path, kind: "dir", size: 0 };
 	const effectiveRo = isPathReadOnly(folder.path);
 	const blocker = effectiveRo ? readOnlyFolderForPath(folder.path) : null;
-	const entries = menuEntriesFor("dir", folder.path, allWorkspaceRoots(), clip() !== null, {
+	const entries = menuEntriesFor("dir", folder.path, allWorkspaceRoots(), mayPaste(), {
 		readOnly: effectiveRo,
 		workspaceFolder: {
 			primary: Boolean(folder.primary),
@@ -1541,7 +1601,7 @@ async function entryMenu(entry: Entry, at: Point) {
 					canTrash: explorerHost.canTrash(),
 				}
 			: { readOnly, canTrash: explorerHost.canTrash() };
-	const planned = planExplorerMenu(entry, scope, folders, clip() !== null, extra);
+	const planned = planExplorerMenu(entry, scope, folders, mayPaste(), extra);
 	if (planned.kind === "rootFolder") {
 		await rootFolderMenu(planned.folder, at);
 		return;
@@ -1571,11 +1631,11 @@ export const renameFolderLabel = (path: string) => act(RENAME_FOLDER_LABEL, { pa
 export const trashFile = (path: string) => act(TRASH, { path, name: baseName(path), kind: "file", size: 0 }, { follow: false });
 /** Moves a file or folder entry to the trash, after pre-delete impact/nested-repo scan and confirmation. */
 export const trashEntry = (entry: Entry) => act(TRASH, entry, { follow: false });
-/** Cuts an Explorer entry onto the app-internal clipboard. */
+/** Cuts an Explorer entry, to be moved by a paste in the tree. */
 export const explorerCut = (entry: Entry) => act(CUT, entry, { follow: false });
-/** Copies an Explorer entry onto the app-internal clipboard. */
+/** Copies an Explorer entry, to be pasted in the tree or in the system's file manager. */
 export const explorerCopy = (entry: Entry) => act(COPY, entry, { follow: false });
-/** Pastes the app-internal Explorer clipboard into `entry`'s folder. */
+/** Pastes what was copied last into `entry`'s folder. */
 export const explorerPaste = (entry: Entry) => act(PASTE, entry, { follow: false });
 /** Opens the Explorer context menu (entry or workspace-root menu) for `entry`. */
 export const openExplorerEntryMenu = (entry: Entry, at: Point = { x: 0, y: 0 }) => entryMenu(entry, at);
@@ -1703,7 +1763,7 @@ export async function explorerRename(): Promise<void> {
 
 /** Command palette: move the focused row, else the active file, to the trash (after asking). */
 export async function explorerDelete(): Promise<void> {
-	const on = target("move to the trash");
+	const on = target(`move to ${OS.theBin}`);
 	if (on) await act(TRASH, on.entry, on.where);
 }
 
@@ -1838,6 +1898,28 @@ export function Explorer() {
 				})(),
 			})),
 		);
+	const openEditorMenu = async (path: string, groupIndex: number, at: Point) => {
+		const tabs = state.groups[groupIndex]?.tabs ?? [];
+		const others = othersOf(tabs, state.groups[groupIndex]?.pinned ?? [], path);
+		const [CLOSE, OTHERS, ALL] = ["Close", "Close others", "Close all"];
+		const disk = !isUntitled(path);
+		const picked = await explorerPrompts.chooseFromMenu(
+			`Actions for the open editor ${displayName(path)}`,
+			[
+				CLOSE,
+				...(others.length ? [OTHERS] : []),
+				ALL,
+				...(disk ? (["separator", ...submenuOrInline("Copy path", [COPY_PATH, COPY_RELATIVE, COPY_NAME]), REVEAL_IN_FILE_MANAGER, OPEN_IN_TERMINAL] as const) : []),
+			],
+			at,
+		);
+		if (picked === CLOSE) await closeTab(path, groupIndex);
+		else if (picked === OTHERS) {
+			// One that asks and is told to stay stops the rest, as in the tab's own menu.
+			for (const each of others) if (!(await closeTab(each, groupIndex))) return;
+		} else if (picked === ALL) await closeAllTabs();
+		else if (picked) await act(picked, { name: baseName(path), path, kind: "file", size: 0 }, { follow: false });
+	};
 	const anyDirty = () => Object.values(state.dirty).some(Boolean);
 	const anyOpen = () => hasOpenExplorerFolders(expanded(), allWorkspaceRoots(), scopedFolder()?.path ?? null);
 	const toggleAllFolders = () => {
@@ -1945,6 +2027,11 @@ export function Explorer() {
 												aria-current={item().active ? "true" : undefined}
 												title={isUntitled(item().path) ? `${item().name} (unsaved buffer)` : item().path}
 												onClick={activateOpenEditor}
+												onContextMenu={(e) => {
+													e.preventDefault();
+													e.stopPropagation();
+													void openEditorMenu(item().path, item().groupIndex, { x: e.clientX, y: e.clientY });
+												}}
 												onKeyDown={(e) => {
 													if (e.target !== e.currentTarget) return;
 													if (e.key === "Enter" || e.key === " ") {

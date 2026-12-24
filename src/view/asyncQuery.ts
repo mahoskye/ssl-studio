@@ -167,3 +167,56 @@ export function createAsyncQuery<S, T>(
 		},
 	];
 }
+
+/**
+ * Keeps a list current that is asked for again whenever something changes. A burst of changes asks once, when it is
+ * quiet; changes that do not stop still ask, `longest` after the first at the latest. One question is under way at a
+ * time, and its answer is shown even when something has changed since: it is newer than what is shown, and the next
+ * question follows it. Each change used to throw the question under way away, so while a build or a large copy
+ * went on, the list stayed as it was before.
+ */
+export function keepAsking<T>(of: { ask: () => Promise<T>; show: (value: T) => void; fail: (error: unknown) => void; busy: (busy: boolean) => void; quiet?: number; longest?: number; patience?: number }) {
+	const { quiet = 150, longest = 1000, patience = 30_000 } = of;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let first: number | undefined;
+	let under: number | undefined;
+	let again = false;
+	let run = 0;
+	const changed = () => {
+		of.busy(true);
+		const now = performance.now();
+		if (under !== undefined) {
+			// A question nobody answers is given up on, or the list would wait for it for good.
+			if (now - under < patience) return void (again = true);
+			run++;
+			under = undefined;
+		}
+		first ??= now;
+		clearTimeout(timer);
+		timer = setTimeout(go, Math.max(0, Math.min(quiet, first + longest - now)));
+	};
+	const go = () => {
+		const mine = ++run;
+		first = undefined;
+		again = false;
+		under = performance.now();
+		const settle = (say: () => void) => {
+			if (mine !== run) return;
+			under = undefined;
+			say();
+			if (again) changed();
+			else of.busy(false);
+		};
+		of.ask().then(
+			(value) => settle(() => of.show(value)),
+			(error) => settle(() => of.fail(error)),
+		);
+	};
+	const stop = () => {
+		run++;
+		clearTimeout(timer);
+		first = under = undefined;
+		again = false;
+	};
+	return { changed, stop };
+}

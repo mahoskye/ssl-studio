@@ -44,6 +44,8 @@ export type DocNameIndex = {
 	byPath: Map<string, DocFile>;
 	byBase: Map<string, DocFile>;
 	byTitle: Map<string, DocFile>;
+	/** Every document that answers to a path, a file's name or a title that more than one answers to, the one meant first. */
+	shared: { path: Map<string, DocFile[]>; base: Map<string, DocFile[]>; title: Map<string, DocFile[]> };
 };
 
 /** Pre-indexes documents once in DOC_ORDER priority so repeated `docByName` / `nameChoices` lookups are O(1). */
@@ -63,26 +65,43 @@ export function buildDocNameIndex(files: readonly DocFile[], root?: string | nul
 	const byPath = new Map<string, DocFile>();
 	const byBase = new Map<string, DocFile>();
 	const byTitle = new Map<string, DocFile>();
-	const put = (map: Map<string, DocFile>, key: string, file: DocFile) => {
-		if (key && !map.has(key)) map.set(key, file);
+	const shared: DocNameIndex["shared"] = { path: new Map(), base: new Map(), title: new Map() };
+	const put = (map: Map<string, DocFile>, key: string, file: DocFile, also?: Map<string, DocFile[]>) => {
+		if (!key) return;
+		const first = map.get(key);
+		if (!first) map.set(key, file);
+		else if (also && first !== file) also.set(key, [...(also.get(key) ?? [first]).filter((other) => other !== file), file]);
 	};
 	for (const file of there) {
 		if (file.ticket) put(byTicket, plain(file.ticket), file);
 		const rel = fromTop(file);
-		put(byPath, rel, file);
-		put(byPath, withoutEnding(rel), file);
+		put(byPath, rel, file, shared.path);
+		put(byPath, withoutEnding(rel), file, shared.path);
 		const base = plain(baseName(file.path));
-		put(byBase, base, file);
-		put(byBase, plain(withoutEnding(baseName(file.path))), file);
-		if (file.title) put(byTitle, plain(file.title), file);
+		put(byBase, base, file, shared.base);
+		put(byBase, plain(withoutEnding(baseName(file.path))), file, shared.base);
+		if (file.title) put(byTitle, plain(file.title), file, shared.title);
 	}
-	return { byTicket, byPath, byBase, byTitle };
+	return { byTicket, byPath, byBase, byTitle, shared };
 }
 
 export function lookupInIndex(name: string, index: DocNameIndex): DocFile | null {
 	const wanted = plain(name);
 	if (!wanted) return null;
 	return index.byTicket.get(wanted) ?? index.byPath.get(wanted) ?? index.byBase.get(wanted) ?? index.byTitle.get(wanted) ?? null;
+}
+
+/**
+ * The documents a name may be meant for, where more than one answers to it in the way that decides: the one it leads
+ * to first. Empty when it is clear. A ticket's key is always clear: files in the ticket's folder may carry it too, and
+ * the key means the ticket.
+ */
+export function namesakes(name: string, index: DocNameIndex): DocFile[] {
+	const wanted = plain(name);
+	if (!wanted || index.byTicket.has(wanted)) return [];
+	if (index.byPath.has(wanted)) return index.shared.path.get(wanted) ?? [];
+	if (index.byBase.has(wanted)) return index.shared.base.get(wanted) ?? [];
+	return index.shared.title.get(wanted) ?? [];
 }
 
 export function docByName(name: string, files: readonly DocFile[], root?: string | null): DocFile | null {
@@ -97,7 +116,7 @@ const UNWRITABLE = /[[\]|#\n]/;
 export function nameForIndexed(file: DocFile, index: DocNameIndex, root?: string | null): string | null {
 	const fromTop = relativeTo(root, file.path).split("\\").join("/");
 	for (const name of [file.ticket ?? "", withoutEnding(baseName(file.path)), withoutEnding(fromTop), fromTop]) {
-		if (name.trim() && !UNWRITABLE.test(name) && lookupInIndex(name, index) === file) return name;
+		if (name.trim() && !UNWRITABLE.test(name) && lookupInIndex(name, index) === file && !namesakes(name, index).length) return name;
 	}
 	return null;
 }

@@ -577,12 +577,13 @@ const {
 	refreshGit,
 	showChange,
 	useGit,
+	commit,
 } = await import("../src/view/git");
 const { closeReview, openComparison, openReview, resolveReviewTargetPath, review, ReviewView } = await import("../src/view/editor/Review");
-const { gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
+const { gitRemoteForRepo, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { useGitMarks } = await import("../src/view/editor/gitMarks");
 const gitPanelMod = await import("../src/view/panels/Git");
-const { commitShortcutLabel, GitPanel, gitPanelStateForTest, repoMultiSelectLabel } = gitPanelMod;
+const { commitShortcutLabel, GitPanel, gitPanelStateForTest, repoMultiSelectLabel, startAmend, undoLastCommit } = gitPanelMod;
 const { StatusBar } = await import("../src/view/StatusBar");
 const { focusCenterSurface } = await import("../src/view/shellEffects");
 
@@ -919,6 +920,115 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				expect(gitStatus()).toBeUndefined();
 				expect(gitRepos()).toBeUndefined();
 				expect(gitFailure()).toBe("");
+			},
+		);
+	});
+
+	test("[REQ-21][REQ-22] a push asks before it publishes or pulls, and a pull before it merges; what is refused is not done", async () => {
+		const steps: unknown[][] = [];
+		const answers: Record<string, any>[] = [];
+		const asked: string[] = [];
+		const ws: Workspace = { id: "ws-remote", root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitRemote") return steps.push(args.slice(0, 2)), answers.shift() ?? { ok: true, message: "Done." };
+				if (method === "gitStatus") return { branch: "LIMS-1", detached: false, initial: false, ahead: 1, behind: 0, files: [] };
+				return null;
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = ws;
+				});
+				flush();
+				const say = (word: string | null) =>
+					(chooseHandler = (prompt) => {
+						asked.push(prompt);
+						return word;
+					});
+				answers.push({ ok: false, stop: "publish", message: "The branch LIMS-1 is not on a remote yet." });
+				say(null);
+				await gitRemoteForRepo("push", "/ws");
+				expect(steps).toEqual([["push", {}]]);
+				expect(asked[0]).toContain("is not on a remote yet");
+
+				steps.length = 0;
+				answers.push({ ok: false, stop: "publish", message: "The branch LIMS-1 is not on a remote yet." }, { ok: false, stop: "choose", message: "Which?", remotes: ["backup", "origin"] });
+				say("Publish branch");
+				quickPickHandler = async (options) => options.items[1].value;
+				await gitRemoteForRepo("push", "/ws");
+				expect(steps).toEqual([["push", {}], ["push", { publish: true }], ["push", { publish: true, remote: "origin" }]]);
+
+				// Behind: it offers the pull, and that stops again where both sides went on.
+				steps.length = 0;
+				answers.push({ ok: false, stop: "behind", message: "origin/LIMS-1 has commits you don't have yet." }, { ok: false, stop: "diverged", message: "Both went on." });
+				chooseHandler = (prompt) => (prompt.includes("Pull them first") ? "Pull" : null);
+				await gitRemoteForRepo("push", "/ws");
+				expect(steps).toEqual([["push", {}], ["pull", {}]]);
+				setState((s) => {
+					s.workspace = null;
+				});
+				flush();
+			},
+		);
+	});
+
+	test("[REQ-23][REQ-24] the message box turns to the last commit and back, and an undone commit gives its message back", async () => {
+		const calls: { method: string; args: unknown[] }[] = [];
+		const ws: Workspace = { id: "ws-amend", root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
+		let last: Record<string, unknown> = { sha: "abc", message: "Add C\n\nWhy.", parents: 1 };
+		const box = () => gitPanelStateForTest().drafts()["/ws"] ?? "";
+		await withMockBackendWs(
+			async (method, args) => {
+				calls.push({ method, args });
+				if (method === "gitLastCommit") return last;
+				if (method === "gitUndoCommit") return last.message;
+				if (method === "gitAmend") return "[main abc] Add C";
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 1, behind: 0, files: [] };
+				return null;
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = ws;
+				});
+				flush();
+				// Chosen from a menu, the keyboard goes to the message: the new words can be typed at once.
+				const typed: string[] = [];
+				const area = { dataset: { messageFor: "/ws" }, value: "Add C", focus: () => typed.push("focus"), setSelectionRange: (from: number) => typed.push(`at ${from}`) };
+				const query = document.querySelectorAll;
+				(document as any).querySelectorAll = (selector: string) => (selector.includes("data-message-for") ? [area] : []);
+				try {
+					await startAmend("/ws");
+					await Bun.sleep(60);
+				} finally {
+					(document as any).querySelectorAll = query;
+				}
+				expect(typed).toEqual(["focus", "at 5"]);
+				flush();
+				expect(box()).toBe("Add C\n\nWhy.");
+				expect(gitPanelStateForTest().amending()["/ws"]?.sha).toBe("abc");
+				expect(await commit("Add C, and D", "/ws", "abc")).toBe(true);
+				expect(calls.find((c) => c.method === "gitAmend")?.args).toEqual(["Add C, and D", "abc", "/ws"]);
+				expect(calls.some((c) => c.method === "gitCommit")).toBe(false);
+
+				// Undone: the box is no longer changing a commit, and holds the message to commit again.
+				await undoLastCommit("/ws");
+				flush();
+				expect(gitPanelStateForTest().amending()["/ws"]).toBeUndefined();
+				expect(box()).toBe("Add C\n\nWhy.");
+
+				// On a remote: neither is begun, and it says why.
+				calls.length = 0;
+				last = { ...last, onRemote: "origin/main" };
+				await startAmend("/ws");
+				await undoLastCommit("/ws");
+				flush();
+				expect(calls.some((c) => c.method === "gitUndoCommit")).toBe(false);
+				expect(gitPanelStateForTest().amending()["/ws"]).toBeUndefined();
+				expect(snapshot(state).messages.some((m) => m.text.includes("already on origin/main"))).toBe(true);
+				setState((s) => {
+					s.workspace = null;
+				});
+				flush();
 			},
 		);
 	});

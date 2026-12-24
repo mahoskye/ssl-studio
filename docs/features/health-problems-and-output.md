@@ -38,7 +38,7 @@ Observable, testable requirements derived from ADRs `0002`, `0003`, `0007`, `000
 | `REQ-03` | SSL size & procs | SSL active | Shows Bytes/Lines/Banner meters (handles `<=0` off), rule findings (query+warn safe), & top-8 procs. |
 | `REQ-04` | Project triage | Project tab | Summarizes warnings/tasks/notes; opens warning sections by default & collapses info lists calmly. |
 | `REQ-05` | Health filters | Funnel / `Ctrl+F` | Hides text box until asked (ADR 0050); filters all sections incl. Registries & Project files. |
-| `REQ-06` | Health repairs | Row action / menu | Runs safe task tick, link/wikilink mend, citation re-anchor/refresh, drift sync, ADR & trash. |
+| `REQ-06` | Health repairs | Row action / menu | Runs task tick, link mend or choice of name, citation re-anchor/refresh, drift, ADR & trash. |
 | `REQ-07` | Reports & RO lock | `•••` / RO root | Copies MR Markdown report, exports RTM, opens Style Profile; disables RO Primary writes & setup. |
 | `REQ-08` | Merged problems | Diag / audit chg | Merges LSP, JSON, XML, TOML, Plan & `docAudit` issues by canonical path w/ collision-free dedup. |
 | `REQ-09` | Current-first tree | Open Problems | Pins active file at top w/ `Current` tag; ranks other project files worst-first then open then path. |
@@ -47,7 +47,7 @@ Observable, testable requirements derived from ADRs `0002`, `0003`, `0007`, `000
 | `REQ-12` | StatusBar & menu | Click / menu key | Shows scoped StatusBar/tab counts (ADR 0049); reveals target; offers `RowMenu` open/copy (`Q2`). |
 | `REQ-13` | Output channels | Log / pick ch | Routes across 5 channels (`studio/lsp/agent/git/docs`) + `All`, sanitizing unknown channels/levels. |
 | `REQ-14` | Output controls | Header / `Ctrl+F` | Channel picker, Clear, Scroll Lock, persisted Wrap/Timestamps (`Q4`), Copy, filter & tail follow. |
-| `REQ-15` | ANSI & buffer cap | Log / `notify()` | Strips ANSI CSI/OSC, splits line endings (incl. LSP logs), caps at `1500` entries, logs error toasts. |
+| `REQ-15` | ANSI & buffer cap | Log / `notify()` | Strips ANSI CSI/OSC, splits line endings (incl. LSP logs), caps at `1500` entries, logs every notice. |
 | `REQ-16` | Non-SSL checkers | Open/edit doc | Flags JSON (skips JSONC/workspace `Q3`), XML (`DOMParser`), & TOML; skips YAML & guessed places. |
 | `REQ-17` | Multi-lang outline | Open/edit file | Outlines SSL via LSP (ADR 0003) & MD/TOML/INI/JSONC/SQL/PG/MySQL/YAML/CSV/Plan locally up to `500`. |
 | `REQ-18` | Sort/follow/fold | `•••` / cursor | Sorts Position/Name/Type, highlight-only Follow (`Q6`), scopes folds per file, & toggles collapse-all. |
@@ -161,6 +161,12 @@ Append-only chronological log of changes from the initial brownfield specificati
 | `2026-12-14` | Cycle 3 P10 ratchet | C3P9-D1..D2 | Batch/stream PEM phase parity: sawBody reset, body log-prefix exit, >16KB body & bracket levels. |
 | `2026-12-14` | Cycle 3 P11 ratchet | C3P10-D1 | Guard !allowBlankExit PEM phase advancement on isLineStart for >16KB RFC-1421 header tails. |
 | `2026-12-14` | Cycle 3 P12 ratchet | C3P11-D1..D2 | Track consumedEnd before keepPemBoundaryTail & exit >16KB log-level lines across open PEM phases. |
+| `2026-12-22` | Rows after turnover | Rows as a failure | A row not yet `verified` no longer makes a ticket not ready (ADR 0065). |
+| `2026-12-23` | Not checked | `No problems` | With the server down or silent, Problems says the code is not checked (ADR 0070). |
+| `2026-12-23` | Draft with version | Reported | `version: 1` of a new schema document does not ask for `approved-by`. |
+| `2026-12-23` | Every notice kept | Errors only | What was said in passing can be read again in Output (ADR 0070). |
+| `2026-12-23` | Open releases | — | Health shows what they call and do not hold, for as long as it is so (ADR 0065). |
+| `2026-12-24` | Unclear names | Opened the first | A `[[name]]` two documents have is reported; `Choose…` writes the exact path (ADR 0025). |
 
 ---
 

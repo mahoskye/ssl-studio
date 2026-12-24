@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { printSpec, type SpecUnit } from "../src/view/plan/assist";
-import { assembleScript, judgeUnit, newRun, nextUnit, nodeStatuses, overBudget, patternsFrom, placeholderIn, questionIn, readSpecFile, requiredCalls, retryPrompt, reviewPrompt, scriptOf, unbuiltNodes, unitPrompt, type BuildUnit, type Judged } from "../src/view/plan/build";
+import { assembleScript, proceduresInPlace, judgeUnit, newRun, nextUnit, nodeStatuses, overBudget, patternsFrom, placeholderIn, questionIn, readSpecFile, requiredCalls, retryPrompt, reviewPrompt, scriptOf, unbuiltNodes, unitPrompt, type BuildUnit, type Judged } from "../src/view/plan/build";
 import type { Plan } from "../src/view/plan/model";
 
 const plan = (): Plan => ({
@@ -260,5 +260,42 @@ describe("a question in place of an answer", () => {
 		expect(questionIn("<<<QUESTIONS\n[]\n>>>QUESTIONS")).toBeNull();
 		expect(questionIn("```ssl\ncode\n```")).toBeNull();
 		expect(questionIn("<<<QUESTIONS\nnot json\n>>>QUESTIONS")).toBeNull();
+	});
+});
+
+describe("a procedure that comes back from the agent alone", () => {
+	const at = (start: number, end: number) => ({ start: { line: start }, end: { line: end } });
+	const script = "/* Banner;\n\n/* What A does;\n:PROCEDURE A;\n:ENDPROC;\n\n:PROCEDURE B;\n:ENDPROC;\n";
+	const tree = [
+		{ kind: "banner", range: at(0, 0) },
+		{ kind: "docBlock", range: at(2, 2) },
+		{ kind: "procedure", name: "A", range: at(3, 4) },
+		{ kind: "procedure", name: "B", range: at(6, 7) },
+	];
+
+	test("is put where it stands in the script, with all around it as it was", () => {
+		const piece = ":PROCEDURE a;\n:RETURN 1;\n:ENDPROC;\n";
+		const placed = proceduresInPlace(script, tree, piece, [{ kind: "procedure", name: "a", range: at(0, 2) }]);
+		expect(placed).toBe("/* Banner;\n\n/* What A does;\n:PROCEDURE a;\n:RETURN 1;\n:ENDPROC;\n\n:PROCEDURE B;\n:ENDPROC;\n");
+		const documented = proceduresInPlace(script, tree, `/* New words;\n${piece}`, [{ kind: "docBlock", range: at(0, 0) }, { kind: "procedure", name: "a", range: at(1, 3) }]);
+		expect(documented).toContain("\n/* New words;\n:PROCEDURE a;");
+		expect(documented).not.toContain("What A does");
+	});
+
+	test("and the banner of the file stays when the reply begins with a comment of its own", () => {
+		const start = "/* Banner;\n\n:PROCEDURE A;\n:ENDPROC;\n";
+		const piece = "/* What A does;\n:PROCEDURE A;\n:RETURN 1;\n:ENDPROC;\n";
+		const placed = proceduresInPlace(start, [{ kind: "banner", range: at(0, 0) }, { kind: "procedure", name: "A", range: at(2, 3) }], piece, [{ kind: "docBlock", range: at(0, 0) }, { kind: "procedure", name: "A", range: at(1, 3) }]);
+		expect(placed).toBe(`/* Banner;\n\n${piece}`);
+	});
+
+	test("and is not placed when it is the whole script, a new procedure, or more than procedures", () => {
+		expect(proceduresInPlace(script, tree, script, tree)).toBeNull();
+		// The only procedure of a script that has code of its own before it is not the script.
+		const entry = "x := DoProc('A');\n\n:PROCEDURE A;\n:RETURN 1;\n:ENDPROC;\n";
+		const alone = ":PROCEDURE A;\n:RETURN 2;\n:ENDPROC;";
+		expect(proceduresInPlace(entry, [{ kind: "assignment", range: at(0, 0) }, { kind: "procedure", name: "A", range: at(2, 4) }], alone, [{ kind: "procedure", name: "A", range: at(0, 2) }])).toBe(entry.replace("RETURN 1", "RETURN 2"));
+		expect(proceduresInPlace(script, tree, ":PROCEDURE C;\n:ENDPROC;", [{ kind: "procedure", name: "C", range: at(0, 1) }])).toBeNull();
+		expect(proceduresInPlace(script, tree, ":DECLARE x;\n:PROCEDURE A;\n:ENDPROC;", [{ kind: "statement", range: at(0, 0) }, { kind: "procedure", name: "A", range: at(1, 2) }])).toBeNull();
 	});
 });

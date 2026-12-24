@@ -1,6 +1,8 @@
 # ADR 0042: Closing keeps unsaved work, and asks nothing
 
-**Status:** Accepted
+**Status:** Accepted; one point superseded by
+[ADR 0072](0072-a-folder-is-open-in-one-window-at-a-time.md) (one window to a
+folder is no longer assumed: the app sees to it)
 **Date:** 2026-11-26
 **Decided by:** the user. On seeing the close question left open by a
 self-test they said: "it should act more like vs code where any unsaved

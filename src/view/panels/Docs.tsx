@@ -1,6 +1,7 @@
 // The project's documents in one place: README.md and AGENTS.md first,
 // whether or not they exist yet, then the Markdown in the docs folder and the
 // plans. Which folders those are comes from .ssl-studio/project.toml.
+import { OS } from "../../shared/osWords";
 import { Icon } from "../Icon";
 import { DocMark } from "../FileMark";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
@@ -594,7 +595,7 @@ const ARCHIVE_TICKET = "Archive ticket…";
 const ARCHIVE_ALL_DONE = "Archive all done tickets…";
 const ARCHIVE_RETIRE = "Archive / Retire…";
 const RENAME = "Rename…";
-const TRASH = "Move to trash…";
+const TRASH = `${OS.moveToBin}…`;
 
 /** Atomically moves a ticket (single-file, Layout 1 folder, or Layout 2 file+sibling folder) into `ticketArchiveDir` with workspace-reset & RO rollback guards. */
 export async function archiveTicketFilesAtomic(

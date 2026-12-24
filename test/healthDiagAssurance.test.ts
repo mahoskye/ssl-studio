@@ -126,6 +126,7 @@ import {
 import type { Diagnostic } from "../src/view/lsp/session";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
+import { removeFolder } from "./removeFolder";
 
 const REPO_ROOT = join(import.meta.dir, "..");
 const readRepo = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf8").replace(/\r\n/g, "\n");
@@ -1503,7 +1504,7 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 			expect(directIssues.some((c) => c.targetPath.endsWith("EQ01.ssl"))).toBe(true);
 
 			// 3. POSIX symlinked-ancestor root works cleanly while still blocking .git
-			if (process.platform !== "win32") {
+			{
 				const linkWs = join(baseDir, "link-ws");
 				symlinkSync(realWs, linkWs, "dir");
 				const linkFiles = new WorkspaceFiles(linkWs);
@@ -1791,7 +1792,7 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 			expect(outputLines.some((l) => l.includes("[REDACTED]"))).toBe(true);
 		} finally {
 			agent.dispose();
-			rmSync(tmpDir, { recursive: true, force: true });
+			removeFolder(tmpDir);
 		}
 	});
 
@@ -1961,7 +1962,7 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 		} finally {
 			agent1.dispose();
 			agent2.dispose();
-			rmSync(tmpDir, { recursive: true, force: true });
+			removeFolder(tmpDir);
 		}
 	});
 
@@ -2159,7 +2160,7 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 			else process.env.OPENCODE_SERVER_PASSWORD = prevServerPwd;
 			agent.dispose();
 			remoteAgent.dispose();
-			rmSync(tmpDir, { recursive: true, force: true });
+			removeFolder(tmpDir);
 		}
 	});
 
@@ -2246,7 +2247,7 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 			if (prevEnvPwd === undefined) delete process.env.OPENCODE_SERVER_PASSWORD;
 			else process.env.OPENCODE_SERVER_PASSWORD = prevEnvPwd;
 			agent.dispose();
-			rmSync(tmpDir, { recursive: true, force: true });
+			removeFolder(tmpDir);
 		}
 	});
 
@@ -2484,7 +2485,7 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 		} finally {
 			agent.dispose();
 			lsp.stop();
-			rmSync(tmpDir, { recursive: true, force: true });
+			removeFolder(tmpDir);
 		}
 	});
 
@@ -2557,7 +2558,7 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 			}
 		} finally {
 			agent.dispose();
-			rmSync(tmpDir, { recursive: true, force: true });
+			removeFolder(tmpDir);
 		}
 
 		// C3P6-D3: invalid %FF byte before valid percent-encoded secrets must not prevent UTF-8 decoding & redaction
@@ -2720,7 +2721,7 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 			expect(failedMsg).toContain("after-lsp-rfc");
 		} finally {
 			lsp.stop();
-			rmSync(tmpDir, { recursive: true, force: true });
+			removeFolder(tmpDir);
 		}
 	});
 

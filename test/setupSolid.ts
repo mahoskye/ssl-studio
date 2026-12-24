@@ -20,6 +20,10 @@ process.env.XDG_STATE_HOME = join(appState, "state");
 // Once, after the last test file (a hook in a preload is the run's; the process's own "exit" is not raised here).
 afterAll(() => rmSync(appState, { recursive: true, force: true }));
 
+// The words and keys of the app are the platform's (src/shared/osWords.ts, src/view/keys.ts). A test says which it
+// means by setting this; one that does not is about Linux's, on whatever system the suite runs.
+if (typeof navigator !== "undefined") Object.defineProperty(navigator, "platform", { value: "Linux x86_64", configurable: true, writable: true });
+
 const signalsDevPath = resolve(import.meta.dir, "../node_modules/@solidjs/signals/dist/dev.js");
 const signalsDev = await import(pathToFileURL(signalsDevPath).href);
 mock.module("@solidjs/signals", () => signalsDev);

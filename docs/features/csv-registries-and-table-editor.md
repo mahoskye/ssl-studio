@@ -145,6 +145,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-06 | Cycle 2 P2 fixes | Ratcheted ghost/row-num/revealed/group AA contrast (`C2P2-1`) and open-buffer save fail (`C2P2-2`). |
 | 2026-12-14 | Cycle 3 C3-1..C3-10 | Ratcheted IME, epoch reset, __proto__, ER label, RO edit/scope, Cmd+, UNC, MD/TSV & TSV outline. |
 | 2026-12-14 | Confirm C3-11 (A) | Confirmed verbatim RFC 4180 TableView export/copy (ADR 0002); CWE-1236 stays in docExport.ts. |
+| 2026-12-23 | `Tab` and `Enter` | `Tab` goes from cell to cell, `Enter` then to the first column typed in (ADR 0070). |
 
 ---
 

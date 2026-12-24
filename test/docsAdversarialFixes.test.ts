@@ -465,7 +465,9 @@ describe("Wave A–C adversarial review v2 fixes & features", () => {
 		const rep = evaluateTicketReadiness(files, "T-1", { gitFiles: [{ path: "/ws/docs/tickets/T-1.md" }], root: "/ws" })!;
 		expect(rep.ready).toBe(false);
 		expect(rep.checks.some((c) => c.label === "Acceptance checklist" && !c.ok)).toBe(true);
-		expect(rep.checks.some((c) => c.label === "Registry rows" && !c.ok)).toBe(true);
+		// Rows are verified after the turnover: they do not stand in its way (ADR 0065).
+		expect(rep.checks.some((c) => c.label === "Registry rows" && !c.ok)).toBe(false);
+		expect(rep.after.map((left) => left.detail)).toEqual(["2 rows to mark verified or migrated"]);
 		expect(rep.checks.some((c) => c.label === "Working tree" && c.level === "note")).toBe(true);
 
 		const packet = assembleTicketPacketMarkdown({

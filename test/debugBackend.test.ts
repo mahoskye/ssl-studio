@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createBackend, type Host } from "../src/bun/backend";
@@ -25,6 +25,7 @@ import {
 	validateDebugServerUrl,
 	type DebugEvent,
 } from "../src/shared/debugProtocol";
+import { removeFolder } from "./removeFolder";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-studio-debug-test-"));
 const servers: { stop: (close?: boolean) => void }[] = [];
@@ -45,7 +46,7 @@ afterEach(() => {
 });
 
 afterAll(() => {
-	rmSync(rootTmp, { recursive: true, force: true });
+	removeFolder(rootTmp);
 });
 
 async function withTempDirs<T>(fn: (d: { config: string; data: string; state: string }) => Promise<T>): Promise<T> {

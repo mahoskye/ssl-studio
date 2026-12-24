@@ -1,6 +1,7 @@
 // Unified Obsidian-grade CodeMirror 6 engine for BOTH Markdown Live Preview and Read view (ADR 0028).
 // Synced 1:1 with the open document's Monaco ITextModel (ADR 0002: plain text stays the single
 // source of truth for saves, undo across views, Git, Search, Diagnostics, Agent, and Document Outline).
+import { appMade } from "./appMade";
 import { history } from "@codemirror/commands";
 import { foldAll as cmFoldAll, foldEffect, foldedRanges, unfoldAll as cmUnfoldAll } from "@codemirror/language";
 import { closeSearchPanel, openSearchPanel, searchPanelOpen } from "@codemirror/search";
@@ -53,6 +54,8 @@ import {
 	onWorkspaceFullReset,
 	openFile,
 	openedForALook,
+	rememberedPlace,
+	rememberPlace,
 	revealSignal,
 	save,
 	setMarkdownMode,
@@ -1399,6 +1402,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		const column = head - line.from + 1;
 		// The keyboard being here counts too: on a click into the other group the store's `activeGroup` still reads
 		// as the old group in this task (it changes at the next flush), and that click was not remembered as a place.
+		if (userMoved) rememberPlace(props.path, { line: lineNumber, column, top: currentTopLine(view) });
 		if (state.activeGroup === props.group || view.hasFocus) {
 			setState((s) => {
 				s.cursor = { line: lineNumber, column };
@@ -1564,8 +1568,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	onSettled(() => {
 		if (!cmMountEl) return;
 		const initial = (model?.getValue() ?? "").replace(/\r\n/g, "\n");
-		const syncAnchor = takeMarkdownSyncAnchor(props.group, props.path);
 		const saved = savedLiveViews.get(`${props.group}:${props.path}`);
+		// The first time since the folder was opened: where it was left the last time.
+		const left = saved ? undefined : rememberedPlace(props.path);
+		const syncAnchor = takeMarkdownSyncAnchor(props.group, props.path) ?? (left && { line: left.line, column: left.column, topLine: left.top });
 		const fm = frontMatter(initial);
 		const initialLines = initial.split("\n");
 		const lineColOffset = (lineNum: number, colNum: number): number => {
@@ -2085,6 +2091,9 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 						scrollSyncRaf = 0;
 						if (!cmView || !hostEl) return;
 						const topLine = currentTopLine(cmView);
+						const head = cmView.state.selection.main.head;
+						const at = cmView.state.doc.lineAt(head);
+						rememberPlace(props.path, isRead() ? { line: topLine, column: 1, top: topLine } : { line: at.number, column: head - at.from + 1, top: topLine });
 						const maxScroll = Math.max(1, hostEl.scrollHeight - hostEl.clientHeight);
 						const ratio = Math.max(0, Math.min(1, hostEl.scrollTop / maxScroll));
 						if (!isRead()) {
@@ -2437,7 +2446,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							</div>
 							<div
 								ref={(el: HTMLDivElement) => {
-									hoverBodyEl = el;
+									hoverBodyEl = appMade(el);
 									// The card stands outside the editor's host, so it carries the guard itself; its own click handler below follows the link.
 									guardRenderedLinks(el);
 								}}

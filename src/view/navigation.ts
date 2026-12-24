@@ -5,11 +5,11 @@
 // menu, and application-wide Mouse 4 / Mouse 5 back/forward navigation.
 import { createEffect, createMemo, createSignal, onSettled, snapshot } from "solid-js";
 import { createMiddleClickGuard, isExplicitPasteKey } from "../shared/middleClickGuard";
-import { canGoBack, canGoForward, NO_TRAIL, stepTrail, TRAIL_LENGTH, trailRenamed, trailWithout, visited, type Place, type Trail } from "../shared/navHistory";
+import { canGoBack, canGoForward, NO_TRAIL, stepTrail, TRAIL_LENGTH, trailLess, trailRenamed, trailWithout, visited, type Place, type Trail } from "../shared/navHistory";
 import { resolvePlanMode } from "../shared/viewModes";
 import { activeEditor } from "./editor/EditorGroup";
 import { activeLiveEditor } from "./editor/liveBridge";
-import { activeGraphBridge } from "./graph/graphBridge";
+import { activeGraphBridge, graphFocusId, graphHas } from "./graph/graphBridge";
 import { modalOpen } from "./modal";
 import { narrowHosted, narrowPanels, showPanel } from "./panels/registry";
 import { isPlanPath } from "./plan/model";
@@ -55,7 +55,9 @@ function isBlocksActiveIn(src: typeof state): boolean {
 
 /** Encodes the active screen, SSL Blocks mode, and right-side panel so view switches join Back / Forward history. */
 function viewKeyFrom(src: typeof state): string {
-	const center = isBlocksActiveIn(src) ? "editors@blocks" : src.centerView;
+	// The graph and what it is narrowed to are one place: Back came to the graph as it was last, and not as it was left.
+	const focused = src.centerView === "graph" ? graphFocusId() : null;
+	const center = isBlocksActiveIn(src) ? "editors@blocks" : `${src.centerView}${focused ? `#${encodeURIComponent(focused)}` : ""}`;
 	const rightId = narrowPanels()
 		? (src.settings.layout.left && narrowHosted() ? narrowHosted()! : "")
 		: (src.settings.layout.right ? src.rightView : "");
@@ -66,6 +68,14 @@ function viewKeyFrom(src: typeof state): string {
 function currentViewKey(): string {
 	return viewKeyFrom(state);
 }
+
+const decoded = (text: string) => {
+	try {
+		return decodeURIComponent(text);
+	} catch {
+		return text;
+	}
+};
 
 export function parseViewKey(view?: string): {
 	center: "editors" | "graph" | "welcome" | "settings" | "customizations";
@@ -78,7 +88,7 @@ export function parseViewKey(view?: string): {
 	const [centerPart = "", rightRaw = ""] = view.split("|");
 	const hashAt = centerPart.indexOf("#");
 	const centerAndMode = hashAt >= 0 ? centerPart.slice(0, hashAt) : centerPart;
-	const graphFocus = hashAt >= 0 ? centerPart.slice(hashAt + 1) || null : null;
+	const graphFocus = hashAt >= 0 ? decoded(centerPart.slice(hashAt + 1)) || null : null;
 	const atIdx = centerAndMode.indexOf("@");
 	const centerRaw = atIdx >= 0 ? centerAndMode.slice(0, atIdx) : centerAndMode;
 	const modeRaw = atIdx >= 0 ? centerAndMode.slice(atIdx + 1) : "";
@@ -154,7 +164,7 @@ function restoreView(view?: string, fallbackGraphFocus?: string) {
 	}
 	if (parsed.center === "graph") {
 		const focusId = parsed.graphFocus || fallbackGraphFocus;
-		if (focusId) queueMicrotask(() => activeGraphBridge()?.focusTarget(focusId));
+		if ((focusId ?? null) !== graphFocusId()) queueMicrotask(() => activeGraphBridge()?.focusTarget(focusId ?? null));
 	}
 	if (parsed.rightId) {
 		const currentRight = narrowPanels() ? narrowHosted() : (cur.settings.layout.right ? cur.rightView : null);
@@ -311,6 +321,12 @@ export async function goAlong(by: 1 | -1): Promise<void> {
 		const from = trail;
 		const next = stepTrail(trail, by);
 		if (!next) return notify(by < 0 ? "There is nowhere to go back to." : "There is nowhere to go forward to.");
+		// Around a procedure that is no longer in the graph: passed over, as a file that is gone is.
+		const around = parseViewKey(next.place.view)?.graphFocus;
+		if (around && !graphHas(around)) {
+			setTrail(trailLess(trail, (place) => parseViewKey(place.view)?.graphFocus === around));
+			continue;
+		}
 		const stepEpoch = trailEpoch;
 		stepping++;
 		setTrail(next.trail);

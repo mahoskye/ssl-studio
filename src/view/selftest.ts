@@ -1,12 +1,12 @@
 // Self-test of a running build (SSL_STUDIO_SELFTEST): opens the first SSL
 // file of the workspace, exercises the editor and the language server, and
 // reports. Used to check the desktop app, whose window cannot be scripted.
-import { backend } from "./backend";
+import { backend, inApp } from "./backend";
 import { activeEditor } from "./editor/EditorGroup";
 import { baseEditorKeys, liveKeysNow, markdownKeysNow } from "./editor/editorKeys";
 import { activeLiveEditor } from "./editor/liveBridge";
 import { monaco } from "./editor/monaco";
-import { keysOf, rebind, unbind } from "./keys";
+import { isMacPlatform, isWindowsPlatform, keysOf, rebind, unbind } from "./keys";
 import { errors } from "./errors";
 import { session, diagnostics } from "./lsp/session";
 import { procedureSpans } from "./plan/build";
@@ -67,6 +67,32 @@ export async function editorKeysCheck(editor: monaco.editor.IStandaloneCodeEdito
 }
 
 /**
+ * The keys Windows and its browser part would take (ADR 0071), in the window itself: F5 is left without its own use
+ * wherever it is pressed, and Alt alone goes to the menu bar, comes back, and opens a menu by its letter.
+ */
+async function windowsKeysCheck(): Promise<Record<string, unknown>> {
+	const send = (type: "keydown" | "keyup", key: string, init: KeyboardEventInit = {}) =>
+		!(document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true, composed: true, ...init }));
+	const alt = async () => {
+		send("keydown", "Alt", { altKey: true });
+		send("keyup", "Alt");
+		await wait(150);
+		return Boolean(document.activeElement?.closest(".menubar"));
+	};
+	activeEditor()?.focus();
+	await wait(100);
+	const kept = [send("keydown", "F5"), send("keydown", "j", { ctrlKey: true }), send("keydown", "j", { ctrlKey: true })].every(Boolean);
+	const there = await alt();
+	const back = !(await alt());
+	await alt();
+	send("keydown", "f");
+	await wait(150);
+	const byLetter = Boolean(document.querySelector("[data-menubar-depth]"));
+	await alt();
+	return { kept, there, back, byLetter, shut: !document.querySelector("[data-menubar-depth]") };
+}
+
+/**
  * The Live editor's keys in this window (ADR 0041), by key presses given to its text as the keyboard gives them:
  * the shell reads each first, as it reads every press, and the editor has what the shell leaves it. A key of the
  * editor's list selects a line; moved in Settings, the old key does nothing and the new one selects; one of
@@ -90,8 +116,22 @@ async function liveKeysCheck(files: string[]): Promise<Record<string, unknown>> 
 	const line = lines.findIndex((content, i) => i >= from && /^[A-Za-z][^|]{8,}$/.test(content)) + 1;
 	out.line = line;
 	if (!line) return out;
-	const press = (key: string, code: string, held: { ctrlKey?: boolean; altKey?: boolean; shiftKey?: boolean } = {}) => {
-		text.dispatchEvent(new KeyboardEvent("keydown", { key, code, bubbles: true, cancelable: true, ...held }));
+	/** Presses a key of a letter by its name in the editor's list, where "cmd" is a Mac's Cmd and "ctrl" the Ctrl key. */
+	const press = (name: string) => {
+		const held = name.split("+");
+		const key = held.pop()!;
+		text.dispatchEvent(
+			new KeyboardEvent("keydown", {
+				key,
+				code: `Key${key.toUpperCase()}`,
+				metaKey: held.includes("cmd"),
+				ctrlKey: held.includes("ctrl"),
+				altKey: held.includes("alt"),
+				shiftKey: held.includes("shift"),
+				bubbles: true,
+				cancelable: true,
+			}),
+		);
 		return wait(150);
 	};
 	const cursor = () => {
@@ -104,24 +144,26 @@ async function liveKeysCheck(files: string[]): Promise<Record<string, unknown>> 
 	const before = model.getValue();
 	try {
 		out.selectLineKeys = keysOf(select, liveKeysNow());
+		// Ctrl+L, and Cmd+L on a Mac.
+		const came = isMacPlatform() ? "cmd+l" : "ctrl+l";
 		cursor();
-		await press("l", "KeyL", { ctrlKey: true });
+		await press(came);
 		out.selects = live.getSelectedText().length > 0;
 		if (base) {
 			await saveSetting({ editorKeys: rebind(base, {}, select, "ctrl+alt+l") });
-			out.movedInSettings = Boolean(await until(() => liveKeysNow()["ctrl+alt+l"] === select && !liveKeysNow()["ctrl+l"]));
+			out.movedInSettings = Boolean(await until(() => liveKeysNow()["ctrl+alt+l"] === select && !liveKeysNow()[came]));
 			await wait(200);
 			cursor();
-			await press("l", "KeyL", { ctrlKey: true });
+			await press(came);
 			out.oldKeyDoesNothing = live.getSelectedText().length === 0;
-			await press("l", "KeyL", { ctrlKey: true, altKey: true });
+			await press("ctrl+alt+l");
 			out.newKeySelects = live.getSelectedText().length > 0;
 		}
 		// Markdown's key for bold, as it comes: its marks are written round the word at the cursor, and one undo
 		// takes them away.
 		out.boldKeys = keysOf("md-bold", markdownKeysNow());
 		cursor();
-		await press("b", "KeyB", { ctrlKey: true });
+		await press(isMacPlatform() ? "cmd+b" : "ctrl+b");
 		out.boldWritten = model.getValue() !== before && model.getLineContent(line).includes("**");
 		live.runAction("undo");
 		await wait(150);
@@ -146,11 +188,38 @@ const editorKeysOk = (keys: Record<string, unknown>) =>
 	keys.read === true && Number(keys.keys) > 20 && (keys.joinLines as string[]).length > 0 && Boolean(keys.before) && Boolean(keys.moved) && keys.moved !== keys.before && keys.cleared === "" && keys.back === keys.before;
 
 export async function selftest() {
+	let docs: typeof import("./selftestDocs") | null = null;
 	const report: Record<string, unknown> = { host: state.info?.host, userAgent: navigator.userAgent, lspPath: state.info?.lsp.path, lspVersion: state.info?.lsp.version };
 	// Which theme "follow the system" came to in this window, and what the window says the system prefers.
 	report.systemPrefersDark = matchMedia("(prefers-color-scheme: dark)").matches;
 	report.themeSetting = state.settings.theme;
 	report.themeShown = document.documentElement.dataset.theme;
+	// The frame never scrolls, only the panels in it: where it went, if something moved it, and at which step.
+	const frameMoved = new Set<string>();
+	report.frameMoved = [];
+	document.addEventListener(
+		"scroll",
+		({ target }) => {
+			const frame = target === document ? document.documentElement : target instanceof Element && target.matches("body, #app, .app, .center, .editors, .sidebar, .rightbar, .bottom") ? target : null;
+			if (!frame || !(frame.scrollTop || frame.scrollLeft)) return;
+			frameMoved.add(`${frame.className || frame.tagName.toLowerCase()} at ${docs?.stepNow ?? "the start"}`);
+			report.frameMoved = [...frameMoved];
+		},
+		true,
+	);
+	// Whether the window could be seen, and how late a timer came: a web view slows the timers of a page nobody sees,
+	// and every wait in here is one. Neither was the matter when a Mac got slow; the next machine's report says so at once.
+	const began = performance.now();
+	const since = () => Math.round((performance.now() - began) / 1000);
+	const seen = { seconds: 0, latestTimerMs: 0, visibility: [`${document.visibilityState} at the start`] };
+	report.window = seen;
+	document.addEventListener("visibilitychange", () => seen.visibility.push(`${document.visibilityState} after ${since()} s, ${docs?.stepNow ?? "the start"}`));
+	let ticked = began;
+	setInterval(() => {
+		seen.latestTimerMs = Math.max(seen.latestTimerMs, Math.round(performance.now() - ticked - 250));
+		ticked = performance.now();
+		seen.seconds = since();
+	}, 250);
 	const timings: Record<string, number> = {};
 	const timed = async <T>(name: string, work: () => Promise<T>) => {
 		const start = performance.now();
@@ -185,6 +254,7 @@ export async function selftest() {
 			report.revertedClean = doc!.model.getValue() === before;
 			report.monacoTheme = Boolean(document.querySelector(".monaco-editor"));
 			report.editorKeys = await editorKeysCheck(editor!);
+			if (inApp && isWindowsPlatform()) report.windowsKeys = await windowsKeysCheck();
 			report.markers = monaco.editor.getModelMarkers({ resource: doc!.model.uri }).length;
 			// The server's own views of the code (blocks and graph modes), when it offers them.
 			if (session.supports("ssl/syntaxTree")) {
@@ -273,7 +343,6 @@ export async function selftest() {
 	} catch (e: any) {
 		errors.push(redactSecrets(String(e?.stack ?? e)));
 	}
-	let docs: typeof import("./selftestDocs") | null = null;
 	try {
 		docs = await import("./selftestDocs");
 		report.docs = await docs.selftestDocs();
@@ -281,10 +350,17 @@ export async function selftest() {
 		errors.push(redactSecrets(String(e?.stack ?? e)));
 	}
 	try {
+		const [first] = state.info?.selftestCycle ? await backend.files() : [];
 		const plan = state.info?.selftestCycle ? (await backend.files()).find(isPlanPath) : undefined;
 		if (plan) report.cycle = await import("./selftestCycle").then((m) => m.selftestCycle(plan));
 		// Setting a project up writes files, so only on the cycle run’s copy of the workspace.
 		if (state.info?.selftestCycle && docs) report.docsSetup = await docs.selftestDocsSetup();
+		// A file put on the system's clipboard is there, by its path: what File Explorer or Finder would paste. This
+		// takes the place of what was copied last, so it too is for the cycle run. On Linux it needs xclip or wl-clipboard.
+		if (state.info?.selftestCycle && inApp && first) {
+			const there = await backend.filesToClipboard([first]);
+			report.fileClipboard = Boolean(there?.length === 1 && (await backend.filesOnClipboard())?.some((file) => file.path === there[0] && file.kind === "file"));
+		}
 		// The working documents are written too, so on the same copy, once it is a project.
 		if (state.info?.selftestCycle && docs && !(report.docsSetup as any)?.failed) report.work = await docs.selftestWork();
 		// Writing a document, once the working documents are there: the ticket it links to is one of them.
@@ -293,16 +369,21 @@ export async function selftest() {
 		errors.push(redactSecrets(String(e?.stack ?? e)));
 	}
 	report.timingsMs = timings;
+	report.title = document.title;
 	// Monaco cancels work when a diff or an editor closes before it finishes, as an accepted review does.
 	report.errors = errors.filter((e) => !/^(Canceled|no diff result available)/.test(e));
 	report.ok =
 		!(report.errors as string[]).length &&
+		!(report.frameMoved as string[]).length &&
 		report.lsp === "running" &&
 		Number(report.tokenClasses) > 1 &&
 		Number(report.symbols) >= 0 &&
 		report.revertedClean === true &&
 		// The editor's keys were read, a command moved to a new key was on it, one cleared had none, and all were put back.
 		(report.editorKeys === undefined || editorKeysOk(report.editorKeys as Record<string, unknown>)) &&
+		// On Windows: the browser's own keys did nothing, and Alt went to the menu bar and back.
+		(report.windowsKeys === undefined || Object.values(report.windowsKeys as Record<string, unknown>).every((each) => each === true)) &&
+		(!state.info?.selftestCycle || !inApp || report.fileClipboard === true) &&
 		// In a Markdown document's Live editor, a key of the editor's list worked, a moved one moved, and bold was written.
 		(report.liveKeys === undefined || liveKeysOk(report.liveKeys as Record<string, unknown>)) &&
 		// A server that offers its views must answer with them.

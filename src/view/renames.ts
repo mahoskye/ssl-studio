@@ -5,7 +5,9 @@
 import type { monaco } from "./editor/monaco";
 import type { Renamed } from "./lsp/session";
 import { baseName } from "../shared/paths";
+import { backend } from "./backend";
 import { choose } from "./dialogs";
+import { sslCommentSpans } from "./editor/textmate";
 import { snapshot } from "solid-js";
 import { dismiss, documents, isPathReadOnly, isUnsaved, notify, saidNow, saveAll, state } from "./state";
 
@@ -21,6 +23,53 @@ type Changed = {
 	closed: boolean;
 };
 
+/** A name as a word of its own, in whatever case; in its own case where only the case was changed. */
+const wholeWord = (name: string, to = "") => new RegExp(`(?<![\\w$])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w$])`, to.toLowerCase() === name.toLowerCase() ? "" : "i");
+
+/** How many comment lines of a script have a name in them. Which text is a comment is the grammar's to say (ADR 0003). */
+export function inComments(text: string, name: string, grammar?: Parameters<typeof sslCommentSpans>[1], to = ""): number {
+	if (!text.toLowerCase().includes(name.toLowerCase())) return 0;
+	const lines = text.split(/\r?\n/);
+	const spans = sslCommentSpans(lines, grammar) ?? [];
+	const word = wholeWord(name, to);
+	return lines.filter((line, i) => (spans[i] ?? []).some((span) => word.test(line.slice(span.from, span.to)))).length;
+}
+
+/** Fields of a plan that hold the format's own marks, not words of anyone's: what a step is, and which it leads to. */
+const PLAN_MARKS = new Set(["id", "kind", "from", "to", "group", "node", "nodes", "result", "at", "planHash"]);
+
+/** What a plan says in words, each text by itself: in the file they stand between names and signs that are the format's. */
+export function planWords(path: string, text: string): string[] {
+	if (!/\.json$/i.test(path)) return [text];
+	const words: string[] = [];
+	const read = (value: unknown, field: string) => {
+		if (typeof value === "string") {
+			if (!PLAN_MARKS.has(field)) words.push(value);
+		} else if (Array.isArray(value)) for (const each of value) read(each, field);
+		else if (value && typeof value === "object") for (const [key, each] of Object.entries(value)) read(each, key);
+	};
+	try {
+		read(JSON.parse(text), "");
+	} catch {
+		return [text];
+	}
+	return words;
+}
+
+/** The plans that name both one of the scripts and the name: a plan of another script can use the same one for its own. */
+async function plansNaming(name: string, to: string | undefined, scripts: readonly string[]): Promise<string[]> {
+	const plans = ((await backend.files()) ?? []).filter((path) => /\.plan\.(?:json|md)$/i.test(path));
+	const stems = scripts.map((script) => baseName(script).replace(/\.[^.]+$/, "").toLowerCase());
+	const naming = await Promise.all(
+		plans.map(async (path) => {
+			const text = documents.get(path)?.model.getValue() ?? (await backend.read(path).then((file) => file.text, () => ""));
+			const written = text.toLowerCase();
+			return planWords(path, text).some((words) => wholeWord(name, to).test(words)) && stems.some((stem) => written.includes(stem)) ? [path] : [];
+		}),
+	);
+	return naming.flat();
+}
+
 const files = (n: number) => `${n} file${n === 1 ? "" : "s"}`;
 const all = (n: number) => (n === 2 ? "both files" : `all ${n} files`);
 
@@ -28,7 +77,7 @@ const all = (n: number) => (n === 2 ? "both files" : `all ${n} files`);
  * Follows the files of a rename for as long as they are open. `say` says what was renamed, again when it is redone.
  * `notices` are those that stop being so when it is undone.
  */
-export function followRename({ files: given, from, to }: Renamed, say: () => number[]) {
+export function followRename({ files: given, from, to, left }: Renamed, say: () => number[]) {
 	let notices = say();
 	const quoted = from ? `“${from}”` : "The old name";
 	let changed = given.flatMap(({ model, was }): Changed[] => {
@@ -37,6 +86,19 @@ export function followRename({ files: given, from, to }: Renamed, say: () => num
 	});
 	/** Set while this puts the other files where the one at hand is: those steps are not the user's. */
 	let ours = false;
+
+	/** The name where no rename goes: comments of the files it changed, and the plans of those scripts. */
+	const sayWritten = async () => {
+		if (!from) return;
+		const at = changed.map((each) => ({ path: each.path, version: each.model.getAlternativeVersionId() }));
+		const comments = changed.reduce((sum, each) => sum + inComments(each.model.getValue(), from, undefined, to), 0);
+		const plans = await plansNaming(from, to, changed.map((each) => each.path)).catch(() => []);
+		// Undone, or written in, while the plans were read.
+		if (!changed.length || !changed.every((each, i) => each.has && each.path === at[i]?.path && !each.model.isDisposed() && each.model.getAlternativeVersionId() === at[i]?.version)) return;
+		const where = [comments ? `${comments} comment${comments === 1 ? "" : "s"}` : "", ...plans.map((path) => baseName(path))].filter(Boolean);
+		if (!where.length) return;
+		tell(`${quoted} is still written in ${where.length > 1 ? `${where.slice(0, -1).join(", ")} and ${where.at(-1)}` : where[0]}.`, "info", { label: "Show", run: () => showUses(from) });
+	};
 
 	const withdraw = () => {
 		for (const id of notices) dismiss(id);
@@ -72,7 +134,15 @@ export function followRename({ files: given, from, to }: Renamed, say: () => num
 		if (changed.length < 2) return;
 		if (!still.length) {
 			const unsaved = back.some((each) => !each.closed && isUnsaved(each.path));
-			return tell(`${quoted} is back in ${all(back.length)}${unsaved ? ", which are not saved yet" : ""}.`, "info", unsaved ? { label: "Save all", run: () => void saveAll() } : undefined);
+			const text = `${quoted} is back in ${all(back.length)}${unsaved ? ", which are not saved yet" : ""}.`;
+			if (!unsaved) return tell(text);
+			const waiting = back.filter((each) => !each.closed && isUnsaved(each.path)).map((each) => each.path);
+			// As they are saved it says how many are left, and goes with the last.
+			const now = () => {
+				const count = waiting.filter((path) => state.dirty[path]).length;
+				return !count ? null : count === waiting.length ? text : `${quoted} is back in ${all(back.length)}, ${count} of them not saved yet.`;
+			};
+			return tell(text, "info", { label: "Save all", run: () => void saveAll() }, now);
 		}
 		const backUnsaved = back.some((each) => !each.closed && isUnsaved(each.path));
 		const names = still.map((each) => [baseName(each.path), held(each, true)].filter(Boolean).join(", ")).join("; ");
@@ -116,6 +186,9 @@ export function followRename({ files: given, from, to }: Renamed, say: () => num
 		}
 		sayUndone();
 	};
+
+	// Where calls were left behind that is said, with the same way to see them all.
+	if (!left?.length) void sayWritten();
 
 	for (const each of changed) {
 		const written = each.model.onDidChangeContent((e) => {

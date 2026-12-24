@@ -1695,7 +1695,9 @@ async function ensureBridgeAuthAndConfirmation(
 	if (backendKind !== "starlims-http") return { ok: true, confirmNonProd: false };
 	const rawUrl = snapshot(state).settings.debugServerUrl?.trim() ?? "";
 	if (!rawUrl) {
-		notify("Configure STARLIMS Dev bridge URL (debugServerUrl) in Settings → Debugger & Runner first.", "error");
+		notify("Running needs a STARLIMS Dev bridge, and none is set.", "error", { label: "Set it", run: () => void import("../commands").then((m) => m.openSettings("debug")) }, () =>
+			state.settings.debugServerUrl?.trim() ? null : "Running needs a STARLIMS Dev bridge, and none is set.",
+		);
 		return { ok: false, confirmNonProd: false };
 	}
 	let normalizedUrl: string;

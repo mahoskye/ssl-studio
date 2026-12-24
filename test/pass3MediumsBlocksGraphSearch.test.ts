@@ -7,7 +7,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createBackend, type Host } from "../src/bun/backend";
 import { WorkspaceFiles } from "../src/bun/workspace";
 import { SEARCH_LIMIT } from "../src/shared/searchPattern";
@@ -451,7 +451,8 @@ describe("Workspace search — running out of time is reported (finding 4)", () 
 
 	test("a scan that reads every file says it did not time out", async () => {
 		const files = new WorkspaceFiles(ws);
-		const scan = await files.searchScan("OldName", {});
+		// How long the machine takes over the files is not what is asked here: the time is ample.
+		const scan = await withBudget(60_000, () => files.searchScan("OldName", {}));
 		expect(scan.timedOut).toBe(false);
 		expect(scan.hits).toHaveLength(FILES);
 		expect(await files.searchScan("", {})).toEqual({ hits: [], timedOut: false });
@@ -503,10 +504,31 @@ describe("Workspace search — running out of time is reported (finding 4)", () 
 
 	test("search() still gives the bare list, the same hits, for the callers that only list them", async () => {
 		const files = new WorkspaceFiles(ws);
-		const list = await files.search("OldName", {});
-		expect(Array.isArray(list)).toBe(true);
-		expect(list).toEqual((await files.searchScan("OldName", {})).hits);
+		const list = await withBudget(60_000, () => files.search("OldName", {}));
+		expect(list).toHaveLength(FILES);
+		expect(list).toEqual((await withBudget(60_000, () => files.searchScan("OldName", {}))).hits);
 		expect(await withBudget(-1, () => files.search("OldName", {}))).toEqual([]);
+	});
+
+	test("a search takes each file up once, and finds what is in a large one and nothing in what is not text", async () => {
+		const folder = join(tmpRoot, "search-once");
+		mkdirSync(folder, { recursive: true });
+		const large = `${":DECLARE sLine;\n".repeat(20_000)}OldName();\n`;
+		writeFileSync(join(folder, "small.ssl"), "OldName();\n");
+		writeFileSync(join(folder, "large.ssl"), large);
+		writeFileSync(join(folder, "small.bin"), Buffer.from("OldName\0\x01\x02\0\0OldName", "latin1"));
+		writeFileSync(join(folder, "large.bin"), Buffer.concat([Buffer.from([0, 1, 2, 0, 0, 3]), Buffer.from(large)]));
+		const opened: string[] = [];
+		const real = Bun.file;
+		(Bun as any).file = (path: string, ...rest: any[]) => (opened.push(basename(String(path))), (real as any)(path, ...rest));
+		let scan;
+		try {
+			scan = await withBudget(60_000, () => new WorkspaceFiles(folder).searchScan("OldName", {}));
+		} finally {
+			(Bun as any).file = real;
+		}
+		expect(opened.sort()).toEqual(["large.bin", "large.ssl", "small.bin", "small.ssl"]);
+		expect(scan.hits.map((hit) => [basename(hit.path), hit.line]).sort()).toEqual([["large.ssl", 20_001], ["small.ssl", 1]]);
 	});
 
 	test("the backend offers both: search as a list, searchScan with whether it timed out", async () => {

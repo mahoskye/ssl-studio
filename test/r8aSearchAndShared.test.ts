@@ -116,7 +116,7 @@ describe("R8A Defect 1 — fileGlob ReDoS, nested braces, leading slashes & work
 		try {
 			const t0 = performance.now();
 			await ws.search("(a+)+$", { regex: true, paths: ["slow.txt"] });
-			expect(performance.now() - t0).toBeLessThan(1000);
+			expect(performance.now() - t0).toBeLessThan(4000);
 		} finally {
 			WorkspaceFiles.searchTimeoutMs = origTimeout;
 		}

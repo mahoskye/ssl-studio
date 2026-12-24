@@ -51,7 +51,7 @@ import { isInside, resolvePath } from "../shared/paths";
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type SettingsScope } from "../shared/protocol";
 import { resetChatSession } from "./agent/store";
 import { backend, inApp } from "./backend";
-import { commands, defaultKeysForPlatform, keymap, keysFor, onOpenSettings, openCustomizations } from "./commands";
+import { commands, defaultKeysForPlatform, keymap, allKeysFor, onOpenSettings, openCustomizations } from "./commands";
 import { choose } from "./dialogs";
 import { closeComparison, closeReplaceableReview } from "./editor/Review";
 import {
@@ -804,7 +804,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 				label: c.label,
 				context: "Global",
 				contextKey: "global",
-				keysText: keysFor(c.id),
+				keysText: allKeysFor(c.id),
 				modified: isCmdModified(c.id, shellChanges, defaultKeysForPlatform(isMacPlatform())),
 			});
 		}
@@ -1799,6 +1799,24 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 											onKeyDown={commitOnEnter}
 											onCommit={(_raw, el) => saveRelFolder("templatesFolder", el)}
 										/>
+									)}
+								</SettingRow>
+								<SettingRow setting="importCommentNames">
+									{(ids) => (
+										<label class="settings-check">
+											<input
+												id={ids.control}
+												aria-describedby={ids.hint}
+												disabled={ids.disabled}
+												type="checkbox"
+												checked={Boolean(shownSettings().importCommentNames)}
+												onChange={async (e) => {
+													const el = e.currentTarget;
+													if (!(await save("importCommentNames", el.checked))) el.checked = untrack(() => Boolean(shownSettings().importCommentNames));
+												}}
+											/>
+											<span>Write who made a comment</span>
+										</label>
 									)}
 								</SettingRow>
 							</section>

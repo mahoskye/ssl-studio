@@ -6,6 +6,7 @@ import { createSignal } from "solid-js";
 import type { IRawTheme } from "vscode-textmate";
 import { pickAccentFg } from "../../shared/contrast";
 import { DEFAULT_CODE_FONT, DEFAULT_UI_FONT, resolveFontStack } from "../../shared/fonts";
+import { keepFirstLook } from "../../shared/firstLook";
 import { parseJsonc } from "../../shared/jsonc";
 import {
 	DEFAULT_DARK_TONE,
@@ -371,6 +372,8 @@ export function applyTheme(theme: VsTheme) {
 	root.dataset.theme = chromeDark ? "dark" : "light";
 	root.dataset.editorTheme = editorDark ? "dark" : "light";
 	root.style.colorScheme = chromeDark ? "dark" : "light";
+	const shown = (name: string) => root.style.getPropertyValue?.(name) ?? "";
+	keepFirstLook({ tray: shown("--tray-bg"), panel: shown("--editor-bg"), line: shown("--border"), dark: chromeDark });
 	themeRevision++;
 	setThemeVersion(themeRevision);
 }

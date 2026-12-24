@@ -1,10 +1,10 @@
 # ADR 0023: The window's graphics and menus are its own
 
-**Status:** Draft
+**Status:** Accepted
 **Date:** 2026-11-19
 **Decided by:** the agent's draft, written from what the user saw when
 trying the app after [the audit's build plan](../VSCODE-AUDIT.md#the-build-plan)
-was built; the user has not reviewed it.
+was built. The user went through it on 2026-12-24 and changed nothing.
 
 Under [ADR 0007](0007-design-is-held-to-a-standard-that-serves-starlims-work.md) and
 [ADR 0020](0020-the-shell-does-what-vs-code-does-and-stays-its-own.md).

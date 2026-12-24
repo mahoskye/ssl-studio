@@ -9,7 +9,9 @@ import { describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import { ensureSyntaxTree } from "@codemirror/language";
 import { EditorSelection, EditorState, RangeSet, type Transaction } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import * as oniguruma from "vscode-oniguruma";
 import { Registry } from "vscode-textmate";
 import { droppedFileNote, extractCommentSpans, findCommentDocRefsInSpans, writtenInComment } from "../src/shared/editorDocHelpers";
@@ -144,12 +146,16 @@ const { endFollower } = await import("../src/view/panels/Problems");
 // --- 1. The live Markdown editor: a picture and a fold keep what was drawn for them --------------------------
 
 /** A document in the live editor, as its block decorations are built: the cursor on the first line. */
-const liveState = (doc: string, callbacks: Record<string, unknown> = {}, cursor = 0) =>
-	EditorState.create({
+const liveState = (doc: string, callbacks: Record<string, unknown> = {}, cursor = 0) => {
+	const state = EditorState.create({
 		doc,
 		selection: EditorSelection.cursor(cursor),
 		extensions: [markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/w/docs/note.md", ...callbacks } as any), liveBlockField],
 	});
+	// The parser has a few milliseconds at first, too few on a busy machine. The rest comes after, as in the app.
+	ensureSyntaxTree(state, doc.length, 10_000);
+	return state.update({}).state;
+};
 
 /** The block widgets of one kind in a document, with where they stand. */
 function widgetsOf(state: EditorState, kind: string): { from: number; to: number; widget: any }[] {
@@ -226,6 +232,75 @@ function withStandInElements<T>(draw: () => T): T {
 		doc.createElement = real;
 	}
 }
+
+describe("a click lands on the line that was clicked, below whatever is drawn above it (ADR 0064)", () => {
+	const EVERY = [
+		"---", "title: Note", "---", "", "Intro", "",
+		"| A | B |", "| - | - |", "| 1 | 2 |", "",
+		"> [!note] Mind", "> this", "",
+		"```mermaid", "flowchart TD", "A --> B", "```", "",
+		"![Chart](https://example.test/chart.png)", "",
+		"![[Another note]]", "",
+		"<details>", "<summary>More</summary>", "", "Hidden", "", "</details>", "",
+		"$$", "a", "$$", "",
+		"---", "", "<!-- a comment -->", "", "After",
+	].join("\n");
+	/** The blocks as the view is given them: what CodeMirror draws and measures. */
+	const given = (state: EditorState): { widget: any; block: boolean }[] => {
+		const out: { widget: any; block: boolean }[] = [];
+		for (const source of state.facet(EditorView.decorations)) {
+			if (typeof source === "function") continue;
+			source.between(0, state.doc.length, (_from, _to, deco) => void (deco.spec.widget && out.push(deco.spec)));
+		}
+		return out;
+	};
+
+	test("every block is measured with the room around it: its element is one its margins cannot leave", () => {
+		const blocks = given(liveState(EVERY, {}, EVERY.indexOf("Intro")));
+		const kinds = blocks.map(({ widget }) => (widget.inner ?? widget).constructor.name).sort();
+		expect(kinds).toEqual([
+			"CalloutWidget", "DetailsWidget", "HiddenCommentWidget", "HiddenFrontmatterWidget", "HrWidget", "ImageWidget",
+			"MathWidget", "MermaidWidget", "TableWidget", "TransclusionWidget",
+		]);
+		for (const { widget } of blocks) {
+			const drawn = new StandInElement("div");
+			const kind = (widget.inner ?? widget).constructor.name;
+			const asDrawn = widget.inner ?? widget;
+			asDrawn.toDOM = () => drawn;
+			const box = withStandInElements(() => widget.toDOM({} as any)) as any;
+			expect([kind, box.style.display]).toEqual([kind, "flow-root"]);
+			expect(box).not.toBe(drawn);
+			// What was drawn is what is updated and taken down, not the box.
+			const asked: unknown[] = [];
+			asDrawn.updateDOM = (dom: unknown) => (asked.push(dom), true);
+			asDrawn.destroy = (dom: unknown) => void asked.push(dom);
+			const element = { firstElementChild: drawn } as any;
+			expect(widget.updateDOM(element, {} as any, widget)).toBe(true);
+			widget.destroy(element);
+			expect(asked).toEqual([drawn, drawn]);
+		}
+	});
+
+	test("a block that did not change keeps its element, box and all", () => {
+		const before = liveState(EVERY, {}, EVERY.indexOf("Intro"));
+		const after = before.update({ changes: { from: EVERY.indexOf("Intro"), insert: "x" } }).state;
+		const was = given(before).filter(({ widget }) => (widget.inner ?? widget).constructor.name === "ImageWidget");
+		const now = given(after).filter(({ widget }) => (widget.inner ?? widget).constructor.name === "ImageWidget");
+		expect(now[0]!.widget.eq(was[0]!.widget)).toBe(true);
+		expect(now[0]!.widget.eq(given(after)[0]!.widget)).toBe(false);
+	});
+
+	test("no line of text has a margin above or below it", () => {
+		const css = readFileSync(resolve(import.meta.dir, "../src/view/editor/cmLive.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+		const LINE = /(?:\.cm-line|\.cm-md-(?:h[1-6]|[a-z-]*-line|codeblock-(?:first|last)|table-(?:first|last|header|delim)|callout-editing(?:-first|-last)?|fm-search-(?:first|last)|list-raw)|\.cm-git-(?:added|removed|modified))$/;
+		const bad: string[] = [];
+		for (const [, selectors, body] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+			if (!/(?:^|[;\s])margin(?:-top|-bottom|-block)?\s*:(?!\s*0(?:\s+(?:auto|0))?\s*[;}])/.test(body!)) continue;
+			for (const one of selectors!.split(",")) if (LINE.test(one.trim())) bad.push(one.trim());
+		}
+		expect(bad).toEqual([]);
+	});
+});
 
 describe("the live editor's pictures", () => {
 	const PICTURE = "![Chart](https://example.test/chart.png)";

@@ -12,9 +12,9 @@ import { ICON } from "./icons";
 import { requestHealthScope } from "./panels/healthModel";
 import { requestMarkdownInspector, requestMarkdownPanelTab } from "./panels/markdownBridge";
 import { showPanel } from "./panels/registry";
-import { docs } from "./project";
+import { docs, docsLoading } from "./project";
 import { followRename, setStatus, updateCatalogs } from "./projectDocs";
-import { activePath, canonical, openFile, setState, state, type PanelId } from "./state";
+import { activePath, canonical, documents, openFile, setState, state, type PanelId } from "./state";
 
 type Steps = Record<string, boolean | string>;
 
@@ -106,15 +106,48 @@ async function toPanel(id: PanelId): Promise<boolean> {
 	return Boolean(await until(() => document.activeElement?.closest(`[data-panel="${id}"]`)));
 }
 
+/** The step being run, for what else watches the window meanwhile. */
+export let stepNow = "";
+
+/** Whether the list of documents is behind: what the panel has, what the backend says when asked now, and how fast. */
+async function listState(active: string | null | undefined) {
+	const from = performance.now();
+	const before = { shown: docs().length, asking: docsLoading(), tree: state.treeVersion };
+	const now = await Promise.race([backend.docs().catch((e) => String(e?.message ?? e)), wait(15_000).then(() => "no answer in 15 s")]);
+	return { ...before, treeAfter: state.treeVersion, ms: Math.round(performance.now() - from), backend: typeof now === "string" ? now : now.length, hasIt: typeof now === "string" ? undefined : now.some((d) => Boolean(active) && canonical(d.path) === active) };
+}
+
+/** Names each step that took over two seconds: a run that got slow before it failed says where. */
+export function noteSlow(steps: Record<string, boolean | string>, name: string, from: number) {
+	const took = Math.round(performance.now() - from);
+	if (took > 2000) steps.slow = `${steps.slow ? `${steps.slow}, ` : ""}${name} ${took} ms`;
+}
+
 /** Runs each step in turn, and stops at the first that fails: the later ones build on it. */
 async function run(steps: Steps, work: (step: (name: string, check: () => Promise<unknown>) => Promise<void>) => Promise<void>) {
 	try {
 		await work(async (name, check) => {
+			stepNow = name;
+			const from = performance.now();
 			steps[name] = Boolean(await check());
+			noteSlow(steps, name, from);
 			if (!steps[name]) throw new Error(`step failed: ${name}`);
 		});
 	} catch (e: any) {
 		steps.failed = String(e?.message ?? e);
+		// What the window showed then: the machine it failed on may be one nobody can look at.
+		const active = activePath();
+		steps.shown = JSON.stringify({
+			active,
+			dirty: Object.keys(state.dirty).filter((path) => state.dirty[path]),
+			rendered: Boolean(rendered()),
+			notices: [...document.querySelectorAll(".notice, .toast, [role=alert], [role=status]")].map((el) => el.textContent?.trim().slice(0, 200)).filter(Boolean),
+			boxes: [...document.querySelectorAll<HTMLInputElement>('.cm-md-host input[type="checkbox"]')].map((el) => ({ on: el.checked, off: el.disabled })),
+			inText: active ? documents.get(active)?.model.getValue().match(/^\s*- \[.\].*$/gm) : undefined,
+			onDisk: active ? (await backend.read(active).catch(() => null))?.text?.match(/^\s*- \[.\].*$/gm) : undefined,
+			listed: docs().find((d) => active && canonical(d.path) === active),
+			list: await listState(active),
+		});
 	}
 	return steps;
 }
@@ -307,7 +340,8 @@ export function selftestWork(): Promise<Steps> {
 				const found = document.querySelector<HTMLInputElement>('.cm-md-host.cm-md-read input[type="checkbox"]');
 				return found && !found.disabled && found;
 			});
-			box?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
+			// Pressed and let go, as a person does: the box is ticked by the click.
+			box?.click();
 			return until(() => docs().find((d) => canonical(d.path) === ticket)?.tasks?.done === 1);
 		});
 

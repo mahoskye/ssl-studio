@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFrameReader, frame } from "../src/bun/frames";
@@ -8,6 +8,7 @@ import { merge } from "../src/bun/settings";
 import { compareVersions } from "../src/bun/tools";
 import { WorkspaceFiles } from "../src/bun/workspace";
 import { fitWindow } from "../src/bun/window";
+import { access, giveAccess } from "./machine";
 
 const dir = mkdtempSync(join(tmpdir(), "ssl-studio-test-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -132,12 +133,13 @@ describe("files that are not text", () => {
 		// A picture is a picture whoever asks.
 		await expect(files.write(join(root, "dot.png"), "text", true)).rejects.toThrow(/not text/);
 	});
-	test.skipIf(process.platform === "win32")("a file written again keeps whether it may be run", async () => {
+	test("a file written again keeps the access it was given, and whether it may be run", async () => {
 		const script = join(root, "run.sh");
-		writeFileSync(script, "echo one\n", { mode: 0o755 });
-		chmodSync(script, 0o755);
+		writeFileSync(script, "echo one\n");
+		const given = giveAccess(script, 0o755);
 		await files.write(script, "echo two\n");
-		expect(statSync(script).mode & 0o777).toBe(0o755);
+		expect(readFileSync(script, "utf8")).toBe("echo two\n");
+		expect(access(script)).toBe(given);
 	});
 	test("text is never written over a file that is not text", async () => {
 		await expect(files.write(join(root, "dot.png"), "")).rejects.toThrow(/not text/);

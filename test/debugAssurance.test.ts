@@ -3,6 +3,7 @@
 // Covers red-first regressions (Q2-Q7, BUG-2/3/6/7), 2-way pairwise knob matrix
 // generated via pairwise.py, deterministic seeded state-machine transitions,
 // security/sandbox contracts, and all backend/protocol/storage error modes.
+import { removeFolder } from "./removeFolder";
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -38,6 +39,7 @@ import {
 import { canFormatNonSsl } from "../src/shared/format";
 import { USER_ONLY_SETTING_KEYS } from "../src/shared/settingsSchema";
 import { splitAtLine, sqlBodyStart } from "../src/shared/sqlDataSource";
+import { canLink } from "./machine";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-studio-debug-assurance-"));
 const servers: { stop: (close?: boolean) => void }[] = [];
@@ -58,7 +60,7 @@ afterEach(() => {
 });
 
 afterAll(() => {
-	rmSync(rootTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	removeFolder(rootTmp);
 });
 
 async function withTempDirs<T>(fn: (d: { config: string; data: string; state: string }) => Promise<T>): Promise<T> {
@@ -1327,6 +1329,8 @@ describe("Pass 1 QA Ratchets (D1, D2, D3)", () => {
 				const afterSaveAs = await be.api.debugPersistedLoad(wsFile);
 				expect(afterSaveAs.watches).toEqual(["nTotal"]);
 				expect(afterSaveAs.breakpoints.map((b) => b.path).sort()).toEqual([fileA, fileB].sort());
+				// Its folders are free for the next window (ADR 0072).
+				be.dispose();
 
 				// D2b: untitled [dirA (primary), dirB] removing Primary dirA migrates dirB's debug state to dirB's DB and prunes dirA
 				const be2 = createBackend(host, dirA);
@@ -2224,7 +2228,7 @@ describe("Cycle 3 QA Ratchets (C3-D3, C3-D4, C3-D6)", () => {
 		expect(st2.frames[0]?.path).toBeUndefined();
 	});
 
-	test("[CTR-08] [CTR-09] [REQ-20] [REQ-21] [REQ-24] [C3-D6] storage confinement, UNC workspace IDs, symlink fixture dedup, and same-fileKey breakpoint remap", async () => {
+	test.skipIf(!canLink)("[CTR-08] [CTR-09] [REQ-20] [REQ-21] [REQ-24] [C3-D6] storage confinement, UNC workspace IDs, symlink fixture dedup, and same-fileKey breakpoint remap", async () => {
 		await withTempDirs(async () => {
 			const wsDir = mkdtempSync(join(rootTmp, "c3-d6-"));
 			const fileA = join(wsDir, "Demo.ssl");

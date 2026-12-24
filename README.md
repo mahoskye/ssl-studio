@@ -35,6 +35,10 @@ published from `site/`.
   [`ssl-style-guide`](https://github.com/mahoskye/ssl-style-guide), run
   through opencode, with every change shown as a diff and checked by the
   language server before you accept it.
+- **Source control:** the git that is on the machine: changes, staging,
+  commits, branches and stashes, a diff of every change, and fetch, pull and
+  push when you ask for them, with the sign-in git already has. The last
+  commit can be changed or undone until it is pushed.
 - **Projects and docs:** "Set up project" gives a folder its settings
   (`.ssl-studio/project.toml`), a `README.md`, an `AGENTS.md`, and folders
   for docs, schema, tests and code, each with a catalog (`INDEX.md`) that
@@ -96,13 +100,20 @@ Other scripts:
 | Script | What it does |
 | --- | --- |
 | `hutch run web [folder]` | The same UI in a browser tab at http://127.0.0.1:5190, for development |
-| `hutch run test` | Unit tests (`bun test`) |
+| `hutch run test` | Unit tests, a process to each file; parts of file names after it run those alone |
 | `hutch run check` | Type check |
 | `hutch run selftest` | Opens the app on `fixtures/workspace`, checks the editor and language server, writes `selftest.json`, quits |
 | `hutch run selftest-close` | Closes the window over unsaved edits: nothing asked, and they are back next time (X11, Windows) |
+| `hutch run build` | A release build |
 
 A second fixture, `fixtures/sample-module`, is a whole module in STARLIMS export layout (server scripts, data sources, forms with code-behind, client scripts, resources, sidecars, and deliberately broken scripts); `hutch run start fixtures/sample-module` opens it. Its README says what the IDE does and does not open yet.
-| `hutch run build` | A release build |
+
+On Windows the whole set takes about eight minutes on four cores: starting git
+costs 60 ms there, and Defender reads every file the tests write. While you
+work, name the test files you need. Tests that make links to files need
+Windows' developer mode, and fail without it.
+
+A test that did not run counts as failed, on every system.
 
 ## The agent
 
@@ -140,7 +151,9 @@ edits the file in the editor, and you save it.
 | Ctrl+Shift+P, F1 | All commands, the text editor's too |
 | Ctrl+G | Go to a line of the open file |
 | Ctrl+S, Ctrl+Alt+S | Save (formats the changed procedures), save all |
-| Ctrl+W, Ctrl+Shift+T | Close tab, reopen the last closed tab |
+| Ctrl+W, Ctrl+Shift+T | Close tab (also Ctrl+F4), reopen the last closed tab |
+| Ctrl+Shift+I | Format the document (also Alt+Shift+F) |
+| Ctrl+`, Ctrl+Shift+` | Terminal, new terminal |
 | Ctrl+PageDown, Ctrl+PageUp | Next tab, previous tab |
 | Ctrl+\\ | Split editor |
 | Ctrl+1, Ctrl+0 | Focus the editor, focus the side panel |
@@ -148,7 +161,8 @@ edits the file in the editor, and you save it.
 | Ctrl+Shift+G | Call graph |
 | Ctrl+Shift+F, Ctrl+Shift+E | Show Search, show Explorer |
 | Ctrl+B, Ctrl+J | Side bar, bottom panel |
-| Ctrl+Shift+H | Ask the agent about the selection |
+| Ctrl+Shift+H | Replace in files |
+| Ctrl+Alt+I | Ask the agent |
 | Ctrl+=, Ctrl+-, Ctrl+Shift+0 | Interface size: larger, smaller, reset |
 
 Every shortcut can be changed in Settings (Ctrl+,). The lists and trees, the

@@ -734,7 +734,7 @@ describe("Reference Panel View — B1 RO insert lock, URL safety, Solid 2 mount 
 			});
 		} finally {
 			dispose?.();
-			session.client.rejectAll("test-cleanup");
+			session.client.rejectAll();
 			(session.client as any).sendRaw = origSendRaw;
 			answerWait.ms = origWaitMs;
 			flush();
@@ -1815,6 +1815,17 @@ describe("Cycle 2 Ratchet — C2-1..C2-8 behavioral Solid 2.0.3, multi-root, dis
 		flush();
 		expect(insertReferenceText("SQLExecute")).toBe(false);
 		expect(mismatchedMonaco.typed).toEqual([]);
+	});
+
+	test("a sample in a block that is not on the page yet is coloured once it is [REQ-15]", async () => {
+		const codeEl: any = { classList: ["language-ssl"], dataset: {}, textContent: ":RETURN 1;\n", innerHTML: "", isConnected: false };
+		const root: any = { isConnected: false, querySelectorAll: () => [codeEl] };
+		colorizeHandler = async () => '<span><span class="mtk2">:RETURN 1;</span></span>';
+		// CodeMirror makes the block, and puts it on the page after.
+		const coloured = colourCode(root);
+		codeEl.isConnected = root.isConnected = true;
+		await coloured;
+		expect(codeEl.innerHTML).toContain("mtk2");
 	});
 
 	test("C2-7: colourCode clears data-coloured stamp when element disconnects mid-await so reconnect re-colours cleanly; cmCodeHighlight bumps requestSeq when missing is empty [REQ-15] [STATE-07]", async () => {

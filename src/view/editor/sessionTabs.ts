@@ -40,6 +40,35 @@ export function unpackTabs(text: string | null | undefined): TabSession | null {
 	return { groups: kept, activeGroup: Math.min(Math.max(0, wanted), kept.length - 1) };
 }
 
+// --- the place each file was left at ------------------------------------------------------
+
+/** Where the cursor was, and the line at the top of the editor. */
+export type FilePlace = { line: number; column: number; top: number };
+
+/** How many files' places are kept for a folder. */
+export const PLACES = 100;
+
+/** Where a folder's places are kept, among the choices a view remembers. */
+export const placesKey = (root: string) => `places:${root}`;
+
+/** The files used last stand last, and are the ones kept. */
+export const packPlaces = (at: ReadonlyMap<string, FilePlace>): string => JSON.stringify([...at].slice(-PLACES).map(([path, { line, column, top }]) => [path, line, column, top]));
+
+/** What was kept, read with suspicion: a place that is not a path and three line and column numbers is passed over. */
+export function unpackPlaces(text: string | null | undefined): Map<string, FilePlace> {
+	const at = new Map<string, FilePlace>();
+	try {
+		const raw = JSON.parse(text || "[]");
+		for (const each of Array.isArray(raw) ? raw : []) {
+			if (!Array.isArray(each) || typeof each[0] !== "string" || !each.slice(1, 4).every((n) => Number.isInteger(n) && n > 0) || each.length < 4) continue;
+			at.set(each[0], { line: each[1], column: each[2], top: each[3] });
+		}
+	} catch {
+		// Not what was written here: the files open at the top.
+	}
+	return at;
+}
+
 // --- the panels a folder was left with ----------------------------------------------------
 
 /** Which side panel, which bottom panel and which right panel were showing. */

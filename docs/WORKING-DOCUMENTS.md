@@ -70,12 +70,19 @@ the JSON its API returns
 - **The export stays where it was downloaded.** In the app the system's
   file dialog finds it; in a browser tab, type its whole path.
 - **It asks first,** saying how many tickets are new and how many are
-  already here. A ticket already here keeps what was written in it; its
-  state, title and kind are brought up to date.
+  already here.
+- **A ticket already here changes only when you say so**
+  ([ADR 0066](adr/0066-an-import-shows-what-differs-before-it-changes-a-ticket.md)).
+  The tickets that differ are listed, each with what differs: its state,
+  its description, a comment. Choose one to see the difference, then take it
+  or keep yours. What you wrote in the ticket stays either way.
+- **Comments come in** under "Comments in the ticket system", each with its
+  time, and once however often you import.
 - **A ticket goes under what it is part of:** a sub-task under its parent,
   a story under its epic.
 - **A description comes across as Markdown,** every word kept.
-- **People are left out.** Reporter and assignee are not read.
+- **People are left out.** Reporter and assignee are not read, nor who wrote
+  a comment, unless the setting "Names in imported comments" is on.
 
 | From | Read as |
 | --- | --- |
@@ -146,7 +153,18 @@ docs, existing code samples, screenshots, and test fixtures
   trashing, and exporting stay self-contained.
 - **Release readiness gate & epic rollups:** every ticket page rolls up
   recursive descendant tickets, acceptance tasks, specs, open questions,
-  blockers, registry rows, broken links, and Git status.
+  blockers, broken links, and Git status. Registry rows to be marked
+  `verified` or `migrated` are listed as what comes after the turnover.
+- **What a release holds**
+  ([ADR 0065](adr/0065-a-release-is-what-its-commits-changed.md)): the files
+  in the commits that name its tickets, and the code that the tickets, their
+  plans and specs link to. So put the ticket's key in the commit's message,
+  or in the message of the merge. A file renamed since is listed by its new
+  name; one that is gone is named in a warning. A ticket nothing is known of
+  says NOTHING OPEN and not READY.
+  Files that are not committed are named as a warning. So is a script that
+  these call and no ticket changed: it is not in the release, and has to be on
+  the target already. Health shows these warnings until they are settled.
 - **Stakeholder exports & deployment manifests:** every Markdown document
   offers Copy as HTML, Copy as Jira / Confluence markup, Print / Save as
   PDF, and standalone HTML (with inlined images and Mermaid SVGs).

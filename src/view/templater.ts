@@ -3,6 +3,7 @@
 // - Merges workspace templates with built-in defaults (workspace files override matching defaults)
 // - Runs dynamic `<% tp.* %>` expressions using SSL Studio's native `ask()` and `choose()` dialogs
 // - Provides Insert Template, New Note from Template, Customize Template, Insert Callout, and Insert Image actions.
+import { OS } from "../shared/osWords";
 import { snapshot } from "solid-js";
 import { linkWritten } from "../shared/docLinks";
 import { addToFrontMatterList, frontMatter, isReservedFrontMatterKey, withFrontMatter } from "../shared/frontMatter";
@@ -579,10 +580,10 @@ export async function manageTemplates(copyBuiltin?: MarkdownTemplate): Promise<v
 				},
 				{
 					value: "delete",
-					label: "Move template to trash",
+					label: `Move template to ${OS.bin}`,
 					icon: "trash",
 					danger: true,
-					description: "Move this custom template file to trash",
+					description: `Move this custom template file to ${OS.bin}`,
 				},
 			],
 		});
@@ -591,7 +592,7 @@ export async function manageTemplates(copyBuiltin?: MarkdownTemplate): Promise<v
 			ensureEditableMarkdown(canonical(customPath));
 			await openFile(customPath);
 		} else if (sub === "delete") {
-			if ((await choose(`Move template ${relativeTo(startRoot, customPath)} to trash?`, ["Move to trash"], { danger: "Move to trash" })) === "Move to trash") {
+			if ((await choose(`Move template ${relativeTo(startRoot, customPath)} to ${OS.bin}?`, [OS.moveToBin], { danger: OS.moveToBin })) === OS.moveToBin) {
 				if (staleWs()) return;
 				if (isPathReadOnly(customPath)) {
 					notify("This templates folder is read-only. Unlock it to delete templates.", "error");
@@ -606,9 +607,9 @@ export async function manageTemplates(copyBuiltin?: MarkdownTemplate): Promise<v
 					if (!trashed || staleWs()) return;
 					fileRemoved(customPath);
 					setState((s) => { s.treeVersion += 1; });
-					notify(`Moved ${chosenCustom.name} to trash.`);
+					notify(`Moved ${chosenCustom.name} to ${OS.bin}.`);
 				} catch (e: any) {
-					notify(`Could not move template to trash: ${e?.message ?? e}`, "error");
+					notify(`Could not move template to ${OS.bin}: ${e?.message ?? e}`, "error");
 				}
 			}
 		}

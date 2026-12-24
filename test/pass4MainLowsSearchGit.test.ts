@@ -731,7 +731,7 @@ describe.skipIf(!hasGit)("5. a folder in the workspace that is a repository of i
 		expect(between(view, "export function useGit() {", "export const branchText")).toContain("export const isOwnRepository = (file: GitFile): boolean => file.repository === true;");
 		// Neither asked nor done, whichever way the discard was reached; and a look at its change says what it is.
 		const discard = between(view, "export async function discard(file: GitFile): Promise<void> {", "const root = snapshot(state).workspace?.root;");
-		expect(discard).toContain('if (isOwnRepository(file)) return notify(ownRepositoryNote(file, "It is not discarded or moved to the trash from here."));');
+		expect(discard).toContain("if (isOwnRepository(file)) return notify(ownRepositoryNote(file, `It is not discarded or moved to ${OS.theBin} from here.`));");
 		expect(between(view, "export async function showChange(", "try {")).toContain('if (!staged && isOwnRepository(file)) return notify(ownRepositoryNote(file, "There is no change of it to show here."));');
 
 		const panel = readSrc("src/view/panels/Git.tsx");

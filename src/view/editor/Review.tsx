@@ -2,6 +2,8 @@
 // and every agent step go through here. Nothing changes until Accept, and
 // Accept is an undoable edit, not a save (ADR 0002). The review stays open
 // until the accept has worked, so a failed write loses nothing.
+import { shownPath } from "../../shared/osWords";
+import { appMade } from "./appMade";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { DEFAULT_CODE_FONT, resolveFontStack } from "../../shared/fonts";
@@ -10,7 +12,7 @@ import { diffMarkdownBlocks, diffPlainTextHtml, type MarkdownDiffRow } from "../
 import { initialReviewLayout, reviewLayoutKey, type ReviewFormat, type ReviewLayout } from "../../shared/menuBar";
 import { formatDiagnosticWithHint } from "../../shared/sslStarterPack";
 import { Icon } from "../Icon";
-import { createEffect, createMemo, createSignal, For, onSettled, Show, snapshot, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { choose } from "../dialogs";
 import { session } from "../lsp/session";
 import { modalOpen } from "../modal";
@@ -212,6 +214,15 @@ export const openReview = async (r: Review): Promise<boolean> => {
 	}
 	return true;
 };
+/** What the review in front does when it is left; set while it is drawn, since only it knows of its edits. */
+let leaving: (() => Promise<unknown>) | null = null;
+/** Leaves the review in front as its own button and Esc do, asking first when it was edited. False: there is none. */
+export function leaveReview(): boolean {
+	const r = currentReview;
+	if (!r) return false;
+	void (leaving ? leaving() : flow.reject(r, false));
+	return true;
+}
 /** Force-closes any open review without prompting, notifying its owner via `onReject`. */
 export const closeReview = () => flow.close();
 /** Closes any open review whose target file path is no longer inside `ws` (e.g. after Secondary folder removal; C3-5). */
@@ -679,6 +690,10 @@ export function ReviewView() {
 			setRejecting(false);
 		}
 	};
+	leaving = reject;
+	onCleanup(() => {
+		if (leaving === reject) leaving = null;
+	});
 	// Monaco takes Escape first when it has a use for it (a find box, a selection) and stops it there.
 	const onKey = (e: KeyboardEvent) => {
 		if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
@@ -694,7 +709,7 @@ export function ReviewView() {
 						<div class="review-what">
 							<strong>{r.title}</strong>
 							<Show when={file()}>
-								<span class="review-path" title={r.path}>
+								<span class="review-path" title={shownPath(r.path ?? "")}>
 									{file()}
 								</span>
 							</Show>
@@ -906,7 +921,7 @@ export function ReviewView() {
 													when={diff().fmBeforeHtml}
 													fallback={<div class="md-diff-placeholder" data-block-idx="fm" aria-hidden="true">Frontmatter added</div>}
 												>
-													<pre class="review-md-fm" data-block-idx="fm" innerHTML={diff().fmBeforeHtml} />
+													<pre ref={appMade} class="review-md-fm" data-block-idx="fm" innerHTML={diff().fmBeforeHtml} />
 												</Show>
 											</Show>
 											<For each={visibleRows()}>
@@ -916,7 +931,7 @@ export function ReviewView() {
 														fallback={<div class="md-diff-placeholder" data-block-idx={String(idx())} aria-hidden="true">Added</div>}
 													>
 														<div class={`md-diff-block md-diff-${row.kind}`} data-block-idx={String(idx())}>
-															<div class="md" innerHTML={row.leftHtml} />
+															<div ref={appMade} class="md" innerHTML={row.leftHtml} />
 														</div>
 													</Show>
 												)}
@@ -933,7 +948,7 @@ export function ReviewView() {
 													when={diff().fmAfterHtml}
 													fallback={<div class="md-diff-placeholder" data-block-idx="fm" aria-hidden="true">Frontmatter removed</div>}
 												>
-													<pre class="review-md-fm" data-block-idx="fm" innerHTML={diff().fmAfterHtml} />
+													<pre ref={appMade} class="review-md-fm" data-block-idx="fm" innerHTML={diff().fmAfterHtml} />
 												</Show>
 											</Show>
 											<For each={visibleRows()}>
@@ -943,7 +958,7 @@ export function ReviewView() {
 														fallback={<div class="md-diff-placeholder" data-block-idx={String(idx())} aria-hidden="true">Removed</div>}
 													>
 														<div class={`md-diff-block md-diff-${row.kind}`} data-block-idx={String(idx())}>
-															<div class="md" innerHTML={row.rightHtml} />
+															<div ref={appMade} class="md" innerHTML={row.rightHtml} />
 														</div>
 													</Show>
 												)}

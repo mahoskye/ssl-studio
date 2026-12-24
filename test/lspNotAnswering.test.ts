@@ -18,17 +18,21 @@ import {
 	answer,
 	answerWait,
 	asked,
+	commandWait,
 	connectTestRpc,
 	disconnectTestRpc,
 	documents,
 	files,
+	fixAllActiveSslDocument,
 	formatOnSaveWait,
+	frontUnchecked,
 	handshake,
 	loadGraph,
 	lsp,
 	lspAnswering,
 	openChanged,
 	openFile,
+	outlived,
 	pushed,
 	refuse,
 	resetAll,
@@ -187,8 +191,9 @@ describe("the client's rule: a request unanswered for the set time, and nothing 
 		const { client: c, told } = client();
 		const owed = quiet(c.request("textDocument/documentSymbol", {}));
 		await until(() => !c.answering);
-		c.rejectAll("restarting");
-		expect(await owed).toEqual({ error: "textDocument/documentSymbol: restarting" });
+		c.rejectAll();
+		// Shown as it is ("Could not format X.ssl: …"): the name of a request says nothing to who asked for the format.
+		expect(await owed).toEqual({ error: "the language server stopped before it answered" });
 		expect(c.answering).toBe(true);
 		expect(told).toEqual([false, true]);
 		// Nothing is owed: no silence comes of the old requests.
@@ -395,6 +400,8 @@ describe("a language server that runs and does not answer is shown as not answer
 		expect(item().detail).toContain("Click to restart.");
 		expect(serverDown()).toBe("");
 		expect(serverSilent()).toBe(SILENT_SENTENCE);
+		// Problems does not tick a script it has heard nothing about: "Not checked", and no "No problems".
+		expect(frontUnchecked()).toBe(true);
 		expect(sslOutlineEmpty(unread)).toBe(OUTLINE_SILENT);
 		expect(sslOutlineEmpty({ ...unread, compact: true })).toBe(OUTLINE_SILENT);
 		// An empty list read before the silence may be out of date: the server is spoken of, not the file.
@@ -461,6 +468,33 @@ describe("a language server that runs and does not answer is shown as not answer
 		expect(sslOutlineEmpty({ reading: "failed", failure: "method not supported", count: 0, filter: "" })).toBe("The language server could not list this file's outline: method not supported");
 	});
 
+	test("Fix All and Format say that the server is silent, and stop saying it once it answers", async () => {
+		const shipped = commandWait.ms;
+		commandWait.ms = 40;
+		const said = () => {
+			flush();
+			const over = new Set(outlived());
+			return state.messages.filter((m) => !over.has(m.id)).map((m) => m.text);
+		};
+		try {
+			await theBuildThatWasSeen();
+			await openSsl("/ws/Demo.ssl");
+			answerWait.ms = 20;
+			void fixAllActiveSslDocument();
+			await until(() => said().length > 0);
+			expect(said()).toEqual(["The language server is not answering: nothing in Demo.ssl is fixed yet."]);
+			expect(state.messages.at(-1)?.action?.label).toBe("Restart");
+
+			void session.request("textDocument/documentHighlight", {}).catch(() => {});
+			await until(() => asked("textDocument/documentHighlight").length > 0);
+			refuse(asked("textDocument/documentHighlight")[0]!.id!, "no");
+			await until(() => session.answering);
+			expect(said()).toEqual([]);
+		} finally {
+			commandWait.ms = shipped;
+		}
+	});
+
 	test("a restart ends it: what was asked is refused, and the new server is judged by what it is asked", async () => {
 		await theBuildThatWasSeen();
 		const model = await openSsl("/ws/Demo.ssl");
@@ -481,7 +515,7 @@ describe("a language server that runs and does not answer is shown as not answer
 		expect(serverSilent()).toBe("");
 		expect(serverDown()).toBe("The language server is starting.");
 		await until(() => outline instanceof Error);
-		expect((outline as Error).message).toBe("textDocument/documentSymbol: restarting");
+		expect((outline as Error).message).toBe("the language server stopped before it answered");
 
 		// The new one answers: nothing is said of the old one's silence.
 		lsp.answers = (request) => (request.method === "initialize" ? handshake : request.method === "textDocument/documentSymbol" ? [symbol] : SILENT);

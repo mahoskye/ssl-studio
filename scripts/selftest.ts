@@ -79,6 +79,12 @@ export function stopLeftoverApp(root: string) {
 	Bun.spawnSync(cmd, env ? { env: { ...process.env, ...env } } : undefined);
 }
 
+/**
+ * How long one start of the app may take, from the command to the end of its work. The app is bundled in that time,
+ * which alone took over three minutes on a Windows machine at work on its updates.
+ */
+const LONGEST = 300_000;
+
 export function wipeSelftestScratch(scratch: string) {
 	for (const dir of SELFTEST_XDG_DIRS) {
 		rmSync(join(scratch, dir), { recursive: true, force: true });
@@ -130,7 +136,7 @@ async function main() {
 	const timer = setTimeout(() => {
 		proc.kill();
 		stopLeftoverApp(root);
-	}, cycle ? 300_000 : 180_000);
+	}, LONGEST);
 	await proc.exited;
 	clearTimeout(timer);
 	await settle();
@@ -140,9 +146,11 @@ async function main() {
 		process.exit(1);
 	}
 	const result = await file.json();
-	console.log(JSON.stringify({ docs: result.docs }));
+	console.log(JSON.stringify({ docs: result.docs, windowsKeys: result.windowsKeys, window: result.window }));
 	if (cycle) console.log(JSON.stringify({ cycle: result.cycle, docsSetup: result.docsSetup, work: result.work, writing: result.writing }));
 	console.log(`selftest: ${result.ok ? "ok" : "FAILED"}${result.errors?.length ? ` (${result.errors.length} errors)` : ""}`);
+	// The whole report: a check that failed is one of many, and on another machine the file is not at hand.
+	if (!result.ok) console.log(`selftest report: ${JSON.stringify(result)}`);
 	process.exit(result.ok ? 0 : 1);
 
 	/**
@@ -163,7 +171,7 @@ async function main() {
 		const MARK_LATE = "selftest: typed just before the close";
 		const UNTITLED = "selftest: a document with no file yet";
 		/** The language mode the view chooses for that document once its text is kept (CLOSE_LANGUAGE). */
-		const LANGUAGE = "ssl";
+		const LANGUAGE = "sql";
 		const problems: string[] = [];
 		const check = (ok: unknown, what: string) => ok || problems.push(what);
 		const read = () => {
@@ -210,7 +218,7 @@ async function main() {
 			const timer = setTimeout(() => {
 				timedOut = true;
 				proc.kill();
-			}, 120_000);
+			}, LONGEST);
 			try {
 				await work({
 					stage: async (name) => {

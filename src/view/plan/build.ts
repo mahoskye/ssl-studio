@@ -640,6 +640,65 @@ export function procedureBodySpan(nodes: any[], name: string): ProcedureSpan | n
 	return found;
 }
 
+/**
+ * A script with the procedures of a piece of code put where they stand in it: for a piece that is some of the
+ * script's procedures and nothing else. Null for any other, which is then the whole script or not of it. A piece
+ * that brings no comment above its procedure leaves the one that is there. One with every procedure of the script is
+ * the whole of it, unless it lacks what stands before them.
+ */
+export function proceduresInPlace(script: string, scriptTree: any[], piece: string, pieceTree: any[]): string | null {
+	const theirs = procedureSpans(pieceTree);
+	const ours = procedureSpans(scriptTree);
+	const only = pieceTree.every((node) => node.kind === "procedure" || NON_CODE_KINDS.has(node.kind));
+	if (!theirs.length || !only || !theirs.every((span) => spanOf(ours, span.name))) return null;
+	const starts = (tree: any[]) => tree.find((node) => !/^blank/.test(node.kind))?.kind;
+	// What stands above the first procedure and is not its own comment: the banner of the file.
+	const hasHead = (tree: any[], spans: ProcedureSpan[]) => tree.some((node) => !/^blank/.test(node.kind) && node.range.end.line < spans[0]!.startLine);
+	const lacksHead = (starts(pieceTree) === "procedure" && starts(scriptTree) !== "procedure") || (hasHead(scriptTree, ours) && !hasHead(pieceTree, theirs));
+	const lacksCode = scriptTree.some((node) => node.kind !== "procedure" && node.kind !== "region" && !NON_CODE_KINDS.has(node.kind));
+	if (theirs.length >= ours.length && !lacksHead && !lacksCode) return null;
+	const lines = script.split(/\r?\n/);
+	const pieceLines = piece.split(/\r?\n/);
+	const placed = theirs.map((span) => {
+		const bare = span.startLine === procedureBodySpan(pieceTree, span.name)!.startLine;
+		return { span, at: bare ? procedureBodySpan(scriptTree, span.name)! : spanOf(ours, span.name)! };
+	});
+	for (const { span, at } of placed.toSorted((a, b) => b.at.startLine - a.at.startLine)) {
+		lines.splice(at.startLine, at.endLine - at.startLine + 1, ...pieceLines.slice(span.startLine, span.endLine + 1));
+	}
+	return lines.join(script.includes("\r\n") ? "\r\n" : "\n");
+}
+
+/**
+ * Whether a piece of code can stand for the whole script: it has all of its procedures or, where the agent was not
+ * sent only a part, some of them with other code. Of a script without procedures, only that nothing says it is a part.
+ */
+export function standsForScript(scriptTree: any[], pieceTree: any[], part: boolean): boolean {
+	const ours = procedureSpans(scriptTree);
+	if (!ours.length) return !part;
+	const theirs = procedureSpans(pieceTree);
+	const kept = ours.filter((span) => spanOf(theirs, span.name)).length;
+	return kept === ours.length || (!part && kept > 0 && pieceTree.some((node) => node.kind !== "procedure" && node.kind !== "region" && !NON_CODE_KINDS.has(node.kind)));
+}
+
+/**
+ * Whether a reply lacks the end of a procedure of which only the first characters were sent: most of the lines that the
+ * agent never saw are not in it. One that has them was read by the agent itself, and is as good as any other.
+ */
+export function lacksTheUnsent(procedure: string, sent: number, reply: string): boolean {
+	const lines = (text: string) => text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	const has = new Set(lines(reply));
+	const unseen = [...new Set(lines(procedure.slice(sent)))];
+	return unseen.filter((line) => !has.has(line)).length * 2 > unseen.length;
+}
+
+/** Whether a piece begins and ends as the file does, which a part of it that was worked on does not. */
+export function beginsAndEndsAs(file: string, piece: string): boolean {
+	const lines = (text: string) => text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	const [ours, theirs] = [lines(file), lines(piece)];
+	return ours[0] === theirs[0] && ours.at(-1) === theirs.at(-1);
+}
+
 const NON_CODE_KINDS = new Set(["banner", "docBlock", "comment", "blankLines", "blank"]);
 
 /** Exact 0-based range of a script's top-level entry section (after the file banner, before the first procedure/region). */

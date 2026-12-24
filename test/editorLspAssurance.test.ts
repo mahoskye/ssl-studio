@@ -1096,12 +1096,8 @@ describe("Cycle 3 Adversarial Regressions (Backend, Themes & Shared): C3-2, C3-3
 		const stateDir = fresh("c3-3-state");
 		writeFileSync(join(realRoot, "Mod.ssl"), "disk\n");
 		let linked = false;
-		try {
-			symlinkSync(realRoot, linkRoot, process.platform === "win32" ? "junction" : "dir");
-			linked = true;
-		} catch {
-			linked = false;
-		}
+		symlinkSync(realRoot, linkRoot, process.platform === "win32" ? "junction" : "dir");
+		linked = true;
 		if (linked) {
 			const store = new Unsaved(stateDir);
 			expect(store.dir(linkRoot)).toBe(store.dir(realRoot));
@@ -1129,12 +1125,8 @@ describe("Cycle 3 Adversarial Regressions (Backend, Themes & Shared): C3-2, C3-3
 		// 2. Symlinked workspace root matches both logical & real file paths.
 		const linkWs = join(base, `c3-9-link-${++seq}`);
 		let dirLinked = false;
-		try {
-			symlinkSync(realWs, linkWs, process.platform === "win32" ? "junction" : "dir");
-			dirLinked = true;
-		} catch {
-			dirLinked = false;
-		}
+		symlinkSync(realWs, linkWs, process.platform === "win32" ? "junction" : "dir");
+		dirLinked = true;
 		if (dirLinked) {
 			expect(loadProjectPrettierConfig(join(realWs, "sub", "app.js"), linkWs)).toEqual({ tabWidth: 3, singleQuote: true });
 			expect(loadProjectPrettierConfig(join(linkWs, "sub", "app.js"), realWs)).toEqual({ tabWidth: 3, singleQuote: true });
@@ -1144,12 +1136,8 @@ describe("Cycle 3 Adversarial Regressions (Backend, Themes & Shared): C3-2, C3-3
 		const escapeWs = fresh("c3-9-escape");
 		writeFileSync(join(escapeWs, "app.js"), "const y = 2;\n");
 		let fileLinked = false;
-		try {
-			symlinkSync(join(outside, ".prettierrc.json"), join(escapeWs, ".prettierrc.json"), "file");
-			fileLinked = true;
-		} catch {
-			fileLinked = false;
-		}
+		symlinkSync(join(outside, ".prettierrc.json"), join(escapeWs, ".prettierrc.json"), "file");
+		fileLinked = true;
 		if (fileLinked) {
 			expect(loadProjectPrettierConfig(join(escapeWs, "app.js"), escapeWs)).toEqual({});
 		}

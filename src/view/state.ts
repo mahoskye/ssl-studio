@@ -1,6 +1,7 @@
 // App state: the workspace, open documents, editor groups and panels.
 // Documents are Monaco models; the text in them is the source of truth
 // (ADR 0002).
+import { OS } from "../shared/osWords";
 import { createSignal, createStore, flush, onFlush, reconcile, snapshot } from "solid-js";
 import { DEFAULT_SETTINGS, type Info, type KeptText, type LspState, type Project, type Settings, type SettingsPatch, type SettingsScope, type ThemeFile, type Workspace, type WorkspaceFolder } from "../shared/protocol";
 import {
@@ -57,7 +58,7 @@ import { isPlanPath } from "./plan/model";
 import { recheckPlans, trackPlan } from "./plan/check";
 import { trackDoc, trackJson, trackToml, trackXml } from "./docCheck";
 import { recall, remember } from "./graph/canvas";
-import { packTabs, packViews, tabsKey, unpackTabs, unpackViews, viewsKey } from "./editor/sessionTabs";
+import { packPlaces, packTabs, packViews, placesKey, tabsKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
 import { movedAcross, othersOf, placed, previewed, rightOf, withPin } from "../shared/tabOrder";
 import { applyRecentPathDelete, applyRecentPathRename, mergeRecentPath } from "../shared/menuBar";
 import {
@@ -97,7 +98,17 @@ export type PanelId = "explorer" | "objects" | "palette" | "reference" | "search
 export type LeftView = PanelId;
 export type RightView = PanelId;
 export type BottomView = "problems" | "output" | "terminal" | "debug";
-export type Message = { id: number; kind: "info" | "error"; text: string; action?: { label: string; run: () => void } };
+export type Message = {
+	id: number;
+	kind: "info" | "error";
+	text: string;
+	action?: { label: string; run: () => void };
+	/**
+	 * What there is to say now, for a notice that is only so for a while: it is read as the state changes, and null
+	 * takes the notice away. Without it the notice says what it said when it was given.
+	 */
+	now?: () => string | null;
+};
 /** What "Save" was able to do: a caller that goes on to close or discard must check it. */
 export type Saved = boolean;
 
@@ -134,8 +145,8 @@ const [state, setStore] = createStore({
 	groups: [{ tabs: [], active: null }] as Group[],
 	activeGroup: 0,
 	dirty: {} as Record<string, boolean>,
-	/** Files changed on disk while open with unsaved edits. */
-	conflicts: {} as Record<string, boolean>,
+	/** Files changed on disk while open with unsaved edits, and open files that are gone from the disk. */
+	conflicts: {} as Record<string, boolean | "gone">,
 	leftView: "explorer" as LeftView,
 	bottomView: "problems" as BottomView,
 	bottomMaximized: false,
@@ -166,20 +177,33 @@ let nextMessage = 1;
  * A passing note goes away by itself. An error stays until it is dismissed,
  * and is written to Output, so it can be read again and copied.
  */
-export function notify(text: string, kind: Message["kind"] = "info", action?: Message["action"]) {
+export function notify(text: string, kind: Message["kind"] = "info", action?: Message["action"], now?: Message["now"]) {
 	const id = nextMessage++;
 	const safe = redactSecrets(text);
-	// The log keeps what was said; the note says it as a person would, with the path as the project names it.
+	// Output keeps all that was said (ADR 0070); the note says it as a person would, with the path as the project names it.
 	let shown = safe;
-	if (kind === "error") {
+	if (kind !== "error") log(safe, "studio", "info");
+	else {
 		log(`error: ${safe}`);
 		shown = plainFileError(safe, snapshot(state).workspace?.root);
 	}
 	setState((s) => {
-		s.messages = [...s.messages.filter((m) => m.text !== shown).slice(-4), { id, kind, text: shown, action }];
+		s.messages = [...s.messages.filter((m) => m.text !== shown).slice(-4), { id, kind, text: shown, action, ...(now ? { now } : {}) }];
 	});
 	// A note that offers something to do stays long enough to do it.
 	if (kind !== "error") setTimeout(() => dismiss(id), action ? 20000 : 4000);
+}
+
+/** The notices that are no longer so: to be taken away. Reads the state, for the effect in the shell that does it. */
+export const outlived = (): number[] => state.messages.filter((m) => m.now && m.now() === null).map((m) => m.id);
+
+/** A notice that files changed on disk, or are gone: so for as long as one of them is marked as that, and not as the other. */
+const notifyMarked = (as: "changed" | "gone", paths: readonly string[], text: string) =>
+	notify(text, "error", undefined, () => (paths.some((path) => state.conflicts[path] === (as === "gone" ? "gone" : true)) ? text : null));
+
+/** For a notice that the language server is not running: so until it runs. */
+export function notifyServerDown(text: string) {
+	notify(text, "error", undefined, () => (state.lsp.state === "running" ? null : text));
 }
 
 /** The number of the notice just given, for whoever may have to take it back. */
@@ -1187,6 +1211,8 @@ export async function removeWorkspaceFolder(folderPath: string): Promise<boolean
 	try {
 		const updated = await guarded(() => backend.removeWorkspaceFolder(target.path));
 		if (!updated || workspaceResetEpoch() !== startEpoch) return false;
+		// Not done, because another window has the folder this needs: the backend has said so (ADR 0072).
+		if (workspaceFolders(updated).some((f) => canonical(f.path) === canonical(target.path))) return false;
 		await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey, closedFolder: target.path });
 		notify(`Removed “${target.name}” from workspace.`);
 		return true;
@@ -1217,6 +1243,7 @@ export async function setPrimaryFolder(folderPath: string): Promise<boolean> {
 	try {
 		const updated = await guarded(() => backend.setWorkspaceFolderOptions(target.path, { primary: true }));
 		if (!updated || workspaceResetEpoch() !== startEpoch) return false;
+		if (canonical(updated.root) !== canonical(target.path)) return false; // Another window has it (ADR 0072).
 		await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
 		notify(`“${target.name}” is now the Primary workspace folder.`);
 		return true;
@@ -1279,6 +1306,7 @@ export async function setFolderReadOnly(folderPath: string, readOnly: boolean): 
 	try {
 		const updated = await guarded(() => backend.setWorkspaceFolderOptions(target.path, { readOnly }));
 		if (!updated || workspaceResetEpoch() !== startEpoch) return false;
+		if (Boolean(workspaceFolders(updated).find((f) => canonical(f.path) === canonical(target.path))?.readOnly) !== readOnly) return false; // Another window has it (ADR 0072).
 		await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
 		notify(readOnly ? `“${target.name}” marked read-only.` : `“${target.name}” is now writable.`);
 		return true;
@@ -1487,6 +1515,45 @@ export function rememberTabs() {
 	// kept (ADR 0042), and one left empty has nothing to come back with and is passed over (restoreTabs).
 	remember(tabsKey(key), packTabs(cur.groups, cur.activeGroup));
 }
+
+// --- the place each file was left at ------------------------------------------------------
+
+let places: { root: string; at: Map<string, FilePlace> } | null = null;
+let placesTimer: ReturnType<typeof setTimeout> | undefined;
+const placesOf = (root: string) => (places?.root === root ? places : (places = { root, at: unpackPlaces(recall(placesKey(root))) })).at;
+
+function writePlaces() {
+	clearTimeout(placesTimer);
+	placesTimer = undefined;
+	if (places) remember(placesKey(places.root), packPlaces(places.at));
+}
+
+/** Keeps where the cursor and the scroll are in a file, for the next time the folder is opened. */
+export function rememberPlace(path: string, place: FilePlace) {
+	const root = workspaceKey(snapshot(state).workspace);
+	if (!root || !tabsReadyNow || isUntitled(path)) return;
+	// Another folder's, still waiting to be written.
+	if (places && places.root !== root) writePlaces();
+	const at = placesOf(root);
+	// Put last: the files used longest ago are the ones let go.
+	at.delete(path);
+	at.set(path, place);
+	if (placesTimer === undefined) placesTimer = setTimeout(writePlaces, 500);
+}
+
+/** A file that was closed opens at its top the next time, as it does within a session. */
+function forgetPlace(path: string) {
+	const root = workspaceKey(snapshot(state).workspace);
+	if (root && tabsReadyNow && placesOf(root).delete(path) && placesTimer === undefined) placesTimer = setTimeout(writePlaces, 500);
+}
+
+/** Where a file was left the last time; nothing for one that was closed since, or never opened. */
+export function rememberedPlace(path: string): FilePlace | undefined {
+	const root = workspaceKey(snapshot(state).workspace);
+	return root ? placesOf(root).get(path) : undefined;
+}
+
+if (typeof window !== "undefined") window.addEventListener?.("pagehide", () => placesTimer !== undefined && writePlaces());
 
 /** The side panels there are, and the bottom ones: what a kept choice must be one of. */
 const LEFT_VIEWS: readonly PanelId[] = ["explorer", "objects", "palette", "reference", "search", "history", "health", "agent", "docs", "git", "debug"];
@@ -1715,8 +1782,8 @@ function sayKeptRestored() {
 	const changed = of("changed");
 	const gone = of("gone");
 	keptRestored = [];
-	if (changed.length) notify(`${namesOf(changed)} changed on disk while ${changed.length === 1 ? "its" : "their"} unsaved text was kept. The unsaved text is open: saving will ask which to keep.`, "error");
-	if (gone.length) notify(`${namesOf(gone)} ${gone.length === 1 ? "is" : "are"} no longer on disk. ${gone.length === 1 ? "Its" : "Their"} unsaved text is open: save to put the ${gone.length === 1 ? "file" : "files"} back.`, "error");
+	if (changed.length) notifyMarked("changed", changed, `${namesOf(changed)} changed on disk while ${changed.length === 1 ? "its" : "their"} unsaved text was kept. The unsaved text is open: saving will ask which to keep.`);
+	if (gone.length) notifyMarked("gone", gone, `${namesOf(gone)} ${gone.length === 1 ? "is" : "are"} no longer on disk. ${gone.length === 1 ? "Its" : "Their"} unsaved text is open: save to put the ${gone.length === 1 ? "file" : "files"} back.`);
 }
 
 /** Opens a tab for each unsaved text that no document has taken up yet, in the group at hand. */
@@ -2292,7 +2359,10 @@ export function openLinePicker() {
 	});
 }
 
-/** Opens a floating untitled buffer (Untitled-1, Untitled-2, ...) that stays in memory until saved. */
+/**
+ * Opens a floating untitled buffer (Untitled-1, Untitled-2, ...) that stays in memory until saved. It is plain text
+ * until its language is chosen or it is saved, as in VS Code: what is pasted may be a log or a letter (ADR 0070).
+ */
 export function newUntitled(group = snapshot(state).activeGroup, language = "plaintext"): string {
 	const cur = snapshot(state);
 	if (!cur.workspace) {
@@ -2599,7 +2669,7 @@ function attachKept(path: string, kept: KeptText, file: { text: string; mtime: n
 	if (kept.saved) keptBases.set(path, { text: kept.saved.text, mtime: kept.saved.mtime, ...(restoredEncoding && restoredEncoding !== "utf-8" ? { encoding: restoredEncoding } : {}) });
 	setState((s) => {
 		s.dirty[path] = true;
-		if (file && !same) s.conflicts[path] = true;
+		if (!same) s.conflicts[path] = file ? true : "gone";
 	});
 	if (!same) keptRestored.push({ path, file: file ? "changed" : "gone" });
 	return doc;
@@ -2711,14 +2781,22 @@ function sayRenamed({ files, from, to, left }: Renamed): number[] {
 	const unsaved = changed.filter(isUnsaved);
 	setState((s) => {
 		const g = s.groups[s.activeGroup] ?? s.groups[0];
-		for (const path of unsaved) if (g && !s.groups.some((each) => each.tabs.includes(path))) g.tabs.push(path);
+		for (const path of unsaved) {
+			if (g && !s.groups.some((each) => each.tabs.includes(path))) g.tabs.push(path);
+			s.dirty[path] = true;
+		}
 	});
 	if (changed.some((path) => path !== at)) {
 		const where = changed.length === 1 ? displayName(changed[0]!) : `${changed.length} files`;
 		const what = from ? `Renamed “${from}” to “${to}” in ${where}` : `Renamed to “${to}” in ${where}`;
-		const yet = unsaved.length < changed.length ? `${unsaved.length} of them not saved yet` : `which ${changed.length === 1 ? "is" : "are"} not saved yet`;
+		const saying = (count: number) => `${what}, ${count < changed.length ? `${count} of them not saved yet` : `which ${changed.length === 1 ? "is" : "are"} not saved yet`}.`;
+		// As they are saved it says how many are left, and goes with the last.
+		const now = () => {
+			const count = unsaved.filter((path) => state.dirty[path]).length;
+			return count ? saying(count) : null;
+		};
 		if (!unsaved.length) say(`${what}.`);
-		else say(`${what}, ${yet}.`, "info", { label: "Save all", run: () => void saveAll() });
+		else say(saying(unsaved.length), "info", { label: "Save all", run: () => void saveAll() }, now);
 	}
 	// The server does not follow every call. One that still asks for the old name fails when it is run, and nothing
 	// else here shows it: so it stays on screen until it is put away.
@@ -2872,6 +2950,35 @@ export const revealSignal = (() => {
 		listen: (l: (path: string) => void) => (listeners.add(l), () => listeners.delete(l)),
 	};
 })();
+
+/**
+ * Goes to a place in the file that is in front, at once: what is typed next lands there. Opening the file does the
+ * same a moment later, and until then the keyboard is where it was. False when it is not the one in front.
+ */
+export function revealInFront(path: string, reveal: Reveal): boolean {
+	const cur = snapshot(state);
+	if (cur.centerView !== "editors" || cur.groups[cur.activeGroup]?.active !== path) return false;
+	pendingReveal.set(path, reveal);
+	revealSignal.fire(path);
+	// Taken by the editor that shows it. Not, where a view of the file has no lines to go to.
+	return !pendingReveal.delete(path);
+}
+
+/** Brings a tab to the front and leaves the keyboard where it is: the arrow keys on the row of tabs. */
+export function frontTab(path: string, group: number) {
+	const cur = snapshot(state);
+	// In front already: nothing is drawn, and nothing would come to end the look.
+	if (cur.activeGroup === group && cur.groups[group]?.active === path) return;
+	lookedAt = path;
+	setState((s) => {
+		s.activeGroup = group;
+		const g = s.groups[group];
+		if (g) g.active = path;
+	});
+	onFlush(() => {
+		if (lookedAt === path) lookedAt = null;
+	});
+}
 
 /** Tabs closed in this session, newest last, for "Reopen closed tab". */
 const closedTabs: string[] = [];
@@ -3063,6 +3170,7 @@ export async function closeTab(
 	if (!snapshot(state).groups.some((g) => g.tabs.includes(closePath))) {
 		flush();
 		clearEditorViewStates(closePath);
+		forgetPlace(closePath);
 		const doc = docs.get(closePath);
 		if (doc) {
 			docs.delete(closePath);
@@ -3076,6 +3184,11 @@ export async function closeTab(
 			pathChanges.gone.forEach((told) => told((p) => p === closePath));
 		}
 	}
+	// The keyboard was in what is gone: the editor in front takes it. A panel that has it keeps it.
+	onFlush(() => {
+		const has = typeof document === "undefined" ? null : document.activeElement;
+		if (typeof document !== "undefined" && (!has || has === document.body || has.isConnected === false)) focusEditor();
+	});
 	return true;
 }
 
@@ -3468,7 +3581,10 @@ export function fileRemoved(removed: string) {
 		if (path !== removed && !isInside(removed, path)) continue;
 		const cur = snapshot(state);
 		if (cur.dirty[path]) {
-			notify(`${baseName(path)} was moved to the trash. Its unsaved edits are still open: save to put the file back.`, "error");
+			setState((s) => {
+				s.conflicts[path] = "gone";
+			});
+			notifyMarked("gone", [path], `${baseName(path)} was moved to ${OS.theBin}. Its unsaved edits are still open: save to put the file back.`);
 			continue;
 		}
 		// From the last group back: a group left empty goes, and those after it move up a place.
@@ -4025,12 +4141,27 @@ export function applyText(path: string, text: string): boolean {
 	return true;
 }
 
-/** Says whether every file was saved: it stops at the first that could not be. */
+/**
+ * Says whether every file was saved. One that could not be, or whose question was put aside, does not keep the
+ * others from being saved; which ones are left is said, where it is not plain from there being one file.
+ */
 export async function saveAll(): Promise<Saved> {
 	// First, so that a file whose only change is a cell still being typed in is among the unsaved ones.
 	commitPendingEdits();
-	for (const path of snapshotUnsavedPaths()) if (!(await save(path))) return false;
-	return true;
+	const epoch = workspaceResetEpoch();
+	const paths = snapshotUnsavedPaths();
+	const left: string[] = [];
+	for (const path of paths) {
+		// Another folder was opened while a question stood: these are no longer its files.
+		if (workspaceResetEpoch() !== epoch) return false;
+		if (!(await save(path))) left.push(path);
+	}
+	const still = left.filter((path) => docs.has(path) && isUnsaved(path));
+	if (paths.length > 1 && still.length) {
+		const text = `Not saved: ${namesOf(still)}.`;
+		notify(text, "info", undefined, () => (still.some((path) => state.dirty[path]) ? text : null));
+	}
+	return !left.length;
 }
 
 /** A file that could not be saved where nothing can be asked, and why, in words that follow its name. */
@@ -4155,6 +4286,9 @@ export async function changingOnDisk<T>(path: string, change: () => Promise<T>):
 	}
 }
 
+/** How long a file must be away before it is said to be gone, in milliseconds. */
+const GONE_AFTER = 400;
+
 /** A file was changed on disk by something other than a save here: the tree, the language server and an open copy follow. */
 export async function fileChangedOnDisk(changed: string, options?: { deferTree?: boolean }) {
 	const path = canonical(changed);
@@ -4186,6 +4320,8 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 		}
 	}
 	const doc = docs.get(path);
+	// A folder that is moved or renamed is told of by its own name alone: what is open of it is looked at too.
+	if (!doc) for (const open of [...docs.keys()]) if (open !== path && isInside(path, open)) void fileChangedOnDisk(open, { deferTree: true });
 	// The kinds of file the server asks to be told about.
 	const script = isScript(path);
 	const planCompanion = /\.plan\.md$/i.test(path);
@@ -4204,11 +4340,23 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 	try {
 		file = await backend.read(path);
 	} catch {
-		if (workspaceResetEpoch() === startEpoch && snapshot(state).workspace?.root === startRoot) {
-			told(false);
-			// Deleted or moved: a copy open in a tab is kept, and one that was only read is not.
-			letGoIfOnlyRead(path);
-		}
+		const here = () => workspaceResetEpoch() === startEpoch && snapshot(state).workspace?.root === startRoot;
+		if (!here()) return;
+		told(false);
+		// Deleted or moved: a copy open in a tab is kept, and one that was only read is not.
+		letGoIfOnlyRead(path);
+		if (!doc || docs.get(path) !== doc) return;
+		// Some programs save by putting another file in the place of this one, and for a moment there is none. If it is
+		// back, what is there now is told of by the next change the watcher sees.
+		await new Promise((done) => setTimeout(done, GONE_AFTER));
+		if (await backend.read(path).then(() => true, () => false)) return;
+		if (!here() || docs.get(path) !== doc || awaited.has(path)) return;
+		const now = snapshot(state);
+		if (now.conflicts[path] === "gone") return;
+		setState((s) => {
+			s.conflicts[path] = "gone";
+		});
+		if (now.dirty[path]) notifyMarked("gone", [path], `${baseName(path)} was deleted or moved on disk. Its unsaved edits are still open: save to put the file back.`);
 		return;
 	}
 	const cur = snapshot(state);
@@ -4223,6 +4371,12 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 	told(true);
 	// It may have been let go, or moved away, while the file was read.
 	if (!doc || docs.get(path) !== doc || doc.model.isDisposed()) return;
+	// It was gone, and is there again.
+	if (cur.conflicts[path] === "gone") {
+		setState((s) => {
+			delete s.conflicts[path];
+		});
+	}
 	// A picture, or other bytes, has no text to compare: a later date on it is the change.
 	if (doc.binary && file.binary) {
 		if (file.mtime !== doc.mtime) {
@@ -4236,17 +4390,24 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 	}
 	// Text that turned into bytes, or bytes into text, is a change whatever the two texts are (bytes have none).
 	const turned = Boolean(file.binary) !== Boolean(doc.binary);
-	if (!turned && file.text === doc.model.getValue()) return;
-	// The file is as these edits found it (it was only moved, or touched): nothing on disk has changed under them.
-	if (!turned && file.text === doc.savedText) {
-		doc.mtime = file.mtime;
+	// The file is as these edits have it, or as they found it (it was only moved, or touched, or put back): nothing on
+	// disk has changed under them, and a save has nothing to ask.
+	const asFound = file.text === doc.savedText;
+	if (!turned && (asFound || file.text === doc.model.getValue())) {
+		if (asFound) doc.mtime = file.mtime;
+		if (cur.conflicts[path]) {
+			setState((s) => {
+				delete s.conflicts[path];
+			});
+		}
 		return;
 	}
 	if (cur.dirty[path]) {
-		if (!cur.conflicts[path]) notify(`${baseName(path)} changed on disk while you have unsaved edits. Saving will ask which to keep.`, "error");
+		const known = cur.conflicts[path] === true;
 		setState((s) => {
 			s.conflicts[path] = true;
 		});
+		if (!known) notifyMarked("changed", [path], `${baseName(path)} changed on disk while you have unsaved edits. Saving will ask which to keep.`);
 	} else if (!cur.dirty[path] && cur.workspace && isInsideWorkspace(path, cur.workspace)) {
 		applyFileToDoc(path, doc, file);
 		log(`reloaded ${path} after an external change`);

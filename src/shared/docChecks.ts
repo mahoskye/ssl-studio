@@ -40,6 +40,7 @@ export type DocCheckFix =
 	| { kind: "ticket"; key: string; related?: string }
 	| { kind: "links"; mends: LinkMend[] }
 	| { kind: "mend-wikilinks"; mends: WikiLinkMend[] }
+	| { kind: "choose-name"; name: string; places: { line: number; column: number; href: string }[]; choices: string[] }
 	| { kind: "reciprocal-adr"; path: string; field: "supersedes" | "superseded-by"; value: string }
 	| { kind: "record-approval"; path: string };
 
@@ -124,9 +125,10 @@ export function docChecks(
 	// that is out of date is said above, and writing it afresh mends its list.
 	const isWikiHref = (href: string) => /^!?\[\[.*\]\]$/.test(href);
 	for (const file of files) {
-		if (!file.exists || !file.broken?.length || stale.includes(file)) continue;
-		const pathBroken = file.broken.filter((link) => !isWikiHref(link.href));
-		const wikiBroken = file.broken.filter((link) => isWikiHref(link.href));
+		if (!file.exists || !(file.broken?.length || file.unclear?.length) || stale.includes(file)) continue;
+		const broken = file.broken ?? [];
+		const pathBroken = broken.filter((link) => !isWikiHref(link.href));
+		const wikiBroken = broken.filter((link) => isWikiHref(link.href));
 		if (pathBroken.length) {
 			const names = [...new Set(pathBroken.map((link) => linkFile(link.href)))];
 			const shown = names.slice(0, LINKS_NAMED);
@@ -139,6 +141,19 @@ export function docChecks(
 				path: file.path,
 				...(pathBroken[0]!.line ? { line: pathBroken[0]!.line } : {}),
 				...(mends.length ? { fix: { kind: "links" as const, mends } } : {}),
+			});
+		}
+		// A name several documents have: the link leads to the first of them, which may not be the one that was meant.
+		for (const name of new Set((file.unclear ?? []).map((link) => link.name))) {
+			const links = file.unclear!.filter((link) => link.name === name);
+			const { choices } = links[0]!;
+			const shown = choices.slice(0, LINKS_NAMED);
+			checks.push({
+				level: "note",
+				text: `${called(file)} links to [[${name}]], which could mean ${listed([...shown, ...(choices.length > shown.length ? [`${choices.length - shown.length} more`] : [])]).replace(/ and ([^,]*)$/, " or $1")}. It opens the first.`,
+				path: file.path,
+				line: links[0]!.line,
+				fix: { kind: "choose-name", name, choices, places: links.map(({ line, column, href }) => ({ line, column, href })) },
 			});
 		}
 		if (wikiBroken.length) {
@@ -205,9 +220,9 @@ export function docChecks(
 		}
 	}
 
-	// A ticket that is finished while a spec, sub-ticket, open question, or registry row for it is not.
+	// A ticket that is finished while a spec, sub-ticket or open question for it is not. A registry row is not one of
+	// these: it is verified at the system the work goes to, after the ticket is done (ADR 0065).
 	const questions = files.filter((file) => file.exists && file.group === "knowledge" && file.kind === "questions" && !isCatalog(file));
-	const registries = inGroup("registries").filter((file) => !isCatalog(file));
 	for (const ticket of tickets) {
 		if (toneOf(ticket.status) !== "done" || !ticket.ticket) continue;
 		for (const spec of specs) {
@@ -229,16 +244,6 @@ export function docChecks(
 				text: `${ticket.ticket} is ${ticket.status}, with ${count(openQs.length, "open question")} tied to it.`,
 				path: openQs[0]!.path,
 			});
-		}
-		for (const reg of registries) {
-			const hit = reg.forTickets?.find((r) => same(r.key, ticket.ticket!));
-			if (hit && hit.done !== undefined && hit.done < hit.rows) {
-				checks.push({
-					level: "note",
-					text: `${ticket.ticket} is ${ticket.status}; ${registryTitle(reg.name)} still has ${hit.rows - hit.done} of ${hit.rows} rows unfinished.`,
-					path: reg.path,
-				});
-			}
 		}
 	}
 
@@ -677,7 +682,9 @@ export function staleDocChecks(docs: readonly DocFile[], nowMs = Date.now(), tod
 
 		// 4. Controlled documents missing approval metadata (`approved-by` / `approved-date`)
 		const hasGxpImpact = Boolean(doc.gxpImpact && !/^(?:none|no|n\/a|false)$/i.test(doc.gxpImpact.trim()));
-		const isControlled = Boolean(doc.version || doc.changeControl || hasGxpImpact || /^approved$/i.test(doc.status?.trim() ?? ""));
+		// A version alone does not make a draft a controlled document: a new message layout starts at version 1.
+		const versioned = Boolean(doc.version) && !/^draft$/i.test(doc.status?.trim() ?? "");
+		const isControlled = Boolean(versioned || doc.changeControl || hasGxpImpact || /^approved$/i.test(doc.status?.trim() ?? ""));
 		if (isControlled && (!doc.approvedBy || !doc.approvedDate)) {
 			const missing: string[] = [];
 			if (!doc.approvedBy) missing.push("approved-by");

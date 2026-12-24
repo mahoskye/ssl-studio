@@ -36,8 +36,8 @@ path/glob/binary primitives, file/document icons, and the quiet ADR 0050
   (`src/bun/git.ts`), Local History SQLite storage (`src/bun/history.ts`), or
   project document indexing/refactoring (`src/view/projectDocs.ts`); only the
   underlying `WorkspaceFiles` primitives and Explorer hooks are covered here.
-- Writing to the OS clipboard for file cut/copy/paste or syncing files across
-  separate workspaces via clipboard (ADR 0021).
+- Moving files between programs by the clipboard: outside the tree a cut is a
+  copy, and files are on it only in the desktop app (ADR 0021).
 
 ---
 
@@ -51,10 +51,10 @@ Observable, testable requirements backed by ADRs `0009`, `0021`, `0050`, `0051`,
 | `REQ-01` | Lazy directory tree | Mount / expand dir | Lists 1 dir at a time, dirs first (case-insensitive), skips `UNLISTED`, symlinks & tmp files. |
 | `REQ-02` | Open & preview file | Click / Enter / menu | Single-click/Space opens preview tab (or toggles dir); double-click/Enter keeps; open to side. |
 | `REQ-03` | Row badges & marks | Render tree row | Shows `FileMark`, script size badge (`limits.bytes`), dirty dot, Git letter & dir notes. |
-| `REQ-04` | Create file / dir | Menu / toolbar / cmd | `New file…` & `New folder…` expand nested dirs, respect scope, refuse taken/invalid names. |
+| `REQ-04` | Create file / dir | Menu / toolbar / cmd | `New file/folder…` expand dirs, refuse taken names; `New script/data source/class…` from a template. |
 | `REQ-05` | Lossless rename | `F2` / menu / cmd | Renames (incl. `sub/x`, case-only); tabs, edits, expanded tree, clip, LSP, history & docs follow. |
 | `REQ-06` | Safe move to trash | `Del` / menu / cmd | Scans refs & nested repos; danger confirm; closes clean tabs, keeps dirty open; desktop-only. |
-| `REQ-07` | Cut, copy & paste | `Ctrl+X/C/V` / menu | App-only clip; cut dims row + SR label; paste moves unprompted or copies as `… copy [N]`. |
+| `REQ-07` | Cut, copy & paste | `Ctrl+X/C/V` / menu | Also with the system's file manager; a cut dims its row; paste moves, or copies as `… copy`. |
 | `REQ-08` | Internal drag-drop | Drag row onto dir | Asks `"Move …?"`, moves via rename (retargets `clip`); blocks root, self, same-dir & RO drops. |
 | `REQ-09` | External OS drop | Drop OS files | Imports `<=20 MB`: `.docx`/`.html`->`.md`, images, UTF-16/UTF-8/Win-1252 text; blocks bins. |
 | `REQ-10` | Copy path & name | Submenu / palette | Copies whole path, project-relative path (native slashes), or name; notifies on clipboard error. |
@@ -76,6 +76,7 @@ Observable, testable requirements backed by ADRs `0009`, `0021`, `0050`, `0051`,
 - For `REQ-04`, Command Palette exposes separate `"New file…"` (`new-file` / `explorerNewFile()`) and `"New folder…"` (`new-folder` / `explorerNewFolder()`) commands matching Explorer's toolbar and context menu (Q1), both filtering `focused()` against active `scopedFolder()` just like `newInTarget()` (B7). Multi-segment creates (`a/b/c.ssl`) and renames (`sub/moved.ssl`) expand every newly created intermediate ancestor folder below the view root so the target row stays visible and receives focus (B9).
 - For `REQ-05` and `REQ-06`, Explorer delegates ticket files and ticket bundle folders with a ticket key to `renameTicket()` / `trashTicket()` so sibling folders and ticket references stay aligned. Non-ticket trash runs a pre-delete reference scan over Markdown path links (`backend.linksTo`), `[[wikilinks]]` (`backend.namesIn`), governing docs (`docsGoverningFile`), `.plan.json` `nodeDocs`, and ticket work groups, surfacing affected counts in the danger confirmation dialog (ADR 0009). For folders, Explorer also calls `backend.nestedRepos()` (`F-12`, Option B): a confined, read-only, bounded breadth-first scan (`scanOwnRepositories`, `NESTED_REPO_SCAN_LIMITS` depth `12`, `2000` entries, `20` repos; never follows symlinks, skips `node_modules`/`.ssl-studio`/`.hutch`, does not descend into a found repo, never scans roots or files; an unreadable folder marks the scan incomplete) whose result the dialog names explicitly (`library is a Git repository of its own (.git)` or `contains N nested Git repositories (a/.git, b/.git, c/.git and M more)`). A truncated or failed scan says the check could not look through the whole folder instead of implying an all-clear. Confirming still trashes the folder: `backend.api.trash()` does not refuse nested repos, while `gitDiscard` keeps refusing a folder that is or encloses its own repository (`Git.follows()` → `containsOwnRepository`, C3-4) and every mutating workspace operation (`write`, `writeBytes`, `writeImage`, `create`, `rename`, `copy` source or target, `replace`, `trash`, `gitDiscard`, `exportDocx`, `importDoc*`, `saveWorkspaceAs`) refuses any `.git` metadata path centrally via `WorkspaceCollection.assertWritable()` / `assertNotGitMetadata()` and `WorkspaceFiles` — checked both before and inside `Serial` locks, lexically and through resolved/dangling symlinks, honoring macOS APFS case-folding and Win32 trailing dots/spaces (`D5`–`D8`). In the browser host (`!inApp`), `Move to trash` is omitted from Explorer's context menu and `Delete` / palette trash exits immediately with a clear desktop-only notice before running the impact scan or opening the confirmation dialog (Q2).
 - For `REQ-07` and `REQ-08`, `copyName()` inserts `" copy"` (then `" copy 2"`, ...) before the first non-leading dot for files (preserving compound extensions like `.plan.json`, `.spec.md`, `.env`) and at the end for folders (`v1.2 notes copy`). Copying a file or folder containing unsaved open edits copies disk contents and notifies the user (ADR 0021). Both `rename()` and drag-drop `moveInto()` retarget `clip()` via trailing-separator-safe `retarget()` (B2, B6).
+- For `REQ-07`, the desktop app puts what is cut or copied on the system's clipboard as files (`src/bun/fileClipboard.ts`: `CF_HDROP` on Windows, `NSPasteboard` on macOS, `xclip` or `wl-clipboard` on Linux), and a paste takes what was copied last (`pastedFromOutside()`). A cut is offered outside as a copy; files from outside are copied byte for byte and their originals stay. `copyFromClipboard` takes only paths the backend has just read from the clipboard.
 - For `REQ-09`, external OS file drops (`importExternalFiles`) sanitize filenames via `sanitizeDropName()` (stripping control chars, illegal path chars, edge dots/spaces, and reserved `.ssl-studio-tmp` suffixes, B8), auto-deduplicate collisions via `copyName()` + `backend.sizes()` (up to 50 attempts), check `heldFromBefore()`, convert `.docx` via `backend.importDocxBytes()` and `.html`/`.htm` via `htmlToMarkdown()` to `.md` (Q4), write images via `backend.writeImage()`, decode text via `decodeDroppedText()` (UTF-16 BOM/unmarked -> fatal UTF-8 -> Windows-1252), and reject other binary files with `NOT_DROPPABLE`.
 - For `REQ-11`, `Explorer` has collapsible `Open editors` (lightweight list with `aria-current="true"` on the active row, dirty dots that swap to `×` on `:hover` and `:focus-visible`, close buttons, read-only locks, and `Save all` / `Close all` actions, Q7/B10), `Workspace` tree (`New file`, `New folder`, `Refresh`, `Collapse all` / `Expand top-level` with 2-stage multi-root collapse), and `Outline` (ADR 0050 `<FilterBox>`). Section and scope-bar action buttons use square icon-button sizing (`var(--target)` / `20px`, B4).
 - For `REQ-15` and `REQ-19`, Explorer context menus include `Reveal in File Manager` for files, folders, and root rows (including read-only ones), mirrored by Command Palette `"Reveal in File Manager"` (`reveal-in-file-manager`) and `File → File Actions` (Q3). `"Attach to Agent"` is shown only for non-binary files passing `isAllowedContextPath()` against their owning root (hiding `.env` and other dotfiles, Q6).
@@ -104,7 +105,7 @@ sibling specs linked below.
 | `KNOB-09` | `UNLISTED` & tmp | 6 dirs + suffix | `.git`, `node_modules`, `.ssl-studio`, `.hutch`, `dist`, `build`, `*.ssl-studio-tmp` hidden. |
 | `KNOB-10` | Drag MIME & effect | `DRAG_TYPE` pairs | `explorer-row` (`copyMove` -> `move` on dir); OS `"Files"` (`copy` on dir). |
 | `CTR-01` | Path confinement | `inside()` + real | Lexical vs opened `root` + `resolveRealPath()` blocks escapes, dangling links, loops & siblings. |
-| `CTR-02` | Atomic disk write | Temp + `rename` | `.pid.<hex>.ssl-studio-tmp` (`O_EXCL`, `O_NOFOLLOW`), keeps mode, 6x Win retry, cleans temp. |
+| `CTR-02` | Atomic disk write | Temp + `rename` | `.pid.<hex>.ssl-studio-tmp` (`O_EXCL`, `O_NOFOLLOW`), keeps mode/ACL, Win retry, cleans temp. |
 | `CTR-03` | Symlink & hardlink | `landing` + `linked` | Writes follow internal symlinks; hard links (`nlink>1`) write in place serialized by `dev:ino`. |
 | `CTR-04` | Serial write locks | `Serial` + `held` | Per-`fileKey` FIFO (`writes`), waits for folder saves (`quietMs`), isolates failures per caller. |
 | `CTR-05` | Root & `.git` guard | `holdsRoot` + `.git` | Refuses root/ancestor mutations & all mutating/copy ops on `.git` metadata incl. symlinks/locks. |
@@ -182,6 +183,11 @@ Append-only log of changes from the initial living spec.
 | `2026-12-12` | Pass 3 QA ratchet | `D5` | `.git` guard also refuses in-workspace symlink aliases (realpath check). |
 | `2026-12-13` | Pass 4 QA ratchets | `D6..D8` | Centralize `.git` refusal in `assertWritable`+locks across all mutators, APFS case & Win `.git.`. |
 | `2026-12-13` | Pass 5 QA ratchets | `D9..D11` | Guard `saveWorkspaceAs`/settings `atomicWrite`, browser TOCTOU confinement, Unicode fold & Win ADS. |
+| `2026-12-22` | New script command | Template by hand | A script starts from the house template, beside the open one, in one command. |
+| `2026-12-23` | Windows' words | Raw errors | Recycle Bin, File Explorer; a file another program holds is named with the reason (0071). |
+| `2026-12-23` | Two menu entries | — | Open in terminal on every row on disk; a menu on the rows of Open editors (0071). |
+| `2026-12-23` | Win access kept | Plain rename | A save took away the access somebody had given to the file (ADR 0071). |
+| `2026-12-24` | System clipboard | The app's own clip | Files are copied to and from the system's file manager (ADR 0021). |
 
 ---
 
@@ -199,7 +205,7 @@ unit/contract/state-machine suites, live Bun security/TOCTOU probes, and headles
 | `REQ-04` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (B7/B9, C3-5, D7) |
 | `REQ-05` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (C2-D6, C3-8) |
 | `REQ-06` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (C3-4, F-12, D3, D5-D9) |
-| `REQ-07` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/explorerMoves.test.ts` (cut/copy/paste/clip) |
+| `REQ-07` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/explorerMoves.test.ts`, `test/fileClipboard.test.ts` |
 | `REQ-08` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/explorerMoves.test.ts` (drag/drop & B2) |
 | `REQ-09` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (OS drop, Q4, .docx, UTF-16; C3-8 RO/removal) |
 | `REQ-10` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (copyPath whole/rel/name/Win/clipboard error fallback) |

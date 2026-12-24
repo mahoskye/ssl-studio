@@ -1,7 +1,10 @@
 // App commands: the command list shows them, the keyboard runs them.
 // A command's keys are in DEFAULT_KEYS and nowhere else; the user's own are
 // in the `keys` setting.
+import type { RemoteOptions, RemoteStep } from "../shared/gitRemote";
+import { OS, shownPath } from "../shared/osWords";
 import { flush, snapshot } from "solid-js";
+import { DEFAULT_MATERIAL, isThemeMaterial, oklchThemeId, parseOklchThemeId, TONE_INFO, TONES } from "../shared/oklchTheme";
 import { ask, browseWorkspaceFile, choose, quickPick, type QuickPickOption } from "./dialogs";
 import { activeEditor, lastActiveMarkdownPath } from "./editor/EditorGroup";
 import { formatFenceInModel, formatNonSslModel, hadRecentFormatError, languageName } from "./editor/languages";
@@ -25,15 +28,16 @@ import { backend, fileExists, inApp } from "./backend";
 import { linksTo } from "./linksTo";
 import { monaco } from "./editor/monaco";
 import { applyTextEdits } from "./lsp/edits";
-import { session, sslFormatFailure } from "./lsp/session";
+import { lspAnswering, session, sslFormatFailure } from "./lsp/session";
 import { symbols } from "./panels/Objects";
 import { symbolPath } from "./editor/regions";
+import { leaveReview } from "./editor/Review";
 import { openStyleProfile } from "./StyleProfile";
-import { crowdedOut, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
+import { crowdedOut, layoutWasReset, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
 import { explorerDelete, explorerNewFile, explorerNewFolder, explorerRename, explorerRevealInFileManager, showInExplorer } from "./panels/Explorer";
 import { shouldLetSearchHandleAltKey } from "./panels/searchLines";
 import { requestTerminalFind } from "./panels/terminalBridge";
-import { insertTemplate } from "./panels/Palette";
+import { insertTemplate, tabStopsIn } from "./panels/Palette";
 import { TEMPLATES } from "../shared/houseStyle";
 import { askAbout, attachFileToAgent } from "./agent/Agent";
 import { startTidy } from "./agent/tidy";
@@ -46,7 +50,7 @@ import { resolveMarkdownMode, resolvePlanMode, resolveTableTextMode } from "../s
 import { installRecentTabs, stepRecent } from "./recentTabs";
 import { goAlong } from "./navigation";
 import { isPlanPath, newPlan, printPlan, type Plan } from "./plan/model";
-import { docs, isMarkdown, isTable, newDoc, setUpProject, undoSetUp } from "./project";
+import { docs, isMarkdown, isTable, newCodeFile, newDoc, setUpProject, undoSetUp } from "./project";
 import {
 	archiveTicket,
 	closeoutTicket,
@@ -117,6 +121,7 @@ import {
 	liveSettingsForPath,
 	nextTab,
 	notify,
+	notifyServerDown,
 	openFile,
 	openFolder,
 	openLinePicker,
@@ -167,7 +172,10 @@ const activePathNow = () => {
 export type Command = { id: string; label: string; detail?: string; run: () => void };
 
 const toggle = (key: "bottom") => {
-	if (!snapshot(state).workspace) return notify("Open a folder first.");
+	const cur = snapshot(state);
+	if (!cur.workspace) return notify("Open a folder first.");
+	// Opening the panel on the terminal is asking for the terminal.
+	if (!cur.settings.layout.bottom && cur.bottomView === "terminal") return showBottom("terminal");
 	setState((s) => {
 		s.settings.layout[key] = !s.settings.layout[key];
 	});
@@ -178,6 +186,31 @@ function toggleSideOf(side: "left" | "right") {
 	if (!panelOn(side)) return notify(`No panel is docked on the ${side}. Right-click a panel's button to move it there.`);
 	toggleSide(side);
 }
+/** The themes there are, to choose from: what Settings offers under Theme, in the material chosen there. */
+async function chooseThemeCommand() {
+	const { settings, themes } = snapshot(state);
+	const now = parseOklchThemeId(settings.theme);
+	const material = now?.material ?? (isThemeMaterial(settings.themeMaterial) ? settings.themeMaterial : DEFAULT_MATERIAL);
+	const own = (theme: string, label: string, detail: string) => ({ value: theme, label, detail, ...(theme === settings.theme ? { badge: { text: "current", tone: "muted" as const } } : {}) });
+	const picked = await quickPick<string>({
+		title: "Color theme",
+		placeholder: "Type to filter: light, dark, a theme's name…",
+		items: [
+			own("system", "System", "Light or dark, as the computer is set"),
+			...TONES.map((tone) => {
+				const { label, chromeDark, editorDark } = TONE_INFO[tone];
+				return own(oklchThemeId(tone, material), label, chromeDark === editorDark ? (editorDark ? "Dark" : "Light") : "Light code, dark panels");
+			}),
+			own("dark", "Studio Dark", "Dark, classic"),
+			own("light", "Studio Light", "Light, classic"),
+			...themes.map((theme) => own(theme.id, theme.name, "Imported")),
+		],
+	});
+	if (!picked || picked === settings.theme) return;
+	const saved = await saveSetting({ theme: picked, themeMaterial: material });
+	if (saved && saved.theme !== picked) notify("Saved for you, but this workspace's own settings choose another theme.");
+}
+
 /**
  * The layout as a folder first opens with: what was moved goes home, what was resized is its first size. The menu
  * bar is shown. A side that was showing a panel now docked on the other one shows one of its own (App.tsx).
@@ -190,8 +223,11 @@ function resetLayout() {
 		s.bottomMaximized = false;
 		s.settings.layout = { ...defaultLayout(), dock: {} };
 	});
+	// The panel that closes here was not closed by hand: that is taken for a choice, and is forgotten after.
+	flush();
 	resetOutlineActive();
 	resetPlanPaletteActive();
+	layoutWasReset();
 	if (cur.settings.menuBar === false) void switchSetting("menuBar", true, (settings) => settings.menuBar !== false);
 }
 function toggleMaximizeBottom() {
@@ -215,6 +251,14 @@ const showBottom = (view: "problems" | "output" | "terminal" | "debug", opts?: {
 		void import("./panels/Terminal").then((t) => queueMicrotask(() => t.focusActiveTerminal()));
 	}
 };
+/** A shell that starts in a folder, from the Explorer's menu. */
+export async function openTerminalIn(folder: string) {
+	const t = await import("./panels/Terminal");
+	// Asked for before the panel is there, which would otherwise start one of its own.
+	const started = t.createTerminal(undefined, baseName(folder), folder);
+	showBottom("terminal");
+	await started;
+}
 const toggleTerminal = () => {
 	const cur = snapshot(state);
 	if (!cur.workspace) return notify("Open a folder first.");
@@ -264,7 +308,7 @@ export async function copyPath(kind: "whole" | "relative" | "name", path = activ
 	// The path from the folder is kept with forward slashes; where the folder's own are the other kind, so are these.
 	const backward = Boolean(root && root.includes("\\") && !root.includes("/"));
 	const rel = root ? relativeInWorkspace(path) : path;
-	const text = kind === "relative" && root ? (backward ? rel.replace(/\//g, "\\") : rel) : path;
+	const text = kind === "relative" && root ? (backward ? rel.replace(/\//g, "\\") : rel) : shownPath(path);
 	await copyText(text, `Copied ${text}`);
 }
 
@@ -454,6 +498,24 @@ const zoom = (by: 1 | -1 | 0) => {
 	void updateScopedSetting("uiScale", target, (settings) => clampScale(settings.uiScale) === target, "interface size");
 };
 
+/**
+ * Closes what is in front. The graph, the settings, the start page and a review stand before the files: the file behind
+ * them stays. A review is left as with Esc: nothing is taken, and it asks when it was edited.
+ */
+function closeFront() {
+	const cur = snapshot(state);
+	if (cur.workspace && cur.centerView !== "editors") return setState((s) => { s.centerView = "editors"; });
+	if (leaveReview()) return;
+	const p = activePathNow();
+	if (p) void closeTab(p);
+}
+
+/** A new file of code, open with the cursor in the first field of its template. */
+const newCode = async (kind: Parameters<typeof newCodeFile>[0]) => {
+	const made = await newCodeFile(kind);
+	if (made) await tabStopsIn(canonical(made.path), made.body);
+};
+
 export const commands: Command[] = [
 	// Files and tabs
 	{ id: "new-window", label: "File: New Window", detail: "Open a new SSL Studio window", run: () => void openNewWindow() },
@@ -474,14 +536,17 @@ export const commands: Command[] = [
 	{ id: "go-to-line", label: "Go to line…", detail: "In the open file", run: () => openLinePicker() },
 	{ id: "new-untitled", label: "New untitled file", detail: "A floating buffer that stays in memory until saved", run: () => void newUntitled() },
 	{ id: "new-file", label: "New file…", detail: "In the Explorer's folder, or beside the open file", run: () => void explorerNewFile() },
+	{ id: "new-script", label: "New script…", detail: "With the house banner, beside the open script or in the code folder", run: () => void newCode("script") },
+	{ id: "new-data-source", label: "New data source…", detail: "With the house template, beside the open script or in the code folder", run: () => void newCode("datasource") },
+	{ id: "new-class", label: "New class…", detail: "With the house template, beside the open script or in the code folder", run: () => void newCode("class") },
 	{ id: "new-folder", label: "New folder…", detail: "In the Explorer's folder, or beside the open file", run: () => void explorerNewFolder() },
 	{ id: "rename-file", label: "Rename…", detail: "The Explorer's file, or the open one", run: () => void explorerRename() },
-	{ id: "trash-file", label: "Move to trash…", detail: "The Explorer's file, or the open one", run: () => void explorerDelete() },
-	{ id: "reveal-in-file-manager", label: "Reveal in File Manager", detail: "Highlight the Explorer's entry or active file in the system file manager", run: () => void explorerRevealInFileManager() },
+	{ id: "trash-file", label: `${OS.moveToBin}…`, detail: "The Explorer's file, or the open one", run: () => void explorerDelete() },
+	{ id: "reveal-in-file-manager", label: `Reveal in ${OS.fileManager}`, detail: "Highlight the Explorer's entry or active file in the system file manager", run: () => void explorerRevealInFileManager() },
 	{ id: "save", label: "Save", run: () => void save() },
 	{ id: "save-all", label: "Save all", run: () => void saveAll() },
 	{ id: "revert", label: "Revert file", detail: "Back to what is on disk", run: () => { const p = activePathNow(); if (p) void revert(p); } },
-	{ id: "close", label: "Close tab", run: () => { const p = activePathNow(); if (p) void closeTab(p); } },
+	{ id: "close", label: "Close tab", detail: "What is in front: the file, or the call graph or Settings before it", run: closeFront },
 	{ id: "close-others", label: "Close other tabs", detail: "The pinned ones stay", run: () => void closeOtherTabs() },
 	{ id: "close-right", label: "Close tabs to the right", run: () => void closeTabsToRight() },
 	{ id: "close-all", label: "Close all tabs", detail: "The pinned ones stay", run: () => void closeAllTabs() },
@@ -499,7 +564,7 @@ export const commands: Command[] = [
 	{ id: "move-tab-across", label: "Move tab to the other group", detail: "Out of this group and into the one beside it, which is made if there is none", run: sendTabAcross },
 	{ id: "split", label: "Split editor", run: split },
 	{ id: "copy-path", label: "Copy path", detail: "The open file's whole path", run: () => void copyPath("whole") },
-	{ id: "copy-relative-path", label: "Copy path in the project", detail: "The open file's path from the project's folder", run: () => void copyPath("relative") },
+	{ id: "copy-relative-path", label: "Copy path in the project", detail: "The open file's relative path, from the project's folder", run: () => void copyPath("relative") },
 	{ id: "copy-file-name", label: "Copy file name", detail: "The open file's name, without its folder", run: () => void copyPath("name") },
 	{ id: "word-wrap", label: "Toggle word wrap", detail: "Long lines wrapped at the editor's edge, or not", run: () => void switchSetting("wordWrap", !state.settings.wordWrap, (settings) => Boolean(settings.wordWrap)) },
 	{ id: "live-preview", label: "Toggle Markdown live preview", detail: "A document drawn as it is written, or as its plain text", run: () => { const next = snapshot(state).settings.livePreview === false; syncLivePreviewMode(next); void switchSetting("livePreview", next, (settings) => settings.livePreview !== false).then((ok) => { if (!ok) syncLivePreviewMode(snapshot(state).settings.livePreview !== false); }); } },
@@ -543,7 +608,6 @@ export const commands: Command[] = [
 	{ id: "copy-code-citation-excerpt", label: "Copy Markdown code citation + excerpt", detail: "Copy a Markdown code citation followed by a fenced excerpt of the selected lines", run: () => void copyCodeCitation(true) },
 	{ id: "find-in-docs", label: "Find references in Docs", detail: "Search for the selected text, word at cursor, or file stem across docs/", run: () => void findReferencesInDocs() },
 	{ id: "wrap-region", label: "Wrap in region…", detail: "The selected lines", run: () => void wrapInRegion() },
-	{ id: "insert-banner", label: "Insert file banner", run: () => insertTemplate(TEMPLATES.find((t) => t.id === "banner")!) },
 	{ id: "insert-procedure", label: "Insert procedure", run: () => insertTemplate(TEMPLATES.find((t) => t.id === "procedure")!) },
 	// The project
 	{ id: "setup-project", label: "Set up project", detail: "Settings, README, AGENTS", run: () => void setUpProject() },
@@ -613,6 +677,11 @@ export const commands: Command[] = [
 	{ id: "import-mermaid-plan", label: "Plan: Import Mermaid Flowchart as Plan…", detail: "Convert a Mermaid flowchart from the open document, the clipboard or a file into a .plan.json chart", run: () => void importMermaidPlanCommand() },
 	{ id: "git-blame-line", label: "Git: Show Line Commit & Ticket (Blame)", detail: "Show the commit, author, date, and ticket that last modified the current line", run: () => void gitBlameLineCommand() },
 	{ id: "git-switch-branch", label: "Git: Switch Branch…", detail: "Switch to another local Git branch", run: () => void gitSwitchBranchCommand() },
+	{ id: "git-fetch", label: "Git: Fetch", detail: "Ask the remote what is new, without changing any file", run: () => void gitRemoteForRepo("fetch") },
+	{ id: "git-pull", label: "Git: Pull", detail: "Bring in what the branch on the remote has", run: () => void gitRemoteForRepo("pull") },
+	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote", run: () => void gitRemoteForRepo("push") },
+	{ id: "git-amend", label: "Git: Amend Last Commit…", detail: "Add what is staged to the last commit, or change its message, while no remote has it", run: () => void gitLastCommitCommand("amend") },
+	{ id: "git-undo-commit", label: "Git: Undo Last Commit", detail: "Take the last commit back and leave its changes staged, while no remote has it", run: () => void gitLastCommitCommand("undo") },
 	{ id: "git-stash", label: "Git: Stash Changes / Pop Stash…", detail: "Stash working tree changes, pop the latest stash, or inspect saved stashes", run: () => void gitStashCommand() },
 	{ id: "project-state", label: "Project state…", detail: "Where the project stands, in plain words", run: () => void newState() },
 	{ id: "update-catalogs", label: "Update catalogs", detail: "Write each INDEX.md's list afresh", run: () => void updateCatalogs() },
@@ -843,7 +912,7 @@ export const commands: Command[] = [
 	{ id: "move-panel", label: "Move left panel to the right", detail: "The one that is open", run: () => moveActiveSidePanel("left") },
 	{ id: "move-panel-back", label: "Move right panel to the left", detail: "The one that is open", run: () => moveActiveSidePanel("right") },
 	// The agent
-	{ id: "agent-ask", label: "Ask the agent…", detail: "About the selection", run: () => void askCommand() },
+	{ id: "agent-ask", label: "Ask the agent…", detail: "About the selection, or the procedure the cursor is in", run: () => void askCommand() },
 	{ id: "attach-file-to-agent", label: "Agent: Attach active file to Agent", detail: "Attach the open workspace file to the next Agent turn context", run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); attachFileToAgent(p); } },
 	{ id: "show-in-explorer", label: "Explorer: Reveal active file in Explorer", detail: "Highlight and scroll to the open file in the Explorer tree", run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); showInExplorer(p); } },
 	{ id: "tidy", label: "Tidy file with the agent", run: () => (!snapshot(state).workspace ? notify("Open a folder first.") : (startTidy(), showPanel("agent"))) },
@@ -857,6 +926,7 @@ export const commands: Command[] = [
 	{ id: "settings-json", label: "Preferences: Open Settings (JSON)", detail: "Edit raw User or Workspace settings.json", run: () => openSettings("__json__") },
 	{ id: "agent-customizations", label: "Agent: Configure Customizations", detail: "Manage Instructions, Skills, Custom Agents, Prompts, and MCP Servers", run: () => openCustomizations() },
 	{ id: "agent-mcp", label: "Agent: Manage MCP Servers", detail: "Configure and trust local stdio or remote MCP servers", run: () => openCustomizations("mcp") },
+	{ id: "color-theme", label: "Preferences: Color Theme…", detail: "Choose light, dark or another theme for the window and the code", run: () => void chooseThemeCommand() },
 	{ id: "keyboard-shortcuts", label: "Show keyboard shortcuts…", detail: "Every command's keys, to look up and to change", run: () => openSettings("keyboard") },
 	{ id: "about", label: "About SSL Studio", detail: "Its version, and the language server's and the agent's", run: about },
 ];
@@ -968,12 +1038,12 @@ async function formatActiveDocument() {
 	const languageId = doc.model.getLanguageId();
 	if (languageId === "ssl") {
 		if (state.lsp.state !== "running") {
-			return notify("The language server is not running; restart it to format SSL files.", "error");
+			return notifyServerDown("The language server is not running; restart it to format SSL files.");
 		}
 		const editor = activeEditor();
 		if (!editor) return;
 		const before = doc.model.getAlternativeVersionId();
-		await editor.getAction("editor.action.formatDocument")?.run();
+		await saidIfSilent(editor.getAction("editor.action.formatDocument")?.run(), `${displayName(path)} is not formatted yet`);
 		if (doc.model.isDisposed() || doc.model.getAlternativeVersionId() !== before) return;
 		// Nothing changed: said, as it is for the other languages, and with the reason where the server gave one.
 		const failed = sslFormatFailure(doc.model);
@@ -1000,6 +1070,27 @@ async function formatActiveDocument() {
 	}
 }
 
+/** How long a command waits for the language server before it says that nothing has come, in milliseconds. */
+export const commandWait = { ms: 3000 };
+
+/**
+ * Waits for what a command asked of the language server, and says so when the server has gone silent: the command
+ * did nothing, and nothing told why. The notice goes when the server answers.
+ */
+async function saidIfSilent<T>(asked: T | Promise<T>, yet: string): Promise<T> {
+	const timer = setTimeout(() => {
+		session.unanswered();
+		if (session.answering) return;
+		const text = `The language server is not answering: ${yet}.`;
+		notify(text, "error", { label: "Restart", run: () => void restartLsp() }, () => (lspAnswering() ? null : text));
+	}, commandWait.ms);
+	try {
+		return await asked;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /** Applies all non-overlapping preferred `source.fixAll` edits from starlims-lsp to the active SSL file as one undoable edit. */
 export async function fixAllActiveSslDocument() {
 	const path = activePath();
@@ -1008,14 +1099,14 @@ export async function fixAllActiveSslDocument() {
 	if (isPathReadOnly(path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
 	if (doc.model.getLanguageId() !== "ssl") return notify("SSL: Fix All applies only to SSL files.");
 	if (state.lsp.state !== "running") {
-		return notify("The language server is not running; restart it to run SSL Quick Fixes.", "error");
+		return notifyServerDown("The language server is not running; restart it to run SSL Quick Fixes.");
 	}
 	const model = doc.model;
 	const version = model.getVersionId();
 	const startWsEpoch = workspaceResetEpoch();
 	let res: { edits: { range: { start: { line: number; character: number }; end: { line: number; character: number } }; newText: string }[]; fixedCount: number; cancelled?: boolean };
 	try {
-		res = await session.fixAllEdits(model);
+		res = await saidIfSilent(session.fixAllEdits(model), `nothing in ${displayName(path)} is fixed yet`);
 	} catch (err: any) {
 		const msg = String(err?.message ?? err).trim();
 		return notify(`Could not run SSL Fix All: ${msg || "the language server did not answer"}`, "error");
@@ -1085,6 +1176,12 @@ export const onOpenMenu = (open: ((index?: number) => void) | null) => (menuOpen
 export function openMenu(index?: number): boolean {
 	menuOpener?.(index);
 	return menuOpener !== null;
+}
+
+/** A lone Alt on Windows: to the menu bar and back. Not from a question or a list that is open, whose keys come first. */
+export function menuBarByAlt(): void {
+	if (modalOpen() || document.querySelector(".row-menu")) return;
+	openMenu();
 }
 
 async function toggleMenuBar() {
@@ -1435,11 +1532,12 @@ async function askCommand() {
 		if (startKey && workspaceKey(curWs) === startKey) return true;
 		return canonical(curWs.root) === canonical(startWs.root);
 	};
-	const question = await ask("Ask the agent about the selection");
+	const { codeForQuestion, codeSaid, currentAgentContext } = await import("./agent/Agent");
+	const code = await codeForQuestion();
+	if (!stillSame()) return;
+	const question = await ask(code ? `Ask the agent about ${codeSaid(code, activePath())}` : `Ask the agent. ${codeSaid(null, null)}.`);
 	if (!question || !stillSame()) return;
 	showPanel("agent");
-	const { currentAgentContext } = await import("./agent/Agent");
-	if (!stillSame()) return;
 	const ctx = currentAgentContext();
 	await askAbout(question, true, ctx.includeWork, { ticket: ctx.ticket, workOptions: ctx.workOptions });
 }
@@ -2859,6 +2957,52 @@ async function gitSwitchBranchCommand() {
 	await gitSwitchBranchForRepo();
 }
 
+/**
+ * Fetches, pulls or pushes, and asks where git stops at something only the user can say: whether to publish the
+ * branch and to which remote, whether to merge two sides that both went on, whether to pull before pushing.
+ */
+export async function gitRemoteForRepo(step: RemoteStep, explicitRepoRoot?: string, options: RemoteOptions = {}): Promise<void> {
+	const { gitWorkspaceIdentity, remoteStep } = await import("./git");
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const label = { fetch: "Fetch", pull: "Pull", push: "Push" }[step];
+	const target = await resolveGitCommandRepo(label, explicitRepoRoot, false);
+	if (!target || isStale()) return;
+	if (step === "pull" && !(await confirmDirtyFilesForGitAction("pulling", target.root, startId))) return;
+	if (isStale()) return;
+	if (await isGitRepoReadOnlyNow(target.root)) return notify(`Cannot ${step} in a read-only workspace folder.`, "error");
+	for (;;) {
+		const res = await remoteStep(step, target.root, options);
+		if (!res || isStale()) return;
+		if (res.stop === "publish") {
+			if ((await choose(`${res.message} Push it as a new branch?`, ["Publish branch"])) !== "Publish branch") return;
+			options = { ...options, publish: true };
+		} else if (res.stop === "choose") {
+			const remote = await quickPick<string>({ title: "Publish the branch to", placeholder: "Choose a remote…", items: (res.remotes ?? []).map((name) => ({ label: name, value: name, icon: "repo" as const })) });
+			if (!remote) return;
+			options = { ...options, remote };
+		} else if (res.stop === "diverged") {
+			if ((await choose(`${res.message} Merge the two?`, ["Merge"])) !== "Merge") return;
+			options = { ...options, merge: true };
+		} else if (res.stop === "behind") {
+			if ((await choose(`${res.message} Pull them first?`, ["Pull"])) !== "Pull" || isStale()) return;
+			return gitRemoteForRepo("pull", target.root);
+		} else return notify(res.message, res.ok ? "info" : "error");
+		if (isStale()) return;
+	}
+}
+
+/** Changing or undoing the last commit happens in Source control, where its message and what is staged are seen. */
+async function gitLastCommitCommand(step: "amend" | "undo") {
+	const target = await resolveGitCommandRepo(step === "amend" ? "Amend the last commit" : "Undo the last commit", undefined, false);
+	if (!target) return;
+	const root = target.root ?? state.workspace?.root;
+	if (!root) return;
+	showWorkspacePanel("git");
+	const { startAmend, undoLastCommit } = await import("./panels/Git");
+	await (step === "amend" ? startAmend(root) : undoLastCommit(root));
+}
+
 export async function gitStashForRepo(explicitRepoRoot?: string) {
 	const { bumpTreeWithoutDoubleGitPoll, gitWorkspaceIdentity, reconcileOpenTabsForRepo, refreshGit } = await import("./git");
 	const startId = gitWorkspaceIdentity();
@@ -3015,10 +3159,33 @@ export function keymap(): Record<string, string> {
 	return effectiveKeys(defaultKeysForPlatform(isMacPlatform()), state.settings.keys ?? {});
 }
 
-/** A command's shortcuts as they are shown: "Ctrl+Shift+P" (or "Cmd+Shift+P" on macOS per C3-Q1 Option A), several joined by ", ". */
+/** A command's shortcuts as Settings lists them: "Ctrl+Shift+P" (or "Cmd+Shift+P" on macOS per C3-Q1 Option A), several joined by ", ". */
+export const allKeysFor = (id: string) => {
+	const mac = isMacPlatform();
+	return keysOf(id, keymap())
+		.map((k) => displayKeyForPlatform(k, mac))
+		.join(", ");
+};
+
+/**
+ * Whether a shell key does something else while text is edited: the code editor's own (Ctrl+J joins lines), and
+ * with a document in front the Markdown editor's (Ctrl+B is bold).
+ */
+function textHasKey(key: string): boolean {
+	const shell = { map: keymap(), chosen: state.settings.keys ?? {} };
+	if (editorTakesKey([key], shell)) return true;
+	if (state.centerView !== "editors" || !isMarkdown(activePath())) return false;
+	return Object.hasOwn(markdownKeysNow(), key) || liveTakesKey([key], shell);
+}
+
+/**
+ * A command's shortcuts as a button, a menu or a list teaches them: without the keys that edit the text when they
+ * are pressed in it (ADR 0064). Settings shows those too.
+ */
 export const keysFor = (id: string) => {
 	const mac = isMacPlatform();
 	return keysOf(id, keymap())
+		.filter((k) => !textHasKey(k))
 		.map((k) => displayKeyForPlatform(k, mac))
 		.join(", ");
 };
@@ -3030,7 +3197,7 @@ export const keysFor = (id: string) => {
 export const keysShownFor = (id: string) => {
 	if (id.startsWith(EDITOR_PREFIX)) return editorKeysShown(id.slice(EDITOR_PREFIX.length));
 	const mac = isMacPlatform();
-	return [...new Set([...keysOf(id, keymap()), ...keysOf(id, markdownKeysNow())])]
+	return [...new Set([...keysOf(id, keymap()).filter((k) => !textHasKey(k)), ...keysOf(id, markdownKeysNow())])]
 		.map((k) => displayKeyForPlatform(k, mac))
 		.join(", ");
 };

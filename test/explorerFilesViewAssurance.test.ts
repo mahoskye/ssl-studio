@@ -554,7 +554,7 @@ describe("Q1 [REQ-04] — Command Palette & File menu split New file… and New 
 		const cmdSrc = readSrc("src/view/commands.ts");
 		expect(cmdSrc).toContain('id: "new-file", label: "New file…"');
 		expect(cmdSrc).toContain('id: "new-folder", label: "New folder…"');
-		expect(cmdSrc).toContain('id: "reveal-in-file-manager", label: "Reveal in File Manager"');
+		expect(cmdSrc).toContain('id: "reveal-in-file-manager", label: `Reveal in ${OS.fileManager}`');
 		expect(cmdSrc).not.toContain('label: "New file or folder…"');
 	});
 
@@ -2125,6 +2125,41 @@ describe("Cycle 2 Pass 1 Ratchets [REQ-04][REQ-05][REQ-07][REQ-11][REQ-12][REQ-1
 			expect(created).toEqual([]);
 		} finally {
 			explorerPrompts.ask = origAsk;
+			resetExplorerWorkspaceState();
+		}
+	});
+
+	test("[REQ-07] a paste takes what was copied last: in the tree, or in the system's file manager", async () => {
+		const copies: [string, string, string][] = [];
+		let clipboard: { path: string; kind: "file" | "dir" }[] | null = null;
+		let offers: string[][] = [];
+		rpcHandlers.list = (dir: string) => (dir === "/w/app/dest" ? [{ name: "Form.pdf", path: "/w/app/dest/Form.pdf", kind: "file", size: 1 }] : []);
+		rpcHandlers.files = () => [];
+		rpcHandlers.copy = (from: string, to: string) => void copies.push(["here", from, to]);
+		rpcHandlers.copyFromClipboard = (from: string, to: string) => void copies.push(["outside", from, to]);
+		rpcHandlers.filesOnClipboard = () => clipboard;
+		rpcHandlers.filesToClipboard = (paths: string[]) => (offers.push(paths), (clipboard = paths.map((path) => ({ path, kind: "file" as const }))), paths);
+		setState((s) => {
+			s.workspace = { id: "/w/app", root: "/w/app", name: "app", folders: [{ path: "/w/app", name: "app", primary: true }] };
+			s.messages = [];
+		});
+		flush();
+		const dest = { name: "dest", path: "/w/app/dest", kind: "dir" as const, size: 0 };
+		try {
+			await explorerCopy({ name: "A.ssl", path: "/w/app/A.ssl", kind: "file", size: 10 });
+			await explorerPaste(dest);
+			expect(offers).toEqual([["/w/app/A.ssl"]]);
+			expect(copies).toEqual([["here", "/w/app/A.ssl", "/w/app/dest/A.ssl"]]);
+
+			// Since then two files were copied in File Explorer. One's name is taken: nothing is written over.
+			clipboard = [{ path: "/home/lab/Form.pdf", kind: "file" }, { path: "/home/lab/Lots", kind: "dir" }];
+			copies.length = 0;
+			await explorerPaste(dest);
+			flush();
+			expect(copies).toEqual([["outside", "/home/lab/Form.pdf", "/w/app/dest/Form copy.pdf"], ["outside", "/home/lab/Lots", "/w/app/dest/Lots"]]);
+			expect(snapshot(state).messages.some((m) => m.text === "Copied 2 files and folders into dest.")).toBe(true);
+		} finally {
+			for (const name of ["copyFromClipboard", "filesOnClipboard", "filesToClipboard", "copy"]) delete rpcHandlers[name];
 			resetExplorerWorkspaceState();
 		}
 	});

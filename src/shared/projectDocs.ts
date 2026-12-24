@@ -72,12 +72,18 @@ export const REGISTRIES: readonly RegistryKind[] = [
 	{ id: "roles", file: "roles.csv", title: "Roles and access", about: "Each role, and what it may do. Roles, not people.", columns: ["role", "may do", "ticket", "status", "note"] },
 ];
 
-/** The words a status is usually one of, by what they come to: a row that is finished, under way, waiting, or set aside. */
+/** The words for work that something stands in the way of. */
+const BLOCKED = ["blocked", "on hold"];
+export const isBlocked = (status: string | undefined) => BLOCKED.includes((status ?? "").trim().toLowerCase());
+/**
+ * The words a status is usually one of, by what they come to: a row that is finished, under way, waiting, or set aside.
+ * What is blocked waits: set aside, it was struck through, and no release and no epic said that it was still open.
+ */
 const TONES: Record<string, readonly string[]> = {
 	done: ["done", "accepted", "agreed", "answered", "verified", "migrated", "closed", "resolved", "complete", "completed", "approved", "built"],
 	active: ["in progress", "doing", "started", "under way", "building", "review", "in review", "testing"],
-	waiting: ["open", "to do", "todo", "planned", "ready", "draft", "proposed", "new", "found", "pending", ""],
-	off: ["dropped", "superseded", "retired", "rejected", "blocked", "gone", "not needed", "not planned", "duplicate", "won't do", "wontfix", "cancelled", "canceled"],
+	waiting: ["open", "to do", "todo", "planned", "ready", "draft", "proposed", "new", "found", "pending", ...BLOCKED, ""],
+	off: ["dropped", "superseded", "retired", "rejected", "gone", "not needed", "not planned", "duplicate", "won't do", "wontfix", "cancelled", "canceled"],
 };
 export type Tone = "done" | "active" | "waiting" | "off";
 /** What a status comes to. A word that is none of those known is taken as under way. */

@@ -1,6 +1,7 @@
 // Health panel: split between the active document (SSL size limits, procedures,
 // findings, and file-scoped doc/schema/citation checks) and workspace-wide
 // project governance (collapsible accordions with calm, high-signal defaults).
+import { OS } from "../../shared/osWords";
 import { Icon } from "../Icon";
 import { FileMark } from "../FileMark";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
@@ -14,7 +15,7 @@ import type { AuditCitationIssue, OpenTaskItem, SchemaDriftItem, UndocumentedSch
 import { tasks } from "../../shared/tasks";
 import { descendantTickets, ticketWork } from "../../shared/workContext";
 import { backend } from "../backend";
-import { choose } from "../dialogs";
+import { choose, quickPick } from "../dialogs";
 import { docAuditData, refreshDocAudit } from "../docAudit";
 import { monaco } from "../editor/monaco";
 import { diagnostics, normalizeSeverity } from "../lsp/session";
@@ -30,7 +31,8 @@ import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox
 import { serverDown, serverSilent } from "./server";
 import { openStyleProfile } from "../StyleProfile";
 import { docs, setUpProject } from "../project";
-import { checksSummary, docChecks, mendKeepsName, type DocCheck, type LinkMend, type WikiLinkMend } from "../../shared/docChecks";
+import { releaseChecks, useReleaseChecks } from "../releaseChecks";
+import { checksSummary, docChecks, mendKeepsName, type DocCheck, type DocCheckFix, type LinkMend, type WikiLinkMend } from "../../shared/docChecks";
 import { folderParts } from "../../shared/docSections";
 import { CATALOG_AREAS, DOC_FOLDERS, isCatalog, projectDocLabel, registryTitle, toneOf } from "../../shared/projectDocs";
 import { addDatabaseRegistryRow, generateSchemaDocFromSql, mendLinks, newSchema, newTicket, recordDocApproval, updateCatalogs } from "../projectDocs";
@@ -281,7 +283,7 @@ export function isCheckFixReadOnly(check: DocCheck, docsDir: string): boolean {
 		return isHealthPathReadOnly(ticketsDir);
 	}
 	if (check.fix.kind === "catalogs") return isHealthPathReadOnly(check.path || docsDir);
-	if (check.fix.kind === "links" || check.fix.kind === "mend-wikilinks") return isHealthPathReadOnly(check.path);
+	if (check.fix.kind === "links" || check.fix.kind === "mend-wikilinks" || check.fix.kind === "choose-name") return isHealthPathReadOnly(check.path);
 	return isHealthPathReadOnly(check.fix.path);
 }
 
@@ -474,23 +476,23 @@ export function createHealthActions(deps: {
 	};
 
 	const trashOrphanAttachment = async (path: string) => {
-		if (isHealthPathReadOnly(path)) return notify("Cannot move a file inside a read-only workspace folder to trash.", "error");
+		if (isHealthPathReadOnly(path)) return notify(`Cannot move a file inside a read-only workspace folder to ${OS.bin}.`, "error");
 		const sameWorkspace = captureHealthWorkspaceGuard();
 		const root = state.workspace?.root ?? "";
 		const rel = root ? relativeInWorkspace(path).split("\\").join("/") : baseName(path);
-		const TRASH = "Move to trash";
-		if ((await choose(`Move unused attachment ${rel} to the trash?`, [TRASH], { danger: TRASH })) !== TRASH) return;
+		const TRASH = OS.moveToBin;
+		if ((await choose(`Move unused attachment ${rel} to ${OS.theBin}?`, [TRASH], { danger: TRASH })) !== TRASH) return;
 		if (!sameWorkspace()) return;
-		if (isHealthPathReadOnly(path)) return notify("Cannot move a file inside a read-only workspace folder to trash.", "error");
+		if (isHealthPathReadOnly(path)) return notify(`Cannot move a file inside a read-only workspace folder to ${OS.bin}.`, "error");
 		try {
 			await backend.trash(path);
 			if (!sameWorkspace()) return;
 			fileRemoved(path);
 			setState((s) => { s.treeVersion += 1; });
 			refreshDocAudit();
-			notify(`Moved unused attachment ${baseName(path)} to trash.`);
+			notify(`Moved unused attachment ${baseName(path)} to ${OS.bin}.`);
 		} catch (e: any) {
-			notify(`Could not move to trash: ${e?.message ?? e}`, "error");
+			notify(`Could not move to ${OS.bin}: ${e?.message ?? e}`, "error");
 		}
 	};
 
@@ -498,10 +500,10 @@ export function createHealthActions(deps: {
 		const list = deps.filteredOrphans().filter((p) => !isHealthPathReadOnly(p));
 		if (!list.length) return;
 		const sameWorkspace = captureHealthWorkspaceGuard();
-		const TRASH_ALL = `Trash ${list.length} unused`;
+		const TRASH_ALL = `${OS.binVerb} ${list.length} unused`;
 		const preview = list.slice(0, 4).map(baseName).join(", ") + (list.length > 4 ? ` and ${list.length - 4} more` : "");
 		const picked = await choose(
-			`Move ${count(list.length, "unused attachment")} (${preview}) to the trash?`,
+			`Move ${count(list.length, "unused attachment")} (${preview}) to ${OS.theBin}?`,
 			[TRASH_ALL],
 			{ danger: TRASH_ALL },
 		);
@@ -512,7 +514,7 @@ export function createHealthActions(deps: {
 			if (!sameWorkspace()) break;
 			if (isHealthPathReadOnly(p)) {
 				failed++;
-				notify(`Cannot move ${baseName(p)} to trash: folder is read-only.`, "error");
+				notify(`Cannot move ${baseName(p)} to ${OS.bin}: folder is read-only.`, "error");
 				continue;
 			}
 			try {
@@ -523,23 +525,34 @@ export function createHealthActions(deps: {
 			} catch (e: any) {
 				if (!sameWorkspace()) break;
 				failed++;
-				notify(`Could not move ${baseName(p)} to trash: ${e?.message ?? e}`, "error");
+				notify(`Could not move ${baseName(p)} to ${OS.bin}: ${e?.message ?? e}`, "error");
 			}
 		}
 		if (!sameWorkspace()) return;
 		if (trashed) {
 			setState((s) => { s.treeVersion += 1; });
 			refreshDocAudit();
-			notify(`Moved ${count(trashed, "unused attachment")} to trash${failed ? ` (${failed} failed)` : ""}.`);
+			notify(`Moved ${count(trashed, "unused attachment")} to ${OS.bin}${failed ? ` (${failed} failed)` : ""}.`);
 		}
 	};
 
-	const mendWikiLinks = async (path: string, all: WikiLinkMend[]) => {
+	/** Asks which of the documents of that name a link means, and writes the name that is that one's alone. */
+	const chooseName = async (path: string, fix: Extract<DocCheckFix, { kind: "choose-name" }>) => {
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		const instead = await quickPick<string>({
+			title: `What [[${fix.name}]] means in ${baseName(path)}`,
+			placeholder: "Choose a document…",
+			items: fix.choices.map((name, at) => ({ label: name, value: name, icon: "file" as const, ...(at === 0 ? { detail: "Where the link leads now" } : {}) })),
+		});
+		if (!instead || !sameWorkspace()) return;
+		await mendWikiLinks(path, fix.places.map((place) => ({ ...place, name: fix.name, instead })), true);
+	};
+	const mendWikiLinks = async (path: string, all: WikiLinkMend[], chosen = false) => {
 		if (isHealthPathReadOnly(path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
 		const sameWorkspace = captureHealthWorkspaceGuard();
 		// A mend that gives a link another note's name is a guess: `[[Release 2.1 notes]]` may be a note not written
 		// yet, and not a slip for `Release-2.0-notes`. It is shown, old name and new, and made only on the person's word.
-		const { moved, guessed } = splitWikiMends(all);
+		const { moved, guessed } = chosen ? { moved: all, guessed: [] } : splitWikiMends(all);
 		let mends = all;
 		if (guessed.length) {
 			const REWRITE = guessed.length === 1 ? "Rewrite link" : `Rewrite ${guessed.length} links`;
@@ -701,6 +714,7 @@ export function createHealthActions(deps: {
 		trashOrphanAttachment,
 		trashAllOrphans,
 		mendWikiLinks,
+		chooseName,
 		fixReciprocalAdr,
 		runRecordApproval,
 		mendAllBrokenLinks,
@@ -767,7 +781,8 @@ export function Health() {
 	/** What the tickets, specs, knowledge base and registries need from someone. */
 	// A schema folder that is the project's own folder is no folder of descriptions: it has no catalog to ask for.
 	const areas = () => CATALOG_AREAS.filter((area) => area !== "schema" || folderParts(state.project?.schema ?? "schema").length > 0);
-	const checks = createMemo(() => docChecks(docs(), areas()));
+	useReleaseChecks(() => healthScope() === "project");
+	const checks = createMemo(() => [...releaseChecks(), ...docChecks(docs(), areas())]);
 	const auditResult = docAuditData;
 	const citationIssues = () => auditResult().citationIssues ?? [];
 	const orphanAttachments = () => auditResult().unusedAttachments;
@@ -1095,6 +1110,7 @@ export function Health() {
 		trashOrphanAttachment,
 		trashAllOrphans,
 		mendWikiLinks,
+		chooseName,
 		fixReciprocalAdr,
 		runRecordApproval,
 		mendAllBrokenLinks,
@@ -1297,7 +1313,7 @@ export function Health() {
 		const sameWorkspace = captureHealthWorkspaceGuard();
 		const PREVIEW = "Preview image";
 		const SHOW = "Show in the Explorer";
-		const TRASH = "Move to trash…";
+		const TRASH = `${OS.moveToBin}…`;
 		const inWs = isInsideWorkspace(imgPath);
 		const items: RowMenuEntry[] = [
 			PREVIEW,
@@ -1323,7 +1339,9 @@ export function Health() {
 				? asksFirst(check)
 					? "Mend…"
 					: "Mend"
-				: check.fix?.kind === "reciprocal-adr"
+				: check.fix?.kind === "choose-name"
+					? "Choose…"
+					: check.fix?.kind === "reciprocal-adr"
 					? `Add ${check.fix.field}`
 					: check.fix?.kind === "record-approval"
 						? "Approve…"
@@ -1345,7 +1363,9 @@ export function Health() {
 					? mendTitle(check.fix.mends)
 					: check.fix?.kind === "mend-wikilinks"
 						? wikiMendTitle(check.fix.mends)
-						: check.fix?.kind === "reciprocal-adr"
+						: check.fix?.kind === "choose-name"
+							? `Say which document [[${check.fix.name}]] means, and write its exact name`
+							: check.fix?.kind === "reciprocal-adr"
 							? `Add ${check.fix.field}: ${check.fix.value} to ${baseName(check.fix.path)}`
 							: check.fix?.kind === "record-approval"
 								? `Record approval metadata on ${baseName(check.fix.path)}`
@@ -1356,6 +1376,7 @@ export function Health() {
 		else if (check.fix.kind === "ticket") void newTicket(check.fix.key, check.fix.related);
 		else if (check.fix.kind === "links") void mendLinks(check.path, check.fix.mends);
 		else if (check.fix.kind === "mend-wikilinks") void mendWikiLinks(check.path, check.fix.mends);
+		else if (check.fix.kind === "choose-name") void chooseName(check.path, check.fix);
 		else if (check.fix.kind === "reciprocal-adr") void fixReciprocalAdr(check.fix);
 		else if (check.fix.kind === "record-approval") void runRecordApproval(check.fix.path);
 	};
@@ -1374,7 +1395,9 @@ export function Health() {
 						? mendTitle(check.fix.mends)
 						: check.fix?.kind === "mend-wikilinks"
 							? wikiMendTitle(check.fix.mends)
-							: check.fix?.kind === "reciprocal-adr"
+							: check.fix?.kind === "choose-name"
+								? `Choose what [[${check.fix.name}]] means…`
+								: check.fix?.kind === "reciprocal-adr"
 								? `Add ${check.fix.field}: ${check.fix.value}`
 								: check.fix?.kind === "record-approval"
 									? "Record approval…"
@@ -2562,10 +2585,10 @@ export function Health() {
 									<button
 										type="button"
 										class="link health-sec-action"
-										title={`Move all ${filteredOrphans().filter((p) => !isHealthPathReadOnly(p)).length} writable unused attachments to the trash`}
+										title={`Move all ${filteredOrphans().filter((p) => !isHealthPathReadOnly(p)).length} writable unused attachments to ${OS.theBin}`}
 										onClick={() => void trashAllOrphans()}
 									>
-										Trash all…
+										{OS.binVerb} all…
 									</button>
 								</Show>
 							}
@@ -2577,7 +2600,7 @@ export function Health() {
 											class="check-row health-row clickable"
 											key={imgPath}
 											label={baseName(imgPath)}
-											title={`Unused attachment ${relativeInWorkspace(imgPath)}. Click to preview${isHealthPathReadOnly(imgPath) ? "." : "; Delete moves to trash."}`}
+											title={`Unused attachment ${relativeInWorkspace(imgPath)}. Click to preview${isHealthPathReadOnly(imgPath) ? "." : `; Delete moves to ${OS.bin}.`}`}
 											onActivate={() => void openFile(imgPath)}
 											onMenu={(at) => void orphanMenu(imgPath, at)}
 											onKey={(e) => {
@@ -2596,10 +2619,10 @@ export function Health() {
 														type="button"
 														class="link"
 														tabindex={-1}
-														title={`Move ${baseName(imgPath)} to trash (Delete)`}
+														title={`Move ${baseName(imgPath)} to ${OS.bin} (Delete)`}
 														onClick={(e) => (e.stopPropagation(), void trashOrphanAttachment(imgPath))}
 													>
-														Trash
+														{OS.binVerb}
 													</button>
 												</span>
 											</Show>

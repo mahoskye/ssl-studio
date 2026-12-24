@@ -1,6 +1,7 @@
 import type { Table } from "./csv";
 import { marked, type Token, type Tokens } from "marked";
 import { adfToMarkdown, isAdf } from "./adf";
+import { withFenceClosed } from "./catalog";
 import { htmlToMarkdown } from "./htmlToMarkdown";
 import { ticketKey } from "./projectDocs";
 import { wikiToMarkdown } from "./wikiMarkup";
@@ -14,6 +15,111 @@ export { htmlToMarkdown };
 // what was asked. People are left out on purpose: who reported a ticket and who
 // it is assigned to are not what the work is, and a project's folder is often
 // shared more widely than the ticket system.
+
+/** What was said of a ticket, and when, as the export writes it. Not by whom (ADR 0014, 0066). */
+/** `who` is there only where names were asked for (the setting `importCommentNames`). */
+export type TicketComment = { when?: string; who?: string; text: string };
+
+const LIST_ITEM = /^(\s*)(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)$/;
+const HEADING = /^\s{0,3}(#{1,6})\s+\S/;
+const FENCE = /^\s*(`{3,}|~{3,})/;
+/** A line that is its own kind of text, and no criterion: a heading, a row of a table, a quote. */
+const OTHER_TEXT = /^\s{0,3}(?:#{1,6}\s|\||>)/;
+
+/** Which lines are of a code sample, its marks with it: the one that opens it, and the rest. */
+function fencedLines(lines: readonly string[]): ("" | "opens" | "in")[] {
+	let mark = "";
+	return lines.map((line) => {
+		const fence = FENCE.exec(line)?.[1];
+		if (!mark) {
+			mark = fence ?? "";
+			return fence ? "opens" : "";
+		}
+		if (fence && fence[0] === mark[0] && fence.length >= mark.length && line.trim() === fence) mark = "";
+		return "in";
+	});
+}
+
+/**
+ * Acceptance criteria as a list to tick: each item of a list, or each line where there is no list. Whatever is no
+ * criterion stays as it is written, where it is: what a list is introduced with, a heading, code, a table. No word
+ * is left out, since a column of criteria is kept nowhere else.
+ */
+export function asChecklist(text: string): string {
+	const lines = text.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd().split(/\r?\n/);
+	const code = fencedLines(lines);
+	const listed = lines.some((line, i) => !code[i] && LIST_ITEM.test(line));
+	const out: string[] = [];
+	/** How far the list at hand is set in; null outside of one. */
+	let base: number | null = null;
+	/** Whether the last item is one under another. */
+	let under = false;
+	let empty = false;
+	const push = (line: string, apart: boolean) => {
+		if (out.length && (apart || empty)) out.push("");
+		out.push(line);
+	};
+	const width = (space: string) => space.replace(/\t/g, "    ").length;
+	lines.forEach((line, i) => {
+		// Within a sample every line is kept, the empty ones too.
+		if (code[i] === "in") return void out.push(line);
+		if (!line.trim()) return void (empty = true);
+		const set = width(/^\s*/.exec(line)![0]);
+		const item = code[i] ? null : LIST_ITEM.exec(line);
+		if (item) {
+			const first = base === null;
+			base ??= set;
+			empty = false;
+			under = set > base + 1;
+			if (under) push(`${" ".repeat(set - base)}- ${item[2]}`, false);
+			else push(`- [ ] ${item[2]}`, first);
+		} else if (base !== null && (set > base || (!empty && !code[i] && !OTHER_TEXT.test(line)))) {
+			// It goes on with the item above it, right under it or after an empty line and set in.
+			push(code[i] ? line : `${" ".repeat(under ? Math.max(2, set - base) : 2)}${line.trim()}`, false);
+		} else if (!listed && !code[i] && !OTHER_TEXT.test(line)) {
+			// Each line is one, but for the rest of a long one that was broken off.
+			const above = out[out.length - 1] ?? "";
+			if (!empty && above.length > 60 && /^\s*\p{Ll}/u.test(line)) out[out.length - 1] = `${above} ${line.trim()}`;
+			else {
+				empty = false;
+				push(`- [ ] ${line.trim()}`, Boolean(out.length) && !above.startsWith("- [ ] "));
+			}
+		} else {
+			// Under the ticket's own heading, so no higher than it.
+			push(line.replace(/^\s{0,3}#{1,2}(?=\s)/, "###"), base !== null || (!listed && out[out.length - 1]?.startsWith("- [ ] ") === true) || HEADING.test(out[out.length - 1] ?? ""));
+			base = null;
+		}
+		empty = false;
+	});
+	return out.join("\n");
+}
+
+/**
+ * What a description lists under "Acceptance criteria", as a list to tick; nothing where it has no such list. What
+ * introduces the list comes with it, and under a heading so do the lists under the headings below that one.
+ */
+export function acceptanceIn(description: string): string {
+	const lines = description.split(/\r?\n/);
+	const code = fencedLines(lines);
+	const rankOf = (at: number) => (code[at] ? 0 : (HEADING.exec(lines[at] ?? "")?.[1]?.length ?? 0));
+	const head = lines.findIndex((line, i) => !code[i] && /^\s*(?:#{1,6}\s+)?[*_]{0,3}(?:acceptance criteria|definition of done)[*_]{0,3}\s*:?\s*[*_]{0,3}\s*$/i.test(line));
+	if (head < 0) return "";
+	const rank = rankOf(head);
+	/** The last line of the last item so far. */
+	let last = 0;
+	for (let at = head + 1; at < lines.length; at++) {
+		const line = lines[at]!;
+		if (!code[at] && !line.trim()) continue;
+		const heading = rankOf(at);
+		if (heading && !(rank && heading > rank)) break;
+		const item = !code[at] && LIST_ITEM.test(line);
+		const goesOn = last > 0 && (code[at] === "in" || /^\s/.test(line) || (last === at - 1 && !heading));
+		if (item || goesOn) last = at;
+		// Text after the list ends it, but for what introduces the next one.
+		else if (last && !heading && !/:\s*[*_]*\s*$/.test(line)) break;
+	}
+	return last ? asChecklist(lines.slice(head + 1, last + 1).join("\n")) : "";
+}
 
 export type ImportedTicket = {
 	key: string;
@@ -40,6 +146,8 @@ export type ImportedTicket = {
 	description: string;
 	/** Optional acceptance criteria column (e.g. Azure DevOps), rendered under "What done looks like". */
 	acceptanceCriteria?: string;
+	/** The oldest first, as far as the export says. */
+	comments?: TicketComment[];
 };
 
 export type Imported = {
@@ -126,8 +234,22 @@ const LOOKS_ADO_HTML_RE = /^\s*<(?:div|p|ul|ol|table|span|br|h[1-6]|strong|b|em|
  * A description as Markdown. One from a system of the Jira kind is in that
  * system's wiki markup, and is turned into Markdown; Azure DevOps HTML cells
  * are converted to Markdown; Markdown bodies (including inline HTML blocks) are preserved.
+ * What it leaves open is closed, a code fence or an HTML comment: the rest of the ticket was part of it.
  */
-const described = (text: string, wiki: boolean, allowHtml = false) => {
+const described = (text: string, wiki: boolean, allowHtml = false) => withTagClosed(withFenceClosed(asMarkdown(text, wiki, allowHtml)));
+/** The kinds of HTML that do not end at a blank line, and so run on until they are closed. */
+function withTagClosed(text: string): string {
+	if (!/^ {0,3}<(?:!--|pre|script|style|textarea)/im.test(text)) return text;
+	try {
+		const last = marked.lexer(text).findLast((token) => token.type !== "space");
+		const open = last?.type === "html" ? /^ {0,3}<(!--|(?:pre|script|style|textarea)\b)/i.exec(last.raw)?.[1] : undefined;
+		const end = open === "!--" ? "-->" : `</${open}>`;
+		return open && !last!.raw.toLowerCase().includes(end.toLowerCase()) ? `${text.trimEnd()}\n${end}` : text;
+	} catch {
+		return text;
+	}
+}
+const asMarkdown = (text: string, wiki: boolean, allowHtml: boolean) => {
 	if (!text) return "";
 	if (wiki) return wikiToMarkdown(text);
 	if (allowHtml && LOOKS_ADO_HTML_RE.test(text) && !/^ {0,3}#{1,6}\s/m.test(text)) return underSections(htmlToMarkdown(text));
@@ -211,8 +333,58 @@ function underSections(text: string): string {
 const SHOUTED = new Set(["OPEN", "CLOSED", "REOPENED", "MERGED", "COMPLETED", "NOT_PLANNED", "DUPLICATE", "DRAFT"]);
 const stated = (status: string) => (SHOUTED.has(status) ? status.toLowerCase().replace(/_/g, " ") : status);
 
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+/** A comment's day and time as "2026-12-21 16:12" where it can only be read one way; otherwise as it was written. */
+function commentTime(raw: string): string | undefined {
+	const said = clean(raw).replace(/\s+/g, " ");
+	const iso = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}))?/.exec(said);
+	if (iso) return [iso[1], iso[2]].filter(Boolean).join(" ");
+	const jira = /^(\d{1,2})\/([a-z]{3})\/(\d{2}|\d{4}) (\d{1,2}):(\d{2})(?: ([ap])m)?$/i.exec(said);
+	const month = jira ? MONTHS.indexOf(jira[2]!.toLowerCase()) + 1 : 0;
+	if (!jira || !month) return said || undefined;
+	const hour = (Number(jira[4]) % (jira[6] ? 12 : 24)) + (jira[6]?.toLowerCase() === "p" ? 12 : 0);
+	const two = (n: number | string) => String(n).padStart(2, "0");
+	return `${jira[3]!.length === 2 ? `20${jira[3]}` : jira[3]}-${two(month)}-${two(jira[1]!)} ${two(hour)}:${jira[5]}`;
+}
+
+/** A day as any export writes it: "21/Dec/26", "2026-12-21", "12/21/26", "21.12.2026", "Dec 21, 2026". */
+const DAY = /^\s*(?:\d{1,4}([-/. ])(?:\d{1,2}|\p{L}{3,}\.?)\1\d{1,4}|\p{L}{3,}\.? \d{1,2},? \d{4})\b/u;
+
+/**
+ * A comment in a cell of a table: "day and time;who;what". Who is left out unless `names`. A cell that is not of that
+ * form is not read: what is in it, and whether it names someone, cannot be told.
+ */
+function commentInCell(cell: string, names: boolean): TicketComment | null {
+	const found = /^([^;\n]*\d[^;\n]*);([^;\n]*);([\s\S]+)$/.exec(cell);
+	const text = found && DAY.test(found[1]!) ? described(clean(found[3]), true) : "";
+	return text ? { when: commentTime(found![1]!), ...(names ? writtenBy(found![2]) : {}), text } : null;
+}
+
+/** A name as it is written beside a comment's time: on one line, and with nothing in it that Markdown reads. */
+const writtenBy = (raw: unknown): { who?: string } => {
+	const who = clean(flat(raw)).replace(/[*_`[\]<>\\]/g, "").replace(/\s+/g, " ").trim();
+	return who ? { who } : {};
+};
+
+/** The comments an API gives with an issue: a list, or an object that holds one. */
+function commentsInJson(value: unknown, wiki: boolean, names: boolean): TicketComment[] {
+	const list = Array.isArray(value) ? value : value && typeof value === "object" ? (value as { comments?: unknown }).comments : null;
+	if (!Array.isArray(list)) return [];
+	return list.flatMap((entry) => {
+		const comment = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+		const text = described(clean(flat(comment.body ?? comment.text)), wiki && typeof comment.body === "string");
+		const when = commentTime(String(comment.created ?? comment.createdAt ?? comment.created_at ?? ""));
+		const author = comment.author ?? comment.user ?? comment.createdBy;
+		const by = author && typeof author === "object" ? ((author as Record<string, unknown>).displayName ?? (author as Record<string, unknown>).name) : author;
+		return text ? [{ ...(when ? { when } : {}), ...(names ? writtenBy(by) : {}), text }] : [];
+	});
+}
+
+/** `names`: the name of who wrote a comment comes in with it (ADR 0066). */
+export type ImportOptions = { names?: boolean };
+
 /** The tickets in a table: one for each row that has a key and a title. */
-export function ticketsFromTable(table: Table): Imported {
+export function ticketsFromTable(table: Table, { names = false }: ImportOptions = {}): Imported {
 	const key = column(table, ["issue key", "key", "ticket", "work item id", "id", "number", "issue id"]);
 	const title = column(table, ["summary", "title", "subject", "name"]);
 	if (key < 0 || title < 0) return { tickets: [], skipped: table.rows.length, problem: `It has no column for a ticket's ${key < 0 ? "key (Issue key, Key, ID)" : "title (Summary, Title)"}.` };
@@ -229,6 +401,7 @@ export function ticketsFromTable(table: Table): Imported {
 	const tagCols = allColumns(table, ["labels", "label", "tags", "tag", "components", "component", "component/s"]);
 	const description = column(table, ["description", "details", "body"]);
 	const acceptance = column(table, ["acceptance criteria", "definition of done"]);
+	const commentCols = allColumns(table, ["comment"]);
 	const source = column(table, ["url", "issue url", "link"]);
 	// What a ticket is part of, the nearest first: its parent, then the larger piece of work it belongs to. An export
 	// has a column for each, most of them empty in any one row.
@@ -263,6 +436,7 @@ export function ticketsFromTable(table: Table): Imported {
 			.find(Boolean);
 		const priority = at(priorityCol).replace(/\s+/g, " ") || undefined;
 		const tags = normalizeImportTags(tagCols.map((ci) => at(ci)).filter(Boolean));
+		const comments = commentCols.flatMap((ci) => commentInCell(at(ci), names) ?? []);
 		tickets.push({
 			key: own,
 			title: at(title).replace(/\s+/g, " "),
@@ -278,6 +452,7 @@ export function ticketsFromTable(table: Table): Imported {
 			...(blockedBy.length ? { blockedBy } : {}),
 			description: described(at(description), wiki, !wiki),
 			...(ac ? { acceptanceCriteria: ac } : {}),
+			...(comments.length ? { comments } : {}),
 		});
 	}
 	return { tickets, skipped };
@@ -324,7 +499,7 @@ const browseLink = (self: unknown, key: string) => {
  * them, or an object with a list under `issues`. An issue has a `key` and its
  * `fields` (or the fields beside the key).
  */
-export function ticketsFromJson(value: unknown): Imported {
+export function ticketsFromJson(value: unknown, { names = false }: ImportOptions = {}): Imported {
 	const list = Array.isArray(value) ? value : value && typeof value === "object" && Array.isArray((value as { issues?: unknown }).issues) ? (value as { issues: unknown[] }).issues : value && typeof value === "object" ? [value] : [];
 	if (!list.length) return { tickets: [], skipped: 0, problem: "It holds no issues: neither a list, nor an object with a key or a list named issues." };
 	const tickets: ImportedTicket[] = [];
@@ -420,6 +595,8 @@ export function ticketsFromJson(value: unknown): Imported {
 			...collectTagStrings(fields.components),
 		]);
 
+		const comments = commentsInJson(fields.comment ?? fields.comments ?? issue.comments, fields !== issue, names);
+
 		tickets.push({
 			key: own,
 			title,
@@ -436,16 +613,17 @@ export function ticketsFromJson(value: unknown): Imported {
 			// An API of the Jira kind gives the fields under "fields", and a description that is text in its wiki markup.
 			// What was asked is under one name or another: "description", or an issue's "body".
 			description: described(clean(flat(fields.description ?? fields.body ?? fields.details)), typeof fields.description === "string" && fields !== issue),
+			...(comments.length ? { comments } : {}),
 		});
 	}
 	return { tickets, skipped, ...(pulls ? { pulls } : {}) };
 }
 
 /** What an import came to, in a sentence. */
-export function importSummary(counts: { made: number; updated: number; same: number; skipped: number; pulls?: number }): string {
+export function importSummary(counts: { made: number; updated: number; same: number; kept?: number; skipped: number; pulls?: number }): string {
 	const n = (count: number, what: string) => (count ? `${count} ${what}` : "");
-	const parts = [n(counts.made, "new"), n(counts.updated, "updated"), n(counts.same, "as they were")].filter(Boolean);
-	const total = counts.made + counts.updated + counts.same;
+	const parts = [n(counts.made, "new"), n(counts.updated, "updated"), n(counts.same, "as they were"), n(counts.kept ?? 0, "kept as yours, where the export differs")].filter(Boolean);
+	const total = counts.made + counts.updated + counts.same + (counts.kept ?? 0);
 	const pulls = counts.pulls ? ` ${counts.pulls} pull ${counts.pulls === 1 ? "request was" : "requests were"} passed over: a change is not a ticket.` : "";
 	if (!total) return `${counts.skipped ? `No tickets: ${counts.skipped} ${counts.skipped === 1 ? "row has" : "rows have"} no key or no title.` : "No tickets there."}${pulls}`;
 	return `${total} ${total === 1 ? "ticket" : "tickets"}: ${parts.join(", ")}.${counts.skipped ? ` ${counts.skipped} without a key or a title ${counts.skipped === 1 ? "was" : "were"} passed over.` : ""}${pulls}`;

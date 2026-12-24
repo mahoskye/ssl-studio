@@ -20,7 +20,7 @@ export const isPlanChartActive = (): boolean => {
 };
 
 export type Side = "left" | "right";
-export const PANELS: { id: PanelId; icon: string; title: string; home: Side; when?: () => boolean }[] = [
+export const PANELS: { id: PanelId; icon: string; title: string; home: Side; when?: () => boolean; needs?: string }[] = [
 	// Every icon is a named Codicon from ICON (checked against Monaco's codiconsLibrary.js).
 	{ id: "explorer", icon: ICON.files, title: "Explorer", home: "left" },
 	{ id: "docs", icon: ICON.library, title: "Docs: README, AGENTS and the project's documents", home: "left" },
@@ -29,6 +29,7 @@ export const PANELS: { id: PanelId; icon: string; title: string; home: Side; whe
 		icon: ICON["list-tree"],
 		title: "Document outline: headings, regions and procedures of the open file",
 		home: "right",
+		needs: "open a script or a document first",
 		when: () => {
 			void state.kindVersion;
 			if (state.centerView !== "editors") return false;
@@ -44,6 +45,7 @@ export const PANELS: { id: PanelId; icon: string; title: string; home: Side; whe
 		icon: ICON["symbol-color"],
 		title: "Palette: templates, callouts, plan shapes, or call graph controls",
 		home: "left",
+		needs: "open a script, a document, a plan or the call graph first",
 		when: () => {
 			void state.kindVersion;
 			if (state.centerView === "graph") return true;
@@ -71,6 +73,9 @@ export const isPanelAvailable = (id: PanelId): boolean => {
 	return panel?.when ? panel.when() : true;
 };
 
+/** The panels of a side of the bar, whatever is open: a button that came and went moved those below it under the hand. */
+export const railPanels = (side: Side) => PANELS.filter((p) => sideOf(p.id) === side);
+
 const sideOfFrom = (src: typeof state, id: PanelId): Side => src.settings.layout.dock?.[id] ?? PANELS.find((p) => p.id === id)!.home;
 export const sideOf = (id: PanelId): Side => sideOfFrom(state, id);
 const viewKey = (side: Side) => (side === "left" ? "leftView" : "rightView");
@@ -82,6 +87,13 @@ const [lastShown, setLastShown] = createSignal<Side>("left");
 const [crowded, setCrowded] = createSignal<{ left: boolean; right: boolean }>({ left: false, right: false }, { equals: (a, b) => a.left === b.left && a.right === b.right });
 /** True when the window cannot fit both left and right panels beside the editor (narrow layout). */
 const [narrowPanels, setNarrowPanels] = createSignal(false);
+/** True when both panels would leave a document less than `READ_MIN`: nothing opens by itself then. */
+const [tight, setTight] = createSignal(false);
+export { setTight };
+/** How often the layout was put back: each time, the panels that open by themselves are looked at anew (App.tsx). */
+const [layoutResets, setLayoutResets] = createSignal(0);
+export { layoutResets };
+export const layoutWasReset = () => setLayoutResets((n) => n + 1);
 /** A right-docked panel temporarily hosted inside the left island slot during narrow layout (ADR 0027). */
 const [narrowHosted, setNarrowHosted] = createSignal<PanelId | null>(null);
 export { lastShown, narrowHosted, narrowPanels, setCrowded, setNarrowHosted, setNarrowPanels };
@@ -101,18 +113,32 @@ const activeWorkspaceMemoryKey = () => {
 
 /** Remembered active/inactive preference for Document outline ("objects"), defaulting to active. */
 let outlineMemory: OutlineMemory = { active: true, before: null };
+/** Whether the user opened it: beside a document it opens by itself (its Info is there), beside code only when asked for. */
+let outlineAsked = false;
+/**
+ * Whether the Document outline opens by itself for what is in front. Code opens alone (ADR 0067): its outline is in
+ * the Explorer already, and the panel took a third of the window to show it again. In a window with no room to read
+ * a document between two panels, so does a document.
+ */
+export const outlineOpensHere = (): boolean => isPanelAvailable("objects") && ((!tight() && activeDoc()?.model.getLanguageId() === "markdown") || outlineAsked);
 export const getOutlineMemory = () => outlineMemory;
 export const setOutlineMemory = (next: OutlineMemory) => (outlineMemory = next);
 export function loadOutlineMemory(root: string | undefined) {
-	outlineMemory = { active: parseOutlineActive(root ? recall(outlineKey(root)) : null), before: null };
+	const stored = root ? recall(outlineKey(root)) : null;
+	outlineMemory = { active: parseOutlineActive(stored), before: null };
+	outlineAsked = stored === "on";
 }
 export function recordOutlineActive(active: boolean, before?: SideSnapshot | null) {
 	outlineMemory = active ? { active: true, before: before !== undefined ? before : outlineMemory.before } : observeOutlineState(false, outlineMemory);
+	outlineAsked = active;
 	const key = activeWorkspaceMemoryKey();
 	if (key) remember(outlineKey(key), formatOutlineActive(outlineMemory.active));
 }
 export function resetOutlineActive() {
-	recordOutlineActive(true, null);
+	outlineMemory = { active: true, before: null };
+	outlineAsked = false;
+	const key = activeWorkspaceMemoryKey();
+	if (key) remember(outlineKey(key), "");
 }
 
 /** Remembered active/inactive preference for Plan Palette ("palette" when viewing a plan chart), defaulting to active. */
@@ -135,6 +161,7 @@ onWorkspaceFullReset(() => {
 	// Reset synchronously before state.workspace switches to the next workspace so stale `before` snapshots
 	// or old-workspace "off" preferences never bleed across same-Primary reloads or multi-root switches (C3-10).
 	outlineMemory = { active: true, before: null };
+	outlineAsked = false;
 	planPaletteMemory = { active: true, before: null };
 });
 

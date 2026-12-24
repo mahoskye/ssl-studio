@@ -3,7 +3,7 @@
 - **Status:** `Active`
 - **Area:** `src/shared/workspaceFile.ts`, `src/bun/workspaceCollection.ts`, `src/bun/backend.ts`, `src/bun/settings.ts`, `src/bun/index.ts`, `src/view/`
 - **Last Verified:** `2026-12-08`
-- **Related Docs:** [ADR 0056](../adr/0056-multi-root-workspaces.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0022](../adr/0022-source-control-is-the-users-own-git-and-stays-on-this-machine.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0042](../adr/0042-closing-keeps-unsaved-work-and-asks-nothing.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0053](../adr/0053-settings-editor-and-agent-customizations.md), [ADR 0055](../adr/0055-pluggable-debugger-and-data-source-runner.md)
+- **Related Docs:** [ADR 0056](../adr/0056-multi-root-workspaces.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0022](../adr/0022-source-control-is-the-users-own-git.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0042](../adr/0042-closing-keeps-unsaved-work-and-asks-nothing.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0053](../adr/0053-settings-editor-and-agent-customizations.md), [ADR 0055](../adr/0055-pluggable-debugger-and-data-source-runner.md)
 
 ---
 
@@ -16,7 +16,7 @@
 - Distributing project governance (`project.toml`, Tickets, Specs, Schema, catalogs, or Agent Customizations) across multiple roots; governance stays single-owner in the Primary folder.
 - Modifying OS filesystem permissions (`chmod`/`attrib`); Read-Only is an IDE-enforced lock that leaves files untouched on disk.
 - Per-tab isolated backends in the browser host (browser tabs share one host backend and reconcile cleanly on `workspaceChanged`).
-- Git network operations (fetch/pull/push); Source Control remains strictly local per ADR 0022.
+- Fetching, pulling or pushing all repositories at once; each repository has its own button (ADR 0022).
 
 ---
 
@@ -48,6 +48,7 @@ Observable, testable requirements backed by ADR 0056, ADR 0032, and confirmed us
 | `REQ-20` | Terminal per root | Terminal `+` menu | Defaults cwd to Primary; offers `New Terminal in <folder>` per root in multi-root. |
 | `REQ-21` | Primary RO surfaces | Lock Primary root | Disables Docs/Health/Customizations/Style Profile/Tidy/palette writes while reads stay open. |
 | `REQ-22` | Multi-root Agent | Attach / Review | Attaches files from any root using `<folder>/` labels; blocks Review accept/Tidy on RO targets. |
+| `REQ-23` | One window a folder | Open, second start | A folder open in a window is not opened in another; that window comes to the front (ADR 0072). |
 
 **Behavioral details:**
 - For `REQ-01` and `REQ-05`, Welcome, `File → Open Recent`, and Command Palette `Open Recent` render saved workspace files as `<stem> (Workspace)` with a workspace badge/icon and open them via `openWorkspaceFile`. In browser host (`!inApp`), `Save Workspace As…` defaults inside a writable open folder and Explorer's Add Folder actions prompt for a path.
@@ -119,6 +120,7 @@ Lifecycle states (`STATE-*`) and error/recovery paths (`ERR-*`).
 | `ERR-07` | Corrupt settings | Report & preserve | Surfaces parse problem notice; refuses to overwrite broken file on save. |
 | `ERR-08` | Save-as / pop-up | Validate & notify | Rejects invalid filename, missing dir, or RO target; notifies blocked pop-up. |
 | `ERR-09` | RO ws file edits | Refuse or unlock | Locking/unlocking ws-file folder persists; other edits refuse while file is RO. |
+| `ERR-10` | Folder elsewhere | Refuse and say | Folder, lock and first folder stay as they were; an unanswering window is named. |
 
 ---
 
@@ -135,6 +137,7 @@ Append-only log of changes from the initial design.
 | `2026-12-03` | Cross-root history | Seed-only `STATE-10` | Migrate full SQLite history (files & folders, pins/labels) across roots on rename (`Q3`). |
 | `2026-12-05` | Cycle 2 QA ratchets | C2 D1–D11, N1–N2 | Reset reason, Welcome RO, search/RO, Debug SQL, queue, Solid 2, pre-prompt RO & clean CI shims. |
 | `2026-12-08` | Cycle 3 QA ratchets | C3-1..10, P2..P3 | Same-Primary resets, mutation/picker races, external openFile, Git/unsaved, UNC, corrupt save. |
+| `2026-12-23` | One window a folder | One window assumed | A second window wrote over the first one's unsaved text (ADR 0072). |
 
 ---
 
@@ -166,6 +169,7 @@ Default-FAIL traceability matrix. Status becomes `PASS` only after observed test
 | `REQ-20` | `PASS` | `unit, live-ui` | `test/multiRootViewAssurance.test.ts` |
 | `REQ-21` | `PASS` | `unit, live-ui` | `test/multiRootAssurance.test.ts`, `test/multiRootViewAssurance.test.ts` |
 | `REQ-22` | `PASS` | `unit, live-ui` | `test/multiRootViewAssurance.test.ts` |
+| `REQ-23` | `PASS` | `unit, live-ui` | `test/oneWindow.test.ts` |
 | `KNOB-01` | `PASS` | `pairwise` | `test/multiRootAssurance.test.ts` |
 | `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/multiRootAssurance.test.ts` |
 | `KNOB-03` | `PASS` | `pairwise` | `test/multiRootAssurance.test.ts` |
@@ -203,6 +207,7 @@ Default-FAIL traceability matrix. Status becomes `PASS` only after observed test
 | `ERR-07` | `PASS` | `unit` | `test/multiRootAssurance.test.ts` |
 | `ERR-08` | `PASS` | `unit, live-ui` | `test/multiRootAssurance.test.ts`, `test/multiRootViewAssurance.test.ts` |
 | `ERR-09` | `PASS` | `unit` | `test/multiRootAssurance.test.ts` |
+| `ERR-10` | `PASS` | `unit` | `test/oneWindow.test.ts`, `test/multiRootViewAssurance.test.ts` |
 
 ---
 

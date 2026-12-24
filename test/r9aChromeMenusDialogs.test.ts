@@ -317,8 +317,8 @@ describe("R9A P0-1 — ChooseQuickPick danger safety & compact destructive confi
 
 	test("projectDocs.ts uses concise TRASH_ALL / TRASH_DOC labels and places folder path in the confirmation message", () => {
 		const src = readSrc("../src/view/projectDocs.ts");
-		expect(src).toContain('const TRASH_ALL = isLayout1 ? "Trash folder" : "Trash ticket & folder";');
-		expect(src).toContain('const TRASH_DOC = "Trash ticket file only";');
+		expect(src).toContain("const TRASH_ALL = isLayout1 ? `${OS.binVerb} folder` : `${OS.binVerb} ticket & folder`;");
+		expect(src).toContain("const TRASH_DOC = `${OS.binVerb} ticket file only`;");
 		expect(src).not.toContain("Trash ticket & folder (${relFolder}/)");
 	});
 });

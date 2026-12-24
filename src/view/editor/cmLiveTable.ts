@@ -6,6 +6,7 @@
 // - Controls bar docks cleanly at the bottom of the active table card so table rows never jump.
 // - A cell edit writes that cell's own text to the underlying CM6/Monaco document and nothing else; an action on
 //   rows or columns (add, remove, move, sort, align, Format) writes the table again as cleanly formatted GFM.
+import { appMade } from "./appMade";
 import { redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView, WidgetType } from "@codemirror/view";
@@ -535,7 +536,7 @@ export class TableWidget extends WidgetType {
 			const viewBox = document.createElement("div");
 			viewBox.className = "cm-tbl-cell-view";
 			if (rawVal.trim()) {
-				viewBox.innerHTML = renderInlineHtml(rawVal, ctrl.filePath, true);
+				appMade(viewBox).innerHTML = renderInlineHtml(rawVal, ctrl.filePath, true);
 				hydrateImagesInElement(viewBox, ctrl.filePath);
 				hydrateMathInElement(viewBox);
 			} else {
@@ -1132,7 +1133,7 @@ export class TableWidget extends WidgetType {
 				ctrl.activeCompleter = null;
 				ctrl.activeCell = null;
 				ctrl.activeTextarea = null;
-				tableEl.innerHTML = renderInlineHtml(ctrl.raw, ctrl.filePath);
+				appMade(tableEl).innerHTML = renderInlineHtml(ctrl.raw, ctrl.filePath);
 				hydrateImagesInElement(tableEl, ctrl.filePath);
 				hydrateMathInElement(tableEl);
 				addColBtn.hidden = true;

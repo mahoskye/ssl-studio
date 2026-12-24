@@ -1,5 +1,6 @@
 // What is done to Markdown's HTML after it is cleaned, wherever it is shown:
 // a document in the reading view, a reply in the Agent panel.
+import { appMade } from "./appMade";
 import DOMPurify from "dompurify";
 import { csvRow } from "../../shared/csv";
 import { MAX_SHORT, headingAnchor } from "../../shared/docTables";
@@ -939,7 +940,7 @@ function renderMath(holder: HTMLTemplateElement) {
 			el.dataset.display = span.display ? "1" : "0";
 			const rendered = renderKatexSync(span.tex, span.display);
 			if (rendered !== null) {
-				el.innerHTML = rendered;
+				appMade(el).innerHTML = rendered;
 			} else {
 				el.textContent = span.tex;
 				void loadKatex().catch(() => {});
@@ -963,7 +964,7 @@ export function hydrateMathInElement(root: HTMLElement): void {
 		const display = el.dataset.display === "1";
 		const cached = renderKatexSync(tex, display);
 		if (cached !== null) {
-			el.innerHTML = cached;
+			appMade(el).innerHTML = cached;
 		} else {
 			void renderKatexHtml(tex, display).then((html) => {
 				if (html && el.isConnected) el.innerHTML = html;

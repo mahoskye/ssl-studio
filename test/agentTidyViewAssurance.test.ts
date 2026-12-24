@@ -2183,6 +2183,196 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		expect(askCalls).toBe(0);
 	});
 
+	test("[REQ-06] with nothing selected the procedure at the cursor goes with a question, and it is said when no code does", async () => {
+		const { codeForQuestion, codeSaid } = await import("../src/view/agent/Agent");
+		const { editors } = await import("../src/view/editor/EditorGroup");
+		const { session } = await import("../src/view/lsp/session");
+		const { documentSymbols } = session;
+		const path = canonical("/ws-code/src/Lots.ssl");
+		const text = "/* Lots;\n:PROCEDURE DaysLeft;\n:RETURN 1;\n:ENDPROC;\n\n:PROCEDURE IsUsable;\n:RETURN 2;\n:ENDPROC;\n";
+		const model = Object.assign(createFakeModel(text, "ssl", makeUri("file", path)), {
+			getLineMaxColumn: () => 99,
+			getValueInRange: (range: { startLineNumber: number; endLineNumber: number }) => text.split("\n").slice(range.startLineNumber - 1, range.endLineNumber).join("\n"),
+		});
+		const lines = (startLineNumber: number, endLineNumber: number) => ({ startLineNumber, startColumn: 1, endLineNumber, endColumn: 99 });
+		const Function = 11;
+		session.documentSymbols = async () => [{ name: "DaysLeft", kind: Function, range: lines(2, 4) }, { name: "IsUsable", kind: Function, range: lines(6, 8) }] as any;
+		let at = { lineNumber: 3, column: 1 };
+		const asked: string[] = [];
+		const group = snapshot(state).activeGroup;
+		const { groups } = snapshot(state);
+		rpcHandler = (method, args) => {
+			if (method === "agent" && args[0] === "ask") {
+				asked.push(String((args[1] as any[])[0]?.text ?? JSON.stringify(args[1])));
+				return { sessionID: "s-code", text: "ok", outcome: "succeeded" };
+			}
+			return method === "agentThreadsList" ? [] : null;
+		};
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-code" }); s.groups = [{ tabs: [path], active: path } as any]; s.activeGroup = 0; });
+			setAgent((s) => { s.status = { state: "ready", version: "2.3.1" }; s.chatSession = null; s.entries = []; });
+			flush();
+			editors[0] = { getModel: () => model, getPosition: () => at, getSelection: () => ({ isEmpty: () => true }), onDidChangeCursorSelection: () => ({ dispose() {} }) } as any;
+			expect(codeSaid(await codeForQuestion(), path)).toBe("procedure DaysLeft, lines 2-4, of Lots.ssl");
+			await askAbout("What is this?", true, false);
+			expect(asked[0]).toContain(":PROCEDURE DaysLeft;\n:RETURN 1;\n:ENDPROC;");
+			expect(asked[0]).not.toContain("IsUsable");
+			expect(snapshot(agent).entries.find((e) => e.role === "user")!.text).toContain("procedure DaysLeft, lines 2-4");
+			// Kept with the turn: the reply is then known to be about a part of the file.
+			expect(snapshot(agent).entries.find((e) => e.role === "user")!.turn?.codePart).toBe("procedure DaysLeft, lines 2-4");
+
+			at = { lineNumber: 5, column: 1 };
+			expect(codeSaid(await codeForQuestion(), path)).toBe("No code goes with this question");
+			await askAbout("And this?", true, false);
+			expect(asked[1]).not.toContain(":PROCEDURE");
+			expect(snapshot(agent).entries.filter((e) => e.role === "user").at(-1)!.text).toBe("And this?  (no code goes with this question)");
+		} finally {
+			session.documentSymbols = documentSymbols;
+			delete editors[0];
+			setState((s) => { s.groups = groups; s.activeGroup = group; });
+			flush();
+		}
+	});
+
+	test("[REQ-06] what is said to go with a question follows the cursor in the editor that is there after a review, not in the one before it", async () => {
+		const { codeForQuestion, codeSaid, followCode } = await import("../src/view/agent/Agent");
+		const { editors, setEditorsFiled } = await import("../src/view/editor/EditorGroup");
+		const { createRoot } = await import("solid-js");
+		const { session } = await import("../src/view/lsp/session");
+		const { documentSymbols } = session;
+		const path = canonical("/ws-code/src/Lots.ssl");
+		const model = Object.assign(createFakeModel("1\n2\n3\n4\n5\n6\n", "ssl", makeUri("file", path)), { getLineMaxColumn: () => 9, getValueInRange: () => "code" });
+		const lines = (startLineNumber: number, endLineNumber: number) => ({ startLineNumber, startColumn: 1, endLineNumber, endColumn: 9 });
+		session.documentSymbols = async () => [{ name: "A", kind: 11, range: lines(1, 2) }, { name: "B", kind: 11, range: lines(4, 5) }] as any;
+		const editorAt = (line: number) => {
+			let told = () => {};
+			let at = line;
+			const move = (to: number) => ((at = to), told());
+			return { move, getModel: () => model, getPosition: () => ({ lineNumber: at, column: 1 }), getSelection: () => ({ isEmpty: () => true }), onDidChangeCursorSelection: (fn: () => void) => ((told = fn), { dispose: () => (told = () => {}) }) };
+		};
+		const file = (editor: unknown) => {
+			if (editor) editors[0] = editor as any;
+			else delete editors[0];
+			setEditorsFiled((n) => n + 1);
+			flush();
+		};
+		const { groups, activeGroup } = snapshot(state);
+		setState((s) => { s.groups = [{ tabs: [path], active: path } as any]; s.activeGroup = 0; });
+		const [shown, stop] = createRoot((dispose) => [followCode(() => true).codeToSend, dispose] as const);
+		const same = async (said: string) => {
+			await new Promise((r) => setTimeout(r, 320));
+			flush();
+			expect(codeSaid(shown(), path)).toBe(said);
+			expect(codeSaid(await codeForQuestion(), path)).toBe(said);
+		};
+		try {
+			file(editorAt(1));
+			await same("procedure A, lines 1-2, of Lots.ssl");
+			file(null);
+			await same("No code goes with this question");
+			const back = editorAt(1);
+			file(back);
+			back.move(4);
+			await same("procedure B, lines 4-5, of Lots.ssl");
+			back.move(3);
+			await same("No code goes with this question");
+		} finally {
+			stop();
+			session.documentSymbols = documentSymbols;
+			file(null);
+			setState((s) => { s.groups = groups; s.activeGroup = activeGroup; });
+			flush();
+		}
+	});
+
+	test("[REQ-11] a reply that is neither a whole procedure nor a whole file cannot be accepted over the file, and is not called free of errors", async () => {
+		const { session } = await import("../src/view/lsp/session");
+		const { scratchTree, analyze } = session;
+		const at = (start: number, end: number) => ({ start: { line: start }, end: { line: end } });
+		const script = ":PROCEDURE A;\n:RETURN 1;\n:ENDPROC;\n\n:PROCEDURE B;\n:RETURN 2;\n:ENDPROC;\n";
+		const plain = "x := 1;\ny := 2;\nz := 3;\n";
+		const tree = (text: string) => {
+			const found: any[] = [];
+			text.split("\n").forEach((line, n) => {
+				const name = /^:PROCEDURE (\w+);/.exec(line)?.[1];
+				if (name) found.push({ kind: "procedure", name, range: at(n, n + 2) });
+				else if (line && !/^:(RETURN|ENDPROC)/.test(line)) found.push({ kind: "assignment", range: at(n, n) });
+				else if (/^:RETURN/.test(line) && !/^:PROCEDURE/m.test(text)) found.push({ kind: "return", range: at(n, n) });
+			});
+			return found;
+		};
+		session.scratchTree = async (text) => tree(text);
+		session.analyze = async () => ({ diagnostics: [], timedOut: false }) as any;
+		rpcHandler = (method, args) => (method === "read" ? { text: String(args[0]).endsWith("Plain.ssl") ? plain : script, mtime: 1, binary: false } : null);
+		const reviewOf = async (code: string, file: string, part?: string) => {
+			await reviewProposedEdit(`Changed:\n\`\`\`ssl\n${code}\n\`\`\``, `/ws-piece/src/${file}`, part);
+			flush();
+			const { blocked, checks } = review()!;
+			closeReview();
+			return { blocked: blocked ?? "", green: (checks ?? []).some((c) => c.ok) };
+		};
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-piece" }); });
+			flush();
+			const part = "procedure B, lines 5-7";
+			const body = await reviewOf(":RETURN 3;", "Two.ssl", part);
+			expect(body.blocked).toContain("only a piece of code");
+			expect(body.blocked).toContain(part);
+			expect(body.green).toBe(false);
+			// The same without having been told what was sent, and a procedure that is not in the script.
+			expect((await reviewOf(":RETURN 3;", "Two.ssl")).blocked).toContain("only a piece of code");
+			expect((await reviewOf(":PROCEDURE C;\n:RETURN 3;\n:ENDPROC;", "Two.ssl", part)).blocked).toContain("only a piece of code");
+			expect((await reviewOf("y := 5;", "Plain.ssl", "lines 2-2")).blocked).toContain("only a piece of code");
+			// One of which only the beginning was sent, and that comes back without the rest.
+			const steps = Array.from({ length: 400 }, (_, n) => `x${n} := ${n};`);
+			const long = (lines: string[]) => `:PROCEDURE A;\n${lines.join("\n")}\n:ENDPROC;`;
+			const other = "\n\n:PROCEDURE B;\n:RETURN 2;\n:ENDPROC;\n";
+			const { scratchTree: small } = session;
+			session.scratchTree = async (text) => {
+				const last = text.split("\n").indexOf(":ENDPROC;");
+				return [{ kind: "procedure", name: "A", range: at(0, last) }, ...(text.includes("PROCEDURE B") ? [{ kind: "procedure", name: "B", range: at(last + 2, last + 4) }] : [])] as any;
+			};
+			const answer = rpcHandler;
+			rpcHandler = (method) => (method === "read" ? { text: long(steps) + other, mtime: 1, binary: false } : null);
+			const sent = "procedure A, lines 1-402, cut short";
+			expect((await reviewOf(long(steps.slice(0, 200)), "Long.ssl", sent)).blocked).toContain("Only the first 3,500 characters of A went with the question");
+			expect((await reviewOf(long(["y := 1;", ...steps]), "Long.ssl", sent)).blocked).toBe("");
+			rpcHandler = answer;
+			session.scratchTree = small;
+			// A whole procedure and a whole file can.
+			for (const [code, file, sent] of [
+				[":PROCEDURE B;\n:RETURN 3;\n:ENDPROC;", "Two.ssl", part],
+				[script.replace("RETURN 2", "RETURN 3"), "Two.ssl", part],
+				[plain.replace("y := 2", "y := 5"), "Plain.ssl", "lines 2-2"],
+				["x := 9;", "Plain.ssl", undefined],
+			] as const) expect((await reviewOf(code, file, sent)).blocked).toBe("");
+		} finally {
+			session.scratchTree = scratchTree;
+			session.analyze = analyze;
+			closeReview();
+		}
+	});
+
+	test("[REQ-11] Review diff of one procedure compares it with that procedure, not with the whole script", async () => {
+		const { session } = await import("../src/view/lsp/session");
+		const { scratchTree } = session;
+		const at = (start: number, end: number) => ({ start: { line: start }, end: { line: end } });
+		const script = ":PROCEDURE A;\n:RETURN 1;\n:ENDPROC;\n\n:PROCEDURE B;\n:RETURN 2;\n:ENDPROC;\n";
+		session.scratchTree = async (text) =>
+			text === script ? [{ kind: "procedure", name: "A", range: at(0, 2) }, { kind: "procedure", name: "B", range: at(4, 6) }] : [{ kind: "procedure", name: "B", range: at(0, 2) }];
+		rpcHandler = (method) => (method === "read" ? { text: script, mtime: 1, binary: false } : null);
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-piece" }); });
+			flush();
+			await reviewProposedEdit("Changed:\n```ssl\n:PROCEDURE B;\n:RETURN 3;\n:ENDPROC;\n```", "/ws-piece/src/Two.ssl");
+			flush();
+			expect(review()!.proposed).toBe(script.replace("RETURN 2", "RETURN 3"));
+		} finally {
+			session.scratchTree = scratchTree;
+			closeReview();
+		}
+	});
+
 	test("[C2-11][REQ-14][REQ-19][STATE-10] reconcileTidyWorkspace resets Tidy when live 1->2 root addition or alias rename shifts notePath", () => {
 		const singleWs = makeWorkspace({
 			root: "/ws-c211-a",
@@ -5456,4 +5646,12 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 			session.analyze = origAnalyze;
 		}
 	});
+});
+
+test("[REQ-08] the project's own prompts come before the app's questions, each group under its heading (ADR 0026)", () => {
+	const src = readSrc("src/view/agent/Agent.tsx");
+	const start = src.slice(src.indexOf('<div class="agent-start">'));
+	const places = ["Kept in this project</p>", "<For each={keptPrompts()}>", "Questions to start from</p>", "<For each={STARTERS}>"].map((part) => start.indexOf(part));
+	expect(places.every((place) => place > 0)).toBe(true);
+	expect(places).toEqual(places.toSorted((a, b) => a - b));
 });

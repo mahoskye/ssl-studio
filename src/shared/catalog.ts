@@ -68,6 +68,16 @@ export function fenced(text: string): [number, number][] {
 	return open < 0 ? closed : [...closed, [open, text.length]];
 }
 
+/** The code fences of a text that are closed: for finding where a part of a document ends, which one left open must not hide. */
+export const closedFences = (text: string): [number, number][] => fences(text).closed;
+
+/** A text with a line after it that ends the fence it leaves open. What comes under it in a document is not code then. */
+export function withFenceClosed(text: string): string {
+	const { open } = fences(text);
+	const mark = open < 0 ? null : /^\s{0,3}(`{3,}|~{3,})/.exec(text.slice(open));
+	return mark ? `${text.trimEnd()}\n${mark[1]}` : text;
+}
+
 /**
  * The code fences of a text: those that are closed, and where one that is never closed opens (-1 when every fence
  * is closed). A fence left open runs to the end of the text, and everything under it is code to a Markdown reader.

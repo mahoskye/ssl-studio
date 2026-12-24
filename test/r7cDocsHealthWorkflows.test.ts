@@ -431,11 +431,11 @@ describe("Round 7B source invariants across Docs.tsx, Health.tsx, project.ts, do
 
 	test("project.ts and docAudit.ts enforce P1-16 and P2-26", () => {
 		const projSrc = readSrc("../src/view/project.ts");
-		expect(projSrc).toContain("let prevRoot: string | undefined");
-		expect(projSrc).toContain("root !== prevRoot");
-		expect(projSrc).toContain("onCleanup(");
-		// P2-26: startRoot guard in setUpProject, newDocIn, and newFolderIn
-		expect((projSrc.match(/const startRoot = state\.workspace\.root/g) ?? []).length).toBe(3);
+		// P1-16: another workspace empties the list and drops the answer that is under way (keepAsking.test.ts has the behaviour of `stop`).
+		expect(projSrc).toMatch(/if \(now !== session\) \{\s*session = now;\s*list\.stop\(\);\s*setDocs\(\[\]\);/);
+		expect(projSrc).toMatch(/onCleanup\(\(\) => \{\s*stopWsReset\(\);\s*list\.stop\(\);/);
+		// P2-26: startRoot guard in setUpProject, newDocIn, newCodeFile and newFolderIn
+		expect((projSrc.match(/const startRoot = state\.workspace\.root/g) ?? []).length).toBe(4);
 
 		const auditSrc = readSrc("../src/view/docAudit.ts");
 		expect(auditSrc).toContain("let prevRoot: string | undefined");

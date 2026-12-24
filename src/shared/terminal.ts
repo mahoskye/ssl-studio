@@ -19,6 +19,8 @@ export type TerminalInfo = {
 	cwd: string;
 	pid?: number;
 	pty: boolean;
+	/** The number of the Windows that has the shell in a console of its own; the terminal draws a resize by it. */
+	windowsBuild?: number;
 	alive: boolean;
 	exitCode?: number | null;
 };
@@ -91,6 +93,8 @@ const TERMINAL_ESCAPE_COMMANDS = new Set([
 	"toggle-panel",
 	"toggle-panel-maximize",
 	"command-palette",
+	"quick-open",
+	"focus-editor",
 	"zoom-in",
 	"zoom-out",
 	"zoom-reset",
@@ -267,7 +271,7 @@ export function sanitizeTerminalEnv(
 	for (const [k, v] of Object.entries(rawEnv)) {
 		if (typeof v !== "string" || k === "__proto__") continue;
 		const upper = k.toUpperCase();
-		if (upper.startsWith("OPENCODE_") || upper.startsWith("SSL_STUDIO_")) continue;
+		if (upper.startsWith("OPENCODE_") || upper.startsWith("SSL_STUDIO_") || upper.startsWith("ELECTROBUN_") || upper.startsWith("HUTCH_")) continue;
 		env[k] = v;
 	}
 	env.TERM = "xterm-256color";

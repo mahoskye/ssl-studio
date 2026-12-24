@@ -114,6 +114,8 @@ export function displayKey(name: string): string {
 /** True when running on macOS/iOS, evaluated dynamically so platform changes in tests take effect immediately. */
 export const isMacPlatform = (): boolean => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
 
+export const isWindowsPlatform = (): boolean => typeof navigator !== "undefined" && /^Win/.test(navigator.platform ?? "");
+
 /**
  * Cross-platform shell chords that stay on the physical `Ctrl` key on macOS
  * (Go Back/Forward, MRU/tab cycling, and integrated Terminal toggle) rather than
@@ -167,6 +169,8 @@ export const SHELL_KEYS: Record<string, string> = {
 	"ctrl+s": "save",
 	"ctrl+alt+s": "save-all",
 	"ctrl+w": "close",
+	// What VS Code has on Windows for the same, and for the formatter below.
+	"ctrl+f4": "close",
 	"ctrl+shift+t": "reopen-tab",
 	"ctrl+tab": "recent-tab",
 	"ctrl+shift+tab": "recent-tab-back",
@@ -208,12 +212,14 @@ export const SHELL_KEYS: Record<string, string> = {
 	"ctrl+shift+f5": "debug-run",
 	"ctrl+f9": "debug-toggle-breakpoint",
 	"ctrl+,": "settings",
-	// Not Ctrl+Shift+A: that is the editor's block comment on Linux.
-	"ctrl+shift+h": "agent-ask",
+	// As in VS Code, both: "Ask the agent…" had the first until ADR 0064, and has what opens the chat there.
+	"ctrl+shift+h": "replace-in-files",
+	"ctrl+alt+i": "agent-ask",
 	"ctrl+shift+b": "blocks",
 	"ctrl+shift+g": "graph",
 	"ctrl+shift+c": "copy-designer",
 	"ctrl+shift+i": "format",
+	"alt+shift+f": "format",
 	"ctrl+=": "zoom-in",
 	// The plus key itself, where it needs no Shift, US Shift+= (`+`), and the number pad's.
 	"ctrl++": "zoom-in",
@@ -229,9 +235,9 @@ export const SHELL_KEYS: Record<string, string> = {
 
 /**
  * On a Mac, Alt with an arrow moves the cursor by a word, in the editor and in every box, and Alt with the hyphen
- * types a dash: those keys stay the text's.
+ * types a dash, as it does a letter of its own with F: those keys stay the text's. Ctrl+F4 is Windows' key.
  */
-const NOT_ON_A_MAC = new Set(["alt+arrowleft", "alt+arrowright", "alt+-", "alt+shift+-", "alt+shift+_"]);
+const NOT_ON_A_MAC = new Set(["alt+arrowleft", "alt+arrowright", "alt+-", "alt+shift+-", "alt+shift+_", "alt+shift+f", "ctrl+f4"]);
 /** macOS VS Code defaults for Go Back / Go Forward while keeping Cmd+- reachable as Zoom Out (ADR 0032). */
 const MAC_DEFAULT_KEYS: Record<string, string> = {
 	"ctrl+-": "go-back",

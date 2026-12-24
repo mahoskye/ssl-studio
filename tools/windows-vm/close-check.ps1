@@ -6,5 +6,5 @@ $repo = Join-Path $HOME "ssl-studio"
 $log = Join-Path $HOME "close-check.log"
 Set-Location $repo
 $env:Path = [Environment]::GetEnvironmentVariable("Path", "User") + ";" + [Environment]::GetEnvironmentVariable("Path", "Machine")
-hutch run selftest-close *> $log
-Add-Content $log "exit $LASTEXITCODE"
+# The last line goes the same way as the rest: added to the file afterwards, it is lost when someone reads the log then.
+& { hutch run selftest-close; "exit $LASTEXITCODE" } *> $log

@@ -79,7 +79,12 @@ let trackedWorkspaceKey: string | null = null;
 let trackedWorkspaceRoots = new Set<string>();
 let findInputEl: HTMLInputElement | undefined;
 let findBarOpen = false;
-let preserveTabsFocus = false;
+/**
+ * Whether the keyboard is to go into the terminal when it is next drawn (ADR 0064): it was asked for (opened, started,
+ * chosen), or the terminal had it when it was taken out of the page. Drawing it is not a reason of itself: the panel
+ * comes back each time a script follows a document, and the script has the keyboard then.
+ */
+let keyboardIsOurs = false;
 
 const isMacPlatform = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
 
@@ -289,7 +294,10 @@ function createRuntimeFor(info: TerminalInfo): TerminalRuntime {
 		scrollback: 5000,
 		allowProposedApi: true,
 		convertEol: !info.pty,
+		...(info.windowsBuild ? { windowsPty: { backend: "conpty" as const, buildNumber: info.windowsBuild } } : {}),
 		macOptionIsMeta: isMacPlatform(),
+		// Programs choose their colours for a dark screen: on a light theme PowerShell wrote what follows a command in white.
+		minimumContrastRatio: 4.5,
 	});
 	const fit = new FitAddon();
 	const search = new SearchAddon();
@@ -305,6 +313,15 @@ function createRuntimeFor(info: TerminalInfo): TerminalRuntime {
 
 	const hostEl = document.createElement("div");
 	hostEl.className = "term-xterm";
+	hostEl.addEventListener("focusin", () => {
+		keyboardIsOurs = true;
+	});
+	// Lost to something else while still in the page: given up. Lost by being taken out of the page: kept for its return.
+	hostEl.addEventListener("focusout", () => {
+		queueMicrotask(() => {
+			if (hostEl.isConnected && !hostEl.contains(document.activeElement)) keyboardIsOurs = false;
+		});
+	});
 
 	const rt: TerminalRuntime = {
 		id: info.id,
@@ -379,7 +396,7 @@ function disposeRuntime(id: string) {
 export function resetAllTerminalViews() {
 	terminalWorkspaceEpoch++;
 	autoCreating = false;
-	preserveTabsFocus = false;
+	keyboardIsOurs = false;
 	findBarOpen = false;
 	findInputEl = undefined;
 	trackedWorkspaceKey = null;
@@ -402,7 +419,13 @@ onWorkspaceFullReset(resetAllTerminalViews);
 
 export const terminalCount = () => terminals().length;
 
+/** Starts a shell. It gets the keyboard, as it was asked for; the one the panel starts by itself waits to be asked. */
 export async function createTerminal(profileId?: string, title?: string, cwd?: string): Promise<TerminalInfo | null> {
+	keyboardIsOurs = true;
+	return startTerminal(profileId, title, cwd);
+}
+
+async function startTerminal(profileId?: string, title?: string, cwd?: string): Promise<TerminalInfo | null> {
 	ensureBackendListeners();
 	void ensureProfilesLoaded();
 	const epoch = terminalWorkspaceEpoch;
@@ -442,11 +465,9 @@ export async function createTerminal(profileId?: string, title?: string, cwd?: s
 
 		setTerminals((prev) => [...prev, finalInfo]);
 		setActiveTerminalId(finalInfo.id);
-		queueMicrotask(() => {
-			if (!findBarOpen) focusActiveTerminal();
-		});
 		return finalInfo;
 	} catch (err: any) {
+		keyboardIsOurs = false;
 		if (epoch === terminalWorkspaceEpoch) {
 			notify(`Could not start terminal: ${redactSecrets(String(err?.message ?? err))}`, "error");
 		}
@@ -519,11 +540,12 @@ export async function renameTerminal(id: string) {
 	setTerminals((prev) => prev.map((t) => (t.id === id ? { ...t, title: trimmed } : t)));
 }
 
+/** Gives the keyboard to the terminal: now, or as soon as it is drawn. */
 export function focusActiveTerminal() {
 	const id = activeTerminalId();
-	if (!id) return;
-	const rt = runtimes.get(id);
-	if (rt?.opened) rt.term.focus();
+	const rt = id ? runtimes.get(id) : undefined;
+	if (rt?.opened && rt.hostEl.isConnected) rt.term.focus();
+	else keyboardIsOurs = true;
 }
 
 export function clearTerminalFindDecorations() {
@@ -634,16 +656,12 @@ export function toggleTerminalTabsRail() {
 
 /** Moves listbox selection during Arrow/Home/End navigation while preserving keyboard focus in `.term-tabs` (D2). */
 export function selectTerminalFromListbox(id: string, focusTarget?: { focus(): void } | null) {
-	if (id !== activeTerminalId()) {
-		preserveTabsFocus = true;
-		setActiveTerminalId(id);
-	}
+	if (id !== activeTerminalId()) setActiveTerminalId(id);
 	focusTarget?.focus();
 }
 
 /** Commits a terminal tab selection (click / Enter / Space) and moves keyboard focus into xterm (D2). */
 export function activateTerminalFromListbox(id: string) {
-	preserveTabsFocus = false;
 	setActiveTerminalId(id);
 	queueMicrotask(() => focusActiveTerminal());
 }
@@ -1081,21 +1099,16 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initi
 	createEffect(
 		() => [stageEl(), activeTerminalId()] as const,
 		([el, id]) => {
-			const keepTabsFocus = preserveTabsFocus;
-			preserveTabsFocus = false;
 			if (!el) return;
 			if (!mountTerminalIntoStage(el, id)) return;
 			const rt = id ? runtimes.get(id) : undefined;
 			scheduleFit();
-			// Do not steal keyboard focus when navigating `.term-tabs` (D2) or while Terminal Find is open (C2-D4).
-			if (rt && !keepTabsFocus && !findBarOpen) {
-				queueMicrotask(() => {
-					if (findBarOpen) return;
-					const activeEl = typeof document !== "undefined" ? (document.activeElement as Element | null) : null;
-					if (activeEl?.closest?.(".term-tabs, .term-find-bar")) return;
-					rt.term.focus();
-				});
-			}
+			if (!rt || !keyboardIsOurs) return;
+			keyboardIsOurs = false;
+			// The Find box keeps the keyboard while it is open (C2-D4), and gives it to the terminal when it closes.
+			queueMicrotask(() => {
+				if (!findBarOpen) rt.term.focus();
+			});
 		},
 	);
 
@@ -1121,7 +1134,7 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initi
 			if (initial.empty && !autoCreating && pendingCreateCount === 0 && initial.hasWorkspace) {
 				const spawnEpoch = terminalWorkspaceEpoch;
 				autoCreating = true;
-				void createTerminal().finally(() => {
+				void startTerminal().finally(() => {
 					if (spawnEpoch === terminalWorkspaceEpoch) autoCreating = false;
 				});
 			} else {
@@ -1281,7 +1294,7 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initi
 					class="term-stage-wrap"
 					onContextMenu={(e) => void openStageContextMenu(e)}
 					onMouseDown={(e) => {
-						if (e.button === 0) focusActiveTerminal();
+						if (e.button === 0 && activeTerminalId()) focusActiveTerminal();
 					}}
 				>
 					<Show

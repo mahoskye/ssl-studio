@@ -1,10 +1,11 @@
 # ADR 0024: A Markdown text is drawn as it is written
 
-**Status:** Draft
+**Status:** Superseded by [ADR 0028](0028-codemirror-live-preview-for-markdown.md)
 **Date:** 2026-11-19
 **Decided by:** the agent's draft, written after the user asked that
 editing a Markdown document "behave like Obsidian" and chose to do it on
-the editor the app already has; the user has not reviewed it.
+the editor the app already has. It was never accepted, and was closed on
+2026-12-24: ADR 0028 had already taken its place.
 
 Under [ADR 0002](0002-text-is-the-source-of-truth.md),
 [ADR 0007](0007-design-is-held-to-a-standard-that-serves-starlims-work.md)

@@ -1,11 +1,12 @@
 # ADR 0020: The shell does what VS Code does, and stays its own
 
-**Status:** Draft
+**Status:** Accepted
 **Date:** 2026-11-19
 **Decided by:** the user decided the first point (SSL Studio stays its own
 application, with VS Code as the baseline for the shell). The rest is the
 agent's draft, written from the work on
-[the audit](../VSCODE-AUDIT.md); the user has not reviewed it.
+[the audit](../VSCODE-AUDIT.md). The user went through it on 2026-12-24
+and changed nothing.
 
 Under [ADR 0007](0007-design-is-held-to-a-standard-that-serves-starlims-work.md) and
 [ADR 0003](0003-the-language-server-owns-ssl.md).
@@ -56,5 +57,5 @@ Under [ADR 0007](0007-design-is-held-to-a-standard-that-serves-starlims-work.md)
 - The text editor's own keys are shown in the menus as the editor reports
   them, by a part of it that is not public: an update of the editor may
   leave those entries without keys. They still run.
-- Toggling a comment in SSL uses the block comment, because that is the
-  only comment SSL has; a line comment per line needs the language server.
+- Toggling a comment in SSL uses the one comment SSL has. How, is settled
+  since in [ADR 0035](0035-toggling-a-comment-is-the-editors-own.md).

@@ -973,13 +973,21 @@ describe("5. tools: what cannot be started is not a language server", () => {
 		expect(tools.runnable(join(dir, "missing"), "linux")).toBe(false);
 	});
 
-	test.skipIf(!posix)("the search passes over one that says the right version but cannot be started", async () => {
+	// Elsewhere for want of the execute bit; on Windows, which has none, for not being a program.
+	test("the search passes over one that says the right version but cannot be started", async () => {
 		const dir = fresh("find");
-		const program = join(dir, "starlims-lsp");
-		writeFileSync(program, `#!/bin/sh\necho "starlims-lsp version ${tools.LSP_PIN}"\n`);
-		chmodSync(program, 0o644);
-		expect((await tools.findLsp(program)).path).not.toBe(program);
-		chmodSync(program, 0o755);
+		if (!posix) {
+			const text = join(dir, "starlims-lsp.exe");
+			writeFileSync(text, `starlims-lsp version ${tools.LSP_PIN}\r\n`);
+			expect((await tools.findLsp(text)).path).not.toBe(text);
+		}
+		const program = join(dir, posix ? "starlims-lsp" : "starlims-lsp.cmd");
+		writeFileSync(program, posix ? `#!/bin/sh\necho "starlims-lsp version ${tools.LSP_PIN}"\n` : `@echo starlims-lsp version ${tools.LSP_PIN}\r\n`);
+		if (posix) {
+			chmodSync(program, 0o644);
+			expect((await tools.findLsp(program)).path).not.toBe(program);
+			chmodSync(program, 0o755);
+		}
 		expect(await tools.findLsp(program)).toEqual({ ok: true, version: tools.LSP_PIN, path: program, message: undefined });
 	});
 

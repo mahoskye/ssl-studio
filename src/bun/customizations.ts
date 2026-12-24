@@ -38,7 +38,7 @@ import {
 import { withFrontMatter } from "../shared/frontMatter";
 import { hasControlChars } from "../shared/paths";
 import { STARTER_PACK_ITEMS, type StarterPackInstallResult } from "../shared/sslStarterPack";
-import { renameReplacing } from "./atomic";
+import { saveReplacing } from "./atomic";
 import { dirs, resolveDirs } from "./paths";
 import { Serial } from "./serial";
 import { foldsCase, resolveRealPath, withSep } from "./workspace";
@@ -201,7 +201,7 @@ async function atomicWriteText(named: string, text: string, access: FileAccess =
 		} finally {
 			closeSync(fd);
 		}
-		await renameReplacing(temp, target);
+		await saveReplacing(temp, target);
 		created = false;
 	} catch (err) {
 		if (created) {
@@ -1676,6 +1676,7 @@ export class CustomizationsStore {
 		const skipped: string[] = [];
 		const access: FileAccess = scope === "user" ? "private" : "shared";
 
+		const takesFiles = new Set<string>();
 		const assertParentDirWritable = (filePath: string) => {
 			let cur = resolve(dirname(filePath));
 			while (!existsSync(cur)) {
@@ -1717,6 +1718,17 @@ export class CustomizationsStore {
 				if ((st.mode & 0o222) === 0) {
 					throw new Error(`Cannot write Starter Pack files in read-only directory ${existing}.`);
 				}
+			} else if (!takesFiles.has(existing)) {
+				// Windows does not say beforehand whether a folder takes a new file: it is given one, once for each folder.
+				const probe = join(existing, `.ssl-studio.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
+				try {
+					closeSync(openSync(probe, "wx"));
+				} catch (e: any) {
+					if (e?.code !== "EACCES" && e?.code !== "EPERM" && e?.code !== "EROFS") throw e;
+					throw new Error(`Cannot write Starter Pack files in read-only directory ${existing}.`);
+				}
+				rmSync(probe, { force: true });
+				takesFiles.add(existing);
 			}
 		};
 

@@ -19,7 +19,7 @@
 import { createMemo, createSignal, createUniqueId, For, onCleanup, onFlush, onSettled, Show, snapshot } from "solid-js";
 import { clampMenuBarLeftOffset, placeSubmenu, type RectBox } from "../shared/contextMenu";
 import { folderParts } from "../shared/docSections";
-import { DESKTOP_EXPORT_MENU_COMMANDS, FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, missing, MUTATING_EDITOR_ACTIONS, MUTATING_MENU_COMMANDS, PRIMARY_MUTATING_MENU_COMMANDS, stepMenu, WORKSPACE_MUTATING_MENU_COMMANDS, type BarEntry, type Has } from "../shared/menuBar";
+import { DESKTOP_EXPORT_MENU_COMMANDS, FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, menuForLetter, missing, MUTATING_EDITOR_ACTIONS, MUTATING_MENU_COMMANDS, PRIMARY_MUTATING_MENU_COMMANDS, stepMenu, WORKSPACE_MUTATING_MENU_COMMANDS, type BarEntry, type Has } from "../shared/menuBar";
 import { baseName, joinPath } from "../shared/paths";
 import { DOC_FOLDERS, isCatalog } from "../shared/projectDocs";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
@@ -937,7 +937,13 @@ export function MenuBar() {
 		}),
 	);
 	onSettled(() => {
-		onOpenMenu((index) => (index === undefined ? names()[stop()]?.focus() : show(index, true)));
+		onOpenMenu((index) => {
+			if (index !== undefined) show(index, true);
+			// The key that goes to the bar also comes back from it, as F10 and Alt do in Windows' own programs.
+			else if (open() !== null) shut("before");
+			else if (bar?.contains(document.activeElement)) leave();
+			else names()[stop()]?.focus();
+		});
 		window.addEventListener("mousemove", track, true);
 		return () => {
 			clearTimers();
@@ -1033,6 +1039,9 @@ export function MenuBar() {
 				depth >= 0 ? on : -1,
 			);
 			if (found >= 0) moveInPanel(targetDepth, found);
+		} else if (e.key.length === 1 && at === null && menuForLetter(e.key) >= 0) {
+			// Alt, let go, then F: the File menu, by the letter Alt+F has.
+			show(menuForLetter(e.key), true);
 		} else return;
 		e.preventDefault();
 		e.stopPropagation();

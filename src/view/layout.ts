@@ -13,6 +13,8 @@
 
 /** The least width the editors keep (VS Code EditorPart minimum). */
 export const CENTER_MIN = 220;
+/** The width under which prose is a few words to a line: no panel opens by itself where it would leave less. */
+export const READ_MIN = 340;
 /** The least height the editors keep above the bottom panel. */
 export const EDITOR_MIN_HEIGHT = 80;
 /** The least height the bottom panel keeps. */

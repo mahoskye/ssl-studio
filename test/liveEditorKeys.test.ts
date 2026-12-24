@@ -99,8 +99,9 @@ describe("Markdown's own keys", () => {
 	test("each key it comes with is one of its commands', and may be a shortcut", () => {
 		expect(MARKDOWN_COMMANDS.map((command) => command.id)).toEqual(["md-bold", "md-italic", "md-strike", "md-code", "md-highlight", "md-link", "md-checkbox"]);
 		for (const [key, command] of Object.entries(MARKDOWN_KEYS)) expect([key, isMarkdownCommand(command), usable(key)]).toEqual([key, true, true]);
-		// Every command has a key, the checkbox two.
-		for (const { id } of MARKDOWN_COMMANDS) expect(keysOf(id, MARKDOWN_KEYS).length).toBeGreaterThan(0);
+		// Every command has a key, the checkbox two, and inline code none: Ctrl+` is the terminal's everywhere (ADR 0071).
+		for (const { id } of MARKDOWN_COMMANDS) expect([id, keysOf(id, MARKDOWN_KEYS).length > 0]).toEqual([id, id !== "md-code"]);
+		expect(MARKDOWN_KEYS["ctrl+`"]).toBeUndefined();
 		expect(keysOf("md-checkbox", MARKDOWN_KEYS)).toEqual(["alt+c", "ctrl+alt+enter"]);
 		expect(markdownCommandLabel("md-link")).toBe("Insert link");
 		expect(isMarkdownCommand("md-insert-footnote")).toBe(false);

@@ -36,8 +36,8 @@ import {
 } from "../shared/searchPattern";
 import { createMultiRootFileFilter, globMatcher } from "../shared/fileGlob";
 import { replaceSafeInText } from "../shared/menuBar";
-import { renameReplacing } from "./atomic";
-import { decode, encode, encodingOf, isEncoding, looksBinary, textOf, type Encoding } from "./encoding";
+import { heldElsewhere, heldError, heldFolderNote, heldNote, renameReplacing, saveReplacing } from "./atomic";
+import { decode, encode, encodingOf, isEncoding, looksBinary, textIn, type Encoding } from "./encoding";
 import { imageType, sizeText, SNIFF_BYTES } from "../shared/fileKind";
 import { UNLISTED } from "../shared/paths";
 import { Serial } from "./serial";
@@ -399,6 +399,8 @@ const isFolder = (full: string) => {
 };
 
 const SEARCH_MAX_BYTES = 4 * 1024 * 1024;
+/** Up to this size a file is read whole at once; of a larger one the start is looked at first, for whether it is text. */
+const SEARCH_ONE_READ = 256 * 1024;
 /** Default safety time budget (ms) for a workspace search scan. */
 const SEARCH_TIMEOUT_MS = 5000;
 /** The largest picture that is sent to the window to be shown. */
@@ -691,7 +693,9 @@ export class WorkspaceFiles {
 				await linked.run(linkedKey(there), async () => {
 					check?.();
 					// Open without O_TRUNC so a failing post-open `check?.()` never truncates hard-linked files to 0 bytes (C3-P3-D1).
-					const fh = await open(full, process.platform === "win32" ? "r+" : constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0));
+					const fh = await open(full, process.platform === "win32" ? "r+" : constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0)).catch((e) => {
+						throw heldElsewhere(e) ? heldError(heldNote(relative(this.root, named), "saved"), e) : e;
+					});
 					try {
 						check?.();
 						this.markOwnWrite(full);
@@ -747,7 +751,9 @@ export class WorkspaceFiles {
 			// Re-verify writability/confinement/closed state right before committing rename (C3-P2-D3).
 			check?.();
 			this.markOwnWrite(full);
-			await renameReplacing(temp, full);
+			await saveReplacing(temp, full).catch((e) => {
+				throw heldElsewhere(e) ? heldError(heldNote(relative(this.root, named), "saved"), e) : e;
+			});
 			created = false;
 			this.markOwnWrite(full);
 		} catch (e) {
@@ -929,8 +935,16 @@ export class WorkspaceFiles {
 			// on Windows, a save asked for in between brought the old folder back with that one file in it, and both
 			// the rename and the save said they had been done. A file's own name is held while it is renamed, so its
 			// rename can wait and try again.
-			if (isFolder(source)) WorkspaceFiles.moveFolder(source, target);
-			else await renameReplacing(source, target);
+			if (isFolder(source)) {
+				try {
+					WorkspaceFiles.moveFolder(source, target);
+				} catch (e) {
+					throw heldElsewhere(e) ? heldError(heldFolderNote(relative(this.root, source)), e) : e;
+				}
+			} else
+				await renameReplacing(source, target).catch((e) => {
+					throw heldElsewhere(e) ? heldError(heldNote(relative(this.root, source), "renamed"), e) : e;
+				});
 			this.markOwnWrite(source);
 			this.markOwnWrite(target);
 		});
@@ -1191,7 +1205,8 @@ export class WorkspaceFiles {
 		const folderPrefix = budget?.folderName ? `${budget.folderName}/` : "";
 		for (const path of walkFiles()) {
 			if (performance.now() > deadline) return answer(all(), true);
-			const key = fileKey(path);
+			// Its real name is asked of the disk, which takes as long as reading it: only where something is known by it.
+			const key = budget?.seenKeys || absPathSet?.size || openKeys.size ? fileKey(path) : "";
 			if (budget?.seenKeys?.has(key)) continue;
 			if (imageType(path)) continue;
 			const relPath = normRel(relative(this.root, path));
@@ -1207,20 +1222,19 @@ export class WorkspaceFiles {
 			if (!filter(relPath, folderPrefix ? prefixedRel : undefined)) continue;
 			budget?.seenKeys?.add(key);
 			if (openKeys.size && openKeys.has(key)) continue;
+			let bytes: Uint8Array;
 			try {
 				const st = statSync(path);
 				if (!st.isFile() || st.size > SEARCH_MAX_BYTES) continue;
+				const file = Bun.file(path);
+				// Opened once: opening is most of the time a file takes on Windows. Only a large one is looked into first.
+				if (st.size > SEARCH_ONE_READ && looksBinary(new Uint8Array(await file.slice(0, SNIFF_BYTES).arrayBuffer()), true)) continue;
+				bytes = new Uint8Array(await file.arrayBuffer());
 			} catch {
 				continue;
 			}
-			let sniff: Uint8Array;
-			try {
-				sniff = new Uint8Array(await Bun.file(path).slice(0, SNIFF_BYTES).arrayBuffer());
-			} catch {
-				continue;
-			}
-			if (looksBinary(sniff, true)) continue;
-			const text = await textOf(path);
+			if (looksBinary(bytes.subarray(0, SNIFF_BYTES), true)) continue;
+			const text = textIn(bytes);
 			if (text.includes("\u0000")) continue;
 			const cut = scan(path, text, hits, hitLimit);
 			if (cut) return answer(all(), cut === "time");

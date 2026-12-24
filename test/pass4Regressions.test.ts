@@ -39,7 +39,7 @@ describe("H1 — the type check", () => {
 		expect(check).toContain("id: check");
 		expect(check).toContain("run: hutch run check");
 		expect(check).not.toContain("bun test");
-		expect(tests).toContain("run: bun test");
+		expect(tests).toContain("run: bun scripts/test.ts");
 		expect(tests).toContain("if: ${{ !cancelled() && steps.check.conclusion != 'skipped' }}");
 	});
 });
@@ -406,7 +406,7 @@ describe("M5 — a folder's rename is not tried again after a wait", () => {
 			const saved = ws.write(join(folder, "src", "A.ssl"), ":RETURN 2;\n");
 			const [rename, save] = await Promise.allSettled([renamed, saved]);
 			expect(rename.status).toBe("rejected");
-			expect(String((rename as PromiseRejectedResult).reason?.message)).toContain("EPERM");
+			expect(String((rename as PromiseRejectedResult).reason?.message)).toMatch(process.platform === "win32" ? /^src cannot be renamed: something in it is open/ : /EPERM/);
 			expect(save.status).toBe("fulfilled");
 			// One try, and one folder, with the text that was saved: not the old folder beside the new with half each.
 			expect(tried).toEqual([join(folder, "src")]);
@@ -424,6 +424,7 @@ describe("M5 — a folder's rename is not tried again after a wait", () => {
 
 	test("a file's rename still goes through the rename that waits and tries again", () => {
 		const src = readSrc("src/bun/workspace.ts");
-		expect(src).toContain("if (isFolder(source)) WorkspaceFiles.moveFolder(source, target);\n\t\t\telse await renameReplacing(source, target);");
+		expect(src).toContain("WorkspaceFiles.moveFolder(source, target);");
+		expect(src).toContain("} else\n\t\t\t\tawait renameReplacing(source, target)");
 	});
 });

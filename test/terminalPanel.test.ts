@@ -49,6 +49,7 @@ describe("Integrated Terminal — pure helpers, key guards, and 27-theme WCAG AA
 			"toggle-panel",
 			"toggle-panel-maximize",
 			"command-palette",
+			"quick-open",
 			"zoom-in",
 			"zoom-out",
 			"zoom-reset",
@@ -155,12 +156,13 @@ describe("Integrated Terminal — real backend PTY lifecycle & UI wiring", () =>
 			manager.resize(created.id, 102, 29);
 			const marker = "SSL_STUDIO_TERM_PROBE_42";
 			if (process.platform === "win32") {
-				manager.write(created.id, `echo ${marker}\r\nexit 0\r\n`);
+				manager.write(created.id, `echo ${marker}; $s = $Host.UI.RawUI.WindowSize; "$($s.Height) $($s.Width)"; exit 0\r`);
 			} else {
 				manager.write(created.id, `stty size 2>/dev/null; echo ${marker}; exit 0\r`);
 			}
 
-			for (let i = 0; i < 80 && exitedCode === undefined; i++) {
+			// PowerShell takes seconds to start on a busy Windows.
+			for (let i = 0; i < (process.platform === "win32" ? 400 : 80) && exitedCode === undefined; i++) {
 				await Bun.sleep(50);
 			}
 			expect(exitedCode).toBe(0);
@@ -171,7 +173,7 @@ describe("Integrated Terminal — real backend PTY lifecycle & UI wiring", () =>
 		} finally {
 			manager.disposeAll();
 		}
-	});
+	}, 30_000);
 
 	test("TerminalManager.kill terminates an active shell cleanly", async () => {
 		const manager = new TerminalManager({ onData: () => {}, onExit: () => {} });

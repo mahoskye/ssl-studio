@@ -7,6 +7,7 @@ import { baseName, joinPath } from "../shared/paths";
 import { showPanel } from "./panels/registry";
 import { parsePlan, printPlan } from "./plan/model";
 import { requestPlanPaletteTab } from "./plan/planBridge";
+import { noteSlow } from "./selftestDocs";
 import { applyText, canonical, documents, openFile, state } from "./state";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -47,8 +48,10 @@ export async function selftestCycle(plan: string): Promise<Record<string, boolea
 		await until(() => visibleAssistant());
 	};
 	const step = async (name: string, work: () => Promise<boolean | null | undefined | void>) => {
+		const from = performance.now();
 		const outcome = await work();
 		steps[name] = outcome !== false && outcome !== null;
+		noteSlow(steps, name, from);
 		if (!steps[name]) throw new Error(`step failed: ${name}`);
 	};
 	/** Plan doc, approve, build, review, accept. */

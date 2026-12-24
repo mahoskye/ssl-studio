@@ -380,7 +380,7 @@ describe("LSP Multi-Root Initialization, Scoped SSL Settings & Rename Read-Only 
 						{ path: rootA, name: "Primary" },
 					]);
 					push("lspState", { state: "running" });
-					await Bun.sleep(25);
+					for (let i = 0; i < 200 && !sentLsp.some((m) => m.method === "initialize"); i++) await Bun.sleep(25);
 
 					// 1. Verify initialize.workspaceFolders puts Primary at index 0.
 					const initReq = sentLsp.find((m) => m.method === "initialize");
@@ -537,6 +537,7 @@ describe("View State: Folder Settings Activation, Local Layout Fallback, Dirty L
 		const fileA = `${rootA}/a.ssl`;
 		const fileB = `${rootB}/b.ssl`;
 		const savedCalls: string[] = [];
+		let elsewhere = false;
 		let diskFull = false;
 		const lockCalls: { path: string; readOnly?: boolean }[] = [];
 		const removedFolders: string[] = [];
@@ -564,6 +565,7 @@ describe("View State: Folder Settings Activation, Local Layout Fallback, Dirty L
 				if (method === "setWorkspaceFolderOptions") {
 					const [p, opts] = args as [string, { readOnly?: boolean }];
 					lockCalls.push({ path: p, readOnly: opts.readOnly });
+					if (elsewhere) return currentWs;
 					currentWs = {
 						...currentWs,
 						folders: currentWs.folders!.map((f) => (f.path === p ? { ...f, ...opts } : f)),
@@ -571,6 +573,7 @@ describe("View State: Folder Settings Activation, Local Layout Fallback, Dirty L
 					return currentWs;
 				}
 				if (method === "removeWorkspaceFolder") {
+					if (elsewhere) return currentWs;
 					const p = String(args[0]);
 					removedFolders.push(p);
 					currentWs = {
@@ -647,6 +650,16 @@ describe("View State: Folder Settings Activation, Local Layout Fallback, Dirty L
 					// REQ-09: applyText MUST refuse to mutate a document inside a read-only folder!
 					expect(st.applyText(st.canonical(fileB), "// illegal mutation")).toBe(false);
 					expect(st.documents.get(st.canonical(fileB))!.model.getValue()).toBe(`// disk ${fileB}\n`);
+
+					// Another window has the folder (ADR 0072): it stays as it was, and nothing is said to be done.
+					elsewhere = true;
+					expect(await st.setFolderReadOnly(rootB, false)).toBe(false);
+					expect(await st.setPrimaryFolder(rootB)).toBe(false);
+					expect(await st.removeWorkspaceFolder(rootB)).toBe(false);
+					flush();
+					expect(st.isPathReadOnly(fileB)).toBe(true);
+					expect(snapshot(st.state).messages.map((m) => m.text).filter((text) => /now writable|now the Primary|^Removed/.test(text))).toEqual([]);
+					elsewhere = false;
 
 					// Unlock rootB so we can test STATE-05 removeWorkspaceFolder with a dirty file + clean auto-close!
 					await st.setFolderReadOnly(rootB, false);

@@ -1,6 +1,7 @@
 // Persistent Tucked Folio tab strip for workspace-level center views (Call Graph,
 // Diff Review, Projects switcher) so open document tabs stay one click away
 // inside the same framed Folio Bento island (ADR 0027).
+import { shownPath } from "../../shared/osWords";
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { submenuOrInline, type RowMenuEntry } from "../../shared/contextMenu";
@@ -268,7 +269,7 @@ export function CenterTabStrip(props: {
 									role="tab"
 									aria-selected="false"
 									tabindex={activeFocusKey() === path ? 0 : -1}
-									title={path}
+									title={shownPath(path)}
 									onFocus={() => setFocusedTab(path)}
 									onKeyDown={(e) => {
 										if (handleTabListKeyDown(e, path)) return;
@@ -317,7 +318,7 @@ export function CenterTabStrip(props: {
 										<Icon name="lock" class="tab-lock" />
 									</Show>
 									<Show when={state.conflicts[path]}>
-										<span class="conflict-mark" aria-label="changed on disk">
+										<span class="conflict-mark" aria-label={state.conflicts[path] === "gone" ? "no longer on disk" : "changed on disk"}>
 											!
 										</span>
 									</Show>

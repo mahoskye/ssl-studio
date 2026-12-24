@@ -3,6 +3,7 @@
 // Covers: B1, B5, B11, Q5, plus black-box contract coverage for REQ-01, REQ-04..06,
 // REQ-16..20, KNOB-08..09, CTR-01..10, CTR-12, CTR-14, STATE-10, ERR-01, ERR-03..09,
 // ERR-10..12, and a seeded filesystem state-machine oracle test.
+import { removeFolder } from "./removeFolder";
 import { afterAll, describe, expect, test } from "bun:test";
 import {
 	chmodSync,
@@ -46,9 +47,10 @@ import { WorkspaceCollection } from "../src/bun/workspaceCollection";
 import { createFileFilter, fileChosen, folderPattern, globMatcher, literalPattern, patternsOf } from "../src/shared/fileGlob";
 import { encodingName, eolName, imageType, lineEnds, looksBinary as sharedLooksBinary, sizeText, SNIFF_BYTES, utf16Kind } from "../src/shared/fileKind";
 import { baseName, dirName, isAllowedContextPath, isInside, joinPath, plainFileError, relativePath, relativeTo, resolvePath, UNLISTED } from "../src/shared/paths";
+import { access, giveAccess, keepsItsFiles, takesNoNewFile, unreadable as closeToAll } from "./machine";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-studio-exp-assure-"));
-afterAll(() => rmSync(rootTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+afterAll(() => removeFolder(rootTmp));
 
 const fresh = (name: string) => {
 	const dir = join(rootTmp, name);
@@ -56,8 +58,6 @@ const fresh = (name: string) => {
 	return dir;
 };
 
-const posix = process.platform !== "win32";
-const isRootUser = posix && process.getuid?.() === 0;
 
 function makeHost(overrides: Partial<Host> = {}): Host & { trashed: string[]; events: { event: string; payload: unknown }[] } {
 	const trashed: string[] = [];
@@ -79,12 +79,8 @@ function makeHost(overrides: Partial<Host> = {}): Host & { trashed: string[]; ev
 }
 
 function trySymlink(target: string, linkPath: string): boolean {
-	try {
-		symlinkSync(target, linkPath);
-		return true;
-	} catch {
-		return false;
-	}
+	symlinkSync(target, linkPath);
+	return true;
 }
 
 describe("B1 [CTR-06][ERR-11] — failed rename/copy never leaves orphan parent directories", () => {
@@ -144,20 +140,20 @@ describe("B1 [CTR-06][ERR-11] — failed rename/copy never leaves orphan parent 
 			expect(seen.includes(okDst)).toBe(false);
 
 			// 2. Mid-copy failure during EXDEV fallback cleans up partial destination and leaves source intact
-			if (posix && !isRootUser) {
+			{
 				const badSrc = join(rootA, "partial-src");
 				mkdirSync(badSrc, { recursive: true });
 				writeFileSync(join(badSrc, "A_First.ssl"), ":RETURN 1;\n");
 				const unreadable = join(badSrc, "Z_Locked.ssl");
 				writeFileSync(unreadable, ":RETURN 2;\n");
-				chmodSync(unreadable, 0o000);
+				const readable = closeToAll(unreadable);
 				const badDst = join(rootB, "partial-dst");
 				try {
 					await expect(col.rename(badSrc, badDst)).rejects.toThrow();
 					expect(existsSync(badDst)).toBe(false);
 					expect(existsSync(badSrc)).toBe(true);
 				} finally {
-					chmodSync(unreadable, 0o644);
+					readable();
 				}
 
 				// 3. D6 (P0): If cpSync succeeds completely and post-copy rmSync(src) fails mid-delete,
@@ -167,7 +163,7 @@ describe("B1 [CTR-06][ERR-11] — failed rename/copy never leaves orphan parent 
 				mkdirSync(lockedSub, { recursive: true });
 				writeFileSync(join(rmFailSrc, "A_Important.ssl"), ":RETURN 'keep-me';\n");
 				writeFileSync(join(lockedSub, "B_Locked.ssl"), ":RETURN 'locked';\n");
-				chmodSync(lockedSub, 0o555);
+				const deletable = keepsItsFiles(lockedSub);
 				const rmFailDst = join(rootB, "rm-fail-dst");
 				try {
 					await expect(col.rename(rmFailSrc, rmFailDst)).rejects.toThrow();
@@ -176,7 +172,7 @@ describe("B1 [CTR-06][ERR-11] — failed rename/copy never leaves orphan parent 
 					expect(readFileSync(join(rmFailDst, "A_Important.ssl"), "utf8")).toBe(":RETURN 'keep-me';\n");
 					expect(readFileSync(join(rmFailDst, "locked-sub", "B_Locked.ssl"), "utf8")).toBe(":RETURN 'locked';\n");
 				} finally {
-					chmodSync(lockedSub, 0o755);
+					deletable();
 					try {
 						chmodSync(join(rmFailDst, "locked-sub"), 0o755);
 					} catch {}
@@ -188,14 +184,14 @@ describe("B1 [CTR-06][ERR-11] — failed rename/copy never leaves orphan parent 
 				writeFileSync(join(cpSrc, "A_Copy.ssl"), ":RETURN 1;\n");
 				const cpLocked = join(cpSrc, "Z_NoRead.ssl");
 				writeFileSync(cpLocked, ":RETURN 2;\n");
-				chmodSync(cpLocked, 0o000);
+				const cpReadable = closeToAll(cpLocked);
 				const cpDst = join(rootB, "cp-partial-dst");
 				try {
 					await expect(col.copy(cpSrc, cpDst)).rejects.toThrow();
 					expect(existsSync(cpDst)).toBe(false);
 					expect(existsSync(cpSrc)).toBe(true);
 				} finally {
-					chmodSync(cpLocked, 0o644);
+					cpReadable();
 				}
 			}
 
@@ -403,9 +399,7 @@ describe("[CTR-01][ERR-01] — path confinement, symlinks, dangling links, loops
 		expect(foldVolume("C:\\Work\\Proj\\A.ssl", true)).toBe("c:\\Work\\Proj\\A.ssl");
 		expect(foldVolume("\\\\SERVER\\Share\\Dir\\A.ssl", true)).toBe("\\\\server\\share\\Dir\\A.ssl");
 		expect(foldVolume("C:\\Work\\Proj", false)).toBe("C:\\Work\\Proj");
-		if (posix && process.platform === "linux") {
-			expect(foldsCase(wsDir)).toBe(false);
-		}
+		expect(foldsCase(wsDir)).toBe(process.platform !== "linux");
 		ws.close();
 	});
 });
@@ -459,10 +453,10 @@ describe("[CTR-02][CTR-03][ERR-05] — atomic writes, Windows retry backoff, sym
 		writeFileSync(target, ":RETURN 1;\n");
 		const ws = new WorkspaceFiles(root);
 
-		if (posix) {
-			chmodSync(target, 0o750);
+		{
+			const given = giveAccess(target, 0o750);
 			await ws.write(target, ":RETURN 2;\n");
-			expect(statSync(target).mode & 0o777).toBe(0o750);
+			expect(access(target)).toBe(given);
 			expect(readdirSync(join(root, "sub")).filter((n) => n.endsWith(".ssl-studio-tmp"))).toEqual([]);
 		}
 
@@ -476,10 +470,8 @@ describe("[CTR-02][CTR-03][ERR-05] — atomic writes, Windows retry backoff, sym
 		// Hard link preserves nlink=2 under concurrent writes
 		const hard = join(root, "sub", "Hard.ssl");
 		let hardOk = false;
-		try {
-			linkSync(target, hard);
-			hardOk = true;
-		} catch {}
+		linkSync(target, hard);
+		hardOk = true;
 		if (hardOk) {
 			const v1 = `/* ${"A".repeat(4000)} */\n`;
 			const v2 = `/* ${"B".repeat(200)} */\n`;
@@ -491,7 +483,7 @@ describe("[CTR-02][CTR-03][ERR-05] — atomic writes, Windows retry backoff, sym
 		}
 
 		// OS read-only file and unwritable folder errors
-		if (posix && !isRootUser) {
+		{
 			const roFile = join(root, "Locked.ssl");
 			writeFileSync(roFile, ":RETURN 0;\n");
 			chmodSync(roFile, 0o444);
@@ -506,14 +498,14 @@ describe("[CTR-02][CTR-03][ERR-05] — atomic writes, Windows retry backoff, sym
 			mkdirSync(roDir);
 			const inRoDir = join(roDir, "Keep.ssl");
 			writeFileSync(inRoDir, ":RETURN 1;\n");
-			chmodSync(roDir, 0o555);
+			const writable = takesNoNewFile(roDir);
 			try {
 				const err = await ws.write(inRoDir, ":RETURN 2;\n").catch((e) => String(e?.message ?? e));
 				expect(err).toContain("Keep.ssl");
 				expect(err).toContain("rodir");
 				expect(err).not.toContain(".ssl-studio-tmp");
 			} finally {
-				chmodSync(roDir, 0o755);
+				writable();
 			}
 		}
 		ws.close();
@@ -1866,12 +1858,8 @@ describe("Cycle 3 Adversarial QA Ratchets — Root Copy, Lock-Race RO, Multi-Tab
 		writeFileSync(join(outside, "Secret.ssl"), ":RETURN 9;\n");
 
 		let linked = false;
-		try {
-			symlinkSync(realRoot, aliasRoot, process.platform === "win32" ? "junction" : "dir");
-			linked = true;
-		} catch {
-			linked = false;
-		}
+		symlinkSync(realRoot, aliasRoot, process.platform === "win32" ? "junction" : "dir");
+		linked = true;
 		if (!linked) return;
 
 		const safeLink = join(aliasRoot, "src", "SafeLink.ssl");
@@ -1905,7 +1893,7 @@ describe("Cycle 3 Adversarial QA Ratchets — Root Copy, Lock-Race RO, Multi-Tab
 				expect(readFileSync(join(outside, "Secret.ssl"), "utf8")).toBe(":RETURN 9;\n");
 			}
 
-			if (posix && !isRootUser) {
+			{
 				const roFile = join(aliasRoot, "src", "ReadOnly.ssl");
 				chmodSync(roFile, 0o444);
 				try {
@@ -2008,15 +1996,15 @@ describe("Cycle 3 Adversarial QA Ratchets — Root Copy, Lock-Race RO, Multi-Tab
 		expect(containsOwnRepository(join(root, "deep", "1"))).toBe(true);
 
 		// D3: an unreadable folder (below, or the folder itself) makes the scan incomplete, never a silent all-clear.
-		if (posix && !isRootUser) {
+		{
 			const locked = join(root, "locked-parent", "locked");
 			mkdirSync(join(locked, "repo", ".git"), { recursive: true });
-			chmodSync(locked, 0o000);
+			const readable = closeToAll(locked);
 			try {
 				expect(scanOwnRepositories(join(root, "locked-parent"))).toEqual({ repos: [], truncated: true });
 				expect(scanOwnRepositories(locked)).toEqual({ repos: [], truncated: true });
 			} finally {
-				chmodSync(locked, 0o755);
+				readable();
 			}
 			expect(scanOwnRepositories(join(root, "locked-parent"))).toEqual({ repos: [join(locked, "repo")], truncated: false });
 		}
@@ -2029,12 +2017,8 @@ describe("Cycle 3 Adversarial QA Ratchets — Root Copy, Lock-Race RO, Multi-Tab
 		mkdirSync(join(realRoot, "src"), { recursive: true });
 		writeFileSync(join(realRoot, "src", "Main.ssl"), ":RETURN 1;\n");
 		let linked = false;
-		try {
-			symlinkSync(realRoot, aliasRoot, process.platform === "win32" ? "junction" : "dir");
-			linked = true;
-		} catch {
-			linked = false;
-		}
+		symlinkSync(realRoot, aliasRoot, process.platform === "win32" ? "junction" : "dir");
+		linked = true;
 		if (!linked) return;
 
 		const ws = new WorkspaceFiles(aliasRoot);

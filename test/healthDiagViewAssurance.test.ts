@@ -532,11 +532,17 @@ describe("Output store, log sanitization, ring buffer, persistence & endFollower
 		expect(entries[2]!.level).toBe("error");
 		expect(entries[2]!.text).toContain("Disk write failed");
 
+		// What is said in passing is kept as well: the note is gone in four seconds (ADR 0070).
+		notify("Set 2 documents aside");
+		flush();
+		const kept = snapshot(state.outputEntries).at(-1)!;
+		expect([kept.channel, kept.level, kept.text]).toEqual(["studio", "info", "Set 2 documents aside"]);
+
 		// Scoped channel clear removes only lsp entries
 		clearOutput("lsp");
 		flush();
 		expect(snapshot(state.outputEntries).every((e) => e.channel !== "lsp")).toBe(true);
-		expect(snapshot(state.outputEntries)).toHaveLength(2);
+		expect(snapshot(state.outputEntries)).toHaveLength(3);
 
 		// Cap at 1500 entries (and legacy state.output at 500)
 		for (let i = 0; i < 1530; i++) {

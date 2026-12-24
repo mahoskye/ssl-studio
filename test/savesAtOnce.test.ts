@@ -147,11 +147,7 @@ describe("one file by two names", () => {
 			mkdirSync(join(root, "none", "deep"), { recursive: true });
 			expect(fileKey(join(root, "none", "deep", "New.ssl"))).toBe(before);
 			// And through a link to a folder above it, though the folders below are not made yet.
-			try {
-				symlinkSync(join(root, "none"), join(root, "link"), "dir");
-			} catch {
-				return;
-			}
+			symlinkSync(join(root, "none"), join(root, "link"), "dir");
 			expect(fileKey(join(root, "link", "later", "New.ssl"))).toBe(fileKey(join(root, "none", "later", "New.ssl")));
 			// A link that leads nowhere is known as the file it leads to: a save through it makes that file.
 			symlinkSync(join(root, "nowhere"), join(root, "broken"));

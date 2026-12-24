@@ -85,9 +85,16 @@ export function decodePart(bytes: Uint8Array, cut = true): string {
 /** A whole file as text for a listing or a search: read as what it is written in; "" when it cannot be read. */
 export async function textOf(path: string): Promise<string> {
 	try {
-		const bytes = new Uint8Array(await Bun.file(path).arrayBuffer());
-		if (looksBinary(bytes)) return "";
-		return decode(bytes).text;
+		return textIn(new Uint8Array(await Bun.file(path).arrayBuffer()));
+	} catch {
+		return "";
+	}
+}
+
+/** The text a whole file's bytes hold; empty where they are not text. */
+export function textIn(bytes: Uint8Array): string {
+	try {
+		return looksBinary(bytes) ? "" : decode(bytes).text;
 	} catch {
 		return "";
 	}
