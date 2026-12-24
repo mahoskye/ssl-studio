@@ -149,6 +149,18 @@ describe("whether a developer kept to the screen", () => {
 		expect(bash(`${day}/day look; cp a.ssl ${day}/cold-store/src/`)).toBe(1);
 		expect(outside([{ tool: "Read", what: `${day}/cold-store/src/A.ssl` }, { tool: "Read", what: `${day}/log/shots/001.png` }], day, "newcomer").length).toBe(1);
 	});
+	test("a folder of Windows is the same one with either slash", () => {
+		const there = String.raw`C:\scratch\day-1`;
+		const uses = [
+			{ tool: "Bash", what: "C:/scratch/day-1/day look | head -40" },
+			{ tool: "Bash", what: String.raw`"C:\scratch\day-1\day" look` },
+			{ tool: "Read", what: String.raw`C:\scratch\day-1\brief.md` },
+			{ tool: "Read", what: String.raw`C:\scratch\day-1\log\shots\001.png` },
+		];
+		expect(outside(uses, there, "newcomer")).toEqual([]);
+		const wrong = [{ tool: "Bash", what: "tail C:/scratch/day-1/log/record.jsonl" }, { tool: "Read", what: String.raw`C:\scratch\day-1\log\record.jsonl` }];
+		expect(outside(wrong, there, "newcomer")).toEqual(wrong);
+	});
 	test("a guide is for the one who is said to know it", () => {
 		const guide = [{ tool: "Read", what: "/repo/docs/UI-DESIGN.md" }];
 		expect([outside(guide, day, "old-hand").length, outside(guide, day, "newcomer").length]).toEqual([0, 1]);

@@ -29,17 +29,24 @@ const DOCUMENTS = ["UI-DESIGN.md", "WORKING-DOCUMENTS.md", "PLANNING-MODE.md", "
 /** What a shell line may hold beside the `day` command: cutting its answer to size, and waiting. */
 const HARMLESS = /^(?:head|tail|grep|sed(?! -i)|date$|cat > |sleep|echo|true|cut|wc|cd|for|do|done|then|fi|if|while|D=|DAY=|[A-Za-z_]+=)/;
 
+/** A path with one kind of slash: Windows gives both. What is no path keeps its backslash, such as the `\|` of a grep. */
+const slashed = (text: string) => text.replace(/\\(?=[\w.])/g, "/");
+
 /** The uses that are no part of a day. */
 export function outside(uses: Use[], folder: string, knows: string): Use[] {
-	const day = join(folder, "day");
+	const at = slashed(folder);
+	const day = `${at}/day`;
 	return uses.filter(({ tool, what }) => {
-		if (tool === "Read") return !(what === join(folder, "brief.md") || what.startsWith(join(folder, "log/shots/")) || (knows === "old-hand" && DOCUMENTS.includes(basename(what)) && what.includes("/docs/")));
+		if (tool === "Read") {
+			const path = slashed(what);
+			return !(path === `${at}/brief.md` || path.startsWith(`${at}/log/shots/`) || (knows === "old-hand" && DOCUMENTS.includes(basename(path)) && path.includes("/docs/")));
+		}
 		// Its last word to whoever sent it.
 		if (tool === "SubagentHandback") return false;
 		if (tool !== "Bash") return true;
 		// The words given to `day` are the developer's own text, and may name any path: only what is run counts.
-		const bare = what.replace(/<<-?\s*(['"]?)(\w+)\1[\s\S]*?\n\s*\2\b/g, " ").replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, (text) => (text.includes(day) ? day : '""'));
-		return bare.split(/&&|\|\||[;|\n]/).map((part) => part.trim()).filter(Boolean).some((part) => !(part.startsWith(day) || /^\$\{?\w+\}?(\s|$)/.test(part) || part.startsWith("./day ") || HARMLESS.test(part)) || part.includes(join(folder, "log")) || /tools\/workday/.test(part));
+		const bare = what.replace(/<<-?\s*(['"]?)(\w+)\1[\s\S]*?\n\s*\2\b/g, " ").replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, (text) => (slashed(text).includes(day) ? day : '""'));
+		return slashed(bare).split(/&&|\|\||[;|\n]/).map((part) => part.trim()).filter(Boolean).some((part) => !(part.startsWith(day) || /^\$\{?\w+\}?(\s|$)/.test(part) || part.startsWith("./day ") || HARMLESS.test(part)) || part.includes(`${at}/log`) || /tools\/workday/.test(part));
 	});
 }
 
