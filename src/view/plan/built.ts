@@ -6,9 +6,10 @@
 import { hashText, planHashMatches, testsHash, type SpecUnit } from "./assist";
 import { lastPart, requiredCalls, scriptOf, type BuildRun, type BuildUnit } from "./build";
 import { planTestsOf, type Finding, type Plan, type PlanNode, type PlanTestCase } from "./model";
-import { SSL_ESSENTIALS_GUARDRAIL } from "../../shared/sslStarterPack";
+import { SSL_ESSENTIALS_GUARDRAIL, TEST_WITH_ROWS } from "../../shared/sslStarterPack";
 
-export type BuiltUnit = { name: string; script: string; parameters?: string[]; nodes: string[]; calls: string[] };
+/** `also`: what else its code called when it was accepted. You saw those calls in the review, so they are no difference. */
+export type BuiltUnit = { name: string; script: string; parameters?: string[]; nodes: string[]; calls: string[]; also?: string[] };
 /** Kept in the plan's text under "built". Not part of `planHash`: recording a build does not make its spec stale. */
 export type Built = { units: BuiltUnit[]; nodes: Record<string, string>; tests?: { script: string; hash: string } };
 
@@ -32,6 +33,7 @@ export function builtOf(plan: Plan): Built | null {
 			parameters: Array.isArray(u.parameters) ? u.parameters.filter((p): p is string => typeof p === "string") : [],
 			nodes: strings(u.nodes),
 			calls: strings(u.calls),
+			...(Array.isArray(u.also) ? { also: strings(u.also) } : {}),
 		}));
 	const tests =
 		isObject(raw.tests) && typeof raw.tests.script === "string"
@@ -130,18 +132,21 @@ export function classifyUnits(run: BuildRun, plan: Plan, moved: Record<string, s
  * recorded in. A node `from` does not hold was not on the chart that was built, and is not recorded; one the chart
  * has lost since is recorded, and so shows as removed since it was built.
  */
-export function recordBuilt(plan: Plan, accepted: BuildUnit[], all: SpecUnit[], from: Record<string, string> = nodePrints(plan)): Plan {
+export function recordBuilt(plan: Plan, accepted: BuildUnit[], all: SpecUnit[], from: Record<string, string> = nodePrints(plan), made: Reading["edges"] = []): Plan {
 	const built = builtOf(plan) ?? { units: [], nodes: safeStringMap() };
 	const claimed = new Set(accepted.flatMap((u) => u.nodes ?? []));
 	const units: BuiltUnit[] = built.units.map((u) => ({ ...u, nodes: u.nodes.filter((n) => !claimed.has(n)) }));
 	const names = new Set(all.map((u) => lastPart(u.name)));
 	for (const unit of accepted) {
+		const calls = requiredCalls(unit, plan, all).filter((c) => names.has(lastPart(c)) && !same(lastPart(c), unit.name));
+		const also = [...new Set(made.filter((e) => e.resolved && same(e.from, unit.name) && !same(lastPart(e.target), unit.name) && !calls.some((c) => same(lastPart(c), lastPart(e.target)))).map((e) => e.target))];
 		const record: BuiltUnit = {
 			name: unit.name,
 			script: scriptOf(unit, plan),
 			...(unit.parameters ? { parameters: unit.parameters } : {}),
 			nodes: unit.nodes ?? [],
-			calls: requiredCalls(unit, plan, all).filter((c) => names.has(lastPart(c)) && !same(lastPart(c), unit.name)),
+			calls,
+			...(also.length ? { also } : {}),
 		};
 		const at = units.findIndex((u) => same(u.name, unit.name));
 		if (at >= 0) units[at] = record;
@@ -253,7 +258,7 @@ export function driftOf(plan: Plan, readings: Map<string, Reading | null>, moved
 		const made = (reading?.edges ?? []).filter((e) => same(e.from, unit.name));
 		const expected = [...new Set([...refsIn(plan, nodes), ...unit.calls])];
 		for (const target of expected) if (!same(lastPart(target), unit.name) && !made.some((e) => same(lastPart(e.target), lastPart(target)))) out.push({ kind: "missing-call", unit: unit.name, node: plan.nodes.find((n) => nodes.includes(n.id) && n.ref && same(lastPart(n.ref), lastPart(target)))?.id ?? node, severity: "warning", message: `The chart says ${unit.name} calls ${target}; the code does not.` });
-		const named = new Set(expected.map(lastPart));
+		const named = new Set([...expected, ...(unit.also ?? [])].map(lastPart));
 		const extras = new Set(made.filter((e) => e.resolved && !named.has(lastPart(e.target)) && !same(lastPart(e.target), unit.name)).map((e) => e.target));
 		for (const target of extras) out.push({ kind: "extra-call", unit: unit.name, node, severity: "info", message: `${unit.name} also calls ${target}, which the chart does not show.` });
 	}
@@ -844,17 +849,31 @@ export function pathsMissing(code: string, count: number): number[] {
 
 const NO_TOOLS = "You are inside SSL Studio. You cannot read, search or write files, and you cannot run anything: everything you need is below. Do not call any tool. Your whole answer is your reply, as text. SSL Studio checks it with the language server, and the user reviews it and runs it in STARLIMS.";
 
-export function testsPrompt(plan: Plan, file: string, paths: PlanPath[], code: { name: string; callAs: string; text: string }[], spec: string, patterns = "", skillGuidance = ""): string {
+const TESTS_THAT_TELL = [
+	"- Where the code under test reads or writes a table, each test goes as the example above: Given writes the rows, When calls the code, Then reads back and compares a value. Never leave rows to a comment or a precondition.",
+	"- The rows are those that lead down this path and no other. Work them out from the decisions of the path, and reckon every time back from one dNow := Now();.",
+	"- Where a path ends with nothing done, its rows come as near as can be to the limit at which something would be: a test on an empty table passes whatever the code does.",
+];
+
+export function testsPrompt(plan: Plan, file: string, paths: PlanPath[], code: { name: string; callAs: string; text: string }[], spec: string, patterns = "", skillGuidance = "", tables: readonly string[] = []): string {
 	const custom = planTestsOf(plan);
 	const nodeName = (id?: string) => (id ? plan.nodes.find((n) => n.id === id)?.text.trim() : undefined);
 	return [
 		`PLAN STAGE: tests for ${plan.title || "the plan"}`,
 		NO_TOOLS,
-		`Write the SSL test script ${file}, following the skill ssl-unit-test. One test procedure for each path through the chart below, and its first comment says which: "Path 3: ...". Test what the caller receives. A step you cannot test without data says what it needs in the file's banner.`,
-		"No placeholder and no commented-out call: if a path cannot be reached through what the code offers, its test says so in a comment and reports a failure. Reply with the whole script in one ```ssl block.",
-		...(skillGuidance ? ["", skillGuidance] : []),
 		"",
 		SSL_ESSENTIALS_GUARDRAIL,
+		...(patterns ? ["", "HOW SSL DOES COMMON THINGS. Use only keywords and calls you see here or in the code:", patterns] : []),
+		...(skillGuidance ? ["", skillGuidance] : []),
+		"",
+		"THE SPEC:",
+		spec,
+		"",
+		"THE CODE UNDER TEST:",
+		...code.flatMap((c) => [`${c.name}, called from another script as ExecFunction("${c.callAs}", {...}):`, "```ssl", c.text, "```"]),
+		"",
+		...(tables.length ? [...tables, ""] : []),
+		TEST_WITH_ROWS,
 		"",
 		"THE PATHS:",
 		...paths.map(pathLine),
@@ -869,12 +888,9 @@ export function testsPrompt(plan: Plan, file: string, paths: PlanPath[], code: {
 				]
 			: []),
 		"",
-		"THE CODE UNDER TEST:",
-		...code.flatMap((c) => [`${c.name}, called from another script as ExecFunction("${c.callAs}", {...}):`, "```ssl", c.text, "```"]),
-		"",
-		"THE SPEC:",
-		spec,
-		...(patterns ? ["", "HOW SSL DOES COMMON THINGS. Use only keywords and calls you see here or in the code:", patterns] : []),
+		`YOUR TASK: write the SSL test script ${file}, following the skill ssl-unit-test. One test procedure for each path through the chart above, and its first comment says which: "Path 3: ...". Test what the caller receives, as the code above returns it.`,
+		...TESTS_THAT_TELL,
+		"No placeholder and no commented-out call: if a path cannot be reached through what the code offers, its test says so in a comment and reports a failure. Reply with the whole script in one ```ssl block.",
 	].join("\n");
 }
 
@@ -925,6 +941,7 @@ export function targetedTestsPrompt(
 	spec: string,
 	patterns = "",
 	skillGuidance = "",
+	tables: readonly string[] = [],
 ): string {
 	const custom = planTestsOf(plan);
 	const nodeName = (id?: string) => (id ? plan.nodes.find((n) => n.id === id)?.text.trim() : undefined);
@@ -935,8 +952,6 @@ export function targetedTestsPrompt(
 	return [
 		`PLAN STAGE: targeted test update for ${plan.title || "the plan"}`,
 		NO_TOOLS,
-		`Update the existing SSL test script ${file}, following the skill ssl-unit-test. Focus your updates on the affected paths below (${affectedPathNumbers.map((n) => `Path ${n}`).join(", ") || "all paths"}) and keep all unaffected existing test procedures intact unless they call a changed signature.`,
-		`Every path from 1 to ${allPaths.length} must still be covered ("Path N: ...") and RunTests must still invoke them. Reply with the complete updated script in one \`\`\`ssl block so the user can review a clean diff.`,
 		...(skillGuidance ? ["", skillGuidance] : []),
 		"",
 		SSL_ESSENTIALS_GUARDRAIL,
@@ -967,6 +982,13 @@ export function targetedTestsPrompt(
 		"",
 		"THE SPEC:",
 		spec,
+		...(tables.length ? ["", ...tables] : []),
+		"",
+		TEST_WITH_ROWS,
 		...(patterns ? ["", "HOW SSL DOES COMMON THINGS. Use only keywords and calls you see here or in the code:", patterns] : []),
+		"",
+		`YOUR TASK: update the existing SSL test script ${file}, following the skill ssl-unit-test. Focus your updates on the affected paths above (${affectedPathNumbers.map((n) => `Path ${n}`).join(", ") || "all paths"}) and keep all unaffected existing test procedures intact unless they call a changed signature.`,
+		...TESTS_THAT_TELL,
+		`Every path from 1 to ${allPaths.length} must still be covered ("Path N: ...") and RunTests must still invoke them. Reply with the complete updated script in one \`\`\`ssl block so the user can review a clean diff.`,
 	].join("\n");
 }

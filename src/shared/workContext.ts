@@ -1,3 +1,4 @@
+import { room, SMALL_BUDGET, SMALL_CONTEXT_CHARS, type ContextBudget } from "./contextBudget";
 import { csvDelimiterForPath, parseCsv } from "./csv";
 import { frontMatter } from "./frontMatter";
 import { isFenceClose, matchFenceOpen, unclosedFenceIn } from "./markdownFences";
@@ -22,6 +23,8 @@ export type Work = {
 	specs: DocFile[];
 	/** The tickets it names, and those that name it, that are in the folder. */
 	related: DocFile[];
+	/** The other tickets of its epic: one that speaks of "DEMO-101 to DEMO-104" need not name each. */
+	siblings?: DocFile[];
 	/** Questions nobody has answered: for this ticket, for a ticket it is related to, or for no ticket. */
 	open: DocFile[];
 	/** Questions for this ticket that were answered. */
@@ -44,6 +47,8 @@ export type WorkTextOptions = {
 	includeState?: boolean;
 	/** Specific files from the ticket folder (`{ path, rel }`) whose full text should be attached. */
 	ticketFiles?: { path: string; rel: string }[];
+	/** How much the model it goes to takes; a small one when it is not said. */
+	budget?: ContextBudget;
 };
 
 const same = (a: string | undefined, b: string | undefined) => Boolean(a && b && a.toLowerCase() === b.toLowerCase());
@@ -111,6 +116,7 @@ export function workFor(files: readonly DocFile[], key: string): Work | null {
 		plans,
 		specs: real.filter((file) => file.group === "specs" && (forIt(file) || Boolean(ticket.specs?.some((path) => pathMatchesRef(file.path, path, ticket.path))))),
 		related,
+		siblings: ticket.parent ? tickets.filter((file) => file !== ticket && !related.includes(file) && same(file.parent, ticket.parent)) : [],
 		open: knowledge("questions").filter((file) => toneOf(file.status) === "waiting" && (forIt(file) || forNone(file) || forRelated(file))),
 		answered: knowledge("questions").filter((file) => toneOf(file.status) === "done" && forIt(file)),
 		decisions: [...decided.filter(forIt), ...decided.filter((file) => !forIt(file))].slice(0, DECISIONS_SENT),
@@ -133,6 +139,19 @@ export function ticketAtHand(files: readonly DocFile[], path?: string | null): s
 	if (here?.tickets?.length && here.group !== "tickets" && here.group !== "registries") return here.tickets[0]!;
 	const underWay = real.filter((file) => file.group === "tickets" && file.ticket && file.status && toneOf(file.status) === "active");
 	return underWay.length === 1 ? underWay[0]!.ticket! : "";
+}
+
+/**
+ * The first of the project's tickets a question names, "" when it names none. A key that is only digits is not
+ * looked for: "155 minutes" would name ticket 155.
+ */
+export function ticketNamedIn(question: string, files: readonly DocFile[]): string {
+	const tickets = new Map(files.filter((file) => file.exists && file.group === "tickets" && file.ticket && /\D/.test(file.ticket)).map((file) => [file.ticket!.toLowerCase(), file.ticket!]));
+	for (const key of keysIn(question, new Set(tickets.keys()))) {
+		const ticket = tickets.get(key.toLowerCase());
+		if (ticket) return ticket;
+	}
+	return "";
 }
 
 const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -190,9 +209,11 @@ export function workLabel(work: Work, options: WorkTextOptions = {}): string {
 export const TICKET_CHARS = 3000;
 export const SPEC_CHARS = 3000;
 const ANSWER_CHARS = 400;
+const MAX_DONE_LINES = 12;
+const MAX_SIBLINGS = 12;
 const EXTRA_FILE_CHARS = 3500;
-/** Hard upper character cap across the whole assembled work context so local Ollama models never OOM. */
-export const MAX_WORK_PROMPT_CHARS = 18_000;
+/** The most of the whole work, for a small model; a larger one is given more (`contextBudget`, ADR 0073). */
+export const MAX_WORK_PROMPT_CHARS = SMALL_CONTEXT_CHARS;
 
 export function cut(text: string, limit: number): string {
 	if (text.length <= limit) return text;
@@ -252,27 +273,42 @@ const line = (file: DocFile) => `- ${file.ticket && !file.title?.startsWith(file
 export async function workText(work: Work, readFile: (path: string) => Promise<string | null>, options: WorkTextOptions = {}): Promise<string> {
 	// A prompt has plain line ends, whichever the files are written with.
 	const read = async (path: string) => (await readFile(path))?.replace(/\r\n/g, "\n") ?? null;
+	const budget = options.budget ?? SMALL_BUDGET;
+	const fit = (text: string, limit: number) => cut(text, room(limit, budget));
 	const parts: string[] = ["THE WORK THIS IS FOR, from the project's own documents:"];
 	const ticket = work.ticket;
 	parts.push(`TICKET ${ticket.ticket}: ${ticket.title || ticket.name}${ticket.status ? ` (${ticket.status})` : ""}`);
 	const asked = await read(ticket.path);
-	if (asked !== null && body(asked)) parts.push(cut(body(asked), TICKET_CHARS));
+	if (asked !== null && body(asked)) parts.push(fit(body(asked), TICKET_CHARS));
 	if (work.parentEpic) {
 		const epicBody = await read(work.parentEpic.path);
 		parts.push(
 			"",
 			`PARENT EPIC ${work.parentEpic.ticket}: ${work.parentEpic.title || work.parentEpic.name}${work.parentEpic.status ? ` (${work.parentEpic.status})` : ""}`,
-			...(epicBody !== null && body(epicBody) ? [cut(body(epicBody), 1200)] : []),
+			...(epicBody !== null && body(epicBody) ? [fit(body(epicBody), 1200)] : []),
 		);
 	}
-	if (work.related.length) parts.push("", "RELATED TICKETS:", ...work.related.map(line));
+	// What each of them has to do goes along where there is room: a handover or a test is written from those lines.
+	const roomy = budget.scale > SMALL_BUDGET.scale;
+	const others = async (files: readonly DocFile[]) =>
+		(
+			await Promise.all(
+				files.map(async (file) => {
+					const text = roomy && file !== work.parentEpic ? await read(file.path) : null;
+					const done = text === null ? "" : section(text, "What done looks like");
+					return done ? [line(file), ...done.split("\n").filter((l) => l.trim()).slice(0, MAX_DONE_LINES).map((l) => `  ${l}`)] : [line(file)];
+				}),
+			)
+		).flat();
+	if (work.related.length) parts.push("", "RELATED TICKETS:", ...(await others(work.related)));
+	if (roomy && work.siblings?.length) parts.push("", "OTHER TICKETS OF THE EPIC:", ...(await others(work.siblings.slice(0, MAX_SIBLINGS))));
 	if (work.open.length) parts.push("", "QUESTIONS NOBODY HAS ANSWERED YET (do not guess the answer; say what depends on it):", ...work.open.map(line));
 	if (work.answered.length) {
 		parts.push("", "QUESTIONS THAT WERE ANSWERED:");
 		for (const question of work.answered) {
 			const text = await read(question.path);
 			const answer = text === null ? "" : section(text, "Answer");
-			parts.push(`- ${question.title || question.name}${answer ? ` Answer: ${cut(answer.replace(/\s+/g, " "), ANSWER_CHARS)}` : ""}`);
+			parts.push(`- ${question.title || question.name}${answer ? ` Answer: ${fit(answer.replace(/\s+/g, " "), ANSWER_CHARS)}` : ""}`);
 		}
 	}
 	if (work.decisions.length) {
@@ -281,7 +317,7 @@ export async function workText(work: Work, readFile: (path: string) => Promise<s
 			const text = await read(dec.path);
 			const decBody = text === null ? "" : section(text, "Decision");
 			if (decBody) {
-				parts.push(`- ${dec.title || dec.name}${dec.status ? ` (${dec.status})` : ""}. ${cut(decBody.replace(/\s+/g, " "), ANSWER_CHARS)}`);
+				parts.push(`- ${dec.title || dec.name}${dec.status ? ` (${dec.status})` : ""}. ${fit(decBody.replace(/\s+/g, " "), ANSWER_CHARS)}`);
 			} else {
 				parts.push(line(dec));
 			}
@@ -290,7 +326,7 @@ export async function workText(work: Work, readFile: (path: string) => Promise<s
 	if (options.specs !== false) {
 		for (const spec of work.specs) {
 			const text = await read(spec.path);
-			parts.push("", `SPEC ${spec.title || spec.name}${spec.status ? ` (${spec.status})` : ""}:`, text !== null && body(text) ? cut(body(text), SPEC_CHARS) : "(it could not be read)");
+			parts.push("", `SPEC ${spec.title || spec.name}${spec.status ? ` (${spec.status})` : ""}:`, text !== null && body(text) ? fit(body(text), SPEC_CHARS) : "(it could not be read)");
 		}
 	}
 	if (options.plans !== false && work.plans?.length) {
@@ -302,7 +338,7 @@ export async function workText(work: Work, readFile: (path: string) => Promise<s
 				planDocSections.push(
 					"",
 					`PLAN DOC ${planItem.title || planItem.name}${planItem.status ? ` (${planItem.status})` : ""}:`,
-					raw !== null && body(raw) ? cut(body(raw), SPEC_CHARS) : "(it could not be read)",
+					raw !== null && body(raw) ? fit(body(raw), SPEC_CHARS) : "(it could not be read)",
 				);
 				continue;
 			}
@@ -318,7 +354,7 @@ export async function workText(work: Work, readFile: (path: string) => Promise<s
 	}
 	if (options.includeState && work.stateDoc) {
 		const st = await read(work.stateDoc.path);
-		if (st !== null && body(st)) parts.push("", "PROJECT STATE (STATE.md):", cut(body(st), 1500));
+		if (st !== null && body(st)) parts.push("", "PROJECT STATE (STATE.md):", fit(body(st), 1500));
 	}
 	if (options.includeSchema && work.schemas?.length) {
 		const shown = work.schemas.slice(0, 25);
@@ -358,7 +394,7 @@ export async function workText(work: Work, readFile: (path: string) => Promise<s
 			if (!isAllowedWorkAttachment(tf.rel, tf.path)) continue;
 			const content = await read(tf.path);
 			if (content !== null) {
-				parts.push("", `ATTACHED TICKET FILE ${tf.rel}:`, cut(content, EXTRA_FILE_CHARS));
+				parts.push("", `ATTACHED TICKET FILE ${tf.rel}:`, fit(content, EXTRA_FILE_CHARS));
 			}
 		}
 	}
@@ -378,7 +414,7 @@ export async function workText(work: Work, readFile: (path: string) => Promise<s
 		}
 	}
 	const assembled = parts.join("\n");
-	return assembled.length <= MAX_WORK_PROMPT_CHARS ? assembled : cut(assembled, MAX_WORK_PROMPT_CHARS);
+	return cut(assembled, budget.total);
 }
 
 /** Explains how a document or related ticket is associated with a ticket. */

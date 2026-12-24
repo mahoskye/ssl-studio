@@ -681,7 +681,7 @@ describe("R6B — store.ts localStorage budget & Agent/Tidy wiring invariants", 
 		const storeSrc = readSrc("../src/view/agent/store.ts");
 		expect(storeSrc).toContain("if (snapshot(agent).busy) return;\n\tturnEpoch++;");
 		expect(storeSrc).toContain("if (eventSid && activeTurn?.sessionID && eventSid !== activeTurn.sessionID) return;");
-		expect(storeSrc).toContain("finishStreaming(eventSid);\n\t\taddEntry({ role: \"note\", text: `tool:");
+		expect(storeSrc).toContain("if (isEditorTool(toolNames.get(d?.id))) return;\n\t\taddEntry({ role: \"note\", text: `tool:");
 		expect(storeSrc).toContain("void backend.agent(\"closeSession\", [prevSession]).catch(() => {});");
 	});
 
@@ -698,11 +698,11 @@ describe("R6B — store.ts localStorage budget & Agent/Tidy wiring invariants", 
 		const agentSrc = readSrc("../src/view/agent/Agent.tsx");
 		expect(agentSrc).toContain("if (!root || !isInside(root, path)) return null;");
 		expect(agentSrc).toContain("if (!isAllowedContextPath(rel)) return null;");
-		expect(agentSrc).toContain("let targetPath = candidates[0]?.path ?? \"\";");
+		expect(agentSrc).toContain("isAllowedWorkspaceFile(openCur, curWs) ? openCur");
 		expect(agentSrc).toContain("hashes: new Map(prepared.slices)");
 		expect(agentSrc).toContain("let preparingLock = false;");
 		expect(agentSrc).toContain("setTimeout(() => setDebouncedDeltaSrc(next), 350)");
-		expect(agentSrc).toContain('safely("Could not open review diff"');
+		expect(agentSrc).toContain('safely("Could not open the review"');
 		expect(agentSrc).toContain('safely("Could not add tests to plan"');
 		expect(agentSrc).toContain('safely("Could not record answer"');
 

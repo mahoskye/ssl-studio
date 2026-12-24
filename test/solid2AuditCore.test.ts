@@ -798,7 +798,7 @@ describe("SolidJS 2.0.3 audit — plan/buildRun.ts", () => {
 		const said = (text: string) => ({ sessionID: "s", text, outcome: "succeeded", tokens: { input: 5000, output: 10 }, cost: 0 });
 		const codeFor = (name: string) => said("```ssl\n:PROCEDURE " + name + ";\n:ENDPROC;\n```");
 		/** What a turn is asked to build, from its prompt; null for the second opinion. */
-		const unitAsked = (prompt: string) => /^PLAN STAGE: build (\w+)/.exec(prompt)?.[1] ?? null;
+		const unitAsked = (prompt: string) => /^YOUR TASK: build (\w+)/m.exec(prompt)?.[1] ?? null;
 		const proceduresIn = (text: string) => [...text.matchAll(/:PROCEDURE (\w+)/g)].map((m) => ({ name: m[1], kind: 11, children: [] }));
 
 		const realSession = { analyze: session.analyze, scratchTree: session.scratchTree, scratchCalls: session.scratchCalls, formatText: session.formatText, workspaceSymbols: session.workspaceSymbols };

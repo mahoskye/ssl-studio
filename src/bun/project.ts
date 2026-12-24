@@ -2108,8 +2108,24 @@ ${PLACEHOLDER["AGENTS.md"]}
 - Follow the house style. The language server reports what breaks it.
 - Keep each script under the size limits the Health panel shows.
 - Do not rename a procedure or change its parameters unless asked.
+- A new script starts with the heading Designer gives it: Description,
+  Parameters, Returns, Author, Date and an empty Modification block. Leave
+  Author empty. A script that is there keeps the heading it has.
+- Over each procedure stands a comment with its Procedure, Description,
+  Parameters and Returns, the last on one line and saying what each value holds.
 - A table in the docs has at most four columns, short values in every column
   but the last, and at most one sentence in a cell.
+- Name only scripts, tables and columns that are in this project. Say so when
+  one is missing.
+- Say what nobody has run yet: SSL runs in STARLIMS, not here.
+
+## SSL is not C, SQL or JavaScript
+
+- A comment ends at its first semicolon: \`/* like this;\`, never with \`*/\`.
+- \`:=\` assigns and \`==\` compares text exactly. Arrays start at 1.
+- Call a procedure of the same file with \`DoProc("Name", {args})\`, and one of
+  another script with \`ExecFunction("Category.Script.Name", {args})\`.
+- Values reach SQL as parameters, never joined into its text.
 
 ## Where things are
 

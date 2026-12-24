@@ -207,7 +207,8 @@ saving, the record comes back from the accepted run when the plan next opens.
 - **Drift:** the chart is compared with `ssl/callGraph`, for each built script, as the
   plan or a script changes or a file changes on disk. It reports a procedure that has gone
   (a badge on its nodes) or moved, a call the chart promises and the code does not make, a
-  call the chart does not show, and a procedure with no steps left. These go to Problems
+  call the chart does not show, and a procedure with no steps left. A call that was in the
+  code when you accepted it is not reported: you saw it in the review. These go to Problems
   and the assistant. A report only. The code may well be right, and nothing is repaired.
   "They agree" covers procedures and calls, and says nothing about what the code does.
 
@@ -230,8 +231,10 @@ saving, the record comes back from the accepted run when the plan next opens.
   touched, and removing a node leaves its code for you to remove.
 - **Tests:** "Write the test script" asks the agent, with `ssl-unit-test`, for an SSL script
   with one test per path through the chart (a loop is taken once; at most 24 paths, and the
-  review says if there are more). It goes through the server's checks and up to three
-  tries, then review, even if a check still fails, since you can edit it there. It lands
+  review says if there are more). Each test writes the rows it needs, from the columns the
+  project describes, and rolls them back, so nothing has to be in the database first. It goes
+  through the server's checks and up to three tries; what the server finds is put right with
+  edits, not by writing the script again. Then it goes to review, even if a check still fails, since you can edit it there. It lands
   beside the code as `<Plan>Tests.ssl`. **Nothing has run it.** The review and the
   assistant say so.
 - **Later, not now:** drawing a chart from existing code. Blocks and graph already
@@ -298,9 +301,8 @@ Each step is usable before the next starts.
   second opinion is a separate session, and the review says the code was not run.
 - **Skills may be missing.** The private server loads user-level skills, and the
   Windows machine may not have them. `ask` refuses a step whose named skill is
-  missing. There is also no planning skill yet, because opencode cannot see the
-  `ssl-planner` agent. P2 uses `ssl-plan` when it is installed; until the style guide
-  has one, it says so and works from a basic prompt.
+  missing. Planning uses the style guide's `ssl-plan` when opencode has it, and the
+  starter pack's copy of it when it has not (ADR 0073).
 - **Your code goes to the chosen model.** As with tidy. The corpus and other
   restricted material stay out by the existing boundaries, and the model in use
   is shown before any build.

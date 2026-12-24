@@ -474,7 +474,7 @@ const said = (text: string, cost = 0) => ({ sessionID: "s", text, outcome: "succ
 const codeOf = (name: string) => `:PROCEDURE ${name};\n:ENDPROC;`;
 const fence = (code: string) => "```ssl\n" + code + "\n```";
 /** What a turn is asked to build, from its prompt; null for the second opinion and for the tests. */
-const unitAsked = (prompt: string) => /^PLAN STAGE: build (\w+)/.exec(prompt)?.[1] ?? null;
+const unitAsked = (prompt: string) => /^YOUR TASK: build (\w+)/m.exec(prompt)?.[1] ?? null;
 const proceduresIn = (text: string) => [...text.matchAll(/:PROCEDURE (\w+)/g)].map((m) => ({ name: m[1], kind: 11, children: [] }));
 /** The language server's syntax tree, as far as a build reads it: each procedure, and the lines it runs over. */
 const treeOf = (text: string) => {

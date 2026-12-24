@@ -563,7 +563,7 @@ describe("Agent backend security, SSE parser, lifecycle, and 200+ message sessio
 		const r1 = await agent.ask({ text: "turn-231", keep: true });
 		expect(r1.outcome).toBe("succeeded");
 		expect(r1.text).toBe("Part 1 (turn-231)\nPart 2 (turn-231)");
-		expect(r1.tokens).toEqual({ input: 20, output: 10 });
+		expect(r1.tokens).toEqual({ input: 20, output: 10, cached: 0 });
 
 		const r2 = await agent.ask({ text: "turn-232", sessionID: r1.sessionID, keep: true });
 		expect(r2.outcome).toBe("succeeded");

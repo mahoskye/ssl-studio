@@ -27,71 +27,72 @@ import {
 	type OpencodeOverlayInput,
 } from "../shared/agentCustomizations";
 import { extractReplyParts, type AgentAskInput, type AgentRuntime, type AgentRuntimeConfig, type AgentSkillInfo } from "./agentRuntime";
+import { EditorToolServer } from "./editorTools";
+import { EDITOR_SERVER, READING_EDITOR_TOOLS, type EditorAnswer } from "../shared/editorTools";
 import { opencodeCommand, verbatim } from "./tools";
 import { isLocalModelRef, LOCAL_PROVIDERS, parseModelRef } from "../shared/agentModels";
 import { createRedactedLineStream } from "../shared/outputChannels";
 import { redactSecrets } from "../shared/redact";
 
-/**
- * opencode 2.2.5 gave a model no tools of its own, only code mode; 2.3 gives
- * it `read`, `glob`, `grep`, `subagent` and `skill`. The IDE puts what a turn
- * needs in its prompt and says so there (ADR 0004). Tried on 2.3.2 with a
- * local model: left the file tools, it searched the folder for what it had
- * already been sent and filled its context; left only `skill`, it loaded a
- * skill that had nothing to do with the question. Denied, 2.3 falls back to
- * the code mode of 2.2.5 and a turn is what its prompt says it is. A skill
- * attached to a prompt still arrives: that is not the `skill` tool.
- */
-const NO_TOOLS_OF_ITS_OWN = ["read", "glob", "grep", "subagent", "skill"];
+/** The tools a turn may use without a question when the user opened the workspace to it: read-only and interactive. */
+const READING_TOOLS = ["read", "glob", "grep", "subagent", "skill"];
 
 /**
- * What every session is denied. From `browser` on, added for opencode 2.3:
- * its image tool calls a connected provider's image model, which may bill and
- * writes a file; its MCP resource tools read from whatever servers the user
- * has connected, which is outside the workspace; `browser` is the web by
- * another name. A rule for an action a server does not have denies nothing.
+ * What a session may do starts from nothing: every tool is denied, and a profile allows what it needs by name.
+ *
+ * It was a list of tools to deny until opencode 2.6.7, which had `automation_create`, `generate_image`,
+ * `generate_video` and `opencode_session_create` that no list here knew: tools that act or may bill, open to a turn
+ * the app calls sandboxed. With code mode's own search left as well, a model that needed nothing looked for the
+ * project in an empty catalogue 53 times and never answered. With everything denied a turn is what its prompt says
+ * it is (ADR 0004), and opencode's part of the prompt is 935 tokens instead of 3,320. A skill attached to a prompt
+ * still arrives: that is not the `skill` tool.
  */
-const MCP_RESOURCE_TOOLS = new Set(["opencode_list_mcp_resources", "opencode_read_mcp_resource", "opencode_watch_mcp_event"]);
-const DENY = ["shell", "webfetch", "websearch", "external_directory", "question", "edit", "browser", "experimental_image_generate", "opencode_list_mcp_resources", "opencode_read_mcp_resource", "opencode_watch_mcp_event", ...NO_TOOLS_OF_ITS_OWN];
+const NOTHING: OpencodePermissionRule = { action: "*", resource: "*", effect: "deny" };
+
+/**
+ * What is denied by name when the user has opened tool servers to the agent. Their tools go by names only opencode
+ * knows and are called through code mode, so nothing can be denied wholesale there. A rule for a tool a server does
+ * not have denies nothing.
+ */
+const DENY_BESIDE_SERVERS = [
+	"shell", "webfetch", "websearch", "external_directory", "question", "edit", "browser", ...READING_TOOLS,
+	"experimental_image_generate", "generate_image", "generate_video", "classify",
+	"automation_create", "automation_delete", "automation_list", "automation_pause", "automation_resume", "automation_update",
+	"opencode_session_create", "opencode_session_interrupt", "opencode_session_move", "opencode_session_prompt", "opencode_session_rename",
+	"opencode_worktree_create", "opencode_worktree_list", "opencode_worktree_remove", "opencode_models",
+];
 const INTERACTIVE_ASK_ACTIONS = ["edit", "shell", "webfetch", "websearch", "question"] as const;
+/** opencode's own tools for files, which the app's take the place of. */
+const FILE_TOOLS = new Set<string>(["read", "glob", "grep", "edit"]);
 const MAX_SERVICE_STATE_BYTES = 64 * 1024;
 
 export type OpencodePermissionRule = { action: string; resource: string; effect: "allow" | "deny" | "ask" };
 
 /**
- * Computes the opencode session permission ruleset for the requested execution profile (ADR 0004, ADR 0057).
- * - Automation turns and `"sandbox"` (default) enforce the full 16-action deny ruleset (opening MCP resource tools only when opted-in).
- * - `"read-only"` allows workspace read/search/skill/subagent tools and asks on `question`, keeping writes/shell/web denied.
- * - `"interactive"` allows workspace read/search/skill/subagent tools and requires explicit user approval (`ask`) for `edit`, `shell`, `webfetch`, `websearch`, and `question`, while keeping `external_directory`, `browser`, and `experimental_image_generate` denied.
+ * Computes the opencode session permission ruleset for the requested execution profile (ADR 0004, ADR 0057). opencode
+ * goes by the last rule that matches.
+ * - Automation turns and `"sandbox"` (default) have no tools.
+ * - `"read-only"` allows workspace read/search/skill/subagent tools and asks on `question`.
+ * - `"interactive"` allows the same and requires explicit user approval (`ask`) for `edit`, `shell`, `webfetch`, `websearch`, and `question`.
+ * - With tool servers opted into, their tools stay open and everything else the profile does not allow is denied by name.
+ * - `editorTools`: the turn works on the text in the editors with the app's own tools (ADR 0076). opencode's own for files
+ *   go by what is on disk, and are then left out. A profile that only reads is given no tool that changes anything.
  */
 export function buildSessionPermissions(
 	profile: AgentPermissionProfile = "sandbox",
 	allowMcpTools = false,
 	isAutomation = false,
+	editorTools = false,
 ): OpencodePermissionRule[] {
+	const rule = (effect: OpencodePermissionRule["effect"]) => (action: string): OpencodePermissionRule => ({ action, resource: "*", effect });
+	const rules = allowMcpTools ? [...DENY_BESIDE_SERVERS, `${EDITOR_SERVER}_*`].map(rule("deny")) : [NOTHING];
 	// Fail-closed: only explicit "read-only" or "interactive" on non-automation turns unlock extra tools;
-	// empty strings, unknown strings, and automation turns ALWAYS enforce the full 16-action sandbox.
-	const effectiveProfile: AgentPermissionProfile =
-		!isAutomation && (profile === "read-only" || profile === "interactive") ? profile : "sandbox";
-	if (effectiveProfile === "sandbox") {
-		const denied = allowMcpTools ? DENY.filter((action) => !MCP_RESOURCE_TOOLS.has(action)) : DENY;
-		return denied.map((action) => ({ action, resource: "*", effect: "deny" }));
-	}
-	const rules: OpencodePermissionRule[] = [];
-	const alwaysDenied = ["external_directory", "browser", "experimental_image_generate"];
-	if (!allowMcpTools) alwaysDenied.push(...MCP_RESOURCE_TOOLS);
-	if (effectiveProfile === "read-only") {
-		alwaysDenied.push("shell", "edit", "webfetch", "websearch");
-		for (const action of alwaysDenied) rules.push({ action, resource: "*", effect: "deny" });
-		rules.push({ action: "question", resource: "*", effect: "ask" });
-		for (const action of NO_TOOLS_OF_ITS_OWN) rules.push({ action, resource: "*", effect: "allow" });
-		return rules;
-	}
-	// interactive
-	for (const action of alwaysDenied) rules.push({ action, resource: "*", effect: "deny" });
-	for (const action of INTERACTIVE_ASK_ACTIONS) rules.push({ action, resource: "*", effect: "ask" });
-	for (const action of NO_TOOLS_OF_ITS_OWN) rules.push({ action, resource: "*", effect: "allow" });
-	return rules;
+	// empty strings, unknown strings, and automation turns ALWAYS stay in the sandbox.
+	if (isAutomation) return rules;
+	if (editorTools) rules.push(...(profile === "read-only" ? READING_EDITOR_TOOLS.map((name) => `${EDITOR_SERVER}_${name}`) : [`${EDITOR_SERVER}_*`]).map(rule("allow")));
+	if (profile !== "read-only" && profile !== "interactive") return rules;
+	const beside = <T extends string>(actions: readonly T[]) => actions.filter((action) => !editorTools || !FILE_TOOLS.has(action));
+	return [...rules, ...beside(profile === "read-only" ? ["question"] : INTERACTIVE_ASK_ACTIONS).map(rule("ask")), ...beside(READING_TOOLS).map(rule("allow"))];
 }
 
 /** Resolves the default opencode local background service state path (`$XDG_STATE_HOME/opencode/service.json`). */
@@ -447,6 +448,16 @@ export class Agent implements AgentRuntime {
 	private options: AgentOptions = {};
 	private activeSecrets: string[] = [];
 	private disposed = false;
+	/** The sessions whose turn may use the editor's tools and is out now. */
+	private readonly editorSessions = new Set<string>();
+	private readonly editor = new EditorToolServer((call) => {
+		// The call does not say which session it is of. With one turn out there is only one it can be.
+		const [sessionID, another] = this.editorSessions;
+		if (sessionID && !another) return this.emit("editor.call", { ...call, sessionID });
+		this.editor.answer(call.id, { text: another ? "Two questions are out in two windows, so the app cannot tell which of them this is for. Say so, and that it is to be asked again." : "No question is out.", failed: true });
+	});
+	/** The opencode and the folder that have been given the editor's tools, and whether it took them. */
+	private editorGiven = { to: "", taken: false };
 
 	constructor(
 		readonly emit: (type: string, data: unknown) => void,
@@ -516,6 +527,7 @@ export class Agent implements AgentRuntime {
 		}
 		this.waiters.clear();
 		this.activeSessions.clear();
+		this.editorSessions.clear();
 		const ids = [...this.sessions];
 		this.sessions.clear();
 		this.interactiveSessions.clear();
@@ -568,6 +580,13 @@ export class Agent implements AgentRuntime {
 				return this.commands();
 			case "mcpStatus":
 				return this.mcpStatus();
+			case "editorTools":
+				return this.giveEditorTools();
+			case "editorAnswer": {
+				const answer = args[0] as (EditorAnswer & { id?: unknown }) | undefined;
+				if (typeof answer?.id === "string" && typeof answer.text === "string") this.editor.answer(answer.id, { text: answer.text, ...(answer.failed ? { failed: true } : {}) });
+				return null;
+			}
 			case "skills": {
 				const wanted = Array.isArray(args[0]) ? args[0].filter((x): x is string => typeof x === "string") : [];
 				return this.skills(wanted);
@@ -829,6 +848,7 @@ export class Agent implements AgentRuntime {
 	}
 
 	private teardown(emitOff: boolean, clearFailed = false) {
+		this.takeEditorToolsBack();
 		this.startEpoch++;
 		this.workspaceEpoch++;
 		this.starting = undefined;
@@ -851,6 +871,7 @@ export class Agent implements AgentRuntime {
 		}
 		this.waiters.clear();
 		this.activeSessions.clear();
+		this.editorSessions.clear();
 		this.sessions.clear();
 		this.interactiveSessions.clear();
 		this.pendingPermissions.clear();
@@ -885,6 +906,7 @@ export class Agent implements AgentRuntime {
 
 	dispose() {
 		this.disposed = true;
+		this.editor.stop();
 		const procs: Subprocess<"pipe", "pipe", "pipe">[] = [...this.dyingProcs];
 		if (this.proc) {
 			procs.push(this.proc);
@@ -1349,6 +1371,35 @@ export class Agent implements AgentRuntime {
 			.sort((a, b) => a.name.localeCompare(b.name));
 	}
 
+	/** Gives opencode the editor's tools for the open folder. False where it will not have them: the chat then goes by what a reply says. */
+	private async giveEditorTools(): Promise<boolean> {
+		await this.ensure();
+		const to = `${this.startEpoch}|${this.base}|${this.root() ?? ""}`;
+		// One that refused, or runs on another computer and cannot reach them, is not asked again at each question.
+		if (this.editorGiven.to === to) return this.editorGiven.taken;
+		let taken = false;
+		try {
+			await this.api("PUT", `/api/experimental/mcp/${EDITOR_SERVER}${this.locationQuery()}`, { config: this.editor.config() });
+			for (let wait = 50; !taken && wait < 2_000; wait *= 2) {
+				const servers = (await this.api("GET", `/api/mcp${this.locationQuery()}`))?.data as { name?: string; status?: { status?: string } }[] | undefined;
+				taken = Array.isArray(servers) && servers.some((server) => server?.name === EDITOR_SERVER && server.status?.status === "connected");
+				if (!taken) await new Promise((resolve) => setTimeout(resolve, wait));
+			}
+		} catch {
+			// Said by who asked.
+		}
+		this.editorGiven = { to, taken };
+		return taken;
+	}
+
+	/** An opencode that others use too is not left with tools that nobody answers. One of the app's own ends with it. */
+	private takeEditorToolsBack() {
+		if (this.editorGiven.taken && this.serverMode !== "private" && this.base) {
+			void fetch(`${this.base}/api/experimental/mcp/${EDITOR_SERVER}${this.locationQuery()}`, { method: "DELETE", headers: { Authorization: this.auth }, redirect: "error", signal: AbortSignal.timeout(2_000) }).catch(() => {});
+		}
+		this.editorGiven = { to: "", taken: false };
+	}
+
 	async mcpStatus(): Promise<Record<string, unknown>> {
 		if (this.disposed || this.status.state !== "ready" || !this.base) return {};
 		try {
@@ -1405,6 +1456,7 @@ export class Agent implements AgentRuntime {
 				const providerID = String(m?.providerID ?? "").trim();
 				const id = String(m?.modelID ?? m?.id ?? "").trim();
 				const normalized = providerID && id ? `${providerID.toLowerCase()}/${id.toLowerCase()}` : "";
+				const context = Number(m?.limit?.context);
 				return {
 					providerID,
 					id,
@@ -1412,6 +1464,7 @@ export class Agent implements AgentRuntime {
 					local: LOCAL_PROVIDERS.has(providerID.toLowerCase()) || (Boolean(normalized) && own.has(normalized)),
 					tools: Boolean(m?.capabilities?.tools),
 					variants: Array.isArray(m?.variants) ? m.variants.map((v: any) => String(v?.id ?? "")).filter(Boolean) : [],
+					...(Number.isFinite(context) && context > 0 ? { context } : {}),
 				};
 			})
 			.filter((m) => Boolean(m.providerID && m.id))
@@ -1497,6 +1550,17 @@ export class Agent implements AgentRuntime {
 		return { providerID: local.providerID, id: local.id };
 	}
 
+	/**
+	 * The reasoning level to ask for, or nothing where the model does not have it. The level is one setting for every
+	 * model, and opencode fails a turn that names a level its model lacks with "no route", which reads as a provider that
+	 * cannot be reached. A model the catalog does not list is asked as the setting says.
+	 */
+	private async levelFor(model: { providerID: string; id: string }, level: string): Promise<string> {
+		if (!level) return "";
+		const listed = (await this.models().catch(() => [])).find((m) => m.providerID === model.providerID && m.id === model.id);
+		return !listed || listed.variants.includes(level) ? level : "";
+	}
+
 	/** A fresh session, one prompt, the whole reply. */
 	async ask(input: AskInput): Promise<AgentReply> {
 		await this.ensure();
@@ -1549,7 +1613,8 @@ export class Agent implements AgentRuntime {
 			if (!sessionID) {
 				const baseModel = await this.model();
 				ensureTurnStillValid("the agent session could be created");
-				const requestedVariant = (input.variant ?? this.options.reasoningVariant ?? "").trim();
+				const requestedVariant = await this.levelFor(baseModel, (input.variant ?? this.options.reasoningVariant ?? "").trim());
+				ensureTurnStillValid("the agent session could be created");
 				const model = requestedVariant ? { ...baseModel, variant: requestedVariant } : baseModel;
 				const modelKey = `${baseModel.providerID}/${baseModel.id}`;
 				const mergedOverlay = this.computeOverlay(this.options);
@@ -1558,7 +1623,7 @@ export class Agent implements AgentRuntime {
 					!input.automation && (input.permissionProfile === "read-only" || input.permissionProfile === "interactive")
 						? input.permissionProfile
 						: "sandbox";
-				const permissions = buildSessionPermissions(profile, allowMcpTools, Boolean(input.automation));
+				const permissions = buildSessionPermissions(profile, allowMcpTools, Boolean(input.automation), Boolean(input.editorTools));
 				const chosenAgent = typeof input.agent === "string" && input.agent.trim() ? input.agent.trim() : undefined;
 				const created = await this.api("POST", "/api/session", {
 					title: input.title ?? "SSL Studio",
@@ -1585,6 +1650,7 @@ export class Agent implements AgentRuntime {
 					throw new Error("A request is already in progress on this session.");
 				}
 				this.activeSessions.set(sessionID, turnLock);
+				if (input.editorTools && !input.automation) this.editorSessions.add(sessionID);
 				lockedSessionID = sessionID;
 				this.sessions.add(sessionID);
 				if (!input.automation && (profile === "read-only" || profile === "interactive")) {
@@ -1730,7 +1796,10 @@ export class Agent implements AgentRuntime {
 					.filter((p): p is { type: "reasoning"; text: string } => p.type === "reasoning" && p.text.length > 0)
 					.map((p) => p.text)
 					.join("\n");
-				const tokens = assistant.reduce((t, m) => ({ input: t.input + (m.tokens?.input ?? 0), output: t.output + (m.tokens?.output ?? 0) }), { input: 0, output: 0 });
+				const tokens = assistant.reduce(
+					(t, m) => ({ input: t.input + (m.tokens?.input ?? 0), output: t.output + (m.tokens?.output ?? 0), cached: t.cached + (m.tokens?.cache?.read ?? 0) + (m.tokens?.cache?.write ?? 0) }),
+					{ input: 0, output: 0, cached: 0 },
+				);
 				const cost = assistant.reduce((c, m) => c + (m.cost ?? 0), 0);
 				const assistantErrorRaw = assistant
 					.map((m) => m.error)
@@ -1778,6 +1847,7 @@ export class Agent implements AgentRuntime {
 		} finally {
 			if (lockedSessionID && this.activeSessions.get(lockedSessionID) === turnLock) {
 				this.activeSessions.delete(lockedSessionID);
+				this.editorSessions.delete(lockedSessionID);
 			}
 		}
 	}

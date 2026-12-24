@@ -243,6 +243,7 @@ let agentAskCalls = 0;
 let agentStartState = "ready";
 let agentSkills: { id: string }[] = [{ id: "ssl-unit-test" }, { id: "ssl-new-procedure" }];
 let agentReplyText = "";
+let strictAnswer: { code: string; severity: number; message: string; line: number }[] | null = null;
 
 // Full DialogQueue.unified export isolation so 3-OS alphabetical CI order never poisons downstream view tests (C3-11).
 const [planDialogOverlay, setPlanDialogOverlay] = createSignal<DialogOverlay | null>(null);
@@ -358,6 +359,8 @@ class TestRpcSocket extends EventTarget {
 					result = [...diskFiles.keys()];
 				} else if (method === "searchScan") {
 					result = { hits: [...searchScanHits], timedOut: false };
+				} else if (method === "strictFindings") {
+					result = strictAnswer;
 				} else if (method === "historyKeep") {
 					const p = String(args[0]);
 					historyKeepCalls.push(p);
@@ -420,6 +423,7 @@ const {
 	latestAssistOf,
 	planAgentHandoffOptions,
 	readContext,
+	specState,
 	refine,
 	resetAssists,
 	stopAssist,
@@ -677,6 +681,176 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		expect(snapshot(state).messages.some((m) => m.text.toLowerCase().includes("read-only"))).toBe(true);
 	});
 
+	test("[REQ-23] what the language server finds in a test script is mended with edits, not by writing the script again", async () => {
+		const { planPath } = setupPlanWorkspace({ readOnly: false, built: true });
+		const analyzed = (session as any).analyze;
+		(session as any).analyze = async (text: string) => ({
+			...(await analyzed(text)),
+			diagnostics: text.includes("nSpare") ? [{ line: 3, severity: 2, code: "unused_variable", message: "Variable 'nSpare' is declared but never used" }] : [],
+		});
+		const asked: string[] = [];
+		agentReplyText = "```ssl\n/* Path 1: main;\n:PROCEDURE RunTests;\n\t:DECLARE nSpare;\n\t:RETURN .T.;\n:ENDPROC;\n```";
+		onAgentAskHook = async (input: any) => {
+			asked.push(input.text);
+			if (asked.length === 2) agentReplyText = "```ssl\n<<<<<<< SEARCH\n\t:DECLARE nSpare;\n=======\n>>>>>>> REPLACE\n```";
+		};
+		try {
+			await writeTests(planPath);
+			flush();
+			expect(asked.length).toBe(2);
+			expect(asked[1]).toContain("one edit for each place");
+			expect(asked[1]).toContain("nSpare");
+			expect(review()!.proposed).toContain(":PROCEDURE RunTests;\n\t:RETURN .T.;");
+			expect(review()!.note).toBeUndefined();
+		} finally {
+			(session as any).analyze = analyzed;
+			onAgentAskHook = null;
+			closeReview();
+			flush();
+		}
+	});
+
+	test("[REQ-13] accepting a build records what its code calls, so that those calls are no difference", async () => {
+		const { planPath, planObj } = setupPlanWorkspace({ readOnly: false, built: true });
+		const calls = (session as any).scratchCalls;
+		(session as any).scratchCalls = async () => [{ from: "ValidateFields", target: "Lots.Lot.IsOpen", resolved: true }, { from: "ValidateFields", target: "Lots.Lot.Gone", resolved: false }];
+		updateAssist(planPath, {
+			run: {
+				planHash: planHash(planObj), prints: nodePrints(planObj), model: "ollama/qwen3", started: "2026-12-05T00:00:00Z", status: "done", tokens: 1, cost: 0, budget: { tokens: 400000 },
+				map: [{ node: "n2", unit: "ValidateFields" }], accepted: [],
+				units: [{ name: "ValidateFields", script: "src/NewTarget.ssl", signature: ":PROCEDURE ValidateFields;", nodes: ["n2"], status: "passed", attempts: 1, code: ":PROCEDURE ValidateFields;\n\t:RETURN .T.;\n:ENDPROC;" }],
+			} as any,
+		});
+		flush();
+		try {
+			await reviewBuild(planPath);
+			flush();
+			await review()!.onAccept(review()!.proposed);
+			flush();
+			const built = JSON.parse(documents.get(planPath)!.model.getValue()).built;
+			expect(built.units.find((u: any) => u.name === "ValidateFields").also).toEqual(["Lots.Lot.IsOpen"]);
+		} finally {
+			(session as any).scratchCalls = calls;
+			closeReview();
+			flush();
+		}
+	});
+
+	const specReply = (questions: unknown[]) =>
+		[
+			"<<<SPEC",
+			"# Plan Doc\n## Prior art\nNone.",
+			"<<<UNITS",
+			JSON.stringify([{ name: "ValidateFields", script: "SampleFlow.ssl", nodes: ["n1", "n2", "n3"], lines: 12 }]),
+			"<<<MAP",
+			JSON.stringify([{ node: "n2", becomes: "ValidateFields" }]),
+			"<<<QUESTIONS",
+			JSON.stringify(questions),
+			"<<<END",
+		].join("\n");
+	const decisionsNow = (path: string) => (JSON.parse(documents.get(path)!.model.getValue()).decisions ?? []) as { question: string; [key: string]: unknown }[];
+
+	test("[REQ-19] a plan doc that assumed answers is read with them, and approving it answers them", async () => {
+		const { planPath, planDocPath } = setupPlanWorkspace({ readOnly: false, planDoc: "" });
+		diskFiles.delete(planDocPath);
+		const before = decisionsNow(planPath).length;
+		agentReplyText = specReply([{ question: "Which table?", node: "n2", assumed: "SAMPLES" }]);
+		await writeSpec(planPath);
+		expect(review()).not.toBeNull();
+		expect(review()!.checks?.some((c) => c.ok === null && c.detail?.includes("Which table? SAMPLES"))).toBe(true);
+		// The unit goes in the script the plan names.
+		expect(review()!.proposed).toContain('"script": "src/SampleFlow.ssl"');
+		// Your own words in the review are the answer that counts.
+		await review()!.onAccept(review()!.proposed.replace("** SAMPLES", "** ORDERS"));
+		closeReview();
+		flush();
+		expect(decisionsNow(planPath).slice(before)).toEqual([{ question: "Which table?", node: "n2", answer: "ORDERS" }]);
+		expect(await specState(planPath)).toBe("current");
+	});
+
+	test("[REQ-19] rejecting it leaves the questions to answer, and one with no assumption holds the doc back", async () => {
+		const { planPath, planDocPath } = setupPlanWorkspace({ readOnly: false, planDoc: "" });
+		diskFiles.delete(planDocPath);
+		const before = decisionsNow(planPath).length;
+		agentReplyText = specReply([{ question: "Which table?", assumed: "SAMPLES" }]);
+		await writeSpec(planPath);
+		await review()!.onReject!();
+		closeReview();
+		flush();
+		expect(decisionsNow(planPath).slice(before)).toEqual([{ question: "Which table?", suggested: ["SAMPLES"] }]);
+
+		const again = setupPlanWorkspace({ readOnly: false, planDoc: "" });
+		diskFiles.delete(again.planDocPath);
+		agentReplyText = specReply([{ question: "Which table?", assumed: "SAMPLES" }, { question: "Who may release?" }]);
+		await writeSpec(again.planPath);
+		flush();
+		expect(review()).toBeNull();
+		expect(decisionsNow(again.planPath).map((d) => d.question)).toEqual(expect.arrayContaining(["Which table?", "Who may release?"]));
+	});
+
+	test("[REQ-18] a model with room is given the code of the procedures the chart's words match, and of the ones beside them", async () => {
+		const { planObj } = setupPlanWorkspace({ readOnly: false });
+		diskFiles.set("/ws/src/Helper.ssl", ":PROCEDURE ValidateIt;\n:RETURN 1;\n:ENDPROC;\n:PROCEDURE Beside;\n:RETURN 2;\n:ENDPROC;\n");
+		const { workspaceSymbols, scratchTree } = session as any;
+		const { models } = snapshot(agent);
+		const { agentModel } = snapshot(state).settings;
+		const of = (id: string, context?: number) => ({ providerID: "ollama", id, name: id, local: true, tools: true, variants: [], context }) as any;
+		const use = (id: string) => {
+			setAgent((s) => { s.models = [of("small"), of("large", 512_000)]; });
+			setState((s) => { s.settings.agentModel = `ollama/${id}`; });
+			flush();
+		};
+		(session as any).workspaceSymbols = async () => [{ name: "ValidateIt", kind: 12, location: { uri: "file:///ws/src/Helper.ssl", range: { start: { line: 0 }, end: { line: 0 } } } }];
+		(session as any).scratchTree = async () => ["ValidateIt", "Beside"].map((name, i) => ({ kind: "procedure", name, range: { start: { line: i * 3 }, end: { line: i * 3 + 2 } } }));
+		searchScanHits.push({ path: "/ws/src/Helper.ssl", line: 1, text: ":PROCEDURE ValidateIt;" });
+		try {
+			use("large");
+			const large = await survey(planObj);
+			expect(large).toContain(":PROCEDURE ValidateIt;\n:RETURN 1;\n:ENDPROC;");
+			expect(large).toContain(":PROCEDURE Beside;\n:RETURN 2;\n:ENDPROC;");
+			// A line found by several of the chart's words is told once.
+			expect(large.split("src/Helper.ssl:1:")).toHaveLength(2);
+			use("small");
+			const small = await survey(planObj);
+			expect(small).toContain("ValidateIt in src/Helper.ssl");
+			expect(small).not.toContain(":RETURN 1;");
+		} finally {
+			Object.assign(session, { workspaceSymbols, scratchTree });
+			setAgent((s) => { s.models = models; });
+			setState((s) => { s.settings.agentModel = agentModel; });
+			flush();
+		}
+	});
+
+	test("[REQ-08] what a build is judged by holds the strict check's findings, but not an unused variable or a listed global", async () => {
+		const { read } = await import("../src/view/plan/buildRun");
+		const kept = session.sslSettings;
+		strictAnswer = [
+			{ code: "undeclared_variable", severity: 2, message: "Variable 'EXITFOR' is not declared", line: 4 },
+			{ code: "undeclared_variable", severity: 2, message: "Variable 'gsSite' is not declared", line: 5 },
+			{ code: "unused_variable", severity: 4, message: "Variable 'nA' is declared but never used", line: 2 },
+		];
+		session.sslSettings = () => ({ diagnostics: { globals: ["GSSITE"] } });
+		try {
+			expect((await read("x := 1;")).findings).toEqual([strictAnswer[0]!]);
+			// A server that gave no answer to it leaves the editor's findings as they are.
+			strictAnswer = null;
+			expect((await read("x := 1;")).findings).toEqual([]);
+		} finally {
+			strictAnswer = null;
+			session.sslSettings = kept;
+		}
+	});
+
+	test("[REQ-18] a refine that asks to read what it was given is taken as answered, and does not cost a turn", async () => {
+		const { planPath } = setupPlanWorkspace({ readOnly: false });
+		agentReplyText = `<<<QUESTIONS\n[{"question":"Which status?"}]\n>>>QUESTIONS\n<<<CONTEXT\n[{"element":"the SAMPLES table"}]\n>>>CONTEXT`;
+		await refine(planPath);
+		flush();
+		expect(agentAskCalls).toBe(1);
+		expect(decisionsNow(planPath).some((d) => d.question === "Which status?")).toBe(true);
+	});
+
 	test("[REQ-22][REQ-23][CTR-06][ERR-09] B3: reviewBuild & writeTests pass target path into openReview() and guard RO before backend.write", async () => {
 		const { planPath, planObj } = setupPlanWorkspace({ readOnly: false, built: true });
 		// Populate a passed build unit waiting for review
@@ -856,7 +1030,7 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		expect(imp).toContain("relativeInWorkspace(");
 
 		const runSrc = readSrc("src/view/plan/run.ts");
-		const onAccept = between(runSrc, "onAccept: async (final) => {", "setState((s) => {");
+		const onAccept = between(runSrc, "onAccept: async (reviewed) => {", "setState((s) => {");
 		expect(onAccept).toContain("sameText(currentDocText, original)");
 	});
 
@@ -2643,6 +2817,14 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 		expect(mrCtx).toContain("(blocked:");
 		(session as any).workspaceSymbols = async () => [];
 
+		// A procedure asked for comes whole, and with the way to call it: the server's symbol covers its name only.
+		(session as any).workspaceSymbols = async () => [{ name: "HelperCalc", kind: 12, location: { uri: "file:///shared/src/Helper.ssl", range: { start: { line: 0 }, end: { line: 0 } } } }];
+		(session as any).scratchTree = async (txt: string) => [{ kind: "procedure", name: "HelperCalc", range: { start: { line: 0 }, end: { line: txt.trimEnd().split("\n").length - 1 } } }];
+		const wholeCtx = await readContext([{ procedure: "HelperCalc" }]);
+		expect(wholeCtx).toContain(":PROCEDURE HelperCalc;\n:ENDPROC;");
+		expect(wholeCtx).toContain('Helper.HelperCalc", {...})');
+		(session as any).workspaceSymbols = async () => [];
+
 		// 4. Mounted reactive same-Primary reload proof (PlanView, PlanAssistant, NodeImplementation all react to workspaceResetTick() even when workspaceKey() is identical!)
 		const reactEnv = setupPlanWorkspace({ built: true });
 		const reactDoc = documents.get(canonical(reactEnv.planPath))!;
@@ -3070,10 +3252,10 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 		(session as any).scratchCalls = async () => [];
 		(session as any).scratchTree = async () => [];
 		await startScopedBuild(localEnv.planPath, { kind: "node", nodeId: "n2", label: "Validate intake" });
-		const buildPrompts = promptsSeen.filter((p) => p.startsWith("PLAN STAGE: build "));
+		const buildPrompts = promptsSeen.filter((p) => p.startsWith("PLAN STAGE: build\n"));
 		expect(buildPrompts.length).toBe(1);
-		expect(buildPrompts[0]).toContain("PLAN STAGE: build ValidateIntake");
-		expect(buildPrompts.some((p) => p.includes("PLAN STAGE: build PublishResult"))).toBe(false);
+		expect(buildPrompts[0]).toContain("YOUR TASK: build ValidateIntake");
+		expect(buildPrompts.some((p) => p.includes("YOUR TASK: build PublishResult"))).toBe(false);
 		const run = latestAssistOf(localEnv.planPath).run!;
 		expect(run.scope).toEqual({ kind: "node", nodeId: "n2", label: "Validate intake" });
 		expect(run.units.find((u) => u.name === "ValidateIntake")?.status).toBe("passed");
@@ -3144,9 +3326,9 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 		(session as any).scratchCalls = async () => [];
 		(session as any).scratchTree = async () => [];
 		await startBuild(pausedEnv.planPath, latestAssistOf(pausedEnv.planPath).run?.scope);
-		const resumedBuildPrompts = resumePrompts.filter((p) => p.startsWith("PLAN STAGE: build "));
+		const resumedBuildPrompts = resumePrompts.filter((p) => p.startsWith("PLAN STAGE: build\n"));
 		expect(resumedBuildPrompts.length).toBe(1);
-		expect(resumedBuildPrompts[0]).toContain("PLAN STAGE: build ValidateIntake");
+		expect(resumedBuildPrompts[0]).toContain("YOUR TASK: build ValidateIntake");
 		expect(latestAssistOf(pausedEnv.planPath).run?.scope).toEqual(pausedScope);
 		expect(latestAssistOf(pausedEnv.planPath).run?.units.find((u) => u.name === "PublishResult")?.status).toBe("kept");
 		closeReview();

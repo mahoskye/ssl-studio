@@ -345,7 +345,7 @@ import { fileManifest, listDocs, readProject } from "../src/bun/project";
 import { WorkspaceFiles } from "../src/bun/workspace";
 import { catalogItems } from "../src/shared/projectDocs";
 import { schemaList } from "../src/shared/schemaList";
-import { ticketAtHand, workFor, workLabel, workText } from "../src/shared/workContext";
+import { ticketAtHand, ticketNamedIn, workFor, workLabel, workText } from "../src/shared/workContext";
 
 describe("the demo project's working documents", () => {
 	const root = join(import.meta.dir, "..", "examples", "due-dates");
@@ -523,6 +523,17 @@ describe("the demo project's working documents", () => {
 		expect((await listed()).find((d) => d.name.endsWith("SetSampleDueDates.plan.md"))?.tickets).toEqual(["DEMO-101"]);
 	});
 
+	test("a ticket the question names is the one it is about", async () => {
+		const docs = await listed();
+		expect(ticketNamedIn("Fix DEMO-101 in this script: it counted 155 minutes.", docs)).toBe("DEMO-101");
+		expect(ticketNamedIn("Is this what (demo-102) asks, or DEMO-101?", docs)).toBe("DEMO-102");
+		// A key of no ticket here, a number, and a question that names none.
+		expect(ticketNamedIn("What did OLD-9 want?", docs)).toBe("");
+		expect(ticketNamedIn("Why 155 minutes?", docs)).toBe("");
+		const numbered = [{ ...docs.find((d) => d.ticket === "DEMO-101")!, ticket: "155" }];
+		expect(ticketNamedIn("Why 155 minutes?", numbered)).toBe("");
+	});
+
 	test("the ticket at hand is the open document's, or the one ticket under way", async () => {
 		const docs = await listed();
 		const at = (name: string) => docs.find((d) => d.name.endsWith(name))!.path;
@@ -636,7 +647,7 @@ describe("a plan's ticket", () => {
 	});
 
 	test("the work it is for goes to the planner with what else it is told", () => {
-		expect(refinePrompt(newPlan("x"), "SURVEY", "THE WORK THIS IS FOR:\nTICKET LIMS-7")).toEndWith("SURVEY\n\nTHE WORK THIS IS FOR:\nTICKET LIMS-7");
+		expect(refinePrompt(newPlan("x"), "SURVEY", "THE WORK THIS IS FOR:\nTICKET LIMS-7")).toContain("SURVEY\n\nTHE WORK THIS IS FOR:\nTICKET LIMS-7");
 	});
 });
 

@@ -357,14 +357,14 @@ describe("a question as it is sent", () => {
 	});
 
 	test("with code, the code follows it, and the agent is told it cannot read files", () => {
-		const text = composeQuestion("Why?", { file: "src/A.ssl", label: "lines 3-9", code: ":RETURN 1;" });
-		expect(text).toBe("Why?\n\nAbout this code from src/A.ssl, lines 3-9:\n```ssl\n:RETURN 1;\n```\n\nYou cannot read files in this session; answer from the code above.");
+		const text = composeQuestion("Why?", { file: "src/A.sql", label: "lines 3-9", code: ":RETURN 1;" });
+		expect(text).toBe("Why?\n\nAbout this code from src/A.sql, lines 3-9:\n```sql\n:RETURN 1;\n```\n\nYou cannot read files in this session; answer from the code above.\nDo what is asked and nothing beside it: no code that was not asked for. Begin with the answer itself, not with how you will go about it.");
 	});
 
 	test("with the work it is for, the work comes first and the question is marked", () => {
 		const text = composeQuestion("Which cases?", null, "THE WORK THIS IS FOR:\nTICKET A-1: First");
-		expect(text).toBe("THE WORK THIS IS FOR:\nTICKET A-1: First\n\nTHE QUESTION:\nWhich cases?\n\nYou cannot read files in this session; answer from the documents above.");
-		expect(composeQuestion("Q", { file: "a.ssl", label: "lines 1-2", code: "x" }, "WORK")).toEndWith("answer from the code and the documents above.");
+		expect(text).toBe("THE WORK THIS IS FOR:\nTICKET A-1: First\n\nTHE QUESTION:\nWhich cases?\n\nYou cannot read files in this session; answer from the documents above.\nDo what is asked and nothing beside it: no code that was not asked for. Begin with the answer itself, not with how you will go about it.\nIf you change code, show each changed place once, in a ```ssl block of its own that begins and ends with two unchanged lines, copied exactly: the app puts it where those lines stand. A new script is written whole in one ```ssl block, under a line `New file: ` with its path. Quote other code `inline`.");
+		expect(composeQuestion("Q", { file: "a.sql", label: "lines 1-2", code: "x" }, "WORK")).toContain("answer from the code and the documents above.");
 	});
 });
 

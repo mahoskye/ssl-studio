@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { planHash, testsHash, unaccounted, specPrompt, type SpecUnit } from "../src/view/plan/assist";
 import { assembleScript, newRun, nextUnit, nodeStatuses, procedureBodySpan, procedureSpans, procedureText, reviewPrompt, scriptEntrySpan, unbuiltNodes, unitPrompt, type BuildRun, type BuildUnit } from "../src/view/plan/build";
-import { anyChanges, builtOf, changesSince, changeText, chartChanges, classifyUnits, driftFindings, driftOf, journeyBreakdown, journeyDraft, journeyOptionLabel, nodeCodeDetails, nodePrint, nodePrints, nodeTestContext, pathLine, pathsForNode, pathsMissing, planPaths, recordBuilt, recordTests, revisionText, settleBuilt, settledNodes, testsPrompt, unitsOfNode, type Reading } from "../src/view/plan/built";
+import { anyChanges, builtOf, changesSince, changeText, chartChanges, classifyUnits, driftFindings, driftOf, journeyBreakdown, journeyDraft, journeyOptionLabel, nodeCodeDetails, nodePrint, nodePrints, nodeTestContext, pathLine, pathsForNode, pathsMissing, planPaths, recordBuilt, recordTests, revisionText, settleBuilt, settledNodes, targetedTestsPrompt, testsPrompt, unitsOfNode, type Reading } from "../src/view/plan/built";
 import { checkPlan, parsePlan, printPlan, setText, type Plan } from "../src/view/plan/model";
 
 const plan = (): Plan => ({
@@ -258,6 +258,27 @@ describe("drift", () => {
 	test("a call the chart does not show is a note, and only for what resolves", () => {
 		const main = reading({ edges: [...reading().edges, { from: "Release", target: "Audit", resolved: true }, { from: "Release", target: "Typo", resolved: false }] });
 		expect(driftOf(built(), readings(main))).toMatchObject([{ kind: "extra-call", severity: "info", message: "Release also calls Audit, which the chart does not show." }]);
+	});
+	test("a call that was in the code when it was accepted is no difference, and one added later is", () => {
+		const base = built();
+		const units = builtOf(base)!.units.filter((u) => u.name === "Release").map((u) => ({ ...u, status: "passed" })) as unknown as Parameters<typeof recordBuilt>[1];
+		const all = builtOf(base)!.units as unknown as Parameters<typeof recordBuilt>[2];
+		const made = [...reading().edges, { from: "Release", target: "Audit", resolved: true }];
+		const accepted = recordBuilt(base, units, all, undefined, made);
+		expect(driftOf(accepted, readings(reading({ edges: made })))).toEqual([]);
+		const later = reading({ edges: [...made, { from: "Release", target: "Later", resolved: true }] });
+		expect(driftOf(accepted, readings(later)).map((d) => d.message)).toEqual(["Release also calls Later, which the chart does not show."]);
+	});
+	test("a test writes the rows it needs, from the columns of the tables, and rolls them back", () => {
+		const code = [{ name: "Mark", callAs: "Sample.Release.Mark", text: "CODE" }];
+		const p = built();
+		const { paths } = planPaths(p);
+		const tables = ["THE TABLES", "SAMPLE: ID"];
+		for (const text of [testsPrompt(p, "T.ssl", paths, code, "SPEC", "", "", tables), targetedTestsPrompt(p, "T.ssl", "OLD", [1], paths, code, "SPEC", "", "", tables)]) {
+			expect(text).toContain("THE TABLES\nSAMPLE: ID");
+			expect(text).toContain("EndLimsTransaction(, .F.);");
+			expect(text).toContain("Never leave rows to a comment or a precondition");
+		}
 	});
 	test("a procedure moved is a note, and is still compared", () => {
 		const moved = new Map<string, Reading | null>([["Sample/Release.ssl", { ...reading(), procedures: [{ name: "Release", line: 1 }] }], ["Sample/Other.ssl", other], ["Elsewhere.ssl", { name: "Elsewhere", procedures: [{ name: "Mark", line: 3 }], edges: [] }]]);

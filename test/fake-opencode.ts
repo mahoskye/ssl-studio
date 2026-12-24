@@ -89,7 +89,7 @@ function planReply(text: string) {
 		return `<<<SPEC\n# Release a sample\n\n## Prior art\n\nIsUsableId already checks the id.\n\n## Procedures\n\nReleaseSample(sSampleId).\n>>>SPEC\n<<<UNITS\n${JSON.stringify(units)}\n>>>UNITS\n<<<MAP\n${JSON.stringify(map)}\n>>>MAP\n<<<QUESTIONS\n[]\n>>>QUESTIONS`;
 	}
 	// A unit: wrong first, as models are, then right after the findings come back.
-	const unit = /^PLAN STAGE: build (\w+)/.exec(text)?.[1];
+	const unit = /^YOUR TASK: build (\w+)/m.exec(text)?.[1];
 	if (unit) {
 		if (text.includes("YOU ASKED:") === false && unit === "AskFirst") return '<<<QUESTIONS\n[{"question":"Which group is told?"}]\n>>>QUESTIONS';
 		const fixed = text.includes("THESE ARE WRONG WITH IT") || text.includes("ALREADY EXISTS, as below");
@@ -122,6 +122,7 @@ setInterval(() => {
 	for (const s of streams) s.enqueue(new TextEncoder().encode(": heartbeat\n\n"));
 }, 3000);
 
+const toolServers = new Map<string, unknown>();
 const server = Bun.serve({
 	hostname: "127.0.0.1",
 	port: 0,
@@ -166,7 +167,13 @@ const server = Bun.serve({
 				],
 			});
 		}
-		if (path === "/api/mcp") return Response.json({ data: {} });
+		if (path.startsWith("/api/experimental/mcp/") && req.method === "PUT") {
+			if (process.env.FAKE_NO_TOOL_SERVERS === "1") return new Response("no", { status: 404 });
+			toolServers.set(path.split("/").at(-1)!, ((await req.json()) as any).config);
+			return Response.json({ data: null });
+		}
+		if (path === "/test/tool-servers") return Response.json(Object.fromEntries(toolServers));
+		if (path === "/api/mcp") return Response.json({ data: [...toolServers.keys()].map((name) => ({ name, status: { status: "connected" } })) });
 		if (path === "/api/location/reload" && req.method === "POST") return new Response(null, { status: 204 });
 		if (path === "/api/event")
 			return new Response(

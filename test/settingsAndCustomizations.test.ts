@@ -486,7 +486,7 @@ describe("Settings & Agent Customizations — 27-theme WCAG AA contrast & wiring
 
 		const agentSrc = repoRead("src/view/agent/Agent.tsx");
 		expect(agentSrc).toContain('openCustomizations("skills")');
-		expect(agentSrc).toContain("+ Skill…");
+		expect(agentSrc).toContain('label: "Skill…"');
 		expect(agentSrc).toContain("pickSkill");
 		expect(agentSrc).toContain("pickCustomAgent");
 	});

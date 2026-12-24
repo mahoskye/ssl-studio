@@ -78,7 +78,7 @@ and crash recovery.
 | `REQ-13` | Shortcut routing | ADR 0010, 0034 | Routes IME/modal/chord/Markdown/Debug/Terminal/Editor/Shell keys; hints name only keys that work. |
 | `REQ-14` | Start & Welcome | ADR 0032 | `Start` & `.setup-bar` hide RO Primary writes; `Welcome` guards multi-root `Open now`. |
 | `REQ-15` | Quiet filter bar | ADR 0050 | `FilterBox` stays hidden behind funnel until invoked; `Down` jumps to rows below. |
-| `REQ-16` | Toasts & recovery | Confirmed | Deduped 5-toast stack; `RegionBoundary` isolates panes; root crash offers `Save all`. |
+| `REQ-16` | Toasts & recovery | Confirmed | Toasts as VS Code has them, kept behind a bell; `RegionBoundary` isolates panes. |
 | `REQ-17` | Desktop hot-exit | ADR 0042 | The window opens as it was left, else `fitWindow`; `mayClose` flushes unsaved work silently. |
 | `REQ-18` | Browser web host | Confirmed | Loopback HTTP/WS server injects meta token/CSP, confines static files, muxes LSP. |
 
@@ -213,10 +213,17 @@ and crash recovery.
   Primary is read-only. `Welcome.tsx` checks `(folders?.length ?? 1) <= 1` so
   untitled multi-root workspaces never mislabel Primary as `"Open now"`.
   `recallLocalLayout` sanitizes field types when reading local layout fallback
-  from `localStorage`. `state.ts` deduplicates toasts, caps at 5, auto-dismisses
-  info after `4000ms` (`20000ms` with action), and persists errors to Output.
+  from `localStorage`.
   Desktop `index.ts` cascades windows `(windowCount % 6) * 26px` from
   `fitWindow()` (`1400x900`).
+- **`REQ-16` Notifications** ([ADR 0075](../adr/0075-notifications-are-vs-codes.md)):
+  `Notices.tsx` draws toasts at the lower right corner above the status bar, the
+  newest on top and three at most. A toast leaves after `10000ms`, not while the
+  pointer is on the toasts or the window is not in front; an error with an
+  action and a notice of something still so stay. `Esc` hides them, the X clears one. The bell
+  at the end of the status bar (and `Show notifications`) opens all that were not
+  cleared, 50 at most, and has a dot for one that left the screen unseen. A root
+  crash offers `Save all`.
 
 ---
 

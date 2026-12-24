@@ -1022,12 +1022,12 @@ describe("ADR 0059: ReviewView Quick Fix behavioral mount, check refresh, Comman
 		// Real Plan build/test check shape ("No errors") preserves non-LSP checks and leaves second-opinion note untouched (updateNote: false).
 		const planBase = [
 			{ label: "Every call resolves", ok: true },
-			{ label: "No errors", ok: false, detail: "2 errors and warnings" },
+			{ label: "No errors", ok: false, detail: "2 errors" },
 		];
 		const planRefreshed = refreshSslProposalChecks(planBase, { timedOut: false, diagnostics: [] }, false);
 		expect(planRefreshed.checks).toEqual([
 			{ label: "Every call resolves", ok: true },
-			{ label: "No errors", ok: true, detail: "0 errors and warnings" },
+			{ label: "No errors", ok: true, detail: "nothing found" },
 		]);
 		expect(planRefreshed.hasNote).toBe(false);
 

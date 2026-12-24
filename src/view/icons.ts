@@ -12,6 +12,8 @@ export const ICON = {
 	"arrow-right": "\uea9c",
 	"arrow-up": "",
 	beaker: "\uea79",
+	bell: "\ueaa2",
+	"bell-dot": "\ueb9a",
 	book: "\ueaa4",
 	bookmark: "\ueaa5",
 	bug: "\ueaaf",

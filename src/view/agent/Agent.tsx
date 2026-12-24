@@ -9,10 +9,14 @@ import { createAsyncQuery } from "../asyncQuery";
 import { activeEditor, editorsFiled } from "../editor/EditorGroup";
 import { activeLiveEditor, liveSelectionVersion } from "../editor/liveBridge";
 import { monaco } from "../editor/monaco";
-import { beginsAndEndsAs, procedureSpans, proceduresInPlace, lacksTheUnsent, procedureText, standsForScript } from "../plan/build";
+import { beginsAndEndsAs, longAsScript, blocksInPlace, procedureSpans, lacksTheUnsent, procedureText, standsForScript } from "../plan/build";
 import { searchableText, searchableTextNow } from "../lsp/facts";
 import { diagnostics as lspDiagnostics, session as lspSession } from "../lsp/session";
-import { review, openReview, refreshSslProposalChecks, type Check } from "../editor/Review";
+import { analyzeStrictly } from "../lsp/strict";
+import { mend } from "./mend";
+import { runDataSource, scriptCallName } from "../../shared/callPath";
+import { changes, keep, mark, restoreChanges, see, undo } from "./editorTools";
+import { review, openReview, problemsOf, refreshSslProposalChecks, type Check, type Problem } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import {
 	matchesApplyToGlob,
@@ -25,7 +29,7 @@ import {
 	type InstructionItem,
 } from "../../shared/agentCustomizations";
 import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
-import { activeDoc, activePath, applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, save, scriptsCameTo, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, log, notify, onWorkspaceFullReset, openFile, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import {
 	activeThreadWorkspaceKey,
 	agent,
@@ -48,6 +52,8 @@ import {
 	resetChatSession,
 	resume,
 	safely,
+	budgetFollowed,
+	budgetNow,
 	setAgent,
 	start,
 	startNewThread,
@@ -61,22 +67,29 @@ import {
 	buildReviewFixPrompt,
 	composeQuestion,
 	composerSend,
+	followsEnd,
+	scriptsSaid,
+	typedCommand,
 	createContextAccumulator,
 	extractFencedBlocks,
 	groupModels,
 	hashContextText,
 	modelRef,
+	newFilesIn,
 	stepAction,
+	type NewFile,
 	type FencedBlock,
 	type PreparedContextResult,
 } from "./logic";
-import { formatDiagnosticsForPrompt, formatDiagnosticWithHint, type DiagnosticLike } from "../../shared/sslStarterPack";
+import { formatDiagnosticsForPrompt, formatDiagnosticWithHint, SSL_ESSENTIALS_GUARDRAIL, sslLayout, STARTER_PACK_ITEMS, type DiagnosticLike } from "../../shared/sslStarterPack";
 import { buildReplyLinkIndex, followReplyKeyDown, followReplyLink, renderReply, type ReplyLinkIndex } from "./markdown";
 import { notePath, proposalOf, resetTidy, runStep, showReview, startTidy, STEPS, tidy } from "./tidy";
 import { isAllowedContextPath } from "../plan/assist";
+import { contextSaid, room, type ContextBudget } from "../../shared/contextBudget";
 import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { checkTables } from "../../shared/docTables";
 import { frontMatter, many, withFrontMatter } from "../../shared/frontMatter";
+import { Waited } from "./Waited";
 import { wrapInCodeFence } from "../../shared/markdownFences";
 import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdownReviewExtraction, type ExtractedPlanTestCase } from "../../shared/menuBar";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
@@ -94,15 +107,15 @@ import type {
 	WorkspaceGitRepo,
 } from "../../shared/protocol";
 import { keysIn, ticketColumn } from "../../shared/registryTickets";
-import { extractSchemaPreview, hasSchemaTables, referencedSchemaTables } from "../../shared/schemaIndex";
+import { describedTables, hasSchemaTables, referencedSchemaTables, tablesSaid } from "../../shared/schemaIndex";
 import { renderTemplate } from "../../shared/templater";
-import { cut, docsGoverningFile, MAX_WORK_PROMPT_CHARS, ticketAtHand as listedTicketAtHand, ticketForFile, ticketWork, workFor, type WorkTextOptions } from "../../shared/workContext";
+import { cut, docsGoverningFile, ticketAtHand as listedTicketAtHand, ticketForFile, ticketNamedIn, ticketWork, workFor, type WorkTextOptions } from "../../shared/workContext";
 import { backend, fileExists } from "../backend";
 import { ask as askDialog, browseWorkspaceFile, choose, quickPick, quickPickMany } from "../dialogs";
 import { refreshDocAudit } from "../docAudit";
 import { gitRepos, gitStatus, gitVersion, repoForPath } from "../git";
 import { addPlanTest, parsePlan, planTestsOf, printPlan } from "../plan/model";
-import { docs } from "../project";
+import { docs, createFileWithText } from "../project";
 import { appendNoteToTicket, promoteToKnowledge, saveAsSnippet, staleCatalogSummary, staleCatalogSummaryAsync, ticketAtHand, updateCatalogs, workPrompt } from "../projectDocs";
 import { languageFor } from "../editor/languages";
 import { recall, remember } from "../graph/canvas";
@@ -168,6 +181,7 @@ export function draftFixWithAgent(input: {
 		language: input.language,
 		note: input.note,
 		blocked: input.blocked,
+		maxCodeChars: room(6000, budgetNow()),
 	});
 	const shouldAttach = input.attachPath !== false && Boolean(safePath);
 	openAgentWithDraft(text, {
@@ -235,7 +249,7 @@ const [agentCtx, setAgentCtx] = createStore<AgentContextState>({
 	pickedTicket: null,
 	withDiagnostics: true,
 	withSchema: false,
-	withRefTables: false,
+	withRefTables: true,
 	withRegistries: false,
 	withState: false,
 	withGitDiff: false,
@@ -495,7 +509,7 @@ function ensureAgentWorkspace(): boolean {
 		s.pickedTicket = null;
 		s.withDiagnostics = true;
 		s.withSchema = false;
-		s.withRefTables = false;
+		s.withRefTables = true;
 		s.withRegistries = false;
 		s.withState = false;
 		s.withGitDiff = false;
@@ -532,7 +546,7 @@ onWorkspaceFullReset(() => {
 		s.pickedTicket = null;
 		s.withDiagnostics = true;
 		s.withSchema = false;
-		s.withRefTables = false;
+		s.withRefTables = true;
 		s.withRegistries = false;
 		s.withState = false;
 		s.withGitDiff = false;
@@ -549,20 +563,31 @@ onWorkspaceFullReset(() => {
 /** How long the panel waits after a key or a cursor move before it works out its context again. */
 const CONTEXT_SETTLE_MS = 250;
 
-/** Auto-detected ticket (reactive): explicit workspace activeTicket > file-specific ticket > single in-progress ticket. */
+/** The ticket this conversation was last asked about by name, and the conversation. A follow-up seldom names it again. */
+const [askedTicket, setAskedTicket] = createSignal<{ ticket: string; epoch: number } | null>(null);
+const talkedTicket = (question: string, files: readonly DocFile[]): string => {
+	const named = ticketNamedIn(question, files);
+	if (named) return named;
+	const asked = askedTicket();
+	return asked && asked.epoch === chatSessionEpoch() ? asked.ticket : "";
+};
+
+/** Auto-detected ticket (reactive): the one the question or its conversation names > explicit workspace activeTicket > file-specific ticket > single in-progress ticket. */
 function resolvedAutoTicket(): string {
-	return state.settings.activeTicket?.trim() || ticketForFile(docs(), activePath(), state.workspace?.root) || ticketAtHand();
+	return talkedTicket(draft(), docs()) || state.settings.activeTicket?.trim() || ticketForFile(docs(), activePath(), state.workspace?.root) || ticketAtHand();
 }
 
 /** Auto-detected ticket (imperative): reads unflushed `snapshot(state)` so workspace/tab/setting switches are seen immediately. */
-function resolvedAutoTicketNow(): string {
+function resolvedAutoTicketNow(question = untrack(draft)): string {
 	const cur = snapshot(state);
 	const root = cur.workspace?.root;
 	const curPath = cur.groups[cur.activeGroup]?.active ?? null;
-	const explicit = cur.settings.activeTicket?.trim();
-	if (explicit) return explicit;
 	const allDocs = untrack(docs);
 	const scopedDocs = root ? allDocs.filter((d) => isInside(root, d.path)) : allDocs;
+	const talked = untrack(() => talkedTicket(question, scopedDocs));
+	if (talked) return talked;
+	const explicit = cur.settings.activeTicket?.trim();
+	if (explicit) return explicit;
 	const byFile = ticketForFile(scopedDocs, curPath, root);
 	if (byFile) return byFile;
 	if (curPath) {
@@ -623,23 +648,33 @@ const STEP_LABEL: Record<string, string> = {
 
 /** A step's state as a mark: not yet, under way, waiting to be looked at, taken, turned down, nothing to change, failed. */
 const STEP_ICON: Record<string, IconName> = { pending: "circle-outline", running: "sync", review: "eye", accepted: "pass-filled", rejected: "close", unchanged: "dash", failed: "error" };
-const NEW_CONVERSATION = "New conversation: the next question starts fresh. The agent will not see the earlier ones.";
-/** How near the end of the conversation counts as "at the end", in pixels. */
-const NEAR_END = 24;
 
 /** The most of a procedure that goes with a question, as much as of an attached file. */
 const PROCEDURE_CHARS = 3500;
+/** The most of the list of the project's scripts, some thirty names; more on a model with more room. */
+const SCRIPT_NAMES_CHARS = 1200;
 
-/** At the end of what is said of a procedure of which only the beginning goes along. */
-const CUT_SHORT = ", cut short";
+/** At the end of what is said of a procedure of which only the beginning goes along: how much of it that is, which another model has another room for. */
+const cutShort = (sent: number) => `, first ${sent} characters`;
+const CUT_SHORT = /^procedure ([^,]+),.*, first (\d+) characters$/;
 
-/** The code that goes with a question: the selection, or with nothing selected the procedure the cursor is in. */
-export async function codeForQuestion(): Promise<{ label: string; code: string } | null> {
-	const selected = selectionContext();
-	const editor = activeEditor();
-	const model = editor?.getModel();
-	const at = editor?.getPosition();
-	if (selected || activeLiveEditor() || !model || !at || model.getLanguageId() !== "ssl") return selected;
+/** `script` is the whole script's text, when the code is one procedure of it and the model has room for the rest too. */
+type QuestionCode = { label: string; code: string; script?: string };
+
+/** Where the user is when they ask. Taken at once: the agent may have to start first, and they can go to another file meanwhile. */
+function askedAt() {
+	const editor = activeLiveEditor() ? null : activeEditor();
+	return { selected: selectionContext(), model: editor?.getModel() ?? null, at: editor?.getPosition() ?? null };
+}
+
+/**
+ * The code that goes with a question: the selection, or with nothing selected the procedure the cursor is in. Outside
+ * any procedure it is the whole script, when that is no longer than a procedure may be: older scripts do their work in
+ * their own lines, and a question asked there went without the code it was about.
+ */
+export async function codeForQuestion(asked = askedAt()): Promise<QuestionCode | null> {
+	const { selected, model, at } = asked;
+	if (selected || !model || !at || model.isDisposed() || model.getLanguageId() !== "ssl") return selected;
 	const { Function: procedure, Method: method } = monaco.languages.SymbolKind;
 	const inside = (list: monaco.languages.DocumentSymbol[]): monaco.languages.DocumentSymbol | undefined => {
 		for (const symbol of list) {
@@ -648,11 +683,16 @@ export async function codeForQuestion(): Promise<{ label: string; code: string }
 		}
 	};
 	const found = inside(await lspSession.documentSymbols(model).catch(() => []));
-	if (!found || model.isDisposed()) return null;
+	if (model.isDisposed()) return null;
+	const most = room(PROCEDURE_CHARS, budgetNow());
+	const script = model.getValue();
+	if (!found) return script.trim() && script.length <= most ? { label: `the whole script, lines 1-${model.getLineCount()}`, code: script } : null;
 	const { startLineNumber, endLineNumber } = found.range;
 	const code = model.getValueInRange({ startLineNumber, startColumn: 1, endLineNumber, endColumn: model.getLineMaxColumn(endLineNumber) });
-	const sent = cut(code, PROCEDURE_CHARS);
-	return { label: `procedure ${found.name}, lines ${startLineNumber}-${endLineNumber}${sent === code ? "" : CUT_SHORT}`, code: sent };
+	const sent = cut(code, most);
+	const label = `procedure ${found.name}, lines ${startLineNumber}-${endLineNumber}${sent === code ? "" : cutShort(most)}`;
+	// Only to a model with room to spare: to a small one the rest would push out what the user chose to send.
+	return { label, code: sent, ...(budgetNow().scale > 1 && script.length <= most && script.trim() !== code.trim() ? { script } : {}) };
 }
 
 /**
@@ -692,15 +732,19 @@ export function followCode(on: () => boolean) {
 		},
 	);
 	const [codeToSend] = createAsyncQuery(
-		() => (on() ? ([activePath(), editorsFiled(), contentEdited(), selectionMoved(), liveSelectionVersion()] as const) : null),
-		() => untrack(codeForQuestion),
+		// The model too: a larger one takes a script that a smaller one is not sent.
+		() => (on() ? ([activePath(), editorsFiled(), contentEdited(), selectionMoved(), liveSelectionVersion(), budgetFollowed()] as const) : null),
+		() => untrack(() => codeForQuestion()),
 	);
 	return { contentEdited, selectionMoved, codeToSend };
 }
 
 /** What goes with a question, said before it is sent: "procedure DaysLeft, lines 40-58, of LotRules.ssl", or that nothing does. */
-export const codeSaid = (code: { label: string } | null | undefined, path: string | null | undefined): string => (code ? `${code.label}, of ${baseName(path ?? "")}` : NO_CODE);
+export const codeSaid = (code: { label: string; script?: string } | null | undefined, path: string | null | undefined): string =>
+	code ? `${code.label}, of ${baseName(path ?? "")}${code.script ? ", and the rest of the script" : ""}` : NO_CODE;
 export const NO_CODE = "No code goes with this question";
+/** Outside a procedure the whole script goes if the model has room for it, and that is known once opencode has listed the models. */
+const NOT_YET_KNOWN = "The whole script goes with it, if the model has room";
 
 /** The selection in the editor in front, if there is one. */
 export function selectionContext(): { label: string; code: string } | null {
@@ -863,13 +907,13 @@ export function collectGoverningDocsForContext(
 	return [...byDoc.values()].slice(0, 6);
 }
 
-function formatGoverningDocExcerpt(doc: DocFile, raw: string): string {
+function formatGoverningDocExcerpt(doc: DocFile, raw: string, budget: ContextBudget): string {
 	const clean = raw.replace(/\r\n/g, "\n").trim();
 	if (doc.path.toLowerCase().endsWith(".plan.json")) {
-		return summarizePlanForPrompt(clean) ?? cut(clean, 1400);
+		return summarizePlanForPrompt(clean) ?? cut(clean, room(1400, budget));
 	}
 	const body = frontMatter(clean).body.trim();
-	return cut(body || clean, 1800);
+	return cut(body || clean, room(1800, budget));
 }
 
 /** Resolves the Git repository owning `activeFile`, falling back to Primary (Q3). */
@@ -912,18 +956,20 @@ export async function buildGitDiffSlice(
 	ws?: Workspace | null,
 	reposOverride?: readonly WorkspaceGitRepo[],
 ): Promise<string> {
+	const budget = budgetNow();
+	const fit = (text: string, limit: number) => cut(text, room(limit, budget));
 	const targetRepo = resolveGitDiffRepo(activeFile, ws, reposOverride);
 	const repoRoot = targetRepo?.root;
 	const [stagedDiff, unstagedDiff] = await Promise.all([
-		backend.gitDiff({ staged: true, maxBytes: 24000, ...(repoRoot ? { repoRoot } : {}) }).catch(() => ""),
-		backend.gitDiff({ maxBytes: 24000, ...(repoRoot ? { repoRoot } : {}) }).catch(() => ""),
+		backend.gitDiff({ staged: true, maxBytes: room(24000, budget), ...(repoRoot ? { repoRoot } : {}) }).catch(() => ""),
+		backend.gitDiff({ maxBytes: room(24000, budget), ...(repoRoot ? { repoRoot } : {}) }).catch(() => ""),
 	]);
 	const label = ws && (ws.folders?.length ?? 0) > 1 && targetRepo?.name ? ` (${targetRepo.name})` : "";
 	const chunks: string[] = [];
-	if (stagedDiff.trim()) chunks.push(`STAGED GIT DIFF${label}:\n${wrapInCodeFence(cut(stagedDiff.trim(), 5500), "diff")}`);
-	if (unstagedDiff.trim()) chunks.push(`UNSTAGED GIT DIFF${label}:\n${wrapInCodeFence(cut(unstagedDiff.trim(), 5500), "diff")}`);
+	if (stagedDiff.trim()) chunks.push(`STAGED GIT DIFF${label}:\n${wrapInCodeFence(fit(stagedDiff.trim(), 5500), "diff")}`);
+	if (unstagedDiff.trim()) chunks.push(`UNSTAGED GIT DIFF${label}:\n${wrapInCodeFence(fit(unstagedDiff.trim(), 5500), "diff")}`);
 	if (!chunks.length) return "";
-	return cut(chunks.join("\n\n"), 9500);
+	return fit(chunks.join("\n\n"), 9500);
 }
 
 type PreparedContext = PreparedContextResult;
@@ -948,12 +994,15 @@ type PreparedContextSnapshot = {
 	matchingRules?: readonly InstructionItem[];
 	runtimeAgentIds?: ReadonlySet<string>;
 	runtimeSkillIds?: ReadonlySet<string>;
+	/** The whole script a question's procedure is from (`QuestionCode`). */
+	script?: string;
+	question?: string;
 };
 
 /**
  * Computes the exact pending context delta (persona/skills, applyTo rules, live LSP diagnostics,
  * ticket work, Git diff, governing docs, schema, referenced tables, registries, STATE.md, attached files)
- * with content-hash change detection and incremental `MAX_WORK_PROMPT_CHARS` budgeting
+ * with content-hash change detection and an incremental budget for the model in use (`budgetNow`)
  * so slices that don't fit are never marked sent.
  */
 async function prepareContextDelta(
@@ -994,7 +1043,9 @@ async function prepareContextDelta(
 		contextSnapshot?.matchingRules !== undefined
 			? contextSnapshot.matchingRules
 			: matchingInstructionsForFile(untrack(latestCustomSnap)?.instructions ?? [], activeRelForRules);
-	const { addSlice, finish } = createContextAccumulator(alreadySent, MAX_WORK_PROMPT_CHARS, cut);
+	const budget = budgetNow();
+	const fit = (text: string, limit: number) => cut(text, room(limit, budget));
+	const { addSlice, finish } = createContextAccumulator(alreadySent, budget.total, cut);
 
 	// 0. Selected Custom Agent persona & explicitly attached Skills come first so bulky optional slices never crowd them out (ADR 0053, ADR 0057).
 	// When opencode has natively loaded the agent or skill, pass its native ID in `ask()` instead of truncating a duplicate inline copy.
@@ -1007,7 +1058,7 @@ async function prepareContextDelta(
 				addSlice(
 					`agent:${customAgent.id}`,
 					`agent:${parsed.name}`,
-					`CUSTOM AGENT PERSONA (${parsed.name}):\n${cut(parsed.body, 3200)}`,
+					`CUSTOM AGENT PERSONA (${parsed.name}):\n${fit(parsed.body, 3200)}`,
 				);
 			}
 		} catch {
@@ -1028,7 +1079,7 @@ async function prepareContextDelta(
 				addSlice(
 					`skill:${sk.id}`,
 					`skill:${parsed.name}`,
-					`AGENT SKILL (${parsed.name}):\n${cut(parsed.body, 3500)}`,
+					`AGENT SKILL (${parsed.name}):\n${fit(parsed.body, 3500)}`,
 				);
 			}
 		} catch {
@@ -1044,7 +1095,7 @@ async function prepareContextDelta(
 				addSlice(
 					`rule:${inst.id}`,
 					`rule:${inst.name}`,
-					`INSTRUCTION RULE (${inst.name}, applyTo: ${inst.applyTo}):\n${cut(clean, 1800)}`,
+					`INSTRUCTION RULE (${inst.name}, applyTo: ${inst.applyTo}):\n${fit(clean, 1800)}`,
 				);
 			}
 		} catch {
@@ -1063,11 +1114,17 @@ async function prepareContextDelta(
 		const actionable = rawDiags.filter((d) => d.severity <= 2);
 		if (actionable.length > 0) {
 			const fileLabel = activeRelForRules || baseName(activePathNow);
-			const diagText = formatDiagnosticsForPrompt(actionable, fileLabel, 25, 2400);
+			const diagText = formatDiagnosticsForPrompt(actionable, fileLabel, room(25, budget), room(2400, budget));
 			if (diagText) {
 				addSlice(`diagnostics:${canonical(activePathNow)}`, `diagnostics (${actionable.length})`, diagText);
 			}
 		}
+	}
+
+	// 0d. The script around the procedure a question is about: what it calls, and what calls it, is mostly there.
+	if (contextSnapshot?.script && activePathNow) {
+		const name = activeRelForRules || baseName(activePathNow);
+		addSlice(`script:${canonical(activePathNow)}`, "the rest of the script", `THE WHOLE SCRIPT ${name}, for what the procedure asked about calls and what calls it:\n${wrapInCodeFence(contextSnapshot.script, "ssl")}`);
 	}
 
 	// 1. Core ticket work (without standalone toggles so each slice is independently hash-tracked across Turn 1 and Turn 2+).
@@ -1075,7 +1132,7 @@ async function prepareContextDelta(
 	if (ticket) {
 		const ticketKey = `ticket:${ticket.toLowerCase()}`;
 		const wf = workFor(all, ticket);
-		const work = await untrack(() => workPrompt(ticket, { includeSchema: false, includeRegistries: false, includeState: false, ticketFiles: [] }));
+		const work = await untrack(() => workPrompt(ticket, { includeSchema: false, includeRegistries: false, includeState: false, ticketFiles: [], budget }));
 		const addedNow = work ? addSlice(ticketKey, work.label, work.text) : false;
 		const alreadyCurrent = Boolean(work && work.text.trim() && alreadySent.get(ticketKey) === hashContextText(work.text.trim()));
 		if ((addedNow || alreadyCurrent) && wf) {
@@ -1100,7 +1157,7 @@ async function prepareContextDelta(
 			const raw = await readForPrompt(item.file.path, root);
 			if (raw === null) continue;
 			const rel = relativeTo(root, item.file.path).replace(/\\/g, "/");
-			const excerpt = formatGoverningDocExcerpt(item.file, raw);
+			const excerpt = formatGoverningDocExcerpt(item.file, raw, budget);
 			if (!excerpt) continue;
 			addSlice(
 				`gov:${dk}`,
@@ -1116,7 +1173,7 @@ async function prepareContextDelta(
 		if (stDoc) {
 			const txt = await readForPrompt(stDoc.path, root);
 			if (txt?.trim()) {
-				addSlice("state", "STATE.md", "PROJECT STATE (STATE.md):\n" + cut(txt.replace(/\r\n/g, "\n").trim(), 1800));
+				addSlice("state", "STATE.md", "PROJECT STATE (STATE.md):\n" + fit(txt.replace(/\r\n/g, "\n").trim(), 1800));
 			}
 		}
 	}
@@ -1135,29 +1192,21 @@ async function prepareContextDelta(
 		}
 	}
 
-	// 3b. Targeted schema column tables referenced in the active SSL/SQL editor or selection (Wave 3.1).
+	// 3b. The project's tables, those that the code or the question names first. Without them a model makes up its own.
 	if (flags.withRefTables) {
 		// A project that describes no table has none to send, and the text is not prepared for the search.
 		const place = hasSchemaTables(all) ? tableSearchPlace(activeDocNow) : null;
-		const activeModelText = !place ? "" : "text" in place ? place.text : await searchableText(place.model, place.selection);
-		const refTables = referencedSchemaTables(activeModelText, all, 6);
-		if (refTables.length) {
-			const blocks: string[] = [];
-			for (const tDoc of refTables) {
-				const raw = await readForPrompt(tDoc.path, root);
-				if (raw !== null) {
-					blocks.push(`### ${tDoc.title || tDoc.name}\n${extractSchemaPreview(tDoc, raw, 24)}`);
-				}
-			}
-			if (blocks.length) {
-				addSlice(
-					`refTables:${refTables.map((d) => canonical(d.path)).join(",")}`,
-					`${refTables.length} table ${refTables.length === 1 ? "schema" : "schemas"}`,
-					`REFERENCED SCHEMA TABLES (columns):\n${cut(blocks.join("\n\n"), 4500)}`,
-				);
-			}
-		}
+		const code = !place ? "" : "text" in place ? place.text : await searchableText(place.model, place.selection);
+		const described = await describedTables(`${code}\n${contextSnapshot?.question ?? ""}`, all, budget, (path) => readForPrompt(path, root));
+		const count = described.tables?.length ?? 0;
+		// Always in the same order: the same tables are then not sent again when another script is open.
+		const said = tablesSaid({ ...described, tables: described.tables?.toSorted((a, b) => a.name.localeCompare(b.name)) });
+		if (said.length) addSlice("tables", count ? `${count} ${count === 1 ? "table" : "tables"}` : "table names", said.join("\n"));
 	}
+
+	// 3c. Which scripts there are, by path. Asked for a handover or a plan, a model otherwise names scripts nobody wrote.
+	const codeFiles = root ? await backend.catalogFiles("code").catch(() => null) : null;
+	if (codeFiles?.length) addSlice("scripts", `${codeFiles.length} script ${codeFiles.length === 1 ? "name" : "names"}`, scriptsSaid(codeFiles.map((path) => relativeTo(root, path).replace(/\\/g, "/")), activeDocNow ? relativeTo(root, activeDocNow.path).replace(/\\/g, "/") : "", room(SCRIPT_NAMES_CHARS, budget)));
 
 	// 4. Project Registries (unified across Turn 1 and Turn 2+: ticket-filtered rows when a ticket is active!).
 	if (workOpts.includeRegistries) {
@@ -1173,19 +1222,54 @@ async function prepareContextDelta(
 			addSlice(
 				`file:${canonical(tf.path)}`,
 				baseName(tf.rel),
-				`ATTACHED FILE ${tf.rel}:\n${cut(content.replace(/\r\n/g, "\n"), 3500)}`,
+				`ATTACHED FILE ${tf.rel}:\n${fit(content.replace(/\r\n/g, "\n"), 3500)}`,
 			);
 		}
 	}
 
+	// 6. What SSL is and is not, once in a conversation about SSL: Tidy and the builds say it, and without it a chat
+	// answers in calls SSL does not have. Last, so that it never takes the room of what the user chose to send. A project
+	// with the starter pack's rule already sends the same.
+	if (activeDocNow && !activeDocNow.binary && !activeDocNow.model.isDisposed() && activeDocNow.model.getLanguageId() === "ssl") {
+		const known = matchingRules.some((r) => /ssl-language-essentials/i.test(r.id));
+		addSlice("ssl-essentials", known ? "script layout" : "SSL essentials", known ? sslLayout() : `${SSL_ESSENTIALS_GUARDRAIL}\n\n${sslLayout()}`);
+	}
+
 	return finish();
+}
+
+/**
+ * Whether the agent works on the open files with the app's own tools (ADR 0076). A model that cannot use tools, and an
+ * opencode that will not have them, answer in words and blocks of code, which the review puts in their place.
+ */
+let toolsRefused = false;
+async function worksInEditors(): Promise<boolean> {
+	const { status, models } = snapshot(agent);
+	if (status.state !== "ready") return false;
+	const chosen = parseModelRef(currentModelNow())?.normalized;
+	const model = models.find((m) => `${m.providerID}/${m.id}`.toLowerCase() === chosen);
+	if (!model?.tools) return false;
+	const given = await backend.agent("editorTools", []).catch(() => false);
+	if (given !== true && !toolsRefused) log("opencode did not take the editor's tools: the agent answers in the conversation, and Review change puts its code in place.", "agent", "info");
+	toolsRefused = given !== true;
+	return given === true;
+}
+
+/** How other scripts reach the one asked about, which nothing in its text says. Tests written without it called themselves. */
+function calledFromOutside(file: string): string | undefined {
+	const code = snapshot(state).project?.code ?? "";
+	if (/\.ds$/i.test(file)) return `It is run from a script as ${runDataSource(file, code)}.`;
+	if (!/\.(?:ssl|srvscr)$/i.test(file)) return;
+	const name = scriptCallName(file, code);
+	return `Another script, a test for one, calls it as ExecFunction("${name}", {...}), and a procedure in it as ExecFunction("${name}.Procedure", {...}). DoProc reaches only what is in the same script. If it is a class: CreateUdObject("${name}").`;
 }
 
 async function runAskAbout(
 	question: string,
 	includeSelection: boolean,
 	includeWork = false,
-	extra?: { ticket?: string; workOptions?: WorkTextOptions },
+	/** `shown`: what the person wrote, when what is asked is a command's text. */
+	extra?: { ticket?: string; workOptions?: WorkTextOptions; shown?: string },
 	releasePreparing?: () => void,
 ) {
 	ensureAgentWorkspace();
@@ -1195,8 +1279,11 @@ async function runAskAbout(
 	const root = wsNow?.root ?? "";
 	const rawKey = workspaceKey(wsNow);
 	const ctx = snapshot(agentCtx);
+	const asked = askedAt();
 	const file = path ? (wsNow ? relativeInWorkspace(path, wsNow).replace(/\\/g, "/") : relativeTo(root, path)) : "";
-	const ticket = includeWork ? (extra?.ticket ?? resolvedAutoTicketNow()) : "";
+	const named = ctx.pickedTicket === null ? ticketNamedIn(question, untrack(docs)) : "";
+	if (named) setAskedTicket({ ticket: named, epoch: chatSessionEpoch() });
+	const ticket = includeWork ? named || (extra?.ticket ?? resolvedAutoTicketNow(question)) : "";
 	const workOpts = extra?.workOptions ?? {};
 
 	// Reset delta tracker whenever starting a brand-new conversation session or switching workspaces.
@@ -1208,7 +1295,12 @@ async function runAskAbout(
 		const k = workspaceKey(snapshot(state).workspace);
 		return k ? canonical(k) : curKey;
 	};
-	const context = includeSelection ? await codeForQuestion() : null;
+	// How much may go along depends on the model, and a model's size is known once opencode has given its list.
+	if (snapshot(agent).status.state !== "ready") await start();
+	if (!sameWorkspace()) return false;
+	const context = includeSelection ? await codeForQuestion(asked) : null;
+	if (!sameWorkspace()) return false;
+	const editorTools = await worksInEditors();
 	if (!sameWorkspace()) return false;
 	const chatSession = snapshot(agent).chatSession;
 	const chatEpoch = chatSessionEpoch();
@@ -1276,6 +1368,8 @@ async function runAskAbout(
 			matchingRules: matchingInstructionsForFile(untrack(latestCustomSnap)?.instructions ?? [], file),
 			runtimeAgentIds: rtAgentIdSet,
 			runtimeSkillIds: rtSkillIdSet,
+			script: context?.script,
+			question,
 		},
 	);
 	if (!sameWorkspace()) return false;
@@ -1287,8 +1381,9 @@ async function runAskAbout(
 		notify("The agent is still working on the last request.");
 		return false;
 	}
-	const text = composeQuestion(question, context && { ...context, file }, prepared.text || undefined, {
+	const text = composeQuestion(question, context && { ...context, file, calledAs: calledFromOutside(file) }, prepared.text || undefined, {
 		permissionProfile: ctx.activeCustomAgent?.permissionProfile ?? "sandbox",
+		editorTools,
 	});
 	const nativeLabels = [
 		...(activeRuntimeAgent && ctx.activeCustomAgent ? [`agent:${ctx.activeCustomAgent.name}`] : []),
@@ -1317,13 +1412,14 @@ async function runAskAbout(
 	const reply = await ask(text, {
 		title: "SSL Studio chat",
 		keep: true,
+		...(editorTools ? { editorTools } : {}),
 		sessionID: chatSession ?? undefined,
 		...(resolvedNativeSkillIds.length ? { skills: resolvedNativeSkillIds } : {}),
 		...(activeRuntimeAgent ? { agent: activeRuntimeAgent } : {}),
 		...(runtimeCommandCall ? { command: runtimeCommandCall } : {}),
 		...(ctx.activeCustomAgent?.permissionProfile ? { permissionProfile: ctx.activeCustomAgent.permissionProfile } : {}),
 		...(reasoningVariant ? { variant: reasoningVariant } : {}),
-		show: `${question}${withWhat ? `  (with ${withWhat})` : ""}${includeSelection && !context ? `  (${NO_CODE.toLowerCase()})` : ""}`,
+		show: `${extra?.shown ?? question}${withWhat ? `  (with ${withWhat})` : ""}${includeSelection && !context ? `  (${NO_CODE.toLowerCase()})` : ""}`,
 		turn: {
 			ticket: ticket || undefined,
 			codePath: path && wsNow && isInsideWorkspace(path, wsNow) ? path : undefined,
@@ -1375,7 +1471,8 @@ export async function askAbout(
 	question: string,
 	includeSelection: boolean,
 	includeWork = false,
-	extra?: { ticket?: string; workOptions?: WorkTextOptions },
+	/** `shown`: what the person wrote, when what is asked is a command's text. */
+	extra?: { ticket?: string; workOptions?: WorkTextOptions; shown?: string },
 ): Promise<boolean> {
 	if (snapshot(agent).busy || preparingLock) {
 		notify("The agent is still working on the last request.");
@@ -1431,7 +1528,7 @@ export function reviewTargetRefusal(rel: string, now: ReviewTarget, compared?: s
 }
 
 /** Extracts the best fenced code/Markdown block (prompting when multiple blocks exist) and opens side-by-side ReviewView against a workspace file. */
-export async function reviewProposedEdit(replyText: string, preferredPath?: string, sentPart?: string) {
+export async function reviewProposedEdit(replyText: string, preferredPath?: string, sentPart?: string, elsewhere = false, fresh?: NewFile) {
 	const curWs = snapshot(state).workspace;
 	const root = curWs?.root;
 	if (!root) return notify("Open a folder first.");
@@ -1442,19 +1539,9 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	const stillSameWs = () => sameWorkspaceSession(startKey, startRoot, startReset);
 
 	const curActive = activePath() || "";
-	const openCur = preferredPath || curActive;
-	const candidates: { label: string; path: string }[] = [];
-	if (openCur && isAllowedWorkspaceFile(openCur, curWs)) {
-		const tag = preferredPath && canonical(preferredPath) !== canonical(curActive) ? "(from turn)" : "(active file)";
-		candidates.push({ label: `${relativeInWorkspace(openCur, curWs)} ${tag}`, path: openCur });
-	}
-	const PICK_OTHER = "Choose another workspace file…";
-	let targetPath = candidates[0]?.path ?? "";
-	if (candidates.length) {
-		const picked = await choose("Compare proposed reply against which file?", [candidates[0]!.label, PICK_OTHER]);
-		if (!picked || !stillSameWs()) return;
-		if (picked === PICK_OTHER) targetPath = "";
-	}
+	const openCur = fresh ? pathInWorkspace(fresh.path, curWs) : preferredPath || curActive;
+	if (fresh && !isAllowedWorkspaceFile(openCur, curWs)) return notify(`${fresh.path} is not a place in this workspace that a file can be written to.`, "error");
+	let targetPath = !elsewhere && openCur && isAllowedWorkspaceFile(openCur, curWs) ? openCur : "";
 	if (!targetPath) {
 		const chosen = await browseWorkspaceFile({
 			title: "Select workspace file to diff against",
@@ -1470,33 +1557,16 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	}
 
 	const rel = relativeInWorkspace(targetPath).replace(/\\/g, "/");
-	const target = await readReviewTarget(targetPath);
+	// A path the reply calls new and that is there already is compared with, as any other file.
+	const creates = Boolean(fresh) && !documents.has(canonical(targetPath)) && !(await fileExists(targetPath));
+	const target = creates ? { text: "" } : await readReviewTarget(targetPath);
 	if (!stillSameWs()) return;
 	if ("refused" in target) return notify(reviewTargetRefusal(rel, target) ?? `${rel} could not be read.`, "error");
 	const original = target.text;
 	const targetLang = languageFor(targetPath).toLowerCase();
-	const blocks = extractFencedBlocks(replyText);
+	const blocks = fresh ? [{ lang: "", code: fresh.code }] : extractFencedBlocks(replyText);
 	const extraction = planMarkdownReviewExtraction(targetLang, blocks);
-	let chosenBlock: FencedBlock | null = null;
-	if (extraction.mode === "use-block") {
-		chosenBlock = extraction.block;
-	} else if (extraction.mode === "pick") {
-		const picked = await quickPick<number>({
-			title:
-				targetLang === "markdown"
-					? "Compare Markdown reply (full reply or specific block)"
-					: "This reply has multiple code blocks — choose what to diff",
-			placeholder: "Choose block or full reply…",
-			items: extraction.choices.map((c, idx) => ({
-				label: c.label,
-				value: idx,
-				detail: c.detail,
-				icon: c.block ? "file" : "note",
-			})),
-		});
-		if (picked === null || !stillSameWs()) return;
-		chosenBlock = extraction.choices[picked]?.block ?? null;
-	}
+	const chosenBlock: FencedBlock | null = extraction.mode === "use-block" ? extraction.block : null;
 
 	const eol = original.includes("\r\n") ? "\r\n" : "\n";
 	const rawProposed = (chosenBlock ? chosenBlock.code : replyText.trim()).replace(/\r?\n/g, eol);
@@ -1525,17 +1595,26 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	if (!isDiffBlock && original.trim()) {
 		let whole = !part || beginsAndEndsAs(original, rawProposed);
 		if (chosenBlock && targetLang === "ssl") {
-			const [ours, theirs] = await Promise.all([lspSession.scratchTree(original), lspSession.scratchTree(rawProposed)]).catch(() => [null, null]);
+			const pieces = blocks.filter((block) => block === chosenBlock || !block.lang || /^ssl$/i.test(block.lang)).map((block) => block.code.replace(/\r?\n/g, eol));
+			const [ours, theirs, ...trees] = await Promise.all([original, rawProposed, ...pieces].map((text) => lspSession.scratchTree(text))).catch(() => [null, null]);
 			if (!stillSameWs()) return;
-			const placed = ours && theirs && proceduresInPlace(original, ours, rawProposed, theirs);
-			if (placed) proposed = placed;
-			const cutShort = part?.endsWith(CUT_SHORT) ? /^procedure ([^,]+),/.exec(part)?.[1] : undefined;
-			const held = cutShort && ours && procedureText(original, procedureSpans(ours), cutShort);
-			if (held && lacksTheUnsent(held, PROCEDURE_CHARS, rawProposed)) {
-				blocked = `Only the first ${PROCEDURE_CHARS.toLocaleString("en-US")} characters of ${cutShort} went with the question, and the reply is without the rest: accepting it would remove that. Copy what you want from it, or select the lines you mean and ask about those.`;
-				checks.push({ label: "Whole procedure", ok: false, detail: "The end that was not sent is missing from the reply" });
+			const placed = ours && theirs && blocksInPlace(original, ours, pieces.map((code, n) => ({ code, tree: trees[n]! })));
+			if (placed) {
+				proposed = placed.text;
+				if (placed.left) checks.push({ label: "Not in this review", ok: null, detail: `${placed.left} code ${placed.left === 1 ? "block" : "blocks"} of the reply ${placed.left === 1 ? "has" : "have"} no place in this script` });
 			}
-			if (ours && theirs) whole = Boolean(placed) || standsForScript(ours, theirs, Boolean(part)) || (whole && !procedureSpans(ours).length);
+			const [, name, sent] = CUT_SHORT.exec(part ?? "") ?? [];
+			const held = name && ours && procedureText(original, procedureSpans(ours), name);
+			if (held) {
+				// What the procedure is in the proposal: an edit put in its place leaves the end that was not sent as it is.
+				const after = await lspSession.scratchTree(proposed).catch(() => null);
+				if (!stillSameWs()) return;
+				if (lacksTheUnsent(held, Number(sent), (after && procedureText(proposed, procedureSpans(after), name)) || rawProposed)) {
+					blocked = `Only the first ${Number(sent).toLocaleString("en-US")} characters of ${name} went with the question, and the reply is without the rest: accepting it would remove that. Copy what you want from it, or select the lines you mean and ask about those.`;
+					checks.push({ label: "Whole procedure", ok: false, detail: "The end that was not sent is missing from the reply" });
+				}
+			}
+			if (ours && theirs) whole = Boolean(placed) || (standsForScript(ours, theirs, Boolean(part)) && (procedureSpans(ours).length > 0 || longAsScript(original, rawProposed))) || (whole && !procedureSpans(ours).length);
 		}
 		if (!whole && !blocked) {
 			blocked = `This reply is only a piece of code, and accepting it would remove the rest of ${rel}. ${part ? `Only ${part} went with the question. ` : ""}Copy what you want from it, or ask for the whole procedure.`;
@@ -1548,8 +1627,9 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	}
 
 	let reviewNote: string | undefined;
+	let problems: Problem[] | undefined;
 	if (!blocked && (targetLang === "ssl" || /\.(ssl|srvscr|ds)$/i.test(targetPath))) {
-		const analysis = await lspSession.analyze(proposed, baseName(targetPath)).catch(() => null);
+		const analysis = await analyzeStrictly(proposed, baseName(targetPath), original).catch(() => null);
 		if (!stillSameWs()) return;
 		if (!analysis || analysis.timedOut) {
 			checks.push({
@@ -1572,6 +1652,7 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 			const topFindings = [...errs, ...warns].slice(0, 12);
 			if (topFindings.length) {
 				reviewNote = topFindings.map((d) => `- ${formatDiagnosticWithHint(d)}`).join("\n");
+				problems = problemsOf(analysis.diagnostics);
 			}
 		}
 	} else if (!blocked && (targetLang === "markdown" || /\.(md|markdown)$/i.test(targetPath))) {
@@ -1607,20 +1688,24 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	}
 
 	await openReview({
-		title: `Agent proposal: ${rel}`,
+		title: creates ? `New file: ${rel}` : `Agent proposal: ${rel}`,
+		...(creates ? { acceptLabel: "Create file" } : {}),
 		path: targetPath,
 		original,
 		proposed,
 		language: languageFor(targetPath),
 		...(checks.length ? { checks } : {}),
 		...(reviewNote ? { note: reviewNote } : {}),
+		...(problems ? { problems } : {}),
 		...(blocked ? { blocked } : {}),
 		...(!blocked && (targetLang === "ssl" || /\.(ssl|srvscr|ds)$/i.test(targetPath))
 			? {
 					onRefreshChecks: async (nextText: string) => {
-						const refreshed = await lspSession.analyze(nextText, baseName(targetPath)).catch(() => null);
+						const refreshed = await analyzeStrictly(nextText, baseName(targetPath), original).catch(() => null);
 						return refreshSslProposalChecks(checks, refreshed, true);
 					},
+					// Only for errors in the code: what else a check says is not something edits to it can answer.
+					...(!targetReadOnly && !checks.some((c) => c.ok === false && c.label !== "No SSL errors") ? { mend: (text: string, wanted: () => boolean) => mend(text, targetPath, original, wanted) } : {}),
 				}
 			: {}),
 		...(!targetReadOnly
@@ -1638,7 +1723,9 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 						}),
 				}
 			: {}),
-		effect: documents.get(canonical(targetPath))
+		effect: creates
+			? `Accepting creates ${rel} with the proposed text in it.`
+			: documents.get(canonical(targetPath))
 			? `Accepting puts the right side into ${rel} as one undoable editor edit (not saved yet).`
 			: `Accepting saves the right side to ${rel} on disk.`,
 		onAccept: async (final) => {
@@ -1653,6 +1740,14 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 			}
 			if (isPathReadOnly(targetPath, wsNow)) {
 				throw new Error(`${rel} is inside a read-only workspace folder. Nothing was written.`);
+			}
+			if (creates) {
+				if (await fileExists(targetPath)) throw new Error(`${rel} has been made since this review was opened. Nothing was written: reject, and ask for the review again.`);
+				if (!stillSameWs() || !(await createFileWithText(targetPath, final))) throw new Error(`${rel} was not created.`);
+				void scriptsCameTo(targetPath, targetPath, "file");
+				setState((s) => { s.treeVersion += 1; });
+				await openFile(targetPath, { keep: true });
+				return notify(`Created ${rel}.`);
 			}
 			const stale = reviewTargetRefusal(rel, await readReviewTarget(targetPath), original);
 			if (!stillSameWs()) {
@@ -2159,6 +2254,29 @@ function EntryView(props: { entry: Entry }) {
 	};
 	const roTipFor = (locked: boolean, fallback: string) =>
 		locked ? (primaryReadOnly() ? "Primary workspace folder is read-only." : "Target document folder is read-only.") : fallback;
+	const review_ = (elsewhere = false) => void safely("Could not open the review", () => reviewProposedEdit(newFiles().files.length ? newFiles().rest : props.entry.text, entryCode(), props.entry.turn?.codePart, elsewhere));
+	/** A reply without code has nothing to hold against a script; against a document, its words are the proposal. */
+	const newFiles = createMemo(() => (props.entry.streaming ? { files: [], rest: props.entry.text } : newFilesIn(props.entry.text)));
+	const canReview = () => (newFiles().files.length ? extractFencedBlocks(newFiles().rest).length > 0 : replyCodeBlocks().length > 0) || /\.(md|markdown)$/i.test(entryCode() ?? "");
+	const saveItems = (): MenuItem[] => {
+		const text = props.entry.text;
+		const ticketKey = activeTicketForReply() || undefined;
+		const locked = (is: boolean) => ({ disabled: is, why: roTipFor(is, "") });
+		const promote = (area: "decisions" | "questions" | "reference", what: string) => () => void safely(`Could not save ${what}`, () => promoteToKnowledge(area, { body: text, ticket: ticketKey, codePath: entryCode() }));
+		return [
+			...(ticketKey ? [{ label: `Note on ${ticketKey}`, ...locked(ticketTargetLocked(ticketKey)), run: () => void safely("Could not append note to ticket", () => appendNoteToTicket(ticketKey, text)) }] : []),
+			...(openQuestionsForTicket().length ? [{ label: "Answer to an open question…", ...locked(questionsLocked()), run: () => void safely("Could not record answer", () => answerOpenQuestion()) }] : []),
+			{ label: "Spec…", ...locked(areaLocked("specs")), run: () => void safely("Could not save spec", () => saveReplyAsSpec(text, ticketKey)) },
+			{ label: "Decision", ...locked(areaLocked("decisions")), run: promote("decisions", "decision") },
+			{ label: "Question", ...locked(areaLocked("questions")), run: promote("questions", "question") },
+			{ label: "Reference note", ...locked(areaLocked("reference")), run: promote("reference", "note") },
+			...(replyCodeBlocks().length ? [{ label: "Snippet", ...locked(areaLocked("snippets")), run: () => void safely("Could not save snippet", () => saveReplySnippet()) }] : []),
+			...(extractedTests().length ? [{ label: `Test cases of a plan (${extractedTests().length})…`, ...locked(plansLocked()), run: () => void safely("Could not add tests to plan", () => addReplyToPlanTests()) }] : []),
+			"separator",
+			...(hasCatalogDrift() ? [{ label: "Update catalogs", ...locked(catalogsLocked()), run: () => void safely("Could not update catalogs", () => updateCatalogs()) }] : []),
+			{ label: "Compare with another file…", run: () => review_(true) },
+		];
+	};
 	return (
 		<div class={["entry", props.entry.role, { streaming: Boolean(props.entry.streaming) }]} aria-busy={props.entry.streaming ? "true" : undefined}>
 			<Show when={props.entry.role === "agent"} fallback={<pre>{props.entry.text}</pre>}>
@@ -2167,6 +2285,7 @@ function EntryView(props: { entry: Entry }) {
 						<summary class="agent-reasoning-summary">
 							<Icon name="lightbulb" />
 							<span>{props.entry.streaming && !props.entry.text.trim() ? "Thinking…" : "Reasoning"}</span>
+							<Show when={props.entry.streaming && !props.entry.text.trim()}><Waited /></Show>
 						</summary>
 						<pre class="agent-reasoning-body">{props.entry.reasoning}</pre>
 					</details>
@@ -2179,64 +2298,76 @@ function EntryView(props: { entry: Entry }) {
 						<button type="button" class="link" title="Copy reply as Markdown" onClick={copyReply}>
 							Copy
 						</button>
-						<button type="button" class="link" title="Compare this reply against a workspace file in ReviewView before applying" onClick={() => void safely("Could not open review diff", () => reviewProposedEdit(props.entry.text, entryCode(), props.entry.turn?.codePart))}>
-							Review diff…
-						</button>
-						<Show when={extractedTests().length > 0}>
-							<button
-								type="button"
-								class="link"
-								disabled={plansLocked()}
-								title={roTipFor(plansLocked(), `Add ${extractedTests().length} extracted test ${extractedTests().length === 1 ? "case" : "cases"} to a .plan.json`)}
-								onClick={() => void safely("Could not add tests to plan", () => addReplyToPlanTests())}
-							>
-								Add to Plan tests…
-							</button>
-						</Show>
-						<Show when={hasCatalogDrift()}>
-							<button type="button" class="link" disabled={catalogsLocked()} title={roTipFor(catalogsLocked(), "Apply Update catalogs now (manual ADR 0031 reconciliation)")} onClick={() => void safely("Could not update catalogs", () => updateCatalogs())}>
-								Update catalogs
-							</button>
-						</Show>
-						<Show when={replyCodeBlocks().length > 0}>
-							<button type="button" class="link" disabled={areaLocked("snippets")} title={roTipFor(areaLocked("snippets"), "Save code block as a kept snippet in docs/knowledge/snippets/")} onClick={() => void safely("Could not save snippet", () => saveReplySnippet())}>
-								Save as Snippet
-							</button>
-						</Show>
-						<button type="button" class="link" disabled={areaLocked("specs")} title={roTipFor(areaLocked("specs"), "Save this reply as a Spec in docs/specs/ linked to the active ticket")} onClick={() => void safely("Could not save spec", () => saveReplyAsSpec(props.entry.text, activeTicketForReply() || undefined))}>
-							Save as Spec…
-						</button>
-						<button type="button" class="link" disabled={areaLocked("decisions")} title={roTipFor(areaLocked("decisions"), "Save this reply as a Decision ADR")} onClick={() => void safely("Could not save decision", () => promoteToKnowledge("decisions", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
-							Save as Decision
-						</button>
-						<button type="button" class="link" disabled={areaLocked("questions")} title={roTipFor(areaLocked("questions"), "Save this reply as a Question")} onClick={() => void safely("Could not save question", () => promoteToKnowledge("questions", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
-							Save as Question
-						</button>
-						<button type="button" class="link" disabled={areaLocked("reference")} title={roTipFor(areaLocked("reference"), "Save this reply as a Reference note")} onClick={() => void safely("Could not save note", () => promoteToKnowledge("reference", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
-							Save as Note
-						</button>
-						<Show when={openQuestionsForTicket().length > 0}>
-							<button
-								type="button"
-								class="link"
-								disabled={questionsLocked()}
-								title={roTipFor(questionsLocked(), `Write this reply into ## Answer for an open question on ${activeTicketForReply()}`)}
-								onClick={() => void safely("Could not record answer", () => answerOpenQuestion())}
-							>
-								Answer open question…
-							</button>
-						</Show>
-						<Show when={activeTicketForReply()}>
-							{(key) => (
-								<button type="button" class="link" disabled={ticketTargetLocked(key())} title={roTipFor(ticketTargetLocked(key()), `Append this reply as a dated note on ${key()}`)} onClick={() => void safely("Could not append note to ticket", () => appendNoteToTicket(key(), props.entry.text))}>
-									Append to {key()}
+						<For each={newFiles().files}>
+							{(file) => (
+								<button type="button" class="link" title={`See ${file.path} before it is created`} onClick={() => void safely("Could not open the review", () => reviewProposedEdit(props.entry.text, undefined, undefined, false, file))}>
+									Create {baseName(file.path)}
 								</button>
 							)}
+						</For>
+						<Show when={canReview()}>
+							<button type="button" class="link" title={`See the change in ${entryCode() ? baseName(entryCode()!) : "the open file"} before anything is applied`} onClick={() => review_()}>
+								Review change
+							</button>
 						</Show>
+						<Menu floating class="agent-reply-more" label="Save this reply" title="Keep this reply as a note, spec, decision, snippet or answer" items={saveItems}>
+							Save as…
+						</Menu>
 					</div>
 				</Show>
 			</Show>
 		</div>
+	);
+}
+
+/** The files the agent changed, until they are kept or undone: as VS Code has them, over the question box. */
+function ChangedFiles() {
+	const list = () => changes.list;
+	const total = () => list().reduce((sum, c) => ({ added: sum.added + c.added, removed: sum.removed + c.removed }), { added: 0, removed: 0 });
+	const isBusy = () => agent.busy && !agent.elsewhere;
+	createEffect(() => workspaceKey(), () => restoreChanges());
+	// A file that is opened again has its marks again.
+	createEffect(
+		() => [activePath(), activeDoc()?.model, list().find((c) => c.path === activePath())?.before] as const,
+		([path, model, before]) => {
+			if (path && model && before !== undefined) mark(path, { before });
+		},
+	);
+	const name = (path: string) => (list().filter((c) => baseName(c.path) === baseName(path)).length > 1 ? relativeInWorkspace(path) : baseName(path));
+	return (
+		<Show when={list().length}>
+			<section class="agent-changes" aria-label="Files the agent changed">
+				<Show when={list().length > 1}>
+					<div class="agent-change">
+						<strong>{list().length} files changed</strong>
+						<Counts of={total()} />
+						<button type="button" class="primary" disabled={isBusy()} title="Keep every change" onClick={() => keep()}>Keep</button>
+						<button type="button" disabled={isBusy()} title="Put every file back as it was" onClick={() => undo()}>Undo</button>
+					</div>
+				</Show>
+				<ul>
+					<For each={list()}>
+						{(change) => (
+							<li class="agent-change">
+								<button type="button" class="link agent-change-name" title={`See what changed in ${relativeInWorkspace(change.path)}`} onClick={() => see(change.path)}>{name(change.path)}</button>
+								<Show when={change.before === null}><span class="agent-change-new">new</span></Show>
+								<Counts of={change} />
+								<button type="button" class={{ primary: list().length === 1 }} disabled={isBusy()} aria-label={`Keep the change in ${baseName(change.path)}`} onClick={() => keep([change.path])}>Keep</button>
+								<button type="button" disabled={isBusy()} aria-label={`Undo the change in ${baseName(change.path)}`} onClick={() => undo([change.path])}>Undo</button>
+							</li>
+						)}
+					</For>
+				</ul>
+			</section>
+		</Show>
+	);
+}
+
+function Counts(props: { of: { added: number; removed: number } }) {
+	return (
+		<span class="agent-change-counts" aria-label={`${props.of.added} lines added, ${props.of.removed} removed`}>
+			<span class="added">+{props.of.added}</span> <span class="removed">−{props.of.removed}</span>
+		</span>
 	);
 }
 
@@ -2412,26 +2543,6 @@ async function wordsOf(file: DocFile): Promise<string> {
 
 /** Questions someone reading SSL they did not write tends to have. Each is sent with the selection, like any other. */
 const STARTERS = ["Explain what this does, step by step.", "What could go wrong here, and with which input?", "Which cases should a test of this cover?", "Is anything here against the house style?"];
-
-/** The room at the window's edge that notices take: their width with the space beside them. */
-const NOTICE_REACH = 440;
-/** Keeps the notices above the box a question is written in, where the panel is on their side: one that stayed lay over Send. */
-function keepNoticesOff(form: HTMLElement) {
-	if (typeof ResizeObserver === "undefined") return;
-	const root = document.documentElement;
-	const place = () => {
-		const box = form.getBoundingClientRect();
-		const over = box.width > 0 && box.right > window.innerWidth - NOTICE_REACH;
-		root.style.setProperty("--notices-over", over ? `${Math.max(0, Math.round(window.innerHeight - box.top + 8))}px` : "0px");
-	};
-	const seen = new ResizeObserver(place);
-	seen.observe(form);
-	seen.observe(root);
-	onCleanup(() => {
-		seen.disconnect();
-		root.style.removeProperty("--notices-over");
-	});
-}
 
 export function AgentPanel() {
 	let unmounted = false;
@@ -2701,6 +2812,8 @@ export function AgentPanel() {
 				customVer: customizationsVersion(),
 				tree: state.treeVersion,
 				sent: sentTick(),
+				budget: budgetFollowed(),
+				script: withSelection() ? codeToSend()?.script : undefined,
 				ed: contentEdited(),
 				session: agent.chatSession ?? "",
 			};
@@ -2736,6 +2849,8 @@ export function AgentPanel() {
 						a.customVer === b.customVer &&
 						a.tree === b.tree &&
 						a.sent === b.sent &&
+						a.budget === b.budget &&
+						a.script === b.script &&
 						a.ed === b.ed &&
 						a.session === b.session,
 				),
@@ -2794,6 +2909,7 @@ export function AgentPanel() {
 					matchingRules: src.matchingRules,
 					runtimeAgentIds: new Set(src.rtAgentIds),
 					runtimeSkillIds: new Set(src.rtSkillIds),
+					script: src.script,
 				},
 			);
 			return { chars: prepared.text.length, breakdown: prepared.breakdown, dropped: prepared.dropped };
@@ -2827,7 +2943,8 @@ export function AgentPanel() {
 		}
 		const tokens = Math.ceil(chars / 4);
 		const activeModel = modelOf(currentModel());
-		const warn = Boolean(((!activeModel || activeModel.local) && tokens > 3500) || droppedCount > 0);
+		// A model whose size is known is asked for no more than it takes; of another only a small context can be counted on.
+		const warn = Boolean(((!activeModel || activeModel.local) && tokens > (activeModel?.context ? activeModel.context / 4 : 3500)) || droppedCount > 0);
 		return { tokens, chars, warn, droppedCount, summary: parts.length ? parts.join(" + ") : "No context attached yet" };
 	});
 	const pickContextFile = async () => {
@@ -2877,18 +2994,10 @@ export function AgentPanel() {
 			if (modelSelectEl && modelSelectEl.value !== model) modelSelectEl.value = model;
 		},
 	);
-	let ticketSelectEl: HTMLSelectElement | undefined;
-	createEffect(
-		() => [allTickets(), agentCtx.pickedTicket] as const,
-		([, picked]) => {
-			const wanted = picked === null ? "__auto__" : picked;
-			if (ticketSelectEl && ticketSelectEl.value !== wanted) ticketSelectEl.value = wanted;
-		},
-	);
-
 	// The conversation follows the reply as it is written, until the user scrolls up to read.
 	let scroller: HTMLDivElement | undefined;
 	let pinned = true;
+	let lastTop = 0;
 	const toEnd = () => {
 		pinned = true;
 		if (scroller) scroller.scrollTop = scroller.scrollHeight;
@@ -2920,11 +3029,14 @@ export function AgentPanel() {
 		const sendRoot = sendWs?.root ? canonical(sendWs.root) : null;
 		const sendReset = workspaceResetEpoch();
 		const ctx = snapshot(agentCtx);
-		const targetTicket = ctx.pickedTicket === null ? resolvedAutoTicketNow() : ctx.pickedTicket;
+		const targetTicket = ctx.pickedTicket === null ? resolvedAutoTicketNow(result.send) : ctx.pickedTicket;
 		const sendWork = Boolean(targetTicket) && (ctx.pickedTicket !== null || untrack(withWork));
+		const command = commandIn(result.send);
 		void (async () => {
-			const sent = await safely("The question was not sent", () =>
-				askAbout(result.send!, untrack(withSelection), sendWork, {
+			const asks = command ? await applySlashCommand(command.item, command.args) : result.send!;
+			const sent = asks !== null && await safely("The question was not sent", () =>
+				askAbout(asks, untrack(withSelection), sendWork, {
+					...(command ? { shown: result.send! } : {}),
 					ticket: targetTicket,
 					workOptions: {
 						includeSchema: ctx.withSchema,
@@ -2945,11 +3057,10 @@ export function AgentPanel() {
 		if (!saved) select.value = currentModelNow();
 	};
 	const newConversation = () => {
-		const hadEntries = agent.entries.length > 0;
 		sentContext = { session: null, root: lastWorkspaceKey, hashes: new Map() };
 		setSentTick((n) => n + 1);
+		setAskedTicket(null);
 		startNewThread();
-		if (hadEntries) notify(NEW_CONVERSATION);
 		toEnd();
 	};
 	const clearConversation = async () => {
@@ -3631,6 +3742,8 @@ export function AgentPanel() {
 		description: string;
 		badge: string;
 		path?: string;
+		/** The prompt itself, for one that comes with SSL Studio and is in no file here. */
+		text?: string;
 		agent?: string;
 		hasArguments?: boolean;
 	};
@@ -3653,7 +3766,16 @@ export function AgentPanel() {
 				hasArguments: pf.hasArguments,
 			});
 		}
-		for (const rc of runtimeCommands()) {
+		// What comes with SSL Studio is there without being installed; a file of the same name, above, is the one meant.
+		for (const own of STARTER_PACK_ITEMS) {
+			if (own.kind !== "prompt" || seen.has(own.slug)) continue;
+			seen.add(own.slug);
+			const { title, description } = parsePromptFileDocument(own.content, own.slug);
+			out.push({ key: own.id, command: `/${own.slug}`, slug: own.slug, title: title || own.name, description: title || description || own.description, badge: "", text: own.content });
+		}
+		// opencode's own commands work with its tools, on files and git. Without tools they only ask in vain.
+		const withTools = (agentCtx.activeCustomAgent?.permissionProfile ?? "sandbox") !== "sandbox";
+		for (const rc of withTools ? runtimeCommands() : []) {
 			const slug = rc.name.replace(/^\//, "").toLowerCase();
 			if (!slug || seen.has(slug)) continue;
 			seen.add(slug);
@@ -3666,13 +3788,14 @@ export function AgentPanel() {
 				badge: "opencode",
 			});
 		}
-		return out.sort((a, b) => a.slug.localeCompare(b.slug));
+		return out.sort((a, b) => Number(a.badge === "opencode") - Number(b.badge === "opencode") || a.slug.localeCompare(b.slug));
 	});
 	const [slashDismissedFor, setSlashDismissedFor] = createSignal<string | null>(null);
 	const [slashIndex, setSlashIndex] = createSignal(0);
 	const parsedSlash = createMemo(() => {
 		const d = draft();
-		if (slashDismissedFor() === d) return null;
+		// Once the name is written the list is done: what follows is said to the command.
+		if (slashDismissedFor() === d || /^\/\S+\s/.test(d)) return null;
 		return parseSlashDraft(d);
 	});
 	const slashMatches = createMemo(() => {
@@ -3692,59 +3815,62 @@ export function AgentPanel() {
 			setSlashIndex((idx) => (len === 0 ? 0 : Math.min(idx, len - 1)));
 		},
 	);
-	const applySlashCommand = async (item: SlashItem, rawArgs: string) => {
+	/** Writes a command's name in the box, for what the person wants to add. Its text goes along when it is sent. */
+	const pickCommand = (command: string, args = "") => {
+		setDraft(`${command} ${args}`);
+		setNotSent("");
+		box?.focus();
+	};
+	/** The command a question is, with what was written after it. */
+	const commandIn = (question: string) => {
+		const typed = typedCommand(question);
+		const item = typed && untrack(allSlashItems).find((i) => i.slug === typed.name);
+		return item && (item.path || item.text) ? { item, args: typed.args } : null;
+	};
+	/** What a command asks, with its persona put on when it names one that is here. Null when it could not be read, which is said, or is not wanted any more. */
+	const applySlashCommand = async (item: SlashItem, rawArgs: string): Promise<string | null> => {
 		const startWs = snapshot(state).workspace;
 		const startRawKey = workspaceKey(startWs);
 		const startKey = startRawKey ? canonical(startRawKey) : null;
 		const startRoot = startWs?.root ? canonical(startWs.root) : null;
 		const startReset = workspaceResetEpoch();
-		if (item.path) {
-			try {
-				const res = await backend.customizationRead(item.path);
-				if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
-				const parsed = parsePromptFileDocument(res.text, item.slug);
-				const expanded = substitutePromptArguments(parsed.body || res.text, rawArgs);
-				if (parsed.agent) {
-					const hubHit = (untrack(customSnap)?.agents ?? []).find(
-						(a) => a.slug.toLowerCase() === parsed.agent!.toLowerCase() || a.name.toLowerCase() === parsed.agent!.toLowerCase(),
-					);
-					const rtHit = untrack(runtimeAgents).find((a) => a.id.toLowerCase() === parsed.agent!.toLowerCase());
-					if (hubHit) {
-						await activatePersona({
-							id: hubHit.id,
-							slug: hubHit.slug || hubHit.name,
-							name: hubHit.name,
-							path: hubHit.path,
-							...(hubHit.model ? { model: hubHit.model } : {}),
-							...(hubHit.permissionProfile ? { permissionProfile: hubHit.permissionProfile } : {}),
-							...(hubHit.skills?.length ? { skills: hubHit.skills } : {}),
-						});
-					} else if (rtHit) {
-						await activatePersona({
-							id: `runtime:${rtHit.id}`,
-							slug: rtHit.id,
-							name: rtHit.name || rtHit.id,
-							...(rtHit.model ? { model: rtHit.model } : {}),
-							runtimeOnly: true,
-						});
-					}
-					// Re-check workspace & mount state after awaiting persona/model prompt so a switch never leaks drafts (P2-8).
-					if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
+		try {
+			const text = item.text ?? (await backend.customizationRead(item.path!)).text;
+			if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return null;
+			const parsed = parsePromptFileDocument(text, item.slug);
+			const expanded = substitutePromptArguments(parsed.body || text, rawArgs);
+			if (parsed.agent) {
+				const hubHit = (untrack(customSnap)?.agents ?? []).find(
+					(a) => a.slug.toLowerCase() === parsed.agent!.toLowerCase() || a.name.toLowerCase() === parsed.agent!.toLowerCase(),
+				);
+				const rtHit = untrack(runtimeAgents).find((a) => a.id.toLowerCase() === parsed.agent!.toLowerCase());
+				if (hubHit) {
+					await activatePersona({
+						id: hubHit.id,
+						slug: hubHit.slug || hubHit.name,
+						name: hubHit.name,
+						path: hubHit.path,
+						...(hubHit.model ? { model: hubHit.model } : {}),
+						...(hubHit.permissionProfile ? { permissionProfile: hubHit.permissionProfile } : {}),
+						...(hubHit.skills?.length ? { skills: hubHit.skills } : {}),
+					});
+				} else if (rtHit) {
+					await activatePersona({
+						id: `runtime:${rtHit.id}`,
+						slug: rtHit.id,
+						name: rtHit.name || rtHit.id,
+						...(rtHit.model ? { model: rtHit.model } : {}),
+						runtimeOnly: true,
+					});
 				}
-				setSlashDismissedFor(expanded);
-				setDraft(expanded);
-				setNotSent("");
-				box?.focus();
-			} catch (e: any) {
-				notify(`Could not load command ${item.command}: ${String(e?.message ?? e)}`, "error");
+				// Re-check workspace & mount state after awaiting persona/model prompt so a switch never leaks drafts (P2-8).
+				if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return null;
 			}
-			return;
+			return expanded;
+		} catch (e: any) {
+			notify(`The command ${item.command} could not be read, so nothing was sent: ${String(e?.message ?? e)}`, "error");
+			return null;
 		}
-		const literal = `${item.command}${rawArgs ? ` ${rawArgs}` : ""}`;
-		setSlashDismissedFor(literal);
-		setDraft(literal);
-		setNotSent("");
-		box?.focus();
 	};
 	const onComposerKeyDown = (e: KeyboardEvent) => {
 		if (e.isComposing || e.keyCode === 229) return;
@@ -3770,7 +3896,7 @@ export function AgentPanel() {
 				const chosen = matches[slashIndex()] ?? matches[0];
 				if (chosen) {
 					e.preventDefault();
-					void applySlashCommand(chosen, parsed.args);
+					pickCommand(chosen.command, parsed.args);
 					return;
 				}
 			}
@@ -3793,23 +3919,7 @@ export function AgentPanel() {
 			for (const pf of extraPrompts) {
 				items.push({
 					label: `${pf.command} — ${pf.title}`,
-					run: () => {
-						const startWs = snapshot(state).workspace;
-						const startRawKey = workspaceKey(startWs);
-						const startKey = startRawKey ? canonical(startRawKey) : null;
-						const startRoot = startWs?.root ? canonical(startWs.root) : null;
-						const startReset = workspaceResetEpoch();
-						void backend.customizationRead(pf.path).then(
-							(res) => {
-								if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
-								const parsed = parsePromptFileDocument(res.text, pf.name);
-								setDraft(parsed.body || res.text);
-								setNotSent("");
-								box?.focus();
-							},
-							(e) => notify(`Could not load prompt ${pf.command}: ${String(e?.message ?? e)}`, "error"),
-						);
-					},
+					run: () => pickCommand(pf.command.startsWith("/") ? pf.command : `/${pf.command}`),
 				});
 			}
 			items.push("separator");
@@ -3930,150 +4040,137 @@ export function AgentPanel() {
 	};
 	const canDismissTidy = () => Boolean(tidy.path) && !tidy.steps.includes("running") && !tidy.steps.includes("review");
 
+	const moreItems = (): MenuItem[] => {
+		const server = agent.status.serverMode === "service" ? "local service" : agent.status.serverMode === "remote" ? "remote" : "private";
+		const nothingYet = "There is no conversation yet.";
+		return [
+			{ label: "Tidy this file, step by step", disabled: Boolean(tidyBlocked()), why: tidyBlocked(), run: () => void safely("Tidy did not start", startTidy) },
+			{ label: "Insert a prompt…", run: () => void insertPrompt() },
+			"separator",
+			{ label: "Export conversation…", disabled: isBusy() || !hasExportableThread(), why: isBusy() ? "Wait for the reply." : nothingYet, run: () => void safely("Could not export conversation", () => exportThread()) },
+			{ label: "Clear conversation", disabled: isBusy() || !agent.entries.length, why: isBusy() ? "Wait for the reply." : nothingYet, run: () => void clearConversation() },
+			"separator",
+			{ label: "Instructions, skills and prompts…", run: () => openCustomizations("skills") },
+			{ label: "Agent settings…", run: () => void import("../commands").then((m) => m.openSettings("agent")) },
+			agent.status.state === "ready"
+				? { label: `Stop opencode ${agent.status.version ?? ""} (${server})`, run: () => void stop() }
+				: { label: "Start opencode", disabled: agent.status.state === "starting", why: "opencode is starting.", run: () => void start() },
+		];
+	};
+	const insertPrompt = async () => {
+		const prompts = promptMenuItems().filter((item) => item !== "separator");
+		const picked = await quickPick<number>({ title: "Insert a prompt", placeholder: "Prompts of this project, and questions to start from", items: prompts.map((item, value) => ({ label: item.label, value })) });
+		if (picked !== null && !unmounted) prompts[picked]?.run();
+	};
+	const pickTicket = async () => {
+		const [AUTO, NONE] = ["__auto__", ""];
+		const picked = await quickPick<string>({
+			title: "Which ticket is the question about?",
+			placeholder: "Sends the ticket with its specs, decisions and open questions",
+			items: [
+				{ label: "The one at hand", value: AUTO, detail: autoTicket() || "none right now" },
+				...allTickets().map((doc) => ({ label: doc.ticket!, value: doc.ticket!, detail: doc.title ?? "" })),
+				{ label: "None", value: NONE },
+			],
+		});
+		if (picked === null || unmounted) return;
+		setAgentCtx((s) => { s.pickedTicket = picked === AUTO ? null : picked; });
+		setWithWork(picked !== NONE);
+		remember("agent.withWork", picked === NONE ? "no" : "yes");
+	};
+	const ticketGoes = () => Boolean(ticket()) && (agentCtx.pickedTicket !== null || withWork());
+	const count = (n: number) => (n ? ` (${n})` : "");
+	type Extra = "withDiagnostics" | "withRefTables" | "withSchema" | "withRegistries" | "withState" | "withGitDiff" | "withGoverningDocs";
+	/** These go along unless they are taken off: there is nothing to show of them where there are none. */
+	const ON_BY_ITSELF = new Set<Extra>(["withDiagnostics", "withRefTables"]);
+	/** What can go along at a click: its name in the menu and on its chip, and whether there is any of it here. */
+	const extras = (): { key: Extra; icon: IconName; label: string; chip: string; title: string; any: boolean }[] => [
+		{ key: "withDiagnostics", icon: "warning", label: `Problems in this file${count(activeFileDiagnostics().length)}`, chip: `${activeFileDiagnostics().length} ${activeFileDiagnostics().length === 1 ? "problem" : "problems"}`, title: "Errors and warnings the language server found in this file", any: activeFileDiagnostics().length > 0 },
+		{ key: "withRefTables", icon: "table", label: "The project's tables", chip: "Tables", title: `Columns of the project's tables, starting with the ones this code uses${detectedRefTables().length ? `: ${detectedRefTables().map((d) => d.title || d.name).join(", ")}` : ""}`, any: hasSchemaTables(docs()) },
+		{ key: "withGoverningDocs", icon: "book", label: `Documents about this code${count(detectedGoverningDocs().length)}`, chip: "Its documents", title: detectedGoverningDocs().map((g) => g.file.title || g.file.name).join(", ") || "Specs, decisions and notes that name this code", any: detectedGoverningDocs().length > 0 },
+		{ key: "withSchema", icon: "table", label: "Summary of all project tables", chip: "All tables", title: "A summary of the project's schema", any: true },
+		{ key: "withRegistries", icon: "list-flat", label: ticket() ? `Registry rows about ${ticket()}` : "Registries, in short", chip: "Registries", title: "Rows of the project's CSV registries", any: true },
+		{ key: "withState", icon: "note", label: "Project state (STATE.md)", chip: "STATE.md", title: "The summary in STATE.md", any: true },
+		{ key: "withGitDiff", icon: "source-control", label: "Changes not committed yet", chip: "Git changes", title: "The staged and unstaged diff", any: Boolean(resolveGitDiffRepo(activePath(), state.workspace, gitRepos())?.status ?? gitStatus()) },
+	];
+	const goesWith = createMemo(() => {
+		const chips: { id: string; icon: IconName; label: string; title: string; off: () => void }[] = [];
+		const code = withSelection() ? codeToSend() : null;
+		const file = baseName(activePath() ?? "");
+		const unknownYet = withSelection() && !code && agent.status.state !== "ready" && activeDoc()?.model.getLanguageId() === "ssl";
+		if (code) chips.push({ id: "code", icon: "file", label: /^the whole script/.test(code.label) ? file : code.label, title: codeSaid(code, activePath()), off: () => setWithSelection(false) });
+		else if (unknownYet) chips.push({ id: "code", icon: "file", label: file, title: NOT_YET_KNOWN, off: () => setWithSelection(false) });
+		if (ticketGoes()) chips.push({
+			id: "ticket",
+			icon: "tag",
+			label: ticket(),
+			title: pickedTicketMissing() ? "This ticket is not in the project's list" : `${activeTicketDoc()?.title || ticket()}, with its specs, decisions and open questions`,
+			off: () => {
+				setAgentCtx((s) => { s.pickedTicket = ""; });
+				setWithWork(false);
+				remember("agent.withWork", "no");
+			},
+		});
+		for (const extra of extras()) if (agentCtx[extra.key] && (extra.any || !ON_BY_ITSELF.has(extra.key))) chips.push({ id: extra.key, icon: extra.icon, label: extra.chip, title: extra.title, off: () => setAgentCtx((s) => { s[extra.key] = false; }) });
+		const persona = agentCtx.activeCustomAgent;
+		if (persona) {
+			const profile = persona.permissionProfile && persona.permissionProfile !== "sandbox" ? ` · ${persona.permissionProfile}` : "";
+			chips.push({ id: "persona", icon: "hubot", label: `${persona.name}${profile}`, title: `The agent answers as ${persona.name}`, off: () => void safely("Could not take the agent off", () => activatePersona(null)) });
+		}
+		return chips;
+	});
+	const contextItems = (): MenuItem[] => {
+		const inFront = activeDoc();
+		const rules = matchingRules();
+		return [
+			{ label: inFront ? `Code of ${baseName(inFront.path)}` : "Code of the open file", checked: withSelection(), disabled: !inFront, why: "No file is open.", run: () => setWithSelection(!withSelection()) },
+			...(allTickets().length || agentCtx.pickedTicket ? [{ label: ticketGoes() ? `Ticket ${ticket()}…` : "Ticket…", checked: ticketGoes(), run: () => void pickTicket() }] : []),
+			...extras().filter((extra) => extra.any || (agentCtx[extra.key] && !ON_BY_ITSELF.has(extra.key))).map((extra) => ({ label: extra.label, checked: agentCtx[extra.key], run: () => setAgentCtx((s) => { s[extra.key] = !s[extra.key]; }) })),
+			"separator",
+			{ label: "File…", run: () => void pickContextFile() },
+			{ label: "Skill…", disabled: !availableSkillCount(), why: "No skill was found for this project.", run: () => void pickSkill() },
+			...(availableAgentCount() > 0 || agentCtx.activeCustomAgent ? [{ label: "Answer as…", run: () => void pickCustomAgent() }] : []),
+			...(rules.length ? ["separator" as const, { label: `Instructions that apply to this file (${rules.length})…`, run: () => openCustomizations("instructions") }] : []),
+		];
+	};
+
 	return (
 		<div class="panel-body agent" data-panel="agent">
 			<div class="panel-title">
 				<span>Agent</span>
 				<div class="agent-header-actions">
+					<button type="button" class="agent-hdr-btn" aria-label="New conversation" disabled={isBusy()} title={isBusy() ? "Wait for this reply, or stop it, before starting a new conversation." : "New conversation: the agent will not see the earlier questions"} onClick={newConversation}>
+						<Icon name="add" />
+					</button>
 					<button
 						type="button"
 						class="agent-hdr-btn"
+						aria-label="Conversation history"
 						disabled={isBusy()}
-						title={agent.threads.length ? `Switch between ${agent.threads.length} saved workspace conversations` : "Conversation history"}
+						title={agent.threads.length ? `Earlier conversations (${agent.threads.length})` : "Earlier conversations"}
 						onClick={() => void safely("Could not open thread history", () => openThreadHistory())}
 					>
-						<Icon name="list-flat" />
-						<span>History{agent.threads.length ? ` (${agent.threads.length})` : ""}</span>
+						<Icon name="history" />
 					</button>
-					<Show when={hasExportableThread()}>
-						<button
-							type="button"
-							class="agent-hdr-btn"
-							disabled={isBusy()}
-							title="Export this conversation as a Question, Decision ADR, or active ticket note"
-							onClick={() => void safely("Could not export conversation", () => exportThread())}
-						>
-							<Icon name="note" />
-							<span>Export…</span>
-						</button>
-					</Show>
-					<Show
-						when={agent.status.state === "ready"}
-						fallback={
-							<button type="button" disabled={agent.status.state === "starting"} title={agent.status.state === "starting" ? "opencode is starting." : "Start the opencode server"} onClick={() => void start()}>
-								Start opencode
-							</button>
-						}
-					>
-						<button type="button" title="Stop the opencode server. A reply in progress ends with it." onClick={() => void stop()}>
-							Stop opencode
-						</button>
-					</Show>
-					<button
-						type="button"
-						class="agent-hdr-btn"
-						title="Configure Agent Customizations (Instructions, Skills, Custom Agents, Prompts, MCP)"
-						aria-label="Configure Agent Customizations"
-						onClick={() => openCustomizations("skills")}
-					>
-						<Icon name="gear" />
-					</button>
+					<Menu floating class="agent-more" label="More for the agent" title="Tidy, prompts, export and settings" items={moreItems}>
+						<Icon name="ellipsis" />
+					</Menu>
 				</div>
 			</div>
-			<div class="agent-status">
-				<span class={`dot ${agent.status.state}`} aria-hidden="true" />
-				<span>
-					{agent.status.state === "ready" ? (agent.status.version ? `opencode ${agent.status.version}` : "opencode ready") : agent.status.state === "starting" ? "Starting opencode…" : agent.status.state === "failed" ? "opencode failed" : state.info?.opencode?.ok ? "opencode is not running" : state.info?.opencode?.version ? `opencode ${state.info.opencode.version} cannot be used` : "opencode not found"}
-				</span>
-				<span class="spacer" />
-				<button
-					type="button"
-					class="agent-mode-pill"
-					title="Configure opencode server mode (private process, local background service, or remote URL) in Settings"
-					onClick={() => void import("../commands").then((m) => m.openSettings("agent"))}
-				>
-					{agent.status.serverMode === "service" || (agent.status.state !== "ready" && state.settings.agentUseBackgroundService && !state.settings.agentServerUrl)
-						? "Local service"
-						: agent.status.serverMode === "remote" || Boolean(state.settings.agentServerUrl)
-							? "Remote"
-							: "Private"}
-				</button>
-			</div>
+			{/* A server that is only not started yet needs no word: the first question starts it. */}
+			<Show when={agent.status.state === "starting" || agent.status.state === "failed"}>
+				<div class="agent-status" role="status">
+					<span class={`dot ${agent.status.state}`} aria-hidden="true" />
+					<span>{agent.status.state === "starting" ? "Starting opencode…" : "opencode failed"}</span>
+				</div>
+			</Show>
 			{/* Why it is off, when startup failed or the configured server URL / binary could not be used. */}
 			<Show when={agent.status.message || (state.info?.opencode && !state.info.opencode.ok && state.info.opencode.message)}>
 				<p class="agent-note warn">{agent.status.message || state.info?.opencode?.message}</p>
 			</Show>
-			<Show
-				when={usable().length}
-				fallback={
-					<p class="agent-note">
-						Model for a new session: <strong>{state.settings.agentModel || "the first local model opencode offers"}</strong>
-						{agent.models.length ? ". opencode offers no usable model." : ". The list to choose from appears when opencode has started."}
-					</p>
-				}
-			>
-				<label class="agent-model">
-					Model for a new session
-					<select ref={modelSelectEl} value={currentModel()} onChange={(e) => void pickModel(e.currentTarget)}>
-						{/* A saved model opencode does not list must not read as the first one in the list. */}
-						<Show when={!currentModelInUsable()}>
-							<option value={currentModel()} disabled>
-								{!currentModel()
-									? "No model chosen"
-									: modelOf(currentModel())
-										? `${currentModel()} (does not support tools)`
-										: `${currentModel()} (not in the list below)`}
-							</option>
-						</Show>
-						{/* Under headings: a provider may offer hundreds, and the ones on this machine come first. */}
-						<For each={groupModels(usable())} keyed={(g) => g.label}>
-							{(group) => (
-								<optgroup label={group().label}>
-									<For each={group().models} keyed={(m) => modelRef(m)}>
-										{(m) => (
-											<option value={modelRef(m())}>
-												{m().local ? `${m().name} · ${m().providerID}` : `$ ${m().name}`}
-											</option>
-										)}
-									</For>
-								</optgroup>
-							)}
-						</For>
-					</select>
-				</label>
-				<Show when={activeModelVariants().length > 0 || Boolean(state.settings.agentReasoningVariant)}>
-					<label class="agent-variant-row">
-						<span>Reasoning</span>
-						<select
-							aria-label="Reasoning variant"
-							value={state.settings.agentReasoningVariant ?? ""}
-							onChange={(e) => void safely("The reasoning variant was not changed", () => chooseReasoningVariant(e.currentTarget.value))}
-						>
-							<option value="">Default</option>
-							<Show
-								when={
-									Boolean(state.settings.agentReasoningVariant) &&
-									!activeModelVariants().includes(state.settings.agentReasoningVariant!)
-								}
-							>
-								<option value={state.settings.agentReasoningVariant!}>
-									{state.settings.agentReasoningVariant} (saved)
-								</option>
-							</Show>
-							<For each={activeModelVariants()}>
-								{(v) => <option value={v}>{v}</option>}
-							</For>
-						</select>
-					</label>
-				</Show>
-				<Show when={usable().some((m) => !m.local)}>
-					<p class="agent-note">$ marks a model that is not local. Its prompts may cost money, and choosing one asks first.</p>
-				</Show>
-			</Show>
-			<Show when={configuredPaidModel()}>
-				<p class="agent-note warn">The chosen model is not local: prompts may cost money.</p>
-			</Show>
 
+			{/* Here while a file is being tidied. It starts from the menu above. */}
+			<Show when={tidy.path}>
 			<section class="tidy" aria-label="Tidy">
 				<div class="tidy-head">
 					<strong>Tidy</strong>
@@ -4084,11 +4181,10 @@ export function AgentPanel() {
 						</button>
 					</Show>
 					<button type="button" onClick={() => void safely("Tidy did not start", startTidy)} disabled={Boolean(tidyBlocked())} title={tidyBlocked() || (tidy.path && tidy.path === activePath() ? "Start again from step 1" : "Tidy the file in the editor, one reviewed step at a time")}>
-						{tidy.path && tidy.path === activePath() ? "Restart" : "This file"}
+						{tidy.path === activePath() ? "Restart" : "Tidy the open file"}
 					</button>
 				</div>
-				<p class="tidy-about">{tidy.path ? relativeInWorkspace(tidy.path, state.workspace) : "The six ssl-tidy steps, each reviewed before anything changes."}</p>
-				<Show when={tidy.path}>
+				<p class="tidy-about">{relativeInWorkspace(tidy.path!, state.workspace)}</p>
 					<For each={STEPS}>
 						{(step, i) => {
 							const action = () => {
@@ -4098,12 +4194,14 @@ export function AgentPanel() {
 							};
 							return (
 								<>
-									<div class={`tidy-step ${tidy.steps[i()]}`}>
+									<div class={["tidy-step", tidy.steps[i()]!, { next: i() === tidy.steps.findIndex((s) => s !== "accepted" && s !== "unchanged") }]}>
 										<Icon name={STEP_ICON[tidy.steps[i()]!] ?? "circle-outline"} class="icon" />
 										<span class="label">
 											{i() + 1}. {step.title}
 										</span>
-										<span class="meta">{STEP_LABEL[tidy.steps[i()]!] ?? tidy.steps[i()]}</span>
+										<Show when={tidy.steps[i()] !== "pending" && tidy.steps[i()] !== "running"}>
+											<span class="meta">{STEP_LABEL[tidy.steps[i()]!] ?? tidy.steps[i()]}</span>
+										</Show>
 										<button type="button" disabled={action().disabled} title={action().title} onClick={() => void (tidy.steps[i()] === "review" ? safely("The review did not open", () => showReview(i())) : runStep(i()))}>
 											{action().label}
 										</button>
@@ -4116,15 +4214,15 @@ export function AgentPanel() {
 						}}
 					</For>
 					<p class="tidy-about">Notes go to {tidy.path ? relativeTo(state.workspace?.root, notePath(tidy.path, state.workspace?.root, state.workspace)) : ""}. Accepted steps are edits in the editor: save to keep them.</p>
-				</Show>
 			</section>
+			</Show>
 
-			<div class="conversation" ref={scroller} role="log" aria-label="Conversation with the agent" onScroll={() => { if (scroller) pinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < NEAR_END; }}>
+			<div class="conversation" ref={scroller} role="log" aria-label="Conversation with the agent" onScroll={() => { if (scroller) ({ pinned, top: lastTop } = followsEnd(scroller, { pinned, top: lastTop })); }}>
 				<For
 					each={agent.entries}
 					fallback={
 						<div class="agent-start">
-							<p class="agent-note">Ask about the selection, or run a tidy step. Shell, web and files outside the workspace are denied to the agent.</p>
+							<p class="agent-note">Ask about the code in front of you, or type / for commands. What the agent changes is marked in the file, and you keep it or undo it.</p>
 							{/* The project's own: what it keeps under its knowledge base's prompts. First, since the project chose them. Put in the box like the others, never sent from here. */}
 							<Show when={keptPrompts().length}>
 								<p class="agent-kept">Kept in this project</p>
@@ -4149,20 +4247,6 @@ export function AgentPanel() {
 								<p class="agent-kept">Questions to start from</p>
 							</Show>
 							<ul class="agent-starters" aria-label="Questions to start from">
-								<Show when={changedCodeWithDocs().length > 0}>
-									<li>
-										<button type="button" title="Check governing docs for drift against your modified code files (attaches Git diff + governing docs)" onClick={() => runDocDriftStarter()}>
-											Check doc drift for changed files ({changedCodeWithDocs().length})
-										</button>
-									</li>
-								</Show>
-								<Show when={ticket()}>
-									<li>
-										<button type="button" title={`Draft release notes and a STATE.md update for ${ticket()} grounded in local Git commits and diff`} onClick={() => void runReleaseNotesStarter()}>
-											Draft release notes / STATE.md update ({ticket()})
-										</button>
-									</li>
-								</Show>
 								<For each={STARTERS}>
 									{(text) => (
 										<li>
@@ -4194,11 +4278,15 @@ export function AgentPanel() {
 							? "Preparing context…"
 							: agent.stopping
 								? "Stopping…"
-								: "Waiting for the agent. A local model can take a while before its first words."}
+								: agent.elsewhere
+									? "The agent is working on a plan, a tidy or a review. Its answer appears there, not in this conversation."
+									: agent.doing || (agent.entries.at(-1)?.role === "user" ? "Waiting for the agent. A local model can take a while, and what it writes into a file shows when all of it is there." : "Working…")}
+						<Show when={agent.busy && !agent.stopping}> <Waited /></Show>
 					</p>
 				</Show>
 			</div>
-			<form class="composer" ref={keepNoticesOff} onSubmit={(e) => (e.preventDefault(), send())}>
+			<ChangedFiles />
+			<form class="composer" onSubmit={(e) => (e.preventDefault(), send())}>
 				<Show when={parsedSlash() && slashMatches().length > 0}>
 					<div class="agent-slash-menu" role="listbox" aria-label="Slash commands">
 						<For each={slashMatches()}>
@@ -4210,11 +4298,11 @@ export function AgentPanel() {
 									class={["agent-slash-item", { active: idx() === slashIndex() }]}
 									onMouseEnter={() => setSlashIndex(idx())}
 									onMouseDown={(e) => e.preventDefault()}
-									onClick={() => void applySlashCommand(item, parsedSlash()?.args ?? "")}
+									onClick={() => pickCommand(item.command, parsedSlash()?.args)}
 								>
 									<span class="agent-slash-cmd">{item.command}</span>
 									<span class="agent-slash-desc">{item.description || item.title}</span>
-									<span class="agent-slash-badge">{item.badge}</span>
+									<Show when={item.badge}><span class="agent-slash-badge">{item.badge}</span></Show>
 								</button>
 							)}
 						</For>
@@ -4237,279 +4325,145 @@ export function AgentPanel() {
 						{notSent()}
 					</p>
 				</Show>
-				<label class="check">
-					<input type="checkbox" checked={withSelection()} onChange={(e) => setWithSelection(e.currentTarget.checked)} />{" "}
-					<span class="agent-code-sent" role="status">{withSelection() && codeToSend() ? `Goes with it: ${codeSaid(codeToSend(), activePath())}` : NO_CODE}</span>
-				</label>
-				<Show when={allTickets().length > 0 || Boolean(agentCtx.pickedTicket)}>
-					<div class="agent-context-bar">
-						<label class="agent-ticket-picker" title="Choose which ticket's context (specs, decisions, open questions) goes with your question">
-							<span class="agent-ticket-label">Ticket:</span>
-							<select
-								ref={ticketSelectEl}
-								class="agent-ticket-select"
-								aria-label="Ticket context for the agent"
-								value={agentCtx.pickedTicket === null ? "__auto__" : agentCtx.pickedTicket}
-								onChange={(e) => {
-									const v = e.currentTarget.value;
-									if (v === "__auto__") {
-										setAgentCtx((s) => { s.pickedTicket = null; });
-										setWithWork(true);
-										remember("agent.withWork", "yes");
-									} else if (v === "") {
-										setAgentCtx((s) => { s.pickedTicket = ""; });
-										setWithWork(false);
-										remember("agent.withWork", "no");
-									} else {
-										setAgentCtx((s) => { s.pickedTicket = v; });
-										setWithWork(true);
-										remember("agent.withWork", "yes");
-									}
+				{/* Only what goes with the question, each taken off with a click. The rest is in "Add context". */}
+				<div class="agent-ctx-chips" role="group" aria-label="Goes with the question">
+					<Menu floating class="agent-add" label="Add context" title="Choose what to send with the question: code, ticket, tables, documents, files, skills" items={contextItems}>
+						<Icon name="add" /> Context
+					</Menu>
+					<For each={goesWith()} keyed={(chip) => chip.id}>
+						{(chip) => (
+							<button type="button" class="agent-ctx-chip active" aria-label={`Leave out ${chip().label}`} title={`${chip().title}. Click to leave it out.`} onClick={() => chip().off()}>
+								<Icon name={chip().icon} />
+								<span>{chip().label}</span>
+								<Icon name="close" />
+							</button>
+						)}
+					</For>
+					<Show when={personaModelHint()}>
+						{(hint) => (
+							<button
+								type="button"
+								class="agent-ctx-chip agent-ctx-hint"
+								title={`Persona suggests model ${hint()}. Click to confirm switching models.`}
+								onClick={() => {
+									const target = hint();
+									void safely("The model was not changed", async () => {
+										const ok = await chooseModel(target);
+										if (ok) setPersonaModelHint("");
+									});
 								}}
 							>
-								<option value="__auto__">Auto{autoTicket() ? ` (${autoTicket()})` : " (none)"}</option>
-								<option value="">None</option>
-								<Show when={pickedTicketMissing()}>
-									<option value={agentCtx.pickedTicket!} disabled>
-										{agentCtx.pickedTicket} (not in list)
-									</option>
-								</Show>
-								<For each={allTickets()} keyed={(t) => t.ticket!}>
-									{(t) => (
-										<option value={t().ticket!}>
-											{t().ticket}
-											{t().title ? ` — ${t().title?.slice(0, 32)}` : ""}
-										</option>
-									)}
-								</For>
-							</select>
-						</label>
-						<Show when={agentCtx.pickedTicket === null && autoTicket()}>
-							<label class="check agent-work-toggle" title={`Include ${autoTicket()} context on the first turn`}>
-								<input
-									type="checkbox"
-									checked={withWork()}
-									onChange={(e) => (setWithWork(e.currentTarget.checked), remember("agent.withWork", e.currentTarget.checked ? "yes" : "no"))}
-								/>
-								<span>send</span>
-							</label>
-						</Show>
-					</div>
-				</Show>
-				<Show when={Boolean(state.workspace)}>
-					<div class="agent-ctx-chips" role="group" aria-label="Optional extra project context">
-						<Show when={activeFileDiagnostics().length > 0}>
-							<button
-								type="button"
-								class={["agent-ctx-chip", { active: agentCtx.withDiagnostics, "agent-ctx-diag": agentCtx.withDiagnostics }]}
-								aria-pressed={agentCtx.withDiagnostics ? "true" : "false"}
-								title={
-									agentCtx.withDiagnostics
-										? `Including ${activeFileDiagnostics().length} live ${/\.(ssl|srvscr|ds)$/i.test(activeRelPath()) ? "starlims-lsp " : ""}diagnostic${activeFileDiagnostics().length === 1 ? "" : "s"} for ${activeRelPath() || "active file"}. Click to exclude.`
-										: `Include ${activeFileDiagnostics().length} live ${/\.(ssl|srvscr|ds)$/i.test(activeRelPath()) ? "starlims-lsp " : ""}diagnostic${activeFileDiagnostics().length === 1 ? "" : "s"} in the next turn.`
-								}
-								onClick={() => setAgentCtx((s) => { s.withDiagnostics = !s.withDiagnostics; })}
-							>
-								<Icon name={activeFileDiagnostics().some((d) => d.severity === 1) ? "error" : "warning"} />
-								<span>Diagnostics ({activeFileDiagnostics().length})</span>
+								<Icon name="sparkle" />
+								<span>Use {hint()}…</span>
 							</button>
-						</Show>
-						<Show when={detectedRefTables().length > 0 || agentCtx.withRefTables}>
-							<button
-								type="button"
-								class={["agent-ctx-chip", { active: agentCtx.withRefTables }]}
-								aria-pressed={agentCtx.withRefTables ? "true" : "false"}
-								title={
-									detectedRefTables().length
-										? `Inject exact column definitions for schema tables referenced in this file: ${detectedRefTables().map((d) => d.title || d.name).join(", ")}`
-										: "Table schema injection is active (0 tables detected on the current tab). Click to disable."
-								}
-								onClick={() => setAgentCtx((s) => { s.withRefTables = !s.withRefTables; })}
-							>
-								+ Tables ({detectedRefTables().length})
-							</button>
-						</Show>
-						<button
-							type="button"
-							class={["agent-ctx-chip", { active: agentCtx.withSchema }]}
-							aria-pressed={agentCtx.withSchema ? "true" : "false"}
-							title="Include project schema summaries in the next turn"
-							onClick={() => setAgentCtx((s) => { s.withSchema = !s.withSchema; })}
-						>
-							+ Schema
-						</button>
-						<button
-							type="button"
-							class={["agent-ctx-chip", { active: agentCtx.withRegistries }]}
-							aria-pressed={agentCtx.withRegistries ? "true" : "false"}
-							title={ticket() ? `Include CSV registry rows mentioning ${ticket()}` : "Include project CSV registry summary"}
-							onClick={() => setAgentCtx((s) => { s.withRegistries = !s.withRegistries; })}
-						>
-							+ Registries
-						</button>
-						<button
-							type="button"
-							class={["agent-ctx-chip", { active: agentCtx.withState }]}
-							aria-pressed={agentCtx.withState ? "true" : "false"}
-							title="Include project STATE.md summary"
-							onClick={() => setAgentCtx((s) => { s.withState = !s.withState; })}
-						>
-							+ STATE.md
-						</button>
-						<button
-							type="button"
-							class={["agent-ctx-chip", { active: agentCtx.withGitDiff }]}
-							aria-pressed={agentCtx.withGitDiff ? "true" : "false"}
-							title={(() => {
-								const repo = resolveGitDiffRepo(activePath(), state.workspace, gitRepos());
-								const st = repo?.status ?? gitStatus();
-								if (!st) return "Include compact staged + unstaged Git diff (no git repository detected)";
-								const repoTag = repo?.name && (state.workspace?.folders?.length ?? 0) > 1 ? ` for ${repo.name}` : "";
-								return `Include compact staged + unstaged Git diff${repoTag} (${st.files.length} changed ${st.files.length === 1 ? "file" : "files"})`;
-							})()}
-							onClick={() => setAgentCtx((s) => { s.withGitDiff = !s.withGitDiff; })}
-						>
-							+ Git diff
-						</button>
-						<button
-							type="button"
-							class={["agent-ctx-chip", { active: agentCtx.withGoverningDocs }]}
-							aria-pressed={agentCtx.withGoverningDocs ? "true" : "false"}
-							title={
-								detectedGoverningDocs().length
-									? `Include compact excerpts of governing docs for active/changed code files: ${detectedGoverningDocs().map((g) => g.file.title || g.file.name).join(", ")}`
-									: "Include compact excerpts of governing docs for active/changed code files (0 detected right now)"
-							}
-							onClick={() => setAgentCtx((s) => { s.withGoverningDocs = !s.withGoverningDocs; })}
-						>
-							+ Governing docs{detectedGoverningDocs().length ? ` (${detectedGoverningDocs().length})` : ""}
-						</button>
-						<button
-							type="button"
-							class="agent-ctx-chip"
-							title={activeTicketDoc()?.ticketFiles?.length ? `Attach a file from ${ticket()}'s folder or anywhere in the workspace` : "Attach a workspace file to the next prompt"}
-							onClick={() => void pickContextFile()}
-						>
-							+ File…
-						</button>
-						<button
-							type="button"
-							class="agent-ctx-chip"
-							title={`Attach a discovered SKILL.md or opencode runtime skill (${availableSkillCount()} available)`}
-							onClick={() => void pickSkill()}
-						>
-							+ Skill…
-						</button>
-						<Show when={availableAgentCount() > 0 || agentCtx.activeCustomAgent}>
-							<button
-								type="button"
-								class={["agent-ctx-chip", { active: Boolean(agentCtx.activeCustomAgent) }]}
-								aria-pressed={agentCtx.activeCustomAgent ? "true" : "false"}
-								title={
-									agentCtx.activeCustomAgent
-										? `Active persona: ${agentCtx.activeCustomAgent.name}${agentCtx.activeCustomAgent.permissionProfile && agentCtx.activeCustomAgent.permissionProfile !== "sandbox" ? ` (${agentCtx.activeCustomAgent.permissionProfile})` : ""}`
-										: "Select a custom agent persona or opencode agent"
-								}
-								onClick={() => void pickCustomAgent()}
-							>
-								<Icon name="hubot" />
-								<span>
-									{agentCtx.activeCustomAgent
-										? `${agentCtx.activeCustomAgent.name}${agentCtx.activeCustomAgent.permissionProfile && agentCtx.activeCustomAgent.permissionProfile !== "sandbox" ? ` · ${agentCtx.activeCustomAgent.permissionProfile}` : ""}`
-										: "Persona…"}
-								</span>
-							</button>
-						</Show>
-						<Show when={personaModelHint()}>
-							{(hint) => (
-								<button
-									type="button"
-									class="agent-ctx-chip agent-ctx-hint"
-									title={`Persona suggests model ${hint()}. Click to confirm switching models.`}
-									onClick={() => {
-										const target = hint();
-										void safely("The model was not changed", async () => {
-											const ok = await chooseModel(target);
-											if (ok) setPersonaModelHint("");
-										});
-									}}
-								>
-									<Icon name="sparkle" />
-									<span>Use {hint()}…</span>
-								</button>
-							)}
-						</Show>
-						<Show when={matchingRules().length > 0}>
+						)}
+					</Show>
+					<For each={agentCtx.attachedSkills}>
+						{(sk) => (
 							<button
 								type="button"
 								class="agent-ctx-chip active"
-								title={`File-scoped applyTo instruction rules active for ${activeRelPath()}: ${matchingRules().map((r) => `${r.name} (${r.applyTo})`).join(", ")}. Click to view in Customizations.`}
-								onClick={() => openCustomizations("instructions")}
+								aria-label={`Remove skill ${sk.name}`}
+								title={`Remove skill "${sk.name}" from prompt context`}
+								onClick={() => setAgentCtx((s) => { s.attachedSkills = s.attachedSkills.filter((x) => x.id !== sk.id); })}
 							>
-								<Icon name="book" />
-								<span>Rules ({matchingRules().length})</span>
+								<Icon name="extensions" />
+								<span>{sk.name}</span>
+								<Icon name="close" />
 							</button>
-						</Show>
-						<For each={agentCtx.attachedSkills}>
-							{(sk) => (
-								<button
-									type="button"
-									class="agent-ctx-chip active"
-									aria-label={`Remove skill ${sk.name}`}
-									title={`Remove skill "${sk.name}" from prompt context`}
-									onClick={() => setAgentCtx((s) => { s.attachedSkills = s.attachedSkills.filter((x) => x.id !== sk.id); })}
-								>
-									<Icon name="extensions" />
-									<span>{sk.name}</span>
-									<Icon name="close" />
-								</button>
-							)}
-						</For>
-						<For each={agentCtx.attachedFiles}>
-							{(tf) => (
-								<button
-									type="button"
-									class="agent-ctx-chip active"
-									aria-label={`Remove attached file ${tf.rel}`}
-									title={`Remove ${tf.rel} from prompt context`}
-									onClick={() => setAgentCtx((s) => { s.attachedFiles = s.attachedFiles.filter((x) => x.path !== tf.path); })}
-								>
-									<span>{tf.rel.split("/").pop()}</span>
-									<Icon name="close" />
-								</button>
-							)}
-						</For>
-					</div>
+						)}
+					</For>
+					<For each={agentCtx.attachedFiles}>
+						{(tf) => (
+							<button
+								type="button"
+								class="agent-ctx-chip active"
+								aria-label={`Remove attached file ${tf.rel}`}
+								title={`Remove ${tf.rel} from prompt context`}
+								onClick={() => setAgentCtx((s) => { s.attachedFiles = s.attachedFiles.filter((x) => x.path !== tf.path); })}
+							>
+								<span>{tf.rel.split("/").pop()}</span>
+								<Icon name="close" />
+							</button>
+						)}
+					</For>
+				</div>
+				<Show when={configuredPaidModel()}>
+					<p class="composer-note">The chosen model is not local: prompts may cost money.</p>
 				</Show>
 				<div class="composer-bar">
-					<button type="button" aria-label="Start a new conversation" disabled={isBusy()} title={isBusy() ? "Wait for this reply, or stop it, before starting a new conversation." : "Start a new conversation: the agent will not see the earlier questions"} onClick={newConversation}>
-						New
-					</button>
-					<Show when={agent.entries.length > 0}>
-						<button type="button" aria-label="Clear conversation" disabled={isBusy()} title="Clear conversation view and return to starter prompts (saved threads stay in History)" onClick={() => void clearConversation()}>
-							Clear
-						</button>
+					<Show
+						when={usable().length}
+						fallback={
+							<button type="button" class="agent-model-name" disabled={agent.status.state === "starting"} title="Start opencode to choose another model" onClick={() => void start()}>
+								{state.settings.agentModel?.split("/").at(-1) || "Choose a model"}
+							</button>
+						}
+					>
+						<select class="agent-pick" aria-label="Model" title="Choose the model. $ marks models that may cost money; you are asked before one is used." ref={modelSelectEl} value={currentModel()} onChange={(e) => void pickModel(e.currentTarget)}>
+							{/* A saved model opencode does not list must not read as the first one in the list. */}
+							<Show when={!currentModelInUsable()}>
+								<option value={currentModel()} disabled>
+									{!currentModel()
+										? "No model chosen"
+										: modelOf(currentModel())
+											? `${currentModel()} (does not support tools)`
+											: `${currentModel()} (not in the list below)`}
+								</option>
+							</Show>
+							{/* Under headings: a provider may offer hundreds, and the ones on this machine come first. */}
+							<For each={groupModels(usable())} keyed={(g) => g.label}>
+								{(group) => (
+									<optgroup label={group().label}>
+										<For each={group().models} keyed={(m) => modelRef(m)}>
+											{(m) => (
+												<option value={modelRef(m())}>
+													{m().local ? `${m().name}${contextSaid(m().context) && !m().name.toUpperCase().includes(contextSaid(m().context)) ? ` ${contextSaid(m().context)}` : ""} · ${m().providerID}` : `$ ${m().name}`}
+												</option>
+											)}
+										</For>
+									</optgroup>
+								)}
+							</For>
+						</select>
+						<Show when={activeModelVariants().length > 0 || Boolean(state.settings.agentReasoningVariant)}>
+							<select
+								class="agent-pick"
+								aria-label="Reasoning"
+								title="How long the model reasons before it answers. More is slower, but better at finding faults in code."
+								value={state.settings.agentReasoningVariant ?? ""}
+								onChange={(e) => void safely("The reasoning variant was not changed", () => chooseReasoningVariant(e.currentTarget.value))}
+							>
+								<option value="">Reasoning</option>
+								<Show when={Boolean(state.settings.agentReasoningVariant) && !activeModelVariants().includes(state.settings.agentReasoningVariant!)}>
+									<option value={state.settings.agentReasoningVariant!}>{state.settings.agentReasoningVariant} (not on this model: its default is used)</option>
+								</Show>
+								<For each={activeModelVariants()}>{(v) => <option value={v}>{`Reasoning ${v}`}</option>}</For>
+							</select>
+						</Show>
 					</Show>
-					<Menu floating label="Insert a project prompt or starter question" title="Prompts kept in this project and starter questions" items={promptMenuItems}>
-						Prompts
-					</Menu>
 					<span class="spacer" />
-					<Show when={preSendEstimate().tokens > 0 || preSendEstimate().droppedCount > 0}>
+					{/* The size of what goes is said when it matters; otherwise it is in Send's tip. */}
+					<Show when={preSendEstimate().warn || preSendEstimate().droppedCount > 0}>
 						<span
-							class={["agent-token-meter", { warn: preSendEstimate().warn }]}
-							title={`Measured next-turn context: ${preSendEstimate().summary}${preSendEstimate().droppedCount > 0 ? ` (${preSendEstimate().droppedCount} ${preSendEstimate().droppedCount === 1 ? "slice" : "slices"} omitted due to 18K budget)` : preSendEstimate().warn ? " (large for a 4K local model — consider trimming chips)" : ""}`}
+							class="agent-token-meter warn"
+							title={`Sent with your question: ${preSendEstimate().summary}${preSendEstimate().droppedCount > 0 ? ` (${preSendEstimate().droppedCount} left out: more than this model is sent at once)` : " (large for a small local model: consider taking something off)"}`}
 						>
-							~{preSendEstimate().tokens} tok{preSendEstimate().droppedCount > 0 ? ` · ${preSendEstimate().droppedCount} omitted` : ""}
+							{preSendEstimate().droppedCount > 0 ? `${preSendEstimate().droppedCount} left out` : `~${preSendEstimate().tokens} tokens`}
 						</span>
 					</Show>
-					<Show when={agent.busy}>
-						<button type="button" title={agent.stopping ? "opencode was asked to stop this reply. Press again to ask once more." : "Stop this reply. opencode keeps running."} onClick={() => void safely("The reply was not stopped", interrupt)}>
-							{agent.stopping ? "Stopping…" : "Stop this reply"}
+					<Show
+						when={agent.busy}
+						fallback={
+							<button class="primary" type="submit" disabled={isBusy()} title={`Send (${composerSendShortcutLabel()})${preSendEstimate().tokens > 0 ? `. About ${preSendEstimate().tokens.toLocaleString("en-US")} tokens: ${preSendEstimate().summary}` : ""}`}>
+								Send
+							</button>
+						}
+					>
+						<button type="button" class="agent-stop" title={agent.stopping ? "opencode was asked to stop this reply. Press again to ask once more." : "Stop this reply"} onClick={() => void safely("The reply was not stopped", interrupt)}>
+							<Icon name="debug-stop" /> {agent.stopping ? "Stopping…" : "Stop"}
 						</button>
 					</Show>
-					<button class="primary" type="submit" disabled={isBusy()} title={isBusy() ? "The agent is still working on the last request. Stop this reply to send another." : `Send (${composerSendShortcutLabel()})`}>
-						Send
-					</button>
 				</div>
 			</form>
 		</div>

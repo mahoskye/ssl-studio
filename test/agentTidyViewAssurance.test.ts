@@ -87,6 +87,7 @@ type FakeModel = {
 	getOptions(): { tabSize: number; insertSpaces: boolean };
 	isDisposed(): boolean;
 	pushStackElement(): void;
+	deltaDecorations(old: string[], marks: any[]): string[];
 	pushEditOperations(_before: any[], edits: { range: any; text: string }[], _cursor: any): any;
 	onDidChangeContent(cb: (e: any) => void): { dispose(): void };
 	onWillDispose(cb: () => void): { dispose(): void };
@@ -189,6 +190,7 @@ function createFakeModel(text: string, lang: string, uri: ReturnType<typeof make
 			return this._disposed;
 		},
 		pushStackElement() {},
+		deltaDecorations: (_old: string[], marks: any[]) => marks.map((_, n) => `mark-${n}`),
 		pushEditOperations(_before, edits) {
 			const offsetOf = (line: number, col: number) => {
 				const lines = this._value.split(this._eol);
@@ -319,7 +321,10 @@ const {
 	syncWorkspaceThreads,
 	trimThreadsForStorage,
 	writeSavedThreads,
+	budgetNow,
+	checkedTurnLevel,
 } = await import("../src/view/agent/store");
+const { waitSaid } = await import("../src/view/agent/Waited");
 const {
 	callersSaid,
 	evaluateTidyChecks,
@@ -349,7 +354,7 @@ const {
 	rewriteFileLinksBeforeParse,
 } = await import("../src/view/agent/markdown");
 const { loadKatex } = await import("../src/view/editor/markdownHtml");
-const { stepAction } = await import("../src/view/agent/logic");
+const { composeQuestion, newFilesIn, stepAction } = await import("../src/view/agent/logic");
 const {
 	AgentPanel,
 	aggregateReleaseNotesCommits,
@@ -2126,11 +2131,15 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		});
 		flush();
 
-		let resolveChoose!: (choice: string | null) => void;
-		chooseHandler = () =>
-			new Promise<string | null>((res) => {
-				resolveChoose = res;
-			}) as any;
+		const { session } = await import("../src/view/lsp/session");
+		const { scratchTree } = session;
+		let treesRead!: (answer: any) => void;
+		const trees = new Promise<any>((res) => { treesRead = res; });
+		let reading = false;
+		session.scratchTree = () => ((reading = true), trees);
+		chooseHandler = () => {
+			throw new Error("a review of a reply about a file asks nothing");
+		};
 		rpcHandler = (method) => {
 			if (method === "openFolder") return wsB;
 			if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, sources: {}, problems: [] };
@@ -2141,14 +2150,15 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			return null;
 		};
 
-		// 1. Workspace switches while reviewProposedEdit awaits its target-file choose() dialog -> must NOT open ReviewView!
+		// 1. Workspace switches while reviewProposedEdit reads the two sides -> must NOT open ReviewView!
 		const revPromise = reviewProposedEdit("```ssl\n:RETURN 2;\n```", fileA);
-		for (let i = 0; i < 40 && !resolveChoose; i++) await new Promise((r) => setTimeout(r, 5));
-		expect(typeof resolveChoose).toBe("function");
+		for (let i = 0; i < 40 && !reading; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(reading).toBe(true);
 		await openFolder(wsB.root);
 		flush();
-		resolveChoose("src/Check.ssl (from turn)");
+		treesRead([]);
 		await revPromise;
+		session.scratchTree = scratchTree;
 		flush();
 		expect(currentReviewSync()).toBeNull();
 
@@ -2201,6 +2211,8 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		const asked: string[] = [];
 		const group = snapshot(state).activeGroup;
 		const { groups } = snapshot(state);
+		const { models } = snapshot(agent);
+		const { agentModel } = snapshot(state).settings;
 		rpcHandler = (method, args) => {
 			if (method === "agent" && args[0] === "ask") {
 				asked.push(String((args[1] as any[])[0]?.text ?? JSON.stringify(args[1])));
@@ -2212,6 +2224,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-code" }); s.groups = [{ tabs: [path], active: path } as any]; s.activeGroup = 0; });
 			setAgent((s) => { s.status = { state: "ready", version: "2.3.1" }; s.chatSession = null; s.entries = []; });
 			flush();
+			documents.set(path, { path, model, savedVersion: 1 } as any);
 			editors[0] = { getModel: () => model, getPosition: () => at, getSelection: () => ({ isEmpty: () => true }), onDidChangeCursorSelection: () => ({ dispose() {} }) } as any;
 			expect(codeSaid(await codeForQuestion(), path)).toBe("procedure DaysLeft, lines 2-4, of Lots.ssl");
 			await askAbout("What is this?", true, false);
@@ -2222,13 +2235,44 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect(snapshot(agent).entries.find((e) => e.role === "user")!.turn?.codePart).toBe("procedure DaysLeft, lines 2-4");
 
 			at = { lineNumber: 5, column: 1 };
-			expect(codeSaid(await codeForQuestion(), path)).toBe("No code goes with this question");
+			// Outside any procedure: a script that does its work in its own lines goes whole, and is reviewed as a whole.
+			expect(codeSaid(await codeForQuestion(), path)).toBe("the whole script, lines 1-9, of Lots.ssl");
 			await askAbout("And this?", true, false);
-			expect(asked[1]).not.toContain(":PROCEDURE");
-			expect(snapshot(agent).entries.filter((e) => e.role === "user").at(-1)!.text).toBe("And this?  (no code goes with this question)");
+			expect(asked[1]).toContain(":PROCEDURE IsUsable;");
+			expect(snapshot(agent).entries.filter((e) => e.role === "user").at(-1)!.turn?.codePart).toBeUndefined();
+
+			// One too long for the model is not cut into something that reads as a whole.
+			model.getValue = () => `${text}/* ${"long ".repeat(800)};\n`;
+			expect(codeSaid(await codeForQuestion(), path)).toBe("No code goes with this question");
+			await askAbout("And now?", true, false);
+			expect(asked[2]).not.toContain(":PROCEDURE");
+			expect(snapshot(agent).entries.filter((e) => e.role === "user").at(-1)!.text).toContain("(no code goes with this question)");
+
+			// A model with room to spare is given what the procedure calls and what calls it, once in a conversation.
+			setAgent((s) => {
+				s.chatSession = null;
+				s.models = [{ providerID: "ollama", id: "large", name: "Large", local: true, tools: true, variants: [], context: 512_000 } as any];
+				s.status = { state: "ready", version: "2.3.1", model: "ollama/large" };
+			});
+			setState((s) => { s.settings.agentModel = "ollama/large"; });
+			flush();
+			model.getValue = () => text;
+			at = { lineNumber: 3, column: 1 };
+			expect(codeSaid(await codeForQuestion(), path)).toBe("procedure DaysLeft, lines 2-4, of Lots.ssl, and the rest of the script");
+			await askAbout("Who calls this?", true, false);
+			expect(asked[3]).toContain(":PROCEDURE IsUsable;");
+			expect(snapshot(agent).entries.filter((e) => e.role === "user").at(-1)!.turn?.codePart).toBe("procedure DaysLeft, lines 2-4");
+			await askAbout("And why?", true, false);
+			expect(asked[4]).toContain(":PROCEDURE DaysLeft;");
+			expect(asked[4]).not.toContain(":PROCEDURE IsUsable;");
+			// What no SSL may do is said once in a conversation about an SSL file.
+			expect(asked.map((q) => q.includes("SSL NON-NEGOTIABLES"))).toEqual([true, false, false, true, false]);
 		} finally {
+			documents.delete(path);
 			session.documentSymbols = documentSymbols;
 			delete editors[0];
+			setAgent((s) => { s.models = models; });
+			setState((s) => { s.settings.agentModel = agentModel; });
 			setState((s) => { s.groups = groups; s.activeGroup = group; });
 			flush();
 		}
@@ -2275,7 +2319,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			back.move(4);
 			await same("procedure B, lines 4-5, of Lots.ssl");
 			back.move(3);
-			await same("No code goes with this question");
+			await same("the whole script, lines 1-7, of Lots.ssl");
 		} finally {
 			stop();
 			session.documentSymbols = documentSymbols;
@@ -2323,6 +2367,12 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect((await reviewOf(":RETURN 3;", "Two.ssl")).blocked).toContain("only a piece of code");
 			expect((await reviewOf(":PROCEDURE C;\n:RETURN 3;\n:ENDPROC;", "Two.ssl", part)).blocked).toContain("only a piece of code");
 			expect((await reviewOf("y := 5;", "Plain.ssl", "lines 2-2")).blocked).toContain("only a piece of code");
+			// The lines around a change, which stand in one place: put there, and said so.
+			await reviewProposedEdit("Changed:\n```ssl\n:PROCEDURE B;\nx := 1;\n:RETURN 2;\n```", "/ws-piece/src/Two.ssl", "the whole script, lines 1-7");
+			flush();
+			expect(review()!.proposed).toBe(script.replace(":RETURN 2;", "x := 1;\n:RETURN 2;"));
+			expect(review()!.blocked).toBeUndefined();
+			closeReview();
 			// One of which only the beginning was sent, and that comes back without the rest.
 			const steps = Array.from({ length: 400 }, (_, n) => `x${n} := ${n};`);
 			const long = (lines: string[]) => `:PROCEDURE A;\n${lines.join("\n")}\n:ENDPROC;`;
@@ -2334,7 +2384,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			};
 			const answer = rpcHandler;
 			rpcHandler = (method) => (method === "read" ? { text: long(steps) + other, mtime: 1, binary: false } : null);
-			const sent = "procedure A, lines 1-402, cut short";
+			const sent = "procedure A, lines 1-402, first 3500 characters";
 			expect((await reviewOf(long(steps.slice(0, 200)), "Long.ssl", sent)).blocked).toContain("Only the first 3,500 characters of A went with the question");
 			expect((await reviewOf(long(["y := 1;", ...steps]), "Long.ssl", sent)).blocked).toBe("");
 			rpcHandler = answer;
@@ -2351,6 +2401,342 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			session.analyze = analyze;
 			closeReview();
 		}
+	});
+
+	test("[REQ-06] the ticket a question names goes with it, over the one at hand, and stays for the conversation", async () => {
+		const { useProject, docs } = await import("../src/view/project");
+		const kept = snapshot(state).settings.activeTicket;
+		const ticketDoc = (key: string) => ({ path: `/ws-named/docs/tickets/${key}.md`, name: `${key}.md`, group: "tickets", exists: true, ticket: key, title: `About ${key}` });
+		const prompts: string[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "docs") return [ticketDoc("DEMO-1"), ticketDoc("DEMO-2")];
+			if (method === "read") return { text: `# Text of ${String(args[0]).split("/").at(-1)}`, mtime: 1, binary: false };
+			if (method === "agent" && args[0] === "ask") {
+				prompts.push(String(([args[1]].flat()[0] as { text?: string })?.text ?? ""));
+				return { sessionID: "s-named", outcome: "succeeded", text: "Done." };
+			}
+			return null;
+		};
+		let dispose = () => {};
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-named" }); s.settings.activeTicket = "DEMO-1"; });
+			setAgent((s) => { s.status = { state: "ready", version: "2.6.7" } as any; s.chatSession = null; });
+			flush();
+			createRoot((end) => { dispose = end; useProject(); });
+			flush();
+			for (let i = 0; i < 60 && !docs().length; i++) await new Promise((r) => setTimeout(r, 5));
+			expect(docs()).toHaveLength(2);
+			expect(currentAgentContext().ticket).toBe("DEMO-1");
+			await askAbout("Fix demo-2: it shows 155 minutes", false, true);
+			expect(prompts[0]).toContain("Text of DEMO-2.md");
+			expect(prompts[0]).not.toContain("Text of DEMO-1.md");
+			expect(currentAgentContext().ticket).toBe("DEMO-2");
+		} finally {
+			dispose();
+			setState((s) => { s.settings.activeTicket = kept; });
+			flush();
+		}
+	});
+
+	test("[REQ-06] the project's tables go with a question that names none of them", async () => {
+		const { useProject, docs } = await import("../src/view/project");
+		const table = (name: string) => ({ path: `/ws-tables/schema/database/${name}.md`, name: `database/${name}.md`, group: "schema", kind: "database", exists: true, title: name });
+		const prompts: string[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "docs") return [table("DEMO_STAYS"), table("DEMO_NOTES")];
+			if (method === "read") return { text: String(args[0]).includes("NOTES") ? "# Notes\n\nNo columns here." : "# DEMO_STAYS\n\n| Column | Type | What it holds |\n| --- | --- | --- |\n| `PLACED_AT` | datetime2(0) | |\n", mtime: 1, binary: false };
+			if (method === "agent" && args[0] === "ask") {
+				prompts.push(String(([args[1]].flat()[0] as { text?: string })?.text ?? ""));
+				return { sessionID: `s-tables-${prompts.length}`, outcome: "succeeded", text: "Done." };
+			}
+			return null;
+		};
+		let dispose = () => {};
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-tables" }); });
+			setAgent((s) => { s.status = { state: "ready", version: "2.6.7" } as any; s.chatSession = null; });
+			flush();
+			createRoot((end) => { dispose = end; useProject(); });
+			flush();
+			for (let i = 0; i < 60 && docs()[0]?.group !== "schema"; i++) await new Promise((r) => setTimeout(r, 5));
+			await askAbout("Which boxes were in the unit?", false, false);
+			expect(prompts[0]).toContain("Use these column names, and no others");
+			expect(prompts[0]).toContain("PLACED_AT");
+			expect(prompts[0]).not.toContain("DEMO_NOTES:");
+		} finally {
+			dispose();
+			flush();
+		}
+	});
+
+	test("[REQ-11] a new file in a reply is reviewed as one and created, and Fix with Agent puts its errors right in the review", async () => {
+		const { analyze } = session;
+		const root = "/ws-newfile";
+		const files = new Map<string, string>();
+		const asked: string[] = [];
+		const replies = ["I see the fault.", "```ssl\n<<<<<<< SEARCH\nMadeUp(1);\n=======\nAbs(1);\n>>>>>>> REPLACE\n```"];
+		session.analyze = (async (text: string) => ({ diagnostics: text.includes("MadeUp") ? [{ line: 2, severity: 2, code: "direct_procedure_call", message: "'MadeUp' is not a known built-in function" }] : [], symbols: [], timedOut: false })) as any;
+		rpcHandler = (method, args) => {
+			if (method === "sizes") return Object.fromEntries((args[0] as string[]).filter((path) => files.has(path)).map((path) => [path, files.get(path)!.length]));
+			if (method === "read") {
+				if (!files.has(String(args[0]))) throw new Error("ENOENT");
+				return { text: files.get(String(args[0])), mtime: 1, binary: false };
+			}
+			if (method === "create") return void files.set(String(args[0]), "");
+			if (method === "write") return (files.set(String(args[0]), String(args[1])), { mtime: 1 });
+			if (method === "sslFunctions") return "Abs(nValue); ALen(aTarget)";
+			if (method === "agent" && args[0] === "ask") {
+				asked.push(String(([args[1]].flat()[0] as { text?: string })?.text ?? ""));
+				return { sessionID: "s-mend", outcome: "succeeded", text: replies[asked.length - 1] };
+			}
+			return null;
+		};
+		const reply = "New file: `src/Demo/Fresh.ssl`\n\n```ssl\nx := 1;\nMadeUp(1);\n```\n";
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root }); });
+			setAgent((s) => { s.status = { state: "ready", version: "2.6.7" } as any; s.models = [{ providerID: "ollama", id: "m", name: "M", local: true, tools: true, variants: [] }] as any; });
+			flush();
+			await reviewProposedEdit(reply, undefined, undefined, false, newFilesIn(reply).files[0]);
+			const shown = currentReviewSync()!;
+			expect([shown.title, shown.original, shown.acceptLabel, shown.blocked]).toEqual(["New file: src/Demo/Fresh.ssl", "", "Create file", undefined]);
+			// A function nobody knows is only a warning of the server; in code that was just written it is an error.
+			expect(shown.checks?.find((c) => c.label === "No SSL errors")?.ok).toBe(false);
+			expect(shown.problems).toEqual([{ lines: [2], error: true, message: "'MadeUp' is not a known built-in function" }]);
+			// The first answer had no edits, so it is asked once more.
+			const mended = await shown.mend!(shown.proposed, () => true);
+			expect(mended).toBe("x := 1;\nAbs(1);\n");
+			expect(asked).toHaveLength(2);
+			expect(asked[0]).toContain("the line: MadeUp(1);");
+			// What there is to put in its place comes from the language server, and only when a name is not known.
+			expect(asked[0]).toContain("Abs(nValue); ALen(aTarget)");
+			expect((await shown.onRefreshChecks!(mended!))!.problems).toEqual([]);
+			expect((await shown.onRefreshChecks!(mended!))!.checks.find((c) => c.label === "No SSL errors")?.ok).toBe(true);
+			expect(await shown.mend!(shown.proposed, () => false)).toBeNull();
+			expect(asked).toHaveLength(2);
+			// Nothing came of it: said with the file, what was left as it was, and what can be done now.
+			replies.push("No idea.", "No idea.");
+			expect(await shown.mend!(shown.proposed, () => true)).toBeNull();
+			flush();
+			expect(snapshot(state).messages.at(-1)!.text).toBe("The agent's fixes did not remove the SSL errors in Fresh.ssl, so the proposed code was not changed. Choose Fix with Agent to try again, or correct the proposed code yourself.");
+			await shown.onAccept(mended!);
+			expect(files.get(`${root}/src/Demo/Fresh.ssl`)).toBe("x := 1;\nAbs(1);\n");
+			// Made in the meantime: nothing is written over it.
+			await expect(shown.onAccept("y := 2;\n") as Promise<void>).rejects.toThrow("has been made since");
+			expect(files.get(`${root}/src/Demo/Fresh.ssl`)).toBe("x := 1;\nAbs(1);\n");
+		} finally {
+			session.analyze = analyze;
+			closeReview();
+		}
+	});
+
+	test("[REQ-21] the agent's tools change the text in the editor, say what the change broke, and leave it to be kept or undone", async () => {
+		const { runEditorTool, changes, keepChanges, undoChanges, lineCounts, restoreChanges, setChanges } = await import("../src/view/agent/editorTools");
+		const { analyze } = session;
+		const root = "/ws-tools";
+		const at = (rel: string) => canonical(`${root}/${rel}`);
+		const text = "x := 1;\r\n\tOld();\r\ny := 2;\r\ny := 2;\r\n";
+		const files = new Map([[at("src/One.ssl"), text], [at(".env"), "SECRET=1"], [at("locked/Two.ssl"), "z := 1;\n"]]);
+		const strictBackend: string[] = [];
+		session.analyze = (async (code: string) => ({ diagnostics: [...(code.includes("Old()") ? [{ line: 2, severity: 2, code: "c", message: "Old is old" }] : []), ...(code.includes("MadeUp") ? [{ line: 1, severity: 1, code: "e", message: "MadeUp is not known" }] : [])], symbols: [], timedOut: false })) as any;
+		rpcHandler = (method, args) => {
+			if (method === "sizes") return Object.fromEntries((args[0] as string[]).filter((path) => files.has(canonical(path))).map((path) => [path, 1]));
+			if (method === "read") {
+				const found = files.get(canonical(String(args[0])));
+				if (found === undefined) throw new Error("ENOENT");
+				return { text: found, mtime: 1, binary: false };
+			}
+			if (method === "create") return void files.set(canonical(String(args[0])), "");
+			if (method === "write") return (files.set(canonical(String(args[0])), String(args[1])), { mtime: 1 });
+			if (method === "trash") return (strictBackend.push(String(args[0])), void files.delete(canonical(String(args[0]))));
+			if (method === "searchScan") return { hits: [{ path: at("src/One.ssl"), line: 3, column: 1, length: 1, text: "y := 2;" }, { path: at(".env"), line: 1, column: 1, length: 1, text: "SECRET=1" }], timedOut: false };
+			return null;
+		};
+		const edit = (old_text: string, new_text: string, path = "src/One.ssl") => runEditorTool({ name: "edit", args: { path, old_text, new_text } });
+		const now = () => documents.get(at("src/One.ssl"))!.model.getValue();
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root }); });
+			flush();
+			expect((await runEditorTool({ name: "read", args: { path: "src/One.ssl", from: 2, to: 3 } })).text).toBe("2\t\tOld();\n3\ty := 2;");
+			// What the agent may not see it is not shown, whichever way it asks.
+			for (const path of [".env", "../other/File.ssl", "/etc/passwd"]) expect((await runEditorTool({ name: "read", args: { path } })).failed).toBe(true);
+			expect((await runEditorTool({ name: "search", args: { text: "=" } })).text).toBe("src/One.ssl:3: y := 2;");
+
+			expect((await edit("y := 2;", "y := 3;")).text).toContain("2 times");
+			expect((await edit("nothing like it", "z")).failed).toBe(true);
+			expect(changes.list).toHaveLength(0);
+			// Copied without its margin, and only what is new is said to be wrong.
+			const first = await edit("x := 1;\nOld();", "x := MadeUp();\nOld();");
+			flush();
+			expect(first.failed).toBeUndefined();
+			expect(first.text).toContain("MadeUp is not known");
+			expect(first.text).not.toContain("Old is old");
+			expect(now()).toBe(text.replace("1;", "MadeUp();"));
+			expect((await edit("x := MadeUp();", "x := 5;")).text).toContain("finds nothing new");
+			flush();
+			expect(snapshot(changes).list).toEqual([{ path: at("src/One.ssl"), before: text, after: text.replace("1;", "5;"), added: 1, removed: 1 }]);
+			// Nothing of it is on disk before the user saves.
+			expect(files.get(at("src/One.ssl"))).toBe(text);
+			// A reload keeps the edited text, so it keeps the way back as well.
+			setChanges((s) => { s.list = []; });
+			flush();
+			restoreChanges();
+			flush();
+			expect(snapshot(changes).list).toHaveLength(1);
+			await undoChanges();
+			flush();
+			expect(now()).toBe(text);
+			expect(changes.list).toHaveLength(0);
+
+			await edit("x := 1;", "x := 6;");
+			keepChanges();
+			flush();
+			expect(changes.list).toHaveLength(0);
+			expect(now()).toContain("x := 6;");
+
+			expect((await runEditorTool({ name: "create", args: { path: "src/One.ssl", text: "a" } })).text).toContain("is there already");
+			expect((await runEditorTool({ name: "create", args: { path: "tests/OneTests.ssl", text: "t := 1;" } })).failed).toBeUndefined();
+			flush();
+			expect(files.get(at("tests/OneTests.ssl"))).toBe("t := 1;\n");
+			expect(snapshot(changes).list[0]).toMatchObject({ before: null, added: 1, removed: 0 });
+			await undoChanges();
+			expect(strictBackend).toHaveLength(1);
+			setState((s) => { s.workspace = { ...makeWorkspace({ root }), readOnly: true, folders: [{ path: root, name: "ws-tools", primary: true, readOnly: true }] } as any; });
+			flush();
+			expect((await edit("x := 6;", "x := 7;")).text).toContain("read-only");
+		} finally {
+			session.analyze = analyze;
+			documents.delete(at("src/One.ssl"));
+			documents.delete(at("tests/OneTests.ssl"));
+		}
+		expect(lineCounts("a\nb\nc", "a\nc")).toEqual({ added: 0, removed: 1 });
+		expect(lineCounts("", "a\nb\n")).toEqual({ added: 2, removed: 0 });
+		expect(lineCounts("a\nb\nc\nd", "a\nB\nc\nD")).toEqual({ added: 2, removed: 2 });
+	});
+
+	test("[REQ-21] what the person has in the editors comes to no harm from the agent's edits and their undo", async () => {
+		const { runEditorTool, changes, keepChanges, undoChanges } = await import("../src/view/agent/editorTools");
+		const { passageReplaced } = await import("../src/view/agent/logic");
+		const { applyText, openFile, pathChanges } = await import("../src/view/state");
+		const choosing = chooseHandler;
+		const { analyze } = session;
+		const root = "/ws-care";
+		const at = (rel: string) => canonical(`${root}/${rel}`);
+		const files = new Map([[at("src/One.ssl"), "x := 1;\ny := 2;\n"], [at("src/Two.ssl"), "z := 1;\n"], [at("src/Empty.ssl"), ""], [at("src/Long.json"), "a".repeat(200_000)], [at("U.md"), "Title  \n=====\n\nold words\n"]]);
+		session.analyze = (async () => ({ diagnostics: [], symbols: [], timedOut: false })) as any;
+		rpcHandler = (method, args) => {
+			const path = canonical(String(args[0]));
+			if (method === "files") return [...files.keys()];
+			if (method === "sizes") return Object.fromEntries((args[0] as string[]).filter((p) => files.has(canonical(p))).map((p) => [p, 1]));
+			if (method === "read") {
+				if (!files.has(path)) throw new Error("ENOENT");
+				return { text: files.get(path), mtime: 1, binary: false };
+			}
+			if (method === "create") return void files.set(path, "");
+			if (method === "write") return (files.set(path, String(args[1])), { mtime: 1 });
+			if (method === "trash") return void files.delete(path);
+			return null;
+		};
+		const edit = (path: string, old_text: string, new_text: string, wanted?: () => boolean) => runEditorTool({ name: "edit", args: { path, old_text, new_text } }, wanted);
+		const now = (rel: string) => documents.get(at(rel))?.model.getValue();
+		const shown = () => snapshot(state).groups[snapshot(state).activeGroup]?.active;
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root }); s.groups = [{ tabs: [], active: null }] as any; s.activeGroup = 0; });
+			flush();
+			await openFile(at("src/One.ssl"), { keep: true });
+			flush();
+			// The file in front stays in front: what is typed next would go into the other one.
+			await edit("src/Two.ssl", "z := 1;", "z := 2;");
+			flush();
+			expect(shown()).toBe(at("src/One.ssl"));
+			expect(snapshot(state).groups[0]!.tabs).toContain(at("src/Two.ssl"));
+
+			// Named in other letters it is the same file, not a second one.
+			await edit("SRC/two.ssl", "z := 2;", "z := 3;");
+			expect(now("src/Two.ssl")).toBe("z := 3;\n");
+			expect([...documents.keys()].filter((path) => path.toLowerCase().endsWith("two.ssl"))).toHaveLength(1);
+
+			// Typed in between two edits: Undo asks, though the text is as the agent left it.
+			applyText(at("src/Two.ssl"), "z := 3;\nmine := 1;\n");
+			await edit("src/Two.ssl", "z := 3;", "z := 4;");
+			flush();
+			expect(snapshot(changes).list[0]!.typed).toBe(true);
+			let asked = "";
+			chooseHandler = (async (prompt: string) => ((asked = prompt), null)) as any;
+			await undoChanges();
+			expect(asked).toContain("takes those changes away too");
+			expect(now("src/Two.ssl")).toContain("mine := 1;");
+
+			// A file that gets another name keeps its way back.
+			pathChanges.renamed.forEach((told) => told((path) => (path === at("src/Two.ssl") ? at("src/Three.ssl") : path)));
+			flush();
+			expect(snapshot(changes).list.map((c) => c.path)).toEqual([at("src/Three.ssl")]);
+			keepChanges();
+			flush();
+
+			// Made, then mended without a save: Undo leaves neither the file nor its tab.
+			await runEditorTool({ name: "create", args: { path: "src/New.ssl", text: "n := 1;" } });
+			await edit("src/New.ssl", "n := 1;", "n := 2;");
+			flush();
+			await undoChanges();
+			flush();
+			expect(files.has(at("src/New.ssl"))).toBe(false);
+			expect(snapshot(state).groups.some((g) => g.tabs.includes(at("src/New.ssl")))).toBe(false);
+
+			expect((await edit("src/Empty.ssl", "", "e := 1;")).failed).toBeUndefined();
+			expect(now("src/Empty.ssl")).toBe("e := 1;");
+			// Stopped while it was on its way.
+			expect((await edit("src/One.ssl", "y := 2;", "y := 3;", () => false)).failed).toBe(true);
+			expect(now("src/One.ssl")).toBe("x := 1;\ny := 2;\n");
+			expect((await runEditorTool({ name: "read", args: { path: "src/One.ssl", from: 50 } })).text).toBe("src/One.ssl has 3 lines.");
+			expect((await runEditorTool({ name: "read", args: { path: "src/Long.json" } })).text.length).toBeLessThan(100_000);
+			// A line of `=` in the passage is text like any other.
+			await edit("U.md", "Title\n=====\n\nold words", "Title\n=====\n\nnew words");
+			expect(now("U.md")).toBe("Title  \n=====\n\nnew words\n");
+		} finally {
+			session.analyze = analyze;
+			chooseHandler = choosing;
+			keepChanges();
+			for (const path of [...documents.keys()]) if (path.startsWith(canonical(root))) documents.delete(path);
+			setState((s) => { s.groups = [{ tabs: [], active: null }] as any; });
+		}
+		expect(passageReplaced("a\n  b\nc", "b", "")).toBe("a\nc");
+		expect(passageReplaced("a \nb\na", "a", "z")).toBe(2);
+	});
+
+	test("[REQ-21] with the tools the agent is asked to change the file and not to write code in the conversation", () => {
+		const code = { file: "src/A.ssl", label: "the whole script", code: "x := 1;" };
+		const asked = composeQuestion("Fix it.", code, undefined, { editorTools: true });
+		expect(asked).toContain("editor_edit");
+		expect(asked).not.toContain("```ssl block");
+		expect(composeQuestion("Look.", code, undefined, { editorTools: true, permissionProfile: "read-only" })).not.toContain("editor_edit");
+		expect(composeQuestion("Fix it.", code)).toContain("```ssl block");
+		expect(composeQuestion("Test it.", { ...code, calledAs: 'Another script calls it as ExecFunction("Stock.A", {...}).' })).toContain('ExecFunction("Stock.A", {...})');
+	});
+
+	test("[REQ-03] what goes along, and the level of checked work, follow the model; one that costs money keeps the small limits", () => {
+		const { models } = snapshot(agent);
+		const { agentModel, agentOwnModels, agentReasoningVariant } = snapshot(state).settings;
+		const of = (providerID: string, local: boolean, variants: string[]) => ({ providerID, id: "m", name: "M", local, tools: true, variants, context: 512_000 }) as any;
+		const use = (ref: string, level = "") => {
+			setState((s) => { s.settings.agentModel = ref; s.settings.agentOwnModels = []; s.settings.agentReasoningVariant = level; });
+			flush();
+			return { scale: budgetNow().scale, level: checkedTurnLevel() };
+		};
+		try {
+			setAgent((s) => { s.models = [of("ollama", true, ["off", "high"]), of("lmstudio", true, []), of("openai", false, ["none", "high"])]; });
+			flush();
+			expect(use("ollama/m").scale).toBeGreaterThan(5);
+			expect(use("ollama/m").level).toBe("off");
+			expect(use("lmstudio/m").level).toBeUndefined();
+			expect(use("ollama/m", "high").level).toBeUndefined();
+			expect(use("openai/m").scale).toBe(1);
+			expect(use("ollama/not-listed").scale).toBe(1);
+		} finally {
+			setAgent((s) => { s.models = models; });
+			setState((s) => { s.settings.agentModel = agentModel; s.settings.agentOwnModels = agentOwnModels; s.settings.agentReasoningVariant = agentReasoningVariant; });
+			flush();
+		}
+		expect([3, 59, 60, 125].map(waitSaid)).toEqual(["3 s", "59 s", "1 min", "2 min 5 s"]);
 	});
 
 	test("[REQ-11] Review diff of one procedure compares it with that procedure, not with the whole script", async () => {
@@ -5169,6 +5555,38 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 });
 
 describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme AA", () => {
+	test("[REQ-08] a command that is sent asks what the command says, and the conversation shows what was written", async () => {
+		const { typedCommand } = await import("../src/view/agent/logic");
+		expect(typedCommand("/ssl-review")).toEqual({ name: "ssl-review", args: "" });
+		expect(typedCommand("/SSL-Review the dates,\nand the end")).toEqual({ name: "ssl-review", args: "the dates,\nand the end" });
+		expect(typedCommand("/src/Lots/Expiry.ssl is wrong")).toBeNull();
+		expect(typedCommand("Is a / b right?")).toBeNull();
+		// The box is drawn by a browser only: what Send does with a command is held here in the source.
+		const src = readFileSync(resolve(import.meta.dir, "../src/view/agent/Agent.tsx"), "utf8");
+		const send = src.slice(src.indexOf("	const send = () => {"), src.indexOf("	const pickModel ="));
+		expect(send).toContain("command ? await applySlashCommand(command.item, command.args) : result.send!");
+		expect(send).toContain("askAbout(asks,");
+		expect(send).toContain("{ shown: result.send! }");
+		const asked: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "catalogFiles") return ["/ws-command/src/Lots/Expiry.ssl"];
+			if (method === "agent" && args[0] === "ask") return (asked.push([args[1]].flat()[0]), { sessionID: "s-cmd", outcome: "succeeded", text: "None." });
+			return null;
+		};
+		setState((s) => { s.workspace = makeWorkspace({ root: "/ws-command" }); });
+		setAgent((s) => { s.status = { state: "ready", version: "2.6.7" } as any; s.models = [{ providerID: "ollama", id: "m", name: "M", local: true, tools: true, variants: [] }] as any; });
+		flush();
+		await askAbout("Follow it through.", false, false, { shown: "/ssl-review" });
+		flush();
+		expect(asked[0].text).toContain("Follow it through.");
+		// The scripts there are go along: a model names others that nobody wrote.
+		expect(asked[0].text).toContain("- src/Lots/Expiry.ssl");
+		expect(asked[0].text).toContain("no code that was not asked for");
+		const mine = snapshot(agent).entries.filter((e) => e.role === "user").at(-1)!;
+		expect(mine.text).toStartWith("/ssl-review");
+		expect(mine.text).not.toContain("Follow it through.");
+	});
+
 	test("[REQ-06][REQ-08] parseSlashDraft & matchingInstructionsForFile handle slash queries, args, and applyTo scoping", () => {
 		expect(parseSlashDraft("/")).toEqual({ query: "", commandSlug: "", args: "" });
 		expect(parseSlashDraft("/rev")).toEqual({ query: "rev", commandSlug: "rev", args: "" });
@@ -5312,7 +5730,6 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 		const styleCss = readFileSync(resolve(import.meta.dir, "../src/view/style.css"), "utf8");
 		const planCss = readFileSync(resolve(import.meta.dir, "../src/view/plan/planCanvas.css"), "utf8");
 		for (const sel of [
-			".agent-mode-pill",
 			".agent-reasoning",
 			".agent-approval-card",
 			".agent-slash-menu",
@@ -5376,7 +5793,7 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 				[".agent-form-desc (muted on 8% accent/sideBg)", s.muted, blendHex(s.accent, s.sideBg, 8)],
 				[".agent-reasoning-summary (fg on 3% fg/sideBg)", s.fg, blendHex(s.fg, s.sideBg, 3)],
 				[".agent-reasoning-body (muted on 3% fg/sideBg)", s.muted, blendHex(s.fg, s.sideBg, 3)],
-				[".agent-mode-pill (fg on 6% fg/sideBg)", s.fg, blendHex(s.fg, s.sideBg, 6)],
+				[".agent-pick, .agent-add (muted on sideBg)", s.muted, s.sideBg],
 				[".agent-ctx-hint (strongFg on 14% warning/sideBg)", s.strongFg, blendHex(s.warning, s.sideBg, 14)],
 				[".agent-slash-cmd (accent on panelBg)", s.accent, s.panelBg],
 				[".agent-slash-item.active (strongFg on selected)", s.strongFg, s.selected],

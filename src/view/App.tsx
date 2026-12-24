@@ -45,6 +45,7 @@ import { SettingsDialog, SettingsView } from "./Settings";
 import { CustomizationsHost, CustomizationsView } from "./settings/CustomizationsView";
 import { MenuBar } from "./MenuBar";
 import { useNavigation } from "./navigation";
+import { Notices } from "./Notices";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
 import { activeDoc, activePath, dismiss, displayName, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isPrimaryReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, outlived, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
@@ -1152,26 +1153,7 @@ export function App() {
 				</aside>
 			</Show>
 			<StatusBar />
-			{/* A passing note is announced politely and goes by itself. An error interrupts, stays until dismissed, and is in Output. */}
-			<div class="toasts" aria-live="polite">
-				<For each={state.messages}>
-					{(m) => (
-						<div class={`toast ${m.kind}`} role={m.kind === "error" ? "alert" : "status"}>
-							<span class="toast-text">{m.now?.() ?? m.text}</span>
-							<Show when={m.action}>
-								{(action) => (
-									<button class="link toast-action" onClick={() => (dismiss(m.id), action().run())}>
-										{action().label}
-									</button>
-								)}
-							</Show>
-							<button class="toast-close" title="Dismiss" aria-label="Dismiss this message" onClick={() => dismiss(m.id)}>
-								<Icon name="close" />
-							</button>
-						</div>
-					)}
-				</For>
-			</div>
+			<Notices />
 			<QuickPick />
 			{/* One menu for every list's rows, whichever panel is showing: the Explorer's files, the working documents, Health's checks. */}
 			<RowMenu />

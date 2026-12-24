@@ -161,6 +161,10 @@ describe("the spec", () => {
 		expect(parsed.map.length).toBe(3);
 		expect(parsed.questions).toEqual([]);
 	});
+	test("a parameter that may be left out keeps its name without the mark", () => {
+		const { units } = parseSpec(`<<<UNITS\n[{"name":"UpdateDue","parameters":["sSampleId","nDays? "]}]\n>>>UNITS`);
+		expect(units[0]!.parameters).toEqual(["sSampleId", "nDays"]);
+	});
 	test("every node must be accounted for, by a unit or the map", () => {
 		const { units, map } = parseSpec(reply);
 		expect(unaccounted(plan(), units, map)).toEqual([]);

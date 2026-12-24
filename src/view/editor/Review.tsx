@@ -12,6 +12,7 @@ import { diffMarkdownBlocks, diffPlainTextHtml, type MarkdownDiffRow } from "../
 import { initialReviewLayout, reviewLayoutKey, type ReviewFormat, type ReviewLayout } from "../../shared/menuBar";
 import { formatDiagnosticWithHint } from "../../shared/sslStarterPack";
 import { Icon } from "../Icon";
+import { Waited } from "../agent/Waited";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { choose } from "../dialogs";
 import { session } from "../lsp/session";
@@ -62,16 +63,42 @@ export type Review = {
 	compare?: { left: string; right: string };
 	/** True when replacing this review loses nothing (read-only comparisons) and needs no prompt. */
 	replaceable?: boolean;
+	/** What `note` is, for the line that opens it. */
+	noteTitle?: string;
+	/** What the language server found in the proposed code: listed, with a way to each line. */
+	problems?: Problem[];
 	/** May fail: the review then stays open and shows the error. */
 	onAccept: (text: string) => void | Promise<void>;
 	onReject?: () => void | Promise<void>;
 	/** Optional repair handoff shown when a check fails (`ok === false`) or Accept is blocked (ADR 0058). Drafts only — never auto-sends. */
 	onFixWithAgent?: (proposedText: string, live?: { checks?: Check[]; note: string | undefined }) => void;
+	/** Puts the errors in the proposed code right, in this review: gives the new text, or null when there is none. `wanted` is false once the review is gone. */
+	mend?: (proposedText: string, wanted: () => boolean) => Promise<string | null>;
 	/** Suppresses zero-token starlims-lsp Quick Fix (e.g. Tidy Step 5 comment-only reviews where code token edits must not occur). */
 	disableQuickFix?: boolean;
 	/** Optional callback invoked after Quick Fix edits the proposal so caller-specific checks (e.g. No SSL errors, Tidy delta, Plan build) stay accurate. */
-	onRefreshChecks?: (proposedText: string) => Promise<{ checks: Check[]; note?: string; hasNote?: boolean } | null>;
+	onRefreshChecks?: (proposedText: string) => Promise<{ checks: Check[]; note?: string; hasNote?: boolean; problems?: Problem[] } | null>;
 };
+
+/** A finding of the language server in the proposed code, with every line it was found on. */
+export type Problem = { lines: number[]; error: boolean; message: string };
+export const problemsOf = (found: readonly { code?: string; severity: number; message: string; line: number }[]): Problem[] => {
+	const rows = new Map<string, Problem>();
+	for (const d of found.filter((d) => d.severity <= 2).toSorted((a, b) => a.severity - b.severity || a.line - b.line)) {
+		const row = rows.get(`${d.severity} ${d.message}`);
+		if (row) row.lines.push(d.line);
+		else rows.set(`${d.severity} ${d.message}`, { lines: [d.line], error: d.severity === 1, message: d.message });
+	}
+	return [...rows.values()];
+};
+/** "4 errors and 1 warning" */
+const counted = (problems: readonly Problem[]) => {
+	const of = (error: boolean) => problems.reduce((n, p) => n + (p.error === error ? p.lines.length : 0), 0);
+	const say = (n: number, what: string) => (n ? [`${n} ${what}${n === 1 ? "" : "s"}`] : []);
+	return [...say(of(true), "error"), ...say(of(false), "warning")].join(" and ");
+};
+/** What the language server found, in a few words: "2 errors and 1 warning". */
+export const foundSaid = (found: Parameters<typeof problemsOf>[0]) => counted(problemsOf(found)) || "nothing found";
 
 export type ComparisonInput = {
 	title: string;
@@ -89,12 +116,12 @@ const [review, setReview] = createSignal<Review | null>(null);
 let currentReview: Review | null = null;
 /** True when the Review header should offer the non-sending "Fix with Agent" draft button (ADR 0058, DEF-3). */
 export function canShowFixWithAgent(
-	r: Pick<Review, "compare" | "onFixWithAgent" | "checks" | "blocked">,
+	r: Pick<Review, "compare" | "onFixWithAgent" | "mend" | "checks" | "blocked">,
 	isReadOnly: boolean,
 	checksOverride?: Check[],
 ): boolean {
 	const activeChecks = checksOverride ?? r.checks;
-	return Boolean(!r.compare && !isReadOnly && r.onFixWithAgent && (activeChecks?.some((c) => c.ok === false) || r.blocked));
+	return Boolean(!r.compare && !isReadOnly && (r.onFixWithAgent || r.mend) && (activeChecks?.some((c) => c.ok === false) || r.blocked));
 }
 /** True when the Review header should offer the zero-token starlims-lsp "Quick Fix (N)" button (Phase B, ADR 0059). */
 export function canShowQuickFix(
@@ -114,7 +141,7 @@ export function refreshSslProposalChecks(
 	baseChecks: readonly Check[],
 	analysis: { diagnostics: readonly { code?: string; severity: number; message: string; line: number }[]; timedOut: boolean } | null,
 	updateNote: boolean,
-): { checks: Check[]; note?: string; hasNote?: boolean } {
+): { checks: Check[]; note?: string; hasNote?: boolean; problems?: Problem[] } {
 	if (!analysis || analysis.timedOut) {
 		return {
 			checks: baseChecks.map((c) =>
@@ -145,7 +172,7 @@ export function refreshSslProposalChecks(
 			return {
 				label: "No errors",
 				ok: errs.length === 0,
-				detail: `${errs.length + warns.length} errors and warnings`,
+				detail: foundSaid(analysis.diagnostics),
 			};
 		}
 		return c;
@@ -155,6 +182,7 @@ export function refreshSslProposalChecks(
 	return {
 		checks,
 		hasNote: true,
+		problems: problemsOf(analysis.diagnostics),
 		note: topFindings.length ? topFindings.map((d) => `- ${formatDiagnosticWithHint(d)}`).join("\n") : undefined,
 	};
 }
@@ -387,10 +415,28 @@ export function ReviewView() {
 	const [liveProposed, setLiveProposed] = createSignal(r.proposed);
 	const [liveChecks, setLiveChecks] = createSignal<Check[] | undefined>(r.checks);
 	const [liveNote, setLiveNote] = createSignal<string | undefined>(r.note);
+	const [liveProblems, setLiveProblems] = createSignal<Problem[]>(r.problems ?? []);
+	const takeIn = (refreshed: { checks: Check[]; note?: string; hasNote?: boolean; problems?: Problem[] }) => {
+		setLiveChecks(refreshed.checks);
+		if (refreshed.hasNote) setLiveNote(refreshed.note);
+		if (refreshed.problems) setLiveProblems(refreshed.problems);
+	};
+	/** The checks as rows. What the list of problems says already is not said twice. */
+	const shownChecks = () => (liveChecks() ?? []).filter((c) => !(liveProblems().length && c.label === "No SSL errors"));
+	const goTo = (line: number) => {
+		const side = editor?.getModifiedEditor();
+		if (!side) return;
+		if (!isCodeDiff()) chooseLayout("inline");
+		side.revealLineInCenter(line);
+		side.setPosition({ lineNumber: line, column: 1 });
+		side.focus();
+	};
 	const [quickFixState, setQuickFixState] = createSignal<{ text: string; fixedCount: number; source: string } | null>(null);
 	const [quickFixing, setQuickFixing] = createSignal(false);
+	const [mending, setMending] = createSignal(false);
 	/** Explicit per-format diff layout (ADR 0027): Markdown defaults to Rendered, CSV to Table, code to Split. */
-	const [diffLayout, setDiffLayout] = createSignal<ReviewLayout>(initialReviewLayout(reviewFormat, recall(layoutKey)));
+	const [diffLayout, setDiffLayout] = createSignal<ReviewLayout>(// A new file has nothing to stand beside: half the width was left empty.
+		reviewFormat === "code" && !r.original && !r.compare ? "inline" : initialReviewLayout(reviewFormat, recall(layoutKey)));
 	const [mdOnlyChanged, setMdOnlyChanged] = createSignal(false);
 	const [csvOnlyChanged, setCsvOnlyChanged] = createSignal(false);
 	const chooseLayout = (next: ReviewLayout) => {
@@ -498,7 +544,15 @@ export function ReviewView() {
 		// which is where the editor keeps that key (see EditorGroup.tsx).
 		for (const side of [diff.getOriginalEditor(), diff.getModifiedEditor()]) side.createContextKey("isWeb", true);
 		// How large the change is, kept up to date as the right side is edited.
-		const sized = diff.onDidUpdateDiff(() => setSize(changeSize(diff.getLineChanges())));
+		// The first comparison also brings the first change into view: in a long script the top says nothing.
+		let shown = false;
+		const sized = diff.onDidUpdateDiff(() => {
+			const changes = diff.getLineChanges();
+			setSize(changeSize(changes));
+			if (shown || !changes) return;
+			shown = true;
+			if (changes[0]) diff.getModifiedEditor().revealLineInCenterIfOutsideViewport(Math.max(1, changes[0].modifiedStartLineNumber));
+		});
 		const synced = proposed.onDidChangeContent(() => {
 			setLiveProposed(proposed.getValue());
 			// When Ctrl+Z undoes back to the untouched proposal, restore the initial check badges and note immediately.
@@ -649,12 +703,42 @@ export function ReviewView() {
 				if (!mountedAlive || !proposedModel || proposedModel.isDisposed() || proposedModel.getValue() !== appliedText || !refreshed) {
 					return;
 				}
-				setLiveChecks(refreshed.checks);
-				if (refreshed.hasNote) setLiveNote(refreshed.note);
+				takeIn(refreshed);
 			}
 		} finally {
 			isQuickFixing = false;
 			if (mountedAlive) setQuickFixing(false);
+		}
+	};
+
+	/** Asks the agent for the errors to be put right, and puts its answer into the proposal as one edit that can be undone. */
+	const mendHere = async () => {
+		if (!r.mend || isBusy || isRejecting || isQuickFixing || isReadOnly() || !proposedModel || proposedModel.isDisposed()) return;
+		const before = proposedModel.getValue();
+		const wanted = () => mountedAlive && Boolean(proposedModel) && !proposedModel!.isDisposed();
+		isQuickFixing = true;
+		setQuickFixing(true);
+		setMending(true);
+		try {
+			const mended = await r.mend(before, wanted);
+			if (!mended || !wanted()) return;
+			if (proposedModel.getValue() !== before) return notify("You edited the proposed code while the agent was fixing it, so the fixes were not applied. Choose Fix with Agent to try again.", "error");
+			proposedModel.pushStackElement();
+			proposedModel.pushEditOperations([], [{ range: proposedModel.getFullModelRange(), text: mended }], () => null);
+			proposedModel.pushStackElement();
+			setQuickFixState(null);
+			const applied = proposedModel.getValue();
+			const refreshed = await r.onRefreshChecks?.(applied).catch(() => null);
+			if (!refreshed || !wanted() || proposedModel.getValue() !== applied) return;
+			takeIn(refreshed);
+		} catch (e: any) {
+			if (wanted()) notify(`The errors could not be fixed: ${e?.message ?? e}`, "error");
+		} finally {
+			isQuickFixing = false;
+			if (mountedAlive) {
+				setQuickFixing(false);
+				setMending(false);
+			}
 		}
 	};
 
@@ -781,16 +865,19 @@ export function ReviewView() {
 									type="button"
 									class="review-fix-btn"
 									disabled={busy() || rejecting() || quickFixing()}
-									title="Draft a fix prompt in the Agent panel with these failed checks (does not send automatically)"
+									title={r.mend ? "Ask the agent to fix the errors listed below in the proposed code. You can undo the change." : "Draft a fix prompt in the Agent panel with these failed checks (does not send automatically)"}
 									onClick={() =>
-										r.onFixWithAgent?.(
-											proposedModel && !proposedModel.isDisposed() ? proposedModel.getValue() : liveProposed(),
-											{ checks: liveChecks(), note: liveNote() },
-										)
+										r.mend
+											? void mendHere()
+											: r.onFixWithAgent?.(
+													proposedModel && !proposedModel.isDisposed() ? proposedModel.getValue() : liveProposed(),
+													{ checks: liveChecks(), note: liveNote() },
+												)
 									}
 								>
 									<Icon name="wand" />
-									<span>Fix with Agent</span>
+									<span>{mending() ? "Fixing…" : "Fix with Agent"}</span>
+									<Show when={mending()}><Waited /></Show>
 								</button>
 							</Show>
 							<button class="primary" disabled={Boolean(blockedReason()) || busy() || rejecting() || quickFixing()} title={blockedReason() ?? (busy() ? "Accepting…" : effect)} onClick={() => void accept()}>
@@ -807,14 +894,40 @@ export function ReviewView() {
 						Not accepted: {error().replace(/\.$/, "")}. Nothing was lost: the proposed text is still here. Try again, or reject.
 					</p>
 				</Show>
-				<Show when={liveChecks()?.length || liveNote() || blockedReason()}>
+				<Show when={shownChecks().length || liveProblems().length || liveNote() || blockedReason()}>
 					<div class="review-info">
 						<Show when={blockedReason()}>
 							<p class="review-blocked">{blockedReason()}</p>
 						</Show>
-						<Show when={liveChecks()?.length}>
+						<Show when={liveProblems().length}>
+							<details class="review-more">
+								<summary>
+									<Icon name={liveProblems().some((p) => p.error) ? "error" : "warning"} class={liveProblems().some((p) => p.error) ? "sev-error" : "sev-warning"} />
+									The SSL language server found {counted(liveProblems())} in the proposed code
+								</summary>
+								<ul class="review-problems">
+									<For each={liveProblems()}>
+										{(p) => (
+											<li>
+												<span class="review-lines">
+													{p.lines.length > 1 ? "Lines" : "Line"}
+													<For each={p.lines}>
+														{(line) => <button type="button" class="link" title={`Go to line ${line} of the proposed code`} onClick={() => goTo(line)}>{line}</button>}
+													</For>
+												</span>
+												<span>
+													<span class="visually-hidden">{p.error ? "Error: " : "Warning: "}</span>
+													{p.message}
+												</span>
+											</li>
+										)}
+									</For>
+								</ul>
+							</details>
+						</Show>
+						<Show when={shownChecks().length}>
 							<ul class="checks">
-								<For each={liveChecks()}>
+								<For each={shownChecks()}>
 									{(c) => (
 										<li class={c.ok === null ? "unknown" : c.ok ? "pass" : "fail"} title={c.detail}>
 											{c.ok === null ? "?" : <Icon name={c.ok ? "check" : "close"} />}
@@ -828,8 +941,11 @@ export function ReviewView() {
 								</For>
 							</ul>
 						</Show>
-						<Show when={liveNote()}>
-							<pre class="review-note">{liveNote()}</pre>
+						<Show when={!liveProblems().length && liveNote()}>
+							<details class="review-more">
+								<summary>{r.noteTitle ?? "Notes"}</summary>
+								<pre class="review-note">{liveNote()}</pre>
+							</details>
 						</Show>
 					</div>
 				</Show>
@@ -868,6 +984,7 @@ export function ReviewView() {
 						const visibleRows = () => filterDiffRows(diff().rows, mdOnlyChanged());
 						const showFm = () => Boolean((diff().fmBeforeHtml || diff().fmAfterHtml) && (!mdOnlyChanged() || diff().fmChanged));
 						const hasAnyVisible = () => visibleRows().length > 0 || showFm();
+						let changeShown = false;
 						createEffect(
 							() => (diffLayout() === "rendered" ? visibleRows() : null),
 							(rows) => {
@@ -875,6 +992,12 @@ export function ReviewView() {
 								let alive = true;
 								queueMicrotask(() => {
 									if (!alive) return;
+									// As in the code comparison: the first change is in view when it opens, not the top of a long note.
+									if (!changeShown && rightPaneEl?.isConnected) {
+										changeShown = true;
+										const first = showFm() ? 0 : rows.findIndex((row) => row.kind !== "same");
+										rightPaneEl.querySelector(`[data-block-idx="${first}"]`)?.scrollIntoView({ block: "center" });
+									}
 									if (leftPaneEl?.isConnected) hydrateMathInElement(leftPaneEl);
 									if (rightPaneEl?.isConnected) hydrateMathInElement(rightPaneEl);
 								});

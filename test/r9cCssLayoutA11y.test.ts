@@ -94,7 +94,6 @@ describe("R9C CSS syntax, custom properties & --accent-fg contract", () => {
 			"--md-list-hang",
 			"--md-list-indent",
 			"--md-live-mono",
-			"--notices-over",
 			"--region",
 			"--right",
 			"--w",
@@ -333,10 +332,10 @@ describe("R9C strict Z-index hierarchy across all stylesheets, cmTheme.ts & cmCo
 		expect(blockOf(styleCss, /^\.overlay-shade\s*\{/m)).toContain("background: var(--overlay);");
 	});
 
-	test(".toasts positions above the scaled status bar using calc(var(--status-height) + var(--space-5))", () => {
+	test(".toasts positions above the scaled status bar using the bar's own height", () => {
 		const toasts = blockOf(styleCss, /\.toasts\s*\{/);
 		// Higher where the box a question to the agent is written in is under them (Agent.tsx).
-		expect(toasts).toContain("bottom: max(calc(var(--status-height) + var(--space-5)), var(--notices-over, 0px));");
+		expect(toasts).toContain("bottom: calc(var(--status-height) + var(--space-3));");
 		expect(toasts).not.toContain("bottom: 36px");
 	});
 });

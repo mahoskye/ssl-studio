@@ -26,6 +26,8 @@ export type AgentAskInput = {
 	permissionProfile?: AgentPermissionProfile;
 	/** When true, marks this turn as unattended automation (never pauses on permissions or forms). */
 	automation?: boolean;
+	/** The turn may use the app's own tools on the text in the editors (`editorTools` was asked for first, and said yes). */
+	editorTools?: boolean;
 	keep?: boolean;
 	sessionID?: string;
 	timeoutMs?: number;

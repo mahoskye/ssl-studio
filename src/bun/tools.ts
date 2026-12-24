@@ -4,7 +4,7 @@ import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { validateAgentServerUrl } from "../shared/agentCustomizations";
-import type { ToolStatus } from "../shared/protocol";
+import type { StrictFinding, ToolStatus } from "../shared/protocol";
 
 export const LSP_PIN = "0.36.0";
 const MAX_TOOL_STDOUT_BYTES = 64 * 1024;
@@ -62,7 +62,7 @@ async function readBoundedStdout(stream: ReadableStream<Uint8Array>, maxBytes: n
 	}
 }
 
-async function run(cmd: string[]): Promise<string | null> {
+async function run(cmd: string[], maxBytes = MAX_TOOL_STDOUT_BYTES): Promise<string | null> {
 	try {
 		const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "ignore", windowsVerbatimArguments: verbatim(cmd) });
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -83,7 +83,7 @@ async function run(cmd: string[]): Promise<string | null> {
 				resolve(null);
 			}, 5000);
 		});
-		const stdout = readBoundedStdout(proc.stdout, MAX_TOOL_STDOUT_BYTES, terminate).catch(() => "");
+		const stdout = readBoundedStdout(proc.stdout, maxBytes, terminate).catch(() => "");
 		try {
 			return await Promise.race([
 				Promise.all([stdout, proc.exited]).then(([out, code]) => (code === 0 ? out : null)),
@@ -94,6 +94,55 @@ async function run(cmd: string[]): Promise<string | null> {
 		}
 	} catch {
 		return null;
+	}
+}
+
+/** The export is under a megabyte, with every description in it. */
+const MAX_SIGNATURE_BYTES = 8 * 1024 * 1024;
+const functionLists = new Map<string, string>();
+
+/**
+ * The functions of SSL with their parameters, as the language server exports them: "ALen(aTarget); AScan(aTarget, vWhat, nStart?)".
+ * Null when it gave none.
+ */
+export async function sslFunctions(path: string): Promise<string | null> {
+	const known = functionLists.get(path);
+	if (known) return known;
+	const out = await run(lspCommand(path, ["--export-signatures"]), MAX_SIGNATURE_BYTES);
+	try {
+		const { functions } = JSON.parse(out ?? "") as { functions: { name: string; parameters?: { name: string; required?: boolean }[] }[] };
+		const list = functions.map((f) => `${f.name}(${(f.parameters ?? []).map((p) => p.name + (p.required ? "" : "?")).join(", ")})`).join("; ");
+		if (!list) return null;
+		functionLists.set(path, list);
+		return list;
+	} catch {
+		return null;
+	}
+}
+
+/** How long a strict check of one script may take. */
+const STRICT_MS = 8000;
+const MAX_STRICT_BYTES = 1024 * 1024;
+
+/**
+ * What the language server says of a finished script with the checks on that it leaves off while somebody types: a
+ * name never declared, and a ?marker? with no such name. Its editor protocol has no switch for them, and its
+ * `--validate --strict` does, "for agents and CI". Null when it gave no answer, which is not a clean one.
+ */
+export async function strictFindings(path: string, text: string): Promise<StrictFinding[] | null> {
+	const cmd = lspCommand(path, ["--validate", "--strict", "--stdin"]);
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const proc = Bun.spawn(cmd, { stdin: new TextEncoder().encode(text), stdout: "pipe", stderr: "ignore", windowsVerbatimArguments: verbatim(cmd) });
+		timer = setTimeout(() => killToolProc(proc, cmd, true), STRICT_MS);
+		const files = JSON.parse(await readBoundedStdout(proc.stdout, MAX_STRICT_BYTES, () => killToolProc(proc, cmd, true)));
+		const found: unknown = Array.isArray(files) ? files[0]?.diagnostics : null;
+		if (!Array.isArray(found)) return null;
+		return found.map((d) => ({ code: String(d.code ?? ""), severity: { error: 1, warning: 2, info: 3 }[String(d.severity)] ?? 4, message: String(d.message ?? ""), line: Number(d.line) || 1 }));
+	} catch {
+		return null;
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
 	}
 }
 

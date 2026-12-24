@@ -666,77 +666,22 @@ export function replaceErDiagramBlock(existingMarkdown: string, newDiagram: stri
 
 export type FencedBlockLike = { lang: string; code: string };
 
-export type ReviewBlockChoice = {
-	label: string;
-	detail?: string;
-	block: FencedBlockLike | null;
-};
-
-export type MarkdownReviewPlan =
-	| { mode: "use-full" }
-	| { mode: "use-block"; block: FencedBlockLike }
-	| { mode: "pick"; choices: ReviewBlockChoice[] };
+export type MarkdownReviewPlan = { mode: "use-full" } | { mode: "use-block"; block: FencedBlockLike };
 
 const MARKDOWN_REVIEW_FENCE_RE = /^(markdown|md|diff|patch)$/i;
 
 /**
- * Decides how to extract proposed content from an Agent reply for ReviewView.
- * For Markdown targets, an inner `ssl`/`sql`/`mermaid` fence is NEVER auto-extracted
- * as a full-file replacement; multi-block Markdown replies put "Use full Markdown reply"
- * first so prose + inner snippets remain intact.
+ * What of an agent's reply is held against the file, without asking. A Markdown file takes the reply's longest Markdown
+ * or diff block, and the whole reply when it has none: an `ssl`, `sql` or `mermaid` block in it is part of its prose.
+ * Any other file takes the longest block in its own language, or else the longest. (An SSL file with several blocks
+ * gets each of them where it belongs: `blocksInPlace`.)
  */
 export function planMarkdownReviewExtraction(targetLang: string, blocks: readonly FencedBlockLike[]): MarkdownReviewPlan {
 	const lang = targetLang.toLowerCase();
-	if (!blocks.length) return { mode: "use-full" };
-	if (blocks.length === 1) {
-		const only = blocks[0]!;
-		if (lang === "markdown" && !MARKDOWN_REVIEW_FENCE_RE.test(only.lang)) {
-			return { mode: "use-full" };
-		}
-		return { mode: "use-block", block: only };
-	}
-
-	const ranked = [...blocks].sort((a, b) => {
-		const aMatch = lang === "markdown" ? (MARKDOWN_REVIEW_FENCE_RE.test(a.lang) ? 0 : 1) : a.lang.toLowerCase() === lang ? 0 : 1;
-		const bMatch = lang === "markdown" ? (MARKDOWN_REVIEW_FENCE_RE.test(b.lang) ? 0 : 1) : b.lang.toLowerCase() === lang ? 0 : 1;
-		return aMatch - bMatch || b.code.length - a.code.length;
-	});
-
-	const blockChoices: ReviewBlockChoice[] = ranked.map((b, i) => {
-		const lines = b.code.split("\n").length;
-		const first = (b.code.split("\n")[0] ?? "").trim().slice(0, 48);
-		return {
-			label: `Block ${i + 1} (${b.lang || "text"}, ${lines} ${lines === 1 ? "line" : "lines"})`,
-			detail: first || undefined,
-			block: b,
-		};
-	});
-
-	if (lang === "markdown") {
-		return {
-			mode: "pick",
-			choices: [
-				{
-					label: "Use full Markdown reply",
-					detail: "Keep prose and inner code fences intact",
-					block: null,
-				},
-				...blockChoices,
-			],
-		};
-	}
-
-	return {
-		mode: "pick",
-		choices: [
-			...blockChoices,
-			{
-				label: "Use full reply text",
-				detail: "Compare the entire reply text",
-				block: null,
-			},
-		],
-	};
+	const fits = (block: FencedBlockLike) => (lang === "markdown" ? MARKDOWN_REVIEW_FENCE_RE.test(block.lang) : block.lang.toLowerCase() === lang);
+	const longest = (some: readonly FencedBlockLike[]) => some.toSorted((a, b) => b.code.length - a.code.length)[0];
+	const block = longest(blocks.filter(fits)) ?? (lang === "markdown" ? undefined : longest(blocks));
+	return block ? { mode: "use-block", block } : { mode: "use-full" };
 }
 
 export type ReviewFormat = "markdown" | "csv" | "code";
