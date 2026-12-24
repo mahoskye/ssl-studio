@@ -7,7 +7,7 @@ import { csvRow } from "./csv";
 import { localDay } from "./dates";
 import { cellText, shownLength } from "./docTables";
 import { frontMatter, one, quoteYamlText } from "./frontMatter";
-import { isCatalog, registryTitle, toneOf } from "./projectDocs";
+import { isBlocked, isCatalog, registryTitle, toneOf } from "./projectDocs";
 import type { DocFile } from "./protocol";
 import { codeMatchesRef, descendantTickets, scriptsForTicket, ticketWork, workFor } from "./workContext";
 
@@ -1091,6 +1091,8 @@ export type ReadinessReport = {
 	pass: number;
 	total: number;
 	checks: ReadinessCheck[];
+	/** What is still to be written down once the release is where it goes. It keeps nothing from going there. */
+	after: { label: string; detail: string; path?: string }[];
 };
 
 export type TicketReadinessOptions = {
@@ -1098,7 +1100,24 @@ export type TicketReadinessOptions = {
 	root?: string | null;
 	testRuns?: readonly TestRunSummary[];
 	currentGitSha?: string | null;
+	/** What the release says of the changes of its tickets (releaseContents.ts), where that was worked out. */
+	changes?: { unknown: readonly string[]; documentsOnly: readonly string[]; undone: readonly string[] };
 };
+
+/** The word for a ticket with nothing open: not "ready" where nobody can say what is to be taken over. */
+export function readyWord(report: Pick<ReadinessReport, "ready" | "checks">): "READY" | "NOT READY" | "NOTHING OPEN" {
+	if (!report.ready) return "NOT READY";
+	return report.checks.some((check) => check.label === CHANGES && !check.ok) ? "NOTHING OPEN" : "READY";
+}
+
+const CHANGES = "What was changed";
+
+/** The line above the checks of one ticket. */
+function readyLine(report: ReadinessReport, ready: string): string {
+	const word = readyWord(report);
+	const status = word === "READY" ? ready : word === "NOTHING OPEN" ? "Nothing open, but what was changed is not known" : "Attention needed";
+	return `Status: **${status}** (${report.pass}/${report.total} checks passing)`;
+}
 
 export type TicketReadinessInput = TicketReadinessOptions;
 
@@ -1111,6 +1130,7 @@ export function evaluateTicketReadiness(
 	const work = workFor(files, key);
 	if (!work) return null;
 	const checks: ReadinessCheck[] = [];
+	const after: ReadinessReport["after"] = [];
 	const ticket = work.ticket;
 
 	// 1. Ticket checklist tasks
@@ -1140,11 +1160,11 @@ export function evaluateTicketReadiness(
 	}
 
 	// 2b. Unresolved blockers (`blocked-by`) — including external/unimported blocker keys.
-	if (ticket.blockedBy?.length) {
+	if (ticket.blockedBy?.length || isBlocked(ticket.status)) {
 		const byTicketKey = new Map(files.filter((f) => f.exists && f.group === "tickets" && f.ticket).map((f) => [f.ticket!.toLowerCase(), f]));
 		const unresolvedLabels: string[] = [];
 		let firstPath: string | undefined;
-		for (const bk of ticket.blockedBy) {
+		for (const bk of ticket.blockedBy ?? []) {
 			const b = byTicketKey.get(bk.toLowerCase());
 			if (!b) {
 				unresolvedLabels.push(`${bk} (not in workspace)`);
@@ -1154,13 +1174,13 @@ export function evaluateTicketReadiness(
 				if (!firstPath) firstPath = b.path;
 			}
 		}
-		if (unresolvedLabels.length) {
+		if (unresolvedLabels.length || isBlocked(ticket.status)) {
 			checks.push({
 				label: "Blockers",
 				ok: false,
 				level: "warn",
-				detail: `Blocked by ${unresolvedLabels.join(", ")}`,
-				path: firstPath,
+				detail: unresolvedLabels.length ? `Blocked by ${unresolvedLabels.join(", ")}` : `${ticket.ticket ?? key} is marked ${ticket.status!.trim().toLowerCase()}`,
+				path: firstPath ?? ticket.path,
 			});
 		}
 	}
@@ -1275,23 +1295,7 @@ export function evaluateTicketReadiness(
 	// 5. Linked CSV registries (settings, database, interfaces, etc., rolled up across sub-tickets)
 	const registries = dedupeDocs(scopeGroups.filter((g) => g.kind === "registry").flatMap((g) => g.files));
 	if (registries.length) {
-		let totalRows = 0;
-		let trackedRows = 0;
-		let doneRows = 0;
-		let firstPending: DocFile | undefined;
-		let brokenReg: DocFile | undefined;
-		for (const reg of registries) {
-			if (reg.problems?.length && !brokenReg) brokenReg = reg;
-			for (const entry of reg.forTickets ?? []) {
-				if (!scopeKeySet.has(entry.key.toLowerCase())) continue;
-				totalRows += entry.rows;
-				if (entry.done !== undefined) {
-					trackedRows += entry.rows;
-					doneRows += entry.done;
-					if (entry.done < entry.rows && !firstPending) firstPending = reg;
-				}
-			}
-		}
+		const brokenReg = registries.find((reg) => reg.problems?.length);
 		if (brokenReg) {
 			checks.push({
 				label: "Registry syntax",
@@ -1301,26 +1305,15 @@ export function evaluateTicketReadiness(
 				path: brokenReg.path,
 			});
 		}
-		if (totalRows > 0) {
-			if (trackedRows === 0) {
-				checks.push({
-					label: "Registry rows",
-					ok: false,
-					level: "note",
-					detail: `${totalRows} ${totalRows === 1 ? "row" : "rows"} (no status column to verify)`,
-					path: registries[0]!.path,
-				});
-			} else {
-				const ok = doneRows >= trackedRows;
-				checks.push({
-					label: "Registry rows",
-					ok,
-					level: ok ? "pass" : "warn",
-					detail: ok ? `${doneRows}/${trackedRows} verified or migrated` : `${doneRows}/${trackedRows} done — ${firstPending ? registryTitle(firstPending.name) : "pending rows"}`,
-					path: firstPending?.path ?? registries[0]!.path,
-				});
-			}
+		// A row is verified or migrated at the system it goes to: it says nothing against going there (ADR 0065).
+		let rows = 0;
+		for (const reg of registries) {
+			const own = (reg.forTickets ?? []).filter((entry) => scopeKeySet.has(entry.key.toLowerCase()));
+			rows += own.reduce((sum, entry) => sum + entry.rows, 0);
+			const left = own.reduce((sum, entry) => sum + (entry.done === undefined ? 0 : entry.rows - entry.done), 0);
+			if (left) after.push({ label: registryTitle(reg.name), detail: `${left} ${left === 1 ? "row" : "rows"} to mark verified or migrated`, path: reg.path });
 		}
+		if (rows) checks.push({ label: "Registry rows", ok: true, level: "pass", detail: `${rows} ${rows === 1 ? "row names" : "rows name"} this work`, path: registries[0]!.path });
 	}
 
 	// 5b. Test scripts (`plan.built.tests` / `testScripts`) and business test cases (`plan.tests` / `planTests`)
@@ -1398,6 +1391,27 @@ export function evaluateTicketReadiness(
 		});
 	}
 
+	// 8. What it changed. A turnover ticket rightly has no code: what is not known is said, and blocks nothing.
+	if (options?.changes) {
+		const scope = new Set(scopeKeys.map((k) => k.toLowerCase()));
+		const of = (keys: readonly string[]) => keys.filter((k) => scope.has(k.toLowerCase()));
+		const unknown = of(options.changes.unknown);
+		const without = of([...options.changes.documentsOnly, ...options.changes.undone]);
+		checks.push({
+			label: CHANGES,
+			ok: !unknown.length,
+			level: unknown.length ? "note" : "pass",
+			detail: unknown.length
+				? `Not known from the commits or the links: ${unknown.join(", ")}`
+				: without.length < scope.size
+					? "Known from the commits or the links"
+					: of(options.changes.undone).length
+						? "Nothing is left of it"
+						: "Only documents",
+			path: ticket.path,
+		});
+	}
+
 	const pass = checks.filter((c) => c.ok).length;
 	const hasWarn = checks.some((c) => c.level === "warn");
 	return {
@@ -1406,6 +1420,7 @@ export function evaluateTicketReadiness(
 		pass,
 		total: checks.length,
 		checks,
+		after,
 	};
 }
 
@@ -2145,7 +2160,7 @@ export function assembleTicketPacketMarkdown(input: TicketPacketInput): string {
 		parts.push(
 			"## Release Readiness Gate",
 			"",
-			`Status: **${input.readiness.ready ? "Ready for release" : "Attention needed"}** (${input.readiness.pass}/${input.readiness.total} checks passing)`,
+			readyLine(input.readiness, "Ready for release"),
 			"",
 			"| Check | Status | Details |",
 			"| --- | --- | --- |",
@@ -2516,6 +2531,7 @@ export function detectChecksumDrift(
 function scriptPromotionRank(s: DeploymentManifestScript): number {
 	const ref = s.ref.trim().toLowerCase();
 	const kind = s.kind.trim().toLowerCase();
+	if (s.kind === REMOVED) return 5;
 	if (ref.endsWith(".ssl") || ref.endsWith(".srvscr") || kind.includes("ssl") || kind.includes("server script")) return 1;
 	if (ref.endsWith(".ds") || kind.includes("data source")) return 2;
 	if (ref.endsWith(".xfd") || kind.includes("xfd") || kind.includes("form")) return 3;
@@ -2727,6 +2743,7 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 	const seenOtherSql = new Set<string>();
 	const NON_TABLE_KIND_RE = /\b(?:view|proc(?:edure)?|func(?:tion)?|pack(?:age)?|trig(?:ger)?)\b/i;
 	for (const sql of input.sqlArtifacts ?? []) {
+		if (NOT_RUN.has(sql.kind)) continue;
 		const matchedKey = !NON_TABLE_KIND_RE.test(sql.kind) ? matchOrderedTable(sql.source) : null;
 		if (matchedKey) {
 			const list = sqlByTableLower.get(matchedKey) ?? [];
@@ -2749,6 +2766,8 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 	}
 
 	const ddlLines: string[] = [];
+	// A file is run once, however many tables it makes: its line names them. Files in the order their tables ask for.
+	const tablesOfFile = new Map<string, { path: string; tables: string[] }>();
 	for (const tblName of orderedTableNames) {
 		const key = normTableId(tblName);
 		const dep = tableDepByLower.get(key);
@@ -2769,9 +2788,23 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 			ddlLines.push(`- [ ] Apply table DDL \`${tblName}\`.`);
 		} else {
 			for (const p of paths) {
-				ddlLines.push(`- [ ] Apply table DDL \`${tblName}\` (\`${p}\`).`);
+				const file = tablesOfFile.get(normPathKey(p)) ?? { path: p, tables: [] };
+				file.tables.push(tblName);
+				tablesOfFile.set(normPathKey(p), file);
 			}
 		}
+	}
+	const filesOf = (table: string) =>
+		[...tablesOfFile].filter(([, { tables }]) => tables.some((t) => normTableId(t) === (matchOrderedTable(table) ?? ""))).map(([id]) => id);
+	const fileOrder = orderSqlTablesTopologically(
+		[...tablesOfFile].map(([id, { tables }]) => ({
+			name: id,
+			dependsOn: tables.flatMap((t) => tableDepByLower.get(normTableId(t))?.dependsOn ?? []).flatMap(filesOf),
+		})),
+	);
+	for (const id of fileOrder) {
+		const { path, tables } = tablesOfFile.get(id)!;
+		ddlLines.push(`- [ ] Apply table DDL ${tables.map((t) => `\`${t}\``).join(", ")} (\`${path}\`).`);
 	}
 	for (const t of tableSqlItems) {
 		ddlLines.push(`- [ ] Apply table DDL \`${t.label}\`${t.path && t.path !== t.label ? ` (\`${t.path}\`)` : ""}.`);
@@ -2788,10 +2821,14 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 	};
 	nonTableSqlItems.sort((a, b) => nonTableRank(a.kind) - nonTableRank(b.kind) || a.label.localeCompare(b.label));
 	for (const obj of nonTableSqlItems) {
+		if (!NON_TABLE_KIND_RE.test(obj.kind) && tablesOfFile.has(normPathKey(obj.path ?? ""))) continue;
 		ddlLines.push(`- [ ] Apply ${obj.kind} \`${obj.label}\`${obj.path && obj.path !== obj.label ? ` (\`${obj.path}\`)` : ""}.`);
 	}
 	if (ddlLines.length) parts.push(...ddlLines, "");
-	else parts.push("- [ ] No database DDL changes in scope.", "");
+	else parts.push("- [ ] Database changes: none known from the commits or the links of these tickets.", "");
+	// Named here too: which of them is needed at the target is not known, and "none" beside them would say it is none.
+	const rowsOnly = (input.sqlArtifacts ?? []).filter((sql) => sql.kind === SQL_DATA);
+	if (rowsOnly.length) parts.push(`- [ ] SQL that only adds or reads rows, not part of the changes above. Run it only where the target needs it: ${rowsOnly.map((sql) => `\`${sql.path}\``).join(", ")}.`, "");
 
 	// 3. Configuration & Access (`settings.csv`, `roles.csv`)
 	parts.push("### 3. Configuration & Access", "");
@@ -2804,7 +2841,7 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 		}
 		parts.push("");
 	} else {
-		parts.push("- [ ] No application settings or role access changes in scope.", "");
+		parts.push("- [ ] Settings and roles: none written down for these tickets in their registries.", "");
 	}
 
 	// 4. Application Code (`.ssl`/`.srvscr` -> `.ds` -> `.xfd` -> `reports.csv`)
@@ -2819,14 +2856,16 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 	);
 	if (orderedScripts.length || reports.length) {
 		for (const s of orderedScripts) {
-			parts.push(`- [ ] Import ${s.kind || classifyDeploymentArtifact(s.ref)} \`${s.ref}\`${s.ticket ? ` (${s.ticket})` : ""}.`);
+			const about = [s.ticket, s.note].filter(Boolean).join("; ");
+			const what = s.kind === REMOVED ? "Take out" : `Import ${s.kind || classifyDeploymentArtifact(s.ref)}`;
+			parts.push(`- [ ] ${what} \`${s.ref}\`${about ? ` (${about})` : ""}.`);
 		}
 		for (const rep of reports) {
 			parts.push(`- [ ] Deploy report/label \`${rep.name}\`${rep.kind ? ` (${rep.kind})` : ""}${rep.usedBy ? ` — used by ${rep.usedBy}` : ""}.`);
 		}
 		parts.push("");
 	} else {
-		parts.push("- [ ] No application scripts, forms, or reports in scope.", "");
+		parts.push("- [ ] Scripts, forms and reports: none known from the commits or the links of these tickets.", "");
 	}
 
 	// 5. Resume scheduled jobs & enable interfaces (`interfaces.csv`)
@@ -2862,16 +2901,29 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 	} else {
 		parts.push("- [ ] Run post-deploy smoke checks and confirm STARLIMS audit trail entries.", "");
 	}
+	for (const reg of input.registries ?? []) {
+		const at = findCol(reg.headers, ["status", "state"]);
+		const left = at < 0 ? 0 : reg.rows.filter((row) => ["waiting", "active"].includes(toneOf(row[at]))).length;
+		if (left) parts.push(`- [ ] ${reg.title}: mark ${left === 1 ? "the row" : `the ${left} rows`} of these tickets \`verified\` or \`migrated\`.`);
+	}
 
 	return parts.join("\n").trimEnd();
 }
 
 // --- STARLIMS Deployment / Transport Manifest --------------------------------
 
+/** The kind of a script the release takes out, and those of the files that are listed and not run (ADR 0065). */
+export const REMOVED = "Removed";
+export const SQL_DATA = "SQL data";
+export const SCHEMA_DOC = "Schema doc";
+const NOT_RUN: ReadonlySet<string> = new Set([SQL_DATA, SCHEMA_DOC]);
+
 export type DeploymentManifestScript = {
 	ref: string;
 	kind: string;
 	ticket: string;
+	/** Why it is in the list, when no commit of the ticket says so. */
+	note?: string;
 };
 
 export type DeploymentManifestSql = {
@@ -2913,7 +2965,11 @@ export type DeploymentManifestInput = {
 	rollbackNotes?: string[];
 	/** When `true` or a `DeploymentRunbookInput`, emits an ordered STARLIMS `## Deployment Execution Runbook` section. */
 	runbook?: DeploymentRunbookInput | boolean;
+	/** Where the lists below come from, and what is not in them: whole Markdown paragraphs. */
+	contentNotes?: readonly string[];
 };
+
+const NOTHING_KNOWN = "_Not known from the commits or the links of these tickets._";
 
 /** Classifies a STARLIMS code/artifact reference by extension or name for deployment manifests. */
 export function classifyDeploymentArtifact(ref: string): string {
@@ -2958,7 +3014,7 @@ export function assembleDeploymentManifestMarkdown(input: DeploymentManifestInpu
 		parts.push(
 			"## Readiness Gate",
 			"",
-			`Status: **${input.readiness.ready ? "Ready for promotion" : "Attention needed"}** (${input.readiness.pass}/${input.readiness.total} checks passing)`,
+			readyLine(input.readiness, "Ready for promotion"),
 			"",
 			"| Check | Status | Details |",
 			"| --- | --- | --- |",
@@ -2978,7 +3034,7 @@ export function assembleDeploymentManifestMarkdown(input: DeploymentManifestInpu
 		parts.push("");
 	}
 
-	parts.push("## Code & Application Artifacts", "");
+	parts.push("## Code & Application Artifacts", "", ...(input.contentNotes ?? []).flatMap((note) => [note, ""]));
 	if (input.scripts.length) {
 		parts.push("| Type | Ticket | Artifact |", "| --- | --- | --- |");
 		for (const s of input.scripts) {
@@ -2986,7 +3042,7 @@ export function assembleDeploymentManifestMarkdown(input: DeploymentManifestInpu
 		}
 		parts.push("");
 	} else {
-		parts.push("_No SSL scripts or application code references linked yet._", "");
+		parts.push(NOTHING_KNOWN, "");
 	}
 
 	if (input.testScripts?.length || input.planTests?.length) {
@@ -3011,7 +3067,7 @@ export function assembleDeploymentManifestMarkdown(input: DeploymentManifestInpu
 	if (input.sqlArtifacts.length) {
 		parts.push("## Database & Schema Artifacts", "", "| Kind | Source | Artifact |", "| --- | --- | --- |");
 		for (const sql of input.sqlArtifacts) {
-			parts.push(`| ${escCell(sql.kind)} | ${escCell(sql.source)} | \`${escCell(sql.path)}\` |`);
+			parts.push(`| ${escCell(sql.kind)} | ${escCell(sql.source || sql.ticket || "—")} | \`${escCell(sql.path)}\` |`);
 		}
 		parts.push("");
 	}
@@ -3113,7 +3169,7 @@ export function safeExportCsvRow(cells: readonly string[], delimiter: Parameters
 export function assembleDeploymentManifestCsv(input: DeploymentManifestInput): string {
 	const rows: string[] = [safeExportCsvRow(["Category", "Artifact", "Ticket", "Status", "Notes"], ",")];
 	for (const s of input.scripts) {
-		rows.push(safeExportCsvRow([s.kind, s.ref, s.ticket, "planned", ""], ","));
+		rows.push(safeExportCsvRow([s.kind, s.ref, s.ticket, "planned", s.note ?? ""], ","));
 	}
 	for (const ts of input.testScripts ?? []) {
 		rows.push(safeExportCsvRow(["Test Script", ts.ref, ts.ticket, "planned", ""], ","));
@@ -3187,11 +3243,13 @@ export type ReleaseBundleInput = {
 	runbook?: DeploymentRunbookInput | boolean;
 	rollbackNotes?: { ticket: string; source?: string; body: string }[];
 	commits?: ReleaseBundleCommit[];
+	/** Where the lists of files come from, and what is not in them: whole Markdown paragraphs. */
+	contentNotes?: readonly string[];
 };
 
 function deduplicateReleaseBundleArtifacts(input: ReleaseBundleInput) {
 	// 1. Deduplicate scripts (merging owning ticket keys per artifact).
-	const scriptMap = new Map<string, { ref: string; kind: string; tickets: string[] }>();
+	const scriptMap = new Map<string, { ref: string; kind: string; tickets: string[]; note?: string }>();
 	for (const s of input.scripts) {
 		const norm = s.ref.replace(/\\/g, "/").trim().toLowerCase();
 		if (!norm) continue;
@@ -3199,7 +3257,7 @@ function deduplicateReleaseBundleArtifacts(input: ReleaseBundleInput) {
 		if (existing) {
 			if (s.ticket && !existing.tickets.some((t) => t.toLowerCase() === s.ticket.toLowerCase())) existing.tickets.push(s.ticket);
 		} else {
-			scriptMap.set(norm, { ref: s.ref.replace(/\\/g, "/").trim(), kind: s.kind, tickets: s.ticket ? [s.ticket] : [] });
+			scriptMap.set(norm, { ref: s.ref.replace(/\\/g, "/").trim(), kind: s.kind, tickets: s.ticket ? [s.ticket] : [], ...(s.note ? { note: s.note } : {}) });
 		}
 	}
 
@@ -3322,16 +3380,16 @@ export function assembleReleaseBundleMarkdown(input: ReleaseBundleInput): string
 			parts.push("## Readiness Summary", "", "| Ticket | Gate | Passing | Attention |", "| --- | --- | --- | --- |");
 			for (const t of withReadiness) {
 				const r = t.readiness!;
-				const warns = r.checks.filter((c) => c.level === "warn").map((c) => c.label).join(", ");
+				const warns = r.checks.filter((c) => c.level === "warn" || (c.label === CHANGES && !c.ok)).map((c) => (c.label === CHANGES ? c.detail : c.label)).join(", ");
 				parts.push(
-					`| ${clipTableCell(t.key, 20)} | ${r.ready ? "READY" : "WARN"} | ${r.pass}/${r.total} | ${clipTableCell(warns || "All clear", 100)} |`,
+					`| ${clipTableCell(t.key, 20)} | ${readyWord(r)} | ${r.pass}/${r.total} | ${clipTableCell(warns || "All clear", 100)} |`,
 				);
 			}
 			parts.push("");
 		}
 	}
 
-	parts.push("## Code & Application Artifacts", "");
+	parts.push("## Code & Application Artifacts", "", ...(input.contentNotes ?? []).flatMap((note) => [note, ""]));
 	if (scriptMap.size) {
 		parts.push("| Type | Tickets | Artifact |", "| --- | --- | --- |");
 		for (const item of scriptMap.values()) {
@@ -3339,7 +3397,7 @@ export function assembleReleaseBundleMarkdown(input: ReleaseBundleInput): string
 		}
 		parts.push("");
 	} else {
-		parts.push("_No SSL scripts or application code references linked in this release._", "");
+		parts.push(NOTHING_KNOWN, "");
 	}
 
 	if (testScriptMap.size || dedupedPlanTests.length) {
@@ -3404,6 +3462,7 @@ export function assembleReleaseBundleMarkdown(input: ReleaseBundleInput): string
 			ref: s.ref,
 			kind: s.kind,
 			ticket: s.tickets.join(", "),
+			...(s.note ? { note: s.note } : {}),
 		}));
 		const dedupedTestsForRb = [...testScriptMap.values()].map((ts) => ({
 			ref: ts.ref,
@@ -3463,7 +3522,7 @@ export function assembleReleaseBundleCsv(input: ReleaseBundleInput): string {
 	const rows: string[] = [safeExportCsvRow(["Release", "Category", "Artifact", "Tickets", "Status", "SHA-256", "Notes"], ",")];
 
 	for (const s of scriptMap.values()) {
-		rows.push(safeExportCsvRow([release, s.kind, s.ref, s.tickets.join("; "), "planned", shaOf(s.ref), ""], ","));
+		rows.push(safeExportCsvRow([release, s.kind, s.ref, s.tickets.join("; "), "planned", shaOf(s.ref), s.note ?? ""], ","));
 	}
 	for (const ts of testScriptMap.values()) {
 		rows.push(safeExportCsvRow([release, "Test Script", ts.ref, ts.tickets.join("; "), "planned", shaOf(ts.ref), ""], ","));

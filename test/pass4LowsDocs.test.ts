@@ -6,6 +6,7 @@
 // said where it is: the notices of the flows that ask something first (a picker needs the app), the Inspector's
 // box (a textarea over an open editor document: what it writes, holds and says is `yamlBoxStep`, which is run),
 // and the stylesheet.
+import { mergedTicket } from "../src/shared/ticketMerge";
 import { afterAll, describe, expect, mock, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -137,14 +138,10 @@ const { canonical, dismiss, documents, state } = await import("../src/view/state
 // ---------------------------------------------------------------------------------------------------------------
 
 describe("B4-1 — the listing and links out of the workspace", () => {
-	/** A link, or false where this system does not let one be made (the test is then passed over). */
+	/** A link. Where this system does not let one be made the test fails: it could ask nothing. */
 	const link = (target: string, at: string) => {
-		try {
-			symlinkSync(target, at);
-			return true;
-		} catch {
-			return false;
-		}
+		symlinkSync(target, at);
+		return true;
 	};
 	/** A workspace beside a folder that is not part of it, with what another project keeps there. */
 	const beside = (name: string) => {
@@ -476,8 +473,11 @@ describe("B4-7 — the reason a front-matter edit was refused", () => {
 		expect(src).not.toContain("it is written over several lines");
 		expect(src).not.toContain('"they are"} written over several lines');
 		// An import of tickets names a file whose front matter is not closed apart from a value over several lines.
-		expect(src).toContain("if (frontMatter(now).lines) unset.add(`${ticket.key} ${field}`);\n\t\t\t\t\telse unclosed.add(ticket.key);");
-		expect(src).toContain("Not updated, because the file's front matter is not closed (no closing ---): ");
+		const incoming = { key: "A-1", title: "T", status: "Done", related: [], description: "" };
+		const refused = (text: string) => { const { unset, unclosed } = mergedTicket(text, incoming); return { unset, unclosed }; };
+		expect(refused("---\nticket: A-1\ntitle: T\nstatus: >\n  to\n  do\n---\n")).toEqual({ unset: ["status"], unclosed: false });
+		expect(refused("---\nticket: A-1\ntitle: T\nstatus: open\n")).toEqual({ unset: [], unclosed: true });
+		expect(src).toContain("Not compared, because the file's front matter is not closed (no closing ---): ");
 	});
 });
 

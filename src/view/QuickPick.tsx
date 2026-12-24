@@ -16,7 +16,7 @@ import { Modal } from "./modal";
 import { isPlanPath } from "./plan/model";
 import { fileTier, filterCommands, isScript, matchWords, orderCommands, rankSymbols } from "./quickRank";
 import { csvColumns, mdSections, planStages, symbols as fileSymbols } from "./panels/Objects";
-import { activeDoc, activePath, canonical, documents, isInsideWorkspace, isPathReadOnly, markdownMode, onWorkspaceFullReset, openAtName, openFile, relativeInWorkspace, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, canonical, documents, focusEditor, isInsideWorkspace, isPathReadOnly, markdownMode, onWorkspaceFullReset, openAtName, openFile, relativeInWorkspace, revealInFront, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { docs, isMarkdown, isTable } from "./project";
 import { csvDelimiterForPath, parseCsv } from "../shared/csv";
 import { findHeadingLine } from "../shared/markdownEdit";
@@ -30,7 +30,7 @@ import { fileTarget, isPlainListJumpKey, lineAsked, parseQuickFacets, prefixFor,
  * `detail` follows the label on its line (a path, a shortcut); `note` is the quieter line below. `stay` keeps the
  * box open after the row is picked: the row changed what the box lists.
  */
-type Item = { label: string; detail?: string; note?: string; divide?: boolean; /** A file's name, for its mark beside the label. */ file?: string; readOnly?: boolean; stay?: boolean; run: () => void };
+type Item = { label: string; detail?: string; note?: string; divide?: boolean; /** A file's name, for its mark beside the label. */ file?: string; readOnly?: boolean; stay?: boolean; /** Tried before the box closes: true when it did all there was to do. */ atOnce?: () => boolean; run: () => void };
 
 const TITLES: Record<QuickMode, string> = {
 	files: "Go to file",
@@ -432,7 +432,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 		if (mode() === "line") {
 			const path = activeDoc()?.binary ? null : activePath();
 			const at = path ? lineAsked(query(), activeDoc()?.model.getLineCount() ?? 1) : null;
-			return path && at ? [{ label: `Go to line ${at.line}${at.column > 1 ? `, column ${at.column}` : ""}`, detail: rel(path), run: () => void openFile(path, { reveal: at }) }] : [];
+			return path && at ? [{ label: `Go to line ${at.line}${at.column > 1 ? `, column ${at.column}` : ""}`, detail: rel(path), atOnce: () => revealInFront(path, at), run: () => void openFile(path, { reveal: at }) }] : [];
 		}
 
 		if (mode() === "outline") {
@@ -655,6 +655,12 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 		if (!item) return;
 		if (!item.stay) {
 			const epoch = workspaceResetEpoch();
+			// The keyboard goes back to the editor as the box closes: the cursor is at the new place by then.
+			if (item.atOnce?.()) {
+				close();
+				queueMicrotask(focusEditor);
+				return;
+			}
 			close();
 			// Defer running after the current Enter keydown/keypress cycle settles so focus-shifting commands never leak a stray newline into CM6.
 			setTimeout(() => {

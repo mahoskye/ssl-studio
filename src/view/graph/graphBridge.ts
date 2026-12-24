@@ -36,11 +36,21 @@ export type ActiveGraphBridge = {
 	tally: () => string;
 	legend: () => GraphLegendEntry[];
 	targets: () => GraphTargetEntry[];
-	focusTarget: (id: string) => void;
+	/** Narrows the graph to what is around a node; with nothing, shows all of it. */
+	focusTarget: (id: string | null) => void;
 };
 
 const [activeGraphBridge, setActiveGraphBridge] = createSignal<ActiveGraphBridge | null>(null);
 export { activeGraphBridge };
+
+/** The node the graph is narrowed to, whether or not it is on screen: a place to go back to is a graph and what it showed. */
+const [graphFocusId, setGraphFocusId] = createSignal<string | null>(null);
+export { graphFocusId, setGraphFocusId };
+
+/** Whether the graph still has a node: one that was renamed or taken out is no place to go back to. Yes while no graph is loaded. */
+let hasNode: (id: string) => boolean = () => true;
+export const graphHas = (id: string) => hasNode(id);
+export const setGraphHas = (has: ((id: string) => boolean) | null) => void (hasNode = has ?? (() => true));
 
 export function registerGraphBridge(bridge: ActiveGraphBridge): () => void {
 	setActiveGraphBridge(bridge);

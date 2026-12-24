@@ -504,10 +504,10 @@ describe("R10B #3 — LSP recovery from initial failure, lspRestart() lspPath pi
 				// Simulate initial failure: root is recorded via setRoot(), start() was NOT called.
 				s.setRoot("/ws/recovered-folder");
 				push("lspState", { state: "running" });
-				await Bun.sleep(20);
+				const asked = () => sentLsp.map((m) => JSON.parse(m)).find((m) => m.method === "initialize" && m.params?.rootUri === "file:///ws/recovered-folder");
+				for (let i = 0; i < 100 && !asked(); i++) await Bun.sleep(20);
 
-				const initMsgs = sentLsp.map((m) => JSON.parse(m)).filter((m) => m.method === "initialize");
-				const initMsg = initMsgs.find((m) => m.params?.rootUri === "file:///ws/recovered-folder");
+				const initMsg = asked();
 				expect(initMsg).toBeDefined();
 				expect(initMsg.params.rootUri).toBe("file:///ws/recovered-folder");
 

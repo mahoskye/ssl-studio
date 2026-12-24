@@ -3,7 +3,9 @@
 How the app is checked before a change is called done, and what is checked
 ([ADR 0061](../adr/0061-checking-starts-from-everyday-tasks.md)). The steps
 for an agent are in the `ssl-studio-qa` skill. What has been found and not
-mended is in [FINDINGS.md](FINDINGS.md).
+mended is in [FINDINGS.md](FINDINGS.md). A round of another kind, which carries a whole
+project through the app and asks what gets in the way, is in
+[TICKET-TO-TURNOVER.md](TICKET-TO-TURNOVER.md).
 
 ## The rules
 
@@ -92,7 +94,11 @@ word in brackets is its name in `test/breaks.ts`.
 14. **Plan a change (`plan`).** Open the example's plan, change a step, and
     build one unit with the fake model. Nothing is written before it is
     accepted.
-15. **Take a suggestion from the agent (`agent`).** With a local model or the
+15. **Commit and share it (`commit`).** In a clone of a remote of your own,
+    commit, amend the commit, push it, and pull what another clone pushed.
+    What is on the remote is never written over, and a commit it has is
+    neither amended nor undone.
+16. **Take a suggestion from the agent (`agent`).** With a local model or the
     fake one, ask for a change, review it, and accept it. What was accepted
     is what is in the file. Never use a paid model without asking.
 

@@ -3,8 +3,24 @@
 // panel asks here before it touches a file.
 import { baseName, dirName, isInside } from "../../shared/paths";
 
-/** What was cut or copied in the tree. It is the app's own, not the system's clipboard: a path there is only text. */
-export type Clip = { path: string; kind: "file" | "dir"; cut: boolean };
+/**
+ * What was cut or copied in the tree. `offered` is its path as the system's clipboard has it, once it is there:
+ * as long as that is what the clipboard holds, nothing was copied elsewhere since.
+ */
+export type Clip = { path: string; kind: "file" | "dir"; cut: boolean; offered?: string };
+
+export type OutsideFile = { path: string; kind: "file" | "dir" };
+
+/**
+ * What a paste is of: the files the system's clipboard holds, or null for what was cut or copied here. What was copied
+ * last is pasted. Where the system could not take what was copied here, what it holds may be older, and is passed over.
+ */
+export function pastedFromOutside(held: Clip | null, outside: OutsideFile[] | null): OutsideFile[] | null {
+	if (!outside?.length) return null;
+	if (!held) return outside;
+	if (!held.offered) return null;
+	return outside.length === 1 && outside[0]!.path === held.offered ? null : outside;
+}
 
 /** The folder a paste or a drop goes into: the row itself when it is a folder, else the folder it is in. */
 export const folderOf = (onto: { path: string; kind: "file" | "dir" }) => (onto.kind === "dir" ? onto.path : dirName(onto.path));

@@ -18,7 +18,7 @@ import { CenterTabStrip } from "../editor/CenterTabStrip";
 import { choose as chooseAnswer, quickPick, type QuickPickOption } from "../dialogs";
 import { findMatchingPlanNodeLine } from "../plan/assist";
 import { isPlanPath } from "../plan/model";
-import ELK from "elkjs/lib/elk.bundled.js";
+import { elk } from "../elk";
 import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, Show, untrack } from "solid-js";
 import { level } from "../../shared/houseStyle";
 import { backend } from "../backend";
@@ -33,7 +33,7 @@ import { Minimap, type MapBox } from "./Minimap";
 import { Finder } from "./Finder";
 import { Menu, type MenuItem } from "../Menu";
 import { savePicture } from "./picture";
-import { registerGraphBridge } from "./graphBridge";
+import { graphHas, registerGraphBridge, setGraphFocusId, setGraphHas } from "./graphBridge";
 import { lspAnswering } from "../lsp/session";
 import { aroundFocus, buildImpactPickTargets, callList, choices, computeImpactAnalysis, formatImpactMarkdown, isTestScriptInWorkspace, resolveImpactSeedMode, sameStep, dirId, graphIdle, keptFolds, resolveWorkspaceDisplayPath, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactPickTarget, type ImpactReport, type ListedProc, relationOf, type Relation } from "./model";
 import { asksFirst, chosenKey, layoutGate, openedFoldedNote, openingFolds, openingSize, pictureSize, shownWords, sizeOf, unfoldQuestion, type Chosen, type PictureSize } from "./unfold";
@@ -64,7 +64,6 @@ type Box = {
 type Line = { id: string; d: string; from: string; to: string; cross: boolean; count: number; relation: Relation; title: string; /** The nodes a line gathered at a folder's edge stands for, at each end. */ froms?: string[]; tos?: string[]; /** Where the number of places is written, when it is more than one. */ badge?: { x: number; y: number; width: number; height: number } };
 type Mode = "graph" | "list";
 
-const elk = new ELK();
 // The size the style sheet gives the graph's words (.graph-canvas text), and a script's name in bold.
 const FONT_PX = 13;
 const measure = canvasMeasure(`${FONT_PX}px system-ui, sans-serif`, FONT_PX);
@@ -2051,10 +2050,30 @@ export function GraphView() {
 						})
 						.sort((a, b) => a.label.localeCompare(b.label));
 				},
-				focusTarget: (id) => focus(id),
+				focusTarget: (id) => {
+					if (!id) return void setFilter((f) => (f.mode === "around" ? { ...f, mode: "all", focus: undefined } : f));
+					// One that is there no more (renamed, taken out) leaves the graph as it is.
+					if (!graphHas(id)) return;
+					setCurrent(id);
+					focus(id);
+				},
 			});
 		},
 	);
+	createEffect(
+		() => (filter().mode === "around" ? (filter().focus ?? null) : null),
+		(id) => {
+			setGraphFocusId(id);
+		},
+	);
+	setGraphHas((id) => {
+		const g = untrack(graph);
+		return !g || g.nodes.some((n) => n.id === id) || g.scripts.some((s) => `${s.path}#` === id);
+	});
+	onCleanup(() => {
+		setGraphFocusId(null);
+		setGraphHas(null);
+	});
 
 	const list = createMemo(() => {
 		const g = graph();

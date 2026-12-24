@@ -63,6 +63,7 @@ type FakeModel = {
 	setValue(v: string): void;
 	getEOL(): "\n" | "\r\n";
 	setEOL(seq: number): void;
+	detectIndentation(): void;
 	getLanguageId(): string;
 	getVersionId(): number;
 	getAlternativeVersionId(): number;
@@ -141,6 +142,7 @@ function createFakeModel(text: string, lang: string, uri: ReturnType<typeof make
 				this._altVersion++;
 			}
 		},
+		detectIndentation() {},
 		getLanguageId() {
 			return this._lang;
 		},
@@ -333,9 +335,10 @@ installFakes();
 const { connect } = await import("../src/view/backend");
 export const { answerWait, LspClient } = await import("../src/view/lsp/client");
 export const { lspAnswering, session } = await import("../src/view/lsp/session");
-export const { documents, formatOnSaveWait, openFile, save, saveAll, setState, state } = await import("../src/view/state");
-export const { serverDown, serverSilent, sslOutlineEmpty } = await import("../src/view/panels/server");
+export const { documents, formatOnSaveWait, openFile, outlived, save, saveAll, setState, state } = await import("../src/view/state");
+export const { frontUnchecked, serverDown, serverSilent, sslOutlineEmpty } = await import("../src/view/panels/server");
 export const { loadGraph } = await import("../src/view/graph/load");
+export const { commandWait, fixAllActiveSslDocument } = await import("../src/view/commands");
 
 export const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 export const until = async (ok: () => boolean) => {

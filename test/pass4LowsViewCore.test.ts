@@ -323,7 +323,8 @@ mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
 
 const { connect } = await import("../src/view/backend");
 const { closeReview, review } = await import("../src/view/editor/Review");
-const { closeTab, commitPendingEdits, documents, forgetKeptRecord, holdsPendingEdit, KEEP_AFTER, keepUnsaved, loadSettings, newUntitled, notSavedText, openFile, openFolder, restoreTabs, save, saveAllUnasked, saveSetting, setDocumentLanguage, setState, state } =
+const { unpackPlaces } = await import("../src/view/editor/sessionTabs");
+const { closeTab, commitPendingEdits, documents, fileChangedOnDisk, forgetKeptRecord, frontTab, holdsPendingEdit, KEEP_AFTER, keepUnsaved, loadSettings, newUntitled, notifyServerDown, notSavedText, openedForALook, openFile, openFolder, outlived, rememberedPlace, rememberPlace, restoreTabs, revealInFront, revealSignal, save, saveAll, saveAllUnasked, saveSetting, setDocumentLanguage, setState, state, takeReveal } =
 	await import("../src/view/state");
 const { resetRecentTabs } = await import("../src/view/recentTabs");
 const { resetTidy } = await import("../src/view/agent/tidy");
@@ -1078,7 +1079,7 @@ describe("ADR 0042: unsaved text is kept, and comes back when the folder is open
 
 	test("a language mode chosen for a document with no file yet is kept, though no text of it changed", async () => {
 		const { keeps } = backendOf({ [A]: { text: "one\n", mtime: 1 } });
-		const untitled = newUntitled();
+		const untitled = newUntitled(0, "plaintext");
 		typeInto(untitled, "draft");
 		await openFile(A, { keep: true });
 		typeInto(A, "a");
@@ -1215,13 +1216,15 @@ describe("ADR 0042: unsaved text is kept, and comes back when the folder is open
 		await restoreTabs();
 		flush();
 		expect(unsaved().sort()).toEqual([A, B]);
-		expect(snapshot(state).conflicts).toEqual({});
+		// Each tab says it for as long as it is so.
+		expect(snapshot(state).conflicts).toEqual({ [A]: "gone", [B]: "gone" });
 		expect(notices()).toEqual(["a.ssl, b.ssl are no longer on disk. Their unsaved text is open: save to put the files back."]);
 		let asked = 0;
 		chooseHandler = () => (asked++, null);
 		expect(await save(A)).toBe(true);
 		expect(asked).toBe(0);
 		expect(written).toEqual({ [A]: "edited\n" });
+		expect(snapshot(state).conflicts[A]).toBeFalsy();
 	});
 
 	test("a file that has the kept text by now has nothing unsaved: it gets no tab for it, and the kept text is forgotten", async () => {
@@ -1290,6 +1293,201 @@ describe("ADR 0042: unsaved text is kept, and comes back when the folder is open
 // =============================================================================
 // B9-5. "Save all" on the card that stands in for a failed view
 // =============================================================================
+describe("What is said goes when it is no longer so, and what is left unsaved is named", () => {
+	beforeAll(connectTestRpc);
+	afterAll(disconnectTestRpc);
+	beforeEach(() => {
+		resetAll();
+		localStorage.removeItem("ssl-studio.places:/ws");
+	});
+	const A = "/ws/a.ssl";
+	const B = "/ws/b.ssl";
+	const C = "/ws/c.ssl";
+	/** Files on disk; null is one that is not there. What is written goes to the disk too. */
+	function disk(files: Record<string, { text: string; mtime: number } | null>) {
+		rpcHandler = (method, args) => {
+			const path = String(args[0]);
+			if (method === "read") {
+				if (!files[path]) throw new Error(`ENOENT: no such file or directory, open '${path}'`);
+				return { path, ...files[path], encoding: "utf-8" };
+			}
+			if (method === "write") {
+				files[path] = { text: String(args[1]), mtime: 99 };
+				return { mtime: 99 };
+			}
+			return null;
+		};
+		return files;
+	}
+	const openAll = async (...paths: string[]) => {
+		for (const path of paths) {
+			await openFile(path, { keep: true });
+			flush();
+		}
+	};
+	/** What stands on screen: the notices, without those that are no longer so (App takes them away). */
+	const standing = () => {
+		flush();
+		const over = new Set(outlived());
+		return state.messages.filter((m) => !over.has(m.id)).map((m) => m.now?.() ?? m.text);
+	};
+
+	test("Save all goes on after a file whose question was cancelled, and names the one it left", async () => {
+		const files = disk({ [A]: { text: "one\n", mtime: 1 }, [B]: { text: "two\n", mtime: 1 }, [C]: { text: "three\n", mtime: 1 } });
+		await openAll(A, B, C);
+		for (const path of [A, B, C]) typeInto(path, "x");
+		flush();
+		files[A] = { text: "someone else's\n", mtime: 5 };
+		chooseHandler = () => null;
+		expect(await saveAll()).toBe(false);
+		expect(files[A]!.text).toBe("someone else's\n");
+		expect([files[B]!.text, files[C]!.text]).toEqual(["xtwo\n", "xthree\n"]);
+		expect(standing()).toContain("Not saved: a.ssl.");
+
+		// Saved after all, the notice has nothing more to say.
+		chooseHandler = () => "Overwrite the file on disk";
+		expect(await save(A)).toBe(true);
+		expect(standing()).toEqual([]);
+	});
+
+	test("a file changed on disk under unsaved text is said until that is settled, not after", async () => {
+		const files = disk({ [A]: { text: "one\n", mtime: 1 } });
+		await openAll(A);
+		typeInto(A, "x");
+		flush();
+		files[A] = { text: "other\n", mtime: 5 };
+		await fileChangedOnDisk(A);
+		expect(standing()).toEqual(["a.ssl changed on disk while you have unsaved edits. Saving will ask which to keep."]);
+		chooseHandler = () => "Overwrite the file on disk";
+		expect(await save(A)).toBe(true);
+		expect(standing()).toEqual([]);
+	});
+
+	test("an open file deleted on disk is marked and said, until it is there again", async () => {
+		const files = disk({ [A]: { text: "one\n", mtime: 1 }, [B]: { text: "two\n", mtime: 1 } });
+		await openAll(A, B);
+		typeInto(A, "x");
+		flush();
+		files[A] = files[B] = null;
+		await Promise.all([fileChangedOnDisk(A), fileChangedOnDisk(B)]);
+		flush();
+		expect(snapshot(state).conflicts).toEqual({ [A]: "gone", [B]: "gone" });
+		// Of the file with nothing unsaved the tab says it; there is nothing to lose by it.
+		expect(standing()).toEqual(["a.ssl was deleted or moved on disk. Its unsaved edits are still open: save to put the file back."]);
+		files[B] = { text: "two\n", mtime: 7 };
+		await fileChangedOnDisk(B);
+		expect(await save(A)).toBe(true);
+		expect(standing()).toEqual([]);
+		expect(Object.values(snapshot(state).conflicts).filter(Boolean)).toEqual([]);
+	});
+
+	test("a file put back as it was, or changed after it was gone, is not said to be what it no longer is", async () => {
+		const files = disk({ [A]: { text: "one\n", mtime: 1 } });
+		await openAll(A);
+		typeInto(A, "x");
+		flush();
+		const CHANGED = "a.ssl changed on disk while you have unsaved edits. Saving will ask which to keep.";
+		files[A] = { text: "other\n", mtime: 5 };
+		await fileChangedOnDisk(A);
+		expect(standing()).toEqual([CHANGED]);
+		// Put back: a save asks nothing now.
+		files[A] = { text: "one\n", mtime: 6 };
+		await fileChangedOnDisk(A);
+		expect(standing()).toEqual([]);
+		expect(snapshot(state).conflicts[A]).toBeFalsy();
+
+		files[A] = null;
+		await fileChangedOnDisk(A);
+		expect(standing()).toEqual(["a.ssl was deleted or moved on disk. Its unsaved edits are still open: save to put the file back."]);
+		files[A] = { text: "other\n", mtime: 8 };
+		await fileChangedOnDisk(A);
+		expect(standing()).toEqual([CHANGED]);
+	});
+
+	test("what is open of a folder that was moved away is marked too: the system tells of the folder alone", async () => {
+		const files = disk({ [A]: { text: "one\n", mtime: 1 } });
+		await openAll(A);
+		files[A] = null;
+		await fileChangedOnDisk(A.slice(0, A.lastIndexOf("/")));
+		await new Promise((done) => setTimeout(done, 600));
+		expect(snapshot(state).conflicts).toEqual({ [A]: "gone" });
+	});
+
+	test("a file that is away for a moment, as some programs save, is not said to be gone", async () => {
+		const files = disk({ [A]: { text: "one\n", mtime: 1 } });
+		await openAll(A);
+		typeInto(A, "x");
+		flush();
+		files[A] = null;
+		const seen = fileChangedOnDisk(A);
+		await sleep(50);
+		files[A] = { text: "one\n", mtime: 2 };
+		await seen;
+		expect(standing()).toEqual([]);
+		expect(snapshot(state).conflicts[A]).toBeFalsy();
+	});
+
+	test("that the language server is not running is said until it is", () => {
+		notifyServerDown("The language server is not running.");
+		expect(standing()).toEqual(["The language server is not running."]);
+		setState((s) => {
+			s.lsp = { state: "running" };
+		});
+		expect(standing()).toEqual([]);
+	});
+
+	test("the place a file was left at is kept for the folder, and let go when the file is closed", async () => {
+		disk({ [A]: { text: "one\ntwo\nthree\n", mtime: 1 }, [B]: { text: "two\n", mtime: 1 } });
+		await restoreTabs();
+		await openAll(A, B);
+		rememberPlace(A, { line: 3, column: 2, top: 1 });
+		rememberPlace(B, { line: 1, column: 1, top: 1 });
+		expect(rememberedPlace(A)).toEqual({ line: 3, column: 2, top: 1 });
+		await sleep(600);
+		// Written for the next start, in the window's own storage.
+		expect(unpackPlaces(localStorage.getItem("ssl-studio.places:/ws")).get(A)).toEqual({ line: 3, column: 2, top: 1 });
+		await closeTab(A);
+		expect(rememberedPlace(A)).toBeUndefined();
+	});
+
+	test("Go to Line has the cursor there before the box is away, and leaves a file that is not in front to be opened", async () => {
+		disk({ [A]: { text: "one\ntwo\n", mtime: 1 }, [B]: { text: "two\n", mtime: 1 } });
+		await openAll(A, B);
+		// An editor that shows b.ssl takes what it is asked to show.
+		const taken: unknown[] = [];
+		const stop = revealSignal.listen((path) => {
+			if (path === B) taken.push(takeReveal(path));
+		});
+		try {
+			expect(revealInFront(B, { line: 2 })).toBe(true);
+			expect(taken).toEqual([{ line: 2 }]);
+			expect(revealInFront(A, { line: 2 })).toBe(false);
+		} finally {
+			stop?.();
+		}
+		// With nothing there to take it, opening the file is left to do it.
+		expect(revealInFront(B, { line: 2 })).toBe(false);
+		expect(takeReveal(B)).toBeUndefined();
+	});
+
+	test("a new file is plain text, and one fronted from the row of tabs leaves the keyboard on the row", async () => {
+		disk({ [A]: { text: "one\n", mtime: 1 }, "/ws/n.md": { text: "# N\n", mtime: 1 } });
+		const path = newUntitled();
+		flush();
+		expect(documents.get(path)!.model.getLanguageId()).toBe("plaintext");
+		await openAll("/ws/n.md", A);
+		frontTab("/ws/n.md", 0);
+		expect(openedForALook("/ws/n.md")).toBe(true);
+		flush();
+		await Promise.resolve();
+		expect(snapshot(state).groups[0]!.active).toBe("/ws/n.md");
+		// And only for that one time: drawn again later, the document takes the keyboard as ever.
+		expect(openedForALook("/ws/n.md")).toBe(false);
+		frontTab("/ws/n.md", 0);
+		expect(openedForALook("/ws/n.md")).toBe(false);
+	});
+});
+
 describe("B9-5: Save all where nothing can be asked", () => {
 	beforeAll(connectTestRpc);
 	afterAll(disconnectTestRpc);
@@ -1404,13 +1602,60 @@ describe("B9-5: Save all where nothing can be asked", () => {
 		}
 	});
 
-	test("the card's button runs that save and shows its outcome on the card (source text)", () => {
-		// The card is drawn by main.tsx, which starts the app when it is loaded and cannot be loaded here.
-		const main = readSrc("../src/view/main.tsx");
-		expect(main).toContain("setOutcome(notSavedText(await saveAllUnasked()));");
-		expect(main).toContain('<button type="button" disabled={saving()} onClick={() => void saveAllHere()}>');
-		expect(main).toContain('{outcome() || "All changes were saved."}');
-		expect(main).not.toContain("void saveAll()");
+	test("the card is drawn with the templates of the views broken, and its button runs that save and shows what came of it on the card", async () => {
+		const file = "/ws/Card.ssl";
+		let full = true;
+		rpcHandler = (method) => {
+			if (method === "read") return { text: ":RETURN 1;\n", mtime: 1, encoding: "utf-8" };
+			if (method === "write" && full) throw new Error("The disk is full: Card.ssl was not written.");
+			return method === "write" ? { mtime: 2 } : null;
+		};
+		await openFile(file, { keep: true });
+		flush();
+		typeInto(file, "/* more; */ ");
+		type Drawn = { tag: string; text: string; kids: Drawn[]; css: Record<string, string>; clicks: (() => void)[]; disabled?: boolean };
+		const before = Object.getOwnPropertyDescriptor(document, "createElement");
+		(document as any).createElement = (tag: string) => {
+			// What a view is made from comes out empty here, as it did when the card was needed most.
+			if (tag === "template") return { content: { firstChild: null }, set innerHTML(_: string) {} };
+			const el: Drawn & Record<string, unknown> = { tag, text: "", kids: [], css: {}, clicks: [] };
+			return Object.defineProperty(
+				Object.assign(el, {
+					style: { setProperty: (name: string, value: string) => void (el.css[name] = value) },
+					setAttribute() {},
+					appendChild: (kid: Drawn) => (el.kids.push(kid), kid),
+					addEventListener: (_: string, run: () => void) => void el.clicks.push(run),
+				}),
+				"textContent",
+				{ get: () => el.text, set: (text: string) => void (el.text = text) },
+			);
+		};
+		try {
+			const { errorCard } = await import("../src/view/errorCard");
+			let retried = 0;
+			const card = errorCard(new Error("no firstChild"), () => retried++) as unknown as Drawn;
+			const shown = (el: Drawn): string[] => (el.css.display === "none" ? [] : [el.text, ...el.kids.flatMap(shown)].filter(Boolean));
+			const press = (text: string, el = card): void => {
+				if (el.text === text) for (const run of el.clicks) run();
+				for (const kid of el.kids) press(text, kid);
+			};
+			const buttons = ["Try again", "Save all", "Reload window", "Reload without reopening tabs"];
+			const title = "SSL Studio encountered a display error";
+			expect(shown(card)).toEqual([title, "no firstChild", "1 file has unsaved changes (Card.ssl). Reloading discards them.", ...buttons]);
+			press("Save all");
+			expect(shown(card)).toContain("Saving…");
+			await sleep(20);
+			expect(shown(card)).toContain("1 file was not saved:\nThe disk is full: Card.ssl was not written.");
+			full = false;
+			press("Save all");
+			await sleep(20);
+			expect(shown(card)).toEqual([title, "no firstChild", "All changes were saved.", ...buttons.filter((text) => text !== "Save all")]);
+			press("Try again");
+			expect(retried).toBe(1);
+		} finally {
+			if (before) Object.defineProperty(document, "createElement", before);
+			else delete (document as any).createElement;
+		}
 	});
 });
 

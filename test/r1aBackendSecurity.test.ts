@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBackend, dispatch, type Host } from "../src/bun/backend";
@@ -7,6 +7,7 @@ import { decodePart, encode, looksBinary } from "../src/bun/encoding";
 import { injectTokenMeta, isAllowedHost, isAllowedOrigin, resolveStaticPath, startWebHost, tokensMatch } from "../src/bun/web";
 import { WorkspaceFiles } from "../src/bun/workspace";
 import { backend as viewBackend, connect as viewConnect, disconnectForTest, on as viewOn, onConnectionLost } from "../src/view/backend";
+import { canLink, unreadable } from "./machine";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-studio-r1a-"));
 afterAll(() => rmSync(rootTmp, { recursive: true, force: true }));
@@ -65,7 +66,7 @@ describe("web.ts pure security helpers", () => {
 		expect(tokensMatch(null, token)).toBe(false);
 	});
 
-	test("resolveStaticPath blocks malformed URIs, prefix collisions, and symlink escapes", () => {
+	test.skipIf(!canLink)("resolveStaticPath blocks malformed URIs, prefix collisions, and symlink escapes", () => {
 		const base = join(rootTmp, "web-static");
 		const dist = join(base, "dist");
 		const sibling = join(base, "dist-backup");
@@ -118,7 +119,7 @@ describe("web.ts pure security helpers", () => {
 });
 
 describe("web.ts live HTTP & WebSocket hardening", () => {
-	test("enforces Host, Origin, token, no-store meta injection, static traversal, and WS payload validation", async () => {
+	test.skipIf(!canLink)("enforces Host, Origin, token, no-store meta injection, static traversal, and WS payload validation", async () => {
 		const base = join(rootTmp, "web-live");
 		const dist = join(base, "dist");
 		const backup = join(base, "dist-backup");
@@ -351,7 +352,7 @@ describe("view/backend.ts proxy & listener safety", () => {
 });
 
 describe("WorkspaceFiles security & filesystem hardening", () => {
-	test("inside() blocks file symlinks, dir symlinks, dangling symlinks outside root, and symlink loops", () => {
+	test.skipIf(!canLink)("inside() blocks file symlinks, dir symlinks, dangling symlinks outside root, and symlink loops", () => {
 		const outside = join(rootTmp, "ws-outside");
 		const wsDir = join(rootTmp, "ws-inside");
 		mkdirSync(outside, { recursive: true });
@@ -379,7 +380,7 @@ describe("WorkspaceFiles security & filesystem hardening", () => {
 		expect(ws.inside(join(wsDir, "internal-link", "ok.ssl"))).toBe(join(wsDir, "internal-link", "ok.ssl"));
 	});
 
-	test("writeNow() blocks non-existent images, EISDIR, EACCES, symlink escapes, and cleans up temp files", async () => {
+	test.skipIf(!canLink)("writeNow() blocks non-existent images, EISDIR, EACCES, symlink escapes, and cleans up temp files", async () => {
 		const outside = join(rootTmp, "write-outside");
 		const wsDir = join(rootTmp, "write-ws");
 		mkdirSync(outside, { recursive: true });
@@ -401,14 +402,14 @@ describe("WorkspaceFiles security & filesystem hardening", () => {
 		expect(readFileSync(join(outside, "target.txt"), "utf8")).toBe("untouched");
 
 		// Unreadable existing file rethrows EACCES instead of overwriting as new UTF-8
-		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+		{
 			const locked = join(wsDir, "unreadable.ssl");
 			writeFileSync(locked, "keep me\n");
-			chmodSync(locked, 0o000);
+			const readable = unreadable(locked);
 			try {
-				await expect(ws.write(locked, "overwritten\n")).rejects.toMatchObject({ code: "EACCES" });
+				await expect(ws.write(locked, "overwritten\n")).rejects.toMatchObject({ code: expect.stringMatching(/^(EACCES|EPERM)$/) });
 			} finally {
-				chmodSync(locked, 0o644);
+				readable();
 			}
 			expect(readFileSync(locked, "utf8")).toBe("keep me\n");
 		}
@@ -432,7 +433,7 @@ describe("WorkspaceFiles security & filesystem hardening", () => {
 		expect(existsSync(join(wsDir, "huge.png"))).toBe(false);
 	});
 
-	test("create() rejects dangling symlinks and serializes concurrent creation atomically", async () => {
+	test.skipIf(!canLink)("create() rejects dangling symlinks and serializes concurrent creation atomically", async () => {
 		const wsDir = join(rootTmp, "create-ws");
 		mkdirSync(wsDir, { recursive: true });
 		symlinkSync(join(wsDir, "missing-target.ssl"), join(wsDir, "dangling.ssl"));
@@ -451,7 +452,7 @@ describe("WorkspaceFiles security & filesystem hardening", () => {
 		for (const r of err) expect(String((r as PromiseRejectedResult).reason?.message)).toContain("already exists");
 	});
 
-	test("copy() rejects dangling symlinks, symlinked self-copies, and preserves existing target on EEXIST", async () => {
+	test.skipIf(!canLink)("copy() rejects dangling symlinks, symlinked self-copies, and preserves existing target on EEXIST", async () => {
 		const wsDir = join(rootTmp, "copy-sec-ws");
 		mkdirSync(join(wsDir, "dir"), { recursive: true });
 		writeFileSync(join(wsDir, "dir", "a.ssl"), "a\n");
@@ -466,7 +467,7 @@ describe("WorkspaceFiles security & filesystem hardening", () => {
 		expect(readFileSync(join(wsDir, "existing.ssl"), "utf8")).toBe("precious\n");
 	});
 
-	test("rename() blocks root rename, self-move, and overwriting dangling symlinks", async () => {
+	test.skipIf(!canLink)("rename() blocks root rename, self-move, and overwriting dangling symlinks", async () => {
 		const wsDir = join(rootTmp, "rename-sec-ws");
 		mkdirSync(join(wsDir, "folder"), { recursive: true });
 		writeFileSync(join(wsDir, "folder", "a.ssl"), "a\n");

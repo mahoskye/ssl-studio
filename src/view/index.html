@@ -6,8 +6,19 @@
 		<meta name="color-scheme" content="dark light" />
 		<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23231c15'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='system-ui,sans-serif' font-size='16' font-weight='700' fill='%23d4a373'%3ES%3C/text%3E%3C/svg%3E" />
 		<title>SSL Studio</title>
+		<style>
+			/* The window's frame until the app is there (src/shared/firstLook.ts). */
+			:root { --first-tray: #e9ebef; --first-panel: #ffffff; --first-line: #d5d9e0; }
+			@media (prefers-color-scheme: dark) { :root { --first-tray: #15171b; --first-panel: #1c1f24; --first-line: #2b2f36; } }
+			#first-look { position: fixed; inset: 0; background: var(--first-tray); }
+			#first-look::before, #first-look::after { content: ""; position: absolute; top: 40px; bottom: 28px; border: 1px solid var(--first-line); border-radius: 6px; background: var(--first-panel); }
+			#first-look::before { left: 44px; width: 260px; background: none; }
+			#first-look::after { left: 312px; right: 6px; }
+			@media (max-width: 760px) { #first-look::before { display: none; } #first-look::after { left: 44px; } }
+		</style>
 	</head>
 	<body>
+		<div id="first-look" aria-hidden="true"></div>
 		<div id="app"></div>
 		<script type="module" src="./main.tsx"></script>
 	</body>

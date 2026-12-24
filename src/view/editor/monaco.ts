@@ -102,7 +102,9 @@ export async function loadLanguageConfiguration() {
 	monaco.languages.setLanguageConfiguration("ssl", {
 		comments,
 		brackets,
-		autoClosingPairs,
+		// Not one that opens with two characters and closes with one ("/*" with ";"): the editor puts the end there and then
+		// does not type over it, so each comment ended ";;", and the extra one went down a line with every Enter.
+		autoClosingPairs: autoClosingPairs.filter(({ open, close }: { open: string; close: string }) => open.length === 1 || close.length > 1),
 		surroundingPairs: surroundingPairs.map(([open, close]: string[]) => ({ open, close })),
 	});
 }

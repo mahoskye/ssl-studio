@@ -14,7 +14,7 @@ import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type SettingsScope
 import { HOUSE_STYLE } from "../shared/styleProfile";
 import { sameWorkspaceId } from "../shared/workspaceFile";
 import { isLocalModelRef } from "./agent";
-import { renameReplacing } from "./atomic";
+import { saveReplacing } from "./atomic";
 import { dirs, workspaceDir } from "./paths";
 import { projectSettings, readProject } from "./project";
 import { Serial } from "./serial";
@@ -103,6 +103,7 @@ const SETTING_RULES: Partial<Record<keyof Settings, Rule>> = {
 	markdownReadingHighlight: "boolean",
 	templatesFolder: "string",
 	attachmentsFolder: "string",
+	importCommentNames: "boolean",
 	menuBar: "boolean",
 	inlayHints: "boolean",
 	ctrlClickAddsCursor: "boolean",
@@ -272,7 +273,7 @@ export async function atomicWrite(named: string, content: string, access: Access
 		} finally {
 			closeSync(fd);
 		}
-		await renameReplacing(temp, path);
+		await saveReplacing(temp, path);
 		created = false;
 	} catch (err) {
 		if (created) {

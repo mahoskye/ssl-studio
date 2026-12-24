@@ -1023,12 +1023,14 @@ The pin moved from 0.33.1, past 0.34.0
   - **The Settings dialog:** each section, its search, the keys page, and
     what a change does at once.
 
-- **Accounts, remote Git, and GitHub integration (2026-11-27).** Bring VS Code's
-  bottom-of-Activity-Bar Accounts menu and provider sign-in model (OS keychain /
-  device-flow OAuth) to SSL Studio, superseding the local-only boundary in
-  [ADR 0022](adr/0022-source-control-is-the-users-own-git-and-stays-on-this-machine.md)
-  with opt-in remote Sync / Fetch / Pull / Push, Publish Branch, and GitHub (plus
-  enterprise Git hosts like Azure DevOps / GitLab) pull-request and issue views.
+- **Accounts and GitHub integration (2026-11-27).** VS Code's Accounts menu
+  at the bottom of the Activity Bar with sign-in to a provider (OS keychain,
+  device-flow OAuth), one Sync for a pull and a push, and pull-request and
+  issue views for GitHub and for hosts like Azure DevOps and GitLab. Fetch,
+  pull, push and publishing a branch work since 2026-12-24 with the
+  machine's own git and sign-in
+  ([ADR 0022](adr/0022-source-control-is-the-users-own-git.md)); an account
+  in the app would add to that and not replace it.
 
 - **Document export to Confluence and PDF (2026-11-22).** Convert project
   documents across their formats (Markdown notes, tickets, specs, CSV
@@ -1038,6 +1040,28 @@ The pin moved from 0.33.1, past 0.34.0
   orphaned headings and awkward mid-section, mid-table, mid-callout, or
   mid-diagram page breaks so the exported PDF reads as a cohesive,
   publication-quality document.
+
+- **From a ticket to its turnover: what is missing (2026-12-22).** An audit
+  carried an invented project from its tickets to its turnover. What got in
+  the way is mended ([ADR 0064](adr/0064-the-keyboard-stays-where-the-work-is.md)
+  to [0067](adr/0067-code-opens-alone-and-a-question-says-what-goes-with-it.md))
+  or in [FINDINGS](qa/FINDINGS.md). These abilities are not there yet:
+  - **Import lines in the order of the calls.** They go by path today.
+  - **Test results.** SSL tests are run in the terminal, and no result is kept
+    with the ticket or in the release.
+  - **A script and its test.** No link from one to the other: the test beside
+    a script is opened by its name, from memory. There is no template for a
+    test script, so no "New test script…" either.
+  - **Registries that fill themselves.** "Used by", and the settings a script
+    reads, are found by the application when asked, and not offered for the
+    registry.
+  - **An answered question tells the other tickets it names.** Nothing offers
+    to.
+  - **A `.gitignore` from project setup.** The application keeps its layout in
+    the project's folder.
+  - **For `starlims-lsp`:** variables used and not declared give no warning to
+    a client, and the quick fix for SQL put together from text only offers to
+    suppress the warning.
 
 ## On hold
 

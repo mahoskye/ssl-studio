@@ -2,11 +2,13 @@
 // Readiness, Linked Tickets, Schema Usages, and Links Inspector).
 // Stays live-synced with the active Markdown document across Live, Read, and Source
 // modes via the underlying Monaco ITextModel (ADR 0002).
+import { appMade } from "../editor/appMade";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { createAsyncQuery } from "../asyncQuery";
 import { placeAnchoredMenu, type RectBox } from "../../shared/contextMenu";
 import { localDay } from "../../shared/dates";
+import { taskTally } from "../../shared/tasks";
 import { evaluateTicketReadiness } from "../../shared/docExport";
 import { linkLeads, withLinkFile } from "../../shared/docLinks";
 import {
@@ -293,6 +295,14 @@ export function MarkdownInspector() {
 	const [linksRefresh, setLinksRefresh] = createSignal(0);
 	const [editingProp, setEditingProp] = createSignal<{ key: string; value: string; draft: string; isDate: boolean } | null>(null);
 	const [hoverCard, setHoverCard] = createSignal<HoverCardState | null>(null);
+
+	/** The status's own button is made anew with its value: the keyboard goes back to it, unless it went elsewhere since. */
+	const focusStatus = () =>
+		requestAnimationFrame(() => {
+			const at = document.activeElement;
+			if (at && at !== document.body && at.isConnected) return;
+			propsSectionEl?.querySelector<HTMLElement>(".md-status > button")?.focus();
+		});
 
 	let propsSectionEl: HTMLElement | undefined;
 	let workSectionEl: HTMLElement | undefined;
@@ -610,8 +620,11 @@ export function MarkdownInspector() {
 			parts.push(`${done}/${activeSubs.length} sub-tickets done`);
 		}
 		const scopeDocs = [me, ...activeSubs];
-		const taskTotal = scopeDocs.reduce((sum, d) => sum + (d.tasks?.total ?? 0), 0);
-		const taskDone = scopeDocs.reduce((sum, d) => sum + (d.tasks?.done ?? 0), 0);
+		// Of the document in front, as it is written now: the status bar counts it so, beside this.
+		const written = activeMdDoc() ? taskTally(text()) : null;
+		const tallies = scopeDocs.map((d) => (d === me && activeMdDoc() ? written : d.tasks));
+		const taskTotal = tallies.reduce((sum, t) => sum + (t?.total ?? 0), 0);
+		const taskDone = tallies.reduce((sum, t) => sum + (t?.done ?? 0), 0);
 		if (taskTotal > 0) parts.push(`${taskDone}/${taskTotal} tasks`);
 		const openQs = groups.find((g) => g.kind === "question")?.files.length ?? 0;
 		if (openQs > 0) parts.push(`${openQs} open ${openQs === 1 ? "question" : "questions"}`);
@@ -1816,7 +1829,7 @@ export function MarkdownInspector() {
 																label: status,
 																disabled: status.toLowerCase() === value.toLowerCase(),
 																why: "It is this already",
-																run: () => void setStatus(path(), status),
+																run: () => void setStatus(path(), status).then(focusStatus),
 															}))
 														}
 													>
@@ -2170,7 +2183,7 @@ export function MarkdownInspector() {
 									</button>
 									<Show when={readinessOpen()}>
 										<ul class="md-readiness-list">
-											<For each={rep().checks}>
+											<For each={[...rep().checks, ...rep().after.map((left) => ({ ...left, label: `After the turnover, ${left.label}`, level: "note" as const, ok: false }))]}>
 												{(chk) => (
 													<li class={`md-readiness-row level-${chk.level}`}>
 														<Icon name={chk.level === "pass" ? "check" : chk.level === "warn" ? "warning" : "info"} />
@@ -3246,7 +3259,7 @@ export function MarkdownInspector() {
 							</div>
 							<div
 								ref={(el: HTMLDivElement) => {
-									hoverBodyEl = el;
+									hoverBodyEl = appMade(el);
 									// The card stands outside the editor's host, so it carries the rendered-link guard itself (CTR-03).
 									guardRenderedLinks(el);
 								}}

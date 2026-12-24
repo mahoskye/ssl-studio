@@ -129,6 +129,7 @@ mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.
 
 const { matchMarkerSeverity, observeMarkerHoverSeverity } = await import("../src/view/editor/hoverSeverity");
 const { normalizeMonacoHex, sslCommentSpans } = await import("../src/view/editor/textmate");
+const { inComments } = await import("../src/view/renames");
 const { diagnostics, publishFindings, toMinimalEdits, LspSession } = await import("../src/view/lsp/session");
 
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-studio-r2a-"));
@@ -369,6 +370,13 @@ describe("textmate.ts normalizeMonacoHex and canonical SSL comment spans", () =>
 		expect(spans[4]).toEqual([]);
 		expect(spans[5]).toEqual([]);
 		expect(spans[6]).toEqual([]);
+
+		// Where a renamed procedure's old name is still written: in comments, as a word of its own, in any letter case.
+		const script = ["/* Procedure: DueDate;", ":PROCEDURE DueDay;", 'sName := "DueDate";', "/* DueDates is another name;", "nDays := 1; /* as duedate counts;", ":ENDPROC;"].join("\r\n");
+		expect(inComments(script, "DueDate", sslGrammar)).toBe(2);
+		expect(inComments(script, "Elsewhere", sslGrammar)).toBe(0);
+		// Where only the case was changed, what has the new case is not the old name.
+		expect(inComments(script, "duedate", sslGrammar, "DueDate")).toBe(1);
 	});
 });
 
@@ -934,7 +942,7 @@ describe("The code editor's everyday editing: completion ranges, format on save,
 		}
 	});
 
-	test("a completion for a document closed while the server was asked gives nothing, and raises nothing", async () => {
+	test("a completion for a document closed, or made shorter, while the server was asked gives nothing, and raises nothing", async () => {
 		const { registerProviders, session: shared } = await import("../src/view/lsp/session");
 		const { monaco } = await import("../src/view/editor/monaco");
 		let provider: any;
@@ -954,6 +962,14 @@ describe("The code editor's everyday editing: completion ranges, format on save,
 		};
 		try {
 			expect(await provider.provideCompletionItems(model, { lineNumber: 1, column: 3 }, { triggerKind: 0 })).toEqual({ suggestions: [] });
+			// Undone meanwhile: the line it was asked for is not there any more.
+			const shorter = makeFakeModel("x := 1;", "file:///ws/shorter.ssl");
+			(shared as any).request = async () => ({ items: [{ label: "Len", kind: 3, insertText: "Len" }] });
+			shorter.getLineContent = (line: number) => {
+				if (line > shorter.getLineCount()) throw new Error("Illegal value for lineNumber");
+				return "x := 1;";
+			};
+			expect(await provider.provideCompletionItems(shorter, { lineNumber: 4, column: 3 }, { triggerKind: 0 })).toEqual({ suggestions: [] });
 		} finally {
 			(shared as any).request = request;
 		}
@@ -1549,6 +1565,12 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 		expect(await uses(false)).toEqual(["10:18-24"]);
 	});
 
+	test("a procedure nobody calls has no references, not its own name for one", async () => {
+		const uses = (includeDeclaration: boolean) => providers.Reference.provideReferences(model, at("Main", 2), { includeDeclaration });
+		expect(await uses(true)).toEqual([]);
+		expect(await uses(false)).toEqual([]);
+	});
+
 	test("in another file too, a call goes to the name of its procedure, where the callers are found from", async () => {
 		const { session: shared } = await import("../src/view/lsp/session");
 		const texts = {
@@ -1646,6 +1668,85 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 		Object.assign(s as any, { client: { request: own.ask, notify: own.tell }, initialized: Promise.resolve(), readyFlag: true, root: "/ws", capabilities });
 		return { s, own };
 	};
+
+	test("the server says what its keywords do to a block, and nothing is left open for having asked", async () => {
+		const { s, own } = await realSession();
+		own.hear((method, params) => method === "textDocument/publishDiagnostics" && (s as any).publish(params));
+		const open = new Set<string>();
+		const { notify } = s.client as any;
+		(s.client as any).notify = (method: string, params: any) => {
+			if (method === "textDocument/didOpen") open.add(params.textDocument.uri);
+			if (method === "textDocument/didClose") open.delete(params.textDocument.uri);
+			return notify(method, params);
+		};
+		try {
+			const words = await s.blockWords();
+			// Level with :BEGINCASE stands the :CASE that has to follow it.
+			const holds = [":IF", ":ELSE", ":FOR", ":WHILE", ":CASE", ":OTHERWISE", ":TRY", ":CATCH", ":FINALLY", ":PROCEDURE"];
+			const not = [":BEGINCASE", ":ENDIF", ":NEXT", ":ENDWHILE", ":EXITCASE", ":ENDCASE", ":ENDTRY", ":ENDPROC", ":RETURN", ":DECLARE", ":PARAMETERS", ":DEFAULT", ":CLASS", ":REGION"];
+			expect(holds.filter((word) => !words.hold.has(word))).toEqual([]);
+			expect(not.filter((word) => words.hold.has(word))).toEqual([]);
+			expect([...words.turn].sort()).toEqual([":CASE", ":CATCH", ":ELSE", ":FINALLY", ":OTHERWISE"]);
+			expect([...words.end].sort()).toEqual([":ENDCASE", ":ENDIF", ":ENDINLINECODE", ":ENDPROC", ":ENDREGION", ":ENDTRY", ":ENDWHILE", ":NEXT"]);
+			// One for each end: :ERROR and :RESUME, which nothing ends, are not among them.
+			expect([...words.begin].sort()).toEqual([":BEGINCASE", ":BEGININLINECODE", ":FOR", ":IF", ":PROCEDURE", ":REGION", ":TRY", ":WHILE"]);
+			expect([...open]).toEqual([]);
+		} finally {
+			own.stop();
+		}
+	});
+
+	test("keywords of which the checks did not say anything are asked about again, and not taken for harmless", async () => {
+		const { s, own } = await realSession();
+		own.hear((method, params) => method === "textDocument/publishDiagnostics" && (s as any).publish(params));
+		const { analyze } = s;
+		let left = 1;
+		s.analyze = async (text: string, ...rest: any[]) => (left-- > 0 ? ({ diagnostics: [], timedOut: true } as any) : (analyze as any).call(s, text, ...rest));
+		try {
+			expect(await s.blockWords().catch((err: Error) => err.message)).toBe("the checks did not answer");
+			expect((await s.blockWords()).hold.has(":IF")).toBe(true);
+		} finally {
+			own.stop();
+		}
+	});
+
+	test("a line that ends a block, or goes on with one, is put where the formatter has it, in every example script", async () => {
+		const { asCode, levelWith } = await import("../src/shared/blockIndent");
+		const { s, own } = await realSession();
+		own.hear((method, params) => method === "textDocument/publishDiagnostics" && (s as any).publish(params));
+		try {
+			const words = await s.blockWords();
+			const root = join(import.meta.dir, "../examples");
+			const seen = new Map<string, number>();
+			const texts = await Promise.all([...new Bun.Glob("**/*.ssl").scanSync(root)].map((file) => Bun.file(join(root, file)).text()));
+			// And what the examples have none of: an error handler, which no keyword ends.
+			texts.push(":PROCEDURE Old;\nx := 1;\n:ERROR;\nx := 2;\n:RESUME;\n:IF x == 3;\nx := 4;\n:ENDIF;\n:ENDPROC;\n");
+			for (const text of texts) {
+				const formatted = await own.format(text);
+				const lines = formatted.split("\n");
+				const lexed = await own.lexical(formatted);
+				const code = lines.map((line, at) => {
+					const type = new Array<number>(line.length).fill(0);
+					for (const { kind, range } of lexed) {
+						if (!/comment|string/i.test(kind) || range.start.line > at || range.end.line < at) continue;
+						type.fill(/comment/i.test(kind) ? 1 : 2, range.start.line === at ? range.start.character : 0, range.end.line === at ? range.end.character : line.length);
+					}
+					return asCode(line, type.map((_, i) => i + 1), type);
+				});
+				const indent = (line: number) => /^\s*/.exec(lines[line - 1]!)![0];
+				lines.forEach((line, i) => {
+					const word = /^\s*(:\w+)/.exec(code[i]!)?.[1]!;
+					if (!words.end.has(word) && !words.turn.has(word)) return;
+					const level = levelWith(i + 1, (n) => code[n - 1]!, words);
+					expect([line, level && indent(level)]).toEqual([line, indent(i + 1)]);
+					seen.set(word, (seen.get(word) ?? 0) + 1);
+				});
+			}
+			expect([":ENDIF", ":ELSE", ":NEXT", ":ENDPROC", ":CATCH", ":ENDTRY"].filter((word) => !seen.has(word))).toEqual([]);
+		} finally {
+			own.stop();
+		}
+	});
 
 	test("Fix All goes on until nothing is left that it can mend", async () => {
 		const { s, own } = await realSession();

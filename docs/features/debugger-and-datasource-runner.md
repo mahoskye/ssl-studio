@@ -155,6 +155,7 @@ Append-only log of changes from the initial design.
 | `2026-12-02` | Pass 3 QA ratchet | `P3-D1` race | Guarded `syncLiveMutation` & folder removal against concurrent switch/close/dispose. |
 | `2026-12-05` | Cycle 2 QA ratchets | `C2-D1..12, P2-D1..3` | All-root Primary, .ds SSL/NULLASBLANK, EPIPE, store/rename/params, F-keys, gutter & flex CSS. |
 | `2026-12-08` | Cycle 3 QA ratchets | `C3-D1..8, P2-D1..2` | Cross-URL/token auth, reset modals/params, redaction, Win/UNC paths, rename/tab sync & real tests. |
+| `2026-12-23` | No bridge set | Text only | The notice has `Set it`, which opens the setting. |
 
 ---
 

@@ -25,6 +25,7 @@ import type { AgentPermissionProfile } from "../src/shared/protocol";
 import { Agent, buildSessionPermissions, readLocalOpencodeServiceFile } from "../src/bun/agent";
 import { CustomizationsStore } from "../src/bun/customizations";
 import { dirs } from "../src/bun/paths";
+import { canLink, linkFolder } from "./machine";
 
 const FAKE = join(import.meta.dir, "fake-opencode.ts");
 const tempDirs: string[] = [];
@@ -621,7 +622,7 @@ describe("ADR 0057 local opencode service discovery & runtime endpoints", () => 
 });
 
 describe("ADR 0057 CustomizationsStore opencode-first storage, duplication, assets & read-only sources", () => {
-	test("[REQ-17][REQ-18][REQ-20][CTR-06][ERR-04] opencode-first create, ~/.claude/skills & opencode.json RO, duplicate with bundle assets, asset confinement, and overlay", async () => {
+	test.skipIf(!canLink)("[REQ-17][REQ-18][REQ-20][CTR-06][ERR-04] opencode-first create, ~/.claude/skills & opencode.json RO, duplicate with bundle assets, asset confinement, and overlay", async () => {
 		const sandbox = makeTempDir("ssl-cust-blend-");
 		const wsRoot = join(sandbox, "ws");
 		const fakeHome = join(sandbox, "home");
@@ -1153,7 +1154,7 @@ describe("QA Pass 2 Security & Boundary Ratchets (P1-A, P1-B, P2-C)", () => {
 		}
 	});
 
-	test("[P2-C][REQ-17][CTR-10] listSkillAssets and readSkillAsset reject symlinked references/scripts directories and nested symlink escapes", () => {
+	test.skipIf(!canLink)("[P2-C][REQ-17][CTR-10] listSkillAssets and readSkillAsset reject symlinked references/scripts directories and nested symlink escapes", () => {
 		const fakeHome = makeTempDir("ssl-p2c-home-");
 		const wsRoot = makeTempDir("ssl-p2c-ws-");
 		const savedConfigDir = dirs.config;
@@ -1328,7 +1329,7 @@ describe("QA Pass 3 P0 Security Ratchets — JSONC, Non-Regex Keys, All Config P
 		}
 	});
 
-	test("[P0][REQ-19][REQ-20][CTR-07] oversized (>4 MiB), malformed, symlink-escaped, or unsafe-key workspace opencode.json* fails closed with OPENCODE_DISABLE_PROJECT_CONFIG=1", async () => {
+	test.skipIf(!canLink)("[P0][REQ-19][REQ-20][CTR-07] oversized (>4 MiB), malformed, symlink-escaped, or unsafe-key workspace opencode.json* fails closed with OPENCODE_DISABLE_PROJECT_CONFIG=1", async () => {
 		const sandbox = makeTempDir("ssl-p3-failclosed-");
 		const fakeHome = join(sandbox, "home");
 		const wsRoot = join(sandbox, "ws");
@@ -1398,7 +1399,7 @@ await import(${JSON.stringify(FAKE)});
 		const realWs = join(realParent, "real-ws");
 		const linkWs = join(sandbox, "link-ws");
 		mkdirSync(realWs, { recursive: true });
-		symlinkSync(realWs, linkWs);
+		linkFolder(realWs, linkWs);
 		const savedConfigDir = dirs.config;
 		dirs.config = join(fakeHome, ".config", "ssl-studio");
 		try {

@@ -62,10 +62,15 @@ export function trailRenamed(trail: Trail, rename: (path: string) => string): Tr
 
 /** The trail without the places in files that are gone. The cursor stays at the last place before those it lost. */
 export function trailWithout(trail: Trail, gone: (path: string) => boolean): Trail {
+	return trailLess(trail, (place) => Boolean(place.path) && gone(place.path));
+}
+
+/** The trail without the places that are gone, whatever they are places in. */
+export function trailLess(trail: Trail, gone: (place: Place) => boolean): Trail {
 	let at = -1;
 	const kept: Place[] = [];
 	trail.places.forEach((place, index) => {
-		if (place.path && gone(place.path)) return;
+		if (gone(place)) return;
 		kept.push(place);
 		if (index <= trail.at) at = kept.length - 1;
 	});

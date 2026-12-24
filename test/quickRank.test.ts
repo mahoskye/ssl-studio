@@ -103,4 +103,15 @@ describe("the command list", () => {
 		expect(filterCommands("  ", list)).toEqual(list);
 		expect(filterCommands("nothing here", list)).toEqual([]);
 	});
+
+	test("a command whose name was typed out comes first, whatever was used before it", () => {
+		const list = [
+			{ id: "layout", label: "New file layout…", detail: "" },
+			{ id: "window", label: "File: New Window", detail: "" },
+			{ id: "untitled", label: "New untitled file", detail: "" },
+			{ id: "file", label: "New file…", detail: "" },
+		];
+		expect(filterCommands("new file", list).map((c) => c.id)).toEqual(["file", "layout", "window", "untitled"]);
+		expect(filterCommands(" New  File ", list)[0]!.id).toBe("file");
+	});
 });

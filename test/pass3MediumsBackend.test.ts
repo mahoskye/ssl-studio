@@ -2,7 +2,7 @@
 // names. What is for Windows alone (the cmd.exe line of a `.cmd` shim) is tested as far as the building of the
 // line goes: nothing here runs cmd.exe.
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateRawSync } from "node:zlib";
@@ -16,6 +16,7 @@ import { lspCommand, shimCommand, verbatim } from "../src/bun/tools";
 import { HTML_CSP } from "../src/bun/web";
 import { fileKey, WorkspaceFiles } from "../src/bun/workspace";
 import { decodeHtmlEntities, htmlToMarkdown } from "../src/shared/htmlToMarkdown";
+import { canRefuseNewFiles, takesNoNewFile } from "./machine";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-p3m-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -24,8 +25,6 @@ const fresh = (name: string) => {
 	mkdirSync(dir, { recursive: true });
 	return dir;
 };
-const posix = process.platform !== "win32";
-const root0 = posix && process.getuid?.() === 0;
 
 const makeHost = (events: string[] = []): Host => ({
 	app: "test",
@@ -60,11 +59,7 @@ describe("1. a file saved through a link", () => {
 		const root = fresh(name);
 		mkdirSync(join(root, "shared"));
 		writeFileSync(join(root, "shared", "Common.ssl"), "original\n");
-		try {
-			symlinkSync(join("shared", "Common.ssl"), join(root, "Link.ssl"));
-		} catch {
-			return null;
-		}
+		symlinkSync(join("shared", "Common.ssl"), join(root, "Link.ssl"));
 		return root;
 	};
 
@@ -110,11 +105,7 @@ describe("1. a file saved through a link", () => {
 
 	test("a link to a file that is not there yet: the save makes the file, under the file's own key", async () => {
 		const root = fresh("link-dangling");
-		try {
-			symlinkSync(join("made", "Later.ssl"), join(root, "Soon.ssl"));
-		} catch {
-			return;
-		}
+		symlinkSync(join("made", "Later.ssl"), join(root, "Soon.ssl"));
 		const ws = new WorkspaceFiles(root);
 		expect(fileKey(join(root, "Soon.ssl"))).toBe(fileKey(join(root, "made", "Later.ssl")));
 		await ws.write(join(root, "Soon.ssl"), "now it is there\n");
@@ -131,11 +122,7 @@ describe("1. a file saved through a link", () => {
 		await ws.write(join(root, "plain.ssl"), "after\n");
 		expect(readFileSync(join(root, "plain.ssl"), "utf8")).toBe("after\n");
 		expect(lstatSync(join(root, "plain.ssl")).isFile()).toBe(true);
-		try {
-			symlinkSync(join(outside, "secret.ssl"), join(root, "out.ssl"));
-		} catch {
-			return;
-		}
+		symlinkSync(join(outside, "secret.ssl"), join(root, "out.ssl"));
 		await expect(ws.write(join(root, "out.ssl"), "mine\n")).rejects.toThrow(/outside the workspace/);
 		expect(readFileSync(join(outside, "secret.ssl"), "utf8")).toBe("theirs\n");
 		expect(lstatSync(join(root, "out.ssl")).isSymbolicLink()).toBe(true);
@@ -326,7 +313,7 @@ describe("3. importing what is not a Word document", () => {
 });
 
 describe("4. opening a folder when the list of recent folders cannot be written", () => {
-	test.skipIf(!posix || root0)("the open comes to the new folder, in the backend and in what it answers", async () => {
+	test.skipIf(!canRefuseNewFiles)("the open comes to the new folder, in the backend and in what it answers", async () => {
 		await withDirs("dirs-open", async ({ state }) => {
 			const wsA = fresh("open-a");
 			const wsB = fresh("open-b");
@@ -337,7 +324,7 @@ describe("4. opening a folder when the list of recent folders cannot be written"
 			await backend.ready;
 			// Nothing can be made in the folder the list is kept in.
 			mkdirSync(state, { recursive: true });
-			chmodSync(state, 0o555);
+			const allow = takesNoNewFile(state);
 			const said = console.error;
 			const logged: string[] = [];
 			console.error = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
@@ -355,7 +342,7 @@ describe("4. opening a folder when the list of recent folders cannot be written"
 				expect(events.filter((event) => event.startsWith("lspState:")).length).toBeGreaterThan(0);
 			} finally {
 				console.error = said;
-				chmodSync(state, 0o755);
+				allow();
 				backend.dispose();
 			}
 		});

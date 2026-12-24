@@ -1,8 +1,9 @@
 // Deterministic backend, shared-engine, DOCX, pairwise, and seeded FSM assurance tests
 // for Working Documents, Tickets & Exports.
 // Spec: docs/features/working-documents-tickets-and-exports.md
+import { removeFolder } from "./removeFolder";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { marked } from "marked";
@@ -116,7 +117,7 @@ afterEach(() => {
 	while (tempDirs.length) {
 		const dir = tempDirs.pop()!;
 		try {
-			rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+			removeFolder(dir);
 		} catch {
 			// Best-effort temp cleanup
 		}
@@ -373,7 +374,6 @@ describe("2. Project Config, Setup Preview, Non-Destructive Undo & Symlink Secur
 	});
 
 	test("[ERR-05][CTR-06]: symlinks escaping workspace are never read in listDocs or setupProject", async () => {
-		if (process.platform === "win32") return;
 		const root = makeTmp("ssl-sym-ws-");
 		const outside = makeTmp("ssl-sym-out-");
 		writeFileSync(join(outside, "secret.md"), "---\ntitle: TOP SECRET\n---\n# TOP SECRET\n");
@@ -1594,7 +1594,7 @@ describe("7. Cycle 3 Adversarial QA Ratchets [REQ-01][REQ-04][REQ-18][REQ-20][RE
 		expect(parsedGit.images).toHaveLength(0);
 
 		// POSIX symlinked-ancestor workspace (`/var -> /private/var` pattern) + escaping non-existent leaf + symlink into `.git`.
-		if (process.platform !== "win32") {
+		{
 			const symWs = join(outer, "sym-ws");
 			symlinkSync(realWs, symWs, "dir");
 			const escapeDir = join(realWs, "docs", "escape-dir");

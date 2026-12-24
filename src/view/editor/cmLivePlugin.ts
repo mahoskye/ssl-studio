@@ -5,6 +5,7 @@
 //   italic, strikethrough, inline code, ==highlight==, #tags, links, [[wikilinks]], ticket
 //   mentions, fenced code headers, bullets, clickable task checkboxes, and blockquotes.
 // - FoldService (`markdownFoldService`): heading section & nested list folding.
+import { appMade } from "./appMade";
 import { foldGutter, foldService, syntaxTree } from "@codemirror/language";
 import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
 import { EditorSelection, EditorState, StateField, Transaction, type ChangeSpec, type Extension, type Range, type SelectionRange, type Text } from "@codemirror/state";
@@ -28,6 +29,7 @@ import { noteCursor } from "../navigation";
 import { canonical, documents, folderForPath, notify, onWorkspaceFullReset, openFile, state as appState, workspaceResetEpoch } from "../state";
 import { safeDecodeUriComponent } from "../panels/markdownBridge";
 import { currentThemeVersion } from "../themes/themes";
+import { inBoxes } from "./cmBlockBox";
 import { CalloutWidget } from "./cmLiveCallout";
 import { MermaidLivePreviewWidget, MermaidWidget } from "./cmMermaid";
 import { buildHoverPreview } from "./hoverPreview";
@@ -1271,7 +1273,7 @@ export class DetailsWidget extends WidgetType {
 		summary.className = "cm-md-details-summary";
 		const summaryLabel = document.createElement("span");
 		summaryLabel.className = "cm-md-details-title";
-		summaryLabel.innerHTML = renderInlineHtml(this.summaryMd || "Details", this.filePath, true);
+		appMade(summaryLabel).innerHTML = renderInlineHtml(this.summaryMd || "Details", this.filePath, true);
 		hydrateMathInElement(summaryLabel);
 		summary.appendChild(summaryLabel);
 
@@ -1316,7 +1318,7 @@ export class DetailsWidget extends WidgetType {
 		const body = document.createElement("div");
 		body.className = "cm-md-details-body md";
 		if (this.bodyMd.trim()) {
-			body.innerHTML = renderInlineHtml(this.bodyMd, this.filePath, false, false);
+			appMade(body).innerHTML = renderInlineHtml(this.bodyMd, this.filePath, false, false);
 			hydrateImagesInElement(body, this.filePath);
 			hydrateMathInElement(body);
 			void colourCode(body);
@@ -1390,7 +1392,7 @@ class MathWidget extends WidgetType {
 
 		const cached = renderKatexSync(this.tex, this.displayMode);
 		if (cached !== null) {
-			el.innerHTML = cached;
+			appMade(el).innerHTML = cached;
 		} else {
 			const pending = document.createElement("code");
 			pending.className = "cm-md-math-pending";
@@ -1964,7 +1966,7 @@ export const liveBlockField = StateField.define<DecorationSet>({
 		}
 		return value;
 	},
-	provide: (f) => EditorView.decorations.from(f),
+	provide: (f) => EditorView.decorations.from(f, inBoxes),
 });
 
 // --- Inline ViewPlugin (viewport-scoped token-level reveal) ------------------

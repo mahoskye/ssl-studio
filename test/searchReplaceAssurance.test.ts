@@ -2,8 +2,9 @@
 // for Search & Replace (docs/features/search-and-replace.md).
 // Covers: B1, B5, B6, B8, B10d, Q3, Q5, Matrix #1 (pairwise.py, 8 rows / 60 pairs),
 // 80-step seeded createAsyncQuery FSM, and 100-step seeded Search/Replace/History FSM.
+import { removeFolder } from "./removeFolder";
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEffect, createMemo, createRoot, createSignal, flush } from "solid-js";
@@ -40,6 +41,7 @@ import {
 	type SearchOptions,
 } from "../src/shared/searchPattern";
 import { createAsyncQuery } from "../src/view/asyncQuery";
+import { access, canLink, giveAccess, linkFolder } from "./machine";
 import {
 	buildSearchTree,
 	byLine,
@@ -63,7 +65,7 @@ import {
 } from "../src/view/panels/searchLines";
 
 const baseDir = mkdtempSync(join(tmpdir(), "ssl-search-assurance-"));
-afterAll(() => rmSync(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+afterAll(() => removeFolder(baseDir));
 
 const fresh = (name: string) => {
 	const dir = join(baseDir, name);
@@ -531,7 +533,7 @@ describe("Core Pattern, Encoding, Boundaries, RPC & Failure Modes", () => {
 			writeFileSync(winPath, encode(winOrig, "windows-1252"));
 			writeFileSync(utf16Path, encode(utf16Orig, "utf-16le"));
 			writeFileSync(execPath, "#!/bin/sh\necho old_val\n");
-			if (process.platform !== "win32") chmodSync(execPath, 0o755);
+			const given = giveAccess(execPath, 0o755);
 			writeFileSync(binPath, Buffer.from([0x6f, 0x6c, 0x64, 0x00, 0x76, 0x61, 0x6c]));
 			writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
 			writeFileSync(bigPath, `old_val\n${"a".repeat(4 * 1024 * 1024 + 100)}`);
@@ -551,7 +553,7 @@ describe("Core Pattern, Encoding, Boundaries, RPC & Failure Modes", () => {
 				// UTF-16LE BOM & CRLF preserved
 				expect(Buffer.from(readFileSync(utf16Path)).equals(Buffer.from(encode('sMsg := "new_val";\r\n', "utf-16le")))).toBe(true);
 				// POSIX executable mode preserved
-				if (process.platform !== "win32") expect(statSync(execPath).mode & 0o111).toBe(0o111);
+				expect(access(execPath)).toBe(given);
 
 				// ERR-10: Refuses writing emoji into Windows-1252 file, leaving bytes untouched & other files unaffected
 				const beforeWin = Buffer.from(readFileSync(winPath));
@@ -1154,7 +1156,7 @@ describe("Cycle 3 Adversarial QA Backend Ratchets [REQ-05][REQ-06][REQ-16][REQ-1
 		expect(wsSrc.slice(walkStart, walkEnd)).toContain("isDotGitSegment(");
 	});
 
-	test.skipIf(process.platform === "win32")("C3-D5 & C3-D9 [REQ-05][KNOB-06][CTR-05][ERR-08] symlinked .gitignore escape, symlink-to-outside, symlink-to-.git, and symlink-to-RO are confined and never read/written", async () => {
+	test.skipIf(!canLink)("C3-D5 & C3-D9 [REQ-05][KNOB-06][CTR-05][ERR-08] symlinked .gitignore escape, symlink-to-outside, symlink-to-.git, and symlink-to-RO are confined and never read/written", async () => {
 		const outsideDir = fresh("c3-d5-outside");
 		const outsideIgnore = join(outsideDir, "evil-ignore");
 		const outsideFile = join(outsideDir, "secret.ssl");
@@ -1209,7 +1211,7 @@ describe("Cycle 3 Adversarial QA Backend Ratchets [REQ-05][REQ-06][REQ-16][REQ-1
 		}
 	});
 
-	test.skipIf(process.platform === "win32")("C3-D6 & C3-D9 [REQ-16][REQ-17][CTR-03][CTR-09] POSIX symlinked-ancestor workspace (/var -> /private/var pattern) resolves linesByPath and asSearched aliases without widening partial replaces", async () => {
+	test("C3-D6 & C3-D9 [REQ-16][REQ-17][CTR-03][CTR-09] POSIX symlinked-ancestor workspace (/var -> /private/var pattern) resolves linesByPath and asSearched aliases without widening partial replaces", async () => {
 		const realRoot = fresh("c3-d6-real");
 		const linkParent = fresh("c3-d6-link-parent");
 		const linkRoot = join(linkParent, "ws-alias");
@@ -1217,7 +1219,7 @@ describe("Cycle 3 Adversarial QA Backend Ratchets [REQ-05][REQ-06][REQ-16][REQ-1
 		const realFile = join(realRoot, "src", "Rule.ssl");
 		const orig = "needle := 1;\nneedle := 2;\nneedle := 3;\n";
 		writeFileSync(realFile, orig);
-		symlinkSync(realRoot, linkRoot);
+		linkFolder(realRoot, linkRoot);
 
 		const linkFile = join(linkRoot, "src", "Rule.ssl");
 		const ws = WorkspaceCollection.fromFolder(linkRoot);

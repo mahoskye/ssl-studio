@@ -14,7 +14,7 @@ import { isMacPlatform } from "../keys";
 import { Menu } from "../Menu";
 import { focusRowsBelow, Row, Rows, type Point } from "./Rows";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
-import { serverDown, serverSilent } from "./server";
+import { frontUnchecked, serverDown, serverSilent } from "./server";
 import { FileMark } from "../FileMark";
 import {
 	buildProblemTableRows,
@@ -621,8 +621,10 @@ export function Problems() {
 												</Show>
 												<span class="problems-current-tag">Current</span>
 												<span class="problems-clean-note">
-													<Icon name="check" />
-													<span>{isProblemsFiltering() ? "No matches" : "No problems"}</span>
+													<Show when={!frontUnchecked()} fallback={<span>Not checked</span>}>
+														<Icon name="check" />
+														<span>{isProblemsFiltering() ? "No matches" : "No problems"}</span>
+													</Show>
 												</span>
 											</div>
 										}
@@ -693,12 +695,16 @@ export function Problems() {
 								<Show when={!activeFileDisplay()}>
 									<p class="hint">
 										{problemsScope() === "code"
-											? "No code problems in open files."
+											? serverDown() || serverSilent()
+												? "Code is not checked."
+												: "No code problems in open files."
 											: problemsScope() === "docs"
 												? "No document problems found."
 												: isProblemsFiltering()
 													? "No matching problems found."
-													: "No problems in open files or workspace documents."}
+													: serverDown() || serverSilent()
+														? "No problems in workspace documents."
+														: "No problems in open files or workspace documents."}
 									</p>
 								</Show>
 							}
@@ -829,10 +835,14 @@ export function Problems() {
 							fallback={
 								<p class="hint">
 									{activeFileOnly() && activeFileDisplay()
-										? `No problems in ${activeFileDisplay()!.name}.`
+										? frontUnchecked()
+											? `${activeFileDisplay()!.name} is not checked.`
+											: `No problems in ${activeFileDisplay()!.name}.`
 										: isProblemsFiltering()
 											? "No matching problems found."
-											: "No problems in open files or workspace documents."}
+											: serverDown() || serverSilent()
+												? "No problems in workspace documents."
+												: "No problems in open files or workspace documents."}
 								</p>
 							}
 						>

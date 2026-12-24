@@ -164,6 +164,7 @@ const {
 	countVisibleFrozenColumns,
 	formatSingleCellForClipboard,
 	isTicketSeparatorChunk,
+	nextTabCell,
 	remapRowIndexOnDelete,
 	remapRowIndexOnInsert,
 	remapRowSetOnDelete,
@@ -446,6 +447,28 @@ describe("Repair 11: CsvFormatDialog fromDraft case-dedup and filter visibility"
 		expect(matchingKeys).toEqual(["In Progress"]);
 		expect(badgeToneForValue(savedRule, "in progress")).toBe("error");
 		expect(badgeToneForValue(savedRule, "In Progress")).toBe("error");
+	});
+});
+
+describe("Tab on a selected cell", () => {
+	// Columns 0, 2 and 5 are shown, in that order, over three rows.
+	const from = (vis: number, column: number, back = false, blankRow = true) => nextTabCell([0, 2, 5], 3, vis, column, back, blankRow);
+
+	test("goes along the row and on to the next row's first cell, and with Shift the way back", () => {
+		expect(from(0, 0)).toEqual({ vis: 0, column: 2 });
+		expect(from(0, 5)).toEqual({ vis: 1, column: 0 });
+		expect(from(1, 0, true)).toEqual({ vis: 0, column: 5 });
+		expect(from(1, 2, true)).toEqual({ vis: 1, column: 0 });
+	});
+
+	test("goes to the blank row after the last, and leaves the table only at its ends", () => {
+		expect(from(2, 5)).toEqual({ vis: 3, column: 0 });
+		expect(from(3, 5)).toBeNull();
+		expect(from(0, 0, true)).toBeNull();
+		// A table that cannot be written in has no blank row.
+		expect(from(2, 5, false, false)).toBeNull();
+		expect(from(-1, 0)).toBeNull();
+		expect(from(0, 9)).toBeNull();
 	});
 });
 

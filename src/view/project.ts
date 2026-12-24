@@ -5,11 +5,14 @@ import { createEffect, createMemo, createSignal, onCleanup, snapshot } from "sol
 import type { DocFile } from "../shared/protocol";
 import { isTablePath } from "../shared/csv";
 import { folderParts, folderSaid, typedDocument, typedParts } from "../shared/docSections";
-import { joinPath } from "../shared/paths";
+import { snippetAsText, TEMPLATES } from "../shared/houseStyle";
+import { languageFor } from "../shared/languages";
+import { baseName, dirName, isInside, joinPath, relativeTo } from "../shared/paths";
+import { keepAsking } from "./asyncQuery";
 import { backend } from "./backend";
 import { ask, choose } from "./dialogs";
 import { showPanel } from "./panels/registry";
-import { canonical, fileRemoved, heldFromBefore, historyChanged, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, onWorkspaceFullReset, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "./state";
+import { activePath, canonical, fileRemoved, heldFromBefore, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, onWorkspaceFullReset, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "./state";
 
 /**
  * Creates a brand-new file with `text`, removes any 0-byte orphan if writing fails,
@@ -64,75 +67,44 @@ export function projectGaps(): { file: DocFile; problem: string }[] {
 
 /** Keeps the document list current: call once, inside the app's root. */
 export function useProject() {
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	let seq = 0;
-	let prevRoot: string | undefined;
-	let prevWsKey: string | null | undefined;
-	let prevEpoch: number | undefined;
+	let session = "";
+	const list = keepAsking({
+		ask: () => backend.docs(),
+		show: (found) => {
+			setDocs(found);
+			setDocsError("");
+		},
+		fail: (e: any) => {
+			setDocs([]);
+			setDocsError(String(e?.message ?? e));
+		},
+		busy: setDocsLoading,
+	});
 	const stopWsReset = onWorkspaceFullReset(() => {
-		clearTimeout(timer);
-		seq++;
+		list.stop();
 		setDocs([]);
 		setDocsError("");
 		setDocsLoading(Boolean(state.workspace?.root));
 	});
 	onCleanup(() => {
 		stopWsReset();
-		clearTimeout(timer);
-		seq++;
+		list.stop();
 	});
 	const source = createMemo(
 		() => [state.workspace?.root, workspaceKey(state.workspace), workspaceResetEpoch(), state.treeVersion, state.settings.templatesFolder ?? ""] as const,
 		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] },
 	);
 	createEffect(source, ([root, wsKey, epoch]) => {
-		clearTimeout(timer);
-		const mySeq = ++seq;
-		const rootChanged = root !== prevRoot || wsKey !== prevWsKey || epoch !== prevEpoch;
-		prevRoot = root;
-		prevWsKey = wsKey;
-		prevEpoch = epoch;
-		if (!root) {
-			setDocs([]);
-			setDocsLoading(false);
-			setDocsError("");
-			return () => {
-				clearTimeout(timer);
-				seq++;
-			};
-		}
-		if (rootChanged) {
+		// Another workspace: what is under way is the old one's answer, and is not shown.
+		const now = JSON.stringify([root, wsKey, epoch]);
+		if (now !== session) {
+			session = now;
+			list.stop();
 			setDocs([]);
 			setDocsError("");
 		}
-		setDocsLoading(true);
-		const stillSame = () =>
-			mySeq === seq &&
-			state.workspace?.root === root &&
-			workspaceKey(state.workspace) === wsKey &&
-			workspaceResetEpoch() === epoch;
-		// A save or a burst of file events asks once.
-		timer = setTimeout(() => {
-			if (!stillSame()) return;
-			void backend.docs().then(
-				(list) => {
-					if (!stillSame()) return;
-					setDocs(list);
-					setDocsError("");
-					setDocsLoading(false);
-				},
-				(e) => {
-					if (!stillSame()) return;
-					setDocs([]);
-					setDocsError(String(e?.message ?? e));
-					setDocsLoading(false);
-				},
-			);
-		}, 150);
-		return () => {
-			clearTimeout(timer);
-			seq++;
-		};
+		if (root) list.changed();
+		else setDocsLoading(false);
 	});
 }
 
@@ -266,6 +238,57 @@ export async function newDocIn(folder?: string): Promise<boolean> {
 	});
 	await openFile(path);
 	return true;
+}
+
+/** The house templates a file of code starts from: which one, what it is called in a question, and the ending it gets. */
+const CODE_FILES = {
+	script: { template: "banner", one: "script", ending: ".ssl" },
+	datasource: { template: "datasource", one: "data source", ending: ".ds" },
+	class: { template: "class", one: "class", ending: ".ssl" },
+} as const;
+
+/**
+ * A new file of code, beside the script that is open, or in the project's code folder: its name is asked, and it
+ * opens with the house template in it. Returns the file and the template with its tab stops, named after the file.
+ */
+export async function newCodeFile(kind: keyof typeof CODE_FILES): Promise<{ path: string; body: string } | null> {
+	if (!state.workspace || !state.project) return notify("Open a folder first."), null;
+	const { template, one, ending } = CODE_FILES[kind];
+	const startRoot = state.workspace.root;
+	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
+	const sameWs = () => Boolean(state.workspace && state.workspace.root === startRoot && workspaceKey(state.workspace) === startWsKey && workspaceResetEpoch() === startEpoch);
+	const open = activePath();
+	const beside = open && isInsideWorkspace(open) && languageFor(open) === "ssl" && !isPathReadOnly(open) ? dirName(open) : null;
+	const into = beside ?? joinPath(startRoot, ...folderParts(state.project.code));
+	if (isPathReadOnly(into)) return notify(`The folder for a new ${one} is read-only.`, "error"), null;
+	const said = isInside(startRoot, into) ? folderSaid(relativeTo(startRoot, into)) : folderSaid(baseName(into));
+	const typed = (await ask(`Name of the new ${one} in ${said}${beside ? "" : " (its category may come first: Category/Name)"}`))?.trim();
+	if (!typed || !sameWs()) return null;
+	// An ending of another kind of code would make a file that is not what its name says.
+	const isSource = /\.ds(\.txt)?$/i.test(typed);
+	if (languageFor(typed) === "ssl" && isSource !== (kind === "datasource")) {
+		return notify(isSource ? `“${baseName(typed)}” is the name of a data source: use “New data source…” for it, or leave out the ending.` : `“${baseName(typed)}” is the name of a script: use “New script…” or “New class…” for it, or leave out the ending.`, "error"), null;
+	}
+	const named = typedParts(languageFor(typed) === "ssl" ? typed : `${typed}${ending}`, "file");
+	if ("problem" in named) return notify(named.problem, "error"), null;
+	const path = joinPath(into, ...named.parts);
+	if (isPathReadOnly(path)) return notify(`The folder for a new ${one} is read-only.`, "error"), null;
+	if (await heldFromBefore(path)) return null;
+	if (!sameWs() || isPathReadOnly(path)) return null;
+	const name = named.parts.at(-1)!.replace(/(\.[a-z]+)(\.txt)?$/i, "");
+	const body = TEMPLATES.find((known) => known.id === template)!.body().replaceAll("${1:Name}", name);
+	try {
+		if (!(await createFileWithText(path, snippetAsText(body))) || !sameWs()) return null;
+	} catch (e: any) {
+		if (sameWs()) notify(String(e?.message ?? e), "error");
+		return null;
+	}
+	setState((s) => {
+		s.treeVersion += 1;
+	});
+	await openFile(path, { keep: true });
+	return sameWs() ? { path, body } : null;
 }
 
 /**

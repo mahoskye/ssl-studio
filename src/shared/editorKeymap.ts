@@ -410,7 +410,8 @@ export const isMarkdownCommand = (id: string | undefined): boolean => Boolean(id
 export const markdownCommandLabel = (id: string): string => MARKDOWN_COMMANDS.find((command) => command.id === id)?.label ?? id;
 
 /**
- * The keys Markdown's commands come with (Obsidian's). They work while the keyboard is in a Markdown document's
+ * The keys Markdown's commands come with (Obsidian's). Inline code comes with none: Ctrl+` opens the terminal wherever
+ * it is pressed (ADR 0071). They work while the keyboard is in a Markdown document's
  * text, in either editor, and there they come before every other key: Ctrl+B is bold in a document and the side
  * bar's key everywhere else. Named as the shell names a press; on a Mac the press with Cmd goes by these names too.
  */
@@ -418,7 +419,6 @@ export const MARKDOWN_KEYS: EditorKeys = {
 	"ctrl+b": "md-bold",
 	"ctrl+i": "md-italic",
 	"ctrl+shift+x": "md-strike",
-	"ctrl+`": "md-code",
 	"ctrl+alt+h": "md-highlight",
 	"ctrl+k": "md-link",
 	"alt+c": "md-checkbox",

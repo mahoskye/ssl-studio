@@ -57,6 +57,9 @@ function sanitizeThreadTurnMeta(raw: unknown): AgentThreadEntryRecord["turn"] | 
 	if (Object.hasOwn(obj, "codePath") && typeof obj.codePath === "string" && obj.codePath.trim()) {
 		out.codePath = obj.codePath.trim().slice(0, 4096);
 	}
+	if (Object.hasOwn(obj, "codePart") && typeof obj.codePart === "string" && obj.codePart.trim()) {
+		out.codePart = obj.codePart.trim().slice(0, 512);
+	}
 	if (Object.hasOwn(obj, "isCatalogPrompt") && typeof obj.isCatalogPrompt === "boolean") {
 		out.isCatalogPrompt = obj.isCatalogPrompt;
 	}

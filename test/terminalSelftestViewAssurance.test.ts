@@ -185,6 +185,10 @@ class FakeElement {
 		for (const fn of [...list]) fn(ev);
 		return !ev.defaultPrevented;
 	}
+	contains(other: any): boolean {
+		for (let cur = other; cur; cur = cur.parentElement) if (cur === (this as unknown)) return true;
+		return false;
+	}
 	matches(sel: string) {
 		return matchesSelectorList(this as unknown as FakeEl, sel);
 	}
@@ -1367,6 +1371,113 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		expect(editExited.get("Paste")?.why).toBe("Terminal has exited");
 	});
 
+	describe("who has the keyboard when the panel comes back (ADR 0064)", () => {
+		/** Mounts the panel as the shell does when the bottom panel is shown, and waits for a shell that is being started. */
+		async function showPanel() {
+			const stage = makeEl("div");
+			stage.className = "term-stage";
+			let dispose = () => {};
+			createRoot((d) => {
+				dispose = d;
+				termMod.Terminal({ initialStageEl: stage as any });
+			});
+			await settle();
+			return { stage, dispose };
+		}
+		async function settle() {
+			flush();
+			await Bun.sleep(20);
+			flush();
+			await Promise.resolve();
+		}
+		const host = (stage: FakeEl) => stage.children[0]!;
+		/** The keyboard goes into the shell: the browser says so to everything above the box that has it. */
+		const typeIn = (stage: FakeEl) => {
+			const box = makeEl("textarea");
+			host(stage).appendChild(box);
+			box.focus();
+			host(stage).dispatchEvent({ type: "focusin", target: box });
+			return box;
+		};
+		const editor = () => {
+			const el = makeEl("textarea");
+			el.focus();
+			return el;
+		};
+
+		test("a script opened after a document keeps the keyboard, with the terminal shown again below it", async () => {
+			setWorkspace(WS_PRIMARY);
+			installDefaultBackend();
+			await termMod.createTerminal("bash", "tests");
+			const first = await showPanel();
+			expect(xtermRecords[0]!.focused).toBeGreaterThan(0);
+			first.dispose(); // A document is in front: the bottom panel is away.
+			const script = editor();
+			const before = xtermRecords[0]!.focused;
+			const again = await showPanel();
+			try {
+				expect(xtermRecords[0]!.focused).toBe(before);
+				expect(document.activeElement).toBe(script as any);
+			} finally {
+				again.dispose();
+			}
+		});
+
+		test("a reload with the terminal in the layout starts a shell and leaves the keyboard alone", async () => {
+			setWorkspace(WS_PRIMARY);
+			installDefaultBackend();
+			const { dispose } = await showPanel();
+			try {
+				expect(xtermRecords.length).toBe(1);
+				expect(xtermRecords[0]!.focused).toBe(0);
+			} finally {
+				dispose();
+			}
+		});
+
+		test("a terminal that was asked for gets the keyboard, also when its shell is still to be started", async () => {
+			setWorkspace(WS_PRIMARY);
+			installDefaultBackend();
+			editor();
+			commandsMod.runCommand("terminal");
+			await settle();
+			const { dispose } = await showPanel();
+			try {
+				expect(xtermRecords.length).toBe(1);
+				expect(xtermRecords[0]!.focused).toBeGreaterThan(0);
+			} finally {
+				dispose();
+			}
+		});
+
+		test("who was typing in the terminal goes on typing there when it is drawn again", async () => {
+			setWorkspace(WS_PRIMARY);
+			installDefaultBackend();
+			await termMod.createTerminal("bash", "tests");
+			const first = await showPanel();
+			typeIn(first.stage);
+			// Taken out of the page with the keyboard in it: nothing else has it.
+			host(first.stage).isConnected = false;
+			host(first.stage).dispatchEvent({ type: "focusout" });
+			first.dispose();
+			focusedEl = null;
+			await settle();
+			const before = xtermRecords[0]!.focused;
+			const again = await showPanel();
+			expect(xtermRecords[0]!.focused).toBe(before + 1);
+			// And not once the keyboard was taken elsewhere while the terminal was still in the page.
+			host(again.stage).isConnected = true;
+			typeIn(again.stage);
+			focusedEl = null;
+			host(again.stage).dispatchEvent({ type: "focusout" });
+			await settle();
+			again.dispose();
+			const third = await showPanel();
+			expect(xtermRecords[0]!.focused).toBe(before + 1);
+			third.dispose();
+		});
+	});
+
 	test("[REQ-05][REQ-08][STATE-01] C2-D4: runCommand('terminal-find') from closed panel + auto-spawn retains Find focus without xterm stealing focus", async () => {
 		setWorkspace(WS_PRIMARY);
 		installDefaultBackend();
@@ -2147,7 +2258,7 @@ describe("Integrated Terminal & Self-Test — 27-Theme CSS AA, Commands & Source
 		expect(CLOSE_MARK_LATE).toContain("selftest");
 		expect(CLOSE_TOLD).toBe(".selftest-kept");
 		expect(CLOSE_UNTITLED).toContain("selftest");
-		expect(CLOSE_LANGUAGE).toBe("ssl");
+		expect(CLOSE_LANGUAGE).toBe("sql");
 		const closeSrc = readSrc("src/view/selftestClose.ts");
 		expect(closeSrc).toContain("setInterval");
 		expect(closeSrc).toContain("reopened(note)");

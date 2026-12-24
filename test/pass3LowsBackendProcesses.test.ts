@@ -581,7 +581,7 @@ setInterval(() => {}, 1000);
 setTimeout(() => process.exit(0), 30_000);
 `;
 
-describe.skipIf(!posix)("LspProcess.stop()", () => {
+describe("LspProcess.stop()", () => {
 	// Every server these tests start, from the moment it is started: none outlives them, however a test ends.
 	const spawned: number[] = [];
 	const track = (lsp: LspProcess) => {
@@ -591,13 +591,14 @@ describe.skipIf(!posix)("LspProcess.stop()", () => {
 	afterAll(() => {
 		for (const pid of spawned) if (alive(pid)) process.kill(pid, "SIGKILL");
 	});
-	const started = async (path: string, graceMs: number) => {
+	const started = async (path: string, graceMs: number, run?: (command: string[]) => boolean) => {
 		let pid = 0;
 		const lsp = new LspProcess(
 			path,
 			(body) => (pid = JSON.parse(body).pid),
 			() => {},
 			graceMs,
+			run && { platform: process.platform, run },
 		);
 		lsp.start();
 		track(lsp);
@@ -611,8 +612,9 @@ describe.skipIf(!posix)("LspProcess.stop()", () => {
 			const { lsp, pid } = await started(path, 200);
 			lsp.stop();
 			await Bun.sleep(60);
-			// It was asked, and is still there: this is the server that lived on.
-			expect(alive(pid)).toBe(true);
+			// It was asked, and is still there: this is the server that lived on. On Windows nothing is asked: the shim
+			// and the server it started are ended at once.
+			if (posix) expect(alive(pid)).toBe(true);
 			expect(await until(() => !alive(pid), 4000)).toBe(true);
 
 			// A restart stops one server and starts the next: the one it stopped goes the same way, the next one runs.
@@ -638,9 +640,14 @@ describe.skipIf(!posix)("LspProcess.stop()", () => {
 		}
 	}, 20_000);
 
-	test("a server that stops when asked is signalled once, and never again after it has gone", async () => {
+	// Windows has no signals: there its tree is ended, and that is what is counted.
+	test("a server that stops when asked is told once, and never again after it has gone", async () => {
 		const path = program(fresh("polite-lsp"), "polite", STUBBORN.replace('process.argv.includes("--polite")', "true"));
-		const { lsp, pid } = await started(path, 150);
+		const ended: string[][] = [];
+		const { lsp, pid } = await started(path, 150, (command) => {
+			ended.push(command);
+			return Bun.spawnSync(command, { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+		});
 		const proc = (lsp as any).proc as { kill: (signal?: string) => void; exited: Promise<number> };
 		const signals: (string | undefined)[] = [];
 		const kill = proc.kill.bind(proc);
@@ -652,7 +659,8 @@ describe.skipIf(!posix)("LspProcess.stop()", () => {
 		await proc.exited;
 		// Well past the grace period: the process id may be another's by now, and is sent nothing.
 		await Bun.sleep(400);
-		expect(signals).toEqual([undefined]);
+		expect(signals).toEqual(posix ? [undefined] : []);
+		expect(ended.length).toBe(posix ? 0 : 1);
 		expect(alive(pid)).toBe(false);
 	}, 20_000);
 

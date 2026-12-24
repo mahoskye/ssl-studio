@@ -201,9 +201,8 @@ describe("a language server started through a .cmd shim", () => {
 		expect(treeKillCommand(shim, 0, "win32")).toBeNull();
 	});
 
-	// What follows runs a script in the place of cmd.exe, which starts the server as its child and waits for it, as
-	// cmd.exe does with a shim. It needs /bin/sh, and a path cmd.exe would be given as words of its own.
-	const standIn = posix && !/[\s&|<>()^,;="]/.test(base);
+	// On Windows what follows is cmd.exe and taskkill themselves. Elsewhere it runs a script in the place of cmd.exe, which
+	// starts the server as its child and waits for it, as cmd.exe does with a shim.
 	const spawned: number[] = [];
 	afterAll(() => {
 		for (const pid of spawned) if (alive(pid)) process.kill(pid, "SIGKILL");
@@ -219,7 +218,7 @@ describe("a language server started through a .cmd shim", () => {
 		const script = join(dir, "server.js");
 		writeFileSync(script, STUBBORN);
 		const shim = join(dir, "starlims-lsp.cmd");
-		writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
+		writeFileSync(shim, posix ? `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n` : `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`);
 		chmodSync(shim, 0o755);
 
 		const ran: string[][] = [];
@@ -239,7 +238,7 @@ describe("a language server started through a .cmd shim", () => {
 		);
 		// There is no cmd.exe to find here: the one line that starts it is pointed at the stand-in.
 		const start = Bun.spawn;
-		const starts = spyOn(Bun, "spawn").mockImplementation(((command: string[], options: any) => start(command[0] === "cmd.exe" ? [cmd, ...command.slice(1)] : command, options)) as any);
+		const starts = spyOn(Bun, "spawn").mockImplementation(((command: string[], options: any) => start(posix && command[0] === "cmd.exe" ? [cmd, ...command.slice(1)] : command, options)) as any);
 		const held = () => {
 			const proc = (lsp as any).proc as { pid: number; kill: (signal?: string) => void; exited: Promise<number> };
 			if (proc && !spawned.includes(proc.pid)) spawned.push(proc.pid);
@@ -256,6 +255,7 @@ describe("a language server started through a .cmd shim", () => {
 
 	/** What taskkill /T /F does, with what this system has: the server and the process that ran it are both ended. */
 	const endBoth = (command: string[], server: number) => {
+		if (!posix) return Bun.spawnSync(command, { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
 		for (const pid of [server, Number(command[4])]) {
 			try {
 				process.kill(pid, "SIGKILL");
@@ -266,7 +266,7 @@ describe("a language server started through a .cmd shim", () => {
 		return true;
 	};
 
-	test.skipIf(!standIn)(
+	test(
 		"stop() and restart() end the tree, once, and send the process they hold nothing more",
 		async () => {
 			const { lsp, ran, held, started, restore } = await shimmed("shim-tree", endBoth);
@@ -305,7 +305,7 @@ describe("a language server started through a .cmd shim", () => {
 		20_000,
 	);
 
-	test.skipIf(!standIn)(
+	test(
 		"where the tree cannot be ended the process held is killed as before, which is cmd.exe alone",
 		async () => {
 			const failures: (() => boolean)[] = [
@@ -589,7 +589,7 @@ describe.skipIf(!hasGit)("git under a language that is not English", () => {
 		});
 	});
 
-	test.skipIf(!posix)("what git starts is told the same: a commit's check runs with the user's character set", async () => {
+	test("what git starts is told the same: a commit's check runs with the user's character set", async () => {
 		await withEnv({ LC_ALL: "de_DE.UTF-8", LANG: "fr_FR.UTF-8", LANGUAGE: "de:fr" }, async () => {
 			const { top } = repository("hook-env");
 			const seen = join(fresh("hook-env-seen"), "seen.txt");
@@ -609,9 +609,9 @@ describe.skipIf(!hasGit)("git under a language that is not English", () => {
 		});
 	});
 
-	// Where the machine has no German locale, or git no German, this cannot be asked: the two tests above are then
-	// all that holds the fix.
-	test.skipIf(!gitSpeaksGerman)("a German git: a stash with nothing to save is not a stash that was made", async () => {
+	// Where the machine has no German locale, or git no German (as Git for Windows), its words are English anyway, and
+	// what is said and done in a German user's place is asked all the same.
+	test("a German git: a stash with nothing to save is not a stash that was made", async () => {
 		await withEnv(german, async () => {
 			const { top, git } = repository("german-stash");
 			const ws = join(top, "app");
@@ -623,7 +623,7 @@ describe.skipIf(!hasGit)("git under a language that is not English", () => {
 			git("commit", "-q", "-m", "one");
 			writeFileSync(join(onlyNew, "n.ssl"), ":RETURN 2;\n");
 			// What the user's own git says here, in the user's language: not the words this side reads.
-			expect(git("stash")).toContain("Keine lokalen Änderungen");
+			expect(git("stash")).toContain(gitSpeaksGerman ? "Keine lokalen Änderungen" : "No local changes");
 
 			const atTop = new Git(top);
 			const below = new Git(ws);

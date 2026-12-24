@@ -930,15 +930,16 @@ describe("Search.tsx Exports & Ratchets B2/B4/B7/B9/B10/Q1/Q2/Q5/Q6 [REQ-04][REQ
 // ============================================================================
 
 describe("Keyboard Routing, Shortcuts & B3/Q4 [REQ-02][REQ-03][REQ-10][KNOB-01][KNOB-02][KNOB-09][KNOB-11]", () => {
-	test("Q4 [KNOB-11][REQ-03] default keybindings keep Ctrl+Shift+H on agent-ask, replace-in-files unbound, and F4/Shift+F4/Ctrl+Shift+F wired", () => {
+	test("Q4 [KNOB-11][REQ-03] default keybindings have Ctrl+Shift+H on replace-in-files, Ctrl+Alt+I on agent-ask, both as VS Code, and F4/Shift+F4/Ctrl+Shift+F wired", () => {
 		expect(DEFAULT_KEYS["ctrl+shift+f"]).toBe("search");
-		expect(DEFAULT_KEYS["ctrl+shift+h"]).toBe("agent-ask");
+		expect(DEFAULT_KEYS["ctrl+shift+h"]).toBe("replace-in-files");
 		expect(DEFAULT_KEYS["f4"]).toBe("search-next-match");
 		expect(DEFAULT_KEYS["shift+f4"]).toBe("search-prev-match");
 		expect(DEFAULT_KEYS["ctrl+alt+enter"]).toBe("open-link");
 
-		// Q4: replace-in-files is unbound by default, but exists in COMMANDS and Menu Bar (Edit -> Replace in files…)
-		expect(Object.values(DEFAULT_KEYS)).not.toContain("replace-in-files");
+		// ADR 0064: the key VS Code opens its chat with, and no other.
+		expect(Object.entries(DEFAULT_KEYS).filter(([, id]) => id === "agent-ask")).toEqual([["ctrl+alt+i", "agent-ask"]]);
+		expect(COMMANDS.some((c) => c.id === "agent-ask")).toBe(true);
 		expect(COMMANDS.some((c) => c.id === "replace-in-files")).toBe(true);
 		const menuCommands = flattenBarEntries(MENU_BAR.flatMap((m) => m.entries))
 			.filter((e): e is Extract<typeof e, { command: string }> => "command" in e)

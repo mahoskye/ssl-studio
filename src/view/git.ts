@@ -1,9 +1,11 @@
 // Source control: what git says has changed in the workspace, kept up to
 // date, and the steps of making a commit. Everything is asked of the
-// backend, which asks the user's own git (src/bun/git.ts); nothing here
-// leaves this machine.
+// backend, which asks the user's own git (src/bun/git.ts). Only a fetch, a
+// pull or a push leaves this machine, and only when the user asks for one.
+import { OS } from "../shared/osWords";
 import { createEffect, createMemo, createSignal, onSettled, snapshot } from "solid-js";
 import { branchLabel, changeWord, type GitFile, type GitStatus } from "../shared/gitStatus";
+import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
 import { baseName, isInside, relativeTo } from "../shared/paths";
 import type { BackendEvents, WorkspaceGitRepo } from "../shared/protocol";
 import { backend, inApp, on } from "./backend";
@@ -23,6 +25,9 @@ const [repos, setRepos] = createSignal<WorkspaceGitRepo[] | undefined>(undefined
 const [failure, setFailure] = createSignal("");
 /** Counts up whenever what git has of the files may have changed: the marks in the editors' margins are read again. */
 const [gitVersion, setGitVersion] = createSignal(0);
+/** The step over the network a repository is at, by its root: its button says so until git has answered. */
+const [remoteSteps, setRemoteSteps] = createSignal<Record<string, RemoteStep>>({});
+export const remoteStepOf = (repoRoot: string): RemoteStep | undefined => remoteSteps()[canonical(repoRoot)];
 export { failure as gitFailure, repos as gitRepos, gitVersion, status as gitStatus };
 
 let asking = 0;
@@ -54,6 +59,7 @@ function resetGitWorkspaceState() {
 	setFailure("");
 	setStatus(undefined);
 	setRepos(undefined);
+	setRemoteSteps({});
 	setResetNonce((n) => n + 1);
 }
 onWorkspaceFullReset(resetGitWorkspaceState);
@@ -345,7 +351,7 @@ export async function unstage(files: GitFile[], repoRoot?: string): Promise<void
 }
 
 /** Commits what is staged. True when it was made. */
-export async function commit(message: string, repoRoot?: string): Promise<boolean> {
+export async function commit(message: string, repoRoot?: string, amend?: string): Promise<boolean> {
 	const startId = gitWorkspaceIdentity();
 	const primaryRoot = snapshot(state).workspace?.root ?? "";
 	const targetRoot = repoRoot ?? primaryRoot;
@@ -358,10 +364,10 @@ export async function commit(message: string, repoRoot?: string): Promise<boolea
 		return false;
 	}
 	try {
-		const said = await backend.gitCommit(message, repoRoot);
+		const said = await (amend ? backend.gitAmend(message, amend, repoRoot) : backend.gitCommit(message, repoRoot));
 		if (!startId || gitWorkspaceIdentity() !== startId) return false;
-		log(`git commit: ${said}`, "git", "info");
-		notify(`Committed: ${said}`);
+		log(`git commit${amend ? " --amend" : ""}: ${said}`, "git", "info");
+		notify(`${amend ? "Changed the last commit" : "Committed"}: ${said}`);
 		await refreshGit();
 		return true;
 	} catch (e: any) {
@@ -369,16 +375,43 @@ export async function commit(message: string, repoRoot?: string): Promise<boolea
 		// git's own words: a check its repository runs may have refused the commit, and says why.
 		const msg = String(e?.message ?? e);
 		log(`git commit failed: ${msg}`, "git", "error");
-		notify(`Not committed. git said: ${msg}`, "error");
+		notify(`${amend ? "The last commit is as it was" : "Not committed"}. git said: ${msg}`, "error");
 		await refreshGit();
 		return false;
+	}
+}
+
+/** One step over the network, with the panel saying so meanwhile and what git said kept in Output. Null when the workspace went away. */
+export async function remoteStep(step: RemoteStep, repoRoot?: string, options?: RemoteOptions): Promise<GitRemoteResult | null> {
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const key = canonical(repoRoot ?? snapshot(state).workspace?.root ?? "");
+	setRemoteSteps((all) => ({ ...all, [key]: step }));
+	try {
+		const res = await backend.gitRemote(step, options, repoRoot).catch((e: any): GitRemoteResult => ({ ok: false, message: String(e?.message ?? e) }));
+		if (isStale()) return null;
+		log(`git ${step}: ${res.message}${res.said ? `\n${res.said}` : ""}`, "git", res.ok || res.stop ? "info" : "error");
+		if (step === "pull" && (res.ok || res.stop === "conflict")) {
+			await reconcileOpenTabsForRepo(repoRoot);
+			if (isStale()) return null;
+			bumpTreeWithoutDoubleGitPoll();
+		}
+		await refreshGit();
+		return isStale() ? null : res;
+	} finally {
+		if (!isStale())
+			setRemoteSteps((all) => {
+				const next = { ...all };
+				delete next[key];
+				return next;
+			});
 	}
 }
 
 /** Lets a file's unstaged changes go, after asking. An open copy of it follows what is then on disk. */
 export async function discard(file: GitFile): Promise<void> {
 	// Not asked, and not done: the backend refuses it too (`Git.follows`).
-	if (isOwnRepository(file)) return notify(ownRepositoryNote(file, "It is not discarded or moved to the trash from here."));
+	if (isOwnRepository(file)) return notify(ownRepositoryNote(file, `It is not discarded or moved to ${OS.theBin} from here.`));
 	if (isFileOrRepoReadOnly(file.path)) {
 		notify("Cannot discard changes in a read-only workspace folder.", "error");
 		return;
@@ -390,14 +423,14 @@ export async function discard(file: GitFile): Promise<void> {
 	const name = baseName(file.path);
 	const untracked = file.unstaged === "untracked";
 	if (untracked && !canTrashInHost()) {
-		notify("Moving untracked files to the trash is only available in the desktop app.", "error");
+		notify(`Moving untracked files to ${OS.theBin} is only available in the desktop app.`, "error");
 		return;
 	}
 	const open = documents.get(canon);
 	const unsaved = Boolean(open && snapshot(state).dirty[canon]);
-	const DISCARD = untracked ? "Move to trash" : "Discard changes";
+	const DISCARD = untracked ? OS.moveToBin : "Discard changes";
 	const what = untracked
-		? `${name} is new, and git has nothing of it to go back to. Move it to the trash?`
+		? `${name} is new, and git has nothing of it to go back to. Move it to ${OS.theBin}?`
 		: `Discard the changes to ${name} that are not staged? The file goes back to what git has of it${unsaved ? ", and the unsaved changes in the editor go with them" : ""}. Where it is text, the file as it is now on disk is kept in its local history.`;
 	if ((await choose(what, [DISCARD], { danger: DISCARD })) !== DISCARD) return;
 	if (isStale()) return;
@@ -446,7 +479,7 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 	const eligible = canTrash ? baseEligible : baseEligible.filter((f) => f.unstaged !== "untracked");
 	if (!eligible.length) {
 		if (skippedUntracked.length) {
-			notify("Moving untracked files to the trash is only available in the desktop app.", "error");
+			notify(`Moving untracked files to ${OS.theBin} is only available in the desktop app.`, "error");
 		}
 		return;
 	}
@@ -469,14 +502,14 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 		parts.push(`restore ${tracked.length} modified ${tracked.length === 1 ? "file" : "files"} (each text file is kept in local history first)`);
 	}
 	if (untracked.length) {
-		parts.push(`move ${untracked.length} untracked ${untracked.length === 1 ? "file" : "files"} to the trash`);
+		parts.push(`move ${untracked.length} untracked ${untracked.length === 1 ? "file" : "files"} to ${OS.theBin}`);
 	}
 	const where = scopeLabel ? ` in ${scopeLabel}` : "";
 	const unsavedNote = unsavedTracked.length
 		? ` Unsaved editor changes in ${unsavedTracked.slice(0, 3).map((f) => baseName(f.path)).join(", ")}${unsavedTracked.length > 3 ? ` and ${unsavedTracked.length - 3} more` : ""} will also be lost.`
 		: "";
 	const browserNote = skippedUntracked.length
-		? ` ${skippedUntracked.length} untracked ${skippedUntracked.length === 1 ? "file is" : "files are"} skipped because moving to trash is only available in the desktop app.`
+		? ` ${skippedUntracked.length} untracked ${skippedUntracked.length === 1 ? "file is" : "files are"} skipped because moving to ${OS.bin} is only available in the desktop app.`
 		: "";
 	const DISCARD_ALL = `Discard ${eligible.length} ${eligible.length === 1 ? "file" : "files"}`;
 	const what = `Discard unstaged changes${where}? This will ${parts.join(" and ")}.${unsavedNote}${browserNote}`;

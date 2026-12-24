@@ -4,7 +4,7 @@
 // leak-free teardown on kill, workspace switch, or backend disposal.
 import { spawn as nodeSpawn, type ChildProcessByStdio } from "node:child_process";
 import { statSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, release } from "node:os";
 import type { Readable, Writable } from "node:stream";
 import type { Subprocess } from "bun";
 import {
@@ -327,13 +327,82 @@ type ProcessHandle = {
 	readonly exitCode: number | null;
 	readonly signalCode: string | number | null;
 	readonly exited: Promise<unknown>;
-	writeStdin(text: string): void;
+	/** What is typed, as the shell is to get it. */
+	type(text: string): void;
+	/** Tells the shell its new size; absent where it has none (pipes). */
+	resize?(cols: number, rows: number): void;
 	endStdin(): void;
 	kill(signal: "SIGTERM" | "SIGKILL"): void;
 	pumpStreams(enqueue: (text: string) => void, isDisposed: () => boolean, normalizeStdoutLf: boolean): Promise<unknown>;
 };
 
-function wrapBunSubprocess(proc: Subprocess<"pipe", "pipe", "pipe">): ProcessHandle {
+/** The console's own output comes after the shell is gone, when at all: how long it is waited for. */
+const CONSOLE_LAST_WORDS_MS = 500;
+
+/**
+ * A shell in a Windows console of its own (ADR 0071). Over pipes PowerShell had no keys but the letters: Ctrl+C
+ * stopped nothing, Tab completed nothing, the arrows found no earlier command, and `cls` failed.
+ */
+function openWindowsConsole(command: string[], options: { cwd: string; env: Record<string, string>; cols: number; rows: number }): ProcessHandle {
+	const decoder = new TextDecoder("utf-8");
+	let onText: ((text: string) => void) | null = null;
+	let early = "";
+	let ended = () => {};
+	const closed = new Promise<void>((done) => (ended = done));
+	const terminal = new Bun.Terminal({
+		cols: options.cols,
+		rows: options.rows,
+		name: "xterm-256color",
+		data(_terminal, bytes) {
+			const text = decoder.decode(bytes, { stream: true });
+			if (onText) onText(text);
+			else early += text;
+		},
+		exit: () => ended(),
+	});
+	const proc = Bun.spawn(command, { cwd: options.cwd, env: options.env, terminal });
+	return {
+		get pid() {
+			return proc.pid;
+		},
+		get exitCode() {
+			return proc.exitCode;
+		},
+		get signalCode() {
+			return proc.signalCode;
+		},
+		exited: proc.exited,
+		type(text) {
+			terminal.write(text);
+		},
+		resize(cols, rows) {
+			terminal.resize(cols, rows);
+		},
+		// Closing a console ends every program in it, as closing its window does.
+		endStdin() {
+			terminal.close();
+		},
+		kill(signal) {
+			proc.kill(signal);
+		},
+		async pumpStreams(enqueue, isDisposed) {
+			onText = (text) => {
+				if (!isDisposed()) enqueue(text);
+			};
+			if (early) onText(early);
+			early = "";
+			await proc.exited;
+			await Promise.race([closed, Bun.sleep(CONSOLE_LAST_WORDS_MS)]);
+			if (!terminal.closed) terminal.close();
+		},
+	};
+}
+
+function wrapBunSubprocess(proc: Subprocess<"pipe", "pipe", "pipe">, bridge: boolean): ProcessHandle {
+	const send = (text: string) => {
+		const written = proc.stdin.write(text);
+		if (written && typeof (written as any).catch === "function") (written as Promise<unknown>).catch(() => {});
+	};
 	const pump = async (stream: ReadableStream<Uint8Array>, normalizeLf: boolean, enqueue: (text: string) => void, isDisposed: () => boolean) => {
 		const decoder = new TextDecoder("utf-8");
 		const reader = stream.getReader();
@@ -370,10 +439,10 @@ function wrapBunSubprocess(proc: Subprocess<"pipe", "pipe", "pipe">): ProcessHan
 			return proc.signalCode;
 		},
 		exited: proc.exited,
-		writeStdin(text) {
-			const written = proc.stdin.write(text);
-			if (written && typeof (written as any).catch === "function") (written as Promise<unknown>).catch(() => {});
+		type(text) {
+			send(bridge ? `${JSON.stringify({ t: "i", b: Buffer.from(text, "utf8").toString("base64") })}\n` : normalizePipedTerminalInput(text));
 		},
+		...(bridge ? { resize: (cols: number, rows: number) => send(`${JSON.stringify({ t: "r", c: cols, r: rows })}\n`) } : {}),
 		endStdin() {
 			const ended = proc.stdin.end();
 			if (ended && typeof (ended as any).catch === "function") (ended as Promise<unknown>).catch(() => {});
@@ -441,9 +510,9 @@ function wrapPosixDetachedPipe(child: ChildProcessByStdio<Writable, Readable, Re
 			return child.signalCode ?? sig;
 		},
 		exited,
-		writeStdin(text) {
+		type(text) {
 			if (!child.stdin.destroyed && !child.stdin.writableEnded) {
-				child.stdin.write(text);
+				child.stdin.write(normalizePipedTerminalInput(text));
 			}
 		},
 		endStdin() {
@@ -678,11 +747,14 @@ export class TerminalManager {
 
 		const env = sanitizeTerminalEnv(process.env, process.platform);
 
-		const python = this.options.forcePipe ? null : findPython3();
-		const usePty = Boolean(python);
+		const inConsole = process.platform === "win32" && !this.options.forcePipe;
+		const python = this.options.forcePipe || inConsole ? null : findPython3();
+		const usePty = inConsole || Boolean(python);
 		const posixGroup = !usePty && process.platform !== "win32";
 		let proc: ProcessHandle;
-		if (posixGroup) {
+		if (inConsole) {
+			proc = openWindowsConsole([profile.shell, ...(profile.args ?? [])], { cwd, env, cols, rows });
+		} else if (posixGroup) {
 			// Give POSIX piped fallback its own session/PGID so kill()/disposeAll() reaps background children (C3-D4).
 			const child = nodeSpawn(profile.shell, profile.args ?? [], {
 				cwd,
@@ -703,6 +775,7 @@ export class TerminalManager {
 					stdout: "pipe",
 					stderr: "pipe",
 				}),
+				usePty,
 			);
 		}
 
@@ -716,6 +789,7 @@ export class TerminalManager {
 			pty: usePty,
 			alive: true,
 			exitCode: null,
+			...(inConsole ? { windowsBuild: Number(release().split(".")[2]) || 0 } : {}),
 		};
 
 		const session: ManagedSession = {
@@ -788,10 +862,7 @@ export class TerminalManager {
 		const session = this.sessions.get(id);
 		if (!session || !session.info.alive || session.disposed) return;
 		try {
-			const payload = session.pty
-				? `${JSON.stringify({ t: "i", b: Buffer.from(data, "utf8").toString("base64") })}\n`
-				: normalizePipedTerminalInput(data);
-			session.proc.writeStdin(payload);
+			session.proc.type(data);
 		} catch {
 			// Process stdin already closed.
 		}
@@ -800,10 +871,10 @@ export class TerminalManager {
 	resize(id: string, cols: number, rows: number): void {
 		if (typeof id !== "string" || !id) return;
 		const session = this.sessions.get(id);
-		if (!session || !session.info.alive || session.disposed || !session.pty) return;
+		if (!session || !session.info.alive || session.disposed || !session.proc.resize) return;
 		const clamped = clampTerminalSize(typeof cols === "number" ? cols : 80, typeof rows === "number" ? rows : 24);
 		try {
-			session.proc.writeStdin(`${JSON.stringify({ t: "r", c: clamped.cols, r: clamped.rows })}\n`);
+			session.proc.resize(clamped.cols, clamped.rows);
 		} catch {
 			// Process stdin already closed.
 		}

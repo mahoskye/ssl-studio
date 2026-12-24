@@ -129,6 +129,22 @@ function insertBlockIntoMonaco(
 	editor.focus();
 }
 
+/** Lays a template's tab stops over a file that was just made from it, once its text editor is on the screen. */
+export async function tabStopsIn(path: string, body: string): Promise<void> {
+	for (let tries = 0; tries < 40; tries++) {
+		const shown = visibleMonacoEditor();
+		if (shown?.doc.path === path) {
+			const { editor, model } = shown;
+			if (model.getValue() !== snippetAsText(body)) return;
+			const snippets = editor.getContribution("snippetController2") as unknown as { insert(text: string): void } | null;
+			editor.setSelection(model.getFullModelRange());
+			editor.focus();
+			return snippets?.insert(body);
+		}
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+}
+
 export function insertTemplate(template: Template) {
 	if (state.centerView !== "editors" || review()) return notify("Switch to an editable text view to insert a template.");
 	const doc = activeDoc();

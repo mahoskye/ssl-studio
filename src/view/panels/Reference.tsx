@@ -3,6 +3,7 @@
 // (ADR 0003), organized by the published STARLIMS SSL Reference taxonomy
 // (https://mahoskye.github.io/starlims-ssl-reference/) with direct links to
 // full documentation, examples, and conceptual guides.
+import { appMade } from "../editor/appMade";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
 import type { DocFile } from "../../shared/protocol";
 import {
@@ -960,6 +961,7 @@ export function Reference() {
 									{(md) => (
 										/* The server's own Markdown, cleaned like any other: lists of parameters and errors read as lists. */
 										<div
+											ref={appMade}
 											class="md reference-doc"
 											innerHTML={renderReply(md())}
 											onClick={(e) => void followReplyLink(e)}

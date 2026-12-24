@@ -23,7 +23,7 @@ export function closeUnsupported(): string {
 
 const powershell = (script: string) => Bun.spawnSync(["powershell.exe", "-NoProfile", "-Command", script]).stdout.toString();
 
-/** Escapes regex metacharacters so `xdotool search --name "^...$"` matches exact literal titles. */
+/** Escapes regex metacharacters so `xdotool search --name` matches exact literal titles. */
 export function escapeWindowTitleRegex(title: string): string {
 	return title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -58,7 +58,7 @@ export function requestClose(windowId: number): boolean {
 	}
 }
 
-/** Builds the interpolation-free command to locate windows matching `title` (C3-D12). */
+/** Builds the interpolation-free command to locate the windows of the program named `title`, whatever file and folder their titles say before it (C3-D12). */
 export function windowsTitledCommand(title: string, platform: NodeJS.Platform = process.platform): {
 	cmd: string[];
 	env?: Record<string, string>;
@@ -69,17 +69,17 @@ export function windowsTitledCommand(title: string, platform: NodeJS.Platform = 
 				"powershell.exe",
 				"-NoProfile",
 				"-Command",
-				"Get-Process | Where-Object { $_.MainWindowTitle -eq $env:SSL_STUDIO_WINDOW_TITLE } | ForEach-Object { $_.Id }",
+				"Get-Process | Where-Object { $_.MainWindowTitle -eq $env:SSL_STUDIO_WINDOW_TITLE -or $_.MainWindowTitle.EndsWith($env:SSL_STUDIO_WINDOW_ENDING) } | ForEach-Object { $_.Id }",
 			],
-			env: { SSL_STUDIO_WINDOW_TITLE: title },
+			env: { SSL_STUDIO_WINDOW_TITLE: title, SSL_STUDIO_WINDOW_ENDING: ` — ${title}` },
 		};
 	}
 	return {
-		cmd: ["xdotool", "search", "--name", `^${escapeWindowTitleRegex(title)}$`],
+		cmd: ["xdotool", "search", "--name", `(^| — )${escapeWindowTitleRegex(title)}$`],
 	};
 }
 
-/** The ids of the windows with this exact title. */
+/** The ids of the program's windows: this title, or one that ends with it. */
 export function windowsTitled(title: string): number[] {
 	const { cmd, env } = windowsTitledCommand(title);
 	const found = Bun.spawnSync(cmd, env ? { env: { ...process.env, ...env } } : undefined);

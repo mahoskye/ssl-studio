@@ -22,8 +22,11 @@ export function pinnedServer(): string | null {
 /** The language server over its standard streams, asked about one text at a time. `settings` are its `ssl` settings, and `rootUri` a folder on disk, where a test needs some. */
 export function formatter(path: string, settings?: object, rootUri = "file:///ws") {
 	const child = spawn(path, ["--stdio"], { stdio: ["pipe", "pipe", "ignore"] });
+	// A test that ends stops the server, also while something is still on its way to it: no failure of the next test.
+	child.stdin.on("error", () => {});
 	let buffer = Buffer.alloc(0);
 	let next = 0;
+	const told = new Set<(method: string, params: any) => void>();
 	const waiting = new Map<number, (message: any) => void>();
 	const send = (message: object) => {
 		const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...message }));
@@ -40,6 +43,7 @@ export function formatter(path: string, settings?: object, rootUri = "file:///ws
 			buffer = buffer.subarray(head + 4 + length);
 			if (message.id !== undefined && message.method) send({ id: message.id, result: null });
 			else if (message.id !== undefined) waiting.get(message.id)?.(message);
+			else for (const listener of told) listener(message.method, message.params);
 		}
 	});
 	const request = (method: string, params: object) =>
@@ -110,6 +114,8 @@ export function formatter(path: string, settings?: object, rootUri = "file:///ws
 		},
 		/** What the server said of itself when it started. */
 		capabilities: async (): Promise<Record<string, any>> => (await started)?.capabilities ?? {},
+		/** Hears what the server says of its own accord, its findings among it. */
+		hear: (listener: (method: string, params: any) => void) => void told.add(listener),
 		stop: () => void child.kill(),
 	};
 }

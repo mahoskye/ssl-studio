@@ -4,7 +4,7 @@
 // and stage renames — produces one undoable text edit on the plan's Monaco
 // model (ADR 0002). Assistant (Refine, Questions, Spec, Build, Tests) lives
 // cleanly in the Palette panel's Assistant tab so the chart stays unobstructed.
-import ELK from "elkjs/lib/elk.bundled.js";
+import { elk } from "../elk";
 import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { isCatalog, registryTitle, ticketKey, toneOf } from "../../shared/projectDocs";
@@ -210,7 +210,6 @@ export function focusActivePlanFinder(): boolean {
 	return true;
 }
 
-const elk = new ELK();
 
 const NODE_FONT_PX = 13;
 const LABEL_FONT_PX = 12;

@@ -42,24 +42,24 @@ invariants:
 
 | Wave | Feature | Held | Scope & ADRs |
 | --- | --- | --- | --- |
-| `W1` | [Multi-Root](multi-root-workspaces.md) | 2 of 59 | Multi-root workspaces, RO locks, multi-window (0056) |
+| `W1` | [Multi-Root](multi-root-workspaces.md) | 4 of 61 | Multi-root workspaces, RO locks, multi-window (0056) |
 | `W1` | [Debugger & SQL](debugger-and-datasource-runner.md) | 1 of 77 | Pluggable DAP, breakpoints, local SQL runner (0038, 0055) |
 | `W1` | [Settings & Themes](settings-themes-and-customizations.md) | 0 of 68 | Layered settings, Style Profile, themes, starter pack (0053, 0058) |
-| `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | 1 of 61 | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
-| `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | 8 of 76 | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
-| `W2` | [Explorer & Files](explorer-and-workspace-files.md) | 0 of 68 | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |
-| `W2` | [Git & Review](source-control-and-review.md) | 0 of 59 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
+| `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | 10 of 61 | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
+| `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | 10 of 76 | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
+| `W2` | [Explorer & Files](explorer-and-workspace-files.md) | 4 of 68 | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |
+| `W2` | [Git & Review](source-control-and-review.md) | 5 of 64 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
 | `W2` | [Search & Replace](search-and-replace.md) | 1 of 62 | Workspace regex/glob search, safe replace & RO skips (0050) |
 | `W2` | [Local History](local-history-and-snapshots.md) | 1 of 54 | SQLite snapshots, size limits, timeline diff & restore (0052) |
-| `W3` | [Markdown Live](markdown-live-preview-and-inspector.md) | 0 of 64 | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
-| `W3` | [Working Docs](working-documents-tickets-and-exports.md) | 1 of 68 | `project.toml`, tickets/specs/catalogs, imports, DOCX (0012–0031) |
-| `W3` | [CSV & Tables](csv-registries-and-table-editor.md) | 1 of 61 | Lossless text-backed CSV/TSV/TAB grid, registry checks (0019) |
+| `W3` | [Markdown Live](markdown-live-preview-and-inspector.md) | 2 of 64 | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
+| `W3` | [Working Docs](working-documents-tickets-and-exports.md) | 7 of 68 | `project.toml`, tickets/specs/catalogs, imports, DOCX (0012–0031) |
+| `W3` | [CSV & Tables](csv-registries-and-table-editor.md) | 2 of 61 | Lossless text-backed CSV/TSV/TAB grid, registry checks (0019) |
 | `W3` | [Blocks & Graph](blocks-view-and-call-graph.md) | 1 of 64 | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
 | `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | 1 of 69 | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
-| `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | 2 of 66 | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
-| `W4` | [Health & Diag](health-problems-and-output.md) | 2 of 65 | Health, Problems, Output channels, Document Outline (0018, 0047) |
-| `W4` | [Reference](reference-panel-and-read-assist.md) | 0 of 58 | Built-in SSL reference catalog & Read Assist (0003, 0032) |
-| `W4` | [Terminal & Self](integrated-terminal-and-selftest.md) | 0 of 59 | Integrated PTY terminal, system info & IDE self-test (0001) |
+| `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | 3 of 66 | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
+| `W4` | [Health & Diag](health-problems-and-output.md) | 4 of 65 | Health, Problems, Output channels, Document Outline (0018, 0047) |
+| `W4` | [Reference](reference-panel-and-read-assist.md) | 1 of 58 | Built-in SSL reference catalog & Read Assist (0003, 0032) |
+| `W4` | [Terminal & Self](integrated-terminal-and-selftest.md) | 3 of 59 | Integrated PTY terminal, system info & IDE self-test (0001) |
 
 ---
 
@@ -97,12 +97,12 @@ below:
    `src/view/editor/{EditorGroup,CenterTabStrip,FileView,monaco,textmate,languages,languagePicker,semantic,editorKeys,sslComments,sslIndent,regions,hoverPreview,hoverSeverity,schemaHover,tabs,sessionTabs,opener}.*`.
    ADRs: `0002`, `0003`, `0015`, `0029`, `0034–0038`, `0040–0043`, `0045–0048`, `0054`.
 6. **`explorer-and-workspace-files`** (`docs/features/explorer-and-workspace-files.md`):
-   `src/bun/{workspace,atomic,paths,serial}.ts`,
+   `src/bun/{workspace,atomic,paths,serial,fileClipboard}.ts`,
    `src/shared/{paths,fileGlob,fileKind}.ts`,
    `src/view/panels/{Explorer,explorerMenu,explorerMoves}.*`,
    `src/view/{FileMark,fileIcon,FilterBox}.*`. ADRs: `0009`, `0021`, `0050`.
 7. **`source-control-and-review`** (`docs/features/source-control-and-review.md`):
-   `src/bun/git.ts`, `src/shared/{gitStatus,lineDiff}.ts`,
+   `src/bun/git.ts`, `src/shared/{gitStatus,gitRemote,lineDiff}.ts`,
    `src/view/git.ts`, `src/view/panels/{Git,gitTree}.*`,
    `src/view/editor/{Review,reviewFlow,gitMarks}.*`. ADRs: `0022`, `0032`.
 8. **`search-and-replace`** (`docs/features/search-and-replace.md`):
@@ -121,7 +121,7 @@ below:
 11. **`working-documents-tickets-and-exports`** (`docs/features/working-documents-tickets-and-exports.md`):
     `src/bun/{project,docx}.ts`,
     `src/shared/{projectDocs,frontMatter,catalog,manifest,workList,workContext,docChecks,docExport,docTables,adf,ticketImport,ticketBundle,ticketRefs,wikiMarkup,dates}.ts`,
-    `src/view/{project,projectDocs,docAudit,docCheck}.ts`,
+    `src/view/{project,projectDocs,docAudit,docCheck,releaseChecks}.ts`,
     `src/view/panels/{Docs,Rows,RowMenu,rowMoves}.*`.
     ADRs: `0006`, `0008`, `0012–0019`, `0026`, `0030`, `0031`, `0033`, `0051`.
 12. **`csv-registries-and-table-editor`** (`docs/features/csv-registries-and-table-editor.md`):

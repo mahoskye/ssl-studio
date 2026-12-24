@@ -54,7 +54,7 @@ Current color tokens (`studio-dark.json` / `studio-light.json`):
 | Palette | Left rail | SSL templates + kept project snippets with live code preview (`36%` height) |
 | Reference | Left rail | Searchable STARLIMS built-in functions, classes, keywords + rendered Markdown |
 | Search | Left rail | Workspace text search + regex/case/word toggles + inline replace preview |
-| Source Control | Left rail | Branch, commit box (`Ctrl+Enter`), stage/unstage/discard, Git Compare diff |
+| Source Control | Left rail | Branch, Publish/Pull/Push, commit box (`Ctrl+Enter`), stage/unstage/discard, diff |
 | Local History | Left rail | Per-file save timeline snapshots opening into `ReviewView` restore diff |
 | Health | Left (movable) | 6 sections: Project, Work checks, Registries, Size limits, Procedures, Findings |
 | Agent | Right (movable) | `opencode` status, local model selector, 6-step `Tidy`, starters, kept prompts |

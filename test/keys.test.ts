@@ -61,7 +61,11 @@ describe("what a key press is called", () => {
 		expect(shellKeysLabel("go-back", {}, true)).toBe("Ctrl+-");
 		expect(shellKeysLabel("zoom-out", {}, true)).toBe("Cmd+-");
 		expect(shellKeysLabel("close", { "ctrl+w": "", "alt+q": "close" }, true)).toBe("Alt+Q");
-		expect(shellKeysLabel("close", { "ctrl+w": "" }, false)).toBe("");
+		expect(shellKeysLabel("close", { "ctrl+w": "", "ctrl+f4": "" }, false)).toBe("");
+		// The keys VS Code has on Windows; on a Mac they are none, or type a letter.
+		expect(shellKeysLabel("close", {}, false)).toBe("Ctrl+W, Ctrl+F4");
+		expect(shellKeysLabel("format", {}, false)).toBe("Ctrl+Shift+I, Alt+Shift+F");
+		expect(shellKeysLabel("format", {}, true)).toBe("Cmd+Shift+I");
 		expect(defaultKeysForPlatform(true)["cmd+-"]).toBe("zoom-out");
 	});
 

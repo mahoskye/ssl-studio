@@ -6,6 +6,7 @@
 // Help) with cascading submenus so every top-level menu fits cleanly without
 // scrolling. Every leaf holds what is already a command here or in the text
 // editor: a menu is a way to find a command, not a second place to keep one.
+import { OS } from "./osWords";
 import { leadingTemplateLines } from "./frontMatter";
 import { baseName, dirName, relativeTo } from "./paths";
 import { matchesOn, REGEX_MAX_LINE_LENGTH } from "./searchPattern";
@@ -59,7 +60,11 @@ export const MENU_BAR: BarMenu[] = [
 		entries: [
 			forFolder("New untitled file", "new-untitled"),
 			forFolder("New file…", "new-file"),
-			sub("New Document", [
+			sub("New", [
+				forFolder("New script…", "new-script"),
+				forFolder("New data source…", "new-data-source"),
+				forFolder("New class…", "new-class"),
+				"separator",
 				forFolder("New ticket…", "new-ticket"),
 				forFolder("New spec…", "new-spec"),
 				forFolder("New plan…", "new-plan"),
@@ -132,9 +137,9 @@ export const MENU_BAR: BarMenu[] = [
 			sub("File Actions", [
 				forFolder("New folder…", "new-folder"),
 				forFolder("Rename…", "rename-file"),
-				forFolder("Move to trash…", "trash-file"),
+				forFolder(`${OS.moveToBin}…`, "trash-file"),
 				"separator",
-				forFolder("Reveal in File Manager", "reveal-in-file-manager"),
+				forFolder(`Reveal in ${OS.fileManager}`, "reveal-in-file-manager"),
 			]),
 			sub("Copy Path", [
 				forFile("Copy path", "copy-path"),
@@ -510,6 +515,9 @@ export const MUTATING_MENU_COMMANDS: ReadonlySet<string> = new Set([
  */
 export const WORKSPACE_MUTATING_MENU_COMMANDS: ReadonlySet<string> = new Set([
 	"new-file",
+	"new-script",
+	"new-data-source",
+	"new-class",
 	"new-folder",
 	"rename-file",
 	"trash-file",

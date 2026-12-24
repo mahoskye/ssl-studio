@@ -2175,7 +2175,10 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 							flush();
 							expect(loadCount).toBe(1);
 							const bridge = graphBridgeMod.activeGraphBridge()!;
-							bridge.focusTarget(`${scriptA}#`);
+							// By the name the graph itself gives it, as every caller has it: a path is written another way on Windows.
+							const drawn = () => bridge.targets().find((each) => each.label.includes("Alpha"));
+							await waitUntil(() => Boolean(drawn()));
+							bridge.focusTarget(drawn()!.id);
 							flush();
 							expect(bridge.filterMode()).toBe("around");
 
@@ -2484,7 +2487,7 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 
 			const linkRoot = join(tmpBase, "link-ws");
 			let hasSymlink = false;
-			if (process.platform !== "win32") {
+			{
 				symlinkSync(realRoot, linkRoot, "dir");
 				hasSymlink = true;
 			}

@@ -1,6 +1,7 @@
 // Deterministic backend, SQLite, tool/frame, pairwise, and pure-logic assurance tests
 // for Agent Integration & Tidy (docs/features/agent-integration-and-tidy.md).
 // Never invokes live paid providers or reads ~/.config/opencode/service.json (AGENTS.md).
+import { removeFolder } from "./removeFolder";
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -27,6 +28,7 @@ import {
 	composerSend,
 	createContextAccumulator,
 	cutNote,
+	turnNote,
 	decideModel,
 	groupModels,
 	hashContextText,
@@ -35,12 +37,13 @@ import {
 	Turns,
 	USE_IT,
 } from "../src/view/agent/logic";
+import { canLink } from "./machine";
 
 const rootTmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-agent-assurance-")));
 const FAKE_BIN = [process.execPath, join(import.meta.dir, "fake-opencode.ts")];
 
 afterAll(() => {
-	rmSync(rootTmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+	removeFolder(rootTmp);
 });
 
 function makeHost(notices: { kind: string; text: string }[] = []): Host {
@@ -1065,6 +1068,10 @@ describe("Pairwise Matrix #2 & Pure Agent Logic — Context Budget, Unified Diff
 		expect(composerSend("  check EQ-01  ", true)).toEqual({ send: null, draft: "  check EQ-01  ", why: NOT_SENT });
 		expect(composerSend("  check EQ-01  ", false)).toEqual({ send: "check EQ-01", draft: "" });
 
+		// The line under a reply: a stopped one has no count of tokens, and does not say it was interrupted as well.
+		expect(turnNote("succeeded", { tokens: { input: 120, output: 40 }, cost: 0.02 })).toBe("succeeded · 120 in / 40 out tokens, cost 0.02");
+		expect(turnNote("stopped by you", { tokens: { input: 0, output: 0 }, error: "Step interrupted" })).toBe("stopped by you");
+		expect(turnNote("failed", { error: "no such model" })).toBe("failed · no such model");
 		// cutNote & groupModels & decideModel (REQ-03, REQ-04).
 		expect(cutNote(false, true)).toBeNull();
 		expect(cutNote(true, true)).toContain("most likely the start");
@@ -1395,7 +1402,7 @@ describe("Cycle 3 Adversarial QA Backend Ratchets (C3-01..C3-04, C3-06..C3-09, C
 		}
 	});
 
-	test("[C3-02][CTR-08][ERR-10][REQ-07][REQ-15] WorkspaceCollection.read refuses .git metadata directly, via symlink, and after close()", async () => {
+	test.skipIf(!canLink)("[C3-02][CTR-08][ERR-10][REQ-07][REQ-15] WorkspaceCollection.read refuses .git metadata directly, via symlink, and after close()", async () => {
 		const repo = join(rootTmp, "c3-02-git-read");
 		mkdirSync(join(repo, ".git"), { recursive: true });
 		mkdirSync(join(repo, "src"), { recursive: true });

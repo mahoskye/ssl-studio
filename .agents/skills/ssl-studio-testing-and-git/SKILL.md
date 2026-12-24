@@ -13,9 +13,15 @@ Run all three checks before declaring any code change complete:
 
 ```bash
 node node_modules/typescript/bin/tsc --noEmit -p .
-~/.hutch/toolchains/bun/1.4.4/linux-x64/bun test   # or `bun test` if PATH bun is 1.4.4+
+~/.hutch/toolchains/bun/1.4.4/linux-x64/bun scripts/test.ts   # all tests, each file in its own process; parts of file names after it run those alone
 node node_modules/vite/bin/vite.js build
 ```
+
+Ask in a test for what it needs (`test/machine.ts`: links, a folder that takes no new file), not for a system. Leave no test out and let none return early: `scripts/test.ts` counts a test that did not run as failed. Where a system lacks the thing, ask what holds there instead (ADR 0071). Do not call a set clean from plain `bun test`: files share a process there, in an order Bun picks for each machine, and one that replaces a module breaks the next.
+
+On Windows run them in the VM (`tools/windows-vm/README.md`), on macOS with
+`tools/macos/check.sh` and a private repository: it sends the working tree to
+GitHub, so ask first where that is not settled.
 
 When `test/breaks.test.ts` says that a break no longer fits, the code it was written for has changed: look at the entry in `test/breaks.ts` again, then run `bun scripts/breaks.ts --changed` (ADR 0061, `ssl-studio-qa`).
 
@@ -34,6 +40,11 @@ Several regression tests inspect panel source files directly to guard critical s
   - `test/pass4MainLowsSearchGit.test.ts`, `test/r1bSettingsHistoryHost.test.ts`, `test/bun.test.ts`: Preserve `MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024`, `${time}-${seq}` snapshot IDs, `KEEP_LARGE = 5`, `record()` boolean return, and `keep()` rejection on unwritable base.
 - **`src/view/style.css` & `src/view/icons.ts`**
   - `test/r9cCssLayoutA11y.test.ts` and icon/theme tests verify CSS tokens, focus rules, and Codicon integrity.
+
+## Driving the Desktop Window on Linux
+
+- Send keys and clicks to the app in a nested display, not on the desktop someone works at: `Xephyr :77 -no-host-grab`, with `DISPLAY=:77`, its own `XDG_*` folders and `dbus-run-session`, and `kwin_x11` in it as window manager. A start that hangs while it holds the display then stops that window and nothing else ([open findings](../../../docs/qa/FINDINGS.md)).
+- Give every such run a time limit. `xdotool windowactivate --sync` waits without one.
 
 ## ADRs & Documentation Tables (ADR 0008)
 

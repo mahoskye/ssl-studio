@@ -106,8 +106,26 @@ function inline(text: string): string {
 		.join("");
 }
 
+/**
+ * The items of a list that are open, outermost first: the number an item has, and 0 for a bullet. The wiki numbers a
+ * list itself; written out as "1." each, "criterion 2" in a comment has no item to point at.
+ */
+type OpenItems = number[];
+
+/** The mark of an item, set in under the items it stands in: a number of two digits takes a column more. */
+function itemMark(marks: string, open: OpenItems): string {
+	const depth = marks.length - 1;
+	const numbered = marks[depth] === "#";
+	while (open.length < depth) open.push(marks[open.length] === "#" ? 1 : 0);
+	const last = open[depth] ?? 0;
+	open.length = depth;
+	const indent = open.reduce((width, n) => width + (n ? `${n}. `.length : 2), 0);
+	open.push(numbered ? last + 1 : 0);
+	return `${" ".repeat(indent)}${numbered ? `${last + 1}.` : "-"} `;
+}
+
 /** One line that is not code, its marks turned into Markdown's. `top` is the largest heading the text uses. */
-function line(text: string, top: number): string {
+function line(text: string, top: number, open: OpenItems): string {
 	const heading = /^h([1-6])\.\s+(.*)$/.exec(text);
 	// Under a ticket's own headings: the largest heading a description uses is the document's third level, and the
 	// others keep their distance from it.
@@ -116,16 +134,8 @@ function line(text: string, top: number): string {
 	if (/^-{4,}\s*$/.test(text)) return "\n---\n";
 	// Fewer dashes, or a line of "=", are words there, and under a line of words Markdown would make a heading of it.
 	if (/^(?:-{1,3}|=+)\s*$/.test(text)) return `\\${text}`;
-	const numbered = /^(#+)\s+(.*)$/.exec(text);
-	if (numbered) return `${"   ".repeat(numbered[1]!.length - 1)}1. ${inline(numbered[2]!)}`;
-	const mixed = /^([*#]{2,})\s+(.*)$/.exec(text);
-	if (mixed && mixed[1]!.includes("*") && mixed[1]!.includes("#")) {
-		const last = mixed[1]![mixed[1]!.length - 1];
-		const indent = "  ".repeat(mixed[1]!.length - 1);
-		return last === "#" ? `${indent}1. ${inline(mixed[2]!)}` : `${indent}- ${inline(mixed[2]!)}`;
-	}
-	const bullet = /^(\*+|-{2,})\s+(.*)$/.exec(text);
-	if (bullet) return `${"  ".repeat(bullet[1]!.length - 1)}- ${inline(bullet[2]!)}`;
+	const item = ITEM.exec(text);
+	if (item) return `${itemMark(item[1]!, open)}${inline(item[2]!)}`;
 	const quoted = /^bq\.\s+(.*)$/.exec(text);
 	if (quoted) return `> ${inline(quoted[1]!)}`;
 	// A table's heading row: "||a||b||" is "| a | b |" with the rule Markdown wants under it.
@@ -136,6 +146,8 @@ function line(text: string, top: number): string {
 	}
 	return inline(text);
 }
+
+const ITEM = /^([*#]+|-{2,})\s+(.*)$/;
 
 /** A text in wiki markup as Markdown: its blocks of code fenced and left as written, its other lines' marks changed. */
 export function wikiToMarkdown(text: string): string {
@@ -151,14 +163,20 @@ export function wikiToMarkdown(text: string): string {
 		if (out.length && out[out.length - 1] !== "") out.push("");
 	};
 	let quoting = false;
+	const open: OpenItems = [];
+	let blank = false;
 	const plain = (part: string) => {
 		for (const raw of part.split("\n")) {
+			// Words after a blank line, and a heading, end a list. A line of words straight under an item is of the item.
+			const words = raw.trim() !== "" && !ITEM.test(raw);
+			if (words && (blank || /^h[1-6]\.\s/.test(raw))) open.length = 0;
+			blank = raw.trim() === "";
 			// "{quote}" opens and closes a quotation, on a line of its own or around one.
 			const pieces = raw.split(/\{quote\}/i);
 			pieces.forEach((piece, index) => {
 				if (index > 0) quoting = !quoting;
 				if (pieces.length > 1 && !piece.trim()) return;
-				const said = line(piece, top);
+				const said = line(piece, top, open);
 				put(
 					quoting
 						? said

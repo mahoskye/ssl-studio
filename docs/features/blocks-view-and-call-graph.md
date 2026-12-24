@@ -142,6 +142,7 @@ Append-only log of changes from the initial design.
 | `2026-12-06` | Cycle 2 ratchet | D1-D13,P2,P3 | Reset, portaled Finder+scroll/RO, pill AA, Edit->Find, reactive caps, SVG/RO/races, Solid2. |
 | `2026-12-14` | Cycle 3 ratchet | C3-BG-01..12,Q1 | Epoch guards, reset, edit conflict, proto, MR names, IME, Mac keys, MD, focus, stale pill. |
 | `2026-12-16` | ADR 0060 | Fallback views | Blocks and Call Graph are built only from the pinned server's own tree and graph. |
+| `2026-12-23` | Back to the graph | Another procedure | Back shows the procedure the graph was left from. |
 
 ---
 

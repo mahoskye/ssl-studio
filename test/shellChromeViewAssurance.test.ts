@@ -365,11 +365,12 @@ const {
 	state,
 	workspaceKey,
 } = await import("../src/view/state");
-const { defaultKeysForPlatform, installKeys, keysFor, keysShownFor, moveActiveSidePanel, onOpenMenu, openMenu, openRecentCommand, resolveCommandKey, runCommand } = await import("../src/view/commands");
+const { commands, defaultKeysForPlatform, installKeys, keysFor, keysShownFor, moveActiveSidePanel, onOpenMenu, openMenu, openRecentCommand, resolveCommandKey, runCommand } = await import("../src/view/commands");
 const { effectiveKeys } = await import("../src/view/keys");
 const { markdownKeysLabel } = await import("../src/view/editor/editorKeys");
-const { getOutlineMemory, getPlanPaletteMemory, narrowHosted, panelOn, PANELS, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, sideOf, toggleSide } = await import("../src/view/panels/registry");
+const { getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, layoutResets, loadOutlineMemory, narrowHosted, outlineOpensHere, panelOn, PANELS, railPanels, resetOutlineActive, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setTight, sideOf, toggleSide } = await import("../src/view/panels/registry");
 const { canGo, goAlong, noteCursor, parseViewKey, resetNavigationTrail, useNavigation } = await import("../src/view/navigation");
+const { graphFocusId, registerGraphBridge, setGraphFocusId, setGraphHas } = await import("../src/view/graph/graphBridge");
 const { anyMenuOpen, Modal, ROW_MENU_MODAL_KEYS, setFocusFallback } = await import("../src/view/modal");
 const { chooseFromMenu, createPointerTracker, RowMenu, rowMenuOpen, stepKeptMenuKey } = await import("../src/view/panels/RowMenu");
 const { attachTabStripResizeObserver, CenterTabStrip, centerTabCloseMenuEntry, nextTabStripIndex, reviewedTargetPathFor } = await import("../src/view/editor/CenterTabStrip");
@@ -1230,6 +1231,76 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 			flush();
 			expect(snapshot(state).centerView).toBe("settings");
 		} finally {
+			dispose();
+		}
+	});
+
+	test("[REQ-11] Back to the call graph shows what it was narrowed to when it was left, and all of it where it was not", async () => {
+		// The names have the signs in them that separate the parts of a view.
+		const first = "/ws/nav/a|b.ssl#Walk";
+		const second = "/ws/nav/a.ssl#Other";
+		const dispose = createRoot((d) => {
+			useNavigation();
+			return d;
+		});
+		// The graph, as far as going back asks of it.
+		const asked: (string | null)[] = [];
+		const stop = registerGraphBridge({
+			focusTarget: (id: string | null) => {
+				asked.push(id);
+				setGraphFocusId(id);
+			},
+		} as any);
+		try {
+			setState((s) => {
+				s.workspace = { root: "/ws/graphnav", name: "nav", folders: [{ path: "/ws/graphnav", name: "nav" }] } as any;
+				s.groups = [{ tabs: ["/ws/graphnav/a.ssl"], active: "/ws/graphnav/a.ssl", mode: "text" } as any];
+				s.activeGroup = 0;
+				s.settings.layout.right = false;
+				s.centerView = "graph";
+			});
+			flush();
+			const settle = async () => {
+				flush();
+				await new Promise((r) => setTimeout(r, 70));
+			};
+			await settle();
+			setGraphFocusId(first);
+			await settle();
+			setGraphFocusId(second);
+			await settle();
+			setState((s) => { s.centerView = "settings"; });
+			await settle();
+
+			await goAlong(-1);
+			await settle();
+			expect(snapshot(state).centerView).toBe("graph");
+			expect(graphFocusId()).toBe(second);
+			await goAlong(-1);
+			await settle();
+			expect(asked.at(-1)).toBe(first);
+			await goAlong(-1);
+			await settle();
+			expect(asked.at(-1)).toBeNull();
+
+			// A procedure that was renamed since is no place any more: passed over, both ways.
+			await goAlong(1);
+			await settle();
+			await goAlong(1);
+			await settle();
+			expect(graphFocusId()).toBe(second);
+			setGraphHas((id) => id !== first);
+			asked.length = 0;
+			await goAlong(-1);
+			await settle();
+			expect(asked).toEqual([null]);
+			await goAlong(1);
+			await settle();
+			expect(asked).toEqual([null, second]);
+		} finally {
+			setGraphHas(null);
+			(stop as any)?.();
+			setGraphFocusId(null);
 			dispose();
 		}
 	});
@@ -2377,6 +2448,192 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 		expect(reviewedTargetPathFor({ compare: true, path: "src/Rule.ssl" }, "/ws/A")).toBeNull();
 	});
 
+	// Seen in the window by the self-test (`frameMoved` in src/view/selftest.ts): this keeps the two rules it rests on.
+	test("[REQ-01] the frame of the app holds what is placed in it, and does not scroll", () => {
+		const frame = /\n\.app \{\n([^}]*)\}/.exec(readSrc("src/view/style.css"))![1]!.replace(/\/\*[^]*?\*\//g, "");
+		expect(frame).toMatch(/\bposition: relative;/);
+		// "hidden" hides what sticks out, and still scrolls to it when a script asks.
+		expect(frame).toMatch(/\boverflow: clip;/);
+	});
+
+	test("[REQ-03] the buttons of the panels keep their places whatever is in front", () => {
+		const was = snapshot(state).centerView;
+		const rail = () => (["left", "right"] as const).map((side) => railPanels(side).map((p) => p.id));
+		setState((s) => { s.centerView = "settings"; });
+		flush();
+		const without = rail();
+		expect(isPanelAvailable("palette")).toBe(false);
+		setState((s) => { s.centerView = "graph"; });
+		flush();
+		expect(isPanelAvailable("palette")).toBe(true);
+		expect(rail()).toEqual(without);
+		expect(without.flat().toSorted()).toEqual(PANELS.map((p) => p.id).toSorted());
+		setState((s) => { s.centerView = was; });
+		flush();
+	});
+
+	test("[REQ-03] a document opens without its panel where the two panels would leave it no room, and the panel still opens when asked", () => {
+		const was = snapshot(state);
+		const path = canonical("/ws/tight/Note.md");
+		documents.set(path, { path, model: { getLanguageId: () => "markdown", isDisposed: () => false, getValue: () => "" } } as any);
+		setState((s) => {
+			s.workspace = { root: "/ws/tight", name: "tight" } as any;
+			s.groups = [{ tabs: [path], active: path } as any];
+			s.activeGroup = 0;
+			s.centerView = "editors";
+		});
+		resetOutlineActive();
+		flush();
+		try {
+			expect(outlineOpensHere()).toBe(true);
+			setTight(true);
+			flush();
+			expect(outlineOpensHere()).toBe(false);
+			recordOutlineActive(true);
+			expect(outlineOpensHere()).toBe(true);
+		} finally {
+			setTight(false);
+			resetOutlineActive();
+			documents.delete(path);
+			setState((s) => { s.workspace = was.workspace; s.groups = was.groups; s.activeGroup = was.activeGroup; s.centerView = was.centerView; });
+			flush();
+		}
+	});
+
+	test("[REQ-03][KNOB-03] a reset of the layout is not taken for closing the document's panel by hand", () => {
+		const was = snapshot(state);
+		setState((s) => {
+			s.workspace = { root: "/ws/reset", name: "reset" } as any;
+			s.settings.layout.right = true;
+			s.rightView = "objects";
+		});
+		flush();
+		// What the app does when the panel's side closes: it remembers that it was closed.
+		const dispose = createRoot((d) => {
+			createEffect(
+				() => state.settings.layout.right,
+				(open) => {
+					if (!open) recordOutlineActive(false);
+				},
+			);
+			return d;
+		});
+		const resets = layoutResets();
+		try {
+			runCommand("reset-layout");
+			flush();
+			expect(getOutlineMemory().active).toBe(true);
+			// And the app is told to look again at what opens by itself.
+			expect(layoutResets()).toBe(resets + 1);
+		} finally {
+			dispose();
+			resetOutlineActive();
+			setState((s) => { s.workspace = was.workspace; s.rightView = was.rightView; s.settings.layout = structuredClone(was.settings.layout); });
+			flush();
+		}
+	});
+
+	test("[REQ-05] the theme has a command, found by what it is called", () => {
+		expect(commands.filter((c) => /theme/i.test(c.label)).map((c) => c.id)).toEqual(["color-theme"]);
+	});
+
+	test("[REQ-03][KNOB-06] code opens alone, a document with its panel; the outline comes beside code once it was asked for", () => {
+		const was = snapshot(state);
+		const put = (name: string, language: string) => {
+			const path = canonical(`/ws/alone/${name}`);
+			const model = { getLanguageId: () => language, isDisposed: () => false, getValue: () => "" };
+			documents.set(path, { path, model } as any);
+			setState((s) => { s.groups = [{ tabs: [path], active: path } as any]; s.activeGroup = 0; s.centerView = "editors"; });
+			flush();
+			return outlineOpensHere();
+		};
+		setState((s) => { s.workspace = { root: "/ws/alone", name: "alone" } as any; });
+		flush();
+		resetOutlineActive();
+		expect([put("Lots.ssl", "ssl"), put("Note.md", "markdown"), put("data.json", "json")]).toEqual([false, true, false]);
+		recordOutlineActive(true);
+		expect(put("Lots.ssl", "ssl")).toBe(true);
+		loadOutlineMemory("/ws/alone");
+		expect(outlineOpensHere()).toBe(true);
+		resetOutlineActive();
+		expect(outlineOpensHere()).toBe(false);
+		for (const name of ["Lots.ssl", "Note.md", "data.json"]) documents.delete(canonical(`/ws/alone/${name}`));
+		setState((s) => { s.workspace = was.workspace; s.groups = was.groups; s.activeGroup = was.activeGroup; s.centerView = was.centerView; });
+		flush();
+	});
+
+	test("[REQ-12] Close tab closes the call graph in front, and leaves the file behind it open", async () => {
+		const file = canonical("/ws/A/src/Behind.ssl");
+		const was = snapshot(state);
+		setState((s) => {
+			s.workspace = { root: "/ws/A", name: "A" } as any;
+			s.groups = [{ tabs: [file], active: file } as any];
+			s.activeGroup = 0;
+			s.centerView = "graph";
+		});
+		flush();
+		runCommand("close");
+		await new Promise((r) => setTimeout(r, 20));
+		flush();
+		expect([state.centerView, state.groups[0]!.tabs.length]).toEqual(["editors", 1]);
+		setState((s) => { s.workspace = was.workspace; s.groups = was.groups; s.activeGroup = was.activeGroup; s.centerView = was.centerView; });
+		flush();
+	});
+
+	test("[REQ-12] Close tab leaves the review in front as Esc does, and does not touch the file behind it", async () => {
+		const { openReview, currentReviewSync } = await import("../src/view/editor/Review");
+		const file = canonical("/ws/A/src/Behind.ssl");
+		const was = snapshot(state);
+		setState((s) => {
+			s.workspace = { root: "/ws/A", name: "A" } as any;
+			s.groups = [{ tabs: [file], active: file } as any];
+			s.activeGroup = 0;
+			s.centerView = "editors";
+			s.dirty[file] = true;
+		});
+		flush();
+		let rejected = 0;
+		await openReview({ title: "Agent proposal", path: file, original: "a", proposed: "b", language: "ssl", effect: "", onAccept: () => {}, onReject: () => void rejected++ } as any);
+		flush();
+		runCommand("close");
+		await new Promise((r) => setTimeout(r, 20));
+		flush();
+		expect([currentReviewSync(), rejected, state.groups[0]!.tabs]).toEqual([null, 1, [file]]);
+		setState((s) => { s.workspace = was.workspace; s.groups = was.groups; s.activeGroup = was.activeGroup; s.centerView = was.centerView; delete s.dirty[file]; });
+		flush();
+	});
+
+	test("[REQ-12] closing a file whose editor had the keyboard gives it to the editor in front; a panel that has it keeps it", async () => {
+		const { closeTab, focusRequest } = await import("../src/view/state");
+		const [a, b] = [canonical("/ws/A/src/A.ssl"), canonical("/ws/A/src/B.ssl")];
+		const was = snapshot(state);
+		const page = (globalThis as any).document;
+		const had = Object.getOwnPropertyDescriptor(page, "activeElement");
+		const asked: string[] = [];
+		const stop = focusRequest.listen((target) => asked.push(target));
+		const closeWith = async (active: unknown) => {
+			Object.defineProperty(page, "activeElement", { configurable: true, writable: true, value: active });
+			setState((s) => { s.groups = [{ tabs: [a], active: a } as any, { tabs: [b], active: b } as any]; s.activeGroup = 1; });
+			flush();
+			asked.length = 0;
+			await closeTab(b, 1);
+			await new Promise((r) => setTimeout(r, 5));
+			expect(state.groups.length).toBe(1);
+			return [...asked];
+		};
+		try {
+			expect(await closeWith(page.body)).toEqual(["editor"]);
+			expect(await closeWith({ isConnected: false })).toEqual(["editor"]);
+			expect(await closeWith({ isConnected: true })).toEqual([]);
+		} finally {
+			stop();
+			if (had) Object.defineProperty(page, "activeElement", had);
+			else delete page.activeElement;
+			setState((s) => { s.groups = was.groups; s.activeGroup = was.activeGroup; });
+			flush();
+		}
+	});
+
 	test("[REQ-06][REQ-10][REQ-12][KNOB-09] C3-13 & C3-Q1 Option A: dynamic shortcut hints honor keymap overrides and macOS Cmd vs physical Ctrl labels", () => {
 		const origPlatform = (globalThis as any).navigator.platform;
 		try {
@@ -2387,13 +2644,13 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 			expect(keysFor("save")).toBe("Ctrl+S");
 			expect(keysFor("go-back")).toContain("Alt+");
 			expect(statusBarGoToLineTitle()).toBe("Go to a line (Ctrl+G in the editor)");
-			expect(centerTabCloseMenuEntry().keys).toBe("Ctrl+W");
+			expect(centerTabCloseMenuEntry().keys).toBe("Ctrl+W, Ctrl+F4");
 			expect(editorGroupShortcutTooltips()).toEqual({
-				closeKeys: "Ctrl+W",
-				closeTitle: "Close (Ctrl+W)",
+				closeKeys: "Ctrl+W, Ctrl+F4",
+				closeTitle: "Close (Ctrl+W, Ctrl+F4)",
 				liveTitle: "Live Preview while editing (Ctrl+E toggles Live and Read)",
 				readTitle: "Finished reading view (Ctrl+E toggles Live and Read)",
-				formatTitle: "Format document (Ctrl+Shift+I)",
+				formatTitle: "Format document (Ctrl+Shift+I, Alt+Shift+F)",
 			});
 			expect(boxContextKey("copy")).toBe("Ctrl+C");
 			const linuxFilter = filterMenuItem(filterToggle(() => "", () => {}));

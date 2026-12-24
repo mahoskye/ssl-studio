@@ -132,7 +132,7 @@ export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select
 
 /**
  * Applies standard Markdown inline formatting shortcuts (`Ctrl+B`, `Ctrl+I`, `Ctrl+K`,
- * `Ctrl+L`, `Ctrl+Shift+X`, ``Ctrl+` ``, `Ctrl+Alt+H`) directly inside a table cell or
+ * `Ctrl+L`, `Ctrl+Shift+X`, `Ctrl+Alt+H`) directly inside a table cell or
  * callout body `<textarea>`, firing an `input` event so changes commit immediately.
  */
 export function applyMarkdownFormatToTextarea(el: HTMLTextAreaElement, actionId: string): boolean {

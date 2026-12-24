@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse } from "node:path";
 import { formatDocument, loadProjectPrettierConfig } from "../src/bun/format";
 import { isFenceClose, parseFenceOpen, scanQuotePrefix, stripQuotePrefix } from "../src/shared/codeTokens";
 import {
@@ -301,10 +301,8 @@ describe("R2B: bun/format & shared/format", () => {
 		const dir = mkdtempSync(join(tmpdir(), "ssl-studio-r2b-root-"));
 		try {
 			writeFileSync(join(dir, ".prettierrc.json"), JSON.stringify({ semi: false }));
-			// With root `/` on POSIX, files inside tmpdir are still inside root.
-			if (process.platform !== "win32") {
-				expect(loadProjectPrettierConfig(join(dir, "app.js"), "/")).toEqual({ semi: false });
-			}
+			// In a workspace that is a whole drive (`/`, `C:\\`), files inside tmpdir are still inside it.
+			expect(loadProjectPrettierConfig(join(dir, "app.js"), parse(dir).root)).toEqual({ semi: false });
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

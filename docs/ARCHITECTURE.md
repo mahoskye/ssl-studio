@@ -201,7 +201,8 @@ project's (`project.toml`), what the IDE saved for the workspace.
 
 ## Testing
 
-- `bun test` for the Bun side and pure UI logic.
+- `bun scripts/test.ts` for the Bun side and pure UI logic. A test that did not
+  run counts as failed.
 - Fixtures are SSL written for this repository, plus examples from the public
   style guide and reference site. Never work code.
 - The round-trip property for blocks mode runs over every fixture.

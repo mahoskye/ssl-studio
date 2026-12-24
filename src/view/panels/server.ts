@@ -2,7 +2,7 @@
 // on why it has nothing to show and what to do about it.
 import { redactSecrets } from "../../shared/redact";
 import { lspAnswering } from "../lsp/session";
-import { state } from "../state";
+import { activeDoc, state } from "../state";
 
 /** Why the language server cannot answer just now, and what to do; "" while it is running. */
 export function serverDown(): string {
@@ -20,6 +20,9 @@ export function serverDown(): string {
 export function serverSilent(): string {
 	return state.lsp.state === "running" && !lspAnswering() ? "The language server is not answering. Click “LSP not answering” in the status bar to restart it." : "";
 }
+
+/** The file in front is a script, and the server that would check it is down or silent: that it has no problems is not known. */
+export const frontUnchecked = () => Boolean(serverDown() || serverSilent()) && activeDoc()?.model.getLanguageId() === "ssl";
 
 /**
  * What the outline of an SSL file says while it has no rows to show. The server comes first: one that is down or

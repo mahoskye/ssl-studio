@@ -1,5 +1,6 @@
 // What the Explorer offers for a file or a folder, and what it refuses. Pure,
 // so it can be tested.
+import { OS } from "../../shared/osWords";
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { dirName, isInside, relativeTo } from "../../shared/paths";
 
@@ -10,14 +11,15 @@ export const NEW_FOLDER = "New folder";
 export const FIND_IN_FOLDER = "Find in folder…";
 export const RENAME = "Rename";
 /** One wording for the menu, the confirmation and its button. */
-export const TRASH = "Move to trash";
+export const TRASH = OS.moveToBin;
 export const CUT = "Cut";
 export const COPY = "Copy";
 export const PASTE = "Paste";
 export const COPY_PATH = "Copy path";
 export const COPY_RELATIVE = "Copy path in the project";
 export const COPY_NAME = "Copy name";
-export const REVEAL_IN_FILE_MANAGER = "Reveal in File Manager";
+export const REVEAL_IN_FILE_MANAGER = `Reveal in ${OS.fileManager}`;
+export const OPEN_IN_TERMINAL = "Open in terminal";
 export const SCHEMA_FROM_SQL = "Generate / sync schema doc from SQL…";
 export const OPEN_GOVERNING_DOC = "Open governing doc…";
 export const ATTACH_TO_AGENT = "Attach to Agent";
@@ -41,6 +43,7 @@ export type Action =
 	| typeof COPY_RELATIVE
 	| typeof COPY_NAME
 	| typeof REVEAL_IN_FILE_MANAGER
+	| typeof OPEN_IN_TERMINAL
 	| typeof SCHEMA_FROM_SQL
 	| typeof OPEN_GOVERNING_DOC
 	| typeof ATTACH_TO_AGENT
@@ -107,13 +110,13 @@ export function menuEntriesFor(
 				: "Mark as Read-Only";
 		entries.push(item(TOGGLE_FOLDER_READONLY, toggleLabel));
 		entries.push(item(RENAME_FOLDER_LABEL));
-		entries.push("separator", item(COPY_PATH), item(REVEAL_IN_FILE_MANAGER));
+		entries.push("separator", item(COPY_PATH), item(REVEAL_IN_FILE_MANAGER), item(OPEN_IN_TERMINAL));
 		if (wf.canRemove) entries.push("separator", item(REMOVE_FOLDER_FROM_WORKSPACE));
 		return entries;
 	}
 	if (holdsRoot(root, path)) {
 		if (readOnly) {
-			return [item(FIND_IN_FOLDER), "separator", item(COPY_PATH), item(REVEAL_IN_FILE_MANAGER)];
+			return [item(FIND_IN_FOLDER), "separator", item(COPY_PATH), item(REVEAL_IN_FILE_MANAGER), item(OPEN_IN_TERMINAL)];
 		}
 		return [
 			item(NEW_FILE, "New file…"),
@@ -124,6 +127,7 @@ export function menuEntriesFor(
 			"separator",
 			item(COPY_PATH),
 			item(REVEAL_IN_FILE_MANAGER),
+			item(OPEN_IN_TERMINAL),
 		];
 	}
 	const clipGroup: MenuEntry[] = readOnly
@@ -134,11 +138,12 @@ export function menuEntriesFor(
 		children: [item(COPY_PATH), item(COPY_RELATIVE), item(COPY_NAME)],
 	};
 	const revealItem = item(REVEAL_IN_FILE_MANAGER);
+	const terminalItem = item(OPEN_IN_TERMINAL);
 	const renameItem = item(RENAME, RENAME, "F2");
 	const trashSection: MenuEntry[] = allowTrash ? ["separator", item(TRASH, TRASH, "Delete", true)] : [];
 	if (kind === "dir") {
 		if (readOnly) {
-			return [item(FIND_IN_FOLDER), "separator", ...clipGroup, "separator", pathSubmenu, revealItem];
+			return [item(FIND_IN_FOLDER), "separator", ...clipGroup, "separator", pathSubmenu, revealItem, terminalItem];
 		}
 		return [
 			item(NEW_FILE, "New file…"),
@@ -150,6 +155,7 @@ export function menuEntriesFor(
 			"separator",
 			pathSubmenu,
 			revealItem,
+			terminalItem,
 			"separator",
 			renameItem,
 			...trashSection,
@@ -171,6 +177,7 @@ export function menuEntriesFor(
 			"separator",
 			pathSubmenu,
 			revealItem,
+			terminalItem,
 		];
 	}
 	return [
@@ -182,6 +189,7 @@ export function menuEntriesFor(
 		"separator",
 		pathSubmenu,
 		revealItem,
+		terminalItem,
 		"separator",
 		renameItem,
 		...trashSection,

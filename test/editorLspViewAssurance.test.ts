@@ -659,6 +659,7 @@ const {
 	restoreTabs,
 	save,
 	saveAll,
+	outlived,
 	saveAllUnasked,
 	dismiss,
 	setDocumentLanguage,
@@ -1022,6 +1023,26 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 		expect(backendFormatCalls).toBe(0);
 	});
 
+	test("[REQ-09] what the editor closes by itself it also types over: no pair of two characters and one", async () => {
+		const { monaco, loadLanguageConfiguration } = await import("../src/view/editor/monaco");
+		const languages = monaco.languages as any;
+		const { setLanguageConfiguration } = languages;
+		const origFetch = globalThis.fetch;
+		(globalThis as any).fetch = async (url: string) => new Response(readFileSync(join(import.meta.dir, "../src/view/public", url.replace(/^\//, ""))));
+		let given: any;
+		languages.setLanguageConfiguration = (_id: string, config: any) => ((given = config), { dispose() {} });
+		try {
+			await loadLanguageConfiguration();
+		} finally {
+			globalThis.fetch = origFetch;
+			languages.setLanguageConfiguration = setLanguageConfiguration;
+		}
+		const pairs = given.autoClosingPairs.map((pair: any) => `${pair.open} ${pair.close}`);
+		expect(pairs).toContain("( )");
+		// "/*" put a ";" after the cursor that the one typed at the end of the comment did not replace: ";;".
+		expect(pairs).not.toContain("/* ;");
+	});
+
 	test("[REQ-09] B6: multi-cursor SSL comment toggle merges boundary-sharing line ranges instead of dropping lines", async () => {
 		const { loadGrammar, resetGrammarForTest } = await import("../src/view/editor/textmate");
 		const monacoMod = await import("../src/view/editor/monaco");
@@ -1075,6 +1096,48 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 		const msg = snapshot(state).messages.at(-1)?.text ?? "";
 		expect(msg).toContain("Untitled-1 is pinned");
 		expect(msg).not.toContain("untitled:");
+	});
+
+	test("[REQ-12] a click on a file's tab gives the keyboard to the file; the arrow keys keep it on the tabs", async () => {
+		const { focusRequest } = await import("../src/view/state");
+		rpcHandler = (method) => (method === "read" ? { text: "a\n", mtime: 1, encoding: "utf-8" } : method === "settings" ? mockSettingsReply() : null);
+		await openFile("/ws/TabA.ssl", { keep: true });
+		await openFile("/ws/TabB.ssl", { keep: true });
+		flush();
+		const asked: string[] = [];
+		const g = globalThis as any;
+		let stop = () => {};
+		let dispose = () => {};
+		g.__sslCaptureJsx = true;
+		try {
+			const list: any[] = [];
+			const walk = (node: any): void => {
+				if (Array.isArray(node)) return node.forEach(walk);
+				if (!node || typeof node !== "object") return;
+				if (Array.isArray(node.props?.each) && typeof node.props.children === "function") return node.props.each.forEach((item: unknown) => walk(node.props.children(item, () => 0)));
+				if (node.props?.role === "tab") list.push(node);
+				walk(node.props?.children);
+			};
+			createRoot((d) => ((dispose = d), walk(EditorGroup({ index: 0 }))));
+			flush();
+			const tab = list.find((node) => node.props.role === "tab" && /TabA/.test(String(node.props.title)))!;
+			stop = focusRequest.listen((target) => asked.push(target));
+			const target = (button: unknown) => ({ target: { closest: () => button }, button: 0 });
+			tab.props.onMouseDown(target(null));
+			tab.props.onClick(target({}));
+			flush();
+			expect([state.groups[0]!.active, asked]).toEqual(["/ws/TabA.ssl", []]);
+			tab.props.onClick(target(null));
+			expect(asked).toEqual(["editor"]);
+			const el = {};
+			tab.props.onKeyDown({ target: el, currentTarget: el, key: "ArrowRight", preventDefault() {} });
+			await new Promise((r) => setTimeout(r, 5));
+			expect([state.groups[0]!.active, asked]).toEqual(["/ws/TabB.ssl", ["editor"]]);
+		} finally {
+			delete g.__sslCaptureJsx;
+			stop();
+			dispose();
+		}
 	});
 
 	test("[REQ-23] [KNOB-03] B8: Folio dialect indicator renders fixed read-only badge for .pks/.pkb/.pls/.pgsql/.mysql and switchable control for generic .sql / SQL .ds", async () => {
@@ -1634,6 +1697,127 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 			(session as any).formatText = origFormatText;
 			if (origAnswering) delete (session as any).answering;
 			model.dispose();
+		}
+	});
+
+	test("[REQ-10] Enter under a line that opens a block goes one level in at once, and a ; that ends one takes its line back out, with nothing asked and the formatter's indentation off", async () => {
+		const { loadGrammar, resetGrammarForTest } = await import("../src/view/editor/textmate");
+		const origFetch = globalThis.fetch;
+		(globalThis as any).fetch = async (url: string) => new Response(readFileSync(join(import.meta.dir, "../src/view/public", url.replace(/^\//, ""))));
+		let grammar!: Awaited<ReturnType<typeof loadGrammar>>;
+		try {
+			grammar = await loadGrammar();
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+		const orig = { formatText: session.formatText, blockWords: session.blockWords };
+		let formatCalls = 0;
+		(session as any).formatText = async (text: string) => (formatCalls++, text);
+		(session as any).blockWords = async () => ({
+			hold: new Set([":IF", ":ELSE", ":PROCEDURE", ":CASE"]),
+			begin: new Set([":IF", ":PROCEDURE", ":BEGINCASE"]),
+			turn: new Set([":ELSE", ":CASE"]),
+			end: new Set([":ENDIF", ":ENDPROC", ":ENDCASE"]),
+		});
+		type Options = { spaces?: number; locked?: boolean; edited?: number; before?: string };
+		/** Presses Enter at the end of each line given, as the editor does with `autoIndent: "keep"`, and gives the text it leaves. */
+		const enter = (text: string, at: number[], options: Options = {}) => {
+			const lines = text.split("\n");
+			for (const line of [...at].sort((a, b) => b - a)) lines.splice(line, 0, /^\s*/.exec(lines[line - 1]!)![0]);
+			return pressed("\n", lines, [...at].sort((a, b) => a - b).map((line, i) => line + i + 1), options);
+		};
+		/** Types ";" at the end of each line given, or before what `before` says is left of the line, and gives the text it leaves. */
+		const end = (text: string, at: number[], options: Options = {}) => {
+			const after = options.before ?? "";
+			return pressed(";", text.split("\n").map((line, i) => (at.includes(i + 1) ? `${line.slice(0, line.length - after.length)};${after}` : line)), at, options);
+		};
+		const pressed = async (key: string, lines: string[], at: number[], options: Options) => {
+			const model = createFakeModel(lines.join("\n"), "ssl", makeUri("file", "/ws/enter.ssl"));
+			if (options.spaces) model.updateOptions({ insertSpaces: true, tabSize: options.spaces });
+			// As the editor's own: an edit leaves the lines under it unread, and reading a line reads those above it.
+			const stale = new Set(at);
+			if (options.edited) stale.add(options.edited);
+			model.tokenization = {
+				isCheapToTokenize: (line: number) => ![...stale].some((old) => old < line),
+				forceTokenization: (line: number) => void stale.forEach((old) => old <= line && stale.delete(old)),
+				getLineTokens(line: number) {
+					let stack: any = null;
+					for (const above of model.getLinesContent().slice(0, line - 1)) stack = grammar.tokenizeLine2(above, stack, 500).ruleStack;
+					const { tokens } = grammar.tokenizeLine2(model.getLineContent(line), stack, 500);
+					return {
+						getCount: () => tokens.length / 2,
+						getEndOffset: (i: number) => tokens[i * 2 + 2] ?? model.getLineContent(line).length,
+						getStandardTokenType: (i: number) => (tokens[i * 2 + 1]! & 0x300) >>> 8,
+					};
+				},
+			};
+			let cb!: (e: any) => void;
+			let cursors = at.map((line) => [line, model.getLineMaxColumn(line) - (options.before?.length ?? 0)] as const).map(([line, column]) => new FakeSelection(line, column, line, column));
+			const disp = installFormatterIndent({
+				getModel: () => model,
+				hasTextFocus: () => true,
+				getOption: () => options.locked ?? false,
+				getSelections: () => cursors,
+				pushUndoStop() {},
+				onDidChangeModelContent: (fn: any) => ((cb = fn), { dispose() {} }),
+				executeEdits: (_: string, edits: any[], after: () => any[]) => {
+					const now = model.getLinesContent();
+					for (const { range, text: put } of edits) now[range.startLineNumber - 1] = now[range.startLineNumber - 1].slice(0, range.startColumn - 1) + put + now[range.startLineNumber - 1].slice(range.endColumn - 1);
+					model.setValue(now.join("\n"));
+					cursors = after();
+					return true;
+				},
+			} as any);
+			for (const told of (session as any).readyListeners) told();
+			await sleep(1);
+			cb({ changes: at.map(() => ({ text: key, rangeLength: 0 })) });
+			// No timer, no answer awaited: it is done before anything else can happen.
+			await Promise.resolve();
+			const out = { text: model.getValue(), cursors: cursors.map((c) => [c.positionLineNumber, c.positionColumn]) };
+			disp.dispose();
+			model.dispose();
+			return out;
+		};
+		try {
+			setState((s) => {
+				s.settings.indentOnType = false;
+			});
+			flush();
+			expect(await enter("\t:IF a;", [1])).toEqual({ text: "\t:IF a;\n\t\t", cursors: [[2, 3]] });
+			expect((await enter("  :if a;", [1], { spaces: 2 })).text).toBe("  :if a;\n    ");
+			// A comment after it, a ";" in a string, and a condition over several lines, from which the block goes in once.
+			expect((await enter(':IF a == ";"; /* why;', [1])).text).toBe(':IF a == ";"; /* why;\n\t');
+			expect(await enter(":IF a\n\t\t.AND. b;", [2])).toEqual({ text: ":IF a\n\t\t.AND. b;\n\t", cursors: [[3, 2]] });
+			// Two cursors, each by its own line, whichever was put there first.
+			expect((await enter(":IF a;\nx := 1;\n:ELSE;", [3, 1])).text).toBe(":IF a;\n\t\nx := 1;\n:ELSE;\n\t");
+			expect(await enter(":IF a;\nx := 1;\n:ELSE;", [1, 3])).toEqual({ text: ":IF a;\n\t\nx := 1;\n:ELSE;\n\t", cursors: [[2, 2], [5, 2]] });
+			// A line above was changed a moment ago, and has not been read again yet: typing fast is no reason to stay.
+			expect((await enter("x := 1;\ny := 1;\n:IF a;", [3], { edited: 1 })).text).toBe("x := 1;\ny := 1;\n:IF a;\n\t");
+			// Everything else keeps the indentation of the line above, as it did.
+			for (const text of ["\tx := 1;", "\t:ENDIF;", "\t:IF a", ":IF a; x := 1; :ENDIF;", '\ts := "', "/* :IF a;", 's := "\n\t:IF a;', ""]) {
+				const last = text.split("\n").length;
+				expect((await enter(text, [last])).text).toBe(`${text}\n${/^\s*/.exec(text.split("\n")[last - 1]!)![0]}`);
+			}
+			expect((await enter(":IF a;", [1], { locked: true })).text).toBe(":IF a;\n");
+
+			// The line goes level with its own block, over blocks that have ended, and the cursor stays behind the ";".
+			expect(await end(":IF a;\n\tx := 1;\n\t:ENDIF", [3])).toEqual({ text: ":IF a;\n\tx := 1;\n:ENDIF;", cursors: [[3, 8]] });
+			expect((await end("\t:if a;\n\t\t:IF b;\n\t\t\tx := 1;\n\t\t:ELSE;\n\t\t:ENDIF;\n\t\t:else", [6])).text).toEndWith("\n\t:else;");
+			expect((await end(":BEGINCASE;\n:CASE a;\n\tx := 1;\n\t:CASE b", [4])).text).toEndWith("\n:CASE b;");
+			expect((await end("  :IF a;\n    :IF b; x := 1; :ENDIF;\n    :ENDIF", [3], { spaces: 2 })).text).toEndWith("\n  :ENDIF;");
+			// Code in a string or a comment is no block.
+			expect((await end(':IF a;\n\ts := ":IF b;";\n\t/* :IF c;\n\t:ENDIF', [4])).text).toEndWith("\n:ENDIF;");
+			// Two cursors, and an edit further up that has not been read again yet.
+			expect((await end(":IF a;\n\t:ENDIF\n:IF b;\n\t:ENDIF", [2, 4])).text).toBe(":IF a;\n:ENDIF;\n:IF b;\n:ENDIF;");
+			expect((await end("x := 1;\n:IF a;\n\t:ENDIF", [3], { edited: 1 })).text).toEndWith("\n:ENDIF;");
+			// Out and never in; nothing that ends no block, has none to end, or is not alone on its line or finished.
+			for (const text of ["\t:IF a;\n:ENDIF", "\t:IF a;\n    :ENDIF", ":IF a;\n\tx := 1", "\t:ENDIF", ":IF a;\n\tx := 1; :ENDIF", ':IF a;\n\ts := ":ENDIF', ":IF a;\n\t:ENDIF; /* why"]) expect((await end(text, [text.split("\n").length])).text).toBe(`${text};`);
+			expect((await end(":IF a;\n\t:ENDIF x", [2], { before: " x" })).text).toBe(":IF a;\n\t:ENDIF; x");
+			expect((await end(":IF a;\n\t:ENDIF", [2], { locked: true })).text).toBe(":IF a;\n\t:ENDIF;");
+			expect(formatCalls).toBe(0);
+		} finally {
+			Object.assign(session, orig);
+			resetGrammarForTest();
 		}
 	});
 
@@ -3043,6 +3227,31 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		expect(c["menu.border"]).toBe(splitTheme.studio.inputBorder);
 	});
 
+	test("[REQ-13] a button does not teach a key that edits the text; Settings still lists it, and the user's own key is taught", async () => {
+		const { allKeysFor, keysFor, keysShownFor } = await import("../src/view/commands");
+		const chosen = { ...state.settings.keys };
+		try {
+			resetEditorKeysForTest();
+			fakeKeybindingItems = [
+				{
+					command: "editor.action.joinLines",
+					when: { serialize: () => "editorTextFocus" },
+					resolvedKeybinding: { getChords: () => [{ metaKey: false, ctrlKey: true, altKey: false, shiftKey: false, keyLabel: "J" }] },
+				},
+			];
+			expect(readEditorKeys()).toBe(true);
+			expect([keysFor("toggle-panel"), keysShownFor("toggle-panel"), allKeysFor("toggle-panel")]).toEqual(["", "", "Ctrl+J"]);
+			expect(keysFor("terminal")).toBe("Ctrl+`");
+			setState((s) => { s.settings.keys = { "ctrl+j": "toggle-panel" }; });
+			flush();
+			expect(keysFor("toggle-panel")).toBe("Ctrl+J");
+		} finally {
+			setState((s) => { s.settings.keys = chosen; });
+			resetEditorKeysForTest();
+			fakeKeybindingItems = [];
+		}
+	});
+
 	test("[REQ-17] [KNOB-07] C3-4: macOS shellOn resolves cross-platform ctrl+ shell bindings for cmd+ editor chords while honoring user overrides and ADR 0034", () => {
 		const origNav = (globalThis as any).navigator;
 		try {
@@ -3547,11 +3756,12 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		}
 	});
 
-	const renameIn = async (calls: { path: string; line: number; character: number; resolved?: boolean }[], body: (tools: { models: () => any[]; texts: () => string[]; said: () => string[]; act: (label: string) => void }) => Promise<void>) => {
+	const renameIn = async (calls: { path: string; line: number; character: number; resolved?: boolean }[], body: (tools: { models: () => any[]; texts: () => string[]; said: () => string[]; act: (label: string) => void }) => Promise<void>, more: Record<string, string> = {}) => {
 		const all = ["/ws/Src.ssl", "/ws/PeerOne.ssl", "/ws/PeerTwo.ssl"];
 		const whole = { start: { line: 0, character: 0 }, end: { line: 0, character: 7 } };
-		const savedDisk = new Map<string, string>();
+		const savedDisk = new Map<string, string>(Object.entries(more));
 		rpcHandler = (method, args) => {
+			if (method === "files") return [...all, ...Object.keys(more)];
 			if (method === "read") {
 				const p = String(args[0] ?? "");
 				return { text: savedDisk.get(p) ?? "Combine();\n", mtime: savedDisk.has(p) ? 2 : 1, encoding: "utf-8" };
@@ -3619,6 +3829,45 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		await renameIn([{ path: "/ws/PeerOne.ssl", line: 0, character: 0, resolved: true }], async ({ said }) => {
 			expect(said()).toEqual(["Renamed “Combine” to “Merge” in 3 files, which are not saved yet."]);
 		});
+	});
+
+	test("[REQ-05] a rename says which plan still has the old name, and its notice follows what is saved", async () => {
+		const plans = {
+			"/ws/design/Src.plan.json": '{ "implements": "Src.Combine" }',
+			// The same name, of another script; and a plan of this script that does not have it.
+			"/ws/design/Elsewhere.plan.json": '{ "implements": "Elsewhere.Combine" }',
+			"/ws/design/PeerOne.plan.json": '{ "implements": "PeerOne.CombineAll" }',
+			// The format's own field of that name says nothing of the procedure.
+			"/ws/design/PeerTwo.plan.json": '{ "Combine": 1, "title": "PeerTwo", "nodes": [{ "id": "Combine", "kind": "Combine", "text": "Go" }] }',
+		};
+		const reached = { path: "/ws/PeerOne.ssl", line: 0, character: 0, resolved: true };
+		await renameIn([reached], async () => {
+			const said = () => {
+				flush();
+				const over = new Set(outlived());
+				return state.messages.filter((m) => !over.has(m.id)).map((m) => m.now?.() ?? m.text);
+			};
+			await sleep(30);
+			const plan = "“Combine” is still written in Src.plan.json.";
+			expect(said()).toEqual(["Renamed “Combine” to “Merge” in 3 files, which are not saved yet.", plan]);
+			await save("/ws/PeerOne.ssl");
+			expect(said()).toEqual(["Renamed “Combine” to “Merge” in 3 files, 2 of them not saved yet.", plan]);
+			await save("/ws/PeerTwo.ssl");
+			await save("/ws/Src.ssl");
+			expect(said()).toEqual([plan]);
+		}, plans);
+	});
+
+	test("[REQ-05] the old name is looked for in a plan's words, and not in the marks of its format", async () => {
+		const { planWords } = await import("../src/view/renames");
+		const plan = JSON.stringify({ version: 1, title: "Src", nodes: [{ id: "n1", kind: "step", text: "Check the lot\nReleaseLot frees it" }], built: { units: [{ name: "Combine", nodes: ["n1"] }] } });
+		const words = planWords("/ws/Src.plan.json", plan);
+		expect(words).toEqual(["Src", "Check the lot\nReleaseLot frees it", "Combine"]);
+		expect(planWords("/ws/Src.plan.md", "# ReleaseLot")).toEqual(["# ReleaseLot"]);
+		await renameIn([{ path: "/ws/PeerOne.ssl", line: 0, character: 0, resolved: true }], async ({ said }) => {
+			await sleep(30);
+			expect(said().filter((text) => text.includes("still written"))).toEqual(["“Combine” is still written in Src.plan.json."]);
+		}, { "/ws/design/Src.plan.json": plan });
 	});
 
 	test("[REQ-05] undoing a rename in one file asks about the others, and takes it back in all of them", async () => {
@@ -4010,7 +4259,8 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 						),
 					);
 				} else if (msg.method === "textDocument/didOpen") {
-					sentUris.push(msg.params.textDocument.uri);
+					// A server that has started is asked its keywords too (ADR 0068), under a name of its own.
+					if (!msg.params.textDocument.uri.includes("/keywords-")) sentUris.push(msg.params.textDocument.uri);
 				} else if (msg.method === "textDocument/formatting") {
 					queueMicrotask(() => pushed("lsp", JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: [] })));
 				} else if (msg.method === "ssl/lexicalTokens") {

@@ -4,10 +4,11 @@
 // seeded SQLite state-machine oracle, and full black-box contracts for
 // REQ-01..09, REQ-15..18, KNOB-03..07, CTR-01..06, CTR-11, STATE-05..07,
 // STATE-09..10, ERR-01..04, ERR-09.
+import { removeFolder } from "./removeFolder";
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateRawSync } from "node:zlib";
@@ -33,7 +34,7 @@ const fresh = (tag: string) => {
 	return dir;
 };
 
-const rmRetry = (p: string) => rmSync(p, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+const rmRetry = (p: string) => removeFolder(p);
 
 afterAll(() => {
 	rmRetry(rootTmp);
@@ -387,8 +388,13 @@ describe("Spec-Derived Backend Contracts [REQ-01..09][REQ-15..18][CTR-01..06][CT
 			expect(computeLineDelta("a\r\nb\r\n", "a\nb\n")).toEqual({ added: 0, removed: 0 });
 			expect(computeLineDelta("a\rb\r", "a\nb\n")).toEqual({ added: 0, removed: 0 });
 
-			// STATE-07: External DB unlink while handle is open is detected via dev/ino and cleanly reopened on next write (POSIX; Windows locks open SQLite handles against unlink).
-			if (process.platform !== "win32") {
+			// STATE-07: External DB unlink while handle is open is detected via dev/ino and cleanly reopened on next write. Windows does not let the file go while it is open, and what is in it stays.
+			if (process.platform === "win32") {
+				const kept = hist.list(fileA).length;
+				expect(() => unlinkSync(dbPath)).toThrow(/EBUSY|EPERM|EACCES/);
+				expect(await hist.record(fileA, ":RETURN 'reborn';\n", 5000, "save")).toBe(true);
+				expect(hist.list(fileA).length).toBe(kept + 1);
+			} else {
 				unlinkSync(dbPath);
 				for (const suffix of ["-wal", "-shm"]) rmSync(`${dbPath}${suffix}`, { force: true });
 				expect(hist.list(fileA)).toEqual([]);
@@ -840,6 +846,7 @@ describe("Seeded SQLite History State-Machine Oracle [REQ-01][REQ-03][REQ-05][RE
 });
 
 import { dispatch } from "../src/bun/backend";
+import { linkFolder } from "./machine";
 
 describe("Pass 1 QA Bug Ratchets (D1-D3) — Red -> Green", () => {
 	test("[D1][CTR-04][REQ-02][REQ-05] JSON-RPC null middle args in historyKeep(path, null, 'restore') and historyCheckpoint(path, null, label) fall back to disk cleanly", async () => {
@@ -1819,7 +1826,7 @@ describe("Cycle 3 Adversarial QA Bug Ratchets (C3-D1..D5, C3-D11..D12)", () => {
 		});
 	});
 
-	test.skipIf(process.platform === "win32")(
+	test(
 		"[C3-D11][CTR-02][REQ-17] POSIX symlinked-ancestor workspace (/var -> /private/var pattern) unifies SQLite history across symlink and realpath aliases",
 		async () => {
 			const container = fresh("c3d11-sym");
@@ -1827,7 +1834,7 @@ describe("Cycle 3 Adversarial QA Bug Ratchets (C3-D1..D5, C3-D11..D12)", () => {
 			const linkWs = join(container, "link-ws");
 			const base = fresh("c3d11-base");
 			mkdirSync(realWs, { recursive: true });
-			symlinkSync(realWs, linkWs);
+			linkFolder(realWs, linkWs);
 
 			const fileViaLink = join(linkWs, "Rule.ssl");
 			const fileViaReal = join(realWs, "Rule.ssl");
@@ -1888,7 +1895,7 @@ describe("Cycle 3 Adversarial QA Bug Ratchets (C3-D1..D5, C3-D11..D12)", () => {
 		});
 	});
 
-	test.skipIf(process.platform === "win32")(
+	test(
 		"[C3-P2-D3][REQ-09][REQ-15][REQ-17][CTR-05][ERR-03] Workspace-wide historyClear fails closed for internal symlinks targeting a nested RO folder",
 		async () => {
 			await withTempDirs(async ({ root }) => {
@@ -1896,7 +1903,7 @@ describe("Cycle 3 Adversarial QA Bug Ratchets (C3-D1..D5, C3-D11..D12)", () => {
 				const roRealDir = join(parentDir, "ro-real");
 				const symlinkToRo = join(parentDir, "alias-to-ro");
 				mkdirSync(roRealDir, { recursive: true });
-				symlinkSync(roRealDir, symlinkToRo);
+				linkFolder(roRealDir, symlinkToRo);
 
 				const writableFile = join(parentDir, "Open.ssl");
 				const roViaSymFile = join(symlinkToRo, "Secret.ssl");

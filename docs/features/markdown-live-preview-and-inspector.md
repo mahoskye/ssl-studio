@@ -159,6 +159,13 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-13` | Cycle 3 Pass 14 | MD-C3-P13-1..4 | Handle multiline accDescr/L2 getById, block-beta shapes, data:/blob:/file: links, SVG use. |
 | `2026-12-13` | Cycle 3 Pass 15 | MD-C3-P14-1..2 | Scope accDescr quotes per stmt, tighten PROPERTIES_OPEN_RE, add -/. block-beta quote openers. |
 | `2026-12-13` | Cycle 3 Pass 16 | MD-C3-P15-1..3 | Guard accDescr/brace inside style & seq actors, gate PROPERTIES_OPEN_RE, strip < in style=. |
+| `2026-12-22` | Blocks are measured | `REQ-02` | Space around a block is in its box: a click lands on its line (ADR 0064). |
+| `2026-12-23` | Diagram drawing | `REQ-05` | A diagram drawn at start emptied the app's own templates; only Mermaid's are cleaned. |
+| `2026-12-23` | Task count | `REQ-12` | It follows the page and not the last save. |
+| `2026-12-23` | Callout edges | `REQ-04` | The arrow keys go on into the text above and below. |
+| `2026-12-23` | Colors of samples | `REQ-05` | Samples in Read take the new colors when the theme changes. |
+| `2026-12-23` | Inline code | `REQ-09` | It has no key by default: ``Ctrl+` `` opens the terminal here too (ADR 0071). |
+| `2026-12-24` | Names two have | First kept its name | A link the app writes to one of two namesakes is always its path (ADR 0025). |
 
 ---
 

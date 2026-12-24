@@ -611,6 +611,21 @@ export function formatSingleCellForClipboard(val: string): string {
 }
 
 /** Returns the number of frozen columns currently visible (excluding pruned hidden columns). */
+/**
+ * The cell Tab goes to from a selected one, counted as shown: along the row, then to the next row's first cell, or
+ * with Shift back the same way. The row after the last is the blank one, where the table can be written in. Null at
+ * either end, where Tab leaves the table.
+ */
+export function nextTabCell(columns: readonly number[], rows: number, vis: number, column: number, back: boolean, blankRow: boolean): { vis: number; column: number } | null {
+	const at = columns.indexOf(column);
+	if (at < 0 || vis < 0) return null;
+	const beside = columns[at + (back ? -1 : 1)];
+	if (beside !== undefined) return { vis, column: beside };
+	const to = vis + (back ? -1 : 1);
+	if (to < 0 || to > rows || (to === rows && !blankRow)) return null;
+	return { vis: to, column: columns[back ? columns.length - 1 : 0]! };
+}
+
 export function countVisibleFrozenColumns(headerCount: number, frozen: readonly number[], hidden: ReadonlySet<number>): number {
 	const prunedHidden = pruneHiddenColumns(hidden, headerCount);
 	return pruneFrozenColumns(frozen, headerCount).filter((c) => !prunedHidden.has(c)).length;
@@ -2828,6 +2843,35 @@ export function TableView(props: { path: string; group?: number }) {
 		});
 	};
 
+	/**
+	 * The column a run of Tabs began in, for as long as the cell they came to is the one at hand: any other way of
+	 * getting about ends the run. A null row is the blank last one.
+	 */
+	let tabRun: { from: number; row: number | null; column: number } | null = null;
+	const tabbedFrom = (row: number | null, column: number) => (tabRun && tabRun.row === row && tabRun.column === column ? tabRun.from : column);
+	const tabbed = (row: number | null, column: number, to: number) => {
+		tabRun = { from: tabbedFrom(row, column), row, column: to };
+	};
+	createEffect(
+		() => activeCell(),
+		(cell) => {
+			if (tabRun && cell && (cell.column !== tabRun.column || (cell.ghost ? null : cell.row) !== tabRun.row)) tabRun = null;
+		},
+	);
+
+	/** Tab on a cell that is only selected: the next cell, or with Shift the one before, as in Sheets. False at either end of the table, where Tab leaves it. */
+	const tabToCell = (row: number | null, column: number, back: boolean): boolean => {
+		const list = displayRows();
+		const vis = row === null ? list.length : list.findIndex((r) => r.index === row);
+		const to = nextTabCell(visibleColumns(), list.length, vis, column, back, !isReadOnly());
+		if (!to) return false;
+		if (to.vis === vis && !back) tabbed(row, column, to.column);
+		if (to.vis === list.length) focusGhostCell(to.column);
+		else if (to.vis === vis) focusCell(row!, to.column);
+		else navigateToVisRow(to.vis, to.column);
+		return true;
+	};
+
 	/** Moves selection/focus (or editing) to visual row `targetVis` in `displayRows()` cleanly across virtualized windows. */
 	const navigateToVisRow = (
 		targetVis: number,
@@ -3426,6 +3470,7 @@ export function TableView(props: { path: string; group?: number }) {
 		if (move === "next") {
 			if (visCol >= 0 && visCol + 1 < cols.length) {
 				const nextCol = cols[visCol + 1]!;
+				tabbed(row, column, nextCol);
 				setCellAnchor(null);
 				setActiveCell({ ghost: false, row, column: nextCol });
 				setEditing({ ghost: false, row, column: nextCol });
@@ -3471,10 +3516,12 @@ export function TableView(props: { path: string; group?: number }) {
 			setEditing(null);
 			const list = displayRows();
 			const vis = list.findIndex((r) => r.index === row);
+			// After Tabs along a row, the next row begins under the cell they began in, as in Excel and Sheets.
+			const under = tabbedFrom(row, column);
 			if (vis >= 0 && vis + 1 < list.length) {
-				navigateToVisRow(vis + 1, column);
+				navigateToVisRow(vis + 1, under);
 			} else if (!isReadOnly()) {
-				focusGhostCell(column);
+				focusGhostCell(under);
 			} else {
 				focusCell(row, column);
 			}
@@ -3499,6 +3546,7 @@ export function TableView(props: { path: string; group?: number }) {
 		if (value === "") {
 			if (move === "next" && visCol >= 0 && visCol + 1 < cols.length) {
 				const nextCol = cols[visCol + 1]!;
+				tabbed(null, column, nextCol);
 				setCellAnchor(null);
 				setActiveCell({ ghost: true, column: nextCol });
 				setEditing({ ghost: true, column: nextCol });
@@ -3546,6 +3594,7 @@ export function TableView(props: { path: string; group?: number }) {
 		if (move === "next") {
 			if (visCol >= 0 && visCol + 1 < cols.length) {
 				const nextCol = cols[visCol + 1]!;
+				tabbed(newRow, tabbedFrom(null, column), nextCol);
 				setActiveCell({ ghost: false, row: newRow, column: nextCol });
 				setEditing({ ghost: false, row: newRow, column: nextCol });
 			} else {
@@ -3562,7 +3611,7 @@ export function TableView(props: { path: string; group?: number }) {
 			return;
 		}
 		setEditing(null);
-		if (move === "down") focusGhostCell(column);
+		if (move === "down") focusGhostCell(tabbedFrom(null, column));
 		// Shift+Tab from the first cell of the row just added stays on that cell.
 		else if (move === "stay" || move === "prev") queueMicrotask(() => focusCell(newRow, column));
 	};
@@ -5848,6 +5897,10 @@ export function TableView(props: { path: string; group?: number }) {
 			}
 		}
 		if (onInnerButton && (e.key === "Enter" || e.key === " ")) return;
+		if (e.key === "Tab" && !onInnerButton && !e.ctrlKey && !e.metaKey && !e.altKey) {
+			if (tabToCell(row, column, e.shiftKey)) e.preventDefault();
+			return;
+		}
 		if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === " ") {
 			e.preventDefault();
 			toggleRowSelect(row, false);
@@ -6016,6 +6069,10 @@ export function TableView(props: { path: string; group?: number }) {
 			return;
 		}
 		if (e.key === "Enter" || e.key === "F2") return e.preventDefault(), setEditing({ ghost: true, column });
+		if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+			if (tabToCell(null, column, e.shiftKey)) e.preventDefault();
+			return;
+		}
 		const cols = visibleColumns();
 		const visCol = cols.indexOf(column);
 		const list = displayRows();

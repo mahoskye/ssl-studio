@@ -3,6 +3,7 @@
 // before anything is written, and nothing is written until it is confirmed.
 // The search, the preview and the replace all find their matches with the
 // one expression (src/shared/searchPattern.ts), so they agree.
+import { shownPath } from "../../shared/osWords";
 import { Icon } from "../Icon";
 import { FileMark } from "../FileMark";
 import { Menu, type MenuItem } from "../Menu";
@@ -2563,7 +2564,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 					key={foldKey()}
 					style={{ "padding-left": `${6 + props.depth * 14}px` }}
 					label={split().name}
-					title={readOnly() ? `${props.path} (Read-only)` : props.path}
+					title={readOnly() ? `${shownPath(props.path)} (Read-only)` : shownPath(props.path)}
 					onActivate={() => toggleCollapsed(foldKey())}
 					onKeep={() => {
 						void openFile(props.path, { keep: true });
@@ -2840,7 +2841,9 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						<div class="search-row">
 							<div class={["search-input-box", { invalid: status() === "failed" }]}>
 								<input
-									ref={(el) => ((input = el), queueMicrotask(() => el.focus()))}
+									// The keyboard comes with being asked for (`focusSearch`, `showPanel`), not with being drawn: after a
+									// restart with Search open, what was typed went into this box and not into the script (ADR 0064).
+									ref={(el) => (input = el)}
 									value={typed()}
 									onInput={(e) => {
 										historyIdx = -1;

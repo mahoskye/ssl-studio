@@ -2,6 +2,7 @@
 // and selftest-runner assurance tests for Integrated Terminal & Self-Test
 // (docs/features/integrated-terminal-and-selftest.md).
 // Cross-platform CI safe (Linux, macOS, Windows): cleans up all processes before rmSync.
+import { removeFolder } from "./removeFolder";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -49,6 +50,7 @@ import { CLIPBOARD_NOTE, consoleNotes, passOn, readErrBlock, UNEXPLAINED_NOTE } 
 import { closeUnsupported, escapeWindowTitleRegex, requestClose, windowsTitledCommand } from "../scripts/window-close";
 import darkClassic from "../src/view/themes/studio-dark.json";
 import lightClassic from "../src/view/themes/studio-light.json";
+import { windows } from "./machine";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf8").replace(/\r\n/g, "\n");
@@ -59,7 +61,7 @@ function makeTempDir(prefix: string): string {
 
 function safeRmDir(dir: string): void {
 	try {
-		rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+		removeFolder(dir);
 	} catch {
 		// Windows shell child processes may briefly hold cwd handles after async SIGTERM/taskkill.
 	}
@@ -158,7 +160,7 @@ describe("Integrated Terminal — Pure Shared Contracts (src/shared/terminal.ts)
 		expect(shortShellName("/opt/homebrew/bin/fish/")).toBe("fish");
 	});
 
-	test("[REQ-06][CTR-04] shouldTerminalAllowShellCommand enforces exact 9-command escape allowlist", () => {
+	test("[REQ-06][CTR-04] shouldTerminalAllowShellCommand enforces the exact list of commands that skip the shell", () => {
 		const allowed = [
 			"terminal",
 			"terminal-new",
@@ -166,6 +168,8 @@ describe("Integrated Terminal — Pure Shared Contracts (src/shared/terminal.ts)
 			"toggle-panel",
 			"toggle-panel-maximize",
 			"command-palette",
+			"quick-open",
+			"focus-editor",
 			"zoom-in",
 			"zoom-out",
 			"zoom-reset",
@@ -515,13 +519,11 @@ describe("Integrated Terminal — Backend TerminalManager (src/bun/terminal.ts)"
 				manager.write(info.id, 'printf "PASS=[%s] SELF=[%s] PROG=[%s]\\n" "$OPENCODE_SERVER_PASSWORD" "$SSL_STUDIO_SELFTEST" "$TERM_PROGRAM"; exit 0\r');
 			}
 
-			expect(await waitFor(() => exited !== null, 20_000)).toBe(true);
+			expect(await waitFor(() => exited !== null, 60_000)).toBe(true);
 			expect(exited!.code).toBe(0);
 			expect(out).not.toContain("SUPER_SECRET_DO_NOT_LEAK");
 			expect(out).toContain("SSL Studio");
-			if (process.platform !== "win32") {
-				expect(out).toContain("PASS=[] SELF=[] PROG=[SSL Studio]");
-			}
+			expect(out).toContain("PASS=[] SELF=[] PROG=[SSL Studio]");
 			// Q5: dead session removed from TerminalManager.sessions immediately after exit
 			expect(manager.list()).toEqual([]);
 		} finally {
@@ -532,7 +534,7 @@ describe("Integrated Terminal — Backend TerminalManager (src/bun/terminal.ts)"
 			else process.env.SSL_STUDIO_SELFTEST = prevSelf;
 			safeRmDir(dir);
 		}
-	}, 25_000);
+	}, 70_000);
 
 	test("[ERR-05][REQ-02] piped fallback (forcePipe) normalizes CRLF input without double newlines and emits CRLF output", async () => {
 		const dir = makeTempDir("ssl-term-pipe-");
@@ -554,7 +556,7 @@ describe("Integrated Terminal — Backend TerminalManager (src/bun/terminal.ts)"
 			expect(info.pty).toBe(false);
 			// Send CRLF commands; must not turn \r\n into \n\n
 			manager.write(info.id, "echo PIPE_LINE_1\r\necho PIPE_LINE_2\r\nexit 0\r\n");
-			expect(await waitFor(() => exitCode !== undefined, 15_000)).toBe(true);
+			expect(await waitFor(() => exitCode !== undefined, 60_000)).toBe(true);
 			expect(exitCode).toBe(0);
 			expect(out).toContain("PIPE_LINE_1");
 			expect(out).toContain("PIPE_LINE_2");
@@ -563,7 +565,7 @@ describe("Integrated Terminal — Backend TerminalManager (src/bun/terminal.ts)"
 			manager.disposeAll();
 			safeRmDir(dir);
 		}
-	}, 20_000);
+	}, 70_000);
 
 	test("[ERR-02][KNOB-01][ERR-01] TerminalManager rejects file/missing cwd and enforces MAX_TERMINALS = 12 with recovery", () => {
 		expect(MAX_TERMINALS).toBe(12);
@@ -638,8 +640,7 @@ describe("Integrated Terminal — Backend TerminalManager (src/bun/terminal.ts)"
 		}
 	}, 25_000);
 
-	test("[ERR-04][CTR-03] POSIX PTY bridge reaps SIGHUP/SIGTERM-ignoring child process group with zero orphans", async () => {
-		if (process.platform === "win32") return;
+	test("[ERR-04][CTR-03] the terminal ends a program that ignores SIGHUP/SIGTERM with it, with zero orphans", async () => {
 		const dir = makeTempDir("ssl-term-pgid-");
 		let out = "";
 		const manager = new TerminalManager({
@@ -650,9 +651,11 @@ describe("Integrated Terminal — Backend TerminalManager (src/bun/terminal.ts)"
 		});
 		try {
 			const info = manager.create({ cols: 80, rows: 24 }, dir);
-			if (!info.pty) return; // Host without python3
+			expect(info.pty).toBe(true); // Needs python3 on Linux and macOS.
 			// Ignore SIGHUP and SIGTERM, print child PID, then sleep
-			manager.write(info.id, "trap '' HUP TERM; echo STUBBORN_PID=$$; sleep 30\r");
+			const stubborn = `for (const signal of ["SIGHUP", "SIGTERM", "SIGINT", "SIGBREAK"]) process.on(signal, () => {}); console.log("STUBBORN_PID=" + process.pid); setInterval(() => {}, 1000)`;
+			writeFileSync(join(dir, "stubborn.js"), stubborn);
+			manager.write(info.id, windows ? `& '${process.execPath}' stubborn.js\r` : "trap '' HUP TERM; echo STUBBORN_PID=$$; sleep 30\r");
 			expect(await waitFor(() => /STUBBORN_PID=\d+/.test(out), 10_000)).toBe(true);
 			const childPid = Number(/STUBBORN_PID=(\d+)/.exec(out)![1]);
 			expect(childPid).toBeGreaterThan(1);
@@ -676,8 +679,7 @@ describe("Integrated Terminal — Backend TerminalManager (src/bun/terminal.ts)"
 		}
 	}, 20_000);
 
-	test("[REQ-02][CTR-03][ERR-04][ERR-06] C2-D1: POSIX PTY bridge never deadlocks or leaves <defunct> zombies on >16KB paste while foreground command is busy", async () => {
-		if (process.platform === "win32") return;
+	test("[REQ-02][CTR-03][ERR-04][ERR-06] C2-D1: the terminal never deadlocks or leaves <defunct> zombies on >16KB paste while foreground command is busy", async () => {
 		const dir = makeTempDir("ssl-term-paste-deadlock-");
 		let out = "";
 		let exitCode: number | null | undefined;
@@ -691,8 +693,10 @@ describe("Integrated Terminal — Backend TerminalManager (src/bun/terminal.ts)"
 		});
 		try {
 			const info = manager.create({ cols: 80, rows: 24 }, dir);
-			if (!info.pty) return; // Host without python3
-			manager.write(info.id, "sleep 0.2; echo AFTER_SLEEP_OK; exit 0\r");
+			expect(info.pty).toBe(true); // Needs python3 on Linux and macOS.
+			// Windows' shell takes a second to come up; what is pasted has to find the command busy.
+			if (windows) expect(await waitFor(() => /PS [^>]*> /.test(out), 20_000)).toBe(true);
+			manager.write(info.id, windows ? "Start-Sleep -Milliseconds 400; echo AFTER_SLEEP_OK; exit 0\r" : "sleep 0.2; echo AFTER_SLEEP_OK; exit 0\r");
 			await Bun.sleep(80);
 			// Exceed Linux N_TTY canonical buffer (~4KB) while foreground `sleep` is not reading stdin
 			manager.write(info.id, `# ${"B".repeat(20 * 1024)}\r`);
@@ -1292,9 +1296,9 @@ describe("IDE Self-Test Runners & Hygiene (scripts/selftest*.ts, window-close.ts
 		}
 		const runnerSrc = readSrc("scripts/selftest.ts");
 		expect(runnerSrc).toContain("process.exit(2)");
-		expect(runnerSrc).toContain("180_000");
-		expect(runnerSrc).toContain("300_000");
-		expect(runnerSrc).toContain("120_000");
+		// Every start has the same time, bundling included; the close itself has its own, short one.
+		expect(runnerSrc.match(/\}, LONGEST\);/g)).toHaveLength(2);
+		expect(runnerSrc).toContain("LONGEST = 300_000");
 		expect(runnerSrc).toContain("20_000");
 		expect(runnerSrc).toContain("3_000");
 	});
@@ -1508,7 +1512,6 @@ describe("Integrated Terminal & Self-Test — Cycle 3 Adversarial Ratchets", () 
 		expect(collectPosixDescendantTargets(table, 1000, 1000)).toEqual({ rootPgid: null, pids: [], pgids: [] });
 		expect(collectPosixDescendantTargets(table, 1, 1000)).toEqual({ rootPgid: null, pids: [], pgids: [] });
 
-		if (process.platform === "win32") return;
 		const dir = makeTempDir("ssl-c3-d4-");
 		let out = "";
 		let childPid = 0;
@@ -1519,13 +1522,14 @@ describe("Integrated Terminal & Self-Test — Cycle 3 Adversarial Ratchets", () 
 				},
 				onExit: () => {},
 			},
-			{ forcePipe: true, killGraceMs: 250 },
+			// Without python3 a shell on Linux or macOS is piped; on Windows it is in a console always.
+			{ forcePipe: !windows, killGraceMs: 250 },
 		);
 		try {
 			const info = manager.create({ cols: 80, rows: 24 }, dir);
-			expect(info.pty).toBe(false);
-			manager.write(info.id, "sleep 30 & echo CHILD_PID=$!\n");
-			const found = await waitFor(() => /CHILD_PID=\d+/.test(out), 5_000, 30);
+			expect(info.pty).toBe(windows);
+			manager.write(info.id, windows ? `$p = Start-Process -PassThru -NoNewWindow '${process.execPath}' '-e','setInterval(function(){},1000)'; "CHILD_PID=" + $p.Id\r` : "sleep 30 & echo CHILD_PID=$!\n");
+			const found = await waitFor(() => /CHILD_PID=\d+/.test(out), windows ? 20_000 : 5_000, 30);
 			expect(found).toBe(true);
 			childPid = Number(/CHILD_PID=(\d+)/.exec(out)?.[1] ?? 0);
 			expect(childPid).toBeGreaterThan(0);
@@ -1611,6 +1615,11 @@ describe("Integrated Terminal & Self-Test — Cycle 3 Adversarial Ratchets", () 
 		expect(titleWin.cmd.join(" ")).not.toContain("Studio");
 		expect(titleWin.cmd.join(" ")).toContain("-eq $env:SSL_STUDIO_WINDOW_TITLE");
 		expect(titleWin.env?.SSL_STUDIO_WINDOW_TITLE).toBe("SSL ‘Studio’ $env:PATH");
+		// The window's title says the file and the folder first (ADR 0071): it is known by how the title ends.
+		expect(titleWin.env?.SSL_STUDIO_WINDOW_ENDING).toBe(" — SSL ‘Studio’ $env:PATH");
+		const named = new RegExp(windowsTitledCommand("SSL Studio", "linux").cmd.at(-1)!);
+		expect(["SSL Studio", "Regions.ssl — workspace — SSL Studio"].every((title) => named.test(title))).toBe(true);
+		expect(["My SSL Studio", "SSL Studio — Mozilla Firefox"].some((title) => named.test(title))).toBe(false);
 
 		// startWebHost RPC error replies must redact both auth token and embedded secrets
 		const root = makeTempDir("ssl-c3-d12-web-");

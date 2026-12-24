@@ -98,6 +98,9 @@ function languageOf(code: Element): string | null {
 
 /** Colours every fenced block under `root` that names a language the editor knows. Re-colours automatically on theme change. */
 export async function colourCode(root: HTMLElement) {
+	// A callout, or a folded part, is made first and put on the page after: colouring asked for meanwhile found
+	// nothing on the page, and the sample kept no colours, or those it was last drawn with.
+	if (root.isConnected === false) await new Promise<void>((drawn) => (typeof requestAnimationFrame === "function" ? requestAnimationFrame(() => drawn()) : setTimeout(drawn, 0)));
 	const themeVer = currentThemeVersion();
 	for (const code of root.querySelectorAll<HTMLElement>("pre > code[class*='language-']")) {
 		if (currentThemeVersion() !== themeVer) return;

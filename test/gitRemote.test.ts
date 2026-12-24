@@ -1,0 +1,254 @@
+// Fetch, pull and push with the machine's own git, and the last commit while no remote has it (ADR 0022). Run
+// against real repositories: a bare one stands in for the remote, and a second clone for somebody else.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Git } from "../src/bun/git";
+import { lastCommitProblem, remoteDue, remoteTrouble, withoutSecrets } from "../src/shared/gitRemote";
+import { removeFolder } from "./removeFolder";
+
+const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-git-remote-")));
+const config = join(tmp, "config");
+writeFileSync(config, "[init]\n\tdefaultBranch = main\n[core]\n\tautocrlf = false\n");
+const who: Record<string, string> = {
+	GIT_AUTHOR_NAME: "Remote Tester",
+	GIT_AUTHOR_EMAIL: "remote@example.test",
+	GIT_COMMITTER_NAME: "Remote Tester",
+	GIT_COMMITTER_EMAIL: "remote@example.test",
+	GIT_CONFIG_GLOBAL: config,
+	GIT_CONFIG_NOSYSTEM: "1",
+};
+const before = Object.fromEntries(Object.keys(who).map((key) => [key, process.env[key]]));
+beforeAll(() => void Object.assign(process.env, who));
+afterAll(() => {
+	for (const [key, value] of Object.entries(before)) value === undefined ? delete process.env[key] : (process.env[key] = value);
+	removeFolder(tmp);
+});
+
+const at = (folder: string) => (...args: string[]) => {
+	const ran = Bun.spawnSync(["git", "-C", folder, ...args], { env: { ...process.env, ...who } });
+	if (ran.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${ran.stderr}`);
+	return ran.stdout.toString().trim();
+};
+let made = 0;
+/** A remote with one commit on main, a clone of it to work in, and a clone somebody else has. */
+function project() {
+	const root = join(tmp, `p${++made}`);
+	mkdirSync(root, { recursive: true });
+	const [remote, mine, theirs] = [join(root, "remote.git"), join(root, "mine"), join(root, "theirs")];
+	at(root)("init", "-q", "--bare", remote);
+	at(root)("clone", "-q", remote, theirs);
+	const add = (folder: string, name: string, text: string, message = `Add ${name}`) => {
+		writeFileSync(join(folder, name), text);
+		at(folder)("add", name);
+		at(folder)("commit", "-q", "-m", message);
+	};
+	add(theirs, "A.ssl", "one\n");
+	at(theirs)("push", "-q", "origin", "HEAD:main");
+	at(root)("clone", "-q", remote, mine);
+	return { remote, mine, theirs, add, git: new Git(mine), theirCommit: (name: string, text: string) => (add(theirs, name, text), at(theirs)("push", "-q", "origin", "HEAD:main")) };
+}
+
+describe("fetch and pull", () => {
+	test("[REQ-21] a fetch says what is waiting and leaves the folder alone; a pull brings it in", async () => {
+		const p = project();
+		expect((await p.git.fetch()).message).toBe("Fetched. Nothing new for this branch.");
+		p.theirCommit("B.ssl", "two\n");
+		const fetched = await p.git.fetch();
+		expect(fetched).toMatchObject({ ok: true, message: "Fetched. 1 commit to pull." });
+		expect((await p.git.status())!.behind).toBe(1);
+		expect(() => readFileSync(join(p.mine, "B.ssl"))).toThrow();
+		expect(await p.git.pull()).toMatchObject({ ok: true, message: "Pulled 1 commit from origin/main." });
+		expect(readFileSync(join(p.mine, "B.ssl"), "utf8")).toBe("two\n");
+		expect((await p.git.pull()).message).toBe("Nothing to pull: origin/main has nothing new.");
+	}, 30_000);
+
+	test("[REQ-21] where both sides went on, a pull changes nothing until it is told to merge", async () => {
+		const p = project();
+		p.theirCommit("B.ssl", "two\n");
+		p.add(p.mine, "C.ssl", "three\n");
+		const head = at(p.mine)("rev-parse", "HEAD");
+		expect(await p.git.pull()).toMatchObject({ ok: false, stop: "diverged", message: "origin/main has 1 commit you don't have, and you have 1 commit it doesn't have." });
+		expect(at(p.mine)("rev-parse", "HEAD")).toBe(head);
+		expect(await p.git.pull({ merge: true })).toMatchObject({ ok: true });
+		expect(at(p.mine)("rev-list", "--count", "--merges", "HEAD")).toBe("1");
+	}, 30_000);
+
+	test("[REQ-21] a pull does as the user's own pull.rebase says", async () => {
+		const p = project();
+		at(p.mine)("config", "pull.rebase", "true");
+		p.theirCommit("B.ssl", "two\n");
+		p.add(p.mine, "C.ssl", "three\n");
+		expect(await p.git.pull()).toMatchObject({ ok: true });
+		expect(at(p.mine)("rev-list", "--count", "--merges", "HEAD")).toBe("0");
+		expect((await p.git.status())!).toMatchObject({ ahead: 1, behind: 0 });
+	}, 30_000);
+
+	test("[REQ-21] a pull that meets a conflict says so, and one that would overwrite work is not made", async () => {
+		const p = project();
+		p.theirCommit("A.ssl", "theirs\n");
+		writeFileSync(join(p.mine, "A.ssl"), "not committed\n");
+		const kept = await p.git.pull();
+		expect(kept).toMatchObject({ ok: false });
+		expect(kept.message).toContain("Commit or stash them, then pull again");
+		expect(readFileSync(join(p.mine, "A.ssl"), "utf8")).toBe("not committed\n");
+		at(p.mine)("commit", "-q", "-am", "Mine");
+		const stopped = await p.git.pull({ merge: true });
+		expect(stopped).toMatchObject({ ok: false, stop: "conflict" });
+		expect(stopped.message).toContain("stage them and commit");
+		expect((await p.git.status())!.files.map((f) => f.unstaged)).toEqual(["conflict"]);
+	}, 30_000);
+});
+
+describe("push", () => {
+	test("[REQ-22] a push sends this branch and no other, and is never forced", async () => {
+		const p = project();
+		at(p.mine)("config", "push.default", "matching");
+		at(p.mine)("branch", "other");
+		at(p.mine)("push", "-q", "origin", "other");
+		at(p.mine)("checkout", "-q", "other");
+		p.add(p.mine, "O.ssl", "other\n");
+		at(p.mine)("checkout", "-q", "main");
+		p.add(p.mine, "C.ssl", "three\n");
+		expect(await p.git.push()).toMatchObject({ ok: true, message: "Pushed 1 commit to origin/main." });
+		expect(at(p.remote)("rev-list", "--count", "main")).toBe("2");
+		expect(at(p.remote)("rev-list", "--count", "other")).toBe("1");
+		expect((await p.git.push()).message).toBe("Nothing to push: origin/main has everything.");
+		at(p.theirs)("pull", "-q", "--ff-only", "origin", "main");
+		p.theirCommit("B.ssl", "two\n");
+		p.add(p.mine, "D.ssl", "four\n");
+		const theirs = at(p.remote)("rev-parse", "main");
+		expect(await p.git.push()).toMatchObject({ ok: false, stop: "behind", message: "origin/main has commits you don't have yet." });
+		expect(at(p.remote)("rev-parse", "main")).toBe(theirs);
+	}, 30_000);
+
+	test("[REQ-22] a branch no remote has is only published when that is asked for, and followed from then on", async () => {
+		const p = project();
+		at(p.mine)("checkout", "-q", "-b", "LIMS-1");
+		p.add(p.mine, "C.ssl", "three\n");
+		expect((await p.git.status())!.remotes).toBe(1);
+		expect(await p.git.push()).toMatchObject({ ok: false, stop: "publish", message: "The branch LIMS-1 is not on a remote yet." });
+		expect(at(p.remote)("branch", "--list", "LIMS-1")).toBe("");
+		expect(await p.git.push({ publish: true })).toMatchObject({ ok: true, message: "Pushed LIMS-1 to origin. It follows origin/LIMS-1 from now on." });
+		expect((await p.git.status())!.upstream).toBe("origin/LIMS-1");
+	}, 30_000);
+
+	test("[REQ-22] a branch made from origin/main is not pushed onto main", async () => {
+		const p = project();
+		at(p.mine)("checkout", "-q", "-b", "LIMS-2", "--track", "origin/main");
+		p.add(p.mine, "C.ssl", "three\n");
+		const main = at(p.remote)("rev-parse", "main");
+		expect(await p.git.push()).toMatchObject({ ok: false, stop: "publish", message: "The branch LIMS-2 follows origin/main, not a branch of its own name." });
+		expect(await p.git.push({ publish: true })).toMatchObject({ ok: true });
+		expect(at(p.remote)("rev-parse", "main")).toBe(main);
+		expect(at(p.remote)("rev-list", "--count", "LIMS-2")).toBe("2");
+	}, 30_000);
+
+	test("[REQ-22] with several remotes it asks which, and takes only one it knows", async () => {
+		const p = project();
+		at(p.mine)("remote", "add", "backup", p.remote);
+		at(p.mine)("checkout", "-q", "-b", "LIMS-3");
+		expect(await p.git.push({ publish: true })).toMatchObject({ stop: "choose", remotes: ["backup", "origin"] });
+		expect(await p.git.push({ publish: true, remote: "--mirror" })).toMatchObject({ ok: false, message: "There is no remote named --mirror." });
+		expect(await p.git.push({ publish: true, remote: "backup" })).toMatchObject({ ok: true });
+	}, 30_000);
+
+	test("[REQ-21][REQ-22] with no remote, or no branch, it says what is missing", async () => {
+		const p = project();
+		at(p.mine)("checkout", "-q", "--detach");
+		expect((await p.git.push()).message).toContain("not a branch");
+		expect((await p.git.pull()).message).toContain("not a branch");
+		at(p.mine)("checkout", "-q", "main");
+		at(p.mine)("remote", "remove", "origin");
+		expect((await p.git.push()).message).toContain("has no remote yet");
+	}, 30_000);
+
+	test("[REQ-21][CTR-05] a slow remote does not hold up the status", async () => {
+		const p = project();
+		at(p.mine)("config", "remote.origin.uploadpack", "sleep 3; git-upload-pack");
+		let done = false;
+		const fetching = p.git.fetch().then((said) => ((done = true), said));
+		await Bun.sleep(300);
+		expect((await p.git.status())!.branch).toBe("main");
+		expect(done).toBe(false);
+		expect((await p.git.push()).message).toBe("Git is still busy with the remote.");
+		expect((await fetching).ok).toBe(true);
+	}, 30_000);
+});
+
+describe("the last commit", () => {
+	test("[REQ-23] a commit no remote has can be made again, with what is staged now", async () => {
+		const p = project();
+		p.add(p.mine, "C.ssl", "three\n", "Add C\n\nWith a reason.");
+		const last = (await p.git.lastCommit())!;
+		expect(last).toMatchObject({ message: "Add C\n\nWith a reason.", parents: 1 });
+		expect(last.onRemote).toBeUndefined();
+		writeFileSync(join(p.mine, "D.ssl"), "four\n");
+		await p.git.stage([join(p.mine, "D.ssl")]);
+		await p.git.amend("Add C and D", last.sha);
+		expect(at(p.mine)("log", "--format=%s")).toBe("Add C and D\nAdd A.ssl");
+		expect(at(p.mine)("show", "--format=", "--name-only", "HEAD").split("\n")).toEqual(["C.ssl", "D.ssl"]);
+		await expect(p.git.amend("Again", last.sha)).rejects.toThrow("Another commit has been made since");
+	}, 30_000);
+
+	test("[REQ-24] an undone commit leaves everything it held staged, also the first one", async () => {
+		const p = project();
+		p.add(p.mine, "C.ssl", "three\n", "Add C\n\nWith a reason.");
+		expect(await p.git.undoCommit((await p.git.lastCommit())!.sha)).toBe("Add C\n\nWith a reason.");
+		expect((await p.git.status())!.files.map((f) => f.staged)).toEqual(["added"]);
+		expect(readFileSync(join(p.mine, "C.ssl"), "utf8")).toBe("three\n");
+		const alone = join(tmp, "alone");
+		mkdirSync(alone);
+		at(alone)("init", "-q");
+		p.add(alone, "A.ssl", "one\n");
+		const git = new Git(alone);
+		await git.undoCommit((await git.lastCommit())!.sha);
+		expect(await git.lastCommit()).toBeNull();
+		expect((await git.status())!.files.map((f) => f.staged)).toEqual(["added"]);
+	}, 30_000);
+
+	test("[REQ-23][REQ-24] a commit a remote has is left alone, whichever branch has it", async () => {
+		const p = project();
+		p.add(p.mine, "C.ssl", "three\n");
+		at(p.mine)("push", "-q", "origin", "HEAD:refs/heads/shared");
+		const last = (await p.git.lastCommit())!;
+		expect(last.onRemote).toBe("origin/shared");
+		await expect(p.git.amend("Other words", last.sha)).rejects.toThrow("already on origin/shared");
+		await expect(p.git.undoCommit(last.sha)).rejects.toThrow("already on origin/shared");
+		expect(at(p.mine)("rev-parse", "HEAD")).toBe(last.sha);
+	}, 30_000);
+
+	test("[REQ-24] the oldest commit of a shallow clone is not taken for the first", async () => {
+		const p = project();
+		p.theirCommit("B.ssl", "two\n");
+		const shallow = join(tmp, "shallow");
+		at(tmp)("clone", "-q", "--depth", "1", `file://${p.remote.replaceAll("\\", "/").replace(/^([A-Za-z]:)/, "/$1")}`, shallow);
+		at(shallow)("remote", "remove", "origin");
+		const git = new Git(shallow);
+		const last = (await git.lastCommit())!;
+		expect(last.parents).toBe(0);
+		await expect(git.undoCommit(last.sha)).rejects.toThrow("does not hold the commit before");
+	}, 30_000);
+});
+
+describe("in words", () => {
+	test("[ERR-11] git's own words become what to do, and no password is shown", () => {
+		expect(remoteTrouble("push", "fatal: could not read Username for 'https://git.example.test': terminal prompts disabled")).toBe("Could not push. Git is not signed in to git.example.test on this machine. Run git push once in the terminal, sign in there, then try again.");
+		expect(remoteTrouble("fetch", "git@git.example.test: Permission denied (publickey).")).toContain("not signed in to the remote");
+		expect(remoteTrouble("pull", "fatal: unable to access 'https://git.example.test/a.git/': Could not resolve host: git.example.test")).toBe("Could not pull. git.example.test did not answer. Check the network or VPN, then try again.");
+		expect(remoteTrouble("push", "remote: pre-receive hook declined")).toBe("Could not push. Git said: remote: pre-receive hook declined");
+		expect(withoutSecrets("To https://sam:hunter2@git.example.test/a.git")).toBe("To https://git.example.test/a.git");
+	});
+
+	test("[REQ-22] the step that is due: publish, pull before push, or none", () => {
+		const status = { initial: false, detached: false, upstream: "origin/main", ahead: 0, behind: 0 };
+		expect(remoteDue(status)).toBe("");
+		expect(remoteDue({ ...status, ahead: 2 })).toBe("push");
+		expect(remoteDue({ ...status, ahead: 2, behind: 1 })).toBe("pull");
+		expect(remoteDue({ ...status, upstream: undefined, remotes: 1 })).toBe("publish");
+		expect(remoteDue({ ...status, upstream: undefined, remotes: 0 })).toBe("");
+		expect(lastCommitProblem({ sha: "a", message: "", parents: 2 }, "undo")).toContain("a merge");
+		expect(lastCommitProblem({ sha: "a", message: "", parents: 2 }, "amend")).toBe("");
+	});
+});

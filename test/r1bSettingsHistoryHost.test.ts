@@ -13,6 +13,7 @@ import { fileUriForDbus, openFileCommand } from "../src/bun/system";
 import { compareVersions } from "../src/bun/tools";
 import { fitWindow } from "../src/bun/window";
 import { HOUSE_STYLE } from "../src/shared/styleProfile";
+import { unreadable as closeToAll } from "./machine";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-studio-r1b-"));
 afterAll(() => rmSync(rootTmp, { recursive: true, force: true }));
@@ -241,9 +242,7 @@ describe("settings security, shape safety, atomic saves, and themes", () => {
 
 			const unreadable = join(themesDir, "locked.json");
 			writeFileSync(unreadable, '{"name":"Locked"}\n');
-			const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-			const canLock = process.platform !== "win32" && !isRoot;
-			if (canLock) chmodSync(unreadable, 0o000);
+			const readable = closeToAll(unreadable);
 
 			const store = new SettingsStore(() => null);
 			try {
@@ -251,9 +250,9 @@ describe("settings security, shape safety, atomic saves, and themes", () => {
 				const ids = loaded.map((t) => t.id);
 				expect(ids).toContain("custom:good");
 				expect(ids).not.toContain("custom:subdir");
-				if (canLock) expect(ids).not.toContain("custom:locked");
+				expect(ids).not.toContain("custom:locked");
 			} finally {
-				if (canLock) chmodSync(unreadable, 0o644);
+				readable();
 			}
 
 			const srcDir = join(rootTmp, "theme-src");

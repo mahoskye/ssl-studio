@@ -32,6 +32,7 @@ import { extractTags } from "../src/shared/tags";
 import { tasks, toggleTask } from "../src/shared/tasks";
 import { ticketsFromJson, ticketsFromTable } from "../src/shared/ticketImport";
 import { wikiToMarkdown } from "../src/shared/wikiMarkup";
+import { canLink } from "./machine";
 
 function makePngBytes(width: number, height: number): Uint8Array {
 	const buf = new Uint8Array(33);
@@ -347,7 +348,7 @@ describe("R7A.1 — DOCX security, crash resistance, XML 1.0 validity & fidelity
 });
 
 describe("R7A.2 — project.ts security containment, ENOTDIR, inode cache stamp, P2-23 & backend conflict sourcePath", () => {
-	test("blocks schema drift path traversal and symlink escapes, prevents listDocs existence oracles, handles ENOTDIR, and enforces inode cache stamps", async () => {
+	test.skipIf(!canLink)("blocks schema drift path traversal and symlink escapes, prevents listDocs existence oracles, handles ENOTDIR, and enforces inode cache stamps", async () => {
 		const root = mkdtempSync(join(tmpdir(), "ssl-studio-r7a-ws-"));
 		const outside = mkdtempSync(join(tmpdir(), "ssl-studio-r7a-out-"));
 		try {

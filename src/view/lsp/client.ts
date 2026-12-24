@@ -123,10 +123,9 @@ export class LspClient {
 		});
 	}
 
-	/** Fails every request in flight, e.g. when the server restarts. */
-	rejectAll(reason: string) {
-		const safeReason = redactSecrets(safeErrorMessage(reason, "LSP session reset"));
-		for (const waiter of this.pending.values()) waiter.reject(new Error(`${waiter.method}: ${safeReason}`));
+	/** The server went down: what waits for it is refused, in words that whoever asked can show as they are. */
+	rejectAll() {
+		for (const waiter of this.pending.values()) waiter.reject(new Error("the language server stopped before it answered"));
 		this.pending.clear();
 		// Nothing is owed any more, so nothing shows a silence: the next server is judged by what it is asked.
 		this.heardAnswer();

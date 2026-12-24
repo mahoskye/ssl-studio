@@ -2392,7 +2392,7 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 		expect(writeCalls.some((w) => w.path === "/ws/design/_CON.plan.json")).toBe(true);
 
 		// 6. Real POSIX symlinked-ancestor filesystem coverage via realpathSync.native(mkdtempSync(...)) (C3-11)
-		if (process.platform !== "win32") {
+		{
 			const realBase = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-plan-sym-")));
 			try {
 				const realWs = join(realBase, "real", "workspace");

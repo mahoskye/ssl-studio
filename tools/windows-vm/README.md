@@ -16,7 +16,8 @@ evaluation (90 days, for testing and evaluation).
    `serve` afterwards.
 5. On the host: `tools/windows-vm/vm.sh push`, then
    `tools/windows-vm/vm.sh ssh "powershell -ExecutionPolicy Bypass -File provision.ps1"`.
-   That installs Git, Node, Bun and opencode 2.2.5, builds the app with the
+   That turns on Windows' developer mode (the tests make links to files),
+   installs Git, Node, Bun and opencode 2.2.5, builds the app with the
    pinned language server, and starts the self-test in the guest's desktop.
 6. `tools/windows-vm/vm.sh fetch` copies back `selftest.json` and the log.
 
@@ -34,3 +35,18 @@ seeing where it is without the window.
 
 The VM's files live in `~/vms/ssl-studio-win11` (`SSL_STUDIO_VM`), never in
 the repository. SSH is forwarded on 127.0.0.1 only.
+
+## Driving the app's own window
+
+Set `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` to `--remote-debugging-port=9333
+--remote-allow-origins=*` before the app starts, in the desktop session, and
+tunnel the port over SSH (`-L 9333:127.0.0.1:9333`). The window is then driven
+like any page of a browser. Two things it does not show:
+
+- Keys sent that way go to the page, wherever Windows has put the keyboard.
+  Keys through the machine do not: `sendkey` on QEMU's monitor socket. That
+  is how the lost keyboard after `Alt+Tab` was found.
+- Over SSH a program is started as administrator, and `Ctrl+C` does nothing to
+  it. A task registered with `-LogonType Interactive -RunLevel Limited` runs as
+  the developer does, and with `-RunLevel Highest` as an administrator in the
+  same desktop. The tests pass in all three.

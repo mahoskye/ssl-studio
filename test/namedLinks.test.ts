@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listDocs, namesIn, readProject } from "../src/bun/project";
 import { WorkspaceFiles } from "../src/bun/workspace";
-import { docByName, linkedFrom, nameBeingWritten, nameChoices, nameFor, namedLink, namedLinksIn, namePlaces, namesToFollow, withNames } from "../src/shared/namedLinks";
+import { buildDocNameIndex, docByName, linkedFrom, nameBeingWritten, nameChoices, nameFor, namedLink, namedLinksIn, namePlaces, namesakes, namesToFollow, withNames } from "../src/shared/namedLinks";
 import type { DocFile } from "../src/shared/protocol";
 
 const doc = (path: string, more: Partial<DocFile> = {}): DocFile => ({ path, name: path.split("/").pop()!, group: "docs", exists: true, ...more });
@@ -100,7 +100,7 @@ describe("the name to write for a document", () => {
 			doc("/work/project/docs/tickets/DEMO-1.md", { group: "tickets", ticket: "DEMO-1" }),
 		];
 		const names = catalogs.map((file) => nameFor(file, catalogs, root));
-		expect(names).toEqual(["INDEX", "docs/specs/INDEX", "docs/README", "README", "docs/specs/DEMO-1", "DEMO-1"]);
+		expect(names).toEqual(["docs/tickets/INDEX", "docs/specs/INDEX", "docs/README", "README", "docs/specs/DEMO-1", "DEMO-1"]);
 	});
 	test("leads back to the document, whichever it is", () => {
 		for (const file of files.filter((f) => f.exists)) expect(docByName(nameFor(file, files, root)!, files, root)).toBe(file);
@@ -291,6 +291,24 @@ describe("a name written anew must stand there whole", () => {
 	});
 });
 
+describe("a name several documents answer to", () => {
+	const list = [
+		doc(`${root}/docs/tickets/LIMS-7/LIMS-7.md`, { group: "tickets", ticket: "LIMS-7" }),
+		doc(`${root}/docs/tickets/LIMS-7/Plan.md`, { group: "tickets", ticket: "LIMS-7" }),
+		doc(`${root}/docs/specs/Plan.md`, { group: "specs", title: "The plan" }),
+		doc(`${root}/docs/Other.md`, { title: "The plan" }),
+		doc(`${root}/docs/Alone.md`),
+	];
+	const of = (name: string) => namesakes(name, buildDocNameIndex(list, root)).map((file) => file.path.slice(root.length + 1));
+	test("[REQ-07] each of them is named, the one the link leads to first", () => {
+		expect(of("plan")).toEqual(["docs/tickets/LIMS-7/Plan.md", "docs/specs/Plan.md"]);
+		expect(of("The plan")).toEqual(["docs/specs/Plan.md", "docs/Other.md"]);
+	});
+	test("[REQ-07] an exact path, a ticket's key and a name of one document are clear", () => {
+		for (const name of ["docs/specs/Plan", "LIMS-7", "Alone", "Nobody"]) expect(of(name)).toEqual([]);
+	});
+});
+
 describe("a rename that changes what a name means", () => {
 	const list = (paths: [string, Partial<DocFile>?][]) => paths.map(([path, more]) => doc(`${root}/${path}`, more));
 	const at = (name: string) => [{ path: `${root}/docs/a.md`, line: 1, column: 2, name }];
@@ -299,8 +317,8 @@ describe("a rename that changes what a name means", () => {
 		const after = list([["docs/Notes.md"], ["docs/specs/Notes.md", { group: "specs" }]]);
 		const moved = (path: string) => (path === `${root}/docs/specs/Other.md` ? `${root}/docs/specs/Notes.md` : path);
 		expect(namesToFollow(at("Notes"), before, after, moved, root).map((f) => f.instead)).toEqual(["docs/Notes"]);
-		// The spec is before the note in the order names are matched in, so the bare name is now the spec's.
-		expect(namesToFollow(at("Other"), before, after, moved, root).map((f) => f.instead)).toEqual(["Notes"]);
+		// The bare name would now lead to the spec, but it is the note's name too: a name that is written is one document's alone.
+		expect(namesToFollow(at("Other"), before, after, moved, root).map((f) => f.instead)).toEqual(["docs/specs/Notes"]);
 	});
 	test("a ticket named by its file's name, with no key of its own written, is followed", () => {
 		const before = list([["docs/tickets/DEMO-2.md", { group: "tickets", ticket: "DEMO-2" }]]);

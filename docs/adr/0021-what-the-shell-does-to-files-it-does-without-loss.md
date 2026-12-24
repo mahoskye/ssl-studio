@@ -1,10 +1,11 @@
 # ADR 0021: What the shell does to files, it does without loss
 
-**Status:** Draft
+**Status:** Accepted
 **Date:** 2026-11-19
 **Decided by:** the agent's draft, written from steps 5 to 7 of
 [the audit's build plan](../VSCODE-AUDIT.md#the-build-plan) and two
-reviews of them; the user has not reviewed it.
+reviews of them. The user went through it on 2026-12-24 and asked for one
+change: files are copied to and from the system's file manager.
 
 Under [ADR 0009](0009-nothing-is-lost-or-destroyed-without-a-say.md),
 [ADR 0002](0002-text-is-the-source-of-truth.md) and
@@ -28,8 +29,16 @@ Under [ADR 0009](0009-nothing-is-lost-or-destroyed-without-a-say.md),
   language server is told.
 - **A drop asks; a paste does not.** A drop is easily a slip of the hand.
   A paste was asked for twice already.
-- **What is cut or copied in the tree is the app's own.** It is not put
-  on the system's clipboard, where a file is only its path as text.
+- **Files are copied to and from the system's file manager.** What is
+  copied or cut in the tree is put on the system's clipboard as files, and
+  files copied in File Explorer, Finder or a Linux file manager can be
+  pasted in the tree. What was copied last is what is pasted.
+- **Another program only ever gets a copy, and so does the tree.** A cut is
+  offered outside as a copy, so that no other program moves a file of the
+  project away unseen. Files that were cut outside are copied in, and their
+  originals stay where they are.
+- **A pasted file is the file.** It is copied byte for byte and nothing is
+  converted. A Word or HTML file that is dropped still becomes Markdown.
 - **A file that is not text is never read as text.** A picture is shown;
   other bytes say what they are. The backend refuses to write text over
   either, so that no part of the app can do it by mistake. An editor may
@@ -71,8 +80,12 @@ Under [ADR 0009](0009-nothing-is-lost-or-destroyed-without-a-say.md),
   before it is replaced.
 - Local history grows by a snapshot or two for each file a replace
   writes.
-- Copying a file between two workspaces, or in from the system's file
-  manager, is not done by cut and paste here.
+- Files are on the system's clipboard only in the desktop app. In a browser
+  a page is not given them, and cut and paste stay inside the tree there.
+- On Linux it needs `xclip` or `wl-clipboard`. Without either, cut and paste
+  stay inside the tree.
+- The backend copies in only what it has just read from the clipboard, so
+  that no page can name a path outside the project and have it copied.
 - All of this rests on the app hearing of changes made by other
   programs, and it does not hear of all of them: see
   [the audit](../VSCODE-AUDIT.md#looked-at-and-not-checked).
@@ -97,4 +110,6 @@ and was changed while it was a draft; what changed is kept here.
   says where the expression is run: run in the window over unsaved text,
   one that never ends froze the window. The consequence about leaving
   results out was no longer true and is corrected; the one about a file
-  edited in between is new. The user has not reviewed this change.
+  edited in between is new.
+- 2026-12-24, on the user's word: files go to and come from the system's
+  file manager. It said that what is cut or copied is the app's own.

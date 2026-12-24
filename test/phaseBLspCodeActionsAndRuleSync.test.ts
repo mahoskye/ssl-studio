@@ -7,8 +7,6 @@
 // 5. Behavioral Command Palette `fixAllActiveSslDocument` tests + 27-theme WCAG AA contrast sweep
 // 6. Live JSON-RPC stdio round-trip against the pinned starlims-lsp (when present)
 import { afterAll, describe, expect, mock, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
 import { createFrameReader, frame } from "../src/bun/frames";
 import { LSP_PIN } from "../src/bun/tools";
@@ -18,6 +16,7 @@ import { contrast, TEXT } from "../src/shared/contrast";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
 import { applyTextEdits } from "../src/view/lsp/edits";
+import lspCodeList from "./data/lsp-diagnostic-codes.json";
 import { pinnedServer } from "./pinnedFormatter";
 
 function parseHexRgb(hex: string): [number, number, number] {
@@ -498,10 +497,11 @@ describe("ADR 0059: DIAGNOSTIC_HINTS 1:1 sync with starlims-lsp canonical rule c
 		expect(formatted).toContain("colon notation (oObj:Prop)");
 	});
 
-	const goDiagCodesPath = resolve(import.meta.dir, "..", "..", "starlims-lsp", "internal", "providers", "diagnostic_codes.go");
-	test.skipIf(!existsSync(goDiagCodesPath))("every key in DIAGNOSTIC_HINT_CODES exists verbatim in ../starlims-lsp diagnostic_codes.go", () => {
-		const goSrc = readFileSync(goDiagCodesPath, "utf8");
-		const lspCodes = new Set([...goSrc.matchAll(/=\s*"([a-z0-9_]+)"/g)].map((m) => m[1]!));
+	// The server's own list, from internal/providers/diagnostic_codes.go at the tag of the version. It is taken anew with
+	// each version: every `= "name"` in that file.
+	test("every key in DIAGNOSTIC_HINT_CODES is a code of the pinned starlims-lsp, verbatim", () => {
+		expect(lspCodeList.version).toBe(LSP_PIN);
+		const lspCodes = new Set(lspCodeList.codes);
 		expect(lspCodes.size).toBeGreaterThanOrEqual(150);
 		const unknown = DIAGNOSTIC_HINT_CODES.filter((c) => !lspCodes.has(c));
 		expect(unknown).toEqual([]);

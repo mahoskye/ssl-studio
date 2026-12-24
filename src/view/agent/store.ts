@@ -15,11 +15,13 @@ import { backend, on } from "../backend";
 import { canonical, log, notify, onWorkspaceFullReset, saveSetting, state, workspaceKey } from "../state";
 import { choose } from "../dialogs";
 import { looksCut } from "../plan/assist";
-import { attempt, cutNote, decideModel, errorText, Turns } from "./logic";
+import { attempt, cutNote, decideModel, errorText, turnNote, Turns } from "./logic";
 
 export type EntryMeta = {
 	ticket?: string;
 	codePath?: string;
+	/** The part of that file which went with the question, when it was not all of it: "procedure DaysLeft, lines 40-58". */
+	codePart?: string;
 	isCatalogPrompt?: boolean;
 };
 
@@ -190,6 +192,7 @@ function readSavedThreads(canonRoot: string): SavedThread[] {
 						? {
 								...(typeof e.turn.ticket === "string" ? { ticket: e.turn.ticket } : {}),
 								...(typeof e.turn.codePath === "string" ? { codePath: e.turn.codePath } : {}),
+								...(typeof e.turn.codePart === "string" ? { codePart: e.turn.codePart } : {}),
 								...(typeof e.turn.isCatalogPrompt === "boolean" ? { isCatalogPrompt: e.turn.isCatalogPrompt } : {}),
 							}
 						: undefined;
@@ -1700,7 +1703,7 @@ export async function ask(
 			},
 		])) as AgentReply;
 		if (!stillCurrent()) return null;
-		const cost = reply.cost ? `, cost ${reply.cost}` : "";
+
 		const outcome = reply.outcome === "interrupted" && turns.stopping ? "stopped by you" : reply.outcome;
 		if (channel === "chat") {
 			if (turnState.streamedEntryId === null && typeof reply.text === "string" && (reply.text.length > 0 || Boolean(reply.reasoning))) {
@@ -1720,13 +1723,13 @@ export async function ask(
 					if (reply.text && !hit.text) hit.text = reply.text;
 				});
 			}
-			addEntry({ role: "note", text: `${outcome} · ${reply.tokens?.input ?? 0} in / ${reply.tokens?.output ?? 0} out tokens${cost}${reply.error ? ` · ${reply.error}` : ""}` });
+			addEntry({ role: "note", text: turnNote(outcome, reply) });
 			// A local model's context drops what does not fit without a word: the reply then answers a question it only half saw.
 			const cut = cutNote(looksCut(text.length, reply.tokens?.input ?? 0), Boolean(options.sessionID));
 			if (cut) addEntry({ role: "note", text: cut });
 		} else {
 			log(
-				`${options.show ?? options.title ?? "Automated agent turn"}: ${outcome} · ${reply.tokens?.input ?? 0} in / ${reply.tokens?.output ?? 0} out tokens${cost}${reply.error ? ` · ${reply.error}` : ""}`,
+				`${options.show ?? options.title ?? "Automated agent turn"}: ${turnNote(outcome, reply)}`,
 				"agent",
 				reply.outcome !== "succeeded" && outcome !== "stopped by you" ? "error" : "info",
 			);

@@ -10,6 +10,7 @@ import { dirs } from "../src/bun/paths";
 import { catalogFilesOf, listDocs, readProject } from "../src/bun/project";
 import { checked, merge, SettingsStore } from "../src/bun/settings";
 import { READ_MAX_BYTES, WorkspaceFiles } from "../src/bun/workspace";
+import { access, giveAccess } from "./machine";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-p3l-files-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -23,14 +24,10 @@ const root0 = posix && process.getuid?.() === 0;
 const modeOf = (path: string) => statSync(path).mode & 0o777;
 const leftovers = (dir: string) => readdirSync(dir).filter((name) => name.endsWith(".ssl-studio-tmp") || name.endsWith(".tmp"));
 
-/** A link, or false where this system does not let one be made (the test is then passed over). */
+/** A link. Where this system does not let one be made the test fails: it could ask nothing. */
 const link = (target: string, at: string) => {
-	try {
-		symlinkSync(target, at);
-		return true;
-	} catch {
-		return false;
-	}
+	symlinkSync(target, at);
+	return true;
 };
 
 const makeHost = (): Host => ({
@@ -129,7 +126,7 @@ describe("1. a project folder that is a link out of the workspace", () => {
 });
 
 describe("2. a file whose name is as long as a name may be", () => {
-	test.skipIf(!posix)("is saved, again and again, and nothing is left beside it", async () => {
+	test("is saved, again and again, and nothing is left beside it", async () => {
 		const root = fresh("long-name");
 		const ws = new WorkspaceFiles(root);
 		// 255 bytes, the most a name may have on the usual file systems; and one of letters that take two bytes each.
@@ -180,7 +177,7 @@ describe("3. a text too large to open", () => {
 	});
 
 	// Where a file can be given a size without being given the bytes (not on Windows, where it would take the room).
-	test.skipIf(!posix)("is refused by its size, before it is read", async () => {
+	test("is refused by its size, before it is read", async () => {
 		const root = fresh("large-unread");
 		const ws = new WorkspaceFiles(root);
 		sized(join(root, "dump.sql"), 3 * 1024 * 1024 * 1024);
@@ -369,7 +366,7 @@ describe("5. a settings file that is a link", () => {
 			const dotfiles = fresh("dotfiles");
 			mkdirSync(config, { recursive: true });
 			writeFileSync(join(dotfiles, "studio.json"), '{ "fontSize": 15 }\n');
-			if (posix) chmodSync(join(dotfiles, "studio.json"), 0o640);
+			const given = giveAccess(join(dotfiles, "studio.json"), 0o640);
 			const file = join(config, "settings.json");
 			if (!link(join(dotfiles, "studio.json"), file)) return;
 			const store = new SettingsStore(() => null);
@@ -378,7 +375,7 @@ describe("5. a settings file that is a link", () => {
 			expect(effective.minimap).toBe(false);
 			expect(lstatSync(file).isSymbolicLink()).toBe(true);
 			expect(JSON.parse(readFileSync(join(dotfiles, "studio.json"), "utf8"))).toEqual({ fontSize: 15, minimap: false });
-			if (posix) expect(modeOf(join(dotfiles, "studio.json"))).toBe(0o640);
+			expect(access(join(dotfiles, "studio.json"))).toBe(given);
 			// Nothing is left beside the link or beside its file.
 			expect(readdirSync(config)).toEqual(["settings.json"]);
 			expect(readdirSync(dotfiles)).toEqual(["studio.json"]);
@@ -421,7 +418,7 @@ describe("5. a settings file that is a link", () => {
 		});
 	});
 
-	test.skipIf(!posix)("a theme whose name is as long as a name may be is kept", async () => {
+	test("a theme whose name is as long as a name may be is kept", async () => {
 		await withDirs("dirs-theme-long", async ({ config }) => {
 			const from = fresh("theme-long");
 			const name = `${"t".repeat(250)}.json`;
@@ -473,12 +470,8 @@ describe("7. a file with other names, and a read-only file", () => {
 	test("a save of a file with a hard link is seen under both names, and they stay one file", async () => {
 		const root = fresh("hard");
 		writeFileSync(join(root, "One.ssl"), ":RETURN 1;\n");
-		try {
-			linkSync(join(root, "One.ssl"), join(root, "Other.ssl"));
-		} catch {
-			return;
-		}
-		if (posix) chmodSync(join(root, "One.ssl"), 0o640);
+		linkSync(join(root, "One.ssl"), join(root, "Other.ssl"));
+		const given = giveAccess(join(root, "One.ssl"), 0o640);
 		const inode = statSync(join(root, "One.ssl")).ino;
 		const ws = new WorkspaceFiles(root);
 		const saved = await ws.write(join(root, "One.ssl"), ":RETURN 2;\n/* longer than it was */\n");
@@ -492,7 +485,7 @@ describe("7. a file with other names, and a read-only file", () => {
 		expect(statSync(join(root, "One.ssl")).nlink).toBe(2);
 		expect(statSync(join(root, "One.ssl")).ino).toBe(inode);
 		expect(statSync(join(root, "Other.ssl")).ino).toBe(inode);
-		if (posix) expect(modeOf(join(root, "Other.ssl"))).toBe(0o640);
+		expect(access(join(root, "Other.ssl"))).toBe(given);
 		expect(readdirSync(root).sort()).toEqual(["One.ssl", "Other.ssl"]);
 	});
 
@@ -503,10 +496,10 @@ describe("7. a file with other names, and a read-only file", () => {
 		const ws = new WorkspaceFiles(root);
 		await ws.write(join(root, "One.ssl"), ":RETURN 2;\n");
 		expect(readFileSync(join(root, "One.ssl"), "utf8")).toBe(":RETURN 2;\n");
-		if (posix) expect(statSync(join(root, "One.ssl")).ino).not.toBe(inode);
+		expect(statSync(join(root, "One.ssl")).ino).not.toBe(inode);
 	});
 
-	test.skipIf(!posix || root0)("a read-only file is not written over, by text, by bytes, or through a link, and stays read-only", async () => {
+	test.skipIf(root0)("a read-only file is not written over, by text, by bytes, or through a link, and stays read-only", async () => {
 		const root = fresh("read-only");
 		mkdirSync(join(root, "lib"));
 		const file = join(root, "lib", "Frozen.ssl");
@@ -527,13 +520,14 @@ describe("7. a file with other names, and a read-only file", () => {
 			chmodSync(file, 0o644);
 			await ws.write(file, ":RETURN 2;\n");
 			expect(readFileSync(file, "utf8")).toBe(":RETURN 2;\n");
-			expect(modeOf(file)).toBe(0o644);
+			// Windows keeps of a file's mode only whether it may be written.
+			expect(modeOf(file)).toBe(posix ? 0o644 : 0o666);
 		} finally {
 			chmodSync(file, 0o644);
 		}
 	});
 
-	test.skipIf(!posix || root0)("the backend's save of a read-only file fails with those words, which the view shows", async () => {
+	test.skipIf(root0)("the backend's save of a read-only file fails with those words, which the view shows", async () => {
 		await withDirs("dirs-read-only", async () => {
 			const root = fresh("read-only-backend");
 			const file = join(root, "Frozen.ssl");

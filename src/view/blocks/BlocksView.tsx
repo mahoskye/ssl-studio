@@ -4,6 +4,7 @@
 // reordering, and clean line-numbered code expanded on demand. Always a view of
 // the text, never a copy: every edit hits the Monaco model directly so one undo
 // stack serves both modes (ADR 0002).
+import { appMade } from "../editor/appMade";
 import { Icon, type IconName } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
 import { createEffect, createMemo, createSignal, createStore, For, Match, onCleanup, reconcile, Show, Switch, untrack } from "solid-js";
@@ -154,7 +155,7 @@ function Code(props: { text: string }) {
 		() => `${state.settings.theme}\u0000${state.settings.themeMaterial ?? ""}\u0000${props.text}`,
 		(source) => monaco.editor.colorize(source.slice(source.indexOf("\u0000", source.indexOf("\u0000") + 1) + 1), "ssl", { tabSize: 4 }),
 	);
-	return <code class="block-code" innerHTML={html() ?? ""} />;
+	return <code ref={appMade} class="block-code" innerHTML={html() ?? ""} />;
 }
 
 export function BlocksView(props: { path: string; group: number }) {

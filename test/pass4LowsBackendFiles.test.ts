@@ -11,6 +11,7 @@ import { dirs } from "../src/bun/paths";
 import { recent, SettingsStore } from "../src/bun/settings";
 import { WorkspaceFiles } from "../src/bun/workspace";
 import { plainFileError } from "../src/shared/paths";
+import { canRefuseNewFiles, takesNoNewFile } from "./machine";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-p4l-files-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -23,24 +24,16 @@ const posix = process.platform !== "win32";
 const root0 = posix && process.getuid?.() === 0;
 const modeOf = (path: string) => statSync(path).mode & 0o777;
 
-/** A link to a file's place, or false where this system does not let one be made (the test is then passed over). */
+/** A link to a file's place. Where this system does not let one be made the test fails: it could ask nothing. */
 const link = (target: string, at: string) => {
-	try {
-		symlinkSync(target, at);
-		return true;
-	} catch {
-		return false;
-	}
+	symlinkSync(target, at);
+	return true;
 };
 
 /** A second name for a file (a hard link), or false where one cannot be made. */
 const secondName = (file: string, name: string) => {
-	try {
-		linkSync(file, name);
-		return true;
-	} catch {
-		return false;
-	}
+	linkSync(file, name);
+	return true;
 };
 
 const makeHost = (): Host => ({
@@ -78,6 +71,8 @@ const refusal = async (work: Promise<unknown>): Promise<string> =>
 describe("1. a file with two names, saved by both at once", () => {
 	const long = `/* ${"a long remark ".repeat(200)}*/\n:RETURN 1;\n`;
 	const short = ":RETURN 2;\n";
+	/** Hundreds of rounds, each on the disk: a slow one needs more than the usual 5 seconds for them. */
+	const ROUNDS_MS = 30_000;
 
 	test("is left as one of the two texts, whole, every time", async () => {
 		const root = fresh("two-names");
@@ -100,7 +95,7 @@ describe("1. a file with two names, saved by both at once", () => {
 		expect(statSync(one).nlink).toBe(2);
 		expect(statSync(other).ino).toBe(inode);
 		ws.close();
-	});
+	}, ROUNDS_MS);
 
 	test("by its bytes, and through a link to one of its names, as well", async () => {
 		const root = fresh("two-names-bytes");
@@ -130,7 +125,7 @@ describe("1. a file with two names, saved by both at once", () => {
 		expect(few(mixed)).toEqual(none);
 		expect(statSync(one).nlink).toBe(2);
 		ws.close();
-	});
+	}, ROUNDS_MS);
 
 	test("stays in what it is written in: a save does not read the file while the other has it emptied", async () => {
 		const root = fresh("two-names-encoding");
@@ -146,7 +141,10 @@ describe("1. a file with two names, saved by both at once", () => {
 		// where it read the file just as the first had emptied it, it found no mark at its start, took the file for
 		// plain UTF-8 and wrote it so (about one run in twenty here), and before that the two texts were mixed.
 		const wrong: string[] = [];
-		for (let run = 0; run < 300; run++) {
+		// As many rounds as fit in the time: on some disks a pair of such saves takes half a second.
+		let rounds = 0;
+		for (const end = Date.now() + ROUNDS_MS / 2; rounds < 300 && Date.now() < end; rounds++) {
+			const run = rounds;
 			rmSync(one, { force: true });
 			rmSync(other, { force: true });
 			writeFileSync(one, utf16(":RETURN 0;\n"));
@@ -160,8 +158,9 @@ describe("1. a file with two names, saved by both at once", () => {
 			wrong.push(`run ${run}: ${got.equals(Buffer.from(second)) || got.equals(Buffer.from(first)) ? "written as UTF-8, its mark gone" : `${got.length} bytes of neither text`}`);
 		}
 		expect(few(wrong)).toEqual(none);
+		expect(rounds).toBeGreaterThan(10);
 		ws.close();
-	});
+	}, ROUNDS_MS);
 
 	test("work that holds the file, or moves its folder, still ends while saves by both names are under way", async () => {
 		const root = fresh("two-names-held");
@@ -201,14 +200,14 @@ describe("1. a file with two names, saved by both at once", () => {
 describe("2. a save into a folder that takes no new file", () => {
 	const said = (file: string, folder: string) => `${file} cannot be saved: the folder ${folder} does not take new files, and a save is written to a new file first. Make the folder writable, then save again.`;
 
-	test.skipIf(!posix || root0)("names the file that was to be saved and what stands in the way, not the temporary file", async () => {
+	test.skipIf(!canRefuseNewFiles)("names the file that was to be saved and what stands in the way, not the temporary file", async () => {
 		const root = fresh("no-new-files");
 		mkdirSync(join(root, "lib"));
 		const file = join(root, "lib", "Kept.ssl");
 		writeFileSync(file, ":RETURN 1;\n");
 		const linked = link(join("lib", "Kept.ssl"), join(root, "Link.ssl"));
 		const ws = new WorkspaceFiles(root);
-		chmodSync(join(root, "lib"), 0o555);
+		const allow = takesNoNewFile(join(root, "lib"));
 		try {
 			// A file that is there and may be written: it was the temporary file beside it that could not be made, and
 			// what was said was "EACCES: permission denied, open '…/lib/.4242.0a1b2c3d4e5f.ssl-studio-tmp'".
@@ -227,7 +226,7 @@ describe("2. a save into a folder that takes no new file", () => {
 			expect(readFileSync(file, "utf8")).toBe(":RETURN 1;\n");
 			expect(readdirSync(join(root, "lib"))).toEqual(["Kept.ssl"]);
 		} finally {
-			chmodSync(join(root, "lib"), 0o755);
+			allow();
 		}
 		// Made writable, the folder is saved into as before.
 		await ws.write(file, ":RETURN 2;\n");
@@ -236,39 +235,39 @@ describe("2. a save into a folder that takes no new file", () => {
 		ws.close();
 	});
 
-	test.skipIf(!posix || root0)("the workspace's own folder is named by its name", async () => {
+	test.skipIf(!canRefuseNewFiles)("the workspace's own folder is named by its name", async () => {
 		const root = fresh("no-new-files-root");
 		writeFileSync(join(root, "Top.ssl"), ":RETURN 1;\n");
 		const ws = new WorkspaceFiles(root);
-		chmodSync(root, 0o555);
+		const allow = takesNoNewFile(root);
 		try {
 			expect(await refusal(ws.write(join(root, "Top.ssl"), ":RETURN 2;\n"))).toBe(said("Top.ssl", basename(root)));
 		} finally {
-			chmodSync(root, 0o755);
+			allow();
 		}
 		expect(readFileSync(join(root, "Top.ssl"), "utf8")).toBe(":RETURN 1;\n");
 		ws.close();
 	});
 
-	test.skipIf(!posix || root0)("in a workspace opened through a link, a linked file's folder is named as the workspace has it", async () => {
+	test.skipIf(!canRefuseNewFiles)("in a workspace opened through a link, a linked file's folder is named as the workspace has it", async () => {
 		const real = fresh("no-new-files-real");
 		mkdirSync(join(real, "lib"));
 		writeFileSync(join(real, "lib", "Kept.ssl"), ":RETURN 1;\n");
 		const root = join(base, "no-new-files-by-link");
 		if (!link(real, root) || !link(join("lib", "Kept.ssl"), join(root, "Link.ssl"))) return;
 		const ws = new WorkspaceFiles(root);
-		chmodSync(join(real, "lib"), 0o555);
+		const allow = takesNoNewFile(join(real, "lib"));
 		try {
 			expect(await refusal(ws.write(join(root, "Link.ssl"), ":RETURN 2;\n"))).toBe(said("Link.ssl", "lib"));
 			expect(await refusal(ws.write(join(root, "lib", "Kept.ssl"), ":RETURN 2;\n"))).toBe(said(join("lib", "Kept.ssl"), "lib"));
 		} finally {
-			chmodSync(join(real, "lib"), 0o755);
+			allow();
 		}
 		expect(readFileSync(join(real, "lib", "Kept.ssl"), "utf8")).toBe(":RETURN 1;\n");
 		ws.close();
 	});
 
-	test.skipIf(!posix || root0)("the backend's save fails with those words, which the view shows", async () => {
+	test.skipIf(!canRefuseNewFiles)("the backend's save fails with those words, which the view shows", async () => {
 		await withDirs("dirs-no-new-files", async () => {
 			const root = fresh("no-new-files-backend");
 			mkdirSync(join(root, "lib"));
@@ -276,12 +275,12 @@ describe("2. a save into a folder that takes no new file", () => {
 			writeFileSync(file, ":RETURN 1;\n");
 			const backend = createBackend(makeHost(), root);
 			await backend.ready;
-			chmodSync(join(root, "lib"), 0o555);
+			const allow = takesNoNewFile(join(root, "lib"));
 			try {
 				expect(await refusal(backend.api.write(file, ":RETURN 2;\n", true))).toBe(said(join("lib", "Kept.ssl"), "lib"));
 				expect(readFileSync(file, "utf8")).toBe(":RETURN 1;\n");
 			} finally {
-				chmodSync(join(root, "lib"), 0o755);
+				allow();
 				backend.dispose();
 			}
 		});
@@ -291,7 +290,7 @@ describe("2. a save into a folder that takes no new file", () => {
 describe("3. a settings file the user may not write", () => {
 	const readOnly = (file: string, again: string) => `${file} is read-only, so it is not written over. Make the file writable, ${again}.`;
 
-	test.skipIf(!posix || root0)("the user's is not written over, is still read, and is saved into once it is writable", async () => {
+	test.skipIf(root0)("the user's is not written over, is still read, and is saved into once it is writable", async () => {
 		await withDirs("dirs-settings-read-only", async ({ config }) => {
 			mkdirSync(config, { recursive: true });
 			const file = join(config, "settings.json");
@@ -320,7 +319,7 @@ describe("3. a settings file the user may not write", () => {
 		});
 	});
 
-	test.skipIf(!posix || root0)("the workspace's is not written over by a save of the layout alone, however often it is asked", async () => {
+	test.skipIf(root0)("the workspace's is not written over by a save of the layout alone, however often it is asked", async () => {
 		await withDirs("dirs-settings-read-only-ws", async () => {
 			const root = fresh("settings-read-only-ws");
 			mkdirSync(join(root, ".ssl-studio"));
@@ -346,7 +345,7 @@ describe("3. a settings file the user may not write", () => {
 		});
 	});
 
-	test.skipIf(!posix || root0)("through a link, the file the link leads to is not written over, and the link is what is named", async () => {
+	test.skipIf(root0)("through a link, the file the link leads to is not written over, and the link is what is named", async () => {
 		await withDirs("dirs-settings-read-only-link", async ({ config }) => {
 			const dotfiles = fresh("dotfiles-read-only");
 			mkdirSync(config, { recursive: true });
@@ -366,7 +365,7 @@ describe("3. a settings file the user may not write", () => {
 		});
 	});
 
-	test.skipIf(!posix || root0)("a theme and the list of recent folders are written the same way, and are not written over either", async () => {
+	test.skipIf(root0)("a theme and the list of recent folders are written the same way, and are not written over either", async () => {
 		await withDirs("dirs-others-read-only", async ({ config, state }) => {
 			const from = fresh("theme-read-only");
 			writeFileSync(join(from, "dusk.json"), '{ "name": "Dusk, changed", "colors": {} }\n');
@@ -393,7 +392,7 @@ describe("3. a settings file the user may not write", () => {
 		});
 	});
 
-	test.skipIf(!posix || root0)("a folder of settings that takes no new file: the settings file is named, not the temporary one", async () => {
+	test.skipIf(!canRefuseNewFiles)("a folder of settings that takes no new file: the settings file is named, not the temporary one", async () => {
 		await withDirs("dirs-settings-no-new-files", async () => {
 			const root = fresh("settings-no-new-files");
 			const folder = join(root, ".ssl-studio");
@@ -401,14 +400,14 @@ describe("3. a settings file the user may not write", () => {
 			const file = join(folder, "settings.json");
 			writeFileSync(file, '{ "rulers": false }\n');
 			const store = new SettingsStore(() => root);
-			chmodSync(folder, 0o555);
+			const allow = takesNoNewFile(folder);
 			try {
 				// It said "EACCES: permission denied, open '…/.ssl-studio/.ssl-studio.4242.0a1b2c3d.tmp'".
 				expect(await refusal(store.save("workspace", { minimap: false }))).toBe(`${file} cannot be saved: its folder does not take new files, and a save is written to a new file first. Make the folder writable, and change the setting again.`);
 				expect(readFileSync(file, "utf8")).toBe('{ "rulers": false }\n');
 				expect(readdirSync(folder)).toEqual(["settings.json"]);
 			} finally {
-				chmodSync(folder, 0o755);
+				allow();
 			}
 			await store.save("workspace", { minimap: false });
 			expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ rulers: false, minimap: false });

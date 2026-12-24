@@ -1,11 +1,12 @@
 // The window: menu bar, activity bar, side bar, editor groups, bottom panel, status bar.
 import { Icon } from "./Icon";
 import { createEffect, createMemo, createSignal, For, Match, onCleanup, onSettled, Show, snapshot, Switch, untrack } from "solid-js";
+import { releaseChecks, useReleaseChecksCount } from "./releaseChecks";
 import { docChecks } from "../shared/docChecks";
 import { folderParts } from "../shared/docSections";
 import { CATALOG_AREAS } from "../shared/projectDocs";
 import { badgeText } from "../shared/statusBar";
-import { backend } from "./backend";
+import { backend, inApp } from "./backend";
 import { docAuditData } from "./docAudit";
 import { Dialogs } from "./dialogs";
 import { RowMenu } from "./panels/RowMenu";
@@ -26,7 +27,7 @@ import { debug, isDebugActiveReactive } from "./debug/store";
 import { changedCount, useGit } from "./git";
 import { Objects, useSymbols } from "./panels/Objects";
 import { Output, OutputHeaderActions, Problems, ProblemsHeaderActions, scopedCounts } from "./panels/Problems";
-import { Terminal, TerminalHeaderActions, terminalCount } from "./panels/Terminal";
+import { focusActiveTerminal, Terminal, TerminalHeaderActions, terminalCount } from "./panels/Terminal";
 import { formatScopedProblemsTooltip } from "./panels/problemsModel";
 import { Search } from "./panels/Search";
 import { Palette } from "./panels/Palette";
@@ -46,11 +47,11 @@ import { MenuBar } from "./MenuBar";
 import { useNavigation } from "./navigation";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
-import { activePath, dismiss, displayName, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isPrimaryReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
-import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, loadOutlineMemory, loadPlanPaletteMemory, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, sideOf, togglePanel } from "./panels/registry";
+import { activeDoc, activePath, dismiss, displayName, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isPrimaryReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, outlived, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
+import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
 import { Welcome } from "./Welcome";
-import { ACTIVITY, BOTTOM_MIN, canFitBothPanels, CENTER_MIN, crowdedSides, dragBottomPanel, EDITOR_MIN_HEIGHT, fitPanels, formatWindowTitle, horizontalChrome, LEFT_MIN, RIGHT_MIN } from "./layout";
+import { ACTIVITY, BOTTOM_MIN, canFitBothPanels, CENTER_MIN, crowdedSides, dragBottomPanel, EDITOR_MIN_HEIGHT, fitPanels, formatWindowTitle, horizontalChrome, LEFT_MIN, READ_MIN, RIGHT_MIN } from "./layout";
 import { focusCenterSurface, useBottomByMode, useLayoutPersistence } from "./shellEffects";
 import { createSashSnapController, Splitter } from "./Splitter";
 
@@ -148,11 +149,12 @@ function PanelBody(props: { id: PanelId }) {
 function PanelButton(props: { id: PanelId; badge?: string; badgeNote?: string; badgeTone?: "warn" | "accent" }) {
 	const panel = () => PANELS.find((p) => p.id === props.id)!;
 	// A panel shows a folder's contents: with no folder open there is nothing to switch to.
-	const usable = () => Boolean(state.workspace);
+	const usable = () => Boolean(state.workspace) && isPanelAvailable(props.id);
+	const needs = () => (state.workspace ? panel().needs : "open a folder first");
 	const name = () => panel().title.split(":")[0]!;
 	return (
 		<button
-			title={usable() ? `${panel().title}${props.badgeNote ? ` — ${props.badgeNote}` : ""}${shortcut(props.id)}\nRight-click, or the command "Move ${sideOf(props.id)} panel", moves it to the ${sideOf(props.id) === "left" ? "right" : "left"} side.` : `${name()}: open a folder first`}
+			title={usable() ? `${panel().title}${props.badgeNote ? ` — ${props.badgeNote}` : ""}${shortcut(props.id)}\nRight-click, or the command "Move ${sideOf(props.id)} panel", moves it to the ${sideOf(props.id) === "left" ? "right" : "left"} side.` : `${name()}: ${needs()}`}
 			aria-label={usable() && props.badgeNote ? `${name()}: ${props.badgeNote}` : name()}
 			aria-pressed={usable() && isShown(props.id) ? "true" : "false"}
 			disabled={!usable()}
@@ -173,6 +175,10 @@ function PanelButton(props: { id: PanelId; badge?: string; badgeNote?: string; b
 
 export function App() {
 	useTheme();
+	// A notice of something that is no longer so goes by itself: the file was saved, the server runs again.
+	createEffect(outlived, (ids) => {
+		for (const id of ids) dismiss(id);
+	});
 	// Dynamically apply per-folder effective settings whenever the active editor file or folder settings change.
 	createEffect(
 		() => [activePath(), state.workspace?.root ?? "", state.workspace?.workspaceFile ?? "", folderSettingsNonce()] as const,
@@ -223,7 +229,8 @@ export function App() {
 	// Document outline ("objects") defaults to the right side when available and remembers
 	// whether the user left it active or inactive across tab switches and sessions.
 	const wsMemoryKey = () => workspaceKey() || state.workspace?.root;
-	const [panelResetTick, setPanelResetTick] = createSignal(0);
+	const [folderResetTick, setPanelResetTick] = createSignal(0);
+	const panelResetTick = () => folderResetTick() + layoutResets();
 	onCleanup(
 		onWorkspaceFullReset(() => {
 			setPanelResetTick((n) => n + 1);
@@ -235,26 +242,29 @@ export function App() {
 			const side = sideOf("objects");
 			const key = side === "left" ? ("leftView" as const) : ("rightView" as const);
 			const avail = isPanelAvailable("objects");
-			return [wsMemoryKey(), isTabsReady(), avail, side, narrowPanels(), !avail && state[key] === "objects", panelResetTick()] as const;
+			return [wsMemoryKey(), isTabsReady(), avail, side, narrowPanels(), !avail && state[key] === "objects", panelResetTick(), avail && activeDoc()?.model.getLanguageId() === "markdown"] as const;
 		},
 		{
 			equals: (a, b) =>
-				a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5] && a[6] === b[6],
+				a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5] && a[6] === b[6] && a[7] === b[7],
 		},
 	);
 	createEffect(
 		() => outlineAvailKey(),
-		([root, ready, avail, side, narrow, , resetTick], prev) => {
+		([root, ready, , side, narrow, , resetTick], prev) => {
 			if (root !== prev?.[0] || resetTick !== prev?.[6]) loadOutlineMemory(root);
 			const res = untrack(() => {
 				if (!root || !ready || state.info?.selftest) return null;
 				const key = side === "left" ? ("leftView" as const) : ("rightView" as const);
 				const current = { open: state.settings.layout[side], view: state[key] };
+				// A layout that was saved with the outline beside code is left as it was.
+				const opening = root !== prev?.[0] || !prev?.[1];
+				if (opening && current.open && current.view === "objects" && isPanelAvailable("objects") && !outlineOpensHere() && getOutlineMemory().active) recordOutlineActive(true, null);
 				const fallback = PANELS.find((p) => p.id !== "objects" && sideOf(p.id) === side && isPanelAvailable(p.id))?.id ?? null;
 				return {
 					key,
 					transition: transitionOutlineAvailability(
-						avail,
+						outlineOpensHere(),
 						current,
 						getOutlineMemory(),
 						fallback,
@@ -376,6 +386,8 @@ export function App() {
 		(title) => {
 			if (typeof document !== "undefined" && document.title !== title) {
 				document.title = title;
+				// The desktop window does not read the page's title: every window said "SSL Studio" in the taskbar.
+				if (inApp) void backend.windowTitle(title).catch(() => undefined);
 			}
 		},
 	);
@@ -532,6 +544,12 @@ export function App() {
 	const safeLeftWidth = () => positiveDim(layout().leftWidth, 260);
 	const safeRightWidth = () => positiveDim(layout().rightWidth, 360);
 	const safeBottomHeight = () => positiveDim(layout().bottomHeight, 200);
+	createEffect(
+		() => size().width - horizontalChrome(true, true, chrome()) - safeLeftWidth() - safeRightWidth() < READ_MIN,
+		(short) => {
+			setTight(short);
+		},
+	);
 	const isNarrowPair = () => !canFitBothPanels(size().width, chrome());
 	createEffect(
 		() => {
@@ -769,7 +787,8 @@ export function App() {
 		}),
 	);
 	const docAreas = createMemo(() => CATALOG_AREAS.filter((area) => area !== "schema" || folderParts(state.project?.schema ?? "schema").length > 0));
-	const docCheckList = createMemo(() => docChecks(docs(), docAreas()));
+	useReleaseChecksCount();
+	const docCheckList = createMemo(() => [...releaseChecks(), ...docChecks(docs(), docAreas())]);
 	const healthWarnings = createMemo(() =>
 		countActivityHealthWarnings(docCheckList(), docAuditData().issues, docAuditData().truncatedFolders?.length ?? 0),
 	);
@@ -818,7 +837,7 @@ export function App() {
 				<MenuBar />
 			</Show>
 			<nav class="activity" aria-label="Views">
-				<For each={PANELS.filter((p) => sideOf(p.id) === "left" && isPanelAvailable(p.id))}>{(p) => <PanelButton id={p.id} badge={panelBadge(p.id)} badgeNote={panelBadgeNote(p.id)} badgeTone={panelBadgeTone(p.id)} />}</For>
+				<For each={railPanels("left")}>{(p) => <PanelButton id={p.id} badge={panelBadge(p.id)} badgeNote={panelBadgeNote(p.id)} badgeTone={panelBadgeTone(p.id)} />}</For>
 				<button
 					title={state.workspace ? `Call graph${shortcut("graph")}` : "Call graph: open a folder first"}
 					aria-label="Call graph"
@@ -834,10 +853,10 @@ export function App() {
 					<Icon name="type-hierarchy" />
 				</button>
 				<span class="spacer" />
-				<Show when={PANELS.some((p) => sideOf(p.id) === "right" && isPanelAvailable(p.id))}>
+				<Show when={railPanels("right").length}>
 					<span class="activity-divider" aria-hidden="true" />
 				</Show>
-				<For each={PANELS.filter((p) => sideOf(p.id) === "right" && isPanelAvailable(p.id))}>{(p) => <PanelButton id={p.id} badge={panelBadge(p.id)} badgeNote={panelBadgeNote(p.id)} badgeTone={panelBadgeTone(p.id)} />}</For>
+				<For each={railPanels("right")}>{(p) => <PanelButton id={p.id} badge={panelBadge(p.id)} badgeNote={panelBadgeNote(p.id)} badgeTone={panelBadgeTone(p.id)} />}</For>
 				<button title={`All commands${shortcut("command-palette")}`} aria-label="All commands" onClick={() => setState((s) => { s.quickPick = "commands"; })}>
 					<Icon name="menu" />
 				</button>
@@ -1039,7 +1058,10 @@ export function App() {
 									aria-selected={state.bottomView === "terminal" ? "true" : "false"}
 									class={{ active: state.bottomView === "terminal" }}
 									title={`Terminal${shortcut("terminal")}`}
-									onClick={() => setState((s) => { s.bottomView = "terminal"; })}
+									onClick={() => {
+										setState((s) => { s.bottomView = "terminal"; });
+										focusActiveTerminal();
+									}}
 								>
 									Terminal
 									<Show when={terminalCount() > 1}>
@@ -1135,7 +1157,7 @@ export function App() {
 				<For each={state.messages}>
 					{(m) => (
 						<div class={`toast ${m.kind}`} role={m.kind === "error" ? "alert" : "status"}>
-							<span class="toast-text">{m.text}</span>
+							<span class="toast-text">{m.now?.() ?? m.text}</span>
 							<Show when={m.action}>
 								{(action) => (
 									<button class="link toast-action" onClick={() => (dismiss(m.id), action().run())}>

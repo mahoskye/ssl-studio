@@ -4,7 +4,8 @@ name: build
 
 on:
   push:
-    branches: [main]
+    # mac-check/…: work that is not on main yet, sent to a Mac by tools/macos/check.sh.
+    branches: [main, "mac-check/**"]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -21,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(startsWith(github.ref_name, 'mac-check/') && '["macos-latest"]' || '["windows-latest", "ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     # A run takes about three minutes. Without this a stalled step waits for six hours.
     timeout-minutes: 20
@@ -89,17 +90,27 @@ jobs:
       # The tests run when the type check fails too: one failed check hid what the tests do on that system.
       - name: Tests
         if: ${{ !cancelled() && steps.check.conclusion != 'skipped' }}
-        run: bun test
+        run: bun scripts/test.ts
 
       # That the tests notice a broken feature (ADR 0061). On one system: what is asked is about the tests.
       - name: Breaks
         if: ${{ !cancelled() && steps.check.conclusion == 'success' && runner.os == 'Linux' }}
         run: bun scripts/breaks.ts
 
+      # The app itself, in the Mac's own desktop. The close check cannot be done there (scripts/window-close.ts).
+      - name: Desktop self-tests
+        if: ${{ !cancelled() && steps.check.conclusion != 'skipped' && startsWith(github.ref_name, 'mac-check/') }}
+        run: |
+          first=0; second=0
+          hutch run selftest || first=1
+          hutch run selftest-cycle || second=1
+          exit $((first | second))
+
       - name: Release build
         run: hutch run build
 
       - uses: actions/upload-artifact@v7
+        if: ${{ !startsWith(github.ref_name, 'mac-check/') }}
         with:
           name: ssl-studio-${{ matrix.os }}
           path: artifacts/

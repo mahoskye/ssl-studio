@@ -3,11 +3,13 @@
 // catalog each of those folders is found by (ADR 0012). What these write is
 // text like any other: an open file is changed through the editor, so it can
 // be undone, and a file that exists is never written over.
+import { OS } from "../shared/osWords";
+import { appMade } from "./editor/appMade";
 import { marked } from "marked";
-import { CATALOG_FILE, catalogBlock, catalogEndMissing, catalogList, catalogStale, catalogUnderOpenFence, hasCatalogPlace, withCatalog, type CatalogItem } from "../shared/catalog";
+import { CATALOG_FILE, catalogBlock, catalogEndMissing, catalogList, catalogStale, catalogUnderOpenFence, closedFences, hasCatalogPlace, withCatalog, type CatalogItem } from "../shared/catalog";
 import { addCsvColumn, csvCell, csvDelimiterForPath, csvRow, parseCsv, type Table } from "../shared/csv";
 import { localDay } from "../shared/dates";
-import { docChecks } from "../shared/docChecks";
+import { docChecks, type DocCheck } from "../shared/docChecks";
 import {
 	assembleDeploymentManifestCsv,
 	assembleDeploymentManifestMarkdown,
@@ -20,18 +22,19 @@ import {
 	assembleTicketPacketMarkdown,
 	buildPrintableHtml,
 	buildRtmRows,
-	classifyDeploymentArtifact,
 	clipTableCell,
 	demoteMarkdownHeadings,
 	detectChecksumDrift,
 	evaluateTicketReadiness,
+	readyWord,
 	extractExportMeta,
 	inlineExportStyles,
 	isTestRunStale,
 	markdownToJira,
 	parseTestRunDocument,
 	renderFrontMatterSummaryHtml,
-	safeExportCsvRow,
+	SCHEMA_DOC,
+	SQL_DATA,
 	transformMarkdownFootnotes,
 	type DeploymentManifestRegistry,
 	type DeploymentManifestSql,
@@ -44,6 +47,9 @@ import {
 	type TestRunPhase,
 	type TestRunSummary,
 } from "../shared/docExport";
+import { languageFor } from "../shared/languages";
+import { mergedTicket, withComments, type TicketMerge } from "../shared/ticketMerge";
+import { calledOutside, changesDatabase, releaseContents, type CalledOutside, type ReleaseCall, type ReleaseContents, type TicketSource } from "../shared/releaseContents";
 import { headingAnchor, MAX_SHORT, MAX_TEXT } from "../shared/docTables";
 import {
 	addToFrontMatterList,
@@ -69,7 +75,7 @@ import {
 	schemaMarkdownToSql,
 	sqlTablesToMarkdown,
 } from "../shared/sqlSchema";
-import { importSummary, ticketsFromJson, ticketsFromTable, type Imported, type ImportedTicket } from "../shared/ticketImport";
+import { acceptanceIn, asChecklist, importSummary, ticketsFromJson, ticketsFromTable, type Imported, type ImportedTicket } from "../shared/ticketImport";
 import { parseTemplateFile } from "../shared/templater";
 import { manifestSummary, mergeManifest } from "../shared/manifest";
 import { buildDocNameIndex, docByName, lookupInIndex, namedLink, namesToFollow, withNames } from "../shared/namedLinks";
@@ -112,7 +118,7 @@ import {
 	type SchemaKind,
 } from "../shared/projectDocs";
 import { folderParts, typedParts } from "../shared/docSections";
-import type { DocFile, LinkTo, NameIn } from "../shared/protocol";
+import type { DocFile, LinkTo, NameIn, TicketGitCommit } from "../shared/protocol";
 import { backend, fileExists, inApp } from "./backend";
 import { ask, browseWorkspaceFile, choose, quickPick, quickPickMany, type QuickPickOption } from "./dialogs";
 import { recall, remember } from "./graph/canvas";
@@ -126,7 +132,6 @@ import {
 	descendantTickets,
 	pathMatchesRef,
 	ticketAtHand as listedTicketAtHand,
-	scriptsForTicket,
 	ticketForFile,
 	ticketWork,
 	workFor,
@@ -137,7 +142,7 @@ import {
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, openFile, revert, save, saveSetting, setState, state, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, notify, openFile, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 
 const today = () => localDay();
 const root = () => state.workspace?.root ?? "";
@@ -615,17 +620,18 @@ export async function importTickets() {
 		// From outside the folder it is called by its name: the way there is long, and not the point.
 		if (!inside) typed = baseName(from);
 	}
+	const names = state.settings.importCommentNames === true;
 	let read: Imported;
 	if (/\.json$/i.test(from)) {
 		try {
-			read = ticketsFromJson(JSON.parse(text));
+			read = ticketsFromJson(JSON.parse(text), { names });
 		} catch (e: any) {
 			// What JSON itself could not read, and what the reader of tickets fell over, are two things to say.
 			return notify(e instanceof SyntaxError ? `${typed} is not JSON that can be read: ${e.message}` : `${typed} could not be read as tickets: ${e?.message ?? e}`, "error");
 		}
 	} else {
 		try {
-			read = ticketsFromTable(parseCsv(text, { prefer: csvDelimiterForPath(from) }));
+			read = ticketsFromTable(parseCsv(text, { prefer: csvDelimiterForPath(from) }), { names });
 		} catch (e: any) {
 			return notify(`${typed} could not be read as a table of tickets: ${e?.message ?? e}`, "error");
 		}
@@ -652,31 +658,24 @@ export async function importTickets() {
 	if (newCount > 0) {
 		const SINGLE = "Import as single files";
 		const FOLDERS = "Import as ticket folders";
-		const said = `${read.tickets.length} ${read.tickets.length === 1 ? "ticket" : "tickets"} in ${typed}: ${newCount} new, ${here} already here. Existing tickets keep your notes; state, title, type, parent, source, and links update.`;
+		const said = `${read.tickets.length} ${read.tickets.length === 1 ? "ticket" : "tickets"} in ${typed}: ${newCount} new, ${here} already here.${here ? " What differs in those is shown to you next: nothing in them changes before you say so." : ""}`;
 		const picked = await choose(said, [FOLDERS, SINGLE]);
 		if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		useFolders = picked === FOLDERS;
-	} else {
-		const go = "Update existing";
-		const said = `${read.tickets.length} ${read.tickets.length === 1 ? "ticket" : "tickets"} in ${typed}: all ${here} already here. Your notes stay; state, title, type, parent, source, and links update.`;
-		if ((await choose(said, [go])) !== go || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	}
 	const destPath = (ticket: ImportedTicket) =>
 		existingByKey.get(ticket.key.toLowerCase()) ??
 		(useFolders ? joinPath(areaFolder("tickets"), ticket.key, `${ticket.key}.md`) : joinPath(areaFolder("tickets"), `${ticket.key}.md`));
-	const counts = { made: 0, updated: 0, same: 0, skipped: read.skipped, pulls: read.pulls };
+	const counts = { made: 0, updated: 0, same: 0, kept: 0, skipped: read.skipped, pulls: read.pulls };
 	let failed = 0;
 	const unset = new Set<string>();
 	const unclosed = new Set<string>();
+	/** Those that are here and differ, in the order of the export. */
+	const differ: TicketDifference[] = [];
 	for (const ticket of read.tickets) {
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 		const dest = destPath(ticket);
-		if (isPrimaryReadOnly() || isPathReadOnly(dest)) {
-			failed++;
-			notify(`Could not import ${ticket.key}: destination folder is read-only.`, "error");
-			continue;
-		}
-		// Always re-read at the resolved destination AFTER confirmation (respecting useFolders and live edits).
+		// Always read again at the resolved destination AFTER confirmation (respecting useFolders and live edits).
 		const was = await current(dest);
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 		if (isPrimaryReadOnly() || isPathReadOnly(dest)) {
@@ -690,8 +689,10 @@ export async function importTickets() {
 				if (ticket.release) fresh = withFrontMatter(fresh, "release", ticket.release) ?? fresh;
 				if (ticket.priority) fresh = withFrontMatter(fresh, "priority", ticket.priority) ?? fresh;
 				for (const tag of ticket.tags ?? []) fresh = addToFrontMatterList(fresh, "tags", tag) ?? fresh;
-				if (ticket.acceptanceCriteria?.trim()) {
-					const ac = ticket.acceptanceCriteria.trim();
+				// The developer ticks these as the work is done, so they are made into the list that is ticked. Those from
+				// the description stay in it as well; a column of them is written nowhere else, and comes in whole.
+				const ac = ticket.acceptanceCriteria?.trim() ? asChecklist(ticket.acceptanceCriteria) : acceptanceIn(ticket.description ?? "");
+				if (ac) {
 					const donePlaceholder = /^## What done looks like\r?\n\r?\n- \[ \] What must be true when this is done:[^\r\n]*/m;
 					if (donePlaceholder.test(fresh)) {
 						fresh = fresh.replace(donePlaceholder, () => `## What done looks like\n\n${ac}`);
@@ -699,61 +700,16 @@ export async function importTickets() {
 						fresh = fresh.replace(/^## What done looks like\r?\n+/m, (m) => `${m}${ac}\n\n`);
 					}
 				}
-				await put(dest, fresh, false);
+				await put(dest, withComments(fresh, ticket.comments ?? []), false);
 				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 				counts.made++;
 				continue;
 			}
-			// Only what the ticket system knows better: what a person wrote in the file stays.
-			const { values } = frontMatter(was);
-			const oldTitle = one(values.title);
-			let now = was;
-			// A field the file lays out over several lines is left as the person wrote it, and named when the import is done.
-			const kept = (field: string, next: string | null) => {
-				// A file whose front matter opens and is never closed takes no value at all: it is named once, by its
-				// ticket, and not field by field as writing each value over several lines.
-				if (next === null) {
-					if (frontMatter(now).lines) unset.add(`${ticket.key} ${field}`);
-					else unclosed.add(ticket.key);
-				}
-				return next ?? now;
-			};
-			for (const [k, value] of [
-				["status", ticket.status],
-				["title", ticket.title],
-				["type", ticket.type],
-				["release", ticket.release],
-				["priority", ticket.priority],
-				["parent", ticket.parent],
-				["source", ticket.source],
-			] as const) {
-				if (!value || one(values[k]).toLowerCase() === value.toLowerCase()) continue;
-				now = kept(k, withFrontMatter(now, k, value));
-			}
-			// Keep heading synced if it still matches `# KEY: Old Title` (function replacer prevents `$` corruption).
-			if (oldTitle && ticket.title && oldTitle.toLowerCase() !== ticket.title.toLowerCase()) {
-				const h1 = new RegExp(`^(#\\s+${ticket.key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:\\s+)${oldTitle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "m");
-				if (h1.test(now)) now = now.replace(h1, (_, prefix: string) => `${prefix}${ticket.title}`);
-			}
-			for (const tag of ticket.tags ?? []) now = kept("tags", addToFrontMatterList(now, "tags", tag));
-			for (const relKey of ticket.related) now = kept("related", addToFrontMatterList(now, "related", relKey));
-			for (const blk of ticket.blocks ?? []) now = kept("blocks", addToFrontMatterList(now, "blocks", blk));
-			for (const by of ticket.blockedBy ?? []) now = kept("blocked-by", addToFrontMatterList(now, "blocked-by", by));
-			// Hydrate untouched stub descriptions only when the template prompt is still verbatim (ADR 0009: never overwrite human-edited descriptions).
-			if (ticket.description?.trim() && now.includes(PROMPTS.ticket)) {
-				const cutAt = bodyOffset(now);
-				const headPart = now.slice(0, cutAt);
-				const bodyPart = now.slice(cutAt);
-				if (bodyPart.includes(PROMPTS.ticket)) {
-					now = headPart + bodyPart.replace(PROMPTS.ticket, () => ticket.description.trim());
-				}
-			}
-			if (now === was) counts.same++;
-			else {
-				await put(dest, now, true);
-				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
-				counts.updated++;
-			}
+			const merge = mergedTicket(was, ticket);
+			for (const field of merge.unset) unset.add(`${ticket.key} ${field}`);
+			if (merge.unclosed) unclosed.add(ticket.key);
+			if (merge.text === was) counts.same++;
+			else differ.push({ key: ticket.key, title: ticket.title, path: dest, was, merge });
 		} catch (e: any) {
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 			failed++;
@@ -761,19 +717,99 @@ export async function importTickets() {
 		}
 	}
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-	if (counts.made || counts.updated) setState((s) => { s.treeVersion += 1; });
-	if (counts.made || counts.updated || counts.same || !failed) {
-		notify(`${importSummary(counts)}${failed ? ` (${failed} failed)` : ""}`);
-	}
+	if (counts.made) setState((s) => { s.treeVersion += 1; });
 	if (unset.size) {
 		const named = [...unset];
-		notify(`Not updated, because the file writes the value over several lines: ${named.slice(0, 6).join(", ")}${named.length > 6 ? ` and ${named.length - 6} more` : ""}. Change ${named.length === 1 ? "it" : "them"} in the text.`, "error");
+		notify(`Not compared, because the file writes the value over several lines: ${named.slice(0, 6).join(", ")}${named.length > 6 ? ` and ${named.length - 6} more` : ""}. Change ${named.length === 1 ? "it" : "them"} in the text.`, "error");
 	}
 	if (unclosed.size) {
 		const named = [...unclosed];
-		notify(`Not updated, because the file's front matter is not closed (no closing ---): ${named.slice(0, 6).join(", ")}${named.length > 6 ? ` and ${named.length - 6} more` : ""}. Close it in the text.`, "error");
+		notify(`Not compared, because the file's front matter is not closed (no closing ---): ${named.slice(0, 6).join(", ")}${named.length > 6 ? ` and ${named.length - 6} more` : ""}. Close it in the text.`, "error");
 	}
+	const told = () => notify(`${importSummary(counts)}${failed ? ` (${failed} failed)` : ""}`);
+	if (differ.length) return settleDifferences(differ, counts, told);
+	if (counts.made || counts.same || !failed) told();
 	if (counts.made === 1 && read.tickets.length === 1) await openFile(destPath(read.tickets[0]!));
+}
+
+type TicketDifference = { key: string; title: string; path: string; was: string; merge: TicketMerge };
+
+/**
+ * The tickets an import differs from (ADR 0066): named, each with what differs. One that is chosen is shown in the
+ * review, to be taken or left; then the list is there again without it. Leaving the list keeps the rest as it is.
+ */
+async function settleDifferences(open: TicketDifference[], counts: { updated: number; kept: number }, told: () => void): Promise<void> {
+	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
+	const still = () => sameWorkspace(startRoot, startWsKey, startEpoch);
+	const take = async (one: TicketDifference, text: string) => {
+		if ((await current(one.path)) !== one.was) throw new Error(`${one.key} has changed since the export was read. Import again to compare it as it is now.`);
+		await put(one.path, text, true);
+		counts.updated++;
+	};
+	const plain = open.filter((one) => one.merge.fieldsOnly);
+	const picked = open.length
+		? await quickPick<TicketDifference | "plain">({
+				title: open.length === 1 ? "One ticket here differs from the export" : `${open.length} tickets here differ from the export`,
+				placeholder: "Choose one to see the difference and take it or keep yours. Esc keeps the rest as they are.",
+				items: [
+					...open.map((one) => ({ label: `${one.key}: ${one.title}`, value: one, icon: "split-horizontal" as const, description: one.merge.changes.join("; "), keywords: `${one.key} ${one.title}` })),
+					// What these change is written whole in the list.
+					...(plain.length > 1
+						? [{ label: `Take the ${plain.length} where only fields differ`, value: "plain" as const, icon: "check" as const, description: plain.map((one) => one.key).join(", "), divide: true }]
+						: []),
+				],
+			})
+		: null;
+	if (!still()) return;
+	const rest = (settled: readonly TicketDifference[]) => settleDifferences(open.filter((one) => !settled.includes(one)), counts, told);
+	if (!picked) {
+		counts.kept += open.length;
+		if (counts.updated) setState((s) => { s.treeVersion += 1; });
+		return told();
+	}
+	if (picked === "plain") {
+		for (const one of plain) {
+			try {
+				await take(one, one.merge.text);
+			} catch (e: any) {
+				counts.kept++;
+				notify(e?.message ?? String(e), "error");
+			}
+			if (!still()) return;
+		}
+		return rest(plain);
+	}
+	const { openReview } = await import("./editor/Review");
+	// The list gave the keyboard back to where it was. A review takes it only when nothing has it, and its Esc needs it.
+	(document.activeElement as HTMLElement | null)?.blur?.();
+	const shown = await openReview({
+		title: `${picked.key}: the export and what is here`,
+		path: picked.path,
+		original: picked.was,
+		proposed: picked.merge.text,
+		language: "markdown",
+		note: `Differs: ${picked.merge.changes.join("; ")}.`,
+		sides: { left: "Here", right: "With the export" },
+		acceptLabel: "Take",
+		rejectLabel: "Keep mine",
+		effect: "Take writes the right side into the ticket.",
+		onAccept: async (text) => {
+			await take(picked, text);
+			if (still()) void rest([picked]);
+		},
+		onReject: () => {
+			if (!still()) return;
+			counts.kept++;
+			void rest([picked]);
+		},
+	});
+	// Another review is open and was kept: the list is left as it stands.
+	if (!shown && still()) {
+		counts.kept += open.length;
+		told();
+	}
 }
 
 /** A spec: what is to be built, written from a ticket. */
@@ -952,6 +988,8 @@ export async function newSchema(id: SchemaKind["id"], inFolder?: string, initial
 	const system = id === "interfaces" ? into[1] : undefined;
 	const title = (await ask(id === "database" ? "The table's name, as the database has it" : `The ${kind.one}${system ? ` with ${system}` : ""}, in a few words`, initialTitle ?? ""))?.trim();
 	if (!title || !sameWorkspace(startRoot, startKey, startEpoch) || !state.project) return false;
+	// A description is not the file it describes: a script's name here is a script somebody meant to make.
+	if (id === "files" && languageFor(title) === "ssl") return notify(`“${title}” is the name of a script. “New script…” makes one; a layout is called what the file holds, in a few words.`, "error"), false;
 	// A file, so a table called BUILD is described: only a folder of that name is left out of the app's lists.
 	const named = typedParts(id === "database" ? title : slug(title), "file");
 	if ("problem" in named || named.parts.length !== 1) return notify("problem" in named ? named.problem : `“${title}” is not one name: a table is described in the ${kind.name.toLowerCase()} folder itself.`, "error"), false;
@@ -3120,17 +3158,17 @@ export async function trashTicket(file: DocFile): Promise<void> {
 		}
 	}
 	const refNote = outsideRefs.size ? ` Warning: referenced by ${outsideRefs.size} other ${outsideRefs.size === 1 ? "document" : "documents"} (links, wikilinks, specs, plans, or registries).` : "";
-	const TRASH_ALL = isLayout1 ? "Trash folder" : "Trash ticket & folder";
-	const TRASH_DOC = "Trash ticket file only";
+	const TRASH_ALL = isLayout1 ? `${OS.binVerb} folder` : `${OS.binVerb} ticket & folder`;
+	const TRASH_DOC = `${OS.binVerb} ticket file only`;
 	const picked = await choose(
-		`${file.ticket ?? baseName(file.path)} has a ticket folder (${relFolder}/) with ${count} extra ${count === 1 ? "file" : "files"}.${refNote} Move ${relFolder}/ or only ${baseName(file.path)} to the trash?`,
+		`${file.ticket ?? baseName(file.path)} has a ticket folder (${relFolder}/) with ${count} extra ${count === 1 ? "file" : "files"}.${refNote} Move ${relFolder}/ or only ${baseName(file.path)} to ${OS.theBin}?`,
 		[TRASH_ALL, TRASH_DOC],
 		{ danger: TRASH_ALL },
 	);
 	if (!picked) return;
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	if (isPrimaryReadOnly() || isPathReadOnly(file.path) || (picked === TRASH_ALL && isPathReadOnly(folder))) {
-		notify("Cannot move a ticket inside a read-only workspace folder to the trash.", "error");
+		notify(`Cannot move a ticket inside a read-only workspace folder to ${OS.theBin}.`, "error");
 		return;
 	}
 	const { retargetScopedFolder } = await import("./panels/Explorer");
@@ -3153,7 +3191,7 @@ export async function trashTicket(file: DocFile): Promise<void> {
 			await clearActiveIfMatching().catch(() => {});
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 			setState((s) => { s.treeVersion += 1; });
-			notify(`Moved ${isLayout2 ? `${baseName(file.path)} and ` : ""}${relFolder}/ to the trash.`);
+			notify(`Moved ${isLayout2 ? `${baseName(file.path)} and ` : ""}${relFolder}/ to ${OS.theBin}.`);
 		} else {
 			await backend.trash(file.path);
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
@@ -3162,7 +3200,7 @@ export async function trashTicket(file: DocFile): Promise<void> {
 			await clearActiveIfMatching().catch(() => {});
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 			setState((s) => { s.treeVersion += 1; });
-			notify(`Moved ${relativeTo(startRoot, file.path)} to the trash.`);
+			notify(`Moved ${relativeTo(startRoot, file.path)} to ${OS.theBin}.`);
 		}
 	} catch (e: any) {
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
@@ -3883,7 +3921,9 @@ export async function promoteQuestionToDecision(questionPath: string): Promise<v
 		"",
 		"",
 	].join("\n");
-	await start(dest, body, "knowledge");
+	if (!(await start(dest, body, "knowledge")) || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	// The decision is the answer. A question that has another status by now (dropped, answered) keeps it.
+	if (toneOf(doc?.status ?? fm.values.status?.toString()) === "waiting" && !isPathReadOnly(questionPath)) await setStatus(questionPath, "answered");
 }
 
 /** Appends a dated note (e.g. an Agent reply) to a ticket's Markdown document. */
@@ -4799,7 +4839,7 @@ export async function renderCleanHtmlForExport(
 			},
 		);
 	}
-	const box = document.createElement("div");
+	const box = appMade(document.createElement("div"));
 	box.innerHTML = finished;
 
 	// Replace Codicon Private Use Area glyphs inside `.md-callout-icon` with crisp inline SVG icons for offline HTML & PDF export.
@@ -5155,7 +5195,7 @@ async function buildDeploymentRunbookData(options: {
 		if (!sqlPaths.has(c)) sqlPaths.set(c, { abs, rel: relativeTo(wsRoot, abs).split("\\").join("/") });
 	};
 	for (const art of sqlArtifacts) {
-		if (!/\.(sql|ddl|pks|pkb)$/i.test(art.path)) continue;
+		if (art.kind === SQL_DATA || !/\.(sql|ddl|pks|pkb)$/i.test(art.path)) continue;
 		const direct = resolvePath(wsRoot, art.path.replace(/^\/+/, ""));
 		if (isInside(wsRoot, direct)) addSqlPath(direct);
 		for (const sd of scopeDocs) {
@@ -5166,19 +5206,6 @@ async function buildDeploymentRunbookData(options: {
 			}
 		}
 	}
-	// Also include schema-folder SQL files whose table names match any referenced schema doc.
-	const referencedTables = new Set<string>();
-	for (const art of sqlArtifacts) {
-		const stem = baseName(art.path).replace(/\.[^.]+$/, "").toLowerCase();
-		if (stem) referencedTables.add(stem);
-	}
-	for (const d of allDocs) {
-		if (!d.exists || d.group !== "schema" || !/\.(sql|ddl)$/i.test(d.name)) continue;
-		if (!sqlPaths.size || d.schemaObjects?.some((obj) => referencedTables.has(obj.toLowerCase()))) {
-			addSqlPath(d.path);
-		}
-	}
-
 	const sqlTables: DeploymentRunbookTableDep[] = [];
 	const seenTables = new Set<string>();
 	for (const { abs, rel } of sqlPaths.values()) {
@@ -5620,7 +5647,9 @@ export async function exportTicketPacket(ticketPath: string, key: string, format
 		root: state.workspace?.root,
 		testRuns: matchingRuns,
 		currentGitSha: headSha,
+		changes: ticketDoc ? (await contentsOfRelease(allDocs, scopeDocs, await registryRowsOf(allDocs, scopeKeySet))).changes : undefined,
 	});
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 
 	const packetMd = assembleTicketPacketMarkdown({
 		projectName: state.project?.name || state.workspace?.name || "Project",
@@ -5696,10 +5725,276 @@ export async function exportTicketPacket(ticketPath: string, key: string, format
 	);
 }
 
-/** Extracts any `## Rollback` / `## Backout` / `## Revert` section from a Markdown document. */
-function extractRollbackSection(md: string): string {
-	const m = /^#{1,6}\s+[^\n]*(?:rollback|backout|back-out|revert)[^\n]*$\r?\n([\s\S]*?)(?=^#{1,6}\s|(?![\s\S]))/im.exec(frontMatter(md).body);
-	return m?.[1]?.trim() ?? "";
+type RegistryRows = { title: string; headers: string[]; rows: string[][]; keys: string[][] };
+
+/** The rows of every registry that name one of these tickets, with the tickets each names. */
+async function registryRowsOf(allDocs: readonly DocFile[], scope: ReadonlySet<string>): Promise<RegistryRows[]> {
+	const registries: RegistryRows[] = [];
+	for (const reg of allDocs.filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv|tab)$/i.test(d.name))) {
+		const csvText = await current(reg.path);
+		if (!csvText) continue;
+		const parsed = parseCsv(csvText, { prefer: csvDelimiterForPath(reg.path) });
+		const tCol = ticketColumn(parsed);
+		if (tCol < 0) continue;
+		const matched = parsed.rows
+			.map((cells) => ({ cells, keys: keysIn(cells[tCol]?.text ?? "", scope).filter((k) => scope.has(k.toLowerCase())) }))
+			.filter(({ keys }) => keys.length);
+		if (!matched.length) continue;
+		registries.push({
+			title: registryTitle(reg.name),
+			headers: parsed.header.map((c) => c.text.trim()),
+			rows: matched.map(({ cells }) => parsed.header.map((_, i) => cells[i]?.text ?? "")),
+			keys: matched.map(({ keys }) => keys),
+		});
+	}
+	return registries;
+}
+
+function planTestsOf(allDocs: readonly DocFile[], keys: readonly string[]): PlanBusinessTest[] {
+	const found = new Map<string, PlanBusinessTest>();
+	for (const ticket of keys) {
+		for (const doc of ticketWork(allDocs, ticket).find((g) => g.kind === "plan")?.files ?? []) {
+			const plan = doc.heading || doc.title || doc.name;
+			for (const test of doc.planTests ?? []) {
+				const id = `${plan.toLowerCase()}::${test.name.toLowerCase()}`;
+				if (!found.has(id)) found.set(id, { ...test, plan, ticket });
+			}
+		}
+	}
+	return [...found.values()];
+}
+
+/** How many tickets' commits are asked for at a time. */
+const GIT_AT_ONCE = 6;
+
+/** Columns of a registry that name the thing a row is about. "used by" and "where" name who needs it (ADR 0065). */
+const NAMES_ITSELF = /^(?:path|file|scripts?|object)$/i;
+
+/** Asks what calls what, once for all the releases it is given with. With `say`, what there is to look at is said and kept in Output. */
+type AskedCalls = { calls?: Promise<ReleaseCall[] | null>; say?: boolean };
+
+const CALLS_UNKNOWN = "What these scripts call was not looked at: the language server did not say.";
+
+/** How long the language server may take over what calls what: a release is not held up by one that does not answer. */
+const CALLS_WAIT = 8_000;
+
+/** Every call from one file to another, as the language server has them; null where it cannot say. */
+async function callsBetween(labelled: (path: string) => string): Promise<ReleaseCall[] | null> {
+	const [{ session }, { loadGraph }, { relationOf, scriptOf }] = await Promise.all([import("./lsp/session"), import("./graph/load"), import("./graph/model")]);
+	if (state.lsp.state !== "running" || !session.supports("ssl/callGraph")) return null;
+	const stop = new AbortController();
+	const timer = setTimeout(() => stop.abort(), CALLS_WAIT);
+	try {
+		const given = new Promise<null>((done) => stop.signal.addEventListener("abort", () => done(null)));
+		const graph = await Promise.race([loadGraph(() => {}, stop.signal).catch(() => null), given]);
+		// While files are still being read, a call into one of them looks like a call to nothing.
+		if (!graph || graph.truncated) return null;
+		const unknown = new Map(graph.nodes.filter((node) => node.kind === "unresolved").map((node) => [node.id, node.name]));
+		return graph.edges
+			.filter((edge) => edge.crossScript)
+			// A procedure or a method that is not found is a mistake in the script, which Problems shows, and no file to look for.
+			.filter((edge) => !unknown.has(edge.to) || !(/^doproc$/i.test(edge.kind ?? "") || relationOf(edge.kind) === "method"))
+			.map((edge) => {
+				const name = unknown.get(edge.to);
+				const to = labelled(scriptOf(edge.to));
+				return { from: labelled(scriptOf(edge.from)), to: name === undefined ? to : null, name: name ?? to };
+			});
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+const calledBy = (one: CalledOutside) => `\`${one.name}\` (called by ${one.by.slice(0, 2).map((by) => `\`${by}\``).join(", ")}${one.by.length > 2 ? ` and ${one.by.length - 2} more` : ""})`;
+const fewOf = (all: readonly CalledOutside[]) => `${all.slice(0, 8).map(calledBy).join(", ")}${all.length > 8 ? ` and ${all.length - 8} more` : ""}`;
+
+/**
+ * What the tickets changed (ADR 0065): the files of the commits that name them, and the code they, their plans and their
+ * specifications link to. With it the notes that go above the list: where it comes from, and what it does not hold.
+ */
+async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly DocFile[], registries: readonly RegistryRows[], withCalls?: AskedCalls) {
+	const here = root();
+	// The project's own folder first; a path in another folder of the workspace begins with that folder's name.
+	const further = workspaceFolders()
+		.filter((folder) => canonical(folder.path) !== canonical(here))
+		.map(({ path, name }) => ({ path, name: isInside(here, path) ? relativeTo(here, path).split("\\").join("/") : name }));
+	const labelled = (path: string) => (isInside(here, path) ? relativeTo(here, path) : relativeInWorkspace(path)).split("\\").join("/");
+	const repos: { root: string | undefined; name: string }[] = [{ root: undefined, name: "" }, ...further.map((folder) => ({ root: folder.path, name: folder.name }))];
+	const [statuses, all] = await Promise.all([Promise.all(repos.map((repo) => backend.gitStatus(repo.root).catch(() => null))), backend.files().catch(() => [])]);
+	const tracked = repos.filter((_, at) => statuses[at]);
+	/** The commits of every folder that has a repository, newest first, with the paths as this list has them. */
+	const fromAll = async (ask: (repo: string | undefined) => Promise<TicketGitCommit[] | null>) => {
+		const lists = (
+			await Promise.all(
+				tracked.map(async ({ root: repo, name }) => {
+					const commits = (await ask(repo).catch(() => [])) ?? [];
+					if (!name) return commits;
+					const at = (path: string) => `${name}/${path}`;
+					return commits.map((commit) => ({
+						...commit,
+						// Two folders of one repository each tell of the same commit what it did in them.
+						sha: `${commit.sha} ${name}`,
+						files: commit.files.map((file) => ({ ...file, path: at(file.path), ...(file.from ? { from: at(file.from) } : {}) })),
+					}));
+				}),
+			)
+		).filter((list) => list.length);
+		// One repository's own order stands: the clocks of two machines can say another.
+		return lists.length > 1 ? lists.flat().sort((a, b) => b.time - a.time) : (lists[0] ?? []);
+	};
+	const status = tracked.length > 0;
+	const paths = new Map((all ?? []).map((path) => [labelled(path), path]));
+	const files = [...paths.keys()];
+	const sqlArtifacts: DeploymentManifestSql[] = [];
+	const addSql = async (path: string, source: string, ticket: string, read: string) => {
+		if (sqlArtifacts.some((held) => held.path.toLowerCase() === path.toLowerCase())) return;
+		const text = await current(read);
+		sqlArtifacts.push({ path, source, ticket, kind: text === null || changesDatabase(text) ? "DDL" : SQL_DATA });
+	};
+	const sources: TicketSource[] = [];
+	// Git is asked for several tickets at a time: one after another, a release of fifty waited for fifty answers.
+	const keys = [...new Set(tickets.flatMap((doc) => doc.ticket ?? []))];
+	const commitsOf = new Map<string, TicketGitCommit[]>();
+	const queue = [...keys];
+	await Promise.all(
+		Array.from({ length: Math.min(GIT_AT_ONCE, queue.length) }, async () => {
+			for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
+				const asked = key;
+				commitsOf.set(asked, await fromAll((repo) => backend.gitTicketLog(asked, 1000, repo)));
+			}
+		}),
+	);
+	for (const doc of tickets) {
+		const key = doc.ticket;
+		if (!key) continue;
+		const work = ticketWork(allDocs, key);
+		const of = (kind: string) => work.find((group) => group.kind === kind)?.files ?? [];
+		const own = [doc, ...of("plan"), ...of("spec")];
+		for (const file of doc.ticketFiles ?? []) if (/\.(sql|ddl|pks|pkb)$/i.test(file.rel)) await addSql(file.rel, `${key} bundle`, key, file.path);
+		for (const schema of of("schema")) sqlArtifacts.push({ path: labelled(schema.path), kind: SCHEMA_DOC, source: key, ticket: key });
+		sources.push({
+			key,
+			commits: commitsOf.get(key) ?? [],
+			links: [...own.flatMap((d) => d.codeRefs ?? []), ...of("schema").flatMap((d) => d.source ?? [])],
+			names: registries.flatMap(({ headers, rows, keys }) =>
+				rows.flatMap((row, at) => (keys[at]!.some((k) => k.toLowerCase() === key.toLowerCase()) ? row.filter((_, i) => NAMES_ITSELF.test(headers[i] ?? "")) : [])),
+			),
+			tests: [...own.flatMap((d) => d.testScripts ?? []), ...of("test").flatMap((d) => (/\.(ssl|srvscr)$/i.test(d.name) ? [labelled(d.path)] : []))],
+		});
+	}
+	const folders = { code: state.project?.code ?? "src", tests: state.project?.tests ?? "tests", docs: state.project?.docs ?? "docs" };
+	const names = further.map((folder) => folder.name);
+	let found = releaseContents(sources, files, folders, [], names);
+	// Only where a file is not there any more is git asked where it went.
+	if (found.gone.length) {
+		const since = Math.min(...sources.flatMap((source) => source.commits.map((commit) => commit.time)));
+		const moves = await fromAll((repo) => backend.gitMovesSince(since, repo));
+		if (moves.length) found = releaseContents(sources, files, folders, moves, names);
+	}
+	for (const { path, ticket, note } of found.sql) await addSql(path, note ? `${ticket} (${note})` : "", ticket, paths.get(path) ?? joinPath(here, path));
+
+	const contentNotes = [
+		status
+			? "From the commits that name a ticket, and from the code a ticket, its plan or its specification links to. A script that these call and no ticket changed is not in the list."
+			: "There is no Git repository here: this is only what the tickets, their plans and their specifications link to.",
+	];
+	if (found.unknown.length) contentNotes.push(`Not known from ${status ? "the commits or the links" : "the links"}: what ${found.unknown.join(", ")} changed.`);
+	if (found.documentsOnly.length) contentNotes.push(`Only documents changed for ${found.documentsOnly.join(", ")}.`);
+	if (found.undone.length) contentNotes.push(`Nothing is left of what the commits for ${found.undone.join(", ")} changed.`);
+	if (found.other.length) {
+		const those = found.other.slice(0, 8).map(({ path, ticket }) => `\`${path}\` (${ticket})`).join(", ");
+		contentNotes.push(`Also changed, and in none of the lists: ${those}${found.other.length > 8 ? ` and ${found.other.length - 8} more` : ""}.`);
+	}
+	const without = repos.filter((_, at) => !statuses[at]).map((repo) => repo.name || "the project's own folder");
+	if (status && without.length) contentNotes.push(`There is no Git repository in ${without.join(", ")}: of what is there, only the links are known.`);
+	if (found.gone.length) {
+		const those = found.gone.map(({ path, ticket }) => `\`${path}\` (${ticket})`).join(", ");
+		contentNotes.push(
+			`> [!warning] ${found.gone.length === 1 ? "One file that was changed is" : `${found.gone.length} files that were changed are`} not in the list\n> Not in the folder any more, and no commit of these tickets renamed or removed ${found.gone.length === 1 ? "it" : "them"}: ${those}.`,
+		);
+	}
+	const open = [...new Set(repos.flatMap(({ root: repo }, at) => (statuses[at]?.files ?? []).filter((file) => !file.repository && isInside(repo ?? here, file.path)).map((file) => labelled(file.path))))]
+		// The application's own folder, such as the settings it keeps there, goes into no release.
+		.filter((path) => !/(^|\/)\.ssl-studio\//.test(path));
+	if (open.length) {
+		const shown = open.slice(0, 8).map((path) => `\`${path}\``).join(", ");
+		contentNotes.push(
+			`> [!warning] ${open.length === 1 ? "One file is" : `${open.length} files are`} not committed\n> The commit named here does not hold ${open.length === 1 ? "it" : "them"} as ${open.length === 1 ? "it is" : "they are"} now: ${shown}${open.length > 8 ? ` and ${open.length - 8} more` : ""}.`,
+		);
+	}
+	const calls = withCalls && found.scripts.length ? await (withCalls.calls ??= callsBetween(labelled).catch(() => null)) : null;
+	const outside = calls && calledOutside(found.scripts, calls);
+	if (outside?.missing.length)
+		contentNotes.push(
+			`> [!warning] ${outside.missing.length === 1 ? "One name that is called is" : `${outside.missing.length} names that are called are`} not in this folder\n> Make sure that the target has ${outside.missing.length === 1 ? "it" : "them"}: ${fewOf(outside.missing)}.`,
+		);
+	if (outside?.unchanged.length)
+		contentNotes.push(
+			`> [!warning] ${outside.unchanged.length === 1 ? "One script that is called is" : `${outside.unchanged.length} scripts that are called are`} not in the list\n> No ticket changed ${outside.unchanged.length === 1 ? "it" : "them"}, so the target has to have ${outside.unchanged.length === 1 ? "it" : "them"} already: ${fewOf(outside.unchanged)}.`,
+		);
+	if (withCalls && found.scripts.length && !calls) contentNotes.push(CALLS_UNKNOWN);
+	if (withCalls?.say) {
+		// The document has them, and Output keeps them: a notice is gone in a few seconds.
+		const warnings = contentNotes.filter((note) => note.startsWith("> [!warning] ")).map((note) => note.slice(13).replace("\n> ", ". ").replaceAll("`", ""));
+		for (const warning of warnings) log(warning, "docs", "warn");
+		if (warnings.length) notify(`${warnings.length === 1 ? "One thing" : `${warnings.length} things`} to look at before this goes out. The document says what, and so does Output.`);
+	}
+	return { scripts: found.scripts, testScripts: found.tests, sqlArtifacts, contentNotes, changes: found, outside, open };
+}
+
+/**
+ * What the releases that are not out yet need looked at (ADR 0065), for Health, which shows it for as long as it is so:
+ * what their scripts call that is not in them, what was changed and is gone, and what is not committed. `known` is false
+ * where the language server did not say what calls what, as while it still reads the files.
+ */
+export async function openReleaseChecks(): Promise<{ checks: DocCheck[]; known: boolean }> {
+	const allDocs = docs();
+	const byRelease = new Map<string, DocFile[]>();
+	for (const doc of allDocs) {
+		const release = doc.release?.trim();
+		if (!release || !doc.exists || doc.group !== "tickets" || !doc.ticket || isCatalog(doc) || isArchivedTicket(doc) || toneOf(doc.status) === "off") continue;
+		byRelease.set(release, [...(byRelease.get(release) ?? []), doc]);
+	}
+	const checks: DocCheck[] = [];
+	const asked: AskedCalls = {};
+	let uncommitted: string[] = [];
+	let known = true;
+	for (const [release, tickets] of byRelease) {
+		if (tickets.every((doc) => toneOf(doc.status) === "done")) continue;
+		const rows = await registryRowsOf(allDocs, new Set(tickets.map((doc) => doc.ticket!.toLowerCase())));
+		const { outside, changes, open } = await contentsOfRelease(allDocs, tickets, rows, asked);
+		uncommitted = open;
+		if (changes.scripts.length && !outside) known = false;
+		const path = tickets[0]!.path;
+		const plain = (all: readonly CalledOutside[]) => fewOf(all).replaceAll("`", "");
+		if (outside?.missing.length) checks.push({ level: "warn", path, text: `Release ${release} calls what is not in this folder: ${plain(outside.missing)}. Make sure that the target has it.` });
+		if (changes.gone.length) checks.push({ level: "warn", path, text: `Release ${release}: changed for it and not there any more: ${changes.gone.map((file) => file.path).join(", ")}.` });
+		if (outside?.unchanged.length) checks.push({ level: "note", path, text: `Release ${release} calls scripts that are not in it, and the target has to have them: ${plain(outside.unchanged)}.` });
+	}
+	if (uncommitted.length)
+		checks.push({
+			level: "note",
+			path: [...byRelease.values()].find((tickets) => tickets.some((doc) => toneOf(doc.status) !== "done"))![0]!.path,
+			text: `${uncommitted.length === 1 ? "One file is" : `${uncommitted.length} files are`} not committed, so no release holds ${uncommitted.length === 1 ? "it" : "them"} as ${uncommitted.length === 1 ? "it is" : "they are"} now: ${uncommitted.slice(0, 8).join(", ")}${uncommitted.length > 8 ? ` and ${uncommitted.length - 8} more` : ""}.`,
+		});
+	return { checks, known };
+}
+
+/**
+ * What a document says under its heading of the way back, with the headings under that one. A heading that says
+ * "rollback" or "back out" goes before one with a looser word: "The undo log" can be a part of what is built. The
+ * document's title is taken only when it begins with the words, since in "RGT-7: Undo an approval" they are the work.
+ */
+export function extractRollbackSection(md: string): string {
+	const body = frontMatter(md).body;
+	const code = closedFences(body);
+	const headings = [...body.matchAll(/^(#{1,6})[ \t]+([^\n]*)$/gm)].filter(({ index }) => !code.some(([from, to]) => index >= from && index < to));
+	const words = [/\b(?:roll(?:ing)?[ -]?back|back(?:ing)?[ -]?out)\b/i, /\b(?:revert(?:ing)?|(?:the|a) way back|undo(?:ing)?)\b/i];
+	const title = /^\s*(?:(?:the|a|our)\s+)?(?:roll(?:ing)?[ -]?back|back(?:ing)?[ -]?out|way back)\b/i;
+	const at = words.map((word) => headings.findIndex(([, marks, said]) => marks!.length > 1 && word.test(said!))).find((found) => found >= 0) ?? headings.findIndex(([, marks, said]) => marks!.length === 1 && title.test(said!));
+	const heading = headings[at];
+	if (!heading) return "";
+	const next = headings.slice(at + 1).find(([, marks]) => marks!.length <= heading[1]!.length);
+	return body.slice(heading.index + heading[0].length, next?.index).trim();
 }
 
 /**
@@ -5738,86 +6033,12 @@ export async function exportDeploymentManifest(
 	if (!scopeKeys.length) scopeKeys.push(key);
 	const scopeKeySet = new Set(scopeKeys.map((k) => k.toLowerCase()));
 
-	// 1. All scripts / code refs & test scripts across ticket + recursive descendants.
-	const scripts: { ref: string; kind: string; ticket: string }[] = [];
-	const seenScripts = new Set<string>();
-	const testScripts: { ref: string; ticket: string }[] = [];
-	const seenTestScripts = new Set<string>();
-	const planTests: PlanBusinessTest[] = [];
-	const seenPlanTests = new Set<string>();
-
-	for (const k of scopeKeys) {
-		const groups = ticketWork(allDocs, k);
-		const planFiles = groups.find((g) => g.kind === "plan")?.files ?? [];
-		const specFiles = groups.find((g) => g.kind === "spec")?.files ?? [];
-		const docSelf = scopeDocs.find((d) => d.ticket?.toLowerCase() === k.toLowerCase());
-		for (const d of [docSelf, ...planFiles, ...specFiles].filter((x): x is DocFile => Boolean(x))) {
-			for (const ts of d.testScripts ?? []) {
-				const clean = ts.trim();
-				if (!clean || seenTestScripts.has(clean.toLowerCase())) continue;
-				seenTestScripts.add(clean.toLowerCase());
-				testScripts.push({ ref: clean, ticket: k });
-			}
-		}
-		for (const p of planFiles) {
-			const planName = p.heading || p.title || p.name;
-			for (const pt of p.planTests ?? []) {
-				const ptKey = `${planName.toLowerCase()}::${pt.name.toLowerCase()}`;
-				if (seenPlanTests.has(ptKey)) continue;
-				seenPlanTests.add(ptKey);
-				planTests.push({ ...pt, plan: planName, ticket: k });
-			}
-		}
-		for (const ref of scriptsForTicket(allDocs, k)) {
-			const norm = ref.toLowerCase();
-			if (seenScripts.has(norm) || seenTestScripts.has(norm)) continue;
-			seenScripts.add(norm);
-			scripts.push({ ref, kind: classifyDeploymentArtifact(ref), ticket: k });
-		}
-	}
-
-	// 2. SQL / DDL / Schema artifacts tied to the ticket or its descendants (stamping owning sub-ticket key).
-	const sqlArtifacts: { path: string; kind: string; source: string; ticket: string }[] = [];
-	const seenSql = new Set<string>();
-	const addSql = (artifactPath: string, kind: string, source: string, ownerTicket: string) => {
-		const norm = artifactPath.replace(/\\/g, "/").toLowerCase();
-		if (seenSql.has(norm)) return;
-		seenSql.add(norm);
-		sqlArtifacts.push({ path: artifactPath.replace(/\\/g, "/"), kind, source, ticket: ownerTicket });
-	};
-	for (const doc of scopeDocs) {
-		const k = doc.ticket ?? key;
-		// Ticket bundle SQL/DDL files
-		for (const tf of doc.ticketFiles ?? []) {
-			if (/\.(sql|ddl|pks|pkb)$/i.test(tf.rel)) addSql(tf.rel, "Ticket SQL / DDL", `${k} bundle`, k);
-		}
-		// Linked schema docs + their `source:` DDL
-		const groups = ticketWork(allDocs, k);
-		for (const sc of groups.find((g) => g.kind === "schema")?.files ?? []) {
-			addSql(relativeTo(root(), sc.path), "Schema doc", k, k);
-			if (sc.source) addSql(sc.source, "DDL source", sc.title || sc.name, k);
-		}
-	}
-
-	// 3. Affected CSV registry rows across every ticket in scope.
-	const registries: { title: string; headers: string[]; rows: string[][] }[] = [];
-	for (const reg of allDocs.filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv|tab)$/i.test(d.name))) {
-		const csvText = await current(reg.path);
-		if (!csvText) continue;
-		const parsed = parseCsv(csvText, { prefer: csvDelimiterForPath(reg.path) });
-		const tCol = ticketColumn(parsed);
-		if (tCol < 0) continue;
-		const matched = parsed.rows
-			.filter((cells) => keysIn(cells[tCol]?.text ?? "", scopeKeySet).some((k) => scopeKeySet.has(k.toLowerCase())))
-			.map((cells) => parsed.header.map((_, i) => cells[i]?.text ?? ""));
-		if (matched.length) {
-			registries.push({
-				title: registryTitle(reg.name),
-				headers: parsed.header.map((c) => c.text.trim()),
-				rows: matched,
-			});
-		}
-	}
+	// 1. The business tests of the plans, and what the tickets changed: from the commits and the links (ADR 0065).
+	const planTests = planTestsOf(allDocs, scopeKeys);
+	const registries = await registryRowsOf(allDocs, scopeKeySet);
+	const inScope: DocFile[] = scopeDocs.length ? scopeDocs : [{ path: ticketPath, name: baseName(ticketPath), group: "tickets", exists: true, ticket: key }];
+	const { scripts, testScripts, sqlArtifacts, contentNotes, changes } = await contentsOfRelease(allDocs, inScope, registries, { say: true });
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 
 	// 4. Rollback notes extracted across the ticket, ALL descendant tickets, and ALL their linked specs (deduplicated).
 	const rollbackNotes: string[] = [];
@@ -5856,6 +6077,7 @@ export async function exportDeploymentManifest(
 		root: state.workspace?.root,
 		testRuns: matchingRuns,
 		currentGitSha: headSha,
+		changes,
 	});
 
 	// Match SHA-256 checksums for referenced script, test script, and SQL artifacts.
@@ -5905,63 +6127,21 @@ export async function exportDeploymentManifest(
 		readiness,
 		rollbackNotes: rollbackNotes.length ? rollbackNotes : undefined,
 		runbook,
+		contentNotes,
 	};
 
-	// 5. Best-effort local Git commits mentioning any ticket in scope (files not already listed above).
-	const gitCommitted: { status: string; commit: string; path: string; ticket: string }[] = [];
-	const seenGitFiles = new Set<string>();
-	const statusWord = (code: string) => {
-		const c = code.trim().toUpperCase()[0] ?? "";
-		return c === "A" ? "Added" : c === "D" ? "Deleted" : c === "R" ? "Renamed" : c === "C" ? "Copied" : "Modified";
-	};
-	const commitBatches = await Promise.all(scopeKeys.map(async (k) => ({ k, commits: await backend.gitTicketLog(k, 40).catch(() => []) })));
-	for (const { k, commits } of commitBatches) {
-		for (const commit of commits) {
-			for (const gf of commit.files) {
-				const cleanPath = gf.path.replace(/\\/g, "/");
-				const norm = cleanPath.toLowerCase();
-				if (seenGitFiles.has(norm)) continue;
-				const coveredByScripts = scripts.some((s) => codeMatchesRef(cleanPath, s.ref, wsRoot));
-				const coveredByTests = testScripts.some((t) => codeMatchesRef(cleanPath, t.ref, wsRoot));
-				const coveredBySql = sqlArtifacts.some((s) => codeMatchesRef(cleanPath, s.path, wsRoot));
-				if (coveredByScripts || coveredByTests || coveredBySql) continue;
-				seenGitFiles.add(norm);
-				gitCommitted.push({ status: statusWord(gf.status), commit: commit.shortSha, path: cleanPath, ticket: k });
-			}
-		}
-	}
-
-	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const docsRel = (state.project?.docs ?? "docs").replace(/^[./\\]+|[\\/]+$/g, "");
 	const exportDir = ticketDoc?.ticketFolder
 		? `${relativeTo(root(), ticketDoc.ticketFolder).split("\\").join("/")}/exports`
 		: `${docsRel}/exports`;
 
 	if (format === "csv") {
-		let csv = assembleDeploymentManifestCsv(manifestInput);
-		if (gitCommitted.length) {
-			const extra = gitCommitted.map((g) => safeExportCsvRow(["Git commit (local)", g.path, g.ticket, g.status, `Commit ${g.commit}`], ","));
-			csv = `${csv.trimEnd()}\n${extra.join("\n")}\n`;
-		}
+		const csv = assembleDeploymentManifestCsv(manifestInput);
 		await saveExportFile(`${exportDir}/${key}-deployment-manifest.csv`, `${key}-deployment-manifest.csv`, csv, "text/csv;charset=utf-8");
 		return;
 	}
 
-	let manifestMd = assembleDeploymentManifestMarkdown(manifestInput);
-	if (gitCommitted.length) {
-		const escCell = (v: string) => v.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
-		const gitSection = [
-			"## Committed in Git (local)",
-			"",
-			"| Status | Commit | File |",
-			"| --- | --- | --- |",
-			...gitCommitted.map((g) => `| ${escCell(g.status)} | \`${escCell(g.commit)}\` | \`${escCell(g.path)}\` |`),
-			"",
-		].join("\n");
-		const rollbackMarker = "\n## Rollback Plan";
-		const at = manifestMd.indexOf(rollbackMarker);
-		manifestMd = at >= 0 ? `${manifestMd.slice(0, at)}\n${gitSection}${manifestMd.slice(at)}` : `${manifestMd.trimEnd()}\n\n${gitSection}`;
-	}
+	const manifestMd = assembleDeploymentManifestMarkdown(manifestInput);
 	if (format === "markdown") {
 		await saveExportFile(`${exportDir}/${key}-deployment-manifest.md`, `${key}-deployment-manifest.md`, manifestMd, "text/markdown;charset=utf-8");
 		return;
@@ -6771,7 +6951,7 @@ export async function exportReleaseBundle(
 		scopeOptions.push({
 			label: `All active tickets`,
 			detail: `${activeTickets.length}`,
-			description: "Every non-archived ticket in the workspace",
+			description: "Every ticket that is not archived",
 			tickets: activeTickets,
 			defaultName: `release-${today()}`,
 		});
@@ -6927,11 +7107,6 @@ export async function exportReleaseBundle(
 
 	// Aggregate scripts, test scripts, plan business tests, SQL, registries, checksums, rebased rollback notes & readiness across all tickets.
 	const anchorPath = joinPath(docsFolder(), "INDEX.md");
-	const scripts: { ref: string; kind: string; ticket: string }[] = [];
-	const testScripts: { ref: string; ticket: string }[] = [];
-	const planTests: PlanBusinessTest[] = [];
-	const seenPlanTests = new Set<string>();
-	const sqlArtifacts: { path: string; kind: string; source: string; ticket: string }[] = [];
 	const rollbackNotes: { ticket: string; source?: string; body: string }[] = [];
 	const seenSpecRollback = new Set<string>();
 
@@ -6944,45 +7119,16 @@ export async function exportReleaseBundle(
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const gitFiles = gitStatus()?.files;
 
+	const planTests = planTestsOf(allDocs, scopeKeys);
+	const registries = await registryRowsOf(allDocs, scopeKeySet);
+	const { scripts, testScripts, sqlArtifacts, contentNotes, changes } = await contentsOfRelease(allDocs, scopeDocs, registries, { say: true });
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+
 	const bundleTickets: ReleaseBundleTicket[] = [];
 	for (const doc of scopeDocs) {
 		const k = doc.ticket!;
 		const groups = ticketWork(allDocs, k);
-		const planDocs = groups.find((g) => g.kind === "plan")?.files ?? [];
 		const specDocs = groups.find((g) => g.kind === "spec")?.files ?? [];
-		const tsSet = new Set<string>();
-		for (const d of [doc, ...planDocs, ...specDocs]) {
-			for (const ts of d.testScripts ?? []) {
-				const clean = ts.trim();
-				if (clean && !tsSet.has(clean.toLowerCase())) {
-					tsSet.add(clean.toLowerCase());
-					testScripts.push({ ref: clean, ticket: k });
-				}
-			}
-		}
-		for (const p of planDocs) {
-			const planName = p.heading || p.title || p.name;
-			for (const pt of p.planTests ?? []) {
-				const ptKey = `${planName.toLowerCase()}::${pt.name.toLowerCase()}`;
-				if (seenPlanTests.has(ptKey)) continue;
-				seenPlanTests.add(ptKey);
-				planTests.push({ ...pt, plan: planName, ticket: k });
-			}
-		}
-		for (const ref of scriptsForTicket(allDocs, k)) {
-			if (!tsSet.has(ref.toLowerCase())) {
-				scripts.push({ ref, kind: classifyDeploymentArtifact(ref), ticket: k });
-			}
-		}
-		for (const tf of doc.ticketFiles ?? []) {
-			if (/\.(sql|ddl|pks|pkb)$/i.test(tf.rel)) {
-				sqlArtifacts.push({ path: tf.rel, kind: "Ticket SQL / DDL", source: `${k} bundle`, ticket: k });
-			}
-		}
-		for (const sc of groups.find((g) => g.kind === "schema")?.files ?? []) {
-			sqlArtifacts.push({ path: relativeTo(root(), sc.path).split("\\").join("/"), kind: "Schema doc", source: k, ticket: k });
-			if (sc.source) sqlArtifacts.push({ path: sc.source, kind: "DDL source", source: sc.title || sc.name, ticket: k });
-		}
 		const docText = await current(doc.path);
 		const docRb = docText ? extractRollbackSection(docText) : "";
 		if (docRb) rollbackNotes.push({ ticket: k, body: rewriteRelativeLinksForBase(docRb, doc.path, anchorPath) });
@@ -7011,28 +7157,11 @@ export async function exportReleaseBundle(
 				root: state.workspace?.root,
 				testRuns: allTestRuns,
 				currentGitSha: headSha,
+				changes,
 			}),
 		});
 	}
-
-	const registries: { title: string; headers: string[]; rows: string[][] }[] = [];
-	for (const reg of allDocs.filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv|tab)$/i.test(d.name))) {
-		const csvText = await current(reg.path);
-		if (!csvText) continue;
-		const parsed = parseCsv(csvText, { prefer: csvDelimiterForPath(reg.path) });
-		const tCol = ticketColumn(parsed);
-		if (tCol < 0) continue;
-		const matched = parsed.rows
-			.filter((cells) => keysIn(cells[tCol]?.text ?? "", scopeKeySet).some((k) => scopeKeySet.has(k.toLowerCase())))
-			.map((cells) => parsed.header.map((_, i) => cells[i]?.text ?? ""));
-		if (matched.length) {
-			registries.push({
-				title: registryTitle(reg.name),
-				headers: parsed.header.map((c) => c.text.trim()),
-				rows: matched,
-			});
-		}
-	}
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 
 	// Deduplicated SHA-256 checksums across all scripts, test scripts, and SQL artifacts in the bundle.
 	const wsRoot = state.workspace?.root ?? "";
@@ -7076,6 +7205,7 @@ export async function exportReleaseBundle(
 		runbook,
 		rollbackNotes: rollbackNotes.length ? rollbackNotes : undefined,
 		commits,
+		contentNotes,
 	};
 
 	const docsRel = (state.project?.docs ?? "docs").replace(/^[./\\]+|[\\/]+$/g, "");
@@ -8109,16 +8239,13 @@ export async function openReleaseReadiness(): Promise<void> {
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const gitFiles = gitStatus()?.files;
 
+	const readinessOf = (changes?: ReleaseContents) => ({ gitFiles, root: state.workspace?.root, testRuns: allTestRuns, currentGitSha: headSha, changes });
+
 	type TicketEval = { doc: DocFile; report: ReturnType<typeof evaluateTicketReadiness>; staleRuns: number };
 	const byRelease = new Map<string, TicketEval[]>();
 	for (const t of activeTickets) {
 		const rel = t.release?.trim() || "Unscheduled";
-		const report = evaluateTicketReadiness(allDocs, t.ticket!, {
-			gitFiles,
-			root: state.workspace?.root,
-			testRuns: allTestRuns,
-			currentGitSha: headSha,
-		});
+		const report = evaluateTicketReadiness(allDocs, t.ticket!, readinessOf());
 		const staleRuns = allTestRuns.filter(
 			(r) => r.ticket.trim().toLowerCase() === t.ticket!.toLowerCase() && isTestRunStale(r, headSha),
 		).length;
@@ -8144,7 +8271,7 @@ export async function openReleaseReadiness(): Promise<void> {
 			const tone = blockedCount === 0 ? ("done" as const) : readyCount > 0 ? ("active" as const) : ("waiting" as const);
 			const sampleKeys = list.map((x) => x.doc.ticket).slice(0, 6).join(", ") + (list.length > 6 ? "…" : "");
 			const detailBits = [
-				blockedCount > 0 ? `${blockedCount} blocked` : "All clear",
+				blockedCount > 0 ? `${blockedCount} not ready` : "All clear",
 				staleCount > 0 ? `${staleCount} stale run${staleCount === 1 ? "" : "s"}` : "",
 			].filter(Boolean);
 			return {
@@ -8161,6 +8288,11 @@ export async function openReleaseReadiness(): Promise<void> {
 	if (!chosenRelease) return;
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 
+	const chosen = (byRelease.get(chosenRelease) ?? []).map((e) => e.doc);
+	const chosenRows = await registryRowsOf(allDocs, new Set(chosen.map((d) => d.ticket!.toLowerCase())));
+	const { changes } = await contentsOfRelease(allDocs, chosen, chosenRows);
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	for (const e of byRelease.get(chosenRelease) ?? []) e.report = evaluateTicketReadiness(allDocs, e.doc.ticket!, readinessOf(changes));
 	const evals = (byRelease.get(chosenRelease) ?? []).slice().sort((a, b) => {
 		const aReady = a.report?.ready ? 1 : 0;
 		const bReady = b.report?.ready ? 1 : 0;
@@ -8198,12 +8330,14 @@ export async function openReleaseReadiness(): Promise<void> {
 			const jumpPath = warns[0]?.path ?? ev.doc.path;
 			const warnSummary = warns.length
 				? warns.map((w) => `${w.label}: ${w.detail}`).join("; ")
-				: "All release readiness checks pass";
+				: [
+						r && readyWord(r) === "NOTHING OPEN" ? "Nothing open, but what it changed is not known from the commits or the links" : "All release readiness checks pass", ...(r?.after.length ? [`after the turnover: ${r.after.map((a) => `${a.label}, ${a.detail}`).join("; ")}`] : []),
+					].join("; ");
 			return {
 				label: `${ev.doc.ticket}: ${ev.doc.title || ev.doc.name}`,
 				value: { kind: "open", path: jumpPath } as DrillAction,
 				icon: (r?.ready ? "pass" : "warning") as "pass" | "warning",
-				badge: { text: r?.ready ? "READY" : "BLOCKED", tone: r?.ready ? ("done" as const) : ("off" as const) },
+				badge: { text: r ? readyWord(r) : "NOT READY", tone: r?.ready ? ("done" as const) : ("active" as const) },
 				detail: r ? `${r.pass}/${r.total} checks` : undefined,
 				description: warnSummary,
 				divide: i === 0 && exportDrillItems.length > 0,

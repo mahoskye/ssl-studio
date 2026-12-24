@@ -7,6 +7,7 @@
 //   * Toggle collapsible (`+` / `-`) or drop to `Raw` Markdown with one click
 // - Uses CM6 `WidgetType.updateDOM` so typing never flickers or loses focus.
 // - In Read mode: renders cleanly read-only with interactive checkboxes, fold toggle, links & selection.
+import { appMade } from "./appMade";
 import { redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView, WidgetType } from "@codemirror/view";
@@ -164,6 +165,21 @@ function fitTextarea(el: HTMLTextAreaElement) {
 
 function caretOnFirstLine(el: HTMLTextAreaElement): boolean {
 	return !el.value.slice(0, el.selectionStart).includes("\n");
+}
+
+/** Whether a line of it takes more than one row: an arrow then has rows to go through that the text does not show. */
+function wraps(el: HTMLTextAreaElement): boolean {
+	const style = getComputedStyle(el);
+	const row = parseFloat(style.lineHeight);
+	if (!(row > 0)) return true;
+	const height = el.scrollHeight - (parseFloat(style.paddingTop) || 0) - (parseFloat(style.paddingBottom) || 0);
+	return Math.round(height / row) > el.value.split("\n").length;
+}
+
+/** Nothing of the text is under the cursor's row. In text that wraps it is so at the end only: Down goes there first. */
+function caretOnLastRow(el: HTMLTextAreaElement): boolean {
+	const rest = el.value.slice(el.selectionEnd);
+	return !rest || (!rest.includes("\n") && !wraps(el));
 }
 
 function runHistory(view: EditorView, dir: "undo" | "redo") {
@@ -464,6 +480,17 @@ export class CalloutWidget extends WidgetType {
 			}
 		};
 
+		/** The other way: to the end of the line above. False where the callout is the document's first line. */
+		const exitAbove = (): boolean => {
+			const doc = ctrl.view.state.doc;
+			const first = doc.lineAt(Math.min(ctrl.from, doc.length)).number;
+			if (first < 2) return false;
+			if (ctrl.editingBody) ctrl.closeBodyEditor(true);
+			ctrl.view.focus();
+			ctrl.view.dispatch({ selection: EditorSelection.cursor(ctrl.view.state.doc.line(first - 1).to), scrollIntoView: true });
+			return true;
+		};
+
 		const renderBodyPreview = () => {
 			bodyEl.innerHTML = "";
 			const trimmed = ctrl.bodyMarkdown.trim();
@@ -476,7 +503,7 @@ export class CalloutWidget extends WidgetType {
 				}
 				return;
 			}
-			bodyEl.innerHTML = renderInlineHtml(ctrl.bodyMarkdown, ctrl.filePath, false, true);
+			appMade(bodyEl).innerHTML = renderInlineHtml(ctrl.bodyMarkdown, ctrl.filePath, false, true);
 			hydrateImagesInElement(bodyEl, ctrl.filePath);
 			hydrateMathInElement(bodyEl);
 			void colourCode(bodyEl);
@@ -780,6 +807,18 @@ export class CalloutWidget extends WidgetType {
 					titleInput.setSelectionRange(titleInput.value.length, titleInput.value.length);
 					return;
 				}
+				// Down on the last line goes on to the text below, as it does in any other paragraph.
+				if (e.key === "ArrowDown" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && ta.selectionStart === ta.selectionEnd && caretOnLastRow(ta)) {
+					e.stopPropagation();
+					// The document ends with the callout: there is no line to go to, and none is made for an arrow.
+					const doc = ctrl.view.state.doc;
+					if (doc.lineAt(Math.min(ctrl.to, doc.length)).number >= doc.lines) return;
+					e.preventDefault();
+					completer.close();
+					setPickerOpen(false);
+					exitBelow(false);
+					return;
+				}
 				// Smart Markdown list, task & nested callout/blockquote continuation inside the callout body!
 				if (e.key === "Enter" && !e.shiftKey && ta.selectionStart === ta.selectionEnd) {
 					const pos = ta.selectionStart;
@@ -947,6 +986,14 @@ export class CalloutWidget extends WidgetType {
 				e.stopPropagation();
 				commitCallout({ title: titleInput.value });
 				runHistory(ctrl.view, "redo");
+				return;
+			}
+			if (e.key === "ArrowUp" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+				e.preventDefault();
+				e.stopPropagation();
+				setPickerOpen(false);
+				commitCallout({ title: titleInput.value, keepEmptyBodyLine: false });
+				exitAbove();
 				return;
 			}
 			if (e.key === "Enter" || e.key === "ArrowDown") {

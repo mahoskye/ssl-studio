@@ -4,7 +4,7 @@
 // app instead, since these tests have no DOM.
 import { afterAll, describe, expect, test } from "bun:test";
 import { Text } from "@codemirror/state";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setupProject, undoSetup } from "../src/bun/project";
@@ -12,6 +12,7 @@ import { dirs } from "../src/bun/paths";
 import { SettingsStore } from "../src/bun/settings";
 import { foldsCase, isPathInsideRoot, WorkspaceFiles } from "../src/bun/workspace";
 import { lineSegments } from "../src/shared/markdownEdit";
+import { access, giveAccess, linkFolder, tellsCaseApart, theirsAlone, windows } from "./machine";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-pass3-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -20,13 +21,6 @@ const fresh = (name: string) => {
 	mkdirSync(dir, { recursive: true });
 	return dir;
 };
-const posix = process.platform !== "win32";
-/** Two names that differ only by case are two files here (not so on the usual Windows or macOS volume). */
-const caseSensitiveHere = (() => {
-	const dir = fresh("case-probe");
-	writeFileSync(join(dir, "a.txt"), "lower");
-	return !existsSync(join(dir, "A.TXT"));
-})();
 
 describe("live Markdown: markup that runs over a line break", () => {
 	const doc = Text.of(["See [the docs](https://example.com", '"Example title") for more.']);
@@ -59,11 +53,11 @@ describe("live Markdown: markup that runs over a line break", () => {
 });
 
 describe("Set up project: checked before the first write", () => {
-	test.skipIf(!posix)("an area folder that is a link to a folder elsewhere is left as it is, and Undo takes the rest back", async () => {
+	test("an area folder that is a link to a folder elsewhere is left as it is, and Undo takes the rest back", async () => {
 		const root = fresh("setup-linked");
 		const elsewhere = fresh("setup-linked-elsewhere");
 		writeFileSync(join(elsewhere, "Notes.md"), "# Notes\n");
-		symlinkSync(elsewhere, join(root, "docs"));
+		linkFolder(elsewhere, join(root, "docs"));
 
 		const preview = await setupProject(root, true);
 		expect(preview).not.toContain(join("docs", "INDEX.md"));
@@ -79,10 +73,10 @@ describe("Set up project: checked before the first write", () => {
 		expect(readdirSync(root)).toEqual(["docs"]);
 	});
 
-	test.skipIf(!posix)("a link that leads out of the folder to nothing stops the setup before anything is written", async () => {
+	test("a link that leads out of the folder to nothing stops the setup before anything is written", async () => {
 		const root = fresh("setup-dangling");
 		const outside = join(base, "setup-dangling-outside");
-		symlinkSync(outside, join(root, "docs"));
+		linkFolder(outside, join(root, "docs"));
 
 		await expect(setupProject(root, true)).rejects.toThrow(/outside the workspace/);
 		await expect(setupProject(root)).rejects.toThrow(/outside the workspace/);
@@ -112,35 +106,38 @@ describe("settings files keep the access they had", () => {
 			Object.assign(dirs, prev);
 		}
 	};
-	const modeOf = (path: string) => statSync(path).mode & 0o777;
 
-	test.skipIf(!posix)("a workspace's shared settings.json is not made private by a save", async () => {
+	test("a workspace's shared settings.json is not made private by a save", async () => {
 		await withDirs(async () => {
 			const ws = fresh("mode-existing");
 			const file = join(ws, ".ssl-studio", "settings.json");
 			mkdirSync(join(ws, ".ssl-studio"), { recursive: true });
 			writeFileSync(file, '{"fontSize": 16}\n');
-			chmodSync(file, 0o664);
+			const given = giveAccess(file, 0o660);
 			await new SettingsStore(() => ws).save("workspace", { minimap: true });
-			expect(modeOf(file)).toBe(0o664);
+			expect(access(file)).toBe(given);
 		});
 	});
 
-	test.skipIf(!posix)("a new workspace file gets what any new file gets; a new file of the user's own is theirs alone", async () => {
+	test("a new workspace file gets what any new file gets; a new file of the user's own is theirs alone", async () => {
 		await withDirs(async () => {
 			const ws = fresh("mode-new");
 			const store = new SettingsStore(() => ws);
 			await store.save("workspace", { minimap: true });
-			expect(modeOf(join(ws, ".ssl-studio", "settings.json"))).toBe(0o666 & ~process.umask());
+			writeFileSync(join(ws, ".ssl-studio", "any.json"), "");
+			expect(access(join(ws, ".ssl-studio", "settings.json"))).toBe(access(join(ws, ".ssl-studio", "any.json")));
 			await store.save("user", { fontSize: 15 });
-			expect(modeOf(join(dirs.config, "settings.json"))).toBe(0o600);
+			expect(theirsAlone(join(dirs.config, "settings.json"))).toBe(true);
 		});
 	});
 });
 
 describe("names that differ only by case", () => {
-	test.skipIf(!caseSensitiveHere)("renaming onto another file's name that differs by case is refused, not a replacement", async () => {
+	// Linux tells them apart, and Windows does in a folder marked so. On the usual macOS volume they are one file, as the
+	// folder has to be known for.
+	test("renaming onto another file's name that differs by case is refused, not a replacement", async () => {
 		const root = fresh("case-rename");
+		if (!tellsCaseApart(root)) return expect(foldsCase(root)).toBe(true);
 		writeFileSync(join(root, "Report.ssl"), "the file being renamed\n");
 		writeFileSync(join(root, "report.ssl"), "another file\n");
 		const files = new WorkspaceFiles(root);
@@ -148,7 +145,7 @@ describe("names that differ only by case", () => {
 		expect(readdirSync(root).sort()).toEqual(["Report.ssl", "report.ssl"]);
 	});
 
-	test.skipIf(!caseSensitiveHere)("a rename that changes only the case of a lone file goes through", async () => {
+	test("a rename that changes only the case of a lone file goes through", async () => {
 		const root = fresh("case-rename-lone");
 		writeFileSync(join(root, "report.ssl"), "x\n");
 		await new WorkspaceFiles(root).rename(join(root, "report.ssl"), join(root, "Report.ssl"));
@@ -156,16 +153,18 @@ describe("names that differ only by case", () => {
 	});
 
 	// macOS can have a case-sensitive volume: there the platform's usual answer is the wrong one, so the folder is
-	// asked. This file system is such a volume, seen through a process that says it is on macOS.
-	test.skipIf(!caseSensitiveHere || !posix)("on a case-sensitive volume a sibling folder differing by case is outside, whatever the platform", () => {
+	// asked. On Linux this file system is such a volume, seen through a process that says it is on macOS; on Windows
+	// a folder is marked so.
+	test("on a case-sensitive volume a sibling folder differing by case is outside, whatever the platform", () => {
 		const parent = fresh("case-sibling");
+		if (!tellsCaseApart(parent)) return expect(foldsCase(parent)).toBe(true);
 		const root = join(parent, "proj");
 		const sibling = join(parent, "PROJ");
 		mkdirSync(root);
 		mkdirSync(sibling);
 		writeFileSync(join(sibling, "other.txt"), "a different folder's file\n");
 		const real = Object.getOwnPropertyDescriptor(process, "platform")!;
-		Object.defineProperty(process, "platform", { ...real, value: "darwin" });
+		Object.defineProperty(process, "platform", { ...real, value: windows ? "win32" : "darwin" });
 		try {
 			expect(foldsCase(root)).toBe(false);
 			expect(isPathInsideRoot(root, join(sibling, "other.txt"))).toBe(false);
@@ -177,8 +176,7 @@ describe("names that differ only by case", () => {
 		}
 	});
 
-	test("where the platform compares with case, no folder is asked", () => {
-		if (process.platform === "win32" || process.platform === "darwin") return;
-		expect(foldsCase(fresh("case-linux"))).toBe(false);
+	test("a folder like any other is taken as its system takes it: only Linux compares with case", () => {
+		expect(foldsCase(fresh("case-usual"))).toBe(process.platform !== "linux");
 	});
 });

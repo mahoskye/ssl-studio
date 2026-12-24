@@ -1,13 +1,15 @@
 // Source control: what has changed since the last commit, what of it is
 // staged for the next one, and the commit itself. A row shows its change
 // beside what git has of the file; its menu stages it, takes it out again,
-// or lets its changes go (after asking). Everything stays on this machine:
-// there is no fetch, pull or push here (ADR 0022).
+// or lets its changes go (after asking). Beside the branch stands the one
+// step over the network that is due: publish, pull or push (ADR 0022).
+import { OS } from "../../shared/osWords";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
-import { branchLabel, changeLetter, changeWord, commitProblem, GIT_ACTIONS, rowMenuEntries, stagedOf, unstagedOf, type GitFile } from "../../shared/gitStatus";
+import { lastCommitProblem, remoteDue } from "../../shared/gitRemote";
+import { amendProblem, branchLabel, changeLetter, changeWord, commitProblem, GIT_ACTIONS, rowMenuEntries, stagedOf, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
@@ -19,7 +21,7 @@ import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
 import { openComparison } from "../editor/Review";
 import { FileMark } from "../FileMark";
-import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, refreshGit, repoForPath, showChange, stage, unstage } from "../git";
+import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, refreshGit, remoteStepOf, repoForPath, showChange, stage, unstage } from "../git";
 import { recall, remember } from "../graph/canvas";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
@@ -64,6 +66,8 @@ const [treeView, setTreeView] = createSignal(parseStoredViewMode(recall(VIEW_MOD
 const [graphOpen, setGraphOpen] = createSignal(parseStoredGraphOpen(recall(GRAPH_OPEN_KEY)));
 /** Top Source Control Repositories accordion open state in multi-root workspaces (defaults open). */
 const [reposOpen, setReposOpen] = createSignal(recall(REPOS_OPEN_KEY) !== "false");
+/** The last commit a repository's box is changing instead of making a new one, by canonical repo root. */
+const [amending, setAmending] = createSignal<Record<string, { sha: string; message: string }>>({});
 let messageRoot: string | undefined;
 let commitDiffReq = 0;
 
@@ -123,12 +127,142 @@ const [focusedRepoRoot, setFocusedRepoRoot] = createSignal<string | null>(null);
 /** Monotonic reset epoch so in-flight init/commit `finally` blocks from an earlier workspace never wipe a new workspace's busy state (C3-8). */
 let gitPanelResetEpoch = 0;
 
+const messageForRepo = (repoRoot: string): string => repoMessages()[canonical(repoRoot)] ?? "";
+const setMessageForRepo = (repoRoot: string, next: string | ((prev: string) => string)) => {
+	const key = canonical(repoRoot);
+	if (!key) return;
+	setRepoMessages((prev) => {
+		const cur = prev[key] ?? "";
+		const val = typeof next === "function" ? next(cur) : next;
+		return { ...prev, [key]: val };
+	});
+};
+const amendOf = (repoRoot: string) => amending()[canonical(repoRoot)];
+const endAmend = (repoRoot: string) =>
+	setAmending((all) => {
+		const next = { ...all };
+		delete next[canonical(repoRoot)];
+		return next;
+	});
+
+/** The last commit, when it may still be changed; says why and gives null when not. */
+async function lastCommitFor(repoRoot: string, step: "amend" | "undo") {
+	const wsId = gitWorkspaceIdentity();
+	try {
+		const last = await backend.gitLastCommit(repoRoot);
+		if (!wsId || gitWorkspaceIdentity() !== wsId) return null;
+		const problem = lastCommitProblem(last, step);
+		if (!problem) return last;
+		notify(`${problem}.`);
+	} catch (e: any) {
+		if (wsId && gitWorkspaceIdentity() === wsId) notify(`Git could not be asked about the last commit: ${e?.message ?? e}`, "error");
+	}
+	return null;
+}
+
+/** Puts the keyboard at the end of a repository's message. The box may only be drawn in a moment, when a command has just opened the panel. */
+function typeMessageFor(repoRoot: string, tries = 20) {
+	const key = canonical(repoRoot);
+	setTimeout(() => {
+		const box = [...document.querySelectorAll<HTMLTextAreaElement>("textarea[data-message-for]")].find((each) => each.dataset.messageFor === key);
+		if (box) {
+			box.focus();
+			box.setSelectionRange(box.value.length, box.value.length);
+		} else if (tries > 1) typeMessageFor(repoRoot, tries - 1);
+	}, 25);
+}
+
+/** Turns the message box to the last commit. Words already typed stay, as its new message; an empty box takes its old one. */
+export async function startAmend(repoRoot: string): Promise<void> {
+	const last = await lastCommitFor(repoRoot, "amend");
+	if (!last) return;
+	setAmending((all) => ({ ...all, [canonical(repoRoot)]: { sha: last.sha, message: last.message } }));
+	setMessageForRepo(repoRoot, (cur) => (cur.trim() ? cur : last.message));
+	typeMessageFor(repoRoot);
+}
+
+function cancelAmend(repoRoot: string) {
+	const was = amendOf(repoRoot);
+	endAmend(repoRoot);
+	// The old message was only lent to the box; words typed since are the user's.
+	if (was) setMessageForRepo(repoRoot, (cur) => (cur.trim() === was.message.trim() ? "" : cur));
+}
+
+/** Takes the last commit back. Its changes stay staged, and its message is put in the box when that is empty. */
+export async function undoLastCommit(repoRoot: string): Promise<void> {
+	const last = await lastCommitFor(repoRoot, "undo");
+	if (!last) return;
+	const wsId = gitWorkspaceIdentity();
+	try {
+		const message = await backend.gitUndoCommit(last.sha, repoRoot);
+		if (gitWorkspaceIdentity() !== wsId) return;
+		cancelAmend(repoRoot);
+		setMessageForRepo(repoRoot, (cur) => (cur.trim() ? cur : message));
+		notify(`Undid “${message.split("\n")[0]}”. Its changes are staged again.`);
+		typeMessageFor(repoRoot);
+	} catch (e: any) {
+		if (gitWorkspaceIdentity() !== wsId) return;
+		notify(`The last commit is as it was. ${e?.message ?? e}`, "error");
+	}
+	await refreshGit();
+}
+
+const runGitRemote = async (step: "fetch" | "pull" | "push", repoRoot: string, publish = false) => {
+	const { gitRemoteForRepo } = await import("../commands");
+	await gitRemoteForRepo(step, repoRoot || undefined, publish ? { publish } : {});
+};
+
+const UNDER_WAY = { fetch: "Fetching…", pull: "Pulling…", push: "Pushing…" } as const;
+
+/** The one step over the network that is due beside the branch; nothing at all when there is none. */
+const RemoteDue = (props: { root: string; status: GitStatus | null | undefined; name?: string }) => {
+	const going = () => remoteStepOf(props.root);
+	const due = () => (props.status ? remoteDue(props.status) : "");
+	const words = () => {
+		const st = props.status;
+		const where = props.name ? ` in ${props.name}` : "";
+		if (due() === "publish") return { text: "Publish", icon: "arrow-up" as const, title: `The branch ${st!.branch} is not on a remote yet. Push it there${where}.` };
+		if (due() === "pull") return { text: `Pull ${st!.behind}`, icon: "arrow-down" as const, title: `${st!.upstream} has ${st!.behind} ${st!.behind === 1 ? "commit" : "commits"} you don't have. Pull${where}.` };
+		return { text: `Push ${st!.ahead}`, icon: "arrow-up" as const, title: `${st!.ahead} ${st!.ahead === 1 ? "commit is" : "commits are"} only on this machine. Push to ${st!.upstream}${where}.` };
+	};
+	return (
+		<Show when={going() || due()}>
+			<button
+				type="button"
+				class="git-remote-btn"
+				aria-disabled={going() ? "true" : undefined}
+				title={going() ? "Git is asking the remote" : words().title}
+				onClick={() => !going() && void runGitRemote(due() === "pull" ? "pull" : "push", props.root, due() === "publish")}
+			>
+				<Icon name={going() ? "sync" : words().icon} />
+				<span>{going() ? UNDER_WAY[going()!] : words().text}</span>
+			</button>
+		</Show>
+	);
+};
+
+/** Says that the box changes the last commit, and lets that go. */
+const AmendNote = (props: { root: string }) => (
+	<Show when={amendOf(props.root)}>
+		{(last) => (
+			<p class="git-amend-note" role="status">
+				<Icon name="edit" />
+				<span title={last().message}>Changing the last commit: {last().message.split("\n")[0]}</span>
+				<button type="button" class="link" onClick={() => cancelAmend(props.root)}>
+					Cancel
+				</button>
+			</p>
+		)}
+	</Show>
+);
+
 /** Clears module-scoped Source Control UI state on full workspace switch/close even when GitPanel is unmounted (Cycle 2 D5). */
 function resetGitPanelWorkspaceState() {
 	gitPanelResetEpoch += 1;
 	messageRoot = undefined;
 	commitDiffReq += 1;
 	setRepoMessages({});
+	setAmending({});
 	setSelectedRepoRoots(new Set<string>());
 	setFocusedRepoRoot(null);
 	setBusy(false);
@@ -160,6 +294,7 @@ let mountedPanelForTest: MountedGitPanelForTest | null = null;
 export function gitPanelStateForTest() {
 	return {
 		drafts: repoMessages,
+		amending,
 		selectedRepos: selectedRepoRoots,
 		focusedRepo: focusedRepoRoot,
 		busy,
@@ -650,16 +785,16 @@ export function GitPanel() {
 		},
 		async ({ root, key }) => backend.gitTicketLog(key, 15, root).catch(() => []),
 	);
-	const messageForRepo = (repoRoot: string): string => repoMessages()[canonical(repoRoot)] ?? "";
-	const setMessageForRepo = (repoRoot: string, next: string | ((prev: string) => string)) => {
-		const key = canonical(repoRoot);
-		if (!key) return;
-		setRepoMessages((prev) => {
-			const cur = prev[key] ?? "";
-			const val = typeof next === "function" ? next(cur) : next;
-			return { ...prev, [key]: val };
-		});
+	/** Why the box cannot commit now, or not make the last commit again when that is what it is doing. */
+	const boxProblem = (status: GitStatus | null, repoRoot: string) => {
+		const last = amendOf(repoRoot);
+		return last ? amendProblem(status, messageForRepo(repoRoot), last.message) : commitProblem(status, messageForRepo(repoRoot));
 	};
+	const commitLabel = (repoRoot: string, count: number) => (amendOf(repoRoot) ? (count ? `Amend (+${count})` : "Amend") : count > 0 ? `Commit (${count})` : "Commit");
+	const commitTitle = (repoRoot: string, count: number, where = "") =>
+		amendOf(repoRoot)
+			? `Make the last commit again${count ? ` with the ${count} staged ${count === 1 ? "file" : "files"}` : " with this message"}${where} (${commitShortcutLabel()})`
+			: `Commit the ${count} staged ${count === 1 ? "file" : "files"}${where} (${commitShortcutLabel()})`;
 	const message = () => messageForRepo(currentRepoRoot());
 	const setMessage = (next: string | ((prev: string) => string)) => setMessageForRepo(currentRepoRoot(), next);
 	const isRepoBusy = (repoRoot: string) => busyRepos().has(canonical(repoRoot));
@@ -669,7 +804,7 @@ export function GitPanel() {
 			? "This workspace folder is read-only"
 			: busy() || isRepoBusy(currentRepoRoot())
 				? "The commit is being made"
-				: commitProblem(currentStatus() ?? null, message());
+				: boxProblem(currentStatus() ?? null, currentRepoRoot());
 	const subjectMetrics = createMemo(() => commitSubjectMetrics(message()));
 	const folderIn = (path: string, repo?: { root?: string | null; repoTop?: string | null; folderRoots?: readonly string[] } | string) => {
 		if (typeof repo === "string") return folderTrailInRepo(path, repo || currentRepoRoot() || state.workspace?.root);
@@ -713,9 +848,22 @@ export function GitPanel() {
 		if (m) return `${m[1]}, ${key}:${m[2]}`;
 		return `${key}: ${trimmed}`;
 	};
-	const prependTicketKey = (key: string) => setMessage((cur) => applyTicketPrefix(cur, key));
-	const prependTicketKeyForRepo = (repoRoot: string, key: string) =>
+	/** The cursor goes to the end of the message: what follows the key is typed next, and the button has gone. */
+	const toMessage = (chip: HTMLElement) => {
+		const box = chip.closest("form")?.querySelector("textarea");
+		queueMicrotask(() => {
+			box?.focus();
+			box?.setSelectionRange(box.value.length, box.value.length);
+		});
+	};
+	const prependTicketKey = (key: string, chip: HTMLElement) => {
+		setMessage((cur) => applyTicketPrefix(cur, key));
+		toMessage(chip);
+	};
+	const prependTicketKeyForRepo = (repoRoot: string, key: string, chip: HTMLElement) => {
 		setMessageForRepo(repoRoot, (cur) => applyTicketPrefix(cur, key));
+		toMessage(chip);
+	};
 	const initRepoFor = async (targetRoot?: string, isRo?: boolean) => {
 		const root = targetRoot || currentRepoRoot() || "";
 		const rk = canonical(root);
@@ -782,13 +930,15 @@ export function GitPanel() {
 		const wsId = gitWorkspaceIdentity();
 		const startEpoch = gitPanelResetEpoch;
 		const repoRoot = currentRepoRoot() || undefined;
+		const amend = amendOf(currentRepoRoot())?.sha;
 		setBusy(true);
 		let made = false;
 		try {
-			made = await commit(submitted.trim(), repoRoot);
+			made = await commit(submitted.trim(), repoRoot, amend);
 		} finally {
 			if (gitPanelResetEpoch === startEpoch) setBusy(false);
 		}
+		if (made && amend && gitPanelResetEpoch === startEpoch) endAmend(repoRoot ?? "");
 		if (made && gitPanelResetEpoch === startEpoch && gitWorkspaceIdentity() === wsId && message() === submitted) setMessage("");
 	};
 	const stageAll = async () => {
@@ -863,14 +1013,15 @@ export function GitPanel() {
 			? "This workspace folder is read-only"
 			: isRepoBusy(repo.root)
 				? "The commit is being made"
-				: commitProblem(repo.status, submitted);
+				: boxProblem(repo.status, repo.root);
 		if (prob) return notify(`${prob}.`);
 		const wsId = gitWorkspaceIdentity();
 		const startEpoch = gitPanelResetEpoch;
+		const amend = amendOf(repo.root)?.sha;
 		setBusyRepos((prev) => new Set(prev).add(rk));
 		let made = false;
 		try {
-			made = await commit(submitted.trim(), repo.root);
+			made = await commit(submitted.trim(), repo.root, amend);
 		} finally {
 			if (gitPanelResetEpoch === startEpoch) {
 				setBusyRepos((prev) => {
@@ -880,6 +1031,7 @@ export function GitPanel() {
 				});
 			}
 		}
+		if (made && amend && gitPanelResetEpoch === startEpoch) endAmend(repo.root);
 		if (made && gitPanelResetEpoch === startEpoch && gitWorkspaceIdentity() === wsId && messageForRepo(repo.root) === submitted) {
 			setMessageForRepo(repo.root, "");
 		}
@@ -1039,9 +1191,11 @@ export function GitPanel() {
 		}
 		const prob = problem();
 		const activeRepo = multiRepo() ? currentRepo() : null;
+		const root = currentRepoRoot();
+		const locked = { disabled: ro, why: ro ? "Read-only workspace folder" : undefined };
 		return [
 			{
-				label: "Commit",
+				label: amendOf(root) ? "Amend" : "Commit",
 				keys: commitShortcutLabel(),
 				disabled: Boolean(prob),
 				why: prob || undefined,
@@ -1053,6 +1207,12 @@ export function GitPanel() {
 				why: ro ? "Read-only workspace folder" : staged().length ? undefined : "Stage files first to draft a commit message",
 				run: () => (activeRepo ? draftMessageForRepo(activeRepo) : draftMessage()),
 			},
+			{ label: "Amend Last Commit…", ...locked, checked: Boolean(amendOf(root)), run: () => void (amendOf(root) ? cancelAmend(root) : startAmend(root)) },
+			{ label: "Undo Last Commit", ...locked, run: () => void undoLastCommit(root) },
+			"separator",
+			{ label: "Fetch", ...locked, run: () => void runGitRemote("fetch", root) },
+			{ label: "Pull", ...locked, run: () => void runGitRemote("pull", root) },
+			{ label: "Push", ...locked, run: () => void runGitRemote("push", root) },
 			"separator",
 			{
 				label: "Stage All Changes",
@@ -1131,7 +1291,7 @@ export function GitPanel() {
 				label={name()}
 				title={
 					own()
-						? `${relOfIn(props.file.path, rowRepoInfo())}: a folder with a git repository of its own. git here does not look inside it, and it is not discarded or moved to the trash from this list. The menu key has more.`
+						? `${relOfIn(props.file.path, rowRepoInfo())}: a folder with a git repository of its own. git here does not look inside it, and it is not discarded or moved to ${OS.theBin} from this list. The menu key has more.`
 						: `${relOfIn(props.file.path, rowRepoInfo())}: ${changeWord(kind())}${props.file.from ? `, was ${relOfIn(props.file.from, rowRepoInfo())}` : ""}. Enter shows the change; the menu key has more.`
 				}
 				onActivate={() => void showChange(props.file, props.staged)}
@@ -1166,7 +1326,7 @@ export function GitPanel() {
 					</Show>
 					<Show when={!props.staged && kind() !== "conflict" && !own()}>
 						<Show when={!rowRo() && !isPathReadOnly(props.file.path) && (kind() !== "untracked" || canTrashInHost())}>
-							<button type="button" tabindex={-1} title={kind() === "untracked" ? "Move to trash…" : "Discard changes…"} aria-label={`${kind() === "untracked" ? "Move to trash" : "Discard the changes to"} ${name()}`} onClick={() => void discard(props.file)}>
+							<button type="button" tabindex={-1} title={kind() === "untracked" ? `${OS.moveToBin}…` : "Discard changes…"} aria-label={`${kind() === "untracked" ? OS.moveToBin : "Discard the changes to"} ${name()}`} onClick={() => void discard(props.file)}>
 								<Icon name="discard" />
 							</button>
 						</Show>
@@ -1557,7 +1717,7 @@ export function GitPanel() {
 				? "This workspace folder is read-only"
 				: rBusy()
 					? "The commit is being made"
-					: commitProblem(st(), msg());
+					: boxProblem(st(), props.repo.root);
 		const rTickets = createMemo(() =>
 			isPrim() ? suggestedTicketsFor(rStaged(), rChanges()).filter((k) => !textMentionsKey(msg(), k)) : [],
 		);
@@ -1649,6 +1809,9 @@ export function GitPanel() {
 								<Icon name="git-branch" />
 								<span>{rBranchText()}</span>
 							</button>
+							<Show when={!isRo()}>
+								<RemoteDue root={props.repo.root} status={st()} name={props.repo.name} />
+							</Show>
 						</Show>
 						<Show when={totalCount() > 0}>
 							<span class="git-count-pill">{totalCount()}</span>
@@ -1699,6 +1862,7 @@ export function GitPanel() {
 								</Show>
 								<Show when={!isRo()}>
 									<form class="git-commit" onSubmit={(e) => (e.preventDefault(), void makeForRepo(props.repo))}>
+										<AmendNote root={props.repo.root} />
 										<Show when={rTickets().length > 0}>
 											<div class="git-ticket-chips">
 												<For each={rTickets()}>
@@ -1707,7 +1871,7 @@ export function GitPanel() {
 															type="button"
 															class="git-ticket-chip"
 															title={`Add ${key} to commit message prefix`}
-															onClick={() => prependTicketKeyForRepo(props.repo.root, key)}
+															onClick={(e) => prependTicketKeyForRepo(props.repo.root, key, e.currentTarget)}
 														>
 															+ {key}:
 														</button>
@@ -1719,6 +1883,7 @@ export function GitPanel() {
 											<div class="git-message-row">
 												<textarea
 													aria-label={`Commit message for ${props.repo.name}`}
+													data-message-for={canonical(props.repo.root)}
 													placeholder={`Message (${commitShortcutLabel()} to commit on "${st()?.branch || "HEAD"}")`}
 													rows={2}
 													spellcheck="true"
@@ -1750,10 +1915,10 @@ export function GitPanel() {
 											type="submit"
 											class="primary git-commit-btn"
 											aria-disabled={rProb() ? "true" : undefined}
-											title={rProb() || `Commit the ${rStagedTotal()} staged ${rStagedTotal() === 1 ? "file" : "files"} in ${props.repo.name} (${commitShortcutLabel()})`}
+											title={rProb() || commitTitle(props.repo.root, rStagedTotal(), ` in ${props.repo.name}`)}
 										>
 											<Icon name="check" />
-											<span>{rBusy() ? "Committing…" : rStagedTotal() > 0 ? `Commit (${rStagedTotal()})` : "Commit"}</span>
+											<span>{rBusy() ? "Committing…" : commitLabel(props.repo.root, rStagedTotal())}</span>
 										</button>
 									</form>
 								</Show>
@@ -2011,7 +2176,7 @@ export function GitPanel() {
 							repoReadOnly()
 								? `Branch ${currentBranchText()} (read-only folder — branch switching disabled)`
 								: currentStatus()?.upstream
-									? `Branch ${currentBranchText()} (follows ${currentStatus()?.upstream}). Click to switch local branch. Remote fetch/pull/push stays in git itself (ADR 0022).`
+									? `Branch ${currentBranchText()} (follows ${currentStatus()?.upstream}). Click to switch local branch.`
 									: `Branch ${currentBranchText()}. Click to switch local branch.`
 						}
 						onClick={() => !repoReadOnly() && void runGitSwitchBranch(currentRepoRoot() || undefined)}
@@ -2022,6 +2187,9 @@ export function GitPanel() {
 							<span class="git-branch-note">initial</span>
 						</Show>
 					</button>
+					<Show when={!repoReadOnly()}>
+						<RemoteDue root={currentRepoRoot()} status={currentStatus()} />
+					</Show>
 					<div class="git-repo-acts">
 						<Show when={!repoReadOnly()}>
 							<IconButton label="Git stash" title="Stash changes / pop stash…" icon="layers" onClick={() => void runGitStash(currentRepoRoot() || undefined)} />
@@ -2033,6 +2201,7 @@ export function GitPanel() {
 				<DocDriftAdvisory />
 				<Show when={!repoReadOnly()}>
 					<form class="git-commit" onSubmit={(e) => (e.preventDefault(), void make())}>
+						<AmendNote root={currentRepoRoot()} />
 						<Show when={visibleTicketChips().length > 0}>
 							<div class="git-ticket-chips">
 								<For each={visibleTicketChips()}>
@@ -2041,7 +2210,7 @@ export function GitPanel() {
 											type="button"
 											class="git-ticket-chip"
 											title={`Add ${key} to commit message prefix`}
-											onClick={() => prependTicketKey(key)}
+											onClick={(e) => prependTicketKey(key, e.currentTarget)}
 										>
 											+ {key}:
 										</button>
@@ -2053,6 +2222,7 @@ export function GitPanel() {
 							<div class="git-message-row">
 								<textarea
 									aria-label="Commit message"
+									data-message-for={canonical(currentRepoRoot() || "")}
 									placeholder={`Message (${commitShortcutLabel()} to commit on "${currentStatus()?.branch || "HEAD"}")`}
 									rows={2}
 									spellcheck="true"
@@ -2085,10 +2255,10 @@ export function GitPanel() {
 							type="submit"
 							class="primary git-commit-btn"
 							aria-disabled={problem() ? "true" : undefined}
-							title={problem() || `Commit the ${stagedTotal()} staged ${stagedTotal() === 1 ? "file" : "files"} (${commitShortcutLabel()})`}
+							title={problem() || commitTitle(currentRepoRoot(), stagedTotal())}
 						>
 							<Icon name="check" />
-							<span>{busy() ? "Committing…" : stagedTotal() > 0 ? `Commit (${stagedTotal()})` : "Commit"}</span>
+							<span>{busy() ? "Committing…" : commitLabel(currentRepoRoot(), stagedTotal())}</span>
 						</button>
 					</form>
 				</Show>

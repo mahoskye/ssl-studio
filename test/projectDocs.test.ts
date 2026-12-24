@@ -204,6 +204,8 @@ describe("what a project's documents start as", () => {
 		expect(toneOf("open")).toBe("waiting");
 		expect(toneOf("")).toBe("waiting");
 		expect(toneOf("superseded")).toBe("off");
+		// What is blocked is still to be done: set aside, it was struck through and counted nowhere.
+		expect([toneOf("Blocked"), toneOf("on hold")]).toEqual(["waiting", "waiting"]);
 		expect(toneOf("something of ours")).toBe("active");
 	});
 });
@@ -639,7 +641,7 @@ describe("a plan's ticket", () => {
 });
 
 import { withFrontMatter } from "../src/shared/frontMatter";
-import { importSummary, ticketsFromJson, ticketsFromTable } from "../src/shared/ticketImport";
+import { acceptanceIn, asChecklist, importSummary, ticketsFromJson, ticketsFromTable } from "../src/shared/ticketImport";
 
 describe("tickets from a ticket system's export", () => {
 	// Invented, in the shape such an export has: a column for each kind of link, some of them twice, and people.
@@ -700,6 +702,33 @@ describe("tickets from a ticket system's export", () => {
 		expect(ticketsFromJson({ issues: [issue, { key: "DEMO-1" }] })).toEqual({ tickets: [expected], skipped: 1 });
 		expect(ticketsFromJson({ key: "A-1", summary: "Plain", status: "open", description: "As text." }).tickets[0]).toMatchObject({ key: "A-1", title: "Plain", status: "open", description: "As text." });
 		expect(ticketsFromJson("nothing").problem).toBeDefined();
+	});
+
+	test("the acceptance criteria of a description, or of a column, become the list that is ticked", () => {
+		const description = "As an analyst I want it refused.\n\n### Acceptance criteria\n\n1. Every lot is checked\n2. The caller gets a list\n   of the lots\n\n3. A lot in quarantine is refused\n\nSee the SOP.\n\n- not one of them";
+		const list = "- [ ] Every lot is checked\n- [ ] The caller gets a list\n  of the lots\n- [ ] A lot in quarantine is refused";
+		expect(acceptanceIn(description)).toBe(list);
+		expect(acceptanceIn("**Acceptance criteria:**\n* One\n  * and under it\n* Two")).toBe("- [ ] One\n  - and under it\n- [ ] Two");
+		// Nothing is made of words that only mention it, nor of a heading with no list.
+		expect(acceptanceIn("The acceptance criteria are:\n- One")).toBe("");
+		expect(acceptanceIn("## Acceptance criteria\n\nTo be written.")).toBe("");
+		expect(acceptanceIn("")).toBe("");
+		expect(asChecklist("It is sorted\n\nIt is dated")).toBe("- [ ] It is sorted\n- [ ] It is dated");
+		expect(asChecklist("- [x] Done there\n- Open")).toBe("- [ ] Done there\n- [ ] Open");
+		// A second paragraph, and what introduces a list, are of it.
+		expect(acceptanceIn("**Acceptance criteria:**\nAll of these:\n\n- One\n\n  More of one.\n\n- Two\n\nBye.")).toBe("All of these:\n\n- [ ] One\n\n  More of one.\n- [ ] Two");
+		expect(acceptanceIn("## Acceptance criteria\n\n### Locked\n- One\n\n### Free\n- Two\n\n## Notes\n- no")).toBe("### Locked\n\n- [ ] One\n\n### Free\n\n- [ ] Two");
+	});
+
+	test("no word of a column of criteria is lost, and what is no criterion stays as it is", () => {
+		expect(asChecklist("The lot must be locked when:\n\n- it is empty\n- it has expired")).toBe("The lot must be locked when:\n\n- [ ] it is empty\n- [ ] it has expired");
+		expect(asChecklist("# Scenario 1\n- One\n### Scenario 2\n- Two")).toBe("### Scenario 1\n\n- [ ] One\n\n### Scenario 2\n\n- [ ] Two");
+		const sql = "```sql\nSELECT *\n\n  FROM LOTS\n- 1\n```";
+		expect(asChecklist(`It selects:\n${sql}\nIt is sorted`)).toBe(`- [ ] It selects:\n\n${sql}\n\n- [ ] It is sorted`);
+		expect(asChecklist("- One\n  ```\n    x := 1;\n  - no item\n  ```\n- Two")).toBe("- [ ] One\n  ```\n    x := 1;\n  - no item\n  ```\n- [ ] Two");
+		expect(asChecklist("| a | b |\n| --- | --- |\n| 1 | 2 |")).toBe("| a | b |\n| --- | --- |\n| 1 | 2 |");
+		expect(asChecklist("Every lot that expires within the week is in the list that the analyst\nsees each morning\nIt is dated")).toBe("- [ ] Every lot that expires within the week is in the list that the analyst sees each morning\n- [ ] It is dated");
+		expect(asChecklist(" * One\n   * sub\n * Two")).toBe("- [ ] One\n  - sub\n- [ ] Two");
 	});
 
 	test("an imported ticket's file says what the ticket system said, and its own words are what was asked", () => {

@@ -372,7 +372,16 @@ describe("Wave 3 features — Schema bridge, recursive epics, deployment manifes
 		expect(rep.ready).toBe(false);
 		expect(rep.checks.find((c) => c.label === "Sub-tickets")?.detail).toContain("1 of 2 still open (EP-3)");
 		expect(rep.checks.find((c) => c.label === "Blockers")?.detail).toContain("DEP-9");
-		expect(rep.checks.find((c) => c.label === "Registry rows")?.level).toBe("note");
+		expect(rep.checks.find((c) => c.label === "Registry rows")?.level).toBe("pass");
+
+		// A blocked ticket is open work: of its epic, of the ticket that waits for it, and in its own readiness.
+		const blocked = files.map((file) => (file.ticket === "EP-3" ? { ...file, status: "blocked" } : file));
+		expect(evaluateTicketReadiness(blocked, "EP-1")!.checks.find((c) => c.label === "Sub-tickets")?.detail).toContain("1 of 2 still open (EP-3)");
+		const own = evaluateTicketReadiness(blocked, "EP-3")!;
+		expect(own.ready).toBe(false);
+		expect(own.checks.find((c) => c.label === "Blockers")?.detail).toBe("EP-3 is marked blocked");
+		const waits = [...blocked, { ...blocked[0]!, path: "/ws/docs/tickets/EP-5.md", name: "EP-5.md", ticket: "EP-5", parent: undefined, status: "done", blockedBy: ["EP-3"] }];
+		expect(evaluateTicketReadiness(waits as typeof files, "EP-5")!.checks.find((c) => c.label === "Blockers")?.detail).toBe("Blocked by EP-3 (blocked)");
 
 		const manifestInput = {
 			projectName: "Due Dates",

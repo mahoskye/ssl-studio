@@ -36,6 +36,7 @@ import { planPaths, targetedTestsPrompt, testsPrompt } from "../src/view/plan/bu
 import type { Plan } from "../src/view/plan/model";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
+import { canLink, takesNoNewFile } from "./machine";
 
 const tempDirs: string[] = [];
 
@@ -258,7 +259,7 @@ describe("ADR 0058: CustomizationsStore.installStarterPack & backend RPC", () =>
 		});
 	});
 
-	test("[REQ-21][CTR-06][ERR-03][ERR-04] fails closed before writing any file on nested RO workspace folder, OS 0o444 file, or escaping symlink", async () => {
+	test.skipIf(!canLink)("[REQ-21][CTR-06][ERR-03][ERR-04] fails closed before writing any file on nested RO workspace folder, OS 0o444 file, or escaping symlink", async () => {
 		await withIsolatedUserDirs(async ({ home, opencodeDir }) => {
 			const wsRoot = makeTempDir("ssl-starter-ro-");
 			// 1. Nested read-only .opencode/commands must abort preflight with ZERO partial writes to .opencode/skills!
@@ -282,8 +283,8 @@ describe("ADR 0058: CustomizationsStore.installStarterPack & backend RPC", () =>
 			await expect(symStore.installStarterPack("workspace")).rejects.toThrow(/outside allowed|escapes/i);
 			expect(existsSync(join(outside, "ssl-new-procedure"))).toBe(false);
 
-			// 4. OS read-only (0o444) target aborts overwrite preflight before clobbering siblings (POSIX).
-			if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
+			// 4. OS read-only (0o444) target aborts overwrite preflight before clobbering siblings.
+			{
 				const userStore = new CustomizationsStore(() => null, () => home);
 				await userStore.installStarterPack("user");
 				const lockedFile = join(opencodeDir, "rules", "ssl-sql-safety.md");
@@ -302,13 +303,13 @@ describe("ADR 0058: CustomizationsStore.installStarterPack & backend RPC", () =>
 				const wsRoDir = makeTempDir("ssl-starter-rodir-");
 				mkdirSync(join(wsRoDir, ".opencode", "rules"), { recursive: true });
 				const roDirStore = new CustomizationsStore(() => wsRoDir, () => home);
-				chmodSync(join(wsRoDir, ".opencode", "rules"), 0o555);
+				const writable = takesNoNewFile(join(wsRoDir, ".opencode", "rules"));
 				try {
 					await expect(roDirStore.installStarterPack("workspace")).rejects.toThrow(/read-only directory/i);
 					expect(existsSync(join(wsRoDir, ".opencode", "skills"))).toBe(false);
 					expect(existsSync(join(wsRoDir, ".opencode", "agents"))).toBe(false);
 				} finally {
-					chmodSync(join(wsRoDir, ".opencode", "rules"), 0o755);
+					writable();
 				}
 
 				// 5. DEF-2: Directory collision at a target path aborts under BOTH overwrite=false and overwrite=true with 0 writes!
@@ -465,7 +466,7 @@ describe("ADR 0058: ssl-mcp-server local setup helper (User scope only)", () => 
 				expect(() => detectSslMcpServerEntry(macroDir, home)).toThrow(/macro/i);
 			}
 
-			if (process.platform !== "win32") {
+			{
 				// Escaping child symlink parent/ssl-mcp-server -> outside-evil MUST be rejected!
 				const evilOutside = makeTempDir("ssl-mcp-outside-evil-");
 				mkdirSync(join(evilOutside, "dist"), { recursive: true });

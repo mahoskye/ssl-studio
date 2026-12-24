@@ -1,10 +1,11 @@
 # ADR 0025: Documents link by name as well as by path
 
-**Status:** Draft
+**Status:** Accepted
 **Date:** 2026-11-19
 **Decided by:** the user, asked "Should [[double-bracket]] links lead to
 documents by name?", answered "Yes, by name". How a name is matched and
-what is left out are the agent's draft; the user has not reviewed them.
+what is left out were the agent's draft. The user went through it on
+2026-12-24 and asked that a name two documents have is reported.
 
 Under [ADR 0002](0002-text-is-the-source-of-truth.md) and
 [ADR 0024](0024-markdown-is-drawn-as-it-is-written.md).
@@ -32,6 +33,10 @@ Under [ADR 0002](0002-text-is-the-source-of-truth.md) and
   name, with or without its ending; what the document calls itself.
   Where two documents answer in the same way, the first in the order
   links are offered in is meant: tickets, then specs, and so on.
+- **A name two documents have is said to be unclear.** The link goes on
+  opening the first. Health names the documents it could mean, and "Choose…"
+  writes the exact path of the one that is meant. A ticket's key and an exact
+  path are clear.
 - **What is offered and written is the shortest name that means that
   document and no other:** a ticket's key; else the file's name without
   its ending; else, where another document answers to that name (two
@@ -48,11 +53,9 @@ Under [ADR 0002](0002-text-is-the-source-of-truth.md) and
   renamed (a ticket's key written in the ticket, most often) is left as
   it is. One that no longer does is offered a new name: see the changes
   to this draft.
-- A name that means no document is not reported by Health, and in the
-  text it is drawn like a link that leads somewhere; only the page
-  marks it.
-- A heading after `#` is carried on the page's link and shown in its
-  words, but following the link opens the document at its top.
+- A name that means no document is reported by Health, with the name that
+  comes closest where there is one.
+- A heading after `#` is followed too: the document opens at it.
 - Inside a table a bar ends the cell. `[[name]]` works there; with
   words to show, the bar is written after a backslash.
 - A file whose name holds a bar, a hash or a bracket has no name that
@@ -66,7 +69,8 @@ Under [ADR 0002](0002-text-is-the-source-of-truth.md) and
 - On a page shown outside the app (a repository's site) a link by name
   is its brackets and its name. A link that must work there is written
   by path.
-- Seen in the browser preview only.
+- What the app writes is never unclear: a document whose bare name another
+  one has is always written by its path, the first of them too.
 
 ## Changes to this draft
 
@@ -118,4 +122,7 @@ and was changed while it was a draft; what changed is kept here.
   page, that it opens its document, that the document's page lists the
   note under "Linked from" with its two places, and that a rename asks
   about the links by name and writes them.
-
+- 2026-12-24, on the user's word: a name two documents have is reported by
+  Health and can be made exact there. Two consequences that were no longer
+  true (Health said nothing of a name that means no document, and a heading
+  was not followed) are corrected.

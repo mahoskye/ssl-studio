@@ -161,12 +161,13 @@ export function relativeTo(root: string | undefined | null, path: string): strin
  * it was.
  */
 export function plainFileError(message: string, root?: string | null): string {
-	const found = /^(?:Error: )?(ENOENT|EACCES|EPERM|EISDIR): [^,\n]+, (open|read|stat|lstat|scandir) '(.+)'$/.exec(message.trim());
+	const found = /^(?:Error: )?(ENOENT|EACCES|EPERM|EISDIR|EBUSY): [^,\n]+, (open|read|stat|lstat|scandir) '(.+)'$/.exec(message.trim());
 	// "rename 'a' -> 'b'" names two paths, and which of them is missing is not ours to guess.
 	if (!found || found[3]!.includes("' -> '")) return message;
 	const path = relativeTo(root, found[3]!);
 	if (found[1] === "ENOENT") return `${path} is not there.`;
 	if (found[1] === "EISDIR") return `${path} is a folder, not a file.`;
+	if (found[1] === "EBUSY") return `${path} cannot be opened: another program has it open and lets nobody else read it. Close it there, then try again.`;
 	return `${path} cannot be ${found[2] === "scandir" ? "listed" : "opened"}: permission was refused.`;
 }
 

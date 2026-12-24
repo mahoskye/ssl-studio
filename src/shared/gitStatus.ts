@@ -2,6 +2,7 @@
 // (`git status --porcelain=v2 --branch -z`): the branch, and each file that
 // differs, with what is staged for the next commit and what is not. No
 // process and no file system: git's text in, a list out.
+import { OS } from "./osWords";
 import type { RowMenuEntry } from "./contextMenu";
 
 /** How a file differs. "conflict" is a merge git could not finish for it. */
@@ -32,6 +33,8 @@ export type GitStatus = {
 	/** Commits here that the followed branch does not have, and the other way round. */
 	ahead: number;
 	behind: number;
+	/** How many remotes there are; said only for a branch that follows none, which could be published. */
+	remotes?: number;
 	files: GitFile[];
 	/** Files staged above the workspace's folder, which are not listed here: a commit takes them too. */
 	stagedOutside?: number;
@@ -118,6 +121,14 @@ export function commitProblem(status: GitStatus | null, message: string): string
 	return "";
 }
 
+/** Why the last commit cannot be made again as things stand; "" when it can. Unlike a commit, new words alone are enough. */
+export function amendProblem(status: GitStatus | null, message: string, was: string): string {
+	const problem = commitProblem(status, message);
+	if (!status || !/^Nothing is staged/.test(problem)) return problem;
+	if (!message.trim()) return "Say what the commit does first";
+	return message.trim() === was.trim() ? "Nothing to change yet: stage something, or change the message" : "";
+}
+
 /** What can be done to a changed file from its row, by name. */
 export const GIT_ACTIONS = {
 	show: "Show the change",
@@ -125,7 +136,7 @@ export const GIT_ACTIONS = {
 	stage: "Stage",
 	unstage: "Unstage",
 	discard: "Discard changes…",
-	trash: "Move to trash…",
+	trash: `${OS.moveToBin}…`,
 	copyPath: "Copy path",
 	copyRelative: "Copy path in the project",
 	copyName: "Copy name",

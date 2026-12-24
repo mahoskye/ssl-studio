@@ -2,7 +2,7 @@
 // state-machine assurance tests for Settings, Themes & Customizations
 // (docs/features/settings-themes-and-customizations.md).
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "../src/bun/agent";
@@ -57,6 +57,7 @@ import { getPath, HOUSE_STYLE, RULE_LEVELS, SECTIONS, SERVER_DEFAULTS, setPath }
 import { matchWords } from "../src/view/quickRank";
 import { bindable, conflict, displayKey, effectiveKeys, keyNamesForPlatform, rebind, sharedKeyName, unbind } from "../src/view/keys";
 import { clampScale, stepScale, UI_SCALE } from "../src/view/uiScale";
+import { theirsAlone } from "./machine";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-settings-assurance-"));
 afterAll(() => {
@@ -264,9 +265,7 @@ describe("Layered Settings, Security Boundaries & Atomicity [REQ-01][REQ-06][CTR
 
 			// Private user settings written with 0o600 on POSIX.
 			await store.writeFile("user", '{"fontSize": 14}');
-			if (process.platform !== "win32") {
-				expect(statSync(join(config, "settings.json")).mode & 0o777).toBe(0o600);
-			}
+			expect(theirsAlone(join(config, "settings.json"))).toBe(true);
 
 			// Corrupt settings file is reported once in problems and never overwritten by save().
 			const userFile = join(config, "settings.json");
@@ -279,8 +278,7 @@ describe("Layered Settings, Security Boundaries & Atomicity [REQ-01][REQ-06][CTR
 
 			// OS read-only refusal preserves file.
 			writeFileSync(userFile, '{"fontSize": 15}\n');
-			const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-			if (process.platform !== "win32" && !isRoot) {
+			{
 				chmodSync(userFile, 0o444);
 				try {
 					await expect(atomicWrite(userFile, '{"fontSize": 16}\n')).rejects.toThrow(/read-only/i);
@@ -290,7 +288,7 @@ describe("Layered Settings, Security Boundaries & Atomicity [REQ-01][REQ-06][CTR
 				}
 			}
 			// Symlink confinement: SettingsStore refuses to follow or overwrite a symlink escaping outside workspace.
-			if (process.platform !== "win32") {
+			{
 				const outsideFile = join(box, "outside-secret.json");
 				writeFileSync(outsideFile, '{"untouched":true}\n');
 				rmSync(join(wsA, ".ssl-studio", "settings.json"), { force: true });
@@ -855,8 +853,6 @@ describe("Cycle 2 Pass 1 QA Bug Ratchets — Backend, Nested RO, .ssl-workspace 
 	});
 
 	test("[REQ-17][REQ-18][CTR-03][ERR-03] DEF-2: CustomizationsStore refuses to overwrite OS read-only (0o444) AGENTS.md and mcp.json files", async () => {
-		const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-		if (process.platform === "win32" || isRoot) return;
 		await withSandbox(async ({ home, wsA }) => {
 			const agentsMd = join(wsA, "AGENTS.md");
 			writeFileSync(agentsMd, "# Immutable EQ-01 rules\n");
@@ -978,8 +974,6 @@ describe("Cycle 2 Pass 1 QA Bug Ratchets — Backend, Nested RO, .ssl-workspace 
 
 describe("Cycle 3 Adversarial QA Ratchets — Symlink 0o444, MCP Trust/URL, Theme Caps & Multi-Tab Sync", () => {
 	test("[C3-2][CTR-03][ERR-03][REQ-17][REQ-18] CustomizationsStore follows safe in-root symlinks, honors 0o444 target locks, and blocks symlink escapes", async () => {
-		const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-		if (process.platform === "win32" || isRoot) return;
 		await withSandbox(async ({ box, home, wsA }) => {
 			const rulesDir = join(wsA, ".agents", "rules");
 			const sslStudioDir = join(wsA, ".ssl-studio");
@@ -1072,9 +1066,7 @@ describe("Cycle 3 Adversarial QA Ratchets — Symlink 0o444, MCP Trust/URL, Them
 			const written = JSON.parse(readFileSync(trustPath, "utf8")) as Record<string, string>;
 			expect(written[siblingKey]).toBe(siblingFp);
 			expect(store.listMcpServers().find((m) => m.id === "demo")?.trusted).toBe(true);
-			if (process.platform !== "win32") {
-				expect(statSync(trustPath).mode & 0o777).toBe(0o600);
-			}
+			expect(theirsAlone(trustPath)).toBe(true);
 
 			// 4. Queued setMcpTrust rejects cleanly if workspace root changes before it runs inside mcpSerial.
 			const p1 = store.setMcpTrust("demo", demoEntry.fingerprint, false).catch((e) => e as Error);
@@ -1171,7 +1163,7 @@ describe("Cycle 3 Adversarial QA Ratchets — Symlink 0o444, MCP Trust/URL, Them
 			expect(imported.id.slice("custom:".length).length).toBeLessThanOrEqual(250);
 			expect(imported.name).toBe("Long Bench Theme");
 
-			if (process.platform !== "win32") {
+			{
 				// Extensionless 255-char filename would exceed NAME_MAX once ".json" is appended without the 250-char cap.
 				const maxLenPath = join(box, "z".repeat(255));
 				writeFileSync(maxLenPath, '{"name":"Max Len Theme","colors":{"editor.background":"#191919"}}\n');
@@ -1182,7 +1174,7 @@ describe("Cycle 3 Adversarial QA Ratchets — Symlink 0o444, MCP Trust/URL, Them
 			// 4. themes() skips oversized files and escaping symlinks inside themes/ without breaking valid themes.
 			const themesDir = join(config, "themes");
 			writeFileSync(join(themesDir, "bloated.json"), `{"name":"Bloated","pad":"${"b".repeat(MAX_THEME_BYTES + 1024)}"}`);
-			if (process.platform !== "win32") {
+			{
 				const outsideSecret = join(box, "outside-theme.json");
 				writeFileSync(outsideSecret, '{"name":"Outside","colors":{}}\n');
 				symlinkSync(outsideSecret, join(themesDir, "escaped.json"));

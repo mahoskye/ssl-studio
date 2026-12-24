@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Agent } from "../src/bun/agent";
@@ -35,6 +35,7 @@ import { ICON } from "../src/view/icons";
 import { matchWords } from "../src/view/quickRank";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
+import { theirsAlone } from "./machine";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-settings-cust-"));
 afterAll(() => {
@@ -313,7 +314,7 @@ describe("Agent Customizations parsers, templates, discovery, and MCP trust secu
 			await expect(store.save(join(ws, "AGENTS.md", "nested.md"), "dir hijack")).rejects.toThrow(/outside allowed customization folders/);
 
 			// 2. Symlinks escaping the workspace cannot be discovered, read, or overwritten (POSIX).
-			if (process.platform !== "win32") {
+			{
 				mkdirSync(join(ws, ".agents", "skills", "pwn"), { recursive: true });
 				symlinkSync(outsideSecret, join(ws, ".agents", "skills", "pwn", "SKILL.md"));
 				symlinkSync(outsideSecret, join(ws, "AGENTS.md"));
@@ -393,10 +394,8 @@ describe("Agent Customizations parsers, templates, discovery, and MCP trust secu
 			// 9. setMcpTrust rejects invalid IDs; user mcp.json / mcp-trust.json use 0o600 on POSIX.
 			await expect(store.setMcpTrust("__proto__", "a".repeat(64), true)).rejects.toThrow(/Invalid MCP server ID/);
 			await store.saveMcpServer("user", { id: "secret-srv", transport: "http", url: "https://secret.example/mcp", headers: { Authorization: "Bearer xyz" } });
-			if (process.platform !== "win32") {
-				expect(statSync(join(dirs.config, "mcp.json")).mode & 0o777).toBe(0o600);
-				expect(statSync(join(dirs.config, "mcp-trust.json")).mode & 0o777).toBe(0o600);
-			}
+			expect(theirsAlone(join(dirs.config, "mcp.json"))).toBe(true);
+			expect(theirsAlone(join(dirs.config, "mcp-trust.json"))).toBe(true);
 
 			// 10. customizationTemplate quotes special YAML characters safely.
 			const trickySkill = customizationTemplate({

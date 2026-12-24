@@ -168,10 +168,9 @@ of the text editor, and nothing of its own.
 
 ## Source control
 
-The app asks the user's own git, for what stays on this machine: what has
-changed, a file as it was, and the steps of a commit. Nothing here
-fetches, pulls or pushes
-([ADR 0022](adr/0022-source-control-is-the-users-own-git-and-stays-on-this-machine.md)).
+The app asks the user's own git: what has changed, a file as it was, the
+steps of a commit, and, only when asked, a fetch, a pull or a push
+([ADR 0022](adr/0022-source-control-is-the-users-own-git.md)).
 
 | Feature | Here | Verdict | Note |
 | --- | --- | --- | --- |
@@ -182,8 +181,8 @@ fetches, pulls or pushes
 | Discard a change | Yes | Bring | Built: it asks first, and the file as it was goes into local history |
 | Gutter marks | Yes | Bring | Built: new, changed and removed lines in the margin, against what is staged |
 | Explorer colours | No | Later | Changed and new files tinted; cheap once the list exists |
-| Switch branch | No | Later | After commit works well |
-| Push and pull | No | Later | They reach a remote; after commit works well |
+| Switch branch | Yes | Bring | Built: among the local branches |
+| Push and pull | Yes | Bring | Built: fetch, pull and push when asked, with the machine's own sign-in |
 | Blame, timeline | No | Later | Local history covers part of a timeline |
 | Merge editor | No | Leave | A terminal or another tool |
 
@@ -366,8 +365,9 @@ Looked at: the dark theme at 1440 wide and the light theme at 720 wide.
 | Drag to move | Medium | Yes | A row onto a folder; it asks before it moves |
 | Drag tabs | Medium | Yes | Along the row, and onto the other group |
 
-What is cut or copied in the tree is the app's own, not the system's
-clipboard: a file on the system's clipboard is only its path as text. A
+What is cut or copied in the tree is on the system's clipboard too, as
+files, and files copied in the system's file manager can be pasted in the
+tree (since 2026-12-24, in the desktop app). A
 cut row is dimmed until it is pasted. A paste asks nothing (it was asked
 for twice); a drop asks, because a drop is easily a slip of the hand. A
 move is a rename, so open tabs, the places to go back to and the links in

@@ -1117,7 +1117,6 @@ describe("Cycle 3 Red->Green Ratchets (Shared Core)", () => {
 	});
 
 	test("[C3-SYMLINK][REQ-02][REQ-13][REQ-18][CTR-10][CTR-11] POSIX symlinked-ancestor workspace root discovers CSV/TSV/TAB registries cleanly", async () => {
-		if (process.platform === "win32") return;
 		const outer = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-csv-symlink-")));
 		try {
 			const realRoot = join(outer, "private-var", "proj");

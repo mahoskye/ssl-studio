@@ -48,7 +48,7 @@ describe("a table as a Jira server exports it", () => {
 		expect(ticket("LAB-11").related).toEqual(["LAB-12", "LAB-13", "LAB-14"]);
 	});
 	test("the description comes across as Markdown", () => {
-		expect(ticket("LAB-10").description).toBe("### Why\n\nEach site keeps `holidays` of its own.\n\n1. first\n1. second\n\n```sql\nSELECT * FROM DEMO_HOLIDAYS\n```\n\nSee [the wiki](https://example.test/wiki).");
+		expect(ticket("LAB-10").description).toBe("### Why\n\nEach site keeps `holidays` of its own.\n\n1. first\n2. second\n\n```sql\nSELECT * FROM DEMO_HOLIDAYS\n```\n\nSee [the wiki](https://example.test/wiki).");
 		expect(ticket("LAB-12").description).toBe("Plain words only.");
 	});
 	test("people, rank and comments are not read; priority and sprint/release are preserved", () => {
@@ -164,6 +164,17 @@ describe("wiki markup as Markdown", () => {
 		expect(wikiToMarkdown("h1. Top\nh3. Lower\n# one\n## inside\n* a\n** b\n- plain dash")).toBe("### Top\n##### Lower\n1. one\n   1. inside\n- a\n  - b\n- plain dash");
 		// The largest heading used is the third level, whichever it is; one in code does not count.
 		expect(wikiToMarkdown("h3. Why\nh4. More\n{code}\nh1. not a heading\n{code}")).toBe("### Why\n#### More\n\n```\nh1. not a heading\n```");
+	});
+	test("a numbered list has its numbers: a comment on criterion 2 points at one", () => {
+		expect(wikiToMarkdown("# a\n# b\n## under b\n## and again\n# c")).toBe("1. a\n2. b\n   1. under b\n   2. and again\n3. c");
+		// Under an item of two digits what belongs to it stands one column further in: less, and it is no part of it.
+		const ten = wikiToMarkdown(`${"# x\n".repeat(10)}## under ten\n#* a bullet`).split("\n");
+		expect(ten.slice(-3)).toEqual(["10. x", "    1. under ten", "    - a bullet"]);
+		// Words or code between two items leave the count; words after a blank line, and a heading, end the list.
+		expect(wikiToMarkdown("# a\nmore of a\n# b\n{code}\nx\n{code}\n# c")).toBe("1. a\nmore of a\n2. b\n\n```\nx\n```\n\n3. c");
+		expect(wikiToMarkdown("# a\n\nThen:\n# b\nh3. Next\n# c")).toBe("1. a\n\nThen:\n1. b\n### Next\n1. c");
+		// What someone numbered by hand is theirs.
+		expect(wikiToMarkdown("3. third\n5. fifth")).toBe("3. third\n5. fifth");
 	});
 	test("code is fenced and left as written, whatever marks it holds", () => {
 		expect(wikiToMarkdown("Before {{x}}.\n{code:title=Query|language=sql}\nSELECT '{{not this}}' -- h1. nor this\n{code}\nAfter.")).toBe("Before `x`.\n\n**Query**\n\n```sql\nSELECT '{{not this}}' -- h1. nor this\n```\n\nAfter.");

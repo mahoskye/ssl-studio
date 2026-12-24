@@ -257,6 +257,21 @@ export function buildTidyPrompt(input: {
 }
 
 /**
+ * The line under a reply: how it ended and what it took. A provider counts tokens when a reply is whole, so one that
+ * was stopped comes with none: "0 in / 0 out" and "Step interrupted" said of it that nothing was sent, and why twice.
+ */
+export function turnNote(outcome: string, reply: { tokens?: { input: number; output: number }; cost?: number; error?: string }): string {
+	const counted = reply.tokens && (reply.tokens.input > 0 || reply.tokens.output > 0);
+	return [
+		outcome,
+		counted ? `${reply.tokens!.input} in / ${reply.tokens!.output} out tokens${reply.cost ? `, cost ${reply.cost}` : ""}` : reply.cost ? `cost ${reply.cost}` : "",
+		outcome === "stopped by you" ? "" : (reply.error ?? ""),
+	]
+		.filter(Boolean)
+		.join(" · ");
+}
+
+/**
  * What to say when a prompt looks cut: a model's context limit drops what
  * does not fit with no error, and the count of tokens it took gives it away.
  * In a kept conversation it is the start that goes: the ticket, the earlier

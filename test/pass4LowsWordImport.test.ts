@@ -203,8 +203,9 @@ describe("B11-6 Word import: an address in angle brackets is a link to that addr
 describe("B11-4 Word import: a text of signs is read in memory in proportion to it", () => {
 	// A file of 2 KB that holds two million `*` took 260 MB to read, some 107 bytes a character: a string was joined
 	// on for every sign, from a list of where the signs stood. It takes some 10 bytes a character now. Measured in a
-	// process of its own, where nothing else has used memory before, and on Linux, where the numbers were taken.
-	test.skipIf(process.platform !== "linux")("two million signs take a fraction of the memory they took", () => {
+	// process of its own, where nothing else has used memory before. macOS counts memory in another way: there the text is
+	// asked and the amount is not.
+	test("two million signs take a fraction of the memory they took", () => {
 		const script = join(base, "signs.ts");
 		writeFileSync(
 			script,
@@ -245,7 +246,7 @@ console.log(JSON.stringify({ file: bytes.length, length: markdown.length, first:
 		expect(told.file).toBeLessThan(4000);
 		expect([told.length, told.first]).toEqual([4_000_000, "\\*\\*\\*"]);
 		// Some 10 now and 107 before, on the machine this was written on: the limit stands well clear of both.
-		expect(told.bytesEach).toBeLessThan(40);
+		if (process.platform !== "darwin") expect(told.bytesEach).toBeLessThan(40);
 	}, 60_000);
 
 	// What is written is made a string in blocks of 4,096 characters: texts that end at, before and after the edge of

@@ -486,3 +486,45 @@ contract checks in `test/lsp036Answers.test.ts`.
 - **Linear large-file scaling and `:BEGININLINECODE` isolation (D23/D24):**
   inline-code bodies stay verbatim across formatting, checks, and navigation,
   and large-file formatting/symbol/code-action paths run in linear time.
+
+## Asked on 2026-12-23: L17 to L19
+
+Three gaps that the open P2 findings rest on ([FINDINGS](qa/FINDINGS.md)).
+Each was asked of the pinned 0.36.0 directly on 2026-12-23 and filed there the
+same day: L17 as mahoskye/starlims-lsp#399, L18 as #400, L19 as #401. They are
+SSL facts or the server's own settings, so the IDE builds nothing in their
+place (ADR 0003).
+
+### L17: a call through `:INCLUDE` leads to its procedure
+
+`Rules/Lib.ssl` holds `:PROCEDURE MaxDays;`. `Rules/Use.ssl` has
+`:INCLUDE Rules.Lib;` and calls `DoProc("MaxDays")`.
+
+- **Now:** definition and rename at the call answer `null`; references of
+  the definition leave the call out; `ssl/callGraph` has it as
+  `unresolved`. A rename at the definition does change the call, so the
+  server knows the link in that one direction.
+- **Wanted:** the four agree with that rename.
+
+### L18: a method's rename reaches `Me:` and `Base:`
+
+A class has `:PROCEDURE Area;`, and another of its methods returns
+`Me:Area() * 2`.
+
+- **Now:** a rename at `Area` changes the declaration alone, and the class is
+  broken. References find the call, and `ssl/callGraph` has it as a `Method`
+  edge from `Twice` to `Area`.
+- **Wanted:** the calls through `Me:`, and through `Base:` in classes that
+  inherit from it, are in the edit. A call on a variable (`oRule:Area()`) is
+  in it where definition finds its class, and is otherwise reported as left
+  behind.
+
+### L19: settings for each folder
+
+- **Now:** the server holds one set of `ssl` settings, and
+  `workspace/didChangeConfiguration` replaces it for every open file. In a
+  workspace of two folders with two house styles, one of them is checked by
+  the other's.
+- **Wanted:** where the client has `workspace.configuration`, the server asks
+  for `ssl` with the file's `scopeUri`, which the IDE already answers for each
+  folder. Without that ability in the client, nothing changes.

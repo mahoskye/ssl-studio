@@ -188,7 +188,7 @@ are linked below rather than duplicated.
 | `KNOB-08` | `search.viewMode` | `"list"` def, `tree` | Persisted in `localStorage`; toggles flat file groups vs compacted folder tree. |
 | `KNOB-09` | `search.history` | `[]` (`<=25` items) | Persisted MRU queries in `localStorage`; navigated via `Up`/`Down` & `Alt+Up/Down`. |
 | `KNOB-10` | Scope presets | `all` def (4 modes) | Funnel picks All, Code (`codeExcludeGlob`), Docs (`docsIncludeGlob`), or Ticket. |
-| `KNOB-11` | Global shortcuts | `Ctrl+Shift+F`, `F4` | `search`, `replace-in-files` (unbound def; Q4), `search-next-match`, `search-prev-match`. |
+| `KNOB-11` | Global shortcuts | `Ctrl+Shift+F`, `F4` | `search`, `replace-in-files` (`Ctrl+Shift+H`), `search-next-match`, `search-prev-match`. |
 | `KNOB-12` | Caps & timeouts | Module constants | `2000` hits; `400` excerpt; `20k` regex line; `4 MiB` file; `8 Mi` batch; `5s` budget; `64K` ign. |
 | `CTR-01` | Pattern & replace | `searchPattern.ts` | Shared `searchPattern`, `matchesOn`, `replacementFor`, `becomesFound`, `replaceIn`/`Searched`. |
 | `CTR-02` | No UI regex exec | Window isolation | `Search.tsx` never compiles/runs user regex; backend scans open buffers under budget (ADR 0021). |
@@ -303,6 +303,9 @@ Append-only log of changes from the initial living spec.
 | `2026-12-13` | C3 Pass 2 P2-D1..3 | — | Prune removed-folder open/in-flight hits, guard reveal import, re-check writeNow/atomicWriteFile. |
 | `2026-12-13` | C3 Pass 3 P3-D1..2 | — | Open hard-links without O_TRUNC before check/truncate+write; final post-await searchScan filter. |
 | `2026-12-13` | Cycle 3 QA PASS | — | Fresh qa-evaluator Pass 4 PASS (62/62) on Bun 1.4.4, 18-file CI sweep & 6-pt + 2-tab Chrome. |
+| `2026-12-22` | `Ctrl+Shift+H` | No default key | Replace in files has VS Code's key; the agent has `Ctrl+Alt+I` (ADR 0064). |
+| `2026-12-23` | Keyboard when asked | Took it when drawn | After a restart with Search in front, typing went into its box (ADR 0064). |
+| `2026-12-23` | Search on Windows | Two reads a file | One read now, twice as fast: 600 files in 0.4 s, not 0.9 (the limit is 5 s). |
 
 ---
 

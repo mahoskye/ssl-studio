@@ -78,7 +78,7 @@ Feature-owned knobs (`KNOB-*`) and contracts (`CTR-*`). Debugger settings (`debu
 | `KNOB-05` | Opt-in formatting | `false`, `tsql` def | `formatOnSave` (`false`), `indentOnType` (`false`, ADR 0054), `sqlDialect` (`tsql`/`plsql`). |
 | `KNOB-06` | Editor display | See defaults | `minimap` (`true`), `wordWrap` (`false`), `inlayHints` (`true`), `ctrlClickAddsCursor` (`true`). |
 | `KNOB-07` | Rulers & CSV | `true`, `10`, badges | `rulers` (`true`), `rulerMargin` (`0..60`, def `10`), `csvTable` (`badgeFormatting` + rules). |
-| `KNOB-08` | Markdown & Docs | `true`, `""` (def) | `livePreview` (`true`), `markdownReadingHighlight` (`true`), relative attach/template dirs. |
+| `KNOB-08` | Markdown & Docs | `true`, `""` (def) | `livePreview` (`true`), `markdownReadingHighlight` (`true`), attach/template dirs, `importCommentNames`. |
 | `KNOB-09` | SSL & Style | `house`, `{}`, `""` | `stylePreset` (`house`/`server`), `ssl` (User/WS/Folder), User-only `lspPath` (restarts LSP). |
 | `KNOB-10` | Agent AI knobs | `""`, `[]`, `false` | User-only `agentModel`, `agentOwnModels`, `agentReasoningVariant`, `agentUseBackgroundService`, URL/JSON. |
 | `KNOB-11` | House limits | `51200/400/3` (def) | `limits.{bytes,codeLines,historyEntries}` (`>= 0`; explicit `0` = off; empty reverts). |

@@ -1,5 +1,6 @@
 // Lazy-loaded theme-aware Mermaid diagram widget for CodeMirror 6 Live & Read views.
 // Loads `mermaid` on demand only when a Markdown document contains a ```mermaid fence.
+import { isAppMade } from "./appMade";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView, WidgetType } from "@codemirror/view";
 import {
@@ -1575,7 +1576,10 @@ export async function withMermaidRenderSandbox<T>(renderId: string, fn: () => Pr
 			const node = el as Element;
 			const tag = (node.localName ?? node.tagName ?? "").toLowerCase();
 			if (tag === "textarea") return false;
-			return isMermaidSandboxNode(node, renderId) || node.isConnected === false;
+			if (isMermaidSandboxNode(node, renderId)) return true;
+			// What a <template> holds is inert until it is copied out, Mermaid uses none, and every view of the app is
+			// made from one: cleaned, it comes out empty, and the interface stops.
+			return tag !== "template" && node.isConnected === false && !isAppMade(node);
 		};
 
 		// Pre-clean with exact HTML5 stream sanitizer BEFORE parsing inside cached browsing-context-less inert
@@ -1745,7 +1749,7 @@ export async function withMermaidRenderSandbox<T>(renderId: string, fn: () => Pr
 		// 5. `Element.prototype.setAttribute` / `setAttributeNS`
 		const filterSandboxAttr = (el: Element, rawName: string, rawValue: string): { allow: boolean; value: string } => {
 			const inSandbox = isMermaidSandboxNode(el, renderId);
-			const isDetached = !inSandbox && el.isConnected === false;
+			const isDetached = !inSandbox && el.isConnected === false && !isAppMade(el);
 			if (!inSandbox && !isDetached) return { allow: true, value: rawValue };
 
 			const tag = (el.localName ?? el.tagName ?? "").toLowerCase();
@@ -1865,6 +1869,38 @@ function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
 	return next;
 }
 
+/** A task of its own: what was started together with this has run by then. */
+const nextTask = (): Promise<void> =>
+	new Promise((resolve) => {
+		if (typeof MessageChannel !== "function") return void setTimeout(resolve, 0);
+		const { port1, port2 } = new MessageChannel();
+		port1.onmessage = () => {
+			port1.close();
+			resolve();
+		};
+		port2.postMessage(0);
+	});
+
+type MermaidApi = Pick<typeof import("mermaid").default, "parse" | "render">;
+const warmed = new WeakMap<MermaidApi, Set<string>>();
+
+/**
+ * Has Mermaid load what it needs for a diagram before the sandbox is up. Loading takes tasks of its own, in which the
+ * app goes on drawing itself, and the sandbox is the whole page's. Nothing of the document's is run here: only the
+ * word that names the kind of diagram, and one small chart written here, for the layout.
+ */
+export async function warmMermaid(mermaid: MermaidApi, code: string): Promise<void> {
+	const seen = warmed.get(mermaid) ?? new Set<string>();
+	warmed.set(mermaid, seen);
+	const body = code.replace(/^\s*---[^\S\n]*\n[\s\S]*?\n[^\S\n]*---[^\S\n]*(?:\n|$)/, "").replace(/^\s*%%[^\n]*$/gm, "");
+	const kind = /^\s*([A-Za-z][\w-]*)/.exec(body)?.[1] ?? "";
+	if (!seen.size) await mermaid.render("ssl-studio-mermaid-warm", "flowchart TD\n  a[A] --> b[B]").catch(() => undefined);
+	seen.add("");
+	if (kind && !seen.has(kind)) await mermaid.parse(kind, { suppressErrors: true }).catch(() => undefined);
+	seen.add(kind);
+	if (code.includes("$$")) await import("katex").catch(() => undefined);
+}
+
 /** LRU cache of rendered Mermaid SVGs keyed by `${mode}\0${exportFlag}\0${code}` so typing above a diagram never flashes. */
 const SVG_CACHE_MAX = 60;
 const svgCache = new Map<string, string>();
@@ -1952,6 +1988,8 @@ async function renderMermaidSvg(
 			}
 			const id = `ssl-studio-mermaid-${++renderSeq}`;
 			const safeCode = sanitizeMermaidSource(trimmed);
+			await warmMermaid(mermaidMod, safeCode);
+			await nextTask();
 			const { svg: rawSvg } = await withMermaidRenderSandbox(id, () => mermaidMod!.render(id, safeCode));
 			const svg = sanitizeMermaidSvg(rawSvg);
 			cacheSvg(cacheKey, svg);

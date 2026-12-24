@@ -517,7 +517,8 @@ describe("a link's place is where a target is written, and nowhere a word is", (
 		const text = `[a](x) ${"x ".repeat(32_000)}\n`;
 		const began = performance.now();
 		expect(fileLinks(text)).toEqual([{ href: "x", file: "x", line: 1, column: 4 }]);
-		expect(performance.now() - began).toBeLessThan(1500);
+		// It was 4 s when every such word was looked at.
+		expect(performance.now() - began).toBeLessThan(3000);
 	});
 });
 

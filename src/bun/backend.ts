@@ -1,4 +1,5 @@
 // The BackendApi (src/shared/protocol.ts), whichever host carries it.
+import type { FileClipboard } from "./fileClipboard";
 import { openInSystemApp, revealPathInFileManager, systemPrefersDark } from "./system";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -18,6 +19,8 @@ import { catalogFilesOf, docAudit, docsTruncated, EXPORT_TYPES, fileManifest, li
 import { clearRecent, recent, removeRecent, SettingsStore } from "./settings";
 import { CustomizationsStore } from "./customizations";
 import { findLsp, findOpencode } from "./tools";
+import { dirs } from "./paths";
+import { foldersToHold, OpenFolders, openElsewhere, servedElsewhere } from "./openFolders";
 import { Unsaved, UnsavedPathError, unsavedNotKept } from "./unsaved";
 import { fileKey, foldsCase, isPathInsideRoot, relativeWithinRoot, resolveRealPath } from "./workspace";
 
@@ -198,8 +201,18 @@ export type Host = {
 	pick(kind: "folder" | "file", types?: string): Promise<string | null>;
 	trash(path: string): Promise<void>;
 	clipboard?(text: string): void;
+	/** The files on the system's clipboard. Absent in the browser host, whose pages are given no way to it. */
+	files?: FileClipboard;
+	/** Names the window as the page does: what the title bar, the taskbar and Alt+Tab show. Absent in the browser host. */
+	title?(text: string): void;
+	/** For the self-test: the longest a title held this process up, and the window's title where it can be asked. */
+	titleNow?(): { longestMs: number; shown?: string };
 	/** Opens a new independent app window (Electrobun); absent or false in browser host. */
 	newWindow?(target?: string): Promise<boolean> | boolean;
+	/** Brings this window in front of the others. Absent in the browser host, whose tab the system will not bring. */
+	toFront?(): void;
+	/** Lets another window's program come to the front, which Windows allows only by leave of the one that is there. */
+	letFront?(): void;
 	/** When true (or when kind === "browser"), restrict readExport and importDocFile sourcePath to the open workspace. */
 	restrictPaths?: boolean;
 	isWebHost?: boolean;
@@ -213,6 +226,37 @@ export type Host = {
 	kind: "app" | "browser";
 	quit(): void;
 };
+
+type Opened = { collection: WorkspaceCollection; missingFolders?: string[] };
+
+/** What is opened when the app is given a folder, several, or a workspace file. */
+function collectionFor(target: string | string[]): Opened | Promise<Opened> {
+	const paths = Array.isArray(target) ? target.map((t) => t.trim()).filter(Boolean) : [target];
+	if (!paths.length) throw new Error("No folder or workspace path provided.");
+	if (isWorkspaceFilePath(paths[0]!)) return WorkspaceCollection.fromWorkspaceFile(paths[0]!);
+	return { collection: paths.length === 1 ? WorkspaceCollection.fromFolder(paths[0]!) : WorkspaceCollection.fromFolders(paths.map((path) => ({ path }))) };
+}
+
+/**
+ * Whether a window that has one of these folders open was brought to the front, so that no new one is opened for them.
+ * False when there is none, when it does not answer, or when there is no such folder: the new window then says so.
+ */
+export async function broughtToFront(target: string | string[], letFront: () => void): Promise<boolean> {
+	const look = new OpenFolders();
+	try {
+		const { collection } = await collectionFor(target);
+		const folders = foldersToHold(collection.folders, collection.root);
+		collection.close();
+		const elsewhere = look.hold(folders);
+		if (!elsewhere) return false;
+		letFront();
+		return await look.ask(elsewhere);
+	} catch {
+		return false;
+	} finally {
+		look.keepOnly([]);
+	}
+}
 
 export function createBackend(host: Host, initial?: string | string[]) {
 	let workspace: WorkspaceCollection | null = null;
@@ -379,6 +423,17 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			}
 			throw err;
 		}
+	};
+	/** A window's title must hold nothing up, and be there in the end: on a busy Mac that may take a minute. */
+	const titleChecked = async (report: Record<string, unknown>) => {
+		let now = host.titleNow?.();
+		if (!now) return;
+		for (let i = 0; i < 450 && now?.shown !== undefined && now.shown !== report.title; i++) {
+			await Bun.sleep(200);
+			now = host.titleNow?.();
+		}
+		report.windowTitle = now;
+		if (now && (now.longestMs > 2000 || (now.shown !== undefined && now.shown !== report.title))) report.ok = false;
 	};
 	const terminals = new TerminalManager({
 		onData: (id, data) => {
@@ -682,7 +737,29 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	/** When the view was sent a close that unsaved text stood in the way of, and has said nothing since; 0 otherwise. */
 	let askedToClose = 0;
 	/** The unsaved text kept for each folder while it is not open (ADR 0042). */
-	const kept = new Unsaved();
+	const kept = new Unsaved(join(dirs.state, host.kind === "browser" ? "unsaved-browser" : "unsaved"));
+	/** The folders open in this window, which no other window of the app opens as well (ADR 0072). The browser's are apart, as its unsaved text is. */
+	const own = host.kind === "browser" ? new OpenFolders(undefined, join(dirs.state, "open-browser")) : new OpenFolders(() => host.toFront?.());
+	/** Holds the folders this workspace is written in, and no others. Held anew where an opening that ran beside this one let go of them. */
+	function holdOnly(ws: WorkspaceCollection | null) {
+		const folders = ws ? foldersToHold(ws.folders, ws.root) : [];
+		own.keepOnly(folders);
+		own.hold(folders);
+	}
+	/** Brings the window that has this folder to the front, and says so. */
+	async function goElsewhere(folder: string): Promise<void> {
+		host.letFront?.();
+		const came = host.kind !== "browser" && (await own.ask(folder));
+		const text = host.kind === "browser" ? servedElsewhere(folder) : openElsewhere(folder, came);
+		// With no window to go to, the reason stays on screen until it is read.
+		if (!disposed) host.emit("notice", { kind: came ? "info" : "error", text });
+	}
+	/** Has these folders for this window too. False when another window has one: that window is brought to the front, and it is said. */
+	async function haveOwn(folders: readonly string[]): Promise<boolean> {
+		const elsewhere = own.hold(folders);
+		if (elsewhere) await goElsewhere(elsewhere);
+		return !elsewhere;
+	}
 	/** Open workspaces and their folder roots seen in this run: unsaved text is kept for these and no arbitrary caller-named folder. */
 	const MAX_HISTORY_ROOTS_PER_WS = 64;
 	const wasOpenRoots = new Map<string, { primary: string; roots: string[] }>();
@@ -736,7 +813,15 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	async function activateWorkspace(
 		nextWs: WorkspaceCollection,
 		opts: { missingFolders?: string[]; emitChanged?: boolean } = {},
-	): Promise<Workspace> {
+	): Promise<Workspace | null> {
+		// Asked first of all: refused, this window stays with the folder it has. Not waited for when it is free, so
+		// that the folder is this window's from the moment it is opened.
+		const elsewhere = disposed ? null : own.hold(foldersToHold(nextWs.folders, nextWs.root));
+		if (elsewhere) {
+			nextWs.close();
+			await goElsewhere(elsewhere);
+			return null;
+		}
 		if (disposed) {
 			nextWs.close();
 			throw new Error("backend is disposed");
@@ -763,6 +848,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		debugStore = nextDebugStore;
 		projectSchemaFolder = "schema";
 		recordWasOpen(nextWs);
+		holdOnly(nextWs);
 		lsp = null;
 		const restartSeq = ++lspRestartSeq;
 		prevWs?.close();
@@ -866,24 +952,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		}
 	}
 
-	async function openTarget(target: string | string[]): Promise<Workspace> {
+	async function openTarget(target: string | string[]): Promise<Workspace | null> {
 		if (disposed) throw new Error("backend is disposed");
-		if (Array.isArray(target)) {
-			const clean = target.map((t) => t.trim()).filter(Boolean);
-			if (!clean.length) throw new Error("No folder or workspace path provided.");
-			if (clean.length === 1) return openTarget(clean[0]!);
-			if (isWorkspaceFilePath(clean[0]!)) {
-				const { collection, missingFolders } = await WorkspaceCollection.fromWorkspaceFile(clean[0]!);
-				return activateWorkspace(collection, { missingFolders });
-			}
-			const collection = WorkspaceCollection.fromFolders(clean.map((p) => ({ path: p })));
-			return activateWorkspace(collection);
-		}
-		if (isWorkspaceFilePath(target)) {
-			const { collection, missingFolders } = await WorkspaceCollection.fromWorkspaceFile(target);
-			return activateWorkspace(collection, { missingFolders });
-		}
-		return activateWorkspace(WorkspaceCollection.fromFolder(target));
+		const opened = collectionFor(target);
+		const { collection, missingFolders } = opened instanceof Promise ? await opened : opened;
+		return activateWorkspace(collection, { missingFolders });
 	}
 
 	/** Per-workspace FIFO queue serializing live folder mutations + `syncLiveMutation` so concurrent RPCs never interleave `prevId`/`prevPrimary`, DB migrations, or `workspaceChanged` emissions (C3-3). */
@@ -908,6 +981,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		if (disposed || workspace !== ws) return ws.toWorkspace();
 		reconcileFolderMaps(ws);
 		recordWasOpen(ws);
+		holdOnly(ws);
 		if (opts.idChanged) {
 			const prevThreads = agentThreads;
 			const nextThreads = createAgentThreadsStore(ws.root, ws.id);
@@ -981,6 +1055,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		return snap;
 	}
 
+	/** What was on the system's clipboard when it was last asked for: only that may be copied in. */
+	let copiedOutside = new Set<string>();
 	const api: BackendApi = {
 		info: async () => info ?? loadInfo(),
 		openFolder: async (path) => {
@@ -1004,7 +1080,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				if (disposed || workspace !== ws) return null;
 				const prevId = ws.id;
 				const prevPrimary = ws.root;
-				const { primaryChanged } = await ws.addFolder(target, options);
+				if (!(options?.readOnly && !options.primary) && !(await haveOwn([target]))) return null;
+				const { primaryChanged } = await ws.addFolder(target, options).catch((e) => {
+					holdOnly(workspace);
+					throw e;
+				});
 				return syncLiveMutation(ws, { primaryChanged, prevPrimary, idChanged: prevId !== ws.id, restartLsp: true, migrateDebugState: true });
 			});
 		},
@@ -1014,7 +1094,13 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				if (disposed || workspace !== ws) return ws.toWorkspace();
 				const prevId = ws.id;
 				const prevPrimary = ws.root;
-				const { primaryChanged } = await ws.removeFolder(path);
+				// The first folder goes, and another takes its place and the documents that have no file yet.
+				const next = ws.folders.filter((each) => fileKey(each.path) !== fileKey(path));
+				if (next.length && next.length < ws.folders.length && !next.some((each) => each.primary) && !(await haveOwn([next[0]!.path]))) return ws.toWorkspace();
+				const { primaryChanged } = await ws.removeFolder(path).catch((e) => {
+					holdOnly(workspace);
+					throw e;
+				});
 				if (!disposed && workspace === ws) await debug.pruneBreakpointsOutsideWorkspace();
 				return syncLiveMutation(ws, { primaryChanged, prevPrimary, idChanged: prevId !== ws.id, restartLsp: true, migrateDebugState: true, prunedFolder: true });
 			});
@@ -1025,7 +1111,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				if (disposed || workspace !== ws) return ws.toWorkspace();
 				const prevId = ws.id;
 				const prevPrimary = ws.root;
-				const { primaryChanged } = await ws.setFolderOptions(path, options);
+				// Made one to write in, or the first: from here on its unsaved text is kept by this window.
+				if ((options?.readOnly === false || options?.primary) && !(await haveOwn([path]))) return ws.toWorkspace();
+				const { primaryChanged } = await ws.setFolderOptions(path, options).catch((e) => {
+					holdOnly(workspace);
+					throw e;
+				});
 				return syncLiveMutation(ws, { primaryChanged, prevPrimary, idChanged: prevId !== ws.id, restartLsp: primaryChanged, migrateDebugState: true });
 			});
 		},
@@ -1168,6 +1259,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			debugStore = null;
 			lsp = null;
 			projectSchemaFolder = "schema";
+			holdOnly(null);
 			prevWs?.close();
 			closeAllHistories();
 			disposeAllGit();
@@ -1284,6 +1376,30 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		copy: async (from, to) => {
 			const ws = need();
 			await ws.copy(from, to);
+			emitPeerFileChanged(ws, resolve(to));
+		},
+		filesOnClipboard: async () => {
+			if (!host.files) return null;
+			const found = await host.files.read();
+			const there = found?.flatMap((path) => {
+				const stat = statSync(path, { throwIfNoEntry: false });
+				return stat ? [{ path, kind: stat.isDirectory() ? ("dir" as const) : ("file" as const) }] : [];
+			});
+			copiedOutside = new Set(there?.map((file) => file.path));
+			return there ?? null;
+		},
+		filesToClipboard: async (paths) => {
+			const ws = need();
+			if (!host.files || !paths.length) return null;
+			const full = paths.map((path) => resolve(path));
+			for (const path of full) if (!ws.findOwner(path)) throw new Error(`outside the workspace: ${path}`);
+			return (await host.files.write(full)) ? host.files.read() : null;
+		},
+		copyFromClipboard: async (from, to) => {
+			const ws = need();
+			// Nothing the page names is read from outside the workspace but what the clipboard was just seen to hold.
+			if (!copiedOutside.has(from)) throw new Error(`not on the clipboard any more: ${from}`);
+			await ws.copyIn(from, to);
 			emitPeerFileChanged(ws, resolve(to));
 		},
 		image: async (path) => need().image(path),
@@ -1450,6 +1566,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.ticketLog(ticketKey, limit);
 		},
+		gitMovesSince: async (since, repoRoot) => {
+			if (disposed || !workspace || workspace.closed) return [];
+			const { git } = await resolveRepoTarget(repoRoot);
+			return git.movesSince(since);
+		},
 		gitRecentLog: async (limit, repoRoot) => {
 			if (disposed || !workspace || workspace.closed) return [];
 			const { git } = await resolveRepoTarget(repoRoot);
@@ -1568,6 +1689,49 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				if (e instanceof GitMutationGuardError) return { ok: false, message: e.message };
 				throw e;
 			}
+		},
+		gitRemotes: async (repoRoot) => {
+			if (disposed || !workspace || workspace.closed) return [];
+			const { git } = await resolveRepoTarget(repoRoot);
+			return git.remotes();
+		},
+		gitRemote: async (step, options, repoRoot) => {
+			if (disposed || !workspace || workspace.closed) return { ok: false, message: "No workspace open." };
+			const what = step === "fetch" ? "fetch" : step === "pull" ? "pull changes" : "push commits";
+			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
+			const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
+			if (blocker) return { ok: false, message: readOnlyRepoMessage(blocker, what) };
+			const guard = () => assertRepoMutableSync(ws, git, folder, what);
+			try {
+				const res = step === "fetch" ? await git.fetch(guard) : step === "pull" ? await git.pull(options, guard) : await git.push(options, guard);
+				// A pull that stopped at a conflict has changed the files too.
+				if (res.ok || res.stop === "conflict") emitPeerGitChanged(ws, { repoRoot: folder.path, ...(step === "pull" ? { diskChanged: true } : {}) });
+				return res;
+			} catch (e: any) {
+				if (e instanceof GitMutationGuardError) return { ok: false, message: e.message };
+				throw e;
+			}
+		},
+		gitLastCommit: async (repoRoot) => {
+			if (disposed || !workspace || workspace.closed) return null;
+			const { git } = await resolveRepoTarget(repoRoot);
+			return git.lastCommit();
+		},
+		gitAmend: async (message, sha, repoRoot) => {
+			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
+			const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
+			if (blocker) throw new Error(readOnlyRepoMessage(blocker, "change the last commit"));
+			const out = await git.amend(message, sha, () => assertRepoMutableSync(ws, git, folder, "change the last commit"));
+			emitPeerGitChanged(ws, { repoRoot: folder.path });
+			return out;
+		},
+		gitUndoCommit: async (sha, repoRoot) => {
+			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
+			const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
+			if (blocker) throw new Error(readOnlyRepoMessage(blocker, "undo the last commit"));
+			const out = await git.undoCommit(sha, () => assertRepoMutableSync(ws, git, folder, "undo the last commit"));
+			emitPeerGitChanged(ws, { repoRoot: folder.path });
+			return out;
 		},
 		gitStage: async (paths) => {
 			const ws = need();
@@ -2919,6 +3083,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			host.clipboard(text);
 			return true;
 		},
+		windowTitle: async (text) => host.title?.(text),
 		selftestNote: async (report) => {
 			const path = process.env.SSL_STUDIO_SELFTEST;
 			if (path) await writeSelftestReport(path, report);
@@ -2926,6 +3091,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		selftestDone: async (report) => {
 			const path = process.env.SSL_STUDIO_SELFTEST;
 			if (!path) return;
+			await titleChecked(report as Record<string, unknown>);
 			await writeSelftestReport(path, report);
 			// The run is over and nobody is there to answer, so what it left unsaved is not asked about, as it is not after
 			// "Discard changes". The long run leaves two files unsaved (the plan it rebuilt, and the script built from
@@ -2976,6 +3142,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			info = null;
 			workspace?.close();
 			workspace = null;
+			holdOnly(null);
 			closeAllHistories();
 			disposeAllGit();
 			agentThreads?.close();

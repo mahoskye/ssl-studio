@@ -2,7 +2,9 @@
 
 **Status:** Accepted; two points superseded by
 [ADR 0016](0016-an-export-is-read-where-it-lies-and-comes-across-as-markdown.md)
-(where the export is, and a description's markup)
+(where the export is, and a description's markup), and one by
+[ADR 0066](0066-an-import-shows-what-differs-before-it-changes-a-ticket.md)
+(what an import does to a ticket that is already here)
 **Date:** 2026-11-18
 **Decided by:** the user said most projects come from a Jira ticket or a
 similar source, with its related tickets (2026-11-18). How they are read in

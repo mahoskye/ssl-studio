@@ -478,6 +478,30 @@ describe("3. Health: a wikilink is not given another note's name without a word"
 		expect(after).toContain("[[Relase-2.0-notes]]. A move: [[Test-plan-1]].");
 	});
 
+	test("[REQ-06] a link by a name two notes have is said to be unclear, with the exact name of each to choose from", async () => {
+		const root = join(base, "wiki-two");
+		const put = (rel: string, text: string) => {
+			mkdirSync(dirname(join(root, rel)), { recursive: true });
+			writeFileSync(join(root, rel), text);
+		};
+		put("docs/specs/Expiry.md", "# Expiry of lots\n\n## Rules\n\nSee [[Expiry]] in the notes.\n");
+		put("docs/knowledge/reference/Expiry.md", "# What expiry means\n\nThings.\n");
+		put("docs/knowledge/reference/Lots.md", "# Lots\n\nBy [[Expiry]] and again [[Expiry#Rules]]. Exactly: [[docs/specs/Expiry]].\n");
+		const docs = await listDocs(new WorkspaceFiles(root), await readProject(root));
+		const lots = docs.find((d) => d.path.endsWith("Lots.md"))!;
+		const checks = docChecks(docs).filter((c) => c.fix?.kind === "choose-name");
+		expect(lots.broken).toBeUndefined();
+		// One row for the name, however often it stands there, and none for the exact one.
+		const check = checks.find((c) => c.path === lots.path)!;
+		expect(check).toMatchObject({ level: "note", line: 3, text: "Lots links to [[Expiry]], which could mean docs/specs/Expiry or docs/knowledge/reference/Expiry. It opens the first." });
+		const fix = check.fix as Extract<NonNullable<typeof check.fix>, { kind: "choose-name" }>;
+		expect(fix.places).toHaveLength(2);
+		// The spec's own link opens the spec it stands in: the other note is the one to choose.
+		expect(checks.find((c) => c.path.endsWith(join("specs", "Expiry.md")))?.fix).toMatchObject({ choices: ["docs/knowledge/reference/Expiry"] });
+		const after = withNames(readFileSync(lots.path, "utf8"), fix.places.map((place) => ({ ...place, name: fix.name, instead: fix.choices[1]! }))).text;
+		expect(after).toContain("By [[docs/knowledge/reference/Expiry]] and again [[docs/knowledge/reference/Expiry#Rules]]. Exactly: [[docs/specs/Expiry]].");
+	});
+
 	test("which mends keep the link's name", () => {
 		expect(mendKeepsName({ name: "old-dir/Due-soon-report", instead: "Due-soon-report" })).toBe(true);
 		expect(mendKeepsName({ name: "DueSoonReport", instead: "Due-soon-report" })).toBe(true);

@@ -2,6 +2,7 @@
 // keyboard accessibility, pairwise, state-machine, 27-theme WCAG AA contrast,
 // and source-invariant assurance tests for Markdown Live Preview & Inspector.
 // Spec: docs/features/markdown-live-preview-and-inspector.md
+import { removeFolder } from "./removeFolder";
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -462,8 +463,10 @@ const {
 	resolveMermaidSvgDimensions,
 	sanitizeMermaidSource,
 	sanitizeMermaidSvg,
+	warmMermaid,
 	withMermaidRenderSandbox,
 } = await import("../src/view/editor/cmMermaid");
+const { appMade } = await import("../src/view/editor/appMade");
 const { markdownKeysLabel } = await import("../src/view/editor/editorKeys");
 const {
 	buildHeadingWikiLink,
@@ -2066,7 +2069,7 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 			expect(histFired).toContain(canonical(secLinker));
 		} finally {
 			mockRpc.restore();
-			rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+			removeFolder(tmp);
 		}
 	});
 
@@ -4456,7 +4459,6 @@ describe("Cycle 3 adversarial ratchets (MD-C3-D1..MD-C3-D9) [REQ-01][REQ-03][REQ
 	});
 
 	test("[MD-C3-D9] [CTR-10] [CTR-13] POSIX symlinked-ancestor workspace (/var -> /private/var pattern) works across linksTo, namesIn, image, and writeImage while blocking symlink escapes", async () => {
-		if (process.platform === "win32") return;
 		const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-md-c3-sym-")));
 		const realParent = join(tmp, "real-root");
 		const projReal = join(realParent, "proj");
@@ -4508,5 +4510,87 @@ describe("Cycle 3 adversarial ratchets (MD-C3-D1..MD-C3-D9) [REQ-01][REQ-03][REQ
 			be.dispose();
 			rmSync(tmp, { recursive: true, force: true });
 		}
+	});
+});
+
+// While a diagram is drawn the page's own sinks are guarded. The app goes on drawing itself meanwhile, and nothing of
+// it may be cleaned away.
+describe("a diagram that is being drawn leaves the rest of the app alone", () => {
+	const g = globalThis as any;
+	const NAMES = ["Node", "Element", "document"] as const;
+	const before = new Map<string, unknown>();
+
+	class FakeElement {
+		isConnected = false;
+		parent: FakeElement | null = null;
+		html = "";
+		attrs: Record<string, string> = {};
+		namespaceURI: string | null = null;
+		constructor(readonly localName: string) {}
+		get innerHTML() {
+			return this.html;
+		}
+		set innerHTML(html: string) {
+			this.html = html;
+		}
+		setAttribute(name: string, value: string) {
+			this.attrs[name] = value;
+		}
+		closest() {
+			return null;
+		}
+		getRootNode(): FakeElement {
+			return this.parent?.getRootNode() ?? this;
+		}
+	}
+
+	beforeEach(() => {
+		for (const name of NAMES) before.set(name, g[name]);
+		g.Node = g.Element = FakeElement;
+		g.document = { getElementById: () => null };
+	});
+	afterEach(() => {
+		for (const name of NAMES) g[name] = before.get(name);
+	});
+
+	const BUTTON = '<button type="button"><svg><path d="M0 0"></path></svg>Save</button>';
+	const PAGE = '<p><img src="chart.png"><input type="checkbox"> <button>Copy</button></p>';
+
+	test("a view's template keeps its content, and an element of Mermaid's own is still cleaned", async () => {
+		await withMermaidRenderSandbox("m1", async () => {
+			const template = new FakeElement("template");
+			template.innerHTML = BUTTON;
+			expect(template.html).toBe(BUTTON);
+			const theirs = new FakeElement("div");
+			theirs.innerHTML = PAGE;
+			expect(theirs.html).not.toMatch(/<(?:img|input|button)/);
+		});
+	});
+
+	test("an element the app fills before it is in the page keeps what is put in it, and what is inside it its attributes", async () => {
+		await withMermaidRenderSandbox("m2", async () => {
+			const ours = appMade(new FakeElement("div"));
+			ours.innerHTML = PAGE;
+			expect(ours.html).toBe(PAGE);
+			const image = new FakeElement("img");
+			image.parent = ours;
+			image.setAttribute("src", "chart.png");
+			expect(image.attrs).toEqual({ src: "chart.png" });
+			const theirs = new FakeElement("img");
+			theirs.setAttribute("src", "https://evil.invalid/a.png");
+			expect(theirs.attrs).toEqual({});
+		});
+	});
+
+	test("what Mermaid has to load is loaded before that, with nothing of the document but the name of the kind", async () => {
+		const asked: string[] = [];
+		const mermaid = {
+			parse: async (text: string) => (asked.push(`parse ${text}`), false),
+			render: async (_id: string, text: string) => (asked.push(`render ${text.split("\n")[0]}`), { svg: "" }),
+		} as any;
+		await warmMermaid(mermaid, "---\ntitle: Secret\n---\n%% a note\nsequenceDiagram\n  A->>B: <img src=x>");
+		await warmMermaid(mermaid, "sequenceDiagram\n  C->>D: again");
+		await warmMermaid(mermaid, "gantt\n  title Plan");
+		expect(asked).toEqual(["render flowchart TD", "parse sequenceDiagram", "parse gantt"]);
 	});
 });

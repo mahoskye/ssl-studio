@@ -1,13 +1,15 @@
 // The Agent panel: opencode status and model, the tidy sequence for the
 // current file, and a conversation that can include the selection.
+import { appMade } from "../editor/appMade";
 import { Icon, type IconName } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
 import { showPanel } from "../panels/registry";
 import { createEffect, createMemo, createSignal, createStore, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
-import { activeEditor } from "../editor/EditorGroup";
+import { activeEditor, editorsFiled } from "../editor/EditorGroup";
 import { activeLiveEditor, liveSelectionVersion } from "../editor/liveBridge";
-import type { monaco } from "../editor/monaco";
+import { monaco } from "../editor/monaco";
+import { beginsAndEndsAs, procedureSpans, proceduresInPlace, lacksTheUnsent, procedureText, standsForScript } from "../plan/build";
 import { searchableText, searchableTextNow } from "../lsp/facts";
 import { diagnostics as lspDiagnostics, session as lspSession } from "../lsp/session";
 import { review, openReview, refreshSslProposalChecks, type Check } from "../editor/Review";
@@ -193,7 +195,7 @@ export function attachFileToAgent(path: string) {
 	notify(`Attached ${baseName(path)} to Agent context.`);
 }
 
-// Module-level Agent context & draft controls so panel switches preserve unsent work and `Ctrl+Shift+H` shares the exact same selections.
+// Module-level Agent context & draft controls so panel switches preserve unsent work and `Ctrl+Alt+I` shares the exact same selections.
 const [draft, setDraft] = createSignal("");
 const [withSelection, setWithSelection] = createSignal(true);
 const [activeReplyIndex, setActiveReplyIndex] = createSignal<ReplyLinkIndex | undefined>(undefined);
@@ -579,7 +581,7 @@ function resolvedAutoTicketNow(): string {
 	return listedTicketAtHand(scopedDocs, curPath);
 }
 
-/** Current ticket & extra-context options configured in the Agent panel (honored by `Ctrl+Shift+H` too). */
+/** Current ticket & extra-context options configured in the Agent panel (honored by `Ctrl+Alt+I` too). */
 export function currentAgentContext(): { includeWork: boolean; ticket: string; workOptions: WorkTextOptions } {
 	ensureAgentWorkspace();
 	const ctx = snapshot(agentCtx);
@@ -625,7 +627,82 @@ const NEW_CONVERSATION = "New conversation: the next question starts fresh. The 
 /** How near the end of the conversation counts as "at the end", in pixels. */
 const NEAR_END = 24;
 
-/** The selection, or the procedure around the cursor when nothing is selected. */
+/** The most of a procedure that goes with a question, as much as of an attached file. */
+const PROCEDURE_CHARS = 3500;
+
+/** At the end of what is said of a procedure of which only the beginning goes along. */
+const CUT_SHORT = ", cut short";
+
+/** The code that goes with a question: the selection, or with nothing selected the procedure the cursor is in. */
+export async function codeForQuestion(): Promise<{ label: string; code: string } | null> {
+	const selected = selectionContext();
+	const editor = activeEditor();
+	const model = editor?.getModel();
+	const at = editor?.getPosition();
+	if (selected || activeLiveEditor() || !model || !at || model.getLanguageId() !== "ssl") return selected;
+	const { Function: procedure, Method: method } = monaco.languages.SymbolKind;
+	const inside = (list: monaco.languages.DocumentSymbol[]): monaco.languages.DocumentSymbol | undefined => {
+		for (const symbol of list) {
+			if (at.lineNumber < symbol.range.startLineNumber || at.lineNumber > symbol.range.endLineNumber) continue;
+			return symbol.kind === procedure || symbol.kind === method ? symbol : inside(symbol.children ?? []);
+		}
+	};
+	const found = inside(await lspSession.documentSymbols(model).catch(() => []));
+	if (!found || model.isDisposed()) return null;
+	const { startLineNumber, endLineNumber } = found.range;
+	const code = model.getValueInRange({ startLineNumber, startColumn: 1, endLineNumber, endColumn: model.getLineMaxColumn(endLineNumber) });
+	const sent = cut(code, PROCEDURE_CHARS);
+	return { label: `procedure ${found.name}, lines ${startLineNumber}-${endLineNumber}${sent === code ? "" : CUT_SHORT}`, code: sent };
+}
+
+/**
+ * The code that would go with a question now, asked again as the cursor, the text, the file or the editor changes: what
+ * is said beside the question is then what `codeForQuestion` finds when it is sent. An editor that was away behind a
+ * review is another one when it is back.
+ */
+export function followCode(on: () => boolean) {
+	// Separate content edits from cursor-selection moves so moving the cursor never triggers gitDiff/disk reads.
+	const [contentEdited, setContentEdited] = createSignal(0);
+	const [selectionMoved, setSelectionMoved] = createSignal(0);
+	const doc = createMemo(() => activeDoc());
+	createEffect(
+		() => [doc(), editorsFiled(), activeEditor()] as const,
+		([doc, , editor]) => {
+			// Told once typing or moving pauses, not at each key: what reads these looks through the whole file (the
+			// tables a script names, the context's size), which on every key of a large script held up the typing.
+			let edited: ReturnType<typeof setTimeout> | undefined;
+			let moved: ReturnType<typeof setTimeout> | undefined;
+			const move = () => {
+				clearTimeout(moved);
+				moved = setTimeout(() => setSelectionMoved((n) => n + 1), CONTEXT_SETTLE_MS);
+			};
+			const d1 = doc?.model.onDidChangeContent(() => {
+				clearTimeout(edited);
+				edited = setTimeout(() => setContentEdited((n) => n + 1), CONTEXT_SETTLE_MS);
+			});
+			const d2 = editor?.onDidChangeCursorSelection(move);
+			// A new editor is given its file and its place just after.
+			move();
+			return () => {
+				clearTimeout(edited);
+				clearTimeout(moved);
+				d1?.dispose();
+				d2?.dispose();
+			};
+		},
+	);
+	const [codeToSend] = createAsyncQuery(
+		() => (on() ? ([activePath(), editorsFiled(), contentEdited(), selectionMoved(), liveSelectionVersion()] as const) : null),
+		() => untrack(codeForQuestion),
+	);
+	return { contentEdited, selectionMoved, codeToSend };
+}
+
+/** What goes with a question, said before it is sent: "procedure DaysLeft, lines 40-58, of LotRules.ssl", or that nothing does. */
+export const codeSaid = (code: { label: string } | null | undefined, path: string | null | undefined): string => (code ? `${code.label}, of ${baseName(path ?? "")}` : NO_CODE);
+export const NO_CODE = "No code goes with this question";
+
+/** The selection in the editor in front, if there is one. */
 export function selectionContext(): { label: string; code: string } | null {
 	const live = activeLiveEditor();
 	if (live) {
@@ -1118,7 +1195,6 @@ async function runAskAbout(
 	const root = wsNow?.root ?? "";
 	const rawKey = workspaceKey(wsNow);
 	const ctx = snapshot(agentCtx);
-	const context = includeSelection ? selectionContext() : null;
 	const file = path ? (wsNow ? relativeInWorkspace(path, wsNow).replace(/\\/g, "/") : relativeTo(root, path)) : "";
 	const ticket = includeWork ? (extra?.ticket ?? resolvedAutoTicketNow()) : "";
 	const workOpts = extra?.workOptions ?? {};
@@ -1132,6 +1208,8 @@ async function runAskAbout(
 		const k = workspaceKey(snapshot(state).workspace);
 		return k ? canonical(k) : curKey;
 	};
+	const context = includeSelection ? await codeForQuestion() : null;
+	if (!sameWorkspace()) return false;
 	const chatSession = snapshot(agent).chatSession;
 	const chatEpoch = chatSessionEpoch();
 	if (!chatSession || sentContext.session !== chatSession || sentContext.root !== curKey) {
@@ -1245,10 +1323,11 @@ async function runAskAbout(
 		...(runtimeCommandCall ? { command: runtimeCommandCall } : {}),
 		...(ctx.activeCustomAgent?.permissionProfile ? { permissionProfile: ctx.activeCustomAgent.permissionProfile } : {}),
 		...(reasoningVariant ? { variant: reasoningVariant } : {}),
-		show: withWhat ? `${question}  (with ${withWhat})` : question,
+		show: `${question}${withWhat ? `  (with ${withWhat})` : ""}${includeSelection && !context ? `  (${NO_CODE.toLowerCase()})` : ""}`,
 		turn: {
 			ticket: ticket || undefined,
 			codePath: path && wsNow && isInsideWorkspace(path, wsNow) ? path : undefined,
+			...(context && path && context.code.trim() !== documents.get(canonical(path))?.model.getValue().trim() ? { codePart: context.label } : {}),
 			isCatalogPrompt,
 		},
 	});
@@ -1352,7 +1431,7 @@ export function reviewTargetRefusal(rel: string, now: ReviewTarget, compared?: s
 }
 
 /** Extracts the best fenced code/Markdown block (prompting when multiple blocks exist) and opens side-by-side ReviewView against a workspace file. */
-export async function reviewProposedEdit(replyText: string, preferredPath?: string) {
+export async function reviewProposedEdit(replyText: string, preferredPath?: string, sentPart?: string) {
 	const curWs = snapshot(state).workspace;
 	const root = curWs?.root;
 	if (!root) return notify("Open a folder first.");
@@ -1438,6 +1517,29 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 				detail: "Could not apply cleanly to the target file; review manually instead of accepting raw diff syntax",
 			});
 			notify("The reply contains a unified diff patch that could not be cleanly applied; Accept is blocked.", "error");
+		}
+	}
+	// A procedure that comes back alone is compared with that procedure: against the whole script, everything else
+	// in it was marked for removal. What is neither that nor the whole of the file has no place that can be told.
+	const part = sentPart && preferredPath && canonical(preferredPath) === canonical(targetPath) ? sentPart : undefined;
+	if (!isDiffBlock && original.trim()) {
+		let whole = !part || beginsAndEndsAs(original, rawProposed);
+		if (chosenBlock && targetLang === "ssl") {
+			const [ours, theirs] = await Promise.all([lspSession.scratchTree(original), lspSession.scratchTree(rawProposed)]).catch(() => [null, null]);
+			if (!stillSameWs()) return;
+			const placed = ours && theirs && proceduresInPlace(original, ours, rawProposed, theirs);
+			if (placed) proposed = placed;
+			const cutShort = part?.endsWith(CUT_SHORT) ? /^procedure ([^,]+),/.exec(part)?.[1] : undefined;
+			const held = cutShort && ours && procedureText(original, procedureSpans(ours), cutShort);
+			if (held && lacksTheUnsent(held, PROCEDURE_CHARS, rawProposed)) {
+				blocked = `Only the first ${PROCEDURE_CHARS.toLocaleString("en-US")} characters of ${cutShort} went with the question, and the reply is without the rest: accepting it would remove that. Copy what you want from it, or select the lines you mean and ask about those.`;
+				checks.push({ label: "Whole procedure", ok: false, detail: "The end that was not sent is missing from the reply" });
+			}
+			if (ours && theirs) whole = Boolean(placed) || standsForScript(ours, theirs, Boolean(part)) || (whole && !procedureSpans(ours).length);
+		}
+		if (!whole && !blocked) {
+			blocked = `This reply is only a piece of code, and accepting it would remove the rest of ${rel}. ${part ? `Only ${part} went with the question. ` : ""}Copy what you want from it, or ask for the whole procedure.`;
+			checks.push({ label: "Whole procedure or file", ok: false, detail: "The reply is neither, so where it goes cannot be told" });
 		}
 	}
 	const targetReadOnly = isPathReadOnly(targetPath, snapshot(state).workspace);
@@ -2070,14 +2172,14 @@ function EntryView(props: { entry: Entry }) {
 					</details>
 				</Show>
 				<Show when={props.entry.text.trim() || !props.entry.reasoning?.trim()}>
-					<div class="md" innerHTML={html()} onClick={(e) => void followReplyLink(e)} onKeyDown={followReplyKeyDown} />
+					<div ref={appMade} class="md" innerHTML={html()} onClick={(e) => void followReplyLink(e)} onKeyDown={followReplyKeyDown} />
 				</Show>
 				<Show when={!props.entry.streaming && props.entry.text.trim()}>
 					<div class="agent-reply-actions" role="group" aria-label="Capture reply">
 						<button type="button" class="link" title="Copy reply as Markdown" onClick={copyReply}>
 							Copy
 						</button>
-						<button type="button" class="link" title="Compare this reply against a workspace file in ReviewView before applying" onClick={() => void safely("Could not open review diff", () => reviewProposedEdit(props.entry.text, entryCode()))}>
+						<button type="button" class="link" title="Compare this reply against a workspace file in ReviewView before applying" onClick={() => void safely("Could not open review diff", () => reviewProposedEdit(props.entry.text, entryCode(), props.entry.turn?.codePart))}>
 							Review diff…
 						</button>
 						<Show when={extractedTests().length > 0}>
@@ -2311,6 +2413,26 @@ async function wordsOf(file: DocFile): Promise<string> {
 /** Questions someone reading SSL they did not write tends to have. Each is sent with the selection, like any other. */
 const STARTERS = ["Explain what this does, step by step.", "What could go wrong here, and with which input?", "Which cases should a test of this cover?", "Is anything here against the house style?"];
 
+/** The room at the window's edge that notices take: their width with the space beside them. */
+const NOTICE_REACH = 440;
+/** Keeps the notices above the box a question is written in, where the panel is on their side: one that stayed lay over Send. */
+function keepNoticesOff(form: HTMLElement) {
+	if (typeof ResizeObserver === "undefined") return;
+	const root = document.documentElement;
+	const place = () => {
+		const box = form.getBoundingClientRect();
+		const over = box.width > 0 && box.right > window.innerWidth - NOTICE_REACH;
+		root.style.setProperty("--notices-over", over ? `${Math.max(0, Math.round(window.innerHeight - box.top + 8))}px` : "0px");
+	};
+	const seen = new ResizeObserver(place);
+	seen.observe(form);
+	seen.observe(root);
+	onCleanup(() => {
+		seen.disconnect();
+		root.style.removeProperty("--notices-over");
+	});
+}
+
 export function AgentPanel() {
 	let unmounted = false;
 	onCleanup(() => {
@@ -2444,33 +2566,7 @@ export function AgentPanel() {
 		},
 	);
 	const isBusy = () => agent.busy || preparing();
-	// Separate content edits from cursor-selection moves so moving the cursor never triggers gitDiff/disk reads.
-	const [contentEdited, setContentEdited] = createSignal(0);
-	const [selectionMoved, setSelectionMoved] = createSignal(0);
-	const curDoc = createMemo(() => activeDoc());
-	createEffect(
-		() => [curDoc(), activeEditor()] as const,
-		([doc, editor]) => {
-			// Told once typing or moving pauses, not at each key: what reads these looks through the whole file (the
-			// tables a script names, the context's size), which on every key of a large script held up the typing.
-			let edited: ReturnType<typeof setTimeout> | undefined;
-			let moved: ReturnType<typeof setTimeout> | undefined;
-			const d1 = doc?.model.onDidChangeContent(() => {
-				clearTimeout(edited);
-				edited = setTimeout(() => setContentEdited((n) => n + 1), CONTEXT_SETTLE_MS);
-			});
-			const d2 = editor?.onDidChangeCursorSelection(() => {
-				clearTimeout(moved);
-				moved = setTimeout(() => setSelectionMoved((n) => n + 1), CONTEXT_SETTLE_MS);
-			});
-			return () => {
-				clearTimeout(edited);
-				clearTimeout(moved);
-				d1?.dispose();
-				d2?.dispose();
-			};
-		},
-	);
+	const { contentEdited, selectionMoved, codeToSend } = followCode(withSelection);
 	const autoTicket = createMemo(() => (contentEdited(), resolvedAutoTicket()));
 	const allTickets = createMemo(() =>
 		docs()
@@ -2711,10 +2807,10 @@ export function AgentPanel() {
 		const parts: string[] = [];
 		if (draft().trim()) parts.push(`prompt (~${Math.ceil(draft().length / 4)} tok)`);
 		if (withSelection()) {
-			const sel = selectionContext();
-			if (sel?.code) {
-				chars += sel.code.length;
-				parts.push(`selection (~${Math.ceil(sel.code.length / 4)} tok)`);
+			const sent = codeToSend();
+			if (sent?.code) {
+				chars += sent.code.length;
+				parts.push(`${sent.label} (~${Math.ceil(sent.code.length / 4)} tok)`);
 			}
 		}
 		const delta = measuredDelta();
@@ -4029,7 +4125,29 @@ export function AgentPanel() {
 					fallback={
 						<div class="agent-start">
 							<p class="agent-note">Ask about the selection, or run a tidy step. Shell, web and files outside the workspace are denied to the agent.</p>
+							{/* The project's own: what it keeps under its knowledge base's prompts. First, since the project chose them. Put in the box like the others, never sent from here. */}
+							<Show when={keptPrompts().length}>
+								<p class="agent-kept">Kept in this project</p>
+								<ul class="agent-starters" aria-label="Prompts kept in this project">
+									<For each={keptPrompts()}>
+										{(file) => (
+											<li>
+												<button
+													type="button"
+													title={`Put this prompt in the box below${file.summary ? `: ${file.summary}` : ""}`}
+													onClick={() => loadKeptPrompt(file)}
+												>
+													{file.title || file.name}
+												</button>
+											</li>
+										)}
+									</For>
+								</ul>
+							</Show>
 							{/* Questions to start from: one puts its words in the box, to send as they are or to change first. */}
+							<Show when={keptPrompts().length}>
+								<p class="agent-kept">Questions to start from</p>
+							</Show>
 							<ul class="agent-starters" aria-label="Questions to start from">
 								<Show when={changedCodeWithDocs().length > 0}>
 									<li>
@@ -4055,25 +4173,6 @@ export function AgentPanel() {
 									)}
 								</For>
 							</ul>
-							{/* The project's own: what it keeps under its knowledge base's prompts. Put in the box like the others, never sent from here. */}
-							<Show when={keptPrompts().length}>
-								<p class="agent-kept">Kept in this project</p>
-								<ul class="agent-starters" aria-label="Prompts kept in this project">
-									<For each={keptPrompts()}>
-										{(file) => (
-											<li>
-												<button
-													type="button"
-													title={`Put this prompt in the box below${file.summary ? `: ${file.summary}` : ""}`}
-													onClick={() => loadKeptPrompt(file)}
-												>
-													{file.title || file.name}
-												</button>
-											</li>
-										)}
-									</For>
-								</ul>
-							</Show>
 						</div>
 					}
 				>
@@ -4099,7 +4198,7 @@ export function AgentPanel() {
 					</p>
 				</Show>
 			</div>
-			<form class="composer" onSubmit={(e) => (e.preventDefault(), send())}>
+			<form class="composer" ref={keepNoticesOff} onSubmit={(e) => (e.preventDefault(), send())}>
 				<Show when={parsedSlash() && slashMatches().length > 0}>
 					<div class="agent-slash-menu" role="listbox" aria-label="Slash commands">
 						<For each={slashMatches()}>
@@ -4139,7 +4238,8 @@ export function AgentPanel() {
 					</p>
 				</Show>
 				<label class="check">
-					<input type="checkbox" checked={withSelection()} onChange={(e) => setWithSelection(e.currentTarget.checked)} /> include the selection
+					<input type="checkbox" checked={withSelection()} onChange={(e) => setWithSelection(e.currentTarget.checked)} />{" "}
+					<span class="agent-code-sent" role="status">{withSelection() && codeToSend() ? `Goes with it: ${codeSaid(codeToSend(), activePath())}` : NO_CODE}</span>
 				</label>
 				<Show when={allTickets().length > 0 || Boolean(agentCtx.pickedTicket)}>
 					<div class="agent-context-bar">

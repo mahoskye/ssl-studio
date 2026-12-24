@@ -14,14 +14,10 @@ import { existsBy } from "../src/view/backend";
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-p3l-follow-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
-/** A link, or false where this system does not let one be made (the test is then passed over). */
+/** A link. Where this system does not let one be made the test fails: it could ask nothing. */
 const link = (target: string, at: string) => {
-	try {
-		symlinkSync(target, at);
-		return true;
-	} catch {
-		return false;
-	}
+	symlinkSync(target, at);
+	return true;
 };
 
 describe("project documents that are links out of the workspace", () => {

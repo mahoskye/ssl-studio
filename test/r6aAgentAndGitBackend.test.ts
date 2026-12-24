@@ -953,6 +953,60 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 			expect(tCommits.map((c) => c.subject)).toEqual(["DEMO-1: Update workspace & outside files"]);
 			expect(tCommits[0]!.files.find((f) => f.repoPath === "app/ leading.ssl")?.inWorkspace).toBe(true);
 			expect(tCommits[0]!.files.find((f) => f.repoPath === "outside.md")?.inWorkspace).toBe(false);
+
+			// Commits of tickets whose key begins with this one do not use up how many are asked for.
+			expect((await git.ticketLog("DEMO-1", 1)).map((c) => c.subject)).toEqual(["DEMO-1: Update workspace & outside files"]);
+			// A file that was renamed says what it was called.
+			runGit("mv", "app/other.ssl", "app/another.ssl");
+			runGit("commit", "-m", "Rename it (DEMO-7)");
+			expect((await git.ticketLog("DEMO-7"))[0]!.files).toEqual([
+				{ status: "R100", path: "another.ssl", from: "other.ssl", repoPath: "app/another.ssl", inWorkspace: true },
+			]);
+		} finally {
+			git.dispose();
+		}
+	});
+
+	test("ticketLog gives a merge that names the ticket its changes, but not one that brought the ticket's branch up to date; movesSince says where files went", async () => {
+		const { root, runGit } = initRepo("git-ticket-merge");
+		const put = (name: string, body: string) => writeFileSync(join(root, name), `:PROCEDURE ${body};\n:RETURN "a line that stays";\n:ENDPROC;\n`);
+		const commit = (message: string) => (runGit("add", "-A"), runGit("commit", "-m", message));
+		put("Base.ssl", "Base");
+		commit("init");
+		runGit("checkout", "-q", "-b", "RGT-10");
+		put("Lots.ssl", "Lots");
+		commit("the first half");
+		runGit("checkout", "-q", "main");
+		put("Other.ssl", "Other");
+		commit("work of others");
+		runGit("checkout", "-q", "RGT-10");
+		runGit("merge", "--no-ff", "-m", "Merge branch 'main' into RGT-10", "main");
+		runGit("checkout", "-q", "main");
+		put("Third.ssl", "Third");
+		commit("more of others");
+		runGit("merge", "--no-ff", "-m", "Merge branch 'RGT-10'", "RGT-10");
+		const git = new Git(root);
+		try {
+			const log = await git.ticketLog("RGT-10");
+			expect(log.map((c) => [c.subject, c.files.map((f) => f.path)])).toEqual([
+				["Merge branch 'RGT-10'", ["Lots.ssl"]],
+				["Merge branch 'main' into RGT-10", []],
+			]);
+			// A branch that says after the key what it is for.
+			runGit("checkout", "-q", "-b", "feature/RGT-12-extend_lot");
+			put("Extend.ssl", "Extend");
+			commit("a commit without a key");
+			runGit("checkout", "-q", "main");
+			runGit("merge", "--no-ff", "-m", "Merge branch 'feature/RGT-12-extend_lot'", "feature/RGT-12-extend_lot");
+			expect((await git.ticketLog("RGT-12")).map((c) => c.files.map((f) => f.path))).toEqual([["Extend.ssl"]]);
+			expect(await git.ticketLog("RGT-1")).toEqual([]);
+			runGit("mv", "Lots.ssl", "ReagentLots.ssl");
+			runGit("rm", "-q", "Other.ssl");
+			commit("tidy");
+			const moves = await git.movesSince(log[0]!.time);
+			expect(moves.map((c) => c.files.map((f) => [f.status[0], f.from ?? "", f.path]))).toEqual([[["R", "Lots.ssl", "ReagentLots.ssl"], ["D", "", "Other.ssl"]].sort((a, b) => a[2]!.localeCompare(b[2]!))]);
+			expect(await git.movesSince(Date.now() + 86_400_000)).toEqual([]);
+			expect(await git.movesSince(Number.NaN)).toEqual([]);
 		} finally {
 			git.dispose();
 		}
@@ -1261,7 +1315,7 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 		}
 	});
 
-	test.skipIf(process.platform === "win32")("Git.spawn() enforces timeouts and kills hung child processes", async () => {
+	test("Git.spawn() enforces timeouts and kills hung child processes", async () => {
 		const { root, runGit } = initRepo("git-timeout");
 		const slowFile = join(root, "data.slow");
 		writeFileSync(slowFile, "v1\n");
@@ -1271,7 +1325,8 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 		chmodSync(sleeper, 0o755);
 		runGit("add", "-A");
 		runGit("commit", "-m", "init slow");
-		runGit("config", "diff.slow.textconv", sleeper);
+		// git runs it in its own shell, on Windows too, where a backslash is no path.
+		runGit("config", "diff.slow.textconv", `"${sleeper.replaceAll("\\", "/")}"`);
 		writeFileSync(slowFile, "v2\n");
 
 		const git = new Git(root, 200);

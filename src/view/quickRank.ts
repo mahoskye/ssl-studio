@@ -167,12 +167,22 @@ export function matchWords(query: string, label: string, detail = ""): number {
 	return total;
 }
 
-/** The commands that answer a query, best first; equal matches keep the order they came in. */
+/** How much of a label was typed: all of it, its start, or neither. The dots of a label are not typed. */
+const typedOf = (query: string, label: string) => {
+	const said = query.trim().toLowerCase().replace(/\s+/g, " ");
+	const text = label.toLowerCase().replace(/…$/, "");
+	return text === said ? 2 : text.startsWith(said) ? 1 : 0;
+};
+
+/**
+ * The commands that answer a query, best first: the one whose name was typed out, then those that begin with it;
+ * equal matches keep the order they came in.
+ */
 export function filterCommands<T extends Listed>(query: string, ordered: T[]): T[] {
 	if (!query.trim()) return ordered;
 	return ordered
-		.map((item) => ({ item, score: matchWords(query, item.label, item.detail) }))
+		.map((item) => ({ item, score: matchWords(query, item.label, item.detail), typed: typedOf(query, item.label) }))
 		.filter((x) => x.score > 0)
-		.sort((a, b) => b.score - a.score)
+		.sort((a, b) => b.typed - a.typed || b.score - a.score)
 		.map((x) => x.item);
 }
