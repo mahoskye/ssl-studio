@@ -570,29 +570,31 @@ as #405, L24 as #406.
 - **Wanted:** a finding that names the operator, with a fix; and a fix, never
   part of Fix All, that ends the comment after its `*/`.
 
-## To be asked: L25 to L27
+## Asked on 2026-12-24: L25 and L27
 
 From the first working days ([qa/WORKDAY.md](qa/WORKDAY.md)), seen against the
-bundled 0.36.0. Not filed yet.
+bundled 0.36.0 and tried again on 0.37.0 before they were filed: L25 as
+mahoskye/starlims-lsp#410, L27 as #411.
 
 ### L25: a `:name` in the SQL of a data source
 
 - **Now:** `WHERE SECTION_CODE = :sSection` in a SQL `.ds` whose header has
-  `sSection` gives no finding. The value is bound at `@sSection` only.
+  `sSection` gives no finding. The style guide asks for `@sSection` on every
+  database.
 - **Wanted:** a finding that names the marker, with a fix.
 
-### L26: the last error used as text
+### L26: the last error used as text (not asked)
 
-- **Now:** `sMessage := GetLastSSLError();` and then `RaiseError(sMessage);`
-  gives no finding, though the function is described as returning an
-  `SSLError`.
-- **Wanted:** a finding where such an object goes to a parameter that is
-  described as a string, with `:Description` as the hint.
+- It was to be a finding where `GetLastSSLError()` goes to a parameter that is
+  described as a string. Run in the SSL runner on 2026-12-24, that works: the
+  error is raised again, joined to a text and saved with its description. There
+  is nothing to report.
 
 ### L27: a comment with both endings
 
 - **Now:** `/* Get the rows; */` gives `comment_text_after_terminator`, whose
   message says to remove the `;`. What is left is `/* Get the rows */`, which
-  swallows the next line. The agent wrote nine such comments in one file.
-- **Wanted:** `c_style_comment_closer` there, which names the `*/`, with a fix
+  swallows the next line. The agent wrote nine such comments in one file. The
+  only action offered is to suppress the finding.
+- **Wanted:** where only the `*/` is stranded, a message that says so, and a fix
   that takes it away.
