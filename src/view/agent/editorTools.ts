@@ -14,6 +14,7 @@ import { monaco } from "../editor/monaco";
 import { changedRanges } from "../lsp/edits";
 import { analyzeStrictly } from "../lsp/strict";
 import { isAllowedContextPath } from "../plan/assist";
+import { referenceSaid } from "../panels/Reference";
 import { createFileWithText } from "../project";
 import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemoved, folderForPath, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, pathChanges, pathInWorkspace, relativeInWorkspace, scriptsCameTo, setState, snapshotUnsavedPaths, state, workspaceKey } from "../state";
 import { passageReplaced } from "./logic";
@@ -211,7 +212,14 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 			return typeof file === "string" ? [] : [`${file.rel}:${hit.line}: ${hit.text.trim().slice(0, 200)}`];
 		});
 		editorStep(`Looked for “${sought.slice(0, 60)}”: ${shown.length} ${shown.length === 1 ? "line" : "lines"}`);
-		return { text: [...(shown.length ? shown.slice(0, MAX_HITS) : ["Nothing has it."]), ...(shown.length > MAX_HITS ? [`and ${shown.length - MAX_HITS} more lines`] : []), ...(timedOut ? ["The search ran out of time: there may be more."] : [])].join("\n") };
+		return { text: [...(shown.length ? shown.slice(0, MAX_HITS) : ["Nothing in the project has it. If it is a part of SSL itself, look it up with editor_reference."]), ...(shown.length > MAX_HITS ? [`and ${shown.length - MAX_HITS} more lines`] : []), ...(timedOut ? ["The search ran out of time: there may be more."] : [])].join("\n") };
+	}
+	if (name === "reference") {
+		const sought = typeof args.text === "string" ? args.text.trim() : "";
+		if (!sought) return failed("Give a name of SSL, or what you look for.");
+		const { text, found } = await referenceSaid(sought, snapshot(state).workspace?.root ?? "", room(READ_CHARS, budgetNow()));
+		editorStep(`Looked up “${sought.slice(0, 60)}” in the reference: ${found || "nothing"}`);
+		return { text };
 	}
 	const file = fileNamed(args.path);
 	if (typeof file === "string") return failed(file);
@@ -271,7 +279,8 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 	const before = snapshot(changes).list.find((c) => c.path === path)?.before;
 	record(path, before === undefined ? text : before, after, text);
 	stepOn(rel, lineCounts(text, after));
-	return { text: `Changed ${rel}.\n${await findingsSaid(path, after, before ?? text)}`.trim() };
+	// All that is wrong in a file the agent made is its own: nothing of it was there before.
+	return { text: `Changed ${rel}.\n${await findingsSaid(path, after, before === null ? undefined : (before ?? text))}`.trim() };
 }
 
 /** One at a time and in order: the second edit of a file is of the text the first one left. */

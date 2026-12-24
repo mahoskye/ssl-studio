@@ -4,6 +4,7 @@
 //   bun scripts/breaks.ts                 every break
 //   bun scripts/breaks.ts --changed       only those whose code or test differs from main
 //   bun scripts/breaks.ts --task rename   only those of one everyday task (docs/qa/README.md)
+//   bun scripts/breaks.ts --only "ticket" only those that say this of what breaks
 //
 // Works in a copy of the project in the system's temporary folder: a break is never made in the files you work on.
 // Each test is run unbroken first. Exits 1 unless every break is noticed, and 2 when there was nothing to run.
@@ -30,6 +31,8 @@ const asked = (name: string) => {
 let chosen: readonly Break[] = breaks;
 const task = asked("--task");
 if (task !== undefined) chosen = chosen.filter((each) => each.task === task);
+const only = asked("--only")?.toLowerCase();
+if (only !== undefined) chosen = chosen.filter((each) => each.what.toLowerCase().includes(only));
 if (process.argv.includes("--changed")) {
 	// Against where this branch left main, with what is not committed yet.
 	const base = Bun.spawnSync(["git", "merge-base", "main", "HEAD"], { cwd: root }).stdout.toString().trim();

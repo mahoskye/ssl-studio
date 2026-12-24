@@ -1752,9 +1752,21 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		flush();
 		expect(stateMod.state.settings.layout.bottom).toBe(true);
 		expect(stateMod.state.bottomView).toBe("terminal");
+		// In sight, with the keyboard in the code: the key goes to it, as in VS Code. It hid the terminal, and the command
+		// typed next went into the script.
+		const doc = document as any;
+		const was = Object.getOwnPropertyDescriptor(doc, "activeElement");
+		const at = (inside: boolean) => Object.defineProperty(doc, "activeElement", { configurable: true, writable: true, value: { closest: (sel: string) => (inside && sel.includes('[data-panel="terminal"]') ? {} : null) } });
+		at(false);
+		commandsMod.runCommand("terminal");
+		flush();
+		expect(stateMod.state.settings.layout.bottom).toBe(true);
+		at(true);
 		commandsMod.runCommand("terminal");
 		flush();
 		expect(stateMod.state.settings.layout.bottom).toBe(false);
+		if (was) Object.defineProperty(doc, "activeElement", was);
+		else delete doc.activeElement;
 
 		commandsMod.runCommand("terminal-new");
 		await Bun.sleep(25);
@@ -2203,7 +2215,7 @@ describe("Integrated Terminal & Self-Test — 27-Theme CSS AA, Commands & Source
 		// Q5: toggleTerminal returns focus to editor when hiding bottom panel
 		const toggleIdx = cmdSrc.indexOf("const toggleTerminal =");
 		expect(toggleIdx).toBeGreaterThan(-1);
-		expect(cmdSrc.slice(toggleIdx, toggleIdx + 360)).toContain("focusEditor()");
+		expect(cmdSrc.slice(toggleIdx, toggleIdx + 700)).toContain("focusEditor()");
 		// B6: terminal-new kicks off createTerminal() before showBottom("terminal")
 		const newIdx = cmdSrc.indexOf('{ id: "terminal-new"');
 		expect(newIdx).toBeGreaterThan(-1);

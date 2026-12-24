@@ -295,6 +295,8 @@ describe("what a question is told of the project", () => {
 	test("the scripts there are, those beside the open one first, as many as fit", () => {
 		const paths = ["src/A/One.ssl", "src/B/Two.ssl", "src/B/Three.ds"];
 		expect(scriptsSaid(paths, "src/B/Two.ssl", 1000).split("\n").slice(1)).toEqual(["- src/B/Three.ds", "- src/B/Two.ssl", "- src/A/One.ssl"]);
+		// In a new project a model searched for scripts to go by, a dozen times over.
+		expect(scriptsSaid([], "", 1000)).toContain("NO SCRIPTS YET");
 		expect(scriptsSaid(paths, "src/B/Two.ssl", 40)).toEndWith("- src/B/Two.ssl\n- … and 1 more, not listed");
 	});
 

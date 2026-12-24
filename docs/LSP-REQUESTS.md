@@ -569,3 +569,30 @@ as #405, L24 as #406.
 - **Now:** `:AND.` is an "Unknown token", and `comment_swallows_code` has no fix.
 - **Wanted:** a finding that names the operator, with a fix; and a fix, never
   part of Fix All, that ends the comment after its `*/`.
+
+## To be asked: L25 to L27
+
+From the first working days ([qa/WORKDAY.md](qa/WORKDAY.md)), seen against the
+bundled 0.36.0. Not filed yet.
+
+### L25: a `:name` in the SQL of a data source
+
+- **Now:** `WHERE SECTION_CODE = :sSection` in a SQL `.ds` whose header has
+  `sSection` gives no finding. The value is bound at `@sSection` only.
+- **Wanted:** a finding that names the marker, with a fix.
+
+### L26: the last error used as text
+
+- **Now:** `sMessage := GetLastSSLError();` and then `RaiseError(sMessage);`
+  gives no finding, though the function is described as returning an
+  `SSLError`.
+- **Wanted:** a finding where such an object goes to a parameter that is
+  described as a string, with `:Description` as the hint.
+
+### L27: a comment with both endings
+
+- **Now:** `/* Get the rows; */` gives `comment_text_after_terminator`, whose
+  message says to remove the `;`. What is left is `/* Get the rows */`, which
+  swallows the next line. The agent wrote nine such comments in one file.
+- **Wanted:** `c_style_comment_closer` there, which names the `*/`, with a fix
+  that takes it away.

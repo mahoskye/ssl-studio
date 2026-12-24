@@ -5,7 +5,9 @@ How the app is checked before a change is called done, and what is checked
 for an agent are in the `ssl-studio-qa` skill. What has been found and not
 mended is in [FINDINGS.md](FINDINGS.md). A round of another kind, which carries a whole
 project through the app and asks what gets in the way, is in
-[TICKET-TO-TURNOVER.md](TICKET-TO-TURNOVER.md).
+[TICKET-TO-TURNOVER.md](TICKET-TO-TURNOVER.md). A third kind works a day on one of
+three standing projects with the agent, and is judged by running the result:
+[WORKDAY.md](WORKDAY.md).
 
 ## The rules
 

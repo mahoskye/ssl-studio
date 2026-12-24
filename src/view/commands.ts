@@ -263,7 +263,8 @@ export async function openTerminalIn(folder: string) {
 const toggleTerminal = () => {
 	const cur = snapshot(state);
 	if (!cur.workspace) return notify("Open a folder first.");
-	if (cur.settings.layout.bottom && cur.bottomView === "terminal") {
+	// In sight but without the keyboard it is gone to, as in VS Code: hidden, what is typed next goes into the script.
+	if (cur.settings.layout.bottom && cur.bottomView === "terminal" && document.activeElement?.closest?.('[data-panel="terminal"]')) {
 		setState((s) => { s.settings.layout.bottom = false; });
 		queueMicrotask(() => focusEditor());
 		return;
@@ -878,7 +879,7 @@ export const commands: Command[] = [
 	{ id: "debug-step-back", label: "Debug: Step Back", detail: "Step backward in Trace Replay or a capable DAP session", run: () => void import("./debug/store").then((m) => m.stepBackDebug()) },
 	{ id: "debug-pause", label: "Debug: Pause", detail: "Pause a running DAP session", run: () => void import("./debug/store").then((m) => m.pauseDebug()) },
 	{ id: "debug-stop", label: "Debug: Stop", detail: "Stop the active debug session", run: () => void import("./debug/store").then((m) => m.stopDebug()) },
-	{ id: "terminal", label: "View: Toggle Terminal", detail: "Open or hide the integrated shell terminal in the bottom panel", run: toggleTerminal },
+	{ id: "terminal", label: "View: Toggle Terminal", detail: "Open the terminal in the bottom panel or go to it, and hide it from there", run: toggleTerminal },
 	{ id: "terminal-new", label: "Terminal: Create New Terminal", detail: "Spawn a new interactive shell session in the workspace folder", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		void import("./panels/Terminal").then((t) => {
@@ -3353,8 +3354,8 @@ export function installKeys() {
 			if (id === "toggle-markdown-mode" && !isMarkdown(activePath())) return;
 			// Ctrl+S inside Settings (JSON) or the Agent Customizations inline drawer saves that draft instead of the background code tab (REQ-06, REQ-17; N-4).
 			if (shouldLetLocalTextareaHandleSave(id, targetEl)) return;
-			// Ctrl+Alt+Enter inside Search triggers Replace All rather than Follow Link.
-			if (id === "open-link" && targetEl?.closest('[data-panel="search"]')) return;
+			// Ctrl+Alt+Enter inside Search or an editor's find box is Replace All rather than Follow Link.
+			if (id === "open-link" && targetEl?.closest('[data-panel="search"], .monaco-editor .find-widget')) return;
 			// Alt+C/W/R/P inside Search, Monaco's find widget, or Terminal's find bar toggle match switches
 			// without letting MenuBar's Alt+R open the Run menu (ADR 0034, C3-8).
 			if (!id && shouldLetSearchHandleAltKey(e, Boolean(targetEl?.closest('[data-panel="search"], .monaco-editor .find-widget, .term-find-bar')))) return;

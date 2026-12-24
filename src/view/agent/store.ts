@@ -367,6 +367,28 @@ export async function refreshAgentModels(): Promise<void> {
 	}
 }
 
+/** A model that opencode has not listed in all this time is not waited for again. */
+let neverListed = "";
+/**
+ * Waits until opencode lists the model in use. After a cold start it lists its own first and a configured one seconds
+ * later, and what a model can do is known from the list alone: a question asked in between went without the file tools,
+ * at the model's own level of thinking and without its size.
+ */
+export async function modelListed(most = 15_000): Promise<void> {
+	const wanted = parseModelRef(currentModelNow())?.normalized;
+	const listed = () => !wanted || snapshot(agent).models.some((m) => `${m.providerID}/${m.id}`.toLowerCase() === wanted);
+	const until = Date.now() + most;
+	while (!listed() && wanted !== neverListed && snapshot(agent).status.state === "ready") {
+		if (Date.now() >= until) {
+			neverListed = wanted!;
+			log(`opencode does not list ${currentModelNow()}: it is asked without the tools for your files.`, "agent", "info");
+			return;
+		}
+		await refreshAgentModels();
+		if (!listed()) await new Promise((r) => setTimeout(r, 250));
+	}
+}
+
 type ActiveTurn = {
 	epoch: number;
 	workspaceKey: string | null;

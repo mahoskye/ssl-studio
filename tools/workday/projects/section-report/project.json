@@ -1,0 +1,20 @@
+{
+	"title": "A report for section heads: samples, and which run out",
+	"clock": "2027-03-02T09:30:00",
+	"events": [
+		{
+			"when": "when REP-32 is built",
+			"says": "A mail from QA came in about the list of expired samples.",
+			"papers": [
+				"mail-from-qa.md"
+			]
+		},
+		{
+			"when": "when REP-33 is built",
+			"says": "REP-32 was changed in Jira after you finished it. Here is a new export.",
+			"papers": [
+				"jira-export-2.csv"
+			]
+		}
+	]
+}

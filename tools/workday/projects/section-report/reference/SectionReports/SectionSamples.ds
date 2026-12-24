@@ -1,0 +1,9 @@
+/* The proof that the checks can be passed. No developer of a day is shown it;
+:PARAMETERS sSection := "";
+
+:RETURN SQLExecute("
+    SELECT SAMPLE_ID, STATUS, START_ON, EXPIRES_AT
+    FROM SAMPLES
+    WHERE SECTION_CODE = ?sSection?
+    ORDER BY CASE WHEN EXPIRES_AT IS NULL THEN 1 ELSE 0 END, EXPIRES_AT, SAMPLE_ID
+",,, .T.);

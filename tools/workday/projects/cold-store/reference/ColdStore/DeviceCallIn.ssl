@@ -1,0 +1,129 @@
+/* The proof that the checks can be passed. No developer of a day is shown it;
+
+:PROCEDURE Receive;
+	:PARAMETERS sMessage;
+	:DECLARE aReading, bCommit, bStarted;
+
+	aReading := DoProc("ReadMessage", {sMessage});
+	:IF Empty(aReading);
+		:RETURN {.F., {"BAD_MESSAGE", "The message could not be read."}};
+	:ENDIF;
+
+	:IF Empty(LSelect1("SELECT EQID FROM EQUIPMENT WHERE EQID = ?",, {aReading[1]}));
+		:RETURN {.F., {"UNKNOWN_UNIT", "There is no such unit."}};
+	:ENDIF;
+
+	bStarted := .F.;
+	bCommit := .F.;
+	:TRY;
+		bStarted := BeginLimsTransaction();
+		DoProc("Store", {aReading[1], aReading[2], aReading[3]});
+		bCommit := .T.;
+	:FINALLY;
+		:IF bStarted;
+			EndLimsTransaction(, bCommit);
+		:ENDIF;
+	:ENDTRY;
+
+	:RETURN {.T., aReading[1]};
+:ENDPROC;
+
+:PROCEDURE ReadMessage;
+	:PARAMETERS sMessage;
+	:DECLARE dReadAt, nTemp, oMessage;
+
+	:TRY;
+		oMessage := FromJson(sMessage);
+		:IF .NOT. oMessage:IsProperty("eqid") .OR. .NOT. oMessage:IsProperty("readAt");
+			:RETURN {};
+		:ENDIF;
+		:IF oMessage:IsProperty("tempC");
+			nTemp := oMessage:tempC;
+			:IF LimsTypeEx(nTemp) != "NUMERIC";
+				:RETURN {};
+			:ENDIF;
+		:ELSE;
+			nTemp := oMessage:tempF;
+			:IF LimsTypeEx(nTemp) != "NUMERIC";
+				:RETURN {};
+			:ENDIF;
+			nTemp := Round((nTemp - 32) * 5 / 9, 2);
+		:ENDIF;
+		/* A text that is a date and time comes out of FromJson as a date;
+		dReadAt := oMessage:readAt;
+		:IF LimsTypeEx(dReadAt) != "DATE" .OR. Empty(oMessage:eqid);
+			:RETURN {};
+		:ENDIF;
+	:CATCH;
+		ClearLastSSLError();
+		:RETURN {};
+	:ENDTRY;
+
+	:RETURN {oMessage:eqid, nTemp, dReadAt};
+:ENDPROC;
+
+:PROCEDURE Store;
+	:PARAMETERS sEqId, nTemp, dReadAt;
+	:DECLARE aUnit, bFirst, bIsOut, bWasOut, dNow, nBase, nOld, sOld;
+
+	dNow := Now();
+	nBase := LSearch("SELECT BASE_TEMP_C FROM EQUIPMENT WHERE EQID = ?", 0,, {sEqId});
+	aUnit := LSelect1("SELECT CURRENT_TEMP_C, READ_AT FROM STORAGE_UNITS WHERE EQID = ? AND READ_AT IS NOT NULL",, {sEqId});
+	bFirst := Empty(aUnit);
+
+	:IF .NOT. bFirst;
+		:IF aUnit[1][2] > dReadAt;
+			:RETURN .F.;
+		:ENDIF;
+		nOld := aUnit[1][1];
+	:ENDIF;
+
+	:IF Empty(LSelect1("SELECT EQID FROM STORAGE_UNITS WHERE EQID = ?",, {sEqId}));
+		RunSQL("INSERT INTO STORAGE_UNITS (EQID) VALUES (?)",, {sEqId});
+	:ENDIF;
+	RunSQL("UPDATE STORAGE_UNITS SET CURRENT_TEMP_C = ?, READ_AT = ?, LAST_CALL_AT = ? WHERE EQID = ?",, {nTemp, dReadAt, dNow, sEqId});
+
+	sOld := "";
+	bWasOut := .F.;
+	:IF .NOT. bFirst;
+		sOld := LimsString(nOld);
+		bWasOut := Abs(Round(nOld - nBase, 2)) > 2;
+	:ENDIF;
+	bIsOut := Abs(Round(nTemp - nBase, 2)) > 2;
+
+	:IF bFirst .OR. nOld != nTemp;
+		DoProc("Log", {"INFO", "TEMP_CHANGED", sEqId, sOld, LimsString(nTemp)});
+	:ENDIF;
+	:IF bIsOut;
+		DoProc("Log", {"ELEVATED", "TEMP_OUT_OF_RANGE", sEqId, sOld, LimsString(nTemp)});
+	:ENDIF;
+	:IF bIsOut .AND. .NOT. bWasOut;
+		DoProc("Notify", {sEqId, "out of range", nTemp, nBase});
+	:ENDIF;
+	:IF bWasOut .AND. .NOT. bIsOut;
+		DoProc("Log", {"INFO", "TEMP_BACK_IN_RANGE", sEqId, sOld, LimsString(nTemp)});
+		DoProc("Notify", {sEqId, "back in range", nTemp, nBase});
+	:ENDIF;
+
+	:RETURN .T.;
+:ENDPROC;
+
+:PROCEDURE Log;
+	:PARAMETERS sSeverity, sCode, sEqId, sOld, sNew;
+
+	RunSQL("INSERT INTO AUDIT_LOG (LOGGED_AT, SEVERITY, EVENT_CODE, EQID, OLD_VALUE, NEW_VALUE) VALUES (?, ?, ?, ?, ?, ?)",, {Now(), sSeverity, sCode, sEqId, sOld, sNew});
+:ENDPROC;
+
+:PROCEDURE Notify;
+	:PARAMETERS sEqId, sWhat, nTemp, nBase;
+	:DECLARE aPeople, nIndex, nSamples, sBody, sFmt, sSubject;
+
+	sFmt := "Unit {0} is {1}";
+	sSubject := sFmt:Format(sFmt, {sEqId, sWhat});
+	nSamples := LSearch("SELECT COUNT(*) FROM SAMPLES WHERE EQID = ?", 0,, {sEqId});
+	sBody := sSubject + ". Temperature " + LimsString(nTemp) + ", base temperature " + LimsString(nBase) + ", samples in it: " + LimsString(nSamples);
+	aPeople := LSelect1("SELECT ROLE_CODE, EMAIL FROM ROLE_MEMBERS WHERE ACTIVE = 'Y' AND ROLE_CODE IN ('BIO_STORAGE_HEAD', 'LAB_DIRECTOR')");
+	:FOR nIndex := 1 :TO ALen(aPeople);
+		RunSQL("INSERT INTO NOTICES (CREATED_AT, ROLE_CODE, EMAIL, SUBJECT, BODY) VALUES (?, ?, ?, ?, ?)",, {Now(), aPeople[nIndex][1], aPeople[nIndex][2], sSubject, sBody});
+	:NEXT;
+:ENDPROC;

@@ -4,7 +4,7 @@ import { marked } from "marked";
 import { addToFrontMatterList, bodyOffset, frontMatter, many, one, withFrontMatter } from "./frontMatter";
 import { closedFences } from "./catalog";
 import { PROMPTS } from "./projectDocs";
-import type { ImportedTicket, TicketComment } from "./ticketImport";
+import { criteriaOf, type ImportedTicket, type TicketComment } from "./ticketImport";
 
 export type TicketMerge = {
 	text: string;
@@ -22,6 +22,9 @@ const squeezed = (text: string) => text.replace(/\s+/g, " ").trim();
 /** The words of a description. The number of a list's item is not one: it was "1." for every item once. */
 const asWords = (text: string) => squeezed(text.replace(/^([ \t]*)\d+\. /gm, (_, indent: string) => `${indent}1. `));
 const ASKED = /^## What is asked[ \t]*$/;
+const DONE = /^## What done looks like[ \t]*$/;
+/** The template's own line, which nobody asked for. */
+const UNASKED = /^What must be true when this is done:/;
 export const COMMENTS = "## Comments in the ticket system";
 
 /** The lines of a document that stand in a block of HTML, where "# x" is no heading. One that is never closed is not a block. */
@@ -119,6 +122,84 @@ export function withComments(text: string, comments: readonly TicketComment[]): 
 	return `${text.slice(0, held.to).trimEnd()}\n\n${added}\n${rest ? `\n${rest}` : ""}`;
 }
 
+type Item = { from: number; to: number; raw: string; words: string };
+/** The items of a text that can be ticked, each with what is set in under it. Nested ones are part of theirs. */
+function tickable(text: string): Item[] {
+	const inCode = closedFences(text);
+	const found: Item[] = [];
+	let open = false;
+	let at = 0;
+	for (const line of text.split("\n")) {
+		const [start, end] = [at, Math.min(at + line.length + 1, text.length)];
+		at += line.length + 1;
+		const code = inCode.some(([a, b]) => start >= a && start < b);
+		if (!code && /^[-*+] \[[ xX]\] /.test(line)) {
+			found.push({ from: start, to: end, raw: "", words: "" });
+			open = true;
+		} else if (open && line.trim()) {
+			if (code || /^\s/.test(line)) found[found.length - 1]!.to = end;
+			else open = false;
+		}
+	}
+	for (const item of found) {
+		item.raw = text.slice(item.from, item.to).trimEnd();
+		item.words = squeezed(item.raw.slice(6));
+	}
+	return found;
+}
+
+/** How much of two texts is the same words, from 0 to 1. A text of some length that the other one has nearly whole is that one, added to. */
+function likeness(a: string, b: string): number {
+	const [one, other] = [a, b].map((text) => new Set(text.toLowerCase().split(/[\s.,;:]+/).filter(Boolean))) as [Set<string>, Set<string>];
+	const shared = [...one].filter((word) => other.has(word)).length;
+	const shorter = Math.min(one.size, other.size);
+	return Math.max((2 * shared) / (one.size + other.size || 1), shorter > 5 ? shared / shorter - 0.2 : 0);
+}
+
+/**
+ * The ticket with the criteria of the export that it does not have, word for word, under its own heading. One that says
+ * nearly the same as an item the export no longer has takes that one's place, and is open again: what was done was
+ * something else. Any other comes after the one it follows in the export. Nothing else goes: an item that only the ticket
+ * has may be the developer's own.
+ */
+function withCriteria(text: string, asked: string): { text: string; changed: number; added: number } {
+	const place = asked && section(text, DONE);
+	if (!place) return { text, changed: 0, added: 0 };
+	const [wanted, all] = [tickable(asked), tickable(text)];
+	const mine = all.filter((item) => item.from >= place.from && item.from < place.to);
+	const known = new Set(wanted.map((item) => item.words));
+	const free = new Set(mine.filter((item) => !known.has(item.words)));
+	const blank = [...free].find((item) => UNASKED.test(item.words));
+	if (blank) free.delete(blank);
+	const instead = new Map<Item, string>();
+	const after = new Map<Item | undefined, string[]>();
+	let last: Item | undefined;
+	for (const item of wanted) {
+		const there = mine.find((each) => each.words === item.words);
+		if (there) last = there;
+		if (all.some((each) => each.words === item.words)) continue;
+		const [nearest] = [...free].map((each) => ({ each, like: likeness(each.words, item.words) })).sort((a, b) => b.like - a.like);
+		if (nearest && nearest.like > 0.6) {
+			free.delete(nearest.each);
+			instead.set((last = nearest.each), item.raw);
+		} else after.set(last, [...(after.get(last) ?? []), item.raw]);
+	}
+	const added = [...after.values()].flat().length;
+	if (!added && !instead.size) return { text, changed: 0, added: 0 };
+	const first = after.get(undefined)?.join("\n");
+	const lines = (item: Item, own: string) => [item === mine[0] ? first : "", own, ...(after.get(item) ?? [])].filter(Boolean).join("\n");
+	let now = text;
+	for (const item of mine.toReversed()) {
+		const own = item === blank && added ? "" : (instead.get(item) ?? item.raw);
+		now = `${now.slice(0, item.from)}${lines(item, own)}${now.slice(item.from + item.raw.length)}`;
+	}
+	if (!mine.length) {
+		const rest = text.slice(place.to);
+		now = `${text.slice(0, place.to).trimEnd()}\n\n${first}\n${rest ? `\n${rest}` : ""}`;
+	}
+	return { text: now, changed: instead.size, added };
+}
+
 export function mergedTicket(was: string, ticket: ImportedTicket): TicketMerge {
 	const { values } = frontMatter(was);
 	const changes: string[] = [];
@@ -164,6 +245,13 @@ export function mergedTicket(was: string, ticket: ImportedTicket): TicketMerge {
 		const rest = now.slice(asked.to);
 		now = `${now.slice(0, asked.from).trimEnd()}\n\n${blank ? now.slice(asked.from, asked.to).trim().replace(PROMPTS.ticket, () => said) : said}\n${rest ? `\n${rest}` : ""}`;
 		changes.push("description");
+		fieldsOnly = false;
+	}
+	const done = withCriteria(now, criteriaOf(ticket));
+	for (const [count, what] of [[done.changed, "changed"], [done.added, "new"]] as const) {
+		if (!count) continue;
+		now = done.text;
+		changes.push(`${count === 1 ? "1 criterion" : `${count} criteria`} ${what}`);
 		fieldsOnly = false;
 	}
 	const comments = newComments(now, ticket.comments ?? []);

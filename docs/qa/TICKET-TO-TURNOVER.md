@@ -10,6 +10,9 @@ It is a round of its own, run when it is asked for. The rules that hold for
 every round still hold: findings are ranked by harm, a suspicion is not a
 finding until it was seen, and no paid model is used.
 
+Its shorter sister is [WORKDAY.md](WORKDAY.md): three projects that stay the
+same, worked with the application's agent, and judged by running what was built.
+
 ## What it is measured against
 
 SSL Studio exists to take load off the developer. The six promises:

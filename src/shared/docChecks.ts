@@ -554,20 +554,24 @@ export function orphanDocChecks(
 	return out;
 }
 
-/** Finds duplicate Markdown ATX headings (same anchor slug / text) within a single document. */
+/**
+ * Finds headings a document has twice. The same part under each of several (a table's `Foreign keys`, a version's
+ * `Added`) is how such a document is made, and is none: only headings of one parent are compared.
+ */
 export function findDuplicateHeadings(text: string): { heading: string; line: number; firstLine: number }[] {
-	const headings = documentHeadings(text);
-	const firstByKey = new Map<string, number>();
+	const seen = new Map<string, number>();
 	const dupes: { heading: string; line: number; firstLine: number }[] = [];
-	for (const h of headings) {
-		const key = headingAnchor(h.text) || h.text.trim().toLowerCase();
-		if (!key) continue;
-		const firstLine = firstByKey.get(key);
-		if (firstLine !== undefined) {
-			dupes.push({ heading: h.text, line: h.line, firstLine });
-		} else {
-			firstByKey.set(key, h.line);
-		}
+	const above: { level: number; line: number }[] = [];
+	for (const h of documentHeadings(text)) {
+		while (above.length && above[above.length - 1]!.level >= h.level) above.pop();
+		const parent = above[above.length - 1]?.line ?? 0;
+		above.push({ level: h.level, line: h.line });
+		const name = headingAnchor(h.text) || h.text.trim().toLowerCase();
+		if (!name) continue;
+		const key = `${parent}\0${name}`;
+		const firstLine = seen.get(key);
+		if (firstLine === undefined) seen.set(key, h.line);
+		else dupes.push({ heading: h.text, line: h.line, firstLine });
 	}
 	return dupes;
 }

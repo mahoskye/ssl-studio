@@ -49,6 +49,29 @@ None open.
 
 ## P3
 
+- **Opening a document puts the terminal away.** The bottom panel is remembered for
+  code and for documents apart ([ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md)),
+  so `README.md` after a script closes it. Once, a command meant for the shell was
+  typed into the document, after a click that had missed. It was decided so, and is
+  for the user to change.
+  *Seen by: app, 2026-12-24.*
+- **`#END` in an imported ticket becomes a tag.** The ticket quotes the last line of
+  a file, and the Tags section then lists `#END`. A word after `#` in a text of the
+  ticket system is no tag of this project.
+  *Seen by: app, 2026-12-24.*
+- **Right after "Import tickets", the Docs panel asks for a folder index,** and later
+  says that one is out of sync. Nothing is wrong: the app itself has just written the
+  folders. That catalogs wait for a click is decided
+  ([ADR 0031](../adr/0031-manual-catalog-reconciliation.md)), that an import of the
+  app's own does too is not.
+  *Seen by: app, 2026-12-24.*
+- **A ticket marked done jumps away under the pointer.** With the list sorted by
+  status, the next row clicked is another ticket.
+  *Seen by: app, 2026-12-24.*
+- **`Ctrl+End` in a table of the Live view stays in its cell.** Pressed after a
+  click that happened to land in a table, it does not go to the document's end,
+  and a pasted note of several lines becomes one cell's text.
+  *Seen by: app, 2026-12-24.*
 - **The window is white for some 0.7 s as it opens on Windows,** also in a dark
   theme, while the system's browser part starts. After that the app draws its
   frame in the last colours. The framework has no setting for the colour.

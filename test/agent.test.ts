@@ -141,7 +141,7 @@ test("a chat that works in the editors is given the app's tools and none of open
 	const get = (path: string) => fetch(`${(agent as any).base}${path}`, { headers: { Authorization: (agent as any).auth } }).then((r) => r.json());
 	const [chat, reader, tidy] = (await get("/test/sessions")).map((s: any) => s.permissions);
 	expect(chat).toEqual([{ action: "*", resource: "*", effect: "deny" }, { action: "editor_*", resource: "*", effect: "allow" }]);
-	expect(reader.filter((r: any) => r.effect === "allow").map((r: any) => r.action)).toEqual(["editor_read", "editor_search", "editor_check", "subagent", "skill"]);
+	expect(reader.filter((r: any) => r.effect === "allow").map((r: any) => r.action)).toEqual(["editor_read", "editor_search", "editor_reference", "editor_check", "subagent", "skill"]);
 	expect(tidy).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
 
 	// What opencode was told of the server is what lets it in. Nobody else is.
@@ -151,7 +151,7 @@ test("a chat that works in the editors is given the app's tools and none of open
 	const call = (body: object, headers = editor.headers) => fetch(editor.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", ...body }) });
 	expect((await call({ id: 1, method: "tools/list" }, {})).status).toBe(401);
 	const listed = await call({ id: 1, method: "tools/list" }).then((r) => r.json());
-	expect(listed.result.tools.map((t: any) => t.name)).toEqual(["read", "search", "edit", "create", "check"]);
+	expect(listed.result.tools.map((t: any) => t.name)).toEqual(["read", "search", "reference", "edit", "create", "check"]);
 	// With no question out there is nobody to carry a call out for.
 	const idle = await call({ id: 9, method: "tools/call", params: { name: "read", arguments: {} } }).then((r) => r.json());
 	expect(idle.result).toEqual({ content: [{ type: "text", text: "No question is out." }], isError: true });
@@ -168,6 +168,35 @@ test("a chat that works in the editors is given the app's tools and none of open
 	await agent.call("editorAnswer", [{ id: asked.id, text: "no such file", failed: true }]);
 	expect((await answered).result).toEqual({ content: [{ type: "text", text: "no such file" }], isError: true });
 	expect((await call({ id: 3, method: "tools/call", params: { name: "shell" } }).then((r) => r.json())).error).toBeDefined();
+});
+
+test("the agent works in the files at every question of a conversation, also after one was stopped", async () => {
+	const { agent, events } = make({ FAKE_VERSION: "2.6.7", FAKE_MODE: "wait" });
+	try {
+		await agent.call("editorTools", []);
+		const { editor } = await fetch(`${(agent as any).base}/test/tool-servers`, { headers: { Authorization: (agent as any).auth } }).then((r) => r.json());
+		let sessionID: string | undefined;
+		for (const text of ["build it", "not like that"]) {
+			const turn = agent.ask({ text, editorTools: true, keep: true, ...(sessionID ? { sessionID } : {}) });
+			// Until opencode is at work on it: a stop before that is lost on the fake.
+			const at = events.length;
+			for (let n = 0; n < 400 && !events.slice(at).some((e) => e.type === "session.execution.started"); n++) await new Promise((r) => setTimeout(r, 5));
+			const before = events.length;
+			const read = fetch(editor.url, { method: "POST", headers: editor.headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read", arguments: { path: "src/One.ssl" } } }) }).then((r) => r.json());
+			let call: any;
+			for (let n = 0; n < 100 && !call; n++) {
+				await new Promise((r) => setTimeout(r, 5));
+				call = events.slice(before).find((e) => e.type === "editor.call")?.data;
+			}
+			if (call) await agent.call("editorAnswer", [{ id: call.id, text: "1\tx := 1;" }]);
+			expect((await read).result.content[0].text).toBe("1\tx := 1;");
+			sessionID = call.sessionID;
+			await agent.call("interrupt", [sessionID]);
+			expect((await turn).outcome).toBe("interrupted");
+		}
+	} finally {
+		delete process.env.FAKE_MODE;
+	}
 });
 
 test("an opencode that will not take the tools says so, and a window that is gone keeps no turn waiting", async () => {

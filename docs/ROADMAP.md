@@ -1000,6 +1000,36 @@ The pin moved from 0.33.1, past 0.34.0
   callers, and `window/showMessage` warnings from the server now appear
   directly as notices.
 
+## The first working days (2026-12-24)
+
+Three developers of different models each worked a day on a standing project,
+with a 35B model as the application's agent
+([ADR 0077](adr/0077-a-working-day-is-worked-on-standing-projects-and-judged-by-running-it.md)).
+Mended since:
+
+- The agent can touch files at every question: at the first one after a cold
+  start, which had gone out before opencode knew the model, and at the later ones.
+- It is told what SSL is at the first question, can look SSL up (ADR 0078), and
+  does not think for minutes before it writes (ADR 0079).
+- ``Ctrl+` `` goes to a terminal in sight. `Ctrl+Alt+Enter` replaces all in the
+  code editor. A document of several tables has no "duplicate" headings.
+- An import names an acceptance criterion that was changed in the ticket system
+  (ADR 0080). It had passed over it without a word.
+
+Wanted, and not begun:
+
+- **A reply's code by itself:** copied without the words around it, and kept as
+  a script. "Save as…" has every kind of document and no script.
+- **The agent runs what it wrote** where the project has a runner. Most of what
+  still fails in its scripts is found by one run and by no check: a comma
+  too few before the values, a script that is called by another name.
+- **An answer names the files it changed.** Asked for one script, the agent also
+  changed a helper in the developer's test and left its callers as they were. The
+  file stood in the list of changes, and the answer did not speak of it.
+- **A turn that goes nowhere says so:** no file after some minutes, and a way to
+  have the answer now. A look-up or a check that was made before, with nothing
+  changed since, is answered with that: 27 of 169 calls in two trials were such.
+
 ## Planned
 
 - **Review each panel not yet reviewed (2026-11-27).** Each gets an

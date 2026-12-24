@@ -214,7 +214,7 @@ describe("Phase 4 — agent logic, diff safety & context accumulator", () => {
 describe("Phase 4 — panel, tidy & rich handoff wiring invariants", () => {
 	test("Agent.tsx, tidy.ts, PlanAssistant.tsx, PlanView.tsx, and Palette.tsx wire Phase 4 prep invariants", () => {
 		const agentSrc = readSrc("src/view/agent/Agent.tsx");
-		expect(agentSrc).toContain("s.attachedSkills = [];\n\t\t\t\t\t\ts.activeCustomAgent = null;");
+		expect(agentSrc).toMatch(/s\.attachedSkills = \[\];\s+s\.activeCustomAgent = null;/);
 		expect(agentSrc).toContain("buildReplyLinkIndex(docs(), state.workspace?.root)");
 		expect(agentSrc).toContain("Clear unpinned");
 		expect(agentSrc).not.toContain('aria-live="polite" aria-label="Conversation with the agent"');

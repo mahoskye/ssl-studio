@@ -1,0 +1,85 @@
+/* The proof that the checks can be passed. No developer of a day is shown it;
+
+:PROCEDURE Import;
+	:PARAMETERS sInstrumentId, sText;
+	:DECLARE aCounts, aParsed, bCommit, bStarted, sRunId, sStatus;
+
+	aParsed := ExecFunction("Nebula.RunFile.Parse", {sInstrumentId, sText});
+	:IF .NOT. aParsed[1];
+		:RETURN aParsed;
+	:ENDIF;
+
+	sRunId := aParsed[2][1];
+	sStatus := LSearch("SELECT STATUS FROM RUNS WHERE RUN_ID = ?", "",, {sRunId});
+	:IF .NOT. Empty(sStatus) .AND. sStatus != "REJECTED";
+		:RETURN {.F., {"RUN_EXISTS", "The run is there already."}};
+	:ENDIF;
+
+	bStarted := .F.;
+	bCommit := .F.;
+	:TRY;
+		bStarted := BeginLimsTransaction();
+		RunSQL("DELETE FROM RESULTS WHERE RUN_ID = ?",, {sRunId});
+		RunSQL("DELETE FROM RUN_REJECTS WHERE RUN_ID = ?",, {sRunId});
+		RunSQL("DELETE FROM RUNS WHERE RUN_ID = ?",, {sRunId});
+		aCounts := DoProc("Save", {sInstrumentId, sRunId, aParsed[2][2], sText});
+		RunSQL("INSERT INTO RUNS (RUN_ID, INSTRUMENT_ID, IMPORTED_AT, STATUS, RESULT_COUNT) VALUES (?, ?, ?, 'IMPORTED', ?)",, {sRunId, sInstrumentId, Now(), aCounts[1]});
+		bCommit := .T.;
+	:FINALLY;
+		:IF bStarted;
+			EndLimsTransaction(, bCommit);
+		:ENDIF;
+	:ENDTRY;
+
+	:RETURN {.T., aCounts};
+:ENDPROC;
+
+:PROCEDURE Save;
+	:PARAMETERS sInstrumentId, sRunId, aRows, sText;
+	:DECLARE aMap, aRow, nIndex, nRejected, nSaved, nValue, sQualifier, sReason, sUnit;
+
+	nSaved := 0;
+	nRejected := 0;
+	sUnit := LSearch("SELECT VAL FROM DCU_CONFIG WHERE INSTRUMENT_ID = ? AND SETTING = 'RESULT_UNIT'", "mg/L",, {sInstrumentId});
+	:FOR nIndex := 1 :TO ALen(aRows);
+		aRow := aRows[nIndex];
+		sReason := "";
+		aMap := LSelect1("SELECT ANALYTE, FACTOR, REPORT_LIMIT FROM DCU_FIELD_MAP WHERE INSTRUMENT_ID = ? AND CHANNEL = ?",, {sInstrumentId, aRow[3]});
+		:IF Empty(aMap);
+			sReason := "UNKNOWN_CHANNEL";
+		:ENDIF;
+		:IF Empty(LSelect1("SELECT SAMPLE_ID FROM SAMPLES WHERE SAMPLE_ID = ?",, {aRow[2]}));
+			sReason := "UNKNOWN_SAMPLE";
+		:ENDIF;
+		:IF Empty(sReason);
+			nValue := Round(aRow[4] * aMap[1][2], 4);
+			sQualifier := aRow[5];
+			:IF nValue < aMap[1][3];
+				nValue := aMap[1][3];
+				sQualifier := "<";
+			:ENDIF;
+			RunSQL("INSERT INTO RESULTS (RUN_ID, SAMPLE_ID, ANALYTE, VAL, QUALIFIER, UNIT) VALUES (?, ?, ?, ?, ?, ?)",, {sRunId, aRow[2], aMap[1][1], nValue, sQualifier, sUnit});
+			nSaved += 1;
+		:ELSE;
+			RunSQL("INSERT INTO RUN_REJECTS (RUN_ID, LINE_NO, REASON, RAW_LINE) VALUES (?, ?, ?, ?)",, {sRunId, aRow[1], sReason, DoProc("LineOf", {sText, aRow[1]})});
+			nRejected += 1;
+		:ENDIF;
+	:NEXT;
+
+	:RETURN {nSaved, nRejected};
+:ENDPROC;
+
+:PROCEDURE LineOf;
+	:PARAMETERS sText, nLine;
+	:DECLARE aLines, nIndex, sStart;
+
+	sStart := LimsString(nLine) + ";";
+	aLines := BuildArray(StrTran(sText, Chr(13), ""), .F., Chr(10));
+	:FOR nIndex := 1 :TO ALen(aLines);
+		:IF Left(aLines[nIndex], Len(sStart)) == sStart;
+			:RETURN aLines[nIndex];
+		:ENDIF;
+	:NEXT;
+
+	:RETURN "";
+:ENDPROC;

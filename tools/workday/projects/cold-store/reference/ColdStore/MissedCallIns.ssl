@@ -1,0 +1,26 @@
+/* The proof that the checks can be passed. No developer of a day is shown it;
+
+:PROCEDURE Check;
+	:DECLARE aFound, aUnits, dLimit, dSince, nIndex, nTold, sEqId;
+
+	aFound := {};
+	dLimit := DateAdd(Now(), -35, "minute");
+	aUnits := LSelect1("SELECT E.EQID, U.LAST_CALL_AT FROM EQUIPMENT E LEFT JOIN STORAGE_UNITS U ON U.EQID = E.EQID WHERE E.ACTIVE = 'Y' AND (U.LAST_CALL_AT IS NULL OR U.LAST_CALL_AT < ?) ORDER BY E.EQID",, {dLimit});
+
+	:FOR nIndex := 1 :TO ALen(aUnits);
+		sEqId := aUnits[nIndex][1];
+		dSince := aUnits[nIndex][2];
+		:IF Empty(dSince);
+			nTold := LSearch("SELECT COUNT(*) FROM AUDIT_LOG WHERE EVENT_CODE = 'CALL_IN_MISSED' AND EQID = ?", 0,, {sEqId});
+		:ELSE;
+			nTold := LSearch("SELECT COUNT(*) FROM AUDIT_LOG WHERE EVENT_CODE = 'CALL_IN_MISSED' AND EQID = ? AND LOGGED_AT > ?", 0,, {sEqId, dSince});
+		:ENDIF;
+		:IF nTold == 0;
+			ExecFunction("ColdStore.DeviceCallIn.Log", {"ELEVATED", "CALL_IN_MISSED", sEqId, "", ""});
+			ExecFunction("ColdStore.DeviceCallIn.Notify", {sEqId, "silent", 0, 0});
+			AAdd(aFound, sEqId);
+		:ENDIF;
+	:NEXT;
+
+	:RETURN {.T., aFound};
+:ENDPROC;

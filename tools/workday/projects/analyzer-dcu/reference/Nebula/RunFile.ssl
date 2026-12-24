@@ -1,0 +1,68 @@
+/* The proof that the checks can be passed. No developer of a day is shown it;
+
+:PROCEDURE Parse;
+	:PARAMETERS sInstrumentId, sText;
+	:DECLARE aFields, aLines, aRows, nEnd, nIndex, nReading, sDecimal, sLine, sQualifier, sReading, sRunId, sSeparator;
+
+	sSeparator := LSearch("SELECT VAL FROM DCU_CONFIG WHERE INSTRUMENT_ID = ? AND SETTING = 'SEPARATOR'", "",, {sInstrumentId});
+	sDecimal := LSearch("SELECT VAL FROM DCU_CONFIG WHERE INSTRUMENT_ID = ? AND SETTING = 'DECIMAL_SIGN'", "",, {sInstrumentId});
+	:IF Empty(sSeparator) .OR. Empty(sDecimal);
+		:RETURN {.F., {"NOT_CONFIGURED", "The instrument has no DCU settings."}};
+	:ENDIF;
+
+	aRows := {};
+	sRunId := "";
+	nEnd := -1;
+	aLines := BuildArray(StrTran(sText, Chr(13), ""), .F., Chr(10));
+	:FOR nIndex := 1 :TO ALen(aLines);
+		sLine := AllTrim(aLines[nIndex]);
+		:IF .NOT. Empty(sLine);
+			aFields := BuildArray(sLine, .F., sSeparator);
+			:IF Left(sLine, 10) == "#NEBULA500";
+				sRunId := DoProc("Named", {aFields, "RUN="});
+			:ELSE;
+				:IF Left(sLine, 4) == "#END";
+					nEnd := Val(DoProc("Named", {aFields, "ROWS="}));
+				:ELSE;
+					:IF aFields[1] != "LINE";
+						:IF ALen(aFields) < 4;
+							:RETURN {.F., {"BAD_FILE", "A line is cut off."}};
+						:ENDIF;
+						sReading := aFields[4];
+						sQualifier := "";
+						:IF Left(sReading, 1) == "<";
+							sQualifier := "<";
+							sReading := SubStr(sReading, 2);
+						:ENDIF;
+						nReading := Val(StrTran(sReading, sDecimal, "."));
+						:IF ALen(aFields) > 4;
+							:IF Lower(aFields[5]) == "ug/l";
+								nReading := nReading / 1000;
+							:ENDIF;
+						:ENDIF;
+						AAdd(aRows, {Val(aFields[1]), aFields[2], aFields[3], nReading, sQualifier});
+					:ENDIF;
+				:ENDIF;
+			:ENDIF;
+		:ENDIF;
+	:NEXT;
+
+	:IF Empty(sRunId) .OR. nEnd != ALen(aRows);
+		:RETURN {.F., {"BAD_FILE", "The file is not whole."}};
+	:ENDIF;
+
+	:RETURN {.T., {sRunId, aRows}};
+:ENDPROC;
+
+:PROCEDURE Named;
+	:PARAMETERS aFields, sName;
+	:DECLARE nIndex;
+
+	:FOR nIndex := 1 :TO ALen(aFields);
+		:IF Left(aFields[nIndex], Len(sName)) == sName;
+			:RETURN SubStr(aFields[nIndex], Len(sName) + 1);
+		:ENDIF;
+	:NEXT;
+
+	:RETURN "";
+:ENDPROC;

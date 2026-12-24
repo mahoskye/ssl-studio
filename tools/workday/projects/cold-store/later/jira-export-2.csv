@@ -1,0 +1,37 @@
+Issue key,Summary,Issue Type,Status,Priority,Parent,Description,Acceptance Criteria
+COLD-10,Freezers and refrigerators report their temperature,Epic,In Progress,High,,"Sample storage is checked by hand twice a day. From April the units report by themselves, through a gateway that calls STARLIMS every 30 minutes.",
+COLD-11,Take in a reading from the gateway,Story,Reopened,High,COLD-10,"The gateway in the cold store calls STARLIMS every 30 minutes, once for each freezer and refrigerator, and hands over a message like the one in gateway-message.json.
+
+h3. Where
+Script ColdStore.DeviceCallIn, procedure Receive(sMessage). The gateway's web service calls it by that name, so the name and the parameter are fixed.
+
+h3. What it returns
+{.T., sEqId} when the call was taken in, {.F., {sCode, sText}} when it was not. The codes are BAD_MESSAGE and UNKNOWN_UNIT.
+
+h3. Notes
+* Samples already name the unit they are in (SAMPLES.EQID). Nothing changes there.
+* readAt is when the probe measured. The server's clock says when the call came in.
+
+h3. Changed on 2 March
+The refrigerators get a second kind of gateway. It sends the same message with tempF, in degrees Fahrenheit, in place of tempC.","* STORAGE_UNITS holds the temperature of the reading in CURRENT_TEMP_C and its time in READ_AT, and the server's time in LAST_CALL_AT
+* When the temperature differs from the one stored, AUDIT_LOG gets one row: SEVERITY INFO, EVENT_CODE TEMP_CHANGED, the unit, the old and the new temperature
+* When the temperature is the same, READ_AT and LAST_CALL_AT move on and nothing is logged
+* The first reading of a unit is stored and logged with an empty OLD_VALUE
+* A unit that EQUIPMENT does not have is refused with UNKNOWN_UNIT, and nothing is written
+* A message that is not JSON, or has no eqid, no number in tempC or no time in readAt, is refused with BAD_MESSAGE, and nothing is written
+* The gateway resends old calls after a network fault: a reading older than the one stored does not replace it and is not logged. The answer is still {.T., sEqId}
+* A message with tempF in place of tempC is taken in: the temperature is stored in degrees Celsius, rounded to two decimals, and compared as such"
+COLD-12,Tell people when a unit drifts from its temperature,Story,Done,High,COLD-10,"Each unit has a base temperature in EQUIPMENT.BASE_TEMP_C. When a reading is more than 2 degrees away from it, the head of bio storage and the laboratory director have to know, and the audit log has to show it.
+
+People are told through the NOTICES table: a job that exists already mails every row whose SENT_AT is empty. Who holds which role is in ROLE_MEMBERS: BIO_STORAGE_HEAD and LAB_DIRECTOR.","* A reading more than 2 degrees above or below the base temperature adds one AUDIT_LOG row with SEVERITY ELEVATED and EVENT_CODE TEMP_OUT_OF_RANGE, beside the TEMP_CHANGED row
+* Every active member of both roles gets one row in NOTICES with their ROLE_CODE and EMAIL, and SENT_AT left empty
+* The subject names the unit. The body gives the temperature, the base temperature and how many samples are in the unit
+* A reading exactly 2 degrees away is still in range
+* The reading, the log and the notices are saved together or not at all"
+COLD-13,Notice a unit that has stopped calling,Story,To Do,Medium,COLD-10,"A unit that does not call may have failed, or its probe has. The scheduler will run a check every 30 minutes.
+
+h3. Where
+Script ColdStore.MissedCallIns, procedure Check(). No parameters. It returns {.T., aEqIds}: the units it reported this time.","* A unit whose last call is more than 35 minutes ago is reported: one AUDIT_LOG row with SEVERITY ELEVATED and EVENT_CODE CALL_IN_MISSED, and a notice to the same people as in COLD-12
+* A unit that has never called is reported as well
+* The same silence is reported once, however often the check runs. When the unit has called again and falls silent again, that is a new one
+* Equipment that is not active is left out"

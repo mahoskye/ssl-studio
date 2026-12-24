@@ -2278,6 +2278,38 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		}
 	});
 
+	test("[REQ-06] a question from a ticket, or with nothing open, says what SSL is: the agent wrote another language", async () => {
+		const path = canonical("/ws-ask/docs/tickets/LOT-1.md");
+		const asked: string[] = [];
+		const { groups, activeGroup } = snapshot(state);
+		rpcHandler = (method, args) => {
+			if (method === "agent" && args[0] === "ask") {
+				asked.push(String((args[1] as any[])[0]?.text ?? ""));
+				return { sessionID: `s-ask-${asked.length}`, text: "ok", outcome: "succeeded" };
+			}
+			return method === "agentThreadsList" ? [] : null;
+		};
+		const front = (tab?: string) => {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-ask" }); s.groups = [{ tabs: tab ? [tab] : [], active: tab ?? null } as any]; s.activeGroup = 0; });
+			setAgent((s) => { s.status = { state: "ready", version: "2.3.1" }; s.chatSession = null; s.entries = []; });
+			flush();
+		};
+		try {
+			front();
+			await askAbout("Write a script that returns the text pong.", true, false);
+			documents.set(path, { path, model: createFakeModel("# LOT-1\n", "markdown", makeUri("file", path)), savedVersion: 1 } as any);
+			front(path);
+			await askAbout("Build this ticket.", true, false);
+			await askAbout("And its test.", true, false);
+			// Once in a conversation, as with a script in front.
+			expect(asked.map((q) => [q.includes("SSL NON-NEGOTIABLES"), q.includes("HOW A SCRIPT IS LAID OUT")])).toEqual([[true, true], [true, true], [false, false]]);
+		} finally {
+			documents.delete(path);
+			setState((s) => { s.groups = groups; s.activeGroup = activeGroup; });
+			flush();
+		}
+	});
+
 	test("[REQ-06] what is said to go with a question follows the cursor in the editor that is there after a review, not in the one before it", async () => {
 		const { codeForQuestion, codeSaid, followCode } = await import("../src/view/agent/Agent");
 		const { editors, setEditorsFiled } = await import("../src/view/editor/EditorGroup");
@@ -2529,6 +2561,150 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		}
 	});
 
+	test("[REQ-06] a draft of the app's own takes the ticket and the problems off for itself, not for what is asked next", async () => {
+		const { lendContext, contextBack, currentAgentContext, attachFileToAgent } = await import("../src/view/agent/Agent");
+		const goes = () => (flush(), currentAgentContext());
+		setState((s) => { s.workspace = makeWorkspace({ root: "/ws-lent" }); s.settings.activeTicket = "LOT-1"; });
+		flush();
+		try {
+			expect(goes()).toMatchObject({ includeWork: true, ticket: "LOT-1" });
+			lendContext("Bring the indexes up to date.", () => {});
+			expect(goes().includeWork).toBe(false);
+			// Still that draft, with a word more; and an empty box says nothing yet.
+			contextBack("Bring the indexes up to date. All of them.");
+			contextBack("");
+			expect(goes().includeWork).toBe(false);
+			// Written over, as with Ctrl+A.
+			contextBack("Build ticket LOT-1.");
+			expect(goes()).toMatchObject({ includeWork: true, ticket: "LOT-1" });
+			// A file added in between is the person's, and stays. The rest comes back all the same.
+			lendContext("Bring the indexes up to date.", () => {});
+			attachFileToAgent("/ws-lent/src/One.ssl");
+			contextBack("Build ticket LOT-1.");
+			expect(goes()).toMatchObject({ includeWork: true, ticket: "LOT-1" });
+			expect(goes().workOptions.ticketFiles!.map((f) => f.rel)).toEqual(["src/One.ssl"]);
+			// Sent.
+			lendContext("Bring the indexes up to date.", () => {});
+			contextBack();
+			expect(goes().includeWork).toBe(true);
+		} finally {
+			setState((s) => { s.settings.activeTicket = undefined; });
+			flush();
+		}
+	});
+
+	test("[REQ-21] a chat that works in the files does not think for minutes unless it is told to", async () => {
+		const asked: any[] = [];
+		const { models, status } = snapshot(agent);
+		const settings = snapshot(state).settings;
+		let given = true;
+		rpcHandler = (method, args) => {
+			if (method === "agent" && args[0] === "editorTools") return given;
+			if (method === "agent" && args[0] === "ask") return (asked.push((args[1] as any[])[0]), { sessionID: `s-think-${asked.length}`, text: "ok", outcome: "succeeded" });
+			return method === "agentThreadsList" ? [] : null;
+		};
+		const ask = async (own?: string) => {
+			setState((s) => { s.settings = { ...settings, agentModel: "ollama/thinks", agentReasoningVariant: own } as any; });
+			setAgent((s) => { s.status = { state: "ready", version: "2.3.1" }; s.models = [{ providerID: "ollama", id: "thinks", name: "Thinks", local: true, tools: true, variants: ["off", "high"] }]; s.chatSession = null; s.entries = []; });
+			flush();
+			await askAbout("Build it.", false);
+			return asked.at(-1).variant;
+		};
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-think" }); });
+			expect(await ask()).toBe("off");
+			expect(await ask("high")).toBe("high");
+			// Without the tools nothing checks what it says: the model's own level.
+			given = false;
+			expect(await ask()).toBeUndefined();
+		} finally {
+			setState((s) => { s.settings = settings; });
+			setAgent((s) => { s.models = models; s.status = status; });
+			flush();
+		}
+	});
+
+	test("[REQ-21] a question asked before opencode has listed the chosen model waits for it, and has the tools", async () => {
+		// After a cold start opencode lists its own models first. The question went out without the file tools and at the
+		// model's own level: the two longest turns of the first working days, 13 minutes each, could not have made a file.
+		const asked: any[] = [];
+		const { models, status } = snapshot(agent);
+		const settings = snapshot(state).settings;
+		const late = { providerID: "gateway", id: "late", name: "Late", local: false, tools: true, variants: ["off", "high"] };
+		let lists = 0;
+		rpcHandler = (method, args) => {
+			if (method === "agent" && args[0] === "editorTools") return true;
+			if (method === "agent" && args[0] === "models") return ++lists < 3 ? [{ providerID: "own", id: "first", name: "First", local: false, tools: true, variants: [] }] : [late];
+			if (method === "agent" && args[0] === "ask") return (asked.push((args[1] as any[])[0]), { sessionID: "s-late", text: "ok", outcome: "succeeded" });
+			return method === "agentThreadsList" ? [] : null;
+		};
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-late" }); s.settings = { ...settings, agentModel: "gateway/late", agentReasoningVariant: undefined } as any; });
+			setAgent((s) => { s.status = { state: "ready", version: "2.3.1" }; s.models = [{ providerID: "own", id: "first", name: "First", local: false, tools: true, variants: [] }] as any; s.chatSession = null; s.entries = []; });
+			flush();
+			await askAbout("Build it.", false);
+			expect([asked.at(-1).editorTools, asked.at(-1).variant, lists]).toEqual([true, "off", 3]);
+		} finally {
+			setState((s) => { s.settings = settings; });
+			setAgent((s) => { s.models = models; s.status = status; });
+			flush();
+		}
+	});
+
+	test("[REQ-21] the agent looks SSL up in the language server's reference, by name or by what it is for", async () => {
+		const { runEditorTool } = await import("../src/view/agent/editorTools");
+		const { waitReady, request } = session;
+		const { notify: tell } = session.client;
+		const asked: string[] = [];
+		let word = "";
+		session.waitReady = (async () => {}) as any;
+		session.client.notify = ((method: string, params: any) => void (method === "textDocument/didOpen" && (word = params.textDocument.text))) as any;
+		session.request = (async (method: string) => {
+			asked.push(method);
+			if (method === "textDocument/hover") return { contents: { value: word === "ExecFunction" ? "ExecFunction(sName, aArgs)\n\nRuns another script." : "" } };
+			return [
+				{ label: "ExecFunction", kind: 3, detail: "ExecFunction(sName, aArgs)", documentation: "Runs another script." },
+				{ label: "DoProc", kind: 3, detail: "DoProc(sName, aArgs)", documentation: "Runs a procedure of this script." },
+				{ label: "Today", kind: 3, detail: "Today()", documentation: "The date of today." },
+			];
+		}) as any;
+		rpcHandler = (method) => (method === "searchScan" ? { hits: [], timedOut: false } : null);
+		const look = (text?: unknown) => runEditorTool({ name: "reference", args: { text } });
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-ref" }); });
+			flush();
+			// A name gives all that the server says of it, however it is written.
+			for (const name of ["ExecFunction", "execfunction()"]) expect((await look(name)).text).toContain("ExecFunction(sName, aArgs)\n\nRuns another script.");
+			// Several at once, and one the server has only a line on.
+			const two = (await look("DoProc, ExecFunction")).text;
+			expect(two).toContain("Runs a procedure of this script.");
+			expect(two).toContain("Runs another script.");
+			// What it is for gives the names of what fits, a line each.
+			const about = (await look("runs")).text;
+			expect(about).toContain("- ExecFunction");
+			expect(about).toContain("- DoProc");
+			expect(about).not.toContain("Today");
+			expect((await look("ValType")).text).toContain("SSL has nothing");
+			// Of a list, what SSL has not is named: left out in silence it would be used all the same.
+			const list = (await look("ExecFunction, ValType, DoProc, StrToNum")).text;
+			expect(list).toContain("Runs a procedure of this script.");
+			expect(list).toContain("SSL has no ValType, StrToNum");
+			// A word of a sentence is no name for being spelled like one: "today" is, `Today` is.
+			expect((await look("runs a script today")).text.split("\n")[0]).toContain("- ");
+			expect((await look("what does Today give")).text).toContain("The date of today.");
+			// Words that no entry has all of give the entries that come nearest, best first.
+			expect((await look("script execute runs")).text.split("\n")[0]).toContain("ExecFunction");
+			expect((await look("")).failed).toBe(true);
+			// The list is asked for once, not at each question.
+			expect(asked.filter((m) => m === "textDocument/completion")).toHaveLength(1);
+			// Who searches the project for what is SSL's own is sent here.
+			expect((await runEditorTool({ name: "search", args: { text: "DoProc" } })).text).toContain("editor_reference");
+		} finally {
+			Object.assign(session, { waitReady, request });
+			session.client.notify = tell;
+		}
+	});
+
 	test("[REQ-21] the agent's tools change the text in the editor, say what the change broke, and leave it to be kept or undone", async () => {
 		const { runEditorTool, changes, keepChanges, undoChanges, lineCounts, restoreChanges, setChanges } = await import("../src/view/agent/editorTools");
 		const { analyze } = session;
@@ -2595,6 +2771,10 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 
 			expect((await runEditorTool({ name: "create", args: { path: "src/One.ssl", text: "a" } })).text).toContain("is there already");
 			expect((await runEditorTool({ name: "create", args: { path: "tests/OneTests.ssl", text: "t := 1;" } })).failed).toBeUndefined();
+			// In a file of its own all that is wrong is the agent's, also what an earlier edit left: "nothing new" read as "all is well".
+			expect((await edit("t := 1;", "t := MadeUp();", "tests/OneTests.ssl")).text).toContain("MadeUp is not known");
+			expect((await edit("t := MadeUp();", "t := MadeUp();\nu := 2;", "tests/OneTests.ssl")).text).toContain("MadeUp is not known");
+			await edit("t := MadeUp();\nu := 2;", "t := 1;", "tests/OneTests.ssl");
 			flush();
 			expect(files.get(at("tests/OneTests.ssl"))).toBe("t := 1;\n");
 			expect(snapshot(changes).list[0]).toMatchObject({ before: null, added: 1, removed: 0 });

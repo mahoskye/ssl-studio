@@ -328,6 +328,6 @@ describe("VS Code Search panel — icons, layout, commands & shortcuts wiring", 
 		expect(src).toContain('"search-prev-match"');
 		expect(keysSrc).toContain('f4: "search-next-match"');
 		expect(keysSrc).toContain('"shift+f4": "search-prev-match"');
-		expect(src).toContain('id === "open-link" && targetEl?.closest(\'[data-panel="search"]\')');
+		expect(src).toContain('id === "open-link" && targetEl?.closest(\'[data-panel="search"], .monaco-editor .find-widget\')');
 	});
 });

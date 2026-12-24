@@ -22,6 +22,8 @@ import {
 	fallbackSkillPrompt,
 	formatDiagnosticsForPrompt,
 	formatDiagnosticWithHint,
+	SSL_ESSENTIALS_GUARDRAIL,
+	sslLayout,
 	SSL_STARTER_PACK_VERSION,
 	STARTER_PACK_ITEMS,
 	summarizeStarterPackInstall,
@@ -668,6 +670,33 @@ describe("ADR 0058: Profile-aware composeQuestion, live diagnostics hints & Revi
 });
 
 describe("ADR 0058: Tidy & Planning Mode upgraded prompts, retry hints & graceful skill fallback", () => {
+	test("[REQ-14] a comment with both endings, `; */`, is told to lose the `*/` and not the semicolon", () => {
+		// The server's own words are to remove the ';', which leaves C's comment, and that swallows the next line.
+		const told = formatDiagnosticWithHint({ line: 3, severity: 1, code: "comment_text_after_terminator", message: "remove the ';' from the comment text" });
+		expect(told).toContain("take the '*/' away and keep the ';': /* text;");
+		expect(diagnosticFixHint("comment_swallows_code")).toContain("Put ';' where the comment is to end, in the place of the '*/'");
+		expect(SSL_ESSENTIALS_GUARDRAIL).toContain("`/* text; */` leaves a stray `*/`");
+		// The heading that stands right below the rules ends in `*/;`: they may not call that wrong.
+		expect(SSL_ESSENTIALS_GUARDRAIL).not.toContain("no */ anywhere");
+	});
+
+	test("[REQ-14] a data source whose header lost its colon is told so, where the server names only the '@'", () => {
+		// Read as SSL for want of the colon, every form of the parameter is an unknown token: the agent tried them all.
+		const told = formatDiagnosticWithHint({ line: 3, severity: 1, code: "unknown_token", message: "Unknown token: '@'" });
+		expect(told).toContain('`:PARAMETERS sId := "";`');
+		expect(told).toContain("with its colon");
+	});
+
+	test("[REQ-14] a new script is shown with its procedure whole, and told when all of it stands in one", () => {
+		// The example was a :PROCEDURE line alone, after "the main steps": three scripts of three were made with a body that
+		// nobody calls, and without the procedure their ticket named.
+		const layout = sslLayout();
+		const procedure = layout.slice(layout.indexOf(":PROCEDURE MissingStock;"));
+		expect(procedure).toMatch(/^:PROCEDURE MissingStock;\n\t:PARAMETERS sItemId;\n[\s\S]+?\n\t:RETURN [^\n]+;\n:ENDPROC;\n```/);
+		expect(layout).toContain('Called as Category.Script.Name, which is what "script Category.Script, procedure Name" means');
+		expect(layout).toContain("each closed by :ENDPROC; before the next begins");
+	});
+
 	test("[REQ-14] tidy prompt injects SSL_ESSENTIALS_GUARDRAIL on code steps, baseline LSP diagnostics, and built-in skill fallback", () => {
 		const codePrompt = buildTidyPrompt({
 			step: { skill: "ssl-tidy-guards", title: "Guards", kind: "code" },

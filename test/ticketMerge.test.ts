@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { parseCsv } from "../src/shared/csv";
 import { ticketTemplate } from "../src/shared/projectDocs";
-import { ticketsFromJson, ticketsFromTable, type ImportedTicket } from "../src/shared/ticketImport";
+import { criteriaOf, ticketsFromJson, ticketsFromTable, type ImportedTicket } from "../src/shared/ticketImport";
 import { mergedTicket, withComments } from "../src/shared/ticketMerge";
 
 const ticket = (more: Partial<ImportedTicket> = {}): ImportedTicket => ({ key: "RGT-1", title: "Check lots", status: "To Do", related: [], description: "What to check.", ...more });
@@ -144,5 +144,64 @@ describe("what an export would change in a ticket that is here", () => {
 		expect(merge.changes).toEqual(["1 comment"]);
 		expect(merge.text.startsWith(own.trimEnd())).toBe(true);
 		expect(/[^\r]\n/.test(merge.text)).toBe(false);
+	});
+});
+
+describe("what done looks like, in a ticket that is here", () => {
+	const list = (...items: string[]) => items.map((item) => `* ${item}`).join("\n");
+	const RUN = "When the run is in RUNS already it returns RUN_EXISTS and nothing changes";
+	const asked = (...items: string[]) => ticket({ acceptanceCriteria: list(...items) });
+	const here = (of: ImportedTicket) => file(of).replace(/^- \[ \] What must be true.*$/m, () => criteriaOf(of));
+
+	test("a criterion that was changed in the ticket system is named, and stands in the place of the old one, open", () => {
+		const was = here(asked("One row for each reading", RUN, "Nothing is written when it fails")).replaceAll("- [ ]", "- [x]");
+		const merge = mergedTicket(was, asked("One row for each reading", `${RUN}, unless its STATUS is REJECTED`, "Nothing is written when it fails"));
+		expect(merge.changes).toEqual(["1 criterion changed"]);
+		// The list of tickets does not say it whole, so it is looked at before it is taken.
+		expect(merge.fieldsOnly).toBe(false);
+		expect(merge.text).toBe(was.replace(`- [x] ${RUN}`, `- [ ] ${RUN}, unless its STATUS is REJECTED`));
+		// An exception longer than the rule it is added to: still the same rule.
+		const long = `${RUN}, unless its STATUS is REJECTED: then its results and rejects are replaced by those of the new file, and it is IMPORTED again`;
+		expect(mergedTicket(was, asked("One row for each reading", long, "Nothing is written when it fails")).changes).toEqual(["1 criterion changed"]);
+		// What was taken away counts as well: here the exception.
+		expect(mergedTicket(merge.text, asked("One row for each reading", RUN, "Nothing is written when it fails")).changes).toEqual(["1 criterion changed"]);
+	});
+
+	test("a new criterion comes after the one it follows in the export, and what was added here stays", () => {
+		const was = here(asked("The label is printed", "The lot is stored")).replace("- [ ] The lot is stored", "- [ ] My own: ask the bench\n- [x] The lot is stored");
+		const merge = mergedTicket(was, asked("The label is printed", "A second copy goes to the archive", "The lot is stored"));
+		expect(merge.changes).toEqual(["1 criterion new"]);
+		expect(merge.text).toBe(was.replace("- [ ] The label is printed\n", "- [ ] The label is printed\n- [ ] A second copy goes to the archive\n"));
+		expect(mergedTicket(merge.text, asked("The label is printed", "A second copy goes to the archive", "The lot is stored")).changes).toEqual([]);
+	});
+
+	test("a ticket that came in without criteria gets them, also over the template's own line", () => {
+		const now = asked("The label is printed", "The lot is stored");
+		for (const was of [file(ticket()), file(ticket()).replace(/^- \[ \] What must be true.*\n\n/m, "")]) {
+			const merge = mergedTicket(was, now);
+			expect(merge.changes).toEqual(["2 criteria new"]);
+			expect(merge.text).toContain("## What done looks like\n\n- [ ] The label is printed\n- [ ] The lot is stored\n\n## ");
+		}
+	});
+
+	test("the same export twice differs in nothing, however its criteria are laid out", () => {
+		for (const criteria of [
+			list("One", "Two"),
+			"Given a lot:\n\n1. It is found\n   and shown\n2. It is stored\n   - in the archive\n   - on the shelf\n\nh3. Later\n* It is thrown away",
+			"The label is printed.\nThe lot is stored.",
+			list("The call is\n  ```\n  Receive(sJson)\n\n  ```", "Yes", "Yes"),
+		]) {
+			const of = ticket({ acceptanceCriteria: criteria });
+			for (const was of [here(of), here(of).replace(/\n/g, "\r\n"), here(of).replaceAll("- [ ]", "- [X]")]) expect(mergedTicket(was, of).changes).toEqual([]);
+		}
+		const inText = ticket({ description: "Do it.\n\n### Acceptance criteria\n\n- It is there" });
+		expect(mergedTicket(here(inText), inText).changes).toEqual([]);
+	});
+
+	test("a ticket without the heading keeps its words, and one that moved within the ticket is no difference", () => {
+		const own = "---\nticket: RGT-1\ntitle: Check lots\nstatus: To Do\n---\n\n# Mine\n\nAll mine.\n";
+		expect(mergedTicket(own, asked("The label is printed")).changes).toEqual([]);
+		const moved = here(asked("The label is printed", "The lot is stored")).replace("- [ ] The lot is stored\n", "").trimEnd();
+		expect(mergedTicket(`${moved}\n\n## Later\n\n- [ ] The lot is stored\n`, asked("The label is printed", "The lot is stored")).changes).toEqual([]);
 	});
 });

@@ -1570,7 +1570,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 /* The quiet controls beside Send: words until they are pointed at, so that the question and Send stand out. */
 .agent-ctx-chips .agent-add > button, .composer-bar .agent-model-name, .composer-bar .agent-pick { display: inline-flex; align-items: center; gap: 3px; min-height: var(--target); padding: 0 var(--space-2); font: var(--text-sm) var(--ui-font); color: var(--muted); background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); }
 .agent-ctx-chips .agent-add > button:hover, .composer-bar .agent-model-name:hover:not(:disabled), .composer-bar .agent-pick:hover { color: var(--strong-fg); background: var(--hover); }
-.composer-bar .agent-pick { flex: 0 1 auto; min-width: 0; max-width: 165px; field-sizing: content; text-overflow: ellipsis; }
+.composer-bar .agent-pick { flex: 0 1 auto; min-width: 0; max-width: 145px; field-sizing: content; text-overflow: ellipsis; }
 .composer-bar .agent-pick option, .composer-bar .agent-pick optgroup { color: var(--input-fg); background: var(--input-bg); }
 .composer-bar .agent-model-name { max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
 .composer-bar .agent-stop { display: inline-flex; align-items: center; gap: 4px; }
