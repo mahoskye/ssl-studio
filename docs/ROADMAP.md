@@ -1063,6 +1063,20 @@ The pin moved from 0.33.1, past 0.34.0
     a client, and the quick fix for SQL put together from text only offers to
     suppress the warning.
 
+- **A day's work with a local model (2026-12-24).** Every use of AI was tried on
+  one invented project with a model of 512K tokens, and its prompts made better
+  ([ADR 0073](adr/0073-a-model-is-told-what-it-has-room-for.md) to
+  [0076](adr/0076-the-agent-works-in-the-open-files.md),
+  [results](spikes/large-context-prompts.md)). Still open:
+  - **Tidy, plan builds, tests from a plan and Fix with Agent** still give code
+    in a reply that the application puts in place. The chat has tools for it.
+  - **A limit the ticket gives can be missed** by a model that does not reason.
+    The second opinion finds it more often than the build gets it right.
+  - **For `starlims-lsp`:** values handed to `RunSQL` or `LSelect` in the place of the
+    connection, and `ExecFunction` with a category that does not exist, give no
+    finding. `EXITFOR;` and `LOOP;` without their colon are only reported as names
+    that nothing declares.
+
 ## On hold
 
 - **Forms, client scripts and code-behind (2026-11-17).** Wanted eventually, in

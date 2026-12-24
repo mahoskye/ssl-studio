@@ -21,24 +21,29 @@ export function level(value: number, limit: number, nearShare = 0.9): Level {
 	return value > limit ? "over" : value >= limit * nearShare ? "near" : "ok";
 }
 
-export function bannerTemplate(date = new Date()) {
-	const day = localDay(date);
-	const stars = "*".repeat(80);
-	const rule = "_".repeat(79);
+const STARS = "*".repeat(80);
+const RULE = "_".repeat(79);
+
+export function bannerTemplate(date: Date | string = new Date()) {
+	const day = typeof date === "string" ? date : localDay(date);
 	return [
-		`/${stars}`,
+		`/${STARS}`,
 		"Description.. : ${1}",
+		"",
 		"Parameters... : ${2:-}",
+		"",
 		"Returns...... : ${3:-}",
+		"",
 		"Author....... : ",
 		`Date......... : ${day}`,
-		stars,
-		rule,
+		STARS,
+		RULE,
+		"",
 		"Modification. : ",
 		"Author....... : ",
 		"Date......... : ",
-		rule,
-		`${stars}/;`,
+		RULE,
+		`${STARS}/;`,
 		"",
 	].join("\n");
 }
@@ -50,14 +55,15 @@ export function procedureTemplate(name = "${1:Name}") {
 		" * Description: ${2}",
 		" * Parameters:",
 		" *   ${3:sName} - ${4:what it means}",
-		" * Returns: ${5:what it returns}",
+		" * Returns: ${5:vResult} - ${6:what it holds}",
 		";",
 		`:PROCEDURE ${name};`,
 		"\t:PARAMETERS ${3:sName};",
+		"\t:DECLARE ${5:vResult};",
 		"",
 		"\t$0",
 		"",
-		"\t:RETURN;",
+		"\t:RETURN ${5:vResult};",
 		":ENDPROC;",
 		"",
 	].join("\n");
@@ -88,23 +94,46 @@ export function classTemplate() {
 	].join("\n");
 }
 
+/**
+ * The heading of a data source. One in SQL ends in SQL's own way, without a semicolon. Its type is what Designer wrote
+ * when the file was made: somebody may have changed it since, so nothing here reads it.
+ */
+const dataSourceHeading = (type: "SQL" | "STARLIMS", parameters: string) => [
+	`/${STARS}`,
+	"Description.. : ${1}",
+	"",
+	`DS Type...... : ${type}`,
+	"Author....... : ",
+	`Date......... : ${localDay()}`,
+	`Parameters... : - ${parameters}`,
+	"",
+	`${STARS}/${type === "SQL" ? "" : ";"}`,
+];
+
 /** An SSL data source: every parameter with its default on the :PARAMETERS line, and the rows returned. */
 export function dataSourceTemplate() {
-	const rule = `/* ${"=".repeat(77)};`;
 	return [
-		rule,
-		"/* DATA SOURCE: ${1:Name} (SSL);",
-		"/* PURPOSE:     ${2:What it returns};",
-		"/* PARAMS:      ${3:sId} - ${4:what it means};",
-		"/* RETURNS:     rows {${5:COL}};",
-		rule,
-		':PARAMETERS ${3:sId} := ${6:""};',
+		...dataSourceHeading("STARLIMS", "${2:sId}: ${3:what it means}"),
+		':PARAMETERS ${2:sId} := ${4:""};',
 		"",
 		':RETURN SQLExecute("',
 		"\tSELECT ${5:COL}",
-		"\tFROM ${7:TABLE}",
-		"\tWHERE ${8:ID} = ?${3:sId}?",
+		"\tFROM ${6:TABLE}",
+		"\tWHERE ${7:ID} = ?${2:sId}?",
 		'");',
+		"",
+	].join("\n");
+}
+
+/** A data source in SQL: its parameters, then the query, which names each as @name. */
+export function sqlDataSourceTemplate() {
+	return [
+		...dataSourceHeading("SQL", "${2:sId}: ${3:what it means}"),
+		':PARAMETERS ${2:sId} := ${4:""};',
+		"",
+		"SELECT ${5:COL}",
+		"FROM ${6:TABLE}",
+		"WHERE ${7:ID} = @${2:sId}",
 		"",
 	].join("\n");
 }
@@ -120,6 +149,7 @@ export const TEMPLATES: Template[] = [
 	{ id: "banner", label: "File banner", detail: "House file banner", note: "Program decision 0005", group: "File", body: () => bannerTemplate() },
 	{ id: "class", label: "Class", detail: "A class file: fields and a constructor", group: "File", body: () => classTemplate() },
 	{ id: "datasource", label: "Data source", detail: "An SSL data source: parameters and a query", group: "File", body: () => dataSourceTemplate() },
+	{ id: "sqldatasource", label: "Data source in SQL", detail: "A SQL data source: parameters and a query", group: "File", body: () => sqlDataSourceTemplate() },
 	{ id: "procedure", label: "Procedure", detail: "With its doc block", note: "Program decision 0005", group: "Structure", body: () => procedureTemplate() },
 	{ id: "region", label: "Region", detail: "A comment region: a frame in blocks mode", group: "Structure", body: () => "/* region ${1:Name};\n\n$0\n\n/* endregion;\n" },
 	{ id: "if", label: ":IF", detail: "Condition", group: "Flow", body: () => ":IF ${1:condition};\n\t$0\n:ENDIF;\n" },

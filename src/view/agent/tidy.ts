@@ -15,10 +15,13 @@ import { closeReview, currentReviewSync, openReview, type Check, type Review } f
 import { monaco } from "../editor/monaco";
 import { codeOnly } from "../editor/textmate";
 import { diagnostics as lspDiagnostics, session } from "../lsp/session";
+import { analyzeStrictly, strictly } from "../lsp/strict";
 import { applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, keepTab, log, notify, onWorkspaceFullReset, relativeInWorkspace, save, setState, state, workspaceResetEpoch } from "../state";
 import { isAllowedContextPath } from "../plan/assist";
-import { agent, ask, interrupt, safely } from "./store";
-import { buildTidyPrompt, type StepState } from "./logic";
+import { procedureSpans } from "../plan/build";
+import { createPaidTurnGuard } from "../plan/run";
+import { agent, ask, budgetNow, checkedTurnLevel, interrupt, safely } from "./store";
+import { buildTidyPrompt, changedLines, editsIn, procedureOutline, type StepState } from "./logic";
 import { baseName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import type { Workspace } from "../../shared/protocol";
 import { ticketForFile } from "../../shared/workContext";
@@ -49,6 +52,8 @@ const proposals = new Map<number, Review>();
 let generation = 0;
 /** Canonical notePath pinned when the current tidy run started so live 1->2 root/alias shifts reset cleanly (C2-11). */
 let activeNoteKey: string | null = null;
+/** The script as it was when its tidy began: what the last step holds the result against. */
+let textAtStart = "";
 
 const rel = (path: string, root: string | undefined = state.workspace?.root, ws?: Workspace | null) => {
 	const activeWs = ws !== undefined ? ws : root === state.workspace?.root ? state.workspace : null;
@@ -163,6 +168,7 @@ export function startTidy() {
 	if (isPathReadOnly(targetNote, cur.workspace)) return notify("Cannot tidy while the target tidy notes folder (design/) is read-only.", "error");
 	generation++;
 	activeNoteKey = canonical(targetNote);
+	textAtStart = documents.get(path)!.model.getValue();
 	// The steps are proposed for this file: its tab stays while they are.
 	keepTab(path);
 	proposals.clear();
@@ -377,6 +383,16 @@ async function callers(path: string, model: monaco.editor.ITextModel, root: stri
 	return callersSaid(lines, base(path), Boolean(scan?.timedOut));
 }
 
+/** The outline a step is given of its script, or nothing when the language server has none to give. */
+async function outlineOf(text: string): Promise<string> {
+	try {
+		const [tree, calls, unused] = await Promise.all([session.scratchTree(text), session.scratchCalls(text), strictly(text, new Set(["unused_variable"])).catch(() => [])]);
+		return procedureOutline(procedureSpans(tree), calls, unused);
+	} catch {
+		return "";
+	}
+}
+
 export function prompt(
 	step: (typeof STEPS)[number],
 	index: number,
@@ -387,7 +403,7 @@ export function prompt(
 	found?: string,
 	workContext?: string,
 	ws?: Workspace | null,
-	extra?: { baselineDiagnostics?: string; skillFallback?: string },
+	extra?: { baselineDiagnostics?: string; skillFallback?: string; outline?: string; places?: boolean; changes?: string },
 ) {
 	return buildTidyPrompt({
 		step,
@@ -400,6 +416,9 @@ export function prompt(
 		workContext,
 		baselineDiagnostics: extra?.baselineDiagnostics,
 		skillFallback: extra?.skillFallback,
+		outline: extra?.outline,
+		places: extra?.places,
+		changes: extra?.changes,
 	});
 }
 
@@ -458,7 +477,7 @@ export function evaluateTidyChecks(
 }
 
 async function checks(before: string, after: string, commentsOnly: boolean, name = "text.ssl"): Promise<Check[]> {
-	const [a, b] = await Promise.all([session.analyze(before, name), session.analyze(after, name)]);
+	const [a, b] = await Promise.all([analyzeStrictly(before, name), analyzeStrictly(after, name)]);
 	return evaluateTidyChecks(a, b, before, after, commentsOnly);
 }
 
@@ -472,7 +491,11 @@ export function sameNote(a: string, b: string): boolean {
 }
 
 /** The note with a step's entry after it: what is saved with an accepted step, and what is shown for one that changes no code. */
-const noteWithEntry = (note: string, heading: string, entry: string) => `${note.replace(/\s*$/, "")}\n\n## ${heading} (${localDay()})\n\n${entry.trim()}\n`;
+export function noteWithEntry(note: string, heading: string, entry: string): string {
+	// The entry goes under a heading of its own here: one that the agent wrote over it said the same again.
+	const said = entry.trim().replace(/^(?:#{1,6} .*\n\s*)+/, "");
+	return `${note.replace(/\s*$/, "")}\n\n## ${heading} (${localDay()})\n\n${said}\n`;
+}
 
 async function appendToNote(
 	path: string,
@@ -488,6 +511,9 @@ async function appendToNote(
 	await writeNoteFile(target, noteWithEntry(note, heading, entry), false, undefined, stillActive);
 	return !stillActive || stillActive();
 }
+
+/** A script up to this many lines is asked for whole: that is as quick, and there is nothing to place. */
+const WHOLE_LINES = 60;
 
 /** Runs one step. Whatever goes wrong, the step ends in a state it can be run again from. */
 export async function runStep(index: number) {
@@ -599,6 +625,11 @@ export async function runStep(index: number) {
 				return notify("Run the context step first: the later steps rely on its note.");
 			}
 			const text = doc.model.getValue();
+			// Asked to prove changes that nobody made, a model made some up.
+			if (step.kind === "report" && sameNote(textAtStart, text)) {
+				mark("unchanged");
+				return notify("Nothing was changed since this tidy began, so there is nothing to verify.");
+			}
 			const found = step.kind === "note" ? await callers(path, doc.model, pinnedRoot, pinnedWs) : undefined;
 			if (mine !== generation || !stillSameWorkspace()) return;
 			const baselineSnap = await session.analyze(text, baseName(path)).catch(() => null);
@@ -612,6 +643,8 @@ export async function runStep(index: number) {
 				(baselineSnap && !baselineSnap.timedOut
 					? `LIVE STARLIMS-LSP DIAGNOSTICS FOR ${rel(path, pinnedRoot, pinnedWs)}: 0 errors, 0 warnings.`
 					: "");
+			const outline = await outlineOf(text);
+			if (mine !== generation || !stillSameWorkspace()) return;
 			const rawSkills = await backend.agent("skills", []).catch(() => []);
 			if (mine !== generation || !stillSameWorkspace()) return;
 			const loadedSkills = Array.isArray(rawSkills)
@@ -629,22 +662,41 @@ export async function runStep(index: number) {
 			// Only attach governing ticket context on Step 0 (Context) using this script's actual linked ticket — never an unrelated active ticket!
 			const ownerRoot = folderForPath(path, pinnedWs)?.path ?? pinnedRoot;
 			const scriptTicket = index === 0 ? ticketForFile(docs(), path, ownerRoot) : "";
-			const work = scriptTicket ? await workPrompt(scriptTicket, { specs: false }).catch(() => null) : null;
+			const work = scriptTicket ? await workPrompt(scriptTicket, { specs: false, budget: budgetNow() }).catch(() => null) : null;
 			if (mine !== generation || !stillSameWorkspace()) return;
-			const reply = await ask(
+			const asking = (places: boolean) => ask(
 				prompt(step, index, path, pinnedRoot, text, note, found, work?.text, pinnedWs, {
 					baselineDiagnostics: baselineDiagnostics || undefined,
 					skillFallback,
+					outline: outline || undefined,
+					places,
+					changes: step.kind === "report" ? changedLines(textAtStart, text) : undefined,
 				}),
 				{
 					title: `Tidy ${step.title}: ${rel(path, pinnedRoot, pinnedWs)}`,
 					...(hasSkill ? { skills: [step.skill] } : {}),
 					show: `Tidy step ${index + 1}, ${step.title.toLowerCase()}: ${rel(path, pinnedRoot, pinnedWs)}`,
 					toolLimit: 4,
+					variant: checkedTurnLevel(),
 					channel: "automation",
 				},
 			);
+			// Writing out a long script to change a few of its lines takes a minute, and is a chance to change others.
+			const places = step.kind === "code" && text.split("\n").length > WHOLE_LINES;
+			let reply = await asking(places);
 			if (mine !== generation || !stillSameWorkspace()) return;
+			let edited = reply?.outcome === "succeeded" && step.kind === "code" ? editsIn(text, reply.text) : undefined;
+			if (edited === null || (places && edited === undefined && reply?.outcome === "succeeded" && !isExplicitUnchanged(reply.text))) {
+				log(`${step.title}: the reply has no edits that can be made in the script as it is. Asking for the whole script instead.`, "agent", "info");
+				// The step was begun as one turn: a second one that may cost money is asked for.
+				if (!(await createPaidTurnGuard(`${step.title} again, for the whole script`, 1, () => mine === generation && stillSameWorkspace())(1))) {
+					if (mine !== generation || !stillSameWorkspace()) return;
+					return mark("failed", "The reply has no edits that can be made in the script as it is, and the whole script was not asked for. Try again.");
+				}
+				reply = await asking(false);
+				if (mine !== generation || !stillSameWorkspace()) return;
+				edited = undefined;
+			}
 			if (!reply) return mark("failed", "The request did not go through: see Output → Agent for details.");
 			if (reply.outcome !== "succeeded") return mark("failed", reply.outcome === "interrupted" ? `Stopped before it finished${reply.error ? `: ${reply.error}` : "."}` : `The reply ${reply.outcome === "timeout" ? "timed out" : "failed"}${reply.error ? `: ${reply.error}` : "."}`);
 			const markdown = fenced(reply.text, "markdown").join("\n\n") || (step.kind === "code" ? "" : reply.text.trim());
@@ -663,9 +715,12 @@ export async function runStep(index: number) {
 				return proposeNote(`Tidy ${index + 1}/6 ${step.title}`, current, proposed, `Accepting saves the right side as the context note, ${relativeTo(pinnedRoot, targetNote)}.`, { accepted: "accepted", rejected: "rejected" });
 			}
 
-			const code = pickPrimarySslBlock(fenced(reply.text, "ssl"), text);
-			if (!code) {
-				if (isExplicitUnchanged(reply.text)) {
+			// A reply that says nothing changes may quote the code it means: that is no script.
+			const code = edited ?? (isExplicitUnchanged(reply.text) ? undefined : pickPrimarySslBlock(fenced(reply.text, "ssl"), text));
+			// The script written out as it is: it was put up for a review in which no lines differ.
+			const asItWas = code !== undefined && sameNote(code, text);
+			if (!code || asItWas) {
+				if (asItWas || isExplicitUnchanged(reply.text)) {
 					log(`${step.title}: no changes proposed (UNCHANGED).`, "agent", "info");
 					if (!markdown.trim()) return mark("unchanged");
 					// The step's entry for the note is the agent's words as much as its code is. It was added to the note's
@@ -697,6 +752,7 @@ export async function runStep(index: number) {
 				language: "ssl",
 				checks: stepChecks,
 				note: markdown || undefined,
+				noteTitle: "What the agent says it changed (goes into the context note)",
 				disableQuickFix: Boolean(step.commentsOnly),
 				onRefreshChecks: async (nextText) => ({
 					checks: await checks(text, nextText, Boolean(step.commentsOnly), baseName(path)),

@@ -315,7 +315,7 @@ function patienceLisAnchors(a: readonly string[], b: readonly string[], a0: numb
 }
 
 /** Exact LCS index pairs for two string arrays, with common-prefix/suffix trimming and size guard. */
-function lcsAnchors(a: readonly string[], b: readonly string[], maxCells = 200_000): [number, number][] {
+export function lcsAnchors(a: readonly string[], b: readonly string[], maxCells = 200_000): [number, number][] {
 	let start = 0;
 	let endA = a.length;
 	let endB = b.length;

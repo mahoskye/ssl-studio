@@ -3,6 +3,7 @@
 // Right: view-appropriate essentials only (hides text/JSON metadata in visual modes;
 // keeps encoding, LF/CRLF, cursor, and clickable Language Mode selector in code/text views).
 import { Icon } from "./Icon";
+import { NoticeBell } from "./Notices";
 import { createEffect, createMemo, createSignal, Show } from "solid-js";
 import { createAsyncQuery } from "./asyncQuery";
 import { placeAnchoredMenu } from "../shared/contextMenu";
@@ -617,6 +618,7 @@ export function StatusBar() {
 					</Show>
 				)}
 			</Show>
+			<NoticeBell />
 		</footer>
 	);
 }

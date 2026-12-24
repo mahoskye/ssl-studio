@@ -493,6 +493,9 @@ export type SettingsScope = "user" | "workspace" | "folder";
 /** What to change in one settings file. A value of null takes the setting out of that file. */
 export type SettingsPatch = { [K in keyof Settings]?: Settings[K] | null };
 
+/** A finding of the language server's strict check. `severity` is counted as in the editor: 1 is an error, 2 a warning. */
+export type StrictFinding = { code: string; severity: number; message: string; line: number };
+
 export type LspState = { state: "starting" | "running" | "restarting" | "stopped" | "failed"; message?: string };
 
 export interface BackendApi {
@@ -735,6 +738,10 @@ export interface BackendApi {
 	catalogFiles(area: "tests" | "code"): Promise<string[] | null>;
 	/** The first thing that keeps a text from being TOML, and where (from 1); null when it reads. */
 	tomlProblem(text: string): Promise<{ message: string; line: number; column: number } | null>;
+	/** What the language server's strict check says of an SSL text; null when it gave no answer. */
+	strictFindings(text: string): Promise<StrictFinding[] | null>;
+	/** Every function of SSL with its parameters, in one line, from the language server; null when it gave none. */
+	sslFunctions(): Promise<string | null>;
 	/** Formats a non-SSL document (SQL, JavaScript, TypeScript, HTML, CSS, XML/XFD, JSON, YAML, Markdown). */
 	formatDocument(request: FormatDocumentRequest): Promise<FormatDocumentResult>;
 	/** The links in the workspace's Markdown documents that lead to this file, or into this folder. */
@@ -878,7 +885,16 @@ export type BackendEvents = {
 	agentThreadsChanged: { workspaceId: string; action: "save" | "pin" | "delete" | "clear" | "import"; threadId?: string };
 };
 
-export type AgentModel = { providerID: string; id: string; name: string; local: boolean; tools: boolean; variants: string[] };
+export type AgentModel = {
+	providerID: string;
+	id: string;
+	name: string;
+	local: boolean;
+	tools: boolean;
+	variants: string[];
+	/** How many tokens the model holds, when opencode says (ADR 0073). */
+	context?: number;
+};
 export type AgentServerMode = "private" | "service" | "remote";
 export type AgentStatus = {
 	state: "off" | "starting" | "ready" | "failed";
@@ -936,7 +952,8 @@ export type AgentReply = {
 	text: string;
 	reasoning?: string;
 	outcome: "succeeded" | "failed" | "interrupted" | "timeout";
-	tokens?: { input: number; output: number };
+	/** `cached` is the part of the prompt a server took from its cache or put there. It is not in `input`. */
+	tokens?: { input: number; output: number; cached?: number };
 	cost?: number;
 	error?: string;
 	/** Tool name that triggered the unguarded-tools guard and aborted the session (Q5). */

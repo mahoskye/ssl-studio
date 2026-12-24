@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { printSpec, type SpecUnit } from "../src/view/plan/assist";
-import { assembleScript, proceduresInPlace, judgeUnit, newRun, nextUnit, nodeStatuses, overBudget, patternsFrom, placeholderIn, questionIn, readSpecFile, requiredCalls, retryPrompt, reviewPrompt, scriptOf, unbuiltNodes, unitPrompt, type BuildUnit, type Judged } from "../src/view/plan/build";
+import { blocksInPlace, longAsScript, linesInPlace, assembleScript, proceduresInPlace, judgeUnit, namedByOpinion, newRun, sendBackWith, nextUnit, nodeStatuses, opinionIn, overBudget, patternsFrom, placeholderIn, questionIn, readSpecFile, requiredCalls, retryPrompt, reviewPrompt, scriptOf, unbuiltNodes, unitPrompt, type BuildUnit, type Judged } from "../src/view/plan/build";
 import type { Plan } from "../src/view/plan/model";
 
 const plan = (): Plan => ({
@@ -56,6 +56,10 @@ describe("the judge, on what went wrong in the spike", () => {
 	test("words that only look alike do not", () => {
 		expect(placeholderIn("sStubborn := 1;\n/* Mark the sample released;")).toBeNull();
 		expect(placeholderIn("nTodo := 1;")).toBeNull();
+		// What a small model really wrote in place of reading a column.
+		expect(placeholderIn("/* For now, using a dummy to ensure structure;")).toContain("dummy");
+		expect(placeholderIn("/* The priority would come from the sample table;")).toContain("would come from");
+		expect(placeholderIn("nDummyRows := 1;\n/* The date came from the order;")).toBeNull();
 	});
 	test("a call to something that exists nowhere fails", () => {
 		const edges = [{ from: "Release", target: "UpdateSampleStatus", resolved: false }];
@@ -212,7 +216,7 @@ describe("prompts", () => {
 	const unit: BuildUnit = { ...units()[1]!, status: "pending", attempts: 0 };
 	test("a unit's carries its steps, notes, what you decided, and what exists", () => {
 		const text = unitPrompt(plan(), "THE SPEC TEXT", { ...unit, nodes: ["n3"] }, [{ ...units()[0]!, status: "passed", attempts: 1 }], "CALLABLE");
-		for (const part of ["PLAN STAGE: build Notify", "Mark released (Inside a transaction.)", "Which table? SAMPLES", "THE SPEC TEXT", "Mark(sId)", "CALLABLE", "no placeholder"]) expect(text).toContain(part);
+		for (const part of ["YOUR TASK: build Notify", "Mark released (Inside a transaction.)", "Which table? SAMPLES", "THE SPEC TEXT", "Mark(sId)", "CALLABLE", "no placeholder"]) expect(text).toContain(part);
 	});
 	test("carries your answer and your reason when there are some", () => {
 		const text = unitPrompt(plan(), "s", { ...unit, question: "How?", answer: "By email", feedback: "Too long" }, [], "c");
@@ -297,5 +301,112 @@ describe("a procedure that comes back from the agent alone", () => {
 		expect(proceduresInPlace(entry, [{ kind: "assignment", range: at(0, 0) }, { kind: "procedure", name: "A", range: at(2, 4) }], alone, [{ kind: "procedure", name: "A", range: at(0, 2) }])).toBe(entry.replace("RETURN 1", "RETURN 2"));
 		expect(proceduresInPlace(script, tree, ":PROCEDURE C;\n:ENDPROC;", [{ kind: "procedure", name: "C", range: at(0, 1) }])).toBeNull();
 		expect(proceduresInPlace(script, tree, ":DECLARE x;\n:PROCEDURE A;\n:ENDPROC;", [{ kind: "statement", range: at(0, 0) }, { kind: "procedure", name: "A", range: at(1, 2) }])).toBeNull();
+	});
+});
+
+describe("reworking what the second opinion names", () => {
+	const passed = (name: string): BuildUnit => ({ name, status: "passed", code: `:PROCEDURE ${name};\n:RETURN 1;\n:ENDPROC;`, attempts: 1 });
+	const run = (review?: string) => {
+		const r = newRun({ hash: "h", model: "m", prints: {} }, [], []);
+		r.units = [passed("OpenJob"), passed("CloseJob"), { ...passed("Open"), status: "stuck" }];
+		r.status = "built";
+		r.reviewOf = "x";
+		if (review) r.review = review;
+		return r;
+	};
+
+	test("only passed units named whole are sent back, and none that is in its script already", () => {
+		expect(namedByOpinion(run("`openjob` stores the day as a number. Open is fine.")).map((u) => u.name)).toEqual(["OpenJob"]);
+		expect(namedByOpinion(run("OpenJobs is a table."))).toEqual([]);
+		expect(namedByOpinion(run())).toEqual([]);
+		expect(namedByOpinion(run("OpenJob, CloseJob"), (u) => u.name === "OpenJob").map((u) => u.name)).toEqual(["CloseJob"]);
+	});
+
+	test("a unit sent back takes the opinion and its own code along, and the opinion is asked for again", () => {
+		const r = run("CloseJob closes at the wrong time.");
+		sendBackWith(r, namedByOpinion(r));
+		const [open, close] = r.units;
+		expect(open!.status).toBe("passed");
+		expect(close).toMatchObject({ status: "pending", opinion: "CloseJob closes at the wrong time." });
+		expect(close!.code).toBeUndefined();
+		expect(r.status).toBe("stopped");
+		expect(r.review).toBeUndefined();
+		expect(r.reviewOf).toBeUndefined();
+		const text = unitPrompt(plan(), "s", close!, [], "c");
+		expect(text).toContain("may be wrong. Put right what concerns CloseJob");
+		expect(text).toContain("THE LAST VERSION:\n```ssl\n:PROCEDURE CloseJob;");
+	});
+
+	test("a rejected unit is shown the version that was rejected", () => {
+		const text = unitPrompt(plan(), "s", { ...passed("CloseJob"), status: "pending", feedback: "Too long", draft: ":PROCEDURE CloseJob;" }, [], "c");
+		expect(text).toContain("REJECTED THE LAST VERSION: Too long");
+		expect(text).toContain("THE LAST VERSION:\n```ssl\n:PROCEDURE CloseJob;");
+	});
+});
+
+describe("what is kept of a second opinion", () => {
+	test("the faults, without the walk through the chart", () => {
+		expect(opinionIn("Read the limits: done.\n<<<FAULTS\n- OpenJob: stores the day as a number.\n>>>FAULTS")).toBe("- OpenJob: stores the day as a number.");
+	});
+	test("a line that finds the code right is left out, and with none left it says so", () => {
+		const reply = "<<<FAULTS\n- OpenJob: passes the day second. This is correct.\n- CloseJob: closes at Now().\n- SaveJob: takes four, but I cannot confirm this is wrong.\n>>>FAULTS";
+		expect(opinionIn(reply)).toBe("- CloseJob: closes at Now().");
+		expect(opinionIn("<<<FAULTS\n- OpenJob: the order matches, which is correct.\n>>>FAULTS")).toBe("I found nothing wrong.");
+	});
+	test("a reply without the block is kept whole", () => {
+		expect(opinionIn(" OpenJob looks wrong. ")).toBe("OpenJob looks wrong.");
+	});
+});
+
+describe("a reply that shows only the block it changed", () => {
+	const script = `:PROCEDURE A;\n    bOut := .F.;\n    :IF nA > 0;\n        x := 1;\n    :ELSE;\n\n        /* back in ;\n        n := n + 1;\n        :IF n > nMost;\n            nMost := n;\n            dStart := NIL;\n        :ENDIF;\n        bOut := .F.;\n    :ENDIF;\n:ENDPROC;\n\n:PROCEDURE B;\n    :IF nB > 0;\n        x := 2;\n    :ELSE;\n        x := 3;\n    :ENDIF;\n:ENDPROC;\n`;
+	const piece = `:ELSE;\n\n    /* back in ;\n    n := n + 1;\n    :IF n > nMost;\n        nMost := n;\n    :ENDIF;\n    dStart := NIL;\n    bOut := .F.;\n:ENDIF;\n`;
+
+	test("goes where its first and last lines stand, at their indent", () => {
+		const placed = linesInPlace(script, piece)!;
+		expect(placed).toBe(script.replace("            dStart := NIL;\n        :ENDIF;\n", "        :ENDIF;\n        dStart := NIL;\n"));
+		expect(linesInPlace(script.replaceAll("\n", "\r\n"), piece)).toBe(placed.replaceAll("\n", "\r\n"));
+	});
+
+	test("goes nowhere when they stand in two places or none, or when it leaves out most of what is between", () => {
+		expect(linesInPlace(script, ":IF nC > 0;\nx := 1;\n:ENDIF;")).toBeNull();
+		expect(linesInPlace(script + script, piece)).toBeNull();
+		expect(linesInPlace(script, ":PROCEDURE A;\n/* as it was ;\n:ENDPROC;")).toBeNull();
+		expect(linesInPlace(script, "n := n + 1;")).toBeNull();
+	});
+
+	test("several blocks go each to their own place, and a quote of what is wrong gives way to what comes after it", () => {
+		const wrong = ":IF n > nMost;\n    nMost := n;\n    dStart := NIL; /* wrong ;\n:ENDIF;";
+		const other = "    :IF nB > 0;\n        x := 20;\n    :ELSE;\n        x := 3;";
+		const asIs = "n := n + 1;";
+		const said = blocksInPlace(script, [], [wrong, asIs, piece, other, ":IF nZ;\ny := 1;\n:ENDIF;"].map((code) => ({ code, tree: [] })))!;
+		expect(said.text).toBe(linesInPlace(script, piece)!.replace("x := 2;", "x := 20;"));
+		// The quote of what is wrong has a comment the script has not, so it is named too: nothing goes missing without a word.
+		expect(said.left).toBe(2);
+		expect(blocksInPlace(script, [], [{ code: asIs, tree: [] }])).toBeNull();
+	});
+
+	test("two edits a few lines apart are both made, though each brings the lines between them", () => {
+		const lines = ["a := 1;", "b := 2;", "c := 3;", "d := 4;", "e := 5;", "f := 6;", "g := 7;", "h := 8;"];
+		const edit = (from: number, to: number, change: number) => ({ code: lines.slice(from, to).map((line, n) => (from + n === change ? line.replace(/\d/, "9") : line)).join("\n"), tree: [] });
+		const said = blocksInPlace(lines.join("\n"), [], [edit(0, 5, 2), edit(3, 8, 5)])!;
+		expect(said).toEqual({ text: lines.join("\n").replace("3", "9").replace("6", "9"), left: 0 });
+		// Lines put in before a line that another edit changes: both, in that order.
+		const put = blocksInPlace(lines.join("\n"), [], [{ code: "b := 2;\nnew := 0;\nc := 3;\nd := 4;", tree: [] }, edit(1, 5, 2)])!;
+		expect(put.text.split("\n").slice(1, 5)).toContain("c := 9;");
+	});
+
+	test("an edit whose lines stand in two places is said to be left out, and a quote is not", () => {
+		const twice = "x := 1;\ny := 2;\nz := 3;\nq := 0;\nx := 1;\ny := 2;\nz := 3;\nr := 0;\ns := 1;\nt := 2;";
+		const placed = "r := 0;\ns := 5;\nt := 2;";
+		expect(blocksInPlace(twice, [], [{ code: placed, tree: [] }, { code: "x := 1;\ny := 7;\nz := 3;", tree: [] }])!.left).toBe(1);
+		expect(blocksInPlace(twice, [], [{ code: placed, tree: [] }, { code: "x := 1;\ny := 2;", tree: [] }])!.left).toBe(0);
+	});
+
+	test("a few lines are not taken for a whole script that has no procedures", () => {
+		const nine = Array.from({ length: 9 }, (_, n) => `v${n} := ${n};`).join("\n");
+		expect(longAsScript(nine, ":DECLARE a, b, c;\nv0 := 1;\nv1 := 2;")).toBe(false);
+		expect(longAsScript(nine, `/* new;\n${nine}\nv9 := 9;`)).toBe(true);
+		expect(longAsScript("x := 1;\ny := 2;\nz := 3;", "x := 1;\nz := 3;")).toBe(true);
 	});
 });

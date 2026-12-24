@@ -516,7 +516,8 @@ export function substitutePromptArguments(template: string, rawArgs: string): st
 	if (!hasPlaceholders) {
 		return trimmedArgs ? `${template.trim()}\n\n${trimmedArgs}` : template.trim();
 	}
-	return template
+	// "Focus (optional): " with nothing after it asks for nothing: the line is left out.
+	return (trimmedArgs ? template : template.replace(/^[^\n]*\(optional\):[ \t]*\$ARGUMENTS[ \t]*\n+/gm, ""))
 		.replace(/\$ARGUMENTS\b/g, () => trimmedArgs)
 		.replace(/\$([1-9])\b/g, (_m, idxStr) => positional[Number(idxStr) - 1] ?? "")
 		.trim();

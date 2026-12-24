@@ -3,8 +3,9 @@
 // (test/agentPanel.test.ts). store.ts, tidy.ts and Agent.tsx supply the
 // dialogs, the toasts and the backend.
 import type { AgentPermissionProfile } from "../../shared/agentCustomizations";
+import { lcsAnchors } from "../../shared/markdownDiff";
 import { scanFencedBlocks, wrapInCodeFence } from "../../shared/markdownFences";
-import { SSL_ESSENTIALS_GUARDRAIL } from "../../shared/sslStarterPack";
+import { formatDiagnosticWithHint, SSL_ESSENTIALS_GUARDRAIL, type DiagnosticLike } from "../../shared/sslStarterPack";
 
 export const errorText = (e: unknown) => String((e as { message?: unknown } | null)?.message ?? e);
 
@@ -147,16 +148,30 @@ function fenceLangFor(file: string): string {
  * code it is about. Adapts tool/edit framing to the active persona's
  * execution profile (`sandbox` default, `read-only`, or `interactive`; ADR 0058).
  */
+const WITH_READING_TOOLS = [
+	"You have tools for this project: editor_read, editor_search and editor_check. You cannot change files. What is written above is as it is now: read only what is not there.",
+];
+
+/** How the agent works on the project with the app's tools (ADR 0076). Whole scripts in the conversation were what this did away with. */
+const WITH_EDITOR_TOOLS = [
+	"You have tools for this project: editor_read, editor_search, editor_edit, editor_create and editor_check. What is written above is as it is now: read only what is not there.",
+	"If code is to change, or a file is to be made, call editor_edit or editor_create at once: no code and no analysis in your answer before or after it. Where the tool's answer names something that your change broke, put it right with another edit. Rename nothing, and change no other line than what is asked needs. Then say in one to three sentences what is different now, without the code: the user sees it in the editor.",
+	"If the user asks a question, answer it and change nothing.",
+];
+
 export function composeQuestion(
 	question: string,
-	code?: { file: string; label: string; code: string } | null,
+	code?: { file: string; label: string; code: string; calledAs?: string } | null,
 	work?: string,
-	options?: { permissionProfile?: AgentPermissionProfile },
+	options?: { permissionProfile?: AgentPermissionProfile; editorTools?: boolean },
 ): string {
 	const profile: AgentPermissionProfile = options?.permissionProfile ?? "sandbox";
 	const parts = [...(work ? [work, "", "THE QUESTION:"] : []), question];
 	if (code) parts.push("", `About this code from ${code.file}, ${code.label}:`, wrapInCodeFence(code.code, fenceLangFor(code.file)));
-	if (profile === "read-only") {
+	if (code?.calledAs) parts.push("", code.calledAs);
+	if (options?.editorTools) {
+		parts.push("", ...(profile === "read-only" ? WITH_READING_TOOLS : WITH_EDITOR_TOOLS), "Do what is asked and nothing beside it. Begin with the answer itself, not with how you will go about it.");
+	} else if (profile === "read-only") {
 		parts.push(
 			"",
 			"You are in read-only mode in SSL Studio: you can read and search workspace files to verify facts, but you cannot edit files or run shell commands. When proposing edits, return one complete fenced code block or a single-file unified diff for Review diff.",
@@ -170,6 +185,12 @@ export function composeQuestion(
 		parts.push(
 			"",
 			`You cannot read files in this session; answer from ${code && work ? "the code and the documents above" : code ? "the code above" : "the documents above"}.`,
+			"Do what is asked and nothing beside it: no code that was not asked for. Begin with the answer itself, not with how you will go about it.",
+		);
+		// What the review goes by to put a block in its place (`blocksInPlace`). A whole procedure for one moved line
+		// took a local model twice as long to write.
+		if (!code || /\.(?:ssl|srvscr|ds)$/i.test(code.file)) parts.push(
+			"If you change code, show each changed place once, in a ```ssl block of its own that begins and ends with two unchanged lines, copied exactly: the app puts it where those lines stand. A new script is written whole in one ```ssl block, under a line `New file: ` with its path. Quote other code `inline`.",
 		);
 	}
 	return parts.join("\n");
@@ -220,6 +241,144 @@ export function buildReviewFixPrompt(input: {
 }
 
 /** Pure Tidy prompt builder (shared by `tidy.ts` and unit tests with zero Monaco/DOM dependency; ADR 0058). */
+const VERIFY_REPLY = [
+	"Reply with the verification report in one ```markdown block, in exactly this form and no longer:",
+	"Result: holds (or: needs correction)",
+	"- `<procedure, or script body>`: <what the diff shows was changed> - holds (or: restore, or: needs correction) - <the path you followed to know it>",
+	"Tests: <the tests that a change touches, or the one case worth adding, or none>",
+	"Left to decide: <a question only the user can answer, or none>",
+	"Write one \"-\" line for each change in the diff, of 40 words at most. For a removed check, name the input that would have met it and say what happens to that input now. What a database call, a file or another script gives back can be NIL: when the last check of such a value was removed, the change is \"restore\", whatever the log says. A value that the note calls guaranteed by callers needs no check. The diff is all that was changed: a change that only the note's log names was made earlier or not at all, so leave it out. SSL Studio has checked the findings, the call targets and the public names itself: do not repeat them. This form takes the place of the report that the skill describes.",
+].join("\n");
+
+/** The lines two texts differ in, each stretch under where it stands in the later one, with a line of what is around it. */
+export function changedLines(before: string, after: string): string {
+	const [a, b] = [before.split(/\r?\n/), after.split(/\r?\n/)];
+	const out: string[] = [];
+	let [i, j] = [0, 0];
+	for (const [x, y] of [...lcsAnchors(a, b), [a.length, b.length] as const]) {
+		if (x > i || y > j) {
+			out.push(`@@ line ${j + 1} @@`, ...(j ? [`  ${b[j - 1]}`] : []), ...a.slice(i, x).map((line) => `- ${line}`), ...b.slice(j, y).map((line) => `+ ${line}`), ...(y < b.length ? [`  ${b[y]}`] : []));
+		}
+		[i, j] = [x + 1, y + 1];
+	}
+	return out.join("\n");
+}
+
+const EDITS_FORM = [
+	"<<<<<<< SEARCH",
+	"the lines as they stand in it now, copied exactly",
+	"=======",
+	"the lines that take their place (none, to remove them)",
+	">>>>>>> REPLACE",
+	"SSL Studio finds the SEARCH lines and puts the others there, so they must stand in it once: where they do not, add the line above or below to both parts. Keep each edit small, but take whole lines and never shorten with \"...\". The edits do not overlap.",
+];
+const EDITS_REPLY = [
+	"Do not write out the file. Reply with one edit for each place this step changes, all in one ```ssl block, in exactly this form:",
+	...EDITS_FORM,
+	"When nothing should change, reply with the single word UNCHANGED instead of the edits.",
+	"Then this step's change-log entry for the context note in one ```markdown block, and nothing else. This form takes the place of the complete file that the skill asks for.",
+].join("\n");
+
+/** Asks for the findings in a script to be put right, as edits: a turn of seconds, where writing it again takes a minute. */
+/** `functions`: every function there is (`sslFunctions`), for a finding of one that there is not. */
+export function mendPrompt(code: string, findings: readonly DiagnosticLike[], functions?: string | null): string {
+	const lines = code.split(/\r?\n/);
+	return [
+		"The language server found faults in this SSL script. Put right what it names, and change nothing else.",
+		"",
+		"```ssl",
+		code.trimEnd(),
+		"```",
+		"",
+		"WHAT IT FOUND:",
+		// Of a function that is not there, the hint says how to call a script. With the functions to choose from it leads astray.
+		...findings.slice(0, 25).map((f) => `- ${functions && f.code === "direct_procedure_call" ? `ERROR Line ${f.line}: SSL has no function ${/'[^']+'/.exec(f.message)?.[0] ?? "of this name"}` : formatDiagnosticWithHint(f)}\n  the line: ${lines[f.line - 1]?.trim() ?? ""}`),
+		"",
+		...(functions ? [`THE FUNCTIONS OF SSL (? marks what may be left out). There are no others. In the place of a name that is not known, put the one of these that does the same, with its parameters in this order. Do not turn it into an ExecFunction or a DoProc: the script or procedure that would call is not there either.\n${functions}`, ""] : []),
+		SSL_ESSENTIALS_GUARDRAIL,
+		"",
+		"YOUR TASK: Reply with one edit for each place that has to change, all in one ```ssl block and nothing else, in exactly this form:",
+		...EDITS_FORM,
+		"A comment that ends with */ swallows the code below it, and then a :ENDIF or :NEXT further down is said to be stray. Take the */ away and put a semicolon in its place, so that `/* get the rows */` becomes `/* get the rows;`, and leave the block as it is. A name that nothing declares is added to the :DECLARE of the procedure, or the script body, that it stands in. A :DECLARE takes names only: an array of n rows is made on a line of its own, `aRows := ArrayNew(n);`.",
+	].join("\n");
+}
+
+/**
+ * The lines at which a passage stands, none when it does not; null for a passage with nothing in it. Empty lines around
+ * both sides are taken off them, and a line that stays is left as the file has it.
+ */
+function placesOf(ours: readonly string[], search: string[], put: string[]): number[] | null {
+	// Empty lines around the searched ones say nothing of where they stand.
+	while (search.length && !search[0]!.trim() && !(put[0] ?? "").trim()) search.shift(), put.shift();
+	while (search.length && !search.at(-1)!.trim() && !(put.at(-1) ?? "").trim()) search.pop(), put.pop();
+	if (!search.some((line) => line.trim())) return null;
+	const where = (as: (line: string) => string) => ours.flatMap((_, n) => (search.every((line, k) => ours[n + k] !== undefined && as(ours[n + k]!) === as(line)) ? [n] : []));
+	// Copied with other margins, the place is as clear.
+	for (const as of [(line: string) => line.trimEnd(), (line: string) => line.trim()]) {
+		const places = where(as);
+		if (!places.length) continue;
+		const kept = new Map(search.map((line, k) => [as(line), ours[places[0]! + k]!]));
+		for (const [k, line] of put.entries()) put[k] = kept.get(as(line)) ?? line;
+		return places;
+	}
+	return [];
+}
+
+/** A text with one passage of whole lines in the place of another, or how many places that has when it is not one. */
+export function passageReplaced(text: string, from: string, to: string): string | number {
+	const ours = text.split("\n");
+	const [search, put] = [from.split("\n"), to.split("\n")];
+	const places = placesOf(ours, search, put) ?? [];
+	if (places.length !== 1) return places.length;
+	// Nothing comes in its place: its lines go, and leave no empty one.
+	ours.splice(places[0]!, search.length, ...(put.length === 1 && !put[0] ? [] : put));
+	return ours.join("\n");
+}
+
+/**
+ * A text with the edits of a reply made in it (`EDITS_REPLY`). Undefined when the reply has none. Null when one cannot be
+ * made, since its lines stand nowhere, or in more than one place, or another edit has them: half of a step is not the step.
+ * `partly`, for faults put right each by itself and looked for again: an edit with no place is left out, and one with
+ * several is made in each, since lines that read the same have the same fault.
+ */
+export function editsIn(text: string, reply: string, partly = false): string | null | undefined {
+	const [ours, theirs] = [text.split(/\r?\n/), reply.split(/\r?\n/)];
+	const made: { from: number; to: number; put: string[] }[] = [];
+	for (let at = 0; at < theirs.length; at++) {
+		if (!/^<{5,}\s*SEARCH\s*$/.test(theirs[at]!)) continue;
+		const middle = theirs.findIndex((line, n) => n > at && /^={5,}\s*$/.test(line));
+		const end = theirs.findIndex((line, n) => n > middle && /^>{5,}\s*REPLACE\s*$/.test(line));
+		if (middle < 0 || end < 0) return null;
+		const [search, put] = [theirs.slice(at + 1, middle), theirs.slice(middle + 1, end)];
+		const places = placesOf(ours, search, put);
+		if (!places) {
+			if (partly) continue;
+			return null;
+		}
+		const taken = (from: number) => made.some((other) => from <= other.to && other.from < from + search.length);
+		if (!partly && (places.length !== 1 || taken(places[0]!))) return null;
+		for (const from of places) if (!taken(from)) made.push({ from, to: from + search.length - 1, put });
+		at = end;
+	}
+	if (!made.length) return undefined;
+	for (const { from, to, put } of made.toSorted((a, b) => b.from - a.from)) ours.splice(from, to - from + 1, ...put);
+	return ours.join(text.includes("\r\n") ? "\r\n" : "\n");
+}
+
+/**
+ * Where a script's procedures stand and which of its lines call them, as the language server has it. A model that is
+ * asked for these counts the lines itself, and is wrong: `GetLimits` "called at line 14" was called at 34.
+ */
+export function procedureOutline(spans: readonly { name: string; startLine: number; endLine: number }[], calls: readonly { target: string; line?: number }[], unused: readonly { message: string; line: number }[] = []): string {
+	const idle = unused.length ? [`NEVER USED IN THIS FILE (from the language server): ${unused.map((f) => `${f.message.replace(/\.$/, "")} (line ${f.line})`).join("; ")}.`] : [];
+	if (!spans.length) return idle.join("\n");
+	const rows = spans.map((span) => {
+		const lines = calls.filter((call) => call.line && call.target.toLowerCase().split(".").at(-1) === span.name.toLowerCase()).map((call) => call.line!);
+		return `- ${span.name}: lines ${span.startLine + 1}-${span.endLine + 1}, ${lines.length ? `called in this file at ${lines.length === 1 ? "line" : "lines"} ${lines.toSorted((a, b) => a - b).join(", ")}` : "not called in this file"}`;
+	});
+	return ["PROCEDURES OF THIS FILE (from the language server; take line numbers from here, do not count them):", ...rows, ...idle].join("\n");
+}
+
 export function buildTidyPrompt(input: {
 	step: { skill: string; title: string; kind: "note" | "code" | "report" };
 	index: number;
@@ -227,6 +386,11 @@ export function buildTidyPrompt(input: {
 	noteRel: string;
 	text: string;
 	note: string | null;
+	outline?: string;
+	/** What the steps before this one changed (`changedLines`), for the step that verifies them. */
+	changes?: string;
+	/** Ask for the changed places of the script only (`editsIn`), not for all of it. */
+	places?: boolean;
 	found?: string;
 	workContext?: string;
 	baselineDiagnostics?: string;
@@ -236,23 +400,31 @@ export function buildTidyPrompt(input: {
 		input.step.kind === "note"
 			? "Reply with the complete context note in one ```markdown block, and nothing else."
 			: input.step.kind === "code"
-				? "Reply with the whole file after this step's changes in one ```ssl block (or the single word UNCHANGED when nothing should change), then this step's change-log entry for the context note in one ```markdown block."
-				: "Reply with the verification report in one ```markdown block.";
+				? input.places
+					? EDITS_REPLY
+					: "Reply with the whole file after this step's changes in one ```ssl block (or the single word UNCHANGED when nothing should change), then this step's change-log entry for the context note in one ```markdown block."
+				: VERIFY_REPLY;
+	// What the steps share comes first and the step last: a server that keeps the start of a prompt reads the file once
+	// for all of them, and the model has what it is to do in front of it when it begins to write.
 	return [
-		`Run step ${input.index + 1} of 6 of the SSL cleanup sequence (skill ${input.step.skill}) on the file below.`,
+		"This is one step of the SSL cleanup sequence on the file below. The step is at the end.",
 		"You are inside SSL Studio. In this session you cannot read, search or write files: everything the step needs is below, and SSL Studio will save what you return after the user reviews it. Work only from this message.",
-		reply,
-		...(input.skillFallback ? ["", input.skillFallback] : []),
-		...(input.step.kind === "code" ? ["", SSL_ESSENTIALS_GUARDRAIL] : []),
 		"",
 		`FILE ${input.fileRel} (${input.text.split("\n").length} lines, complete):`,
 		"```ssl",
 		input.text,
 		"```",
-		...(input.baselineDiagnostics ? ["", input.baselineDiagnostics] : []),
-		...(input.note ? ["", `CONTEXT NOTE ${input.noteRel}:`, "```markdown", input.note, "```"] : []),
-		...(input.found ? ["", "CALLERS SSL Studio found (language server references, and a text search for the script name; scope: the open workspace):", "```", input.found, "```"] : []),
+		...(input.outline ? ["", input.outline] : []),
 		...(input.workContext ? ["", input.workContext] : []),
+		...(input.found ? ["", "CALLERS SSL Studio found (language server references, and a text search for the script name; scope: the open workspace):", "```", input.found, "```"] : []),
+		...(input.baselineDiagnostics ? ["", input.baselineDiagnostics] : []),
+		...(input.changes ? ["", "WHAT THE SEQUENCE CHANGED (- as it was, + as it is now; this is all of it):", "```diff", input.changes, "```"] : []),
+		...(input.note ? ["", `CONTEXT NOTE ${input.noteRel}:`, "```markdown", input.note, "```"] : []),
+		...(input.step.kind === "code" ? ["", SSL_ESSENTIALS_GUARDRAIL] : []),
+		...(input.skillFallback ? ["", input.skillFallback] : []),
+		"",
+		`YOUR TASK: Run step ${input.index + 1} of 6 of the SSL cleanup sequence (skill ${input.step.skill}) on ${input.fileRel}, and nothing of the other steps.`,
+		reply,
 	].join("\n");
 }
 
@@ -283,6 +455,37 @@ export function cutNote(cut: boolean, kept: boolean): string | null {
 }
 
 export const NOT_SENT = "Not sent: the agent is still working on the last request. Your question is kept here. Send it when the reply ends, or stop the reply.";
+
+/** The project's scripts by path, those beside the open one first, in as many lines as fit. */
+export function scriptsSaid(paths: readonly string[], open: string, most: number): string {
+	const folder = open.slice(0, open.lastIndexOf("/") + 1);
+	const near = (path: string) => Number(Boolean(folder) && path.startsWith(folder));
+	const said: string[] = [];
+	let used = 0;
+	for (const path of paths.toSorted((a, b) => near(b) - near(a) || a.localeCompare(b))) {
+		if ((used += path.length + 3) > most) break;
+		said.push(`- ${path}`);
+	}
+	const more = paths.length - said.length;
+	return ["THE PROJECT'S SCRIPTS AND DATA SOURCES. Name none that is not here, unless you say that it is still to be written:", ...said, ...(more ? [`- … and ${more} more, not listed`] : [])].join("\n");
+}
+
+/** The command a question begins with (`/name and what is said to it`), by its name in small letters; what is said may run over lines. */
+export function typedCommand(question: string): { name: string; args: string } | null {
+	const [, name, args] = /^\/([A-Za-z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(question.trim()) ?? [];
+	return name ? { name: name.toLowerCase(), args: (args ?? "").trim() } : null;
+}
+
+/** How far from the end still counts as at the end. */
+const NEAR_END = 24;
+/**
+ * Whether the conversation goes on following its end after a scroll event. Only scrolling up lets go of it: the event
+ * comes after the fact, and a conversation that grew in between is far from its end without anybody having scrolled.
+ */
+export function followsEnd(at: { scrollTop: number; scrollHeight: number; clientHeight: number }, was: { pinned: boolean; top: number }): { pinned: boolean; top: number } {
+	const atEnd = at.scrollHeight - at.scrollTop - at.clientHeight < NEAR_END;
+	return { pinned: atEnd || (was.pinned && at.scrollTop >= was.top), top: at.scrollTop };
+}
 
 /** What Send does with the draft. The draft is cleared only when it goes out. */
 export function composerSend(draft: string, busy: boolean): { send: string | null; draft: string; why?: string } {
@@ -412,6 +615,26 @@ export type FencedBlock = { lang: string; code: string };
  * newlines, so real leading/trailing blank lines inside a block (including blank
  * diff context lines) are preserved intact.
  */
+/** A script a reply writes as a new file: the path it names, and the block under it. */
+export type NewFile = { path: string; code: string };
+
+/** The new files of a reply (`New file: ` with a path, over a block), and the reply without them, which is what is left to change in the open script. */
+export function newFilesIn(reply: string): { files: NewFile[]; rest: string } {
+	const lines = reply.replace(/\r\n/g, "\n").split("\n");
+	const files: NewFile[] = [];
+	const taken = new Set<number>();
+	for (const block of scanFencedBlocks(reply)) {
+		let at = block.startLine - 1;
+		while (at >= 0 && !lines[at]!.trim()) at--;
+		const path = /^[\s#*-]*new file:?[\s*]*:?\s*[`"]?([^`"*]+?)[`"]?[\s*]*$/i.exec(lines[at] ?? "")?.[1]?.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+		// A path that leaves the folder, or starts elsewhere, is not one to write to.
+		if (!path || !block.code.trim() || !/\.[a-z0-9]+$/i.test(path) || /^([a-z]:|\/|~)/i.test(path) || path.split("/").some((part) => !part || part.startsWith("."))) continue;
+		files.push({ path, code: block.code });
+		for (let n = at; n <= block.endLine; n++) taken.add(n);
+	}
+	return { files, rest: lines.filter((_, n) => !taken.has(n)).join("\n") };
+}
+
 export function extractFencedBlocks(markdown: string): FencedBlock[] {
 	const blocks: FencedBlock[] = [];
 	for (const b of scanFencedBlocks(markdown)) {

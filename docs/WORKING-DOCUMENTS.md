@@ -9,11 +9,11 @@
 [0017](adr/0017-documents-link-to-each-other-and-the-links-are-kept-true.md),
 [0018](adr/0018-a-check-is-not-built-on-a-reader-that-is-wrong.md),
 [0019](adr/0019-a-file-is-written-back-in-what-it-was-written-in.md),
-[0025](adr/0025-documents-link-by-name.md),
+[0025](adr/0025-documents-link-by-name-as-well-as-by-path.md),
 [0026](adr/0026-schema-is-kept-by-kind-and-prompts-are-kept.md),
-[0028](adr/0028-markdown-live-preview-uses-codemirror-6.md),
-[0030](adr/0030-ticket-bundle-folders-keep-fixtures-beside-tickets.md) and
-[0031](adr/0031-manual-and-agent-assisted-catalog-reconciliation.md).
+[0028](adr/0028-codemirror-live-preview-for-markdown.md),
+[0030](adr/0030-ticket-bundle-folders-and-selective-docs-visibility.md) and
+[0031](adr/0031-manual-catalog-reconciliation.md).
 
 **The idea, in the user's words:** "most often the project will come from a
 jira ticket or some similar source. it and any related tickets will be the
@@ -118,7 +118,7 @@ Each folder's `INDEX.md` is its catalog: one line for each document, with
 its title, its state and what it is about. The IDE writes the list between
 two marker lines and leaves everything else in the file alone.
 
-**Manual and agent-assisted reconciliation ([ADR 0031](adr/0031-manual-and-agent-assisted-catalog-reconciliation.md)):**
+**Manual and agent-assisted reconciliation ([ADR 0031](adr/0031-manual-catalog-reconciliation.md)):**
 Catalogs are never silently rewritten when documents are created, edited,
 renamed, or archived. Instead, the Docs panel and Health flag out-of-sync
 or missing catalogs with two explicit controls:
@@ -139,7 +139,7 @@ starts one where a folder has none).
 A ticket can stay a flat file (`docs/tickets/LIMS-101.md`) or own a
 dedicated folder (`docs/tickets/LIMS-101/LIMS-101.md`) for reference
 docs, existing code samples, screenshots, and test fixtures
-([ADR 0030](adr/0030-ticket-bundle-folders-keep-fixtures-beside-tickets.md)).
+([ADR 0030](adr/0030-ticket-bundle-folders-and-selective-docs-visibility.md)).
 
 - **Explorer scope:** a ticket's page links to its folder in a focused
   Explorer view so large fixture folders never clutter the ticket page.
@@ -181,7 +181,7 @@ docs, existing code samples, screenshots, and test fixtures
 ## Markdown authoring and templates
 
 Markdown opens in a unified CodeMirror 6 Live Preview and Read view
-([ADR 0028](adr/0028-markdown-live-preview-uses-codemirror-6.md)), synced
+([ADR 0028](adr/0028-codemirror-live-preview-for-markdown.md)), synced
 with plain text as the single source of truth (ADR 0002):
 
 - **Per-group view modes:** open the same Markdown note in Live/Source
@@ -207,8 +207,8 @@ with plain text as the single source of truth (ADR 0002):
 - **Schema ↔ Code bridge & traceability:** hovering a documented table in
   SSL/SQL previews its schema columns inline (`Schema: Open schema doc
   for table at cursor…`); Schema docs list reverse `Used in code &
-  registries` references; Agent offers a targeted `+ Tables (N)` chip
-  injecting only the referenced table definitions; SSL and SQL tabs show
+  registries` references; the Agent's Context menu has "Tables this code
+  uses", injecting only the referenced table definitions; SSL and SQL tabs show
   governing docs in the Folio Docs menu; Call Graph highlights a
   ticket's scripts; Health tracks open `- [ ]` tasks with 1-click
   tick-off, broken `#heading` anchors, drifted `#L10-L20` code citations,
@@ -296,13 +296,19 @@ decisions that stand.
 
 - **The planner and tidy steps** attach only the ticket actually governing
   that plan or script (never falling back to an unrelated active ticket).
-- **A chat** lets you choose any ticket (Auto, None, or explicit key) and
-  toggle `+ Schema`, `+ Registries`, `+ STATE.md`, or `+ File…` with or
-  without a ticket. Context deltas are sent only once per session, and a
-  live pre-send token estimate appears beside Send.
-- **Capturing replies:** every finished reply offers Copy, Review diff…
-  (opening a side-by-side diff before applying to any file), Save as
-  Decision / Question / Note, and Append to ticket.
+- **A chat** goes with the ticket the question names, or else the one at
+  hand. What goes along is shown as chips under the question; a click takes
+  one off. The Context menu adds more: another ticket, tables, documents,
+  registries, `STATE.md`, Git changes, files or a skill. What the
+  conversation has already been sent is not sent again.
+- **A change you ask for lands in the file.** The agent edits the text in the
+  editor, and the conversation says in a line what it did. The files it changed
+  stand over the question box, each with Keep and Undo. The name opens a
+  comparison with how it was. Nothing is saved before you save, but a new file
+  is made at once ([ADR 0076](adr/0076-the-agent-works-in-the-open-files.md)).
+- **A finished reply** offers Copy, Review change, and "Save as…" (a note on
+  the ticket, an answer, a spec, a decision and so on). Review change finds
+  where the code belongs by itself and opens at the first change.
 - **A small context cuts it.** With Ollama's default of 4096 tokens a
   second question, or a build, no longer fits. The conversation says when a
   prompt was cut; [INSTALL.md](INSTALL.md) says how to raise it.

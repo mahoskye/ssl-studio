@@ -45,7 +45,7 @@ invariants:
 | `W1` | [Multi-Root](multi-root-workspaces.md) | 4 of 61 | Multi-root workspaces, RO locks, multi-window (0056) |
 | `W1` | [Debugger & SQL](debugger-and-datasource-runner.md) | 1 of 77 | Pluggable DAP, breakpoints, local SQL runner (0038, 0055) |
 | `W1` | [Settings & Themes](settings-themes-and-customizations.md) | 0 of 68 | Layered settings, Style Profile, themes, starter pack (0053, 0058) |
-| `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | 10 of 61 | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
+| `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | 11 of 61 | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
 | `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | 10 of 76 | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
 | `W2` | [Explorer & Files](explorer-and-workspace-files.md) | 4 of 68 | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |
 | `W2` | [Git & Review](source-control-and-review.md) | 5 of 64 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
@@ -55,8 +55,8 @@ invariants:
 | `W3` | [Working Docs](working-documents-tickets-and-exports.md) | 7 of 68 | `project.toml`, tickets/specs/catalogs, imports, DOCX (0012–0031) |
 | `W3` | [CSV & Tables](csv-registries-and-table-editor.md) | 2 of 61 | Lossless text-backed CSV/TSV/TAB grid, registry checks (0019) |
 | `W3` | [Blocks & Graph](blocks-view-and-call-graph.md) | 1 of 64 | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
-| `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | 1 of 69 | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
-| `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | 3 of 66 | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
+| `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | 6 of 69 | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
+| `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | 8 of 67 | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
 | `W4` | [Health & Diag](health-problems-and-output.md) | 4 of 65 | Health, Problems, Output channels, Document Outline (0018, 0047) |
 | `W4` | [Reference](reference-panel-and-read-assist.md) | 1 of 58 | Built-in SSL reference catalog & Read Assist (0003, 0032) |
 | `W4` | [Terminal & Self](integrated-terminal-and-selftest.md) | 3 of 59 | Integrated PTY terminal, system info & IDE self-test (0001) |

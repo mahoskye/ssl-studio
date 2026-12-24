@@ -261,7 +261,7 @@ test("matches that overlap are marked once", () => {
 
 // --- the palette's templates -------------------------------------------------------
 
-test("the palette has a class and a data source, in the house forms", () => {
+test("the palette has a class and two data sources, in the house forms", () => {
 	const body = (id: string) => snippetAsText(TEMPLATES.find((t) => t.id === id)!.body());
 	const cls = body("class");
 	expect(cls).toContain(":CLASS Name;");
@@ -274,7 +274,11 @@ test("the palette has a class and a data source, in the house forms", () => {
 	// A data source gives each parameter its default on the :PARAMETERS line, and names it ?so? in the SQL.
 	expect(ds).toContain(':PARAMETERS sId := "";');
 	expect(ds).toContain("WHERE ID = ?sId?");
-	expect(ds).toContain("/* DATA SOURCE: Name (SSL);");
+	expect(ds).toMatch(/^\/\*{80}\nDescription\.\. : \n\nDS Type\.{6} : STARLIMS\n[^;]*\*{80}\/;\n:PARAMETERS/);
+	// One in SQL closes its heading as SQL does: a semicolon there would be part of the query.
+	const sql = body("sqldatasource");
+	expect(sql).toMatch(/DS Type\.{6} : SQL\n[^;]*\*{80}\/\n:PARAMETERS sId := "";\n\nSELECT/);
+	expect(sql).toContain("WHERE ID = @sId");
 	expect(ds).not.toContain(":DEFAULT");
 });
 
@@ -294,6 +298,8 @@ test("every statement and comment line of the new templates ends its statement",
 test("a template says what it is in plain words; the decision number is kept for the tooltip", () => {
 	for (const t of TEMPLATES) expect(`${t.label} ${t.detail}`).not.toMatch(/decision/i);
 	expect(TEMPLATES.find((t) => t.id === "banner")!.detail).toBe("House file banner");
+	// As Designer heads a new script, with room between the parts and one modification block to fill in.
+	expect(snippetAsText(TEMPLATES.find((t) => t.id === "banner")!.body())).toMatch(/^\/\*{80}\nDescription\.\. : \n\nParameters\.\.\. : -\n\nReturns\.{6} : -\n\nAuthor\.{7} : \nDate\.{9} : \d{4}-\d\d-\d\d\n\*{80}\n_{79}\n\nModification\. : \nAuthor\.{7} : \nDate\.{9} : \n_{79}\n\*{80}\/;\n$/);
 	expect(TEMPLATES.find((t) => t.id === "banner")!.note).toMatch(/decision 0005/);
 	expect(new Set(TEMPLATES.map((t) => t.id)).size).toBe(TEMPLATES.length);
 });

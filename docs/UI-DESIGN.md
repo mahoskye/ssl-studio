@@ -61,7 +61,7 @@ Current color tokens (`studio-dark.json` / `studio-light.json`):
 | Call Graph | Center view | ELK script/folder graph, `Graph \| List`, filter, finder, minimap, PNG/SVG save |
 | Problems / Output | Bottom panel | File-grouped diagnostics with severity tallies and 2-line wrap; timestamped log |
 | Review / Compare | Center view | Monaco diff for Agent/History Accept/Reject (with checks) or read-only Git diff |
-| Overlays | Modal | `QuickPick`, `RowMenu`, `SettingsDialog`, `StyleProfile`, `Dialogs`, `Toasts` |
+| Overlays | Modal | `QuickPick`, `RowMenu`, `SettingsDialog`, `StyleProfile`, `Dialogs`, `Notices` |
 
 ### 3. Screen-by-Screen Live Walkthrough
 

@@ -1,6 +1,7 @@
 // The Agent panel's state: opencode's status, models, the conversation.
 import { createStore, snapshot } from "solid-js";
-import { isLocalModelRef } from "../../shared/agentModels";
+import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
+import { contextBudget, SMALL_BUDGET, type ContextBudget } from "../../shared/contextBudget";
 import type {
 	AgentFormPrompt,
 	AgentModel,
@@ -11,6 +12,7 @@ import type {
 	AgentThreadRecord,
 	AgentThreadSummary,
 } from "../../shared/protocol";
+import { isEditorTool } from "../../shared/editorTools";
 import { backend, on } from "../backend";
 import { canonical, log, notify, onWorkspaceFullReset, saveSetting, state, workspaceKey } from "../state";
 import { choose } from "../dialogs";
@@ -284,6 +286,12 @@ export const [agent, setAgent] = createStore({
 	threads: [] as SavedThread[],
 	activeThreadId: null as string | null,
 	busy: false,
+	/** When the turn that is out was asked, for how long it has taken. */
+	askedAt: 0,
+	/** What the agent is writing for the editor just now, if anything. */
+	doing: "",
+	/** The turn that is out is a plan's, a tidy's or a review's, whose words do not come into this conversation. */
+	elsewhere: false,
 	/** Stop was asked for, and the turn has not ended yet. */
 	stopping: false,
 	/** The kept session the chat continues, if any. */
@@ -1268,6 +1276,31 @@ export function clearEntries() {
 /** For work nobody waits for: a failure is shown and written to Output, never dropped. */
 export const safely = <T>(what: string, work: () => T | Promise<T>, failed?: (message: string) => void) => attempt(what, work, { notify, log }, failed);
 
+/** The tools the turn has called, by the id of the call. */
+const toolNames = new Map<string, string>();
+/** What is said while the agent writes a call out, which for a new file takes a while. */
+const DOING: Record<string, string> = { editor_edit: "Writing a change…", editor_create: "Writing a new file…" };
+
+/** Whether a question of the conversation is out: only then does the agent work in the editors. */
+const chatIsOut = () => activeTurn !== null && activeTurn.channel !== "automation" && activeTurn.epoch === turnEpoch;
+
+/** The turn that may work in the editors now: none once it is being stopped. Compared with what it was when a call came. */
+export const turnInEditors = (sessionID?: string): object | null => (chatIsOut() && !turns.stopping && (!sessionID || !activeTurn!.sessionID || activeTurn!.sessionID === sessionID) ? activeTurn : null);
+
+/** What the agent did in the editors, as a line of the conversation: what it writes after that stands below it. A line that `again` fits is one step further, not another line. */
+export function editorStep(text: string, again?: RegExp) {
+	if (!chatIsOut()) return;
+	const last = snapshot(agent).entries.at(-1);
+	if (again && last?.role === "note" && again.test(last.text)) {
+		setAgent((s) => {
+			s.entries.at(-1)!.text = text;
+		});
+		return;
+	}
+	if (activeTurn?.sessionID) finishStreaming(activeTurn.sessionID);
+	addEntry({ role: "note", text, ...(activeTurn?.sessionID ? { sessionID: activeTurn.sessionID } : {}) });
+}
+
 const finishStreaming = (sid: string) => {
 	const id = streaming.get(sid);
 	if (id !== undefined) {
@@ -1378,9 +1411,22 @@ on("agent", ({ type, data }) => {
 			const hit = s.entries.find((e) => e.id === id);
 			if (hit) hit.text += d.delta;
 		});
+	} else if (type === "session.tool.input.started") {
+		// Only here does opencode say which tool it is.
+		if (typeof d?.id === "string") toolNames.set(d.id, String(d.name ?? ""));
+		finishStreaming(eventSid);
+		setAgent((s) => {
+			s.doing = DOING[String(d?.name)] ?? "";
+		});
+	} else if (type === "session.tool.success" || type === "session.tool.failed") {
+		setAgent((s) => {
+			s.doing = "";
+		});
 	} else if (type === "session.tool.called") {
 		// Close any pre-tool streaming bubble so post-tool text renders chronologically below the tool note.
 		finishStreaming(eventSid);
+		// What the editor's own tools did is said by what did it (`editorStep`).
+		if (isEditorTool(toolNames.get(d?.id))) return;
 		addEntry({ role: "note", text: `tool: ${d?.input?.code ? "execute (code)" : (JSON.stringify(d?.input) ?? "").slice(0, 120)}`, sessionID: d?.sessionID });
 	} else if (/^session\.execution\.(succeeded|failed|interrupted)$/.test(type)) {
 		finishStreaming(eventSid);
@@ -1494,6 +1540,35 @@ export const currentModelNow = () => {
 	const list = effectiveAgentModels(snapshot(agent).models, curSettings.agentOwnModels);
 	const local = list.find((m) => m.local && m.tools) ?? list.find((m) => m.local);
 	return local ? `${local.providerID}/${local.id}` : "";
+};
+
+/**
+ * How much may go with a question to the model in use (ADR 0073). A model that may cost money keeps the small budget:
+ * what it is sent is what is paid for. Nothing is known of a model's size until opencode has given its list, so what
+ * prepares a prompt starts opencode first.
+ */
+export const budgetNow = (): ContextBudget => {
+	const wanted = parseModelRef(currentModelNow())?.normalized;
+	const list = effectiveAgentModels(snapshot(agent).models, snapshot(state).settings.agentOwnModels);
+	const model = list.find((m) => parseModelRef(`${m.providerID}/${m.id}`)?.normalized === wanted);
+	return model?.local ? contextBudget(model.context) : SMALL_BUDGET;
+};
+
+/** What `budgetNow` depends on, read so that a memo follows it: the list opencode gives once it runs, and the model picked. */
+export const budgetFollowed = (): string => `${agent.models.length}|${currentModel()}|${(state.settings.agentOwnModels ?? []).join(",")}`;
+
+/**
+ * The reasoning level for a turn whose answer is checked and sent back with what is wrong (a build, a test script, a
+ * tidy step), where the user has not chosen one: none, on a model that offers it. A model's own default can be its
+ * highest. On a 35B model on a workstation (measured 2026-12-24) three of four units were still being thought about
+ * after 170 seconds at the low level, and without thinking the same units were written and checked in 7 to 35.
+ */
+export const checkedTurnLevel = (): string | undefined => {
+	const settings = snapshot(state).settings;
+	if (settings.agentReasoningVariant?.trim()) return undefined;
+	const wanted = parseModelRef(currentModelNow())?.normalized;
+	const model = snapshot(agent).models.find((m) => parseModelRef(`${m.providerID}/${m.id}`)?.normalized === wanted);
+	return model?.variants?.find((v) => v === "off" || v === "none");
 };
 
 /** Says whether the model was saved. False: the user backed out or saving failed, and the model in use has not changed. */
@@ -1621,6 +1696,7 @@ export async function ask(
 		keep?: boolean;
 		sessionID?: string;
 		toolLimit?: number;
+		editorTools?: boolean;
 		turn?: EntryMeta;
 		channel?: "chat" | "automation";
 	} = {},
@@ -1671,7 +1747,11 @@ export async function ask(
 	const stillCurrent = () => turnEpoch === myEpoch && activeWorkspaceKey === turnState.workspaceKey;
 	setAgent((s) => {
 		s.busy = true;
+		s.elsewhere = channel === "automation";
+		s.askedAt = Date.now();
+		s.doing = "";
 	});
+	toolNames.clear();
 	activeTurn = turnState;
 	turns.begin(options.sessionID);
 	if (channel === "chat") {
@@ -1699,7 +1779,7 @@ export async function ask(
 				...(options.command ? { command: options.command } : {}),
 				...(options.variant ? { variant: options.variant } : {}),
 				...(options.permissionProfile ? { permissionProfile: options.permissionProfile } : {}),
-				...(channel === "automation" ? { automation: true } : {}),
+				...(channel === "automation" ? { automation: true } : options.editorTools ? { editorTools: true } : {}),
 			},
 		])) as AgentReply;
 		if (!stillCurrent()) return null;
@@ -1723,9 +1803,11 @@ export async function ask(
 					if (reply.text && !hit.text) hit.text = reply.text;
 				});
 			}
-			addEntry({ role: "note", text: turnNote(outcome, reply) });
+			// An answer is its own sign that all went well. What it took is in Output, and here when it cost something.
+			if (outcome !== "succeeded" || reply.cost || reply.error) addEntry({ role: "note", text: turnNote(outcome, reply) });
+			else log(turnNote(outcome, reply), "agent", "info");
 			// A local model's context drops what does not fit without a word: the reply then answers a question it only half saw.
-			const cut = cutNote(looksCut(text.length, reply.tokens?.input ?? 0), Boolean(options.sessionID));
+			const cut = cutNote(looksCut(text.length, (reply.tokens?.input ?? 0) + (reply.tokens?.cached ?? 0)), Boolean(options.sessionID));
 			if (cut) addEntry({ role: "note", text: cut });
 		} else {
 			log(

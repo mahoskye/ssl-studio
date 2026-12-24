@@ -3,11 +3,15 @@
 // reviewed like anything else it writes. Nothing here runs SSL, and the review says so.
 import { snapshot, untrack } from "solid-js";
 import { backend, fileExists } from "../backend";
-import { agent, currentModelNow, start } from "../agent/store";
+import { agent, budgetNow, checkedTurnLevel, currentModelNow, start } from "../agent/store";
+import { editsIn, mendPrompt } from "../agent/logic";
 import { fenced, pickPrimarySslBlock } from "../agent/tidy";
-import { openReview, refreshSslProposalChecks, type Check } from "../editor/Review";
+import { analyzeStrictly, UNKNOWN_CALL } from "../lsp/strict";
+import { describedTables, tablesSaid } from "../../shared/schemaIndex";
+import { foundSaid, openReview, refreshSslProposalChecks, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { session } from "../lsp/session";
+import { room } from "../../shared/contextBudget";
 import { cut, ticketForFile } from "../../shared/workContext";
 import { docs } from "../project";
 import { catalogsKeptFor, workPrompt } from "../projectDocs";
@@ -15,9 +19,10 @@ import { applyText, canonical, documents, historyChanged, isPathReadOnly, notify
 import { baseName, joinPath } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
 import { diagnosticFixHint, fallbackSkillPrompt } from "../../shared/sslStarterPack";
-import { MAX_ATTEMPTS, modelIsLocal, patternsFrom, placeholderIn, procedureText, retryPrompt, sameText, scriptProblem } from "./build";
+import { MAX_ATTEMPTS, modelIsLocal, patternsFrom, placeholderIn, placeOf, procedureText, retryPrompt, sameText, scriptProblem } from "./build";
 import { affectedPathsForNodes, builtOf, changesSince, MAX_PATHS, pathsMissing, planPaths, recordTests, targetedTestsPrompt, testsPrompt } from "./built";
-import { driftFor, readingOf, resolvePlanScriptPath } from "./drift";
+import { scriptCallName } from "../../shared/callPath";
+import { driftFor, resolvePlanScriptPath } from "./drift";
 import { read, readScript, spansIn } from "./buildRun";
 import type { Plan } from "./model";
 import { askAgent, begin, createPaidTurnGuard, currentAssistEpoch, planOf, readOnlyPlanMessage, readPlanDoc, savePlan, specPath, updateAssist } from "./run";
@@ -50,20 +55,26 @@ async function codeUnderTest(
 		const found = text === null ? null : procedureText(text, await spansIn(text), unit.name);
 		if (!stillHere()) return [];
 		if (!found) continue;
-		const script = (await readingOf(unit.script, root))?.name;
-		if (!stillHere()) return [];
-		code.push({ name: unit.name, callAs: script ? `${script}.${unit.name}` : unit.name, text: found });
+		code.push({ name: unit.name, callAs: `${scriptCallName(unit.script, snapshot(state).project?.code ?? "")}.${unit.name}`, text: found });
 	}
 	return code;
 }
 
+const faultsOf = (reading: Awaited<ReturnType<typeof read>>) => reading.findings.filter((f) => f.severity <= 2);
+
+/** True when what is wrong is what the language server found, each on its line: a few edits, where writing it all again takes a minute or two. */
+function onlyFindings(reading: Awaited<ReturnType<typeof read>>, problems: number) {
+	const faults = faultsOf(reading);
+	const said = new Set(reading.edges.filter((e) => !e.resolved && faults.some((f) => f.message.includes(`'${e.target}'`))).map((e) => e.target));
+	return faults.length > 0 && problems === faults.length + said.size;
+}
+
 function problemsIn(code: string | null, reading: Awaited<ReturnType<typeof read>> | null, count: number): string[] {
 	if (!code || !reading) return ["Your reply had no ```ssl block, so nothing was written."];
-	const problems = reading.findings
-		.filter((f) => f.severity <= 2)
+	const problems = faultsOf(reading)
 		.map((f) => {
 			const hint = diagnosticFixHint(f.code);
-			return `Line ${f.line}: ${f.code ?? "finding"}: ${f.message}${hint ? ` (Hint: ${hint})` : ""}`;
+			return `${placeOf(f.line, code)}: ${f.code ?? "finding"}: ${f.message}${hint ? ` (Hint: ${hint})` : ""}`;
 		});
 	const placeholder = placeholderIn(code);
 	if (placeholder) problems.push(`This is a placeholder, not a test: ${placeholder}`);
@@ -145,7 +156,10 @@ function runTestsWrite(path: string, targeted: boolean, explicitNodeIds?: readon
 		const spec = specText ? specText.split("\n## Units")[0]!.trim() : "";
 		if (!active()) return;
 		const ticketKey = (typeof plan.ticket === "string" && plan.ticket.trim()) || ticketForFile(docs(), path, root);
-		const work = ticketKey ? await workPrompt(ticketKey, { specs: false, plans: false }).catch(() => null) : null;
+		const work = ticketKey ? await workPrompt(ticketKey, { specs: false, plans: false, budget: budgetNow() }).catch(() => null) : null;
+		if (!active()) return;
+		// A test writes its own rows, so it needs the columns, and those the rows of another table ask for.
+		const tables = tablesSaid(await describedTables(`${code.map((c) => c.text).join("\n")}\n${spec}`, docs(), budgetNow(), readPlanDoc));
 		if (!active()) return;
 		let rawBase: string;
 		let affectedNumbers: number[] = [];
@@ -162,41 +176,57 @@ function runTestsWrite(path: string, targeted: boolean, explicitNodeIds?: readon
 			rawBase = targetedTestsPrompt(
 				plan,
 				baseName(file),
-				cut(existingBefore, 18_000),
+				cut(existingBefore, room(18_000, budgetNow())),
 				affectedNumbers,
 				paths,
 				code,
 				spec,
 				patternsFrom(TEMPLATES),
 				testSkillFallback,
+				tables,
 			);
 		} else {
-			rawBase = testsPrompt(plan, baseName(file), paths, code, spec, patternsFrom(TEMPLATES), testSkillFallback);
+			rawBase = testsPrompt(plan, baseName(file), paths, code, spec, patternsFrom(TEMPLATES), testSkillFallback, tables);
 		}
 		const base = work ? `${rawBase}\n\n${work.text}` : rawBase;
 		let prompt = base;
 		let best: string | null = null;
 		let reading: Awaited<ReturnType<typeof read>> | null = null;
 		let problems: string[] = [];
+		/** The script whose findings the next reply mends with edits, where nothing else is wrong with it. */
+		let mending: string | null = null;
 		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
 			if (!active()) return;
 			if (!(await ensurePaid(MAX_ATTEMPTS - attempt + 1))) return;
 			const turnTitle = useTargeted
 				? `Update affected tests (try ${attempt} of ${MAX_ATTEMPTS})`
 				: `Write the tests (try ${attempt} of ${MAX_ATTEMPTS})`;
-			const reply = await askAgent(path, turnTitle, prompt, testSkills, TOOL_LIMIT);
+			const reply = await askAgent(path, turnTitle, prompt, testSkills, TOOL_LIMIT, checkedTurnLevel());
 			if (!active()) return;
 			if (reply === null) {
 				problems = ["The agent did not finish its turn."];
 				continue;
 			}
-			const attemptCode = pickPrimarySslBlock(fenced(reply, "ssl"), "") ?? null;
-			const attemptReading = attemptCode ? await read(attemptCode) : null;
+			const attemptCode: string | null = mending ? editsIn(mending, reply, true) || null : (pickPrimarySslBlock(fenced(reply, "ssl"), "") ?? null);
+			const attemptReading: Awaited<ReturnType<typeof read>> | null = attemptCode ? await read(attemptCode) : null;
 			if (!active()) return;
-			problems = problemsIn(attemptCode, attemptReading, paths.length);
+			const found = problemsIn(attemptCode, attemptReading, paths.length);
+			if (mending && (!attemptCode || found.length >= problems.length)) {
+				// Edits that did no good are left out, and the last try writes the script again.
+				mending = null;
+				prompt = retryPrompt(base, best, problems);
+				continue;
+			}
+			problems = found;
 			if (attemptCode) (best = attemptCode), (reading = attemptReading);
 			if (!problems.length) break;
-			prompt = retryPrompt(base, attemptCode, problems);
+			mending = attemptCode && attemptReading && onlyFindings(attemptReading, problems.length) ? attemptCode : null;
+			if (mending) {
+				const faults = faultsOf(attemptReading!);
+				const functions = faults.some((f) => f.code === UNKNOWN_CALL) ? await backend.sslFunctions().catch(() => null) : null;
+				if (!active()) return;
+				prompt = mendPrompt(mending, faults, functions);
+			} else prompt = retryPrompt(base, attemptCode, problems);
 		}
 		if (!active()) return;
 		if (!best || !reading) return notify(`The agent did not write a test script: ${problems[0] ?? "it gave no code."}`, "error");
@@ -212,7 +242,7 @@ function runTestsWrite(path: string, targeted: boolean, explicitNodeIds?: readon
 			{ label: "A test for every path", ok: !missing.length, detail: missing.length ? `nothing for ${missing.map((n) => `Path ${n}`).join(", ")}` : `${paths.length} ${paths.length === 1 ? "path" : "paths"}` },
 			...(truncated ? [{ label: "Every path was asked for", ok: false, detail: `the chart has more than ${MAX_PATHS} paths; these are the first` }] : []),
 			{ label: "Every call resolves", ok: !unresolved.length, detail: unresolved.length ? unresolved.join(", ") : undefined },
-			{ label: "No errors", ok: !reading.findings.some((f) => f.severity === 1), detail: `${reading.findings.filter((f) => f.severity <= 2).length} errors and warnings` },
+			{ label: "No errors", ok: !reading.findings.some((f) => f.severity === 1), detail: foundSaid(reading.findings) },
 			{ label: "These tests have not been run", ok: null, detail: "SSL Studio cannot run SSL. Call RunTests in STARLIMS and read the server log." },
 			...(local ? [{ label: "A draft from a local model", ok: null, detail: "check that each test really tests its path" }] : []),
 		];
@@ -242,9 +272,10 @@ function runTestsWrite(path: string, targeted: boolean, explicitNodeIds?: readon
 				language: "ssl",
 				checks,
 				note: reviewNote,
+				noteTitle: "What the agent did not get right",
 				acceptLabel: existing === null ? "Accept and create the file" : "Accept into the editor",
 				onRefreshChecks: async (nextText) => {
-					const refreshed = await session.analyze(nextText, baseName(fullTarget)).catch(() => null);
+					const refreshed = await analyzeStrictly(nextText, baseName(fullTarget), existing ?? "").catch(() => null);
 					return refreshSslProposalChecks(checks, refreshed, false);
 				},
 				onFixWithAgent: (editedProposed, live) => {

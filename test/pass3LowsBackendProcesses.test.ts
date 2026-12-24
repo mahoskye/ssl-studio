@@ -812,7 +812,7 @@ describe("an agent turn while the event stream is down", () => {
 		// Before: "timeout" after the whole 3.5 s (fifteen minutes in the app), with the answer long since there.
 		expect(reply.outcome).toBe("succeeded");
 		expect(reply.text).toBe("answer to: during the gap");
-		expect(reply.tokens).toEqual({ input: 3, output: 2 });
+		expect(reply.tokens).toEqual({ input: 3, output: 2, cached: 0 });
 		expect(took).toBeLessThan(2500);
 		expect(subscriptions).toBe(2);
 	}, 15_000);

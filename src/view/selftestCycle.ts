@@ -2,7 +2,8 @@
 // (`hutch run selftest-cycle`, on a copy of the sample workspace): build, follow a link, change
 // the chart and rebuild, see drift, write the tests. The window cannot be scripted from outside,
 // so this presses the same buttons from inside it.
-import { backend } from "./backend";
+import { runEditorTool, undoChanges } from "./agent/editorTools";
+import { backend, fileExists } from "./backend";
 import { baseName, joinPath } from "../shared/paths";
 import { showPanel } from "./panels/registry";
 import { parsePlan, printPlan } from "./plan/model";
@@ -116,6 +117,16 @@ export async function selftestCycle(plan: string): Promise<Record<string, boolea
 			const tests = canonical(joinPath(root, "Sample", "ReleaseTests.ssl"));
 			await until(() => documents.has(tests));
 			return (await backend.read(tests)).text.includes(":PROCEDURE RunTests");
+		});
+		// Only the app has a recycle bin, so the way back from a file the agent made is gone through here.
+		await step("agentFileUndone", async () => {
+			const made = canonical(joinPath(root, "Sample", "AgentMade.ssl"));
+			showPanel("agent");
+			await runEditorTool({ name: "create", args: { path: "Sample/AgentMade.ssl", text: ":DECLARE nCount;\nnCount := 1;\n" } });
+			const mended = await runEditorTool({ name: "edit", args: { path: "Sample/AgentMade.ssl", old_text: "nCount := 1;", new_text: "nCount := 2;" } });
+			if (mended.failed || !(await fileExists(made)) || !(await until(() => button(/^Undo$/, document.querySelector(".agent-changes") ?? document)))) return false;
+			await undoChanges([made]);
+			return !(await fileExists(made)) && Boolean(await until(() => !state.groups.some((g) => g.tabs.includes(made))));
 		});
 	} catch (e: any) {
 		steps.failed = String(e?.message ?? e);

@@ -16,38 +16,20 @@ function make(env: Record<string, string> = {}) {
 	return { agent, events };
 }
 
-test("asks on a fresh session with deny rules and a local model", async () => {
+test("asks on a fresh session without tools and with a local model", async () => {
 	const { agent, events } = make({ FAKE_REPLY: "```ssl\n:RETURN 1;\n```", FAKE_VERSION: "2.2.5" });
 	const reply = await agent.ask({ text: "tidy this", skills: ["ssl-tidy-context"], keep: true });
 	expect(reply.outcome).toBe("succeeded");
 	expect(reply.text).toBe("```ssl\n:RETURN 1;\n```");
-	expect(reply.tokens).toEqual({ input: 100, output: 20 });
+	expect(reply.tokens).toEqual({ input: 100, output: 20, cached: 0 });
 	expect(events.filter((e) => e.type === "session.text.delta").map((e) => e.data.delta).join("")).toBe(reply.text);
 
 	const base = (agent as any).base as string;
 	const sessions = await fetch(`${base}/test/sessions`, { headers: { Authorization: (agent as any).auth } }).then((r) => r.json());
 	expect(sessions[0].model).toEqual({ providerID: "ollama", id: "qwen3:14b" });
 	expect(sessions[0].location).toEqual({ directory: root });
-	expect(sessions[0].permissions.map((p: any) => `${p.action}:${p.effect}`)).toEqual([
-		"shell:deny",
-		"webfetch:deny",
-		"websearch:deny",
-		"external_directory:deny",
-		"question:deny",
-		"edit:deny",
-		// For opencode 2.3: its image tool (a connected provider's image model), its MCP resource tools, and the browser.
-		"browser:deny",
-		"experimental_image_generate:deny",
-		"opencode_list_mcp_resources:deny",
-		"opencode_read_mcp_resource:deny",
-		"opencode_watch_mcp_event:deny",
-		// And the tools 2.3 gives a model of its own: with them denied it is in code mode, as on 2.2.5.
-		"read:deny",
-		"glob:deny",
-		"grep:deny",
-		"subagent:deny",
-		"skill:deny",
-	]);
+	// No tools: what the turn needs is in its prompt, and a skill sent along is not the skill tool.
+	expect(sessions[0].permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
 	expect(sessions[0].prompts[0].skills).toEqual([{ id: "ssl-tidy-context" }]);
 });
 
@@ -148,4 +130,61 @@ test("a failure's reason is short text, never the event's whole object", () => {
 	expect(failureText({ error: { options: { headers: { secret: "x" } } } })).toBeUndefined();
 	expect(failureText({ error: { message: "x".repeat(900) } })).toHaveLength(400);
 	expect(failureText({})).toBeUndefined();
+});
+
+test("a chat that works in the editors is given the app's tools and none of opencode's own for files", async () => {
+	const { agent, events } = make({ FAKE_VERSION: "2.6.7", FAKE_REPLY: "Done." });
+	expect(await agent.call("editorTools", [])).toBe(true);
+	await agent.ask({ text: "change it", editorTools: true });
+	await agent.ask({ text: "look", editorTools: true, permissionProfile: "read-only" });
+	await agent.ask({ text: "a tidy step", editorTools: true, automation: true });
+	const get = (path: string) => fetch(`${(agent as any).base}${path}`, { headers: { Authorization: (agent as any).auth } }).then((r) => r.json());
+	const [chat, reader, tidy] = (await get("/test/sessions")).map((s: any) => s.permissions);
+	expect(chat).toEqual([{ action: "*", resource: "*", effect: "deny" }, { action: "editor_*", resource: "*", effect: "allow" }]);
+	expect(reader.filter((r: any) => r.effect === "allow").map((r: any) => r.action)).toEqual(["editor_read", "editor_search", "editor_check", "subagent", "skill"]);
+	expect(tidy).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
+
+	// What opencode was told of the server is what lets it in. Nobody else is.
+	const { editor } = await get("/test/tool-servers");
+	expect(editor).toMatchObject({ type: "remote", codemode: false });
+	expect(new URL(editor.url).hostname).toBe("127.0.0.1");
+	const call = (body: object, headers = editor.headers) => fetch(editor.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", ...body }) });
+	expect((await call({ id: 1, method: "tools/list" }, {})).status).toBe(401);
+	const listed = await call({ id: 1, method: "tools/list" }).then((r) => r.json());
+	expect(listed.result.tools.map((t: any) => t.name)).toEqual(["read", "search", "edit", "create", "check"]);
+	// With no question out there is nobody to carry a call out for.
+	const idle = await call({ id: 9, method: "tools/call", params: { name: "read", arguments: {} } }).then((r) => r.json());
+	expect(idle.result).toEqual({ content: [{ type: "text", text: "No question is out." }], isError: true });
+	const { editorSessions } = agent as unknown as { editorSessions: Set<string> };
+	editorSessions.add("one").add("two");
+	expect((await call({ id: 9, method: "tools/call", params: { name: "read", arguments: {} } }).then((r) => r.json())).result.isError).toBe(true);
+	expect(events.some((e) => e.type === "editor.call")).toBe(false);
+	editorSessions.delete("two");
+	const answered = call({ id: 2, method: "tools/call", params: { name: "read", arguments: { path: "src/One.ssl" } } }).then((r) => r.json());
+	while (!events.some((e) => e.type === "editor.call")) await new Promise((r) => setTimeout(r, 5));
+	const asked = events.find((e) => e.type === "editor.call")!.data;
+	// Whose it is goes with it: a second browser tab leaves it to the one that asked.
+	expect(asked).toMatchObject({ name: "read", args: { path: "src/One.ssl" }, sessionID: "one" });
+	await agent.call("editorAnswer", [{ id: asked.id, text: "no such file", failed: true }]);
+	expect((await answered).result).toEqual({ content: [{ type: "text", text: "no such file" }], isError: true });
+	expect((await call({ id: 3, method: "tools/call", params: { name: "shell" } }).then((r) => r.json())).error).toBeDefined();
+});
+
+test("an opencode that will not take the tools says so, and a window that is gone keeps no turn waiting", async () => {
+	const { agent } = make({ FAKE_VERSION: "2.6.7", FAKE_NO_TOOL_SERVERS: "1" });
+	try {
+		expect(await agent.call("editorTools", [])).toBe(false);
+		// Asked once: a question does not wait for it each time.
+		const started = Date.now();
+		for (let n = 0; n < 20; n++) expect(await agent.call("editorTools", [])).toBe(false);
+		expect(Date.now() - started).toBeLessThan(500);
+	} finally {
+		delete process.env.FAKE_NO_TOOL_SERVERS;
+	}
+	const { EditorToolServer } = await import("../src/bun/editorTools");
+	const server = new EditorToolServer(() => {}, 20);
+	const { url, headers } = server.config();
+	const { result } = await fetch(url, { method: "POST", headers, body: JSON.stringify({ id: 1, method: "tools/call", params: { name: "check", arguments: { path: "a.ssl" } } }) }).then((r) => r.json());
+	expect(result).toEqual({ content: [{ type: "text", text: "The editor did not answer." }], isError: true });
+	server.stop();
 });

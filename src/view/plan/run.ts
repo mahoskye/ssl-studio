@@ -2,9 +2,10 @@
 // workspace, the agent asks and suggests, then writes a spec for review. The code
 // is not touched here. As in the tidy steps, the agent has no file tools: what it
 // needs arrives in the prompt, and what it returns is applied after you agree.
+import { fallbackSkillPrompt } from "../../shared/sslStarterPack";
 import { createEffect, createSignal, createStore, snapshot, untrack } from "solid-js";
 import { backend, fileExists } from "../backend";
-import { ask, agent, currentModelNow, interrupt, start } from "../agent/store";
+import { ask, agent, budgetNow, currentModelNow, interrupt, start } from "../agent/store";
 import { choose } from "../dialogs";
 import { openReview, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
@@ -14,9 +15,12 @@ import { applyText, canonical, documents, folderForPath, historyChanged, isPathR
 import { workPrompt } from "../projectDocs";
 import { docs } from "../project";
 import { isInside, relativeTo, resolvePath } from "../../shared/paths";
-import { workFor } from "../../shared/workContext";
-import { addQuestions, answerQuestion, applySuggestion, formatSurvey, isAllowedContextPath, looksCut, nounsOf, openQuestions, overLimit, parseContext, parseQuestions, parseSpec, parseSuggestions, planHash, planHashMatches, planTargetsOf, printSpec, readBlocks, refinePrompt, specHash, specPrompt, unaccounted, type ContextRequest, type Suggestion, type Survey } from "./assist";
-import { modelIsLocal, sameText, type BuildRun } from "./build";
+import { room } from "../../shared/contextBudget";
+import { cut, workFor } from "../../shared/workContext";
+import { callFrom, runDataSource, scriptCallName } from "../../shared/callPath";
+import { describedTables } from "../../shared/schemaIndex";
+import { addQuestions, answerQuestion, applySuggestion, formatSurvey, isAllowedContextPath, looksCut, nounsOf, openQuestions, overLimit, parseContext, parseQuestions, parseSpec, parseSuggestions, planHash, planHashMatches, planTargetsOf, printSpec, readBlocks, refinePrompt, specHash, askedOf, assumedIn, withoutAssumed, inPlannedScripts, printAssumed, stillToRead, withAnswers, specPrompt, unaccounted, type ContextRequest, type Suggestion, type Survey } from "./assist";
+import { modelIsLocal, procedureSpans, procedureText, sameText, type BuildRun, type ProcedureSpan } from "./build";
 import { builtOf, revisionText, settledNodes } from "./built";
 import { resolvePlanScriptPath } from "./drift";
 import { parsePlan, printPlan, type Plan } from "./model";
@@ -277,17 +281,9 @@ export const planOf = (path: string): Plan | undefined => {
 };
 export const savePlan = (path: string, plan: Plan) => applyText(path, printPlan(plan));
 const rel = (path: string, root = snapshot(state).workspace?.root) => relativeTo(root, path);
-const PROCEDURES = new Set([6, 12]); // LSP SymbolKind: Method, Function.
+const METHOD = 6;
+const PROCEDURES = new Set([METHOD, 12]); // LSP SymbolKind: Method, Function.
 const fileOf = (uri: string) => monaco.Uri.parse(uri).fsPath;
-
-/** Lines of a file, read without opening it: looking must not put its findings in Problems. */
-async function readLines(uri: string, start: number, end: number): Promise<string | null> {
-	const text = await backend.read(fileOf(uri)).then(
-		(f) => f.text,
-		() => null,
-	);
-	return text === null ? null : text.split(/\r?\n/).slice(start, end + 1).join("\n");
-}
 
 /**
  * The survey as the agent is given it, with the words whose text search ran out of time before it had read every
@@ -302,8 +298,63 @@ export function surveySaid(text: string, nothing: boolean, unsearched: readonly 
 	return nothing ? note : `${text}\n${note}`;
 }
 
-/** Survey before you build: the agent cannot look, so SSL Studio does. */
-export async function survey(plan: Plan): Promise<string> {
+/** The folder of the project the category folders are in, as `scriptCallName` wants it. */
+const codeFolderNow = () => snapshot(state).project?.code ?? "";
+
+/**
+ * A procedure whole, its doc comment with it. The server's answer to a symbol search holds only where the name
+ * stands: read by it, a procedure the agent asked for came as the one line that names it, and the agent was not
+ * told what it takes or returns.
+ */
+async function procedureIn(uri: string, name: string): Promise<string | null> {
+	const text = await readPlanDoc(fileOf(uri));
+	if (text === null) return null;
+	const spans = procedureSpans(await session.scratchTree(text).catch(() => []));
+	return procedureText(text, spans, name);
+}
+
+/** A whole script or data source called by its own name: `DueDates.SaveDueDates`, `DueDates.Holidays`. */
+async function fileCalled(ref: string): Promise<{ file: string; call: string; code: string } | null> {
+	const ws = snapshot(state).workspace;
+	const wanted = `.${ref.trim().toLowerCase()}`;
+	for (const path of (await backend.files().catch(() => null)) ?? []) {
+		if (!/\.(ssl|srvscr|ds)(\.txt)?$/i.test(path)) continue;
+		const full = resolvePath(ws?.root ?? "", path);
+		const file = allowedWorkspaceContextRel(full, ws);
+		if (!file || !`.${scriptCallName(file, codeFolderNow())}`.toLowerCase().endsWith(wanted)) continue;
+		const code = await readPlanDoc(full);
+		if (code === null) return null;
+		return { file, call: /\.ds(\.txt)?$/i.test(file) ? runDataSource(file, codeFolderNow()) : `ExecFunction("${scriptCallName(file, codeFolderNow())}", {...})`, code: code.trim() };
+	}
+	return null;
+}
+
+/** A procedure found by name in a file the agent may be told of, with how another script calls it. */
+export async function procedureCalled(ref: string): Promise<{ file: string; call: string; code: string } | null> {
+	const parts = ref.trim().split(".").filter(Boolean);
+	const name = parts.at(-1)?.toLowerCase();
+	if (!name) return null;
+	const ws = snapshot(state).workspace;
+	const found = (await session.workspaceSymbols(parts.at(-1)!).catch(() => []))
+		.filter((s) => PROCEDURES.has(s.kind) && s.name.toLowerCase() === name)
+		.map((s) => ({ symbol: s, file: allowedWorkspaceContextRel(fileOf(s.location.uri), ws) }))
+		.filter((s): s is { symbol: (typeof s)["symbol"]; file: string } => Boolean(s.file));
+	// Two scripts may each have one of that name: the one the name says, where it says a script.
+	const script = parts.slice(0, -1).join(".").toLowerCase();
+	const says = (file: string) => `.${scriptCallName(file, codeFolderNow()).toLowerCase()}`.endsWith(`.${script}`);
+	const hit = script ? (found.find((f) => says(f.file)) ?? found[0]) : found[0];
+	if (!hit) return fileCalled(ref);
+	const code = await procedureIn(hit.symbol.location.uri, hit.symbol.name);
+	return code === null ? null : { file: hit.file, call: callFrom(hit.file, hit.symbol.name, hit.symbol.kind === METHOD ? "method" : "procedure", codeFolderNow()), code };
+}
+
+const MAX_SOURCE_CHARS = 1500;
+
+/**
+ * Survey before you build: the agent cannot look, so SSL Studio does. `also` is text beside the chart that may name
+ * tables and data sources: the ticket, the plan doc.
+ */
+export async function survey(plan: Plan, also = ""): Promise<string> {
 	const ws = snapshot(state).workspace;
 	const root = ws?.root;
 	const startWs = workspaceKey();
@@ -325,7 +376,7 @@ export async function survey(plan: Plan): Promise<string> {
 		for (const s of symbols) {
 			const fRel = allowedWorkspaceContextRel(fileOf(s.location.uri), curWs);
 			if (!fRel) continue;
-			if (PROCEDURES.has(s.kind) && !found.symbols.some((f) => f.name === s.name)) found.symbols.push({ name: s.name, file: fRel });
+			if (PROCEDURES.has(s.kind) && !found.symbols.some((f) => f.name === s.name)) found.symbols.push({ name: s.name, file: fRel, call: callFrom(fRel, s.name, s.kind === METHOD ? "method" : "procedure", codeFolderNow()) });
 		}
 		// Asked for with whether the scan read every file. One word at a time, as before: the backend is one thread.
 		// A search that fails or gives no answer is, as before, one that found nothing.
@@ -336,15 +387,46 @@ export async function survey(plan: Plan): Promise<string> {
 		const shown = scanHits
 			.filter((x) => !/\.(plan\.json|plan\.md|tidy\.md)$/i.test(x.path))
 			.map((x) => ({ hit: x, file: allowedWorkspaceContextRel(x.path, scanWs) }))
-			.filter((x): x is { hit: (typeof scanHits)[number]; file: string } => Boolean(x.file))
-			.slice(0, 3);
-		for (const { hit: h, file } of shown) {
+			.filter((x): x is { hit: (typeof scanHits)[number]; file: string } => Boolean(x.file));
+		// One line may hold several of the chart's words: it is told once, and the next line takes its place.
+		for (const { hit: h, file } of shown.filter((x) => !found.hits.some((f) => f.file === x.file && f.line === x.hit.line)).slice(0, 3)) {
 			found.hits.push({ word, file, line: h.line, text: h.text.trim().slice(0, 120) });
 		}
 		if (scan?.timedOut && !shown.length) unsearched.push(word);
 	}
 	found.symbols = found.symbols.slice(0, 30);
 	found.hits = found.hits.slice(0, 20);
+	// A larger model is given the code as well: from a name alone it cannot say whether the procedure does what is needed,
+	// and asks the user, or plans it a second time. The others of the same script come after them: the matched ones call
+	// them, and their names need not hold any of the chart's words.
+	if (budgetNow().scale > 1) {
+		let left = room(MAX_MATCHED_CHARS, budgetNow());
+		const matched = found.symbols.slice(0, 12);
+		const scripts = new Map<string, { text: string; spans: ProcedureSpan[] } | null>();
+		for (const file of new Set(matched.map((s) => s.file))) {
+			if (!stillHere()) return "";
+			const full = resolveWorkspaceContextFile(file, snapshot(state).workspace);
+			const text = full ? await readPlanDoc(full) : null;
+			scripts.set(file, text === null ? null : { text, spans: procedureSpans(await session.scratchTree(text).catch(() => [])) });
+		}
+		const give = (s: Survey["symbols"][number]) => {
+			const script = scripts.get(s.file);
+			const code = script ? procedureText(script.text, script.spans, s.name) : null;
+			if (!code || code.length > left) return;
+			left -= code.length;
+			s.code = code;
+		};
+		matched.forEach(give);
+		for (const [file, script] of scripts) {
+			const kind = matched.some((s) => s.file === file && s.call?.startsWith("CreateUdObject")) ? "method" : "procedure";
+			for (const span of script?.spans ?? []) {
+				if (found.symbols.some((s) => s.file === file && s.name.toLowerCase() === span.name.toLowerCase())) continue;
+				const other: Survey["symbols"][number] = { name: span.name, file, call: callFrom(file, span.name, kind, codeFolderNow()) };
+				give(other);
+				if (other.code) found.symbols.push(other);
+			}
+		}
+	}
 	for (const node of plan.nodes.filter((n) => n.kind === "call" && typeof n.ref === "string" && n.ref.trim())) {
 		if (!stillHere()) return "";
 		const name = node.ref!.trim().split(".").filter(Boolean).at(-1);
@@ -352,10 +434,9 @@ export async function survey(plan: Plan): Promise<string> {
 		const symbol = (await session.workspaceSymbols(name).catch(() => [])).find((s) => s.name.toLowerCase() === name.toLowerCase());
 		if (!stillHere()) return "";
 		if (!symbol || !allowedWorkspaceContextRel(fileOf(symbol.location.uri), snapshot(state).workspace)) continue;
-		const start = symbol.location.range.start.line;
-		const code = await readLines(symbol.location.uri, start, start + 12);
+		const called = await procedureCalled(node.ref!);
 		if (!stillHere()) return "";
-		if (code !== null) found.calls.push({ ref: node.ref!, code: code.trim() });
+		if (called && !found.calls.some((c) => c.ref === node.ref)) found.calls.push({ ref: node.ref!, call: called.call, code: cut(called.code, room(MAX_CALLED_CHARS, budgetNow())) });
 		if (session.supports("ssl/callGraph")) {
 			const graph: any = await session.request("ssl/callGraph", { textDocument: { uri: symbol.location.uri }, procedure: name, depth: 1 }).catch(() => null);
 			if (!stillHere()) return "";
@@ -385,11 +466,29 @@ export async function survey(plan: Plan): Promise<string> {
 		if (!stillHere()) return "";
 		found.targets.push({ path: targetRel, outline: lines.join("\n") });
 	}
-	const nothing = !found.calls.length && !found.targets.length && !found.symbols.length && !found.hits.length && !found.callGraph.length;
-	return surveySaid(formatSurvey(found), nothing, unsearched);
+	// Data sources: the ones the chart, the ticket or the plan doc names, or the words above were found in.
+	const said = [plan.title, typeof plan.goal === "string" ? plan.goal : "", ...plan.nodes.flatMap((n) => [n.text, n.ref ?? "", n.notes ?? ""]), also].join("\n");
+	const saidLow = said.toLowerCase();
+	const sources: NonNullable<Survey["sources"]> = [];
+	const inHits = new Set(found.hits.map((h) => h.file));
+	for (const file of ((await backend.files().catch(() => null)) ?? []).filter((f) => /\.ds(\.txt)?$/i.test(f))) {
+		if (!stillHere()) return "";
+		const fRel = allowedWorkspaceContextRel(resolvePath(root, file), snapshot(state).workspace);
+		if (!fRel || sources.length >= 8) continue;
+		if (!inHits.has(fRel) && !saidLow.includes(scriptCallName(fRel, codeFolderNow()).toLowerCase())) continue;
+		const text = await readPlanDoc(resolvePath(root, file));
+		if (text) sources.push({ file: fRel, call: runDataSource(fRel, codeFolderNow()), text: cut(text.trim(), room(MAX_SOURCE_CHARS, budgetNow())) });
+	}
+	if (sources.length) found.sources = sources;
+	Object.assign(found, await describedTables(said, untrack(docs), budgetNow(), readPlanDoc));
+	const nothing = !found.calls.length && !found.targets.length && !found.symbols.length && !found.hits.length && !found.callGraph.length && !sources.length && !found.tables?.length && !found.otherTables?.length;
+	if (!stillHere()) return "";
+	return surveySaid(formatSurvey(found, budgetNow()), nothing, unsearched);
 }
 
 const MAX_CONTEXT_CHARS = 8000;
+const MAX_CALLED_CHARS = 1200;
+const MAX_MATCHED_CHARS = 1800;
 
 /** Answers an agent's `CONTEXT` block from the workspace and the server. */
 export async function readContext(requests: ContextRequest[]): Promise<string> {
@@ -414,19 +513,13 @@ export async function readContext(requests: ContextRequest[]): Promise<string> {
 					() => null,
 				);
 				if (!stillHere()) return "";
-				parts.push(`FILE ${r.file}:`, text === null ? "(no such file in the workspace)" : text.slice(0, MAX_CONTEXT_CHARS));
+				parts.push(`FILE ${r.file}:`, text === null ? "(no such file in the workspace)" : cut(text, room(MAX_CONTEXT_CHARS, budgetNow())));
 			}
 		}
 		if (r.procedure) {
-			const symbols = await session.workspaceSymbols(r.procedure).catch(() => []);
+			const called = await procedureCalled(r.procedure);
 			if (!stillHere()) return "";
-			const curWs = snapshot(state).workspace;
-			const symbol = symbols.find(
-				(s) => s.name.toLowerCase() === r.procedure!.toLowerCase() && Boolean(allowedWorkspaceContextRel(fileOf(s.location.uri), curWs)),
-			);
-			const code = symbol && (await readLines(symbol.location.uri, symbol.location.range.start.line, symbol.location.range.end.line));
-			if (!stillHere()) return "";
-			parts.push(`PROCEDURE ${r.procedure}:`, code ? code.slice(0, MAX_CONTEXT_CHARS) : "(no such procedure in the workspace)");
+			parts.push(`PROCEDURE ${r.procedure}${called ? `, in ${called.file}, called from another script as ${called.call}` : ""}:`, called ? cut(called.code, room(MAX_CONTEXT_CHARS, budgetNow())) : "(no such procedure in the workspace)");
 		}
 		if (r.element) {
 			const text = await describeElement(r.element, root).catch(() => "");
@@ -438,15 +531,15 @@ export async function readContext(requests: ContextRequest[]): Promise<string> {
 }
 
 /** The planning skill, when the style guide has provided it. */
-async function planningSkills(path: string, isActive: () => boolean): Promise<string[]> {
+async function planningSkills(isActive: () => boolean): Promise<string[]> {
 	if (snapshot(agent).status.state !== "ready") await start();
 	if (!isActive() || snapshot(agent).status.state !== "ready") return [];
 	const skills = ((await backend.agent("skills", []).catch(() => [])) as { id: string }[]).map((s) => s.id);
 	if (!isActive()) return [];
-	if (skills.includes("ssl-plan")) return ["ssl-plan"];
-	warn(path, "The style guide's ssl-plan skill is not installed, so the agent has only a basic prompt to go on.");
-	return [];
+	return skills.includes("ssl-plan") ? ["ssl-plan"] : [];
 }
+/** The planning skill's text, for a machine where opencode does not have it: the starter pack's own copy. */
+const planningGuide = (skills: string[]) => (skills.length ? undefined : fallbackSkillPrompt("ssl-plan"));
 
 export function warn(path: string, text: string) {
 	setAssists((s) => {
@@ -476,11 +569,11 @@ export function stopAssist(path: string) {
 	void interrupt();
 }
 
-export async function askAgent(path: string, stage: string, text: string, skills: string[], toolLimit?: number): Promise<string | null> {
+export async function askAgent(path: string, stage: string, text: string, skills: string[], toolLimit?: number, variant?: string): Promise<string | null> {
 	const epoch = assistEpoch;
 	if (stopped.has(path)) throw new Stopped();
 	update(path, { progress: `${stage}: waiting for ${currentModelNow() || "the agent"}…` });
-	const reply = await ask(text, { title: `${stage}: ${rel(path)}`, skills, show: `${stage}: ${rel(path)}`, toolLimit, channel: "automation" });
+	const reply = await ask(text, { title: `${stage}: ${rel(path)}`, skills, show: `${stage}: ${rel(path)}`, toolLimit, variant, channel: "automation" });
 	if (epoch !== assistEpoch) throw new Stopped();
 	if (!reply) {
 		if (stopped.has(path)) throw new Stopped();
@@ -499,7 +592,7 @@ export async function askAgent(path: string, stage: string, text: string, skills
 		notify(`The agent did not finish: ${reply.error ?? reply.outcome}`, "error");
 		return null;
 	}
-	if (looksCut(text.length, input)) warn(path, CUT);
+	if (looksCut(text.length, input + (reply.tokens?.cached ?? 0))) warn(path, CUT);
 	return reply.text;
 }
 
@@ -539,7 +632,7 @@ export const begin = (path: string, running: AssistState["running"], work: () =>
 async function workOf(path: string, plan: Plan, isActive: () => boolean): Promise<string | undefined> {
 	const ticket = typeof plan.ticket === "string" ? plan.ticket.trim() : "";
 	if (!ticket) return undefined;
-	const work = await workPrompt(ticket, { plans: false });
+	const work = await workPrompt(ticket, { plans: false, budget: budgetNow() });
 	if (!isActive()) return undefined;
 	if (!work) warn(path, `This plan is for ${ticket}, which is not among the project's tickets, so the agent is not told what the ticket asks.`);
 	return work?.text;
@@ -566,29 +659,34 @@ export function refine(path: string) {
 		const ensurePaid = createPaidTurnGuard("Refine", 4, active);
 		if (!(await ensurePaid(4))) return;
 		update(path, { progress: "Surveying the workspace…" });
-		const found = await survey(plan);
-		if (!active()) return;
-		const skills = await planningSkills(path, active);
-		if (!active()) return;
 		const work = await workOf(path, plan, active);
 		if (!active()) return;
+		const found = await survey(plan, work);
+		if (!active()) return;
+		const skills = await planningSkills(active);
+		if (!active()) return;
+		// What it asked for and was shown stays: each turn is a session of its own, so what is left out is not known.
+		let read = "";
 		let extra: string | undefined;
 		let blocks: Record<string, string> = {};
 		for (let round = 0; round < 4; round++) {
 			if (!(await ensurePaid(4 - round))) return;
-			const text = await askAgent(path, "Refine the plan", refinePrompt(plan, found, together(work, extra)), skills, ASSIST_TOOL_LIMIT);
+			const told = refinePrompt(plan, found, together(planningGuide(skills), work, read, extra));
+			const text = await askAgent(path, "Refine the plan", told, skills, ASSIST_TOOL_LIMIT);
 			if (!active() || text === null) return;
 			blocks = readBlocks(text);
-			const wanted = round < 3 ? parseContext(blocks.CONTEXT) : [];
+			const wanted = round < 3 ? stillToRead(parseContext(blocks.CONTEXT), told) : [];
 			if (wanted.length) {
 				update(path, { progress: "Reading what the agent asked for…" });
-				extra = await readContext(wanted);
+				read = together(read, await readContext(wanted)) ?? "";
+				extra = undefined;
 				if (!active()) return;
 				continue;
 			}
-			if (Object.keys(blocks).length) break;
-			if (round > 0) break;
-			extra = "Your last reply had none of the marker lines. Reply using only them.";
+			const onlyAsked = Object.keys(blocks).join() === "CONTEXT";
+			if (Object.keys(blocks).length && !onlyAsked) break;
+			if (round > (onlyAsked ? 2 : 0)) break;
+			extra = onlyAsked ? "All you asked to read is above, as far as the project has it. Reply with the QUESTIONS and CHART blocks now." : "Your last reply had none of the marker lines. Reply using only them.";
 		}
 		if (!active()) return;
 		const questions = parseQuestions(blocks.QUESTIONS);
@@ -629,9 +727,11 @@ export function writeSpec(path: string) {
 		const ensurePaid = createPaidTurnGuard("Write plan doc", 2, active);
 		if (!(await ensurePaid(2))) return;
 		update(path, { progress: "Surveying the workspace…" });
-		const found = await survey(plan);
+		const work = await workOf(path, plan, active);
 		if (!active()) return;
-		const skills = await planningSkills(path, active);
+		const found = await survey(plan, work);
+		if (!active()) return;
+		const skills = await planningSkills(active);
 		if (!active()) return;
 		const limits = snapshot(state).settings.limits;
 		const file = specPath(path);
@@ -644,26 +744,29 @@ export function writeSpec(path: string) {
 		const original = originalRaw ?? "";
 		if (!active()) return;
 		// With code already built, this revises the spec, and only what changed needs saying.
-		const revision = revisionText(plan, original ? original.split("\n## Units")[0]!.trim() : null);
-		const work = await workOf(path, plan, active);
-		if (!active()) return;
+		const revision = revisionText(plan, original ? withoutAssumed(original.split("\n## Units")[0]!) : null);
 		if (!(await ensurePaid(2))) return;
-		let text = await askAgent(path, "Write the plan doc", specPrompt(plan, found, limits, together(work, revision)), skills, ASSIST_TOOL_LIMIT);
+		let text = await askAgent(path, "Write the plan doc", specPrompt(plan, found, limits, together(planningGuide(skills), work, revision)), skills, ASSIST_TOOL_LIMIT);
 		if (!active() || text === null) return;
 		let parsed = parseSpec(text);
 		const lacking = () => [!parsed.spec && "SPEC", !revision && !parsed.units.length && "UNITS", !revision && !parsed.map.length && "MAP"].filter(Boolean);
 		if (lacking().length) {
 			if (!(await ensurePaid(1))) return;
-			text = await askAgent(path, "Write the plan doc", specPrompt(plan, found, limits, [work, revision, `Your last reply lacked these blocks, or they did not parse as JSON: ${lacking().join(", ")}. Reply again with every block.`].filter(Boolean).join("\n\n")), skills, ASSIST_TOOL_LIMIT);
+			text = await askAgent(path, "Write the plan doc", specPrompt(plan, found, limits, [planningGuide(skills), work, revision, `Your last reply lacked these blocks, or they did not parse as JSON: ${lacking().join(", ")}. Reply again with every block.`].filter(Boolean).join("\n\n")), skills, ASSIST_TOOL_LIMIT);
 			if (!active() || text === null) return;
 			parsed = parseSpec(text);
 		}
 		if (!active()) return;
 		if (!parsed.spec) return warn(path, "The agent did not return a plan doc it could be read from. Try again, or choose another model.");
+		parsed.units = inPlannedScripts(parsed.units, plan, codeFolderNow());
 		// Re-read the latest plan before saving questions so concurrent edits aren't clobbered.
 		const latest = planOf(path) ?? plan;
-		const asked = addQuestions(latest, parsed.questions);
-		if (openQuestions(asked).length) {
+		const asked = addQuestions(latest, askedOf(parsed.questions));
+		const unanswered = openQuestions(asked);
+		// What the doc assumed is read and changed in the review, with the doc it belongs to. Only a question it could
+		// not assume an answer to sends the doc back unread.
+		const assumed = parsed.questions.filter((q) => q.assumed && unanswered.some((d) => d.question === q.question));
+		if (unanswered.length > assumed.length) {
 			if (!savePlan(path, asked)) return notify("Could not save the agent's questions to the plan.", "error");
 			return notify("The agent has questions before it can finish the plan doc.");
 		}
@@ -673,6 +776,7 @@ export function writeSpec(path: string) {
 			{ label: "Every node is accounted for", ok: !missing.length, detail: missing.length ? `nothing says what becomes of ${missing.map((n) => `"${n.text}"`).join(", ")}` : undefined },
 			{ label: `Each script under ${limits.codeLines} code lines`, ok: parsed.units.some((u) => typeof u.lines === "number") ? !over.length : null, detail: over.length ? over.map((o) => `${o.script}: about ${o.lines}`).join(", ") : "by the agent's own estimate" },
 			{ label: "Says what already exists", ok: /prior art/i.test(parsed.spec) },
+			...(assumed.length ? [{ label: assumed.length === 1 ? "One answer was assumed" : `${assumed.length} answers were assumed`, ok: null, detail: assumed.map((q, i) => `${assumed.length > 1 ? `\n${i + 1}. ` : ""}${q.question} ${q.assumed}`).join("") }] : []),
 		];
 		const blocked = missing.length ? "Every node needs an answer before this can be approved. Reject it, and write it again." : over.length ? "A script goes over the size limit: the plan doc must split it (decision 0006). Reject it, and write it again." : undefined;
 		let appliedText: string | null = null;
@@ -680,14 +784,21 @@ export function writeSpec(path: string) {
 			title: `Plan doc: ${rel(file, root)}`,
 			path: file,
 			original,
-			proposed: printSpec(parsed.spec, parsed.units, parsed.map, planHash(plan)),
+			proposed: printSpec([withoutAssumed(parsed.spec), printAssumed(assumed)].filter(Boolean).join("\n\n"), parsed.units, parsed.map, planHash(plan)),
 			language: "markdown",
 			checks,
 			blocked,
-			note: "A plan doc is the build's only memory. Nothing has been built, and the code is untouched.",
+			note: `${assumed.length ? "What was assumed stands under its own heading, near the end: change a line there, or reject the doc to answer the questions yourself. " : ""}A plan doc is the build's only memory. Nothing has been built, and the code is untouched.`,
 			acceptLabel: "Approve the plan doc",
-			onAccept: async (final) => {
+			onReject: () => {
+				// They are still open: the next doc is written from your answers.
+				if (assumed.length && active()) savePlan(path, addQuestions(planOf(path) ?? plan, askedOf(assumed)));
+			},
+			onAccept: async (reviewed) => {
 				if (!active()) return;
+				// The assumptions you approved are answers now, and the doc is of the plan with them in it.
+				const answers = assumedIn(reviewed).map((a) => ({ ...a, node: assumed.find((q) => q.question === a.question)?.node }));
+				const final = answers.length ? reviewed.replace(/<!-- plan [0-9a-f]+ -->/, `<!-- plan ${planHash(withAnswers(plan, answers))} -->`) : reviewed;
 				const currentRaw = await readPlanDoc(file);
 				if (!active()) return;
 				if (currentRaw === null && (await fileExists(file))) {
@@ -738,6 +849,7 @@ export function writeSpec(path: string) {
 					const cur = (s[path] ??= blank());
 					cur.specVersion += 1;
 				});
+				if (answers.length && !savePlan(path, withAnswers(planOf(path) ?? plan, answers))) notify("Could not save the assumed answers to the plan.", "error");
 				notify("Plan doc approved and saved.");
 			},
 		});

@@ -22,6 +22,7 @@ import {
 	type McpServerEntry,
 } from "../src/shared/agentCustomizations";
 import type { AgentPermissionProfile } from "../src/shared/protocol";
+import { ACTING_TOOLS, effectOf } from "./permissionEffect";
 import { Agent, buildSessionPermissions, readLocalOpencodeServiceFile } from "../src/bun/agent";
 import { CustomizationsStore } from "../src/bun/customizations";
 import { dirs } from "../src/bun/paths";
@@ -55,12 +56,15 @@ describe("ADR 0057 shared pure contracts", () => {
 			for (const allowMcpTools of bools) {
 				for (const isAutomation of bools) {
 					const rules = buildSessionPermissions(profile, allowMcpTools, isAutomation);
-					const byAction = new Map(rules.map((r) => [r.action, r.effect]));
+					const byAction = { get: (action: string) => effectOf(rules, action) };
 
 					// Always denied regardless of profile or flags
 					expect(byAction.get("external_directory")).toBe("deny");
 					expect(byAction.get("browser")).toBe("deny");
 					expect(byAction.get("experimental_image_generate")).toBe("deny");
+					for (const tool of ACTING_TOOLS) expect(`${tool} ${byAction.get(tool)}`).toBe(`${tool} deny`);
+					// Without a server of the user's, a tool that a later opencode brings is closed too, and so is code mode.
+					for (const tool of ["execute", "a_tool_of_next_year"]) expect(byAction.get(tool)).toBe(allowMcpTools ? undefined : "deny");
 
 					// MCP resource tools are denied unless allowMcpTools is true
 					for (const mcpAct of ["opencode_list_mcp_resources", "opencode_read_mcp_resource", "opencode_watch_mcp_event"]) {
@@ -104,11 +108,11 @@ describe("ADR 0057 shared pure contracts", () => {
 				}
 			}
 		}
-		// P0-2 ratchet: empty or unknown profile strings MUST fail-closed to full 16-action sandbox
+		// P0-2 ratchet: empty or unknown profile strings MUST fail-closed to sandbox, which has no tools
 		for (const bad of ["", "admin", "unrestricted", undefined] as any[]) {
 			const rules = buildSessionPermissions(bad, false, false);
-			const byAction = new Map(rules.map((r) => [r.action, r.effect]));
-			expect(rules.length).toBe(16);
+			const byAction = { get: (action: string) => effectOf(rules, action) };
+			expect(rules).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
 			expect(byAction.get("shell")).toBe("deny");
 			expect(byAction.get("edit")).toBe("deny");
 			expect(byAction.get("read")).toBe("deny");
@@ -594,8 +598,8 @@ describe("ADR 0057 local opencode service discovery & runtime endpoints", () => 
 			// Verify session was created with interactive permission profile
 			const createCall = recordedReplies.find((r) => r.path === "/api/session");
 			const perms = createCall?.body?.permissions as { action: string; effect: string }[];
-			expect(perms.some((p) => p.action === "shell" && p.effect === "ask")).toBe(true);
-			expect(perms.some((p) => p.action === "read" && p.effect === "allow")).toBe(true);
+			expect(effectOf(perms, "shell")).toBe("ask");
+			expect(effectOf(perms, "read")).toBe("allow");
 
 			// Non-interactive automation session MUST auto-reject permission.asked and auto-cancel form.created without emitting prompts to UI
 			const preAutoEvents = events.length;
@@ -607,8 +611,8 @@ describe("ADR 0057 local opencode service discovery & runtime endpoints", () => 
 			expect(autoReply.outcome).toBe("succeeded");
 			const autoCreateCalls = recordedReplies.filter((r) => r.path === "/api/session");
 			const autoPerms = autoCreateCalls[autoCreateCalls.length - 1]?.body?.permissions as { action: string; effect: string }[];
-			expect(autoPerms.some((p) => p.action === "shell" && p.effect === "deny")).toBe(true);
-			expect(autoPerms.some((p) => p.action === "read" && p.effect === "deny")).toBe(true);
+			expect(effectOf(autoPerms, "shell")).toBe("deny");
+			expect(effectOf(autoPerms, "read")).toBe("deny");
 			const autoPermReject = recordedReplies.find((r) => r.path.includes("perm_auto_1") && r.body?.decision === "reject");
 			expect(autoPermReject).toBeTruthy();
 			const autoFormCancel = recordedReplies.find((r) => r.path.includes("form_auto_1") && r.method === "DELETE");
@@ -1012,7 +1016,7 @@ describe("QA Pass 1 Security & Integrity Ratchets (P0-1, P0-2, P1-3, P1-4, P2-8)
 			const sandboxReply = await agent.ask({ text: "Plain sandbox", permissionProfile: "" as any, keep: true });
 			expect(sandboxReply.outcome).toBe("succeeded");
 			const sandboxCreate = calls.filter((c) => c.path === "/api/session").at(-1)!;
-			expect(sandboxCreate.body.permissions.length).toBe(16);
+			expect(sandboxCreate.body.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
 			await expect(
 				agent.call("replyPermission", [{ sessionID: sandboxReply.sessionID, requestID: "any", decision: "once" }]),
 			).rejects.toThrow(/non-interactive/i);

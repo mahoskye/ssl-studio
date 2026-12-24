@@ -471,7 +471,7 @@ const notices = () => snapshot(state).messages.map((m) => m.text);
 const typeInto = (path: string, text: string) => (documents.get(path)!.model as any).pushEditOperations([], [{ range: new FakeRange(1, 1, 1, 1), text }], () => null);
 
 /** A folder of files held here, as the backend would give and take them. What is written, and what is kept in history first, is listed. */
-function workspaceOf(files: Record<string, string>, agentReply?: string) {
+function workspaceOf(files: Record<string, string>, agentReply?: string | string[]) {
 	const disk: Record<string, string> = { ...files };
 	const writes: [string, string][] = [];
 	const kept: string[] = [];
@@ -492,7 +492,7 @@ function workspaceOf(files: Record<string, string>, agentReply?: string) {
 		}
 		if (method === "agent" && args[0] === "ask" && agentReply !== undefined) {
 			prompts.push((args[1] as { text: string }[])[0]!.text);
-			return { sessionID: "session", text: agentReply, outcome: "succeeded", tokens: { input: 4000, output: 40 } };
+			return { sessionID: "session", text: [agentReply].flat()[prompts.length - 1] ?? [agentReply].flat().at(-1), outcome: "succeeded", tokens: { input: 4000, output: 40 } };
 		}
 		return null;
 	};
@@ -515,7 +515,7 @@ describe("B8-6: nothing the agent wrote goes into the tidy note unseen, and a no
 	// Tidy runs on the isolated "automation" channel and logs status notes to Output -> Agent without polluting interactive chat entries.
 	const said = () => snapshot(state).outputEntries.filter((e) => e.channel === "agent").map((e) => e.text);
 
-	async function tidying(reply: string, files: Record<string, string> = { [NOTE_FILE]: NOTE }) {
+	async function tidying(reply: string | string[], files: Record<string, string> = { [NOTE_FILE]: NOTE }) {
 		const ws = workspaceOf({ [SCRIPT]: ":PROCEDURE Demo;\n:ENDPROC;\n", ...files }, reply);
 		await openFile(SCRIPT);
 		flush();
@@ -612,6 +612,7 @@ describe("B8-6: nothing the agent wrote goes into the tidy note unseen, and a no
 
 	test("a note that changed after the step read it is not written over: the review says so and stays", async () => {
 		const ws = await tidying("```markdown\nAll six steps hold.\n```\n");
+		typeInto(SCRIPT, "/* tidied;\n");
 		await runStep(5);
 		flush();
 		const shown = review()!;
@@ -628,6 +629,59 @@ describe("B8-6: nothing the agent wrote goes into the tidy note unseen, and a no
 		expect(ws.disk[NOTE_FILE]).toBe(newer);
 		// Not accepted, so still under review.
 		expect(step(5)).toBe("review");
+	});
+
+	test("a step on a long script asks for its changes only, and the review holds the whole script with them made", async () => {
+		const long = Array.from({ length: 90 }, (_, n) => `n${n} := ${n};`).join("\n") + "\n";
+		const edit = (search: string, put: string) => `<<<<<<< SEARCH\n${search}\n=======\n${put}\n>>>>>>> REPLACE\n`;
+		const ws = await tidying(`\`\`\`ssl\n${edit("n7 := 7;", "n7 := 70;")}\`\`\`\n\`\`\`markdown\n## Step 3\n\nstructure: n7\n\`\`\`\n`, { [SCRIPT]: long, [NOTE_FILE]: NOTE });
+		const { session } = await import("../src/view/lsp/session");
+		const analyze = session.analyze;
+		(session as any).analyze = async () => ({ diagnostics: [], symbols: [], timedOut: false });
+		await runStep(2);
+		(session as any).analyze = analyze;
+		flush();
+		expect(ws.prompts).toHaveLength(1);
+		expect(ws.prompts[0]).toContain("Do not write out the file.");
+		expect(review()!.original).toBe(long);
+		expect(review()!.proposed).toBe(long.replace("n7 := 7;", "n7 := 70;"));
+		await review()!.onAccept(review()!.proposed);
+		flush();
+		// The heading that the agent put over its entry is not said twice.
+		expect(ws.disk[NOTE_FILE]).toMatch(/## Step 3: Structure \([^)]+\)\n\nstructure: n7\n$/);
+	});
+
+	test("edits that have no place in the script: the whole script is asked for, and one that comes back as it was is unchanged", async () => {
+		const long = Array.from({ length: 90 }, (_, n) => `n${n} := ${n};`).join("\n") + "\n";
+		const ws = await tidying(["<<<<<<< SEARCH\nnowhere;\n=======\n>>>>>>> REPLACE\n", `\`\`\`ssl\n${long}\`\`\`\n`], { [SCRIPT]: long, [NOTE_FILE]: NOTE });
+		await runStep(2);
+		flush();
+		expect(ws.prompts).toHaveLength(2);
+		expect(ws.prompts[1]).toContain("Reply with the whole file");
+		expect(review()).toBeNull();
+		expect(step(2)).toBe("unchanged");
+	});
+
+	test("a reply that says UNCHANGED after a quote of the script is not taken for a script", async () => {
+		await tidying("Now it reads:\n\n```ssl\n:PROCEDURE Demo;\n```\n\nUNCHANGED\n");
+		await runStep(3);
+		flush();
+		expect(review()).toBeNull();
+		expect(step(3)).toBe("unchanged");
+	});
+
+	test("the last step is given what was changed since the tidy began, and asks nothing when that is nothing", async () => {
+		const ws = await tidying("```markdown\nResult: holds\n```\n");
+		await runStep(5);
+		flush();
+		expect(ws.prompts).toEqual([]);
+		expect(step(5)).toBe("unchanged");
+		expect(notices()).toContain("Nothing was changed since this tidy began, so there is nothing to verify.");
+		typeInto(SCRIPT, "/* tidied;\n");
+		await runStep(5);
+		flush();
+		expect(ws.prompts[0]).toContain("```diff\n@@ line 1 @@\n+ /* tidied;\n");
+		expect(review()!.title).toBe("Tidy 6/6 Verify");
 	});
 
 	test("an empty reply is not a note: the step fails, with nothing put up and nothing written", async () => {

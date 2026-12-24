@@ -714,7 +714,7 @@ export class LspSession {
 	}
 
 	/** Calls in text not in any editor, named by the procedure that makes them. The server reads an open document from its buffer. */
-	async scratchCalls(text: string): Promise<{ from: string; target: string; resolved: boolean }[]> {
+	async scratchCalls(text: string): Promise<{ from: string; target: string; resolved: boolean; line?: number }[]> {
 		await this.ready();
 		if (!this.supports("ssl/callGraph")) return [];
 		const myEpoch = this.epoch;
@@ -730,7 +730,7 @@ export class LspSession {
 				const parsed = monaco.Uri.parse(other);
 				return parsed.toString() === uri || parsed.fsPath === fsPath;
 			};
-			return (graph?.edges ?? []).filter((e: any) => matchesUri(e.location?.uri)).map((e: any) => ({ from: names.get(e.from) ?? e.from, target: e.target, resolved: Boolean(e.resolved) }));
+			return (graph?.edges ?? []).filter((e: any) => matchesUri(e.location?.uri)).map((e: any) => ({ from: names.get(e.from) ?? e.from, target: e.target, resolved: Boolean(e.resolved), line: e.location.range.start.line + 1 }));
 		} finally {
 			if (this.epoch === myEpoch && this.readyFlag) this.client.notify("textDocument/didClose", { textDocument: { uri } });
 		}

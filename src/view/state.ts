@@ -12,7 +12,7 @@ import {
 	isWorkspaceFilePath,
 	primaryFolderOf,
 	readOnlyFolderForPath as findReadOnlyFolder,
-	relativeInWorkspace as relativeInWs,
+	pathInWorkspace as pathInWs, relativeInWorkspace as relativeInWs,
 	workspaceFoldersOf,
 	workspaceKeyOf,
 } from "../shared/workspaceFile";
@@ -158,7 +158,13 @@ const [state, setStore] = createStore({
 	tableTextDefault: parseTableTextMode(recall(TABLE_TEXT_MODE_KEY)) as boolean | null,
 	/** Persisted default Markdown view mode (Source | Live | Read), shared across all Markdown documents. */
 	mdViewMode: parseMarkdownViewMode(recall(MARKDOWN_MODE_KEY)) as MarkdownViewMode | null,
+	/** The notices on screen. */
 	messages: [] as Message[],
+	/** Every notice not cleared yet, on screen or not: what the bell in the status bar opens. */
+	notices: [] as Message[],
+	noticesOpen: false,
+	/** The newest notice that was there when that list was last looked at. */
+	noticesSeen: 0,
 	output: [] as string[],
 	outputEntries: [] as OutputEntry[],
 	cursor: { line: 1, column: 1 },
@@ -173,9 +179,19 @@ const docs = new Map<string, Doc>();
 export const documents = docs;
 
 let nextMessage = 1;
+/** As VS Code has it (NotificationsToasts): how long a notice is on screen, and how many are kept behind the bell. */
+const NOTICE_MS = 10_000;
+const MAX_NOTICES = 50;
+
+/** While the pointer is on the notices nothing leaves, nor while the window is not the one in front. */
+let noticesHeld = false;
+export const holdNotices = (held: boolean) => void (noticesHeld = held);
+const noticesSeenNow = () => !noticesHeld && (typeof document === "undefined" || typeof document.hasFocus !== "function" || document.hasFocus());
+
 /**
- * A passing note goes away by itself. An error stays until it is dismissed,
- * and is written to Output, so it can be read again and copied.
+ * Says something at the window's corner, the way VS Code does: it leaves the screen after a while and is kept
+ * behind the bell in the status bar until it is cleared. An error with something to do about it, and a notice of
+ * something that is still so (`now`), stay on screen. All of it is written to Output too.
  */
 export function notify(text: string, kind: Message["kind"] = "info", action?: Message["action"], now?: Message["now"]) {
 	const id = nextMessage++;
@@ -187,15 +203,41 @@ export function notify(text: string, kind: Message["kind"] = "info", action?: Me
 		log(`error: ${safe}`);
 		shown = plainFileError(safe, snapshot(state).workspace?.root);
 	}
+	const message: Message = { id, kind, text: shown, action, ...(now ? { now } : {}) };
 	setState((s) => {
-		s.messages = [...s.messages.filter((m) => m.text !== shown).slice(-4), { id, kind, text: shown, action, ...(now ? { now } : {}) }];
+		s.messages = [...s.messages.filter((m) => m.text !== shown).slice(-4), message];
+		s.notices = [...s.notices.filter((m) => m.text !== shown).slice(1 - MAX_NOTICES), message];
 	});
-	// A note that offers something to do stays long enough to do it.
-	if (kind !== "error") setTimeout(() => dismiss(id), action ? 20000 : 4000);
+	if (now || (kind === "error" && action)) return;
+	const leave = () => {
+		if (noticesSeenNow()) return tuckAway([id]);
+		setTimeout(leave, NOTICE_MS / 2);
+	};
+	setTimeout(leave, NOTICE_MS);
 }
 
+/** Takes notices off the screen; the bell still has them. */
+export const tuckAway = (ids: readonly number[]) =>
+	setState((s) => {
+		s.messages = s.messages.filter((m) => !ids.includes(m.id));
+	});
+
+/** Opens or closes the list of notices. Nothing in it is news after that. */
+export const showNotices = (open: boolean) =>
+	setState((s) => {
+		s.noticesOpen = open;
+		s.noticesSeen = nextMessage - 1;
+		if (open) s.messages = [];
+	});
+export const clearNotices = () =>
+	setState((s) => {
+		s.messages = [];
+		s.notices = [];
+		s.noticesOpen = false;
+	});
+
 /** The notices that are no longer so: to be taken away. Reads the state, for the effect in the shell that does it. */
-export const outlived = (): number[] => state.messages.filter((m) => m.now && m.now() === null).map((m) => m.id);
+export const outlived = (): number[] => [...new Set([...state.messages, ...state.notices].filter((m) => m.now && m.now() === null).map((m) => m.id))];
 
 /** A notice that files changed on disk, or are gone: so for as long as one of them is marked as that, and not as the other. */
 const notifyMarked = (as: "changed" | "gone", paths: readonly string[], text: string) =>
@@ -212,6 +254,7 @@ export const saidNow = () => nextMessage - 1;
 export const dismiss = (id: number) =>
 	setState((s) => {
 		s.messages = s.messages.filter((m) => m.id !== id);
+		s.notices = s.notices.filter((m) => m.id !== id);
 	});
 
 let nextOutputId = 1;
@@ -406,6 +449,8 @@ export function recallLocalLayout(wsKey: string): Partial<Settings["layout"]> | 
 
 /** Workspace-relative display path (`<folderName>/<rel>` in multi-root workspaces, `<rel>` in single-root). */
 export const relativeInWorkspace = (path: string, ws: Workspace | null = state.workspace): string => relativeInWs(workspaceFoldersOf(ws), path);
+/** The other way: the file a path named so stands for. */
+export const pathInWorkspace = (rel: string, ws: Workspace | null = state.workspace): string => pathInWs(workspaceFoldersOf(ws), rel);
 
 async function guarded<T>(work: () => Promise<T>): Promise<T | undefined> {
 	try {
@@ -914,6 +959,7 @@ async function hydrateOpenedWorkspace(workspace: Workspace, seq: number, prevKey
 		s.bottomMaximized = false;
 		// What was said about the folder that is gone is no longer news.
 		s.messages = [];
+		s.notices = [];
 		s.quickPick = null;
 		s.centerView = "editors";
 		s.treeVersion += 1;
@@ -1445,6 +1491,7 @@ export async function closeWorkspace(): Promise<boolean> {
 			s.conflicts = {};
 			s.bottomMaximized = false;
 			s.messages = [];
+			s.notices = [];
 			s.quickPick = null;
 			s.centerView = "editors";
 			s.treeVersion += 1;
@@ -2851,10 +2898,10 @@ export async function openAtName(path: string, line: number) {
  * tab gets one that stays, and one that has a tab keeps it as it is: going to a place in a file looked at (a symbol,
  * a problem, back and forward) is still looking at it. Editing a tab, pinning it or moving it keeps it too.
  */
-export async function openFile(path: string, options: { group?: number; reveal?: Reveal; preview?: boolean; keep?: boolean; duringReview?: boolean } = {}) {
+export async function openFile(path: string, options: { group?: number; reveal?: Reveal; preview?: boolean; keep?: boolean; duringReview?: boolean; /** A tab for it, with what is in front and the keyboard left as they are. */ behind?: boolean; /** In front, with the keyboard left where it is. */ quiet?: boolean } = {}) {
 	path = canonical(path);
 	const activeReview = currentReviewSync();
-	if (!options.duringReview && activeReview && !activeReview.compare && !activeReview.replaceable) {
+	if (!options.duringReview && !options.behind && activeReview && !activeReview.compare && !activeReview.replaceable) {
 		const reviewTarget = resolveReviewTargetPath(activeReview.path, snapshot(state).workspace?.root, isInsideWorkspace, canonical);
 		if (!reviewTarget || canonical(reviewTarget) !== path) {
 			notify("Accept or reject the open review before switching to another file.");
@@ -2885,6 +2932,17 @@ export async function openFile(path: string, options: { group?: number; reveal?:
 	// Without this the slower preview read would land last and steal focus or take the tab of the file opened last.
 	if (options.preview && look !== looks) return letGoIfOnlyRead(path);
 	const group = Math.max(0, Math.min(options.group ?? curAfterRead.activeGroup, Math.max(0, curAfterRead.groups.length - 1)));
+	if (options.behind) {
+		setState((s) => {
+			const g = s.groups[group];
+			if (!g) return;
+			if (!g.tabs.includes(path)) g.tabs.push(path);
+			else if (g.preview === path) g.preview = null;
+			g.active ??= path;
+		});
+		if (!isUntitled(path)) recordRecentFile(path);
+		return;
+	}
 	if (options.reveal) pendingReveal.set(path, options.reveal);
 	closeComparison();
 	closeReplaceableReview();
@@ -2929,7 +2987,7 @@ export async function openFile(path: string, options: { group?: number; reveal?:
 		revealSignal.fire(path);
 		// Opened to stay (a double click, Enter in a list of files): the keyboard goes to it, also when it was already
 		// showing for a look and the editor had no change of file to hear of.
-		if (options.keep && !wasLook) focusEditor();
+		if (options.keep && !wasLook && !options.quiet) focusEditor();
 	});
 }
 

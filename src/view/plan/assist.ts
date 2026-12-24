@@ -3,9 +3,11 @@
 // no model. Replies use marker lines rather than fences, since a spec holds
 // fences of its own, and parsing is lenient, because models close markers the
 // wrong way (docs/spikes/planning-mode.md).
+import { room, type ContextBudget } from "../../shared/contextBudget";
 import { scanFencedBlocks } from "../../shared/markdownFences";
 import { baseName, isAllowedContextPath, relativeTo } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
+import { tablesSaid } from "../../shared/schemaIndex";
 import { codeMatchesRef } from "../../shared/workContext";
 import type { Drift, Reading } from "./built";
 import { offsetFor, type LayoutDirection } from "./chart";
@@ -66,7 +68,8 @@ const listOf = (v: unknown): Record<string, any>[] => (Array.isArray(v) ? v.filt
 
 // --- questions, kept in the plan so that no later prompt asks again ---------------
 
-export type Decision = { question: string; node?: string; answer?: string; suggested?: string[] };
+/** `assumed` is what a plan doc was written with, where the agent did not wait for the answer. It is never kept in the plan. */
+export type Decision = { question: string; node?: string; answer?: string; suggested?: string[]; assumed?: string };
 
 export const decisionsOf = (plan: Plan): Decision[] =>
 	Array.isArray(plan.decisions)
@@ -84,7 +87,29 @@ export function parseQuestions(block: string | undefined): Decision[] {
 			question: q.question.trim(),
 			...(typeof q.node === "string" ? { node: q.node } : {}),
 			...(Array.isArray(q.answers) && q.answers.length ? { suggested: q.answers.map(String) } : {}),
+			...(typeof q.assumed === "string" && q.assumed.trim() ? { assumed: q.assumed.replace(/\s+/g, " ").trim() } : {}),
 		}));
+}
+
+/** Questions as the plan keeps them: what was assumed becomes the first answer offered. */
+export const askedOf = (questions: Decision[]): Decision[] =>
+	questions.map(({ assumed, ...q }) => (assumed ? { ...q, suggested: [...new Set([assumed, ...(q.suggested ?? [])])] } : q));
+
+const ASSUMED = "## Assumed until you say otherwise";
+
+/** The part of a plan doc that says what it assumed: one question to a line, with what was taken. */
+export function printAssumed(questions: Decision[]): string {
+	const lines = questions.filter((q) => q.assumed).map((q) => `- **${q.question.replace(/\s+/g, " ").replace(/\*\*/g, "")}** ${q.assumed}`);
+	return lines.length ? [ASSUMED, "", ...lines].join("\n") : "";
+}
+
+/** A plan doc without that part. A doc written anew is given the old one to keep, and what was assumed then has been answered since. */
+export const withoutAssumed = (doc: string): string => doc.replace(/\r\n/g, "\n").split(/\n(?=## )/).filter((part) => !part.startsWith(ASSUMED)).join("\n").trim();
+
+/** The assumptions as they stand in a plan doc you approved, your own edits to them too: they are your answers from then on. */
+export function assumedIn(doc: string): { question: string; answer: string }[] {
+	const part = doc.replace(/\r\n/g, "\n").split(`${ASSUMED}\n`)[1]?.split(/\n## /)[0] ?? "";
+	return [...part.matchAll(/^- \*\*(.+?)\*\* +(\S.*)$/gm)].map((m) => ({ question: m[1]!, answer: m[2]!.trim() }));
 }
 
 export function addQuestions(plan: Plan, questions: Decision[]): Plan {
@@ -92,6 +117,10 @@ export function addQuestions(plan: Plan, questions: Decision[]): Plan {
 	for (const q of questions) if (!decisions.some((d) => sameQuestion(d.question, q.question))) decisions.push(q);
 	return decisions.length ? { ...plan, decisions } : plan;
 }
+
+/** The plan with these questions in it as answered. */
+export const withAnswers = (plan: Plan, answers: { question: string; node?: string; answer: string }[]): Plan =>
+	answers.reduce((p, a) => answerQuestion(addQuestions(p, [{ question: a.question, ...(a.node ? { node: a.node } : {}) }]), a.question, a.answer), plan);
 
 export function answerQuestion(plan: Plan, question: string, answer: string): Plan {
 	return {
@@ -214,18 +243,60 @@ export function parseContext(block: string | undefined): ContextRequest[] {
 		.slice(0, 6);
 }
 
+/**
+ * What it asks to read and was not already told: a ticket or a procedure that stands whole in the prompt, or a name
+ * that is no built-in's. Reading those again costs a turn, and the turn that asked is thrown away for it.
+ */
+export function stillToRead(requests: ContextRequest[], told: string): ContextRequest[] {
+	const lit = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return requests.filter((r) => {
+		if (r.file) {
+			const ticket = /([A-Za-z][A-Za-z0-9]*-\d+)\.md$/.exec(r.file)?.[1];
+			return !told.includes(`\nFILE ${r.file}:`) && !(ticket && new RegExp(`^(TICKET|PARENT EPIC) ${lit(ticket)}:`, "im").test(told));
+		}
+		if (r.procedure) {
+			const name = r.procedure.trim().split(".").at(-1) ?? "";
+			// Whole: up to its own end, with no other procedure begun before it.
+			return !new RegExp(`:PROCEDURE\\s+${lit(name)}\\s*;(?:(?!:PROCEDURE\\b)[\\s\\S])*?:ENDPROC\\b`, "i").test(told);
+		}
+		return /^[A-Za-z_]\w*$/.test(r.element?.trim() ?? "");
+	});
+}
+
 export { isAllowedContextPath };
 
 // --- the spec ---------------------------------------------------------------------------
 
-export type SpecUnit = { name: string; script?: string; parameters?: string[]; nodes?: string[]; calls?: string[]; lines?: number };
+/** `takes` is what each place of an array parameter holds, and `returns` what the caller receives, exactly: units are written one at a time, and two of them agree on a shape only by reading it here. */
+export type SpecUnit = { name: string; script?: string; parameters?: string[]; takes?: Record<string, string>; returns?: string; nodes?: string[]; calls?: string[]; lines?: number };
 export type NodeMap = { node: string; becomes: string };
 
 export function parseSpec(text: string) {
 	const blocks = readBlocks(text);
-	const units = listOf(jsonOf(blocks.UNITS)).filter((u) => typeof u.name === "string" && u.name.trim()) as SpecUnit[];
+	const units = (listOf(jsonOf(blocks.UNITS)).filter((u) => typeof u.name === "string" && u.name.trim()) as SpecUnit[]).map((u) =>
+		// `nMinutes?` says a parameter may be left out. It is no name, and code that is right would be sent back for it.
+		Array.isArray(u.parameters) ? { ...u, parameters: u.parameters.map((p) => String(p).trim().replace(/\?$/, "")) } : u,
+	);
 	const map = listOf(jsonOf(blocks.MAP)).filter((m) => typeof m.node === "string") as NodeMap[];
 	return { spec: blocks.SPEC ?? "", units, map, questions: parseQuestions(blocks.QUESTIONS) };
+}
+
+/**
+ * Each unit in the script the plan names. A model writes `DueDates/DueRules.ssl` for a target the plan calls
+ * `src/DueDates/DueRules.ssl`, and the build then made a second script outside the code folder.
+ */
+export function inPlannedScripts(units: SpecUnit[], plan: Plan, codeFolder = ""): SpecUnit[] {
+	const same = (s: string) => s.replace(/\\/g, "/").replace(/^\.?\//, "");
+	const targets = planTargetsOf(plan);
+	const code = same(codeFolder).replace(/\/$/, "");
+	return units.map((u) => {
+		if (typeof u.script !== "string" || !u.script.trim()) return u;
+		const script = same(u.script.trim());
+		const low = script.toLowerCase();
+		const target = targets.find((t) => same(t).toLowerCase() === low) ?? targets.find((t) => same(t).toLowerCase().endsWith(`/${low}`));
+		if (target) return { ...u, script: target };
+		return code && code !== "." && !low.startsWith(`${code.toLowerCase()}/`) ? { ...u, script: `${code}/${script}` } : { ...u, script };
+	});
 }
 
 /** Nodes the spec does not say what happens to. A chart's start and end still need saying; what is built and untouched does not. */
@@ -321,19 +392,46 @@ export function nounsOf(plan: Plan, limit = 8): string[] {
 	return [...words].sort((a, b) => b[1] - a[1] || b[0].length - a[0].length).slice(0, limit).map(([w]) => w);
 }
 
-export type Survey = { calls: { ref: string; code: string }[]; targets: { path: string; outline: string | null }[]; symbols: { name: string; file: string }[]; hits: { word: string; file: string; line: number; text: string }[]; callGraph: string[] };
+export type Survey = {
+	calls: { ref: string; code: string; call?: string }[];
+	targets: { path: string; outline: string | null }[];
+	/** `call` is how another script calls it, as it is written: a name and a file left the model to guess, and it guessed `DoProc`. */
+	symbols: { name: string; file: string; call?: string; code?: string }[];
+	hits: { word: string; file: string; line: number; text: string }[];
+	callGraph: string[];
+	/** Data sources, whole: how each is run, and what it returns. */
+	sources?: { file: string; call: string; text: string }[];
+	/** The project's own descriptions of its tables: without them a model guesses at column names, and the guess compiles. */
+	tables?: { name: string; text: string }[];
+	/** Tables the project describes that did not fit, or that nothing in the chart names. */
+	otherTables?: string[];
+};
 
 const MAX_SURVEY_CHARS = 6000;
 
-export function formatSurvey(s: Survey): string {
+export function formatSurvey(s: Survey, budget?: ContextBudget): string {
+	const most = room(MAX_SURVEY_CHARS, budget);
 	const parts: string[] = [];
 	if (s.targets.length) parts.push("TARGET SCRIPTS:", ...s.targets.map((t) => (t.outline === null ? `${t.path}: does not exist yet` : `${t.path} holds:\n${t.outline}`)));
-	if (s.calls.length) parts.push("WHAT THE CHART CALLS:", ...s.calls.map((c) => `${c.ref}:\n${c.code}`));
+	if (s.calls.length) parts.push("WHAT THE CHART CALLS:", ...s.calls.map((c) => `${c.ref}${c.call ? `, called from another script as ${c.call}` : ""}:\n${c.code}`));
+	parts.push(...tablesSaid(s));
+	if (s.sources?.length) parts.push("DATA SOURCES. Run one rather than write its SQL again:", ...s.sources.map((d) => `${d.call} runs ${d.file}:\n${d.text}`));
 	if (s.callGraph.length) parts.push("THEIR CALLERS AND CALLEES:", ...s.callGraph);
-	if (s.symbols.length) parts.push("PROCEDURES WHOSE NAMES MATCH THE CHART'S WORDS:", ...s.symbols.map((p) => `${p.name} in ${p.file}`));
+	if (s.symbols.length) parts.push("PROCEDURES WHOSE NAMES MATCH THE CHART'S WORDS:", ...s.symbols.map((p) => `${p.name} in ${p.file}${p.call ? `, called from another script as ${p.call}` : ""}${p.code ? `:\n${p.code}` : ""}`));
 	if (s.hits.length) parts.push("WHERE THE CHART'S WORDS APPEAR:", ...s.hits.map((h) => `${h.file}:${h.line}: ${h.text}`));
 	const text = parts.join("\n") || "Nothing in the workspace matched.";
-	return text.length > MAX_SURVEY_CHARS ? `${text.slice(0, MAX_SURVEY_CHARS)}\n(cut here; ask for more with a CONTEXT block)` : text;
+	return text.length > most ? `${text.slice(0, most)}\n(cut here; ask for more with a CONTEXT block)` : text;
+}
+
+/** The built-ins most procedures need. Only their names: what each takes and returns is asked of the language server. */
+export const USUAL_BUILT_INS = ["LSelect1", "LSearch", "SQLExecute", "RunSQL", "LimsRecordsAffected", "RunDS", "DoProc", "ExecFunction", "CreateUdObject", "BeginLimsTransaction", "EndLimsTransaction", "RaiseError", "GetLastSSLError", "ClearLastSSLError", "ErrorMes", "LimsTypeEx", "Empty", "ALen", "AAdd", "Today", "Now", "DateAdd", "DateDiff", "DateFromNumbers", "CToD", "LimsString"];
+
+/** One line for a built-in, from the server's words on it: how it is called, and what comes back. Null for a name the server does not know. */
+export function builtInLine(said: string): string | null {
+	const call = /```ssl\r?\n([\s\S]*?)```/.exec(said)?.[1]?.trim().split(/\r?\n/).at(-1)?.trim();
+	if (!call) return null;
+	const returns = /\*\*Returns:\*\*\s*([^\n]+)/.exec(said)?.[1]?.trim() ?? "";
+	return returns ? `${call} returns ${returns.length > 260 ? `${returns.slice(0, 260).replace(/\s+\S*$/, "")} …` : returns}` : call;
 }
 
 // --- prompts ---------------------------------------------------------------------------
@@ -346,7 +444,8 @@ const answered = (plan: Plan) => {
 };
 const planFor = (plan: Plan) => {
 	const { decisions: _kept, built: _built, ...rest } = plan;
-	return JSON.stringify(rest, null, 1);
+	// Where the shapes stand on the canvas, and when a test was last run, say nothing of the process.
+	return JSON.stringify(rest, (key, value) => (key === "offset" || key === "route" || key === "lastRun" ? undefined : value), 1);
 };
 
 export function refinePrompt(plan: Plan, survey: string, extra?: string): string {
@@ -356,10 +455,10 @@ export function refinePrompt(plan: Plan, survey: string, extra?: string): string
 		"The user designed a process as a flow chart, in plain words. Do not write code or a spec yet. Find what the chart leaves undecided: missing branches and failure paths, what happens to data, facts about this site that you cannot know. Check it against what already exists, so nothing is built twice.",
 		"Reply using only these marker lines, each on its own line, leaving out any block you do not need:",
 		"<<<QUESTIONS",
-		'a JSON list of what only the user can decide: {"question":"...","node":"n3","answers":["likely answer","another"]}. Ask only what changes the design. Do not guess at this site\'s database or systems: ask.',
+		'a JSON list of what only the user can decide: {"question":"...","node":"n3","answers":["likely answer","another"]}. Ask only what changes the design. Do not guess at this site\'s database or systems: ask. What the plan, the ticket or the tables below already settle is not a question: a column the ticket calls by another name than the table does goes by the table\'s name.',
 		">>>QUESTIONS",
 		"<<<CHART",
-		'JSON with what to change in the chart: {"nodes":[{"id":"a","kind":"step|decision|call|end","text":"plain words","why":"..."}],"edges":[{"from":"n3","to":"a","label":"no","why":"..."}],"remove":[{"from":"n3","to":"n6"}],"changes":[{"id":"n4","text":"...","notes":"...","why":"..."}]}. Edges may name your new ids. Plain words, no code.',
+		'JSON with what to change in the chart: {"nodes":[{"id":"a","kind":"step|decision|call|end","text":"plain words","why":"..."}],"edges":[{"from":"n3","to":"a","label":"no","why":"..."}],"remove":[{"from":"n3","to":"n6"}],"changes":[{"id":"n4","text":"...","notes":"...","why":"..."}]}. Edges may name your new ids. To put a node between n3 and n6, remove the edge from n3 to n6 and add one into the new node and one out of it. A decision has an edge out for each answer; a step has one. Plain words, no code.',
 		">>>CHART",
 		"<<<CONTEXT",
 		'a JSON list of what you need to read first: {"file":"Sample/Orders.ssl"}, {"procedure":"Name"} or {"element":"BuiltInName"}. If you ask for context, leave the other blocks out.',
@@ -372,6 +471,8 @@ export function refinePrompt(plan: Plan, survey: string, extra?: string): string
 		"WHAT ALREADY EXISTS, from the language server:",
 		survey,
 		...(extra ? ["", extra] : []),
+		"",
+		"YOUR TASK: say what this plan leaves undecided, and what in it disagrees with the ticket or with what already exists (a name, a limit, a unit). Hold each number and each condition against every other place that states it: \"more than 30\" and \"30 or more\" differ at 30. Reply with the marker lines given above, and nothing outside them.",
 	].join("\n");
 }
 
@@ -383,16 +484,16 @@ export function specPrompt(plan: Plan, survey: string, limits: { codeLines: numb
 		`Rules: each script stays under ${limits.codeLines} code lines; split into small scripts rather than exceed it. Reuse what already exists rather than rewriting it. A group in the chart becomes a comment region. Every node of the chart must be accounted for.`,
 		"Reply using exactly these marker lines, each on its own line:",
 		"<<<SPEC",
-		"markdown with these sections: Prior art (what already exists, and what you reuse); Procedures (parameters, return value, error paths); Data and transactions; Test plan (one case per path through the decisions).",
+		"markdown, some 60 lines, with these sections and no others: Prior art (what already exists, and what you reuse); Procedures (for each: what it does, step by step, and the rule for each decision and each boundary; what it takes and returns stands in UNITS and is not said twice); Data and transactions (the tables and columns by their own names; which built-in function reads or writes them is left to the build, which has the signatures); Error paths (which procedure raises, and which one catches); Test plan (one line for each path through the decisions). Say each thing once.",
 		">>>SPEC",
 		"<<<UNITS",
-		'a JSON list of what to write, callees first: {"name":"...","script":"Sample/Release.ssl","parameters":["..."],"nodes":["n4"],"calls":["..."],"lines":30}. lines is your estimate of its code lines.',
+		'a JSON list of what to write, a procedure for each job, some 40 lines each at most, callees first and the entry that calls them last: {"name":"...","script":"its path, written as the plan\'s targets write it","parameters":["..."],"takes":{"aSample":"{sId, dReceived}"},"returns":"{bDone, sReason}: .F. and why when it was not released. Raises on a database error","nodes":["n4"],"calls":["..."],"lines":30}. Each unit is written on its own, by someone who sees only this: takes says what each place of an array parameter holds, returns is the exact shape its callers read and what is raised, and a value never means one thing in one case and another in the next; braces mean an array, so a single value is written without them, ".T. when it was closed". A database error is raised to the caller, and never returned as .F. or as a message. Before you reply, follow each writing unit back: every column it writes must reach it as a parameter, from a unit that returns it. lines is your estimate of its code lines.',
 		">>>UNITS",
 		"<<<MAP",
 		'a JSON list saying what becomes of EVERY node, the start and end too: {"node":"n1","becomes":"the parameters of ReleaseSample"}.',
 		">>>MAP",
 		"<<<QUESTIONS",
-		'a JSON list of {"question":"...","node":"n3"} for anything only the user can decide. If you need one answered, say so here rather than guessing. [] if none.',
+		'a JSON list of what only the user can settle, three at most, the ones that change the design first. Leave out what the chart, the ticket, a decision above or the existing code already says, and what a developer would settle alone: {"question":"...","node":"n3","answers":["likely answer","another"],"assumed":"what the spec takes until the user says otherwise"}. Write the spec as you assumed: the user sees each assumption and may change it. Leave "assumed" out only where a wrong one would do harm; the spec then waits for the answer. [] if none, which is usual.',
 		">>>QUESTIONS",
 		"",
 		"THE PLAN:",
@@ -402,6 +503,8 @@ export function specPrompt(plan: Plan, survey: string, limits: { codeLines: numb
 		"WHAT ALREADY EXISTS, from the language server:",
 		survey,
 		...(extra ? ["", extra] : []),
+		"",
+		"YOUR TASK: write the spec of this plan. Split the work: reading, deciding and writing are units of their own, none above 40 lines, and the entry only calls them. Reply with the SPEC, UNITS, MAP and QUESTIONS blocks given above, and nothing outside them.",
 	].join("\n");
 }
 

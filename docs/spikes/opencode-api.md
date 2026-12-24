@@ -859,3 +859,39 @@ Verified discovery and `OPENCODE_CONFIG_CONTENT` schemas:
 
 The supported range is widened to `>=2.2.5 <2.6.0`.
 
+## 15. Used with 2.6.7 (2026-12-24)
+
+opencode updated itself to 2.6.7 during a day's work in the app with a local
+model. The adapter needs no version any more
+([ADR 0062](../adr/0062-no-opencode-version-gating.md)).
+
+- **New tools in a sandboxed turn.** `automation_create`, `generate_image`,
+  `generate_video` and `opencode_session_create` were open to it: the rules
+  named 16 tools to deny, and these were not among them. One turn took 53 steps.
+- **One rule closes them all:** `{ action: "*", resource: "*", effect: "deny" }`.
+  The last rule that matches wins, so what a profile allows comes after it.
+- **Less is sent.** With no tools to describe, a turn's overhead fell from 3,320
+  to 935 tokens.
+- **Cached tokens are counted apart.** `tokens.input` leaves them out: the check
+  for a prompt that was cut adds `tokens.cached`.
+
+## 16. Tools of the app's own (2.6.7, 2026-12-24)
+
+What the chat's tools rest on ([ADR 0076](../adr/0076-the-agent-works-in-the-open-files.md)).
+Tried with a local 35B model.
+
+- **A tool server is added while opencode runs:**
+  `PUT /api/experimental/mcp/{name}?location[directory]=…` with
+  `{ "config": { "type": "remote", "url", "headers", "oauth": false, "codemode": false } }`.
+  It holds for that folder. `DELETE` takes it away.
+- **`codemode: false` matters.** Without it the model gets one tool that runs
+  programs, and has to find the others from inside it.
+- **`GET /api/mcp` says when it is connected.** That took under 100 ms.
+- **What it asks of the server:** `server/discover`, `initialize`, a notice,
+  a `GET` (405 will do), `tools/list` and `tools/call`.
+- **A tool is called `<server>_<tool>`,** and a permission rule names it so.
+  `editor_*` matches all of them.
+- **Which tool is called** is in `session.tool.input.started`. The event
+  `session.tool.called` has the input and no name.
+- **A long input arrives whole.** A file of 236 lines took about 50 seconds in
+  which nothing came, so the panel has to say what is going on.

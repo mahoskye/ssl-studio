@@ -16,7 +16,7 @@ export type UnitStatus = "pending" | "running" | "passed" | "stuck" | "skipped" 
 export type BuildUnit = SpecUnit & {
 	status: UnitStatus;
 	code?: string;
-	/** The last attempt of a stuck unit, kept to look at. */
+	/** The last attempt of a stuck unit, kept to look at, or the last version of one sent back, to be put right. */
 	draft?: string;
 	/** Why it is stuck, in words the agent and you can both act on. */
 	problems?: string[];
@@ -26,6 +26,8 @@ export type BuildUnit = SpecUnit & {
 	answer?: string;
 	/** Your reason for rejecting it at review. */
 	feedback?: string;
+	/** The second opinion it was sent back with (`sendBackWith`). */
+	opinion?: string;
 	/** It edits a procedure that exists, rather than adding one. */
 	change?: boolean;
 	/**
@@ -320,7 +322,7 @@ export function modelCostNote(
 }
 
 /** Words that mean a step was described and not done, in any language's comments. */
-const PLACEHOLDER = /\b(todo|fixme|placeholder|stub|not implemented|to be implemented|implement (the )?(actual|real)|replace with (the )?(actual|real)|your (code|logic) here|logic (goes )?here)\b/i;
+const PLACEHOLDER = /\b(todo|fixme|placeholder|stub|not implemented|to be implemented|implement (the )?(actual|real)|replace with (the )?(actual|real)|your (code|logic) here|logic (goes )?here|dummy|for now,? (use|using|just|return|assume)|in a real (implementation|system|script)|would (come|be (read|taken|fetched)) from)\b/i;
 
 export function placeholderIn(code: string): string | null {
 	for (const line of code.split(/\r?\n/)) if (PLACEHOLDER.test(line)) return line.trim();
@@ -332,6 +334,8 @@ export type Edge = { from: string; target: string; resolved: boolean };
 export type Judged = {
 	unit: Pick<SpecUnit, "name" | "parameters" | "calls">;
 	code: string | null;
+	/** The script with the unit in it, which the lines of `after` are counted in. */
+	text?: string;
 	/** The script without this unit, and with it. */
 	before: Finding[];
 	after: Finding[];
@@ -349,6 +353,15 @@ export type Judged = {
 };
 
 /** Everything wrong with a unit, or nothing. Findings of info level and below do not count. */
+/**
+ * Where a finding is, as the agent can find it: the line itself. A unit is checked in its script, so the number is a
+ * line of a text the agent has not seen, and told only that, a model sent the same code back three times.
+ */
+export function placeOf(line: number, text?: string): string {
+	const said = text?.split(/\r?\n/)[line - 1]?.trim();
+	return said ? `In the line \`${said.length > 160 ? `${said.slice(0, 160)}…` : said}\`` : `Line ${line}`;
+}
+
 export function judgeUnit(j: Judged): string[] {
 	if (!j.code?.trim()) return ["Your reply had no ```ssl block, so nothing was written."];
 	const problems: string[] = [];
@@ -359,7 +372,7 @@ export function judgeUnit(j: Judged): string[] {
 	for (const f of j.after) {
 		if (f.severity <= 2 && added.has(f.code ?? "?")) {
 			const hint = diagnosticFixHint(f.code);
-			problems.push(`Line ${f.line}: ${f.code ?? "finding"}: ${f.message}${hint ? ` (Hint: ${hint})` : ""}`);
+			problems.push(`${placeOf(f.line, j.text)}: ${f.code ?? "finding"}: ${f.message}${hint ? ` (Hint: ${hint})` : ""}`);
 		}
 	}
 	const name = j.unit.name.toLowerCase();
@@ -647,6 +660,20 @@ export function procedureBodySpan(nodes: any[], name: string): ProcedureSpan | n
  * the whole of it, unless it lacks what stands before them.
  */
 export function proceduresInPlace(script: string, scriptTree: any[], piece: string, pieceTree: any[]): string | null {
+	const places = procedurePlaces(scriptTree, piece, pieceTree);
+	return places && withLines(script, places);
+}
+
+/** Lines of a script, 0-based and both included, and what comes in their stead: `to` before `from` puts it between two lines. */
+type LinePlace = { from: number; to: number; lines: string[] };
+
+function withLines(script: string, places: readonly LinePlace[]): string {
+	const lines = script.split(/\r?\n/);
+	for (const { from, to, lines: put } of places.toSorted((a, b) => b.from - a.from || b.to - a.to)) lines.splice(from, to - from + 1, ...put);
+	return lines.join(script.includes("\r\n") ? "\r\n" : "\n");
+}
+
+function procedurePlaces(scriptTree: any[], piece: string, pieceTree: any[]): LinePlace[] | null {
 	const theirs = procedureSpans(pieceTree);
 	const ours = procedureSpans(scriptTree);
 	const only = pieceTree.every((node) => node.kind === "procedure" || NON_CODE_KINDS.has(node.kind));
@@ -657,16 +684,12 @@ export function proceduresInPlace(script: string, scriptTree: any[], piece: stri
 	const lacksHead = (starts(pieceTree) === "procedure" && starts(scriptTree) !== "procedure") || (hasHead(scriptTree, ours) && !hasHead(pieceTree, theirs));
 	const lacksCode = scriptTree.some((node) => node.kind !== "procedure" && node.kind !== "region" && !NON_CODE_KINDS.has(node.kind));
 	if (theirs.length >= ours.length && !lacksHead && !lacksCode) return null;
-	const lines = script.split(/\r?\n/);
 	const pieceLines = piece.split(/\r?\n/);
-	const placed = theirs.map((span) => {
+	return theirs.map((span) => {
 		const bare = span.startLine === procedureBodySpan(pieceTree, span.name)!.startLine;
-		return { span, at: bare ? procedureBodySpan(scriptTree, span.name)! : spanOf(ours, span.name)! };
+		const at = bare ? procedureBodySpan(scriptTree, span.name)! : spanOf(ours, span.name)!;
+		return { from: at.startLine, to: at.endLine, lines: pieceLines.slice(span.startLine, span.endLine + 1) };
 	});
-	for (const { span, at } of placed.toSorted((a, b) => b.at.startLine - a.at.startLine)) {
-		lines.splice(at.startLine, at.endLine - at.startLine + 1, ...pieceLines.slice(span.startLine, span.endLine + 1));
-	}
-	return lines.join(script.includes("\r\n") ? "\r\n" : "\n");
 }
 
 /**
@@ -692,11 +715,101 @@ export function lacksTheUnsent(procedure: string, sent: number, reply: string): 
 	return unseen.filter((line) => !has.has(line)).length * 2 > unseen.length;
 }
 
+/**
+ * Whether a piece can be the whole of a script that has no procedures to tell it by: it begins and ends as the script
+ * does, or is not much shorter. Three lines of a script of nine are an edit, whatever was asked for.
+ */
+export function longAsScript(script: string, piece: string): boolean {
+	const count = (text: string) => text.split(/\r?\n/).filter((line) => line.trim()).length;
+	return beginsAndEndsAs(script, piece) || count(piece) * 3 >= count(script) * 2;
+}
+
 /** Whether a piece begins and ends as the file does, which a part of it that was worked on does not. */
 export function beginsAndEndsAs(file: string, piece: string): boolean {
 	const lines = (text: string) => text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 	const [ours, theirs] = [lines(file), lines(piece)];
 	return ours[0] === theirs[0] && ours.at(-1) === theirs.at(-1);
+}
+
+/**
+ * A script with a few of its lines replaced by a piece that begins and ends as they do: for a reply that shows only the
+ * block it changed. The piece's first lines, as many as it takes, must stand in one place only, and its last lines in
+ * one place after that. Null when they do not, or when the piece leaves out more than a third of what stands between:
+ * that is a shortened quote, not a replacement.
+ */
+export function linesInPlace(script: string, piece: string): string | null {
+	const place = linesPlace(script, piece);
+	return place && withLines(script, [place]);
+}
+
+function linesPlace(script: string, piece: string): LinePlace | null {
+	const scriptLines = script.split(/\r?\n/);
+	const pieceLines = piece.replace(/\s+$/, "").split(/\r?\n/);
+	while (pieceLines.length && !pieceLines[0]!.trim()) pieceLines.shift();
+	const coded = (lines: string[]) => lines.flatMap((line, n) => (line.trim() ? [{ text: line.trim(), n }] : []));
+	const [ours, theirs] = [coded(scriptLines), coded(pieceLines)];
+	if (theirs.length < 3) return null;
+	/** Where the only run of our lines is that the piece's lines begin with, read in the given direction. */
+	const onlyRun = (step: 1 | -1, from: number): number => {
+		const wanted = step === 1 ? theirs : theirs.toReversed();
+		let places = ours.flatMap((_, n) => (n >= from ? [n] : []));
+		for (let k = 0; k < wanted.length; k++) {
+			places = places.filter((n) => n + k * step >= from && ours[n + k * step]?.text === wanted[k]!.text);
+			if (places.length === 1) return places[0]!;
+		}
+		return -1;
+	};
+	const first = onlyRun(1, 0);
+	const last = first < 0 ? -1 : onlyRun(-1, first);
+	if (last <= first) return null;
+	const given = new Set(theirs.map((line) => line.text));
+	const between = ours.slice(first, last + 1);
+	if (between.filter((line) => !given.has(line.text)).length * 3 > between.length) return null;
+	const margin = (line: string) => /^\s*/.exec(line)![0];
+	const [from, to] = [margin(pieceLines[theirs[0]!.n]!), margin(scriptLines[ours[first]!.n]!)];
+	const set = pieceLines.map((line) => (line.trim() && line.startsWith(from) ? to + line.slice(from.length) : line));
+	return { from: ours[first]!.n, to: ours[last]!.n, lines: set };
+}
+
+/**
+ * A place without the lines at its ends that stay as they are. Two edits a few lines apart both bring the lines between
+ * them, and are not for the same lines. Null when nothing changes.
+ */
+function onlyChanged(lines: readonly string[], { from, to, lines: put }: LinePlace): LinePlace | null {
+	let [first, last, end] = [from, to, put.length];
+	while (first <= last && first - from < end && lines[first] === put[first - from]) first++;
+	while (last >= first && end > first - from && lines[last] === put[end - 1]) last--, end--;
+	const changed = put.slice(first - from, end);
+	return first > last && !changed.length ? null : { from: first, to: last, lines: changed };
+}
+
+/**
+ * A script with the blocks of a reply put where they belong in it, so that nobody has to say which block goes where.
+ * A block's place is its procedures' or that of the lines it begins and ends with. Of two for the same lines the later
+ * one counts: a reply quotes what is wrong before it shows what is right. `left` are the blocks that bring something
+ * and are not, or not whole, in the text. Null when none has a place.
+ */
+export function blocksInPlace(script: string, scriptTree: any[], blocks: readonly { code: string; tree: any[] }[]): { text: string; left: number } | null {
+	const taken: LinePlace[] = [];
+	const lines = script.split(/\r?\n/);
+	const coded = (text: string) => text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	const all = `\n${coded(script).join("\n")}\n`;
+	let left = 0;
+	for (const { code, tree } of blocks.toReversed()) {
+		const one = linesPlace(script, code);
+		const places = procedurePlaces(scriptTree, code, tree) ?? (one ? [one] : []);
+		// What stands in the script just so is a quote of it.
+		let lost = !places.length && !all.includes(`\n${coded(code).join("\n")}\n`);
+		for (const place of places) {
+			const changed = onlyChanged(lines, place);
+			if (!changed) continue;
+			const over = taken.filter((t) => (changed.from <= t.to && changed.to >= t.from) || changed.from === t.from);
+			if (!over.length) taken.push(changed);
+			else if (!over.some((t) => changed.from >= t.from && changed.to <= t.to)) lost = true;
+		}
+		if (lost) left++;
+	}
+	return taken.length ? { text: withLines(script, taken), left } : null;
 }
 
 const NON_CODE_KINDS = new Set(["banner", "docBlock", "comment", "blankLines", "blank"]);
@@ -759,21 +872,51 @@ export function patternsFrom(templates: { label: string; group: string; body: ()
 		.join("\n");
 }
 
-export function unitPrompt(plan: Plan, spec: string, unit: BuildUnit, built: BuildUnit[], callable: string, patterns = "", changing = "", skillGuidance = ""): string {
+/** What a unit's prompt holds beside the plan and the spec. */
+export type UnitContext = {
+	/** What the user decided at review and in the ticket: the same for every unit of a build. */
+	work?: string;
+	/** The code of what this unit calls, with how it is called. */
+	callees?: string;
+	/** The usual built-ins, a line each, in the language server's words (`builtInLine`). */
+	builtIns?: string;
+};
+
+const signatureOf = (u: BuildUnit) => `${u.name}(${(u.parameters ?? []).join(", ")}) in ${u.script ?? "this script"}${u.returns?.trim() ? `. Returns ${u.returns.trim()}` : ""}`;
+
+/**
+ * What a unit is asked for with. What is the same for every unit of a build comes first and in the same order, and
+ * what is this unit's comes last: a server that keeps what it has read of a prompt (vLLM, Ollama, every hosted
+ * one) then reads the spec and the survey once in a build, not once a try, and the task is the last thing the
+ * model reads before it answers (ADR 0073).
+ */
+export function unitPrompt(plan: Plan, spec: string, unit: BuildUnit, built: BuildUnit[], callable: string, patterns = "", changing = "", skillGuidance = "", more: UnitContext = {}): string {
 	const nodes = plan.nodes.filter((n) => unit.nodes?.includes(n.id));
 	const refDocs = [...new Set(nodes.flatMap((n) => nodeDocsOf(n)))];
 	const decided = decisionsOf(plan).filter((d) => typeof d.answer === "string" && d.answer.trim());
 	return [
-		`PLAN STAGE: build ${unit.name}`,
+		"PLAN STAGE: build",
 		NO_TOOLS,
-		`Write the SSL procedure ${unit.name} from the spec, following the skill ssl-new-procedure. It must really do each step below: no placeholder, no commented-out call, no "implement this later". Call only what exists below or what the spec says will be built. If you need a fact only the user knows, do not guess: reply with a block between lines <<<QUESTIONS and >>>QUESTIONS holding a JSON list of {"question":"..."}.`,
-		"Otherwise reply with that procedure only, its doc comment included, in one ```ssl block. Do not reprint other procedures.",
+		"You write one SSL procedure of a larger piece of work, following the skill ssl-new-procedure. Which one is said at the end.",
 		...(skillGuidance ? ["", skillGuidance] : []),
 		"",
 		SSL_ESSENTIALS_GUARDRAIL,
+		...(patterns ? ["", "HOW SSL DOES COMMON THINGS. SQL goes through these calls, never as a bare statement. Use only keywords and calls you see here or in the existing code:", patterns] : []),
+		...(more.builtIns ? ["", "BUILT-IN FUNCTIONS, from the language server. An argument left out in the middle keeps its comma:", more.builtIns] : []),
+		...(more.work ? ["", more.work] : []),
 		"",
+		"THE SPEC:",
+		spec,
+		"",
+		"WHAT ALREADY EXISTS:",
+		callable,
+		...(decided.length ? ["", "WHAT THE USER DECIDED:", ...decided.map((d) => `- ${d.question} ${d.answer}`)] : []),
+		...(built.length ? ["", "ALREADY BUILT IN THIS RUN:", ...built.map(signatureOf)] : []),
+		...(more.callees ? ["", "THE CODE IT CALLS. Read what each one returns, and use it as it is:", more.callees] : []),
+		"",
+		`YOUR TASK: build ${unit.name}`,
 		"THE UNIT:",
-		JSON.stringify({ name: unit.name, script: unit.script, parameters: unit.parameters, calls: unit.calls }),
+		JSON.stringify({ name: unit.name, script: unit.script, parameters: unit.parameters, ...(unit.takes ? { takes: unit.takes } : {}), ...(unit.returns ? { returns: unit.returns } : {}), calls: unit.calls }),
 		...(changing ? ["", changing] : []),
 		...(nodes.length
 			? [
@@ -786,17 +929,30 @@ export function unitPrompt(plan: Plan, spec: string, unit: BuildUnit, built: Bui
 				]
 			: []),
 		...(refDocs.length ? ["", `Referenced docs: ${refDocs.join(", ")}`] : []),
-		...(decided.length ? ["", "WHAT THE USER DECIDED:", ...decided.map((d) => `- ${d.question} ${d.answer}`)] : []),
 		...(unit.question && unit.answer ? ["", `YOU ASKED: ${unit.question}`, `THE USER SAID: ${unit.answer}`] : []),
 		...(unit.feedback ? ["", `THE USER REJECTED THE LAST VERSION: ${unit.feedback}`] : []),
+		...(unit.opinion ? ["", `A SECOND READER SAID THIS OF THE SCRIPT, and may be wrong. Put right what concerns ${unit.name}, leave a point alone where the code is right, and change nothing else:`, unit.opinion] : []),
+		...((unit.feedback || unit.opinion) && unit.draft ? ["", "THE LAST VERSION:", "```ssl", unit.draft, "```"] : []),
 		"",
-		"THE SPEC:",
-		spec,
-		...(built.length ? ["", "ALREADY BUILT IN THIS RUN:", ...built.map((b) => `${b.name}(${(b.parameters ?? []).join(", ")}) in ${b.script ?? "this script"}`)] : []),
-		"",
-		"WHAT ALREADY EXISTS:",
-		callable,
-		...(patterns ? ["", "HOW SSL DOES COMMON THINGS. SQL goes through these calls, never as a bare statement. Use only keywords and calls you see here or in the existing code:", patterns] : []),
+		`Write the SSL procedure ${unit.name} from the spec:`,
+		"- It really does each step above: no placeholder, no commented-out call, no \"implement this later\".",
+		"- It takes these parameters and returns the shape the spec gives, exactly. Where the spec leaves a shape open, choose one and say what each place holds in the doc comment's Returns line.",
+		"- It calls only what exists above or what the spec says will be built, in the way shown. A procedure in another script is called with ExecFunction and its Category.Script.Procedure name, a data source with RunDS, and only one in its own script with DoProc.",
+		"- It handles an error only where the spec says it does. Where the spec says it raises, it has no :CATCH, so that its caller gets the error.",
+		"- Every :RETURN gives one value: several go in an array, :RETURN {a, b};",
+		"If you need a fact only the user knows, do not guess: reply with a block between lines <<<QUESTIONS and >>>QUESTIONS holding a JSON list of {\"question\":\"...\"}.",
+		"Otherwise reply with that procedure only, its doc comment included, in one ```ssl block. Do not reprint other procedures. The first semicolon in a comment ends it, so the doc comment has one, alone on its last line:",
+		"```ssl",
+		"/*",
+		` * Procedure: ${unit.name}`,
+		" * Description: one sentence",
+		...(unit.parameters?.length ? [" * Parameters:", ...unit.parameters.map((p) => ` *   ${p} - ${typeof unit.takes?.[p] === "string" ? unit.takes[p] : "what it holds"}`)] : []),
+		` * Returns: ${unit.returns?.trim() || "exactly what the caller receives, and whether it raises"}`,
+		";",
+		`:PROCEDURE ${unit.name};`,
+		"\t...",
+		":ENDPROC;",
+		"```",
 	].join("\n");
 }
 
@@ -804,12 +960,47 @@ export function retryPrompt(base: string, code: string | null, problems: string[
 	return [base, "", ...(code ? ["YOUR LAST ATTEMPT:", "```ssl", code, "```", ""] : []), "THESE ARE WRONG WITH IT. Fix every one, and reply with the whole procedure again in one ```ssl block:", ...problems.map((p) => `- ${p}`)].join("\n");
 }
 
+/** What is kept of a second opinion: the faults. The walk through the chart before them is there to be made, not read. */
+export function opinionIn(reply: string): string {
+	const faults = readBlocks(reply).FAULTS?.trim();
+	if (!faults) return reply.trim();
+	// A model fills its list with lines that end by finding the code right.
+	const lines = faults.split("\n").filter((l) => l.trim() && !/\b(?:(?:this|which|that|it|code) is (?:actually )?correct|(?:cannot|can't) (?:confirm|verify)[^.]*)\.?$/i.test(l.trim()));
+	return lines.join("\n") || "I found nothing wrong.";
+}
+
+/** The passed units the second opinion names, which are the ones it can be sent back with. `given` says which are in their script already. */
+export function namedByOpinion(run: BuildRun, given: (unit: BuildUnit) => boolean = () => false): BuildUnit[] {
+	const words = new Set((run.review?.match(/\w+/g) ?? []).map((w) => w.toLowerCase()));
+	return run.units.filter((u) => u.status === "passed" && u.code && !given(u) && words.has(u.name.toLowerCase()));
+}
+
+/** Puts units back in the queue with the second opinion and the version it is about. A new one is asked for when they are done. */
+export function sendBackWith(run: BuildRun, units: BuildUnit[]) {
+	const review = run.review;
+	if (!review || !units.length) return;
+	for (const unit of units) {
+		unit.status = "pending";
+		unit.opinion = review;
+		unit.draft = unit.code!;
+		unit.attempts = 0;
+		delete unit.code;
+		delete unit.feedback;
+		delete unit.problems;
+	}
+	run.status = "stopped";
+	delete run.review;
+	delete run.reviewOf;
+}
+
 /** A second opinion: a fresh session, told plainly what to judge. Advisory, and never the only check. */
-export function reviewPrompt(plan: Plan, spec: string, scripts: { path: string; text: string }[], only?: string[]): string {
+/** The second opinion on a finished build. `known` is what the project already has (`formatSurvey`), and `work` the ticket: without them a call to an older script, or a column, can only be guessed at. */
+export function reviewPrompt(plan: Plan, spec: string, scripts: { path: string; text: string }[], only?: string[], known = "", work = "", unbuilt: string[] = []): string {
 	return [
 		"PLAN STAGE: second opinion",
-		"You did not write this code, and you cannot read files: all of it is below. Do not ask for a file, and do not call any tool: none can help. Read it against the chart and the spec, and say what is missing or wrong, most serious first. Say which chart step each point concerns. Say whether each step of the chart is really carried out. Do not state rules of the language you are not sure of.",
+		"You did not write this code, and you cannot read files: all of it is below. Do not ask for a file, and do not call any tool: none can help. Read the code against the chart and the spec, and look for what gives a wrong result. Follow the values: does each call pass what the procedure it calls takes, place by place, and is each column written with the value it is for? Is each condition of the chart really tested? The language server has already passed this code, so say nothing about the rules of the language. It is not a fault that somebody could set a value wrongly, that the wording differs from the spec, or that you cannot see a procedure it calls.",
 		...(only ? ["The rest of the chart is already built and is not shown: judge only these steps and this code."] : []),
+		...(unbuilt.length ? [`Not written yet, and known to be missing: ${unbuilt.join(", ")}. Do not report that, nor a step that is theirs.`] : []),
 		"",
 		"THE CHART:",
 		...plan.nodes.filter((n) => !only || only.includes(n.id)).map((n) => `- ${n.text}${n.notes ? ` (${n.notes})` : ""}`),
@@ -817,6 +1008,13 @@ export function reviewPrompt(plan: Plan, spec: string, scripts: { path: string; 
 		"THE SPEC:",
 		spec,
 		"",
+		...(work ? [work, ""] : []),
+		...(known ? ["WHAT THE PROJECT ALREADY HAD:", known, ""] : []),
 		...scripts.flatMap((s) => [`THE SCRIPT ${s.path}:`, "```ssl", s.text, "```", ""]),
+		"YOUR TASK: say what is wrong with this code. First go through the chart, one short line for each step: the line of code that carries it out, quoted, and whether it does what the step and its note say, or \"not done\". Then give the faults you found, between these two lines:",
+		"<<<FAULTS",
+		"- ProcedureName: what is wrong, with the line quoted. Then an example: what goes in, and what wrong thing comes out.",
+		">>>FAULTS",
+		"One line for each fault, the most serious first, five at most, and each fault once. Leave out one whose example turns out right. With no fault, write between them: I found nothing wrong.",
 	].join("\n");
 }

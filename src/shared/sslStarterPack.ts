@@ -2,6 +2,7 @@
 // and starlims-lsp diagnostic fix hints (ADR 0058).
 // Aligned with canonical STARLIMS 12 SSL style-guide rules; zero SSL parsing,
 // zero hardcoded machine paths, zero private data, and zero {file:...}/{env:...} macros.
+import { bannerTemplate, dataSourceTemplate, snippetAsText, sqlDataSourceTemplate } from "./houseStyle";
 import type { AgentCustomizationsSnapshot, CustomizationKind, CustomizationScope } from "./agentCustomizations";
 import { frontMatter } from "./frontMatter";
 
@@ -42,14 +43,164 @@ export type SslMcpSetupResult =
 export const SSL_ESSENTIALS_GUARDRAIL = [
 	"STARLIMS 12 SSL NON-NEGOTIABLES (never invent non-SSL syntax):",
 	"- Uppercase colon keywords only (:IF, :ELSE, :ENDIF, :FOR ... :NEXT, :WHILE ... :ENDWHILE, :BEGINCASE/:CASE/:OTHERWISE/:EXITCASE/:ENDCASE, :TRY/:CATCH/:FINALLY/:ENDTRY, :PARAMETERS, :DEFAULT, :DECLARE, :RETURN, :PROCEDURE/:ENDPROC).",
-	"- End every statement, condition-bearing keyword line (:IF cond;, :WHILE cond;, :FOR i := 1 :TO n;), and comment (/* note;) with a semicolon. Never put a semicolon inside comment text, and never close comments with */.",
-	"- Assignment is := (never =). Exact string equality is == (= is prefix-matching for strings). Absent value is NIL; booleans are .T. and .F.; logical ops are .AND., .OR., .NOT..",
-	"- Declare locals with :DECLARE (bare names only, no := initializer). :PARAMETERS must be first; :DEFAULT immediately follows :PARAMETERS (except .ds files, which use inline :PARAMETERS x := default;).",
-	"- Arrays use braces {a, b} (never [a, b]) and are 1-based (1 .. ALen(aItems)); .NET collections via colon access (oDs:Tables[0]) are 0-based.",
+	"- End every statement, condition-bearing keyword line (:IF cond;, :WHILE cond;, :FOR i := 1 :TO n;), and comment with a semicolon.",
+	"- A comment is closed by the first semicolon after it, not by */: what C writes as `/* get the rows */` is `/* get the rows;` here. So no semicolon inside its text, and no */ anywhere: the comment would swallow the line below it.",
+	"- Assignment is := (never =). Exact string equality is == (= is prefix-matching for strings). Absent value is NIL; booleans are .T. and .F.; logical operators are .AND., .OR. and .NOT., with points and never a colon: :IF .NOT. bFound;",
+	"- Declare every name you assign with :DECLARE (bare names only, no := initializer). :PARAMETERS must be first, with names only; a default is a line of its own right after it, with a comma: :DEFAULT nMaxRows, 100; (.ds files alone write it inline: :PARAMETERS nMaxRows := 100;).",
+	"- Arrays use braces {a, b} (never [a, b]) and are 1-based (1 .. ALen(aItems)); .NET collections via colon access (oDs:Tables[0]) are 0-based. An array does not grow when you assign past its end, that raises: write a row whole, aRow := {sId, dDue};, and add it with AAdd(aRows, aRow).",
 	"- Call same-file procedures with DoProc(\"ProcName\", {args}), external scripts with ExecFunction(\"Cat.Script.Proc\", {args}), class methods/fields with Me:Member / Base:Member, built-in classes with Email{}, and user classes with CreateUdObject(\"Cat.Class\"). Never call custom procedures bare.",
 	"- :TRY requires :CATCH and/or :FINALLY (never bare :TRY/:ENDTRY); max one :CATCH; never :RETURN/:EXITFOR/:EXITWHILE/:LOOP inside :FINALLY; call GetLastSSLError() + ClearLastSSLError() in :CATCH.",
-	"- SQL safety: SQLExecute uses named ?sVar? markers (never a values array arg); LSelect/LSelect1/LSearch/RunSQL/GetDataSet use positional ? with a values array in the signature slot; GetSSLDataset and SQL .ds use @name.",
+	"- Catch an error only to act on it: roll back, or return the failure the contract promises. Never answer an error with an empty result, which reads as \"there was nothing\". A procedure that is to raise has no :CATCH. RaiseError(sMessage) raises an error, and never stands inside a :CATCH.",
+	"- :RETURN gives one value. Several go in an array: :RETURN {dDue, sReason};",
+	"- Writes that belong together: in :TRY, bStarted := BeginLimsTransaction(); then the writes, then bCommit := .T.; as its last statement. The transaction is ended once, in :FINALLY: :IF bStarted; EndLimsTransaction(, bCommit); :ENDIF;. :RETURN comes after :ENDTRY.",
+	"- There is no Type, ValType, IsArray or IsNil: LimsTypeEx(vValue) returns \"STRING\", \"NUMERIC\", \"LOGIC\", \"DATE\", \"ARRAY\", \"OBJECT\", \"CODEBLOCK\" or \"NIL\". Empty(vValue) is .T. for NIL, \"\", 0, .F., {} and an empty date, and CToD(\"\") is an empty date. There is no date literal, {2026, 1, 31} is an array: DateFromNumbers(2026, 1, 31), Today() and Now() give dates. ALen counts an array and raises on NIL.",
+	"- A data source (.ds) is run with RunDS(\"Category.Name\", {args}), never with ExecFunction.",
+	"- SQL safety: SQLExecute uses named ?sVar? markers (never a values array arg); LSelect/LSelect1/LSearch/RunSQL/GetDataSet use positional ? with a values array in its own place: LSelect(sSql,,, {sId}), LSelect1(sSql,, {sId}), LSearch(sSql, vDefault,, {sId}), RunSQL(sSql,, {sId}). The empty place is the connection: leave it empty unless you were given a connection's name. GetSSLDataset and SQL .ds use @name.",
 ].join("\n");
+
+/** The heading of a new script as a model is shown it, with today's date: it has no other way to know that. */
+const heading = () => snippetAsText(bannerTemplate())
+	.replace(/Description\.\. : .*/, "Description.. : one sentence: what the script is for")
+	.replace(/Parameters\.\.\. : .*/, "Parameters... : - sItemId: what it means\n                - nMinimum: what it means, and what stands for it when it is left out")
+	.replace(/Returns\.{6} : .*/, "Returns...... : - what the caller gets, and what when there is nothing or it fails")
+	.trim();
+
+/**
+ * How a script and its procedures are laid out: the heading Designer gives, and the program's own ways with procedures.
+ * Shown and not described, since a small model copies a form that it sees and makes one up from a description.
+ */
+export const sslLayout = () => `HOW A SCRIPT IS LAID OUT. One that is there keeps its own layout. A new one goes, from the top:
+1. This heading. Author stays empty, and the only semicolon is the last character:
+\`\`\`ssl
+${heading()}
+\`\`\`
+2. :PARAMETERS, :DEFAULT, :DECLARE, the first values, then the main steps. They read as the work is done: each larger one is a DoProc whose name says what happens. :RETURN as soon as there is nothing left to do.
+3. The script's own procedures, each under a comment of this form, with Returns on one line. More than a few stand in groups by what they are for, between /* region Name; and /* endregion;
+\`\`\`ssl
+/*
+ * Procedure: MissingStock
+ * Description: Works out how much of an item has to be ordered
+ * Parameters:
+ *   sItemId - the item to look at
+ * Returns: nMissing - the quantity under the minimum, 0 when there is enough
+;
+:PROCEDURE MissingStock;
+\`\`\`
+Other comments say why, and not what the next line does. When you change what a script with such a heading does, write it in the empty Modification block (what and why, and the date) and leave one empty block after it.`;
+
+/**
+ * How a test of code that reads or writes tables goes. Without it a local model left the rows to the reader: every
+ * test said "PRECONDITION: readings outside for 45 minutes", and the one for "nothing happens" passed on an empty database.
+ */
+export const TEST_WITH_ROWS = `HOW A TEST OF CODE THAT USES TABLES GOES. It writes the rows it needs, so nothing has to be there first, and rolls all of it back:
+\`\`\`ssl
+/*
+ * Procedure: TestLowStockOpensOrder
+ * Description: Path 2: stock under the minimum opens one order for what is missing
+ * Returns: aResult - {what was tested, whether it held}
+;
+:PROCEDURE TestLowStockOpensOrder;
+	:DECLARE sItemId, nOrders, aResult, bStarted;
+
+	sItemId := "TEST-P2";
+	bStarted := .F.;
+
+	:TRY;
+		bStarted := BeginLimsTransaction();
+
+		/* Given an item with 3 in stock and a minimum of 5;
+		RunSQL("INSERT INTO STOCK_ITEM (ITEM_ID, IN_STOCK, MIN_STOCK) VALUES (?, ?, ?)",, {sItemId, 3, 5});
+
+		/* When the item is checked;
+		ExecFunction("Stock.Reorder.CheckItem", {sItemId});
+
+		/* Then there is one order, for 2;
+		nOrders := LSearch("SELECT COUNT(*) FROM STOCK_ORDER WHERE ITEM_ID = ? AND QUANTITY = ?", 0,, {sItemId, 2});
+		aResult := DoProc("CheckEqual", {"Path 2: one order for 2", 1, nOrders});
+	:CATCH;
+		ErrorMes("SSL unit test", "Path 2 raised an error: " + GetLastSSLError():Description);
+		ClearLastSSLError();
+		aResult := {"Path 2: one order for 2", .F.};
+	:FINALLY;
+		:IF bStarted;
+			EndLimsTransaction(, .F.);
+		:ENDIF;
+	:ENDTRY;
+
+	:RETURN aResult;
+:ENDPROC;
+\`\`\``;
+
+/** The procedures every test script has beside its tests. */
+/** A test script's heading says what is tested, one line for each thing, and what the run touches. */
+const TEST_HEADING = snippetAsText(bannerTemplate("2026-01-31"))
+	.replace(/Description\.\. : .*/, "Description.. : Unit tests for CalcTurnaroundDays. Run RunTests in STARLIMS. Writes to no table")
+	.replace(/\n\nAuthor/, "\n\nTests......... : - STAT priority gives 1 day\n                - no priority gives the default of 5 days\n\nAuthor")
+	.replace(/Returns\.{6} : .*/, "Returns...... : - RunTests: rows {what was tested, whether it held}")
+	.trim();
+
+const TEST_HELPERS = `\`\`\`ssl
+/*
+ * Procedure: RunTests
+ * Description: Runs every test, and logs what passed
+ * Returns: aResults - rows {what was tested, whether it held}
+;
+:PROCEDURE RunTests;
+	:DECLARE aResults;
+
+	aResults := {};
+	AAdd(aResults, DoProc("TestLowStockOpensOrder"));
+	DoProc("ReportResults", {aResults});
+
+	:RETURN aResults;
+:ENDPROC;
+
+/*
+ * Procedure: CheckEqual
+ * Description: Compares two values, and logs both where they differ
+ * Parameters:
+ *   sLabel - what is tested
+ *   vExpected - the value worked out by hand
+ *   vActual - the value that came back
+ * Returns: {sLabel, whether they are equal}
+;
+:PROCEDURE CheckEqual;
+	:PARAMETERS sLabel, vExpected, vActual;
+	:DECLARE bPassed;
+
+	bPassed := (vExpected == vActual);
+
+	:IF .NOT. bPassed;
+		ErrorMes("SSL unit test", sLabel + ": wanted " + LimsString(vExpected) + ", got " + LimsString(vActual));
+	:ENDIF;
+
+	:RETURN {sLabel, bPassed};
+:ENDPROC;
+
+/*
+ * Procedure: ReportResults
+ * Description: Logs how many of the tests passed
+ * Parameters:
+ *   aResults - rows {what was tested, whether it held}
+ * Returns: nPassed - how many passed
+;
+:PROCEDURE ReportResults;
+	:PARAMETERS aResults;
+	:DECLARE i, nPassed;
+
+	nPassed := 0;
+
+	:FOR i := 1 :TO ALen(aResults);
+		:IF aResults[i, 2];
+			nPassed := nPassed + 1;
+		:ENDIF;
+	:NEXT;
+
+	InfoMes("SSL unit test", "Passed " + LimsString(nPassed) + " of " + LimsString(ALen(aResults)));
+
+	:RETURN nPassed;
+:ENDPROC;
+\`\`\``;
 
 // Keys match starlims-lsp's canonical rule codes in internal/providers/diagnostic_codes.go 1:1.
 const DIAGNOSTIC_HINTS: Record<string, string> = {
@@ -69,7 +220,7 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 	keyword_uppercase:
 		"SSL keywords are case-sensitive and must be uppercase (e.g. :IF, :ENDIF, :PROCEDURE, :RETURN).",
 	unknown_keyword:
-		"Use valid uppercase colon-prefixed SSL keywords (:FOR closes with :NEXT;, :CLASS has no :ENDCLASS;).",
+		"Use valid uppercase colon-prefixed SSL keywords (:FOR closes with :NEXT;, :CLASS has no :ENDCLASS;). The logical operators are no keywords: .AND., .OR. and .NOT., with points.",
 	endfor_invalid:
 		"SSL :FOR loops close with :NEXT;, never :ENDFOR;.",
 	endclass_invalid:
@@ -121,7 +272,7 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 	empty_parameters:
 		"Omit :PARAMETERS when a script or procedure takes no parameters.",
 	undeclared_variable:
-		"Declare every local variable with :DECLARE (bare identifiers only, no := initializer) before use, or verify parameter spelling.",
+		"Declare every local variable with :DECLARE (bare identifiers only, no := initializer) before use, or verify parameter spelling. A keyword needs its colon: :EXITFOR; and :LOOP;, never EXITFOR;.",
 	unused_variable:
 		"Remove unused :DECLARE locals or use them in the procedure body.",
 	redeclare_is_noop:
@@ -235,7 +386,7 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 	datasource_default_required:
 		"Every parameter in a data source (.ds) `:PARAMETERS` list must include an inline `:=` default value.",
 	inline_default_outside_datasource:
-		"Inline `:=` defaults on `:PARAMETERS` are valid only in `.ds` files; use separate `:DEFAULT` lines in server scripts.",
+		"Inline `:=` defaults on `:PARAMETERS` are valid only in `.ds` files; in a server script name it in :PARAMETERS and add the line `:DEFAULT nMaxRows, 100;` (a comma, no :=) after it.",
 	datasource_sql_semicolon:
 		"Remove statement-terminating semicolons from SQL data-source bodies.",
 	datasource_undeclared_placeholder:
@@ -313,7 +464,15 @@ export function formatDiagnosticsForPrompt(
 	return lines.join("\n");
 }
 
-// --- Curated Starter Pack Items (12 Skills, 5 Agents, 8 Commands, 3 Rules = 28 items) ---
+// --- Curated Starter Pack Items (13 Skills, 5 Agents, 8 Commands, 3 Rules = 29 items) ---
+
+/** The heading of a data source, filled in as an example. */
+const dataSourceExample = (template: string, description: string, parameters: string[]) =>
+	snippetAsText(template)
+		.replace(/Description\.\. : .*/, `Description.. : ${description}`)
+		.replace(/Date\.{9} : .*/, "Date......... : 2026-01-31")
+		.replace(/Parameters\.\.\. : .*/, `Parameters... : ${parameters.map((p) => `- ${p}`).join("\n                ")}`)
+		.replace(/(\*{40}\/;?)[^]*$/, "$1");
 
 const STARTER_SKILLS: StarterPackItem[] = [
 	{
@@ -332,7 +491,7 @@ description: Author or scaffold a STARLIMS 12 SSL server script procedure follow
 Write a complete, production-ready STARLIMS 12 SSL server script procedure.
 
 ## Execution mode (SSL Studio & CLI)
-- **SSL Studio sandbox / ReviewView:** Reply with the procedure in one fenced \`\`\`ssl block (do not attempt to write files). SSL Studio validates with \`starlims-lsp\` and opens ReviewView for user approval.
+- **SSL Studio sandbox / ReviewView:** Give the code in the way the question says. SSL Studio checks it with \`starlims-lsp\`, and the user keeps it or not.
 - **Interactive / CLI tools available:** Edit the target script directly, then run \`starlims-lsp\` / \`ssl_diagnose\` and \`ssl_format\` before finishing.
 
 ## Rules
@@ -341,8 +500,9 @@ Write a complete, production-ready STARLIMS 12 SSL server script procedure.
 3. End every statement, condition line (\`:IF cond;\`, \`:WHILE cond;\`, \`:FOR i := 1 :TO n;\`), and comment (\`/* text;\`) with a semicolon. Never place \`;\` inside comment text, and never close comments with \`*/\`.
 4. Use \`:=\` for assignment, \`==\` for exact string equality (\`=\` is prefix matching), \`NIL\`/\`.T.\`/\`.F.\`, \`.AND.\`/\`.OR.\`/\`.NOT.\`, and 1-based brace arrays \`{}\`.
 5. Call same-file procedures via \`DoProc("Name", {args})\` and external scripts via \`ExecFunction("Category.Script.Proc", {args})\`. Never call custom procedures bare.
-6. Parameterize SQL: \`SQLExecute\` uses \`?sVar?\` markers (never a values array argument); \`LSelect\`/\`LSelect1\`/\`LSearch\`/\`RunSQL\`/\`GetDataSet\` use positional \`?\` with a values array in the signature's parameter slot.
-7. Wrap failure-prone boundaries in \`:TRY\`/\`:CATCH\`/\`:ENDTRY;\`, read \`GetLastSSLError()\`, log context with \`ErrorMes\`, and call \`ClearLastSSLError()\`. Never put \`:RETURN\` inside \`:FINALLY\`.
+6. Parameterize SQL: \`SQLExecute\` uses \`?sVar?\` markers (never a values array argument); the others use positional \`?\` with a values array in its own place: \`LSelect(sSql,,, {sId})\`, \`LSelect1(sSql,, {sId})\`, \`LSearch(sSql, vDefault,, {sId})\`, \`RunSQL(sSql,, {sId})\`. The empty place is the connection: leave it empty unless you were given a connection's name.
+7. Catch an error only where this procedure acts on it: it owns a transaction, or its contract promises a failure result. There, read \`GetLastSSLError()\`, log context with \`ErrorMes\`, call \`ClearLastSSLError()\`, and return the failure. Everywhere else leave \`:TRY\` out and let the error reach the caller. Never answer an error with an empty result, and never put \`:RETURN\` inside \`:FINALLY\`.
+8. Over the procedure stands a comment of the form below. Its Returns line, one line however long, says exactly what the caller receives: what each place of an array holds, what comes back when there is nothing, and whether it raises.
 
 ## Reference Example
 
@@ -353,7 +513,7 @@ Write a complete, production-ready STARLIMS 12 SSL server script procedure.
  * Parameters:
  *   sDeptCode - Department code to filter by
  *   nMaxRows - Maximum number of rows to keep
- * Returns: aResult - array of matching sample rows, or empty array on blank input
+ * Returns: aResult - rows {sSampleId, sStatus}, empty when none match or sDeptCode is blank. Raises on a database error
 ;
 :PROCEDURE FindActiveSamples;
 	:PARAMETERS sDeptCode, nMaxRows;
@@ -366,24 +526,59 @@ Write a complete, production-ready STARLIMS 12 SSL server script procedure.
 		:RETURN aResult;
 	:ENDIF;
 
-	:TRY;
-		aRows := LSelect("SELECT SAMPLEID, STATUS FROM SAMPLE WHERE DEPT = ? AND STATUS = ?",,, {sDeptCode, "A"});
-		nLimit := ALen(aRows);
+	/* No :TRY here: this procedure can do nothing about a failed read, so its caller gets the error;
+	aRows := LSelect("SELECT SAMPLEID, STATUS FROM SAMPLE WHERE DEPT = ? AND STATUS = ?",,, {sDeptCode, "A"});
+	nLimit := ALen(aRows);
 
-		:IF nMaxRows > 0 .AND. nLimit > nMaxRows;
-			nLimit := nMaxRows;
-		:ENDIF;
+	:IF nMaxRows > 0 .AND. nLimit > nMaxRows;
+		nLimit := nMaxRows;
+	:ENDIF;
 
-		:FOR i := 1 :TO nLimit;
-			AAdd(aResult, aRows[i]);
-		:NEXT;
-	:CATCH;
-		ErrorMes("FindActiveSamples", "Failed for dept " + sDeptCode + ": " + LimsString(GetLastSSLError()));
-		ClearLastSSLError();
-		aResult := {};
-	:ENDTRY;
+	:FOR i := 1 :TO nLimit;
+		AAdd(aResult, aRows[i]);
+	:NEXT;
 
 	:RETURN aResult;
+:ENDPROC;
+\`\`\`
+
+## Reference Example: several writes, all or none
+
+\`\`\`ssl
+/*
+ * Procedure: WriteStatusChange
+ * Description: Updates a sample's status and writes its audit row in one transaction
+ * Parameters:
+ *   sSampleId - Sample to update
+ *   sStatus - New status value
+ * Returns: nothing. Raises on any failure, after rolling back
+;
+:PROCEDURE WriteStatusChange;
+	:PARAMETERS sSampleId, sStatus;
+	:DECLARE bCommit, bStarted;
+
+	bStarted := .F.;
+	bCommit := .F.;
+
+	:TRY;
+		bStarted := BeginLimsTransaction();
+
+		RunSQL("UPDATE SAMPLE SET STATUS = ? WHERE SAMPLEID = ?",, {sStatus, sSampleId});
+
+		:IF LimsRecordsAffected() != 1;
+			RaiseError("Sample " + sSampleId + " was not updated");
+		:ENDIF;
+
+		RunSQL("INSERT INTO SAMPLE_AUDIT (SAMPLEID, STATUS) VALUES (?, ?)",, {sSampleId, sStatus});
+
+		/* Reached only when every write above succeeded;
+		bCommit := .T.;
+	:FINALLY;
+		/* Always runs. After an error bCommit is still .F., so this rolls back and the caller gets the error;
+		:IF bStarted;
+			EndLimsTransaction(, bCommit);
+		:ENDIF;
+	:ENDTRY;
 :ENDPROC;
 \`\`\`
 `,
@@ -404,7 +599,7 @@ description: Scaffold a STARLIMS 12 SSL :CLASS file with proper member ordering,
 Generate a valid STARLIMS 12 SSL class file.
 
 ## Execution mode (SSL Studio & CLI)
-- **SSL Studio sandbox / ReviewView:** Return the complete class file in one fenced \`\`\`ssl block and state the expected \`CreateUdObject("Category.ClassName")\` call.
+- **SSL Studio sandbox / ReviewView:** Give the whole class file in the way the question says, and state the expected \`CreateUdObject("Category.ClassName")\` call.
 - **Interactive / CLI tools available:** Write the file and validate with \`starlims-lsp\` / \`ssl_diagnose\`.
 
 ## Rules
@@ -484,23 +679,20 @@ description: Scaffold a STARLIMS 12 SSL or SQL Data Source (.ds) with inline :PA
 Scaffold a STARLIMS 12 Data Source (\`.ds\`). Data sources are preprocessed before compilation and have distinct rules from ordinary server scripts.
 
 ## Execution mode (SSL Studio & CLI)
-- **SSL Studio sandbox / ReviewView:** Return the complete \`.ds\` content in one fenced \`\`\`ssl block and state the \`RunDS("Category.Name", {...})\` call.
+- **SSL Studio sandbox / ReviewView:** Give the whole \`.ds\` file in the way the question says, and state the \`RunDS("Category.Name", {...})\` call.
 - **Interactive / CLI tools available:** Write the \`.ds\` file and validate with \`starlims-lsp --validate --ds\`.
 
 ## Core Rules
 1. **Inline defaults required:** Every parameter in a \`.ds\` file MUST use inline \`:=\` defaults on \`:PARAMETERS\` (never separate \`:DEFAULT\` lines). Omit \`:PARAMETERS\` entirely when there are zero parameters.
 2. **SSL Data Source:** Comments are SSL comments ending with \`;\`. Parameters are normal SSL variables (\`?sStatus?\` inside \`SQLExecute\`). Return an array or an \`SSLDataset\` (from \`GetSSLDataset\`) if callers request \`RunDS(..., "ssldataset")\`.
 3. **SQL Data Source:** Optional builder directives (\`:DSN :=\`, \`:TABLENAME :=\`, \`:NULLASBLANK :=\`, \`:INVARIANTDATECOLUMNS :=\`) + \`:PARAMETERS\` come BEFORE the SQL query. Use \`@paramName\` placeholders in the SQL body (every \`@name\` must be in \`:PARAMETERS\`). Close SQL block comments with \`*/\` (NO trailing \`;\`) and omit stray semicolons in the SQL body.
-4. **Invocation:** \`RunDS("Category.Name", {val1, val2})\` binds arguments positionally in \`:PARAMETERS\` order.
+4. **Heading:** As in the examples: \`DS Type\` is \`STARLIMS\` for SSL, which ends \`****/;\`, and \`SQL\` for SQL, which ends \`****/\`. Author stays empty. In a file that is there, go by its code and not by \`DS Type\`, which may be old.
+5. **Invocation:** \`RunDS("Category.Name", {val1, val2})\` binds arguments positionally in \`:PARAMETERS\` order.
 
 ## SSL Data Source Example
 
 \`\`\`ssl
-/* =============================================================================;
-/* DATA SOURCE: ActiveSamples (SSL);
-/* PURPOSE:     Returns active sample rows filtered by status and minimum ID;
-/* PARAMS:      sStatus - status code filter, sFromId - lower bound sample ID;
-/* =============================================================================;
+${dataSourceExample(dataSourceTemplate(), "Active samples by status, from a sample ID on", ["sStatus: status to look for", "sFromId: lowest sample ID"])}
 :PARAMETERS sStatus := "A", sFromId := "";
 
 :RETURN SQLExecute("
@@ -515,10 +707,7 @@ Scaffold a STARLIMS 12 Data Source (\`.ds\`). Data sources are preprocessed befo
 ## SQL Data Source Example
 
 \`\`\`ssl
-/* =============================================================================
-   DATA SOURCE: ActiveSamplesSql (SQL)
-   PURPOSE:     Returns active samples as a dataset
-   ============================================================================= */
+${dataSourceExample(sqlDataSourceTemplate(), "Active samples by status, as a dataset", ["sStatus: status to look for"])}
 :DSN := DATABASE;
 :TABLENAME := ActiveSamples;
 :NULLASBLANK := true;
@@ -547,25 +736,28 @@ description: Write STARLIMS 12 SSL unit tests (RunTests + Test<Behavior> + asser
 Write unit tests for STARLIMS SSL code **strictly in SSL** (never Python, JS, shell, or PowerShell). There is no local SSL runtime; deliver tests ready for the user to run via \`RunTests\` inside STARLIMS and state clearly that they are unexecuted.
 
 ## Execution mode (SSL Studio & CLI)
-- **SSL Studio sandbox / ReviewView:** Return the complete test script in one fenced \`\`\`ssl block. SSL Studio validates with \`starlims-lsp\` and opens ReviewView.
+- **SSL Studio sandbox / ReviewView:** Give the whole test script in the way the question says. SSL Studio checks it with \`starlims-lsp\`.
 - **Interactive / CLI tools available:** Write \`<UnitName>Tests.ssl\`, format, and validate with \`starlims-lsp --validate --strict\`.
 
 ## Structure & Rules
-1. Name the file \`<UnitName>Tests.ssl\` with a banner stating what is tested, how to run \`RunTests\`, and any database preconditions (prefer read-only or pure tests).
+1. Name the file \`<UnitName>Tests.ssl\` with the usual heading. Its Description says what is tested, how to run it and which tables it writes to, and a \`Tests\` part lists each thing tested on a line.
 2. \`RunTests\` calls each \`Test<Behavior>\` procedure via \`DoProc("TestName")\` (<= 30-char procedure names), collects each returned \`{sLabel, bPassed}\` pair via \`AAdd(aResults, ...)\`, calls \`DoProc("ReportResults", {aResults})\`, and returns \`aResults\`. Never mutate an argument array across calls.
 3. Cover the success path, every error/validation branch, and the empty-input / zero-rows edge case. Test return contracts, not internals.
-4. In \`CheckEqual\`, use \`==\` (never \`=\`) and format values with \`LimsString(...)\` (never \`Str(...)\` on non-numbers).
-5. Invoke external scripts under test via \`ExecFunction("Category.Script.Proc", {args})\` or user classes via \`CreateUdObject("Category.ClassName", {args})\`.
+4. Code that reads or writes tables: each test writes its own rows with \`RunSQL\` inside \`BeginLimsTransaction()\`, calls the code, reads back with \`LSearch\` and compares, and rolls back in \`:FINALLY\` with \`EndLimsTransaction(, .F.)\`. Never leave the rows to a precondition: a test on an empty table passes whatever the code does. Where nothing is to happen, the rows come as near as can be to the limit where it would.
+5. In \`CheckEqual\`, use \`==\` (never \`=\`) and format values with \`LimsString(...)\` (never \`Str(...)\` on non-numbers).
+6. Invoke external scripts under test via \`ExecFunction("Category.Script.Proc", {args})\` or user classes via \`CreateUdObject("Category.ClassName", {args})\`.
 
 ## Reference Example
 
 \`\`\`ssl
-/* DueDateCalcTests.ssl;
-/* Unit tests for DueDateCalc. Run by calling RunTests in STARLIMS;
-/* No database writes. Requires no preexisting data;
+${TEST_HEADING}
 
+/*
+ * Procedure: RunTests
+ * Description: Runs every test and logs how many passed
+ * Returns: aResults - rows {what was tested, whether it held}
+;
 :PROCEDURE RunTests;
-	/* Runs every test and logs a pass/fail summary to the server log;
 	:DECLARE aResults;
 
 	aResults := {};
@@ -578,8 +770,12 @@ Write unit tests for STARLIMS SSL code **strictly in SSL** (never Python, JS, sh
 	:RETURN aResults;
 :ENDPROC;
 
+/*
+ * Procedure: TestDueDaysStatReturnsOne
+ * Description: Path 1: STAT priority returns 1 turnaround day
+ * Returns: {what was tested, whether it held}
+;
 :PROCEDURE TestDueDaysStatReturnsOne;
-	/* Path 1: STAT priority returns 1 turnaround day;
 	:DECLARE nActual;
 
 	nActual := ExecFunction("DueDates.CalcTurnaroundDays", {"STAT"});
@@ -587,8 +783,12 @@ Write unit tests for STARLIMS SSL code **strictly in SSL** (never Python, JS, sh
 	:RETURN DoProc("CheckEqual", {"STAT returns 1 day", 1, nActual});
 :ENDPROC;
 
+/*
+ * Procedure: TestDueDaysEmptyReturnsDefault
+ * Description: Path 2: empty priority falls back to the default of 5 days
+ * Returns: {what was tested, whether it held}
+;
 :PROCEDURE TestDueDaysEmptyReturnsDefault;
-	/* Path 2: empty priority falls back to default 5 days;
 	:DECLARE nActual;
 
 	nActual := ExecFunction("DueDates.CalcTurnaroundDays", {""});
@@ -596,8 +796,16 @@ Write unit tests for STARLIMS SSL code **strictly in SSL** (never Python, JS, sh
 	:RETURN DoProc("CheckEqual", {"Empty tier returns 5 days", 5, nActual});
 :ENDPROC;
 
+/*
+ * Procedure: CheckEqual
+ * Description: Compares two values with ==, and logs both where they differ
+ * Parameters:
+ *   sLabel - what is tested
+ *   vExpected - the value worked out by hand
+ *   vActual - the value that came back
+ * Returns: {sLabel, whether they are equal}
+;
 :PROCEDURE CheckEqual;
-	/* Exact comparison using == and LimsString for safe diagnostic output;
 	:PARAMETERS sLabel, vExpected, vActual;
 	:DECLARE bPassed;
 
@@ -610,8 +818,15 @@ Write unit tests for STARLIMS SSL code **strictly in SSL** (never Python, JS, sh
 	:RETURN {sLabel, bPassed};
 :ENDPROC;
 
+/*
+ * Procedure: CheckTrue
+ * Description: Records whether a condition held
+ * Parameters:
+ *   sLabel - what is tested
+ *   bCondition - the condition, already worked out
+ * Returns: {sLabel, whether it held}
+;
 :PROCEDURE CheckTrue;
-	/* Checks a pre-evaluated boolean assertion;
 	:PARAMETERS sLabel, bCondition;
 
 	:IF .NOT. bCondition;
@@ -621,8 +836,14 @@ Write unit tests for STARLIMS SSL code **strictly in SSL** (never Python, JS, sh
 	:RETURN {sLabel, bCondition};
 :ENDPROC;
 
+/*
+ * Procedure: ReportResults
+ * Description: Logs how many of the tests passed
+ * Parameters:
+ *   aResults - rows {what was tested, whether it held}
+ * Returns: nPassed - how many passed
+;
 :PROCEDURE ReportResults;
-	/* Logs total passed vs executed tests;
 	:PARAMETERS aResults;
 	:DECLARE i, nPassed, nTotal;
 
@@ -658,7 +879,7 @@ description: Review STARLIMS 12 SSL code against language rules, LSP diagnostics
 Perform a thorough, evidence-backed review of STARLIMS 12 SSL code.
 
 ## Execution mode (SSL Studio & CLI)
-- **SSL Studio:** Fold any attached live \`starlims-lsp\` diagnostics into the review first as authoritative errors/warnings. Do not attempt to write files; if proposing fixes after reporting findings, return one clean \`\`\`ssl block or unified \`\`\`diff for ReviewView.
+- **SSL Studio:** Fold any attached live \`starlims-lsp\` diagnostics into the review first as authoritative errors/warnings. When asked for fixes, change only the places that need it.
 - **Read-only / MCP tools available:** Inspect callers/includes via read/grep/glob and run \`ssl_diagnose\` / \`ssl_lookup\` before reporting unknown functions or undeclared variables.
 
 ## Checklist
@@ -693,7 +914,7 @@ description: Refactor STARLIMS 12 SSL code safely in 6 steps (Study, Plan, Refac
 Modernize and clean up STARLIMS 12 SSL code while strictly preserving external procedure names, parameter lists, and return contracts.
 
 ## Execution mode (SSL Studio & CLI)
-- **SSL Studio sandbox / read-only:** Present your brief plan, then return the complete refactored script in one \`\`\`ssl block (or single-file unified \`\`\`diff) followed by a concise change summary for ReviewView.
+- **SSL Studio sandbox / read-only:** Present your brief plan, then change only the places that need it. Close with what changed, in a few lines.
 - **Interactive / CLI tools available:** Edit cleanly, format with \`starlims-lsp\` / \`ssl_format\`, and validate with \`starlims-lsp --validate --strict\` (0 errors, 0 new warnings).
 
 ## 6-Step Workflow
@@ -706,8 +927,89 @@ Modernize and clean up STARLIMS 12 SSL code while strictly preserving external p
    - Control flow & traps: add \`:EXITCASE;\` last in \`:CASE\` branches, fix \`=\` vs \`==\` string checks, replace unsafe eager \`IIf\` guards with \`:IF\`, qualify class fields with \`Me:\`, fix comments containing \`;\`.
    - Naming & clarity: fix mismatched Hungarian prefixes on local variables only (preserve public signatures).
 4. **FORMAT:** Tab indentation (or preserve existing 4-space style), uppercase colon keywords, uppercase SQL keywords, preserve SQL identifier casing.
-5. **VALIDATE:** Zero placeholders/stubs, zero compile errors, all \`DoProc\` targets exist, behavior preserved.
+5. **VALIDATE:** Every procedure has its comment (Procedure, Description, Parameters, Returns), zero placeholders/stubs, zero compile errors, all \`DoProc\` targets exist, behavior preserved.
 6. **DOCUMENT:** Summarize changes made, intentionally preserved behaviors, and any open uncertainties.
+`,
+	},
+	{
+		id: "skill:ssl-plan",
+		kind: "skill",
+		slug: "ssl-plan",
+		name: "ssl-plan",
+		description: "Plan new SSL work from a chart or a ticket when everything you know is in the prompt: what exists, what is undecided, and a spec a developer can build from.",
+		content: `---
+name: ssl-plan
+description: "Plan new SSL work from a chart or a ticket when everything you know is in the prompt: what exists, what is undecided, and a spec a developer can build from."
+---
+
+# Plan SSL Work
+
+You cannot read, search or look anything up: all you know of this workspace is
+in the prompt. The prompt sets the reply format and outranks this skill. You
+write a plan, never production SSL.
+
+## When something is missing
+
+Never guess, even after asking. What only this site knows (tables, columns, who
+is told and how) is the user's to answer: ask. To see code or a built-in, request
+it if the prompt offers a way. Otherwise say what is missing and what rests on it.
+
+## Survey before you build
+
+The prompt's survey says what exists. Read it before designing, since agents
+rebuild what exists. If something close exists, extend it; a parallel
+version needs a stated reason. The survey may be incomplete, so "not found" means
+not in the survey. Record it in the spec:
+
+\`\`\`
+Prior art:
+  Searched: <the survey's terms>
+  Found: <name>: reuse | extend | not applicable, and why
+  Building new because: <what the existing options cannot do>
+\`\`\`
+
+## What a spec holds
+
+A spec without Prior art and a Verification log is not ready.
+
+- **Goal:** what changes and why.
+- **Prior art:** as above.
+- **File plan:** each file to create or change, with its type (server script,
+  class, data source), since rules differ.
+- **Procedures and classes:** name, parameters, and what the caller receives on
+  success, on failure and when empty. Name each call's target. A procedure in
+  another script is reached with \`ExecFunction\`, not \`DoProc\`.
+- **Data and transactions:** what is read and written, and where a transaction
+  starts and ends.
+- **Error paths:** what can go wrong, and what then.
+- **Test plan:** SSL tests the user runs in STARLIMS, one case per path.
+- **Open questions:** anything unresolved.
+- **Verification log:** below.
+
+Every step the plan asks for gets a real place: never a placeholder or a comment.
+Specify the simplest design that works, naming a check, catch or result field only
+with the input or caller that needs it.
+
+## Verification log
+
+One line per SSL built-in the spec names, never your own procedures or files:
+\`<Element>: <what the prompt showed>\`, or \`<Element>: not verified\`. If it names
+none, write \`none\`. Memory is not verification. Quote a caveat that constrains the
+design here and where it applies.
+
+## Self-challenge
+
+Attack your draft before replying:
+
+- Which built-ins, procedures or calls were not shown in the prompt?
+- Which step has no real place in the spec?
+- Would the design break if a file's type is not as assumed?
+- Which error path, empty result or \`:BEGINCASE\` fallthrough is unhandled?
+- Do two requirements conflict, or ask what the platform cannot do? Never settle
+  it by dropping one.
+- Could a developer build this from the spec alone?
+
+Whatever survives goes in Open questions, never settled by a guess.
 `,
 	},
 	{
@@ -790,7 +1092,7 @@ description: Tidy Step 2/6: remove redundant upstream-guaranteed checks and dead
 Using the Step 1 context note, remove defensive checks and \`:TRY\`/\`:CATCH\` wrappers that cannot trigger for any production input the note establishes as guaranteed.
 
 ## Execution mode
-- **SSL Studio Tidy:** Reply with the complete updated file in **one \`\`\`ssl block** (or the single word \`UNCHANGED\` when no safe removal exists), followed by one \`\`\`markdown block containing one-line change-log entries (\`guards: <what removed> at <proc> - <reason citing note>\`).
+- **SSL Studio Tidy:** Reply in the form the request gives (edits to the file, or the complete file) (or the single word \`UNCHANGED\` when no safe removal exists), followed by one \`\`\`markdown block containing one-line change-log entries (\`guards: <what removed> at <proc> - <reason citing note>\`).
 - **CLI / tool mode:** Edit in place, validate with \`ssl_diagnose\`, and append to the note's change log.
 
 ## Safe Removals vs Keep
@@ -815,7 +1117,7 @@ description: Tidy Step 3/6: simplify internal-only structure (unread envelopes, 
 Using the context note, remove internal structure nothing needs without breaking callers or introducing new LSP findings.
 
 ## Execution mode
-- **SSL Studio Tidy:** Reply with the complete updated file in **one \`\`\`ssl block** (or \`UNCHANGED\`), followed by one \`\`\`markdown block with one-line change-log entries (\`structure: <what changed> at <proc> - <reason>\`) plus any cross-file proposals.
+- **SSL Studio Tidy:** Reply in the form the request gives (edits to the file, or the complete file) (or \`UNCHANGED\`), followed by one \`\`\`markdown block with one-line change-log entries (\`structure: <what changed> at <proc> - <reason>\`) plus any cross-file proposals.
 - **CLI / tool mode:** Edit in place, verify every \`DoProc\` target still exists, validate with \`ssl_diagnose\`, and append to the note.
 
 ## What to Change (Internal Scope Only)
@@ -823,6 +1125,8 @@ Using the context note, remove internal structure nothing needs without breaking
 - Simplify local-only return envelopes that never fail or whose callers ignore the status flag (updating internal callers in the same pass).
 - Inline trivial single-use helper procedures only when doing so makes the caller clearer and does not break external callers or test coverage (keep helpers that represent a meaningful domain step or external contract).
 - Replace needless state objects in short 1-2 step scripts with plain locals.
+- Leave conditions, nesting and names as they are: they are step 4.
+- Guards belong to step 2: a NIL, empty or error check stays, and moves along when its helper is inlined.
 
 ## What Only Gets Flagged as a Proposal
 - Never alter externally called procedure signatures, file \`:PARAMETERS\`, or public return shapes in this step — record those and cross-file duplications as proposals in the markdown log instead.
@@ -844,12 +1148,12 @@ description: Tidy Step 4/6: improve readability without changing behavior (name 
 Make the SSL file easier for the next maintainer to read once and understand, with **zero behavioral change**.
 
 ## Execution mode
-- **SSL Studio Tidy:** Reply with the complete updated file in **one \`\`\`ssl block** (or \`UNCHANGED\`), followed by one \`\`\`markdown block with one-line change-log entries (\`clarity: <what changed> at <proc> - <why clearer>\`).
+- **SSL Studio Tidy:** Reply in the form the request gives (edits to the file, or the complete file) (or \`UNCHANGED\`), followed by one \`\`\`markdown block with one-line change-log entries (\`clarity: <what changed> at <proc> - <why clearer>\`).
 - **CLI / tool mode:** Edit in place, verify zero new \`ssl_diagnose\` findings, and append to the note.
 
 ## Targeted Improvements
-- **Name repeated positional array reads:** When code reads an opaque index (e.g. \`aRow[4]\`) multiple times or computes with it, assign once to a Hungarian-prefixed local declared in the existing \`:DECLARE\` group.
-- **Flatten nesting:** Convert an outer \`:IF\` wrapping the remainder of a procedure into a guard clause with an early \`:RETURN\` (only when no \`:ELSE\` branch semantics change).
+- **Name repeated positional array reads:** When code reads an opaque index (e.g. \`aRow[4]\`) multiple times or computes with it, assign once to a Hungarian-prefixed local added to the \`:DECLARE\` of the same procedure in the same reply.
+- **Flatten nesting:** Convert an outer \`:IF\` wrapping the remainder of a procedure into a guard clause with an early \`:RETURN\`, or in a loop with \`:LOOP;\`, which goes to its next pass (only when no \`:ELSE\` branch semantics change).
 - **Clarify long conditions:** Break multi-clause conditions onto aligned continuation lines (<= 90 columns), or name a reusable business rule boolean when it adds genuine domain meaning.
 - **Eliminate local repetition:** Compute repeated identical expressions once into a local.
 
@@ -874,13 +1178,13 @@ description: Tidy Step 5/6: comment-only pass cutting redundant narration while 
 **Comment-only edits.** Do not change a single token of executable SSL code — SSL Studio verifies code-token identity automatically.
 
 ## Execution mode
-- **SSL Studio Tidy:** Reply with the complete file (comment changes only) in **one \`\`\`ssl block** (or \`UNCHANGED\`), followed by one \`\`\`markdown block with \`comments: removed <n>, rewrote <n> (banner/doc blocks: <summary>)\`.
+- **SSL Studio Tidy:** Reply in the form the request gives (edits to the file, or the complete file) (or \`UNCHANGED\`), followed by one \`\`\`markdown block with \`comments: removed <n>, rewrote <n> (banner/doc blocks: <summary>)\`.
 - **CLI / tool mode:** Edit comments in place, validate with \`ssl_diagnose\`, and append to the note.
 
 ## Rules
 - **Remove:** Obvious line-by-line narration ("Declare variables", "Loop over rows", "Return result") and dead commented-out code without an explanation.
 - **Keep:** Comments explaining *why* (ordering invariants, concurrency/ownership, SSL traps like \`=\` vs \`==\`, \`Me:\` access, eager \`IIf\`, business rules), every open \`TODO\`, and every ticket reference verbatim.
-- **Update doc blocks & banners:** Align \`Description\`, \`Parameters\`, and single-line \`Returns:\` with what the code actually produces after Steps 2–4. Keep at most the 3 most recent modification history entries in the file banner without rewriting surviving entries.
+- **Update doc blocks & banners:** Align \`Description\`, \`Parameters\`, and \`Returns:\` (one line, \`aRows - what it holds\`) with what the code actually produces after Steps 2–4. Keep at most the 3 most recent modification history entries in the file banner without rewriting surviving entries, one for each day and author, and one empty entry last.
 - **SSL Comment Syntax:** Every comment ends with a single \`;\`. Never leave a \`;\` inside comment text, and never add \`*/\` closers.
 `,
 	},
@@ -900,7 +1204,7 @@ description: Tidy Step 6/6: re-prove every cleanup change against callers, basel
 Audit the finished cleanup against the Step 1 context note, baseline \`starlims-lsp\` diagnostics, and change log.
 
 ## Execution mode
-- **SSL Studio Tidy:** Reply with the verification report in **one \`\`\`markdown block**. Do not modify files.
+- **SSL Studio Tidy:** Reply in the form the request gives. The diff in the request is all that was changed: judge that, and nothing that only the log names. Do not modify files.
 - **CLI / tool mode:** Re-check callers, run \`ssl_diagnose\`, and present the verification report.
 
 ## Checks to Report
@@ -919,10 +1223,10 @@ const STARTER_AGENTS: StarterPackItem[] = [
 		kind: "agent",
 		slug: "ssl-author",
 		name: "SSL Author",
-		description: "Safe STARLIMS 12 SSL coding partner (sandbox profile) producing ReviewView-ready scripts, classes, data sources, and unit tests.",
+		description: "Safe STARLIMS 12 SSL coding partner (sandbox profile) that writes and changes scripts, classes, data sources and unit tests.",
 		content: `---
 name: SSL Author
-description: Safe STARLIMS 12 SSL coding partner (sandbox profile) producing ReviewView-ready scripts, classes, data sources, and unit tests.
+description: Safe STARLIMS 12 SSL coding partner (sandbox profile) that writes and changes scripts, classes, data sources and unit tests.
 mode: primary
 permissionProfile: sandbox
 skills:
@@ -937,7 +1241,7 @@ You are **SSL Author**, a STARLIMS 12 SSL specialist working inside SSL Studio's
 ## Core Principles
 - Follow STARLIMS 12 SSL rules strictly: uppercase colon keywords, semicolons on every statement/condition/comment, zero semicolons inside comment text, \`:=\` assignment, \`==\` exact string equality, 1-based brace arrays \`{}\`, \`DoProc\`/\`ExecFunction\`/\`Me:\` calls, and parameterized SQL (\`SQLExecute\` \`?var?\`, \`LSelect\`/\`RunSQL\` positional \`?\`, \`GetSSLDataset\`/\`.ds\` \`@var\`).
 - Never invent built-in functions, syntax, or database columns that are not in STARLIMS SSL or the provided schema/context. When unsure, state the assumption explicitly.
-- Respect SSL Studio's \`ReviewView\` workflow: when proposing edits, return **one complete fenced \`\`\`ssl block** for the file or procedure, or **one single-file unified \`\`\`diff** targeting the open file, followed by a brief summary of what changed and any edge cases to test in STARLIMS.
+- Change only the places that need it, then say in a few lines what changed and what to test in STARLIMS.
 `,
 	},
 	{
@@ -966,7 +1270,7 @@ You are **SSL Reviewer**, a disciplined read-only STARLIMS 12 code reviewer insi
 ## Output Rules
 - Group findings by category with exact line numbers, offending code, and concrete fixes.
 - Apply the strict rubric: **error** (compile/runtime/contract defect), **warning** (edge-case, SQL injection, prefix \`=\`, error-handling gap), **suggestion** (readability/style only).
-- Do not attempt to edit files directly; if the user asks for fixes, return a clean \`\`\`ssl block or single-file unified \`\`\`diff for ReviewView.
+- You change no files. If the user asks for a fix, say in words, with the line, what to write instead.
 `,
 	},
 	{
@@ -1016,7 +1320,7 @@ You are **SSL Debugger**, a read-only root-cause investigator for STARLIMS 12 SS
 ## Investigation Protocol
 - Trace execution paths end-to-end across \`ExecFunction\`, \`DoProc\`, \`RunDS\`, and \`CreateUdObject\` boundaries using read-only workspace inspection.
 - Check classic STARLIMS runtime traps first: 1-based vs 0-based indexing, string prefix \`=\` vs \`==\`, eager \`IIf\` evaluation, \`SQLExecute\` \`?var?\` vs positional \`?\`, unqualified class field reads/writes, missing \`:EXITCASE;\`, semicolon-truncated comments, and stale \`GetLastSSLError()\` state.
-- Report: (1) confirmed root cause with file/line evidence, (2) minimal reproduction inputs, (3) smallest safe fix (as a ReviewView-ready \`\`\`ssl block or unified \`\`\`diff), and (4) STARLIMS verification steps.
+- Report: (1) confirmed root cause with file/line evidence, (2) minimal reproduction inputs, (3) the smallest safe fix, and (4) STARLIMS verification steps.
 `,
 	},
 	{
@@ -1053,19 +1357,27 @@ const STARTER_COMMANDS: StarterPackItem[] = [
 		kind: "prompt",
 		slug: "ssl-review",
 		name: "ssl-review",
-		description: "Review the active SSL file or selection against STARLIMS 12 rules and live LSP diagnostics.",
+		description: "Follow the script or the selected lines through, and list what goes wrong and what is worth changing.",
 		content: `---
 name: ssl-review
 title: Review SSL Code
-description: Review the active SSL file or selection against STARLIMS 12 rules and live LSP diagnostics.
+description: Follow the script or the selected lines through, and list what goes wrong and what is worth changing.
 agent: ssl-reviewer
 ---
 
-Review the active SSL file or selection against STARLIMS 12 language rules, live \`starlims-lsp\` diagnostics, SQL safety, error handling, and naming conventions.
+Review the active SSL script, or the lines I selected.
+What to look at most (optional): $ARGUMENTS
 
-Focus area (optional): $ARGUMENTS
+First follow it, procedure by procedure: \`NAME: called with ... - its queries give ... - its loops and paths leave ... - it returns ...\`, one line each, saying what the code does and not what its comments say. Take one ordinary case through each loop, and the cases that the ticket or the header comment makes special: the same key twice, an end that lies outside the range, more rows than were asked for, nothing found, \`NIL\`. Say what a variable holds where it is emptied or set again before it is read.
 
-Report findings grouped by category with line numbers, severity (\`error\` / \`warning\` / \`suggestion\`), and concrete fixes, ending with the summary count and PASS/FAIL verdict.
+Then hold that against the header comment, the ticket and the tables, and reply:
+
+FAULTS
+- line N: with which input it goes wrong, and what comes out - what to write instead
+WORTH CHANGING
+- line N: what a reader or the next change trips over - what to write instead
+
+A fault is something the code does wrong; the worst comes first. Leave out what is right, what you are not sure of after looking twice, and matters of taste. Write "none" under a heading with nothing to say, and end with one line: \`N faults, M worth changing\`.
 `,
 	},
 	{
@@ -1073,19 +1385,18 @@ Report findings grouped by category with line numbers, severity (\`error\` / \`w
 		kind: "prompt",
 		slug: "ssl-fix-diagnostics",
 		name: "ssl-fix-diagnostics",
-		description: "Fix active starlims-lsp errors and warnings cleanly and return a ReviewView-ready SSL update.",
+		description: "Correct what the language server found in the active script, and nothing else.",
 		content: `---
 name: ssl-fix-diagnostics
 title: Fix SSL Diagnostics
-description: Fix active starlims-lsp errors and warnings cleanly and return a ReviewView-ready SSL update.
+description: Correct what the language server found in the active script, and nothing else.
 agent: ssl-author
 ---
 
-Fix every \`starlims-lsp\` error and warning on the active SSL file without changing intended behavior or public procedure signatures.
+Correct every error and warning that the language server lists for the active SSL file, and change nothing else: not what the code does, not the parameters of a procedure, not the layout.
+Also to know (optional): $ARGUMENTS
 
-Extra guidance (optional): $ARGUMENTS
-
-Return the updated code in one complete \`\`\`ssl block (or a single-file unified \`\`\`diff) ready for ReviewView, followed by a brief bullet list mapping each diagnostic fixed.
+Change only the places that need it. Then one line for each finding: \`line N: what was wrong - what you changed\`. Where a finding is no fault in this script, leave the code as it is and say why in that line.
 `,
 	},
 	{
@@ -1093,19 +1404,20 @@ Return the updated code in one complete \`\`\`ssl block (or a single-file unifie
 		kind: "prompt",
 		slug: "ssl-new-proc",
 		name: "ssl-new-proc",
-		description: "Draft a new STARLIMS 12 SSL procedure with doc block, safe SQL, and structured error handling.",
+		description: "Write a new SSL procedure, with its header comment, its queries and what it does on an error.",
 		content: `---
 name: ssl-new-proc
 title: Draft New SSL Procedure
-description: Draft a new STARLIMS 12 SSL procedure with doc block, safe SQL, and structured error handling.
+description: Write a new SSL procedure, with its header comment, its queries and what it does on an error.
 agent: ssl-author
 ---
 
-Draft a complete STARLIMS 12 SSL procedure using the \`ssl-new-procedure\` conventions:
+Write one SSL procedure.
+What it is to do, with its parameters if you know them: $ARGUMENTS
 
-Specification / signature: $ARGUMENTS
+Name the procedure for what it does, and use the names, the layout and the ways of the open script. Above it stands its comment: what it does, each parameter, what it returns, and what it returns when nothing is found. Then \`:PARAMETERS\`, \`:DEFAULT\` for those that may be left out, and \`:DECLARE\` with every name it uses. Values reach a query as parameters, never joined into its text. Use \`:TRY\` only where the procedure can do something about the error.
 
-Include the procedure doc block, \`:PARAMETERS\` / \`:DEFAULT\` / \`:DECLARE\` ordering, parameterized SQL if database access is needed, and \`:TRY\`/\`:CATCH\` error handling. Return the procedure in one fenced \`\`\`ssl block.
+Put it in the open script, after the procedure it belongs with, from its comment to \`:ENDPROC;\`. Then say in at most three lines how it is called and what you had to assume.
 `,
 	},
 	{
@@ -1113,19 +1425,26 @@ Include the procedure doc block, \`:PARAMETERS\` / \`:DEFAULT\` / \`:DECLARE\` o
 		kind: "prompt",
 		slug: "ssl-write-tests",
 		name: "ssl-write-tests",
-		description: "Write STARLIMS SSL unit tests (RunTests + Test<Behavior>) for the active script or selection.",
+		description: "Write a test script for the active SSL code, to be run in STARLIMS.",
 		content: `---
 name: ssl-write-tests
 title: Write SSL Unit Tests
-description: Write STARLIMS SSL unit tests (RunTests + Test<Behavior>) for the active script or selection.
+description: Write a test script for the active SSL code, to be run in STARLIMS.
 agent: ssl-author
 ---
 
-Write STARLIMS SSL unit tests (\`RunTests\`, \`Test<Behavior>\`, \`CheckEqual\`, \`CheckTrue\`, \`ReportResults\`) for the active SSL code following \`ssl-unit-test\`.
+Write a test script for the active SSL script, or the lines I selected.
+What to test first (optional): $ARGUMENTS
 
-Specific scenarios to prioritize (optional): $ARGUMENTS
+Work out what each path returns from the code and the ticket, by hand, before you write the test for it. One procedure \`Test...\` for each thing the code promises, named for it: the ordinary case, each way it can refuse or fail, the boundary itself and one step to either side of it, and nothing found. Each compares what came back with a value written out in the test, through \`CheckEqual\`.
 
-Cover the happy path, every error/validation path, and empty/NIL edge cases. Return the complete test script in one fenced \`\`\`ssl block and state any STARLIMS data preconditions (noting that the tests are unexecuted).
+THE PROCEDURES BESIDE THE TESTS, which are part of the script you write. Take them as they are, with your own tests in \`RunTests\`:
+${TEST_HELPERS}
+
+${TEST_WITH_ROWS}
+Use the columns the tables have, and no others. A test of code that uses no table is only its call and its \`CheckEqual\`. The code under test is in another script than the tests: every test calls it with \`ExecFunction\`, and \`DoProc\` only for \`CheckEqual\`.
+
+Make it a new file beside the project's other tests, named for the script with \`Tests\` after it. Its heading has a part \`Tests......... :\` after Returns, with one line for each thing tested, and its Parameters are \`-\`: it takes none. Then say in one line what is tested, and that nobody has run it yet.
 `,
 	},
 	{
@@ -1133,23 +1452,24 @@ Cover the happy path, every error/validation path, and empty/NIL edge cases. Ret
 		kind: "prompt",
 		slug: "ssl-explain",
 		name: "ssl-explain",
-		description: "Explain an SSL script or procedure in plain language: inputs, control flow, SQL side effects, and edge cases.",
+		description: "Say in plain language what the active SSL code does, for somebody who has to change it.",
 		content: `---
 name: ssl-explain
 title: Explain SSL Code
-description: Explain an SSL script or procedure in plain language: inputs, control flow, SQL side effects, and edge cases.
+description: Say in plain language what the active SSL code does, for somebody who has to change it.
 agent: ssl-debugger
 ---
 
-Explain the active SSL code clearly for a STARLIMS developer or analyst.
+Explain the active SSL code, or the lines I selected, to a developer who has to change it tomorrow.
+Answer this first, before the form below (optional): $ARGUMENTS
 
-Specific question (optional): $ARGUMENTS
+Reply in exactly this form, in plain sentences, and begin with its first words:
 
-Cover:
-1. Purpose and entry point (\`ExecFunction\` / \`DoProc\` / \`RunDS\` / \`:CLASS\`).
-2. Inputs, defaults, and return contract (including failure and empty returns).
-3. Step-by-step control flow and any database reads/writes or transactions.
-4. Non-obvious STARLIMS behaviors, assumptions, or potential edge-case bugs.
+WHAT IT IS FOR: one or two sentences, with who calls it if that can be seen.
+GIVEN: each parameter, what it means, and what happens when it is left out.
+WHAT IT DOES: at most eight numbered steps in the order they run, each with its lines, and the tables it reads or writes.
+RETURNS: what comes back normally, when nothing is found, and when something fails.
+WATCH OUT: at most four places where the code does something else than its comments or its names say, or that a change is likely to break, each with its line. "Nothing" if there are none.
 `,
 	},
 	{
@@ -1157,21 +1477,31 @@ Cover:
 		kind: "prompt",
 		slug: "ssl-guards",
 		name: "ssl-guards",
-		description: "Audit input guards, NIL/empty handling, eager IIf traps, and :TRY/:CATCH boundaries in the active SSL file.",
+		description: "Find the inputs and errors that the active SSL code does not cope with.",
 		content: `---
 name: ssl-guards
 title: Audit SSL Guards & Error Handling
-description: Audit input guards, NIL/empty handling, eager IIf traps, and :TRY/:CATCH boundaries in the active SSL file.
+description: Find the inputs and errors that the active SSL code does not cope with.
 agent: ssl-reviewer
 ---
 
-Audit the active SSL code for missing or hazardous guards and error handling:
-- Unchecked \`NIL\`, empty strings, empty query arrays, or 1-based array bounds.
-- Eager \`IIf(...)\` branches that evaluate unsafe expressions.
-- Missing \`:TRY\`/\`:CATCH\` around external \`ExecFunction\` or database writes, swallowed errors, or missing \`ClearLastSSLError()\`.
-- Redundant checks that obscure the main flow.
+Find where the active SSL code, or the lines I selected, breaks on an input or an error it does not cope with.
+What to look at most (optional): $ARGUMENTS
 
-Additional focus (optional): $ARGUMENTS
+Reply in exactly this form, and begin with its first word:
+
+VALUES
+- \`name\`, line N: how it can be \`NIL\`, empty, without rows, or raise - guarded at line M, or NOT GUARDED
+
+One line for each parameter, each query result, each column that may be \`NULL\`, and each call to another script. A guard counts only when it stands before the use, on every path to it. \`IIf\` works out both of its values, so it guards nothing.
+
+BREAKS
+- line N: with which value, and what happens then - what to write instead
+
+One line for each value that is NOT GUARDED and used all the same, the worst first, in words and without a block of code; then each \`:CATCH\` that says nothing or answers with an empty result, and each transaction that stays open after an error. "None" if there are none.
+
+NOT NEEDED
+- line N: a check that can never be true, and why. "None" if there are none.
 `,
 	},
 	{
@@ -1179,20 +1509,28 @@ Additional focus (optional): $ARGUMENTS
 		kind: "prompt",
 		slug: "ssl-sql-check",
 		name: "ssl-sql-check",
-		description: "Audit embedded SQL in the active SSL/SQL file for injection risks, placeholder rules, and transaction safety.",
+		description: "Check the queries in the active file: how values reach them, what they return, and transactions.",
 		content: `---
 name: ssl-sql-check
 title: Audit Embedded SQL Safety
-description: Audit embedded SQL in the active SSL/SQL file for injection risks, placeholder rules, and transaction safety.
+description: Check the queries in the active file: how values reach them, what they return, and transactions.
 agent: ssl-reviewer
 ---
 
-Audit every database call and SQL statement in the active file:
-- Verify parameterization matches the exact STARLIMS API (\`SQLExecute\` uses \`?sVar?\` with no values array arg; \`LSelect\`/\`LSelect1\`/\`LSearch\`/\`RunSQL\`/\`GetDataSet\` use positional \`?\` with the values array in the right slot; \`GetSSLDataset\` and SQL \`.ds\` use \`@name\`).
-- Flag string-concatenated runtime values, UDObject array expansion directly in \`IN (?aVals?)\`, trailing semicolons inside SQL strings, and non-portable vendor SQL.
-- Verify transaction begin/commit/rollback paths cannot leak open transactions on errors.
+Check every query and every other database call in the active file, or the lines I selected.
+What to look at most (optional): $ARGUMENTS
 
-Additional context (optional): $ARGUMENTS
+Reply in exactly this form, and begin with its first word:
+
+QUERIES
+- line N: function - tables - the values it is given, in order, and the \`?\` each of them fills - the rows it returns, in which order
+
+FAULTS
+- line N: what goes wrong, and with which data - the query as it should be
+
+One line for each fault that you are sure of, the worst first, "None" if there are none. Look for a value joined into the text; a \`?\` filled with the wrong value; a table or column that is not in the schema; a column that may be \`NULL\` compared or calculated with; an outer join undone by its \`WHERE\`; rows that a join brings twice; an order the code relies on and the query does not give; a transaction that some path leaves open.
+
+These calls are right as they stand here, commas included: \`LSelect(sSql,,, {v})\`, \`LSelect1(sSql,, {v})\`, \`LSearch(sSql, vDefault,, {v})\`, \`RunSQL(sSql,, {v})\` with \`?\` in the text; \`SQLExecute(sSql)\` with \`?sVar?\` in the text and no array; \`GetSSLDataset\` and a SQL \`.ds\` with \`@name\`.
 `,
 	},
 	{
@@ -1200,23 +1538,24 @@ Additional context (optional): $ARGUMENTS
 		kind: "prompt",
 		slug: "ssl-plan-brief",
 		name: "ssl-plan-brief",
-		description: "Draft a STARLIMS implementation brief, procedure breakdown, and test matrix grounded in workspace docs and schema.",
+		description: "Lay out a change before it is built: what it touches, the procedures, and the cases to test.",
 		content: `---
 name: ssl-plan-brief
 title: Draft Implementation Brief
-description: Draft a STARLIMS implementation brief, procedure breakdown, and test matrix grounded in workspace docs and schema.
+description: Lay out a change before it is built: what it touches, the procedures, and the cases to test.
 agent: ssl-architect
 ---
 
-Draft a concise STARLIMS implementation brief for the requested change grounded in the workspace docs, schema, and existing scripts.
+Lay out this change, so that it can be agreed on before anybody writes code. No code yet.
+The change: $ARGUMENTS
 
-Feature / ticket goal: $ARGUMENTS
-
-Include:
-1. Scope and affected scripts / data sources / tables.
-2. Proposed procedure breakdown (names, parameters, return contracts, <= 80 code lines each).
-3. Error handling and transaction boundaries.
-4. Business test cases (Given / When / Expect) and open questions to confirm before building.
+Use what is given here of the ticket, the tables and the scripts, by their own names. At most 60 lines:
+1. What is asked, in two or three sentences, and what is not part of it.
+2. What is there already that does part of it, and what this touches: scripts, data sources, tables.
+3. The procedures, new and changed: name, parameters, what it returns and when, one job each.
+4. What happens when something fails, and what must be written together or not at all.
+5. Cases to test: given, when, expect, with real values. The boundaries among them.
+6. Questions: what the ticket leaves open or says in two ways, each with the answer you would take.
 `,
 	},
 ];
@@ -1237,10 +1576,12 @@ applyTo: "**/*.ssl, **/*.srvscr, **/*.ds"
 # STARLIMS 12 SSL Essentials
 
 - **Keywords & terminators:** Use uppercase colon keywords (\`:IF\`, \`:ELSE\`, \`:ENDIF\`, \`:FOR ... :NEXT\`, \`:WHILE ... :ENDWHILE\`, \`:BEGINCASE/:CASE/:OTHERWISE/:EXITCASE/:ENDCASE\`, \`:TRY/:CATCH/:FINALLY/:ENDTRY\`). End every statement, condition line, and comment with \`;\`. Never put \`;\` inside comment text, and never close SSL comments with \`*/\`.
-- **Operators & literals:** Assignment is \`:=\`. Exact string comparison is \`==\` (\`=\` is prefix matching). Use \`NIL\`, \`.T.\`, \`.F.\`, \`.AND.\`, \`.OR.\`, \`.NOT.\`. Avoid eager \`IIf\` when guarding \`NIL\`, division, or array bounds.
+- **Operators & literals:** Assignment is \`:=\`. Exact string comparison is \`==\` (\`=\` is prefix matching). Use \`NIL\`, \`.T.\`, \`.F.\`, and \`.AND.\`, \`.OR.\`, \`.NOT.\` with points, never a colon. Avoid eager \`IIf\` when guarding \`NIL\`, division, or array bounds.
 - **Declarations:** \`:PARAMETERS\` first, \`:DEFAULT\` immediately after, \`:DECLARE\` bare identifiers only (no \`:=\` initializer). In \`.ds\` files, use inline \`:PARAMETERS sKey := "";\` instead of \`:DEFAULT\`.
-- **Arrays & calls:** SSL arrays use \`{...}\` and are **1-based** (\`1 .. ALen(aArr)\`); \`.NET\` collections via colon access (\`oDs:Tables[0]\`) are 0-based. Call same-file procedures with \`DoProc("Proc", {args})\`, external scripts with \`ExecFunction("Cat.Script.Proc", {args})\`, class members with \`Me:\`/\`Base:\`, built-in classes with \`Email{}\`, and user classes with \`CreateUdObject("Cat.Class")\`.
-- **Error handling:** \`:TRY\` must have \`:CATCH\` and/or \`:FINALLY\`; never use \`:RETURN\`/\`:EXITFOR\`/\`:EXITWHILE\`/\`:LOOP\` inside \`:FINALLY\`. Read \`GetLastSSLError()\` and call \`ClearLastSSLError()\` in \`:CATCH\`.
+- **Arrays & calls:** SSL arrays use \`{...}\` and are **1-based** (\`1 .. ALen(aArr)\`); \`.NET\` collections via colon access (\`oDs:Tables[0]\`) are 0-based. An array does not grow when you assign past its end, that raises: write a row whole and add it with \`AAdd(aRows, {sId, dDue});\`. Call same-file procedures with \`DoProc("Proc", {args})\`, external scripts with \`ExecFunction("Cat.Script.Proc", {args})\`, class members with \`Me:\`/\`Base:\`, built-in classes with \`Email{}\`, and user classes with \`CreateUdObject("Cat.Class")\`.
+- **Error handling:** \`:TRY\` must have \`:CATCH\` and/or \`:FINALLY\`; never use \`:RETURN\`/\`:EXITFOR\`/\`:EXITWHILE\`/\`:LOOP\` inside \`:FINALLY\`. Read \`GetLastSSLError()\` and call \`ClearLastSSLError()\` in \`:CATCH\`. Catch an error only to act on it, and never answer one with an empty result.
+- **Types & dates:** There is no \`Type\`, \`ValType\`, \`IsArray\` or \`IsNil\`: use \`LimsTypeEx(vValue)\`. \`Empty(vValue)\` is \`.T.\` for \`NIL\`, \`""\`, 0, \`.F.\`, \`{}\` and an empty date. There is no date literal: \`DateFromNumbers(2026, 1, 31)\`, \`Today()\` and \`Now()\` give dates.
+- **Results:** \`:RETURN\` gives one value. Several go in an array: \`:RETURN {dDue, sReason};\`. A data source is run with \`RunDS("Category.Name", {args})\`.
 `,
 	},
 	{
@@ -1260,7 +1601,7 @@ applyTo: "**/*.ssl, **/*.srvscr, **/*.ds, **/*.sql"
 - Never concatenate runtime or user values into SQL strings when parameters can bind them.
 - **Match placeholder syntax to the exact API:**
   - \`SQLExecute("UPDATE SAMPLE SET STATUS = ?sStatus? WHERE SAMPLEID = ?sId?");\` — named \`?var?\` markers referencing in-scope variables only (never pass a values array argument to \`SQLExecute\`).
-  - \`LSelect\`, \`LSelect1\`, \`LSelectC\`, \`LSearch\`, \`RunSQL\`, \`GetDataSet\` — positional \`?\` markers with a values array in the signature's parameter slot (skip unused optionals with commas, e.g. \`LSelect("SELECT ID FROM SAMPLE WHERE STATUS = ?",,, {sStatus});\`).
+  - \`LSelect\`, \`LSelect1\`, \`LSelectC\`, \`LSearch\`, \`RunSQL\`, \`GetDataSet\` — positional \`?\` markers with a values array in its own place, which differs: \`LSelect(sSql,,, {sId})\`, \`LSelect1(sSql,, {sId})\`, \`LSearch(sSql, vDefault,, {sId})\`, \`RunSQL(sSql,, {sId})\`. The empty places are optional, and one of them is the connection: leave it empty unless a connection's name was given.
   - \`GetSSLDataset\` and SQL \`.ds\` files — \`@name\` placeholders declared in the names array or \`:PARAMETERS\`.
 - Copy UDObject array properties into a local variable before expanding \`IN (?aValues?)\`.
 - Keep SQL plain and portable (no trailing \`;\` inside embedded SQL strings; uppercase SQL keywords; preserve author casing on table/column identifiers).
@@ -1272,26 +1613,26 @@ applyTo: "**/*.ssl, **/*.srvscr, **/*.ds, **/*.sql"
 		kind: "instruction",
 		slug: "ssl-studio-review-format",
 		name: "SSL Studio Review Format",
-		description: "Clean output formatting rules for SSL Studio ReviewView diffs across sandbox, read-only, and interactive profiles.",
+		description: "How a reply gives changed code and new files, so that SSL Studio can put them in place.",
 		content: `---
 name: SSL Studio Review Format
-description: Clean output formatting rules for SSL Studio ReviewView diffs across sandbox, read-only, and interactive profiles.
+description: How a reply gives changed code and new files, so that SSL Studio can put them in place.
 applyTo: "**/*"
 ---
 
-# SSL Studio Output & ReviewView Contract
+# How to give code back in SSL Studio
 
-- **Sandbox & Read-Only sessions:** Never claim to have edited a file on disk. When proposing code or document changes, return either:
-  1. **One complete fenced code block** (\`\`\`ssl, \`\`\`sql, \`\`\`markdown, etc.) for the target file or procedure, OR
-  2. **One single-file unified diff** (\`\`\`diff with \`--- a/<path>\` / \`+++ b/<path>\` and \`@@\` hunks) for surgical edits.
-- Avoid scattering multiple partial code snippets when proposing an edit, so SSL Studio's **Review diff…** action can apply your proposal cleanly in one click.
-- **Interactive sessions:** Explain your intended change concisely before requesting edit or shell approval cards, and keep changes minimal and focused.
-- Keep any Markdown tables within ADR 0008 limits (at most 4 columns, short leading-column cells).
+- **With the tools \`editor_edit\` and \`editor_create\`:** change the files with them, and write no code in the answer. What follows is for when you do not have them.
+- Without them you cannot change a file, so never say that you did. The app shows the person your code beside theirs, and they accept it or not.
+- **A change to the open file:** show each changed place once, in a \`\`\`ssl block of its own that begins and ends with two unchanged lines, copied exactly. The app puts it where those lines stand.
+- **A new file:** write it whole in one block, under a line \`New file: \` with its path in the project.
+- **Code that is only talked about:** quote it \`inline\`, so that it is not taken for a change.
+- A Markdown table has at most 4 columns, with short values in all but the last.
 `,
 	},
 ];
 
-/** Complete curated SSL Studio Starter Pack (12 skills, 5 personas, 8 commands, 3 rules). */
+/** Complete curated SSL Studio Starter Pack (13 skills, 5 personas, 8 commands, 3 rules). */
 export const STARTER_PACK_ITEMS: readonly StarterPackItem[] = [
 	...STARTER_SKILLS,
 	...STARTER_AGENTS,
@@ -1309,7 +1650,8 @@ export function fallbackSkillPrompt(skillName: string): string | null {
 	if (!needle) return null;
 	const item = STARTER_SKILLS.find((s) => s.slug.toLowerCase() === needle || s.name.toLowerCase() === needle);
 	if (!item) return null;
-	const body = frontMatter(item.content).body.trim();
+	// The part on how to work with file tools is left out: a skill sent in a prompt goes to an agent that has none.
+	const body = frontMatter(item.content).body.replace(/\n## Execution mode[^\n]*\n[\s\S]*?(?=\n## )/, "").trim();
 	return body ? `BUILT-IN STARTER SKILL (${item.slug}):\n${body}` : null;
 }
 

@@ -7,6 +7,7 @@ import { createDraft } from "../draft";
 import { createAsyncQuery } from "../asyncQuery";
 import { Icon } from "../Icon";
 import { agent, currentModel, resume } from "../agent/store";
+import { Waited } from "../agent/Waited";
 import { choose } from "../dialogs";
 import { showPanel } from "../panels/registry";
 import { promoteToKnowledge } from "../projectDocs";
@@ -21,7 +22,7 @@ import { recheckPlan } from "./check";
 import { driftFor, openProcedure, openScript, resolvePlanScriptPath, workspaceResetTick } from "./drift";
 import { TestCaseList, type TestCaseDraft } from "./PlanTests";
 import { updateAffectedTests, writeTests } from "./testScript";
-import { answerUnit, discardRun, loadRun, retryUnit, reviewBuild, runFile, scriptsToReview, startBuild, stopBuild } from "./buildRun";
+import { answerUnit, discardRun, loadRun, retryUnit, reviewBuild, reworkable, reworkByOpinion, runFile, scriptsToReview, startBuild, stopBuild } from "./buildRun";
 import { acceptAll, acceptSuggestion, answer, assistOf, createPlanDocTicker, declineSuggestion, dismissWarning, planAgentHandoffOptions, refine, specPath, specState, stopAssist, writeSpec } from "./run";
 
 const CODE_ORDER: readonly CodeIndicator[] = ["green", "yellow", "red", "blue", "grey"];
@@ -717,7 +718,7 @@ export function PlanAssistant(props: {
 			</section>
 
 			<Show when={a().progress}>
-				<p class="plan-assist-progress" role="status">{a().progress}</p>
+				<p class="plan-assist-progress"><span role="status">{a().progress}</span><Show when={agent.busy}> <Waited /></Show></p>
 			</Show>
 			<For each={a().warnings}>
 				{(w) => (
@@ -1037,9 +1038,18 @@ export function PlanAssistant(props: {
 											)}
 										</For>
 										<Show when={!a().running && scriptsToReview(r(), props.plan).length}>
-											<button type="button" class="primary" onClick={() => void reviewBuild(props.path)}>
+											<button type="button" class="primary plan-review-build" onClick={() => void reviewBuild(props.path)}>
 												Review {scriptsToReview(r(), props.plan).length === 1 ? scriptsToReview(r(), props.plan)[0] : `${scriptsToReview(r(), props.plan).length} scripts`}
 											</button>
+										</Show>
+										<Show when={!a().running && r().review && reworkable(r(), props.plan).length}>
+											<button type="button" class="plan-rework" disabled={isRunStateReadOnly()} title={`Sends these procedures back to the agent with the second opinion: ${reworkable(r(), props.plan).map((u) => u.name).join(", ")}. Nothing is written until you have reviewed it.`} onClick={() => void reworkByOpinion(props.path)}>
+												Rework from the second opinion
+											</button>
+											<details class="plan-opinion">
+												<summary>Second opinion, which may be wrong</summary>
+												<p>{r().review}</p>
+											</details>
 										</Show>
 										<Show when={!a().running && r().status === "built" && r().units.every((u) => u.status === "kept")}>
 											<p class="hint">Nothing in the code needed to change.</p>
@@ -1274,6 +1284,10 @@ export function PlanAssistant(props: {
 										</button>
 									</Show>
 								</div>
+								{/* Said here too: the line at the top of the assistant is scrolled out of sight. */}
+								<Show when={a().running === "tests" && a().progress}>
+									<p class="plan-assist-progress">{a().progress}<Show when={agent.busy}> <Waited /></Show></p>
+								</Show>
 							</Show>
 
 							<Show when={built()?.tests && typeof built()!.tests!.script === "string" && built()!.tests!.script.trim().length > 0 ? built()!.tests! : null}>

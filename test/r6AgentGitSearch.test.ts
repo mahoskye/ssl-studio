@@ -120,20 +120,13 @@ describe("Wave 1.8 — Safe Markdown Review extraction & per-format Review layou
 		expect(planMarkdownReviewExtraction("markdown", [{ lang: "patch", code: "@@ -1 +1 @@\n-a\n+b" }]).mode).toBe("use-block");
 	});
 
-	test("offers 'Use full Markdown reply' as top default choice when multiple blocks exist on a Markdown target", () => {
-		const res = planMarkdownReviewExtraction("markdown", [
-			{ lang: "ssl", code: ":LOCAL nX := 1;" },
-			{ lang: "sql", code: "SELECT * FROM FOLDERS;" },
-		]);
-		expect(res.mode).toBe("pick");
-		if (res.mode === "pick") {
-			expect(res.choices[0]!.label).toBe("Use full Markdown reply");
-			expect(res.choices[0]!.block).toBeNull();
-			expect(res.choices).toHaveLength(3);
-		}
-
-		// Non-markdown single block still extracts directly.
-		expect(planMarkdownReviewExtraction("ssl", [{ lang: "ssl", code: ":RETURN 1;" }]).mode).toBe("use-block");
+	test("of several blocks takes the one for the file, without asking", () => {
+		const [ssl, sql] = [{ lang: "ssl", code: ":LOCAL nX := 1;" }, { lang: "sql", code: "SELECT * FROM FOLDERS;" }];
+		expect(planMarkdownReviewExtraction("markdown", [ssl, sql])).toEqual({ mode: "use-full" });
+		expect(planMarkdownReviewExtraction("ssl", [sql, ssl])).toEqual({ mode: "use-block", block: ssl });
+		// None in the file's language: the longest there is, and the review shows it.
+		expect(planMarkdownReviewExtraction("csv", [ssl, sql])).toEqual({ mode: "use-block", block: sql });
+		expect(planMarkdownReviewExtraction("ssl", [])).toEqual({ mode: "use-full" });
 	});
 
 	test("persists independent ReviewView layouts for Markdown, CSV, and code", () => {

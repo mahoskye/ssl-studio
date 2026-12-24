@@ -16,6 +16,7 @@ import {
 	resolveWorkspaceFolderPath,
 	sameWorkspaceId,
 	serializeWorkspaceFile,
+	pathInWorkspace,
 } from "../src/shared/workspaceFile";
 import {
 	parseSettingsQuery,
@@ -1825,4 +1826,12 @@ describe("Cycle 3 Adversarial QA Ratchets (C3-3, C3-4, C3-5, C3-10)", () => {
 			}
 		});
 	});
+});
+
+test("a path the agent gives is in the folder it names, or else in the first one", () => {
+	const folders = [{ path: "/w/one", name: "One", primary: true }, { path: "/w/two", name: "Two", primary: false }];
+	expect(pathInWorkspace(folders, "two/src/A.ssl")).toBe("/w/two/src/A.ssl");
+	expect(pathInWorkspace(folders, "src/A.ssl")).toBe("/w/one/src/A.ssl");
+	// With one folder open, a folder inside it may have its name.
+	expect(pathInWorkspace(folders.slice(0, 1), "One/A.ssl")).toBe("/w/one/One/A.ssl");
 });

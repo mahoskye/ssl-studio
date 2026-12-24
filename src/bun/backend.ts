@@ -18,7 +18,7 @@ import { LspProcess } from "./lsp";
 import { catalogFilesOf, docAudit, docsTruncated, EXPORT_TYPES, fileManifest, linksTo, listDocs, namesIn, readExport, readProject, setupProject, tomlProblem, undoSetup } from "./project";
 import { clearRecent, recent, removeRecent, SettingsStore } from "./settings";
 import { CustomizationsStore } from "./customizations";
-import { findLsp, findOpencode } from "./tools";
+import { findLsp, findOpencode, sslFunctions, strictFindings } from "./tools";
 import { dirs } from "./paths";
 import { foldersToHold, OpenFolders, openElsewhere, servedElsewhere } from "./openFolders";
 import { Unsaved, UnsavedPathError, unsavedNotKept } from "./unsaved";
@@ -2674,6 +2674,14 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			return catalogFilesOf(ws.primary.files, await readProject(ws.root), area);
 		},
 		tomlProblem: async (text) => tomlProblem(text),
+		strictFindings: async (text) => {
+			const { lsp: found } = info ?? (await loadInfo());
+			return found.ok && found.path ? strictFindings(found.path, text) : null;
+		},
+		sslFunctions: async () => {
+			const { lsp: found } = info ?? (await loadInfo());
+			return found.ok && found.path ? sslFunctions(found.path) : null;
+		},
 		formatDocument: (request) => formatDocument(request, workspace?.findOwner(request.path)?.path ?? workspace?.root ?? null),
 		linksTo: async (path) => {
 			const ws = need();

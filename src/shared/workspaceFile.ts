@@ -1,7 +1,7 @@
 // Pure multi-root workspace file parser/serializer (.ssl-workspace & .code-workspace)
 // and longest-prefix path routing helpers shared by src/bun/ and src/view/ (ADR 0056).
 import { parseJsonc } from "./jsonc";
-import { baseName, collapsePath, dirName, isInside, relativePath, relativeTo, resolvePath } from "./paths";
+import { baseName, collapsePath, dirName, isInside, joinPath, relativePath, relativeTo, resolvePath } from "./paths";
 import type { Settings, Workspace, WorkspaceFolder } from "./protocol";
 
 export const WORKSPACE_FILE_EXT = ".ssl-workspace";
@@ -336,6 +336,13 @@ export function relativeInWorkspace(folders: readonly WorkspaceFolder[], targetP
 	const rel = relativeTo(owner.path, targetPath);
 	if (folders.length <= 1) return rel;
 	return rel ? `${owner.name}/${rel}` : owner.name;
+}
+
+/** The path that `relativeInWorkspace` names so: with several folders the first part is a folder's name, and without one it is in the primary folder. */
+export function pathInWorkspace(folders: readonly WorkspaceFolder[], rel: string): string {
+	const [head, ...rest] = rel.split("/");
+	const named = folders.length > 1 && rest.length ? folders.find((f) => f.name.toLowerCase() === head!.toLowerCase()) : undefined;
+	return named ? joinPath(named.path, rest.join("/")) : joinPath((folders.find((f) => f.primary) ?? folders[0])?.path ?? "", rel);
 }
 
 /** Builds a display name for an untitled or saved workspace. */

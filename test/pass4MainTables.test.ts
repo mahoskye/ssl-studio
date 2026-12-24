@@ -683,7 +683,7 @@ describe("P5: the other readers of a scan's hits say when the scan was cut short
 		expect(run).not.toContain("backend.search(");
 		expect(run).toContain("const scan = await backend.searchScan(word, { caseSensitive: false }).catch(() => null);");
 		expect(run).toContain("if (scan?.timedOut && !shown.length) unsearched.push(word);");
-		expect(run).toContain("return surveySaid(formatSurvey(found), nothing, unsearched);");
+		expect(run).toContain("return surveySaid(formatSurvey(found, budgetNow()), nothing, unsearched);");
 	});
 
 	test("the document panel: uses and mentions from a search that was cut short are said to be incomplete", () => {

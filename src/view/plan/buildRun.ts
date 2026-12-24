@@ -4,26 +4,30 @@
 // `.ssl-studio/plans/`, so closing the app loses nothing, paid work included.
 import { snapshot, untrack } from "solid-js";
 import { backend, fileExists } from "../backend";
-import { agent, currentModelNow, interrupt, start } from "../agent/store";
+import { agent, budgetNow, checkedTurnLevel, currentModelNow, interrupt, start } from "../agent/store";
 import { fenced, pickPrimarySslBlock } from "../agent/tidy";
 import { ask as askUser, choose } from "../dialogs";
-import { openReview, refreshSslProposalChecks, type Check } from "../editor/Review";
+import { foundSaid, openReview, refreshSslProposalChecks, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { measure } from "../editor/textmate";
 import { session } from "../lsp/session";
-import { cut, MAX_WORK_PROMPT_CHARS, ticketForFile } from "../../shared/workContext";
+import { analyzeStrictly } from "../lsp/strict";
+import { cut, ticketForFile } from "../../shared/workContext";
 import { docs } from "../project";
 import { catalogsKeptFor, workPrompt } from "../projectDocs";
 import { applyText, canonical, documents, historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
 import { fallbackSkillPrompt } from "../../shared/sslStarterPack";
-import { hashText, planHash, planHashMatches, specHash } from "./assist";
-import { assembleScript, bannerFor, cutShort, DEFAULT_TOKEN_BUDGET, givenFromAccepted, giveTo, isGiven, judgeUnit, MAX_ATTEMPTS, mendRun, modelIsLocal, newRun, nextCostBudget, nextStep, overBudget, patternsFrom, procedureSpans, procedureText, questionIn, raiseBudget, readCostBudget, readSpecFile, requeueRunning, requiredCalls, retryPrompt, reviewPrompt, reviewStale, runFileName, sameText, scopeRunUnits, scriptOf, scriptProblem, settleAccepted, shownOf, spentUp, stillShown, takeBack, takenBack, textPrint, unbudgeted, unbuiltNodes, unitPrompt, unitsToReview, unwritableUnit, type BuildRun, type BuildScope, type BuildUnit, type Edge } from "./build";
+import { builtInLine, hashText, planHash, planHashMatches, specHash, USUAL_BUILT_INS } from "./assist";
+import { describeElement } from "../panels/Reference";
+import { assembleScript, bannerFor, cutShort, DEFAULT_TOKEN_BUDGET, givenFromAccepted, giveTo, isGiven, judgeUnit, MAX_ATTEMPTS, mendRun, modelIsLocal, namedByOpinion, newRun, nextCostBudget, nextStep, opinionIn, overBudget, patternsFrom, procedureSpans, procedureText, questionIn, raiseBudget, readCostBudget, readSpecFile, requeueRunning, requiredCalls, retryPrompt, reviewPrompt, reviewStale, runFileName, sameText, scopeRunUnits, scriptOf, scriptProblem, sendBackWith, settleAccepted, shownOf, spentUp, stillShown, takeBack, takenBack, textPrint, unbudgeted, unbuiltNodes, unitPrompt, unitsToReview, unwritableUnit, type BuildRun, type BuildScope, type BuildUnit, type Edge } from "./build";
 import { builtOf, changeText, classifyUnits, nodePrints, recordBuilt, settleBuilt } from "./built";
 import { driftFor, resolvePlanScriptPath } from "./drift";
 import type { Plan } from "./model";
-import { askAgent, begin, currentAssistEpoch, latestAssistOf, planOf, readOnlyPlanMessage, readPlanDoc, savePlan, specPath, survey, updateAssist } from "./run";
+import { askAgent, begin, currentAssistEpoch, latestAssistOf, planOf, procedureCalled, readOnlyPlanMessage, readPlanDoc, savePlan, specPath, survey, updateAssist } from "./run";
+import { callFrom } from "../../shared/callPath";
+import { room } from "../../shared/contextBudget";
 
 export { bannerFor };
 
@@ -250,7 +254,7 @@ type Reading = { findings: { code?: string; severity: number; message: string; l
 
 /** What the language server makes of text that exists nowhere yet. */
 export async function read(text: string): Promise<Reading> {
-	const { diagnostics, symbols, timedOut } = await session.analyze(text);
+	const { diagnostics, symbols, timedOut } = await analyzeStrictly(text);
 	// No answer is not a clean answer: said as a finding, so "no errors" cannot be read from silence.
 	if (timedOut) diagnostics.push({ code: "server-timeout", severity: 1, message: "The language server did not answer, so this text was not checked. Try again.", line: 1 });
 	const procedures: Reading["symbols"] = [];
@@ -265,7 +269,42 @@ const modelNow = () => snapshot(state).settings.agentModel || currentModelNow();
 /** Whether this build's next turn would go to a model that may cost money, with no cost budget agreed to (`unbudgeted`). */
 const noBudgetFor = (run: BuildRun) => unbudgeted(run, snapshot(agent).models, modelNow(), snapshot(state).settings.agentOwnModels);
 
-async function buildUnit(path: string, root: string, runEpoch: number, startWs: string | null, startResetEpoch: number, plan: Plan, spec: string, run: BuildRun, unit: BuildUnit, callable: string, skills: string[], skillGuidance = "") {
+/** The usual built-ins in the language server's words. What it does not answer is left out: nothing here is written down in the app. */
+export async function builtInsSaid(root: string): Promise<string> {
+	const lines: string[] = [];
+	for (const name of USUAL_BUILT_INS) {
+		const line = builtInLine(await describeElement(name, root).catch(() => ""));
+		if (line) lines.push(`- ${line}`);
+	}
+	return lines.join("\n");
+}
+
+const MAX_CALLEE_CHARS = 3000;
+
+/**
+ * The code of what a unit is said to call: what this run has built, else what stands in the workspace. A unit used
+ * to be given the names alone, and took what each returns on a guess.
+ */
+async function calleesOf(unit: BuildUnit, plan: Plan, known: readonly BuildUnit[]): Promise<string> {
+	const script = scriptOf(unit, plan);
+	const codeFolder = snapshot(state).project?.code ?? "";
+	const parts: string[] = [];
+	let left = room(MAX_CALLEE_CHARS, budgetNow());
+	for (const ref of new Set((Array.isArray(unit.calls) ? unit.calls : []).filter((c): c is string => typeof c === "string" && Boolean(c.trim())))) {
+		const name = ref.trim().split(".").at(-1)!.toLowerCase();
+		const mine = known.find((u) => u.name.toLowerCase() === name && u.code);
+		const at = mine ? { call: scriptOf(mine, plan) === script ? `DoProc("${mine.name}", {...})` : callFrom(scriptOf(mine, plan), mine.name, "procedure", codeFolder), code: mine.code! } : await procedureCalled(ref).catch(() => null);
+		if (!at) continue;
+		const call = "file" in at && at.file === script ? `DoProc("${ref.trim().split(".").at(-1)}", {...})` : at.call;
+		const said = `${ref}, called here as ${call}:\n\`\`\`ssl\n${at.code}\n\`\`\``;
+		if (said.length > left) continue;
+		left -= said.length;
+		parts.push(said);
+	}
+	return parts.join("\n");
+}
+
+async function buildUnit(path: string, root: string, runEpoch: number, startWs: string | null, startResetEpoch: number, plan: Plan, spec: string, run: BuildRun, unit: BuildUnit, callable: string, skills: string[], skillGuidance = "", builtIns = "") {
 	const active = () =>
 		runEpoch === currentAssistEpoch() &&
 		snapshot(state).workspace?.root === root &&
@@ -291,10 +330,11 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 	if (!current) delete unit.change;
 	const known = run.units.filter((u) => u.status === "passed" || u.status === "kept");
 	const ticketKey = (typeof plan.ticket === "string" && plan.ticket.trim()) || ticketForFile(docs(), path, root);
-	const work = ticketKey ? await workPrompt(ticketKey, { specs: false, plans: false }).catch(() => null) : null;
+	const work = ticketKey ? await workPrompt(ticketKey, { specs: false, plans: false, budget: budgetNow() }).catch(() => null) : null;
 	if (!active()) return;
-	const rawBase = unitPrompt(plan, spec, unit, known, callable, patternsFrom(TEMPLATES), current ? changeText(plan, unit, current) : "", skillGuidance);
-	const base = work ? `${rawBase}\n\n${work.text}` : rawBase;
+	const callees = await calleesOf(unit, plan, known);
+	if (!active()) return;
+	const base = unitPrompt(plan, spec, unit, known, callable, patternsFrom(TEMPLATES), current ? changeText(plan, unit, current) : "", skillGuidance, { ...(work ? { work: work.text } : {}), ...(callees ? { callees } : {}), ...(builtIns ? { builtIns } : {}) });
 	const units = run.units;
 	let prompt = base;
 	let problems: string[] = [];
@@ -310,7 +350,7 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 		unit.attempts = attempt;
 		const spent = latestAssistOf(path);
 		const before = { tokens: spent.tokens, cost: spent.cost };
-		const reply = await askAgent(path, `Build ${unit.name} (try ${attempt} of ${MAX_ATTEMPTS})`, prompt, skills, TOOL_LIMIT);
+		const reply = await askAgent(path, `Build ${unit.name} (try ${attempt} of ${MAX_ATTEMPTS})`, prompt, skills, TOOL_LIMIT, checkedTurnLevel());
 		if (!active()) return;
 		const now = latestAssistOf(path);
 		run.tokens += now.tokens - before.tokens;
@@ -338,11 +378,13 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 			unit.problems = [`It needs your answer: ${question}`];
 			return publish(path, run, root, runEpoch, startWs, startResetEpoch);
 		}
-		const withUnit = code ? await read(assembleScript(existing, banner, [...others, { ...unit, code }], plan, spans)) : null;
+		const assembled = code ? assembleScript(existing, banner, [...others, { ...unit, code }], plan, spans) : "";
+		const withUnit = code ? await read(assembled) : null;
 		if (!active()) return;
 		problems = judgeUnit({
 			unit,
 			code,
+			text: assembled,
 			before: was.findings,
 			after: withUnit?.findings ?? was.findings,
 			existing: current ? was.symbols.filter((s) => s.name.toLowerCase() !== unit.name.toLowerCase()) : was.symbols,
@@ -359,6 +401,7 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 			if (!active()) return;
 			unit.status = "passed";
 			delete unit.draft;
+			delete unit.opinion;
 			// Its script may have been accepted already, with this unit stuck: it now has a unit to review again.
 			settleAccepted(run, plan);
 			return publish(path, run, root, runEpoch, startWs, startResetEpoch);
@@ -369,6 +412,16 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 			return publish(path, run, root, runEpoch, startWs, startResetEpoch);
 		}
 		prompt = retryPrompt(base, code, problems);
+	}
+	if (unit.opinion && unit.draft) {
+		// Sent back with a second opinion, and no better version came: the one that passed the checks stands.
+		unit.code = unit.draft;
+		unit.status = "passed";
+		delete unit.draft;
+		delete unit.opinion;
+		notify(`${unit.name} could not be reworked, so its earlier version stands.`);
+		settleAccepted(run, plan);
+		return publish(path, run, root, runEpoch, startWs, startResetEpoch);
 	}
 	unit.status = "stuck";
 	unit.problems = problems;
@@ -392,15 +445,17 @@ async function secondOpinion(path: string, root: string, runEpoch: number, start
 	// Rebuilding part of a chart: the rest is not in front of the reader, so it is not asked about.
 	const partial = run.units.some((u) => u.status === "kept" || u.change);
 	const ticketKey = (typeof plan.ticket === "string" && plan.ticket.trim()) || ticketForFile(docs(), path, root);
-	const work = ticketKey ? await workPrompt(ticketKey, { specs: false, plans: false }).catch(() => null) : null;
+	const work = ticketKey ? await workPrompt(ticketKey, { specs: false, plans: false, budget: budgetNow() }).catch(() => null) : null;
 	if (!active()) return;
-	const workContext = work?.text ? cut(work.text, MAX_WORK_PROMPT_CHARS) : "";
-	const review = reviewPrompt(plan, spec, scripts, partial ? passed.flatMap((u) => u.nodes ?? []) : undefined);
+	const workContext = work?.text ? cut(work.text, budgetNow().total) : "";
+	const known = await survey(plan, spec).catch(() => "");
+	if (!active()) return;
+	const review = reviewPrompt(plan, spec, scripts, partial ? passed.flatMap((u) => u.nodes ?? []) : undefined, known, workContext, run.units.filter((u) => u.status === "stuck" || u.status === "skipped").map((u) => u.name));
 	// Of the units as they are asked about: a unit can be put back in the queue while the turn is out.
 	const print = passedPrint(passed, plan);
 	// A turn like any other: not asked of a model that may cost money while the build has no cost budget.
 	if (noBudgetFor(run)) return notify(`The second opinion was not asked for: the model is now ${modelNow()}, which may cost money, and this build has no cost budget.`);
-	const reply = await askAgent(path, "A second opinion", workContext ? `${review}\n\n${workContext}` : review, [], TOOL_LIMIT);
+	const reply = await askAgent(path, "A second opinion", review, [], TOOL_LIMIT);
 	if (!active()) return;
 	const now = latestAssistOf(path);
 	run.tokens += now.tokens - before.tokens;
@@ -410,7 +465,7 @@ async function secondOpinion(path: string, root: string, runEpoch: number, start
 	// is not an answer, so carrying on asks it again.
 	if (stopping.has(path)) delete run.reviewOf;
 	else run.reviewOf = print;
-	if (reply?.trim()) run.review = reply.trim();
+	if (reply?.trim()) run.review = opinionIn(reply);
 	else delete run.review;
 }
 
@@ -597,9 +652,11 @@ export function startBuild(path: string, scope?: BuildScope) {
 			notify("Using built-in ssl-new-procedure guidance (install the SSL Starter Pack in Customizations to customize it).");
 		}
 		updateAssist(path, { progress: "Surveying the workspace…" });
-		const callable = await survey(plan);
-		if (!active()) return;
 		const spec = specText.split("\n## Units")[0]!.trim();
+		const callable = await survey(plan, spec);
+		if (!active()) return;
+		const builtIns = await builtInsSaid(root);
+		if (!active()) return;
 		publish(path, run, root, runEpoch, startWs, startResetEpoch);
 		for (;;) {
 			if (!active()) return;
@@ -623,7 +680,7 @@ export function startBuild(path: string, scope?: BuildScope) {
 			}
 			const unit = next.unit;
 			try {
-				await buildUnit(path, root, runEpoch, startWs, startResetEpoch, plan, spec, run, unit, callable, unitSkills, unitSkillFallback);
+				await buildUnit(path, root, runEpoch, startWs, startResetEpoch, plan, spec, run, unit, callable, unitSkills, unitSkillFallback, builtIns);
 			} catch (e: any) {
 				if (!active()) return;
 				// A unit is marked as being built before its first turn. When building it threw (the language server
@@ -703,6 +760,27 @@ export function retryUnit(path: string, name: string) {
 	});
 }
 
+/** The units the second opinion can be sent back to: named in it, and not in their script yet. */
+export const reworkable = (run: BuildRun, plan: Plan) => namedByOpinion(run, (u) => isGiven(u, plan));
+
+/** Sends what the second opinion names back to the agent, with the opinion and the code it is about, and builds on. */
+export async function reworkByOpinion(path: string) {
+	const root = snapshot(state).workspace?.root;
+	const ro = readOnlyPlanMessage(path, "rework build units", root ? runFile(path, root) : undefined);
+	if (ro) return void notify(ro, "error");
+	const plan = planOf(path);
+	if (!plan) return;
+	const scope = latestAssistOf(path).run?.scope;
+	let sent = false;
+	const saved = mutate(path, (run) => {
+		const units = reworkable(run, plan);
+		sent = units.length > 0;
+		sendBackWith(run, units);
+		settleAccepted(run, plan);
+	});
+	if (saved && sent) await startBuild(path, scope);
+}
+
 export function answerUnit(path: string, name: string, answer: string) {
 	const root = snapshot(state).workspace?.root;
 	const ro = readOnlyPlanMessage(path, "answer build unit questions", root ? runFile(path, root) : undefined);
@@ -747,13 +825,13 @@ export const scriptsToReview = (run: BuildRun, plan: Plan): string[] => [...new 
  * stood, a step changed since the build counted as built, and was never built. Where nothing says what the run was
  * built from, the procedures are linked to their steps and no step is recorded as built.
  */
-function recordAccepted(path: string, script: string, runOverride?: BuildRun | null) {
+function recordAccepted(path: string, script: string, runOverride?: BuildRun | null, made: Edge[] = []) {
 	const plan = planOf(path);
 	const run = runOverride ?? latestAssistOf(path).run;
 	if (!plan || !run) return;
 	// Only what the script has been given: a unit of it that passed later, and waits for review, is not built yet.
 	const accepted = run.units.filter((u) => u.status === "passed" && isGiven(u, plan) && scriptOf(u, plan) === script);
-	const recorded = recordBuilt(plan, plain(accepted), plain(run.units), plain(run.prints));
+	const recorded = recordBuilt(plan, plain(accepted), plain(run.units), plain(run.prints), made);
 	const finished = !run.scope && !scriptsToReview(run, plan).length && run.units.every((u) => u.status === "passed" || u.status === "kept");
 	savePlan(path, finished ? settleBuilt(recorded, run) : recorded);
 }
@@ -805,7 +883,7 @@ export async function reviewBuild(path: string) {
 	const checks: Check[] = [
 		{ label: "Every step of the chart is built", ok: !unbuilt.length, detail: unbuilt.length ? `nothing yet for ${unbuilt.map((t) => `"${t}"`).join(", ")}` : undefined },
 		{ label: "Every call resolves", ok: !unresolved.length, detail: unresolved.length ? [...new Set(unresolved)].join(", ") : undefined },
-		{ label: "No errors", ok: !reading.findings.some((f) => f.severity === 1), detail: `${reading.findings.filter((f) => f.severity <= 2).length} errors and warnings` },
+		{ label: "No errors", ok: !reading.findings.some((f) => f.severity === 1), detail: foundSaid(reading.findings) },
 		{ label: "This code has not been run", ok: null, detail: "SSL Studio cannot run SSL. Test it in STARLIMS." },
 		...(local ? [{ label: "A draft from a local model", ok: null, detail: `${run.model ? `${run.model}: ` : ""}read it as you would a first attempt` }] : []),
 	];
@@ -820,9 +898,10 @@ export async function reviewBuild(path: string) {
 		language: "ssl",
 		checks,
 		note: opinionNote(run, plan),
+		noteTitle: "The second opinion on this build",
 		acceptLabel: existing === null ? "Accept and create the file" : "Accept into the editor",
 		onRefreshChecks: async (nextText) => {
-			const refreshed = await session.analyze(nextText, baseName(reviewTarget)).catch(() => null);
+			const refreshed = await analyzeStrictly(nextText, baseName(reviewTarget), existing ?? "").catch(() => null);
 			return refreshSslProposalChecks(checks, refreshed, false);
 		},
 		onAccept: async (final) => {
@@ -834,6 +913,9 @@ export async function reviewBuild(path: string) {
 			}
 			// The plan records this, so it must be open; the script is what you see afterwards.
 			if (!planOf(path)) await openFile(path);
+			if (!active()) return;
+			// What the accepted text calls, which is not what was proposed when lines were edited in the review.
+			const made = sameText(final, proposed) ? reading.edges : await session.scratchCalls(final).catch(() => reading.edges);
 			if (!active()) return;
 			// One question, asked here and not when the review opened: is what the review shows still what accepting
 			// would act on? The run it was opened from, the target script, and then the script's text. Where it is
@@ -883,7 +965,7 @@ export async function reviewBuild(path: string) {
 			}
 			if (!active()) return;
 			const after = mutate(path, (r) => giveTo(r, shown, planNow, was));
-			recordAccepted(path, script, after);
+			recordAccepted(path, script, after, made);
 			notify(now === null ? `Created ${script}.` : `Applied to ${script}. Review and save it; undo reverts it.`);
 			const latestPlan = planOf(path) ?? planNow;
 			if (after && scriptsToReview(after, latestPlan).length) void reviewBuild(path);
@@ -910,6 +992,9 @@ export async function reviewBuild(path: string) {
 				for (const unit of back) {
 					unit.status = "pending";
 					unit.feedback = reason.trim();
+					// It is asked to put this version right. Without it the agent wrote the procedure afresh, faults and all.
+					if (unit.code) unit.draft = unit.code;
+					delete unit.opinion;
 					delete unit.code;
 				}
 				r.status = "stopped";

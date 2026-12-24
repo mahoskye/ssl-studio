@@ -1216,7 +1216,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				expect(Object.keys(files)).toEqual(["src/Reagents/LotRules.ssl", "src/Reagents/ExpiringLots.ds", "src/Reagents/Lot.ssl"]);
 				expect(files["src/Reagents/LotRules.ssl"]).toStartWith("/*****");
 				expect(files["src/Reagents/LotRules.ssl"]).not.toContain("$");
-				expect(files["src/Reagents/ExpiringLots.ds"]).toContain("DATA SOURCE: ExpiringLots (SSL);");
+				expect(files["src/Reagents/ExpiringLots.ds"]).toContain("DS Type...... : STARLIMS");
 				expect(files["src/Reagents/Lot.ssl"]).toStartWith(":CLASS Lot;");
 				expect(made!.body).toContain("${2:sField}");
 				// An ending of the other kind is refused, and says which command makes that.

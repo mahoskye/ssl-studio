@@ -76,7 +76,7 @@ export async function runStarterPackInstallFlow(deps: {
 	const wsSummary = startWs ? summarizeStarterPackInstall(deps.snapshotData, "workspace") : null;
 	type ActionId = "user-missing" | "workspace-missing" | "user-overwrite" | "workspace-overwrite";
 	const picked = await quickPick<ActionId>({
-		title: "SSL Studio Starter Pack (12 skills · 5 agents · 8 commands · 3 rules)",
+		title: "SSL Studio Starter Pack (13 skills · 5 agents · 8 commands · 3 rules)",
 		placeholder: "Choose where to install or update the STARLIMS 12 Starter Pack…",
 		items: [
 			{
@@ -1068,7 +1068,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 						type="button"
 						class="settings-icon-action"
 						disabled={installingStarter()}
-						title="Install or update the curated STARLIMS 12 SSL Starter Pack (12 skills, 5 agents, 8 commands, 3 rules)"
+						title="Install or update the curated STARLIMS 12 SSL Starter Pack (13 skills, 5 agents, 8 commands, 3 rules)"
 						onClick={() => void openStarterPackMenu()}
 					>
 						<Icon name="sparkle" />

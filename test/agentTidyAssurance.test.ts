@@ -1,6 +1,7 @@
 // Deterministic backend, SQLite, tool/frame, pairwise, and pure-logic assurance tests
 // for Agent Integration & Tidy (docs/features/agent-integration-and-tidy.md).
 // Never invokes live paid providers or reads ~/.config/opencode/service.json (AGENTS.md).
+import { ACTING_TOOLS, effectOf } from "./permissionEffect";
 import { removeFolder } from "./removeFolder";
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -382,16 +383,13 @@ describe("Agent Backend Lifecycle, Sandbox, Guards & Error Recovery", () => {
 		const mockSrv = startMockOpencodeServer({ replyText: "MCP checked" });
 		const agent = new Agent(() => {}, () => ws, FAKE_BIN);
 		try {
-			// Default: all 16 actions denied (including 3 MCP resource actions).
+			// Default: no tools at all, so none of a server's resources either.
 			agent.configure({ serverUrl: mockSrv.url });
 			const r1 = await agent.ask({ text: "hi", keep: true });
-			const perms1 = mockSrv.sessions.get(r1.sessionID)!.body.permissions.map((p: any) => `${p.action}:${p.effect}`);
-			expect(perms1).toContain("opencode_list_mcp_resources:deny");
-			expect(perms1).toContain("opencode_read_mcp_resource:deny");
-			expect(perms1).toContain("opencode_watch_mcp_event:deny");
-			expect(perms1.length).toBe(16);
+			const perms1 = mockSrv.sessions.get(r1.sessionID)!.body.permissions;
+			for (const tool of ["opencode_list_mcp_resources", "opencode_read_mcp_resource", "opencode_watch_mcp_event", "execute"]) expect(effectOf(perms1, tool)).toBe("deny");
 
-			// Trusted, enabled MCP server with allowTools: true -> removes ONLY the 3 MCP resource denies while keeping all 13 core denies!
+			// Trusted, enabled MCP server with allowTools: true -> its tools and resources open, and what is not its own stays closed.
 			agent.configure({
 				serverUrl: mockSrv.url,
 				mcpServers: [
@@ -410,12 +408,9 @@ describe("Agent Backend Lifecycle, Sandbox, Guards & Error Recovery", () => {
 				],
 			});
 			const r2 = await agent.ask({ text: "hi again", keep: true });
-			const perms2 = mockSrv.sessions.get(r2.sessionID)!.body.permissions.map((p: any) => `${p.action}:${p.effect}`);
-			expect(perms2).not.toContain("opencode_list_mcp_resources:deny");
-			expect(perms2).toContain("shell:deny");
-			expect(perms2).toContain("webfetch:deny");
-			expect(perms2).toContain("edit:deny");
-			expect(perms2.length).toBe(13);
+			const perms2 = mockSrv.sessions.get(r2.sessionID)!.body.permissions;
+			for (const tool of ["opencode_list_mcp_resources", "lims-docs_find", "execute"]) expect(effectOf(perms2, tool)).toBeUndefined();
+			for (const tool of ["shell", "webfetch", "edit", "read", ...ACTING_TOOLS]) expect(`${tool} ${effectOf(perms2, tool)}`).toBe(`${tool} deny`);
 		} finally {
 			agent.dispose();
 			mockSrv.stop();
@@ -585,6 +580,37 @@ const MODEL_SERVER_MATRIX = [
 	{ provider: "ollama", inOwnModels: true, confirmed: true, serverUrl: "remote_https" },
 	{ provider: "anthropic", inOwnModels: true, confirmed: true, serverUrl: "loopback_http" },
 ] as const;
+
+describe("The reasoning level a turn is asked at (ADR 0073)", () => {
+	test("[REQ-03] a level the chosen model does not have is left out, so that the turn is answered and not refused", async () => {
+		const ws = join(rootTmp, "level-ws");
+		mkdirSync(ws, { recursive: true });
+		const mock = startMockOpencodeServer({
+			models: [
+				{ providerID: "ollama", id: "thinks", name: "Thinks", local: true, tools: true, variants: ["off", "high"] },
+				{ providerID: "ollama", id: "plain", name: "Plain", local: true, tools: true, variants: [] },
+			],
+		});
+		const asked = async (model: string, level: string, own?: string) => {
+			const a = new Agent(() => {}, () => ws, FAKE_BIN);
+			a.configure({ serverUrl: mock.url, model, reasoningVariant: level });
+			try {
+				expect((await a.ask({ text: "ping", ...(own ? { variant: own } : {}) })).outcome).toBe("succeeded");
+				return [...mock.sessions.values()].at(-1)!.body.model.variant;
+			} finally {
+				a.dispose();
+			}
+		};
+		try {
+			expect(await asked("ollama/thinks", "high")).toBe("high");
+			expect(await asked("ollama/thinks", "high", "off")).toBe("off");
+			expect(await asked("ollama/thinks", "xhigh")).toBeUndefined();
+			expect(await asked("ollama/plain", "high")).toBeUndefined();
+		} finally {
+			mock.stop();
+		}
+	});
+});
 
 describe("Pairwise Matrix #1 — Model Billing & Remote Server Gate (17 rows, 52/52 pairs)", () => {
 	test("[REQ-03][KNOB-06][CTR-02][CTR-04][ERR-01][ERR-05] covers all 2-way interactions of provider x ownModels x confirmed x serverUrl", async () => {
@@ -1089,15 +1115,15 @@ describe("Pairwise Matrix #2 & Pure Agent Logic — Context Budget, Unified Diff
 		const dCancel = await decideModel("openai/gpt-4", grouped.flatMap((g) => g.models), async () => null);
 		expect(dCancel).toBeNull();
 
-		// Markdown review extraction preserves full prose over inner code snippets (`use-full`), uses single md block (`use-block`), and prompts (`pick`) on multiple blocks (REQ-11, REQ-12).
+		// Markdown review extraction preserves full prose over inner code snippets (`use-full`), and takes the longest Markdown or diff block (`use-block`) without asking (REQ-11, REQ-12).
 		expect(planMarkdownReviewExtraction("markdown", [{ lang: "ssl", code: ":RETURN 1;" }]).mode).toBe("use-full");
 		expect(planMarkdownReviewExtraction("markdown", [{ lang: "markdown", code: "# Revised" }]).mode).toBe("use-block");
 		expect(
 			planMarkdownReviewExtraction("markdown", [
 				{ lang: "markdown", code: "# Revised" },
 				{ lang: "diff", code: "@@ -1 +1 @@\n-a\n+b" },
-			]).mode,
-		).toBe("pick");
+			]),
+		).toEqual({ mode: "use-block", block: { lang: "diff", code: "@@ -1 +1 @@\n-a\n+b" } });
 		expect(planMarkdownReviewExtraction("ssl", [{ lang: "ssl", code: ":RETURN 1;" }]).mode).toBe("use-block");
 		const tests = extractPlanTestCasesFromMarkdown("- [ ] Guard null date — Given: empty date. Expect: returns error.");
 		expect(tests.length).toBeGreaterThanOrEqual(1);

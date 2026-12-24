@@ -4,6 +4,7 @@ import { frontMatter } from "./frontMatter";
 import { isCatalog } from "./projectDocs";
 import type { DocFile } from "./protocol";
 import { extractQueriedTablesFromSql, parseCreateTables, sqlTablesToMarkdown } from "./sqlSchema";
+import { room, type ContextBudget } from "./contextBudget";
 
 const SCHEMA_EXT_RE = /\.(md|markdown|sql|ddl|pks|pkb)$/i;
 const DROPPED_NOTE_RE = /\[deprecated\s*\/\s*dropped in sql\]/i;
@@ -570,4 +571,45 @@ export function filterSchemaUsageGroups(groups: readonly SchemaUsageGroup[], que
 		}
 	}
 	return out;
+}
+
+const MAX_TABLE_CHARS = 2500;
+export type DescribedTables = { tables?: { name: string; text: string }[]; otherTables?: string[] };
+
+/**
+ * The project's descriptions of its tables: the ones `text` names, then, where the model has room for them, the
+ * rest. A question or a chart is in plain words and may name none, and a model that is told of none makes some up. What
+ * is left out is named, and can be asked for.
+ */
+export async function describedTables(text: string, all: DocFile[], budget: ContextBudget, read: (path: string) => Promise<string | null>): Promise<DescribedTables> {
+	if (!hasSchemaTables(all)) return {};
+	const named = referencedSchemaTables(text, all, 12);
+	const every = referencedSchemaTables(all.filter((d) => d.group === "schema").map((d) => d.name.replace(/\.[^.]+$/, "")).join("\n"), all, 200);
+	const most = room(MAX_TABLE_CHARS, budget);
+	const tables: NonNullable<DescribedTables["tables"]> = [];
+	const otherTables: string[] = [];
+	let used = 0;
+	for (const doc of [...named, ...every.filter((d) => !named.some((n) => n.path === d.path))]) {
+		const name = doc.name.replace(/\.[^.]+$/, "");
+		if (tables.some((t) => t.name === name) || otherTables.includes(name)) continue;
+		const raw = used < most ? await read(doc.path) : null;
+		// A file of the schema folder that describes no column (seed data, a note) is not a table.
+		if (raw !== null && !extractSchemaColumns(doc, raw).length) continue;
+		const said = raw === null ? "" : extractSchemaPreview(doc, raw, 60);
+		if (!said || used + said.length > most) {
+			otherTables.push(name);
+			continue;
+		}
+		used += said.length;
+		tables.push({ name, text: said });
+	}
+	return { tables, otherTables: otherTables.slice(0, 60) };
+}
+
+/** The same, in the words a model is given them in. */
+export function tablesSaid({ tables, otherTables }: DescribedTables): string[] {
+	return [
+		...(tables?.length ? ["THE TABLES, as the project describes them. Use these column names, and no others:", ...tables.map((t) => `${t.name}:\n${t.text}`)] : []),
+		...(otherTables?.length ? [`OTHER TABLES THE PROJECT DESCRIBES: ${otherTables.join(", ")}`] : []),
+	];
 }

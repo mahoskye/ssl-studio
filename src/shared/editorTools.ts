@@ -1,0 +1,34 @@
+// The tools the chat's agent works with (ADR 0076). opencode takes them from a server the app runs (src/bun/editorTools.ts),
+// and the window carries them out on the text in the editors (src/view/agent/editorTools.ts).
+
+/** What opencode puts before each tool's name. */
+export const EDITOR_SERVER = "editor";
+
+const text = (description: string) => ({ type: "string", description });
+const line = (description: string) => ({ type: "integer", description });
+const PATH = text("Path in the project, as src/STOCK/Reorder.ssl");
+const tool = <N extends string>(name: N, description: string, properties: Record<string, unknown>, optional: string[] = []) => ({
+	name,
+	description,
+	inputSchema: { type: "object", properties, required: Object.keys(properties).filter((key) => !optional.includes(key)) },
+});
+
+export const EDITOR_TOOLS = [
+	tool("read", "Read a file as it is in the editor, edits that are not saved included. Each line comes with its number and a tab, which are not part of the text.", { path: PATH, from: line("First line, to read a part"), to: line("Last line") }, ["from", "to"]),
+	tool("search", "Find a text in the files of the project, whatever its case. Gives the path, line number and text of each line that has it. Use it to see who calls a script, or which files name a table.", { text: text("What to look for: plain text, not a pattern") }),
+	tool("edit", "Change a file: one passage gives way to another. The passage must stand in the file exactly once, so bring the lines around it where it would not. Make one edit for each place that changes. The answer says what the language server finds wrong since.", {
+		path: PATH,
+		old_text: text("The passage as it stands now, whole lines, without line numbers"),
+		new_text: text("What comes in its place"),
+	}),
+	tool("create", "Make a new file. The answer says what the language server finds wrong in it.", { path: PATH, text: text("The whole text of the file") }),
+	tool("check", "Ask the language server what is wrong in a file.", { path: PATH }),
+] as const;
+
+export type EditorToolName = (typeof EDITOR_TOOLS)[number]["name"];
+export type EditorCall = { id: string; name: EditorToolName; args: Record<string, unknown>; /** The session whose turn asked. */ sessionID?: string };
+export type EditorAnswer = { text: string; failed?: boolean };
+
+/** Those that change nothing: all that an agent which only reads is given. */
+export const READING_EDITOR_TOOLS: readonly EditorToolName[] = ["read", "search", "check"];
+export const isEditorTool = (name: unknown): boolean => typeof name === "string" && name.startsWith(`${EDITOR_SERVER}_`);

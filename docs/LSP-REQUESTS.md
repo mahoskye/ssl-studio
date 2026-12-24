@@ -528,3 +528,44 @@ A class has `:PROCEDURE Area;`, and another of its methods returns
 - **Wanted:** where the client has `workspace.configuration`, the server asks
   for `ssl` with the file's `scopeUri`, which the IDE already answers for each
   folder. Without that ability in the client, nothing changes.
+
+## Asked on 2026-12-24: L20 to L24
+
+Five gaps met while a local model wrote SSL for a day. Each was asked of the
+pinned 0.36.0, and what the code does was seen in the SSL runner. Filed there
+the same day: L20 as mahoskye/starlims-lsp#402, L21 as #403, L22 as #404, L23
+as #405, L24 as #406.
+
+### L20: values in the place of the connection
+
+- **Now:** `RunSQL(sSql, {"A"})` and `SQLExecute(sSql,, {"A"})` get no
+  finding, and fail when they run.
+- **Wanted:** a finding where an array literal stands in the place of a string
+  or a boolean in a SQL function's call.
+
+### L21: a keyword without its colon
+
+- **Now:** `EXITFOR;`, `LOOP;` and `RETURN;` read as variables. Only the strict
+  check says so, as `undeclared_variable`.
+- **Wanted:** a finding of its own, on by default, with a fix.
+- **Until then:** code a model wrote is judged with the strict check
+  (`src/view/lsp/strict.ts`).
+
+### L22: an `ExecFunction` target that is not there
+
+- **Now:** `unknown_procedure` covers a procedure missing from a script that is
+  there. It leaves out a missing script or category on purpose, since a
+  workspace may hold one part of a system.
+- **Wanted:** a rule that can be turned on for a workspace that holds all of it.
+
+### L23: the strict checks in the editor
+
+- **Now:** `undeclared_variable` and `invalid_sql_param` come from
+  `--validate --strict` alone, so the IDE runs a second process.
+- **Wanted:** a setting for each, off by default, as `unusedVariables` has.
+
+### L24: two missing fixes
+
+- **Now:** `:AND.` is an "Unknown token", and `comment_swallows_code` has no fix.
+- **Wanted:** a finding that names the operator, with a fix; and a fix, never
+  part of Fix All, that ends the comment after its `*/`.

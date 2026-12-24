@@ -161,6 +161,7 @@ import {
 	historyChanged,
 	workspaceKey,
 	type PanelId,
+	showNotices,
 } from "./state";
 
 const activePathNow = () => {
@@ -534,6 +535,7 @@ export const commands: Command[] = [
 	{ id: "symbols", label: "Go to symbol…", detail: "Anywhere in the workspace", run: () => setState((s) => { s.quickPick = "symbols"; }) },
 	{ id: "command-palette", label: "Show all commands", detail: "The app's, and the open text editor's", run: () => setState((s) => { s.quickPick = "commands"; }) },
 	{ id: "go-to-line", label: "Go to line…", detail: "In the open file", run: () => openLinePicker() },
+	{ id: "show-notifications", label: "Show notifications", detail: "Notifications you have not cleared", run: () => showNotices(true) },
 	{ id: "new-untitled", label: "New untitled file", detail: "A floating buffer that stays in memory until saved", run: () => void newUntitled() },
 	{ id: "new-file", label: "New file…", detail: "In the Explorer's folder, or beside the open file", run: () => void explorerNewFile() },
 	{ id: "new-script", label: "New script…", detail: "With the house banner, beside the open script or in the code folder", run: () => void newCode("script") },
