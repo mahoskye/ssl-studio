@@ -1873,15 +1873,17 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 			// Whose object it is given, nothing here says.
 			"Dates/Given.ssl": ":PROCEDURE Given;\n	:PARAMETERS oRule;\n	:RETURN oRule:Title();\n:ENDPROC;\n",
 		};
-		// On disk: the server finds a script that is included, or a class, in the folder it was given.
-		const root = mkdtempSync(join(tmpdir(), "ssl-rename-"));
+		// On disk: the server finds a script that is included, or a class, in the folder it was given. The "~" is one that
+		// the editor and Bun write differently in an address, as in a short Windows name (RUNNER~1): the editor's counts.
+		const root = mkdtempSync(join(tmpdir(), "ssl-rename~1-"));
+		const address = (name: string) => MockUri.parse(pathToFileURL(join(root, name)).href).toString();
 		mkdirSync(join(root, "Dates"));
 		for (const [each, text] of Object.entries(texts)) writeFileSync(join(root, each), text);
 		const own = formatter(pinned!, {}, pathToFileURL(root).href);
 		for (let i = 0; i < 100 && (await own.ask("ssl/callGraph", {})).indexing; i++) await Bun.sleep(20);
 		const models = new Map<string, any>();
 		for (const [name, text] of Object.entries(texts)) {
-			const each = pathToFileURL(join(root, name)).href;
+			const each = address(name);
 			await own.open(each, text);
 			const made = makeFakeModel(text, each);
 			made.versions = 1;
@@ -1898,7 +1900,7 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 		shared.onShowMessage = (message) => shown.push(message);
 		own.hear((method, params) => method === "window/showMessage" && (shared as any).client.receive(JSON.stringify({ jsonrpc: "2.0", method, params })));
 		const rename = async (file: string, lineNumber: number, to: string) => {
-			const of = models.get(pathToFileURL(join(root, file)).href);
+			const of = models.get(address(file));
 			const where = { lineNumber, column: 13 };
 			await providers.Rename.resolveRenameLocation(of, where);
 			const { edits } = await providers.Rename.provideRenameEdits(of, where, to);
