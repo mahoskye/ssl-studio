@@ -1,3 +1,4 @@
+import { hasConflictMarks } from "../src/shared/gitStatus";
 import { describe, expect, test } from "bun:test";
 import { conflictFrom, conflictsIn, linesTaken } from "../src/shared/conflicts";
 
@@ -36,6 +37,17 @@ describe("what a merge left to settle", () => {
 	test("[REQ-26] marks that are not whole, and rules in a text, are no conflict", () => {
 		expect(conflictsIn(["<<<<<<< HEAD", "a", ">>>>>>> b"])).toEqual([]);
 		expect(conflictsIn(["Heading", "=======", "text", ">>>>>>> quoted"])).toEqual([]);
+	});
+
+	test("[REQ-26] a heading underlined as git parts the sides leaves it unclear where one ends", () => {
+		const [found] = conflictsIn(["<<<<<<< HEAD", "Summary", "=======", "ours", "=======", "theirs", ">>>>>>> pipettes"]);
+		expect(found).toMatchObject({ start: 1, end: 7, unclear: true });
+	});
+
+	test("[REQ-26] one mark that is left is a mark, and a file with it is not settled", () => {
+		expect(hasConflictMarks("a\r\n=======\r\nb\r\n>>>>>>> pipettes\r\n")).toBe(true);
+		expect(hasConflictMarks("<<<<<<< HEAD\na\n")).toBe(true);
+		expect(hasConflictMarks("Heading\n=======\n\n> quoted\n")).toBe(false);
 	});
 
 	test("[REQ-26] the next conflict and the one before go round the ends", () => {

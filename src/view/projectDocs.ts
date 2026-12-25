@@ -49,7 +49,7 @@ import {
 	type TestRunSummary,
 } from "../shared/docExport";
 import { languageFor } from "../shared/languages";
-import { changedSince, mergedTicket, signsOf, withComments, type TicketMerge, type TicketSigns } from "../shared/ticketMerge";
+import { changedSince, mergedTicket, signOf, signsOf, withComments, type TicketMerge, type TicketSigns } from "../shared/ticketMerge";
 import { calledOutside, changesDatabase, releaseContents, type CalledOutside, type ReleaseCall, type ReleaseContents, type TicketSource } from "../shared/releaseContents";
 import { headingAnchor, MAX_SHORT, MAX_TEXT } from "../shared/docTables";
 import {
@@ -695,7 +695,7 @@ export async function importTickets(given?: string) {
 	let failed = 0;
 	const last = lastTakenIn();
 	/** Those whose signs are kept: what was taken, or answered with "Keep mine", is not asked about again until it changes there. */
-	const settled: ImportedTicket[] = [];
+	const settled: { ticket: ImportedTicket; before?: string }[] = [];
 	const unset = new Set<string>();
 	const unclosed = new Set<string>();
 	/** Those that are here and differ, in the order of the export. */
@@ -727,14 +727,18 @@ export async function importTickets(given?: string) {
 				await put(dest, withComments(fresh, ticket.comments ?? []), false);
 				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 				counts.made++;
-				settled.push(ticket);
+				settled.push({ ticket });
 				continue;
 			}
-			const merge = mergedTicket(was, changedSince(ticket, last[ticket.key.toLowerCase()]));
+			// A ticket that is again as it was before the last export was taken (another branch, a change discarded) has none of it.
+			const known = last[ticket.key.toLowerCase()];
+			const merge = mergedTicket(was, changedSince(ticket, known?.before === signOf(was) ? undefined : known));
+			// What could not be compared is not known to be here, and is said again the next time.
+			const whole = !merge.unclosed && !merge.unset.length;
 			for (const field of merge.unset) unset.add(`${ticket.key} ${field}`);
 			if (merge.unclosed) unclosed.add(ticket.key);
-			if (merge.text === was) (counts.same++, settled.push(ticket));
-			else differ.push({ key: ticket.key, title: ticket.title, path: dest, was, merge, settled: () => keepTakenIn([ticket]) });
+			if (merge.text === was) (counts.same++, whole && settled.push({ ticket }));
+			else differ.push({ key: ticket.key, title: ticket.title, path: dest, was, merge, settled: (before) => whole && keepTakenIn([{ ticket, before }]) });
 		} catch (e: any) {
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 			failed++;
@@ -758,7 +762,7 @@ export async function importTickets(given?: string) {
 	if (counts.made === 1 && read.tickets.length === 1) await openFile(destPath(read.tickets[0]!));
 }
 
-type TicketDifference = { key: string; title: string; path: string; was: string; merge: TicketMerge; /** It was taken or refused: what the export says now is known. */ settled: () => void };
+type TicketDifference = { key: string; title: string; path: string; was: string; merge: TicketMerge; /** It was taken or refused: what the export says now is known. */ settled: (before?: string) => void };
 
 const takenInKey = () => `ssl-studio.tickets-taken-in:${workspaceKey(state.workspace)}`;
 /** What each ticket said in the export it was last taken in from, on this computer: its signs, by its key. */
@@ -770,8 +774,16 @@ function lastTakenIn(): Record<string, TicketSigns> {
 		return {};
 	}
 }
-function keepTakenIn(tickets: readonly ImportedTicket[]) {
-	if (tickets.length) remember(takenInKey(), JSON.stringify({ ...lastTakenIn(), ...Object.fromEntries(tickets.map((ticket) => [ticket.key.toLowerCase(), signsOf(ticket)])) }));
+/** `before`: the text of the ticket that an export was taken into. */
+function keepTakenIn(tickets: readonly { ticket: ImportedTicket; before?: string }[]) {
+	if (!tickets.length) return;
+	const kept = lastTakenIn();
+	for (const { ticket, before } of tickets) {
+		const key = ticket.key.toLowerCase();
+		const sign = before === undefined ? kept[key]?.before : signOf(before);
+		kept[key] = { ...signsOf(ticket), ...(sign ? { before: sign } : {}) };
+	}
+	remember(takenInKey(), JSON.stringify(kept));
 }
 
 /**
@@ -787,7 +799,7 @@ async function settleDifferences(open: TicketDifference[], counts: { updated: nu
 	const take = async (one: TicketDifference, text: string) => {
 		if ((await current(one.path)) !== one.was) throw new Error(`${one.key} has changed since the export was read. Import again to compare it as it is now.`);
 		await put(one.path, text, true);
-		one.settled();
+		one.settled(one.was);
 		counts.updated++;
 	};
 	const plain = open.filter((one) => one.merge.fieldsOnly);
@@ -839,12 +851,14 @@ async function settleDifferences(open: TicketDifference[], counts: { updated: nu
 		acceptLabel: "Take",
 		rejectLabel: "Keep mine",
 		effect: "Take writes the right side into the ticket.",
+		leaveSays: "Keep mine leaves it, and it is not asked about again until the export says something new. Esc goes back to the list.",
 		onAccept: async (text) => {
 			await take(picked, text);
 			if (still()) void rest([picked]);
 		},
-		onReject: () => {
+		onReject: (chosen) => {
 			if (!still()) return;
+			if (!chosen) return void rest([]);
 			picked.settled();
 			counts.kept++;
 			void rest([picked]);

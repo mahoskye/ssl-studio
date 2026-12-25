@@ -14,7 +14,7 @@ const conflictsOf = (model: monaco.editor.ITextModel): Conflict[] => (model.isDi
 /** Takes a side of the conflict that begins on a line, as one edit that can be undone. */
 export function takeSide(model: monaco.editor.ITextModel, start: number, side: Side): boolean {
 	const conflict = conflictsOf(model).find((each) => each.start === start);
-	if (!conflict || isPathReadOnly(canonical(model.uri.fsPath))) return false;
+	if (!conflict || conflict.unclear || isPathReadOnly(canonical(model.uri.fsPath))) return false;
 	const taken = linesTaken(model.getLinesContent(), conflict, side);
 	const last = conflict.end === model.getLineCount();
 	const text = taken.join(model.getEOL());
@@ -47,7 +47,8 @@ function register() {
 	monaco.languages.registerCodeLensProvider("*", {
 		provideCodeLenses(model) {
 			if (model.uri.scheme !== "file") return null;
-			const lenses = conflictsOf(model).flatMap(({ start, current, incoming }) => {
+			const lenses = conflictsOf(model).flatMap(({ start, current, incoming, unclear }) => {
+				if (unclear) return [];
 				const range = new monaco.Range(start, 1, start, 1);
 				const lens = (side: Side, title: string, tooltip: string) => ({ range, command: { id: TAKE, title, tooltip, arguments: [model.uri.toString(), start, side] } });
 				return [
@@ -73,7 +74,12 @@ export function useConflictMarks(editor: monaco.editor.IStandaloneCodeEditor) {
 			if (from > to || !model) return;
 			out.push({ range: new monaco.Range(from, 1, to, says ? model.getLineMaxColumn(to) : 1), options: { isWholeLine: true, className: `conflict-lines ${name}`, ...(says ? { after: { content: `  ${says}`, inlineClassName: "conflict-says" } } : {}) } });
 		};
-		for (const { start, base, middle, end } of model ? conflictsOf(model) : []) {
+		for (const { start, base, middle, end, unclear } of model ? conflictsOf(model) : []) {
+			if (unclear) {
+				lines(start, start, "current head", "settle by hand: ======= is in it more than once");
+				lines(end, end, "incoming head");
+				continue;
+			}
 			lines(start, start, "current head", "what is here");
 			lines(start + 1, (base ?? middle) - 1, "current");
 			if (base) lines(base, middle - 1, "before");

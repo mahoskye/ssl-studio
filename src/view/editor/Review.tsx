@@ -70,7 +70,9 @@ export type Review = {
 	problems?: Problem[];
 	/** May fail: the review then stays open and shows the error. */
 	onAccept: (text: string) => void | Promise<void>;
-	onReject?: () => void | Promise<void>;
+	onReject?: (chosen?: boolean) => void | Promise<void>;
+	/** What leaving does, where Esc is not the same as the reject button. */
+	leaveSays?: string;
 	/** Optional repair handoff shown when a check fails (`ok === false`) or Accept is blocked (ADR 0058). Drafts only — never auto-sends. */
 	onFixWithAgent?: (proposedText: string, live?: { checks?: Check[]; note: string | undefined }) => void;
 	/** Puts the errors in the proposed code right, in this review: gives the new text, or null when there is none. `wanted` is false once the review is gone. */
@@ -786,13 +788,13 @@ export function ReviewView() {
 			setBusy(false);
 		}
 	};
-	const reject = async () => {
+	const reject = async (chosen = false) => {
 		if (isBusy || isRejecting || busy() || rejecting()) return;
 		if (isQuickFixing || quickFixing()) return;
 		isRejecting = true;
 		setRejecting(true);
 		try {
-			await flow.reject(r, edited());
+			await flow.reject(r, edited(), chosen);
 		} finally {
 			isRejecting = false;
 			setRejecting(false);
@@ -836,7 +838,7 @@ export function ReviewView() {
 											: diffLayout() === "split"
 												? "The two are shown side by side. Nothing here changes either."
 												: "Shown inline. Nothing here changes either."))
-								: `${effect} ${rejectLabel} (Esc) changes nothing.`}
+								: `${effect} ${r.leaveSays ?? `${rejectLabel} (Esc) changes nothing.`}`}
 						</p>
 					</div>
 					<div class="review-actions">
@@ -918,7 +920,7 @@ export function ReviewView() {
 							<button class="primary" disabled={Boolean(blockedReason()) || busy() || rejecting() || quickFixing()} title={blockedReason() ?? (busy() ? "Accepting…" : effect)} onClick={() => void accept()}>
 								{label}
 							</button>
-							<button disabled={busy() || rejecting() || quickFixing()} title={busy() ? "Wait for the accept to finish." : `${rejectLabel}: close this review and change nothing (Esc)`} onClick={() => void reject()}>
+							<button disabled={busy() || rejecting() || quickFixing()} title={busy() ? "Wait for the accept to finish." : (r.leaveSays ?? `${rejectLabel}: close this review and change nothing (Esc)`)} onClick={() => void reject(true)}>
 								{rejectLabel}
 							</button>
 						</Show>

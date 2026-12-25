@@ -34,6 +34,10 @@ nothing leaves the machine unasked.
 - **A file with none of git's marks left counts as settled.** It is staged with
   the others. One that still has them is named, with the way to it, and is
   never staged by "all".
+- **Where git puts no marks, nothing counts as settled.** In a binary file, or a
+  script in UTF-16, git leaves our side in the folder. The developer makes the
+  file as it is to be and stages it on its own row.
+- **Giving a merge up keeps what was changed beside it,** staged or not.
 - **The message of a merge is git's** until something else is typed.
 - **A commit asks about files that are not saved,** as VS Code does. It takes
   what is on disk, and the last edit was missing from it without a word.

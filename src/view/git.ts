@@ -372,7 +372,7 @@ export async function savedForCommit(repoRoot?: string): Promise<boolean> {
 	const inConflict = now.files.filter((file) => file.unstaged === "conflict");
 	const settled = inConflict.filter((file) => {
 		const open = documents.get(canonical(file.path));
-		return open ? !hasConflictMarks(open.model.getValue()) : file.settled;
+		return open && file.twoTexts ? !hasConflictMarks(open.model.getValue()) : file.settled;
 	});
 	// With a conflict left there is no commit, whatever is saved: that is said, and nothing asked before it.
 	if (settled.length < inConflict.length) return true;

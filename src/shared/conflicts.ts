@@ -10,6 +10,8 @@ export type Conflict = {
 	/** What git calls the two sides: "HEAD", "pipettes". */
 	current: string;
 	incoming: string;
+	/** A line of either side looks like git's own `=======` (a heading underlined in Markdown): where one side ends is not known. */
+	unclear?: true;
 };
 
 /** The conflicts of a file, in order. One whose marks are not whole, since somebody is settling it by hand, is none. */
@@ -24,7 +26,8 @@ export function conflictsIn(lines: readonly string[]): Conflict[] {
 		if (mark[1] === "<") open = { start: n, current: name };
 		else if (!open) return;
 		else if (mark[1] === "|" && !open.middle) open.base = n;
-		else if (mark[1] === "=" && !open.middle) open.middle = n;
+		else if (mark[1] === "=" && open.middle) open.unclear = true;
+		else if (mark[1] === "=") open.middle = n;
 		else if (mark[1] === ">" && open.middle) {
 			found.push({ ...open, end: n, incoming: name } as Conflict);
 			open = undefined;

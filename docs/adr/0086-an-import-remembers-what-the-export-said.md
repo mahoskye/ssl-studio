@@ -27,8 +27,12 @@ differs is shown, and nothing here is changed until it is taken.
   ticket's key. It is kept in the app's own store on this computer, by
   workspace, and never in the ticket or the project.
 - **It is remembered when the ticket was settled:** made, found the same, taken,
-  or kept as ours. A list that is left with `Esc` settles nothing and comes
-  again.
+  or kept as ours by the button that says so. A list or a comparison that is
+  left with `Esc` settles nothing and comes again. Nor does a ticket that could
+  not be compared, since its front matter is not closed.
+- **A ticket that is again as it was before the last export was taken** (the
+  change was discarded, or another branch has the older text) is compared
+  whole. For this a sign of that text is kept too.
 - **"Keep mine for all"** settles the whole list at once.
 
 ## Consequences
@@ -40,3 +44,5 @@ differs is shown, and nothing here is changed until it is taken.
   what is out of step.
 - A changed status there is shown also when the ticket has gone further here:
   the choice is the developer's.
+- On another branch where an older ticket was worked on further, what was taken
+  in on the first branch is not mentioned. It comes with the merge.

@@ -46,8 +46,11 @@ export type GitStatus = {
 	merging?: string;
 };
 
-/** Whether a text still has the marks git leaves where two sides changed the same lines. */
-export const hasConflictMarks = (text: string) => /^<{7}(?: |\r?$)/m.test(text) && /^>{7}(?: |\r?$)/m.test(text);
+/**
+ * Whether a text still has a mark git leaves where two sides changed the same lines. One of them is enough: with the
+ * first taken out by hand and the last forgotten, the file was called settled, and staged with it.
+ */
+export const hasConflictMarks = (text: string) => /^(?:<{7}|>{7}) \S/m.test(text) || (/^<{7}\r?$/m.test(text) && /^>{7}\r?$/m.test(text));
 
 const LETTERS: Record<string, Change> = { M: "modified", T: "modified", A: "added", D: "deleted", R: "renamed", C: "added", U: "conflict" };
 const change = (letter: string): Change | null => LETTERS[letter] ?? null;
@@ -145,9 +148,12 @@ export function commitProblem(status: GitStatus | null, message: string): string
 	if (!status) return "This folder is not in a git repository";
 	const conflicts = status.files.filter((file) => file.unstaged === "conflict");
 	const open = conflicts.filter((file) => !file.settled);
+	// Two spreadsheets, or a file one side removed: git puts no marks in, and leaves one of them where it was.
+	if (open.length && open.every((file) => !file.twoTexts)) return `${namesSaid(open.map((file) => file.path))}: git could not bring the two sides together. Make ${open.length === 1 ? "it" : "them"} as ${open.length === 1 ? "it is" : "they are"} to be, and stage ${open.length === 1 ? "it" : "them"}`;
 	if (open.length) return `${namesSaid(open.map((file) => file.path))} ${open.length === 1 ? "is" : "are"} in conflict: settle ${open.length === 1 ? "it" : "them"} first`;
 	if (conflicts.length) return SETTLED_NOT_STAGED;
-	if (!stagedOf(status).length && !status.stagedOutside) return NOTHING_STAGED;
+	// A merge settled for what was here already changes no file, and is committed all the same.
+	if (!stagedOf(status).length && !status.stagedOutside && status.merging === undefined) return NOTHING_STAGED;
 	if (!message.trim()) return "Say what the commit does first";
 	return "";
 }

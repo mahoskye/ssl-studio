@@ -135,7 +135,8 @@ const findEndsInTheCell = EditorView.updateListener.of((update) => {
 	queueMicrotask(() => {
 		if (!view.dom.isConnected || !view.dom.contains(document.activeElement) || searchPanelOpen(view.state) || !focusLiveWidgetAt(view, from, { select: true })) return;
 		const box = document.activeElement;
-		if (!words || !(box instanceof HTMLTextAreaElement)) return;
+		// A callout's box holds all of its lines, and has the cursor where it belongs already.
+		if (!words || !(box instanceof HTMLTextAreaElement) || !box.classList.contains("cm-tbl-cell-input")) return;
 		const at = sameMatch(cell, words, box.value);
 		if (at >= 0) box.setSelectionRange(at, at + words.length);
 	});

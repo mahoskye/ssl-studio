@@ -60,6 +60,15 @@ describe.skipIf(!server)(`starlims-lsp ${LSP_PIN}: the changed lines of a save a
 		expect(out).toContain("\tdDue := dDue;");
 	});
 
+	test("a statement left without its ; is ended, and no line of its neighbours is lost or written again", async () => {
+		const doc = [":PROCEDURE Which;", "\t:PARAMETERS n;", "\t:DECLARE s;", "", "\t:IF n > 1;", '\t\ts := "a";', "\t:IF n > 2;", '\t\ts := "b";', "\t:ENDIF;", '\ts := "c"', "\t:ENDIF;", "\t:RETURN s;", ":ENDPROC;"];
+		const words = (lines: readonly string[]) => lines.join("").replace(/[\s;]+/g, "").toUpperCase();
+		for (let line = 0; line < doc.length; line++) {
+			const { out } = await saved(doc, [[line, line]]);
+			expect(words(out), `line ${line + 1}`).toBe(words(doc));
+		}
+	});
+
 	test("one changed line outside any procedure is formatted alone, with the blank line the formatter puts beside it", async () => {
 		const doc = [":DECLARE nA, nB;", "nA:=1 ;", "nB  :=  len( nA ) ;", ":RETURN nB;"];
 		const { out } = await saved(doc, [[2, 2]]);

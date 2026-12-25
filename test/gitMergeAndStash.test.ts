@@ -134,3 +134,152 @@ describe("a stash takes what is meant", () => {
 		});
 	});
 });
+
+describe("nothing of somebody's work goes with a merge or a stash", () => {
+	/** main and pipettes both changed `name`; the merge has stopped at it. */
+	const stopped = async (at: { git: Git; sh: (...args: string[]) => string; put: (name: string, text: string) => void }, name = "src/Due.ssl", texts: [string, string, string] = [":RETURN 1;\n", ":RETURN 2;\n", ":RETURN 3;\n"]) => {
+		at.put(name, texts[0]);
+		at.sh("add", "-A");
+		at.sh("commit", "-qm", "base", "--allow-empty");
+		await at.git.createBranch("pipettes");
+		at.put(name, texts[1]);
+		at.sh("commit", "-qam", "theirs");
+		await at.git.checkout("main");
+		at.put(name, texts[2]);
+		at.sh("commit", "-qam", "ours");
+	};
+
+	test("[REQ-25] a change from before the merge outlives it, also when it was staged with what was settled", async () => {
+		await repository(async (at) => {
+			await stopped(at);
+			at.put("docs/a.md", "mine\n");
+			expect((await at.git.merge("pipettes")).conflict).toBe(true);
+			expect(at.read("src/Due.ssl")).toContain(">>>>>>> pipettes\n");
+			at.put("src/Due.ssl", ":RETURN 4;\n");
+			at.sh("add", "-A");
+			expect(await at.git.abortMerge()).toEqual({ ok: true, message: "The merge was given up: its files are as they were before it. What you changed in a.md is still there." });
+			expect(at.read("docs/a.md")).toBe("mine\n");
+			expect(at.read("src/Due.ssl")).toBe(":RETURN 3;\n");
+			expect(await at.git.abortMerge()).toEqual({ ok: false, message: "No merge is under way." });
+		});
+	});
+
+	test("[REQ-25] a file renamed here and changed there is the merge's, and goes back with it", async () => {
+		await repository(async (at) => {
+			const long = Array.from({ length: 20 }, (_, i) => `n${i} := ${i};`).join("\n");
+			await stopped(at);
+			at.put("src/Long.ssl", `${long}\n`);
+			at.sh("add", "-A");
+			at.sh("commit", "-qm", "long");
+			at.sh("branch", "-q", "other");
+			at.sh("mv", "src/Long.ssl", "src/Longer.ssl");
+			at.sh("commit", "-qam", "renamed");
+			at.sh("switch", "-q", "other");
+			at.put("src/Long.ssl", `${long}\nn20 := 20;\n`);
+			at.put("src/Due.ssl", ":RETURN 9;\n");
+			at.sh("commit", "-qam", "longer");
+			at.sh("switch", "-q", "main");
+			at.put("src/Due.ssl", ":RETURN 8;\n");
+			at.sh("commit", "-qam", "eight");
+			expect((await at.git.merge("other")).conflict).toBe(true);
+			expect(at.read("src/Longer.ssl")).toContain("n20");
+			expect((await at.git.abortMerge()).message).toBe("The merge was given up: its files are as they were before it.");
+			expect(at.read("src/Longer.ssl")).not.toContain("n20");
+			expect((await at.git.status())!.files).toEqual([]);
+		});
+	});
+
+	test("[REQ-26] a file git put no marks in is not called settled: a script in UTF-16, one that is said to be no text", async () => {
+		const wide = (text: string) => `\ufeff${text}`;
+		await repository(async (at) => {
+			const put = (name: string, text: string) => (name.endsWith("Wide.ssl") ? writeFileSync(join(at.root, name), Buffer.from(wide(text), "utf16le")) : at.put(name, text));
+			await stopped({ ...at, put }, "src/Wide.ssl");
+			await at.git.merge("pipettes");
+			const [file] = (await at.git.status())!.files;
+			expect([file!.unstaged, file!.settled, file!.twoTexts]).toEqual(["conflict", undefined, undefined]);
+			expect(commitProblem(await at.git.status(), "x")).toBe("Wide.ssl: git could not bring the two sides together. Make it as it is to be, and stage it");
+		});
+		await repository(async (at) => {
+			at.put(".gitattributes", "*.csv binary\n");
+			await stopped(at, "registry/points.csv", ["a\n", "b\n", "c\n"]);
+			await at.git.merge("pipettes");
+			expect((await at.git.status())!.files.map((file) => [file.settled, file.twoTexts])).toEqual([[undefined, undefined]]);
+		});
+	});
+
+	test("[REQ-26] settled for what is here already, a merge changes no file and is committed all the same", async () => {
+		await repository(async (at) => {
+			await stopped(at);
+			await at.git.merge("pipettes");
+			at.put("src/Due.ssl", ":RETURN 3;\n");
+			await at.git.stage([join(at.root, "src/Due.ssl")]);
+			const status = (await at.git.status())!;
+			expect(status.files).toEqual([]);
+			expect(commitProblem(status, status.merging!)).toBe("");
+			await at.git.commit(status.merging!);
+			expect(at.sh("log", "-1", "--format=%s %p").trim()).toMatch(/^Merge branch 'pipettes' \w+ \w+$/);
+		});
+	});
+
+	test("[REQ-25] a branch is merged and not the tag that is called the same", async () => {
+		await repository(async (at) => {
+			at.sh("tag", "rel");
+			await at.git.createBranch("rel");
+			at.put("src/Due.ssl", ":RETURN 2;\n");
+			at.sh("commit", "-qam", "two");
+			at.sh("switch", "-q", "main");
+			// Its name is the branch's own in the list too, where git's short form is "heads/rel".
+			expect((await at.git.branches())!.branches.map((each) => each.name).sort()).toEqual(["main", "rel"]);
+			expect(await at.git.merge("rel")).toEqual({ ok: true, message: "Merged rel into main: 1 commit." });
+			at.sh("tag", "main");
+			expect((await at.git.branches())!.current).toBe("main");
+			expect((await at.git.push()).message).not.toContain("heads/");
+			expect(at.read("src/Due.ssl")).toBe(":RETURN 2;\n");
+		});
+	});
+
+	test("[REQ-26] a conflict above the folder that is open is told of", async () => {
+		await repository(async (at) => {
+			await stopped(at, "docs/a.md", ["a\n", "b\n", "c\n"]);
+			const below = new Git(join(at.root, "src"));
+			try {
+				expect((await below.merge("pipettes")).message).toContain("a.md is above the folder that is open");
+			} finally {
+				below.dispose();
+			}
+		});
+	});
+
+	test("[REQ-09] a stash of chosen files leaves what is staged of the others alone, half staged files too", async () => {
+		await repository(async (at) => {
+			at.put("docs/a.md", "staged\n");
+			at.put("docs/new.md", "new\n");
+			at.sh("add", "-A");
+			at.put("docs/a.md", "staged, and more\n");
+			at.sh("rm", "-q", "--cached", "src/Sheet.ssl");
+			at.put("src/Due.ssl", ":RETURN 2;\n");
+			const before = at.sh("diff", "--cached");
+			expect(await at.git.stash("push", undefined, undefined, { paths: [join(at.root, "src/Due.ssl")], untracked: true })).toEqual({ ok: true, message: "Stashed the changes of 1 file." });
+			expect(at.sh("diff", "--cached")).toBe(before);
+			expect(at.read("docs/a.md")).toBe("staged, and more\n");
+			expect(at.sh("stash", "show", "--name-only", "--include-untracked").trim()).toBe("src/Due.ssl");
+		});
+	});
+
+	test("[REQ-09] a renamed file is stashed as the one it is, and comes back", async () => {
+		await repository(async (at) => {
+			const long = Array.from({ length: 20 }, (_, i) => `n${i} := ${i};`).join("\n");
+			at.put("src/Long.ssl", long);
+			at.sh("add", "-A");
+			at.sh("commit", "-qm", "long");
+			at.sh("mv", "src/Long.ssl", "src/Longer.ssl");
+			at.put("src/Longer.ssl", `${long}\nmore;`);
+			at.put("docs/a.md", "staged\n");
+			at.sh("add", "docs/a.md");
+			expect((await at.git.stash("push", "renamed", undefined, { paths: [join(at.root, "src/Longer.ssl")], untracked: true })).message).toBe("Stashed the changes of 1 file: renamed.");
+			expect([existsSync(join(at.root, "src/Long.ssl")), existsSync(join(at.root, "src/Longer.ssl"))]).toEqual([true, false]);
+			expect((await at.git.stash("pop")).ok).toBe(true);
+			expect([existsSync(join(at.root, "src/Long.ssl")), at.read("src/Longer.ssl")]).toEqual([false, `${long}\nmore;`]);
+		});
+	});
+});

@@ -9,7 +9,8 @@ export type Reviewable = {
 	/** True when replacing this review loses nothing (e.g. read-only comparisons) and needs no prompt. */
 	replaceable?: boolean;
 	onAccept: (text: string) => void | Promise<void>;
-	onReject?: () => void | Promise<void>;
+	/** `chosen`: by the button that says so, and not by leaving the review (Esc, its tab, another in its place). */
+	onReject?: (chosen?: boolean) => void | Promise<void>;
 };
 
 export type ReviewIO<R> = {
@@ -41,10 +42,10 @@ export function reviewFlow<R extends Reviewable>(io: ReviewIO<R>) {
 	const isReplaceable = (review: R) => Boolean(review.replaceable || io.replaceable?.(review));
 
 	/** Tells a review's owner it was dropped. A failure in there is shown, not thrown at whoever dropped it. */
-	const drop = (review: R) => {
+	const drop = (review: R, chosen = false) => {
 		const failed = (e: unknown) => io.fail(`"${review.title}" was rejected, but its clean-up failed: ${errorText(e)}`);
 		try {
-			const result = review.onReject?.();
+			const result = review.onReject?.(chosen);
 			if (result instanceof Promise) result.catch(failed);
 		} catch (e) {
 			failed(e);
@@ -103,7 +104,7 @@ export function reviewFlow<R extends Reviewable>(io: ReviewIO<R>) {
 		},
 
 		/** Rejects, after asking when the proposed side was edited. False: the user kept reviewing. */
-		async reject(review: R, edited: boolean): Promise<boolean> {
+		async reject(review: R, edited: boolean, chosen = false): Promise<boolean> {
 			if (accepting === review || rejecting === review) return false;
 			const startEpoch = closeEpoch;
 			rejecting = review;
@@ -115,7 +116,7 @@ export function reviewFlow<R extends Reviewable>(io: ReviewIO<R>) {
 				}
 				if (startEpoch !== closeEpoch || io.current() !== review) return false;
 				io.show(null);
-				drop(review);
+				drop(review, chosen);
 				return true;
 			} finally {
 				if (rejecting === review) rejecting = null;

@@ -1385,6 +1385,59 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		);
 	});
 
+	test("[REQ-09] only what was answered is remembered: a look left with Esc comes again, and so does a ticket put back as it was", async () => {
+		const { closeReview, currentReviewSync } = await import("../src/view/editor/Review");
+		const text = (key: string, status: string) => `---\nticket: ${key}\ntitle: ${key}\nstatus: ${status}\n---\n\n# ${key}: ${key}\n\n## What is asked\n\nAsked.\n`;
+		const old = text("ESC-1", "To Do");
+		const files: Record<string, string> = { "docs/tickets/ESC-1.md": old, "export.csv": "Issue key,Summary,Status,Description\nESC-1,ESC-1,In Progress,Asked.\n" };
+		const lists: number[] = [];
+		quickPickHandler = async (options) => (lists.push(options.items.length), lists.length % 2 ? options.items[0].value : null);
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0]).replace(`${ROOT}/`, "");
+				if (method === "docs") return [releaseTicket("ESC-1")];
+				if (method === "read" && path in files) return { binary: false, text: files[path] };
+				if (method === "write") return ((files[path] = String(args[1])), { mtime: 1 });
+				return null;
+			},
+			async () => {
+				const from = () => viewDocs.importTickets(`${ROOT}/export.csv`);
+				const settle = () => new Promise((r) => setTimeout(r, 30));
+				await from();
+				await currentReviewSync()!.onReject!(false);
+				closeReview();
+				await settle();
+				lists.length = 0;
+				await from();
+				expect(lists).toHaveLength(1);
+				const review = currentReviewSync()!;
+				await review.onAccept(review.proposed);
+				closeReview();
+				await settle();
+				expect(files["docs/tickets/ESC-1.md"]).toContain("status: In Progress");
+				lists.length = 0;
+				await from();
+				expect(lists).toEqual([]);
+				// The change is discarded, or another branch has the ticket as it was.
+				files["docs/tickets/ESC-1.md"] = old;
+				await from();
+				expect(lists).toHaveLength(1);
+				closeReview();
+				await settle();
+				// What could not be compared is not taken for the same.
+				lists.length = 0;
+				files["docs/tickets/ESC-1.md"] = old.replace("---\n\n#", "\n#");
+				files["export.csv"] = files["export.csv"]!.replace("In Progress", "In Review");
+				await from();
+				expect(lists).toEqual([]);
+				files["docs/tickets/ESC-1.md"] = old;
+				await from();
+				expect(lists).toHaveLength(1);
+				closeReview();
+			},
+		);
+	});
+
 	test("[REQ-01] what is new is in a list of its own, and the menu beside it has the rest in three groups", async () => {
 		const { splitDocsMenu } = await import("../src/view/panels/Docs");
 		const item = (label: string) => ({ label, run: () => {} });

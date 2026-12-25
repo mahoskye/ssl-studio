@@ -51,7 +51,7 @@ import { resetBuildRuns } from "./plan/buildRun";
 import { resetAssists } from "./plan/run";
 import { clearEditorViewStates } from "./editor/EditorGroup";
 import { invalidateImageCache } from "./editor/imageResolve";
-import { conflictsIn } from "../shared/conflicts";
+import { hasConflictMarks } from "../shared/gitStatus";
 import { baseName, isInside, joinPath, plainFileError, resolvePath } from "../shared/paths";
 import { lineEnds } from "../shared/fileKind";
 import { tableTextToWrite } from "../shared/csv";
@@ -2812,18 +2812,30 @@ function sayRenamed({ files, from, to, said: words }: Renamed): number[] {
 	// Text is left as it is by a rename, and rightly. But a name in quotes is often the same name: a list of the tests to run.
 	if (from && !words.length) {
 		const left = () => quotedStill(from, files.map((each) => each.model).filter((model) => !model.isDisposed()));
-		const first = left()[0];
-		const saying = (count: number) => `“${from}” still stands in quotes ${count === 1 ? `on line ${first!.line} of ${displayName(first!.path)}` : `in ${count} places`}: a rename leaves text as it is.`;
+		const saying = (places: ReturnType<typeof left>) => `“${from}” still stands in quotes ${places.length === 1 ? `on line ${places[0]!.line} of ${displayName(places[0]!.path)}` : `in ${places.length} places`}: a rename leaves text as it is.`;
 		// Put right by hand, in the text: that is what the notice waits for, and a text tells nobody else that it changed.
 		const [written, setWritten] = createSignal(0);
-		const watched = first ? files.map((each) => each.model.onDidChangeContent(() => void setWritten((times) => times + 1))) : [];
 		const now = () => {
 			written();
-			const count = left().length;
-			if (!count) for (const each of watched) each.dispose();
-			return count ? saying(count) : null;
+			const places = left();
+			return places.length ? saying(places) : null;
 		};
-		if (first) say(saying(left().length), "info", left().length === 1 ? { label: "Show it", run: () => void openFile(first.path, { reveal: { line: first.line, column: first.column } }) } : { label: "Show them", run: () => showUses(from) }, now);
+		const show = () => {
+			const [first, ...more] = left();
+			if (more.length) showUses(from);
+			else if (first) void openFile(first.path, { reveal: { line: first.line, column: first.column } });
+		};
+		if (left().length) {
+			say(saying(left()), "info", { label: left().length === 1 ? "Show it" : "Show them", run: show }, now);
+			// As long as the notice stands: put right, or put away.
+			const stands = () => snapshot(state).messages.some((each) => each.now === now);
+			const watched = files.map((each) =>
+				each.model.onDidChangeContent(() => {
+					if (stands()) setWritten((times) => times + 1);
+					else for (const one of watched) one.dispose();
+				}),
+			);
+		}
 	}
 	return said;
 }
@@ -4065,7 +4077,7 @@ async function formatChanged(doc: Doc, targetPath?: string) {
 	const lines = doc.model.getValue().split(eol);
 	const ranges = changedRanges(doc.savedText.split(/\r?\n/), lines);
 	// With both sides of a merge still in it a script is no script: it is formatted when that is settled.
-	if (!ranges.length || conflictsIn(lines).length) return;
+	if (!ranges.length || hasConflictMarks(lines.join("\n"))) return;
 	// Set when the save has gone on without the answer: one that comes later is not put into a file already written.
 	let left = false;
 	const wanted = () =>
@@ -4124,7 +4136,7 @@ async function formatChanged(doc: Doc, targetPath?: string) {
  * They go through an editor that shows the document, where there is one, so that the step holds where the cursor
  * was and undo puts it back there.
  */
-function applyAsOneStep(model: monaco.editor.ITextModel, edits: monaco.editor.IIdentifiedSingleEditOperation[], source: string) {
+export function applyAsOneStep(model: monaco.editor.ITextModel, edits: monaco.editor.IIdentifiedSingleEditOperation[], source: string) {
 	const showing = monaco.editor.getEditors().filter((editor) => editor.getModel() === model);
 	const editor = showing.find((candidate) => candidate.hasTextFocus()) ?? showing[0];
 	if (editor) {

@@ -97,6 +97,7 @@ import {
 	activeDoc,
 	activePath,
 	addWorkspaceFolder,
+	applyAsOneStep,
 	applyText,
 	canonical,
 	clearRecentHistory,
@@ -1046,6 +1047,15 @@ async function formatActiveCodeBlock() {
 }
 
 /** Formats the active document via starlims-lsp (for SSL) or the non-SSL Prettier/SQL formatter. */
+/** Formats some lines of a text (from 0, both ends included) as a format of all of it leaves them. The cursor stays with its text, and nothing is selected for it. */
+async function formatLines(model: monaco.editor.ITextModel, ranges: [number, number][]): Promise<void> {
+	const version = model.getVersionId();
+	let edits: monaco.editor.IIdentifiedSingleEditOperation[];
+	if (model.getLanguageId() === "ssl") edits = (await session.formatRangesAsDocument(model, ranges, model.getOptions())) ?? (await session.formatRanges(model, ranges, model.getOptions(), true));
+	else edits = await (await import("./editor/languages")).provideNonSslRangeFormattingEdits(model, ranges, model.getOptions());
+	if (edits.length && !model.isDisposed() && model.getVersionId() === version) applyAsOneStep(model, edits, "format-modified");
+}
+
 /** The lines that differ from what git has of the file, formatted alone: a file that came from elsewhere keeps its own look, and the change stays small. */
 async function formatModifiedLines() {
 	const path = activePath();
@@ -1059,11 +1069,13 @@ async function formatModifiedLines() {
 	const changed = lineChanges(base.split(/\r?\n/), doc.model.getLinesContent()).filter((each) => each.kind !== "removed");
 	if (!changed.length) return notify(`No line of ${displayName(path)} is modified.`);
 	const before = doc.model.getAlternativeVersionId();
-	const at = editor.getSelections();
-	editor.setSelections(changed.map(({ line, endLine }) => new monaco.Selection(line, 1, endLine, doc.model.getLineMaxColumn(endLine))));
-	await saidIfSilent(editor.getAction("editor.action.formatSelection")?.run(), `${displayName(path)} is not formatted yet`);
-	if (doc.model.isDisposed() || editor.getModel() !== doc.model) return;
-	if (at) editor.setSelections(at);
+	const ranges = changed.map(({ line, endLine }): [number, number] => [line - 1, endLine - 1]);
+	try {
+		await saidIfSilent(formatLines(doc.model, ranges), `${displayName(path)} is not formatted yet`);
+	} catch (e: any) {
+		return notify(`Could not format ${displayName(path)}: ${String(e?.message ?? e).trim() || "the language server did not answer"}`, "error");
+	}
+	if (doc.model.isDisposed()) return;
 	if (doc.model.getAlternativeVersionId() === before) notify(`The modified lines of ${displayName(path)} are already formatted.`);
 }
 
@@ -3015,7 +3027,7 @@ export async function gitAbortMergeForRepo(explicitRepoRoot?: string) {
 	const target = await resolveGitCommandRepo("Abort Merge", explicitRepoRoot, false);
 	if (!target || isStale()) return;
 	const ABORT = "Give up the merge";
-	if ((await choose("Give up the merge that is under way? What was settled in the files is lost, and they are as they were before it.", [ABORT], { danger: ABORT })) !== ABORT || isStale()) return;
+	if ((await choose("Give up the merge that is under way? What was settled in its files is lost, and they are as they were before it. Changes in other files stay.", [ABORT], { danger: ABORT })) !== ABORT || isStale()) return;
 	const res = await backend.gitMergeAbort(target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 	if (isStale()) return;
 	if (res.ok) await afterGitChanged(target.root, isStale);
