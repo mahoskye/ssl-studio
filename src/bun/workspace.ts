@@ -157,6 +157,22 @@ export function withSep(p: string): string {
 }
 
 /**
+ * The real path of what is there, by the name it was asked for. macOS works the path out from the file and not from
+ * the way it was asked for: of a file with other names (hard links) it now and then gives another of them, which may
+ * be in another folder or outside the workspace. A save then waited in the other name's line, a move of the folder it
+ * was in did not see it, and it brought the old folder back. Such a file is known by its folder's real path and its
+ * own name. What the system says, and whether it is macOS, are handed in by the test.
+ */
+export function realPathByName(there: string, system: (path: string) => string = realpathSync.native, mac = process.platform === "darwin"): string {
+	const real = system(there);
+	if (!mac) return real;
+	const found = lstatSync(there);
+	// A link that leads nowhere, or round to itself, has thrown above already: this comes to an end.
+	if (found.isSymbolicLink()) return realPathByName(resolve(system(dirname(there)), readlinkSync(there)), system, mac);
+	return found.isFile() && found.nlink > 1 ? join(system(dirname(there)), basename(there)) : real;
+}
+
+/**
  * Resolves `target` through symlinks (including dangling symlinks and non-existent descendants),
  * stopping at `MAX_SYMLINK_DEPTH` to defeat symlink loops.
  */
@@ -164,7 +180,7 @@ export function resolveRealPath(target: string, origPath = target, depth = 0): s
 	if (depth > MAX_SYMLINK_DEPTH) throw new Error(`outside the workspace: ${origPath}`);
 	let realErr: any = null;
 	try {
-		return realpathSync.native(target);
+		return realPathByName(target);
 	} catch (e: any) {
 		realErr = e;
 		if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR" && e?.code !== "ELOOP" && e?.code !== "EACCES") throw e;
@@ -373,7 +389,7 @@ export function fileKey(full: string): string {
 	}
 	let key = full;
 	try {
-		key = join(realpathSync.native(there), ...rest);
+		key = join(realPathByName(there), ...rest);
 	} catch {
 		// What has no real name to be asked for keeps the name it was given.
 	}
