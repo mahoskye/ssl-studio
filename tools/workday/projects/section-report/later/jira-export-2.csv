@@ -1,0 +1,28 @@
+Issue key,Summary,Issue Type,Status,Priority,Parent,Description,Acceptance Criteria
+REP-30,Section heads see their samples when they ask,Epic,In Progress,High,,"The head of a section wants to see the samples of the section at any time, with status, start and expiry, and what has expired or is about to. This is the back end only: a web page that exists already shows what these scripts return.",
+REP-31,The samples of a section,Story,Done,High,REP-30,"h3. Where
+Data source SectionReports.SectionSamples with one parameter, sSection. The web page reads it by that name.","* It returns SAMPLE_ID, STATUS, START_ON and EXPIRES_AT, in that order, for every sample of the section
+* The sample that expires first comes first. Those without an expiry come last. Samples of the same expiry are in the order of their id
+* A section that does not exist gives no rows and no error"
+REP-32,"The report, with what has expired and what is about to",Story,Reopened,High,REP-30,"h3. Where
+Script SectionReports.SampleReport, procedure Build(sUser). SECTION_HEADS says who is the head of which section; some have two.
+
+h3. What it returns
+{.T., {aSamples, aExpired, aExpiring}}, or {.F., {sCode, sText}}. Each row is {sSection, sSampleId, sStatus, dStartOn, dExpiresAt}.
+
+h3. Changed on 2 March
+Build(sUser, sSection) and AsCsv(sUser, sSection): the section may be named, for a head who wants to see one of two. Left out or empty, it is as before.","* aSamples holds every sample of every section the user is the head of, section by section in the order of their codes, and in the order of REP-31 within one
+* aExpired holds those whose expiry has passed. One that expires this very minute has expired
+* aExpiring holds those that have 24 hours or less left. None is in both lists
+* A sample without an expiry is in aSamples only
+* A user who is not the active head of any section is refused with NOT_A_HEAD
+* With a section named, all three lists hold that section only
+* A section the user is not the head of is refused with NOT_YOUR_SECTION"
+REP-33,The report as a file,Story,Done,Medium,REP-30,"h3. Where
+Script SectionReports.SampleReport, procedure AsCsv(sUser). It returns {.T., sText} or what Build refuses with.
+
+h3. The file
+The first line is List,Section,Sample,Description,Status,Start,Expires. List is Samples, Expired or Expiring; the three lists follow each other in this order.","* Dates are written as 2027-03-02 09:30, and one that is missing is empty
+* A description with a comma, a quotation mark or a line break is put in quotation marks, and a quotation mark in it is doubled
+* Lines end in CR LF, the last one too
+* A report with no samples is the first line alone"

@@ -1,0 +1,35 @@
+/* The proof that the checks can be passed. No developer of a day is shown it;
+
+:PROCEDURE Configure;
+	:PARAMETERS sInstrumentId;
+	:DECLARE aMap, aSettings, nAdded, nIndex;
+
+	:IF Empty(sInstrumentId);
+		:RETURN {.F., {"NO_INSTRUMENT", "Name the instrument."}};
+	:ENDIF;
+
+	nAdded := 0;
+	aSettings := {{"FILE_MASK", "*.nbl"}, {"SEPARATOR", ";"}, {"DECIMAL_SIGN", ","}, {"RESULT_UNIT", "mg/L"}};
+	aMap := {{"CU63", "Copper", 1, 0.01}, {"ZN66", "Zinc", 1.02, 0.05}, {"PB208", "Lead", 1, 0.005}, {"CD111", "Cadmium", 0.98, 0.001}, {"AS75", "Arsenic", 1, 0.002}};
+
+	:IF Empty(LSelect1("SELECT INSTRUMENT_ID FROM INSTRUMENTS WHERE INSTRUMENT_ID = ?",, {sInstrumentId}));
+		RunSQL("INSERT INTO INSTRUMENTS (INSTRUMENT_ID, NAME, MODEL, ACTIVE) VALUES (?, ?, 'Nebula 500', 'Y')",, {sInstrumentId, "Nebula 500 (" + sInstrumentId + ")"});
+		nAdded += 1;
+	:ENDIF;
+
+	:FOR nIndex := 1 :TO ALen(aSettings);
+		:IF Empty(LSelect1("SELECT SETTING FROM DCU_CONFIG WHERE INSTRUMENT_ID = ? AND SETTING = ?",, {sInstrumentId, aSettings[nIndex][1]}));
+			RunSQL("INSERT INTO DCU_CONFIG (INSTRUMENT_ID, SETTING, VAL) VALUES (?, ?, ?)",, {sInstrumentId, aSettings[nIndex][1], aSettings[nIndex][2]});
+			nAdded += 1;
+		:ENDIF;
+	:NEXT;
+
+	:FOR nIndex := 1 :TO ALen(aMap);
+		:IF Empty(LSelect1("SELECT CHANNEL FROM DCU_FIELD_MAP WHERE INSTRUMENT_ID = ? AND CHANNEL = ?",, {sInstrumentId, aMap[nIndex][1]}));
+			RunSQL("INSERT INTO DCU_FIELD_MAP (INSTRUMENT_ID, CHANNEL, ANALYTE, FACTOR, REPORT_LIMIT) VALUES (?, ?, ?, ?, ?)",, {sInstrumentId, aMap[nIndex][1], aMap[nIndex][2], aMap[nIndex][3], aMap[nIndex][4]});
+			nAdded += 1;
+		:ENDIF;
+	:NEXT;
+
+	:RETURN {.T., nAdded};
+:ENDPROC;

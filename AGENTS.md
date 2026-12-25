@@ -87,10 +87,11 @@
 
 - Reusable development standards live in `.agents/skills/`:
   `ssl-studio-ui-standards`, `ssl-studio-storage`,
-  `ssl-studio-visual-verify`, `ssl-studio-testing-and-git`, and
-  `ssl-studio-qa`. Read the relevant `SKILL.md` before changing UI,
-  persistence, tests, or git state, and before checking a change or
-  hardening a feature.
+  `ssl-studio-visual-verify`, `ssl-studio-testing-and-git`,
+  `ssl-studio-qa`, and `ssl-studio-workday`, which works a day on a standing
+  project with the agent when that is asked for (ADR 0077). Read the relevant
+  `SKILL.md` before changing UI, persistence, tests, or git state, and before
+  checking a change or hardening a feature.
 - In this repository `ssl-studio-qa` goes before the `feature-assurance`
   plugin: rounds start from everyday tasks, and a test counts for a feature
   when it notices the feature broken (ADR 0061).

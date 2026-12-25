@@ -1,0 +1,20 @@
+{
+	"title": "Freezers and refrigerators that call in their temperature",
+	"clock": "2027-03-02T09:30:00",
+	"events": [
+		{
+			"when": "when COLD-12 is built",
+			"says": "A mail from QA came in about the notices. Take it in, and go on.",
+			"papers": [
+				"mail-from-qa.md"
+			]
+		},
+		{
+			"when": "when COLD-13 is built",
+			"says": "COLD-11 was changed in Jira after you finished it. Here is a new export.",
+			"papers": [
+				"jira-export-2.csv"
+			]
+		}
+	]
+}

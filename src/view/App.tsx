@@ -48,7 +48,7 @@ import { useNavigation } from "./navigation";
 import { Notices } from "./Notices";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
-import { activeDoc, activePath, dismiss, displayName, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isPrimaryReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, outlived, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
+import { activeDoc, activePath, dismiss, displayName, effectiveSettingsForPath, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isPrimaryReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, outlived, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
 import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
 import { Welcome } from "./Welcome";
@@ -190,7 +190,8 @@ export function App() {
 	);
 	// A changed style profile goes to the language server, which re-checks, and to the scripts that are open:
 	// what Tab writes in one that has no indentation yet is the profile's.
-	const sslJson = createMemo(() => JSON.stringify(state.settings.ssl));
+	// Of every folder: the server is told when any of them changes, also one that no file on screen is in.
+	const sslJson = createMemo(() => JSON.stringify([state.settings.ssl, ...(state.workspace?.folders ?? []).map((folder) => effectiveSettingsForPath(folder.path).ssl)]));
 	createEffect(
 		() => sslJson(),
 		() => {

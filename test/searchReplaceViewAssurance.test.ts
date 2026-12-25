@@ -1064,6 +1064,12 @@ describe("Keyboard Routing, Shortcuts & B3/Q4 [REQ-02][REQ-03][REQ-10][KNOB-01][
 			});
 			expect(prevented).toBe(false);
 			expect(stopped).toBe(false);
+
+			// The same in the code editor's own find box, whose Replace All says that this is its key.
+			const inFindBox = Object.assign(new FakeEl(), { tagName: "TEXTAREA", closest: (sel: string) => (sel.split(",").some((part) => part.trim().endsWith(".find-widget")) ? {} : null) });
+			handler({ key: "Enter", altKey: true, ctrlKey: true, metaKey: false, shiftKey: false, target: inFindBox, preventDefault: () => void (prevented = true), stopPropagation: () => void (stopped = true) });
+			expect(prevented).toBe(false);
+			expect(stopped).toBe(false);
 		} finally {
 			onOpenMenu(null);
 			(globalThis as any).window.removeEventListener?.("keydown", handler);

@@ -1,0 +1,21 @@
+{
+	"title": "A new analyzer and its data capture",
+	"clock": "2027-03-02T09:30:00",
+	"events": [
+		{
+			"when": "when NEB-22 is built",
+			"says": "The vendor wrote: the analyzer was delivered with newer firmware than planned.",
+			"papers": [
+				"mail-from-vendor.md",
+				"run-R-7002.txt"
+			]
+		},
+		{
+			"when": "when NEB-23 is built",
+			"says": "NEB-23 was changed in Jira while you were working on it. Here is a new export.",
+			"papers": [
+				"jira-export-2.csv"
+			]
+		}
+	]
+}

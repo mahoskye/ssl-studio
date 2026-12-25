@@ -82,7 +82,7 @@ Status: M1 to M6 done in a first version, and tested on Linux and Windows
 ## Running it
 
 Needs [Bun](https://bun.sh), and
-[`starlims-lsp`](https://github.com/mahoskye/starlims-lsp/releases) 0.36.0 on
+[`starlims-lsp`](https://github.com/mahoskye/starlims-lsp/releases) 0.39.0 on
 `PATH` (or set `lspPath` in Settings). opencode is optional (any version with the HTTP service API): it powers
 the Agent panel.
 

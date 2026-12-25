@@ -1520,7 +1520,7 @@ export function sqlTablesToMarkdown(tables: readonly SqlTableDef[], sourceLabel?
 			lines.push(`| \`${esc(col.name)}\` | ${typeCell} | ${consCell} | ${noteCell} |`);
 		}
 		if (t.foreignKeys?.length) {
-			lines.push("", "## Foreign keys", "");
+			lines.push("", "### Foreign keys", "");
 			lines.push("| Column | Target table | Target column | Notes |");
 			lines.push("| --- | --- | --- | --- |");
 			for (const fk of t.foreignKeys) {
@@ -1534,7 +1534,7 @@ export function sqlTablesToMarkdown(tables: readonly SqlTableDef[], sourceLabel?
 			}
 		}
 		if (t.indexes?.length) {
-			lines.push("", "## Indexes", "");
+			lines.push("", "### Indexes", "");
 			lines.push("| Name | Unique | Columns |");
 			lines.push("| --- | --- | --- |");
 			for (const ix of t.indexes) {
@@ -1700,6 +1700,15 @@ export function mergeSqlTablesIntoMarkdown(
 			}
 		}
 		return lines.length;
+	};
+
+	/** A part of a table's, one level below the table's own heading. */
+	const partHeading = (tableStart: number, name: string): string => {
+		for (let i = tableStart - 1; i >= 0; i--) {
+			const hm = /^(#{1,3})\s+(.+?)\s*$/.exec(lines[i]!.trim());
+			if (hm && !SCHEMA_SUBSECTION_RE.test(hm[2]!)) return `${hm[1] === "#" ? "##" : "###"} ${name}`;
+		}
+		return `## ${name}`;
 	};
 
 	const findSubsectionTable = (
@@ -1930,7 +1939,7 @@ export function mergeSqlTablesIntoMarkdown(
 				const insertAt = findSubsectionTable(afterColsBase, scopeEndAfterCols, /^index(?:es)?$|^indices$/i)?.headLine ?? scopeEndAfterCols;
 				const fkBlock = [
 					...(insertAt > 0 && lines[insertAt - 1]?.trim() !== "" ? [""] : []),
-					"## Foreign keys",
+					partHeading(block.tableStart, "Foreign keys"),
 					"",
 					"| Column | Target table | Target column | Notes |",
 					"| --- | --- | --- | --- |",
@@ -1982,7 +1991,7 @@ export function mergeSqlTablesIntoMarkdown(
 				const insertAt = scopeEndAfterFks;
 				const ixBlock = [
 					...(insertAt > 0 && lines[insertAt - 1]?.trim() !== "" ? [""] : []),
-					"## Indexes",
+					partHeading(block.tableStart, "Indexes"),
 					"",
 					"| Name | Unique | Columns |",
 					"| --- | --- | --- |",

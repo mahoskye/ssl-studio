@@ -1,0 +1,41 @@
+Issue key,Summary,Issue Type,Status,Priority,Parent,Description,Acceptance Criteria
+NEB-20,Bring the Nebula 500 metals analyzer into STARLIMS,Epic,In Progress,High,,The laboratory gets a Nebula 500. The data capture unit (DCU) picks its run files up from a share and calls STARLIMS with the text of each file. This is the back end only: no screens.,
+NEB-21,Register the analyzer and its DCU configuration,Story,Done,High,NEB-20,"An analyzer is known to the DCU by a row in INSTRUMENTS, its settings in DCU_CONFIG, and one row in DCU_FIELD_MAP for each channel it measures.
+
+h3. Where
+Script Nebula.DcuSetup, procedure Configure(sInstrumentId). It returns {.T., nAdded}: how many rows it added in all three tables.
+
+h3. Settings
+||Setting||Value||
+|FILE_MASK|*.nbl|
+|SEPARATOR|;|
+|DECIMAL_SIGN|,|
+|RESULT_UNIT|mg/L|
+
+The model is Nebula 500, and the name of the instrument is Nebula 500 followed by its id in brackets. The channels are in vendor-channels.csv.","* After Configure(""NEB-01"") the instrument is there and active, with the four settings and the five channels: 10 rows added
+* Run again, it adds nothing and returns {.T., 0}
+* A setting or a factor that the laboratory has changed keeps its value when Configure is run again; what is missing is added
+* An empty instrument id is refused with {.F., {""NO_INSTRUMENT"", sText}}"
+NEB-22,Read a run file,Story,Done,High,NEB-20,"h3. Where
+Script Nebula.RunFile, procedure Parse(sInstrumentId, sText). It writes nothing. The separator and the decimal sign are read from DCU_CONFIG, not written into the script.
+
+h3. What it returns
+{.T., {sRunId, aRows}}, each row {nLine, sSampleId, sChannel, nReading, sQualifier}, or {.F., {sCode, sText}}. The codes are NOT_CONFIGURED and BAD_FILE.
+
+run-R-7001.txt is a file from the vendor's test bench. The first line names the run, the second is a heading, the last one says how many rows there are.","* run-R-7001.txt gives run R-7001 and its six rows in the order of the file, the readings as numbers
+* A reading written as <0,05 is 0.05 with the qualifier <. Any other has an empty qualifier
+* Lines may end in CR LF or in LF alone, and empty lines are passed over
+* A file without its first line, without #END, or with another number of rows than #END says is refused with BAD_FILE
+* An instrument without DCU settings is refused with NOT_CONFIGURED"
+NEB-23,Save a run,Story,In Progress,High,NEB-20,"h3. Where
+Script Nebula.RunImport, procedure Import(sInstrumentId, sText). The DCU calls it with the text of a file. It returns {.T., {nSaved, nRejected}} or {.F., {sCode, sText}}, the codes of NEB-22 among them.
+
+h3. What a result is
+DCU_FIELD_MAP says which analyte a channel is. The result is the reading times FACTOR, rounded to four decimals.
+
+h3. Changed on 2 March
+QA rejects a run by setting RUNS.STATUS to REJECTED. The analyst then measures again under the same run id.","* RUNS gets one row with STATUS IMPORTED and the number of results saved, and RESULTS one row for each reading, in mg/L
+* A result below the REPORT_LIMIT of its channel is saved as the limit, with the qualifier <. A reading that came with < keeps it
+* A row whose sample or channel is not known goes to RUN_REJECTS with its line number, the reason UNKNOWN_SAMPLE or UNKNOWN_CHANNEL, and the line as it was in the file. The other rows are saved
+* A run that is there already is refused with RUN_EXISTS, and nothing changes, unless its STATUS is REJECTED: then its results and rejects are replaced by those of the new file, and its STATUS is IMPORTED again
+* The run is saved whole or not at all"

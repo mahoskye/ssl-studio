@@ -44,18 +44,18 @@ export const SSL_ESSENTIALS_GUARDRAIL = [
 	"STARLIMS 12 SSL NON-NEGOTIABLES (never invent non-SSL syntax):",
 	"- Uppercase colon keywords only (:IF, :ELSE, :ENDIF, :FOR ... :NEXT, :WHILE ... :ENDWHILE, :BEGINCASE/:CASE/:OTHERWISE/:EXITCASE/:ENDCASE, :TRY/:CATCH/:FINALLY/:ENDTRY, :PARAMETERS, :DEFAULT, :DECLARE, :RETURN, :PROCEDURE/:ENDPROC).",
 	"- End every statement, condition-bearing keyword line (:IF cond;, :WHILE cond;, :FOR i := 1 :TO n;), and comment with a semicolon.",
-	"- A comment is closed by the first semicolon after it, not by */: what C writes as `/* get the rows */` is `/* get the rows;` here. So no semicolon inside its text, and no */ anywhere: the comment would swallow the line below it.",
+	"- A comment is closed by the first semicolon after it, not by */: what C writes as `/* get the rows */` is `/* get the rows;` here. `*/` ends nothing: `/* text */` without a semicolon swallows the line below it, and `/* text; */` leaves a stray `*/`. So one semicolon, as the last character, and none inside the text.",
 	"- Assignment is := (never =). Exact string equality is == (= is prefix-matching for strings). Absent value is NIL; booleans are .T. and .F.; logical operators are .AND., .OR. and .NOT., with points and never a colon: :IF .NOT. bFound;",
 	"- Declare every name you assign with :DECLARE (bare names only, no := initializer). :PARAMETERS must be first, with names only; a default is a line of its own right after it, with a comma: :DEFAULT nMaxRows, 100; (.ds files alone write it inline: :PARAMETERS nMaxRows := 100;).",
 	"- Arrays use braces {a, b} (never [a, b]) and are 1-based (1 .. ALen(aItems)); .NET collections via colon access (oDs:Tables[0]) are 0-based. An array does not grow when you assign past its end, that raises: write a row whole, aRow := {sId, dDue};, and add it with AAdd(aRows, aRow).",
 	"- Call same-file procedures with DoProc(\"ProcName\", {args}), external scripts with ExecFunction(\"Cat.Script.Proc\", {args}), class methods/fields with Me:Member / Base:Member, built-in classes with Email{}, and user classes with CreateUdObject(\"Cat.Class\"). Never call custom procedures bare.",
-	"- :TRY requires :CATCH and/or :FINALLY (never bare :TRY/:ENDTRY); max one :CATCH; never :RETURN/:EXITFOR/:EXITWHILE/:LOOP inside :FINALLY; call GetLastSSLError() + ClearLastSSLError() in :CATCH.",
+	"- :TRY requires :CATCH and/or :FINALLY (never bare :TRY/:ENDTRY); max one :CATCH; never :RETURN/:EXITFOR/:EXITWHILE/:LOOP inside :FINALLY; in :CATCH call oError := GetLastSSLError();, an object whose text is oError:Description, and then ClearLastSSLError().",
 	"- Catch an error only to act on it: roll back, or return the failure the contract promises. Never answer an error with an empty result, which reads as \"there was nothing\". A procedure that is to raise has no :CATCH. RaiseError(sMessage) raises an error, and never stands inside a :CATCH.",
 	"- :RETURN gives one value. Several go in an array: :RETURN {dDue, sReason};",
 	"- Writes that belong together: in :TRY, bStarted := BeginLimsTransaction(); then the writes, then bCommit := .T.; as its last statement. The transaction is ended once, in :FINALLY: :IF bStarted; EndLimsTransaction(, bCommit); :ENDIF;. :RETURN comes after :ENDTRY.",
 	"- There is no Type, ValType, IsArray or IsNil: LimsTypeEx(vValue) returns \"STRING\", \"NUMERIC\", \"LOGIC\", \"DATE\", \"ARRAY\", \"OBJECT\", \"CODEBLOCK\" or \"NIL\". Empty(vValue) is .T. for NIL, \"\", 0, .F., {} and an empty date, and CToD(\"\") is an empty date. There is no date literal, {2026, 1, 31} is an array: DateFromNumbers(2026, 1, 31), Today() and Now() give dates. ALen counts an array and raises on NIL.",
-	"- A data source (.ds) is run with RunDS(\"Category.Name\", {args}), never with ExecFunction.",
-	"- SQL safety: SQLExecute uses named ?sVar? markers (never a values array arg); LSelect/LSelect1/LSearch/RunSQL/GetDataSet use positional ? with a values array in its own place: LSelect(sSql,,, {sId}), LSelect1(sSql,, {sId}), LSearch(sSql, vDefault,, {sId}), RunSQL(sSql,, {sId}). The empty place is the connection: leave it empty unless you were given a connection's name. GetSSLDataset and SQL .ds use @name.",
+	"- A data source is a file of its own that ends in .ds, never .ssl, and has no :PROCEDURE. It is run with RunDS(\"Category.Name\", {args}), never with ExecFunction, and as with a script the folder it lies in is the category: Category/Name.ds, not a folder for data sources. In SSL it is :PARAMETERS sId := \"\"; and then :RETURN SQLExecute(\"SELECT ... WHERE ID = ?sId?\"); and in SQL it is the same line :PARAMETERS sId := \"\"; with its semicolon, and below it the bare query, WHERE ID = @sId (never :sId), with no semicolon after the query. No keyword opens the SQL.",
+	"- SQL safety: SQLExecute uses named ?sVar? markers (never a values array arg); LSelect/LSelect1/LSearch/RunSQL/GetDataSet use positional ? with a values array in its own place: LSelect(sSql,,, {sId}), LSelect1(sSql,, {sId}), LSearch(sSql, vDefault,, {sId}), RunSQL(sSql,, {sId}). Count the commas: LSelect has three before its values, LSelect1 and RunSQL two, and one too few is not reported until it runs. The empty place is the connection: leave it empty unless you were given a connection's name. GetSSLDataset and SQL .ds use @name.",
 ].join("\n");
 
 /** The heading of a new script as a model is shown it, with today's date: it has no other way to know that. */
@@ -74,8 +74,11 @@ export const sslLayout = () => `HOW A SCRIPT IS LAID OUT. One that is there keep
 \`\`\`ssl
 ${heading()}
 \`\`\`
-2. :PARAMETERS, :DEFAULT, :DECLARE, the first values, then the main steps. They read as the work is done: each larger one is a DoProc whose name says what happens. :RETURN as soon as there is nothing left to do.
-3. The script's own procedures, each under a comment of this form, with Returns on one line. More than a few stand in groups by what they are for, between /* region Name; and /* endregion;
+2. What it is called by decides what comes next:
+   - Called as Category.Script: :PARAMETERS, :DEFAULT, :DECLARE, the first values, then the main steps, outside of any procedure.
+   - Called as Category.Script.Name, which is what "script Category.Script, procedure Name" means: nothing here. All of it is in :PROCEDURE Name;, with that very name and its own :PARAMETERS. Without it the call fails.
+   The steps read as the work is done: each larger one is a DoProc whose name says what happens. :RETURN as soon as there is nothing left to do.
+3. The procedures, each closed by :ENDPROC; before the next begins, and each under a comment of this form, with Returns on one line. More than a few stand in groups by what they are for, between /* region Name; and /* endregion;
 \`\`\`ssl
 /*
  * Procedure: MissingStock
@@ -85,6 +88,14 @@ ${heading()}
  * Returns: nMissing - the quantity under the minimum, 0 when there is enough
 ;
 :PROCEDURE MissingStock;
+	:PARAMETERS sItemId;
+
+	:DECLARE nMissing;
+
+	nMissing := LSearch("SELECT MIN_STOCK - IN_STOCK FROM STOCK_ITEM WHERE ITEM_ID = ?", 0,, {sItemId});
+
+	:RETURN Max(nMissing, 0);
+:ENDPROC;
 \`\`\`
 Other comments say why, and not what the next line does. When you change what a script with such a heading does, write it in the empty Modification block (what and why, and the date) and leave one empty block after it.`;
 
@@ -208,9 +219,9 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 	comment_termination:
 		"SSL comments end with ';'. Add the missing ';' terminator so the comment does not swallow following code.",
 	comment_text_after_terminator:
-		"SSL comments end at the FIRST semicolon; remove any ';' inside comment text (use ',' or '-' instead) and end the comment with a single ';'.",
+		"SSL comments end at the FIRST semicolon. If only '*/' comes after it, take the '*/' away and keep the ';': /* text; is the whole comment. If more text comes after it, use ',' or '-' in the text instead and keep the one ';' at the end.",
 	comment_swallows_code:
-		"An unclosed '/*' comment is swallowing code on following lines; terminate the comment with ';' on the line where it belongs.",
+		"This '/*' comment is swallowing code on following lines: '*/' ends nothing in SSL. Put ';' where the comment is to end, in the place of the '*/': /* text;",
 	comment_runs_into_code:
 		"Terminate the '/*' comment with its own ';' so it does not run into and silently swallow the following statement.",
 	c_style_comment_closer:
@@ -219,8 +230,12 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 	// Keywords, syntax & blocks
 	keyword_uppercase:
 		"SSL keywords are case-sensitive and must be uppercase (e.g. :IF, :ENDIF, :PROCEDURE, :RETURN).",
+	unknown_token:
+		"This character is no SSL. In a data source (.ds) with SQL the first line has to be its header, with its colon: `:PARAMETERS sId := \"\";`. Without the colon the SQL below is read as SSL, and `@sId` in it is then unknown.",
 	unknown_keyword:
 		"Use valid uppercase colon-prefixed SSL keywords (:FOR closes with :NEXT;, :CLASS has no :ENDCLASS;). The logical operators are no keywords: .AND., .OR. and .NOT., with points.",
+	bare_keyword_statement:
+		"Write the keyword with its colon: :EXITFOR;, :EXITWHILE;, :EXITCASE;, :LOOP; or :RETURN;. Without it the word is read as a variable, and the line fails when it runs.",
 	endfor_invalid:
 		"SSL :FOR loops close with :NEXT;, never :ENDFOR;.",
 	endclass_invalid:
@@ -242,7 +257,7 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 	assignment_in_condition:
 		"Use == (exact comparison) or = inside :IF/:WHILE/:CASE conditions, never the := assignment operator.",
 	bare_logical_operator:
-		"SSL logical operators require dots: .AND., .OR., and .NOT. (never bare AND, OR, NOT).",
+		"SSL logical operators require dots: .AND., .OR., and .NOT. (never bare AND, OR, NOT, and never :AND. or :OR.).",
 	glued_logical_operator:
 		"Add a space before .AND., .OR., or .NOT. after an identifier, number, or colon keyword (SSL reads `nA.AND.nB` as one identifier).",
 	not_preferred_operator:
@@ -272,7 +287,7 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 	empty_parameters:
 		"Omit :PARAMETERS when a script or procedure takes no parameters.",
 	undeclared_variable:
-		"Declare every local variable with :DECLARE (bare identifiers only, no := initializer) before use, or verify parameter spelling. A keyword needs its colon: :EXITFOR; and :LOOP;, never EXITFOR;.",
+		"Declare every local variable with :DECLARE (bare identifiers only, no := initializer) before use, or verify parameter spelling. A keyword needs its colon (:NEXT;, :ENDIF;).",
 	unused_variable:
 		"Remove unused :DECLARE locals or use them in the procedure body.",
 	redeclare_is_noop:
@@ -285,6 +300,8 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"Give each :PROCEDURE a unique name (case-insensitive) within the file and its :INCLUDEd scripts.",
 	unknown_procedure:
 		"Verify the DoProc, ExecFunction, or method target exists in this script, class hierarchy, or workspace.",
+	unknown_script:
+		"No script of this name is in the workspace. Correct the category or the script in the target (Category.Script.Procedure), or create the script.",
 	unknown_method:
 		"Call only declared methods (or built-in object methods) on Me:; declare the method or fix the spelling.",
 	direct_procedure_call:
@@ -379,6 +396,8 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"SQLExecute ?var? placeholders accept simple variable names only; assign expressions or member reads to a local variable first.",
 	udobject_array_in_clause:
 		"Copy an object's array property to a local variable before using it in an SQLExecute `IN (?aIds?)` clause.",
+	sql_values_misplaced:
+		"The values array stands in the place of another argument. Leave the arguments before it empty: RunSQL(sSQL,, {...}), LSearch(sSQL, vDefault,, {...}), LSelect(sSQL,,, {...}), LSelect1(sSQL,, {...}). SQLExecute takes no array: write ?sName? in its SQL.",
 	runsql_non_dml:
 		"Use LSelect/LSelect1/SQLExecute for SELECT queries; RunSQL is for DML statements (INSERT/UPDATE/DELETE).",
 	no_default_statements_in_datasource:
@@ -393,6 +412,8 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"Declare every `@paramName` used in a SQL data source in its header `:PARAMETERS` list with an inline `:=` default.",
 	datasource_sql_question_placeholder:
 		"SQL data-source bodies use `@paramName` placeholders (declared in `:PARAMETERS`), not positional `?`.",
+	datasource_sql_colon_placeholder:
+		"In the SQL of a data source a parameter is written @sName on every database, never :sName. Leave a space before it: LIKE @sName.",
 	datasource_repeated_parameters:
 		"Combine all data-source parameters into a single `:PARAMETERS` statement at the top of the `.ds` file.",
 	builder_directive_outside_datasource:
@@ -500,7 +521,7 @@ Write a complete, production-ready STARLIMS 12 SSL server script procedure.
 3. End every statement, condition line (\`:IF cond;\`, \`:WHILE cond;\`, \`:FOR i := 1 :TO n;\`), and comment (\`/* text;\`) with a semicolon. Never place \`;\` inside comment text, and never close comments with \`*/\`.
 4. Use \`:=\` for assignment, \`==\` for exact string equality (\`=\` is prefix matching), \`NIL\`/\`.T.\`/\`.F.\`, \`.AND.\`/\`.OR.\`/\`.NOT.\`, and 1-based brace arrays \`{}\`.
 5. Call same-file procedures via \`DoProc("Name", {args})\` and external scripts via \`ExecFunction("Category.Script.Proc", {args})\`. Never call custom procedures bare.
-6. Parameterize SQL: \`SQLExecute\` uses \`?sVar?\` markers (never a values array argument); the others use positional \`?\` with a values array in its own place: \`LSelect(sSql,,, {sId})\`, \`LSelect1(sSql,, {sId})\`, \`LSearch(sSql, vDefault,, {sId})\`, \`RunSQL(sSql,, {sId})\`. The empty place is the connection: leave it empty unless you were given a connection's name.
+6. Parameterize SQL: \`SQLExecute\` uses \`?sVar?\` markers (never a values array argument); the others use positional \`?\` with a values array in its own place: \`LSelect(sSql,,, {sId})\`, \`LSelect1(sSql,, {sId})\`, \`LSearch(sSql, vDefault,, {sId})\`, \`RunSQL(sSql,, {sId})\`. Count the commas: LSelect has three before its values, LSelect1 and RunSQL two, and one too few is not reported until it runs. The empty place is the connection: leave it empty unless you were given a connection's name.
 7. Catch an error only where this procedure acts on it: it owns a transaction, or its contract promises a failure result. There, read \`GetLastSSLError()\`, log context with \`ErrorMes\`, call \`ClearLastSSLError()\`, and return the failure. Everywhere else leave \`:TRY\` out and let the error reach the caller. Never answer an error with an empty result, and never put \`:RETURN\` inside \`:FINALLY\`.
 8. Over the procedure stands a comment of the form below. Its Returns line, one line however long, says exactly what the caller receives: what each place of an array holds, what comes back when there is nothing, and whether it raises.
 

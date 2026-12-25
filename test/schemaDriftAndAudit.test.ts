@@ -16,6 +16,7 @@ import {
 	mergeSqlTablesIntoMarkdown,
 	parseCreateTables,
 	schemaMarkdownToSql,
+	sqlTablesToMarkdown,
 } from "../src/shared/sqlSchema";
 import { docsGoverningFile, scriptsForTicket, ticketsForFile, ticketWork } from "../src/shared/workContext";
 
@@ -379,6 +380,25 @@ UPDATE DEMO_SAMPLES SET PRIORITY = 'RUSH' WHERE SAMPLE_ID = 'S-1';
 });
 
 describe("Duplicate headings, orphan docs, stale hygiene checks, and workContext test linking", () => {
+	test("a document of several tables is written so that the app finds nothing wrong with it, and is read back as it was", () => {
+		const sql = ["A", "B", "C"].map((n) => `CREATE TABLE T_${n} (ID varchar(20) NOT NULL PRIMARY KEY, UNIT varchar(20) NOT NULL REFERENCES UNITS (EQID));\nCREATE INDEX IX_${n} ON T_${n} (UNIT);`).join("\n");
+		const md = sqlTablesToMarkdown(parseCreateTables(sql), "schema/tables.sql");
+		expect(md.split("\n").filter((line) => line.startsWith("#"))).toEqual(["A", "B", "C"].flatMap((n) => [`## T_${n}`, "### Foreign keys", "### Indexes"]));
+		expect(findDuplicateHeadings(md)).toEqual([]);
+		expect(diffSqlAgainstSchemaMarkdown(sql, md)).toEqual([]);
+		// The same when they are added to a document that has the tables and not yet their keys.
+		const bare = ["A", "B"].map((n) => `## T_${n}\n\n| Column | Type | Constraints | Notes |\n| --- | --- | --- | --- |\n| \`ID\` | varchar(20) | PK | |\n`).join("\n");
+		const merged = mergeSqlTablesIntoMarkdown(bare, parseCreateTables(sql).slice(0, 2)).text;
+		expect(merged.split("\n").filter((line) => line.startsWith("#"))).toEqual(["A", "B"].flatMap((n) => [`## T_${n}`, "### Foreign keys", "### Indexes"]));
+		// And in a document of one table, whose name is the title, as the template has it.
+		expect(mergeSqlTablesIntoMarkdown(bare.split("\n## ")[0]!.replace("## ", "# "), parseCreateTables(sql).slice(0, 1)).text).toContain("\n## Foreign keys\n");
+		// Twice under one parent, or at the top, is still one too many.
+		expect(findDuplicateHeadings("# D\n\n## 1.0\n\n### Added\n\n### Added\n\n## 2.0\n\n### Added\n\n## 1.0\n")).toEqual([
+			{ heading: "Added", line: 7, firstLine: 5 },
+			{ heading: "1.0", line: 13, firstLine: 3 },
+		]);
+	});
+
 	test("findDuplicateHeadings flags duplicates outside fences and frontmatter on LF and CRLF", () => {
 		const md = [
 			"---",
@@ -395,9 +415,12 @@ describe("Duplicate headings, orphan docs, stale hygiene checks, and workContext
 			"## Details",
 			"",
 			"### Rules",
+			"",
+			"## Rules",
 		].join("\r\n");
 
-		expect(findDuplicateHeadings(md)).toEqual([{ heading: "Rules", line: 14, firstLine: 6 }]);
+		// Under another heading it is another part, at whatever level: an imported ticket has its own "Notes" under what is asked.
+		expect(findDuplicateHeadings(md)).toEqual([{ heading: "Rules", line: 16, firstLine: 6 }]);
 	});
 
 	test("orphanDocChecks flags unreferenced knowledge, schema, and docs files while skipping linked/reserved docs", () => {

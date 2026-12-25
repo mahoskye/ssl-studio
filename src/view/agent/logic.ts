@@ -149,12 +149,12 @@ function fenceLangFor(file: string): string {
  * execution profile (`sandbox` default, `read-only`, or `interactive`; ADR 0058).
  */
 const WITH_READING_TOOLS = [
-	"You have tools for this project: editor_read, editor_search and editor_check. You cannot change files. What is written above is as it is now: read only what is not there.",
+	"You have tools for this project: editor_read, editor_search, editor_reference and editor_check. You cannot change files. What is written above is as it is now: read only what is not there.",
 ];
 
 /** How the agent works on the project with the app's tools (ADR 0076). Whole scripts in the conversation were what this did away with. */
 const WITH_EDITOR_TOOLS = [
-	"You have tools for this project: editor_read, editor_search, editor_edit, editor_create and editor_check. What is written above is as it is now: read only what is not there.",
+	"You have tools for this project: editor_read, editor_search, editor_reference, editor_edit, editor_create and editor_check. What is written above is as it is now: read only what is not there. What SSL has and how it is called is in editor_reference, not in the project: do not search the project for examples of it, and make no file to try it out.",
 	"If code is to change, or a file is to be made, call editor_edit or editor_create at once: no code and no analysis in your answer before or after it. Where the tool's answer names something that your change broke, put it right with another edit. Rename nothing, and change no other line than what is asked needs. Then say in one to three sentences what is different now, without the code: the user sees it in the editor.",
 	"If the user asks a question, answer it and change nothing.",
 ];
@@ -458,6 +458,7 @@ export const NOT_SENT = "Not sent: the agent is still working on the last reques
 
 /** The project's scripts by path, those beside the open one first, in as many lines as fit. */
 export function scriptsSaid(paths: readonly string[], open: string, most: number): string {
+	if (!paths.length) return "THE PROJECT HAS NO SCRIPTS YET. There is none to look for or to go by: what you make is the first.";
 	const folder = open.slice(0, open.lastIndexOf("/") + 1);
 	const near = (path: string) => Number(Boolean(folder) && path.startsWith(folder));
 	const said: string[] = [];

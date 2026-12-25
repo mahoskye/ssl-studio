@@ -19,8 +19,12 @@ export function pinnedServer(): string | null {
 	return null;
 }
 
-/** The language server over its standard streams, asked about one text at a time. `settings` are its `ssl` settings, and `rootUri` a folder on disk, where a test needs some. */
-export function formatter(path: string, settings?: object, rootUri = "file:///ws") {
+/**
+ * The language server over its standard streams, asked about one text at a time. `settings` are its `ssl` settings, and
+ * `rootUri` a folder on disk, where a test needs some. With `asked` the server is told that it can ask for settings,
+ * folder by folder, as the app tells it, and that answers.
+ */
+export function formatter(path: string, settings?: object, rootUri = "file:///ws", asked?: { folders: string[]; answer: (params: any) => unknown }) {
 	const child = spawn(path, ["--stdio"], { stdio: ["pipe", "pipe", "ignore"] });
 	// A test that ends stops the server, also while something is still on its way to it: no failure of the next test.
 	child.stdin.on("error", () => {});
@@ -41,7 +45,7 @@ export function formatter(path: string, settings?: object, rootUri = "file:///ws
 			if (buffer.length < head + 4 + length) return;
 			const message = JSON.parse(buffer.subarray(head + 4, head + 4 + length).toString());
 			buffer = buffer.subarray(head + 4 + length);
-			if (message.id !== undefined && message.method) send({ id: message.id, result: null });
+			if (message.id !== undefined && message.method) send({ id: message.id, result: message.method === "workspace/configuration" && asked ? asked.answer(message.params) : null });
 			else if (message.id !== undefined) waiting.get(message.id)?.(message);
 			else for (const listener of told) listener(message.method, message.params);
 		}
@@ -59,7 +63,7 @@ export function formatter(path: string, settings?: object, rootUri = "file:///ws
 			send({ id, method, params });
 		});
 	let count = 0;
-	const started = request("initialize", { processId: null, rootUri, capabilities: {}, ...(settings && { initializationOptions: { ssl: settings } }) }).then((result) => (send({ method: "initialized", params: {} }), result));
+	const started = request("initialize", { processId: null, rootUri, ...(asked ? { workspaceFolders: asked.folders.map((uri) => ({ uri, name: uri })), capabilities: { workspace: { workspaceFolders: true, configuration: true } } } : { capabilities: {} }), ...(settings && { initializationOptions: { ssl: settings } }) }).then((result) => (send({ method: "initialized", params: {} }), result));
 	return {
 		/** As `LspSession.formatText` does it: the text opened under a name of its own, formatted, closed. */
 		async format(text: string, ending = ".ssl"): Promise<string> {

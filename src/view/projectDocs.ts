@@ -75,7 +75,7 @@ import {
 	schemaMarkdownToSql,
 	sqlTablesToMarkdown,
 } from "../shared/sqlSchema";
-import { acceptanceIn, asChecklist, importSummary, ticketsFromJson, ticketsFromTable, type Imported, type ImportedTicket } from "../shared/ticketImport";
+import { criteriaOf, importSummary, ticketsFromJson, ticketsFromTable, type Imported, type ImportedTicket } from "../shared/ticketImport";
 import { parseTemplateFile } from "../shared/templater";
 import { manifestSummary, mergeManifest } from "../shared/manifest";
 import { buildDocNameIndex, docByName, lookupInIndex, namedLink, namesToFollow, withNames } from "../shared/namedLinks";
@@ -691,15 +691,11 @@ export async function importTickets() {
 				for (const tag of ticket.tags ?? []) fresh = addToFrontMatterList(fresh, "tags", tag) ?? fresh;
 				// The developer ticks these as the work is done, so they are made into the list that is ticked. Those from
 				// the description stay in it as well; a column of them is written nowhere else, and comes in whole.
-				const ac = ticket.acceptanceCriteria?.trim() ? asChecklist(ticket.acceptanceCriteria) : acceptanceIn(ticket.description ?? "");
-				if (ac) {
-					const donePlaceholder = /^## What done looks like\r?\n\r?\n- \[ \] What must be true when this is done:[^\r\n]*/m;
-					if (donePlaceholder.test(fresh)) {
-						fresh = fresh.replace(donePlaceholder, () => `## What done looks like\n\n${ac}`);
-					} else {
-						fresh = fresh.replace(/^## What done looks like\r?\n+/m, (m) => `${m}${ac}\n\n`);
-					}
-				}
+				const ac = criteriaOf(ticket);
+				// None asked for: the template's own line would stand as an open task that nobody set, in the counts and for the agent.
+				const donePlaceholder = /^## What done looks like\r?\n\r?\n- \[ \] What must be true when this is done:[^\r\n]*(?:\r?\n)?/m;
+				if (donePlaceholder.test(fresh)) fresh = fresh.replace(donePlaceholder, () => (ac ? `## What done looks like\n\n${ac}\n` : "## What done looks like\n"));
+				else if (ac) fresh = fresh.replace(/^## What done looks like\r?\n+/m, (m) => `${m}${ac}\n\n`);
 				await put(dest, withComments(fresh, ticket.comments ?? []), false);
 				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 				counts.made++;

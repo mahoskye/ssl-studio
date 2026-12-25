@@ -77,7 +77,7 @@ const all = (n: number) => (n === 2 ? "both files" : `all ${n} files`);
  * Follows the files of a rename for as long as they are open. `say` says what was renamed, again when it is redone.
  * `notices` are those that stop being so when it is undone.
  */
-export function followRename({ files: given, from, to, left }: Renamed, say: () => number[]) {
+export function followRename({ files: given, from, to, said }: Renamed, say: () => number[]) {
 	let notices = say();
 	const quoted = from ? `“${from}”` : "The old name";
 	let changed = given.flatMap(({ model, was }): Changed[] => {
@@ -188,7 +188,7 @@ export function followRename({ files: given, from, to, left }: Renamed, say: () 
 	};
 
 	// Where calls were left behind that is said, with the same way to see them all.
-	if (!left?.length) void sayWritten();
+	if (!said.length) void sayWritten();
 
 	for (const each of changed) {
 		const written = each.model.onDidChangeContent((e) => {

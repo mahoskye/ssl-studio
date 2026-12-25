@@ -4,8 +4,6 @@ import { createSignal, createStore, reconcile } from "solid-js";
 import { monaco } from "../editor/monaco";
 import { LEGEND, onSemanticThemeChange, refreshSemanticTokens, translateTokens } from "../editor/semantic";
 import { backend, on } from "../backend";
-import { callsLeft, type CallLeft } from "./callsLeft";
-import type { CallGraphIn } from "../graph/model";
 import { LspClient } from "./client";
 import { applyTextEdits, FORMAT_WHOLE_UP_TO, formattedParts, selectedLines, smallEdits, trimEdit, typedLead } from "./edits";
 import { blockWords, checksQuestion, keywordsOffered, NO_BLOCK_WORDS, outQuestion, underQuestion, type BlockWords } from "../../shared/blockIndent";
@@ -235,8 +233,8 @@ export type Renamed = {
 	/** The old name, as the server gave it; empty when it did not. */
 	from: string;
 	to: string;
-	/** The calls that still ask for the old name. Null when the server could not say. */
-	left: readonly CallLeft[] | null;
+	/** What the server said of it: the calls it left on the old name, and the classes that keep a method of that name. */
+	said: readonly string[];
 };
 
 export class LspSession {
@@ -252,8 +250,10 @@ export class LspSession {
 	capabilities: Record<string, any> = {};
 	/** The style profile's `ssl` settings, sent at start and on change. */
 	sslSettings: () => Record<string, unknown> = () => ({});
-	/** Optional scope-aware style settings lookup for `workspace/configuration` `scopeUri`. */
+	/** The settings of the folder an address is in: the server asks for each folder's (`workspace/configuration`). */
 	sslSettingsForUri?: (uri?: string) => Record<string, unknown>;
+	/** The folder whose style and checks hold for text that is in no file: the active file's. The root without one. */
+	scratchFolder: () => string = () => "";
 	/** Optional provider returning the active workspace's folders for multi-root `initialize.workspaceFolders`. */
 	workspaceFoldersFor?: (root: string) => readonly { path: string; name?: string }[];
 	/** Returns true when `fsPath` belongs to a read-only workspace folder (guards rename & formatting). */
@@ -287,13 +287,11 @@ export class LspSession {
 		this.client.on("window/showMessage", (params: any) => {
 			onServerMsg(params);
 			if (typeof params?.message !== "string" || !params.message.trim()) return;
-			this.onShowMessage(params.message.trim(), levelOf(params));
+			if (this.saidOfRename) this.saidOfRename.push(params.message.trim());
+			else this.onShowMessage(params.message.trim(), levelOf(params));
 		});
 		this.client.onRequest("workspace/configuration", (params) =>
-			(params?.items ?? []).map((item: { scopeUri?: string; section?: string }) => {
-				const ssl = this.sslSettingsForUri ? this.sslSettingsForUri(item.scopeUri) : this.sslSettings();
-				return item.section === "ssl" ? ssl : item.section ? null : { ssl };
-			}),
+			(params?.items ?? []).map((item: { scopeUri?: string; section?: string }) => (item.section === "ssl" ? this.styleOf(item.scopeUri) : null)),
 		);
 		this.client.onRequest("client/registerCapability", () => null);
 		this.client.onRequest("window/workDoneProgress/create", () => null);
@@ -403,13 +401,13 @@ export class LspSession {
 		const workspaceFolders = this.folders.map((f) => ({ uri: monaco.Uri.file(f.path).toString(), name: f.name }));
 		const myEpoch = ++this.epoch;
 		this.readyFlag = false;
-		this.styleSent = wholeStyle(this.sslSettings());
+		this.styleSent = this.rootStyle();
 		this.resetVersions();
 		this.initialized = (async () => {
 			try {
 				const result = await this.client.request("initialize", {
 					processId: null,
-					initializationOptions: { ssl: this.sslSettings() },
+					initializationOptions: { ssl: this.styleSent },
 					rootUri: monaco.Uri.file(root).toString(),
 					workspaceFolders,
 					capabilities: {
@@ -547,7 +545,7 @@ export class LspSession {
 		const given = text;
 		let count = 0;
 		const ending = (SCRATCH_EXT.exec(name)?.[1] ?? ".ssl").toLowerCase();
-		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/fixall-${++this.scratchCount}${ending}`).toString();
+		const uri = monaco.Uri.file(`${this.scratchRoot}/.ssl-studio/fixall-${++this.scratchCount}${ending}`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
 		try {
 			// Asked again while it finds more: of two fixes that touch, the server makes one at a time, and one can
@@ -630,7 +628,7 @@ export class LspSession {
 		if (!this.supports("ssl/lexicalTokens")) return null;
 		const myEpoch = this.epoch;
 		const ending = (SCRATCH_EXT.exec(name)?.[1] ?? ".ssl").toLowerCase();
-		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/lexical-${++this.scratchCount}${ending}`).toString();
+		const uri = monaco.Uri.file(`${this.scratchRoot}/.ssl-studio/lexical-${++this.scratchCount}${ending}`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
 		try {
 			const res = await this.client.request("ssl/lexicalTokens", { textDocument: { uri } });
@@ -644,28 +642,32 @@ export class LspSession {
 	/** Sends a changed style profile; the server re-checks open documents. */
 	configure() {
 		if (!this.readyFlag) return;
-		this.styleSent = wholeStyle(this.sslSettings());
+		this.styleSent = this.rootStyle();
 		this.client.notify("workspace/didChangeConfiguration", { settings: { ssl: this.styleSent } });
 	}
 
-	/** The settings the server has now: those it was started with, or last sent. */
+	/** The settings the server was started with, or last sent: they hold wherever `styleOf` has no other answer. */
 	private styleSent: Record<string, unknown> = {};
 
+	/** The primary folder's, and not the active file's: with one folder no answer of `styleOf` is ever needed. */
+	private rootStyle(): Record<string, unknown> {
+		return wholeStyle(this.sslSettingsForUri && this.root ? this.sslSettingsForUri(monaco.Uri.file(this.root).toString()) : this.sslSettings());
+	}
+
 	/**
-	 * Asks for a format in the style of the folder the document is in. The server has one set of settings, those of
-	 * the active file's folder, and a save of everything formatted each file by them. Where the document's own differ
-	 * they are sent just before the request, and the others put back just after it. The server takes what it is sent
-	 * in order, so all three go at once, and no other request comes between.
+	 * The settings of one folder, or of a document outside every folder, for the server that asks. The whole of them:
+	 * what an answer leaves out, the server takes from those it was sent. And none where they are the same: what is
+	 * sent holds for the very next request, and an answer only from some moment after it, so that a format asked for
+	 * right after a change of style came out in the old one.
 	 */
-	private inStyleOf<T>(uri: string, ask: () => Promise<T>): Promise<T> {
-		const send = (format: unknown) => this.client.notify("workspace/didChangeConfiguration", { settings: { ssl: { format } } });
-		const own = this.sslSettingsForUri && wholeStyle(this.sslSettingsForUri(uri)).format;
-		const now = this.styleSent.format;
-		if (!own || !now || JSON.stringify(own) === JSON.stringify(now)) return ask();
-		send(own);
-		const answer = ask();
-		send(now);
-		return answer;
+	private styleOf(uri?: string): Record<string, unknown> | null {
+		const own = wholeStyle(this.sslSettingsForUri ? this.sslSettingsForUri(uri) : this.sslSettings());
+		return JSON.stringify(own) === JSON.stringify(this.styleSent) ? null : own;
+	}
+
+	/** Where text that is in no file is said to be. */
+	private get scratchRoot(): string {
+		return this.scratchFolder() || this.root;
 	}
 
 	private scratchWaiters = new Map<string, (diagnostics: any[] | null) => void>();
@@ -681,7 +683,7 @@ export class LspSession {
 		await this.ready();
 		const myEpoch = this.epoch;
 		const ending = (SCRATCH_EXT.exec(name)?.[1] ?? ".ssl").toLowerCase();
-		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/scratch-${++this.scratchCount}${ending}`).toString();
+		const uri = monaco.Uri.file(`${this.scratchRoot}/.ssl-studio/scratch-${++this.scratchCount}${ending}`).toString();
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const published = new Promise<any[] | null>((resolve) => {
 			this.scratchWaiters.set(uri, resolve);
@@ -718,7 +720,7 @@ export class LspSession {
 		await this.ready();
 		if (!this.supports("ssl/callGraph")) return [];
 		const myEpoch = this.epoch;
-		const parsedUri = monaco.Uri.file(`${this.root}/.ssl-studio/calls-${++this.scratchCount}.ssl`);
+		const parsedUri = monaco.Uri.file(`${this.scratchRoot}/.ssl-studio/calls-${++this.scratchCount}.ssl`);
 		const uri = parsedUri.toString();
 		const fsPath = parsedUri.fsPath;
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
@@ -746,7 +748,7 @@ export class LspSession {
 		await this.ready();
 		if (!this.supports("ssl/syntaxTree")) return [];
 		const myEpoch = this.epoch;
-		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/tree-${++this.scratchCount}.ssl`).toString();
+		const uri = monaco.Uri.file(`${this.scratchRoot}/.ssl-studio/tree-${++this.scratchCount}.ssl`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
 		try {
 			return (await this.client.request("ssl/syntaxTree", { textDocument: { uri } }))?.nodes ?? [];
@@ -759,7 +761,7 @@ export class LspSession {
 	async scratchSymbols(text: string): Promise<monaco.languages.DocumentSymbol[]> {
 		await this.ready();
 		const myEpoch = this.epoch;
-		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/sym-${++this.scratchCount}.ssl`).toString();
+		const uri = monaco.Uri.file(`${this.scratchRoot}/.ssl-studio/sym-${++this.scratchCount}.ssl`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
 		try {
 			const convert = (s: any): monaco.languages.DocumentSymbol => ({
@@ -803,12 +805,11 @@ export class LspSession {
 		await this.ready();
 		const myEpoch = this.epoch;
 		const ending = (SCRATCH_EXT.exec(name)?.[1] ?? ".ssl").toLowerCase();
-		const baseRoot = folderRoot || this.root;
+		const baseRoot = folderRoot || this.scratchRoot;
 		const uri = monaco.Uri.file(`${baseRoot}/.ssl-studio/format-${++this.scratchCount}${ending}`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
 		try {
-			const ask = () => this.client.request("textDocument/formatting", { textDocument: { uri }, options });
-			const edits = ((await (folderRoot ? this.inStyleOf(uri, ask) : ask())) ?? []) as { range: Range; newText: string }[];
+			const edits = ((await this.client.request("textDocument/formatting", { textDocument: { uri }, options })) ?? []) as { range: Range; newText: string }[];
 			return applyTextEdits(text, edits);
 		} finally {
 			if (this.epoch === myEpoch && this.readyFlag) this.client.notify("textDocument/didClose", { textDocument: { uri } });
@@ -833,7 +834,7 @@ export class LspSession {
 	private async askBlockWords(): Promise<BlockWords> {
 		await this.ready();
 		const myEpoch = this.epoch;
-		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/keywords-${++this.scratchCount}.ssl`).toString();
+		const uri = monaco.Uri.file(`${this.scratchRoot}/.ssl-studio/keywords-${++this.scratchCount}.ssl`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text: ":" } });
 		let words: string[];
 		try {
@@ -1000,9 +1001,20 @@ export class LspSession {
 
 	async request<T = any>(method: string, params: unknown): Promise<T> {
 		await this.ready();
-		const ask = () => this.client.request<T>(method, params);
-		const uri = method === "textDocument/formatting" || method === "textDocument/rangeFormatting" ? (params as any)?.textDocument?.uri : undefined;
-		return uri ? this.inStyleOf(uri, ask) : ask();
+		return this.client.request<T>(method, params);
+	}
+
+	/** What the server says while a rename is asked for. Null at any other time. */
+	private saidOfRename: string[] | null = null;
+
+	/** A rename's edits, and what the server said of it, which it says before it answers. */
+	async rename(params: object): Promise<{ edit: any; said: readonly string[] }> {
+		const said: string[] = (this.saidOfRename = []);
+		try {
+			return { edit: await this.request("textDocument/rename", params), said };
+		} finally {
+			if (this.saidOfRename === said) this.saidOfRename = null;
+		}
 	}
 
 	/** The server's last answer for a document's symbols, by the document and its version. */
@@ -1651,12 +1663,6 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 	});
 	/** The name the server last said a rename is of, and in which document: what the editor's box opened with. */
 	let renaming = { uri: "", name: "" };
-	/**
-	 * The project's calls as they are while the editor's box is open. Asked for then, and not when the name is
-	 * entered: a large project takes the server a second, and the rename would wait for it.
-	 */
-	let callsBefore: Promise<CallGraphIn | null> = Promise.resolve(null);
-	const CALLS_WAIT = 3000;
 	monaco.languages.registerRenameProvider("ssl", {
 		async provideRenameEdits(model, position, newName) {
 			// A reason given back to the editor here goes to its notifications, and this editor's are written to the
@@ -1669,10 +1675,11 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 			const startEpoch = session.currentEpoch;
 			const edits: monaco.languages.IWorkspaceTextEdit[] = [];
 			const from = renaming.uri === model.uri.toString() ? renaming.name : "";
-			// Before the edits are asked for: what is waited for here must not stand between them and the text they are for.
-			const graph = await Promise.race([callsBefore, new Promise<null>((done) => setTimeout(() => done(null), CALLS_WAIT))]);
+			let said: readonly string[] = [];
 			try {
-				const edit: any = await session.request("textDocument/rename", { ...doc(model), position: toPosition(position), newName });
+				const answer = await session.rename({ ...doc(model), position: toPosition(position), newName });
+				const { edit } = answer;
+				said = answer.said;
 				if (model.isDisposed() || session.currentEpoch !== startEpoch) {
 					return refuse("Rename cancelled because the workspace or document changed.");
 				}
@@ -1717,13 +1724,12 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 				return refuse(renameFailure(err));
 			}
 			if (!edits.length) return refuse(renameRefusal(from, newName));
-			const left = callsLeft(graph, from, edits.map((e) => ({ uri: e.resource.toString(), line: e.textEdit.range.startLineNumber - 1, start: e.textEdit.range.startColumn - 1, end: e.textEdit.range.endColumn - 1 })), (uri) => monaco.Uri.parse(uri).toString());
 			// The editor puts the edits in itself, at once when it has them, and tells nobody. It also drops them, if the
 			// rename was given up meanwhile. So what came of them is looked at just after: all of them in, or none.
 			const before = [...new Set(edits.map((e) => monaco.editor.getModel(e.resource)))].map((target) => ({ target, version: target?.getVersionId(), was: target?.getAlternativeVersionId() ?? 0 }));
 			setTimeout(() => {
 				const files = before.flatMap(({ target, version, was }) => (target && !target.isDisposed() && target.getVersionId() !== version ? [{ model: target, was }] : []));
-				if (files.length === before.length) session.onRenamed({ files, from, to: newName, left });
+				if (files.length === before.length) session.onRenamed({ files, from, to: newName, said });
 			});
 			return { edits };
 		},
@@ -1758,7 +1764,6 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 			const range = toRange(result.range ?? result);
 			const text = result.placeholder ?? model.getValueInRange(range);
 			renaming = { uri: model.uri.toString(), name: text };
-			callsBefore = session.request("ssl/callGraph", {}).then((graph) => (Array.isArray(graph?.nodes) && Array.isArray(graph?.edges) ? graph : null), () => null);
 			return { range, text };
 		},
 	});

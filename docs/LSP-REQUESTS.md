@@ -407,8 +407,8 @@ Three standard LSP 3.16 requests implemented in `starlims-lsp` (catalog entries
 `feature.code_actions`, `feature.document_highlight`, `feature.selection_range`)
 and wired capability-gated in SSL Studio, so a server without them degrades
 cleanly. **All three are released in starlims-lsp 0.34.0 (2026-12-15)**
-(mahoskye/starlims-lsp#386). SSL Studio's pinned version is **0.36.0**
-(2026-12-22; 0.34.0 was skipped because its Fix All could change what a
+(mahoskye/starlims-lsp#386). SSL Studio's pinned version is **0.39.0**
+(2026-12-24; 0.34.0 was skipped because its Fix All could change what a
 script does).
 
 | Request | Method | Capability |
@@ -455,8 +455,8 @@ server the first three.
 
 ## What 0.36.0 changed (2026-12-22)
 
-SSL Studio pins `starlims-lsp` **0.36.0**, syncs `ssl.tmLanguage.json` from
-`ssl-style-guide` `schema-v1.12.0` (`ssl-mcp-server` 1.19.0), and adds live
+SSL Studio pinned `starlims-lsp` 0.36.0, synced `ssl.tmLanguage.json` from
+`ssl-style-guide` `schema-v1.12.0` (`ssl-mcp-server` 1.19.0), and added live
 contract checks in `test/lsp036Answers.test.ts`.
 
 - **Eight new diagnostic codes** (6 compile errors: `missing_semicolon`,
@@ -487,7 +487,53 @@ contract checks in `test/lsp036Answers.test.ts`.
   inline-code bodies stay verbatim across formatting, checks, and navigation,
   and large-file formatting/symbol/code-action paths run in linear time.
 
+## What 0.37.0 to 0.39.0 changed (2026-12-24)
+
+SSL Studio pins `starlims-lsp` **0.39.0**. Every request made so far is answered.
+`test/lsp039Answers.test.ts` asks the pinned server each of them.
+
+| Request | Issue | Since |
+| --- | --- | --- |
+| L17 to L19 | #399 to #401 | 0.37.0 |
+| L20 to L24 | #402 to #406 | 0.37.0 |
+| L25 | #410 | 0.38.0 |
+| L27 | #411 | 0.38.0 |
+
+What the IDE did about it:
+
+- **Settings go by folder at the server.** The server asks for each folder's, and
+  the answer goes over what it was sent. The IDE sends the primary folder's
+  settings, and answers for the folders whose own differ, with all of them: what
+  an answer leaves out would be the primary folder's. Sending another style just
+  before a format, and the first one back after it, is gone. So is the check of
+  one folder's file by the active folder's rules.
+- **An answer is not in force at once.** In a trial, 364 of 400 formats asked for
+  right after the answer still came in the old style. What is sent is in force
+  for the next request. So a folder that has the primary folder's style gets no
+  answer of its own, and with one folder there is nothing to wait for.
+- **The server says which calls a rename left,** once, with `Show them`. The IDE's
+  own count from the call graph is gone: it said the same a second time, and took
+  a `DoProc` of that name in a script with no `:INCLUDE` for a call left behind.
+- **Three checks can be turned on** in the style profile: undeclared variables,
+  `?Name?` in SQL with no such variable, and calls to scripts that are not in the
+  workspace. All are off by default.
+- **Code a model wrote still gets the strict check** in a process of its own. The
+  settings are the user's, for their own code, and a model's is judged whether
+  they are on or off.
+- **Four new codes have a repair hint** (`src/shared/sslStarterPack.ts`):
+  `sql_values_misplaced`, `bare_keyword_statement`,
+  `datasource_sql_colon_placeholder` and `unknown_script`.
+
+Two things stay as they are, by the server's design:
+
+- `F2` on the name in `DoProc("MaxDays")` finds nothing to rename. The rename is
+  made at the procedure, where `F12` leads.
+- A call on an object whose class nothing settles (`oGiven:Title()` on a
+  parameter) is left on the old name and named in the message.
+
 ## Asked on 2026-12-23: L17 to L19
+
+**Answered in 0.37.0.** "Now" below is 0.36.0.
 
 Three gaps that the open P2 findings rest on ([FINDINGS](qa/FINDINGS.md)).
 Each was asked of the pinned 0.36.0 directly on 2026-12-23 and filed there the
@@ -531,6 +577,8 @@ A class has `:PROCEDURE Area;`, and another of its methods returns
 
 ## Asked on 2026-12-24: L20 to L24
 
+**Answered in 0.37.0.** "Now" below is 0.36.0.
+
 Five gaps met while a local model wrote SSL for a day. Each was asked of the
 pinned 0.36.0, and what the code does was seen in the SSL runner. Filed there
 the same day: L20 as mahoskye/starlims-lsp#402, L21 as #403, L22 as #404, L23
@@ -548,8 +596,6 @@ as #405, L24 as #406.
 - **Now:** `EXITFOR;`, `LOOP;` and `RETURN;` read as variables. Only the strict
   check says so, as `undeclared_variable`.
 - **Wanted:** a finding of its own, on by default, with a fix.
-- **Until then:** code a model wrote is judged with the strict check
-  (`src/view/lsp/strict.ts`).
 
 ### L22: an `ExecFunction` target that is not there
 
@@ -569,3 +615,34 @@ as #405, L24 as #406.
 - **Now:** `:AND.` is an "Unknown token", and `comment_swallows_code` has no fix.
 - **Wanted:** a finding that names the operator, with a fix; and a fix, never
   part of Fix All, that ends the comment after its `*/`.
+
+## Asked on 2026-12-24: L25 and L27
+
+**Answered in 0.38.0,** and L25 in full in 0.39.0. "Now" below is 0.36.0.
+
+From the first working days ([qa/WORKDAY.md](qa/WORKDAY.md)), seen against the
+bundled 0.36.0 and tried again on 0.37.0 before they were filed: L25 as
+mahoskye/starlims-lsp#410, L27 as #411.
+
+### L25: a `:name` in the SQL of a data source
+
+- **Now:** `WHERE SECTION_CODE = :sSection` in a SQL `.ds` whose header has
+  `sSection` gives no finding. The style guide asks for `@sSection` on every
+  database.
+- **Wanted:** a finding that names the marker, with a fix.
+
+### L26: the last error used as text (not asked)
+
+- It was to be a finding where `GetLastSSLError()` goes to a parameter that is
+  described as a string. Run in the SSL runner on 2026-12-24, that works: the
+  error is raised again, joined to a text and saved with its description. There
+  is nothing to report.
+
+### L27: a comment with both endings
+
+- **Now:** `/* Get the rows; */` gives `comment_text_after_terminator`, whose
+  message says to remove the `;`. What is left is `/* Get the rows */`, which
+  swallows the next line. The agent wrote nine such comments in one file. The
+  only action offered is to suppress the finding.
+- **Wanted:** where only the `*/` is stranded, a message that says so, and a fix
+  that takes it away.

@@ -237,11 +237,13 @@ describe("a plan doc that assumed something (ADR 0073)", () => {
 
 describe("the language server's strict check", () => {
 	const server = process.env.STARLIMS_LSP || join(import.meta.dir, "..", "vendor", `starlims-lsp${process.platform === "win32" ? ".exe" : ""}`);
+	const run = (line: string) => `:PROCEDURE Run;\n:PARAMETERS sLab;\n:DECLARE aRows;\n${line}\n:RETURN {aRows, sLab};\n:ENDPROC;\n`;
 	const loop = (last: string) => `:PROCEDURE FirstLate;\n:PARAMETERS aDays;\n:DECLARE i, nFirst;\nnFirst := 0;\n:FOR i := 1 :TO ALen(aDays);\n:IF aDays[i] < 0;\nnFirst := i;\n${last}\n:ENDIF;\n:NEXT;\n:RETURN nFirst;\n:ENDPROC;\n`;
 
-	test("names a keyword written without its colon, which the editor's check passes", async () => {
-		const found = await strictFindings(server, loop("EXITFOR;"));
-		expect(found).toEqual([{ code: "undeclared_variable", severity: 2, message: "Variable 'EXITFOR' is not declared", line: 8 }]);
+	test("names a variable that nothing declares and a ?marker? with no such name, which the editor's check passes", async () => {
+		const found = await strictFindings(server, run('aRows := SQLExecute("SELECT A FROM T WHERE LAB = ?sLabb?", sConn);'));
+		expect(found?.map((d) => [d.code, d.line]).sort()).toEqual([["invalid_sql_param", 4], ["undeclared_variable", 4]]);
+		expect(await strictFindings(server, run('aRows := SQLExecute("SELECT A FROM T WHERE LAB = ?sLab?");'))).toEqual([]);
 		expect(await strictFindings(server, loop(":EXITFOR;"))).toEqual([]);
 	});
 
@@ -295,6 +297,8 @@ describe("what a question is told of the project", () => {
 	test("the scripts there are, those beside the open one first, as many as fit", () => {
 		const paths = ["src/A/One.ssl", "src/B/Two.ssl", "src/B/Three.ds"];
 		expect(scriptsSaid(paths, "src/B/Two.ssl", 1000).split("\n").slice(1)).toEqual(["- src/B/Three.ds", "- src/B/Two.ssl", "- src/A/One.ssl"]);
+		// In a new project a model searched for scripts to go by, a dozen times over.
+		expect(scriptsSaid([], "", 1000)).toContain("NO SCRIPTS YET");
 		expect(scriptsSaid(paths, "src/B/Two.ssl", 40)).toEndWith("- src/B/Two.ssl\n- … and 1 more, not listed");
 	});
 

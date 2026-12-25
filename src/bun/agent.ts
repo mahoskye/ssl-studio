@@ -1581,6 +1581,8 @@ export class Agent implements AgentRuntime {
 				throw new Error("A request is already in progress on this session.");
 			}
 			this.activeSessions.set(sessionID, turnLock);
+			// At each question and not only the first: a follow-up was told "No question is out" at every file it touched.
+			if (input.editorTools && !input.automation) this.editorSessions.add(sessionID);
 			lockedSessionID = sessionID;
 		}
 		const ensureTurnStillValid = (stage: string) => {

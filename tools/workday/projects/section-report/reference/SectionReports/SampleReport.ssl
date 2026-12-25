@@ -1,0 +1,96 @@
+/* The proof that the checks can be passed. No developer of a day is shown it;
+
+:PROCEDURE Build;
+	:PARAMETERS sUser, sSection;
+	:DECLARE aAnswer;
+
+	aAnswer := DoProc("Lists", {sUser, sSection});
+	:RETURN aAnswer;
+:ENDPROC;
+
+:PROCEDURE Lists;
+	:PARAMETERS sUser, sSection;
+	:DEFAULT sSection, "";
+	:DECLARE aAll, aExpired, aExpiring, aRow, aRows, aSections, dDay, dNow, nIndex, nRow;
+
+	aSections := LSelect1("SELECT SECTION_CODE FROM SECTION_HEADS WHERE USER_NAME = ? AND ACTIVE = 'Y' ORDER BY SECTION_CODE",, {sUser});
+	:IF Empty(aSections);
+		:RETURN {.F., {"NOT_A_HEAD", "The user is not the head of a section."}};
+	:ENDIF;
+	:IF .NOT. Empty(sSection);
+		aSections := LSelect1("SELECT SECTION_CODE FROM SECTION_HEADS WHERE USER_NAME = ? AND ACTIVE = 'Y' AND SECTION_CODE = ?",, {sUser, sSection});
+		:IF Empty(aSections);
+			:RETURN {.F., {"NOT_YOUR_SECTION", "The user is not the head of that section."}};
+		:ENDIF;
+	:ENDIF;
+
+	aAll := {};
+	aExpired := {};
+	aExpiring := {};
+	dNow := Now();
+	dDay := DateAdd(dNow, 24, "hour");
+	:FOR nIndex := 1 :TO ALen(aSections);
+		aRows := RunDS("SectionReports.SectionSamples", {aSections[nIndex][1]}, .T.);
+		:FOR nRow := 1 :TO ALen(aRows);
+			aRow := {aSections[nIndex][1], aRows[nRow][1], aRows[nRow][2], aRows[nRow][3], aRows[nRow][4]};
+			AAdd(aAll, aRow);
+			:IF .NOT. Empty(aRow[5]) .AND. aRow[3] != "DISPOSED" .AND. aRow[3] != "CONSUMED";
+				:IF aRow[5] <= dNow;
+					AAdd(aExpired, aRow);
+				:ELSE;
+					:IF aRow[5] <= dDay;
+						AAdd(aExpiring, aRow);
+					:ENDIF;
+				:ENDIF;
+			:ENDIF;
+		:NEXT;
+	:NEXT;
+
+	:RETURN {.T., {aAll, aExpired, aExpiring}};
+:ENDPROC;
+
+:PROCEDURE AsCsv;
+	:PARAMETERS sUser, sSection;
+	:DECLARE aAnswer, aNames, aRow, nIndex, nRow, sEnd, sText, sWhat;
+
+	aAnswer := DoProc("Lists", {sUser, sSection});
+	:IF .NOT. aAnswer[1];
+		:RETURN aAnswer;
+	:ENDIF;
+
+	sEnd := Chr(13) + Chr(10);
+	aNames := {"Samples", "Expired", "Expiring"};
+	sText := "List,Section,Sample,Description,Status,Start,Expires" + sEnd;
+	:FOR nIndex := 1 :TO 3;
+		:FOR nRow := 1 :TO ALen(aAnswer[2][nIndex]);
+			aRow := aAnswer[2][nIndex][nRow];
+			sWhat := LSearch("SELECT DESCRIPTION FROM SAMPLES WHERE SAMPLE_ID = ?", "",, {aRow[2]});
+			sText += aNames[nIndex] + "," + aRow[1] + "," + aRow[2] + "," + DoProc("Quoted", {sWhat}) + "," + aRow[3] + "," + DoProc("Written", {aRow[4]}) + "," + DoProc("Written", {aRow[5]}) + sEnd;
+		:NEXT;
+	:NEXT;
+
+	:RETURN {.T., sText};
+:ENDPROC;
+
+:PROCEDURE Written;
+	:PARAMETERS dDay;
+
+	:IF Empty(dDay);
+		:RETURN "";
+	:ENDIF;
+
+	:RETURN DateToString(dDay, "yyyy-MM-dd HH:mm");
+:ENDPROC;
+
+:PROCEDURE Quoted;
+	:PARAMETERS sText;
+
+	:IF Empty(sText);
+		:RETURN "";
+	:ENDIF;
+	:IF At(",", sText) > 0 .OR. At('"', sText) > 0 .OR. At(Chr(10), sText) > 0 .OR. At(Chr(13), sText) > 0;
+		:RETURN '"' + StrTran(sText, '"', '""') + '"';
+	:ENDIF;
+
+	:RETURN sText;
+:ENDPROC;

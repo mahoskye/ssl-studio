@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { flush } from "solid-js";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1660,10 +1660,12 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 	});
 
 	/** A session of its own with the real server behind it, for what is more than one request. */
-	const realSession = async (settings: object = {}) => {
+	const realSession = async (settings: object = {}, folders?: string[]) => {
 		const { LspSession } = await import("../src/view/lsp/session");
-		const own = formatter(pinned!, settings);
 		const s = new LspSession();
+		// The session's own answer to the server's question, which goes with the client that is put aside below.
+		const answer = (s as any).client.requestHandlers.get("workspace/configuration");
+		const own = formatter(pinned!, settings, "file:///ws", folders && { folders, answer });
 		const capabilities = await own.capabilities();
 		Object.assign(s as any, { client: { request: own.ask, notify: own.tell }, initialized: Promise.resolve(), readyFlag: true, root: "/ws", capabilities });
 		return { s, own };
@@ -1761,11 +1763,13 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 		}
 	});
 
-	test("a file is formatted in the style of its own folder, and the next one in the active folder's again", async () => {
-		const { s, own } = await realSession();
+	test("a file is formatted in the style of its own folder, whichever folder the active file is in", async () => {
+		const { s, own } = await realSession({}, ["file:///ws/one", "file:///ws/two"]);
 		try {
-			s.sslSettings = () => ({ format: { indentStyle: "tab" } });
-			s.sslSettingsForUri = (of) => (of?.includes("/ws/two/") ? { format: { indentStyle: "space", indentSize: 2 } } : s.sslSettings());
+			s.setRoot("/ws/one");
+			// The active file is in the second folder, and only the first asks for unused variables.
+			s.sslSettings = () => ({ format: { indentStyle: "space", indentSize: 2 } });
+			s.sslSettingsForUri = (of) => (of?.includes("/ws/two") ? s.sslSettings() : { format: { indentStyle: "tab" }, diagnostics: { unusedVariables: true } });
 			s.configure();
 			const text = ":PROCEDURE Run;\n:RETURN 1;\n:ENDPROC;\n";
 			for (const folder of ["one", "two"]) await own.open(`file:///ws/${folder}/Run.ssl`, text);
@@ -1773,10 +1777,38 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 				const edits = await s.request("textDocument/formatting", { textDocument: { uri: `file:///ws/${folder}/Run.ssl` }, options: { tabSize: 4, insertSpaces: false } });
 				return /\n(\s*):RETURN/.exec(applyTextEdits(text, edits ?? []))![1];
 			};
+			// The server asks for each folder's own, and has the answer a moment later.
+			for (let i = 0; i < 100 && (await indent("two")) !== "  "; i++) await Bun.sleep(20);
 			// All at once, as Save All does it, and text that is in no editor (Copy for Designer).
 			expect(await Promise.all([indent("one"), indent("two"), indent("one"), indent("two")])).toEqual(["\t", "  ", "\t", "  "]);
 			expect(await s.formatText(text, { tabSize: 4, insertSpaces: false }, "Run.ssl", "/ws/two")).toContain("\n  :RETURN");
 			expect(await s.formatText(text, { tabSize: 4, insertSpaces: false }, "Run.ssl", "/ws/one")).toContain("\n\t:RETURN");
+
+			// The checks go by the folder too, and nothing of the first folder's holds in the second.
+			const found = new Map<string, string[]>();
+			own.hear((method, params) => method === "textDocument/publishDiagnostics" && found.set(params.uri, params.diagnostics.map((d: any) => d.code)));
+			const unused = text.replace(":RETURN", ":DECLARE nSpare;\n:RETURN");
+			for (const folder of ["one", "two"]) await own.open(`file:///ws/${folder}/Two.ssl`, unused);
+			for (let i = 0; i < 100 && found.size < 2; i++) await Bun.sleep(20);
+			expect(["one", "two"].map((folder) => found.get(`file:///ws/${folder}/Two.ssl`))).toEqual([["unused_variable"], []]);
+		} finally {
+			own.stop();
+		}
+	});
+
+	test("a format asked for right after the style was changed is in the new style", async () => {
+		const { s, own } = await realSession({}, ["file:///ws"]);
+		try {
+			const text = ":PROCEDURE Run;\n:RETURN 1;\n:ENDPROC;\n";
+			let size = 0;
+			s.sslSettings = () => ({ format: { indentStyle: "space", indentSize: size } });
+			s.sslSettingsForUri = () => s.sslSettings();
+			// Twenty changes, without a wait: an answer to the server's question comes too late for nearly every one.
+			for (let i = 0; i < 20; i++) {
+				size = 1 + (i % 8);
+				s.configure();
+				expect(/\n( *):RETURN/.exec(await s.formatText(text, { tabSize: 4, insertSpaces: false }))![1]).toHaveLength(size);
+			}
 		} finally {
 			own.stop();
 		}
@@ -1830,30 +1862,45 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 		}
 	});
 
-	// The server leaves both of these on the old name (its catalog/features/rename.md). When it no longer does, this fails:
-	// then the edits are more, and there is less to say.
-	test("a rename tells of the calls it did not reach: through an :INCLUDE, and through Me", async () => {
+	test("a rename takes the calls through :INCLUDE and of a method with it, and hands on what the server says of the rest", async () => {
 		const { session: shared } = await import("../src/view/lsp/session");
 		const texts = {
-			"file:///ws/Dates/Limits.ssl": ":PROCEDURE MaxDays;\n	:RETURN 730;\n:ENDPROC;\n",
-			"file:///ws/Dates/Walk.ssl": ':INCLUDE Dates.Limits;\n\n:PROCEDURE Walk;\n	:RETURN DoProc("MaxDays");\n:ENDPROC;\n',
+			"Dates/Limits.ssl": ":PROCEDURE MaxDays;\n	:RETURN 730;\n:ENDPROC;\n",
+			"Dates/Walk.ssl": ':INCLUDE Dates.Limits;\n\n:PROCEDURE Walk;\n	:RETURN DoProc("MaxDays");\n:ENDPROC;\n',
 			// Its own procedure of that name, and its own call of it: nothing to do with the rename.
-			"file:///ws/Dates/Other.ssl": ':PROCEDURE MaxDays;\n	:RETURN 1;\n:ENDPROC;\n\n:PROCEDURE Use;\n	:RETURN DoProc("MaxDays");\n:ENDPROC;\n',
-			"file:///ws/Dates/Rule.ssl": ':CLASS Rule;\n\n:PROCEDURE Title;\n	:RETURN "Routine";\n:ENDPROC;\n\n:PROCEDURE Describe;\n	:RETURN Me:Title();\n:ENDPROC;\n',
+			"Dates/Other.ssl": ':PROCEDURE MaxDays;\n	:RETURN 1;\n:ENDPROC;\n\n:PROCEDURE Use;\n	:RETURN DoProc("MaxDays");\n:ENDPROC;\n',
+			"Dates/Rule.ssl": ':CLASS Rule;\n\n:PROCEDURE Title;\n	:RETURN "Routine";\n:ENDPROC;\n\n:PROCEDURE Describe;\n	:RETURN Me:Title();\n:ENDPROC;\n',
+			// Whose object it is given, nothing here says.
+			"Dates/Given.ssl": ":PROCEDURE Given;\n	:PARAMETERS oRule;\n	:RETURN oRule:Title();\n:ENDPROC;\n",
 		};
+		// On disk: the server finds a script that is included, or a class, in the folder it was given. The "~" is one that
+		// the editor and Bun write differently in an address, as in a short Windows name (RUNNER~1): the editor's counts.
+		const root = mkdtempSync(join(tmpdir(), "ssl-rename~1-"));
+		const address = (name: string) => MockUri.parse(pathToFileURL(join(root, name)).href).toString();
+		mkdirSync(join(root, "Dates"));
+		for (const [each, text] of Object.entries(texts)) writeFileSync(join(root, each), text);
+		const own = formatter(pinned!, {}, pathToFileURL(root).href);
+		for (let i = 0; i < 100 && (await own.ask("ssl/callGraph", {})).indexing; i++) await Bun.sleep(20);
 		const models = new Map<string, any>();
-		for (const [each, text] of Object.entries(texts)) {
-			await lsp!.open(each, text);
+		for (const [name, text] of Object.entries(texts)) {
+			const each = address(name);
+			await own.open(each, text);
 			const made = makeFakeModel(text, each);
 			made.versions = 1;
 			made.getVersionId = made.getAlternativeVersionId = () => made.versions;
 			models.set(each, made);
 		}
+		const request = shared.request;
+		(shared as any).request = own.ask;
 		const told: any[] = [];
 		const was = shared.onRenamed;
 		shared.onRenamed = (rename) => told.push(rename);
+		const shown: string[] = [];
+		const show = shared.onShowMessage;
+		shared.onShowMessage = (message) => shown.push(message);
+		own.hear((method, params) => method === "window/showMessage" && (shared as any).client.receive(JSON.stringify({ jsonrpc: "2.0", method, params })));
 		const rename = async (file: string, lineNumber: number, to: string) => {
-			const of = models.get(file);
+			const of = models.get(address(file));
 			const where = { lineNumber, column: 13 };
 			await providers.Rename.resolveRenameLocation(of, where);
 			const { edits } = await providers.Rename.provideRenameEdits(of, where, to);
@@ -1862,15 +1909,21 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 			return edits.length;
 		};
 		try {
-			expect(await rename("file:///ws/Dates/Limits.ssl", 1, "WalkLimit")).toBe(1);
-			expect(told.pop()).toMatchObject({ from: "MaxDays", to: "WalkLimit", left: [{ uri: "file:///ws/Dates/Walk.ssl", line: 3 }] });
-			expect(await rename("file:///ws/Dates/Rule.ssl", 3, "Heading")).toBe(1);
-			expect(told.pop()).toMatchObject({ from: "Title", to: "Heading", left: [{ uri: "file:///ws/Dates/Rule.ssl", line: 7 }] });
-			// One that has nobody else to call it leaves nothing.
-			expect(await rename("file:///ws/Dates/Walk.ssl", 3, "Stroll")).toBe(1);
-			expect(told.pop().left).toEqual([]);
+			expect(await rename("Dates/Limits.ssl", 1, "WalkLimit")).toBe(2);
+			expect(told.pop()).toMatchObject({ from: "MaxDays", to: "WalkLimit", said: [] });
+			expect(await rename("Dates/Rule.ssl", 3, "Heading")).toBe(2);
+			const { from, said } = told.pop();
+			expect([from, said.length]).toEqual(["Title", 1]);
+			expect(said[0]).toContain("Rename left 1 call of Title");
+			expect(said[0]).toContain("Dates/Given.ssl");
+			// It is said with the rename, and not a second time by itself.
+			expect(shown).toEqual([]);
 		} finally {
+			(shared as any).request = request;
+			own.stop();
+			rmSync(root, { recursive: true, force: true });
 			shared.onRenamed = was;
+			shared.onShowMessage = show;
 			for (const each of models.values()) each.dispose();
 		}
 	});

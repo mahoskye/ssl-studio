@@ -121,6 +121,9 @@ export function acceptanceIn(description: string): string {
 	return last ? asChecklist(lines.slice(head + 1, last + 1).join("\n")) : "";
 }
 
+/** What a ticket of an export lists as done, as a list to tick: its own column of it, or else what its description says. */
+export const criteriaOf = (ticket: ImportedTicket): string => (ticket.acceptanceCriteria?.trim() ? asChecklist(ticket.acceptanceCriteria) : acceptanceIn(ticket.description ?? ""));
+
 export type ImportedTicket = {
 	key: string;
 	title: string;

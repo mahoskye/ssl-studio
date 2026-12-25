@@ -1245,6 +1245,31 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		expect(state.messages.at(-1)?.text).toContain("“New script…” makes one");
 	});
 
+	test("[REQ-09] an imported ticket that says nothing of when it is done has no task that nobody asked for", async () => {
+		const files: Record<string, string> = {
+			"export.csv": 'Issue key,Summary,Status,Description\nEPIC-1,The whole of it,To Do,Bring it in.\nEPIC-2,A part,To Do,"Do it.\n\nh3. Acceptance criteria\n* It is there"\n',
+		};
+		askHandler = async () => `${ROOT}/export.csv`;
+		chooseHandler = async (_message, choices) => choices!.find((c: any) => /folder/.test(String(c))) ?? choices![0];
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0]).replace(`${ROOT}/`, "");
+				if (method === "docs") return [];
+				if (method === "read" && path in files) return { binary: false, text: files[path] };
+				if (method === "write") return ((files[path] = String(args[1])), { mtime: 1 });
+				return null;
+			},
+			async () => {
+				await viewDocs.importTickets();
+			},
+		);
+		const text = (key: string) => Object.entries(files).find(([path]) => path.endsWith(`${key}.md`))![1];
+		// It counted as 0 of 1 done, and went to the agent as something the epic asks.
+		expect(text("EPIC-1")).toContain("## What done looks like\n\n## Notes");
+		expect(text("EPIC-1")).not.toContain("- [ ]");
+		expect(text("EPIC-2")).toContain("## What done looks like\n\n- [ ] It is there\n\n## Notes");
+	});
+
 	test("[REQ-09] a ticket that is here is not changed by an import until its difference was shown and taken", async () => {
 		const { closeReview, currentReviewSync } = await import("../src/view/editor/Review");
 		const text = (key: string, status: string, asked = "Asked.") => `---\nticket: ${key}\ntitle: ${key}\nstatus: ${status}\n---\n\n# ${key}: ${key}\n\n## What is asked\n\n${asked}\n`;

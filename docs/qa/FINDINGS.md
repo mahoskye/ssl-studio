@@ -15,29 +15,6 @@ None open.
 
 ## P2
 
-- **A rename does not reach every call.** `starlims-lsp` 0.36.0 now renames
-  `:INCLUDE` callers from the procedure definition, but leaves class methods
-  called through `Me:` or `Base:` on the old name (`catalog/features/rename.md`
-  there). The app says how many are left and shows them, but they are still
-  changed by hand. A method called on a variable (`oRule:DueDate()`) is in
-  neither the rename nor the count. Asked for as
-  [L18](../LSP-REQUESTS.md#asked-on-2026-12-23-l17-to-l19)
-  (mahoskye/starlims-lsp#400).
-  *Seen by: app and server, 2026-12-23.*
-- **Calls through `:INCLUDE` do not follow, list references, graph, or rename
-  from the call site.** In `starlims-lsp` 0.36.0, `DoProc("MaxWalkDays")` in a
-  script with `:INCLUDE DueDates.DueDateConstants;` says no definition on `F12`
-  and nothing to rename on `F2`; `Shift+F12` on the definition omits `:INCLUDE`
-  callers, and the call graph lists those `:INCLUDE` targets under
-  `(unresolved)`. It is for the server to mend: `:INCLUDE` resolution is SSL
-  (ADR 0003). Asked for as L17 in the same place (mahoskye/starlims-lsp#399).
-  *Seen by: report and server, 2026-12-23.*
-- **Problems of another folder's file go by the active folder's rules.** In a
-  workspace of several folders with different styles, the server checks every
-  open file by one set of settings. Formatting no longer does this. Asked for
-  as L19 in the same place (mahoskye/starlims-lsp#401).
-  *Seen by: server and its code, 2026-12-23.*
-
 - **Once, a start on Linux hung and the whole desktop with it.** The pointer
   moved and nothing answered for seven minutes, until the app was stopped. Its
   log ends at "GlobalShortcut event loop failed to initialize", before there
@@ -49,6 +26,29 @@ None open.
 
 ## P3
 
+- **Opening a document puts the terminal away.** The bottom panel is remembered for
+  code and for documents apart ([ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md)),
+  so `README.md` after a script closes it. Once, a command meant for the shell was
+  typed into the document, after a click that had missed. It was decided so, and is
+  for the user to change.
+  *Seen by: app, 2026-12-24.*
+- **`#END` in an imported ticket becomes a tag.** The ticket quotes the last line of
+  a file, and the Tags section then lists `#END`. A word after `#` in a text of the
+  ticket system is no tag of this project.
+  *Seen by: app, 2026-12-24.*
+- **Right after "Import tickets", the Docs panel asks for a folder index,** and later
+  says that one is out of sync. Nothing is wrong: the app itself has just written the
+  folders. That catalogs wait for a click is decided
+  ([ADR 0031](../adr/0031-manual-catalog-reconciliation.md)), that an import of the
+  app's own does too is not.
+  *Seen by: app, 2026-12-24.*
+- **A ticket marked done jumps away under the pointer.** With the list sorted by
+  status, the next row clicked is another ticket.
+  *Seen by: app, 2026-12-24.*
+- **`Ctrl+End` in a table of the Live view stays in its cell.** Pressed after a
+  click that happened to land in a table, it does not go to the document's end,
+  and a pasted note of several lines becomes one cell's text.
+  *Seen by: app, 2026-12-24.*
 - **The window is white for some 0.7 s as it opens on Windows,** also in a dark
   theme, while the system's browser part starts. After that the app draws its
   frame in the last colours. The framework has no setting for the colour.

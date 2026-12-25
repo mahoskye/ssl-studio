@@ -37,6 +37,8 @@ import {
 	cancelForm,
 	chatSessionEpoch,
 	chooseModel,
+	checkedTurnLevel,
+	modelListed,
 	chooseReasoningVariant,
 	clearEntries,
 	clearSavedThreads,
@@ -258,6 +260,44 @@ const [agentCtx, setAgentCtx] = createStore<AgentContextState>({
 	attachedSkills: [],
 	activeCustomAgent: null,
 });
+/** What goes along as the person had it, while a draft of the app's own (bring the indexes up to date, build a step) asks for less. */
+let lent: { opening: string; before: AgentContextState; selection: boolean; made: AgentContextState } | null = null;
+
+/** Leaves out all that would go along, for one draft of the app's own. `add` puts in what that draft needs. */
+export function lendContext(text: string, add: () => void) {
+	const { before, selection } = lent ?? { before: snapshot(agentCtx), selection: untrack(withSelection) };
+	setWithSelection(false);
+	setAgentCtx((s) => {
+		s.pickedTicket = "";
+		s.withDiagnostics = false;
+		s.withSchema = false;
+		s.withRefTables = false;
+		s.withRegistries = false;
+		s.withState = false;
+		s.withGitDiff = false;
+		s.withGoverningDocs = false;
+		s.attachedFiles = [];
+		s.attachedSkills = [];
+		s.activeCustomAgent = null;
+	});
+	add();
+	lent = { opening: text.trim().slice(0, 60), before, selection, made: JSON.parse(JSON.stringify(snapshot(agentCtx))) };
+}
+
+/**
+ * The person writes something else, or the draft was sent (`text` left out): what they had goes along again. Without it
+ * a click on "Agent" by the indexes left every later question without its ticket, and nothing said so. What they have
+ * changed since is theirs, and stays.
+ */
+export function contextBack(text?: string) {
+	if (!lent || (text !== undefined && (!text.trim() || text.includes(lent.opening)))) return;
+	const { before, selection, made } = lent;
+	lent = null;
+	const now = snapshot(agentCtx);
+	const theirs = (Object.keys(now) as (keyof AgentContextState)[]).filter((k) => JSON.stringify(now[k]) !== JSON.stringify(made[k]));
+	if (!untrack(withSelection)) setWithSelection(selection);
+	setAgentCtx((s) => void Object.assign(s, before, { root: s.root }, Object.fromEntries(theirs.map((k) => [k, now[k]]))));
+}
 type RuntimeSkillItem = { id: string; name: string; description?: string; path?: string };
 const [runtimeAgents, setRuntimeAgents] = createSignal<AgentRuntimeAgentInfo[]>([]);
 const [runtimeSkills, setRuntimeSkills] = createSignal<RuntimeSkillItem[]>([]);
@@ -534,6 +574,7 @@ onWorkspaceFullReset(() => {
 	setPreparing(false);
 	setPendingDraft(null);
 	setActiveReplyIndex(undefined);
+	lent = null;
 	setDraft("");
 	setWithSelection(true);
 	setPersonaModelHint("");
@@ -1206,7 +1247,7 @@ async function prepareContextDelta(
 
 	// 3c. Which scripts there are, by path. Asked for a handover or a plan, a model otherwise names scripts nobody wrote.
 	const codeFiles = root ? await backend.catalogFiles("code").catch(() => null) : null;
-	if (codeFiles?.length) addSlice("scripts", `${codeFiles.length} script ${codeFiles.length === 1 ? "name" : "names"}`, scriptsSaid(codeFiles.map((path) => relativeTo(root, path).replace(/\\/g, "/")), activeDocNow ? relativeTo(root, activeDocNow.path).replace(/\\/g, "/") : "", room(SCRIPT_NAMES_CHARS, budget)));
+	if (codeFiles) addSlice("scripts", codeFiles.length ? `${codeFiles.length} script ${codeFiles.length === 1 ? "name" : "names"}` : "no scripts yet", scriptsSaid(codeFiles.map((path) => relativeTo(root, path).replace(/\\/g, "/")), activeDocNow ? relativeTo(root, activeDocNow.path).replace(/\\/g, "/") : "", room(SCRIPT_NAMES_CHARS, budget)));
 
 	// 4. Project Registries (unified across Turn 1 and Turn 2+: ticket-filtered rows when a ticket is active!).
 	if (workOpts.includeRegistries) {
@@ -1227,13 +1268,12 @@ async function prepareContextDelta(
 		}
 	}
 
-	// 6. What SSL is and is not, once in a conversation about SSL: Tidy and the builds say it, and without it a chat
-	// answers in calls SSL does not have. Last, so that it never takes the room of what the user chose to send. A project
-	// with the starter pack's rule already sends the same.
-	if (activeDocNow && !activeDocNow.binary && !activeDocNow.model.isDisposed() && activeDocNow.model.getLanguageId() === "ssl") {
-		const known = matchingRules.some((r) => /ssl-language-essentials/i.test(r.id));
-		addSlice("ssl-essentials", known ? "script layout" : "SSL essentials", known ? sslLayout() : `${SSL_ESSENTIALS_GUARDRAIL}\n\n${sslLayout()}`);
-	}
+	// 6. What SSL is and is not, once in a conversation: Tidy and the builds say it, and without it a chat answers in calls
+	// SSL does not have. Whatever is in front: asked from a ticket, or with nothing open, a model that was told "a script"
+	// wrote Visual Basic. Last, so that it never takes the room of what the user chose to send. A project with the starter
+	// pack's rule already sends the same.
+	const known = matchingRules.some((r) => /ssl-language-essentials/i.test(r.id));
+	addSlice("ssl-essentials", known ? "script layout" : "SSL essentials", known ? sslLayout() : `${SSL_ESSENTIALS_GUARDRAIL}\n\n${sslLayout()}`);
 
 	return finish();
 }
@@ -1297,6 +1337,7 @@ async function runAskAbout(
 	};
 	// How much may go along depends on the model, and a model's size is known once opencode has given its list.
 	if (snapshot(agent).status.state !== "ready") await start();
+	await modelListed();
 	if (!sameWorkspace()) return false;
 	const context = includeSelection ? await codeForQuestion(asked) : null;
 	if (!sameWorkspace()) return false;
@@ -1391,7 +1432,9 @@ async function runAskAbout(
 	];
 	const withWhat = [context ? `${file} ${context.label}` : "", ...nativeLabels, ...prepared.labels].filter(Boolean).join("; ");
 	const isCatalogPrompt = /INDEX\.md|Update catalogs/i.test(question);
-	const reasoningVariant = curState.settings.agentReasoningVariant?.trim() || undefined;
+	// With the tools each edit is checked, as in a build. At its own level a 35B model thought for 5 to 13 minutes about one
+	// ticket, in circles, and wrote no file.
+	const reasoningVariant = curState.settings.agentReasoningVariant?.trim() || (editorTools ? checkedTurnLevel() : undefined);
 	// If the user explicitly sends a single-line `/command [args]` matching an opencode runtime-only command (no local Hub file),
 	// dispatch it through `POST /api/session/{id}/command` so opencode expands and executes its native command template (P2-8).
 	const runtimeCommandCall = (() => {
@@ -2619,49 +2662,37 @@ export function AgentPanel() {
 						nextFiles.push({ path: rawPath, rel });
 					}
 				}
-				if (handed.cleanContext) {
-					setWithSelection(false);
-					setAgentCtx((s) => {
-						s.pickedTicket = "";
-						s.withDiagnostics = false;
-						s.withSchema = false;
-						s.withRefTables = false;
-						s.withRegistries = false;
-						s.withState = false;
-						s.withGitDiff = false;
-						s.withGoverningDocs = false;
-						s.attachedFiles = [];
-						s.attachedSkills = [];
-						s.activeCustomAgent = null;
-					});
-				}
-				if (handed.withDiagnostics !== undefined) {
-					setAgentCtx((s) => {
-						s.withDiagnostics = Boolean(handed.withDiagnostics);
-					});
-				}
-				const handoffTicket = handed.ticket?.trim();
-				if (handoffTicket) {
-					setAgentCtx((s) => {
-						s.pickedTicket = handoffTicket;
-					});
-					setWithWork(true);
-					remember("agent.withWork", "yes");
-				}
-				if (handed.withGoverningDocs) {
-					setAgentCtx((s) => {
-						s.withGoverningDocs = true;
-					});
-				}
-				if (nextFiles.length) {
-					setAgentCtx((s) => {
-						for (const f of nextFiles) {
-							if (!s.attachedFiles.some((cur) => canonical(cur.path) === canonical(f.path))) {
-								s.attachedFiles.push(f);
+				const add = () => {
+					if (handed.withDiagnostics !== undefined) {
+						setAgentCtx((s) => {
+							s.withDiagnostics = Boolean(handed.withDiagnostics);
+						});
+					}
+					const handoffTicket = handed.ticket?.trim();
+					if (handoffTicket) {
+						setAgentCtx((s) => {
+							s.pickedTicket = handoffTicket;
+						});
+						setWithWork(true);
+						remember("agent.withWork", "yes");
+					}
+					if (handed.withGoverningDocs) {
+						setAgentCtx((s) => {
+							s.withGoverningDocs = true;
+						});
+					}
+					if (nextFiles.length) {
+						setAgentCtx((s) => {
+							for (const f of nextFiles) {
+								if (!s.attachedFiles.some((cur) => canonical(cur.path) === canonical(f.path))) {
+									s.attachedFiles.push(f);
+								}
 							}
-						}
-					});
-				}
+						});
+					}
+				};
+				if (handed.cleanContext) lendContext(handed.text, add);
+				else add();
 				setDraft(handed.text);
 				setNotSent("");
 				queueMicrotask(() => {
@@ -3008,6 +3039,7 @@ export function AgentPanel() {
 			if (pinned && scroller) scroller.scrollTop = scroller.scrollHeight;
 		},
 	);
+	createEffect(draft, (text) => contextBack(text));
 	// The reason goes when it no longer holds.
 	createEffect(
 		() => !isBusy(),
@@ -3049,6 +3081,7 @@ export function AgentPanel() {
 			if (!sent && !untrack(draft).trim() && sameWorkspaceSession(sendKey, sendRoot, sendReset)) {
 				setDraft(result.send!);
 			}
+			else if (sent) contextBack();
 		})();
 	};
 	const pickModel = async (select: HTMLSelectElement) => {
@@ -4430,11 +4463,11 @@ export function AgentPanel() {
 							<select
 								class="agent-pick"
 								aria-label="Reasoning"
-								title="How long the model reasons before it answers. More is slower, but better at finding faults in code."
+								title="How long the model reasons before it answers. More is slower, but better at finding faults in code. Auto: the model's own level, but none where it works in your files and each edit is checked."
 								value={state.settings.agentReasoningVariant ?? ""}
 								onChange={(e) => void safely("The reasoning variant was not changed", () => chooseReasoningVariant(e.currentTarget.value))}
 							>
-								<option value="">Reasoning</option>
+								<option value="">Reasoning auto</option>
 								<Show when={Boolean(state.settings.agentReasoningVariant) && !activeModelVariants().includes(state.settings.agentReasoningVariant!)}>
 									<option value={state.settings.agentReasoningVariant!}>{state.settings.agentReasoningVariant} (not on this model: its default is used)</option>
 								</Show>

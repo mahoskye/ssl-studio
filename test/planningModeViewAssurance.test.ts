@@ -833,6 +833,14 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		session.sslSettings = () => ({ diagnostics: { globals: ["GSSITE"] } });
 		try {
 			expect((await read("x := 1;")).findings).toEqual([strictAnswer[0]!]);
+			// With the check on in the style profile the editor's answer holds the finding too: it is said once.
+			const analyze = session.analyze;
+			session.analyze = async () => ({ diagnostics: [strictAnswer![0]!], symbols: [], timedOut: false });
+			try {
+				expect((await read("x := 1;")).findings).toEqual([strictAnswer[0]!]);
+			} finally {
+				session.analyze = analyze;
+			}
 			// A server that gave no answer to it leaves the editor's findings as they are.
 			strictAnswer = null;
 			expect((await read("x := 1;")).findings).toEqual([]);

@@ -354,6 +354,50 @@ export const describeElement = (name: string, root: string) => {
 	);
 };
 
+/** The entries an agent looks through, kept while the language server and the project are the same. */
+let looked: { key: string; entries: Promise<ReferenceEntry[]> } | undefined;
+const MOST_NAMED = 16;
+const MOST_ABOUT = 12;
+const bare = (name: string) => name.trim().replace(/^:|\s*(?:\(.*\)|\{.*\});?$/g, "").toLowerCase();
+
+/**
+ * What the reference has on what an agent asks (ADR 0078): the server's full words on each entry it names, or else a
+ * line on each entry that is about it. A model that could not ask this looked for DoProc in the user's project, and
+ * then made files there to find out what SSL is.
+ */
+export async function referenceSaid(sought: string, root: string, most: number): Promise<{ text: string; found: number }> {
+	await session.waitReady();
+	const key = `${root}\0${lspReadyEpoch()}\0${workspaceResetEpoch()}`;
+	if (looked?.key !== key) looked = { key, entries: loadReference(root) };
+	const entries = await looked.entries.catch(() => []);
+	// None came: that was the server's trouble, and the next question asks again.
+	if (!entries.length) {
+		looked = undefined;
+		return { text: "The language server did not give its reference. Go by what you were told of SSL, and check the file when it is written.", found: 0 };
+	}
+	const listed = sought.split(/[,;\n]+/).map((n) => n.trim()).filter(Boolean);
+	const names = listed.map(bare).filter(Boolean);
+	// Within a sentence a word is a name only when it is written as one: "for rounding" does not ask for `:FOR`.
+	const words = [...new Set(sought.split(/[\s,;]+/).filter(Boolean))];
+	const named = entries.filter((e) => names.includes(bare(e.label)) || words.some((w) => w.replace(/\(.*$|[?.]+$/g, "") === e.label)).slice(0, MOST_NAMED);
+	if (named.length) {
+		const said = await Promise.all(named.map((e) => describe(e, root)));
+		const each = Math.floor(most / named.length);
+		const none = listed.length > 1 ? listed.filter((n) => /^:?\w+/.test(n) && !/\s/.test(n) && !entries.some((e) => bare(e.label) === bare(n))) : [];
+		return { text: [...named.map((e, n) => `${e.label}:\n${said[n]!.trim().slice(0, each)}`), ...(none.length ? [`SSL has no ${none.join(", ")}.`] : [])].join("\n\n"), found: named.length };
+	}
+	const plain = words.map((w) => w.toLowerCase()).filter((w) => w.length > 2);
+	let about = filterReferenceEntries(entries, { query: plain.join(" "), section: "all" });
+	// No entry has every word: those with the most of them, a name that has one before a text that does.
+	if (!about.length || !plain.length) {
+		const worth = (e: ReferenceEntry) => plain.reduce((n, w) => n + (e.label.toLowerCase().includes(w) ? 3 : `${e.detail ?? ""} ${e.doc ?? ""}`.toLowerCase().includes(w) ? 1 : 0), 0);
+		about = entries.map((e) => [worth(e), e] as const).filter(([n]) => n > 0).toSorted((a, b) => b[0] - a[0]).slice(0, MOST_ABOUT).map(([, e]) => e);
+	}
+	if (!about.length) return { text: `SSL has nothing by that name or about that: ${sought.slice(0, 80)}. Try one plain word on what it is for.`, found: 0 };
+	const lines = about.slice(0, MOST_ABOUT).map((e) => `- ${e.label}${e.detail && e.detail !== e.label ? `  ${e.detail}` : ""}: ${(e.doc ?? "").split("\n").find((l) => l.trim())?.trim().slice(0, 160) ?? ""}`);
+	return { text: [...lines, ...(about.length > MOST_ABOUT ? [`and ${about.length - MOST_ABOUT} more: ask by a name, or with one more word`] : [])].join("\n"), found: about.length };
+}
+
 /** Reactive Reference panel controller shared by `Reference()` and deterministic Solid 2.0.3 assurance tests. */
 export function createReferencePanelState(refs?: {
 	treeEl?: () => { isConnected?: boolean; querySelectorAll: <E extends Element = Element>(selector: string) => Iterable<E> } | undefined;
