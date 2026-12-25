@@ -3841,6 +3841,22 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		);
 	});
 
+	test("[REQ-05] where one of two is put right, the notice names the line of the one that is left", async () => {
+		await renameIn(
+			[],
+			async ({ models }) => {
+				const now = () => {
+					flush();
+					return snapshot(state).messages.find((m) => m.text.includes("in quotes"))!.now!();
+				};
+				expect(now()).toContain("in 2 places");
+				models()[1].setValue('Merge();\naTests := {"Merge"};\n\naMore := {"Combine"};\n');
+				expect(now()).toBe("“Combine” still stands in quotes on line 4 of PeerOne.ssl: a rename leaves text as it is.");
+			},
+			{ "/ws/PeerOne.ssl": 'Combine();\naTests := {"Combine"};\n\naMore := {"Combine"};\n' },
+		);
+	});
+
 	test("[REQ-05] a rename says which plan still has the old name, and its notice follows what is saved", async () => {
 		const plans = {
 			"/ws/design/Src.plan.json": '{ "implements": "Src.Combine" }',
