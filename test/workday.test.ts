@@ -2,7 +2,7 @@
 // for is proven by `bun tools/workday/judge.ts --prove`.
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseCsv } from "../src/shared/csv";
@@ -185,7 +185,7 @@ describe("judging", () => {
 	});
 	test("a day comes to numbers", () => {
 		const folder = mkdtempSync(join(scratch, "day-"));
-		Bun.spawnSync(["mkdir", join(folder, "log")]);
+		mkdirSync(join(folder, "log"));
 		writeFileSync(join(folder, "log/day.json"), JSON.stringify({ project: "cold-store", by: "x" }));
 		writeFileSync(join(folder, "log/judged.md"), "## What was built, tried\n\n12 of 18 things hold.\n");
 		writeFileSync(join(folder, "log/record.jsonl"), [{ t: 0, kind: "act", what: "type", chars: 5, into: "the code editor" }, { t: 1, kind: "miss" }, { t: 60_000, kind: "call", method: "agent", what: "ask", ms: 30_000 }, { t: 60_001, kind: "note", weight: 2, sort: "friction" }].map((e) => JSON.stringify(e)).join("\n"));
