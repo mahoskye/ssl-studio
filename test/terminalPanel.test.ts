@@ -50,13 +50,15 @@ describe("Integrated Terminal — pure helpers, key guards, and 27-theme WCAG AA
 			"toggle-panel-maximize",
 			"command-palette",
 			"quick-open",
+			// Sent to the shell, Ctrl+S held its output on Linux: what was typed after it ran unseen.
+			"save",
 			"zoom-in",
 			"zoom-out",
 			"zoom-reset",
 		]) {
 			expect(shouldTerminalAllowShellCommand(allowed), allowed).toBe(true);
 		}
-		for (const shellOwned of [undefined, "save", "close", "search", "explorer", "problems", "output", "copy-designer", "format", "toggle-sidebar"]) {
+		for (const shellOwned of [undefined, "close", "search", "explorer", "problems", "output", "copy-designer", "format", "toggle-sidebar"]) {
 			expect(shouldTerminalAllowShellCommand(shellOwned), String(shellOwned)).toBe(false);
 		}
 	});

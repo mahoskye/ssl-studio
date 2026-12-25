@@ -2694,6 +2694,10 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect((await look("what does Today give")).text).toContain("The date of today.");
 			// Words that no entry has all of give the entries that come nearest, best first.
 			expect((await look("script execute runs")).text.split("\n")[0]).toContain("ExecFunction");
+			// A sentence that is about none of them is told so, with no list to ask on from.
+			const lost = await look("a script that holds statements above its procedures, which part comes first in the file and runs when somebody calls the script");
+			expect(lost.text).toContain("has nothing on that");
+			expect(lost.text).not.toContain("- ");
 			expect((await look("")).failed).toBe(true);
 			// The list is asked for once, not at each question.
 			expect(asked.filter((m) => m === "textDocument/completion")).toHaveLength(1);
@@ -2707,12 +2711,15 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 
 	test("[REQ-21] the agent's tools change the text in the editor, say what the change broke, and leave it to be kept or undone", async () => {
 		const { runEditorTool, changes, keepChanges, undoChanges, lineCounts, restoreChanges, setChanges } = await import("../src/view/agent/editorTools");
+		const { applyText, save } = await import("../src/view/state");
 		const { analyze } = session;
 		const root = "/ws-tools";
 		const at = (rel: string) => canonical(`${root}/${rel}`);
 		const text = "x := 1;\r\n\tOld();\r\ny := 2;\r\ny := 2;\r\n";
 		const files = new Map([[at("src/One.ssl"), text], [at(".env"), "SECRET=1"], [at("locked/Two.ssl"), "z := 1;\n"]]);
 		const strictBackend: string[] = [];
+		const versions: string[] = [];
+		let refuse = "";
 		session.analyze = (async (code: string) => ({ diagnostics: [...(code.includes("Old()") ? [{ line: 2, severity: 2, code: "c", message: "Old is old" }] : []), ...(code.includes("MadeUp") ? [{ line: 1, severity: 1, code: "e", message: "MadeUp is not known" }] : [])], symbols: [], timedOut: false })) as any;
 		rpcHandler = (method, args) => {
 			if (method === "sizes") return Object.fromEntries((args[0] as string[]).filter((path) => files.has(canonical(path))).map((path) => [path, 1]));
@@ -2722,7 +2729,13 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 				return { text: found, mtime: 1, binary: false };
 			}
 			if (method === "create") return void files.set(canonical(String(args[0])), "");
-			if (method === "write") return (files.set(canonical(String(args[0])), String(args[1])), { mtime: 1 });
+			if (method === "historyKeep") return void versions.push(files.get(canonical(String(args[0])))!);
+			if (method === "write") {
+				if (refuse) throw new Error(refuse);
+				// An edit of the agent makes no version of its own: some eighty of one turn would push out the person's.
+				if (!args[4]) versions.push(String(args[1]));
+				return (files.set(canonical(String(args[0])), String(args[1])), { mtime: 1 });
+			}
 			if (method === "trash") return (strictBackend.push(String(args[0])), void files.delete(canonical(String(args[0]))));
 			if (method === "searchScan") return { hits: [{ path: at("src/One.ssl"), line: 3, column: 1, length: 1, text: "y := 2;" }, { path: at(".env"), line: 1, column: 1, length: 1, text: "SECRET=1" }], timedOut: false };
 			return null;
@@ -2749,9 +2762,11 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect(now()).toBe(text.replace("1;", "MadeUp();"));
 			expect((await edit("x := MadeUp();", "x := 5;")).text).toContain("finds nothing new");
 			flush();
-			expect(snapshot(changes).list).toEqual([{ path: at("src/One.ssl"), before: text, after: text.replace("1;", "5;"), added: 1, removed: 1 }]);
-			// Nothing of it is on disk before the user saves.
-			expect(files.get(at("src/One.ssl"))).toBe(text);
+			expect(snapshot(changes).list).toEqual([{ path: at("src/One.ssl"), before: text, after: text.replace("1;", "5;"), added: 1, removed: 1, saved: true }]);
+			// A command in the terminal reads the file: it has what is on the screen, and nobody had to save it.
+			expect(files.get(at("src/One.ssl"))).toBe(text.replace("1;", "5;"));
+			expect(snapshot(state).dirty[at("src/One.ssl")]).toBeFalsy();
+			expect(versions).toEqual([text]);
 			// A reload keeps the edited text, so it keeps the way back as well.
 			setChanges((s) => { s.list = []; });
 			flush();
@@ -2761,13 +2776,44 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			await undoChanges();
 			flush();
 			expect(now()).toBe(text);
+			expect(files.get(at("src/One.ssl"))).toBe(text);
 			expect(changes.list).toHaveLength(0);
 
+			versions.length = 0;
 			await edit("x := 1;", "x := 6;");
 			keepChanges();
 			flush();
 			expect(changes.list).toHaveLength(0);
+			expect(files.get(at("src/One.ssl"))).toContain("x := 6;");
+			// Both ends of the change can be gone back to.
+			await Promise.resolve();
+			expect(versions).toEqual([text, text.replace("1;", "6;")]);
+
+			// What the person has not saved is not saved for them, and the agent does not take it for run.
+			applyText(at("src/One.ssl"), `${now()}mine := 1;`);
+			flush();
+			const beside = await edit("x := 6;", "x := 7;");
+			expect(beside.text).toContain("not saved");
+			expect(beside.text).toContain("the user's");
+			expect(files.get(at("src/One.ssl"))).not.toContain("x := 7;");
+			await undoChanges();
+			flush();
 			expect(now()).toContain("x := 6;");
+			expect(now()).toContain("mine := 1;");
+			expect(files.get(at("src/One.ssl"))).not.toContain("mine");
+			await save(at("src/One.ssl"));
+			flush();
+
+			// A save that fails is told, and made up for by the next edit.
+			refuse = "The disk is full.";
+			expect((await edit("x := 6;", "x := 8;")).text).toContain("not saved");
+			refuse = "";
+			await edit("x := 8;", "x := 9;");
+			expect(files.get(at("src/One.ssl"))).toContain("x := 9;");
+			keepChanges();
+			await edit("x := 9;", "x := 6;");
+			keepChanges();
+			flush();
 
 			expect((await runEditorTool({ name: "create", args: { path: "src/One.ssl", text: "a" } })).text).toContain("is there already");
 			expect((await runEditorTool({ name: "create", args: { path: "tests/OneTests.ssl", text: "t := 1;" } })).failed).toBeUndefined();
@@ -2780,6 +2826,29 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect(snapshot(changes).list[0]).toMatchObject({ before: null, added: 1, removed: 0 });
 			await undoChanges();
 			expect(strictBackend).toHaveLength(1);
+
+			// Its own draft it may write anew, in one go: whole scripts were written and thrown away here.
+			const create = (text: string) => runEditorTool({ name: "create", args: { path: "tests/TwoTests.ssl", text } });
+			await create("t := 1;");
+			const again = await create("t := MadeUp();\nv := 3;");
+			expect(again.failed).toBeUndefined();
+			expect(again.text).toContain("MadeUp is not known");
+			expect(files.get(at("tests/TwoTests.ssl"))).toBe("t := MadeUp();\nv := 3;\n");
+			// Kept, it is still its own; typed in by the person, it is not.
+			keepChanges();
+			flush();
+			expect((await create("t := 4;")).failed).toBeUndefined();
+			flush();
+			expect(snapshot(changes).list[0]!.before).toBe("t := MadeUp();\nv := 3;\n");
+			await undoChanges();
+			flush();
+			expect(files.get(at("tests/TwoTests.ssl"))).toBe("t := MadeUp();\nv := 3;\n");
+			applyText(at("tests/TwoTests.ssl"), "t := 5;\n");
+			flush();
+			expect((await create("t := 6;")).text).toContain("is there already");
+			expect(documents.get(at("tests/TwoTests.ssl"))!.model.getValue()).toBe("t := 5;\n");
+			keepChanges();
+			flush();
 			setState((s) => { s.workspace = { ...makeWorkspace({ root }), readOnly: true, folders: [{ path: root, name: "ws-tools", primary: true, readOnly: true }] } as any; });
 			flush();
 			expect((await edit("x := 6;", "x := 7;")).text).toContain("read-only");
@@ -2787,6 +2856,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			session.analyze = analyze;
 			documents.delete(at("src/One.ssl"));
 			documents.delete(at("tests/OneTests.ssl"));
+			documents.delete(at("tests/TwoTests.ssl"));
 		}
 		expect(lineCounts("a\nb\nc", "a\nc")).toEqual({ added: 0, removed: 1 });
 		expect(lineCounts("", "a\nb\n")).toEqual({ added: 2, removed: 0 });
@@ -2853,7 +2923,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			keepChanges();
 			flush();
 
-			// Made, then mended without a save: Undo leaves neither the file nor its tab.
+			// Made, then mended: Undo leaves neither the file nor its tab.
 			await runEditorTool({ name: "create", args: { path: "src/New.ssl", text: "n := 1;" } });
 			await edit("src/New.ssl", "n := 1;", "n := 2;");
 			flush();

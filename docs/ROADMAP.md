@@ -1031,6 +1031,12 @@ Mended since:
   code editor. A document of several tables has no "duplicate" headings.
 - An import names an acceptance criterion that was changed in the ticket system
   (ADR 0080). It had passed over it without a word.
+- What the agent changes is saved as it is made, so the terminal runs what the
+  screen shows, and it may write its own draft anew (ADR 0081).
+- `Ctrl+S` in the terminal saves the open file. On Linux it stopped the terminal
+  from showing anything.
+- The agent's look-up says when the reference has nothing on a question. Of the 600
+  questions asked in the working days, 207 sentences now get that answer.
 
 Wanted, and not begun:
 
@@ -1045,6 +1051,11 @@ Wanted, and not begun:
 - **A turn that goes nowhere says so:** no file after some minutes, and a way to
   have the answer now. A look-up or a check that was made before, with nothing
   changed since, is answered with that: 27 of 169 calls in two trials were such.
+- **A conversation that does not grow all day.** Each request carries everything said
+  before: in a second day the largest had 373,000 tokens, in the first 39,000. A
+  model that costs money would show it at once.
+- **The working day says how many commands are used up.** One developer stopped after a
+  third of the time, having counted for itself, so its day could not be compared.
 
 ## Planned
 

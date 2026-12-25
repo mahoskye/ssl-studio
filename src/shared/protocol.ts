@@ -533,8 +533,10 @@ export interface BackendApi {
 	 * `asText` says the text is the file's own, read as text and edited: an editor saving what it opened.
 	 * `encoding` is the one the text was read in (`FileText.encoding`), which it is written in again; without one,
 	 * the file's is worked out from its bytes on disk.
+	 * `passing` is for one of many writes that follow each other: it makes no version in local history. Who writes so
+	 * keeps one before and after (`historyKeep`).
 	 */
-	write(path: string, text: string, asText?: boolean, encoding?: string): Promise<{ mtime: number; encoding?: string }>;
+	write(path: string, text: string, asText?: boolean, encoding?: string, passing?: boolean): Promise<{ mtime: number; encoding?: string }>;
 	create(path: string, kind: "file" | "dir"): Promise<void>;
 	rename(from: string, to: string): Promise<void>;
 	/** Keeps a file (from disk, or explicit `text`) in its local history with `source` (default `"replace"`), bypassing the 2 MiB save cap. */

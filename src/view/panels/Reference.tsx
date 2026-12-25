@@ -19,6 +19,7 @@ import {
 	isReferenceSectionExpanded,
 	LISTED_LSP_COMPLETION_KINDS,
 	matchingGuides,
+	nearestReferenceEntries,
 	REFERENCE_GUIDES,
 	REFERENCE_SECTION_MAP,
 	REFERENCE_SECTIONS,
@@ -358,6 +359,9 @@ export const describeElement = (name: string, root: string) => {
 let looked: { key: string; entries: Promise<ReferenceEntry[]> } | undefined;
 const MOST_NAMED = 16;
 const MOST_ABOUT = 12;
+/** So many words that mean something make a sentence, and so much of it an entry must have to be about it. */
+const SENTENCE = 4;
+const ABOUT_IT = 0.45;
 const bare = (name: string) => name.trim().replace(/^:|\s*(?:\(.*\)|\{.*\});?$/g, "").toLowerCase();
 
 /**
@@ -387,13 +391,19 @@ export async function referenceSaid(sought: string, root: string, most: number):
 		return { text: [...named.map((e, n) => `${e.label}:\n${said[n]!.trim().slice(0, each)}`), ...(none.length ? [`SSL has no ${none.join(", ")}.`] : [])].join("\n\n"), found: named.length };
 	}
 	const plain = words.map((w) => w.toLowerCase()).filter((w) => w.length > 2);
-	let about = filterReferenceEntries(entries, { query: plain.join(" "), section: "all" });
-	// No entry has every word: those with the most of them, a name that has one before a text that does.
-	if (!about.length || !plain.length) {
-		const worth = (e: ReferenceEntry) => plain.reduce((n, w) => n + (e.label.toLowerCase().includes(w) ? 3 : `${e.detail ?? ""} ${e.doc ?? ""}`.toLowerCase().includes(w) ? 1 : 0), 0);
-		about = entries.map((e) => [worth(e), e] as const).filter(([n]) => n > 0).toSorted((a, b) => b[0] - a[0]).slice(0, MOST_ABOUT).map(([, e]) => e);
+	let about = plain.length ? filterReferenceEntries(entries, { query: plain.join(" "), section: "all" }) : [];
+	// No entry has every word: those that come nearest. A sentence of which they have little is about none of them, and
+	// that is said: given a list it did not ask for, a model asks again in other words, and again.
+	if (!about.length) {
+		const { near, share, words: count } = nearestReferenceEntries(entries, sought);
+		if (!near.length) return { text: `SSL has nothing by that name or about that: ${sought.slice(0, 80)}. Try one plain word on what it is for.`, found: 0 };
+		if (count >= SENTENCE && share < ABOUT_IT)
+			return {
+				text: `The reference has nothing on that, and asking in other words will not change it. It has one entry for each function, class, keyword and operator, and nothing on how a script is put together or run: for that go by what you were told, and by what the check of the file says. Nearest by their words, if one of them is what you mean: ${near.slice(0, 3).map((e) => e.label).join(", ")}.`,
+				found: 0,
+			};
+		about = near.slice(0, MOST_ABOUT);
 	}
-	if (!about.length) return { text: `SSL has nothing by that name or about that: ${sought.slice(0, 80)}. Try one plain word on what it is for.`, found: 0 };
 	const lines = about.slice(0, MOST_ABOUT).map((e) => `- ${e.label}${e.detail && e.detail !== e.label ? `  ${e.detail}` : ""}: ${(e.doc ?? "").split("\n").find((l) => l.trim())?.trim().slice(0, 160) ?? ""}`);
 	return { text: [...lines, ...(about.length > MOST_ABOUT ? [`and ${about.length - MOST_ABOUT} more: ask by a name, or with one more word`] : [])].join("\n"), found: about.length };
 }

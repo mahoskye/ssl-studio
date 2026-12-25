@@ -1299,7 +1299,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			}
 			return out;
 		},
-		write: async (path, text, asText, encoding) => {
+		write: async (path, text, asText, encoding, passing) => {
 			const ws = need();
 			const full = ws.assertWritable(path, "write");
 			return ws.alone(
@@ -1308,11 +1308,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
 					ws.assertWritable(full, "write");
 					const result = await writeNow(text, asText, encoding);
-					if (!disposed && workspace === ws && !ws.closed) {
+					if (!passing && !disposed && workspace === ws && !ws.closed) {
 						await keepWritten(historyFor(ws, full), full, text);
 					}
 					emitPeerFileChanged(ws, full);
-					emitPeerHistoryChanged(ws, full);
+					if (!passing) emitPeerHistoryChanged(ws, full);
 					return result;
 				},
 				"write",

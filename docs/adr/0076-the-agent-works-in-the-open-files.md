@@ -1,13 +1,15 @@
 # ADR 0076: The agent works in the open files
 
-**Status:** Accepted
+**Status:** Accepted; one point superseded by
+[ADR 0081](0081-what-the-agent-changes-is-saved-as-it-is-made.md)
+(an edit of the agent's is saved as it is made)
 **Date:** 2026-12-24
 **Decided by:** the user, who saw whole scripts fill the conversation where the
 file should have been changed, and asked to reconsider the closed-off chat if
 it held back what the agent can do in the application (2026-12-24).
 
 Changes, for the chat, the "no tools" of
-[ADR 0004](0004-opencode-over-http.md) and how changes are given back in
+[ADR 0004](0004-opencode-through-its-service-api.md) and how changes are given back in
 [ADR 0074](0074-the-agent-panel-holds-the-question-and-the-answer.md). Tidy,
 plan builds, tests from a plan and Fix with Agent stay as they are: there the
 app knows the place of each piece, and checks it before anybody sees it.

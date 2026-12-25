@@ -9,12 +9,14 @@ import {
 	filterReferenceEntries,
 	groupReferenceTree,
 	matchingGuides,
+	nearestReferenceEntries,
 	REFERENCE_GUIDES,
 	REFERENCE_SECTIONS,
 	REFERENCE_SITE_URL,
 	relatedGuidesForEntry,
 	type LspReferenceCompletion,
 } from "../src/shared/referenceCatalog";
+import { formatter, pinnedServer } from "./pinnedFormatter";
 import darkClassic from "../src/view/themes/studio-dark.json";
 import lightClassic from "../src/view/themes/studio-light.json";
 
@@ -257,5 +259,43 @@ describe("Reference panel — 27-theme WCAG AA contrast and wiring invariants", 
 		expect(src).toMatch(/<input\s+class="filter"/);
 		// Never statically import ../commands from a panel (circular import guard)
 		expect(src).not.toMatch(/^\s*import\s+[^;]*from\s+["']\.\.\/commands["']/m);
+	});
+});
+
+describe("what the pinned language server's reference has on a question", () => {
+	const answered = async () => {
+		const server = pinnedServer();
+		if (!server) throw new Error("The pinned language server is not here: bun scripts/bundle-lsp.ts brings it.");
+		const asked = formatter(server);
+		try {
+			const items = await asked.at("textDocument/completion", "\n", { line: 0, character: 0 });
+			return buildReferenceEntries((Array.isArray(items) ? items : items.items).map((i: any) => ({ label: i.label, kind: i.kind, detail: i.detail, doc: typeof i.documentation === "string" ? i.documentation : i.documentation?.value })));
+		} finally {
+			asked.stop();
+		}
+	};
+
+	test("[REQ-21] a question in words finds what it is about, and one on what the reference does not have finds little", async () => {
+		const entries = await answered();
+		const near = (question: string) => nearestReferenceEntries(entries, question);
+		for (const [question, name] of [
+			["how do I round a number to two decimals", "Round"],
+			["read a text file", "ReadText"],
+			["end a transaction", "EndLimsTransaction"],
+			["replace a substring", "Replace"],
+			["error handling try catch", ":CATCH"],
+		] as const) {
+			expect({ question, first: near(question).near[0]?.label }).toEqual({ question, first: name });
+			expect(near(question).share, question).toBeGreaterThan(0.5);
+		}
+		// Each of these has words that many entries have too. None is about them.
+		for (const question of [
+			"how a script is laid out when it is called as Category.Script.Name",
+			"a script that holds statements above its procedures, which part comes first in the file and runs when somebody calls the script",
+			"script layout: where the body stands, where the procedures stand, and what order the file takes them in",
+			"a script called by two names or by three, and whether its body runs before the procedure that was asked for",
+		])
+			expect(near(question).share, question).toBeLessThan(0.45);
+		expect(near("").near).toEqual([]);
 	});
 });
