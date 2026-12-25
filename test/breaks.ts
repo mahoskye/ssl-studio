@@ -2434,6 +2434,17 @@ export const breaks: readonly Break[] = [
 		test: "test/terminalPanel.test.ts",
 		name: "shouldTerminalAllowShellCommand allows only shell-escape commands while preserving shell control keys",
 	},
+	{
+		task: "agent",
+		what: "Asked how a number is rounded, the agent is told what a number is",
+		spec: "agent-integration-and-tidy",
+		id: "REQ-21",
+		file: "src/view/panels/Reference.tsx",
+		find: "(/[^a-z]/.test(e.label) && words.some(",
+		replace: "(words.some(",
+		test: "test/agentTidyViewAssurance.test.ts",
+		name: "[REQ-21] the agent looks SSL up in the language server's reference, by name or by what it is for",
+	},
 ];
 
 /** A file's text with the break in it. */

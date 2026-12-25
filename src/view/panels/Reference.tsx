@@ -381,9 +381,10 @@ export async function referenceSaid(sought: string, root: string, most: number):
 	}
 	const listed = sought.split(/[,;\n]+/).map((n) => n.trim()).filter(Boolean);
 	const names = listed.map(bare).filter(Boolean);
-	// Within a sentence a word is a name only when it is written as one: "for rounding" does not ask for `:FOR`.
+	// Within a sentence a word is a name only when it is written as one: "for rounding" does not ask for `:FOR`, and
+	// "round a number" not for the type `number`, whose name is a plain word.
 	const words = [...new Set(sought.split(/[\s,;]+/).filter(Boolean))];
-	const named = entries.filter((e) => names.includes(bare(e.label)) || words.some((w) => w.replace(/\(.*$|[?.]+$/g, "") === e.label)).slice(0, MOST_NAMED);
+	const named = entries.filter((e) => names.includes(bare(e.label)) || (/[^a-z]/.test(e.label) && words.some((w) => w.replace(/\(.*$|[?.]+$/g, "") === e.label))).slice(0, MOST_NAMED);
 	if (named.length) {
 		const said = await Promise.all(named.map((e) => describe(e, root)));
 		const each = Math.floor(most / named.length);

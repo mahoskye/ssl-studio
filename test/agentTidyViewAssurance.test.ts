@@ -2666,6 +2666,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 				{ label: "ExecFunction", kind: 3, detail: "ExecFunction(sName, aArgs)", documentation: "Runs another script." },
 				{ label: "DoProc", kind: 3, detail: "DoProc(sName, aArgs)", documentation: "Runs a procedure of this script." },
 				{ label: "Today", kind: 3, detail: "Today()", documentation: "The date of today." },
+				{ label: "Round", kind: 3, detail: "Round(nValue, nDecimals)", documentation: "Rounds a number to so many decimals." },
 			];
 		}) as any;
 		rpcHandler = (method) => (method === "searchScan" ? { hits: [], timedOut: false } : null);
@@ -2692,6 +2693,9 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			// A word of a sentence is no name for being spelled like one: "today" is, `Today` is.
 			expect((await look("runs a script today")).text.split("\n")[0]).toContain("- ");
 			expect((await look("what does Today give")).text).toContain("The date of today.");
+			// The types have plain words for names: "number" by itself asks for the type, and a sentence with it does not.
+			expect((await look("number")).text).toStartWith("number:");
+			expect((await look("how do I round a number to two decimals")).text.split("\n")[0]).toContain("- Round");
 			// Words that no entry has all of give the entries that come nearest, best first.
 			expect((await look("script execute runs")).text.split("\n")[0]).toContain("ExecFunction");
 			// A sentence that is about none of them is told so, with no list to ask on from.
