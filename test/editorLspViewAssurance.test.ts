@@ -3756,7 +3756,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		}
 	});
 
-	const renameIn = async (calls: { path: string; line: number; character: number; resolved?: boolean }[], body: (tools: { models: () => any[]; texts: () => string[]; said: () => string[]; act: (label: string) => void }) => Promise<void>, more: Record<string, string> = {}) => {
+	const renameIn = async (left: string[], body: (tools: { models: () => any[]; texts: () => string[]; said: () => string[]; act: (label: string) => void }) => Promise<void>, more: Record<string, string> = {}) => {
 		const all = ["/ws/Src.ssl", "/ws/PeerOne.ssl", "/ws/PeerTwo.ssl"];
 		const whole = { start: { line: 0, character: 0 }, end: { line: 0, character: 7 } };
 		const savedDisk = new Map<string, string>(Object.entries(more));
@@ -3775,16 +3775,11 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		registerProviders();
 		const provider = renameProviders.get("ssl");
 		const uri = (path: string) => makeUri("file", path).toString();
-		const declared = { id: "combine", kind: "procedure", name: "Combine", container: uri(all[0]!), location: { uri: uri(all[0]!), range: { start: { line: 0, character: 0 }, end: { line: 5, character: 0 } } } };
 		const origRequest = session.request;
 		(session as any).request = async (method: string, params: any) => {
 			if (method === "textDocument/prepareRename") return { range: whole, placeholder: "Combine" };
-			if (method === "ssl/callGraph") {
-				return {
-					nodes: [declared, { id: "lost", kind: "unresolved", name: "combine" }],
-					edges: calls.map((c) => ({ from: "x", to: c.resolved ? "combine" : "lost", location: { uri: uri(c.path), range: { start: { line: c.line, character: c.character }, end: { line: c.line, character: c.character + 7 } } } })),
-				};
-			}
+			// The server says what it left before it answers with the edits.
+			for (const message of left) pushed("lsp", JSON.stringify({ jsonrpc: "2.0", method: "window/showMessage", params: { type: 2, message } }));
 			return { changes: Object.fromEntries(all.map((path) => [uri(path), [{ range: whole, newText: params.newName }]])) };
 		};
 		const models = () => all.map((path) => documents.get(path)?.model as any);
@@ -3808,25 +3803,19 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		}
 	};
 
-	test("[REQ-05] a rename says how many calls it left on the old name, and keeps saying it", async () => {
-		const calls = [
-			{ path: "/ws/PeerOne.ssl", line: 0, character: 0, resolved: true }, // changed by the rename
-			{ path: "/ws/Other.ssl", line: 4, character: 9 },
-			{ path: "/ws/Other.ssl", line: 8, character: 9 },
-			{ path: "/ws/Src.ssl", line: 3, character: 2, resolved: true }, // known for a call of it, and left all the same
-		];
-		await renameIn(calls, async ({ said }) => {
-			expect(said()).toEqual([
-				"Renamed “Combine” to “Merge” in 3 files, which are not saved yet.",
-				"3 calls in 2 files still ask for “Combine”: the rename did not reach them.",
-			]);
+	/** As the server words it. */
+	const leftOne = "Rename left 1 call of Combine as written: it may also mean a procedure of that name in another script. Check: Other.ssl (1)";
+
+	test("[REQ-05] a rename says once what it left on the old name, and keeps saying it", async () => {
+		await renameIn([leftOne], async ({ said }) => {
+			expect(said()).toEqual(["Renamed “Combine” to “Merge” in 3 files, which are not saved yet.", leftOne]);
 			const left = snapshot(state).messages[1]!;
 			expect([left.kind, left.action?.label]).toEqual(["error", "Show them"]);
 		});
 	});
 
 	test("[REQ-05] a rename that reached every call says nothing more", async () => {
-		await renameIn([{ path: "/ws/PeerOne.ssl", line: 0, character: 0, resolved: true }], async ({ said }) => {
+		await renameIn([], async ({ said }) => {
 			expect(said()).toEqual(["Renamed “Combine” to “Merge” in 3 files, which are not saved yet."]);
 		});
 	});
@@ -3840,8 +3829,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 			// The format's own field of that name says nothing of the procedure.
 			"/ws/design/PeerTwo.plan.json": '{ "Combine": 1, "title": "PeerTwo", "nodes": [{ "id": "Combine", "kind": "Combine", "text": "Go" }] }',
 		};
-		const reached = { path: "/ws/PeerOne.ssl", line: 0, character: 0, resolved: true };
-		await renameIn([reached], async () => {
+		await renameIn([], async () => {
 			const said = () => {
 				flush();
 				const over = new Set(outlived());
@@ -3864,14 +3852,14 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		const words = planWords("/ws/Src.plan.json", plan);
 		expect(words).toEqual(["Src", "Check the lot\nReleaseLot frees it", "Combine"]);
 		expect(planWords("/ws/Src.plan.md", "# ReleaseLot")).toEqual(["# ReleaseLot"]);
-		await renameIn([{ path: "/ws/PeerOne.ssl", line: 0, character: 0, resolved: true }], async ({ said }) => {
+		await renameIn([], async ({ said }) => {
 			await sleep(30);
 			expect(said().filter((text) => text.includes("still written"))).toEqual(["“Combine” is still written in Src.plan.json."]);
 		}, { "/ws/design/Src.plan.json": plan });
 	});
 
 	test("[REQ-05] undoing a rename in one file asks about the others, and takes it back in all of them", async () => {
-		await renameIn([{ path: "/ws/Other.ssl", line: 4, character: 9 }], async ({ models, texts, said }) => {
+		await renameIn([leftOne], async ({ models, texts, said }) => {
 			const asked: unknown[] = [];
 			chooseHandler = (prompt, buttons) => (asked.push([prompt, buttons]), "Undo in all 3 files");
 			models()[0].undo();
@@ -3890,7 +3878,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 			expect(asked).toHaveLength(1);
 			expect(said().slice(-2)).toEqual([
 				"Renamed “Combine” to “Merge” in 3 files, which are not saved yet.",
-				"1 call in 1 file still asks for “Combine”: the rename did not reach it.",
+				leftOne,
 			]);
 
 			// Saved meanwhile: what is taken back has to be saved again, in every file.

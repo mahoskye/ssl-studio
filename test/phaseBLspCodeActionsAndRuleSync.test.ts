@@ -1,5 +1,5 @@
 // Phase B (ADR 0059) assurance tests:
-// 1. 1:1 rule-code sync between DIAGNOSTIC_HINTS and starlims-lsp's canonical 154 codes
+// 1. 1:1 rule-code sync between DIAGNOSTIC_HINTS and starlims-lsp's canonical codes
 // 2. Capability-gated LSP 3.16 provider helpers & behavioral LspSession / provider tests
 // 3. Single-doc URI confinement, atomic WorkspaceEdit, disabled-action, range, cancellation & capability-reset ratchets
 // 4. Behavioral ReviewView mount tests (CRLF EOL sync, Quick Fix check refresh, non-resurrecting note handoff,

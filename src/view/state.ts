@@ -2728,13 +2728,18 @@ session.sslSettingsForUri = (uri) => {
 		try {
 			const parsed = monaco.Uri.parse(uri);
 			if (parsed.scheme === "file") {
-				return resolveEffectiveSettingsForPath(canonical(parsed.fsPath), snapshot(state).workspace).ssl ?? {};
+				return resolveLiveSettingsForPath(canonical(parsed.fsPath), snapshot(state).workspace).ssl ?? {};
 			}
 		} catch {
 			// Fall back to active workspace SSL settings on malformed URI.
 		}
 	}
 	return snapshot(state).settings.ssl ?? {};
+};
+session.scratchFolder = () => {
+	const cur = snapshot(state);
+	const active = cur.groups[cur.activeGroup]?.active;
+	return (active && !isUntitled(active) && cur.workspace && folderForPath(active, cur.workspace)?.path) || "";
 };
 session.isPathReadOnly = (p) => isPathReadOnly(p, snapshot(state).workspace);
 session.workspaceFoldersFor = (root) => {
@@ -2818,7 +2823,7 @@ export const isUnsaved = (path: string) => {
 };
 
 /** Opens what a rename changed, and says so. Gives the notices it said it with. */
-function sayRenamed({ files, from, to, left }: Renamed): number[] {
+function sayRenamed({ files, from, to, said: words }: Renamed): number[] {
 	const changed = [...docs.values()].filter((doc) => files.some((each) => each.model === doc.model)).map((doc) => doc.path);
 	const cur = snapshot(state);
 	const at = cur.groups[cur.activeGroup]?.active;
@@ -2845,13 +2850,9 @@ function sayRenamed({ files, from, to, left }: Renamed): number[] {
 		if (!unsaved.length) say(`${what}.`);
 		else say(saying(unsaved.length), "info", { label: "Save all", run: () => void saveAll() }, now);
 	}
-	// The server does not follow every call. One that still asks for the old name fails when it is run, and nothing
-	// else here shows it: so it stays on screen until it is put away.
-	if (left?.length) {
-		const calls = `${left.length} call${left.length === 1 ? "" : "s"}`;
-		const count = new Set(left.map((each) => each.uri)).size;
-		say(`${calls} in ${count} file${count === 1 ? "" : "s"} still ${left.length === 1 ? "asks" : "ask"} for “${from}”: the rename did not reach ${left.length === 1 ? "it" : "them"}.`, "error", { label: "Show them", run: () => showUses(from) });
-	} else if (!left) say(`Whether other calls still ask for ${from ? `“${from}”` : "the old name"} was not checked: the language server did not say.`);
+	// A call the server left on the old name fails when it is run, and nothing else here shows it: so what it says
+	// of them stays on screen until it is put away.
+	for (const text of words) say(text, "error", { label: "Show them", run: () => showUses(from) });
 	return said;
 }
 

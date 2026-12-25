@@ -234,6 +234,8 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"This character is no SSL. In a data source (.ds) with SQL the first line has to be its header, with its colon: `:PARAMETERS sId := \"\";`. Without the colon the SQL below is read as SSL, and `@sId` in it is then unknown.",
 	unknown_keyword:
 		"Use valid uppercase colon-prefixed SSL keywords (:FOR closes with :NEXT;, :CLASS has no :ENDCLASS;). The logical operators are no keywords: .AND., .OR. and .NOT., with points.",
+	bare_keyword_statement:
+		"Write the keyword with its colon: :EXITFOR;, :EXITWHILE;, :EXITCASE;, :LOOP; or :RETURN;. Without it the word is read as a variable, and the line fails when it runs.",
 	endfor_invalid:
 		"SSL :FOR loops close with :NEXT;, never :ENDFOR;.",
 	endclass_invalid:
@@ -255,7 +257,7 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 	assignment_in_condition:
 		"Use == (exact comparison) or = inside :IF/:WHILE/:CASE conditions, never the := assignment operator.",
 	bare_logical_operator:
-		"SSL logical operators require dots: .AND., .OR., and .NOT. (never bare AND, OR, NOT).",
+		"SSL logical operators require dots: .AND., .OR., and .NOT. (never bare AND, OR, NOT, and never :AND. or :OR.).",
 	glued_logical_operator:
 		"Add a space before .AND., .OR., or .NOT. after an identifier, number, or colon keyword (SSL reads `nA.AND.nB` as one identifier).",
 	not_preferred_operator:
@@ -285,7 +287,7 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 	empty_parameters:
 		"Omit :PARAMETERS when a script or procedure takes no parameters.",
 	undeclared_variable:
-		"Declare every local variable with :DECLARE (bare identifiers only, no := initializer) before use, or verify parameter spelling. A keyword needs its colon: :EXITFOR; and :LOOP;, never EXITFOR;.",
+		"Declare every local variable with :DECLARE (bare identifiers only, no := initializer) before use, or verify parameter spelling. A keyword needs its colon (:NEXT;, :ENDIF;).",
 	unused_variable:
 		"Remove unused :DECLARE locals or use them in the procedure body.",
 	redeclare_is_noop:
@@ -298,6 +300,8 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"Give each :PROCEDURE a unique name (case-insensitive) within the file and its :INCLUDEd scripts.",
 	unknown_procedure:
 		"Verify the DoProc, ExecFunction, or method target exists in this script, class hierarchy, or workspace.",
+	unknown_script:
+		"No script of this name is in the workspace. Correct the category or the script in the target (Category.Script.Procedure), or create the script.",
 	unknown_method:
 		"Call only declared methods (or built-in object methods) on Me:; declare the method or fix the spelling.",
 	direct_procedure_call:
@@ -392,6 +396,8 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"SQLExecute ?var? placeholders accept simple variable names only; assign expressions or member reads to a local variable first.",
 	udobject_array_in_clause:
 		"Copy an object's array property to a local variable before using it in an SQLExecute `IN (?aIds?)` clause.",
+	sql_values_misplaced:
+		"The values array stands in the place of another argument. Leave the arguments before it empty: RunSQL(sSQL,, {...}), LSearch(sSQL, vDefault,, {...}), LSelect(sSQL,,, {...}), LSelect1(sSQL,, {...}). SQLExecute takes no array: write ?sName? in its SQL.",
 	runsql_non_dml:
 		"Use LSelect/LSelect1/SQLExecute for SELECT queries; RunSQL is for DML statements (INSERT/UPDATE/DELETE).",
 	no_default_statements_in_datasource:
@@ -406,6 +412,8 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"Declare every `@paramName` used in a SQL data source in its header `:PARAMETERS` list with an inline `:=` default.",
 	datasource_sql_question_placeholder:
 		"SQL data-source bodies use `@paramName` placeholders (declared in `:PARAMETERS`), not positional `?`.",
+	datasource_sql_colon_placeholder:
+		"In the SQL of a data source a parameter is written @sName on every database, never :sName. Leave a space before it: LIKE @sName.",
 	datasource_repeated_parameters:
 		"Combine all data-source parameters into a single `:PARAMETERS` statement at the top of the `.ds` file.",
 	builder_directive_outside_datasource:

@@ -6,8 +6,8 @@ import { session } from "./session";
 const STRICT_CODES = new Set(["undeclared_variable", "invalid_sql_param"]);
 
 /**
- * The strict check's findings that matter here. A model's bare `EXITFOR;` is a name to the parser, and was passed
- * without a word: only this check says that nothing declares it. A name the style profile lists as a global is declared.
+ * The strict check's findings that matter here, whatever the style profile has on for the editor: a model makes up
+ * names, and nothing else says so before the script runs. A name the profile lists as a global is declared.
  */
 export async function strictly(text: string, codes: ReadonlySet<string> = STRICT_CODES) {
 	const found = await backend.strictFindings(text);
@@ -29,7 +29,9 @@ export const UNKNOWN_CALL = "direct_procedure_call";
  */
 export async function analyzeStrictly(text: string, name?: string, before?: string) {
 	const [found, strict] = await Promise.all([session.analyze(text, name), strictly(text).catch(() => [])]);
-	const all = [...found.diagnostics.map((d) => (SWALLOWS.has(d.code ?? "") ? { ...d, severity: 1 } : d)), ...strict];
+	// Where the style profile has these checks on, the editor's answer holds the same findings.
+	const known = new Set(found.diagnostics.map((d) => `${d.line} ${d.message}`));
+	const all = [...found.diagnostics.map((d) => (SWALLOWS.has(d.code ?? "") ? { ...d, severity: 1 } : d)), ...strict.filter((d) => !known.has(`${d.line} ${d.message}`))];
 	const suspect = (d: { code?: string }) => d.code === UNKNOWN_CALL || STRICT_CODES.has(d.code ?? "");
 	if (before === undefined || !all.some((d) => d.severity > 1 && suspect(d))) return { ...found, diagnostics: all };
 	const had = before.trim() ? await Promise.all([session.analyze(before, name).then((b) => b.diagnostics, () => []), strictly(before).catch(() => [])]) : [];

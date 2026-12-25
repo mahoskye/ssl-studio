@@ -15,29 +15,6 @@ None open.
 
 ## P2
 
-- **A rename does not reach every call.** `starlims-lsp` 0.36.0 now renames
-  `:INCLUDE` callers from the procedure definition, but leaves class methods
-  called through `Me:` or `Base:` on the old name (`catalog/features/rename.md`
-  there). The app says how many are left and shows them, but they are still
-  changed by hand. A method called on a variable (`oRule:DueDate()`) is in
-  neither the rename nor the count. Asked for as
-  [L18](../LSP-REQUESTS.md#asked-on-2026-12-23-l17-to-l19)
-  (mahoskye/starlims-lsp#400).
-  *Seen by: app and server, 2026-12-23.*
-- **Calls through `:INCLUDE` do not follow, list references, graph, or rename
-  from the call site.** In `starlims-lsp` 0.36.0, `DoProc("MaxWalkDays")` in a
-  script with `:INCLUDE DueDates.DueDateConstants;` says no definition on `F12`
-  and nothing to rename on `F2`; `Shift+F12` on the definition omits `:INCLUDE`
-  callers, and the call graph lists those `:INCLUDE` targets under
-  `(unresolved)`. It is for the server to mend: `:INCLUDE` resolution is SSL
-  (ADR 0003). Asked for as L17 in the same place (mahoskye/starlims-lsp#399).
-  *Seen by: report and server, 2026-12-23.*
-- **Problems of another folder's file go by the active folder's rules.** In a
-  workspace of several folders with different styles, the server checks every
-  open file by one set of settings. Formatting no longer does this. Asked for
-  as L19 in the same place (mahoskye/starlims-lsp#401).
-  *Seen by: server and its code, 2026-12-23.*
-
 - **Once, a start on Linux hung and the whole desktop with it.** The pointer
   moved and nothing answered for seven minutes, until the app was stopped. Its
   log ends at "GlobalShortcut event loop failed to initialize", before there

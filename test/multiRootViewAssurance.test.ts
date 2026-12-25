@@ -14,6 +14,7 @@ import { flattenBarEntries, formatRecentFolderItem, isBarSubmenu, MENU_BAR } fro
 import { tabLabels } from "../src/view/editor/tabs";
 import { menuEntriesFor, OPEN, RENAME, TRASH } from "../src/view/panels/explorerMenu";
 import { copyProblem, moveProblem } from "../src/view/panels/explorerMoves";
+import { wholeStyle } from "../src/shared/styleProfile";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import dark from "../src/view/themes/studio-dark.json";
@@ -405,8 +406,8 @@ describe("LSP Multi-Root Initialization, Scoped SSL Settings & Rename Read-Only 
 							method: "workspace/configuration",
 							params: {
 								items: [
-									{ scopeUri: "file:///ws/primary/src/a.ssl", section: "ssl" },
-									{ scopeUri: "file:///ws/secondary/lib/b.ssl", section: "ssl" },
+									{ scopeUri: "file:///ws/primary", section: "ssl" },
+									{ scopeUri: "file:///ws/secondary", section: "ssl" },
 								],
 							},
 						}),
@@ -415,10 +416,10 @@ describe("LSP Multi-Root Initialization, Scoped SSL Settings & Rename Read-Only 
 
 					const cfgReply = sentLsp.filter((m) => m.id === 99).at(-1);
 					expect(cfgReply).toBeDefined();
-					expect(cfgReply.result).toEqual([
-						{ format: { indentStyle: "tab", indentSize: 4 } },
-						{ format: { indentStyle: "space", indentSize: 2 } },
-					]);
+					// The primary folder's is what the server was started with: it holds, and is not said again. Another's
+					// is given whole, since what it left out would be the primary folder's.
+					expect(initReq.params.initializationOptions.ssl).toMatchObject({ format: { indentStyle: "tab", indentSize: 4 } });
+					expect(cfgReply.result).toEqual([null, wholeStyle({ format: { indentStyle: "space", indentSize: 2 } })]);
 				} finally {
 					s.reset();
 				}

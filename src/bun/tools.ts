@@ -6,7 +6,7 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { validateAgentServerUrl } from "../shared/agentCustomizations";
 import type { StrictFinding, ToolStatus } from "../shared/protocol";
 
-export const LSP_PIN = "0.36.0";
+export const LSP_PIN = "0.39.0";
 const MAX_TOOL_STDOUT_BYTES = 64 * 1024;
 
 function isWindowsCmdShim(command: readonly string[]): boolean {
@@ -126,8 +126,9 @@ const MAX_STRICT_BYTES = 1024 * 1024;
 
 /**
  * What the language server says of a finished script with the checks on that it leaves off while somebody types: a
- * name never declared, and a ?marker? with no such name. Its editor protocol has no switch for them, and its
- * `--validate --strict` does, "for agents and CI". Null when it gave no answer, which is not a clean one.
+ * name never declared, and a ?marker? with no such name. The editor's settings for them are the user's, for their
+ * own code: code a model wrote is asked about here, however those stand. Null when it gave no answer, which is not a
+ * clean one.
  */
 export async function strictFindings(path: string, text: string): Promise<StrictFinding[] | null> {
 	const cmd = lspCommand(path, ["--validate", "--strict", "--stdin"]);
