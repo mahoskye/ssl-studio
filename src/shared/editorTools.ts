@@ -22,7 +22,7 @@ export const EDITOR_TOOLS = [
 		old_text: text("The passage as it stands now, whole lines, without line numbers"),
 		new_text: text("What comes in its place"),
 	}),
-	tool("create", "Make a new file. The answer says what the language server finds wrong in it.", { path: PATH, text: text("The whole text of the file") }),
+	tool("create", "Make a new file, or write one anew that you made. The answer says what the language server finds wrong in it.", { path: PATH, text: text("The whole text of the file") }),
 	tool("check", "Ask the language server what is wrong in a file.", { path: PATH }),
 ] as const;
 

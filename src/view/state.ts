@@ -3780,6 +3780,8 @@ export async function save(
 	options: {
 		/** False to leave the lines as they are, whatever the setting says. */
 		format?: boolean;
+		/** True for one of many saves that follow each other: it makes no version in local history. */
+		passing?: boolean;
 		/** Receives the promoted file path when saving an untitled buffer. */
 		onPromoted?: (target: string) => void;
 		/**
@@ -3956,7 +3958,7 @@ export async function save(
 	// "It was read as text": a file that holds a zero byte the user typed is still theirs to save.
 	let result: { mtime: number; encoding?: string };
 	try {
-		result = await backend.write(path, text, true, doc.encoding);
+		result = await (options.passing ? backend.write(path, text, true, doc.encoding, true) : backend.write(path, text, true, doc.encoding));
 	} catch (e: any) {
 		// Said as a notice, as every failure is, and told to whoever cannot see one.
 		const message = String(e?.message ?? e);

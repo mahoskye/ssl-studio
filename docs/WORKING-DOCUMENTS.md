@@ -304,8 +304,10 @@ decisions that stand.
 - **A change you ask for lands in the file.** The agent edits the text in the
   editor, and the conversation says in a line what it did. The files it changed
   stand over the question box, each with Keep and Undo. The name opens a
-  comparison with how it was. Nothing is saved before you save, but a new file
-  is made at once ([ADR 0076](adr/0076-the-agent-works-in-the-open-files.md)).
+  comparison with how it was. Each change is saved as it is made, so the terminal
+  runs what you see, and Undo is saved too. A file with unsaved changes of yours
+  is left for you to save
+  ([ADR 0081](adr/0081-what-the-agent-changes-is-saved-as-it-is-made.md)).
 - **A finished reply** offers Copy, Review change, and "Save as…" (a note on
   the ticket, an answer, a spec, a decision and so on). Review change finds
   where the code belongs by itself and opens at the first change.

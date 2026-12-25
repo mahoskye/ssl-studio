@@ -24,6 +24,7 @@ None open.
   is another console (`Ctrl+Alt+F3`) and stopping the app there.
   *Seen by: app on Linux (X11), 2026-12-23.*
 
+
 ## P3
 
 - **Opening a document puts the terminal away.** The bottom panel is remembered for
@@ -61,3 +62,6 @@ None open.
   lines, scrolled to the end under the sticky line. Three tries to repeat it
   failed: typing brought the line back below the sticky line each time.
   *Seen by: report, 2026-12-23.*
+- **After Keep nothing has the keyboard.** The next key goes nowhere until something is
+  clicked.
+  *Seen by: app, 2026-12-24.*

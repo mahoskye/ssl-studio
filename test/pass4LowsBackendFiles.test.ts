@@ -95,7 +95,7 @@ describe("1. a file with two names, saved by both at once", () => {
 		expect(statSync(one).nlink).toBe(2);
 		expect(statSync(other).ino).toBe(inode);
 		ws.close();
-	}, ROUNDS_MS);
+	}, 20_000);
 
 	test("by its bytes, and through a link to one of its names, as well", async () => {
 		const root = fresh("two-names-bytes");
@@ -125,7 +125,7 @@ describe("1. a file with two names, saved by both at once", () => {
 		expect(few(mixed)).toEqual(none);
 		expect(statSync(one).nlink).toBe(2);
 		ws.close();
-	}, ROUNDS_MS);
+	}, 20_000);
 
 	test("stays in what it is written in: a save does not read the file while the other has it emptied", async () => {
 		const root = fresh("two-names-encoding");
@@ -160,7 +160,7 @@ describe("1. a file with two names, saved by both at once", () => {
 		expect(few(wrong)).toEqual(none);
 		expect(rounds).toBeGreaterThan(10);
 		ws.close();
-	}, ROUNDS_MS);
+	}, 20_000);
 
 	test("work that holds the file, or moves its folder, still ends while saves by both names are under way", async () => {
 		// Many times over: macOS now and then gave the one name for the other, a save of `two/B.ssl` then waited as one of
@@ -198,7 +198,7 @@ describe("1. a file with two names, saved by both at once", () => {
 			expect({ round, left: readdirSync(root).sort() }).toEqual({ round, left: ["one", "three"] });
 			ws.close();
 		}
-	}, ROUNDS_MS);
+	}, 20_000);
 
 	test("is known by the name it was asked for, also where the system answers with another of its names", () => {
 		const root = realpathSync.native(fresh("two-names-known"));
@@ -313,6 +313,30 @@ describe("2. a save into a folder that takes no new file", () => {
 			}
 		});
 	});
+});
+
+describe("2b. writes that follow each other", () => {
+	test("one that is passing is on disk and makes no version in local history", async () => {
+		await withDirs("dirs-passing", async () => {
+			const root = fresh("passing-writes");
+			const file = join(root, "One.ssl");
+			writeFileSync(file, ":RETURN 0;\n");
+			const backend = createBackend(makeHost(), root);
+			await backend.ready;
+			const versions = async () => (await backend.api.history(file)).length;
+			try {
+				await backend.api.historyKeep(file, undefined, "save");
+				// More than local history keeps of a file: each a version of its own, the first would be gone.
+				for (let n = 1; n <= 120; n++) await backend.api.write(file, `:RETURN ${n};\n`, true, undefined, true);
+				expect(readFileSync(file, "utf8")).toBe(":RETURN 120;\n");
+				expect(await versions()).toBe(1);
+				await backend.api.write(file, ":RETURN 121;\n", true);
+				expect(await versions()).toBe(2);
+			} finally {
+				backend.dispose();
+			}
+		});
+	}, 20_000);
 });
 
 describe("3. a settings file the user may not write", () => {

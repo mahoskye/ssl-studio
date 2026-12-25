@@ -85,6 +85,9 @@ export function clampTerminalSize(cols: number, rows: number): { cols: number; r
  * Commands allowed to intercept keystrokes while the integrated Terminal holds keyboard focus.
  * Every other shortcut (Ctrl+C, Ctrl+D, Ctrl+L, Ctrl+R, Ctrl+W, Ctrl+A, Ctrl+E, Ctrl+K, Alt+B/F,
  * menu-bar Alt+F/E/V, etc.) flows directly to the running shell PTY, matching VS Code.
+ *
+ * Save is the app's. On Linux a shell takes Ctrl+S as "hold the output": what was typed after it ran unseen, and the
+ * last output stood there as if it were new. Who presses it wants the file saved that the next command reads.
  */
 const TERMINAL_ESCAPE_COMMANDS = new Set([
 	"terminal",
@@ -95,6 +98,7 @@ const TERMINAL_ESCAPE_COMMANDS = new Set([
 	"command-palette",
 	"quick-open",
 	"focus-editor",
+	"save",
 	"zoom-in",
 	"zoom-out",
 	"zoom-reset",

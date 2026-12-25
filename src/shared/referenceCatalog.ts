@@ -1078,6 +1078,46 @@ export function filterReferenceEntries(
 	});
 }
 
+/** Words that say nothing of what a question is about. SSL is what all of it is about. */
+const SMALL_WORDS = new Set("the and are for with that has have what how when does which its this into from not you can one any out who was use used all ssl starlims".split(" "));
+const stem = (word: string) => /^(.{3,}?)(?:ing|es|ed|s)$/.exec(word)?.[1] ?? word;
+const wordsIn = (text: string) => (`${text} ${text.replace(/([a-z0-9])([A-Z])/g, "$1 $2")}`.toLowerCase().match(/[a-z0-9_]+/g) ?? []).map(stem);
+/** The words of each entry, and in how many entries each stands: worked out once for a list. */
+const worded = new WeakMap<readonly ReferenceEntry[], { entries: { entry: ReferenceEntry; name: Set<string>; all: Set<string> }[]; times: Map<string, number> }>();
+
+/**
+ * The entries that come nearest to a question in words, best first, and how much of the question the best of them has:
+ * from 0 to 1, a word that few entries have counting for more. With any word in common counted as an answer, a sentence
+ * on how scripts are laid out was given twelve entries that had "body" or "called" in them, and was asked again in
+ * other words 255 times.
+ */
+export function nearestReferenceEntries(entries: readonly ReferenceEntry[], question: string): { near: ReferenceEntry[]; share: number; words: number } {
+	let known = worded.get(entries);
+	if (!known) {
+		const times = new Map<string, number>();
+		const each = entries.map((entry) => {
+			const name = new Set(wordsIn(entry.label));
+			const all = new Set([...name, ...wordsIn(`${entry.detail ?? ""} ${entry.doc ?? ""}`)]);
+			for (const word of all) times.set(word, (times.get(word) ?? 0) + 1);
+			return { entry, name, all };
+		});
+		worded.set(entries, (known = { entries: each, times }));
+	}
+	const { times } = known;
+	const words = [...new Set((question.toLowerCase().match(/[a-z0-9_]+/g) ?? []).filter((w) => w.length > 2 && !SMALL_WORDS.has(w)).map(stem))];
+	const weight = new Map(words.map((w) => [w, Math.log((entries.length + 1) / ((times.get(w) ?? 0) + 1)) + 0.01]));
+	const whole = [...weight.values()].reduce((sum, w) => sum + w, 0);
+	const scored = known.entries
+		.map(({ entry, name, all }) => {
+			const has = words.filter((w) => all.has(w));
+			// Of two that have the same words, the one that has them in its name.
+			return { entry, share: whole ? has.reduce((sum, w) => sum + weight.get(w)!, 0) / whole : 0, named: has.filter((w) => name.has(w)).length };
+		})
+		.filter(({ share }) => share > 0)
+		.toSorted((a, b) => b.share + b.named * 0.05 - (a.share + a.named * 0.05));
+	return { near: scored.map(({ entry }) => entry), share: Math.max(0, ...scored.map(({ share }) => share)), words: words.length };
+}
+
 export function matchingGuides(query: string): ReferenceGuide[] {
 	const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
 	if (!words.length) return [...REFERENCE_GUIDES];

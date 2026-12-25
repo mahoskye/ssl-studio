@@ -16,7 +16,7 @@ import { analyzeStrictly } from "../lsp/strict";
 import { isAllowedContextPath } from "../plan/assist";
 import { referenceSaid } from "../panels/Reference";
 import { createFileWithText } from "../project";
-import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemoved, folderForPath, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, pathChanges, pathInWorkspace, relativeInWorkspace, scriptsCameTo, setState, snapshotUnsavedPaths, state, workspaceKey } from "../state";
+import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemoved, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, pathChanges, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, snapshotUnsavedPaths, state, workspaceKey } from "../state";
 import { passageReplaced } from "./logic";
 import { agent, budgetNow, editorStep, safely, turnInEditors } from "./store";
 
@@ -26,9 +26,14 @@ const MAX_HITS = 60;
 const MAX_FINDINGS = 12;
 
 /** A file the agent changed, until the person has kept or undone it. `before` is null for a file it made. `after` is how it left it. */
-export type AgentChange = { path: string; before: string | null; after: string; added: number; removed: number; /** The person typed in it between two edits of the agent. */ typed?: true };
+export type AgentChange = { path: string; before: string | null; after: string; added: number; removed: number; /** The person typed in it between two edits of the agent. */ typed?: true; /** It is saved as it is made, so undoing it is saved too. Not so where the file had unsaved work in it. */ saved?: true };
 export const [changes, setChanges] = createStore({ list: [] as AgentChange[] });
-onWorkspaceFullReset(() => setChanges((s) => void (s.list = [])));
+/** The files the agent made, each as it left it: as long as nobody else has changed one, it may write it anew. */
+const made = new Map<string, string>();
+onWorkspaceFullReset(() => {
+	made.clear();
+	setChanges((s) => void (s.list = []));
+});
 
 /** They are kept past a reload, as the unsaved text itself is: without them there would be no way back from it. */
 const storedAt = (workspace: string) => `agent.changes.v1:${workspace}`;
@@ -54,7 +59,7 @@ export function restoreChanges() {
 	try {
 		const kept = JSON.parse(localStorage.getItem(storedAt(workspace)) ?? "[]") as AgentChange[];
 		const sound = kept.filter((c) => typeof c?.path === "string" && typeof c.after === "string" && (c.before === null || typeof c.before === "string"));
-		if (sound.length) setChanges((s) => void (s.list = sound.map((c) => ({ path: c.path, before: c.before, after: c.after, ...(c.typed ? { typed: true as const } : {}), ...lineCounts(c.before ?? "", c.after) }))));
+		if (sound.length) setChanges((s) => void (s.list = sound.map((c) => ({ path: c.path, before: c.before, after: c.after, ...(c.typed ? { typed: true as const } : {}), ...(c.saved ? { saved: true as const } : {}), ...lineCounts(c.before ?? "", c.after) }))));
 	} catch {
 		// What is stored cannot be read.
 	}
@@ -148,18 +153,47 @@ export function mark(path: string, change?: Pick<AgentChange, "before">) {
 	else marks.delete(path);
 }
 
-function record(path: string, before: string | null, after: string, found = before) {
+function record(path: string, before: string | null, after: string, found = before, saved = false) {
+	if (before === null || made.has(path)) made.set(path, after);
 	setChanges((s) => {
 		const had = s.list.find((c) => c.path === path);
 		if (had && found !== null && plain(found) !== plain(had.after)) had.typed = true;
-		if (had) Object.assign(had, { after, ...lineCounts(had.before ?? "", after) });
-		else s.list.push({ path, before, after, ...lineCounts(before ?? "", after) });
+		if (had) Object.assign(had, { after, ...(saved ? { saved: true } : {}), ...lineCounts(had.before ?? "", after) });
+		else s.list.push({ path, before, after, ...(saved ? { saved: true as const } : {}), ...lineCounts(before ?? "", after) });
 		// Changed and changed back: there is nothing left to keep.
 		s.list = s.list.filter((c) => c.before === null || plain(c.before) !== plain(c.after));
 	});
 	flush();
 	store();
 	mark(path, { before });
+}
+
+/**
+ * Puts a text of the agent's in the file's editor and saves it, so that a command in the terminal, Git and everything
+ * else outside the editor has what is on the screen (ADR 0081). A file with unsaved work of the person's is left for
+ * them to save: that is said, as is a save that failed. Local history gets the file as it was before the first edit,
+ * and as it is when it is kept: a version for each of some eighty edits would push out the person's own.
+ */
+async function putIn(path: string, text: string, now: string): Promise<{ after: string; why?: string } | null> {
+	const had = snapshot(changes).list.find((c) => c.path === path);
+	const unsaved = Boolean(snapshot(state).dirty[path]);
+	// Unsaved because an earlier save of the agent's own failed, and nobody has typed since.
+	const own = Boolean(had?.saved && !had.typed && plain(now) === plain(had.after));
+	const saves = !unsaved || own;
+	if (saves && !had?.saved) await backend.historyKeep(path, undefined, "save").catch(() => {});
+	const doc = documents.get(path);
+	if (!doc || doc.model.isDisposed() || doc.model.getValue() !== now) return null;
+	if (!applyText(path, text)) return null;
+	const after = doc.model.getValue();
+	const before = had ? had.before : now;
+	record(path, before, after, now, saves);
+	if (!saves) return { after, why: "it has changes of the user's that are not saved" };
+	let why = "";
+	if (!(await save(path, { passing: true, unasked: (because) => void (why = because) }))) return { after, why: why || "the save failed" };
+	// "Format on save" may have had a hand in it. What the person typed meanwhile is not in what was saved.
+	if (plain(doc.savedText) === plain(after)) return { after };
+	record(path, before, doc.savedText, after, true);
+	return { after: doc.savedText };
 }
 
 const countsSaid = ({ added, removed }: { added: number; removed: number }) => `+${added} −${removed}`;
@@ -228,14 +262,21 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 	if (name === "create") {
 		if (typeof args.text !== "string" || !args.text.trim()) return failed("Give the whole text of the file.");
 		if (isPathReadOnly(path)) return failed(`${rel} is in a folder that is read-only here.`);
-		if (documents.has(path) || (await fileExists(path))) return failed(`${rel} is there already. Read it, and change it with edit.`);
 		const text = `${plain(args.text).trimEnd()}\n`;
+		if (documents.has(path) || (await fileExists(path))) {
+			// Its own draft, which nobody has touched since: written anew, with the way back that it had.
+			const draft = made.get(path) ?? snapshot(changes).list.find((c) => c.path === path && c.before === null)?.after;
+			const now = await textOf(path);
+			if (draft === undefined || now === null || plain(now) !== plain(draft)) return failed(`${rel} is there already. Read it, and change it with edit.`);
+			if (plain(now) === text) return failed(`${rel} has that text already.`);
+			return changeTo(path, rel, now, now.includes("\r\n") ? text.replace(/\n/g, "\r\n") : text, wanted, null);
+		}
 		if (!wanted()) return failed(STOPPED);
 		if (!(await createFileWithText(path, text))) return failed(`${rel} was not created.`);
 		void scriptsCameTo(path, path, "file");
 		setState((s) => void (s.treeVersion += 1));
 		await openFile(path, { keep: true, ...(typing() ? { behind: true } : { quiet: true }) });
-		record(path, null, text);
+		record(path, null, text, null, true);
 		editorStep(`Created ${short(rel)}  +${linesOf(text).length}`);
 		return { text: `Created ${rel}.\n${await findingsSaid(path, text)}`.trim() };
 	}
@@ -268,19 +309,24 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 	if (isPathReadOnly(path)) return failed(`${rel} is in a folder that is read-only here.`);
 	const next = edited(text, String(args.old_text ?? ""), String(args.new_text ?? ""));
 	if (typeof next === "string") return failed(next);
-	// Into its editor, where the person sees it and can take it back. The file is saved by who saves the others.
+	return changeTo(path, rel, text, next.text, wanted);
+}
+
+/** Changes a file from the text it has `now` to another one, in its editor: there the person sees it and can take it back. */
+async function changeTo(path: string, rel: string, now: string, next: string, wanted: () => boolean, against?: null): Promise<EditorAnswer> {
 	if (!documents.has(path) || !hasTab(path)) await openFile(path, { keep: true, behind: true });
 	const doc = documents.get(path);
 	if (!wanted()) return failed(STOPPED);
 	if (!doc || doc.model.isDisposed()) return failed(`${rel} could not be opened in an editor, so it was not changed.`);
-	if (doc.model.getValue() !== text) return failed(`${rel} was changed by the user just now. Read it again.`);
-	if (!applyText(path, next.text)) return failed(`${rel} could not be changed.`);
-	const after = doc.model.getValue();
+	if (doc.model.getValue() !== now) return failed(`${rel} was changed by the user just now. Read it again.`);
 	const before = snapshot(changes).list.find((c) => c.path === path)?.before;
-	record(path, before === undefined ? text : before, after, text);
-	stepOn(rel, lineCounts(text, after));
+	const put = await putIn(path, next, now);
+	if (!put) return failed(`${rel} could not be changed. Read it again.`);
+	stepOn(rel, lineCounts(now, put.after));
 	// All that is wrong in a file the agent made is its own: nothing of it was there before.
-	return { text: `Changed ${rel}.\n${await findingsSaid(path, after, before === null ? undefined : (before ?? text))}`.trim() };
+	const found = await findingsSaid(path, put.after, before === null || against === null ? undefined : (before ?? now));
+	const formatted = !put.why && plain(put.after) !== plain(next) ? " It was formatted as it was saved: read it before you change it again." : "";
+	return { text: `Changed ${rel}.${put.why ? ` It is not saved, so nothing that runs has this change yet: ${put.why}.` : formatted}\n${found}`.trim() };
 }
 
 /** One at a time and in order: the second edit of a file is of the text the first one left. */
@@ -309,10 +355,16 @@ const letGo = (path: string) => {
 	mark(path);
 };
 
-/** The change stays, and is no longer asked about. */
-export const keepChanges = (paths = snapshot(changes).list.map((c) => c.path)) => paths.forEach(letGo);
+/** The change stays, and is no longer asked about. What was saved on the way has its version in local history from here. */
+export function keepChanges(paths = snapshot(changes).list.map((c) => c.path)) {
+	for (const path of paths) {
+		if (snapshot(changes).list.find((c) => c.path === path)?.saved) void backend.historyKeep(path, undefined, "save").then(() => historyChanged.fire(path), () => {});
+		letGo(path);
+	}
+}
 
 pathChanges.renamed.add((rename) => {
+	for (const [path, text] of [...made]) if (rename(path) !== path) made.delete(path), made.set(rename(path), text);
 	const { list } = snapshot(changes);
 	if (!list.some((c) => rename(c.path) !== c.path)) return;
 	for (const [path, ids] of [...marks]) if (rename(path) !== path) marks.delete(path), marks.set(rename(path), ids);
@@ -341,7 +393,8 @@ export async function undoChanges(paths = snapshot(changes).list.map((c) => c.pa
 		}
 		if (change.before === null) {
 			await backend.trash(path);
-			// What the agent put right in it after making it was never saved, and is not to be kept either.
+			made.delete(path);
+			// Nothing of it is to be kept, saved or not.
 			for (let group = snapshot(state).groups.length - 1; group >= 0; group--) {
 				if (snapshot(state).groups[group]?.tabs.includes(path)) await closeTab(path, group, { discard: true, pinned: true });
 			}
@@ -353,6 +406,8 @@ export async function undoChanges(paths = snapshot(changes).list.map((c) => c.pa
 				notify(`${baseName(path)} could not be put back: it is not open in an editor.`, "error");
 				continue;
 			}
+			// The file has the agent's change, so it gets the way back too. What was not saved is told of by the save.
+			if (change.saved) await save(path, { format: false });
 		}
 		letGo(path);
 	}

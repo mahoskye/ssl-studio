@@ -170,6 +170,7 @@ describe("Integrated Terminal — Pure Shared Contracts (src/shared/terminal.ts)
 			"command-palette",
 			"quick-open",
 			"focus-editor",
+			"save",
 			"zoom-in",
 			"zoom-out",
 			"zoom-reset",
@@ -178,7 +179,6 @@ describe("Integrated Terminal — Pure Shared Contracts (src/shared/terminal.ts)
 		for (const denied of [
 			undefined,
 			"",
-			"save",
 			"close",
 			"search",
 			"explorer",
