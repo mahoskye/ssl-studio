@@ -188,6 +188,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-23` | Two menu entries | — | Open in terminal on every row on disk; a menu on the rows of Open editors (0071). |
 | `2026-12-23` | Win access kept | Plain rename | A save took away the access somebody had given to the file (ADR 0071). |
 | `2026-12-24` | System clipboard | The app's own clip | Files are copied to and from the system's file manager (ADR 0021). |
+| `2026-12-24` | Hard links on macOS | System's real path | macOS may name a file by its other name: a save then brought back a folder just moved. |
 
 ---
 

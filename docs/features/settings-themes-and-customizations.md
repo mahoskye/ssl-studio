@@ -153,6 +153,7 @@ Append-only log of changes from the initial design.
 | `2026-12-08` | Cycle 3 ratchets | C3-1..C3-12 gaps | StyleProfile resets, symlink RO, kb/narrow CSS, disk reload, MCP trust/creds, theme cap, tab sync. |
 | `2026-12-14` | ADR 0057 blend | opencode v2.5.1 | Opencode-first storage, Structured/Raw drawer, assets, copy/promote, v2 `mcp.servers` & 15 keys. |
 | `2026-12-14` | ADR 0058 starter | Starter & MCP | Added 28-item SSL Starter Pack installer (QuickPick, skip-existing) & User `ssl-mcp-server` helper. |
+| `2026-12-24` | Low-window profile | 81px settings list | Settings keep `210px`; under `760px` high the sample shrinks, or stands beside them from `860px` wide. |
 
 ---
 

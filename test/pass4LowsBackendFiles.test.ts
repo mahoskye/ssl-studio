@@ -3,13 +3,13 @@
 // code it names, in folders made for it and removed after. What needs a link is passed over where links cannot be
 // made, and what needs a file's permissions to hold where they do not (Windows, root).
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createBackend, type Host } from "../src/bun/backend";
 import { dirs } from "../src/bun/paths";
 import { recent, SettingsStore } from "../src/bun/settings";
-import { WorkspaceFiles } from "../src/bun/workspace";
+import { realPathByName, WorkspaceFiles } from "../src/bun/workspace";
 import { plainFileError } from "../src/shared/paths";
 import { canRefuseNewFiles, takesNoNewFile } from "./machine";
 
@@ -163,37 +163,65 @@ describe("1. a file with two names, saved by both at once", () => {
 	}, ROUNDS_MS);
 
 	test("work that holds the file, or moves its folder, still ends while saves by both names are under way", async () => {
-		const root = fresh("two-names-held");
+		// Many times over: macOS now and then gave the one name for the other, a save of `two/B.ssl` then waited as one of
+		// `one/A.ssl`, and the move of `two` did not see it. The save brought `two` back. Once was enough to miss that.
+		for (let round = 0; round < 60; round++) {
+			const root = fresh(`two-names-held-${round}`);
+			mkdirSync(join(root, "one"));
+			mkdirSync(join(root, "two"));
+			const first = join(root, "one", "A.ssl");
+			const second = join(root, "two", "B.ssl");
+			writeFileSync(first, ":RETURN 0;\n");
+			secondName(first, second);
+			const ws = new WorkspaceFiles(root);
+			const texts = [1, 2, 3, 4, 5].map((n) => `/* ${"remark ".repeat(n * 300)}*/\n:RETURN ${n};\n`);
+			// The file's own line is taken from inside a name's line. Were a name's line ever waited for from inside the
+			// file's, two of these would wait for each other and none of this would end.
+			const all = Promise.all([
+				ws.write(first, texts[0]!),
+				ws.write(second, texts[1]!),
+				ws.alone(first, (write) => write(texts[2]!)),
+				ws.alone(second, (write) => write(texts[3]!)),
+				ws.rename(join(root, "two"), join(root, "three")),
+				ws.write(first, texts[4]!),
+				ws.copy(first, join(root, "one", "Copy.ssl")),
+			]);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const ended = await Promise.race([all.then(() => "ended"), new Promise<string>((done) => (timer = setTimeout(() => done("still waiting"), 3000)))]);
+			clearTimeout(timer);
+			expect(ended).toBe("ended");
+			const got = readFileSync(first, "utf8");
+			expect(texts.includes(got)).toBe(true);
+			// The folder was moved with the second name in it, and it is still the same file.
+			expect(readFileSync(join(root, "three", "B.ssl"), "utf8")).toBe(got);
+			expect(statSync(first).nlink).toBe(2);
+			expect({ round, left: readdirSync(root).sort() }).toEqual({ round, left: ["one", "three"] });
+			ws.close();
+		}
+	}, ROUNDS_MS);
+
+	test("is known by the name it was asked for, also where the system answers with another of its names", () => {
+		const root = realpathSync.native(fresh("two-names-known"));
 		mkdirSync(join(root, "one"));
 		mkdirSync(join(root, "two"));
 		const first = join(root, "one", "A.ssl");
 		const second = join(root, "two", "B.ssl");
 		writeFileSync(first, ":RETURN 0;\n");
-		if (!secondName(first, second)) return;
-		const ws = new WorkspaceFiles(root);
-		const texts = [1, 2, 3, 4, 5].map((n) => `/* ${"remark ".repeat(n * 300)}*/\n:RETURN ${n};\n`);
-		// The file's own line is taken from inside a name's line. Were a name's line ever waited for from inside the
-		// file's, two of these would wait for each other and none of this would end.
-		const all = Promise.all([
-			ws.write(first, texts[0]!),
-			ws.write(second, texts[1]!),
-			ws.alone(first, (write) => write(texts[2]!)),
-			ws.alone(second, (write) => write(texts[3]!)),
-			ws.rename(join(root, "two"), join(root, "three")),
-			ws.write(first, texts[4]!),
-			ws.copy(first, join(root, "one", "Copy.ssl")),
-		]);
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const ended = await Promise.race([all.then(() => "ended"), new Promise<string>((done) => (timer = setTimeout(() => done("still waiting"), 3000)))]);
-		clearTimeout(timer);
-		expect(ended).toBe("ended");
-		const got = readFileSync(first, "utf8");
-		expect(texts.includes(got)).toBe(true);
-		// The folder was moved with the second name in it, and it is still the same file.
-		expect(readFileSync(join(root, "three", "B.ssl"), "utf8")).toBe(got);
-		expect(statSync(first).nlink).toBe(2);
-		expect(readdirSync(root).sort()).toEqual(["one", "three"]);
-		ws.close();
+		linkSync(first, second);
+		link(join("..", "two", "B.ssl"), join(root, "one", "Link.ssl"));
+		writeFileSync(join(root, "one", "Alone.ssl"), ":RETURN 1;\n");
+		// What macOS answers when it goes wrong: the file's first name, whichever was asked for.
+		const itsNames = [first, second, join(root, "one", "Link.ssl")];
+		const system = (path: string) => (itsNames.includes(path) ? first : realpathSync.native(path));
+		expect(system(second)).toBe(first);
+		const known = (...name: string[]) => realPathByName(join(root, ...name), system, true);
+		expect(known("one", "A.ssl")).toBe(first);
+		expect(known("two", "B.ssl")).toBe(second);
+		// A link leads to the name it was made for.
+		expect(known("one", "Link.ssl")).toBe(second);
+		// A file with one name, and a folder, are what the system says.
+		expect(known("one", "Alone.ssl")).toBe(join(root, "one", "Alone.ssl"));
+		expect(known("two")).toBe(join(root, "two"));
 	});
 });
 

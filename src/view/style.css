@@ -1463,7 +1463,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .dialog.profile { width: min(760px, 94vw); max-width: 94vw; max-height: 86vh; }
 .profile-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
 .profile-presets { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
-.profile-sections { overflow: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(330px, 100%), 1fr)); gap: var(--space-5); }
+/* The settings are what the window is for: they keep seven rows, and in a window with less room than that the whole
+   dialog scrolls. */
+.profile-body { display: contents; }
+.profile-sections { min-height: calc(210px * var(--ui-scale, 1)); flex: 0 1 auto; overflow: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(330px, 100%), 1fr)); gap: var(--space-5); }
 .profile-sections fieldset { border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3) var(--space-5) var(--space-5); margin: 0; }
 .profile-sections legend { font-size: var(--text-md); color: var(--muted); padding: 0 var(--space-2); }
 .dialog .profile-field { display: grid; grid-template-columns: 1fr auto 20px; align-items: center; gap: var(--space-3); flex-direction: row; font-size: var(--text-md); margin: var(--space-2) 0; }
@@ -1473,6 +1476,18 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .profile-preview h3 { margin: 0 0 var(--space-2); font-size: var(--text-md); font-weight: 600; color: var(--muted); }
 .profile-preview h3 .hint { margin: 0 0 0 var(--space-3); font-weight: 400; }
 .profile-preview pre { margin: 0; max-height: 170px; overflow: auto; padding: var(--space-4); background: var(--editor-bg); color: var(--editor-fg); border: 1px solid var(--editor-border); border-radius: var(--radius-md); font: var(--text-md)/1.5 var(--code-font); tab-size: 4; white-space: pre; }
+/* A low window: the sample gives its height to the settings, and stands beside them where there is the width. */
+@media (max-height: 760px) {
+	.dialog.profile { max-height: 94vh; }
+	.profile-preview pre { max-height: 84px; }
+}
+@media (max-height: 760px) and (min-width: 860px) {
+	.dialog.profile { width: min(1000px, 94vw); }
+	.profile-body { flex: 0 1 auto; min-height: calc(210px * var(--ui-scale, 1)); display: flex; gap: var(--space-5); }
+	.profile-sections { flex: 1 1 0; min-width: 0; min-height: 0; }
+	.profile-preview { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; }
+	.profile-preview pre { flex: 0 1 auto; min-height: 0; max-height: none; }
+}
 .profile-field.own span { color: var(--fg); font-weight: 600; }
 .profile-field .reset { padding: 0; color: var(--muted); }
 .profile-error { margin: 0; color: var(--error); }
