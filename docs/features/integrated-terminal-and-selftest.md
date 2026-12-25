@@ -39,7 +39,7 @@ Observable, testable requirements derived from ADRs `0001`, `0007`, `0008`, `000
 | `REQ-03` | Multi-root cwd | `+` / `⌄` menu | Defaults `cwd` to Primary; lists `New Terminal in <folder>` w/ `(Read-Only)` tag & advisory. |
 | `REQ-04` | Header & tabs rail | Bottom Terminal | Shows count badge (`>1`), `+ ⌄` split menu, Kill, Clear, More menu, & tabs rail (`>=2`). |
 | `REQ-05` | Terminal commands | Palette / menu | `terminal` (focus-return), `terminal-new`, `-clear`, `kill`, `find`. Drawn again: no focus grab (0064). |
-| `REQ-06` | Shell-first keys | Focus in xterm | Passes shell keys, F-keys & `Alt` letters to PTY except 12 commands, `save` too (0034, 0064). |
+| `REQ-06` | Shell-first keys | Focus in xterm | Shell keys, F-keys & `Alt` letters go to the PTY, except the keys of 25 commands (0034, 0064). |
 | `REQ-07` | Copy, paste, links | Keys / menu / clk | `Ctrl+C` copies+clears sel; `Ctrl+V`/`Ctrl+Shift+V`/`Cmd+V` native paste; HTTPS Mod+click. |
 | `REQ-08` | Inline find bar | `terminal-find` | Searches buffer w/ case, regex, next/prev, clearDecorations, & Settings-respecting `Ctrl+F`. |
 | `REQ-09` | Session actions | Tab / stage menu | Supports switch, rename (`ask`), restart preserving `cwd`, kill, & exited Enter-to-restart. |
@@ -148,6 +148,8 @@ Append-only chronological log of changes from the initial brownfield specificati
 | `2026-12-23` | Console on Windows | Pipe on Windows | ConPTY through Bun's terminal: Tab, arrows, colours, Ctrl+C, resize (0071). |
 | `2026-12-23` | Open in terminal | — | The Explorer starts a shell in a row's folder; the self-test checks Windows' keys (0071). |
 | `2026-12-25` | `Ctrl+S` in shell | Held its output | It saves the open file. On Linux the shell showed nothing more until `Ctrl+Q`. |
+| `2026-12-25` | Keyboard | Kept while hidden | A terminal that comes back takes the keyboard only when it was asked for, or had it last. |
+| `2026-12-25` | Panels' own keys | Went to the shell | Search, Explorer, Docs and the other panels open from the terminal by their keys. |
 
 ---
 

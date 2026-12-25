@@ -156,6 +156,7 @@ import { chooseFromMenu, rowMenuOpen, type RowMenuEntry } from "../panels/RowMen
 import { FilterBox, filterToggle } from "../FilterBox";
 import { searchFor } from "../panels/Search";
 import { docs } from "../project";
+import { isTicketExport } from "../../shared/ticketImport";
 import {
 	applyText,
 	canonical,
@@ -836,6 +837,8 @@ export function TableView(props: { path: string; group?: number }) {
 	 * holding a bare comma first.
 	 */
 	const isReadOnly = () => isPathReadOnly(props.path);
+	/** What a ticket system gave out, for "Import tickets…". */
+	const ofTickets = createMemo(() => isTicketExport(table()));
 	const owningRoot = () => folderForPath(props.path)?.path ?? state.workspace?.root;
 	const isInPrimaryRoot = () => Boolean(folderForPath(props.path)?.primary);
 	const isModelGone = () => disposed || !model || model.isDisposed();
@@ -2088,6 +2091,8 @@ export function TableView(props: { path: string; group?: number }) {
 			const r = columnRule(c);
 			if (r) badgeRules.set(c, r);
 		}
+		// The states of another system ("To Do") are no slips of this project's.
+		if (ofTickets()) badgeRules.clear();
 		const issues: TableIssue[] = [];
 		for (let r = 0; r < t.rows.length; r++) {
 			const cells = t.rows[r]!;
@@ -6737,6 +6742,11 @@ export function TableView(props: { path: string; group?: number }) {
 				<span class="hint">
 					{rows().length === table().rows.length ? `${table().rows.length} ${table().rows.length === 1 ? "row" : "rows"}` : `${rows().length} of ${table().rows.length} rows`}
 				</span>
+				<Show when={ofTickets() && isInPrimaryRoot() && !isReadOnly()}>
+					<button type="button" class="table-take-tickets" title="Make a ticket of each row in the project's docs, or bring those that are there up to date" onClick={() => void import("../projectDocs").then((all) => all.importTickets(props.path))}>
+						Import these tickets…
+					</button>
+				</Show>
 				<Show when={tableIssues().length > 0}>
 					<span class="table-issues-pill" role="group" aria-label="Table validation issues">
 						<button
@@ -7575,7 +7585,7 @@ export function TableView(props: { path: string; group?: number }) {
 												const open = () => openEdit() !== null;
 												const rule = () => columnRule(col());
 												const badgeTone = () => badgeToneForValue(rule(), value());
-												const unrecognizedBadge = () => isUnrecognizedBadgeValue(rule(), value());
+												const unrecognizedBadge = () => !ofTickets() && isUnrecognizedBadgeValue(rule(), value());
 												const emptyPrimaryKey = () =>
 													col() === 0 &&
 													isCol0KeyLike() &&

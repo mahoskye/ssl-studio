@@ -17,7 +17,7 @@ import { backend, on } from "../backend";
 import { canonical, log, notify, onWorkspaceFullReset, saveSetting, state, workspaceKey } from "../state";
 import { choose } from "../dialogs";
 import { looksCut } from "../plan/assist";
-import { isWork, type StepKind } from "./feed";
+import { isWork, TURN_ENDED, type StepKind } from "./feed";
 import { attempt, cutNote, decideModel, errorText, turnNote, Turns } from "./logic";
 
 export type EntryMeta = {
@@ -1801,7 +1801,7 @@ export async function ask(
 		const statusNow = snapshot(agent).status;
 		if (statusNow.state !== "ready") {
 			const msg = statusNow.message || "opencode is not ready.";
-			if (channel === "chat") addEntry({ role: "note", text: `failed: ${msg}` });
+			if (channel === "chat") addEntry({ role: "note", meta: TURN_ENDED, text: turnNote("failed", { error: msg }) });
 			log(`agent turn failed: ${msg}`, "agent", "error");
 			return null;
 		}
@@ -1822,7 +1822,7 @@ export async function ask(
 		])) as AgentReply;
 		if (!stillCurrent()) return null;
 
-		const outcome = reply.outcome === "interrupted" && turns.stopping ? (turnState.ended ?? "stopped by you") : reply.outcome;
+		const outcome = reply.outcome === "interrupted" && turns.stopping ? (turnState.ended ? { because: turnState.ended } : "stopped by you") : reply.outcome;
 		const stopped = outcome !== reply.outcome;
 		if (channel === "chat") {
 			if (turnState.streamedEntryId === null && typeof reply.text === "string" && (reply.text.length > 0 || Boolean(reply.reasoning))) {
@@ -1843,14 +1843,14 @@ export async function ask(
 				});
 			}
 			// An answer is its own sign that all went well. What it took is in Output, and here when it cost something.
-			if (outcome !== "succeeded" || reply.cost || reply.error) addEntry({ role: "note", text: turnNote(outcome, reply) });
-			else log(turnNote(outcome, reply), "agent", "info");
+			if (outcome !== "succeeded" || reply.cost || reply.error) addEntry({ role: "note", ...(outcome !== "succeeded" ? { meta: TURN_ENDED } : {}), text: turnNote(outcome, reply) });
+			else log(["agent turn done", turnNote(outcome, reply)].filter(Boolean).join(": "), "agent", "info");
 			// A local model's context drops what does not fit without a word: the reply then answers a question it only half saw.
 			const cut = cutNote(looksCut(text.length, (reply.tokens?.input ?? 0) + (reply.tokens?.cached ?? 0)), Boolean(options.sessionID));
 			if (cut) addEntry({ role: "note", text: cut });
 		} else {
 			log(
-				`${options.show ?? options.title ?? "Automated agent turn"}: ${turnNote(outcome, reply)}`,
+				`${options.show ?? options.title ?? "Automated agent turn"}: ${[outcome === "succeeded" ? "done" : "", turnNote(outcome, reply)].filter(Boolean).join(" · ").replaceAll("\n", " · ")}`,
 				"agent",
 				reply.outcome !== "succeeded" && !stopped ? "error" : "info",
 			);
@@ -1860,7 +1860,7 @@ export async function ask(
 		return reply;
 	} catch (e) {
 		const msg = errorText(e);
-		if (stillCurrent() && channel === "chat") addEntry({ role: "note", text: `failed: ${msg}` });
+		if (stillCurrent() && channel === "chat") addEntry({ role: "note", meta: TURN_ENDED, text: turnNote("failed", { error: msg }) });
 		// If a kept session was rejected because its model was revoked/unconfirmed or closed, clear chatSession so chat is not wedged (C3-05).
 		if (
 			stillCurrent() &&

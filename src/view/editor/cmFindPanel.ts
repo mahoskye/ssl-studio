@@ -28,6 +28,13 @@ export function matchCount(state: EditorState, query: SearchQuery): { at: number
 	return { at, of, more: false };
 }
 
+/** Where in a cell's own text the match stands that has `before` before it in the row: the first of its like, the second. */
+export function sameMatch(before: string, words: string, text: string): number {
+	let at = -1;
+	for (let n = before.split(words).length; n > 0; n--) at = text.indexOf(words, at + 1);
+	return at;
+}
+
 function button(className: string, title: string, run: () => void, face: { icon?: keyof typeof ICON; text?: string }): HTMLButtonElement {
 	const el = document.createElement("button");
 	el.type = "button";

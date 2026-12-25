@@ -4,7 +4,7 @@ import { Errored, untrack } from "solid-js";
 import { render } from "@solidjs/web";
 import { App } from "./App";
 import { connect, backend, inApp, onConnectionLost } from "./backend";
-import { altForTheMenuBar, keepBrowserKeysOut } from "./browserKeys";
+import { altForTheMenuBar, keepBrowserKeysOut, noSelectingTheWindow } from "./browserKeys";
 import { installKeys, menuBarByAlt } from "./commands";
 import { installContextMenu } from "./contextMenu";
 import { applyEditorKeys, readEditorKeys } from "./editor/editorKeys";
@@ -60,6 +60,7 @@ async function start() {
 	registerMarkdownLinks();
 	installKeys();
 	installContextMenu();
+	noSelectingTheWindow(window);
 	if (inApp && isWindowsPlatform()) {
 		keepBrowserKeysOut(window);
 		altForTheMenuBar(window, menuBarByAlt);

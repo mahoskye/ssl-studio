@@ -129,6 +129,7 @@ describe("sectioned Docs heading and Git row context menus", () => {
 			GIT_ACTIONS.open,
 			"---",
 			GIT_ACTIONS.stage,
+			"Stash…",
 			"---",
 			"Copy path >",
 			GIT_ACTIONS.showInExplorer,

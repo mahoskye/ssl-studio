@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { parseCsv } from "../src/shared/csv";
 import { ticketTemplate } from "../src/shared/projectDocs";
 import { criteriaOf, ticketsFromJson, ticketsFromTable, type ImportedTicket } from "../src/shared/ticketImport";
-import { mergedTicket, withComments } from "../src/shared/ticketMerge";
+import { changedSince, mergedTicket, signsOf, withComments } from "../src/shared/ticketMerge";
 
 const ticket = (more: Partial<ImportedTicket> = {}): ImportedTicket => ({ key: "RGT-1", title: "Check lots", status: "To Do", related: [], description: "What to check.", ...more });
 const file = (of: ImportedTicket) => withComments(ticketTemplate(of), of.comments ?? []);
@@ -203,5 +203,27 @@ describe("what done looks like, in a ticket that is here", () => {
 		expect(mergedTicket(own, asked("The label is printed")).changes).toEqual([]);
 		const moved = here(asked("The label is printed", "The lot is stored")).replace("- [ ] The lot is stored\n", "").trimEnd();
 		expect(mergedTicket(`${moved}\n\n## Later\n\n- [ ] The lot is stored\n`, asked("The label is printed", "The lot is stored")).changes).toEqual([]);
+	});
+});
+
+describe("an export after the first", () => {
+	const first = ticket({ priority: "High", tags: ["lots"], acceptanceCriteria: "* It is checked" });
+	/** The ticket as it was taken in (its text alone: the template has no priority), and worked on here since: finished, and told more exactly. */
+	const worked = file(first).replace("status: To Do", "status: Done").replace("What to check.", "What to check, and when.");
+	test("that says the same as before changes nothing in a ticket that was worked on here", () => {
+		expect(mergedTicket(worked, first).text).not.toBe(worked);
+		expect(mergedTicket(worked, changedSince(first, signsOf(first))).text).toBe(worked);
+	});
+	test("brings what was changed there since, and only that", () => {
+		const merge = mergedTicket(worked, changedSince({ ...first, priority: "Low" }, signsOf(first)));
+		expect(merge.changes).toEqual(["priority: none → Low"]);
+		expect(merge.text).toContain("status: Done");
+		expect(merge.text).toContain("What to check, and when.");
+	});
+	test("of a ticket nothing is known of is held against it whole", () => {
+		expect(changedSince(first, undefined)).toBe(first);
+	});
+	test("leaves no word of a ticket in what is kept of it", () => {
+		expect(JSON.stringify(signsOf(first))).not.toMatch(/Check|lots|High|To Do/);
 	});
 });

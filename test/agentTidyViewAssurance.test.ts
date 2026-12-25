@@ -375,6 +375,8 @@ const {
 	pruneAttachedFilesForWorkspace,
 	resolveGitDiffRepo,
 	reviewProposedEdit,
+	offersReview,
+	startersFor,
 	reviewTargetRefusal,
 	saveReplyAsSpec,
 	shouldSendOnComposerKeyDown,
@@ -1542,6 +1544,8 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 		closedSessions.length = 0;
 		nextReply = { sessionID: "sess-transient", text: "", outcome: "failed", error: "network blip" };
 		await askAbout("transient err", false, false);
+		// How it ended stands apart from the notes on what the agent looked at, as the last thing: it can be gone on from.
+		expect(snapshot(agent).entries.at(-1)).toMatchObject({ meta: "end", text: "The agent could not answer\nnetwork blip" });
 		expect(closedSessions).toEqual([]);
 		expect(snapshot(agent).chatSession).toBe("sess-transient");
 
@@ -2435,6 +2439,34 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		}
 	});
 
+	test("[REQ-11] a message about the work is not offered as the new text of the ticket in front, and cannot be accepted as it", async () => {
+		const ticket = "---\nticket: DEMO-7\nstatus: To Do\n---\n\n# DEMO-7: The due day\n\nText.\n\n## What is asked\n\nA due day.\n\n## What done looks like\n\n- [ ] It holds\n";
+		const message = "Changed two scripts:\n\n- **DueDates.ssl**: goes by the calendar\n- **DueTests.ssl**: a test for it\n\n## What is left\n\nNothing.";
+		const anew = ticket.replace("A due day.", "The same day of a later month.");
+		const path = "/ws-doc/docs/tickets/DEMO-7/DEMO-7.md";
+		rpcHandler = (method) => (method === "read" ? { text: ticket, mtime: 1, binary: false } : null);
+		const reviewOf = async (reply: string) => {
+			await reviewProposedEdit(reply, path);
+			flush();
+			const { blocked, proposed } = review()!;
+			closeReview();
+			return { blocked: blocked ?? "", proposed };
+		};
+		setState((s) => { s.workspace = makeWorkspace({ root: "/ws-doc" }); });
+		flush();
+		expect(offersReview(message, path, ticket)).toBe(false);
+		expect(offersReview(`${message}\n\n\`\`\`ssl\n:RETURN 1;\n\`\`\``, path, ticket)).toBe(false);
+		expect((await reviewOf(message)).blocked).toContain("is not docs/tickets/DEMO-7/DEMO-7.md written anew");
+		// The document written anew, with its properties or without them, and one that comes in a block of its own.
+		for (const reply of [anew, anew.slice(anew.indexOf("# DEMO")), `Here it is:\n\n\`\`\`markdown\n${anew}\`\`\``]) {
+			expect(offersReview(reply, path, ticket)).toBe(true);
+			expect((await reviewOf(reply)).blocked).toBe("");
+		}
+		// A script is held against code only.
+		expect(offersReview(message, "/ws-doc/src/A.ssl", ":RETURN 1;")).toBe(false);
+		expect(offersReview("\`\`\`ssl\n:RETURN 2;\n\`\`\`", "/ws-doc/src/A.ssl", ":RETURN 1;")).toBe(true);
+	});
+
 	test("[REQ-06] the ticket a question names goes with it, over the one at hand, and stays for the conversation", async () => {
 		const { useProject, docs } = await import("../src/view/project");
 		const kept = snapshot(state).settings.activeTicket;
@@ -2714,7 +2746,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 	});
 
 	test("[REQ-21] the agent's tools change the text in the editor, say what the change broke, and leave it to be kept or undone", async () => {
-		const { runEditorTool, changes, keepChanges, undoChanges, lineCounts, restoreChanges, setChanges } = await import("../src/view/agent/editorTools");
+		const { runEditorTool, changeSaid, changes, keepChanges, undoChanges, lineCounts, restoreChanges, setChanges } = await import("../src/view/agent/editorTools");
 		const { applyText, save } = await import("../src/view/state");
 		const { analyze } = session;
 		const root = "/ws-tools";
@@ -2832,6 +2864,9 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			await edit("t := MadeUp();\nu := 2;", "t := 1;", "tests/OneTests.ssl");
 			flush();
 			expect(files.get(at("tests/OneTests.ssl"))).toBe("t := 1;\n");
+			// Changed three times and back again: the conversation and the list say the same of it.
+			expect(changeSaid("tests/OneTests.ssl", null, "t := 1;\n")).toBe("Created tests/OneTests.ssl  +1");
+			expect(changeSaid("src/One.ssl", "a := 1;\nb := 2;\n", "a := 1;\nb := 3;\nc := 4;\n")).toBe("Changed src/One.ssl  +2 −1");
 			expect(snapshot(changes).list[0]).toMatchObject({ before: null, added: 1, removed: 0 });
 			await undoChanges();
 			expect(strictBackend).toHaveLength(1);
@@ -6323,10 +6358,18 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 	});
 });
 
+test("[REQ-08] the questions to start from go by what is in front", () => {
+	expect(startersFor("/ws/src/A.ssl", false).join()).toContain("step by step");
+	expect(startersFor(null, false)).toEqual(startersFor("/ws/src/A.ssl", false));
+	const ticket = startersFor("/ws/docs/tickets/DEMO-7/DEMO-7.md", true);
+	expect(ticket.join()).not.toContain("house style");
+	expect(startersFor("/ws/docs/states.md", false)).not.toEqual(ticket);
+});
+
 test("[REQ-08] the project's own prompts come before the app's questions, each group under its heading (ADR 0026)", () => {
 	const src = readSrc("src/view/agent/Agent.tsx");
 	const start = src.slice(src.indexOf('<div class="agent-start">'));
-	const places = ["Kept in this project</p>", "<For each={keptPrompts()}>", "Questions to start from</p>", "<For each={STARTERS}>"].map((part) => start.indexOf(part));
+	const places = ["Kept in this project</p>", "<For each={keptPrompts()}>", "Questions to start from</p>", "<For each={starters()}>"].map((part) => start.indexOf(part));
 	expect(places.every((place) => place > 0)).toBe(true);
 	expect(places).toEqual(places.toSorted((a, b) => a - b));
 });

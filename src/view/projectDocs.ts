@@ -49,7 +49,7 @@ import {
 	type TestRunSummary,
 } from "../shared/docExport";
 import { languageFor } from "../shared/languages";
-import { mergedTicket, withComments, type TicketMerge } from "../shared/ticketMerge";
+import { changedSince, mergedTicket, signsOf, withComments, type TicketMerge, type TicketSigns } from "../shared/ticketMerge";
 import { calledOutside, changesDatabase, releaseContents, type CalledOutside, type ReleaseCall, type ReleaseContents, type TicketSource } from "../shared/releaseContents";
 import { headingAnchor, MAX_SHORT, MAX_TEXT } from "../shared/docTables";
 import {
@@ -124,7 +124,7 @@ import type { DocFile, LinkTo, NameIn, TicketGitCommit } from "../shared/protoco
 import { backend, fileExists, inApp } from "./backend";
 import { ask, browseWorkspaceFile, choose, quickPick, quickPickMany, type QuickPickOption } from "./dialogs";
 import { recall, remember } from "./graph/canvas";
-import { tasks, toggleTask } from "../shared/tasks";
+import { tasks, taskTally, toggleTask } from "../shared/tasks";
 import type { LinkMend } from "../shared/docChecks";
 import { bareNameTarget, isPictureName, linkFile, linkWritten, ownLinkEdits, rewriteHeadingReferences, withLinkFiles, type LinkEdit } from "../shared/docLinks";
 import { parsePlan, printPlan, isPlanPath } from "./plan/model";
@@ -581,7 +581,7 @@ export async function newTicketFile(ticketFolder: string, key: string) {
  * nothing else in it is touched. Read from the open document when that is
  * such a file, or from a path.
  */
-export async function importTickets() {
+export async function importTickets(given?: string) {
 	if (!writablePrimary(() => areaFolder("tickets"))) return;
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
@@ -591,11 +591,34 @@ export async function importTickets() {
 	// Both spelled the one way the editor spells a path: a drive's letter is lowered there.
 	const notProjectJson = (p: string) => !isPlanPath(p) && !/^(package|tsconfig|jsconfig|settings)\.json$/i.test(baseName(p)) && !canonical(p).includes("/.ssl-studio/");
 	const inFolder = open && exported.test(open) && notProjectJson(open) && !canonical(open).startsWith(canonical(areaFolder("registries"))) ? relativeTo(startRoot, open) : "";
-	let typed: string;
+	let typed = "";
 	let from: string;
 	let text: string | null;
-	// In the app, with no export open, the system's own dialog finds the file: a download is not in the project.
-	if (!inFolder && state.info?.host === "app") {
+	// The files here that may be one, to choose from; the export that is open first, then those that are called one.
+	const mayBe = (await backend.files().catch(() => null)) ?? [];
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	const inProject = mayBe
+		.map((path) => (isInside(startRoot, path) ? relativeTo(startRoot, path) : path).split("\\").join("/"))
+		.filter((path) => exported.test(path) && notProjectJson(joinPath(startRoot, path)) && !canonical(joinPath(startRoot, path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|schema)\//.test(path));
+	const called = (path: string) => (path === inFolder ? 2 : /jira|export|ticket|issue|backlog/i.test(baseName(path)) ? 1 : 0);
+	const files = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])].sort((a, b) => called(b) - called(a) || a.localeCompare(b));
+	if (given && isInside(startRoot, given)) typed = relativeTo(startRoot, given).split("\\").join("/");
+	// With none that looks like one, the app's own dialog is the shorter way.
+	else if (files.some(called) || (files.length && state.info?.host !== "app")) {
+		const ELSEWHERE = "\0elsewhere";
+		const chosen = await quickPick<string>({
+			title: "Import tickets",
+			placeholder: "Which export? CSV, or the JSON of a ticket system's API",
+			items: [
+				...files.map((path) => ({ label: baseName(path), value: path, description: dirName(path) === "." ? "" : dirName(path), icon: "file" as const })),
+				{ label: "Another file…", value: ELSEWHERE, icon: "folder" as const, divide: true },
+			],
+		});
+		if (!chosen || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+		if (chosen !== ELSEWHERE) typed = chosen;
+	}
+	// In the app, the system's own dialog finds any other file: a download is not in the project.
+	if (!typed && state.info?.host === "app") {
 		let picked: { path: string; text: string } | null;
 		try {
 			picked = await backend.pickExport();
@@ -606,7 +629,7 @@ export async function importTickets() {
 		if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		[typed, from, text] = [baseName(picked.path), picked.path, picked.text];
 	} else {
-		typed = (await ask("The exported file (CSV or JSON): its path in this folder, or its whole path anywhere", inFolder))?.trim() ?? "";
+		typed ||= (await ask("The exported file (CSV or JSON): its path in this folder, or its whole path anywhere"))?.trim() ?? "";
 		if (!typed || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		// As a person writes a path: in quotes when it was copied, from "~" for their own folder, or up and out of this one.
 		const said = typed.replace(/^(["'])(.*)\1$/, "$2");
@@ -660,7 +683,7 @@ export async function importTickets() {
 	if (newCount > 0) {
 		const SINGLE = "Import as single files";
 		const FOLDERS = "Import as ticket folders";
-		const said = `${read.tickets.length} ${read.tickets.length === 1 ? "ticket" : "tickets"} in ${typed}: ${newCount} new, ${here} already here.${here ? " What differs in those is shown to you next: nothing in them changes before you say so." : ""}`;
+		const said = `${read.tickets.length} ${read.tickets.length === 1 ? "ticket" : "tickets"} in ${typed}${here ? `: ${newCount} new, ${here} already here` : ", all new"}.${here ? " What differs in those is shown to you next: nothing in them changes before you say so." : ""}`;
 		const picked = await choose(said, [FOLDERS, SINGLE]);
 		if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		useFolders = picked === FOLDERS;
@@ -670,6 +693,9 @@ export async function importTickets() {
 		(useFolders ? joinPath(areaFolder("tickets"), ticket.key, `${ticket.key}.md`) : joinPath(areaFolder("tickets"), `${ticket.key}.md`));
 	const counts = { made: 0, updated: 0, same: 0, kept: 0, skipped: read.skipped, pulls: read.pulls };
 	let failed = 0;
+	const last = lastTakenIn();
+	/** Those whose signs are kept: what was taken, or answered with "Keep mine", is not asked about again until it changes there. */
+	const settled: ImportedTicket[] = [];
 	const unset = new Set<string>();
 	const unclosed = new Set<string>();
 	/** Those that are here and differ, in the order of the export. */
@@ -701,13 +727,14 @@ export async function importTickets() {
 				await put(dest, withComments(fresh, ticket.comments ?? []), false);
 				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 				counts.made++;
+				settled.push(ticket);
 				continue;
 			}
-			const merge = mergedTicket(was, ticket);
+			const merge = mergedTicket(was, changedSince(ticket, last[ticket.key.toLowerCase()]));
 			for (const field of merge.unset) unset.add(`${ticket.key} ${field}`);
 			if (merge.unclosed) unclosed.add(ticket.key);
-			if (merge.text === was) counts.same++;
-			else differ.push({ key: ticket.key, title: ticket.title, path: dest, was, merge });
+			if (merge.text === was) (counts.same++, settled.push(ticket));
+			else differ.push({ key: ticket.key, title: ticket.title, path: dest, was, merge, settled: () => keepTakenIn([ticket]) });
 		} catch (e: any) {
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 			failed++;
@@ -715,6 +742,7 @@ export async function importTickets() {
 		}
 	}
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	keepTakenIn(settled);
 	if (counts.made) setState((s) => { s.treeVersion += 1; });
 	if (unset.size) {
 		const named = [...unset];
@@ -724,17 +752,32 @@ export async function importTickets() {
 		const named = [...unclosed];
 		notify(`Not compared, because the file's front matter is not closed (no closing ---): ${named.slice(0, 6).join(", ")}${named.length > 6 ? ` and ${named.length - 6} more` : ""}. Close it in the text.`, "error");
 	}
-	const told = () => notify(`${importSummary(counts)}${failed ? ` (${failed} failed)` : ""}`);
+	const told = () => notify(`${importSummary(counts)}${failed ? ` (${failed} failed)` : ""}`, "info", counts.made > 1 ? { label: "Show them", run: () => void import("./commands").then((all) => all.runCommand("docs")) } : undefined);
 	if (differ.length) return settleDifferences(differ, counts, told);
 	if (counts.made || counts.same || !failed) told();
 	if (counts.made === 1 && read.tickets.length === 1) await openFile(destPath(read.tickets[0]!));
 }
 
-type TicketDifference = { key: string; title: string; path: string; was: string; merge: TicketMerge };
+type TicketDifference = { key: string; title: string; path: string; was: string; merge: TicketMerge; /** It was taken or refused: what the export says now is known. */ settled: () => void };
+
+const takenInKey = () => `ssl-studio.tickets-taken-in:${workspaceKey(state.workspace)}`;
+/** What each ticket said in the export it was last taken in from, on this computer: its signs, by its key. */
+function lastTakenIn(): Record<string, TicketSigns> {
+	try {
+		const kept = JSON.parse(recall(takenInKey()) ?? "{}");
+		return kept && typeof kept === "object" && !Array.isArray(kept) ? kept : {};
+	} catch {
+		return {};
+	}
+}
+function keepTakenIn(tickets: readonly ImportedTicket[]) {
+	if (tickets.length) remember(takenInKey(), JSON.stringify({ ...lastTakenIn(), ...Object.fromEntries(tickets.map((ticket) => [ticket.key.toLowerCase(), signsOf(ticket)])) }));
+}
 
 /**
  * The tickets an import differs from (ADR 0066): named, each with what differs. One that is chosen is shown in the
- * review, to be taken or left; then the list is there again without it. Leaving the list keeps the rest as it is.
+ * review, to be taken or left; then the list is there again without it. Leaving the list keeps the rest as it is, and the
+ * next import names them again; what was taken, or kept on purpose, it names only where the export has changed since.
  */
 async function settleDifferences(open: TicketDifference[], counts: { updated: number; kept: number }, told: () => void): Promise<void> {
 	const startRoot = root();
@@ -744,25 +787,28 @@ async function settleDifferences(open: TicketDifference[], counts: { updated: nu
 	const take = async (one: TicketDifference, text: string) => {
 		if ((await current(one.path)) !== one.was) throw new Error(`${one.key} has changed since the export was read. Import again to compare it as it is now.`);
 		await put(one.path, text, true);
+		one.settled();
 		counts.updated++;
 	};
 	const plain = open.filter((one) => one.merge.fieldsOnly);
 	const picked = open.length
-		? await quickPick<TicketDifference | "plain">({
+		? await quickPick<TicketDifference | "plain" | "mine">({
 				title: open.length === 1 ? "One ticket here differs from the export" : `${open.length} tickets here differ from the export`,
-				placeholder: "Choose one to see the difference and take it or keep yours. Esc keeps the rest as they are.",
+				placeholder: "Choose one to see its difference. Esc leaves the rest as they are.",
 				items: [
 					...open.map((one) => ({ label: `${one.key}: ${one.title}`, value: one, icon: "split-horizontal" as const, description: one.merge.changes.join("; "), keywords: `${one.key} ${one.title}` })),
 					// What these change is written whole in the list.
 					...(plain.length > 1
 						? [{ label: `Take the ${plain.length} where only fields differ`, value: "plain" as const, icon: "check" as const, description: plain.map((one) => one.key).join(", "), divide: true }]
 						: []),
+					...(open.length > 1 ? [{ label: `Keep mine for all ${open.length}`, value: "mine" as const, icon: "close" as const, description: "Not asked about again until the export says something new of them", divide: plain.length < 2 }] : []),
 				],
 			})
 		: null;
 	if (!still()) return;
 	const rest = (settled: readonly TicketDifference[]) => settleDifferences(open.filter((one) => !settled.includes(one)), counts, told);
-	if (!picked) {
+	if (!picked || picked === "mine") {
+		if (picked) for (const one of open) one.settled();
 		counts.kept += open.length;
 		if (counts.updated) setState((s) => { s.treeVersion += 1; });
 		return told();
@@ -799,6 +845,7 @@ async function settleDifferences(open: TicketDifference[], counts: { updated: nu
 		},
 		onReject: () => {
 			if (!still()) return;
+			picked.settled();
 			counts.kept++;
 			void rest([picked]);
 		},
@@ -5051,7 +5098,7 @@ export async function saveExportFile(
 			});
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 			setState((s) => { s.treeVersion += 1; });
-			notify(`Saved export to ${relativeTo(startRoot, dest)}.`);
+			notify(`Saved export to ${relativeTo(startRoot, dest)}.`, "info", /\.(?:md|csv)$/i.test(dest) ? { label: "Open", run: () => void openFile(canonical(dest)) } : undefined);
 			return true;
 		} catch (e: any) {
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
@@ -5063,7 +5110,7 @@ export async function saveExportFile(
 	const payload = typeof content === "function" ? await content(fallbackDest) : content;
 	if (startRoot ? !sameWorkspace(startRoot, startWsKey, startEpoch) : workspaceResetEpoch() !== startEpoch) return false;
 	downloadBlobFile(filename, payload, mime);
-	notify(`Exported ${filename}.`);
+	notify(`Exported ${filename} to this browser's downloads.`);
 	return true;
 }
 
@@ -6190,7 +6237,9 @@ export async function closeoutTicket(ticketPath: string, key: string): Promise<v
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
-	const allDocs = docs();
+	// The list has the ticket as it is on disk. What was ticked and not saved yet counts: it is what is on the screen.
+	const written = documents.get(canonical(ticketPath))?.model.getValue();
+	const allDocs = docs().map((d) => (written !== undefined && canonical(d.path) === canonical(ticketPath) ? { ...d, tasks: taskTally(written) ?? undefined } : d));
 	const ticketDoc = allDocs.find((d) => canonical(d.path) === canonical(ticketPath));
 	const title = ticketDoc?.title || key;
 	const [{ gitStatus }, headSha, allTestRuns] = await Promise.all([
@@ -6224,6 +6273,13 @@ export async function closeoutTicket(ticketPath: string, key: string): Promise<v
 	if (isPrimaryReadOnly() || isPathReadOnly(ticketPath)) {
 		notify("Cannot close out a ticket inside a read-only workspace folder.", "error");
 		return;
+	}
+
+	// A ticket that is closed out is so on disk too, with the last points ticked: a status set in an unsaved editor
+	// stays there, and Git and the next person had the ticket as "To Do" with nothing done.
+	if (state.dirty[canonical(ticketPath)]) {
+		if (!(await save(canonical(ticketPath), { format: false }))) return;
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	}
 
 	// 1. Mark ticket status `done` if not already.
@@ -7216,7 +7272,8 @@ export async function exportReleaseBundle(
 	};
 
 	const docsRel = (state.project?.docs ?? "docs").replace(/^[./\\]+|[\\/]+$/g, "");
-	const fileSlug = slug(releaseName).toLowerCase() || `release-${today()}`;
+	// "4.2" stays "4.2": a file may have a point in its name.
+	const fileSlug = releaseName.split(".").map((part) => slug(part)).filter(Boolean).join(".").toLowerCase() || `release-${today()}`;
 	const subtitle = `${bundleInput.projectName} · Generated ${today()}`;
 
 	if (chosenFormat === "csv") {

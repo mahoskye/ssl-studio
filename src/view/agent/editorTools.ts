@@ -232,16 +232,19 @@ function edited(text: string, old: string, put: string): { text: string } | stri
 	return next === ours ? "That changes nothing: old_text and new_text are the same." : { text: text.includes("\r\n") ? next.replace(/\n/g, "\r\n") : next };
 }
 
-/** The edits of one file are one line of the conversation, with their sum, until the agent says something. */
-const changing = new Map<string, { id: number; added: number; removed: number; made?: boolean }>();
-function stepOn(rel: string, { added, removed }: { added: number; removed: number }) {
+/** The edits of one file are one line of the conversation, until the agent says something: what they come to, as the list of changed files counts it. */
+const changing = new Map<string, { id: number; from: string | null }>();
+function stepOn(rel: string, now: string, after: string) {
 	const was = changing.get(rel);
 	const before = was && sameStretch(was.id) ? was : undefined;
-	// A file made just now is new, whatever was put right in it since: it has more lines or fewer.
-	const sum = before?.made ? { made: true, added: before.added + added - removed, removed: 0 } : { added: (before?.added ?? 0) + added, removed: (before?.removed ?? 0) + removed };
-	const id = editorStep(`${sum.made ? "Created" : "Changed"} ${short(rel)}  ${sum.made ? `+${sum.added}` : countsSaid(sum)}`, "change", before?.id);
-	if (id !== undefined) changing.set(rel, { id, ...sum });
+	const from = before ? before.from : now;
+	// A file made just now is new, whatever was put right in it since.
+	const id = editorStep(changeSaid(rel, from, after), "change", before?.id);
+	if (id !== undefined) changing.set(rel, { id, from });
 }
+
+/** What became of a file: from the text it had to the one it has, and not the sum of the edits on the way there. */
+export const changeSaid = (rel: string, from: string | null, after: string) => (from === null ? `Created ${short(rel)}  +${linesOf(after).length}` : `Changed ${short(rel)}  ${countsSaid(lineCounts(from, after))}`);
 
 /** A file's folder and name: what tells it apart in a narrow panel. */
 const short = (rel: string) => rel.split("/").slice(-2).join("/");
@@ -302,7 +305,7 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 		record(path, null, text, null, true);
 		const added = linesOf(text).length;
 		const id = editorStep(`Created ${short(rel)}  +${added}`, "change");
-		if (id !== undefined) changing.set(rel, { id, added, removed: 0, made: true });
+		if (id !== undefined) changing.set(rel, { id, from: null });
 		return { text: `Created ${rel}.\n${await findingsSaid(path, text)}`.trim() };
 	}
 	// A cell of a table that is being typed in belongs to the row it is in now.
@@ -347,7 +350,7 @@ async function changeTo(path: string, rel: string, now: string, next: string, wa
 	const before = snapshot(changes).list.find((c) => c.path === path)?.before;
 	const put = await putIn(path, next, now);
 	if (!put) return failed(`${rel} could not be changed. Read it again.`);
-	stepOn(rel, lineCounts(now, put.after));
+	stepOn(rel, now, put.after);
 	// All that is wrong in a file the agent made is its own: nothing of it was there before.
 	const found = await findingsSaid(path, put.after, before === null || against === null ? undefined : (before ?? now));
 	const formatted = !put.why && plain(put.after) !== plain(next) ? " It was formatted as it was saved: read it before you change it again." : "";

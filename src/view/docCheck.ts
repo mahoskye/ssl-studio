@@ -6,6 +6,7 @@ import { createEffect, createRoot, snapshot } from "solid-js";
 import { checkTables } from "../shared/docTables";
 import { jsonProblem } from "../shared/jsonCheck";
 import { isInside, joinPath } from "../shared/paths";
+import { DOC_FOLDERS } from "../shared/projectDocs";
 import { looksLikeXml, xmlProblem } from "../shared/xmlCheck";
 import { backend } from "./backend";
 import { monaco } from "./editor/monaco";
@@ -24,13 +25,21 @@ export function isSchemaDoc(path?: string): boolean {
 	return isInside(schemaDir, path);
 }
 
+/** A ticket says what was asked, in the words and tables of whoever asked: often it comes from another system as it is. */
+function isTicketDoc(path?: string): boolean {
+	const cur = snapshot(state);
+	if (!path || !cur.workspace?.root) return false;
+	const parts = (cur.project?.docs ?? "docs").split(/[\\/]/).filter((p) => p && p !== ".");
+	return !parts.includes("..") && isInside(joinPath(cur.workspace.root, ...parts, DOC_FOLDERS.tickets), path);
+}
+
 export function trackDoc(model: monaco.editor.ITextModel, path?: string) {
 	// Schema reference tables hold real STARLIMS SQL identifiers and column types that naturally exceed 20 chars.
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let published = false;
 	const run = () => {
 		if (model.isDisposed()) return;
-		if (isSchemaDoc(path)) {
+		if (isSchemaDoc(path) || isTicketDoc(path)) {
 			if (published) {
 				published = false;
 				publishFindings(model, OWNER, []);

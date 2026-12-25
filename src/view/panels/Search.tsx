@@ -1188,6 +1188,17 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		}
 	};
 
+	// A file of the list that is saved is looked in again: the list went on showing a line that was changed since.
+	let savedTimer: ReturnType<typeof setTimeout> | undefined;
+	const stopListening = historyChanged.listen((path) => {
+		if (!path || replaceBusy || !untrack(hits).some((hit) => canonical(hit.path) === path)) return;
+		clearTimeout(savedTimer);
+		savedTimer = setTimeout(() => {
+			if (!debounceTimer && !replaceBusy && untrack(status) === "done" && untrack(asked)) ((keepDismissedOnNextRun = true), void run({ query: untrack(asked), record: false }));
+		}, 400);
+	});
+	onCleanup(() => (stopListening(), clearTimeout(savedTimer)));
+
 	const scheduleSearch = (overrides: RunOverrides = {}, delayMs?: number) => {
 		clearDebounce();
 		const q = overrides.query ?? (input ? input.value : typed());

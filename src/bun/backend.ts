@@ -4,7 +4,7 @@ import { openInSystemApp, revealPathInFileManager, systemPrefersDark } from "./s
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { existsSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
-import type { BackendApi, BackendEvents, HistoryStats, Info, KeptText, LinkTo, LspState, NameIn, SnapshotSource, Workspace, WorkspaceGitRepo } from "../shared/protocol";
+import type { BackendApi, BackendEvents, GitActionResult, HistoryStats, Info, KeptText, LinkTo, LspState, NameIn, SnapshotSource, Workspace, WorkspaceGitRepo } from "../shared/protocol";
 import { linkWritten } from "../shared/docLinks";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
 import { isWorkspaceFilePath, sameWorkspaceId } from "../shared/workspaceFile";
@@ -559,6 +559,22 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		}
 		throw new Error(`outside the workspace: ${repoRoot}`);
 	};
+	/** A step that changes which commit the folder stands on: not in a read-only folder, and the other windows hear of it. */
+	const changeBranches = async <R extends GitActionResult & { conflict?: boolean }>(repoRoot: string | undefined, what: string, step: (git: Git, guard: () => void) => Promise<R>): Promise<GitActionResult & Partial<R>> => {
+		if (disposed || !workspace || workspace.closed) return { ok: false, message: "No workspace open." } as GitActionResult & Partial<R>;
+		const { ws, folder, git } = await resolveRepoTarget(repoRoot);
+		const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
+		if (blocker) return { ok: false, message: readOnlyRepoMessage(blocker, what) } as GitActionResult & Partial<R>;
+		try {
+			const res = await step(git, () => assertRepoMutableSync(ws, git, folder, what));
+			if (res.ok || res.conflict) emitPeerGitChanged(ws, { repoRoot: folder.path, diskChanged: true });
+			return res;
+		} catch (e: any) {
+			if (e instanceof GitMutationGuardError) return { ok: false, message: e.message } as GitActionResult & Partial<R>;
+			throw e;
+		}
+	};
+
 	const realPathBestEffort = (p: string): string => {
 		try {
 			return realpathSync.native(p);
@@ -1653,21 +1669,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.branches();
 		},
-		gitCheckout: async (branch, repoRoot) => {
-			if (disposed || !workspace || workspace.closed) return { ok: false, message: "No workspace open." };
-			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
-			const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
-			if (blocker) return { ok: false, message: readOnlyRepoMessage(blocker, "switch Git branches") };
-			try {
-				const res = await git.checkout(branch, () => assertRepoMutableSync(ws, git, folder, "switch Git branches"));
-				if (res.ok) emitPeerGitChanged(ws, { repoRoot: folder.path, diskChanged: true });
-				return res;
-			} catch (e: any) {
-				if (e instanceof GitMutationGuardError) return { ok: false, message: e.message };
-				throw e;
-			}
-		},
-		gitStash: async (action, message, repoRoot) => {
+		gitCheckout: (branch, repoRoot) => changeBranches(repoRoot, "switch Git branches", (git, guard) => git.checkout(branch, guard)),
+		gitCreateBranch: (branch, repoRoot) => changeBranches(repoRoot, "make a Git branch", (git, guard) => git.createBranch(branch, guard)),
+		gitMerge: (branch, repoRoot) => changeBranches(repoRoot, "merge a Git branch", (git, guard) => git.merge(branch, guard)),
+		gitMergeAbort: (repoRoot) => changeBranches(repoRoot, "give up a merge", (git, guard) => git.abortMerge(guard)),
+		gitStash: async (action, message, repoRoot, options) => {
 			if (disposed || !workspace || workspace.closed) return { ok: false, message: "No workspace open." };
 			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
 			const guard = action !== "list" ? () => assertRepoMutableSync(ws, git, folder, "modify the Git stash") : undefined;
@@ -1676,7 +1682,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				if (blocker) return { ok: false, message: readOnlyRepoMessage(blocker, "modify the Git stash") };
 			}
 			try {
-				const res = await git.stash(action, message, guard);
+				for (const path of options?.paths ?? []) ws.assertWritable(path);
+				const res = await git.stash(action, message, guard, options);
 				const mutated =
 					action === "push"
 						? res.ok

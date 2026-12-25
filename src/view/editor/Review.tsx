@@ -409,7 +409,9 @@ function DiffCounts(props: { stats: { added: number; removed: number; modified: 
 			<Show when={props.stats.modified}>
 				<span class="csv-stat modified">~{props.stats.modified} modified</span>
 			</Show>
-			<span class="meta">{props.stats.same} unchanged</span>
+			<Show when={props.stats.same}>
+				<span class="meta">{props.stats.same} unchanged</span>
+			</Show>
 		</>
 	);
 }

@@ -68,14 +68,16 @@ the JSON its API returns
 ([ADR 0016](adr/0016-an-export-is-read-where-it-lies-and-comes-across-as-markdown.md)).
 
 - **The export stays where it was downloaded.** In the app the system's
-  file dialog finds it; in a browser tab, type its whole path.
+  file dialog finds it. A CSV or JSON file in the project is chosen from a list.
 - **It asks first,** saying how many tickets are new and how many are
   already here.
 - **A ticket already here changes only when you say so**
   ([ADR 0066](adr/0066-an-import-shows-what-differs-before-it-changes-a-ticket.md)).
   The tickets that differ are listed, each with what differs: its state,
   its description, a comment. Choose one to see the difference, then take it
-  or keep yours. What you wrote in the ticket stays either way.
+  or keep yours. What you wrote in the ticket stays either way. The next
+  export lists only what it says anew
+  ([ADR 0086](adr/0086-an-import-remembers-what-the-export-said.md)).
 - **Comments come in** under "Comments in the ticket system", each with its
   time, and once however often you import.
 - **A ticket goes under what it is part of:** a sub-task under its parent,

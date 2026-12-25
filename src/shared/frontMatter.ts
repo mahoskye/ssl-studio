@@ -291,7 +291,8 @@ export function summaryOf(text: string): string {
 	if (said) return said;
 	const paragraph = withoutFenced(body)
 		.split(/\n\s*\n/)
-		.map((block) => block.trim())
+		// A heading with its text right under it, as tickets from elsewhere have it, is one block with it.
+		.map((block) => block.trim().replace(/^(?:#{1,6} [^\n]*\n\s*)+/, ""))
 		.find((block) => block && !/^(#|```|~~~|\||<!--|[-*+]\s|\d+\.\s|>|---)/.test(block));
 	if (!paragraph) return "";
 	const flat = plain(paragraph);

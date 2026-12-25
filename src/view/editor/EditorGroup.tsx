@@ -44,6 +44,7 @@ import { docsGoverningFile, ticketForFile } from "../../shared/workContext";
 import { TableView } from "./TableView";
 import { FileView } from "./FileView";
 import { useDebugMarks } from "./debugMarks";
+import { useConflictMarks } from "./conflictMarks";
 import { useGitMarks } from "./gitMarks";
 import { installCommentCommands } from "./sslComments";
 import { installFormatterIndent } from "./sslIndent";
@@ -556,6 +557,7 @@ export function EditorGroup(props: { index: number }) {
 			createRoot((dispose) => {
 				disposeGitMarks = dispose;
 				useGitMarks(editor, () => active());
+				useConflictMarks(editor);
 				useDebugMarks(editor, () => active());
 			});
 		});
@@ -758,6 +760,9 @@ export function EditorGroup(props: { index: number }) {
 				const doc = path ? documents.get(path) : undefined;
 				ed.setModel(null);
 				ed.updateOptions(options);
+				// Shown again after a document or a table was in front, it still has the size it had hidden (five pixels
+				// each way): a line was then brought into view of that, and the file stood scrolled down or to the right.
+				if (monacoShown) ed.layout();
 				ed.setModel(doc?.model ?? null);
 				shown = doc ? path : null;
 				if (doc) {

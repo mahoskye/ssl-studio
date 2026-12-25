@@ -1095,9 +1095,11 @@ describe("Pairwise Matrix #2 & Pure Agent Logic — Context Budget, Unified Diff
 		expect(composerSend("  check EQ-01  ", false)).toEqual({ send: "check EQ-01", draft: "" });
 
 		// The line under a reply: a stopped one has no count of tokens, and does not say it was interrupted as well.
-		expect(turnNote("succeeded", { tokens: { input: 120, output: 40 }, cost: 0.02 })).toBe("succeeded · 120 in / 40 out tokens, cost 0.02");
-		expect(turnNote("stopped by you", { tokens: { input: 0, output: 0 }, error: "Step interrupted" })).toBe("stopped by you");
-		expect(turnNote("failed", { error: "no such model" })).toBe("failed · no such model");
+		expect(turnNote("succeeded", { tokens: { input: 120, output: 40 }, cost: 0.02 })).toBe("120 tokens in, 40 out, cost 0.02");
+		expect(turnNote("stopped by you", { tokens: { input: 0, output: 0 }, error: "Step interrupted" })).toBe("Stopped by you");
+		// The app ended it: a heading that can be seen, the reason as a sentence, and figures that can be read.
+		expect(turnNote({ because: "It went round in circles." }, { tokens: { input: 3104085, output: 7025 }, error: "Step interrupted" })).toBe("Stopped before it was done\nIt went round in circles.\n3,104,085 tokens in, 7,025 out");
+		expect(turnNote("failed", { error: "no such model" })).toBe("The agent could not answer\nno such model");
 		// cutNote & groupModels & decideModel (REQ-03, REQ-04).
 		expect(cutNote(false, true)).toBeNull();
 		expect(cutNote(true, true)).toContain("most likely the start");

@@ -13,6 +13,7 @@ import { baseName, dirName, isInside, joinPath, relativeTo, resolvePath } from "
 import { isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import {
+	beginsScriptName,
 	extractSchemaColumns,
 	extractSchemaPreview,
 	findSchemaDocForIdentifier,
@@ -816,6 +817,7 @@ export function registerSchemaHoverProviders(): void {
 				}
 				if (model.isDisposed()) return null;
 
+				if (lang === "ssl" && beginsScriptName(lineText, word.startColumn - 1, word.endColumn - 1)) return null;
 				// 3. Documented schema table hover (enriched with governing decisions, open questions & registry rows)
 				const tableDoc = findSchemaDocForIdentifier(word.word, allDocs);
 				if (tableDoc) {
@@ -884,7 +886,7 @@ export function registerSchemaHoverProviders(): void {
 				if (SQL_RESERVED_KEYWORDS.has(word.word.toLowerCase()) || !hasSchemaTables(allDocs) || (lang === "ssl" && isSslOwnWord(await sslFacts(model), position.lineNumber - 1, word.startColumn - 1))) {
 					return null;
 				}
-				if (model.isDisposed()) return null;
+				if (model.isDisposed() || (lang === "ssl" && beginsScriptName(lineText, word.startColumn - 1, word.endColumn - 1))) return null;
 				const tableDoc = findSchemaDocForIdentifier(word.word, allDocs);
 				if (tableDoc) {
 					return definitionLocation(tableDoc.path, 1);
@@ -938,6 +940,8 @@ export function registerSchemaHoverProviders(): void {
 				const prefix = wordMatch[1]!;
 				const prefixLower = prefix.toLowerCase();
 				const range = new monaco.Range(position.lineNumber, position.column - prefix.length, position.lineNumber, position.column);
+				// A word alone in its quotes is a value ("month"), and not a table: the tables are in statements.
+				if (lang === "ssl" && /["']$/.test(lineBefore.slice(0, lineBefore.length - prefix.length)) && /^["']/.test(model.getLineContent(position.lineNumber).slice(position.column - 1))) return { suggestions: [] };
 				const suggestions: monaco.languages.CompletionItem[] = [];
 				const seenTables = new Set<string>();
 
@@ -1084,7 +1088,7 @@ export function registerSchemaHoverProviders(): void {
 							const from = m.index;
 							const to = from + m[0].length;
 							if (taken.some(([a, b]) => from < b && to > a)) continue;
-							if (SQL_RESERVED_KEYWORDS.has(m[0].toLowerCase())) continue;
+							if (SQL_RESERVED_KEYWORDS.has(m[0].toLowerCase()) || (lang === "ssl" && beginsScriptName(text, from, to))) continue;
 							if (lang === "ssl" && isSslOwnWord(facts, lineNum - 1, from, ownNames?.get(lineNum - 1) ?? (ownNames ? [] : undefined))) continue;
 							if (/^[A-Z]?[a-z]+$/.test(m[0]) && !code[lineNum - 1]?.slice(from, to).trim()) continue;
 							const doc = findSchemaDocForIdentifier(m[0], allDocs);

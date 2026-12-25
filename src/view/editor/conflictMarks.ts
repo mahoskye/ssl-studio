@@ -1,0 +1,108 @@
+// What a merge left to settle, drawn in the editor as VS Code draws it: the two sides in two colours, and over each
+// conflict what can be done with it. Which lines they are is worked out in src/shared/conflicts.ts.
+import { onCleanup } from "solid-js";
+import { conflictFrom, conflictsIn, linesTaken, type Conflict, type Side } from "../../shared/conflicts";
+import { canonical, documents, isPathReadOnly, notify } from "../state";
+import { monaco } from "./monaco";
+
+/** How long after the last key the marks are worked out again. */
+const SETTLE_MS = 80;
+const TAKE = "ssl-studio.takeConflictSide";
+
+const conflictsOf = (model: monaco.editor.ITextModel): Conflict[] => (model.isDisposed() || !model.getValue().includes("<<<<<<< ") ? [] : conflictsIn(model.getLinesContent()));
+
+/** Takes a side of the conflict that begins on a line, as one edit that can be undone. */
+export function takeSide(model: monaco.editor.ITextModel, start: number, side: Side): boolean {
+	const conflict = conflictsOf(model).find((each) => each.start === start);
+	if (!conflict || isPathReadOnly(canonical(model.uri.fsPath))) return false;
+	const taken = linesTaken(model.getLinesContent(), conflict, side);
+	const last = conflict.end === model.getLineCount();
+	const text = taken.join(model.getEOL());
+	// The conflict's lines go with their line ends, so that nothing taken leaves no empty line behind.
+	const range = last ? new monaco.Range(conflict.start, 1, conflict.end, model.getLineMaxColumn(conflict.end)) : new monaco.Range(conflict.start, 1, conflict.end + 1, 1);
+	model.pushStackElement();
+	model.pushEditOperations([], [{ range, text: last || !taken.length ? text : text + model.getEOL() }], () => null);
+	model.pushStackElement();
+	return true;
+}
+
+/** The last one of a file is settled: said, with the way to the next file, or to the commit. */
+async function afterLast(path: string) {
+	const { baseName } = await import("../../shared/paths");
+	const { isInConflict, stageSettled } = await import("../git");
+	if (!isInConflict(path)) return;
+	const said = `No conflict is left in ${baseName(path)}.`;
+	// It stays until the file is staged, by this button or in any other way.
+	notify(said, "info", { label: "Save and stage", run: () => void stageSettled(path) }, () => (isInConflict(path) ? said : null));
+}
+
+let registered = false;
+function register() {
+	if (registered) return;
+	registered = true;
+	monaco.editor.registerCommand(TAKE, (_accessor, uri?: string, start?: number, side?: Side) => {
+		const model = uri ? monaco.editor.getModel(monaco.Uri.parse(uri)) : null;
+		if (model && start && side && takeSide(model, start, side) && !conflictsOf(model).length) void afterLast(canonical(model.uri.fsPath));
+	});
+	monaco.languages.registerCodeLensProvider("*", {
+		provideCodeLenses(model) {
+			if (model.uri.scheme !== "file") return null;
+			const lenses = conflictsOf(model).flatMap(({ start, current, incoming }) => {
+				const range = new monaco.Range(start, 1, start, 1);
+				const lens = (side: Side, title: string, tooltip: string) => ({ range, command: { id: TAKE, title, tooltip, arguments: [model.uri.toString(), start, side] } });
+				return [
+					lens("current", "Accept current", `Keep what is here${current && current !== "HEAD" ? ` (${current})` : ""}`),
+					lens("incoming", "Accept incoming", `Take what comes in${incoming ? ` (${incoming})` : ""}`),
+					lens("both", "Accept both", "Keep both, what is here first"),
+				];
+			});
+			return { lenses, dispose: () => {} };
+		},
+	});
+}
+
+/** Draws the conflicts of the file an editor shows. Called where the editor is made. */
+export function useConflictMarks(editor: monaco.editor.IStandaloneCodeEditor) {
+	register();
+	const marks = editor.createDecorationsCollection();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const draw = () => {
+		const model = editor.getModel();
+		const out: monaco.editor.IModelDeltaDecoration[] = [];
+		const lines = (from: number, to: number, name: string, says?: string) => {
+			if (from > to || !model) return;
+			out.push({ range: new monaco.Range(from, 1, to, says ? model.getLineMaxColumn(to) : 1), options: { isWholeLine: true, className: `conflict-lines ${name}`, ...(says ? { after: { content: `  ${says}`, inlineClassName: "conflict-says" } } : {}) } });
+		};
+		for (const { start, base, middle, end } of model ? conflictsOf(model) : []) {
+			lines(start, start, "current head", "what is here");
+			lines(start + 1, (base ?? middle) - 1, "current");
+			if (base) lines(base, middle - 1, "before");
+			lines(middle + 1, end - 1, "incoming");
+			lines(end, end, "incoming head", "what comes in");
+		}
+		marks.set(out);
+	};
+	const typed = editor.onDidChangeModelContent(() => {
+		clearTimeout(timer);
+		timer = setTimeout(draw, SETTLE_MS);
+	});
+	const switched = editor.onDidChangeModel(draw);
+	draw();
+	onCleanup(() => {
+		clearTimeout(timer);
+		typed.dispose();
+		switched.dispose();
+		marks.clear();
+	});
+}
+
+/** Goes to the next conflict of the file in front, or the one before. False when it has none. */
+export function goToConflict(editor: monaco.editor.ICodeEditor, back = false): boolean {
+	const model = editor.getModel();
+	const to = model && conflictFrom(conflictsOf(model), editor.getPosition()?.lineNumber ?? 1, back);
+	if (!to || !documents.has(canonical(model.uri.fsPath))) return false;
+	editor.setPosition({ lineNumber: to.start, column: 1 });
+	editor.revealLineInCenter(to.start);
+	editor.focus();
+	return true;
+}

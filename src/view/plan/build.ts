@@ -8,6 +8,7 @@ import { decisionsOf, hashText, planTargetsOf, readBlocks, type NodeMap, type Sp
 import { nodeDocsOf, type Plan } from "./model";
 import { isLocalModelRef } from "../../shared/agentModels";
 import { languageFor } from "../../shared/languages";
+import { documentHeadings } from "../../shared/markdownEdit";
 import { hasControlChars } from "../../shared/paths";
 import { diagnosticFixHint, SSL_ESSENTIALS_GUARDRAIL } from "../../shared/sslStarterPack";
 
@@ -722,6 +723,20 @@ export function lacksTheUnsent(procedure: string, sent: number, reply: string): 
 export function longAsScript(script: string, piece: string): boolean {
 	const count = (text: string) => text.split(/\r?\n/).filter((line) => line.trim()).length;
 	return beginsAndEndsAs(script, piece) || count(piece) * 3 >= count(script) * 2;
+}
+
+/**
+ * Whether a reply can stand for a whole document: it begins as the document does and has most of its headings, or
+ * begins and ends as it does. A message about the work, asked with a ticket in front, is neither, and accepting it as
+ * the ticket's new text took everything the ticket said.
+ */
+export function standsForDocument(doc: string, reply: string): boolean {
+	const names = (text: string) => documentHeadings(text).map((each) => each.text.trim().toLowerCase());
+	const [ours, theirs] = [names(doc), new Set(names(reply))];
+	const kept = ours.filter((name) => theirs.has(name)).length;
+	const first = (text: string) => text.split(/\r?\n/).find((line) => line.trim())?.trim();
+	const beginsAlike = first(doc) === first(reply) || (ours.length > 0 && names(reply)[0] === ours[0]);
+	return !doc.trim() || beginsAndEndsAs(doc, reply) || (beginsAlike && (ours.length ? kept * 2 > ours.length : reply.trim().length * 2 > doc.trim().length));
 }
 
 /** Whether a piece begins and ends as the file does, which a part of it that was worked on does not. */

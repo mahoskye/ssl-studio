@@ -1,8 +1,10 @@
 // What a whole working day on a project of statements and invoices turned up (2026-12-25): one test for each thing that
 // was in the way, on text and tickets written for it.
-import { readinessSaid } from "../src/shared/docExport";
+import { readinessSaid, ticketsCell } from "../src/shared/docExport";
+import { orphanDocChecks } from "../src/shared/docChecks";
+import { summaryOf } from "../src/shared/frontMatter";
 import { typeAhead, typedWord } from "../src/view/panels/rowMoves";
-import { referencedSchemaTables, referencedTableNames } from "../src/shared/schemaIndex";
+import { beginsScriptName, referencedSchemaTables, referencedTableNames } from "../src/shared/schemaIndex";
 import { describe, expect, test } from "bun:test";
 import { SearchQuery } from "@codemirror/search";
 import { EditorState } from "@codemirror/state";
@@ -12,14 +14,14 @@ import { statusChoices, statusSaid } from "../src/shared/projectDocs";
 import type { DocFile } from "../src/shared/protocol";
 import { parseCreateTables, sqlTablesToMarkdown } from "../src/shared/sqlSchema";
 import { extractTags } from "../src/shared/tags";
-import { ticketsFromTable } from "../src/shared/ticketImport";
+import { isTicketExport, ticketsFromTable } from "../src/shared/ticketImport";
 import { parseCsv } from "../src/shared/csv";
-import { commonestTickets, ticketsForFile, workLinkOf } from "../src/shared/workContext";
+import { commonestTickets, ticketsForFile, ticketsToOffer, workLinkOf } from "../src/shared/workContext";
 import { computeMinimalTextChange, placeAfter } from "../src/view/panels/markdownBridge";
 import { workList } from "../src/shared/workList";
 import { questionParts } from "../src/view/agent/feed";
 import { listener } from "../src/view/agent/listener";
-import { matchCount } from "../src/view/editor/cmFindPanel";
+import { matchCount, sameMatch } from "../src/view/editor/cmFindPanel";
 import { changeSize } from "../src/view/editor/reviewFlow";
 import { clipFollows, clipItems, countSaid, outermost, pastedFromOutside } from "../src/view/panels/explorerMoves";
 import { questionAndRest } from "../src/shared/contextMenu";
@@ -328,6 +330,14 @@ describe("the ticket offered for a commit", () => {
 	test("is the one in front only among those of as many files", () => {
 		expect(commonestTickets(files, "bil-40").slice(0, 2)).toEqual(["BIL-47", "BIL-40"]);
 		expect(commonestTickets([])).toEqual([]);
+		// Offered are those that most files are for, not one that a shared document names besides.
+		expect(ticketsToOffer([["BIL-47"], ["BIL-47"], ["BIL-47", "BIL-40", "BIL-41"]])).toEqual(["BIL-47"]);
+		expect(ticketsToOffer([["BIL-47"], ["BIL-40"]])).toEqual(["BIL-47", "BIL-40"]);
+		// Eight taken in at once: none by chance, only the one that is worked on.
+		const eight = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => [`BIL-${n}`]);
+		expect(ticketsToOffer(eight)).toEqual([]);
+		expect(ticketsToOffer(eight, "bil-5")).toEqual(["BIL-5"]);
+		expect(ticketsToOffer([])).toEqual([]);
 	});
 });
 
@@ -386,5 +396,41 @@ describe("the tables of a script", () => {
 		expect(referencedSchemaTables(code, [all])).toEqual([all]);
 		expect(referencedTableNames(code, [all])).toEqual(["ORDERS", "dbo.BILLING_LOG"]);
 		expect(referencedTableNames("nothing", [{ ...all, schemaObjects: undefined, title: "", name: "ORDERS.md" } as DocFile])).toEqual(["ORDERS"]);
+	});
+});
+
+describe("the second day's findings, on text", () => {
+	test("a document's summary is its first sentence, also where a heading stands right over it", () => {
+		expect(summaryOf("# MET-8: Bring it in\n\n## What is asked\n\n### Why\nSettings come later. More.\n\nLast words.")).toBe("Settings come later.");
+		expect(summaryOf("# Title\n\n### Only a heading\n\nThe text.")).toBe("The text.");
+	});
+	test("the tickets of a cell stand whole, with how many more there are", () => {
+		expect(ticketsCell(["MET-101", "MET-103"])).toBe("MET-101, MET-103");
+		expect(ticketsCell(["MET-101", "MET-103", "MET-104", "MET-105"])).toBe("MET-101, MET-103 +2");
+		expect(ticketsCell([])).toBe("—");
+	});
+	test("a ticket system's export is told from a table of this project", () => {
+		expect(isTicketExport(parseCsv("Issue key,Summary,Status\nA-1,One,To Do\n"))).toBe(true);
+		expect(isTicketExport(parseCsv("name,status,note\nA,active,x\n"))).toBe(false);
+	});
+	test("a description that begins with our own heading does not have it twice", () => {
+		const [read] = ticketsFromTable(parseCsv('Issue key,Summary,Description\nA-1,One,"h2. What is asked\n\nTo do it."\n')).tickets;
+		expect(read!.description).toBe("To do it.");
+	});
+	test("the category of a script's name is not the table called the same", () => {
+		const begins = (line: string, word: string) => beginsScriptName(line, line.indexOf(word), line.indexOf(word) + word.length);
+		expect(begins('ExecFunction("Instruments.InstrumentLib.GetInstr", {s});', "Instruments")).toBe(true);
+		expect(begins(':INCLUDE "Instruments.InstrumentLib";', "Instruments")).toBe(true);
+		expect(begins('sSql := "SELECT INSTRUMENTS.ID FROM INSTRUMENTS";', "INSTRUMENTS")).toBe(false);
+		expect(begins('sSql := "SELECT dbo.INSTRUMENTS.ID";', "INSTRUMENTS")).toBe(false);
+	});
+	test("a query kept in the docs folder is no document that somebody forgot to link", () => {
+		const of = (name: string): DocFile => ({ path: `/ws/docs/${name}`, name, group: "docs", exists: true });
+		expect(orphanDocChecks([of("overdue.sql"), of("overdue.md")], new Set()).map((each) => each.path)).toEqual(["/ws/docs/overdue.md"]);
+	});
+	test("a match found in a table's row is found again in its cell, the second as the second", () => {
+		expect(sameMatch("", "due", "due, and due")).toBe(0);
+		expect(sameMatch("**due**, and ", "due", "due, and due")).toBe(9);
+		expect(sameMatch("", "gone", "due")).toBe(-1);
 	});
 });

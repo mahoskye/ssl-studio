@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createRoot, createSignal, flush, snapshot } from "solid-js";
+import { createMemo, createRoot, createSignal, flush, snapshot } from "solid-js";
 import { contrast, luminance } from "../src/shared/contrast";
 import { fixedSqlDialectFor } from "../src/shared/format";
 import { MENU_BAR } from "../src/shared/menuBar";
@@ -3818,6 +3818,27 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		await renameIn([], async ({ said }) => {
 			expect(said()).toEqual(["Renamed “Combine” to “Merge” in 3 files, which are not saved yet."]);
 		});
+	});
+
+	test("[REQ-05] a rename says where the old name still stands in quotes, and that goes when it is put right", async () => {
+		await renameIn(
+			[],
+			async ({ said, models }) => {
+				const still = () => {
+					flush();
+					return state.messages.filter((m) => m.text.includes("in quotes")).map((m) => m.now!());
+				};
+				const read = createRoot((dispose) => ({ dispose, of: createMemo(() => state.messages.find((m) => m.text.includes("in quotes"))?.now?.() ?? null) }));
+				expect(said().at(-1)).toBe("“Combine” still stands in quotes on line 2 of PeerOne.ssl: a rename leaves text as it is.");
+				expect(snapshot(state).messages.at(-1)!.action?.label).toBe("Show it");
+				models()[1].setValue('Merge();\naTests := {"Merge"};\n');
+				expect(still()).toEqual([null]);
+				// And whoever shows it is told so, without anything else having happened.
+				expect(read.of()).toBeNull();
+				read.dispose();
+			},
+			{ "/ws/PeerOne.ssl": 'Combine();\naTests := {"Combine"};\n' },
+		);
 	});
 
 	test("[REQ-05] a rename says which plan still has the old name, and its notice follows what is saved", async () => {

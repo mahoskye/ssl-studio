@@ -240,6 +240,8 @@ const LOOKS_ADO_HTML_RE = /^\s*<(?:div|p|ul|ol|table|span|br|h[1-6]|strong|b|em|
  * What it leaves open is closed, a code fence or an HTML comment: the rest of the ticket was part of it.
  */
 const described = (text: string, wiki: boolean, allowHtml = false) => withoutTags(withTagClosed(withFenceClosed(asMarkdown(text, wiki, allowHtml))));
+/** It goes under "What is asked": one that begins with that heading itself had it twice, one under the other. */
+const withoutItsHeading = (text: string) => text.replace(/^#{1,6} What is asked[ \t]*:?[ \t]*(?:\n+|$)/i, "");
 /** A word behind a `#` in the other system's text ("the last line is #END") is no tag of this project. Code is left as it is. */
 function withoutTags(text: string): string {
 	let fence = "";
@@ -415,6 +417,10 @@ function commentsInJson(value: unknown, wiki: boolean, names: boolean): TicketCo
 /** `names`: the name of who wrote a comment comes in with it (ADR 0066). */
 export type ImportOptions = { names?: boolean };
 
+/** Whether a table is what a ticket system gives out, by the names of its columns: its words are that system's own. */
+export const isTicketExport = (table: Table): boolean =>
+	column(table, ["issue key", "work item id", "issue id"]) >= 0 && column(table, ["summary", "title"]) >= 0 && column(table, ["issue type", "work item type", "status", "state"]) >= 0;
+
 /** The tickets in a table: one for each row that has a key and a title. */
 export function ticketsFromTable(table: Table, { names = false }: ImportOptions = {}): Imported {
 	const key = column(table, ["issue key", "key", "ticket", "work item id", "id", "number", "issue id"]);
@@ -482,7 +488,7 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 			related,
 			...(blocks.length ? { blocks } : {}),
 			...(blockedBy.length ? { blockedBy } : {}),
-			description: described(at(description), wiki, !wiki),
+			description: withoutItsHeading(described(at(description), wiki, !wiki)),
 			...(ac ? { acceptanceCriteria: ac } : {}),
 			...(comments.length ? { comments } : {}),
 		});
@@ -644,7 +650,7 @@ export function ticketsFromJson(value: unknown, { names = false }: ImportOptions
 			...(blockedBy.length ? { blockedBy } : {}),
 			// An API of the Jira kind gives the fields under "fields", and a description that is text in its wiki markup.
 			// What was asked is under one name or another: "description", or an issue's "body".
-			description: described(clean(flat(fields.description ?? fields.body ?? fields.details)), typeof fields.description === "string" && fields !== issue),
+			description: withoutItsHeading(described(clean(flat(fields.description ?? fields.body ?? fields.details)), typeof fields.description === "string" && fields !== issue)),
 			...(comments.length ? { comments } : {}),
 		});
 	}

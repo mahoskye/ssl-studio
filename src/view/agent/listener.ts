@@ -25,7 +25,7 @@ export function listener(end: (why: string) => void) {
 		said.set(call, answer.text);
 		if (before !== answer.text) return answer;
 		// Half of what it asks is new: it is looking around, and comes back to a file on the way.
-		if (++again >= MOST_AGAIN && again * 2 > asked) end("stopped: it went on asking for what it had been told already. What it changed is in the files");
+		if (++again >= MOST_AGAIN && again * 2 > asked) end("It went on asking for what it had been told already, so the app stopped it. What it changed is in the files.");
 		return { ...answer, text: `${answer.text}\n\n(${TOLD_BEFORE})` };
 	};
 }

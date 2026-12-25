@@ -9,19 +9,19 @@ import { Menu, type MenuItem } from "../Menu";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { lastCommitProblem, remoteDue } from "../../shared/gitRemote";
-import { amendProblem, branchLabel, changeLetter, changeWord, commitProblem, GIT_ACTIONS, NOTHING_STAGED, rowMenuEntries, stagedOf, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
+import { amendProblem, branchLabel, changeLetter, changeWord, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED_NOT_STAGED, stagedOf, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { baseName, relativeTo } from "../../shared/paths";
 import type { DocFile, GitGraphCommit, TicketGitCommit, WorkspaceGitRepo } from "../../shared/protocol";
-import { codeMatchesRef, docsGoverningFile, commonestTickets, ticketsForFile, ticketWork } from "../../shared/workContext";
+import { codeMatchesRef, docsGoverningFile, ticketsForFile, ticketsToOffer, ticketWork } from "../../shared/workContext";
 import { backend } from "../backend";
 import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
 import { openComparison } from "../editor/Review";
 import { FileMark } from "../FileMark";
-import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, refreshGit, remoteStepOf, repoForPath, showChange, stage, unstage } from "../git";
+import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, openConflict, refreshGit, remoteStepOf, repoForPath, savedForCommit, showChange, stage, unstage } from "../git";
 import { recall, remember } from "../graph/canvas";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
@@ -50,7 +50,7 @@ import { chooseFromMenu } from "./RowMenu";
 import { rowPick } from "./rowPick";
 import { IconButton, Row, Rows, type Point, type RowsApi } from "./Rows";
 
-const { show: SHOW, open: OPEN, stage: STAGE, unstage: UNSTAGE, discard: DISCARD, trash: TRASH, copyPath: COPY_PATH, copyRelative: COPY_RELATIVE, copyName: COPY_NAME, showInExplorer: SHOW_EXPLORER } = GIT_ACTIONS;
+const { show: SHOW, open: OPEN, stage: STAGE, unstage: UNSTAGE, stash: STASH, discard: DISCARD, trash: TRASH, copyPath: COPY_PATH, copyRelative: COPY_RELATIVE, copyName: COPY_NAME, showInExplorer: SHOW_EXPLORER } = GIT_ACTIONS;
 
 const VIEW_MODE_KEY = "git.viewMode";
 const GRAPH_OPEN_KEY = "git.graphOpen";
@@ -470,6 +470,7 @@ export function GitPanel() {
 		const { gitSwitchBranchForRepo } = await import("../commands");
 		await gitSwitchBranchForRepo(repoRoot);
 	};
+	const runGitStashFiles = async (paths: string[], repoRoot?: string) => (await import("../commands")).gitStashFiles(paths, repoRoot);
 	const runGitStash = async (repoRoot?: string) => {
 		const { gitStashForRepo } = await import("../commands");
 		await gitStashForRepo(repoRoot);
@@ -798,6 +799,20 @@ export function GitPanel() {
 			? `Make the last commit again${count ? ` with the ${count} staged ${count === 1 ? "file" : "files"}` : " with this message"}${where} (${commitShortcutLabel()})`
 			: `Commit the ${count} staged ${count === 1 ? "file" : "files"}${where} (${commitShortcutLabel()})`;
 	const message = () => messageForRepo(currentRepoRoot());
+	// While a merge is under way the box has what git would write of it, unless something was typed there.
+	const offered = new Map<string, string>();
+	createEffect(
+		() => (gitRepos() ?? [{ root: currentRepoRoot(), status: currentStatus() }]).map((repo) => [repo.root, repo.status?.merging] as const),
+		(all) => {
+			for (const [root, said] of all) {
+				const before = offered.get(root);
+				if (said === before) continue;
+				setMessageForRepo(root, (typed) => (!typed.trim() || typed === before ? (said ?? "") : typed));
+				if (said === undefined) offered.delete(root);
+				else offered.set(root, said);
+			}
+		},
+	);
 	const setMessage = (next: string | ((prev: string) => string)) => setMessageForRepo(currentRepoRoot(), next);
 	const isRepoBusy = (repoRoot: string) => busyRepos().has(canonical(repoRoot));
 	const isRepoInitializing = (repoRoot: string) => initializingRepos().has(canonical(repoRoot));
@@ -821,7 +836,7 @@ export function GitPanel() {
 		const add = (k: string) => {
 			if (k && !keys.some((x) => x.toLowerCase() === k.toLowerCase())) keys.push(k);
 		};
-		const addOf = (files: readonly GitFile[]) => commonestTickets(files.map((f) => ticketsForFile(allDocs, f.path, root)), ticketAtHand()).forEach(add);
+		const addOf = (files: readonly GitFile[]) => ticketsToOffer(files.map((f) => ticketsForFile(allDocs, f.path, root)), ticketAtHand()).forEach(add);
 		addOf(stFiles);
 		if (state.settings.activeTicket?.trim()) add(state.settings.activeTicket.trim());
 		if (!keys.length) addOf(chFiles);
@@ -837,7 +852,8 @@ export function GitPanel() {
 		return new RegExp(`(?<![A-Za-z0-9_-])${esc}(?![A-Za-z0-9_-])`, "i").test(text);
 	};
 	const messageMentionsKey = (key: string) => textMentionsKey(message(), key);
-	const visibleTicketChips = createMemo(() => suggestedTickets().filter((k) => !messageMentionsKey(k)));
+	// A merge has its message from git, and its files are the other branch's: no ticket is offered for it.
+	const visibleTicketChips = createMemo(() => (currentStatus()?.merging !== undefined ? [] : suggestedTickets().filter((k) => !messageMentionsKey(k))));
 	const applyTicketPrefix = (cur: string, key: string) => {
 		const trimmed = cur.trimStart();
 		// Combine cleanly if message already opens with `<KEY[, KEY2]>: ...`
@@ -901,6 +917,7 @@ export function GitPanel() {
 		else if (action === SHOW) await showChange(file, false);
 		else if (action === STAGE) await stage([file]);
 		else if (action === UNSTAGE) await unstage([file], repoRoot || currentRepoRoot() || undefined);
+		else if (action === STASH) await runGitStashFiles([file.path], repoRoot || currentRepoRoot() || undefined);
 		else if (action === DISCARD || action === TRASH) await discard(file);
 		else if (action === COPY_PATH || action === COPY_RELATIVE || action === COPY_NAME) {
 			await (await import("../commands")).copyPath(action === COPY_PATH ? "whole" : action === COPY_NAME ? "name" : "relative", file.path);
@@ -912,15 +929,18 @@ export function GitPanel() {
 	const menuForSeveral = async (files: GitFile[], isStaged: boolean, readOnly: boolean, repoRoot: string | undefined, at: Point) => {
 		const startId = gitWorkspaceIdentity();
 		const COPY_PATHS = "Copy paths";
+		const stashable = !isStaged && !readOnly && files.every((f) => f.unstaged !== "conflict" && !isOwnRepository(f));
 		const entries: RowMenuEntry[] = [
 			...folderRowMenuEntries({ staged: isStaged, isMerge: files.some((f) => f.unstaged === "conflict"), discardableCount: files.filter(isDiscardableFile).length, readOnly }),
 			"separator",
+			...(stashable ? [STASH] : []),
 			COPY_PATHS,
 		];
 		const action = await chooseFromMenu(`Actions for ${files.length} files`, entries[0] === "separator" ? [COPY_PATHS] : entries, at);
 		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
 		if (action === STAGE) await stageAllFiles(files);
 		else if (action === UNSTAGE) await unstage(files, repoRoot);
+		else if (action === STASH) await runGitStashFiles(files.map((f) => f.path), repoRoot);
 		else if (action === DISCARD) await discardMany(files, `${files.length} chosen files`);
 		else if (action === COPY_PATHS) await (await import("../commands")).copyText(files.map((f) => f.path).join("\n"), `Copied ${files.length} paths.`);
 	};
@@ -939,11 +959,21 @@ export function GitPanel() {
 	};
 	/**
 	 * What to do about a commit that cannot be made. With a message and changes, and only none of them staged, it is
-	 * asked whether all of them are meant, as VS Code asks; else it is said why not. Says whether to go on.
+	 * asked whether all of them are meant, as VS Code asks; so it is with files that were in conflict and have none of
+	 * git's marks left. Else it is said why not. Says whether to go on.
 	 */
 	const mayCommit = async (why: string, text: string, status: GitStatus | null | undefined, stageThem: () => Promise<void>): Promise<boolean> => {
 		if (!why) return true;
+		if (why === SETTLED_NOT_STAGED && text.trim() && status) {
+			const settled = unstagedOf(status).filter((file) => file.settled);
+			const STAGE_THEM = "Stage and commit";
+			if ((await choose(`${namesSaid(settled.map((file) => file.path))} ${settled.length === 1 ? "has" : "have"} no conflict left. Stage ${settled.length === 1 ? "it" : "them"} and commit?`, [STAGE_THEM])) !== STAGE_THEM) return false;
+			await stage(settled);
+			return true;
+		}
 		const files = status ? unstagedOf(status).filter((file) => !isOwnRepository(file)) : [];
+		const open = files.find((file) => file.unstaged === "conflict" && !file.settled);
+		if (open && why.startsWith(baseName(open.path))) return notify(`${why}.`, "info", { label: "Go to the conflict", run: () => void openConflict(open.path) }), false;
 		if (why !== NOTHING_STAGED || !text.trim() || !files.length) return notify(`${why}.`), false;
 		const all = `Stage ${files.length === 1 ? "it" : `all ${files.length}`} and commit`;
 		if ((await choose(`Nothing is staged. ${files.length === 1 ? `Commit ${baseName(files[0]!.path)}` : `Commit all ${files.length} changed files`}?`, [all])) !== all) return false;
@@ -952,6 +982,7 @@ export function GitPanel() {
 	};
 	const make = async () => {
 		const asked = gitWorkspaceIdentity();
+		if (currentStatus() && !repoReadOnly() && message().trim() && !(await savedForCommit(currentRepoRoot() || undefined))) return;
 		if (!(await mayCommit(problem(), message(), currentStatus(), stageAll))) return;
 		// Staged for this commit just now, or asked about: what stands in its way by now is said.
 		if (gitWorkspaceIdentity() !== asked) return;
@@ -971,32 +1002,7 @@ export function GitPanel() {
 		if (made && amend && gitPanelResetEpoch === startEpoch) endAmend(repoRoot ?? "");
 		if (made && gitPanelResetEpoch === startEpoch && gitWorkspaceIdentity() === wsId && message() === submitted) setMessage("");
 	};
-	const stageAll = async () => {
-		const startId = gitWorkspaceIdentity();
-		const all = changes();
-		// A folder with a repository of its own is not one of the files. Given to git in the one command with them,
-		// one that has no commit yet made git refuse the lot ("does not have a commit checked out"): nothing was
-		// staged. One that has a commit was put into the commit as a pointer to it, unasked.
-		const own = all.filter(isOwnRepository);
-		const stageable = all.filter((f) => f.unstaged !== "conflict").filter((f) => !isOwnRepository(f));
-		const skipped = all.length - stageable.length - own.length;
-		if (stageable.length) await stage(stageable);
-		if (!startId || gitWorkspaceIdentity() !== startId) return;
-		if (own.length) {
-			notify(
-				own.length === 1
-					? `Left out ${baseName(own[0]!.path)}: a folder with a git repository of its own is not staged with the files. Stage it from its own row if that is meant.`
-					: `Left out ${own.length} folders with git repositories of their own: they are not staged with the files. Stage one from its own row if that is meant.`,
-			);
-		}
-		if (skipped > 0) {
-			notify(
-				skipped === 1
-					? "Skipped 1 conflicted file: resolve merge conflicts before staging it."
-					: `Skipped ${skipped} conflicted files: resolve merge conflicts before staging them.`,
-			);
-		}
-	};
+	const stageAll = () => stageAllFiles(changes());
 	const draftMessage = () => {
 		const st = staged();
 		if (!st.length) return notify("Stage files first to draft a commit message.");
@@ -1013,11 +1019,16 @@ export function GitPanel() {
 		});
 		if (drafted) setMessage(drafted);
 	};
+	/** Stages what is meant by "all": what git cannot take, or should not unasked, is left out and said. */
 	const stageAllFiles = async (all: readonly GitFile[]) => {
 		const startId = gitWorkspaceIdentity();
+		// A folder with a repository of its own is not one of the files. Given to git in the one command with them,
+		// one that has no commit yet made git refuse the lot ("does not have a commit checked out"): nothing was
+		// staged. One that has a commit was put into the commit as a pointer to it, unasked.
 		const own = all.filter(isOwnRepository);
-		const stageable = all.filter((f) => f.unstaged !== "conflict").filter((f) => !isOwnRepository(f));
-		const skipped = all.length - stageable.length - own.length;
+		// A file that was in conflict and has none of git's marks left is staged with the others.
+		const open = all.filter((f) => f.unstaged === "conflict" && !f.settled);
+		const stageable = all.filter((f) => !own.includes(f) && !open.includes(f));
 		if (stageable.length) await stage(stageable);
 		if (!startId || gitWorkspaceIdentity() !== startId) return;
 		if (own.length) {
@@ -1027,18 +1038,18 @@ export function GitPanel() {
 					: `Left out ${own.length} folders with git repositories of their own: they are not staged with the files. Stage one from its own row if that is meant.`,
 			);
 		}
-		if (skipped > 0) {
-			notify(
-				skipped === 1
-					? "Skipped 1 conflicted file: resolve merge conflicts before staging it."
-					: `Skipped ${skipped} conflicted files: resolve merge conflicts before staging them.`,
-			);
+		if (open.length) {
+			notify(`Not staged: ${namesSaid(open.map((f) => f.path))} ${open.length === 1 ? "is" : "are"} still in conflict.`, "info", { label: `Open ${baseName(open[0]!.path)}`, run: () => void openConflict(open[0]!.path) });
 		}
 	};
 	const makeForRepo = async (repo: WorkspaceGitRepo) => {
 		const ro = isRepoReadOnly(repo);
 		const rk = canonical(repo.root);
 		const submitted = messageForRepo(repo.root);
+		if (!ro && submitted.trim()) {
+			if (!(await savedForCommit(repo.root))) return;
+			repo = gitRepos()?.find((each) => canonical(each.root) === rk) ?? repo;
+		}
 		const prob = ro
 			? "This workspace folder is read-only"
 			: isRepoBusy(repo.root)
@@ -1260,7 +1271,11 @@ export function GitPanel() {
 				run: () => void discardMany(ordinaryChanges()),
 			},
 			"separator",
-			{ label: "Switch Branch…", disabled: ro, why: ro ? "Read-only workspace folder" : undefined, run: () => void runGitSwitchBranch(currentRepoRoot() || undefined) },
+			{ label: "Switch Branch…", ...locked, run: () => void runGitSwitchBranch(root || undefined) },
+			{ label: "Create Branch…", ...locked, run: async () => void (await import("../commands")).gitCreateBranchForRepo(root || undefined) },
+			currentStatus()?.merging === undefined
+				? { label: "Merge Branch…", ...locked, run: async () => void (await import("../commands")).gitMergeBranchForRepo(root || undefined) }
+				: { label: "Abort Merge…", ...locked, run: async () => void (await import("../commands")).gitAbortMergeForRepo(root || undefined) },
 			{ label: "Stash…", disabled: ro, why: ro ? "Read-only workspace folder" : undefined, run: () => void runGitStash(currentRepoRoot() || undefined) },
 			{ label: "Show Line Commit & Ticket (Blame)", run: () => void runGitCmd("git-blame-line") },
 			"separator",

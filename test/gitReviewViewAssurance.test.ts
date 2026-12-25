@@ -1148,6 +1148,100 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 		);
 	});
 
+	test("[REQ-25], [REQ-26] a merge that stops at a conflict opens it, keeps it as text, and its last side leads to staging and the commit", async () => {
+		const both = "head\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> pipettes\n";
+		let disk = "head\nours\n";
+		let merging: string | undefined;
+		let staged = false;
+		const calls: any[] = [];
+		const ws: Workspace = { id: "ws-merge", root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
+		const file = () => ({ path: "/ws/settings.csv", staged: staged ? ("modified" as const) : null, unstaged: staged ? null : ("conflict" as const), twoTexts: true, settled: !disk.includes("<<<<<<<") });
+		const status = () => ({ branch: "main", detached: false, initial: false, files: merging ? [file()] : [], ...(merging ? { merging } : {}) });
+		await withMockBackendWs(
+			async (method, args) => {
+				calls.push([method, ...args]);
+				if (method === "read") return { text: disk, encoding: "utf8", binary: false, size: disk.length, mtime: 1 };
+				if (method === "write") return (disk = String(args[1])), { mtime: 2 };
+				if (method === "sizes") return { "/ws/settings.csv": disk.length };
+				if (method === "gitStatus") return status();
+				if (method === "gitStage") return (staged = true), null;
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true, lastSubject: "" }, { name: "pipettes", current: false, lastSubject: "Tips" }] };
+				if (method === "gitMerge") return (disk = both), (merging = "Merge branch 'pipettes'"), { ok: false, conflict: true, message: "Settle those files, then commit." };
+				if (method === "gitCreateBranch") return { ok: true, message: "made" };
+				return null;
+			},
+			async () => {
+				const { gitCreateBranchForRepo } = await import("../src/view/commands");
+				const { refreshGit, savedForCommit, stageSettled } = await import("../src/view/git");
+				const { takeSide } = await import("../src/view/editor/conflictMarks");
+				const { markdownMode, setTableTextMode, tableTextMode } = await import("../src/view/state");
+				setState((s) => {
+					s.workspace = ws;
+				});
+				flush();
+				await refreshGit();
+				flush();
+				setTableTextMode("/ws/settings.csv", false);
+				flush();
+
+				// The branch pill leads to the merge, and that asks which branch.
+				let offered: any[] = [];
+				const picks = ["merge a branch", "pipettes"];
+				quickPickHandler = async (opts) => ((offered = opts.items), picks.shift() ?? null);
+				await gitSwitchBranchForRepo("/ws");
+				flush();
+				expect(offered.map((i) => i.value)).toEqual(["pipettes"]);
+				expect(calls.find((c) => c[0] === "gitMerge")?.[1]).toBe("pipettes");
+				const doc = documents.get("/ws/settings.csv")!;
+				expect(doc.model.getValue()).toBe(both);
+				// A table is shown as its text while both sides are in it; another table is not.
+				expect(tableTextMode("/ws/settings.csv")).toBe(true);
+				expect(tableTextMode("/ws/other.csv")).toBe(false);
+				expect(markdownMode("/ws/readme.md")).not.toBe("source");
+
+				// A commit has nothing to ask about while the marks are in it, though it is not saved.
+				setState((s) => {
+					s.dirty["/ws/settings.csv"] = true;
+				});
+				flush();
+				let asked: string[] = [];
+				chooseHandler = async (text) => (asked.push(text), "Save and commit");
+				expect(await savedForCommit("/ws")).toBe(true);
+				expect(asked).toEqual([]);
+				// Nor is a file staged that still has them.
+				await stageSettled("/ws/settings.csv");
+				expect(staged).toBe(false);
+
+				doc.model.setValue("head\ntheirs\n");
+				setState((s) => {
+					s.dirty["/ws/settings.csv"] = true;
+				});
+				flush();
+				expect(await savedForCommit("/ws")).toBe(true);
+				expect(asked).toEqual(["settings.csv has changes that are not saved."]);
+				expect(disk).toBe("head\ntheirs\n");
+				expect(staged).toBe(true);
+				flush();
+				// Settled, and still in front: the page is not turned under the hand.
+				expect(tableTextMode("/ws/settings.csv")).toBe(true);
+				expect(typeof takeSide).toBe("function");
+
+				// A branch named in words gets hyphens.
+				askHandler = async () => "MET-103 reminders";
+				await gitCreateBranchForRepo("/ws");
+				expect(calls.find((c) => c[0] === "gitCreateBranch")?.[1]).toBe("MET-103-reminders");
+
+				closeTab("/ws/settings.csv");
+				merging = undefined;
+				await refreshGit();
+				setState((s) => {
+					s.workspace = null;
+				});
+				flush();
+			},
+		);
+	});
+
 	test("[REQ-10] git-blame-line warns on dirty buffer and distinguishes past-EOF lines from untracked files (Q7a)", async () => {
 		const ws: Workspace = {
 			id: "ws-blame",

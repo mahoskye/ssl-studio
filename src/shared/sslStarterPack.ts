@@ -69,16 +69,21 @@ const heading = () => snippetAsText(bannerTemplate())
  * How a script and its procedures are laid out: the heading Designer gives, and the program's own ways with procedures.
  * Shown and not described, since a small model copies a form that it sees and makes one up from a description.
  */
-export const sslLayout = () => `HOW A SCRIPT IS LAID OUT. One that is there keeps its own layout. A new one goes, from the top:
+export const sslLayout = (beside?: { name: string; begins: string }) => `HOW A SCRIPT IS LAID OUT. One that is there keeps its own layout. A new one ${beside ? `looks like those the project has. ${beside.name} begins so:
+\`\`\`ssl
+${beside.begins}
+\`\`\`
+From the top:
+1. A heading of that form, with the same lines and no others, and no longer than it.` : `goes, from the top:
 1. This heading. Author stays empty, and the only semicolon is the last character:
 \`\`\`ssl
 ${heading()}
-\`\`\`
+\`\`\``}
 2. What it is called by decides what comes next:
    - Called as Category.Script: :PARAMETERS, :DEFAULT, :DECLARE, the first values, then the main steps, outside of any procedure.
    - Called as Category.Script.Name, which is what "script Category.Script, procedure Name" means: nothing here. All of it is in :PROCEDURE Name;, with that very name and its own :PARAMETERS. Without it the call fails.
    The steps read as the work is done: each larger one is a DoProc whose name says what happens. :RETURN as soon as there is nothing left to do.
-3. The procedures, each closed by :ENDPROC; before the next begins, and each under a comment of this form, with Returns on one line. More than a few stand in groups by what they are for, between /* region Name; and /* endregion;
+3. The procedures, each closed by :ENDPROC; before the next begins${beside ? `. Over them stands what stands over the procedures of the scripts that are there, which may be nothing. As a whole a procedure goes like this one, whose comment is only an example of such a comment` : `, and each under a comment of this form, with Returns on one line. More than a few stand in groups by what they are for, between /* region Name; and /* endregion;`}
 \`\`\`ssl
 /*
  * Procedure: MissingStock
@@ -97,7 +102,7 @@ ${heading()}
 	:RETURN Max(nMissing, 0);
 :ENDPROC;
 \`\`\`
-Other comments say why, and not what the next line does. When you change what a script with such a heading does, write it in the empty Modification block (what and why, and the date) and leave one empty block after it.`;
+Other comments say why, and not what the next line does. When you change what a script does whose heading ends in an empty Modification block, write it there (what and why, and the date) and leave one empty block after it. A heading without one gets none.`;
 
 /**
  * How a test of code that reads or writes tables goes. Without it a local model left the rows to the reader: every

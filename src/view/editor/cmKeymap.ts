@@ -32,8 +32,8 @@ import {
 	undoSelection,
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
-import { findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { cmFindPanel, showReplace } from "./cmFindPanel";
+import { findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
+import { cmFindPanel, sameMatch, showReplace } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension } from "@codemirror/state";
 import { EditorView, keymap, type Command, type KeyBinding } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
@@ -119,8 +119,30 @@ export const cmRedo: Command = (view) => {
 	return redoDepth(view.state) > 0 ? redo(view) : false;
 };
 
+/**
+ * Where the search ends is where typing goes on. While it is open a table stands as text and the match in it is
+ * chosen; drawn again, the table has its cells, and the text around it took what was typed: it landed under the table,
+ * and the next paragraph became one of its rows. So the cell is opened, with the match in it chosen.
+ */
+const findEndsInTheCell = EditorView.updateListener.of((update) => {
+	if (!searchPanelOpen(update.startState) || searchPanelOpen(update.state)) return;
+	const { view } = update;
+	const { from, to } = update.state.selection.main;
+	const words = update.state.sliceDoc(from, to);
+	// The match by its place among its like in the cell: the cell shows its text without the marks around it.
+	const line = update.state.doc.lineAt(from);
+	const cell = line.text.slice(0, from - line.from).replace(/^.*(?<!\\)\|/, "");
+	queueMicrotask(() => {
+		if (!view.dom.isConnected || !view.dom.contains(document.activeElement) || searchPanelOpen(view.state) || !focusLiveWidgetAt(view, from, { select: true })) return;
+		const box = document.activeElement;
+		if (!words || !(box instanceof HTMLTextAreaElement)) return;
+		const at = sameMatch(cell, words, box.value);
+		if (at >= 0) box.setSelectionRange(at, at + words.length);
+	});
+});
+
 /** Opens CodeMirror's search panel docked cleanly at the top of the Markdown page (matching VS Code & Obsidian). */
-export const cmSearchTop: Extension = search({ top: true, createPanel: cmFindPanel });
+export const cmSearchTop: Extension = [search({ top: true, createPanel: cmFindPanel }), findEndsInTheCell];
 
 /** Applies an Obsidian inline marker toggle (`**`, `*`, `~~`, `` ` ``, `==`) to every selection range, deduplicating overlapping spans. */
 function toggleWrapCommand(marker: string): Command {

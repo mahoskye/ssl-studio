@@ -529,7 +529,8 @@ export function orphanDocChecks(
 	for (const file of files) {
 		if (!file.exists || isCatalog(file) || isReservedDocName(file) || isArchivedDoc(file)) continue;
 		if (file.group !== "knowledge" && file.group !== "schema" && file.group !== "docs") continue;
-		if (file.group === "docs" && !/\.(md|markdown)$/i.test(file.name)) continue;
+		// A script in the schema folder (the DBA's SQL) is run, and not read by way of a link.
+		if (file.group !== "knowledge" && !/\.(md|markdown)$/i.test(file.name)) continue;
 		if (file.tickets?.length || file.codeRefs?.length) continue;
 		if (file.group === "knowledge" && file.kind === "decisions" && (file.supersedes?.length || file.supersededBy?.length)) continue;
 		if (isLinkedByMeta(file.path)) continue;

@@ -1,7 +1,8 @@
 # ADR 0066: An import shows what differs before it changes a ticket
 
 **Status:** Accepted; one point proposed to be superseded by
-[ADR 0080](0080-an-import-compares-what-done-looks-like.md)
+[ADR 0080](0080-an-import-compares-what-done-looks-like.md), and "no hidden
+state" superseded by [ADR 0086](0086-an-import-remembers-what-the-export-said.md)
 **Date:** 2026-12-22
 **Decided by:** the agents, from the same audit as
 [ADR 0064](0064-the-keyboard-stays-where-the-work-is.md); the user went

@@ -264,3 +264,34 @@ export function mergedTicket(was: string, ticket: ImportedTicket): TicketMerge {
 	if (now !== was && was.includes("\r\n") && !/(?:^|[^\r])\n/.test(was)) now = now.replace(/\r?\n/g, "\r\n");
 	return { text: now, changes, fieldsOnly, unset, unclosed };
 }
+
+/** A short sign of a text: another text has another, and what it said cannot be read from it. */
+function signOf(text: string): string {
+	let [a, b] = [0x811c9dc5, 0x1505];
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		a = Math.imul(a ^ code, 0x01000193);
+		b = (Math.imul(b, 33) ^ code) | 0;
+	}
+	return (a >>> 0).toString(36) + (b >>> 0).toString(36);
+}
+
+const PARTS = ["title", "status", "type", "release", "priority", "tags", "source", "parent", "related", "blocks", "blockedBy", "description", "acceptanceCriteria", "comments"] as const;
+
+/** The signs of what an export said of a ticket, part by part, to be kept until the next one is read. */
+export type TicketSigns = Partial<Record<(typeof PARTS)[number], string>>;
+export const signsOf = (ticket: ImportedTicket): TicketSigns => Object.fromEntries(PARTS.map((part) => [part, signOf(JSON.stringify(ticket[part] ?? null))]));
+
+/**
+ * What of a ticket has changed in the other system since it was last taken in: the parts that say what they said then
+ * are left out. A ticket worked on here differs from every later export, and there is nothing in that to settle: taken
+ * for a change there, it set finished work back to "To Do".
+ */
+export function changedSince(ticket: ImportedTicket, last: TicketSigns | undefined): ImportedTicket {
+	if (!last) return ticket;
+	const now = signsOf(ticket);
+	const same = (part: (typeof PARTS)[number]) => last[part] === now[part];
+	const left: ImportedTicket = { key: ticket.key, title: same("title") ? "" : ticket.title, related: same("related") ? [] : ticket.related, description: same("description") ? "" : ticket.description };
+	for (const part of PARTS) if (!(part in left) && !same(part) && ticket[part] !== undefined) Object.assign(left, { [part]: ticket[part] });
+	return left;
+}

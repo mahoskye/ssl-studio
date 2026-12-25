@@ -214,7 +214,9 @@ button.link { color: var(--accent); padding: var(--space-1) 0; }
 a:focus-visible, summary:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 button.primary:focus-visible { outline-offset: 2px; }
 button:disabled, button[aria-disabled="true"] { opacity: .5; cursor: default; }
-button:disabled:hover, button[aria-disabled="true"]:hover { background: none; filter: none; }
+button:disabled:hover, button[aria-disabled="true"]:hover { filter: none; }
+/* A filled button keeps its colour: without it, its white words stood on nothing for as long as the mouse did. */
+button:disabled:hover:not(.primary), button[aria-disabled="true"]:hover:not(.primary) { background: none; }
 button.primary:disabled:hover { background: var(--button-bg); }
 input, select { font: inherit; background: var(--input-bg); color: var(--input-fg); border: 1px solid var(--input-border); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); }
 /* A graphic from the icon font (Icon.tsx, icons.ts): one family for every small picture in the window. */
@@ -417,6 +419,13 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 
 /* Continuous git gutter bars (ADR 0010 & ADR 0027): unbroken vertical connection across consecutive lines.
    Added is a solid 3px filled bar; modified is a continuous 3px hollow/framed rail (non-color distinction); removed is a 7px edge tick. */
+/* A merge that is to be settled: this branch in the colour of what is good, the other in that of a note, and the line that names a side deeper than its text. */
+.monaco-editor .conflict-lines.current { background: color-mix(in srgb, var(--ok) 13%, transparent); }
+.monaco-editor .conflict-lines.current.head { background: color-mix(in srgb, var(--ok) 30%, transparent); }
+.monaco-editor .conflict-lines.incoming { background: color-mix(in srgb, var(--info) 13%, transparent); }
+.monaco-editor .conflict-lines.incoming.head { background: color-mix(in srgb, var(--info) 30%, transparent); }
+.monaco-editor .conflict-lines.before { background: color-mix(in srgb, var(--muted) 13%, transparent); }
+.monaco-editor .conflict-says { color: var(--muted); font-style: italic; }
 .monaco-editor .git-mark { width: 3px !important; margin-left: 4px; box-sizing: border-box; }
 .monaco-editor .git-mark.added { background: var(--ok); }
 .monaco-editor .git-mark.added.hunk-single { border-radius: 2px; }
@@ -1167,6 +1176,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .dialog { background: var(--side-bg); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: var(--space-6); min-width: min(360px, 94vw); max-width: min(560px, 94vw); max-height: 90vh; overflow: auto; display: flex; flex-direction: column; gap: var(--space-5); box-shadow: var(--shadow); }
 .dialog h2 { margin: 0 0 var(--space-2); font-size: var(--text-lg); font-weight: 600; }
 .dialog label { display: flex; flex-direction: column; gap: var(--space-2); }
+/* A line of text is asked for in a field that has room for one. */
+.dialog label > input[type="text"] { width: min(500px, 84vw); }
 .dialog label.check { flex-direction: row; align-items: center; gap: var(--space-4); }
 .dialog .buttons { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-4); }
 /* More choices than fit in a row: one under another, each with a line saying what it is. */
@@ -1532,6 +1543,13 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .entry.user { align-self: flex-end; background: var(--selected); padding: var(--space-3) var(--space-4); border-radius: var(--radius-lg); max-width: 92%; }
 .entry.agent { padding: var(--space-3) var(--space-4); border-left: 2px solid var(--accent); }
 .entry.agent.streaming { border-left-color: var(--warning); }
+.entry.agent-ended { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-2) var(--space-3); padding: var(--space-3) var(--space-4); border: 1px solid color-mix(in srgb, var(--warning) 50%, var(--border)); border-radius: var(--radius-md); font-size: var(--text-md); }
+.agent-ended.mine { border-color: var(--border); }
+.agent-ended > .icon { color: var(--warning); margin-top: 2px; }
+.agent-ended > div { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+.agent-ended strong { color: var(--strong-fg); font-weight: 600; }
+.agent-ended p { margin: var(--space-1) 0 0; font-size: var(--text-sm); color: var(--muted); }
+.agent-ended button { margin-left: auto; min-height: var(--target); }
 .entry.note pre { color: var(--muted); font-size: var(--text-sm); }
 /* A reply is Markdown, with the reading view's styles brought down to the panel's size. */
 /* `contain: layout` keeps anything positioned in a reply inside the reply: its text is a model's, not the window's. */
@@ -6126,3 +6144,6 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
 	flex: none;
 }
+
+/* The way on from a ticket system's export that is open as a table. */
+.table-bar .table-take-tickets { flex: none; white-space: nowrap; border: 1px solid var(--input-border, var(--border)); background: var(--side-bg); padding: 1px var(--space-4); }

@@ -428,19 +428,25 @@ export function buildTidyPrompt(input: {
 	].join("\n");
 }
 
+/** Why the app ended a turn, or that the user did. */
+export type TurnEnd = "succeeded" | "failed" | "timeout" | "interrupted" | "stopped by you" | { because: string };
+
 /**
- * The line under a reply: how it ended and what it took. A provider counts tokens when a reply is whole, so one that
- * was stopped comes with none: "0 in / 0 out" and "Step interrupted" said of it that nothing was sent, and why twice.
+ * How a turn ended and what it took, a line each. A provider counts tokens when a reply is whole, so one that was
+ * stopped may come with none: "0 in / 0 out" and "Step interrupted" said of it that nothing was sent, and why twice.
  */
-export function turnNote(outcome: string, reply: { tokens?: { input: number; output: number }; cost?: number; error?: string }): string {
+export function turnNote(outcome: TurnEnd | (string & {}), reply: { tokens?: { input: number; output: number }; cost?: number; error?: string }): string {
 	const counted = reply.tokens && (reply.tokens.input > 0 || reply.tokens.output > 0);
-	return [
-		outcome,
-		counted ? `${reply.tokens!.input} in / ${reply.tokens!.output} out tokens${reply.cost ? `, cost ${reply.cost}` : ""}` : reply.cost ? `cost ${reply.cost}` : "",
-		outcome.startsWith("stopped") ? "" : (reply.error ?? ""),
-	]
-		.filter(Boolean)
-		.join(" · ");
+	const n = (count: number) => count.toLocaleString("en-US");
+	const took = [counted ? `${n(reply.tokens!.input)} tokens in, ${n(reply.tokens!.output)} out` : "", reply.cost ? `cost ${reply.cost}` : ""].filter(Boolean).join(", ");
+	const [head, why] =
+		typeof outcome === "object" ? ["Stopped before it was done", outcome.because]
+		: outcome === "succeeded" ? [reply.error ? "Done, with an error" : "", reply.error ?? ""]
+		: outcome === "stopped by you" ? ["Stopped by you", ""]
+		: outcome === "timeout" ? ["No answer in time", reply.error ?? ""]
+		: outcome === "interrupted" ? ["Broken off before it was done", reply.error ?? ""]
+		: ["The agent could not answer", reply.error ?? ""];
+	return [head, why, took].filter(Boolean).join("\n");
 }
 
 /**

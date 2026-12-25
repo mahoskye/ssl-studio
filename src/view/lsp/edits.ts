@@ -263,38 +263,112 @@ export type FormattedPart = { start: number; oldLines: string[]; newLines: strin
  * lines between blocks), so a file saved "formatted" changed again under "Format document". Taken from a format
  * of the whole document, the changed lines are as that command leaves them.
  *
- * The two texts are set side by side by their lines without spacing and letter case, which is all a formatter
- * changes in a line it keeps. Lines the formatter added just before a range or just after it (a blank line
- * between two procedures) go with the range. Null where the texts differ in too many lines to set side by side.
+ * A formatter changes spacing, letter case and where lines break. So the place of a line in the new text is found by
+ * how many characters stand before it, spacing left out: a long line that comes back as two is then still one piece
+ * of the text, and its two lines are not taken for lines added before the next one. (They were, and a save of the
+ * line under a long one put a second copy of the long one between the two.) Blank lines the formatter added just
+ * before a range or just after it go with the range. A range that begins or ends inside a piece the formatter broke
+ * otherwise takes the whole piece. Where the formatter changed more than that (a dialect's quotes), the texts are set
+ * side by side by their lines. Null where they differ in too many lines for that.
  */
 export function formattedParts(oldLines: readonly string[], newLines: readonly string[], ranges: readonly [number, number][], budget?: number): FormattedPart[] | null {
 	const n = oldLines.length;
-	const ops = alignLines(oldLines.map(lineKey), newLines.map(lineKey), budget);
+	const oldKeys = oldLines.map(lineKey);
+	const newKeys = newLines.map(lineKey);
+	const place = oldKeys.join("") === newKeys.join("") ? placesByText(oldKeys, newKeys) : placesByLine(oldKeys, newKeys, budget);
+	if (!place) return null;
+	// Two ranges that touch would both take the lines added between them: they are one range.
+	const merged: [number, number][] = [];
+	for (const [from, to] of ranges.map(([s, e]): [number, number] => [Math.max(0, s), Math.min(n - 1, e)]).filter(([s, e]) => e >= s)) {
+		let [start, end] = [from, to];
+		while (start > 0 && place.before(start) === null) start--;
+		while (end < n - 1 && place.after(end + 1) === null) end++;
+		merged.push([start, end]);
+	}
+	merged.sort((x, y) => x[0] - y[0]);
+	const apart: [number, number][] = [];
+	for (const [start, end] of merged) {
+		const last = apart.at(-1);
+		if (last && start <= last[1] + 1) last[1] = Math.max(last[1], end);
+		else apart.push([start, end]);
+	}
+	return apart.map(([start, end]) => {
+		const first = place.before(start) ?? 0;
+		return { start, oldLines: oldLines.slice(start, end + 1), newLines: newLines.slice(first, Math.max(first, place.after(end + 1) ?? newLines.length)) };
+	});
+}
+
+/**
+ * Where, among the formatter's lines, those begin that belong to a range beginning at a line (`before`), and where
+ * those end that belong to a range ending just above a line (`after`). Null where no line of the formatter's begins.
+ */
+type Places = { before(line: number): number | null; after(line: number): number | null };
+
+/** Two texts that are the same but for spacing, letter case and line breaks. */
+function placesByText(oldKeys: readonly string[], newKeys: readonly string[]): Places {
+	const upTo = (keys: readonly string[]) => keys.reduce((sums, key) => (sums.push(sums.at(-1)! + key.length), sums), [0]);
+	const stands = upTo(oldKeys);
+	/** For a number of characters, the first and the last of the formatter's lines that have so many before them: blank lines stand between. */
+	const at = new Map<number, [number, number]>();
+	for (const [line, count] of upTo(newKeys).entries()) at.set(count, [at.get(count)?.[0] ?? line, line]);
+	return {
+		before(line) {
+			const found = at.get(stands[line]!);
+			if (!found) return null;
+			// The blank lines that were there above the range stay the text's own.
+			let blank = 0;
+			while (line - blank > 0 && !oldKeys[line - blank - 1]) blank++;
+			return Math.min(found[0] + blank, found[1]);
+		},
+		after(line) {
+			const found = at.get(stands[line]!);
+			if (!found) return null;
+			let blank = 0;
+			while (line + blank < oldKeys.length && !oldKeys[line + blank]) blank++;
+			return Math.max(found[1] - blank, found[0]);
+		},
+	};
+}
+
+/** Two texts set side by side by their lines. */
+function placesByLine(oldKeys: readonly string[], newKeys: readonly string[], budget?: number): Places | null {
+	const n = oldKeys.length;
+	const ops = alignLines(oldKeys, newKeys, budget);
 	if (!ops) return null;
 	// For each line of the text as it is: how many of the formatter's lines stand before it once the lines added
-	// before it are counted (`reach`), and how many before those are (`lead`).
+	// before it are counted (`reach`), and how many before those are (`lead`). A line inside a stretch where lines went
+	// and others came is no place to part the texts at: which of those that came were made of it is not known.
 	const lead = new Uint32Array(n + 1);
 	const reach = new Uint32Array(n + 1);
+	const inside = new Uint8Array(n + 1);
+	const opens = new Uint8Array(n + 1);
 	let i = 0;
 	let j = 0;
+	let [firstGone, came] = [-1, false];
+	const settle = () => {
+		if (firstGone >= 0 && came) (inside.fill(1, firstGone + 1, i + 1), (opens[firstGone] = 1));
+		[firstGone, came] = [-1, false];
+	};
 	for (const op of ops) {
 		if (op === LINE_CAME) {
 			j++;
+			came = true;
 			continue;
 		}
+		if (op === LINE_SAME) settle();
+		else if (firstGone < 0) firstGone = i;
 		reach[i] = j;
 		if (op === LINE_SAME) j++;
 		lead[++i] = j;
 	}
-	reach[n] = newLines.length;
-	// Two ranges that touch would both take the lines added between them: they are one range.
-	const merged: [number, number][] = [];
-	for (const [start, end] of [...ranges].map(([s, e]): [number, number] => [Math.max(0, s), Math.min(n - 1, e)]).filter(([s, e]) => e >= s).sort((x, y) => x[0] - y[0])) {
-		const last = merged.at(-1);
-		if (last && start <= last[1] + 1) last[1] = Math.max(last[1], end);
-		else merged.push([start, end]);
-	}
-	return merged.map(([start, end]) => ({ start, oldLines: oldLines.slice(start, end + 1), newLines: newLines.slice(lead[start]!, reach[end + 1]!) }));
+	settle();
+	reach[n] = newKeys.length;
+	// A stretch ends where a line stands that is in both: a range may end just above that line, or begin at it.
+	const whole = (line: number) => line === n || !inside[line] || !inside[line + 1];
+	return {
+		before: (line) => (inside[line] ? (whole(line) && line < n ? reach[line]! : null) : lead[line]!),
+		after: (line) => (whole(line) ? (opens[line] ? lead[line]! : reach[line]!) : null),
+	};
 }
 
 /** A text edit as the language server sends it: a range of lines and UTF-16 columns, and what replaces it. */

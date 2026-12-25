@@ -237,4 +237,50 @@ describe("formattedParts: the lines a format of the whole document has in place 
 		const b = Array.from({ length: 400 }, (_, i) => `b${i};`);
 		expect(formattedParts(a, b, [[0, 10]], 1000)).toBeNull();
 	});
+
+	test("a long line the formatter breaks in two stays one, when the line under it or over it is the one that changed", () => {
+		const old = ["a := 1;", 'dDue := ExecFunction("Lib.Add", {dDone, nMonths});', "dDue:=dDue ;", "", "b := 2;"];
+		const formatted = ["a := 1;", 'dDue := ExecFunction("Lib.Add",', "\t{dDone, nMonths});", "dDue := dDue;", "", "b := 2;"];
+		// Saved so, the text had the call twice: as it was, and in two lines under it.
+		expect(formattedParts(old, formatted, [[2, 2]])).toEqual([{ start: 2, oldLines: ["dDue:=dDue ;"], newLines: ["dDue := dDue;"] }]);
+		expect(formattedParts(old, formatted, [[0, 0]])).toEqual([{ start: 0, oldLines: ["a := 1;"], newLines: ["a := 1;"] }]);
+		expect(formattedParts(old, formatted, [[1, 1]])![0]!.newLines).toEqual(formatted.slice(1, 3));
+	});
+
+	test("nothing is written twice or lost, whichever lines are asked for and however the formatter breaks the others", () => {
+		let seed = 7;
+		const rnd = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+		/** A text of words, each its own, and what a formatter makes of it. `other` has it change some of the words too. */
+		const texts = (other: boolean) => {
+			const old: string[] = [];
+			const formatted: string[] = [];
+			let word = 0;
+			for (let line = 0; line < 3 + rnd(9); line++) {
+				if (!rnd(4)) {
+					old.push("");
+					if (rnd(2)) formatted.push("");
+					continue;
+				}
+				const words = Array.from({ length: 1 + rnd(5) }, () => `w${word++};`);
+				old.push(words.join(" "));
+				if (!rnd(4)) formatted.push("");
+				const written = words.map((each) => (other && !rnd(3) ? each.replace("w", "q") : each));
+				const cut = rnd(3) ? words.length : 1 + rnd(words.length);
+				// Now and then it draws a line up to the one before it.
+				if (!rnd(6) && formatted.at(-1)) formatted.push(`${formatted.pop()} ${written.slice(0, cut).join(" ")}`);
+				else formatted.push(`\t${written.slice(0, cut).join("  ")}`);
+				if (cut < words.length) formatted.push(`\t\t${written.slice(cut).join(" ")}`);
+			}
+			return { old, formatted };
+		};
+		for (let round = 0; round < 3000; round++) {
+			const { old, formatted } = texts(round % 2 === 1);
+			const from = rnd(old.length);
+			const parts = formattedParts(old, formatted, [[from, from + rnd(3)]])!;
+			const out = [...old];
+			for (const part of [...parts].reverse()) out.splice(part.start, part.oldLines.length, ...part.newLines);
+			const words = (lines: string[]) => (lines.join(" ").match(/\d+/g) ?? []).join(" ");
+			if (words(out) !== words(old)) expect({ round, old, formatted, from, out }).toBeNull();
+		}
+	});
 });

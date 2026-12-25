@@ -448,6 +448,7 @@ describe("Wave 3 features — Schema bridge, recursive epics, deployment manifes
 			join(root, "schema", "database", "BIG.md"),
 			"# BIG\n\n| Col1 | Col2 | Col3 | Col4 | Col5 |\n| --- | --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 | 5 |\n",
 		);
+		writeFileSync(join(root, "docs", "notes.md"), "# Notes\n\n| A | B | C | D | E |\n| --- | --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 | 5 |\n");
 		// Unclosed YAML frontmatter
 		writeFileSync(join(root, "docs", "broken-yaml.md"), "---\ntitle: Oops\n# Forgot closing fence\n");
 
@@ -465,7 +466,9 @@ describe("Wave 3 features — Schema bridge, recursive epics, deployment manifes
 
 		expect(res.issues.some((i) => i.kind === "anchor" && i.message.includes("no-such-heading"))).toBe(true);
 		expect(res.issues.some((i) => i.kind === "yaml" && i.path.endsWith("broken-yaml.md"))).toBe(true);
-		expect(res.issues.some((i) => i.kind === "table" && i.path.endsWith("T-1.md"))).toBe(true);
+		expect(res.issues.some((i) => i.kind === "table" && i.path.endsWith("notes.md"))).toBe(true);
+		// A ticket is what somebody asked, in their words: the shape of its tables is not ours to correct.
+		expect(res.issues.some((i) => i.kind === "table" && i.path.endsWith("T-1.md"))).toBe(false);
 		expect(res.issues.some((i) => i.kind === "table" && i.path.endsWith("BIG.md"))).toBe(false);
 	});
 });

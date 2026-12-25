@@ -184,6 +184,7 @@ export const MENU_BAR: BarMenu[] = [
 			text("Toggle line comment", "editor.action.commentLine"),
 			text("Toggle block comment", "editor.action.blockComment"),
 			{ label: "Format document", command: "format", needs: "text" },
+			{ label: "Format modified lines", command: "format-modified", needs: "text" },
 			"separator",
 			sub("SSL & Code", [
 				{ label: "Wrap in region…", command: "wrap-region", needs: "text" },
@@ -497,6 +498,7 @@ export const MUTATING_EDITOR_ACTIONS: ReadonlySet<string> = new Set([
 export const MUTATING_MENU_COMMANDS: ReadonlySet<string> = new Set([
 	"save",
 	"format",
+	"format-modified",
 	"wrap-region",
 	"rename-heading",
 	"md-insert-template",
