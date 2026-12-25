@@ -894,7 +894,7 @@ describe("a ticket's own page", () => {
 
 		expect(byGroup("DEMO-101")).toEqual({
 			Plans: ['plan "ticket" · ticket plans:', "plan doc for SetSampleDueDates"],
-			"Related tickets": ["related: (both)", "related: (both)"],
+			"Related tickets": ["related", "related"],
 			"Open questions": ["doc ticket: DEMO-101"],
 			Decisions: ["doc ticket: DEMO-101", "doc ticket: DEMO-101"],
 			Registries: ["Ticket column", "Ticket column"],

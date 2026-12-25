@@ -185,6 +185,13 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-25` | Agent's edits | Saved by the user | Saved as made, Undo too; not in a file with unsaved work of the user's (ADR 0081). |
 | `2026-12-25` | Agent's own file | Not written anew | `create` writes it anew as long as it is as the agent left it (ADR 0081). |
 | `2026-12-25` | Look-up in words | Always a list | A sentence that no entry has 45% of, by weight of its words, is told there is nothing (ADR 0078). |
+| `2026-12-25` | Conversation | A line a step | Steps and thoughts fold into a line each; answers and changed files stand (ADR 0082). |
+| `2026-12-25` | Asking again | Answered as if new | It is told that it asked before, and the turn is ended when it goes on (ADR 0082). |
+| `2026-12-25` | Search by name | Only in texts | `search` finds a file by its name too, one it has just made included. |
+| `2026-12-25` | Ticket at hand | The epic's | A ticket that names the script in plain words comes first; tests have their script's. |
+| `2026-12-25` | After Keep / Undo | Keyboard nowhere | It goes to the next file's Keep, then to the question. New conversation also has it there. |
+| `2026-12-25` | File it makes | Took the keyboard | It opens in front, and the keyboard stays where it is. |
+| `2026-12-25` | Question's box | Three lines high | It grows with the question, to half of the window. |
 
 ---
 

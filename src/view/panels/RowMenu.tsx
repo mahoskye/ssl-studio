@@ -26,7 +26,7 @@ import {
 import { Icon } from "../Icon";
 import { isModifierKey } from "../keys";
 import { canonical, onWorkspaceFullReset, state, workspaceFolders, workspaceKey } from "../state";
-import { isMoveKey, moveIndex, typeAhead } from "./rowMoves";
+import { isMoveKey, moveIndex, typeAhead, typedWord } from "./rowMoves";
 import type { Point } from "./Rows";
 
 export type { RowMenuAction, RowMenuEntry, RowMenuSubmenu };
@@ -432,6 +432,7 @@ export function RowMenu() {
 					});
 				}
 
+				const word = typedWord();
 				const onPanelKeyDown = (depth: number, entries: ResolvedMenuEntry[], e: KeyboardEvent & { currentTarget: HTMLDivElement }) => {
 					if (e.isComposing || e.keyCode === 229) return;
 					const items = [...e.currentTarget.querySelectorAll<HTMLButtonElement>("[role=menuitem]:not(:disabled), [role=menuitemcheckbox]:not(:disabled)")];
@@ -474,7 +475,7 @@ export function RowMenu() {
 						}
 					} else if (e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
 						const labels = items.map((i) => i.querySelector(".menu-label")?.textContent ?? i.textContent ?? "");
-						const nextIdx = typeAhead(labels, at, e.key);
+						const nextIdx = typeAhead(labels, at, word(e.key));
 						if (nextIdx >= 0) {
 							items[nextIdx]?.focus();
 							const openSub = trail()[depth];

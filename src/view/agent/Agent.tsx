@@ -91,6 +91,8 @@ import { contextSaid, room, type ContextBudget } from "../../shared/contextBudge
 import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { checkTables } from "../../shared/docTables";
 import { frontMatter, many, withFrontMatter } from "../../shared/frontMatter";
+import { LookedLine, ThoughtLine } from "./FoldedLines";
+import { feedOf, questionParts, type FeedRow } from "./feed";
 import { Waited } from "./Waited";
 import { wrapInCodeFence } from "../../shared/markdownFences";
 import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdownReviewExtraction, type ExtractedPlanTestCase } from "../../shared/menuBar";
@@ -787,19 +789,21 @@ export const NO_CODE = "No code goes with this question";
 /** Outside a procedure the whole script goes if the model has room for it, and that is known once opencode has listed the models. */
 const NOT_YET_KNOWN = "The whole script goes with it, if the model has room";
 
+const linesSaid = ({ startLineNumber: from, endLineNumber: to }: { startLineNumber: number; endLineNumber: number }) => (from === to ? `line ${from}` : `lines ${from}-${to}`);
+
 /** The selection in the editor in front, if there is one. */
 export function selectionContext(): { label: string; code: string } | null {
 	const live = activeLiveEditor();
 	if (live) {
 		const sel = live.getSelection();
-		if (!sel.isEmpty()) return { label: `lines ${sel.startLineNumber}-${sel.endLineNumber}`, code: live.getSelectedText() };
+		if (!sel.isEmpty()) return { label: linesSaid(sel), code: live.getSelectedText() };
 		return null;
 	}
 	const editor = activeEditor();
 	const model = editor?.getModel();
 	if (!editor || !model) return null;
 	const selection = editor.getSelection();
-	if (selection && !selection.isEmpty()) return { label: `lines ${selection.startLineNumber}-${selection.endLineNumber}`, code: model.getValueInRange(selection) };
+	if (selection && !selection.isEmpty()) return { label: linesSaid(selection), code: model.getValueInRange(selection) };
 	return null;
 }
 
@@ -2025,6 +2029,39 @@ function SessionBreakLine(props: { text: string }) {
 	);
 }
 
+/** What was asked, and under it in one quiet line what went with it. */
+function Question(props: { text: string }) {
+	const parts = () => questionParts(props.text);
+	return (
+		<>
+			<pre>{parts().asked}</pre>
+			<Show when={parts().withIt}>
+				<p class="agent-with" title={parts().withIt}>{parts().withIt}</p>
+			</Show>
+		</>
+	);
+}
+
+/** One row of the conversation: something written or changed, or a folded line of what the agent looked at or thought. */
+function FeedLine(props: { row: FeedRow }) {
+	const written = () => (props.row.kind === "entry" ? props.row.entry : undefined);
+	const looked = () => (props.row.kind === "looked" ? props.row : undefined);
+	const thought = () => (props.row.kind === "thought" ? props.row : undefined);
+	return (
+		<>
+			<Show when={written()}>
+				{(e) => (
+					<Show when={isSessionBreak(e())} fallback={<EntryView entry={e()} />}>
+						<SessionBreakLine text={e().text} />
+					</Show>
+				)}
+			</Show>
+			<Show when={looked()}>{(line) => <LookedLine steps={line().steps} live={line().live} />}</Show>
+			<Show when={thought()}>{(line) => <ThoughtLine thoughts={line().thoughts} live={line().live} />}</Show>
+		</>
+	);
+}
+
 /** One entry of the conversation. A reply is Markdown with 1-click actions to capture it into project docs or diff it in ReviewView. */
 function EntryView(props: { entry: Entry }) {
 	const html = createMemo(() => (props.entry.role === "agent" ? renderReply(props.entry.text, activeReplyIndex()) : ""));
@@ -2322,20 +2359,8 @@ function EntryView(props: { entry: Entry }) {
 	};
 	return (
 		<div class={["entry", props.entry.role, { streaming: Boolean(props.entry.streaming) }]} aria-busy={props.entry.streaming ? "true" : undefined}>
-			<Show when={props.entry.role === "agent"} fallback={<pre>{props.entry.text}</pre>}>
-				<Show when={props.entry.reasoning?.trim()}>
-					<details class="agent-reasoning">
-						<summary class="agent-reasoning-summary">
-							<Icon name="lightbulb" />
-							<span>{props.entry.streaming && !props.entry.text.trim() ? "Thinking…" : "Reasoning"}</span>
-							<Show when={props.entry.streaming && !props.entry.text.trim()}><Waited /></Show>
-						</summary>
-						<pre class="agent-reasoning-body">{props.entry.reasoning}</pre>
-					</details>
-				</Show>
-				<Show when={props.entry.text.trim() || !props.entry.reasoning?.trim()}>
-					<div ref={appMade} class="md" innerHTML={html()} onClick={(e) => void followReplyLink(e)} onKeyDown={followReplyKeyDown} />
-				</Show>
+			<Show when={props.entry.role === "agent"} fallback={<Show when={props.entry.role === "user"} fallback={<pre>{props.entry.text}</pre>}><Question text={props.entry.text} /></Show>}>
+				<div ref={appMade} class="md" innerHTML={html()} onClick={(e) => void followReplyLink(e)} onKeyDown={followReplyKeyDown} />
 				<Show when={!props.entry.streaming && props.entry.text.trim()}>
 					<div class="agent-reply-actions" role="group" aria-label="Capture reply">
 						<button type="button" class="link" title="Copy reply as Markdown" onClick={copyReply}>
@@ -2364,10 +2389,28 @@ function EntryView(props: { entry: Entry }) {
 }
 
 /** The files the agent changed, until they are kept or undone: as VS Code has them, over the question box. */
-function ChangedFiles() {
+function ChangedFiles(props: { leave: () => void }) {
 	const list = () => changes.list;
 	const total = () => list().reduce((sum, c) => ({ added: sum.added + c.added, removed: sum.removed + c.removed }), { added: 0, removed: 0 });
 	const isBusy = () => agent.busy && !agent.elsewhere;
+	// The button that was pressed goes with its file: the keyboard goes on to the next one, or to the question.
+	let section: HTMLElement | undefined;
+	let pressed = false;
+	const press = (act: () => void) => () => ((pressed = true), act());
+	createEffect(
+		() => list().length,
+		() => {
+			if (!pressed) return;
+			pressed = false;
+			requestAnimationFrame(() => {
+				if (document.activeElement && document.activeElement !== document.body) return;
+				// Several files go one after another: what is left is asked now, not when the first of them went.
+				const next = snapshot(changes).list.length ? section?.querySelector<HTMLElement>("button.primary") : null;
+				if (next) next.focus();
+				else props.leave();
+			});
+		},
+	);
 	createEffect(() => workspaceKey(), () => restoreChanges());
 	// A file that is opened again has its marks again.
 	createEffect(
@@ -2379,13 +2422,13 @@ function ChangedFiles() {
 	const name = (path: string) => (list().filter((c) => baseName(c.path) === baseName(path)).length > 1 ? relativeInWorkspace(path) : baseName(path));
 	return (
 		<Show when={list().length}>
-			<section class="agent-changes" aria-label="Files the agent changed">
+			<section ref={section} class="agent-changes" aria-label="Files the agent changed">
 				<Show when={list().length > 1}>
 					<div class="agent-change">
 						<strong>{list().length} files changed</strong>
 						<Counts of={total()} />
-						<button type="button" class="primary" disabled={isBusy()} title="Keep every change" onClick={() => keep()}>Keep</button>
-						<button type="button" disabled={isBusy()} title="Put every file back as it was" onClick={() => undo()}>Undo</button>
+						<button type="button" class="primary" disabled={isBusy()} title="Keep every change" onClick={press(() => keep())}>Keep</button>
+						<button type="button" disabled={isBusy()} title="Put every file back as it was" onClick={press(() => undo())}>Undo</button>
 					</div>
 				</Show>
 				<ul>
@@ -2395,8 +2438,8 @@ function ChangedFiles() {
 								<button type="button" class="link agent-change-name" title={`See what changed in ${relativeInWorkspace(change.path)}`} onClick={() => see(change.path)}>{name(change.path)}</button>
 								<Show when={change.before === null}><span class="agent-change-new">new</span></Show>
 								<Counts of={change} />
-								<button type="button" class={{ primary: list().length === 1 }} disabled={isBusy()} aria-label={`Keep the change in ${baseName(change.path)}`} onClick={() => keep([change.path])}>Keep</button>
-								<button type="button" disabled={isBusy()} aria-label={`Undo the change in ${baseName(change.path)}`} onClick={() => undo([change.path])}>Undo</button>
+								<button type="button" class={{ primary: list().length === 1 }} disabled={isBusy()} aria-label={`Keep the change in ${baseName(change.path)}`} onClick={press(() => keep([change.path]))}>Keep</button>
+								<button type="button" disabled={isBusy()} aria-label={`Undo the change in ${baseName(change.path)}`} onClick={press(() => undo([change.path]))}>Undo</button>
 							</li>
 						)}
 					</For>
@@ -3025,6 +3068,7 @@ export function AgentPanel() {
 			if (modelSelectEl && modelSelectEl.value !== model) modelSelectEl.value = model;
 		},
 	);
+	const feed = createMemo(() => feedOf(agent.entries, agent.busy));
 	// The conversation follows the reply as it is written, until the user scrolls up to read.
 	let scroller: HTMLDivElement | undefined;
 	let pinned = true;
@@ -3095,6 +3139,7 @@ export function AgentPanel() {
 		setAskedTicket(null);
 		startNewThread();
 		toEnd();
+		box?.focus();
 	};
 	const clearConversation = async () => {
 		if (isBusy()) return;
@@ -4252,7 +4297,8 @@ export function AgentPanel() {
 
 			<div class="conversation" ref={scroller} role="log" aria-label="Conversation with the agent" onScroll={() => { if (scroller) ({ pinned, top: lastTop } = followsEnd(scroller, { pinned, top: lastTop })); }}>
 				<For
-					each={agent.entries}
+					each={feed()}
+					keyed={(row) => row.id}
 					fallback={
 						<div class="agent-start">
 							<p class="agent-note">Ask about the code in front of you, or type / for commands. What the agent changes is marked in the file, and you keep it or undo it.</p>
@@ -4293,11 +4339,7 @@ export function AgentPanel() {
 						</div>
 					}
 				>
-					{(e) => (
-						<Show when={isSessionBreak(e)} fallback={<EntryView entry={e} />}>
-							<SessionBreakLine text={e.text} />
-						</Show>
-					)}
+					{(row) => <FeedLine row={row()} />}
 				</For>
 				<For each={agent.pendingPermissions}>
 					{(p) => <PermissionApprovalCard prompt={p} />}
@@ -4318,7 +4360,7 @@ export function AgentPanel() {
 					</p>
 				</Show>
 			</div>
-			<ChangedFiles />
+			<ChangedFiles leave={() => box?.focus()} />
 			<form class="composer" onSubmit={(e) => (e.preventDefault(), send())}>
 				<Show when={parsedSlash() && slashMatches().length > 0}>
 					<div class="agent-slash-menu" role="listbox" aria-label="Slash commands">

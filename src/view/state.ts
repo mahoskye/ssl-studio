@@ -310,6 +310,14 @@ export const focusRequest = (() => {
 	};
 })();
 export const focusEditor = () => focusRequest.fire("editor");
+/** Shows a group's scripts as text or as blocks. The keyboard goes along: what is pressed next is for what is seen. */
+export function setEditorMode(group: number, mode: "text" | "blocks") {
+	setState((s) => {
+		const g = s.groups[group];
+		if (g) g.mode = mode;
+	});
+	queueMicrotask(focusEditor);
+}
 export const focusSidePanel = () => {
 	const cur = snapshot(state);
 	if (!cur.workspace) return;
@@ -413,12 +421,15 @@ export const isWorkspaceSettingsReadOnly = (ws: Workspace | null = state.workspa
 
 const localLayoutKey = (key: string) => `layout.local.v1:${canonical(key)}`;
 
-/** Persists panel layout locally (browser/webview localStorage) when workspace settings are read-only. */
+/**
+ * Keeps where the panels stand for a project, on this computer. It is one person's: kept in the project's
+ * `.ssl-studio/settings.json` it was a change in git each time a panel was opened (ADR 0083).
+ */
 export function rememberLocalLayout(wsKey: string, layout: Settings["layout"]) {
 	remember(localLayoutKey(wsKey), JSON.stringify(layout));
 }
 
-/** Recalls a local layout fallback saved for a read-only workspace, sanitizing corrupt or wrong-typed fields. */
+/** Where the panels stood in a project when it was last open here, without what does not read. */
 export function recallLocalLayout(wsKey: string): Partial<Settings["layout"]> | null {
 	const raw = recall(localLayoutKey(wsKey));
 	if (!raw) return null;
@@ -750,74 +761,10 @@ const namesOf = (paths: readonly string[]) => paths.slice(0, 3).map(displayName)
 
 let openSeq = 0;
 
-type KeptForFolder = { root: string; key: string | null; epoch: number; write: () => unknown; timer: ReturnType<typeof setTimeout> | undefined };
-/** What is waiting to be written for the open folder (keepForFolder). */
-const keptForFolder = new Set<KeptForFolder>();
-/** How many folders are being opened just now, and what waits to see which folder that leaves open. */
+/** How many folders are being opened just now. */
 let foldersOpening = 0;
 /** How many live workspace mutations (add/remove/options/reorder/saveAs) are in flight locally (suppresses self-echo). */
 let liveMutationsInFlight = 0;
-const afterFolderOpened: (() => void)[] = [];
-
-/**
- * Asks for something to be written for the open folder a moment from now, once: the window's layout, which is
- * saved a little after it stops changing (App.tsx). Answers with how to call it off, for when a newer one is
- * asked for. The backend writes into the folder it is in itself, and it is in the next folder before the view has
- * heard that the folder was opened: sent from a plain timer in that gap, the layout of the folder being left was
- * written into the settings of the one being opened. So `write` runs only while its folder is the open one, here
- * and in the backend. Opening another folder writes it first, while the backend is still in this one
- * (openFolder), and one that comes due while a folder is being opened waits to see which folder is left open:
- * its own, and it is written; another, and it is dropped.
- */
-export function keepForFolder(root: string, write: () => unknown, after = 600): () => void {
-	const key = workspaceKey(snapshot(state).workspace);
-	const epoch = workspaceResetEpoch();
-	const kept: KeptForFolder = { root, key, epoch, write, timer: undefined };
-	const due = () => {
-		kept.timer = undefined;
-		if (!keptForFolder.has(kept)) return;
-		if (foldersOpening) return void afterFolderOpened.push(due);
-		keptForFolder.delete(kept);
-		const liveWs = snapshot(state).workspace;
-		if (liveWs?.root === root && workspaceKey(liveWs) === key && workspaceResetEpoch() === epoch) void writeKept(kept);
-	};
-	kept.timer = setTimeout(due, after);
-	keptForFolder.add(kept);
-	return () => {
-		clearTimeout(kept.timer);
-		keptForFolder.delete(kept);
-	};
-}
-
-/** Runs one such write to its end. A write says its own failures; one that throws all the same is kept in Output. */
-async function writeKept(kept: KeptForFolder) {
-	try {
-		await kept.write();
-	} catch (e) {
-		log(`what is kept for ${baseName(kept.root)} could not be written: ${e instanceof Error ? e.message : String(e)}`);
-	}
-}
-
-/**
- * Writes now what is waiting to be written for the open folder, and answers when all of it has been: asked before
- * the backend is sent to another folder. Nothing when nothing waits. What already waits on another folder being
- * opened stays waiting: the backend may no longer be in its folder.
- */
-function writeKeptForFolder(): Promise<void> | undefined {
-	const liveWs = snapshot(state).workspace;
-	const root = liveWs?.root;
-	const curKey = workspaceKey(liveWs);
-	const curEpoch = workspaceResetEpoch();
-	const waiting = [...keptForFolder].filter((kept) => kept.timer !== undefined);
-	if (!waiting.length) return undefined;
-	for (const kept of waiting) {
-		clearTimeout(kept.timer);
-		keptForFolder.delete(kept);
-	}
-	return Promise.all(
-		waiting.filter((kept) => kept.root === root && kept.key === curKey && kept.epoch === curEpoch).map(writeKept),
-	).then(() => {});
-}
 
 export async function openFolder(path?: string) {
 	await openWorkspaceVia(path, "folder");
@@ -839,16 +786,11 @@ async function openWorkspaceVia(path: string | undefined, kind: "folder" | "work
 			.map((p) => [p, versionOf(p)]),
 	);
 	const seq = ++openSeq;
-	// From here until the folder is open, or the opening is called off, nothing kept for a folder is sent on its
-	// own (keepForFolder): what waits is written now, while the backend is still in this folder.
 	foldersOpening++;
 	try {
-		const written = writeKeptForFolder();
-		if (written) await written;
-		// Another folder was asked for while that was written: its own opening goes on, and this one is dropped.
-		if (seq === openSeq) await switchFolder(path, seq, droppedByChoice, versionOf, kind);
+		await switchFolder(path, seq, droppedByChoice, versionOf, kind);
 	} finally {
-		if (!--foldersOpening) for (const due of afterFolderOpened.splice(0)) due();
+		foldersOpening--;
 	}
 }
 
@@ -1150,7 +1092,7 @@ export async function addWorkspaceFolder(
 			await hydrateOpenedWorkspace(updated, seq, null);
 			return snapshot(state).workspace;
 		} finally {
-			if (!--foldersOpening) for (const due of afterFolderOpened.splice(0)) due();
+			foldersOpening--;
 		}
 	}
 	const prevPrimary = curWs.root;
@@ -1455,9 +1397,6 @@ export async function closeWorkspace(): Promise<boolean> {
 	const seq = ++openSeq;
 	foldersOpening++;
 	try {
-		const written = writeKeptForFolder();
-		if (written) await written;
-		if (seq !== openSeq) return false;
 		session.reset();
 		await flushCurrentThread();
 		await flushDebugPersistedState();
@@ -1506,7 +1445,7 @@ export async function closeWorkspace(): Promise<boolean> {
 		await loadSettings(true);
 		return true;
 	} finally {
-		if (!--foldersOpening) for (const due of afterFolderOpened.splice(0)) due();
+		foldersOpening--;
 	}
 }
 
@@ -2094,7 +2033,7 @@ export async function loadSettings(fresh = false) {
 	const active = cur.groups[cur.activeGroup]?.active ?? null;
 	const activeEffective = resolveEffectiveSettingsForPath(active, cur.workspace);
 	let freshEffective = activeEffective;
-	if (fresh && cur.workspace && isWorkspaceSettingsReadOnly(cur.workspace)) {
+	if (fresh && cur.workspace) {
 		const wsKey = workspaceKeyOf(cur.workspace);
 		const localLayout = wsKey ? recallLocalLayout(wsKey) : null;
 		if (localLayout) {
@@ -2238,8 +2177,8 @@ export async function saveSetting(patch: SettingsPatch, scope: SettingsScope = "
 				const cur = snapshot(state);
 				const active = cur.groups[cur.activeGroup]?.active ?? null;
 				const activeTarget = resolveEffectiveSettingsForPath(active, cur.workspace);
-				// What comes back is the settings as they are on disk. The layout is the view's own, and is saved a moment
-				// after it changes (App.tsx): the one on disk may be older, and must not come back over the one on screen.
+				// What comes back is the settings as they are on disk. The layout is the view's own and
+				// is not kept there (ADR 0083): one that a file has must not come back over the one on screen.
 				const { layout: _onDisk, ...rest } = activeTarget;
 				setState((s) => {
 					reconcile("layout" in patch ? { ...activeTarget, layout: effective.layout } : { ...rest, layout: snapshot(s.settings.layout) }, null)(s.settings);
@@ -2877,7 +2816,8 @@ let lookedAt: string | null = null;
 /**
  * Whether a file is coming to the front only to be looked at. Such a file leaves the keyboard where it is, on the
  * row that was clicked, so that the keys that follow (Delete, F2, copy, the arrows) are still the list's. (A look
- * that goes to a place in the file, as a search result's does, still puts the keyboard at that place.)
+ * that goes to a place in the file, as a search result's does, still puts the keyboard at that place.) So does a file
+ * that is opened quietly: the agent makes one while the next question is being typed.
  */
 export const openedForALook = (path: string) => lookedAt === path;
 
@@ -2950,7 +2890,7 @@ export async function openFile(path: string, options: { group?: number; reveal?:
 	/** The tab that gave its place to this one: it was only looked at. */
 	let replaced: string | null = null as string | null;
 	// Said for as long as the editors hear of the change during the pending flush.
-	lookedAt = options.preview ? path : null;
+	lookedAt = options.preview || options.quiet ? path : null;
 	setState((s) => {
 		const g = s.groups[group];
 		if (g) {

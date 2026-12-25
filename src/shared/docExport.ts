@@ -1112,6 +1112,15 @@ export function readyWord(report: Pick<ReadinessReport, "ready" | "checks">): "R
 
 const CHANGES = "What was changed";
 
+/** The checks in a few words: what is in the way, else what is only worth knowing, else that all pass. */
+export function readinessSaid(checks: readonly ReadinessCheck[]): string {
+	const said = (list: readonly ReadinessCheck[]) => list.map((check) => `${check.label} (${check.detail})`).join("; ");
+	const warns = checks.filter((check) => check.level === "warn");
+	if (warns.length) return `Attention: ${said(warns)}.`;
+	const notes = checks.filter((check) => !check.ok);
+	return notes.length ? `Nothing stands in the way. Worth knowing: ${said(notes)}.` : "All release readiness checks pass.";
+}
+
 /** The line above the checks of one ticket. */
 function readyLine(report: ReadinessReport, ready: string): string {
 	const word = readyWord(report);
@@ -3568,7 +3577,7 @@ export function assembleReleaseNotesMarkdown(input: ReleaseBundleInput): string 
 	const parts: string[] = [
 		`# Release Notes — ${input.releaseName}`,
 		"",
-		`_${input.projectName} · Released ${input.generatedOn}${input.headSha ? ` · Commit \`${input.headSha.slice(0, 8)}\`` : ""}_`,
+		`_${input.projectName} · Written ${input.generatedOn}${input.headSha ? ` · Commit \`${input.headSha.slice(0, 8)}\`` : ""}_`,
 		"",
 	];
 
@@ -3630,13 +3639,15 @@ export function assembleReleaseNotesMarkdown(input: ReleaseBundleInput): string 
 	}
 
 	const { sqlMap, regMap, dedupedRollbacks } = deduplicateReleaseBundleArtifacts(input);
-	const uniqueSqlCount = sqlMap.size;
+	// Only what changes the database is applied: rows of a test system, or a description, are not (ADR 0065).
+	const toApply = [...sqlMap.values()].filter((sql) => !NOT_RUN.has(sql.kind)).map((sql) => `\`${sql.path}\``);
 	const nonEmptyRegs = [...regMap.values()].filter((r) => r.rows.length > 0);
 	const uniqueRegRows = nonEmptyRegs.reduce((sum, r) => sum + r.rows.length, 0);
-	if (uniqueSqlCount > 0 || uniqueRegRows > 0 || dedupedRollbacks.length > 0) {
+	if (toApply.length > 0 || uniqueRegRows > 0 || dedupedRollbacks.length > 0) {
 		parts.push("## Deployment & Upgrade Notes", "");
-		if (uniqueSqlCount > 0) {
-			parts.push(`- **Database / Schema:** ${uniqueSqlCount} SQL/schema ${uniqueSqlCount === 1 ? "artifact" : "artifacts"} included; apply before importing application scripts.`);
+		if (toApply.length > 0) {
+			const shown = toApply.slice(0, 5).join(", ");
+			parts.push(`- **Database:** apply ${shown}${toApply.length > 5 ? ` and ${toApply.length - 5} more, listed in the Release Bundle,` : ""} before the scripts are imported.`);
 		}
 		if (uniqueRegRows > 0) {
 			const regNames = nonEmptyRegs.map((r) => r.title).filter(Boolean);

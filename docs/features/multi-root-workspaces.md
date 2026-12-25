@@ -42,7 +42,7 @@ Observable, testable requirements backed by ADR 0056, ADR 0032, and confirmed us
 | `REQ-14` | Per-folder History | Save / History tab | Keeps `<rootKey>.sqlite` per folder; RO files allow diff/scrub, block checkpoint/delete/clear. |
 | `REQ-15` | Multi-root Unsaved | Leave / reopen ws | Keeps and restores unsaved dirty files per owning folder and untitled drafts under Primary. |
 | `REQ-16` | Multi-root Debug | Debug / breakpoints | Breakpoints, launches, fixtures, frame reveals, and `DebugStateStore` span all open roots. |
-| `REQ-17` | 3-tier Settings | Settings UI / API | Merges User, Primary `project.toml`, Workspace, and active Folder; local layout fallback on RO. |
+| `REQ-17` | 3-tier Settings | Settings UI / API | Merges User, Primary `project.toml`, Workspace, and active Folder. The layout is no setting (0083). |
 | `REQ-18` | Multi-window host | `New Window` cmd | Desktop spawns independent window with cascaded frame; browser tab shares backend cleanly. |
 | `REQ-19` | Pickers & browser | Quick Open / browse | Lists files/symbols across all roots with `<folder>/` paths, root pills, and read-only icons. |
 | `REQ-20` | Terminal per root | Terminal `+` menu | Defaults cwd to Primary; offers `New Terminal in <folder>` per root in multi-root. |
@@ -56,7 +56,7 @@ Observable, testable requirements backed by ADR 0056, ADR 0032, and confirmed us
 - For `REQ-09`, read-only locks apply across Monaco code editor (including `Wrap in region…` and programmatic templates/snippets), CodeMirror Markdown Live/Read editor, Document Outline, CSV/TSV TableView, SSL BlocksView, PlanView, MarkdownInspector, project doc refactors, and reactive ReviewView; unlock pills target the enclosing read-only root (`readOnlyFolderForPath`) for nested folders.
 - For `REQ-11`, cross-file `textDocument/rename` aborts if any edit touches a read-only folder, and `session.sslSettingsForUri` serves each folder's merged SSL settings on `workspace/configuration`.
 - For `REQ-12`, each writable repository in Source Control has an independent commit message draft, Sparkle draft action, Commit button, branch switcher pill, and hover Stash action; Command Palette `Git: Switch Branch` and `Git: Stash` open a repository QuickPick when multiple repositories exist and honor shared-repo `readOnly` locks.
-- For `REQ-17`, Folder-scope settings apply dynamically to the active file's owning folder without leaking into global settings, Settings supports `@folder` filtering and Folder scope override notes, untitled multi-root `Folder (Primary)` reflects shared Primary `.ssl-studio/settings.json`, and panel layout persistence silently falls back to local storage when workspace settings are read-only.
+- For `REQ-17`, Folder-scope settings apply dynamically to the active file's owning folder without leaking into global settings, Settings supports `@folder` filtering and Folder scope override notes, untitled multi-root `Folder (Primary)` reflects shared Primary `.ssl-studio/settings.json`. Where the panels stand is kept on this computer, read-only or not (ADR 0083).
 
 ---
 
@@ -138,6 +138,7 @@ Append-only log of changes from the initial design.
 | `2026-12-05` | Cycle 2 QA ratchets | C2 D1–D11, N1–N2 | Reset reason, Welcome RO, search/RO, Debug SQL, queue, Solid 2, pre-prompt RO & clean CI shims. |
 | `2026-12-08` | Cycle 3 QA ratchets | C3-1..10, P2..P3 | Same-Primary resets, mutation/picker races, external openFile, Git/unsaved, UNC, corrupt save. |
 | `2026-12-23` | One window a folder | One window assumed | A second window wrote over the first one's unsaved text (ADR 0072). |
+| `2026-12-25` | Layout | Workspace setting | It is kept on this computer for each workspace, also a read-only one (ADR 0083). |
 
 ---
 

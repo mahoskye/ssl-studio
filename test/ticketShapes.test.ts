@@ -155,7 +155,7 @@ describe("a description from somewhere else", () => {
 	});
 	test("headings that are already low enough, and a text with none, are left as they are", () => {
 		const api = ticketsFromJson([{ number: 12, title: "A title", body: "### Low\n\n#### Lower\n\n#hashtag and # alone", state: "open" }, { number: 13, title: "Plain", body: "No headings here." }]);
-		expect(api.tickets.map((t) => t.description)).toEqual(["### Low\n\n#### Lower\n\n#hashtag and # alone", "No headings here."]);
+		expect(api.tickets.map((t) => t.description)).toEqual(["### Low\n\n#### Lower\n\n\\#hashtag and # alone", "No headings here."]);
 	});
 });
 

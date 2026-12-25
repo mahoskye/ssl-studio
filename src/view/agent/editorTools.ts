@@ -18,12 +18,15 @@ import { referenceSaid } from "../panels/Reference";
 import { createFileWithText } from "../project";
 import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemoved, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, pathChanges, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, snapshotUnsavedPaths, state, workspaceKey } from "../state";
 import { passageReplaced } from "./logic";
-import { agent, budgetNow, editorStep, safely, turnInEditors } from "./store";
+import { listener } from "./listener";
+import { budgetNow, editorStep, endTurn, safely, sameStretch, turnInEditors } from "./store";
 
 /** What one reading brings to a small model, in characters. A larger one has room for more (ADR 0073). */
 const READ_CHARS = 8_000;
 const MAX_HITS = 60;
 const MAX_FINDINGS = 12;
+/** Files named in one line of an answer. */
+const MAX_NAMED = 12;
 
 /** A file the agent changed, until the person has kept or undone it. `before` is null for a file it made. `after` is how it left it. */
 export type AgentChange = { path: string; before: string | null; after: string; added: number; removed: number; /** The person typed in it between two edits of the agent. */ typed?: true; /** It is saved as it is made, so undoing it is saved too. Not so where the file had unsaved work in it. */ saved?: true };
@@ -113,6 +116,24 @@ async function spelled(path: string): Promise<string> {
 	if (known.some((other) => other.startsWith(folder))) return path;
 	const like = known.find((other) => other.toLowerCase().startsWith(folder.toLowerCase()));
 	return like ? like.slice(0, folder.length) + baseName(path) : path;
+}
+
+/** The files of the project that the agent may use, as it names them. */
+async function filesOfProject(): Promise<string[]> {
+	return [...new Set([...((await backend.files().catch(() => null)) ?? []), ...documents.keys()].flatMap((path) => {
+		const file = fileNamed(canonical(path));
+		return typeof file === "string" ? [] : [file.rel];
+	}))].toSorted();
+}
+
+/** What to say of a path that is no file: what the folder holds, or where the file of that name is. */
+async function whatIsThere(rel: string): Promise<string> {
+	const files = await filesOfProject();
+	const inside = files.filter((path) => path.toLowerCase().startsWith(`${rel.replace(/\/+$/, "").toLowerCase()}/`));
+	const more = inside.length > MAX_HITS ? `\nand ${inside.length - MAX_HITS} more` : "";
+	if (inside.length) return `${rel} is a folder. It holds:\n${inside.slice(0, MAX_HITS).join("\n")}${more}`;
+	const same = files.filter((path) => baseName(path).toLowerCase() === baseName(rel).toLowerCase());
+	return same.length ? `There is no text file ${rel}. There is ${same.slice(0, MAX_NAMED).join(", ")}.` : `There is no text file ${rel}, and none of that name in another folder.`;
 }
 
 /** The text of a file as the person sees it: from its editor when it has one. */
@@ -211,15 +232,15 @@ function edited(text: string, old: string, put: string): { text: string } | stri
 	return next === ours ? "That changes nothing: old_text and new_text are the same." : { text: text.includes("\r\n") ? next.replace(/\n/g, "\r\n") : next };
 }
 
-/** The edits of one file that follow each other are one line of the conversation, with their sum. */
-let changing = { rel: "", added: 0, removed: 0 };
+/** The edits of one file are one line of the conversation, with their sum, until the agent says something. */
+const changing = new Map<string, { id: number; added: number; removed: number; made?: boolean }>();
 function stepOn(rel: string, { added, removed }: { added: number; removed: number }) {
-	const said = () => `Changed ${short(rel)}  ${countsSaid(changing)}`;
-	const before = changing.rel === rel ? said() : null;
-	changing = { rel, added: (before ? changing.added : 0) + added, removed: (before ? changing.removed : 0) + removed };
-	const lastNote = snapshot(agent).entries.at(-1)?.text;
-	if (before !== lastNote) changing = { rel, added, removed };
-	editorStep(said(), before === lastNote ? /^Changed / : undefined);
+	const was = changing.get(rel);
+	const before = was && sameStretch(was.id) ? was : undefined;
+	// A file made just now is new, whatever was put right in it since: it has more lines or fewer.
+	const sum = before?.made ? { made: true, added: before.added + added - removed, removed: 0 } : { added: (before?.added ?? 0) + added, removed: (before?.removed ?? 0) + removed };
+	const id = editorStep(`${sum.made ? "Created" : "Changed"} ${short(rel)}  ${sum.made ? `+${sum.added}` : countsSaid(sum)}`, "change", before?.id);
+	if (id !== undefined) changing.set(rel, { id, ...sum });
 }
 
 /** A file's folder and name: what tells it apart in a narrow panel. */
@@ -240,19 +261,21 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 			const doc = documents.get(path);
 			return doc && !doc.binary && !doc.model.isDisposed() ? [{ path, text: doc.model.getValue() }] : [];
 		});
-		const { hits, timedOut } = await backend.searchScan(sought, {}, unsaved);
+		const [{ hits, timedOut }, files] = await Promise.all([backend.searchScan(sought, {}, unsaved), filesOfProject()]);
+		// A file is looked for by its name as well: told that nothing has it, a model doubts the file it has just made.
+		const named = files.filter((rel) => rel.toLowerCase().includes(sought.replace(/\\/g, "/").toLowerCase()));
 		const shown = hits.flatMap((hit) => {
 			const file = fileNamed(hit.path);
 			return typeof file === "string" ? [] : [`${file.rel}:${hit.line}: ${hit.text.trim().slice(0, 200)}`];
 		});
-		editorStep(`Looked for “${sought.slice(0, 60)}”: ${shown.length} ${shown.length === 1 ? "line" : "lines"}`);
-		return { text: [...(shown.length ? shown.slice(0, MAX_HITS) : ["Nothing in the project has it. If it is a part of SSL itself, look it up with editor_reference."]), ...(shown.length > MAX_HITS ? [`and ${shown.length - MAX_HITS} more lines`] : []), ...(timedOut ? ["The search ran out of time: there may be more."] : [])].join("\n") };
+		editorStep(`Looked for “${sought.slice(0, 60)}”: ${shown.length} ${shown.length === 1 ? "line" : "lines"}`, "search");
+		return { text: [...(named.length ? [`Files with that name: ${named.slice(0, MAX_NAMED).join(", ")}${named.length > MAX_NAMED ? ` and ${named.length - MAX_NAMED} more` : ""}`] : []), ...(shown.length ? shown.slice(0, MAX_HITS) : [named.length ? "No file has it in its text." : "Nothing in the project has it. If it is a part of SSL itself, look it up with editor_reference."]), ...(shown.length > MAX_HITS ? [`and ${shown.length - MAX_HITS} more lines`] : []), ...(timedOut ? ["The search ran out of time: there may be more."] : [])].join("\n") };
 	}
 	if (name === "reference") {
 		const sought = typeof args.text === "string" ? args.text.trim() : "";
 		if (!sought) return failed("Give a name of SSL, or what you look for.");
 		const { text, found } = await referenceSaid(sought, snapshot(state).workspace?.root ?? "", room(READ_CHARS, budgetNow()));
-		editorStep(`Looked up “${sought.slice(0, 60)}” in the reference: ${found || "nothing"}`);
+		editorStep(`Looked up “${sought.slice(0, 60)}” in the reference: ${found || "nothing"}`, "reference");
 		return { text };
 	}
 	const file = fileNamed(args.path);
@@ -277,15 +300,17 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 		setState((s) => void (s.treeVersion += 1));
 		await openFile(path, { keep: true, ...(typing() ? { behind: true } : { quiet: true }) });
 		record(path, null, text, null, true);
-		editorStep(`Created ${short(rel)}  +${linesOf(text).length}`);
+		const added = linesOf(text).length;
+		const id = editorStep(`Created ${short(rel)}  +${added}`, "change");
+		if (id !== undefined) changing.set(rel, { id, added, removed: 0, made: true });
 		return { text: `Created ${rel}.\n${await findingsSaid(path, text)}`.trim() };
 	}
 	// A cell of a table that is being typed in belongs to the row it is in now.
 	if (name === "edit" && documents.has(path)) commitPendingEdits();
 	const text = await textOf(path);
-	if (text === null) return failed(`There is no text file ${rel}. Search for its name to find where it is.`);
+	if (text === null) return failed(await whatIsThere(rel));
 	if (name === "check") {
-		editorStep(`Checked ${short(rel)}`);
+		editorStep(`Checked ${short(rel)}`, "check");
 		return { text: (await findingsSaid(path, text)) || "The language server checks SSL files only." };
 	}
 	if (name === "read") {
@@ -303,7 +328,7 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 			used += line.length + 8;
 		}
 		if (at <= to) out.push(`(lines ${at} to ${to} are not shown: read them with from ${at})`);
-		editorStep(`Read ${short(rel)}${from > 1 || at <= lines.length ? `, lines ${from}-${at - 1}` : ""}`);
+		editorStep(`Read ${short(rel)}${from > 1 || at <= lines.length ? `, lines ${from}-${at - 1}` : ""}`, "read");
 		return { text: out.join("\n") || "The file is empty." };
 	}
 	if (isPathReadOnly(path)) return failed(`${rel} is in a folder that is read-only here.`);
@@ -329,6 +354,8 @@ async function changeTo(path: string, rel: string, now: string, next: string, wa
 	return { text: `Changed ${rel}.${put.why ? ` It is not saved, so nothing that runs has this change yet: ${put.why}.` : formatted}\n${found}`.trim() };
 }
 
+let listening: { turn: object; hear: ReturnType<typeof listener> } | null = null;
+
 /** One at a time and in order: the second edit of a file is of the text the first one left. */
 let last: Promise<unknown> = Promise.resolve();
 on("agent", ({ type, data }) => {
@@ -339,7 +366,8 @@ on("agent", ({ type, data }) => {
 	if (!turn) return;
 	const wanted = () => turnInEditors(call.sessionID) === turn;
 	last = last.then(async () => {
-		const answer = wanted() ? await runEditorTool(call, wanted).catch((e) => failed(String(e?.message ?? e))) : failed(STOPPED);
+		if (listening?.turn !== turn) listening = { turn, hear: listener(endTurn) };
+		const answer = wanted() ? listening.hear(call, await runEditorTool(call, wanted).catch((e) => failed(String(e?.message ?? e)))) : failed(STOPPED);
 		await backend.agent("editorAnswer", [{ id: call.id, ...answer }]).catch(() => {});
 	});
 });
@@ -425,6 +453,7 @@ export async function seeChange(path: string) {
 		proposed: now,
 		language: languageFor(path),
 		compare: { left: "Before the agent", right: "Now" },
+		opensFile: true,
 		replaceable: true,
 		onAccept: () => {},
 	});

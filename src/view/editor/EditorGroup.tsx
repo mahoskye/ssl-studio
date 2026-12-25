@@ -13,7 +13,7 @@ import { tabShown } from "../recentTabs";
 import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
+import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
 import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
@@ -26,6 +26,7 @@ import type { Point } from "../panels/Rows";
 import { symbols } from "../panels/Objects";
 import { flatRegions, regionColor, symbolPath } from "./regions";
 import { BlocksView } from "../blocks/BlocksView";
+import { focusBlocks } from "../blocks/blocksBridge";
 import { isPlanPath } from "../plan/model";
 import { PlanView } from "../plan/PlanView";
 import { baseName, dirName, joinPath, relativePath, relativeTo } from "../../shared/paths";
@@ -647,6 +648,7 @@ export function EditorGroup(props: { index: number }) {
 				return;
 			}
 			if (isMonacoVisible()) return editor.focus();
+			if (showBlocks()) return focusBlocks(props.index);
 			section.querySelector<HTMLElement>(".blocks-scroll, .plan [tabindex], .cm-md-host, .md-view, .table-view td.cell-selected, .table-view, .file-view")?.focus();
 		});
 		setMountedEditor(editor);
@@ -1016,10 +1018,7 @@ export function EditorGroup(props: { index: number }) {
 							label: groupMode() === "blocks" ? "Switch to Text view" : "Switch to Blocks view",
 							keys: keysFor("blocks") || undefined,
 							run: inThisGroup(() =>
-								setState((s) => {
-									const grp = s.groups[props.index];
-									if (grp) grp.mode = grp.mode === "blocks" ? "text" : "blocks";
-								}),
+								setEditorMode(props.index, groupMode() === "blocks" ? "text" : "blocks"),
 							),
 						},
 					]
@@ -1369,24 +1368,14 @@ export function EditorGroup(props: { index: number }) {
 						<button
 							class={{ on: groupMode() !== "blocks" }}
 							aria-pressed={groupMode() !== "blocks" ? "true" : "false"}
-							onClick={() =>
-								setState((s) => {
-									const g = s.groups[props.index];
-									if (g) g.mode = "text";
-								})
-							}
+							onClick={() => setEditorMode(props.index, "text")}
 						>
 							Text
 						</button>
 						<button
 							class={{ on: groupMode() === "blocks" }}
 							aria-pressed={groupMode() === "blocks" ? "true" : "false"}
-							onClick={() =>
-								setState((s) => {
-									const g = s.groups[props.index];
-									if (g) g.mode = "blocks";
-								})
-							}
+							onClick={() => setEditorMode(props.index, "blocks")}
 						>
 							Blocks
 						</button>

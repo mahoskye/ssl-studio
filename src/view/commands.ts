@@ -16,7 +16,7 @@ import { activeLiveEditor, isInMarkdownTextEditor, saveMarkdownSyncAnchor } from
 import { linkWritten } from "../shared/docLinks";
 import { folderParts } from "../shared/docSections";
 import { canFormatNonSsl } from "../shared/format";
-import { docsExportCapabilities, isCatalog, registryTitle, statusChoices, toneOf } from "../shared/projectDocs";
+import { docsExportCapabilities, isCatalog, registryTitle, toneOf } from "../shared/projectDocs";
 import { generateMermaidErDiagram, parseCreateTables, type SqlTableDef } from "../shared/sqlSchema";
 import { textOrWhy, unreadFilesSaid, type UnreadFile } from "../shared/tablePower";
 import { workspaceTags } from "../shared/tags";
@@ -50,7 +50,7 @@ import { resolveMarkdownMode, resolvePlanMode, resolveTableTextMode } from "../s
 import { installRecentTabs, stepRecent } from "./recentTabs";
 import { goAlong } from "./navigation";
 import { isPlanPath, newPlan, printPlan, type Plan } from "./plan/model";
-import { docs, isMarkdown, isTable, newCodeFile, newDoc, setUpProject, undoSetUp } from "./project";
+import { docs, isMarkdown, isTable, newCodeFile, newDoc, setUpProject, undoSetUp, statusesFor } from "./project";
 import {
 	archiveTicket,
 	closeoutTicket,
@@ -108,6 +108,7 @@ import {
 	folderForPath,
 	newUntitled,
 	focusEditor,
+	setEditorMode,
 	focusSidePanel,
 	hasClosedTabs,
 	heldFromBefore,
@@ -903,7 +904,12 @@ export const commands: Command[] = [
 		showBottom("terminal", { focus: false });
 		void import("./panels/Terminal").then((t) => t.openTerminalFind());
 	} },
-	{ id: "graph", label: "Show Call graph", detail: "Again to go back to the editors", run: () => (!snapshot(state).workspace ? notify("Open a folder first.") : setState((s) => { s.centerView = s.centerView === "graph" ? "editors" : "graph"; })) },
+	{ id: "graph", label: "Show Call graph", detail: "Again to go back to the editors", run: () => {
+		if (!snapshot(state).workspace) return notify("Open a folder first.");
+		setState((s) => { s.centerView = s.centerView === "graph" ? "editors" : "graph"; });
+		// The keyboard goes along: what had it is not on screen any more.
+		queueMicrotask(() => focusEditor());
+	} },
 	{ id: "projects", label: "Show Projects", detail: "Switch to another recent folder, or go back to the editors", run: () => snapshot(state).workspace && setState((s) => { s.centerView = s.centerView === "welcome" ? "editors" : "welcome"; }) },
 	{ id: "toggle-sidebar", label: "Toggle side bar", run: () => toggleSideOf("left") },
 	{ id: "toggle-panel", label: "Toggle bottom panel", run: () => toggle("bottom") },
@@ -1256,10 +1262,7 @@ function toggleVisual() {
 		const curTableText = resolveTableTextMode(cur.groups[g]?.tableText, cur.tableTextDefault);
 		setTableTextMode(path, !curTableText, g);
 	} else {
-		setState((s) => {
-			const grp = s.groups[g];
-			if (grp) grp.mode = grp.mode === "blocks" ? "text" : "blocks";
-		});
+		setEditorMode(g, cur.groups[g]?.mode === "blocks" ? "text" : "blocks");
 	}
 }
 
@@ -2241,7 +2244,7 @@ async function setDocStatusCommand() {
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
 	const listed = docs().find((d) => d.exists && canonical(d.path) === canonical(p));
-	const choices = statusChoices(listed);
+	const choices = statusesFor(listed);
 	const CUSTOM = "__custom__";
 	const picked = await quickPick<string>({
 		title: `Change status for ${listed?.title || displayName(p)}`,

@@ -178,6 +178,7 @@ Append-only log of changes from the initial design.
 | `2026-12-23` | Silent server | Nothing was said | Format and Fix All say why nothing came, with `Restart` (ADR 0070). |
 | `2026-12-23` | Place in a file | Line 1 | A file opens where it was left, also after a restart (ADR 0070). |
 | `2026-12-24` | LSP pin `0.39.0` | Pin `0.36.0` | Settings by folder at the server; a rename takes method calls along; 3 checks to turn on. |
+| `2026-12-25` | Words in comments | Linked to tables | A plain word in a comment is no table; a name written as a table's is. |
 
 ---
 

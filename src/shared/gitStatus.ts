@@ -112,11 +112,13 @@ export function branchLabel(status: GitStatus): string {
 	return `${status.branch || "no branch"}${far ? ` ${far}` : ""}`;
 }
 
+export const NOTHING_STAGED = "Nothing is staged: stage the changes to commit";
+
 /** Why a commit cannot be made now; "" when it can. */
 export function commitProblem(status: GitStatus | null, message: string): string {
 	if (!status) return "This folder is not in a git repository";
 	if (status.files.some((file) => file.unstaged === "conflict")) return "A file is in conflict: settle it first";
-	if (!stagedOf(status).length && !status.stagedOutside) return "Nothing is staged: stage the changes to commit";
+	if (!stagedOf(status).length && !status.stagedOutside) return NOTHING_STAGED;
 	if (!message.trim()) return "Say what the commit does first";
 	return "";
 }
@@ -124,7 +126,7 @@ export function commitProblem(status: GitStatus | null, message: string): string
 /** Why the last commit cannot be made again as things stand; "" when it can. Unlike a commit, new words alone are enough. */
 export function amendProblem(status: GitStatus | null, message: string, was: string): string {
 	const problem = commitProblem(status, message);
-	if (!status || !/^Nothing is staged/.test(problem)) return problem;
+	if (!status || problem !== NOTHING_STAGED) return problem;
 	if (!message.trim()) return "Say what the commit does first";
 	return message.trim() === was.trim() ? "Nothing to change yet: stage something, or change the message" : "";
 }

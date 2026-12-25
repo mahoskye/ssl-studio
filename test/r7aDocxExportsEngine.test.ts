@@ -15,6 +15,7 @@ import { docChecks } from "../src/shared/docChecks";
 import {
 	assembleDeploymentRunbook,
 	assembleReleaseNotesMarkdown,
+	SQL_DATA,
 	assembleTestExecutionProtocol,
 	buildPrintableHtml,
 	buildRtmRows,
@@ -676,6 +677,7 @@ describe("R7A.3 — docExport repairs (HTML comments, GxP test aggregation, CSS/
 			sqlArtifacts: [
 				{ path: "./schema/orders.sql", kind: "DDL", source: "ORDERS" },
 				{ path: "schema\\orders.sql", kind: "DDL", source: "ORDERS" },
+				{ path: "schema/seed.sql", kind: SQL_DATA, source: "ORDERS" },
 			],
 			registries: [
 				{ title: "Settings", headers: ["name", "status"], rows: [["K1", "done"], ["k1", "DONE"]] },
@@ -683,7 +685,11 @@ describe("R7A.3 — docExport repairs (HTML comments, GxP test aggregation, CSS/
 				{ title: "EmptyReg", headers: ["name"], rows: [] },
 			],
 		});
-		expect(notes).toContain("1 SQL/schema artifact included");
+		// The rows of the test system are not to be loaded into the target.
+		expect(notes).toMatch(/- \*\*Database:\*\* apply `[^`]*orders\.sql` before the scripts are imported\./);
+		expect(notes).not.toContain("seed.sql");
+		// Written before it is out: it says no day on which it was.
+		expect(notes).toContain("LabCore · Written 2026-11-24");
 		expect(notes).toContain("2 tracked registry changes across Settings.");
 		expect(notes).not.toContain("EmptyReg");
 	});

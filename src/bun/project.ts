@@ -312,6 +312,11 @@ function markdownCodeRefs(root: string, path: string, text: string, precomputedL
 	return [...refs];
 }
 
+/** What a text names in the way of `Category.Script` or `Category.Script.Procedure`. A ticket that came from elsewhere says "in Billing.CustomerImport", with no backticks and no link. */
+function scriptsNamed(text: string): string[] {
+	return [...new Set([...text.matchAll(/(?<![\w./\\@-])[A-Z]\w*\.[A-Z]\w*(?:\.[A-Z]\w*)?(?![\w/\\@-])/g)].map((m) => m[0]))].slice(0, 100);
+}
+
 /** Extracts code/script tokens referenced by a CSV registry (and per-ticket script lists when a ticket column exists). */
 function registryCodeInfo(
 	table: Table,
@@ -450,6 +455,7 @@ type DescribedMeta = Pick<
 	| "blocks"
 	| "blockedBy"
 	| "codeRefs"
+	| "namesScripts"
 >;
 
 function checkMissingSource(source: string | undefined, root?: string, path?: string): string | undefined {
@@ -505,6 +511,7 @@ function described(
 	const blocks = many(values.blocks);
 	const blockedBy = many(values["blocked-by"]);
 	const codeRefs = root && path ? markdownCodeRefs(root, path, text, precomputedLinks) : [];
+	const namesScripts = scriptsNamed(text);
 	return {
 		title: titleOf(text) || undefined,
 		status: one(values.status) || undefined,
@@ -536,6 +543,7 @@ function described(
 		...(blocks.length ? { blocks } : {}),
 		...(blockedBy.length ? { blockedBy } : {}),
 		...(codeRefs.length ? { codeRefs } : {}),
+		...(namesScripts.length ? { namesScripts } : {}),
 	};
 }
 
@@ -1466,6 +1474,7 @@ export async function listDocs(
 			...(said.source ? { source: said.source } : {}),
 			...(said.missingSource ? { missingSource: said.missingSource } : {}),
 			...(said.codeRefs?.length ? { codeRefs: said.codeRefs } : {}),
+			...(said.namesScripts?.length ? { namesScripts: said.namesScripts } : {}),
 			...brokenLinksFrom(root, path, summary.links, named),
 		});
 	}
@@ -2048,7 +2057,7 @@ export async function undoSetup(
 }
 
 export const projectToml = (name: string) => `# SSL Studio project settings. Edit this file by hand: the IDE reads it and
-# never rewrites it. Window layout and region colours are in settings.json.
+# never rewrites it. What is chosen in Settings for this project is in settings.json.
 
 [project]
 name = ${JSON.stringify(name)}
@@ -2088,16 +2097,12 @@ ${PLACEHOLDER["README.md"]}
 
 ## Working on it
 
-Open this folder in SSL Studio. The Docs panel lists this file, \`AGENTS.md\`
-and everything under \`${project.docs}/\` and \`${project.schema}/\`: the
-tickets the work comes from with their specs, the knowledge base, and the
-registries, each folder with its catalog (\`INDEX.md\`).
+Open this folder in SSL Studio. The Docs panel lists this file, \`AGENTS.md\` and everything under \`${project.docs}/\` and \`${project.schema}/\`: the tickets the work comes from with their specs, the knowledge base, and the registries, each folder with its catalog (\`INDEX.md\`).
 `;
 
 export const agents = (project: Project) => `# Instructions for agents working on ${project.name}
 
-Agents read this file before they work in this project. Keep it short and
-specific to this project.
+Agents read this file before they work in this project. Keep it short and specific to this project.
 
 ## What this project is
 

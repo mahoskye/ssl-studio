@@ -1,5 +1,5 @@
 # SSL Studio project settings. Edit this file by hand: the IDE reads it and
-# never rewrites it. Window layout and region colours are in settings.json.
+# never rewrites it. What is chosen in Settings for this project is in settings.json.
 
 [project]
 name = "Due dates"

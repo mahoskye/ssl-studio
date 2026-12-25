@@ -2178,7 +2178,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					indentDisp.dispose();
 					expect(executedEdits).toEqual([]);
 
-					// 4. App.tsx useLayoutPersistence: lock folder during debounce window -> 0 RPCs, 0 error toasts, local fallback saved!
+					// 4. App.tsx useLayoutPersistence: a panel made wider is kept on this computer, and never goes into the project.
 					expect(typeof appMod.useLayoutPersistence).toBe("function");
 					const layoutWs: Workspace = {
 						id: rootA,
@@ -2192,7 +2192,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					flush();
 					expect(st.isTabsReady()).toBe(true);
 					const stopLayout = createRoot((d) => {
-						appMod.useLayoutPersistence(() => false, 30);
+						appMod.useLayoutPersistence(() => false);
 						return d;
 					});
 					try {
@@ -2201,15 +2201,6 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 							s.settings = { ...s.settings, layout: { ...s.settings.layout, leftWidth: 312 } };
 						});
 						flush();
-						// Lock folder BEFORE the 30ms debounce fires!
-						st.setState((s) => {
-							s.workspace = {
-								...layoutWs,
-								folders: [{ path: rootA, name: "A", primary: true, readOnly: true }],
-							};
-						});
-						flush();
-						await Bun.sleep(70);
 						expect(saveSettingsCalls).toEqual([]);
 						expect(snapshot(st.state).messages.filter((m) => m.kind === "error")).toEqual([]);
 						expect(st.recallLocalLayout(rootA)?.leftWidth).toBe(312);
@@ -2694,7 +2685,6 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-1, C3-2, C3-6, C3-7, C3-8, C3
 		let deferReadPath: string | null = null;
 		let deferSettingsB = false;
 		let resolveSlowSettingsB: ((v: any) => void) | null = null;
-		let failLayoutSave = false;
 		const saveSettingsCalls: any[] = [];
 		const warnings: string[] = [];
 		const origWarn = console.warn;
@@ -2727,7 +2717,6 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-1, C3-2, C3-6, C3-7, C3-8, C3
 					}
 					if (method === "saveSettings") {
 						saveSettingsCalls.push(args);
-						if (failLayoutSave) throw new Error("disk full");
 						return structuredClone(DEFAULT_SETTINGS);
 					}
 					if (method === "themes") return [];
@@ -2815,11 +2804,10 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-1, C3-2, C3-6, C3-7, C3-8, C3
 						expect(snapshot(st.state).groups[0]!.tabs).toEqual([st.canonical(fileC)]);
 						expect(st.documents.has(st.canonical(fileB))).toBe(false);
 
-						// (d) useLayoutPersistence: switch same-Primary [A, C] -> team.ssl-workspace during debounce -> 0 RPCs!
-						// Plus rejected saveSettings in error callback emits ZERO [STRICT_READ_UNTRACKED] warnings (C3-10).
+						// (d) useLayoutPersistence: what is kept for [A, C] is not taken for team.ssl-workspace, and nothing is saved in either.
 						saveSettingsCalls.length = 0;
 						const stopLayout = createRoot((d) => {
-							appMod.useLayoutPersistence(() => false, 30);
+							appMod.useLayoutPersistence(() => false);
 							return d;
 						});
 						try {
@@ -2828,23 +2816,13 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-1, C3-2, C3-6, C3-7, C3-8, C3
 								s.settings = { ...snapshot(s.settings), layout: { ...snapshot(s.settings.layout), leftWidth: 344 } };
 							});
 							flush();
-							// Switch same-Primary [A, C] -> team.ssl-workspace BEFORE debounce fires!
+							expect(st.recallLocalLayout(st.workspaceKey(snapshot(st.state).workspace)!)?.leftWidth).toBe(344);
+							// The same folder opened as a workspace file is another project to look at: it does not take the width over.
 							await st.handleRemoteWorkspaceChange(wsFileBacked, "reset");
 							flush();
-							await Bun.sleep(60);
+							expect(st.recallLocalLayout(st.workspaceKey(snapshot(st.state).workspace)!)?.leftWidth).not.toBe(344);
 							expect(saveSettingsCalls).toEqual([]);
-
-							// Trigger a real rejected saveSettings in team.ssl-workspace to verify error callback emits zero STRICT_READ_UNTRACKED!
-							failLayoutSave = true;
-							warnings.length = 0;
-							st.setState((s) => {
-								s.settings = { ...snapshot(s.settings), layout: { ...snapshot(s.settings.layout), leftWidth: 356 } };
-							});
-							flush();
-							await Bun.sleep(60);
-							expect(saveSettingsCalls.length).toBe(1);
 							expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
-							expect(warnings.filter((w) => w.includes("PRIMITIVE_IN_EFFECT_CALLBACK"))).toEqual([]);
 						} finally {
 							stopLayout();
 						}

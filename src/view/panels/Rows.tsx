@@ -7,10 +7,10 @@ import { Icon, type IconName } from "../Icon";
 import { state } from "../state";
 import { createSignal, createUniqueId, onSettled, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
-import { foldedFrom, isMoveKey, moveIndex, restoreIndex, shouldRestoreFocus, stopIndex, treeStep, typeAhead, withFold, type TreeRow } from "./rowMoves";
+import { foldedFrom, isMoveKey, moveIndex, restoreIndex, shouldRestoreFocus, stopIndex, treeStep, typeAhead, typedWord, withFold, type TreeRow } from "./rowMoves";
 
 export type Point = { x: number; y: number };
-type Handlers = { activate(e: KeyboardEvent): void; toggle(): void; key(e: KeyboardEvent): boolean | void; chord(e: KeyboardEvent): boolean | void; menu?: (at: Point) => void };
+type Handlers = { activate(e: KeyboardEvent): void; toggle(): void; key(e: KeyboardEvent): boolean | void; chord(e: KeyboardEvent): boolean | void; step?(to: string, extend: boolean): void; menu?: (at: Point) => void };
 const handlers = new WeakMap<Element, Handlers>();
 
 const rowsIn = (list: Element) => [...list.querySelectorAll<HTMLElement>("[data-row]")];
@@ -58,14 +58,14 @@ export function setFold(name: string, shut: boolean) {
 	}
 }
 
-/** How long typed letters are read as one word. */
-const TYPE_AHEAD_MS = 700;
 /** How long a list waits for a row it was asked to focus, while it reloads. */
 const WANTED_MS = 2000;
 
 export type RowsApi = {
 	/** Puts the keyboard back in the list: on the row with this key once it is there, else where it last was. */
 	focus(key?: string): void;
+	/** The keys of the rows there are, from the top. */
+	keys(): string[];
 };
 
 /** The frame around a panel's rows: it scrolls, and it works the keyboard for every Row inside it. */
@@ -74,6 +74,8 @@ export function Rows(props: {
 	label: string;
 	/** "tree" or "listbox" when the rows sit right in it; "group" (the default) when RowGroups inside hold them. */
 	role?: "tree" | "listbox" | "group";
+	/** Several rows of it can be chosen, with Ctrl and Shift. */
+	multi?: boolean;
 	/** In place of "tree", the class that makes it fill the panel and scroll. */
 	class?: string;
 	/** Hands back the means to put the keyboard in the list. */
@@ -88,8 +90,12 @@ export function Rows(props: {
 	/** The keyboard is in the list: on `last.row`, or on a row that was redrawn from under it. */
 	let held = false;
 	let wanted: { key: string; until: number } | null = null;
-	let typed = "";
-	let typedAt = 0;
+	/** The row that was selected when the rows were last looked at. */
+	let chosen: string | null = null;
+	/** The keyboard was given to the list as a whole, by the panel's key or by Tab, and nobody has moved it since. */
+	let given = false;
+	let pointed = false;
+	const word = typedWord();
 
 	const stopOn = (row: HTMLElement, list: HTMLElement[]) => {
 		for (const r of list) {
@@ -135,6 +141,16 @@ export function Rows(props: {
 		if (list.length && !list.some((r) => r.tabIndex === 0)) {
 			list[stopIndex(list.map((r) => ({ key: keyOf(r), selected: r.getAttribute("aria-selected") === "true" })), stopKey)]!.tabIndex = 0;
 		}
+		// The Tab stop goes with the selection, so that the panel's key leads to the open file and not to where the
+		// keyboard was before. A folder's rows are read as it opens: the selected one may come after the keyboard did.
+		const picked = list.filter((r) => r.getAttribute("aria-selected") === "true");
+		const now = picked.length === 1 ? keyOf(picked[0]!) : null;
+		if (now && now !== chosen) {
+			const inside = el.contains(document.activeElement);
+			if (!inside) stopOn(picked[0]!, list);
+			else if (given && !wanted) focusRow(picked[0], list);
+		}
+		if (now || !picked.length) chosen = now;
 		settle(list);
 		const active = document.activeElement;
 		const dropped = Boolean(held && last && !last.row.isConnected && (!active || active === document.body));
@@ -144,6 +160,8 @@ export function Rows(props: {
 	const onFocusIn = (e: FocusEvent) => {
 		const row = e.target as HTMLElement;
 		if (!row.matches?.("[data-row]")) return;
+		if (!el.contains(e.relatedTarget as Node | null)) given = !pointed;
+		pointed = false;
 		const list = rowsIn(el);
 		stopOn(row, list);
 		last = { row, key: keyOf(row), index: list.indexOf(row) };
@@ -165,6 +183,7 @@ export function Rows(props: {
 	};
 	const onKeyDown = (e: KeyboardEvent) => {
 		if (e.isComposing || e.keyCode === 229) return;
+		given = false;
 		const target = e.target as HTMLElement;
 		const list = rowsIn(el);
 		if (target === el) {
@@ -198,7 +217,9 @@ export function Rows(props: {
 		if (isMoveKey(e.key)) {
 			e.preventDefault();
 			const page = Math.floor(el.clientHeight / Math.max(1, target.offsetHeight)) - 1;
-			focusRow(list[moveIndex(list.length, index, e.key, { page })], list);
+			const to = list[moveIndex(list.length, index, e.key, { page })];
+			focusRow(to, list);
+			if (to) row?.step?.(keyOf(to), e.shiftKey);
 		} else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
 			// A group's heading that folds, or a row with rows under it in a list: Left shuts it, Right opens it, as in a tree.
 			if (target.hasAttribute("data-head") || target.hasAttribute("data-fold")) {
@@ -218,10 +239,7 @@ export function Rows(props: {
 		} else if (row?.key(e) === true) {
 			e.preventDefault();
 		} else if (e.key.length === 1 && !e.defaultPrevented) {
-			const now = Date.now();
-			typed = now - typedAt > TYPE_AHEAD_MS ? e.key : typed + e.key;
-			typedAt = now;
-			const at = typeAhead(list.map(labelOf), index, typed);
+			const at = typeAhead(list.map(labelOf), index, word(e.key));
 			if (at < 0) return;
 			e.preventDefault();
 			focusRow(list[at], list);
@@ -230,13 +248,14 @@ export function Rows(props: {
 
 	onSettled(() => {
 		const observer = new MutationObserver(sync);
-		observer.observe(el, { childList: true, subtree: true });
+		observer.observe(el, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
 		sync();
 		props.api?.({
 			focus(key) {
 				wanted = { key: key ?? "", until: Date.now() + WANTED_MS };
 				settle(rowsIn(el));
 			},
+			keys: () => (el.isConnected ? rowsIn(el).map(keyOf) : []),
 		});
 		return () => observer.disconnect();
 	});
@@ -247,9 +266,15 @@ export function Rows(props: {
 			class={props.class ?? "tree"}
 			role={props.role ?? "group"}
 			aria-label={props.label}
+			aria-multiselectable={props.multi && props.role && props.role !== "group" ? "true" : undefined}
 			tabindex={-1}
 			data-rows=""
 			onKeyDown={onKeyDown}
+			onMouseDown={() => {
+				given = false;
+				pointed = true;
+				setTimeout(() => (pointed = false));
+			}}
 			onFocusIn={onFocusIn}
 			onFocusOut={onFocusOut}
 			onContextMenu={(e) => props.onContextMenu?.(e)}
@@ -294,6 +319,8 @@ export function Row(props: {
 	onToggle?: () => void;
 	/** Other keys on the row (F2, Delete). Return true for a key that was used. */
 	onKey?: (e: KeyboardEvent) => boolean | void;
+	/** The keyboard goes from this row to another; with Shift, to choose the rows on the way as well. */
+	onStep?: (to: string, extend: boolean) => void;
 	/** Keys pressed with Ctrl (Ctrl+C, Ctrl+V). Return true for a key that was used; the others stay the app's. */
 	onChord?: (e: KeyboardEvent) => boolean | void;
 	/** The row's menu: right-click, the menu key, Shift+F10. */
@@ -316,6 +343,7 @@ export function Row(props: {
 					toggle: () => props.onToggle?.(),
 					key: (e) => props.onKey?.(e),
 					chord: (e) => props.onChord?.(e),
+					step: (to, extend) => props.onStep?.(to, extend),
 					get menu() {
 						return props.onMenu ? (at: Point) => props.onMenu?.(at) : undefined;
 					},

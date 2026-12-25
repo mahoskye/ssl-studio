@@ -153,6 +153,26 @@ export function toggleCheckboxLine(line: string): string {
 	return `${quotePrefix}${indent[1]}- [ ] ${indent[2]}`;
 }
 
+const TASK_LINE = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[([ xX])\](?=[ \t]|$)/;
+
+/**
+ * The checkboxes of several lines at once. Where there are tasks among them only the tasks change, and all to the
+ * same: ticked as long as one is open, else open again. With none, every line that has words becomes one. A
+ * heading and an empty line never do.
+ */
+export function toggleCheckboxLines(lines: string[]): string[] {
+	if (lines.length === 1) return lines.map(toggleCheckboxLine);
+	const marks = lines.map((line) => TASK_LINE.exec(line.slice(scanQuotePrefix(line).offset))?.[1]);
+	const anyTask = marks.some((mark) => mark !== undefined);
+	const anyOpen = marks.includes(" ");
+	return lines.map((line, i) => {
+		const mark = marks[i];
+		if (anyTask) return mark !== undefined && (mark === " ") === anyOpen ? toggleCheckboxLine(line) : line;
+		const words = line.slice(scanQuotePrefix(line).offset).trim();
+		return !words || /^#{1,6}([ \t]|$)/.test(words) ? line : toggleCheckboxLine(line);
+	});
+}
+
 const IS_URL = /^https?:\/\/\S+$/i;
 
 /**

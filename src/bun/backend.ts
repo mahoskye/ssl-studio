@@ -2756,9 +2756,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				}
 			}
 			await syncAgentConfig();
-			const keys = patch && typeof patch === "object" ? Object.keys(patch) : [];
-			const isLayoutOnly = keys.length > 0 && keys.every((k) => k === "layout");
-			if (!disposed && !isLayoutOnly) {
+			if (!disposed) {
 				host.emit("settingsChanged", { scope, ...(folderRoot ? { folderRoot } : {}), kind: "settings" });
 			}
 			return res;

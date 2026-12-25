@@ -183,6 +183,7 @@ import { CsvCodeCheckDialog } from "./CsvCodeCheckDialog";
 import { CsvFormatDialog } from "./CsvFormatDialog";
 import { registerTableColumnJump, registerTableFind, unregisterTableColumnJump, unregisterTableFind } from "./liveBridge";
 import { rowsAsked, rowsShown } from "./tableRows";
+import "./findBar.css";
 import "./tableViewExtra.css";
 
 /** Maximum distinct values rendered in a column filter checklist before asking the user to narrow via search. */
@@ -7800,7 +7801,8 @@ export function TableView(props: { path: string; group?: number }) {
 																						const pos = ed.caret ?? seed.length;
 																						el.setSelectionRange(pos, pos);
 																					} else {
-																						el.select();
+																						// At the end, as in Excel and Sheets: a cell opened to add to it is not one to write over.
+																						el.setSelectionRange(el.value.length, el.value.length);
 																					}
 																				})
 																			}
@@ -7837,8 +7839,7 @@ export function TableView(props: { path: string; group?: number }) {
 																			queueMicrotask(() => {
 																				if (!el.isConnected) return;
 																				el.focus();
-																				if (seed !== undefined) el.setSelectionRange(seed.length, seed.length);
-																				else el.select();
+																				el.setSelectionRange(el.value.length, el.value.length);
 																				setPickerAnchor(el.getBoundingClientRect());
 																			});
 																		}}

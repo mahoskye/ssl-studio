@@ -7,7 +7,7 @@
 // a plain list.
 import { docs } from "../project";
 import { codeMatchesRef, docsGoverningFile, scriptsForTicket } from "../../shared/workContext";
-import { hasSchemaTables, referencedSchemaTables } from "../../shared/schemaIndex";
+import { hasSchemaTables, referencedSchemaTables, referencedTableNames } from "../../shared/schemaIndex";
 import { searchableFileText } from "../lsp/facts";
 import { registryTitle, toneOf } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
@@ -19,7 +19,7 @@ import { choose as chooseAnswer, quickPick, type QuickPickOption } from "../dial
 import { findMatchingPlanNodeLine } from "../plan/assist";
 import { isPlanPath } from "../plan/model";
 import { elk } from "../elk";
-import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, onFlush, Show, untrack } from "solid-js";
 import { level } from "../../shared/houseStyle";
 import { backend } from "../backend";
 import { linksTo } from "../linksTo";
@@ -292,6 +292,8 @@ export function GraphView() {
 	let impactRunSeq = 0;
 	let focusFinder: (() => void) | undefined;
 	const [schemaTablesByScript, setSchemaTablesByScript] = createSignal<Map<string, DocFile[]>>(new Map());
+	/** The names of those tables: one document may describe all there are. */
+	const [tableNamesByScript, setTableNamesByScript] = createSignal<Map<string, string[]>>(new Map());
 	let schemaScanSeq = 0;
 
 	const isGraphView = createMemo(() => state.centerView === "graph");
@@ -368,21 +370,28 @@ export function GraphView() {
 		([g, allDocs]) => {
 			if (!g || !hasSchemaTables(allDocs)) {
 				setSchemaTablesByScript(new Map());
+				setTableNamesByScript(new Map());
 				return;
 			}
 			const run = ++schemaScanSeq;
 			const scripts = g.scripts.filter((s) => s.path && s.path !== UNRESOLVED).slice(0, 60);
 			void (async () => {
 				const map = new Map<string, DocFile[]>();
+				const names = new Map<string, string[]>();
 				for (const s of scripts) {
 					if (run !== schemaScanSeq) return;
 					const text = await readScriptText(s.path);
 					if (!text) continue;
-					const matched = referencedSchemaTables(await searchableFileText(text, s.path), allDocs, 12);
+					const code = await searchableFileText(text, s.path);
+					const matched = referencedSchemaTables(code, allDocs, 12);
 					if (run !== schemaScanSeq) return;
-					if (matched.length) map.set(s.path, matched);
+					if (!matched.length) continue;
+					map.set(s.path, matched);
+					names.set(s.path, referencedTableNames(code, matched));
 				}
-				if (run === schemaScanSeq) setSchemaTablesByScript(map);
+				if (run !== schemaScanSeq) return;
+				setSchemaTablesByScript(map);
+				setTableNamesByScript(names);
 			})();
 			return () => {
 				schemaScanSeq++;
@@ -874,10 +883,8 @@ export function GraphView() {
 		setFailed("");
 		try {
 			const read = await loadGraph(
-				(done, total) => {
-					if (run === refreshSeq && !controller.signal.aborted && workspaceResetEpoch() === startEpoch) {
-						setProgress(`Finding calls: ${done} of ${total} procedures`);
-					}
+				(says) => {
+					if (run === refreshSeq && !controller.signal.aborted && workspaceResetEpoch() === startEpoch) setProgress(says);
 				},
 				controller.signal,
 			);
@@ -972,6 +979,7 @@ export function GraphView() {
 			setFolded(new Set<string>());
 			setFoldedDirs(new Set<string>());
 			setSchemaTablesByScript(new Map());
+			setTableNamesByScript(new Map());
 			setKeysOpen(false);
 			setLegendOpen(false);
 			setImpactOpen(false);
@@ -1531,6 +1539,22 @@ export function GraphView() {
 		const list = procs();
 		return (list.find((b) => b.id === current()) ?? list.find((b) => b.id === filter().focus) ?? list[0])?.id ?? null;
 	});
+	// Opened with a key, it is drawn a moment later: until then a button above it has the keyboard, or nothing has.
+	// The first time there are boxes after it was opened, the one the arrows start from takes it.
+	let opening = false;
+	createEffect(
+		() => ({ open: isGraphMode() && state.centerView === "graph", id: cursor() }),
+		({ open, id }, before) => {
+			if (!open) return void (opening = false);
+			if (!before?.open) opening = true;
+			if (!opening || !id) return;
+			opening = false;
+			onFlush(() => {
+				const at = document.activeElement;
+				if (!at || at === document.body || at.closest(".graph-persist-host")) nodeEls.get(id)?.focus({ preventScroll: true });
+			});
+		},
+	);
 	const size = () => svg?.getBoundingClientRect() ?? { width: 0, height: 0 };
 	const centreOf = (b: Box) => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 });
 
@@ -1694,12 +1718,11 @@ export function GraphView() {
 		setMode(next);
 		remember(MODE_KEY, next);
 	};
+	const namesTables = (names: string[]) => `${names.length === 1 ? "table" : "tables"} ${names.slice(0, 6).join(", ")}${names.length > 6 ? ` (+${names.length - 6})` : ""}`;
 	const schemaNoteOf = (path?: string) => {
 		if (!path || path === UNRESOLVED) return "";
-		const tables = schemaTablesByScript().get(path);
-		if (!tables?.length) return "";
-		const names = tables.slice(0, 6).map((t) => t.title || baseName(t.path).replace(/\.[^.]+$/, ""));
-		return `, tables: ${names.join(", ")}${tables.length > 6 ? ` (+${tables.length - 6})` : ""}`;
+		const names = tableNamesByScript().get(path);
+		return names?.length ? `, ${namesTables(names)}` : "";
 	};
 	const titleOf = (b: Box) => {
 		const litKey = ticketHighlightKey();
@@ -2002,7 +2025,7 @@ export function GraphView() {
 		const id = filter().focus ?? "";
 		return id.endsWith("#") ? baseName(id.slice(0, -1)) : id.slice(id.lastIndexOf("#") + 1);
 	};
-	const tally = () => (graph() ? `${graph()!.nodes.length} procedures, ${counted()}${graph()!.truncated ? " (incomplete: refresh when indexing ends)" : ""}` : "");
+	const tally = () => (graph() ? `${graph()!.nodes.length} procedures, ${counted()}${graph()!.truncated ? " (incomplete: the language server had not read every script yet)" : ""}` : "");
 
 	// Expose Call Graph controls, targets, and legend to the context-coupled Palette panel.
 	createEffect(
@@ -2455,14 +2478,14 @@ export function GraphView() {
 												<Show when={b.kind === "script"}>
 													{(() => {
 														const gov = () => (b.path ? governingDocsByScript().get(b.path) : undefined);
-														const tables = () => (b.path ? schemaTablesByScript().get(b.path) : undefined);
+														const tables = () => (b.path ? tableNamesByScript().get(b.path) : undefined);
 														return (
 															<title>
 																{`${[
 																	b.path ?? b.label,
 																	sizeNote(b.bytes ?? 0),
 																	gov()?.length ? `${gov()!.length} governing ${gov()!.length === 1 ? "doc" : "docs"}` : "",
-																	tables()?.length ? `tables: ${tables()!.slice(0, 6).map((t) => t.title || baseName(t.path).replace(/\.[^.]+$/, "")).join(", ")}` : "",
+																	tables()?.length ? namesTables(tables()!) : "",
 																]
 																	.filter(Boolean)
 																	.join(": ")}. Click its name to show only this script's calls.`}

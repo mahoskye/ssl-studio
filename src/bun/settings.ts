@@ -99,6 +99,7 @@ const SETTING_RULES: Partial<Record<keyof Settings, Rule>> = {
 	formatOnSave: "boolean",
 	minimap: "boolean",
 	wordWrap: "boolean",
+	explorerFollowsFile: "boolean",
 	livePreview: "boolean",
 	markdownReadingHighlight: "boolean",
 	templatesFolder: "string",

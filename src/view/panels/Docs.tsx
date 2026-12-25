@@ -4,6 +4,7 @@
 import { OS } from "../../shared/osWords";
 import { Icon } from "../Icon";
 import { DocMark } from "../FileMark";
+import { modalOpen } from "../modal";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import type { DocFile } from "../../shared/protocol";
 import { backend, inApp } from "../backend";
@@ -12,10 +13,10 @@ import { localDay } from "../../shared/dates";
 import { docChecks, type DocCheck } from "../../shared/docChecks";
 import { aggregateDocIssues, applyMultiSelectClick, hasAnyDocIssue, type DocIssueSummary } from "../../shared/docSelection";
 import { addToFrontMatterList, frontMatter, frontMatterRefusal, one, withFrontMatter } from "../../shared/frontMatter";
-import { CATALOG_AREAS, DOC_FOLDERS, docMatches, docsExportCapabilities, isActiveWorkDoc, isCatalog, KNOWLEDGE, progress, progressShort, projectDocLabel, registryTitle, SCHEMAS, STATE_FILE, statusChoices, toneOf } from "../../shared/projectDocs";
+import { CATALOG_AREAS, DOC_FOLDERS, docMatches, docsExportCapabilities, isActiveWorkDoc, isCatalog, KNOWLEDGE, progress, progressShort, projectDocLabel, registryTitle, SCHEMAS, STATE_FILE, toneOf } from "../../shared/projectDocs";
 import { normalizeTag, tagSearchPattern, workspaceTags } from "../../shared/tags";
 import { descendantTickets, ticketWork } from "../../shared/workContext";
-import { docs, docsError, docsLoading, newDoc, newDocIn, newFolderIn, setUpProject } from "../project";
+import { docs, docsError, docsLoading, newDoc, newDocIn, newFolderIn, setUpProject, statusesFor } from "../project";
 import {
 	archiveTicket,
 	cloneTicket,
@@ -69,7 +70,7 @@ import { docAuditData, refreshDocAudit } from "../docAudit";
 import { changeLetter } from "../../shared/gitStatus";
 import { recall, remember } from "../graph/canvas";
 import { focusRowsBelow, IconButton, isFolded, Row, RowGroup, Rows, setFold, setFolds, type Point } from "./Rows";
-import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
+import { chooseFromMenu, type RowMenuEntry, rowMenuOpen } from "./RowMenu";
 import { Menu, type MenuItem } from "../Menu";
 import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
 
@@ -897,7 +898,7 @@ export function buildDocRowMenuItems(file: DocFile, options?: { inApp?: boolean 
 		(contract ||
 			(["tickets", "specs", "knowledge"].includes(file.group) &&
 				(file.status || file.group !== "knowledge" || file.kind === "decisions" || file.kind === "questions")));
-	const allStates = hasStatus ? statusChoices(file) : [];
+	const allStates = hasStatus ? statusesFor(file) : [];
 	const UPDATE = catalog ? "Update catalogs" : "Update file manifest";
 	const own = Boolean(state.project && canonical(file.path) === canonical(state.project.path));
 	const isTicket = file.group === "tickets" && !catalog;
@@ -1482,15 +1483,30 @@ function Work(props: { files: DocFile[]; empty?: string; filtered?: boolean }) {
 	const [all, setAll] = createSignal(false);
 	const savedSort = recall("docs.workSort");
 	const [sort, setSort] = createSignal<WorkSort>(savedSort === "key" || savedSort === "title" ? savedSort : "status");
+	// A ticket that is marked done stays where it is while the pointer is on the list, or the next click would take
+	// another one. A moment after the pointer has left, with no menu or question open, it goes to its place.
+	const [held, setHeld] = createSignal<ReadonlyMap<string, string | undefined> | null>(null);
+	let leaving: ReturnType<typeof setTimeout> | undefined;
+	const hold = () => {
+		clearTimeout(leaving);
+		if (!held()) setHeld(new Map(props.files.map((file) => [file.path, file.status])));
+	};
+	const letGo = () => {
+		clearTimeout(leaving);
+		leaving = setTimeout(() => (rowMenuOpen() || modalOpen() ? letGo() : setHeld(null)), 1500);
+	};
+	onCleanup(() => clearTimeout(leaving));
+	const statusFor = (ticket: DocFile) => (held()?.has(ticket.path) ? held()!.get(ticket.path) : ticket.status);
 	const chooseSort = (next: WorkSort) => {
+		setHeld(null);
 		setSort(next);
 		remember("docs.workSort", next);
 	};
 	const [archiveOpen, setArchiveOpen] = createSignal(false);
 	// What a filter found is shown, finished or not.
-	const list = createMemo(() => workList(props.files, state.workspace?.root, { all: all() || props.filtered, sort: sort() }));
+	const list = createMemo(() => workList(props.files, state.workspace?.root, { all: all() || props.filtered, sort: sort(), statusFor }));
 	/** How many finished tickets fold away, whether or not they are shown now. */
-	const everything = createMemo(() => (props.filtered || sort() !== "status" ? 0 : workList(props.files, state.workspace?.root, { sort: sort() }).folded));
+	const everything = createMemo(() => (props.filtered || sort() !== "status" ? 0 : workList(props.files, state.workspace?.root, { sort: sort(), statusFor }).folded));
 	const catalogs = () => props.files.filter((d) => (d.group === "tickets" || d.group === "specs") && isCatalog(d));
 	/** The rows with what is under a shut ticket left out. What a filter found is shown, shut or not. */
 	const rows = createMemo(() => shownRows(list().rows, (row) => !props.filtered && isFolded(ticketFold(row.file))));
@@ -1538,9 +1554,11 @@ function Work(props: { files: DocFile[]; empty?: string; filtered?: boolean }) {
 					</button>
 				</div>
 			</Show>
-			<For each={rows()} keyed={(row) => `${row.kind}:${row.file.path}`}>
-				{(row) => renderWorkRow(row, false)}
-			</For>
+			<div class="docs-work-rows" role="presentation" onPointerEnter={hold} onPointerLeave={letGo}>
+				<For each={rows()} keyed={(row) => `${row.kind}:${row.file.path}`}>
+					{(row) => renderWorkRow(row, false)}
+				</For>
+			</div>
 			{/* What is done or set aside is not what the list is opened for: beyond a few, it waits behind its count. */}
 			<Show when={everything()}>
 				<Row class="tree-row doc-row doc-more" key="finished-tickets" title={all() ? "Leave out the tickets that are done or set aside" : "Show the tickets that are done or set aside"} onActivate={() => setAll(!all())}>
@@ -1843,7 +1861,9 @@ export function Docs() {
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey(state.workspace);
 		const startEpoch = workspaceResetEpoch();
-		const statusPool = [...new Set([...targets.flatMap((d) => statusChoices(d)), "open", "in progress", "waiting", "review", "done", "draft", "approved", "decided", "answered", "retired", "superseded"])];
+		// Tickets have the project's words for every step. Documents of several kinds are offered those of each kind.
+		const usual = targets.every((d) => d.group === "tickets") ? [] : ["open", "in progress", "waiting", "review", "done", "draft", "approved", "decided", "answered", "retired", "superseded"];
+		const statusPool = [...new Map([...targets.flatMap((d) => statusesFor(d)), ...usual].toReversed().map((word) => [word.toLowerCase(), word])).values()].toReversed();
 		const picked = await quickPick<string>({
 			title: `Set status for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"}`,
 			placeholder: "Filter statuses…",
@@ -2563,16 +2583,13 @@ export function Docs() {
 					The documents could not be listed: {failure()}. Press Refresh, above, to try again.
 				</p>
 			</Show>
-			<Show when={catalogIssues().length > 0}>
+			{/* Only an index that says something untrue is told of here (ADR 0031). That a folder has none is in Health. */}
+			<Show when={staleCatalogs().length > 0}>
 				<div class="docs-stale-bar" role="status">
 					<span class="docs-stale-text" title={catalogIssues().map((c) => c.text).join("\n")}>
 						<Icon name="warning" />
 						<span>
-							{staleCatalogs().length > 0
-								? staleCatalogs().length === 1
-									? "1 index out of sync"
-									: `${staleCatalogs().length} indexes out of sync`
-								: "Missing folder index"}
+							{staleCatalogs().length === 1 ? "1 index out of sync" : `${staleCatalogs().length} indexes out of sync`}
 						</span>
 					</span>
 					<div class="docs-stale-actions">

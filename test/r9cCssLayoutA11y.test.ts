@@ -13,6 +13,7 @@ const CSS_FILES = [
 	"src/view/editor/cmLive.css",
 	"src/view/editor/markdownLive.css",
 	"src/view/editor/tableViewExtra.css",
+	"src/view/editor/findBar.css",
 	"src/view/graph/graphExtra.css",
 	"src/view/plan/planCanvas.css",
 	"src/view/plan/planExtra.css",
@@ -22,6 +23,7 @@ const styleCss = read("src/view/style.css");
 const cmLiveCss = read("src/view/editor/cmLive.css");
 const mdLiveCss = read("src/view/editor/markdownLive.css");
 const tableExtraCss = read("src/view/editor/tableViewExtra.css");
+const findBarCss = read("src/view/editor/findBar.css");
 const graphExtraCss = read("src/view/graph/graphExtra.css");
 const planCanvasCss = read("src/view/plan/planCanvas.css");
 const planExtraCss = read("src/view/plan/planExtra.css");
@@ -72,7 +74,7 @@ function mixSrgb(fg: string, pct: number, bg: string): string {
 }
 
 describe("R9C CSS syntax, custom properties & --accent-fg contract", () => {
-	test("all 7 CSS files have balanced braces", () => {
+	test("all 8 CSS files have balanced braces", () => {
 		for (const file of CSS_FILES) {
 			const src = read(file);
 			let depth = 0;
@@ -85,13 +87,14 @@ describe("R9C CSS syntax, custom properties & --accent-fg contract", () => {
 		}
 	});
 
-	test("every var(--...) across all 7 CSS files is defined in CSS or is a known inline runtime variable", () => {
+	test("every var(--...) across all 8 CSS files is defined in CSS or is a known inline runtime variable", () => {
 		// Element-scoped inline variables injected dynamically by TS views/decorations.
 		const RUNTIME_INLINE_VARS = new Set([
 			"--bottom",
 			"--editor-font-size",
 			"--left",
 			"--md-list-hang",
+			"--md-list-lead",
 			"--md-list-indent",
 			"--md-live-mono",
 			"--region",
@@ -652,7 +655,7 @@ describe("R9C consolidated TABLE_POWER_CSS & accessibility", () => {
 
 		expect(styleCss).toMatch(/a:focus-visible,\s*summary:focus-visible,[\s\S]*?outline:\s*2px solid var\(--accent\);/);
 
-		const findFocus = blockOf(tableExtraCss, /\.table-find-input:focus-visible\s*\{/);
+		const findFocus = blockOf(findBarCss, /\.table-find-input:focus-visible\s*\{/);
 		expect(findFocus).toContain("outline: 2px solid var(--accent);");
 
 		const usageInput = blockOf(styleCss, /\.md-usage-filter input\s*\{/);

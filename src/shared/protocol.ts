@@ -178,6 +178,8 @@ export type DocFile = {
 	ticketCodeRefs?: Record<string, string[]>;
 	/** Code/SQL script paths or module names referenced by this document, plan, schema doc, or CSV registry. */
 	codeRefs?: string[];
+	/** Scripts that its sentences name as STARLIMS does (`Billing.CustomerImport`, a procedure behind it or not), whether they are there or not. */
+	namesScripts?: string[];
 	/** Table / database object names defined inside a schema `.sql` or multi-table Markdown schema doc. */
 	schemaObjects?: string[];
 	/** Tags declared in YAML `tags:` or inline `#tag` prose (without leading `#`). */
@@ -333,6 +335,8 @@ export type Settings = {
 	minimap: boolean;
 	/** Long lines are wrapped at the editor's edge. Off unless set. */
 	wordWrap?: boolean;
+	/** The Explorer's tree opens to the file that is in front. On unless set to false. */
+	explorerFollowsFile?: boolean;
 	/** Markdown drawn as it is written, in the text view: headings larger, the markup out of the way. On unless set to false. */
 	livePreview?: boolean;
 	/** Subtly dim lines below the pointer in Markdown Live and Read views. On unless set to false. */
@@ -369,7 +373,7 @@ export type Settings = {
 	regionColors: Record<string, string>;
 	/** House style: limits from program decision 0006. */
 	limits: { bytes: number; codeLines: number; historyEntries: number };
-	/** Panel layout, saved per workspace. */
+	/** Where the panels stand. A project's is kept on this computer, not in its settings file (ADR 0083). */
 	layout: { left: boolean; right: boolean; bottom: boolean; leftWidth: number; rightWidth: number; bottomHeight: number; dock?: Record<string, "left" | "right"> };
 	/**
 	 * The style profile: the language server's own `ssl` settings (its

@@ -437,7 +437,7 @@ export function turnNote(outcome: string, reply: { tokens?: { input: number; out
 	return [
 		outcome,
 		counted ? `${reply.tokens!.input} in / ${reply.tokens!.output} out tokens${reply.cost ? `, cost ${reply.cost}` : ""}` : reply.cost ? `cost ${reply.cost}` : "",
-		outcome === "stopped by you" ? "" : (reply.error ?? ""),
+		outcome.startsWith("stopped") ? "" : (reply.error ?? ""),
 	]
 		.filter(Boolean)
 		.join(" · ");

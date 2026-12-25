@@ -1526,6 +1526,24 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 										</label>
 									)}
 								</SettingRow>
+								<SettingRow setting="explorerFollowsFile">
+									{(ids) => (
+										<label class="settings-check">
+											<input
+												id={ids.control}
+												aria-describedby={ids.hint}
+												disabled={ids.disabled}
+												type="checkbox"
+												checked={shownSettings().explorerFollowsFile !== false}
+												onChange={async (e) => {
+													const el = e.currentTarget;
+													if (!(await save("explorerFollowsFile", el.checked))) el.checked = untrack(() => shownSettings().explorerFollowsFile !== false);
+												}}
+											/>
+											<span>Open the tree to the file in front</span>
+										</label>
+									)}
+								</SettingRow>
 							</section>
 						</Show>
 

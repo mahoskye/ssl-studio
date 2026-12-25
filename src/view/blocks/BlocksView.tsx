@@ -26,7 +26,7 @@ import { noteCursor } from "../navigation";
 import { docs, isMarkdown } from "../project";
 import { canonical, documents, effectiveSettingsForPath, folderForPath, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, readOnlyFolderForPath, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
-import { registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
+import { keyboardIsFree, registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
 import {
 	baseIndentOf,
 	canRelocateSpan,
@@ -53,6 +53,7 @@ import {
 	parseDocBlockSummary,
 	parseParamDefaults,
 	parseVisibilityAnnotation,
+	nodePlaces,
 	procedureGroups,
 	rawSpans,
 	regionNameRefusal,
@@ -72,6 +73,7 @@ import {
 	type EntryCardDescriptor,
 	type FoldMemory,
 	type Node,
+	type NodePlace,
 	type ProcCallInfo,
 	type Span,
 } from "./model";
@@ -357,7 +359,9 @@ export function BlocksView(props: { path: string; group: number }) {
 	};
 	const lines = (n: Span) => (read(), within(n) ? doc()!.model.getValueInRange(new monaco.Range(n.start, 1, n.end, doc()!.model.getLineMaxColumn(n.end))) : "");
 	const firstLine = (n: Node) => (read(), within(n) ? doc()!.model.getLineContent(n.start) : "");
-	const selectedKey = () => {
+	// Worked out once for each change, however many rows ask: a row that worked it out for itself cost the whole tree.
+	const selectedKey = () => selectedKeyMemo();
+	const findSelectedKey = () => {
 		// Follows the text cursor of whichever group shows this file: side by side, the blocks track the text.
 		const active = state.groups[state.activeGroup]?.active;
 		if (!tree.root || active !== props.path) return null;
@@ -782,15 +786,8 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || !startModel || startModel.isDisposed() || doc()?.model !== startModel) return;
 		editedHere();
 	};
-	const parentOf = (target: Node, from: Node | null = tree.root): Node | null => {
-		if (!from) return null;
-		for (const c of from.children) {
-			if (c === target) return from;
-			const found = parentOf(target, c);
-			if (found) return found;
-		}
-		return null;
-	};
+	const places = createMemo(() => (read(), tree.root ? nodePlaces(tree.root) : new Map<Node, NodePlace>()));
+	const parentOf = (target: Node): Node | null => places().get(target)?.parent ?? null;
 	const move = async (n: Node, direction: -1 | 1) => {
 		const model = doc()?.model;
 		// A key that comes while this view's own last move is still being read is early, not refused: holding
@@ -1336,21 +1333,12 @@ export function BlocksView(props: { path: string; group: number }) {
 		return null;
 	};
 	const cardGroupOf = (proc: Node): { group: Node[]; docNode?: Node; annNode?: Node; card: Span } => {
-		const parent = parentOf(proc);
-		if (!parent) return { group: [proc], card: { start: proc.start, end: proc.end } };
-		const group = procedureGroups(parent.children).find((g) => g.includes(proc)) ?? [proc];
+		const group = places().get(proc)?.group ?? [proc];
 		const docNode = group.find((n) => n.kind === "comment" && n.doc);
 		const annNode = group.find((n) => n.kind === "comment" && !n.doc);
 		return { group, docNode, annNode, card: { start: group[0]!.start, end: group.at(-1)!.end } };
 	};
-	const ownerProcedureOf = (node: Node): Node | null => {
-		if (node.kind === "procedure") return null;
-		const parent = parentOf(node);
-		if (!parent) return null;
-		const group = procedureGroups(parent.children).find((g) => g.includes(node));
-		const last = group && group.length > 1 ? group.at(-1) : undefined;
-		return last?.kind === "procedure" ? last : null;
-	};
+	const ownerProcedureOf = (node: Node): Node | null => places().get(node)?.owner ?? null;
 	const belongsToProcedureCard = (node: Node): boolean => Boolean(ownerProcedureOf(node));
 	const openWorkbenchFilter = () => {
 		setFilterOpen(true);
@@ -1600,7 +1588,8 @@ export function BlocksView(props: { path: string; group: number }) {
 	});
 
 	/** Every block that is showing, top to bottom: folded regions and closed code/class/entry frames stay skipped. */
-	const visible = () => {
+	const visible = createMemo(() => {
+		read();
 		if (!tree.root) return [];
 		const entries = entryByNodeKey();
 		const bannerExtras = bannerOwnerByKey();
@@ -1615,7 +1604,8 @@ export function BlocksView(props: { path: string; group: number }) {
 			isMergedBannerExtra: (child) => bannerExtras.has(child.key),
 			hideEntries: Boolean(normFilter()),
 		});
-	};
+	});
+	const selectedKeyMemo = createMemo(findSelectedKey);
 	const selectedNode = () => {
 		const key = selectedKey();
 		return key ? visible().find((n) => n.key === key) ?? null : null;
@@ -1635,6 +1625,10 @@ export function BlocksView(props: { path: string; group: number }) {
 				openFilter: () => {
 					openWorkbenchFilter();
 					return true;
+				},
+				takeKeyboard: () => {
+					if (scroller?.isConnected) scroller.focus({ preventScroll: true });
+					else keyboardWanted = true;
 				},
 			};
 			registerBlocksView(group, handle);
@@ -1716,6 +1710,8 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (action.type === "delete") return void remove(node);
 	};
 	let scroller: HTMLDivElement | undefined;
+	/** The keyboard was asked for while the structure was still being read. */
+	let keyboardWanted = false;
 	let restoredScrollForPath: string | null = null;
 	createEffect(
 		() => blocksResetEpoch(),
@@ -1750,13 +1746,15 @@ export function BlocksView(props: { path: string; group: number }) {
 			const savedTop = scrollTopByPath.get(path) ?? 0;
 			queueMicrotask(() => {
 				if (!scroller || restoredScrollForPath !== path) return;
+				// Asked for before there was anything here to hold it: given now, unless it went somewhere else meanwhile.
+				if (keyboardWanted && keyboardIsFree(document.activeElement)) scroller.focus({ preventScroll: true });
+				keyboardWanted = false;
 				scroller.scrollTop = savedTop;
 				scroller.querySelector(".selected")?.scrollIntoView({ block: "nearest" });
 			});
 		},
 	);
 	// The selected block is kept in view, whether the keys here moved it or the text cursor did.
-	const selectedKeyMemo = createMemo(selectedKey);
 	createEffect(
 		() => selectedKeyMemo(),
 		(key) => {

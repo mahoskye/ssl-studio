@@ -120,3 +120,33 @@ export function parseListLine(text: string): ListLineInfo | null {
 
 	return null;
 }
+
+/**
+ * Where the text of a line stands that goes on with a list item from a line above: written under the item, with spaces
+ * before it. `above` gives the line so many lines further up, and undefined before the first. Null for any other line.
+ */
+export function continuesItem(text: string, above: (up: number) => string | undefined): { wsLen: number; leadCols: number; indentEm: number; hangEm: number } | null {
+	const lead = /^[ \t]+/.exec(text)?.[0];
+	if (!lead || lead.length === text.length || parseListLine(text)) return null;
+	const leadCols = countIndentCols(lead);
+	let blank = false;
+	for (let up = 1; up <= 200; up++) {
+		const line = above(up);
+		if (line === undefined) return null;
+		if (!line.trim()) {
+			blank = true;
+			continue;
+		}
+		const item = parseListLine(line);
+		if (item) {
+			if (item.quoteLen) return null;
+			const starts = countIndentCols(line.slice(0, item.wsLen));
+			// An item further out may be the one it goes on with. After an empty line, four more columns are code.
+			if (leadCols <= starts) continue;
+			if (blank && leadCols >= starts + item.markerText.length + 5) return null;
+			return { wsLen: lead.length, leadCols, indentEm: item.indentEm, hangEm: item.hangEm };
+		}
+		if (!/^[ \t]/.test(line)) return null;
+	}
+	return null;
+}

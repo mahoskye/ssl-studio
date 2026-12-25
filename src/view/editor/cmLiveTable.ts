@@ -7,7 +7,7 @@
 // - A cell edit writes that cell's own text to the underlying CM6/Monaco document and nothing else; an action on
 //   rows or columns (add, remove, move, sort, align, Format) writes the table again as cleanly formatted GFM.
 import { appMade } from "./appMade";
-import { redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
+import { cursorDocEnd, cursorDocStart, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView, WidgetType } from "@codemirror/view";
 import { pasteUrlOverSelection } from "../../shared/markdownEdit";
@@ -1067,6 +1067,17 @@ export class TableWidget extends WidgetType {
 							commitActiveCell();
 							ctrl.openCell(clampedRow + 1, clampedCol, { select: true });
 						}
+						return;
+					}
+					// The ends of the document, as anywhere else in it: Home and End are the cell's own.
+					if ((e.key === "Home" || e.key === "End") && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+						e.preventDefault();
+						e.stopPropagation();
+						completer.close();
+						commitActiveCell();
+						ctrl.closeActiveCell(false);
+						ctrl.view.focus();
+						(e.key === "Home" ? cursorDocStart : cursorDocEnd)(ctrl.view);
 						return;
 					}
 					if (e.key === "ArrowUp" && !e.shiftKey && caretOnFirstLine(ta)) {

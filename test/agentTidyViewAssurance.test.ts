@@ -2741,6 +2741,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 				return (files.set(canonical(String(args[0])), String(args[1])), { mtime: 1 });
 			}
 			if (method === "trash") return (strictBackend.push(String(args[0])), void files.delete(canonical(String(args[0]))));
+			if (method === "files") return [...files.keys()];
 			if (method === "searchScan") return { hits: [{ path: at("src/One.ssl"), line: 3, column: 1, length: 1, text: "y := 2;" }, { path: at(".env"), line: 1, column: 1, length: 1, text: "SECRET=1" }], timedOut: false };
 			return null;
 		};
@@ -2753,6 +2754,10 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			// What the agent may not see it is not shown, whichever way it asks.
 			for (const path of [".env", "../other/File.ssl", "/etc/passwd"]) expect((await runEditorTool({ name: "read", args: { path } })).failed).toBe(true);
 			expect((await runEditorTool({ name: "search", args: { text: "=" } })).text).toBe("src/One.ssl:3: y := 2;");
+			// A file is found by its name as well, and one it may not see is not named.
+			expect((await runEditorTool({ name: "search", args: { text: "one.ssl" } })).text).toContain("Files with that name: src/One.ssl");
+			expect((await runEditorTool({ name: "search", args: { text: "env" } })).text).not.toContain(".env");
+			expect((await runEditorTool({ name: "read", args: { path: "src" } })).text).toContain("src is a folder. It holds:\nsrc/One.ssl");
 
 			expect((await edit("y := 2;", "y := 3;")).text).toContain("2 times");
 			expect((await edit("nothing like it", "z")).failed).toBe(true);
@@ -5984,7 +5989,7 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 		const styleCss = readFileSync(resolve(import.meta.dir, "../src/view/style.css"), "utf8");
 		const planCss = readFileSync(resolve(import.meta.dir, "../src/view/plan/planCanvas.css"), "utf8");
 		for (const sel of [
-			".agent-reasoning",
+			".agent-fold",
 			".agent-approval-card",
 			".agent-slash-menu",
 			".agent-slash-item",
@@ -6045,8 +6050,7 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 				[".agent-approval-card (fg on 8% warning/sideBg)", s.fg, blendHex(s.warning, s.sideBg, 8)],
 				[".agent-form-card (fg on 8% accent/sideBg)", s.fg, blendHex(s.accent, s.sideBg, 8)],
 				[".agent-form-desc (muted on 8% accent/sideBg)", s.muted, blendHex(s.accent, s.sideBg, 8)],
-				[".agent-reasoning-summary (fg on 3% fg/sideBg)", s.fg, blendHex(s.fg, s.sideBg, 3)],
-				[".agent-reasoning-body (muted on 3% fg/sideBg)", s.muted, blendHex(s.fg, s.sideBg, 3)],
+				[".agent-fold (muted on sideBg)", s.muted, s.sideBg],
 				[".agent-pick, .agent-add (muted on sideBg)", s.muted, s.sideBg],
 				[".agent-ctx-hint (strongFg on 14% warning/sideBg)", s.strongFg, blendHex(s.warning, s.sideBg, 14)],
 				[".agent-slash-cmd (accent on panelBg)", s.accent, s.panelBg],

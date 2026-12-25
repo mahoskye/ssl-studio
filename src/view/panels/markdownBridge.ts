@@ -131,6 +131,12 @@ export function chooseDefaultLinksTab(counts: {
 /** The first of the two UTF-16 units of a character outside the basic plane (an emoji, say). */
 const opensPair = (unit: number) => unit >= 0xd800 && unit <= 0xdbff;
 
+/** Where a place in the text is after a change to it: with the text it stands in. In what was replaced it keeps its number as far as the new text goes. */
+export function placeAfter(at: number, change: { start: number; endPrev: number; insert: string }): number {
+	const end = change.start + change.insert.length;
+	return at <= change.start ? at : at >= change.endPrev ? at + end - change.endPrev : Math.min(at, end);
+}
+
 /**
  * Computes a minimal single-slice text diff for undo-preserving Monaco model updates (ADR 0002).
  *

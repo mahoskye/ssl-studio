@@ -66,6 +66,7 @@ const makeUri = (scheme: string, fsPath: string) => {
 };
 
 mock.module(`${resolve(import.meta.dir, "../src/view/editor/tableViewExtra.css")}`, () => ({}));
+mock.module(`${resolve(import.meta.dir, "../src/view/editor/findBar.css")}`, () => ({}));
 mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.ts")}?worker`, () => ({
 	default: class {},
 }));

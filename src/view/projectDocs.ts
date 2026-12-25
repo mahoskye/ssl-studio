@@ -26,6 +26,7 @@ import {
 	demoteMarkdownHeadings,
 	detectChecksumDrift,
 	evaluateTicketReadiness,
+	readinessSaid,
 	readyWord,
 	extractExportMeta,
 	inlineExportStyles,
@@ -104,6 +105,7 @@ import {
 	STATE_FILE,
 	stateTemplate,
 	ticketKey,
+	statusSaid,
 	ticketTemplate,
 	toneOf,
 	isCatalog,
@@ -126,7 +128,7 @@ import { tasks, toggleTask } from "../shared/tasks";
 import type { LinkMend } from "../shared/docChecks";
 import { bareNameTarget, isPictureName, linkFile, linkWritten, ownLinkEdits, rewriteHeadingReferences, withLinkFiles, type LinkEdit } from "../shared/docLinks";
 import { parsePlan, printPlan, isPlanPath } from "./plan/model";
-import { createFileWithText, docs, isMarkdown } from "./project";
+import { createFileWithText, docs, isMarkdown, statusesUsed } from "./project";
 import {
 	codeMatchesRef,
 	descendantTickets,
@@ -142,7 +144,7 @@ import {
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, notify, openFile, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, notify, openFile, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 
 const today = () => localDay();
 const root = () => state.workspace?.root ?? "";
@@ -1086,6 +1088,12 @@ export async function newRegistry() {
 	if (!columns?.length || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	await start(joinPath(areaFolder("registries"), `${slug(name).toLowerCase()}.csv`), `${csvRow(columns)}\n`, "registries");
 }
+
+/** The project's word for a status that the application sets itself. */
+const statusWord = (path: string, word: string) => {
+	const file = docs().find((d) => canonical(d.path) === canonical(path));
+	return statusSaid(file ?? { group: "tickets" }, word, statusesUsed(file ?? { group: "tickets" }));
+};
 
 /**
  * Sets a document's status: the one line of its front matter, through the
@@ -3545,7 +3553,7 @@ export async function archiveTicket(file: DocFile): Promise<void> {
 		? joinPath(toPrimary, ...relativeTo(fromPrimary, file.path).split(/[\\/]/))
 		: toPrimary;
 	if (picked === ARCHIVE_DONE && sameWorkspace(startRoot, startWsKey, startEpoch)) {
-		await setStatus(movedTicketPath, "done");
+		await setStatus(movedTicketPath, statusWord(movedTicketPath, "done"));
 	}
 	if (sameWorkspace(startRoot, startWsKey, startEpoch) && !isWorkspaceSettingsReadOnly() && file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
 		await saveSetting({ activeTicket: null }, "workspace").catch(() => {});
@@ -3653,7 +3661,7 @@ export async function unarchiveTicket(file: DocFile): Promise<void> {
 		: toPrimary;
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	if (picked === RESTORE_ACTIVE) {
-		await setStatus(movedTicketPath, "in progress");
+		await setStatus(movedTicketPath, statusWord(movedTicketPath, "in progress"));
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	}
 	setState((s) => { s.treeVersion += 1; });
@@ -3995,7 +4003,13 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 	const startEpoch = workspaceResetEpoch();
 	let sourcePath = sqlPath;
 	if (!sourcePath) {
-		const sqlFiles = docs().filter((d) => d.exists && d.group === "schema" && /\.(sql|ddl|pks|pkb)$/i.test(d.name));
+		const isSql = (path: string) => /\.(sql|ddl|pks|pkb)$/i.test(path);
+		// The one in front comes first, wherever it lies: a file the DBA sent is not under schema/ yet.
+		const front = activePath();
+		const sqlFiles = [
+			...(front && isSql(front) && isInsideWorkspace(front) ? [{ path: front, name: baseName(front), title: "" }] : []),
+			...docs().filter((d) => d.exists && d.group === "schema" && isSql(d.name) && (!front || canonical(d.path) !== canonical(front))),
+		];
 		const BROWSE = "__browse__";
 		if (!sqlFiles.length) {
 			const browsed = await browseWorkspaceFile({
@@ -4157,7 +4171,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 		if (!writablePrimary(dest)) return;
 
 		const targetTables = filterSqlTablesForMarkdown(tables, latestMd);
-		const merged = mergeSqlTablesIntoMarkdown(latestMd, targetTables, relSql, { markDropped });
+		const merged = mergeSqlTablesIntoMarkdown(latestMd, targetTables, { markDropped });
 		let nextText = merged.text;
 		if (!one(frontMatter(nextText).values.source)) {
 			nextText = withFrontMatter(nextText, "source", relSql) ?? nextText;
@@ -5932,7 +5946,7 @@ async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly 
 		// The document has them, and Output keeps them: a notice is gone in a few seconds.
 		const warnings = contentNotes.filter((note) => note.startsWith("> [!warning] ")).map((note) => note.slice(13).replace("\n> ", ". ").replaceAll("`", ""));
 		for (const warning of warnings) log(warning, "docs", "warn");
-		if (warnings.length) notify(`${warnings.length === 1 ? "One thing" : `${warnings.length} things`} to look at before this goes out. The document says what, and so does Output.`);
+		if (warnings.length) notify(`Before this goes out: ${warnings.map((warning) => warning.split(". ")[0]).join("; ")}. The document says more.`);
 	}
 	return { scripts: found.scripts, testScripts: found.tests, sqlArtifacts, contentNotes, changes: found, outside, open };
 }
@@ -6191,10 +6205,7 @@ export async function closeoutTicket(ticketPath: string, key: string): Promise<v
 		testRuns: allTestRuns,
 		currentGitSha: headSha,
 	});
-	const warns = readiness ? readiness.checks.filter((c) => c.level === "warn") : [];
-	const warnNote = warns.length
-		? ` Attention: ${warns.map((w) => `${w.label} (${w.detail})`).join("; ")}.`
-		: " All release readiness checks pass.";
+	const warnNote = ` ${readinessSaid(readiness?.checks ?? [])}`;
 
 	const DONE_STATE = "Mark done & record in STATE.md";
 	const DONE_STATE_README = "Mark done, record in STATE.md & README.md";
@@ -6217,7 +6228,7 @@ export async function closeoutTicket(ticketPath: string, key: string): Promise<v
 
 	// 1. Mark ticket status `done` if not already.
 	if (toneOf(ticketDoc?.status) !== "done") {
-		if (!(await setStatus(ticketPath, "done"))) return;
+		if (!(await setStatus(ticketPath, statusWord(ticketPath, "done")))) return;
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	}
 
@@ -8327,7 +8338,7 @@ export async function openReleaseReadiness(): Promise<void> {
 			const warnSummary = warns.length
 				? warns.map((w) => `${w.label}: ${w.detail}`).join("; ")
 				: [
-						r && readyWord(r) === "NOTHING OPEN" ? "Nothing open, but what it changed is not known from the commits or the links" : "All release readiness checks pass", ...(r?.after.length ? [`after the turnover: ${r.after.map((a) => `${a.label}, ${a.detail}`).join("; ")}`] : []),
+						r && readyWord(r) === "NOTHING OPEN" ? "Nothing open, but what it changed is not known from the commits or the links" : readinessSaid(r?.checks ?? []).replace(/\.$/, ""), ...(r?.after.length ? [`after the turnover: ${r.after.map((a) => `${a.label}, ${a.detail}`).join("; ")}`] : []),
 					].join("; ");
 			return {
 				label: `${ev.doc.ticket}: ${ev.doc.title || ev.doc.name}`,

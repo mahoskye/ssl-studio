@@ -155,6 +155,18 @@ Append-only log of changes from the initial design.
 | `2026-12-23` | Long paths | Left out unseen | Git on Windows is told of paths over 260 characters, which it passed over (0071). |
 | `2026-12-24` | Remote Git | Local only | Fetch, pull and push when asked, with the machine's git and sign-in (ADR 0022). |
 | `2026-12-24` | Last commit | No rewriting | It can be amended or undone while no remote has it (ADR 0022). |
+| `2026-12-25` | Several files | One row at a time | `Shift` and `Ctrl` choose several; stage, unstage, discard and copy take all (ADR 0084). |
+| `2026-12-25` | Nothing staged | A notice only | `Ctrl+Enter` asks whether to stage everything and commit (ADR 0084). |
+| `2026-12-25` | New file | Compared to nothing | A file git does not follow yet opens itself, ready to be edited (ADR 0084). |
+| `2026-12-25` | Comparison | No way to the file | `Open file` goes to it, at the line the cursor is on. |
+| `2026-12-25` | Added or gone file | Half of it empty | It is shown inline, and an empty side counts no line. |
+| `2026-12-25` | Every row | `Ctrl+A` did nothing | `Ctrl+A` chooses all; `Ctrl` with a click leaves one out (ADR 0084). |
+| `2026-12-25` | Offered tickets | By name of file | First the one that most files are for; three at most, none without a change. |
+| `2026-12-25` | Ticked points | The box dropped | A rendered comparison draws the box of a point, so what was ticked can be seen. |
+| `2026-12-25` | First change | The top | A rendered comparison opens at the first change, also when the document has properties. |
+| `2026-12-25` | Narrow rows | A click lost | The strip beside a row's buttons belongs to the row: a click there opens the comparison. |
+| `2026-12-25` | Counts compared | Twice, with noughts | Rendered documents and tables count what changed once, and leave out what is none. |
+| `2026-12-25` | Message box | Two lines high | It grows with the message. |
 
 ---
 

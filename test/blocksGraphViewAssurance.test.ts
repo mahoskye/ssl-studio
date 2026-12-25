@@ -1949,8 +1949,8 @@ describe("Architectural Contracts, Spec Defaults & Public Repo Hygiene (CTR-01..
 		const dropCard = between(blocksSrc, "const dropCardPayload = async (", "const insertRawAt = (");
 		expect(dropCard).toContain("effectiveSettingsForPath(props.path).formatOnSave");
 		expect(dropCard).not.toContain("state.settings.formatOnSave");
-		expect(between(blocksSrc, "const selectedKey = () => {", "const clampLine = (line: number) => {")).toContain("resolveVisibleSelectionKey");
-		expect(between(blocksSrc, "const visible = () => {", "const selectedNode = () => {")).toContain("hideEntries: Boolean(normFilter())");
+		expect(between(blocksSrc, "const findSelectedKey = () => {", "const clampLine = (line: number) => {")).toContain("resolveVisibleSelectionKey");
+		expect(between(blocksSrc, "const visible = createMemo(() => {", "const selectedNode = () => {")).toContain("hideEntries: Boolean(normFilter())");
 		expect(blocksSrc.split("\n").find((l) => l.includes("const editable = (n: Node) =>")) ?? "").toContain("isNonEditableCloser");
 
 		// Collapse all keeps regions open and closes comment banners
@@ -2353,6 +2353,53 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 			(sessionMod.session as any).request = origReq;
 			(sessionMod.session as any).waitReady = origReady;
 		}
+	});
+
+	test("[REQ-11] a call graph asked for while the server still reads the project waits for it, and says so", async () => {
+		const was = { request: sessionMod.session.request, ready: sessionMod.session.waitReady };
+		const at = (name: string) => ({ uri: makeUri("file", `/ws/app/src/${name}.ssl`).toString(), range: { start: { line: 0 }, end: { line: 1 } } });
+		const nodes = [
+			{ id: "s:a", kind: "script", name: "A", location: at("A") },
+			{ id: "p:a", kind: "procedure", name: "Run", parent: "s:a", location: at("A") },
+			{ id: "s:b", kind: "script", name: "B", location: at("B") },
+			{ id: "p:b", kind: "procedure", name: "Go", parent: "s:b", location: at("B") },
+		];
+		let asked = 0;
+		(sessionMod.session as any).waitReady = async () => {};
+		(sessionMod.session as any).request = async () => (++asked < 3 ? { indexing: true, nodes: nodes.slice(0, 2), edges: [] } : { indexing: false, nodes, edges: [] });
+		try {
+			const said: string[] = [];
+			const whole = await loadGraphMod.loadGraph((says) => said.push(says));
+			expect([asked, whole.truncated, whole.scripts.length]).toEqual([3, false, 2]);
+			expect(said[0]).toBe("The language server is still reading the project: 1 script so far…");
+			// One that never ends is shown as far as it got, and says that it is not all.
+			asked = -1000;
+			expect((await loadGraphMod.loadGraph(() => {}, undefined, 0)).truncated).toBe(true);
+			// Whoever left does not wait on.
+			const gone = new AbortController();
+			const reading = loadGraphMod.loadGraph(() => gone.abort(), gone.signal);
+			expect(reading).rejects.toThrow();
+		} finally {
+			(sessionMod.session as any).request = was.request;
+			(sessionMod.session as any).waitReady = was.ready;
+		}
+	});
+
+	test("[REQ-01] a Blocks view that is not there yet gets the keyboard when it is, unless somebody has it", () => {
+		const took: string[] = [];
+		const handle = (path: string) => ({ path, insertText: () => true, takeKeyboard: () => void took.push(path) });
+		blocksBridgeMod.focusBlocks(7);
+		blocksBridgeMod.registerBlocksView(7, handle("/a.ssl"));
+		expect(took).toEqual(["/a.ssl"]);
+		// Once: the next one to be opened there does not take it unasked.
+		blocksBridgeMod.registerBlocksView(7, handle("/b.ssl"));
+		expect(took).toEqual(["/a.ssl"]);
+		blocksBridgeMod.focusBlocks(7);
+		expect(took).toEqual(["/a.ssl", "/b.ssl"]);
+		blocksBridgeMod.registerBlocksView(7, undefined);
+		const at = (tagName: string, inside = "") => ({ tagName, isConnected: true, closest: (css: string) => (inside && css.includes(inside) ? {} : null) }) as any;
+		expect([null, at("BODY"), at("BUTTON", ".mode-switch"), at("DIV", '[role="tab"]')].every(blocksBridgeMod.keyboardIsFree)).toBe(true);
+		expect(blocksBridgeMod.keyboardIsFree(at("INPUT"))).toBe(false);
 	});
 
 	test("[C3-BG-06][C3-BG-07][C3-BG-11][REQ-08][REQ-16][CTR-11] Dynamic macOS shortcut labels, Keys Finder row, and IME composition guard on Graph window Ctrl+F", async () => {

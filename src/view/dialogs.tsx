@@ -6,6 +6,7 @@ import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup,
 import { createAsyncQuery } from "./asyncQuery";
 import {
 	initialMultiSelectIndices,
+	questionAndRest,
 	resolveMultiSelectValues,
 	safeQuickPickInitialIndex,
 	selectAllVisibleIndices,
@@ -139,7 +140,8 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 	const req = props.req;
 	const listId = createUniqueId();
 	const [query, setQuery] = createSignal("");
-	const [selected, setSelected] = createSignal(0);
+	// It opens on what is chosen now, as VS Code's lists do: Enter by mistake changes nothing.
+	const [selected, setSelected] = createSignal(Math.max(0, req.items.findIndex((item) => item.checked)));
 	let listEl: HTMLDivElement | undefined;
 
 	const filtered = createMemo(() => {
@@ -264,7 +266,10 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 							<Show when={!item.checked && !item.file && item.icon}>
 								{(icon) => <Icon name={icon() as IconName} class="quick-item-icon" />}
 							</Show>
-							<span class="label">{item.label}</span>
+							{/* A status is its own coloured word: not once more in front of it. */}
+							<Show when={item.badge?.text !== item.label}>
+								<span class="label">{item.label}</span>
+							</Show>
 							<Show when={item.badge}>
 								{(b) => <span class={`doc-status tone-${b().tone ?? "waiting"}`}>{b().text}</span>}
 							</Show>
@@ -897,6 +902,7 @@ function ChooseQuickPick(props: { request: Request }) {
 	const [explicitPick, setExplicitPick] = createSignal(false);
 	let listEl: HTMLDivElement | undefined;
 	const longPrompt = request.title.length > 64 || request.title.includes("\n");
+	const [asked, more] = questionAndRest(request.title);
 
 	const filterButtons = (raw: string) => {
 		const q = raw.trim();
@@ -951,7 +957,7 @@ function ChooseQuickPick(props: { request: Request }) {
 	return (
 		<Modal class="quickpick quickpick-dialog" top asked label={request.title} onClose={() => finish(null)}>
 			<div class="quickpick-head">
-				<span class="quickpick-title">{longPrompt ? "Choose an option" : request.title}</span>
+				<span class="quickpick-title">{longPrompt ? asked || "Choose an option" : request.title}</span>
 				<button type="button" class="quickpick-close" aria-label="Cancel" title="Cancel (Escape)" onClick={() => finish(null)}>
 					<Icon name="close" />
 				</button>
@@ -966,7 +972,7 @@ function ChooseQuickPick(props: { request: Request }) {
 						color: "var(--fg)",
 					}}
 				>
-					{request.title}
+					{asked ? more : request.title}
 				</p>
 			</Show>
 			<Show when={searchable}>

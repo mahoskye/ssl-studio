@@ -146,7 +146,7 @@ COMMENT ON COLUMN SAMPLES.PRIORITY IS 'NORMAL or ''RUSH'' priority';
 			"| `OLD_LEGACY` | `int` | — | Kept for history |",
 		].join("\n");
 
-		const keepAsIs = mergeSqlTablesIntoMarkdown(existingMd, [samples], undefined, { markDropped: false });
+		const keepAsIs = mergeSqlTablesIntoMarkdown(existingMd, [samples], { markDropped: false });
 		expect(keepAsIs.text).toContain("| `FOLDERNO` | `varchar(20)` | NOT NULL | Parent folder identifier |");
 		expect(keepAsIs.text).toContain("| `PRIORITY` | `varchar(10)` | — | Hand-authored priority rules |");
 		expect(keepAsIs.text).toContain("| `OLD_LEGACY` | `int` | — | Kept for history |");

@@ -1584,6 +1584,35 @@ describe("SolidJS 2.0.3 audit — state.ts & recentTabs.ts", () => {
 			} finally {
 				dispose();
 			}
+
+			// 6. A file the agent makes is opened quietly: whoever is typing the next question keeps the keyboard.
+			setState((s) => {
+				s.centerView = "editors";
+			});
+			flush();
+			events.length = 0;
+			const seen: boolean[] = [];
+			const disposeQuiet = createRoot((d) => {
+				createEffect(
+					() => state.groups[0]?.active,
+					(active) => void (active === "/ws/a.ssl" && seen.push(openedForALook("/ws/a.ssl"))),
+				);
+				return d;
+			});
+			try {
+				flush();
+				await openFile("/ws/b.ssl", { keep: true });
+				await Promise.resolve();
+				events.length = 0;
+				seen.length = 0;
+				await openFile("/ws/a.ssl", { keep: true, quiet: true });
+				await Promise.resolve();
+				await Promise.resolve();
+				expect(seen).toEqual([true]);
+				expect(events).toEqual(["reveal:/ws/a.ssl"]);
+			} finally {
+				disposeQuiet();
+			}
 		} finally {
 			unsubReveal();
 			unsubFocus();

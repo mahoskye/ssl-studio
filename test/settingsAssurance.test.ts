@@ -1238,19 +1238,13 @@ describe("Cycle 3 Adversarial QA Ratchets — Symlink 0o444, MCP Trust/URL, Them
 			const tab1 = await openClient();
 			const tab2 = await openClient();
 			try {
-				// 1. Non-layout settings save broadcasts settingsChanged to tab2 only (never self-echo to tab1).
+				// 1. A settings save broadcasts settingsChanged to tab2 only (never self-echo to tab1).
 				await tab1.call("saveSettings", ["workspace", { fontSize: 19 }]);
 				await new Promise((r) => setTimeout(r, 30));
 				expect(tab2.pushes.some((p) => p.event === "settingsChanged" && p.payload?.scope === "workspace")).toBe(true);
 				expect(tab1.pushes.some((p) => p.event === "settingsChanged")).toBe(false);
 
-				// 2. Layout-only settings save does NOT spam sibling tabs with settingsChanged.
-				tab2.pushes.length = 0;
-				await tab1.call("saveSettings", ["workspace", { layout: { left: false } }]);
-				await new Promise((r) => setTimeout(r, 30));
-				expect(tab2.pushes.some((p) => p.event === "settingsChanged")).toBe(false);
-
-				// 3. MCP save broadcasts customizationsChanged to tab2 only (no self-echo to tab1).
+				// 2. MCP save broadcasts customizationsChanged to tab2 only (no self-echo to tab1).
 				await tab1.call("mcpSave", ["user", { id: "sync-srv", transport: "http", url: "https://mcp.example/api" }]);
 				await new Promise((r) => setTimeout(r, 30));
 				expect(tab2.pushes.some((p) => p.event === "customizationsChanged" && p.payload?.scope === "user")).toBe(true);

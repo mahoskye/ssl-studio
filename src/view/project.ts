@@ -5,6 +5,7 @@ import { createEffect, createMemo, createSignal, onCleanup, snapshot } from "sol
 import type { DocFile } from "../shared/protocol";
 import { isTablePath } from "../shared/csv";
 import { folderParts, folderSaid, typedDocument, typedParts } from "../shared/docSections";
+import { statusChoices } from "../shared/projectDocs";
 import { snippetAsText, TEMPLATES } from "../shared/houseStyle";
 import { languageFor } from "../shared/languages";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../shared/paths";
@@ -53,6 +54,11 @@ const [docs, setDocs] = createSignal<DocFile[]>([]);
 const [docsLoading, setDocsLoading] = createSignal(false);
 const [docsError, setDocsError] = createSignal("");
 export { docs, docsLoading, docsError };
+
+/** The statuses that the project's documents of this one's kind have: a status is chosen from them first. */
+export const statusesUsed = (file: { group?: string; kind?: string } | undefined) =>
+	file ? docs().filter((d) => d.exists && d.group === file.group && (file.group === "tickets" || d.kind === file.kind)).map((d) => d.status) : [];
+export const statusesFor = (file: DocFile | undefined): string[] => statusChoices(file, statusesUsed(file));
 
 export const isMarkdown = (path: string | null | undefined) => Boolean(path && /\.(md|markdown)$/i.test(path));
 /** A table of values: a registry, or any other CSV, TSV, or TAB file. */
@@ -227,7 +233,7 @@ export async function newDocIn(folder?: string): Promise<boolean> {
 	if (!sameWs() || isPrimaryReadOnly() || isPathReadOnly(path)) return false;
 	let created = false;
 	try {
-		created = await createFileWithText(path, `# ${named.title}\n`);
+		created = await createFileWithText(path, `# ${named.title}\n\n`);
 	} catch (e: any) {
 		if (!sameWs()) return false;
 		return notify(String(e?.message ?? e), "error"), false;
@@ -236,7 +242,8 @@ export async function newDocIn(folder?: string): Promise<boolean> {
 	setState((s) => {
 		s.treeVersion += 1;
 	});
-	await openFile(path);
+	// Under the heading, where its text begins.
+	await openFile(path, { reveal: { line: 3 } });
 	return true;
 }
 
@@ -263,16 +270,27 @@ export async function newCodeFile(kind: keyof typeof CODE_FILES): Promise<{ path
 	const into = beside ?? joinPath(startRoot, ...folderParts(state.project.code));
 	if (isPathReadOnly(into)) return notify(`The folder for a new ${one} is read-only.`, "error"), null;
 	const said = isInside(startRoot, into) ? folderSaid(relativeTo(startRoot, into)) : folderSaid(baseName(into));
-	const typed = (await ask(`Name of the new ${one} in ${said}${beside ? "" : " (its category may come first: Category/Name)"}`))?.trim();
+	const typed = (await ask(`Name of the new ${one} in ${said}, or Category.Name`))?.trim();
 	if (!typed || !sameWs()) return null;
 	// An ending of another kind of code would make a file that is not what its name says.
 	const isSource = /\.ds(\.txt)?$/i.test(typed);
 	if (languageFor(typed) === "ssl" && isSource !== (kind === "datasource")) {
 		return notify(isSource ? `“${baseName(typed)}” is the name of a data source: use “New data source…” for it, or leave out the ending.` : `“${baseName(typed)}” is the name of a script: use “New script…” or “New class…” for it, or leave out the ending.`, "error"), null;
 	}
-	const named = typedParts(languageFor(typed) === "ssl" ? typed : `${typed}${ending}`, "file");
+	const whole = languageFor(typed) === "ssl" ? typed : `${typed}${ending}`;
+	// Category.Name is how code and tickets call it: a dot in the name of a file would keep it from being found by that.
+	const dotted = /^([A-Za-z_]\w*)\.([A-Za-z_]\w*)(\.(?:ssl|ds)(?:\.txt)?)$/i.exec(whole);
+	const named = typedParts(dotted ? `${dotted[1]}/${dotted[2]}${dotted[3]}` : whole, "file");
 	if ("problem" in named) return notify(named.problem, "error"), null;
-	const path = joinPath(into, ...named.parts);
+	// The category's folder stands beside that of the open script, whatever its capitals.
+	const code = joinPath(startRoot, ...folderParts(state.project.code));
+	const among = !dotted ? into : beside && isInside(code, beside) && canonical(beside) !== canonical(code) ? dirName(beside) : code;
+	if (dotted) {
+		const there = (await backend.list(among).catch(() => null))?.find((entry) => entry.kind === "dir" && entry.name.toLowerCase() === dotted[1]!.toLowerCase());
+		if (!sameWs()) return null;
+		if (there) named.parts[0] = there.name;
+	}
+	const path = joinPath(among, ...named.parts);
 	if (isPathReadOnly(path)) return notify(`The folder for a new ${one} is read-only.`, "error"), null;
 	if (await heldFromBefore(path)) return null;
 	if (!sameWs() || isPathReadOnly(path)) return null;

@@ -1195,6 +1195,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				const path = String(args[0]).replace(`${ROOT}/`, "");
 				if (method === "write") return (files[path] = String(args[1])), { mtime: 1 };
 				if (method === "read" && path in files) return { binary: false, text: files[path] };
+				if (method === "list") return path === "src" ? [{ name: "Reagents", path: `${ROOT}/src/Reagents`, kind: "dir", size: 0 }] : [];
 				return null;
 			},
 			async () => {
@@ -1209,9 +1210,9 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				name = "Lot.ssl";
 				const made = await newCodeFile("class");
 				expect(asked).toEqual([
-					"Name of the new script in src/ (its category may come first: Category/Name)",
-					"Name of the new data source in src/Reagents/",
-					"Name of the new class in src/Reagents/",
+					"Name of the new script in src/, or Category.Name",
+					"Name of the new data source in src/Reagents/, or Category.Name",
+					"Name of the new class in src/Reagents/, or Category.Name",
 				]);
 				expect(Object.keys(files)).toEqual(["src/Reagents/LotRules.ssl", "src/Reagents/ExpiringLots.ds", "src/Reagents/Lot.ssl"]);
 				expect(files["src/Reagents/LotRules.ssl"]).toStartWith("/*****");
@@ -1228,6 +1229,16 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				name = "Late.ds";
 				expect((await newCodeFile("datasource"))?.path).toBe(`${ROOT}/src/Reagents/Late.ds`);
 				expect(Object.keys(files)).toHaveLength(4);
+				// Named as code calls it: the category is a folder, the one that is there whatever its capitals.
+				name = "reagents.LotCount";
+				expect((await newCodeFile("script"))?.path).toBe(`${ROOT}/src/Reagents/LotCount.ssl`);
+				name = "Orders.Close.ssl";
+				expect((await newCodeFile("script"))?.path).toBe(`${ROOT}/src/Orders/Close.ssl`);
+				// Also from a test script, which stands in no category.
+				setState((s) => { s.groups = [{ tabs: [`${ROOT}/tests/LotTests.ssl`], active: `${ROOT}/tests/LotTests.ssl` } as any]; s.activeGroup = 0; });
+				flush();
+				name = "Orders.Reopen";
+				expect((await newCodeFile("script"))?.path).toBe(`${ROOT}/src/Orders/Reopen.ssl`);
 			},
 		);
 	});
@@ -1487,7 +1498,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				"One name that is called is not in this folder. Make sure that the target has it: Reagents.Gone (called by src/Rules.ssl).",
 				"One script that is called is not in the list. No ticket changed it, so the target has to have it already: src/Shared.ssl (called by src/Rules.ssl).",
 			]);
-			expect(said.some((entry) => entry.text.startsWith("2 things to look at before this goes out."))).toBe(true);
+			expect(said.some((entry) => entry.text.startsWith("Before this goes out: "))).toBe(true);
 		});
 	});
 

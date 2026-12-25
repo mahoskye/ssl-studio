@@ -66,6 +66,7 @@ import {
 	folderFor,
 	holdsRoot,
 	menuEntriesFor,
+	menuForSeveral,
 	nameProblem,
 	NEW_FILE,
 	NEW_FOLDER,
@@ -88,7 +89,7 @@ import {
 	without,
 	type Action,
 } from "./explorerMenu";
-import { copyName, copyProblem, folderOf, moveProblem, pastedFromOutside, type Clip, type OutsideFile } from "./explorerMoves";
+import { clipFollows, clipItems, copyName, copyProblem, countSaid, folderOf, moveProblem, outermost, pastedFromOutside, type Clip, type OutsideFile } from "./explorerMoves";
 import { chooseFromMenu } from "./RowMenu";
 import { submenuOrInline } from "../../shared/contextMenu";
 import { othersOf } from "../../shared/tabOrder";
@@ -102,6 +103,7 @@ import { buildDocNameIndex, lookupInIndex } from "../../shared/namedLinks";
 import { docsGoverningFile, ticketWork } from "../../shared/workContext";
 import { gitKindMapForAll, gitStatus } from "../git";
 import { changeLetter } from "../../shared/gitStatus";
+import { rowPick } from "./rowPick";
 import { focusRowsBelow, focusRowsOrPanelFallback, IconButton, Row, Rows, type Point, type RowsApi } from "./Rows";
 import { outlineAnyOpen, outlineHasExpandable, outlineMenuItems, SymbolOutline, toggleOutlineCollapseAll } from "./Objects";
 import { SectionSplitter } from "./SectionSplitter";
@@ -316,9 +318,7 @@ export function reconcileExplorerWorkspace(input: ExplorerReconcileInput): Explo
 	const nextClip =
 		keyChanged
 			? null
-			: input.clip && prunePathsToRoots([input.clip.path], roots).length
-				? input.clip
-				: null;
+			: clipFollows(input.clip, (path) => (prunePathsToRoots([path], roots).length ? path : null));
 
 	if (keeps && input.recalledFor !== key) {
 		const savedForKey = recallTree(`tree:${key}`);
@@ -427,15 +427,19 @@ let offering: Promise<void> = Promise.resolve();
 /** Holds an entry for a paste here, and offers a copy of it to the system's file manager. A cut is offered as a copy too: only this app moves its files. */
 function holdForPaste(held: Clip) {
 	setClip(held);
-	offering = backend.filesToClipboard([held.path]).then(
+	offering = backend.filesToClipboard(clipItems(held).map((item) => item.path)).then(
 		(there) => void (there?.length && setClip((cur) => (cur === held ? { ...held, offered: there[0] } : cur))),
 		() => {},
 	);
 }
 /** Whether there may be something to paste: in the app the system's clipboard may hold files, which is found out when it is asked for. */
 const mayPaste = () => clip() !== null || state.info?.host === "app";
-/** The row being dragged. */
-let dragging: Entry | null = null;
+/** The rows being dragged. */
+let dragging: Entry[] | null = null;
+/** The rows chosen together, with Ctrl or Shift: what is cut, copied, dragged or thrown away at once. */
+const pick = rowPick<Entry>(() => tree?.keys() ?? []);
+/** What an action on a row is for: all that are chosen, without what lies in another of them, where the row is one of them. */
+const chosenWith = (entry: Entry): Entry[] => outermost(pick.with(explorerPathKey(entry.path), entry));
 /** The folder a drag would move it into, were it let go now. */
 const [dropInto, setDropInto] = createSignal<string | null>(null);
 
@@ -595,8 +599,10 @@ function EntryRow(props: { entry: Entry; depth: number }) {
 	const entry = (): Entry => ({ ...props.entry });
 	const isCut = () => {
 		const held = clip();
-		return Boolean(held?.cut && sameExplorerPath(held.path, props.entry.path));
+		return Boolean(held?.cut && clipItems(held).some((item) => sameExplorerPath(item.path, props.entry.path)));
 	};
+	const isPicked = () => pick.has(rowKey());
+	pick.drawn(rowKey, entry);
 	const isDrop = () => {
 		const target = dropInto();
 		return isDir() && !readOnly() && target !== null && sameExplorerPath(target, props.entry.path);
@@ -611,13 +617,13 @@ function EntryRow(props: { entry: Entry; depth: number }) {
 				key={rowKey()}
 				level={props.depth + 1}
 				expanded={isDir() ? open() : undefined}
-				selected={selected()}
-				classList={{ selected: selected(), cut: isCut(), "drop-into": isDrop() }}
+				selected={selected() || isPicked()}
+				classList={{ selected: selected(), "multi-selected": isPicked(), cut: isCut(), "drop-into": isDrop() }}
 				style={indent(props.depth)}
 				title={props.entry.path}
 				draggable={true}
 				onDragStart={(e) => {
-					dragging = entry();
+					dragging = chosenWith(entry());
 					// Its own kind of thing: outside the app, or on text that does not ask for it, it is nothing.
 					e.dataTransfer?.setData(DRAG_TYPE["explorer-row"], props.entry.path);
 					// What its targets ask for: a move into a folder, and a copy on an editor's text, where a note of the
@@ -637,12 +643,15 @@ function EntryRow(props: { entry: Entry; depth: number }) {
 					void dropOn(e, folderOf(props.entry));
 				}}
 				onChord={(e) => {
+					if (pick.key(e)) return true;
 					// By the key's place as well as its letter: on a keyboard that writes other letters, Ctrl+C is still that key.
 					const action = explorerChordAction(e.key, e.code);
 					if (!action) return false;
 					void act(action, entry(), { home: props.entry.path, follow: true });
 					return true;
 				}}
+				onClick={(e) => pick.click(rowKey(), e)}
+				onStep={(to, extend) => pick.step(rowKey(), to, extend)}
 				// One click opens a file for a look: the next file clicked takes its tab. A double click keeps it.
 				onActivate={() => (isDir() ? toggle(props.entry.path) : void openFile(props.entry.path, { preview: true }))}
 				onKeep={() => !isDir() && void openFile(props.entry.path, { keep: true })}
@@ -650,6 +659,7 @@ function EntryRow(props: { entry: Entry; depth: number }) {
 				onFocus={() => setFocused(entry())}
 				onMenu={(at) => void entryMenu(entry(), at)}
 				onKey={(e) => {
+					if (pick.key(e)) return true;
 					const action = explorerRowKeyAction(e.key);
 					if (!action) return false;
 					void act(action, entry(), { home: props.entry.path, follow: true });
@@ -868,7 +878,7 @@ async function rename(entry: Entry): Promise<string | null> {
 	historyChanged.fire(canonical(to));
 	setExpanded((set) => new Set(retarget(set, entry.path, to).map(explorerPathKey)));
 	expandAncestorsOf(to);
-	setClip((held) => held && { ...held, path: retarget([held.path], entry.path, to)[0]! });
+	setClip((held) => clipFollows(held, (path) => retarget([path], entry.path, to)[0]!));
 	retargetScopedFolder(entry.path, to, scopedFolder() && sameExplorerPath(scopedFolder()!.path, entry.path) ? baseName(to) : undefined);
 	void scriptsCameTo(to, entry.path, entry.kind);
 	void changed(entry.path, to);
@@ -876,22 +886,12 @@ async function rename(entry: Entry): Promise<string | null> {
 	return to;
 }
 
-async function trash(entry: Entry): Promise<string | null> {
-	if (!state.workspace || holdsRoot(allWorkspaceRoots(), entry.path)) return notify(`The workspace folder itself cannot be moved to ${OS.theBin} from here.`, "error"), null;
-	if (isPathReadOnly(entry.path)) return notify(`Cannot move files inside a read-only workspace folder to ${OS.theBin}.`, "error"), null;
-	if (!explorerHost.canTrash()) return notify(`${OS.moveToBin} is only available in the desktop app.`, "error"), null;
-	// Delegate ticket bundle files/folders to `trashTicket` so Layout 1 & Layout 2 folders are never stranded on disk.
-	const ticketDoc = ticketDocForEntry(entry);
-	if (ticketDoc?.ticketFolder) {
-		await trashTicket(ticketDoc);
-		return "";
-	}
-	const opCtx = captureExplorerOpContext();
-	const what = entry.kind === "dir" ? `the folder ${entry.name} and everything in it` : entry.name;
+/** The documents and plans that refer to something that is to go, and what else has to be said of it first. */
+async function referencesTo(entry: Entry) {
+	const root = state.workspace!.root;
 	// Pre-delete impact check: Markdown path links, [[wikilinks]], unified governing docs, and nested `.git` repositories (ADR 0009 / F-12).
 	const isSelf = (p: string) => sameExplorerPath(p, entry.path) || isInside(entry.path, p);
 	const allDocs = docs();
-	const root = state.workspace.root;
 	const [incoming, allNames, nestedGitRepos] = await Promise.all([
 		linksTo(entry.path).catch(() => []),
 		backend.namesIn().catch(() => []),
@@ -899,7 +899,6 @@ async function trash(entry: Entry): Promise<string | null> {
 			? backend.nestedRepos(entry.path).catch(() => ({ repos: [] as string[], truncated: true }))
 			: Promise.resolve({ repos: [] as string[], truncated: false }),
 	]);
-	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(entry.path) || holdsRoot(allWorkspaceRoots(), entry.path) || isPathReadOnly(entry.path)) return null;
 	const referencingDocs = new Set<string>();
 	for (const l of incoming) {
 		if (!isSelf(l.path)) referencingDocs.add(canonical(l.path));
@@ -941,6 +940,24 @@ async function trash(entry: Entry): Promise<string | null> {
 			siblingNote = ` Note: sibling ticket folder ${relSibling}/ will remain on disk.`;
 		}
 	}
+	return { referencingDocs, siblingNote, nestedGitRepos };
+}
+
+async function trash(entry: Entry): Promise<string | null> {
+	if (!state.workspace || holdsRoot(allWorkspaceRoots(), entry.path)) return notify(`The workspace folder itself cannot be moved to ${OS.theBin} from here.`, "error"), null;
+	if (isPathReadOnly(entry.path)) return notify(`Cannot move files inside a read-only workspace folder to ${OS.theBin}.`, "error"), null;
+	if (!explorerHost.canTrash()) return notify(`${OS.moveToBin} is only available in the desktop app.`, "error"), null;
+	// Delegate ticket bundle files/folders to `trashTicket` so Layout 1 & Layout 2 folders are never stranded on disk.
+	const ticketDoc = ticketDocForEntry(entry);
+	if (ticketDoc?.ticketFolder) {
+		await trashTicket(ticketDoc);
+		return "";
+	}
+	const opCtx = captureExplorerOpContext();
+	const what = entry.kind === "dir" ? `the folder ${entry.name} and everything in it` : entry.name;
+	const root = state.workspace.root;
+	const { referencingDocs, siblingNote, nestedGitRepos } = await referencesTo(entry);
+	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(entry.path) || holdsRoot(allWorkspaceRoots(), entry.path) || isPathReadOnly(entry.path)) return null;
 	const referencingPlans = [...referencingDocs].filter((p) => /\.plan\.json$/i.test(p));
 	const referencingOtherDocs = [...referencingDocs].filter((p) => !/\.plan\.json$/i.test(p));
 	const planNames =
@@ -967,19 +984,92 @@ async function trash(entry: Entry): Promise<string | null> {
 	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(entry.path) || holdsRoot(allWorkspaceRoots(), entry.path) || isPathReadOnly(entry.path)) return null;
 	await backend.trash(entry.path);
 	if (!isExplorerOpCurrent(opCtx)) return null;
-	fileRemoved(entry.path);
-	// What was cut or copied and is now in the trash is no longer there to paste.
-	setClip((held) => (held && without([held.path], entry.path).length ? held : null));
-	setExpanded((set) => new Set(without(set, entry.path).map(explorerPathKey)));
-	setScopedFolder((cur) => (cur && without([cur.path], entry.path).length ? cur : null));
+	gone(entry);
 	if (!isInsideWorkspace(entry.path)) return null;
 	void changed(entry.path);
 	// Its row is going: the keyboard lands on the row that takes its place.
 	return "";
 }
 
+/** What the app lets go of with a file or folder that went to the trash. */
+function gone(entry: Entry) {
+	fileRemoved(entry.path);
+	// What was cut or copied and is now in the trash is no longer there to paste.
+	setClip((held) => clipFollows(held, (path) => (without([path], entry.path).length ? path : null)));
+	setExpanded((set) => new Set(without(set, entry.path).map(explorerPathKey)));
+	setScopedFolder((cur) => (cur && without([cur.path], entry.path).length ? cur : null));
+}
+
+/** Moves several to the trash, asked about once. */
+async function trashAll(entries: Entry[]): Promise<string | null> {
+	if (!explorerHost.canTrash()) return notify(`${OS.moveToBin} is only available in the desktop app.`, "error"), null;
+	const locked = entries.find((entry) => isPathReadOnly(entry.path) || holdsRoot(allWorkspaceRoots(), entry.path));
+	if (locked) return notify(`${locked.name} cannot be moved to ${OS.theBin} from here: take it out of the selection.`, "error"), null;
+	// A ticket goes with its folder and its links, which is asked about for each.
+	const ticket = entries.find((entry) => ticketDocForEntry(entry)?.ticketFolder);
+	if (ticket) return notify(`${ticket.name} is a ticket with a folder of its own. Tickets are moved to ${OS.theBin} one at a time.`, "error"), null;
+	const opCtx = captureExplorerOpContext();
+	const found = await Promise.all(entries.map(referencesTo));
+	if (!isExplorerOpCurrent(opCtx)) return null;
+	const going = (path: string) => entries.some((entry) => isInside(entry.path, path));
+	const holders = new Set(found.flatMap((one) => [...one.referencingDocs]).filter((path) => !going(path)));
+	const repos = entries.map((entry, i) => (entry.kind === "dir" ? nestedRepoTrashWarning(entry.path, found[i]!.nestedGitRepos.repos, folderForPath(entry.path)?.path, found[i]!.nestedGitRepos.truncated) : "")).join("");
+	const names = `${entries.slice(0, 5).map((entry) => entry.name).join(", ")}${entries.length > 5 ? ` and ${entries.length - 5} more` : ""}`;
+	const impact = holders.size ? ` ${holders.size} project ${holders.size === 1 ? "document refers" : "documents refer"} to them.` : "";
+	if ((await explorerPrompts.choose(`Move ${countSaid(entries)} to ${OS.theBin}? ${names}.${impact}${repos}`, [TRASH], { danger: TRASH })) !== TRASH) return null;
+	const failed: string[] = [];
+	const went: string[] = [];
+	for (const entry of entries) {
+		if (!isExplorerOpCurrent(opCtx)) return null;
+		if (!isInsideWorkspace(entry.path) || isPathReadOnly(entry.path)) continue;
+		try {
+			await backend.trash(entry.path);
+			if (!isExplorerOpCurrent(opCtx)) return null;
+			gone(entry);
+			went.push(entry.path);
+		} catch (e) {
+			failed.push(`${entry.name}: ${errorText(e)}`);
+		}
+	}
+	if (went.length) void changed(...went);
+	if (failed.length) notify(`Not moved to ${OS.theBin}: ${failed.join("; ")}`, "error");
+	pick.none();
+	return went.length ? "" : null;
+}
+
+/** Moves several into a folder. The links to them are followed together, so that a document that names two of them is written once. */
+async function moveAll(items: readonly OutsideFile[], into: string, options: { ask: boolean }): Promise<string | null> {
+	const roots = allWorkspaceRoots();
+	const failed: string[] = [];
+	const can = items.filter((item) => {
+		const problem = isPathReadOnly(item.path) ? `${baseName(item.path)} is in a read-only folder.` : moveProblem(item.path, into, roots);
+		if (problem) failed.push(problem);
+		return !problem;
+	});
+	const opCtx = captureExplorerOpContext();
+	if (can.length && options.ask && (await explorerPrompts.choose(`Move ${countSaid(can)} into ${baseName(into)}?`, ["Move"])) !== "Move") return null;
+	const beforeDocs = docs().slice();
+	const moved: { from: string; to: string }[] = [];
+	for (const item of can) {
+		if (!isExplorerOpCurrent(opCtx)) return null;
+		try {
+			const to = await moveInto(item, into, { ask: false, alone: false });
+			if (to) moved.push({ from: item.path, to });
+		} catch (e) {
+			failed.push(`${baseName(item.path)}: ${errorText(e)}`);
+		}
+	}
+	if (!isExplorerOpCurrent(opCtx)) return null;
+	if (failed.length) notify(`Not moved: ${failed.join(" ")}`, moved.length ? "info" : "error");
+	const [first, ...rest] = moved;
+	if (!first) return null;
+	pick.none();
+	void followRename(first.from, first.to, beforeDocs, rest);
+	return first.to;
+}
+
 /** Moves a file or folder into another folder, under its own name. Returns where it is now. */
-async function moveInto(from: { path: string; kind: "file" | "dir" }, into: string, options: { ask: boolean }): Promise<string | null> {
+async function moveInto(from: OutsideFile, into: string, options: { ask: boolean; /** False for one of several: the links to them are followed when all are there. */ alone?: boolean }): Promise<string | null> {
 	const roots = allWorkspaceRoots();
 	if (!roots.length) return null;
 	const problem = moveProblem(from.path, into, roots);
@@ -1002,11 +1092,11 @@ async function moveInto(from: { path: string; kind: "file" | "dir" }, into: stri
 	historyChanged.fire(canonical(to));
 	setExpanded((set) => new Set(retarget(set, from.path, to).map(explorerPathKey)));
 	expandAncestorsOf(to, into);
-	setClip((held) => held && { ...held, path: retarget([held.path], from.path, to)[0]! });
+	setClip((held) => clipFollows(held, (path) => retarget([path], from.path, to)[0]!));
 	retargetScopedFolder(from.path, to);
 	void scriptsCameTo(to, from.path, from.kind);
 	void changed(from.path, to);
-	void followRename(from.path, to, beforeDocs);
+	if (options.alone !== false) void followRename(from.path, to, beforeDocs);
 	return to;
 }
 
@@ -1082,6 +1172,17 @@ async function paste(onto: Entry): Promise<string | null> {
 	const into = folderOf(onto);
 	if (outside) return pasteFromOutside(outside, into);
 	if (!held) return notify("There are no copied files to paste."), null;
+	if (held.more) {
+		if (held.cut) {
+			const to = await moveAll(clipItems(held), into, { ask: false });
+			// All of them are where they were to go, or have been said not to be: nothing is left waiting.
+			if (to && isExplorerOpCurrent(pasteCtx)) setClip((cur) => (cur?.cut ? null : cur));
+			return to;
+		}
+		let first: string | null = null;
+		for (const item of clipItems(held)) first = (await copyInto(item, into)) ?? first;
+		return first;
+	}
 	if (!held.cut) return copyInto(held, into);
 	const opCtx = captureExplorerOpContext();
 	try {
@@ -1117,6 +1218,7 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 	const parent = entry.kind === "dir" ? entry.path : dirName(entry.path);
 	const opCtx = captureExplorerOpContext();
 	let back: string | null = null;
+	const chosen = chosenWith(entry);
 	try {
 		if (action === OPEN) {
 			void openFile(entry.path);
@@ -1214,8 +1316,17 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 		} else if (action === NEW_FILE) back = await create(parent, "file");
 		else if (action === NEW_FOLDER) back = await create(parent, "dir");
 		else if (action === RENAME) back = await rename(entry);
-		else if (action === TRASH) back = await trash(entry);
-		else if (action === CUT || action === COPY) {
+		else if (action === TRASH) back = await (chosen.length > 1 ? trashAll(chosen) : trash(entry));
+		else if (chosen.length > 1 && (action === CUT || action === COPY)) {
+			const locked = action === CUT && chosen.find((one) => isPathReadOnly(one.path));
+			if (locked) notify(`${locked.name} is in a read-only folder and cannot be cut. Use Copy instead.`, "error");
+			else {
+				const [first, ...more] = chosen.map(({ path, kind }) => ({ path, kind }));
+				holdForPaste({ ...first!, more, cut: action === CUT });
+				notify(`${countSaid(chosen)} are ${action === CUT ? "cut: paste them into a folder to move them there." : "copied: paste them into a folder."}`);
+			}
+			back = entry.path;
+		} else if (action === CUT || action === COPY) {
 			if (state.workspace && holdsRoot(allWorkspaceRoots(), entry.path)) notify(`The workspace folder itself cannot be ${action === CUT ? "cut" : "copied"} from here.`);
 			else if (action === CUT && isPathReadOnly(entry.path)) notify("Cannot cut files from a read-only workspace folder. Use Copy instead.", "error");
 			else {
@@ -1227,7 +1338,11 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 		} else if (action === PASTE) back = await paste(entry);
 		else if (action === COPY_PATH || action === COPY_RELATIVE || action === COPY_NAME) {
 			// The commands are loaded when asked for, because commands.ts imports this file.
-			await (await import("../commands")).copyPath(action === COPY_PATH ? "whole" : action === COPY_NAME ? "name" : "relative", entry.path);
+			const { copyPath, copyText } = await import("../commands");
+			if (chosen.length > 1) {
+				const said = (path: string) => (action === COPY_PATH ? path : action === COPY_NAME ? baseName(path) : relativeInWorkspace(path).replace(/\\/g, "/"));
+				await copyText(chosen.map((one) => said(one.path)).join("\n"), `Copied ${chosen.length} paths.`);
+			} else await copyPath(action === COPY_PATH ? "whole" : action === COPY_NAME ? "name" : "relative", entry.path);
 			back = entry.path;
 		} else if (action === REVEAL_IN_FILE_MANAGER) {
 			await backend.revealInFileManager(entry.path);
@@ -1492,7 +1607,7 @@ function dragOver(e: DragEvent, into: string) {
 		setDropInto(into);
 		return;
 	}
-	if (!dragging || isPathReadOnly(dragging.path) || moveProblem(dragging.path, into, roots)) return setDropInto(null);
+	if (!dragging?.some((one) => !isPathReadOnly(one.path) && !moveProblem(one.path, into, roots))) return setDropInto(null);
 	e.preventDefault();
 	// Said here each time: a row allows a copy too (for the editors), and a folder left to the browser's own
 	// choice would show the move as a copy.
@@ -1514,9 +1629,9 @@ async function dropOn(e: DragEvent, into: string) {
 	e.preventDefault();
 	const opCtx = captureExplorerOpContext();
 	try {
-		const to = await moveInto(from, into, { ask: true });
+		const to = await (from.length > 1 ? moveAll(from, into, { ask: true }) : moveInto(from[0]!, into, { ask: true }));
 		if (isExplorerOpCurrent(opCtx)) {
-			const focusTarget = to ?? from.path;
+			const focusTarget = to ?? from[0]!.path;
 			if (isInsideWorkspace(focusTarget)) tree?.focus(explorerPathKey(focusTarget));
 		}
 	} catch (error) {
@@ -1583,6 +1698,13 @@ async function entryMenu(entry: Entry, at: Point) {
 	const root = state.workspace?.root;
 	if (!root) return;
 	const opCtx = captureExplorerOpContext();
+	const chosen = chosenWith(entry);
+	if (chosen.length > 1) {
+		const several = menuForSeveral({ readOnly: chosen.some((one) => isPathReadOnly(one.path)), canTrash: explorerHost.canTrash() });
+		const action = await explorerPrompts.chooseFromMenu(`Actions for ${countSaid(chosen)}`, several, at);
+		if (action && isExplorerOpCurrent(opCtx)) await act(action, entry, { home: entry.path, follow: true });
+		return;
+	}
 	const scope = scopedFolder();
 	const folders = workspaceFolders();
 	const folderRoots = folders.map((f) => f.path);
@@ -1640,6 +1762,39 @@ export const explorerPaste = (entry: Entry) => act(PASTE, entry, { follow: false
 /** Opens the Explorer context menu (entry or workspace-root menu) for `entry`. */
 export const openExplorerEntryMenu = (entry: Entry, at: Point = { x: 0, y: 0 }) => entryMenu(entry, at);
 
+/** The keys of the folders that have to be open for a file's row to show. A folder of several has a row of its own. */
+export function foldersAbove(path: string, viewRoot: string, multi: boolean): string[] {
+	const above: string[] = [];
+	const rootKey = explorerPathKey(viewRoot);
+	if (multi) above.push(rootKey);
+	for (let dir = dirName(path); explorerPathKey(dir) !== rootKey && isInside(viewRoot, dir); dir = dirName(dir)) above.push(explorerPathKey(dir));
+	return above;
+}
+
+let followSeq = 0;
+/**
+ * Opens the tree to the file in front, as VS Code does. Unlike `showInExplorer` it is not asked for: it takes no
+ * keyboard, opens no panel, and leaves alone a tree that is closed or shows another folder only.
+ */
+function followInExplorer(path: string) {
+	const owner = folderForPath(path);
+	if (!owner || !wsOpen()) return;
+	const scope = scopedFolder();
+	if (scope && !isInside(scope.path, path)) return;
+	const above = foldersAbove(path, scope?.path ?? owner.path, !scope && isMultiRootWorkspace());
+	if (above.some((key) => !expanded().has(key))) setExpanded((set) => new Set([...set, ...above]));
+	const seq = ++followSeq;
+	let tries = 0;
+	// Its folders are read from the disk as they open.
+	const look = () => {
+		if (seq !== followSeq) return;
+		const row = document.querySelector(`[data-panel="explorer"] .explorer-workspace [data-row="${CSS.escape(explorerPathKey(path))}"]`);
+		if (row) row.scrollIntoView({ block: "nearest" });
+		else if (tries++ < 20) setTimeout(look, 100);
+	};
+	setTimeout(look);
+}
+
 /** Shows a file's or a folder's row in the Explorer, the folders above it opened, and puts the keyboard on it. */
 export function showInExplorer(path: string) {
 	const owner = folderForPath(path);
@@ -1655,12 +1810,7 @@ export function showInExplorer(path: string) {
 	// In single-root, the folder itself has no row of its own; in multi-root, each root folder has its own expandable row.
 	const top = !multi && isInside(path, viewRoot);
 	const targetKey = explorerPathKey(path);
-	const above: string[] = [];
-	if (multi) above.push(explorerPathKey(owner.path));
-	const viewRootKey = explorerPathKey(viewRoot);
-	for (let dir = dirName(path); !top && explorerPathKey(dir) !== viewRootKey && isInside(viewRoot, dir); dir = dirName(dir)) {
-		above.push(explorerPathKey(dir));
-	}
+	const above = top ? [] : foldersAbove(path, viewRoot, multi);
 	setExpanded((set) => new Set([...set, ...above]));
 	setWorkspaceSectionOpen(true);
 	cancelExplorerFocusSearch();
@@ -1830,6 +1980,12 @@ export function Explorer() {
 			persistExplorerTreeIfAllowed(key, open, keep, recalledFor, roots);
 		},
 	);
+	createEffect(
+		() => ({ path: state.settings.explorerFollowsFile === false ? null : activePath(), key: wsKey() }),
+		({ path }) => {
+			if (path && !isUntitled(path)) untrack(() => followInExplorer(path));
+		},
+	);
 	const [openEdOpen, setOpenEdOpen] = createSignal(readExplorerSectionOpen("openEditors"));
 	const [openEdH, setOpenEdH] = createSignal(clampExplorerHeight(recall("explorer.openEditors.h"), OPEN_EDITORS_MIN_H, OPEN_EDITORS_MAX_H, 120));
 	const toggleOpenEd = () => {
@@ -1963,7 +2119,8 @@ export function Explorer() {
 		void act(
 			kind === "file" ? NEW_FILE : NEW_FOLDER,
 			{ name: baseName(resolved.folder), path: resolved.folder, kind: "dir", size: 0 },
-			{ home: resolved.home, follow: false },
+			// A new folder is where one goes on, as in VS Code: the keyboard stood on the button after it.
+			{ home: resolved.home, follow: kind === "dir" },
 		);
 	};
 	return (
@@ -2063,7 +2220,7 @@ export function Explorer() {
 												</Show>
 												<span class="label">{item().name}</span>
 												<Show when={item().folder}>
-													<span class="meta open-editor-folder">{item().folder}</span>
+													<span class="meta open-editor-folder"><bdi>{item().folder}</bdi></span>
 												</Show>
 											</div>
 										);
@@ -2164,6 +2321,7 @@ export function Explorer() {
 						<Rows
 							role="tree"
 							label={`Files in ${activeRootName() || "the workspace"}`}
+							multi
 							api={(rows) => (tree = rows)}
 							onContextMenu={(e) => {
 								if (multiRoot()) return;
@@ -2253,6 +2411,7 @@ export function resetExplorerWorkspaceState() {
 	dragging = null;
 	setScopedFolder(null);
 	setClip(null);
+	pick.none();
 	setExpanded(new Set<string>());
 	setDropInto(null);
 	setFocused(null);

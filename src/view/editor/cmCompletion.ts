@@ -21,12 +21,12 @@ import { unclosedFenceIn } from "../../shared/markdownFences";
 import { createEmptyTable } from "../../shared/markdownTables";
 import { docByName, nameBeingWritten, nameChoices } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, relativePath, relativeTo } from "../../shared/paths";
-import { isCatalog, statusChoices } from "../../shared/projectDocs";
+import { isCatalog } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import { extractSchemaColumns, findSchemaDocForIdentifier } from "../../shared/schemaIndex";
 import { extractTags, isLikelyHexColorTag, workspaceTags } from "../../shared/tags";
 import { backend } from "../backend";
-import { docs } from "../project";
+import { docs, statusesFor } from "../project";
 import { canonical, documents, folderForPath, onWorkspaceFullReset, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { focusLiveWidgetAt } from "./cmLiveShared";
 import { listWorkspaceImages } from "./imageResolve";
@@ -788,7 +788,7 @@ export function computeTextareaCompletions(opts: {
 		const typedLower = typedVal.toLowerCase();
 		let candidates: TextareaCompletionItem[] = [];
 		if (yamlKey === "status") {
-			candidates = statusChoices(listedDoc).map((s) => ({ label: s, detail: "Status", insert: s }));
+			candidates = statusesFor(listedDoc).map((s) => ({ label: s, detail: "Status", insert: s }));
 		} else if (["ticket", "tickets", "parent", "related", "blocks", "blocked-by"].includes(yamlKey)) {
 			candidates = allDocs
 				.filter((d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket)

@@ -239,7 +239,22 @@ const LOOKS_ADO_HTML_RE = /^\s*<(?:div|p|ul|ol|table|span|br|h[1-6]|strong|b|em|
  * are converted to Markdown; Markdown bodies (including inline HTML blocks) are preserved.
  * What it leaves open is closed, a code fence or an HTML comment: the rest of the ticket was part of it.
  */
-const described = (text: string, wiki: boolean, allowHtml = false) => withTagClosed(withFenceClosed(asMarkdown(text, wiki, allowHtml)));
+const described = (text: string, wiki: boolean, allowHtml = false) => withoutTags(withTagClosed(withFenceClosed(asMarkdown(text, wiki, allowHtml))));
+/** A word behind a `#` in the other system's text ("the last line is #END") is no tag of this project. Code is left as it is. */
+function withoutTags(text: string): string {
+	let fence = "";
+	return text
+		.split("\n")
+		.map((line) => {
+			const mark = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+			if (mark && (!fence || (mark[0] === fence[0] && mark.length >= fence.length))) {
+				fence = fence ? "" : mark;
+				return line;
+			}
+			return fence ? line : line.replace(/(`+)(?!`).*?[^`]\1(?!`)|(^|[\s([{"'.,;:])#(?=[A-Za-z])/g, (all, code: string | undefined, before = "") => (code ? all : `${before}\\#`));
+		})
+		.join("\n");
+}
 /** The kinds of HTML that do not end at a blank line, and so run on until they are closed. */
 function withTagClosed(text: string): string {
 	if (!/^ {0,3}<(?:!--|pre|script|style|textarea)/im.test(text)) return text;

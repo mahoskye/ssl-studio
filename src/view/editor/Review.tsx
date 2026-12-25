@@ -5,7 +5,6 @@
 import { shownPath } from "../../shared/osWords";
 import { appMade } from "./appMade";
 import DOMPurify from "dompurify";
-import { marked } from "marked";
 import { DEFAULT_CODE_FONT, resolveFontStack } from "../../shared/fonts";
 import { frontMatter } from "../../shared/frontMatter";
 import { diffMarkdownBlocks, diffPlainTextHtml, type MarkdownDiffRow } from "../../shared/markdownDiff";
@@ -18,14 +17,14 @@ import { choose } from "../dialogs";
 import { session } from "../lsp/session";
 import { modalOpen } from "../modal";
 import { rowMenuOpen } from "../panels/RowMenu";
-import { canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, relativeInWorkspace, setState, state, notify, workspaceResetEpoch } from "../state";
+import { canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, openFile, relativeInWorkspace, setState, state, notify, workspaceResetEpoch } from "../state";
 import type { Workspace } from "../../shared/protocol";
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
 import { recall, remember } from "../graph/canvas";
 import { CenterTabStrip } from "./CenterTabStrip";
 import { observeMarkerHoverSeverity } from "./hoverSeverity";
 import { languageFor } from "./languages";
-import { finishMarkdown, hydrateMathInElement } from "./markdownHtml";
+import { drawnMarkdown, finishMarkdown, hydrateMathInElement } from "./markdownHtml";
 import { monaco } from "./monaco";
 import { changeSize, diffCsvTables, filterDiffRows, reviewFlow, shouldCloseComparisonOnEscape } from "./reviewFlow";
 
@@ -61,6 +60,8 @@ export type Review = {
 	 * two sides. Neither side can be edited, and the one button closes.
 	 */
 	compare?: { left: string; right: string };
+	/** The file at `path` is there to be edited: the comparison has a button that goes to it, at the line looked at. */
+	opensFile?: boolean;
 	/** True when replacing this review loses nothing (read-only comparisons) and needs no prompt. */
 	replaceable?: boolean;
 	/** What `note` is, for the line that opens it. */
@@ -326,8 +327,8 @@ function escapeHtmlText(text: string): string {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-function renderMarkdownBlockHtml(source: string, preRendered?: boolean): string {
-	const rawHtml = preRendered ? source : (marked.parse(source, { async: false, gfm: true }) as string);
+export function renderMarkdownBlockHtml(source: string, preRendered?: boolean): string {
+	const rawHtml = preRendered ? source : (drawnMarkdown.parse(source, { async: false, gfm: true }) as string);
 	const clean = DOMPurify.sanitize(rawHtml, REVIEW_PURIFY_CONFIG);
 	return preRendered ? clean : finishMarkdown(clean, { anchors: false });
 }
@@ -395,6 +396,24 @@ function buildRenderedMarkdownDiff(beforeText: string, afterText: string): Rende
 	return { fmBeforeHtml, fmAfterHtml, fmChanged, rows, stats: diff.stats };
 }
 
+/** What a comparison of rows or paragraphs found: only what there is, no list of noughts. */
+function DiffCounts(props: { stats: { added: number; removed: number; modified: number; same: number } }) {
+	return (
+		<>
+			<Show when={props.stats.added}>
+				<span class="csv-stat added">+{props.stats.added} added</span>
+			</Show>
+			<Show when={props.stats.removed}>
+				<span class="csv-stat removed">−{props.stats.removed} removed</span>
+			</Show>
+			<Show when={props.stats.modified}>
+				<span class="csv-stat modified">~{props.stats.modified} modified</span>
+			</Show>
+			<span class="meta">{props.stats.same} unchanged</span>
+		</>
+	);
+}
+
 export function ReviewView() {
 	let root!: HTMLDivElement;
 	let host!: HTMLDivElement;
@@ -435,8 +454,8 @@ export function ReviewView() {
 	const [quickFixing, setQuickFixing] = createSignal(false);
 	const [mending, setMending] = createSignal(false);
 	/** Explicit per-format diff layout (ADR 0027): Markdown defaults to Rendered, CSV to Table, code to Split. */
-	const [diffLayout, setDiffLayout] = createSignal<ReviewLayout>(// A new file has nothing to stand beside: half the width was left empty.
-		reviewFormat === "code" && !r.original && !r.compare ? "inline" : initialReviewLayout(reviewFormat, recall(layoutKey)));
+	const [diffLayout, setDiffLayout] = createSignal<ReviewLayout>(// A new file, or one that is gone, has nothing to stand beside: half the width was left empty.
+		reviewFormat === "code" && (!r.original || (r.compare && !r.proposed)) ? "inline" : initialReviewLayout(reviewFormat, recall(layoutKey)));
 	const [mdOnlyChanged, setMdOnlyChanged] = createSignal(false);
 	const [csvOnlyChanged, setCsvOnlyChanged] = createSignal(false);
 	const chooseLayout = (next: ReviewLayout) => {
@@ -548,10 +567,13 @@ export function ReviewView() {
 		let shown = false;
 		const sized = diff.onDidUpdateDiff(() => {
 			const changes = diff.getLineChanges();
-			setSize(changeSize(changes));
+			setSize(changeSize(changes, { before: Boolean(r.original), after: Boolean(diff.getModifiedEditor().getModel()?.getValueLength()) }));
 			if (shown || !changes) return;
 			shown = true;
-			if (changes[0]) diff.getModifiedEditor().revealLineInCenterIfOutsideViewport(Math.max(1, changes[0].modifiedStartLineNumber));
+			if (!changes[0]) return;
+			const first = Math.max(1, changes[0].modifiedStartLineNumber);
+			diff.getModifiedEditor().setPosition({ lineNumber: first, column: 1 });
+			diff.getModifiedEditor().revealLineInCenterIfOutsideViewport(first);
 		});
 		const synced = proposed.onDidChangeContent(() => {
 			setLiveProposed(proposed.getValue());
@@ -774,6 +796,10 @@ export function ReviewView() {
 			setRejecting(false);
 		}
 	};
+	const openIt = () => {
+		const at = isCodeDiff() ? editor?.getModifiedEditor().getPosition() : null;
+		void openFile(r.path!, at ? { reveal: { line: at.lineNumber, column: at.column } } : {});
+	};
 	leaving = reject;
 	onCleanup(() => {
 		if (leaving === reject) leaving = null;
@@ -843,9 +869,16 @@ export function ReviewView() {
 						<Show
 							when={!r.compare}
 							fallback={
-								<button class="primary" title="Close this comparison (Esc)" onClick={() => void reject()}>
-									Close
-								</button>
+								<>
+									<Show when={r.opensFile && r.path}>
+										<button type="button" title="Open the file to edit it, at the line the cursor is on" onClick={openIt}>
+											Open file
+										</button>
+									</Show>
+									<button class="primary" title="Close this comparison (Esc)" onClick={() => void reject()}>
+										Close
+									</button>
+								</>
 							}
 						>
 							<Show when={canQuickFix()}>
@@ -958,7 +991,10 @@ export function ReviewView() {
 							<Show when={!isReadOnly() && diffLayout() === "split"}>
 								<span class="hint">you can edit this side</span>
 							</Show>
-							<span class="diff-size">{size()}</span>
+							{/* Rendered, the paragraphs are counted below. */}
+							<Show when={diffLayout() === "split"}>
+								<span class="diff-size">{size()}</span>
+							</Show>
 						</span>
 					</div>
 				</Show>
@@ -995,7 +1031,7 @@ export function ReviewView() {
 									// As in the code comparison: the first change is in view when it opens, not the top of a long note.
 									if (!changeShown && rightPaneEl?.isConnected) {
 										changeShown = true;
-										const first = showFm() ? 0 : rows.findIndex((row) => row.kind !== "same");
+										const first = diff().fmChanged ? 0 : rows.findIndex((row) => row.kind !== "same");
 										rightPaneEl.querySelector(`[data-block-idx="${first}"]`)?.scrollIntoView({ block: "center" });
 									}
 									if (leftPaneEl?.isConnected) hydrateMathInElement(leftPaneEl);
@@ -1010,10 +1046,7 @@ export function ReviewView() {
 							<div class="review-md-wrap">
 								<div class="review-csv-bar">
 									<span class="review-csv-stats">
-										<span class="csv-stat added">+{diff().stats.added} added</span>
-										<span class="csv-stat removed">−{diff().stats.removed} removed</span>
-										<span class="csv-stat modified">~{diff().stats.modified} modified</span>
-										<span class="meta">{diff().stats.same} unchanged</span>
+										<DiffCounts stats={diff().stats} />
 										<Show when={diff().fmChanged}>
 											<span class="csv-stat modified">frontmatter changed</span>
 										</Show>
@@ -1100,10 +1133,7 @@ export function ReviewView() {
 							<div class="review-csv-wrap">
 								<div class="review-csv-bar">
 									<span class="review-csv-stats">
-										<span class="csv-stat added">+{diff().stats.added} added</span>
-										<span class="csv-stat removed">−{diff().stats.removed} removed</span>
-										<span class="csv-stat modified">~{diff().stats.modified} modified</span>
-										<span class="meta">{diff().stats.same} unchanged</span>
+										<DiffCounts stats={diff().stats} />
 									</span>
 									<label class="check review-csv-toggle">
 										<input type="checkbox" checked={csvOnlyChanged()} onChange={(e) => setCsvOnlyChanged(e.currentTarget.checked)} />

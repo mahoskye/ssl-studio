@@ -299,8 +299,7 @@ export const snippetTemplate = (snippet: { title: string; language: "sql" | "ssl
 
 export const stateTemplate = (name: string, date: string) => `# Where ${name} stands
 
-As of ${date}. Written to be read aloud to someone who is not an engineer: no
-file names, no code.
+As of ${date}. Written to be read aloud to someone who is not an engineer: no file names, no code.
 
 ## Where things stand
 
@@ -474,23 +473,57 @@ export function linkedLines(href: string): { line: number; endLine?: number } | 
 	return line > 0 ? { line, ...(endLine && endLine >= line ? { endLine } : {}) } : null;
 }
 
+type StatusOf =
+	| {
+			group?: string;
+			kind?: string;
+			docKind?: string;
+			version?: string;
+			changeControl?: string;
+			gxpImpact?: string;
+	  }
+	| undefined;
+
+/** Whether two words are the same step of the work. What is blocked waits as well, and is a step of its own. */
+const sameStep = (a: string, b: string) => toneOf(a) === toneOf(b) && isBlocked(a) === isBlocked(b);
+
 /**
- * The states a document of each kind is usually in, in the order it moves
- * through them: what a status is chosen from. Any other word can still be
- * written in the text.
+ * What a document's status is chosen from. `used` are the statuses that the project's documents of its kind have: its
+ * own words come first and keep their spelling, since tickets that came with "To Do" and "In Progress" were offered
+ * "open" and "in progress", and one choice gave the project two spellings of one status. For a ticket a word the
+ * project has takes the place of ours for the same step. Any other word can still be written in the text.
  */
-export function statusChoices(
-	file:
-		| {
-				group?: string;
-				kind?: string;
-				docKind?: string;
-				version?: string;
-				changeControl?: string;
-				gxpImpact?: string;
-		  }
-		| undefined,
-): string[] {
+export function statusChoices(file: StatusOf, used: readonly (string | undefined)[] = []): string[] {
+	const counts = new Map<string, number>();
+	for (const word of used) if (word?.trim()) counts.set(word.trim(), (counts.get(word.trim()) ?? 0) + 1);
+	const own: string[] = [];
+	for (const [word] of [...counts].toSorted((a, b) => b[1] - a[1])) if (!own.some((other) => other.toLowerCase() === word.toLowerCase())) own.push(word);
+	const usual = usualStatuses(file);
+	if (!own.length) return usual;
+	const capital = own.filter((word) => /^\p{Lu}/u.test(word)).length * 2 > own.length;
+	const steps = usual.map((word) => {
+		const same = own.filter((other) => other.toLowerCase() === word);
+		const instead = same.length || file?.group !== "tickets" ? same : own.filter((other) => sameStep(other, word));
+		return instead.length ? instead : [capital ? word[0]!.toUpperCase() + word.slice(1) : word];
+	});
+	// A word of the project that is none of those goes after the last of its step.
+	for (const word of own) {
+		if (steps.some((step) => step.includes(word))) continue;
+		const at = steps.findLastIndex((step) => step.some((other) => sameStep(other, word)));
+		if (at < 0) steps.push([word]);
+		else steps[at]!.push(word);
+	}
+	return steps.flat();
+}
+
+/** The word a project has for one of our statuses, for what the application sets itself. */
+export function statusSaid(file: StatusOf, word: string, used: readonly (string | undefined)[]): string {
+	const choices = statusChoices(file, used);
+	return choices.find((choice) => choice.toLowerCase() === word) ?? choices.find((choice) => sameStep(choice, word)) ?? word;
+}
+
+/** The states a document of each kind is usually in, in the order it moves through them. */
+function usualStatuses(file: StatusOf): string[] {
 	if (file?.group === "tickets") return ["open", "in progress", "done", "blocked", "dropped"];
 	if (file?.group === "specs") return ["draft", "ready", "in progress", "approved", "done", "superseded"];
 	if (file?.group === "knowledge" && file.kind === "decisions") return ["proposed", "accepted", "superseded", "rejected"];

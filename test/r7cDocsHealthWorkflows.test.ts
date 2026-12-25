@@ -466,12 +466,12 @@ describe("Round 7B source invariants across Docs.tsx, Health.tsx, project.ts, do
 		const arcStart = src.indexOf("export async function archiveTicket");
 		const arcEnd = src.indexOf("export function isArchivedTicket");
 		const arcFn = src.slice(arcStart, arcEnd);
-		expect(arcFn.indexOf("backend.rename(fromPrimary, toPrimary)")).toBeLessThan(arcFn.indexOf('setStatus(movedTicketPath, "done")'));
+		expect(arcFn.indexOf("backend.rename(fromPrimary, toPrimary)")).toBeLessThan(arcFn.indexOf("setStatus(movedTicketPath,"));
 
 		const unarcStart = src.indexOf("export async function unarchiveTicket");
 		const unarcEnd = src.indexOf("export async function promoteToKnowledge");
 		const unarcFn = src.slice(unarcStart, unarcEnd);
-		expect(unarcFn.indexOf("backend.rename(fromPrimary, toPrimary)")).toBeLessThan(unarcFn.indexOf('setStatus(movedTicketPath, "in progress")'));
+		expect(unarcFn.indexOf("backend.rename(fromPrimary, toPrimary)")).toBeLessThan(unarcFn.indexOf("setStatus(movedTicketPath,"));
 
 		// P1-13: generateSqlFromSchemaDoc danger confirm, isInside check, backend.create, and post-choose re-read
 		const sqlStart = src.indexOf("export async function generateSqlFromSchemaDoc");

@@ -34,7 +34,8 @@ export const cmStudioTheme = EditorView.theme({
 		borderLeftColor: "var(--editor-accent, var(--accent))",
 		borderLeftWidth: "2px",
 	},
-	"&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
+	// As exact as CodeMirror's own rule for an editor with the keyboard, which is lavender in every theme and won over a shorter one.
+	"&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
 		backgroundColor: "color-mix(in srgb, var(--editor-accent, var(--accent)) 24%, transparent)",
 	},
 	".cm-activeLine": {
@@ -85,7 +86,7 @@ export const cmStudioTheme = EditorView.theme({
 		backgroundColor: "color-mix(in srgb, var(--editor-accent, var(--accent)) 36%, transparent)",
 		outline: "1px solid var(--editor-accent, var(--accent))",
 	},
-	// Native CodeMirror search / find-replace panel styled to match SSL Studio chrome.
+	// The find bar itself is in findBar.css.
 	".cm-panels": {
 		backgroundColor: "var(--side-bg)",
 		color: "var(--side-fg)",
@@ -99,61 +100,6 @@ export const cmStudioTheme = EditorView.theme({
 	},
 	".cm-panels.cm-panels-bottom": {
 		borderTop: "1px solid var(--border)",
-	},
-	".cm-search": {
-		display: "flex",
-		flexWrap: "wrap",
-		alignItems: "center",
-		gap: "6px",
-		padding: "6px 12px",
-		fontFamily: "var(--ui-font)",
-		fontSize: "var(--text-md)",
-	},
-	".cm-search input.cm-textfield": {
-		backgroundColor: "var(--input-bg)",
-		color: "var(--input-fg)",
-		border: "1px solid var(--input-border)",
-		borderRadius: "var(--radius-sm)",
-		padding: "3px 7px",
-		fontFamily: "inherit",
-		fontSize: "inherit",
-	},
-	".cm-search input.cm-textfield:focus": {
-		outline: "2px solid var(--accent)",
-		outlineOffset: "-1px",
-	},
-	".cm-search button.cm-button": {
-		background: "var(--panel-bg)",
-		color: "var(--fg)",
-		border: "1px solid var(--border)",
-		borderRadius: "var(--radius-sm)",
-		padding: "3px 8px",
-		fontFamily: "inherit",
-		fontSize: "var(--text-sm)",
-		cursor: "pointer",
-	},
-	".cm-search button.cm-button:hover": {
-		background: "var(--hover)",
-		color: "var(--strong-fg)",
-	},
-	".cm-search label": {
-		display: "inline-flex",
-		alignItems: "center",
-		gap: "4px",
-		color: "var(--muted)",
-		fontSize: "var(--text-sm)",
-		cursor: "pointer",
-	},
-	".cm-search button[name='close']": {
-		color: "var(--muted)",
-		fontSize: "16px",
-		padding: "0 6px",
-		background: "transparent",
-		border: "none",
-		cursor: "pointer",
-	},
-	".cm-search button[name='close']:hover": {
-		color: "var(--strong-fg)",
 	},
 	// Autocomplete popup ([[wikilinks]], [[doc#headings]], ](links), [!callouts]).
 	".cm-tooltip": {

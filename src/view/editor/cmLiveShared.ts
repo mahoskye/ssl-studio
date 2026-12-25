@@ -7,7 +7,7 @@ import type { EditorView } from "@codemirror/view";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { linkWritten } from "../../shared/docLinks";
-import { insertLinkEdit, toggleCheckboxLine, toggleInlineWrap } from "../../shared/markdownEdit";
+import { insertLinkEdit, toggleCheckboxLines, toggleInlineWrap } from "../../shared/markdownEdit";
 import { docByName } from "../../shared/namedLinks";
 import { dirName, relativePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
@@ -166,10 +166,7 @@ export function applyMarkdownFormatToTextarea(el: HTMLTextAreaElement, actionId:
 		const lineEndRaw = val.indexOf("\n", end);
 		const lineEnd = lineEndRaw < 0 ? val.length : lineEndRaw;
 		const chunk = val.slice(lineStart, lineEnd);
-		const nextChunk = chunk
-			.split("\n")
-			.map((ln) => toggleCheckboxLine(ln))
-			.join("\n");
+		const nextChunk = toggleCheckboxLines(chunk.split("\n")).join("\n");
 		const delta = nextChunk.length - chunk.length;
 		el.setRangeText(nextChunk, lineStart, lineEnd, "end");
 		if (start === end) el.setSelectionRange(Math.max(lineStart, start + delta), Math.max(lineStart, start + delta));

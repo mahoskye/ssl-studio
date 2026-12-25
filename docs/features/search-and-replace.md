@@ -306,6 +306,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-22` | `Ctrl+Shift+H` | No default key | Replace in files has VS Code's key; the agent has `Ctrl+Alt+I` (ADR 0064). |
 | `2026-12-23` | Keyboard when asked | Took it when drawn | After a restart with Search in front, typing went into its box (ADR 0064). |
 | `2026-12-23` | Search on Windows | Two reads a file | One read now, twice as fast: 600 files in 0.4 s, not 0.9 (the limit is 5 s). |
+| `2026-12-25` | Order of files | As the disk had them | By name, numbers in their order; of more than 2,000 hits the same ones are shown each time. |
 
 ---
 

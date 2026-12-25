@@ -58,7 +58,7 @@ import {
 	type LiveCallbacks,
 } from "./cmLiveShared";
 import { TableWidget } from "./cmLiveTable";
-import { parseListLine } from "../../shared/listIndent";
+import { continuesItem, parseListLine } from "../../shared/listIndent";
 import { IMAGE_FILE_RE, loadImageUrl, pictureDrawnAgain, pictureWasMissing } from "./imageResolve";
 
 export {
@@ -2300,6 +2300,11 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 	}
 
 	// Pass 2: Line-level scans across visible ranges (bullets, checkboxes, blockquotes, ==highlights==, [[wikilinks]], #tags, ticket keys).
+	/** A marker shown as it is written takes the room it has when drawn: the item's text stays where it was. */
+	const markerInPlace = (from: number, marker: number, to: number) => {
+		if (marker > from) decos.push(Decoration.mark({ class: "cm-md-list-lead-raw" }).range(from, marker));
+		if (to > marker) decos.push(Decoration.mark({ class: "cm-md-list-mark-raw" }).range(marker, to));
+	};
 	const seenLines = new Set<number>();
 	for (const { from, to } of view.visibleRanges) {
 		let lineNum = state.doc.lineAt(from).number;
@@ -2347,17 +2352,33 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 					}
 				} else if (listInfo.kind === "bullet") {
 					if (cursorInPrefix) {
+						markerInPlace(prefixFrom, markerFrom, prefixTo);
 						decos.push(syntaxMark.range(markerFrom, markerFrom + listInfo.markerText.length));
 					} else if (guard.canAdd(prefixFrom, prefixTo)) {
 						decos.push(Decoration.replace({ widget: new BulletWidget() }).range(prefixFrom, prefixTo));
 					}
 				} else {
 					if (cursorInPrefix) {
+						markerInPlace(prefixFrom, markerFrom, prefixTo);
 						decos.push(syntaxMark.range(markerFrom, markerFrom + listInfo.markerText.length));
 					} else if (guard.canAdd(prefixFrom, prefixTo)) {
 						decos.push(Decoration.replace({ widget: new OrderedMarkerWidget(listInfo.markerText) }).range(prefixFrom, prefixTo));
 					}
 				}
+			}
+
+			// The next line of an item, wrapped by hand: under the item's text, as its own wrapped lines are.
+			const goesOn = listInfo || qMatch ? null : continuesItem(text, (up) => (lineNum - up >= 1 && state.doc.line(lineNum - up).from > fmEnd ? state.doc.line(lineNum - up).text : undefined));
+			if (goesOn) {
+				const textFrom = line.from + goesOn.wsLen;
+				const raw = selectionTouches(state, line.from, textFrom - 1);
+				decos.push(
+					Decoration.line({
+						class: raw ? "cm-md-list-line cm-md-list-more cm-md-list-raw" : "cm-md-list-line cm-md-list-more",
+						attributes: { style: `--md-list-indent: ${goesOn.indentEm}em; --md-list-hang: ${goesOn.hangEm}em; --md-list-lead: ${goesOn.leadCols}ch;` },
+					}).range(line.from),
+				);
+				if (!raw && guard.canAdd(line.from, textFrom)) decos.push(Decoration.replace({}).range(line.from, textFrom));
 			}
 
 			// Skip inline scans on heading syntax prefix

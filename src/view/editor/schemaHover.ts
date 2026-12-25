@@ -1024,6 +1024,9 @@ export function registerSchemaHoverProviders(): void {
 				const facts = lang === "ssl" && schemaRe ? await sslFacts(model) : NO_FACTS;
 				if (model.isDisposed()) return { links: [] };
 				const ownNames = facts.names ? namesByLine(facts.names) : null;
+				// In a comment "the customer's statements" are words of a sentence, not the tables CUSTOMERS and STATEMENTS.
+				const code = schemaRe ? (await searchableText(model)).split(/\r?\n/) : [];
+				if (model.isDisposed()) return { links: [] };
 				const lineCount = model.getLineCount();
 
 				const lines: string[] = [];
@@ -1083,6 +1086,7 @@ export function registerSchemaHoverProviders(): void {
 							if (taken.some(([a, b]) => from < b && to > a)) continue;
 							if (SQL_RESERVED_KEYWORDS.has(m[0].toLowerCase())) continue;
 							if (lang === "ssl" && isSslOwnWord(facts, lineNum - 1, from, ownNames?.get(lineNum - 1) ?? (ownNames ? [] : undefined))) continue;
+							if (/^[A-Z]?[a-z]+$/.test(m[0]) && !code[lineNum - 1]?.slice(from, to).trim()) continue;
 							const doc = findSchemaDocForIdentifier(m[0], allDocs);
 							if (!doc) continue;
 							const rel = wsRoot ? relativeTo(wsRoot, doc.path).replace(/\\/g, "/") : doc.name;

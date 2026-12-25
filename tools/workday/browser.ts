@@ -121,6 +121,8 @@ export class Browser {
 		await me.send("Emulation.setFocusEmulationEnabled", { enabled: true });
 		await me.size(size.width, size.height);
 		await me.send("Browser.grantPermissions", { permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }).catch(() => {});
+		// What the app exports from a browser is a download: it lands beside the browser's folder, to be read.
+		await me.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: join(profile, "..", "downloads") }).catch(() => {});
 		await me.send("Page.navigate", { url });
 		return me;
 	}

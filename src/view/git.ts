@@ -6,13 +6,13 @@ import { OS } from "../shared/osWords";
 import { createEffect, createMemo, createSignal, onSettled, snapshot } from "solid-js";
 import { branchLabel, changeWord, type GitFile, type GitStatus } from "../shared/gitStatus";
 import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
-import { baseName, isInside, relativeTo } from "../shared/paths";
+import { baseName, isInside } from "../shared/paths";
 import type { BackendEvents, WorkspaceGitRepo } from "../shared/protocol";
 import { backend, inApp, on } from "./backend";
 import { choose } from "./dialogs";
 import { openReview } from "./editor/Review";
 import { languageFor } from "./editor/languages";
-import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, log, notify, onWorkspaceFullReset, relativeInWorkspace, revert, setState, state, workspaceKey } from "./state";
+import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, log, notify, onWorkspaceFullReset, openFile, revert, setState, state, workspaceKey } from "./state";
 
 /** True when OS trash is available (desktop app host; browser host cannot move files to trash). */
 export const canTrashInHost = (): boolean => inApp || snapshot(state).info?.host === "app";
@@ -619,16 +619,17 @@ export async function showChange(file: GitFile, staged: boolean): Promise<void> 
 		if (!liveWs || liveWs.root !== root || workspaceKey(liveWs) !== wsKey || gitWorkspaceIdentity() !== startId) return true;
 		return !isInsideWorkspace(file.path, liveWs);
 	};
-	const name = relativeInWorkspace(file.path) || relativeTo(root, file.path);
 	const kind = staged ? file.staged : file.unstaged;
 	// A folder or tracked submodule has no file text to compare: explain rather than failing with "not text in git".
 	if (!staged && isOwnRepository(file)) return notify(ownRepositoryNote(file, "There is no change of it to show here."));
 	if (staged && isOwnRepository(file)) return notify(ownRepositoryNote(file, "There is no change of it to show here."));
+	// Git has nothing of it to compare, so the file itself opens, for a look and ready to be edited, as in VS Code (ADR 0032).
+	if (kind === "untracked") return void (await openFile(file.path, { preview: true, quiet: true }));
 	try {
 		// A file in conflict has three texts in git, not one: which to show beside it is settled with git's own tools.
 		if (kind === "conflict") return notify(`${baseName(file.path)} is in conflict: there is no one earlier text to show beside it. Open the file to see git's marks in it.`);
 		// Staged: the last commit against what is staged. Not staged: what is staged against the folder.
-		const was = kind === "untracked" || kind === "added" ? "" : await backend.gitBase(file.from && staged ? file.from : file.path, staged ? "head" : "index");
+		const was = kind === "added" ? "" : await backend.gitBase(file.from && staged ? file.from : file.path, staged ? "head" : "index");
 		if (stale()) return;
 		const staging = staged && file.staged !== "deleted" ? await backend.gitBase(file.path, "index") : "";
 		if (stale()) return;
@@ -654,7 +655,8 @@ export async function showChange(file: GitFile, staged: boolean): Promise<void> 
 			proposed: after,
 			language: languageFor(file.path),
 			compare: staged ? { left: "The last commit", right: "Staged for the next commit" } : { left: file.staged ? "As it is staged" : "The last commit", right: "As it is now" },
-			effect: `${name} against what git has of it. Nothing here changes either: edit the file in its own tab.`,
+			effect: "The file and what git has of it. Nothing here changes either.",
+			opensFile: file.unstaged !== "deleted" && !(staged && file.staged === "deleted"),
 			onAccept: () => {},
 		});
 	} catch (e) {

@@ -42,6 +42,7 @@ import { imageType, sizeText, SNIFF_BYTES } from "../shared/fileKind";
 import { UNLISTED } from "../shared/paths";
 import { Serial } from "./serial";
 
+const NAME_ORDER = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 const SKIP = new Set<string>(UNLISTED);
 const TMP_SUFFIX = ".ssl-studio-tmp";
 const OWN_WRITE_TTL_MS = 5000;
@@ -1102,6 +1103,8 @@ export class WorkspaceFiles {
 			return;
 		}
 		const caseInsensitive = process.platform === "win32" || foldsCase(this.root);
+		// By name, on every system: a disk may give them in any order, and a list that is cut short is cut by it.
+		entries.sort((a, b) => NAME_ORDER.compare(a.name, b.name));
 		for (const d of entries) {
 			if (isDotGitSegment(d.name, process.platform, caseInsensitive) || d.name.endsWith(TMP_SUFFIX)) continue;
 			if (!includeExcluded && SKIP.has(d.name)) continue;

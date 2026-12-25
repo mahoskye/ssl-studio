@@ -233,7 +233,7 @@ and crash recovery.
 
 | ID | Knob | Default | Effect & scope |
 | --- | --- | --- | --- |
-| `KNOB-01` | `layout.{l,r,b}` | `t, f, t` | Shows/hides left, right, bottom panes; workspace setting or RO localStorage. |
+| `KNOB-01` | `layout.{l,r,b}` | `t, f, t` | Shows/hides left, right, bottom panes; kept on this computer for each project (ADR 0083). |
 | `KNOB-02` | `layout.*Width/H` | `260,360,200` | Preferred pane sizes (px); clamped to `170 / 170 / 80` SplitView minimums. |
 | `KNOB-03` | `layout.dock` | `{}` | Per-panel `"left" \| "right"` dock override; falls back to `PANELS[i].home`. |
 | `KNOB-04` | `bottomMax/ByMode` | `false` / map | Session bottom maximize & per-mode memory (hidden on `settings`/`customizations`). |
@@ -299,7 +299,7 @@ and crash recovery.
 | `ERR-02` | Clipboard denied | Host/perm error | `FIELD_COMMANDS` & `backend.clipboard` catch rejection and surface notice cleanly. |
 | `ERR-03` | Async menu/pick | Loader/LSP reject | `Menu` & `QuickPick` clear loading state, render fallback text, never lock modal/focus. |
 | `ERR-04` | Missing nav file | File deleted | `goAlong` skips/prunes dead stops; `reopenClosedTab` notices missing file cleanly. |
-| `ERR-05` | Layout save fail | RO or disk error | RO workspace writes layout to localStorage; IO error warns once per workspace. |
+| `ERR-05` | Layout not kept | Storage is full | The window works on; the next start has the layout that was kept last. |
 | `ERR-06` | Corrupt storage | Bad JSON shape | `recent.json`, `viewModes`, `outlineState`, local layout ignore bad values & use default. |
 | `ERR-07` | UI render crash | Uncaught throw | `RegionBoundary` offers `Try again`; root `<Errored>` offers `Save all` & safe reload. |
 | `ERR-08` | Non-finite bounds | `NaN`/`Infinity` | `fitWindow` uses `1400x900` default; `fitPanels` clamps invalid dimensions safely to `0`. |
@@ -334,6 +334,10 @@ and crash recovery.
 | `2026-12-23` | Window as left | `REQ-17`, `REQ-01` | Place, size and full screen kept; title and icon of the window; frame drawn at once (0071). |
 | `2026-12-23` | Two keys | `REQ-13` | ``Ctrl+` `` is the terminal in Markdown too; `Ctrl+Alt+I` asks the agent (0071, 0064). |
 | `2026-12-24` | Title on a Mac | `REQ-01` | Set without waiting: until macOS was done, no file was read or saved, at times for a minute. |
+| `2026-12-25` | Where panels stand | Project's settings | It is one person's and is kept on this computer; the repository no longer has it (ADR 0083). |
+| `2026-12-25` | List with a choice | Opened on the top | A QuickPick opens on what is chosen now: `Enter` by mistake changes nothing. |
+| `2026-12-25` | Letters in a menu | First letter only | Letters typed soon after one another are one word, in a menu as in a list. |
+| `2026-12-25` | Long question | Choose an option | A dialog has its question for a heading, and what is said about it below. |
 
 ---
 
