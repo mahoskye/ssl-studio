@@ -32,7 +32,8 @@ import {
 	undoSelection,
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
-import { findNext, findPrevious, gotoLine, openSearchPanel, search, searchKeymap, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
+import { findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
+import { cmFindPanel, showReplace } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension } from "@codemirror/state";
 import { EditorView, keymap, type Command, type KeyBinding } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
@@ -52,7 +53,7 @@ import {
 	pasteUrlOverSelection,
 	smartListBackspace,
 	smartListIndent,
-	toggleCheckboxLine,
+	toggleCheckboxLines,
 	toggleInlineWrap,
 	WRAP_PAIRS,
 } from "../../shared/markdownEdit";
@@ -119,7 +120,7 @@ export const cmRedo: Command = (view) => {
 };
 
 /** Opens CodeMirror's search panel docked cleanly at the top of the Markdown page (matching VS Code & Obsidian). */
-export const cmSearchTop: Extension = search({ top: true });
+export const cmSearchTop: Extension = search({ top: true, createPanel: cmFindPanel });
 
 /** Applies an Obsidian inline marker toggle (`**`, `*`, `~~`, `` ` ``, `==`) to every selection range, deduplicating overlapping spans. */
 function toggleWrapCommand(marker: string): Command {
@@ -195,9 +196,10 @@ export const cmToggleCheckbox: Command = (view) => {
 	const changes: ChangeSpec[] = [];
 	const main = view.state.selection.main;
 	let mainDelta = 0;
-	for (const n of sorted) {
+	const toggled = toggleCheckboxLines(sorted.map((n) => view.state.doc.line(n).text));
+	for (const [i, n] of sorted.entries()) {
 		const line = view.state.doc.line(n);
-		const next = toggleCheckboxLine(line.text);
+		const next = toggled[i]!;
 		if (next !== line.text) {
 			changes.push({ from: line.from, to: line.to, insert: next });
 			if (line.from <= main.head) mainDelta += next.length - line.text.length;
@@ -736,11 +738,12 @@ export const cmSelectLine: Command = (view) => {
 	return true;
 };
 
-/** Opens CodeMirror's search panel and optionally moves focus to the Replace input (skipped in Read-only mode). */
+/** Opens the find bar. With replace, the keyboard is in what to find until there is something: then in what to put there. */
 function openFind(view: EditorView, replace: boolean): boolean {
 	openSearchPanel(view);
 	if (replace && !view.state.readOnly) {
-		queueMicrotask(() => {
+		view.dispatch({ effects: showReplace.of(null) });
+		if (getSearchQuery(view.state).search) queueMicrotask(() => {
 			const input = view.dom.querySelector<HTMLInputElement>(".cm-search input[name='replace']");
 			input?.focus();
 			input?.select();

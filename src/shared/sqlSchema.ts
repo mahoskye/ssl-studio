@@ -40,6 +40,8 @@ export type SqlIndexDef = {
 
 export type SqlTableDef = {
 	tableName: string;
+	/** What the script says of the table, in the comment lines right above its `CREATE TABLE`. */
+	comment?: string;
 	columns: SqlColumnDef[];
 	foreignKeys?: SqlForeignKeyDef[];
 	indexes?: SqlIndexDef[];
@@ -99,7 +101,7 @@ function matchPgDollarTag(src: string, pos: number): string | null {
  * When `maskStrings` is true, replaces string literal contents with spaces (preserving `\n` and exact offsets)
  * so dynamic SQL like `EXEC('CREATE TABLE ...')` never triggers false object hits.
  */
-function sanitizeSql(sql: string, maskStrings = false): string {
+function sanitizeSql(sql: string, maskStrings = false, said?: (text: string, from: number, end: number) => void): string {
 	let out = "";
 	let i = 0;
 	const n = sql.length;
@@ -182,11 +184,14 @@ function sanitizeSql(sql: string, maskStrings = false): string {
 		}
 		// Line comment `-- ...`
 		if (ch === "-" && next === "-") {
+			const from = i;
 			while (i < n && sql[i] !== "\n") i++;
+			said?.(sql.slice(from + 2, i), from, i);
 			continue;
 		}
 		// Nested block comment `/* ... /* ... */ ... */`
 		if (ch === "/" && next === "*") {
+			const from = i;
 			let depth = 1;
 			i += 2;
 			while (i < n && depth > 0) {
@@ -203,6 +208,7 @@ function sanitizeSql(sql: string, maskStrings = false): string {
 				if (sql[i] === "\n") out += "\n";
 				i++;
 			}
+			said?.(sql.slice(from + 2, depth ? i : i - 2), from, i);
 			out += " ";
 			continue;
 		}
@@ -210,6 +216,59 @@ function sanitizeSql(sql: string, maskStrings = false): string {
 		i++;
 	}
 	return out;
+}
+
+/** Whether a comment in a script says something of what it stands at: no rule of signs, no statement put out of use, no header a tool wrote. */
+function saysSomething(text: string): boolean {
+	if (!/\p{L}{2}/u.test(text)) return false;
+	if (/^[*\s]*(?:Object:|Script Date\b)/i.test(text)) return false;
+	return !/^\s*(?:CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|SELECT|GRANT|REVOKE|EXEC|USE|GO|SET|IF|BEGIN|END|PRINT)\b[\s\S]*(?:;|\bGO)?\s*$/.test(text);
+}
+
+/**
+ * What the comments of a script say, by line (from 0). `after` has what follows code on its line, as in
+ * `STATUS CHAR(1), -- O open, D done`. `alone` has the lines with nothing but a comment. A script that is cleaned
+ * keeps its lines, so these are found again by counting them.
+ */
+function commentsByLine(sql: string): { after: Map<number, string>; alone: Map<number, string> } {
+	const after = new Map<number, string>();
+	const alone = new Map<number, string>();
+	let line = 0;
+	let counted = 0;
+	sanitizeSql(sql, false, (text, from, end) => {
+		for (; counted < from; counted++) if (sql[counted] === "\n") line++;
+		const first = line;
+		for (; counted < end; counted++) if (sql[counted] === "\n") line++;
+		const plain = text.replace(/\s+/g, " ").trim();
+		// Between rules of signs stands a heading: "===== ORDERS =====" says no more than the table's name does.
+		const heading = /^[-=*#_~+]{2,}(.*?)[-=*#_~+]*$/.exec(plain)?.[1]?.trim();
+		const words = heading === undefined ? plain : heading.split(" ").length > 2 ? heading : "";
+		const lineStart = sql.lastIndexOf("\n", from) + 1;
+		const lineEnd = sql.indexOf("\n", end);
+		if (sql.slice(end, lineEnd < 0 ? sql.length : lineEnd).trim()) return;
+		if (!sql.slice(lineStart, from).trim()) {
+			// Each line of it is one: what stands right above a table is read from the last of them up.
+			for (let at = first; at < line; at++) alone.set(at, "");
+			alone.set(line, saysSomething(words) ? words : "");
+		} else if (saysSomething(words)) after.set(first, words);
+	});
+	return { after, alone };
+}
+
+/** Which line of a text an offset is on, from 0. The lines are counted once, since a script may hold thousands of tables. */
+function linesOf(text: string): (offset: number) => number {
+	const breaks: number[] = [];
+	for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) breaks.push(i);
+	return (offset) => {
+		let low = 0;
+		let high = breaks.length;
+		while (low < high) {
+			const middle = (low + high) >> 1;
+			if (breaks[middle]! < offset) low = middle + 1;
+			else high = middle;
+		}
+		return low;
+	};
 }
 
 /** Replaces single-quoted, Oracle Q-quoted, and PG dollar-quoted string contents with spaces at identical offsets. */
@@ -840,6 +899,8 @@ export function parseCreateTables(sql: string, options?: { includeStandaloneAlte
 	// `masked` blanks string literals at identical character offsets so `EXEC('CREATE TABLE ...')` never matches.
 	const cleaned = sanitizeSql(sql, false);
 	const masked = sanitizeSql(sql, true);
+	const said = commentsByLine(sql);
+	const lineAt = linesOf(cleaned);
 	const tables: SqlTableDef[] = [];
 	const byKey = new Map<string, SqlTableDef>();
 
@@ -1133,7 +1194,15 @@ export function parseCreateTables(sql: string, options?: { includeStandaloneAlte
 			const columns: SqlColumnDef[] = [];
 			const def: SqlTableDef = { tableName, columns };
 			const pkCols = new Set<string>();
+			const above: string[] = [];
+			for (let line = lineAt(ev.index) - 1; said.alone.has(line); line--) above.unshift(said.alone.get(line)!);
+			const tableComment = above.filter(Boolean).join(" ");
+			if (tableComment) def.comment = tableComment;
+			let searchedTo = 0;
+			let lastLine = -1;
 			for (const item of splitTopLevelCommas(scanned.inner)) {
+				searchedTo = Math.max(searchedTo, scanned.inner.indexOf(item, searchedTo)) + item.length;
+				const endLine = lineAt(parenPos + 1 + searchedTo);
 				const tableFks = parseTableForeignKeys(item);
 				if (tableFks.length) {
 					for (const fk of tableFks) addForeignKey(def, fk);
@@ -1147,6 +1216,10 @@ export function parseCreateTables(sql: string, options?: { includeStandaloneAlte
 				const parsed = parseColumnClause(item);
 				if (parsed) {
 					columns.push(parsed);
+					// Two columns on one line: which of them the comment is about is not said.
+					if (lastLine === endLine) delete columns.at(-2)?.comment;
+					else if (said.after.has(endLine)) parsed.comment = said.after.get(endLine)!;
+					lastLine = endLine;
 					const inlineFk = parseInlineForeignKey(parsed);
 					if (inlineFk) addForeignKey(def, inlineFk);
 				}
@@ -1509,10 +1582,12 @@ function formatColumnCellsForMarkdown(col: SqlColumnDef, esc: (s: string) => str
 export function sqlTablesToMarkdown(tables: readonly SqlTableDef[], sourceLabel?: string): string {
 	if (!tables.length) return "";
 	const esc = (s: string) => s.replace(/\|/g, "\\|");
-	const blocks: string[] = [];
+	// Where it comes from is said once, above the first table.
+	const blocks: string[] = sourceLabel ? [`Generated from \`${sourceLabel}\`.`] : [];
 	for (const t of tables) {
 		const lines: string[] = [`## ${t.tableName}`, ""];
-		if (sourceLabel) lines.push(`Generated from \`${sourceLabel}\`.`, "");
+		// It is a sentence there, whatever it begins with.
+		if (t.comment) lines.push(t.comment.replace(/^(?=[#>+*-]|\d+[.)]\s)/, "\\"), "");
 		lines.push("| Column | Type | Constraints | Notes |");
 		lines.push("| --- | --- | --- | --- |");
 		for (const col of t.columns) {
@@ -1612,7 +1687,6 @@ function findColumnHeaderIndex(hdr: readonly string[]): number {
 export function mergeSqlTablesIntoMarkdown(
 	existingMarkdown: string,
 	tables: readonly SqlTableDef[],
-	sourceLabel?: string,
 	options?: { markDropped?: boolean },
 ): { text: string; addedColumns: number; updatedColumns: number; addedTables: number; droppedColumns: number } {
 	if (!tables.length) return { text: existingMarkdown, addedColumns: 0, updatedColumns: 0, addedTables: 0, droppedColumns: 0 };
@@ -1776,7 +1850,7 @@ export function mergeSqlTablesIntoMarkdown(
 	for (const tbl of tables) {
 		const block = findTableBlock(tbl.tableName);
 		if (!block) {
-			const rendered = sqlTablesToMarkdown([tbl], sourceLabel).trimEnd().split("\n");
+			const rendered = sqlTablesToMarkdown([tbl]).trimEnd().split("\n");
 			if (lines.length && lines[lines.length - 1]!.trim() !== "") lines.push("");
 			lines.push(...rendered);
 			addedTables++;

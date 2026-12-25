@@ -327,9 +327,9 @@ mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
 }));
 
 
-const { backend, connect } = await import("../src/view/backend");
+const { connect } = await import("../src/view/backend");
 const { closeReview, review } = await import("../src/view/editor/Review");
-const { documents, keepForFolder, loadSettings, openFile, openFolder, saveSetting, setState, state } = await import("../src/view/state");
+const { documents, loadSettings, openFile, saveSetting, setState, state } = await import("../src/view/state");
 const { resetRecentTabs } = await import("../src/view/recentTabs");
 const { resetTidy } = await import("../src/view/agent/tidy");
 const { answeredQuestion, reviewProposedEdit, reviewTargetRefusal } = await import("../src/view/agent/Agent");
@@ -431,11 +431,6 @@ function resetAll() {
 	flush();
 }
 
-const tick = (ms = 0) => new Promise((done) => setTimeout(done, ms));
-const until = async (ok: () => boolean) => {
-	for (let i = 0; i < 500 && !ok(); i++) await tick(1);
-	expect(ok()).toBe(true);
-};
 const notices = () => snapshot(state).messages.map((m) => m.text);
 
 // --- 1. Blocks: a fold is kept by the block's place in the structure ------------------------------------------
@@ -947,127 +942,11 @@ describe("Agent — a thread carried on in a new session says where the new sess
 
 	test("the panel draws that note as a line across the thread (source only: the panel needs a DOM)", () => {
 		const src = readSrc("src/view/agent/Agent.tsx");
-		expect(src).toContain("<Show when={isSessionBreak(e)} fallback={<EntryView entry={e} />}>\n\t\t\t\t\t\t\t<SessionBreakLine text={e.text} />");
+		expect(src).toContain("<Show when={isSessionBreak(e())} fallback={<EntryView entry={e()} />}>\n\t\t\t\t\t\t<SessionBreakLine text={e().text} />");
 		const line = between(src, "function SessionBreakLine(props: { text: string }) {", "function EntryView(props: { entry: Entry }) {");
 		// A note among the thread's notes (its colour and size are theirs), under a rule across the thread.
 		expect(line).toContain('<div class="entry note" style={{ "border-top": "1px solid var(--border)", "padding-top": "var(--space-3)", "text-align": "center" }}>');
 		expect(line).toContain("<pre>{props.text}</pre>");
-	});
-});
-
-// --- 6. View core: what is kept for a folder is written into that folder, or not at all ------------------------
-
-describe("View core — a layout save still waiting when another folder is opened (finding 6)", () => {
-	beforeAll(connectTestRpc);
-	afterAll(disconnectTestRpc);
-	beforeEach(resetAll);
-
-	const layout = { ...structuredClone(DEFAULT_SETTINGS.layout), leftWidth: 333 };
-	/** A backend that, like the real one, writes a folder's settings into the folder it is in itself. */
-	const backendSide = () => {
-		let open!: () => void;
-		const side = {
-			root: "/ws",
-			saves: [] as { into: string; patch: unknown }[],
-			calls: [] as string[],
-			/** Opening a folder waits here, after the backend has moved and before the view is told. */
-			held: new Promise<void>((resolve) => (open = resolve)),
-			letGo: () => open(),
-			refuses: false,
-		};
-		rpcHandler = async (method, args) => {
-			side.calls.push(method);
-			if (method === "settings") return { effective: DEFAULT_SETTINGS, user: {}, workspace: {} };
-			if (method === "themes") return [];
-			if (method === "info") return { app: "0.1.0", selftest: true };
-			if (method === "lspState") return { state: "stopped" };
-			if (method === "saveSettings") {
-				side.saves.push({ into: side.root, patch: args[1] });
-				return DEFAULT_SETTINGS;
-			}
-			if (method === "openFolder") {
-				if (!side.refuses) side.root = String(args[0]);
-				await side.held;
-				if (side.refuses) throw new Error("the folder could not be opened");
-				return { root: side.root, name: side.root.slice(1) };
-			}
-			return null;
-		};
-		return side;
-	};
-	/** What App.tsx asks for when the layout has changed: a save for this folder, a moment from now. */
-	const keepLayout = (root: string, after: number) => keepForFolder(root, () => backend.saveSettings("workspace", { layout }), after);
-
-	test("it is written before the backend is sent to the other folder, into the folder it was made in", async () => {
-		const side = backendSide();
-		keepLayout("/ws", 30);
-		const opening = openFolder("/other");
-		await until(() => side.calls.includes("openFolder"));
-		// The backend is in /other and the view has not heard yet: the gap the save used to be sent in, by its timer.
-		expect(side.root).toBe("/other");
-		expect(snapshot(state).workspace?.root).toBe("/ws");
-		await tick(60);
-		side.letGo();
-		await opening;
-		flush();
-		await tick(60);
-		expect(snapshot(state).workspace?.root).toBe("/other");
-		// Once, and into /ws: never into the folder that was being opened.
-		expect(side.saves).toEqual([{ into: "/ws", patch: { layout } }]);
-		expect(side.calls.indexOf("saveSettings")).toBeLessThan(side.calls.indexOf("openFolder"));
-	});
-
-	test("one that comes due while a folder is being opened waits, and is dropped when that folder opens", async () => {
-		const side = backendSide();
-		const opening = openFolder("/other");
-		await until(() => side.calls.includes("openFolder"));
-		keepLayout("/ws", 5);
-		await tick(40);
-		expect(side.saves).toEqual([]);
-		side.letGo();
-		await opening;
-		flush();
-		await tick(40);
-		expect(snapshot(state).workspace?.root).toBe("/other");
-		expect(side.saves).toEqual([]);
-	});
-
-	test("one that waited is written after all when the opening is called off, into its own folder", async () => {
-		const side = backendSide();
-		side.refuses = true;
-		const opening = openFolder("/other");
-		await until(() => side.calls.includes("openFolder"));
-		keepLayout("/ws", 5);
-		await tick(40);
-		expect(side.saves).toEqual([]);
-		side.letGo();
-		await opening;
-		flush();
-		await until(() => side.saves.length === 1);
-		expect(snapshot(state).workspace?.root).toBe("/ws");
-		expect(side.saves).toEqual([{ into: "/ws", patch: { layout } }]);
-	});
-
-	test("with no folder being opened it is written when it is due, once; called off, or made for another folder, never", async () => {
-		const side = backendSide();
-		keepLayout("/ws", 5);
-		const off = keepLayout("/ws", 5);
-		off();
-		keepLayout("/elsewhere", 5);
-		await tick(40);
-		expect(side.saves).toEqual([{ into: "/ws", patch: { layout } }]);
-	});
-
-	test("App.tsx / shellEffects.ts keeps the layout through it, with no timer of its own (source only: the window needs a DOM)", () => {
-		const appSrc = readSrc("src/view/App.tsx");
-		expect(appSrc).toContain("useLayoutPersistence(");
-		const effectsSrc = readSrc("src/view/shellEffects.ts");
-		const start = effectsSrc.indexOf("export function useLayoutPersistence(");
-		expect(start).toBeGreaterThan(-1);
-		const persistence = effectsSrc.slice(start);
-		expect(persistence).toContain("return keepForFolder(targetRoot, () =>");
-		expect(persistence).toContain('backend.saveSettings("workspace", { layout: JSON.parse(layout) }).then(');
-		expect(persistence).not.toContain("setTimeout(");
 	});
 });
 
@@ -1165,6 +1044,14 @@ describe("View core — a settings save that fails, with the disk unreadable aft
 		flush();
 		expect(snapshot(state).settings.keys).toEqual({ save: "ctrl+d" });
 		expect(notices().some((text) => text.includes("could not be read back"))).toBe(false);
+	});
+
+	test("where a colleague's panels stand, in the project's settings file, is not where this person's do", async () => {
+		const effective = { ...settingsWith({}), layout: { ...DEFAULT_SETTINGS.layout, left: false, leftWidth: 777, dock: { git: "right" } } };
+		rpcHandler = (method) => (method === "settings" ? { effective, user: {}, workspace: {} } : method === "themes" ? [] : null);
+		await loadSettings(true);
+		flush();
+		expect(snapshot(state).settings.layout).toEqual(DEFAULT_SETTINGS.layout);
 	});
 
 	test("the layout on screen is the view's own, and is not put back with the rest", async () => {

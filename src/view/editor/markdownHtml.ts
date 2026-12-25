@@ -1,5 +1,6 @@
 // What is done to Markdown's HTML after it is cleaned, wherever it is shown:
 // a document in the reading view, a reply in the Agent panel.
+import { Marked } from "marked";
 import { appMade } from "./appMade";
 import DOMPurify from "dompurify";
 import { csvRow } from "../../shared/csv";
@@ -12,6 +13,18 @@ import { baseName, dirName, isInside, resolvePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
 import { isLikelyHexColorTag } from "../../shared/tags";
 import { ticketMatcher } from "../../shared/ticketRefs";
+
+/**
+ * The box of a task in a list, drawn. The Markdown renderer writes `- [ ] step` and `- [x] done` with an `<input>`,
+ * and a reply may hold no input of any kind (FORBIDDEN): the sanitiser took the box out and left a plain bullet,
+ * done or not, while the panel's own starter asks the model for a checklist. So the box is not an input at all. It
+ * is an empty span the stylesheet draws (`.task-box`), which cannot be ticked, focused or sent anywhere: a reply
+ * is not a form. An `<input>` that a reply writes itself, a checkbox among them, is refused as it was.
+ */
+const taskBox = (checked: boolean) => `<span class="task-box${checked ? " checked" : ""}" role="img" aria-label="${checked ? "Done" : "Not done"}"></span> `;
+
+/** The renderer of text that is only looked at (a reply, a comparison): the one every other view uses, but for the box of a task. */
+export const drawnMarkdown = new Marked({ renderer: { checkbox: ({ checked }) => taskBox(Boolean(checked)) } });
 
 type KatexModule = typeof import("katex").default;
 

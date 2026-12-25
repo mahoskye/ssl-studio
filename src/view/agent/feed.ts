@@ -1,0 +1,89 @@
+// What the conversation shows of a turn, kept free of the DOM: what the agent wrote and changed stands in it, what it
+// looked at and thought is folded into one line each (ADR 0082).
+import type { Entry } from "./store";
+
+/** What a step of the agent was. A step that changed something is always seen; the others fold. */
+export type StepKind = "read" | "check" | "search" | "reference" | "tool" | "change";
+const KINDS: readonly StepKind[] = ["read", "check", "search", "reference", "tool", "change"];
+
+/** Which step a note of the conversation is. Kept in the note's `meta`, so a conversation opened again folds as it did. */
+export const stepOf = (entry: Pick<Entry, "role" | "meta">): StepKind | undefined => (entry.role === "note" ? KINDS.find((kind) => entry.meta === `step:${kind}`) : undefined);
+
+export type FeedRow =
+	| { id: string; kind: "entry"; entry: Entry }
+	/** `live`: the agent is still at it, and the last of them is what it does now. */
+	| { id: string; kind: "looked"; steps: Entry[]; live: boolean }
+	| { id: string; kind: "thought"; thoughts: string[]; live: boolean };
+
+const written = (entry: Entry) => entry.role === "agent" && Boolean(entry.text.trim() || (!entry.streaming && !entry.reasoning?.trim()));
+/** Whether an entry belongs to the stretch of work it stands in. What was asked, answered or went wrong ends one. */
+export const isWork = (entry: Entry) => Boolean(stepOf(entry)) || (entry.role === "agent" && !written(entry));
+
+/**
+ * The rows of the conversation. Between two things that were written, what the agent did is one stretch: a line for its
+ * thoughts, a line for what it looked at, and the files it changed, whatever order they came in. An agent that changes
+ * and checks by turns would otherwise still fill the panel.
+ */
+export function feedOf(entries: readonly Entry[], busy: boolean): FeedRow[] {
+	const rows: FeedRow[] = [];
+	let thoughts: string[] = [];
+	let looked: Entry[] = [];
+	let changed: Entry[] = [];
+	let first = 0;
+	let thinking = false;
+	let looking = false;
+	const close = (last: boolean) => {
+		if (thoughts.length) rows.push({ id: `thought:${first}`, kind: "thought", thoughts, live: thinking });
+		if (looked.length) rows.push({ id: `looked:${looked[0]!.id}`, kind: "looked", steps: looked, live: busy && last && looking });
+		for (const entry of changed) rows.push({ id: `entry:${entry.id}`, kind: "entry", entry });
+		[thoughts, looked, changed, first, thinking, looking] = [[], [], [], 0, false, false];
+	};
+	for (const entry of entries) {
+		const thought = entry.role === "agent" ? entry.reasoning?.trim() : "";
+		if (thought) {
+			first ||= entry.id;
+			thoughts.push(thought);
+			thinking = Boolean(entry.streaming) && !entry.text.trim();
+		}
+		const step = stepOf(entry);
+		looking = Boolean(step) && step !== "change";
+		if (step === "change") changed.push(entry);
+		else if (step) looked.push(entry);
+		else if (!isWork(entry)) {
+			close(false);
+			rows.push({ id: `entry:${entry.id}`, kind: "entry", entry });
+		}
+	}
+	close(true);
+	return rows;
+}
+
+/** A question as it was typed, and what went with it, which the conversation keeps in brackets behind it. */
+export function questionParts(text: string): { asked: string; withIt: string } {
+	const found = /(?:\s{2}\([^)]*\))+\s*$/.exec(text);
+	if (!found) return { asked: text, withIt: "" };
+	const withIt = found[0].trim().replace(/^\(|\)$/g, "").replace(/\)\s{2}\(/g, "; ");
+	return { asked: text.slice(0, found.index), withIt: withIt.charAt(0).toUpperCase() + withIt.slice(1) };
+}
+
+const times = (n: number) => (n === 1 ? "once" : n === 2 ? "twice" : `${n} times`);
+const files = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
+
+/** What a run of steps comes to: "Read 3 files, checked 1 file, searched twice". One step says itself. */
+export function lookedSaid(steps: readonly Pick<Entry, "role" | "meta" | "text">[]): string {
+	if (steps.length === 1) return steps[0]!.text;
+	const of = (kind: StepKind) => steps.filter((step) => stepOf(step) === kind).map((step) => step.text);
+	// A file read in three parts is one file.
+	const different = (texts: string[]) => new Set(texts.map((text) => text.replace(/, lines \d+-\d+$/, ""))).size;
+	const [read, checked, sought, reference, tools] = [of("read"), of("check"), of("search"), of("reference"), of("tool")];
+	const said = [
+		read.length ? `read ${files(different(read))}` : "",
+		checked.length ? `checked ${files(different(checked))}` : "",
+		sought.length ? `searched ${times(sought.length)}` : "",
+		reference.length ? `looked in the reference ${times(reference.length)}` : "",
+		tools.length ? `ran ${tools.length} ${tools.length === 1 ? "tool" : "tools"}` : "",
+	]
+		.filter(Boolean)
+		.join(", ");
+	return said.charAt(0).toUpperCase() + said.slice(1);
+}

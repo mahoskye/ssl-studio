@@ -12,6 +12,7 @@ import {
 	smartListBackspace,
 	smartListIndent,
 	toggleCheckboxLine,
+	toggleCheckboxLines,
 	toggleInlineWrap,
 	withImageWidth,
 } from "../src/shared/markdownEdit";
@@ -65,6 +66,15 @@ describe("Obsidian checkbox cycling (Ctrl+L)", () => {
 		expect(toggleCheckboxLine("- [ ] Task")).toBe("- [x] Task");
 		expect(toggleCheckboxLine("- [x] Task")).toBe("- [ ] Task");
 		expect(toggleCheckboxLine("> - [ ] Quoted task")).toBe("> - [x] Quoted task");
+	});
+
+	test("over several lines only the tasks change, and all to the same", () => {
+		expect(toggleCheckboxLines(["## Done", "", "- [ ] one", "- [x] two", "Words"])).toEqual(["## Done", "", "- [x] one", "- [x] two", "Words"]);
+		expect(toggleCheckboxLines(["- [x] one", "", "> - [X] two"])).toEqual(["- [ ] one", "", "> - [ ] two"]);
+	});
+
+	test("lines without a task become tasks, but no heading and no empty line", () => {
+		expect(toggleCheckboxLines(["## To do", "", "- one", "two", "> ", "#tag"])).toEqual(["## To do", "", "- [ ] one", "- [ ] two", "> ", "- [ ] #tag"]);
 	});
 });
 

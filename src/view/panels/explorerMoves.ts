@@ -3,13 +3,42 @@
 // panel asks here before it touches a file.
 import { baseName, dirName, isInside } from "../../shared/paths";
 
-/**
- * What was cut or copied in the tree. `offered` is its path as the system's clipboard has it, once it is there:
- * as long as that is what the clipboard holds, nothing was copied elsewhere since.
- */
-export type Clip = { path: string; kind: "file" | "dir"; cut: boolean; offered?: string };
+const samePath = (a: string, b: string) => isInside(a, b) && isInside(b, a);
 
 export type OutsideFile = { path: string; kind: "file" | "dir" };
+
+/**
+ * What was cut or copied in the tree: one thing, and `more` that were chosen with it. `offered` are their paths
+ * as the system's clipboard has them, once they are there: as long as those are what the clipboard holds, nothing was
+ * copied elsewhere since.
+ */
+export type Clip = OutsideFile & { more?: OutsideFile[]; cut: boolean; offered?: string[] };
+
+export const clipItems = ({ path, kind, more }: Clip): OutsideFile[] => [{ path, kind }, ...(more ?? [])];
+
+/** What is held once each path is looked at again: another path where it moved, null where it is gone. The same object when nothing changed. */
+export function clipFollows(held: Clip | null, now: (path: string) => string | null): Clip | null {
+	if (!held) return null;
+	const was = clipItems(held);
+	const items = was.flatMap((item) => {
+		const path = now(item.path);
+		return path === null ? [] : [{ path, kind: item.kind }];
+	});
+	if (items.length === was.length && items.every((item, i) => item.path === was[i]!.path)) return held;
+	const [first, ...more] = items;
+	if (!first) return null;
+	const { more: _was, ...rest } = held;
+	return { ...rest, ...first, ...(more.length ? { more } : {}) };
+}
+
+/** Several chosen things without those that lie in another of them: a folder goes with what is in it. */
+export const outermost = <T extends { path: string }>(chosen: readonly T[]): T[] => chosen.filter((one) => !chosen.some((other) => other !== one && isInside(other.path, one.path)));
+
+/** "3 files", "2 folders", "4 files and folders". */
+export function countSaid(chosen: readonly { kind: "file" | "dir" }[]): string {
+	const folders = chosen.filter((one) => one.kind === "dir").length;
+	return `${chosen.length} ${!folders ? "files" : folders === chosen.length ? "folders" : "files and folders"}`;
+}
 
 /**
  * What a paste is of: the files the system's clipboard holds, or null for what was cut or copied here. What was copied
@@ -19,7 +48,9 @@ export function pastedFromOutside(held: Clip | null, outside: OutsideFile[] | nu
 	if (!outside?.length) return null;
 	if (!held) return outside;
 	if (!held.offered) return null;
-	return outside.length === 1 && outside[0]!.path === held.offered ? null : outside;
+	// What was moved, renamed or thrown away here since is no longer found by the name it was offered under.
+	const still = clipItems(held).filter((item) => held.offered!.some((path) => samePath(path, item.path)));
+	return outside.length >= still.length && outside.every((file) => held.offered!.includes(file.path)) ? null : outside;
 }
 
 /** The folder a paste or a drop goes into: the row itself when it is a folder, else the folder it is in. */
@@ -41,7 +72,6 @@ export function copyName(name: string, taken: (name: string) => boolean, kind: "
 	}
 }
 
-const samePath = (a: string, b: string) => isInside(a, b) && isInside(b, a);
 const rootsOf = (root: string | readonly string[]) => (typeof root === "string" ? [root] : root);
 
 /** Why something cannot be moved into a folder, or "" when it can. */

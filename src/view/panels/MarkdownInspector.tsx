@@ -27,7 +27,7 @@ import {
 import { findHeadingLine } from "../../shared/markdownEdit";
 import { docByName, linkedFrom, namedLink, nameFor } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
-import { DOC_FOLDERS, docsExportCapabilities, isCatalog, registryTitle, statusChoices, toneOf } from "../../shared/projectDocs";
+import { DOC_FOLDERS, docsExportCapabilities, isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import { rowsLine } from "../../shared/registryTickets";
 import { filterSchemaUsageGroups, groupSchemaUsages, type SchemaUsageCategory } from "../../shared/schemaIndex";
 import { tagSearchPattern, workspaceTags } from "../../shared/tags";
@@ -65,7 +65,7 @@ import { gitStatus } from "../git";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
 import { FilterBox, filterToggle } from "../FilterBox";
-import { docs, isMarkdown } from "../project";
+import { docs, isMarkdown, statusesFor } from "../project";
 import {
 	addRegistryRowForTicket,
 	closeoutTicket,
@@ -1154,6 +1154,15 @@ export function MarkdownInspector() {
 	const go = (target: { file?: string; web?: string }) =>
 		target.web ? void window.open(target.web, "_blank", "noopener") : target.file ? void openFile(target.file) : undefined;
 
+	/** The status is picked from the same list the command and the Docs panel open. */
+	const changeStatus = async () => {
+		const at = path();
+		const picked = await pickValueForProperty("status");
+		if (!picked || path() !== at || picked.toLowerCase() === one(front().values.status).toLowerCase()) return;
+		await setStatus(at, picked);
+		focusStatus();
+	};
+
 	const isListProperty = (key: string) => {
 		const lower = key.toLowerCase();
 		const vals = front().values;
@@ -1166,7 +1175,7 @@ export function MarkdownInspector() {
 		const all = docs().filter((d) => d.exists && !isCatalog(d));
 		const CUSTOM = "__custom__";
 		if (key === "status") {
-			const choices = statusChoices(listed());
+			const choices = statusesFor(listed());
 			const curStatus = one(front().values.status).toLowerCase();
 			return await quickPick<string>({
 				title: "Choose status",
@@ -1819,23 +1828,18 @@ export function MarkdownInspector() {
 														</Show>
 													}
 												>
-													<Menu
-														floating
-														class="md-status"
-														label={`Status: ${value}. Change it`}
-														title="Change the status"
-														items={() =>
-															statusChoices(listed()).map((status) => ({
-																label: status,
-																disabled: status.toLowerCase() === value.toLowerCase(),
-																why: "It is this already",
-																run: () => void setStatus(path(), status).then(focusStatus),
-															}))
-														}
-													>
-														<span class={`doc-status tone-${toneOf(value)}`}>{value}</span>
-														<Icon name="chevron-down" />
-													</Menu>
+													<span class="md-status">
+														<button
+															type="button"
+															aria-label={`Status: ${value}. Change it`}
+															aria-haspopup="dialog"
+															title="Change the status"
+															onClick={() => void changeStatus()}
+														>
+															<span class={`doc-status tone-${toneOf(value)}`}>{value}</span>
+															<Icon name="chevron-down" />
+														</button>
+													</span>
 												</Show>
 											}
 										>

@@ -175,6 +175,21 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-23` | Release exports | Calls are named | What a release calls and does not hold is a warning; nothing is added (ADR 0065). |
 | `2026-12-23` | Ticket import | Names by setting | `importCommentNames`, off, writes who made a comment beside its time (ADR 0066). |
 | `2026-12-24` | List of documents | Waited for quiet | While files kept changing, a document that was there did not show in Docs. |
+| 2026-12-25 | Words for a status | Ours only | The project's own words are offered, and what the app sets is written in them. |
+| 2026-12-25 | SQL comments | Dropped | What a DBA wrote of a table or a column stands in the document made from it. |
+| 2026-12-25 | Related tickets | "related: (both)" | A relation is said in words: blocks, waits for, related. |
+| 2026-12-25 | `#word` in imports | Became a tag | It is escaped: a word behind `#` in another system's text is no tag here. |
+| 2026-12-25 | Marked done | Jumped away | A ticket keeps its place while the pointer is on the list (ADR 0084). |
+| 2026-12-25 | Missing index | Told in Docs | Only an index that is out of date is; that a folder has none is in Health (ADR 0031). |
+| 2026-12-25 | New script | Name of a file | `Category.Name` makes the script in its category's folder. |
+| 2026-12-25 | Closing a ticket | Always all passed | What it says of readiness is so: what stands in the way, or what is worth knowing. |
+| 2026-12-25 | New document | Cursor on its title | The cursor stands under the heading. |
+| 2026-12-25 | Source of tables | Said at each table | It is said once, above the first. |
+| 2026-12-25 | SQL in front | Folder to look in | The file in front is offered first, wherever it lies. |
+| 2026-12-25 | Release notes | All SQL applied | They name the files that change the database, and none that only add rows (ADR 0065). |
+| 2026-12-25 | Before it goes out | How many things | The notice says which things to look at. |
+| 2026-12-25 | In review | Beside in progress | A project's own `in review` no longer takes `in progress` off the list of statuses. |
+| 2026-12-25 | Imported code | Stays as it was | Code in a quote, a list or by its indent, and addresses, gain no backslash and no fence. |
 
 ---
 

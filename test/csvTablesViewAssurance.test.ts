@@ -45,6 +45,7 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 	const menuSrc = readSrc("src/view/MenuBar.tsx");
 	const styleCss = readSrc("src/view/style.css");
 	const extraCss = readSrc("src/view/editor/tableViewExtra.css");
+	const findCss = readSrc("src/view/editor/findBar.css");
 
 	test("[B1][REQ-12][KNOB-02][CTR-12][ERR-07] CsvFormatDialog and disableColumnBadgeSetting respect isWorkspaceSettingsReadOnly and verify saveSetting() succeeded", () => {
 		expect(fmtSrc).toContain("isWorkspaceSettingsReadOnly");
@@ -349,7 +350,7 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 		expect(styleCss).toMatch(/\.table-filter-sort-btns \.icon-btn\.active\s*\{[^}]*color:\s*var\(--strong-fg\)/);
 		expect(styleCss).not.toMatch(/\.table-filter-item\.zero\s*\{[^}]*opacity:\s*\.58/);
 		expect(styleCss).toMatch(/\.table-filter-item\.zero \.table-filter-val\s*\{[^}]*color:\s*var\(--muted\)/);
-		expect(extraCss).toMatch(/\.table-find-toggle\[aria-pressed="true"\]\s*\{[^}]*color:\s*var\(--strong-fg\)/);
+		expect(findCss).toMatch(/\.table-find-toggle\[aria-pressed="true"\]\s*\{[^}]*color:\s*var\(--strong-fg\)/);
 		expect(extraCss).toMatch(/\.table-cell-picker \.doc-status\s*\{[^}]*background:\s*var\(--side-bg\)/);
 		expect(extraCss).toContain("tr:is(:hover, .row-selected, .row-current, .row-revealed)");
 		expect(extraCss).toContain("td:is(.cell-in-range, .cell-selected, .cell-find-match, .cell-find-current, .cell-fill-target)");
@@ -779,6 +780,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		const noopProxy = (extra: Record<string, any> = {}) =>
 			new Proxy(extra, { get: (target, prop) => (prop in target ? target[prop as any] : () => ({ dispose() {} })) });
 		mock.module(resolve(ROOT, "src/view/editor/tableViewExtra.css"), () => ({}));
+		mock.module(resolve(ROOT, "src/view/editor/findBar.css"), () => ({}));
 		mock.module(`${resolve(ROOT, "src/view/editor/markdownLive.worker.ts")}?worker`, () => ({ default: class {} }));
 		mock.module("monaco-editor/editor/editor.worker?worker", () => ({ default: class {} }));
 		mock.module("monaco-editor/features/register.all", () => ({}));

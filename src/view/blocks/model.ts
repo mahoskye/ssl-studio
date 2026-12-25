@@ -493,6 +493,28 @@ export function procedureGroups(children: Node[]): Node[][] {
 	return groups;
 }
 
+/** What a node is in, and the procedure whose card it is drawn on when it is not that procedure itself. */
+export type NodePlace = { parent: Node; group: Node[]; owner: Node | null };
+
+/**
+ * The place of every node of a tree, found in one walk. The view asks for places for each row it draws: looked up
+ * by a walk of its own each time, a script of 6,000 lines held the window for minutes.
+ */
+export function nodePlaces(root: Node): Map<Node, NodePlace> {
+	const places = new Map<Node, NodePlace>();
+	const walk = (parent: Node) => {
+		for (const group of procedureGroups(parent.children)) {
+			const last = group.at(-1)!;
+			for (const child of group) {
+				places.set(child, { parent, group, owner: child !== last && last.kind === "procedure" ? last : null });
+				walk(child);
+			}
+		}
+	};
+	walk(root);
+	return places;
+}
+
 /**
  * Gives every block that can be folded the name its fold is remembered by. The name is the block's place in the
  * structure, never the line it starts on: remembered by line, a fold sat on whichever block had come to start

@@ -32,7 +32,7 @@ import { Modal, modalOpen } from "../modal";
 import { noteCursor } from "../navigation";
 import {
 	activeMarkdownTab,
-	computeMinimalTextChange,
+	computeMinimalTextChange, placeAfter,
 	formatCompactHeaderMeta,
 	markdownLinksSummary,
 	markdownYamlEditorOpen,
@@ -68,7 +68,7 @@ import {
 import { shouldPreserveExternalFocusOnMount } from "../shellEffects";
 import { createWithText, insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate } from "../templater";
 import { themeVersion } from "../themes/themes";
-import { liveCodeHighlightPlugin } from "./cmCodeHighlight";
+import { liveCodeHighlightPlugin, textStart } from "./cmCodeHighlight";
 import { cmMarkdownCompletion } from "./cmCompletion";
 import {
 	activeTableAtCursor,
@@ -554,6 +554,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			pointerIndex,
 		});
 		if (active === null) return clearDimmed();
+		// On the empty lines above the first text nothing has been read yet: the whole page would be grey.
+		if (units.slice(0, active + 1).every((el) => el.classList.contains("cm-line") && !el.textContent?.trim())) return clearDimmed();
 
 		const nextDimmed = new Set<HTMLElement>();
 		// Reconcile directly against each element's real DOM classList because CM6 resets
@@ -1766,9 +1768,13 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							const userMoved = update.transactions.some((tr) => tr.isUserEvent("select") || tr.isUserEvent("input") || tr.isUserEvent("delete"));
 							syncCursorState(update.view, userMoved);
 							queueMicrotask(() => updateTableHud(update.view));
+							// At the start of the text the page is at its top, with the ticket and its status above the text.
+							const { head, empty } = update.state.selection.main;
+							if (userMoved && update.selectionSet && empty && head <= textStart(update.state)) requestAnimationFrame(() => hostEl?.scrollTo({ top: 0 }));
 						}
-						scheduleReadAssist();
 					}
+					// After any change of the view: a line drawn anew (a mark of git's, a name that became a link) has lost its shade.
+					scheduleReadAssist();
 					if (update.docChanged) {
 						queueMicrotask(() => {
 							updateOutlineScrollspy();
@@ -1856,11 +1862,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			syncingFromModel = true;
 			try {
 				const main = cmView.state.selection.main;
+				// The cursor stays with the text it stands in, not at its number: a shorter status above moved it into the title.
 				cmView.dispatch({
 					changes: { from: diff.start, to: diff.endPrev, insert: diff.insert },
-					selection: applyingHistory
-						? EditorSelection.cursor(nextEnd)
-						: EditorSelection.range(Math.min(main.anchor, next.length), Math.min(main.head, next.length)),
+					selection: applyingHistory ? EditorSelection.cursor(nextEnd) : EditorSelection.range(placeAfter(main.anchor, diff), placeAfter(main.head, diff)),
 					scrollIntoView: applyingHistory,
 					annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false)],
 				});

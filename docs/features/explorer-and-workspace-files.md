@@ -189,6 +189,13 @@ Append-only log of changes from the initial living spec.
 | `2026-12-23` | Win access kept | Plain rename | A save took away the access somebody had given to the file (ADR 0071). |
 | `2026-12-24` | System clipboard | The app's own clip | Files are copied to and from the system's file manager (ADR 0021). |
 | `2026-12-24` | Hard links on macOS | System's real path | macOS may name a file by its other name: a save then brought back a folder just moved. |
+| `2026-12-25` | Cut, then renamed | Pasted as a copy | A cut of several files stays a cut when one is renamed or thrown away before the paste. |
+| `2026-12-25` | Several rows | One row at a time | `Shift` and `Ctrl` choose several; cut, copy, paste, drag and trash take all (ADR 0084). |
+| `2026-12-25` | File in front | Tree stayed shut | The tree opens to it, unless `explorerFollowsFile` is off (ADR 0084). |
+| `2026-12-25` | New folder | Keyboard on button | The new folder has the keyboard, and what is made next goes into it. |
+| `2026-12-25` | Open editors | Sign at wrong end | A folder that begins with `_` or `.` is shown as it is written. |
+| `2026-12-25` | Keyboard comes in | On the first row | It lands on the file that is open. |
+| `2026-12-25` | Every row | `Ctrl+A` did nothing | `Ctrl+A` chooses all that is shown (ADR 0084). |
 
 ---
 

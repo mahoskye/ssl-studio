@@ -64,6 +64,7 @@ export const SETTINGS_SCHEMA: readonly SettingMeta[] = [
 	{ key: "codeFont", category: "appearance", label: "Code font", description: "Editor, Blocks, Tables and Output; empty uses the system monospace", scope: "any", keywords: ["font", "monospace", "family"] },
 	{ key: "readFont", category: "appearance", label: "Reading font", description: "Optional face for rendered Markdown Read view; empty matches the interface font", scope: "any", keywords: ["font", "serif", "markdown"] },
 	{ key: "menuBar", category: "appearance", label: "Menu bar", description: "File, Edit, Selection, View, Go, Run and Help across the top of the window", scope: "any", keywords: ["chrome", "top", "bar"] },
+	{ key: "explorerFollowsFile", category: "appearance", label: "Explorer follows the open file", description: "The Explorer's tree opens to the file in front, and shows it", scope: "any", keywords: ["explorer", "reveal", "tree", "auto"] },
 
 	// Editor
 	{ key: "formatOnSave", category: "editor", label: "Format changed lines on save", description: "Only the lines changed since the last save", scope: "any", keywords: ["format", "save", "prettier"] },

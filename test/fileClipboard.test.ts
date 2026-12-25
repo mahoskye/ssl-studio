@@ -46,7 +46,7 @@ describe("the forms a system writes", () => {
 
 describe("what a paste is of", () => {
 	const file = (path: string) => ({ path, kind: "file" as const });
-	const held = { path: "/ws/a.ssl", kind: "file" as const, cut: true, offered: "/ws/a.ssl" };
+	const held = { path: "/ws/a.ssl", kind: "file" as const, cut: true, offered: ["/ws/a.ssl"] };
 	test("[REQ-07] what was copied last, wherever that was", () => {
 		expect(pastedFromOutside(null, [file("/x/b.ssl")])).toEqual([file("/x/b.ssl")]);
 		expect(pastedFromOutside(held, [file("/x/b.ssl")])).toEqual([file("/x/b.ssl")]);

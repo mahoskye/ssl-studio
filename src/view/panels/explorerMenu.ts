@@ -78,6 +78,19 @@ export function menuFor(kind: "file" | "dir", path: string, root: string | reado
 	return kind === "dir" ? [NEW_FILE, NEW_FOLDER, ...own] : own;
 }
 
+/** The menu of several rows chosen together: what can be done to all of them at once. */
+export function menuForSeveral({ readOnly = false, canTrash = true }: { readOnly?: boolean; canTrash?: boolean }): MenuEntry[] {
+	const item = (value: Action, label: string = value, keys?: string, danger?: boolean): MenuEntry => ({ label, value, keys, danger });
+	return [
+		...(readOnly ? [] : [item(CUT, CUT, "Ctrl+X")]),
+		item(COPY, COPY, "Ctrl+C"),
+		"separator",
+		item(COPY_PATH, "Copy paths"),
+		item(COPY_RELATIVE, "Copy paths in the project"),
+		...(readOnly || !canTrash ? [] : (["separator", item(TRASH, TRASH, "Delete", true)] as MenuEntry[])),
+	];
+}
+
 /**
  * Sectioned Explorer context menu with dividers, a Copy path submenu,
  * shortcut hints, and isolated destructive actions.

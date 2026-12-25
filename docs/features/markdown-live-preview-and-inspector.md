@@ -166,6 +166,17 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-23` | Colors of samples | `REQ-05` | Samples in Read take the new colors when the theme changes. |
 | `2026-12-23` | Inline code | `REQ-09` | It has no key by default: ``Ctrl+` `` opens the terminal here too (ADR 0071). |
 | `2026-12-24` | Names two have | First kept its name | A link the app writes to one of two namesakes is always its path (ADR 0025). |
+| `2026-12-25` | Selected text | Lavender, unreadable | The selection has the theme's own colour also while the keyboard is in the document. |
+| `2026-12-25` | Find bar | CodeMirror's own | It counts, finds while typing, `Tab` goes on to Replace (ADR 0084). |
+| `2026-12-25` | Wrapped bullets | `REQ-02` | A line that goes on with an item stands under its text, as in Obsidian. |
+| `2026-12-25` | Changed lines | `REQ-02` | The bar stands in the margin: the text of a changed line does not move. |
+| `2026-12-25` | Table's buttons | `REQ-03` | They lie over the blank line above it; no empty strip is kept for them. |
+| `2026-12-25` | `Ctrl+End` in cell | `REQ-03` | `Ctrl+Home` and `Ctrl+End` go to the ends of the document (ADR 0084). |
+| `2026-12-25` | Status in Info | Typed as a text | It opens the same list as in the Docs panel. |
+| `2026-12-25` | Several tasks | Each one toggled | `Alt+C` over several lines ticks all or unticks all, and leaves other lines alone. |
+| `2026-12-25` | `Ctrl+Home` | Title half hidden | The page goes to its top, with what stands above the text. |
+| `2026-12-25` | Marker as written | Text moved by it | A list's number or bullet keeps its room: the text stays when the cursor comes. |
+| `2026-12-25` | Changed elsewhere | Kept its number | The cursor stays with its text when something else changes the document. |
 
 ---
 

@@ -8,13 +8,24 @@ export type BlocksBridgeHandle = {
 	readonly path: string;
 	insertText(text: string): boolean;
 	openFilter?: () => boolean;
+	/** Gives the view the keyboard: at once, or when its structure has been read. */
+	takeKeyboard?: () => void;
 };
+
+/** Whether nothing that is in use has the keyboard: nobody, the switch that led here, or the tab it is parked on when the view it was in goes. */
+export const keyboardIsFree = (at: Pick<Element, "tagName" | "closest" | "isConnected"> | null) => !at || !at.isConnected || at.tagName === "BODY" || Boolean(at.closest('.mode-switch, [role="tab"]'));
+
+/** Groups whose Blocks view is to have the keyboard, and is not there yet. */
+const keyboardFor = new Set<number>();
 
 const blocksHandles: Record<number, BlocksBridgeHandle | undefined> = {};
 const [blocksBridgeVersion, setBlocksBridgeVersion] = createSignal(0);
 
 export function registerBlocksView(group: number, handle: BlocksBridgeHandle | undefined) {
-	if (handle) blocksHandles[group] = handle;
+	if (handle) {
+		blocksHandles[group] = handle;
+		if (keyboardFor.delete(group)) handle.takeKeyboard?.();
+	}
 	else delete blocksHandles[group];
 	setBlocksBridgeVersion((v) => v + 1);
 }
@@ -25,6 +36,13 @@ export function unregisterBlocksView(group: number, handle: BlocksBridgeHandle):
 	delete blocksHandles[group];
 	setBlocksBridgeVersion((v) => v + 1);
 	return true;
+}
+
+/** Gives the keyboard to a group's Blocks view, now or as soon as it is there. */
+export function focusBlocks(group: number) {
+	const handle = blocksHandles[group];
+	if (handle) handle.takeKeyboard?.();
+	else keyboardFor.add(group);
 }
 
 /**

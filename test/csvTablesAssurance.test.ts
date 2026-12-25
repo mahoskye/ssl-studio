@@ -708,7 +708,7 @@ CREATE VIEW dbo.V_OPEN_SAMPLES AS SELECT SAMPLE_ID FROM dbo.SAMPLES WHERE STATUS
 
 		// Hand-written notes survive mergeSqlTablesIntoMarkdown
 		const withNote = `${md}\n## Hand-written notes\n\nKeep this operational note.\n`;
-		const merged = mergeSqlTablesIntoMarkdown(withNote, parsedTables, "schema/database/lims.sql");
+		const merged = mergeSqlTablesIntoMarkdown(withNote, parsedTables);
 		expect(merged.text).toContain("Keep this operational note.");
 
 		// Reverse SQL round-trips with zero drift

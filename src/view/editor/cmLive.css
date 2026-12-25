@@ -160,22 +160,24 @@
 	position: relative;
 }
 
-.cm-md-host .cm-line.cm-git-added {
-	--md-list-base: 8px;
-	box-shadow: inset 3px 0 0 var(--ok);
-	padding-left: 8px;
+/* The bar beside a line that differs from git stands in the margin: the text stays where it is in every other line. */
+.cm-md-host .cm-line:is(.cm-git-added, .cm-git-modified, .cm-git-removed)::before {
+	content: "";
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: -8px;
+	width: 3px;
+	background: var(--accent);
+	pointer-events: none;
 }
 
-.cm-md-host .cm-line.cm-git-modified {
-	--md-list-base: 8px;
-	box-shadow: inset 3px 0 0 var(--accent);
-	padding-left: 8px;
+.cm-md-host .cm-line.cm-git-added::before {
+	background: var(--ok);
 }
 
-.cm-md-host .cm-line.cm-git-removed {
-	--md-list-base: 8px;
-	box-shadow: inset 3px 0 0 var(--error);
-	padding-left: 8px;
+.cm-md-host .cm-line.cm-git-removed::before {
+	background: var(--error);
 }
 
 /* Mermaid diagrams rendered inline inside Live & Read views */
@@ -965,6 +967,30 @@
 	text-indent: calc(-1 * (var(--md-list-indent, 0em) + var(--md-list-hang, 1.5em)));
 }
 
+/* A line that goes on with an item starts under the item's text. */
+.cm-md-host .cm-line.cm-md-list-line.cm-md-list-more {
+	text-indent: 0;
+}
+.cm-md-host .cm-line.cm-md-list-line.cm-md-list-more.cm-md-list-raw {
+	text-indent: calc(-0.5 * var(--md-list-lead, 0ch));
+}
+
+/* The marker as it is written, in the room of the drawn one. */
+.cm-md-list-lead-raw,
+.cm-md-list-mark-raw {
+	display: inline-block;
+	box-sizing: border-box;
+	text-indent: 0;
+	white-space: pre;
+}
+.cm-md-list-lead-raw {
+	min-width: var(--md-list-indent, 0em);
+}
+.cm-md-list-mark-raw {
+	min-width: var(--md-list-hang, 1.5em);
+	text-align: right;
+}
+
 /* Reset inherited negative text-indent on inline-block/inline-flex list widgets & pills. */
 .cm-md-host .cm-line.cm-md-list-line :is(.cm-md-bullet, .cm-md-check-slot, .cm-md-ol-num, .cm-md-tag, .cm-md-math-inline, .cm-md-image-wrap) {
 	text-indent: 0;
@@ -1172,6 +1198,7 @@
 
 /* Interactive Live Table Grid & Read-mode Table Widget (ADR 0028). */
 .cm-md-table-wrap {
+	position: relative;
 	margin: 10px 0 6px;
 	max-width: 100%;
 	border-radius: var(--radius-md);
@@ -2543,14 +2570,6 @@
 	color: var(--editor-muted, var(--muted));
 }
 
-/* Read-only Markdown Find bar: hide Replace inputs/buttons so Ctrl+F stays a crisp Find-only bar. */
-.cm-md-read .cm-search input[name="replace"],
-.cm-md-read .cm-search button[name="replace"],
-.cm-md-read .cm-search button[name="replaceAll"],
-.cm-md-read .cm-search br {
-	display: none !important;
-}
-
 /* Minimal action strip shown on Markdown docs without YAML frontmatter (README, STATE, plain notes). */
 .cm-md-doc-bar {
 	display: flex;
@@ -2992,13 +3011,18 @@
 
 /* Quiet top hover toolbar on Live & Read Markdown tables */
 .cm-tbl-hover-bar {
+	/* Over the blank line above the table: in the flow it left an empty strip above every table. */
+	position: absolute;
+	right: 0;
+	bottom: calc(100% - 6px);
+	z-index: 2;
+	pointer-events: none;
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
 	justify-content: flex-end;
 	gap: 3px;
 	min-height: 22px;
-	margin-bottom: 4px;
 	font-family: var(--ui-font);
 	font-size: var(--text-xs);
 	opacity: 0;
@@ -3010,6 +3034,7 @@
 .cm-md-table-card[data-editing="true"] .cm-tbl-hover-bar,
 .cm-md-table-card[data-has-range="true"] .cm-tbl-hover-bar {
 	opacity: 1;
+	pointer-events: auto;
 }
 
 .cm-tbl-qbtn {

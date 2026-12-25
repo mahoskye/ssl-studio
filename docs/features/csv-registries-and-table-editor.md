@@ -146,6 +146,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-14 | Cycle 3 C3-1..C3-10 | Ratcheted IME, epoch reset, __proto__, ER label, RO edit/scope, Cmd+, UNC, MD/TSV & TSV outline. |
 | 2026-12-14 | Confirm C3-11 (A) | Confirmed verbatim RFC 4180 TableView export/copy (ADR 0002); CWE-1236 stays in docExport.ts. |
 | 2026-12-23 | `Tab` and `Enter` | `Tab` goes from cell to cell, `Enter` then to the first column typed in (ADR 0070). |
+| 2026-12-25 | `F2` in a cell | The cursor is at the end of its text, as in Excel; it had all of it selected. |
 
 ---
 

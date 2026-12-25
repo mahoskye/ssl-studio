@@ -39,7 +39,7 @@ const same = (a: string | undefined, b: string | undefined) => Boolean(a && b &&
  * counts as under way. Finished tickets beyond a few are left out unless
  * `all` asks for them, and counted. Archived tickets live in `archived`.
  */
-export function workList(files: readonly DocFile[], _root: string | undefined | null, options: { all?: boolean; sort?: WorkSort } = {}): WorkList {
+export function workList(files: readonly DocFile[], _root: string | undefined | null, options: { all?: boolean; sort?: WorkSort; /** What a ticket's status counts as for its place in the list, where that is not what it is now. */ statusFor?: (ticket: DocFile) => string | undefined } = {}): WorkList {
 	const real = files.filter((file) => file.exists && !isCatalog(file));
 	const allTickets = real.filter((file) => file.group === "tickets");
 	const tickets = allTickets.filter((file) => !isArchivedTicket(file));
@@ -124,7 +124,7 @@ export function workList(files: readonly DocFile[], _root: string | undefined | 
 	const rank = (ticket: DocFile, depth = 0): number => {
 		const cached = rankMemo.get(ticket);
 		if (cached !== undefined) return cached;
-		let min = ORDER[toneOf(ticket.status)];
+		let min = ORDER[toneOf(options.statusFor ? options.statusFor(ticket) : ticket.status)];
 		if (depth < 8) {
 			for (const child of childrenOf(ticket)) {
 				const r = rank(child, depth + 1);

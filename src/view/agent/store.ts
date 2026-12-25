@@ -17,6 +17,7 @@ import { backend, on } from "../backend";
 import { canonical, log, notify, onWorkspaceFullReset, saveSetting, state, workspaceKey } from "../state";
 import { choose } from "../dialogs";
 import { looksCut } from "../plan/assist";
+import { isWork, type StepKind } from "./feed";
 import { attempt, cutNote, decideModel, errorText, turnNote, Turns } from "./logic";
 
 export type EntryMeta = {
@@ -34,6 +35,7 @@ export type Entry = {
 	reasoning?: string;
 	sessionID?: string;
 	streaming?: boolean;
+	/** Which step of the agent a note is (feed.ts). */
 	meta?: string;
 	turn?: EntryMeta;
 };
@@ -55,6 +57,7 @@ export type SavedThread = {
 const MAX_THREADS = 5;
 const MAX_SQLITE_THREADS = 100;
 const MAX_THREAD_ENTRIES = 40;
+/** What a conversation holds, on screen and kept. A long turn of the agent is a hundred steps and more. */
 const MAX_SQLITE_ENTRIES = 500;
 export const MAX_SAVED_ENTRY_CHARS = 16_000;
 export const MAX_SAVED_THREADS_CHARS = 256_000;
@@ -396,6 +399,8 @@ type ActiveTurn = {
 	channel: "chat" | "automation";
 	meta?: EntryMeta;
 	streamedEntryId: number | null;
+	/** Why the app ended it, where the person did not. */
+	ended?: string;
 };
 /** Active in-flight turn binding metadata and stream state to its workspace + epoch. */
 let activeTurn: ActiveTurn | null = null;
@@ -659,7 +664,7 @@ const turns = new Turns((sessionID) => backend.agent("interrupt", [sessionID]));
 export function addEntry(entry: Omit<Entry, "id">) {
 	const id = nextEntry++;
 	setAgent((s) => {
-		s.entries = [...s.entries.slice(-199), { ...entry, id }];
+		s.entries = [...s.entries.slice(1 - MAX_SQLITE_ENTRIES), { ...entry, id }];
 	});
 	return id;
 }
@@ -1309,18 +1314,29 @@ const chatIsOut = () => activeTurn !== null && activeTurn.channel !== "automatio
 /** The turn that may work in the editors now: none once it is being stopped. Compared with what it was when a call came. */
 export const turnInEditors = (sessionID?: string): object | null => (chatIsOut() && !turns.stopping && (!sessionID || !activeTurn!.sessionID || activeTurn!.sessionID === sessionID) ? activeTurn : null);
 
-/** What the agent did in the editors, as a line of the conversation: what it writes after that stands below it. A line that `again` fits is one step further, not another line. */
-export function editorStep(text: string, again?: RegExp) {
+/**
+ * What the agent did in the editors, as a note of the conversation: what it writes after that stands below it. `was` is
+ * an earlier note that this one is one step further than: it is written over while nothing was said since. Gives the
+ * note's id.
+ */
+export function editorStep(text: string, kind: StepKind, was?: number): number | undefined {
 	if (!chatIsOut()) return;
-	const last = snapshot(agent).entries.at(-1);
-	if (again && last?.role === "note" && again.test(last.text)) {
+	if (was !== undefined && sameStretch(was)) {
 		setAgent((s) => {
-			s.entries.at(-1)!.text = text;
+			const hit = s.entries.find((e) => e.id === was);
+			if (hit) hit.text = text;
 		});
-		return;
+		return was;
 	}
 	if (activeTurn?.sessionID) finishStreaming(activeTurn.sessionID);
-	addEntry({ role: "note", text, ...(activeTurn?.sessionID ? { sessionID: activeTurn.sessionID } : {}) });
+	return addEntry({ role: "note", text, meta: `step:${kind}`, ...(activeTurn?.sessionID ? { sessionID: activeTurn.sessionID } : {}) });
+}
+
+/** Whether a note stands in the stretch of work that the conversation ends with. */
+export function sameStretch(id: number): boolean {
+	const entries = snapshot(agent).entries;
+	for (let i = entries.length - 1; i >= 0 && isWork(entries[i]!); i--) if (entries[i]!.id === id) return true;
+	return false;
 }
 
 const finishStreaming = (sid: string) => {
@@ -1449,7 +1465,7 @@ on("agent", ({ type, data }) => {
 		finishStreaming(eventSid);
 		// What the editor's own tools did is said by what did it (`editorStep`).
 		if (isEditorTool(toolNames.get(d?.id))) return;
-		addEntry({ role: "note", text: `tool: ${d?.input?.code ? "execute (code)" : (JSON.stringify(d?.input) ?? "").slice(0, 120)}`, sessionID: d?.sessionID });
+		addEntry({ role: "note", text: `tool: ${d?.input?.code ? "execute (code)" : (JSON.stringify(d?.input) ?? "").slice(0, 120)}`, meta: "step:tool", sessionID: d?.sessionID });
 	} else if (/^session\.execution\.(succeeded|failed|interrupted)$/.test(type)) {
 		finishStreaming(eventSid);
 		setAgent((s) => {
@@ -1806,7 +1822,8 @@ export async function ask(
 		])) as AgentReply;
 		if (!stillCurrent()) return null;
 
-		const outcome = reply.outcome === "interrupted" && turns.stopping ? "stopped by you" : reply.outcome;
+		const outcome = reply.outcome === "interrupted" && turns.stopping ? (turnState.ended ?? "stopped by you") : reply.outcome;
+		const stopped = outcome !== reply.outcome;
 		if (channel === "chat") {
 			if (turnState.streamedEntryId === null && typeof reply.text === "string" && (reply.text.length > 0 || Boolean(reply.reasoning))) {
 				addEntry({
@@ -1835,11 +1852,11 @@ export async function ask(
 			log(
 				`${options.show ?? options.title ?? "Automated agent turn"}: ${turnNote(outcome, reply)}`,
 				"agent",
-				reply.outcome !== "succeeded" && outcome !== "stopped by you" ? "error" : "info",
+				reply.outcome !== "succeeded" && !stopped ? "error" : "info",
 			);
 		}
 		// A turn that did not finish is kept in Output too: the conversation can be cleared, and the reason is what gets fixed.
-		if (channel === "chat" && reply.outcome !== "succeeded" && outcome !== "stopped by you") log(`agent turn ${reply.outcome}${reply.error ? `: ${reply.error}` : ""}`);
+		if (channel === "chat" && reply.outcome !== "succeeded" && !stopped) log(`agent turn ${reply.outcome}${reply.error ? `: ${reply.error}` : ""}`);
 		return reply;
 	} catch (e) {
 		const msg = errorText(e);
@@ -1885,6 +1902,13 @@ export async function ask(
 		}
 		if (stillCurrent() && channel === "chat") persistCurrentThread();
 	}
+}
+
+/** Ends the turn for a reason of the app's own, which the conversation gives where it would say "stopped by you". */
+export function endTurn(why: string) {
+	if (!activeTurn || turns.stopping) return;
+	activeTurn.ended = why;
+	void interrupt().catch(() => {});
 }
 
 /**

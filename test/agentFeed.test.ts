@@ -1,0 +1,66 @@
+// What the agent's conversation shows of a turn (src/view/agent/feed.ts, ADR 0082).
+import { describe, expect, test } from "bun:test";
+import { feedOf, lookedSaid, type StepKind } from "../src/view/agent/feed";
+import type { Entry } from "../src/view/agent/store";
+
+let id = 0;
+const step = (kind: StepKind, text: string): Entry => ({ id: ++id, role: "note", text, meta: `step:${kind}` });
+const thought = (reasoning: string, more: Partial<Entry> = {}): Entry => ({ id: ++id, role: "agent", text: "", reasoning, ...more });
+const said = (role: Entry["role"], text: string, more: Partial<Entry> = {}): Entry => ({ id: ++id, role, text, ...more });
+const shown = (entries: Entry[], busy = false) =>
+	feedOf(entries, busy).map((row) => (row.kind === "entry" ? `${row.entry.role}: ${row.entry.text}` : row.kind === "looked" ? `looked: ${lookedSaid(row.steps)}` : `thought: ${row.thoughts.join(" / ")}`));
+
+describe("the agent's conversation", () => {
+	test("a turn is its question, one line of thoughts, one of what it looked at, the files it changed and its answer", () => {
+		const turn = [
+			said("user", "Mend the price"),
+			thought("Where is it?"),
+			step("search", "Looked for “FindPrice”: 3 lines"),
+			step("read", "Read Billing/PriceLib.ssl, lines 1-80"),
+			step("read", "Read Billing/PriceLib.ssl, lines 81-140"),
+			thought("The date is today's."),
+			step("change", "Changed Billing/PriceLib.ssl  +1 −1"),
+			step("check", "Checked Billing/PriceLib.ssl"),
+			step("change", "Created tests/PriceLibTests.ssl  +40"),
+			step("check", "Checked tests/PriceLibTests.ssl"),
+			said("agent", "It compares with the order's date now."),
+		];
+		expect(shown(turn)).toEqual([
+			"user: Mend the price",
+			"thought: Where is it? / The date is today's.",
+			"looked: Read 1 file, checked 2 files, searched once",
+			"note: Changed Billing/PriceLib.ssl  +1 −1",
+			"note: Created tests/PriceLibTests.ssl  +40",
+			"agent: It compares with the order's date now.",
+		]);
+	});
+
+	test("ninety steps after the last change are one line, and none of them is lost", () => {
+		const steps = Array.from({ length: 90 }, (_, i) => step(i % 2 ? "check" : "read", `${i % 2 ? "Checked" : "Read"} Billing/PriceLib.ssl`));
+		const rows = feedOf([said("user", "Go"), ...steps], true);
+		expect(rows).toHaveLength(2);
+		expect(rows[1]).toMatchObject({ kind: "looked", live: true });
+		expect(rows[1]!.kind === "looked" && rows[1]!.steps).toHaveLength(90);
+	});
+
+	test("what went wrong and what the agent writes in between are never folded, and part one stretch from the next", () => {
+		expect(shown([step("read", "Read a.ssl"), said("agent", "Now the tests."), step("read", "Read b.ssl"), said("note", "failed: no answer")])).toEqual([
+			"looked: Read a.ssl",
+			"agent: Now the tests.",
+			"looked: Read b.ssl",
+			"note: failed: no answer",
+		]);
+	});
+
+	test("the thoughts of a reply stand above it, and thinking shows as such until the first word", () => {
+		const reply = thought("Hm.", { streaming: true });
+		expect(feedOf([reply], true)).toMatchObject([{ kind: "thought", live: true }]);
+		expect(feedOf([{ ...reply, text: "So:" }], true)).toMatchObject([{ kind: "thought", live: false }, { kind: "entry" }]);
+	});
+
+	test("a row keeps its place in the list while more is added to it, so that an opened line stays open", () => {
+		const turn = [said("user", "Go"), thought("A"), step("read", "Read a.ssl"), step("read", "Read b.ssl")];
+		const before = feedOf(turn, true).map((row) => row.id);
+		expect(feedOf([...turn, thought("B"), step("check", "Checked b.ssl")], true).map((row) => row.id)).toEqual(before);
+	});
+});

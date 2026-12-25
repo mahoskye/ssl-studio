@@ -62,6 +62,21 @@ export function typeAhead(labels: string[], current: number, typed: string): num
 	return -1;
 }
 
+/** How long typed letters are read as one word. */
+const TYPE_AHEAD_MS = 700;
+
+/** Reads letters typed one soon after another as one word: "do" is Done, and not a D and then an O. */
+export function typedWord(): (key: string) => string {
+	let typed = "";
+	let at = 0;
+	return (key) => {
+		const now = Date.now();
+		typed = now - at > TYPE_AHEAD_MS ? key : typed + key;
+		at = now;
+		return typed;
+	};
+}
+
 /**
  * The one row Tab stops on: the one that held the stop before, else the
  * selected row, else the first. -1 in an empty list.
@@ -112,3 +127,10 @@ export function foldedFrom(kept: string | null): string[] {
 
 /** The folded groups after one was shut or opened. */
 export const withFold = (folded: readonly string[], name: string, shut: boolean): string[] => (shut ? [...folded.filter((other) => other !== name), name] : folded.filter((other) => other !== name));
+
+/** The rows from one to another, as they stand in the list, whichever is above. */
+export function rowsBetween(keys: readonly string[], from: string, to: string): string[] {
+	const [a, b] = [keys.indexOf(from), keys.indexOf(to)];
+	if (b < 0) return [];
+	return a < 0 ? [to] : keys.slice(Math.min(a, b), Math.max(a, b) + 1);
+}

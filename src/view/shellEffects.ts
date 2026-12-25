@@ -2,11 +2,10 @@
 // so both App.tsx and isolated Solid 2.0.3 tests execute the exact same production logic
 // without pulling in all 30 workspace panel modules.
 import { createEffect, createMemo, onCleanup, snapshot, untrack } from "solid-js";
-import { backend } from "./backend";
 import { review } from "./editor/Review";
 import { isPlanPath } from "./plan/model";
 import { isMarkdown, isTable } from "./project";
-import { activePath, isTabsReady, isWorkspaceSettingsReadOnly, keepForFolder, markdownMode, notify, onWorkspaceFullReset, planMode, rememberLocalLayout, setState, state, tableTextMode, workspaceKey, workspaceResetEpoch } from "./state";
+import { activePath, isTabsReady, markdownMode, onWorkspaceFullReset, planMode, rememberLocalLayout, setState, state, tableTextMode, workspaceKey } from "./state";
 
 type ModeKey = "code" | "plan" | "graph" | "doc" | "table" | "review" | "welcome" | "settings" | "customizations";
 
@@ -170,7 +169,8 @@ export function focusCenterSurface(
 	} else if (centerView === "customizations") {
 		selectors.push(".cust-search:not([disabled])", scopedFocusables(".virtual-group .editor-sheet"));
 	} else if (centerView === "graph") {
-		selectors.push(`.graph-persist-host input:not([disabled])`, `.graph-persist-host button:not([disabled])`, `.graph-persist-host [tabindex]:not([tabindex="-1"])`);
+		// The box its arrows walk from first. Before it is drawn there is none: what gets the keyboard gives it up then.
+		selectors.push('.graph-persist-host [role="button"][tabindex="0"]', `.graph-persist-host input:not([disabled])`, `.graph-persist-host button:not([disabled])`, `.graph-persist-host [tabindex]:not([tabindex="-1"])`);
 	} else if (hasReview) {
 		selectors.push(scopedFocusables(".diff"), scopedFocusables(".editors"));
 	} else {
@@ -188,19 +188,14 @@ export function focusCenterSurface(
 }
 
 /**
- * Debounced workspace layout persistence with read-only localStorage fallback
- * and mid-debounce RO re-check (`C2-D7`). Lives in `shellEffects.ts` so both
- * `App.tsx` and isolated view assurance tests execute the exact same hook
- * without pulling in every panel module (`P3-1`).
+ * Keeps where the panels stand, for the open project and on this computer (`rememberLocalLayout`). What is drawn first
+ * after a project was opened is what was kept, so it is not written again.
  */
-export function useLayoutPersistence(isTemporaryNarrowLeft: () => boolean, delayMs = 600) {
-	/** The workspace whose layout was last refused a save, which has been said: said again for another workspace. */
-	let layoutRefused: string | null = null;
+export function useLayoutPersistence(isTemporaryNarrowLeft: () => boolean) {
 	let lastKey: string | null = null;
 	let wasReady = false;
 	onCleanup(
 		onWorkspaceFullReset(() => {
-			layoutRefused = null;
 			wasReady = false;
 		}),
 	);
@@ -215,69 +210,15 @@ export function useLayoutPersistence(isTemporaryNarrowLeft: () => boolean, delay
 	createEffect(
 		() => persistedKey(),
 		([wsKey, ready, layout], previous) => {
-			if (previous === undefined) {
+			// Until the project's tabs are back the panels are on their way to where they were.
+			if (previous === undefined || wsKey !== lastKey || !ready || !wasReady) {
 				lastKey = wsKey;
 				wasReady = ready;
 				return;
 			}
-			if (wsKey !== lastKey) {
-				lastKey = wsKey;
-				wasReady = ready;
-				return;
-			}
-			if (!ready) {
-				wasReady = false;
-				return;
-			}
-			if (!wasReady) {
-				wasReady = true;
-				return;
-			}
-			const snap = snapshot(state);
-			const ws = snap.workspace;
-			// The self-test opens the fixture itself, not a copy: it leaves no trace in it.
-			if (!wsKey || !ws || snap.info?.selftest) return;
-			// When workspace settings are read-only, silently fall back to local layout persistence
-			// so panel toggles and resizes never pop an error toast.
-			if (isWorkspaceSettingsReadOnly(ws)) {
-				rememberLocalLayout(wsKey, JSON.parse(layout));
-				layoutRefused = null;
-				return;
-			}
-			const targetRoot = ws.root;
-			const targetKey = wsKey;
-			const targetEpoch = workspaceResetEpoch();
-			// A moment after the layout stops changing, and only into the folder it is the layout of: when another
-			// folder is opened first, it is written before the backend leaves this one, or not at all (keepForFolder).
-			return keepForFolder(targetRoot, () => {
-				// Re-check workspace key, reset epoch, and read-only state when the debounced timer fires (C2-D7, C3-2):
-				// switching same-Primary [A] -> team.ssl-workspace drops the write; locking falls back locally without firing a doomed RPC.
-				const liveWs = snapshot(state).workspace;
-				if (!liveWs || liveWs.root !== targetRoot || workspaceKey(liveWs) !== targetKey || workspaceResetEpoch() !== targetEpoch) return;
-				const liveKey = workspaceKey(liveWs);
-				if (isWorkspaceSettingsReadOnly(liveWs)) {
-					if (liveKey) rememberLocalLayout(liveKey, JSON.parse(layout));
-					layoutRefused = null;
-					return;
-				}
-				return backend.saveSettings("workspace", { layout: JSON.parse(layout) }).then(
-					() => (layoutRefused = null),
-					(e) => {
-						// The folder's settings file cannot be written (it does not read as settings, say). Said once
-						// for a workspace, not at every move of a panel; said again after a save has gone through.
-						const afterWs = snapshot(state).workspace;
-						if (!afterWs || afterWs.root !== targetRoot || workspaceKey(afterWs) !== targetKey || workspaceResetEpoch() !== targetEpoch) return;
-						if (isWorkspaceSettingsReadOnly(afterWs)) {
-							const afterKey = workspaceKey(afterWs);
-							if (afterKey) rememberLocalLayout(afterKey, JSON.parse(layout));
-							layoutRefused = null;
-							return;
-						}
-						if (layoutRefused !== targetKey) notify(`The window's layout is not being kept for this folder: ${String(e?.message ?? e)}`, "error");
-						layoutRefused = targetKey;
-					},
-				);
-			}, delayMs);
+			// The self-test opens the fixture itself, not a copy: it leaves no trace of it.
+			if (!wsKey || snapshot(state).info?.selftest) return;
+			rememberLocalLayout(wsKey, JSON.parse(layout));
 		},
 	);
 }

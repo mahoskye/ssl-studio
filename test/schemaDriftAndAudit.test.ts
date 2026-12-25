@@ -129,7 +129,7 @@ ALTER TABLE DEMO_SAMPLES DROP COLUMN DUE_ON;
 		]);
 
 		const tables = parseCreateTables(sql);
-		const merged = mergeSqlTablesIntoMarkdown(schemaMd, tables, "schema/database/demo.sql");
+		const merged = mergeSqlTablesIntoMarkdown(schemaMd, tables);
 		expect(merged.addedColumns).toBe(1);
 		expect(merged.updatedColumns).toBe(1);
 		expect(merged.droppedColumns).toBe(1);
@@ -140,7 +140,7 @@ ALTER TABLE DEMO_SAMPLES DROP COLUMN DUE_ON;
 		// Re-running drift check after merge reports zero drift because dropped row is acknowledged
 		expect(diffSqlAgainstSchemaMarkdown(sql, merged.text)).toEqual([]);
 		// Re-running merge is idempotent (droppedColumns = 0)
-		const second = mergeSqlTablesIntoMarkdown(merged.text, tables, "schema/database/demo.sql");
+		const second = mergeSqlTablesIntoMarkdown(merged.text, tables);
 		expect(second.droppedColumns).toBe(0);
 		expect(second.text).toBe(merged.text);
 	});
@@ -286,14 +286,14 @@ CREATE TABLE DEMO_SAMPLES (
 			},
 		]);
 
-		const synced = mergeSqlTablesIntoMarkdown(samplesMd, parseCreateTables(driftedSql), "schema/database/DEMO_SAMPLES.sql");
+		const synced = mergeSqlTablesIntoMarkdown(samplesMd, parseCreateTables(driftedSql));
 		expect(synced.text).toContain("Optional instrument link.");
 		expect(synced.text).toContain("| `IX_SAMPLES_DUE` | no | `DUE_ON` |");
 		expect(synced.text).toContain("| `IX_SAMPLES_INST` | no | `INSTRUMENT_ID` |");
 		expect(synced.text).not.toContain("UQ_SAMPLE_EXT");
 		expect(diffSqlAgainstSchemaMarkdown(driftedSql, synced.text)).toEqual([]);
 		// Second merge is idempotent.
-		expect(mergeSqlTablesIntoMarkdown(synced.text, parseCreateTables(driftedSql), "schema/database/DEMO_SAMPLES.sql").text).toBe(synced.text);
+		expect(mergeSqlTablesIntoMarkdown(synced.text, parseCreateTables(driftedSql)).text).toBe(synced.text);
 	});
 
 	test("generateMermaidErDiagram emits entities, PK/FK flags, sanitized types, and FK edges", () => {

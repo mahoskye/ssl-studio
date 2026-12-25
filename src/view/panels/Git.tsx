@@ -9,13 +9,13 @@ import { Menu, type MenuItem } from "../Menu";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { lastCommitProblem, remoteDue } from "../../shared/gitRemote";
-import { amendProblem, branchLabel, changeLetter, changeWord, commitProblem, GIT_ACTIONS, rowMenuEntries, stagedOf, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
+import { amendProblem, branchLabel, changeLetter, changeWord, commitProblem, GIT_ACTIONS, NOTHING_STAGED, rowMenuEntries, stagedOf, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { baseName, relativeTo } from "../../shared/paths";
 import type { DocFile, GitGraphCommit, TicketGitCommit, WorkspaceGitRepo } from "../../shared/protocol";
-import { codeMatchesRef, docsGoverningFile, ticketsForFile, ticketWork } from "../../shared/workContext";
+import { codeMatchesRef, docsGoverningFile, commonestTickets, ticketsForFile, ticketWork } from "../../shared/workContext";
 import { backend } from "../backend";
 import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
@@ -45,8 +45,10 @@ import {
 	resolveTicketCommitKey,
 	type GitTreeNode,
 } from "./gitTree";
+import { choose } from "../dialogs";
 import { chooseFromMenu } from "./RowMenu";
-import { IconButton, Row, Rows, type Point } from "./Rows";
+import { rowPick } from "./rowPick";
+import { IconButton, Row, Rows, type Point, type RowsApi } from "./Rows";
 
 const { show: SHOW, open: OPEN, stage: STAGE, unstage: UNSTAGE, discard: DISCARD, trash: TRASH, copyPath: COPY_PATH, copyRelative: COPY_RELATIVE, copyName: COPY_NAME, showInExplorer: SHOW_EXPLORER } = GIT_ACTIONS;
 
@@ -819,20 +821,15 @@ export function GitPanel() {
 		const add = (k: string) => {
 			if (k && !keys.some((x) => x.toLowerCase() === k.toLowerCase())) keys.push(k);
 		};
-		for (const f of stFiles) {
-			for (const k of ticketsForFile(allDocs, f.path, root)) add(k);
-		}
+		const addOf = (files: readonly GitFile[]) => commonestTickets(files.map((f) => ticketsForFile(allDocs, f.path, root)), ticketAtHand()).forEach(add);
+		addOf(stFiles);
 		if (state.settings.activeTicket?.trim()) add(state.settings.activeTicket.trim());
-		if (!keys.length) {
-			for (const f of chFiles) {
-				for (const k of ticketsForFile(allDocs, f.path, root)) add(k);
-			}
-		}
+		if (!keys.length) addOf(chFiles);
 		if (!keys.length) {
 			for (const k of ticketsForFile(allDocs, activePath(), root)) add(k);
 			if (!keys.length) add(ticketAtHand());
 		}
-		return keys.slice(0, 4);
+		return keys.slice(0, 3);
 	};
 	const suggestedTickets = createMemo(() => suggestedTicketsFor(staged(), changes()));
 	const textMentionsKey = (text: string, key: string) => {
@@ -911,6 +908,22 @@ export function GitPanel() {
 			(await import("./Explorer")).showInExplorer(file.path);
 		}
 	};
+	/** Several chosen: what goes for all of them. A change is shown, and a file opened, one at a time. */
+	const menuForSeveral = async (files: GitFile[], isStaged: boolean, readOnly: boolean, repoRoot: string | undefined, at: Point) => {
+		const startId = gitWorkspaceIdentity();
+		const COPY_PATHS = "Copy paths";
+		const entries: RowMenuEntry[] = [
+			...folderRowMenuEntries({ staged: isStaged, isMerge: files.some((f) => f.unstaged === "conflict"), discardableCount: files.filter(isDiscardableFile).length, readOnly }),
+			"separator",
+			COPY_PATHS,
+		];
+		const action = await chooseFromMenu(`Actions for ${files.length} files`, entries[0] === "separator" ? [COPY_PATHS] : entries, at);
+		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
+		if (action === STAGE) await stageAllFiles(files);
+		else if (action === UNSTAGE) await unstage(files, repoRoot);
+		else if (action === DISCARD) await discardMany(files, `${files.length} chosen files`);
+		else if (action === COPY_PATHS) await (await import("../commands")).copyText(files.map((f) => f.path).join("\n"), `Copied ${files.length} paths.`);
+	};
 	const menu = async (file: GitFile, isStaged: boolean, at: Point) => {
 		const startId = gitWorkspaceIdentity();
 		const inWorkspace = Boolean(state.workspace && isInsideWorkspace(file.path));
@@ -924,7 +937,24 @@ export function GitPanel() {
 		if (action === SHOW) await showChange(file, isStaged);
 		else await act(action, file, fileRepo?.root);
 	};
+	/**
+	 * What to do about a commit that cannot be made. With a message and changes, and only none of them staged, it is
+	 * asked whether all of them are meant, as VS Code asks; else it is said why not. Says whether to go on.
+	 */
+	const mayCommit = async (why: string, text: string, status: GitStatus | null | undefined, stageThem: () => Promise<void>): Promise<boolean> => {
+		if (!why) return true;
+		const files = status ? unstagedOf(status).filter((file) => !isOwnRepository(file)) : [];
+		if (why !== NOTHING_STAGED || !text.trim() || !files.length) return notify(`${why}.`), false;
+		const all = `Stage ${files.length === 1 ? "it" : `all ${files.length}`} and commit`;
+		if ((await choose(`Nothing is staged. ${files.length === 1 ? `Commit ${baseName(files[0]!.path)}` : `Commit all ${files.length} changed files`}?`, [all])) !== all) return false;
+		await stageThem();
+		return true;
+	};
 	const make = async () => {
+		const asked = gitWorkspaceIdentity();
+		if (!(await mayCommit(problem(), message(), currentStatus(), stageAll))) return;
+		// Staged for this commit just now, or asked about: what stands in its way by now is said.
+		if (gitWorkspaceIdentity() !== asked) return;
 		if (problem()) return notify(`${problem()}.`);
 		const submitted = message();
 		const wsId = gitWorkspaceIdentity();
@@ -1014,9 +1044,9 @@ export function GitPanel() {
 			: isRepoBusy(repo.root)
 				? "The commit is being made"
 				: boxProblem(repo.status, repo.root);
-		if (prob) return notify(`${prob}.`);
 		const wsId = gitWorkspaceIdentity();
 		const startEpoch = gitPanelResetEpoch;
+		if (!(await mayCommit(prob, submitted, repo.status, () => stageAllFiles(repo.status ? unstagedOf(repo.status) : []))) || gitPanelResetEpoch !== startEpoch || gitWorkspaceIdentity() !== wsId) return;
 		const amend = amendOf(repo.root)?.sha;
 		setBusyRepos((prev) => new Set(prev).add(rk));
 		let made = false;
@@ -1266,6 +1296,9 @@ export function GitPanel() {
 			</For>
 		</Show>
 	);
+	/** The rows chosen together, with Ctrl or Shift: what is staged, unstaged or discarded at once. */
+	const lists = new Map<string, RowsApi>();
+	const pick = rowPick<{ file: GitFile; staged: boolean; root: string }>(() => [...lists.values()].flatMap((list) => list.keys()));
 	const FileRow = (props: { file: GitFile; staged: boolean }) => {
 		const treeCtx = useContext(GitTreeDepthContext);
 		const repoCtx = useContext(GitRepoContext);
@@ -1281,21 +1314,38 @@ export function GitPanel() {
 		const own = () => !props.staged && isOwnRepository(props.file);
 		const depth = () => treeCtx.depth();
 		const showDir = () => treeCtx.showDir();
+		const rowKey = () => `${props.staged ? "staged" : "changed"}:${props.file.path}`;
+		const item = createMemo(() => ({ file: props.file, staged: props.staged, root: rowRoot() }));
+		pick.drawn(rowKey, item);
+		/** What a button or the menu of this row is for: the chosen ones of its own list, when it is one of them. */
+		const chosen = () => pick.with(rowKey(), item()).filter((one) => one.staged === props.staged && one.root === rowRoot()).map((one) => one.file);
+		const many = () => (pick.has(rowKey()) ? chosen().length : 1);
 		return (
 			<Row
 				class="tree-row git-row"
 				role={treeView() ? "treeitem" : "option"}
 				level={treeView() ? depth() + 1 : undefined}
-				key={`${props.staged ? "staged" : "changed"}:${props.file.path}`}
+				key={rowKey()}
+				selected={pick.has(rowKey())}
+				classList={{ "multi-selected": pick.has(rowKey()) }}
+				onClick={(e) => pick.click(rowKey(), e)}
+				onStep={(to, extend) => pick.step(rowKey(), to, extend)}
+				onKey={(e) => pick.key(e)}
+				onChord={(e) => pick.key(e)}
 				style={depth() > 0 ? { "padding-left": `${12 + depth() * 14}px` } : undefined}
 				label={name()}
 				title={
 					own()
 						? `${relOfIn(props.file.path, rowRepoInfo())}: a folder with a git repository of its own. git here does not look inside it, and it is not discarded or moved to ${OS.theBin} from this list. The menu key has more.`
-						: `${relOfIn(props.file.path, rowRepoInfo())}: ${changeWord(kind())}${props.file.from ? `, was ${relOfIn(props.file.from, rowRepoInfo())}` : ""}. Enter shows the change; the menu key has more.`
+						: `${relOfIn(props.file.path, rowRepoInfo())}: ${changeWord(kind())}${props.file.from ? `, was ${relOfIn(props.file.from, rowRepoInfo())}` : ""}. ${kind() === "untracked" ? "Enter opens it" : "Enter shows the change"}; the menu key has more.`
 				}
 				onActivate={() => void showChange(props.file, props.staged)}
-				onMenu={(at) => void menu(props.file, props.staged, at)}
+				onMenu={(at) => {
+					const files = chosen();
+					if (files.length > 1) return void menuForSeveral(files, props.staged, rowRo() || files.some((f) => isPathReadOnly(f.path)), rowRoot() || undefined, at);
+					pick.none();
+					void menu(props.file, props.staged, at);
+				}}
 			>
 				<IndentGuides depth={depth()} />
 				<FileMark name={name()} folder={own() ? { open: false } : undefined} />
@@ -1326,13 +1376,13 @@ export function GitPanel() {
 					</Show>
 					<Show when={!props.staged && kind() !== "conflict" && !own()}>
 						<Show when={!rowRo() && !isPathReadOnly(props.file.path) && (kind() !== "untracked" || canTrashInHost())}>
-							<button type="button" tabindex={-1} title={kind() === "untracked" ? `${OS.moveToBin}…` : "Discard changes…"} aria-label={`${kind() === "untracked" ? OS.moveToBin : "Discard the changes to"} ${name()}`} onClick={() => void discard(props.file)}>
+							<button type="button" tabindex={-1} title={many() > 1 ? `Discard the changes to ${many()} files…` : kind() === "untracked" ? `${OS.moveToBin}…` : "Discard changes…"} aria-label={`${kind() === "untracked" ? OS.moveToBin : "Discard the changes to"} ${name()}`} onClick={() => void (many() > 1 ? discardMany(chosen(), `${many()} chosen files`) : discard(props.file))}>
 								<Icon name="discard" />
 							</button>
 						</Show>
 					</Show>
 					<Show when={!rowRo() && !isPathReadOnly(props.file.path)}>
-						<button type="button" tabindex={-1} title={props.staged ? "Unstage Changes" : "Stage Changes"} aria-label={`${props.staged ? "Unstage" : "Stage"} ${name()}`} onClick={() => void (props.staged ? unstage([props.file], rowRoot() || undefined) : stage([props.file]))}>
+						<button type="button" tabindex={-1} title={`${props.staged ? "Unstage" : "Stage"} ${many() > 1 ? `${many()} files` : "Changes"}`} aria-label={`${props.staged ? "Unstage" : "Stage"} ${name()}`} onClick={() => void (props.staged ? unstage(chosen(), rowRoot() || undefined) : many() > 1 ? stageAllFiles(chosen()) : stage([props.file]))}>
 							<Icon name={props.staged ? "remove" : "add"} />
 						</button>
 					</Show>
@@ -1931,7 +1981,7 @@ export function GitPanel() {
 									<p class="hint git-clean-hint">No changes detected.</p>
 								</Show>
 								<Show when={st()?.files.length ?? 0}>
-									<Rows label={`Changed files in ${props.repo.name}`} role={treeView() ? "tree" : "group"} class="tree git-changes-tree">
+									<Rows label={`Changed files in ${props.repo.name}`} multi api={(rows) => void lists.set(props.repo.root, rows)} role={treeView() ? "tree" : "group"} class="tree git-changes-tree">
 										<Show when={rConflicts().length > 0}>
 											<SectionHeader foldKey={`${foldKey()}:merge`} title="Merge Changes" count={rConflicts().length} tone="merge" />
 											<Show when={!isCollapsed(`${foldKey()}:merge`)}>
@@ -2202,7 +2252,7 @@ export function GitPanel() {
 				<Show when={!repoReadOnly()}>
 					<form class="git-commit" onSubmit={(e) => (e.preventDefault(), void make())}>
 						<AmendNote root={currentRepoRoot()} />
-						<Show when={visibleTicketChips().length > 0}>
+						<Show when={visibleTicketChips().length > 0 && (staged().length > 0 || changes().length > 0 || message().trim())}>
 							<div class="git-ticket-chips">
 								<For each={visibleTicketChips()}>
 									{(key) => (
@@ -2272,7 +2322,7 @@ export function GitPanel() {
 						<p class="hint git-clean-hint">No changes detected.</p>
 					</Show>
 					<Show when={currentStatus()?.files.length ?? 0}>
-						<Rows label="Changed files" role={treeView() ? "tree" : "group"} class="tree git-changes-tree">
+						<Rows label="Changed files" multi api={(rows) => void lists.set("", rows)} role={treeView() ? "tree" : "group"} class="tree git-changes-tree">
 							<Show when={conflicts().length > 0}>
 								<SectionHeader foldKey="sec:merge" title="Merge Changes" count={conflicts().length} tone="merge" />
 								<Show when={!isCollapsed("sec:merge")}>

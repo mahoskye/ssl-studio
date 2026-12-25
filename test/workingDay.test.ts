@@ -1,0 +1,390 @@
+// What a whole working day on a project of statements and invoices turned up (2026-12-25): one test for each thing that
+// was in the way, on text and tickets written for it.
+import { readinessSaid } from "../src/shared/docExport";
+import { typeAhead, typedWord } from "../src/view/panels/rowMoves";
+import { referencedSchemaTables, referencedTableNames } from "../src/shared/schemaIndex";
+import { describe, expect, test } from "bun:test";
+import { SearchQuery } from "@codemirror/search";
+import { EditorState } from "@codemirror/state";
+import { createEffect, createRoot, createSignal, flush, mapArray } from "solid-js";
+import { continuesItem } from "../src/shared/listIndent";
+import { statusChoices, statusSaid } from "../src/shared/projectDocs";
+import type { DocFile } from "../src/shared/protocol";
+import { parseCreateTables, sqlTablesToMarkdown } from "../src/shared/sqlSchema";
+import { extractTags } from "../src/shared/tags";
+import { ticketsFromTable } from "../src/shared/ticketImport";
+import { parseCsv } from "../src/shared/csv";
+import { commonestTickets, ticketsForFile, workLinkOf } from "../src/shared/workContext";
+import { computeMinimalTextChange, placeAfter } from "../src/view/panels/markdownBridge";
+import { workList } from "../src/shared/workList";
+import { questionParts } from "../src/view/agent/feed";
+import { listener } from "../src/view/agent/listener";
+import { matchCount } from "../src/view/editor/cmFindPanel";
+import { changeSize } from "../src/view/editor/reviewFlow";
+import { clipFollows, clipItems, countSaid, outermost, pastedFromOutside } from "../src/view/panels/explorerMoves";
+import { questionAndRest } from "../src/shared/contextMenu";
+import { rowPick } from "../src/view/panels/rowPick";
+
+const ticket = (key: string, more: Partial<DocFile> = {}): DocFile => ({ path: `/ws/docs/tickets/${key}/${key}.md`, name: `${key}.md`, group: "tickets", exists: true, ticket: key, title: key, ...more });
+
+describe("a ticket's status", () => {
+	const jira = ["To Do", "To Do", "In Progress", "To Do"];
+	test("is chosen from the project's own words, and ours are written as it writes its own", () => {
+		expect(statusChoices({ group: "tickets" }, jira)).toEqual(["To Do", "In Progress", "Done", "Blocked", "Dropped"]);
+		expect(statusChoices({ group: "tickets" })).toEqual(["open", "in progress", "done", "blocked", "dropped"]);
+	});
+	test("a word that is none of ours is offered after those of its step", () => {
+		const choices = statusChoices({ group: "tickets" }, ["In Review", "In Progress", "To Do"]);
+		expect(choices).toContain("In Review");
+		expect(choices.indexOf("In Review")).toBeGreaterThan(choices.indexOf("To Do"));
+		expect(choices.indexOf("In Review")).toBeLessThan(choices.indexOf("Done"));
+	});
+	test("a ticket in review does not take \"in progress\" off the list", () => {
+		expect(statusChoices({ group: "tickets" }, ["open", "in review"])).toEqual(["open", "in progress", "in review", "done", "blocked", "dropped"]);
+		expect(statusSaid({ group: "tickets" }, "in progress", ["Ready for test", "To Do"])).toBe("In progress");
+	});
+	test("what the application sets itself is said in the project's word", () => {
+		expect(statusSaid({ group: "tickets" }, "done", ["To Do", "Closed"])).toBe("Closed");
+		expect(statusSaid({ group: "tickets" }, "done", jira)).toBe("Done");
+		expect(statusSaid({ group: "tickets" }, "done", [])).toBe("done");
+	});
+});
+
+describe("the ticket at hand", () => {
+	const epic = ticket("BIL-40", { status: "In Progress" });
+	const story = ticket("BIL-41", { status: "To Do", parent: "BIL-40", namesScripts: ["Billing.CustomerImport", "Billing.CustomerLib.PadCustNo"] });
+	const files = [epic, story];
+	test("is the one that names the script as STARLIMS does, in plain words", () => {
+		expect(ticketsForFile(files, "/ws/src/Billing/CustomerImport.ssl", "/ws")).toEqual(["BIL-41"]);
+		expect(ticketsForFile(files, "/ws/src/Billing/PriceLib.ssl", "/ws")).toEqual([]);
+	});
+	test("comes before the epic it belongs to, when both name the script", () => {
+		expect(ticketsForFile([{ ...epic, namesScripts: ["Billing.CustomerImport"] }, story], "/ws/src/Billing/CustomerImport.ssl", "/ws")).toEqual(["BIL-41", "BIL-40"]);
+	});
+	test("is the script's for its tests too", () => {
+		expect(ticketsForFile(files, "/ws/tests/CustomerImportTests.ssl", "/ws")).toEqual(["BIL-41"]);
+		expect(ticketsForFile(files, "/ws/tests/OtherTests.ssl", "/ws")).toEqual([]);
+	});
+});
+
+describe("the tables of a DBA's script", () => {
+	const sql = `/* ===== ORDERS ===== */
+-- One row for each order.
+-- The office writes them.
+CREATE TABLE ORDERS (
+	ORDER_NO VARCHAR(12) NOT NULL PRIMARY KEY,
+	STATUS CHAR(1) NOT NULL, -- O open, D done
+	NOTE VARCHAR(80), CREATED_AT DATETIME -- when it came in
+);
+
+-- DROP TABLE OLD_ORDERS;
+CREATE TABLE ORDER_LINES (ORDER_NO VARCHAR(12) NOT NULL);`;
+	const [orders, lines] = parseCreateTables(sql);
+	test("keep what its comments say of a table and a column", () => {
+		expect(orders!.comment).toBe("One row for each order. The office writes them.");
+		expect(orders!.columns.find((c) => c.name === "STATUS")!.comment).toBe("O open, D done");
+		const doc = sqlTablesToMarkdown([orders!]);
+		expect(doc).toContain("One row for each order. The office writes them.");
+		expect(doc).toContain("O open, D done");
+	});
+	test("say once where they come from, above the first table", () => {
+		const doc = sqlTablesToMarkdown([orders!, lines!], "_inbox/tables.sql");
+		expect(doc.match(/Generated from/g)).toHaveLength(1);
+		expect(doc.indexOf("Generated from")).toBeLessThan(doc.indexOf("## "));
+	});
+	test("a heading of some words between rules is one all the same", () => {
+		expect(parseCreateTables("-- ***** Who may see what *****\nCREATE TABLE RIGHTS (A INT);")[0]!.comment).toBe("Who may see what");
+	});
+	test("take no statement put out of use for a description, nor a comment that may be of either of two columns", () => {
+		expect(lines!.comment).toBeUndefined();
+		expect(orders!.columns.find((c) => c.name === "NOTE")!.comment).toBeUndefined();
+	});
+});
+
+describe("a list item written over several lines", () => {
+	const above = (lines: string[]) => (up: number) => lines[lines.length - up];
+	test("goes on under its own text", () => {
+		expect(continuesItem("  on the next line", above(["- An item that goes"]))).not.toBeNull();
+	});
+	test("a new item, text at the margin and code after an empty line do not", () => {
+		expect(continuesItem("  - another", above(["- An item"]))).toBeNull();
+		expect(continuesItem("at the margin", above(["- An item"]))).toBeNull();
+		expect(continuesItem("      code", above(["- An item", ""]))).toBeNull();
+	});
+});
+
+describe("an agent that is done and goes on asking", () => {
+	const read = { name: "read", args: { path: "src/a.ssl" } } as const;
+	const answer = { text: "1 :PROCEDURE A;" };
+	test("is told that it asked before, and its turn is ended after ten times", () => {
+		const ended: string[] = [];
+		const hear = listener((why) => ended.push(why));
+		expect(hear(read, answer).text).toBe(answer.text);
+		expect(hear(read, answer).text).toContain("You asked this before");
+		for (let i = 0; i < 8; i++) hear(read, answer);
+		expect(ended).toEqual([]);
+		hear(read, answer);
+		expect(ended).toHaveLength(1);
+	});
+	test("a change starts the count anew, and another answer is news", () => {
+		const ended: string[] = [];
+		const hear = listener((why) => ended.push(why));
+		for (let i = 0; i < 40; i++) {
+			hear(read, answer);
+			hear({ name: "edit", args: { path: "src/a.ssl" } }, { text: "Done." });
+			expect(hear(read, { text: `${i}` }).text).toBe(`${i}`);
+		}
+		expect(ended).toEqual([]);
+	});
+	test("one that looks at many things and comes back to one of them goes on", () => {
+		const ended: string[] = [];
+		const hear = listener((why) => ended.push(why));
+		for (let i = 0; i < 40; i++) {
+			hear({ name: "read", args: { path: `src/${i}.ssl` } }, { text: `${i}` });
+			hear({ name: "read", args: { path: `src/${i}b.ssl` } }, { text: `${i}` });
+			hear(read, answer);
+		}
+		expect(ended).toEqual([]);
+	});
+});
+
+test("a question is shown as it was typed, and what went with it apart", () => {
+	expect(questionParts("Write it (all of it).  (with BIL-41, 1 table)  (no code goes with this question)")).toEqual({ asked: "Write it (all of it).", withIt: "With BIL-41, 1 table; no code goes with this question" });
+	expect(questionParts("Why (here)?")).toEqual({ asked: "Why (here)?", withIt: "" });
+});
+
+test("a file that is new takes no line away", () => {
+	const all = { originalStartLineNumber: 1, originalEndLineNumber: 1, modifiedStartLineNumber: 1, modifiedEndLineNumber: 286 };
+	expect(changeSize([all], { before: false, after: true })).toBe("286 lines added or changed");
+	expect(changeSize([all])).toBe("286 lines added or changed, 1 line removed or changed");
+});
+
+test("the find bar says how many matches there are, and which one this is", () => {
+	const doc = "the price of the day, The price";
+	const at = (from: number, to: number) => EditorState.create({ doc, selection: { anchor: from, head: to } });
+	expect(matchCount(at(13, 16), new SearchQuery({ search: "the" }))).toEqual({ at: 2, of: 3, more: false });
+	expect(matchCount(at(0, 0), new SearchQuery({ search: "the", caseSensitive: true }))).toEqual({ at: 0, of: 2, more: false });
+	expect(matchCount(at(0, 0), new SearchQuery({ search: "(", regexp: true })).of).toBe(0);
+	expect(matchCount(EditorState.create({ doc: "a ".repeat(3000) }), new SearchQuery({ search: "a" }))).toEqual({ at: 0, of: 999, more: true });
+});
+
+describe("several rows chosen together", () => {
+	const rows = ["a", "b", "c", "d"];
+	const click = (keys: { ctrlKey?: boolean; shiftKey?: boolean } = {}) => ({ ctrlKey: false, metaKey: false, shiftKey: false, ...keys }) as MouseEvent;
+	const picking = (run: (pick: ReturnType<typeof rowPick<string>>) => void) => {
+		const { pick, dispose } = createRoot((dispose) => {
+			const pick = rowPick<string>(() => rows);
+			for (const key of rows) pick.drawn(() => key, () => key.toUpperCase());
+			return { pick, dispose };
+		});
+		flush();
+		run(pick);
+		dispose();
+	};
+	test("Shift takes the rows between, Ctrl one more or one less, and a plain click none but its own", () =>
+		picking((pick) => {
+			expect(pick.click("b", click())).toBe(false);
+			expect(pick.click("d", click({ shiftKey: true }))).toBe(true);
+			flush();
+			expect(pick.with("c", "C")).toEqual(["B", "C", "D"]);
+			expect(pick.with("a", "A")).toEqual(["A"]);
+			pick.click("c", click({ ctrlKey: true }));
+			flush();
+			expect(pick.with("b", "B")).toEqual(["B", "D"]);
+			pick.click("a", click());
+			flush();
+			expect(pick.any()).toBe(false);
+		}));
+	test("the first row clicked is one of them when Ctrl chooses the second", () =>
+		picking((pick) => {
+			pick.click("a", click());
+			pick.click("c", click({ ctrlKey: true }));
+			flush();
+			expect(pick.with("a", "A")).toEqual(["A", "C"]);
+		}));
+	test("Ctrl+A chooses every row, Ctrl+click leaves one out, Escape lets go", () =>
+		picking((pick) => {
+			const key = (name: string, ctrlKey = false) => ({ key: name, ctrlKey, metaKey: false, shiftKey: false, altKey: false }) as KeyboardEvent;
+			expect(pick.key(key("Escape"))).toBe(false);
+			expect(pick.key(key("a"))).toBe(false);
+			expect(pick.key(key("a", true))).toBe(true);
+			flush();
+			expect(rows.every((row) => pick.has(row))).toBe(true);
+			pick.click("b", { ctrlKey: true } as MouseEvent);
+			flush();
+			expect(rows.filter((row) => !pick.has(row))).toEqual(["b"]);
+			expect(pick.key(key("Escape"))).toBe(true);
+			flush();
+			expect(pick.any()).toBe(false);
+		}));
+	test("Shift and the arrow keys take one row after the other, and an arrow alone lets them go", () =>
+		picking((pick) => {
+			pick.step("b", "c", true);
+			flush();
+			pick.step("c", "d", true);
+			flush();
+			expect(pick.with("b", "B")).toEqual(["B", "C", "D"]);
+			pick.step("d", "c", false);
+			flush();
+			expect(pick.any()).toBe(false);
+		}));
+	test("a folder goes with what is in it, and is counted as what it is", () => {
+		const chosen = [{ path: "/w/src", kind: "dir" }, { path: "/w/src/a.ssl", kind: "file" }, { path: "/w/b.ssl", kind: "file" }] as const;
+		expect(outermost(chosen).map((one) => one.path)).toEqual(["/w/src", "/w/b.ssl"]);
+		expect(countSaid(outermost(chosen))).toBe("2 files and folders");
+	});
+	test("what was cut together stays held when one of them is gone", () => {
+		const held = { path: "/w/a", kind: "file" as const, cut: true, more: [{ path: "/w/b", kind: "file" as const }, { path: "/w/c", kind: "file" as const }] };
+		expect(clipFollows(held, (path) => path)).toBe(held);
+		expect(clipItems(clipFollows(held, (path) => (path === "/w/a" ? null : path))!).map((one) => one.path)).toEqual(["/w/b", "/w/c"]);
+		expect(clipFollows(held, () => null)).toBeNull();
+	});
+	test("the same files in the system's clipboard are this app's own, and another number of them is not", () => {
+		const held = { path: "/w/a", kind: "file" as const, cut: true, offered: ["/w/a", "/w/b"], more: [{ path: "/w/b", kind: "file" as const }] };
+		const [a, b] = [{ path: "/w/a", kind: "file" as const }, { path: "/w/b", kind: "file" as const }];
+		expect(pastedFromOutside(held, [a, b])).toBeNull();
+		expect(pastedFromOutside(held, [a])).toEqual([a]);
+	});
+	test("a cut of several stays a cut when one of them was thrown away or renamed since", () => {
+		const file = (path: string) => ({ path, kind: "file" as const });
+		const held = { ...file("/w/a"), cut: true, offered: ["/w/a", "/w/b", "/w/c"], more: [file("/w/b"), file("/w/c")] };
+		const gone = clipFollows(held, (path) => (path === "/w/a" ? null : path));
+		expect(pastedFromOutside(gone, [file("/w/b"), file("/w/c")])).toBeNull();
+		const renamed = clipFollows(held, (path) => (path === "/w/b" ? "/w/b2" : path));
+		expect(pastedFromOutside(renamed, [file("/w/a"), file("/w/c")])).toBeNull();
+		// Copied in the file manager since: fewer of them, or another.
+		expect(pastedFromOutside(renamed, [file("/w/a")])).toHaveLength(1);
+		expect(pastedFromOutside(gone, [file("/w/b"), file("/x/c")])).toHaveLength(2);
+	});
+	test("a row that went and came back is not chosen any more, and after Escape Ctrl begins anew", () => {
+		const { pick, setRows, dispose } = createRoot((dispose) => {
+			const [shown, setRows] = createSignal<readonly string[]>(rows);
+			const pick = rowPick<string>(shown);
+			const drawn = mapArray(shown, (key) => pick.drawn(() => key, () => key));
+			createEffect(drawn, () => {});
+			return { pick, setRows, dispose };
+		});
+		flush();
+		pick.click("a", click());
+		pick.click("c", click({ shiftKey: true }));
+		flush();
+		setRows(["c", "d"]);
+		flush();
+		setRows(rows);
+		flush();
+		expect(pick.with("a", "a")).toEqual(["a"]);
+		pick.click("a", click());
+		pick.click("b", click({ ctrlKey: true }));
+		flush();
+		pick.key({ key: "Escape" } as KeyboardEvent);
+		flush();
+		pick.click("d", click({ ctrlKey: true }));
+		flush();
+		expect(rows.filter((row) => pick.has(row))).toEqual([]);
+		expect(pick.with("d", "d")).toEqual(["d"]);
+		dispose();
+	});
+});
+
+describe("tickets from another system", () => {
+	test("a word behind a # in their text is no tag here, and code is left as it is", () => {
+		const { tickets } = ticketsFromTable(parseCsv('Issue key,Summary,Description\nBIL-1,The file,"The last line is #END and `#KEPT` stays.\n{code}\n#IN CODE\n{code}"\n'));
+		expect(tickets[0]!.description).toContain("The last line is \\#END and `#KEPT` stays.");
+		expect(tickets[0]!.description).toContain("\n#IN CODE\n");
+		expect(extractTags(tickets[0]!.description)).toEqual([]);
+	});
+	test("code in a quote or by its indent, a link and an address keep their #", () => {
+		const said = (text: string) => ticketsFromTable(parseCsv(`Key,Title,Description\nA-1,x,"${text.replaceAll('"', '""')}"\n`)).tickets[0]!.description;
+		for (const text of ["> ```sql\n> SELECT * FROM #TMP\n> ```", "As it was:\n\n    SELECT * FROM #TMP\n    DROP TABLE #TMP", "See [the part](#part) and https://x.test/a#part", 'A <a href="#part">part</a> here', "- ```sql\n  SELECT * FROM #TMP\n  ```", "1. ```sql\n   SELECT 1\n   ```\n\nand then"])
+			expect(said(text)).toBe(text);
+		expect(said("- an item\n\n    with #END in it")).toBe("- an item\n\n    with \\#END in it");
+	});
+});
+
+describe("the list of tickets", () => {
+	const tickets = [ticket("BIL-1", { status: "In Progress" }), ticket("BIL-2", { status: "To Do" }), ticket("BIL-3", { status: "To Do" })];
+	const keys = (files: DocFile[], options = {}) => workList(files, "/ws", options).rows.map((row) => row.file.ticket);
+	test("a ticket that was marked done keeps its place while the list is held", () => {
+		const done = tickets.map((one) => (one.ticket === "BIL-1" ? { ...one, status: "Done" } : one));
+		expect(keys(done)).toEqual(["BIL-2", "BIL-3", "BIL-1"]);
+		expect(keys(done, { statusFor: (one: DocFile) => tickets.find((was) => was.path === one.path)!.status })).toEqual(["BIL-1", "BIL-2", "BIL-3"]);
+	});
+});
+
+describe("closing a ticket", () => {
+	const check = (label: string, level: "pass" | "warn" | "note") => ({ label, level, ok: level === "pass", detail: "why" });
+	test("it says all checks pass only when all of them do", () => {
+		expect(readinessSaid([check("A", "pass")])).toBe("All release readiness checks pass.");
+		expect(readinessSaid([check("A", "pass"), check("B", "note")])).toBe("Nothing stands in the way. Worth knowing: B (why).");
+		expect(readinessSaid([check("A", "warn"), check("B", "note")])).toBe("Attention: A (why).");
+	});
+});
+
+describe("the ticket offered for a commit", () => {
+	const files = [["BIL-43", "BIL-45", "BIL-47"], ["BIL-47"], ["BIL-40"], ["BIL-47"], ["BIL-44"]];
+	test("is first the one that most of the files are for", () => {
+		expect(commonestTickets(files)[0]).toBe("BIL-47");
+	});
+	test("is the one in front only among those of as many files", () => {
+		expect(commonestTickets(files, "bil-40").slice(0, 2)).toEqual(["BIL-47", "BIL-40"]);
+		expect(commonestTickets([])).toEqual([]);
+	});
+});
+
+describe("the cursor, when something else changes the document", () => {
+	const before = "---\nstatus: Reopened\n---\n\n# Title\n";
+	const change = computeMinimalTextChange(before, before.replace("Reopened", "Done"))!;
+	test("stays with its text", () => {
+		const after = before.replace("Reopened", "Done");
+		expect(after.slice(placeAfter(before.indexOf("# Title"), change))).toBe("# Title\n");
+		expect(placeAfter(2, change)).toBe(2);
+		expect(placeAfter(before.length, change)).toBe(after.length);
+	});
+});
+
+describe("tickets that hang together", () => {
+	const said = (of: DocFile, other: DocFile) => workLinkOf(of, other, "ticket").reason;
+	test("say which of them waits, whichever of them names it", () => {
+		const first = ticket("BIL-43", { blocks: ["BIL-44"] });
+		const second = ticket("BIL-44", { blockedBy: ["BIL-43"] });
+		for (const [a, b] of [[first, ticket("BIL-44")], [ticket("BIL-43"), second], [first, second]] as const) {
+			expect(said(b, a)).toBe("blocks BIL-44");
+			expect(said(a, b)).toBe("waits for BIL-43");
+		}
+		const one = ticket("BIL-1", { tickets: ["BIL-2"] });
+		expect(said(one, ticket("BIL-2"))).toBe("related");
+		expect(said(ticket("BIL-2"), one)).toBe("related");
+	});
+});
+
+describe("a dialog with much to say", () => {
+	test("has its question for a heading, and the rest below it", () => {
+		expect(questionAndRest("Close out BIL-46: Turnover? Nothing stands in the way. Is it so?")).toEqual(["Close out BIL-46: Turnover?", "Nothing stands in the way. Is it so?"]);
+		expect(questionAndRest("Three files differ. Take them?")).toEqual(["", "Three files differ. Take them?"]);
+		const long = `${"word ".repeat(30)}? More.`;
+		expect(questionAndRest(long)).toEqual(["", long]);
+	});
+});
+
+describe("letters typed in a menu", () => {
+	test("they are read as one word, so that Enter does not take the first entry instead", () => {
+		const statuses = ["To Do", "In Progress", "Dropped", "Done"];
+		const word = typedWord();
+		let at = 0;
+		for (const key of "done") {
+			const found = typeAhead(statuses, at, word(key));
+			if (found >= 0) at = found;
+		}
+		expect(statuses[at]).toBe("Done");
+	});
+});
+
+describe("the tables of a script", () => {
+	test("they are named by themselves where one document describes them all", () => {
+		const all = { ...ticket("X"), ticket: undefined, group: "schema", name: "tables.md", path: "/ws/schema/tables.md", title: "tables", schemaObjects: ["ORDERS", "CUSTOMERS", "dbo.BILLING_LOG"] } as DocFile;
+		const code = "SELECT ORDER_NO FROM ORDERS; INSERT INTO BILLING_LOG";
+		expect(referencedSchemaTables(code, [all])).toEqual([all]);
+		expect(referencedTableNames(code, [all])).toEqual(["ORDERS", "dbo.BILLING_LOG"]);
+		expect(referencedTableNames("nothing", [{ ...all, schemaObjects: undefined, title: "", name: "ORDERS.md" } as DocFile])).toEqual(["ORDERS"]);
+	});
+});

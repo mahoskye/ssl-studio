@@ -100,7 +100,7 @@ Feature-owned knobs (`KNOB-*`) and contracts (`CTR-*`). Debugger settings (`debu
 | `CTR-12` | Secret boundary | Private `0o600` | User `mcp.json`/`mcp-trust.json` `0o600`; remote `agentServerUrl` needs `https:` + password. |
 
 **Cross-cutting links:**
-- Multi-root 3-tier settings (`Folder` scope, `@folder`, untitled Primary sharing, local layout fallback): [Multi-Root Workspaces](multi-root-workspaces.md)
+- Multi-root 3-tier settings (`Folder` scope, `@folder`, untitled Primary sharing): [Multi-Root Workspaces](multi-root-workspaces.md)
 - Debugger settings controls (`DebugSettingsSection.tsx`, `debug*` keys, session auth secret clearing): [Debugger & Data Source Runner](debugger-and-datasource-runner.md)
 - Shared IPC protocol & `Settings` / `DEFAULT_SETTINGS` / `BackendApi` types: `src/shared/protocol.ts`
 - OKLCH tone/material curves, Folio Bento chrome, and typography policy: [UI-DESIGN.md](../UI-DESIGN.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md)
@@ -154,6 +154,8 @@ Append-only log of changes from the initial design.
 | `2026-12-14` | ADR 0057 blend | opencode v2.5.1 | Opencode-first storage, Structured/Raw drawer, assets, copy/promote, v2 `mcp.servers` & 15 keys. |
 | `2026-12-14` | ADR 0058 starter | Starter & MCP | Added 28-item SSL Starter Pack installer (QuickPick, skip-existing) & User `ssl-mcp-server` helper. |
 | `2026-12-24` | Low-window profile | 81px settings list | Settings keep `210px`; under `760px` high the sample shrinks, or stands beside them from `860px` wide. |
+| `2026-12-25` | Explorer follows | No such setting | `explorerFollowsFile`, on: the tree opens to the file in front (ADR 0084). |
+| `2026-12-25` | Layout | Was a setting | Where the panels stand is no setting any more (ADR 0083). |
 
 ---
 

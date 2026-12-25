@@ -15,7 +15,7 @@ const tool = <N extends string>(name: N, description: string, properties: Record
 
 export const EDITOR_TOOLS = [
 	tool("read", "Read a file as it is in the editor, edits that are not saved included. Each line comes with its number and a tab, which are not part of the text.", { path: PATH, from: line("First line, to read a part"), to: line("Last line") }, ["from", "to"]),
-	tool("search", "Find a text in the files of the project, whatever its case. Gives the path, line number and text of each line that has it. Use it to see who calls a script, or which files name a table.", { text: text("What to look for: plain text, not a pattern") }),
+	tool("search", "Find a text in the files of the project, whatever its case. Gives the path, line number and text of each line that has it, and the files that have it in their name. Use it to see who calls a script, or which files name a table.", { text: text("What to look for: plain text, not a pattern") }),
 	tool("reference", "Look SSL up in the reference: a built-in function, class, keyword or operator by its name, or what it is for. Use it before you write a call you are not sure of. Search looks in the project only, and has none of this.", { text: text("A name as ExecFunction, several with commas between, or a word or two on what it is for, as transaction") }),
 	tool("edit", "Change a file: one passage gives way to another. The passage must stand in the file exactly once, so bring the lines around it where it would not. Make one edit for each place that changes. The answer says what the language server finds wrong since.", {
 		path: PATH,

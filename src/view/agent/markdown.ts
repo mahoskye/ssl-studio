@@ -3,7 +3,6 @@
 // same step (editor/markdownHtml.ts), plus clickable [[wikilinks]], ticket keys,
 // and file#L12 / file#heading anchors.
 import DOMPurify from "dompurify";
-import { Marked } from "marked";
 import { snapshot } from "solid-js";
 import { findHeadingLine } from "../../shared/markdownEdit";
 import { isFenceClose, matchFenceOpen } from "../../shared/markdownFences";
@@ -12,7 +11,7 @@ import { isInside, relativeTo, resolvePath } from "../../shared/paths";
 import type { DocFile, Workspace } from "../../shared/protocol";
 import { parseSafeHttpUrl } from "../../shared/safeUrl";
 import { backend } from "../backend";
-import { finishMarkdown, type NameResolver, type TicketRef } from "../editor/markdownHtml";
+import { drawnMarkdown, finishMarkdown, type NameResolver, type TicketRef } from "../editor/markdownHtml";
 import { searchFor } from "../panels/Search";
 import { isAllowedContextPath } from "../plan/assist";
 import { docs } from "../project";
@@ -51,7 +50,7 @@ export const REPLY_PURIFY_CONFIG = {
  * styles are given, and a reply is not the window: `<div class="overlay"><div class="dialog">…` drew itself over
  * the whole window as one of the app's dialogs, with a live link in it, and came back with the saved conversation.
  * The classes kept are the two the Markdown renderer writes itself: a code block's language, which the highlighter
- * reads, and the drawn box of a task (`taskBox`), on a span and spelled exactly as it is written there.
+ * reads, and the drawn box of a task (`drawnMarkdown`), on a span and spelled exactly as it is written there.
  */
 export function replyKeepsAttribute(tag: string, name: string, value: string): boolean {
 	const attr = name.toLowerCase();
@@ -70,21 +69,9 @@ export function replyKeepsAttribute(tag: string, name: string, value: string): b
 	return true;
 }
 
-/**
- * The box of a task in a list, drawn. The Markdown renderer writes `- [ ] step` and `- [x] done` with an `<input>`,
- * and a reply may hold no input of any kind (FORBIDDEN): the sanitiser took the box out and left a plain bullet,
- * done or not, while the panel's own starter asks the model for a checklist. So the box is not an input at all. It
- * is an empty span the stylesheet draws (`.task-box`), which cannot be ticked, focused or sent anywhere: a reply
- * is not a form. An `<input>` that a reply writes itself, a checkbox among them, is refused as it was.
- */
-const taskBox = (checked: boolean) => `<span class="task-box${checked ? " checked" : ""}" role="img" aria-label="${checked ? "Done" : "Not done"}"></span> `;
-
-/** The Markdown renderer of the replies: the one every other view uses, but for the box of a task. */
-const replyMarked = new Marked({ renderer: { checkbox: ({ checked }) => taskBox(Boolean(checked)) } });
-
 /** A reply's Markdown as HTML, before it is cleaned: what the sanitiser is given. */
 export function replyMarkup(text: string): string {
-	return replyMarked.parse(rewriteFileLinksBeforeParse(text), { async: false, gfm: true }) as string;
+	return drawnMarkdown.parse(rewriteFileLinksBeforeParse(text), { async: false, gfm: true }) as string;
 }
 
 let replySanitizer: typeof DOMPurify | undefined;

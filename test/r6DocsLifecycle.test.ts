@@ -93,14 +93,14 @@ describe("Round 6 Wave 1.4 — Schema sync target-doc & markDropped parity", () 
 
 		const tables = parseCreateTables(ddl, { includeStandaloneAlter: true });
 
-		const kept = mergeSqlTablesIntoMarkdown(existingMd, tables, "schema/database/sample_batch.sql", { markDropped: false });
+		const kept = mergeSqlTablesIntoMarkdown(existingMd, tables, { markDropped: false });
 		expect(kept.text).toContain("`REMOVED_COL`");
 		expect(kept.text).toContain("Keep untouched when requested");
 		expect(kept.text).not.toContain("[deprecated / dropped in SQL]");
 		expect(kept.text).toContain("Custom analyst note");
 		expect(kept.text).toContain("`STATUS_FLAG`");
 
-		const marked = mergeSqlTablesIntoMarkdown(existingMd, tables, "schema/database/sample_batch.sql", { markDropped: true });
+		const marked = mergeSqlTablesIntoMarkdown(existingMd, tables, { markDropped: true });
 		expect(marked.text).toContain("`REMOVED_COL`");
 		expect(marked.text).toContain("[deprecated / dropped in SQL]");
 		expect(marked.text).toContain("Custom analyst note");

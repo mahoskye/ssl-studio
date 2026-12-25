@@ -539,21 +539,30 @@ export function workLinkOf(ticket: DocFile, file: DocFile, kind: WorkGroup["kind
 		}
 		const thisNamesOther = Boolean(ticket.tickets?.some((named) => same(named, otherKey)));
 		const otherNamesThis = Boolean(file.tickets?.some((named) => same(named, key)));
+		// Which of the two has to wait is what one looks for here, whichever of them says it.
+		const names = (keys: readonly string[] | undefined, one: string) => Boolean(keys?.some((named) => same(named, one)));
+		const waits = names(ticket.blockedBy, otherKey) || names(file.blocks, key);
+		const holdsUp = names(ticket.blocks, otherKey) || names(file.blockedBy, key);
+		if (waits !== holdsUp) {
+			return waits
+				? { reason: `blocks ${key}`, detail: `${key} waits for ${otherKey}, by the blocks: or blocked-by: of ${names(ticket.blockedBy, otherKey) ? key : otherKey}.` }
+				: { reason: `waits for ${key}`, detail: `${otherKey} waits for ${key}, by the blocks: or blocked-by: of ${names(ticket.blocks, otherKey) ? key : otherKey}.` };
+		}
 		if (thisNamesOther && otherNamesThis) {
 			return {
-				reason: "related: (both)",
+				reason: "related",
 				detail: `${key} and ${otherKey} both name each other in their frontmatter.`,
 			};
 		}
 		if (thisNamesOther) {
 			return {
-				reason: "ticket related:",
-				detail: `Listed under related: / blocks: in ${ticket.name}'s YAML frontmatter.`,
+				reason: "related",
+				detail: `${key} names ${otherKey} as related.`,
 			};
 		}
 		return {
-			reason: `${otherKey} names ${key}`,
-			detail: `${otherKey} lists ${key} in its related: / blocks: frontmatter.`,
+			reason: "related",
+			detail: `${otherKey} names ${key} as related.`,
 		};
 	}
 
@@ -969,6 +978,7 @@ export function docsGoverningFile(
 			if (file.group === "specs") matchedSpecs.push(file);
 			if (file.group === "registries") matchedRegistries.push(file);
 		}
+		if (file.namesScripts?.some((ref) => codeMatchesRef(filePath, ref, root, displayPath))) add(file, "names the script");
 		if (file.testScripts?.some((ref) => codeMatchesRef(filePath, ref, root, displayPath))) {
 			add(file, file.group === "plans" ? "plan test script" : "test script");
 			if (file.group === "plans" && !matchedPlans.includes(file)) matchedPlans.push(file);
@@ -1109,6 +1119,14 @@ export function scriptsForTicket(files: readonly DocFile[], key: string, options
  * Unlike `ticketAtHand()`, NEVER blindly falls back to an unrelated active ticket when `filePath`
  * has no association with any ticket!
  */
+/** The tickets of a number of files: the one most of them are for first, `front` before another of as many. */
+export function commonestTickets(ofFiles: readonly (readonly string[])[], front = ""): string[] {
+	const counted = new Map<string, number>();
+	for (const keys of ofFiles) for (const key of keys) counted.set(key, (counted.get(key) ?? 0) + 1);
+	const inFront = (key: string) => (key.toLowerCase() === front.toLowerCase() ? 1 : 0);
+	return [...counted].sort(([a, m], [b, n]) => n - m || inFront(b) - inFront(a)).map(([key]) => key);
+}
+
 /**
  * Returns ALL ticket keys governing `filePath` (active tickets first), for multi-ticket
  * commit-prefix chips in Git and traceability views.
@@ -1167,10 +1185,20 @@ export function ticketsForFile(
 			}
 		}
 	}
+	// The tests of a script belong to its ticket, which seldom names them.
+	const tested = /^(.+?)_?Tests?$/i.exec(stripExt(clean.slice(clean.lastIndexOf("/") + 1)))?.[1];
+	if (!candidates.length && tested) {
+		for (const t of tickets) {
+			const named = [...(t.namesScripts ?? []), ...(t.codeRefs ?? []).map((ref) => stripExt(slashes(ref)).replaceAll("/", "."))];
+			if (named.some((name) => name.toLowerCase().split(".").slice(-2).includes(tested))) pushKey(t.ticket!);
+		}
+	}
+	// An epic names the scripts of all its tickets, and is in progress as long as any of them: the ticket itself is meant.
+	const holds = (a: DocFile) => (candidates.some((b) => b !== a && same(b.parent, a.ticket)) ? 1 : 0);
 	candidates.sort((a, b) => {
 		const aActive = toneOf(a.status) === "active" ? 0 : 1;
 		const bActive = toneOf(b.status) === "active" ? 0 : 1;
-		return aActive - bActive || (a.ticket ?? "").localeCompare(b.ticket ?? "", undefined, { numeric: true });
+		return holds(a) - holds(b) || aActive - bActive || (a.ticket ?? "").localeCompare(b.ticket ?? "", undefined, { numeric: true });
 	});
 	return candidates.map((t) => t.ticket!);
 }

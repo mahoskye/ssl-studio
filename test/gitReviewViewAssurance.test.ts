@@ -579,7 +579,7 @@ const {
 	useGit,
 	commit,
 } = await import("../src/view/git");
-const { closeReview, openComparison, openReview, resolveReviewTargetPath, review, ReviewView } = await import("../src/view/editor/Review");
+const { closeReview, openComparison, openReview, renderMarkdownBlockHtml, resolveReviewTargetPath, review, ReviewView } = await import("../src/view/editor/Review");
 const { gitRemoteForRepo, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { useGitMarks } = await import("../src/view/editor/gitMarks");
 const gitPanelMod = await import("../src/view/panels/Git");
@@ -2937,5 +2937,16 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 				}
 			},
 		);
+	});
+});
+
+describe("a rendered comparison of a document", () => {
+	test("a point that was ticked shows its box, empty on one side and ticked on the other", () => {
+		const before = renderMarkdownBlockHtml("- [ ] The price is right");
+		const after = renderMarkdownBlockHtml("- [x] The price is right");
+		expect(before).toContain('aria-label="Not done"');
+		expect(after).toContain('aria-label="Done"');
+		// Drawn, never a field: a comparison is not a form.
+		expect(before + after).not.toContain("<input");
 	});
 });

@@ -5,6 +5,7 @@
 import { createEffect, createSignal, For, onCleanup, onFlush, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { placeAnchoredMenu } from "../shared/contextMenu";
+import { typeAhead, typedWord } from "./panels/rowMoves";
 import { Icon } from "./Icon";
 import { modalOpen, setMenuPopupOpen } from "./modal";
 import { onWorkspaceFullReset, workspaceResetEpoch } from "./state";
@@ -160,6 +161,7 @@ export function createMenuController(props: {
 		setMenuPopupOpen(menuToken, false);
 		detachListeners();
 	});
+	const word = typedWord();
 	const onKey = (e: KeyboardEvent) => {
 		const all = items();
 		if (!all) return;
@@ -173,6 +175,11 @@ export function createMenuController(props: {
 		if (to) {
 			e.preventDefault();
 			focusAt(to());
+		} else if (e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
+			// As in a list: letters go to the entry they begin, so that Enter does not run the first one instead.
+			e.preventDefault();
+			const found = typeAhead(all.map((item) => (item === "separator" || item.disabled ? "" : item.label)), at, word(e.key));
+			if (found >= 0) focusAt(found);
 		} else if (e.key === "Escape" || e.key === "Tab") {
 			e.preventDefault();
 			e.stopPropagation();

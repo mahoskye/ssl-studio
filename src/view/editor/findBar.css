@@ -1,0 +1,148 @@
+/* The bar that finds and replaces, in a table and in a document. */
+.table-find-bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--space-2);
+	padding: var(--space-1) var(--space-4);
+	border-bottom: 1px solid var(--border);
+	background: var(--tab-bg);
+	font-size: var(--text-sm);
+	flex: none;
+}
+.table-find-group {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--space-1);
+	min-width: 0;
+}
+.table-find-input {
+	width: clamp(120px, 16vw, 210px);
+	min-height: 0;
+	padding: 2px var(--space-2);
+	font-size: var(--text-sm);
+	font-family: var(--ui-font);
+	color: var(--input-fg);
+	background: var(--input-bg);
+	border: 1px solid var(--input-border);
+	border-radius: var(--radius-sm);
+}
+.table-find-input:focus {
+	border-color: var(--accent);
+}
+.table-find-input:focus:not(:focus-visible) {
+	outline: none;
+}
+.table-find-input:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: -1px;
+	border-color: var(--accent);
+}
+.table-find-count {
+	min-width: 5.5ch;
+	text-align: center;
+	font-size: var(--text-xs);
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+.table-find-count.empty {
+	color: var(--warning);
+}
+.table-find-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 3px;
+	min-height: 0;
+	padding: 2px var(--space-2);
+	font-size: var(--text-xs);
+	color: var(--fg);
+	background: var(--side-bg);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	white-space: nowrap;
+}
+.table-find-btn:hover:not(:disabled) {
+	border-color: var(--accent);
+	color: var(--strong-fg);
+}
+.table-find-btn:disabled {
+	opacity: 0.45;
+	cursor: default;
+}
+.table-find-toggle {
+	min-height: 0;
+	padding: 2px var(--space-2);
+	font-size: var(--text-xs);
+	color: var(--muted);
+	background: transparent;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	white-space: nowrap;
+}
+.table-find-toggle:hover {
+	color: var(--strong-fg);
+	border-color: var(--input-border);
+}
+.table-find-toggle[aria-pressed="true"] {
+	color: var(--strong-fg);
+	border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+	background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.table-find-icon-btn {
+	min-height: 0;
+	padding: 2px 4px;
+	color: var(--muted);
+}
+.table-find-icon-btn:hover:not(:disabled) {
+	color: var(--strong-fg);
+}
+.table-find-icon-btn:disabled {
+	opacity: 0.4;
+	cursor: default;
+}
+.table-find-close {
+	margin-left: auto;
+}
+.table-find-input.invalid {
+	border-color: var(--error, var(--warning));
+}
+.table-find-err {
+	font-size: var(--text-xs);
+	font-weight: 500;
+	color: var(--error, var(--warning));
+	white-space: nowrap;
+}
+.table-find-toggle:disabled {
+	opacity: 0.42;
+	cursor: default;
+}
+
+/* In a document it stands above the page, and may be narrower. */
+.cm-find-bar {
+	position: relative;
+	padding: var(--space-1) calc(30px * var(--ui-scale)) var(--space-1) var(--space-3);
+	font-family: var(--ui-font);
+}
+.cm-find-bar .table-find-group {
+	flex: 1 1 100%;
+	flex-wrap: wrap;
+}
+.cm-find-bar .table-find-input {
+	flex: 0 1 210px;
+	min-width: 90px;
+	width: auto;
+}
+.cm-find-bar .table-find-close {
+	position: absolute;
+	top: var(--space-1);
+	right: var(--space-1);
+}
+/* What to put there stands under what to find: as far in as the button that opens it is wide. */
+.cm-find-second {
+	padding-left: calc(32px * var(--ui-scale));
+}
+.cm-find-bar [hidden] {
+	display: none;
+}

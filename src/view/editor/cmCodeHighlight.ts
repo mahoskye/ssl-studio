@@ -40,6 +40,11 @@ type MissingJob = {
 	themeVer: number;
 };
 
+/** Where the text begins: after the properties, if the document has any. */
+export function textStart(state: EditorState): number {
+	const end = frontmatterEnd(state);
+	return end ? Math.min(end + 1, state.doc.length) : 0;
+}
 function frontmatterEnd(state: EditorState): number {
 	const fm = frontMatter(state.doc.toString());
 	if (!fm.lines || fm.lines > state.doc.lines) return 0;

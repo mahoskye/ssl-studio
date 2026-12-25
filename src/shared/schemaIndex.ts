@@ -272,23 +272,8 @@ const describesSchema = (f: DocFile) => f.exists && f.group === "schema" && !isC
  */
 export const hasSchemaTables = (files: readonly DocFile[]): boolean => files.some(describesSchema);
 
-/**
- * Scans `codeText` (an SSL/SQL script or selection) in O(N) time for whole-identifier references
- * to documented schema tables/objects (e.g. `DEMO_HOLIDAYS`, `DEMO_OUTAGES`) so the Agent can inject
- * their exact column definitions instead of a generic 25-table summary.
- *
- * The text is searched as it is given: a caller that does not want a name in a comment to count gives it without
- * its comments (`withoutComments` in `src/view/lsp/facts.ts`). This used to take the comments out itself, with one
- * reader for SQL and SSL at once that read SSL by hand (ADR 0003): it ended an SSL comment at a `*\/` where one
- * came later in the file and honoured a backslash in a string, neither of which SSL does. Where SSL's comments are
- * is now asked of the language server.
- */
-export function referencedSchemaTables(codeText: string, files: readonly DocFile[], limit = 8): DocFile[] {
-	if (!codeText.trim()) return [];
-	const schemaDocs = files.filter(describesSchema);
-	if (!schemaDocs.length) return [];
-
-	// Tokenize into a lowercase Set for O(1) per-key lookup.
+/** The names a code text has, in lower case, with the parts of those that have dots: looked up one by one in a Set. */
+function namesInCode(codeText: string): Set<string> {
 	// Normalize bracketed/quoted dot-joins (`[dbo].[ORDERS]` -> `dbo.ORDERS`) without breaking `$`/`#` word boundaries.
 	const stripped = codeText.replace(/[\]"`]\s*\.\s*[\["`]/g, ".");
 	const tokens = new Set<string>();
@@ -306,6 +291,39 @@ export function referencedSchemaTables(codeText: string, files: readonly DocFile
 			}
 		}
 	}
+	return tokens;
+}
+
+/** The names of the tables a code text uses, as the documents of `referencedSchemaTables` write them: one document may describe many. */
+export function referencedTableNames(codeText: string, described: readonly DocFile[]): string[] {
+	const tokens = namesInCode(codeText);
+	const names = new Map<string, string>();
+	for (const doc of described) {
+		const used = (doc.schemaObjects ?? []).filter((name) => tokens.has(name.toLowerCase()) || tokens.has(name.split(".").pop()!.toLowerCase()));
+		for (const name of used.length ? used : [doc.title || doc.name.replace(/^.*[\\/]/, "").replace(SCHEMA_EXT_RE, "")]) {
+			if (!names.has(name.toLowerCase())) names.set(name.toLowerCase(), name);
+		}
+	}
+	return [...names.values()];
+}
+
+/**
+ * Scans `codeText` (an SSL/SQL script or selection) in O(N) time for whole-identifier references
+ * to documented schema tables/objects (e.g. `DEMO_HOLIDAYS`, `DEMO_OUTAGES`) so the Agent can inject
+ * their exact column definitions instead of a generic 25-table summary.
+ *
+ * The text is searched as it is given: a caller that does not want a name in a comment to count gives it without
+ * its comments (`withoutComments` in `src/view/lsp/facts.ts`). This used to take the comments out itself, with one
+ * reader for SQL and SSL at once that read SSL by hand (ADR 0003): it ended an SSL comment at a `*\/` where one
+ * came later in the file and honoured a backslash in a string, neither of which SSL does. Where SSL's comments are
+ * is now asked of the language server.
+ */
+export function referencedSchemaTables(codeText: string, files: readonly DocFile[], limit = 8): DocFile[] {
+	if (!codeText.trim()) return [];
+	const schemaDocs = files.filter(describesSchema);
+	if (!schemaDocs.length) return [];
+
+	const tokens = namesInCode(codeText);
 	if (!tokens.size) return [];
 
 	// Prefer Markdown docs over SQL when both share a stem.

@@ -143,6 +143,10 @@ Append-only log of changes from the initial design.
 | `2026-12-14` | Cycle 3 ratchet | C3-BG-01..12,Q1 | Epoch guards, reset, edit conflict, proto, MR names, IME, Mac keys, MD, focus, stale pill. |
 | `2026-12-16` | ADR 0060 | Fallback views | Blocks and Call Graph are built only from the pinned server's own tree and graph. |
 | `2026-12-23` | Back to the graph | Another procedure | Back shows the procedure the graph was left from. |
+| `2026-12-25` | Long scripts | Walked by each row | A block's place is worked out once: 6,000 lines held the window for minutes. |
+| `2026-12-25` | Graph at the start | Calls missing | It waits until the server has read the project, and says so. |
+| `2026-12-25` | Keyboard in graph | Nowhere at first | The script it opens on has the keyboard, and has it again on coming back. |
+| `2026-12-25` | Tables of a script | Name of document | The table itself is named, where one document describes many. |
 
 ---
 

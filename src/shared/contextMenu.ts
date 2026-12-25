@@ -369,3 +369,11 @@ export function docIssueDedupKey(
 	if (issue.line <= 1) return `${fsPath}:${issue.line}:${code}:${issue.message}`;
 	return issue.column && issue.column > 1 ? `${fsPath}:${issue.line}:${issue.column}:${code}` : `${fsPath}:${issue.line}:${code}`;
 }
+
+/** A long question of a dialog: the question itself for its heading, and what is said about it. No question that fits a heading: `["", all]`. */
+export function questionAndRest(text: string): [string, string] {
+	const at = /\?(?=\s+\S)/.exec(text)?.index ?? -1;
+	const question = text.slice(0, at + 1).trim();
+	if (at < 0 || question.length > 90 || question.includes("\n")) return ["", text];
+	return [question, text.slice(at + 1).trim()];
+}

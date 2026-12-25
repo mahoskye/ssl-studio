@@ -239,7 +239,36 @@ const LOOKS_ADO_HTML_RE = /^\s*<(?:div|p|ul|ol|table|span|br|h[1-6]|strong|b|em|
  * are converted to Markdown; Markdown bodies (including inline HTML blocks) are preserved.
  * What it leaves open is closed, a code fence or an HTML comment: the rest of the ticket was part of it.
  */
-const described = (text: string, wiki: boolean, allowHtml = false) => withTagClosed(withFenceClosed(asMarkdown(text, wiki, allowHtml)));
+const described = (text: string, wiki: boolean, allowHtml = false) => withoutTags(withTagClosed(withFenceClosed(asMarkdown(text, wiki, allowHtml))));
+/** A word behind a `#` in the other system's text ("the last line is #END") is no tag of this project. Code is left as it is. */
+function withoutTags(text: string): string {
+	let fence = "";
+	let list = false;
+	let indented = false;
+	let blank = true;
+	return text
+		.split("\n")
+		.map((line) => {
+			// A fence may stand in a quote or in an item of a list.
+			const mark = /^(?:[\s>]|[-*+]\s|\d+[.)]\s)*(`{3,}(?!.*`)|~{3,})/.exec(line)?.[1];
+			if (mark && (!fence || (mark[0] === fence[0] && mark.length >= fence.length))) {
+				fence = fence ? "" : mark;
+				return line;
+			}
+			if (fence) return line;
+			const empty = !line.trim();
+			const deep = /^(?: {4}|\t)/.test(line);
+			if (/^\s*(?:[-*+]|\d+[.)])\s/.test(line) && !(deep && !list)) list = true;
+			else if (!empty && !/^\s/.test(line)) list = false;
+			// Four spaces after an empty line are code, but within a list they are the item's text.
+			indented = deep && !list && (blank || indented);
+			blank = empty;
+			return indented ? line : line.replace(NO_TAG_OR_HASH, (all, _code?: string, before?: string) => (before === undefined ? all : `${before}\\#`));
+		})
+		.join("\n");
+}
+/** Code within a line, an HTML tag, a link's target and an address, which are left as they are; or a `#` before a word. */
+const NO_TAG_OR_HASH = /(?:(`+)(?!`).*?[^`]\1(?!`)|<[^>\n]+>|\]\([^)\n]*\)|https?:\/\/[^\s)>]+)|(^|[\s([{"'.,;:])#(?=[A-Za-z])/g;
 /** The kinds of HTML that do not end at a blank line, and so run on until they are closed. */
 function withTagClosed(text: string): string {
 	if (!/^ {0,3}<(?:!--|pre|script|style|textarea)/im.test(text)) return text;
