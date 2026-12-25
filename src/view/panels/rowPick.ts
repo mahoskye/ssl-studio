@@ -35,7 +35,10 @@ export function rowPick<T>(rows: () => readonly string[]): RowPick<T> {
 			createEffect(
 				() => [key(), item()] as const,
 				([at, now]) => {
+					// A row that was gone and is there again is not one of those chosen: they were chosen for something else.
+					const back = !there.has(at) && untrack(picked).has(at);
 					there.set(at, now);
+					if (back) setPicked((all) => new Set([...all].filter((one) => one !== at)));
 					// A row that was read again is there before this one goes.
 					return () => void (there.get(at) === now && there.delete(at));
 				},
@@ -59,7 +62,13 @@ export function rowPick<T>(rows: () => readonly string[]): RowPick<T> {
 			return true;
 		},
 		key(e) {
-			if (e.key === "Escape") return untrack(picked).size > 0 && (none(), true);
+			if (e.key === "Escape") {
+				if (!untrack(picked).size) return false;
+				none();
+				// The next row chosen with Ctrl is the first.
+				from = null;
+				return true;
+			}
 			if (e.key.toLowerCase() !== "a" || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return false;
 			setPicked(new Set(rows().filter((one) => there.has(one))));
 			return true;

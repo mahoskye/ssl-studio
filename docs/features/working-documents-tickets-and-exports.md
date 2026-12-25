@@ -188,6 +188,8 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | 2026-12-25 | SQL in front | Folder to look in | The file in front is offered first, wherever it lies. |
 | 2026-12-25 | Release notes | All SQL applied | They name the files that change the database, and none that only add rows (ADR 0065). |
 | 2026-12-25 | Before it goes out | How many things | The notice says which things to look at. |
+| 2026-12-25 | In review | Beside in progress | A project's own `in review` no longer takes `in progress` off the list of statuses. |
+| 2026-12-25 | Imported code | Stays as it was | Code in a quote, a list or by its indent, and addresses, gain no backslash and no fence. |
 
 ---
 

@@ -1046,6 +1046,14 @@ describe("View core — a settings save that fails, with the disk unreadable aft
 		expect(notices().some((text) => text.includes("could not be read back"))).toBe(false);
 	});
 
+	test("where a colleague's panels stand, in the project's settings file, is not where this person's do", async () => {
+		const effective = { ...settingsWith({}), layout: { ...DEFAULT_SETTINGS.layout, left: false, leftWidth: 777, dock: { git: "right" } } };
+		rpcHandler = (method) => (method === "settings" ? { effective, user: {}, workspace: {} } : method === "themes" ? [] : null);
+		await loadSettings(true);
+		flush();
+		expect(snapshot(state).settings.layout).toEqual(DEFAULT_SETTINGS.layout);
+	});
+
 	test("the layout on screen is the view's own, and is not put back with the rest", async () => {
 		reading({ save: "ctrl+s" });
 		await loadSettings(true);

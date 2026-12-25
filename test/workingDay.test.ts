@@ -6,7 +6,7 @@ import { referencedSchemaTables, referencedTableNames } from "../src/shared/sche
 import { describe, expect, test } from "bun:test";
 import { SearchQuery } from "@codemirror/search";
 import { EditorState } from "@codemirror/state";
-import { createRoot, flush } from "solid-js";
+import { createEffect, createRoot, createSignal, flush, mapArray } from "solid-js";
 import { continuesItem } from "../src/shared/listIndent";
 import { statusChoices, statusSaid } from "../src/shared/projectDocs";
 import type { DocFile } from "../src/shared/protocol";
@@ -38,6 +38,10 @@ describe("a ticket's status", () => {
 		expect(choices).toContain("In Review");
 		expect(choices.indexOf("In Review")).toBeGreaterThan(choices.indexOf("To Do"));
 		expect(choices.indexOf("In Review")).toBeLessThan(choices.indexOf("Done"));
+	});
+	test("a ticket in review does not take \"in progress\" off the list", () => {
+		expect(statusChoices({ group: "tickets" }, ["open", "in review"])).toEqual(["open", "in progress", "in review", "done", "blocked", "dropped"]);
+		expect(statusSaid({ group: "tickets" }, "in progress", ["Ready for test", "To Do"])).toBe("In progress");
 	});
 	test("what the application sets itself is said in the project's word", () => {
 		expect(statusSaid({ group: "tickets" }, "done", ["To Do", "Closed"])).toBe("Closed");
@@ -236,10 +240,49 @@ describe("several rows chosen together", () => {
 		expect(clipFollows(held, () => null)).toBeNull();
 	});
 	test("the same files in the system's clipboard are this app's own, and another number of them is not", () => {
-		const held = { path: "/w/a", kind: "file" as const, cut: true, offered: "/w/a", more: [{ path: "/w/b", kind: "file" as const }] };
+		const held = { path: "/w/a", kind: "file" as const, cut: true, offered: ["/w/a", "/w/b"], more: [{ path: "/w/b", kind: "file" as const }] };
 		const [a, b] = [{ path: "/w/a", kind: "file" as const }, { path: "/w/b", kind: "file" as const }];
 		expect(pastedFromOutside(held, [a, b])).toBeNull();
 		expect(pastedFromOutside(held, [a])).toEqual([a]);
+	});
+	test("a cut of several stays a cut when one of them was thrown away or renamed since", () => {
+		const file = (path: string) => ({ path, kind: "file" as const });
+		const held = { ...file("/w/a"), cut: true, offered: ["/w/a", "/w/b", "/w/c"], more: [file("/w/b"), file("/w/c")] };
+		const gone = clipFollows(held, (path) => (path === "/w/a" ? null : path));
+		expect(pastedFromOutside(gone, [file("/w/b"), file("/w/c")])).toBeNull();
+		const renamed = clipFollows(held, (path) => (path === "/w/b" ? "/w/b2" : path));
+		expect(pastedFromOutside(renamed, [file("/w/a"), file("/w/c")])).toBeNull();
+		// Copied in the file manager since: fewer of them, or another.
+		expect(pastedFromOutside(renamed, [file("/w/a")])).toHaveLength(1);
+		expect(pastedFromOutside(gone, [file("/w/b"), file("/x/c")])).toHaveLength(2);
+	});
+	test("a row that went and came back is not chosen any more, and after Escape Ctrl begins anew", () => {
+		const { pick, setRows, dispose } = createRoot((dispose) => {
+			const [shown, setRows] = createSignal<readonly string[]>(rows);
+			const pick = rowPick<string>(shown);
+			const drawn = mapArray(shown, (key) => pick.drawn(() => key, () => key));
+			createEffect(drawn, () => {});
+			return { pick, setRows, dispose };
+		});
+		flush();
+		pick.click("a", click());
+		pick.click("c", click({ shiftKey: true }));
+		flush();
+		setRows(["c", "d"]);
+		flush();
+		setRows(rows);
+		flush();
+		expect(pick.with("a", "a")).toEqual(["a"]);
+		pick.click("a", click());
+		pick.click("b", click({ ctrlKey: true }));
+		flush();
+		pick.key({ key: "Escape" } as KeyboardEvent);
+		flush();
+		pick.click("d", click({ ctrlKey: true }));
+		flush();
+		expect(rows.filter((row) => pick.has(row))).toEqual([]);
+		expect(pick.with("d", "d")).toEqual(["d"]);
+		dispose();
 	});
 });
 
@@ -249,6 +292,12 @@ describe("tickets from another system", () => {
 		expect(tickets[0]!.description).toContain("The last line is \\#END and `#KEPT` stays.");
 		expect(tickets[0]!.description).toContain("\n#IN CODE\n");
 		expect(extractTags(tickets[0]!.description)).toEqual([]);
+	});
+	test("code in a quote or by its indent, a link and an address keep their #", () => {
+		const said = (text: string) => ticketsFromTable(parseCsv(`Key,Title,Description\nA-1,x,"${text.replaceAll('"', '""')}"\n`)).tickets[0]!.description;
+		for (const text of ["> ```sql\n> SELECT * FROM #TMP\n> ```", "As it was:\n\n    SELECT * FROM #TMP\n    DROP TABLE #TMP", "See [the part](#part) and https://x.test/a#part", 'A <a href="#part">part</a> here', "- ```sql\n  SELECT * FROM #TMP\n  ```", "1. ```sql\n   SELECT 1\n   ```\n\nand then"])
+			expect(said(text)).toBe(text);
+		expect(said("- an item\n\n    with #END in it")).toBe("- an item\n\n    with \\#END in it");
 	});
 });
 

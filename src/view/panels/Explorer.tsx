@@ -428,7 +428,7 @@ let offering: Promise<void> = Promise.resolve();
 function holdForPaste(held: Clip) {
 	setClip(held);
 	offering = backend.filesToClipboard(clipItems(held).map((item) => item.path)).then(
-		(there) => void (there?.length && setClip((cur) => (cur === held ? { ...held, offered: there[0] } : cur))),
+		(there) => void (there?.length && setClip((cur) => (cur === held ? { ...held, offered: there } : cur))),
 		() => {},
 	);
 }

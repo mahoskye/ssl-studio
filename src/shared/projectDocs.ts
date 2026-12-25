@@ -484,6 +484,14 @@ type StatusOf =
 	  }
 	| undefined;
 
+/** Words that say the same as one of ours, and so stand in its place. "In review" is under way as well, and is not "in progress". */
+const SAME_WORD: Record<string, readonly string[]> = {
+	open: ["to do", "todo", "new"],
+	"in progress": ["doing", "started", "under way"],
+	done: ["closed", "resolved", "complete", "completed"],
+	dropped: ["not needed", "not planned", "won't do", "wontfix", "cancelled", "canceled"],
+};
+const sameWord = (theirs: string, ours: string) => theirs.toLowerCase() === ours || Boolean(SAME_WORD[ours]?.includes(theirs.toLowerCase())) || (ours === "blocked" && isBlocked(theirs));
 /** Whether two words are the same step of the work. What is blocked waits as well, and is a step of its own. */
 const sameStep = (a: string, b: string) => toneOf(a) === toneOf(b) && isBlocked(a) === isBlocked(b);
 
@@ -491,7 +499,7 @@ const sameStep = (a: string, b: string) => toneOf(a) === toneOf(b) && isBlocked(
  * What a document's status is chosen from. `used` are the statuses that the project's documents of its kind have: its
  * own words come first and keep their spelling, since tickets that came with "To Do" and "In Progress" were offered
  * "open" and "in progress", and one choice gave the project two spellings of one status. For a ticket a word the
- * project has takes the place of ours for the same step. Any other word can still be written in the text.
+ * project has takes the place of ours where it says the same. Any other word can still be written in the text.
  */
 export function statusChoices(file: StatusOf, used: readonly (string | undefined)[] = []): string[] {
 	const counts = new Map<string, number>();
@@ -503,7 +511,7 @@ export function statusChoices(file: StatusOf, used: readonly (string | undefined
 	const capital = own.filter((word) => /^\p{Lu}/u.test(word)).length * 2 > own.length;
 	const steps = usual.map((word) => {
 		const same = own.filter((other) => other.toLowerCase() === word);
-		const instead = same.length || file?.group !== "tickets" ? same : own.filter((other) => sameStep(other, word));
+		const instead = same.length || file?.group !== "tickets" ? same : own.filter((other) => sameWord(other, word));
 		return instead.length ? instead : [capital ? word[0]!.toUpperCase() + word.slice(1) : word];
 	});
 	// A word of the project that is none of those goes after the last of its step.
@@ -519,7 +527,7 @@ export function statusChoices(file: StatusOf, used: readonly (string | undefined
 /** The word a project has for one of our statuses, for what the application sets itself. */
 export function statusSaid(file: StatusOf, word: string, used: readonly (string | undefined)[]): string {
 	const choices = statusChoices(file, used);
-	return choices.find((choice) => choice.toLowerCase() === word) ?? choices.find((choice) => sameStep(choice, word)) ?? word;
+	return choices.find((choice) => choice.toLowerCase() === word) ?? choices.find((choice) => sameWord(choice, word)) ?? word;
 }
 
 /** The states a document of each kind is usually in, in the order it moves through them. */

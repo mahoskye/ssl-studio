@@ -2032,17 +2032,12 @@ export async function loadSettings(fresh = false) {
 	const cur = snapshot(state);
 	const active = cur.groups[cur.activeGroup]?.active ?? null;
 	const activeEffective = resolveEffectiveSettingsForPath(active, cur.workspace);
-	let freshEffective = activeEffective;
-	if (fresh && cur.workspace) {
-		const wsKey = workspaceKeyOf(cur.workspace);
-		const localLayout = wsKey ? recallLocalLayout(wsKey) : null;
-		if (localLayout) {
-			freshEffective = { ...activeEffective, layout: { ...activeEffective.layout, ...localLayout } };
-		}
-	}
+	const wsKey = cur.workspace ? workspaceKeyOf(cur.workspace) : null;
+	// Where the panels stand is kept on this computer alone: a layout in a settings file is somebody else's (ADR 0083).
+	const usual: Settings["layout"] = { ...structuredClone(DEFAULT_SETTINGS.layout), ...(wsKey ? recallLocalLayout(wsKey) : null) };
 	const { layout: _onDisk, ...rest } = activeEffective;
 	setState((s) => {
-		reconcile(fresh ? freshEffective : { ...rest, layout: snapshot(s.settings.layout) }, null)(s.settings);
+		reconcile({ ...rest, layout: fresh ? usual : snapshot(s.settings.layout) }, null)(s.settings);
 		s.themes = themes;
 	});
 }

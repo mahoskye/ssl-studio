@@ -3,14 +3,16 @@
 // panel asks here before it touches a file.
 import { baseName, dirName, isInside } from "../../shared/paths";
 
+const samePath = (a: string, b: string) => isInside(a, b) && isInside(b, a);
+
 export type OutsideFile = { path: string; kind: "file" | "dir" };
 
 /**
- * What was cut or copied in the tree: one thing, and `more` that were chosen with it. `offered` is the first one's path
- * as the system's clipboard has it, once it is there: as long as that is what the clipboard holds, nothing was copied
- * elsewhere since.
+ * What was cut or copied in the tree: one thing, and `more` that were chosen with it. `offered` are their paths
+ * as the system's clipboard has them, once they are there: as long as those are what the clipboard holds, nothing was
+ * copied elsewhere since.
  */
-export type Clip = OutsideFile & { more?: OutsideFile[]; cut: boolean; offered?: string };
+export type Clip = OutsideFile & { more?: OutsideFile[]; cut: boolean; offered?: string[] };
 
 export const clipItems = ({ path, kind, more }: Clip): OutsideFile[] => [{ path, kind }, ...(more ?? [])];
 
@@ -46,7 +48,9 @@ export function pastedFromOutside(held: Clip | null, outside: OutsideFile[] | nu
 	if (!outside?.length) return null;
 	if (!held) return outside;
 	if (!held.offered) return null;
-	return outside.length === clipItems(held).length && outside[0]!.path === held.offered ? null : outside;
+	// What was moved, renamed or thrown away here since is no longer found by the name it was offered under.
+	const still = clipItems(held).filter((item) => held.offered!.some((path) => samePath(path, item.path)));
+	return outside.length >= still.length && outside.every((file) => held.offered!.includes(file.path)) ? null : outside;
 }
 
 /** The folder a paste or a drop goes into: the row itself when it is a folder, else the folder it is in. */
@@ -68,7 +72,6 @@ export function copyName(name: string, taken: (name: string) => boolean, kind: "
 	}
 }
 
-const samePath = (a: string, b: string) => isInside(a, b) && isInside(b, a);
 const rootsOf = (root: string | readonly string[]) => (typeof root === "string" ? [root] : root);
 
 /** Why something cannot be moved into a folder, or "" when it can. */
