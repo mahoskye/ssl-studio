@@ -553,6 +553,27 @@ describe("R9C responsive 900x800, uiScale=1.6, print/PDF & wrapping invariants",
 		expect(modeSwitch).toContain("white-space: nowrap;");
 	});
 
+	test("the Style Profile's settings keep their room in a low window, and the sample gives way", () => {
+		// At 994 by 601 the list had 81 pixels, three rows of some thirty, under a sample that kept its 191.
+		const floor = "min-height: calc(210px * var(--ui-scale, 1));";
+		expect(blockOf(styleCss, /\.profile-sections\s*\{/)).toContain(floor);
+		expect(blockOf(styleCss, /\.dialog\s*\{/)).toContain("overflow: auto;");
+
+		const low = blockOf(styleCss, /@media \(max-height: 760px\)\s*\{/);
+		expect(blockOf(low, /\.profile-preview pre\s*\{/)).toContain("max-height: 84px;");
+
+		const lowAndWide = blockOf(styleCss, /@media \(max-height: 760px\) and \(min-width: 860px\)\s*\{/);
+		const body = blockOf(lowAndWide, /\.profile-body\s*\{/);
+		expect(body).toContain("display: flex;");
+		expect(body).toContain(floor);
+		// Side by side: the two share the width, and each scrolls by itself.
+		expect(blockOf(lowAndWide, /\.profile-sections\s*\{/)).toContain("flex: 1 1 0;");
+		expect(blockOf(lowAndWide, /\.profile-preview\s*\{/)).toContain("flex: 1 1 0;");
+		// The two stand in one box, and nothing else is in it.
+		const inBody = read("src/view/StyleProfile.tsx").split('<div class="profile-body">')[1]!.split('<div class="buttons">')[0]!;
+		expect([...inBody.matchAll(/class="(profile-(?:sections|preview|head|presets))"/g)].map((m) => m[1])).toEqual(["profile-sections", "profile-preview"]);
+	});
+
 	test("scaled interactive controls use min-height with --ui-scale and height: auto instead of hard px heights", () => {
 		const checks: [string, string, RegExp][] = [
 			["cm-callout-action-btn", cmLiveCss, /\.cm-callout-action-btn\s*\{/],

@@ -44,7 +44,7 @@ invariants:
 | --- | --- | --- | --- |
 | `W1` | [Multi-Root](multi-root-workspaces.md) | 4 of 61 | Multi-root workspaces, RO locks, multi-window (0056) |
 | `W1` | [Debugger & SQL](debugger-and-datasource-runner.md) | 1 of 77 | Pluggable DAP, breakpoints, local SQL runner (0038, 0055) |
-| `W1` | [Settings & Themes](settings-themes-and-customizations.md) | 0 of 68 | Layered settings, Style Profile, themes, starter pack (0053, 0058) |
+| `W1` | [Settings & Themes](settings-themes-and-customizations.md) | 1 of 68 | Layered settings, Style Profile, themes, starter pack (0053, 0058) |
 | `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | 11 of 61 | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
 | `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | 10 of 76 | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
 | `W2` | [Explorer & Files](explorer-and-workspace-files.md) | 4 of 68 | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |

@@ -1270,6 +1270,17 @@ export const breaks: readonly Break[] = [
 	},
 	{
 		task: "write",
+		what: "In a low window the Style Profile shows three settings at a time",
+		spec: "settings-themes-and-customizations",
+		id: "REQ-11",
+		file: "src/view/style.css",
+		find: ".profile-sections { min-height: calc(210px * var(--ui-scale, 1)); flex",
+		replace: ".profile-sections { flex",
+		test: "test/r9cCssLayoutA11y.test.ts",
+		name: "the Style Profile's settings keep their room in a low window, and the sample gives way",
+	},
+	{
+		task: "write",
 		what: "The whole window scrolls away when a section of a document's panel is shown",
 		spec: "shell-chrome-menus-and-navigation",
 		id: "REQ-01",

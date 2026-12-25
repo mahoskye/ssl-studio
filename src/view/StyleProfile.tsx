@@ -699,65 +699,67 @@ export function StyleProfile() {
 						Clear {whose()} overrides
 					</button>
 				</div>
-				<div class="profile-sections">
-					<For each={SECTIONS}>
-						{(section) => (
-							<fieldset disabled={scopeLocked()}>
-								<legend>{section.title}</legend>
-								<For each={section.fields}>{(f) => <Input field={f} />}</For>
-							</fieldset>
-						)}
-					</For>
-					<fieldset disabled={scopeLocked()}>
-						<legend>Rules</legend>
-						<Show when={rules().length} fallback={<p class="hint">Rules appear here once the server reports them in an open file.</p>}>
-							<For each={rules()}>
-								{(rule) => {
-									const path = ["diagnostics", "rules", rule] as const;
-									const own = () => getPath(current(), path) !== undefined;
-									const override = () => higherOverride(path);
-									return (
-										<label
-											class={["profile-field", { own: own() }]}
-											title={override()?.title ?? (own() ? `Set in ${scope()} settings` : "Inherited")}
-										>
-											<span>
-												{rule}
-												<Show when={override()}>
-													{(ov) => (
-														<>
-															{" "}
-															<span class="hint">{ov().label}</span>
-														</>
-													)}
+				<div class="profile-body">
+					<div class="profile-sections">
+						<For each={SECTIONS}>
+							{(section) => (
+								<fieldset disabled={scopeLocked()}>
+									<legend>{section.title}</legend>
+									<For each={section.fields}>{(f) => <Input field={f} />}</For>
+								</fieldset>
+							)}
+						</For>
+						<fieldset disabled={scopeLocked()}>
+							<legend>Rules</legend>
+							<Show when={rules().length} fallback={<p class="hint">Rules appear here once the server reports them in an open file.</p>}>
+								<For each={rules()}>
+									{(rule) => {
+										const path = ["diagnostics", "rules", rule] as const;
+										const own = () => getPath(current(), path) !== undefined;
+										const override = () => higherOverride(path);
+										return (
+											<label
+												class={["profile-field", { own: own() }]}
+												title={override()?.title ?? (own() ? `Set in ${scope()} settings` : "Inherited")}
+											>
+												<span>
+													{rule}
+													<Show when={override()}>
+														{(ov) => (
+															<>
+																{" "}
+																<span class="hint">{ov().label}</span>
+															</>
+														)}
+													</Show>
+												</span>
+												<select value={displayedRule(rule)} onChange={(e) => setRule(rule, e.currentTarget.value)}>
+													<For each={RULE_LEVELS}>{(l) => <option value={l}>{l}</option>}</For>
+												</select>
+												<Show when={own()}>
+													<button class="reset" title="Clear: inherit" aria-label={`Clear ${rule}: inherit`} onClick={(e) => (e.preventDefault(), set(path, undefined))}>
+														<Icon name="discard" />
+													</button>
 												</Show>
-											</span>
-											<select value={displayedRule(rule)} onChange={(e) => setRule(rule, e.currentTarget.value)}>
-												<For each={RULE_LEVELS}>{(l) => <option value={l}>{l}</option>}</For>
-											</select>
-											<Show when={own()}>
-												<button class="reset" title="Clear: inherit" aria-label={`Clear ${rule}: inherit`} onClick={(e) => (e.preventDefault(), set(path, undefined))}>
-													<Icon name="discard" />
-												</button>
-											</Show>
-										</label>
-									);
-								}}
-							</For>
+											</label>
+										);
+									}}
+								</For>
+							</Show>
+						</fieldset>
+					</div>
+					{/* What the profile does to a few untidy lines, as the language server formats them now. */}
+					<section class="profile-preview" aria-label="Preview">
+						<h3>
+							Preview <span class="hint">a sample, formatted with this profile</span>
+						</h3>
+						<Show when={state.lsp.state === "running" && state.workspace} fallback={<p class="hint">The preview is formatted by the language server, and appears when it is running with a folder open.</p>}>
+							<Show when={!preview()?.error} fallback={<p class="hint">The sample could not be formatted: {preview()?.error}</p>}>
+								<pre ref={appMade} class="block-code" style={{ "tab-size": String(previewTabSize()) }} innerHTML={preview()?.html ?? ""} />
+							</Show>
 						</Show>
-					</fieldset>
+					</section>
 				</div>
-				{/* What the profile does to a few untidy lines, as the language server formats them now. */}
-				<section class="profile-preview" aria-label="Preview">
-					<h3>
-						Preview <span class="hint">a sample, formatted with this profile</span>
-					</h3>
-					<Show when={state.lsp.state === "running" && state.workspace} fallback={<p class="hint">The preview is formatted by the language server, and appears when it is running with a folder open.</p>}>
-						<Show when={!preview()?.error} fallback={<p class="hint">The sample could not be formatted: {preview()?.error}</p>}>
-							<pre ref={appMade} class="block-code" style={{ "tab-size": String(previewTabSize()) }} innerHTML={preview()?.html ?? ""} />
-						</Show>
-					</Show>
-				</section>
 				<div class="buttons">
 					<button class="primary" onClick={() => setOpen(false)}>
 						Done
