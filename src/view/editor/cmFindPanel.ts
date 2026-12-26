@@ -5,7 +5,7 @@ import { EditorSelection, StateEffect, type EditorState, type TransactionSpec } 
 import { EditorView, runScopeHandlers, type Panel, type ViewUpdate } from "@codemirror/view";
 import { displayKey } from "../keys";
 import { ICON } from "../icons";
-import { searchBegunField, searchBegunHere } from "./cmBoxState";
+import { fromOutside, searchBegunField, searchBegunHere } from "./cmBoxState";
 import "./findBar.css";
 
 /** Opens the bar's second half: what to put in place of a match. */
@@ -209,7 +209,7 @@ export function cmFindPanel(view: EditorView): Panel {
 					if (effect.is(showReplace)) showSecond(true);
 				}
 			}
-			if (update.selectionSet && !looking) [begun, inBox] = [update.state.selection.main, update.state.field(searchBegunField, false)];
+			if (!looking && update.transactions.some((tr) => tr.selection && !tr.annotation(fromOutside))) [begun, inBox] = [update.state.selection.main, update.state.field(searchBegunField, false)];
 			else if (update.docChanged) begun = begun.map(update.changes);
 			if (update.startState.readOnly !== update.state.readOnly) showSecond(false);
 			if (asked || update.docChanged || update.selectionSet) tell(update.state);

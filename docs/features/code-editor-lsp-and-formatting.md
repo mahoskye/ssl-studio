@@ -192,6 +192,7 @@ Append-only log of changes from the initial design.
 | `2026-12-26` | First save | Began at the top | The next new file is offered the folder the last one went to (0092). |
 | `2026-12-26` | Find bar | Open, not in sight | With its script in front again it is in sight, whatever was there meanwhile (ADR 0098). |
 | `2026-12-26` | Fifty open files | Half a second | Opening one more takes under a tenth: the names of the tabs are worked out once. |
+| `2026-12-26` | Whole name + Enter | Taken from list | Enter after a name typed in full starts the next line; one typed in part is completed. |
 
 ---
 

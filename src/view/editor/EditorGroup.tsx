@@ -753,6 +753,8 @@ export function EditorGroup(props: { index: number }) {
 				renderLineHighlight: "line",
 				guides: { indentation: true },
 				wordBasedSuggestions: "matchingDocuments",
+				// A name typed in full is written: Enter after it begins the next line.
+				acceptSuggestionOnEnter: "smart",
 				stickyScroll: { enabled: true },
 				wrappingStrategy: "simple",
 				padding: { top: 0, bottom: 0 },

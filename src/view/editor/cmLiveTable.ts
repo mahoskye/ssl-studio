@@ -48,6 +48,7 @@ import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion"
 import {
 	followRenderedAnchor,
 	historyFallbackFacet,
+	onceGone,
 	hoverTargetForAnchor,
 	liveCallbacksFacet,
 	renderInlineHtml,
@@ -1139,10 +1140,8 @@ export class TableWidget extends WidgetType {
 					const nextFocused = e.relatedTarget instanceof Node ? e.relatedTarget : null;
 					if (nextFocused && root.contains(nextFocused)) return;
 					// Defer visual bar collapse by 1 frame so clicking a paragraph below the table lands on the exact clicked line first!
-					requestAnimationFrame(() => {
-						if (ctrl.switchingCells) return;
-						if (document.activeElement && root.contains(document.activeElement)) return;
-						if (ctrl.activeTextarea === ta) ctrl.closeActiveCell(false);
+					onceGone(root, () => {
+						if (!ctrl.switchingCells && ctrl.activeTextarea === ta) ctrl.closeActiveCell(false);
 					});
 				});
 

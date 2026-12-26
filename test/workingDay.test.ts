@@ -18,7 +18,7 @@ import { extractTags } from "../src/shared/tags";
 import { importLeftOver, isTicketExport, ticketsFromTable } from "../src/shared/ticketImport";
 import { parseCsv } from "../src/shared/csv";
 import { commonestTickets, ticketsForFile, ticketsNotOver, ticketsToOffer, workLinkOf } from "../src/shared/workContext";
-import { computeMinimalTextChange, placeAfter } from "../src/view/panels/markdownBridge";
+import { computeMinimalTextChange, placeAfter, textChanges } from "../src/view/panels/markdownBridge";
 import { workList } from "../src/shared/workList";
 import { questionParts } from "../src/view/agent/feed";
 import { listener } from "../src/view/agent/listener";
@@ -392,9 +392,32 @@ describe("the cursor, when something else changes the document", () => {
 	const change = computeMinimalTextChange(before, before.replace("Reopened", "Done"))!;
 	test("stays with its text", () => {
 		const after = before.replace("Reopened", "Done");
-		expect(after.slice(placeAfter(before.indexOf("# Title"), change))).toBe("# Title\n");
-		expect(placeAfter(2, change)).toBe(2);
-		expect(placeAfter(before.length, change)).toBe(after.length);
+		expect(after.slice(placeAfter(before.indexOf("# Title"), [change]))).toBe("# Title\n");
+		expect(placeAfter(2, [change])).toBe(2);
+		expect(placeAfter(before.length, [change])).toBe(after.length);
+	});
+	test("stays there with a change before it and one after it, and what stands between is not replaced", () => {
+		const text = "due\n\n| A |\n| --- |\n| a |\n\ndue\n\nend";
+		const next = "paid\nnow\n\n| A |\n| --- |\n| a |\n\npaid\n\nend";
+		const changes = textChanges(text, next);
+		expect(changes.map(({ start, endPrev, insert }) => [text.slice(start, endPrev), insert])).toEqual([["due", "paid\nnow"], ["due", "paid"]]);
+		expect(next.slice(placeAfter(text.indexOf("| a"), changes))).toStartWith("| a |");
+		expect(placeAfter(text.length, changes)).toBe(next.length);
+		// Any two texts: put in, the stretches give the new text; none is empty, and none holds half a character.
+		let seed = 7;
+		const random = (n: number) => ((seed = (seed * 16807) % 2147483647), seed % n);
+		const lines = ["", "a", "b", "| a |", "\u{1F534} x", "\u{1F7E2} x"];
+		const some = () => Array.from({ length: random(9) }, () => lines[random(lines.length)]!).join("\n");
+		for (let i = 0; i < 20_000; i++) {
+			const [was, now] = [some(), some()];
+			let [out, at] = ["", 0];
+			for (const { start, endPrev, insert } of textChanges(was, now)) {
+				if (start < at || (start === endPrev && !insert) || !insert.isWellFormed() || !was.slice(start, endPrev).isWellFormed()) throw new Error(JSON.stringify([was, now]));
+				out += was.slice(at, start) + insert;
+				at = endPrev;
+			}
+			if (out + was.slice(at) !== now) throw new Error(JSON.stringify([was, now]));
+		}
 	});
 });
 

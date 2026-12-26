@@ -200,6 +200,10 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | All of a table | All the window | `Ctrl+A` beside a table's cells marks all of them, and once more the whole document. |
 | `2026-12-26` | Bold in a cell | Key did nothing | `Ctrl+B` and the others work in a cell and a callout. `Ctrl+Alt+Enter` in a cell adds a row. |
 | `2026-12-26` | Long paragraphs | One line, cut off | The Source view always wraps a document, whatever is set for code. |
+| `2026-12-26` | Written in a table | Turned to text | It stays drawn until the search does something, wherever the keyboard goes meanwhile. |
+| `2026-12-26` | Menu from a cell | Lost the cell | A menu, the palette or a dialog gives the keyboard back to the cell; undo there works. |
+| `2026-12-26` | Whole word + Enter | Taken from list | Enter after a word typed in full starts the next line; one typed in part is completed. |
+| `2026-12-26` | Code in an item | Began item 2 | Enter after `1. ` and the mark of a block of code opens and closes the block under the item. |
 
 ---
 

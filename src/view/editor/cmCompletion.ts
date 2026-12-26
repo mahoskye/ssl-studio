@@ -9,9 +9,9 @@
 // - `#tag`         -> workspace + document tags
 // - `TABLE.` / `TABLE` / `TICKET-` -> STARLIMS schema tables/columns & workspace ticket keys
 // - Plus lightweight `<textarea>` completion popover for Live Table cells, Callout bodies, and inline YAML.
-import { autocompletion, type Completion, type CompletionContext, type CompletionResult } from "@codemirror/autocomplete";
-import { EditorSelection, type Extension } from "@codemirror/state";
-import type { EditorView } from "@codemirror/view";
+import { autocompletion, closeCompletion, type Completion, type CompletionContext, type CompletionResult, selectedCompletion } from "@codemirror/autocomplete";
+import { EditorSelection, type Extension, Prec } from "@codemirror/state";
+import { type Command, type EditorView, keymap } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
 import { normalizeFenceLang, parseFenceOpen } from "../../shared/codeTokens";
 import { localDay } from "../../shared/dates";
@@ -681,13 +681,27 @@ function markdownCompletionSource(filePath: () => string) {
 	};
 }
 
+/** Enter with a word chosen in the list that is typed in full already: the list goes, and the Enter is one in the text. */
+export const enterAfterWhole: Command = (view) => {
+	const chosen = selectedCompletion(view.state);
+	if (!chosen || typeof chosen.apply === "function") return false;
+	const whole = chosen.apply ?? chosen.label;
+	const { head } = view.state.selection.main;
+	if (view.state.sliceDoc(Math.max(0, head - whole.length), head) === whole) closeCompletion(view);
+	return false;
+};
+
 export function cmMarkdownCompletion(filePath: () => string): Extension {
-	return autocompletion({
-		override: [markdownCompletionSource(filePath)],
-		activateOnTyping: true,
-		icons: false,
-		maxRenderedOptions: 40,
-	});
+	return [
+		// Before the list's own keys, which have the same rank.
+		Prec.highest(keymap.of([{ key: "Enter", run: enterAfterWhole }])),
+		autocompletion({
+			override: [markdownCompletionSource(filePath)],
+			activateOnTyping: true,
+			icons: false,
+			maxRenderedOptions: 40,
+		}),
+	];
 }
 
 // --- Lightweight Popover Completion for Live Table, Callout & Inline YAML `<textarea>`s ---
@@ -1089,9 +1103,14 @@ export function createTextareaCompleter(
 			return true;
 		}
 		if (e.key === "Enter" || e.key === "Tab") {
+			const picked = current.items[activeIdx];
+			// What is typed in full already is not taken from the list: the key does what it does without one.
+			if (picked && ta.value.slice(current.from, current.to) === picked.insert) {
+				close();
+				return false;
+			}
 			e.preventDefault();
 			e.stopPropagation();
-			const picked = current.items[activeIdx];
 			if (picked) applyItem(picked);
 			return true;
 		}

@@ -35,6 +35,7 @@ import {
 	historyFallbackFacet,
 	hoverTargetForAnchor,
 	liveCallbacksFacet,
+	onceGone,
 	renderInlineHtml,
 	setRawEditBlockEffect,
 	type CalloutWidgetHost,
@@ -862,10 +863,7 @@ export class CalloutWidget extends WidgetType {
 				commitCallout({ body: ta.value, keepEmptyBodyLine: stayInCallout });
 				if (stayInCallout) return;
 				// Defer preview swap by 1 frame so clicking a line below the callout lands on the exact clicked line first!
-				requestAnimationFrame(() => {
-					if (document.activeElement && root.contains(document.activeElement)) return;
-					if (ctrl.bodyTextarea === ta) ctrl.closeBodyEditor(false);
-				});
+				onceGone(root, () => ctrl.bodyTextarea === ta && ctrl.closeBodyEditor(false));
 			});
 
 			ctrl.bodyTextarea = ta;

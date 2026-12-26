@@ -1,5 +1,6 @@
-// Which drawn table or callout of a document is being written in, or was left only for a search.
-import { StateEffect, StateField } from "@codemirror/state";
+// Which drawn tables and callouts of a document are being written in, and which was left only for a search.
+import { getSearchQuery, searchPanelOpen, setSearchQuery } from "@codemirror/search";
+import { Annotation, StateEffect, StateField, type Transaction } from "@codemirror/state";
 
 /** Says that a selection was put into a drawn callout or table only to begin a search from it. */
 export const searchBegunHere = StateEffect.define<null>();
@@ -12,16 +13,30 @@ export const searchBegunField = StateField.define<boolean>({
 	update: (was, tr) => (tr.effects.some((effect) => effect.is(searchBegunHere)) ? true : tr.selection ? false : was),
 });
 
-/** Says which drawn table or callout has the keyboard, by where it begins in the document; null for none. */
-export const boxInUseEffect = StateEffect.define<number | null>();
+/** Says that a cell or a box of the drawn table or callout that begins there is being written in. */
+export const keepDrawn = StateEffect.define<number>();
+/** On a change that was not made in this editor: by the agent, in another pane, on the disk. */
+export const fromOutside = Annotation.define<boolean>();
+
+/** True when the search does something: the bar opens, looks for something else, goes to a match or replaces one. */
+const searchActs = (tr: Transaction): boolean =>
+	tr.isUserEvent("select.search") ||
+	tr.isUserEvent("input.replace") ||
+	searchPanelOpen(tr.state) !== searchPanelOpen(tr.startState) ||
+	tr.effects.some((effect) => effect.is(setSearchQuery) && !effect.value.eq(getSearchQuery(tr.startState)));
+
 /**
- * Where the drawn table or callout begins that has the keyboard. It stays drawn whatever is written in it, looked for or
- * undone: turned into text under the keyboard, it took the rest of the word with it.
+ * Where the drawn tables and callouts begin that were written in since the search last did something. They stay drawn,
+ * whatever is in them that is looked for. Turned into text under the keyboard, one took the rest of the word with it; and
+ * turned into text as the keyboard left it, it moved the page under the mouse, and words were chosen that nobody chose.
  */
-export const boxInUseField = StateField.define<number | null>({
-	create: () => null,
-	update(at, tr) {
-		for (const effect of tr.effects) if (effect.is(boxInUseEffect)) return effect.value;
-		return at === null ? null : tr.changes.mapPos(at, 1);
+export const keptDrawnField = StateField.define<readonly number[]>({
+	create: () => [],
+	update(kept, tr) {
+		if (kept.length && searchActs(tr)) kept = [];
+		// What stands there now may be something else: a new one is text until it is written.
+		if (kept.length && tr.docChanged) kept = kept.map((at) => tr.changes.mapPos(at, 1)).filter((at) => /[|>]/.test(tr.newDoc.lineAt(at).text));
+		for (const effect of tr.effects) if (effect.is(keepDrawn) && !kept.includes(effect.value)) kept = [...kept, effect.value];
+		return kept;
 	},
 });

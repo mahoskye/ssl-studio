@@ -59,7 +59,7 @@ import {
 	type LiveCallbacks,
 } from "./cmLiveShared";
 import { TableWidget } from "./cmLiveTable";
-import { boxInUseField, searchBegunField } from "./cmBoxState";
+import { keptDrawnField, searchBegunField } from "./cmBoxState";
 import { continuesItem, parseListLine } from "../../shared/listIndent";
 import { IMAGE_FILE_RE, loadImageUrl, pictureDrawnAgain, pictureWasMissing } from "./imageResolve";
 
@@ -116,15 +116,13 @@ function searchMatchesBlock(state: EditorState, from: number, to: number): boole
 	}
 }
 
-/** True when a cell or a box of the drawn block that begins at `from` has the keyboard. */
-function hasTheKeyboard(state: EditorState, from: number, to: number): boolean {
-	const at = state.field(boxInUseField, false) ?? null;
-	return at !== null && at >= from && at < to && !isRawEditing(state, from, to);
-}
+/** True for a drawn block that is being written in, or was since the search last did something. */
+const keptDrawn = (state: EditorState, from: number, to: number): boolean =>
+	Boolean(state.field(keptDrawnField, false)?.some((at) => at >= from && at < to)) && !isRawEditing(state, from, to);
 
 /** Tables stay interactive widgets in Live mode unless explicitly in `Raw` mode, searched, or mid-typing a 2-line delimiter row. */
 function tableShouldStayRaw(state: EditorState, from: number, to: number, startLine: number, endLine: number): boolean {
-	if (hasTheKeyboard(state, from, to)) return false;
+	if (keptDrawn(state, from, to)) return false;
 	if (searchMatchesBlock(state, from, to)) return true;
 	if (state.facet(readOnlyModeFacet)) return false;
 	if (isRawEditing(state, from, to)) return true;
@@ -137,7 +135,7 @@ function tableShouldStayRaw(state: EditorState, from: number, to: number, startL
 
 /** Callouts stay interactive cards in Live mode unless explicitly in `Raw` mode, searched, or mid-typing a 1-line `> [!` header. */
 function calloutShouldStayRaw(state: EditorState, from: number, to: number, startLine: number, endLine: number): boolean {
-	if (hasTheKeyboard(state, from, to)) return false;
+	if (keptDrawn(state, from, to)) return false;
 	if (searchMatchesBlock(state, from, to)) return true;
 	if (state.facet(readOnlyModeFacet)) return false;
 	if (isRawEditing(state, from, to)) return true;

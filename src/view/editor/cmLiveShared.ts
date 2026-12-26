@@ -1,7 +1,7 @@
 // Shared CodeMirror 6 facets, effects, inline HTML renderer, widget focus helper,
 // and inline-formatting helpers used across cmLivePlugin.ts, cmLiveTable.ts,
 // cmLiveCallout.ts, cmKeymap.ts, and MarkdownLiveEditor.tsx.
-import { boxInUseField } from "./cmBoxState";
+import { keptDrawnField } from "./cmBoxState";
 import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
 import { Annotation, Facet, StateEffect, StateField, type EditorState, type Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
@@ -121,7 +121,7 @@ export type TableWidgetHost = HTMLDivElement & BoxOwner & {
 /** What of the state decides whether a table or a callout is drawn, beside the document, the selection and the search. */
 export const blocksShownSig = (state: EditorState): string => {
 	const raw = state.field(rawEditBlockField, false);
-	return `${raw ? `${raw.from}-${raw.to}` : ""}:${state.field(boxInUseField, false) ?? ""}`;
+	return `${raw ? `${raw.from}-${raw.to}` : ""}:${state.field(keptDrawnField, false)?.join() ?? ""}`;
 };
 
 /** Stable fingerprint of active CM6 search state so block, inline, and code-highlight plugins stay synced. */
@@ -156,6 +156,21 @@ export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select
 		if (el.__liveCalloutFocus?.(pos, opts)) return true;
 	}
 	return false;
+}
+
+/** Menus and dialogs borrow the keyboard: what had it has it again as they close. */
+const BORROWS = "[role=menubar], [role=menu], [role=dialog]";
+/**
+ * Runs `gone` once the keyboard has left a drawn table or callout for good. The box stays open under a menu or a dialog:
+ * put away, it could not have the keyboard back, and what was typed next stood where the cursor of the text was.
+ */
+export function onceGone(root: HTMLElement, gone: () => void) {
+	requestAnimationFrame(() => {
+		const has = document.activeElement;
+		if (has && root.contains(has)) return;
+		if (has?.closest(BORROWS)) document.addEventListener("focusin", () => onceGone(root, gone), { once: true });
+		else gone();
+	});
 }
 
 /** Says of a change that it was typed or deleted in the box of a table's cell or of a callout, and where in it. */

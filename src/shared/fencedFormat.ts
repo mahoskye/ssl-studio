@@ -3,7 +3,7 @@
 // SSL (via starlims-lsp), JavaScript/TypeScript, HTML, CSS/SCSS/Less, XML/XFD,
 // JSON/JSONC, and YAML without disturbing surrounding prose or markers.
 
-import { isFenceClose, normalizeFenceLang, parseFenceOpen, scanQuotePrefix, withoutItemMark } from "./codeTokens";
+import { codeLineStart, columnAfter, isFenceClose, normalizeFenceLang, parseFenceOpen, pastRoom, scanQuotePrefix, withoutItemMark } from "./codeTokens";
 import { canFormatNonSsl, type SqlDialect } from "./format";
 import { frontMatter } from "./frontMatter";
 
@@ -103,15 +103,18 @@ function stripFenceLinePrefix(line: string, quoteDepth: number, indent: string):
 		const q = scanQuotePrefix(rest, quoteDepth);
 		if (q.offset > 0) rest = rest.slice(q.offset);
 	}
-	if (indent.length > 0 && rest.startsWith(indent)) {
-		rest = rest.slice(indent.length);
-	} else if (indent.length > 0) {
-		// CommonMark strips up to `indent.length` leading spaces if a line has fewer.
-		let strip = 0;
-		while (strip < indent.length && strip < rest.length && rest[strip] === " ") strip++;
-		rest = rest.slice(strip);
+	// Of a line that begins sooner all its blanks are that room.
+	return indent ? (pastRoom(rest, indent, columnAfter(line.slice(0, line.length - rest.length))) ?? rest.replace(/^[ \t]+/, "")) : rest;
+}
+
+/** What the lines of an item's code begin with: as the first of them that is long enough has it, else as the item's mark has it. */
+function asWritten(lines: readonly string[], { linePrefix, quoteDepth, quotePrefix, indent }: { linePrefix: string; quoteDepth: number; quotePrefix: string; indent: string }): string {
+	const end = columnAfter(indent, columnAfter(quotePrefix));
+	for (const line of lines) {
+		const { offset } = scanQuotePrefix(line, quoteDepth);
+		for (let i = offset; line[i] === " " || line[i] === "\t"; i++) if (columnAfter(line.slice(0, i + 1)) === end) return line.slice(0, i + 1);
 	}
-	return rest;
+	return linePrefix;
 }
 
 /** Finds every fenced code block in a Markdown document, skipping YAML frontmatter. */
@@ -159,7 +162,7 @@ export function findMarkdownCodeFences(text: string): MarkdownCodeFence[] {
 			rawLang: active.rawLang,
 			languageId: target?.languageId ?? normalizeFenceLang(active.rawLang),
 			sqlDialectOverride: target?.sqlDialectOverride,
-			linePrefix: active.linePrefix,
+			linePrefix: active.inItem ? asWritten(lines.slice(bodyStartIdx, bodyEndIdx + 1).map((line) => line.text), active) : active.linePrefix,
 			code: bodyLines.join("\n"),
 		});
 		active = null;
@@ -182,8 +185,10 @@ export function findMarkdownCodeFences(text: string): MarkdownCodeFence[] {
 		}
 		const open = parseFenceOpen(line);
 		if (open) {
-			const linePrefix = openingLinePrefix(line, open.quotePrefix);
-			const indent = linePrefix.slice(open.quotePrefix.length);
+			const inItem = withoutItemMark(line) !== line;
+			const written = openingLinePrefix(line, open.quotePrefix);
+			const linePrefix = inItem ? codeLineStart(line) : written;
+			const indent = written.slice(open.quotePrefix.length);
 			active = {
 				openIdx: i,
 				fenceChar: open.fenceChar,
@@ -193,7 +198,7 @@ export function findMarkdownCodeFences(text: string): MarkdownCodeFence[] {
 				indent,
 				linePrefix,
 				rawLang: open.lang,
-				inItem: withoutItemMark(line) !== line,
+				inItem,
 			};
 		}
 	}

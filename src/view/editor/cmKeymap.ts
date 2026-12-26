@@ -33,7 +33,7 @@ import {
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { boxInUseEffect, boxInUseField, searchBegunHere } from "./cmBoxState";
+import { keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
 import { cmFindPanel, openFind } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, ViewPlugin, type Command, type KeyBinding } from "@codemirror/view";
@@ -59,6 +59,7 @@ import {
 	toggleInlineWrap,
 	WRAP_PAIRS,
 } from "../../shared/markdownEdit";
+import { withoutItemMark } from "../../shared/codeTokens";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import {
 	createEmptyTable,
@@ -86,6 +87,7 @@ import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { showPanel } from "../panels/registry";
 import { canonical, folderForPath, notify, openLinePicker, state as appState, workspaceResetEpoch } from "../state";
+import { PAGE_BOXES } from "./liveBridge";
 import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type BoxHeld, type CalloutWidgetHost, type HistoryFallback, type TableWidgetHost } from "./cmLiveShared";
 import { IMAGE_FILE_RE, saveImageAttachment } from "./imageResolve";
 import {
@@ -144,7 +146,7 @@ const endedIn = new WeakMap<EditorView, { box: Element; value: string; from: num
 /** The box that has the keyboard: a cell of a drawn table, or the title or the text of a callout. */
 const boxInUse = () => {
 	const box = document.activeElement;
-	return (box instanceof HTMLTextAreaElement || box instanceof HTMLInputElement) && box.matches(BOXES) ? box : null;
+	return (box instanceof HTMLTextAreaElement || box instanceof HTMLInputElement) && box.matches(PAGE_BOXES) ? box : null;
 };
 
 /** Opens the box of a drawn table or callout that the selection is in, with what is selected chosen in it, or as it was (`held`). */
@@ -167,16 +169,20 @@ const stepTo = (step: Command): Command => (view) => {
 	return done;
 };
 
-const BOXES = ".cm-tbl-cell-input, .cm-callout-body-input, .cm-callout-title-input";
 /** What holds such boxes. It has the keyboard itself with several cells marked, or after a click beside them. */
 const CARDS = ".cm-md-table-card, .cm-md-callout";
 const cardInUse = () => (document.activeElement instanceof HTMLElement ? document.activeElement.closest<TableWidgetHost & CalloutWidgetHost>(CARDS) : null);
+/** The one of this page that has the keyboard. */
+const cardOf = (view: EditorView) => {
+	const card = cardInUse();
+	return card && view.dom.contains(card) ? card : null;
+};
 /** The name of the keys that work in such a box. */
 const IN_A_BOX = "box";
 
 /**
  * The keys of finding, taken from a drawn table or callout and its boxes before they have them. It also tells the state
- * which of these has the keyboard, once the page has settled: a box may gain or lose it while the document is being drawn.
+ * which of these is written in, once the page has settled: a box may gain the keyboard while the document is being drawn.
  */
 export const boxKeys = ViewPlugin.define((view) => {
 	let asked = false;
@@ -185,14 +191,16 @@ export const boxKeys = ViewPlugin.define((view) => {
 		asked = true;
 		queueMicrotask(() => {
 			asked = false;
-			if (!view.dom.isConnected) return;
-			const card = cardInUse();
-			const at = card && view.dom.contains(card) ? (card.__liveFrom?.() ?? null) : null;
-			if (at !== view.state.field(boxInUseField, false)) view.dispatch({ effects: boxInUseEffect.of(at) });
+			const at = view.dom.isConnected ? cardOf(view)?.__liveFrom?.() : undefined;
+			if (at !== undefined && !view.state.field(keptDrawnField, false)?.includes(at)) view.dispatch({ effects: keepDrawn.of(at) });
 		});
 	};
 	view.dom.addEventListener("focusin", tell);
-	view.dom.addEventListener("focusout", tell);
+	// A click into the find bar begins a search there as Ctrl+F does. The cross ends one, and takes no keyboard.
+	const toTheBar = (e: MouseEvent) => {
+		if (e.button === 0 && e.target instanceof Element && e.target.closest(".cm-search") && !e.target.closest(".table-find-close")) fromTheBox(view, () => true, true);
+	};
+	view.dom.addEventListener("mousedown", toTheBar, true);
 	const press = (e: KeyboardEvent) => {
 		if (e.isComposing || !(e.target instanceof HTMLElement) || !e.target.closest(CARDS) || !runScopeHandlers(view, e, IN_A_BOX)) return;
 		e.preventDefault();
@@ -200,11 +208,11 @@ export const boxKeys = ViewPlugin.define((view) => {
 	};
 	view.dom.addEventListener("keydown", press, true);
 	return {
-		update: () => void (view.state.field(boxInUseField, false) !== null && tell()),
+		update: () => void (cardOf(view) && tell()),
 		destroy() {
 			view.dom.removeEventListener("keydown", press, true);
 			view.dom.removeEventListener("focusin", tell);
-			view.dom.removeEventListener("focusout", tell);
+			view.dom.removeEventListener("mousedown", toTheBar, true);
 		},
 	};
 });
@@ -245,7 +253,7 @@ export function chosenInTheBox(view: EditorView, card: TableWidgetHost | Callout
  * With `opens`, the keyboard goes to the find bar, and what it left is kept for when the bar is closed.
  */
 function fromTheBox(view: EditorView, run: Command, opens: boolean): boolean {
-	const card = cardInUse();
+	const card = cardOf(view);
 	if (!card) return run(view);
 	const query = getSearchQuery(view.state);
 	const toTheBar = opens || !query.valid;
@@ -532,7 +540,7 @@ export const cmSmartEnter: Command = (view) => {
 	const after = line.number < view.state.doc.lines ? view.state.doc.line(line.number + 1).text : "";
 	if (col === line.text.length && !after.replace(/^[\s>]*/, "")) {
 		const open = findMarkdownCodeFences(view.state.doc.toString()).find((fence) => fence.openLine === line.number);
-		const fence = open && open.closeLine === null ? /^[\s>]*(`{3,}|~{3,})/.exec(line.text)?.[1] : undefined;
+		const fence = open && open.closeLine === null ? /^[\s>]*(`{3,}|~{3,})/.exec(withoutItemMark(line.text))?.[1] : undefined;
 		if (open && fence) {
 			const prefix = open.linePrefix;
 			const insert = `\n${prefix}\n${prefix}${fence}`;
@@ -545,8 +553,8 @@ export const cmSmartEnter: Command = (view) => {
 			return true;
 		}
 	}
-	// Never continue Markdown lists/blockquotes inside fenced code blocks.
-	if (fenced(view.state.doc.toString()).some(([from, to]) => range.head >= from && range.head <= to)) return false;
+	// Never continue Markdown lists/blockquotes inside fenced code blocks. The line that opens one is not inside it.
+	if (fenced(view.state.doc.toString()).some(([from, to]) => line.from > from && range.head <= to)) return false;
 
 	// 2. List items (`- `, `1. `, `- [ ] `, including inside quotes `> - `).
 	const isCalloutHeader = Boolean(parseCalloutHeader(line.text));
@@ -1451,8 +1459,10 @@ export const cmMarkdownKeymap: Extension = [Prec.high(keymap.of(markdownBindings
  * menus and the command palette 100% consistent across engines.
  */
 export function runCmAction(view: EditorView, id: string): boolean {
-	view.focus();
 	const listed = LIVE_COMMANDS[id];
+	// From a cell or a callout these do what their keys do there.
+	if (listed && FINDING.has(id)) return fromTheBox(view, listed, OPENS_THE_BAR.has(id));
+	if (!cardOf(view) || (id !== "undo" && id !== "redo")) view.focus();
 	if (listed) return listed(view);
 	switch (id) {
 		case "undo":

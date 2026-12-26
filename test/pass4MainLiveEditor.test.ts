@@ -510,7 +510,7 @@ describe("P2: the hidden front matter: what is done in the editor stays out of i
 		const editor = source("src/view/editor/MarkdownLiveEditor.tsx");
 		// The filter is one of the live editor's extensions, and the model's text is dispatched with the mark the filter lets through.
 		expect(editor).toMatch(/liveBlockField,[\s\S]{0,200}liveInteractionExtension,/);
-		expect(editor).toContain("annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false)]");
+		expect(editor).toContain("annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false), ");
 	});
 });
 
@@ -1048,6 +1048,10 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(enter("```sql\n\nText after.", 6).text).toBe("```sql\n\n```\n\nText after.");
 		// Not where a line of text follows: a block put round lines already written is closed by hand.
 		expect(enter("```\nx := 1;", 3).text).toBe("```\nx := 1;");
+		// After an item's mark the code stands under it, also where an item follows, and in code that is closed already.
+		expect(enter("1. ```ssl")).toEqual({ done: true, text: "1. ```ssl\n   \n   ```", at: 13 });
+		expect(enter("- ```ssl\n- next", 8).text).toBe("- ```ssl\n  \n- next");
+		expect(enter("1. ```ssl\n   x := 1;\n   ```", 9)).toEqual({ done: true, text: "1. ```ssl\n   \n   x := 1;\n   ```", at: 13 });
 		// Nor at a fence that closes one.
 		expect(enter("```\nx\n```").text).toBe("```\nx\n```");
 	});

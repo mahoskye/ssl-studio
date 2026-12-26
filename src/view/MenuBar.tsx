@@ -33,7 +33,7 @@ import { activeBlocksView } from "./blocks/blocksBridge";
 import { activeEditor } from "./editor/EditorGroup";
 import { baseEditorKeys, displayEditorKey, editorKeysOf } from "./editor/editorKeys";
 import { editorKeyLeft } from "./keys";
-import { activeLiveEditor, hasTableFind, openReadFind, openTableFind } from "./editor/liveBridge";
+import { activeLiveEditor, PAGE_BOXES, hasTableFind, openReadFind, openTableFind } from "./editor/liveBridge";
 import { review } from "./editor/Review";
 import { Menu, type MenuItem } from "./Menu";
 import { setMenuPopupOpen } from "./modal";
@@ -170,6 +170,8 @@ export function isTerminalFocus(el: Element | null): boolean {
 export async function runInBox(box: HTMLElement, name: (typeof FIELD_COMMANDS)[string]) {
 	if (MUTATING_BOX_COMMANDS.has(name) && boxCannotEdit(box)) return;
 	box.focus();
+	// The page's own history has what was typed in a cell or a callout, as Ctrl+Z there knows.
+	if ((name === "undo" || name === "redo") && box.matches(PAGE_BOXES)) return void activeLiveEditor()?.runAction(name);
 	if (name !== "paste") return void document.execCommand(name);
 	// A page may not paste by itself; it may read the clipboard where the web view allows, and type what it read.
 	const text = await navigator.clipboard.readText().catch(() => null);
@@ -475,7 +477,7 @@ export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, o
 			const noPaste = entry.editor === PASTE && !navigator.clipboard?.readText ? NO_PASTE : "";
 			const inBox = FIELD_COMMANDS[entry.editor];
 			// With the keyboard in a text box, the box's own commands work on the box, and the code's are not for it.
-			if (box) {
+			if (box && (inBox || !box.matches(PAGE_BOXES))) {
 				if (!inBox) return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => {}, why: "For the code: the keyboard is in a text box" };
 				const readOnlyWhy = MUTATING_BOX_COMMANDS.has(inBox) ? boxCannotEdit(box) : "";
 				return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => void runInBox(box, inBox), why: readOnlyWhy || noPaste };

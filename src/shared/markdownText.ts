@@ -1,6 +1,7 @@
 // Words on their way into Markdown, for the readers that turn a ticket's
 // description into it: what in them is the address of a page, which is
 // written as an address and not as words.
+import { codeLineStart, parseFenceOpen, withoutItemMark } from "./codeTokens";
 
 /** An address in running text: from its scheme to the next space or angle bracket. */
 export const ADDRESS = /https?:\/\/[^\s<>]+/g;
@@ -55,6 +56,8 @@ const RULE = /^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
  * Null where Enter is only Enter: not an item, or the cursor still in its sign.
  */
 export function listEnter(line: string, cursor: number): { start: string } | { keep: number } | null {
+	// Code that begins after an item's mark: its next line is one of code, and no item.
+	if (cursor === line.length && withoutItemMark(line) !== line && parseFenceOpen(line)) return { start: codeLineStart(line) };
 	const found = ITEM.exec(line);
 	if (!found || RULE.test(line)) return null;
 	const [whole, lead = "", sign = "", gap = "", box = ""] = found;

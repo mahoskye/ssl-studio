@@ -1703,6 +1703,17 @@ describe("Toasts, Hidden MenuBar, MRU Tabs, Filter Funnel, Key Resolution & Erro
 
 		// ERR-02 behavioral clipboard denial check via runInBox
 		const { runInBox } = await import("../src/view/MenuBar");
+		// Undo in a cell or a callout of a page is the page's own: the box has no history of what is written in the text.
+		const { registerLiveEditor } = await import("../src/view/editor/liveBridge");
+		const ran: string[] = [];
+		registerLiveEditor(state.activeGroup, { runAction: (id: string) => (ran.push(id), true) } as any);
+		try {
+			await runInBox(new MockTextAreaElement("cm-tbl-cell-input") as any, "undo");
+			await runInBox(new MockInputElement("cm-callout-title-input") as any, "redo");
+		} finally {
+			registerLiveEditor(state.activeGroup, undefined);
+		}
+		expect(ran).toEqual(["undo", "redo"]);
 		const origClip = (globalThis as any).navigator.clipboard;
 		(globalThis as any).navigator.clipboard = { readText: () => Promise.reject(new Error("denied")) };
 		try {

@@ -2,6 +2,7 @@
 // and the shared right-hand Document panel (Info | Outline tabs).
 // Pure helpers here have zero browser/Monaco dependencies so they can be unit-tested directly.
 import { createSignal } from "solid-js";
+import { alignLines, LINE_CAME, LINE_GONE, LINE_SAME } from "../../shared/lineDiff";
 import { dirName, isInside, resolvePath } from "../../shared/paths";
 import { GOVERNANCE_PROPERTY_KEYS } from "../editor/markdownHtml";
 import { recall, remember } from "../graph/canvas";
@@ -131,10 +132,18 @@ export function chooseDefaultLinksTab(counts: {
 /** The first of the two UTF-16 units of a character outside the basic plane (an emoji, say). */
 const opensPair = (unit: number) => unit >= 0xd800 && unit <= 0xdbff;
 
-/** Where a place in the text is after a change to it: with the text it stands in. In what was replaced it keeps its number as far as the new text goes. */
-export function placeAfter(at: number, change: { start: number; endPrev: number; insert: string }): number {
-	const end = change.start + change.insert.length;
-	return at <= change.start ? at : at >= change.endPrev ? at + end - change.endPrev : Math.min(at, end);
+/** A stretch of a text from `start` to `endPrev`, and what stands there afterwards. */
+type TextChange = { start: number; endPrev: number; insert: string };
+
+/** Where a place in the text is after changes to it: with the text it stands in. In what was replaced it keeps its number as far as the new text goes. */
+export function placeAfter(at: number, changes: readonly TextChange[]): number {
+	let moved = 0;
+	for (const { start, endPrev, insert } of changes) {
+		if (at <= start) break;
+		if (at < endPrev) return Math.min(at, start + insert.length) + moved;
+		moved += insert.length - (endPrev - start);
+	}
+	return at + moved;
 }
 
 /**
@@ -165,6 +174,40 @@ export function computeMinimalTextChange(
 		endNext++;
 	}
 	return { start, endPrev, insert: next.slice(start, endNext) };
+}
+
+/** So many steps are gone to find which lines a change left alone; a text that differs more is one stretch. */
+const MOST_STEPS = 200_000;
+
+/**
+ * All that is another in `next`, stretch by stretch, in order. As one stretch, from the first that differs to the last, a
+ * change above a table and below it replaced the table too: its cell was shut, and the letters typed next were lost.
+ */
+export function textChanges(prev: string, next: string): TextChange[] {
+	const all = computeMinimalTextChange(prev, next);
+	if (!all) return [];
+	const [was, now] = [prev.slice(all.start, all.endPrev).split("\n"), all.insert.split("\n")];
+	const rows = was.length > 2 && now.length > 2 ? alignLines(was, now, MOST_STEPS) : null;
+	if (!rows) return [all];
+	const out: TextChange[] = [];
+	// Up to where both texts are done with: the end of the last line that is in both, less its line's end.
+	let [doneWas, doneNow] = [0, 0];
+	const between = (toWas: number, toNow: number) => {
+		const change = computeMinimalTextChange(prev.slice(all.start + doneWas, all.start + toWas), all.insert.slice(doneNow, toNow));
+		if (change) out.push({ start: all.start + doneWas + change.start, endPrev: all.start + doneWas + change.endPrev, insert: change.insert });
+	};
+	let [atWas, atNow, w, n] = [0, 0, 0, 0];
+	for (const row of rows) {
+		if (row === LINE_SAME) {
+			between(atWas, atNow);
+			doneWas = atWas + was[w]!.length;
+			doneNow = atNow + now[n]!.length;
+		}
+		if (row !== LINE_CAME) atWas += was[w++]!.length + 1;
+		if (row !== LINE_GONE) atNow += now[n++]!.length + 1;
+	}
+	between(all.endPrev - all.start, all.insert.length);
+	return out;
 }
 
 /** Safely decodes a URI component (e.g. a `#heading` fragment), falling back to raw text on malformed `%` escapes. */

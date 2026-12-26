@@ -150,6 +150,8 @@ export function openReadFind(): boolean {
 	return true;
 }
 
+/** The boxes of a page's drawn tables and callouts: a cell, a callout's text and its title. */
+export const PAGE_BOXES = ".cm-tbl-cell-input, .cm-callout-body-input, .cm-callout-title-input";
 /** The active group's live Markdown editor, when it is mounted and showing Markdown Live mode. */
 export const activeLiveEditor = (): LiveEditorHandle | undefined => liveEditors[state.activeGroup];
 

@@ -2,7 +2,7 @@
 // Synced 1:1 with the open document's Monaco ITextModel (ADR 0002: plain text stays the single
 // source of truth for saves, undo across views, Git, Search, Diagnostics, Agent, and Document Outline).
 import { appMade } from "./appMade";
-import { boxInUseField, searchBegunField } from "./cmBoxState";
+import { fromOutside, keptDrawnField, searchBegunField } from "./cmBoxState";
 import { history } from "@codemirror/commands";
 import { foldAll as cmFoldAll, foldEffect, foldedRanges, unfoldAll as cmUnfoldAll } from "@codemirror/language";
 import { closeSearchPanel, openSearchPanel, searchPanelOpen } from "@codemirror/search";
@@ -33,7 +33,9 @@ import { Modal, modalOpen } from "../modal";
 import { noteCursor } from "../navigation";
 import {
 	activeMarkdownTab,
-	computeMinimalTextChange, placeAfter,
+	computeMinimalTextChange,
+	placeAfter,
+	textChanges,
 	formatCompactHeaderMeta,
 	markdownLinksSummary,
 	markdownYamlEditorOpen,
@@ -1643,7 +1645,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				cmMarkdownHighlight,
 				rawEditBlockField,
 				searchBegunField,
-				boxInUseField,
+				keptDrawnField,
 				gitMarksField,
 				liveCallbacksFacet.of({
 					filePath: () => props.path,
@@ -1849,18 +1851,18 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			const next = model.getValue().replace(/\r\n/g, "\n");
 			setText(model.getValue());
 			const cur = cmView.state.doc.toString();
-			const diff = computeMinimalTextChange(cur, next);
-			if (!diff) return;
-			const nextEnd = diff.start + diff.insert.length;
+			const changes = textChanges(cur, next);
+			const last = changes.at(-1);
+			if (!last) return;
 			syncingFromModel = true;
 			try {
 				const main = cmView.state.selection.main;
 				// The cursor stays with the text it stands in, not at its number: a shorter status above moved it into the title.
 				cmView.dispatch({
-					changes: { from: diff.start, to: diff.endPrev, insert: diff.insert },
-					selection: applyingHistory ? EditorSelection.cursor(nextEnd) : EditorSelection.range(placeAfter(main.anchor, diff), placeAfter(main.head, diff)),
+					changes: changes.map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })),
+					selection: applyingHistory ? EditorSelection.cursor(placeAfter(last.start, changes) + last.insert.length) : EditorSelection.range(placeAfter(main.anchor, changes), placeAfter(main.head, changes)),
 					scrollIntoView: applyingHistory,
-					annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false)],
+					annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false), ...(applyingHistory ? [] : [fromOutside.of(true)])],
 				});
 			} finally {
 				syncingFromModel = false;

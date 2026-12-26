@@ -153,7 +153,8 @@ export function continueLists(editor: monaco.editor.IStandaloneCodeEditor): mona
 				const next = listEnter(line, at.column - 1);
 				if (!next) return plainEnter();
 				const offset = model.getOffsetAt(at);
-				if (fenced(model.getValue()).some(([from, to]) => offset >= from && offset <= to)) return plainEnter();
+				const lineFrom = offset - at.column + 1;
+				if (fenced(model.getValue()).some(([from, to]) => lineFrom > from && offset <= to)) return plainEnter();
 				const gap = /^[ \t]*/.exec(line.slice(at.column - 1))![0].length;
 				const edit =
 					"start" in next

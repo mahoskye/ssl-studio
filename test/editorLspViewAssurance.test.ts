@@ -2951,6 +2951,8 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 				expect(ed0._opts.inlayHints).toEqual({ enabled: "on" });
 				expect(ed0._opts.autoIndent).toBe("keep");
 				expect(ed0._opts.multiCursorModifier).toBe("ctrlCmd");
+				// Enter after a name typed in full is a new line, not the name taken from the list once more.
+				expect(ed0._opts.acceptSuggestionOnEnter).toBe("smart");
 				expect(ed0._opts.minimap).toEqual({ enabled: true });
 				expect(ed0._opts.rulers.some((r: any) => r.column === 90)).toBe(true);
 

@@ -777,7 +777,7 @@ describe("B2-9: moving a section leaves the document's closing lines and every l
 		// The move is made in the document's model, and reaches the Live editor from there as a change from outside.
 		const objects = readSrc("../src/view/panels/Objects.tsx");
 		expect(objects).toContain("if (!applyMinimalModelEdit(doc.model, nextText)) return;");
-		expect(readSrc("../src/view/editor/MarkdownLiveEditor.tsx")).toContain("annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false)],");
+		expect(readSrc("../src/view/editor/MarkdownLiveEditor.tsx")).toContain("annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false), ");
 	});
 });
 
