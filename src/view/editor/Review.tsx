@@ -26,7 +26,7 @@ import { observeMarkerHoverSeverity } from "./hoverSeverity";
 import { languageFor } from "./languages";
 import { drawnMarkdown, finishMarkdown, hydrateMathInElement } from "./markdownHtml";
 import { monaco } from "./monaco";
-import { changeSize, diffCsvTables, filterDiffRows, reviewFlow, shouldCloseComparisonOnEscape } from "./reviewFlow";
+import { changeSize, diffCsvTables, filterDiffRows, firstChangeIn, levelHeights, reviewFlow, shouldCloseComparisonOnEscape } from "./reviewFlow";
 
 /** `ok: null` is a check that could not be made, or a fact to keep in mind: it is never shown as a pass. */
 export type Check = { label: string; ok: boolean | null; detail?: string };
@@ -490,6 +490,34 @@ export function ReviewView() {
 	// Bidirectional block-aligned vertical scroll sync between Rendered Markdown diff panes.
 	let leftPaneEl: HTMLDivElement | undefined;
 	let rightPaneEl: HTMLDivElement | undefined;
+	/** Gives what stands across from each other the same height, so that both sides are level wherever they are scrolled to. */
+	const levelSides = () => {
+		if (!leftPaneEl?.isConnected || !rightPaneEl?.isConnected) return;
+		const sides = [leftPaneEl, rightPaneEl].map((pane) => [...pane.querySelectorAll<HTMLElement>("[data-block-idx]")]) as [HTMLElement[], HTMLElement[]];
+		for (const block of sides.flat()) block.style.minHeight = "";
+		// In a narrow window one side stands under the other: there is nothing to be level with.
+		if (sides[0].length !== sides[1].length || leftPaneEl.offsetTop !== rightPaneEl.offsetTop) return;
+		const [left, right] = sides.map((blocks) => blocks.map((block) => ({ height: block.getBoundingClientRect().height, under: Number.parseFloat(getComputedStyle(block).marginBottom) || 0 }))) as [{ height: number; under: number }[], { height: number; under: number }[]];
+		levelHeights(left, right).forEach((need, at) => {
+			if (need.left) sides[0][at]!.style.minHeight = `${need.left}px`;
+			if (need.right) sides[1][at]!.style.minHeight = `${need.right}px`;
+		});
+	};
+	let levelled: ResizeObserver | undefined;
+	let levelledAt = 0;
+	/** Again when the sides get another width, and with it other line breaks. */
+	const keepLevel = (pane: HTMLElement) => {
+		levelled ??= typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => {
+			const width = leftPaneEl?.clientWidth ?? 0;
+			if (width === levelledAt) return;
+			levelledAt = width;
+			levelSides();
+		});
+		levelled?.observe(pane);
+		// A picture has its height only once it is there; "load" does not bubble.
+		pane.addEventListener("load", levelSides, true);
+	};
+	onCleanup(() => levelled?.disconnect());
 	let syncingFrom: "left" | "right" | null = null;
 	let syncFrame = 0;
 	const syncRenderedScroll = (from: "left" | "right") => {
@@ -1028,18 +1056,25 @@ export function ReviewView() {
 						createEffect(
 							() => (diffLayout() === "rendered" ? visibleRows() : null),
 							(rows) => {
-								if (!rows?.length) return;
+								if (!rows || (!rows.length && !diff().fmChanged)) return;
 								let alive = true;
 								queueMicrotask(() => {
 									if (!alive) return;
+									if (leftPaneEl?.isConnected) hydrateMathInElement(leftPaneEl);
+									if (rightPaneEl?.isConnected) hydrateMathInElement(rightPaneEl);
+									levelSides();
 									// As in the code comparison: the first change is in view when it opens, not the top of a long note.
 									if (!changeShown && rightPaneEl?.isConnected) {
 										changeShown = true;
-										const first = diff().fmChanged ? 0 : rows.findIndex((row) => row.kind !== "same");
-										rightPaneEl.querySelector(`[data-block-idx="${first}"]`)?.scrollIntoView({ block: "center" });
+										const first = firstChangeIn(diff().fmChanged, rows);
+										const block = rightPaneEl.querySelector(`[data-block-idx="${first}"]`);
+										// Front matter stands at the top, and both sides with it: no further down than its first change needs. With
+										// the sides under each other, the top is where it stands as it was.
+										const across = leftPaneEl?.offsetTop === rightPaneEl.offsetTop;
+										if (first === "fm") across && (block?.querySelector(".md-diff-ins, .md-diff-del, ins, del") ?? block)?.scrollIntoView({ block: "nearest" });
+										else block?.scrollIntoView({ block: "center" });
+										syncRenderedScroll("right");
 									}
-									if (leftPaneEl?.isConnected) hydrateMathInElement(leftPaneEl);
-									if (rightPaneEl?.isConnected) hydrateMathInElement(rightPaneEl);
 								});
 								return () => {
 									alive = false;
@@ -1072,7 +1107,7 @@ export function ReviewView() {
 									>
 										<div
 											class="review-rendered-pane"
-											ref={(el) => (leftPaneEl = el)}
+											ref={(el) => keepLevel((leftPaneEl = el))}
 											onScroll={() => syncRenderedScroll("left")}
 										>
 											<div class="review-rendered-pane-label" aria-hidden="true">{leftLabel}</div>
