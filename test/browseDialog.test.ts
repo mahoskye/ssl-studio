@@ -474,13 +474,8 @@ describe("the dialog", () => {
 	});
 
 	test("what is typed while the disk is slow counts, and the dialog says that it waits", async () => {
-		const answers = first.answers;
-		let answer = () => {};
 		const { pb, picked, settled, enter } = await open({ within, name: "a.md" });
-		first.answers = async (method, args) => {
-			if (method === "browse" && String(args[0]).endsWith("notes")) await new Promise<void>((done) => (answer = done));
-			return answers(method, args);
-		};
+		const answer = slowFor(join(project, "docs", "notes"));
 		pb.type("docs/notes/first.md");
 		flush();
 		const asked = pb.accept();

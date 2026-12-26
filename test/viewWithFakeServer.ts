@@ -353,10 +353,11 @@ type RpcHandler = (method: string, args: unknown[]) => unknown | Promise<unknown
 let rpcHandler: RpcHandler = () => null;
 let failNextConnect = false;
 let liveSocket: TestRpcSocket | null = null;
-let unanswered = 0;
+/** What the view asked of the backend in this test and has no answer to yet. */
+let unanswered = new Set<number>();
 /** Waits for what the view asked of the backend, for a while: an answer that is held back is not waited for longer. */
 export const answered = async () => {
-	for (let i = 0; i < 250 && unanswered; i++) await sleep(1);
+	for (let i = 0; i < 250 && unanswered.size; i++) await sleep(1);
 };
 
 class TestRpcSocket extends EventTarget {
@@ -381,7 +382,8 @@ class TestRpcSocket extends EventTarget {
 	}
 	send(raw: string) {
 		const { id, method, args } = JSON.parse(raw) as { id: number; method: string; args: unknown[] };
-		unanswered++;
+		const asked = unanswered;
+		asked.add(id);
 		Promise.resolve()
 			.then(() => rpcHandler(method, args))
 			.then(
@@ -394,7 +396,7 @@ class TestRpcSocket extends EventTarget {
 					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id, error: String(err?.message ?? err) }) }));
 				},
 			)
-			.finally(() => unanswered--);
+			.finally(() => asked.delete(id));
 	}
 	close() {
 		this.readyState = 3;
@@ -508,6 +510,8 @@ export const formatsTheLine = (request: Sent) => [{ range: request.params.range 
 export function resetAll() {
 	// What was asked of the server and never answered is refused: a save left waiting on it in the test before ends there.
 	session.reset();
+	// Nor does a test wait for what the one before held back for good.
+	unanswered = new Set();
 	for (const doc of [...documents.values()]) doc.model?.dispose?.();
 	documents.clear();
 	fakeModels.clear();
