@@ -344,10 +344,12 @@ describe("reviewFlow — replaceable queue, reject re-entry, and force close", (
 describe("Round 6B frontend repair regression guards", () => {
 	test("Git.tsx 'Stage all' skips conflicted files and notifies the user", () => {
 		const src = readSrc("../src/view/panels/Git.tsx");
-		expect(src).toContain('all.filter((f) => f.unstaged !== "conflict")');
+		// One whose conflict is settled in the text goes along; one with git's marks in it stays.
+		expect(src).toContain('const open = all.filter((f) => f.unstaged === "conflict" && !f.settled);');
+		expect(src).toContain("!own.includes(f) && !open.includes(f)");
 		expect(src).toContain("onClick={() => void stageAll()}");
 		expect(src).not.toContain("onClick={() => void stage(changes())}");
-		expect(src).toContain("conflicted file");
+		expect(src).toContain("still in conflict.");
 	});
 
 	test("Git.tsx handles subdirectory commits (inWorkspace === false), make() try/finally, and workspace message reset", () => {

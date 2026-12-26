@@ -1,9 +1,9 @@
 # Feature: Source Control & Review
 
 - **Status:** `Active`
-- **Area:** `src/bun/{git,backend}.ts`, `src/shared/{gitStatus,gitRemote,lineDiff}.ts`, `src/view/{git,StatusBar,commands,state,style.css}.*`, `src/view/panels/{Git,gitTree}.*`, `src/view/editor/{Review,reviewFlow,gitMarks}.*`
-- **Last Verified:** `2026-12-13`
-- **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0020](../adr/0020-the-shell-does-what-vs-code-does-and-stays-its-own.md), [ADR 0022](../adr/0022-source-control-is-the-users-own-git.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0031](../adr/0031-manual-catalog-reconciliation.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0049](../adr/0049-the-status-bar-starts-with-the-services.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Explorer & Workspace Files](explorer-and-workspace-files.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+- **Area:** `src/bun/{git,backend}.ts`, `src/shared/{gitStatus,gitRemote,lineDiff,conflicts}.ts`, `src/view/{git,StatusBar,commands,state,style.css}.*`, `src/view/panels/{Git,gitTree}.*`, `src/view/editor/{Review,reviewFlow,gitMarks,conflictMarks}.*`
+- **Last Verified:** `2026-12-25`
+- **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0020](../adr/0020-the-shell-does-what-vs-code-does-and-stays-its-own.md), [ADR 0022](../adr/0022-source-control-is-the-users-own-git.md), [ADR 0085](../adr/0085-branches-are-made-and-merged-here-and-a-conflict-is-settled-in-the-file.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0031](../adr/0031-manual-catalog-reconciliation.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0049](../adr/0049-the-status-bar-starts-with-the-services.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Explorer & Workspace Files](explorer-and-workspace-files.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
 
 ---
 
@@ -14,8 +14,8 @@
 **Non-goals (explicitly out of scope):**
 - Going to a remote unasked (no fetch on a timer), accounts or passwords in the app, forced pushes, `clone`, and managing remotes (ADR 0022).
 - Rewriting committed history beyond the last commit, or a commit a remote has (`rebase`, `cherry-pick`, `reset --hard`, force checkout, `clean -f`) (ADR 0022).
-- Built-in 3-way merge conflict resolution editor or hunk/line-level partial staging or reverting; files are edited in their own tabs (`docs/VSCODE-AUDIT.md`, ADR 0022).
-- Branch creation, deletion, or merging; branch UI switches among existing local `refs/heads/*` branches only.
+- A merge editor with three panes, or hunk/line-level partial staging or reverting; files, those in conflict too, are edited in their own tabs (`docs/VSCODE-AUDIT.md`, ADR 0022, ADR 0085).
+- Deleting or renaming branches, and merging a remote's branch other than by a pull.
 - Git gutter marks in CodeMirror 6 Markdown Live Preview (gutter marks attach to Monaco code editors only).
 - Owning multi-root folder membership, `.ssl-workspace` persistence, fail-closed read-only lock policy, or `git.reposOpen` (cross-linked to [Multi-Root Workspaces](multi-root-workspaces.md)).
 - Owning SQLite local history storage (`src/bun/history.ts`), Markdown diff segmentation (`src/shared/markdownDiff.ts`), or shell StatusBar/menu/tab strip primitives (cross-linked to sibling specs and ADRs).
@@ -32,11 +32,11 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 | `REQ-02` | Subdir repo scope | Folder inside repo | Lists workspace folder only, counts `stagedOutside`, resolves cross-subdir staged renames. |
 | `REQ-03` | Nested repo guard | Repo / submodule | Tags untracked nested repos & tracked submodules (`S...`) `repository: true`; skips discard. |
 | `REQ-04` | Stage & unstage | Row/folder/section | Batches by `100`, warns on unsaved edits, unstages rename pairs & unborn HEAD (`rm --cached`). |
-| `REQ-05` | Local commit | Button / Ctrl+Enter | Validates repo/conflicts/staged/msg, runs hooks (`120s`), shows git words, counts `50`/`72`. |
+| `REQ-05` | Local commit | Button / Ctrl+Enter | Checks repo/conflicts/staged/msg/unsaved, runs hooks (`120s`), shows git words, counts `50`/`72`. |
 | `REQ-06` | Safe discard | Row/folder/bulk | Confirms w/ danger btn (naming unsaved edits), keeps history, hides web trash, reloads tabs. |
 | `REQ-07` | Init local repo | Empty repo CTA/menu | Runs `git init` when outside any repo and writable; refuses nested init; refreshes status. |
 | `REQ-08` | Local branch switch | Pill / cmd / menu | Lists local `refs/heads/*`; confirms dirty edits, switches via `switch --no-guess`, syncs tabs. |
-| `REQ-09` | Local stash ops | Btn / cmd / menu | Pushes/pops/applies specific `stash@{n}` w/ dirty confirm & tab sync; lists read-only safely. |
+| `REQ-09` | Local stash ops | Btn / cmd / menu | Stashes all, new files too, or chosen ones; pops/applies a specific `stash@{n}` w/ dirty confirm. |
 | `REQ-10` | Line blame & ticket | Cmd / menu / btn | Blames line (warns if dirty, notes past-EOF), offers commit diff, ticket open/search, SHA copy. |
 | `REQ-11` | Changes list & tree | Panel render / menu | Shows Merge/Staged/Changes (`<=500`), List/Tree, Collapse All, hover & keyboard folder menus. |
 | `REQ-12` | Commit Graph & diff | Graph accordion | Lists 25 commits (`-m --first-parent`), rail, refs, relative age & files; opens commit diff. |
@@ -52,6 +52,8 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 | `REQ-22` | Push & publish | Button / cmd / menu | Sends this branch only, never forced; behind it offers a pull, unpublished it asks first. |
 | `REQ-23` | Amend last commit | Cmd / menu | Adds what is staged and takes the new message; refused once a remote has the commit. |
 | `REQ-24` | Undo last commit | Cmd / menu | Leaves its changes staged and its message in the box; refused once a remote has the commit. |
+| `REQ-25` | Make & merge branch | Pill / cmd / menu | Makes a branch here; merges a local one with git's message in the box; a merge can be given up. |
+| `REQ-26` | Settle a conflict | Row / merge / lens | Opens the file as text at its first conflict; takes current, incoming or both; then stages. |
 
 **Behavioral details:**
 - For `REQ-01` and `REQ-02`, `Git.repository(true)` checks `nearestDotGit(root)` on each `status()` or `init()` call so a folder initialized in a terminal (`git init`), cloned later, or stripped of `.git` is discovered without restarting the app, while avoiding redundant `rev-parse` spawns when `.git` has not moved. Paths inside a subdirectory workspace preserve leading spaces in both `--show-prefix` and `-z` filenames, and `git.diff()` defaults to `-- .` so parent-repository changes outside the workspace folder are never leaked.
@@ -61,6 +63,7 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 - For `REQ-08` and `REQ-09` (`Q1`, `Q3`, `B12`), before switching local branches (`gitSwitchBranchForRepo`) or running mutating stash actions (`push`, `pop`, `apply` in `gitStashForRepo`), open dirty documents belonging to the target repository trigger a `choose()` confirmation listing them (`Save all & continue`, `Continue without saving`, or `Cancel`). `resolveGitCommandRepo` matches `folderRoots` for merged shared-repo RO locks up front before prompting, and every async branch/stash/blame/discard/reconcile continuation checks workspace identity and mid-dialog RO state before mutating disk. After git mutates disk, open clean documents in that repo are reconciled immediately (reloaded if changed, removed if deleted) while dirty documents surface external-change conflicts if altered on disk, without triggering a duplicate `treeVersion` poll. Selecting a stash entry in `List stashes (N)` opens a follow-up QuickPick offering `Apply <ref>` / `Pop <ref>` (on writable repos, validated against `/^stash@\{\d+\}$/`) or copying its summary (on read-only repos).
 - For `REQ-21` and `REQ-22`, one button beside the branch says what is due (`remoteDue()`: Publish, Pull n, Push n) and is not there when nothing is. The network step runs beside the queue (`aside()`), so status and staging answer meanwhile; the merge of a pull runs inside it. `gitRemote` answers with where it stopped (`publish`, `choose`, `diverged`, `behind`, `conflict`) and `gitRemoteForRepo()` asks there. A branch that follows one of another name (made from `origin/main`) is published under its own.
 - For `REQ-23` and `REQ-24`, the commit is named by its SHA: one made meanwhile in a terminal is not changed in its place. The message box says that it is changing the last commit, takes the keyboard, and Cancel puts it back; words typed before stay.
+- For `REQ-25` and `REQ-26` (ADR 0085), `Git.merge()` answers `conflict` and `gitMergeBranchForRepo()` opens the first file there. `conflictsIn()` finds the sides, `conflictMarks.ts` draws them and offers them as code lenses in every language, and `takeSide()` is one undo step. `setConflictedPaths()` keeps a file in conflict in Source or Text while it is open, unless another view is chosen. `savedForCommit()` counts a file as settled by what the editor holds. A script with marks is not formatted on save.
 - For `REQ-10` (`Q7`), `git-blame-line` warns when the active file has unsaved edits (noting blame reflects saved disk lines) and distinguishes cursor lines past disk EOF from `"outside Git or untracked file"`.
 - For `REQ-11` (`B9`), Tree View folder rows support `onMenu` keyboard context menus (`ContextMenu` / `Shift+F10` / right-click) for folder-level Stage, Unstage, and Discard (ADR 0010), and Graph commit file rows support `ContextMenu` / `Shift+F10` matching Ticket commit rows.
 - For `REQ-12` (`Q6`), `Git.recentLog(25)` passes `-m -M --first-parent` and `Git.commitFile()` passes `-m -M --first-parent` on `diff-tree` so merge commits list and diff renamed files against parent 1; Graph commit rows omit `aria-expanded` when a commit has zero changed files.
@@ -119,7 +122,7 @@ Lifecycle states (`STATE-*`) and invalid-input / error-recovery paths (`ERR-*`).
 | `STATE-03` | Unborn HEAD | `initial` badge | 0 commits: unstages via `rm --cached`, Graph empty msg, `headSha()` is `null`. |
 | `STATE-04` | Detached HEAD | Short SHA label | `detached: true`; shows 7-char OID; switching local branch re-attaches HEAD. |
 | `STATE-05` | Clean repo | No changes hint | Shows `"No changes detected."`, expands Graph (`tall`), commit blocked. |
-| `STATE-06` | Merge conflicts | `Merge Changes` | Listed w/ `!`, blocks commit, skipped in bulk stage/discard, blocks `showChange`. |
+| `STATE-06` | Merge conflicts | `Merge Changes` | Listed w/ `!`, blocks commit, not staged in bulk while marks are left; a row opens it at them. |
 | `STATE-07` | Staged + unstaged | Dual-section file | Staged diff compares HEAD..index; unstaged & marks compare index..live; discard->index. |
 | `STATE-08` | Async poll races | Drop stale reply | Guards `asking`, `showingChange`, `commitDiffReq`, `stale` & `suppressedTreeVersion`. |
 | `STATE-09` | Review lifecycle | Single-slot FSM | Tracks `edited` version id, guards target tab close, cleans up on workspace switch. |
@@ -168,6 +171,15 @@ Append-only log of changes from the initial design.
 | `2026-12-25` | Narrow rows | A click lost | The strip beside a row's buttons belongs to the row: a click there opens the comparison. |
 | `2026-12-25` | Counts compared | Twice, with noughts | Rendered documents and tables count what changed once, and leave out what is none. |
 | `2026-12-25` | Message box | Two lines high | It grows with the message. |
+| `2026-12-25` | Branches | Switched only | They are made and merged here, from the list the branch's name opens (ADR 0085). |
+| `2026-12-25` | Conflicts | Settled elsewhere | The file opens at both sides, and a word over them takes one or both (ADR 0085). |
+| `2026-12-25` | Unsaved at commit | Left out unsaid | A commit asks about files that are not saved, and stages again what it saves. |
+| `2026-12-25` | Stash | All known files | New files or chosen files can go along, and it says what stays behind. |
+| `2026-12-25` | Offered tickets | Three by chance | Where many tickets stand alike none is offered but the one that is worked on. |
+| `2026-12-25` | Commit button | Gone under mouse | A filled button that cannot be used keeps its colour while the mouse is on it. |
+| `2026-12-25` | Giving a merge up | Staged work gone | What was changed beside the merge stays, staged or not. |
+| `2026-12-25` | No marks from git | Called settled | A binary or UTF-16 file in conflict is staged on purpose, by its own row. |
+| `2026-12-25` | Stash of a file | Took staged ones | What is staged of other files stays staged; a renamed file goes whole. |
 
 ---
 
@@ -201,6 +213,8 @@ Verified `2026-12-13` via Cycle 3 deterministic suites (Bun `1.4.4`, `LC_ALL=C` 
 | `REQ-22` | `PASS` | `unit, live-ui` | `test/gitRemote.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-24 |
 | `REQ-23` | `PASS` | `unit, live-ui` | `test/gitRemote.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-24 |
 | `REQ-24` | `PASS` | `unit, live-ui` | `test/gitRemote.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-24 |
+| `REQ-25` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-25 |
+| `REQ-26` | `PASS` | `unit, live-ui` | `test/conflicts.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-25 |
 | `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-03` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), `test/r6AgentGitSearch.test.ts`, QA live-ui |

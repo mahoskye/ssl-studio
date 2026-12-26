@@ -697,6 +697,17 @@ describe("ADR 0058: Tidy & Planning Mode upgraded prompts, retry hints & gracefu
 		expect(layout).toContain("each closed by :ENDPROC; before the next begins");
 	});
 
+	test("[REQ-14] a new script is to look like those the project has, and only without any like ours", () => {
+		// Forty inherited scripts had a heading of two lines, and the agent's had our twelve, with empty blocks for changes.
+		const theirs = "/*\n * What is due this week\n;\n:PROCEDURE DueThisWeek;";
+		const layout = sslLayout({ name: "src/Reports/Due.ssl", begins: theirs });
+		expect(layout).toContain(`src/Reports/Due.ssl begins so:\n\`\`\`ssl\n${theirs}`);
+		expect(layout).not.toContain("Description.. :");
+		expect(layout).not.toContain("each under a comment of this form");
+		expect(layout).toContain("each closed by :ENDPROC; before the next begins");
+		expect(sslLayout()).toContain("Description.. :");
+	});
+
 	test("[REQ-14] tidy prompt injects SSL_ESSENTIALS_GUARDRAIL on code steps, baseline LSP diagnostics, and built-in skill fallback", () => {
 		const codePrompt = buildTidyPrompt({
 			step: { skill: "ssl-tidy-guards", title: "Guards", kind: "code" },

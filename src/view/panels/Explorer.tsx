@@ -817,7 +817,7 @@ async function create(parent: string, kind: "file" | "dir"): Promise<string | nu
 		return null;
 	}
 	const opCtx = captureExplorerOpContext();
-	const name = (await explorerPrompts.ask(`${kind === "file" ? NEW_FILE : NEW_FOLDER} in ${baseName(parent)}`))?.trim();
+	const name = (await explorerPrompts.ask(`${kind === "file" ? NEW_FILE : NEW_FOLDER} in ${isInsideWorkspace(parent) ? relativeInWorkspace(parent).replace(/\\/g, "/") || baseName(parent) : baseName(parent)}`))?.trim();
 	if (!name || !isExplorerOpCurrent(opCtx) || !isInsideWorkspace(parent)) return null;
 	const problem = nameProblem(name);
 	if (problem) return notify(problem, "error"), null;

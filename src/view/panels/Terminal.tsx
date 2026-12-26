@@ -82,9 +82,10 @@ let findBarOpen = false;
 /**
  * Whether the keyboard is to go into the terminal when it is next drawn (ADR 0064): it was asked for (opened, started,
  * chosen), or the terminal had it when it was taken out of the page. Drawing it is not a reason of itself: the panel
- * comes back each time a script follows a document, and the script has the keyboard then.
+ * comes back each time a script follows a document, and the script has the keyboard then. A terminal that only had it
+ * has lost it once anything else in the page got it: what is typed for that script must not end up in a shell.
  */
-let keyboardIsOurs = false;
+let keyboardIsOurs: false | "asked" | "had" = false;
 
 const isMacPlatform = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
 
@@ -204,6 +205,9 @@ function fitRuntime(rt: TerminalRuntime) {
 function ensureBackendListeners() {
 	if (listenersInstalled) return;
 	listenersInstalled = true;
+	document.addEventListener("focusin", (e) => {
+		if (keyboardIsOurs === "had" && !(e.target as Element | null)?.closest?.(".term-xterm")) keyboardIsOurs = false;
+	});
 	on("terminalData", ({ id, data }) => {
 		const rt = runtimes.get(id);
 		if (!rt) {
@@ -314,7 +318,7 @@ function createRuntimeFor(info: TerminalInfo): TerminalRuntime {
 	const hostEl = document.createElement("div");
 	hostEl.className = "term-xterm";
 	hostEl.addEventListener("focusin", () => {
-		keyboardIsOurs = true;
+		keyboardIsOurs = "had";
 	});
 	// Lost to something else while still in the page: given up. Lost by being taken out of the page: kept for its return.
 	hostEl.addEventListener("focusout", () => {
@@ -421,7 +425,7 @@ export const terminalCount = () => terminals().length;
 
 /** Starts a shell. It gets the keyboard, as it was asked for; the one the panel starts by itself waits to be asked. */
 export async function createTerminal(profileId?: string, title?: string, cwd?: string): Promise<TerminalInfo | null> {
-	keyboardIsOurs = true;
+	keyboardIsOurs = "asked";
 	return startTerminal(profileId, title, cwd);
 }
 
@@ -545,7 +549,7 @@ export function focusActiveTerminal() {
 	const id = activeTerminalId();
 	const rt = id ? runtimes.get(id) : undefined;
 	if (rt?.opened && rt.hostEl.isConnected) rt.term.focus();
-	else keyboardIsOurs = true;
+	else keyboardIsOurs = "asked";
 }
 
 export function clearTerminalFindDecorations() {

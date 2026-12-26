@@ -1299,6 +1299,12 @@
 	box-sizing: border-box;
 }
 
+/* As the text around the table is chosen. CodeMirror gives a field in it the system's blue, by force, and dark letters
+   on that go unread. */
+.cm-editor .cm-content .cm-tbl-cell-input:focus::selection {
+	background-color: color-mix(in srgb, var(--editor-accent, var(--accent)) 34%, transparent) !important;
+}
+
 .cm-tbl-cell-input:focus,
 .cm-tbl-cell-input:focus-visible {
 	outline: none !important;
@@ -1364,14 +1370,19 @@
 	background: color-mix(in srgb, var(--editor-accent, var(--accent)) 10%, transparent);
 }
 
-/* Bottom-docked interactive table controls bar (sits BELOW the table so table rows never shift vertically!). */
+/* The bar of the open cell, over the blank line above the table, where the quick actions stand when no cell is open:
+   neither the rows nor the text under the table move when a cell is opened. */
 .cm-tbl-bar {
+	position: absolute;
+	right: 0;
+	bottom: calc(100% - 1px);
+	z-index: 3;
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
+	justify-content: flex-end;
 	gap: 4px;
-	margin-top: 6px;
-	padding: 4px 8px;
+	padding: 1px 6px;
 	max-width: 100%;
 	box-sizing: border-box;
 	border-radius: var(--radius-md);
@@ -1448,6 +1459,14 @@
 @container (max-width: 480px) {
 	.cm-md-table-toolbar-wrap {
 		padding: 6px var(--space-3);
+	}
+	/* One line of it: what comes after the row and the column, and the rest under "…". */
+	.cm-tbl-bar[data-more="false"] {
+		flex-wrap: nowrap;
+		max-width: none;
+	}
+	.cm-tbl-bar[data-more="false"] :is(.cm-tbl-pos, .cm-tbl-sep, .cm-tbl-group > :first-child) {
+		display: none;
 	}
 }
 
@@ -3035,6 +3054,12 @@
 .cm-md-table-card[data-has-range="true"] .cm-tbl-hover-bar {
 	opacity: 1;
 	pointer-events: auto;
+}
+
+/* One bar at a time: with a cell open it is that cell's, and with cells chosen the one that copies them. */
+.cm-md-table-card[data-editing="true"][data-has-range="false"] .cm-tbl-hover-bar,
+.cm-md-table-card[data-editing="true"][data-has-range="true"] .cm-tbl-bar {
+	display: none;
 }
 
 .cm-tbl-qbtn {

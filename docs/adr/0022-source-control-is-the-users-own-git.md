@@ -1,6 +1,7 @@
 # ADR 0022: Source control is the user's own git
 
-**Status:** Accepted
+**Status:** Accepted; what it says on branches and conflicts is superseded by
+[ADR 0085](0085-branches-are-made-and-merged-here-and-a-conflict-is-settled-in-the-file.md)
 **Date:** 2026-11-19, changed 2026-12-24
 **Decided by:** the agent's draft, written from step 8 of
 [the audit's build plan](../VSCODE-AUDIT.md#the-build-plan). The user went

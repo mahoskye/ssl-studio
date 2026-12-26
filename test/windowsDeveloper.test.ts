@@ -18,7 +18,7 @@ import { osWords, shownPath } from "../src/shared/osWords";
 import { plainFileError } from "../src/shared/paths";
 import { menuEntriesFor, OPEN_IN_TERMINAL } from "../src/view/panels/explorerMenu";
 import { sanitizeTerminalEnv } from "../src/shared/terminal";
-import { altForTheMenuBar, isBrowserKey, keepBrowserKeysOut } from "../src/view/browserKeys";
+import { altForTheMenuBar, isBrowserKey, keepBrowserKeysOut, noSelectingTheWindow } from "../src/view/browserKeys";
 import { removeFolder } from "./removeFolder";
 import { access, giveAccess, windows } from "./machine";
 
@@ -147,6 +147,23 @@ describe("keys that are the browser's stay out of the desktop app", () => {
 	test("keys that write and edit are the text's", () => {
 		for (const key of ["a", "c", "v", "x", "y", "z"]) expect(isBrowserKey({ key, ctrlKey: true, altKey: false, shiftKey: false, metaKey: false })).toBe(false);
 		for (const key of ["j", "Tab", "Enter", "Backspace", "ArrowLeft"]) expect(isBrowserKey({ key, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false })).toBe(false);
+	});
+});
+
+describe("Ctrl+A with the keyboard in no text", () => {
+	const at = (found: string | null) => ({ closest: (what: string) => (found && what.split(", ").includes(found) ? {} : null) });
+	const pressed = (found: string | null, more: object = {}) => {
+		const on = page();
+		noSelectingTheWindow(on as any);
+		return on.send("keydown", { key: "a", ctrlKey: true, ...more }, (e) => Object.defineProperty(e, "target", { value: at(found) }));
+	};
+	test("marks nothing of the window: a button has no text to choose", () => {
+		expect(pressed(null)).toBe(false);
+	});
+	test("is the field's or the editor's where one has the keyboard, and other keys are nobody's business", () => {
+		for (const text of ["input", "textarea", ".monaco-editor", ".xterm"]) expect(pressed(text)).toBe(true);
+		expect(pressed(null, { key: "c" })).toBe(true);
+		expect(pressed(null, { shiftKey: true })).toBe(true);
 	});
 });
 

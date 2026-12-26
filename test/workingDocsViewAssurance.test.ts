@@ -1325,7 +1325,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				}
 				expect(blurred).toBe(1);
 				expect(asked).toEqual([]);
-				expect(lists).toEqual([["LIMS-2: LIMS-2 | status: done → To Do", "LIMS-3: LIMS-3 | description"]]);
+				expect(lists).toEqual([["LIMS-2: LIMS-2 | status: done → To Do", "LIMS-3: LIMS-3 | description", "Keep mine for all 2 | Not asked about again until the export says something new of them"]]);
 				expect(writes).toEqual([]);
 				const review = currentReviewSync()!;
 				expect([review.acceptLabel, review.rejectLabel, review.original]).toEqual(["Take", "Keep mine", files["docs/tickets/LIMS-3.md"]!]);
@@ -1339,6 +1339,111 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				closeReview();
 			},
 		);
+	});
+
+	test("[REQ-09] an export is chosen from the files there are, and what was kept as ours is not asked about until it changes there", async () => {
+		const text = (key: string, status: string) => `---\nticket: ${key}\ntitle: ${key}\nstatus: ${status}\n---\n\n# ${key}: ${key}\n\n## What is asked\n\nAsked.\n`;
+		const row = (status: string) => `Issue key,Summary,Status,Description\nKEEP-1,KEEP-1,${status},Asked.\nKEEP-2,KEEP-2,${status},Asked.\n`;
+		const files: Record<string, string> = {
+			"docs/tickets/KEEP-1.md": text("KEEP-1", "Done"),
+			"docs/tickets/KEEP-2.md": text("KEEP-2", "Done"),
+			"_inbox/jira-export.csv": row("To Do"),
+		};
+		const titles: string[] = [];
+		const offered: string[][] = [];
+		askHandler = async () => {
+			throw new Error("no path is asked for");
+		};
+		quickPickHandler = async (options) => {
+			titles.push(options.title);
+			offered.push(options.items.map((item: any) => item.label));
+			return options.title === "Import tickets" ? options.items[0].value : options.items.find((item: any) => item.label.startsWith("Keep mine")).value;
+		};
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0]).replace(`${ROOT}/`, "");
+				if (method === "docs") return ["KEEP-1", "KEEP-2"].map((key) => releaseTicket(key));
+				if (method === "files") return [`${ROOT}/data/values.csv`, `${ROOT}/_inbox/jira-export.csv`, `${ROOT}/src/A.ssl`];
+				if (method === "read" && path in files) return { binary: false, text: files[path] };
+				if (method === "write") return ((files[path] = String(args[1])), { mtime: 1 });
+				return null;
+			},
+			async () => {
+				await viewDocs.importTickets();
+				expect(offered[0]).toEqual(["jira-export.csv", "values.csv", "Another file…"]);
+				expect(titles).toEqual(["Import tickets", "2 tickets here differ from the export"]);
+				expect(files["docs/tickets/KEEP-1.md"]).toContain("status: Done");
+				titles.length = 0;
+				await viewDocs.importTickets(`${ROOT}/_inbox/jira-export.csv`);
+				// The same export again: there is nothing to settle, and the finished work stays finished.
+				expect(titles).toEqual([]);
+				expect(state.messages.at(-1)?.text).toBe("2 tickets: 2 as they were.");
+				files["_inbox/jira-export.csv"] = row("In Progress");
+				await viewDocs.importTickets(`${ROOT}/_inbox/jira-export.csv`);
+				expect(titles).toEqual(["2 tickets here differ from the export"]);
+			},
+		);
+	});
+
+	test("[REQ-09] only what was answered is remembered: a look left with Esc comes again, and so does a ticket put back as it was", async () => {
+		const { closeReview, currentReviewSync } = await import("../src/view/editor/Review");
+		const text = (key: string, status: string) => `---\nticket: ${key}\ntitle: ${key}\nstatus: ${status}\n---\n\n# ${key}: ${key}\n\n## What is asked\n\nAsked.\n`;
+		const old = text("ESC-1", "To Do");
+		const files: Record<string, string> = { "docs/tickets/ESC-1.md": old, "export.csv": "Issue key,Summary,Status,Description\nESC-1,ESC-1,In Progress,Asked.\n" };
+		const lists: number[] = [];
+		quickPickHandler = async (options) => (lists.push(options.items.length), lists.length % 2 ? options.items[0].value : null);
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0]).replace(`${ROOT}/`, "");
+				if (method === "docs") return [releaseTicket("ESC-1")];
+				if (method === "read" && path in files) return { binary: false, text: files[path] };
+				if (method === "write") return ((files[path] = String(args[1])), { mtime: 1 });
+				return null;
+			},
+			async () => {
+				const from = () => viewDocs.importTickets(`${ROOT}/export.csv`);
+				const settle = () => new Promise((r) => setTimeout(r, 30));
+				await from();
+				await currentReviewSync()!.onReject!(false);
+				closeReview();
+				await settle();
+				lists.length = 0;
+				await from();
+				expect(lists).toHaveLength(1);
+				const review = currentReviewSync()!;
+				await review.onAccept(review.proposed);
+				closeReview();
+				await settle();
+				expect(files["docs/tickets/ESC-1.md"]).toContain("status: In Progress");
+				lists.length = 0;
+				await from();
+				expect(lists).toEqual([]);
+				// The change is discarded, or another branch has the ticket as it was.
+				files["docs/tickets/ESC-1.md"] = old;
+				await from();
+				expect(lists).toHaveLength(1);
+				closeReview();
+				await settle();
+				// What could not be compared is not taken for the same.
+				lists.length = 0;
+				files["docs/tickets/ESC-1.md"] = old.replace("---\n\n#", "\n#");
+				files["export.csv"] = files["export.csv"]!.replace("In Progress", "In Review");
+				await from();
+				expect(lists).toEqual([]);
+				files["docs/tickets/ESC-1.md"] = old;
+				await from();
+				expect(lists).toHaveLength(1);
+				closeReview();
+			},
+		);
+	});
+
+	test("[REQ-01] what is new is in a list of its own, and the menu beside it has the rest in three groups", async () => {
+		const { splitDocsMenu } = await import("../src/view/panels/Docs");
+		const item = (label: string) => ({ label, run: () => {} });
+		const { fresh, rest } = splitDocsMenu([item("New ticket…"), item("Import tickets…"), "separator", item("Update catalogs"), "separator", item("New plan…"), "separator", item("Export Release Bundle…"), item("Import Word / HTML doc…")]);
+		expect(fresh.map((each) => each.label)).toEqual(["New ticket…", "New plan…"]);
+		expect(rest.map((each) => (each === "separator" ? "-" : each.label))).toEqual(["Import tickets…", "Import Word / HTML doc…", "-", "Update catalogs", "-", "Export Release Bundle…"]);
 	});
 
 	/** How many times Git was asked for a ticket's commits at once, at the most; with a pause it can be seen. */
@@ -2209,6 +2314,44 @@ describe("3. Live Headless View Workflows [REQ-07][REQ-08][REQ-12][REQ-14][REQ-1
 		// ADR 0031: INDEX.md was NEVER written; instead toast offers "Update catalogs" action
 		expect(disk.has(staleCat.path)).toBe(false);
 		expect(state.messages.some((m) => m.text.includes("Closed out LIMS-55") && m.action?.label === "Update catalogs")).toBe(true);
+	});
+
+	test("[REQ-07]: closing out a ticket ticked and not saved yet counts the ticks, and leaves it done on disk", async () => {
+		resetViewState({});
+		const ticketPath = `${ROOT}/docs/tickets/LIMS-56.md`;
+		const key = canonical(ticketPath);
+		const saved = "---\nticket: LIMS-56\nstatus: To Do\n---\n\n# LIMS-56: Days off\n\n- [ ] It holds\n";
+		const disk = new Map<string, string>([[ticketPath, saved], [`${ROOT}/docs/STATE.md`, "# Project State\n\n## Completed\n\n"]]);
+		const model = createFakeModel(saved.replace("[ ]", "[x]"), "markdown", makeUri("file", ticketPath));
+		documents.set(key, { path: key, binary: false, model: model as any, savedText: saved, mtime: 1, encoding: "utf8", eol: "\n" } as any);
+		setState((s) => { s.dirty = { [key]: true }; });
+		flush();
+		let asked = "";
+		chooseHandler = async (title: string) => ((asked = title), "Mark done & record in STATE.md");
+		askHandler = async () => "Days off count";
+		await withMockBackend(
+			(method, args) => {
+				if (method === "docs") return [{ path: ticketPath, name: "LIMS-56.md", group: "tickets", exists: true, ticket: "LIMS-56", title: "Days off", status: "To Do", tasks: { done: 0, total: 1 } }];
+				if (method === "read") return { binary: false, text: disk.get(String(args[0])) ?? "" };
+				if (method === "write") return disk.set(String(args[0]), String(args[1])), { mtime: 2000 };
+				if (method === "saveSettings") return state.settings;
+				return null;
+			},
+			async () => {
+				const { createRoot } = await import("solid-js");
+				const stop = createRoot((dispose) => (useProject(), dispose));
+				await new Promise((r) => setTimeout(r, 220));
+				try {
+					await viewDocs.closeoutTicket(ticketPath, "LIMS-56");
+				} finally {
+					stop();
+					documents.delete(key);
+				}
+			},
+		);
+		expect(asked).not.toContain("0/1");
+		expect(disk.get(ticketPath)).toContain("- [x] It holds");
+		expect(disk.get(ticketPath)).toMatch(/status: done/i);
 	});
 
 	test("[REQ-08][KNOB-02][ERR-02]: setActiveTicket succeeds when Primary is RO but multi-root .ssl-workspace file is writable", async () => {

@@ -297,6 +297,10 @@ export type GitBlameLine = { sha: string; shortSha: string; author: string; date
 export type GitBranchInfo = { name: string; current: boolean; upstream?: string; lastSubject?: string };
 export type GitBranchesResult = { current: string; branches: GitBranchInfo[] };
 export type GitActionResult = { ok: boolean; message: string };
+/** `conflict`: the branch is in, and some files have both sides' lines, to be settled. */
+export type GitMergeResult = GitActionResult & { conflict?: boolean };
+/** What a stash takes: only these files, and also those git does not follow yet. */
+export type GitStashOptions = { paths?: string[]; untracked?: boolean };
 export type GitStashResult = { ok: boolean; message: string; entries?: { ref: string; message: string }[] };
 
 /**
@@ -580,7 +584,13 @@ export interface BackendApi {
 	/** Switches to an existing local Git branch. */
 	gitCheckout(branch: string, repoRoot?: string): Promise<GitActionResult>;
 	/** Pushes, pops, applies (optionally by validated `stash@{n}` ref in `message`), or lists local Git stash entries. */
-	gitStash(action: "push" | "pop" | "apply" | "list", message?: string, repoRoot?: string): Promise<GitStashResult>;
+	gitStash(action: "push" | "pop" | "apply" | "list", message?: string, repoRoot?: string, options?: GitStashOptions): Promise<GitStashResult>;
+	/** Makes a branch where the folder stands, and switches to it. */
+	gitCreateBranch(branch: string, repoRoot?: string): Promise<GitActionResult>;
+	/** Merges a local branch into the one that is checked out. */
+	gitMerge(branch: string, repoRoot?: string): Promise<GitMergeResult>;
+	/** Gives up a merge that is not finished. */
+	gitMergeAbort(repoRoot?: string): Promise<GitActionResult>;
 	/** The remotes the repository knows, by name. */
 	gitRemotes(repoRoot?: string): Promise<string[]>;
 	/** Fetches, pulls or pushes the branch that is checked out, with the user's own git and sign-in (ADR 0022). Never forced. */

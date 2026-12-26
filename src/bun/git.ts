@@ -2,12 +2,12 @@
 // changed, a file as it was, the steps of making a commit, and fetch, pull
 // and push when they are asked for (ADR 0022). A commit that is on a remote
 // is never rewritten, and nothing is ever forced.
-import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Subprocess } from "bun";
-import { parseStatus, type GitFile, type GitStatus } from "../shared/gitStatus";
+import { hasConflictMarks, namesSaid, parseStatus, stashName, type GitFile, type GitStatus } from "../shared/gitStatus";
 import { commits, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RemoteOptions } from "../shared/gitRemote";
-import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitStashResult, TicketGitCommit } from "../shared/protocol";
+import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeResult, GitStashOptions, GitStashResult, TicketGitCommit } from "../shared/protocol";
 import { decode, looksBinary } from "./encoding";
 
 type Ran = { code: number; out: Uint8Array; err: string; truncated?: boolean };
@@ -652,6 +652,7 @@ export class Git {
 		if (again && this.top !== undefined && this.moved()) {
 			this.top = undefined;
 			this.repoInit = undefined;
+			this.gitDir = undefined;
 		}
 		if (this.top !== undefined) return this.top;
 		if (!this.repoInit) {
@@ -677,11 +678,14 @@ export class Git {
 					const top = rawTop ? resolve(rawTop) : null;
 					let prefix = "";
 					if (top) {
-						const prefRan = await this.run(["-c", "core.quotePath=false", "rev-parse", "--show-prefix"]);
+						const prefRan = await this.run(["-c", "core.quotePath=false", "rev-parse", "--show-prefix", "--absolute-git-dir"]);
 						if (prefRan.truncated) throw new Error("git rev-parse output exceeded size limit.");
 						if (prefRan.code === 0) {
 							// Strip only the trailing newline so leading spaces in folder names survive.
-							prefix = text(prefRan.out).replace(/\r?\n$/, "");
+							const said = text(prefRan.out).replace(/\r?\n$/, "");
+							const last = said.lastIndexOf("\n");
+							prefix = said.slice(0, Math.max(last, 0)).replace(/\r$/, "");
+							this.gitDir = said.slice(last + 1);
 						}
 						try {
 							this.realTop = realpathSync.native(top);
@@ -812,8 +816,11 @@ export class Git {
 			}
 		}
 		const remotes = status.upstream || status.detached || status.initial ? undefined : (await this.remotes()).length;
+		const merging = this.merging();
+		const conflicts = await this.conflictsOf(status.files, whole, top);
 		return {
 			...status,
+			...(merging !== undefined ? { merging } : {}),
 			...(remotes !== undefined ? { remotes } : {}),
 			...(stagedOutside ? { stagedOutside } : {}),
 			files: status.files.map((file): GitEntry => {
@@ -822,8 +829,12 @@ export class Git {
 				// Untracked folders holding their own `.git` end in `/` under `--untracked-files=all`; tracked submodules
 				// already arrive tagged `repository: true` from `parseStatus` (`1 XY S...`).
 				const repository = file.repository === true || (file.unstaged === "untracked" && file.path.endsWith("/"));
+				const { twoTexts, ...known } = file;
+				const found = conflicts.get(file.path);
 				return {
-					...file,
+					...known,
+					...(found ? { twoTexts: true as const } : {}),
+					...(found === "settled" ? { settled: true as const } : {}),
 					...(crossFrom ? { staged: "renamed" as const } : {}),
 					path: whole(file.path),
 					...(from ? { from: whole(from) } : {}),
@@ -831,6 +842,44 @@ export class Git {
 				};
 			}),
 		};
+	}
+
+	/** Where git keeps what is not in the folder; asked for with the top. */
+	private gitDir: string | undefined;
+
+	/** What git has ready to say of a merge that is under way, without its notes; undefined when none is. */
+	private merging(): string | undefined {
+		if (!this.gitDir || !existsSync(join(this.gitDir, "MERGE_HEAD"))) return undefined;
+		try {
+			return readFileSync(join(this.gitDir, "MERGE_MSG"), "utf8").split(/\r?\n/).filter((line) => !line.startsWith("#")).join("\n").trim();
+		} catch {
+			return "";
+		}
+	}
+
+	/**
+	 * The files in conflict that git put its marks in, and which of them have none left. Not among them are those git
+	 * takes for no text (a spreadsheet, a script in UTF-16, one its attributes say so of): it leaves our side in the
+	 * folder without a mark, and called settled for that they were staged so, the other side gone without a word. Nor
+	 * is one that cannot be read.
+	 */
+	private async conflictsOf(files: readonly GitFile[], whole: (path: string) => string, top: string): Promise<Map<string, "open" | "settled">> {
+		const found = new Map<string, "open" | "settled">();
+		for (const { path, twoTexts } of files) {
+			if (!twoTexts) continue;
+			try {
+				const bytes = readFileSync(whole(path));
+				if (bytes.includes(0)) continue;
+				found.set(path, hasConflictMarks(decode(bytes).text) ? "open" : "settled");
+			} catch {}
+		}
+		const settled = [...found].filter(([, how]) => how === "settled").map(([path]) => path);
+		for (let at = 0; at < settled.length; at += BATCH) {
+			const ran = await this.run(["check-attr", "-z", "merge", "--", ...settled.slice(at, at + BATCH)], { cwd: top });
+			const said = ran.code === 0 ? text(ran.out).split("\0") : [];
+			for (let i = 0; i + 2 < said.length; i += 3) if (said[i + 2] === "unset" || said[i + 2] === "binary") found.delete(said[i]!);
+		}
+		return found;
 	}
 
 	/**
@@ -1127,7 +1176,7 @@ export class Git {
 	/** Local Git tags sorted newest-first by committer/tagger date. */
 	async tags(): Promise<{ name: string; sha: string; time: number }[]> {
 		if (!(await this.repository())) return [];
-		const ran = await this.run(["for-each-ref", "--sort=-creatordate", "--format=%(refname:short)\x1f%(objectname:short)\x1f%(creatordate:unix)", "refs/tags"]);
+		const ran = await this.run(["for-each-ref", "--sort=-creatordate", "--format=%(refname:lstrip=2)\x1f%(objectname:short)\x1f%(creatordate:unix)", "refs/tags"]);
 		if (ran.code !== 0) return [];
 		const out: { name: string; sha: string; time: number }[] = [];
 		for (const line of text(ran.out).split(/\r?\n/)) {
@@ -1286,7 +1335,7 @@ export class Git {
 		const ran = await this.run([
 			"for-each-ref",
 			"--sort=-committerdate",
-			"--format=%(HEAD)\x1f%(refname:short)\x1f%(upstream:short)\x1f%(subject)",
+			"--format=%(HEAD)\x1f%(refname:lstrip=2)\x1f%(upstream:short)\x1f%(subject)",
 			"refs/heads",
 		]);
 		if (ran.code !== 0) return null;
@@ -1309,9 +1358,8 @@ export class Git {
 		list.sort((a, b) => Number(b.current) - Number(a.current));
 		let current = list.find((b) => b.current)?.name ?? "";
 		if (!current) {
-			const sym = await this.run(["symbolic-ref", "--short", "HEAD"]);
-			if (sym.code === 0) current = text(sym.out).trim();
-			else {
+			current = await this.headName();
+			if (!current) {
 				const det = await this.run(["rev-parse", "--short", "HEAD"]);
 				if (det.code === 0) current = text(det.out).trim();
 			}
@@ -1337,8 +1385,100 @@ export class Git {
 		return { ok: true, message: msg || `Switched to branch '${clean}'.` };
 	}
 
+	/** Makes a branch where the folder stands now, and goes to it. What is not committed comes along. */
+	async createBranch(branch: string, guard?: () => void): Promise<GitActionResult> {
+		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
+		const clean = branch.trim();
+		if (!isSafeBranchName(clean)) return { ok: false, message: `${branch || "That"} cannot be a branch's name.` };
+		if ((await this.run(["show-ref", "--verify", "--quiet", `refs/heads/${clean}`])).code === 0) return { ok: false, message: `There is a branch ${clean} already.` };
+		const ran = await this.run(["switch", "--no-track", "-c", clean], { guard });
+		if (ran.code !== 0) return { ok: false, message: ran.err.trim() || `The branch ${clean} could not be made.` };
+		return { ok: true, message: `Made the branch ${clean} and switched to it.` };
+	}
+
+	/** Brings a local branch into the one that is checked out. Where the two changed the same lines, git's marks are left in the files. */
+	async merge(branch: string, guard?: () => void): Promise<GitMergeResult> {
+		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
+		const clean = branch.trim();
+		if (!isSafeBranchName(clean) || (await this.run(["show-ref", "--verify", "--quiet", `refs/heads/${clean}`])).code !== 0) return { ok: false, message: `There is no branch ${branch} here.` };
+		const here = (await this.branches())?.current || "this commit";
+		const waiting = await this.missing("HEAD", `refs/heads/${clean}`);
+		if (!waiting && (await this.hasCommit())) return { ok: true, message: `${here} has all of ${clean} already.` };
+		// By its whole name where a tag is called the same, which would be merged in its place. Else by its own: git writes
+		// it at the end of each conflict. The words are git's own for a branch.
+		const tagged = (await this.run(["show-ref", "--verify", "--quiet", `refs/tags/${clean}`])).code === 0;
+		const words = `Merge branch '${clean}'${/^(?:main|master)$/.test(here) ? "" : ` into ${here}`}`;
+		const ran = await this.run(["merge", "--no-edit", "-m", words, tagged ? `refs/heads/${clean}` : clean], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
+		if (ran.code === 0) return { ok: true, message: `Merged ${clean} into ${here}${waiting ? `: ${commits(waiting)}` : ""}.` };
+		const said = `${text(ran.out)}\n${ran.err}`.trim();
+		if (/^CONFLICT /m.test(said)) {
+			const left = this.prefix ? (await this.pathsSaid(["diff", "--name-only", "--diff-filter=U", "-z"])).filter((path) => !path.startsWith(this.prefix)) : [];
+			const above = left.length ? ` ${namesSaid(left)} ${left.length === 1 ? "is" : "are"} above the folder that is open: open the whole repository for ${left.length === 1 ? "it" : "them"}.` : "";
+			return { ok: false, conflict: true, message: `${clean} is merged into ${here}, except where both changed the same lines. Settle those files, then commit.${above}` };
+		}
+		return { ok: false, message: /would be overwritten by merge/.test(said) ? `${clean} was not merged: it changes files that have changes here not committed yet. Commit or stash them first.` : `${clean} was not merged. git said: ${said}` };
+	}
+
+	/** The paths a question to git is answered with, from the repository's top. */
+	private async pathsSaid(args: string[]): Promise<string[]> {
+		return (await this.done(["-c", "core.quotePath=false", ...args])).split("\0").filter(Boolean);
+	}
+
+	/**
+	 * Files that are staged and are none of the merge's: a change from before it that "Stage all" took along. Giving the
+	 * merge up puts every staged file back to the last commit, and that change was gone. A file renamed here is the
+	 * merge's where the other side changed it by its old name.
+	 */
+	private async stagedBeside(): Promise<string[]> {
+		const merged = new Set(await this.pathsSaid(["diff", "--name-only", "--no-renames", "-z", "HEAD...MERGE_HEAD"]));
+		const ours = parseNameStatusZ(await this.done(["-c", "core.quotePath=false", "diff", "--name-status", "-M", "-z", "MERGE_HEAD...HEAD"]));
+		for (const { path, oldPath } of ours) if (oldPath && merged.has(oldPath)) merged.add(path);
+		return (await this.pathsSaid(["diff", "--cached", "--name-only", "--no-renames", "--diff-filter=ACDMT", "-z"])).filter((path) => !merged.has(path));
+	}
+
+	/** Gives a merge that is not finished up, and puts its files back as they were before it. What else was changed stays. */
+	async abortMerge(guard?: () => void): Promise<GitActionResult> {
+		const top = await this.repository();
+		if (!top || this.merging() === undefined) return { ok: false, message: "No merge is under way." };
+		try {
+			const beside = await this.stagedBeside();
+			for (let at = 0; at < beside.length; at += BATCH) await this.done(["restore", "--staged", "--", ...beside.slice(at, at + BATCH)], { cwd: top, guard });
+			await this.done(["merge", "--abort"], { guard });
+			return { ok: true, message: `The merge was given up: its files are as they were before it.${beside.length ? ` What you changed in ${namesSaid(beside)} is still there.` : ""}` };
+		} catch (e: any) {
+			return { ok: false, message: `The merge could not be given up. git said: ${String(e?.message ?? e).trim()}` };
+		}
+	}
+
+	/**
+	 * Runs a stash of chosen files with nothing else staged, and puts the rest of what was staged back after it. git
+	 * stashes all that is staged whatever it is told to take, and a renamed file is two to it, of which the old one is
+	 * not to be found while the renaming is staged.
+	 */
+	private async besideStaged(top: string, chosen: readonly string[], run: (paths: readonly string[]) => Promise<Ran>, guard?: () => void): Promise<Ran> {
+		if (!(await this.hasCommit())) return run(chosen);
+		const took = new Set(chosen);
+		for (const { oldPath, newPath } of await this.stagedRenames()) if (took.has(newPath)) took.add(oldPath);
+		const renamed = took.size > chosen.length;
+		const staged = await this.pathsSaid(["diff", "--cached", "--name-only", "--no-renames", "-z"]);
+		const others = staged.filter((path) => !took.has(path));
+		if (!others.length && !renamed) return run(chosen);
+		const index = (await this.done(["write-tree"], { guard })).trim();
+		const each = async (paths: readonly string[], how: string[]) => {
+			for (let at = 0; at < paths.length; at += BATCH) await this.done(["restore", "--staged", ...how, "--", ...paths.slice(at, at + BATCH)], { cwd: top });
+		};
+		let ran: Ran | undefined;
+		try {
+			await each(renamed ? staged : others, []);
+			ran = await run([...took]);
+			return ran;
+		} finally {
+			await each(ran?.code === 0 ? others : staged, [`--source=${index}`]);
+		}
+	}
+
 	/** Pushes, pops, applies (optionally targeting a validated `stash@{n}` ref), or lists local Git stash entries. */
-	async stash(action: "push" | "pop" | "apply" | "list", message?: string, guard?: () => void): Promise<GitStashResult> {
+	async stash(action: "push" | "pop" | "apply" | "list", message?: string, guard?: () => void, options: GitStashOptions = {}): Promise<GitStashResult> {
 		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
 		if (action === "list") {
 			const ran = await this.run(["stash", "list", "--format=%gd\x1f%gs"]);
@@ -1365,35 +1505,44 @@ export class Git {
 			 * usual way, not as a literal name: told to read names literally, git 2.43 stashes the folder's changes
 			 * and then throws away the changes outside it. Files git does not follow stay where they are, as before.
 			 */
-			const args = this.prefix
-				? ["--no-literal-pathspecs", "stash", "push", ...(cleanMsg ? ["-m", cleanMsg] : []), "--", "."]
-				: ["stash", "push", ...(cleanMsg ? ["-m", cleanMsg] : [])];
-			const ran = await this.run(args, { guard });
+			const push = (places: readonly string[]) => this.run([
+				...(places.length ? ["--no-literal-pathspecs"] : []),
+				"stash",
+				"push",
+				...(options.untracked ? ["--include-untracked"] : []),
+				...(cleanMsg ? ["-m", cleanMsg] : []),
+				...(places.length ? ["--", ...places] : []),
+			], { guard });
+			const chosen = options.paths ? await Promise.all(options.paths.map((path) => this.namedOrRepo(path))) : undefined;
+			const top = await this.repository();
+			const ran = chosen && top ? await this.besideStaged(top, chosen, (paths) => push(paths.map((path) => `:(top,literal)${path}`)), guard) : await push(this.prefix ? ["."] : []);
 			const out = (text(ran.out) || ran.err).trim();
 			// A folder in which git follows no file has nothing a stash could hold.
 			if (ran.code !== 0 && this.prefix && /did not match any file/i.test(out)) return { ok: false, message: "No local changes to save." };
 			if (ran.code !== 0) return { ok: false, message: out || "git stash push failed." };
 			if (/no local changes to save/i.test(out)) return { ok: false, message: "No local changes to save." };
-			return { ok: true, message: out.split("\n")[0] || "Saved working tree changes to stash." };
+			const held = await this.run(["stash", "show", "--include-untracked", "--name-only", "-z", "stash@{0}"]);
+			const files = chosen?.length ?? (held.code === 0 ? text(held.out).split("\0").filter(Boolean).length : 0);
+			return { ok: true, message: `Stashed ${files ? `the changes of ${files} ${files === 1 ? "file" : "files"}` : "the changes"}${cleanMsg ? `: ${cleanMsg}` : ""}.` };
 		}
 		if (action === "pop" || action === "apply") {
 			const rawRef = message?.trim();
 			if (rawRef !== undefined && rawRef !== "" && !isSafeStashRef(rawRef)) {
 				return { ok: false, message: `Invalid stash reference: ${message}` };
 			}
-			const args = rawRef ? ["stash", action, rawRef] : ["stash", action];
-			const ran = await this.run(args, { guard });
-			const out = (text(ran.out) || ran.err).trim();
-			if (ran.code !== 0) return { ok: false, message: (ran.err || text(ran.out)).trim() || `git stash ${action} failed.` };
-			const fallback =
-				action === "apply"
-					? rawRef
-						? `Applied ${rawRef}.`
-						: "Applied top stash entry."
-					: rawRef
-						? `Applied and dropped ${rawRef}.`
-						: "Applied and dropped top stash entry.";
-			return { ok: true, message: out.split("\n")[0] || fallback };
+			const ref = rawRef || "stash@{0}";
+			const listed = await this.run(["log", "-g", "-1", "--format=%gs", ref]);
+			const name = listed.code === 0 ? stashName(text(listed.out).trim()) : "";
+			const ran = await this.run(rawRef ? ["stash", action, rawRef] : ["stash", action], { guard });
+			const which = name ? `The stash "${name}"` : "The stash";
+			if (ran.code !== 0) {
+				const said = `${text(ran.out)}\n${ran.err}`.trim();
+				if (/^CONFLICT /m.test(said)) return { ok: false, message: `${which} is back, and in some files it met other changes: settle those. The stash is kept until you drop it.` };
+				if (/would be overwritten by merge/.test(said)) return { ok: false, message: `${which} was not put back: it changes files that have changes here not committed yet. Commit or stash them first.` };
+				if (/No stash entries found/i.test(said)) return { ok: false, message: "Nothing is stashed." };
+				return { ok: false, message: said || `git stash ${action} failed.` };
+			}
+			return { ok: true, message: action === "pop" ? `${which} is back in the files.` : `${which} is back in the files, and kept in the list too.` };
 		}
 		return { ok: false, message: `Unsupported stash action: ${String(action)}` };
 	}
@@ -1412,11 +1561,19 @@ export class Git {
 		return text(ran.out).split(/\r?\n/).map((name) => name.trim()).filter((name) => name && !name.startsWith("-"));
 	}
 
+	/**
+	 * The name of the branch that is checked out, "" for a commit by itself. Not in git's own short form: where a tag
+	 * has the same name that is "heads/rel", which is no branch to merge, to follow or to push to.
+	 */
+	private async headName(): Promise<string> {
+		const ran = await this.run(["symbolic-ref", "--quiet", "HEAD"]);
+		return ran.code === 0 ? text(ran.out).trim().replace(/^refs\/heads\//, "") : "";
+	}
+
 	/** The branch that is checked out, and what it follows. Null when a commit is checked out by itself. */
 	private async branchHere(): Promise<{ name: string; remote: string; merge: string } | null> {
-		const ran = await this.run(["symbolic-ref", "--quiet", "--short", "HEAD"]);
-		const name = text(ran.out).trim();
-		if (ran.code !== 0 || !name) return null;
+		const name = await this.headName();
+		if (!name) return null;
 		return { name, remote: await this.setting(`branch.${name}.remote`), merge: (await this.setting(`branch.${name}.merge`)).replace(/^refs\/heads\//, "") };
 	}
 

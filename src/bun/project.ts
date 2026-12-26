@@ -2113,11 +2113,13 @@ ${PLACEHOLDER["AGENTS.md"]}
 - Follow the house style. The language server reports what breaks it.
 - Keep each script under the size limits the Health panel shows.
 - Do not rename a procedure or change its parameters unless asked.
-- A new script starts with the heading Designer gives it: Description,
-  Parameters, Returns, Author, Date and an empty Modification block. Leave
-  Author empty. A script that is there keeps the heading it has.
-- Over each procedure stands a comment with its Procedure, Description,
-  Parameters and Returns, the last on one line and saying what each value holds.
+- A new script looks like the scripts beside it: the same heading, as long or
+  as short, and comments over its procedures only where they have them.
+- Where there is no script yet, it starts with the heading Designer gives it:
+  Description, Parameters, Returns, Author, Date and an empty Modification
+  block, with Author left empty. Over each procedure stands a comment with its
+  Procedure, Description, Parameters and Returns, the last on one line.
+- A script that is there keeps the heading it has.
 - A table in the docs has at most four columns, short values in every column
   but the last, and at most one sentence in a cell.
 - Name only scripts, tables and columns that are in this project. Say so when
@@ -2579,7 +2581,9 @@ export async function docAudit(
 		const relLow = rel.toLowerCase();
 		const inSchema = Boolean(schemaPrefix && relLow.startsWith(schemaPrefix));
 		const foldedMd = fold(mdPath);
-		const entry = await readAuditEntry(mdPath, !inSchema, dirtyMap.get(foldedMd));
+		// A ticket has the tables of whoever asked, as they came.
+		const inTickets = relLow.startsWith(`${ticketsRel.toLowerCase()}/`);
+		const entry = await readAuditEntry(mdPath, !inSchema && !inTickets, dirtyMap.get(foldedMd));
 		if (!entry) continue;
 		mdEntries.set(foldedMd, entry);
 

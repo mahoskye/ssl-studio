@@ -177,6 +177,8 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-25` | `Ctrl+Home` | Title half hidden | The page goes to its top, with what stands above the text. |
 | `2026-12-25` | Marker as written | Text moved by it | A list's number or bullet keeps its room: the text stays when the cursor comes. |
 | `2026-12-25` | Changed elsewhere | Kept its number | The cursor stays with its text when something else changes the document. |
+| `2026-12-25` | One table bar | Tables | It stands over the table with the rest under "…", and the text below stays where it is. |
+| `2026-12-25` | Find in a table | Tables | After Escape the cell with the match is open and the match chosen. |
 
 ---
 

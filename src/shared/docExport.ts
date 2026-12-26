@@ -658,6 +658,16 @@ const escTablePipes = (text: string): string => text.replace(/(\\*)\|/g, (_m, bs
 /** Re-escapes HTML meta-characters after `cellText` decodes entities so clipping never injects raw HTML tags into Markdown. */
 const escRawHtml = (text: string): string => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+/** Tickets for a short cell: those that fit whole, and how many more. A key cut in half names no ticket. */
+export function ticketsCell(tickets: readonly string[], maxLen = 20): string {
+	if (tickets.length < 2 || tickets.join(", ").length <= maxLen) return clipTableCell(tickets.join(", ") || "—", maxLen);
+	for (let n = tickets.length - 1; n > 0; n--) {
+		const said = `${tickets.slice(0, n).join(", ")} +${tickets.length - n}`;
+		if (said.length <= maxLen) return clipTableCell(said, maxLen);
+	}
+	return clipTableCell(tickets[0]!, maxLen);
+}
+
 /**
  * Escapes pipes/newlines and clips table cell text using `docTables.ts` rendered
  * width (`cellText` + `shownLength`) so generated Markdown tables (RTM, IQ/OQ/PQ
@@ -3402,7 +3412,7 @@ export function assembleReleaseBundleMarkdown(input: ReleaseBundleInput): string
 	if (scriptMap.size) {
 		parts.push("| Type | Tickets | Artifact |", "| --- | --- | --- |");
 		for (const item of scriptMap.values()) {
-			parts.push(`| ${clipTableCell(item.kind, 20)} | ${clipTableCell(item.tickets.join(", ") || "—", 20)} | \`${escCell(item.ref)}\` |`);
+			parts.push(`| ${clipTableCell(item.kind, 20)} | ${ticketsCell(item.tickets)} | \`${escCell(item.ref)}\` |`);
 		}
 		parts.push("");
 	} else {
@@ -3414,7 +3424,7 @@ export function assembleReleaseBundleMarkdown(input: ReleaseBundleInput): string
 		if (testScriptMap.size) {
 			parts.push("| Tickets | Test Script |", "| --- | --- |");
 			for (const ts of testScriptMap.values()) {
-				parts.push(`| ${clipTableCell(ts.tickets.join(", ") || "—", 20)} | \`${escCell(ts.ref)}\` |`);
+				parts.push(`| ${ticketsCell(ts.tickets)} | \`${escCell(ts.ref)}\` |`);
 			}
 			parts.push("");
 		}

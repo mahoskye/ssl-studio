@@ -237,4 +237,71 @@ describe("formattedParts: the lines a format of the whole document has in place 
 		const b = Array.from({ length: 400 }, (_, i) => `b${i};`);
 		expect(formattedParts(a, b, [[0, 10]], 1000)).toBeNull();
 	});
+
+	test("a long line the formatter breaks in two stays one, when the line under it or over it is the one that changed", () => {
+		const old = ["a := 1;", 'dDue := ExecFunction("Lib.Add", {dDone, nMonths});', "dDue:=dDue ;", "", "b := 2;"];
+		const formatted = ["a := 1;", 'dDue := ExecFunction("Lib.Add",', "\t{dDone, nMonths});", "dDue := dDue;", "", "b := 2;"];
+		// Saved so, the text had the call twice: as it was, and in two lines under it.
+		expect(formattedParts(old, formatted, [[2, 2]])).toEqual([{ start: 2, oldLines: ["dDue:=dDue ;"], newLines: ["dDue := dDue;"] }]);
+		expect(formattedParts(old, formatted, [[0, 0]])).toEqual([{ start: 0, oldLines: ["a := 1;"], newLines: ["a := 1;"] }]);
+		expect(formattedParts(old, formatted, [[1, 1]])![0]!.newLines).toEqual(formatted.slice(1, 3));
+	});
+
+	test("nothing is written twice or lost, whichever lines are asked for and however the formatter breaks the others", () => {
+		let seed = 7;
+		// The low bits of such a row come round again after a few steps: the high ones are taken.
+		const rnd = (n: number) => Math.floor((seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 65536) % n;
+		/** A text of words, some of them the same, and what a formatter makes of it: some statements get the ";" they lack. `other` has it write some in other quotes too. */
+		const texts = (other: boolean) => {
+			const old: string[] = [];
+			const formatted: string[] = [];
+			let word = 0;
+			for (let line = 0; line < 3 + rnd(9); line++) {
+				if (!rnd(4)) {
+					old.push("");
+					if (rnd(2)) formatted.push("");
+					continue;
+				}
+				const words = Array.from({ length: 1 + rnd(5) }, () => `"w${rnd(3) ? word++ : rnd(3)}";`);
+				old.push(rnd(5) ? words.join(" ") : words.join(" ").slice(0, -1));
+				if (!rnd(4)) formatted.push("");
+				const written = words.map((each) => (other && !rnd(3) ? each.replaceAll('"', "'") : each));
+				const cut = rnd(3) ? words.length : 1 + rnd(words.length);
+				// Now and then it draws a line up to the one before it.
+				if (!rnd(6) && formatted.at(-1)) formatted.push(`${formatted.pop()} ${written.slice(0, cut).join(" ")}`);
+				else formatted.push(`\t${written.slice(0, cut).join("  ")}`);
+				if (cut < words.length) formatted.push(`\t\t${written.slice(cut).join(" ")}`);
+			}
+			return { old, formatted };
+		};
+		let answered = 0;
+		for (let round = 0; round < 3000; round++) {
+			const { old, formatted } = texts(round % 2 === 1);
+			const from = rnd(old.length);
+			const parts = formattedParts(old, formatted, [[from, from + rnd(3)]]);
+			// Only where the formatter wrote something else is there no answer, and the lines are formatted by themselves.
+			if (!parts) {
+				expect(round % 2).toBe(1);
+				continue;
+			}
+			answered++;
+			const out = [...old];
+			for (const part of [...parts].reverse()) out.splice(part.start, part.oldLines.length, ...part.newLines);
+			const words = (lines: string[]) => (lines.join(" ").match(/\d+/g) ?? []).join(" ");
+			if (words(out) !== words(old)) expect({ round, old, formatted, from, out }).toBeNull();
+		}
+		expect(answered).toBeGreaterThan(2500);
+	});
+
+	test("repeated lines and a missing ; lose nothing, and where the words would differ there is no answer", () => {
+		const doc = [":IF n > 1;", 's := "a";', ":IF n > 2;", 's := "b";', ":ENDIF;", 's := "c"', ":ENDIF;"];
+		const formatted = [":IF n > 1;", '\ts := "a";', "", "\t:IF n > 2;", '\t\ts := "b";', "\t:ENDIF;", "", '\ts := "c";', ":ENDIF;"];
+		for (let line = 0; line < doc.length; line++) {
+			const [part] = formattedParts(doc, formatted, [[line, line]])!;
+			expect(part!.newLines.join("").replace(/[\s;]/g, "")).toBe(part!.oldLines.join("").replace(/[\s;]/g, ""));
+		}
+		// A ";" that stands on a line of its own belongs to the statement above it.
+		expect(formattedParts(["a := 1", ";", "b := 2;"], ["a := 1;", "b := 2;"], [[0, 0]])).toEqual([{ start: 0, oldLines: ["a := 1", ";"], newLines: ["a := 1;"] }]);
+		expect(formattedParts(["a", "b", "a"], ["a", "c", "a"], [[1, 1]])).toBeNull();
+	});
 });

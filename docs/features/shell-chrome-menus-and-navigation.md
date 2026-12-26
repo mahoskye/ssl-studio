@@ -338,6 +338,8 @@ and crash recovery.
 | `2026-12-25` | List with a choice | Opened on the top | A QuickPick opens on what is chosen now: `Enter` by mistake changes nothing. |
 | `2026-12-25` | Letters in a menu | First letter only | Letters typed soon after one another are one word, in a menu as in a list. |
 | `2026-12-25` | Long question | Choose an option | A dialog has its question for a heading, and what is said about it below. |
+| `2026-12-25` | Activity bar | `REQ-03` | A right click opens a menu; it moved the panel to the other side at once. |
+| `2026-12-25` | Ctrl+A | `REQ-05` | With the keyboard on a button it marks nothing of the window. |
 
 ---
 

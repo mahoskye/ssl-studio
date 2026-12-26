@@ -1128,6 +1128,18 @@ export function commonestTickets(ofFiles: readonly (readonly string[])[], front 
 }
 
 /**
+ * The tickets worth offering for a commit of these files: the one most of them are for, and those that nearly as many
+ * are for. One that a single shared document names besides is none. Where more than three stand alike, none of them is
+ * meant more than the others: only `front` is offered, if it is one of them.
+ */
+export function ticketsToOffer(ofFiles: readonly (readonly string[])[], front = ""): string[] {
+	const files = (key: string) => ofFiles.filter((keys) => keys.includes(key)).length;
+	const all = commonestTickets(ofFiles, front);
+	const near = all.filter((key) => files(key) * 2 > files(all[0]!));
+	return near.length > 3 ? near.filter((key) => key.toLowerCase() === front.toLowerCase()) : near;
+}
+
+/**
  * Returns ALL ticket keys governing `filePath` (active tickets first), for multi-ticket
  * commit-prefix chips in Git and traceability views.
  */

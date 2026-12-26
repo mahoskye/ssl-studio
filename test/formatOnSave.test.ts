@@ -51,6 +51,24 @@ describe.skipIf(!server)(`starlims-lsp ${LSP_PIN}: the changed lines of a save a
 		expect(again.slice(0, mine)).toEqual(out.slice(0, mine));
 	});
 
+	test("a changed line under a long one that the formatter breaks in two leaves the long one as it was, and once", async () => {
+		const long = `\tdDue := ExecFunction("Common.DateLib.AddMonths", {ExecFunction("Common.DateLib.DayOf", {dDone}), nMonths});`;
+		const doc = [":PROCEDURE NextDue;", "\t:PARAMETERS dDone, nMonths;", "\t:DECLARE dDue;", "", long, "dDue:=dDue ;", "\t:RETURN dDue;", ":ENDPROC;"];
+		const { out, whole } = await saved(doc, [[5, 5]]);
+		expect(whole.length, "the formatter breaks this line").toBeGreaterThan(doc.length);
+		expect(out.filter((line) => line.includes("AddMonths"))).toEqual([long]);
+		expect(out).toContain("\tdDue := dDue;");
+	});
+
+	test("a statement left without its ; is ended, and no line of its neighbours is lost or written again", async () => {
+		const doc = [":PROCEDURE Which;", "\t:PARAMETERS n;", "\t:DECLARE s;", "", "\t:IF n > 1;", '\t\ts := "a";', "\t:IF n > 2;", '\t\ts := "b";', "\t:ENDIF;", '\ts := "c"', "\t:ENDIF;", "\t:RETURN s;", ":ENDPROC;"];
+		const words = (lines: readonly string[]) => lines.join("").replace(/[\s;]+/g, "").toUpperCase();
+		for (let line = 0; line < doc.length; line++) {
+			const { out } = await saved(doc, [[line, line]]);
+			expect(words(out), `line ${line + 1}`).toBe(words(doc));
+		}
+	});
+
 	test("one changed line outside any procedure is formatted alone, with the blank line the formatter puts beside it", async () => {
 		const doc = [":DECLARE nA, nB;", "nA:=1 ;", "nB  :=  len( nA ) ;", ":RETURN nB;"];
 		const { out } = await saved(doc, [[2, 2]]);

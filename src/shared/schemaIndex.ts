@@ -631,3 +631,15 @@ export function tablesSaid({ tables, otherTables }: DescribedTables): string[] {
 		...(otherTables?.length ? [`OTHER TABLES THE PROJECT DESCRIBES: ${otherTables.join(", ")}`] : []),
 	];
 }
+
+/**
+ * Whether the word from `from` to `to` begins the full name of a script, "Instruments.InstrumentLib.GetInstr" or, alone in
+ * its quotes, "Instruments.InstrumentLib". The category may be called as a table is, and is not the table for that.
+ */
+export function beginsScriptName(line: string, from: number, to: number): boolean {
+	if (/[\w.]/.test(line[from - 1] ?? "")) return false;
+	const rest = line.slice(to);
+	if (/^\.[A-Za-z_]\w*\.[A-Za-z_]/.test(rest)) return true;
+	const quote = line[from - 1];
+	return (quote === '"' || quote === "'") && /^\.[A-Za-z_]\w*(["'])/.exec(rest)?.[1] === quote;
+}

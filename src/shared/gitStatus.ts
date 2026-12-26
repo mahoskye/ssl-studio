@@ -19,6 +19,10 @@ export type GitFile = {
 	from?: string;
 	/** Set for an entry that is no file: a folder with a git repository of its own (src/bun/git.ts, `status`). */
 	repository?: true;
+	/** For a file in conflict: both sides have a text of it, and git put the two together with its marks between them. */
+	twoTexts?: true;
+	/** For a file in conflict: none of those marks is left in it. It only has to be staged. */
+	settled?: true;
 };
 
 export type GitStatus = {
@@ -38,12 +42,26 @@ export type GitStatus = {
 	files: GitFile[];
 	/** Files staged above the workspace's folder, which are not listed here: a commit takes them too. */
 	stagedOutside?: number;
+	/** A merge is under way: what git would write of it in the commit. */
+	merging?: string;
 };
+
+/**
+ * Whether a text still has a mark git leaves where two sides changed the same lines. One of them is enough: with the
+ * first taken out by hand and the last forgotten, the file was called settled, and staged with it.
+ */
+export const hasConflictMarks = (text: string) => /^(?:<{7}|>{7}) \S/m.test(text) || (/^<{7}\r?$/m.test(text) && /^>{7}\r?$/m.test(text));
 
 const LETTERS: Record<string, Change> = { M: "modified", T: "modified", A: "added", D: "deleted", R: "renamed", C: "added", U: "conflict" };
 const change = (letter: string): Change | null => LETTERS[letter] ?? null;
 
-/** git's answer as a status. Lines it does not know are passed over: a newer git may say more. */
+/** The two letters of a conflict in which both sides have a text of the file: changed by both, or new in both. */
+const BOTH_HAVE_IT = new Set(["UU", "AA"]);
+
+/**
+ * git's answer as a status. Lines it does not know are passed over: a newer git may say more. Whether git's marks
+ * are left in a file in conflict is for who can read it.
+ */
 export function parseStatus(text: string): GitStatus {
 	const status: GitStatus = { branch: "", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
 	let oid = "";
@@ -89,6 +107,7 @@ export function parseStatus(text: string): GitStatus {
 				path: parts.slice(10).join(" "),
 				staged: null,
 				unstaged: "conflict",
+				...(BOTH_HAVE_IT.has(parts[1]!) ? { twoTexts: true as const } : {}),
 				...(submodule ? { repository: true as const } : {}),
 			});
 		} else if (entry.startsWith("? ")) status.files.push({ path: entry.slice(2), staged: null, unstaged: "untracked" });
@@ -109,16 +128,32 @@ export const changeWord = (kind: Change) => ({ added: "new", modified: "changed"
 /** The branch as the status bar says it: its name, and how far it is from the branch it follows. */
 export function branchLabel(status: GitStatus): string {
 	const far = [status.ahead ? `↑${status.ahead}` : "", status.behind ? `↓${status.behind}` : ""].filter(Boolean).join(" ");
-	return `${status.branch || "no branch"}${far ? ` ${far}` : ""}`;
+	return `${status.branch || "no branch"}${far ? ` ${far}` : ""}${status.merging === undefined ? "" : ", merging"}`;
 }
 
 export const NOTHING_STAGED = "Nothing is staged: stage the changes to commit";
 
+/** Files that were in conflict, with no mark left in them: git waits for them to be staged. */
+export const SETTLED_NOT_STAGED = "What was in conflict is settled, and not staged yet";
+
+/** Names for a sentence: "A.ssl", "A.ssl and B.ssl", "A.ssl, B.ssl and 3 more files". */
+export function namesSaid(paths: readonly string[]): string {
+	const names = paths.map((path) => path.replace(/\\/g, "/").split("/").at(-1)!);
+	if (names.length <= 2) return names.join(" and ");
+	return `${names[0]}, ${names[1]} and ${names.length - 2} more ${names.length === 3 ? "file" : "files"}`;
+}
+
 /** Why a commit cannot be made now; "" when it can. */
 export function commitProblem(status: GitStatus | null, message: string): string {
 	if (!status) return "This folder is not in a git repository";
-	if (status.files.some((file) => file.unstaged === "conflict")) return "A file is in conflict: settle it first";
-	if (!stagedOf(status).length && !status.stagedOutside) return NOTHING_STAGED;
+	const conflicts = status.files.filter((file) => file.unstaged === "conflict");
+	const open = conflicts.filter((file) => !file.settled);
+	// Two spreadsheets, or a file one side removed: git puts no marks in, and leaves one of them where it was.
+	if (open.length && open.every((file) => !file.twoTexts)) return `${namesSaid(open.map((file) => file.path))}: git could not bring the two sides together. Make ${open.length === 1 ? "it" : "them"} as ${open.length === 1 ? "it is" : "they are"} to be, and stage ${open.length === 1 ? "it" : "them"}`;
+	if (open.length) return `${namesSaid(open.map((file) => file.path))} ${open.length === 1 ? "is" : "are"} in conflict: settle ${open.length === 1 ? "it" : "them"} first`;
+	if (conflicts.length) return SETTLED_NOT_STAGED;
+	// A merge settled for what was here already changes no file, and is committed all the same.
+	if (!stagedOf(status).length && !status.stagedOutside && status.merging === undefined) return NOTHING_STAGED;
 	if (!message.trim()) return "Say what the commit does first";
 	return "";
 }
@@ -137,6 +172,7 @@ export const GIT_ACTIONS = {
 	open: "Open the file",
 	stage: "Stage",
 	unstage: "Unstage",
+	stash: "Stash…",
 	discard: "Discard changes…",
 	trash: `${OS.moveToBin}…`,
 	copyPath: "Copy path",
@@ -167,6 +203,7 @@ export function rowMenuEntries(file: GitFile, staged: boolean, inWorkspace = tru
 		...(deleted || ownRepo ? [] : [GIT_ACTIONS.open]),
 		...(ownRepo ? [] : (["separator"] as RowMenuEntry[])),
 		staged ? GIT_ACTIONS.unstage : GIT_ACTIONS.stage,
+		...(staged || kind === "conflict" || ownRepo ? [] : [GIT_ACTIONS.stash]),
 		"separator",
 		{
 			label: "Copy path",
@@ -186,3 +223,6 @@ export function countDiskLines(text: string): number {
 	if (!text) return 0;
 	return text.replace(/\r?\n$/, "").split(/\r?\n/).length;
 }
+
+/** A stash as the person named it: git puts "On main: " before the words, and names one without words after the last commit. */
+export const stashName = (said: string) => said.replace(/^(?:On|WIP on) [^:]+: /, "");

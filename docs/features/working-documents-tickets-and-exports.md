@@ -190,6 +190,11 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | 2026-12-25 | Before it goes out | How many things | The notice says which things to look at. |
 | 2026-12-25 | In review | Beside in progress | A project's own `in review` no longer takes `in progress` off the list of statuses. |
 | 2026-12-25 | Imported code | Stays as it was | Code in a quote, a list or by its indent, and addresses, gain no backslash and no fence. |
+| 2026-12-25 | REQ-09 import | File list | An export is picked from the files here, and leads to what it brought in. |
+| 2026-12-25 | REQ-09 again | Three-way | What an export said last is remembered as signs, so work done here is not undone. |
+| 2026-12-25 | REQ-09 `Esc` | Kept as mine | Only the button settles a ticket; `Esc` goes back to the list. |
+| 2026-12-25 | REQ-01 panel | + and … | "+" makes new documents; import, export and catalogs are under "…". |
+| 2026-12-25 | REQ-14 tables | Not on tickets | A ticket is in somebody else's words; the shape of its tables is not corrected. |
 
 ---
 

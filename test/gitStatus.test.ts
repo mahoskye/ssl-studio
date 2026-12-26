@@ -64,7 +64,7 @@ describe("what git says of the files", () => {
 
 	test("a merge git could not finish is a conflict, not staged", () => {
 		const status = parseStatus(said(`u UU N... 100644 100644 100644 100644 ${H} ${H} ${H} src/both.ssl`));
-		expect(status.files).toEqual([{ path: "src/both.ssl", staged: null, unstaged: "conflict" }]);
+		expect(status.files).toEqual([{ path: "src/both.ssl", staged: null, unstaged: "conflict", twoTexts: true }]);
 	});
 
 	test("what is ignored, and lines of a kind not known here, are passed over", () => {

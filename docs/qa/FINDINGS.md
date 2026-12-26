@@ -44,3 +44,18 @@ None open.
   lines, scrolled to the end under the sticky line. Three tries to repeat it
   failed: typing brought the line back below the sticky line each time.
   *Seen by: report, 2026-12-23.*
+- **`ExecFunction(sName: …, aParameters: …)` stands on almost every line** as
+  parameter hints, always the same two words, and `DoProc` has two of its own.
+  `starlims-lsp` 0.39.0 gives them whatever the least number of parameters is
+  set to. To be asked of the server: hint the target's own parameters, not
+  the dispatcher's.
+  *Seen by: app, 2026-12-25, and the server's code.*
+- **A release's list of scripts breaks the table rule** when a script's name is
+  longer than 20 characters (`Reports.CalibrationSheet`), and a name cannot be
+  made shorter. The rule is [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md)'s,
+  and is for the user to change.
+  *Seen by: app, 2026-12-25.*
+- **A test script with more than 12 small procedures is told to check what it is
+  responsible for.** The note is the style guide's, by way of the server, and
+  has no exception for tests.
+  *Seen by: app, 2026-12-25.*

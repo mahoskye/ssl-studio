@@ -529,7 +529,7 @@ export async function provideNonSslDocumentFormattingEdits(
 
 export async function provideNonSslRangeFormattingEdits(
 	model: monaco.editor.ITextModel,
-	range: monaco.Range,
+	range: monaco.Range | [number, number][],
 	options: { tabSize: number; insertSpaces: boolean },
 ) {
 	if (model.isDisposed() || isModelReadOnly(model)) return [];
@@ -538,7 +538,7 @@ export async function provideNonSslRangeFormattingEdits(
 	if (model.isDisposed() || model.getVersionId() !== version || isModelReadOnly(model)) return [];
 	emitNonSslFormatFeedback(res);
 	if (!res.ok || !res.changed) return [];
-	return (linesFromFormatted(model, res.text, selectedLines(range)) ?? []).map((e) => ({ range: e.range, text: e.text ?? "" }));
+	return (linesFromFormatted(model, res.text, Array.isArray(range) ? range : selectedLines(range)) ?? []).map((e) => ({ range: e.range, text: e.text ?? "" }));
 }
 
 // "Format document" for non-SSL companion files via the backend Prettier + XML + sql-formatter

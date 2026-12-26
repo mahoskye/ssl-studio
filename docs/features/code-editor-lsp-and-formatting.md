@@ -179,6 +179,10 @@ Append-only log of changes from the initial design.
 | `2026-12-23` | Place in a file | Line 1 | A file opens where it was left, also after a restart (ADR 0070). |
 | `2026-12-24` | LSP pin `0.39.0` | Pin `0.36.0` | Settings by folder at the server; a rename takes method calls along; 3 checks to turn on. |
 | `2026-12-25` | Words in comments | Linked to tables | A plain word in a comment is no table; a name written as a table's is. |
+| `2026-12-25` | Format on save | A line under it | A long line the formatter breaks was written twice when its neighbour was saved. |
+| `2026-12-25` | Modified lines | Whole file only | An inherited file is formatted where it was changed, with a command as VS Code has it. |
+| `2026-12-25` | Names in quotes | Unsaid | A rename leaves text alone, and says where the old name still stands in quotes. |
+| `2026-12-25` | Tables in names | Any same word | The category of a script's name is not the table called the same. |
 
 ---
 

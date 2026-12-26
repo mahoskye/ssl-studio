@@ -192,6 +192,10 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-25` | After Keep / Undo | Keyboard nowhere | It goes to the next file's Keep, then to the question. New conversation also has it there. |
 | `2026-12-25` | File it makes | Took the keyboard | It opens in front, and the keyboard stays where it is. |
 | `2026-12-25` | Question's box | Three lines high | It grows with the question, to half of the window. |
+| `2026-12-25` | Answer or text | Any answer | Only an answer that stands for the document is offered as its new text. |
+| `2026-12-25` | How a turn ended | A pale line | A turn that was stopped says so in a box of its own, with Continue. |
+| `2026-12-25` | Layout | Always ours | A new script is to look like those beside it; ours is for a project without any. |
+| `2026-12-25` | Starters | About code | A ticket and a document have questions of their own. |
 
 ---
 

@@ -284,6 +284,8 @@ function makeEl(tag = "div"): FakeEl {
 (globalThis as any).location = (globalThis as any).window.location;
 (globalThis as any).matchMedia = (globalThis as any).window.matchMedia;
 const bodyEl = makeEl("body");
+/** Those who want to know what in the page gets the keyboard. */
+const pageFocusListeners: ((e: any) => void)[] = [];
 const docRootEl = makeEl("html");
 (globalThis as any).document = {
 	title: "",
@@ -300,7 +302,9 @@ const docRootEl = makeEl("html");
 	importNode: (n: any) => n,
 	querySelector: (sel: string) => bodyEl.querySelector(sel),
 	querySelectorAll: (sel: string) => bodyEl.querySelectorAll(sel),
-	addEventListener() {},
+	addEventListener(type: string, fn: (e: any) => void) {
+		if (type === "focusin") pageFocusListeners.push(fn);
+	},
 	removeEventListener() {},
 };
 (globalThis as any).self = globalThis;
@@ -1475,6 +1479,27 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 			const third = await showPanel();
 			expect(xtermRecords[0]!.focused).toBe(before + 1);
 			third.dispose();
+		});
+
+		test("a script opened after a document was typed in does not lose the keyboard to the terminal that had it before", async () => {
+			setWorkspace(WS_PRIMARY);
+			installDefaultBackend();
+			await termMod.createTerminal("bash", "tests");
+			const first = await showPanel();
+			typeIn(first.stage);
+			// A document is opened: the panel goes with the keyboard in it, and the document has the keyboard.
+			host(first.stage).isConnected = false;
+			host(first.stage).dispatchEvent({ type: "focusout" });
+			first.dispose();
+			const text = editor();
+			for (const tell of pageFocusListeners) tell({ type: "focusin", target: text });
+			// Then a script: for a moment nothing has the keyboard, and the panel is back before the script's editor is.
+			focusedEl = null;
+			await settle();
+			const before = xtermRecords[0]!.focused;
+			const again = await showPanel();
+			expect(xtermRecords[0]!.focused).toBe(before);
+			again.dispose();
 		});
 	});
 

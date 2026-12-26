@@ -4,7 +4,7 @@
 // pull or a push leaves this machine, and only when the user asks for one.
 import { OS } from "../shared/osWords";
 import { createEffect, createMemo, createSignal, onSettled, snapshot } from "solid-js";
-import { branchLabel, changeWord, type GitFile, type GitStatus } from "../shared/gitStatus";
+import { branchLabel, changeWord, hasConflictMarks, namesSaid, stagedOf, type GitFile, type GitStatus } from "../shared/gitStatus";
 import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
 import { baseName, isInside } from "../shared/paths";
 import type { BackendEvents, WorkspaceGitRepo } from "../shared/protocol";
@@ -12,7 +12,7 @@ import { backend, inApp, on } from "./backend";
 import { choose } from "./dialogs";
 import { openReview } from "./editor/Review";
 import { languageFor } from "./editor/languages";
-import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, log, notify, onWorkspaceFullReset, openFile, revert, setState, state, workspaceKey } from "./state";
+import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, log, notify, onWorkspaceFullReset, openFile, revert, save, setConflictedPaths, setState, state, workspaceKey } from "./state";
 
 /** True when OS trash is available (desktop app host; browser host cannot move files to trash). */
 export const canTrashInHost = (): boolean => inApp || snapshot(state).info?.host === "app";
@@ -131,6 +131,7 @@ export async function refreshGit(): Promise<void> {
 		setFailure("");
 		setStatus(undefined);
 		setRepos(undefined);
+		setConflictedPaths([]);
 		return;
 	}
 	if (statusRoot !== root) {
@@ -171,6 +172,7 @@ export async function refreshGit(): Promise<void> {
 		}
 		setStatus(primaryStatus);
 		setRepos(nextRepos);
+		setConflictedPaths(nextRepos.flatMap((repo) => repo.status?.files ?? []).filter((file) => file.unstaged === "conflict" && !file.settled).map((file) => canonical(file.path)));
 		if (firstForRoot && primaryStatus) {
 			log(`Repository ready on ${branchLabel(primaryStatus)} (${primaryStatus.files.length} changed ${primaryStatus.files.length === 1 ? "file" : "files"}).`, "git", "info");
 		}
@@ -348,6 +350,79 @@ export async function unstage(files: GitFile[], repoRoot?: string): Promise<void
 			failed("Not unstaged")(e);
 		},
 	);
+}
+
+/** What git says of the repository at `repoRoot`, or of the first folder's. */
+export function repoStatusFor(repoRoot?: string): GitStatus | null {
+	const key = canonical(repoRoot ?? snapshot(state).workspace?.root ?? "");
+	const hit = repos()?.find((r) => canonical(r.root) === key || Boolean(r.folderRoots?.some((fr) => canonical(fr) === key)));
+	return (hit ? hit.status : status()) ?? null;
+}
+
+/**
+ * Asks about files whose changes are not saved, since a commit takes what is on disk: said of nothing, the last edit
+ * was not in the commit that was made for it. With something staged only the staged ones count, and what is saved of
+ * them is staged as well. Says whether to go on.
+ */
+export async function savedForCommit(repoRoot?: string): Promise<boolean> {
+	const startId = gitWorkspaceIdentity();
+	const now = repoStatusFor(repoRoot);
+	if (!now) return true;
+	const roots = repoRootsFor(repoRoot);
+	const inConflict = now.files.filter((file) => file.unstaged === "conflict");
+	const settled = inConflict.filter((file) => {
+		const open = documents.get(canonical(file.path));
+		return open && file.twoTexts ? !hasConflictMarks(open.model.getValue()) : file.settled;
+	});
+	// With a conflict left there is no commit, whatever is saved: that is said, and nothing asked before it.
+	if (settled.length < inConflict.length) return true;
+	// One that has none of git's marks left in the editor is part of the merge like a staged one.
+	const staged = new Set([...stagedOf(now), ...settled].map((file) => canonical(file.path)));
+	const { dirty } = snapshot(state);
+	const unsaved = [...documents.keys()].filter((p) => dirty[p] && !isUntitled(p) && roots.some((r) => isInside(r, p)) && (!staged.size || staged.has(canonical(p))));
+	if (!unsaved.length) return true;
+	const SAVE = "Save and commit";
+	const WITHOUT = "Commit what is saved";
+	const answer = await choose(`${namesSaid(unsaved)} ${unsaved.length === 1 ? "has" : "have"} changes that are not saved.`, [SAVE, WITHOUT]);
+	if (!startId || gitWorkspaceIdentity() !== startId) return false;
+	if (answer !== SAVE) return answer === WITHOUT;
+	for (const path of unsaved) if (!(await save(path)) || gitWorkspaceIdentity() !== startId) return false;
+	try {
+		if (staged.size) await backend.gitStage(unsaved);
+	} catch (e) {
+		failed("Not staged")(e);
+		return false;
+	}
+	await refreshGit();
+	return gitWorkspaceIdentity() === startId;
+}
+
+/** Whether git has the file as one in conflict that is not staged yet. */
+export const isInConflict = (path: string): boolean => Boolean(repoForPath(path)?.status?.files.some((file) => file.unstaged === "conflict" && canonical(file.path) === canonical(path)));
+
+/** Opens a file in conflict where the first of git's marks is, ready to be settled. */
+export async function openConflict(path: string): Promise<void> {
+	const open = documents.get(canonical(path));
+	const text = open && !open.binary && !open.model.isDisposed() ? open.model.getValue() : await backend.read(path).then((file) => (file.binary ? "" : file.text), () => "");
+	const line = text.split(/\r?\n/).findIndex((each) => /^<{7}(?: |$)/.test(each)) + 1;
+	await openFile(path, { keep: true, ...(line ? { reveal: { line } } : {}) });
+}
+
+/** The next file with something to settle, if there is one. */
+export async function openFirstConflict(repoRoot?: string): Promise<void> {
+	const file = repoStatusFor(repoRoot)?.files.find((each) => each.unstaged === "conflict" && !each.settled);
+	if (file) await openConflict(file.path);
+}
+
+/** Saves a file in which nothing is left to settle, stages it, and opens the next one that has something. */
+export async function stageSettled(path: string): Promise<void> {
+	const startId = gitWorkspaceIdentity();
+	// An undo since then may have brought a conflict back.
+	if (hasConflictMarks(documents.get(canonical(path))?.model.getValue() ?? "")) return openConflict(path);
+	if (snapshot(state).dirty[canonical(path)] && !(await save(canonical(path)))) return;
+	if (gitWorkspaceIdentity() !== startId) return;
+	await stage([{ path, staged: null, unstaged: "conflict", settled: true }]);
+	if (gitWorkspaceIdentity() === startId) await openFirstConflict(repoForPath(path)?.root);
 }
 
 /** Commits what is staged. True when it was made. */
@@ -626,8 +701,8 @@ export async function showChange(file: GitFile, staged: boolean): Promise<void> 
 	// Git has nothing of it to compare, so the file itself opens, for a look and ready to be edited, as in VS Code (ADR 0032).
 	if (kind === "untracked") return void (await openFile(file.path, { preview: true, quiet: true }));
 	try {
-		// A file in conflict has three texts in git, not one: which to show beside it is settled with git's own tools.
-		if (kind === "conflict") return notify(`${baseName(file.path)} is in conflict: there is no one earlier text to show beside it. Open the file to see git's marks in it.`);
+		// A file in conflict has three texts in git, not one: it opens where both sides stand in it, to be settled there.
+		if (kind === "conflict") return await openConflict(file.path);
 		// Staged: the last commit against what is staged. Not staged: what is staged against the folder.
 		const was = kind === "added" ? "" : await backend.gitBase(file.from && staged ? file.from : file.path, staged ? "head" : "index");
 		if (stale()) return;

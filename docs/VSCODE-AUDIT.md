@@ -181,10 +181,10 @@ steps of a commit, and, only when asked, a fetch, a pull or a push
 | Discard a change | Yes | Bring | Built: it asks first, and the file as it was goes into local history |
 | Gutter marks | Yes | Bring | Built: new, changed and removed lines in the margin, against what is staged |
 | Explorer colours | No | Later | Changed and new files tinted; cheap once the list exists |
-| Switch branch | Yes | Bring | Built: among the local branches |
+| Switch branch | Yes | Bring | Built: among the local branches, with making and merging one (ADR 0085) |
 | Push and pull | Yes | Bring | Built: fetch, pull and push when asked, with the machine's own sign-in |
 | Blame, timeline | No | Later | Local history covers part of a timeline |
-| Merge editor | No | Leave | A terminal or another tool |
+| Merge editor | No | Leave | Built instead: both sides in the file, accepted by a word over them (ADR 0085) |
 
 ## Run and terminal
 

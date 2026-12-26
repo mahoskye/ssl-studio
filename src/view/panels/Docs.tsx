@@ -276,6 +276,30 @@ export function buildDocsHeaderMenuItems(options?: { inApp?: boolean }): MenuIte
 	return out;
 }
 
+/** The menu in two: what makes something new, to choose from in a list one can type in, and the rest. All in one it was as high as the window. */
+export function splitDocsMenu(items: readonly MenuItem[]): { fresh: Exclude<MenuItem, "separator">[]; rest: MenuItem[] } {
+	const isNew = (item: MenuItem): item is Exclude<MenuItem, "separator"> => item !== "separator" && item.label.startsWith("New ");
+	const others = items.filter((item): item is Exclude<MenuItem, "separator"> => item !== "separator" && !isNew(item));
+	// Bringing in, keeping in order, giving out: three groups, and none of one entry between two lines.
+	const about = [/^(Import|Onboard)/, /^(?!Import|Onboard|Release|Export)/, /^(Release|Export)/];
+	const rest = about.map((words) => others.filter((item) => words.test(item.label))).filter((group) => group.length).flatMap((group, at): MenuItem[] => (at ? ["separator", ...group] : group));
+	return { fresh: items.filter(isNew), rest };
+}
+
+/** "New" of the Docs panel: which kind of document. */
+async function newInDocs() {
+	const { fresh } = splitDocsMenu(buildDocsHeaderMenuItems());
+	const picked = await quickPick<string>({
+		title: "New",
+		placeholder: "What is it?",
+		items: fresh.map((item) => {
+			const name = item.label.replace(/^New /, "").replace(/…$/, "");
+			return { label: name[0]!.toUpperCase() + name.slice(1), value: item.label };
+		}),
+	});
+	fresh.find((item) => item.label === picked)?.run?.();
+}
+
 export async function editDocFrontMatter(path: string, field: string, transform: (text: string) => string | null): Promise<boolean> {
 	if (isDocTargetReadOnly(path)) throw new Error("Cannot modify a document inside a read-only workspace folder.");
 	const startRoot = state.workspace?.root;
@@ -2481,14 +2505,7 @@ export function Docs() {
 			<div class="panel-title">
 				<span>Docs</span>
 				<Show when={!isPrimaryReadOnly()}>
-					<Menu
-						floating
-						label="New document, export, import, or update the catalogs"
-						title="New…: a ticket, spec, plan, decision, question, snippet, prompt, registry, table, interface message, file layout or document. Also: import, export, onboard, update catalogs"
-						items={() => buildDocsHeaderMenuItems()}
-					>
-						<Icon name="add" />
-					</Menu>
+					<IconButton label="New document" title="New…: a ticket, a spec, a plan, a decision, a table or another document" icon="add" onClick={() => void newInDocs()} />
 				</Show>
 				<Show when={isPrimaryReadOnly()}>
 					<Menu
@@ -2549,6 +2566,11 @@ export function Docs() {
 				<IconButton label="Collapse all" title={filtering() ? `Collapse all: not while filtering. ${LOCKED}.` : "Collapse all: shut every group and ticket"} icon="collapse-all" disabled={filtering()} onClick={() => setFolds(allFolds(), true)} />
 				<IconButton label="Expand all" title={filtering() ? `Expand all: not while filtering. ${LOCKED}.` : "Expand all: open every group and ticket"} icon="expand-all" disabled={filtering()} onClick={() => setFolds(allFolds(), false)} />
 				<IconButton label="Refresh the document list" title="Refresh" icon="refresh" onClick={() => setState((s) => { s.treeVersion += 1; })} />
+				<Show when={!isPrimaryReadOnly()}>
+					<Menu floating label="Import, export and catalogs" title="Import, export, catalogs…" items={() => splitDocsMenu(buildDocsHeaderMenuItems()).rest}>
+						<Icon name="ellipsis" />
+					</Menu>
+				</Show>
 			</div>
 			<Show when={state.project?.description}>
 				<p class="hint">{state.project?.description}</p>

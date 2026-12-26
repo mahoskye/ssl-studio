@@ -9,6 +9,9 @@ const KINDS: readonly StepKind[] = ["read", "check", "search", "reference", "too
 /** Which step a note of the conversation is. Kept in the note's `meta`, so a conversation opened again folds as it did. */
 export const stepOf = (entry: Pick<Entry, "role" | "meta">): StepKind | undefined => (entry.role === "note" ? KINDS.find((kind) => entry.meta === `step:${kind}`) : undefined);
 
+/** What the note of how a turn ended has for `meta`, when it did not end with an answer. */
+export const TURN_ENDED = "end";
+
 export type FeedRow =
 	| { id: string; kind: "entry"; entry: Entry }
 	/** `live`: the agent is still at it, and the last of them is what it does now. */

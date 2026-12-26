@@ -9,7 +9,7 @@ import { badgeText } from "../shared/statusBar";
 import { backend, inApp } from "./backend";
 import { docAuditData } from "./docAudit";
 import { Dialogs } from "./dialogs";
-import { RowMenu } from "./panels/RowMenu";
+import { chooseFromMenu, RowMenu } from "./panels/RowMenu";
 import { handleTablistKeyDown } from "./panels/Rows";
 import { review, ReviewView } from "./editor/Review";
 import { RegionBoundary } from "./RegionBoundary";
@@ -155,13 +155,21 @@ function PanelButton(props: { id: PanelId; badge?: string; badgeNote?: string; b
 	const name = () => panel().title.split(":")[0]!;
 	return (
 		<button
-			title={usable() ? `${panel().title}${props.badgeNote ? ` — ${props.badgeNote}` : ""}${shortcut(props.id)}\nRight-click, or the command "Move ${sideOf(props.id)} panel", moves it to the ${sideOf(props.id) === "left" ? "right" : "left"} side.` : `${name()}: ${needs()}`}
+			title={usable() ? `${panel().title}${props.badgeNote ? ` — ${props.badgeNote}` : ""}${shortcut(props.id)}` : `${name()}: ${needs()}`}
 			aria-label={usable() && props.badgeNote ? `${name()}: ${props.badgeNote}` : name()}
 			aria-pressed={usable() && isShown(props.id) ? "true" : "false"}
 			disabled={!usable()}
 			class={{ active: usable() && isShown(props.id) }}
 			onClick={() => togglePanel(props.id)}
-			onContextMenu={(e) => (e.preventDefault(), movePanel(props.id))}
+			onContextMenu={(e) => {
+				e.preventDefault();
+				const move = `Move to the ${sideOf(props.id) === "left" ? "right" : "left"} side`;
+				const show = isShown(props.id) ? "Hide" : "Show";
+				void chooseFromMenu(`Actions for ${name()}`, usable() ? [show, move] : [move], { x: e.clientX, y: e.clientY }).then((picked) => {
+					if (picked === move) movePanel(props.id);
+					else if (picked === show) togglePanel(props.id);
+				});
+			}}
 		>
 			{/* Icons in the private use area are Codicons, drawn with that font. */}
 			{/[\ue000-\uf8ff]/.test(panel().icon) ? <span class="codicon-glyph" aria-hidden="true">{panel().icon}</span> : panel().icon}
@@ -912,7 +920,7 @@ export function App() {
 			<main class="center" ref={centerEl}>
 				<Show when={setupBarVisible() && !state.info?.selftest}>
 					<div class="setup-bar" role="status">
-						<span>This folder is not set up as a project. Setting it up adds project settings, a README and an AGENTS file; nothing is overwritten.</span>
+						<span>This folder is not set up as a project. Setting it up adds project settings and the files it has not yet, such as an AGENTS file; nothing is overwritten.</span>
 						{/* The two answers keep together: where the text has too little room beside them, they go under it as a pair. */}
 						<div class="setup-actions">
 							<button class="primary" onClick={() => void setUpProject()}>

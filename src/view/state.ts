@@ -2,7 +2,7 @@
 // Documents are Monaco models; the text in them is the source of truth
 // (ADR 0002).
 import { OS } from "../shared/osWords";
-import { createSignal, createStore, flush, onFlush, reconcile, snapshot } from "solid-js";
+import { createSignal, createStore, flush, onFlush, reconcile, snapshot, untrack } from "solid-js";
 import { DEFAULT_SETTINGS, type Info, type KeptText, type LspState, type Project, type Settings, type SettingsPatch, type SettingsScope, type ThemeFile, type Workspace, type WorkspaceFolder } from "../shared/protocol";
 import {
 	folderForPath as findWorkspaceFolder,
@@ -51,6 +51,7 @@ import { resetBuildRuns } from "./plan/buildRun";
 import { resetAssists } from "./plan/run";
 import { clearEditorViewStates } from "./editor/EditorGroup";
 import { invalidateImageCache } from "./editor/imageResolve";
+import { hasConflictMarks } from "../shared/gitStatus";
 import { baseName, isInside, joinPath, plainFileError, resolvePath } from "../shared/paths";
 import { lineEnds } from "../shared/fileKind";
 import { tableTextToWrite } from "../shared/csv";
@@ -2258,12 +2259,31 @@ export function setPlanMode(_path: string, mode: PlanViewMode, group?: number) {
 	});
 }
 
+/**
+ * Files in conflict, as git last said. They open as text whatever the group shows others as: git's marks for the two
+ * sides are lines, which a table took for rows and Live view for a quote. One the user turns to another view stays there.
+ */
+const [conflicted, setConflicted] = createSignal<ReadonlyMap<string, "text" | "chosen">>(new Map());
+export function setConflictedPaths(paths: readonly string[]) {
+	setConflicted((prev) => {
+		// One that is settled keeps its view while it is open: a save is no reason to turn the page under the hand.
+		const all = [...new Set([...paths, ...[...prev.keys()].filter((path) => docs.has(path))])];
+		return all.length === prev.size && all.every((path) => prev.has(path)) ? prev : new Map(all.map((path) => [path, prev.get(path) ?? "text"] as const));
+	});
+}
+const shownAsText = (path: string) => conflicted().get(path) === "text";
+const viewChosen = (path: string) => {
+	if (untrack(conflicted).has(path)) setConflicted((prev) => new Map(prev).set(path, "chosen"));
+};
+
 /** Obsidian-style Markdown mode by file type per group (Source | Live | Read). Allows Live + Read split side-by-side while keeping mode across documents. */
-export function markdownMode(_path: string, group?: number): MarkdownViewMode {
+export function markdownMode(path: string, group?: number): MarkdownViewMode {
+	if (shownAsText(path)) return "source";
 	const g = group ?? state.activeGroup;
 	return resolveMarkdownMode(state.groups[g]?.mdMode, state.mdViewMode, state.settings.livePreview);
 }
-export function setMarkdownMode(_path: string, mode: MarkdownViewMode, group?: number) {
+export function setMarkdownMode(path: string, mode: MarkdownViewMode, group?: number) {
+	viewChosen(path);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
 		if (s.groups[g]) s.groups[g]!.mdMode = mode;
@@ -2290,12 +2310,14 @@ export function syncLivePreviewMode(enabled: boolean) {
 }
 
 /** Table/CSV view mode by file type per group (`true` = plain text, `false` = interactive table). */
-export function tableTextMode(_path: string, group?: number): boolean {
+export function tableTextMode(path: string, group?: number): boolean {
+	if (shownAsText(path)) return true;
 	const g = group ?? state.activeGroup;
 	return resolveTableTextMode(state.groups[g]?.tableText, state.tableTextDefault);
 }
 
-export function setTableTextMode(_path: string, text: boolean, group?: number) {
+export function setTableTextMode(path: string, text: boolean, group?: number) {
+	viewChosen(path);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
 		if (s.groups[g]) s.groups[g]!.tableText = text;
@@ -2787,7 +2809,45 @@ function sayRenamed({ files, from, to, said: words }: Renamed): number[] {
 	// A call the server left on the old name fails when it is run, and nothing else here shows it: so what it says
 	// of them stays on screen until it is put away.
 	for (const text of words) say(text, "error", { label: "Show them", run: () => showUses(from) });
+	// Text is left as it is by a rename, and rightly. But a name in quotes is often the same name: a list of the tests to run.
+	if (from && !words.length) {
+		const left = () => quotedStill(from, files.map((each) => each.model).filter((model) => !model.isDisposed()));
+		const saying = (places: ReturnType<typeof left>) => `“${from}” still stands in quotes ${places.length === 1 ? `on line ${places[0]!.line} of ${displayName(places[0]!.path)}` : `in ${places.length} places`}: a rename leaves text as it is.`;
+		// Put right by hand, in the text: that is what the notice waits for, and a text tells nobody else that it changed.
+		const [written, setWritten] = createSignal(0);
+		const now = () => {
+			written();
+			const places = left();
+			return places.length ? saying(places) : null;
+		};
+		const show = () => {
+			const [first, ...more] = left();
+			if (more.length) showUses(from);
+			else if (first) void openFile(first.path, { reveal: { line: first.line, column: first.column } });
+		};
+		if (left().length) {
+			say(saying(left()), "info", { label: left().length === 1 ? "Show it" : "Show them", run: show }, now);
+			// As long as the notice stands: put right, or put away.
+			const stands = () => snapshot(state).messages.some((each) => each.now === now);
+			const watched = files.map((each) =>
+				each.model.onDidChangeContent(() => {
+					if (stands()) setWritten((times) => times + 1);
+					else for (const one of watched) one.dispose();
+				}),
+			);
+		}
+	}
 	return said;
+}
+
+/** Where a name stands by itself in quotes, in these texts. */
+function quotedStill(name: string, models: readonly monaco.editor.ITextModel[]): { path: string; line: number; column: number }[] {
+	const pattern = new RegExp(`(["'])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\1`, "gi");
+	return models.flatMap((model) => {
+		const path = [...docs.values()].find((doc) => doc.model === model)?.path;
+		if (!path) return [];
+		return model.getValue().split("\n").flatMap((text, at) => [...text.matchAll(pattern)].map((found) => ({ path, line: at + 1, column: found.index + 2 })));
+	});
 }
 
 export type Reveal = { line: number; column?: number; endLine?: number; endColumn?: number; preserveFocus?: boolean };
@@ -4014,8 +4074,10 @@ async function formatChanged(doc: Doc, targetPath?: string) {
 	if (!isUntitled(checkPath) && isPathReadOnly(checkPath, snapshot(state).workspace)) return;
 	const eol = doc.model.getEOL();
 	const version = doc.model.getAlternativeVersionId();
-	const ranges = changedRanges(doc.savedText.split(/\r?\n/), doc.model.getValue().split(eol));
-	if (!ranges.length) return;
+	const lines = doc.model.getValue().split(eol);
+	const ranges = changedRanges(doc.savedText.split(/\r?\n/), lines);
+	// With both sides of a merge still in it a script is no script: it is formatted when that is settled.
+	if (!ranges.length || hasConflictMarks(lines.join("\n"))) return;
 	// Set when the save has gone on without the answer: one that comes later is not put into a file already written.
 	let left = false;
 	const wanted = () =>
@@ -4074,7 +4136,7 @@ async function formatChanged(doc: Doc, targetPath?: string) {
  * They go through an editor that shows the document, where there is one, so that the step holds where the cursor
  * was and undo puts it back there.
  */
-function applyAsOneStep(model: monaco.editor.ITextModel, edits: monaco.editor.IIdentifiedSingleEditOperation[], source: string) {
+export function applyAsOneStep(model: monaco.editor.ITextModel, edits: monaco.editor.IIdentifiedSingleEditOperation[], source: string) {
 	const showing = monaco.editor.getEditors().filter((editor) => editor.getModel() === model);
 	const editor = showing.find((candidate) => candidate.hasTextFocus()) ?? showing[0];
 	if (editor) {

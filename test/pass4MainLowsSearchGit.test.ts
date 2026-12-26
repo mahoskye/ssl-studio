@@ -749,8 +749,8 @@ describe.skipIf(!hasGit)("5. a folder in the workspace that is a repository of i
 		expect(menu).not.toMatch(/\bSHOW\b/);
 		expect(between(panel, "const menu = async (file: GitFile, isStaged: boolean, at: Point) => {", "const make = async () => {")).toContain("const entries = !isStaged && isOwnRepository(file) ? ownRepositoryMenu(inWorkspace) : rowMenuEntries(file, isStaged, inWorkspace);");
 		// "Stage all" stages the files, and says which folders it left.
-		const stageAll = between(panel, "const stageAll = async () => {", "const draftMessage = () => {");
-		expect(stageAll).toContain('const stageable = all.filter((f) => f.unstaged !== "conflict").filter((f) => !isOwnRepository(f));');
+		const stageAll = between(panel, "const stageAllFiles = async (", "const makeForRepo = async");
+		expect(stageAll).toContain("const stageable = all.filter((f) => !own.includes(f) && !open.includes(f));");
 		expect(stageAll).toContain("const own = all.filter(isOwnRepository);");
 		expect(stageAll).toContain("if (own.length) {\n\t\t\tnotify(");
 	});

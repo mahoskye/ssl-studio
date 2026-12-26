@@ -639,7 +639,7 @@ describe.skipIf(!hasGit)("git under a language that is not English", () => {
 				writeFileSync(join(ws, "a.ssl"), ":RETURN 3;\n");
 				const pushed = await below.stash("push", "work");
 				expect(pushed.ok).toBe(true);
-				expect(pushed.message).toMatch(/^Saved working directory and index state/);
+				expect(pushed.message).toBe("Stashed the changes of 1 file: work.");
 				expect((await atTop.stash("list")).entries?.map((entry) => entry.message)).toEqual(["On main: work"]);
 				expect((await below.stash("pop")).ok).toBe(true);
 				expect(readFileSync(join(ws, "a.ssl"), "utf8")).toBe(":RETURN 3;\n");

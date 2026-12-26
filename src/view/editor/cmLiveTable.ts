@@ -207,6 +207,9 @@ function runHistory(view: EditorView, dir: "undo" | "redo") {
 	}
 }
 
+/** The bar of the open cell shows all of its actions, and not only those for a new row or column. */
+let showsMore = false;
+
 export class TableWidget extends WidgetType {
 	constructor(
 		private readonly raw: string,
@@ -791,7 +794,15 @@ export class TableWidget extends WidgetType {
 				}),
 			);
 
-			barEl.append(sep(), rowGrp, sep(), colGrp, sep(), alignGrp, sep(), utilGrp);
+			// Rows and columns are what a cell is mostly opened beside; the rest is one press further, and stays as it was left.
+			const more = mkBtn({ icon: "\uea7c", title: showsMore ? "Fewer table actions" : "More table actions: move, delete, align, sort, format, raw", active: showsMore }, () => {
+				showsMore = !showsMore;
+				renderBar();
+			});
+			more.setAttribute("aria-expanded", String(showsMore));
+			for (const group of [rowGrp, colGrp]) if (!showsMore) while (group.children.length > 2) group.lastChild!.remove();
+			barEl.dataset.more = String(showsMore);
+			barEl.append(sep(), rowGrp, sep(), colGrp, ...(showsMore ? [sep(), alignGrp, sep(), utilGrp] : []), sep(), more);
 		};
 
 		const findCellEl = (row: number, col: number): HTMLTableCellElement | null =>

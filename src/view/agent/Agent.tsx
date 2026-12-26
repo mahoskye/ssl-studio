@@ -9,7 +9,7 @@ import { createAsyncQuery } from "../asyncQuery";
 import { activeEditor, editorsFiled } from "../editor/EditorGroup";
 import { activeLiveEditor, liveSelectionVersion } from "../editor/liveBridge";
 import { monaco } from "../editor/monaco";
-import { beginsAndEndsAs, longAsScript, blocksInPlace, procedureSpans, lacksTheUnsent, procedureText, standsForScript } from "../plan/build";
+import { beginsAndEndsAs, longAsScript, blocksInPlace, procedureSpans, lacksTheUnsent, procedureText, standsForDocument, standsForScript } from "../plan/build";
 import { searchableText, searchableTextNow } from "../lsp/facts";
 import { diagnostics as lspDiagnostics, session as lspSession } from "../lsp/session";
 import { analyzeStrictly } from "../lsp/strict";
@@ -79,6 +79,7 @@ import {
 	modelRef,
 	newFilesIn,
 	stepAction,
+	turnNote,
 	type NewFile,
 	type FencedBlock,
 	type PreparedContextResult,
@@ -92,7 +93,7 @@ import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { checkTables } from "../../shared/docTables";
 import { frontMatter, many, withFrontMatter } from "../../shared/frontMatter";
 import { LookedLine, ThoughtLine } from "./FoldedLines";
-import { feedOf, questionParts, type FeedRow } from "./feed";
+import { feedOf, questionParts, TURN_ENDED, type FeedRow } from "./feed";
 import { Waited } from "./Waited";
 import { wrapInCodeFence } from "../../shared/markdownFences";
 import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdownReviewExtraction, type ExtractedPlanTestCase } from "../../shared/menuBar";
@@ -832,7 +833,7 @@ async function readForPrompt(path: string, rootOverride?: string): Promise<strin
 	if (!isAllowedContextPath(rel)) return null;
 	const open = documents.get(canonical(path));
 	if (open) return open.model.getValue();
-	return backend.read(path).then((f) => (f.binary ? null : f.text), () => null);
+	return backend.read(path).then((f) => (f.binary ? null : f.text)).catch(() => null);
 }
 
 /** Reads an attached file from ANY open workspace folder (Primary or secondary) after enforcing dotfile guards (B1). */
@@ -1277,9 +1278,29 @@ async function prepareContextDelta(
 	// wrote Visual Basic. Last, so that it never takes the room of what the user chose to send. A project with the starter
 	// pack's rule already sends the same.
 	const known = matchingRules.some((r) => /ssl-language-essentials/i.test(r.id));
-	addSlice("ssl-essentials", known ? "script layout" : "SSL essentials", known ? sslLayout() : `${SSL_ESSENTIALS_GUARDRAIL}\n\n${sslLayout()}`);
+	// The script a new one is to look like is the first one that was in front: another file is no reason to send it again.
+	const told = alreadySent.has("ssl-essentials");
+	const layout = told ? "" : sslLayout(await scriptBeside(codeFiles ?? [], activeDocNow?.path, root));
+	if (!told) addSlice("ssl-essentials", known ? "script layout" : "SSL essentials", known ? layout : `${SSL_ESSENTIALS_GUARDRAIL}\n\n${layout}`);
 
 	return finish();
+}
+
+/** How much of a script shows what the project's scripts look like: its heading and a first procedure. */
+const BEGINS_LINES = 40;
+
+/**
+ * The beginning of a script that a new one is to look like: the one in front, or the first beside it. An inherited
+ * project of forty scripts with short headings got new ones with the long heading of ours, for want of being shown one.
+ */
+async function scriptBeside(paths: readonly string[], open: string | undefined, root: string): Promise<{ name: string; begins: string } | undefined> {
+	const scripts = paths.filter((path) => /\.ssl$/i.test(path) && !/tests?(\.ssl|[\\/])/i.test(path));
+	const folder = open?.slice(0, open.lastIndexOf("/") + 1);
+	const path = scripts.find((each) => open && canonical(each) === canonical(open)) ?? scripts.find((each) => folder && each.startsWith(folder)) ?? scripts[0];
+	if (!path) return undefined;
+	const text = (await readForPrompt(path, root)) ?? "";
+	const begins = text.split(/\r?\n/).slice(0, BEGINS_LINES).join("\n").trim().slice(0, 2400);
+	return begins ? { name: relativeTo(root, path).replace(/\\/g, "/"), begins } : undefined;
 }
 
 /**
@@ -1574,6 +1595,17 @@ export function reviewTargetRefusal(rel: string, now: ReviewTarget, compared?: s
 	return null;
 }
 
+/**
+ * Whether a reply has something to hold against the file it was about. Without code it has nothing for a script; for a
+ * document only the document written anew, which a message about the work is not. `text` is the document's, if open.
+ */
+export function offersReview(reply: string, path: string | undefined, text: string | undefined): boolean {
+	const blocks = extractFencedBlocks(reply);
+	if (!/\.(md|markdown)$/i.test(path ?? "")) return blocks.length > 0;
+	if (planMarkdownReviewExtraction("markdown", blocks).mode === "use-block") return true;
+	return text === undefined ? /^\s*(---|#{1,6}[ \t])/.test(reply) : standsForDocument(text, reply);
+}
+
 /** Extracts the best fenced code/Markdown block (prompting when multiple blocks exist) and opens side-by-side ReviewView against a workspace file. */
 export async function reviewProposedEdit(replyText: string, preferredPath?: string, sentPart?: string, elsewhere = false, fresh?: NewFile) {
 	const curWs = snapshot(state).workspace;
@@ -1662,6 +1694,11 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 				}
 			}
 			if (ours && theirs) whole = Boolean(placed) || (standsForScript(ours, theirs, Boolean(part)) && (procedureSpans(ours).length > 0 || longAsScript(original, rawProposed))) || (whole && !procedureSpans(ours).length);
+		}
+		if (targetLang === "markdown") whole = standsForDocument(original, rawProposed);
+		if (!whole && !blocked && targetLang === "markdown") {
+			blocked = `This reply is not ${rel} written anew: accepting it would put the reply in place of everything the document says. Copy what you want from it, or ask for the whole document.`;
+			checks.push({ label: "Whole document", ok: false, detail: "The reply does not begin as the document does, or lacks most of its headings" });
 		}
 		if (!whole && !blocked) {
 			blocked = `This reply is only a piece of code, and accepting it would remove the rest of ${rel}. ${part ? `Only ${part} went with the question. ` : ""}Copy what you want from it, or ask for the whole procedure.`;
@@ -2029,6 +2066,30 @@ function SessionBreakLine(props: { text: string }) {
 	);
 }
 
+const STOPPED_BY_YOU = turnNote("stopped by you", {});
+/** What a turn that was broken off is asked to go on with: the conversation has the rest. */
+const GO_ON = "Go on where you stopped, and finish it.";
+
+/** A turn that ended without its answer: that it did, why, what it took, and the way to go on. */
+function TurnEnded(props: { entry: Entry }) {
+	const lines = () => props.entry.text.split("\n");
+	const last = () => !agent.busy && !preparing() && Boolean(agent.chatSession) && agent.entries.at(-1)?.id === props.entry.id;
+	return (
+		<div class={["entry agent-ended", { mine: lines()[0] === STOPPED_BY_YOU }]} role="status">
+			<Show when={lines()[0] !== STOPPED_BY_YOU}><Icon name="warning" /></Show>
+			<div>
+				<strong>{lines()[0]}</strong>
+				<For each={lines().slice(1)}>{(line) => <p>{line}</p>}</For>
+			</div>
+			<Show when={last()}>
+				<button type="button" title={`Asks the agent: ${GO_ON}`} onClick={() => void safely("The question was not sent", () => askAbout(GO_ON, false))}>
+					Continue
+				</button>
+			</Show>
+		</div>
+	);
+}
+
 /** What was asked, and under it in one quiet line what went with it. */
 function Question(props: { text: string }) {
 	const parts = () => questionParts(props.text);
@@ -2051,8 +2112,10 @@ function FeedLine(props: { row: FeedRow }) {
 		<>
 			<Show when={written()}>
 				{(e) => (
+					<Show when={e().meta !== TURN_ENDED} fallback={<TurnEnded entry={e()} />}>
 					<Show when={isSessionBreak(e())} fallback={<EntryView entry={e()} />}>
 						<SessionBreakLine text={e().text} />
+					</Show>
 					</Show>
 				)}
 			</Show>
@@ -2335,9 +2398,11 @@ function EntryView(props: { entry: Entry }) {
 	const roTipFor = (locked: boolean, fallback: string) =>
 		locked ? (primaryReadOnly() ? "Primary workspace folder is read-only." : "Target document folder is read-only.") : fallback;
 	const review_ = (elsewhere = false) => void safely("Could not open the review", () => reviewProposedEdit(newFiles().files.length ? newFiles().rest : props.entry.text, entryCode(), props.entry.turn?.codePart, elsewhere));
-	/** A reply without code has nothing to hold against a script; against a document, its words are the proposal. */
 	const newFiles = createMemo(() => (props.entry.streaming ? { files: [], rest: props.entry.text } : newFilesIn(props.entry.text)));
-	const canReview = () => (newFiles().files.length ? extractFencedBlocks(newFiles().rest).length > 0 : replyCodeBlocks().length > 0) || /\.(md|markdown)$/i.test(entryCode() ?? "");
+	const canReview = () => {
+		const path = entryCode();
+		return offersReview(newFiles().files.length ? newFiles().rest : props.entry.text, path, path ? documents.get(canonical(path))?.model.getValue() : undefined);
+	};
 	const saveItems = (): MenuItem[] => {
 		const text = props.entry.text;
 		const ticketKey = activeTicketForReply() || undefined;
@@ -2628,10 +2693,22 @@ async function wordsOf(file: DocFile): Promise<string> {
 }
 
 /** Questions someone reading SSL they did not write tends to have. Each is sent with the selection, like any other. */
-const STARTERS = ["Explain what this does, step by step.", "What could go wrong here, and with which input?", "Which cases should a test of this cover?", "Is anything here against the house style?"];
+const CODE_STARTERS = ["Explain what this does, step by step.", "What could go wrong here, and with which input?", "Which cases should a test of this cover?", "Is anything here against the house style?"];
+const TICKET_STARTERS = ["Where would I begin with this, and what does it touch?", "What does this leave open that I should ask about?", "Which cases should the tests of this cover?"];
+const DOC_STARTERS = ["Does this still agree with the scripts?", "What is missing here for someone new to the project?", "What in this can be misunderstood?"];
+
+/** What to ask first goes by what is in front: "step by step" fits a script, and says nothing of a ticket. */
+export function startersFor(path: string | null | undefined, ticket: boolean): readonly string[] {
+	if (!/\.(md|markdown)$/i.test(path ?? "")) return CODE_STARTERS;
+	return ticket ? TICKET_STARTERS : DOC_STARTERS;
+}
 
 export function AgentPanel() {
 	let unmounted = false;
+	const starters = () => {
+		const path = activePath();
+		return startersFor(path, docs().some((d) => d.group === "tickets" && Boolean(path) && canonical(d.path) === canonical(path!)));
+	};
 	onCleanup(() => {
 		unmounted = true;
 	});
@@ -4089,7 +4166,7 @@ export function AgentPanel() {
 		if (contextual.length) {
 			items.push(...contextual, "separator");
 		}
-		for (const text of STARTERS) items.push({ label: text, run: () => (setDraft(text), setNotSent(""), box?.focus()) });
+		for (const text of starters()) items.push({ label: text, run: () => (setDraft(text), setNotSent(""), box?.focus()) });
 		return items;
 	};
 	const tidyBlocked = () => {
@@ -4326,7 +4403,7 @@ export function AgentPanel() {
 								<p class="agent-kept">Questions to start from</p>
 							</Show>
 							<ul class="agent-starters" aria-label="Questions to start from">
-								<For each={STARTERS}>
+								<For each={starters()}>
 									{(text) => (
 										<li>
 											<button type="button" title="Put this in the box below" onClick={() => (setDraft(text), setNotSent(""), box?.focus())}>

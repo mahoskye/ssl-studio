@@ -81,3 +81,24 @@ export function altForTheMenuBar(on: Window, toMenuBar: () => void): () => void 
 		on.removeEventListener("blur", other);
 	};
 }
+
+/** What Ctrl+A chooses the text of when the keyboard is in it: a field, an editor, or something that is there to be read. */
+const HAS_TEXT = "input, textarea, select, [contenteditable=''], [contenteditable='true'], .monaco-editor, .xterm";
+
+/**
+ * Ctrl+A with the keyboard on a button or on nothing. The browser part then marks every word of the window, menus and
+ * status bar and all. A list or an editor that has the key for itself has had it before this.
+ */
+export function noSelectingTheWindow(on: Window): () => void {
+	const press = (e: KeyboardEvent) => {
+		if (e.defaultPrevented || e.key.toLowerCase() !== "a" || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+		const at = e.target as Element | null;
+		if (at?.closest?.(HAS_TEXT)) return;
+		e.preventDefault();
+		// A part that is there to be read and has the keyboard (a log, a rendered document) is chosen by itself.
+		const read = at?.closest?.("[role='log'], [role='document'], pre[tabindex]");
+		if (read) on.getSelection()?.selectAllChildren(read);
+	};
+	on.addEventListener("keydown", press);
+	return () => on.removeEventListener("keydown", press);
+}
