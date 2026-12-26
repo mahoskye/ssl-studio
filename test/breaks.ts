@@ -4821,6 +4821,17 @@ export const breaks: readonly Break[] = [
 		test: "test/gitRemote.test.ts",
 		name: "[REQ-22] the step that is due: publish, pull before push, or none",
 	},
+	{
+		task: "agent",
+		what: "Two questions wait, and the ✕ of one takes both away",
+		spec: "agent-integration-and-tidy",
+		id: "STATE-09",
+		file: "src/view/agent/Agent.tsx",
+		find: "all.filter((other) => other !== each)",
+		replace: "all.filter((other) => !each && !other)",
+		test: "test/agentTidyViewAssurance.test.ts",
+		name: "[REQ-05][STATE-09] A question that waits is asked about the file it was written in, and what cannot be sent goes before what is being typed",
+	},
 ];
 
 /** A file's text with the break in it. */

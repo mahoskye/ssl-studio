@@ -1643,6 +1643,14 @@ function questionBack(why = "", unsent?: Waiting) {
 	setNotSent(why);
 }
 
+/** Takes one of the questions that wait away. The others go on waiting; with `edit` it comes back in the box. */
+export function takeBack(each: Waiting, edit = false) {
+	setWaiting((all) => all.filter((other) => other !== each));
+	if (edit) setDraft((typed) => [each.text, typed].filter((text) => text.trim()).join("\n\n"));
+}
+/** What waits, in the order it is asked in. */
+export const waitingNow = () => untrack(waiting);
+
 turnEnds.add((well) => (well ? nextQuestion() : questionBack(NOT_SENT)));
 
 /** A file a reply is compared with, as it was read: its text, or why it has none to compare with. */
@@ -4559,22 +4567,26 @@ export function AgentPanel() {
 						</For>
 					</div>
 				</Show>
-				<Show when={waiting()[0]}>
-					{(next) => (
-						<div class="composer-next" role="group" aria-label="Asked when this reply ends">
-							<Icon name="history" />
-							<span class="composer-next-text" title={waiting().map((each) => each.text).join("\n\n")}>
-								<strong>Next:</strong> {next().text}
-							</span>
-							<Show when={waiting().length > 1}><span class="muted">and {waiting().length - 1} more</span></Show>
-							<button type="button" class="icon-btn" aria-label="Edit the next question" title="Put it back in the box" onClick={() => (questionBack(), box?.focus())}>
-								<Icon name="edit" />
-							</button>
-							<button type="button" class="icon-btn" aria-label="Take the next question away" title="Do not ask it" onClick={() => (setWaiting([]), box?.focus())}>
-								<Icon name="close" />
-							</button>
-						</div>
-					)}
+				<Show when={waiting().length > 0}>
+					<div class="composer-waits" role="group" aria-label="Asked when this reply ends">
+						<For each={waiting()}>
+							{(each, at) => (
+								<div class="composer-next">
+									<Icon name="history" />
+									<span class="composer-next-text" title={each.text}>
+										<strong>{at() ? "Then:" : "Next:"}</strong> {each.text}
+										<Show when={each.path && each.path !== activePath()}><span class="muted"> · {baseName(each.path!)}</span></Show>
+									</span>
+									<button type="button" class="icon-btn" aria-label={`Edit the question “${each.text.slice(0, 60)}”`} title="Put it back in the box" onClick={() => (takeBack(each, true), box?.focus())}>
+										<Icon name="edit" />
+									</button>
+									<button type="button" class="icon-btn" aria-label={`Take the question “${each.text.slice(0, 60)}” away`} title="Do not ask it" onClick={() => (takeBack(each), box?.focus())}>
+										<Icon name="close" />
+									</button>
+								</div>
+							)}
+						</For>
+					</div>
 				</Show>
 				<textarea
 					ref={box}

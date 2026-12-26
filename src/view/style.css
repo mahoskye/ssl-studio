@@ -1638,7 +1638,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .composer-bar .agent-model-name { max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
 .composer-bar .agent-stop { display: inline-flex; align-items: center; gap: 4px; }
 .composer-note { margin: 0; font-size: var(--text-md); color: var(--warning); }
-.composer-next { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) var(--space-2); font-size: var(--text-sm); background: var(--hover); border-radius: var(--radius-sm); }
+.composer-waits { display: flex; flex-direction: column; gap: var(--space-1); max-height: 30vh; overflow-y: auto; }
+.composer-next { display: flex; flex-shrink: 0; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) var(--space-2); font-size: var(--text-sm); background: var(--hover); border-radius: var(--radius-sm); }
 .composer-next .codicon-glyph { color: var(--muted); }
 .composer-next-text { flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; white-space: pre-line; overflow-wrap: anywhere; }
 .agent-ctx-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; max-height: 92px; overflow-y: auto; }

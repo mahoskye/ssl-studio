@@ -371,6 +371,8 @@ const {
 	buildGitDiffSlice,
 	collectGoverningDocsForContext,
 	composerNow,
+	takeBack,
+	waitingNow,
 	composerSendShortcutLabel,
 	configuredPaidModelFor,
 	currentAgentContext,
@@ -1616,6 +1618,21 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 			model.getValue = getValue;
 			expect(asked).toHaveLength(3);
 			expect(composerNow()).toEqual({ draft: "Is it right?\n\nHalf a thought", waiting: null, notSent: "" });
+			// Each that waits has buttons of its own: one is taken away or put back in the box, and the others wait on.
+			await inOneJob(async () => {
+				for (const text of ["Why?", "/review", "How long?"]) askWhenDone(text);
+				flush();
+				const [why, review] = waitingNow();
+				takeBack(why!);
+				flush();
+				expect(composerNow().waiting).toBe("/review\n\nHow long?");
+				takeBack(review!, true);
+				flush();
+				expect(composerNow()).toEqual({ draft: "/review\n\nIs it right?\n\nHalf a thought", waiting: "How long?", notSent: "" });
+				takeBack(waitingNow()[0]!);
+			});
+			flush();
+			expect(composerNow().waiting).toBeNull();
 		} finally {
 			for (const name of ["One.ssl", "Two.ssl"]) documents.delete(at(name));
 			setState((s) => { s.groups = [{ tabs: [], active: null }] as any; });

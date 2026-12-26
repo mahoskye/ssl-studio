@@ -206,7 +206,7 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-25` | List of changes | Lines only | Each file says how many new problems it has, and the number leads to the first. |
 | `2026-12-25` | Changed and back | Counted as changed | The conversation says that it was changed back, and counts files as the list does. |
 | `2026-12-25` | Written anew | Stayed in the list | A file whose agent lines were rewritten by hand and committed is decided, and is taken off. |
-| `2026-12-26` | Question while busy | Kept in the box | It waits over the box and goes when the turn ends. It can be taken back (ADR 0094). |
+| `2026-12-26` | Question while busy | Kept in the box | It waits over the box and goes when the turn ends. Each can be edited or taken back (ADR 0094). |
 | `2026-12-26` | The person's lines | Agent wrote over | What is written or taken out by hand during a turn stays so for that turn (ADR 0094). |
 | `2026-12-26` | A new file | Came to the front | It opens behind while the keyboard is in an editor or a box. |
 | `2026-12-26` | Agent at work | Said in the panel | The status bar says it too, and a commit asks before it takes a half-done file. |
