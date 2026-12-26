@@ -169,6 +169,24 @@ export function filterDiffRows<T extends { kind: string }>(rows: readonly T[], o
 	return onlyChanged ? rows.filter((row) => row.kind !== "same") : [...rows];
 }
 
+/** Where a review opens: at the front matter where that changed, else at the first block that did; "" where nothing did. */
+export function firstChangeIn(frontMatterChanged: boolean, rows: readonly { kind: string }[]): string {
+	if (frontMatterChanged) return "fm";
+	const first = rows.findIndex((row) => row.kind !== "same");
+	return first < 0 ? "" : String(first);
+}
+
+/** What a block takes up in its side: its own height, and the room under it. */
+type Taken = { height: number; under: number };
+/** The least height each block needs, by its place, for the two sides of a comparison to stand level all the way down; 0 where its own does. */
+export function levelHeights(left: readonly Taken[], right: readonly Taken[]): { left: number; right: number }[] {
+	return left.slice(0, right.length).map((one, at) => {
+		const other = right[at]!;
+		const short = one.height + one.under - other.height - other.under;
+		return { left: short < 0 ? one.height - short : 0, right: short > 0 ? other.height + short : 0 };
+	});
+}
+
 export type CsvDiffRow = {
 	kind: "same" | "added" | "removed" | "modified";
 	oldCells?: string[];

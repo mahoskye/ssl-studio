@@ -20,7 +20,7 @@ import {
 	type CsvDelimiter,
 } from "../src/shared/csv";
 import { columnValueOptions, columnValueOptionsOnce, type ColumnFilter } from "../src/shared/csvFormat";
-import { cellEditGuard, compareRowsBySorts, pasteStart } from "../src/shared/tablePower";
+import { cellEditGuard, compareRowsBySorts, compareSortValues, pastedRange, pasteStart } from "../src/shared/tablePower";
 
 const texts = (rows: { text: string }[][]) => rows.map((r) => r.map((c) => c.text));
 
@@ -215,16 +215,18 @@ describe("ordering rows and filter values with one collator", () => {
 		}
 	});
 
-	test("columnValueOptions orders a column's values as before", () => {
+	test("a column's filter lists its values in order, as a sort of the column has them, however many rows each has", () => {
 		const text = `name,status\n${mixed.map((v, at) => `"${v.replace(/"/g, '""')}",${at % 2 ? "open" : "done"}`).join("\n")}\n`;
 		const table = parseCsv(text);
 		const options = columnValueOptions(table.rows, table.rows, 0, new Map());
 		const was = [...options].sort((a, b) => {
 			if ((a.count > 0) !== (b.count > 0)) return a.count > 0 ? -1 : 1;
-			if (b.count !== a.count) return b.count - a.count;
 			if ((a.key === "") !== (b.key === "")) return a.key === "" ? 1 : -1;
-			return before(a.label, b.label);
+			return compareSortValues(a.label, b.label);
 		});
+		// Numbers by their value, the empty ones last, and the count beside.
+		const shelves = parseCsv("shelf\n10\n10\n10\n2\n\"\"\n9.5\nn/a\n2\n");
+		expect(columnValueOptions(shelves.rows, shelves.rows, 0, new Map()).map((o) => [o.label, o.count])).toEqual([["2", 2], ["9.5", 1], ["10", 3], ["n/a", 1], ["", 1]]);
 		expect(options.map((o) => o.key)).toEqual(was.map((o) => o.key));
 		expect(options.length).toBeGreaterThan(20);
 	});
@@ -282,6 +284,17 @@ describe("ordering rows and filter values with one collator", () => {
 });
 
 describe("where a paste starts", () => {
+	test("what was pasted stays selected, as far as it stands together", () => {
+		const shown = [4, 0, 1, 2, 5, 6].map((index) => ({ index }));
+		expect(pastedRange([0, 1, 2], [3, 1], shown)).toEqual({ from: { row: 0, column: 3 }, to: { row: 2, column: 1 } });
+		// Rows added at the end, and a single cell.
+		expect(pastedRange([5, 6], [0], shown)).toEqual({ from: { row: 5, column: 0 }, to: { row: 6, column: 0 } });
+		// A sort took one of them elsewhere, or a filter hides it: the cells between were not pasted.
+		expect(pastedRange([0, 1, 2, 5], [0], [0, 5, 1, 2].map((index) => ({ index })))).toBeNull();
+		expect(pastedRange([2, 3], [0], shown)).toBeNull();
+		expect(pastedRange([], [0], shown)).toBeNull();
+	});
+
 	test("a selection of several cells is pasted from its top-left cell, whichever corner is active", () => {
 		// Rows 2..5 and columns 1..3 selected by dragging down and right: the active cell is the bottom-right one.
 		const range = { r1: 2, c1: 1, isMulti: true };

@@ -436,6 +436,9 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .monaco-editor .git-mark.modified.hunk-start { border-top: 1px solid var(--info); border-radius: 2px 2px 0 0; }
 .monaco-editor .git-mark.modified.hunk-end { border-bottom: 1px solid var(--info); border-radius: 0 0 2px 2px; }
 .monaco-editor .git-mark.removed { width: 7px !important; box-shadow: inset 0 -3px 0 var(--error); }
+/* Stages the change it stands beside, or takes it out of the next commit. */
+.monaco-editor .part-step { display: flex !important; align-items: center; justify-content: center; border-radius: 4px; color: var(--muted); cursor: pointer; }
+.monaco-editor .part-step:hover { color: var(--strong-fg); background: color-mix(in srgb, var(--accent) 22%, transparent); }
 .monaco-editor .git-mark.removed-above { width: 7px !important; box-shadow: inset 0 3px 0 var(--error); }
 
 /* --- VS Code-aligned Source Control panel (ADR 0022 & ADR 0032) --- */
@@ -542,6 +545,11 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .file-picture { min-height: 0; max-width: 100%; display: flex; background: repeating-conic-gradient(color-mix(in srgb, var(--fg) 10%, transparent) 0% 25%, transparent 0% 50%) 0 0 / 16px 16px; border: 1px solid var(--border); }
 .file-picture img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
 .file-facts { margin: 0; color: var(--muted); font-size: var(--text-md); text-align: center; }
+.file-conflict { width: min(52ch, 100%); flex: none; padding: var(--space-4) var(--space-5); border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border)); border-radius: var(--radius-md); color: var(--muted); }
+.file-conflict p { margin: 0 0 var(--space-3); }
+.file-conflict .file-what { color: var(--fg); font-size: var(--text-lg); }
+.file-conflict .file-what .codicon-glyph { color: var(--warning); }
+.file-conflict small { opacity: .8; }
 .file-note { max-width: 52ch; color: var(--muted); }
 .file-note .file-what { color: var(--fg); font-size: var(--text-lg); margin: 0 0 var(--space-3); }
 
@@ -702,6 +710,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 /* Reusable vertical section splitter inside side panels (Explorer, Palette, Reference).
    1px zero-net-flow sash overlaid directly on the divider border so mounting/unmounting
    never shifts section spacing while staying visible to assistive tools. */
+/* A row is pressed, not read as text: with Shift held a click chooses rows, and the browser marked their words too. */
+[data-row] { user-select: none; }
+.git-graph-row { user-select: none; }
+[data-row] :is(input, textarea) { user-select: text; }
 .section-splitter { flex: none; height: 1px; margin-top: -1px; position: relative; z-index: 2; cursor: row-resize; }
 .section-splitter::after { content: ""; position: absolute; left: 0; right: 0; top: -3px; height: 7px; }
 .section-splitter::before { content: ""; position: absolute; left: 16%; right: 16%; top: 0; height: 2px; border-radius: 99px; background: transparent; transition: background-color 120ms ease; pointer-events: none; }
@@ -1566,6 +1578,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .agent-fold > summary::-webkit-details-marker { display: none; }
 .agent-fold > summary:hover { background: var(--hover); color: var(--strong-fg); }
 .agent-fold-said { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A change is seen: its line has the colour of what is written, not that of what was looked at. */
+.agent-fold-changed > summary { color: var(--fg); }
 .agent-fold-count { flex: none; margin-left: auto; font-variant-numeric: tabular-nums; }
 .agent-fold-steps, .agent-fold-thoughts { margin: var(--space-1) 0 var(--space-2) var(--space-3); padding: 0 0 0 var(--space-4); border-left: 1px solid var(--border); max-height: 260px; overflow: auto; list-style: none; line-height: 1.6; overflow-wrap: anywhere; }
 .agent-fold-thoughts p { margin: 0 0 var(--space-3); white-space: pre-wrap; }
@@ -2455,6 +2469,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .health-project-label > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .health-project-label .project-file-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--code-font); font-size: var(--text-sm); color: var(--muted); }
 .doc-row .doc-tasks { font-variant-numeric: tabular-nums; }
+/* A finished ticket with something open is not wrong, and is worth a look: said in words, in the row's own ink. */
+.doc-row .doc-tasks.doc-left-open { color: var(--fg); }
 /* A task list in a rendered document: boxes that can be ticked, no bullets beside them. */
 .md li:has(> input[type="checkbox"]), .md li:has(> p > input[type="checkbox"]) { list-style: none; margin-left: -1.4em; padding-left: 1.7em; text-indent: -1.7em; }
 /* The box sits in the indent, so an item that runs to a second line stays in line with its first. */
@@ -2479,7 +2495,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	/* Under way has a ring round it: done and under way are not told apart by colour alone (ADR 0010). */
 	.doc-row .doc-status.tone-active { background: var(--accent); border-color: transparent; box-shadow: 0 0 0 2px var(--side-bg), 0 0 0 3px var(--accent); }
 	.doc-row .doc-status.tone-off { opacity: .75; background: var(--muted); border-color: transparent; }
+	/* Waiting is what most tickets do: no mark, so that those with one stand out. The word is still read aloud. */
+	.doc-row .doc-status.quiet { position: absolute; width: 1px; height: 1px; margin: 0; border: 0; clip-path: inset(50%); }
 	.doc-row .meta.aside { display: none; }
+	.doc-row .doc-folder-badge,
 	.doc-row .doc-archived-badge,
 	.doc-row .doc-release-pill { display: none; }
 	.doc-row .meta.shortens .long { display: none; }
@@ -2487,6 +2506,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	/* A warning is its mark here; its words are in the row's tooltip and are still read out. */
 	.doc-row .meta.warn { font-size: 0; }
 	.doc-row .meta.warn::before { content: "\ea6c"; font: normal var(--text-md)/1 codicon; }
+}
+/* Narrower still, how far a ticket is waits in the tooltip as well; what a finished one has open does not. */
+@container docs (max-width: 230px) {
+	.doc-row .doc-tasks:not(.doc-left-open) { display: none; }
 }
 .doc-row .meta .short { display: none; }
 /* A kind inside the knowledge base: a heading one step in, quieter than the group's own. */
@@ -2583,6 +2606,12 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .table-bar .doc-status.table-for,
 .table-bar .doc-status.table-col-chip { min-height: 0; line-height: 1.6; color: var(--strong-fg); background: color-mix(in srgb, var(--accent) 14%, transparent); max-width: 24ch; }
 .table-bar .doc-status.table-col-chip > span { overflow: hidden; text-overflow: ellipsis; }
+/* A filter's chip is two buttons: its words open the filter, its cross takes it away. */
+.table-bar span.table-col-chip { padding: 0; gap: 0; }
+.table-bar .table-col-chip > button { min-height: 0; padding: 0; font: inherit; color: inherit; background: none; border: 0; border-radius: 999px; cursor: pointer; }
+.table-bar .table-col-chip > .table-chip-open { min-width: 0; padding-left: var(--space-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table-bar .table-col-chip > .table-chip-x { flex: none; display: inline-flex; align-items: center; align-self: stretch; padding: 0 var(--space-2); }
+.table-bar .table-col-chip > button:hover { background: color-mix(in srgb, var(--accent) 20%, transparent); }
 .table-bar .table-clear-all { font-size: var(--text-sm); padding: 0 var(--space-2); white-space: nowrap; }
 /* A ticket's key in a registry's row: a way to the ticket, in the cell's own type. */
 .table-view td button.table-ticket { min-height: 0; padding: 0; font: inherit; }
@@ -2871,6 +2900,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 /* Bottom collapsible Source Control accordions (Graph + Ticket commits), matching Explorer's section chrome. */
 .git-accordion { flex: none; display: flex; flex-direction: column; min-height: 0; border-top: 1px solid var(--border); }
 .git-accordion.git-graph.open { max-height: 40%; }
+/* Dragged to a height of its own; in a lower window it gives way before the changes do. */
+.git-accordion.git-graph.open.sized { max-height: calc(100% - 180px); min-height: 72px; }
 .git-accordion.git-graph.open.tall { flex: 1 1 0; max-height: none; min-height: 120px; }
 .git-accordion.git-ticket-log.open { max-height: 38%; }
 .git-accordion-head { display: flex; align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 var(--space-1); min-height: calc(24px * var(--ui-scale)); flex: none; }
@@ -2923,7 +2954,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .git-commit-file-btn .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--code-font); }
 
 .review-rendered-split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); overflow: hidden; background: var(--editor-bg, var(--bg)); }
-.review-rendered-pane { min-width: 0; min-height: 0; overflow: auto; padding: var(--space-5) var(--space-6); border-right: 1px solid var(--border); }
+/* The blocks' places are measured from the pane that scrolls. */
+.review-rendered-pane { position: relative; min-width: 0; min-height: 0; overflow: auto; padding: var(--space-5) var(--space-6); border-right: 1px solid var(--border); }
 .review-rendered-pane:last-child { border-right: 0; }
 .review-rendered-pane-label { display: none; font-size: var(--text-xs); font-weight: 600; color: var(--strong-fg); margin: 0 0 var(--space-3); padding-bottom: var(--space-2); border-bottom: 1px solid var(--border); }
 .review-rendered-pane .md { padding: 0; max-width: none; }

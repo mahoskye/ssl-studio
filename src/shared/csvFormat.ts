@@ -2,7 +2,8 @@
 // Nothing about how a CSV column is badged is hard-coded "magic": defaults
 // (including common STARLIMS and migration-registry statuses) are plain data
 // that can be inspected, edited, disabled, or extended per project or user.
-import { compareCellText, type Cell, type Table } from "./csv";
+import type { Cell, Table } from "./csv";
+import { compareSortValues } from "./tablePower";
 
 /** Semantic visual badge tones mapped to theme variables (WCAG AA across all themes). */
 export type BadgeTone = "done" | "active" | "waiting" | "warn" | "error" | "off";
@@ -398,11 +399,11 @@ export function columnValueOptions(
 	return [...totals.entries()]
 		.map(([key, info]) => ({ key, label: info.label, count: info.count, total: info.total }))
 		.sort((a, b) => {
-			// Active matches first, then higher count, then empty last, then natural alphabetical.
+			// By the value, as Excel and Sheets list them, so that one is found where it is looked for: numbers by their
+			// value, then text, then empty. Those the other filters leave no row of come after the rest.
 			if ((a.count > 0) !== (b.count > 0)) return a.count > 0 ? -1 : 1;
-			if (b.count !== a.count) return b.count - a.count;
 			if ((a.key === "") !== (b.key === "")) return a.key === "" ? 1 : -1;
-			return compareCellText(a.label, b.label);
+			return compareSortValues(a.label, b.label);
 		});
 }
 

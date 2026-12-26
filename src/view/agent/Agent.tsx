@@ -92,7 +92,7 @@ import { contextSaid, room, type ContextBudget } from "../../shared/contextBudge
 import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { checkTables } from "../../shared/docTables";
 import { frontMatter, many, withFrontMatter } from "../../shared/frontMatter";
-import { LookedLine, ThoughtLine } from "./FoldedLines";
+import { ChangedLine, LookedLine, ThoughtLine } from "./FoldedLines";
 import { feedOf, questionParts, TURN_ENDED, type FeedRow } from "./feed";
 import { Waited } from "./Waited";
 import { wrapInCodeFence } from "../../shared/markdownFences";
@@ -2108,6 +2108,7 @@ function FeedLine(props: { row: FeedRow }) {
 	const written = () => (props.row.kind === "entry" ? props.row.entry : undefined);
 	const looked = () => (props.row.kind === "looked" ? props.row : undefined);
 	const thought = () => (props.row.kind === "thought" ? props.row : undefined);
+	const changed = () => (props.row.kind === "changed" ? props.row : undefined);
 	return (
 		<>
 			<Show when={written()}>
@@ -2121,6 +2122,7 @@ function FeedLine(props: { row: FeedRow }) {
 			</Show>
 			<Show when={looked()}>{(line) => <LookedLine steps={line().steps} live={line().live} />}</Show>
 			<Show when={thought()}>{(line) => <ThoughtLine thoughts={line().thoughts} live={line().live} />}</Show>
+			<Show when={changed()}>{(line) => <ChangedLine steps={line().steps} />}</Show>
 		</>
 	);
 }
@@ -3160,6 +3162,15 @@ export function AgentPanel() {
 			if (pinned && scroller) scroller.scrollTop = scroller.scrollHeight;
 		},
 	);
+	// It stays at its end too when it gets lower or narrower: a smaller window, or the list of changed files coming under it.
+	onSettled(() => {
+		if (!scroller) return;
+		const observer = new ResizeObserver(() => {
+			if (pinned && scroller) scroller.scrollTop = scroller.scrollHeight;
+		});
+		observer.observe(scroller);
+		return () => observer.disconnect();
+	});
 	createEffect(draft, (text) => contextBack(text));
 	// The reason goes when it no longer holds.
 	createEffect(

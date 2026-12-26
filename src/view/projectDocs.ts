@@ -76,7 +76,7 @@ import {
 	schemaMarkdownToSql,
 	sqlTablesToMarkdown,
 } from "../shared/sqlSchema";
-import { criteriaOf, importSummary, ticketsFromJson, ticketsFromTable, type Imported, type ImportedTicket } from "../shared/ticketImport";
+import { criteriaOf, importLeftOver, importSummary, ticketsFromJson, ticketsFromTable, type Imported, type ImportedTicket } from "../shared/ticketImport";
 import { parseTemplateFile } from "../shared/templater";
 import { manifestSummary, mergeManifest } from "../shared/manifest";
 import { buildDocNameIndex, docByName, lookupInIndex, namedLink, namesToFollow, withNames } from "../shared/namedLinks";
@@ -108,6 +108,7 @@ import {
 	statusSaid,
 	ticketTemplate,
 	toneOf,
+	formOfTickets,
 	isCatalog,
 	areaPath,
 	CATALOG_AREAS,
@@ -599,7 +600,7 @@ export async function importTickets(given?: string) {
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const inProject = mayBe
 		.map((path) => (isInside(startRoot, path) ? relativeTo(startRoot, path) : path).split("\\").join("/"))
-		.filter((path) => exported.test(path) && notProjectJson(joinPath(startRoot, path)) && !canonical(joinPath(startRoot, path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|schema)\//.test(path));
+		.filter((path) => exported.test(path) && notProjectJson(joinPath(startRoot, path)) && !canonical(joinPath(startRoot, path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|registries|schema)\//.test(path));
 	const called = (path: string) => (path === inFolder ? 2 : /jira|export|ticket|issue|backlog/i.test(baseName(path)) ? 1 : 0);
 	const files = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])].sort((a, b) => called(b) - called(a) || a.localeCompare(b));
 	if (given && isInside(startRoot, given)) typed = relativeTo(startRoot, given).split("\\").join("/");
@@ -680,7 +681,10 @@ export async function importTickets(given?: string) {
 	const here = before.filter((was) => was !== null).length;
 	const newCount = read.tickets.length - here;
 	let useFolders = false;
-	if (newCount > 0) {
+	// New tickets lie as those that are here do. A project that has none yet is asked once.
+	const form = formOfTickets(freshDocs.filter((d) => d.exists && d.group === "tickets" && d.ticket && !isCatalog(d)));
+	if (newCount > 0 && form) useFolders = form === "folders";
+	else if (newCount > 0) {
 		const SINGLE = "Import as single files";
 		const FOLDERS = "Import as ticket folders";
 		const said = `${read.tickets.length} ${read.tickets.length === 1 ? "ticket" : "tickets"} in ${typed}${here ? `: ${newCount} new, ${here} already here` : ", all new"}.${here ? " What differs in those is shown to you next: nothing in them changes before you say so." : ""}`;
@@ -692,6 +696,8 @@ export async function importTickets(given?: string) {
 		existingByKey.get(ticket.key.toLowerCase()) ??
 		(useFolders ? joinPath(areaFolder("tickets"), ticket.key, `${ticket.key}.md`) : joinPath(areaFolder("tickets"), `${ticket.key}.md`));
 	const counts = { made: 0, updated: 0, same: 0, kept: 0, skipped: read.skipped, pulls: read.pulls };
+	/** The tickets taken that are finished with something open, each in a few words. */
+	const leftOpen: string[] = [];
 	let failed = 0;
 	const last = lastTakenIn();
 	/** Those whose signs are kept: what was taken, or answered with "Keep mine", is not asked about again until it changes there. */
@@ -756,8 +762,8 @@ export async function importTickets(given?: string) {
 		const named = [...unclosed];
 		notify(`Not compared, because the file's front matter is not closed (no closing ---): ${named.slice(0, 6).join(", ")}${named.length > 6 ? ` and ${named.length - 6} more` : ""}. Close it in the text.`, "error");
 	}
-	const told = () => notify(`${importSummary(counts)}${failed ? ` (${failed} failed)` : ""}`, "info", counts.made > 1 ? { label: "Show them", run: () => void import("./commands").then((all) => all.runCommand("docs")) } : undefined);
-	if (differ.length) return settleDifferences(differ, counts, told);
+	const told = () => notify(`${importSummary(counts)}${failed ? ` (${failed} failed)` : ""}${leftOpen.length ? ` ${leftOpen.join(" ")}` : ""}${importLeftOver(read, names || !(counts.made || counts.updated))}`, "info", counts.made > 1 ? { label: "Show them", run: () => void import("./commands").then((all) => all.runCommand("docs")) } : undefined);
+	if (differ.length) return settleDifferences(differ, counts, told, leftOpen);
 	if (counts.made || counts.same || !failed) told();
 	if (counts.made === 1 && read.tickets.length === 1) await openFile(destPath(read.tickets[0]!));
 }
@@ -791,7 +797,7 @@ function keepTakenIn(tickets: readonly { ticket: ImportedTicket; before?: string
  * review, to be taken or left; then the list is there again without it. Leaving the list keeps the rest as it is, and the
  * next import names them again; what was taken, or kept on purpose, it names only where the export has changed since.
  */
-async function settleDifferences(open: TicketDifference[], counts: { updated: number; kept: number }, told: () => void): Promise<void> {
+async function settleDifferences(open: TicketDifference[], counts: { updated: number; kept: number }, told: () => void, leftOpen: string[] = []): Promise<void> {
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
@@ -801,6 +807,7 @@ async function settleDifferences(open: TicketDifference[], counts: { updated: nu
 		await put(one.path, text, true);
 		one.settled(one.was);
 		counts.updated++;
+		if (one.merge.leftOpen) leftOpen.push(`${one.key} is ${one.merge.leftOpen}.`);
 	};
 	const plain = open.filter((one) => one.merge.fieldsOnly);
 	const picked = open.length
@@ -808,7 +815,7 @@ async function settleDifferences(open: TicketDifference[], counts: { updated: nu
 				title: open.length === 1 ? "One ticket here differs from the export" : `${open.length} tickets here differ from the export`,
 				placeholder: "Choose one to see its difference. Esc leaves the rest as they are.",
 				items: [
-					...open.map((one) => ({ label: `${one.key}: ${one.title}`, value: one, icon: "split-horizontal" as const, description: one.merge.changes.join("; "), keywords: `${one.key} ${one.title}` })),
+					...open.map((one) => ({ label: `${one.key}: ${one.title}`, value: one, icon: "split-horizontal" as const, description: `${one.merge.changes.join("; ")}${one.merge.leftOpen ? `; then ${one.merge.leftOpen}` : ""}`, keywords: `${one.key} ${one.title}` })),
 					// What these change is written whole in the list.
 					...(plain.length > 1
 						? [{ label: `Take the ${plain.length} where only fields differ`, value: "plain" as const, icon: "check" as const, description: plain.map((one) => one.key).join(", "), divide: true }]
@@ -818,7 +825,7 @@ async function settleDifferences(open: TicketDifference[], counts: { updated: nu
 			})
 		: null;
 	if (!still()) return;
-	const rest = (settled: readonly TicketDifference[]) => settleDifferences(open.filter((one) => !settled.includes(one)), counts, told);
+	const rest = (settled: readonly TicketDifference[]) => settleDifferences(open.filter((one) => !settled.includes(one)), counts, told, leftOpen);
 	if (!picked || picked === "mine") {
 		if (picked) for (const one of open) one.settled();
 		counts.kept += open.length;
@@ -850,7 +857,7 @@ async function settleDifferences(open: TicketDifference[], counts: { updated: nu
 		sides: { left: "Here", right: "With the export" },
 		acceptLabel: "Take",
 		rejectLabel: "Keep mine",
-		effect: "Take writes the right side into the ticket.",
+		effect: `Take writes the right side into the ticket${picked.merge.leftOpen ? `, which is then ${picked.merge.leftOpen}` : ""}.`,
 		leaveSays: "Keep mine leaves it, and it is not asked about again until the export says something new. Esc goes back to the list.",
 		onAccept: async (text) => {
 			await take(picked, text);
@@ -6613,10 +6620,6 @@ export async function renameTagAcrossWorkspace(oldTag: string): Promise<void> {
 /** Sets (or clears) the persisted workspace-level active ticket coordinating Agent, Git, Search, Docs, Graph & Explorer. */
 export async function setActiveTicket(key: string | null): Promise<void> {
 	if (!state.workspace) return;
-	if (isWorkspaceSettingsReadOnly()) {
-		notify("Cannot change the active ticket because workspace settings are read-only.", "error");
-		return;
-	}
 	const startRoot = state.workspace.root;
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();

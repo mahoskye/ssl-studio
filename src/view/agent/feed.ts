@@ -16,7 +16,12 @@ export type FeedRow =
 	| { id: string; kind: "entry"; entry: Entry }
 	/** `live`: the agent is still at it, and the last of them is what it does now. */
 	| { id: string; kind: "looked"; steps: Entry[]; live: boolean }
-	| { id: string; kind: "thought"; thoughts: string[]; live: boolean };
+	| { id: string; kind: "thought"; thoughts: string[]; live: boolean }
+	/** More files than can be taken in at a glance. They stand by name in the list over the question box as well. */
+	| { id: string; kind: "changed"; steps: Entry[] };
+
+/** How many files of one stretch have a line each. More of them would bury the answer they belong to. */
+const MOST_CHANGED = 3;
 
 const written = (entry: Entry) => entry.role === "agent" && Boolean(entry.text.trim() || (!entry.streaming && !entry.reasoning?.trim()));
 /** Whether an entry belongs to the stretch of work it stands in. What was asked, answered or went wrong ends one. */
@@ -38,7 +43,8 @@ export function feedOf(entries: readonly Entry[], busy: boolean): FeedRow[] {
 	const close = (last: boolean) => {
 		if (thoughts.length) rows.push({ id: `thought:${first}`, kind: "thought", thoughts, live: thinking });
 		if (looked.length) rows.push({ id: `looked:${looked[0]!.id}`, kind: "looked", steps: looked, live: busy && last && looking });
-		for (const entry of changed) rows.push({ id: `entry:${entry.id}`, kind: "entry", entry });
+		if (changed.length > MOST_CHANGED) rows.push({ id: `changed:${changed[0]!.id}`, kind: "changed", steps: changed });
+		else for (const entry of changed) rows.push({ id: `entry:${entry.id}`, kind: "entry", entry });
 		[thoughts, looked, changed, first, thinking, looking] = [[], [], [], 0, false, false];
 	};
 	for (const entry of entries) {
@@ -89,4 +95,12 @@ export function lookedSaid(steps: readonly Pick<Entry, "role" | "meta" | "text">
 		.filter(Boolean)
 		.join(", ");
 	return said.charAt(0).toUpperCase() + said.slice(1);
+}
+
+/** What a run of changes comes to: "Changed 11 files, created 3", and the lines that came and went. */
+export function changedSaid(steps: readonly Pick<Entry, "text">[]): { said: string; added: number; removed: number } {
+	const created = steps.filter((step) => step.text.startsWith("Created ")).length;
+	const changed = steps.length - created;
+	const sum = (count: RegExp) => steps.reduce((all, step) => all + Number(count.exec(step.text)?.[1] ?? 0), 0);
+	return { said: changed && created ? `Changed ${files(changed)}, created ${created}` : `${changed ? "Changed" : "Created"} ${files(steps.length)}`, added: sum(/ \+(\d+)/), removed: sum(/ −(\d+)/) };
 }

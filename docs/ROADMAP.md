@@ -1089,10 +1089,6 @@ Wanted, and not begun:
   ([ADR 0022](adr/0022-source-control-is-the-users-own-git.md)); an account
   in the app would add to that and not replace it.
 
-- **The other side of a binary file in conflict (2026-12-25).** git leaves our
-  side in the folder. To take the other one needs `git checkout --theirs` in the
-  terminal today; the row in Merge Changes could offer both sides.
-
 - **Document export to Confluence and PDF (2026-11-22).** Convert project
   documents across their formats (Markdown notes, tickets, specs, CSV
   registries, plans/flowcharts, and schema files) into Confluence-ready

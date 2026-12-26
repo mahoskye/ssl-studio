@@ -33,7 +33,7 @@ Working Documents, Tickets & Exports turns a STARLIMS project folder into a stru
 | `REQ-05` | Ticket bundles | Flat, bundle folder, sibling folder, and grouped tickets hide companion files (ADR 0030). |
 | `REQ-06` | Ticket work | Work nests specs, plans, plan docs, and sub-tickets; folds done and archived tickets (ADR 0033). |
 | `REQ-07` | Ticket actions | Create, sub-ticket, clone, split, link, rename, archive, unarchive, trash, and closeout flows. |
-| `REQ-08` | Active ticket | Persisted `activeTicket` and `ticketAtHand()` coordinate Docs, Agent, Git, Search, and Graph. |
+| `REQ-08` | Active ticket | `activeTicket` (kept on this computer) and `ticketAtHand()` steer Docs, Agent, Git, Search, and Graph. |
 | `REQ-09` | Ticket import | Import Jira CSV/JSON & 5 others; what differs in a ticket here is shown, taken or kept (ADR 0066). |
 | `REQ-10` | Manual catalogs | `INDEX.md` never auto-rewrites; stale flags offer manual Update or Agent diff prompt (ADR 0031). |
 | `REQ-11` | Folder catalogs | Optional `docs`/`code`/`tests` catalogs start explicitly, skip `.`/aliases, cap 1000 (ADR 0026). |
@@ -194,7 +194,15 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | 2026-12-25 | REQ-09 again | Three-way | What an export said last is remembered as signs, so work done here is not undone. |
 | 2026-12-25 | REQ-09 `Esc` | Kept as mine | Only the button settles a ticket; `Esc` goes back to the list. |
 | 2026-12-25 | REQ-01 panel | + and … | "+" makes new documents; import, export and catalogs are under "…". |
+| 2026-12-25 | REQ-08 ticket | Not in settings | It is one person's and kept on this computer: no change to commit (ADR 0087). |
 | 2026-12-25 | REQ-14 tables | Not on tickets | A ticket is in somebody else's words; the shape of its tables is not corrected. |
+| 2026-12-25 | REQ-09 comments | Dropped unsaid | A cell that does not say who and when comes in whole (ADR 0089). |
+| 2026-12-25 | REQ-09 columns | Dropped unsaid | A column that holds something and is not read is named after the import (ADR 0089). |
+| 2026-12-25 | REQ-09 form | Asked each time | New tickets are folders or files as those here are; only a project without any is asked. |
+| 2026-12-25 | REQ-09 finished | Open unsaid | A finished ticket with an open criterion is named in the list, the review and after taking. |
+| 2026-12-25 | REQ-02 rows | Counts of nothing | A title has the room: `0/5`, no files and "waiting" are in the tooltip; "1 open" shows. |
+| 2026-12-25 | REQ-02 registries | One folder | Tables in the project's own `registry` or `registries` folder are listed too. |
+| 2026-12-25 | REQ-01 setup | Usual names | The folders that are there are taken and named; no second tests folder is made. |
 
 ---
 

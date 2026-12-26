@@ -373,6 +373,62 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		return run;
 	};
 
+	/** A file is written over by git, or goes: its text as it was is kept in its local history first. */
+	const writtenOver = async (path: string, what: string, step: (git: Git, full: string, followed: boolean, guard: () => void) => Promise<void>): Promise<void> => {
+		const ws = need();
+		const full = ws.assertWritable(path, "discard");
+		rejectRoot(ws, full, "discard");
+		const owner = ws.ownerOf(full);
+		const g = requireGitForFolder(ws, owner);
+		const blocker = await findReadOnlyBlockerForRepo(ws, g, owner);
+		if (blocker) throw new Error(readOnlyRepoMessage(blocker, what));
+		await ws.alone(
+			full,
+			async () => {
+				if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(owner.path)) {
+					throw new Error("Workspace closed or changed.");
+				}
+				ws.assertWritable(full, "discard");
+				rejectRoot(ws, full, "discard");
+				const blockerInside = await findReadOnlyBlockerForRepo(ws, g, owner);
+				if (blockerInside) throw new Error(readOnlyRepoMessage(blockerInside, what));
+				const followed = await g.follows(full);
+				let text: string | null = null;
+				try {
+					const now = await ws.read(full);
+					if (!now.binary) text = now.text;
+				} catch (e: any) {
+					if (followed && e?.code !== "ENOENT") throw new Error(copyNotKept(basename(full), String(e?.message ?? e)));
+				}
+				if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(owner.path)) {
+					throw new Error("Workspace closed or changed.");
+				}
+				ws.assertWritable(full, "discard");
+				let keptSnapshot = false;
+				if (text !== null) {
+					await historyFor(ws, full)
+						.keep(full, text, undefined, "discard")
+						.then(() => {
+							keptSnapshot = true;
+						})
+						.catch((e: any) => {
+							if (followed) throw new Error(copyNotKept(basename(full), String(e?.message ?? e)));
+						});
+				}
+				try {
+					await step(g, full, followed, () => assertRepoMutableSync(ws, g, owner, what));
+				} catch (discardErr) {
+					if (keptSnapshot) emitPeerHistoryChanged(ws, full);
+					throw discardErr;
+				}
+				emitPeerFileChanged(ws, full);
+				emitPeerGitChanged(ws, { repoRoot: owner.path, diskChanged: true, path: full });
+				if (keptSnapshot) emitPeerHistoryChanged(ws, full);
+			},
+			"discard",
+		);
+	};
+
 	const need = () => {
 		if (disposed || !workspace || workspace.closed) throw new Error("no workspace open");
 		return workspace;
@@ -1649,6 +1705,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.headSha();
 		},
+		gitFilesSince: async (ref, repoRoot) => {
+			need();
+			const { git } = await resolveRepoTarget(repoRoot);
+			return git.filesSince(ref);
+		},
 		gitRangeLog: async (from, to, limit, repoRoot) => {
 			if (disposed || !workspace || workspace.closed) return [];
 			const { git } = await resolveRepoTarget(repoRoot);
@@ -1791,6 +1852,18 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				emitPeerGitChanged(ws, { repoRoot: bucket.folder.path });
 			}
 		},
+		gitStageParts: async (path, parts) => {
+			const ws = need();
+			const what = parts.unstage ? "unstage changes" : "stage changes";
+			const full = ws.assertWritable(path);
+			rejectRoot(ws, full, parts.unstage ? "unstage" : "stage");
+			const owner = ws.ownerOf(full);
+			const g = requireGitForFolder(ws, owner);
+			const blocker = await findReadOnlyBlockerForRepo(ws, g, owner);
+			if (blocker) throw new Error(readOnlyRepoMessage(blocker, what));
+			await g.stageParts(full, parts, () => assertRepoMutableSync(ws, g, owner, what));
+			emitPeerGitChanged(ws, { repoRoot: owner.path });
+		},
 		gitCommit: async (message, repoRoot) => {
 			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
 			const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
@@ -1801,65 +1874,17 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		},
 		// A discard and a trash wait for a save of the file that is under way, and the saves asked for after them
 		// wait in turn: thrown away in the middle of a save, the file would have come back.
-		gitDiscard: async (path) => {
-			const ws = need();
-			const full = ws.assertWritable(path, "discard");
-			rejectRoot(ws, full, "discard");
-			const owner = ws.ownerOf(full);
-			const g = requireGitForFolder(ws, owner);
-			const blocker = await findReadOnlyBlockerForRepo(ws, g, owner);
-			if (blocker) throw new Error(readOnlyRepoMessage(blocker, "discard changes"));
-			await ws.alone(
-				full,
-				async () => {
-					if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(owner.path)) {
-						throw new Error("Workspace closed or changed.");
-					}
-					ws.assertWritable(full, "discard");
-					rejectRoot(ws, full, "discard");
-					const blockerInside = await findReadOnlyBlockerForRepo(ws, g, owner);
-					if (blockerInside) throw new Error(readOnlyRepoMessage(blockerInside, "discard changes"));
-					const followed = await g.follows(full);
-					let text: string | null = null;
-					try {
-						const now = await ws.read(full);
-						if (!now.binary) text = now.text;
-					} catch (e: any) {
-						if (followed && e?.code !== "ENOENT") throw new Error(copyNotKept(basename(full), String(e?.message ?? e)));
-					}
-					if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(owner.path)) {
-						throw new Error("Workspace closed or changed.");
-					}
-					ws.assertWritable(full, "discard");
-					let keptSnapshot = false;
-					if (text !== null) {
-						await historyFor(ws, full)
-							.keep(full, text, undefined, "discard")
-							.then(() => {
-								keptSnapshot = true;
-							})
-							.catch((e: any) => {
-								if (followed) throw new Error(copyNotKept(basename(full), String(e?.message ?? e)));
-							});
-					}
-					try {
-						if (followed) {
-							await g.discard(full, () => assertRepoMutableSync(ws, g, owner, "discard changes"));
-						} else {
-							assertRepoMutableSync(ws, g, owner, "discard changes");
-							await host.trash(full);
-						}
-					} catch (discardErr) {
-						if (keptSnapshot) emitPeerHistoryChanged(ws, full);
-						throw discardErr;
-					}
-					emitPeerFileChanged(ws, full);
-					emitPeerGitChanged(ws, { repoRoot: owner.path, diskChanged: true, path: full });
-					if (keptSnapshot) emitPeerHistoryChanged(ws, full);
-				},
-				"discard",
-			);
+		gitDiscard: (path) =>
+			writtenOver(path, "discard changes", async (git, full, followed, guard) => {
+				if (followed) return git.discard(full, guard);
+				guard();
+				await host.trash(full);
+			}),
+		gitSides: async (path) => {
+			const { git, full } = await resolveGitForPath(need(), path);
+			return git.sides(full);
 		},
+		gitTakeSide: (path, side) => writtenOver(path, "settle a conflict", (git, full, _followed, guard) => git.takeSide(full, side, guard)),
 		trash: async (path) => {
 			const ws = need();
 			const full = ws.assertWritable(path, "trash");

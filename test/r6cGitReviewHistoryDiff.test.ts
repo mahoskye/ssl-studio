@@ -367,11 +367,13 @@ describe("Round 6B frontend repair regression guards", () => {
 		expect(src).toContain("if (file.from && (!root || isInside(root, file.from))) add(file.from)");
 		expect(src).toContain("statusRoot = undefined;");
 		expect(src).toContain("if (statusRoot !== root) setStatus(undefined);");
-		expect(src).toContain("if (open?.binary) return notify");
+		// The reason there is nothing to compare is given back, and said where the change was asked for.
+		expect(src).toContain("if (open?.binary) return `${name} is not text");
+		expect(src).toContain('if (typeof shown === "string") return notify(shown);');
 		expect(src).toContain("const req = ++showingChange");
 		expect(src).toContain("await revert(canon)");
 		expect(src).toContain("historyChanged.fire(canon)");
-		expect(src).toContain("if (!onDisk) {\n\t\tfileRemoved(file.path);");
+		expect(src).toContain("if (!onDisk) {\n\t\tfileRemoved(path);");
 		// Unsaved-changes toast must be inside the .then() success callback, not after the promise settles.
 		const stageBlock = src.slice(src.indexOf("export async function stage("), src.indexOf("export function unstagePaths("));
 		expect(stageBlock).toContain(".then(\n\t\tasync () => {");

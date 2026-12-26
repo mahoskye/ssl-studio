@@ -10,11 +10,11 @@ import { SearchQuery } from "@codemirror/search";
 import { EditorState } from "@codemirror/state";
 import { createEffect, createRoot, createSignal, flush, mapArray } from "solid-js";
 import { continuesItem } from "../src/shared/listIndent";
-import { statusChoices, statusSaid } from "../src/shared/projectDocs";
+import { formOfTickets, rowTally, statusChoices, statusSaid } from "../src/shared/projectDocs";
 import type { DocFile } from "../src/shared/protocol";
 import { parseCreateTables, sqlTablesToMarkdown } from "../src/shared/sqlSchema";
 import { extractTags } from "../src/shared/tags";
-import { isTicketExport, ticketsFromTable } from "../src/shared/ticketImport";
+import { importLeftOver, isTicketExport, ticketsFromTable } from "../src/shared/ticketImport";
 import { parseCsv } from "../src/shared/csv";
 import { commonestTickets, ticketsForFile, ticketsToOffer, workLinkOf } from "../src/shared/workContext";
 import { computeMinimalTextChange, placeAfter } from "../src/view/panels/markdownBridge";
@@ -22,7 +22,7 @@ import { workList } from "../src/shared/workList";
 import { questionParts } from "../src/view/agent/feed";
 import { listener } from "../src/view/agent/listener";
 import { matchCount, sameMatch } from "../src/view/editor/cmFindPanel";
-import { changeSize } from "../src/view/editor/reviewFlow";
+import { changeSize, firstChangeIn, levelHeights } from "../src/view/editor/reviewFlow";
 import { clipFollows, clipItems, countSaid, outermost, pastedFromOutside } from "../src/view/panels/explorerMoves";
 import { questionAndRest } from "../src/shared/contextMenu";
 import { rowPick } from "../src/view/panels/rowPick";
@@ -117,36 +117,61 @@ describe("a list item written over several lines", () => {
 
 describe("an agent that is done and goes on asking", () => {
 	const read = { name: "read", args: { path: "src/a.ssl" } } as const;
+	const edit = { name: "edit", args: { path: "src/a.ssl" } } as const;
+	const other = (i: number) => ({ name: "read", args: { path: `src/${i}.ssl` } }) as const;
 	const answer = { text: "1 :PROCEDURE A;" };
-	test("is told that it asked before, and its turn is ended after ten times", () => {
+	/** A turn as the editor runs it: a call is refused, or carried out and heard. */
+	const turn = () => {
 		const ended: string[] = [];
-		const hear = listener((why) => ended.push(why));
-		expect(hear(read, answer).text).toBe(answer.text);
-		expect(hear(read, answer).text).toContain("You asked this before");
-		for (let i = 0; i < 8; i++) hear(read, answer);
+		const { refusal, hear } = listener((why) => ended.push(why));
+		return { ended, call: (call: Parameters<typeof hear>[0], told: Parameters<typeof hear>[1]) => refusal(call) ?? hear(call, told) };
+	};
+
+	test("is told that it asked before, then gets no answer any more, then has to answer itself", () => {
+		const { ended, call } = turn();
+		call(edit, { text: "Changed." });
+		expect(call(read, answer)).toEqual(answer);
+		expect(call(read, answer).text).toStartWith(`${answer.text}\n\n(You asked this before`);
+		const third = call(read, answer).text;
+		expect(third).toStartWith("You have asked this three times");
+		expect(third).not.toContain(answer.text);
+		expect(call(read, answer).text).toContain("Answer the user now");
+		// It is not carried out any more either, whatever is asked.
+		expect(call(other(1), { text: "news" }).text).toContain("Answer the user now");
+		expect(call(other(2), { text: "news" }).text).toContain("Answer the user now");
 		expect(ended).toEqual([]);
-		hear(read, answer);
+		call(other(3), { text: "news" });
 		expect(ended).toHaveLength(1);
 	});
 	test("a change starts the count anew, and another answer is news", () => {
-		const ended: string[] = [];
-		const hear = listener((why) => ended.push(why));
+		const { ended, call } = turn();
 		for (let i = 0; i < 40; i++) {
-			hear(read, answer);
-			hear({ name: "edit", args: { path: "src/a.ssl" } }, { text: "Done." });
-			expect(hear(read, { text: `${i}` }).text).toBe(`${i}`);
+			call(read, answer);
+			call(edit, { text: "Done." });
+			expect(call(read, { text: `${i}` }).text).toBe(`${i}`);
 		}
 		expect(ended).toEqual([]);
 	});
-	test("one that looks at many things and comes back to one of them goes on", () => {
-		const ended: string[] = [];
-		const hear = listener((why) => ended.push(why));
-		for (let i = 0; i < 40; i++) {
-			hear({ name: "read", args: { path: `src/${i}.ssl` } }, { text: `${i}` });
-			hear({ name: "read", args: { path: `src/${i}b.ssl` } }, { text: `${i}` });
-			hear(read, answer);
-		}
+	test("a change is made even when nothing is looked up any more, and it goes on from there", () => {
+		const { ended, call } = turn();
+		for (let i = 0; i < 5; i++) call(read, answer);
+		expect(call(other(1), { text: "news" }).failed).toBe(true);
+		expect(call(edit, { text: "Changed." })).toEqual({ text: "Changed." });
+		expect(call(other(1), { text: "news" })).toEqual({ text: "news" });
 		expect(ended).toEqual([]);
+	});
+	test("one that has changed nothing yet may look at 136 things and come back to a few", () => {
+		const { ended, call } = turn();
+		for (let i = 0; i < 136; i++) expect(call(other(i), { text: `${i}` }).failed).toBeUndefined();
+		for (let i = 0; i < 7; i++) expect(call(other(i), { text: `${i}` }).failed).toBeUndefined();
+		expect(ended).toEqual([]);
+	});
+	test("one that is done and looks at one new thing after another is asked to answer too", () => {
+		const { call } = turn();
+		call(edit, { text: "Changed." });
+		const told = Array.from({ length: 80 }, (_, i) => call(other(i), { text: `${i}` }));
+		expect(told[78]!.failed).toBeUndefined();
+		expect(told[79]!.text).toContain("Answer the user now");
 	});
 });
 
@@ -432,5 +457,64 @@ describe("the second day's findings, on text", () => {
 		expect(sameMatch("", "due", "due, and due")).toBe(0);
 		expect(sameMatch("**due**, and ", "due", "due, and due")).toBe(9);
 		expect(sameMatch("", "gone", "due")).toBe(-1);
+	});
+});
+
+describe("the third day's findings, in tickets and documents", () => {
+	test("columns of an export that hold something and are not read are named, and those left out on purpose are not", () => {
+		const read = ticketsFromTable(
+			parseCsv("Issue key,Summary,Assignee,Created,Custom field (Test site),Sprint goal,Environment,Comment\nBIL-1,Pad the numbers,Someone,2026-12-01,North,,High,Ask first\nBIL-2,Other,,,,,,\n"),
+		);
+		// "Sprint goal" holds nothing.
+		expect(read.unread).toEqual(["Test site", "Environment"]);
+		expect(read.asTheyStand).toBe(1);
+		expect(importLeftOver(read)).toBe(" Not taken in: the columns Test site, Environment. A comment without a day came in as it stands, and may name somebody.");
+		// Who asked for the names is not warned of one.
+		expect(importLeftOver({ asTheyStand: 2 }, true)).toBe("");
+		expect(importLeftOver({ unread: ["a", "b", "c", "d", "e", "f", "g"] })).toBe(" Not taken in: the columns a, b, c, d, e and 2 more.");
+		expect(importLeftOver({})).toBe("");
+		expect(ticketsFromTable(parseCsv("Issue key,Summary,Reporter,Votes\nBIL-1,Pad,Someone,3\n"))).toEqual({ tickets: [expect.objectContaining({ key: "BIL-1" })], skipped: 0 });
+	});
+	test("a review opens at the front matter where that changed, else at the first block that did", () => {
+		const rows = [{ kind: "same" }, { kind: "same" }, { kind: "modified" }];
+		expect(firstChangeIn(true, rows)).toBe("fm");
+		// With the changed sections only, there may be no block at all.
+		expect(firstChangeIn(true, [])).toBe("fm");
+		expect(firstChangeIn(false, rows)).toBe("2");
+		expect(firstChangeIn(false, rows.slice(0, 2))).toBe("");
+	});
+	test("what was added on one side has as much room across from it, so that both stay level", () => {
+		const block = (height: number, under = 4) => ({ height, under });
+		expect(levelHeights([block(40), block(28, 0), block(60)], [block(40), block(90), block(44)])).toEqual([
+			{ left: 0, right: 0 },
+			{ left: 94, right: 0 },
+			{ left: 0, right: 60 },
+		]);
+	});
+	test("new tickets lie as those that are there do, and only a project without any is asked", () => {
+		const [folder, file] = [{ ticketFolder: "/ws/docs/tickets/BIL-1" }, {}];
+		expect(formOfTickets([])).toBeNull();
+		expect(formOfTickets([folder, folder, file])).toBe("folders");
+		expect(formOfTickets([file, file, folder])).toBe("files");
+	});
+	test("a ticket's row says how far it is only once there is something to say", () => {
+		const row = (status: string, done: number, total: number) => rowTally({ status, tasks: { done, total } });
+		expect(row("To Do", 0, 5)).toBeNull();
+		expect(row("To Do", 2, 5)).toEqual({ text: "2/5", open: false });
+		expect(row("In Progress", 0, 5)).toEqual({ text: "0/5", open: false });
+		expect(row("Done", 5, 5)).toBeNull();
+		expect(row("Done", 4, 5)).toEqual({ text: "1 open", open: true });
+		expect(row("Dropped", 1, 5)).toBeNull();
+		expect(rowTally({ status: "Done" })).toBeNull();
+	});
+	test("a document in a folder that another one links to is not forgotten", () => {
+		const doc = (name: string): DocFile => ({ path: `/ws/docs/${name}`, name, group: "docs", exists: true, title: name });
+		const files = [doc("decisions/0001-units.md"), doc("decisions/old/0000-first.md"), doc("guide.md"), doc("notes/a.md")];
+		const forgotten = (...links: string[]) => orphanDocChecks(files, new Set(links), { root: "/ws" }).map((each) => each.path.slice("/ws/docs/".length));
+		expect(forgotten()).toHaveLength(4);
+		expect(forgotten("/ws/docs/decisions/")).toEqual(["guide.md", "notes/a.md"]);
+		// The docs folder itself, linked, leads to what lies in it and not to everything below.
+		expect(forgotten("/ws/docs")).toEqual(["decisions/0001-units.md", "decisions/old/0000-first.md", "notes/a.md"]);
+		expect(forgotten("/ws/docs/dec")).toHaveLength(4);
 	});
 });

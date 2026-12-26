@@ -1,0 +1,37 @@
+// What a move of the cursor does to what was typed before it (ADR 0090).
+//
+// The editor ends a step of its undo when a key or a click moves the cursor, and not when the cursor is put somewhere: by
+// "Go to Line", the outline, a found word, a file opened at a line. Text typed before such a jump and after it was then
+// one step, and one Ctrl+Z took both back, one of them out of sight.
+//
+// Leaving a line is also when the indentation goes that the editor put on it and nobody wrote after. The editor takes it
+// away with the next key typed; one who goes up and saves instead saved a line of nothing but a tab.
+import { monaco } from "./monaco";
+
+/**
+ * What the editor keeps to itself: the lines it indented in the last edit and that hold nothing else. It empties them with
+ * the next one. Not in the published types; without it the lines stay as they are, as before.
+ */
+type OwnIndents = { _trimAutoWhitespaceLines?: number[] | null };
+
+/** Empties the lines that hold only the editor's own indentation, now that no cursor is on them, as part of the step that put it there. */
+export function emptyOwnIndents(model: monaco.editor.ITextModel, cursorLines: readonly number[]) {
+	const own = (model as OwnIndents)._trimAutoWhitespaceLines;
+	const left = (own ?? []).filter((line) => line <= model.getLineCount() && !cursorLines.includes(line) && /^[ \t]+$/.test(model.getLineContent(line)));
+	if (!left.length) return;
+	(model as OwnIndents)._trimAutoWhitespaceLines = null;
+	// The key that moved the cursor has ended the step already. A step of its own would be a Ctrl+Z that does nothing one sees.
+	model.popStackElement();
+	model.pushEditOperations(null, left.map((line) => ({ range: new monaco.Range(line, 1, line, model.getLineMaxColumn(line)), text: "" })), () => null);
+}
+
+export function installUndoStops(editor: monaco.editor.IStandaloneCodeEditor, unsaved: () => boolean): monaco.IDisposable {
+	return editor.onDidChangeCursorSelection((e) => {
+		const model = editor.getModel();
+		// The cursor that goes along with typing, or with an undo, is no move.
+		if (!model || e.modelVersionId !== e.oldModelVersionId) return;
+		// Not in a file that was just saved: a look at another line would make it unsaved again. The next key does it there.
+		if (unsaved()) emptyOwnIndents(model, [e.selection, ...e.secondarySelections].flatMap((s) => [s.startLineNumber, s.endLineNumber]));
+		model.pushStackElement();
+	});
+}

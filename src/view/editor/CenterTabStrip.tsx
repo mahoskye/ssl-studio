@@ -52,6 +52,17 @@ export function attachTabStripResizeObserver(el: HTMLElement | undefined, onResi
 	return ro;
 }
 
+/** Keeps the tab in front in sight when what is in the strip changes: another tab beside it, or a longer name on it. */
+export function useFrontTabInSight(what: () => string, host: () => HTMLElement | undefined, after: () => void): void {
+	createEffect(what, () => {
+		// Once the tabs are drawn.
+		queueMicrotask(() => {
+			host()?.querySelector<HTMLElement>(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+			after();
+		});
+	});
+}
+
 /** Close-tab entry in `CenterTabStrip` context menus reflecting active `close` keybindings and platform (`C3-13`). */
 export function centerTabCloseMenuEntry(overrides = state.settings.keys): { label: string; value: string; keys?: string } {
 	const keys = shellKeysLabel("close", overrides);
@@ -113,12 +124,7 @@ export function CenterTabStrip(props: {
 			middleClose.dispose();
 		};
 	});
-	createEffect(
-		() => group().tabs.length,
-		() => {
-			queueMicrotask(updateTabOverflow);
-		},
-	);
+	useFrontTabInSight(() => [...labels().values(), props.title].join("\0"), () => tabsHost, updateTabOverflow);
 
 	const reviewedTargetPath = (): string | null => reviewedTargetPathFor(review(), state.workspace?.root);
 

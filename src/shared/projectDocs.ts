@@ -356,6 +356,24 @@ export function progressShort(file: Pick<DocFile, "rows" | "tally">): string {
 	return `${done}/${file.tally.total}`;
 }
 
+/** How the tickets that are here lie: each in a folder of its own, or each a single file; what most of them do. Null where there is none. */
+export function formOfTickets(tickets: readonly Pick<DocFile, "ticketFolder">[]): "folders" | "files" | null {
+	if (!tickets.length) return null;
+	return tickets.filter((ticket) => ticket.ticketFolder).length * 2 >= tickets.length ? "folders" : "files";
+}
+
+/**
+ * What the row of a ticket or a spec says of its list beside its title, which is what the row is for: how far it has
+ * come once something is ticked or it is under way, and what is open in one that is finished. A list nobody has begun,
+ * and one that is done with its ticket, say nothing.
+ */
+export function rowTally(file: Pick<DocFile, "tasks" | "status">): { text: string; open: boolean } | null {
+	const { done, total } = file.tasks ?? { done: 0, total: 0 };
+	const tone = toneOf(file.status);
+	if (tone === "done") return done < total ? { text: `${total - done} open`, open: true } : null;
+	return total && tone !== "off" && (done || tone === "active") ? { text: `${done}/${total}`, open: false } : null;
+}
+
 /** Whether a file is its folder's catalog. */
 export const isCatalog = (file: Pick<DocFile, "name">) => baseName(file.name).toLowerCase() === CATALOG_FILE.toLowerCase();
 
@@ -425,7 +443,7 @@ export function catalogItems(area: Exclude<CatalogArea, FileArea>, files: readon
 	/** What lies under the schema folder, where that is inside the docs folder, is the schema's to list, not the docs'. */
 	const schemas = (file: DocFile) => area === "docs" && Boolean(folders.schema) && folders.schema !== folder && isInside(folders.schema, file.path);
 	const listed = files
-		.filter((file) => file.group === AREA_GROUP[area] && file.exists && !isCatalog(file) && !schemas(file))
+		.filter((file) => file.group === AREA_GROUP[area] && file.exists && !file.outside && !isCatalog(file) && !schemas(file))
 		.map((file, at) => ({ file, at }))
 		.sort((a, b) => order(a.file) - order(b.file) || (area === "schema" ? schemaBefore(a.file, b.file) : area === "docs" ? byName(docsSection(a.file), docsSection(b.file)) : 0) || a.at - b.at)
 		.map(({ file }): CatalogItem => {

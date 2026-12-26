@@ -72,15 +72,18 @@ describe("Round 4C — htmlComments.ts linear scanner & prose protection", () =>
 	});
 
 	test("handles adversarial repeated comments in linear time (no ReDoS)", () => {
+		/** The quickest of five: what else the computer is at slows some of them, a slow scanner all. */
+		const quickest = (work: () => void) =>
+			Math.min(...Array.from({ length: 5 }, () => {
+				const t0 = performance.now();
+				work();
+				return performance.now() - t0;
+			}));
 		const payload = "<!---->".repeat(100) + "x";
-		const t0 = performance.now();
-		expect(isStandaloneHtmlComment(payload)).toBe(false);
-		expect(performance.now() - t0).toBeLessThan(5);
+		expect(quickest(() => expect(isStandaloneHtmlComment(payload)).toBe(false))).toBeLessThan(5);
 
 		const unclosed = "<!--".repeat(2000);
-		const t1 = performance.now();
-		expect(closedHtmlCommentSpans(unclosed)).toEqual([]);
-		expect(performance.now() - t1).toBeLessThan(20);
+		expect(quickest(() => expect(closedHtmlCommentSpans(unclosed)).toEqual([]))).toBeLessThan(20);
 	});
 });
 

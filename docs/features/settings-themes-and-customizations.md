@@ -156,6 +156,7 @@ Append-only log of changes from the initial design.
 | `2026-12-24` | Low-window profile | 81px settings list | Settings keep `210px`; under `760px` high the sample shrinks, or stands beside them from `860px` wide. |
 | `2026-12-25` | Explorer follows | No such setting | `explorerFollowsFile`, on: the tree opens to the file in front (ADR 0084). |
 | `2026-12-25` | Layout | Was a setting | Where the panels stand is no setting any more (ADR 0083). |
+| `2026-12-25` | Active ticket | In the project | Kept on this computer; it goes from a settings file that is written (ADR 0087). |
 
 ---
 

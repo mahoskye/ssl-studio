@@ -21,6 +21,8 @@ export type GitFile = {
 	repository?: true;
 	/** For a file in conflict: both sides have a text of it, and git put the two together with its marks between them. */
 	twoTexts?: true;
+	/** For a file in conflict that one side changed: the side that has removed it. */
+	gone?: "here" | "there";
 	/** For a file in conflict: none of those marks is left in it. It only has to be staged. */
 	settled?: true;
 };
@@ -57,6 +59,8 @@ const change = (letter: string): Change | null => LETTERS[letter] ?? null;
 
 /** The two letters of a conflict in which both sides have a text of the file: changed by both, or new in both. */
 const BOTH_HAVE_IT = new Set(["UU", "AA"]);
+/** The states of one that only one side still has: by git's two letters, ours first. */
+const GONE: Record<string, "here" | "there" | undefined> = { DU: "here", UA: "here", UD: "there", AU: "there" };
 
 /**
  * git's answer as a status. Lines it does not know are passed over: a newer git may say more. Whether git's marks
@@ -108,6 +112,7 @@ export function parseStatus(text: string): GitStatus {
 				staged: null,
 				unstaged: "conflict",
 				...(BOTH_HAVE_IT.has(parts[1]!) ? { twoTexts: true as const } : {}),
+				...(GONE[parts[1]!] ? { gone: GONE[parts[1]!] } : {}),
 				...(submodule ? { repository: true as const } : {}),
 			});
 		} else if (entry.startsWith("? ")) status.files.push({ path: entry.slice(2), staged: null, unstaged: "untracked" });
@@ -166,11 +171,17 @@ export function amendProblem(status: GitStatus | null, message: string, was: str
 	return message.trim() === was.trim() ? "Nothing to change yet: stage something, or change the message" : "";
 }
 
+/** What became of a file in conflict that has no marks of git in it, in a sentence. */
+export const conflictSaid = (file: GitFile): string =>
+	file.gone === "here" ? "Removed here, and changed in what is merged." : file.gone === "there" ? "Changed here, and removed in what is merged." : "Changed on both sides, and git cannot put the two together.";
+
 /** What can be done to a changed file from its row, by name. */
 export const GIT_ACTIONS = {
 	show: "Show the change",
 	open: "Open the file",
 	stage: "Stage",
+	acceptCurrent: "Accept current",
+	acceptIncoming: "Accept incoming",
 	unstage: "Unstage",
 	stash: "Stash…",
 	discard: "Discard changes…",
@@ -203,6 +214,8 @@ export function rowMenuEntries(file: GitFile, staged: boolean, inWorkspace = tru
 		...(deleted || ownRepo ? [] : [GIT_ACTIONS.open]),
 		...(ownRepo ? [] : (["separator"] as RowMenuEntry[])),
 		staged ? GIT_ACTIONS.unstage : GIT_ACTIONS.stage,
+		// Where git put its marks in, each place is settled in the text. Elsewhere one side is taken whole.
+		...(!staged && kind === "conflict" && !file.twoTexts && !ownRepo ? [GIT_ACTIONS.acceptCurrent, GIT_ACTIONS.acceptIncoming] : []),
 		...(staged || kind === "conflict" || ownRepo ? [] : [GIT_ACTIONS.stash]),
 		"separator",
 		{

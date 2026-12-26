@@ -59,3 +59,12 @@ None open.
   responsible for.** The note is the style guide's, by way of the server, and
   has no exception for tests.
   *Seen by: app, 2026-12-25.*
+- **A tab stays on an empty line that is saved with the cursor on it.** Enter indents the
+  next line, and leaving the line takes the indent away again, but saving before
+  leaving it writes the tab. VS Code does the same unless told to trim.
+  *Seen by: app, 2026-12-25.*
+- **A call to a procedure that no longer exists is told of only in an open file.** After
+  a split or a rename by hand, callers in closed scripts are in Problems nowhere, and
+  neither is a class field that is gone. To be asked of `starlims-lsp`: diagnostics for the
+  workspace's closed files, and for undeclared fields.
+  *Seen by: app, 2026-12-25.*

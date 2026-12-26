@@ -21,7 +21,7 @@ import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
 import { openComparison } from "../editor/Review";
 import { FileMark } from "../FileMark";
-import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, openConflict, refreshGit, remoteStepOf, repoForPath, savedForCommit, showChange, stage, unstage } from "../git";
+import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, openConflict, refreshGit, remoteStepOf, repoForPath, savedForCommit, showChange, stage, takeSide, unstage } from "../git";
 import { recall, remember } from "../graph/canvas";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
@@ -36,6 +36,9 @@ import {
 	folderRowMenuEntries,
 	folderTrailInRepo,
 	formatRelativeCommitTime,
+	graphHeightFrom,
+	GRAPH_MIN_H,
+	nextGraphHeight,
 	parseGitDecorations,
 	parseStoredGraphOpen,
 	parseStoredViewMode,
@@ -48,12 +51,14 @@ import {
 import { choose } from "../dialogs";
 import { chooseFromMenu } from "./RowMenu";
 import { rowPick } from "./rowPick";
+import { SectionSplitter } from "./SectionSplitter";
 import { IconButton, Row, Rows, type Point, type RowsApi } from "./Rows";
 
 const { show: SHOW, open: OPEN, stage: STAGE, unstage: UNSTAGE, stash: STASH, discard: DISCARD, trash: TRASH, copyPath: COPY_PATH, copyRelative: COPY_RELATIVE, copyName: COPY_NAME, showInExplorer: SHOW_EXPLORER } = GIT_ACTIONS;
 
 const VIEW_MODE_KEY = "git.viewMode";
 const GRAPH_OPEN_KEY = "git.graphOpen";
+const GRAPH_HEIGHT_KEY = "git.graphHeight";
 const REPOS_OPEN_KEY = "git.reposOpen";
 
 /** Per-repository commit message drafts (keyed by canonical repo root). Kept across panel hides and live folder edits. */
@@ -66,6 +71,8 @@ const [initializingRepos, setInitializingRepos] = createSignal<Set<string>>(new 
 const [treeView, setTreeView] = createSignal(parseStoredViewMode(recall(VIEW_MODE_KEY)) === "tree");
 /** Bottom Graph (recent local commits) accordion open state, persisted across reloads (defaults open). */
 const [graphOpen, setGraphOpen] = createSignal(parseStoredGraphOpen(recall(GRAPH_OPEN_KEY)));
+/** How high the Graph was dragged, in pixels; null while it has the share of the panel it begins with. */
+const [graphHeight, setGraphHeight] = createSignal(graphHeightFrom(recall(GRAPH_HEIGHT_KEY)));
 /** Top Source Control Repositories accordion open state in multi-root workspaces (defaults open). */
 const [reposOpen, setReposOpen] = createSignal(recall(REPOS_OPEN_KEY) !== "false");
 /** The last commit a repository's box is changing instead of making a new one, by canonical repo root. */
@@ -497,6 +504,21 @@ export function GitPanel() {
 		remember(GRAPH_OPEN_KEY, next ? "true" : "false");
 	};
 
+	let graphEl: HTMLElement | undefined;
+	/** What the Graph and the changes above it have between them. */
+	const graphRoom = () => graphEl?.parentElement?.clientHeight ?? 0;
+	const dragGraph = (down: number) => {
+		const next = nextGraphHeight(graphEl?.offsetHeight ?? GRAPH_MIN_H, down, graphRoom());
+		setGraphHeight(next);
+		remember(GRAPH_HEIGHT_KEY, String(next));
+	};
+	const resetGraph = () => {
+		setGraphHeight(null);
+		remember(GRAPH_HEIGHT_KEY, "");
+	};
+	/** With no change to list above it the Graph has the whole panel, and there is nothing to divide. */
+	const graphAlone = () => !multiRepo() && !(currentStatus()?.files.length ?? 0);
+
 	const toggleReposOpen = () => {
 		const next = !reposOpen();
 		setReposOpen(next);
@@ -917,6 +939,8 @@ export function GitPanel() {
 		else if (action === SHOW) await showChange(file, false);
 		else if (action === STAGE) await stage([file]);
 		else if (action === UNSTAGE) await unstage([file], repoRoot || currentRepoRoot() || undefined);
+		else if (action === GIT_ACTIONS.acceptCurrent) await takeSide(file, "current");
+		else if (action === GIT_ACTIONS.acceptIncoming) await takeSide(file, "incoming");
 		else if (action === STASH) await runGitStashFiles([file.path], repoRoot || currentRepoRoot() || undefined);
 		else if (action === DISCARD || action === TRASH) await discard(file);
 		else if (action === COPY_PATH || action === COPY_RELATIVE || action === COPY_NAME) {
@@ -1278,6 +1302,7 @@ export function GitPanel() {
 				: { label: "Abort Merge…", ...locked, run: async () => void (await import("../commands")).gitAbortMergeForRepo(root || undefined) },
 			{ label: "Stash…", disabled: ro, why: ro ? "Read-only workspace folder" : undefined, run: () => void runGitStash(currentRepoRoot() || undefined) },
 			{ label: "Show Line Commit & Ticket (Blame)", run: () => void runGitCmd("git-blame-line") },
+			{ label: "Files Changed Since…", run: async () => void (await import("../commands")).gitFilesSinceCommand(root || undefined) },
 			"separator",
 			...(multiRepo() ? [{ label: "Show Repositories", checked: reposOpen(), run: toggleReposOpen }] : []),
 			{ label: "View as Tree", checked: treeView(), run: toggleViewMode },
@@ -2413,7 +2438,15 @@ export function GitPanel() {
 				</div>
 			</Show>
 			<Show when={currentStatus()}>
-				<section class={["git-accordion git-graph", { open: graphOpen(), tall: !multiRepo() && !(currentStatus()?.files.length ?? 0) }]} aria-label="Commit graph">
+				<Show when={graphOpen() && !graphAlone()}>
+					<SectionSplitter label="Height of the graph" value={graphHeight() ?? graphEl?.offsetHeight ?? GRAPH_MIN_H} min={GRAPH_MIN_H} max={Math.max(GRAPH_MIN_H, graphRoom())} onDrag={dragGraph} onReset={resetGraph} />
+				</Show>
+				<section
+					ref={(el) => (graphEl = el)}
+					class={["git-accordion git-graph", { open: graphOpen(), tall: graphAlone(), sized: graphHeight() !== null && !graphAlone() }]}
+					style={{ height: graphOpen() && !graphAlone() && graphHeight() !== null ? `${graphHeight()}px` : undefined }}
+					aria-label="Commit graph"
+				>
 					<div class="git-accordion-head">
 						<button
 							type="button"

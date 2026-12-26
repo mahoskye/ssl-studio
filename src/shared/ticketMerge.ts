@@ -3,7 +3,7 @@
 import { marked } from "marked";
 import { addToFrontMatterList, bodyOffset, frontMatter, many, one, withFrontMatter } from "./frontMatter";
 import { closedFences } from "./catalog";
-import { PROMPTS } from "./projectDocs";
+import { PROMPTS, toneOf } from "./projectDocs";
 import { criteriaOf, type ImportedTicket, type TicketComment } from "./ticketImport";
 
 export type TicketMerge = {
@@ -16,6 +16,8 @@ export type TicketMerge = {
 	unset: string[];
 	/** The file's front matter opens and is never closed: it takes no value. */
 	unclosed: boolean;
+	/** The ticket is finished once this is taken, and so many of its criteria are not ticked: a word on it, else "". */
+	leftOpen: string;
 };
 
 const squeezed = (text: string) => text.replace(/\s+/g, " ").trim();
@@ -89,14 +91,24 @@ function newComments(text: string, comments: readonly TicketComment[]): TicketCo
 	}
 	const fresh = new Set(comments);
 	const words = (comment: TicketComment) => squeezed(comment.text);
-	const take = (comment: TicketComment, at: number) => {
+	const take = (comment: TicketComment, at: number, lines = Infinity) => {
 		if (at < 0) return;
-		there.splice(at, 1);
+		// What stands under its last word may be a comment that has no time: that one is looked for below.
+		const [each] = there.splice(at, 1);
+		if (lines < each!.parts.length) there.push({ when: "", parts: each!.parts.slice(lines) });
 		fresh.delete(comment);
 	};
+	/** How many of the paragraphs, from the first, are the comment whole. */
+	const whole = (comment: TicketComment, parts: readonly string[]) => parts.findIndex((_, to) => parts.slice(0, to + 1).join(" ") === words(comment)) + 1;
+	const timeless = comments.some((comment) => !comment.when);
 	const timed = comments.filter((comment) => comment.when);
 	for (const comment of timed) take(comment, there.findIndex((each) => each.when === comment.when && each.parts.join(" ") === words(comment)));
-	for (const comment of timed) if (fresh.has(comment)) take(comment, there.findIndex((each) => each.when === comment.when));
+	if (timeless)
+		for (const comment of timed) {
+			const at = fresh.has(comment) ? there.findIndex((each) => each.when === comment.when && whole(comment, each.parts) > 0) : -1;
+			if (at >= 0) take(comment, at, whole(comment, there[at]!.parts));
+		}
+	for (const comment of timed) if (fresh.has(comment)) take(comment, there.findIndex((each) => each.when === comment.when), timeless ? 0 : Infinity);
 	for (const comment of comments) {
 		if (comment.when) continue;
 		for (const { parts } of there) {
@@ -200,6 +212,14 @@ function withCriteria(text: string, asked: string): { text: string; changed: num
 	return { text: now, changed: instead.size, added };
 }
 
+/** What a finished ticket has open under what done looks like, in a few words; "" where it is not finished or has nothing open. */
+function leftOpen(text: string): string {
+	const status = one(frontMatter(text).values.status);
+	const place = toneOf(status) === "done" ? section(text, DONE) : null;
+	const open = place ? tickable(text.slice(place.from, place.to)).filter((item) => item.raw.startsWith("[ ]", 2) && !UNASKED.test(item.words)).length : 0;
+	return open ? `${status}, with ${open === 1 ? "1 criterion" : `${open} criteria`} open` : "";
+}
+
 export function mergedTicket(was: string, ticket: ImportedTicket): TicketMerge {
 	const { values } = frontMatter(was);
 	const changes: string[] = [];
@@ -257,12 +277,14 @@ export function mergedTicket(was: string, ticket: ImportedTicket): TicketMerge {
 	const comments = newComments(now, ticket.comments ?? []);
 	if (comments.length) {
 		now = withComments(now, comments);
-		changes.push(comments.length === 1 ? "1 comment" : `${comments.length} comments`);
+		changes.push(comments.length === 1 ? "1 new comment" : `${comments.length} new comments`);
 		fieldsOnly = false;
 	}
 	// In the line endings the file has.
 	if (now !== was && was.includes("\r\n") && !/(?:^|[^\r])\n/.test(was)) now = now.replace(/\r?\n/g, "\r\n");
-	return { text: now, changes, fieldsOnly, unset, unclosed };
+	// Said where this brings it about: a state that finishes the ticket, or a criterion that is new or changed.
+	const tells = changes.some((change) => /^status: | criteri(?:on|a) (?:new|changed)$/.test(change));
+	return { text: now, changes, fieldsOnly, unset, unclosed, leftOpen: tells ? leftOpen(now) : "" };
 }
 
 /** A short sign of a text: another text has another, and what it said cannot be read from it. */

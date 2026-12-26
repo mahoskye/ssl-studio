@@ -373,7 +373,7 @@ const { canGo, goAlong, noteCursor, parseViewKey, resetNavigationTrail, useNavig
 const { graphFocusId, registerGraphBridge, setGraphFocusId, setGraphHas } = await import("../src/view/graph/graphBridge");
 const { anyMenuOpen, Modal, ROW_MENU_MODAL_KEYS, setFocusFallback } = await import("../src/view/modal");
 const { chooseFromMenu, createPointerTracker, RowMenu, rowMenuOpen, stepKeptMenuKey } = await import("../src/view/panels/RowMenu");
-const { attachTabStripResizeObserver, CenterTabStrip, centerTabCloseMenuEntry, nextTabStripIndex, reviewedTargetPathFor } = await import("../src/view/editor/CenterTabStrip");
+const { attachTabStripResizeObserver, CenterTabStrip, centerTabCloseMenuEntry, nextTabStripIndex, reviewedTargetPathFor, useFrontTabInSight } = await import("../src/view/editor/CenterTabStrip");
 const { buildGoverningMenuItems, editorGroupShortcutTooltips } = await import("../src/view/editor/EditorGroup");
 const { createPickerState, matchesDocType, Picker, QUICK_PICK_COMMAND_MODE, QuickPick, quickModeForCommand, symbolsFor } = await import("../src/view/QuickPick");
 const { isCurrentRecentWorkspace, Welcome } = await import("../src/view/Welcome");
@@ -1334,6 +1334,28 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 		expect(resizeObservers[resizeObservers.length - 1]!.targets.size).toBe(0);
 	});
 
+	test("[REQ-12] a tab that comes beside the one in front, or a longer name on it, leaves it in sight", async () => {
+		const host = new MockElement("div", "tabs");
+		const front = new MockElement("div", "tab active");
+		host.appendChild(front);
+		const [what, setWhat] = createSignal("a.ssl");
+		const dispose = createRoot((d) => {
+			useFrontTabInSight(what, () => host as any, () => {});
+			return d;
+		});
+		try {
+			flush();
+			await Promise.resolve();
+			const before = front.scrolledIntoView;
+			setWhat("a.ssl\0b.ssl");
+			flush();
+			await Promise.resolve();
+			expect(front.scrolledIntoView).toBe(before + 1);
+		} finally {
+			dispose();
+		}
+	});
+
 	test("[REQ-07][CTR-04][STATE-08] B4: Modal yields ArrowLeft/ArrowRight to kept RowMenu submenus and pointer tracker blocks still-pointer jumps", () => {
 		for (const k of ["Escape", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Enter", "Tab"]) {
 			expect(ROW_MENU_MODAL_KEYS).toContain(k);
@@ -1489,6 +1511,37 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 	});
 });
 
+describe("The same notice again", () => {
+	test("[REQ-16] a notice that says the same with other numbers takes the older one's place, and the bell keeps both", () => {
+		setState((s) => { s.messages = []; s.notices = []; });
+		flush();
+		notify("Cleared 1 cell (Ctrl+Z to undo).");
+		notify("Pasted 3 × 3 cells (Ctrl+Z to undo).");
+		notify("Cleared 1,204 cells (Ctrl+Z to undo).");
+		notify("Pasted 2 × 2 cells (Ctrl+Z to undo).");
+		notify("Replaced 1 match in 1 file.");
+		notify("Replaced 12 matches in 3 files.");
+		flush();
+		expect(snapshot(state).messages.map((m) => m.text)).toEqual(["Cleared 1,204 cells (Ctrl+Z to undo).", "Pasted 2 × 2 cells (Ctrl+Z to undo).", "Replaced 12 matches in 3 files."]);
+		expect(snapshot(state).notices.length).toBe(6);
+
+		// About another file or ticket, an error, or with something to press: each stays.
+		const apart = (...said: Parameters<typeof notify>[]) => {
+			setState((s) => { s.messages = []; });
+			flush();
+			for (const each of said) notify(...each);
+			flush();
+			return snapshot(state).messages.length;
+		};
+		expect(apart(["LIMS-12 is closed."], ["LIMS-13 is closed."])).toBe(2);
+		expect(apart(["“2 a.ssl” was renamed."], ["“3 a.ssl” was renamed."])).toBe(2);
+		expect(apart(["2 files could not be read.", "error"], ["3 files could not be read.", "error"])).toBe(2);
+		expect(apart(["2 files changed.", "info", { label: "Save all", run() {} }], ["3 files changed."])).toBe(2);
+		setState((s) => { s.messages = []; s.notices = []; });
+		flush();
+	});
+});
+
 describe("Toasts, Hidden MenuBar, MRU Tabs, Filter Funnel, Key Resolution & Error Recovery", () => {
 	test("[REQ-06][REQ-16][KNOB-04][KNOB-05][ERR-05][ERR-06][ERR-07] Toasts, hidden MenuBar F10 notice, RO layout sanitization, and RegionBoundary recovery", async () => {
 		setState((s) => { s.messages = []; });
@@ -1498,9 +1551,9 @@ describe("Toasts, Hidden MenuBar, MRU Tabs, Filter Funnel, Key Resolution & Erro
 		flush();
 		expect(snapshot(state).messages.filter((m) => m.text === "Duplicate notice").length).toBe(1);
 
-		for (let i = 1; i <= 7; i++) notify(`Msg ${i}`);
+		for (const word of ["one", "two", "three", "four", "five", "six", "seven"]) notify(`Msg ${word}`);
 		flush();
-		expect(snapshot(state).messages.length).toBeLessThanOrEqual(5);
+		expect(snapshot(state).messages.length).toBe(5);
 		const firstId = snapshot(state).messages[0]!.id;
 		dismiss(firstId);
 		flush();

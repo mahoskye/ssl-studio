@@ -1,0 +1,138 @@
+// The files that changed since a tag, a branch or a commit, with their tickets (ADR 0087): what git answers, in a
+// repository made here, and what is made of it.
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { Git } from "../src/bun/git";
+import { filesCsv, filesWithTickets, ticketsNamed } from "../src/shared/filesSince";
+import { removeFolder } from "./removeFolder";
+
+type At = { root: string; git: Git; sh(...args: string[]): string; put(path: string, text: string): void; commit(message: string): void };
+
+async function repository(run: (at: At) => Promise<void>, below = "") {
+	const top = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-since-")));
+	const root = join(top, below);
+	mkdirSync(root, { recursive: true });
+	const sh = (...args: string[]) => {
+		const ran = Bun.spawnSync(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], { cwd: top });
+		if (ran.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${ran.stderr.toString()}${ran.stdout.toString()}`);
+		return ran.stdout.toString();
+	};
+	const put = (path: string, text: string) => {
+		mkdirSync(dirname(join(top, path)), { recursive: true });
+		writeFileSync(join(top, path), text);
+	};
+	sh("init", "-q", "-b", "main");
+	const git = new Git(root);
+	try {
+		await run({ root: top, git, sh, put, commit: (message) => void (sh("add", "-A"), sh("commit", "-q", "-m", message)) });
+	} finally {
+		await git.dispose();
+		await removeFolder(top);
+	}
+}
+
+describe("the tickets a commit names", () => {
+	test("[REQ-29] in its whole message, each once, and a standard's name is none unless the project has such tickets", () => {
+		expect(ticketsNamed("MET-104: Round as the balance does\n\nAlso closes MET-9, and MET-104 again.")).toEqual(["MET-104", "MET-9"]);
+		expect(ticketsNamed("Save as UTF-8 and check SHA-256, ISO-17025")).toEqual([]);
+		expect(ticketsNamed("ISO-12: Say the range", ["ISO-3"])).toEqual(["ISO-12"]);
+		expect(ticketsNamed("LAB_QC-12 fix")).toEqual(["LAB_QC-12"]);
+		expect(ticketsNamed("met-104 x-MET-105 MET-1-2 V-1.2 tidy")).toEqual([]);
+	});
+});
+
+describe("the files changed since a tag", () => {
+	test("[REQ-29] names each with its change and its tickets, a renamed one as gone and new, and those that differ in line ends alone", async () => {
+		await repository(async (at) => {
+			at.put("src/Due.ssl", ":RETURN 1;\n");
+			at.put("src/Old.ssl", ":RETURN 2;\n:RETURN 3;\n");
+			at.put("src/Ends.ssl", ":RETURN 4;\n");
+			at.put("src/Back.ssl", ":RETURN 5;\n");
+			at.commit("MET-1: All of it");
+			at.sh("tag", "v4.2");
+			// A branch of the same name is not what was asked for.
+			at.sh("branch", "v4.3");
+			expect(await at.git.filesSince("refs/tags/v4.2")).toEqual({ files: [], endsOnly: [], commits: [], notHere: 0 });
+			at.put("src/Due.ssl", ":RETURN 9;\n");
+			at.commit("Round the day\n\nFor MET-10 and MET-2.");
+			at.sh("mv", "src/Old.ssl", "src/New, too.ssl");
+			at.commit("MET-3: A better name");
+			at.put("src/Ends.ssl", ":RETURN 4;  \r\n");
+			at.put("src/Due.ssl", ":RETURN 10;\n");
+			at.put("src/Back.ssl", ":RETURN 6;\n");
+			at.commit("Tidy");
+			at.put("src/Back.ssl", ":RETURN 5;\n");
+			at.commit("MET-4: Take it back");
+			const since = await at.git.filesSince("refs/tags/v4.2");
+			expect(since.commits).toHaveLength(4);
+			const files = filesWithTickets(since);
+			// What was changed and put back is as it was: it is not in the turnover.
+			expect(files.map((file) => [file.path, file.change, file.tickets.join(" "), file.unnamed.length, file.endsOnly])).toEqual([
+				["src/Due.ssl", "changed", "MET-2 MET-10", 1, false],
+				["src/Ends.ssl", "changed", "", 1, true],
+				["src/New, too.ssl", "added", "MET-3", 0, false],
+				["src/Old.ssl", "deleted", "MET-3", 0, false],
+			]);
+			const tidy = since.commits.find((commit) => commit.subject.startsWith("Tidy"))!.shortSha;
+			expect(filesCsv(files)).toBe(
+				[
+					"File,Change,Tickets,Note",
+					`src/Due.ssl,CHANGED,MET-2 MET-10,No ticket named in ${tidy} Tidy`,
+					`src/Ends.ssl,CHANGED,,Only the line ends or blanks at line ends differ. No ticket named in ${tidy} Tidy`,
+					'"src/New, too.ssl",ADDED,MET-3,',
+					"src/Old.ssl,DELETED,MET-3,",
+					"",
+				].join("\n"),
+			);
+			expect(filesCsv(files.slice(2))).toBe('File,Change,Tickets\n"src/New, too.ssl",ADDED,MET-3\nsrc/Old.ssl,DELETED,MET-3\n');
+		});
+	});
+
+	test("[REQ-29] a merge counts for what it settled itself, and what the other side did alone is not undone here", async () => {
+		await repository(async (at) => {
+			at.put("Due.ssl", ":RETURN 1;\n");
+			at.commit("start");
+			at.sh("switch", "-q", "-c", "pipettes");
+			at.put("Due.ssl", ":RETURN 2;\n");
+			at.put("Tip.ssl", ":RETURN 1;\n");
+			at.commit("MET-7: Tips");
+			at.sh("switch", "-q", "main");
+			at.sh("tag", "v1");
+			at.put("Due.ssl", ":RETURN 3;\n");
+			at.commit("MET-8: Due");
+			try {
+				at.sh("merge", "-q", "pipettes");
+			} catch {}
+			at.put("Due.ssl", ":RETURN 23;\n");
+			at.commit("MET-9: Bring the pipettes in");
+			const files = filesWithTickets(await at.git.filesSince("v1"));
+			expect(files.map((file) => [file.path, file.change, file.tickets])).toEqual([
+				["Due.ssl", "changed", ["MET-7", "MET-8", "MET-9"]],
+				["Tip.ssl", "added", ["MET-7"]],
+			]);
+			// Compared with a branch that went on: only what changed here.
+			at.sh("switch", "-q", "pipettes");
+			at.put("There.ssl", ":RETURN 1;\n");
+			at.commit("MET-11: Over there");
+			at.sh("switch", "-q", "main");
+			const branch = await at.git.filesSince("refs/heads/pipettes");
+			expect([branch.files, branch.notHere]).toEqual([[{ path: "Due.ssl", change: "changed" }], 1]);
+			await expect(at.git.filesSince("v99")).rejects.toThrow("git knows no tag, branch or commit v99 here.");
+			await expect(at.git.filesSince("--output=x")).rejects.toThrow("git knows no");
+		});
+	});
+
+	test("[REQ-29] in a folder below the repository's top it lists that folder's files alone, by their names there", async () => {
+		await repository(async (at) => {
+			at.put("app/Due.ssl", ":RETURN 1;\n");
+			at.commit("start");
+			at.put("app/Due.ssl", ":RETURN 2;\n");
+			at.put("other/Notes.txt", "x\n");
+			at.commit("MET-1: Both");
+			const files = filesWithTickets(await at.git.filesSince("HEAD~1"));
+			expect(files.map((file) => [file.path, file.tickets])).toEqual([["Due.ssl", ["MET-1"]]]);
+		}, "app");
+	});
+});

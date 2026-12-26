@@ -220,7 +220,9 @@ and crash recovery.
   `Notices.tsx` draws toasts at the lower right corner above the status bar, the
   newest on top and three at most. A toast leaves after `10000ms`, not while the
   pointer is on the toasts or the window is not in front; an error with an
-  action and a notice of something still so stay. `Esc` hides them, the X clears one. The bell
+  action and a notice of something still so stay. `Esc` hides them, the X clears one.
+  One that says the same as an older one with other numbers takes its place (`sayingOf`),
+  unless it is an error, has an action or is still so. The bell
   at the end of the status bar (and `Show notifications`) opens all that were not
   cleared, 50 at most, and has a dot for one that left the screen unseen. A root
   crash offers `Save all`.
@@ -340,6 +342,8 @@ and crash recovery.
 | `2026-12-25` | Long question | Choose an option | A dialog has its question for a heading, and what is said about it below. |
 | `2026-12-25` | Activity bar | `REQ-03` | A right click opens a menu; it moved the panel to the other side at once. |
 | `2026-12-25` | Ctrl+A | `REQ-05` | With the keyboard on a button it marks nothing of the window. |
+| `2026-12-25` | Same notice again | `REQ-16` | "Cleared 3 cells" takes the place of "Cleared 1 cell"; the bell keeps both. |
+| `2026-12-25` | Tab in front | `REQ-12` | It stays in sight when a tab opens beside it or its name grows; it was cut off at the right. |
 
 ---
 

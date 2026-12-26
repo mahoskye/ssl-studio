@@ -539,8 +539,8 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		}
 	});
 
-	test("B6 [REQ-08][ERR-02]: setActiveTicket refuses RO workspace settings and does NOT toast success if saveSetting fails", async () => {
-		// Case 1: read-only workspace settings -> rejects before calling saveSetting
+	test("B6 [REQ-08][ERR-02]: setActiveTicket needs no writable workspace settings (ADR 0087) and does NOT toast success if saveSetting fails", async () => {
+		// Case 1: a folder that is only read -> the ticket is kept outside of it, so it is set there too
 		resetViewState({ readOnly: true });
 		let rpcCalls = 0;
 		await withMockBackend(
@@ -552,9 +552,9 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				await viewDocs.setActiveTicket("LIMS-10");
 			},
 		);
-		expect(rpcCalls).toBe(0);
-		expect(state.messages.some((n) => n.text.includes("Active ticket set to"))).toBe(false);
-		expect(state.messages.some((n) => n.kind === "error")).toBe(true);
+		expect(rpcCalls).toBe(1);
+		expect(state.messages.some((n) => n.text.includes("Active ticket set to"))).toBe(true);
+		expect(state.messages.some((n) => n.kind === "error")).toBe(false);
 
 		// Case 2: writable workspace, but backend.saveSettings throws -> must NOT fire success toast
 		resetViewState({ readOnly: false });
@@ -1434,6 +1434,46 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				await from();
 				expect(lists).toHaveLength(1);
 				closeReview();
+			},
+		);
+	});
+
+	test("[REQ-09] an import takes the form of the tickets that are there without asking, and says what it leaves open and out", async () => {
+		const { closeReview, currentReviewSync } = await import("../src/view/editor/Review");
+		const files: Record<string, string> = {
+			"docs/tickets/FRM-1/FRM-1.md": "---\nticket: FRM-1\ntitle: FRM-1\nstatus: Done\n---\n\n# FRM-1: FRM-1\n\n## What done looks like\n\n- [x] One row\n",
+			"export.csv": 'Issue key,Summary,Status,Acceptance Criteria,Workshop,Comment\nFRM-1,FRM-1,Done,"* One row\n* Two rows",North,Please by Friday\nFRM-2,FRM-2,To Do,,,\n',
+		};
+		const asked: string[] = [];
+		const shown: string[] = [];
+		let here: DocFile[] = [{ ...releaseTicket("FRM-1"), path: `${ROOT}/docs/tickets/FRM-1/FRM-1.md`, ticketFolder: `${ROOT}/docs/tickets/FRM-1` }];
+		chooseHandler = async (question) => (asked.push(question), null);
+		quickPickHandler = async (options) => (shown.push(options.items[0].description ?? ""), options.items[0].value);
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0]).replace(`${ROOT}/`, "");
+				if (method === "docs") return here;
+				if (method === "read" && path in files) return { binary: false, text: files[path] };
+				if (method === "write" || method === "create") return ((files[path] = String(args[1])), { mtime: 1 });
+				return null;
+			},
+			async () => {
+				await viewDocs.importTickets(`${ROOT}/export.csv`);
+				expect(asked).toEqual([]);
+				expect(Object.keys(files)).toContain("docs/tickets/FRM-2/FRM-2.md");
+				expect(shown).toEqual(["1 criterion new; 1 new comment; then Done, with 1 criterion open"]);
+				const review = currentReviewSync()!;
+				expect(review.effect).toBe("Take writes the right side into the ticket, which is then Done, with 1 criterion open.");
+				await review.onAccept(review.proposed);
+				closeReview();
+				await new Promise((r) => setTimeout(r, 30));
+				expect(state.messages.at(-1)?.text).toBe("2 tickets: 1 new, 1 updated. FRM-1 is Done, with 1 criterion open. Not taken in: the column Workshop. A comment without a day came in as it stands, and may name somebody.");
+				expect(files["docs/tickets/FRM-1/FRM-1.md"]).toContain("Please by Friday");
+				// A project that has no ticket yet has no form to take.
+				here = [];
+				files["export.csv"] = "Issue key,Summary\nFRM-9,FRM-9\n";
+				await viewDocs.importTickets(`${ROOT}/export.csv`);
+				expect(asked).toHaveLength(1);
 			},
 		);
 	});
