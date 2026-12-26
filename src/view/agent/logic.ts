@@ -156,8 +156,13 @@ const WITH_READING_TOOLS = [
 const WITH_EDITOR_TOOLS = [
 	"You have tools for this project: editor_read, editor_search, editor_reference, editor_edit, editor_create and editor_check. What is written above is as it is now: read only what is not there. What SSL has and how it is called is in editor_reference, not in the project: do not search the project for examples of it, and make no file to try it out.",
 	"If code is to change, or a file is to be made, call editor_edit or editor_create at once: no code and no analysis in your answer before or after it. Where the tool's answer names something that your change broke, put it right with another edit. Rename nothing, and change no other line than what is asked needs. Then say in one to three sentences what is different now, without the code: the user sees it in the editor.",
+	"You cannot run anything here, neither SSL nor SQL nor a test, and a search does not count or add up. A number that you were not given and have not read does not go into a test, a document or your answer as if it were known: leave the place out, and say which number the user has to find. Write nowhere that something was worked out, tested or works when nobody has run it. When you wrote code or a test, end with what the user still has to run.",
 	"If the user asks a question, answer it and change nothing.",
 ];
+
+/** What a turn is asked that the app ended because it went round in circles (listener.ts): it had made its changes, and said nothing. */
+export const CLOSING_WORDS =
+	"Stop here. Call no tool: none answers any more. Say to the user, in one to four sentences and nothing else: which files you changed and what is different now, what of the question is still open, and what nobody has run or checked. Do not say that something is done that is not.";
 
 export function composeQuestion(
 	question: string,
@@ -440,7 +445,7 @@ export function turnNote(outcome: TurnEnd | (string & {}), reply: { tokens?: { i
 	const n = (count: number) => count.toLocaleString("en-US");
 	const took = [counted ? `${n(reply.tokens!.input)} tokens in, ${n(reply.tokens!.output)} out` : "", reply.cost ? `cost ${reply.cost}` : ""].filter(Boolean).join(", ");
 	const [head, why] =
-		typeof outcome === "object" ? ["Stopped before it was done", outcome.because]
+		typeof outcome === "object" ? ["Stopped by the app", outcome.because]
 		: outcome === "succeeded" ? [reply.error ? "Done, with an error" : "", reply.error ?? ""]
 		: outcome === "stopped by you" ? ["Stopped by you", ""]
 		: outcome === "timeout" ? ["No answer in time", reply.error ?? ""]

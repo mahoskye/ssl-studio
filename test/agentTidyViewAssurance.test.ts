@@ -323,6 +323,8 @@ const {
 	writeSavedThreads,
 	budgetNow,
 	checkedTurnLevel,
+	endTurn,
+	interrupt,
 } = await import("../src/view/agent/store");
 const { waitSaid } = await import("../src/view/agent/Waited");
 const {
@@ -354,7 +356,7 @@ const {
 	rewriteFileLinksBeforeParse,
 } = await import("../src/view/agent/markdown");
 const { loadKatex } = await import("../src/view/editor/markdownHtml");
-const { composeQuestion, newFilesIn, stepAction } = await import("../src/view/agent/logic");
+const { CLOSING_WORDS, composeQuestion, newFilesIn, stepAction } = await import("../src/view/agent/logic");
 const {
 	AgentPanel,
 	aggregateReleaseNotesCommits,
@@ -1556,6 +1558,42 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 		expect(closedSessions).toContain("sess-transient");
 		expect(snapshot(agent).chatSession).toBeNull();
 
+		// 3b. A turn the app ended because it went round in circles (ADR 0088) is asked for its closing words, in the same
+		// conversation and without the tools; they are its answer, and nothing says "Stopped".
+		const asked: any[] = [];
+		const circling = (closing: AgentReply, during?: () => void) => {
+			asked.length = 0;
+			nextReply = { sessionID: "sess-circling", text: "", outcome: "interrupted", tokens: { input: 1_000_000, output: 10 }, error: "Step interrupted" };
+			onAskStart = () => {
+				asked.push(1);
+				if (asked.length === 1) return endTurn("It went round in circles.");
+				during?.();
+				nextReply = closing;
+			};
+		};
+		const heard = rpcHandler;
+		const prompts: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agent" && args[0] === "ask") prompts.push((args[1] as any[])[0]);
+			return heard!(method, args);
+		};
+		circling({ sessionID: "sess-circling", text: "Changed a.ssl. Nobody has run it.", outcome: "succeeded", tokens: { input: 5, output: 5 } });
+		await askAbout("mend it", false, false);
+		expect(prompts).toHaveLength(2);
+		expect(prompts[1]).toEqual({ text: CLOSING_WORDS, keep: true, sessionID: "sess-circling", toolLimit: 2 });
+		expect(snapshot(agent).entries.at(-1)).toMatchObject({ role: "agent", text: "Changed a.ssl. Nobody has run it." });
+		expect(snapshot(agent).busy).toBe(false);
+		// One that says nothing then either is stopped, with the reason.
+		circling({ sessionID: "sess-circling", text: "", outcome: "interrupted" });
+		await askAbout("mend it", false, false);
+		expect(snapshot(agent).entries.at(-1)).toMatchObject({ meta: "end", text: "Stopped by the app\nIt went round in circles.\n1,000,000 tokens in, 10 out" });
+		// Stop during the closing words is the person's own.
+		circling({ sessionID: "sess-circling", text: "", outcome: "interrupted" }, () => void interrupt());
+		await askAbout("mend it", false, false);
+		expect(snapshot(agent).entries.at(-1)!.text).toStartWith("Stopped by you");
+		rpcHandler = heard;
+		onAskStart = null;
+
 		// 4. Defect 4.1: Save Workspace As mid-turn MUST retain the new chatSession instead of discarding it!
 		closedSessions.length = 0;
 		nextReply = { sessionID: "sess-saveas-kept", text: "Saved cleanly", outcome: "succeeded" };
@@ -2742,6 +2780,60 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		} finally {
 			Object.assign(session, { waitReady, request });
 			session.client.notify = tell;
+		}
+	});
+
+	test("[REQ-21] what is staged is kept, and an answer that came while the panel was covered is told of on its button", async () => {
+		const { useAgentOutOfSight, answerUnseen } = await import("../src/view/agent/outOfSight");
+		const { changes, setChanges } = await import("../src/view/agent/editorTools");
+		const { refreshGit } = await import("../src/view/git");
+		const at = (name: string) => canonical(`/ws-kept/${name}`);
+		let files: unknown[] = [at("a.ssl"), at("b.ssl")].map((path) => ({ path, staged: null, unstaged: "modified" }));
+		rpcHandler = (method) => (method === "gitStatus" ? { branch: "main", detached: false, files } : null);
+		const layout = structuredClone(snapshot(state).settings.layout);
+		const inFront = snapshot(state).rightView;
+		const show = (shown: boolean) => {
+			setState((s) => { s.settings.layout.right = shown; s.rightView = "agent"; });
+			flush();
+		};
+		const busy = (is: boolean) => {
+			setAgent((s) => { s.busy = is; s.elsewhere = false; });
+			flush();
+		};
+		let dispose = () => {};
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-kept" }); });
+			show(true);
+			busy(false);
+			createRoot((end) => { dispose = end; useAgentOutOfSight(); });
+			flush();
+			await refreshGit();
+			flush();
+			setChanges((s) => { s.list = ["a.ssl", "b.ssl"].map((name) => ({ path: at(name), before: "x", after: "y", added: 1, removed: 1 })); });
+			flush();
+			// Saved once more and asked again: nothing was decided.
+			await refreshGit();
+			flush();
+			expect(changes.list).toHaveLength(2);
+			files = [{ path: at("a.ssl"), staged: "modified", unstaged: null }, files[1]];
+			await refreshGit();
+			flush();
+			expect(snapshot(changes).list.map((c) => c.path)).toEqual([at("b.ssl")]);
+
+			busy(true), busy(false);
+			expect(answerUnseen()).toBe(false);
+			show(false);
+			busy(true);
+			expect(answerUnseen()).toBe(false);
+			busy(false);
+			expect(answerUnseen()).toBe(true);
+			show(true);
+			expect(answerUnseen()).toBe(false);
+		} finally {
+			dispose();
+			setChanges((s) => { s.list = []; });
+			setState((s) => { s.settings.layout = layout; s.rightView = inFront; });
+			flush();
 		}
 	});
 

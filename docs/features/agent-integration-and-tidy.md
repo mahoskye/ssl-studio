@@ -53,7 +53,7 @@ Observable, testable requirements backed by ADRs `0002`, `0004`, `0009`, `0013`,
 | `REQ-18` | Automation lane | Tidy / Plan turns | `channel: "automation"` isolates background turns from chat transcript & logs to Output → Agent. |
 | `REQ-19` | Multi-root & RO | 2+ roots / RO lock | Spans all roots for attach, links, callers & notes; fail-closed RO on Tidy & Primary doc writes. |
 | `REQ-20` | Tool/frame helper | Tool probe / IPC | Resolves `opencode` (Windows `.cmd` shim, env override) & shared `Content-Length` framing. |
-| `REQ-21` | Editor tools | Chat asks a change | Works in the open files, saved as made; looks SSL up; Keep / Undo per file (0076, 0078, 0081). |
+| `REQ-21` | Editor tools | Chat asks a change | Works in the open files, saved as made; looks SSL up; Keep / Undo per file (0076, 0078, 0088). |
 
 **Behavioral details:**
 - For `REQ-01`, by default `Agent` spawns a private `opencode serve --stdio --port 0` child with a fresh random `OPENCODE_PASSWORD` (stripping `OPENCODE_SERVER_PASSWORD`, `OPENCODE_CONFIG_CONTENT`, and `OPENCODE_PASSWORD` case-insensitively from child env; `C3-09`), reads the first JSON stdout line `{"url": ...}` (loopback only), authenticates via HTTP Basic (`opencode:<password>`), verifies live `GET /api/info` (bounded `64 KiB`) accepting any reported opencode version (ADR 0062), and opens `GET /api/event` SSE (`redirect: "manual"` refusing 3xx/401/403 non-retryably before reporting `ready`; `C3-06`). When User `agentUseBackgroundService` is opted in (and `agentServerUrl` is empty), `Agent` reads the local opencode background service state file under `$XDG_STATE_HOME/opencode/` at run time only (bounded `64 KiB`, loopback-only URL, password redacted and never persisted) and attaches to the local background daemon; when User `agentServerUrl` is configured, it connects directly (requiring `https:` and non-blank `OPENCODE_SERVER_PASSWORD` for non-loopback hosts, never echoing credentials in URL errors; `C3-09`). `Agent` exposes `serverMode` (`"private" | "service" | "remote"`), `serviceStatus()`, `reload()` (`POST /api/location/reload`), `agents()` (`GET /api/agent`), `commands()` (`GET /api/command`), and location-aware `models()` / `skills()` warming (`?location[directory]=<root>`, settling staged provider loading and refreshing live on `model.updated` / `provider.updated` SSE events). `Agent.api()` bounds HTTP responses (`16 MiB` JSON / `64 KiB` errors & `/api/info`; `C3-03`). `resume()` syncs running state on page reload or second window, `configure()` / explicit `stop()` clears a stale `"failed"` state back to `"off"` (`B12`), `backend.dispose()` / `agent.dispose()` clears `base`/`auth`, aborts `skills()` polling immediately (`C3-07`), blocks post-dispose `"agent"` emissions and orphan subprocess spawns raced with `syncAgentConfig()` (`C2-03`), and `closeStdinQuietly()` absorbs sync and async `EPIPE`/`BrokenPipe` stdin rejections during process teardown (`C2-06`).
@@ -196,6 +196,12 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-25` | How a turn ended | A pale line | A turn that was stopped says so in a box of its own, with Continue. |
 | `2026-12-25` | Layout | Always ours | A new script is to look like those beside it; ours is for a project without any. |
 | `2026-12-25` | Starters | About code | A ticket and a document have questions of their own. |
+| `2026-12-25` | Going in circles | Ended after ten | No answer from the third time on; its closing words are asked for (ADR 0088). |
+| `2026-12-25` | Many files changed | A line each | More than three in one stretch are one line with the sum, opened by a click (ADR 0088). |
+| `2026-12-25` | Staged or committed | Still asked about | Whoever stages or commits a file whole has kept the agent's change in it (ADR 0088). |
+| `2026-12-25` | Answer out of sight | Nothing to see | The panel's button has a mark until the panel is shown, and says "at work" before (ADR 0088). |
+| `2026-12-25` | What it cannot do | Not said | It is told that it runs nothing, and marks no number as worked out that it has not read. |
+| `2026-12-25` | Smaller panel | Scrolled away | The conversation stays at its end when the window or the list of files makes it lower. |
 
 ---
 

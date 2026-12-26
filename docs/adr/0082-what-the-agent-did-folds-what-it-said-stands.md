@@ -1,6 +1,7 @@
 # ADR 0082: What the agent did folds, what it said stands
 
-**Status:** Accepted
+**Status:** Accepted; when a turn is ended is superseded by
+[ADR 0088](0088-a-turn-that-goes-in-circles-ends-with-an-answer.md)
 **Date:** 2026-12-25
 **Decided by:** the user, on seeing the conversation of a whole working day:
 a feed full of "checked", "looked" and "read" interrupts the flow of

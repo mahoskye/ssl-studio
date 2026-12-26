@@ -1,6 +1,7 @@
 // What the agent's conversation shows of a turn (src/view/agent/feed.ts, ADR 0082).
 import { describe, expect, test } from "bun:test";
-import { feedOf, lookedSaid, type StepKind } from "../src/view/agent/feed";
+import { changedSaid, feedOf, lookedSaid, type StepKind } from "../src/view/agent/feed";
+import { keptByGit } from "../src/view/agent/keptByGit";
 import type { Entry } from "../src/view/agent/store";
 
 let id = 0;
@@ -8,7 +9,7 @@ const step = (kind: StepKind, text: string): Entry => ({ id: ++id, role: "note",
 const thought = (reasoning: string, more: Partial<Entry> = {}): Entry => ({ id: ++id, role: "agent", text: "", reasoning, ...more });
 const said = (role: Entry["role"], text: string, more: Partial<Entry> = {}): Entry => ({ id: ++id, role, text, ...more });
 const shown = (entries: Entry[], busy = false) =>
-	feedOf(entries, busy).map((row) => (row.kind === "entry" ? `${row.entry.role}: ${row.entry.text}` : row.kind === "looked" ? `looked: ${lookedSaid(row.steps)}` : `thought: ${row.thoughts.join(" / ")}`));
+	feedOf(entries, busy).map((row) => (row.kind === "entry" ? `${row.entry.role}: ${row.entry.text}` : row.kind === "looked" ? `looked: ${lookedSaid(row.steps)}` : row.kind === "changed" ? `changed: ${changedSaid(row.steps).said}` : `thought: ${row.thoughts.join(" / ")}`));
 
 describe("the agent's conversation", () => {
 	test("a turn is its question, one line of thoughts, one of what it looked at, the files it changed and its answer", () => {
@@ -62,5 +63,25 @@ describe("the agent's conversation", () => {
 		const turn = [said("user", "Go"), thought("A"), step("read", "Read a.ssl"), step("read", "Read b.ssl")];
 		const before = feedOf(turn, true).map((row) => row.id);
 		expect(feedOf([...turn, thought("B"), step("check", "Checked b.ssl")], true).map((row) => row.id)).toEqual(before);
+	});
+
+	test("three changed files have a line each, and more of them are one line that says what they come to", () => {
+		const changes = [step("change", "Changed Studies/StudyLib.ssl  +1 −12"), step("change", "Created Studies/PullLib.ssl  +370"), step("change", "Changed Tests/PullTests.ssl  +5 −5")];
+		expect(feedOf(changes, false).map((row) => row.kind)).toEqual(["entry", "entry", "entry"]);
+		const more = feedOf([...changes, step("change", "Changed docs/INDEX.md  +1"), said("agent", "It is split.")], false);
+		expect(more.map((row) => row.kind)).toEqual(["changed", "entry"]);
+		expect(more[0]!.kind === "changed" && changedSaid(more[0]!.steps)).toEqual({ said: "Changed 3 files, created 1", added: 377, removed: 17 });
+		expect(changedSaid([changes[1]!]).said).toBe("Created 1 file");
+	});
+});
+
+describe("the files the agent changed", () => {
+	const file = (path: string, staged: "modified" | null, unstaged: "modified" | "untracked" | "conflict" | null) => ({ path, staged, unstaged });
+	test("one that was staged or committed whole is kept, and nothing else is", () => {
+		const changed = ["/p/staged", "/p/committed", "/p/part", "/p/ignored", "/p/new"];
+		const before = [file("/p/staged", null, "modified"), file("/p/committed", null, "untracked"), file("/p/part", null, "modified")];
+		const now = [file("/p/staged", "modified", null), file("/p/part", "modified", "modified")];
+		expect(keptByGit(changed, before, now)).toEqual(["/p/staged", "/p/committed"]);
+		expect(keptByGit(changed, now, now)).toEqual([]);
 	});
 });

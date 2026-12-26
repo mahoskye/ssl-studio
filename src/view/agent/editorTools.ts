@@ -357,7 +357,7 @@ async function changeTo(path: string, rel: string, now: string, next: string, wa
 	return { text: `Changed ${rel}.${put.why ? ` It is not saved, so nothing that runs has this change yet: ${put.why}.` : formatted}\n${found}`.trim() };
 }
 
-let listening: { turn: object; hear: ReturnType<typeof listener> } | null = null;
+let listening: ({ turn: object } & ReturnType<typeof listener>) | null = null;
 
 /** One at a time and in order: the second edit of a file is of the text the first one left. */
 let last: Promise<unknown> = Promise.resolve();
@@ -369,8 +369,8 @@ on("agent", ({ type, data }) => {
 	if (!turn) return;
 	const wanted = () => turnInEditors(call.sessionID) === turn;
 	last = last.then(async () => {
-		if (listening?.turn !== turn) listening = { turn, hear: listener(endTurn) };
-		const answer = wanted() ? listening.hear(call, await runEditorTool(call, wanted).catch((e) => failed(String(e?.message ?? e)))) : failed(STOPPED);
+		if (listening?.turn !== turn) listening = { turn, ...listener(endTurn) };
+		const answer = !wanted() ? failed(STOPPED) : (listening.refusal(call) ?? listening.hear(call, await runEditorTool(call, wanted).catch((e) => failed(String(e?.message ?? e)))));
 		await backend.agent("editorAnswer", [{ id: call.id, ...answer }]).catch(() => {});
 	});
 });

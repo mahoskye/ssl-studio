@@ -18,7 +18,7 @@ import { canonical, log, notify, onWorkspaceFullReset, saveSetting, state, works
 import { choose } from "../dialogs";
 import { looksCut } from "../plan/assist";
 import { isWork, TURN_ENDED, type StepKind } from "./feed";
-import { attempt, cutNote, decideModel, errorText, turnNote, Turns } from "./logic";
+import { attempt, CLOSING_WORDS, cutNote, decideModel, errorText, turnNote, Turns } from "./logic";
 
 export type EntryMeta = {
 	ticket?: string;
@@ -1805,7 +1805,7 @@ export async function ask(
 			log(`agent turn failed: ${msg}`, "agent", "error");
 			return null;
 		}
-		const reply = (await backend.agent("ask", [
+		let reply = (await backend.agent("ask", [
 			{
 				text,
 				title: options.title,
@@ -1821,8 +1821,21 @@ export async function ask(
 			},
 		])) as AgentReply;
 		if (!stillCurrent()) return null;
+		// The app ended it, and not the person.
+		let because = reply.outcome === "interrupted" && turns.stopping ? turnState.ended : undefined;
+		const circled = Boolean(because);
+		if (because && channel === "chat" && options.keep) {
+			const said = await closingWords(reply.sessionID, turnState);
+			if (!stillCurrent()) return null;
+			if (turns.stopping) because = undefined;
+			if (said) {
+				because = undefined;
+				const [was, now] = [reply.tokens, said.tokens];
+				reply = { ...said, cost: (reply.cost ?? 0) + (said.cost ?? 0), ...(was && now ? { tokens: { input: was.input + now.input, output: was.output + now.output, cached: (was.cached ?? 0) + (now.cached ?? 0) } } : {}) };
+			}
+		}
 
-		const outcome = reply.outcome === "interrupted" && turns.stopping ? (turnState.ended ? { because: turnState.ended } : "stopped by you") : reply.outcome;
+		const outcome = because ? { because } : reply.outcome === "interrupted" && turns.stopping ? "stopped by you" : reply.outcome;
 		const stopped = outcome !== reply.outcome;
 		if (channel === "chat") {
 			if (turnState.streamedEntryId === null && typeof reply.text === "string" && (reply.text.length > 0 || Boolean(reply.reasoning))) {
@@ -1844,7 +1857,7 @@ export async function ask(
 			}
 			// An answer is its own sign that all went well. What it took is in Output, and here when it cost something.
 			if (outcome !== "succeeded" || reply.cost || reply.error) addEntry({ role: "note", ...(outcome !== "succeeded" ? { meta: TURN_ENDED } : {}), text: turnNote(outcome, reply) });
-			else log(["agent turn done", turnNote(outcome, reply)].filter(Boolean).join(": "), "agent", "info");
+			else log([circled ? "agent turn ended by the app, which asked it for its closing words" : "agent turn done", turnNote(outcome, reply)].filter(Boolean).join(": "), "agent", "info");
 			// A local model's context drops what does not fit without a word: the reply then answers a question it only half saw.
 			const cut = cutNote(looksCut(text.length, (reply.tokens?.input ?? 0) + (reply.tokens?.cached ?? 0)), Boolean(options.sessionID));
 			if (cut) addEntry({ role: "note", text: cut });
@@ -1902,6 +1915,25 @@ export async function ask(
 		}
 		if (stillCurrent() && channel === "chat") persistCurrentThread();
 	}
+}
+
+/**
+ * Asks a turn that the app ended for its closing words, in the same conversation and with no tool that answers. It had
+ * mostly done what was asked, and the user was left with "Stopped" and no word of what was made (ADR 0088). Null when it
+ * says nothing: then the note says why it was stopped.
+ */
+async function closingWords(sessionID: string, turn: ActiveTurn): Promise<AgentReply | null> {
+	// The stop that ended it is over: from here on a stop is the person's own.
+	turns.end();
+	turns.begin(sessionID);
+	turn.ended = undefined;
+	turn.streamedEntryId = null;
+	setAgent((s) => {
+		s.stopping = false;
+		s.doing = "";
+	});
+	const said = (await backend.agent("ask", [{ text: CLOSING_WORDS, keep: true, sessionID, toolLimit: 2 }]).catch(() => null)) as AgentReply | null;
+	return said?.outcome === "succeeded" && said.text.trim() ? said : null;
 }
 
 /** Ends the turn for a reason of the app's own, which the conversation gives where it would say "stopped by you". */

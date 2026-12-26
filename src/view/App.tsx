@@ -38,6 +38,8 @@ import { Docs } from "./panels/Docs";
 import { docs, setUpProject, useProject } from "./project";
 import { StyleProfile } from "./StyleProfile";
 import { AgentPanel } from "./agent/Agent";
+import { answerUnseen, useAgentOutOfSight } from "./agent/outOfSight";
+import { agent } from "./agent/store";
 import { GraphView, resetGraphState } from "./graph/GraphView";
 import { session } from "./lsp/session";
 import { QuickPick } from "./QuickPick";
@@ -212,6 +214,7 @@ export function App() {
 	useProject();
 	useNavigation();
 	useGit();
+	useAgentOutOfSight();
 	const [narrowOpenedLeft, setNarrowOpenedLeft] = createSignal(false);
 	useLayoutPersistence(narrowOpenedLeft);
 	// Each side shows a panel that is docked on it. One that was moved away, or put back by "Reset the layout", or
@@ -812,8 +815,9 @@ export function App() {
 		id === "health" ? badgeText(healthWarnings())
 		: id === "git" ? badgeText(changedCount())
 		: id === "debug" ? badgeText(debug.breakpoints.filter((b) => b.enabled).length)
+		: id === "agent" && answerUnseen() ? "1"
 		: "";
-	const panelBadgeTone = (id: PanelId): "warn" | "accent" => (id === "git" || id === "debug" ? "accent" : "warn");
+	const panelBadgeTone = (id: PanelId): "warn" | "accent" => (id === "git" || id === "debug" || id === "agent" ? "accent" : "warn");
 	const panelBadgeNote = (id: PanelId) => {
 		if (id === "debug") {
 			const n = debug.breakpoints.filter((b) => b.enabled).length;
@@ -824,6 +828,7 @@ export function App() {
 			const n = changedCount();
 			return n ? `${n} pending ${n === 1 ? "change" : "changes"}` : undefined;
 		}
+		if (id === "agent") return answerUnseen() ? "it has answered" : agent.busy && !agent.elsewhere ? "at work" : undefined;
 		if (id !== "health") return undefined;
 		const w = healthWarnings();
 		const n = healthNotes();

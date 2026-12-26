@@ -1566,6 +1566,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .agent-fold > summary::-webkit-details-marker { display: none; }
 .agent-fold > summary:hover { background: var(--hover); color: var(--strong-fg); }
 .agent-fold-said { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A change is seen: its line has the colour of what is written, not that of what was looked at. */
+.agent-fold-changed > summary { color: var(--fg); }
 .agent-fold-count { flex: none; margin-left: auto; font-variant-numeric: tabular-nums; }
 .agent-fold-steps, .agent-fold-thoughts { margin: var(--space-1) 0 var(--space-2) var(--space-3); padding: 0 0 0 var(--space-4); border-left: 1px solid var(--border); max-height: 260px; overflow: auto; list-style: none; line-height: 1.6; overflow-wrap: anywhere; }
 .agent-fold-thoughts p { margin: 0 0 var(--space-3); white-space: pre-wrap; }

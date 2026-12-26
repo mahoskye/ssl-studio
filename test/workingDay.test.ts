@@ -117,36 +117,61 @@ describe("a list item written over several lines", () => {
 
 describe("an agent that is done and goes on asking", () => {
 	const read = { name: "read", args: { path: "src/a.ssl" } } as const;
+	const edit = { name: "edit", args: { path: "src/a.ssl" } } as const;
+	const other = (i: number) => ({ name: "read", args: { path: `src/${i}.ssl` } }) as const;
 	const answer = { text: "1 :PROCEDURE A;" };
-	test("is told that it asked before, and its turn is ended after ten times", () => {
+	/** A turn as the editor runs it: a call is refused, or carried out and heard. */
+	const turn = () => {
 		const ended: string[] = [];
-		const hear = listener((why) => ended.push(why));
-		expect(hear(read, answer).text).toBe(answer.text);
-		expect(hear(read, answer).text).toContain("You asked this before");
-		for (let i = 0; i < 8; i++) hear(read, answer);
+		const { refusal, hear } = listener((why) => ended.push(why));
+		return { ended, call: (call: Parameters<typeof hear>[0], told: Parameters<typeof hear>[1]) => refusal(call) ?? hear(call, told) };
+	};
+
+	test("is told that it asked before, then gets no answer any more, then has to answer itself", () => {
+		const { ended, call } = turn();
+		call(edit, { text: "Changed." });
+		expect(call(read, answer)).toEqual(answer);
+		expect(call(read, answer).text).toStartWith(`${answer.text}\n\n(You asked this before`);
+		const third = call(read, answer).text;
+		expect(third).toStartWith("You have asked this three times");
+		expect(third).not.toContain(answer.text);
+		expect(call(read, answer).text).toContain("Answer the user now");
+		// It is not carried out any more either, whatever is asked.
+		expect(call(other(1), { text: "news" }).text).toContain("Answer the user now");
+		expect(call(other(2), { text: "news" }).text).toContain("Answer the user now");
 		expect(ended).toEqual([]);
-		hear(read, answer);
+		call(other(3), { text: "news" });
 		expect(ended).toHaveLength(1);
 	});
 	test("a change starts the count anew, and another answer is news", () => {
-		const ended: string[] = [];
-		const hear = listener((why) => ended.push(why));
+		const { ended, call } = turn();
 		for (let i = 0; i < 40; i++) {
-			hear(read, answer);
-			hear({ name: "edit", args: { path: "src/a.ssl" } }, { text: "Done." });
-			expect(hear(read, { text: `${i}` }).text).toBe(`${i}`);
+			call(read, answer);
+			call(edit, { text: "Done." });
+			expect(call(read, { text: `${i}` }).text).toBe(`${i}`);
 		}
 		expect(ended).toEqual([]);
 	});
-	test("one that looks at many things and comes back to one of them goes on", () => {
-		const ended: string[] = [];
-		const hear = listener((why) => ended.push(why));
-		for (let i = 0; i < 40; i++) {
-			hear({ name: "read", args: { path: `src/${i}.ssl` } }, { text: `${i}` });
-			hear({ name: "read", args: { path: `src/${i}b.ssl` } }, { text: `${i}` });
-			hear(read, answer);
-		}
+	test("a change is made even when nothing is looked up any more, and it goes on from there", () => {
+		const { ended, call } = turn();
+		for (let i = 0; i < 5; i++) call(read, answer);
+		expect(call(other(1), { text: "news" }).failed).toBe(true);
+		expect(call(edit, { text: "Changed." })).toEqual({ text: "Changed." });
+		expect(call(other(1), { text: "news" })).toEqual({ text: "news" });
 		expect(ended).toEqual([]);
+	});
+	test("one that has changed nothing yet may look at 136 things and come back to a few", () => {
+		const { ended, call } = turn();
+		for (let i = 0; i < 136; i++) expect(call(other(i), { text: `${i}` }).failed).toBeUndefined();
+		for (let i = 0; i < 7; i++) expect(call(other(i), { text: `${i}` }).failed).toBeUndefined();
+		expect(ended).toEqual([]);
+	});
+	test("one that is done and looks at one new thing after another is asked to answer too", () => {
+		const { call } = turn();
+		call(edit, { text: "Changed." });
+		const told = Array.from({ length: 80 }, (_, i) => call(other(i), { text: `${i}` }));
+		expect(told[78]!.failed).toBeUndefined();
+		expect(told[79]!.text).toContain("Answer the user now");
 	});
 });
 
