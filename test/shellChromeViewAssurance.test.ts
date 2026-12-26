@@ -1489,6 +1489,37 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 	});
 });
 
+describe("The same notice again", () => {
+	test("[REQ-16] a notice that says the same with other numbers takes the older one's place, and the bell keeps both", () => {
+		setState((s) => { s.messages = []; s.notices = []; });
+		flush();
+		notify("Cleared 1 cell (Ctrl+Z to undo).");
+		notify("Pasted 3 × 3 cells (Ctrl+Z to undo).");
+		notify("Cleared 1,204 cells (Ctrl+Z to undo).");
+		notify("Pasted 2 × 2 cells (Ctrl+Z to undo).");
+		notify("Replaced 1 match in 1 file.");
+		notify("Replaced 12 matches in 3 files.");
+		flush();
+		expect(snapshot(state).messages.map((m) => m.text)).toEqual(["Cleared 1,204 cells (Ctrl+Z to undo).", "Pasted 2 × 2 cells (Ctrl+Z to undo).", "Replaced 12 matches in 3 files."]);
+		expect(snapshot(state).notices.length).toBe(6);
+
+		// About another file or ticket, an error, or with something to press: each stays.
+		const apart = (...said: Parameters<typeof notify>[]) => {
+			setState((s) => { s.messages = []; });
+			flush();
+			for (const each of said) notify(...each);
+			flush();
+			return snapshot(state).messages.length;
+		};
+		expect(apart(["LIMS-12 is closed."], ["LIMS-13 is closed."])).toBe(2);
+		expect(apart(["“2 a.ssl” was renamed."], ["“3 a.ssl” was renamed."])).toBe(2);
+		expect(apart(["2 files could not be read.", "error"], ["3 files could not be read.", "error"])).toBe(2);
+		expect(apart(["2 files changed.", "info", { label: "Save all", run() {} }], ["3 files changed."])).toBe(2);
+		setState((s) => { s.messages = []; s.notices = []; });
+		flush();
+	});
+});
+
 describe("Toasts, Hidden MenuBar, MRU Tabs, Filter Funnel, Key Resolution & Error Recovery", () => {
 	test("[REQ-06][REQ-16][KNOB-04][KNOB-05][ERR-05][ERR-06][ERR-07] Toasts, hidden MenuBar F10 notice, RO layout sanitization, and RegionBoundary recovery", async () => {
 		setState((s) => { s.messages = []; });
@@ -1498,9 +1529,9 @@ describe("Toasts, Hidden MenuBar, MRU Tabs, Filter Funnel, Key Resolution & Erro
 		flush();
 		expect(snapshot(state).messages.filter((m) => m.text === "Duplicate notice").length).toBe(1);
 
-		for (let i = 1; i <= 7; i++) notify(`Msg ${i}`);
+		for (const word of ["one", "two", "three", "four", "five", "six", "seven"]) notify(`Msg ${word}`);
 		flush();
-		expect(snapshot(state).messages.length).toBeLessThanOrEqual(5);
+		expect(snapshot(state).messages.length).toBe(5);
 		const firstId = snapshot(state).messages[0]!.id;
 		dismiss(firstId);
 		flush();

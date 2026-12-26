@@ -196,6 +196,10 @@ describe("2. Replace all: what is replaced is named, and is the text in the sear
 		expect(replaceQuestion({ query: "sName", replacement: "sTitle", matches: 3, files: 2, safeDocs: true })).toBe(
 			`Replace 3 matches of “sName” in 2 files with “sTitle”? ${kept} Safe docs skips YAML keys, Markdown link targets, and invalid .plan.json edits.`,
 		);
+		// What Safe docs does is said where there is a document among the files, and not of scripts.
+		const said = (...paths: string[]) => replaceQuestion({ query: "sName", replacement: "sTitle", matches: 3, files: paths.length, safeDocs: true, paths }).includes("Safe docs");
+		expect(said("/ws/a.ssl", "/ws/b.csv", "/ws/c.json")).toBe(false);
+		expect([said("/ws/a.ssl", "/ws/notes.MD"), said("/ws/flow.plan.json")]).toEqual([true, true]);
 	});
 
 	test("it says how the text was searched: as a regular expression, and with which switches", () => {
@@ -257,7 +261,7 @@ describe("2. Replace all: what is replaced is named, and is the text in the sear
 		const replace = between(src, "const executeReplace = async (skipConfirm: boolean) => {", "const replaceAll = () => executeReplace(false);");
 		expect(replace).toContain("const searchedFor = asked();\n\t\tconst query = effectiveAsked() || searchedFor;");
 		// The question is asked of the text and the switches the replace is then made with.
-		expect(replace).toContain("const prompt = replaceQuestion({ query, regex: options.regex, caseSensitive: options.caseSensitive, wholeWord: options.wholeWord, replacement: with_, matches: total, files: paths.length, safeDocs: protect });");
+		expect(replace).toContain("const prompt = replaceQuestion({ query, regex: options.regex, caseSensitive: options.caseSensitive, wholeWord: options.wholeWord, replacement: with_, matches: total, files: paths.length, safeDocs: protect, paths });");
 		expect(replace).toContain("const results = await backend.replace(query, with_, replaceOptions, onDiskPaths);");
 		expect(replace).toContain("await run({ query: searchedFor });");
 		expect(replace).not.toContain("await run();");

@@ -12,6 +12,7 @@
 }
 .table-find-group {
 	display: inline-flex;
+	flex-wrap: wrap;
 	align-items: center;
 	gap: var(--space-1);
 	min-width: 0;
@@ -39,6 +40,7 @@
 	border-color: var(--accent);
 }
 .table-find-count {
+	flex: none;
 	min-width: 5.5ch;
 	text-align: center;
 	font-size: var(--text-xs);

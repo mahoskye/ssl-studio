@@ -121,6 +121,7 @@ import {
 	parseTableViewStateStore,
 	pasteFit,
 	pasteNotice,
+	pastedRange,
 	pasteStart,
 	pruneSortSpecs,
 	registryRowsGone,
@@ -148,6 +149,7 @@ import {
 	type CodeCheckStop,
 	type KeyOs,
 	type SortSpec,
+	withLineBreak,
 	type TableIssue,
 	type TableViewStateSnapshot,
 	type UnreadFile,
@@ -401,6 +403,28 @@ const NON_KEY_COL0_RE = /^(status|state|note|notes|comment|comments|description|
 const TICKET_PLACEHOLDER_RE = /^(?:[-—–]+|n\/a|none|tbd|todo)$/i;
 
 /** Recognizes keyboard context-menu requests (ADR 0010). */
+/** Where a column's filter hangs from: the right edge of its button in the header, the left edge of its chip. */
+function filterAnchorRect(anchor: HTMLElement, width: number) {
+	const { left, right, top, bottom } = anchor.getBoundingClientRect();
+	return { left, right: anchor.matches(".table-chip-open") ? left + width : right, top, bottom };
+}
+
+/** How many lines of a cell's box are in sight: all of them up to six. */
+const boxRows = (text: string) => Math.min(6, Math.max(2, text.split(/\r?\n/).length));
+
+/**
+ * A line break where the cursor is in a cell's box of several lines. With Shift, or with nothing, Enter makes one there
+ * by itself; with Alt, the key Excel and Sheets have for it, the box does nothing, and the next line was typed onto this one.
+ */
+export function breakLineIn(box: HTMLTextAreaElement) {
+	// As typed, so that the box's own Ctrl+Z takes it back.
+	if (document.execCommand?.("insertText", false, "\n")) return;
+	const broken = withLineBreak(box.value, box.selectionStart, box.selectionEnd);
+	box.value = broken.text;
+	box.rows = boxRows(broken.text);
+	box.setSelectionRange(broken.caret, broken.caret);
+}
+
 const isContextMenuKey = (e: KeyboardEvent) => e.key === "ContextMenu" || (e.shiftKey && e.key === "F10");
 
 /** Anchors a keyboard-invoked context menu neatly beneath its focused element. */
@@ -2270,7 +2294,7 @@ export function TableView(props: { path: string; group?: number }) {
 	const closeFilterMenu = (restoreFocus = false) => {
 		const menu = filterMenu();
 		setFilterMenu(null);
-		if (restoreFocus && menu?.anchor.isConnected) menu.anchor.focus();
+		if (restoreFocus) (menu?.anchor.isConnected ? menu.anchor : rootEl)?.focus({ preventScroll: true });
 	};
 
 	const openFilterMenu = (col: number, anchor: HTMLElement) => {
@@ -2279,10 +2303,10 @@ export function TableView(props: { path: string; group?: number }) {
 			closeFilterMenu(false);
 			return;
 		}
-		const rect = anchor.getBoundingClientRect();
+		const width = Math.min(280, window.innerWidth - 16);
 		const placed = placeAnchoredMenu(
-			rect,
-			{ width: Math.min(280, window.innerWidth - 16), height: 320 },
+			filterAnchorRect(anchor, width),
+			{ width, height: 320 },
 			{ width: window.innerWidth, height: window.innerHeight },
 			8,
 			4,
@@ -2300,7 +2324,7 @@ export function TableView(props: { path: string; group?: number }) {
 				const target = e.target as HTMLElement | null;
 				if (!target) return;
 				if (target.closest(".table-filter-pop")) return;
-				if (target.closest(".table-th-filter")) return;
+				if (target.closest(".table-th-filter, .table-chip-open")) return;
 				closeFilterMenu(false);
 			};
 			const onKeyDown = (e: KeyboardEvent) => {
@@ -4787,7 +4811,18 @@ export function TableView(props: { path: string; group?: number }) {
 				nl;
 			cellEdits.push({ start: curText.length, end: curText.length, text: block });
 		}
-		if (!cellEdits.length) return;
+		// What was pasted stays selected, as in Excel and Sheets: to see where it went, to copy it on, to clear it again.
+		const selectPasted = () => {
+			flush();
+			if (disposed || isModelGone()) return;
+			const into = grid.map((_, i) => list[startVisRow + i]?.index ?? t.rows.length + startVisRow + i - list.length);
+			const width = greatest(grid, (r) => r.length);
+			const range = pastedRange(into, cols.slice(startVisCol, startVisCol + width), displayRows());
+			if (!range) return;
+			setCellAnchor(range.to);
+			focusCell(range.from.row, range.from.column, { keepAnchor: true });
+		};
+		if (!cellEdits.length) return selectPasted();
 		// A block pasted over the first row of a table with no header row writes cells of the file's first record
 		// (`keptEdits`).
 		const kept = keptEdits(coalesceZeroWidthEdits(cellEdits));
@@ -4808,6 +4843,7 @@ export function TableView(props: { path: string; group?: number }) {
 		// loop (`greatest`): with the rows spread into `Math.max`, a paste of 130,000 rows landed and then threw here.
 		const fit = pasteFit(greatest(grid, (r) => r.length), startVisCol, cols.length);
 		notify(pasteNotice(grid.length, fit.cols, fit.leftOut, tableModKeyLabel()));
+		selectPasted();
 	};
 
 	// --- In-table Find & Replace (Ctrl+F / Ctrl+H) --------------------------
@@ -5064,6 +5100,15 @@ export function TableView(props: { path: string; group?: number }) {
 		revealMatch(remaining[nextIdx]!);
 	};
 
+	/** What the last "Replace all" did, for as long as the find bar asks for the same thing and the table is as it left it. */
+	const [replacedIn, setReplacedIn] = createSignal<{ cells: number; by: string } | null>(null);
+	const findAsked = () => JSON.stringify([findQuery(), replaceText(), findOptions(), model?.getAlternativeVersionId()]);
+	const replacedNow = () => {
+		table();
+		const said = replacedIn();
+		return said && said.by === findAsked() ? said.cells : 0;
+	};
+
 	const replaceAll = () => {
 		if (!guardWritable()) return;
 		const query = findQuery();
@@ -5089,7 +5134,8 @@ export function TableView(props: { path: string; group?: number }) {
 		const changed = applyCellUpdates(updates);
 		if (!changed) return;
 		setFindMatchIdx(0);
-		notify(`Replaced in ${changed} ${changed === 1 ? "cell" : "cells"} (${tableModKeyLabel()}+Z to undo).`);
+		// Said where one is looking, and gone with the next search. A notice each time piled up over the table.
+		setReplacedIn({ cells: changed, by: findAsked() });
 	};
 
 	/** Jumps to the next (`delta = 1`, F8) or previous (`delta = -1`, Shift+F8) inline validation issue. */
@@ -6785,20 +6831,40 @@ export function TableView(props: { path: string; group?: number }) {
 						for {onlyTicket()} <Icon name="close" />
 					</button>
 				</Show>
-				<For each={activeFilterCols()}>
-					{([col, colFilter]) => {
-						const summary = () => describeColumnFilter(headerName(col) || `Column ${col + 1}`, colFilter, optionsForColumn(col));
+				{/* By column, so that a chip stays the same one while the filter it has opened is changed. */}
+				<For each={activeFilterCols().map(([col]) => col)}>
+					{(col) => {
+						const summary = () => {
+							const colFilter = colFilters().get(col);
+							return colFilter ? describeColumnFilter(headerName(col) || `Column ${col + 1}`, colFilter, optionsForColumn(col)) : "";
+						};
 						return (
-							<button
-								type="button"
-								class="doc-status tone-active table-col-chip"
-								aria-pressed="true"
-								title={`${summary()}. Click to clear this column filter.`}
-								onClick={() => setColumnFilter(col, undefined)}
-							>
-								<span>{summary()}</span>
-								<Icon name="close" />
-							</button>
+							<span class="doc-status tone-active table-col-chip">
+								<button
+									type="button"
+									class="table-chip-open"
+									aria-haspopup="dialog"
+									aria-expanded={filterMenu()?.column === col ? "true" : "false"}
+									title={`${summary()}. Click to change this filter.`}
+									onClick={(e) => openFilterMenu(col, e.currentTarget)}
+								>
+									{summary()}
+								</button>
+								<button
+									type="button"
+									class="table-chip-x"
+									title="Clear this filter"
+									aria-label={`Clear the filter ${summary()}`}
+									onClick={() => {
+										if (filterMenu()?.column === col) closeFilterMenu(false);
+										setColumnFilter(col, undefined);
+										// The button goes with its chip, and the keyboard would go to nobody.
+										queueMicrotask(() => rootEl?.focus({ preventScroll: true }));
+									}}
+								>
+									<Icon name="close" />
+								</button>
+							</span>
 						);
 					}}
 				</For>
@@ -7072,11 +7138,12 @@ export function TableView(props: { path: string; group?: number }) {
 							}
 						>
 							<span
-								class={["table-find-count", { empty: Boolean(findQuery()) && findMatches().length === 0 }]}
+								class={["table-find-count", { empty: Boolean(findQuery()) && findMatches().length === 0 && !replacedNow() }]}
 								role="status"
 								aria-live="polite"
+								title={replacedNow() ? `Replaced in ${replacedNow()} ${replacedNow() === 1 ? "cell" : "cells"} (${tableModKeyLabel()}+Z to undo)` : undefined}
 							>
-								{findQuery()
+								{replacedNow() ? `${replacedNow()} replaced` : findQuery()
 									? findMatches().length
 										? `${currentMatchIdx() + 1}/${findMatches().length}`
 										: "0/0"
@@ -7801,7 +7868,8 @@ export function TableView(props: { path: string; group?: number }) {
 																		<textarea
 																			class="table-cell-multiline"
 																			value={initVal}
-																			rows={Math.min(6, Math.max(2, initVal.split(/\r?\n/).length))}
+																			rows={boxRows(initVal)}
+																			onInput={(e) => void (e.currentTarget.rows = boxRows(e.currentTarget.value))}
 																			aria-label={`${headerName(targetCol) || "Cell"}, row ${rowIdx + 1} (${tableModKeyLabel()}+Enter to save)`}
 																			ref={(el) =>
 																				queueMicrotask(() => {
@@ -7822,6 +7890,9 @@ export function TableView(props: { path: string; group?: number }) {
 																				if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
 																					e.preventDefault();
 																					finish(e.currentTarget.value, cellRange()?.isMulti ? "range" : "down");
+																				} else if (e.key === "Enter" && e.altKey) {
+																					e.preventDefault();
+																					breakLineIn(e.currentTarget);
 																				} else if (e.key === "Tab") {
 																					e.preventDefault();
 																					finish(e.currentTarget.value, e.shiftKey ? "prev" : "next");
@@ -7885,9 +7956,9 @@ export function TableView(props: { path: string; group?: number }) {
 																				e.preventDefault();
 																				const el = e.currentTarget;
 																				const at = el.selectionStart ?? el.value.length;
-																				const nextSeed = `${el.value.slice(0, at)}\n${el.value.slice(el.selectionEnd ?? at)}`;
+																				const broken = withLineBreak(el.value, at, el.selectionEnd ?? at);
 																				done = true;
-																				const nextEdit = { ghost: false as const, row: rowIdx, column: targetCol, seed: nextSeed, forceMultiline: true, caret: at + 1 };
+																				const nextEdit = { ghost: false as const, row: rowIdx, column: targetCol, seed: broken.text, forceMultiline: true, caret: broken.caret };
 																				if (multilineTimer !== undefined) clearTimeout(multilineTimer);
 																				multilineTimer = setTimeout(() => {
 																					multilineTimer = undefined;
@@ -8005,7 +8076,8 @@ export function TableView(props: { path: string; group?: number }) {
 																<textarea
 																	class="table-cell-multiline"
 																	value={seed}
-																	rows={Math.min(6, Math.max(2, seed.split(/\r?\n/).length))}
+																	rows={boxRows(seed)}
+																	onInput={(e) => void (e.currentTarget.rows = boxRows(e.currentTarget.value))}
 																	placeholder={colLabel()}
 																	aria-label={`New row, ${colLabel()} (${tableModKeyLabel()}+Enter to save)`}
 																	ref={(el) =>
@@ -8022,6 +8094,9 @@ export function TableView(props: { path: string; group?: number }) {
 																		if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
 																			e.preventDefault();
 																			finish(e.currentTarget.value, "down");
+																		} else if (e.key === "Enter" && e.altKey) {
+																			e.preventDefault();
+																			breakLineIn(e.currentTarget);
 																		} else if (e.key === "Tab") {
 																			e.preventDefault();
 																			finish(e.currentTarget.value, e.shiftKey ? "prev" : "next");
@@ -8081,9 +8156,9 @@ export function TableView(props: { path: string; group?: number }) {
 																		e.preventDefault();
 																		const el = e.currentTarget;
 																		const at = el.selectionStart ?? el.value.length;
-																		const nextSeed = `${el.value.slice(0, at)}\n${el.value.slice(el.selectionEnd ?? at)}`;
+																		const broken = withLineBreak(el.value, at, el.selectionEnd ?? at);
 																		done = true;
-																		const nextEdit = { ghost: true as const, column: targetCol, seed: nextSeed, forceMultiline: true, caret: at + 1 };
+																		const nextEdit = { ghost: true as const, column: targetCol, seed: broken.text, forceMultiline: true, caret: broken.caret };
 																		if (multilineTimer !== undefined) clearTimeout(multilineTimer);
 																		multilineTimer = setTimeout(() => {
 																			multilineTimer = undefined;
@@ -8388,12 +8463,15 @@ export function TableView(props: { path: string; group?: number }) {
 					const remeasurePopover = () => {
 						if (disposed || !popEl?.isConnected) return;
 						const cur = menu();
+						// Opened from its chip, which is over the table: no scrolling takes that away, and it goes itself as soon as
+						// everything is ticked again, which is no reason to shut the list one is ticking in.
+						const chip = cur.anchor.matches(".table-chip-open");
 						if (!cur.anchor.isConnected) {
-							closeFilterMenu(false);
+							if (!chip) closeFilterMenu(false);
 							return;
 						}
 						const anchorRect = cur.anchor.getBoundingClientRect();
-						if (scrollEl && filterPopoverScrollAction(anchorRect, scrollEl.getBoundingClientRect()) === "close") {
+						if (!chip && scrollEl && filterPopoverScrollAction(anchorRect, scrollEl.getBoundingClientRect()) === "close") {
 							closeFilterMenu(false);
 							return;
 						}
@@ -8401,7 +8479,7 @@ export function TableView(props: { path: string; group?: number }) {
 						const measuredW = Math.ceil(popRect.width) || Math.min(280, window.innerWidth - 16);
 						const measuredH = Math.ceil(popRect.height) || 260;
 						const placed = placeAnchoredMenu(
-							anchorRect,
+							filterAnchorRect(cur.anchor, measuredW),
 							{ width: measuredW, height: measuredH },
 							{ width: window.innerWidth, height: window.innerHeight },
 							8,

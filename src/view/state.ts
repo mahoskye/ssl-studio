@@ -190,6 +190,12 @@ export const holdNotices = (held: boolean) => void (noticesHeld = held);
 const noticesSeenNow = () => !noticesHeld && (typeof document === "undefined" || typeof document.hasFocus !== "function" || document.hasFocus());
 
 /**
+ * What a notice says apart from its numbers: "Cleared 3 cells" and "Cleared 1 cell" are the same said twice. Names and
+ * ticket numbers count, since those are about something else.
+ */
+export const sayingOf = (text: string) => text.replace(/(?<![\w“"'/\\.#-])\d[\d,]*(?![\w./\\-])(?:( [a-z]+?)e?s?\b)?/g, "#$1");
+
+/**
  * Says something at the window's corner, the way VS Code does: it leaves the screen after a while and is kept
  * behind the bell in the status bar until it is cleared. An error with something to do about it, and a notice of
  * something that is still so (`now`), stay on screen. All of it is written to Output too.
@@ -205,8 +211,12 @@ export function notify(text: string, kind: Message["kind"] = "info", action?: Me
 		shown = plainFileError(safe, snapshot(state).workspace?.root);
 	}
 	const message: Message = { id, kind, text: shown, action, ...(now ? { now } : {}) };
+	// Done again, the newer takes the older one's place, as nobody needs both. The bell keeps them all. One with something
+	// to press, or that is still so, is not put away by a later one: what it offers is about its own.
+	const saying = kind === "info" ? sayingOf(shown) : null;
+	const again = (m: Message) => m.text === shown || (saying !== null && m.kind === "info" && !m.action && !m.now && sayingOf(m.text) === saying);
 	setState((s) => {
-		s.messages = [...s.messages.filter((m) => m.text !== shown).slice(-4), message];
+		s.messages = [...s.messages.filter((m) => !again(m)).slice(-4), message];
 		s.notices = [...s.notices.filter((m) => m.text !== shown).slice(1 - MAX_NOTICES), message];
 	});
 	if (now || (kind === "error" && action)) return;

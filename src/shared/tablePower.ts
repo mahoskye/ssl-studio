@@ -1158,6 +1158,28 @@ export function pasteStart(
 }
 
 /**
+ * The selection a paste leaves, as in Excel and Sheets: all the cells it wrote, `from` the top left one, which is the
+ * cell at hand, `to` the last. `rows` are the pasted rows by their place in the file, `shown` all rows as they are shown
+ * once they are pasted. Null when they do not stand together there (a sort moved some, a filter hides some): a range
+ * between their ends would take in cells nobody pasted.
+ */
+export function pastedRange(
+	rows: readonly number[],
+	columns: readonly number[],
+	shown: readonly { index: number }[],
+): { from: { row: number; column: number }; to: { row: number; column: number } } | null {
+	if (!rows.length || !columns.length) return null;
+	const first = shown.findIndex((r) => r.index === rows[0]);
+	if (first < 0 || rows.some((row, i) => shown[first + i]?.index !== row)) return null;
+	return { from: { row: rows[0]!, column: columns[0]! }, to: { row: rows.at(-1)!, column: columns.at(-1)! } };
+}
+
+/** The text of a cell with a line break where the cursor is, in place of what is selected, and where the cursor is after. */
+export function withLineBreak(text: string, from: number, to: number): { text: string; caret: number } {
+	return { text: `${text.slice(0, from)}\n${text.slice(to)}`, caret: from + 1 };
+}
+
+/**
  * Tells an open cell editor whether the text is still the one it was opened on. An editor writes to the row and
  * column it was opened on, which are places in the text as it was then; after a reload from disk with rows added
  * above, or an edit from another view, the same numbers are another cell. The editor keeps `stamp()` from when it
