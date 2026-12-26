@@ -2583,6 +2583,12 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .table-bar .doc-status.table-for,
 .table-bar .doc-status.table-col-chip { min-height: 0; line-height: 1.6; color: var(--strong-fg); background: color-mix(in srgb, var(--accent) 14%, transparent); max-width: 24ch; }
 .table-bar .doc-status.table-col-chip > span { overflow: hidden; text-overflow: ellipsis; }
+/* A filter's chip is two buttons: its words open the filter, its cross takes it away. */
+.table-bar span.table-col-chip { padding: 0; gap: 0; }
+.table-bar .table-col-chip > button { min-height: 0; padding: 0; font: inherit; color: inherit; background: none; border: 0; border-radius: 999px; cursor: pointer; }
+.table-bar .table-col-chip > .table-chip-open { min-width: 0; padding-left: var(--space-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table-bar .table-col-chip > .table-chip-x { flex: none; display: inline-flex; align-items: center; align-self: stretch; padding: 0 var(--space-2); }
+.table-bar .table-col-chip > button:hover { background: color-mix(in srgb, var(--accent) 20%, transparent); }
 .table-bar .table-clear-all { font-size: var(--text-sm); padding: 0 var(--space-2); white-space: nowrap; }
 /* A ticket's key in a registry's row: a way to the ticket, in the cell's own type. */
 .table-view td button.table-ticket { min-height: 0; padding: 0; font: inherit; }

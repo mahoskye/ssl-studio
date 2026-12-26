@@ -1857,7 +1857,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		replaceBody: try {
 			if (!skipConfirm) {
 				// The question names what is replaced: the text that was searched, with the switches it was searched with.
-				const prompt = replaceQuestion({ query, regex: options.regex, caseSensitive: options.caseSensitive, wholeWord: options.wholeWord, replacement: with_, matches: total, files: paths.length, safeDocs: protect });
+				const prompt = replaceQuestion({ query, regex: options.regex, caseSensitive: options.caseSensitive, wholeWord: options.wholeWord, replacement: with_, matches: total, files: paths.length, safeDocs: protect, paths });
 				const roTail = formatReadOnlySkipNote(skippedReadOnly, "sentence");
 				const fullPrompt = roTail ? `${prompt} ${roTail}` : prompt;
 				if (paths.length > 1) {

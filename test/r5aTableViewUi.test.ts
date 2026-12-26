@@ -160,6 +160,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 }));
 
 const {
+	breakLineIn,
 	coalesceZeroWidthEdits,
 	colSnapshotTransitionKey,
 	countVisibleFrozenColumns,
@@ -470,6 +471,58 @@ describe("Tab on a selected cell", () => {
 		expect(from(2, 5, false, false)).toBeNull();
 		expect(from(-1, 0)).toBeNull();
 		expect(from(0, 9)).toBeNull();
+	});
+});
+
+describe("Alt+Enter in a cell's box of several lines", () => {
+	const box = (value: string, from: number, to = from) => ({
+		value,
+		rows: 2,
+		selectionStart: from,
+		selectionEnd: to,
+		setSelectionRange(a: number, b: number) {
+			Object.assign(this, { selectionStart: a, selectionEnd: b });
+		},
+	});
+
+	test("makes a line break where the cursor is, in place of what is selected, and the box grows with its lines", () => {
+		const doc = (globalThis as any).document;
+		(globalThis as any).document = { ...doc, execCommand: undefined };
+		try {
+			const el = box("one\ntwothree", 7);
+			breakLineIn(el as any);
+			expect(el).toMatchObject({ value: "one\ntwo\nthree", rows: 3, selectionStart: 8, selectionEnd: 8 });
+			const over = box("ab--cd", 2, 4);
+			breakLineIn(over as any);
+			expect(over.value).toBe("ab\ncd");
+		} finally {
+			(globalThis as any).document = doc;
+		}
+		// Both boxes have it: the one of a row, and the one of the blank last row.
+		const src = readSrc("../src/view/editor/TableView.tsx");
+		expect(src.split('} else if (e.key === "Enter" && e.altKey) {').length - 1).toBe(2);
+		expect(src.split("breakLineIn(e.currentTarget);").length - 1).toBe(2);
+	});
+});
+
+describe("The chip of a column's filter, and what Replace all says", () => {
+	const src = readSrc("../src/view/editor/TableView.tsx");
+
+	test("the chip's words open the filter, and only its cross takes it away", () => {
+		const chips = src.slice(src.indexOf("<For each={activeFilterCols()"), src.indexOf('class="link table-clear-all"'));
+		const [words, cross] = chips.split('class="table-chip-x"');
+		expect(words).toContain("onClick={(e) => openFilterMenu(col, e.currentTarget)}");
+		expect(words).not.toContain("setColumnFilter(");
+		expect(cross).toContain("setColumnFilter(col, undefined);");
+		// A press on the chip is no press outside the filter, or it would shut and open again.
+		expect(src).toContain('if (target.closest(".table-th-filter, .table-chip-open")) return;');
+	});
+
+	test("how many cells were replaced is said in the find bar, and in no notice", () => {
+		const replaceAll = src.slice(src.indexOf("const replaceAll = () => {"), src.indexOf("/** Jumps to the next (`delta = 1`, F8)"));
+		expect(replaceAll).toContain("setReplacedIn({ cells: changed, by: findAsked() });");
+		expect(replaceAll).not.toContain("notify(");
+		expect(src).toContain("{replacedNow() ? `${replacedNow()} replaced` : findQuery()");
 	});
 });
 

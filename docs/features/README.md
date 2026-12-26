@@ -53,7 +53,7 @@ invariants:
 | `W2` | [Local History](local-history-and-snapshots.md) | 1 of 54 | SQLite snapshots, size limits, timeline diff & restore (0052) |
 | `W3` | [Markdown Live](markdown-live-preview-and-inspector.md) | 4 of 64 | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
 | `W3` | [Working Docs](working-documents-tickets-and-exports.md) | 11 of 68 | `project.toml`, tickets/specs/catalogs, imports, DOCX (0012–0031) |
-| `W3` | [CSV & Tables](csv-registries-and-table-editor.md) | 2 of 61 | Lossless text-backed CSV/TSV/TAB grid, registry checks (0019) |
+| `W3` | [CSV & Tables](csv-registries-and-table-editor.md) | 5 of 61 | Lossless text-backed CSV/TSV/TAB grid, registry checks (0019) |
 | `W3` | [Blocks & Graph](blocks-view-and-call-graph.md) | 2 of 64 | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
 | `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | 6 of 69 | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
 | `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | 8 of 67 | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |

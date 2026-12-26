@@ -452,8 +452,10 @@ const becomes = (replacement: string) => (replacement ? `“${shown(replacement)
  * was searched, and what it becomes: it used to give only the number of matches and what they become, and the
  * text replaced is the one that was searched, which the search box need not hold any more.
  */
-export function replaceQuestion(asked: ReplaceAsked & { safeDocs?: boolean }): string {
-	const safeTail = asked.safeDocs ? " Safe docs skips YAML keys, Markdown link targets, and invalid .plan.json edits." : "";
+export function replaceQuestion(asked: ReplaceAsked & { safeDocs?: boolean; paths?: readonly string[] }): string {
+	// Said only where there is something for it to skip: of a replace in scripts alone it says nothing.
+	const documents = !asked.paths || asked.paths.some((path) => /\.(?:md|markdown|plan\.json)$/i.test(path));
+	const safeTail = asked.safeDocs && documents ? " Safe docs skips YAML keys, Markdown link targets, and invalid .plan.json edits." : "";
 	return `Replace ${counted(asked.matches, "match", "matches")} of ${searchedWords(asked.query, asked)} in ${counted(asked.files, "file", "files")} with ${becomes(asked.replacement)}? Each file that is written is first kept as it was in its local history.${safeTail}`;
 }
 
