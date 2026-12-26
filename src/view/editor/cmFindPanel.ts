@@ -1,10 +1,11 @@
 // Find and replace in a document: the bar a table has, in place of CodeMirror's own, with how many matches there are
 // and which one this is. The finding itself, its marks and its keys are CodeMirror's.
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, openSearchPanel, replaceAll, replaceNext, SearchQuery, setSearchQuery } from "@codemirror/search";
-import { EditorSelection, StateEffect, type EditorState } from "@codemirror/state";
+import { EditorSelection, StateEffect, type EditorState, type TransactionSpec } from "@codemirror/state";
 import { EditorView, runScopeHandlers, type Panel, type ViewUpdate } from "@codemirror/view";
 import { displayKey } from "../keys";
 import { ICON } from "../icons";
+import { searchBegunField, searchBegunHere } from "./cmBoxState";
 import "./findBar.css";
 
 /** Opens the bar's second half: what to put in place of a match. */
@@ -87,17 +88,36 @@ export function cmFindPanel(view: EditorView): Panel {
 		view.dispatch({ effects: setSearchQuery.of(query) });
 		return query;
 	};
-	/** What is typed is looked for at once, from where the cursor is on, and shown: the keyboard stays in the box. */
+	/** What was selected where the search was begun, or gone on with by hand, and whether that is in a drawn table or callout. */
+	let begun = view.state.selection.main;
+	let inBox = view.state.field(searchBegunField, false);
+	let looking = false;
+	const goTo = (spec: TransactionSpec) => {
+		looking = true;
+		try {
+			view.dispatch(spec);
+		} finally {
+			looking = false;
+		}
+	};
+	/**
+	 * What is typed is looked for at once, from where the search was begun on, and shown: the keyboard stays in the box.
+	 * Where it is nowhere the search is back where it was begun. "gone" stood at the "go" found on the way, and with the
+	 * bar closed the next word was written over it.
+	 */
 	const look = () => {
 		fit(find);
 		const query = commit();
-		if (!query?.search || !query.valid) return;
-		const from = view.state.selection.main.from;
-		const found = [query.getCursor(view.state, from).next(), query.getCursor(view.state).next()].find((next) => !next.done)?.value;
-		if (!found) return;
+		if (!query) return;
+		const { from } = begun;
+		const found = !query.search || !query.valid ? undefined : [query.getCursor(view.state, from).next(), query.getCursor(view.state).next()].find((next) => !next.done)?.value;
+		if (!found) {
+			if (!begun.eq(view.state.selection.main)) goTo({ selection: begun, effects: [EditorView.scrollIntoView(begun, { y: "nearest" }), ...(inBox ? [searchBegunHere.of(null)] : [])], userEvent: "select.search" });
+			return;
+		}
 		// All of it, with some room beside it: a row of a table is one long line, and showed the first two letters.
 		const whole = EditorSelection.range(found.to, found.from);
-		view.dispatch({ selection: { anchor: found.from, head: found.to }, effects: EditorView.scrollIntoView(whole, { y: "center", xMargin: 40 }), userEvent: "select.search" });
+		goTo({ selection: { anchor: found.from, head: found.to }, effects: EditorView.scrollIntoView(whole, { y: "center", xMargin: 40 }), userEvent: "select.search" });
 	};
 	const toggle = (text: string, title: string) => {
 		const el = button("table-find-toggle", title, () => {
@@ -114,7 +134,13 @@ export function cmFindPanel(view: EditorView): Panel {
 	const next = button("icon-btn table-find-icon-btn", "Next match (Enter)", () => findNext(view), { icon: "arrow-down" });
 	const one = button("table-find-btn", "Replace this match (Enter)", () => replaceNext(view), { text: "Replace" });
 	const all = button("table-find-btn", `Replace all matches (${displayKey("ctrl+enter")})`, () => replaceAll(view), { text: "Replace all" });
-	const close = button("icon-btn table-find-icon-btn table-find-close", "Close (Escape)", () => (closeSearchPanel(view), view.focus()), { icon: "close" });
+	const close = button("icon-btn table-find-icon-btn table-find-close", "Close (Escape)", () => {
+		const writing = document.activeElement?.closest(".cm-md-table-card, .cm-md-callout");
+		closeSearchPanel(view);
+		if (!writing) view.focus();
+	}, { icon: "close" });
+	// It takes no keyboard: what was being written in a cell went on over the last match, elsewhere.
+	close.addEventListener("mousedown", (e) => e.preventDefault());
 
 	const second = document.createElement("div");
 	second.className = "table-find-group cm-find-second";
@@ -183,6 +209,8 @@ export function cmFindPanel(view: EditorView): Panel {
 					if (effect.is(showReplace)) showSecond(true);
 				}
 			}
+			if (update.selectionSet && !looking) [begun, inBox] = [update.state.selection.main, update.state.field(searchBegunField, false)];
+			else if (update.docChanged) begun = begun.map(update.changes);
 			if (update.startState.readOnly !== update.state.readOnly) showSecond(false);
 			if (asked || update.docChanged || update.selectionSet) tell(update.state);
 		},

@@ -759,14 +759,19 @@ test("code that begins on a list item's own line is drawn as code of its languag
 		const view: any = Object.assign(headless(liveState(doc, doc.length)), { visibleRanges: [{ from: 0, to: doc.length }] });
 		const found: string[][] = [];
 		(liveInlinePlugin as any).create(view).decorations.between(0, doc.length, (from: number, to: number, deco: any) => {
-			if (deco.spec.widget?.constructor.name === "CodeHeaderWidget") found.push([doc.slice(from, to), deco.spec.widget.lang]);
+			if (deco.spec.widget?.constructor.name === "CodeHeaderWidget") found.push([doc.slice(from, to), deco.spec.widget.lang]), rooms.push(deco.spec.widget.after);
 		});
 		return found;
 	};
+	/** The columns each head leaves to what stands before it on its line. */
+	const rooms: number[] = [];
 	expect(heads("1. ```ssl\n   x := 1;\n   ```\n2. Run it\n")).toEqual([["```ssl", "ssl"]]);
 	expect(heads("10. ```sql\n    select 1\n    ```\n\nend\n")).toEqual([["```sql", "sql"]]);
 	expect(heads("- ```mermaid\n  graph TD\n  ```\n\nend\n")).toEqual([["```mermaid", "mermaid"]]);
 	expect(heads("```ssl\nx := 1;\n```\n\n   ~~~js\n   1\n   ~~~\n\nend\n")).toEqual([["```ssl", "ssl"], ["   ~~~js", "js"]]);
+	expect(rooms).toEqual([3, 4, 2, 0, 0]);
+	heads("1.\t```sql\n\tselect 1\n\t```\n\nend\n");
+	expect(rooms.at(-1)).toBe(4);
 });
 
 describe("P3: actions that write the table again keep the cells beyond the header's columns", () => {

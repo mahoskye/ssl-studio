@@ -33,6 +33,7 @@ import {
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
+import { boxInUseEffect, boxInUseField, searchBegunHere } from "./cmBoxState";
 import { cmFindPanel, openFind } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, ViewPlugin, type Command, type KeyBinding } from "@codemirror/view";
@@ -85,7 +86,7 @@ import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { showPanel } from "../panels/registry";
 import { canonical, folderForPath, notify, openLinePicker, state as appState, workspaceResetEpoch } from "../state";
-import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, searchBegunHere, type BoxHeld, type CalloutWidgetHost, type HistoryFallback, type TableWidgetHost } from "./cmLiveShared";
+import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type BoxHeld, type CalloutWidgetHost, type HistoryFallback, type TableWidgetHost } from "./cmLiveShared";
 import { IMAGE_FILE_RE, saveImageAttachment } from "./imageResolve";
 import {
 	computeDuplicateLineOrSelection,
@@ -128,10 +129,11 @@ export const cmRedo: Command = (view) => {
  * went nowhere, the box it was begun in is opened again just as it was.
  */
 const findEndsInTheCell = EditorView.updateListener.of((update) => {
-	if (!searchPanelOpen(update.startState) || searchPanelOpen(update.state) || cardInUse()) return;
+	if (!searchPanelOpen(update.startState) || searchPanelOpen(update.state)) return;
 	const { view } = update;
 	const begun = begunIn.get(view);
 	begunIn.delete(view);
+	if (cardInUse()) return;
 	intoTheBox(view, begun?.doc.eq(view.state.doc) && begun.main.eq(view.state.selection.main) ? begun.held : null);
 });
 
@@ -172,15 +174,39 @@ const cardInUse = () => (document.activeElement instanceof HTMLElement ? documen
 /** The name of the keys that work in such a box. */
 const IN_A_BOX = "box";
 
-/** The keys of finding, taken from a drawn table or callout and its boxes before they have them. */
+/**
+ * The keys of finding, taken from a drawn table or callout and its boxes before they have them. It also tells the state
+ * which of these has the keyboard, once the page has settled: a box may gain or lose it while the document is being drawn.
+ */
 export const boxKeys = ViewPlugin.define((view) => {
+	let asked = false;
+	const tell = () => {
+		if (asked) return;
+		asked = true;
+		queueMicrotask(() => {
+			asked = false;
+			if (!view.dom.isConnected) return;
+			const card = cardInUse();
+			const at = card && view.dom.contains(card) ? (card.__liveFrom?.() ?? null) : null;
+			if (at !== view.state.field(boxInUseField, false)) view.dispatch({ effects: boxInUseEffect.of(at) });
+		});
+	};
+	view.dom.addEventListener("focusin", tell);
+	view.dom.addEventListener("focusout", tell);
 	const press = (e: KeyboardEvent) => {
 		if (e.isComposing || !(e.target instanceof HTMLElement) || !e.target.closest(CARDS) || !runScopeHandlers(view, e, IN_A_BOX)) return;
 		e.preventDefault();
 		e.stopPropagation();
 	};
 	view.dom.addEventListener("keydown", press, true);
-	return { destroy: () => view.dom.removeEventListener("keydown", press, true) };
+	return {
+		update: () => void (view.state.field(boxInUseField, false) !== null && tell()),
+		destroy() {
+			view.dom.removeEventListener("keydown", press, true);
+			view.dom.removeEventListener("focusin", tell);
+			view.dom.removeEventListener("focusout", tell);
+		},
+	};
 });
 
 /** Opens CodeMirror's search panel docked cleanly at the top of the Markdown page (matching VS Code & Obsidian). */

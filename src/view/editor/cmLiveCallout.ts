@@ -19,6 +19,7 @@ import {
 	CALLOUT_PRESETS,
 	CALLOUT_SPECS,
 	calloutPlaces,
+	lineChange,
 	pasteUrlOverSelection,
 	serializeCalloutBlock,
 	type ParsedCallout,
@@ -447,10 +448,12 @@ export class CalloutWidget extends WidgetType {
 			if (serialized === null) return;
 			typedBlock = keepEmpty ? serialized : null;
 			const typed = patch.typed?.();
+			// Only what is another: written whole, a selection in it was moved to its beginning or its end.
+			const change = lineChange(existing, serialized);
 			ctrl.selfDispatching = true;
 			try {
 				ctrl.view.dispatch({
-					changes: { from: curFrom, to: curTo, insert: serialized },
+					changes: { from: curFrom + change.from, to: curFrom + change.to, insert: change.insert },
 					userEvent: "input.callout",
 					annotations: typed ? typedInBox.of(typed) : [],
 				});
@@ -969,6 +972,8 @@ export class CalloutWidget extends WidgetType {
 
 		/** The title or the text, whichever has the keyboard. */
 		const boxInUse = () => (document.activeElement === titleInput ? titleInput : ctrl.bodyTextarea && document.activeElement === ctrl.bodyTextarea ? ctrl.bodyTextarea : null);
+
+		root.__liveFrom = () => ctrl.from;
 
 		root.__liveHeld = () => {
 			const box = boxInUse();

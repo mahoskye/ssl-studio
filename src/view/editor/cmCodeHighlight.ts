@@ -14,7 +14,7 @@ import { fenceContainerIndent, isFenceClose, parseFenceOpen, scanQuotePrefix, st
 import { frontMatter } from "../../shared/frontMatter";
 import { currentThemeVersion, syncCodeTokenStyles } from "../themes/themes";
 import { liveBlockField } from "./cmLivePlugin";
-import { rawEditBlockField, refreshLiveEffect, searchStateSig, setRawEditBlockEffect } from "./cmLiveShared";
+import { blocksShownSig, refreshLiveEffect, searchStateSig, setRawEditBlockEffect } from "./cmLiveShared";
 import { getCachedCodeTokens, resolveCodeLanguage, tokenizeCodeBlock } from "./markdownCode";
 
 /** Dispatched once async Monaco tokenization completes for one or more visible code fences. */
@@ -160,7 +160,7 @@ export const liveCodeHighlightPlugin = ViewPlugin.fromClass(
 							e.is(setRawEditBlockEffect),
 					),
 			);
-			const rawChanged = update.startState.field(rawEditBlockField, false) !== update.state.field(rawEditBlockField, false);
+			const rawChanged = blocksShownSig(update.startState) !== blocksShownSig(update.state);
 			const searchChanged = searchStateSig(update.startState) !== searchStateSig(update.state);
 			if (
 				update.docChanged ||

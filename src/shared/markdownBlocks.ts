@@ -69,7 +69,7 @@ export function linesWithoutTasks(text: string): (line: number) => boolean {
 		const own = words[i]!;
 		if (own.startsWith("|") || /^\$\$[^$]+\$\$$/.test(own) || LINK_DEFINED.test(own) || /^\[\^[^\]]+\]:/.test(own) || (quotes(i) > 0 && /^\[![\w-]+\]/.test(own))) left.add(i);
 		else if (own === "$$") {
-			const end = words.findIndex((other, at) => at > i && other === "$$");
+			const end = words.indexOf("$$", i + 1);
 			for (let at = i; at <= Math.max(i, end); at++) left.add(at);
 		}
 	}

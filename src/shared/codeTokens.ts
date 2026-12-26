@@ -90,8 +90,11 @@ export function normalizeFenceLang(raw: string | null | undefined): string {
 /** The marks of a list's items that code begins after on the same line (`1. ```ssl`), after those of a quote. */
 const ITEM_BEFORE_FENCE = /^((?:[ \t]*>)*)([ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+)(?=`{3}|~{3})/;
 
-/** The line that opens a block of code as the code's further lines are written: with room where an item's mark stands. */
-export const withoutItemMark = (line: string): string => line.replace(ITEM_BEFORE_FENCE, (_, quotes: string, marks: string) => quotes + marks.replace(/[^ \t]/g, " "));
+/**
+ * The line that opens a block of code as the code's further lines are written: with room where an item's mark stands. A
+ * tab after the mark is that room by itself.
+ */
+export const withoutItemMark = (line: string): string => line.replace(ITEM_BEFORE_FENCE, (_, quotes: string, marks: string) => quotes + marks.replace(/[^ \t]/g, " ").replace(/ {1,3}\t/g, "\t"));
 
 /**
  * Extracts container indentation (`>= 4` spaces or containing a tab) immediately after a

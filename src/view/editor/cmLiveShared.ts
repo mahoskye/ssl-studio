@@ -1,6 +1,7 @@
 // Shared CodeMirror 6 facets, effects, inline HTML renderer, widget focus helper,
 // and inline-formatting helpers used across cmLivePlugin.ts, cmLiveTable.ts,
 // cmLiveCallout.ts, cmKeymap.ts, and MarkdownLiveEditor.tsx.
+import { boxInUseField } from "./cmBoxState";
 import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
 import { Annotation, Facet, StateEffect, StateField, type EditorState, type Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
@@ -95,17 +96,6 @@ export const rawEditBlockField = StateField.define<{ from: number; to: number } 
 	},
 });
 
-/** Says that a selection was put into a drawn callout or table only to begin a search from it. */
-export const searchBegunHere = StateEffect.define<null>();
-/**
- * Whether the selection stands where a search was begun from a box. A callout of one line is shown as text while the
- * selection is in it; the box to go back to when the search is given up would be gone.
- */
-export const searchBegunField = StateField.define<boolean>({
-	create: () => false,
-	update: (was, tr) => (tr.effects.some((effect) => effect.is(searchBegunHere)) ? true : tr.selection ? false : was),
-});
-
 /** What the keyboard was on in a drawn table or callout: the box, all it held and what was chosen in it, or cells marked. */
 export type BoxHeld =
 	| { on: "cell"; row: number; col: number; value: string; from: number; to: number }
@@ -114,6 +104,8 @@ export type BoxHeld =
 
 /** What a drawn table and a callout both tell of the box in use. */
 type BoxOwner = {
+	/** Where it begins in the document. */
+	__liveFrom?: () => number;
 	/** Where in the document the words stand that are chosen in it, or its caret when none are. */
 	__liveChosen?: () => { from: number; to: number } | null;
 	/** What it holds, for `held` to open it again just as it was. */
@@ -124,6 +116,12 @@ export type TableWidgetHost = HTMLDivElement & BoxOwner & {
 	__liveTableFocus?: (pos: number, opts?: { select?: boolean; to?: number; held?: BoxHeld | null }) => boolean;
 	/** Marks all its cells. False when they were marked already. */
 	__liveMarkAll?: () => boolean;
+};
+
+/** What of the state decides whether a table or a callout is drawn, beside the document, the selection and the search. */
+export const blocksShownSig = (state: EditorState): string => {
+	const raw = state.field(rawEditBlockField, false);
+	return `${raw ? `${raw.from}-${raw.to}` : ""}:${state.field(boxInUseField, false) ?? ""}`;
 };
 
 /** Stable fingerprint of active CM6 search state so block, inline, and code-highlight plugins stay synced. */
@@ -171,15 +169,21 @@ export const typedInBox = Annotation.define<UndoChange>();
 export function watchTyping(box: HTMLTextAreaElement | HTMLInputElement): (e: Event) => UndoChange | null {
 	let written = box.value;
 	let seen = box.value;
+	// The longest wait for a letter since it was last written. A blank at a cell's end is not written, and the time ran on.
+	let [last, waited] = [0, 0];
 	// What was put into it by the app itself is no typing.
 	box.addEventListener("beforeinput", () => {
 		if (box.value !== seen) written = seen = box.value;
 	});
-	box.addEventListener("input", () => void (seen = box.value), true);
+	box.addEventListener("input", () => {
+		const now = performance.now();
+		[seen, waited, last] = [box.value, Math.max(waited, now - last), now];
+	}, true);
 	return (e) => {
-		const before = written;
+		const [before, wait] = [written, waited];
 		const { value } = box;
 		written = seen = value;
+		waited = 0;
 		const type = (e as InputEvent).inputType ?? "";
 		const kind = type === "insertText" || type === "insertCompositionText" ? "type" : type === "deleteContentBackward" ? "del" : null;
 		const at = box.selectionEnd ?? value.length;
@@ -187,7 +191,7 @@ export function watchTyping(box: HTMLTextAreaElement | HTMLInputElement): (e: Ev
 		if (!kind || to < 0) return null;
 		let from = 0;
 		while (from < Math.min(at, to) && before[from] === value[from]) from++;
-		return { kind, box, from, to, at, composing: type === "insertCompositionText" };
+		return { kind, box, from, to, at, waited: wait, composing: type === "insertCompositionText" };
 	};
 }
 

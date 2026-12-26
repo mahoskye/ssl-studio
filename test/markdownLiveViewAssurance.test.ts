@@ -3,16 +3,16 @@
 // and source-invariant assurance tests for Markdown Live Preview & Inspector.
 // Spec: docs/features/markdown-live-preview-and-inspector.md
 import { removeFolder } from "./removeFolder";
-import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { withBrowse } from "./browseStandIn";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { history } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { closeSearchPanel, SearchQuery, setSearchQuery } from "@codemirror/search";
+import { closeSearchPanel, findNext, getSearchQuery, SearchQuery, searchPanelOpen, setSearchQuery } from "@codemirror/search";
 import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
-import { EditorView as EditorViewReal, type EditorView } from "@codemirror/view";
+import { EditorView as EditorViewReal, type EditorView, type Panel } from "@codemirror/view";
 import { createRoot, flush } from "solid-js";
 import { createBackend } from "../src/bun/backend";
 import { contrast, TEXT } from "../src/shared/contrast";
@@ -101,6 +101,9 @@ function makeFakeElement(tag = "div") {
 		_text: "",
 		get lastChild() {
 			return children.at(-1) ?? null;
+		},
+		get firstElementChild() {
+			return children[0] ?? null;
 		},
 		get textContent() {
 			return this._text;
@@ -192,6 +195,10 @@ function makeFakeElement(tag = "div") {
 			return !ev.defaultPrevented;
 		},
 		_listeners: listeners,
+		select() {
+			el.focus();
+			el.setSelectionRange(0, el.value.length);
+		},
 		focus() {
 			focused = true;
 			if ((globalThis as any).document) (globalThis as any).document.activeElement = el;
@@ -4637,6 +4644,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 				active = next;
 				if (last === next) return;
 				for (const type of ["blur", "focusout"]) last?.dispatchEvent?.(Object.assign(new Event(type, { bubbles: type === "focusout" }), { relatedTarget: next }));
+				next?.dispatchEvent?.(new Event("focusin", { bubbles: true }));
 			},
 		});
 	});
@@ -4650,12 +4658,18 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 	/** A document in the live view, with its tables and callouts drawn by their own code and kept up with the text. */
 	const page = async (doc: string, words = "") => {
 		const { liveBlockField } = await import("../src/view/editor/cmLivePlugin");
-		const { liveCallbacksFacet, searchBegunField } = await import("../src/view/editor/cmLiveShared");
+		const { liveCallbacksFacet } = await import("../src/view/editor/cmLiveShared");
+		const { boxInUseField, searchBegunField } = await import("../src/view/editor/cmBoxState");
 		const { boxKeys, cmSearchTop, LIVE_COMMANDS, liveKeymap } = await import("../src/view/editor/cmKeymap");
 		const { LIVE_KEYS_AS_THEY_CAME } = await import("../src/shared/editorKeymap");
-		const extensions = [history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), liveBlockField, searchBegunField, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME)];
+		const { cmFindPanel } = await import("../src/view/editor/cmFindPanel");
+		const extensions = [history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), liveBlockField, searchBegunField, boxInUseField, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME)];
 		const view: any = makeHeadlessView(EditorState.create({ doc, extensions }));
-		const [content, bar] = [document.createElement("div"), document.createElement("textarea")] as any[];
+		const content: any = document.createElement("div");
+		// The find bar is the app's own, too.
+		let bar: Panel | null = null;
+		const inBar = () => Boolean(bar && bar.dom.contains(document.activeElement));
+		const find = () => bar!.dom.querySelector("textarea") as any;
 		const root: any = document.createElement("div");
 		root.append(content);
 		const cards = new Map<string, any>();
@@ -4693,11 +4707,22 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 				view.state = tr.state;
 				steps.push(tr);
 				draw();
+				if (searchPanelOpen(view.state) && !bar) {
+					bar = cmFindPanel(view);
+					root.append(bar.dom);
+					bar.mount!();
+				} else if (!searchPanelOpen(view.state) && bar) {
+					if (inBar()) content.focus();
+					bar.dom.remove();
+					bar = null;
+				}
+				bar?.update!({ view, startState: tr.startState, state: tr.state, transactions: [tr], changes: tr.changes, docChanged: tr.docChanged, selectionSet: Boolean(tr.selection) } as any);
+				inBoxes.update();
 				for (const hear of tr.startState.facet(EditorViewReal.updateListener)) hear({ view, startState: tr.startState, state: tr.state, transactions: [tr], docChanged: tr.docChanged } as any);
 			},
 		});
 		draw();
-		(boxKeys as any).create(view);
+		const inBoxes = (boxKeys as any).create(view);
 		content.focus();
 		if (words) view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: words, literal: true })) });
 		const box = () => (/cm-(tbl-cell|callout-(body|title))-input/.test((document.activeElement as any).className) ? (document.activeElement as any) : null);
@@ -4711,7 +4736,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			where() {
 				const { main } = view.state.selection;
 				if (box()) return `${box().className.slice(3, -6)} ${box().selectionStart}: ${box().value.slice(box().selectionStart, box().selectionEnd)}`;
-				return document.activeElement === content ? `text ${main.from}: ${view.state.sliceDoc(main.from, main.to)}` : document.activeElement === bar ? "bar" : `card ${(document.activeElement as any).className}`;
+				return document.activeElement === content ? `text ${main.from}: ${view.state.sliceDoc(main.from, main.to)}` : inBar() ? "bar" : `card ${(document.activeElement as any).className}`;
 			},
 			/** Puts the keyboard in the box that holds a place of the text, with what is there chosen. */
 			async open(from: number, to = from) {
@@ -4725,14 +4750,14 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 				const shiftKey = key.startsWith("Shift");
 				const name = key.replace(/^(Shift|Ctrl)\+/, "");
 				const e: any = Object.assign(new Event("keydown", { bubbles: true }), { key: name.length === 1 ? name.toLowerCase() : name, code: name.length === 1 ? `Key${name}` : name, keyCode: { F3: 114, F: 70, A: 65, Escape: 27, Enter: 13 }[name], ctrlKey: key.startsWith("Ctrl"), shiftKey, target: at });
-				if (at === content || at === bar) {
-					if (name === "Escape") at === bar && content.focus(), closeSearchPanel(view);
+				if (at === content || inBar()) {
+					if (name === "Escape") closeSearchPanel(view);
 					else LIVE_COMMANDS[name === "F" ? "actions.find" : shiftKey ? "editor.action.previousMatchFindAction" : "editor.action.nextMatchFindAction"]!(view);
 				} else {
 					for (const hear of root._listeners.get("keydown") ?? []) hear(e);
 					if (!e._stopPropagation) at.dispatchEvent(e);
 				}
-				if (name === "F") bar.focus();
+				if (name === "F") find().focus();
 				await settled();
 				return this.where();
 			},
@@ -4753,7 +4778,21 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 				}
 				await settled();
 			},
-			look: (sought: string) => view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: sought, literal: true })) }),
+			/** Words typed into the find bar, letter by letter: each is looked for. */
+			look(sought: string) {
+				expect(inBar()).toBe(true);
+				for (let i = 1; i <= sought.length; i++) (find().value = sought.slice(0, i)), find().dispatchEvent(new Event("input", { bubbles: true }));
+			},
+			/** A click on the cross that closes the find bar. A press that is not taken gives the keyboard to the button. */
+			async cross() {
+				const cross: any = bar!.dom.querySelector(".table-find-close");
+				const press = new Event("mousedown", { bubbles: true, cancelable: true });
+				cross.dispatchEvent(press);
+				if (!press.defaultPrevented) cross.focus();
+				cross.dispatchEvent(new Event("click", { bubbles: true }));
+				await settled();
+				return this.where();
+			},
 			card: () => [...cards.values()][0],
 		};
 	};
@@ -4830,7 +4869,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 
 	test("so does the empty text of a callout that has only a title", async () => {
 		// The document's editor has the field that says so among its own.
-		expect(readFileSync(resolve(REPO_ROOT, "src/view/editor/MarkdownLiveEditor.tsx"), "utf8")).toMatch(/\trawEditBlockField,\n\t+searchBegunField,\n\t+gitMarksField/);
+		expect(readFileSync(resolve(REPO_ROOT, "src/view/editor/MarkdownLiveEditor.tsx"), "utf8")).toMatch(/\trawEditBlockField,\n\t+searchBegunField,\n\t+boxInUseField,\n\t+gitMarksField/);
 		for (const keys of [["F3"], ["Ctrl+F", "Escape"]] as const) {
 			const it = await page("> [!note] When\n\nafter", "gone");
 			// While the caret is in its line such a callout is text.
@@ -4856,11 +4895,12 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			const it = await page(doc, "gone");
 			await it.key("Ctrl+F");
 			it.look("gone");
+			// Neither the text nor the document moves to what was found on the way to it.
+			expect(it.view.state.selection.main.from).toBe(0);
 			await it.open(doc.indexOf(words), doc.indexOf(words) + words.length);
 			await it.type(typed);
 			const stood = it.where();
 			expect([await it.key("F3"), await it.key("Escape")]).toEqual([stood, stood]);
-			const { searchPanelOpen } = await import("@codemirror/search");
 			expect(searchPanelOpen(it.view.state)).toBe(false);
 			await it.type("word");
 			expect(it.text()).toBe(after(`${typed}word`));
@@ -4868,6 +4908,98 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			await it.key("Escape");
 			expect(it.box()).toBe(null);
 		}
+	});
+
+	test("a word typed in a cell or a callout stays there when it is what the open find bar looks for", async () => {
+		for (const [doc, words, typed, after] of LEFT) {
+			const it = await page(doc);
+			await it.key("Ctrl+F");
+			it.look("abc");
+			// The keyboard comes from another part of the window.
+			const elsewhere: any = document.createElement("textarea");
+			document.body.append(elsewhere);
+			elsewhere.focus();
+			await it.open(doc.indexOf(words), doc.indexOf(words) + words.length);
+			elsewhere.remove();
+			for (const letters of [typed, "abc", " ", "d"]) await it.type(letters);
+			expect(it.box()).not.toBe(null);
+			expect(it.text()).toBe(after(`${typed}abc d`));
+			// A click on the cross of the bar takes no keyboard from what is being written.
+			const stood = it.where();
+			expect(await it.cross()).toBe(stood);
+			await it.type("e");
+			expect(it.text()).toBe(after(`${typed}abc de`));
+		}
+		// Once the keyboard has left it the table is shown as text, with what is found in it.
+		const it = await page(`${TABLE}\n\nafter`);
+		await it.key("Ctrl+F");
+		it.look("due");
+		expect(it.card()).toBeUndefined();
+		it.look("after");
+		await it.open(TABLE.indexOf("due"));
+		expect(it.card()).toBeDefined();
+		await it.key("Ctrl+F");
+		it.look("due");
+		expect(it.card()).toBeUndefined();
+	});
+
+	test("what is found on the way to a word that is nowhere does not hold the search: it is back where it was begun", async () => {
+		const it = await page("# Go to the lab\n\ngone by\n\nlast");
+		it.view.dispatch({ selection: { anchor: 20 } });
+		await it.key("Ctrl+F");
+		it.look("go");
+		expect(it.where()).toBe("bar");
+		expect(it.view.state.selection.main).toMatchObject({ from: 2, to: 4 });
+		it.look("goat");
+		expect(it.view.state.selection.main).toMatchObject({ from: 20, to: 20 });
+		// A match that was gone to by hand is where it goes on from.
+		it.look("go");
+		findNext(it.view);
+		expect(it.view.state.selection.main).toMatchObject({ from: 17, to: 19 });
+		it.look("gox");
+		expect(it.view.state.selection.main).toMatchObject({ from: 17, to: 19 });
+	});
+
+	test("a find begun in a box while the bar stands open goes back to it as well", async () => {
+		const doc = "first\n\n> [!note] When\n\nlast gone by";
+		const it = await page(doc);
+		await it.key("Ctrl+F");
+		it.look("first");
+		await it.open(doc.indexOf("When"), doc.indexOf("When") + 4);
+		const stood = it.where();
+		await it.key("Ctrl+F");
+		it.look("gonx");
+		expect(it.card()).toBeDefined();
+		expect(await it.key("Escape")).toBe(stood);
+		await it.type("Then");
+		expect(it.text()).toStartWith("first\n\n> [!note] Then\n");
+		expect(it.text()).toEndWith("\n\nlast gone by");
+	});
+
+	test("what is undone in a callout of one line leaves the keyboard in its title", async () => {
+		const it = await page("first\n\n> [!note] When\n\nlast");
+		await it.open(it.text().indexOf("When"), it.text().indexOf("When") + 4);
+		await it.type("Then");
+		// Undo puts the caret where the document was changed: in the callout's line.
+		it.view.dispatch({ changes: { from: 7, to: it.text().indexOf("\n\nlast"), insert: "> [!note] When" }, selection: { anchor: 21 } });
+		expect(it.where()).toBe("callout-title 4: ");
+		await it.type("!");
+		expect(it.text()).toStartWith("first\n\n> [!note] When!\n");
+	});
+
+	test("a find begun in a callout's text looks for what is chosen there, and goes on from the caret, with an empty line at its end as well", async () => {
+		const doc = "> [!note] When\n> one due two due\n\nlast words";
+		const it = await page(doc, "due");
+		await it.open(doc.indexOf("two due") + 7);
+		await it.type("\n");
+		it.box().setSelectionRange(7, 7);
+		expect(await it.key("F3")).toBe("callout-body 12: due");
+		await it.open(doc.indexOf("two due") + 7);
+		await it.type("\n");
+		it.box().setSelectionRange(0, 3);
+		await it.key("Ctrl+F");
+		expect(it.view.state.selection.main).toMatchObject({ from: doc.indexOf("one"), to: doc.indexOf("one") + 3 });
+		expect(getSearchQuery(it.view.state).search).toBe("one");
 	});
 
 	test("with several cells of a table marked a find begins at the table, and where it leads nowhere they stay marked", async () => {
@@ -4903,7 +5035,6 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 	});
 
 	test("where the find went on to a match, the keyboard goes there as the bar is closed, not back", async () => {
-		const { findNext } = await import("@codemirror/search");
 		for (const [words, place] of [["last", `text ${TABLE.length + 2}: last`], ["or", "tbl-cell 10: or"]] as const) {
 			const it = await page(`${TABLE}\n\nlast\n`);
 			await it.open(TABLE.indexOf("due"));
@@ -4940,6 +5071,19 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			it.box().dispatchEvent(Object.assign(new Event("input", { bubbles: true }), { inputType: "insertFromPaste" }));
 			await it.type("xy");
 			expect([doc, count(it.steps)]).toEqual([doc, 4]);
+			// Letters that come slowly are one step still, with the blanks a cell's end does not write; after a rest it is another.
+			const clock = spyOn(performance, "now");
+			try {
+				let now = 1e6;
+				clock.mockImplementation(() => (now += 100));
+				await it.type("a b  c d");
+				expect([doc, count(it.steps)]).toEqual([doc, 5]);
+				now += 1000;
+				await it.type("e");
+				expect([doc, count(it.steps)]).toEqual([doc, 6]);
+			} finally {
+				clock.mockRestore();
+			}
 		}
 	});
 });

@@ -1320,6 +1320,8 @@ export class TableWidget extends WidgetType {
 			return true;
 		};
 
+		root.__liveFrom = () => ctrl.from;
+
 		root.__liveHeld = () => {
 			const box = ctrl.activeTextarea;
 			if (ctrl.activeCell && box && document.activeElement === box) return { on: "cell", ...ctrl.activeCell, value: box.value, from: box.selectionStart, to: box.selectionEnd };

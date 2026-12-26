@@ -8,7 +8,7 @@
 import { appMade } from "./appMade";
 import { foldGutter, foldService, syntaxTree } from "@codemirror/language";
 import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
-import { EditorSelection, EditorState, StateField, Transaction, type ChangeSpec, type Extension, type Range, type SelectionRange, type Text } from "@codemirror/state";
+import { countColumn, EditorSelection, EditorState, StateField, Transaction, type ChangeSpec, type Extension, type Range, type SelectionRange, type Text } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
 import { fenceContainerIndent, isFenceClose, normalizeFenceLang, parseFenceOpen, scanQuotePrefix, stripQuotePrefix, withoutItemMark } from "../../shared/codeTokens";
@@ -52,20 +52,20 @@ import {
 	refreshLiveEffect,
 	renderInlineHtml,
 	searchStateSig,
-	searchBegunField,
+	blocksShownSig,
 	setRawEditBlockEffect,
 	type HoverTarget,
 	type ImageLightboxInfo,
 	type LiveCallbacks,
 } from "./cmLiveShared";
 import { TableWidget } from "./cmLiveTable";
+import { boxInUseField, searchBegunField } from "./cmBoxState";
 import { continuesItem, parseListLine } from "../../shared/listIndent";
 import { IMAGE_FILE_RE, loadImageUrl, pictureDrawnAgain, pictureWasMissing } from "./imageResolve";
 
 export {
 	liveCallbacksFacet,
 	rawEditBlockField,
-	searchBegunField,
 	readOnlyModeFacet,
 	refreshLiveEffect,
 	setRawEditBlockEffect,
@@ -116,8 +116,15 @@ function searchMatchesBlock(state: EditorState, from: number, to: number): boole
 	}
 }
 
+/** True when a cell or a box of the drawn block that begins at `from` has the keyboard. */
+function hasTheKeyboard(state: EditorState, from: number, to: number): boolean {
+	const at = state.field(boxInUseField, false) ?? null;
+	return at !== null && at >= from && at < to && !isRawEditing(state, from, to);
+}
+
 /** Tables stay interactive widgets in Live mode unless explicitly in `Raw` mode, searched, or mid-typing a 2-line delimiter row. */
 function tableShouldStayRaw(state: EditorState, from: number, to: number, startLine: number, endLine: number): boolean {
+	if (hasTheKeyboard(state, from, to)) return false;
 	if (searchMatchesBlock(state, from, to)) return true;
 	if (state.facet(readOnlyModeFacet)) return false;
 	if (isRawEditing(state, from, to)) return true;
@@ -130,6 +137,7 @@ function tableShouldStayRaw(state: EditorState, from: number, to: number, startL
 
 /** Callouts stay interactive cards in Live mode unless explicitly in `Raw` mode, searched, or mid-typing a 1-line `> [!` header. */
 function calloutShouldStayRaw(state: EditorState, from: number, to: number, startLine: number, endLine: number): boolean {
+	if (hasTheKeyboard(state, from, to)) return false;
 	if (searchMatchesBlock(state, from, to)) return true;
 	if (state.facet(readOnlyModeFacet)) return false;
 	if (isRawEditing(state, from, to)) return true;
@@ -595,14 +603,14 @@ class CodeHeaderWidget extends WidgetType {
 		private readonly openLine: number,
 		private readonly canFormat: boolean,
 		private readonly readOnly: boolean,
-		/** It stands after the mark of a list item, on the same line. */
-		private readonly inItem = false,
+		/** How many columns the mark of a list item takes that it stands after, on the same line. */
+		private readonly after = 0,
 	) {
 		super();
 	}
 	eq(other: CodeHeaderWidget) {
 		return (
-			other.inItem === this.inItem &&
+			other.after === this.after &&
 			other.lang === this.lang &&
 			other.linePos === this.linePos &&
 			other.openLine === this.openLine &&
@@ -612,7 +620,7 @@ class CodeHeaderWidget extends WidgetType {
 	}
 	toDOM(view: EditorView) {
 		const bar = document.createElement("span");
-		bar.className = `cm-md-code-header${this.inItem ? " in-item" : ""}`;
+		bar.className = "cm-md-code-header";
 		const label = document.createElement("span");
 		label.className = "cm-md-code-lang";
 		label.textContent = this.lang || "code";
@@ -753,7 +761,13 @@ class CodeHeaderWidget extends WidgetType {
 			view.dispatch({ selection: EditorSelection.cursor(Math.min(this.linePos, view.state.doc.length)) });
 		});
 		bar.append(label, actions);
-		return bar;
+		if (!this.after) return bar;
+		// The rest of the line, in letters of the code: as wide as the page it went to the line below its item's mark.
+		const rest = document.createElement("span");
+		rest.className = "cm-md-code-in-item";
+		rest.style.width = `calc(100% - ${this.after}ch - 2px)`;
+		rest.append(bar);
+		return rest;
 	}
 	ignoreEvent() {
 		return true;
@@ -1965,7 +1979,7 @@ export const liveBlockField = StateField.define<DecorationSet>({
 	},
 	update(value, tr) {
 		const refreshed = tr.effects.some((e) => e.is(refreshLiveEffect) || e.is(setRawEditBlockEffect));
-		const rawChanged = tr.startState.field(rawEditBlockField, false) !== tr.state.field(rawEditBlockField, false);
+		const rawChanged = blocksShownSig(tr.startState) !== blocksShownSig(tr.state);
 		const searchChanged = searchStateSig(tr.startState) !== searchStateSig(tr.state);
 		if (tr.docChanged || tr.selection || tr.reconfigured || refreshed || rawChanged || searchChanged || syntaxTree(tr.startState) !== syntaxTree(tr.state)) {
 			return buildBlockDecorations(tr.state);
@@ -2111,7 +2125,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 						const canFormat = Boolean(fenceFormatTarget(lang)) && bodyEndLine >= startLine.number + 1;
 						decos.push(
 							Decoration.replace({
-								widget: new CodeHeaderWidget(lang, startLine.from, startLine.number, canFormat, state.facet(readOnlyModeFacet), inItem),
+								widget: new CodeHeaderWidget(lang, startLine.from, startLine.number, canFormat, state.facet(readOnlyModeFacet), inItem ? countColumn(state.sliceDoc(startLine.from, node.from), state.tabSize) : 0),
 							}).range(headFrom, startLine.to),
 						);
 					}
@@ -2582,7 +2596,7 @@ export const liveInlinePlugin = ViewPlugin.fromClass(
 			const refreshed = update.transactions.some(
 				(tr) => tr.reconfigured || tr.effects.some((e) => e.is(refreshLiveEffect) || e.is(setRawEditBlockEffect)),
 			);
-			const rawChanged = update.startState.field(rawEditBlockField, false) !== update.state.field(rawEditBlockField, false);
+			const rawChanged = blocksShownSig(update.startState) !== blocksShownSig(update.state);
 			const searchChanged = searchStateSig(update.startState) !== searchStateSig(update.state);
 			if (
 				update.docChanged ||

@@ -2,6 +2,7 @@
 // Synced 1:1 with the open document's Monaco ITextModel (ADR 0002: plain text stays the single
 // source of truth for saves, undo across views, Git, Search, Diagnostics, Agent, and Document Outline).
 import { appMade } from "./appMade";
+import { boxInUseField, searchBegunField } from "./cmBoxState";
 import { history } from "@codemirror/commands";
 import { foldAll as cmFoldAll, foldEffect, foldedRanges, unfoldAll as cmUnfoldAll } from "@codemirror/language";
 import { closeSearchPanel, openSearchPanel, searchPanelOpen } from "@codemirror/search";
@@ -92,7 +93,6 @@ import {
 	liveInteractionExtension,
 	markdownFoldService,
 	rawEditBlockField,
-	searchBegunField,
 	readOnlyModeFacet,
 	refreshLiveEffect,
 	setRawEditBlockEffect,
@@ -1643,6 +1643,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				cmMarkdownHighlight,
 				rawEditBlockField,
 				searchBegunField,
+				boxInUseField,
 				gitMarksField,
 				liveCallbacksFacet.of({
 					filePath: () => props.path,

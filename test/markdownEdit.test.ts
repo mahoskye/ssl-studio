@@ -15,6 +15,7 @@ import {
 	toggleCheckboxLine,
 	calloutPlaces,
 	toggleCheckboxLines,
+	lineChange,
 	toggleInlineWrap,
 	type UndoChange,
 	type UndoStep,
@@ -159,6 +160,15 @@ describe("the places of a callout's words", () => {
 		expect(places.at("- > [!note] Title\n  > ".length)).toEqual({ body: true, at: 0 });
 		expect(calloutPlaces(["> [!note]"]).from(false, 4)).toBe(9);
 	});
+});
+
+test("what of a text is another is never half an emoji", () => {
+	const [smile, grin, pin] = ["\u{1F600}", "\u{1F601}", "\u{1D600}"];
+	for (const [before, after] of [[`a ${smile} b`, `a ${grin} b`], [`${smile}`, `${pin}`], [`${smile}${smile}`, `${smile}`], [smile, ""], ["", grin], ["one", "one"]] as const) {
+		const { from, to, insert } = lineChange(before, after);
+		expect(before.slice(0, from) + insert + before.slice(to)).toBe(after);
+		expect([before.slice(0, from), before.slice(from, to), insert].every((part) => part.isWellFormed())).toBe(true);
+	}
 });
 
 describe("one step of undo", () => {

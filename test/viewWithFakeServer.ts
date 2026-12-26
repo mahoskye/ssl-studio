@@ -353,6 +353,11 @@ type RpcHandler = (method: string, args: unknown[]) => unknown | Promise<unknown
 let rpcHandler: RpcHandler = () => null;
 let failNextConnect = false;
 let liveSocket: TestRpcSocket | null = null;
+let unanswered = 0;
+/** Waits for what the view asked of the backend, for a while: an answer that is held back is not waited for longer. */
+export const answered = async () => {
+	for (let i = 0; i < 250 && unanswered; i++) await sleep(1);
+};
 
 class TestRpcSocket extends EventTarget {
 	static CONNECTING = 0;
@@ -376,6 +381,7 @@ class TestRpcSocket extends EventTarget {
 	}
 	send(raw: string) {
 		const { id, method, args } = JSON.parse(raw) as { id: number; method: string; args: unknown[] };
+		unanswered++;
 		Promise.resolve()
 			.then(() => rpcHandler(method, args))
 			.then(
@@ -387,7 +393,8 @@ class TestRpcSocket extends EventTarget {
 					if (this.readyState !== 1) return;
 					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id, error: String(err?.message ?? err) }) }));
 				},
-			);
+			)
+			.finally(() => unanswered--);
 	}
 	close() {
 		this.readyState = 3;

@@ -1122,10 +1122,9 @@
 	margin-bottom: 4px;
 }
 
-/* After the mark of a list item, which keeps its place on the same line. */
-.cm-md-code-header.in-item {
-	display: inline-flex;
-	width: calc(100% - 4ch);
+/* After the mark of a list item, which keeps its place on the same line. In the letters of the code, as its width is. */
+.cm-md-code-in-item {
+	display: inline-block;
 }
 
 .cm-md-code-lang {

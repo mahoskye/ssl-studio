@@ -174,20 +174,24 @@ export function toggleCheckboxLines(lines: string[], kept: (at: number) => boole
 	});
 }
 
-/** What of a line is another once it is `after`: the least of it, so that a selection that begins or ends in the line keeps its place. */
+/** What of a line, or of a text, is another once it is `after`: the least of it, so that a selection that begins or ends in the line keeps its place. */
 export function lineChange(before: string, after: string): { from: number; to: number; insert: string } {
 	let from = 0;
 	while (from < before.length && from < after.length && before[from] === after[from]) from++;
 	let end = 0;
 	while (end < before.length - from && end < after.length - from && before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
+	// Two emoji may differ in one half only, and half of one is no character.
+	if (/[\uD800-\uDBFF]/.test(before[from - 1] ?? "")) from--;
+	if (end && /[\uDC00-\uDFFF]/.test(before[before.length - end]!)) end--;
 	return { from, to: before.length - end, insert: after.slice(from, after.length - end) };
 }
 
 /**
  * What one change does, as undo has to know it: letters typed or deleted from `from` to `to`, with the caret at `at`
- * after it. The places are those of the document, or of the box they were typed in: a table's cell, or a callout.
+ * after it. The places are those of the document, or of the box they were typed in: a table's cell, or a callout. A box
+ * says how long it waited for the letters, too.
  */
-export type UndoChange = { kind: "type" | "del" | "other"; box?: object | null; from: number; to: number; at: number; composing?: boolean };
+export type UndoChange = { kind: "type" | "del" | "other"; box?: object | null; from: number; to: number; at: number; waited?: number; composing?: boolean };
 /** The last step of undo, and when it was written. */
 export type UndoStep = UndoChange & { time: number };
 /** How long after a letter the next one is still taken back with it. */
@@ -196,7 +200,7 @@ const ONE_STEP_WAIT = 450;
 /** Whether a change goes on with the last step of undo, as a letter does that is typed right after another. */
 function goesOn(last: UndoStep | null, change: UndoChange, now: number): boolean {
 	if (!last || change.kind === "other" || change.kind !== last.kind || (change.box ?? null) !== (last.box ?? null)) return false;
-	if (change.to !== last.at || now - last.time >= ONE_STEP_WAIT) return false;
+	if (change.to !== last.at || (change.waited ?? now - last.time) >= ONE_STEP_WAIT) return false;
 	// A word that is being composed replaces what of it stood there.
 	return change.kind === "del" ? change.at === change.from : change.from === change.to || Boolean(change.composing);
 }
