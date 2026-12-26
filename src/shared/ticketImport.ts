@@ -395,6 +395,8 @@ const DAY = /^\s*(?:\d{1,4}([-/. ])(?:\d{1,2}|\p{L}{3,}\.?)\1\d{1,4}|\p{L}{3,}\.
  */
 function commentInCell(cell: string, names: boolean): TicketComment | null {
 	const found = /^([^;\n]*\d[^;\n]*);([^;\n]*);([\s\S]+)$/.exec(cell);
+	// Some systems have under this name how many there are.
+	if (/^\s*\d+\s*$/.test(cell)) return null;
 	const formed = found && DAY.test(found[1]!);
 	const text = described(clean(formed ? found[3] : cell), true);
 	return text ? { ...(formed ? { when: commentTime(found[1]!), ...(names ? writtenBy(found[2]) : {}) } : {}), text } : null;

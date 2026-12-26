@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encode } from "../src/bun/encoding";
 import { Git } from "../src/bun/git";
-import { changeAt, chosenOf, partChange, partsBetween, sameLines, turned, withChanges } from "../src/shared/stageParts";
+import { changeAt, chosenOf, fitTexts, partChange, partsBetween, sameLines, turned, withChanges } from "../src/shared/stageParts";
 
 const changesOf = (before: string, after: string) => partsBetween(before, after)!;
 
@@ -45,6 +45,14 @@ describe("the text git holds, with a part of the changes in it", () => {
 		expect(withChanges("a\nb\nc\nd\n", "a\nd\n", chosenOf(gone, { first: 2, last: 2, side: "before" }))).toBe("a\nc\nd\n");
 		expect(chosenOf(changesOf(before, after), { first: 3, last: 4, side: "after" })).toEqual([]);
 		expect(partChange({ originalStartLineNumber: 2, originalEndLineNumber: 3, modifiedStartLineNumber: 1, modifiedEndLineNumber: 0 })).toEqual({ from: 2, fromEnd: 4, to: 2, toEnd: 2 });
+	});
+
+	test("[REQ-27] the changes of a text before do not fit the one after it", () => {
+		const changes = changesOf(before, after);
+		expect(fitTexts(changes, before, after)).toBe(true);
+		expect(fitTexts(changes, withChanges(before, after, [changes[0]!]), after)).toBe(true);
+		expect(fitTexts(changes, withChanges(before, after, [changes[1]!]), after)).toBe(false);
+		expect(fitTexts([], before, after)).toBe(false);
 	});
 
 	test("[REQ-27] line numbers that are not in the text are refused, not guessed at", () => {
@@ -124,6 +132,17 @@ describe("a part of a file's changes is staged", () => {
 			expect(held()).toBe(after);
 			expect((await git.status())!.files).toEqual([expect.objectContaining({ staged: "modified", unstaged: null })]);
 		}, { "core.autocrlf": "true" });
+	});
+
+	test("[REQ-27] where git's text has no line end to go by, git is asked which it would write", async () => {
+		const now = "a\r\nb\r\nc\r\n";
+		for (const [autocrlf, held] of [["true", "a\nb\nc\n"], ["false", now]] as const)
+			for (const first of ["a", ""])
+				await repository(first, async (at) => {
+					at.put(now);
+					await at.git.stageParts(at.path, { original: first, proposed: now, changes: changesOf(first, now) });
+					expect(at.held()).toBe(held);
+				}, { "core.autocrlf": autocrlf });
 	});
 
 	test("[REQ-27] letters of the Windows encoding stay what they were, also where git's text had none before", async () => {

@@ -4,7 +4,7 @@ import type { GitFile } from "../../shared/gitStatus";
 import { gitRepos } from "../git";
 import { isShown } from "../panels/registry";
 import { canonical, state, workspaceKey } from "../state";
-import { changes, keepChanges } from "./editorTools";
+import { changes, keepChanges, stillHas, textOf } from "./editorTools";
 import { keptByGit } from "./keptByGit";
 import { agent } from "./store";
 
@@ -28,8 +28,10 @@ export function useAgentOutOfSight() {
 
 	let files: { workspace: string | null; of: GitFile[] } | undefined;
 	createEffect(
-		() => gitRepos(),
-		(repos) => {
+		() => [gitRepos(), agent.busy] as const,
+		([repos, busy]) => {
+			// While the agent writes, what git said a moment ago may be of the file before its last edit.
+			if (busy) return;
 			const workspace = workspaceKey(snapshot(state).workspace);
 			// Git that did not answer says nothing about a file.
 			if (!repos || repos.some((repo) => repo.error)) return void (files = undefined);
@@ -37,9 +39,19 @@ export function useAgentOutOfSight() {
 			const before = files?.workspace === workspace ? files.of : undefined;
 			files = { workspace, of: now };
 			if (!before) return;
-			const changed = snapshot(changes).list.map((change) => change.path);
-			const kept = keptByGit(changed.map(canonical), before, now);
-			if (kept.length) keepChanges(changed.filter((path) => kept.includes(canonical(path))));
+			const listed = new Set(now.map((file) => file.path));
+			const kept = new Set(keptByGit(snapshot(changes).list.map((change) => canonical(change.path)), before, now));
+			for (const change of snapshot(changes).list) {
+				// What is only in the editor was in nothing that was staged.
+				if (!kept.has(canonical(change.path)) || snapshot(state).dirty[canonical(change.path)]) continue;
+				if (listed.has(canonical(change.path))) keepChanges([change.path]);
+				// Not listed any more: committed, or stashed away with the change in it.
+				else
+					void textOf(change.path).then((text) => {
+						const same = snapshot(changes).list.find((each) => each.path === change.path);
+						if (text !== null && same?.after === change.after && workspaceKey(snapshot(state).workspace) === workspace && stillHas(change, text)) keepChanges([change.path]);
+					});
+			}
 		},
 	);
 }

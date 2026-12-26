@@ -283,6 +283,8 @@ function createMockModel(text: string, language: string, uri?: MockUri) {
 	const listeners: (() => void)[] = [];
 	const model = {
 		uri: modelUri,
+		getValueLength: () => model.getValue().length,
+		validatePosition: (at: unknown) => at,
 		getValue: () => value,
 		setValue: (next: string) => {
 			value = next;
@@ -362,9 +364,16 @@ function createMockCodeEditor() {
 	});
 }
 
+/** What a comparison shows as changed, as the test sets it, where its cursor is, and who is told when that was worked out. */
+const shownDiff = { changes: [] as { originalStartLineNumber: number; originalEndLineNumber: number; modifiedStartLineNumber: number; modifiedEndLineNumber: number }[], line: 1, told: new Set<() => void>() };
+
 function createMockSideEditor() {
 	let model: any = null;
-	return {
+	return noopProxy({
+		hasTextFocus: () => false,
+		getSelection: () => ({ isEmpty: () => true, startLineNumber: shownDiff.line, endLineNumber: shownDiff.line, endColumn: 1 }),
+		getPosition: () => ({ lineNumber: shownDiff.line, column: 1 }),
+		setPosition: ({ lineNumber }: { lineNumber: number }) => void (shownDiff.line = lineNumber),
 		getModel: () => model,
 		setModel: (m: any) => {
 			model = m;
@@ -377,7 +386,7 @@ function createMockSideEditor() {
 		onMouseLeave: () => ({ dispose() {} }),
 		getDomNode: () => null,
 		createDecorationsCollection: () => ({ set() {}, clear() {} }),
-	};
+	});
 }
 
 function createMockDiffEditor(_host: any, initialOpts: Record<string, any> = {}) {
@@ -385,14 +394,15 @@ function createMockDiffEditor(_host: any, initialOpts: Record<string, any> = {})
 	const origSide = createMockSideEditor();
 	const modSide = createMockSideEditor();
 	return {
+		getModel: () => (origSide.getModel() ? { original: origSide.getModel(), modified: modSide.getModel() } : null),
 		setModel: (pair: { original: any; modified: any } | null) => {
 			origSide.setModel(pair?.original ?? null);
 			modSide.setModel(pair?.modified ?? null);
 		},
 		getOriginalEditor: () => origSide,
 		getModifiedEditor: () => modSide,
-		onDidUpdateDiff: () => ({ dispose() {} }),
-		getLineChanges: () => [],
+		onDidUpdateDiff: (run: () => void) => (shownDiff.told.add(run), { dispose: () => void shownDiff.told.delete(run) }),
+		getLineChanges: () => shownDiff.changes,
 		updateOptions: (opts: Record<string, any>) => {
 			diffEditorOptionsLog.push({ ...opts });
 		},
@@ -577,10 +587,11 @@ const {
 	refreshGit,
 	showChange,
 	stageSelection,
+	takeSide,
 	useGit,
 	commit,
 } = await import("../src/view/git");
-const { closeReview, openComparison, openReview, otherFileInFront, renderMarkdownBlockHtml, resolveReviewTargetPath, review, reviewNow, ReviewView } = await import("../src/view/editor/Review");
+const { closeReview, openComparison, openReview, otherFileInFront, partStep, renderMarkdownBlockHtml, resolveReviewTargetPath, review, reviewNow, ReviewView } = await import("../src/view/editor/Review");
 const { gitRemoteForRepo, gitFilesSinceCommand, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { useGitMarks } = await import("../src/view/editor/gitMarks");
 const gitPanelMod = await import("../src/view/panels/Git");
@@ -3105,10 +3116,12 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 
 describe("a change that is shown follows what git has of the file", () => {
 	/** A folder of one file, with git's texts of it as the test sets them. */
-	async function withFile(at: { head: string; index: string; disk: string; staged: GitStatus["files"][number]["staged"]; unstaged: GitStatus["files"][number]["unstaged"] }, run: (calls: unknown[][]) => Promise<void>) {
+	async function withFile(at: { head: string; index: string; disk: string; staged: GitStatus["files"][number]["staged"]; unstaged: GitStatus["files"][number]["unstaged"]; also?: (method: string, args: any[]) => unknown }, run: (calls: unknown[][]) => Promise<void>) {
 		const calls: unknown[][] = [];
 		await withMockBackendWs(
 			async (method, args) => {
+				const other = at.also?.(method, args);
+				if (other !== undefined) return other;
 				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: at.staged || at.unstaged ? [{ path: "/follow/a.ssl", staged: at.staged, unstaged: at.unstaged }] : [] } satisfies GitStatus;
 				if (method === "gitBase") return args[1] === "head" ? at.head : at.index;
 				if (method === "read") return { text: at.disk, encoding: "utf-8", binary: false, size: at.disk.length, mtime: 1 };
@@ -3180,6 +3193,105 @@ describe("a change that is shown follows what git has of the file", () => {
 			expect(otherFileInFront()).toBeNull();
 			closeTab("/follow/ticket.md");
 			closeTab("/follow/a.ssl");
+		});
+	});
+
+	test("[REQ-27] a second change is staged only once the comparison has been worked out anew after the first", async () => {
+		const line = (n: number) => ({ originalStartLineNumber: n, originalEndLineNumber: n, modifiedStartLineNumber: n, modifiedEndLineNumber: n });
+		const at = { head: "a\nb\nc\n", index: "a\nb\nc\n", disk: "A\nb\nC\nD\n", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		await withFile(at, async (calls) => {
+			// The second of them adds a line: in the text after the first was staged its numbers would mean others.
+			shownDiff.changes = [line(1), { ...line(3), modifiedEndLineNumber: 4 }];
+			shownDiff.line = 3;
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			let dispose = () => {};
+			try {
+				createRoot((end) => {
+					dispose = end;
+					ReviewView();
+				});
+				flush();
+				for (const told of shownDiff.told) told();
+				shownDiff.line = 3;
+				partStep()!.take();
+				await Bun.sleep(20);
+				flush();
+				expect(calls).toHaveLength(1);
+				expect(calls[0]![1]).toMatchObject({ original: "a\nb\nc\n", changes: [{ from: 3, fromEnd: 4, to: 3, toEnd: 5 }] });
+				// The texts are new and the changes are still those of before: pressing again does nothing.
+				expect(reviewNow()!.original).toBe(at.disk);
+				partStep()!.take();
+				await Bun.sleep(20);
+				expect(calls).toHaveLength(1);
+				shownDiff.changes = [];
+				for (const told of shownDiff.told) told();
+				await Bun.sleep(5);
+				flush();
+				// The next comparison has its own changes again, and they are staged.
+				Object.assign(at, { index: "a\nb\nC\nD\n", unstaged: "modified" });
+				await refreshGit();
+				await Bun.sleep(20);
+				flush();
+				// Still those of a text before: refused with a word.
+				shownDiff.changes = [line(3)];
+				shownDiff.line = 3;
+				partStep()!.take();
+				await Bun.sleep(20);
+				expect(calls).toHaveLength(1);
+				shownDiff.changes = [line(1)];
+				shownDiff.line = 1;
+				for (const told of shownDiff.told) told();
+				partStep()!.take();
+				await Bun.sleep(20);
+				expect(calls).toHaveLength(2);
+				expect(calls[1]![1]).toMatchObject({ original: "a\nb\nC\nD\n", changes: [{ from: 1, fromEnd: 2, to: 1, toEnd: 2 }] });
+			} finally {
+				dispose();
+				shownDiff.changes = [];
+			}
+		});
+	});
+
+	test("[REQ-28] a repository that does not answer has not said that nothing differs", async () => {
+		const at = { head: "a\n", index: "a\n", disk: "b\n", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		let failing = false;
+		await withFile(at, async () => {
+			at.also = (method) => (method === "gitRepos" ? ["/follow", "/other"].map((root) => ({ root, name: root, folderRoots: [root], ...(failing && root === "/follow" ? { status: null, error: "timed out" } : { status: root === "/follow" ? { branch: "main", detached: false, files: [{ path: "/follow/a.ssl", staged: null, unstaged: "modified" }] } : { branch: "main", detached: false, files: [] } }) })) : undefined);
+			setState((s) => {
+				s.workspace!.folders = [{ path: "/follow", name: "Follow", primary: true }, { path: "/other", name: "Other" }];
+			});
+			flush();
+			await refreshGit();
+			flush();
+			await showChange({ path: "/follow/a.ssl", staged: null, unstaged: "modified" }, false);
+			flush();
+			failing = true;
+			await refreshGit();
+			await Bun.sleep(20);
+			flush();
+			expect(reviewNow()).toMatchObject({ original: "a\n", proposed: "b\n" });
+			expect(reviewNow()!.same).toBeUndefined();
+		});
+	});
+
+	test("[REQ-26] a workbook that was put together by hand is not replaced by one side without a question", async () => {
+		const at = { head: "", index: "", disk: "", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		await withFile(at, async () => {
+			const taken: unknown[][] = [];
+			let folder = "neither";
+			at.also = (method, args) => (method === "gitSides" ? { current: 9, incoming: 9, folder } : method === "read" ? { text: "", encoding: "utf-8", binary: true, size: 9, mtime: 1 } : method === "gitTakeSide" ? (taken.push(args), null) : undefined);
+			const asked: string[] = [];
+			chooseHandler = (prompt) => (asked.push(prompt), null);
+			const file = { path: "/follow/map.xlsx", staged: null, unstaged: "conflict" } as const;
+			await takeSide(file, "incoming");
+			expect(asked[0]).toContain("no copy of it is kept");
+			expect(taken).toEqual([]);
+			folder = "current";
+			await takeSide(file, "incoming");
+			expect(asked).toHaveLength(1);
+			expect(taken).toEqual([["/follow/map.xlsx", "incoming"]]);
+			chooseHandler = () => null;
 		});
 	});
 

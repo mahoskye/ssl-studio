@@ -50,6 +50,18 @@ export function partsBetween(before: string, after: string): PartChange[] | null
 	return out;
 }
 
+/**
+ * Whether these are the changes between the two texts: all of them made in the one give the other. A diff editor goes on
+ * showing the changes of the texts before for a moment, and their line numbers mean other lines in the new ones.
+ */
+export function fitTexts(changes: readonly PartChange[], before: string, after: string): boolean {
+	try {
+		return sameLines(withChanges(before, after, changes), after);
+	} catch {
+		return false;
+	}
+}
+
 /** The changes the other way round: what takes the text after back to the one before. */
 export const turned = (changes: readonly PartChange[]): PartChange[] => changes.map(({ from, fromEnd, to, toEnd }) => ({ from: to, fromEnd: toEnd, to: from, toEnd: fromEnd }));
 
@@ -91,14 +103,15 @@ export function chosenOf(changes: readonly PartChange[], { first, last, side }: 
 /**
  * The text before with those changes made in it and no other. Every line that is not in one keeps its own end; one
  * that comes in is ended as the text it comes into is, where that is one way throughout: a file with Windows line ends
- * whose text git keeps with plain ones would otherwise be left with some of each.
+ * whose text git keeps with plain ones would otherwise be left with some of each. `ends` is for a text before that has
+ * no line end to go by.
  */
-export function withChanges(before: string, after: string, changes: readonly PartChange[]): string {
+export function withChanges(before: string, after: string, changes: readonly PartChange[], ends?: string): string {
 	if (!changes.length) return before;
 	const old = linesOf(before);
 	const now = linesOf(after);
 	const kinds = new Set(old.ends);
-	const usual = kinds.size === 1 ? old.ends[0] : undefined;
+	const usual = kinds.size === 1 ? old.ends[0] : kinds.size ? undefined : ends;
 	const out: { line: string; end: string | undefined }[] = [];
 	let at = 1;
 	for (const { from, fromEnd, to, toEnd } of changes.toSorted((a, b) => a.from - b.from || a.to - b.to)) {

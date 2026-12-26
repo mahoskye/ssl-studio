@@ -1316,11 +1316,17 @@ export class Git {
 		const staged = decode(index).text;
 		const beside = decode(other).text;
 		if (!sameLines(staged, unstage ? proposed : original) || !sameLines(beside, unstage ? original : proposed)) throw new Error(`${name} has changed since this was shown. Look again, and choose the lines once more.`);
-		const next = withChanges(staged, beside, unstage ? turned(changes) : changes);
+		const next = withChanges(staged, beside, unstage ? turned(changes) : changes, unstage || /[\r\n]/.test(staged) || !beside.includes("\r\n") ? undefined : await this.endsInGit(gitPath, top));
 		// Nothing is left of a file the last commit does not have: it is taken out, and not kept as an empty one.
 		if (unstage && !next && !other.length) return this.unstage([path], guard);
 		const id = (await this.done(["hash-object", "-w", "--stdin", "--no-filters"], { stdin: encode(next, encoding), guard })).trim();
 		await this.done(["update-index", "--cacheinfo", `${mode},${id},${gitPath}`], { cwd: top, guard });
+	}
+
+	/** How git ends the lines of a file that has CR LF in the folder: it may be told to keep plain ones. Asked of git itself. */
+	private async endsInGit(gitPath: string, top: string): Promise<string | undefined> {
+		const idOf = async (line: string, ...how: string[]) => (await this.done(["hash-object", "--stdin", ...how], { cwd: top, stdin: new TextEncoder().encode(line) })).trim();
+		return (await idOf("a\r\n", "--path", gitPath)) === (await idOf("a\n", "--no-filters")) ? "\n" : undefined;
 	}
 
 	/** A file's bytes as they are in the folder. */

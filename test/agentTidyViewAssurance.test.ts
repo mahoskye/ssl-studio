@@ -1587,6 +1587,14 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 		circling({ sessionID: "sess-circling", text: "", outcome: "interrupted" });
 		await askAbout("mend it", false, false);
 		expect(snapshot(agent).entries.at(-1)).toMatchObject({ meta: "end", text: "Stopped by the app\nIt went round in circles.\n1,000,000 tokens in, 10 out" });
+		// Stop pressed while the app is ending it: nothing more is asked of the agent.
+		prompts.length = 0;
+		circling({ sessionID: "sess-circling", text: "never", outcome: "succeeded" });
+		const ending = onAskStart!;
+		onAskStart = () => (ending(), void interrupt());
+		await askAbout("mend it", false, false);
+		expect(prompts).toHaveLength(1);
+		expect(snapshot(agent).entries.at(-1)!.text).toStartWith("Stopped by you");
 		// Stop during the closing words is the person's own.
 		circling({ sessionID: "sess-circling", text: "", outcome: "interrupted" }, () => void interrupt());
 		await askAbout("mend it", false, false);
@@ -2789,7 +2797,8 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		const { refreshGit } = await import("../src/view/git");
 		const at = (name: string) => canonical(`/ws-kept/${name}`);
 		let files: unknown[] = [at("a.ssl"), at("b.ssl")].map((path) => ({ path, staged: null, unstaged: "modified" }));
-		rpcHandler = (method) => (method === "gitStatus" ? { branch: "main", detached: false, files } : null);
+		let inFile = "";
+		rpcHandler = (method) => (method === "gitStatus" ? { branch: "main", detached: false, files } : method === "read" ? { text: inFile, mtime: 1, binary: false } : null);
 		const layout = structuredClone(snapshot(state).settings.layout);
 		const inFront = snapshot(state).rightView;
 		const show = (shown: boolean) => {
@@ -2819,6 +2828,26 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			await refreshGit();
 			flush();
 			expect(snapshot(changes).list.map((c) => c.path)).toEqual([at("b.ssl")]);
+			// Staged while the agent's change is only in the editor: it was in nothing that was staged.
+			setState((s) => { s.dirty[at("b.ssl")] = true; });
+			files = [{ path: at("b.ssl"), staged: "modified", unstaged: null }];
+			await refreshGit();
+			flush();
+			expect(changes.list).toHaveLength(1);
+			// Stashed: git lists it no more, and the change is out of the file. Committed, with a line of the person's: it is in it.
+			setState((s) => { delete s.dirty[at("b.ssl")]; });
+			for (const [text, left] of [["x", 1], ["y\nand more", 0]] as const) {
+				inFile = text;
+				files = [{ path: at("b.ssl"), staged: null, unstaged: "modified" }];
+				await refreshGit();
+				flush();
+				files = [];
+				await refreshGit();
+				flush();
+				await new Promise((r) => setTimeout(r, 5));
+				flush();
+				expect(changes.list).toHaveLength(left);
+			}
 
 			busy(true), busy(false);
 			expect(answerUnseen()).toBe(false);

@@ -1940,14 +1940,20 @@ async function closingWords(sessionID: string, turn: ActiveTurn): Promise<AgentR
 export function endTurn(why: string) {
 	if (!activeTurn || turns.stopping) return;
 	activeTurn.ended = why;
-	void interrupt().catch(() => {});
+	void stopTurn().catch(() => {});
 }
 
 /**
  * Stops the reply in flight, from the moment it was asked for: before opencode
  * has a session for it, the stop is remembered and sent as soon as it has one.
  */
-export async function interrupt() {
+export function interrupt(): Promise<void> {
+	// Pressed while the app was ending the turn already: it is the person's stop, and nothing more is asked of the agent.
+	if (activeTurn) activeTurn.ended = undefined;
+	return stopTurn();
+}
+
+async function stopTurn(): Promise<void> {
 	if (!turns.busy) return;
 	const first = !turns.stopping;
 	const turnAtStart = activeTurn;

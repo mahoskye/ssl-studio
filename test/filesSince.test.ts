@@ -38,6 +38,7 @@ describe("the tickets a commit names", () => {
 		expect(ticketsNamed("MET-104: Round as the balance does\n\nAlso closes MET-9, and MET-104 again.")).toEqual(["MET-104", "MET-9"]);
 		expect(ticketsNamed("Save as UTF-8 and check SHA-256, ISO-17025")).toEqual([]);
 		expect(ticketsNamed("ISO-12: Say the range", ["ISO-3"])).toEqual(["ISO-12"]);
+		expect(ticketsNamed("LAB_QC-12 fix")).toEqual(["LAB_QC-12"]);
 		expect(ticketsNamed("met-104 x-MET-105 MET-1-2 V-1.2 tidy")).toEqual([]);
 	});
 });

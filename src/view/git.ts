@@ -458,6 +458,13 @@ export async function takeSide(file: GitFile, side: "current" | "incoming"): Pro
 		const TAKE = "Take it";
 		if ((await choose(`${baseName(file.path)} has changes that are not saved. They go when one side is taken whole.`, [TAKE], { danger: TAKE })) !== TAKE || isStale()) return;
 	}
+	// A workbook put together by hand is neither side, and only a text has its copy in the local history.
+	const [sides, now] = await Promise.all([backend.gitSides(file.path), backend.read(file.path)]).catch(() => [null, null] as const);
+	if (isStale()) return;
+	if (sides?.folder === "neither" && now?.binary) {
+		const REPLACE = "Replace it";
+		if ((await choose(`${baseName(file.path)} is in the folder as neither side has it, perhaps put together by hand. That is replaced, and no copy of it is kept.`, [REPLACE], { danger: REPLACE })) !== REPLACE || isStale()) return;
+	}
 	try {
 		await changingOnDisk(file.path, () => backend.gitTakeSide(file.path, side));
 	} catch (e) {
@@ -832,6 +839,9 @@ async function comparedNow(was: GitFile, staged: boolean): Promise<Compared | nu
 		if (typeof shown === "string") return null;
 		return sameLines(shown.original, shown.proposed) && kind === "modified" ? { ...shown, same: "No line of it differs: what git lists is in its line ends, its encoding or its permissions." } : shown;
 	}
+	// A repository that did not answer lists nothing, and has not said that nothing differs.
+	const repo = repoAmong(answered, was.path);
+	if (!repo?.status || repo.error) return null;
 	// Nothing of it is listed any more: the text it now has, on both sides.
 	const text = (await backend.gitBase(was.path, "index").catch(() => null)) ?? "";
 	return {

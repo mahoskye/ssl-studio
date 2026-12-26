@@ -20,7 +20,7 @@ import { rowMenuOpen } from "../panels/RowMenu";
 import { activePath, canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, openFile, relativeInWorkspace, setState, state, notify, workspaceResetEpoch } from "../state";
 import type { Workspace } from "../../shared/protocol";
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
-import { changeAt, chosenOf, partChange, sameLines, type PartChange } from "../../shared/stageParts";
+import { fitTexts, changeAt, chosenOf, partChange, sameLines, type PartChange } from "../../shared/stageParts";
 import { recall, remember } from "../graph/canvas";
 import { CenterTabStrip } from "./CenterTabStrip";
 import { observeMarkerHoverSeverity } from "./hoverSeverity";
@@ -612,6 +612,21 @@ export function ReviewView() {
 	};
 
 	const changesNow = (): PartChange[] => (editor?.getLineChanges() ?? []).map(partChange);
+	/** Whether the changes shown are those of the texts shown, and not still those of the texts before (`fitTexts`). */
+	const workedOut = () => {
+		const shown = untrack(now);
+		return fitTexts(changesNow(), shown.original, shown.proposed);
+	};
+	/** Called each time the changes have been worked out. */
+	let onWorkedOut: (() => void) | undefined;
+	/** The changes of the new texts come a moment after these. Until then nothing can be chosen from them. */
+	const untilWorkedOut = () =>
+		new Promise<void>((done) => {
+			const end = () => ((onWorkedOut = undefined), clearTimeout(late), done());
+			const late = setTimeout(end, 3000);
+			onWorkedOut = () => void (workedOut() && end());
+			onWorkedOut();
+		});
 	/** Whether the cursor is in a change, or lines of one are chosen. */
 	const [partHere, setPartHere] = createSignal(false);
 	const [taking, setTaking] = createSignal(false);
@@ -636,11 +651,14 @@ export function ReviewView() {
 			return notify(`Choose the lines to ${r.parts.unstage ? "unstage" : "stage"} here, then ask again.`);
 		}
 		if (!changes.length) return notify("The cursor is in no change. Put it in one, or select the lines.");
+		if (!workedOut()) return notify("The changes are still being worked out. Ask again in a moment.");
 		setTaking(true);
 		stepped = true;
 		try {
 			const shown = untrack(now);
 			if (!(await r.parts.take(changes, { original: shown.original, proposed: shown.proposed }))) stepped = false;
+			// The texts follow git, and the changes follow the texts: the button is back when both have.
+			else if (mountedAlive) await untilWorkedOut();
 		} finally {
 			if (mountedAlive) {
 				setTaking(false);
@@ -693,6 +711,7 @@ export function ReviewView() {
 			const changes = diff.getLineChanges();
 			setSize(changeSize(changes, { before: Boolean(original.getValueLength()), after: Boolean(proposed.getValueLength()) }));
 			drawParts();
+			onWorkedOut?.();
 			if ((shown && !stepped) || !changes) return;
 			// Where a part was just staged, on to the change after it; the first one again behind the last.
 			const from = shown ? (diff.getModifiedEditor().getPosition()?.lineNumber ?? 1) : 1;

@@ -23,7 +23,7 @@ const prefixOf = (key: string) => key.slice(0, key.indexOf("-"));
 /** The tickets a commit's message names, each once, in their order there. `known` are the keys of the project's own. */
 export function ticketsNamed(message: string, known: readonly string[] = []): string[] {
 	const own = new Set(known.map((key) => prefixOf(key.toUpperCase())));
-	const found = [...message.matchAll(/(?<![\w-])[A-Z][A-Z0-9]{1,11}-\d+(?![\w-]|\.\d)/g)].map(([key]) => key);
+	const found = [...message.matchAll(/(?<![\w-])[A-Z][A-Z0-9_]{1,19}-\d+(?![\w-]|\.\d)/g)].map(([key]) => key);
 	return [...new Set(found)].filter((key) => own.has(prefixOf(key)) || !STANDARDS.has(prefixOf(key)));
 }
 

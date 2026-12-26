@@ -90,6 +90,8 @@ describe("what an export would change in a ticket that is here", () => {
 	});
 
 	test("a cell with a number and semicolons is a comment without a day: all of its words come in, not half of them", () => {
+		// A column that only counts them has none.
+		expect(ticketsFromTable(parseCsv("Number,Title,State,Comments\n12,Pad numbers,open,3\n13,Sort,open,0\n")).tickets.map((t) => t.comments ?? [])).toEqual([[], []]);
 		const [read] = ticketsFromTable(parseCsv('Issue key,Summary,Comment\nRGT-1,Check lots,"Use 5 mL; then stir; then wait"\n')).tickets;
 		expect(read!.comments).toEqual([{ text: "Use 5 mL; then stir; then wait" }]);
 		for (const day of ["21/Dec/26 4:12 PM", "2026-12-21 16:12", "12/21/2026", "21.12.2026 16:12", "Dec 21, 2026 4:12 PM"])

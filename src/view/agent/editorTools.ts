@@ -73,6 +73,18 @@ const linesOf = (text: string) => (text ? plain(text).replace(/\n$/, "").split("
 const failed = (text: string): EditorAnswer => ({ text, failed: true });
 const isSsl = (path: string) => languageFor(path) === "ssl";
 
+/**
+ * Whether a file still has the agent's change, whatever else was typed in it since: it is nearer to how the agent left it
+ * than to how it was before. A stash or a discard takes the change out of the file, and a commit does not.
+ */
+export function stillHas({ before, after }: Pick<AgentChange, "before" | "after">, text: string): boolean {
+	const between = (from: string) => {
+		const { added, removed } = lineCounts(from, text);
+		return added + removed;
+	};
+	return between(after) < between(before ?? "");
+}
+
 /** How many lines came and how many went. Between two very long parts that differ, all of both count. */
 export function lineCounts(before: string, after: string): { added: number; removed: number } {
 	let [a, b] = [linesOf(before), linesOf(after)];
@@ -137,7 +149,7 @@ async function whatIsThere(rel: string): Promise<string> {
 }
 
 /** The text of a file as the person sees it: from its editor when it has one. */
-async function textOf(path: string): Promise<string | null> {
+export async function textOf(path: string): Promise<string | null> {
 	const open = documents.get(path);
 	if (open && !open.model.isDisposed()) return open.binary ? null : open.model.getValue();
 	return backend.read(path).then((file) => (file.binary ? null : file.text), () => null);
