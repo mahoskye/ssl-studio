@@ -165,6 +165,8 @@ describe("per-column header filtering", () => {
 		const opts = columnValueOptions(table.rows, table.rows, 2, new Map());
 		expect(describeColumnFilter("status", { text: "", values: new Set(["verified"]) }, opts)).toBe("status: verified");
 		expect(describeColumnFilter("status", { text: "", values: new Set(["verified", ""]) }, opts)).toBe("status: verified, (empty)");
+		// Where no row has the value any more it is said as it was written.
+		expect(describeColumnFilter("Freezer", { text: "", values: new Set(["frz-04"]) }, [], (key) => (key === "frz-04" ? "FRZ-04" : undefined))).toBe("Freezer: FRZ-04");
 		expect(describeColumnFilter("status", { text: "", values: new Set(["verified", "migrated", "found"]) }, opts)).toBe("status: 3 selected");
 		expect(describeColumnFilter("ticket", { text: "101", values: null }, opts)).toBe("ticket: “101”");
 	});

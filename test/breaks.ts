@@ -3974,6 +3974,28 @@ export const breaks: readonly Break[] = [
 		test: "test/r5bCsvAndTablePower.test.ts",
 		name: "a section and a setting name a row together, and one name that is there twice is a slip",
 	},
+	{
+		task: "registry",
+		what: "The files a release removed are called missing",
+		spec: "csv-registries-and-table-editor",
+		id: "REQ-14",
+		file: "src/view/editor/TableView.tsx",
+		find: "missing: notThere && !gone, gone }",
+		replace: "missing: notThere, gone }",
+		test: "test/r5bCsvAndTablePower.test.ts",
+		name: "a list that says a file is deleted does not miss it",
+	},
+	{
+		task: "write",
+		what: "A new Markdown text is offered as a script",
+		spec: "code-editor-lsp-and-formatting",
+		id: "REQ-21",
+		file: "src/shared/languages.ts",
+		find: "BEGINS_AS_MARKDOWN.test(text)",
+		replace: "false",
+		test: "test/editorLspAssurance.test.ts",
+		name: "[REQ-21] Q3a: defaultExtensionForLanguage maps Language Mode IDs to natural extensions and defaults ssl/plaintext to .ssl",
+	},
 ];
 
 /** A file's text with the break in it. */

@@ -3817,7 +3817,7 @@ export async function save(
 		const ws = snapshot(state).workspace;
 		const writableBase = ws ? (workspaceFolders(ws).find((f) => !isPathReadOnly(f.path, ws))?.path ?? ws.root) : undefined;
 		const root = writableBase ?? ws?.root;
-		const suggested = `${displayName(path)}${defaultExtensionForLanguage(doc.model.getLanguageId())}`;
+		const suggested = `${displayName(path)}${defaultExtensionForLanguage(doc.model.getLanguageId(), doc.model.getValue())}`;
 		const entered = (await ask(root ? "Save file as (relative to workspace, or absolute path)" : "Save file as (absolute path)", suggested))?.trim();
 		if (!entered) return false;
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;

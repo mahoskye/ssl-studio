@@ -472,7 +472,7 @@ export function toggleColumnFilterValue(
 }
 
 /** Human-readable short summary of an active column filter for toolbar chips and header tooltips. */
-export function describeColumnFilter(header: string, filter: ColumnFilter, options: readonly ColumnValueOption[]): string {
+export function describeColumnFilter(header: string, filter: ColumnFilter, options: readonly ColumnValueOption[], said?: (key: string) => string | undefined): string {
 	const parts: string[] = [];
 	if (filter.text.trim()) parts.push(`“${filter.text.trim()}”`);
 	if (filter.values !== null) {
@@ -481,7 +481,7 @@ export function describeColumnFilter(header: string, filter: ColumnFilter, optio
 		} else if (filter.values.size <= 2) {
 			const labels = [...filter.values].map((k) => {
 				if (k === "") return "(empty)";
-				return options.find((o) => o.key === k)?.label || k;
+				return options.find((o) => o.key === k)?.label || said?.(k) || k;
 			});
 			parts.push(labels.join(", "));
 		} else {
@@ -490,6 +490,10 @@ export function describeColumnFilter(header: string, filter: ColumnFilter, optio
 	}
 	return `${header || "Column"}: ${parts.join(" · ")}`;
 }
+
+/** Whether a row says of what it lists that it is deleted, in a column for the change or the state: a file it names is not to be found then. */
+export const rowSaysGone = (header: readonly Cell[], cells: readonly Cell[]): boolean =>
+	header.some((head, at) => /^(?:change|action|status|state)$/i.test(head.text.trim()) && /^(?:deleted?|removed?|gone|dropped)$/i.test(cells[at]?.text.trim() ?? ""));
 
 /** Collects distinct non-empty values for all columns in `table` matching any name in `columns` (case-insensitive). */
 export function distinctTableValuesForColumns(table: Pick<Table, "header" | "rows">, columns: readonly string[]): string[] {

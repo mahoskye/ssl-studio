@@ -60,6 +60,7 @@ import {
 	remapColumnIndex,
 	removeColumnFromRules,
 	rowMatchesColumnFilters,
+	rowSaysGone,
 	ruleFitsColumn,
 	ruleForColumn,
 	showColumn,
@@ -1860,16 +1861,17 @@ export function TableView(props: { path: string; group?: number }) {
 		return findSchemaDocForIdentifier(trimmed, docs());
 	};
 
-	/** Resolves a workspace-relative file path in `files.*` or a `path`/`file` column against the file's owning folder root (ADR 0056). */
-	const fileLinkForCell = (col: number, rawVal: string): { path: string; missing: boolean } | null => {
+	/** Resolves a workspace-relative file path in `files.*` or a `path`/`file` column against the file's owning folder root (ADR 0056). A file that its `row` says is deleted is not `missing`: it is `gone`. */
+	const fileLinkForCell = (col: number, rawVal: string, row?: number): { path: string; missing: boolean; gone: boolean } | null => {
 		if (!isPathColumn(col)) return null;
 		const root = owningRoot();
 		if (!root) return null;
 		const resolved = resolveWorkspaceFileLink(root, rawVal);
 		if (!resolved || canonical(resolved) === canonical(root)) return null;
 		const knownFiles = wsFileSet();
-		const missing = knownFiles !== null && knownFiles.size > 0 && !knownFiles.has(canonical(resolved));
-		return { path: resolved, missing };
+		const notThere = knownFiles !== null && knownFiles.size > 0 && !knownFiles.has(canonical(resolved));
+		const gone = notThere && row !== undefined && rowSaysGone(table().header, table().rows[row] ?? []);
+		return { path: resolved, missing: notThere && !gone, gone };
 	};
 
 	/** Flags malformed paths (e.g. traversal outside owning folder or illegal characters) in `files.*` `path` columns. */
@@ -2150,7 +2152,7 @@ export function TableView(props: { path: string; group?: number }) {
 					}
 				}
 				if (pathCols.has(c) && trimmed) {
-					const fl = fileLinkForCell(c, raw);
+					const fl = fileLinkForCell(c, raw, r);
 					if (fl?.missing) {
 						issues.push({
 							row: r,
@@ -2250,6 +2252,14 @@ export function TableView(props: { path: string; group?: number }) {
 	// on every edit.
 	const columnOptions = createMemo(() => columnValueOptionsOnce(table().rows, baseRows(), colFilters()));
 	const optionsForColumn = (column: number) => columnOptions()(column);
+
+	/** The values a filter was seen with, as they are written: the last row that has one may be changed while the filter stands. */
+	const writtenAs = new Map<string, string>();
+	const filterSaid = (column: number, columnFilter: ColumnFilter) => {
+		const options = optionsForColumn(column);
+		for (const { key, label } of options) if (columnFilter.values?.has(key)) writtenAs.set(`${column} ${key}`, label);
+		return describeColumnFilter(headerName(column) || `Column ${column + 1}`, columnFilter, options, (key) => writtenAs.get(`${column} ${key}`));
+	};
 
 	const activeFilterCols = createMemo(() =>
 		[...colFilters().entries()]
@@ -6207,7 +6217,8 @@ export function TableView(props: { path: string; group?: number }) {
 		const hasRule = Boolean(columnRule(column));
 		const frozenHere = isFrozenCol(column);
 		const schemaDoc = schemaDocForCell(column, rawVal);
-		const fileLink = !schemaDoc ? fileLinkForCell(column, rawVal) : null;
+		const linked = !schemaDoc ? fileLinkForCell(column, rawVal, row) : null;
+		const fileLink = linked?.gone ? null : linked;
 		const cellUrl = !schemaDoc && !fileLink ? extractFirstHttpUrl(rawVal) : null;
 		const cellTicket = !schemaDoc && !fileLink && !cellUrl ? firstTicketForCell(column, rawVal) : undefined;
 		const totalRows = table().rows.length;
@@ -6856,7 +6867,7 @@ export function TableView(props: { path: string; group?: number }) {
 					{(col) => {
 						const summary = () => {
 							const colFilter = colFilters().get(col);
-							return colFilter ? describeColumnFilter(headerName(col) || `Column ${col + 1}`, colFilter, optionsForColumn(col)) : "";
+							return colFilter ? filterSaid(col, colFilter) : "";
 						};
 						return (
 							<span class="doc-status tone-active table-col-chip">
@@ -7417,7 +7428,7 @@ export function TableView(props: { path: string; group?: number }) {
 									const filterTip = () => {
 										const f = colFilters().get(col());
 										if (f && isColumnFilterActive(f)) {
-											return `${describeColumnFilter(name() || `Column ${col() + 1}`, f, optionsForColumn(col()))} — click to edit filter`;
+											return `${filterSaid(col(), f)} — click to edit filter`;
 										}
 										return `Filter ${name() || "this column"}`;
 									};
@@ -7699,7 +7710,10 @@ export function TableView(props: { path: string; group?: number }) {
 													return Boolean(findOpen() && m && m.row === index() && m.column === col());
 												};
 												const schemaDoc = () => schemaDocForCell(col(), value());
-												const fileLink = () => (!schemaDoc() ? fileLinkForCell(col(), value()) : null);
+												const fileLink = () => {
+													const found = schemaDoc() ? null : fileLinkForCell(col(), value(), index());
+													return found?.gone ? null : found;
+												};
 												const malformedPath = () => (!schemaDoc() && !fileLink() ? isMalformedFilePath(col(), value()) : false);
 												const cellTitle = () => {
 													if (emptyPrimaryKey()) return `Missing primary key in “${headerName(0) || "Column 1"}”`;
