@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { branchLabel, changeLetter, commitAsks, commitProblem, GIT_ACTIONS, parseStatus, rowActions, stagedOf, unstagedOf } from "../src/shared/gitStatus";
+import { branchLabel, changeLetter, chosenSaid, commitAsks, commitProblem, GIT_ACTIONS, parseStatus, rowActions, stagedOf, stepUnderWay, unstagedOf } from "../src/shared/gitStatus";
 import { lineChanges } from "../src/shared/lineDiff";
 
 const said = (...entries: string[]) => entries.join("\0") + "\0";
@@ -10,6 +10,23 @@ describe("what git says of the branch", () => {
 		const status = parseStatus(said("# branch.oid 1234567890abcdef", "# branch.head main", "# branch.upstream origin/main", "# branch.ab +2 -1"));
 		expect(status).toMatchObject({ branch: "main", detached: false, initial: false, upstream: "origin/main", ahead: 2, behind: 1, files: [] });
 		expect(branchLabel(status)).toBe("main ↑2 ↓1");
+	});
+
+	test("the last commit is known by its whole id, and a repository without one has none", () => {
+		expect(parseStatus(said("# branch.oid 1234567890abcdef", "# branch.head main")).head).toBe("1234567890abcdef");
+		expect(parseStatus(said("# branch.oid (initial)", "# branch.head main")).head).toBeUndefined();
+	});
+
+	test("what is begun and not finished is said behind the name, and nothing is where nothing is begun", () => {
+		const status = parseStatus(said("# branch.oid abc", "# branch.head main"));
+		expect([stepUnderWay(null), stepUnderWay(status)]).toEqual(["", ""]);
+		expect(stepUnderWay({ ...status, merging: "Merge branch 'b'" })).toBe(", merging");
+		expect(stepUnderWay({ ...status, merging: "", step: "revert" })).toBe(", reverting");
+		expect(branchLabel({ ...status, ahead: 1, merging: "" })).toBe("main ↑1, merging");
+	});
+
+	test("a button of a chosen file says how many files it works on", () => {
+		expect([1, 2, 10].map((many) => `Stage ${chosenSaid("Due.ssl", many)}`)).toEqual(["Stage Due.ssl", "Stage 2 files", "Stage 10 files"]);
 	});
 
 	test("a branch that follows nothing is just its name", () => {

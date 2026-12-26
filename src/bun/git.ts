@@ -1782,7 +1782,7 @@ export class Git {
 	}
 
 	/** Gives a commit a name that stays, the last one when none is said. Only on this machine, until it is pushed. */
-	async createTag(tag: string, sha?: string, guard?: () => void): Promise<GitActionResult> {
+	async createTag(tag: string, sha?: string, guard?: () => void, message = ""): Promise<GitActionResult> {
 		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
 		const clean = tag.trim();
 		if (!isSafeBranchName(clean)) return { ok: false, message: `${tag || "That"} cannot be a tag's name.` };
@@ -1791,7 +1791,9 @@ export class Git {
 		const found = await this.run(["log", "-1", "--format=%h%x1f%s", "--end-of-options", at, "--"]);
 		if (found.code !== 0) return { ok: false, message: at === "HEAD" ? "There is no commit to tag yet." : `There is no commit ${at} here.` };
 		if ((await this.run(["show-ref", "--verify", "--quiet", `refs/tags/${clean}`])).code === 0) return { ok: false, message: `There is a tag ${clean} already.` };
-		const ran = await this.run(["tag", "--no-sign", "--end-of-options", clean, at], { guard });
+		// Its words are kept as they are written: git takes a line that begins with # out of them otherwise.
+		const says = message.trim() ? ["--annotate", "--cleanup=whitespace", `--message=${message.trim()}`] : [];
+		const ran = await this.run(["tag", "--no-sign", ...says, "--end-of-options", clean, at], { guard });
 		if (ran.code !== 0) return { ok: false, message: `The tag ${clean} was not made. git said: ${ran.err.trim()}` };
 		const [short, subject] = text(found.out).trim().split("\x1f");
 		return { ok: true, message: `Tagged ${short} "${subject}" as ${clean}.` };

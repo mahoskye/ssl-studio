@@ -1549,7 +1549,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 	});
 
 	/** How many times Git was asked for a ticket's commits at once, at the most; with a pause it can be seen. */
-	const gitAsked = { now: 0, most: 0, pause: false };
+	const gitAsked = { now: 0, most: 0, pause: false, logs: [] as string[], head: undefined as string | undefined };
 	/** Exports the release bundle of `tickets` as Markdown, over a workspace of `files`, and gives back what is written. */
 	async function bundleOf(
 		tickets: DocFile[], files: Record<string, string>, git: { log: Record<string, string[]>; open?: string[]; moves?: unknown[] } | null, more: DocFile[] = [],
@@ -1574,9 +1574,10 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 					return names.length ? [{ sha: path, shortSha: path, time: 1, author: "", subject: path, files: names.map((name) => ({ status: "M", path: name, inWorkspace: true })) }] : [];
 				}
 				if (further && method === "read" && String(args[0]).startsWith(`${further.path}/`)) return { binary: false, text: further.files[String(args[0]).slice(further.path.length + 1)] };
-				if (method === "gitStatus") return git && { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: (git.open ?? []).map((name) => ({ path: `${ROOT}/${name}`, staged: null, unstaged: "modified" })) };
+				if (method === "gitStatus") return git && { branch: "main", head: gitAsked.head, detached: false, initial: false, ahead: 0, behind: 0, files: (git.open ?? []).map((name) => ({ path: `${ROOT}/${name}`, staged: null, unstaged: "modified" })) };
 				if (method === "gitMovesSince") return git?.moves ?? [];
 				if (method === "gitTicketLog") {
+					gitAsked.logs.push(path);
 					if (!git) throw new Error("asked for commits where there is no repository");
 					const names = git.log[path] ?? [];
 					const commits = names.length ? [{ sha: path, shortSha: path, time: 1, author: "", subject: path, files: names.map((name) => ({ status: "M", path: name, inWorkspace: true })) }] : [];
@@ -1751,6 +1752,27 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			},
 			{ known: true, texts: [] },
 		]);
+	});
+
+	test("[REQ-21] the commits of a release's tickets are asked for again only after another commit, and those of a ticket without one each time", async () => {
+		const { refreshReleaseChecks } = await import("../src/view/releaseChecks");
+		const open = (ticket: string) => releaseTicket(ticket, { status: "in-progress" });
+		const asked: string[][] = [];
+		try {
+			await withCalls(() =>
+				bundleOf([open("LIMS-7"), open("LIMS-8")], calling, changed, [], undefined, async () => {
+					for (const head of ["1".repeat(40), "1".repeat(40), "2".repeat(40)]) {
+						gitAsked.head = head;
+						gitAsked.logs.length = 0;
+						await refreshReleaseChecks();
+						asked.push([...gitAsked.logs].sort());
+					}
+				}).then(() => {}),
+			);
+		} finally {
+			gitAsked.head = undefined;
+		}
+		expect(asked).toEqual([["LIMS-7", "LIMS-8"], ["LIMS-8"], ["LIMS-7", "LIMS-8"]]);
 	});
 
 	test("[REQ-18] Health has the calls that lead to a script that is not here, though others of its category are", async () => {

@@ -69,6 +69,7 @@ import {
 	describeNode,
 	edgeHandles,
 	floatBarHalfWidth,
+	leastHiding,
 	edgeMidpoint,
 	fitRegionBounds,
 	labelPoint,
@@ -2845,21 +2846,18 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			const line = l.lines.find((x) => x.from === chosenEdge.from && x.to === chosenEdge.to);
 			if (!line) return null;
 			const half = floatBarHalfWidth("edge", isCompact);
-			const left = clampFloatBarLeft(line.at.x * v.scale + v.x, width, half);
-			const aboveTop = line.at.y * v.scale + v.y - 46;
-			const belowTop = line.at.y * v.scale + v.y + 20;
-			// Prefer above the wire unless it would sit off-screen or cover the source/target node card.
-			const coversNode = (topY: number) =>
-				l.boxes.some((b) => {
-					if (!b.node) return false;
-					const bx1 = b.x * v.scale + v.x;
-					const by1 = b.y * v.scale + v.y;
-					const bx2 = (b.x + b.width) * v.scale + v.x;
-					const by2 = (b.y + b.height) * v.scale + v.y;
-					return left + half > bx1 && left - half < bx2 && topY + 34 > by1 && topY < by2;
-				});
-			const preferBelow = (aboveTop < 10 || coversNode(aboveTop)) && belowTop <= height - 46 && !coversNode(belowTop);
-			const top = Math.max(10, Math.min(height - 46, preferBelow ? belowTop : aboveTop < 10 ? belowTop : aboveTop));
+			const at = { x: line.at.x * v.scale + v.x, y: line.at.y * v.scale + v.y };
+			const onScreen = (r: { x: number; y: number; width: number; height: number }) => ({ x: r.x * v.scale + v.x, y: r.y * v.scale + v.y, width: r.width * v.scale, height: r.height * v.scale });
+			// The steps, and what the arrows say: the words of the other way out are what a name is chosen by.
+			const words = l.lines.filter((x) => x.shown && x.labelWidth > 0).map((x) => ({ x: x.at.x - x.labelWidth / 2, y: x.at.y - 10.5, width: x.labelWidth, height: 21 }));
+			const shown = [...l.boxes.filter((b) => b.node), ...words].map(onScreen);
+			const beside = half + 24 + (line.shown ? (line.labelWidth / 2) * v.scale : 0);
+			// Over the arrow and under it, then beside it, each a little further off: the nearest that hides nothing.
+			const places = [0, 48, 96]
+				.flatMap((off) => [[at.x, at.y - 46 - off], [at.x, at.y + 20 + off], [at.x + beside + off, at.y - 18], [at.x - beside - off, at.y - 18]] as const)
+				.filter(([, top]) => top >= 10 && top <= height - 46)
+				.map(([x, top]) => ({ left: clampFloatBarLeft(x, width, half), top }));
+			const { left, top } = leastHiding(places, half, shown) ?? { left: clampFloatBarLeft(at.x, width, half), top: Math.max(10, Math.min(height - 46, at.y - 46)) };
 			return { kind: "edge" as const, edge: line, left, top };
 		}
 		const selId = selected();

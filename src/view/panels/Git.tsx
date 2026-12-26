@@ -9,7 +9,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { branchBeside, canFetch, lastCommitProblem, remoteDue } from "../../shared/gitRemote";
-import { amendProblem, branchLabel, changeLetter, changeWord, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED, SETTLED_NOT_STAGED, stagedOf, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
+import { amendProblem, branchLabel, changeLetter, changeWord, chosenSaid, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED, SETTLED_NOT_STAGED, stagedOf, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch, ticketsOfBranch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
@@ -1014,6 +1014,7 @@ export function GitPanel() {
 		else if (action === GIT_ACTIONS.incomingChanges) await showSide(file, "incoming");
 		else if (action === GIT_ACTIONS.acceptAllCurrent) await takeEverywhere(file.path, "current");
 		else if (action === GIT_ACTIONS.acceptAllIncoming) await takeEverywhere(file.path, "incoming");
+		else if (action === GIT_ACTIONS.acceptAllBoth) await takeEverywhere(file.path, "both");
 		else if (action === STASH) await runGitStashFiles([file.path], repoRoot || currentRepoRoot() || undefined);
 		else if (action === DISCARD || action === TRASH) await discard(file);
 		else if (action === COPY_PATH || action === COPY_RELATIVE || action === COPY_NAME) {
@@ -1574,13 +1575,13 @@ export function GitPanel() {
 					</Show>
 					<Show when={!props.staged && kind() !== "conflict" && !own()}>
 						<Show when={!rowRo() && !isPathReadOnly(props.file.path) && (kind() !== "untracked" || canTrashInHost())}>
-							<button type="button" tabindex={-1} title={many() > 1 ? `Discard the changes to ${many()} files…` : kind() === "untracked" ? `${OS.moveToBin}…` : "Discard changes…"} aria-label={`${kind() === "untracked" ? OS.moveToBin : "Discard the changes to"} ${name()}`} onClick={() => void (many() > 1 ? discardMany(chosen(), `${many()} chosen files`) : discard(props.file))}>
+							<button type="button" tabindex={-1} title={many() > 1 ? `Discard the changes to ${many()} files…` : kind() === "untracked" ? `${OS.moveToBin}…` : "Discard changes…"} aria-label={`${kind() === "untracked" && many() < 2 ? OS.moveToBin : "Discard the changes to"} ${chosenSaid(name(), many())}`} onClick={() => void (many() > 1 ? discardMany(chosen(), `${many()} chosen files`) : discard(props.file))}>
 								<Icon name="discard" />
 							</button>
 						</Show>
 					</Show>
 					<Show when={!rowRo() && !isPathReadOnly(props.file.path)}>
-						<button type="button" tabindex={-1} title={`${props.staged ? "Unstage" : "Stage"} ${many() > 1 ? `${many()} files` : "Changes"}`} aria-label={`${props.staged ? "Unstage" : "Stage"} ${name()}`} onClick={() => void (props.staged ? unstage(chosen(), rowRoot() || undefined) : many() > 1 ? stageAllFiles(chosen()) : stage([props.file]))}>
+						<button type="button" tabindex={-1} title={`${props.staged ? "Unstage" : "Stage"} ${many() > 1 ? `${many()} files` : "Changes"}`} aria-label={`${props.staged ? "Unstage" : "Stage"} ${chosenSaid(name(), many())}`} onClick={() => void (props.staged ? unstage(chosen(), rowRoot() || undefined) : many() > 1 ? stageAllFiles(chosen()) : stage([props.file]))}>
 							<Icon name={props.staged ? "remove" : "add"} />
 						</button>
 					</Show>

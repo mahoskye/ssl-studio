@@ -467,6 +467,17 @@ describe("tabs.ts — tabLabels root-level duplicate handling", () => {
 		expect(labels.get("/work/proj/README.md")).toBe("README.md · proj");
 	});
 
+	test("a hundred tabs are named by asking for the folders once, and not each against every other", () => {
+		let asked = 0;
+		const folder = { path: "/work", name: "work", primary: true };
+		const workspace = { root: "/work", name: "work", get folders() { return asked++, [folder]; } } as any;
+		const tabs = Array.from({ length: 100 }, (_, i) => `/work/src/${i % 2 ? "a" : "b"}/File${i >> 1}.ssl`);
+		const labels = tabLabels(tabs, workspace);
+		expect(new Set(labels.values()).size).toBe(100);
+		expect(labels.get(tabs[1]!)).toContain("File0.ssl · ");
+		expect(asked).toBeLessThan(10);
+	});
+
 	test("omits trailing separator for bare relative duplicate filenames", () => {
 		const labels = tabLabels(["README.md", "nested/README.md"], null);
 		expect(labels.get("README.md")).toBe("README.md");

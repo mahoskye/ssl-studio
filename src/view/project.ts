@@ -61,6 +61,9 @@ export const statusesUsed = (file: { group?: string; kind?: string } | undefined
 export const statusesFor = (file: DocFile | undefined): string[] => statusChoices(file, statusesUsed(file));
 
 export const isMarkdown = (path: string | null | undefined) => Boolean(path && /\.(md|markdown)$/i.test(path));
+
+/** Whether a file's lines are wrapped at the editor's edge: a document's always, as in VS Code, since a paragraph is one line; all others by the setting. */
+export const wrapsLines = (path: string | null | undefined, setting: boolean | undefined) => Boolean(setting) || isMarkdown(path);
 /** A table of values: a registry, or any other CSV, TSV, or TAB file. */
 export const isTable = isTablePath;
 

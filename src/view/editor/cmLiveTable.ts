@@ -12,6 +12,7 @@ import { EditorSelection } from "@codemirror/state";
 import { EditorView, WidgetType } from "@codemirror/view";
 import { pasteUrlOverSelection } from "../../shared/markdownEdit";
 import {
+	cellRangeInLine,
 	cellValueForEdit,
 	deleteTableColumn,
 	deleteTableRow,
@@ -42,6 +43,7 @@ import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, setState, state as appState, workspaceKey, workspaceResetEpoch } from "../state";
 import { createWithText } from "../templater";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
+import { sameMatch } from "./cmFindPanel";
 import {
 	followRenderedAnchor,
 	historyFallbackFacet,
@@ -1275,6 +1277,23 @@ export class TableWidget extends WidgetType {
 			ctrl.openCell(row, col, { select: opts?.select, atEnd: !opts?.select });
 			findCellEl(row, col)?.scrollIntoView({ block: "nearest", inline: "nearest" });
 			return true;
+		};
+
+		root.__liveTableChosen = () => {
+			const box = ctrl.activeTextarea;
+			if (!ctrl.activeCell || !box || !ctrl.table) return null;
+			const { row, col } = ctrl.activeCell;
+			const words = box.value.slice(box.selectionStart, box.selectionEnd);
+			const before = box.value.slice(0, box.selectionStart);
+			commitActiveCell();
+			const { doc } = ctrl.view.state;
+			const number = doc.lineAt(Math.min(ctrl.from, doc.length)).number + (row === 0 ? 0 : row + 1);
+			if (number > doc.lines) return null;
+			const line = doc.line(number);
+			const cell = cellRangeInLine(line.text, col, ctrl.table.prefix);
+			const at = words ? sameMatch(before, words, line.text.slice(cell.from, cell.to)) : -1;
+			const from = line.from + cell.from + Math.max(0, at);
+			return { from, to: at < 0 ? from : from + words.length };
 		};
 
 		// Keep clicks on the table card chrome/bars from bubbling to CM6.

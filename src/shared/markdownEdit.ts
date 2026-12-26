@@ -158,19 +158,37 @@ const TASK_LINE = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[([ xX])\](?=[ \t]|$)/;
 /**
  * The checkboxes of several lines at once. Where there are tasks among them only the tasks change, and all to the
  * same: ticked as long as one is open, else open again. With none, every line that has words becomes one. A
- * heading and an empty line never do.
+ * heading, a rule across the page and an empty line never do, nor do those `kept` names by their place in `lines`.
  */
-export function toggleCheckboxLines(lines: string[]): string[] {
-	if (lines.length === 1) return lines.map(toggleCheckboxLine);
-	const marks = lines.map((line) => TASK_LINE.exec(line.slice(scanQuotePrefix(line).offset))?.[1]);
+export function toggleCheckboxLines(lines: string[], kept: (at: number) => boolean = () => false): string[] {
+	if (lines.length === 1) return kept(0) ? lines : lines.map(toggleCheckboxLine);
+	const marks = lines.map((line, i) => (kept(i) ? null : TASK_LINE.exec(line.slice(scanQuotePrefix(line).offset)))?.[1]);
 	const anyTask = marks.some((mark) => mark !== undefined);
 	const anyOpen = marks.includes(" ");
 	return lines.map((line, i) => {
+		if (kept(i)) return line;
 		const mark = marks[i];
 		if (anyTask) return mark !== undefined && (mark === " ") === anyOpen ? toggleCheckboxLine(line) : line;
 		const words = line.slice(scanQuotePrefix(line).offset).trim();
-		return !words || /^#{1,6}([ \t]|$)/.test(words) ? line : toggleCheckboxLine(line);
+		return !words || /^#{1,6}([ \t]|$)/.test(words) || /^([-*_])([ \t]*\1){2,}$/.test(words) ? line : toggleCheckboxLine(line);
 	});
+}
+
+/**
+ * The lines of a document, counted from 1, that are no words to make a task of: its properties, its code and the rows
+ * of its tables. With everything chosen, the `---` and `ticket:` of a ticket became tasks, and it was a ticket no more.
+ */
+export function linesWithoutTasks(text: string): (line: number) => boolean {
+	const body = bodyOffset(text);
+	const code = fenced(text);
+	const starts = [0];
+	for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) starts.push(at + 1);
+	return (line) => {
+		const from = starts[line - 1] ?? text.length;
+		if (from < body || code.some(([start, end]) => from >= start && from < end)) return true;
+		const words = text.slice(from, starts[line] ?? text.length);
+		return words.slice(scanQuotePrefix(words).offset).trimStart().startsWith("|");
+	};
 }
 
 /** What of a line is another once it is `after`: the least of it, so that a selection that begins or ends in the line keeps its place. */

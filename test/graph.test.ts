@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { procId, visible } from "../src/view/graph/model";
+import { procId, uncalledScripts, visible } from "../src/view/graph/model";
 import { assemble } from "./assembleGraph";
 
 const scripts = [
@@ -20,6 +20,20 @@ test("call sites become edges from their procedures", () => {
 	expect(g.edges.find((e) => e.to === procId("/w/Orders.ssl", "Count"))).toEqual({ from: summary, to: procId("/w/Orders.ssl", "Count"), crossScript: true, sites: [{ path: "/w/Report.ssl", line: 26 }] });
 	expect(g.edges.find((e) => e.to.endsWith("ReportTitle"))!.sites.length).toBe(2);
 	expect(g.topLevel).toEqual(["/w/Orders.ssl"]);
+});
+
+test("the scripts nobody calls: a test keeps none in use and is none itself, and a script's calls of its own do not count", () => {
+	const at = (name: string) => ({ path: `/w/${name}.ssl`, bytes: 100, procedures: [{ name: "Run", startLine: 1, endLine: 9 }, { name: "Part", startLine: 10, endLine: 19 }] });
+	const from = (caller: string, callee: string, line = 2) => ({ callee: procId(`/w/${callee}.ssl`, "Run"), path: `/w/${caller}.ssl`, line });
+	const g = assemble(["Start", "Used", "Old", "Tests/OldTest", "Tests/Old2Test"].map(at), [from("Start", "Used"), from("Old", "Old", 12), from("Tests/OldTest", "Old"), from("Tests/Old2Test", "Old"), from("Tests/OldTest", "Used")]);
+	const isTest = (path: string) => path.includes("/Tests/");
+	expect(uncalledScripts(g, isTest)).toEqual([{ path: "/w/Start.ssl", tests: 0 }, { path: "/w/Old.ssl", tests: 2 }]);
+	const seen = visible(g, { mode: "uncalled", depth: 1 }, isTest);
+	expect([...seen.nodes].sort()).toEqual(["Old", "Start"].flatMap((name) => [procId(`/w/${name}.ssl`, "Part"), procId(`/w/${name}.ssl`, "Run")]).sort());
+	expect(seen.edges.map((edge) => edge.from)).toEqual([procId("/w/Old.ssl", "Part")]);
+	// One without a procedure has a box too.
+	const bare = assemble([{ path: "/w/Bare.ssl", bytes: 10, procedures: [] }], []);
+	expect([...visible(bare, { mode: "uncalled", depth: 1 }).nodes]).toEqual(["/w/Bare.ssl#"]);
 });
 
 test("filters", () => {

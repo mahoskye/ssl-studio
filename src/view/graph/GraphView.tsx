@@ -35,7 +35,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { savePicture } from "./picture";
 import { graphHas, registerGraphBridge, setGraphFocusId, setGraphHas } from "./graphBridge";
 import { lspAnswering } from "../lsp/session";
-import { aroundFocus, buildImpactPickTargets, callList, choices, computeImpactAnalysis, formatImpactMarkdown, isTestScriptInWorkspace, resolveImpactSeedMode, sameStep, dirId, graphIdle, keptFolds, resolveWorkspaceDisplayPath, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactPickTarget, type ImpactReport, type ListedProc, relationOf, type Relation } from "./model";
+import { aroundFocus, buildImpactPickTargets, callList, choices, computeImpactAnalysis, formatImpactMarkdown, isTestScriptInWorkspace, resolveImpactSeedMode, sameStep, dirId, graphIdle, keptFolds, resolveWorkspaceDisplayPath, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, uncalledScripts, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactPickTarget, type ImpactReport, type ListedProc, relationOf, type Relation, type Uncalled } from "./model";
 import { asksFirst, chosenKey, layoutGate, openedFoldedNote, openingFolds, openingSize, pictureSize, shownWords, sizeOf, unfoldQuestion, type Chosen, type PictureSize } from "./unfold";
 import { baseName, dirName, joinPath } from "../../shared/paths";
 import { submenuOrInline, type RowMenuEntry } from "../../shared/contextMenu";
@@ -1030,11 +1030,13 @@ export function GraphView() {
 	const [unresolved, setUnresolved] = createSignal(recall(UNRESOLVED_KEY) !== "hidden");
 	/** Whether calls into and out of an open folder are gathered at its edge: a choice the view remembers. */
 	const [gathered, setGathered] = createSignal(recall(GATHER_KEY) !== "spread");
+	/** A test is started by a person: that one calls a script does not keep the script in use. */
+	const isTest = (path: string) => isTestScriptInWorkspace(path, workspaceFolders(), state.project?.tests || "tests");
 	const unresolvedCount = () => graph()?.nodes.filter((n) => n.kind === "unresolved").length ?? 0;
 	const shown = createMemo(() => {
 		const g = graph();
 		if (!g) return null;
-		let keep = visible(g, filter());
+		let keep = visible(g, filter(), isTest);
 		if (ticketSubgraphOnly() && highlightedTicketPaths().size > 0 && filter().mode !== "around") {
 			const subIds = ticketSubgraphFilter(g, highlightedTicketPaths(), true);
 			const nodes = new Set([...keep.nodes].filter((id) => subIds.has(id)));
@@ -2098,6 +2100,18 @@ export function GraphView() {
 		setGraphHas(null);
 	});
 
+	/** The answer to "which scripts does nobody call", for the list: a script without a call has no place among the calls. */
+	const uncalled = createMemo(() => {
+		const g = graph();
+		const keep = shown();
+		if (!g || !keep || filter().mode !== "uncalled") return null;
+		const there = new Set([...keep.nodes].map(scriptOf));
+		return uncalledScripts(g, isTest).filter(({ path }) => there.has(path));
+	});
+	const uncalledSaid = (found: readonly Uncalled[]) =>
+		found.length
+			? `${plural(found.length, "script or data source is", "scripts and data sources are")} called by no other script by name. A form, the scheduler or a name put together while a script runs may still start one: look before you remove it.`
+			: "Every script is called by another one.";
 	const list = createMemo(() => {
 		const g = graph();
 		const keep = shown();
@@ -2217,6 +2231,7 @@ export function GraphView() {
 					<select class="graph-show" aria-label="Show" title={filter().focus && filter().mode === "around" ? `Around ${filter().focus}` : undefined} value={filter().mode} onChange={(e) => setFilter({ ...filter(), mode: e.currentTarget.value as Filter["mode"] })}>
 						<option value="all">Every call</option>
 						<option value="cross">Calls between scripts</option>
+						<option value="uncalled">Scripts nobody calls</option>
 						{/* The focus goes by its name here, so the bar needs no second place to say it. */}
 						<option value="around" disabled={!filter().focus}>
 							{filter().focus ? `Around ${focusName()}` : "Around the focus"}
@@ -2822,7 +2837,7 @@ export function GraphView() {
 				</Show>
 				<Show when={mode() === "list"}>
 					<div class="graph-list">
-						<p class="hint">{around() ? "What calls the focus, and what it calls. A name opens the code; Focus moves the focus to that procedure." : "Each script, its callers, and what each calls, creates or inherits. A name opens the code; Focus shows only that procedure's callers and callees."}</p>
+						<p class="hint">{uncalled() ? uncalledSaid(uncalled()!) : around() ? "What calls the focus, and what it calls. A name opens the code; Focus moves the focus to that procedure." : "Each script, its callers, and what each calls, creates or inherits. A name opens the code; Focus shows only that procedure's callers and callees."}</p>
 						<Show when={around()}>
 							{(a) => {
 								const focusPath = () => scriptOf(filter().focus ?? "");
@@ -2911,8 +2926,29 @@ export function GraphView() {
 								);
 							}}
 						</Show>
-						<Show when={list().length} fallback={<p>No calls to show. Choose "Every call" above to see them all.</p>}>
-							<For each={filter().mode === "around" && filter().depth <= 1 ? [] : list()}>
+						<Show when={uncalled()}>
+							{(found) => (
+									<ul class="graph-uncalled">
+										<For each={found()}>
+											{(script) => (
+												<li>
+													<button class="link" title={`Open ${rel(script.path)}`} onClick={() => open({ path: script.path, line: 0 })}>
+														{rel(script.path)}
+													</button>
+													<button type="button" class="graph-list-focus" title={`Show only the calls into and out of ${rel(script.path)}`} aria-label={`Focus ${rel(script.path)}`} onClick={() => focus(`${script.path}#`)}>
+														Focus
+													</button>
+													<Show when={script.tests}>
+														<span class="hint">{script.tests === 1 ? "only a test calls it" : `only ${script.tests} tests call it`}</span>
+													</Show>
+												</li>
+											)}
+										</For>
+									</ul>
+							)}
+						</Show>
+						<Show when={list().length || uncalled()} fallback={<p>No calls to show. Choose "Every call" above to see them all.</p>}>
+							<For each={uncalled() || (filter().mode === "around" && filter().depth <= 1) ? [] : list()}>
 								{(script) => {
 									const isRealScript = Boolean(script.path && script.path !== UNRESOLVED);
 									const govDocs = () => (isRealScript ? governingDocsByScript().get(script.path) : undefined);

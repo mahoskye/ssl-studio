@@ -10,6 +10,7 @@ import {
 	smartListBackspace,
 	smartListIndent,
 	lineChange,
+	linesWithoutTasks,
 	toggleCheckboxLines,
 	toggleInlineWrap,
 } from "../../shared/markdownEdit";
@@ -80,7 +81,8 @@ export function runMonacoMarkdownAction(editor: monaco.editor.IStandaloneCodeEdi
 			const startLine = sel.startLineNumber;
 			const endLine = sel.endColumn === 1 && sel.endLineNumber > startLine ? sel.endLineNumber - 1 : sel.endLineNumber;
 			const edits: monaco.editor.IIdentifiedSingleEditOperation[] = [];
-			const toggled = toggleCheckboxLines(Array.from({ length: endLine - startLine + 1 }, (_, i) => model.getLineContent(startLine + i)));
+			const without = linesWithoutTasks(model.getValue(monaco.editor.EndOfLinePreference.LF));
+			const toggled = toggleCheckboxLines(Array.from({ length: endLine - startLine + 1 }, (_, i) => model.getLineContent(startLine + i)), (at) => without(startLine + at));
 			for (let n = startLine; n <= endLine; n++) {
 				const line = model.getLineContent(n);
 				const next = toggled[n - startLine]!;

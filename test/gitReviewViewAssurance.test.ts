@@ -3548,10 +3548,16 @@ describe("tags, single commits and the graph", () => {
 				expect(titles.splice(1)).toEqual(["Tags — Revert a commit"]);
 				expect(calls.splice(0)).toEqual([["gitRevert", "aaaaaa3", "/tags"], ["gitRevert", "aaaaaa9", "/tags"]]);
 
-				askHandler = async () => "release 5.1.1";
+				// Its name, then what it stands for. The second box closed, nothing is made.
+				const wanted: string[] = [];
+				askHandler = async (question: string) => (wanted.push(question), wanted.length % 2 ? "release 5.1.1" : null);
+				await gitCreateTagForRepo("/tags", { ref: "aaaaaa7", name: "aaaaaa7" });
+				expect(calls.splice(0)).toEqual([]);
+				expect(wanted).toEqual(["Name of the new tag at aaaaaa7", "What does release-5.1.1 stand for? Its message; it may be left empty."]);
+				askHandler = async (question: string) => (question.startsWith("Name") ? "release 5.1.1" : " The first one ");
 				await gitCreateTagForRepo("/tags", { ref: "aaaaaa7", name: "aaaaaa7" });
 				flush();
-				expect(calls.splice(0)).toEqual([["gitCreateTag", "release-5.1.1", "aaaaaa7", "/tags"]]);
+				expect(calls.splice(0)).toEqual([["gitCreateTag", "release-5.1.1", "aaaaaa7", "/tags", "The first one"]]);
 				const said = snapshot(state).messages.at(-1)!;
 				expect([said.text, said.action?.label]).toEqual(["gitCreateTag done", "Push tag"]);
 				await gitPushTagForRepo("/tags", "release-5.1.1");

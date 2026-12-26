@@ -51,12 +51,12 @@ invariants:
 | `W2` | [Git & Review](source-control-and-review.md) | 22 of 72 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
 | `W2` | [Search & Replace](search-and-replace.md) | 3 of 62 | Workspace regex/glob search, safe replace & RO skips (0050) |
 | `W2` | [Local History](local-history-and-snapshots.md) | 1 of 54 | SQLite snapshots, size limits, timeline diff & restore (0052) |
-| `W3` | [Markdown Live](markdown-live-preview-and-inspector.md) | 5 of 64 | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
+| `W3` | [Markdown Live](markdown-live-preview-and-inspector.md) | 6 of 64 | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
 | `W3` | [Working Docs](working-documents-tickets-and-exports.md) | 18 of 68 | `project.toml`, tickets/specs/catalogs, imports, DOCX (0012–0031) |
 | `W3` | [CSV & Tables](csv-registries-and-table-editor.md) | 6 of 61 | Lossless text-backed CSV/TSV/TAB grid, registry checks (0019) |
-| `W3` | [Blocks & Graph](blocks-view-and-call-graph.md) | 2 of 64 | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
-| `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | 6 of 69 | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
-| `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | 10 of 67 | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
+| `W3` | [Blocks & Graph](blocks-view-and-call-graph.md) | 3 of 64 | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
+| `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | 8 of 69 | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
+| `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | 11 of 67 | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
 | `W4` | [Health & Diag](health-problems-and-output.md) | 6 of 65 | Health, Problems, Output channels, Document Outline (0018, 0047) |
 | `W4` | [Reference](reference-panel-and-read-assist.md) | 1 of 58 | Built-in SSL reference catalog & Read Assist (0003, 0032) |
 | `W4` | [Terminal & Self](integrated-terminal-and-selftest.md) | 3 of 59 | Integrated PTY terminal, system info & IDE self-test (0001) |

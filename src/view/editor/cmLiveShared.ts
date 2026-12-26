@@ -96,6 +96,8 @@ export const rawEditBlockField = StateField.define<{ from: number; to: number } 
 
 export type TableWidgetHost = HTMLDivElement & {
 	__liveTableFocus?: (pos: number, opts?: { select?: boolean }) => boolean;
+	/** Where in the document the words stand that are chosen in the cell being edited; its beginning when none are. */
+	__liveTableChosen?: () => { from: number; to: number } | null;
 };
 
 /** Stable fingerprint of active CM6 search state so block, inline, and code-highlight plugins stay synced. */

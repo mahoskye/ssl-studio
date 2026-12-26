@@ -12,6 +12,7 @@ import {
 	smartListBackspace,
 	smartListIndent,
 	toggleCheckboxLine,
+	linesWithoutTasks,
 	toggleCheckboxLines,
 	toggleInlineWrap,
 	withImageWidth,
@@ -75,6 +76,23 @@ describe("Obsidian checkbox cycling (Ctrl+L)", () => {
 
 	test("lines without a task become tasks, but no heading and no empty line", () => {
 		expect(toggleCheckboxLines(["## To do", "", "- one", "two", "> ", "#tag"])).toEqual(["## To do", "", "- [ ] one", "- [ ] two", "> ", "- [ ] #tag"]);
+	});
+});
+
+describe("a whole document made into tasks", () => {
+	const page = ["---", "ticket: A-1", "related: []", "---", "", "# A-1", "", "one", "", "```ssl", "x := 1;", "```", "", "| a | b |", "| --- | --- |", "| 1 | 2 |", "", "---", "", "> two", "- three"].join("\n");
+	test("its properties, code, tables and rules stay what they are", () => {
+		const lines = page.split("\n");
+		const without = linesWithoutTasks(page);
+		const after = toggleCheckboxLines(lines, (at) => without(at + 1));
+		expect(after.filter((line, i) => line !== lines[i])).toEqual(["- [ ] one", "> - [ ] two", "- [ ] three"]);
+		// Once more, and the tasks are ticked, nothing else.
+		expect(toggleCheckboxLines(after, (at) => without(at + 1)).filter((line, i) => line !== after[i])).toEqual(["- [x] one", "> - [x] two", "- [x] three"]);
+	});
+	test("one line of them alone stays too, and a line that is only words is none of them", () => {
+		const without = linesWithoutTasks(page);
+		expect(toggleCheckboxLines(["ticket: A-1"], () => without(2))).toEqual(["ticket: A-1"]);
+		expect([1, 2, 4, 8, 10, 11, 12, 14, 16, 20].map(without)).toEqual([true, true, true, false, true, true, true, true, true, false]);
 	});
 });
 

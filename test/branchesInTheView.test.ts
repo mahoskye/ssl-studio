@@ -5,8 +5,9 @@ import { flush, snapshot } from "solid-js";
 import { DEFAULT_SETTINGS, type GitBranchesResult } from "../src/shared/protocol";
 import { connectTestRpc, dialogs, disconnectTestRpc, documents, files, first, openFile, resetAll, setState, state, textOf } from "./viewWithFakeServer";
 
-const { gitMergeBranchForRepo, gitSwitchBranchForRepo } = await import("../src/view/commands");
-const { showSide } = await import("../src/view/git");
+const { gitMergeBranchForRepo, gitStashForRepo, gitSwitchBranchForRepo } = await import("../src/view/commands");
+const { openConflict, refreshGit, showSide } = await import("../src/view/git");
+const { wrapsLines } = await import("../src/view/project");
 const { closeReview, currentReviewSync } = await import("../src/view/editor/Review");
 const { explorerMove, explorerPrompts } = await import("../src/view/panels/Explorer");
 const { changes, runEditorTool, setChanges, takenBackIn, undoChanges } = await import("../src/view/agent/editorTools");
@@ -105,6 +106,42 @@ describe("branches", () => {
 		expect(currentReviewSync()).toBeNull();
 		expect(said().at(-1)).toContain("nothing of it to compare");
 	});
+});
+
+test("Before it is said whether a removed file stays removed, what the other side changed in it can be seen", async () => {
+	const file = { path: "/ws/a.md", staged: null, unstaged: "conflict", gone: "here" };
+	const before = first.answers;
+	first.answers = (method, args) => {
+		if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, merging: "Merge branch 'b'", files: [file] };
+		if (method === "gitBase") return args[1] === "before" ? "one\n" : "two\n";
+		if (method === "read") return { text: "two\n", encoding: "utf-8", binary: false, size: 4, mtime: 1 };
+		return before(method, args);
+	};
+	await refreshGit();
+	flush();
+	const offered: string[][] = [];
+	dialogs.quickPick = ({ items }) => (offered.push(items.map((item) => item.label)), items.find((item) => item.label === "Show incoming changes")?.value);
+	await openConflict("/ws/a.md");
+	flush();
+	expect(offered).toEqual([["Accept current", "Accept incoming", "Show incoming changes", "Open the file"]]);
+	expect(currentReviewSync()).toMatchObject({ title: "a.md: incoming changes", original: "one\n", proposed: "two\n" });
+	expect(called("gitTakeSide")).toEqual([]);
+});
+
+test("Before a stash is dropped it is said what is lost with it, and not that its changes are nowhere else", async () => {
+	const before = first.answers;
+	first.answers = (method, args) => (method === "gitStash" && args[0] === "list" ? { ok: true, message: "", entries: [{ ref: "stash@{0}", message: "On main: words", id: "a".repeat(40) }] } : before(method, args));
+	const steps = ["list", "stash@{0}", "drop"];
+	const questions: string[] = [];
+	dialogs.quickPick = () => steps.shift() ?? null;
+	dialogs.choose = (question) => (questions.push(question), null);
+	await gitStashForRepo("/ws");
+	expect(questions).toEqual(['Drop the stash "words"? A change that is only in it goes with it.']);
+});
+
+test("The lines of a document are wrapped, whatever is set for code", () => {
+	expect(["a.md", "a.markdown", "a.ssl", "a.csv", null].map((path) => wrapsLines(path, false))).toEqual([true, true, false, false, false]);
+	expect(wrapsLines("a.ssl", true)).toBe(true);
 });
 
 test("The open file is moved into a folder that is browsed for, and stays where it is without an answer", async () => {

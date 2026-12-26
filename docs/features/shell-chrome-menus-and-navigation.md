@@ -352,6 +352,7 @@ and crash recovery.
 | `2026-12-26` | A path is typed | Seen after Enter | It is followed folder by folder. Enter takes what is typed, never one like it. |
 | `2026-12-26` | “git push” typed | Push Tag first | A command that is typed out with its group comes first. |
 | `2026-12-26` | Editor's commands | Key of another | A key that the app has for something else is not shown beside them (ADR 0098). |
+| `2026-12-26` | Palette over a list | Typed into it | The keys for all commands and for a file take the place of a list that is open. |
 
 ---
 

@@ -1848,7 +1848,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		},
 		gitCherryPick: (sha, repoRoot) => changeBranches(repoRoot, "bring a Git commit over", (git, guard) => git.cherryPick(sha, guard)),
 		gitRevert: (sha, repoRoot) => changeBranches(repoRoot, "revert a Git commit", (git, guard) => git.revert(sha, guard)),
-		gitCreateTag: (tag, sha, repoRoot) => changeBranches(repoRoot, "make a Git tag", (git, guard) => git.createTag(tag, sha, guard)),
+		gitCreateTag: (tag, sha, repoRoot, message) => changeBranches(repoRoot, "make a Git tag", (git, guard) => git.createTag(tag, sha, guard, message)),
 		gitDeleteTag: (tag, repoRoot) => changeBranches(repoRoot, "remove a Git tag", (git, guard) => git.deleteTag(tag, guard)),
 		gitPushTag: (tag, remote, repoRoot) => changeBranches(repoRoot, "push a Git tag", (git, guard) => git.pushTag(tag, remote, guard)),
 		gitMergeAbort: (repoRoot) => changeBranches(repoRoot, "give up a merge", (git, guard) => git.abortMerge(guard)),

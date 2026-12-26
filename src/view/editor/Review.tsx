@@ -2,6 +2,7 @@
 // and every agent step go through here. Nothing changes until Accept, and
 // Accept is an undoable edit, not a save (ADR 0002). The review stays open
 // until the accept has worked, so a failed write loses nothing.
+import { wrapsLines } from "../project";
 import { shownPath } from "../../shared/osWords";
 import { appMade } from "./appMade";
 import DOMPurify from "dompurify";
@@ -694,7 +695,7 @@ export function ReviewView() {
 			fontFamily: codeFont,
 			fixedOverflowWidgets: true,
 			selectionClipboard: false,
-			diffWordWrap: state.settings.wordWrap ? "on" : "off",
+			diffWordWrap: wrapsLines(r.path, state.settings.wordWrap) ? "on" : "off",
 			// What git lists is shown whole: a line set in by one more blank is a change to it too, and can be staged.
 			...(r.follow ? { ignoreTrimWhitespace: false, glyphMargin: Boolean(r.parts) } : {}),
 			// As in the editor (ADR 0034): the same click adds a cursor on both sides of a comparison.
@@ -843,7 +844,7 @@ export function ReviewView() {
 			sideBySide: diffLayout() !== "inline",
 			codeDiff: isCodeDiff(),
 			readOnly: isReadOnly(),
-			wrap: Boolean(state.settings.wordWrap),
+			wrap: wrapsLines(r.path, state.settings.wordWrap),
 		}),
 		({ fontSize, fontFamily, sideBySide, codeDiff, readOnly, wrap }) => {
 			editor?.updateOptions({

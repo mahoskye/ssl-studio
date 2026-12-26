@@ -1,6 +1,7 @@
 // App commands: the command list shows them, the keyboard runs them.
 // A command's keys are in DEFAULT_KEYS and nowhere else; the user's own are
 // in the `keys` setting.
+import type { Side } from "../shared/conflicts";
 import { stashName } from "../shared/gitStatus";
 import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
 import { OS, shownPath } from "../shared/osWords";
@@ -93,7 +94,7 @@ import {
 } from "./projectDocs";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, manageTemplates, newNoteFromTemplate } from "./templater";
 import { defaultKeysForPlatform, displayKeyForPlatform, editorKeyLeft, effectiveKeys, isMacPlatform, isModifierKey, keyNamesByLetter, keyNamesForPlatform, keysOf, type KeyPress } from "./keys";
-import { anyMenuOpen, modalOpen, setFocusFallback } from "./modal";
+import { anyMenuOpen, modalOpen, setFocusFallback, setPaletteKeys } from "./modal";
 import { noteUsed } from "./quickRank";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 import {
@@ -582,7 +583,7 @@ export const commands: Command[] = [
 	{ id: "copy-path", label: "Copy path", detail: "The open file's whole path", run: () => void copyPath("whole") },
 	{ id: "copy-relative-path", label: "Copy path in the project", detail: "The open file's relative path, from the project's folder", run: () => void copyPath("relative") },
 	{ id: "copy-file-name", label: "Copy file name", detail: "The open file's name, without its folder", run: () => void copyPath("name") },
-	{ id: "word-wrap", label: "Toggle word wrap", detail: "Long lines wrapped at the editor's edge, or not", run: () => void switchSetting("wordWrap", !state.settings.wordWrap, (settings) => Boolean(settings.wordWrap)) },
+	{ id: "word-wrap", label: "Toggle word wrap", detail: "Long lines wrapped at the editor's edge, or not", run: () => (isMarkdown(activePath()) ? notify("The lines of a document are always wrapped.") : void switchSetting("wordWrap", !state.settings.wordWrap, (settings) => Boolean(settings.wordWrap))) },
 	{ id: "live-preview", label: "Toggle Markdown live preview", detail: "A document drawn as it is written, or as its plain text", run: () => { const next = snapshot(state).settings.livePreview === false; syncLivePreviewMode(next); void switchSetting("livePreview", next, (settings) => settings.livePreview !== false).then((ok) => { if (!ok) syncLivePreviewMode(snapshot(state).settings.livePreview !== false); }); } },
 	{ id: "toggle-markdown-reading-highlight", label: "Toggle Markdown reading highlight", detail: "Subtly dim lines below the active cursor or mouse pointer in Markdown Live and Read views", run: () => void switchSetting("markdownReadingHighlight", state.settings.markdownReadingHighlight === false, (settings) => settings.markdownReadingHighlight !== false) },
 	{ id: "toggle-markdown-mode", label: "Toggle Markdown Live / Read view", detail: "Switch a Markdown note between Live Preview editing and Reading view", run: toggleMarkdownMode },
@@ -710,9 +711,10 @@ export const commands: Command[] = [
 	{ id: "git-previous-conflict", label: "Git: Previous Conflict", detail: "Go to the one before", run: () => void goToConflictCommand(true) },
 	{ id: "git-accept-all-current", label: "Git: Accept All Current", detail: "In every conflict of this file, keep what is here", run: () => void acceptAllCommand("current") },
 	{ id: "git-accept-all-incoming", label: "Git: Accept All Incoming", detail: "In every conflict of this file, take what comes in", run: () => void acceptAllCommand("incoming") },
+	{ id: "git-accept-all-both", label: "Git: Accept All Both", detail: "In every conflict of this file, keep both, what is here first", run: () => void acceptAllCommand("both") },
 	{ id: "git-fetch", label: "Git: Fetch", detail: "Ask the remote what is new, without changing any file", run: () => void gitRemoteForRepo("fetch") },
 	{ id: "git-pull", label: "Git: Pull", detail: "Bring in what the branch on the remote has", run: () => void gitRemoteForRepo("pull") },
-	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote", run: () => void gitRemoteForRepo("push") },
+	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote, or publish a branch that is new", run: () => void gitRemoteForRepo("push") },
 	{ id: "git-amend", label: "Git: Amend Last Commit…", detail: "Add what is staged to the last commit, or change its message, while no remote has it", run: () => void gitLastCommitCommand("amend") },
 	{ id: "git-undo-commit", label: "Git: Undo Last Commit", detail: "Take the last commit back and leave its changes staged, while no remote has it", run: () => void gitLastCommitCommand("undo") },
 	{ id: "git-stash", label: "Git: Stash Changes / Pop Stash…", detail: "Stash working tree changes, pop the latest stash, or inspect saved stashes", run: () => void gitStashCommand() },
@@ -2989,7 +2991,10 @@ export async function gitCreateTagForRepo(explicitRepoRoot?: string, at?: GitPla
 	const typed = await ask(at ? `Name of the new tag at ${at.name}` : "Name of the new tag, at the last commit", "");
 	if (!typed?.trim() || git.isStale()) return;
 	const tag = asRefName(typed);
-	const res = await backend.gitCreateTag(tag, at?.ref, git.root).catch(gitFailed);
+	// As in VS Code: with words the tag says who made it, when and why; without, it is only a name for the commit.
+	const message = await ask(`What does ${tag} stand for? Its message; it may be left empty.`, "");
+	if (message === null || git.isStale()) return;
+	const res = await backend.gitCreateTag(tag, at?.ref, git.root, message.trim()).catch(gitFailed);
 	if (git.isStale()) return;
 	if (!res.ok) return notify(res.message, "error");
 	const remotes = await backend.gitRemotes(git.root).catch(() => []);
@@ -3267,7 +3272,7 @@ async function goToConflictCommand(back = false) {
 	if (!editor || !goToConflict(editor, back)) notify("There is no conflict in this file.");
 }
 
-async function acceptAllCommand(side: "current" | "incoming") {
+async function acceptAllCommand(side: Side) {
 	const path = activePath();
 	const { hasConflictMarks } = await import("../shared/gitStatus");
 	const model = path ? documents.get(path)?.model : undefined;
@@ -3552,7 +3557,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	}
 	if (subAction === "drop") {
 		const DROP = "Drop it";
-		const answer = await choose(`Drop the stash "${stashName(entry?.message ?? "")}"? What it holds is in no file and in no commit.`, [DROP], { danger: DROP });
+		const answer = await choose(`Drop the stash "${stashName(entry?.message ?? "")}"? A change that is only in it goes with it.`, [DROP], { danger: DROP });
 		if (answer !== DROP || isStale()) return;
 		const change = (what: "drop" | "store", said: string) =>
 			backend.gitStash(what, said, target.root, { id: entry?.id }).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
@@ -3663,6 +3668,11 @@ let stopEnterGuard: (() => void) | null = null;
 
 export function installKeys() {
 	setFocusFallback(focusEditor);
+	setPaletteKeys((e) => {
+		if (e.getModifierState?.("AltGraph")) return null;
+		const { id } = resolveCommandKey(e, keymap(), undefined, state.settings.keys ?? {});
+		return id === "command-palette" || id === "quick-open" ? () => runCommand(id) : null;
+	});
 	stopEnterGuard?.();
 	stopEnterGuard = typeof window !== "undefined" ? installEditorEnterGuard(window) : null;
 	// The code editor's own command list and "go to line" are the app's boxes at the top of the window, on the

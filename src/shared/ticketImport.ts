@@ -95,14 +95,14 @@ export function asChecklist(text: string): string {
 }
 
 /**
- * What a description lists under "Acceptance criteria", as a list to tick; nothing where it has no such list. What
+ * What a description lists under "Acceptance criteria", "Definition of done" or "Done when", as a list to tick; nothing where it has no such list. What
  * introduces the list comes with it, and under a heading so do the lists under the headings below that one.
  */
 export function acceptanceIn(description: string): string {
 	const lines = description.split(/\r?\n/);
 	const code = fencedLines(lines);
 	const rankOf = (at: number) => (code[at] ? 0 : (HEADING.exec(lines[at] ?? "")?.[1]?.length ?? 0));
-	const head = lines.findIndex((line, i) => !code[i] && /^\s*(?:#{1,6}\s+)?[*_]{0,3}(?:acceptance criteria|definition of done)[*_]{0,3}\s*:?\s*[*_]{0,3}\s*$/i.test(line));
+	const head = lines.findIndex((line, i) => !code[i] && /^\s*(?:#{1,6}\s+)?[*_]{0,3}(?:acceptance criteria|definition of done|done when)[*_]{0,3}\s*:?\s*[*_]{0,3}\s*$/i.test(line));
 	if (head < 0) return "";
 	const rank = rankOf(head);
 	/** The last line of the last item so far. */

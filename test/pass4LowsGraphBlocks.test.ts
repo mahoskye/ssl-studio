@@ -233,6 +233,7 @@ describe("Call graph — a large picture is asked about whichever way it is reac
 		expect(sizeOf(drawn(g, focus)).nodes).toBe(304);
 		expect(graph.show(focus)).toBe("ask");
 		expect(shownWords(opening, focus)).toBe("Show this picture");
+		expect(shownWords({ ...opening, filter: { mode: "all", depth: 1 } }, { ...opening, filter: { mode: "uncalled", depth: 1 } })).toBe("Show scripts nobody calls");
 		expect(graph.gate.answer(false)).toEqual({ back: opening });
 		// A focus that is small passes; made deeper, it is asked about, and a no keeps the depth it had.
 		const leaf = { ...opening, filter: { mode: "around" as const, focus: "/ws/cat1/Many.ssl#C7", depth: 1 } };

@@ -233,8 +233,8 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			expect(files.map(offered)).toEqual([true, true, true]);
 			expect(offered({ ...files[0]!, twoTexts: true })).toBe(false);
 			// A text has its places, and a side is taken in each of them until none is left.
-			const all = (settled?: true) => rowMenuEntries({ ...files[0]!, twoTexts: true, ...(settled ? { settled } : {}) }, false).filter((each) => each === GIT_ACTIONS.acceptAllCurrent || each === GIT_ACTIONS.acceptAllIncoming);
-			expect(all()).toEqual([GIT_ACTIONS.acceptAllCurrent, GIT_ACTIONS.acceptAllIncoming]);
+			const all = (settled?: true) => rowMenuEntries({ ...files[0]!, twoTexts: true, ...(settled ? { settled } : {}) }, false).filter((each) => /^Accept all /.test(String(each)));
+			expect(all()).toEqual([GIT_ACTIONS.acceptAllCurrent, GIT_ACTIONS.acceptAllIncoming, GIT_ACTIONS.acceptAllBoth]);
 			expect(all(true)).toEqual([]);
 			// What each side made of the text both began with. The one that removed it changed nothing in it.
 			const shows = (file: (typeof files)[number]) => rowMenuEntries(file, false).filter((each) => each === GIT_ACTIONS.currentChanges || each === GIT_ACTIONS.incomingChanges);
@@ -826,6 +826,18 @@ describe("one commit is brought over, and a release has its tag", () => {
 			expect((await at.git.createBranch("maint-5.1.1", undefined, "refs/tags/release-5.1.1")).message).toBe("Made the branch maint-5.1.1 and switched to it.");
 			expect(at.sh("rev-parse", "HEAD").trim()).toBe(mend!.sha);
 			expect((await at.git.createBranch("other", undefined, "--orphan")).ok).toBe(false);
+		});
+	});
+
+	test("[REQ-30] a tag with words says who made it and why, word for word, and one without is only a name", async () => {
+		await repository(async (at) => {
+			at.put("a.ssl", ":RETURN 1;\n");
+			at.sh("add", "-A");
+			at.sh("commit", "-qm", "one");
+			expect((await at.git.createTag("v1", undefined, undefined, "  ")).ok).toBe(true);
+			expect((await at.git.createTag("v2", undefined, undefined, "The first release\n\n#12 is in it\n")).ok).toBe(true);
+			expect(["v1", "v2"].map((tag) => at.sh("cat-file", "-t", tag).trim())).toEqual(["commit", "tag"]);
+			expect(at.sh("cat-file", "-p", "v2").split("\n\n").slice(1).join("\n\n").trim()).toBe("The first release\n\n#12 is in it");
 		});
 	});
 

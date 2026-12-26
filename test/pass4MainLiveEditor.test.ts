@@ -939,7 +939,7 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(new Set(LIVE_EDITOR_COMMANDS).size).toBe(LIVE_EDITOR_COMMANDS.length);
 		// The keys it falls back on are keys of its own commands, each with a name this editor can be given.
 		expect(Object.values(LIVE_KEYS_AS_THEY_CAME).filter((id) => !LIVE_COMMANDS[id])).toEqual([]);
-		expect(liveKeyBindings(LIVE_KEYS_AS_THEY_CAME).length).toBe(Object.keys(LIVE_KEYS_AS_THEY_CAME).length);
+		expect(liveKeyBindings(LIVE_KEYS_AS_THEY_CAME).filter((binding) => binding.scope !== "box").length).toBe(Object.keys(LIVE_KEYS_AS_THEY_CAME).length);
 	});
 
 	test("a key of the list is a key here, by this editor's name for it; two presses and unknown commands are not", async () => {
@@ -954,14 +954,70 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 			"ctrl+alt+u": "editor.action.transformToUppercase",
 			"ctrl+é": "editor.action.joinLines",
 		});
-		expect(bindings.map((binding) => binding.key)).toEqual(["Ctrl-Shift-d", "Ctrl-Shift-[", "Alt-Shift-ArrowUp", "F3", "Cmd-Shift-d"]);
+		expect(bindings.filter((binding) => binding.scope !== "box").map((binding) => binding.key)).toEqual(["Ctrl-Shift-d", "Ctrl-Shift-[", "Alt-Shift-ArrowUp", "F3", "Cmd-Shift-d"]);
 		expect(bindings.every((binding) => binding.preventDefault === true && typeof binding.run === "function")).toBe(true);
 		expect(bindings[0]!.run).toBe(LIVE_COMMANDS["editor.action.duplicateSelection"]);
 		// In the find box the finding ones work too: Ctrl+H there opens the second half, and no key of the text's reaches it.
 		expect(bindings.filter((binding) => binding.scope?.includes("search-panel")).map((binding) => binding.key)).toEqual(["F3"]);
-		const inTheBox = liveKeyBindings(LIVE_KEYS_AS_THEY_CAME).filter((binding) => binding.scope === "editor search-panel");
-		expect(inTheBox.map((binding) => binding.key).sort()).toEqual(["Ctrl-f", "Ctrl-h", "F3", "Shift-F3"]);
+		// And in the box of a table's cell or of a callout, where a find ends and the next one begins.
+		for (const scope of ["editor search-panel", "box"]) {
+			const inTheBox = liveKeyBindings(LIVE_KEYS_AS_THEY_CAME).filter((binding) => binding.scope === scope);
+			expect(inTheBox.map((binding) => binding.key).sort()).toEqual(["Ctrl-f", "Ctrl-h", "F3", "Shift-F3"]);
+		}
 		expect(liveKeyBindings({})).toEqual([]);
+	});
+
+	/** A box as a cell's is, with some of its words chosen; `run` runs with it as the page's active element. */
+	const withBox = async (words: string, chosen: [number, number], more: object, run: (box: any) => Promise<void> | void) => {
+		class Box {
+			value = words;
+			selectionStart = chosen[0];
+			selectionEnd = chosen[1];
+			classList = { contains: (name: string) => name === "cm-tbl-cell-input" };
+			matches = () => true;
+			closest = (selector: string) => (selector === ".cm-md-table-card" ? more : null);
+			setSelectionRange(from: number, to: number) {
+				[this.selectionStart, this.selectionEnd] = [from, to];
+			}
+		}
+		const global = globalThis as any;
+		const before = [global.document.activeElement, global.HTMLTextAreaElement, global.HTMLInputElement];
+		const box = new Box();
+		[global.document.activeElement, global.HTMLTextAreaElement, global.HTMLInputElement] = [box, Box, class {}];
+		try {
+			await run(box);
+		} finally {
+			[global.document.activeElement, global.HTMLTextAreaElement, global.HTMLInputElement] = before;
+		}
+	};
+	const TABLE = "Words.\n\n| A | B |\n| --- | --- |\n| due | **due** or due |\n";
+
+	test("the words chosen in a table's cell are what a find begun there looks for", async () => {
+		const { leaveTheBox } = await import("../src/view/editor/cmKeymap");
+		const from = TABLE.indexOf("due |\n");
+		const view = headless(liveState(TABLE, 0));
+		await withBox("due or due", [7, 10], { __liveTableChosen: () => ({ from, to: from + 3 }) }, () => leaveTheBox(view));
+		expect(view.state.selection.main).toMatchObject({ from, to: from + 3 });
+	});
+
+	test("the next match in a table that is drawn is chosen in its cell, with the find bar closed", async () => {
+		const view = headless(liveState(TABLE, 0, [search()]));
+		view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: "due" })) });
+		const opened: number[] = [];
+		Object.assign(view, { plugin: () => null });
+		Object.assign(view.dom, { contains: () => true, querySelectorAll: (selector: string) => (selector === ".cm-md-table-card" ? [{ __liveTableFocus: (at: number) => (opened.push(at), true) }] : []) });
+		await withBox("due or due", [0, 0], {}, async (box) => {
+			const seen: [number, string][] = [];
+			for (let i = 0; i < 3; i++) {
+				expect(LIVE_COMMANDS["editor.action.nextMatchFindAction"]!(view)).toBe(true);
+				await Promise.resolve();
+				seen.push([box.selectionStart, box.value.slice(box.selectionStart, box.selectionEnd)]);
+			}
+			const at = [...TABLE.matchAll(/due/g)].map((match) => match.index);
+			expect(opened).toEqual(at);
+			// The first is in a cell of its own; the others are the first and the second of theirs.
+			expect(seen).toEqual([[0, "due"], [0, "due"], [7, "due"]]);
+		});
 	});
 
 	test("the keys run their commands in a document", () => {

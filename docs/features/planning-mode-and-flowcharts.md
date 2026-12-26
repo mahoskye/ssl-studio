@@ -158,6 +158,7 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-14` | ADR 0058 prompts | Skill fallback | Added starter skill fallback, SSL guardrail, LSP retry hints & Review Fix button. |
 | `2026-12-16` | ADR 0060 | Older plan hash | A doc, build or test script counts as current only by the hash written today. |
 | `2026-12-26` | Survey of a plan | Read half | It takes in all scripts that the plan names, and says so when there are too many. |
+| `2026-12-26` | Bar of an arrow | Over the question | It goes where it hides no step and no name. A short arrow keeps its name and has no grip. |
 
 ---
 

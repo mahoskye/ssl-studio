@@ -4,6 +4,7 @@
 // pull or a push leaves this machine, and only when the user asks for one.
 import { OS } from "../shared/osWords";
 import { createEffect, createMemo, createSignal, onSettled, snapshot } from "solid-js";
+import type { Side } from "../shared/conflicts";
 import { branchLabel, changeWord, conflictSaid, GIT_ACTIONS, hasConflictMarks, namesSaid, stagedOf, type GitFile, type GitStatus } from "../shared/gitStatus";
 import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
 import { baseName, isInside } from "../shared/paths";
@@ -443,11 +444,15 @@ async function chooseSide(file: GitFile): Promise<void> {
 		items: [
 			{ label: GIT_ACTIONS.acceptCurrent, value: GIT_ACTIONS.acceptCurrent, description: file.gone === "here" || file.gone === "both" ? "Leave it removed" : "Keep the file as it is here", icon: "check" as const },
 			{ label: GIT_ACTIONS.acceptIncoming, value: GIT_ACTIONS.acceptIncoming, description: file.gone === "there" ? "Remove it here too" : "Take the file as it comes in", icon: "git-merge" as const },
+			// What the other side changed in it is what decides whether it may stay removed.
+			...(file.gone === "there" ? [] : [{ label: GIT_ACTIONS.incomingChanges, value: GIT_ACTIONS.incomingChanges, description: "Nothing is settled by that", icon: "diff" as const }]),
+			...(file.gone === "here" ? [] : [{ label: GIT_ACTIONS.currentChanges, value: GIT_ACTIONS.currentChanges, description: "Nothing is settled by that", icon: "diff" as const }]),
 			{ label: OPEN, value: OPEN, description: "Settle it by hand, then stage it", icon: "go-to-file" as const },
-		].slice(0, file.gone === "both" ? 1 : 3),
+		].slice(0, file.gone === "both" ? 1 : undefined),
 	});
 	if (!picked || gitWorkspaceIdentity() !== startId) return;
 	if (picked === OPEN) return void (await openFile(file.path, { keep: true }));
+	if (picked === GIT_ACTIONS.incomingChanges || picked === GIT_ACTIONS.currentChanges) return showSide(file, picked === GIT_ACTIONS.currentChanges ? "current" : "incoming");
 	await takeSide(file, picked === GIT_ACTIONS.acceptCurrent ? "current" : "incoming");
 }
 
@@ -501,7 +506,7 @@ export async function takeSide(file: GitFile, side: "current" | "incoming"): Pro
 }
 
 /** Takes a side in every place of a file that is in conflict. The rest stays as git put it together, and nothing is saved. */
-export async function takeEverywhere(path: string, side: "current" | "incoming"): Promise<void> {
+export async function takeEverywhere(path: string, side: Side): Promise<void> {
 	const startId = gitWorkspaceIdentity();
 	if (isFileOrRepoReadOnly(path)) return notify("Cannot settle a conflict in a read-only workspace folder.", "error");
 	await openConflict(path);

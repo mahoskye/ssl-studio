@@ -31,10 +31,35 @@ export const RELATION_WORDS: Record<Relation, string> = { call: "calls", inherit
 
 /** Around a focus: what it calls, what calls it, or both (when nothing is said). */
 export type Direction = "both" | "callers" | "callees";
-export type Filter = { mode: "all" | "cross" | "around"; focus?: string; depth: number; direction?: Direction };
+export type FilterMode = "all" | "cross" | "uncalled" | "around";
+export type Filter = { mode: FilterMode; focus?: string; depth: number; direction?: Direction };
 
-/** The ids a filter keeps: everything, cross-script calls only, or a focus and its neighbourhood. */
-export function visible(graph: Graph, filter: Filter): { nodes: Set<string>; edges: GraphEdge[] } {
+/** A script no other calls, and how many tests do: a test keeps nothing in use. */
+export type Uncalled = { path: string; tests: number };
+
+/** The scripts and data sources no other script calls. A test is started by a person, so it is not one itself. */
+export function uncalledScripts(graph: Pick<Graph, "scripts" | "edges">, isTest: (path: string) => boolean): Uncalled[] {
+	const called = new Set<string>();
+	const tests = new Map<string, Set<string>>();
+	for (const edge of graph.edges) {
+		const from = scriptOf(edge.from);
+		const to = scriptOf(edge.to);
+		if (from === to) continue;
+		if (!isTest(from)) called.add(to);
+		else tests.set(to, (tests.get(to) ?? new Set()).add(from));
+	}
+	return graph.scripts.filter(({ path }) => path !== UNRESOLVED && !called.has(path) && !isTest(path)).map(({ path }) => ({ path, tests: tests.get(path)?.size ?? 0 }));
+}
+
+/** The ids a filter keeps: everything, cross-script calls only, the scripts nobody calls, or a focus and its neighbourhood. */
+export function visible(graph: Graph, filter: Filter, isTest: (path: string) => boolean = () => false): { nodes: Set<string>; edges: GraphEdge[] } {
+	if (filter.mode === "uncalled") {
+		const paths = new Set(uncalledScripts(graph, isTest).map(({ path }) => path));
+		const nodes = new Set(graph.nodes.filter((n) => paths.has(n.path)).map((n) => n.id));
+		const has = new Set(graph.nodes.map((n) => n.path));
+		for (const path of paths) if (!has.has(path) || graph.topLevel.includes(path)) nodes.add(`${path}#`);
+		return { nodes, edges: graph.edges.filter((e) => nodes.has(e.from) && nodes.has(e.to)) };
+	}
 	if (filter.mode === "all") return { nodes: new Set([...graph.nodes.map((n) => n.id), ...graph.topLevel.map((p) => `${p}#`)]), edges: graph.edges };
 	if (filter.mode === "cross") {
 		const edges = graph.edges.filter((e) => e.crossScript);
@@ -840,14 +865,15 @@ export function graphIdle(o: { workspace: boolean; lsp: string; lspMessage?: str
 
 /**
  * Checks whether `scriptPath` lies under `testFolder` relative to its owning workspace folder
- * (supporting both single-root and multi-root workspaces, ADR 0056).
+ * (supporting both single-root and multi-root workspaces, ADR 0056). A folder that is called Tests holds tests too:
+ * a project keeps them within its code where STARLIMS runs them, and one that has no settings yet cannot say so.
  */
 export function isTestScriptInWorkspace(scriptPath: string, folders: readonly WorkspaceFolder[], testFolder: string): boolean {
 	const normFolder = testFolder.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
 	if (!normFolder || !scriptPath || scriptPath === UNRESOLVED) return false;
 	const owner = findFolderForPath(folders, scriptPath);
 	const rel = (owner ? relativeTo(owner.path, scriptPath) : scriptPath).replace(/\\/g, "/").toLowerCase();
-	return rel.startsWith(`${normFolder}/`);
+	return rel.startsWith(`${normFolder}/`) || /(?:^|\/)(?:unit ?)?tests?\//.test(rel);
 }
 
 /**

@@ -6337,7 +6337,9 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 		expect(src).toContain("{ shown: next.text }");
 		const asked: any[] = [];
 		rpcHandler = (method, args) => {
-			if (method === "catalogFiles") return ["/ws-command/src/Lots/Expiry.ssl"];
+			// As the backend names them: from the folder of the code on.
+			if (method === "catalogFiles") return ["Lots/Expiry.ssl"];
+			if (method === "read" && args[0] === "/ws-command/src/Lots/Expiry.ssl") return { text: "/* EXPIRY - when a lot is over;\n:RETURN 1;\n", binary: false };
 			if (method === "agent" && args[0] === "ask") return (asked.push([args[1]].flat()[0]), { sessionID: "s-cmd", outcome: "succeeded", text: "None." });
 			return null;
 		};
@@ -6350,6 +6352,8 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 		// The scripts there are go along: a model names others that nobody wrote.
 		expect(asked[0].text).toContain("- src/Lots/Expiry.ssl");
 		expect(asked[0].text).toContain("no code that was not asked for");
+		// And how the project's own begin: what a new one is to look like.
+		expect(asked[0].text).toContain("src/Lots/Expiry.ssl begins so:\n```ssl\n/* EXPIRY - when a lot is over;");
 		const mine = snapshot(agent).entries.filter((e) => e.role === "user").at(-1)!;
 		expect(mine.text).toStartWith("/ssl-review");
 		expect(mine.text).not.toContain("Follow it through.");

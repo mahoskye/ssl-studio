@@ -187,6 +187,11 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | Undo | Another editor | A hidden editor of the same text ends no step of undo any more (ADR 0090). |
 | `2026-12-26` | Short row in Raw | Next cell missed | `Tab` and `Enter` into a cell the row was written without make a place for it. |
 | `2026-12-26` | One blank too many | All rows changed | A table is lined up when most of its lines are. |
+| `2026-12-26` | Find from a cell | Typed into it | `Ctrl+F`, `Ctrl+H` and `F3` work in a table's cell and in a callout, with the words chosen. |
+| `2026-12-26` | `F3` into a table | Match not shown | The match is chosen in its cell, also with the find bar closed. |
+| `2026-12-26` | Paste into find | Lines joined | Two lines are looked for as two lines, and the box grows to show up to four. |
+| `2026-12-26` | Tasks of a page | Also `ticket:` | Properties, code, tables and rules stay what they are when everything is chosen. |
+| `2026-12-26` | Long paragraphs | One line, cut off | The Source view always wraps a document, whatever is set for code. |
 
 ---
 

@@ -5910,6 +5910,27 @@ const calledBy = (one: CalledOutside) => `\`${one.name}\` (called by ${one.by.sl
 const fewOf = (all: readonly CalledOutside[]) => `${all.slice(0, 8).map(calledBy).join(", ")}${all.length > 8 ? ` and ${all.length - 8} more` : ""}`;
 
 /**
+ * The commits that name a ticket, for as long as the last commit is the same one: Health looks at a release after each
+ * change of git's, a file that was staged too, and asked for every ticket's history again each time.
+ */
+const ticketLogs = new Map<string, { head: string; commits: Map<string, Promise<TicketGitCommit[]>> }>();
+function ticketLogAt(repo: string | undefined, head: string | undefined, key: string): Promise<TicketGitCommit[]> {
+	const ask = () => backend.gitTicketLog(key, 1000, repo);
+	if (!head) return ask();
+	const place = canonical(repo ?? root());
+	let held = ticketLogs.get(place);
+	if (held?.head !== head) ticketLogs.set(place, (held = { head, commits: new Map() }));
+	const had = held.commits.get(key);
+	if (had) return had;
+	const { commits } = held;
+	const asked = ask();
+	commits.set(key, asked);
+	// None is also what a git that failed answers: it is asked again the next time.
+	void asked.then((found) => found.length || commits.delete(key), () => commits.delete(key));
+	return asked;
+}
+
+/**
  * What the tickets changed (ADR 0065): the files of the commits that name them, and the code they, their plans and their
  * specifications link to. With it the notes that go above the list: where it comes from, and what it does not hold.
  */
@@ -5921,13 +5942,13 @@ async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly 
 		.map(({ path, name }) => ({ path, name: isInside(here, path) ? relativeTo(here, path).split("\\").join("/") : name }));
 	const repos: { root: string | undefined; name: string }[] = [{ root: undefined, name: "" }, ...further.map((folder) => ({ root: folder.path, name: folder.name }))];
 	const [statuses, all] = await Promise.all([Promise.all(repos.map((repo) => backend.gitStatus(repo.root).catch(() => null))), backend.files().catch(() => [])]);
-	const tracked = repos.filter((_, at) => statuses[at]);
+	const tracked = repos.flatMap((repo, at) => (statuses[at] ? [{ ...repo, head: statuses[at].head }] : []));
 	/** The commits of every folder that has a repository, newest first, with the paths as this list has them. */
-	const fromAll = async (ask: (repo: string | undefined) => Promise<TicketGitCommit[] | null>) => {
+	const fromAll = async (ask: (repo: string | undefined, head: string | undefined) => Promise<TicketGitCommit[] | null>) => {
 		const lists = (
 			await Promise.all(
-				tracked.map(async ({ root: repo, name }) => {
-					const commits = (await ask(repo).catch(() => [])) ?? [];
+				tracked.map(async ({ root: repo, name, head }) => {
+					const commits = (await ask(repo, head).catch(() => [])) ?? [];
 					if (!name) return commits;
 					const at = (path: string) => `${name}/${path}`;
 					return commits.map((commit) => ({
@@ -5960,7 +5981,7 @@ async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly 
 		Array.from({ length: Math.min(GIT_AT_ONCE, queue.length) }, async () => {
 			for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
 				const asked = key;
-				commitsOf.set(asked, await fromAll((repo) => backend.gitTicketLog(asked, 1000, repo)));
+				commitsOf.set(asked, await fromAll((repo, head) => ticketLogAt(repo, head, asked)));
 			}
 		}),
 	);

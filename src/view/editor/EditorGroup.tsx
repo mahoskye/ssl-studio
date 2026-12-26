@@ -39,7 +39,7 @@ import { tabLabels } from "./tabs";
 import { Menu, type MenuItem } from "../Menu";
 import { shellKeysLabel } from "../keys";
 import { linksTo } from "../linksTo";
-import { docs, isMarkdown, isTable } from "../project";
+import { docs, isMarkdown, isTable, wrapsLines } from "../project";
 import { DOC_FOLDERS, isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import { docsGoverningFile, ticketForFile } from "../../shared/workContext";
 import { TableView } from "./TableView";
@@ -726,7 +726,7 @@ export function EditorGroup(props: { index: number }) {
 				fontSize: s.fontSize,
 				codeFontSetting: s.codeFont,
 				minimapEnabled: minimap(),
-				wordWrap: s.wordWrap,
+				wordWrap: wrapsLines(active(), s.wordWrap),
 				inlayHints: s.inlayHints,
 				indentOnType: Boolean(s.indentOnType),
 				ctrlClickAddsCursor: s.ctrlClickAddsCursor,
@@ -855,7 +855,7 @@ export function EditorGroup(props: { index: number }) {
 			if (path && at >= 0) queueMicrotask(() => tabs.get(path)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
 		},
 	);
-	const labels = () => tabLabels(groupTabs(), state.workspace);
+	const labels = createMemo(() => tabLabels(groupTabs(), state.workspace));
 	const activate = (path: string, focus = false) => {
 		if (focus) {
 			frontTab(path, props.index);

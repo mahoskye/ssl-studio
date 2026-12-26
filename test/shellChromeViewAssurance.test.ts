@@ -371,7 +371,7 @@ const { markdownKeysLabel } = await import("../src/view/editor/editorKeys");
 const { getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, layoutResets, loadOutlineMemory, narrowHosted, outlineOpensHere, panelOn, PANELS, railPanels, resetOutlineActive, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setTight, sideOf, toggleSide } = await import("../src/view/panels/registry");
 const { canGo, goAlong, noteCursor, parseViewKey, resetNavigationTrail, useNavigation } = await import("../src/view/navigation");
 const { graphFocusId, registerGraphBridge, setGraphFocusId, setGraphHas } = await import("../src/view/graph/graphBridge");
-const { anyMenuOpen, Modal, ROW_MENU_MODAL_KEYS, setFocusFallback } = await import("../src/view/modal");
+const { anyMenuOpen, Modal, modalKey, ROW_MENU_MODAL_KEYS, setFocusFallback, setPaletteKeys } = await import("../src/view/modal");
 const { chooseFromMenu, createPointerTracker, RowMenu, rowMenuOpen, stepKeptMenuKey } = await import("../src/view/panels/RowMenu");
 const { attachTabStripResizeObserver, CenterTabStrip, centerTabCloseMenuEntry, nextTabStripIndex, reviewedTargetPathFor, useFrontTabInSight } = await import("../src/view/editor/CenterTabStrip");
 const { buildGoverningMenuItems, editorGroupShortcutTooltips } = await import("../src/view/editor/EditorGroup");
@@ -1068,6 +1068,25 @@ describe("Cycle 2 Solid 2.0.3 Live Mounts & Reactivity Audit [T-01][D-01][D-02][
 			expect((globalThis as any).document.activeElement).toBe(searchInput);
 		} finally {
 			setFocusFallback(() => {});
+		}
+		// The key for all commands takes the place of a list that is open, and of no other dialog.
+		const done: string[] = [];
+		setPaletteKeys((e) => (e.key === "F1" ? () => void done.push("commands") : null));
+		try {
+			for (const list of [true, false]) {
+				const dispose = createRoot((d) => {
+					Modal({ class: "quickpick", top: list, asked: true, label: "Which branch?", onClose: () => void done.push("closed"), children: null });
+					return d;
+				});
+				flush();
+				for (const key of ["a", "F1"]) modalKey({ key, preventDefault: () => void done.push(`took ${key}`), stopImmediatePropagation() {} } as any);
+				dispose();
+				flush();
+				done.push("-");
+			}
+			expect(done).toEqual(["took F1", "closed", "commands", "-", "-"]);
+		} finally {
+			setPaletteKeys(() => null);
 		}
 		// Backdrop mousedown handlers prevent default focus blur back to document.body
 		const modalSrc = readSrc("src/view/modal.tsx");

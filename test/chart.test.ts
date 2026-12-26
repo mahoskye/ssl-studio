@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { estimateWidth } from "../src/view/graph/canvas";
-import { applyRouteOffsets, backEdges, chartGraph, codeIndicator, compactRoutes, cycleEdge, describeEdge, describeNode, edgeHandles, edgeMidpoint, fitRegionBounds, KEYS, labelPoint, LINE, NO_WORDS, offsetFor, onDiamond, orthogonalRoute, placeEdgeLabel, REGION_PADDING, rerouteMovedEdge, routeOf, sizeNode, statusMark, statusWords, wrapText } from "../src/view/plan/chart";
+import { applyRouteOffsets, backEdges, chartGraph, codeIndicator, compactRoutes, cycleEdge, describeEdge, describeNode, edgeHandles, edgeMidpoint, fitRegionBounds, KEYS, labelPoint, leastHiding, LINE, NO_WORDS, offsetFor, onDiamond, orthogonalRoute, placeEdgeLabel, REGION_PADDING, rerouteMovedEdge, routeOf, sizeNode, statusMark, statusWords, wrapText } from "../src/view/plan/chart";
 import { parsePlan, type NodeKind, type Plan } from "../src/view/plan/model";
 
 const read = (path: string) => parsePlan(readFileSync(join(import.meta.dir, "..", path), "utf8")).plan!;
@@ -491,6 +491,24 @@ describe("loop route compaction and manual wire segment handles", () => {
 		expect(handles.map((h) => h.key)).toEqual(["1h", "2v"]);
 		const vHandle = handles.find((h) => h.key === "2v")!;
 		expect(Math.hypot(vHandle.x - 12, vHandle.y - 921)).toBeGreaterThanOrEqual(28);
+	});
+
+	test("an arrow that has no room for a grip beside its name keeps the name", () => {
+		const short = [{ x: 100, y: 0 }, { x: 100, y: 50 }];
+		expect(edgeHandles(short, short, undefined, [{ x: 100, y: 25 }])).toEqual([]);
+		expect(edgeHandles(short, short, undefined, []).map((h) => h.key)).toEqual(["0v"]);
+	});
+
+	test("the bar of an arrow goes where it hides no step and no name, or else the least", () => {
+		const places = [{ left: 100, top: 10 }, { left: 100, top: 80 }, { left: 300, top: 40 }];
+		const step = { x: 60, y: 0, width: 80, height: 40 };
+		const name = { x: 90, y: 85, width: 20, height: 20 };
+		expect(leastHiding(places, 50, [])).toBe(places[0]);
+		expect(leastHiding(places, 50, [step])).toBe(places[1]);
+		expect(leastHiding(places, 50, [step, name])).toBe(places[2]);
+		// Where each hides something it is the smaller thing.
+		expect(leastHiding(places.slice(0, 2), 50, [step, name])).toBe(places[1]);
+		expect(leastHiding([], 50, [step])).toBeUndefined();
 	});
 
 	test("offsetFor respects layout orientation and rerouteMovedEdge translates rigid moves vs re-routing moved endpoints", () => {

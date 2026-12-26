@@ -62,6 +62,7 @@ export function shownWords(before: Chosen | null, now: Chosen): string {
 	if (before && before.filter.mode !== now.filter.mode) {
 		if (now.filter.mode === "all") return "Show every call";
 		if (now.filter.mode === "cross") return "Show calls between scripts";
+		if (now.filter.mode === "uncalled") return "Show scripts nobody calls";
 	}
 	if (before && !before.unresolved && now.unresolved) return "Show unresolved targets";
 	return "Show this picture";

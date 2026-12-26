@@ -2028,6 +2028,17 @@ export function Palette() {
 									<span class="label">Cross-script calls</span>
 									<span class="meta">{graph.filterMode() === "cross" ? "On" : ""}</span>
 								</Row>
+								<Row
+									class="tree-row palette-item plan-shape-item"
+									classList={{ active: graph.filterMode() === "uncalled" }}
+									key="graph:uncalled"
+									onActivate={() => graph.setFilterMode("uncalled")}
+									title="Show only the scripts that no other script calls"
+								>
+									<Icon name="search" class="icon" />
+									<span class="label">Scripts nobody calls</span>
+									<span class="meta">{graph.filterMode() === "uncalled" ? "On" : ""}</span>
+								</Row>
 								<Show when={graph.folding()}>
 									<Row
 										class="tree-row palette-item plan-shape-item"

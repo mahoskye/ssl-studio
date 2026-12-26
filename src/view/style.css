@@ -1995,6 +1995,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .graph-list li .hint { margin: 0 0 0 var(--space-3); }
 .graph-list-focus { margin-left: var(--space-3); color: var(--muted); font-size: var(--text-sm); }
 .graph-list-focus[aria-pressed="true"] { color: var(--accent); }
+.graph-list > .graph-uncalled { padding: 0; }
 /* Around a focus the list opens with the answer: what calls it and what it calls, side by side where there is room. */
 .graph-around > h3 { margin-top: 0; font-size: var(--text-lg); }
 .graph-around-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: var(--space-5); margin-bottom: var(--space-5); }
@@ -2861,6 +2862,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .md th, .md td { border: 1px solid var(--border); padding: var(--space-2) var(--space-5); text-align: left; vertical-align: top; overflow-wrap: normal; }
 .md th, .md td.short { white-space: nowrap; }
 .md th { background: var(--side-bg); font-weight: 600; }
+/* In the conversation a table has the width of a side panel: its words go on to a next line, in a name of code too, before it is wider than that. */
+.entry .md th, .entry .md td { min-width: 6em; white-space: normal; overflow-wrap: anywhere; }
 .md hr { border: 0; border-top: 1px solid var(--border); margin: 1.5em 0; }
 .md img { max-width: 100%; }
 

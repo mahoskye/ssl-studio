@@ -52,9 +52,12 @@ function button(className: string, title: string, run: () => void, face: { icon?
 	return el;
 }
 
-function field(name: string, placeholder: string): HTMLInputElement {
-	const el = document.createElement("input");
-	el.type = "text";
+/** One line high, and as high as what is pasted into it, up to four: a box of one line joined two lines, and found neither. */
+const fit = (el: HTMLTextAreaElement) => (el.rows = Math.min(4, el.value.split("\n").length));
+
+function field(name: string, placeholder: string): HTMLTextAreaElement {
+	const el = document.createElement("textarea");
+	el.rows = 1;
 	el.name = name;
 	el.className = "table-find-input";
 	el.placeholder = placeholder;
@@ -93,6 +96,7 @@ export function cmFindPanel(view: EditorView): Panel {
 	};
 	/** What is typed is looked for at once, from where the cursor is on, and shown: the keyboard stays in the box. */
 	const look = () => {
+		fit(find);
 		const query = commit();
 		if (!query?.search || !query.valid) return;
 		const from = view.state.selection.main.from;
@@ -141,6 +145,8 @@ export function cmFindPanel(view: EditorView): Panel {
 	const take = (query: SearchQuery) => {
 		if (find.value !== query.search) find.value = query.search;
 		if (replace.value !== query.replace) replace.value = query.replace;
+		fit(find);
+		fit(replace);
 		caseBtn.ariaPressed = String(query.caseSensitive);
 		wordBtn.ariaPressed = String(query.wholeWord);
 		regexBtn.ariaPressed = String(query.regexp);
@@ -157,14 +163,14 @@ export function cmFindPanel(view: EditorView): Panel {
 		previous.disabled = next.disabled = one.disabled = all.disabled = !of;
 	};
 	find.addEventListener("input", look);
-	replace.addEventListener("input", () => void commit());
+	replace.addEventListener("input", () => (fit(replace), void commit()));
 	dom.addEventListener("keydown", (e) => {
 		if (e.isComposing) return;
 		if (runScopeHandlers(view, e, "search-panel")) return e.preventDefault();
 		// Tab goes from the one box to the other, as in VS Code: the buttons between have keys of their own.
 		if (e.key === "Tab" && !second.hidden && e.target === (e.shiftKey ? replace : find)) return e.preventDefault(), (e.shiftKey ? find : replace).select();
 		// The document is what comes after the bar, and a key typed there would write over the match that is selected in it.
-		if (e.key === "Tab" && !e.shiftKey && e.target === [...dom.querySelectorAll<HTMLElement>("input, button")].filter((el) => el.offsetParent && !el.matches(":disabled")).at(-1)) return e.preventDefault(), find.select();
+		if (e.key === "Tab" && !e.shiftKey && e.target === [...dom.querySelectorAll<HTMLElement>("textarea, button")].filter((el) => el.offsetParent && !el.matches(":disabled")).at(-1)) return e.preventDefault(), find.select();
 		if (e.key !== "Enter") return;
 		if (e.target === find) (e.preventDefault(), (e.shiftKey ? findPrevious : findNext)(view));
 		else if (e.target === replace) (e.preventDefault(), (e.ctrlKey || e.metaKey ? replaceAll : replaceNext)(view));
@@ -192,7 +198,7 @@ export function cmFindPanel(view: EditorView): Panel {
 
 /** Opens the find bar. With replace, to the replace box only from the find box, as in VS Code and a table: from the text, what is typed next is searched for. */
 export function openFind(view: EditorView, replace: boolean): boolean {
-	const box = (name: string) => view.dom.querySelector<HTMLInputElement>(`.cm-search input[name='${name}']`);
+	const box = (name: string) => view.dom.querySelector<HTMLTextAreaElement>(`.cm-search textarea[name='${name}']`);
 	const toReplace = Boolean(box("search")) && document.activeElement === box("search");
 	openSearchPanel(view);
 	if (replace && !view.state.readOnly) {

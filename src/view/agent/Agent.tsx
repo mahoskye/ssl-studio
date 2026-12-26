@@ -104,7 +104,7 @@ import { feedOf, GO_ON, lastAsked, questionParts, TURN_ENDED, type FeedRow } fro
 import { Waited } from "./Waited";
 import { wrapInCodeFence } from "../../shared/markdownFences";
 import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdownReviewExtraction, type ExtractedPlanTestCase } from "../../shared/menuBar";
-import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
+import { baseName, dirName, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
 import { summarizePlanForPrompt } from "../../shared/planSummary";
 import { DOC_FOLDERS, frontValue, isCatalog, promptText, registryTitle, slug } from "../../shared/projectDocs";
 import type {
@@ -1268,7 +1268,9 @@ async function prepareContextDelta(
 	}
 
 	// 3c. Which scripts there are, by path. Asked for a handover or a plan, a model otherwise names scripts nobody wrote.
-	const codeFiles = root ? await backend.catalogFiles("code").catch(() => null) : null;
+	// The backend names them from the folder of the code on.
+	const codeFolder = root ? resolvePath(root, snapshot(state).project?.code ?? "src") : "";
+	const codeFiles = root ? ((await backend.catalogFiles("code").catch(() => null))?.map((path) => resolvePath(codeFolder, path)) ?? null) : null;
 	if (codeFiles) addSlice("scripts", codeFiles.length ? `${codeFiles.length} script ${codeFiles.length === 1 ? "name" : "names"}` : "no scripts yet", scriptsSaid(codeFiles.map((path) => relativeTo(root, path).replace(/\\/g, "/")), activeDocNow ? relativeTo(root, activeDocNow.path).replace(/\\/g, "/") : "", room(SCRIPT_NAMES_CHARS, budget)));
 
 	// 4. Project Registries (unified across Turn 1 and Turn 2+: ticket-filtered rows when a ticket is active!).
@@ -1312,8 +1314,7 @@ const BEGINS_LINES = 40;
  */
 async function scriptBeside(paths: readonly string[], open: string | undefined, root: string): Promise<{ name: string; begins: string } | undefined> {
 	const scripts = paths.filter((path) => /\.ssl$/i.test(path) && !/tests?(\.ssl|[\\/])/i.test(path));
-	const folder = open?.slice(0, open.lastIndexOf("/") + 1);
-	const path = scripts.find((each) => open && canonical(each) === canonical(open)) ?? scripts.find((each) => folder && each.startsWith(folder)) ?? scripts[0];
+	const path = scripts.find((each) => open && canonical(each) === canonical(open)) ?? scripts.find((each) => open && isInside(dirName(open), each)) ?? scripts[0];
 	if (!path) return undefined;
 	const text = (await readForPrompt(path, root)) ?? "";
 	const begins = text.split(/\r?\n/).slice(0, BEGINS_LINES).join("\n").trim().slice(0, 2400);

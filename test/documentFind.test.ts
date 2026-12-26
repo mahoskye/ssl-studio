@@ -39,7 +39,7 @@ class El {
 		return this.children.flatMap((el) => [el, ...el.all()]);
 	}
 	querySelectorAll() {
-		return this.all().filter((el) => el.tag === "input" || el.tag === "button");
+		return this.all().filter((el) => el.tag === "textarea" || el.tag === "button");
 	}
 }
 const page: { activeElement: El | null; createElement: (tag: string) => El } = { activeElement: null, createElement: (tag) => new El(tag) };
@@ -118,6 +118,17 @@ describe("the find box of a document", () => {
 		const from = text.indexOf("prices");
 		expect(shown).toEqual([[from, from + "prices".length]]);
 		expect(view.state.selection.main).toMatchObject({ from, to: from + "prices".length });
+	});
+
+	test("two lines pasted into the box are looked for as two lines, and the box shows them", () => {
+		const { view, at } = open();
+		view.state = EditorState.create({ doc: "- one\n- two\n- three", extensions: [search()] });
+		const box = at("search") as El & { rows: number };
+		expect([box.tag, box.rows]).toEqual(["textarea", 1]);
+		box.value = "one\n- two";
+		for (const run of box.listeners.input!) run({ target: box });
+		expect(box.rows).toBe(2);
+		expect(view.state.selection.main).toMatchObject({ from: 2, to: 11 });
 	});
 
 	test("Ctrl+Enter and Ctrl+Alt+Enter replace all", () => {

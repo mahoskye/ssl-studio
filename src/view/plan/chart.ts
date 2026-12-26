@@ -656,6 +656,9 @@ function pickClearPoint(a: Point, b: Point, avoid: readonly Point[]): Point {
 	return best;
 }
 
+/** A grip and an arrow's name each need this much of the arrow, from middle to middle. */
+const GRIP_ROOM = 17;
+
 /** Computes draggable segment handles for an orthogonal edge, clear of labels and insert ports. */
 export function edgeHandles(
 	basePoints: readonly Point[],
@@ -694,6 +697,8 @@ export function edgeHandles(
 			const shiftedA = isH ? { x: a.x, y: a.y + delta } : { x: a.x + delta, y: a.y };
 			const shiftedB = isH ? { x: b.x, y: b.y + delta } : { x: b.x + delta, y: b.y };
 			const pt = pickClearPoint(shiftedA, shiftedB, avoid);
+			// An arrow too short for both keeps its name: the grip lay on it, and the name could not be read.
+			if (avoid.some((at) => Math.hypot(at.x - pt.x, at.y - pt.y) < GRIP_ROOM)) continue;
 			handles.push({ key, axis, x: pt.x, y: pt.y, segIndex: i, kind: "jog" });
 		}
 	}
@@ -1071,6 +1076,26 @@ export function clampFloatBarLeft(targetX: number, canvasWidth: number, halfWidt
 	const minLeft = Math.min(canvasWidth / 2, halfWidth + pad);
 	const maxLeft = Math.max(canvasWidth / 2, canvasWidth - halfWidth - pad);
 	return Math.max(minLeft, Math.min(maxLeft, targetX));
+}
+
+/** How much of the picture the bar of a chosen arrow takes up, from top to bottom. */
+export const FLOAT_BAR_HEIGHT = 36;
+
+/**
+ * Where a bar goes: the first of the places at which it hides nothing, or else the one where it hides least. The bar
+ * of a decision's "yes" lay on the question, and on the "no" beside it, while the two were being named.
+ */
+export function leastHiding(places: readonly { left: number; top: number }[], halfWidth: number, shown: readonly { x: number; y: number; width: number; height: number }[]): { left: number; top: number } | undefined {
+	const hides = ({ left, top }: { left: number; top: number }) =>
+		shown.reduce((sum, r) => sum + Math.max(0, Math.min(left + halfWidth, r.x + r.width) - Math.max(left - halfWidth, r.x)) * Math.max(0, Math.min(top + FLOAT_BAR_HEIGHT, r.y + r.height) - Math.max(top, r.y)), 0);
+	let best: { left: number; top: number } | undefined;
+	let least = Infinity;
+	for (const place of places) {
+		const area = hides(place);
+		if (area < least) (best = place), (least = area);
+		if (!area) break;
+	}
+	return best;
 }
 
 export const KEYS: readonly (readonly [keys: string, what: string])[] = [
