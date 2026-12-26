@@ -60,11 +60,11 @@ describe("Set up project: checked before the first write", () => {
 		linkFolder(elsewhere, join(root, "docs"));
 
 		const preview = await setupProject(root, true);
-		expect(preview).not.toContain(join("docs", "INDEX.md"));
+		expect(preview).not.toContain("docs/INDEX.md");
 		const wrote = await setupProject(root);
 		expect(wrote).toEqual(preview);
-		expect(wrote).toContain(join(".ssl-studio", "project.toml"));
-		expect(wrote).toContain(join("schema", "INDEX.md"));
+		expect(wrote).toContain(".ssl-studio/project.toml");
+		expect(wrote).toContain("schema/INDEX.md");
 		// Nothing was written through the link.
 		expect(readdirSync(elsewhere)).toEqual(["Notes.md"]);
 
