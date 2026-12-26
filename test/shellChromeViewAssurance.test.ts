@@ -367,6 +367,7 @@ const {
 } = await import("../src/view/state");
 const { commands, defaultKeysForPlatform, installKeys, keysFor, keysShownFor, moveActiveSidePanel, onOpenMenu, openMenu, openRecentCommand, resolveCommandKey, runCommand } = await import("../src/view/commands");
 const { effectiveKeys } = await import("../src/view/keys");
+const { activeLiveEditor, registerLiveEditor } = await import("../src/view/editor/liveBridge");
 const { markdownKeysLabel } = await import("../src/view/editor/editorKeys");
 const { getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, layoutResets, loadOutlineMemory, narrowHosted, outlineOpensHere, panelOn, PANELS, railPanels, resetOutlineActive, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setTight, sideOf, toggleSide } = await import("../src/view/panels/registry");
 const { canGo, goAlong, noteCursor, parseViewKey, resetNavigationTrail, useNavigation } = await import("../src/view/navigation");
@@ -2260,6 +2261,39 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 			await chooseFromMenu("Close", [], { x: 0, y: 0 });
 			await rmPromise;
 			onOpenMenu(null);
+		}
+	});
+
+	test("[REQ-07] bold and the other marks are written in a table's cell and a callout, and a cell keeps Ctrl+Alt+Enter", () => {
+		if (!shellKeysInstalled) {
+			installKeys();
+			shellKeysInstalled = true;
+		}
+		const ran: string[] = [];
+		const before = activeLiveEditor();
+		registerLiveEditor(state.activeGroup, { runAction: (id: string) => (ran.push(id), true), openLinkAtCursor: () => ran.push("open-link") } as any);
+		const editor = new MockElement("div", "cm-editor");
+		const table = new MockElement("div", "cm-md-table-wrap");
+		const cell = new MockElement("textarea", "cm-tbl-cell-input");
+		const callout = new MockElement("textarea", "cm-callout-body-input");
+		editor.appendChild(table);
+		table.appendChild(cell);
+		editor.appendChild(callout);
+		const press = (target: any, key: string, held: Record<string, boolean>) => {
+			ran.length = 0;
+			let prevented = false;
+			const pressed = { key, code: key.length === 1 ? `Key${key.toUpperCase()}` : key, altKey: false, ctrlKey: false, shiftKey: false, metaKey: false, ...held, isComposing: false, keyCode: 0, target, getModifierState: () => false, preventDefault: () => (prevented = true), stopPropagation() {} };
+			for (const listen of [...(winListeners.get("keydown") ?? [])]) listen(pressed);
+			return [...ran, prevented];
+		};
+		try {
+			expect(press(cell, "b", { ctrlKey: true })).toEqual(["md-bold", true]);
+			expect(press(callout, "i", { ctrlKey: true })).toEqual(["md-italic", true]);
+			expect(press(callout, "c", { altKey: true })).toEqual(["md-checkbox", true]);
+			expect(press(cell, "Enter", { ctrlKey: true, altKey: true })).toEqual([false]);
+			expect(press(editor, "Enter", { ctrlKey: true, altKey: true })).toEqual(["md-checkbox", true]);
+		} finally {
+			registerLiveEditor(state.activeGroup, before);
 		}
 	});
 

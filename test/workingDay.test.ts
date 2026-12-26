@@ -22,7 +22,8 @@ import { computeMinimalTextChange, placeAfter } from "../src/view/panels/markdow
 import { workList } from "../src/shared/workList";
 import { questionParts } from "../src/view/agent/feed";
 import { listener } from "../src/view/agent/listener";
-import { matchCount, sameMatch } from "../src/view/editor/cmFindPanel";
+import { chosenInBox, chosenInCell } from "../src/shared/markdownTables";
+import { matchCount } from "../src/view/editor/cmFindPanel";
 import { changeSize, firstChangeIn, levelHeights } from "../src/view/editor/reviewFlow";
 import { clipFollows, clipItems, countSaid, outermost, pastedFromOutside } from "../src/view/panels/explorerMoves";
 import { questionAndRest } from "../src/shared/contextMenu";
@@ -473,10 +474,17 @@ describe("the second day's findings, on text", () => {
 		const of = (name: string): DocFile => ({ path: `/ws/docs/${name}`, name, group: "docs", exists: true });
 		expect(orphanDocChecks([of("overdue.sql"), of("overdue.md")], new Set()).map((each) => each.path)).toEqual(["/ws/docs/overdue.md"]);
 	});
-	test("a match found in a table's row is found again in its cell, the second as the second", () => {
-		expect(sameMatch("", "due", "due, and due")).toBe(0);
-		expect(sameMatch("**due**, and ", "due", "due, and due")).toBe(9);
-		expect(sameMatch("", "gone", "due")).toBe(-1);
+	test("a match found in a table's row is found again in its cell, where a line break and a bar are one letter", () => {
+		const raw = "a<br>due \\| b";
+		expect(chosenInBox(raw, 5, 8)).toEqual([2, 5]);
+		expect(chosenInBox(raw, 10, 11)).toEqual([6, 7]);
+		// A match that goes on in the next cell has only its beginning here, and one that begins before it has nothing.
+		expect(chosenInBox(raw, 5, 40)).toEqual([2, 2]);
+		expect(chosenInBox(raw, -1, 3)).toBeNull();
+		expect(chosenInCell(raw, "a\ndue | b", 2, 5)).toEqual([5, 8]);
+		// The cell is written without the blanks that were typed before its words.
+		expect(chosenInCell("due", "  due", 2, 5)).toEqual([0, 3]);
+		expect(chosenInCell("", "", 0, 0)).toEqual([0, 0]);
 	});
 });
 

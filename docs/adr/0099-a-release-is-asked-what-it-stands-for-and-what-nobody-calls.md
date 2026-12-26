@@ -28,8 +28,11 @@ Extends [ADR 0091](0091-a-release-has-its-tag-and-one-commit-is-brought-over.md)
   tag. Signing stays a matter for the terminal.
 - **The call graph shows the scripts nobody calls,** as a picture and as a list.
   A script that only tests call is among them, and the list says how many do. A
-  test is started by a person, so it is not listed itself. A folder called
-  `Tests` holds tests wherever it stands.
+  test is started by a person, so it is not listed itself, and the list says how
+  many it leaves out. Tests are in the folder the project's settings name. Where
+  there are no settings, a folder called `Tests` holds them, also within the
+  code; with settings it does not, since a laboratory's own tests are called so
+  too.
 - **The list says what it cannot know.** A form, the scheduler or a name that is
   put together while a script runs may start a script too. Nothing is offered
   for removal.

@@ -4,8 +4,11 @@
 import { fenced } from "./catalog";
 import { scanQuotePrefix } from "./codeTokens";
 import { headingAnchor } from "./docTables";
+import { findMarkdownCodeFences } from "./fencedFormat";
 import { bodyOffset, frontMatter, plainMarkdown } from "./frontMatter";
+import { closedHtmlCommentSpans } from "./htmlComments";
 import { isFenceClose, matchFenceOpen, stripFencedBlocks, type FenceOpener } from "./markdownFences";
+import { parseMarkdownTable } from "./markdownTables";
 import { tasks } from "./tasks";
 
 export type TextEditResult = {
@@ -170,25 +173,50 @@ export function toggleCheckboxLines(lines: string[], kept: (at: number) => boole
 		const mark = marks[i];
 		if (anyTask) return mark !== undefined && (mark === " ") === anyOpen ? toggleCheckboxLine(line) : line;
 		const words = line.slice(scanQuotePrefix(line).offset).trim();
-		return !words || /^#{1,6}([ \t]|$)/.test(words) || /^([-*_])([ \t]*\1){2,}$/.test(words) ? line : toggleCheckboxLine(line);
+		return !words || /^#{1,6}([ \t]|$)/.test(words) || /^(=+|-{2,}|([-*_])([ \t]*\2){2,})$/.test(words) ? line : toggleCheckboxLine(line);
 	});
 }
 
 /**
- * The lines of a document, counted from 1, that are no words to make a task of: its properties, its code and the rows
- * of its tables. With everything chosen, the `---` and `ticket:` of a ticket became tasks, and it was a ticket no more.
+ * The lines of a document, counted from 1, that are no words to make a task of: its properties, its code (also in a
+ * quote), the rows of its tables, the first line of a callout, formulas, comments, and where a link or a footnote is
+ * defined. With everything chosen, the `---` and `ticket:` of a ticket became tasks, and it was a ticket no more.
  */
 export function linesWithoutTasks(text: string): (line: number) => boolean {
-	const body = bodyOffset(text);
-	const code = fenced(text);
+	const lines = text.split("\n");
 	const starts = [0];
-	for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) starts.push(at + 1);
-	return (line) => {
-		const from = starts[line - 1] ?? text.length;
-		if (from < body || code.some(([start, end]) => from >= start && from < end)) return true;
-		const words = text.slice(from, starts[line] ?? text.length);
-		return words.slice(scanQuotePrefix(words).offset).trimStart().startsWith("|");
+	for (const line of lines) starts.push(starts[starts.length - 1]! + line.length + 1);
+	const left = new Set<number>();
+	const leave = (first: number, last: number) => {
+		for (let n = first; n <= last; n++) left.add(n);
 	};
+	/** The lines that have all their words in a stretch of the text, and the empty ones between them. */
+	const leaveWithin = (from: number, to: number) => {
+		lines.forEach((line, i) => {
+			const first = starts[i]! + Math.max(0, line.search(/\S/));
+			if (first >= from && first < to && starts[i]! + line.trimEnd().length <= to) left.add(i + 1);
+		});
+	};
+	leaveWithin(0, bodyOffset(text));
+	// One of them knows the code in an item of a list, the other that in a quote.
+	for (const [from, to] of fenced(text)) leaveWithin(from, to);
+	for (const { openLine, closeLine, bodyEndLine } of findMarkdownCodeFences(text)) leave(openLine, closeLine ?? bodyEndLine);
+	for (const { from, to } of closedHtmlCommentSpans(text)) if (!left.has(starts.findLastIndex((start) => start <= from) + 1)) leaveWithin(from, to);
+	for (let n = 1; n <= lines.length; n++) {
+		if (left.has(n)) continue;
+		const line = lines[n - 1]!;
+		const quote = scanQuotePrefix(line).offset;
+		const words = line.slice(quote).trim();
+		if (words.startsWith("|") || /^\$\$[^$]+\$\$$/.test(words) || /^\[[^\]]+\]:([ \t]|$)/.test(words) || (quote > 0 && /^\[![\w-]+\]/.test(words))) left.add(n);
+		else if (words.includes("|")) {
+			const table = parseMarkdownTable(lines, n - 1);
+			if (table) leave(table.startLine + 1, table.endLine + 1);
+		} else if (words === "$$") {
+			const end = lines.findIndex((other, i) => i >= n && other.slice(scanQuotePrefix(other).offset).trim() === "$$");
+			leave(n, end < 0 ? n : end + 1);
+		}
+	}
+	return (line) => left.has(line);
 }
 
 /** What of a line is another once it is `after`: the least of it, so that a selection that begins or ends in the line keeps its place. */
@@ -424,6 +452,40 @@ export function parseCalloutHeader(line: string): ParsedCallout | null {
 	const fold = (m[2] as "+" | "-" | undefined) ?? null;
 	const title = m[3]?.trim() || spec.label;
 	return { spec, title, fold };
+}
+
+/**
+ * Where the words of a callout stand in its lines, which are those of the document: `at` places them in its box of text
+ * (`body`, the lines under the first joined without what quotes them) or in that of its title, and `from` the other way.
+ */
+export function calloutPlaces(lines: readonly string[], leadPrefix = "") {
+	const lead = (text: string) => {
+		const nested = leadPrefix && text.startsWith(leadPrefix) ? leadPrefix.length : 0;
+		return nested + (/^[ \t]{0,3}>[ \t]?/.exec(text.slice(nested))?.[0].length ?? 0);
+	};
+	const head = lines[0] ?? "";
+	// The title is the end of its line, after the kind of callout and its fold sign.
+	const title = head.length - (/\[![\w-]+\][+-]?[ \t]*(.*)$/.exec(head)?.[1] ?? "").length;
+	const starts = [0];
+	for (let i = 0; i < lines.length; i++) starts.push(starts[i]! + lines[i]!.length + 1);
+	return {
+		at(pos: number): { body: boolean; at: number } {
+			const line = Math.max(0, starts.findLastIndex((start, i) => i < lines.length && start <= pos));
+			if (line === 0) return { body: false, at: Math.max(0, pos - title) };
+			let before = 0;
+			for (let i = 1; i < line; i++) before += lines[i]!.length - lead(lines[i]!) + 1;
+			return { body: true, at: before + Math.max(0, pos - starts[line]! - lead(lines[line]!)) };
+		},
+		from(body: boolean, at: number): number {
+			if (!body) return Math.min(head.length, title + at);
+			for (let i = 1; i < lines.length; i++) {
+				const own = lines[i]!.length - lead(lines[i]!);
+				if (at <= own || i === lines.length - 1) return starts[i]! + lines[i]!.length - own + Math.min(at, own);
+				at -= own + 1;
+			}
+			return head.length;
+		},
+	};
 }
 
 /**

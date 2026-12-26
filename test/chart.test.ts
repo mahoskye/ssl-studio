@@ -495,8 +495,12 @@ describe("loop route compaction and manual wire segment handles", () => {
 
 	test("an arrow that has no room for a grip beside its name keeps the name", () => {
 		const short = [{ x: 100, y: 0 }, { x: 100, y: 50 }];
-		expect(edgeHandles(short, short, undefined, [{ x: 100, y: 25 }])).toEqual([]);
-		expect(edgeHandles(short, short, undefined, []).map((h) => h.key)).toEqual(["0v"]);
+		const middle = { x: 100, y: 25 };
+		expect(edgeHandles(short, short, undefined, [middle], middle)).toEqual([]);
+		// Without a name there is only the "+" to be kept clear of: the grip is there, beside it, as close as it may be.
+		expect(edgeHandles(short, short, undefined, [middle]).map((h) => h.key)).toEqual(["0v"]);
+		// One that is bent keeps its grip: else the bend could be taken back, and not changed.
+		expect(edgeHandles(short, short, { "0v": 12 }, [middle], middle).map((h) => h.key)).toEqual(["0v"]);
 	});
 
 	test("the bar of an arrow goes where it hides no step and no name, or else the least", () => {

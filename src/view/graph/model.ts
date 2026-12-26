@@ -38,7 +38,13 @@ export type Filter = { mode: FilterMode; focus?: string; depth: number; directio
 export type Uncalled = { path: string; tests: number };
 
 /** The scripts and data sources no other script calls. A test is started by a person, so it is not one itself. */
-export function uncalledScripts(graph: Pick<Graph, "scripts" | "edges">, isTest: (path: string) => boolean): Uncalled[] {
+export function uncalledScripts(graph: Pick<Graph, "scripts" | "edges">, inTests: (path: string) => boolean): Uncalled[] {
+	// Asked once for each script: a project of 10,000 has 60,000 calls, and asked for each the window stood still for a second.
+	const known = new Map<string, boolean>();
+	const isTest = (path: string) => {
+		if (!known.has(path)) known.set(path, inTests(path));
+		return known.get(path)!;
+	};
 	const called = new Set<string>();
 	const tests = new Map<string, Set<string>>();
 	for (const edge of graph.edges) {
@@ -51,13 +57,32 @@ export function uncalledScripts(graph: Pick<Graph, "scripts" | "edges">, isTest:
 	return graph.scripts.filter(({ path }) => path !== UNRESOLVED && !called.has(path) && !isTest(path)).map(({ path }) => ({ path, tests: tests.get(path)?.size ?? 0 }));
 }
 
+/**
+ * What stands over that list: how many there are, what the graph cannot know, and that `tests` scripts are not in it.
+ * With `some`, only the scripts of a ticket are looked at, and nothing is said of the others.
+ */
+export function uncalledSaid(count: number, tests: number, some: boolean): string {
+	const what = count
+		? `${count === 1 ? "1 script or data source is" : `${count} scripts and data sources are`} called by no other script by name. A form, the scheduler or a name put together while a script runs may still start one: look before you remove it.`
+		: some
+			? "Each of the scripts shown is called by another one."
+			: "Every script is called by another one.";
+	return tests && !some ? `${what} ${tests === 1 ? "The one script in a folder of tests is" : `The ${tests} scripts in folders of tests are`} not listed.` : what;
+}
+
+/** Whether a script has neither a procedure nor a call at its top: nothing of it is in the graph but its file. */
+const standsAlone = (graph: Pick<Graph, "nodes" | "topLevel">, path: string) => !graph.topLevel.includes(path) && !graph.nodes.some((n) => n.path === path);
+/** Whether a script is drawn with a box for what is outside its procedures: the calls there, or the script as a whole. */
+export const hasOwnBox = (graph: Pick<Graph, "nodes" | "topLevel">, path: string) => graph.topLevel.includes(path) || standsAlone(graph, path);
+
 /** The ids a filter keeps: everything, cross-script calls only, the scripts nobody calls, or a focus and its neighbourhood. */
 export function visible(graph: Graph, filter: Filter, isTest: (path: string) => boolean = () => false): { nodes: Set<string>; edges: GraphEdge[] } {
 	if (filter.mode === "uncalled") {
 		const paths = new Set(uncalledScripts(graph, isTest).map(({ path }) => path));
 		const nodes = new Set(graph.nodes.filter((n) => paths.has(n.path)).map((n) => n.id));
 		const has = new Set(graph.nodes.map((n) => n.path));
-		for (const path of paths) if (!has.has(path) || graph.topLevel.includes(path)) nodes.add(`${path}#`);
+		const top = new Set(graph.topLevel);
+		for (const path of paths) if (!has.has(path) || top.has(path)) nodes.add(`${path}#`);
 		return { nodes, edges: graph.edges.filter((e) => nodes.has(e.from) && nodes.has(e.to)) };
 	}
 	if (filter.mode === "all") return { nodes: new Set([...graph.nodes.map((n) => n.id), ...graph.topLevel.map((p) => `${p}#`)]), edges: graph.edges };
@@ -198,8 +223,9 @@ export function fromCallGraph(input: CallGraphIn, toPath: (uri: string) => strin
 	for (const n of input.nodes) {
 		const uri = n.location?.uri ?? n.container;
 		const path = uri ? toPath(uri) : "";
-		// Not given an id, so the lines to and from it are left out with it.
-		if (path && notAScript(path)) continue;
+		// Not given an id, so the lines to and from it are left out with it. One that was never saved has no file to open,
+		// and is none of the project's scripts.
+		if (path && (notAScript(path) || /^untitled:/i.test(uri!))) continue;
 		if (n.kind === "script") {
 			if (n.isClass) script(path).isClass = true;
 			script(path).name = n.name;
@@ -814,6 +840,8 @@ export function ticketSubgraphFilter(
 	for (const top of graph.topLevel) {
 		if (wanted.has(normGraphPath(top))) keep.add(`${top}#`);
 	}
+	// One without a procedure that nobody calls is known by its file alone.
+	for (const { path } of graph.scripts) if (wanted.has(normGraphPath(path)) && standsAlone(graph, path)) keep.add(`${path}#`);
 	for (const e of graph.edges) {
 		if (e.from.endsWith("#") && wanted.has(normGraphPath(scriptOf(e.from)))) keep.add(e.from);
 		if (e.to.endsWith("#") && wanted.has(normGraphPath(scriptOf(e.to)))) keep.add(e.to);
@@ -865,15 +893,19 @@ export function graphIdle(o: { workspace: boolean; lsp: string; lspMessage?: str
 
 /**
  * Checks whether `scriptPath` lies under `testFolder` relative to its owning workspace folder
- * (supporting both single-root and multi-root workspaces, ADR 0056). A folder that is called Tests holds tests too:
- * a project keeps them within its code where STARLIMS runs them, and one that has no settings yet cannot say so.
+ * (supporting both single-root and multi-root workspaces, ADR 0056). With `byName` a folder that is called Tests holds
+ * tests too: a project keeps them within its code where STARLIMS runs them, and one that has no settings yet cannot
+ * say so. One that has settings said where they are, and its folder Tests may hold the tests of a laboratory.
  */
-export function isTestScriptInWorkspace(scriptPath: string, folders: readonly WorkspaceFolder[], testFolder: string): boolean {
+export function isTestScriptInWorkspace(scriptPath: string, folders: readonly WorkspaceFolder[], testFolder: string, byName = false): boolean {
 	const normFolder = testFolder.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
 	if (!normFolder || !scriptPath || scriptPath === UNRESOLVED) return false;
 	const owner = findFolderForPath(folders, scriptPath);
 	const rel = (owner ? relativeTo(owner.path, scriptPath) : scriptPath).replace(/\\/g, "/").toLowerCase();
-	return rel.startsWith(`${normFolder}/`) || /(?:^|\/)(?:unit ?)?tests?\//.test(rel);
+	if (rel.startsWith(`${normFolder}/`)) return true;
+	if (!byName || !owner) return false;
+	// A folder added to the workspace may be the tests themselves. The first one is the project, whatever it is called.
+	return /(?:^|\/)(?:unit ?)?tests?\//.test(folders.length > 1 && !owner.primary ? `${baseName(owner.path).toLowerCase()}/${rel}` : rel);
 }
 
 /**

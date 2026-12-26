@@ -127,7 +127,7 @@ import { ask as askDialog, browseWorkspaceFile, choose, quickPick, quickPickMany
 import { refreshDocAudit } from "../docAudit";
 import { gitRepos, gitStatus, gitVersion, repoForPath } from "../git";
 import { addPlanTest, parsePlan, planTestsOf, printPlan } from "../plan/model";
-import { docs, createFileWithText } from "../project";
+import { docs, createFileWithText, isTestScript } from "../project";
 import { appendNoteToTicket, promoteToKnowledge, saveAsSnippet, staleCatalogSummary, staleCatalogSummaryAsync, ticketAtHand, updateCatalogs, workPrompt } from "../projectDocs";
 import { languageFor } from "../editor/languages";
 import { recall, remember } from "../graph/canvas";
@@ -1299,8 +1299,10 @@ async function prepareContextDelta(
 	const known = matchingRules.some((r) => /ssl-language-essentials/i.test(r.id));
 	// The script a new one is to look like is the first one that was in front: another file is no reason to send it again.
 	const told = alreadySent.has("ssl-essentials");
-	const layout = told ? "" : sslLayout(await scriptBeside(codeFiles ?? [], activeDocNow?.path, root));
-	if (!told) addSlice("ssl-essentials", known ? "script layout" : "SSL essentials", known ? layout : `${SSL_ESSENTIALS_GUARDRAIL}\n\n${layout}`);
+	const beside = told ? undefined : await scriptBeside(codeFiles ?? [], activeDocNow?.path, root);
+	const layout = told ? "" : sslLayout(beside);
+	// The beginning of a script goes along: which one is said, also where no code was to go with the question.
+	if (!told) addSlice("ssl-essentials", `${known ? "script layout" : "SSL essentials"}${beside ? `, how ${baseName(beside.name)} begins` : ""}`, known ? layout : `${SSL_ESSENTIALS_GUARDRAIL}\n\n${layout}`);
 
 	return finish();
 }
@@ -1311,14 +1313,18 @@ const BEGINS_LINES = 40;
 /**
  * The beginning of a script that a new one is to look like: the one in front, or the first beside it. An inherited
  * project of forty scripts with short headings got new ones with the long heading of ours, for want of being shown one.
+ * One that is empty, as a new file is, shows nothing: the next is taken.
  */
 async function scriptBeside(paths: readonly string[], open: string | undefined, root: string): Promise<{ name: string; begins: string } | undefined> {
-	const scripts = paths.filter((path) => /\.ssl$/i.test(path) && !/tests?(\.ssl|[\\/])/i.test(path));
-	const path = scripts.find((each) => open && canonical(each) === canonical(open)) ?? scripts.find((each) => open && isInside(dirName(open), each)) ?? scripts[0];
-	if (!path) return undefined;
-	const text = (await readForPrompt(path, root)) ?? "";
-	const begins = text.split(/\r?\n/).slice(0, BEGINS_LINES).join("\n").trim().slice(0, 2400);
-	return begins ? { name: relativeTo(root, path).replace(/\\/g, "/"), begins } : undefined;
+	const isScript = (path: string) => /\.ssl$/i.test(path);
+	const scripts = paths.filter((path) => isScript(path) && !isTestScript(path));
+	const inOrder = new Set([...(open && isScript(open) ? [open] : []), ...scripts.filter((each) => open && isInside(dirName(open), each)), ...scripts]);
+	for (const path of [...inOrder].slice(0, 8)) {
+		const text = (await readForPrompt(path, root)) ?? "";
+		const begins = text.split(/\r?\n/).slice(0, BEGINS_LINES).join("\n").trim().slice(0, 2400);
+		if (begins) return { name: relativeTo(root, path).replace(/\\/g, "/"), begins };
+	}
+	return undefined;
 }
 
 /**

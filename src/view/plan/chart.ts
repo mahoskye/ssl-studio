@@ -659,12 +659,16 @@ function pickClearPoint(a: Point, b: Point, avoid: readonly Point[]): Point {
 /** A grip and an arrow's name each need this much of the arrow, from middle to middle. */
 const GRIP_ROOM = 17;
 
-/** Computes draggable segment handles for an orthogonal edge, clear of labels and insert ports. */
+/**
+ * Computes draggable segment handles for an orthogonal edge, clear of labels and insert ports. With `name`, where its name
+ * is drawn, a short arrow has none that would lie on it; the keys that bend an arrow ask without.
+ */
 export function edgeHandles(
 	basePoints: readonly Point[],
 	finalPoints: readonly Point[],
 	route?: RouteOffsets,
 	avoid: readonly Point[] = [],
+	name?: Point,
 ): EdgeHandle[] {
 	const handles: EdgeHandle[] = [];
 	if (basePoints.length >= 4 && finalPoints.length === basePoints.length) {
@@ -697,8 +701,9 @@ export function edgeHandles(
 			const shiftedA = isH ? { x: a.x, y: a.y + delta } : { x: a.x + delta, y: a.y };
 			const shiftedB = isH ? { x: b.x, y: b.y + delta } : { x: b.x + delta, y: b.y };
 			const pt = pickClearPoint(shiftedA, shiftedB, avoid);
-			// An arrow too short for both keeps its name: the grip lay on it, and the name could not be read.
-			if (avoid.some((at) => Math.hypot(at.x - pt.x, at.y - pt.y) < GRIP_ROOM)) continue;
+			// An arrow too short for both keeps its name: the grip lay on it, and the name could not be read. One that has
+			// been bent keeps the grip as well, or the bend could not be changed.
+			if (name && !delta && Math.hypot(name.x - pt.x, name.y - pt.y) < GRIP_ROOM) continue;
 			handles.push({ key, axis, x: pt.x, y: pt.y, segIndex: i, kind: "jog" });
 		}
 	}

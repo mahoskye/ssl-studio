@@ -1517,6 +1517,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 					(active.classList.contains("cm-tbl-cell-input") || active.classList.contains("cm-callout-body-input"))
 				) {
 					if (applyMarkdownFormatToTextarea(active, id)) return true;
+					// What a cell does not do is not done to the table's hidden text either.
+					if (id.startsWith("md-")) return false;
 				}
 				if (active.classList.contains("cm-callout-title-input") && id.startsWith("md-")) return false;
 			}

@@ -315,6 +315,21 @@ describe("Round 4A — Textarea Alt+C at offset 0 & completion boundary safety",
 		expect(fakeTa.value).toBe("\n- [ ] Task");
 	});
 
+	test("in the box of a callout, too, only words are made tasks", () => {
+		const value = "words\n```ssl\nx := 1;\n```\n| a | b |\n| - | - |\nmore";
+		const box: any = {
+			value,
+			selectionStart: 2,
+			selectionEnd: value.length,
+			classList: { contains: () => true },
+			setRangeText: (text: string, start: number, end: number) => (box.value = `${box.value.slice(0, start)}${text}${box.value.slice(end)}`),
+			setSelectionRange() {},
+			dispatchEvent: () => true,
+		};
+		applyMarkdownFormatToTextarea(box, "md-checkbox");
+		expect(box.value).toBe("- [ ] words\n```ssl\nx := 1;\n```\n| a | b |\n| - | - |\n- [ ] more");
+	});
+
 	test("computeTextareaCompletions at caret 0 of leading-newline value handles lineStart cleanly", () => {
 		const res = computeTextareaCompletions({
 			mode: "yaml",

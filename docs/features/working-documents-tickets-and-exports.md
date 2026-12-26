@@ -219,7 +219,7 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-26` | Not Markdown | Not mentioned | Word files and pages are in the Docs panel, and are imported from there (ADR 0097). |
 | `2026-12-26` | Links of a move | All offered | Only a link that led somewhere is offered to follow, and the question names it (ADR 0097). |
 | `2026-12-26` | “Done when” | Not a list | An export's list under those words is taken for what done looks like. |
-| `2026-12-26` | Tickets' commits | Read each time | They are read again after a commit, and not when a file is staged. |
+| `2026-12-26` | Tickets' commits | Read each time | They are read again after a commit; those of a ticket that has none yet, each time. |
 
 ---
 

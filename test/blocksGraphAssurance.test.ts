@@ -1235,8 +1235,14 @@ describe("Call Graph — Loading, Pre-Layout Pairwise, Unfold Gate, Canvas & Imp
 		expect(isTestScriptInWorkspace("/lib/tests/HelpersTest.ssl", folders, "tests")).toBe(true);
 		expect(isTestScriptInWorkspace("/lib/src/Helpers.ssl", folders, "tests")).toBe(false);
 		expect(isTestScriptInWorkspace(UNRESOLVED, folders, "tests")).toBe(false);
-		// A folder called Tests holds tests, also within the code; a script that is only called so is none.
-		expect(["/lib/src/Tests/Dues.ssl", "/lib/src/UnitTests/Dues.ssl", "/lib/src/Latest/Dues.ssl", "/lib/src/TestPlans.ssl"].map((path) => isTestScriptInWorkspace(path, folders, "tests"))).toEqual([true, true, false, false]);
+		// Without settings a folder called Tests holds tests, also within the code; a script that is only called so is none.
+		expect(["/lib/src/Tests/Dues.ssl", "/lib/src/UnitTests/Dues.ssl", "/lib/src/Latest/Dues.ssl", "/lib/src/TestPlans.ssl"].map((path) => isTestScriptInWorkspace(path, folders, "tests", true))).toEqual([true, true, false, false]);
+		// Settings said where the tests are: a folder Tests is then what the laboratory calls so.
+		expect(isTestScriptInWorkspace("/lib/src/Tests/Order.ssl", folders, "qa")).toBe(false);
+		// What is above the project says nothing of it. A folder added to the workspace may be the tests themselves.
+		const above = [{ path: "/dev/test/lab", name: "lab", primary: true }, { path: "/dev/test/lab-tests/Tests", name: "Tests" }];
+		expect(["/dev/test/lab/src/Due.ssl", "/dev/test/lab-tests/Tests/Due.ssl", "/dev/test/other/Due.ssl"].map((path) => isTestScriptInWorkspace(path, above, "tests", true))).toEqual([false, true, false]);
+		expect(isTestScriptInWorkspace("/dev/test/Due.ssl", [{ path: "/dev/test", name: "test", primary: true }], "tests", true)).toBe(false);
 		expect(resolveWorkspaceDisplayPath("Lib/tests/HelpersTest.ssl", folders, "/primary")).toBe("/lib/tests/HelpersTest.ssl");
 		expect(resolveWorkspaceDisplayPath("tests/PrimaryTest.ssl", folders, "/primary")).toBe("/primary/tests/PrimaryTest.ssl");
 		expect(resolveWorkspaceDisplayPath("/lib/tests/HelpersTest.ssl", folders, "/primary")).toBe("/lib/tests/HelpersTest.ssl");

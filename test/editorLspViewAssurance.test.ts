@@ -2830,6 +2830,7 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 		const sSql = `${secondary}/query.sql`;
 		const pSql = `${primary}/local.sql`;
 		const imgFile = `${secondary}/assets/logo.png`;
+		const pNote = `${primary}/note.md`;
 
 		const savedDialectCalls: { scope: string; patch: Record<string, unknown>; folderRoot?: string }[] = [];
 		let secDialect = "postgresql";
@@ -2891,6 +2892,7 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 			[sFile, "ssl", ":RETURN 2;\n"],
 			[sSql, "sql", "SELECT 1;\n"],
 			[pSql, "sql", "SELECT 2;\n"],
+			[pNote, "markdown", "One line.\n"],
 		] as const) {
 			const m = createFakeModel(txt, lang, makeUri("file", p));
 			documents.set(p, { path: p, model: m, savedVersion: 1, savedText: txt, mtime: 1, encoding: "utf-8" });
@@ -2916,7 +2918,7 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 				],
 			};
 			s.groups = [
-				{ tabs: [pFile, pSql], active: pFile, mode: "text" },
+				{ tabs: [pFile, pSql, pNote], active: pFile, mode: "text" },
 				{ tabs: [sFile, sSql], active: sFile, mode: "text" },
 			];
 			s.activeGroup = 0;
@@ -2958,6 +2960,10 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 				expect(ed1._opts.multiCursorModifier).toBe("alt");
 				expect(ed1._opts.minimap).toEqual({ enabled: false });
 				expect(ed1._opts.rulers.some((r: any) => r.column === 120)).toBe(true);
+
+				// A paragraph of a document is one line: it is wrapped, whatever is set for code.
+				const showFirst = (path: string) => (setState((s) => { s.groups[0]!.active = path; }), flush(), ed0._opts.wordWrap);
+				expect([showFirst(pNote), showFirst(pFile)]).toEqual(["on", "off"]);
 
 				// KNOB-06 behavioral check: narrowing Group 0 below MINIMAP_FROM (640px) hides minimap dynamically.
 				ed0._setLayoutWidth(580);

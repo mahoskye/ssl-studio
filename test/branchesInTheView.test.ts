@@ -8,7 +8,7 @@ import { connectTestRpc, dialogs, disconnectTestRpc, documents, files, first, op
 const { gitMergeBranchForRepo, gitStashForRepo, gitSwitchBranchForRepo } = await import("../src/view/commands");
 const { openConflict, refreshGit, showSide } = await import("../src/view/git");
 const { wrapsLines } = await import("../src/view/project");
-const { closeReview, currentReviewSync } = await import("../src/view/editor/Review");
+const { closeReview, currentReviewSync, openReview } = await import("../src/view/editor/Review");
 const { explorerMove, explorerPrompts } = await import("../src/view/panels/Explorer");
 const { changes, runEditorTool, setChanges, takenBackIn, undoChanges } = await import("../src/view/agent/editorTools");
 const { composeQuestion } = await import("../src/view/agent/logic");
@@ -142,6 +142,24 @@ test("Before a stash is dropped it is said what is lost with it, and not that it
 test("The lines of a document are wrapped, whatever is set for code", () => {
 	expect(["a.md", "a.markdown", "a.ssl", "a.csv", null].map((path) => wrapsLines(path, false))).toEqual([true, true, false, false, false]);
 	expect(wrapsLines("a.ssl", true)).toBe(true);
+});
+
+test("Whether lines are wrapped is asked of what is in front: a comparison of a script over a document can be", async () => {
+	const { commands } = await import("../src/view/commands");
+	const wrap = commands.find((command) => command.id === "word-wrap")!;
+	for (const name of ["a.md", "a.ssl"]) files.disk.set(`/ws/${name}`, { text: "one\n", mtime: 1 });
+	await openFile("/ws/a.md", { keep: true });
+	flush();
+	await wrap.run();
+	expect(said()).toEqual(["The lines of a document are always wrapped."]);
+	const before = first.answers;
+	first.answers = (method, args) => before(method, args) ?? (method === "settings" ? { effective: DEFAULT_SETTINGS, user: {}, workspace: {} } : method === "saveSettings" ? DEFAULT_SETTINGS : undefined);
+	await openReview({ title: "a.ssl", path: "/ws/a.ssl", original: "one\n", proposed: "two\n" } as any);
+	flush();
+	await wrap.run();
+	await new Promise((done) => setTimeout(done, 5));
+	expect(called("saveSettings").length).toBe(1);
+	expect(said().filter((words) => words.includes("always wrapped")).length).toBe(1);
 });
 
 test("The open file is moved into a folder that is browsed for, and stays where it is without an answer", async () => {

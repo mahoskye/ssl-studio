@@ -751,6 +751,8 @@ export function shouldLetEditorHandleKey(info: {
 	) {
 		return true;
 	}
+	// In a cell of a document's table it adds a row.
+	if (info.inTable && info.inLiveMarkdown && info.id === "open-link" && info.pressed.some((k) => k === "ctrl+alt+enter" || k === "cmd+alt+enter")) return true;
 	const inTableGrid = info.inTableView ?? (info.inTable && !info.inLiveMarkdown);
 	if (
 		inTableGrid &&

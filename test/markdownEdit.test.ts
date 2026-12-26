@@ -12,6 +12,7 @@ import {
 	smartListBackspace,
 	smartListIndent,
 	toggleCheckboxLine,
+	calloutPlaces,
 	linesWithoutTasks,
 	toggleCheckboxLines,
 	toggleInlineWrap,
@@ -89,10 +90,50 @@ describe("a whole document made into tasks", () => {
 		// Once more, and the tasks are ticked, nothing else.
 		expect(toggleCheckboxLines(after, (at) => without(at + 1)).filter((line, i) => line !== after[i])).toEqual(["- [x] one", "> - [x] two", "- [x] three"]);
 	});
+	test("the first line of a table that is only begun stays too", () => {
+		const without = linesWithoutTasks("words\n| Part | What |\n");
+		expect([1, 2].map(without)).toEqual([false, true]);
+	});
 	test("one line of them alone stays too, and a line that is only words is none of them", () => {
 		const without = linesWithoutTasks(page);
 		expect(toggleCheckboxLines(["ticket: A-1"], () => without(2))).toEqual(["ticket: A-1"]);
 		expect([1, 2, 4, 8, 10, 11, 12, 14, 16, 20].map(without)).toEqual([true, true, true, false, true, true, true, true, true, false]);
+	});
+});
+
+describe("what is no task in a document", () => {
+	const made = (page: string) => {
+		const lines = page.split("\n");
+		const without = linesWithoutTasks(page);
+		return toggleCheckboxLines(lines, (at) => without(at + 1)).filter((line, i) => line !== lines[i]);
+	};
+	test("a callout keeps its first line, and code in a quote or an item stays code", () => {
+		expect(made("> [!note] Title\n> words\n>\n> ```ssl\n> x := 1;\n>\n> ```\n\n- item\n  ```\n  y\n  ```\nlast")).toEqual(["> - [ ] words", "- [ ] item", "- [ ] last"]);
+	});
+	test("a table without bars at its ends, formulas, comments, underlines and definitions stay what they are", () => {
+		expect(made("a | b\n--- | ---\n1 | 2\n\nthis | that\n\n$$\nx = y\n$$\n$$z$$\n")).toEqual(["- [ ] this | that"]);
+		expect(made("Title\n=====\n\nSub\n--\n\n<!-- catalog\nmore -->\nwords <!-- why -->\n[1]: https://example.com\n[^2]: a note\n[x] y")).toEqual(["- [ ] Title", "- [ ] Sub", "- [ ] words <!-- why -->", "- [ ] [x] y"]);
+	});
+	test("an empty line under the properties is no part of them", () => {
+		expect(["---\na: 1\n---\n\nwords", "```\nx\n```\n\nwords"].map((page) => linesWithoutTasks(page)(4))).toEqual([false, false]);
+	});
+});
+
+describe("the places of a callout's words", () => {
+	test("each place in the document has one in the box of the title or of the text, and back", () => {
+		const lines = ["> [!tip]- When [due] ", "> due one", ">", ">  two"];
+		const text = lines.join("\n");
+		const places = calloutPlaces(lines);
+		expect(["When", "]- ", "due]", "due one", "one"].map((words) => places.at(text.indexOf(words)))).toEqual([{ body: false, at: 0 }, { body: false, at: 0 }, { body: false, at: 6 }, { body: true, at: 0 }, { body: true, at: 4 }]);
+		expect(places.at(text.indexOf("two"))).toEqual({ body: true, at: 10 });
+		for (const words of ["due one", "one", "two"]) expect(places.from(true, places.at(text.indexOf(words)).at)).toBe(text.indexOf(words));
+		expect(places.from(false, 6)).toBe(text.indexOf("due]"));
+		expect(places.from(true, 99)).toBe(text.length);
+	});
+	test("one within an item of a list has the item's indent before it", () => {
+		const places = calloutPlaces(["- > [!note] Title", "  > words"], "  ");
+		expect(places.at("- > [!note] Title\n  > ".length)).toEqual({ body: true, at: 0 });
+		expect(calloutPlaces(["> [!note]"]).from(false, 4)).toBe(9);
 	});
 });
 

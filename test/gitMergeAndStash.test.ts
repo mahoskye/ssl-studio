@@ -838,6 +838,9 @@ describe("one commit is brought over, and a release has its tag", () => {
 			expect((await at.git.createTag("v2", undefined, undefined, "The first release\n\n#12 is in it\n")).ok).toBe(true);
 			expect(["v1", "v2"].map((tag) => at.sh("cat-file", "-t", tag).trim())).toEqual(["commit", "tag"]);
 			expect(at.sh("cat-file", "-p", "v2").split("\n\n").slice(1).join("\n\n").trim()).toBe("The first release\n\n#12 is in it");
+			// Both are listed at the commit, which is in the history; the tag with words has an id of its own, which is not.
+			const head = at.sh("rev-parse", "--short", "HEAD").trim();
+			expect((await at.git.tags()).map(({ name, sha }) => [name, sha]).sort()).toEqual([["v1", head], ["v2", head]]);
 		});
 	});
 

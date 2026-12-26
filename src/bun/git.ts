@@ -1274,12 +1274,14 @@ export class Git {
 	/** Local Git tags sorted newest-first by committer/tagger date. */
 	async tags(): Promise<{ name: string; sha: string; time: number }[]> {
 		if (!(await this.repository())) return [];
-		const ran = await this.run(["for-each-ref", "--sort=-creatordate", "--format=%(refname:lstrip=2)\x1f%(objectname:short)\x1f%(creatordate:unix)", "refs/tags"]);
+		// A tag with a message is an object of its own, whose id is in no history: the commit it is on comes after a `*`.
+		const ran = await this.run(["for-each-ref", "--sort=-creatordate", "--format=%(refname:lstrip=2)\x1f%(objectname:short)\x1f%(*objectname:short)\x1f%(creatordate:unix)", "refs/tags"]);
 		if (ran.code !== 0) return [];
 		const out: { name: string; sha: string; time: number }[] = [];
 		for (const line of text(ran.out).split(/\r?\n/)) {
 			if (!line.trim()) continue;
-			const [name, sha, ts] = line.split("\x1f");
+			const [name, own, commit, ts] = line.split("\x1f");
+			const sha = commit || own;
 			if (name && sha) out.push({ name, sha, time: (Number(ts) || 0) * 1000 });
 		}
 		return out;

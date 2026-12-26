@@ -157,6 +157,16 @@ export const activeLiveEditor = (): LiveEditorHandle | undefined => liveEditors[
 export const liveEditorAt = (group: number): LiveEditorHandle | undefined => liveEditors[group];
 
 /**
+ * Whether the keyboard is in the box of a drawn table's cell or of a callout's text, where a Markdown command works
+ * as it does in the text around it. A line of a table can be no task, so a cell leaves that command's keys alone:
+ * Ctrl+Alt+Enter adds a row there.
+ */
+export function markdownBoxTakes(target: EventTarget | null, command: string): boolean {
+	const el = typeof Element !== "undefined" && target instanceof Element ? target : null;
+	return Boolean(el?.closest(command === "md-checkbox" ? ".cm-callout-body-input" : ".cm-tbl-cell-input, .cm-callout-body-input"));
+}
+
+/**
  * True when keyboard focus is inside a Markdown text editor (either CodeMirror 6
  * Live Preview or Monaco in Source mode on a Markdown file), so text-editing
  * shortcuts like Ctrl+B (Bold) take precedence over non-editing window shortcuts.

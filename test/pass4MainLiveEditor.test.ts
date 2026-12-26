@@ -27,7 +27,7 @@ import {
 	undo,
 } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { openSearchPanel, search, SearchQuery, selectNextOccurrence, selectSelectionMatches, setSearchQuery } from "@codemirror/search";
+import { getSearchQuery, openSearchPanel, search, SearchQuery, selectNextOccurrence, selectSelectionMatches, setSearchQuery } from "@codemirror/search";
 import { EditorSelection, EditorState, Transaction, type Extension, type TransactionSpec } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 
@@ -177,7 +177,13 @@ const {
 	stepTableCell,
 	tableCellTextEdit,
 	updateTableCell,
+	cellRangeInLine,
+	chosenInBox,
+	chosenInCell,
+	docLineToTableRow,
+	locateTableCell,
 } = await import("../src/shared/markdownTables");
+const { calloutPlaces } = await import("../src/shared/markdownEdit");
 type MarkdownTable = NonNullable<ReturnType<typeof parseTableRaw>>;
 
 const source = (rel: string) => readFileSync(resolve(import.meta.dir, "..", rel), "utf8");
@@ -967,57 +973,212 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(liveKeyBindings({})).toEqual([]);
 	});
 
-	/** A box as a cell's is, with some of its words chosen; `run` runs with it as the page's active element. */
-	const withBox = async (words: string, chosen: [number, number], more: object, run: (box: any) => Promise<void> | void) => {
+	/**
+	 * A page with one table or one callout that is drawn: a stand-in for its boxes, which places what is chosen with the
+	 * functions the drawn ones use. `press` presses a key's command where the keyboard is, and says what is chosen there.
+	 */
+	const drawnPage = async (doc: string, words: string, drawn: string) => {
+		const { boxKeys, cmSearchTop, leaveTheBox, liveKeymap } = await import("../src/view/editor/cmKeymap");
+		const { LIVE_KEYS_AS_THEY_CAME } = await import("../src/shared/editorKeymap");
+		const global = globalThis as any;
 		class Box {
-			value = words;
-			selectionStart = chosen[0];
-			selectionEnd = chosen[1];
-			classList = { contains: (name: string) => name === "cm-tbl-cell-input" };
-			matches = () => true;
-			closest = (selector: string) => (selector === ".cm-md-table-card" ? more : null);
+			selectionStart = 0;
+			selectionEnd = 0;
+			constructor(public value: string, public kind: string, public host: any) {}
+			matches = (selector: string) => selector.includes(this.kind);
+			closest = (selector: string) => (selector.split(", ").includes(this.host.selector) ? this.host : null);
 			setSelectionRange(from: number, to: number) {
 				[this.selectionStart, this.selectionEnd] = [from, to];
 			}
 		}
-		const global = globalThis as any;
-		const before = [global.document.activeElement, global.HTMLTextAreaElement, global.HTMLInputElement];
-		const box = new Box();
-		[global.document.activeElement, global.HTMLTextAreaElement, global.HTMLInputElement] = [box, Box, class {}];
-		try {
-			await run(box);
-		} finally {
-			[global.document.activeElement, global.HTMLTextAreaElement, global.HTMLInputElement] = before;
-		}
+		class Line extends Box {}
+		class Whole extends Box {}
+		const names = ["HTMLElement", "HTMLTextAreaElement", "HTMLInputElement"];
+		const before = names.map((name) => global[name]);
+		const active = global.document.activeElement;
+		// A text area is no input: the two are told apart as in the page.
+		const only = (kind: any) => class { static [Symbol.hasInstance] = (each: any) => each instanceof Box && Object.getPrototypeOf(each) === kind.prototype; };
+		[global.HTMLElement, global.HTMLTextAreaElement, global.HTMLInputElement] = [Box, only(Box), only(Line)];
+		const text = {};
+		const view: any = headless(liveState(doc, 0, [cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME)]));
+		const from = doc.indexOf(drawn);
+		const to = from + drawn.length;
+		const put = (box: Box) => (global.document.activeElement = box);
+		const table = {
+			selector: ".cm-md-table-card",
+			at: { row: 0, col: 0 },
+			__liveTableFocus(pos: number, opts: any) {
+				if (pos < from || pos > to) return false;
+				const t = parseTableRaw(view.state.sliceDoc(from, to))!;
+				const line = view.state.doc.lineAt(pos);
+				const row = docLineToTableRow({ ...t, startLine: view.state.doc.lineAt(from).number - 1 }, line.number - 1);
+				this.at = { row: Math.max(0, row), col: locateTableCell(line.text, pos - line.from, t.alignments.length) };
+				const box = put(new Box(cellValueForEdit(t.rows[this.at.row]![this.at.col]!), "cm-tbl-cell-input", this));
+				box.setSelectionRange(box.value.length, box.value.length);
+				const cell = cellRangeInLine(line.text, this.at.col);
+				const chosen = row < 0 ? null : chosenInBox(line.text.slice(cell.from, cell.to), pos - line.from - cell.from, opts.to - line.from - cell.from);
+				if (chosen) box.setSelectionRange(...chosen);
+				return true;
+			},
+			__liveTableChosen() {
+				const { value, selectionStart, selectionEnd } = global.document.activeElement;
+				const line = view.state.doc.line(view.state.doc.lineAt(from).number + (this.at.row ? this.at.row + 1 : 0));
+				const cell = cellRangeInLine(line.text, this.at.col);
+				const [a, b] = chosenInCell(line.text.slice(cell.from, cell.to), value, selectionStart, selectionEnd);
+				return { from: line.from + cell.from + a, to: line.from + cell.from + b };
+			},
+		};
+		const callout = {
+			selector: ".cm-md-callout",
+			places: () => calloutPlaces(view.state.sliceDoc(from, to).split("\n")),
+			__liveCalloutFocus(pos: number, opts: any) {
+				if (pos < from || pos > to) return false;
+				const place = this.places().at(pos - from);
+				const end = this.places().at(opts.to - from);
+				const lines = drawn.split("\n");
+				const box = put(place.body ? new Box(lines.slice(1).map((each) => each.replace(/^> ?/, "")).join("\n"), "cm-callout-body-input", this) : new Line(lines[0]!.replace(/^> \[!\w+\] ?/, ""), "cm-callout-title-input", this));
+				box.setSelectionRange(place.at, end.at);
+				return true;
+			},
+			__liveCalloutChosen() {
+				const box = global.document.activeElement;
+				const body = box.kind === "cm-callout-body-input";
+				return { from: from + this.places().from(body, box.selectionStart), to: from + this.places().from(body, box.selectionEnd) };
+			},
+		};
+		const heard: ((e: any) => void)[] = [];
+		Object.assign(view, { plugin: () => null, posAtDOM: () => from, focus: () => (global.document.activeElement = text) });
+		Object.assign(view.dom, {
+			contains: () => true,
+			addEventListener: (_: string, run: any) => heard.push(run),
+			removeEventListener() {},
+			querySelectorAll: (selector: string) => (selector !== (drawn.startsWith(">") ? callout : table).selector ? [] : [drawn.startsWith(">") ? callout : table]),
+		});
+		(boxKeys as any).create(view);
+		view.focus();
+		view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: words, literal: true })) });
+		const box = () => (global.document.activeElement instanceof Box ? (global.document.activeElement as Box) : null);
+		const where = () => {
+			const { main } = view.state.selection;
+			const chosen = box() ? box()!.value.slice(box()!.selectionStart, box()!.selectionEnd) : view.state.sliceDoc(main.from, main.to);
+			return `${box() ? `${box()!.kind.slice(3)} ${box()!.selectionStart}` : `text ${main.from}`}: ${chosen}`;
+		};
+		return {
+			view,
+			box: () => box()!,
+			where,
+			leave: () => leaveTheBox(view),
+			/** The keyboard on the table itself, as with several cells marked. */
+			whole: () => put(new Whole("", "cm-md-table-card", table)),
+			open: (pos: number, end = pos) => (drawn.startsWith(">") ? callout.__liveCalloutFocus(pos, { to: end }) : table.__liveTableFocus(pos, { to: end })),
+			/** F3, as the page hears it: in a box the editor's own listener has it first, in the text its keys. */
+			async press(shiftKey = false) {
+				const e = { key: "F3", keyCode: 114, code: "F3", shiftKey, target: box(), kept: false, preventDefault() { this.kept = true; }, stopPropagation() {} };
+				if (box()) for (const run of heard) run(e);
+				else LIVE_COMMANDS[shiftKey ? "editor.action.previousMatchFindAction" : "editor.action.nextMatchFindAction"]!(view);
+				await Promise.resolve();
+				return where();
+			},
+			done: () => (names.forEach((name, i) => (global[name] = before[i])), (global.document.activeElement = active)),
+		};
 	};
-	const TABLE = "Words.\n\n| A | B |\n| --- | --- |\n| due | **due** or due |\n";
+	const TABLE = "| A | B |\n| --- | --- |\n| due | **due** \\| or due |";
 
-	test("the words chosen in a table's cell are what a find begun there looks for", async () => {
-		const { leaveTheBox } = await import("../src/view/editor/cmKeymap");
-		const from = TABLE.indexOf("due |\n");
-		const view = headless(liveState(TABLE, 0));
-		await withBox("due or due", [7, 10], { __liveTableChosen: () => ({ from, to: from + 3 }) }, () => leaveTheBox(view));
-		expect(view.state.selection.main).toMatchObject({ from, to: from + 3 });
+	test("the words chosen in a table's cell are what a find begun there looks for, and with none it begins at the caret", async () => {
+		const page = await drawnPage(`Words.\n\n${TABLE}\n`, "due", TABLE);
+		try {
+			const doc = page.view.state.doc.toString();
+			page.open(doc.lastIndexOf("due"), doc.lastIndexOf("due") + 3);
+			page.leave();
+			expect(page.view.state.selection.main).toMatchObject({ from: doc.lastIndexOf("due"), to: doc.lastIndexOf("due") + 3 });
+			page.open(doc.lastIndexOf("or"));
+			page.leave();
+			expect(page.view.state.selection.main).toMatchObject({ from: doc.lastIndexOf("or"), to: doc.lastIndexOf("or") });
+		} finally {
+			page.done();
+		}
+	});
+
+	test("with several cells of a table marked a find begins at the table", async () => {
+		const page = await drawnPage(`due\n\n${TABLE}\n`, "due", TABLE);
+		try {
+			page.whole();
+			expect(await page.press()).toBe("tbl-cell-input 0: due");
+			expect(page.view.state.selection.main.from).toBe(5 + TABLE.indexOf("due"));
+		} finally {
+			page.done();
+		}
 	});
 
 	test("the next match in a table that is drawn is chosen in its cell, with the find bar closed", async () => {
-		const view = headless(liveState(TABLE, 0, [search()]));
-		view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: "due" })) });
-		const opened: number[] = [];
-		Object.assign(view, { plugin: () => null });
-		Object.assign(view.dom, { contains: () => true, querySelectorAll: (selector: string) => (selector === ".cm-md-table-card" ? [{ __liveTableFocus: (at: number) => (opened.push(at), true) }] : []) });
-		await withBox("due or due", [0, 0], {}, async (box) => {
-			const seen: [number, string][] = [];
-			for (let i = 0; i < 3; i++) {
-				expect(LIVE_COMMANDS["editor.action.nextMatchFindAction"]!(view)).toBe(true);
-				await Promise.resolve();
-				seen.push([box.selectionStart, box.value.slice(box.selectionStart, box.selectionEnd)]);
-			}
-			const at = [...TABLE.matchAll(/due/g)].map((match) => match.index);
-			expect(opened).toEqual(at);
-			// The first is in a cell of its own; the others are the first and the second of theirs.
-			expect(seen).toEqual([[0, "due"], [0, "due"], [7, "due"]]);
-		});
+		const page = await drawnPage(`${TABLE}\n\ndue\n`, "due", TABLE);
+		try {
+			const seen = [await page.press(), await page.press(), await page.press(), await page.press(), await page.press()];
+			expect(seen).toEqual(["tbl-cell-input 0: due", "tbl-cell-input 2: due", "tbl-cell-input 13: due", `text ${TABLE.length + 2}: due`, "tbl-cell-input 0: due"]);
+			expect(await page.press(true)).toBe(`text ${TABLE.length + 2}: due`);
+			// What was typed over a match is not found again: the next one is.
+			await page.press();
+			Object.assign(page.box(), { value: "due_new", selectionStart: 7, selectionEnd: 7 });
+			page.view.dispatch({ changes: { from: TABLE.indexOf("due") + 3, insert: "_new" } });
+			expect(await page.press()).toBe("tbl-cell-input 2: due");
+		} finally {
+			page.done();
+		}
+	});
+
+	test("the next match in a callout goes from one to the next, through its title and its kind", async () => {
+		const CALLOUT = "> [!note] When due\n> due one, due\n>\n> a due";
+		const page = await drawnPage(`${CALLOUT}\n\ndue\n`, "due", CALLOUT);
+		try {
+			const seen: string[] = [];
+			for (let i = 0; i < 6; i++) seen.push(await page.press());
+			expect(seen).toEqual(["callout-title-input 5: due", "callout-body-input 0: due", "callout-body-input 9: due", "callout-body-input 16: due", `text ${CALLOUT.length + 2}: due`, "callout-title-input 5: due"]);
+			// What is chosen in its box by hand is what a find begun there looks for.
+			page.open(CALLOUT.indexOf("due one"));
+			page.box().setSelectionRange(4, 7);
+			page.leave();
+			expect(page.where()).toBe(`text ${CALLOUT.indexOf("one")}: one`);
+		} finally {
+			page.done();
+		}
+		// A match in the kind of the callout is in none of its boxes: the caret is beside it, and the next one is gone to.
+		const kind = await drawnPage(`${CALLOUT}\n\na note\n`, "note", CALLOUT);
+		try {
+			expect([await kind.press(), await kind.press()]).toEqual(["callout-title-input 0: ", `text ${CALLOUT.length + 4}: note`]);
+		} finally {
+			kind.done();
+		}
+	});
+
+	test("a match in the line under a table's header, or in a cell more than it has, does not hold the search", async () => {
+		const MORE = "| A | B |\n| --- | --- |\n| 1 | 2 | -- |";
+		const page = await drawnPage(`${MORE}\n\n-- end\n`, "--", MORE);
+		try {
+			const seen = [await page.press(), await page.press(), await page.press(), await page.press()];
+			// Nothing is chosen in the cell beside it, so that nothing is replaced there unseen.
+			expect(seen).toEqual(["tbl-cell-input 1: ", "tbl-cell-input 1: ", "tbl-cell-input 1: ", `text ${MORE.length + 2}: --`]);
+		} finally {
+			page.done();
+		}
+	});
+
+	test("where nothing is found from a cell, the keyboard stays in it, with what was chosen", async () => {
+		const page = await drawnPage(`${TABLE}\n`, "gone", TABLE);
+		try {
+			const doc = page.view.state.doc.toString();
+			page.open(doc.lastIndexOf("due"), doc.lastIndexOf("due") + 3);
+			expect(await page.press()).toBe("tbl-cell-input 13: due");
+		} finally {
+			page.done();
+		}
+	});
+
+	test("what is chosen is looked for as it stands, also two lines and a path with a letter t behind its backslash", async () => {
+		const { cmSearchTop } = await import("../src/view/editor/cmKeymap");
+		const facet = headless(liveState("- one\n- two C:\\temp", EditorSelection.single(2, 11), [cmSearchTop])) as any;
+		Object.assign(facet, { root: { activeElement: null } });
+		openSearchPanel(facet);
+		expect(getSearchQuery(facet.state)).toMatchObject({ search: "one\n- two", literal: true });
 	});
 
 	test("the keys run their commands in a document", () => {

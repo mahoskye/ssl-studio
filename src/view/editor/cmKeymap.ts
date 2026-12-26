@@ -33,8 +33,8 @@ import {
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
 import { findNext, findPrevious, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { cmFindPanel, openFind, sameMatch } from "./cmFindPanel";
-import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension } from "@codemirror/state";
+import { cmFindPanel, openFind } from "./cmFindPanel";
+import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, ViewPlugin, type Command, type KeyBinding } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
 import { findMarkdownCodeFences } from "../../shared/fencedFormat";
@@ -85,7 +85,7 @@ import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { showPanel } from "../panels/registry";
 import { canonical, folderForPath, notify, openLinePicker, state as appState, workspaceResetEpoch } from "../state";
-import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type HistoryFallback, type TableWidgetHost } from "./cmLiveShared";
+import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type CalloutWidgetHost, type HistoryFallback, type TableWidgetHost } from "./cmLiveShared";
 import { IMAGE_FILE_RE, saveImageAttachment } from "./imageResolve";
 import {
 	computeDuplicateLineOrSelection,
@@ -128,23 +128,24 @@ export const cmRedo: Command = (view) => {
  */
 const findEndsInTheCell = EditorView.updateListener.of((update) => {
 	if (!searchPanelOpen(update.startState) || searchPanelOpen(update.state)) return;
-	intoTheCell(update.view);
+	intoTheBox(update.view);
 });
 
-/** Opens the cell of a drawn table that the selection is in, with what is selected chosen in it. */
-function intoTheCell(view: EditorView) {
+/** The box a search ended in, what it held and what was selected in the text then. */
+const endedIn = new WeakMap<EditorView, { box: Element; value: string; from: number | null; to: number | null; match: SelectionRange }>();
+/** The box that has the keyboard: a cell of a drawn table, or the title or the text of a callout. */
+const boxInUse = () => {
+	const box = document.activeElement;
+	return (box instanceof HTMLTextAreaElement || box instanceof HTMLInputElement) && box.matches(BOXES) ? box : null;
+};
+
+/** Opens the box of a drawn table or callout that the selection is in, with what is selected chosen in it. */
+function intoTheBox(view: EditorView) {
 	const { from, to } = view.state.selection.main;
-	const words = view.state.sliceDoc(from, to);
-	// The match by its place among its like in the cell: the cell shows its text without the marks around it.
-	const line = view.state.doc.lineAt(from);
-	const cell = line.text.slice(0, from - line.from).replace(/^.*(?<!\\)\|/, "");
 	queueMicrotask(() => {
-		if (!view.dom.isConnected || !view.dom.contains(document.activeElement) || searchPanelOpen(view.state) || !focusLiveWidgetAt(view, from, { select: true })) return;
-		const box = document.activeElement;
-		if (!words || !(box instanceof HTMLTextAreaElement)) return;
-		// A callout's box holds all of its lines, and has the cursor before the match already.
-		const at = box.classList.contains("cm-tbl-cell-input") ? sameMatch(cell, words, box.value) : box.selectionStart;
-		if (at >= 0 && box.value.startsWith(words, at)) box.setSelectionRange(at, at + words.length);
+		if (!view.dom.isConnected || !view.dom.contains(document.activeElement) || searchPanelOpen(view.state) || !focusLiveWidgetAt(view, from, { to })) return;
+		const box = boxInUse();
+		if (box) endedIn.set(view, { box, value: box.value, from: box.selectionStart, to: box.selectionEnd, match: view.state.selection.main });
 	});
 }
 
@@ -154,45 +155,64 @@ function intoTheCell(view: EditorView) {
  */
 const stepTo = (step: Command): Command => (view) => {
 	const done = step(view);
-	if (done && !searchPanelOpen(view.state)) intoTheCell(view);
+	if (done && !searchPanelOpen(view.state)) intoTheBox(view);
 	return done;
 };
 
-/** Opens CodeMirror's search panel docked cleanly at the top of the Markdown page (matching VS Code & Obsidian). */
-export const cmSearchTop: Extension = [
-	search({ top: true, createPanel: cmFindPanel }),
-	findEndsInTheCell,
-	// The box of a table's cell, or of a callout, keeps every key to itself. A find ends in a cell, and the next one
-	// could not be begun there: what was typed to be looked for replaced what the cell said.
-	ViewPlugin.define((view) => {
-		const press = (e: KeyboardEvent) => {
-			if (e.isComposing || !(e.target instanceof HTMLElement) || !e.target.matches(BOXES) || !runScopeHandlers(view, e, IN_A_BOX)) return;
-			e.preventDefault();
-			e.stopPropagation();
-		};
-		view.dom.addEventListener("keydown", press, true);
-		return { destroy: () => view.dom.removeEventListener("keydown", press, true) };
-	}),
-];
-
 const BOXES = ".cm-tbl-cell-input, .cm-callout-body-input, .cm-callout-title-input";
+/** What holds such boxes. It has the keyboard itself with several cells marked, or after a click beside them. */
+const CARDS = ".cm-md-table-card, .cm-md-callout";
+const cardInUse = () => (document.activeElement instanceof HTMLElement ? document.activeElement.closest<TableWidgetHost & CalloutWidgetHost>(CARDS) : null);
 /** The name of the keys that work in such a box. */
 const IN_A_BOX = "box";
 
-/** Goes from such a box into the text, with the words that were chosen in it chosen there. */
+/** The keys of finding, taken from a drawn table or callout and its boxes before they have them. */
+export const boxKeys = ViewPlugin.define((view) => {
+	const press = (e: KeyboardEvent) => {
+		if (e.isComposing || !(e.target instanceof HTMLElement) || !e.target.closest(CARDS) || !runScopeHandlers(view, e, IN_A_BOX)) return;
+		e.preventDefault();
+		e.stopPropagation();
+	};
+	view.dom.addEventListener("keydown", press, true);
+	return { destroy: () => view.dom.removeEventListener("keydown", press, true) };
+});
+
+/** Opens CodeMirror's search panel docked cleanly at the top of the Markdown page (matching VS Code & Obsidian). */
+export const cmSearchTop: Extension = [
+	// What is chosen is looked for as it stands. Else a line's end was written `\n` in the box and `\t` in a path was a
+	// tab, until a switch was pressed: then nothing was found.
+	search({ top: true, literal: true, createPanel: cmFindPanel }),
+	findEndsInTheCell,
+	// The box of a table's cell, or of a callout, keeps every key to itself. A find ends in a cell, and the next one
+	// could not be begun there: what was typed to be looked for replaced what the cell said.
+	boxKeys,
+];
+
+/** Goes from such a box into the text, with the words that were chosen in it chosen there; from the table or callout itself to its beginning. */
 export function leaveTheBox(view: EditorView) {
-	const box = document.activeElement;
-	if (!(box instanceof HTMLTextAreaElement || box instanceof HTMLInputElement) || !box.matches(BOXES)) return;
-	const card = box.closest<TableWidgetHost>(".cm-md-table-card");
-	const callout = box.closest<HTMLElement>(".cm-md-callout");
-	const words = box.value.slice(box.selectionStart ?? 0, box.selectionEnd ?? 0);
-	const start = callout ? view.posAtDOM(callout) : view.state.selection.main.from;
-	const chosen = card?.__liveTableChosen?.();
-	// What was typed in the box is written into the text as the box is left.
+	const card = cardInUse();
+	if (!card) return;
+	const box = boxInUse();
+	const was = endedIn.get(view);
+	const { main } = view.state.selection;
+	// Nothing was done in it since a search ended there: the match itself is gone on from. The box may not hold it (a
+	// `[!note]`, the line under a table's header), and the same match was found for ever.
+	const untouched = was && was.box === box && was.value === box.value && was.from === box.selectionStart && was.to === box.selectionEnd && was.match.eq(main);
+	const start = box ? null : view.posAtDOM(card);
+	const chosen = start !== null ? { from: start, to: start } : untouched ? main : (card.__liveTableChosen?.() ?? card.__liveCalloutChosen?.() ?? main);
+	// What was typed in the box is written into the text as the box is left, without empty lines at its end.
 	view.focus();
-	const at = words ? view.state.sliceDoc(start).indexOf(words) : -1;
-	const { from, to } = chosen ?? { from: start + Math.max(0, at), to: start + (at < 0 ? 0 : at + words.length) };
-	view.dispatch({ selection: { anchor: from, head: to } });
+	const { length } = view.state.doc;
+	view.dispatch({ selection: { anchor: Math.min(chosen.from, length), head: Math.min(chosen.to, length) } });
+}
+
+/** Runs a command that finds, begun in such a box. Where there is nothing to be found the keyboard goes back into the box. */
+function fromTheBox(view: EditorView, run: Command): boolean {
+	leaveTheBox(view);
+	const done = run(view);
+	// Left in the text of a drawn table, what is chosen there is out of sight, and the next letter replaced it.
+	if (!done && !searchPanelOpen(view.state)) intoTheBox(view);
+	return done;
 }
 
 /** Applies an Obsidian inline marker toggle (`**`, `*`, `~~`, `` ` ``, `==`) to every selection range, deduplicating overlapping spans. */
@@ -1352,7 +1372,7 @@ export function liveKeyBindings(keys: Readonly<Record<string, string>>): KeyBind
 		if (!key || !run) continue;
 		const finds = FINDING.has(id);
 		bindings.push({ key, run, preventDefault: true, ...(finds ? { scope: "editor search-panel" } : {}) });
-		if (finds) bindings.push({ key, run: (view) => (leaveTheBox(view), run(view)), preventDefault: true, scope: IN_A_BOX });
+		if (finds) bindings.push({ key, run: (view) => fromTheBox(view, run), preventDefault: true, scope: IN_A_BOX });
 	}
 	return bindings;
 }

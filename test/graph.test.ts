@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { procId, uncalledScripts, visible } from "../src/view/graph/model";
+import { procId, hasOwnBox, ticketSubgraphFilter, uncalledSaid, uncalledScripts, visible } from "../src/view/graph/model";
 import { assemble } from "./assembleGraph";
 
 const scripts = [
@@ -34,6 +34,33 @@ test("the scripts nobody calls: a test keeps none in use and is none itself, and
 	// One without a procedure has a box too.
 	const bare = assemble([{ path: "/w/Bare.ssl", bytes: 10, procedures: [] }], []);
 	expect([...visible(bare, { mode: "uncalled", depth: 1 }).nodes]).toEqual(["/w/Bare.ssl#"]);
+	expect(hasOwnBox(bare, "/w/Bare.ssl")).toBe(true);
+	expect([...ticketSubgraphFilter(bare, new Set(["/w/Bare.ssl"]), true)]).toEqual(["/w/Bare.ssl#"]);
+	// One whose procedures are drawn has none beside them, unless it calls something outside of them.
+	expect(hasOwnBox(g, "/w/Start.ssl")).toBe(false);
+	expect(hasOwnBox(assemble(["Start", "Used"].map(at), [from("Start", "Used", 40)]), "/w/Start.ssl")).toBe(true);
+	// Whether a script is a test is asked once for each, not for each call.
+	let asked = 0;
+	uncalledScripts(g, (path) => (asked++, isTest(path)));
+	expect(asked).toBeLessThanOrEqual(g.scripts.length);
+});
+
+test("over the scripts nobody calls stands how many there are, which are not listed, and only what is so", () => {
+	expect(uncalledSaid(1, 0, false)).toStartWith("1 script or data source is called by no other script by name.");
+	expect(uncalledSaid(4, 12, false)).toEndWith("look before you remove it. The 12 scripts in folders of tests are not listed.");
+	expect(uncalledSaid(0, 1, false)).toBe("Every script is called by another one. The one script in a folder of tests is not listed.");
+	// A ticket's scripts are not every script.
+	expect(uncalledSaid(0, 12, true)).toBe("Each of the scripts shown is called by another one.");
+});
+
+test("a script that was never saved is none of the project's", () => {
+	const loc = (uri: string) => ({ uri, range: { start: { line: 0, character: 0 }, end: { line: 5, character: 0 } } });
+	const saved = "file:///w/Due.ssl";
+	const nodes = ["untitled:Untitled-1", saved].map((id) => ({ id, kind: "script", name: "Due", location: loc(id) }));
+	const edges = [{ from: "untitled:Untitled-1", to: saved, kind: "ExecFunction", resolved: true, location: loc("untitled:Untitled-1") }];
+	const g = fromCallGraph({ nodes, edges } as any, (uri) => uri.replace(/^(file:\/\/|untitled:)/, ""));
+	expect(g.scripts.map(({ path }) => path)).toEqual(["/w/Due.ssl"]);
+	expect(uncalledScripts(g, () => false).map(({ path }) => path)).toEqual(["/w/Due.ssl"]);
 });
 
 test("filters", () => {

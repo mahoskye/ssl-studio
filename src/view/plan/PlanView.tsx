@@ -4151,7 +4151,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 												const d = routeDrag();
 												const draggingThis = d && d.from === line.from && d.to === line.to ? d : null;
 												const r = draggingThis ? { ...(line.route ?? {}), [draggingThis.key]: draggingThis.curDelta } : line.route;
-												return edgeHandles(line.basePoints, line.points, r, line.shown ? [line.at, line.mid] : [line.mid]).map((h) => ({ line, h, active: draggingThis?.key === h.key }));
+												return edgeHandles(line.basePoints, line.points, r, line.shown ? [line.at, line.mid] : [line.mid], line.shown ? line.at : undefined).map((h) => ({ line, h, active: draggingThis?.key === h.key }));
 											};
 											return (
 												<g class="plan-edge-handles">

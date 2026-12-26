@@ -7,7 +7,7 @@ import type { EditorView } from "@codemirror/view";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { linkWritten } from "../../shared/docLinks";
-import { insertLinkEdit, toggleCheckboxLines, toggleInlineWrap } from "../../shared/markdownEdit";
+import { insertLinkEdit, linesWithoutTasks, toggleCheckboxLines, toggleInlineWrap } from "../../shared/markdownEdit";
 import { docByName } from "../../shared/namedLinks";
 import { dirName, relativePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
@@ -95,8 +95,8 @@ export const rawEditBlockField = StateField.define<{ from: number; to: number } 
 });
 
 export type TableWidgetHost = HTMLDivElement & {
-	__liveTableFocus?: (pos: number, opts?: { select?: boolean }) => boolean;
-	/** Where in the document the words stand that are chosen in the cell being edited; its beginning when none are. */
+	__liveTableFocus?: (pos: number, opts?: { select?: boolean; to?: number }) => boolean;
+	/** Where in the document the words stand that are chosen in the cell being edited, or its caret when none are. */
 	__liveTableChosen?: () => { from: number; to: number } | null;
 };
 
@@ -112,14 +112,17 @@ export function searchStateSig(state: EditorState): string {
 }
 
 export type CalloutWidgetHost = HTMLDivElement & {
-	__liveCalloutFocus?: (pos: number, opts?: { suppressEnter?: boolean }) => boolean;
+	__liveCalloutFocus?: (pos: number, opts?: { suppressEnter?: boolean; to?: number }) => boolean;
+	/** The same of its title and its text, whichever has the keyboard. */
+	__liveCalloutChosen?: () => { from: number; to: number } | null;
 };
 
 /**
  * If document offset `pos` falls inside a rendered interactive Table or Callout widget in `view`,
- * opens and focuses that exact table cell or callout title/body editor in place.
+ * opens and focuses that exact table cell or callout title/body editor in place. With `to`, what stands from `pos`
+ * to there is chosen in it, or the caret is at `pos` when the box does not hold all of it.
  */
-export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select?: boolean; suppressEnter?: boolean }): boolean {
+export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select?: boolean; suppressEnter?: boolean; to?: number }): boolean {
 	if (view.state.facet(readOnlyModeFacet)) return false;
 	const tables = view.dom.querySelectorAll<TableWidgetHost>(".cm-md-table-card");
 	for (const el of tables) {
@@ -168,7 +171,9 @@ export function applyMarkdownFormatToTextarea(el: HTMLTextAreaElement, actionId:
 		const lineEndRaw = val.indexOf("\n", end);
 		const lineEnd = lineEndRaw < 0 ? val.length : lineEndRaw;
 		const chunk = val.slice(lineStart, lineEnd);
-		const nextChunk = toggleCheckboxLines(chunk.split("\n")).join("\n");
+		const without = linesWithoutTasks(val);
+		const first = val.slice(0, lineStart).split("\n").length;
+		const nextChunk = toggleCheckboxLines(chunk.split("\n"), (at) => without(first + at)).join("\n");
 		const delta = nextChunk.length - chunk.length;
 		el.setRangeText(nextChunk, lineStart, lineEnd, "end");
 		if (start === end) el.setSelectionRange(Math.max(lineStart, start + delta), Math.max(lineStart, start + delta));

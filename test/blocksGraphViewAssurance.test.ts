@@ -1160,6 +1160,13 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 		const graphSrc = readSrc("src/view/graph/GraphView.tsx");
 		expect(graphSrc).not.toContain('(e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f"');
 		expect(graphSrc).toContain('(e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f"');
+
+		// The scripts nobody calls: chosen in the bar, found without the tests, listed, and each with a box in the picture.
+		expect(graphSrc).toContain('<option value="uncalled">Scripts nobody calls</option>');
+		expect(graphSrc).toContain("visible(g, filter(), isTestScript)");
+		expect(graphSrc).toContain("return uncalledScripts(g, isTestScript).filter(");
+		expect(graphSrc).toMatch(/<Show when=\{uncalled\(\)\}>\s*\{\(found\) => \(\s*<ul class="graph-uncalled">\s*<For each=\{found\(\)\}>/);
+		expect(graphSrc).toContain("keep.nodes.has(`${s.path}#`) && hasOwnBox(g, s.path)");
 	});
 
 	test("[D5][KNOB-09][CTR-07][STATE-03] BlocksView clears module-level session caches via onWorkspaceFullReset even when unmounted across A->B->A or same-Primary [A,B]->[A,C]", async () => {

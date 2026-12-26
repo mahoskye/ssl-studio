@@ -14,7 +14,7 @@ import { pickLanguageMode } from "./editor/languagePicker";
 import { displayEditorKey, editorKeysOf, editorTakesKey, liveTakesKey, markdownKeysNow } from "./editor/editorKeys";
 import { installEditorEnterGuard } from "./editor/enterGuard";
 import { editorCommandLabel, isEditorCommand, LIVE_EDITOR_COMMANDS, sentenceCase } from "../shared/editorKeymap";
-import { activeLiveEditor, isInMarkdownTextEditor, saveMarkdownSyncAnchor } from "./editor/liveBridge";
+import { activeLiveEditor, isInMarkdownTextEditor, markdownBoxTakes, saveMarkdownSyncAnchor } from "./editor/liveBridge";
 import { linkWritten } from "../shared/docLinks";
 import { folderParts } from "../shared/docSections";
 import { canFormatNonSsl } from "../shared/format";
@@ -33,7 +33,7 @@ import { applyTextEdits } from "./lsp/edits";
 import { lspAnswering, session, sslFormatFailure } from "./lsp/session";
 import { symbols } from "./panels/Objects";
 import { symbolPath } from "./editor/regions";
-import { leaveReview } from "./editor/Review";
+import { leaveReview, otherFileInFront } from "./editor/Review";
 import { openStyleProfile } from "./StyleProfile";
 import { crowdedOut, layoutWasReset, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
 import { explorerDelete, explorerNewFile, explorerNewFolder, explorerMove, explorerRename, explorerRevealInFileManager, showExplorerAtOpenFile, showInExplorer } from "./panels/Explorer";
@@ -583,7 +583,7 @@ export const commands: Command[] = [
 	{ id: "copy-path", label: "Copy path", detail: "The open file's whole path", run: () => void copyPath("whole") },
 	{ id: "copy-relative-path", label: "Copy path in the project", detail: "The open file's relative path, from the project's folder", run: () => void copyPath("relative") },
 	{ id: "copy-file-name", label: "Copy file name", detail: "The open file's name, without its folder", run: () => void copyPath("name") },
-	{ id: "word-wrap", label: "Toggle word wrap", detail: "Long lines wrapped at the editor's edge, or not", run: () => (isMarkdown(activePath()) ? notify("The lines of a document are always wrapped.") : void switchSetting("wordWrap", !state.settings.wordWrap, (settings) => Boolean(settings.wordWrap))) },
+	{ id: "word-wrap", label: "Toggle word wrap", detail: "Long lines wrapped at the editor's edge, or not", run: () => (isMarkdown(otherFileInFront() ?? activePath()) ? notify("The lines of a document are always wrapped.") : void switchSetting("wordWrap", !state.settings.wordWrap, (settings) => Boolean(settings.wordWrap))) },
 	{ id: "live-preview", label: "Toggle Markdown live preview", detail: "A document drawn as it is written, or as its plain text", run: () => { const next = snapshot(state).settings.livePreview === false; syncLivePreviewMode(next); void switchSetting("livePreview", next, (settings) => settings.livePreview !== false).then((ok) => { if (!ok) syncLivePreviewMode(snapshot(state).settings.livePreview !== false); }); } },
 	{ id: "toggle-markdown-reading-highlight", label: "Toggle Markdown reading highlight", detail: "Subtly dim lines below the active cursor or mouse pointer in Markdown Live and Read views", run: () => void switchSetting("markdownReadingHighlight", state.settings.markdownReadingHighlight === false, (settings) => settings.markdownReadingHighlight !== false) },
 	{ id: "toggle-markdown-mode", label: "Toggle Markdown Live / Read view", detail: "Switch a Markdown note between Live Preview editing and Reading view", run: toggleMarkdownMode },
@@ -3704,10 +3704,10 @@ export function installKeys() {
 			// Markdown's own keys, as Settings has them, come before every other key while a document's text is
 			// edited, in either editor: Ctrl+B is bold there, and the side bar's key everywhere else (ADR 0041).
 			const inMarkdownText = isInMarkdownTextEditor(e.target, activeDoc()?.model.getLanguageId());
-			if (inMarkdownText) {
+			if (inMarkdownText || markdownBoxTakes(targetEl, "")) {
 				const markdown = markdownKeysNow();
 				const mdCmd = [...pressed, ...keyNamesByLetter(e, onMac)].map((name) => markdown[name]).find(Boolean);
-				if (mdCmd) {
+				if (mdCmd && (inMarkdownText || markdownBoxTakes(targetEl, mdCmd))) {
 					e.preventDefault();
 					e.stopPropagation();
 					runMarkdownEdit(mdCmd);

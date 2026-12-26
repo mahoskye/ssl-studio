@@ -402,6 +402,42 @@ export function cellValueForEdit(rawCell: string): string {
 		.replace(/\\\|/g, "|");
 }
 
+/**
+ * The place in a cell's own text `raw` of each place in the box it is edited in (see `cellValueForEdit`): a line break
+ * is one there and `<br>` here, a bar `|` there and `\\|` here.
+ */
+function cellPlaces(raw: string): number[] {
+	const places: number[] = [];
+	const longer = /<br\s*\/?>|\\\|/iy;
+	for (let at = 0; at < raw.length; ) {
+		places.push(at);
+		longer.lastIndex = at;
+		at += longer.exec(raw)?.[0].length ?? 1;
+	}
+	places.push(raw.length);
+	return places;
+}
+
+/**
+ * What to choose in a cell's box so that `from` to `to` of the cell's own text is chosen: only the caret when the cell
+ * ends before `to`, and null when `from` is not in it.
+ */
+export function chosenInBox(raw: string, from: number, to: number): [number, number] | null {
+	if (from < 0 || from > raw.length) return null;
+	const places = cellPlaces(raw);
+	const inBox = (at: number) => places.findLastIndex((place) => place <= at);
+	return [inBox(from), inBox(to <= raw.length ? to : from)];
+}
+
+/** The other way: where `start` to `end` of a box that says `value` is in the cell's own text, once that is written. */
+export function chosenInCell(raw: string, value: string, start: number, end: number): [number, number] {
+	const places = cellPlaces(raw);
+	// A cell is written without the blanks before its words.
+	const lead = /^[ \t]*/.exec(value)![0].length;
+	const inText = (at: number) => places[Math.max(0, Math.min(places.length - 1, at - lead))]!;
+	return [inText(start), inText(end)];
+}
+
 /** Serializes edited cell text safely back into a single GFM table cell (newlines → `<br>`, every unescaped `|` → `\|`, including inside inline code per GFM §4.10). */
 export function serializeTableCell(edited: string): string {
 	const singleLine = edited.replace(/\r\n/g, "\n").replace(/\n/g, "<br>").trim();

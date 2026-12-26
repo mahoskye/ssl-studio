@@ -221,7 +221,7 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-26` | What was not run | In the code, ticked | It goes into the answer: no comment says it, and no such point of a ticket is ticked. |
 | `2026-12-26` | A lone “/” | Was sent | It asks for the list of commands, and nothing of the agent. |
 | `2026-12-26` | Table in an answer | Wider than panel | Its cells wrap, and a name goes on to the next line after `/`, `.` or `_`. |
-| `2026-12-26` | Script to go by | Never sent | A new script is asked to look like one of the project's: its beginning goes along. |
+| `2026-12-26` | Script to go by | Never sent | A new script is asked to look like one of the project's. The turn says whose beginning went. |
 
 ---
 

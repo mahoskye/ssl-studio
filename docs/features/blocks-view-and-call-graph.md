@@ -148,7 +148,7 @@ Append-only log of changes from the initial design.
 | `2026-12-25` | Keyboard in graph | Nowhere at first | The script it opens on has the keyboard, and has it again on coming back. |
 | `2026-12-25` | Tables of a script | Name of document | The table itself is named, where one document describes many. |
 | `2026-12-26` | Nobody calls it | Not to be asked | “Scripts nobody calls” shows them in the picture and as a list (ADR 0099). |
-| `2026-12-26` | Tests of a project | The set folder | A folder called `Tests` holds tests too, wherever it stands. |
+| `2026-12-26` | Tests of a project | The set folder | Without settings, a folder called `Tests` holds tests too, also within the code. |
 
 ---
 

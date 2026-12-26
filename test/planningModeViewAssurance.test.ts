@@ -1052,6 +1052,11 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		expect(onAccept).toContain("sameText(currentDocText, original)");
 	});
 
+	test("[REQ-05] a press on the line of an arrow that is seen reaches the wider one beneath it, which chooses the arrow", () => {
+		expect(readSrc("src/view/plan/planCanvas.css")).toMatch(/\.plan-edge \.g-edge \{\s*pointer-events: none;/);
+		expect(readSrc("src/view/plan/PlanView.tsx")).toContain('class="plan-edge-hit" onClick={choose}');
+	});
+
 	test("[CTR-12] 27-theme WCAG AA (>=4.5:1) contrast across Planning Mode pills, active buttons & Test Builder badges (incl. Classic Light, Stone & Split Warm)", () => {
 		const css = readSrc("src/view/plan/planCanvas.css");
 		// Verify strong-fg contrast fixes in planCanvas.css

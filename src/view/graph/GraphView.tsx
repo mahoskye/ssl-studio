@@ -5,7 +5,7 @@
 // Click a procedure, or press F on it, to focus its neighbourhood;
 // double-click it, or press Enter, to open it. The same calls can be read as
 // a plain list.
-import { docs } from "../project";
+import { docs, isTestScript } from "../project";
 import { codeMatchesRef, docsGoverningFile, scriptsForTicket } from "../../shared/workContext";
 import { hasSchemaTables, referencedSchemaTables, referencedTableNames } from "../../shared/schemaIndex";
 import { searchableFileText } from "../lsp/facts";
@@ -35,7 +35,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { savePicture } from "./picture";
 import { graphHas, registerGraphBridge, setGraphFocusId, setGraphHas } from "./graphBridge";
 import { lspAnswering } from "../lsp/session";
-import { aroundFocus, buildImpactPickTargets, callList, choices, computeImpactAnalysis, formatImpactMarkdown, isTestScriptInWorkspace, resolveImpactSeedMode, sameStep, dirId, graphIdle, keptFolds, resolveWorkspaceDisplayPath, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, uncalledScripts, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactPickTarget, type ImpactReport, type ListedProc, relationOf, type Relation, type Uncalled } from "./model";
+import { aroundFocus, buildImpactPickTargets, callList, choices, computeImpactAnalysis, formatImpactMarkdown, hasOwnBox, resolveImpactSeedMode, sameStep, dirId, graphIdle, keptFolds, resolveWorkspaceDisplayPath, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, uncalledSaid, uncalledScripts, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactPickTarget, type ImpactReport, type ListedProc, relationOf, type Relation } from "./model";
 import { asksFirst, chosenKey, layoutGate, openedFoldedNote, openingFolds, openingSize, pictureSize, shownWords, sizeOf, unfoldQuestion, type Chosen, type PictureSize } from "./unfold";
 import { baseName, dirName, joinPath } from "../../shared/paths";
 import { submenuOrInline, type RowMenuEntry } from "../../shared/contextMenu";
@@ -648,10 +648,8 @@ export function GraphView() {
 		}
 
 		// Also include any workspace test scripts in the call graph that directly call a seed script.
-		const testFolder = (state.project?.tests || "tests").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
-		const openFolders = workspaceFolders();
 		for (const caller of base.upstream) {
-			if (testFolder && isTestScriptInWorkspace(caller.path, openFolders, testFolder)) {
+			if (isTestScript(caller.path)) {
 				testScriptSet.add(rel(caller.path).replace(/\\/g, "/"));
 			}
 		}
@@ -1030,13 +1028,11 @@ export function GraphView() {
 	const [unresolved, setUnresolved] = createSignal(recall(UNRESOLVED_KEY) !== "hidden");
 	/** Whether calls into and out of an open folder are gathered at its edge: a choice the view remembers. */
 	const [gathered, setGathered] = createSignal(recall(GATHER_KEY) !== "spread");
-	/** A test is started by a person: that one calls a script does not keep the script in use. */
-	const isTest = (path: string) => isTestScriptInWorkspace(path, workspaceFolders(), state.project?.tests || "tests");
 	const unresolvedCount = () => graph()?.nodes.filter((n) => n.kind === "unresolved").length ?? 0;
 	const shown = createMemo(() => {
 		const g = graph();
 		if (!g) return null;
-		let keep = visible(g, filter(), isTest);
+		let keep = visible(g, filter(), isTestScript);
 		if (ticketSubgraphOnly() && highlightedTicketPaths().size > 0 && filter().mode !== "around") {
 			const subIds = ticketSubgraphFilter(g, highlightedTicketPaths(), true);
 			const nodes = new Set([...keep.nodes].filter((id) => subIds.has(id)));
@@ -1177,7 +1173,7 @@ export function GraphView() {
 						return { id: foldId(s.path), width: Math.ceil(Math.max(measureBold(name) + (hasGov ? 34 : 0), measure(note))) + 46, height: FOLD_HEIGHT, labels: [{ text: name }] };
 					}
 					const procs = g.nodes.filter((n) => n.path === s.path && keep.nodes.has(n.id));
-					const top = keep.nodes.has(`${s.path}#`) && g.topLevel.includes(s.path);
+					const top = keep.nodes.has(`${s.path}#`) && hasOwnBox(g, s.path);
 					if (!procs.length && !top) return null;
 					const regions = [...new Set(procs.map((p) => p.region).filter(Boolean))] as string[];
 					const leaf = (p: (typeof procs)[number]) => ({ id: p.id, width: textWidth(p.name), height: 28, labels: [{ text: p.name }] });
@@ -2106,12 +2102,12 @@ export function GraphView() {
 		const keep = shown();
 		if (!g || !keep || filter().mode !== "uncalled") return null;
 		const there = new Set([...keep.nodes].map(scriptOf));
-		return uncalledScripts(g, isTest).filter(({ path }) => there.has(path));
+		return uncalledScripts(g, isTestScript).filter(({ path }) => there.has(path));
 	});
-	const uncalledSaid = (found: readonly Uncalled[]) =>
-		found.length
-			? `${plural(found.length, "script or data source is", "scripts and data sources are")} called by no other script by name. A form, the scheduler or a name put together while a script runs may still start one: look before you remove it.`
-			: "Every script is called by another one.";
+	const uncalledNote = () => {
+		const tests = graph()!.scripts.filter(({ path }) => isTestScript(path)).length;
+		return uncalledSaid(uncalled()!.length, tests, ticketSubgraphOnly() && highlightedTicketPaths().size > 0);
+	};
 	const list = createMemo(() => {
 		const g = graph();
 		const keep = shown();
@@ -2837,7 +2833,7 @@ export function GraphView() {
 				</Show>
 				<Show when={mode() === "list"}>
 					<div class="graph-list">
-						<p class="hint">{uncalled() ? uncalledSaid(uncalled()!) : around() ? "What calls the focus, and what it calls. A name opens the code; Focus moves the focus to that procedure." : "Each script, its callers, and what each calls, creates or inherits. A name opens the code; Focus shows only that procedure's callers and callees."}</p>
+						<p class="hint">{uncalled() ? uncalledNote() : around() ? "What calls the focus, and what it calls. A name opens the code; Focus moves the focus to that procedure." : "Each script, its callers, and what each calls, creates or inherits. A name opens the code; Focus shows only that procedure's callers and callees."}</p>
 						<Show when={around()}>
 							{(a) => {
 								const focusPath = () => scriptOf(filter().focus ?? "");

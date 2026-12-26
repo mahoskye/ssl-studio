@@ -544,7 +544,9 @@
 
 /* --- Edges & Branch Labels --------------------------------------------------- */
 
+/* The line that is seen lies over the wider one that is pressed: a press on it goes through. */
 .plan-edge .g-edge {
+	pointer-events: none;
 	opacity: 1;
 	stroke: color-mix(in srgb, var(--fg) 48%, var(--muted));
 	stroke-width: 1.6px;

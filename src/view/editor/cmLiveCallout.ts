@@ -18,6 +18,7 @@ import {
 	blockquoteEnter,
 	CALLOUT_PRESETS,
 	CALLOUT_SPECS,
+	calloutPlaces,
 	pasteUrlOverSelection,
 	serializeCalloutBlock,
 	type ParsedCallout,
@@ -914,6 +915,13 @@ export class CalloutWidget extends WidgetType {
 			}
 		};
 
+		const places = () => {
+			const { doc } = ctrl.view.state;
+			const lines: string[] = [];
+			for (let n = ctrl.startLine; n <= ctrl.endLine && n <= doc.lines; n++) lines.push(doc.line(n).text);
+			return calloutPlaces(lines, ctrl.linePrefix);
+		};
+
 		// Programmatic focus entrypoint (e.g. after inserting a callout from Palette, template, or Enter on header).
 		root.__liveCalloutFocus = (pos, opts) => {
 			if (ctrl.readMode) return false;
@@ -922,30 +930,32 @@ export class CalloutWidget extends WidgetType {
 			const doc = ctrl.view.state.doc;
 			const clamped = Math.min(pos, doc.length);
 			const line = doc.lineAt(clamped);
-			if (line.number === ctrl.startLine && ctrl.endLine === ctrl.startLine) {
+			const place = places().at(clamped - ctrl.from);
+			// The end of what is to be chosen, when the same box holds it.
+			const end = opts?.to === undefined || opts.to > ctrl.to ? place : places().at(opts.to - ctrl.from);
+			if (opts?.to !== undefined && !place.body) {
+				titleInput.focus();
+				titleInput.setSelectionRange(place.at, end.body ? place.at : end.at);
+			} else if (line.number === ctrl.startLine && ctrl.endLine === ctrl.startLine) {
 				titleInput.focus();
 				titleInput.select();
 			} else if (line.number === ctrl.startLine) {
 				titleInput.focus();
 				titleInput.setSelectionRange(titleInput.value.length, titleInput.value.length);
 			} else {
-				// Compute exact caret offset inside `ctrl.bodyMarkdown` corresponding to document offset `pos`.
-				const stripPrefix = (txt: string) => {
-					const rest = ctrl.linePrefix && txt.startsWith(ctrl.linePrefix) ? txt.slice(ctrl.linePrefix.length) : txt;
-					return rest.replace(/^[ \t]{0,3}>[ \t]?/, "");
-				};
-				let bodyOffset = 0;
-				for (let n = ctrl.startLine + 1; n < line.number && n <= doc.lines; n++) {
-					bodyOffset += stripPrefix(doc.line(n).text).length + 1;
-				}
-				const rest = ctrl.linePrefix && line.text.startsWith(ctrl.linePrefix) ? line.text.slice(ctrl.linePrefix.length) : line.text;
-				const leadRemoved = line.text.length - rest.length;
-				const prefixMatch = /^[ \t]{0,3}>[ \t]?/.exec(rest);
-				const colInBody = Math.max(0, clamped - line.from - leadRemoved - (prefixMatch?.[0].length ?? 0));
-				ctrl.openBodyEditor({ cursorOffset: bodyOffset + colInBody });
+				ctrl.openBodyEditor({ cursorOffset: place.at });
+				if (opts?.to !== undefined) ctrl.bodyTextarea?.setSelectionRange(place.at, end.at);
 			}
 			root.scrollIntoView({ block: "nearest" });
 			return true;
+		};
+
+		root.__liveCalloutChosen = () => {
+			const body = document.activeElement === ctrl.bodyTextarea;
+			const box = body ? ctrl.bodyTextarea : document.activeElement === titleInput ? titleInput : null;
+			if (!box) return null;
+			const of = places();
+			return { from: ctrl.from + of.from(body, box.selectionStart ?? 0), to: ctrl.from + of.from(body, box.selectionEnd ?? 0) };
 		};
 
 		// --- Header interactions ---

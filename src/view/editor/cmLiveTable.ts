@@ -14,6 +14,8 @@ import { pasteUrlOverSelection } from "../../shared/markdownEdit";
 import {
 	cellRangeInLine,
 	cellValueForEdit,
+	chosenInBox,
+	chosenInCell,
 	deleteTableColumn,
 	deleteTableRow,
 	docLineToTableRow,
@@ -43,7 +45,6 @@ import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, setState, state as appState, workspaceKey, workspaceResetEpoch } from "../state";
 import { createWithText } from "../templater";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
-import { sameMatch } from "./cmFindPanel";
 import {
 	followRenderedAnchor,
 	historyFallbackFacet,
@@ -1275,6 +1276,11 @@ export class TableWidget extends WidgetType {
 			const row = Math.max(0, Math.min(ctrl.table.rows.length - 1, rawRow));
 			const col = locateTableCell(line.text, pos - line.from, ctrl.table.alignments.length, ctrl.table.prefix);
 			ctrl.openCell(row, col, { select: opts?.select, atEnd: !opts?.select });
+			const cell = cellRangeInLine(line.text, col, ctrl.table.prefix);
+			// The line under the header, and what a row has more than the header, are in no cell: the caret stays at the end of
+			// the one beside it.
+			const chosen = opts?.to === undefined || rawRow < 0 ? null : chosenInBox(line.text.slice(cell.from, cell.to), pos - line.from - cell.from, opts.to - line.from - cell.from);
+			if (chosen) ctrl.activeTextarea?.setSelectionRange(...chosen);
 			findCellEl(row, col)?.scrollIntoView({ block: "nearest", inline: "nearest" });
 			return true;
 		};
@@ -1283,17 +1289,15 @@ export class TableWidget extends WidgetType {
 			const box = ctrl.activeTextarea;
 			if (!ctrl.activeCell || !box || !ctrl.table) return null;
 			const { row, col } = ctrl.activeCell;
-			const words = box.value.slice(box.selectionStart, box.selectionEnd);
-			const before = box.value.slice(0, box.selectionStart);
+			const { value, selectionStart, selectionEnd } = box;
 			commitActiveCell();
 			const { doc } = ctrl.view.state;
 			const number = doc.lineAt(Math.min(ctrl.from, doc.length)).number + (row === 0 ? 0 : row + 1);
 			if (number > doc.lines) return null;
 			const line = doc.line(number);
 			const cell = cellRangeInLine(line.text, col, ctrl.table.prefix);
-			const at = words ? sameMatch(before, words, line.text.slice(cell.from, cell.to)) : -1;
-			const from = line.from + cell.from + Math.max(0, at);
-			return { from, to: at < 0 ? from : from + words.length };
+			const [from, to] = chosenInCell(line.text.slice(cell.from, cell.to), value, selectionStart, selectionEnd);
+			return { from: line.from + cell.from + from, to: line.from + cell.from + to };
 		};
 
 		// Keep clicks on the table card chrome/bars from bubbling to CM6.

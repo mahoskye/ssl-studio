@@ -469,12 +469,12 @@ describe("tabs.ts — tabLabels root-level duplicate handling", () => {
 
 	test("a hundred tabs are named by asking for the folders once, and not each against every other", () => {
 		let asked = 0;
-		const folder = { path: "/work", name: "work", primary: true };
-		const workspace = { root: "/work", name: "work", get folders() { return asked++, [folder]; } } as any;
+		const folders = [{ path: "/work", name: "work", primary: true }, { path: "/shared", name: "shared" }];
+		const workspace = { root: "/work", name: "work", get folders() { return asked++, folders; } } as any;
 		const tabs = Array.from({ length: 100 }, (_, i) => `/work/src/${i % 2 ? "a" : "b"}/File${i >> 1}.ssl`);
 		const labels = tabLabels(tabs, workspace);
 		expect(new Set(labels.values()).size).toBe(100);
-		expect(labels.get(tabs[1]!)).toContain("File0.ssl · ");
+		expect(labels.get(tabs[1]!)).toBe("File0.ssl · work/a");
 		expect(asked).toBeLessThan(10);
 	});
 

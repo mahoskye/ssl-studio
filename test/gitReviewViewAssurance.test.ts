@@ -1686,6 +1686,10 @@ describe("27-theme WCAG AA contrast sweep, XSS guard & panel/StatusBar contracts
 		const statusSrc = readSrc("src/view/StatusBar.tsx");
 		expect(statusSrc).toContain("if (hit?.status) return hit;");
 		expect(statusSrc).toContain("total changed");
+		// What is said aloud: that a merge is not finished, and how many files a button of a chosen row works on.
+		expect(statusSrc).toContain("behind` : \"\"}${stepUnderWay(activeSt())}, ");
+		expect(gitSrc).toContain('aria-label={`${props.staged ? "Unstage" : "Stage"} ${chosenSaid(name(), many())}`}');
+		expect(gitSrc).toContain('"Discard the changes to"} ${chosenSaid(name(), many())}`}');
 	});
 
 	test("[REQ-15][CTR-10][REQ-06][ERR-08][REQ-03][ERR-01][REQ-07][REQ-19] Pass 1 QA D1/D2/D5/D6 ratchets: narrow Rendered MD stacking, unfiltered discardMany, staged submodule showChange & error-gated Init CTA", async () => {
