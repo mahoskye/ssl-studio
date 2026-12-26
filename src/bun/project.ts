@@ -1077,6 +1077,7 @@ function snippet(text: string): Pick<DocFile, "title" | "summary" | "untouched">
 const SCHEMA_FILE_RE = /\.(md|markdown|sql|ddl|pks|pkb|ds|json|xml|xsd|wsdl|yaml|yml|hl7|astm|edi|avsc|proto|csv|tsv|tab|txt)$/i;
 const KNOWLEDGE_FILE_RE = /\.(md|markdown|sql|ssl|srvscr|ds|txt|json|toml|csv|tsv|tab)$/i;
 const REGISTRY_DOC_RE = /\.(md|markdown|csv|tsv|tab)$/i;
+const TABLE = /\.(csv|tsv|tab)$/i;
 const PLAN_DOC_RE = /\.(plan\.json|md)$/i;
 
 /** Bounded Levenshtein edit distance (returns `maxDist + 1` as soon as distance exceeds `maxDist`). */
@@ -1394,8 +1395,10 @@ export async function listDocs(
 	}
 	// The registries: tables of values, each row with how far it has come.
 	const knownTickets = new Set(list.flatMap((file) => (file.group === "tickets" && file.ticket ? [file.ticket.toLowerCase()] : [])));
-	for (const path of under(area("registries"), REGISTRY_DOC_RE)) {
-		const name = relative(area("registries"), path);
+	const ownRegistries = registryFolders(root, project).flatMap((folder) => under(join(root, folder), TABLE).map((path) => ({ path, folder })));
+	for (const { path, folder } of [...under(area("registries"), REGISTRY_DOC_RE).map((path) => ({ path, folder: "" })), ...ownRegistries]) {
+		const name = relative(folder ? join(root, folder) : area("registries"), path);
+		const outside = folder ? { outside: folder } : {};
 		if (MARKDOWN.test(path)) {
 			const summary = await loadMdSummary(path);
 			if (!summary) continue;
@@ -1414,7 +1417,7 @@ export async function listDocs(
 			continue;
 		}
 		if (size > REGISTRY_BYTES) {
-			list.push({ path, name, group: "registries", exists: true, problems: ["It is too large to read here."] });
+			list.push({ path, name, group: "registries", exists: true, ...outside, problems: ["It is too large to read here."] });
 			continue;
 		}
 		const table = await cachedParseCsv(path, csvStamp);
@@ -1426,6 +1429,7 @@ export async function listDocs(
 			name,
 			group: "registries",
 			exists: true,
+			...outside,
 			mtime: Math.round(mtimeMs),
 			rows: table.rows.length,
 			tally: tally(table) ?? undefined,
@@ -1889,6 +1893,49 @@ async function writeNewFileAtomic(targetPath: string, content: string): Promise<
  * `dryRun` nothing is written: the answer is what would be, for the user to
  * see before agreeing.
  */
+/** The folders directly in one, by name; none where it cannot be read. */
+function foldersIn(dir: string): string[] {
+	try {
+		return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() && !entry.name.startsWith(".") ? [entry.name] : [])).sort();
+	} catch {
+		return [];
+	}
+}
+
+/** Where a project keeps registries of its own, from the root: a folder of that name at its top or in its docs folder, beside the one this app makes. */
+export function registryFolders(root: string, project: Pick<Project, "docs">): string[] {
+	const docs = project.docs.split(/[\\/]/).filter((part) => part && part !== ".").join("/");
+	const usual = foldForRoot(root, resolve(root, docs, DOC_FOLDERS.registries));
+	return [...new Set(["", docs])]
+		.flatMap((at) => foldersIn(join(root, at)).filter((name) => /^regist(?:ry|ries)$/i.test(name)).map((name) => (at ? `${at}/${name}` : name)))
+		.filter((folder) => foldForRoot(root, resolve(root, folder)) !== usual);
+}
+
+/** Where the decisions of a project are that keeps them in a folder of its own: "" where it has none. */
+function ownDecisions(root: string, project: Project): string {
+	const name = foldersIn(join(root, project.docs)).find((folder) => /^(?:decisions|adrs?)$/i.test(folder));
+	return name ? join(project.docs, name).split(sep).join("/") : "";
+}
+
+/**
+ * The folders of a project that is set up here, as they are in it: tests in `src/Tests` stay there, and no second folder
+ * is made for them. What is not found has its usual name.
+ */
+function foldersThere(root: string): Partial<Pick<Project, "docs" | "schema" | "tests" | "code">> {
+	const top = foldersIn(root);
+	const named = (folders: readonly string[], ...names: string[]) => names.map((name) => folders.find((folder) => folder.toLowerCase() === name)).find(Boolean);
+	const scripts = new WorkspaceFiles(root).files().filter((path) => SCRIPT.test(path)).map((path) => relative(root, path).split(sep));
+	const docs = named(top, "docs", "doc", "documentation");
+	const schema = named(top, "schema");
+	const isTests = /^(?:unit ?)?tests?$/i;
+	// One folder with all of the scripts is the code's; scripts in several, or at the top, are the project's own folder.
+	const heads = [...new Set(scripts.map((parts) => (parts.length > 1 ? parts[0]! : ".")))].filter((head) => !isTests.test(head) && head !== docs && head !== schema);
+	const code = named(top, "src") ?? (heads.length === 1 ? heads[0] : heads.length ? "." : undefined);
+	const under = code && code !== "." ? foldersIn(join(root, code)).find((folder) => isTests.test(folder)) : undefined;
+	const tests = top.find((folder) => isTests.test(folder)) ?? (under && `${code}/${under}`);
+	return { ...(docs ? { docs } : {}), ...(schema ? { schema } : {}), ...(code ? { code } : {}), ...(tests ? { tests } : {}) };
+}
+
 export async function setupProject(
 	root: string,
 	dryRun = false,
@@ -1900,6 +1947,7 @@ export async function setupProject(
 ): Promise<string[]> {
 	const project = await readProject(root);
 	if (options?.isCancelled?.()) return [];
+	if (!project.configured) Object.assign(project, foldersThere(root));
 	const resolvedRoot = resolve(root);
 	let realRoot = resolvedRoot;
 	try {
@@ -1914,9 +1962,7 @@ export async function setupProject(
 	const want = (path: string, content: string) => {
 		if (!existsSync(path)) plan.push([path, content]);
 	};
-	want(project.path, projectToml(project.name));
-	if (!found(root, "README.md")) want(join(root, "README.md"), readme(project));
-	if (!found(root, "AGENTS.md")) want(join(root, "AGENTS.md"), agents(project));
+	want(project.path, projectToml(project.name, project));
 	// A folder that is already there is left as it is, also one that is a link to a folder somewhere else: nothing is
 	// written in it. A new one starts as its catalog, which says what the folder is for and lists what comes to be
 	// in it: nothing is written once and left to go stale.
@@ -1936,6 +1982,10 @@ export async function setupProject(
 	if (!scripts) start(project.code, "code");
 	// Tests kept in the code's own folder: the folder is the code's, whichever of the two makes it.
 	start(project.tests, foldForRoot(root, resolve(root, project.tests)) === foldForRoot(root, resolve(root, project.code)) ? "code" : "tests");
+	// Written last, since they name what is there and what is made with them, and nothing else.
+	const there = (dir: string) => existsSync(join(root, dir)) || plan.some(([path]) => isUnderDir(root, path, join(root, dir)));
+	if (!found(root, "README.md")) want(join(root, "README.md"), readme(project, there));
+	if (!found(root, "AGENTS.md")) want(join(root, "AGENTS.md"), agents(project, there, { registries: registryFolders(root, project).filter((folder) => new WorkspaceFiles(root).files(join(root, folder)).some((path) => TABLE.test(path))), decisions: ownDecisions(root, project) }));
 	// Two areas in one folder ask for the same catalog: the first asked for is the one written.
 	const targets = plan.filter(([path], i) => {
 		const key = foldForRoot(root, resolve(path));
@@ -2056,7 +2106,20 @@ export async function undoSetup(
 	return { removed, kept };
 }
 
-export const projectToml = (name: string) => `# SSL Studio project settings. Edit this file by hand: the IDE reads it and
+const tomlFolder = (key: string, value: string, about: string, wide: number) => `${`${key} = ${JSON.stringify(value)}`.padEnd(wide)}  # ${about}`;
+type Folders = Pick<Project, "docs" | "schema" | "tests" | "code">;
+const folderLines = ({ docs, schema, tests, code }: Folders) => {
+	const lines = [
+		["docs", docs, "notes and decisions; the Docs panel lists the Markdown here"],
+		["schema", schema, "what the data looks like: tables, messages, file layouts"],
+		["tests", tests, "test scripts and what they need"],
+		["code", code, 'the scripts and data sources ("." when they are at the root)'],
+	] as const;
+	const wide = Math.max(...lines.map(([key, value]) => `${key} = ${JSON.stringify(value)}`.length));
+	return lines.map(([key, value, about]) => tomlFolder(key, value, about, wide)).join("\n");
+};
+
+export const projectToml = (name: string, folders: Folders = { docs: "docs", schema: "schema", tests: "tests", code: "src" }) => `# SSL Studio project settings. Edit this file by hand: the IDE reads it and
 # never rewrites it. What is chosen in Settings for this project is in settings.json.
 
 [project]
@@ -2066,10 +2129,7 @@ description = ""
 [folders]
 # Where things are, relative to this project. Plans and tidy notes are always
 # in design/.
-docs = "docs"      # notes and decisions; the Docs panel lists the Markdown here
-schema = "schema"  # what the data looks like: tables, messages, file layouts
-tests = "tests"    # test scripts and what they need
-code = "src"       # the scripts and data sources ("." when they are at the root)
+${folderLines(folders)}
 
 [agent]
 # The model for new agent sessions in this project, as "provider/model".
@@ -2081,7 +2141,13 @@ code = "src"       # the scripts and data sources ("." when they are at the root
 # preset = "house"
 `;
 
-export const readme = (project: Project) => `# ${project.name}
+/** A folder as it is named in a document: the project's own folder, "." in its settings, in words. */
+const folderNamed = (folder: string) => (folder.split(/[\\/]/).some((part) => part && part !== ".") ? `\`${folder}/\`` : "This folder itself");
+/** The lines of a template that name a folder, for those that are there. */
+const linesFor = (lines: readonly (readonly [folder: string, line: string])[], there: (folder: string) => boolean) => lines.flatMap(([folder, line]) => (there(folder) ? [line] : [])).join("\n");
+const ALL_THERE = () => true;
+
+export const readme = (project: Project, there: (folder: string) => boolean = ALL_THERE) => `# ${project.name}
 
 ${PLACEHOLDER["README.md"]}
 
@@ -2089,18 +2155,65 @@ ${PLACEHOLDER["README.md"]}
 
 | Folder | What it holds |
 | --- | --- |
-| \`${project.code}/\` | Scripts and data sources |
-| \`${project.docs}/\` | Notes, tickets, specs, the knowledge base, registries |
-| \`${project.schema}/\` | What the data looks like: tables, messages, file layouts |
-| \`${project.tests}/\` | Test scripts and what they need |
-| \`${project.plans}/\` | Plans (\`*.plan.json\`) and tidy notes |
+${linesFor(
+	[
+		[project.code, `| ${folderNamed(project.code)} | Scripts and data sources |`],
+		[project.docs, `| ${folderNamed(project.docs)} | Notes, tickets, specs, the knowledge base, registries |`],
+		[project.schema, `| ${folderNamed(project.schema)} | What the data looks like: tables, messages, file layouts |`],
+		[project.tests, `| ${folderNamed(project.tests)} | Test scripts and what they need |`],
+		[project.plans, `| ${folderNamed(project.plans)} | Plans (\`*.plan.json\`) and tidy notes |`],
+	],
+	there,
+)}
 
 ## Working on it
 
 Open this folder in SSL Studio. The Docs panel lists this file, \`AGENTS.md\` and everything under \`${project.docs}/\` and \`${project.schema}/\`: the tickets the work comes from with their specs, the knowledge base, and the registries, each folder with its catalog (\`INDEX.md\`).
 `;
 
-export const agents = (project: Project) => `# Instructions for agents working on ${project.name}
+/**
+ * Where things are, for an agent: the folders that are there, by name. Those this app makes with the first document of
+ * a kind are named as such, so that nobody looks for a file in one that is not there yet.
+ */
+function agentPlaces(project: Project, there: (folder: string) => boolean, own: { registries?: readonly string[]; decisions?: string }): string {
+	const working = (
+		[
+			["tickets", "the tickets that drive the work. Read the ticket before starting on it.", "tickets"],
+			["specs", "what is to be built, written from the tickets.", "what is to be built"],
+			["knowledge", "decisions, questions, snippets, prompts and notes. Look here before deciding again; write a question here when something is not known.", "decisions, and questions when something is not known"],
+			["registries", "tables of the settings, files and database objects a migration must carry across.", "tables a migration is checked against"],
+		] as const
+	).map(([area, line, short]) => [`${project.docs}/${DOC_FOLDERS[area]}`, line, short] as const);
+	const later = [...working, [project.plans, "", "plans"] as const].filter(([folder]) => !there(folder)).map(([folder, , short]) => `  - \`${folder}/\`: ${short}`);
+	const lines = [
+		linesFor(
+			[
+				[project.code, `- ${folderNamed(project.code)}: scripts and data sources.`],
+				[project.tests, `- ${folderNamed(project.tests)}: test scripts and what they need.`],
+				[project.docs, `- ${folderNamed(project.docs)}: notes and decisions.`],
+				...working.map(([folder, line]) => [folder, `- \`${folder}/\`: ${line}`] as const),
+			],
+			there,
+		),
+		own.decisions ? `- \`${own.decisions}/\`: what was decided, one decision in a file. Look here before deciding again.` : "",
+		...(own.registries ?? []).map((folder) => `- \`${folder}/\`: the project's registries, as tables (CSV).`),
+		linesFor(
+			[
+				[
+					project.schema,
+					`- ${folderNamed(project.schema)}: what the project's data looks like: the tables it reads and writes, the messages it exchanges with other systems and the files it reads or writes. Check a table there before writing SQL for it.`,
+				],
+				[project.plans, `- ${folderNamed(project.plans)}: plans and tidy notes.`],
+			],
+			there,
+		),
+		later.length ? `- Made with the first document of their kind, so they may not be there yet:\n${later.join("\n")}` : "",
+		"- An `INDEX.md` in a folder, where it has one, is its catalog. Find a document or a file there, and do not edit the list between its markers.",
+	];
+	return lines.filter(Boolean).join("\n");
+}
+
+export const agents = (project: Project, there: (folder: string) => boolean = ALL_THERE, own: { registries?: readonly string[]; decisions?: string } = {}) => `# Instructions for agents working on ${project.name}
 
 Agents read this file before they work in this project. Keep it short and specific to this project.
 
@@ -2136,16 +2249,7 @@ ${PLACEHOLDER["AGENTS.md"]}
 
 ## Where things are
 
-- \`${project.code}/\`: scripts and data sources.
-- \`${project.docs}/\`: notes and decisions.
-- \`${project.docs}/tickets/\`: the tickets that drive the work, one file each. Read the ticket before starting on it.
-- \`${project.docs}/specs/\`: what is to be built, written from the tickets.
-- \`${project.docs}/knowledge/\`: decisions, questions, snippets, prompts and notes. Look here before deciding again; write a question here when something is not known.
-- \`${project.docs}/registries/\`: tables of the settings, files and database objects a migration must carry across.
-- Each of those four folders has an \`INDEX.md\`: its catalog. The docs, schema, code and tests folders have one too, where the project keeps one. Find a document or a file there, and do not edit the list between its markers.
-- \`${project.schema}/\`: what the project's data looks like: the tables it reads and writes (under \`database/\`, where the folder is kept by kind), the messages it exchanges with other systems and what was agreed with them (\`interfaces/\`, a folder for each system) and the files it reads or writes (\`files/\`). Its \`INDEX.md\` is its catalog, kept like the others. Check a table there before writing SQL for it.
-- \`${project.tests}/\`: test scripts and what they need.
-- \`${project.plans}/\`: plans and tidy notes.
+${agentPlaces(project, there, own)}
 `;
 
 const TOML_ONE_TO_A_LINE = "A key is followed by = and a value, one to a line.";

@@ -195,6 +195,13 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | 2026-12-25 | REQ-09 `Esc` | Kept as mine | Only the button settles a ticket; `Esc` goes back to the list. |
 | 2026-12-25 | REQ-01 panel | + and … | "+" makes new documents; import, export and catalogs are under "…". |
 | 2026-12-25 | REQ-14 tables | Not on tickets | A ticket is in somebody else's words; the shape of its tables is not corrected. |
+| 2026-12-25 | REQ-09 comments | Dropped unsaid | A cell that does not say who and when comes in whole (ADR 0089). |
+| 2026-12-25 | REQ-09 columns | Dropped unsaid | A column that holds something and is not read is named after the import (ADR 0089). |
+| 2026-12-25 | REQ-09 form | Asked each time | New tickets are folders or files as those here are; only a project without any is asked. |
+| 2026-12-25 | REQ-09 finished | Open unsaid | A finished ticket with an open criterion is named in the list, the review and after taking. |
+| 2026-12-25 | REQ-02 rows | Counts of nothing | A title has the room: `0/5`, no files and "waiting" are in the tooltip; "1 open" shows. |
+| 2026-12-25 | REQ-02 registries | One folder | Tables in the project's own `registry` or `registries` folder are listed too. |
+| 2026-12-25 | REQ-01 setup | Usual names | The folders that are there are taken and named; no second tests folder is made. |
 
 ---
 

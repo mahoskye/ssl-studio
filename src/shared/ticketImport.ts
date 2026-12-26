@@ -161,6 +161,10 @@ export type Imported = {
 	pulls?: number;
 	/** Why nothing could be read, when nothing could. */
 	problem?: string;
+	/** Columns that hold something and are read into nothing, by name; not those that are left out on purpose. */
+	unread?: string[];
+	/** Comments that came in as they stand, since their cell does not say when and by whom: one may name somebody. */
+	asTheyStand?: number;
 };
 
 const KEY_LIKE = /^[A-Za-z][A-Za-z0-9_]*-\d+$|^\d+$/;
@@ -386,13 +390,22 @@ const DAY = /^\s*(?:\d{1,4}([-/. ])(?:\d{1,2}|\p{L}{3,}\.?)\1\d{1,4}|\p{L}{3,}\.
 
 /**
  * A comment in a cell of a table: "day and time;who;what". Who is left out unless `names`. A cell that is not of that
- * form is not read: what is in it, and whether it names someone, cannot be told.
+ * form comes in whole, as it stands (ADR 0089): what somebody wants of a ticket is not dropped because nobody can tell
+ * who said it.
  */
 function commentInCell(cell: string, names: boolean): TicketComment | null {
 	const found = /^([^;\n]*\d[^;\n]*);([^;\n]*);([\s\S]+)$/.exec(cell);
-	const text = found && DAY.test(found[1]!) ? described(clean(found[3]), true) : "";
-	return text ? { when: commentTime(found![1]!), ...(names ? writtenBy(found![2]) : {}), text } : null;
+	const formed = found && DAY.test(found[1]!);
+	const text = described(clean(formed ? found[3] : cell), true);
+	return text ? { ...(formed ? { when: commentTime(found[1]!), ...(names ? writtenBy(found[2]) : {}) } : {}), text } : null;
 }
+
+/**
+ * Columns left out on purpose, of which nothing is said: people (ADR 0014), the system's own numbers and days, and what
+ * only counts there. Any other one that holds something and is not read is named after the import.
+ */
+const LEFT_OUT =
+	/^(assignee|assigned to|reporter|creator|created by|changed by|author|watchers?|votes?|owner|team|project( .*)?|area( .*)?|.*\bids?|rank|created|updated|created date|changed date|resolved|closed|due date|last viewed|resolution|resolution date|status category.*|state reason|reason|time spent|work ratio|original estimate|remaining estimate|.*progress.*|.*Σ.*|attachments?|rev|comment count|number|security level|custom field \(\[?chart.*)$/i;
 
 /** A name as it is written beside a comment's time: on one line, and with nothing in it that Markdown reads. */
 const writtenBy = (raw: unknown): { who?: string } => {
@@ -405,7 +418,7 @@ function commentsInJson(value: unknown, wiki: boolean, names: boolean): TicketCo
 	const list = Array.isArray(value) ? value : value && typeof value === "object" ? (value as { comments?: unknown }).comments : null;
 	if (!Array.isArray(list)) return [];
 	return list.flatMap((entry) => {
-		const comment = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+		const comment = (typeof entry === "string" ? { text: entry } : entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
 		const text = described(clean(flat(comment.body ?? comment.text)), wiki && typeof comment.body === "string");
 		const when = commentTime(String(comment.created ?? comment.createdAt ?? comment.created_at ?? ""));
 		const author = comment.author ?? comment.user ?? comment.createdBy;
@@ -439,7 +452,7 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 	const tagCols = allColumns(table, ["labels", "label", "tags", "tag", "components", "component", "component/s"]);
 	const description = column(table, ["description", "details", "body"]);
 	const acceptance = column(table, ["acceptance criteria", "definition of done"]);
-	const commentCols = allColumns(table, ["comment"]);
+	const commentCols = allColumns(table, ["comment", "comments", "last comment", "latest comment"]);
 	const source = column(table, ["url", "issue url", "link"]);
 	// What a ticket is part of, the nearest first: its parent, then the larger piece of work it belongs to. An export
 	// has a column for each, most of them empty in any one row.
@@ -455,6 +468,16 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 	const keyed = (own: string, keys: string[]) => likeOwn(own, keys.map((found) => (/^\d+$/.test(found) && !/^\d+$/.test(own) ? (byNumber.get(found) ?? found) : found)));
 	// Its descriptions are in that system's wiki markup.
 	const wiki = column(table, ["issue key"]) >= 0;
+	const readIn = new Set([key, title, status, type, priorityCol, ...releaseGroups.flat(), ...tagCols, description, acceptance, ...commentCols, source, ...parents, ...links, number]);
+	const unread = [
+		...new Set(
+			table.header.flatMap(({ text }, at) => {
+				const name = clean(text).replace(/\s+/g, " ");
+				return !name || readIn.has(at) || LEFT_OUT.test(name) || LEFT_OUT.test(headerName(name)) || !table.rows.some((cells) => clean(cells[at]?.text)) ? [] : [name.replace(/^custom field \((.*)\)$/i, "$1")];
+			}),
+		),
+	];
+	let asTheyStand = 0;
 	const tickets: ImportedTicket[] = [];
 	let skipped = 0;
 	for (const cells of table.rows) {
@@ -475,6 +498,7 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 		const priority = at(priorityCol).replace(/\s+/g, " ") || undefined;
 		const tags = normalizeImportTags(tagCols.map((ci) => at(ci)).filter(Boolean));
 		const comments = commentCols.flatMap((ci) => commentInCell(at(ci), names) ?? []);
+		asTheyStand += comments.filter((comment) => !comment.when).length;
 		tickets.push({
 			key: own,
 			title: at(title).replace(/\s+/g, " "),
@@ -493,7 +517,7 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 			...(comments.length ? { comments } : {}),
 		});
 	}
-	return { tickets, skipped };
+	return { tickets, skipped, ...(unread.length ? { unread } : {}), ...(asTheyStand ? { asTheyStand } : {}) };
 }
 
 /** A description as text: text as it is, a tree of nodes (a rich-text document) written as Markdown. */
@@ -665,4 +689,12 @@ export function importSummary(counts: { made: number; updated: number; same: num
 	const pulls = counts.pulls ? ` ${counts.pulls} pull ${counts.pulls === 1 ? "request was" : "requests were"} passed over: a change is not a ticket.` : "";
 	if (!total) return `${counts.skipped ? `No tickets: ${counts.skipped} ${counts.skipped === 1 ? "row has" : "rows have"} no key or no title.` : "No tickets there."}${pulls}`;
 	return `${total} ${total === 1 ? "ticket" : "tickets"}: ${parts.join(", ")}.${counts.skipped ? ` ${counts.skipped} without a key or a title ${counts.skipped === 1 ? "was" : "were"} passed over.` : ""}${pulls}`;
+}
+
+/** What of an export did not come in, or came in as nobody could read it: said once, after the import. */
+export function importLeftOver({ unread = [], asTheyStand = 0 }: Pick<Imported, "unread" | "asTheyStand">, names = false): string {
+	const more = unread.length - 5;
+	const columns = unread.length ? ` Not taken in: ${unread.length === 1 ? "the column" : "the columns"} ${unread.slice(0, more === 1 ? 6 : 5).join(", ")}${more > 1 ? ` and ${more} more` : ""}.` : "";
+	const whole = asTheyStand && !names ? ` ${asTheyStand === 1 ? "A comment without a day came in as it stands, and" : `${asTheyStand} comments without a day came in as they stand, and`} may name somebody.` : "";
+	return columns + whole;
 }

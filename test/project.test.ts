@@ -1,8 +1,9 @@
 import { afterAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { listDocs, projectSettings, readProject, setupProject, undoSetup } from "../src/bun/project";
+import { join, relative, sep } from "node:path";
+import { docChecks } from "../src/shared/docChecks";
+import { docAudit, listDocs, projectSettings, readProject, setupProject, undoSetup } from "../src/bun/project";
 import { merge } from "../src/bun/settings";
 import { WorkspaceFiles } from "../src/bun/workspace";
 
@@ -134,4 +135,50 @@ test("there is nothing to undo twice, or in a folder that was never set up", asy
 	await undoSetup(root);
 	expect(await undoSetup(root)).toEqual({ removed: [], kept: [] });
 	expect(await undoSetup(fresh("never"))).toEqual({ removed: [], kept: [] });
+});
+
+const holding = (name: string, files: Record<string, string>) => {
+	const root = fresh(name);
+	for (const [path, text] of Object.entries(files)) {
+		mkdirSync(join(root, path, ".."), { recursive: true });
+		writeFileSync(join(root, path), text);
+	}
+	return root;
+};
+
+test("a project that is there is set up as it lies: its tests stay where they are, and only what is there is named", async () => {
+	const root = holding("there", {
+		"README.md": "# Billing\n\nWhat was decided is in [decisions](docs/decisions).\n",
+		"src/Billing/PadCustNo.ssl": ":RETURN 1;\n",
+		"src/Tests/TestPadCustNo.ssl": ":RETURN 1;\n",
+		"docs/decisions/0001-pad.md": "# 1. Numbers are padded\n",
+		"registry/customers.csv": "name,status\nA,done\n",
+	});
+	const made = await setupProject(root);
+	expect(made.sort()).toEqual([join(".ssl-studio", "project.toml"), "AGENTS.md", join("schema", "INDEX.md")].sort());
+	const project = await readProject(root);
+	expect(project).toMatchObject({ code: "src", tests: "src/Tests", docs: "docs" });
+	const said = await Bun.file(join(root, "AGENTS.md")).text();
+	for (const folder of ["src/", "src/Tests/", "docs/", "docs/decisions/", "registry/", "schema/"]) expect(said).toContain(`- \`${folder}\`: `);
+	// Each folder that has a line of its own is there; those made later are said to be.
+	for (const [, folder] of said.matchAll(/^- `([^`]+)\/`: /gm)) expect([folder, existsSync(join(root, folder!))]).toEqual([folder, true]);
+	expect(said).toContain("they may not be there yet:\n  - `docs/tickets/`: ");
+	for (const folder of ["docs/specs/", "docs/knowledge/", "docs/registries/", "design/"]) expect(said).toContain(`\n  - \`${folder}\`: `);
+	expect(existsSync(join(root, "tests"))).toBe(false);
+});
+
+test("a registry in the project's own folder is listed with the registries, and asks for no catalog", async () => {
+	const root = holding("own-registry", { "registry/customers.csv": "name,status\nA,done\nB,open\n", "registry/notes.txt": "x", "docs/registry/sites.tsv": "name\nNorth\n" });
+	const listed = (await listDocs(new WorkspaceFiles(root), await readProject(root))).filter((doc) => doc.group === "registries");
+	expect(listed.map(({ name, outside, rows }) => [name, outside, rows])).toEqual([
+		["customers.csv", "registry", 2],
+		["sites.tsv", "docs/registry", 1],
+	]);
+	expect(docChecks(listed).filter((check) => /catalog/.test(check.text))).toEqual([]);
+});
+
+test("a link to a folder keeps what is in it from being called forgotten", async () => {
+	const root = holding("folder-link", { "README.md": "# Billing\n\nSee [decisions](docs/decisions/).\n", "docs/decisions/0001-pad.md": "# 1. Numbers are padded\n", "docs/alone.md": "# Alone\n" });
+	const audit = await docAudit(new WorkspaceFiles(root), await readProject(root));
+	expect(audit.issues.filter((issue) => issue.kind === "orphan").map((issue) => relative(root, issue.path).split(sep).join("/"))).toEqual(["docs/alone.md"]);
 });

@@ -112,7 +112,7 @@ export function docChecks(
 	for (const area of areas) {
 		// The tests' and the code's catalogs are listed with the project's files and say which folder's they are; any
 		// other folder's is the one at the top of its own list, not one a person keeps deeper in.
-		const all = isFileArea(area) ? [] : inGroup(area);
+		const all = isFileArea(area) ? [] : inGroup(area).filter((file) => !file.outside);
 		const catalog = isFileArea(area) ? files.find((file) => file.exists && isCatalog(file) && file.catalog?.area === area) : all.find((file) => isCatalog(file) && !/[\\/]/.test(file.name));
 		if (catalog?.catalog?.stale) stale.push(catalog);
 		else if (!catalog && ASKED_FOR.includes(area) && all.length) without.push(all[0]!);
@@ -525,6 +525,17 @@ export function orphanDocChecks(
 		return false;
 	};
 
+	/** A link to a folder leads to what is in it, at any depth; one to the folder its whole list is of, to what lies at its top. */
+	const inLinkedFolder = (file: DocFile) => {
+		const inside = file.name.split(/[\\/]/).length - 1;
+		let folder = normPath(file.path);
+		for (let up = 0; up < Math.max(inside, 1); up++) {
+			folder = folder.slice(0, folder.lastIndexOf("/"));
+			if (folder && linkedNorm.has(folder)) return true;
+		}
+		return false;
+	};
+
 	const out: { path: string; line: number; kind: "orphan"; level: "note"; message: string }[] = [];
 	for (const file of files) {
 		if (!file.exists || isCatalog(file) || isReservedDocName(file) || isArchivedDoc(file)) continue;
@@ -533,7 +544,7 @@ export function orphanDocChecks(
 		if (file.group !== "knowledge" && !/\.(md|markdown)$/i.test(file.name)) continue;
 		if (file.tickets?.length || file.codeRefs?.length) continue;
 		if (file.group === "knowledge" && file.kind === "decisions" && (file.supersedes?.length || file.supersededBy?.length)) continue;
-		if (isLinkedByMeta(file.path)) continue;
+		if (isLinkedByMeta(file.path) || inLinkedFolder(file)) continue;
 
 		const kindKey = (file.kind ?? "").toLowerCase();
 		const kindLabel =

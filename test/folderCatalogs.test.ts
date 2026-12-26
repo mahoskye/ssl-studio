@@ -91,7 +91,7 @@ describe("a project's folders on disk", () => {
 		// The project's own README and AGENTS are still written: they are the project's, not a folder's.
 		expect(wrote.filter((path) => /README\.md$/.test(path))).toEqual(["README.md"]);
 		// Said so as to be true of any project: one that keeps no catalog for a folder is not told it has one.
-		expect(readFileSync(join(root, "AGENTS.md"), "utf8")).toContain("The docs, schema, code and tests folders have one too, where the project keeps one.");
+		expect(readFileSync(join(root, "AGENTS.md"), "utf8")).toContain("An `INDEX.md` in a folder, where it has one, is its catalog.");
 		const docs = await listDocs(new WorkspaceFiles(root), await readProject(root));
 		// With nothing in them yet, each says so: all four are up to date.
 		expect(docs.filter((d) => d.catalog).map((d) => [d.catalog!.area, d.catalog!.stale])).toEqual([["docs", false], ["schema", false], ["code", false], ["tests", false]]);

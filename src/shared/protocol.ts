@@ -149,6 +149,8 @@ export type DocFile = {
 	pairedPlan?: { name: string; ticket?: string };
 	/** A ticket: those of the specs or plans it names that are not there. */
 	missing?: string[];
+	/** A registry that lies where the project keeps its own, not in the folder this app makes for them: that folder, from the root. */
+	outside?: string;
 	/** A ticket with a dedicated bundle folder (docs/tickets/<KEY>/): the folder's absolute path. */
 	ticketFolder?: string;
 	/** Total number of companion files inside the ticket's bundle folder (uncapped). */
