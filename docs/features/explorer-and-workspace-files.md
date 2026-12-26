@@ -55,7 +55,7 @@ Observable, testable requirements backed by ADRs `0009`, `0021`, `0050`, `0051`,
 | `REQ-05` | Lossless rename | `F2` / menu / cmd | Renames (incl. `sub/x`, case-only); tabs, edits, expanded tree, clip, LSP, history & docs follow. |
 | `REQ-06` | Safe move to trash | `Del` / menu / cmd | Scans refs & nested repos; danger confirm; closes clean tabs, keeps dirty open; desktop-only. |
 | `REQ-07` | Cut, copy & paste | `Ctrl+X/C/V` / menu | Also with the system's file manager; a cut dims its row; paste moves, or copies as `… copy`. |
-| `REQ-08` | Internal drag-drop | Drag row onto dir | Asks `"Move …?"`, moves via rename (retargets `clip`); blocks root, self, same-dir & RO drops. |
+| `REQ-08` | Move to a folder | Drag / menu / cmd | A drop asks, `browsePath` picks (0097); moves via rename; blocks root, self, same-dir & RO drops. |
 | `REQ-09` | External OS drop | Drop OS files | Imports `<=20 MB`: `.docx`/`.html`->`.md`, images, UTF-16/UTF-8/Win-1252 text; blocks bins. |
 | `REQ-10` | Copy path & name | Submenu / palette | Copies whole path, project-relative path (native slashes), or name; notifies on clipboard error. |
 | `REQ-11` | Explorer sections | Click / drag sash | Collapsible `Open editors` (`aria-current`), `Workspace`, & `Outline` (`FilterBox`), collapse all. |
@@ -203,6 +203,9 @@ Append-only log of changes from the initial living spec.
 | `2026-12-26` | Save as… | Not there | A copy under another name, in a place that is browsed for (ADR 0092). |
 | `2026-12-26` | Script put aside | `.bak` in the calls | Renamed to what is no code, or with its old name still taken, it offers only to show the calls. |
 | `2026-12-26` | Way beside | Refused | A name may lead into another folder that is open. |
+| `2026-12-26` | Move to folder… | Drag, cut, paste | In the menus and the command list. The folder is browsed for (ADR 0097). |
+| `2026-12-26` | New file | Keyboard stayed | The new file has the keyboard (ADR 0098). |
+| `2026-12-26` | Explorer's key | First row | It goes to the row of the open file (ADR 0098). |
 
 ---
 

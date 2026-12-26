@@ -355,7 +355,7 @@ describe("Round 6B frontend repair regression guards", () => {
 	test("Git.tsx handles subdirectory commits (inWorkspace === false), make() try/finally, and workspace message reset", () => {
 		const src = readSrc("../src/view/panels/Git.tsx");
 		expect(src).toContain("f.inWorkspace === false");
-		expect(src).toContain("backend.gitCommitFile(targetPath, commitItem.sha, repoPath)");
+		expect(src).toContain("backend.gitCommitFile(targetPath, commitItem.since?.tip ?? commitItem.sha, repoPath, commitItem.since?.sha)");
 		expect(src).toContain("const req = ++commitDiffReq");
 		expect(src).toContain("finally {\n\t\t\tif (gitPanelResetEpoch === startEpoch) setBusy(false);");
 		expect(src).toContain("message() === submitted");

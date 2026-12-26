@@ -161,6 +161,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-25 | `Ctrl+H` from a cell | To the find box, and from there to the replace box, as in VS Code. |
 | 2026-12-25 | Find bar, Tab | From the find box to the replace box and back. A paste in the bar is for no cell. |
 | 2026-12-26 | Keys | A few names over many rows are no key: a price list is not a list of doubles (ADR 0093). |
+| 2026-12-26 | First cell empty | A first column that a fifth of the rows lack is no key, unless it is called an ID. |
 
 ---
 

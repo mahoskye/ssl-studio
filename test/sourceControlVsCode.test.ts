@@ -13,6 +13,7 @@ import {
 	collectGitTreeFolderKeys,
 	commitSubjectMetrics,
 	formatRelativeCommitTime,
+	graphLabels,
 	parseGitDecorations,
 } from "../src/view/panels/gitTree";
 import dark from "../src/view/themes/studio-dark.json";
@@ -85,7 +86,7 @@ describe("VS Code Source Control — compacted folder tree, subject validation, 
 	});
 
 	test("parseGitDecorations classifies HEAD, local branches, remotes, tags, and skips symbolic remote HEAD", () => {
-		expect(parseGitDecorations("HEAD -> main, tag: v1.2.0, origin/main, origin/HEAD -> origin/main, feature/git")).toEqual([
+		expect(parseGitDecorations("HEAD -> refs/heads/main, tag: refs/tags/v1.2.0, refs/remotes/origin/main, refs/remotes/origin/HEAD, refs/heads/feature/git")).toEqual([
 			{ label: "main", kind: "head" },
 			{ label: "v1.2.0", kind: "tag" },
 			{ label: "origin/main", kind: "remote" },
@@ -93,6 +94,15 @@ describe("VS Code Source Control — compacted folder tree, subject validation, 
 		]);
 		expect(parseGitDecorations("HEAD")).toEqual([{ label: "HEAD", kind: "head" }]);
 		expect(parseGitDecorations("")).toEqual([]);
+	});
+
+	test("a branch that is at the same commit on its remote is one label of the graph, and no label is left out", () => {
+		const labels = (refs: string) => graphLabels(parseGitDecorations(refs)).map(({ label, on }) => (on ? `${label} = ${on.join()}` : label));
+		expect(labels("HEAD -> refs/heads/main, tag: refs/tags/v2.7.0, refs/remotes/origin/main, refs/remotes/origin/release/2.7, refs/remotes/origin/HEAD, refs/heads/release/2.7")).toEqual(["main = origin/main", "v2.7.0", "release/2.7 = origin/release/2.7"]);
+		// Where the two are at different commits, each of them says whose it is.
+		expect(labels("refs/remotes/origin/main, refs/heads/feature/a")).toEqual(["origin/main", "feature/a"]);
+		// A branch here can be called as one of a remote is, and a remote as somebody's team.
+		expect(parseGitDecorations("refs/heads/origin/a, refs/remotes/team/lab/a").map(({ label, kind }) => `${kind} ${label}`)).toEqual(["branch origin/a", "remote team/lab/a"]);
 	});
 
 	test("formatRelativeCommitTime produces compact VS Code Graph ages", () => {
@@ -143,7 +153,7 @@ describe.skipIf(!hasGit)("VS Code Source Control — local Git.init() & Git.rece
 
 			expect(log[1]!.subject).toBe("DEMO-101: Initial rule");
 			expect(log[1]!.parents).toEqual([]);
-			expect(log[1]!.refs).toContain("tag: v0.1.0");
+			expect(log[1]!.refs).toContain("tag: refs/tags/v0.1.0");
 			expect(log[1]!.files.map((f) => [f.status, f.path])).toEqual([["A", "src/A.ssl"]]);
 		} finally {
 			git.dispose();
@@ -204,7 +214,7 @@ describe("VS Code Source Control — icons & panel wiring", () => {
 		expect(src).toContain('title="Staged Changes"');
 		expect(src).toContain('title="Changes"');
 		expect(src).toContain("Initialize Repository");
-		expect(src).toContain("git-graph-rail");
+		expect(src).toContain("<CommitLanes row={graphLanes()[idx()]!}");
 		expect(src).toContain("moreMenuItems");
 		expect(src).toContain("discardMany(");
 

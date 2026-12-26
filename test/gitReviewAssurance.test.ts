@@ -869,7 +869,7 @@ describe("Pairwise knob covering matrix (pairwise.py, 12 rows, 109/109 pairs)", 
 	}
 
 	test("[REQ-11][REQ-12][REQ-13][REQ-17][STATE-10] shared helpers: decorations, relative ages, subject metrics, ticket mismatch, draft message, changelog & lineDiff", () => {
-		expect(parseGitDecorations("HEAD -> main, tag: v2.0, origin/HEAD -> origin/main, origin/main")).toEqual([
+		expect(parseGitDecorations("HEAD -> refs/heads/main, tag: refs/tags/v2.0, refs/remotes/origin/HEAD, refs/remotes/origin/main")).toEqual([
 			{ kind: "head", label: "main" },
 			{ kind: "tag", label: "v2.0" },
 			{ kind: "remote", label: "origin/main" },

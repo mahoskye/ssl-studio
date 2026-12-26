@@ -10,7 +10,8 @@ import { createAsyncQuery } from "../asyncQuery";
 import { backend } from "../backend";
 import { conflictWithoutMarks, gitVersion, takeSide } from "../git";
 import { Icon } from "../Icon";
-import { documents, folderForPath, isPathReadOnly, notify, state } from "../state";
+import { importLegacyDoc, isImportable } from "../projectDocs";
+import { documents, folderForPath, isInsideWorkspace, isPathReadOnly, notify, state } from "../state";
 
 const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4] as const;
 
@@ -143,11 +144,16 @@ export function FileView(props: { path: string }) {
 				fallback={
 					<div class="file-note">
 						<p class="file-what">{name()} is not text.</p>
-						<p>It holds {sizeText(file()?.size ?? 0)} that do not read as text, so it is not shown here, and nothing here changes it. Open it with the program it belongs to.</p>
+						<p>It holds {sizeText(file()?.size ?? 0)} that do not read as text, so it is not shown here, and nothing here changes it. Open it with the program it belongs to{isImportable(props.path) ? ", or import its text as Markdown" : ""}.</p>
 						<div class="file-actions" role="group" aria-label="File actions">
 							<button type="button" class={conflictWithoutMarks(props.path) ? "" : "primary"} title="Open with your system's default application" onClick={openExternally}>
 								<Icon name="go-to-file" /> Open externally
 							</button>
+							<Show when={isImportable(props.path) && isInsideWorkspace(props.path)}>
+								<button type="button" title="Make a Markdown document of it, with its pictures" onClick={() => void importLegacyDoc(undefined, props.path)}>
+									<Icon name="file" /> Import as Markdown…
+								</button>
+							</Show>
 							<button type="button" title="Reveal this file in your system's file manager" onClick={revealInFolder}>
 								<Icon name="folder" /> Reveal in folder
 							</button>

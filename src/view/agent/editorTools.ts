@@ -33,12 +33,13 @@ const MAX_FINDINGS = 12;
 const MAX_NAMED = 12;
 
 /** A file the agent changed, until the person has kept or undone it. `before` is null for a file it made. `after` is how it left it. */
-export type AgentChange = { path: string; before: string | null; after: string; added: number; removed: number; /** The person typed in it between two edits of the agent. */ typed?: true; /** It is saved as it is made, so undoing it is saved too. Not so where the file had unsaved work in it. */ saved?: true; /** What the language server said of the file before the agent, as `problemKey` names it. */ had?: string[] };
+export type AgentChange = { path: string; before: string | null; after: string; added: number; removed: number; /** The person typed in it between two edits of the agent. */ typed?: true; /** It is saved as it is made, so undoing it is saved too. Not so where the file had unsaved work in it. */ saved?: true; /** What the language server said of the file before the agent, as `problemKey` names it. */ had?: string[]; /** The session of opencode that changed it last. */ by?: string };
 export const [changes, setChanges] = createStore({ list: [] as AgentChange[] });
 /** The files the agent made, each as it left it: as long as nobody else has changed one, it may write it anew. */
 const made = new Map<string, string>();
 onWorkspaceFullReset(() => {
 	made.clear();
+	takenBack.clear();
 	setChanges((s) => void (s.list = []));
 });
 
@@ -217,11 +218,14 @@ export function mark(path: string, change?: Pick<AgentChange, "before">) {
 
 function record(path: string, before: string | null, after: string, found = before, saved = false, problems?: string[]) {
 	if (before === null || made.has(path)) made.set(path, after);
+	// Changed again since it was undone: it is not as it was any more.
+	takenBack.delete(path);
+	const by = listening?.session;
 	setChanges((s) => {
 		const had = s.list.find((c) => c.path === path);
 		if (had && found !== null && plain(found) !== plain(had.after)) had.typed = true;
-		if (had) Object.assign(had, { after, ...(saved ? { saved: true } : {}), ...lineCounts(had.before ?? "", after) });
-		else s.list.push({ path, before, after, ...(saved ? { saved: true as const } : {}), ...(problems ? { had: problems } : {}), ...lineCounts(before ?? "", after) });
+		if (had) Object.assign(had, { after, ...(by ? { by } : {}), ...(saved ? { saved: true } : {}), ...lineCounts(had.before ?? "", after) });
+		else s.list.push({ path, before, after, ...(by ? { by } : {}), ...(saved ? { saved: true as const } : {}), ...(problems ? { had: problems } : {}), ...lineCounts(before ?? "", after) });
 		// Changed and changed back: there is nothing left to keep.
 		s.list = s.list.filter((c) => c.before === null || plain(c.before) !== plain(c.after));
 	});
@@ -432,7 +436,7 @@ async function changeTo(path: string, rel: string, now: string, next: string, wa
 	return { text: `Changed ${rel}.${put.why ? ` It is not saved, so nothing that runs has this change yet: ${put.why}.` : formatted}\n${found}`.trim() };
 }
 
-let listening: ({ turn: object } & ReturnType<typeof listener>) | null = null;
+let listening: ({ turn: object; session: string } & ReturnType<typeof listener>) | null = null;
 
 /** One at a time and in order: the second edit of a file is of the text the first one left. */
 let last: Promise<unknown> = Promise.resolve();
@@ -444,7 +448,7 @@ on("agent", ({ type, data }) => {
 	if (!turn) return;
 	const wanted = () => turnInEditors(call.sessionID) === turn;
 	last = last.then(async () => {
-		if (listening?.turn !== turn) listening = { turn, ...listener(endTurn) };
+		if (listening?.turn !== turn) listening = { turn, session: call.sessionID ?? "", ...listener(endTurn) };
 		const answer = !wanted() ? failed(STOPPED) : (listening.refusal(call) ?? listening.hear(call, await runEditorTool(call, wanted).catch((e) => failed(String(e?.message ?? e)))));
 		await backend.agent("editorAnswer", [{ id: call.id, ...answer }]).catch(() => {});
 	});
@@ -484,6 +488,7 @@ export function keepChanges(paths = snapshot(changes).list.map((c) => c.path)) {
 
 pathChanges.renamed.add((rename) => {
 	hand.moved(rename);
+	for (const [path, session] of [...takenBack]) if (rename(path) !== path) takenBack.delete(path), takenBack.set(rename(path), session);
 	for (const [path, text] of [...made]) if (rename(path) !== path) made.delete(path), made.set(rename(path), text);
 	const { list } = snapshot(changes);
 	if (!list.some((c) => rename(c.path) !== c.path)) return;
@@ -495,21 +500,37 @@ pathChanges.renamed.add((rename) => {
 	store();
 });
 
+/** What was undone and not told yet, with the session that had changed it: the agent has only seen itself change it. */
+const takenBack = new Map<string, { session: string }>();
+/** The files the next question in this session has to name as undone, and what says that it did: one that failed did not. */
+export function takenBackIn(session: string | null): { files: string[]; told: () => void } {
+	const these = [...takenBack].filter(([, by]) => by.session === session);
+	return {
+		files: these.map(([path]) => relativeInWorkspace(path).replace(/\\/g, "/")),
+		// By what is held of it: the file may have another name by now, or have been undone once more.
+		told: () => {
+			const told = new Set(these.map(([, by]) => by));
+			for (const [path, by] of [...takenBack]) if (told.has(by)) takenBack.delete(path);
+		},
+	};
+}
+
 /** Puts files back as they were before the agent. What the person has typed there since goes too, so that is asked. */
 export async function undoChanges(paths = snapshot(changes).list.map((c) => c.path)) {
-	for (const path of paths) {
+	const back: string[] = [];
+	const gone: string[] = [];
+	const undo = async (path: string) => {
 		const change = snapshot(changes).list.find((c) => c.path === path);
-		if (!change) continue;
+		if (!change) return;
 		if (documents.has(path)) commitPendingEdits();
 		const now = await textOf(path);
 		if (now === null) {
 			notify(`${baseName(path)} is not there any more, so there is nothing to undo.`);
-			letGo(path);
-			continue;
+			return letGo(path);
 		}
 		if (change.typed || plain(now) !== plain(change.after)) {
 			const anyway = change.before === null ? OS.moveToBin : "Undo all of it";
-			if ((await choose(`${baseName(path)} was changed after the agent's edit. Undoing takes those changes away too.`, [anyway], { danger: anyway })) !== anyway) continue;
+			if ((await choose(`${baseName(path)} was changed after the agent's edit. Undoing takes those changes away too.`, [anyway], { danger: anyway })) !== anyway) return;
 		}
 		if (change.before === null) {
 			await backend.trash(path);
@@ -524,13 +545,20 @@ export async function undoChanges(paths = snapshot(changes).list.map((c) => c.pa
 			if (!documents.has(path)) await openFile(path, { keep: true, behind: true });
 			if (!applyText(path, change.before)) {
 				notify(`${baseName(path)} could not be put back: it is not open in an editor.`, "error");
-				continue;
+				return;
 			}
 			// The file has the agent's change, so it gets the way back too. What was not saved is told of by the save.
 			if (change.saved) await save(path, { format: false });
 		}
 		letGo(path);
-	}
+		(change.before === null ? gone : back).push(path);
+		if (change.by) takenBack.set(path, { session: change.by });
+	};
+	// One that cannot be undone keeps none of the others from it, nor from being said.
+	for (const path of paths) await undo(path).catch((e) => notify(`${baseName(path)} was not undone: ${String(e?.message ?? e)}`, "error"));
+	if (!back.length && !gone.length) return;
+	const said = [back.length ? `${namesSaid(back)} ${back.length === 1 ? "is" : "are"} as before the agent` : "", gone.length ? `${namesSaid(gone)} ${gone.length === 1 ? "is" : "are"} gone again` : ""];
+	notify(`${said.filter(Boolean).join(", and ")}.`);
 }
 
 /** The file before the agent beside what it is now. */
@@ -551,7 +579,7 @@ export async function seeChange(path: string) {
 	});
 }
 
-export const keep = (paths?: string[]) => void safely("Could not keep the change", () => keepChanges(paths));
-export const undo = (paths?: string[]) => void safely("Could not undo the change", () => undoChanges(paths));
+export const keep = (paths?: string[]) => safely("Could not keep the change", () => keepChanges(paths));
+export const undo = (paths?: string[]) => safely("Could not undo the change", () => undoChanges(paths));
 export const see = (path: string) => void safely("Could not open the comparison", () => seeChange(path));
 export { countsSaid };

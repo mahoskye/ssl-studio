@@ -4,6 +4,7 @@ import { shownPath } from "../../shared/osWords";
 import { DEFAULT_CODE_FONT, resolveFontStack } from "../../shared/fonts";
 import { canFormatNonSsl, fixedSqlDialectFor, SQL_DIALECTS, sqlDialectInfo } from "../../shared/format";
 import { createMiddleCloseTracker } from "../../shared/middleClickGuard";
+import { bringFindBarBack } from "./findBar";
 import { continueLists } from "./markdownKeys";
 import { emitSplitScrollSync, liveEditorAt, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor } from "./liveBridge";
 import { MarkdownLiveEditor } from "./MarkdownLiveEditor";
@@ -772,6 +773,7 @@ export function EditorGroup(props: { index: number }) {
 				if (monacoShown) ed.layout();
 				ed.setModel(doc?.model ?? null);
 				shown = doc ? path : null;
+				if (doc && monacoShown) bringFindBarBack(ed);
 				if (doc) {
 					const view = viewStates.get(`${index}:${path}`) ?? lastViews.get(path!);
 					if (view) ed.restoreViewState(view);

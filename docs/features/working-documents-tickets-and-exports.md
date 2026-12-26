@@ -214,6 +214,10 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-26` | Word file has come | Written over | One that came while the export was made is asked about, in the project as outside it. |
 | `2026-12-26` | Folder takes no file | A temporary name | It says that you are not allowed to make files there, or that a program holds the file. |
 | `2026-12-26` | Link to nothing yet | Written over | An export follows it, and one that leads in a circle is said. |
+| `2026-12-26` | Import | Four fixed folders | The open file goes in, beside the source or elsewhere, and its links lead on (ADR 0097). |
+| `2026-12-26` | Import, unsaved | Saved text only | A file with something typed in it is saved first, or not imported. |
+| `2026-12-26` | Not Markdown | Not mentioned | Word files and pages are in the Docs panel, and are imported from there (ADR 0097). |
+| `2026-12-26` | Links of a move | All offered | Only a link that led somewhere is offered to follow, and the question names it (ADR 0097). |
 
 ---
 

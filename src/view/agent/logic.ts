@@ -157,6 +157,7 @@ const WITH_EDITOR_TOOLS = [
 	"You have tools for this project: editor_read, editor_search, editor_reference, editor_edit, editor_create and editor_check. What is written above is as it is now: read only what is not there. What SSL has and how it is called is in editor_reference, not in the project: do not search the project for examples of it, and make no file to try it out.",
 	"If code is to change, or a file is to be made, call editor_edit or editor_create at once: no code and no analysis in your answer before or after it. Where the tool's answer names something that your change broke, put it right with another edit. Rename nothing, and change no other line than what is asked needs. Then say in one to three sentences what is different now, without the code: the user sees it in the editor.",
 	"You cannot run anything here, neither SSL nor SQL nor a test, and a search does not count or add up. Nor can you commit or push: what you made is written, not committed. A number that you were not given and have not read does not go into a test, a document or your answer as if it were known: leave the place out, and say which number the user has to find. Write nowhere that something was worked out, tested or works when nobody has run it. When you wrote code or a test, end with what the user still has to run.",
+	"What you are unsure of, or could not check, goes into your answer: no comment in the code and no line of a document says it. Tick no point of a ticket that says something runs, holds or was compared, for you have not seen it: name those points in your answer.",
 	"If the user asks a question, answer it and change nothing.",
 ];
 
@@ -168,10 +169,15 @@ export function composeQuestion(
 	question: string,
 	code?: { file: string; label: string; code: string; calledAs?: string } | null,
 	work?: string,
-	options?: { permissionProfile?: AgentPermissionProfile; editorTools?: boolean },
+	options?: { permissionProfile?: AgentPermissionProfile; editorTools?: boolean; takenBack?: readonly string[] },
 ): string {
 	const profile: AgentPermissionProfile = options?.permissionProfile ?? "sandbox";
-	const parts = [...(work ? [work, "", "THE QUESTION:"] : []), question];
+	const parts = [
+		...(work ? [work, "", "THE QUESTION:"] : []),
+		// It goes by what the conversation says, where its own change is the last word on those files.
+		...(options?.takenBack?.length ? [`I have undone what you changed in ${options.takenBack.join(", ")}: there it is as it was before your change.`] : []),
+		question,
+	];
 	if (code) parts.push("", `About this code from ${code.file}, ${code.label}:`, wrapInCodeFence(code.code, fenceLangFor(code.file)));
 	if (code?.calledAs) parts.push("", code.calledAs);
 	if (options?.editorTools) {
@@ -515,7 +521,8 @@ export function followsEnd(at: { scrollTop: number; scrollHeight: number; client
 /** What Send does with the draft: it goes out, or it waits for the reply to end. */
 export function composerSend(draft: string, busy: boolean): { send?: string; wait?: string; draft: string } {
 	const question = draft.trim();
-	if (!question) return { draft };
+	// A slash alone asks for the list of commands, and nothing of the agent.
+	if (!question || question === "/") return { draft };
 	return { ...(busy ? { wait: question } : { send: question }), draft: "" };
 }
 

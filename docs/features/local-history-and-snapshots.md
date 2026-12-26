@@ -54,7 +54,7 @@ and confirmed product decisions (`Q1`–`Q5`).
 | `REQ-08` | Rename migration | `backend.rename` | Same-root and cross-root file/folder renames migrate full history (blobs/pins/labels) or seed. |
 | `REQ-10` | Unified timeline | Open ws file | Interleaves local snapshots & `<=50` Git commits newest-first w/ seq tie-break, grouped by day. |
 | `REQ-11` | Header funnel filter | Funnel menu / chip | Filters All, Local, Git, Pinned & all 6 sources (incl. `Before Restore`) w/ counts & chip (0050). |
-| `REQ-12` | Diff & undo restore | Click / Enter row | Opens `ReviewView` vs Current; Restore applies 1 undoable edit & keeps `Before Restore` snapshot. |
+| `REQ-12` | Diff & undo restore | Click / Enter row | A snapshot vs Current, a commit vs its parent; Restore is 1 undoable edit, keeps a snapshot. |
 | `REQ-13` | Arbitrary compare | Row menu / Base | Supports Compare w/ Previous, Commit diff, and Base-active click/Enter compare w/ seq tie-break. |
 | `REQ-14` | Time-travel scrub | Slider / Prev/Next | Scrubs oldest->Current (`45ms` debounce) in `Step` or `vs Current`; respects `openReview` & `Exit`. |
 | `REQ-15` | Confirmed delete | Delete / Clear | Single delete & file/workspace clear confirm via `choose()` w/ safe default; keeps pinned by def. |
@@ -327,6 +327,7 @@ and interactive controls live in the History panel UI.
 | `2026-12-13` | Cycle 3 P3-D1..D4 | Pass 3 findings | Rename merges alias legacy, post-adopt close guard, closeTab/stepTab dismiss & base compare guard. |
 | `2026-12-13` | Cycle 3 QA PASS | — | Fresh Pass 4 qa-evaluator PASS (55/55) on Bun 1.4.4, 18-file CI sweep & live Chromium. |
 | `2026-12-16` | ADR 0060 | Old snapshot files | `.txt` snapshots and databases under a symlink's path are no longer read. |
+| `2026-12-26` | Click on a commit | Against the file now | It shows what the commit changed. A mode that was pressed goes for every row. |
 
 ---
 

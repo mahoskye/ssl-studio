@@ -32,6 +32,7 @@ import { activeTerminalBridge } from "./panels/terminalBridge";
 import { activeBlocksView } from "./blocks/blocksBridge";
 import { activeEditor } from "./editor/EditorGroup";
 import { baseEditorKeys, displayEditorKey, editorKeysOf } from "./editor/editorKeys";
+import { editorKeyLeft } from "./keys";
 import { activeLiveEditor, hasTableFind, openReadFind, openTableFind } from "./editor/liveBridge";
 import { review } from "./editor/Review";
 import { Menu, type MenuItem } from "./Menu";
@@ -74,8 +75,7 @@ function editorKeys(id: string): string {
 	// The editor has no public way to ask. Without this the menu shows no keys, and still runs the command.
 	const service = (activeEditor() as unknown as { _standaloneKeybindingService?: KeyService } | undefined)?._standaloneKeybindingService;
 	try {
-		// Its "UpArrow" is this app's "Up": one name for a key, whichever list it is read in.
-		return (service?.lookupKeybinding(id)?.getLabel() ?? "").replace(/(Up|Down|Left|Right)Arrow/g, "$1");
+		return editorKeyLeft(service?.lookupKeybinding(id)?.getLabel(), keymap());
 	} catch {
 		return "";
 	}

@@ -35,7 +35,7 @@ import { symbolPath } from "./editor/regions";
 import { leaveReview } from "./editor/Review";
 import { openStyleProfile } from "./StyleProfile";
 import { crowdedOut, layoutWasReset, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
-import { explorerDelete, explorerNewFile, explorerNewFolder, explorerRename, explorerRevealInFileManager, showInExplorer } from "./panels/Explorer";
+import { explorerDelete, explorerNewFile, explorerNewFolder, explorerMove, explorerRename, explorerRevealInFileManager, showExplorerAtOpenFile, showInExplorer } from "./panels/Explorer";
 import { shouldLetSearchHandleAltKey } from "./panels/searchLines";
 import { requestTerminalFind } from "./panels/terminalBridge";
 import { insertTemplate, tabStopsIn } from "./panels/Palette";
@@ -46,12 +46,13 @@ import { isDebugSessionActive, isDebugSteppingActive } from "./debug/store";
 import { lineChanges } from "../shared/lineDiff";
 import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
-import { defaultLayout, type DocFile, type GitMergeResult, type Settings, type SettingsPatch } from "../shared/protocol";
+import { defaultLayout, type DocFile, type GitMergeHow, type GitMergeResult, type Settings, type SettingsPatch } from "../shared/protocol";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { resolveMarkdownMode, resolvePlanMode, resolveTableTextMode } from "../shared/viewModes";
 import { installRecentTabs, stepRecent } from "./recentTabs";
 import { goAlong } from "./navigation";
+import { bringKeyboardBack } from "./keyboardHome";
 import { isPlanPath, newPlan, printPlan, type Plan } from "./plan/model";
 import { docs, isMarkdown, isTable, newCodeFile, newDoc, setUpProject, undoSetUp, statusesFor } from "./project";
 import {
@@ -91,7 +92,7 @@ import {
 	updateManifest,
 } from "./projectDocs";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, manageTemplates, newNoteFromTemplate } from "./templater";
-import { defaultKeysForPlatform, displayKeyForPlatform, effectiveKeys, isMacPlatform, isModifierKey, keyNamesByLetter, keyNamesForPlatform, keysOf, type KeyPress } from "./keys";
+import { defaultKeysForPlatform, displayKeyForPlatform, editorKeyLeft, effectiveKeys, isMacPlatform, isModifierKey, keyNamesByLetter, keyNamesForPlatform, keysOf, type KeyPress } from "./keys";
 import { anyMenuOpen, modalOpen, setFocusFallback } from "./modal";
 import { noteUsed } from "./quickRank";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
@@ -554,6 +555,7 @@ export const commands: Command[] = [
 	{ id: "new-class", label: "New class…", detail: "With the house template, beside the open script or in the code folder", run: () => void newCode("class") },
 	{ id: "new-folder", label: "New folder…", detail: "In the Explorer's folder, or beside the open file", run: () => void explorerNewFolder() },
 	{ id: "rename-file", label: "Rename…", detail: "The Explorer's file, or the open one", run: () => void explorerRename() },
+	{ id: "move-file", label: "Move file to folder…", detail: "The Explorer's file or folder, or the open file", run: () => void explorerMove() },
 	{ id: "trash-file", label: `${OS.moveToBin}…`, detail: "The Explorer's file, or the open one", run: () => void explorerDelete() },
 	{ id: "reveal-in-file-manager", label: `Reveal in ${OS.fileManager}`, detail: "Highlight the Explorer's entry or active file in the system file manager", run: () => void explorerRevealInFileManager() },
 	{ id: "save", label: "Save", run: () => void save() },
@@ -772,7 +774,7 @@ export const commands: Command[] = [
 		void closeoutTicket(ticketDoc.path, key);
 	} },
 	// Panels: one form, "Show" and the panel's name
-	{ id: "explorer", label: "Show Explorer", run: () => showWorkspacePanel("explorer") },
+	{ id: "explorer", label: "Show Explorer", run: () => (snapshot(state).workspace ? showExplorerAtOpenFile() : notify("Open a folder first.")) },
 	{ id: "docs", label: "Show Docs", run: () => showWorkspacePanel("docs") },
 	{ id: "objects", label: "Show Document outline", detail: "Headings, regions and procedures of the open file", run: () => showWorkspacePanel("objects") },
 	{ id: "palette", label: "Show Palette", detail: "Templates, process shapes and graph controls", run: () => showWorkspacePanel("palette") },
@@ -1012,7 +1014,7 @@ function editorKeysShown(id: string): string {
 	if (isEditorCommand(id)) return editorKeysOf(id, { map: keymap(), chosen: state.settings.keys ?? {} }).map(displayEditorKey).join(", ");
 	const service = (activeEditor() as unknown as { _standaloneKeybindingService?: { lookupKeybinding(id: string): { getLabel(): string | null } | undefined } } | null)?._standaloneKeybindingService;
 	try {
-		return service?.lookupKeybinding(id)?.getLabel() ?? "";
+		return editorKeyLeft(service?.lookupKeybinding(id)?.getLabel(), keymap());
 	} catch {
 		return "";
 	}
@@ -2941,6 +2943,7 @@ async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot
 
 const NEW_BRANCH = "create new branch";
 const MERGE_BRANCH = "merge a branch";
+const THERE = "on a remote ";
 
 /** After a step that changed which commit the folder stands on, or what is in its files. */
 async function afterGitChanged(repoRoot: string | undefined, isStale: () => boolean): Promise<void> {
@@ -2956,7 +2959,7 @@ export type GitPlace = { ref: string; name: string };
 
 /** The tags, the other branches and the last commits, for a question about one place in the history. */
 async function gitPlaces(root: string | undefined, withLast: boolean): Promise<QuickPickOption<GitPlace>[]> {
-	const [tags, branches, recent] = await Promise.all([backend.gitTags(root).catch(() => []), backend.gitBranches(root).catch(() => null), backend.gitRecentLog(50, root).catch(() => [])]);
+	const [tags, branches, recent] = await Promise.all([backend.gitTags(root).catch(() => []), backend.gitBranches(root).catch(() => null), backend.gitRecentLog(50, root, true).catch(() => [])]);
 	const day = (time: number) => localDay(new Date(time));
 	return [
 		...tags.map((tag) => ({ label: tag.name, value: { ref: `refs/tags/${tag.name}`, name: tag.name }, icon: "tag" as const, description: day(tag.time) })),
@@ -3073,7 +3076,7 @@ export async function gitRevertForRepo(explicitRepoRoot?: string, commit?: strin
 	if (!git) return;
 	let sha = commit;
 	if (!sha) {
-		const recent = await backend.gitRecentLog(50, git.root).catch(() => []);
+		const recent = await backend.gitRecentLog(50, git.root, true).catch(() => []);
 		if (git.isStale()) return;
 		if (!recent.length) return notify("There is no commit here yet to revert.");
 		const picked = await quickPick<string>({
@@ -3141,11 +3144,23 @@ export async function gitMergeBranchForRepo(explicitRepoRoot?: string) {
 	});
 	if (!picked || isStale()) return;
 	if (!(await confirmDirtyFilesForGitAction(`merging "${picked}"`, target.root, startId)) || isStale()) return;
-	const res = await backend.gitMerge(picked, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e), conflict: false }));
+	const merge = (how?: GitMergeHow): Promise<GitMergeResult> => backend.gitMerge(picked, target.root, how).catch((e: any) => ({ ok: false, message: String(e?.message ?? e), conflict: false }));
+	let res = await merge();
 	if (isStale()) return;
-	if (res.ok || res.conflict) await afterGitChanged(target.root, isStale);
+	if (res.forward) {
+		const here = info.current || "this commit";
+		const COMMIT = "With a merge commit";
+		const FORWARD = `Move ${here} on to it`;
+		// Taking in what is new on main is no event of its own. A finished branch is one.
+		const answer = await choose(`${here} has nothing that ${picked} does not have. Merge it with a commit of its own, which shows that it was a branch, or just move ${here} on?`, /^(?:main|master)$/.test(picked) ? [FORWARD, COMMIT] : [COMMIT, FORWARD]);
+		if (!answer || isStale()) return;
+		res = await merge(answer === COMMIT ? "commit" : "forward");
+		if (isStale()) return;
+	}
+	if (res.ok || res.conflict || res.staged) await afterGitChanged(target.root, isStale);
 	if (isStale()) return;
 	notify(res.message, res.ok || res.conflict ? "info" : "error");
+	if (res.staged) showWorkspacePanel("git");
 	if (res.conflict) {
 		showWorkspacePanel("git");
 		await openFirstConflict(target.root);
@@ -3288,9 +3303,10 @@ export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
 	if (isStale()) return;
 	if (!info) return notify("This folder is not in a Git repository.");
 	const prefix = target.name ? `${target.name} — ` : "";
-	const picked = await quickPick<string>({
+	const elsewhere = info.remote;
+	const answer = await quickPick<string>({
 		title: `${prefix}Switch Git branch (current: ${info.current || "detached"})`,
-		placeholder: "Filter local branches…",
+		placeholder: "Which branch?",
 		items: [
 			...info.branches.map((b) => ({
 				label: b.name,
@@ -3300,21 +3316,33 @@ export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
 				detail: b.upstream ? `tracks ${b.upstream}` : undefined,
 				description: b.lastSubject,
 			})),
-			// A branch's name has no space in it, so neither of these can be one.
+			// Only on a remote, as last fetched. Going to one makes it here.
+			...elsewhere.map((b, at) => ({
+				label: `${b.remote}/${b.name}`,
+				value: `${THERE}${at}`,
+				icon: "cloud" as const,
+				divide: at === 0,
+				detail: "not here yet",
+				description: b.lastSubject,
+			})),
+			// A branch's name has no space in it, so none of these can be one.
 			{ label: "Create new branch…", value: NEW_BRANCH, icon: "add" as const, divide: true, detail: "From where the folder stands now" },
 			...(info.branches.some((b) => !b.current) ? [{ label: `Merge a branch into ${info.current || "this commit"}…`, value: MERGE_BRANCH, icon: "git-merge" as const }] : []),
 		],
 	});
-	if (!picked || isStale()) return;
-	if (picked === NEW_BRANCH) return gitCreateBranchForRepo(target.root);
-	if (picked === MERGE_BRANCH) return gitMergeBranchForRepo(target.root);
-	if (picked === info.current) return notify(`Already on branch ${picked}.`);
+	if (!answer || isStale()) return;
+	if (answer === NEW_BRANCH) return gitCreateBranchForRepo(target.root);
+	if (answer === MERGE_BRANCH) return gitMergeBranchForRepo(target.root);
+	const there = answer.startsWith(THERE) ? elsewhere[Number(answer.slice(THERE.length))] : undefined;
+	const picked = there?.name ?? answer;
+	// A new repository is on a branch that has no commit: the one of that name on the remote can still be gone to.
+	if (!there && picked === info.current) return notify(`Already on branch ${picked}.`);
 	if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot switch branch in a read-only workspace folder.", "error");
 	if (isStale()) return;
 	if (!(await confirmDirtyFilesForGitAction(`switching to branch "${picked}"`, target.root, startId))) return;
 	if (isStale()) return;
 	if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot switch branch in a read-only workspace folder.", "error");
-	const res = await backend.gitCheckout(picked, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+	const res = await backend.gitCheckout(picked, target.root, there?.remote).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 	if (isStale()) return;
 	if (res.ok) await reconcileOpenTabsForRepo(target.root);
 	if (isStale()) return;
@@ -3357,7 +3385,11 @@ export async function gitRemoteForRepo(step: RemoteStep, explicitRepoRoot?: stri
 		} else if (res.stop === "behind") {
 			if ((await choose(`${res.message} Pull them first?`, ["Pull"])) !== "Pull" || isStale()) return;
 			return gitRemoteForRepo("pull", target.root);
-		} else return notify(res.message, res.ok ? "info" : "error");
+		} else {
+			// "Push" is gone when there is nothing left to push.
+			setTimeout(bringKeyboardBack);
+			return notify(res.message, res.ok ? "info" : "error");
+		}
 		if (isStale()) return;
 	}
 }

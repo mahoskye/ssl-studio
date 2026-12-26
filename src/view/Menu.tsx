@@ -25,6 +25,7 @@ export function nextItem(items: MenuItem[], from: number, by: 1 | -1): number {
 export function createMenuController(props: {
 	floating?: boolean;
 	items: () => MenuItem[] | Promise<MenuItem[]>;
+	home?: () => HTMLElement | null | undefined;
 }) {
 	const isFloating = () => props.floating !== false;
 	const [items, setItems] = createSignal<MenuItem[] | null>(null);
@@ -53,7 +54,7 @@ export function createMenuController(props: {
 		setMenuPopupOpen(menuToken, false);
 		list = undefined;
 		detachListeners();
-		if (refocus && button?.isConnected) button.focus();
+		if (refocus) (props.home?.() ?? (button?.isConnected ? button : null))?.focus();
 	};
 	const outside = (e: MouseEvent) => {
 		if (!list?.contains(e.target as Node) && !button?.contains(e.target as Node)) close(false);
@@ -214,6 +215,8 @@ export function Menu(props: {
 	 */
 	floating?: boolean;
 	items: () => MenuItem[] | Promise<MenuItem[]>;
+	/** What takes the keyboard when the menu closes. Its button, unless something is said here. */
+	home?: () => HTMLElement | null | undefined;
 	children: any;
 }) {
 	const ctrl = createMenuController(props);

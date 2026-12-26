@@ -1375,7 +1375,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 	};
 
 	const rel = (path: string) => (isUntitled(path) ? displayName(path) : relativeInWorkspace(path));
-	const matchesIn = (list: LineHit[]) => list.reduce((n, line) => n + line.matches.length, 0);
+	const matchesIn = (list: readonly LineHit[]) => list.reduce((n, line) => n + line.matches.length, 0);
 
 	const groups = createMemo(() => {
 		const map = new Map<string, LineHit[]>();
@@ -1773,6 +1773,22 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		return bad;
 	});
 
+	/** How many of the matches in each of these files Safe docs leaves as they are; undefined while the documents are still read. */
+	const stayingIn = (files: readonly (readonly [string, readonly LineHit[]])[]): Map<string, number> | undefined => {
+		const out = new Map<string, number>();
+		for (const [path, lines] of files) {
+			if (/\.plan\.json$/i.test(path)) {
+				if (safeDocInfo.loading) return undefined;
+				if (invalidPlanPaths().has(canonical(path))) out.set(path, matchesIn(lines));
+			} else if (/\.(md|markdown)$/i.test(path)) {
+				const spans = markdownSpansFor(path);
+				if (!spans) return undefined;
+				const kept = lines.reduce((n, line) => n + line.matches.filter((match) => overlapsProtectedSpan(match.column, match.length, spans.get(line.line))).length, 0);
+				if (kept) out.set(path, kept);
+			}
+		}
+		return out;
+	};
 	/** What each marked match of a line would become, by the column it starts at (using document-level Safe Docs spans). */
 	const becomes = (line: LineHit) => {
 		if (searched().syntheticQuery || isPathReadOnly(line.path)) return new Map<number, string>();
@@ -1867,7 +1883,15 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		replaceBody: try {
 			if (!skipConfirm) {
 				// The question names what is replaced: the text that was searched, with the switches it was searched with.
-				const prompt = replaceQuestion({ query, regex: options.regex, caseSensitive: options.caseSensitive, wholeWord: options.wholeWord, replacement: with_, matches: total, files: paths.length, safeDocs: protect, paths });
+				// The number in it is what will be replaced: it asked about 5 matches and replaced the 2 that are no link targets.
+				const staying = protect ? stayingIn(activeGroups) : new Map<string, number>();
+				const stay = staying && [...staying.values()].reduce((sum, n) => sum + n, 0);
+				if (stay !== undefined && stay === total) {
+					notify(`${stay === 1 ? "The one match is" : `All ${stay} matches are`} in link targets, YAML keys or a plan that would break, and Safe docs leaves those as they are. Turn it off in the scope menu to replace them too.`, "info");
+					return;
+				}
+				const inFiles = staying ? activeGroups.filter(([path, lines]) => (staying.get(path) ?? 0) < matchesIn(lines)).length : paths.length;
+				const prompt = replaceQuestion({ query, regex: options.regex, caseSensitive: options.caseSensitive, wholeWord: options.wholeWord, replacement: with_, matches: total - (stay ?? 0), files: inFiles, safeDocs: protect, paths, staying: stay });
 				const roTail = formatReadOnlySkipNote(skippedReadOnly, "sentence");
 				const fullPrompt = roTail ? `${prompt} ${roTail}` : prompt;
 				if (paths.length > 1) {

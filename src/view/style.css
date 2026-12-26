@@ -535,7 +535,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 /* The letter says how the file changed; its colour only repeats it. */
 .git-letter { flex: none; width: calc(16px * var(--ui-scale)); text-align: center; font-family: var(--code-font); font-size: var(--text-sm); font-weight: 600; color: var(--muted); }
 .git-letter.modified, .git-letter.renamed { color: var(--info); }
-.git-letter.added, .git-letter.untracked { color: var(--ok); }
+.git-letter.added, .git-letter.untracked, .git-letter.settled { color: var(--ok); }
 .git-letter.deleted, .git-letter.conflict { color: var(--error); }
 .statusbar .git-item { display: inline-flex; align-items: center; gap: var(--space-2); }
 .statusbar .problem-counts { display: inline-flex; align-items: center; gap: var(--space-2); }
@@ -2932,26 +2932,34 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .git-graph-row { width: 100%; display: flex; align-items: stretch; gap: var(--space-2); padding: 2px var(--space-2); border-radius: var(--radius-sm); text-align: left; min-width: 0; }
 .git-graph-row:hover { background: var(--hover); }
 .git-graph-item.expanded > .git-graph-row { background: var(--selected); }
-.git-graph-rail { position: relative; flex: none; width: 14px; display: flex; flex-direction: column; align-items: center; }
-.git-graph-line { width: 2px; flex: 1; min-height: 5px; background: color-mix(in srgb, var(--accent) 45%, var(--border)); }
-.git-graph-line.hide { visibility: hidden; }
-.git-graph-node { width: 8px; height: 8px; border-radius: 50%; flex: none; border: 2px solid var(--accent); background: var(--side-bg); }
-.git-graph-node.head { background: var(--accent); }
-.git-graph-node.merge { border-color: var(--info); }
+.git-graph-rail { position: relative; flex: none; align-self: stretch; }
+.git-graph-rail svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.git-graph-rail path { fill: none; stroke: color-mix(in srgb, var(--lane) 65%, var(--border)); stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.git-graph-node { position: absolute; top: 50%; width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--lane); background: var(--side-bg); transform: translate(-50%, -50%); }
+.git-graph-node.head { background: var(--lane); }
+/* A merge is a ring with something in it. */
+.git-graph-node.merge:not(.head) { background: radial-gradient(circle, var(--lane) 0 1.5px, var(--side-bg) 2px); }
+.git-graph-below { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: color-mix(in srgb, var(--lane) 65%, var(--border)); }
+.git-lane-0 { --lane: var(--accent); }
+.git-lane-1 { --lane: var(--info); }
+.git-lane-2 { --lane: var(--ok); }
+.git-lane-3 { --lane: var(--warning); }
+.git-lane-4 { --lane: var(--muted); }
 .git-graph-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding: 2px 0; }
 .git-graph-top { display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; }
 .git-graph-subj { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-md); color: var(--fg); line-height: 1.3; }
 .git-graph-item.head .git-graph-subj { color: var(--strong-fg); font-weight: 500; }
 .git-graph-age { flex: none; font-size: var(--text-xs); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.git-graph-meta { display: flex; align-items: center; gap: var(--space-2); min-width: 0; overflow: hidden; }
+.git-graph-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--space-2); min-width: 0; overflow: hidden; }
 .git-graph-author { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); color: var(--muted); }
-.git-ref-list { display: inline-flex; align-items: center; gap: 3px; flex: 0 1 auto; min-width: 0; overflow: hidden; }
-.git-ref-badge { padding: 0 5px; border-radius: var(--radius-sm); font-family: var(--code-font); font-size: 10px; font-weight: 500; line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
+.git-ref-list { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 3px; flex: 0 1 auto; min-width: 0; overflow: hidden; }
+.git-ref-badge { padding: 0 5px; border-radius: var(--radius-sm); font-family: var(--code-font); font-size: 10px; font-weight: 500; line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.git-ref-badge .codicon-glyph { margin-left: 3px; font-size: 11px; vertical-align: -1px; }
 .git-ref-badge.head { background: var(--button-bg); color: var(--button-fg); }
 .git-ref-badge.branch { background: color-mix(in srgb, var(--accent) 16%, var(--side-bg)); color: var(--strong-fg); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); }
 .git-ref-badge.remote { background: color-mix(in srgb, var(--info) 14%, var(--side-bg)); color: var(--strong-fg); border: 1px solid color-mix(in srgb, var(--info) 40%, var(--border)); }
 .git-ref-badge.tag { background: color-mix(in srgb, var(--warning) 16%, var(--side-bg)); color: var(--strong-fg); border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border)); }
-.git-graph-files { margin: 1px 0 4px 18px; padding-left: 8px; border-left: 1px solid color-mix(in srgb, var(--border) 85%, transparent); }
+.git-graph-files { position: relative; margin: 0; padding: 1px 0 4px; }
 
 .git-ticket-log-body { padding: var(--space-1) var(--space-3) var(--space-3); }
 .git-commit-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }

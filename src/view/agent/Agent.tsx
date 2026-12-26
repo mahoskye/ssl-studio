@@ -3,8 +3,9 @@
 import { appMade } from "../editor/appMade";
 import { Icon, type IconName } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
+import { keyboardIsLost } from "../keyboardHome";
 import { showPanel } from "../panels/registry";
-import { createEffect, createMemo, createSignal, createStore, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createStore, For, onCleanup, flush, onSettled, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { activeEditor, editorsFiled } from "../editor/EditorGroup";
 import { activeLiveEditor, liveSelectionVersion } from "../editor/liveBridge";
@@ -15,7 +16,7 @@ import { diagnostics as lspDiagnostics, session as lspSession } from "../lsp/ses
 import { analyzeStrictly } from "../lsp/strict";
 import { mend } from "./mend";
 import { runDataSource, scriptCallName } from "../../shared/callPath";
-import { changes, keep, mark, newProblems, newTurn, restoreChanges, see, seeProblem, undo, type AgentChange } from "./editorTools";
+import { changes, keep, mark, newProblems, newTurn, restoreChanges, see, seeProblem, takenBackIn, undo, type AgentChange } from "./editorTools";
 import { review, openReview, problemsOf, refreshSslProposalChecks, type Check, type Problem } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import {
@@ -99,7 +100,7 @@ import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { checkTables } from "../../shared/docTables";
 import { frontMatter, many, withFrontMatter } from "../../shared/frontMatter";
 import { ChangedLine, LookedLine, ThoughtLine } from "./FoldedLines";
-import { feedOf, questionParts, TURN_ENDED, type FeedRow } from "./feed";
+import { feedOf, GO_ON, lastAsked, questionParts, TURN_ENDED, type FeedRow } from "./feed";
 import { Waited } from "./Waited";
 import { wrapInCodeFence } from "../../shared/markdownFences";
 import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdownReviewExtraction, type ExtractedPlanTestCase } from "../../shared/menuBar";
@@ -1468,9 +1469,11 @@ async function runAskAbout(
 		notify("The agent is still working on the last request.");
 		return false;
 	}
+	const undone = takenBackIn(untrack(() => snapshot(agent).chatSession));
 	const text = composeQuestion(question, context && { ...context, file, calledAs: calledFromOutside(file) }, prepared.text || undefined, {
 		permissionProfile: ctx.activeCustomAgent?.permissionProfile ?? "sandbox",
 		editorTools,
+		takenBack: undone.files,
 	});
 	const nativeLabels = [
 		...(activeRuntimeAgent && ctx.activeCustomAgent ? [`agent:${ctx.activeCustomAgent.name}`] : []),
@@ -1516,6 +1519,7 @@ async function runAskAbout(
 			isCatalogPrompt,
 		},
 	});
+	if (reply) undone.told();
 	// Discard post-await session & context hash updates if the workspace changed mid-turn.
 	if (!sameWorkspace()) {
 		if (reply?.sessionID && reply.sessionID !== chatSession) {
@@ -2159,13 +2163,13 @@ function SessionBreakLine(props: { text: string }) {
 }
 
 const STOPPED_BY_YOU = turnNote("stopped by you", {});
-/** What a turn that was broken off is asked to go on with: the conversation has the rest. */
-const GO_ON = "Go on where you stopped, and finish it.";
 
 /** A turn that ended without its answer: that it did, why, what it took, and the way to go on. */
 function TurnEnded(props: { entry: Entry }) {
 	const lines = () => props.entry.text.split("\n");
-	const last = () => !agent.busy && !preparing() && Boolean(agent.chatSession) && agent.entries.at(-1)?.id === props.entry.id;
+	const last = () => !agent.busy && !preparing() && agent.entries.findLast((e) => !isSessionBreak(e))?.id === props.entry.id;
+	/** What to ask to have it done after all: to go on, or the same again where the session it was asked in has ended. */
+	const next = () => (agent.chatSession ? GO_ON : lastAsked(agent.entries));
 	return (
 		<div class={["entry agent-ended", { mine: lines()[0] === STOPPED_BY_YOU }]} role="status">
 			<Show when={lines()[0] !== STOPPED_BY_YOU}><Icon name="warning" /></Show>
@@ -2173,9 +2177,13 @@ function TurnEnded(props: { entry: Entry }) {
 				<strong>{lines()[0]}</strong>
 				<For each={lines().slice(1)}>{(line) => <p>{line}</p>}</For>
 			</div>
-			<Show when={last()}>
-				<button type="button" title={`Asks the agent: ${GO_ON}`} onClick={() => void safely("The question was not sent", () => askAbout(GO_ON, false))}>
-					Continue
+			<Show when={last() && next()}>
+				<button
+					type="button"
+					title={agent.chatSession ? `Asks the agent: ${GO_ON}` : "Asks the same again, in a new session. What the agent has changed until then stays."}
+					onClick={() => (agent.chatSession || !askFromPanel ? void safely("The question was not sent", () => askAbout(next(), false)) : askFromPanel(writtenNow(next())))}
+				>
+					{agent.chatSession ? "Continue" : "Ask again"}
 				</button>
 			</Show>
 		</div>
@@ -2552,24 +2560,17 @@ function ChangedFiles(props: { leave: () => void }) {
 	const list = () => changes.list;
 	const total = () => list().reduce((sum, c) => ({ added: sum.added + c.added, removed: sum.removed + c.removed }), { added: 0, removed: 0 });
 	const isBusy = () => agent.busy && !agent.elsewhere;
-	// The button that was pressed goes with its file: the keyboard goes on to the next one, or to the question.
+	// The button that was pressed goes with its file: the keyboard goes on to the next one, or to the question. Several
+	// files go one after another, and each is saved: that is looked at once the last of them is done.
 	let section: HTMLElement | undefined;
-	let pressed = false;
-	const press = (act: () => void) => () => ((pressed = true), act());
-	createEffect(
-		() => list().length,
-		() => {
-			if (!pressed) return;
-			pressed = false;
-			requestAnimationFrame(() => {
-				if (document.activeElement && document.activeElement !== document.body) return;
-				// Several files go one after another: what is left is asked now, not when the first of them went.
-				const next = snapshot(changes).list.length ? section?.querySelector<HTMLElement>("button.primary") : null;
-				if (next) next.focus();
-				else props.leave();
-			});
-		},
-	);
+	const press = (act: () => Promise<unknown>) => () =>
+		void act().then(() => {
+			flush();
+			if (document.activeElement && document.activeElement !== document.body) return;
+			const next = snapshot(changes).list.length ? section?.querySelector<HTMLElement>("button.primary") : null;
+			if (next) next.focus();
+			else props.leave();
+		});
 	createEffect(() => workspaceKey(), () => restoreChanges());
 	// A file that is opened again has its marks again.
 	createEffect(
@@ -3285,6 +3286,14 @@ export function AgentPanel() {
 		return () => observer.disconnect();
 	});
 	createEffect(draft, (text) => contextBack(text));
+	// "Stop" goes away with the reply, and the keyboard was on it: what follows is mostly another question.
+	createEffect(
+		() => agent.busy,
+		(busy, was) => {
+			// With something written in it, a second Enter that was meant for the button would send that.
+			if (was && !busy) setTimeout(() => keyboardIsLost() && !untrack(draft).trim() && box?.focus());
+		},
+	);
 	const send = () => {
 		const result = composerSend(untrack(draft), snapshot(agent).busy || jobIsOut() || preparingLock);
 		setDraft(result.draft);
@@ -4607,7 +4616,7 @@ export function AgentPanel() {
 				</Show>
 				{/* Only what goes with the question, each taken off with a click. The rest is in "Add context". */}
 				<div class="agent-ctx-chips" role="group" aria-label="Goes with the question">
-					<Menu floating class="agent-add" label="Add context" title="Choose what to send with the question: code, ticket, tables, documents, files, skills" items={contextItems}>
+					<Menu floating class="agent-add" label="Add context" title="Choose what to send with the question: code, ticket, tables, documents, files, skills" items={contextItems} home={() => box}>
 						<Icon name="add" /> Context
 					</Menu>
 					<For each={goesWith()} keyed={(chip) => chip.id}>

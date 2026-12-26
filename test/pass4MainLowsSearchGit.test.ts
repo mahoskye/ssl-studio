@@ -202,6 +202,16 @@ describe("2. Replace all: what is replaced is named, and is the text in the sear
 		expect([said("/ws/a.ssl", "/ws/notes.MD"), said("/ws/flow.plan.json")]).toEqual([true, true]);
 	});
 
+	test("The question gives the number that is replaced, and how many Safe docs leaves as they are", () => {
+		const asked = { query: "old.md", replacement: "new.md", matches: 2, files: 1, safeDocs: true, paths: ["/ws/notes.md"] };
+		expect(replaceQuestion({ ...asked, staying: 3 })).toBe(
+			`Replace 2 matches of “old.md” in 1 file with “new.md”? ${kept} 3 more matches stay as they are: they are in a link’s target, a YAML key or a plan it would break. Turn off “Safe docs” in the scope menu to replace them too.`,
+		);
+		expect(replaceQuestion({ ...asked, staying: 1 })).toContain(" One more match stays as it is: it is in a link’s target, a YAML key or a plan it would break. Turn off “Safe docs” in the scope menu to replace it too.");
+		// With nothing to leave there is nothing to say.
+		expect(replaceQuestion({ ...asked, staying: 0 })).toBe(`Replace 2 matches of “old.md” in 1 file with “new.md”? ${kept}`);
+	});
+
 	test("it says how the text was searched: as a regular expression, and with which switches", () => {
 		expect(searchedWords("sName")).toBe("“sName”");
 		expect(searchedWords("sName", { caseSensitive: true })).toBe("“sName” (match case)");
@@ -261,7 +271,7 @@ describe("2. Replace all: what is replaced is named, and is the text in the sear
 		const replace = between(src, "const executeReplace = async (skipConfirm: boolean) => {", "const replaceAll = () => executeReplace(false);");
 		expect(replace).toContain("const searchedFor = asked();\n\t\tconst query = effectiveAsked() || searchedFor;");
 		// The question is asked of the text and the switches the replace is then made with.
-		expect(replace).toContain("const prompt = replaceQuestion({ query, regex: options.regex, caseSensitive: options.caseSensitive, wholeWord: options.wholeWord, replacement: with_, matches: total, files: paths.length, safeDocs: protect, paths });");
+		expect(replace).toContain("const prompt = replaceQuestion({ query, regex: options.regex, caseSensitive: options.caseSensitive, wholeWord: options.wholeWord, replacement: with_, matches: total - (stay ?? 0), files: inFiles, safeDocs: protect, paths, staying: stay });");
 		expect(replace).toContain("const results = await backend.replace(query, with_, replaceOptions, onDiskPaths);");
 		expect(replace).toContain("await run({ query: searchedFor });");
 		expect(replace).not.toContain("await run();");

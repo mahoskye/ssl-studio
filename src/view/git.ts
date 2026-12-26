@@ -441,14 +441,34 @@ async function chooseSide(file: GitFile): Promise<void> {
 		title: baseName(file.path),
 		placeholder: conflictSaid(file),
 		items: [
-			{ label: GIT_ACTIONS.acceptCurrent, value: GIT_ACTIONS.acceptCurrent, description: file.gone === "here" ? "Leave it removed" : "Keep the file as it is here", icon: "check" },
-			{ label: GIT_ACTIONS.acceptIncoming, value: GIT_ACTIONS.acceptIncoming, description: file.gone === "there" ? "Remove it here too" : "Take the file as the other branch has it", icon: "git-merge" },
-			{ label: OPEN, value: OPEN, description: "Settle it by hand, then stage it", icon: "go-to-file" },
-		],
+			{ label: GIT_ACTIONS.acceptCurrent, value: GIT_ACTIONS.acceptCurrent, description: file.gone === "here" || file.gone === "both" ? "Leave it removed" : "Keep the file as it is here", icon: "check" as const },
+			{ label: GIT_ACTIONS.acceptIncoming, value: GIT_ACTIONS.acceptIncoming, description: file.gone === "there" ? "Remove it here too" : "Take the file as it comes in", icon: "git-merge" as const },
+			{ label: OPEN, value: OPEN, description: "Settle it by hand, then stage it", icon: "go-to-file" as const },
+		].slice(0, file.gone === "both" ? 1 : 3),
 	});
 	if (!picked || gitWorkspaceIdentity() !== startId) return;
 	if (picked === OPEN) return void (await openFile(file.path, { keep: true }));
 	await takeSide(file, picked === GIT_ACTIONS.acceptCurrent ? "current" : "incoming");
+}
+
+/** What one side of a conflict changed in the text git compares both with, to be read beside the marks. Nothing here changes the file. */
+export async function showSide(file: GitFile, side: "current" | "incoming"): Promise<void> {
+	const startId = gitWorkspaceIdentity();
+	const name = baseName(file.path);
+	const [before, after] = await Promise.all([backend.gitBase(file.path, "before"), backend.gitBase(file.path, side === "current" ? "here" : "there")]).catch(() => [null, null] as const);
+	if (gitWorkspaceIdentity() !== startId) return;
+	if (after === null) return notify(`${name} is not text in git, or not in conflict any more: there is nothing of it to compare.`);
+	await openReview({
+		title: `${name}: ${side} changes`,
+		path: file.path,
+		original: before ?? "",
+		proposed: after,
+		language: languageFor(file.path),
+		compare: { left: before === null ? "Not there under this name" : "What both sides began with", right: side === "current" ? "Current" : "Incoming" },
+		opensFile: true,
+		replaceable: true,
+		onAccept: () => {},
+	});
 }
 
 /** Settles a file with one side of it, whole, and goes on to the next one in conflict. */
@@ -475,8 +495,8 @@ export async function takeSide(file: GitFile, side: "current" | "incoming"): Pro
 	if (isStale()) return;
 	await seenAgain(file.path, true, isStale);
 	if (isStale()) return;
-	const removed = file.gone === (side === "current" ? "here" : "there");
-	notify(`${baseName(file.path)} is ${removed ? "removed" : side === "current" ? "kept as it was here" : "taken as the other branch has it"}, and staged.`);
+	const removed = file.gone === "both" || file.gone === (side === "current" ? "here" : "there");
+	notify(`${baseName(file.path)} is ${removed ? "removed" : side === "current" ? "kept as it was here" : "taken as it came in"}, and staged.`);
 	await openFirstConflict(repoForPath(file.path)?.root);
 }
 

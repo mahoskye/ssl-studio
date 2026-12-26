@@ -955,6 +955,26 @@ describe("5. bundle-lsp: the binary and its licence files arrive together or not
 		).rejects.toThrow(/Nothing arrived for .*THIRD-PARTY-NOTICES\.md/);
 		expect(readdirSync(vendorDir)).toEqual([]);
 	});
+
+	test("a server that is out of breath is asked again, and one that has no such file is not", async () => {
+		const asked = { "/tired": 0, "/none": 0, "/down": 0 };
+		using server = Bun.serve({
+			port: 0,
+			fetch(request) {
+				const at = new URL(request.url).pathname as keyof typeof asked;
+				asked[at]++;
+				if (at === "/none") return new Response("", { status: 404 });
+				return at === "/tired" && asked[at] === 3 ? new Response("licence") : new Response("", { status: 503 });
+			},
+		});
+		const path = join(fresh("asked-again"), "LICENSE");
+		const from = (at: string) => bundle.fetchFile(`http://127.0.0.1:${server.port}${at}`, path, 1);
+		await from("/tired");
+		expect(readFileSync(path, "utf8")).toBe("licence");
+		await expect(from("/none")).rejects.toThrow("404");
+		await expect(from("/down")).rejects.toThrow("503");
+		expect(asked).toEqual({ "/tired": 3, "/none": 1, "/down": 3 });
+	});
 });
 
 describe("5. tools: what cannot be started is not a language server", () => {

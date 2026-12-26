@@ -90,6 +90,7 @@ export type HistoryController = {
 	showSnapshot: (snap: Loaded<Snapshot>) => Promise<void>;
 	showCommitVsCurrent: (commit: Loaded<GitCommit>) => Promise<void>;
 	showCommitDiff: (commit: Loaded<GitCommit>) => Promise<void>;
+	showRow: (item: TimelineItem<Loaded<Snapshot>, Loaded<GitCommit>>) => Promise<void>;
 	compareTwoRevs: (a: HistoryRev, b: HistoryRev) => Promise<void>;
 	compareBaseWithCurrent: () => Promise<void>;
 	scheduleScrub: (index: number, immediate?: boolean) => void;
@@ -111,6 +112,8 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	const [baseRev, setBaseRev] = createSignal<HistoryRev | null>(null);
 	const [filter, setFilter] = createSignal<TimelineFilter>("all");
 	const [scrubMode, setScrubMode] = createSignal<ScrubMode>("step");
+	/** The mode that was pressed. What a click on a row shows follows it, and only until then the kind of the row. */
+	const [chosenMode, setChosenMode] = createSignal<ScrubMode | null>(null);
 	/** Key of the revision currently displayed by the Time-Travel Scrubber, or "current" when comparing latest -> Current, or null when idle. */
 	const [scrubKey, setScrubKey] = createSignal<string | null>(null);
 	const [scrubBusy, setScrubBusy] = createSignal(false);
@@ -821,7 +824,21 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		}, 45);
 	};
 
+	/**
+	 * What a click on a row shows, as in VS Code: a commit what it changed, a snapshot how it differs from the file now
+	 * (which is how it is got back). With "Step" or "vs Current" pressed, both show that.
+	 */
+	const showRow = (item: TimelineItem<Loaded<Snapshot>, Loaded<GitCommit>>): Promise<void> => {
+		const mode = chosenMode();
+		if (item.kind === "commit") return mode === "current" ? showCommitVsCurrent(item.commit) : showCommitDiff(item.commit);
+		if (mode !== "step") return showSnapshot(item.snap);
+		const at = chronological().findIndex((each) => itemToRev(each).key === snapToRev(item.snap).key);
+		return at < 0 ? showSnapshot(item.snap) : renderScrubAt(at, "step").then(() => undefined);
+	};
+
 	const switchScrubMode = (nextMode: ScrubMode) => {
+		if (disposed) return;
+		setChosenMode(nextMode);
 		if (disposed || scrubMode() === nextMode) return;
 		if (!hasActiveScrub()) {
 			setScrubMode(nextMode);
@@ -1189,6 +1206,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		showSnapshot,
 		showCommitVsCurrent,
 		showCommitDiff,
+		showRow,
 		compareTwoRevs,
 		compareBaseWithCurrent,
 		scheduleScrub,
@@ -1409,7 +1427,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 																	title={`${sourceTitle(snap)}${sub() ? ` (${sub()})` : ""}\n${when(snap.time)} · ${size(snap.size)}\n${
 																		(() => {
 																			const b = baseRev();
-																			if (!b) return "Click to compare against Current; right-click for label, pin, compare, or delete.";
+																			if (!b) return `${chosenMode() === "step" ? "Click for what changed here" : "Click to compare with the file now, and to restore it"}; right-click for label, pin, compare, or delete.`;
 																			return isBase()
 																				? "Click or press Enter to clear compare base."
 																				: `Click or press Enter to compare with ${b.label}.`;
@@ -1420,7 +1438,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 																		const action = resolveRowActivation(b, rev().key);
 																		if (action === "clear-base") setBaseRev(null);
 																		else if (action === "compare-base" && b) void compareTwoRevs(b, rev());
-																		else void showSnapshot(snap);
+																		else void showRow({ kind: "snapshot", snap } as TimelineItem<Loaded<Snapshot>, Loaded<GitCommit>>);
 																	}}
 																	onMenu={(at) => void openSnapshotMenu(snap, at)}
 																>
@@ -1535,7 +1553,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 																title={`${commit.shortSha} · ${commit.subject}\n${commit.author ? `${commit.author} · ` : ""}${when(commit.time)}\n${
 																	(() => {
 																		const b = baseRev();
-																		if (!b) return `Click to compare with Current; right-click for commit diff (${commit.shortSha}~1..${commit.shortSha}) or Compare with…`;
+																		if (!b) return `${chosenMode() === "current" ? "Click to compare with the file now" : `Click for what ${commit.shortSha} changed`}; right-click to compare or to restore.`;
 																		return isBase()
 																			? "Click or press Enter to clear compare base."
 																			: `Click or press Enter to compare with ${b.label}.`;
@@ -1546,7 +1564,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 																	const action = resolveRowActivation(b, rev().key);
 																	if (action === "clear-base") setBaseRev(null);
 																	else if (action === "compare-base" && b) void compareTwoRevs(b, rev());
-																	else void showCommitVsCurrent(commit);
+																	else void showRow({ kind: "commit", commit } as TimelineItem<Loaded<Snapshot>, Loaded<GitCommit>>);
 																}}
 																onMenu={(at) => void openCommitMenu(commit, at)}
 															>
@@ -1574,9 +1592,9 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 																				<button
 																					type="button"
 																					tabindex={-1}
-																					title={`View commit diff (${commit.shortSha}~1..${commit.shortSha})`}
-																					aria-label={`View commit diff for ${commit.shortSha}`}
-																					onClick={() => void showCommitDiff(commit)}
+																					title={`Compare ${commit.shortSha} with the file now, and restore it`}
+																					aria-label={`Compare ${commit.shortSha} with the file now`}
+																					onClick={() => void showCommitVsCurrent(commit)}
 																				>
 																					<Icon name="split-horizontal" />
 																				</button>

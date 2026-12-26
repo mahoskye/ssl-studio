@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { Subprocess } from "bun";
 import { hasConflictMarks, namesSaid, parseStatus, stashName, type GitFile, type GitStatus, type GitStep } from "../shared/gitStatus";
 import { commits, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RemoteOptions } from "../shared/gitRemote";
-import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeResult, GitSides, GitStashAction, GitStashOptions, GitStashResult, StageParts, TicketGitCommit } from "../shared/protocol";
+import type { GitActionResult, GitBaseOf, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeHow, GitMergeResult, GitOwnChanges, GitSides, GitStashAction, GitStashOptions, GitStashResult, StageParts, TicketGitCommit } from "../shared/protocol";
 import { takesBack, type FilesSince } from "../shared/filesSince";
 import { sameLines, turned, withChanges } from "../shared/stageParts";
 import { decode, encode, encodingOf, looksBinary, type Encoding } from "./encoding";
@@ -128,6 +128,8 @@ export function holdsOwnRepository(path: string): boolean {
  * warning on the side: it was in no list of changes, and a commit went out without it.
  */
 const LONG_PATHS = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
+/** Two settings of a person's own git that put more, or less, into its answers than was asked for: what is read here is always the same. */
+const AS_ASKED = ["-c", "log.showSignature=false", "-c", "diff.relative=false"];
 
 const SKIP_NESTED_GIT_SCAN = new Set(["node_modules", ".ssl-studio", ".hutch"]);
 
@@ -566,7 +568,7 @@ export class Git {
 		const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
 		const maxStdoutBytes = options?.maxStdoutBytes ?? this.defaultMaxStdoutBytes;
 		const cwd = options?.cwd ?? this.root;
-		const proc = Bun.spawn(["git", "--no-optional-locks", "--literal-pathspecs", ...LONG_PATHS, "-C", cwd, ...args], {
+		const proc = Bun.spawn(["git", "--no-optional-locks", "--literal-pathspecs", ...LONG_PATHS, ...AS_ASKED, "-C", cwd, ...args], {
 			stdin: options?.stdin ?? "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -928,12 +930,12 @@ export class Git {
 	}
 
 	/**
-	 * A file as it was: in the last commit ("head"), or as it is staged ("index"). Null when it was not there, or
-	 * was not text.
+	 * A file as it was: in the last commit ("head"), or as it is staged ("index"). Of one in conflict: as it was before
+	 * the two went apart, as it is here, or on the other branch. Null when it was not there, or was not text.
 	 */
-	async base(path: string, from: "head" | "index"): Promise<string | null> {
+	async base(path: string, from: GitBaseOf): Promise<string | null> {
 		const gitPath = await this.namedOrRepo(path);
-		const ran = await this.run(["show", `${from === "head" ? "HEAD" : ""}:${gitPath}`]);
+		const ran = await this.run(["show", `${{ head: "HEAD:", index: ":", before: ":1:", here: ":2:", there: ":3:" }[from]}${gitPath}`]);
 		if (ran.truncated || ran.code !== 0 || looksBinary(ran.out)) return null;
 		try {
 			return decode(ran.out).text;
@@ -1039,20 +1041,35 @@ export class Git {
 		return ran.code === 0 ? parseCommitLogZ(text(ran.out), this.prefix, false) : [];
 	}
 
-	/** Recent local Git commits on HEAD with ref decorations, parent SHAs, and changed files (ADR 0022: local only). */
-	async recentLog(limit = 25): Promise<GitGraphCommit[]> {
+	/**
+	 * The last commits that HEAD has, those of the branches merged into it too, with ref decorations, parents and
+	 * changed files (ADR 0022: local only). Each comes before its parents. A merge has the files it brought.
+	 *
+	 * `toChoose`: for a list one commit is chosen from. The newest come first, and those of this branch are among them,
+	 * however many a merge has brought since.
+	 */
+	async recentLog(limit = 25, toChoose = false): Promise<GitGraphCommit[]> {
 		if (!(await this.repository())) return [];
+		if (!toChoose) return this.graphLog(limit, "--topo-order");
+		const [all, own] = await Promise.all([this.graphLog(limit, "--date-order"), this.graphLog(limit, "--first-parent")]);
+		// The first is always the one the folder stands on, whatever the clocks say.
+		const known = new Set([own[0]?.sha]);
+		return [...own.slice(0, 1), ...[...all, ...own].filter(({ sha }) => !known.has(sha) && known.add(sha)).sort((a, b) => b.time - a.time)];
+	}
+
+	private async graphLog(limit: number, order: "--topo-order" | "--date-order" | "--first-parent"): Promise<GitGraphCommit[]> {
 		const cap = Math.max(1, Math.min(2000, Math.round(limit)));
 		const ran = await this.run([
 			"-c",
 			"core.quotePath=false",
 			"log",
-			"-m",
+			order,
+			"--decorate=full",
+			"--diff-merges=first-parent",
 			"-M",
-			"--first-parent",
 			"-n",
 			String(cap),
-			"--format=%x1e%H%x1f%h%x1f%ct%x1f%an%x1f%D%x1f%p%x1f%s",
+			"--format=%x1e%H%x1f%h%x1f%ct%x1f%an%x1f%D%x1f%P%x1f%s",
 			"--name-status",
 			"-z",
 			"--",
@@ -1161,10 +1178,46 @@ export class Git {
 		}
 	}
 
-	/** Reads a file's text before (`sha~1`) and after (`sha`) a specific commit for commit-level diffing, following renames. */
-	async commitFile(path: string, sha: string, repoPath?: string): Promise<{ before: string | null; after: string | null }> {
+	/**
+	 * What the branch that is checked out has and the main one has not: all its commits taken together, against where it
+	 * left. On the main branch itself it is what its remote does not have yet. Of the main branch here and that of the
+	 * remote the one counts that has more of it: a branch that began at a newer origin/main did not make what is new there.
+	 */
+	async ownChanges(): Promise<GitOwnChanges | null> {
+		if (!(await this.repository())) return null;
+		const branch = await this.headName();
+		if (!branch) return null;
+		const known = await this.run(["for-each-ref", "--format=%(refname)%00%(upstream)%00%(symref)", "refs/heads/main", "refs/heads/master", ...["HEAD", "main", "master"].map((name) => `refs/remotes/*/${name}`)]);
+		if (known.code !== 0) return null;
+		const refs = text(known.out).split(/\r?\n/).filter(Boolean).map((line) => line.split("\0")).filter(([ref]) => /^refs\/(?:heads|remotes\/.+)\/(?:HEAD|main|master)$/.test(ref!)); // "master/one" is asked for with "master".
+		const own = refs.find(([ref]) => ref === `refs/heads/${branch}`);
+		const bases = own ? [own[1]!] : refs.flatMap(([ref, upstream, points]) => (points ? [points] : [ref!, upstream!]));
+		const counted = await Promise.all(
+			[...new Set(bases.filter(Boolean))].map(async (ref) => {
+				const ran = await this.run(["rev-list", "--count", `${ref}..HEAD`]);
+				return { ref, commits: ran.code === 0 ? Number(text(ran.out)) : Number.NaN };
+			}),
+		);
+		const base = counted.filter((each) => Number.isFinite(each.commits)).sort((a, b) => a.commits - b.commits)[0];
+		// One commit is the first row of the graph already.
+		if (!base || base.commits < 2) return null;
+		const parted = await this.run(["merge-base", base.ref, "HEAD"]);
+		const head = await this.run(["rev-parse", "HEAD"]);
+		if (parted.code !== 0 || head.code !== 0) return null;
+		const [since, sha] = [text(parted.out).trim(), text(head.out).trim()];
+		const changed = await this.run(["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--name-status", "-M", "-z", since, sha, "--"]);
+		if (changed.code !== 0 || changed.truncated) return null;
+		const files = parseNameStatusZ(text(changed.out)).map(({ status, path }) => {
+			const inWorkspace = !this.prefix || path.startsWith(this.prefix);
+			return { status, path: inWorkspace ? path.slice(this.prefix.length) : path, repoPath: path, inWorkspace };
+		});
+		return { branch, base: base.ref.replace(/^refs\/(?:heads|remotes)\//, ""), since, sha, commits: base.commits, files };
+	}
+
+	/** Reads a file's text before (`sha~1`, or `since`) and after (`sha`) a specific commit for commit-level diffing, following renames. */
+	async commitFile(path: string, sha: string, repoPath?: string, since?: string): Promise<{ before: string | null; after: string | null }> {
 		const clean = sha.trim();
-		if (!/^[0-9a-f]{4,40}$/i.test(clean)) return { before: null, after: null };
+		if (!/^[0-9a-f]{4,40}$/i.test(clean) || (since !== undefined && !/^[0-9a-f]{40}$/i.test(since))) return { before: null, after: null };
 		if (!(await this.repository())) return { before: null, after: null };
 		let gitPath: string;
 		if (repoPath !== undefined && repoPath.trim() !== "") {
@@ -1180,11 +1233,11 @@ export class Git {
 			"diff-tree",
 			"--no-commit-id",
 			"-r",
-			"-m",
+			...(since ? [] : ["-m", "--first-parent"]),
 			"-M",
-			"--first-parent",
 			"--name-status",
 			"-z",
+			...(since ? [since] : []),
 			clean,
 		]);
 		if (diffTree.code === 0 && !diffTree.truncated) {
@@ -1192,7 +1245,7 @@ export class Git {
 			if (renamed?.oldPath) parentGitPath = renamed.oldPath;
 		}
 		const [before, after] = await Promise.all([
-			this.show(path, `${clean}~1`, parentGitPath),
+			this.show(path, since ?? `${clean}~1`, parentGitPath),
 			this.show(path, clean, gitPath),
 		]);
 		return { before, after };
@@ -1551,15 +1604,42 @@ export class Git {
 				if (det.code === 0) current = text(det.out).trim();
 			}
 		}
-		return { current, branches: list };
+		return { current, branches: list, remote: await this.branchesElsewhere(new Set(list.map((each) => each.name))) };
 	}
 
-	/** Switches to an existing local Git branch after validating the ref name safely. */
-	async checkout(branch: string, guard?: () => void): Promise<GitActionResult> {
+	/** What the remotes had when they were asked last, without the branches there is one of the same name of here. */
+	private async branchesElsewhere(here: Set<string>): Promise<GitBranchesResult["remote"]> {
+		const remotes = await this.remotes();
+		if (!remotes.length) return [];
+		const ran = await this.run(["for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=2)\x1f%(symref)\x1f%(subject)", "refs/remotes"]);
+		if (ran.code !== 0) return [];
+		return text(ran.out)
+			.split(/\r?\n/)
+			.flatMap((line) => {
+				const [full = "", points, ...subject] = line.split("\x1f");
+				// The name of a remote may have a slash in it, and so may that of a branch.
+				const remote = remotes.filter((each) => full.startsWith(`${each}/`)).sort((a, b) => b.length - a.length)[0];
+				if (!remote || points) return [];
+				const name = full.slice(remote.length + 1);
+				return here.has(name) ? [] : [{ name, remote, ...(subject.join(" ").trim() ? { lastSubject: subject.join(" ").trim() } : {}) }];
+			});
+	}
+
+	/** Switches to an existing local Git branch, or makes the one a remote has, after validating the ref name safely. */
+	async checkout(branch: string, guard?: () => void, remote?: string): Promise<GitActionResult> {
 		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
 		const clean = branch.trim();
 		if (!isSafeBranchName(clean)) {
 			return { ok: false, message: `Invalid branch name: ${branch}` };
+		}
+		if (remote) {
+			if (!(await this.remotes()).includes(remote)) return { ok: false, message: `There is no remote ${remote} here.` };
+			const there = `refs/remotes/${remote}/${clean}`;
+			if ((await this.run(["show-ref", "--verify", "--quiet", there])).code !== 0) return { ok: false, message: `${remote} has no branch ${clean} any more, as last fetched.` };
+			if ((await this.run(["show-ref", "--verify", "--quiet", `refs/heads/${clean}`])).code === 0) return { ok: false, message: `There is a branch ${clean} already.` };
+			const made = await this.run(["switch", "-c", clean, "--track", there], { guard });
+			if (made.code !== 0) return { ok: false, message: made.err.trim() || `Could not switch to ${remote}/${clean}.` };
+			return { ok: true, message: `Switched to ${clean}, made here from ${remote}/${clean}.` };
 		}
 		const check = await this.run(["show-ref", "--verify", "--quiet", `refs/heads/${clean}`]);
 		if (check.code !== 0) return { ok: false, message: `Local branch "${clean}" was not found.` };
@@ -1586,24 +1666,36 @@ export class Git {
 	}
 
 	/** Brings a local branch into the one that is checked out. Where the two changed the same lines, git's marks are left in the files. */
-	async merge(branch: string, guard?: () => void): Promise<GitMergeResult> {
+	async merge(branch: string, guard?: () => void, how?: GitMergeHow): Promise<GitMergeResult> {
 		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
 		const clean = branch.trim();
 		if (!isSafeBranchName(clean) || (await this.run(["show-ref", "--verify", "--quiet", `refs/heads/${clean}`])).code !== 0) return { ok: false, message: `There is no branch ${branch} here.` };
-		const here = (await this.branches())?.current || "this commit";
+		const under = this.merging();
+		if (under) return { ok: false, message: `A ${under.step ?? "merge"} is under way. Commit it or give it up first.` };
+		const branches = await this.branches();
+		const here = branches?.current || "this commit";
 		const waiting = await this.missing("HEAD", `refs/heads/${clean}`);
 		if (!waiting && (await this.hasCommit())) return { ok: true, message: `${here} has all of ${clean} already.` };
+		// Nothing of its own: git would move the branch on, and the history would not say that there was another one.
+		const onward = (await this.hasCommit()) && (await this.run(["merge-base", "--is-ancestor", "HEAD", `refs/heads/${clean}`])).code === 0;
+		const isSet = async () => Boolean(await this.setting("merge.ff")) || (branches?.current ? /--(?:no-)?ff\b/.test(await this.setting(`branch.${branches.current}.mergeOptions`)) : false);
+		if (onward && !how && !(await isSet())) return { ok: false, forward: true, message: `${here} has nothing that ${clean} does not have.` };
 		// By its whole name where a tag is called the same, which would be merged in its place. Else by its own: git writes
 		// it at the end of each conflict. The words are git's own for a branch.
 		const tagged = (await this.run(["show-ref", "--verify", "--quiet", `refs/tags/${clean}`])).code === 0;
 		const words = `Merge branch '${clean}'${/^(?:main|master)$/.test(here) ? "" : ` into ${here}`}`;
-		const ran = await this.run(["merge", "--no-edit", "-m", words, tagged ? `refs/heads/${clean}` : clean], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
-		if (ran.code === 0) return { ok: true, message: `Merged ${clean} into ${here}${waiting ? `: ${commits(waiting)}` : ""}.` };
+		const ran = await this.run(["merge", ...(how && onward ? [how === "commit" ? "--no-ff" : "--ff"] : []), "--no-edit", "-m", words, tagged ? `refs/heads/${clean}` : clean], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
+		if (ran.code === 0) {
+			const moved = onward && (await this.run(["rev-parse", "HEAD"])).out.toString() === (await this.run(["rev-parse", `refs/heads/${clean}`])).out.toString();
+			return { ok: true, message: moved ? `${here} was moved on to ${clean}: ${commits(waiting)}, and no merge commit.` : `Merged ${clean} into ${here}${waiting ? `: ${commits(waiting)}` : ""}.` };
+		}
 		const said = `${text(ran.out)}\n${ran.err}`.trim();
 		if (/^CONFLICT /m.test(said)) {
 			const open = [...new Set(await this.pathsSaid(["diff", "--name-only", "--diff-filter=U", "-z"]))];
-			return { ok: false, conflict: true, message: `${clean} is merged into ${here}, and ${this.conflictsSaid(open)}` };
+			return { ok: false, conflict: true, message: `The merge of ${clean} into ${here} is not finished: ${this.conflictsSaid(open)}` };
 		}
+		// A hook or a key to sign with can stop the commit alone: the merge is here by then.
+		if (this.merging()) return { ok: false, staged: true, message: `${clean} is merged and staged, but git did not commit it. Commit it, or give the merge up. git said: ${said}` };
 		return { ok: false, message: /would be overwritten by merge/.test(said) ? `${clean} was not merged: it changes files that have changes here not committed yet. Commit or stash them first.` : `${clean} was not merged. git said: ${said}` };
 	}
 
@@ -1650,7 +1742,7 @@ export class Git {
 		if (ran.code === 0) return { ok: true, message: `Brought ${name} over to ${here}.` };
 		const said = `${text(ran.out)}\n${ran.err}`.trim();
 		const open = [...new Set(await this.pathsSaid(["diff", "--name-only", "--diff-filter=U", "-z"]))];
-		if (open.length && this.merging()) return { ok: false, conflict: true, message: `${name} is brought over to ${here}, and ${this.conflictsSaid(open)}` };
+		if (open.length && this.merging()) return { ok: false, conflict: true, message: `${name} is not yet brought over to ${here}: ${this.conflictsSaid(open)}` };
 		if (this.merging()) {
 			// A hook or a key to sign with can stop the commit alone: the change is here by then.
 			if ((await this.pathsSaid(["diff", "--cached", "--name-only", "-z"])).length) return { ok: false, staged: true, message: `What ${name} changes is here and staged, but git did not commit it. Commit it, or give the cherry-pick up. git said: ${said}` };
@@ -1680,7 +1772,7 @@ export class Git {
 		const ran = await this.run(["revert", "--no-commit", "--end-of-options", id], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
 		const said = `${text(ran.out)}\n${ran.err}`.trim();
 		const open = [...new Set(await this.pathsSaid(["diff", "--name-only", "--diff-filter=U", "-z"]))];
-		if (open.length && this.merging()) return { ok: false, conflict: true, message: `What ${name} did is taken back, and ${this.conflictsSaid(open)}` };
+		if (open.length && this.merging()) return { ok: false, conflict: true, message: `What ${name} did is not yet taken back: ${this.conflictsSaid(open)}` };
 		if (ran.code !== 0) return { ok: false, message: /would be overwritten/.test(said) ? `${name} was not reverted: it changes files that have changes here not committed yet. Commit or stash them first.` : `${name} was not reverted. git said: ${said}` };
 		if (!(await this.pathsSaid(["diff", "--cached", "--name-only", "-z"])).length) {
 			await this.done(["revert", "--abort"], { guard });

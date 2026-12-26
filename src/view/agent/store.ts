@@ -985,13 +985,36 @@ export function syncWorkspaceThreads(canonRoot: string | null, rawRoot?: string 
 	void hydrateWorkspaceThreads(canonRoot, resolvedRaw ?? undefined, seq, loadSeq, loaded);
 }
 
+/**
+ * What the agent was at when the folder was left, a question of the conversation or work of the app's own (a build, a
+ * tidy): the backend ends its turn before the view has the new folder. Null again once it has come to its end by itself,
+ * as it can while the folder is still being chosen.
+ */
+let cutOff: "question" | "work" | null = null;
+const atWork = () => {
+	const { busy, elsewhere, job } = snapshot(agent);
+	return busy || turns.busy || job ? (elsewhere || job ? "work" : "question") : null;
+};
+
+/** Told before the backend goes to another folder, or none, and with `false` when it stayed where it was. */
+export function leavingFolder(leaving = true) {
+	cutOff = leaving ? (atWork() ?? cutOff) : null;
+}
+
 // Tear down any in-flight turn, streaming buffer, pending lazy-load, and chatSession on full workspace resets
 // (including same-Primary `[A, B] -> [A, C]` or `A -> A` resets; C2-01). Never cancels a fresh hydration just kicked off.
 onWorkspaceFullReset(() => {
+	cutOff = atWork() ?? cutOff;
 	if (snapshot(agent).busy || turns.busy) {
 		void turns.stop().catch(() => {});
 		turns.end();
 		activeTurn = null;
+	}
+	if (cutOff) {
+		const there = cutOff === "question" ? " Its conversation is there, with “Ask again”." : "";
+		cutOff = null;
+		// Once the change of folder is through, which takes what was said until then off the screen.
+		queueMicrotask(() => notify(`The agent was still at work in the folder you left, and was stopped.${there}`));
 	}
 	if (loadingThreadId !== null) {
 		loadingThreadId = null;
@@ -1841,6 +1864,7 @@ export async function ask(
 		const outcome = because ? { because } : reply.outcome === "interrupted" && turns.stopping ? "stopped by you" : reply.outcome;
 		const stopped = outcome !== reply.outcome;
 		well = outcome === "succeeded";
+		if (well && !jobs) cutOff = null;
 		if (channel === "chat") {
 			if (turnState.streamedEntryId === null && typeof reply.text === "string" && (reply.text.length > 0 || Boolean(reply.reasoning))) {
 				addEntry({
@@ -1943,6 +1967,7 @@ export async function inOneJob<T>(work: () => Promise<T>): Promise<T> {
 	} finally {
 		if (!--jobs) {
 			setAgent((s) => void (s.job = false));
+			if (jobWell) cutOff = null;
 			setTimeout(() => !jobs && !activeTurn && turnEnds.forEach((told) => told(jobWell)));
 		}
 	}

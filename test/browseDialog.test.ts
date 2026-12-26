@@ -7,7 +7,7 @@ import { join, sep } from "node:path";
 import { createRoot, flush } from "solid-js";
 import { createBackend, type Host } from "../src/bun/backend";
 import { browse, isHiddenName, pathAsTyped, places } from "../src/bun/places";
-import { nameTrouble, splitTyped, wayFrom, withAnyEnding, withEnding } from "../src/shared/browsePath";
+import { nameTrouble, splitTyped, typedSoFar, wayFrom, withAnyEnding, withEnding } from "../src/shared/browsePath";
 import { DialogQueue, type PathBrowserOptions, type PathBrowserRequest } from "../src/view/dialogQueue";
 import { connectTestRpc, dialogs, dirty, disconnectTestRpc, documents, files, first, openChanged, PROCEDURE, resetAll, save, setState, state, textOf, typeInto, until } from "./viewWithFakeServer";
 
@@ -45,6 +45,15 @@ describe("what is typed", () => {
 		expect(wayFrom("C:\\ws\\docs", "\\out\\a.md")).toBe("C:\\out\\a.md");
 		expect(wayFrom("C:\\ws", "\\\\server\\share\\a.md")).toBe("\\\\server\\share\\a.md");
 		expect(wayFrom("/ws", '"/tmp/with blank/a.md"')).toBe("/tmp/with blank/a.md");
+	});
+
+	test("a way that is still being typed is the folders so far, and the beginning of a name", () => {
+		expect(typedSoFar("docs/rec")).toEqual({ folders: "docs/", name: "rec" });
+		expect(typedSoFar("docs/")).toEqual({ folders: "docs/", name: "" });
+		expect(typedSoFar("..")).toEqual({ folders: "..", name: "" });
+		expect(typedSoFar("../..")).toEqual({ folders: "../..", name: "" });
+		expect(typedSoFar("C:\\ws\\Pl")).toEqual({ folders: "C:\\ws\\", name: "Pl" });
+		expect(typedSoFar("rec")).toEqual({ folders: "", name: "rec" });
 	});
 
 	test("a name gets the ending its kind of file has, and keeps one it may have", () => {
@@ -315,6 +324,11 @@ describe("the dialog", () => {
 	const within = [{ name: "lab", path: project }];
 	/** The dialog as it opens, and what it came to. */
 	async function open(options: Partial<PathBrowserOptions>) {
+		const dialog = openAtOnce(options);
+		await dialog.settled();
+		return dialog;
+	}
+	function openAtOnce(options: Partial<PathBrowserOptions>) {
 		let request: PathBrowserRequest | null = null;
 		const queue = DialogQueue.unified((overlay) => (request = overlay as PathBrowserRequest | null));
 		const picked: unknown[] = [];
@@ -329,7 +343,6 @@ describe("the dialog", () => {
 			flush();
 		};
 		void pb.start();
-		await settled();
 		const enter = async (text: string) => {
 			pb.type(text);
 			flush();
@@ -405,6 +418,19 @@ describe("the dialog", () => {
 		await pb.accept();
 		await settled();
 		expect(picked).toEqual([{ path: join(project, "docs", "ntoes", "a.md"), replacing: false }]);
+	});
+
+	test("a way the app writes, from the top of the project, leads there from any folder of it", async () => {
+		const save = await open({ within, dir: join(project, "docs", "notes"), name: "a.md" });
+		save.pb.type("src/");
+		await until(() => (flush(), save.pb.quiet() === "This folder is empty."));
+		await save.enter("src/b.md");
+		expect(save.picked).toEqual([{ path: join(project, "src", "b.md"), replacing: false }]);
+		const folder = await open({ within, mode: "folder", dir: join(project, "docs", "notes") });
+		await folder.enter("docs/nowhere");
+		expect(folder.pb.problem()).toBe(`${join(project, "docs", "nowhere")} is not there.`);
+		await folder.enter("docs/notes");
+		expect(folder.picked).toEqual([{ path: join(project, "docs", "notes"), replacing: false }]);
 	});
 
 	test("a folder is made here and gone into", async () => {
@@ -535,6 +561,176 @@ describe("the dialog", () => {
 		const typed = await open({ mode: "folder", dir: base });
 		await typed.enter("~/lab/docs");
 		expect(typed.picked).toEqual([{ path: join(project, "docs"), replacing: false }]);
+	});
+
+	test("a path is followed while it is typed: its folder is shown, and Enter takes what its last letters begin", async () => {
+		const { pb, picked, names, settled } = await open({ mode: "file", dir: project });
+		const type = async (text: string) => (pb.type(text), flush(), await settled());
+		await type("docs");
+		expect(names()).toEqual(["docs"]);
+		await type("docs/");
+		expect(pb.crumbs().at(-1)?.label).toBe("docs");
+		expect(names()).toEqual(["..", "notes", "list 9.csv", "list 10.csv", "Plan.md"]);
+		expect(pb.selected()).toBe(-1);
+		await type("docs/l");
+		// "Plan.md" has an l in it as well, and does not begin with one.
+		expect(names()).toEqual(["list 9.csv", "list 10.csv", "Plan.md"]);
+		expect(pb.selected()).toBe(0);
+		await type("docs/pl");
+		expect(pb.rows()[pb.selected()]?.name).toBe("Plan.md");
+		// The arrow keys go on from there, and what is typed next is looked for again.
+		await type("docs/l");
+		pb.move(1);
+		flush();
+		expect(pb.rows()[pb.selected()]?.name).toBe("list 10.csv");
+		await type("docs/li");
+		expect(pb.selected()).toBe(0);
+		// Back to the folder it was typed in, and one that is not there is no trouble before Enter.
+		await type("doc");
+		expect(pb.crumbs().at(-1)?.label).toBe("lab");
+		expect(names()).toEqual(["docs"]);
+		await type("nowhere/l");
+		expect(pb.crumbs().at(-1)?.label).toBe("lab");
+		expect(pb.problem()).toBe("");
+		await type("docs/notes/../Pl");
+		pb.activate(pb.rows()[pb.selected()]);
+		await settled();
+		expect(picked).toEqual([{ path: join(project, "docs", "Plan.md"), replacing: false }]);
+	});
+
+	test("a path is followed to save there too: the name is what stands behind it", async () => {
+		const { pb, picked, names, settled } = await open({ name: "changed.csv", endings: [".csv"], within });
+		const type = async (text: string) => (pb.type(text), flush(), await settled());
+		await type("docs/new");
+		// A new name leaves out nothing that is there.
+		expect(names()).toEqual(["..", "notes", "list 9.csv", "list 10.csv", "Plan.md"]);
+		// Into a folder of it: the name goes along, and the way there does not.
+		pb.activate(pb.rows()[1]);
+		await settled();
+		expect(pb.crumbs().map((crumb) => crumb.label)).toEqual(["lab", "docs", "notes"]);
+		expect(pb.typed()).toBe("new");
+		// Over a file that is seen there, from the folder it is in.
+		await type("../list");
+		pb.activate(pb.rows().find((row) => row.name === "list 9.csv"));
+		flush();
+		expect(pb.typed()).toBe("list 9.csv");
+		expect(pb.crumbs().at(-1)?.label).toBe("docs");
+		await type("docs/of/theirs");
+		// Out of the open folders nothing is shown, and Enter says why.
+		await type(`${beside}/x`);
+		expect(pb.crumbs()[0]?.label).toBe("lab");
+		await pb.accept();
+		await settled();
+		expect(pb.problem()).toContain("outside lab");
+		expect(picked).toEqual([]);
+	});
+
+	/** The disk answers for these folders only once it is let. */
+	function slowFor(...slow: string[]) {
+		const waiting: (() => void)[] = [];
+		const quick = first.answers;
+		first.answers = (method, args) => (method === "browse" && slow.includes(String(args[0]).replace(/(.)[\\/]$/, "$1")) ? new Promise((done) => waiting.push(() => done(quick?.(method, args)))) : quick?.(method, args));
+		return () => (slow.splice(0), waiting.splice(0).forEach((go) => go()));
+	}
+
+	test("a whole way typed is the one that is taken, however slow the disk is and whatever its list leaves out", async () => {
+		// Before the first folder is there: the way stays, and is followed from it.
+		let go = slowFor(project);
+		const { pb, picked, settled } = await openAtOnce({ name: "new.md", within });
+		pb.type("docs/notes/b.md");
+		flush();
+		go();
+		await settled();
+		expect(pb.typed()).toBe("docs/notes/b.md");
+		pb.enter();
+		await settled();
+		expect(picked).toEqual([{ path: join(project, "docs", "notes", "b.md"), replacing: false }]);
+
+		// "docs" is on the screen and has a Plan.md, and docs/notes is asked about: that of docs is not what is typed.
+		writeFileSync(join(project, "docs", "notes", "Plan.md"), "");
+		const file = await open({ mode: "file", within });
+		file.pb.type("docs/");
+		flush();
+		await file.settled();
+		go = slowFor(join(project, "docs", "notes"));
+		file.pb.type("docs/notes/Plan.md");
+		flush();
+		file.pb.enter();
+		flush();
+		expect(file.picked).toEqual([]);
+		go();
+		await file.settled();
+		expect(file.picked).toEqual([{ path: join(project, "docs", "notes", "Plan.md"), replacing: false }]);
+		rmSync(join(project, "docs", "notes", "Plan.md"));
+
+		// One that merely has the letters is another file. One that the list leaves out is there all the same.
+		const short = await open({ mode: "file", within });
+		await short.enter("docs/lan.md");
+		expect([short.pb.problem(), short.picked]).toEqual([`${join(project, "docs", "lan.md")} is not there.`, []]);
+		const whole = first.answers;
+		first.answers = async (method, args) => {
+			const found = await whole?.(method, args);
+			return method === "browse" && !(found as any).file ? { ...(found as any), entries: (found as any).entries.filter((entry: any) => entry.name !== "list 9.csv"), more: 1 } : found;
+		};
+		await short.enter("docs/list 9.csv");
+		expect(short.picked).toEqual([{ path: join(project, "docs", "list 9.csv"), replacing: false }]);
+	});
+
+	test("typed on after Enter, nothing is saved under the name before", async () => {
+		const { pb, picked, settled } = await open({ name: "new.md", dir: join(project, "src"), within });
+		const go = slowFor(join(project, "src", "docs"), join(project, "docs"));
+		pb.type("docs/b.md");
+		flush();
+		pb.enter();
+		flush();
+		pb.type("docs/bigger.md");
+		flush();
+		go();
+		await settled();
+		expect([pb.typed(), picked]).toEqual(["docs/bigger.md", []]);
+		pb.enter();
+		await settled();
+		expect(picked).toEqual([{ path: join(project, "docs", "bigger.md"), replacing: false }]);
+	});
+
+	test("the button names the folder it takes, and a copied path in quotes or one that begins with an open folder's name leads there", async () => {
+		const { pb, picked, settled } = await open({ mode: "folder", verb: "Move into", dir: join(project, "src"), within });
+		const type = async (text: string) => (pb.type(text), flush(), await settled());
+		expect(pb.buttonSaid()).toBe("Move into src");
+		await type("docs/");
+		expect(pb.buttonSaid()).toBe("Move into docs");
+		await type("docs/no");
+		expect(pb.buttonSaid()).toBe("Go to notes");
+		await type("docs/none");
+		expect(pb.buttonSaid()).toBe("Move into none");
+		await pb.accept();
+		await settled();
+		// Of the folder that is on the screen.
+		expect(pb.problem()).toBe(`${join(project, "docs", "none")} is not there.`);
+		await type(`"${join(project, "docs", "no")}`);
+		expect(pb.quiet()).toBe("");
+		await type(`"${join(project, "docs", "notes")}"`);
+		expect(pb.buttonSaid()).toBe("Move into notes");
+		await pb.accept();
+		await settled();
+		expect(picked).toEqual([{ path: join(project, "docs", "notes"), replacing: false }]);
+
+		const two = await open({ mode: "folder", verb: "Move into", dir: join(project, "docs"), within: [...within, { name: "api", path: beside }] });
+		await two.enter("api/");
+		expect(two.picked).toEqual([{ path: beside, replacing: false }]);
+	});
+
+	test("a row gone to with the arrow keys is let go of when the list becomes another one", async () => {
+		const { pb, settled } = await open({ mode: "file", within });
+		const go = slowFor(join(project, "docs"));
+		pb.type("docs/");
+		flush();
+		pb.move(1);
+		flush();
+		expect(pb.selected()).toBeGreaterThanOrEqual(0);
+		go();
+		await settled();
+		expect([pb.crumbs().at(-1)?.label, pb.selected()]).toEqual(["docs", -1]);
 	});
 
 	test("a file is chosen among those of its kind, and why a folder shows none is said", async () => {

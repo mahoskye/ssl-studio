@@ -11,12 +11,13 @@ import { EditorState } from "@codemirror/state";
 import { createEffect, createRoot, createSignal, flush, mapArray } from "solid-js";
 import { continuesItem } from "../src/shared/listIndent";
 import { decisionFile, decisionLike, formOfTickets, homeOfDecisions, homeOfRegistries, rowTally, statusChoices, statusSaid } from "../src/shared/projectDocs";
+import { ticketsOfBranch } from "../src/shared/menuBar";
 import type { DocFile } from "../src/shared/protocol";
 import { parseCreateTables, sqlTablesToMarkdown } from "../src/shared/sqlSchema";
 import { extractTags } from "../src/shared/tags";
 import { importLeftOver, isTicketExport, ticketsFromTable } from "../src/shared/ticketImport";
 import { parseCsv } from "../src/shared/csv";
-import { commonestTickets, ticketsForFile, ticketsToOffer, workLinkOf } from "../src/shared/workContext";
+import { commonestTickets, ticketsForFile, ticketsNotOver, ticketsToOffer, workLinkOf } from "../src/shared/workContext";
 import { computeMinimalTextChange, placeAfter } from "../src/view/panels/markdownBridge";
 import { workList } from "../src/shared/workList";
 import { questionParts } from "../src/view/agent/feed";
@@ -364,6 +365,25 @@ describe("the ticket offered for a commit", () => {
 		expect(ticketsToOffer(eight, "bil-5")).toEqual(["BIL-5"]);
 		expect(ticketsToOffer([])).toEqual([]);
 	});
+	test("A commit is offered the tickets that are still open, and a closed one only when it is about it", () => {
+		const doc = (ticket: string, status: string) => ({ exists: true, group: "tickets", ticket, status, path: `/p/docs/tickets/${ticket}/${ticket}.md` }) as unknown as DocFile;
+		const docs = [doc("BIL-7", "Done"), doc("BIL-40", "To Do"), doc("BIL-41", "In Progress"), doc("BIL-9", "Dropped")];
+		const all = ["BIL-7", "BIL-9", "BIL-40", "BIL-41", "BIL-99"];
+		// One there is no document of may be open: nothing says otherwise.
+		expect(ticketsNotOver(all, docs, ["/p/src/Bill.ssl"])).toEqual(["BIL-40", "BIL-41", "BIL-99"]);
+		// It is closed in this very commit, or was worked on until just now.
+		expect(ticketsNotOver(all, docs, ["/p/docs/tickets/BIL-7/BIL-7.md"])).toEqual(["BIL-7", "BIL-40", "BIL-41", "BIL-99"]);
+		expect(ticketsNotOver(["BIL-7"], docs, [], ["BIL-7 Rounded at last"])).toEqual(["BIL-7"]);
+		expect(ticketsNotOver(["BIL-7"], docs, [], ["BIL-70 Another one"])).toEqual([]);
+	});
+
+	test("A branch says which ticket it is for, in the way this project names them", () => {
+		expect(ticketsOfBranch("feature/BIL-47-round-up", ["BIL-1"])).toEqual(["BIL-47"]);
+		expect(ticketsOfBranch("release/BIL-5.1", ["BIL-1"])).toEqual([]);
+		expect(ticketsOfBranch("feature/utf-8-names", ["BIL-1"])).toEqual([]);
+		expect(ticketsOfBranch("main", ["BIL-1"])).toEqual([]);
+	});
+
 });
 
 describe("the cursor, when something else changes the document", () => {

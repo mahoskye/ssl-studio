@@ -1,0 +1,237 @@
+// What the view asks and shows of branches, conflicts, files that move and changes of the agent that are taken back,
+// against a backend that is a function here.
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { flush, snapshot } from "solid-js";
+import { DEFAULT_SETTINGS, type GitBranchesResult } from "../src/shared/protocol";
+import { connectTestRpc, dialogs, disconnectTestRpc, documents, files, first, openFile, resetAll, setState, state, textOf } from "./viewWithFakeServer";
+
+const { gitMergeBranchForRepo, gitSwitchBranchForRepo } = await import("../src/view/commands");
+const { showSide } = await import("../src/view/git");
+const { closeReview, currentReviewSync } = await import("../src/view/editor/Review");
+const { explorerMove, explorerPrompts } = await import("../src/view/panels/Explorer");
+const { changes, runEditorTool, setChanges, takenBackIn, undoChanges } = await import("../src/view/agent/editorTools");
+const { composeQuestion } = await import("../src/view/agent/logic");
+const { agent, setAgent } = await import("../src/view/agent/store");
+const { openFolder, pathChanges } = await import("../src/view/state");
+const { GO_ON, lastAsked } = await import("../src/view/agent/feed");
+const { editorKeyLeft } = await import("../src/view/keys");
+
+const calls: { method: string; args: unknown[] }[] = [];
+const called = (method: string) => calls.filter((call) => call.method === method).map((call) => call.args);
+const said = () => snapshot(state).notices.map((notice) => notice.text);
+let branches: GitBranchesResult;
+
+beforeAll(connectTestRpc);
+afterAll(disconnectTestRpc);
+beforeEach(() => {
+	resetAll();
+	closeReview();
+	calls.length = 0;
+	branches = { current: "main", branches: [{ name: "main", current: true }, { name: "feature/a", current: false }], remote: [] } as any;
+	setState((s) => {
+		s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
+		s.notices = [];
+	});
+	flush();
+	first.answers = (method, args) => {
+		calls.push({ method, args });
+		if (method === "gitBranches") return branches;
+		if (method === "docs") return [];
+		if (method === "gitCheckout") return { ok: true, message: `Switched to ${args[0]}` };
+		return undefined;
+	};
+});
+
+describe("branches", () => {
+	test("A branch that only a remote has is offered, and going to it says which remote", async () => {
+		branches.remote = [{ remote: "origin", name: "feature/b", lastSubject: "A-2 Second" }] as any;
+		const offered: string[] = [];
+		dialogs.quickPick = ({ items }) => (offered.push(...items.map((item) => item.label)), items.find((item) => item.label === "origin/feature/b")!.value);
+		await gitSwitchBranchForRepo("/ws");
+		expect(offered).toContain("feature/a");
+		expect(called("gitCheckout")).toEqual([["feature/b", "/ws", "origin"]]);
+	});
+
+	test("In a repository without a commit the branch of the same name on the remote can be gone to", async () => {
+		branches = { current: "main", branches: [], remote: [{ remote: "origin", name: "main", lastSubject: "A-1 First" }] } as any;
+		dialogs.quickPick = ({ items }) => items.find((item) => item.label === "origin/main")!.value;
+		await gitSwitchBranchForRepo("/ws");
+		expect(called("gitCheckout")).toEqual([["main", "/ws", "origin"]]);
+	});
+
+	test("A merge that git did not commit is shown as what it is, and the files are read again", async () => {
+		const before = first.answers;
+		first.answers = (method, args) => (method === "gitMerge" ? (calls.push({ method, args }), { ok: false, staged: true, message: "feature/a is merged and staged, but git did not commit it." }) : before(method, args));
+		dialogs.quickPick = () => "feature/a";
+		await gitMergeBranchForRepo("/ws");
+		flush();
+		expect(said()).toContain("feature/a is merged and staged, but git did not commit it.");
+		expect(calls.slice(calls.findIndex((call) => call.method === "gitMerge")).map((call) => call.method)).toContain("gitStatus");
+	});
+
+	test("Where a merge could just move the branch on it is asked how, and nothing is merged on a no", async () => {
+		const how: unknown[] = [];
+		const before = first.answers;
+		first.answers = (method, args) => (method === "gitMerge" ? (how.push(args[2] ?? null), args[2] ? { ok: true, message: "Merged." } : { ok: false, forward: true, message: "" }) : before(method, args));
+		dialogs.quickPick = () => "feature/a";
+		const asked: (string[] | undefined)[] = [];
+		dialogs.choose = (_, options) => (asked.push(options), null);
+		await gitMergeBranchForRepo("/ws");
+		expect(how).toEqual([null]);
+		dialogs.choose = (_, options) => options![0]!;
+		await gitMergeBranchForRepo("/ws");
+		expect(how).toEqual([null, null, "commit"]);
+		// What is new on main is only taken in.
+		branches = { ...branches, current: "feature/a", branches: [{ name: "main", current: false }, { name: "feature/a", current: true }] } as any;
+		dialogs.quickPick = () => "main";
+		await gitMergeBranchForRepo("/ws");
+		expect(how.at(-1)).toBe("forward");
+		expect(asked).toEqual([["With a merge commit", "Move main on to it"]]);
+	});
+
+	test("What the other branch changed in a file in conflict is shown beside what both began with", async () => {
+		const texts: Record<string, string | null> = { before: "one\ntwo\n", here: "", there: "one\n2\n" };
+		const before = first.answers;
+		first.answers = (method, args) => (method === "gitBase" ? texts[String(args[1])] : before(method, args));
+		const file = { path: "/ws/a.md", staged: null, unstaged: "conflict", twoTexts: true } as const;
+		await showSide(file, "incoming");
+		flush();
+		expect(currentReviewSync()).toMatchObject({ title: "a.md: incoming changes", original: "one\ntwo\n", proposed: "one\n2\n", path: "/ws/a.md" });
+		closeReview();
+		texts.here = null;
+		const none = first.answers;
+		first.answers = (method, args) => (method === "gitBase" && args[1] === "here" ? Promise.reject(new Error("not text")) : none(method, args));
+		await showSide(file, "current");
+		expect(currentReviewSync()).toBeNull();
+		expect(said().at(-1)).toContain("nothing of it to compare");
+	});
+});
+
+test("The open file is moved into a folder that is browsed for, and stays where it is without an answer", async () => {
+	files.disk.set("/ws/docs/a.md", { text: "# A\n", mtime: 1 });
+	await openFile("/ws/docs/a.md", { keep: true });
+	flush();
+	const asked: any[] = [];
+	const browse = explorerPrompts.browsePath;
+	try {
+		explorerPrompts.browsePath = async (options) => (asked.push(options), null);
+		await explorerMove();
+		expect(asked[0]).toMatchObject({ title: "Move a.md into which folder?", mode: "folder", dir: "/ws/docs" });
+		expect(called("rename")).toEqual([]);
+		explorerPrompts.browsePath = async () => ({ path: "/ws/docs/papers", replacing: false });
+		await explorerMove();
+		expect(called("rename")).toEqual([["/ws/docs/a.md", "/ws/docs/papers/a.md"]]);
+	} finally {
+		explorerPrompts.browsePath = browse;
+	}
+});
+
+describe("the agent", () => {
+	test("What is undone of its changes is said, and told with the next question, once", async () => {
+		files.disk.set("/ws/src/One.ssl", { text: "new\n", mtime: 1 });
+		await openFile("/ws/src/One.ssl", { keep: true });
+		(documents.get("/ws/src/One.ssl")!.model as any).deltaDecorations = () => [];
+		setChanges((s) => void (s.list = [{ path: "/ws/src/One.ssl", before: "old\n", after: "new\n", added: 1, removed: 1, by: "ses-1" }]));
+		flush();
+		await undoChanges();
+		flush();
+		expect(textOf("/ws/src/One.ssl")).toBe("old\n");
+		expect(changes.list).toHaveLength(0);
+		expect(said()).toContain("One.ssl is as before the agent.");
+		// Another conversation has changed nothing.
+		expect(takenBackIn("ses-2").files).toEqual([]);
+		expect(takenBackIn(null).files).toEqual([]);
+		const { files: takenBack, told } = takenBackIn("ses-1");
+		expect(takenBack).toEqual(["src/One.ssl"]);
+		// A question that was not sent has told nobody.
+		expect(takenBackIn("ses-1").files).toEqual(["src/One.ssl"]);
+		pathChanges.renamed.forEach((told) => told((path: string) => path.replace("One.ssl", "Two.ssl")));
+		expect(takenBackIn("ses-1").files).toEqual(["src/Two.ssl"]);
+		expect(composeQuestion("Try again", null, undefined, { takenBack })).toStartWith("I have undone what you changed in src/One.ssl: there it is as it was before your change.\nTry again");
+		told();
+		expect(takenBackIn("ses-1").files).toEqual([]);
+	});
+
+	test("One change that cannot be undone keeps none of the others from it, and none from being said", async () => {
+		const answers = first.answers;
+		first.answers = (method, args) => {
+			if (method === "trash" && String(args[0]).endsWith("Bad.ssl")) throw new Error("the disk is read-only.");
+			return answers(method, args);
+		};
+		for (const name of ["Bad.ssl", "Good.ssl"]) files.disk.set(`/ws/src/${name}`, { text: "made\n", mtime: 1 });
+		setChanges((s) => void (s.list = ["Bad.ssl", "Good.ssl"].map((name) => ({ path: `/ws/src/${name}`, before: null, after: "made\n", added: 1, removed: 0, by: "ses-1" }))));
+		flush();
+		await undoChanges();
+		flush();
+		expect(said()).toEqual(expect.arrayContaining([expect.stringContaining("Bad.ssl was not undone: "), "Good.ssl is gone again."]));
+		expect(changes.list.map((change) => change.path)).toEqual(["/ws/src/Bad.ssl"]);
+		expect(takenBackIn("ses-1").files).toEqual(["src/Good.ssl"]);
+		takenBackIn("ses-1").told();
+		setChanges((s) => void (s.list = []));
+		flush();
+	});
+
+	test("A change it has made again since is not told as undone", async () => {
+		files.disk.set("/ws/src/One.ssl", { text: "new\n", mtime: 1 });
+		await openFile("/ws/src/One.ssl", { keep: true });
+		(documents.get("/ws/src/One.ssl")!.model as any).deltaDecorations = () => [];
+		setChanges((s) => void (s.list = [{ path: "/ws/src/One.ssl", before: "old\n", after: "new\n", added: 1, removed: 1, by: "ses-1" }]));
+		flush();
+		await undoChanges();
+		expect(takenBackIn("ses-1").files).toEqual(["src/One.ssl"]);
+		await runEditorTool({ name: "read", args: { path: "src/One.ssl" } });
+		expect((await runEditorTool({ name: "edit", args: { path: "src/One.ssl", old_text: "old", new_text: "newer" } })).failed).toBeFalsy();
+		flush();
+		expect(textOf("/ws/src/One.ssl")).toBe("newer\n");
+		expect(takenBackIn("ses-1").files).toEqual([]);
+		setChanges((s) => void (s.list = []));
+		flush();
+	});
+
+	test("It is said that another folder was opened while it worked, and that it was stopped", async () => {
+		const answers = first.answers;
+		first.answers = (method, args) => {
+			// The backend ends the turn first: the view hears of the new folder when the agent is at rest.
+			if (method === "openFolder") setAgent((s) => void (s.busy = false));
+			if (method === "openFolder") return { root: args[0], name: "other", folders: [{ path: args[0], name: "other", primary: true }] };
+			if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, sources: {}, problems: [] };
+			if (method === "project") return null;
+			if (method === "lspState") return { state: "stopped" };
+			return answers?.(method, args);
+		};
+		await openFolder("/other");
+		flush();
+		expect(state.workspace?.root).toBe("/other");
+		expect(said().filter((text) => /agent/.test(text))).toEqual([]);
+		setAgent((s) => void (s.busy = true));
+		flush();
+		await openFolder("/ws");
+		flush();
+		expect(said().filter((text) => /agent/.test(text))).toEqual(["The agent was still at work in the folder you left, and was stopped. Its conversation is there, with “Ask again”."]);
+		expect(agent.busy).toBe(false);
+		// A build or a tidy has no conversation to go back to.
+		setState((s) => void (s.notices = []));
+		setAgent((s) => void ((s.busy = true), (s.elsewhere = true)));
+		flush();
+		await openFolder("/other");
+		flush();
+		expect(said().filter((text) => /agent/.test(text))).toEqual(["The agent was still at work in the folder you left, and was stopped."]);
+		setAgent((s) => void (s.elsewhere = false));
+		flush();
+	});
+
+	test("“Ask again” takes the last question, without what the app sent along", () => {
+		expect(lastAsked([{ role: "user", text: "First" }, { role: "agent", text: "Yes" }, { role: "user", text: "And now?  (with src/One.ssl lines 1-2)" }, { role: "agent", text: "" }])).toBe("And now?");
+		// To go on is nothing that can be asked of one that has not begun.
+		expect(lastAsked([{ role: "user", text: "First" }, { role: "note", text: "Stopped" }, { role: "user", text: GO_ON }, { role: "note", text: "Stopped" }])).toBe("First");
+		expect(lastAsked([])).toBe("");
+	});
+});
+
+test("A command of the editor is not listed with a key that the app has for something else", () => {
+	const map = { "ctrl+shift+r": "workspace-symbols", "alt+up": "line-up" };
+	expect(editorKeyLeft("Ctrl+Shift+R", map, false)).toBe("");
+	expect(editorKeyLeft("Alt+UpArrow", map, false)).toBe("");
+	expect(editorKeyLeft("Ctrl+Shift+DownArrow", map, false)).toBe("Ctrl+Shift+Down");
+	expect(editorKeyLeft(null, map, false)).toBe("");
+});

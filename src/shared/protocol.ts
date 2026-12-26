@@ -314,15 +314,23 @@ export type KeptText = {
 export type GitCommit = { sha: string; shortSha: string; time: number; author: string; subject: string; path: string };
 export type TicketGitCommit = { sha: string; shortSha: string; time: number; author: string; subject: string; files: { status: string; path: string; from?: string; repoPath?: string; inWorkspace?: boolean }[] };
 export type GitGraphCommit = TicketGitCommit & { refs: string[]; parents: string[] };
+/** What the branch that is checked out brings: `files` as they differ between the commit `since`, where it left `base`, and its last one. */
+export type GitOwnChanges = { branch: string; base: string; since: string; sha: string; commits: number; files: TicketGitCommit["files"] };
 export type GitBlameLine = { sha: string; shortSha: string; author: string; date: string; summary: string; ticket?: string; filename?: string };
 export type GitBranchInfo = { name: string; current: boolean; upstream?: string; lastSubject?: string };
-export type GitBranchesResult = { current: string; branches: GitBranchInfo[] };
+/** `remote`: branches a remote has, as last fetched, and that have no branch of their name here. `name` is without the remote. */
+export type GitBranchesResult = { current: string; branches: GitBranchInfo[]; remote: { name: string; remote: string; lastSubject?: string }[] };
 export type GitActionResult = { ok: boolean; message: string };
 /** The sides of a file in conflict: how large each is, null where that side removed it. */
+/** Which text of a file: the last commit's, the staged one, or of a file in conflict what both began with, ours and theirs. */
+export type GitBaseOf = "head" | "index" | "before" | "here" | "there";
 export type GitSides = { current: number | null; incoming: number | null; folder: "current" | "incoming" | "neither" };
 /** `conflict`: the branch is in, and some files have both sides' lines, to be settled. */
 /** `staged`: the change is there and staged, and only its commit was not made. */
-export type GitMergeResult = GitActionResult & { conflict?: boolean; staged?: boolean };
+/** `forward`: nothing was done yet. The branch that is checked out has nothing of its own, so it could just move on to the other. */
+export type GitMergeResult = GitActionResult & { conflict?: boolean; staged?: boolean; forward?: boolean };
+/** How a branch comes in where both ways are open: with a commit that says it was one, or by moving on to it. */
+export type GitMergeHow = "commit" | "forward";
 /**
  * Chosen lines of a file's changes. `original` and `proposed` are the two texts they were chosen in: git's and the
  * folder's, or with `unstage` the last commit's and the one that is staged. `from` is the name the file had there.
@@ -599,7 +607,7 @@ export interface BackendApi {
 	/** Git status for every folder/repository in the open workspace (deduplicated by shared repo top-level). */
 	gitRepos(): Promise<WorkspaceGitRepo[]>;
 	/** A file's text in the last commit ("head") or as it is staged ("index"); null when it was not there, or was not text. */
-	gitBase(path: string, from: "head" | "index"): Promise<string | null>;
+	gitBase(path: string, from: GitBaseOf): Promise<string | null>;
 	/** Recent Git commits touching `path` (following renames). Empty outside a repository. */
 	gitLog(path: string, limit?: number): Promise<GitCommit[]>;
 	/** Local Git commits whose subject/body mentions `ticketKey`, with changed file paths (ADR 0022). */
@@ -607,7 +615,7 @@ export interface BackendApi {
 	/** The commits since a time (in ms) that renamed or removed files, with only those files, newest first. */
 	gitMovesSince(since: number, repoRoot?: string): Promise<TicketGitCommit[]>;
 	/** Recent local Git commits on HEAD with branch/tag refs, parent SHAs, and changed files (ADR 0022). */
-	gitRecentLog(limit?: number, repoRoot?: string): Promise<GitGraphCommit[]>;
+	gitRecentLog(limit?: number, repoRoot?: string, toChoose?: boolean): Promise<GitGraphCommit[]>;
 	/** Initializes a new local Git repository in the workspace folder (or `repoRoot`) when none encloses it (ADR 0022). */
 	gitInit(repoRoot?: string): Promise<GitActionResult>;
 	/** A file's text at a specific Git commit SHA (using its path in that commit when renamed). Null when binary or absent. */
@@ -623,19 +631,24 @@ export interface BackendApi {
 	/** Local Git commits in `from..to` range with changed file statuses (ADR 0022). */
 	gitRangeLog(from: string, to?: string, limit?: number, repoRoot?: string): Promise<TicketGitCommit[]>;
 	/** Before (`sha~1`) and after (`sha`) file text for a single Git commit diff. */
-	gitCommitFile(path: string, sha: string, repoPath?: string): Promise<{ before: string | null; after: string | null }>;
+	/** What the branch that is checked out has that the main one, or on that one its remote, does not. Null with less than two commits. */
+	gitOwnChanges(repoRoot?: string): Promise<GitOwnChanges | null>;
+	/** A file before and after a commit; with `since`, before all that was committed after that one. */
+	gitCommitFile(path: string, sha: string, repoPath?: string, since?: string): Promise<{ before: string | null; after: string | null }>;
 	/** Single-line Git blame attribution (`git blame -L line,line --porcelain`). Null outside a repo or on untracked lines. */
 	gitBlameLine(path: string, line: number): Promise<GitBlameLine | null>;
 	/** Local Git branches sorted with current branch first. Null outside a repository. */
 	gitBranches(repoRoot?: string): Promise<GitBranchesResult | null>;
 	/** Switches to an existing local Git branch. */
-	gitCheckout(branch: string, repoRoot?: string): Promise<GitActionResult>;
+	/** `remote`: the branch is only on that remote. It is made here too, and follows it. */
+	gitCheckout(branch: string, repoRoot?: string, remote?: string): Promise<GitActionResult>;
 	/** Pushes, pops, applies (optionally by validated `stash@{n}` ref in `message`), or lists local Git stash entries. */
 	gitStash(action: GitStashAction, message?: string, repoRoot?: string, options?: GitStashOptions): Promise<GitStashResult>;
 	/** Makes a branch where the folder stands, or at a tag, a branch or a commit, and switches to it. */
 	gitCreateBranch(branch: string, repoRoot?: string, from?: string): Promise<GitActionResult>;
 	/** Merges a local branch into the one that is checked out. */
-	gitMerge(branch: string, repoRoot?: string): Promise<GitMergeResult>;
+	/** Without `how` it answers `forward`, and does nothing, where there is a choice that git's own setting (`merge.ff`) does not make. */
+	gitMerge(branch: string, repoRoot?: string, how?: GitMergeHow): Promise<GitMergeResult>;
 	/** The commits of another local branch whose change is not here, the newest first. */
 	gitCommitsToPick(branch: string, repoRoot?: string): Promise<(TicketGitCommit & { brought?: true })[]>;
 	/** Brings one commit over to the branch that is checked out (cherry-pick). */
@@ -782,6 +795,8 @@ export interface BackendApi {
 		/** The person's yes to replacing a file outside the open folders. */
 		replace?: boolean;
 	}): Promise<{ path: string; bytes: number }>;
+	/** Asks with the system's dialog for a document to import. Null when none was chosen, and in a browser, which has none. */
+	pickDocToImport(): Promise<string | null>;
 	/** Imports a `.docx`, `.html`, or `.md` document into the workspace as Markdown (extracting embedded images). */
 	importDocFile(request: {
 		sourcePath?: string;

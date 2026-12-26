@@ -190,6 +190,7 @@ Append-only log of changes from the initial design.
 | `2026-12-25` | Own indentation | Kept on leaving | Enter twice and a save left a line of one tab in the file (0090). |
 | `2026-12-26` | Save as | Not there | `Ctrl+Shift+S`: under another name, with what was typed; the old file stays (0092). |
 | `2026-12-26` | First save | Began at the top | The next new file is offered the folder the last one went to (0092). |
+| `2026-12-26` | Find bar | Open, not in sight | With its script in front again it is in sight, whatever was there meanwhile (ADR 0098). |
 
 ---
 

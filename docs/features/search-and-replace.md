@@ -310,6 +310,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-25` | List after a save | As it was found | A listed file that is saved is searched again, so a changed line does not stay. |
 | `2026-12-25` | Safe docs question | Always said | A replace in scripts alone no longer speaks of YAML keys and Markdown links. |
 | `2026-12-26` | Ignored files | Left out silently | How many .gitignore kept out is said, with a way to search them too (ADR 0093). |
+| `2026-12-26` | Replace all asks | All that was found | The number is what is really replaced, with how many “Safe docs” leaves. |
 
 ---
 

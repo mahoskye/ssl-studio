@@ -1,12 +1,23 @@
 // What is typed into the browse dialog (ADR 0092): a name, or a path. No disk here.
 import { resolvePath } from "./paths";
 
+/** What was typed without the quotes of a copied path (Windows' "Copy as path"), the last of which may not be typed yet. */
+const unquoted = (text: string) => text.trim().replace(/^(["'])(.*?)\1?$/, "$2");
+
 /** Whether what was typed is a way somewhere, and not only a name; whether it starts from the top; and whether from "~". */
 export function splitTyped(text: string): { path: boolean; whole: boolean; home: boolean } {
-	const plain = text.trim().replace(/^["']/, "");
+	const plain = unquoted(text);
 	const home = /^~(?:[\\/]|$)/.test(plain);
 	const whole = home || /^(?:[a-z]:[\\/]|[\\/])/i.test(plain);
 	return { path: whole || /[\\/]/.test(plain) || plain === "..", whole, home };
+}
+
+/** A typed way in two: the folders it goes through so far, and what is typed of the name behind the last slash. */
+export function typedSoFar(text: string): { folders: string; name: string } {
+	const plain = unquoted(text);
+	if (plain === ".." || plain === "~" || /[\\/]\.\.$/.test(plain)) return { folders: plain, name: "" };
+	const at = Math.max(plain.lastIndexOf("/"), plain.lastIndexOf("\\")) + 1;
+	return { folders: plain.slice(0, at), name: plain.slice(at) };
 }
 
 /**
@@ -14,7 +25,7 @@ export function splitTyped(text: string): { path: boolean; whole: boolean; home:
  * themselves; "\\folder" is on the drive that is shown; one from "~" is left for the backend, which knows whose it is.
  */
 export function wayFrom(dir: string, text: string): string {
-	const plain = text.trim().replace(/^(["'])(.*)\1$/, "$2");
+	const plain = unquoted(text);
 	const way = splitTyped(plain);
 	if (!way.whole) return resolvePath(dir, plain);
 	const drive = /^[a-z]:/i.exec(dir)?.[0];

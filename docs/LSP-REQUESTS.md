@@ -665,3 +665,11 @@ mahoskye/starlims-lsp#410, L27 as #411.
   still has the written name. The app compares the two by itself to list such a call.
 - **Wanted:** `resolved: false` where the script that is named does not exist. A script of
   another name could be given beside it, as a guess.
+
+### L30: a variable that is read and never given a value (found on 2026-12-26, not filed yet)
+
+- **Now:** a procedure declares `sCourier`, hands it on to a call, and no line of it gives the
+  variable a value: no finding. The agent had lost the line `sCourier := …` when it moved code
+  into another script, and every check said that all is well.
+- **Wanted:** a finding for a local variable that is read, and that nothing in its procedure
+  assigns, takes as a parameter or hands on by reference.
