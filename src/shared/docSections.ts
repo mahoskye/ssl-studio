@@ -4,7 +4,7 @@
 // Explorer. Pure, so it can be tested: which folder a list is, what its menu
 // holds, and where a typed name puts a new document or folder.
 import type { RowMenuEntry } from "./contextMenu";
-import { UNLISTED } from "./paths";
+import { isInside, relativeTo, UNLISTED } from "./paths";
 import { DOC_FOLDERS, KNOWLEDGE, SCHEMAS, type KnowledgeKind, type SchemaKind } from "./projectDocs";
 
 /**
@@ -188,3 +188,13 @@ export function typedDocument(typed: string): { folders: string[]; file: string;
 	if ("problem" in placed) return { problem: placed.problem === unusable(called) ? unusable(whole) : placed.problem };
 	return { folders: placed.parts.slice(0, -1), file: `${placed.parts.at(-1)}.md`, title };
 }
+
+/** A document that is no text here, or a page that is no Markdown yet: what an import makes Markdown of. */
+export const isImportable = (path: string) => /\.(docx|html?)$/i.test(path);
+
+/**
+ * The Word files and pages of the docs folder. What was exported (a folder "exports") is made of the Markdown, and what
+ * lies with a ticket is listed there.
+ */
+export const notMarkdown = (files: readonly string[], home: string, tickets: string): string[] =>
+	files.filter((path) => isImportable(path) && isInside(home, path) && !isInside(tickets, path) && !/(?:^|[\\/])exports[\\/]/.test(relativeTo(home, path)));

@@ -22,7 +22,7 @@ export type GitFile = {
 	/** For a file in conflict: both sides have a text of it, and git put the two together with its marks between them. */
 	twoTexts?: true;
 	/** For a file in conflict that one side changed: the side that has removed it. */
-	gone?: "here" | "there";
+	gone?: "here" | "there" | "both";
 	/** For a file in conflict: none of those marks is left in it. It only has to be staged. */
 	settled?: true;
 };
@@ -61,7 +61,7 @@ export type GitStep = "cherry-pick" | "revert";
  * Whether a text still has a mark git leaves where two sides changed the same lines. One of them is enough: with the
  * first taken out by hand and the last forgotten, the file was called settled, and staged with it.
  */
-export const hasConflictMarks = (text: string) => /^(?:<{7}|>{7}) \S/m.test(text) || (/^<{7}\r?$/m.test(text) && /^>{7}\r?$/m.test(text));
+export const hasConflictMarks = (text: string) => /^(?:<{7}|>{7}|\|{7}) \S/m.test(text) || (/^<{7}\r?$/m.test(text) && /^>{7}\r?$/m.test(text));
 
 const LETTERS: Record<string, Change> = { M: "modified", T: "modified", A: "added", D: "deleted", R: "renamed", C: "added", U: "conflict" };
 const change = (letter: string): Change | null => LETTERS[letter] ?? null;
@@ -69,7 +69,7 @@ const change = (letter: string): Change | null => LETTERS[letter] ?? null;
 /** The two letters of a conflict in which both sides have a text of the file: changed by both, or new in both. */
 const BOTH_HAVE_IT = new Set(["UU", "AA"]);
 /** The states of one that only one side still has: by git's two letters, ours first. */
-const GONE: Record<string, "here" | "there" | undefined> = { DU: "here", UA: "here", UD: "there", AU: "there" };
+const GONE: Record<string, GitFile["gone"]> = { DU: "here", UA: "here", UD: "there", AU: "there", DD: "both" };
 
 /**
  * git's answer as a status. Lines it does not know are passed over: a newer git may say more. Whether git's marks
@@ -138,6 +138,8 @@ export const unstagedOf = (status: GitStatus) => status.files.filter((file) => f
 export const changeLetter = (kind: Change) => ({ added: "A", modified: "M", deleted: "D", renamed: "R", untracked: "U", conflict: "!" })[kind];
 /** The change in a word, for a tooltip and for what reads the screen aloud. */
 export const changeWord = (kind: Change) => ({ added: "new", modified: "changed", deleted: "removed", renamed: "renamed", untracked: "new, not yet followed by git", conflict: "in conflict" })[kind];
+/** A file that was in conflict and has none of git's marks left. It is git's to say so only when it is staged. */
+export const SETTLED = "no conflict left, to be staged";
 
 /**
  * What the message box is given for what is under way. git's words for a commit that is taken back begin with "Revert";
@@ -212,7 +214,7 @@ export function amendProblem(status: GitStatus | null, message: string, was: str
 
 /** What became of a file in conflict that has no marks of git in it, in a sentence. */
 export const conflictSaid = (file: GitFile): string =>
-	file.gone === "here" ? "Removed here, and changed in what is merged." : file.gone === "there" ? "Changed here, and removed in what is merged." : "Changed on both sides, and git cannot put the two together.";
+	file.gone === "both" ? "No side has it under this name any more." : file.gone === "here" ? "Removed here, and changed in what comes in." : file.gone === "there" ? "Changed here, and removed in what comes in." : "Changed on both sides, and git cannot put the two together.";
 
 /** What can be done to a changed file from its row, by name. */
 export const GIT_ACTIONS = {
@@ -223,6 +225,9 @@ export const GIT_ACTIONS = {
 	acceptIncoming: "Accept incoming",
 	acceptAllCurrent: "Accept all current",
 	acceptAllIncoming: "Accept all incoming",
+	// As with "Accept current" and "Accept incoming": in a revert or a rebase the other side is no other branch.
+	currentChanges: "Show current changes",
+	incomingChanges: "Show incoming changes",
 	unstage: "Unstage",
 	stash: "Stash…",
 	discard: "Discard changes…",
@@ -252,11 +257,14 @@ export function rowMenuEntries(file: GitFile, staged: boolean, inWorkspace = tru
 	const letGo = staged || kind === "conflict" || ownRepo ? null : kind === "untracked" ? (canTrash ? GIT_ACTIONS.trash : null) : GIT_ACTIONS.discard;
 	return [
 		...(ownRepo ? [] : [GIT_ACTIONS.show]),
-		...(deleted || ownRepo ? [] : [GIT_ACTIONS.open]),
+		...(deleted || ownRepo || file.gone === "both" ? [] : [GIT_ACTIONS.open]),
 		...(ownRepo ? [] : (["separator"] as RowMenuEntry[])),
 		staged ? GIT_ACTIONS.unstage : GIT_ACTIONS.stage,
 		// Where git put its marks in, a side is taken in each place, and what git put together stays. Elsewhere it is taken whole.
-		...(!staged && kind === "conflict" && !ownRepo ? (file.twoTexts ? (file.settled ? [] : [GIT_ACTIONS.acceptAllCurrent, GIT_ACTIONS.acceptAllIncoming]) : [GIT_ACTIONS.acceptCurrent, GIT_ACTIONS.acceptIncoming]) : []),
+		...(!staged && kind === "conflict" && !ownRepo ? (file.twoTexts ? (file.settled ? [] : [GIT_ACTIONS.acceptAllCurrent, GIT_ACTIONS.acceptAllIncoming]) : file.gone === "both" ? [GIT_ACTIONS.acceptCurrent] : [GIT_ACTIONS.acceptCurrent, GIT_ACTIONS.acceptIncoming]) : []),
+		// Where one side moved a text away, the marks hold all of it, and not the two lines that the other one changed.
+		// A side that removed the file changed nothing in it.
+		...(!staged && kind === "conflict" && !ownRepo && file.gone !== "both" ? (["separator", ...(file.gone === "there" ? [] : [GIT_ACTIONS.incomingChanges]), ...(file.gone === "here" ? [] : [GIT_ACTIONS.currentChanges])] as RowMenuEntry[]) : []),
 		...(staged || kind === "conflict" || ownRepo ? [] : [GIT_ACTIONS.stash]),
 		"separator",
 		{

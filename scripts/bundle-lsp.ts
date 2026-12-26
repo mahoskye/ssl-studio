@@ -17,6 +17,17 @@ export async function versionOf(path: string): Promise<string | undefined> {
 	return /starlims-lsp version (\S+)/.exec(out)?.[1];
 }
 
+/** Writes what is at `url` into a file. A server that is out of breath (GitHub's 503) is asked twice more. */
+export async function fetchFile(url: string, path: string, pause = 3000): Promise<void> {
+	for (let tried = 1; ; tried++) {
+		const response = await fetch(url, { signal: AbortSignal.timeout(120_000) }).catch((e) => e as Error);
+		if (!(response instanceof Error) && response.ok) return void (await Bun.write(path, response));
+		const passing = response instanceof Error || response.status >= 500;
+		if (!passing || tried === 3) throw new Error(`${url}: ${response instanceof Error ? response.message : response.status}`);
+		await Bun.sleep(pause * tried);
+	}
+}
+
 export type BundleLspOptions = {
 	vendorDir?: string;
 	download?: boolean;
@@ -132,13 +143,7 @@ export async function bundleLsp(opts: BundleLspOptions = {}): Promise<{ target: 
 		const asset = `starlims-lsp-${platform}-${arch}${suffix}`;
 		// The release is public: plain HTTPS works where gh is not installed (a fresh Windows VM).
 		const release = `https://github.com/mahoskye/starlims-lsp/releases/download/v${LSP_PIN}`;
-		const fetchTo =
-			opts.fetchTo ??
-			(async (url: string, path: string) => {
-				const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
-				if (!response.ok) throw new Error(`${url}: ${response.status}`);
-				await Bun.write(path, response);
-			});
+		const fetchTo = opts.fetchTo ?? fetchFile;
 		try {
 			await fetchTo(`${release}/${asset}`, staged(target));
 			await fetchTo(`${release}/THIRD-PARTY-NOTICES.md`, staged(noticesPath));

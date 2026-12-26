@@ -1551,6 +1551,57 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 		checkWriteSites("src/view/projectDocs.ts", 1);
 	});
 
+	test("[REQ-12] a click on a commit of the timeline shows what it changed, one on a snapshot the way back, and a mode that was pressed goes for both", async () => {
+		const file = "/ws/primary/Rule.ssl";
+		await withMockBackendWs(
+			(method) => {
+				if (method === "history") return [{ id: "2000-0", time: 2000, size: 20, source: "save" }, { id: "1000-0", time: 1000, size: 18, source: "save" }];
+				if (method === "gitLog") return [{ sha: "aaaa1111", shortSha: "aaaa111", time: 1500, author: "Dev", subject: "init", path: "Rule.ssl" }];
+				if (method === "historyStats") return null;
+				if (method === "snapshot") return ":RETURN 'old';\n";
+				if (method === "gitShow") return ":RETURN 'git';\n";
+				if (method === "gitCommitFile") return { before: ":RETURN 'b';\n", after: ":RETURN 'a';\n" };
+				return null;
+			},
+			async () => {
+				let ctrl!: import("../src/view/panels/History").HistoryController;
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					History({ onControllerForTest: (c) => (ctrl = c) });
+				});
+				try {
+					setState((s) => {
+						s.workspace = structuredClone(MULTI_WS);
+					});
+					setOpenDoc(file, ":RETURN 'cur';\n");
+					await Bun.sleep(25);
+					flush();
+					await listed(ctrl);
+					const shown = async (kind: "commit" | "snapshot") => {
+						closeReview();
+						const commit = { sha: "aaaa1111", shortSha: "aaaa111", time: 1500, author: "Dev", subject: "init", path: "Rule.ssl", forPath: file };
+						await ctrl.showRow((kind === "commit" ? { kind, commit } : { kind, snap: ctrl.snapshots()[0]! }) as any);
+						flush();
+						const review = currentReviewSync()!;
+						return [review.original, review.proposed].map((text) => /'(\w+)'/.exec(text)![1]).join(" > ");
+					};
+					expect(await shown("commit")).toBe("b > a");
+					expect(await shown("snapshot")).toBe("old > cur");
+					ctrl.switchScrubMode("current");
+					flush();
+					expect(await shown("commit")).toContain("git");
+					ctrl.switchScrubMode("step");
+					flush();
+					expect(await shown("commit")).toBe("b > a");
+				} finally {
+					dispose();
+					closeReview();
+				}
+			},
+		);
+	});
+
 	test("[C2-P2-D3][REQ-12][REQ-13][REQ-14][STATE-03][STATE-10] Unmounting History while snapshot/commit/scrub/compare RPCs are in-flight never opens a surprise ReviewView", async () => {
 		const file = "/ws/primary/Rule.ssl";
 		let pendingResolvers: Array<(v: any) => void> = [];

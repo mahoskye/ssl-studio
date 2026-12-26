@@ -105,6 +105,18 @@ export function questionParts(text: string): { asked: string; withIt: string } {
 	return { asked: text.slice(0, found.index), withIt: withIt.charAt(0).toUpperCase() + withIt.slice(1) };
 }
 
+/** What a turn that was broken off is asked to go on with: the conversation has the rest. */
+export const GO_ON = "Go on where you stopped, and finish it.";
+
+/**
+ * The words of the last question of a conversation, without what went with it: a command, too, as it was typed. To go
+ * on is none: asked in a new session, there is nothing to go on with.
+ */
+export function lastAsked(entries: readonly Pick<Entry, "role" | "text">[]): string {
+	const asked = entries.flatMap((entry) => (entry.role === "user" ? [questionParts(entry.text).asked.trim()] : []));
+	return asked.findLast((text) => text !== GO_ON) ?? "";
+}
+
 const times = (n: number) => (n === 1 ? "once" : n === 2 ? "twice" : `${n} times`);
 const files = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
 

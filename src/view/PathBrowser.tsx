@@ -4,8 +4,8 @@
 // The name box has the keyboard throughout: a name, or a path from the folder shown or from anywhere, may be typed
 // in it, so nobody who knows the way has to click it. The arrow keys go to the folders under it.
 import { createEffect, createMemo, createSignal, createUniqueId, For, onSettled, Show } from "solid-js";
-import { isHiddenPathName, nameTrouble, splitTyped, wayFrom, withAnyEnding, withEnding } from "../shared/browsePath";
-import { baseName, dirName, isInside, joinPath, relativeTo } from "../shared/paths";
+import { isHiddenPathName, nameTrouble, splitTyped, typedSoFar, wayFrom, withAnyEnding, withEnding } from "../shared/browsePath";
+import { baseName, dirName, isInside, joinPath, relativeTo, resolvePath } from "../shared/paths";
 import type { Browsed, BrowseEntry, BrowsePlace } from "../shared/protocol";
 import { backend } from "./backend";
 import type { PathBrowserRequest } from "./dialogQueue";
@@ -25,7 +25,14 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 	const [listing, setListing] = createSignal<Browsed | null>(null);
 	const [places, setPlaces] = createSignal<BrowsePlace[]>(req.places);
 	const [typed, setTyped] = createSignal(req.name);
-	const [selected, setSelected] = createSignal(-1);
+	/**
+	 * The folder a path that is being typed has led to so far, and the part of it (`by`) that led there: while the disk
+	 * is asked about the next one, it is behind. The box still has the whole path, from the folder in `listing`.
+	 */
+	const [followed, setFollowed] = createSignal<{ by: string; found: Browsed } | null>(null);
+	const led = () => followed()?.found ?? null;
+	/** The row the arrow keys went to; null while it is the one that fits what is typed. */
+	const [chosen, setChosen] = createSignal<number | null>(null);
 	const [problem, setProblem] = createSignal("");
 	const [busy, setBusy] = createSignal(false);
 	/** A folder that has not answered for a while: a drive of the network, or one that is asleep. */
@@ -47,7 +54,8 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 	/** The outermost folder the dialog may show from here; null where there is no limit. */
 	const rootOf = (path: string) => req.within?.find((folder) => isInside(folder.path, path)) ?? null;
 	const outOfReach = (path: string) => (req.within && !rootOf(path) ? `${path} is outside ${req.within.length === 1 ? req.within[0]!.name : "the open folders"}, and this can only be ${saving ? "saved in" : "chosen from"} there.` : "");
-	const dir = () => listing()?.path ?? req.dir;
+	const shown = () => led() ?? listing();
+	const dir = () => shown()?.path ?? req.dir;
 	const said = (e: any) => String(e?.message ?? e);
 
 	/** What the dialog says of a folder or a file, unless something else was asked meanwhile. */
@@ -74,7 +82,9 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 	};
 	const show = (found: Browsed) => {
 		setListing(found);
-		setSelected(-1);
+		setFollowed(null);
+		setChosen(null);
+		following = "";
 		setProblem("");
 		setTaken(null);
 		setMaking(null);
@@ -86,9 +96,62 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 		if (!found) return false;
 		// A folder that has gone since it was listed; the one the dialog opens in may not be there yet, and is made by the save.
 		if (!found.there && !(saving && listing() === null)) return setProblem(`${found.path} is not there.`), false;
-		if (!saving) setTyped("");
+		// What was typed before the dialog had its first folder is meant from there, and stays.
+		const first = listing() === null;
+		if (!first && !saving) setTyped("");
+		// Of a path that led here only the name is left to give.
+		else if (!first && splitTyped(typed()).path) setTyped(typedSoFar(typed()).name || req.name);
 		show(found);
+		if (first) void follow(typed(), found);
 		return true;
+	};
+	/**
+	 * Where a typed way may lead: from the folder shown, or as the app writes one, from the top of the project, and
+	 * where several folders are open from the one it begins with the name of. The first that is there is meant.
+	 */
+	const ways = (dir: string, text: string): string[] => {
+		const out = [wayFrom(dir, text)];
+		if (splitTyped(text).whole) return out;
+		const root = rootOf(dir);
+		if (root && root.path !== dir) out.push(wayFrom(root.path, text));
+		const [name, ...rest] = text.split(/[\\/]/);
+		const open = (req.within?.length ?? 0) > 1 && req.within!.find((folder) => folder.name === name);
+		if (open) out.push(resolvePath(open.path, rest.join("/")));
+		return out;
+	};
+	const withinReach = (text: string, path: string) => splitTyped(text).home || !outOfReach(path);
+	/** A path is followed while it is typed, folder by folder, so that it is seen where it leads. What is not there is no trouble yet. */
+	let following = "";
+	const follow = async (text: string, from = listing()) => {
+		const folders = splitTyped(text).path ? typedSoFar(text).folders : "";
+		if (folders === following) return;
+		following = folders;
+		if (!folders || !from) return void setFollowed(null);
+		let there: Browsed | null = null;
+		for (const way of ways(from.path, folders)) {
+			const found = withinReach(folders, way) ? await backend.browse(way).catch(() => null) : null;
+			if (done || following !== folders || (listing() ?? from) !== from) return;
+			if (found?.there && !found.file && !outOfReach(found.path)) {
+				there = found;
+				break;
+			}
+		}
+		setFollowed(there && { by: folders, found: there });
+		// A row of the list before this one.
+		setChosen(null);
+	};
+	/** The folder that a typed way goes through, once Enter asks for it. Null when that has been said, or something else was typed meanwhile. */
+	const through = async (from: Browsed, folders: string): Promise<Browsed | null> => {
+		if (followed()?.by === folders) return led();
+		const reach = ways(from.path, folders).filter((way) => withinReach(folders, way));
+		if (!reach.length) return setProblem(outOfReach(ways(from.path, folders)[0]!)), null;
+		let not: Browsed | null = null;
+		for (const way of reach) {
+			const found = await look(way);
+			if (!found || (found.there && !found.file)) return found;
+			not ??= found;
+		}
+		return not;
 	};
 	const start = async () => {
 		if (!req.within) void backend.browsePlaces().then((more) => !done && setPlaces([...req.places, ...more.filter((place) => !req.places.some((mine) => mine.path === place.path))])).catch(() => {});
@@ -104,7 +167,10 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 	/** With letters typed to open something, the names that hold them; to save, everything: the letters are a new name. */
 	const filter = createMemo(() => {
 		const text = typed().trim();
-		return saving || /[\\/~]/.test(text) ? "" : text.toLowerCase();
+		if (saving) return "";
+		if (!splitTyped(text).path) return text.toLowerCase();
+		const { folders, name } = typedSoFar(text);
+		return followed()?.by === folders ? name.toLowerCase() : "";
 	});
 	const listed = (entry: BrowseEntry) => {
 		if (entry.kind === "file" && (req.mode === "folder" || (req.types && !req.types.some((type) => entry.name.toLowerCase().endsWith(type))))) return false;
@@ -112,20 +178,31 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 		return !entry.hidden && !isHiddenPathName(entry.name);
 	};
 	const rows = createMemo<Row[]>(() => {
-		const now = listing();
+		const now = shown();
 		if (!now) return [];
 		const up = dirName(now.path);
 		const out: Row[] = up && up !== now.path && !filter() && !(req.within && !rootOf(up)) ? [{ kind: "up", name: "..", path: up }] : [];
 		return out.concat(now.entries.filter(listed));
 	});
+	/**
+	 * What is typed to open something is looked for here, and Enter takes the one that is called so, or begins so. Of a
+	 * name alone it takes one that has the letters, too; whoever types the whole way there means what they type.
+	 */
+	const selected = createMemo(() => {
+		const at = chosen();
+		if (at !== null) return Math.min(at, rows().length - 1);
+		if (!filter() || !rows().length) return -1;
+		const names = rows().map((row) => row.name.toLowerCase());
+		return [names.indexOf(filter()), names.findIndex((name) => name.startsWith(filter())), splitTyped(typed()).path ? -1 : 0].find((found) => found >= 0) ?? -1;
+	});
 	/** Why a folder looks empty that is not. */
 	const quiet = createMemo(() => {
-		const now = listing();
+		const now = shown();
 		if (!now) return busy() ? "Reading the folder…" : "";
 		if (!now.there) return "This folder is not there yet. It is made when you save.";
 		if (now.more) return `${now.more.toLocaleString("en")} more are not listed. Type a whole name to go to one.`;
 		if (rows().some((row) => row.kind !== "up")) return "";
-		if (filter()) return `Nothing here has “${typed().trim()}” in its name.`;
+		if (filter()) return `Nothing here has “${splitTyped(typed()).path ? typedSoFar(typed()).name : typed().trim()}” in its name.`;
 		const files = now.entries.filter((entry) => entry.kind === "file" && !entry.hidden).length;
 		if (!files) return "This folder is empty.";
 		return req.mode === "folder" ? `No folders in here, and ${files} ${files === 1 ? "file" : "files"}.` : `No ${req.kindOfFile} in here, and ${files} other ${files === 1 ? "file" : "files"}.`;
@@ -156,8 +233,8 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 		setTyped(text);
 		setProblem("");
 		setTaken(null);
-		// What is typed to open something is looked for here, and the first that has it is the one Enter takes.
-		setSelected(!saving && text.trim() && !/[\\/~]/.test(text) ? 0 : -1);
+		setChosen(null);
+		void follow(text);
 	};
 
 	/** Takes `name` in `folder`, once nothing speaks against it: the disk is asked, since a listing may be cut short or old. */
@@ -189,6 +266,7 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 		const now = listing();
 		if (!now || busy()) return;
 		const text = typed().trim();
+		if (!text && req.mode === "file" && chosen() !== null) return activate(rows()[selected()]);
 		if (!text) return req.mode === "folder" ? finishOnce({ path: now.path, replacing: false }) : setProblem(saving ? "Give the file a name." : "Choose a file.");
 		const way = splitTyped(text);
 		if (!way.path) {
@@ -200,42 +278,53 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 			// One that is not among those listed is gone to by its whole name.
 			if (rows().length || !now.more) return activate(rows()[Math.max(0, selected())]);
 		}
-		const whole = wayFrom(now.path, text);
-		const far = way.home ? "" : outOfReach(whole);
-		if (far) return setProblem(far);
-		const found = await look(whole);
-		if (!found) return;
-		const beyond = outOfReach(found.path);
+		const { folders, name } = typedSoFar(text);
+		const folder = await through(now, folders);
+		if (!folder) return;
+		const beyond = outOfReach(folder.path);
 		if (beyond) return setProblem(beyond);
+		const path = name ? resolvePath(folder.path, name) : folder.path;
+		if (folder.file) return setProblem(`${joinPath(folder.path, folder.file)} is a file, and no folder.`);
+		if (!folder.there) {
+			if (!saving) return setProblem(`${path} is not there.`);
+			if (!name) return setProblem(`${path} is not there. “New folder” makes one.`);
+			// It is shown as that before anything is made of it: it may be a slip of the keys.
+			show(folder);
+			return void setTyped(name);
+		}
+		// The disk is asked, and not the list: that may be cut short, or old.
+		const found = name ? await look(path) : folder;
+		if (!found) return;
 		if (found.there && !found.file) {
+			const out = outOfReach(found.path);
+			if (out) return setProblem(out);
 			if (req.mode === "folder") return finishOnce({ path: found.path, replacing: false });
 			setTyped(saving ? req.name : "");
 			return show(found);
 		}
 		if (!saving) {
-			if (!found.file) return setProblem(`${found.path} is not there.`);
+			if (!found.file) return selected() >= 0 ? activate(rows()[selected()]) : setProblem(`${path} is not there.`);
 			if (req.mode === "folder") return setProblem(`${found.file} is a file.`);
 			return finishOnce({ path: joinPath(found.path, found.file), replacing: false });
 		}
-		if (/[\\/]$/.test(text)) return setProblem(`${found.path} is not there. “New folder” makes one.`);
 		// A file in another folder: shown there, so that what is asked next is asked of what is on the screen.
-		const folder = found.file ? found : await look(dirName(found.path));
-		if (!folder) return;
-		const name = found.file ?? baseName(found.path);
 		show(folder);
-		setTyped(name);
-		// A folder that is not there is shown as that before anything is made of it: it may be a slip of the keys.
-		if (folder.there) await save(folder, name, replace);
+		setTyped(found.file ?? name);
+		await save(folder, found.file ?? name, replace);
 	};
+	/** Enter in the box: the row the arrow keys went to, or else what is typed. */
+	const enter = () => (chosen() !== null && rows()[selected()] ? activate(rows()[selected()]) : void accept());
 
 	const activate = (row: Row | undefined) => {
 		if (!row) return;
 		if (row.kind !== "file") return void go(row.path);
 		if (!saving) return finishOnce({ path: row.path, replacing: false });
 		// To save over a file, or beside it under a name like it: its name goes in the box, and the button does the rest.
+		const where = led();
+		if (where) show(where);
 		type(row.name);
 	};
-	const move = (by: number) => setSelected((i) => Math.max(rows().length ? 0 : -1, Math.min(i + by, rows().length - 1)));
+	const move = (by: number) => setChosen(Math.max(rows().length ? 0 : -1, Math.min(selected() + by, rows().length - 1)));
 
 	const makeFolder = async () => {
 		const name = (making() ?? "").trim();
@@ -263,9 +352,18 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 		return true;
 	};
 
-	const buttonSaid = createMemo(() => (saving ? "Save" : req.mode === "folder" ? `${req.verb} ${baseName(dir()) || dir()}` : "Open"));
+	/** What the button does: a folder is named that it takes, and one that it only goes into is not said to be taken. */
+	const buttonSaid = createMemo(() => {
+		if (saving || req.mode !== "folder") return saving ? "Save" : "Open";
+		const text = typed().trim();
+		const name = splitTyped(text).path ? typedSoFar(text).name : text;
+		if (!name) return `${req.verb} ${baseName(dir()) || dir()}`;
+		const row = rows()[selected()];
+		const same = row && (row.name === name || (sameWhateverTheCase(row.path) && row.name.toLowerCase() === name.toLowerCase()));
+		return row && !(same && splitTyped(text).path) ? `Go to ${row.name}` : `${req.verb} ${name}`;
+	});
 
-	return { listing, places, typed, type, selected, setSelected, problem, busy, waiting, taken, setTaken, making, setMaking, saving, dir, go, start, rows, quiet, crumbs, accept, activate, move, makeFolder, stepBack, buttonSaid, cancel: () => finishOnce(null) };
+	return { listing, places, typed, type, led, selected, problem, busy, waiting, taken, setTaken, making, setMaking, saving, dir, go, start, rows, quiet, crumbs, accept, enter, activate, move, makeFolder, stepBack, buttonSaid, cancel: () => finishOnce(null) };
 }
 
 export function PathBrowser(props: { req: PathBrowserRequest; finish: (picked: PickedPath | null) => void }) {
@@ -338,9 +436,7 @@ export function PathBrowser(props: { req: PathBrowserRequest; finish: (picked: P
 					else if (e.key === "Enter") {
 						e.preventDefault();
 						e.stopPropagation();
-						const row = selectedNow();
-						if (row && !/[\\/~]/.test(pb.saving ? "" : pb.typed())) pb.activate(row);
-						else void pb.accept();
+						pb.enter();
 					}
 				}}
 			/>

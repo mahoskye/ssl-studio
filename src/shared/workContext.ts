@@ -1139,6 +1139,23 @@ export function ticketsToOffer(ofFiles: readonly (readonly string[])[], front = 
 	return near.length > 3 ? near.filter((key) => key.toLowerCase() === front.toLowerCase()) : near;
 }
 
+/** Whether a text names a ticket, and not only one that begins like it. */
+const names = (text: string, key: string) => new RegExp(`(?<![A-Za-z0-9_-])${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_-])`, "i").test(text);
+
+/**
+ * The tickets a commit can be for: a script names every ticket it was ever changed for, and one that was closed long ago
+ * was offered above the message instead of the one at work. A closed one is meant when it is closed in this commit (its
+ * own document is among the files), or when the commits before this one were for it: something is mended after all.
+ */
+export function ticketsNotOver(keys: readonly string[], docs: readonly DocFile[], files: readonly string[], lastSubjects: readonly string[] = []): string[] {
+	const changed = new Set(files.map((path) => slashes(path).toLowerCase()));
+	return keys.filter((key) => {
+		const own = docs.find((doc) => doc.exists && doc.group === "tickets" && doc.ticket?.toLowerCase() === key.toLowerCase());
+		if (!own || !["done", "off"].includes(toneOf(own.status))) return true;
+		return changed.has(slashes(own.path).toLowerCase()) || lastSubjects.some((subject) => names(subject, key));
+	});
+}
+
 /**
  * Returns ALL ticket keys governing `filePath` (active tickets first), for multi-ticket
  * commit-prefix chips in Git and traceability views.

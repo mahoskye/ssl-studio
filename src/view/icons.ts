@@ -32,6 +32,7 @@ export const ICON = {
 	"clear-all": "\ueabf",
 	close: "",
 	"close-all": "\ueac1",
+	cloud: "\uebaa",
 	code: "\ueac4",
 	"collapse-all": "",
 	copy: "\uebcc",

@@ -137,6 +137,8 @@ describe("Send while the agent is busy (item 4)", () => {
 
 	test("an empty draft sends nothing and says nothing", () => {
 		for (const busy of [false, true]) expect(composerSend("  \n", busy)).toEqual({ draft: "  \n" });
+		// A slash alone opens the list of commands. The agent once was asked just that.
+		expect(composerSend("/", false)).toEqual({ draft: "/" });
 	});
 
 	test("what is added goes with what waits already, and by itself when it is a command or about another file or ticket", () => {

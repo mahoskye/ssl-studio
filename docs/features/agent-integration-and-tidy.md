@@ -216,6 +216,10 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-26` | Command that waits | Sent as plain text | `/review` typed while the agent works is asked by itself, after what waits already. |
 | `2026-12-26` | Answer, then a check | Folded away | The last words of a turn that is over stand in the conversation. |
 | `2026-12-26` | What it cannot do | It said "committed" | It is told that it cannot commit, and to say what is left to commit. |
+| `2026-12-26` | Undo | Without a word | It says which files are back. The agent is told next time, in the conversation that did it. |
+| `2026-12-26` | Folder changed | Turn ended, unsaid | It says that the agent was stopped, and the turn has “Ask again”. |
+| `2026-12-26` | What was not run | In the code, ticked | It goes into the answer: no comment says it, and no such point of a ticket is ticked. |
+| `2026-12-26` | A lone “/” | Was sent | It asks for the list of commands, and nothing of the agent. |
 
 ---
 

@@ -42,7 +42,7 @@ import { followRename, showUses } from "./renames";
 import { changedRanges, FORMAT_WHOLE_UP_TO, minimalReplace } from "./lsp/edits";
 import { browsePath, choose } from "./dialogs";
 import { closeComparison, closeReplaceableReview, closeReview, closeReviewOutsideWorkspace, currentReviewSync, openReview, resolveReviewTargetPath } from "./editor/Review";
-import { flushCurrentThread, migrateWorkspaceThreadsKey, refreshAgentModels, resetChatSession, syncWorkspaceThreads } from "./agent/store";
+import { flushCurrentThread, leavingFolder, migrateWorkspaceThreadsKey, refreshAgentModels, resetChatSession, syncWorkspaceThreads } from "./agent/store";
 import { flushDebugPersistedState, migrateDebugWorkspaceKey, pruneDebugStateForWorkspace, syncDebugWorkspace } from "./debug/store";
 import { reconcileTidyWorkspace, resetTidy } from "./agent/tidy";
 import { resetBuildRuns } from "./plan/buildRun";
@@ -822,6 +822,7 @@ async function switchFolder(
 	// Clear prior LSP session state before the backend restarts the server for the new folder,
 	// so an early `lspState: running` notification cannot re-initialize against the old root.
 	session.reset();
+	leavingFolder();
 	// Persist the outgoing workspace's active Agent thread & debounced debug state while their per-workspace SQLite DBs are still open.
 	await flushCurrentThread();
 	await flushDebugPersistedState();
@@ -829,6 +830,7 @@ async function switchFolder(
 	const workspace = await guarded(() => (kind === "workspace" ? backend.openWorkspace(path) : backend.openFolder(path)));
 	if (seq !== openSeq) return;
 	if (!workspace) {
+		leavingFolder(false);
 		if (prevRoot) {
 			session.setRoot(prevRoot);
 			if (prevLspRunning || snapshot(state).lsp.state === "running") {
@@ -1435,6 +1437,7 @@ export async function closeWorkspace(): Promise<boolean> {
 	foldersOpening++;
 	try {
 		session.reset();
+		leavingFolder();
 		await flushCurrentThread();
 		await flushDebugPersistedState();
 		if (seq !== openSeq) return false;

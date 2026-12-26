@@ -232,6 +232,7 @@ const noopProxy = (extra: Record<string, any> = {}) =>
 export const dialogs = {
 	ask: (() => null) as (prompt: string, initial?: string) => Promise<string | null> | string | null,
 	choose: (() => null) as (prompt: string, options?: string[]) => Promise<string | null> | string | null,
+	quickPick: (() => null) as (options: { title?: string; items: { label: string; value: any; detail?: string }[] }) => any,
 };
 /**
  * Puts the stand-ins for Monaco and the dialogs in place. Bun binds a replaced module anew for every test file that
@@ -326,7 +327,7 @@ export function installFakes() {
 	mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 		ask: async (prompt: string, initial?: string) => dialogs.ask(prompt, initial),
 		choose: async (prompt: string, options?: string[]) => dialogs.choose(prompt, options),
-		quickPick: async () => null,
+		quickPick: async (options: any) => dialogs.quickPick(options),
 		quickPickMany: async () => null,
 		browseWorkspaceFile: async () => null,
 	}));
@@ -510,6 +511,7 @@ export function resetAll() {
 	lsp.answers = () => SILENT;
 	dialogs.ask = () => null;
 	dialogs.choose = () => null;
+	dialogs.quickPick = () => null;
 	first.answers = () => undefined;
 	rpcHandler = async (method, args) => {
 		const said = await first.answers(method, args);

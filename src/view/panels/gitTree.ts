@@ -162,9 +162,7 @@ export type GitRefBadge = {
 	kind: "head" | "branch" | "remote" | "tag";
 };
 
-const KNOWN_REMOTE_PREFIX = /^(?:origin|upstream)\//;
-
-/** Parses `git log --format=%D` (short or full) ref decorations into structured badges for the Graph list. */
+/** The labels of a commit, from git's whole names of its branches and tags (`--decorate=full`): `origin/x` can be a branch here. */
 export function parseGitDecorations(raw: string): GitRefBadge[] {
 	const clean = raw.trim();
 	if (!clean) return [];
@@ -180,20 +178,32 @@ export function parseGitDecorations(raw: string): GitRefBadge[] {
 		} else if (token.startsWith("tag: ")) {
 			const tag = token.slice("tag: ".length).trim().replace(/^refs\/tags\//, "");
 			out.push({ label: tag, kind: "tag" });
-		} else if (token.includes(" -> ")) {
-			// Skip redundant symbolic pointers like `origin/HEAD -> origin/main`.
+		} else if (/^refs\/remotes\/.+\/HEAD$/.test(token)) {
+			// Which branch of the remote counts as its main one. That branch has its own label.
 			continue;
 		} else if (token.startsWith("refs/remotes/")) {
 			out.push({ label: token.slice("refs/remotes/".length), kind: "remote" });
 		} else if (token.startsWith("refs/heads/")) {
 			out.push({ label: token.slice("refs/heads/".length), kind: "branch" });
-		} else if (KNOWN_REMOTE_PREFIX.test(token)) {
-			out.push({ label: token, kind: "remote" });
-		} else {
-			out.push({ label: token, kind: "branch" });
 		}
 	}
 	return out;
+}
+
+/**
+ * The labels of a commit as the graph shows them. A branch that is at the same commit on its remote is one label and
+ * not two: a release has its branch, its tag and both of their remotes at one commit, and no room for all the names.
+ */
+export function graphLabels(badges: readonly GitRefBadge[]): (GitRefBadge & { on?: string[] })[] {
+	const own = new Set(badges.filter((b) => b.kind === "head" || b.kind === "branch").map((b) => b.label));
+	const nameThere = (label: string) => label.replace(/^[^/]*\//, "");
+	const remotes = badges.filter((b) => b.kind === "remote");
+	return badges
+		.filter((b) => b.kind !== "remote" || !own.has(nameThere(b.label)))
+		.map((b) => {
+			const on = b.kind === "head" || b.kind === "branch" ? remotes.filter((r) => nameThere(r.label) === b.label).map((r) => r.label) : [];
+			return on.length ? { ...b, on } : b;
+		});
 }
 
 /** Formats a commit timestamp into a compact VS Code Graph relative age (`just now`, `5m`, `2h`, `3d`, `Nov 12`). */

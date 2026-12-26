@@ -138,6 +138,7 @@ export const MENU_BAR: BarMenu[] = [
 			sub("File Actions", [
 				forFolder("New folder…", "new-folder"),
 				forFolder("Rename…", "rename-file"),
+				forFolder("Move to folder…", "move-file"),
 				forFolder(`${OS.moveToBin}…`, "trash-file"),
 				"separator",
 				forFolder(`Reveal in ${OS.fileManager}`, "reveal-in-file-manager"),
@@ -508,6 +509,7 @@ export const MUTATING_MENU_COMMANDS: ReadonlySet<string> = new Set([
 	"record-doc-approval",
 	"link-doc-to-ticket",
 	"rename-file",
+	"move-file",
 	"trash-file",
 ]);
 
@@ -522,6 +524,7 @@ export const WORKSPACE_MUTATING_MENU_COMMANDS: ReadonlySet<string> = new Set([
 	"new-class",
 	"new-folder",
 	"rename-file",
+	"move-file",
 	"trash-file",
 ]);
 
@@ -1358,18 +1361,24 @@ export function detectBranchTicketMismatch(
 	activeTicket: string | null | undefined,
 	known: readonly string[] = [],
 ): BranchTicketMismatch | null {
-	const rawBranch = branch?.trim() ?? "";
 	const rawActive = activeTicket?.trim() ?? "";
-	if (!rawBranch || !rawActive) return null;
+	if (!rawActive) return null;
+	const found = ticketsOfBranch(branch, [rawActive, ...known]);
+	if (!found.length) return null;
+	if (found.some((k) => k.toLowerCase() === rawActive.toLowerCase())) return null;
+	return { branchTicket: found[0]!.toUpperCase(), activeTicket: rawActive };
+}
+
+/** The tickets a branch is named after, as it writes them: what begins as one of the `known` keys does. */
+export function ticketsOfBranch(branch: string | null | undefined, known: readonly string[]): string[] {
+	const rawBranch = branch?.trim() ?? "";
 	const beginningOf = (key: string) => key.trim().toLowerCase().replace(/-\d+$/, "");
-	const beginnings = new Set([rawActive, ...known].map(beginningOf));
+	const beginnings = new Set(known.map(beginningOf));
 	const found: string[] = [];
 	const re = /(?:^|[^A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,15}-\d+)(?=$|[^A-Za-z0-9.]|\.(?!\d))/g;
 	let m: RegExpExecArray | null;
 	while ((m = re.exec(rawBranch))) {
 		if (beginnings.has(beginningOf(m[1]!))) found.push(m[1]!);
 	}
-	if (!found.length) return null;
-	if (found.some((k) => k.toLowerCase() === rawActive.toLowerCase())) return null;
-	return { branchTicket: found[0]!.toUpperCase(), activeTicket: rawActive };
+	return found;
 }

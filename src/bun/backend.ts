@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { existsSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
 import type { BackendApi, BackendEvents, GitActionResult, HistoryStats, Info, KeptText, LinkTo, LspState, NameIn, SnapshotSource, Workspace, WorkspaceGitRepo } from "../shared/protocol";
-import { linkWritten } from "../shared/docLinks";
+import { linkFile, linkWritten, ownLinkEdits, withLinkFiles } from "../shared/docLinks";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
 import { isWorkspaceFilePath, sameWorkspaceId } from "../shared/workspaceFile";
 import { hasControlChars, hasDotGitSegment, hasScratchSegment, isInside } from "../shared/paths";
@@ -89,6 +89,7 @@ import { TerminalManager } from "./terminal";
 
 const IMPORT_MAX_BYTES = 20 * 1024 * 1024;
 const ALLOWED_IMPORT_EXTS = new Set([".docx", ".html", ".htm", ".md", ".markdown"]);
+const IMPORT_TYPES = [...ALLOWED_IMPORT_EXTS].map((ending) => ending.slice(1)).join(",");
 const WIN32_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:[. ]|$)/i;
 const WIN32_ILLEGAL_SEGMENT_RE = /[:*?"<>|]/;
 
@@ -1744,10 +1745,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.movesSince(since);
 		},
-		gitRecentLog: async (limit, repoRoot) => {
+		gitRecentLog: async (limit, repoRoot, toChoose) => {
 			if (disposed || !workspace || workspace.closed) return [];
 			const { git } = await resolveRepoTarget(repoRoot);
-			return git.recentLog(limit);
+			return git.recentLog(limit, toChoose);
 		},
 		gitInit: async (repoRoot) => {
 			if (disposed || !workspace || workspace.closed) return { ok: false, message: "No workspace open." };
@@ -1816,10 +1817,15 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.rangeLog(from, to, limit);
 		},
-		gitCommitFile: async (path, sha, repoPath) => {
+		gitOwnChanges: async (repoRoot) => {
+			if (disposed || !workspace || workspace.closed) return null;
+			const { git } = await resolveRepoTarget(repoRoot);
+			return git.ownChanges();
+		},
+		gitCommitFile: async (path, sha, repoPath, since) => {
 			if (disposed || !workspace || workspace.closed) return { before: null, after: null };
 			const { git, full } = await resolveGitForPath(workspace, path);
-			return git.commitFile(full, sha, repoPath);
+			return git.commitFile(full, sha, repoPath, since);
 		},
 		gitBlameLine: async (path, line) => {
 			if (disposed || !workspace || workspace.closed) return null;
@@ -1831,9 +1837,9 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.branches();
 		},
-		gitCheckout: (branch, repoRoot) => changeBranches(repoRoot, "switch Git branches", (git, guard) => git.checkout(branch, guard)),
+		gitCheckout: (branch, repoRoot, remote) => changeBranches(repoRoot, "switch Git branches", (git, guard) => git.checkout(branch, guard, remote)),
 		gitCreateBranch: (branch, repoRoot, from) => changeBranches(repoRoot, "make a Git branch", (git, guard) => git.createBranch(branch, guard, from)),
-		gitMerge: (branch, repoRoot) => changeBranches(repoRoot, "merge a Git branch", (git, guard) => git.merge(branch, guard)),
+		gitMerge: (branch, repoRoot, how) => changeBranches(repoRoot, "merge a Git branch", (git, guard) => git.merge(branch, guard, how)),
 		gitCommitMessage: async (sha, repoRoot) => (await resolveRepoTarget(repoRoot)).git.messageOf(sha),
 		gitCommitsToPick: async (branch, repoRoot) => {
 			if (disposed || !workspace || workspace.closed) return [];
@@ -2464,9 +2470,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			emitPeerFileChanged(ws, written.path);
 			return { path: written.path, bytes: written.size };
 		},
+		pickDocToImport: async () => (await host.pick("file", IMPORT_TYPES)) || null,
+
 		importDocFile: async (request) => {
 			const ws = need();
-			const rawSrc = request.sourcePath?.trim() || (await host.pick("file", "docx,html,htm,md,markdown"));
+			const rawSrc = request.sourcePath?.trim() || (await host.pick("file", IMPORT_TYPES));
 			if (!rawSrc || disposed || workspace !== ws) return null;
 			const src = restricted() ? ws.assertNotGitMetadata(rawSrc, "read") : rawSrc;
 			if (!restricted() && ws.findOwner(src)) ws.assertNotGitMetadata(src, "read");
@@ -2564,6 +2572,13 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			}
 			if (disposed || workspace !== ws || ws.closed) return null;
 
+			// The links of a document of the project are written from where it stands. Put into another folder they led to
+			// nothing, and nothing said so. One that led to nothing before is left as it was.
+			const linksFromHere = (text: string): string => {
+				const [was, now] = [src, destPath].map((path) => path.split(sep).join("/")) as [string, string];
+				if (dirname(src) === dirname(destPath) || !ws.findOwner(src)) return text;
+				return withLinkFiles(text, ownLinkEdits(text, was, now).filter((edit) => existsSync(resolve(dirname(src), linkFile(edit.href))))).text;
+			};
 			const savedImages: string[] = [];
 			const reservedImgs = new Set<string>();
 			const runImportBody = async (writeTarget: (text: string) => Promise<unknown>) => {
@@ -2589,7 +2604,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					}
 					if (disposed || workspace !== ws || ws.closed) return null;
 					ws.assertWritable(destPath, "write");
-					await writeTarget(md.endsWith("\n") ? md : `${md}\n`);
+					await writeTarget(linksFromHere(md.endsWith("\n") ? md : `${md}\n`));
 					return { path: destPath, images: savedImages, kind: "docx" as const, ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
 				}
 
@@ -2636,12 +2651,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					const md = htmlToMarkdown(rewritten);
 					if (disposed || workspace !== ws || ws.closed) return null;
 					ws.assertWritable(destPath, "write");
-					await writeTarget(md.endsWith("\n") ? md : `${md}\n`);
+					await writeTarget(linksFromHere(md.endsWith("\n") ? md : `${md}\n`));
 					return { path: destPath, images: savedImages, kind: "html" as const };
 				}
 				if (disposed || workspace !== ws || ws.closed) return null;
 				ws.assertWritable(destPath, "write");
-				await writeTarget(rawText.endsWith("\n") ? rawText : `${rawText}\n`);
+				await writeTarget(linksFromHere(rawText.endsWith("\n") ? rawText : `${rawText}\n`));
 				return { path: destPath, images: [] as string[], kind: "md" as const };
 			};
 

@@ -263,6 +263,17 @@ export function shellKeysLabel(id: string, overrides: Record<string, string> | u
 const EDITING_KEYS = new Set(["ctrl+c", "ctrl+x", "ctrl+v", "ctrl+z", "ctrl+shift+z", "ctrl+y", "ctrl+a"]);
 
 /**
+ * A key the text editor names for one of its commands, unless the app has that key for something else: "Refactor…" was
+ * listed with Ctrl+Shift+R, which goes to a symbol of the workspace. Its "UpArrow" is this app's "Up".
+ */
+export function editorKeyLeft(label: string | null | undefined, map: Record<string, string>, mac = isMacPlatform()): string {
+	const shown = (label ?? "").replace(/(Up|Down|Left|Right)Arrow/g, "$1");
+	// On a Mac the two write the signs of one key in different orders.
+	const signs = (text: string) => (mac ? [...text.toLowerCase()].sort().join("") : text.toLowerCase());
+	return shown && Object.keys(map).some((key) => signs(displayKeyForPlatform(key, mac)) === signs(shown)) ? "" : shown;
+}
+
+/**
  * Whether a key may be a shortcut. It needs Cmd, Ctrl or Alt, or to be a function
  * key: a bare or shifted key would swallow that letter wherever it is typed.
  */

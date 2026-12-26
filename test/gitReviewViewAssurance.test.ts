@@ -1085,6 +1085,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 							{ name: "main", current: true, lastSubject: "Main tip" },
 							{ name: "feat/demo", current: false, lastSubject: "Feature tip" },
 						],
+						remote: [],
 					};
 				}
 				if (method === "gitCheckout") {
@@ -1221,10 +1222,10 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				await refreshGit();
 				flush();
 				await openFirstConflict("/ws");
-				expect([offered.title, offered.placeholder]).toEqual(["Gone.ssl", "Removed here, and changed in what is merged."]);
+				expect([offered.title, offered.placeholder]).toEqual(["Gone.ssl", "Removed here, and changed in what comes in."]);
 				expect(taken).toEqual([["/ws/Gone.ssl", "incoming"]]);
 				flush();
-				expect(snapshot(state).messages.at(-1)!.text).toBe("Gone.ssl is taken as the other branch has it, and staged.");
+				expect(snapshot(state).messages.at(-1)!.text).toBe("Gone.ssl is taken as it came in, and staged.");
 				// The next one is no text: its page says so and offers both, and no question lies over it.
 				expect(snapshot(state).groups[0]!.active).toBe("/ws/scan.bin");
 				expect(conflictWithoutMarks("/ws/scan.bin")).toBeDefined();
@@ -1318,7 +1319,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				if (method === "sizes") return { "/ws/settings.csv": disk.length };
 				if (method === "gitStatus") return status();
 				if (method === "gitStage") return (staged = true), null;
-				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true, lastSubject: "" }, { name: "pipettes", current: false, lastSubject: "Tips" }] };
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true, lastSubject: "" }, { name: "pipettes", current: false, lastSubject: "Tips" }], remote: [] };
 				if (method === "gitMerge") return (disk = both), (merging = "Merge branch 'pipettes'"), { ok: false, conflict: true, message: "Settle those files, then commit." };
 				if (method === "gitCreateBranch") return { ok: true, message: "made" };
 				return null;
@@ -1866,7 +1867,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				calls.push(`${method}:${String(args[0] ?? "")}`);
 				if (method === "gitRepos") return [mergedRepo];
 				if (method === "gitBranches") {
-					return { current: "main", branches: [{ name: "main", current: true }, { name: "feat", current: false }] };
+					return { current: "main", branches: [{ name: "main", current: true }, { name: "feat", current: false }], remote: [] };
 				}
 				if (method === "gitStash" && args[0] === "list") {
 					return { ok: true, message: "1 stash", entries: [{ ref: "stash@{0}", message: "WIP" }] };
@@ -2049,7 +2050,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				}
 				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
 				if (method === "gitBranches") {
-					return { current: "main", branches: [{ name: "main", current: true }, { name: "feat", current: false }] };
+					return { current: "main", branches: [{ name: "main", current: true }, { name: "feat", current: false }], remote: [] };
 				}
 				if (method === "gitStash" && args[0] === "list") {
 					return { ok: true, message: "1 stash", entries: [{ ref: "stash@{0}", message: "WIP" }] };
@@ -3459,7 +3460,7 @@ describe("the files changed since a tag", () => {
 			async (method, args) => {
 				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
 				if (method === "gitTags") return [{ name: "v4.2", sha: "aaaaaaa", time: 1 }];
-				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }] };
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }], remote: [] };
 				if (method === "gitRecentLog") return [{ ...commit("bbbbbbb", "last", "a"), refs: [], parents: [] }];
 				if (method === "gitFilesSince") return { files: [{ path: "src/Due.ssl", change: "changed" }, { path: "src/Ends.ssl", change: "changed" }], endsOnly: ["src/Ends.ssl"], commits: [commit("ccccccc", "MET-1: Due", "src/Due.ssl"), commit("ddddddd", "Tidy", "src/Ends.ssl")], notHere: 0 };
 				if (method === "create" && String(args[0]).endsWith("there.csv")) throw new Error("there.csv is there already.");
@@ -3516,7 +3517,7 @@ describe("tags, single commits and the graph", () => {
 			async (method, args) => {
 				if (/^git(CherryPick|Revert|CreateTag|DeleteTag|PushTag|CreateBranch)$/.test(method)) calls.push([method, ...args]);
 				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
-				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }, { name: "maint-5.1", current: false }] };
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }, { name: "maint-5.1", current: false }], remote: [] };
 				if (method === "gitCommitsToPick") return [commit(7)];
 				if (method === "gitCherryPick") return { ok: true, message: "Brought it over." };
 				if (method === "gitTags") return [{ name: "release-5.1", sha: "bbbbbbb", time: 1 }];

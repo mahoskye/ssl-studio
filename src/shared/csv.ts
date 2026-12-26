@@ -855,11 +855,16 @@ export function csvKeyIsPair(table: Table): boolean {
 
 /**
  * How many of the first columns name a row: one, two together, or none. A few names that stand over many rows each are
- * what the rows belong to, as the list of a price is: all 1052 rows of a price list were said to be duplicates.
+ * what the rows belong to, as the list of a price is: all 1052 rows of a price list were said to be duplicates. Nor is
+ * it a name that many rows go without: in "Sent, Read, Result" one side is empty where only the other has something. A few
+ * without one are what the check is for, and any number where the column is called an ID.
  */
 export function csvKeyColumns(table: Table): 0 | 1 | 2 {
 	if (csvKeyIsPair(table)) return 2;
-	const names = table.rows.map((row) => (row[0]?.text ?? "").trim().toLowerCase()).filter(Boolean);
+	const filled = table.rows.filter((row) => row.some((cell) => cell.text.trim()));
+	const names = filled.map((row) => (row[0]?.text ?? "").trim().toLowerCase()).filter(Boolean);
+	const without = filled.length - names.length;
+	if (without > 2 && without * 5 > filled.length && !/(?:^|[ _.-])(?:id|key|code|nr|no|number)\.?$/i.test((table.header[0]?.text ?? "").trim())) return 0;
 	return new Set(names).size * 4 <= names.length ? 0 : 1;
 }
 

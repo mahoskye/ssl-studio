@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Git } from "../src/bun/git";
+import { commitLanes } from "../src/shared/commitLanes";
 import { branchLabel, stepMessage, commitAsks, commitProblem, conflictSaid, GIT_ACTIONS, NOTHING_STAGED, rowMenuEntries, SETTLED_NOT_STAGED, stashName } from "../src/shared/gitStatus";
 
 /** A repository with one commit: two scripts and a folder beside them. */
@@ -56,7 +57,7 @@ describe("branches are made and merged here", () => {
 			put("src/Due.ssl", ":RETURN 3;\n");
 			put("src/Sheet.ssl", ":RETURN 3;\n");
 			// What is not committed yet stands in the way: said, and nothing touched.
-			expect((await git.merge("pipettes")).message).toContain("Commit or stash them first");
+			expect((await git.merge("pipettes", undefined, "commit")).message).toContain("Commit or stash them first");
 			sh("commit", "-qam", "three");
 
 			expect(await git.merge("pipettes")).toMatchObject({ ok: false, conflict: true });
@@ -221,12 +222,12 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			at.sh("commit", "-qam", "theirs too");
 			at.sh("switch", "-q", "main");
 			// Not "both changed the same lines": one of them removed a file here, and one is no text.
-			expect(await at.git.merge("pipettes")).toEqual({ ok: false, conflict: true, message: "pipettes is merged into main, and 3 files are in conflict. Settle them, then commit." });
+			expect(await at.git.merge("pipettes")).toEqual({ ok: false, conflict: true, message: "The merge of pipettes into main is not finished: 3 files are in conflict. Settle them, then commit." });
 			const files = (await at.git.status())!.files;
 			expect(files.map((file) => conflictSaid(file))).toEqual([
 				"Changed on both sides, and git cannot put the two together.",
-				"Removed here, and changed in what is merged.",
-				"Changed here, and removed in what is merged.",
+				"Removed here, and changed in what comes in.",
+				"Changed here, and removed in what comes in.",
 			]);
 			const offered = (file: (typeof files)[number]) => rowMenuEntries(file, false).includes(GIT_ACTIONS.acceptIncoming);
 			expect(files.map(offered)).toEqual([true, true, true]);
@@ -235,6 +236,12 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			const all = (settled?: true) => rowMenuEntries({ ...files[0]!, twoTexts: true, ...(settled ? { settled } : {}) }, false).filter((each) => each === GIT_ACTIONS.acceptAllCurrent || each === GIT_ACTIONS.acceptAllIncoming);
 			expect(all()).toEqual([GIT_ACTIONS.acceptAllCurrent, GIT_ACTIONS.acceptAllIncoming]);
 			expect(all(true)).toEqual([]);
+			// What each side made of the text both began with. The one that removed it changed nothing in it.
+			const shows = (file: (typeof files)[number]) => rowMenuEntries(file, false).filter((each) => each === GIT_ACTIONS.currentChanges || each === GIT_ACTIONS.incomingChanges);
+			expect(files.map(shows)).toEqual([[GIT_ACTIONS.incomingChanges, GIT_ACTIONS.currentChanges], [GIT_ACTIONS.incomingChanges], [GIT_ACTIONS.currentChanges]]);
+			const texts = (path: string) => Promise.all((["before", "here", "there"] as const).map((which) => at.git.base(path, which)));
+			expect(await texts(gone)).toEqual([":RETURN 1;\n", null, ":RETURN 7;\n"]);
+			expect(await texts(changed)).toEqual([":RETURN 1;\n", ":RETURN 5;\n", null]);
 			// Whose the one in the folder is, for a page that cannot show it by marks.
 			expect(await at.git.sides(bytes)).toEqual({ current: 5, incoming: 7, folder: "current" });
 			expect(await at.git.sides(gone)).toEqual({ current: null, incoming: 11, folder: "incoming" });
@@ -273,6 +280,115 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 		});
 	});
 
+	test("[REQ-25] where the branch has nothing of its own, whether a merge commit is made is asked, unless git's setting says it", async () => {
+		await repository(async ({ git, sh, put }) => {
+			const parents = () => sh("rev-list", "--parents", "-n1", "HEAD").trim().split(" ").length - 1;
+			await git.createBranch("pipettes");
+			put("src/Due.ssl", ":RETURN 2;\n");
+			sh("commit", "-qam", "two");
+			await git.checkout("main");
+			const before = sh("rev-parse", "HEAD");
+			expect(await git.merge("pipettes")).toEqual({ ok: false, forward: true, message: "main has nothing that pipettes does not have." });
+			expect(sh("rev-parse", "HEAD")).toBe(before);
+
+			expect(await git.merge("pipettes", undefined, "commit")).toEqual({ ok: true, message: "Merged pipettes into main: 1 commit." });
+			expect(parents()).toBe(2);
+			expect(sh("log", "-1", "--format=%s").trim()).toBe("Merge branch 'pipettes'");
+
+			sh("reset", "-q", "--hard", before.trim());
+			expect((await git.merge("pipettes", undefined, "forward")).message).toBe("main was moved on to pipettes: 1 commit, and no merge commit.");
+			expect(parents()).toBe(1);
+
+			// The team has settled it: nothing is asked.
+			sh("reset", "-q", "--hard", before.trim());
+			sh("config", "merge.ff", "false");
+			expect(await git.merge("pipettes")).toEqual({ ok: true, message: "Merged pipettes into main: 1 commit." });
+			expect(parents()).toBe(2);
+			// Or for this branch alone.
+			sh("reset", "-q", "--hard", before.trim());
+			sh("config", "--unset", "merge.ff");
+			sh("config", "branch.main.mergeOptions", "--no-ff");
+			expect(await git.merge("pipettes")).toEqual({ ok: true, message: "Merged pipettes into main: 1 commit." });
+			expect(parents()).toBe(2);
+		});
+	});
+
+	test("[REQ-25] a merge that git does not commit is said to be here, and one that is under way is no other's failure", async () => {
+		await repository(async ({ git, sh, put, root }) => {
+			await git.createBranch("pipettes");
+			put("src/Due.ssl", ":RETURN 2;\n");
+			sh("commit", "-qam", "two");
+			await git.checkout("main");
+			mkdirSync(join(root, ".git", "hooks"), { recursive: true });
+			writeFileSync(join(root, ".git", "hooks", "commit-msg"), "#!/bin/sh\necho 'no ticket in it' >&2\nexit 1\n", { mode: 0o755 });
+			const refused = await git.merge("pipettes", undefined, "commit");
+			expect(refused).toMatchObject({ ok: false, staged: true });
+			expect(refused.message).toStartWith("pipettes is merged and staged, but git did not commit it. Commit it, or give the merge up. git said: ");
+			expect(refused.message).toContain("no ticket in it");
+			expect((await git.status())!.files).toEqual([{ path: join(root, "src/Due.ssl"), staged: "modified", unstaged: null }]);
+			expect((await git.merge("pipettes")).message).toBe("A merge is under way. Commit it or give it up first.");
+		});
+	});
+
+	test("[REQ-04] a commit is chosen from the newest, with those of this branch among them however many a merge brought", async () => {
+		await repository(async ({ git, sh, put, root }) => {
+			let minute = 0;
+			const commit = (message: string) => {
+				const at = `2026-01-01T10:${String(minute++).padStart(2, "0")}:00Z`;
+				put("docs/a.md", `${message}\n`);
+				Bun.spawnSync(["git", "-C", root, "commit", "-qam", message], { env: { ...process.env, GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at } });
+			};
+			sh("commit", "-q", "--amend", "--no-edit", "--date=2026-01-01T09:00:00Z");
+			commit("mine 1");
+			sh("switch", "-q", "-c", "many");
+			for (let n = 1; n <= 6; n++) commit(`theirs ${n}`);
+			sh("switch", "-q", "main");
+			sh("merge", "-q", "--no-ff", "--no-edit", "many");
+			const subjects = async (toChoose: boolean) => (await git.recentLog(4, toChoose)).map((commit) => commit.subject);
+			// The graph draws the lines, and has the branch's commits first.
+			expect(await subjects(false)).toEqual(["Merge branch 'many'", "theirs 6", "theirs 5", "theirs 4"]);
+			expect(await subjects(true)).toEqual(expect.arrayContaining(["Merge branch 'many'", "theirs 6", "mine 1"]));
+			expect((await subjects(true))[0]).toBe("Merge branch 'many'");
+			// A person's own settings add nothing to it, and take nothing away.
+			sh("config", "log.showSignature", "true");
+			sh("config", "diff.relative", "true");
+			expect((await subjects(false))[0]).toBe("Merge branch 'many'");
+		});
+	});
+
+	test("[REQ-08] a branch that only a remote has is listed, and going to it makes it here", async () => {
+		await repository(async ({ git, sh, root }) => {
+			const there = mkdtempSync(join(tmpdir(), "ssl-there-"));
+			try {
+				sh("clone", "-q", "--bare", root, there);
+				Bun.spawnSync(["git", "-C", there, "branch", "team/labels", "main"]);
+				// A remote's name can have a slash in it too, and be the beginning of another one's.
+				sh("remote", "add", "lab", there);
+				// A newer git refuses to add that one, and reads it where it is there from before.
+				sh("config", "remote.lab/two.url", there);
+				sh("config", "remote.lab/two.fetch", "+refs/heads/*:refs/remotes/lab/two/*");
+				sh("fetch", "-q", "--all");
+				sh("remote", "set-head", "lab", "main");
+				const found = (await git.branches())!;
+				expect(found.branches.map((each) => each.name)).toEqual(["main"]);
+				expect(found.remote.map((each) => `${each.remote} ${each.name}`).sort()).toEqual(["lab team/labels", "lab/two team/labels"]);
+				expect((await git.checkout("team/labels")).message).toBe('Local branch "team/labels" was not found.');
+				expect((await git.checkout("team/labels", undefined, "nowhere")).message).toBe("There is no remote nowhere here.");
+				expect((await git.checkout("team/other", undefined, "lab")).message).toBe("lab has no branch team/other any more, as last fetched.");
+
+				expect(await git.checkout("team/labels", undefined, "lab")).toEqual({ ok: true, message: "Switched to team/labels, made here from lab/team/labels." });
+				const after = (await git.branches())!;
+				expect(after.current).toBe("team/labels");
+				expect(after.branches[0]!.upstream).toBe("lab/team/labels");
+				expect(after.remote).toEqual([]);
+				await git.checkout("main");
+				expect((await git.checkout("team/labels", undefined, "lab")).message).toBe("There is a branch team/labels already.");
+			} finally {
+				rmSync(there, { recursive: true, force: true });
+			}
+		});
+	});
+
 	test("[REQ-25] a branch is merged and not the tag that is called the same", async () => {
 		await repository(async (at) => {
 			at.sh("tag", "rel");
@@ -282,7 +398,7 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			at.sh("switch", "-q", "main");
 			// Its name is the branch's own in the list too, where git's short form is "heads/rel".
 			expect((await at.git.branches())!.branches.map((each) => each.name).sort()).toEqual(["main", "rel"]);
-			expect(await at.git.merge("rel")).toEqual({ ok: true, message: "Merged rel into main: 1 commit." });
+			expect(await at.git.merge("rel", undefined, "forward")).toEqual({ ok: true, message: "main was moved on to rel: 1 commit, and no merge commit." });
 			at.sh("tag", "main");
 			expect((await at.git.branches())!.current).toBe("main");
 			expect((await at.git.push()).message).not.toContain("heads/");
@@ -710,6 +826,80 @@ describe("one commit is brought over, and a release has its tag", () => {
 			expect((await at.git.createBranch("maint-5.1.1", undefined, "refs/tags/release-5.1.1")).message).toBe("Made the branch maint-5.1.1 and switched to it.");
 			expect(at.sh("rev-parse", "HEAD").trim()).toBe(mend!.sha);
 			expect((await at.git.createBranch("other", undefined, "--orphan")).ok).toBe(false);
+		});
+	});
+
+	test("[REQ-04] the graph has the commits a merge brought too, each before its parents, and the merge has their files", async () => {
+		await repository(async ({ git, sh, put }) => {
+			await git.createBranch("labels");
+			for (const n of [2, 3]) {
+				put("src/Due.ssl", `:RETURN ${n};\n`);
+				sh("commit", "-qam", `label ${n}`);
+			}
+			await git.checkout("main");
+			put("docs/a.md", "b\n");
+			sh("commit", "-qam", "words");
+			await git.merge("labels");
+			const log = await git.recentLog(10);
+			expect(log.map((each) => each.subject)).toEqual(["Merge branch 'labels'", "label 3", "label 2", "words", "one"]);
+			expect(log[0]!.files.map((each) => each.path)).toEqual(["src/Due.ssl"]);
+			expect(log[0]!.parents).toEqual([log[3]!.sha, log[1]!.sha]);
+			const rows = commitLanes(log);
+			expect(rows.map((row) => [row.at, row.lanes])).toEqual([[0, 2], [1, 2], [1, 2], [0, 2], [0, 2]]);
+		});
+	});
+
+	test("[REQ-04] what a branch brings is told as one change against the main one, and on that one against its remote", async () => {
+		await repository(async ({ git, sh, put, root }) => {
+			// Without a remote the main branch has nothing to be compared with.
+			expect(await git.ownChanges()).toBeNull();
+			const left = sh("rev-parse", "HEAD").trim();
+			await git.createBranch("labels");
+			put("src/Due.ssl", ":RETURN 2;\n");
+			put("src/Label.ssl", ":RETURN 5;\n");
+			sh("add", "-A");
+			sh("commit", "-qm", "two");
+			// One commit is the first row of the graph already.
+			expect(await git.ownChanges()).toBeNull();
+			put("src/Due.ssl", ":RETURN 3;\n");
+			sh("mv", "src/Sheet.ssl", "src/Paper.ssl");
+			sh("commit", "-qam", "three");
+			sh("switch", "-q", "main");
+			put("docs/a.md", "b\n");
+			sh("commit", "-qam", "words");
+			sh("switch", "-q", "labels");
+			const own = (await git.ownChanges())!;
+			expect(own).toMatchObject({ branch: "labels", base: "main", since: left, commits: 2 });
+			expect(own.files.map((file) => `${file.status[0]} ${file.path}`).sort()).toEqual(["A src/Label.ssl", "M src/Due.ssl", "R src/Paper.ssl"]);
+			// A file of it from before the first commit to after the last one, under its old name too.
+			expect(await git.commitFile(join(root, "src/Due.ssl"), own.sha, "src/Due.ssl", own.since)).toEqual({ before: ":RETURN 1;\n", after: ":RETURN 3;\n" });
+			expect(await git.commitFile(join(root, "src/Paper.ssl"), own.sha, "src/Paper.ssl", own.since)).toEqual({ before: ":RETURN 1;\n", after: ":RETURN 1;\n" });
+			expect(await git.commitFile(join(root, "src/Label.ssl"), own.sha, "src/Label.ssl", own.since)).toEqual({ before: null, after: ":RETURN 5;\n" });
+
+			const there = mkdtempSync(join(tmpdir(), "ssl-there-"));
+			try {
+				sh("clone", "-q", "--bare", root, there);
+				sh("remote", "add", "origin", there);
+				sh("fetch", "-q", "origin");
+				sh("switch", "-q", "main");
+				sh("branch", "-q", "--set-upstream-to=origin/main");
+				expect(await git.ownChanges()).toBeNull();
+				sh("merge", "-q", "--no-ff", "--no-edit", "labels");
+				expect(await git.ownChanges()).toMatchObject({ branch: "main", base: "origin/main", commits: 3 });
+				// A branch that begins at a newer origin/main did not make what is new there.
+				sh("push", "-q", "origin", "main");
+				sh("switch", "-q", "--no-track", "-c", "next", "origin/main");
+				sh("branch", "-qf", "main", left);
+				put("docs/a.md", "c\n");
+				sh("commit", "-qam", "four");
+				put("docs/a.md", "d\n");
+				sh("commit", "-qam", "five");
+				expect(await git.ownChanges()).toMatchObject({ branch: "next", base: "origin/main", commits: 2 });
+				sh("switch", "-q", "--detach");
+				expect(await git.ownChanges()).toBeNull();
+			} finally {
+				rmSync(there, { recursive: true, force: true });
+			}
 		});
 	});
 

@@ -246,7 +246,15 @@ describe("Round 5B: csvFormat case deduplication and manifest/schema statuses", 
 		const codes = Array.from({ length: 30 }, (_, n) => `A-${n},x\n`).join("");
 		expect(csvKeyColumns(parseCsv(`Id,Name\n${codes}`))).toBe(1);
 		expect(csvKeyColumns(parseCsv(`Id,Name\n${codes}${codes}`))).toBe(1);
+		// A list with two sides: what stands on one of them only has nothing on the other, and no key is missing.
+		const sides = Array.from({ length: 12 }, (_, at) => (at < 9 ? `A${at},B${at},EXACT` : `,C${at},EXTRA`)).join("\n");
+		expect(csvKeyColumns(parseCsv(`Sent,Read,Result\n${sides}\n`))).toBe(0);
+		// One row that has lost its key among five is told of, and so are two.
+		expect(csvKeyColumns(parseCsv("Id,Name\nA1,a\nA2,b\n,c\n,d\nA5,e\n"))).toBe(1);
 		expect(csvKeyColumns(parseCsv("Id,Name\nA-1,x\nA-1,y\nA-2,z\n"))).toBe(1);
+		// Three among twenty-four are a slip as well, and a register whose new rows have no ID yet is still one.
+		const register = (name: string, without: number) => `${name},What\n${Array.from({ length: 24 }, (_, at) => `${at < without ? "" : `REQ-${at}`},w${at}\n`).join("")}`;
+		expect([register("Requirement", 3), register("Requirement", 8), register("Req ID", 8)].map((text) => csvKeyColumns(parseCsv(text)))).toEqual([1, 0, 1]);
 	});
 
 	test("a list that says a file is deleted does not miss it", () => {

@@ -101,6 +101,13 @@ describe("the command list", () => {
 		expect(filterCommands("show", list).map((c) => c.id)).toEqual(["explorer", "agent", "blocks"]);
 		expect(filterCommands("markdown", list).map((c) => c.id)).toEqual(["blocks"]);
 		expect(filterCommands("  ", list)).toEqual(list);
+	});
+
+	test("a command typed out with its group comes before the one used last", () => {
+		const list = [{ id: "tag", label: "Git: Push Tag…" }, { id: "push", label: "Git: Push" }];
+		expect(filterCommands("git push", list)[0]!.id).toBe("push");
+		expect(filterCommands("push", list)[0]!.id).toBe("push");
+		expect(filterCommands("git push t", list)[0]!.id).toBe("tag");
 		expect(filterCommands("nothing here", list)).toEqual([]);
 	});
 

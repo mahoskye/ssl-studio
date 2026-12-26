@@ -46,6 +46,7 @@ import { QuickPick } from "./QuickPick";
 import { SettingsDialog, SettingsView } from "./Settings";
 import { CustomizationsHost, CustomizationsView } from "./settings/CustomizationsView";
 import { MenuBar } from "./MenuBar";
+import { keepKeyboard } from "./keyboardHome";
 import { useNavigation } from "./navigation";
 import { Notices } from "./Notices";
 import { StatusBar } from "./StatusBar";
@@ -650,6 +651,7 @@ export function App() {
 		const setup = centerEl.querySelector<HTMLElement>(".setup-bar");
 		setCenterH(Math.max(0, centerEl.clientHeight - (setup?.offsetHeight ?? 0)));
 	};
+	onSettled(keepKeyboard);
 	onSettled(() => {
 		measureCenter();
 		if (!centerEl || typeof ResizeObserver === "undefined") return;

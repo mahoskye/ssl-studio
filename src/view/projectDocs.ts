@@ -123,7 +123,7 @@ import {
 	type KnowledgeKind,
 	type SchemaKind,
 } from "../shared/projectDocs";
-import { folderParts, typedParts } from "../shared/docSections";
+import { folderParts, isImportable, typedParts } from "../shared/docSections";
 import type { DocFile, LinkTo, NameIn, TicketGitCommit } from "../shared/protocol";
 import { backend, fileExists, inApp } from "./backend";
 import { ask, browsePath, browseWorkspaceFile, choose, quickPick, quickPickMany, type QuickPickOption } from "./dialogs";
@@ -1697,10 +1697,18 @@ function rewriteCodeCommentPaths(
 	return { text: done ? parts.join("") : text, done };
 }
 
+/** The first few of these links, as they are written, and how many more there are. */
+function ownSaid(edits: readonly LinkEdit[]): string {
+	const named = [...new Set(edits.map((edit) => edit.href))];
+	return named.slice(0, 3).join(", ") + (named.length > 3 ? ` and ${named.length - 3} more` : "");
+}
+
 async function followPaths(
 	fromOrPairs: string | readonly { from: string; to: string }[],
 	toSingle?: string,
 	preloadedByPair?: Map<string, LinkTo[]>,
+	/** A Markdown file was made of another one: what leads there is asked about, and its own links are in order. */
+	madeOf = false,
 ) {
 	if (!state.workspace) return;
 	const wsRoot = root();
@@ -1757,19 +1765,42 @@ async function followPaths(
 	const ownByFile = new Map<string, LinkEdit[]>();
 	const seenOwnFile = new Set<string>();
 	let wsFilesCache: string[] | null = null;
-	for (const pair of pairs) {
+	const inProject = async () => (wsFilesCache ??= (await backend.files().catch(() => [])) ?? []);
+	const disk = new Map<string, Promise<boolean>>();
+	/** Whether a link led somewhere. The list of the project's files leaves out what is built, and all beside the project: the disk is asked. */
+	const led = async (path: string): Promise<boolean> => {
+		if (canonMoves.some((move) => path === move.from || isInside(move.from, path))) return true;
+		const files = (await inProject()).map(canonical);
+		// To a folder, to a line of a file, and to a file without its ending.
+		const file = path.replace(/(?::\d+){1,2}$/, "");
+		if (files.some((each) => each === file || isInside(file, each) || each.startsWith(`${file}.`))) return true;
+		// Where it does not say, the link is offered: nothing is written unasked.
+		if (!disk.has(file)) disk.set(file, backend.browse(file).then((found) => found.there || Boolean(found.file), () => true));
+		return disk.get(file)!;
+	};
+	/**
+	 * A document's own links that led somewhere from where it was. One that led nowhere was not written from there: a
+	 * mail put into the folder its links were meant for was offered to have them "updated" away from the right file.
+	 */
+	const ownThatLed = async (text: string, from: string, to: string): Promise<LinkEdit[]> => {
+		const edits = ownLinkEdits(text, from, to, canonMoves);
+		const all = await Promise.all(edits.map((edit) => led(canonical(resolvePath(dirName(from), linkFile(edit.href))))));
+		return edits.filter((_, at) => all[at]);
+	};
+	for (const pair of madeOf ? [] : pairs) {
 		if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 		if (isMarkdown(pair.to)) {
 			if (seenOwnFile.has(pair.toCanon) || isPathReadOnly(pair.to)) continue;
 			seenOwnFile.add(pair.toCanon);
 			const moved = (await current(pair.to)) ?? "";
 			if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
-			const own = moved ? ownLinkEdits(moved, pair.fromCanon, pair.toCanon, canonMoves) : [];
+			const own = moved ? await ownThatLed(moved, pair.fromCanon, pair.toCanon) : [];
+			if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 			if (own.length) ownByFile.set(pair.to, own);
 		} else {
-			wsFilesCache ??= (await backend.files().catch(() => [])) ?? [];
+			const files = await inProject();
 			if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
-			for (const filePath of wsFilesCache) {
+			for (const filePath of files) {
 				if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 				const fc = canonical(filePath);
 				if (!isMarkdown(filePath) || seenOwnFile.has(fc) || !isInside(pair.toCanon, fc) || isPathReadOnly(filePath)) continue;
@@ -1777,7 +1808,8 @@ async function followPaths(
 				const oldFile = pair.fromCanon + fc.slice(pair.toCanon.length);
 				const movedText = (await current(filePath)) ?? "";
 				if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
-				const own = movedText ? ownLinkEdits(movedText, oldFile, fc, canonMoves) : [];
+				const own = movedText ? await ownThatLed(movedText, oldFile, fc) : [];
+				if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 				if (own.length) ownByFile.set(filePath, own);
 			}
 		}
@@ -1815,8 +1847,12 @@ async function followPaths(
 	const holders = [...new Set(incomingPairs.map((x) => x.link.path))];
 	const where = holders.length === 1 ? relativeTo(wsRoot, holders[0]!) : `${holders.length} documents`;
 	const said = [
-		incomingCount ? `${incomingCount === 1 ? "One place" : `${incomingCount} places`} in ${where} still ${incomingCount === 1 ? "says" : "say"} the old name, ${baseName(primary.from)}.` : "",
-		ownCount ? `${ownCount === 1 ? "One link" : `${ownCount} links`} in ${baseName(primary.to)} ${ownCount === 1 ? "is" : "are"} written from where it was.` : "",
+		incomingCount
+			? madeOf
+				? `${incomingCount === 1 ? "One link" : `${incomingCount} links`} in ${where} ${incomingCount === 1 ? "leads" : "lead"} to ${baseName(primary.from)}, and not to ${baseName(primary.to)}, which was made of it.`
+				: `${incomingCount === 1 ? "One place" : `${incomingCount} places`} in ${where} still ${incomingCount === 1 ? "says" : "say"} the old name, ${baseName(primary.from)}.`
+			: "",
+		ownCount ? `${ownCount === 1 ? "One link" : `${ownCount} links`} in ${baseName(primary.to)} ${ownCount === 1 ? "is" : "are"} written from where it was: ${ownSaid([...ownByFile.values()].flat())}.` : "",
 	]
 		.filter(Boolean)
 		.join(" ");
@@ -7517,6 +7553,8 @@ async function promptImportConflict(existingPath: string): Promise<"copy" | "ove
 	return picked === OVERWRITE ? "overwrite" : "copy";
 }
 
+export { isImportable };
+
 /**
  * Imports a legacy `.docx`, `.html`, or `.md` document into the workspace as Markdown,
  * with ADR 0009 conflict prompting, open-editor buffer sync, extracted Word images,
@@ -7530,31 +7568,59 @@ export async function importLegacyDoc(
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
+	// What is open and cannot be read as text is what is meant. Else it is asked for first: where it goes may be beside it.
+	const open = activePath();
+	let sourcePath = explicitSourcePath?.trim() || (open && !targetGroup && isImportable(open) ? open : undefined);
+	if (!sourcePath && state.info?.host === "app") {
+		sourcePath = (await backend.pickDocToImport()) ?? undefined;
+		if (!sourcePath || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	} else if (!sourcePath) {
+		// A browser tab may read only what is in the open folders.
+		const picked = await browsePath({ title: "Import a document", mode: "file", dir: startRoot, types: [".docx", ".html", ".htm", ".md", ".markdown"], kindOfFile: "documents to import", within: foldersToBrowse() });
+		if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+		sourcePath = picked.path;
+	}
+	// The file is read from the disk. What is typed in it and not saved would be missing from the Markdown, and nobody told.
+	const unsaved = state.dirty[canonical(sourcePath)];
+	if (unsaved) {
+		const SAVE = "Save and import";
+		if ((await choose(`${baseName(sourcePath)} has changes that are not saved. The Markdown is made of the file as it is saved.`, [SAVE])) !== SAVE || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+		if (!(await save(sourcePath)) || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	}
+	const besideIt = isInsideWorkspace(sourcePath) ? dirName(sourcePath) : null;
 	let group = targetGroup;
+	let chosenDir: string | null = null;
 	if (!group) {
-		const picked = await quickPick<"docs" | "specs" | "knowledge" | "schema">({
-			title: "Import document (.docx, .html, .md) into which folder?",
-			placeholder: "Choose destination folder…",
+		const picked = await quickPick<"docs" | "specs" | "knowledge" | "schema" | "beside" | "other">({
+			title: `Where does the Markdown of ${baseName(sourcePath)} go?`,
+			placeholder: "Choose its folder…",
 			searchable: false,
 			items: [
+				...(besideIt && !isPathReadOnly(besideIt) ? [{ label: `Beside ${baseName(sourcePath)}`, value: "beside" as const, icon: "folder" as const, detail: `${relativeTo(startRoot, besideIt).split("\\").join("/") || "."}/`, description: "The original stays where it is" }] : []),
 				{ label: "Docs", value: "docs", icon: "folder", detail: `${areaSaid("docs")}/`, description: "General project documentation" },
 				{ label: "Specs", value: "specs", icon: "file", detail: `${areaSaid("docs")}/specs/`, description: "Functional & technical specifications" },
 				{ label: "Knowledge (Reference)", value: "knowledge", icon: "note", detail: `${areaSaid("docs")}/knowledge/reference/`, description: "SOPs, runbooks, & architecture notes" },
 				{ label: "Schema (Database)", value: "schema", icon: "database", detail: `${areaSaid("schema")}/database/`, description: "Database & data contract docs" },
+				{ label: "Another folder…", value: "other", icon: "folder" as const, detail: "", description: "Look one up in the project" },
 			],
 		});
 		if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-		group = picked;
+		if (picked === "beside") chosenDir = besideIt;
+		else if (picked === "other") {
+			const folder = await browsePath({ title: `Where does the Markdown of ${baseName(sourcePath)} go?`, mode: "folder", dir: besideIt ?? startRoot, verb: "Import into", within: foldersToBrowse() });
+			if (!folder || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+			chosenDir = folder.path;
+		} else group = picked;
 	}
 
 	const destDir =
-		group === "specs"
+		chosenDir ?? (group === "specs"
 			? areaFolder("specs")
 			: group === "knowledge"
 				? joinPath(areaFolder("knowledge"), "reference")
 				: group === "schema"
 					? joinPath(schemaFolder(), "database")
-					: areaFolder("docs");
+					: areaFolder("docs"));
 
 	// Guard nested Read-Only destination folder immediately after destination selection (C3-D9).
 	if (isPrimaryReadOnly() || isPathReadOnly(destDir)) {
@@ -7566,18 +7632,6 @@ export async function importLegacyDoc(
 	const attachmentsDir = configuredAttach
 		? resolvePath(startRoot, configuredAttach.replace(/\\/g, "/").replace(/^\/+/, ""))
 		: joinPath(docsFolder(), "attachments");
-
-	let sourcePath = explicitSourcePath?.trim() || undefined;
-	if (!sourcePath && state.info?.host !== "app") {
-		// A browser tab may read only what is in the open folders.
-		const picked = await browsePath({ title: "Import a document", mode: "file", dir: startRoot, types: [".docx", ".html", ".htm", ".md", ".markdown"], kindOfFile: "documents to import", within: foldersToBrowse() });
-		if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-		sourcePath = picked.path;
-	}
-	if (isPrimaryReadOnly() || isPathReadOnly(destDir)) {
-		notify("Cannot import into a read-only workspace folder.", "error");
-		return;
-	}
 
 	try {
 		let res = await backend.importDocFile({ sourcePath, destDir, attachmentsDir, onConflict: "prompt" });
@@ -7601,6 +7655,8 @@ export async function importLegacyDoc(
 			notify(`${baseName(res.path)}: ${res.warnings.join(" ")}`);
 		}
 		await openFile(res.path);
+		// What the project says of the original is asked about: it is mostly to lead to what can be read here.
+		if (besideIt && !isMarkdown(sourcePath) && sameWorkspace(startRoot, startWsKey, startEpoch)) await followPaths([{ from: sourcePath, to: res.path }], undefined, undefined, true);
 	} catch (e: any) {
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		notify(`Could not import document: ${e?.message ?? e}`, "error");

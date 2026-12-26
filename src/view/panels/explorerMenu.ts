@@ -12,6 +12,8 @@ export const NEW_FILE = "New file";
 export const NEW_FOLDER = "New folder";
 export const FIND_IN_FOLDER = "Find in folder…";
 export const RENAME = "Rename";
+/** Into another folder, which is browsed for: a drag needs both on screen, and cut and paste two trips. */
+export const MOVE = "Move to folder…";
 /** One wording for the menu, the confirmation and its button. */
 export const TRASH = OS.moveToBin;
 export const CUT = "Cut";
@@ -40,6 +42,7 @@ export type Action =
 	| typeof COPY
 	| typeof PASTE
 	| typeof RENAME
+	| typeof MOVE
 	| typeof TRASH
 	| typeof COPY_PATH
 	| typeof COPY_RELATIVE
@@ -76,7 +79,7 @@ export const holdsRoot = (root: string | readonly string[], path: string) =>
 export function menuFor(kind: "file" | "dir", path: string, root: string | readonly string[], canPaste = false): Action[] {
 	const paste: Action[] = canPaste ? [PASTE] : [];
 	if (holdsRoot(root, path)) return [NEW_FILE, NEW_FOLDER, ...paste, COPY_PATH];
-	const own: Action[] = [CUT, COPY, ...paste, COPY_PATH, COPY_RELATIVE, COPY_NAME, RENAME, TRASH];
+	const own: Action[] = [CUT, COPY, ...paste, COPY_PATH, COPY_RELATIVE, COPY_NAME, RENAME, MOVE, TRASH];
 	return kind === "dir" ? [NEW_FILE, NEW_FOLDER, ...own] : own;
 }
 
@@ -89,6 +92,7 @@ export function menuForSeveral({ readOnly = false, canTrash = true }: { readOnly
 		"separator",
 		item(COPY_PATH, "Copy paths"),
 		item(COPY_RELATIVE, "Copy paths in the project"),
+		...(readOnly ? [] : (["separator", item(MOVE)] as MenuEntry[])),
 		...(readOnly || !canTrash ? [] : (["separator", item(TRASH, TRASH, "Delete", true)] as MenuEntry[])),
 	];
 }
@@ -173,6 +177,7 @@ export function menuEntriesFor(
 			terminalItem,
 			"separator",
 			renameItem,
+			item(MOVE),
 			...trashSection,
 		];
 	}
@@ -207,6 +212,7 @@ export function menuEntriesFor(
 		terminalItem,
 		"separator",
 		renameItem,
+		item(MOVE),
 		...trashSection,
 	];
 }

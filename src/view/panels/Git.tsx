@@ -9,20 +9,22 @@ import { Menu, type MenuItem } from "../Menu";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { branchBeside, canFetch, lastCommitProblem, remoteDue } from "../../shared/gitRemote";
-import { amendProblem, branchLabel, changeLetter, changeWord, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED_NOT_STAGED, stagedOf, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
+import { amendProblem, branchLabel, changeLetter, changeWord, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED, SETTLED_NOT_STAGED, stagedOf, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
-import { detectBranchTicketMismatch } from "../../shared/menuBar";
+import { detectBranchTicketMismatch, ticketsOfBranch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { baseName, relativeTo } from "../../shared/paths";
 import type { DocFile, GitGraphCommit, TicketGitCommit, WorkspaceGitRepo } from "../../shared/protocol";
-import { codeMatchesRef, docsGoverningFile, ticketsForFile, ticketsToOffer, ticketWork } from "../../shared/workContext";
+import { codeMatchesRef, docsGoverningFile, ticketsForFile, ticketsNotOver, ticketsToOffer, ticketWork } from "../../shared/workContext";
 import { backend } from "../backend";
 import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
 import { openComparison } from "../editor/Review";
 import { FileMark } from "../FileMark";
-import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, openConflict, refreshGit, remoteStepOf, repoForPath, savedForCommit, showChange, stage, takeEverywhere, takeSide, unstage } from "../git";
+import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, openConflict, refreshGit, remoteStepOf, repoForPath, savedForCommit, showChange, showSide, stage, takeEverywhere, takeSide, unstage } from "../git";
 import { recall, remember } from "../graph/canvas";
+import { CommitLanes, LanesBelow, lanesWidth } from "./CommitLanes";
+import { commitLanes } from "../../shared/commitLanes";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { appendNoteToTicket, staleCatalogSummary, ticketAtHand, updateCatalogs, updateManifest } from "../projectDocs";
@@ -39,6 +41,7 @@ import {
 	graphHeightFrom,
 	GRAPH_MIN_H,
 	nextGraphHeight,
+	graphLabels,
 	parseGitDecorations,
 	parseStoredGraphOpen,
 	parseStoredViewMode,
@@ -98,6 +101,8 @@ const ROWS_SHOWN = 500;
 /** How many commits the graph begins with, and how many more it brings each time it is asked. */
 const GRAPH_STEP = 25;
 const GRAPH_MORE = 50;
+/** The row of all that the branch brings, among the commits of which one is open. */
+const OWN = "own";
 const More = (props: { count: number }) => (
 	<Show when={props.count > 0}>
 		<p class="hint git-more">
@@ -839,6 +844,22 @@ export function GitPanel() {
 	);
 	const recentCommits = () => askedCommits()?.commits;
 	const olderCommits = () => askedCommits()?.older === true;
+	const graphLanes = createMemo(() => commitLanes(recentCommits() ?? []));
+	/** All that the branch brings, as one row above its commits. The graph does not wait for it. */
+	const [askedOwn] = createAsyncQuery(
+		() => {
+			const root = currentRepoRoot();
+			const st = currentStatus();
+			return root && st && !st.initial ? { root, v: gitVersion() } : null;
+		},
+		async ({ root }) => ({ root, own: await backend.gitOwnChanges(root).catch(() => null) }),
+	);
+	const ownChanges = createMemo((): (TicketGitCommit & { since: { sha: string; name: string; tip: string }; many: number }) | null => {
+		const found = askedOwn();
+		if (!found?.own || found.root !== currentRepoRoot()) return null;
+		const { branch, base, since, sha, commits, files } = found.own;
+		return { sha: `${since}..${sha}`, shortSha: branch, time: 0, author: "", subject: "", files, since: { sha: since, name: base, tip: sha }, many: commits };
+	});
 	const showOlderCommits = () => setGraphWants({ root: currentRepoRoot(), many: graphMany() + GRAPH_MORE });
 	/** The first look, not one for older commits or after a change: the list stays while it is asked again. */
 	const graphLoading = () => askedCommits.loading && !(recentCommits()?.length && askedCommits()?.root === currentRepoRoot());
@@ -893,26 +914,30 @@ export function GitPanel() {
 		return folderTrailInRepo(path, target?.root || state.workspace?.root, target?.repoTop, target?.folderRoots);
 	};
 	/** Candidate ticket prefixes: the active ticket, then what the staged files say, then changed files, then the active file. */
-	const suggestedTicketsFor = (stFiles: readonly GitFile[], chFiles: readonly GitFile[]) => {
+	const suggestedTicketsFor = (stFiles: readonly GitFile[], chFiles: readonly GitFile[], repo: { root?: string; branch?: string }) => {
 		const allDocs = docs();
 		const root = state.workspace?.root;
 		const keys: string[] = [];
 		const add = (k: string) => {
 			if (k && !keys.some((x) => x.toLowerCase() === k.toLowerCase())) keys.push(k);
 		};
-		const addOf = (files: readonly GitFile[]) => ticketsToOffer(files.map((f) => ticketsForFile(allDocs, f.path, root)), ticketAtHand()).forEach(add);
+		const paths = [...stFiles, ...chFiles].map((f) => f.path);
+		const last = ((askedCommits()?.root === repo.root && recentCommits()) || []).slice(0, 3).map((c) => c.subject);
+		const stillMeant = (of: readonly string[]) => ticketsNotOver(of, allDocs, paths, last);
+		const addOf = (files: readonly GitFile[]) => ticketsToOffer(files.map((f) => stillMeant(ticketsForFile(allDocs, f.path, root))), ticketAtHand()).forEach(add);
 		// The ticket at work first: it is the one that is meant most often.
 		if (state.settings.activeTicket?.trim()) add(state.settings.activeTicket.trim());
+		else ticketsOfBranch(repo.branch, allDocs.flatMap((d) => d.ticket ?? [])).forEach((k) => add(k.toUpperCase()));
 		const atWork = keys.length;
 		addOf(stFiles);
 		if (keys.length === atWork) addOf(chFiles);
 		if (!keys.length) {
-			for (const k of ticketsForFile(allDocs, activePath(), root)) add(k);
-			if (!keys.length) add(ticketAtHand());
+			for (const k of stillMeant(ticketsForFile(allDocs, activePath(), root))) add(k);
+			if (!keys.length) stillMeant([ticketAtHand()]).forEach(add);
 		}
 		return keys.slice(0, 3);
 	};
-	const suggestedTickets = createMemo(() => suggestedTicketsFor(staged(), changes()));
+	const suggestedTickets = createMemo(() => suggestedTicketsFor(staged(), changes(), { root: currentRepoRoot(), branch: currentStatus()?.branch }));
 	const textMentionsKey = (text: string, key: string) => {
 		const esc = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 		return new RegExp(`(?<![A-Za-z0-9_-])${esc}(?![A-Za-z0-9_-])`, "i").test(text);
@@ -985,6 +1010,8 @@ export function GitPanel() {
 		else if (action === UNSTAGE) await unstage([file], repoRoot || currentRepoRoot() || undefined);
 		else if (action === GIT_ACTIONS.acceptCurrent) await takeSide(file, "current");
 		else if (action === GIT_ACTIONS.acceptIncoming) await takeSide(file, "incoming");
+		else if (action === GIT_ACTIONS.currentChanges) await showSide(file, "current");
+		else if (action === GIT_ACTIONS.incomingChanges) await showSide(file, "incoming");
 		else if (action === GIT_ACTIONS.acceptAllCurrent) await takeEverywhere(file.path, "current");
 		else if (action === GIT_ACTIONS.acceptAllIncoming) await takeEverywhere(file.path, "incoming");
 		else if (action === STASH) await runGitStashFiles([file.path], repoRoot || currentRepoRoot() || undefined);
@@ -1159,7 +1186,7 @@ export function GitPanel() {
 		const st = repo.status ? stagedOf(repo.status) : [];
 		if (!st.length) return notify("Stage files first to draft a commit message.");
 		const ch = repo.status ? unstagedOf(repo.status) : [];
-		const suggested = isPrimaryRepo(repo) ? suggestedTicketsFor(st, ch) : [];
+		const suggested = isPrimaryRepo(repo) ? suggestedTicketsFor(st, ch, { root: repo.root, branch: repo.status?.branch }) : [];
 		const primaryKey = suggested[0] || (isPrimaryRepo(repo) ? activeTicketKey() : "") || "";
 		const ticketDoc = primaryKey
 			? docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === primaryKey.toLowerCase())
@@ -1199,6 +1226,8 @@ export function GitPanel() {
 		else if (action === DISCARD) await discardMany(folder.files, folder.relDir);
 	};
 	type CommitFileEntry = TicketGitCommit["files"][number];
+	/** `since`: it stands for all commits after that one. */
+	type SeenCommit = TicketGitCommit & { since?: { sha: string; name: string; tip: string } };
 	const resolveCommitFile = (f: CommitFileEntry) =>
 		resolveCommitFileTarget(
 			f,
@@ -1206,7 +1235,7 @@ export function GitPanel() {
 			state.workspace?.root,
 			workspaceFolders().map((folder) => folder.path),
 		);
-	const openCommitFileDiff = async (commitItem: TicketGitCommit, f: CommitFileEntry) => {
+	const openCommitFileDiff = async (commitItem: SeenCommit, f: CommitFileEntry) => {
 		const resolved = resolveCommitFile(f);
 		if (!resolved) return;
 		const root = currentRepoRoot() || state.workspace?.root;
@@ -1218,7 +1247,7 @@ export function GitPanel() {
 		const targetPath = outside ? (root || resolved.gitTarget) : resolved.gitTarget;
 		const displayPath = resolved.displayPath;
 		try {
-			const { before, after } = await backend.gitCommitFile(targetPath, commitItem.sha, repoPath);
+			const { before, after } = await backend.gitCommitFile(targetPath, commitItem.since?.tip ?? commitItem.sha, repoPath, commitItem.since?.sha);
 			if (stale()) return;
 			if (before === null && after === null) {
 				notify(`Could not read text diff for ${f.path} at commit ${commitItem.shortSha}.`, "error");
@@ -1229,10 +1258,10 @@ export function GitPanel() {
 				path: displayPath,
 				before: before ?? "",
 				after: after ?? "",
-				beforeLabel: before === null ? "(not in parent)" : `${commitItem.shortSha}~1`,
+				beforeLabel: before === null ? (commitItem.since ? `(not there where it left ${commitItem.since.name})` : "(not in parent)") : commitItem.since ? `where it left ${commitItem.since.name}` : `${commitItem.shortSha}~1`,
 				afterLabel: after === null ? "(deleted)" : commitItem.shortSha,
 				language: languageFor(displayPath),
-				effect: `${commitItem.shortSha} (${commitItem.subject}) — commit diff for ${f.path}. Nothing here changes the file.`,
+				effect: commitItem.since ? `All that the commits of ${commitItem.shortSha} changed in ${f.path} since it left ${commitItem.since.name}. Nothing here changes the file.` : `${commitItem.shortSha} (${commitItem.subject}) — commit diff for ${f.path}. Nothing here changes the file.`,
 			});
 		} catch (e: any) {
 			if (stale()) return;
@@ -1248,7 +1277,7 @@ export function GitPanel() {
 		}
 		void openFile(resolved.fullPath, { keep: true });
 	};
-	const commitFileMenu = async (commitItem: TicketGitCommit, f: CommitFileEntry, at: Point) => {
+	const commitFileMenu = async (commitItem: SeenCommit, f: CommitFileEntry, at: Point) => {
 		const startId = gitWorkspaceIdentity();
 		const VIEW_DIFF = "View commit diff";
 		const OPEN_CUR = "Open current file";
@@ -1259,6 +1288,51 @@ export function GitPanel() {
 		if (action === VIEW_DIFF) await openCommitFileDiff(commitItem, f);
 		else if (action === OPEN_CUR) openCommitCurrentFile(f);
 	};
+	/** The files of a commit in the graph, or of all that a branch brings. */
+	const GraphFiles = (at: { commit: SeenCommit }) => (
+		<>
+			<For each={allFilesOf() === at.commit.sha ? at.commit.files : at.commit.files.slice(0, 12)}>
+				{(f) => {
+					const stClass = f.status.startsWith("A")
+						? "added"
+						: f.status.startsWith("D")
+							? "deleted"
+							: "modified";
+					return (
+						<li>
+							<button
+								type="button"
+								class="git-commit-file-btn"
+								title={`${f.path} — Click to view commit diff (${at.commit.since ? at.commit.since.name : `${at.commit.shortSha}~1`}..${at.commit.shortSha}); right-click for more`}
+								onClick={() => void openCommitFileDiff(at.commit, f)}
+								onContextMenu={(e) => {
+									e.preventDefault();
+									e.stopPropagation();
+									const box = e.currentTarget.getBoundingClientRect();
+									void commitFileMenu(
+										at.commit,
+										f,
+										e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : { x: box.left + 16, y: box.bottom },
+									);
+								}}
+								onKeyDown={(e) => {
+									if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+										e.preventDefault();
+										const box = e.currentTarget.getBoundingClientRect();
+										void commitFileMenu(at.commit, f, { x: box.left + 16, y: box.bottom });
+									}
+								}}
+							>
+								<span class={`git-letter ${stClass}`}>{f.status[0] ?? "M"}</span>
+								<span class="label">{f.path}</span>
+							</button>
+						</li>
+					);
+				}}
+			</For>
+			<MoreFiles commit={at.commit} shown={12} />
+		</>
+	);
 	/** What can be done with a commit of the graph. Where the folder is read-only it can still be named and compared with. */
 	const commitMenu = async (commitItem: GitGraphCommit, at: Point) => {
 		const startId = gitWorkspaceIdentity();
@@ -1432,6 +1506,8 @@ export function GitPanel() {
 		const rowRo = () => Boolean(repoCtx ? repoCtx.readOnly() : repoReadOnly());
 		const kind = () => (props.staged ? props.file.staged : props.file.unstaged)!;
 		const name = () => baseName(props.file.path);
+		const settled = () => kind() === "conflict" && Boolean(props.file.settled);
+		const word = () => (settled() ? SETTLED : changeWord(kind()));
 		/** Not a file: a folder with a repository of its own, which git here lists as one new name. */
 		const own = () => !props.staged && isOwnRepository(props.file);
 		const depth = () => treeCtx.depth();
@@ -1459,7 +1535,7 @@ export function GitPanel() {
 				title={
 					own()
 						? `${relOfIn(props.file.path, rowRepoInfo())}: a folder with a git repository of its own. git here does not look inside it, and it is not discarded or moved to ${OS.theBin} from this list. The menu key has more.`
-						: `${relOfIn(props.file.path, rowRepoInfo())}: ${changeWord(kind())}${props.file.from ? `, was ${relOfIn(props.file.from, rowRepoInfo())}` : ""}. ${kind() === "untracked" ? "Enter opens it" : "Enter shows the change"}; the menu key has more.`
+						: `${relOfIn(props.file.path, rowRepoInfo())}: ${word()}${props.file.from ? `, was ${relOfIn(props.file.from, rowRepoInfo())}` : ""}. ${kind() === "untracked" ? "Enter opens it" : "Enter shows the change"}; the menu key has more.`
 				}
 				onActivate={() => void showChange(props.file, props.staged)}
 				onMenu={(at) => {
@@ -1509,8 +1585,10 @@ export function GitPanel() {
 						</button>
 					</Show>
 				</span>
-				<span class={`git-letter ${kind()}`} aria-label={own() ? OWN_REPOSITORY : changeWord(kind())}>
-					{changeLetter(kind())}
+				<span class={["git-letter", settled() ? "settled" : kind()]} aria-label={own() ? OWN_REPOSITORY : word()}>
+					<Show when={settled()} fallback={changeLetter(kind())}>
+						<Icon name="check" />
+					</Show>
 				</span>
 			</Row>
 		);
@@ -1895,7 +1973,7 @@ export function GitPanel() {
 					? "The commit is being made"
 					: boxProblem(st(), props.repo.root);
 		const rTickets = createMemo(() =>
-			isPrim() ? suggestedTicketsFor(rStaged(), rChanges()).filter((k) => !textMentionsKey(msg(), k)) : [],
+			isPrim() ? suggestedTicketsFor(rStaged(), rChanges(), { root: props.repo.root, branch: st()?.branch }).filter((k) => !textMentionsKey(msg(), k)) : [],
 		);
 		const rStagedTree = createMemo<GitTreeNode[]>(() =>
 			treeView()
@@ -2567,11 +2645,32 @@ export function GitPanel() {
 								}
 							>
 								<ul class="git-graph-list">
+									<Show when={ownChanges()}>
+										{(own) => (
+											<li class={["git-graph-item git-graph-own", { expanded: expandedCommit() === OWN }]}>
+												<button type="button" class="git-graph-row" aria-expanded={expandedCommit() === OWN ? "true" : "false"} title={`All that ${own().shortSha} has and ${own().since.name} does not, file by file`} onClick={() => setExpandedCommit(expandedCommit() === OWN ? null : OWN)}>
+													<span class="git-graph-main">
+														<span class="git-graph-top">
+															<span class="git-graph-subj">{own().shortSha === own().since.name.replace(/^[^/]*\//, "") ? `Not on ${own().since.name} yet` : `This branch against ${own().since.name}`}</span>
+														</span>
+														<span class="git-graph-meta">
+															<span class="git-graph-author">{`${own().many} commits, ${own().files.length} ${own().files.length === 1 ? "file" : "files"}`}</span>
+														</span>
+													</span>
+												</button>
+												<Show when={expandedCommit() === OWN}>
+													<ul class="git-commit-files git-graph-files">
+														<GraphFiles commit={own()} />
+													</ul>
+												</Show>
+											</li>
+										)}
+									</Show>
 									<For each={recentCommits()}>
 										{(c, idx) => {
 											const isHead = () => idx() === 0;
 											const isMerge = () => c.parents.length > 1;
-											const badges = () => parseGitDecorations(c.refs.join(", "));
+											const badges = createMemo(() => graphLabels(parseGitDecorations(c.refs.join(", "))));
 											const expanded = () => expandedCommit() === c.sha;
 											return (
 												<li class={["git-graph-item", { expanded: expanded(), head: isHead() }]}>
@@ -2595,11 +2694,7 @@ export function GitPanel() {
 															}
 														}}
 													>
-														<span class="git-graph-rail" aria-hidden="true">
-															<span class={["git-graph-line top", { hide: idx() === 0 }]} />
-															<span class={["git-graph-node", { head: isHead(), merge: isMerge() }]} />
-															<span class={["git-graph-line bottom", { hide: !olderCommits() && idx() === (recentCommits()?.length ?? 1) - 1 }]} />
-														</span>
+														<CommitLanes row={graphLanes()[idx()]!} head={isHead()} merge={isMerge()} />
 														<span class="git-graph-main">
 															<span class="git-graph-top">
 																<span class="git-graph-subj">{c.subject}</span>
@@ -2610,8 +2705,15 @@ export function GitPanel() {
 																<span class="git-graph-author">{c.author}</span>
 																<Show when={badges().length > 0}>
 																	<span class="git-ref-list">
-																		<For each={badges().slice(0, 3)}>
-																			{(b) => <span class={`git-ref-badge ${b.kind}`}>{b.label}</span>}
+																		<For each={badges()}>
+																			{(b) => (
+																				<span class={`git-ref-badge ${b.kind}`} title={b.on ? `${b.label}, and ${b.on.join(", ")}` : b.label}>
+																					{b.label}
+																					<Show when={b.on}>
+																						<Icon name="cloud" />
+																					</Show>
+																				</span>
+																			)}
 																		</For>
 																	</span>
 																</Show>
@@ -2619,47 +2721,9 @@ export function GitPanel() {
 														</span>
 													</button>
 													<Show when={expanded() && c.files.length > 0}>
-														<ul class="git-commit-files git-graph-files">
-															<For each={allFilesOf() === c.sha ? c.files : c.files.slice(0, 12)}>
-																{(f) => {
-																	const stClass = f.status.startsWith("A")
-																		? "added"
-																		: f.status.startsWith("D")
-																			? "deleted"
-																			: "modified";
-																	return (
-																		<li>
-																			<button
-																				type="button"
-																				class="git-commit-file-btn"
-																				title={`${f.path} — Click to view commit diff (${c.shortSha}~1..${c.shortSha}); right-click for more`}
-																				onClick={() => void openCommitFileDiff(c, f)}
-																				onContextMenu={(e) => {
-																					e.preventDefault();
-																					e.stopPropagation();
-																					const box = e.currentTarget.getBoundingClientRect();
-																					void commitFileMenu(
-																						c,
-																						f,
-																						e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : { x: box.left + 16, y: box.bottom },
-																					);
-																				}}
-																				onKeyDown={(e) => {
-																					if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
-																						e.preventDefault();
-																						const box = e.currentTarget.getBoundingClientRect();
-																						void commitFileMenu(c, f, { x: box.left + 16, y: box.bottom });
-																					}
-																				}}
-																			>
-																				<span class={`git-letter ${stClass}`}>{f.status[0] ?? "M"}</span>
-																				<span class="label">{f.path}</span>
-																			</button>
-																		</li>
-																	);
-																}}
-															</For>
-															<MoreFiles commit={c} shown={12} />
+														<ul class="git-commit-files git-graph-files" style={{ "padding-left": `${lanesWidth(Math.max(1, graphLanes()[idx()]!.below.length))}px` }}>
+															<LanesBelow row={graphLanes()[idx()]!} />
+															<GraphFiles commit={c} />
 														</ul>
 													</Show>
 												</li>

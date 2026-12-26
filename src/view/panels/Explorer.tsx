@@ -10,7 +10,7 @@ import { createEffect, createMemo, createSignal, createStore, For, onSettled, re
 import type { DocFile, Entry, WorkspaceFolder } from "../../shared/protocol";
 import { backend, fileExists, inApp } from "../backend";
 import { linksTo } from "../linksTo";
-import { ask, choose, quickPick } from "../dialogs";
+import { ask, browsePath, choose, quickPick } from "../dialogs";
 import {
 	activePath,
 	addWorkspaceFolder,
@@ -21,6 +21,7 @@ import {
 	fileRenamed,
 	focusEditor,
 	folderForPath,
+	foldersToBrowse,
 	heldFromBefore,
 	historyChanged,
 	isInsideWorkspace,
@@ -66,6 +67,7 @@ import {
 	holdsRoot,
 	menuEntriesFor,
 	menuForSeveral,
+	MOVE,
 	edgeStep,
 	OPENS_AFTER_MS,
 	placeNamed,
@@ -208,6 +210,7 @@ export const explorerPrompts = {
 	choose: (...args: Parameters<typeof choose>) => choose(...args),
 	quickPick: ((options: any) => quickPick(options)) as typeof quickPick,
 	chooseFromMenu: (...args: Parameters<typeof chooseFromMenu>) => chooseFromMenu(...args),
+	browsePath: (...args: Parameters<typeof browsePath>) => browsePath(...args),
 };
 
 /** Host capability hook (defaults to `inApp`; overridable in headless tests for desktop-only trash confirmation flows). */
@@ -844,7 +847,8 @@ async function create(parent: string, kind: "file" | "dir"): Promise<string | nu
 	setWorkspaceSectionOpen(true);
 	expandAncestorsOf(path, parent);
 	void changed(path);
-	if (kind === "file") void openFile(path);
+	// It is made to be written in: the editor takes the keyboard, wherever that was.
+	if (kind === "file") void openFile(path, { keep: true });
 	return path;
 }
 
@@ -1076,6 +1080,21 @@ async function moveAll(items: readonly OutsideFile[], into: string, options: { a
 	pick.none();
 	void followRename(first.from, first.to, beforeDocs, rest);
 	return first.to;
+}
+
+/** Moves what is chosen into a folder that is browsed for. */
+async function moveToFolder(entries: Entry[]): Promise<string | null> {
+	const [first] = entries;
+	if (!first) return null;
+	if (entries.some((entry) => holdsRoot(allWorkspaceRoots(), entry.path))) return notify("The workspace folder itself cannot be moved from here."), null;
+	const locked = entries.find((entry) => isPathReadOnly(entry.path));
+	if (locked) return notify(`${locked.name} is in a read-only folder and cannot be moved.`, "error"), null;
+	const opCtx = captureExplorerOpContext();
+	const what = entries.length > 1 ? countSaid(entries) : first.name;
+	const into = await explorerPrompts.browsePath({ title: `Move ${what} into which folder?`, mode: "folder", verb: "Move into", dir: dirName(first.path), within: foldersToBrowse() });
+	if (!into || !isExplorerOpCurrent(opCtx)) return null;
+	const items = entries.map(({ path, kind }) => ({ path, kind }));
+	return items.length > 1 ? moveAll(items, into.path, { ask: false }) : moveInto(items[0]!, into.path, { ask: false });
 }
 
 /** Moves a file or folder into another folder, under its own name. Returns where it is now. */
@@ -1326,6 +1345,7 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 		} else if (action === NEW_FILE) back = await create(parent, "file");
 		else if (action === NEW_FOLDER) back = await create(parent, "dir");
 		else if (action === RENAME) back = await rename(entry);
+		else if (action === MOVE) back = await moveToFolder(chosen);
 		else if (action === TRASH) back = await (chosen.length > 1 ? trashAll(chosen) : trash(entry));
 		else if (chosen.length > 1 && (action === CUT || action === COPY)) {
 			const locked = action === CUT && chosen.find((one) => isPathReadOnly(one.path));
@@ -1822,6 +1842,14 @@ function followInExplorer(path: string) {
 	setTimeout(look);
 }
 
+/** Shows the Explorer with the keyboard on the file that is open, where that has a row in it. In the Explorer already, it stays where it is. */
+export function showExplorerAtOpenFile() {
+	const path = activePath();
+	const scope = scopedFolder();
+	if (!path || isUntitled(path) || !isInsideWorkspace(path) || (scope && !isInside(scope.path, path)) || document.activeElement?.closest('[data-panel="explorer"]')) return showPanel("explorer");
+	showInExplorer(path);
+}
+
 /** Shows a file's or a folder's row in the Explorer, the folders above it opened, and puts the keyboard on it. */
 export function showInExplorer(path: string) {
 	const owner = folderForPath(path);
@@ -1936,6 +1964,12 @@ export async function explorerRevealInFileManager(): Promise<void> {
 export async function explorerRename(): Promise<void> {
 	const on = target("rename");
 	if (on) await act(RENAME, on.entry, on.where);
+}
+
+/** Command palette: move the focused row, else the active file, into a folder that is browsed for. */
+export async function explorerMove(): Promise<void> {
+	const on = target("move");
+	if (on) await act(MOVE, on.entry, on.where);
 }
 
 /** Command palette: move the focused row, else the active file, to the trash (after asking). */

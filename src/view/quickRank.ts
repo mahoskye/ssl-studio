@@ -169,12 +169,13 @@ export function matchWords(query: string, label: string, detail = ""): number {
 
 /**
  * How much of a label was typed: all of it (3), its start (2), some words of it as they stand there (1), or neither. The
- * dots of a label are not typed, nor is the group before its colon: "add folder" begins "Workspaces: Add Folder to…".
+ * dots of a label are not typed, nor is its colon, nor always the group before that: "git push" is all of "Git: Push",
+ * and "add folder" begins "Workspaces: Add Folder to…".
  */
 const typedOf = (query: string, label: string) => {
 	const said = query.trim().toLowerCase().replace(/\s+/g, " ");
 	const whole = label.toLowerCase().replace(/…$/, "");
-	const names = [whole, whole.replace(/^[^:]+: /, "")];
+	const names = [whole, whole.replace(": ", " "), whole.replace(/^[^:]+: /, "")];
 	return names.includes(said) ? 3 : names.some((name) => name.startsWith(said)) ? 2 : whole.includes(` ${said}`) ? 1 : 0;
 };
 

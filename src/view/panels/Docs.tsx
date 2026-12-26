@@ -3,7 +3,8 @@
 // plans. Which folders those are comes from .ssl-studio/project.toml.
 import { OS } from "../../shared/osWords";
 import { Icon } from "../Icon";
-import { DocMark } from "../FileMark";
+import { DocMark, FileMark } from "../FileMark";
+import { createAsyncQuery } from "../asyncQuery";
 import { modalOpen } from "../modal";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import type { DocFile } from "../../shared/protocol";
@@ -60,7 +61,7 @@ import {
 } from "../projectDocs";
 import { codeExcludeGlob, searchFor } from "./Search";
 import { manageTemplates, newNoteFromTemplate, templatesFolderPath } from "../templater";
-import { folderParts, folderSaid, IMPORT_TICKETS, kindOf, NEW_DOCUMENT, NEW_FOLDER, NEW_PLAN, NEW_REGISTRY, NEW_SPEC, NEW_TICKET, newOfKind, plainSection, schemaFolderOf, schemaOf, sectionFolder, sectionMenuEntries, SHOW_FOLDER, type DocSection } from "../../shared/docSections";
+import { folderParts, folderSaid, IMPORT_TICKETS, kindOf, NEW_DOCUMENT, NEW_FOLDER, NEW_PLAN, NEW_REGISTRY, NEW_SPEC, NEW_TICKET, newOfKind, notMarkdown, plainSection, schemaFolderOf, schemaOf, sectionFolder, sectionMenuEntries, SHOW_FOLDER, type DocSection } from "../../shared/docSections";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { schemaList, schemaRowTitle } from "../../shared/schemaList";
 import { isArchivedTicket as isArchivedTicketPath, shownRows, workList, type WorkSort } from "../../shared/workList";
@@ -1729,6 +1730,48 @@ function Schema(props: { files: DocFile[]; empty?: string; filtered?: boolean })
 	);
 }
 
+/** Word files and web pages of the docs folder, which no list here had a word about: each opens, and becomes Markdown from its menu. */
+function OtherForms() {
+	const OPEN = "Open";
+	const IMPORT = "Import as Markdown…";
+	const whole = (section: DocSection) => (state.workspace ? joinPath(state.workspace.root, folderOf(section) ?? "") : "");
+	const [found] = createAsyncQuery(
+		() => (folderOf("docs") ? ([workspaceKey(state.workspace), workspaceResetEpoch(), state.treeVersion, whole("docs"), whole("work")] as const) : (false as const)),
+		([, , , home, tickets]) =>
+			backend.files().then(
+				(all) => notMarkdown(all, home, tickets),
+				() => [] as string[],
+			),
+	);
+	const list = () => found() ?? [];
+	return (
+		<Show when={list().length}>
+			<RowGroup fold="docs:other-forms" label="Not Markdown" count={list().length} headClass="doc-kind" head="Not Markdown">
+				<For each={list()}>
+					{(path) => (
+						<Row
+							class="tree-row doc-row"
+							key={path}
+							style={{ "padding-left": "22px" }}
+							title={`${path}\nNo Markdown: it can be opened, and imported from its menu.`}
+							onActivate={() => void openFile(path)}
+							onMenu={(at) =>
+								void chooseFromMenu(`Actions for ${baseName(path)}`, isPrimaryReadOnly() ? [OPEN] : [OPEN, IMPORT], at).then((picked) => {
+									if (picked === OPEN) void openFile(path, { keep: true });
+									else if (picked === IMPORT) void importLegacyDoc(undefined, path);
+								})
+							}
+						>
+							<FileMark name={path} />
+							<span class="label">{relativeTo(whole("docs"), path).replace(/\\/g, "/")}</span>
+						</Row>
+					)}
+				</For>
+			</RowGroup>
+		</Show>
+	);
+}
+
 /** The project's other documents: those in a folder of the docs folder under its name, then those at the top. */
 function Plain(props: { files: DocFile[]; empty?: string; filtered?: boolean }) {
 	const list = createMemo(() => plainDocs(props.files, docs()));
@@ -2821,6 +2864,9 @@ export function Docs() {
 				</Show>
 				<Show when={has("docs")}>
 					<Plain files={shown()} filtered={filtering()} empty={settled() ? "No Markdown files here yet. Use New, above, to add one." : undefined} />
+					<Show when={!filtering()}>
+						<OtherForms />
+					</Show>
 				</Show>
 				<Show when={has("schema")}>
 					<Schema files={shown()} filtered={filtering()} empty={settled() ? "Nothing described yet. Use New, above, to describe a table, a message or a file layout." : undefined} />
