@@ -96,7 +96,7 @@ import {
 	questionTemplate,
 	referenceTemplate,
 	REGISTRIES,
-	decisionFile,
+	decisionFile, decisionHolding,
 	decisionLike,
 	homeOfDecisions,
 	homeOfRegistries,
@@ -176,7 +176,7 @@ const registriesFolder = () => {
 /** The folder a new decision goes in: where the project numbers its own, or the knowledge base's. */
 export const decisionsFolder = () => homeOfDecisions(docs())?.folder ?? joinPath(areaFolder("knowledge"), "decisions");
 /** Where a new decision goes, by what is there now: its path, and its text in the form of the project's own. */
-async function placeOfDecision(title: string, ticket: string | undefined): Promise<{ path: string; text: string }> {
+async function placeOfDecision(title: string, ticket: string | undefined): Promise<{ path: string; text: string; own: boolean }> {
 	const files = await backend.docs();
 	const home = homeOfDecisions(files);
 	const beside = home
@@ -185,7 +185,7 @@ async function placeOfDecision(title: string, ticket: string | undefined): Promi
 	const { name, number } = decisionFile(beside.map((file) => file.name), title);
 	const last = home ? await current(home.last) : null;
 	const own = last === null ? null : decisionLike(last, { title, number, date: today(), ticket });
-	return { path: joinPath(home?.folder ?? joinPath(areaFolder("knowledge"), "decisions"), name), text: own ?? decisionTemplate({ title, date: today(), ticket }) };
+	return { path: joinPath(home?.folder ?? joinPath(areaFolder("knowledge"), "decisions"), name), text: own ?? decisionTemplate({ title, date: today(), ticket }), own: own !== null };
 }
 /** An area's folder as it is said: "tickets", or one of the project's own folders by the name the project gives it. */
 const areaSaid = (area: CatalogArea) => (area === "schema" || area === "docs" || isFileArea(area) ? relativeTo(root(), areaFolder(area)).split("\\").join("/") : DOC_FOLDERS[area]);
@@ -3862,7 +3862,8 @@ export async function promoteToKnowledge(
 		}
 	}
 
-	const { path: dest } = await placeOfDecision(title, ticket);
+	const place = await placeOfDecision(title, ticket);
+	const dest = place.path;
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return null;
 	const header = decisionTemplate({ title, date: today(), ticket }).replace(/## Context[\s\S]*$/, "");
 
@@ -3895,7 +3896,7 @@ export async function promoteToKnowledge(
 	}
 	const contextSection = contextNotes.length ? contextNotes.join("\n\n") : "(describe context)";
 	const settledDecision = decisionText || bodyText || "(summarize the settled decision)";
-	const final = `${header}## Context\n\n${contextSection}\n\n## Decision\n\n${settledDecision}\n\n## Consequences\n\n`;
+	const final = place.own ? decisionHolding(place.text, { context: contextSection, decision: settledDecision }) : `${header}## Context\n\n${contextSection}\n\n## Decision\n\n${settledDecision}\n\n## Consequences\n\n`;
 	await start(dest, final, "knowledge");
 	return dest;
 }
@@ -3992,20 +3993,22 @@ export async function promoteQuestionToDecision(questionPath: string): Promise<v
 	const qStem = baseName(questionPath).replace(/\.(md|markdown)$/i, "");
 	const title = (await ask("Decision title for this settled question", qTitle.replace(/\?+$/, "")))?.trim();
 	if (!title || !slug(title) || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-	const { path: dest } = await placeOfDecision(title, ticket);
+	const place = await placeOfDecision(title, ticket);
+	const dest = place.path;
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const header = decisionTemplate({ title, date: today(), ticket }).replace(/## Context[\s\S]*$/, "");
-	const body = [
+	const about = [`Promoted from [[${qStem}]].`, ...(context ? ["", context] : [])];
+	const settled = answer || "(summarize the settled decision)";
+	const body = place.own ? decisionHolding(place.text, { context: about.join("\n"), decision: settled }) : [
 		header.trimEnd(),
 		"",
 		"## Context",
 		"",
-		`Promoted from [[${qStem}]].`,
-		...(context ? ["", context] : []),
+		...about,
 		"",
 		"## Decision",
 		"",
-		answer || "(summarize the settled decision)",
+		settled,
 		"",
 		"## Consequences",
 		"",

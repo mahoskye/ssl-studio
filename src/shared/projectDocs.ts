@@ -398,8 +398,8 @@ export function homeOfRegistries(files: readonly Pick<DocFile, "group" | "exists
 
 /** The folders people number their decisions in, beside the one in the knowledge base. */
 const DECISION_FOLDER = /^(?:decisions?|adrs?|decision-records?)$/i;
-/** The number a decision's file begins with, and how it is written: "0005". */
-export const decisionNumber = (name: string) => /^(\d{2,})(?=[-_ .])/.exec(baseName(name))?.[1] ?? "";
+/** The number a decision's file begins with, and how it is written: "0005". The day another one begins with is no number. */
+export const decisionNumber = (name: string) => /^(?!(?:19|20)\d\d[-_ .]\d\d(?!\d))(\d{1,5})(?=[-_ .])/.exec(baseName(name))?.[1] ?? "";
 
 /**
  * Where a decision made here goes, by those that are there: the numbered ones in the one folder a project keeps for
@@ -421,6 +421,24 @@ export function decisionFile(names: readonly string[], title: string): { name: s
 	const number = Math.max(0, ...numbers.map(Number)) + 1;
 	const small = numbers.length > 0 && names.filter(decisionNumber).every((name) => baseName(name) === baseName(name).toLowerCase());
 	return { name: `${String(number).padStart(numbers.at(-1)?.length ?? 4, "0")}-${small ? slug(title).toLowerCase() : slug(title)}.md`, number };
+}
+
+/**
+ * A decision in the project's own form with what is known of it put in: under the heading that asks for it, or under one
+ * of its own where the form has none.
+ */
+export function decisionHolding(text: string, parts: { context: string; decision: string }): string {
+	const put = (into: string, heading: string, like: RegExp, body: string) => {
+		if (!body.trim()) return into;
+		const found = documentHeadings(into).find((each) => each.level === 2 && like.test(each.text.trim()));
+		const lines = into.split("\n");
+		// Why comes before what: without a heading for it, the context is the first of them.
+		const first = heading === "Context" ? documentHeadings(into).find((each) => each.level === 2)?.line : undefined;
+		if (!found && first) return [...lines.slice(0, first - 1), `## ${heading}`, "", body.trim(), "", ...lines.slice(first - 1)].join("\n");
+		if (!found) return `${into.trimEnd()}\n\n## ${heading}\n\n${body.trim()}\n`;
+		return [...lines.slice(0, found.line), "", body.trim(), ...lines.slice(found.line)].join("\n");
+	};
+	return put(put(text, "Context", /^(?:context|background|problem|why|reasons?)\b/i, parts.context), "Decision", /^(?:decision|outcome|what (?:was|we) decided)\b/i, parts.decision);
 }
 
 /** How far a registry is, in a few words: "12 rows", or "8 of 12 done". */

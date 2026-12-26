@@ -548,6 +548,9 @@ describe("the fourth day's findings, in documents", () => {
 		expect(homeOfDecisions([...own, doc("decisions/0001-A.md", "knowledge", "decisions")])).toBeUndefined();
 		expect(decisionFile(own.map((file) => file.name), "A Shipment, whole")).toEqual({ name: "0011-a-shipment-whole.md", number: 11 });
 		expect(decisionFile(["001-Old.md"], "New One")).toEqual({ name: "002-New-One.md", number: 2 });
+		// A day is no number, and one digit is.
+		expect(homeOfDecisions([doc("decisions/2026-11-02-use-x.md"), doc("decisions/2026-12-01-use-y.md")])).toBeUndefined();
+		expect(decisionFile(["1-first.md", "2-second.md"], "Third")).toEqual({ name: "3-third.md", number: 3 });
 		expect(decisionFile([], "First One")).toEqual({ name: "0001-First-One.md", number: 1 });
 	});
 	test("a new decision has the form of the last one, with nothing of what that one says", () => {

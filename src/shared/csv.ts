@@ -843,12 +843,13 @@ export function csvDuplicateKeys(table: Table, colIdx = 0, lastCol = colIdx): { 
 /**
  * True where the first two columns name a row together, as a section and a setting do: several names of the first column
  * come more than once, each time in rows that stand together, and with the second column most of those are different.
- * One name that is there twice is a slip, and so is one that comes again further down.
+ * One name that is there twice is a slip, and so is one that comes again further down, and a few among many that come once.
  */
 export function csvKeyIsPair(table: Table): boolean {
 	const repeated = csvDuplicateKeys(table, 0);
 	if (table.header.length < 2 || repeated.length < 2 || repeated.some(({ rows }) => rows.at(-1)! - rows[0]! !== rows.length - 1)) return false;
 	const count = (entries: readonly { rows: number[] }[]) => entries.reduce((sum, { rows }) => sum + rows.length, 0);
+	if (count(repeated) * 2 < table.rows.length) return false;
 	return count(csvDuplicateKeys(table, 0, 1)) * 2 < count(repeated);
 }
 

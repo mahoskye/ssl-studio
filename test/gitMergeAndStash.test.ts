@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Git } from "../src/bun/git";
-import { branchLabel, stepMessage, commitProblem, conflictSaid, GIT_ACTIONS, rowMenuEntries, SETTLED_NOT_STAGED } from "../src/shared/gitStatus";
+import { branchLabel, stepMessage, commitAsks, commitProblem, conflictSaid, GIT_ACTIONS, NOTHING_STAGED, rowMenuEntries, SETTLED_NOT_STAGED } from "../src/shared/gitStatus";
 
 /** A repository with one commit: two scripts and a folder beside them. */
 async function repository(run: (at: { root: string; git: Git; sh: (...args: string[]) => string; put: (name: string, text: string) => void; read: (name: string) => string }) => Promise<void>) {
@@ -347,7 +347,7 @@ describe("one commit is brought over, and a release has its tag", () => {
 		at.sh("commit", "-qam", "main goes on");
 	};
 
-	test("[REQ-31] a commit of another branch is brought over with its message and who made it, and is not offered again", async () => {
+	test("[REQ-31] a commit of another branch is brought over with its message and who made it, and is offered last from then on", async () => {
 		await repository(async (at) => {
 			await mended(at);
 			const there = await at.git.commitsToPick("maint");
@@ -358,7 +358,8 @@ describe("one commit is brought over, and a release has its tag", () => {
 			expect(existsSync(join(at.root, "docs/b.md"))).toBe(false);
 			expect(at.sh("log", "-1", "--format=%an|%s").trim()).toBe("Ann|DEMO-2 The due day is right");
 			// By what it changes, not by its id, which is another one here.
-			expect((await at.git.commitsToPick("maint")).map((commit) => commit.subject)).toEqual(["DEMO-1 A note for 5.1"]);
+			const left = await at.git.commitsToPick("maint");
+			expect(left.map((commit) => [commit.subject, commit.brought])).toEqual([["DEMO-1 A note for 5.1", undefined], ["DEMO-2 The due day is right", true]]);
 			// Asked for all the same, it leaves nothing half done.
 			expect((await at.git.cherryPick(there[0]!.sha)).message).toBe(`main has what ${there[0]!.shortSha} "DEMO-2 The due day is right" changes already.`);
 			expect((await at.git.status())!.merging).toBeUndefined();
@@ -409,6 +410,142 @@ describe("one commit is brought over, and a release has its tag", () => {
 			expect((await at.git.revert(sha)).message).toBe(`Nothing of what ${sha.slice(0, 7)} "DEMO-2 The due day is right" did is here any more.`);
 			expect([(await at.git.status())!.step, at.read("docs/a.md")]).toEqual([undefined, "beside\n"]);
 			expect((await at.git.revert("--abort")).ok).toBe(false);
+		});
+	});
+
+	test("[REQ-31] one that was taken back since can be brought over again, and a branch that is gone is not one with nothing to bring", async () => {
+		await repository(async (at) => {
+			await mended(at);
+			const [mend] = await at.git.commitsToPick("maint");
+			await at.git.cherryPick(mend!.sha);
+			await at.git.revert(at.sh("rev-parse", "HEAD").trim());
+			await at.git.commit("DEMO-2 Not yet");
+			expect(at.read("src/Due.ssl")).toBe(":RETURN 1;\n");
+			const again = (await at.git.commitsToPick("maint")).find((commit) => commit.brought)!;
+			expect((await at.git.cherryPick(again.sha)).ok).toBe(true);
+			expect(at.read("src/Due.ssl")).toBe(":RETURN 2;\n");
+			at.sh("branch", "-D", "maint");
+			await expect(at.git.commitsToPick("maint")).rejects.toThrow("There is no branch maint here.");
+		});
+	});
+
+	test("[REQ-26], [REQ-32] a revert is given up also after its files were changed again, and what was staged beside it is staged again when git refuses", async () => {
+		await repository(async (at) => {
+			await mended(at, ":RETURN 3;\n");
+			const sha = at.sh("rev-parse", "HEAD").trim();
+			await at.git.revert(sha);
+			at.put("src/Due.ssl", ":RETURN 77;\n");
+			at.put("src/Sheet.ssl", ":RETURN 8;\n");
+			at.sh("add", "src/Sheet.ssl");
+			at.put("src/Sheet.ssl", ":RETURN 9;\n");
+			const staged = () => at.sh("diff", "--cached");
+			const was = staged();
+			// Something git trips over: the lock of another git, there from the moment its files are looked at.
+			const refused = await at.git.abortMerge(() => writeFileSync(join(at.root, ".git", "index.lock"), ""));
+			expect(refused.message).toContain("could not be given up");
+			rmSync(join(at.root, ".git", "index.lock"));
+			expect(staged()).toBe(was);
+			expect((await at.git.abortMerge()).message).toBe("The revert was given up: its files are as they were before it. What you changed in Sheet.ssl is still there.");
+			expect([at.read("src/Due.ssl"), at.read("docs/a.md"), at.read("src/Sheet.ssl")]).toEqual([":RETURN 3;\n", "main\n", ":RETURN 9;\n"]);
+			expect((await at.git.status())!.step).toBeUndefined();
+		});
+	});
+
+	test("[REQ-26] a revert of a merge that a terminal began is not said to be given up", async () => {
+		await repository(async (at) => {
+			await mended(at);
+			at.sh("merge", "-q", "--no-edit", "maint");
+			at.sh("revert", "--no-commit", "-m", "1", "HEAD");
+			const was = at.sh("status", "--porcelain");
+			const said = await at.git.abortMerge();
+			expect(said).toEqual({ ok: false, message: "This revert is of a merge, and was begun in a terminal. Commit it, or give it up there: git revert --abort" });
+			expect([at.sh("status", "--porcelain"), (await at.git.status())!.step]).toEqual([was, "revert"]);
+		});
+	});
+
+	test("[REQ-26], [REQ-31] of several commits a terminal brings over, those that are made stay when the rest is given up, and those to come are told", async () => {
+		const three = async (at: Parameters<Parameters<typeof repository>[0]>[0]) => {
+			await at.git.createBranch("maint");
+			for (const [file, text, message] of [["docs/b.md", "b\n", "A"], ["src/Due.ssl", ":RETURN 2;\n", "#42 B"], ["docs/c.md", "c\n", "C"]] as const) {
+				at.put(file, text);
+				at.sh("add", "-A");
+				at.sh("commit", "-qm", `${message}\n\n# of it\nThe body`);
+			}
+			await at.git.checkout("main");
+			at.put("src/Due.ssl", ":RETURN 3;\n");
+			at.sh("commit", "-qam", "main goes on");
+			at.sh("cherry-pick", "main..maint");
+		};
+		await repository(async (at) => {
+			await three(at);
+			const status = (await at.git.status())!;
+			// A line that begins with "#" is the message's own, and git's list of conflicts is not.
+			expect([status.step, status.toCome, status.between, status.merging]).toEqual(["cherry-pick", 1, undefined, "#42 B\n\n# of it\nThe body"]);
+			expect((await at.git.abortMerge()).message).toBe("The cherry-pick was given up: its files are as they were before it. The commit still to come is left out, and those before stay.");
+			expect(at.sh("log", "-2", "--format=%s").trim()).toBe("A\nmain goes on");
+			expect([at.read("src/Due.ssl"), (await at.git.status())!.step, at.sh("status")]).toEqual([":RETURN 3;\n", undefined, expect.not.stringContaining("cherry-pick")]);
+		});
+		await repository(async (at) => {
+			await three(at);
+			at.put("src/Due.ssl", ":RETURN 5;\n");
+			at.sh("add", "-A");
+			await at.git.commit((await at.git.status())!.merging!);
+			expect(await at.git.messageOf(at.sh("rev-parse", "HEAD").trim())).toBe("#42 B\n\n# of it\nThe body");
+			let status = (await at.git.status())!;
+			expect([status.step, status.toCome, status.between]).toEqual(["cherry-pick", 1, true]);
+			expect(commitProblem(status, "x")).toBe("One more commit is to come, as begun in a terminal. Run git cherry-pick --continue there, or choose Abort Cherry-Pick in the menu of Source control");
+			// What is changed by then is a commit like any other.
+			at.put("docs/a.md", "beside\n");
+			status = (await at.git.status())!;
+			expect(commitProblem(status, "x")).toBe(NOTHING_STAGED);
+			expect((await at.git.abortMerge()).message).toBe("The cherry-pick was given up. The commit still to come is left out, and those before stay.");
+			expect([at.read("docs/a.md"), at.sh("log", "-1", "--format=%s").trim(), (await at.git.status())!.step]).toEqual(["beside\n", "#42 B", undefined]);
+		});
+		await repository(async (at) => {
+			await three(at);
+			at.put("src/Due.ssl", ":RETURN 5;\n");
+			at.sh("add", "-A");
+			await at.git.commit("B");
+			at.sh("cherry-pick", "--continue");
+			expect([at.sh("log", "-1", "--format=%s").trim(), (await at.git.status())!.step]).toEqual(["C", undefined]);
+		});
+	});
+
+	test("[REQ-31] a commit that git could not make is said to be staged, and one of which nothing is left takes no other file along", async () => {
+		await repository(async (at) => {
+			await mended(at);
+			const [mend] = await at.git.commitsToPick("maint");
+			at.put(".git/hooks/prepare-commit-msg", "#!/bin/sh\nexit 1\n");
+			chmodSync(join(at.root, ".git/hooks/prepare-commit-msg"), 0o755);
+			const stop = await at.git.cherryPick(mend!.sha);
+			expect([stop.ok, stop.staged, stop.conflict]).toEqual([false, true, undefined]);
+			expect(stop.message).toContain("is here and staged, but git did not commit it");
+			expect((await at.git.status())!.step).toBe("cherry-pick");
+		});
+		await repository(async (at) => {
+			await mended(at, ":RETURN 3;\n");
+			const [mend] = await at.git.commitsToPick("maint");
+			at.put("docs/a.md", "beside\n");
+			await at.git.cherryPick(mend!.sha);
+			at.sh("checkout", "--ours", "--", "src/Due.ssl");
+			at.sh("add", "src/Due.ssl");
+			const status = (await at.git.status())!;
+			const problem = commitProblem(status, status.merging!);
+			expect(problem).toBe("Nothing of it is staged. Stage what belongs to it, or choose Abort Cherry-Pick in the menu of Source control to go on without it");
+			expect(commitAsks(status, status.merging!, problem)).toBe("");
+		});
+	});
+
+	test("[REQ-31], [REQ-32] a conflict above the open folder is said to be there", async () => {
+		await repository(async (at) => {
+			await mended(at, ":RETURN 3;\n");
+			const below = new Git(join(at.root, "docs"));
+			try {
+				const [mend] = await below.commitsToPick("maint");
+				expect((await below.cherryPick(mend!.sha)).message).toEndWith("Due.ssl is above the folder that is open: open the whole repository for it.");
+			} finally {
+				below.dispose();
+			}
 		});
 	});
 

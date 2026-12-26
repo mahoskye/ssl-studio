@@ -304,7 +304,8 @@ export type GitActionResult = { ok: boolean; message: string };
 /** The sides of a file in conflict: how large each is, null where that side removed it. */
 export type GitSides = { current: number | null; incoming: number | null; folder: "current" | "incoming" | "neither" };
 /** `conflict`: the branch is in, and some files have both sides' lines, to be settled. */
-export type GitMergeResult = GitActionResult & { conflict?: boolean };
+/** `staged`: the change is there and staged, and only its commit was not made. */
+export type GitMergeResult = GitActionResult & { conflict?: boolean; staged?: boolean };
 /**
  * Chosen lines of a file's changes. `original` and `proposed` are the two texts they were chosen in: git's and the
  * folder's, or with `unstage` the last commit's and the one that is staged. `from` is the name the file had there.
@@ -604,7 +605,7 @@ export interface BackendApi {
 	/** Merges a local branch into the one that is checked out. */
 	gitMerge(branch: string, repoRoot?: string): Promise<GitMergeResult>;
 	/** The commits of another local branch whose change is not here, the newest first. */
-	gitCommitsToPick(branch: string, repoRoot?: string): Promise<TicketGitCommit[]>;
+	gitCommitsToPick(branch: string, repoRoot?: string): Promise<(TicketGitCommit & { brought?: true })[]>;
 	/** Brings one commit over to the branch that is checked out (cherry-pick). */
 	gitCherryPick(sha: string, repoRoot?: string): Promise<GitMergeResult>;
 	/** Takes back what one commit did, and leaves that staged to be looked at and committed. */
@@ -632,6 +633,8 @@ export interface BackendApi {
 	gitStageParts(path: string, parts: StageParts): Promise<void>;
 	/** Commits what is staged. Says what git said of it, in a line. */
 	gitCommit(message: string, repoRoot?: string): Promise<string>;
+	/** A commit's whole message. */
+	gitCommitMessage(sha: string, repoRoot?: string): Promise<string>;
 	/**
 	 * Lets a file's changes that are not staged go: a followed file goes back to what git has of it, and a file git
 	 * does not follow goes to the trash. The file as it was is kept in its local history first.

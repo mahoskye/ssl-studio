@@ -12,6 +12,8 @@ export type FilesSince = {
 	commits: TicketGitCommit[];
 	/** How many commits the other side has that are not here. What they changed is not in the list. */
 	notHere: number;
+	/** The commits (`by`) that took back another one of these (`of`), as git writes it in their messages, and the files in which nothing of it is left. */
+	undone?: { by: string; of: string; paths: string[] }[];
 };
 
 export type FileSince = { path: string; change: FilesSince["files"][number]["change"]; tickets: string[]; unnamed: string[]; endsOnly: boolean };
@@ -33,16 +35,19 @@ export function ticketsNamed(message: string, known: readonly string[] = []): st
 
 const inOrder = (a: string, b: string) => a.localeCompare(b, "en", { numeric: true });
 
-/** The commits that were taken back since, with the ones that did it, as git writes it in their messages. */
-function takenBack(commits: readonly TicketGitCommit[]): Set<string> {
-	const out = new Set<string>();
-	// The newest first: what reverts a commit counts for nothing when it was reverted itself.
-	for (const commit of commits) {
-		if (out.has(commit.sha)) continue;
-		const of = /^This reverts commit ([0-9a-f]{40})\b/m.exec(commit.subject)?.[1];
-		if (of && commits.some((each) => each.sha === of)) out.add(commit.sha).add(of);
-	}
-	return out;
+/** The commit another one says it takes back, in the words git gives such a commit. */
+export const takesBack = (message: string) => /^This reverts commit ([0-9a-f]{40})\b/m.exec(message)?.[1];
+
+/**
+ * What of each commit was taken back since, by file: a commit that was reverted, and the one that did it. Only the files
+ * in which all of it was: a revert is looked at before it is committed, and may leave some of it.
+ */
+function takenBack(since: FilesSince): (sha: string, path: string) => boolean {
+	const gone = new Set<string>();
+	const key = (sha: string, path: string) => `${sha}\0${path}`;
+	// The newest first: what reverts a commit counts for nothing where it was reverted itself.
+	for (const { by, of, paths } of since.undone ?? []) for (const path of paths) if (!gone.has(key(by, path))) gone.add(key(by, path)).add(key(of, path));
+	return (sha, path) => gone.has(key(sha, path));
 }
 
 /**
@@ -51,12 +56,12 @@ function takenBack(commits: readonly TicketGitCommit[]): Set<string> {
  */
 export function filesWithTickets(since: FilesSince, known: readonly string[] = []): FileSince[] {
 	const touched = new Map<string, { tickets: Set<string>; unnamed: string[] }>();
-	const gone = takenBack(since.commits);
-	const stays = new Set(since.commits.filter((commit) => !gone.has(commit.sha)).flatMap((commit) => commit.files.map((file) => file.path)));
+	const gone = takenBack(since);
+	const stays = new Set(since.commits.flatMap((commit) => commit.files.map((file) => file.path).filter((path) => !gone(commit.sha, path))));
 	for (const commit of since.commits) {
 		const tickets = ticketsNamed(commit.subject, known);
 		for (const { path, inWorkspace } of commit.files) {
-			if (inWorkspace === false || (gone.has(commit.sha) && stays.has(path))) continue;
+			if (inWorkspace === false || (gone(commit.sha, path) && stays.has(path))) continue;
 			const of = touched.get(path) ?? { tickets: new Set(), unnamed: [] };
 			touched.set(path, of);
 			for (const ticket of tickets) of.tickets.add(ticket);

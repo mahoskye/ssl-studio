@@ -46,7 +46,7 @@ import { isDebugSessionActive, isDebugSteppingActive } from "./debug/store";
 import { lineChanges } from "../shared/lineDiff";
 import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
-import { defaultLayout, type DocFile, type Settings, type SettingsPatch } from "../shared/protocol";
+import { defaultLayout, type DocFile, type GitMergeResult, type Settings, type SettingsPatch } from "../shared/protocol";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { resolveMarkdownMode, resolvePlanMode, resolveTableTextMode } from "../shared/viewModes";
@@ -3080,19 +3080,19 @@ export async function gitCherryPickForRepo(explicitRepoRoot?: string) {
 	if (!others.length) return notify("There is no other branch to bring a commit over from.");
 	const from = others.length === 1 ? others[0]!.name : await quickPick<string>({ title: git.title(`Bring a commit over to ${here}`), placeholder: "From which branch?", items: others.map((branch) => ({ label: branch.name, value: branch.name, icon: "git-branch" as const, description: branch.lastSubject })) });
 	if (!from || git.isStale()) return;
-	const commits = await backend.gitCommitsToPick(from, git.root).catch(() => []);
-	if (git.isStale()) return;
-	if (!commits.length) return notify(`${here} has what every commit of ${from} changes.`);
+	const commits = await backend.gitCommitsToPick(from, git.root).catch((e: any) => void notify(`The commits of ${from} are not listed: ${String(e?.message ?? e)}`, "error"));
+	if (!commits || git.isStale()) return;
+	if (!commits.length) return notify(`${here} has every commit of ${from}.`);
 	const sha = await quickPick<string>({
 		title: git.title(`Bring a commit of ${from} over to ${here}`),
 		placeholder: "Which commit?",
-		items: commits.map((commit) => ({ label: commit.subject, value: commit.sha, icon: "git-commit" as const, description: `${commit.shortSha} · ${localDay(new Date(commit.time))} · ${commit.author}` })),
+		items: commits.map((commit) => ({ label: commit.subject, value: commit.sha, icon: "git-commit" as const, description: `${commit.shortSha} · ${localDay(new Date(commit.time))} · ${commit.author}${commit.brought ? " · brought over before" : ""}` })),
 	});
 	if (!sha || git.isStale()) return;
 	if (!(await confirmDirtyFilesForGitAction("bringing a commit over", git.root, git.startId)) || git.isStale()) return;
-	const res = await backend.gitCherryPick(sha, git.root).catch((e: any) => ({ ...gitFailed(e), conflict: false }));
+	const res: GitMergeResult = await backend.gitCherryPick(sha, git.root).catch((e: any) => ({ ...gitFailed(e), conflict: false }));
 	if (git.isStale()) return;
-	if (res.ok || res.conflict) await afterGitChanged(git.root, git.isStale);
+	if (res.ok || res.conflict || res.staged) await afterGitChanged(git.root, git.isStale);
 	if (git.isStale()) return;
 	notify(res.message, res.ok || res.conflict ? "info" : "error");
 	if (res.conflict) {
@@ -3260,9 +3260,12 @@ export async function gitAbortMergeForRepo(explicitRepoRoot?: string) {
 	const target = await resolveGitCommandRepo("Abort Merge", explicitRepoRoot, false);
 	if (!target || isStale()) return;
 	const { repoStatusFor } = await import("./git");
-	const what = repoStatusFor(target.root)?.step ?? "merge";
+	const status = repoStatusFor(target.root);
+	const what = status?.step ?? "merge";
+	const rest = status?.toCome ? ` ${status.toCome === 1 ? "The commit" : `The ${status.toCome} commits`} still to come ${status.toCome === 1 ? "is" : "are"} left out, and those before stay.` : "";
+	const goes = status?.between ? "" : " What was settled or changed in its files since is lost, and they are as they were before it. Changes in other files stay.";
 	const ABORT = `Give up the ${what}`;
-	if ((await choose(`Give up the ${what} that is under way? What was settled in its files is lost, and they are as they were before it. Changes in other files stay.`, [ABORT], { danger: ABORT })) !== ABORT || isStale()) return;
+	if ((await choose(`Give up the ${what} that is under way?${goes}${rest}`, [ABORT], { danger: ABORT })) !== ABORT || isStale()) return;
 	const res = await backend.gitMergeAbort(target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 	if (isStale()) return;
 	if (res.ok) await afterGitChanged(target.root, isStale);

@@ -32,14 +32,22 @@ nothing leaves the machine unasked.
   the remote has at another commit is left as it is there.
 - **A tag can be deleted here,** after a question that says its commit stays and
   so does the remote's.
-- **One commit of another branch is brought over (cherry-pick).** Only commits
-  whose change is not here yet are offered, by what they change and not by their
-  id. The new commit keeps the message and the author. No line about where it
+- **One commit of another branch is brought over (cherry-pick).** Those whose
+  change is not here yet are offered first, by what they change and not by their
+  id. Under them stand those that were brought over before: one that was taken
+  back since may be wanted again. The new commit keeps the message and the author. No line about where it
   came from is added.
 - **A merge is not brought over.** Its commits are, or the branch is merged.
 - **At a conflict it goes on like a merge** (ADR 0085): git's message stands in
   the box, the menu can give it up, and what was changed beside it stays. The
   same goes for a revert that was begun in a terminal.
+- **Giving up takes the changes made in its files since, and no commit.** Of
+  several commits that a terminal brings over, those already made stay, and
+  those to come are left out. git itself would take all of them back. A revert
+  of a merge is given up in the terminal: only git knows which files are its own.
+- **A change beside it is not committed for it.** With nothing left of the
+  commit that is brought over, the button is off and says how to go on without
+  it: another file would go under its message and its author.
 - **What one commit did can be taken back (revert).** The change is staged with
   git's message, and is looked at before it is committed. The commit stays in
   the history. Where it began with a ticket's key, the message does too. A
@@ -49,8 +57,8 @@ nothing leaves the machine unasked.
 - **The list of a turnover fits a release that was mended by itself.** Of what
   changed here since the two parted it has the files that differ from the
   release (ADR 0087 had all of them). A commit and its revert are left out of
-  the tickets, as git's own words in the message say, while other commits touch
-  the file.
+  the tickets, as git's own words in the message say, in the files where all of
+  it was taken back and other commits stay.
 - **A branch can begin at a tag, a branch or a commit.** The maintenance branch
   of a release begins at its tag.
 - **A branch names a ticket only by a key the project uses.** The number of a

@@ -2868,6 +2868,19 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 				setChanges((s) => { s.list = []; });
 				await answered();
 			}
+			// Stashed, and another text pulled under it: the change is on the stash, and nobody has decided about it.
+			[branch, inFile, inGit] = ["main", "x\ny", "x"];
+			files = [{ path: at("c.ssl"), staged: null, unstaged: "modified" }];
+			setChanges((s) => { s.list = [{ path: at("c.ssl"), before: "x", after: "x\ny", added: 1, removed: 0 }]; });
+			busy(true), busy(false);
+			await answered();
+			for (const text of ["x", "x of theirs"]) {
+				[inFile, inGit, files] = [text, text, []];
+				await answered();
+				expect(changes.list).toHaveLength(1);
+			}
+			setChanges((s) => { s.list = []; });
+			await answered();
 			rpcHandler = before;
 
 			busy(true), busy(false);

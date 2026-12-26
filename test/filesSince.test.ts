@@ -155,6 +155,27 @@ describe("the files changed since a tag", () => {
 		});
 	});
 
+	test("[REQ-29] a ticket whose change was not taken back whole stays with the files that still have some of it", async () => {
+		await repository(async (at) => {
+			for (const name of ["Due", "Long", "Two"]) at.put(`${name}.ssl`, "a\na\n\n\n\n\n");
+			at.commit("start");
+			for (const name of ["Due", "Long", "Two"]) at.put(`${name}.ssl`, "b\nb\n\n\n\n\n");
+			at.commit("MET-1: All three");
+			for (const name of ["Due", "Long", "Two"]) at.put(`${name}.ssl`, "b\nb\n\n\n\n\nc\n");
+			at.commit("MET-2: One line more");
+			// Of the revert one file is left as it is, and one is taken back by half.
+			at.sh("revert", "--no-commit", "HEAD~1");
+			at.sh("checkout", "HEAD", "--", "Long.ssl");
+			at.put("Two.ssl", "a\nb\n\n\n\n\nc\n");
+			at.put("Due.ssl", "a\na\n\n\n\n\nc\n");
+			at.sh("add", "-A");
+			at.sh("commit", "-q", "--no-edit");
+			const since = await at.git.filesSince("HEAD~3");
+			expect(since.undone?.map((each) => each.paths)).toEqual([["Due.ssl"]]);
+			expect(filesWithTickets(since).map((file) => [file.path, file.tickets])).toEqual([["Due.ssl", ["MET-2"]], ["Long.ssl", ["MET-1", "MET-2"]], ["Two.ssl", ["MET-1", "MET-2"]]]);
+		});
+	});
+
 	test("[REQ-29] in a folder below the repository's top it lists that folder's files alone, by their names there", async () => {
 		await repository(async (at) => {
 			at.put("app/Due.ssl", ":RETURN 1;\n");

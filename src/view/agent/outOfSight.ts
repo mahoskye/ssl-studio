@@ -13,7 +13,7 @@ const [answerUnseen, setAnswerUnseen] = createSignal(false);
 export { answerUnseen };
 
 /** What git had of a file when the agent's change in it was first looked at, by path. Null for one that is new. */
-const firstInGit = new Map<string, { branch: string; text: string | null }>();
+const firstInGit = new Map<string, { branch: string; text: string | null; out?: true }>();
 
 /**
  * Of the files the agent changed, those that are staged or committed whole are kept: who puts a change into a commit has
@@ -22,7 +22,8 @@ const firstInGit = new Map<string, { branch: string; text: string | null }>();
  * staged in part, for a change that is only in the editor, or for one that a stash has taken out of the file.
  *
  * Who writes the agent's lines anew and commits them has decided too, though nothing of the agent's is left to tell it
- * by. Then git has another text of the file than it had when the change was first looked at, on the same branch.
+ * by. Then git has another text of the file than it had when the change was first looked at, on the same branch. Not so
+ * once the file was seen as it was before the change: a stash or an undo took it out, and what git gets then is no word on it.
  */
 async function keepWhatIsInGit(unstaged: ReadonlySet<string>) {
 	const workspace = workspaceKey(snapshot(state).workspace);
@@ -42,7 +43,8 @@ async function keepWhatIsInGit(unstaged: ReadonlySet<string>) {
 		if (!first) firstInGit.set(path, { branch, text: inGit });
 		if (inGit === null) continue;
 		const same = snapshot(changes).list.find((each) => each.path === change.path);
-		const writtenAnew = first?.branch === branch && (first.text === null || !sameLines(first.text, inGit));
+		if (first && text !== null && first.text !== null && sameLines(first.text, inGit) && sameLines(inGit, text) && !stillHas(change, text)) first.out = true;
+		const writtenAnew = !first?.out && first?.branch === branch && (first.text === null || !sameLines(first.text, inGit));
 		if (text !== null && sameLines(inGit, text) && same?.after === change.after && (stillHas(change, text) || writtenAnew)) keepChanges([change.path]);
 	}
 }

@@ -716,7 +716,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 					listed.push({ path: made, name: "adr/0008-three-sign.md", group: "docs", exists: true, title: "8. Three sign" });
 					askHandler = () => "All lots";
 					await viewDocs.promoteQuestionToDecision(at);
-					expect(files[`${ROOT}/docs/adr/0009-all-lots.md`]).toContain("## Decision\n\nAll of them.");
+					expect(files[`${ROOT}/docs/adr/0009-all-lots.md`]).toMatch(/^# 9\. All lots\n\n\d{4}-\d\d-\d\d\n\n## Why\n\nPromoted from \[\[Which-lots\]\]\.\n\n## What was decided\n\nAll of them\.\n$/);
 					askHandler = () => "No lots";
 					await viewDocs.promoteToKnowledge("decisions", { body: "Said so." });
 					// The list does not have the ninth yet: the file is there, and is not written over.

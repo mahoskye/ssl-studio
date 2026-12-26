@@ -1265,7 +1265,7 @@ export function GitPanel() {
 		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
 		const { copyText, gitCreateBranchForRepo, gitCreateTagForRepo, gitFilesSinceCommand, gitRevertForRepo } = await import("../commands");
 		if (action === ID) await copyText(commitItem.sha, `Copied the ID of ${commitItem.shortSha}.`);
-		else if (action === MESSAGE) await copyText(commitItem.subject, `Copied the message of ${commitItem.shortSha}.`);
+		else if (action === MESSAGE) await copyText(await backend.gitCommitMessage(commitItem.sha, root).catch(() => commitItem.subject), `Copied the message of ${commitItem.shortSha}.`);
 		else if (action === TAG) await gitCreateTagForRepo(root, place);
 		else if (action === BRANCH) await gitCreateBranchForRepo(root, place);
 		else if (action === REVERT) await gitRevertForRepo(root, commitItem.sha);

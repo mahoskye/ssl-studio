@@ -179,18 +179,18 @@ export async function seeProblem(change: AgentChange) {
 	if (first) await openAtName(change.path, first.line);
 }
 
-/** What the language server finds in a text that was not there `before`, for the agent to put right. `had` is what it said of the file then. */
-async function findingsSaid(path: string, text: string, before?: string, had: readonly string[] = []): Promise<string> {
+/** What the language server finds in a text that was not there `before`, for the agent to put right. `had` is what it said of the file then: where it said nothing, what it finds in the project may be old. */
+async function findingsSaid(path: string, text: string, before?: string, had?: readonly string[]): Promise<string> {
 	if (!isSsl(path)) return "";
 	const [now, was] = await Promise.all([
 		analyzeStrictly(text, baseName(path), before).catch(() => null),
 		before === undefined || !before.trim() ? null : analyzeStrictly(before, baseName(path)).catch(() => null),
 	]);
 	if (!now || now.timedOut) return "The language server did not answer, so this is not checked.";
-	const old = new Set([...(was?.diagnostics ?? []).map(problemKey), ...(before === undefined ? [] : had)]);
+	const old = new Set([...(was?.diagnostics ?? []).map(problemKey), ...(before === undefined ? [] : (had ?? []))]);
 	// Which calls name nothing in the project is only said of the file itself: the text above is checked by itself.
 	const alone = new Set(now.diagnostics.map(problemKey));
-	const inProject = ((await findingsIn(path)) ?? []).filter((d) => !alone.has(problemKey(d)));
+	const inProject = (before !== undefined && !had ? [] : ((await findingsIn(path)) ?? [])).filter((d) => !alone.has(problemKey(d)));
 	const found = [...now.diagnostics, ...inProject].filter((d) => d.severity <= 2 && !old.has(problemKey(d))).toSorted((a, b) => a.severity - b.severity || a.line - b.line);
 	if (!found.length) return before === undefined ? "The language server finds nothing wrong." : "The language server finds nothing new.";
 	return [`The language server finds${before === undefined ? "" : " since this change"}:`, ...found.slice(0, MAX_FINDINGS).map((d) => `- ${formatDiagnosticWithHint(d)}`), ...(found.length > MAX_FINDINGS ? [`- and ${found.length - MAX_FINDINGS} more`] : [])].join("\n");

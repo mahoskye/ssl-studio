@@ -229,6 +229,8 @@ describe("Round 5B: csvFormat case deduplication and manifest/schema statuses", 
 		expect(csvKeyIsPair(parseCsv(`${settings}TRANSPORT,b\n`))).toBe(true);
 		expect(csvKeyIsPair(parseCsv("Id,Name\nA-1,x\nA-1,y\nA-2,z\n"))).toBe(false);
 		expect(csvKeyIsPair(parseCsv("Id,Name\nA-1,x\nA-2,z\nA-1,y\nA-2,w\n"))).toBe(false);
+		// Two rows copied below, their code forgotten, among many that have one of their own.
+		expect(csvKeyIsPair(parseCsv(`Id,Name\n${Array.from({ length: 40 }, (_, n) => `A-${n},x\n`).join("")}B-1,x\nB-1,y\nB-2,z\nB-2,w\n`))).toBe(false);
 		expect(csvKeyIsPair(parseCsv("Id,Name\nA-1,x\nA-1,x\nA-2,z\nA-2,z\n"))).toBe(false);
 	});
 

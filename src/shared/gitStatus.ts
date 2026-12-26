@@ -48,6 +48,10 @@ export type GitStatus = {
 	merging?: string;
 	/** What is under way is no merge, but one commit that is brought over, or one that is taken back. */
 	step?: GitStep;
+	/** How many commits git still has to go through after this one, of several that a terminal began with. */
+	toCome?: number;
+	/** The one before is committed: nothing is half done, and git waits to be told to go on with those to come. */
+	between?: true;
 };
 
 /** The steps besides a merge that git leaves half done when the two sides changed the same lines. */
@@ -174,7 +178,11 @@ export function commitProblem(status: GitStatus | null, message: string): string
 	if (open.length) return `${namesSaid(open.map((file) => file.path))} ${open.length === 1 ? "is" : "are"} in conflict: settle ${open.length === 1 ? "it" : "them"} first`;
 	if (conflicts.length) return SETTLED_NOT_STAGED;
 	// A merge settled for what was here already changes no file, and is committed all the same. A commit brought over is not.
-	if (status.step && !status.files.length && !status.stagedOutside) return `Nothing of it is left to commit here. To go on without it, choose Abort ${status.step === "revert" ? "Revert" : "Cherry-Pick"} in the menu of Source control`;
+	const abort = `Abort ${status.step === "revert" ? "Revert" : "Cherry-Pick"}`;
+	if (status.between && !status.files.length && !status.stagedOutside) return `${status.toCome === 1 ? "One more commit is" : `${status.toCome} more commits are`} to come, as begun in a terminal. Run git ${status.step} --continue there, or choose ${abort} in the menu of Source control`;
+	// What is changed beside it is no part of it: committed now, it would go under the message and the name of the other commit.
+	if (status.step && !status.between && !stagedOf(status).length && !status.stagedOutside && status.files.length) return `Nothing of it is staged. Stage what belongs to it, or choose ${abort} in the menu of Source control to go on without it`;
+	if (status.step && !status.files.length && !status.stagedOutside) return `Nothing of it is left to commit here. To go on without it, choose ${abort} in the menu of Source control`;
 	if (!stagedOf(status).length && !status.stagedOutside && (status.merging === undefined || status.step)) return NOTHING_STAGED;
 	if (!message.trim()) return "Say what the commit does first";
 	return "";
