@@ -68,3 +68,9 @@ None open.
   neither is a class field that is gone. To be asked of `starlims-lsp`: diagnostics for the
   workspace's closed files, and for undeclared fields.
   *Seen by: app, 2026-12-25.*
+- **About forty places look for code in Markdown by a scan of their own**, and most know
+  no code that begins on a list item's own line (`1.` and the fence after it). The document
+  editor, making tasks, the outline and formatting do. The exports to Word and PDF, the
+  checks of documents and the wrapping of a selection may take what comes after such code
+  for code. It is rarely written so; the mend is one reader for all of them.
+  *Seen by: the code, 2026-12-26.*

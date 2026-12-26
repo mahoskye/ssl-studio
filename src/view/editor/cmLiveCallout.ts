@@ -22,6 +22,7 @@ import {
 	pasteUrlOverSelection,
 	serializeCalloutBlock,
 	type ParsedCallout,
+	type UndoChange,
 } from "../../shared/markdownEdit";
 import { listEnter } from "../../shared/markdownText";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
@@ -32,11 +33,12 @@ import {
 	followRenderedAnchor,
 	historyFallbackFacet,
 	hoverTargetForAnchor,
-	isTyping,
 	liveCallbacksFacet,
 	renderInlineHtml,
 	setRawEditBlockEffect,
 	type CalloutWidgetHost,
+	typedInBox,
+	watchTyping,
 } from "./cmLiveShared";
 import { hydrateImagesInElement, saveImageAttachment } from "./imageResolve";
 import { colourCode } from "./markdownCode";
@@ -425,7 +427,7 @@ export class CalloutWidget extends WidgetType {
 
 		// The block as this card last wrote it with the body's last empty line kept (see calloutCommitText).
 		let typedBlock: string | null = null;
-		const commitCallout = (patch: { type?: string; title?: string; fold?: "+" | "-" | null; body?: string; keepEmptyBodyLine?: boolean; typed?: boolean }) => {
+		const commitCallout = (patch: { type?: string; title?: string; fold?: "+" | "-" | null; body?: string; keepEmptyBodyLine?: boolean; typed?: () => UndoChange | null }) => {
 			const nextType = patch.type ?? ctrl.parsed.spec.type;
 			const nextTitle = patch.title ?? (document.activeElement === titleInput ? titleInput.value : ctrl.parsed.title);
 			const nextFold = patch.fold !== undefined ? patch.fold : ctrl.parsed.fold;
@@ -444,11 +446,13 @@ export class CalloutWidget extends WidgetType {
 			);
 			if (serialized === null) return;
 			typedBlock = keepEmpty ? serialized : null;
+			const typed = patch.typed?.();
 			ctrl.selfDispatching = true;
 			try {
 				ctrl.view.dispatch({
 					changes: { from: curFrom, to: curTo, insert: serialized },
-					userEvent: patch.typed ? "input.callout.typed" : "input.callout",
+					userEvent: "input.callout",
+					annotations: typed ? typedInBox.of(typed) : [],
 				});
 			} finally {
 				ctrl.selfDispatching = false;
@@ -626,6 +630,7 @@ export class CalloutWidget extends WidgetType {
 			ta.spellcheck = true;
 			ta.placeholder = `Write callout text, lists, or - [ ] tasks… (${displayKeyForPlatform("ctrl+enter", isMacPlatform())} or Esc to finish)`;
 			ta.value = ctrl.bodyMarkdown;
+			const typedInBody = watchTyping(ta);
 
 			const completer = createTextareaCompleter(ta, {
 				mode: "markdown",
@@ -658,7 +663,7 @@ export class CalloutWidget extends WidgetType {
 
 			ta.addEventListener("input", (e) => {
 				fitTextarea(ta);
-				commitCallout({ body: ta.value, keepEmptyBodyLine: true, typed: isTyping(e) });
+				commitCallout({ body: ta.value, keepEmptyBodyLine: true, typed: () => typedInBody(e) });
 				completer.update();
 			});
 
@@ -928,6 +933,17 @@ export class CalloutWidget extends WidgetType {
 			if (ctrl.readMode) return false;
 			if (pos < ctrl.from || pos > ctrl.to) return false;
 			if (opts?.suppressEnter) ctrl.suppressEnterUntil = performance.now() + 80;
+			const held = opts?.held;
+			if (held?.on === "title" || held?.on === "body") {
+				if (held.on === "body") ctrl.openBodyEditor();
+				const box = held.on === "body" ? ctrl.bodyTextarea : titleInput;
+				if (!box) return false;
+				box.focus();
+				box.value = held.value;
+				box.setSelectionRange(held.from, held.to);
+				if (box === ctrl.bodyTextarea) fitTextarea(box);
+				return true;
+			}
 			const doc = ctrl.view.state.doc;
 			const clamped = Math.min(pos, doc.length);
 			const line = doc.lineAt(clamped);
@@ -951,16 +967,22 @@ export class CalloutWidget extends WidgetType {
 			return true;
 		};
 
-		root.__liveCalloutChosen = () => {
-			const body = document.activeElement === ctrl.bodyTextarea;
-			const box = body ? ctrl.bodyTextarea : document.activeElement === titleInput ? titleInput : null;
+		/** The title or the text, whichever has the keyboard. */
+		const boxInUse = () => (document.activeElement === titleInput ? titleInput : ctrl.bodyTextarea && document.activeElement === ctrl.bodyTextarea ? ctrl.bodyTextarea : null);
+
+		root.__liveHeld = () => {
+			const box = boxInUse();
+			return box && { on: box === titleInput ? "title" : "body", value: box.value, from: box.selectionStart ?? 0, to: box.selectionEnd ?? 0 };
+		};
+
+		root.__liveChosen = () => {
+			const box = boxInUse();
 			if (!box) return null;
-			const { selectionStart, selectionEnd } = box;
-			// As it is written when the callout is left, without empty lines at its end: a place in one of those would be
-			// in what stands below the callout.
-			if (body) commitCallout({ body: box.value, keepEmptyBodyLine: false });
+			const body = box !== titleInput;
 			const of = places();
-			return { from: ctrl.from + of.from(body, selectionStart ?? 0), to: ctrl.from + of.from(body, selectionEnd ?? 0) };
+			// A place in an empty line at its end that is not written, or in a text it has not yet, is at the callout's own end.
+			const place = (at: number) => Math.min(ctrl.to, ctrl.from + of.from(body, at));
+			return { from: place(box.selectionStart ?? 0), to: place(box.selectionEnd ?? 0) };
 		};
 
 		// --- Header interactions ---
@@ -984,8 +1006,9 @@ export class CalloutWidget extends WidgetType {
 		});
 
 		titleInput.addEventListener("mousedown", (e) => e.stopPropagation());
+		const typedInTitle = watchTyping(titleInput);
 		titleInput.addEventListener("input", (e) => {
-			commitCallout({ title: titleInput.value, keepEmptyBodyLine: true, typed: isTyping(e) });
+			commitCallout({ title: titleInput.value, keepEmptyBodyLine: true, typed: () => typedInTitle(e) });
 		});
 		titleInput.addEventListener("keydown", (e) => {
 			if (e.isComposing || e.keyCode === 229) return;

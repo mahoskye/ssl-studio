@@ -6349,10 +6349,12 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 			if (method === "agent" && args[0] === "ask") return (asked.push([args[1]].flat()[0]), { sessionID: "s-cmd", outcome: "succeeded", text: "None." });
 			return null;
 		};
-		// A snippet kept with the documents is in front: it is no example of the project's code.
-		const snippet = canonical("/test/ws-command/docs/knowledge/snippets/Kept.ssl");
-		documents.set(snippet, { path: snippet, model: createFakeModel("/* KEPT;\n:RETURN 2;\n", "ssl", makeUri("file", snippet)), savedVersion: 1 } as any);
-		setState((s) => { s.workspace = makeWorkspace({ root: "/test/ws-command" }); s.groups = [{ tabs: [snippet], active: snippet } as any]; s.activeGroup = 0; });
+		// A snippet kept with the documents is in front, or a test: neither is an example of the project's code.
+		const inFront = ["docs/knowledge/snippets/Kept.ssl", "src/Tests/ExpiryTest.ssl"].map((name) => canonical(`/test/ws-command/${name}`));
+		const front = (path: string) => setState((s) => { s.groups = [{ tabs: [path], active: path } as any]; s.activeGroup = 0; });
+		for (const path of inFront) documents.set(path, { path, model: createFakeModel("/* KEPT;\n:RETURN 2;\n", "ssl", makeUri("file", path)), savedVersion: 1 } as any);
+		setState((s) => { s.workspace = makeWorkspace({ root: "/test/ws-command" }); });
+		front(inFront[0]!);
 		setAgent((s) => { s.status = { state: "ready", version: "2.6.7" } as any; s.models = [{ providerID: "ollama", id: "m", name: "M", local: true, tools: true, variants: [] }] as any; });
 		flush();
 		await askAbout("Follow it through.", false, false, { shown: "/ssl-review" });
@@ -6363,11 +6365,16 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 		expect(asked[0].text).toContain("no code that was not asked for");
 		// And how the project's own begin: what a new one is to look like.
 		expect(asked[0].text).toContain("src/Lots/Expiry.ssl begins so:\n```ssl\n/* EXPIRY - when a lot is over;");
-		documents.delete(snippet);
-		setState((s) => { s.groups = [{ tabs: [], active: null } as any]; });
 		const mine = snapshot(agent).entries.filter((e) => e.role === "user").at(-1)!;
 		expect(mine.text).toStartWith("/ssl-review");
 		expect(mine.text).not.toContain("Follow it through.");
+		front(inFront[1]!);
+		setAgent((s) => { s.chatSession = null; });
+		flush();
+		await askAbout("Write one like it.", false, false);
+		expect(asked[1].text).toContain("src/Lots/Expiry.ssl begins so:\n```ssl\n/* EXPIRY - when a lot is over;");
+		for (const path of inFront) documents.delete(path);
+		setState((s) => { s.groups = [{ tabs: [], active: null } as any]; });
 	});
 
 	test("[REQ-06][REQ-08] parseSlashDraft & matchingInstructionsForFile handle slash queries, args, and applyTo scoping", () => {

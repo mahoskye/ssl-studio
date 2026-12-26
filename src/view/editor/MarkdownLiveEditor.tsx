@@ -16,7 +16,7 @@ import { linkLeads, withLinkFile } from "../../shared/docLinks";
 import { fenceAtLine, fenceFormatTarget } from "../../shared/fencedFormat";
 import { frontMatter, frontMatterInnerSpan, one } from "../../shared/frontMatter";
 import { tagSearchPattern } from "../../shared/tags";
-import { buildCalloutBlock, documentHeadings, findHeadingLine, undoStep, withImageWidth, type UndoStep } from "../../shared/markdownEdit";
+import { buildCalloutBlock, documentHeadings, findHeadingLine, withImageWidth, writeUndoStep, type UndoStep } from "../../shared/markdownEdit";
 import type { TableAlign } from "../../shared/markdownTables";
 import { docByName, namedLink } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
@@ -92,13 +92,14 @@ import {
 	liveInteractionExtension,
 	markdownFoldService,
 	rawEditBlockField,
+	searchBegunField,
 	readOnlyModeFacet,
 	refreshLiveEffect,
 	setRawEditBlockEffect,
 	type HoverTarget,
 	type ImageLightboxInfo,
 } from "./cmLivePlugin";
-import { applyMarkdownFormatToTextarea, focusLiveWidgetAt, guardRenderedLinks, pressBecomes, type MermaidLightboxInfo } from "./cmLiveShared";
+import { applyMarkdownFormatToTextarea, focusLiveWidgetAt, guardRenderedLinks, pressBecomes, undoChangeOf, type MermaidLightboxInfo } from "./cmLiveShared";
 import { copyMermaidAsPng, mermaidFit, mermaidLivePreviewTheme, renderMermaidSvgForExport } from "./cmMermaid";
 import { cmMarkdownHighlight, cmStudioTheme } from "./cmTheme";
 import { buildFootnoteHoverPreview, buildHoverPreview, type HoverPreviewData } from "./hoverPreview";
@@ -1363,14 +1364,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		if (!model || !tr.docChanged || syncingFromModel || isReadOnlyFile()) return;
 		const startDoc = tr.startState.doc;
 		const edits: monaco.editor.IIdentifiedSingleEditOperation[] = [];
-		let first = { from: -1, removed: "", inserted: "" };
 		tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
 			const sLine = startDoc.lineAt(fromA);
 			const eLine = startDoc.lineAt(toA);
 			const insertedText = inserted.toString();
-			if (edits.length === 0) {
-				first = { from: fromA, removed: startDoc.sliceString(fromA, toA), inserted: insertedText };
-			}
 			edits.push({
 				range: new monaco.Range(sLine.number, fromA - sLine.from + 1, eLine.number, toA - eLine.from + 1),
 				text: insertedText,
@@ -1378,15 +1375,9 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			});
 		});
 		if (!edits.length) return;
-		const typed = tr.isUserEvent("input.type") ? "type" : tr.isUserEvent("delete.backward") ? "del" : tr.isUserEvent("input.table.typed") || tr.isUserEvent("input.callout.typed") ? "box" : "other";
-		const { step, joins } = undoStep(lastStep, { ...first, kind: typed }, Date.now());
-		const alone = edits.length === 1;
-		lastStep = { ...step, at: alone ? step.at : -1 };
 		syncingFromCm = true;
 		try {
-			if (!joins || !alone) model.pushStackElement();
-			model.pushEditOperations([], edits, () => null);
-			if (step.kind === "other") model.pushStackElement();
+			lastStep = writeUndoStep(model, lastStep, undoChangeOf(tr), edits, Date.now());
 			setText(model.getValue());
 		} finally {
 			syncingFromCm = false;
@@ -1651,6 +1642,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				cmStudioTheme,
 				cmMarkdownHighlight,
 				rawEditBlockField,
+				searchBegunField,
 				gitMarksField,
 				liveCallbacksFacet.of({
 					filePath: () => props.path,

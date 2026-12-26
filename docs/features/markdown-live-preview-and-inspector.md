@@ -191,7 +191,11 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | `F3` into a table | Match not shown | The match is chosen in its cell or callout, and the next `F3` goes on from there. |
 | `2026-12-26` | Paste into find | Lines joined | Two lines are looked for as two lines, and the box grows to show up to four. |
 | `2026-12-26` | Tasks of a page | Also `ticket:` | Properties, code, tables, formulas, comments and a callout's first line stay as they are. |
+| `2026-12-26` | Code after “1.” | Lost its number | The item keeps its number, and the code its language and its “Format”. |
+| `2026-12-26` | Outline after it | Headings gone | What comes after code in a list item is in the outline, with its tasks. |
 | `2026-12-26` | Undo in a cell | Letter by letter | `Ctrl+Z` in a cell or a callout takes back a stretch of typing, as in the text. |
+| `2026-12-26` | Find that is left | Lost a new line | A find that ends nowhere leaves the cell or the callout as it was, also marked cells. |
+| `2026-12-26` | All of a table | All the window | `Ctrl+A` beside a table's cells marks all of them, and once more the whole document. |
 | `2026-12-26` | Bold in a cell | Key did nothing | `Ctrl+B` and the others work in a cell and a callout. `Ctrl+Alt+Enter` in a cell adds a row. |
 | `2026-12-26` | Long paragraphs | One line, cut off | The Source view always wraps a document, whatever is set for code. |
 

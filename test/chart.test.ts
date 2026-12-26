@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { estimateWidth } from "../src/view/graph/canvas";
-import { applyRouteOffsets, backEdges, chartGraph, codeIndicator, compactRoutes, cycleEdge, describeEdge, describeNode, edgeHandles, edgeMidpoint, fitRegionBounds, KEYS, labelPoint, leastHiding, LINE, NO_WORDS, offsetFor, onDiamond, orthogonalRoute, placeEdgeLabel, REGION_PADDING, rerouteMovedEdge, routeOf, sizeNode, statusMark, statusWords, wrapText } from "../src/view/plan/chart";
+import { applyRouteOffsets, backEdges, besideLine, chartGraph, codeIndicator, compactRoutes, cycleEdge, describeEdge, describeNode, edgeHandles, edgeMidpoint, fitRegionBounds, KEYS, labelPoint, leastHiding, LINE, NO_WORDS, offsetFor, onDiamond, orthogonalRoute, placeEdgeLabel, REGION_PADDING, rerouteMovedEdge, routeOf, sizeNode, statusMark, statusWords, wrapText } from "../src/view/plan/chart";
 import { parsePlan, type NodeKind, type Plan } from "../src/view/plan/model";
 
 const read = (path: string) => parsePlan(readFileSync(join(import.meta.dir, "..", path), "utf8")).plan!;
@@ -491,6 +491,18 @@ describe("loop route compaction and manual wire segment handles", () => {
 		expect(handles.map((h) => h.key)).toEqual(["1h", "2v"]);
 		const vHandle = handles.find((h) => h.key === "2v")!;
 		expect(Math.hypot(vHandle.x - 12, vHandle.y - 921)).toBeGreaterThanOrEqual(28);
+	});
+
+	test("the plus of an arrow stands beside its line, on the side where no step is", () => {
+		const down = [{ x: 100, y: 0 }, { x: 100, y: 60 }];
+		expect(besideLine(down, { x: 100, y: 30 }, [])).toEqual({ x: 120, y: 30, apart: false });
+		expect(besideLine(down, { x: 100, y: 30 }, [{ x: 115, y: 10, width: 80, height: 40 }])).toEqual({ x: 80, y: 30, apart: false });
+		// Steps right above and below it leave its side free.
+		expect(besideLine(down, { x: 100, y: 30 }, [{ x: 40, y: -40, width: 120, height: 40 }, { x: 40, y: 60, width: 120, height: 40 }])).toEqual({ x: 120, y: 30, apart: false });
+		const across = [{ x: 0, y: 0 }, { x: 0, y: 50 }, { x: 90, y: 50 }];
+		expect(besideLine(across, { x: 45, y: 50 }, [])).toEqual({ x: 45, y: 30, apart: false });
+		// One that stands beside the name of a short arrow already stays there.
+		expect(besideLine(down, { x: 140, y: 30 }, [])).toEqual({ x: 140, y: 30, apart: true });
 	});
 
 	test("an arrow that has no room for a grip beside its name keeps the name", () => {

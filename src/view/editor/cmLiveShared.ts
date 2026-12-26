@@ -2,18 +2,19 @@
 // and inline-formatting helpers used across cmLivePlugin.ts, cmLiveTable.ts,
 // cmLiveCallout.ts, cmKeymap.ts, and MarkdownLiveEditor.tsx.
 import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
-import { Facet, StateEffect, StateField, type EditorState } from "@codemirror/state";
+import { Annotation, Facet, StateEffect, StateField, type EditorState, type Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { linkWritten } from "../../shared/docLinks";
-import { insertLinkEdit, linesWithoutTasks, toggleCheckboxLines, toggleInlineWrap } from "../../shared/markdownEdit";
+import { linesWithoutTasks } from "../../shared/markdownBlocks";
+import { insertLinkEdit, toggleCheckboxLines, toggleInlineWrap, type UndoChange } from "../../shared/markdownEdit";
 import { docByName } from "../../shared/namedLinks";
 import { dirName, relativePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
 import { docs } from "../project";
 import { canonical, state as appState } from "../state";
-import { finishMarkdown, type NameResolver, type TicketRef } from "./markdownHtml";
+import { finishMarkdown, type NameResolver, type TableCellRange, type TicketRef } from "./markdownHtml";
 
 export type HoverTarget =
 	| { kind: "href"; href: string; anchor: HTMLElement }
@@ -94,10 +95,35 @@ export const rawEditBlockField = StateField.define<{ from: number; to: number } 
 	},
 });
 
-export type TableWidgetHost = HTMLDivElement & {
-	__liveTableFocus?: (pos: number, opts?: { select?: boolean; to?: number }) => boolean;
-	/** Where in the document the words stand that are chosen in the cell being edited, or its caret when none are. */
-	__liveTableChosen?: () => { from: number; to: number } | null;
+/** Says that a selection was put into a drawn callout or table only to begin a search from it. */
+export const searchBegunHere = StateEffect.define<null>();
+/**
+ * Whether the selection stands where a search was begun from a box. A callout of one line is shown as text while the
+ * selection is in it; the box to go back to when the search is given up would be gone.
+ */
+export const searchBegunField = StateField.define<boolean>({
+	create: () => false,
+	update: (was, tr) => (tr.effects.some((effect) => effect.is(searchBegunHere)) ? true : tr.selection ? false : was),
+});
+
+/** What the keyboard was on in a drawn table or callout: the box, all it held and what was chosen in it, or cells marked. */
+export type BoxHeld =
+	| { on: "cell"; row: number; col: number; value: string; from: number; to: number }
+	| { on: "cells"; range: TableCellRange | null }
+	| { on: "title" | "body"; value: string; from: number; to: number };
+
+/** What a drawn table and a callout both tell of the box in use. */
+type BoxOwner = {
+	/** Where in the document the words stand that are chosen in it, or its caret when none are. */
+	__liveChosen?: () => { from: number; to: number } | null;
+	/** What it holds, for `held` to open it again just as it was. */
+	__liveHeld?: () => BoxHeld | null;
+};
+
+export type TableWidgetHost = HTMLDivElement & BoxOwner & {
+	__liveTableFocus?: (pos: number, opts?: { select?: boolean; to?: number; held?: BoxHeld | null }) => boolean;
+	/** Marks all its cells. False when they were marked already. */
+	__liveMarkAll?: () => boolean;
 };
 
 /** Stable fingerprint of active CM6 search state so block, inline, and code-highlight plugins stay synced. */
@@ -111,18 +137,17 @@ export function searchStateSig(state: EditorState): string {
 	}
 }
 
-export type CalloutWidgetHost = HTMLDivElement & {
-	__liveCalloutFocus?: (pos: number, opts?: { suppressEnter?: boolean; to?: number }) => boolean;
-	/** The same of its title and its text, whichever has the keyboard. */
-	__liveCalloutChosen?: () => { from: number; to: number } | null;
+export type CalloutWidgetHost = HTMLDivElement & BoxOwner & {
+	__liveCalloutFocus?: (pos: number, opts?: { suppressEnter?: boolean; to?: number; held?: BoxHeld | null }) => boolean;
 };
 
 /**
  * If document offset `pos` falls inside a rendered interactive Table or Callout widget in `view`,
  * opens and focuses that exact table cell or callout title/body editor in place. With `to`, what stands from `pos`
- * to there is chosen in it, or the caret is at `pos` when the box does not hold all of it.
+ * to there is chosen in it, or the caret is at `pos` when the box does not hold all of it. With `held`, the box is
+ * opened just as it was then, also with what the document does not keep: an empty line at a callout's end.
  */
-export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select?: boolean; suppressEnter?: boolean; to?: number }): boolean {
+export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select?: boolean; suppressEnter?: boolean; to?: number; held?: BoxHeld | null }): boolean {
 	if (view.state.facet(readOnlyModeFacet)) return false;
 	const tables = view.dom.querySelectorAll<TableWidgetHost>(".cm-md-table-card");
 	for (const el of tables) {
@@ -135,8 +160,46 @@ export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select
 	return false;
 }
 
-/** Whether a box's text was changed by a letter typed or deleted, which are taken back several at a time. */
-export const isTyping = (e: Event) => /^(?:insertText|insertCompositionText|deleteContentBackward)$/.test((e as InputEvent).inputType ?? "");
+/** Says of a change that it was typed or deleted in the box of a table's cell or of a callout, and where in it. */
+export const typedInBox = Annotation.define<UndoChange>();
+
+/**
+ * Watches a box for letters typed and deleted, which undo takes back several at a time. What comes back is asked as the
+ * box is written into the document, and tells what was done in it since it was last written: a blank at a cell's end is
+ * written with the letter after it. Null when it was something else, as a paste.
+ */
+export function watchTyping(box: HTMLTextAreaElement | HTMLInputElement): (e: Event) => UndoChange | null {
+	let written = box.value;
+	let seen = box.value;
+	// What was put into it by the app itself is no typing.
+	box.addEventListener("beforeinput", () => {
+		if (box.value !== seen) written = seen = box.value;
+	});
+	box.addEventListener("input", () => void (seen = box.value), true);
+	return (e) => {
+		const before = written;
+		const { value } = box;
+		written = seen = value;
+		const type = (e as InputEvent).inputType ?? "";
+		const kind = type === "insertText" || type === "insertCompositionText" ? "type" : type === "deleteContentBackward" ? "del" : null;
+		const at = box.selectionEnd ?? value.length;
+		const to = before.length - (value.length - at);
+		if (!kind || to < 0) return null;
+		let from = 0;
+		while (from < Math.min(at, to) && before[from] === value[from]) from++;
+		return { kind, box, from, to, at, composing: type === "insertCompositionText" };
+	};
+}
+
+/** What a transaction does, as undo has to know it. */
+export function undoChangeOf(tr: Transaction): UndoChange {
+	const boxed = tr.annotation(typedInBox);
+	const changed: UndoChange[] = [];
+	const kind = tr.isUserEvent("input.type") ? "type" : tr.isUserEvent("delete.backward") ? "del" : "other";
+	tr.changes.iterChanges((from, to, _from, _to, inserted) => changed.push({ kind, from, to, at: from + inserted.length, composing: tr.isUserEvent("input.type.compose") }));
+	if (changed.length !== 1) return { kind: "other", from: -1, to: -1, at: -1 };
+	return boxed ?? changed[0]!;
+}
 
 /**
  * Applies standard Markdown inline formatting shortcuts (`Ctrl+B`, `Ctrl+I`, `Ctrl+K`,

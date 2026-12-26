@@ -58,6 +58,7 @@ import { hasScopedSpecUnits, startBuild, startScopedBuild } from "./buildRun";
 import { builtOf, chartChanges, pathsForNode, pathSummary, planPaths, unitsOfNode } from "./built";
 import {
 	applyRouteOffsets,
+	besideLine,
 	chartGraph,
 	clampFloatBarLeft,
 	CODE_INDICATOR_WORDS,
@@ -3624,6 +3625,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 												return Boolean(l && at !== null && (l.from === at || l.to === at));
 											};
 											const isDrop = () => dropEdgeKey() === ek;
+											const plus = createMemo(() => {
+												const l = line();
+												return l ? besideLine(l.points, l.mid, [...nodeBoxById().values()]) : { x: 0, y: 0, apart: true };
+											});
 											const activeDrag = () => {
 												const l = line();
 												const d = routeDrag();
@@ -3664,11 +3669,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 																class="g-edge"
 																marker-end={`url(#${arrowId(on() || onPath()?.ways.has(ek) ? "on" : near() ? "near" : ln().back ? "back" : "plain")})`}
 															/>
-															{/* Hover '+' button on edge midpoint to insert a step directly between two nodes. */}
+															{/* The '+' beside the arrow puts a step in it. */}
 															<Show when={!far() && !isReadOnly() && !ln().pending && !ln().removing && !activeDrag()}>
 																<g
-																	class="plan-port"
-																	transform={`translate(${ln().mid.x},${ln().mid.y})`}
+																	class={["plan-port", { apart: plus().apart }]}
+																	transform={`translate(${plus().x},${plus().y})`}
 																	onMouseDown={(e) => e.stopPropagation()}
 																	onClick={(e) => {
 																		e.stopPropagation();

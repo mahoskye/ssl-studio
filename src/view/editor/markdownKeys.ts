@@ -10,10 +10,10 @@ import {
 	smartListBackspace,
 	smartListIndent,
 	lineChange,
-	linesWithoutTasks,
 	toggleCheckboxLines,
 	toggleInlineWrap,
 } from "../../shared/markdownEdit";
+import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import { listEnter } from "../../shared/markdownText";
 import { canonical, isPathReadOnly, notify } from "../state";
 import { monaco } from "./monaco";

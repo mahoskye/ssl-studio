@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { linesWithoutTasks } from "../src/shared/markdownBlocks";
 import {
 	blockquoteEnter,
 	buildCalloutBlock,
@@ -13,10 +14,11 @@ import {
 	smartListIndent,
 	toggleCheckboxLine,
 	calloutPlaces,
-	linesWithoutTasks,
 	toggleCheckboxLines,
 	toggleInlineWrap,
-	undoStep,
+	type UndoChange,
+	type UndoStep,
+	writeUndoStep,
 	withImageWidth,
 } from "../src/shared/markdownEdit";
 
@@ -115,10 +117,22 @@ describe("what is no task in a document", () => {
 		expect(made("a | b\n--- | ---\n1 | 2\n\nthis | that\n\n$$\nx = y\n$$\n$$z$$\n")).toEqual(["- [ ] this | that"]);
 		expect(made("Title\n=====\n\nSub\n--\n\n<!-- catalog\nmore -->\nwords <!-- why -->\n[1]: https://example.com\n[^2]: a note\n[x] y")).toEqual(["- [ ] Title", "- [ ] Sub", "- [ ] words <!-- why -->", "- [ ] [x] y"]);
 	});
+	test("code, quotes and callouts stay in an item of an item, and in one that is indented by four", () => {
+		expect(made("- one\n  - two\n\n    ```sql\n    select 1 from dual\n    ```\n    - ```js\n      1\n      ```\nlast")).toEqual(["- [ ] one", "  - [ ] two", "last"].map((line) => (line === "last" ? "- [ ] last" : line)));
+		expect(made("1.  one\n\n    > [!note] Title\n    > words\n    >\n    > ```sql\n    > select 1\n    > ```\n\n    | a | b |\n    | - | - |\n    | 1 | 2 |")).toEqual(["1.  [ ] one", "    > - [ ] words"]);
+		expect(made("- > [!note] Title\n  > words")).toEqual(["  > - [ ] words"]);
+	});
+	test("a comment that code names opens none, one that nobody ends is words, and many lines with a bar take no time", () => {
+		expect(made("> ```html\n> <!-- x\n> ```\n\nTell the lab\n\n<!-- real -->\n\nCall them")).toEqual(["- [ ] Tell the lab", "- [ ] Call them"]);
+		expect(made("one\n\n<!-- begun\n\ntwo\n")).toEqual(["- [ ] one", "- [ ] <!-- begun", "- [ ] two"]);
+		const began = performance.now();
+		expect(made(Array.from({ length: 8000 }, (_, i) => `${i} this | that`).join("\n"))).toHaveLength(8000);
+		expect(performance.now() - began).toBeLessThan(2000);
+	});
 	test("code that begins on an item's own line ends where it ends, in a quote as well", () => {
 		expect(made("1. ```ssl\n   x := 1;\n   ```\n2. Run it\n\n- Tell the lab\n\nCall them")).toEqual(["2. [ ] Run it", "- [ ] Tell the lab", "- [ ] Call them"]);
 		expect(made("> 1. ```ssl\n>    x := 1;\n>    ```\n> 2. Run it\n\nCall them")).toEqual(["> 2. [ ] Run it", "- [ ] Call them"]);
-		expect(made("> > [!tip] Within\n> > words\n> > | a | b |\n> > | - | - |\n> after")).toEqual(["> > - [ ] words", "> - [ ] after"]);
+		expect(made("> > [!tip] Within\n> > words\n> > | a | b |\n> > | - | - |\n> after | that")).toEqual(["> > - [ ] words", "> - [ ] after | that"]);
 	});
 	test("a comment that is only named in code is none, and a name in brackets defines no link", () => {
 		expect(made("Begin with `<!--` here\none\nEnd with `-->` there")).toEqual(["- [ ] Begin with `<!--` here", "- [ ] one", "- [ ] End with `-->` there"]);
@@ -148,32 +162,31 @@ describe("the places of a callout's words", () => {
 });
 
 describe("one step of undo", () => {
-	/** How many steps a row of changes makes: each is the text before and after it, written whole as a box writes it. */
-	const steps = (texts: string[], wait = 100, kind: "box" | "other" = "box") => {
-		let last: Parameters<typeof undoStep>[0] = null;
-		let count = 0;
-		texts.slice(1).forEach((inserted, i) => {
-			const { step, joins } = undoStep(last, { from: 40, removed: texts[i]!, inserted, kind }, i * wait);
-			if (!joins) count++;
-			last = step;
-		});
-		return count;
+	/** The steps a row of changes makes, told by a model that keeps them as the code editor's does: changes up to a close are one. */
+	const steps = (changes: (UndoChange & { after?: number })[]) => {
+		let [closed, made, now]: [boolean, number, number] = [true, 0, 0];
+		let last: UndoStep | null = null;
+		const model = { pushStackElement: () => void (closed = true), pushEditOperations: () => (closed && made++, (closed = false)) };
+		for (const change of changes) last = writeUndoStep(model, last, change, [], (now += change.after ?? 100));
+		return made;
 	};
-	test("a word typed in a table's cell or a callout is one, and so is one deleted from its end", () => {
-		expect(steps(["> due", "> due t", "> due to", "> due tod", "> due todd"])).toBe(1);
-		expect(steps(["> today", "> toda", "> tod", "> to"])).toBe(1);
-		// Typed, then deleted: two. After a while, elsewhere in the box, or not typed at all: each its own.
-		expect(steps(["a", "ab", "abc", "ab", "a"])).toBe(2);
-		expect(steps(["a", "ab", "abc"], 500)).toBe(2);
-		expect(steps(["one two", "one two!", "one! two!"])).toBe(2);
-		expect(steps(["a", "ab", "abc"], 100, "other")).toBe(2);
+	const type = (from: number, more: Partial<UndoChange & { after: number }> = {}) => ({ kind: "type" as const, from, to: from, at: from + 1, ...more });
+	const del = (to: number, more = {}) => ({ kind: "del" as const, from: to - 1, to, at: to - 1, ...more });
+	test("letters typed one after another are one, and so are those deleted one before another", () => {
+		expect(steps([type(5), type(6), type(7)])).toBe(1);
+		expect(steps([del(9), del(8), del(7)])).toBe(1);
+		expect(steps([type(5), type(6), del(7), del(6)])).toBe(2);
+		// What is typed over words that are chosen is one with what follows.
+		expect(steps([type(5), type(6, { from: 2, at: 3 }), type(3), type(4)])).toBe(2);
+		// A word that is composed replaces what of it stood there.
+		expect(steps([type(5, { composing: true }), type(6, { from: 5, at: 6, composing: true }), type(6, { from: 5, at: 7, composing: true })])).toBe(1);
 	});
-	test("in the text itself the letters follow one another by their places", () => {
-		const first = undoStep(null, { from: 5, removed: "", inserted: "a", kind: "type" }, 0);
-		expect(first).toEqual({ joins: false, step: { kind: "type", at: 6, time: 0 } });
-		expect(undoStep(first.step, { from: 6, removed: "", inserted: "b", kind: "type" }, 100).joins).toBe(true);
-		expect(undoStep(first.step, { from: 9, removed: "", inserted: "b", kind: "type" }, 100).joins).toBe(false);
-		expect(undoStep({ kind: "del", at: 6, time: 0 }, { from: 5, removed: "b", inserted: "", kind: "del" }, 100).joins).toBe(true);
+	test("after a while, elsewhere, in another box, or not typed, each is one of its own", () => {
+		expect(steps([type(5), type(6, { after: 450 })])).toBe(2);
+		expect(steps([type(5), type(9)])).toBe(2);
+		const [one, other] = [{}, {}];
+		expect(steps([type(5, { box: one }), type(6, { box: one }), type(7, { box: other }), type(8), type(9)])).toBe(3);
+		expect(steps([type(5), { ...type(6), kind: "other" }, type(7)])).toBe(3);
 	});
 });
 

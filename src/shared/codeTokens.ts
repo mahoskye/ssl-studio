@@ -87,13 +87,19 @@ export function normalizeFenceLang(raw: string | null | undefined): string {
 	return Object.hasOwn(CODE_LANGUAGE_ALIASES, token) ? CODE_LANGUAGE_ALIASES[token]! : token;
 }
 
+/** The marks of a list's items that code begins after on the same line (`1. ```ssl`), after those of a quote. */
+const ITEM_BEFORE_FENCE = /^((?:[ \t]*>)*)([ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+)(?=`{3}|~{3})/;
+
+/** The line that opens a block of code as the code's further lines are written: with room where an item's mark stands. */
+export const withoutItemMark = (line: string): string => line.replace(ITEM_BEFORE_FENCE, (_, quotes: string, marks: string) => quotes + marks.replace(/[^ \t]/g, " "));
+
 /**
  * Extracts container indentation (`>= 4` spaces or containing a tab) immediately after a
  * fence line's blockquote prefix. CommonMark top-level `0..3`-space fence indentation is
  * handled directly by `isFenceClose` and must NOT be treated as container indentation.
  */
 export function fenceContainerIndent(line: string, quotePrefix = ""): string {
-	const rest = quotePrefix ? line.slice(quotePrefix.length) : line;
+	const rest = withoutItemMark(line).slice(quotePrefix.length);
 	const m = /^[ \t]*/.exec(rest);
 	if (!m) return "";
 	const ws = m[0];
@@ -129,8 +135,9 @@ export function scanQuotePrefix(line: string, maxDepth = Infinity): { prefix: st
 
 const FENCE_OPEN_REST_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*(\S*)/;
 
-/** Parses an opening fenced code line (supporting top-level, list-indented, and blockquoted fences). */
-export function parseFenceOpen(line: string): FenceOpen | null {
+/** Parses an opening fenced code line: at the top level, in a list (also on the item's own line) or in a quote. */
+export function parseFenceOpen(opening: string): FenceOpen | null {
+	const line = withoutItemMark(opening);
 	const { prefix: quotePrefix, offset } = scanQuotePrefix(line);
 	const rest = line.slice(offset);
 	const match = FENCE_OPEN_REST_RE.exec(rest);

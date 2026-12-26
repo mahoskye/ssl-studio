@@ -659,6 +659,28 @@ function pickClearPoint(a: Point, b: Point, avoid: readonly Point[]): Point {
 /** A grip and an arrow's name each need this much of the arrow, from middle to middle. */
 const GRIP_ROOM = 17;
 
+/** How far beside its arrow the "+" stands that puts a step in it: clear of the line, which chooses the arrow. */
+const PLUS_AWAY = 20;
+
+/**
+ * Where the "+" of an arrow stands: beside the line at `at`, on the side where no step is. It stood on the middle of the
+ * line, where one clicks to choose the arrow, and a step was added. `apart`: `at` is not on the line, as beside the name
+ * of a short arrow.
+ */
+export function besideLine(points: readonly Point[], at: Point, boxes: readonly Rect[]): Point & { apart: boolean } {
+	const between = (v: number, a: number, b: number) => v >= Math.min(a, b) - 1 && v <= Math.max(a, b) + 1;
+	for (let i = 1; i < points.length; i++) {
+		const [a, b] = [points[i - 1]!, points[i]!];
+		if (!between(at.x, a.x, b.x) || !between(at.y, a.y, b.y)) continue;
+		const upright = Math.abs(a.x - b.x) < 1;
+		if (!upright && Math.abs(a.y - b.y) >= 1) continue;
+		const sides = [PLUS_AWAY, -PLUS_AWAY].map((away) => (upright ? { x: at.x + away, y: at.y } : { x: at.x, y: at.y - away }));
+		const free = (p: Point) => !boxes.some((box) => p.x + 11 > box.x && p.x - 11 < box.x + box.width && p.y + 11 > box.y && p.y - 11 < box.y + box.height);
+		return { ...(sides.find(free) ?? sides[0]!), apart: false };
+	}
+	return { ...at, apart: true };
+}
+
 /**
  * Computes draggable segment handles for an orthogonal edge, clear of labels and insert ports. With `name`, where its name
  * is drawn, a short arrow has none that would lie on it; the keys that bend an arrow ask without.

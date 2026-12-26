@@ -11,7 +11,7 @@ import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
 import { EditorSelection, EditorState, StateField, Transaction, type ChangeSpec, type Extension, type Range, type SelectionRange, type Text } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
-import { fenceContainerIndent, isFenceClose, normalizeFenceLang, parseFenceOpen, scanQuotePrefix, stripQuotePrefix } from "../../shared/codeTokens";
+import { fenceContainerIndent, isFenceClose, normalizeFenceLang, parseFenceOpen, scanQuotePrefix, stripQuotePrefix, withoutItemMark } from "../../shared/codeTokens";
 import { fenceAtLine, fenceFormatTarget } from "../../shared/fencedFormat";
 import { hrefWritten, linkFile, linkLeads } from "../../shared/docLinks";
 import { headingAnchor } from "../../shared/docTables";
@@ -52,6 +52,7 @@ import {
 	refreshLiveEffect,
 	renderInlineHtml,
 	searchStateSig,
+	searchBegunField,
 	setRawEditBlockEffect,
 	type HoverTarget,
 	type ImageLightboxInfo,
@@ -64,6 +65,7 @@ import { IMAGE_FILE_RE, loadImageUrl, pictureDrawnAgain, pictureWasMissing } fro
 export {
 	liveCallbacksFacet,
 	rawEditBlockField,
+	searchBegunField,
 	readOnlyModeFacet,
 	refreshLiveEffect,
 	setRawEditBlockEffect,
@@ -131,7 +133,7 @@ function calloutShouldStayRaw(state: EditorState, from: number, to: number, star
 	if (searchMatchesBlock(state, from, to)) return true;
 	if (state.facet(readOnlyModeFacet)) return false;
 	if (isRawEditing(state, from, to)) return true;
-	if (startLine === endLine && selectionTouches(state, from, to)) return true;
+	if (startLine === endLine && selectionTouches(state, from, to) && !state.field(searchBegunField, false)) return true;
 	return false;
 }
 
@@ -593,11 +595,14 @@ class CodeHeaderWidget extends WidgetType {
 		private readonly openLine: number,
 		private readonly canFormat: boolean,
 		private readonly readOnly: boolean,
+		/** It stands after the mark of a list item, on the same line. */
+		private readonly inItem = false,
 	) {
 		super();
 	}
 	eq(other: CodeHeaderWidget) {
 		return (
+			other.inItem === this.inItem &&
 			other.lang === this.lang &&
 			other.linePos === this.linePos &&
 			other.openLine === this.openLine &&
@@ -607,7 +612,7 @@ class CodeHeaderWidget extends WidgetType {
 	}
 	toDOM(view: EditorView) {
 		const bar = document.createElement("span");
-		bar.className = "cm-md-code-header";
+		bar.className = `cm-md-code-header${this.inItem ? " in-item" : ""}`;
 		const label = document.createElement("span");
 		label.className = "cm-md-code-lang";
 		label.textContent = this.lang || "code";
@@ -1508,7 +1513,8 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 				const startLine = state.doc.lineAt(node.from);
 				const endLine = state.doc.lineAt(node.to);
 				const open = parseFenceOpen(startLine.text);
-				if (open && normalizeFenceLang(open.lang) === "mermaid" && endLine.number > startLine.number) {
+				// A diagram takes whole lines: one that begins on the line of a list's item stays code.
+				if (open && withoutItemMark(startLine.text) === startLine.text && normalizeFenceLang(open.lang) === "mermaid" && endLine.number > startLine.number) {
 					const quoteDepth = scanQuotePrefix(open.quotePrefix).depth;
 					const containerIndent = fenceContainerIndent(startLine.text, open.quotePrefix);
 					const hasClose = isFenceClose(endLine.text, open.fenceChar, open.fenceLen, quoteDepth, containerIndent);
@@ -2080,13 +2086,15 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 					const endLine = state.doc.lineAt(node.to);
 					const open = parseFenceOpen(startLine.text);
 					const lang = open?.lang ?? "";
+					/** The code begins on the line of a list's item: the item keeps its number. */
+					const inItem = withoutItemMark(startLine.text) !== startLine.text;
 					const quoteDepth = open ? scanQuotePrefix(open.quotePrefix).depth : 0;
 					const containerIndent = open ? fenceContainerIndent(startLine.text, open.quotePrefix) : "";
 					const hasClose =
 						endLine.number > startLine.number &&
 						(open ? isFenceClose(endLine.text, open.fenceChar, open.fenceLen, quoteDepth, containerIndent) : /^[ \t]*[`~]{3,}[ \t]*$/.test(endLine.text));
 					// When rendered as a MermaidWidget block decoration, skip line/header decorations.
-					if (normalizeFenceLang(lang) === "mermaid" && hasClose && !selectionTouches(state, node.from, node.to) && !isRawEditing(state, node.from, node.to) && !searchMatchesBlock(state, node.from, node.to)) {
+					if (normalizeFenceLang(lang) === "mermaid" && !inItem && hasClose && !selectionTouches(state, node.from, node.to) && !isRawEditing(state, node.from, node.to) && !searchMatchesBlock(state, node.from, node.to)) {
 						return false;
 					}
 					const bodyEndLine = hasClose ? endLine.number - 1 : endLine.number;
@@ -2098,12 +2106,13 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 						if (n === endLine.number) classes.push("cm-md-codeblock-last");
 						decos.push(Decoration.line({ class: classes.join(" ") }).range(ln.from));
 					}
-					if (!selectionTouches(state, startLine.from, startLine.to) && guard.canAdd(startLine.from, startLine.to)) {
+					const headFrom = inItem ? node.from : startLine.from;
+					if (!selectionTouches(state, startLine.from, startLine.to) && guard.canAdd(headFrom, startLine.to)) {
 						const canFormat = Boolean(fenceFormatTarget(lang)) && bodyEndLine >= startLine.number + 1;
 						decos.push(
 							Decoration.replace({
-								widget: new CodeHeaderWidget(lang, startLine.from, startLine.number, canFormat, state.facet(readOnlyModeFacet)),
-							}).range(startLine.from, startLine.to),
+								widget: new CodeHeaderWidget(lang, startLine.from, startLine.number, canFormat, state.facet(readOnlyModeFacet), inItem),
+							}).range(headFrom, startLine.to),
 						);
 					}
 					if (hasClose && !selectionTouches(state, endLine.from, endLine.to) && guard.canAdd(endLine.from, endLine.to)) {

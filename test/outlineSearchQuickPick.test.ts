@@ -11,6 +11,21 @@ import {
 import { fileAndLine, fileTarget, parseQuickFacets } from "../src/shared/quickPrefix";
 
 describe("markdownSectionTree", () => {
+	test("code that begins on a list item's own line hides neither the headings after it nor their tasks", () => {
+		const page = ["# Plan", "1. ```sql", "   select 1", "   # no heading", "   ```", "2. [ ] Run it", "", "## After", "- ```ssl", "  - [ ] no task", "  ```", "- [x] Told", "", "## Last"];
+		const seen = (text: string) => {
+			const all = (list: ReturnType<typeof markdownSectionTree>): unknown[] => list.flatMap((each) => [[each.text, each.tasksDone, each.tasksTotal], ...all(each.children)]);
+			return all(markdownSectionTree(text));
+		};
+		for (const text of [page.join("\n"), page.join("\r\n")]) {
+			expect(seen(text)).toEqual([["Plan", 1, 2], ["After", 1, 1], ["Last", 0, 0]]);
+			expect(outline("markdown", text)[0]!.children.map((each) => [each.name, each.line, each.endLine])).toEqual([["After", 8, 13], ["Last", 14, 14]]);
+		}
+		// What stands at the document's end for all of it is known behind such code, too, and stays there as a section moves.
+		const moved = moveMarkdownSection([...page, "Words", "1. ```sql", "   [a]: no link", "   ```", "", "[a]: https://example.com"].join("\n"), 14, "up")!.text;
+		expect(moved.endsWith("- [x] Told\n\n[a]: https://example.com")).toBe(true);
+	});
+
 	test("builds nested headings with per-section task counts and ignores front matter & fenced code", () => {
 		const md = [
 			"---",

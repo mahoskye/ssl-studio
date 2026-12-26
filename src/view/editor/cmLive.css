@@ -1122,6 +1122,12 @@
 	margin-bottom: 4px;
 }
 
+/* After the mark of a list item, which keeps its place on the same line. */
+.cm-md-code-header.in-item {
+	display: inline-flex;
+	width: calc(100% - 4ch);
+}
+
 .cm-md-code-lang {
 	white-space: nowrap;
 	text-transform: uppercase;

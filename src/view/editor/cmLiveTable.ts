@@ -49,11 +49,12 @@ import {
 	followRenderedAnchor,
 	historyFallbackFacet,
 	hoverTargetForAnchor,
-	isTyping,
 	liveCallbacksFacet,
 	renderInlineHtml,
 	setRawEditBlockEffect,
 	type TableWidgetHost,
+	typedInBox,
+	watchTyping,
 } from "./cmLiveShared";
 import { hydrateImagesInElement } from "./imageResolve";
 import {
@@ -156,6 +157,8 @@ type TableController = {
 	activeCell: { row: number; col: number } | null;
 	activeTextarea: HTMLTextAreaElement | null;
 	activeCompleter: TextareaCompleter | null;
+	/** What was typed in the cell since it was last written (`watchTyping`). */
+	typedIn: ReturnType<typeof watchTyping> | null;
 	pendingFocus: { row: number; col: number; select?: boolean } | null;
 	rangeAnchor: { row: number; col: number } | null;
 	selectedRange: TableCellRange | null;
@@ -326,6 +329,7 @@ export class TableWidget extends WidgetType {
 			activeCell: null,
 			activeTextarea: null,
 			activeCompleter: null,
+			typedIn: null,
 			pendingFocus: null,
 			rangeAnchor: null,
 			selectedRange: null,
@@ -467,7 +471,7 @@ export class TableWidget extends WidgetType {
 		 * again, padded, at every letter: lines the user was not in were rewritten, and a row with more cells than
 		 * the header lost them.
 		 */
-		const commitActiveCell = (typed = false): boolean => {
+		const commitActiveCell = (typed?: Event): boolean => {
 			if (!ctrl.activeCell || !ctrl.activeTextarea || !ctrl.table) return false;
 			const { row, col } = ctrl.activeCell;
 			const curRaw = ctrl.table.rows[row]?.[col] ?? "";
@@ -475,6 +479,7 @@ export class TableWidget extends WidgetType {
 			if (cellValueForEdit(curRaw) === nextVal) return false;
 			const edit = tableCellTextEdit(ctrl.raw, ctrl.table, row, col, nextVal);
 			if (!edit) return false;
+			const typedAs = typed && (ctrl.typedIn?.(typed) ?? null);
 			// The cell's place was measured in the table's text: nothing is written unless that text is what stands there.
 			const at = Math.min(ctrl.from, ctrl.view.state.doc.length);
 			if (ctrl.view.state.sliceDoc(at, at + ctrl.raw.length) !== ctrl.raw) return false;
@@ -482,7 +487,8 @@ export class TableWidget extends WidgetType {
 			try {
 				ctrl.view.dispatch({
 					changes: { from: at + edit.from, to: at + edit.to, insert: edit.insert },
-					userEvent: typed ? "input.table.typed" : "input.table",
+					userEvent: "input.table",
+					annotations: typedAs ? typedInBox.of(typedAs) : [],
 				});
 			} finally {
 				ctrl.selfDispatching = false;
@@ -872,6 +878,7 @@ export class TableWidget extends WidgetType {
 				ta.spellcheck = true;
 				const rawVal = ctrl.table.rows[clampedRow]?.[clampedCol] ?? "";
 				ta.value = cellValueForEdit(rawVal);
+				ctrl.typedIn = watchTyping(ta);
 				const align = ctrl.table.alignments[clampedCol] ?? "none";
 				if (align !== "none") ta.style.textAlign = align;
 
@@ -915,7 +922,7 @@ export class TableWidget extends WidgetType {
 
 				ta.addEventListener("input", (e) => {
 					fitTextarea(ta);
-					commitActiveCell(isTyping(e));
+					commitActiveCell(e);
 					completer.update();
 				});
 
@@ -1266,6 +1273,23 @@ export class TableWidget extends WidgetType {
 		root.__liveTableFocus = (pos, opts) => {
 			if (ctrl.readMode || !ctrl.table) return false;
 			if (pos < ctrl.from || pos > ctrl.to) return false;
+			const held = opts?.held;
+			if (held?.on === "cells") {
+				ctrl.selectedRange = held.range;
+				applyRangeClasses();
+				root.focus({ preventScroll: true });
+				return true;
+			}
+			if (held?.on === "cell") {
+				ctrl.openCell(held.row, held.col);
+				const box = ctrl.activeTextarea;
+				if (box) {
+					box.value = held.value;
+					box.setSelectionRange(held.from, held.to);
+					fitTextarea(box);
+				}
+				return true;
+			}
 			const doc = ctrl.view.state.doc;
 			const line = doc.lineAt(Math.min(pos, doc.length));
 			const localTable: MarkdownTable = {
@@ -1286,12 +1310,27 @@ export class TableWidget extends WidgetType {
 			return true;
 		};
 
-		root.__liveTableChosen = () => {
+		root.__liveMarkAll = () => {
+			if (!ctrl.table) return false;
+			const [last, was] = [{ row: ctrl.table.rows.length - 1, col: ctrl.table.alignments.length - 1 }, ctrl.selectedRange];
+			if (was && was.minRow === 0 && was.minCol === 0 && was.maxRow === last.row && was.maxCol === last.col) return false;
+			ctrl.rangeAnchor = { row: 0, col: 0 };
+			ctrl.selectedRange = normalizeTableRange(ctrl.rangeAnchor, last);
+			applyRangeClasses();
+			return true;
+		};
+
+		root.__liveHeld = () => {
+			const box = ctrl.activeTextarea;
+			if (ctrl.activeCell && box && document.activeElement === box) return { on: "cell", ...ctrl.activeCell, value: box.value, from: box.selectionStart, to: box.selectionEnd };
+			return { on: "cells", range: ctrl.selectedRange };
+		};
+
+		root.__liveChosen = () => {
 			const box = ctrl.activeTextarea;
 			if (!ctrl.activeCell || !box || !ctrl.table) return null;
 			const { row, col } = ctrl.activeCell;
 			const { value, selectionStart, selectionEnd } = box;
-			commitActiveCell();
 			const { doc } = ctrl.view.state;
 			const number = doc.lineAt(Math.min(ctrl.from, doc.length)).number + (row === 0 ? 0 : row + 1);
 			if (number > doc.lines) return null;

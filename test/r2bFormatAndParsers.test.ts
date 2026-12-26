@@ -164,6 +164,18 @@ describe("R2B: codeTokens & fencedFormat (ReDoS and CommonMark accuracy)", () =>
 		);
 		expect(replacedCrlf).toBe("```js\r\nconst x = 1;\r\n");
 	});
+
+	test("code that begins on a list item's own line is found, formatted under its mark, and ends with the item", () => {
+		const found = (md: string) => findMarkdownCodeFences(md).map(({ openLine, closeLine, rawLang, code, linePrefix }) => ({ openLine, closeLine, rawLang, code, linePrefix }));
+		const listed = "10. ```sql\n    select 1\n    ```\n11. Run it\n";
+		expect(found(listed)).toEqual([{ openLine: 1, closeLine: 3, rawLang: "sql", code: "select 1", linePrefix: "    " }]);
+		expect(replaceFencesInMarkdown(listed, findMarkdownCodeFences(listed), new Map([[1, formatFenceBodyForMarkdown("SELECT 1;\n", "    ", "\n")]]))).toBe("10. ```sql\n    SELECT 1;\n    ```\n11. Run it\n");
+		expect(found("> - ```js\n>   1\n>   ```\n> after\n")).toEqual([{ openLine: 1, closeLine: 3, rawLang: "js", code: "1", linePrefix: ">   " }]);
+		// Never closed: the item's end is its end, and the next block is one of its own.
+		expect(found("- ```js\n  1\n\nWords\n\n```sql\n2\n```\n").map(({ rawLang, closeLine }) => [rawLang, closeLine])).toEqual([["js", null], ["sql", 8]]);
+		// A mark within a sentence, or before a line of prose, begins no code.
+		expect(found("1. Use ```js here\n- `a`\n")).toEqual([]);
+	});
 });
 
 describe("R2B: bun/format & shared/format", () => {

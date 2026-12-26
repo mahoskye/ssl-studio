@@ -3,7 +3,7 @@
 // SSL (via starlims-lsp), JavaScript/TypeScript, HTML, CSS/SCSS/Less, XML/XFD,
 // JSON/JSONC, and YAML without disturbing surrounding prose or markers.
 
-import { isFenceClose, normalizeFenceLang, parseFenceOpen, scanQuotePrefix } from "./codeTokens";
+import { isFenceClose, normalizeFenceLang, parseFenceOpen, scanQuotePrefix, withoutItemMark } from "./codeTokens";
 import { canFormatNonSsl, type SqlDialect } from "./format";
 import { frontMatter } from "./frontMatter";
 
@@ -91,7 +91,7 @@ function scanLines(text: string): { text: string; from: number; to: number }[] {
 
 /** Extracts the leading blockquote + space/tab indentation before the opening fence delimiter. */
 function openingLinePrefix(line: string, quotePrefix: string): string {
-	const rest = line.slice(quotePrefix.length);
+	const rest = withoutItemMark(line).slice(quotePrefix.length);
 	const indentMatch = /^[ \t]*/.exec(rest);
 	return quotePrefix + (indentMatch ? indentMatch[0] : "");
 }
@@ -133,6 +133,8 @@ export function findMarkdownCodeFences(text: string): MarkdownCodeFence[] {
 		indent: string;
 		linePrefix: string;
 		rawLang: string;
+		/** It begins on the line of a list's item, and ends with the item when it is not closed. */
+		inItem: boolean;
 	} | null = null;
 
 	const finish = (closeIdx: number | null, implicitEndIdx?: number) => {
@@ -169,6 +171,8 @@ export function findMarkdownCodeFences(text: string): MarkdownCodeFence[] {
 			if (active.quoteDepth > 0 && scanQuotePrefix(line, active.quoteDepth).depth < active.quoteDepth) {
 				// Leaving the enclosing blockquote closes the fence before this line without consuming it.
 				finish(null, i - 1);
+			} else if (active.inItem && /^\S/.test(line.slice(scanQuotePrefix(line, active.quoteDepth).offset))) {
+				finish(null, i - 1);
 			} else if (isFenceClose(line, active.fenceChar, active.fenceLen, active.quoteDepth, active.indent)) {
 				finish(i);
 				continue;
@@ -189,6 +193,7 @@ export function findMarkdownCodeFences(text: string): MarkdownCodeFence[] {
 				indent,
 				linePrefix,
 				rawLang: open.lang,
+				inItem: withoutItemMark(line) !== line,
 			};
 		}
 	}
