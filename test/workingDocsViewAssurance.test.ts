@@ -5384,7 +5384,9 @@ describe("7. Cycle 3 Adversarial QA View Ratchets [REQ-02][REQ-07][REQ-09][REQ-1
 					},
 					async () => {
 						runCommand("generate-er-diagram");
-						await new Promise((r) => setTimeout(r, 40));
+						// Until it has written, however busy the machine is, and then what would come of it.
+						for (let i = 0; i < 400 && !erWriteCalls; i++) await new Promise((r) => setTimeout(r, 5));
+						await new Promise((r) => setTimeout(r, 20));
 						await drainResets();
 					},
 				);
@@ -5411,7 +5413,8 @@ describe("7. Cycle 3 Adversarial QA View Ratchets [REQ-02][REQ-07][REQ-09][REQ-1
 			},
 			async () => {
 				runCommand("new-plan");
-				await new Promise((r) => setTimeout(r, 40));
+				for (let i = 0; i < 400 && !planWriteCalls; i++) await new Promise((r) => setTimeout(r, 5));
+				await new Promise((r) => setTimeout(r, 20));
 				await drainResets();
 			},
 		);
