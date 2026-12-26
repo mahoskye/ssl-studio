@@ -299,14 +299,16 @@ export type GitBranchInfo = { name: string; current: boolean; upstream?: string;
 export type GitBranchesResult = { current: string; branches: GitBranchInfo[] };
 export type GitActionResult = { ok: boolean; message: string };
 /** `conflict`: the branch is in, and some files have both sides' lines, to be settled. */
+/** The sides of a file in conflict: how large each is, null where that side removed it. */
+export type GitSides = { current: number | null; incoming: number | null; folder: "current" | "incoming" | "neither" };
 export type GitMergeResult = GitActionResult & { conflict?: boolean };
-/** What a stash takes: only these files, and also those git does not follow yet. */
 /**
  * Chosen lines of a file's changes. `original` and `proposed` are the two texts they were chosen in: git's and the
  * folder's, or with `unstage` the last commit's and the one that is staged. `from` is the name the file had there.
  */
 export type StageParts = { unstage?: boolean; original: string; proposed: string; from?: string; changes: PartChange[] };
 
+/** What a stash takes: only these files, and also those git does not follow yet. */
 export type GitStashOptions = { paths?: string[]; untracked?: boolean };
 export type GitStashResult = { ok: boolean; message: string; entries?: { ref: string; message: string }[] };
 
@@ -622,6 +624,8 @@ export interface BackendApi {
 	gitDiscard(path: string): Promise<void>;
 	/** Settles a file in conflict with one side of it, whole, and stages it. A text as it was is kept in its local history first. */
 	gitTakeSide(path: string, side: "current" | "incoming"): Promise<void>;
+	/** The two sides of a file in conflict, and which of them the folder holds. Null when it is not in conflict. */
+	gitSides(path: string): Promise<GitSides | null>;
 	/** A picture's bytes, for showing it: its kind ("image/png") and the bytes in base64. */
 	image(path: string): Promise<{ type: string; base64: string }>;
 	/** Saves a binary picture (base64 payload) inside the workspace (e.g. clipboard paste or drag-and-drop into Markdown). */

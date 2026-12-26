@@ -406,16 +406,25 @@ export async function savedForCommit(repoRoot?: string): Promise<boolean> {
 	return gitWorkspaceIdentity() === startId;
 }
 
+/** What git has of a file that is in conflict and holds no marks to settle it by; undefined for any other. */
+export const conflictWithoutMarks = (path: string): GitFile | undefined => repoForPath(path)?.status?.files.find((file) => file.unstaged === "conflict" && !file.twoTexts && !isOwnRepository(file) && canonical(file.path) === canonical(path));
+
 /** Whether git has the file as one in conflict that is not staged yet. */
 export const isInConflict = (path: string): boolean => Boolean(repoForPath(path)?.status?.files.some((file) => file.unstaged === "conflict" && canonical(file.path) === canonical(path)));
 
 /**
  * Opens a file in conflict where the first of git's marks is, ready to be settled. One that git put no marks in (a
- * spreadsheet, a file one side removed) has nothing in it that says so: there the question is which side it is to be.
+ * spreadsheet, a file one side removed) has nothing in it that says so. The page of one that is no text says it and
+ * offers both sides (FileView); of any other the question is which side it is to be.
  */
 export async function openConflict(path: string): Promise<void> {
 	const file = repoForPath(path)?.status?.files.find((each) => each.unstaged === "conflict" && canonical(each.path) === canonical(path));
-	if (file && !file.twoTexts && !isOwnRepository(file)) return chooseSide(file);
+	if (file && !file.twoTexts && !isOwnRepository(file)) {
+		const startId = gitWorkspaceIdentity();
+		const inFolder = await backend.read(path).catch(() => null);
+		if (gitWorkspaceIdentity() !== startId) return;
+		return inFolder?.binary ? void (await openFile(path, { keep: true })) : chooseSide(file);
+	}
 	const open = documents.get(canonical(path));
 	const text = open && !open.binary && !open.model.isDisposed() ? open.model.getValue() : await backend.read(path).then((file) => (file.binary ? "" : file.text), () => "");
 	const line = text.split(/\r?\n/).findIndex((each) => /^<{7}(?: |$)/.test(each)) + 1;

@@ -1875,6 +1875,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				guard();
 				await host.trash(full);
 			}),
+		gitSides: async (path) => {
+			const { git, full } = await resolveGitForPath(need(), path);
+			return git.sides(full);
+		},
 		gitTakeSide: (path, side) => writtenOver(path, "settle a conflict", (git, full, _followed, guard) => git.takeSide(full, side, guard)),
 		trash: async (path) => {
 			const ws = need();

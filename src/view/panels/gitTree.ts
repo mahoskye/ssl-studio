@@ -308,6 +308,20 @@ export function parseStoredGraphOpen(raw: string | null | undefined): boolean {
 	return raw !== "false";
 }
 
+/** The least the Graph is dragged to: its heading and two commits. */
+export const GRAPH_MIN_H = 96;
+/** What stays for the branch, the message box and some changes above it, however far it is dragged. */
+const ABOVE_GRAPH = 260;
+
+/** The Graph's height as it was kept; null when it was never dragged. */
+export function graphHeightFrom(raw: string | null | undefined): number | null {
+	const height = raw?.trim() ? Number(raw) : Number.NaN;
+	return Number.isFinite(height) ? Math.max(GRAPH_MIN_H, height) : null;
+}
+
+/** Its height once its upper border is dragged `down` pixels, in a panel that is `room` high. */
+export const nextGraphHeight = (now: number, down: number, room: number): number => Math.round(Math.max(GRAPH_MIN_H, Math.min(Math.max(GRAPH_MIN_H, room - ABOVE_GRAPH), now - down)));
+
 /** Resolves the ticket key queried by Ticket commits for `active` vs `file` scope (KNOB-07). */
 export function resolveTicketCommitKey(scope: "active" | "file", activeTicket: string, fileTicket: string): string {
 	return scope === "file" ? fileTicket || activeTicket : activeTicket || fileTicket;

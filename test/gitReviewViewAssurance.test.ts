@@ -1149,9 +1149,9 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 		);
 	});
 
-	test("[REQ-26] a merge goes first to what is settled in its text, and asks of a file without marks which side it is to be", async () => {
+	test("[REQ-26] a merge goes first to what is settled in its text, and asks of a file without marks which side it is to be, where that has no page that offers both", async () => {
 		const both = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> pipettes\n";
-		const left = new Map<string, object>([["/ws/scan.bin", {}], ["/ws/Due.ssl", { twoTexts: true }]]);
+		const left = new Map<string, object>([["/ws/Gone.ssl", { gone: "here" }], ["/ws/scan.bin", {}], ["/ws/Due.ssl", { twoTexts: true }]]);
 		const taken: unknown[] = [];
 		await withMockBackendWs(
 			async (method, args) => {
@@ -1162,7 +1162,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				return null;
 			},
 			async () => {
-				const { openFirstConflict, refreshGit } = await import("../src/view/git");
+				const { conflictWithoutMarks, openFirstConflict, refreshGit } = await import("../src/view/git");
 				setState((s) => {
 					s.workspace = { id: "ws-sides", root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
 				});
@@ -1179,10 +1179,17 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				await refreshGit();
 				flush();
 				await openFirstConflict("/ws");
-				expect([offered.title, offered.placeholder]).toEqual(["scan.bin", "Changed on both sides, and git cannot put the two together."]);
-				expect(taken).toEqual([["/ws/scan.bin", "incoming"]]);
+				expect([offered.title, offered.placeholder]).toEqual(["Gone.ssl", "Removed here, and changed in what is merged."]);
+				expect(taken).toEqual([["/ws/Gone.ssl", "incoming"]]);
 				flush();
-				expect(snapshot(state).messages.at(-1)!.text).toBe("scan.bin is taken as the other branch has it, and staged.");
+				expect(snapshot(state).messages.at(-1)!.text).toBe("Gone.ssl is taken as the other branch has it, and staged.");
+				// The next one is no text: its page says so and offers both, and no question lies over it.
+				expect(snapshot(state).groups[0]!.active).toBe("/ws/scan.bin");
+				expect(conflictWithoutMarks("/ws/scan.bin")).toBeDefined();
+				expect(conflictWithoutMarks("/ws/Due.ssl")).toBeUndefined();
+				await openFirstConflict("/ws");
+				expect(taken).toHaveLength(1);
+				closeTab("/ws/scan.bin");
 				closeTab("/ws/Due.ssl");
 				setState((s) => {
 					s.workspace = null;
@@ -1217,7 +1224,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 			async () => {
 				const { gitCreateBranchForRepo } = await import("../src/view/commands");
 				const { refreshGit, savedForCommit, stageSettled } = await import("../src/view/git");
-				const { takeSide } = await import("../src/view/editor/conflictMarks");
+				const { afterLastConflict, takeSide } = await import("../src/view/editor/conflictMarks");
 				const { markdownMode, setTableTextMode, tableTextMode } = await import("../src/view/state");
 				setState((s) => {
 					s.workspace = ws;
@@ -1266,6 +1273,24 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				expect(disk).toBe("head\ntheirs\n");
 				expect(staged).toBe(true);
 				flush();
+				// Said of the file in front, and gone with it: of a merge of six files six such words stood over the work.
+				staged = false;
+				await refreshGit();
+				flush();
+				await afterLastConflict("/ws/settings.csv");
+				flush();
+				const notice = snapshot(state).messages.at(-1)!;
+				expect([notice.text, notice.now!()]).toEqual(["No conflict is left in settings.csv.", "No conflict is left in settings.csv."]);
+				await openFile("/ws/next.ssl", { keep: true });
+				flush();
+				expect(notice.now!()).toBeNull();
+				closeTab("/ws/next.ssl");
+				flush();
+				expect(notice.now!()).not.toBeNull();
+				staged = true;
+				await refreshGit();
+				flush();
+				expect(notice.now!()).toBeNull();
 				// Settled, and still in front: the page is not turned under the hand.
 				expect(tableTextMode("/ws/settings.csv")).toBe(true);
 				expect(typeof takeSide).toBe("function");

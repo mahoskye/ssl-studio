@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { Subprocess } from "bun";
 import { hasConflictMarks, namesSaid, parseStatus, stashName, type GitFile, type GitStatus } from "../shared/gitStatus";
 import { commits, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RemoteOptions } from "../shared/gitRemote";
-import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeResult, GitStashOptions, GitStashResult, StageParts, TicketGitCommit } from "../shared/protocol";
+import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeResult, GitSides, GitStashOptions, GitStashResult, StageParts, TicketGitCommit } from "../shared/protocol";
 import { sameLines, turned, withChanges } from "../shared/stageParts";
 import { decode, encode, encodingOf, looksBinary, type Encoding } from "./encoding";
 
@@ -1383,6 +1383,19 @@ export class Git {
 		await this.done(["add", "--", name], { guard });
 	}
 
+	/** Both sides of a file in conflict, for one that has no marks in it to say so. Null when it is not in conflict. */
+	async sides(path: string): Promise<GitSides | null> {
+		if (!(await this.repository())) return null;
+		const name = await this.here(path);
+		const held = new Map((await this.done(["ls-files", "-u", "-z", "--", name])).split("\0").filter(Boolean).map((each) => each.split("\t")[0]!.split(" ")).map(([, id, stage]) => [stage!, id!]));
+		if (!held.size) return null;
+		const size = async (id?: string) => (id ? Number(await this.done(["cat-file", "-s", id])) : null);
+		// As git would store it: its line ends may differ from those in the folder.
+		const there = existsSync(path) ? (await this.done(["hash-object", "--", name])).trim() : undefined;
+		const folder = there === held.get("2") ? "current" : there === held.get("3") ? "incoming" : "neither";
+		return { current: await size(held.get("2")), incoming: await size(held.get("3")), folder };
+	}
+
 	/** Single-line Git blame attribution (`git blame -L line,line --porcelain -- <rel>`). Null outside a repo or on untracked files. */
 	async blameLine(path: string, line: number): Promise<GitBlameLine | null> {
 		const lineNum = Math.floor(Number(line));
@@ -1506,7 +1519,7 @@ export class Git {
 			const open = [...new Set(await this.pathsSaid(["diff", "--name-only", "--diff-filter=U", "-z"]))];
 			const left = open.filter((path) => !path.startsWith(this.prefix));
 			const above = left.length ? ` ${namesSaid(left)} ${left.length === 1 ? "is" : "are"} above the folder that is open: open the whole repository for ${left.length === 1 ? "it" : "them"}.` : "";
-			return { ok: false, conflict: true, message: `${clean} is merged into ${here}, except for ${open.length === 1 ? "one file" : `${open.length} files`} that both sides changed. Settle ${open.length === 1 ? "it" : "them"}, then commit.${above}` };
+			return { ok: false, conflict: true, message: `${clean} is merged into ${here}, and ${open.length === 1 ? `${namesSaid(open)} is` : `${open.length} files are`} in conflict. Settle ${open.length === 1 ? "it" : "them"}, then commit.${above}` };
 		}
 		return { ok: false, message: /would be overwritten by merge/.test(said) ? `${clean} was not merged: it changes files that have changes here not committed yet. Commit or stash them first.` : `${clean} was not merged. git said: ${said}` };
 	}
