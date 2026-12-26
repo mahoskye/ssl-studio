@@ -2,6 +2,7 @@
 // The same API travels over Electrobun's RPC in the app and over a WebSocket
 // in the browser host (src/bun/web.ts); src/bun/backend.ts implements it.
 
+import type { FilesSince } from "./filesSince";
 import type {
 	AgentCustomizationsSnapshot,
 	AgentMode,
@@ -298,9 +299,9 @@ export type GitBlameLine = { sha: string; shortSha: string; author: string; date
 export type GitBranchInfo = { name: string; current: boolean; upstream?: string; lastSubject?: string };
 export type GitBranchesResult = { current: string; branches: GitBranchInfo[] };
 export type GitActionResult = { ok: boolean; message: string };
-/** `conflict`: the branch is in, and some files have both sides' lines, to be settled. */
 /** The sides of a file in conflict: how large each is, null where that side removed it. */
 export type GitSides = { current: number | null; incoming: number | null; folder: "current" | "incoming" | "neither" };
+/** `conflict`: the branch is in, and some files have both sides' lines, to be settled. */
 export type GitMergeResult = GitActionResult & { conflict?: boolean };
 /**
  * Chosen lines of a file's changes. `original` and `proposed` are the two texts they were chosen in: git's and the
@@ -582,6 +583,8 @@ export interface BackendApi {
 	gitTags(repoRoot?: string): Promise<{ name: string; sha: string; time: number }[]>;
 	/** Short/full HEAD commit SHA for audit manifests (null outside git or unborn HEAD). */
 	gitHeadSha(repoRoot?: string): Promise<string | null>;
+	/** What changed between a tag, a branch or a commit and the last commit here. Refused with a word where there is no such thing. */
+	gitFilesSince(ref: string, repoRoot?: string): Promise<FilesSince>;
 	/** Local Git commits in `from..to` range with changed file statuses (ADR 0022). */
 	gitRangeLog(from: string, to?: string, limit?: number, repoRoot?: string): Promise<TicketGitCommit[]>;
 	/** Before (`sha~1`) and after (`sha`) file text for a single Git commit diff. */

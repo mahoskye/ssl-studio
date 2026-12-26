@@ -44,6 +44,7 @@ import { askAbout, attachFileToAgent } from "./agent/Agent";
 import { startTidy } from "./agent/tidy";
 import { isDebugSessionActive, isDebugSteppingActive } from "./debug/store";
 import { lineChanges } from "../shared/lineDiff";
+import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
 import { defaultLayout, type DocFile, type Settings, type SettingsPatch } from "../shared/protocol";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
@@ -687,6 +688,7 @@ export const commands: Command[] = [
 	{ id: "git-switch-branch", label: "Git: Switch Branch…", detail: "Switch to another local Git branch", run: () => void gitSwitchBranchCommand() },
 	{ id: "git-create-branch", label: "Git: Create Branch…", detail: "Make a branch where the folder stands now, and switch to it", run: () => void gitCreateBranchForRepo() },
 	{ id: "git-merge-branch", label: "Git: Merge Branch…", detail: "Bring another local branch into this one", run: () => void gitMergeBranchForRepo() },
+	{ id: "git-files-since", label: "Git: Files Changed Since…", detail: "List what changed since a tag, branch or commit, with the tickets of its commits: to compare, for a turnover or a changelog", run: () => void gitFilesSinceCommand() },
 	{ id: "git-abort-merge", label: "Git: Abort Merge…", detail: "Give up a merge that is not finished, and put the files back", run: () => void gitAbortMergeForRepo() },
 	{ id: "git-stage-selected", label: "Git: Stage Selected Ranges", detail: "Put the selected lines, or the change the cursor is in, into the next commit", run: () => void stagePartCommand(false) },
 	{ id: "git-unstage-selected", label: "Git: Unstage Selected Ranges", detail: "Take the selected lines of a staged change, or the one the cursor is in, out of the next commit", run: () => void stagePartCommand(true) },
@@ -3020,6 +3022,83 @@ export async function gitMergeBranchForRepo(explicitRepoRoot?: string) {
 		showWorkspacePanel("git");
 		await openFirstConflict(target.root);
 	}
+}
+
+/**
+ * Lists the files that changed since a tag, a branch or a commit, with the tickets their commits name, in a table that
+ * is saved where the user says (ADR 0087).
+ */
+export async function gitFilesSinceCommand(explicitRepoRoot?: string) {
+	const [{ gitWorkspaceIdentity, repoForPath }, { filesCsv, filesWithTickets, ticketsNamed }, { createFileWithText, docs }] = await Promise.all([import("./git"), import("../shared/filesSince"), import("./project")]);
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const target = await resolveGitCommandRepo("List the Files Changed", explicitRepoRoot, true);
+	if (!target || isStale()) return;
+	const [tags, branches, recent] = await Promise.all([backend.gitTags(target.root).catch(() => []), backend.gitBranches(target.root).catch(() => null), backend.gitRecentLog(50, target.root).catch(() => [])]);
+	if (isStale()) return;
+	if (!recent.length) return notify("There is no commit here yet to compare with.");
+	type Since = { ref: string; name: string };
+	const day = (time: number) => localDay(new Date(time));
+	const picked = await quickPick<Since>({
+		title: `${target.name ? `${target.name} — ` : ""}Files changed since`,
+		placeholder: "Which tag, branch or commit?",
+		items: [
+			...tags.map((tag) => ({ label: tag.name, value: { ref: `refs/tags/${tag.name}`, name: tag.name }, icon: "tag" as const, description: day(tag.time) })),
+			...(branches?.branches ?? []).filter((branch) => !branch.current).map((branch, at) => ({ label: branch.name, value: { ref: `refs/heads/${branch.name}`, name: branch.name }, icon: "git-branch" as const, description: branch.lastSubject, divide: at === 0 && tags.length > 0 })),
+			// The last commit itself has nothing after it.
+			...recent.slice(1).map((commit, at) => ({ label: commit.subject, value: { ref: commit.sha, name: commit.shortSha }, icon: "git-commit" as const, description: `${commit.shortSha} · ${day(commit.time)}`, divide: at === 0 })),
+		],
+	});
+	if (!picked || isStale()) return;
+	const since = await backend.gitFilesSince(picked.ref, target.root).catch((e: any) => void notify(`The files are not listed: ${String(e?.message ?? e)}`, "error"));
+	if (!since || isStale()) return;
+	if (!since.files.length) return notify(`No file has changed since ${picked.name}.`);
+	const known = docs().flatMap((doc) => (doc.ticket ? [doc.ticket] : []));
+	let files = filesWithTickets(since, known);
+	const ends = files.filter((file) => file.endsOnly).length;
+	if (ends) {
+		const OUT = "Leave out";
+		const MARK = "Keep and mark";
+		const what = ends === files.length ? "All of them differ" : ends === 1 ? "One of them differs" : `${ends} of them differ`;
+		const answer = await choose(`${files.length} ${files.length === 1 ? "file has" : "files have"} changed since ${picked.name}. ${what} only in line ends or blanks at line ends.`, [OUT, MARK]);
+		if (!answer || isStale()) return;
+		if (answer === OUT) files = files.filter((file) => !file.endsOnly);
+		if (!files.length) return;
+	}
+	let where = `changed-since-${picked.name.replace(/[^\w.-]+/g, "-")}.csv`;
+	let path: string;
+	for (;;) {
+		const said = (await ask("Save the list as (a path in the project)", where))?.trim();
+		if (!said || isStale()) return;
+		where = /\.(?:csv|tsv)$/i.test(said) ? said : `${said}.csv`;
+		path = canonical(isInsideWorkspace(where) ? where : joinPath(target.root ?? state.workspace!.root, ...where.split(/[\\/]/)));
+		try {
+			if (await createFileWithText(path, filesCsv(files))) break;
+			if (isStale()) return;
+			notify(`${where} was not written: its folder is read-only.`, "error");
+		} catch (e: any) {
+			if (isStale()) return;
+			notify(`${where} was not written: ${String(e?.message ?? e)}`, "error");
+		}
+	}
+	setState((s) => {
+		s.treeVersion += 1;
+	});
+	await openFile(path, { keep: true });
+	const listed = new Set(files.map((file) => file.path));
+	const commits = since.commits.filter((commit) => commit.files.some((file) => file.inWorkspace !== false && listed.has(file.path)));
+	const unnamed = commits.filter((commit) => !ticketsNamed(commit.subject, known).length).length;
+	const open = repoForPath(target.root ?? path)?.status?.files.filter((file) => canonical(file.path) !== path).length ?? 0;
+	notify(
+		[
+			`${files.length} ${files.length === 1 ? "file" : "files"} changed since ${picked.name}, in ${commits.length} ${commits.length === 1 ? "commit" : "commits"}.`,
+			unnamed ? `${unnamed} ${unnamed === 1 ? "commit names" : "commits name"} no ticket: the Note column says which.` : "",
+			since.notHere ? `${picked.name} has ${since.notHere} ${since.notHere === 1 ? "commit" : "commits"} that ${since.notHere === 1 ? "is" : "are"} not here: what they changed is not in the list.` : "",
+			open ? "Changes that are not committed yet are not in it." : "",
+		]
+			.filter(Boolean)
+			.join(" "),
+	);
 }
 
 export async function gitAbortMergeForRepo(explicitRepoRoot?: string) {

@@ -1302,6 +1302,7 @@ export function GitPanel() {
 				: { label: "Abort Merge…", ...locked, run: async () => void (await import("../commands")).gitAbortMergeForRepo(root || undefined) },
 			{ label: "Stash…", disabled: ro, why: ro ? "Read-only workspace folder" : undefined, run: () => void runGitStash(currentRepoRoot() || undefined) },
 			{ label: "Show Line Commit & Ticket (Blame)", run: () => void runGitCmd("git-blame-line") },
+			{ label: "Files Changed Since…", run: async () => void (await import("../commands")).gitFilesSinceCommand(root || undefined) },
 			"separator",
 			...(multiRepo() ? [{ label: "Show Repositories", checked: reposOpen(), run: toggleReposOpen }] : []),
 			{ label: "View as Tree", checked: treeView(), run: toggleViewMode },

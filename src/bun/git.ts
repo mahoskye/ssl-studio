@@ -8,6 +8,7 @@ import type { Subprocess } from "bun";
 import { hasConflictMarks, namesSaid, parseStatus, stashName, type GitFile, type GitStatus } from "../shared/gitStatus";
 import { commits, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RemoteOptions } from "../shared/gitRemote";
 import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeResult, GitSides, GitStashOptions, GitStashResult, StageParts, TicketGitCommit } from "../shared/protocol";
+import type { FilesSince } from "../shared/filesSince";
 import { sameLines, turned, withChanges } from "../shared/stageParts";
 import { decode, encode, encodingOf, looksBinary, type Encoding } from "./encoding";
 
@@ -1232,6 +1233,40 @@ export class Git {
 		]);
 		if (ran.code !== 0) return [];
 		return parseCommitLogZ(text(ran.out), this.prefix, false);
+	}
+
+	/**
+	 * The files that differ between a tag, a branch or a commit and the last commit here, and the commits in between with
+	 * their whole messages. Where the other side has gone on by itself, it is what changed here since the two parted: what
+	 * was done over there is not undone here. A merge counts for what it settled itself, not for all it brought in.
+	 */
+	async filesSince(ref: string): Promise<FilesSince> {
+		if (!(await this.repository())) throw new Error("This folder is not in a git repository.");
+		const clean = ref.trim();
+		const found = clean && !clean.startsWith("-") ? await this.run(["rev-parse", "--verify", "--quiet", "--end-of-options", `${clean}^{commit}`]) : null;
+		if (!found || found.code !== 0) throw new Error(`git knows no tag, branch or commit ${clean || "without a name"} here.`);
+		const from = text(found.out).trim();
+		const parted = await this.run(["merge-base", from, "HEAD"]);
+		if (parted.code !== 0) throw new Error(`${clean} and what is here have no commit in common.`);
+		const base = text(parted.out).trim();
+		const plain = ["-c", "core.quotePath=false"];
+		const between = ["--no-renames", "--no-ext-diff", "-z", base, "HEAD", "--", "."];
+		const changed = parseNameStatusZ(await this.done([...plain, "diff", "--name-status", ...between]));
+		// With the ends of lines left out of it, a file that differs in nothing else has no line to count.
+		const counted = (await this.done([...plain, "diff", "--numstat", "--ignore-space-at-eol", ...between])).split("\0").map((each) => each.split("\t"));
+		const more = new Set(counted.filter(([added, gone]) => added !== "0" || gone !== "0").map((each) => each.slice(2).join("\t")));
+		const here = (path: string) => (this.prefix && path.startsWith(this.prefix) ? path.slice(this.prefix.length) : path);
+		// Every commit's own changes, and of a merge what it has from none of its parents.
+		const log = await this.done([...plain, "log", "-c", "--no-renames", "--format=%x1e%H%x1f%h%x1f%ct%x1f%an%x1f%B", "--name-status", "-z", `${from}..HEAD`, "--"]);
+		// One that is new and empty has no line to count either, and one whose mode alone changed is changed.
+		const modified = changed.filter(({ status }) => status === "M").map(({ path }) => path);
+		const modes = modified.some((path) => !more.has(path)) ? text((await this.run([...plain, "diff", "--summary", ...between])).out) : "";
+		return {
+			files: changed.map(({ status, path }) => ({ path: here(path), change: status === "A" ? "added" : status === "D" ? "deleted" : "changed" })),
+			endsOnly: modified.filter((path) => !more.has(path) && !modes.includes(` ${path}`)).map(here),
+			commits: parseCommitLogZ(log, this.prefix, false),
+			notHere: Number(await this.done(["rev-list", "--count", `HEAD..${from}`])) || 0,
+		};
 	}
 
 	/** Paths as git is given them, a hundred to a command: a command line is only so long, on Windows shortest of all. */

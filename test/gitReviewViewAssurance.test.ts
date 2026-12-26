@@ -581,7 +581,7 @@ const {
 	commit,
 } = await import("../src/view/git");
 const { closeReview, openComparison, openReview, otherFileInFront, renderMarkdownBlockHtml, resolveReviewTargetPath, review, reviewNow, ReviewView } = await import("../src/view/editor/Review");
-const { gitRemoteForRepo, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
+const { gitRemoteForRepo, gitFilesSinceCommand, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { useGitMarks } = await import("../src/view/editor/gitMarks");
 const gitPanelMod = await import("../src/view/panels/Git");
 const { commitShortcutLabel, GitPanel, gitPanelStateForTest, repoMultiSelectLabel, startAmend, undoLastCommit } = gitPanelMod;
@@ -3203,6 +3203,50 @@ describe("a change that is shown follows what git has of the file", () => {
 			await stageSelection(false, { first: 2, last: 3, empty: false });
 			expect(calls).toEqual([["/follow/a.ssl", { original: at.head, proposed: at.disk, changes: [{ from: 3, fromEnd: 4, to: 3, toEnd: 4 }] }]]);
 		});
+	});
+});
+
+describe("the files changed since a tag", () => {
+	test("[REQ-29] are saved where the user says, without those that differ in line ends alone when that is chosen, and nothing is written over", async () => {
+		const written: unknown[][] = [];
+		const asked: string[] = [];
+		const commit = (sha: string, subject: string, path: string) => ({ sha, shortSha: sha, time: 1, author: "T", subject, files: [{ status: "M", path, inWorkspace: true }] });
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+				if (method === "gitTags") return [{ name: "v4.2", sha: "aaaaaaa", time: 1 }];
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }] };
+				if (method === "gitRecentLog") return [{ ...commit("bbbbbbb", "last", "a"), refs: [], parents: [] }];
+				if (method === "gitFilesSince") return { files: [{ path: "src/Due.ssl", change: "changed" }, { path: "src/Ends.ssl", change: "changed" }], endsOnly: ["src/Ends.ssl"], commits: [commit("ccccccc", "MET-1: Due", "src/Due.ssl"), commit("ddddddd", "Tidy", "src/Ends.ssl")], notHere: 0 };
+				if (method === "create" && String(args[0]).endsWith("there.csv")) throw new Error("there.csv is there already.");
+				if (method === "write") return written.push(args.slice(0, 2)), { mtime: 2 };
+				if (method === "read") return { text: "File,Change,Tickets\n", encoding: "utf-8", binary: false, size: 20, mtime: 1 };
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return null;
+			},
+			async () => {
+				resetViewTestState();
+				setState((s) => {
+					s.workspace = { id: "ws-since", root: "/since", name: "Since", folders: [{ path: "/since", name: "Since", primary: true }] };
+				});
+				flush();
+				await refreshGit();
+				flush();
+				let offered: any;
+				quickPickHandler = async (opts) => ((offered = opts.items), opts.items[0].value);
+				chooseHandler = async (text) => (asked.push(text), "Leave out");
+				const names = ["there.csv", "turnover"];
+				askHandler = async () => names.shift() ?? null;
+				await gitFilesSinceCommand("/since");
+				flush();
+				expect(offered.map((item: any) => item.value.ref)).toEqual(["refs/tags/v4.2"]);
+				expect(asked).toEqual(["2 files have changed since v4.2. One of them differs only in line ends or blanks at line ends."]);
+				expect(written).toEqual([["/since/turnover.csv", "File,Change,Tickets\nsrc/Due.ssl,CHANGED,MET-1\n"]]);
+				expect(activePath()).toBe("/since/turnover.csv");
+				expect(snapshot(state).messages.at(-1)!.text).toBe("1 file changed since v4.2, in 1 commit.");
+				closeTab("/since/turnover.csv");
+			},
+		);
 	});
 });
 

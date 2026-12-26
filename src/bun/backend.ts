@@ -1705,6 +1705,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.headSha();
 		},
+		gitFilesSince: async (ref, repoRoot) => {
+			need();
+			const { git } = await resolveRepoTarget(repoRoot);
+			return git.filesSince(ref);
+		},
 		gitRangeLog: async (from, to, limit, repoRoot) => {
 			if (disposed || !workspace || workspace.closed) return [];
 			const { git } = await resolveRepoTarget(repoRoot);
