@@ -413,7 +413,7 @@ describe("LSP Multi-Root Initialization, Scoped SSL Settings & Rename Read-Only 
 							},
 						}),
 					);
-					await Bun.sleep(15);
+					for (let i = 0; i < 200 && !sentLsp.some((m) => m.id === 99); i++) await Bun.sleep(25);
 
 					const cfgReply = sentLsp.filter((m) => m.id === 99).at(-1);
 					expect(cfgReply).toBeDefined();
@@ -2583,7 +2583,9 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-1, C3-2, C3-6, C3-7, C3-8, C3
 					});
 					flush();
 					dbg.syncDebugWorkspace(st.canonical(rootA), rootA, false, rootA);
-					await Bun.sleep(25);
+					// What was kept of both folders is sent first: it is not to be counted below.
+					for (let i = 0; i < 200 && !pushedBpPaths.includes(fileB); i++) await Bun.sleep(25);
+					expect(pushedBpPaths).toContain(fileB);
 					seedTransientBState();
 					pushedBpPaths.length = 0;
 
