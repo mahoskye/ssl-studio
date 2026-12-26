@@ -15,7 +15,7 @@ import { diagnostics as lspDiagnostics, session as lspSession } from "../lsp/ses
 import { analyzeStrictly } from "../lsp/strict";
 import { mend } from "./mend";
 import { runDataSource, scriptCallName } from "../../shared/callPath";
-import { changes, keep, mark, restoreChanges, see, undo } from "./editorTools";
+import { changes, keep, mark, newProblems, restoreChanges, see, seeProblem, undo, type AgentChange } from "./editorTools";
 import { review, openReview, problemsOf, refreshSslProposalChecks, type Check, type Problem } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import {
@@ -458,9 +458,9 @@ export function buildExportThreadItems(
 		...(!decisionRo
 			? [
 					{
-						label: "Save as Decision ADR (docs/knowledge/decisions/)",
+						label: "Save as Decision",
 						value: "decision" as const,
-						detail: "Create a numbered architecture/design Decision",
+						detail: "Create a numbered decision where the project keeps them",
 						icon: "lightbulb" as const,
 					},
 				]
@@ -2494,6 +2494,7 @@ function ChangedFiles(props: { leave: () => void }) {
 					<div class="agent-change">
 						<strong>{list().length} files changed</strong>
 						<Counts of={total()} />
+						<NewProblems of={list()} />
 						<button type="button" class="primary" disabled={isBusy()} title="Keep every change" onClick={press(() => keep())}>Keep</button>
 						<button type="button" disabled={isBusy()} title="Put every file back as it was" onClick={press(() => undo())}>Undo</button>
 					</div>
@@ -2505,6 +2506,7 @@ function ChangedFiles(props: { leave: () => void }) {
 								<button type="button" class="link agent-change-name" title={`See what changed in ${relativeInWorkspace(change.path)}`} onClick={() => see(change.path)}>{name(change.path)}</button>
 								<Show when={change.before === null}><span class="agent-change-new">new</span></Show>
 								<Counts of={change} />
+								<NewProblems of={[change]} />
 								<button type="button" class={{ primary: list().length === 1 }} disabled={isBusy()} aria-label={`Keep the change in ${baseName(change.path)}`} onClick={press(() => keep([change.path]))}>Keep</button>
 								<button type="button" disabled={isBusy()} aria-label={`Undo the change in ${baseName(change.path)}`} onClick={press(() => undo([change.path]))}>Undo</button>
 							</li>
@@ -2512,6 +2514,26 @@ function ChangedFiles(props: { leave: () => void }) {
 					</For>
 				</ul>
 			</section>
+		</Show>
+	);
+}
+
+/** How many problems the language server finds in these files that were not there before the agent, and the way to the first. */
+function NewProblems(props: { of: readonly AgentChange[] }) {
+	const withSome = createMemo(() => props.of.map((change) => ({ change, found: newProblems(change) })).filter((each) => each.found.length));
+	const many = () => withSome().reduce((sum, each) => sum + each.found.length, 0);
+	const words = () => `${many()} new ${many() === 1 ? "problem" : "problems"}`;
+	return (
+		<Show when={many()}>
+			<button
+				type="button"
+				class={["link agent-change-problems", { error: withSome().some((each) => each.found[0]!.severity === 1) }]}
+				aria-label={props.of.length === 1 ? `${words()} in ${baseName(props.of[0]!.path)}` : `${words()} in the changed files`}
+				title={`${words()} since the agent's change:\n${withSome().flatMap((each) => each.found.map((d) => `${baseName(each.change.path)}:${d.line} ${d.message}`)).slice(0, 5).join("\n")}`}
+				onClick={() => void seeProblem(withSome()[0]!.change)}
+			>
+				<Icon name={withSome().some((each) => each.found[0]!.severity === 1) ? "error" : "warning"} /> {many()}
+			</button>
 		</Show>
 	);
 }

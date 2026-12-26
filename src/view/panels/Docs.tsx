@@ -13,7 +13,7 @@ import { localDay } from "../../shared/dates";
 import { docChecks, type DocCheck } from "../../shared/docChecks";
 import { aggregateDocIssues, applyMultiSelectClick, hasAnyDocIssue, type DocIssueSummary } from "../../shared/docSelection";
 import { addToFrontMatterList, frontMatter, frontMatterRefusal, one, withFrontMatter } from "../../shared/frontMatter";
-import { CATALOG_AREAS, DOC_FOLDERS, docMatches, docsExportCapabilities, isActiveWorkDoc, isBlocked, isCatalog, KNOWLEDGE, progress, progressShort, projectDocLabel, registryTitle, rowTally, SCHEMAS, STATE_FILE, toneOf } from "../../shared/projectDocs";
+import { CATALOG_AREAS, DOC_FOLDERS, docMatches, docsExportCapabilities, homeOfRegistries, isActiveWorkDoc, isBlocked, isCatalog, KNOWLEDGE, progress, progressShort, projectDocLabel, registryTitle, rowTally, SCHEMAS, STATE_FILE, toneOf } from "../../shared/projectDocs";
 import { normalizeTag, tagSearchPattern, workspaceTags } from "../../shared/tags";
 import { descendantTickets, ticketWork } from "../../shared/workContext";
 import { docs, docsError, docsLoading, newDoc, newDocIn, newFolderIn, setUpProject, statusesFor } from "../project";
@@ -1444,7 +1444,7 @@ async function headMenu(section: DocSection, title: string, at: Point) {
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
 	if (!project || !root) return;
-	const folder = sectionFolder(section, project);
+	const folder = folderOf(section) ?? sectionFolder(section, project);
 	const hasDoneTickets = section === "work" && hasArchivableDoneTickets(docs());
 	const sectionDir = joinPath(root, ...folderParts(folder));
 	const entries = isDocTargetReadOnly(sectionDir)
@@ -1490,7 +1490,7 @@ async function headMenu(section: DocSection, title: string, at: Point) {
  * The folder a list is, as its heading and its menu say it: with no "." in it, and nothing for the project's own
  * folder, which a docs folder set to "." is.
  */
-const folderOf = (section: DocSection) => (state.project ? sectionFolder(section, state.project) : undefined);
+const folderOf = (section: DocSection) => (state.project ? ((section === "registries" ? homeOfRegistries(docs()) : undefined) ?? sectionFolder(section, state.project)) : undefined);
 
 /** A group's heading, with the folder it is in. */
 const Head = (props: { title: string; folder?: string }) => (
@@ -1742,10 +1742,12 @@ function Schema(props: { files: DocFile[]; empty?: string; filtered?: boolean })
 /** The registries: each with how far it is. */
 function Registries(props: { files: DocFile[]; empty?: string; filtered?: boolean }) {
 	const files = () => props.files.filter((d) => d.group === "registries");
+	/** All of them in one folder of the project's own: the heading says it, and no row has to. */
+	const home = () => homeOfRegistries(docs());
 	return (
 		<RowGroup fold="docs:registries" label="Registries" onMenu={(at) => void headMenu("registries", "Registries", at)} open={props.filtered} count={files().filter((d) => !isCatalog(d)).length} head={<Head title="Registries" folder={folderOf("registries")} />} rows={files().length > 0} empty={<Show when={props.empty}><p class="hint">{props.empty}</p></Show>}>
 			<For each={files().filter((d) => !isCatalog(d))} keyed={(file) => file.path}>
-				{(file) => <ItemRow file={{ ...file(), title: `${file().outside ? `${file().outside}/` : ""}${registryTitle(file().name)}` }} note={progress(file())} short={progressShort(file())} />}
+				{(file) => <ItemRow file={{ ...file(), title: `${file().outside && file().outside !== home() ? `${file().outside}/` : ""}${registryTitle(file().name)}` }} note={progress(file())} short={progressShort(file())} />}
 			</For>
 			<For each={files().filter(isCatalog)} keyed={(catalog) => catalog.path}>
 				{(catalog) => <ItemRow file={catalog()} />}

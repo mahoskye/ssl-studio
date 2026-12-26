@@ -37,6 +37,26 @@ export async function afterLastConflict(path: string) {
 	notify(said, "info", { label: "Save and stage", run: () => void stageSettled(path) }, () => (isInConflict(path) && activePath() === path ? said : null));
 }
 
+/** Says to the editors that the words over the conflicts are to be asked for again. */
+const lensesDue = new monaco.Emitter<monaco.languages.CodeLensProvider>();
+const lenses: monaco.languages.CodeLensProvider = {
+	onDidChange: lensesDue.event,
+	provideCodeLenses(model) {
+		if (model.uri.scheme !== "file") return null;
+		const lenses = conflictsOf(model).flatMap(({ start, current, incoming, unclear }) => {
+			if (unclear) return [];
+			const range = new monaco.Range(start, 1, start, 1);
+			const lens = (side: Side, title: string, tooltip: string) => ({ range, command: { id: TAKE, title, tooltip, arguments: [model.uri.toString(), start, side] } });
+			return [
+				lens("current", "Accept current", `Keep what is here${current && current !== "HEAD" ? ` (${current})` : ""}`),
+				lens("incoming", "Accept incoming", `Take what comes in${incoming ? ` (${incoming})` : ""}`),
+				lens("both", "Accept both", "Keep both, what is here first"),
+			];
+		});
+		return { lenses, dispose: () => {} };
+	},
+};
+
 let registered = false;
 function register() {
 	if (registered) return;
@@ -45,22 +65,7 @@ function register() {
 		const model = uri ? monaco.editor.getModel(monaco.Uri.parse(uri)) : null;
 		if (model && start && side && takeSide(model, start, side) && !conflictsOf(model).length) void afterLastConflict(canonical(model.uri.fsPath));
 	});
-	monaco.languages.registerCodeLensProvider("*", {
-		provideCodeLenses(model) {
-			if (model.uri.scheme !== "file") return null;
-			const lenses = conflictsOf(model).flatMap(({ start, current, incoming, unclear }) => {
-				if (unclear) return [];
-				const range = new monaco.Range(start, 1, start, 1);
-				const lens = (side: Side, title: string, tooltip: string) => ({ range, command: { id: TAKE, title, tooltip, arguments: [model.uri.toString(), start, side] } });
-				return [
-					lens("current", "Accept current", `Keep what is here${current && current !== "HEAD" ? ` (${current})` : ""}`),
-					lens("incoming", "Accept incoming", `Take what comes in${incoming ? ` (${incoming})` : ""}`),
-					lens("both", "Accept both", "Keep both, what is here first"),
-				];
-			});
-			return { lenses, dispose: () => {} };
-		},
-	});
+	monaco.languages.registerCodeLensProvider("*", lenses);
 }
 
 /** Draws the conflicts of the file an editor shows. Called where the editor is made. */
@@ -94,11 +99,18 @@ export function useConflictMarks(editor: monaco.editor.IStandaloneCodeEditor) {
 		timer = setTimeout(draw, SETTLE_MS);
 	});
 	const switched = editor.onDidChangeModel(draw);
+	// An editor that loses the keyboard gives up asking for the words over its lines. After a merge that is at once: the
+	// file has just changed, and the keyboard goes to the list of files. So they are asked for once it is gone.
+	const left = editor.onDidBlurEditorText(() => {
+		const model = editor.getModel();
+		if (model && conflictsOf(model).length) setTimeout(() => lensesDue.fire(lenses), 0);
+	});
 	draw();
 	onCleanup(() => {
 		clearTimeout(timer);
 		typed.dispose();
 		switched.dispose();
+		left.dispose();
 		marks.clear();
 	});
 }

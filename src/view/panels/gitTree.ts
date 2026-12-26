@@ -199,14 +199,15 @@ export function parseGitDecorations(raw: string): GitRefBadge[] {
 /** Formats a commit timestamp into a compact VS Code Graph relative age (`just now`, `5m`, `2h`, `3d`, `Nov 12`). */
 export function formatRelativeCommitTime(ms: number, now = Date.now()): string {
 	if (!Number.isFinite(ms) || ms <= 0) return "";
-	const diffSec = Math.max(0, Math.floor((now - ms) / 1000));
-	if (diffSec < 60) return "now";
+	const diffSec = Math.floor((now - ms) / 1000);
+	// A few seconds ahead is another machine's clock. A date that lies ahead is said as a date.
+	if (diffSec >= -60 && diffSec < 60) return "now";
 	const mins = Math.floor(diffSec / 60);
-	if (mins < 60) return `${mins}m`;
+	if (diffSec > 0 && mins < 60) return `${mins}m`;
 	const hrs = Math.floor(mins / 60);
-	if (hrs < 24) return `${hrs}h`;
+	if (diffSec > 0 && hrs < 24) return `${hrs}h`;
 	const days = Math.floor(hrs / 24);
-	if (days < 7) return `${days}d`;
+	if (diffSec > 0 && days < 7) return `${days}d`;
 	const d = new Date(ms);
 	if (Number.isNaN(d.getTime())) return "";
 	const sameYear = d.getFullYear() === new Date(now).getFullYear();

@@ -202,6 +202,10 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-25` | Answer out of sight | Nothing to see | The panel's button has a mark until the panel is shown, and says "at work" before (ADR 0088). |
 | `2026-12-25` | What it cannot do | Not said | It is told that it runs nothing, and marks no number as worked out that it has not read. |
 | `2026-12-25` | Smaller panel | Scrolled away | The conversation stays at its end when the window or the list of files makes it lower. |
+| `2026-12-25` | Findings of an edit | Text by itself | The agent is told what the file in the project has: calls that name nothing as well. |
+| `2026-12-25` | List of changes | Lines only | Each file says how many new problems it has, and the number leads to the first. |
+| `2026-12-25` | Changed and back | Counted as changed | The conversation says that it was changed back, and counts files as the list does. |
+| `2026-12-25` | Written anew | Stayed in the list | A file whose agent lines were rewritten by hand and committed is decided, and is taken off. |
 
 ---
 

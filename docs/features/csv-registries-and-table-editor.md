@@ -33,7 +33,7 @@ CSV Registries & Table Editor turns `.csv`, `.tsv`, and `.tab` files — includi
 | `REQ-01` | View modes | `.csv`/`.tsv`/`.tab` open in Table grid; switch `Text`\|`Table` on one Monaco model (ADR 0002). |
 | `REQ-02` | CSV parsing | Auto-detect `,`/`\t`/`;`/`\|`, BOM-safe offsets, ragged rows, no-header, CR/LF/CRLF mixed-EOL. |
 | `REQ-03` | Literal cells | Cells render literal plain text without Markdown parsing; badges live out-of-band (ADR 0027). |
-| `REQ-04` | Inline edit | Double-click/`Enter`/`F2`/typing edits cell or ghost row; `Alt+Enter` breaks the line; blur commits. |
+| `REQ-04` | Inline edit | Double-click/`Enter`/`F2`/typing edits cell or new row; `Alt+Enter` breaks the line, `Enter` saves. |
 | `REQ-05` | Cell picker | Portaled combobox offers badge values, tickets, and column values; resting pointer never hijacks. |
 | `REQ-06` | Grid & nav | Sticky headers/gutter, virtualized rows, roving focus, arrows/Page/Home/End, rectangular select. |
 | `REQ-07` | Fill & paste | `Ctrl+D`/`Ctrl+R`, fill-handle series (`Alt` literal), TSV/Markdown copy, paste (stays selected). |
@@ -149,10 +149,17 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-25 | `F2` in a cell | The cursor is at the end of its text, as in Excel; it had all of it selected. |
 | 2026-12-25 | Ticket exports | Not a registry: no status marks, and "Import these tickets…" takes them in. |
 | 2026-12-25 | `Alt+Enter` | Breaks the line in a cell that has several lines too; the next line ran onto this one. |
+| 2026-12-25 | `Enter` | Saves a cell that has several lines too, as in Excel; it added an empty line. |
 | 2026-12-25 | Values of a filter | In order, numbers by their value, as Excel has them; they were by their count. |
 | 2026-12-25 | A filter's chip | Its words open the filter, its cross clears it; a click on the words had thrown it away. |
 | 2026-12-25 | After a paste | All that was pasted is selected, from its top left cell. |
 | 2026-12-25 | Replace all | The find bar says how many cells; a notice each time piled up over the table. |
+| 2026-12-25 | A column "State" | Values of its own (IN USE) are no issues unless most of the column has the app's words. |
+| 2026-12-25 | Section and setting | The two name a row together: a section that comes several times is no duplicate key. |
+| 2026-12-25 | States at the bottom | Counted among the rows the other filters leave; they were of the whole file. |
+| 2026-12-25 | Escape on a cell | The cell stays active and keeps the keyboard; several chosen cells become that one. |
+| 2026-12-25 | `Ctrl+H` from a cell | To the find box, and from there to the replace box, as in VS Code. |
+| 2026-12-25 | Find bar, Tab | From the find box to the replace box and back. A paste in the bar is for no cell. |
 
 ---
 

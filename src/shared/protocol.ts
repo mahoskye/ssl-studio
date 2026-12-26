@@ -304,7 +304,8 @@ export type GitActionResult = { ok: boolean; message: string };
 /** The sides of a file in conflict: how large each is, null where that side removed it. */
 export type GitSides = { current: number | null; incoming: number | null; folder: "current" | "incoming" | "neither" };
 /** `conflict`: the branch is in, and some files have both sides' lines, to be settled. */
-export type GitMergeResult = GitActionResult & { conflict?: boolean };
+/** `staged`: the change is there and staged, and only its commit was not made. */
+export type GitMergeResult = GitActionResult & { conflict?: boolean; staged?: boolean };
 /**
  * Chosen lines of a file's changes. `original` and `proposed` are the two texts they were chosen in: git's and the
  * folder's, or with `unstage` the last commit's and the one that is staged. `from` is the name the file had there.
@@ -599,11 +600,21 @@ export interface BackendApi {
 	gitCheckout(branch: string, repoRoot?: string): Promise<GitActionResult>;
 	/** Pushes, pops, applies (optionally by validated `stash@{n}` ref in `message`), or lists local Git stash entries. */
 	gitStash(action: "push" | "pop" | "apply" | "list", message?: string, repoRoot?: string, options?: GitStashOptions): Promise<GitStashResult>;
-	/** Makes a branch where the folder stands, and switches to it. */
-	gitCreateBranch(branch: string, repoRoot?: string): Promise<GitActionResult>;
+	/** Makes a branch where the folder stands, or at a tag, a branch or a commit, and switches to it. */
+	gitCreateBranch(branch: string, repoRoot?: string, from?: string): Promise<GitActionResult>;
 	/** Merges a local branch into the one that is checked out. */
 	gitMerge(branch: string, repoRoot?: string): Promise<GitMergeResult>;
-	/** Gives up a merge that is not finished. */
+	/** The commits of another local branch whose change is not here, the newest first. */
+	gitCommitsToPick(branch: string, repoRoot?: string): Promise<(TicketGitCommit & { brought?: true })[]>;
+	/** Brings one commit over to the branch that is checked out (cherry-pick). */
+	gitCherryPick(sha: string, repoRoot?: string): Promise<GitMergeResult>;
+	/** Takes back what one commit did, and leaves that staged to be looked at and committed. */
+	gitRevert(sha: string, repoRoot?: string): Promise<GitMergeResult>;
+	/** Names a commit, the last one when none is given; takes such a name away; sends it to a remote. */
+	gitCreateTag(tag: string, sha?: string, repoRoot?: string): Promise<GitActionResult>;
+	gitDeleteTag(tag: string, repoRoot?: string): Promise<GitActionResult>;
+	gitPushTag(tag: string, remote?: string, repoRoot?: string): Promise<GitRemoteResult>;
+	/** Gives up a merge that is not finished, or a commit that is being brought over or taken back. */
 	gitMergeAbort(repoRoot?: string): Promise<GitActionResult>;
 	/** The remotes the repository knows, by name. */
 	gitRemotes(repoRoot?: string): Promise<string[]>;
@@ -622,6 +633,8 @@ export interface BackendApi {
 	gitStageParts(path: string, parts: StageParts): Promise<void>;
 	/** Commits what is staged. Says what git said of it, in a line. */
 	gitCommit(message: string, repoRoot?: string): Promise<string>;
+	/** A commit's whole message. */
+	gitCommitMessage(sha: string, repoRoot?: string): Promise<string>;
 	/**
 	 * Lets a file's changes that are not staged go: a followed file goes back to what git has of it, and a file git
 	 * does not follow goes to the trash. The file as it was is kept in its local history first.
@@ -914,7 +927,8 @@ export type BackendEvents = {
 	/** Emitted when customization files or MCP server config/trust change so sibling browser tabs refresh. */
 	customizationsChanged: { scope?: "user" | "workspace" };
 	/** Emitted to peer browser tabs when a Git mutation runs so sibling tabs refresh Source Control, gutter marks, and open buffers. */
-	gitChanged: { repoRoot?: string; diskChanged?: boolean; path?: string };
+	/** `outside`: git's own files have changed, by whatever ran it, a terminal or the app itself. */
+	gitChanged: { outside?: boolean; repoRoot?: string; diskChanged?: boolean; path?: string };
 	/** Emitted to peer browser tabs when a local history snapshot is written (save, replace, historyKeep) so sibling History panels stay synchronized. */
 	historyChanged: { path: string };
 	/** Emitted to peer browser tabs when per-workspace Agent SQLite threads are saved, pinned, deleted, cleared, or imported so sibling History panels stay synchronized. */

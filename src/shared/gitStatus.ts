@@ -44,9 +44,18 @@ export type GitStatus = {
 	files: GitFile[];
 	/** Files staged above the workspace's folder, which are not listed here: a commit takes them too. */
 	stagedOutside?: number;
-	/** A merge is under way: what git would write of it in the commit. */
+	/** A merge is under way, or the step below: what git would write of it in the commit. */
 	merging?: string;
+	/** What is under way is no merge, but one commit that is brought over, or one that is taken back. */
+	step?: GitStep;
+	/** How many commits git still has to go through after this one, of several that a terminal began with. */
+	toCome?: number;
+	/** The one before is committed: nothing is half done, and git waits to be told to go on with those to come. */
+	between?: true;
 };
+
+/** The steps besides a merge that git leaves half done when the two sides changed the same lines. */
+export type GitStep = "cherry-pick" | "revert";
 
 /**
  * Whether a text still has a mark git leaves where two sides changed the same lines. One of them is enough: with the
@@ -130,10 +139,21 @@ export const changeLetter = (kind: Change) => ({ added: "A", modified: "M", dele
 /** The change in a word, for a tooltip and for what reads the screen aloud. */
 export const changeWord = (kind: Change) => ({ added: "new", modified: "changed", deleted: "removed", renamed: "renamed", untracked: "new, not yet followed by git", conflict: "in conflict" })[kind];
 
+/**
+ * What the message box is given for what is under way. git's words for a commit that is taken back begin with "Revert";
+ * where that commit began with the key of a ticket (`known` are the project's), this one does too.
+ */
+export function stepMessage(status: Pick<GitStatus, "merging" | "step"> | null | undefined, known: readonly string[] = []): string | undefined {
+	const said = status?.merging;
+	const parts = said === undefined || status?.step !== "revert" ? null : /^Revert "([A-Za-z][A-Za-z0-9_]*)(-\d+)(\W*\s)(\S.*")/.exec(said);
+	if (!parts || !known.some((key) => key.trim().toLowerCase().replace(/-\d+$/, "") === parts[1]!.toLowerCase())) return said;
+	return `${parts[1]}${parts[2]}${parts[3]}Revert "${parts[4]}${said!.slice(parts[0].length)}`;
+}
+
 /** The branch as the status bar says it: its name, and how far it is from the branch it follows. */
 export function branchLabel(status: GitStatus): string {
 	const far = [status.ahead ? `↑${status.ahead}` : "", status.behind ? `↓${status.behind}` : ""].filter(Boolean).join(" ");
-	return `${status.branch || "no branch"}${far ? ` ${far}` : ""}${status.merging === undefined ? "" : ", merging"}`;
+	return `${status.branch || "no branch"}${far ? ` ${far}` : ""}${status.merging === undefined ? "" : `, ${{ merge: "merging", "cherry-pick": "cherry-picking", revert: "reverting" }[status.step ?? "merge"]}`}`;
 }
 
 export const NOTHING_STAGED = "Nothing is staged: stage the changes to commit";
@@ -157,10 +177,26 @@ export function commitProblem(status: GitStatus | null, message: string): string
 	if (open.length && open.every((file) => !file.twoTexts)) return `${namesSaid(open.map((file) => file.path))}: git could not bring the two sides together. Make ${open.length === 1 ? "it" : "them"} as ${open.length === 1 ? "it is" : "they are"} to be, and stage ${open.length === 1 ? "it" : "them"}`;
 	if (open.length) return `${namesSaid(open.map((file) => file.path))} ${open.length === 1 ? "is" : "are"} in conflict: settle ${open.length === 1 ? "it" : "them"} first`;
 	if (conflicts.length) return SETTLED_NOT_STAGED;
-	// A merge settled for what was here already changes no file, and is committed all the same.
-	if (!stagedOf(status).length && !status.stagedOutside && status.merging === undefined) return NOTHING_STAGED;
+	// A merge settled for what was here already changes no file, and is committed all the same. A commit brought over is not.
+	const abort = `Abort ${status.step === "revert" ? "Revert" : "Cherry-Pick"}`;
+	if (status.between && !status.files.length && !status.stagedOutside) return `${status.toCome === 1 ? "One more commit is" : `${status.toCome} more commits are`} to come, as begun in a terminal. Run git ${status.step} --continue there, or choose ${abort} in the menu of Source control`;
+	// What is changed beside it is no part of it: committed now, it would go under the message and the name of the other commit.
+	if (status.step && !status.between && !stagedOf(status).length && !status.stagedOutside && status.files.length) return `Nothing of it is staged. Stage what belongs to it, or choose ${abort} in the menu of Source control to go on without it`;
+	if (status.step && !status.files.length && !status.stagedOutside) return `Nothing of it is left to commit here. To go on without it, choose ${abort} in the menu of Source control`;
+	if (!stagedOf(status).length && !status.stagedOutside && (status.merging === undefined || status.step)) return NOTHING_STAGED;
 	if (!message.trim()) return "Say what the commit does first";
 	return "";
+}
+
+/**
+ * What the commit button asks first where only the staging is missing; "" where the commit can be made, or cannot at
+ * all. It is not shown as dead then: it does something.
+ */
+export function commitAsks(status: GitStatus | null | undefined, message: string, problem: string): string {
+	if (!status || !message.trim()) return "";
+	if (problem === SETTLED_NOT_STAGED) return `${problem}: asks whether to stage it and commit`;
+	const files = unstagedOf(status).filter((file) => !file.repository);
+	return problem === NOTHING_STAGED && files.length ? `Nothing is staged: asks whether to commit ${files.length === 1 ? "the changed file" : `all ${files.length} changed files`}` : "";
 }
 
 /** Why the last commit cannot be made again as things stand; "" when it can. Unlike a commit, new words alone are enough. */

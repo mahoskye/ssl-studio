@@ -520,7 +520,11 @@ export function EditorGroup(props: { index: number }) {
 				...(precondition ? { precondition } : {}),
 				contextMenuGroupId: groupId,
 				contextMenuOrder: order,
-				run: () => void import("../commands").then((all) => all.runCommand(id)),
+				// What says "this code" is about the cursor's line where nothing is selected. The same from the palette is not.
+				run: () =>
+					id === "new-decision" || id === "new-question"
+						? void import("../projectDocs").then((m) => m.newKnowledge(id === "new-decision" ? "decisions" : "questions", { allowEmptySelection: true }))
+						: void import("../commands").then((all) => all.runCommand(id)),
 			});
 		}
 		editor.addAction({

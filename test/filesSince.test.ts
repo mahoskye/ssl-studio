@@ -39,6 +39,8 @@ describe("the tickets a commit names", () => {
 		expect(ticketsNamed("Save as UTF-8 and check SHA-256, ISO-17025")).toEqual([]);
 		expect(ticketsNamed("ISO-12: Say the range", ["ISO-3"])).toEqual(["ISO-12"]);
 		expect(ticketsNamed("LAB_QC-12 fix")).toEqual(["LAB_QC-12"]);
+		expect(ticketsNamed("MET-9 Scale KERN-06 is given up", ["MET-1"])).toEqual(["MET-9"]);
+		expect(ticketsNamed("KERN-06 is given up", ["MET-1"])).toEqual(["KERN-06"]);
 		expect(ticketsNamed("met-104 x-MET-105 MET-1-2 V-1.2 tidy")).toEqual([]);
 	});
 });
@@ -121,6 +123,56 @@ describe("the files changed since a tag", () => {
 			expect([branch.files, branch.notHere]).toEqual([[{ path: "Due.ssl", change: "changed" }], 1]);
 			await expect(at.git.filesSince("v99")).rejects.toThrow("git knows no tag, branch or commit v99 here.");
 			await expect(at.git.filesSince("--output=x")).rejects.toThrow("git knows no");
+		});
+	});
+
+	test("[REQ-29] against a release that was mended by itself: a file that is as it is there is left out, and so is a ticket that was taken back", async () => {
+		await repository(async (at) => {
+			for (const name of ["Due", "Long", "Back"]) at.put(`${name}.ssl`, ":RETURN 1;\n");
+			at.commit("start");
+			at.sh("switch", "-q", "-c", "maint");
+			at.put("Long.ssl", ":RETURN 12;\n");
+			at.commit("MET-5: Long boxes");
+			at.sh("tag", "v5.1.1");
+			at.sh("switch", "-q", "main");
+			at.put("Due.ssl", ":RETURN 2;\n");
+			at.commit("MET-6: Due");
+			at.sh("cherry-pick", "v5.1.1");
+			let since = await at.git.filesSince("refs/tags/v5.1.1");
+			// The bug was mended on both sides: the file is what the release has, and the commit is here.
+			expect([since.files, since.notHere]).toEqual([[{ path: "Due.ssl", change: "changed" }], 0]);
+
+			at.put("Due.ssl", ":RETURN 2;\n:RETURN 3;\n");
+			at.put("Back.ssl", ":RETURN 9;\n");
+			at.commit("MET-7: Withdrawn later");
+			at.sh("revert", "--no-edit", "HEAD");
+			since = await at.git.filesSince("refs/tags/v5.1.1");
+			expect(filesWithTickets(since).map((file) => [file.path, file.tickets])).toEqual([["Due.ssl", ["MET-6"]]]);
+			// Taken back again, it is there after all.
+			at.sh("revert", "--no-edit", "HEAD");
+			since = await at.git.filesSince("refs/tags/v5.1.1");
+			expect(filesWithTickets(since).map((file) => [file.path, file.tickets])).toEqual([["Back.ssl", ["MET-7"]], ["Due.ssl", ["MET-6", "MET-7"]]]);
+		});
+	});
+
+	test("[REQ-29] a ticket whose change was not taken back whole stays with the files that still have some of it", async () => {
+		await repository(async (at) => {
+			for (const name of ["Due", "Long", "Two"]) at.put(`${name}.ssl`, "a\na\n\n\n\n\n");
+			at.commit("start");
+			for (const name of ["Due", "Long", "Two"]) at.put(`${name}.ssl`, "b\nb\n\n\n\n\n");
+			at.commit("MET-1: All three");
+			for (const name of ["Due", "Long", "Two"]) at.put(`${name}.ssl`, "b\nb\n\n\n\n\nc\n");
+			at.commit("MET-2: One line more");
+			// Of the revert one file is left as it is, and one is taken back by half.
+			at.sh("revert", "--no-commit", "HEAD~1");
+			at.sh("checkout", "HEAD", "--", "Long.ssl");
+			at.put("Two.ssl", "a\nb\n\n\n\n\nc\n");
+			at.put("Due.ssl", "a\na\n\n\n\n\nc\n");
+			at.sh("add", "-A");
+			at.sh("commit", "-q", "--no-edit");
+			const since = await at.git.filesSince("HEAD~3");
+			expect(since.undone?.map((each) => each.paths)).toEqual([["Due.ssl"]]);
+			expect(filesWithTickets(since).map((file) => [file.path, file.tickets])).toEqual([["Due.ssl", ["MET-2"]], ["Long.ssl", ["MET-1", "MET-2"]], ["Two.ssl", ["MET-1", "MET-2"]]]);
 		});
 	});
 

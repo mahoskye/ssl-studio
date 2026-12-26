@@ -2,7 +2,7 @@
 // A command's keys are in DEFAULT_KEYS and nowhere else; the user's own are
 // in the `keys` setting.
 import { stashName } from "../shared/gitStatus";
-import type { RemoteOptions, RemoteStep } from "../shared/gitRemote";
+import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
 import { OS, shownPath } from "../shared/osWords";
 import { flush, snapshot } from "solid-js";
 import { DEFAULT_MATERIAL, isThemeMaterial, oklchThemeId, parseOklchThemeId, TONE_INFO, TONES } from "../shared/oklchTheme";
@@ -46,7 +46,7 @@ import { isDebugSessionActive, isDebugSteppingActive } from "./debug/store";
 import { lineChanges } from "../shared/lineDiff";
 import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
-import { defaultLayout, type DocFile, type Settings, type SettingsPatch } from "../shared/protocol";
+import { defaultLayout, type DocFile, type GitMergeResult, type Settings, type SettingsPatch } from "../shared/protocol";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { resolveMarkdownMode, resolvePlanMode, resolveTableTextMode } from "../shared/viewModes";
@@ -79,6 +79,7 @@ import {
 	newTicketFile,
 	onboardBrownfieldWorkspace,
 	pickActiveTicket,
+	decisionsFolder,
 	promoteQuestionToDecision,
 	renameHeadingAcrossWorkspace,
 	renameTagAcrossWorkspace,
@@ -627,7 +628,7 @@ export const commands: Command[] = [
 	{ id: "new-ticket", label: "New ticket…", detail: "The work as it was asked for", run: () => void newTicket() },
 	{ id: "import-tickets", label: "Import tickets…", detail: "From a ticket system's export: a CSV table or its API's JSON", run: () => void importTickets() },
 	{ id: "new-spec", label: "New spec…", detail: "What is to be built, for a ticket", run: () => void newSpec() },
-	{ id: "new-decision", label: "New decision…", detail: "In the knowledge base; about the selected code, when there is some", run: () => void newKnowledge("decisions") },
+	{ id: "new-decision", label: "New decision…", detail: "Where the project keeps its decisions; about the selected code, when there is some", run: () => void newKnowledge("decisions") },
 	{ id: "new-question", label: "New question…", detail: "In the knowledge base; about the selected code, when there is some", run: () => void newKnowledge("questions") },
 	{ id: "new-snippet", label: "New snippet…", detail: "SQL or SSL kept for use", run: () => void newKnowledge("snippets") },
 	{ id: "new-prompt", label: "New prompt…", detail: "A question or an instruction for the agent, kept to be put to it again", run: () => void newKnowledge("prompts") },
@@ -687,9 +688,15 @@ export const commands: Command[] = [
 	{ id: "git-blame-line", label: "Git: Show Line Commit & Ticket (Blame)", detail: "Show the commit, author, date, and ticket that last modified the current line", run: () => void gitBlameLineCommand() },
 	{ id: "git-switch-branch", label: "Git: Switch Branch…", detail: "Switch to another local Git branch", run: () => void gitSwitchBranchCommand() },
 	{ id: "git-create-branch", label: "Git: Create Branch…", detail: "Make a branch where the folder stands now, and switch to it", run: () => void gitCreateBranchForRepo() },
+	{ id: "git-create-branch-from", label: "Git: Create Branch From…", detail: "Make a branch at a tag, another branch or a commit: the maintenance branch of a release begins at its tag", run: () => void gitCreateBranchFromForRepo() },
+	{ id: "git-cherry-pick", label: "Git: Cherry-Pick…", detail: "Bring one commit of another branch over to this one, such as a bug mended in a maintenance branch", run: () => void gitCherryPickForRepo() },
+	{ id: "git-revert", label: "Git: Revert Commit…", detail: "Take back what one commit did, with a commit of its own: the history stays as it is", run: () => void gitRevertForRepo() },
+	{ id: "git-create-tag", label: "Git: Create Tag…", detail: "Name the last commit, such as release-5.1.1", run: () => void gitCreateTagForRepo() },
+	{ id: "git-delete-tag", label: "Git: Delete Tag…", detail: "Take a tag away on this machine", run: () => void gitDeleteTagForRepo() },
+	{ id: "git-push-tag", label: "Git: Push Tag…", detail: "Send a tag to the remote: a push of the branch does not take it along", run: () => void gitPushTagForRepo() },
 	{ id: "git-merge-branch", label: "Git: Merge Branch…", detail: "Bring another local branch into this one", run: () => void gitMergeBranchForRepo() },
 	{ id: "git-files-since", label: "Git: Files Changed Since…", detail: "List what changed since a tag, branch or commit, with the tickets of its commits: to compare, for a turnover or a changelog", run: () => void gitFilesSinceCommand() },
-	{ id: "git-abort-merge", label: "Git: Abort Merge…", detail: "Give up a merge that is not finished, and put the files back", run: () => void gitAbortMergeForRepo() },
+	{ id: "git-abort-merge", label: "Git: Abort Merge, Cherry-Pick or Revert…", detail: "Give up a merge, or a commit that is being brought over or taken back, before it is committed, and put the files back", run: () => void gitAbortMergeForRepo() },
 	{ id: "git-stage-selected", label: "Git: Stage Selected Ranges", detail: "Put the selected lines, or the change the cursor is in, into the next commit", run: () => void stagePartCommand(false) },
 	{ id: "git-unstage-selected", label: "Git: Unstage Selected Ranges", detail: "Take the selected lines of a staged change, or the one the cursor is in, out of the next commit", run: () => void stagePartCommand(true) },
 	{ id: "git-next-conflict", label: "Git: Next Conflict", detail: "Go to the next place in this file where a merge left both sides", run: () => void goToConflictCommand() },
@@ -2136,7 +2143,7 @@ async function promoteQuestionCommand() {
 	const startRoot = state.workspace.root;
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
-	const decisionsDir = joinPath(startRoot, ...folderParts(state.project?.docs ?? "docs"), "knowledge", "decisions");
+	const decisionsDir = decisionsFolder();
 	if (isPathReadOnly(decisionsDir)) {
 		return notify("The decisions folder is read-only. Unlock it to promote a question.", "error");
 	}
@@ -2978,17 +2985,172 @@ async function afterGitChanged(repoRoot: string | undefined, isStale: () => bool
 	await refreshGit();
 }
 
-/** Makes a branch where the folder stands, for a name that is typed. What is not committed comes along, as with git itself. */
-export async function gitCreateBranchForRepo(explicitRepoRoot?: string) {
+/** A place in the history as git is asked for it, and as people name it. */
+export type GitPlace = { ref: string; name: string };
+
+/** The tags, the other branches and the last commits, for a question about one place in the history. */
+async function gitPlaces(root: string | undefined, withLast: boolean): Promise<QuickPickOption<GitPlace>[]> {
+	const [tags, branches, recent] = await Promise.all([backend.gitTags(root).catch(() => []), backend.gitBranches(root).catch(() => null), backend.gitRecentLog(50, root).catch(() => [])]);
+	const day = (time: number) => localDay(new Date(time));
+	return [
+		...tags.map((tag) => ({ label: tag.name, value: { ref: `refs/tags/${tag.name}`, name: tag.name }, icon: "tag" as const, description: day(tag.time) })),
+		...(branches?.branches ?? []).filter((branch) => !branch.current).map((branch, at) => ({ label: branch.name, value: { ref: `refs/heads/${branch.name}`, name: branch.name }, icon: "git-branch" as const, description: branch.lastSubject, divide: at === 0 && tags.length > 0 })),
+		...recent.slice(withLast ? 0 : 1).map((commit, at) => ({ label: commit.subject, value: { ref: commit.sha, name: commit.shortSha }, icon: "git-commit" as const, description: `${commit.shortSha} · ${day(commit.time)}`, divide: at === 0 })),
+	];
+}
+
+/** A name typed as words is meant with hyphens: git takes no space in it. */
+const asRefName = (typed: string) => typed.trim().replace(/\s+/g, "-");
+
+/** What the git commands below have in common: which repository, and whether it is still the one that is open. */
+async function gitCommandAt(label: string, explicitRepoRoot?: string) {
+	const { gitWorkspaceIdentity } = await import("./git");
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const target = await resolveGitCommandRepo(label, explicitRepoRoot, false);
+	return !target || isStale() ? null : { root: target.root, title: (text: string) => `${target.name ? `${target.name} — ` : ""}${text}`, startId, isStale };
+}
+
+const gitFailed = (e: any) => ({ ok: false, message: String(e?.message ?? e) });
+
+/** Names a commit, the last one unless another is given. With a remote, the notice offers to send the tag: a push of the branch leaves it here. */
+export async function gitCreateTagForRepo(explicitRepoRoot?: string, at?: GitPlace) {
+	const git = await gitCommandAt("Create Tag", explicitRepoRoot);
+	if (!git) return;
+	const typed = await ask(at ? `Name of the new tag at ${at.name}` : "Name of the new tag, at the last commit", "");
+	if (!typed?.trim() || git.isStale()) return;
+	const tag = asRefName(typed);
+	const res = await backend.gitCreateTag(tag, at?.ref, git.root).catch(gitFailed);
+	if (git.isStale()) return;
+	if (!res.ok) return notify(res.message, "error");
+	const remotes = await backend.gitRemotes(git.root).catch(() => []);
+	if (git.isStale()) return;
+	notify(res.message, "info", remotes.length ? { label: "Push tag", run: () => void gitPushTagForRepo(git.root, tag) } : undefined);
+	await (await import("./git")).refreshGit();
+}
+
+async function pickTag(git: { root: string | undefined; title: (text: string) => string }, what: string): Promise<string | null | undefined> {
+	const tags = await backend.gitTags(git.root).catch(() => []);
+	if (!tags.length) return void notify("There is no tag here yet.");
+	return quickPick<string>({ title: git.title(what), placeholder: "Which tag?", items: tags.map((tag) => ({ label: tag.name, value: tag.name, icon: "tag" as const, description: localDay(new Date(tag.time)) })) });
+}
+
+export async function gitDeleteTagForRepo(explicitRepoRoot?: string) {
+	const git = await gitCommandAt("Delete Tag", explicitRepoRoot);
+	if (!git) return;
+	const tag = await pickTag(git, "Delete a tag");
+	if (!tag || git.isStale()) return;
+	const DELETE = "Delete tag";
+	if ((await choose(`Delete the tag ${tag}? Its commit stays. A remote that has the tag keeps it.`, [DELETE], { danger: DELETE })) !== DELETE || git.isStale()) return;
+	const res = await backend.gitDeleteTag(tag, git.root).catch(gitFailed);
+	if (git.isStale()) return;
+	notify(res.message, res.ok ? "info" : "error");
+	if (res.ok) await (await import("./git")).refreshGit();
+}
+
+export async function gitPushTagForRepo(explicitRepoRoot?: string, named?: string) {
+	const git = await gitCommandAt("Push Tag", explicitRepoRoot);
+	if (!git) return;
+	const tag = named ?? (await pickTag(git, "Push a tag"));
+	if (!tag || git.isStale()) return;
+	if (await isGitRepoReadOnlyNow(git.root)) return notify("Cannot push in a read-only workspace folder.", "error");
+	let remote: string | undefined;
+	for (;;) {
+		const res: GitRemoteResult = await backend.gitPushTag(tag, remote, git.root).catch(gitFailed);
+		if (git.isStale()) return;
+		if (res.stop !== "choose" || remote) return notify(res.message, res.ok ? "info" : "error");
+		const to = await quickPick<string>({ title: `Push the tag ${tag} to`, placeholder: "Choose a remote…", items: (res.remotes ?? []).map((name) => ({ label: name, value: name, icon: "repo" as const })) });
+		if (!to || git.isStale()) return;
+		remote = to;
+	}
+}
+
+/**
+ * Brings one commit of another branch over to the one that is checked out: a bug mended in a maintenance branch goes
+ * to the next release this way. Only commits whose change is not here yet are offered.
+ */
+export async function gitCherryPickForRepo(explicitRepoRoot?: string) {
+	const git = await gitCommandAt("Cherry-Pick", explicitRepoRoot);
+	if (!git) return;
+	const info = await backend.gitBranches(git.root).catch(() => null);
+	if (git.isStale()) return;
+	if (!info) return notify("This folder is not in a Git repository.");
+	const here = info.current || "this commit";
+	const others = info.branches.filter((branch) => !branch.current);
+	if (!others.length) return notify("There is no other branch to bring a commit over from.");
+	const from = others.length === 1 ? others[0]!.name : await quickPick<string>({ title: git.title(`Bring a commit over to ${here}`), placeholder: "From which branch?", items: others.map((branch) => ({ label: branch.name, value: branch.name, icon: "git-branch" as const, description: branch.lastSubject })) });
+	if (!from || git.isStale()) return;
+	const commits = await backend.gitCommitsToPick(from, git.root).catch((e: any) => void notify(`The commits of ${from} are not listed: ${String(e?.message ?? e)}`, "error"));
+	if (!commits || git.isStale()) return;
+	if (!commits.length) return notify(`${here} has every commit of ${from}.`);
+	const sha = await quickPick<string>({
+		title: git.title(`Bring a commit of ${from} over to ${here}`),
+		placeholder: "Which commit?",
+		items: commits.map((commit) => ({ label: commit.subject, value: commit.sha, icon: "git-commit" as const, description: `${commit.shortSha} · ${localDay(new Date(commit.time))} · ${commit.author}${commit.brought ? " · brought over before" : ""}` })),
+	});
+	if (!sha || git.isStale()) return;
+	if (!(await confirmDirtyFilesForGitAction("bringing a commit over", git.root, git.startId)) || git.isStale()) return;
+	const res: GitMergeResult = await backend.gitCherryPick(sha, git.root).catch((e: any) => ({ ...gitFailed(e), conflict: false }));
+	if (git.isStale()) return;
+	if (res.ok || res.conflict || res.staged) await afterGitChanged(git.root, git.isStale);
+	if (git.isStale()) return;
+	notify(res.message, res.ok || res.conflict ? "info" : "error");
+	if (res.conflict) {
+		showWorkspacePanel("git");
+		await (await import("./git")).openFirstConflict(git.root);
+	}
+}
+
+/** Takes back what a commit did, one that is chosen unless it is given. The change is staged with its message in the box: nothing is committed before it was looked at. */
+export async function gitRevertForRepo(explicitRepoRoot?: string, commit?: string) {
+	const git = await gitCommandAt("Revert Commit", explicitRepoRoot);
+	if (!git) return;
+	let sha = commit;
+	if (!sha) {
+		const recent = await backend.gitRecentLog(50, git.root).catch(() => []);
+		if (git.isStale()) return;
+		if (!recent.length) return notify("There is no commit here yet to revert.");
+		const picked = await quickPick<string>({
+			title: git.title("Revert a commit"),
+			placeholder: "Which commit?",
+			items: recent.map((each) => ({ label: each.subject, value: each.sha, icon: "git-commit" as const, description: `${each.shortSha} · ${localDay(new Date(each.time))} · ${each.author}` })),
+		});
+		if (!picked || git.isStale()) return;
+		sha = picked;
+	}
+	if (!(await confirmDirtyFilesForGitAction("reverting a commit", git.root, git.startId)) || git.isStale()) return;
+	const res = await backend.gitRevert(sha, git.root).catch((e: any) => ({ ...gitFailed(e), conflict: false }));
+	if (git.isStale()) return;
+	if (res.ok || res.conflict) await afterGitChanged(git.root, git.isStale);
+	if (git.isStale()) return;
+	notify(res.message, res.ok || res.conflict ? "info" : "error");
+	if (res.ok || res.conflict) showWorkspacePanel("git");
+	if (res.conflict) await (await import("./git")).openFirstConflict(git.root);
+}
+
+/** Makes a branch at a tag, a branch or a commit that is chosen: the maintenance branch of a release begins at its tag. */
+export async function gitCreateBranchFromForRepo(explicitRepoRoot?: string) {
+	const git = await gitCommandAt("Create Branch From", explicitRepoRoot);
+	if (!git) return;
+	const items = await gitPlaces(git.root, true);
+	if (git.isStale()) return;
+	if (!items.length) return notify("There is no commit here yet to begin a branch at.");
+	const from = await quickPick<GitPlace>({ title: git.title("Create a branch from"), placeholder: "Which tag, branch or commit?", items });
+	if (from && !git.isStale()) await gitCreateBranchForRepo(git.root, from);
+}
+
+/** Makes a branch where the folder stands, or at another place, for a name that is typed. What is not committed comes along, as with git itself. */
+export async function gitCreateBranchForRepo(explicitRepoRoot?: string, from?: GitPlace) {
 	const { gitWorkspaceIdentity } = await import("./git");
 	const startId = gitWorkspaceIdentity();
 	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
 	const target = await resolveGitCommandRepo("Create Branch", explicitRepoRoot, false);
 	if (!target || isStale()) return;
-	const typed = await ask("Name of the new branch", ticketAtHand() ? `${ticketAtHand()}-` : "");
+	const typed = await ask(from ? `Name of the new branch, from ${from.name}` : "Name of the new branch", ticketAtHand() && !from ? `${ticketAtHand()}-` : "");
 	if (!typed?.trim() || isStale()) return;
-	// A name typed as words is meant with hyphens: git takes no space.
-	const res = await backend.gitCreateBranch(typed.trim().replace(/\s+/g, "-"), target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+	// The files change with it, as with a switch.
+	if (from && (!(await confirmDirtyFilesForGitAction(`switching to "${asRefName(typed)}"`, target.root, startId)) || isStale())) return;
+	const res = await backend.gitCreateBranch(asRefName(typed), target.root, from?.ref).catch(gitFailed);
 	if (isStale()) return;
 	if (res.ok) await afterGitChanged(target.root, isStale);
 	notify(res.message, res.ok ? "info" : "error");
@@ -3028,27 +3190,17 @@ export async function gitMergeBranchForRepo(explicitRepoRoot?: string) {
  * Lists the files that changed since a tag, a branch or a commit, with the tickets their commits name, in a table that
  * is saved where the user says (ADR 0087).
  */
-export async function gitFilesSinceCommand(explicitRepoRoot?: string) {
+export async function gitFilesSinceCommand(explicitRepoRoot?: string, place?: GitPlace) {
 	const [{ gitWorkspaceIdentity, repoForPath }, { filesCsv, filesWithTickets, ticketsNamed }, { createFileWithText, docs }] = await Promise.all([import("./git"), import("../shared/filesSince"), import("./project")]);
 	const startId = gitWorkspaceIdentity();
 	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
 	const target = await resolveGitCommandRepo("List the Files Changed", explicitRepoRoot, true);
 	if (!target || isStale()) return;
-	const [tags, branches, recent] = await Promise.all([backend.gitTags(target.root).catch(() => []), backend.gitBranches(target.root).catch(() => null), backend.gitRecentLog(50, target.root).catch(() => [])]);
+	// The last commit itself has nothing after it.
+	const items = place ? [] : await gitPlaces(target.root, false);
 	if (isStale()) return;
-	if (!recent.length) return notify("There is no commit here yet to compare with.");
-	type Since = { ref: string; name: string };
-	const day = (time: number) => localDay(new Date(time));
-	const picked = await quickPick<Since>({
-		title: `${target.name ? `${target.name} — ` : ""}Files changed since`,
-		placeholder: "Which tag, branch or commit?",
-		items: [
-			...tags.map((tag) => ({ label: tag.name, value: { ref: `refs/tags/${tag.name}`, name: tag.name }, icon: "tag" as const, description: day(tag.time) })),
-			...(branches?.branches ?? []).filter((branch) => !branch.current).map((branch, at) => ({ label: branch.name, value: { ref: `refs/heads/${branch.name}`, name: branch.name }, icon: "git-branch" as const, description: branch.lastSubject, divide: at === 0 && tags.length > 0 })),
-			// The last commit itself has nothing after it.
-			...recent.slice(1).map((commit, at) => ({ label: commit.subject, value: { ref: commit.sha, name: commit.shortSha }, icon: "git-commit" as const, description: `${commit.shortSha} · ${day(commit.time)}`, divide: at === 0 })),
-		],
-	});
+	if (!place && !items.length) return notify("There is no commit here yet to compare with.");
+	const picked = place ?? (await quickPick<GitPlace>({ title: `${target.name ? `${target.name} — ` : ""}Files changed since`, placeholder: "Which tag, branch or commit?", items }));
 	if (!picked || isStale()) return;
 	const since = await backend.gitFilesSince(picked.ref, target.root).catch((e: any) => void notify(`The files are not listed: ${String(e?.message ?? e)}`, "error"));
 	if (!since || isStale()) return;
@@ -3107,8 +3259,13 @@ export async function gitAbortMergeForRepo(explicitRepoRoot?: string) {
 	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
 	const target = await resolveGitCommandRepo("Abort Merge", explicitRepoRoot, false);
 	if (!target || isStale()) return;
-	const ABORT = "Give up the merge";
-	if ((await choose("Give up the merge that is under way? What was settled in its files is lost, and they are as they were before it. Changes in other files stay.", [ABORT], { danger: ABORT })) !== ABORT || isStale()) return;
+	const { repoStatusFor } = await import("./git");
+	const status = repoStatusFor(target.root);
+	const what = status?.step ?? "merge";
+	const rest = status?.toCome ? ` ${status.toCome === 1 ? "The commit" : `The ${status.toCome} commits`} still to come ${status.toCome === 1 ? "is" : "are"} left out, and those before stay.` : "";
+	const goes = status?.between ? "" : " What was settled or changed in its files since is lost, and they are as they were before it. Changes in other files stay.";
+	const ABORT = `Give up the ${what}`;
+	if ((await choose(`Give up the ${what} that is under way?${goes}${rest}`, [ABORT], { danger: ABORT })) !== ABORT || isStale()) return;
 	const res = await backend.gitMergeAbort(target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 	if (isStale()) return;
 	if (res.ok) await afterGitChanged(target.root, isStale);

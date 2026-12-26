@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { renameReplacing } from "../src/bun/atomic";
 import { createBackend, type Host } from "../src/bun/backend";
-import { containsOwnRepository, NESTED_REPO_SCAN_LIMITS, scanOwnRepositories } from "../src/bun/git";
+import { containsOwnRepository, Git, NESTED_REPO_SCAN_LIMITS, scanOwnRepositories } from "../src/bun/git";
 import { resolveDirs, workspaceDir } from "../src/bun/paths";
 import { Serial } from "../src/bun/serial";
 import { explorerSelectArgument, fileUriForDbus, openFileCommand, revealFileCommand } from "../src/bun/system";
@@ -40,6 +40,8 @@ import {
 	relativeWithinRoot,
 	READ_MAX_BYTES,
 	resolveRealPath,
+	gitFolderOutside,
+	isGitState,
 	shouldIgnoreWatchEvent,
 	WorkspaceFiles,
 } from "../src/bun/workspace";
@@ -295,6 +297,50 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 		expect(shouldIgnoreWatchEvent("change", ".ssl-studio/settings.json")).toBe(true);
 		expect(shouldIgnoreWatchEvent("rename", ".123.abcdef012345.ssl-studio-tmp")).toBe(true);
 		expect(shouldIgnoreWatchEvent("change", "src/Visible.ssl")).toBe(false);
+	});
+
+	test("[REQ-01] what git does in a terminal is told of: in a repository, below its top and in a worktree; its objects and logs are not", async () => {
+		for (const [rel, told] of [[".git/index", true], [".git\\HEAD", true], [".git/refs/tags/v1", true], [".git/MERGE_HEAD", true], ["sub/.git/packed-refs", true], [".git/HEAD.lock", true], [".git/index.lock", false], [".git/objects/aa/bb", false], [".git/logs/HEAD", false], [".git/COMMIT_EDITMSG", false], ["src/HEAD", false], [".git", false]] as const) expect(isGitState(rel)).toBe(told);
+		const top = fresh("git-told");
+		const git = (at: string, ...args: string[]) => expect(Bun.spawnSync(["git", "-C", at, "-c", "user.name=T", "-c", "user.email=t@example.com", ...args]).exitCode).toBe(0);
+		mkdirSync(join(top, "sub"));
+		writeFileSync(join(top, "sub", "a.ssl"), "one\n");
+		git(top, "init", "-q", "-b", "main");
+		git(top, "add", "-A");
+		git(top, "commit", "-qm", "one");
+		const tree = join(fresh("git-told-tree"), "tree");
+		git(top, "worktree", "add", "-q", "-b", "other", tree);
+		expect([gitFolderOutside(top), gitFolderOutside(join(top, "sub"))]).toEqual([null, join(top, ".git")]);
+		for (const root of [top, join(top, "sub"), tree]) {
+			const ws = new WorkspaceFiles(root);
+			let told = 0;
+			ws.watch(() => {}, () => void told++);
+			const heard = async () => {
+				const before = told;
+				const until = Date.now() + 3000;
+				return async () => {
+					while (told === before && Date.now() < until) await Bun.sleep(20);
+					const now = told > before;
+					await Bun.sleep(250);
+					return now;
+				};
+			};
+			try {
+				await Bun.sleep(120);
+				for (const args of [["commit", "-q", "--allow-empty", "-m", "two"], ["checkout", "-q", "-b", `b${root.length}`]]) {
+					const wait = await heard();
+					git(root, ...args);
+					expect([root, args[0], await wait()]).toEqual([root, args[0], true]);
+				}
+				// To ask git changes nothing: no question leads to the next one.
+				const before = told;
+				await new Git(root).status();
+				await Bun.sleep(300);
+				expect(told).toBe(before);
+			} finally {
+				ws.close();
+			}
+		}
 	});
 
 	test("watch() emits visible external files while filtering UNLISTED dirs and *.ssl-studio-tmp", async () => {

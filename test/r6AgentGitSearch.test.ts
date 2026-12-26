@@ -402,6 +402,14 @@ describe("Wave 4.4 — Git branch vs active ticket mismatch detector", () => {
 		expect(detectBranchTicketMismatch("feature/DEMO-101", "")).toBeNull();
 		expect(detectBranchTicketMismatch(null, "DEMO-101")).toBeNull();
 	});
+
+	test("takes the version of a maintenance or release branch for no ticket", () => {
+		for (const branch of ["maint-5.1", "release-12", "hotfix-2", "DEMO-5.1", "maint/DEMO-5.1.2"]) expect(detectBranchTicketMismatch(branch, "DEMO-101")).toBeNull();
+		// Keys of another kind count when the project has tickets with them, and a point at the end is no version.
+		expect(detectBranchTicketMismatch("ops-12-disk", "DEMO-101")).toBeNull();
+		expect(detectBranchTicketMismatch("ops-12-disk", "DEMO-101", ["OPS-3", "DEMO-101"])?.branchTicket).toBe("OPS-12");
+		expect(detectBranchTicketMismatch("DEMO-102.draft", "DEMO-101")?.branchTicket).toBe("DEMO-102");
+	});
 });
 
 describe("ADR 0034 — in a text editor, Sublime Text's editing keys come before the shell's", () => {

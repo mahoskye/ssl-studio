@@ -523,8 +523,10 @@ describe("R9C responsive 900x800, uiScale=1.6, print/PDF & wrapping invariants",
 
 		const gitItem = blockOf(styleCss, /\.statusbar \.git-item\s*\{\s*flex:/);
 		expect(gitItem).toContain("flex: 0 1 auto;");
-		expect(gitItem).toContain("text-overflow: ellipsis;");
-		expect(gitItem).toContain("max-width: 22ch;");
+		expect(gitItem).toContain("max-width: 40ch;");
+		// The name shortens, and the number of changes after it stays.
+		expect(blockOf(styleCss, /\.statusbar \.git-branch-name\s*\{/)).toContain("text-overflow: ellipsis;");
+		expect(blockOf(styleCss, /\.statusbar \.git-count\s*\{\s*flex:/)).toContain("flex: none;");
 
 		const sizeAlert = blockOf(styleCss, /\.statusbar \.status-size-alert\s*\{/);
 		expect(sizeAlert).toContain("flex: 0 1 auto;");

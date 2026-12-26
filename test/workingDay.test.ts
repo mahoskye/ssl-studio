@@ -10,7 +10,7 @@ import { SearchQuery } from "@codemirror/search";
 import { EditorState } from "@codemirror/state";
 import { createEffect, createRoot, createSignal, flush, mapArray } from "solid-js";
 import { continuesItem } from "../src/shared/listIndent";
-import { formOfTickets, rowTally, statusChoices, statusSaid } from "../src/shared/projectDocs";
+import { decisionFile, decisionLike, formOfTickets, homeOfDecisions, homeOfRegistries, rowTally, statusChoices, statusSaid } from "../src/shared/projectDocs";
 import type { DocFile } from "../src/shared/protocol";
 import { parseCreateTables, sqlTablesToMarkdown } from "../src/shared/sqlSchema";
 import { extractTags } from "../src/shared/tags";
@@ -516,5 +516,48 @@ describe("the third day's findings, in tickets and documents", () => {
 		// The docs folder itself, linked, leads to what lies in it and not to everything below.
 		expect(forgotten("/ws/docs")).toEqual(["decisions/0001-units.md", "decisions/old/0000-first.md", "notes/a.md"]);
 		expect(forgotten("/ws/docs/dec")).toHaveLength(4);
+	});
+});
+
+describe("the fourth day's findings, in documents", () => {
+	test("release notes and minutes are found by their version or day, and are not forgotten documents", () => {
+		const doc = (name: string): DocFile => ({ path: `/ws/docs/${name}`, name, group: "docs", exists: true, title: name });
+		const files = ["releases/5.1.md", "releases/v5.2.0-notes.md", "meetings/2027-04-08-new-boxes.md", "minutes/2027-04.md", "5.3.md", "guide/3-ways.md", "guide/2027.md", "guide/plan.md"].map(doc);
+		// At the top of the docs folder there is no series, and a number alone is neither a version nor a day.
+		expect(orphanDocChecks(files, new Set(), { root: "/ws" }).map((each) => each.path.slice("/ws/docs/".length))).toEqual(["5.3.md", "guide/3-ways.md", "guide/2027.md", "guide/plan.md"]);
+	});
+	test("registries that all lie in one folder of the project's own have it as their home, and others have none", () => {
+		const table = (name: string, outside?: string) => ({ name, group: "registries" as const, exists: true, ...(outside ? { outside } : {}) });
+		expect(homeOfRegistries([])).toBeUndefined();
+		expect(homeOfRegistries([table("boxes.csv", "registry"), table("jobs.csv", "registry"), { name: "a.md", group: "docs", exists: true }])).toBe("registry");
+		expect(homeOfRegistries([table("boxes.csv", "registry"), table("files.csv")])).toBeUndefined();
+		expect(homeOfRegistries([table("boxes.csv", "registry"), table("jobs.csv", "docs/registry")])).toBeUndefined();
+		expect(homeOfRegistries([table("files.csv")])).toBeUndefined();
+		// The catalog of the usual folder is no registry.
+		expect(homeOfRegistries([table("boxes.csv", "registry"), table("INDEX.md")])).toBe("registry");
+	});
+	test("a new decision goes where the project numbers its own, with the next number", () => {
+		const doc = (name: string, group: DocFile["group"] = "docs", kind?: string): DocFile => ({ path: `/ws/docs/${group === "knowledge" ? "knowledge/" : ""}${name}`, name, group, exists: true, ...(kind ? { kind } : {}) });
+		const own = [doc("decisions/0002-the-place.md"), doc("decisions/0010-two-people.md"), doc("decisions/README.md"), doc("guide.md")];
+		expect(homeOfDecisions(own)).toEqual({ folder: "/ws/docs/decisions", last: "/ws/docs/decisions/0010-two-people.md" });
+		expect(homeOfDecisions([doc("adr/0001-a.md")])?.folder).toBe("/ws/docs/adr");
+		// None is numbered, they lie in two folders, the folder is for something else, or the knowledge base has some.
+		expect(homeOfDecisions([doc("decisions/README.md")])).toBeUndefined();
+		expect(homeOfDecisions([doc("decisions/0001-a.md"), doc("adr/0001-b.md")])).toBeUndefined();
+		expect(homeOfDecisions([doc("chapters/01-start.md")])).toBeUndefined();
+		expect(homeOfDecisions([...own, doc("decisions/0001-A.md", "knowledge", "decisions")])).toBeUndefined();
+		expect(decisionFile(own.map((file) => file.name), "A Shipment, whole")).toEqual({ name: "0011-a-shipment-whole.md", number: 11 });
+		expect(decisionFile(["001-Old.md"], "New One")).toEqual({ name: "002-New-One.md", number: 2 });
+		// A day is no number, and one digit is.
+		expect(homeOfDecisions([doc("decisions/2026-11-02-use-x.md"), doc("decisions/2026-12-01-use-y.md")])).toBeUndefined();
+		expect(decisionFile(["1-first.md", "2-second.md"], "Third")).toEqual({ name: "3-third.md", number: 3 });
+		expect(decisionFile([], "First One")).toEqual({ name: "0001-First-One.md", number: 1 });
+	});
+	test("a new decision has the form of the last one, with nothing of what that one says", () => {
+		const next = { title: "Whole or not", number: 6, date: "2027-06-14", ticket: "LIMS-8" };
+		expect(decisionLike("# 5. Settings\n\n2026-09\n\nA word about it.\n\n## Why\n\nBecause.\n\n```\n## not a heading\n```\n\n## What was decided\n\nThis.\n", next)).toBe("# 6. Whole or not\n\n2027-06\n\n## Why\n\n## What was decided\n");
+		expect(decisionLike("# ADR 0005: Settings\n\n**Status:** Accepted\n**Date:** 2026-09-01\n**Decided by:** the team, on\n2026-09-02.\n\n## Context\n", next)).toBe("# ADR 0006: Whole or not\n\n**Status:** Proposed\n**Date:** 2027-06-14\n\n## Context\n");
+		expect(decisionLike("---\ntitle: Settings\nstatus: accepted\nowner: x\n---\n\n# Settings\n\n## Status\n\nAccepted\n\n## Context\n", next)).toBe("---\ntitle: Whole or not\nstatus: proposed\n---\n\n# Whole or not\n\n## Status\n\nProposed\n\n## Context\n");
+		expect(decisionLike("Only a line.\n", next)).toBeNull();
 	});
 });

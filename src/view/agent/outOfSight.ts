@@ -2,7 +2,7 @@
 import { createEffect, createSignal, snapshot } from "solid-js";
 import { sameLines } from "../../shared/stageParts";
 import { backend } from "../backend";
-import { gitRepos } from "../git";
+import { gitRepos, repoForPath } from "../git";
 import { isShown } from "../panels/registry";
 import { canonical, state, workspaceKey } from "../state";
 import { changes, keepChanges, restoreChanges, stillHas, textOf } from "./editorTools";
@@ -12,23 +12,40 @@ import { agent } from "./store";
 const [answerUnseen, setAnswerUnseen] = createSignal(false);
 export { answerUnseen };
 
+/** What git had of a file when the agent's change in it was first looked at, by path. Null for one that is new. */
+const firstInGit = new Map<string, { branch: string; text: string | null; out?: true }>();
+
 /**
  * Of the files the agent changed, those that are staged or committed whole are kept: who puts a change into a commit has
  * decided about it, as in VS Code (ADR 0088). Told by git's own text: the file is as git has it, with the agent's change
  * in it. That holds for a commit made while the app was closed too. It does not for a file that git ignores, for one
  * staged in part, for a change that is only in the editor, or for one that a stash has taken out of the file.
+ *
+ * Who writes the agent's lines anew and commits them has decided too, though nothing of the agent's is left to tell it
+ * by. Then git has another text of the file than it had when the change was first looked at, on the same branch. Not so
+ * once the file was seen as it was before the change: a stash or an undo took it out, and what git gets then is no word on it.
  */
 async function keepWhatIsInGit(unstaged: ReadonlySet<string>) {
 	const workspace = workspaceKey(snapshot(state).workspace);
 	await Promise.resolve();
 	restoreChanges();
+	const listed = new Set(snapshot(changes).list.map((change) => canonical(change.path)));
+	for (const path of firstInGit.keys()) if (!listed.has(path)) firstInGit.delete(path);
 	for (const change of snapshot(changes).list) {
 		const path = canonical(change.path);
-		if (unstaged.has(path) || snapshot(state).dirty[path]) continue;
-		const [inGit, text] = await Promise.all([backend.gitBase(change.path, "index").catch(() => null), textOf(change.path)]);
+		const open = unstaged.has(path) || snapshot(state).dirty[path];
+		const first = firstInGit.get(path);
+		if (open && first) continue;
+		const branch = repoForPath(change.path)?.status?.branch ?? "";
+		const [inGit, text] = await Promise.all([backend.gitBase(change.path, "index").catch(() => undefined), open ? null : textOf(change.path)]);
 		if (workspaceKey(snapshot(state).workspace) !== workspace || snapshot(agent).busy) return;
+		if (inGit === undefined) continue;
+		if (!first) firstInGit.set(path, { branch, text: inGit });
+		if (inGit === null) continue;
 		const same = snapshot(changes).list.find((each) => each.path === change.path);
-		if (inGit !== null && text !== null && sameLines(inGit, text) && same?.after === change.after && stillHas(change, text)) keepChanges([change.path]);
+		if (first && text !== null && first.text !== null && sameLines(first.text, inGit) && sameLines(inGit, text) && !stillHas(change, text)) first.out = true;
+		const writtenAnew = !first?.out && first?.branch === branch && (first.text === null || !sameLines(first.text, inGit));
+		if (text !== null && sameLines(inGit, text) && same?.after === change.after && (stillHas(change, text) || writtenAnew)) keepChanges([change.path]);
 	}
 }
 

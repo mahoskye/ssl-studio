@@ -206,6 +206,8 @@ export function refreshGitSoon() {
 export async function handlePeerGitChanged(payload: BackendEvents["gitChanged"]): Promise<void> {
 	const startId = gitWorkspaceIdentity();
 	if (!startId) return;
+	// After what the app did itself this comes too: with what it asks then it is one question.
+	if (payload.outside) return refreshGitSoon();
 	if (payload.diskChanged) {
 		if (payload.path) {
 			historyChanged.fire(canonical(payload.path));
@@ -251,8 +253,8 @@ export function useGit() {
 		},
 		{ defer: true },
 	);
-	// A commit made in a terminal is not heard of: coming back to the window asks again.
-	// Peer browser-tab Git mutations arrive immediately via `gitChanged` (C3-3).
+	// A commit made in a terminal is told of as `gitChanged`; where git's files cannot be watched, coming back to the
+	// window asks again. Peer browser-tab Git mutations arrive immediately via `gitChanged` (C3-3).
 	onSettled(() => {
 		const focused = () => snapshot(state).workspace && refreshGitSoon();
 		const offPeerGit = on("gitChanged", (payload) => {
@@ -493,7 +495,14 @@ export async function stageSettled(path: string): Promise<void> {
 	if (snapshot(state).dirty[canonical(path)] && !(await save(canonical(path)))) return;
 	if (gitWorkspaceIdentity() !== startId) return;
 	await stage([{ path, staged: null, unstaged: "conflict", settled: true }]);
-	if (gitWorkspaceIdentity() === startId) await openFirstConflict(repoForPath(path)?.root);
+	if (gitWorkspaceIdentity() !== startId) return;
+	const repo = repoForPath(path);
+	const status = repoStatusFor(repo?.root);
+	if (!repo || status?.files.some((each) => each.unstaged === "conflict" && !each.settled)) return openFirstConflict(repo?.root);
+	// It was the last one: the commit is next, and its message stands there already.
+	if (status?.merging === undefined || status.files.some((each) => each.unstaged === "conflict")) return;
+	(await import("./panels/registry")).showPanel("git");
+	(await import("./panels/Git")).typeMessageFor(repo.root);
 }
 
 /** Commits what is staged. True when it was made. */

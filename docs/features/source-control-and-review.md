@@ -3,7 +3,7 @@
 - **Status:** `Active`
 - **Area:** `src/bun/{git,backend}.ts`, `src/shared/{gitStatus,gitRemote,lineDiff,conflicts}.ts`, `src/view/{git,StatusBar,commands,state,style.css}.*`, `src/view/panels/{Git,gitTree}.*`, `src/view/editor/{Review,reviewFlow,gitMarks,conflictMarks}.*`
 - **Last Verified:** `2026-12-25`
-- **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0020](../adr/0020-the-shell-does-what-vs-code-does-and-stays-its-own.md), [ADR 0022](../adr/0022-source-control-is-the-users-own-git.md), [ADR 0085](../adr/0085-branches-are-made-and-merged-here-and-a-conflict-is-settled-in-the-file.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0031](../adr/0031-manual-catalog-reconciliation.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0049](../adr/0049-the-status-bar-starts-with-the-services.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Explorer & Workspace Files](explorer-and-workspace-files.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+- **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0020](../adr/0020-the-shell-does-what-vs-code-does-and-stays-its-own.md), [ADR 0022](../adr/0022-source-control-is-the-users-own-git.md), [ADR 0085](../adr/0085-branches-are-made-and-merged-here-and-a-conflict-is-settled-in-the-file.md), [ADR 0091](../adr/0091-a-release-has-its-tag-and-one-commit-is-brought-over.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0031](../adr/0031-manual-catalog-reconciliation.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0049](../adr/0049-the-status-bar-starts-with-the-services.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Explorer & Workspace Files](explorer-and-workspace-files.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
 
 ---
 
@@ -13,9 +13,9 @@
 
 **Non-goals (explicitly out of scope):**
 - Going to a remote unasked (no fetch on a timer), accounts or passwords in the app, forced pushes, `clone`, and managing remotes (ADR 0022).
-- Rewriting committed history beyond the last commit, or a commit a remote has (`rebase`, `cherry-pick`, `reset --hard`, force checkout, `clean -f`) (ADR 0022).
+- Rewriting committed history beyond the last commit, or a commit a remote has (`rebase`, `reset --hard`, force checkout, `clean -f`) (ADR 0022).
 - A merge editor with three panes, or hunk/line-level partial staging or reverting; files, those in conflict too, are edited in their own tabs (`docs/VSCODE-AUDIT.md`, ADR 0022, ADR 0085).
-- Deleting or renaming branches, and merging a remote's branch other than by a pull.
+- Deleting or renaming branches, merging a remote's branch other than by a pull, several commits brought over at once, and annotated tags (ADR 0091).
 - Git gutter marks in CodeMirror 6 Markdown Live Preview (gutter marks attach to Monaco code editors only).
 - Owning multi-root folder membership, `.ssl-workspace` persistence, fail-closed read-only lock policy, or `git.reposOpen` (cross-linked to [Multi-Root Workspaces](multi-root-workspaces.md)).
 - Owning SQLite local history storage (`src/bun/history.ts`), Markdown diff segmentation (`src/shared/markdownDiff.ts`), or shell StatusBar/menu/tab strip primitives (cross-linked to sibling specs and ADRs).
@@ -28,7 +28,7 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 
 | ID | Behavior | Trigger | Expected outcome |
 | --- | --- | --- | --- |
-| `REQ-01` | Local Git status | Open / poll / focus | Runs local `git` w/ English msgs, parses porcelain v2, detects `.git` appearing or gone. |
+| `REQ-01` | Local Git status | Open / git / focus | Runs local `git` w/ English msgs, parses porcelain v2, detects `.git` appearing or gone. |
 | `REQ-02` | Subdir repo scope | Folder inside repo | Lists workspace folder only, counts `stagedOutside`, resolves cross-subdir staged renames. |
 | `REQ-03` | Nested repo guard | Repo / submodule | Tags untracked nested repos & tracked submodules (`S...`) `repository: true`; skips discard. |
 | `REQ-04` | Stage & unstage | Row/folder/section | Batches by `100`, warns on unsaved edits, unstages rename pairs & unborn HEAD (`rm --cached`). |
@@ -39,7 +39,7 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 | `REQ-09` | Local stash ops | Btn / cmd / menu | Stashes all, new files too, or chosen ones; pops/applies a specific `stash@{n}` w/ dirty confirm. |
 | `REQ-10` | Line blame & ticket | Cmd / menu / btn | Blames line (warns if dirty, notes past-EOF), offers commit diff, ticket open/search, SHA copy. |
 | `REQ-11` | Changes list & tree | Panel render / menu | Shows Merge/Staged/Changes (`<=500`), List/Tree, Collapse All, hover & keyboard folder menus. |
-| `REQ-12` | Commit Graph & diff | Graph accordion | Lists 25 commits (`-m --first-parent`), rail, refs, relative age & files; opens commit diff. |
+| `REQ-12` | Commit Graph & diff | Graph accordion | Lists 25 commits & older ones on demand, rail, refs, age, all files; diffs; a commit's menu. |
 | `REQ-13` | Ticket & doc aids | Stage / active tkt | Ticket chips, draft msg, branch mismatch, doc readiness (incl. multi-root Primary) & changelog. |
 | `REQ-14` | Git diff comparison | Click row / menu | Opens read-only `ReviewView` (switches `centerView`), keeps sidebar focus w/ shell Esc close. |
 | `REQ-15` | Multi-format Review | Open diff / review | Monaco Split/Inline, WCAG AA Rendered Markdown w/ scroll sync, & LCS-backed CSV/TSV Table diff. |
@@ -57,6 +57,9 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 | `REQ-27` | Stage a part | Diff / cmd / menu | Stages or unstages one change or the selected lines, index only; refused if a text changed. |
 | `REQ-28` | Diff follows git | Commit / stage | An open comparison shows what differs now, or says that nothing differs any more. |
 | `REQ-29` | Files changed since | Cmd / menu | Lists files since a tag, branch or commit with change and named tickets, saved as a CSV. |
+| `REQ-30` | Tags | Cmd / menu / graph | Names a commit; deletes or pushes one tag when asked; a branch can begin at a tag or commit. |
+| `REQ-31` | Bring one over | Cmd / menu | Offers commits not here first; keeps message & author; a conflict goes as in a merge. |
+| `REQ-32` | Revert a commit | Graph / cmd / menu | Takes one commit back into the staged changes with its message; committed or given up by hand. |
 
 **Behavioral details:**
 - For `REQ-01` and `REQ-02`, `Git.repository(true)` checks `nearestDotGit(root)` on each `status()` or `init()` call so a folder initialized in a terminal (`git init`), cloned later, or stripped of `.git` is discovered without restarting the app, while avoiding redundant `rev-parse` spawns when `.git` has not moved. Paths inside a subdirectory workspace preserve leading spaces in both `--show-prefix` and `-z` filenames, and `git.diff()` defaults to `-- .` so parent-repository changes outside the workspace folder are never leaked.
@@ -70,10 +73,14 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 - For `REQ-26` (ADR 0087), a merge says how many files are in conflict and opens first one that has marks. A binary file in conflict has a page (`SidesOfConflict` in `FileView.tsx`) that says whose side is in the folder and offers both. "No conflict is left in…" goes when the file is staged or another is in front.
 - For `REQ-27` (ADR 0087), `stageParts.ts` makes the text to stage from the two that were shown and the changes chosen, and `Git.stageParts()` enters it with `hash-object` and `update-index`. It compares both texts with git and the folder first and refuses where one is another by now. The file in the folder is never written. From the editor the file has to be saved.
 - For `REQ-28`, a comparison is given `follow`, asked at each status of git (`comparedNow()`). It follows the editor's wrap setting, and `Alt+Z` works in it.
-- For `REQ-29` (ADR 0087), `Git.filesSince()` compares with the commit both sides have in common and reads each commit's own changes (`log -c`), and `filesSince.ts` puts the tickets to the files. Words like `UTF-8` are no ticket unless the project has tickets of that name. The notice says what is not in the list: changes that are not committed, and commits that only the other side has.
+- For `REQ-29` (ADR 0087), `Git.filesSince()` lists what differs from the place that is named and was changed here since the two parted (a bug mended on both sides alike is no difference), and reads each commit's own changes (`log -c`), and `filesSince.ts` puts the tickets to the files. Words like `UTF-8` are no ticket unless the project has tickets of that name. The notice says what is not in the list: changes that are not committed, and commits that only the other side has.
+- For `REQ-30` (ADR 0091), `Git.createTag()` names a commit without signing, `pushTag()` sends that tag alone, and a tag that is there already is refused, here and on the remote. `Git.createBranch()` takes `from`, a full ref or an id.
+- For `REQ-31` (ADR 0091), `Git.commitsToPick()` compares with `--cherry-pick --right-only` and puts the last ones that were `brought` over under them, and `Git.cherryPick()` refuses a merge and what is under way. `GitStatus.step` says that it is no merge that is under way; `merging` has its message. `abortMerge()` gives up any of the three and keeps what was staged beside it, and the commits before it where a terminal began with several (`toCome`, `between`, from git's `sequencer/todo`). One that changes nothing here is skipped.
+- For `REQ-32` (ADR 0091), `Git.revert()` never commits: it runs `git revert --no-commit`, which leaves `REVERT_HEAD`, so the box, the branch label and `abortMerge()` treat it as a step under way. It refuses a merge, staged changes (they would go into the same commit) and a commit of which nothing is left. `stepMessage()` puts the ticket first where the reverted commit began with one of the project's keys.
+- For `REQ-13`, `detectBranchTicketMismatch()` knows a key by the tickets of the project or the active one: `maint-5.1` is none. The active ticket is the first of the keys offered for a message.
 - For `REQ-10` (`Q7`), `git-blame-line` warns when the active file has unsaved edits (noting blame reflects saved disk lines) and distinguishes cursor lines past disk EOF from `"outside Git or untracked file"`.
 - For `REQ-11` (`B9`), Tree View folder rows support `onMenu` keyboard context menus (`ContextMenu` / `Shift+F10` / right-click) for folder-level Stage, Unstage, and Discard (ADR 0010), and Graph commit file rows support `ContextMenu` / `Shift+F10` matching Ticket commit rows.
-- For `REQ-12` (`Q6`), `Git.recentLog(25)` passes `-m -M --first-parent` and `Git.commitFile()` passes `-m -M --first-parent` on `diff-tree` so merge commits list and diff renamed files against parent 1; Graph commit rows omit `aria-expanded` when a commit has zero changed files.
+- For `REQ-12` (`Q6`), `Git.recentLog()` is asked for one commit more than is shown, which tells whether there are older ones. It passes `-m -M --first-parent` and `Git.commitFile()` passes `-m -M --first-parent` on `diff-tree` so merge commits list and diff renamed files against parent 1; Graph commit rows omit `aria-expanded` when a commit has zero changed files.
 - For `REQ-13` and `REQ-19` (`Q4`, `B2`, `B3`, `B10`), commit message drafts are unified in `repoMessages` keyed by canonical repo root (pruning only removed folders on live multi-root edits while clearing cleanly via `onWorkspaceFullReset` even when `GitPanel` is unmounted), header overflow `Commit` and `Draft Commit Message` operate on `currentRepo()`, Primary's `branchMismatch` and `docDrift` render inside the Primary repo section in multi-root mode too, shared-repo multi-root paths/drafts/Graph commit opens resolve across `repoTop` + `folderRoots`, and `gitRepos()` / `findReadOnlyBlockerForRepo()` fail closed when any sibling folder or `repoTop` encloses a nested read-only root.
 - For `REQ-14`, `REQ-15`, and `REQ-16` (`Q5`, `Q7`, `B1`, `B4`, `C3-5`, `C3-6`), `openReview()` / `openComparison()` switch `state.centerView` back to `"editors"`, preserve `untitled:*` and Windows UNC/leading-backslash paths verbatim, and call `keepTab()` only after replacement is confirmed; `reviewFlow.close()` cancels pending/queued opens across workspace resets and live Secondary folder removal closes reviews targeting removed folders. Opening a read-only comparison from Source Control preserves sidebar focus for rapid arrow-key browsing while a bubble-phase shell `Escape` handler closes read-only comparisons unless focus is in a text input, editor, terminal, modal, or menu (ADR 0034), and remounting `EditorGroup`, `MarkdownLiveEditor`, or `PlanView` preserves connected external sidebar focus (`shouldPreserveExternalFocusOnMount`) rather than stealing focus; closing `ReviewView` while focus was inside it restores focus via `focusEditor()` onto the active editor or synchronously hydrated `Start` surface (never `document.body`), `onKey` guards IME composition (`isComposing` / `229`), and `focusCenterSurface()` scopes `.diff` focusables properly. Rendered Markdown diff styles live exclusively in `src/view/style.css` (removing the overriding inline `<style>` in `Review.tsx`) for 27-theme WCAG AA contrast, and CSV/TSV Table diff upgrades duplicate/blank col-0 fallback to LCS row alignment via `alignLines()` from `src/shared/lineDiff.ts`.
 - For `REQ-17` and `REQ-18` (`Q8`, `B5`, `B6`, `B7`, `C3-3`, `C3-4`, `C3-8`, `C3-10`), `useGitMarks` checks the file's own `repoForPath(p)` without falling back to Primary for non-Git or newly-added secondary folders, requires an active `documents` entry matching `editor.getModel()`, and subscribes to `editor.onDidChangeModel`. `StatusBar.tsx` resolves `activeRepo` only from repos with non-null `status` and displays the workspace-wide `changedCount` pill with a multi-repo tooltip breakdown (`N in <Repo>, M total`). `refreshGit()` avoids redundant double polling of Primary, resets cleanly on `onWorkspaceFullReset` (alongside mounted `GitPanel` local disclosure state), skips folders removed mid-flight in `gitRepos()`, isolates per-repo status errors, and reacts to shared web-host `gitChanged` peer broadcasts (`Host.emitPeer`) so sibling tabs stay in sync across Git mutations.
@@ -188,6 +195,7 @@ Append-only log of changes from the initial design.
 | `2026-12-25` | No marks from git | Called settled | A binary or UTF-16 file in conflict is staged on purpose, by its own row. |
 | `2026-12-25` | Stash of a file | Took staged ones | What is staged of other files stays staged; a renamed file goes whole. |
 | `2026-12-25` | One side, whole | In the terminal | A file without git's marks asks which side it is to be, and is staged so (ADR 0085). |
+| `2026-12-25` | Git in a terminal | Seen on focus | Git's own files are watched, so a commit in a terminal shows at once (`REQ-01`). |
 | `2026-12-25` | Rendered review | Sides not level | What was added has as much room across from it, and changed front matter is in sight. |
 | `2026-12-25` | Part of a change | Whole files only | One change or the selected lines are staged or taken out from the diff (ADR 0087). |
 | `2026-12-25` | Diff after commit | Stayed as it was | It shows what differs now, or that nothing does any more. |
@@ -199,6 +207,20 @@ Append-only log of changes from the initial design.
 | `2026-12-25` | Graph | Half the panel | Its upper border can be dragged; the height is remembered, a double click resets it. |
 | `2026-12-25` | Beside a diff | Another file's | Outline and properties of a file that is not the one compared are not shown. |
 | `2026-12-25` | Turnover list | By hand | Files changed since a tag, with the tickets their commits name (ADR 0087). |
+| `2026-12-25` | Tags | In the terminal | A tag is made, deleted and pushed here, by itself (ADR 0091). |
+| `2026-12-25` | One commit | Whole branches | A commit of another branch is brought over with its message and author (ADR 0091). |
+| `2026-12-25` | Revert a commit | Terminal only | In a commit's menu, the panel's menu and the palette; staged and looked at before it is committed. |
+| `2026-12-25` | Commit button | Dimmed when unstaged | Lit where a click asks whether to stage and commit; its title says so. |
+| `2026-12-25` | Files since a tag | Since they parted | Only what differs from the release itself; without tickets that were reverted since. |
+| `2026-12-25` | A step under way | Merges only | A cherry-pick or revert is named, has its message in the box and can be given up. |
+| `2026-12-25` | Version branches | Taken for tickets | `maint-5.1` is no ticket `MAINT-5`: a key is one that the project uses. |
+| `2026-12-25` | Older commits | 25 and no more | The graph says that there are older ones and brings them; all files of a commit are listed. |
+| `2026-12-25` | Date ahead | Called "now" | A commit whose date is still to come is shown with its date. |
+| `2026-12-25` | Last conflict | Keyboard nowhere | Staged, it leads to the message in Source control, ready for `Ctrl+Enter`. |
+| `2026-12-25` | Long branch names | Cut, count gone | In the status bar the name shortens with `…`, and the number of changes stays. |
+| `2026-12-25` | Offered tickets | Active one last | The ticket that is worked on is the first of the keys offered for a message. |
+| `2026-12-25` | Conflict, file open | No side offered | The words over it are asked for again once the keyboard has left; before, only a click brought them. |
+| `2026-12-25` | Conflict again | Stayed in Live | After a merge given up and made again, a document is shown as text again. |
 
 ---
 
@@ -237,6 +259,9 @@ Verified `2026-12-13` via Cycle 3 deterministic suites (Bun `1.4.4`, `LC_ALL=C` 
 | `REQ-27` | `PASS` | `unit, live-ui` | `test/stageParts.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-25 |
 | `REQ-28` | `PASS` | `unit, live-ui` | `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-25 |
 | `REQ-29` | `PASS` | `unit, live-ui` | `test/filesSince.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-25 |
+| `REQ-30` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `REQ-31` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `REQ-32` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts` |
 | `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-03` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), `test/r6AgentGitSearch.test.ts`, QA live-ui |

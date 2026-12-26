@@ -21,6 +21,7 @@ import {
 	csvDelimiterForPath,
 	csvDelimiterOf,
 	csvDuplicateKeys,
+	csvKeyIsPair,
 	csvEditsKeepingDelimiter,
 	csvFirstRecordCell,
 	csvRow,
@@ -59,6 +60,7 @@ import {
 	remapColumnIndex,
 	removeColumnFromRules,
 	rowMatchesColumnFilters,
+	ruleFitsColumn,
 	ruleForColumn,
 	showColumn,
 	suggestionsForColumn,
@@ -149,7 +151,7 @@ import {
 	type CodeCheckStop,
 	type KeyOs,
 	type SortSpec,
-	withLineBreak,
+	breaksLine, withLineBreak,
 	type TableIssue,
 	type TableViewStateSnapshot,
 	type UnreadFile,
@@ -897,6 +899,8 @@ export function TableView(props: { path: string; group?: number }) {
 	const csvConfig = createMemo(() => effectiveCsvTableConfig(state.settings.csvTable));
 	const headerName = (col: number) => table().header[col]?.text.trim() ?? "";
 	const columnRule = (col: number) => ruleForColumn(csvConfig(), headerName(col));
+	/** The columns whose own words are the rule's: elsewhere no value is a slip, and the rule's words are not offered. */
+	const fittingCols = createMemo(() => new Set(table().header.flatMap((_, col) => (ruleFitsColumn(columnRule(col), table().rows.map((cells) => cells[col]?.text ?? "")) ? [col] : []))));
 
 	const [filter, setFilter] = createSignal("");
 	// The rows' text filter is out of sight until the table's menu asks for it (ADR 0050); Ctrl+F here is Find.
@@ -1008,8 +1012,10 @@ export function TableView(props: { path: string; group?: number }) {
 					return;
 				}
 				if (targetEl?.closest("input, textarea")) return;
+				// Several cells become the active one again, which keeps the keyboard: without it the arrows went nowhere.
+				if (!cellAnchor()) return;
 				e.preventDefault();
-				clearCellSelection();
+				setCellAnchor(null);
 			};
 			window.addEventListener("keydown", onKeyDown);
 			return () => window.removeEventListener("keydown", onKeyDown);
@@ -1576,7 +1582,7 @@ export function TableView(props: { path: string; group?: number }) {
 			const needle = dirty ? draft.trim().toLowerCase() : "";
 			const seen = new Set<string>();
 			const out: CellPickerOption[] = [];
-			for (const entry of knownBadgeValues(rule)) {
+			for (const entry of fittingCols().has(ed.column) ? knownBadgeValues(rule) : []) {
 				const k = entry.value.toLowerCase();
 				seen.add(k);
 				if (needle && !k.includes(needle)) continue;
@@ -2078,7 +2084,10 @@ export function TableView(props: { path: string; group?: number }) {
 		if (columnRule(0)) return false;
 		return true;
 	});
-	const duplicateEntries = createMemo(() => (isCol0KeyLike() ? csvDuplicateKeys(table(), 0) : []));
+	/** What names a row: the first column, or the first two together. */
+	const keyIsPair = createMemo(() => isCol0KeyLike() && csvKeyIsPair(table()));
+	const duplicateEntries = createMemo(() => (isCol0KeyLike() ? csvDuplicateKeys(table(), 0, keyIsPair() ? 1 : 0) : []));
+	const keyColumnsSaid = () => (keyIsPair() ? `“${headerName(0)}” and “${headerName(1) || "column 2"}”` : `“${headerName(0) || "Column 1"}”`);
 	const duplicateRowSet = createMemo(() => {
 		const set = new Set<number>();
 		for (const d of duplicateEntries()) {
@@ -2113,7 +2122,7 @@ export function TableView(props: { path: string; group?: number }) {
 			if (isPathColumn(c)) pathCols.add(c);
 			if (isTicketCol(c)) ticketCols.add(c);
 			const r = columnRule(c);
-			if (r) badgeRules.set(c, r);
+			if (r && fittingCols().has(c)) badgeRules.set(c, r);
 		}
 		// The states of another system ("To Do") are no slips of this project's.
 		if (ofTickets()) badgeRules.clear();
@@ -2136,7 +2145,7 @@ export function TableView(props: { path: string; group?: number }) {
 							row: r,
 							column: 0,
 							kind: "duplicate-key",
-							message: `Duplicate key “${trimmed}” in “${headerName(0) || "Column 1"}”`,
+							message: `Duplicate key “${trimmed}${keyIsPair() ? `, ${cells[1]?.text.trim() ?? ""}` : ""}” in ${keyColumnsSaid()}`,
 						});
 					}
 				}
@@ -3943,7 +3952,7 @@ export function TableView(props: { path: string; group?: number }) {
 		const dups = duplicateEntries();
 		if (!dups.length) return "";
 		const preview = dups.slice(0, 3).map((d) => d.key).join(", ");
-		return `${dups.length} duplicate ${dups.length === 1 ? "key" : "keys"} in “${headerName(0) || "column 1"}” (${preview}${dups.length > 3 ? ", …" : ""}).`;
+		return `${dups.length} duplicate ${dups.length === 1 ? "key" : "keys"} in ${keyColumnsSaid()} (${preview}${dups.length > 3 ? ", …" : ""}).`;
 	});
 
 	/** Applies a single column value across all visible selected rows in one undoable edit. */
@@ -5035,11 +5044,13 @@ export function TableView(props: { path: string; group?: number }) {
 	};
 
 	const openFind = (withReplace: boolean) => {
+		// To the replace box only from the find box, as in VS Code: from a cell, what is typed next is searched for.
+		const toReplace = withReplace && findOpen() && Boolean(findInputEl) && document.activeElement === findInputEl;
 		closeFilterMenu(false);
 		setFindOpen(true);
 		if (withReplace) setReplaceOpen(true);
 		queueMicrotask(() => {
-			if (withReplace && findQuery()) {
+			if (toReplace) {
 				replaceInputEl?.focus();
 				replaceInputEl?.select();
 			} else {
@@ -5072,6 +5083,11 @@ export function TableView(props: { path: string; group?: number }) {
 		revealMatch(m[next]!);
 	};
 
+	/** With nothing left to replace the buttons go off, and the keyboard would go with the one that was clicked. */
+	const keepKeyboardInFindBar = () => {
+		if (document.activeElement instanceof HTMLButtonElement && document.activeElement.closest(".table-find-bar")) replaceInputEl?.focus();
+	};
+
 	const replaceCurrent = () => {
 		if (!guardWritable()) return;
 		const match = activeFindMatch();
@@ -5084,6 +5100,7 @@ export function TableView(props: { path: string; group?: number }) {
 		const oldVal = table().rows[match.row]?.[match.column]?.text ?? "";
 		const nextVal = replaceCellMatches(oldVal, query, rep, opts);
 		if (nextVal !== oldVal) {
+			if (findMatches().length === 1) keepKeyboardInFindBar();
 			pinRowIfFiltered(match.row);
 			changeCell(match.row, match.column, nextVal);
 		}
@@ -5131,6 +5148,8 @@ export function TableView(props: { path: string; group?: number }) {
 				updates.push({ row: m.row, col: m.column, value: nextVal });
 			}
 		}
+		// Before the change: with it the button is off already, and the keyboard nowhere.
+		keepKeyboardInFindBar();
 		const changed = applyCellUpdates(updates);
 		if (!changed) return;
 		setFindMatchIdx(0);
@@ -6692,7 +6711,8 @@ export function TableView(props: { path: string; group?: number }) {
 			onPaste={(e) => {
 				if (editing()) return;
 				const target = e.target as HTMLElement | null;
-				if (target?.closest("input, textarea")) return;
+				// What is pasted while the find bar has the keyboard, on a button of it too, is not meant for a cell.
+				if (target?.closest("input, textarea, .table-find-bar")) return;
 				if (!activeCell()) return;
 				const raw = e.clipboardData?.getData("text/plain");
 				if (!raw) return;
@@ -7122,6 +7142,10 @@ export function TableView(props: { path: string; group?: number }) {
 								if (e.key === "Enter") {
 									e.preventDefault();
 									findStep(e.shiftKey ? -1 : 1);
+								} else if (e.key === "Tab" && !e.shiftKey && replaceOpen() && !isReadOnly()) {
+									// From the one box to the other, as in VS Code and in the documents' find bar.
+									e.preventDefault();
+									replaceInputEl?.select();
 								} else if (e.key === "Escape") {
 									e.preventDefault();
 									e.stopPropagation();
@@ -7269,6 +7293,9 @@ export function TableView(props: { path: string; group?: number }) {
 										e.preventDefault();
 										if (e.ctrlKey || e.metaKey || e.altKey) replaceAll();
 										else replaceCurrent();
+									} else if (e.key === "Tab" && e.shiftKey) {
+										e.preventDefault();
+										findInputEl?.select();
 									} else if (e.key === "Escape") {
 										e.preventDefault();
 										e.stopPropagation();
@@ -7652,7 +7679,7 @@ export function TableView(props: { path: string; group?: number }) {
 												const open = () => openEdit() !== null;
 												const rule = () => columnRule(col());
 												const badgeTone = () => badgeToneForValue(rule(), value());
-												const unrecognizedBadge = () => !ofTickets() && isUnrecognizedBadgeValue(rule(), value());
+												const unrecognizedBadge = () => !ofTickets() && fittingCols().has(col()) && isUnrecognizedBadgeValue(rule(), value());
 												const emptyPrimaryKey = () =>
 													col() === 0 &&
 													isCol0KeyLike() &&
@@ -7870,7 +7897,7 @@ export function TableView(props: { path: string; group?: number }) {
 																			value={initVal}
 																			rows={boxRows(initVal)}
 																			onInput={(e) => void (e.currentTarget.rows = boxRows(e.currentTarget.value))}
-																			aria-label={`${headerName(targetCol) || "Cell"}, row ${rowIdx + 1} (${tableModKeyLabel()}+Enter to save)`}
+																			aria-label={`${headerName(targetCol) || "Cell"}, row ${rowIdx + 1} (Shift+Enter for new line)`}
 																			ref={(el) =>
 																				queueMicrotask(() => {
 																					if (!el.isConnected) return;
@@ -7890,9 +7917,13 @@ export function TableView(props: { path: string; group?: number }) {
 																				if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
 																					e.preventDefault();
 																					finish(e.currentTarget.value, cellRange()?.isMulti ? "range" : "down");
-																				} else if (e.key === "Enter" && e.altKey) {
+																				} else if (e.key === "Enter" && breaksLine(e)) {
 																					e.preventDefault();
 																					breakLineIn(e.currentTarget);
+																				} else if (e.key === "Enter") {
+																					// As in Excel and Sheets, a cell of several lines too: Enter is done with it.
+																					e.preventDefault();
+																					finish(e.currentTarget.value, "down");
 																				} else if (e.key === "Tab") {
 																					e.preventDefault();
 																					finish(e.currentTarget.value, e.shiftKey ? "prev" : "next");
@@ -8079,7 +8110,7 @@ export function TableView(props: { path: string; group?: number }) {
 																	rows={boxRows(seed)}
 																	onInput={(e) => void (e.currentTarget.rows = boxRows(e.currentTarget.value))}
 																	placeholder={colLabel()}
-																	aria-label={`New row, ${colLabel()} (${tableModKeyLabel()}+Enter to save)`}
+																	aria-label={`New row, ${colLabel()} (Shift+Enter for new line)`}
 																	ref={(el) =>
 																		queueMicrotask(() => {
 																			if (!el.isConnected) return;
@@ -8094,9 +8125,13 @@ export function TableView(props: { path: string; group?: number }) {
 																		if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
 																			e.preventDefault();
 																			finish(e.currentTarget.value, "down");
-																		} else if (e.key === "Enter" && e.altKey) {
+																		} else if (e.key === "Enter" && breaksLine(e)) {
 																			e.preventDefault();
 																			breakLineIn(e.currentTarget);
+																		} else if (e.key === "Enter") {
+																			// As in Excel and Sheets, a cell of several lines too: Enter is done with it.
+																			e.preventDefault();
+																			finish(e.currentTarget.value, "down");
 																		} else if (e.key === "Tab") {
 																			e.preventDefault();
 																			finish(e.currentTarget.value, e.shiftKey ? "prev" : "next");
@@ -8277,7 +8312,9 @@ export function TableView(props: { path: string; group?: number }) {
 										<span class="table-footer-sep" aria-hidden="true" />
 										<span class="table-status-strip" role="group" aria-label={`Filter by ${stName()}`}>
 											<For each={entries()}>
-												{([statusKey, count]) => {
+												{([statusKey]) => {
+													// As in the menu of its filter: of the rows that the other filters leave.
+													const count = () => optionsForColumn(stCol()).find((option) => option.key === statusKey)?.count ?? 0;
 													const tone = () => badgeToneForValue(stRule(), statusKey) ?? "waiting";
 													const label = () => statusKey || "(empty)";
 													const isActive = () => activeSingleStatusFilter() === statusKey;
@@ -8288,13 +8325,13 @@ export function TableView(props: { path: string; group?: number }) {
 															aria-pressed={isActive() ? "true" : "false"}
 															title={
 																isActive()
-																	? `Showing ${stName()} “${label()}” (${count}). Click to clear filter.`
-																	: `Filter by ${stName()} “${label()}” (${count})`
+																	? `Showing ${stName()} “${label()}” (${count()}). Click to clear filter.`
+																	: `Filter by ${stName()} “${label()}” (${count()})`
 															}
 															onClick={() => toggleStatusTallyFilter(statusKey)}
 														>
 															<span>{label()}</span>
-															<span class="table-status-pill-count">{count}</span>
+															<span class="table-status-pill-count">{count()}</span>
 														</button>
 													);
 												}}

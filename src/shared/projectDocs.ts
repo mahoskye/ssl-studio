@@ -1,6 +1,7 @@
 import { CATALOG_FILE, type CatalogItem } from "./catalog";
 import { frontMatter, quoteYamlText } from "./frontMatter";
-import { baseName, isInside, joinPath, relativePath } from "./paths";
+import { documentHeadings } from "./markdownEdit";
+import { baseName, dirName, isInside, joinPath, relativePath } from "./paths";
 import type { DocFile, DocGroup } from "./protocol";
 
 // What a project's documents are, beyond its README: the tickets that drive
@@ -125,6 +126,51 @@ export const PROMPTS = {
 	contract: "Where the agreed specification is kept, and who answers for it on each side.",
 	state: "One paragraph.",
 } as const;
+/**
+ * A new decision in the form of one that is there: its front matter where it has some, its heading with the number,
+ * the lines under it that say a day or a status, and its headings with nothing under them. Null where it has no
+ * headings to take over.
+ */
+export function decisionLike(text: string, decision: { title: string; number: number; date: string; ticket?: string }): string | null {
+	const headings = documentHeadings(text);
+	const top = headings.find((heading) => heading.level === 1);
+	const parts = headings.filter((heading) => heading.level === 2);
+	if (!top || !parts.length) return null;
+	const lines = text.split(/\r?\n/);
+	const { values } = frontMatter(text);
+	// In the capitals the word had.
+	const like = (was: string, word: string) => (/^[A-Z]/.test(was.trim()) ? word[0]!.toUpperCase() + word.slice(1) : word);
+	const one = (value: unknown) => String(Array.isArray(value) ? (value[0] ?? "") : (value ?? ""));
+	const fresh: [string, string | undefined][] = [
+		["title", quoted(decision.title)],
+		["status", like(one(values.status), "proposed")],
+		["date", decision.date],
+		["ticket", decision.ticket && quoted(decision.ticket)],
+	];
+	const front = fresh.filter(([key]) => key in values);
+	const numbered = /^((?:ADR|Decision)?[\s-]*)(\d+)(\s*[.:)–—-]\s*|\s+)/i.exec(top.text);
+	const heading = numbered ? `${numbered[1]}${String(decision.number).padStart(numbered[2]!.startsWith("0") ? numbered[2]!.length : 0, "0")}${numbered[3]}${decision.title}` : decision.title;
+	const DAY = /\b\d{4}-\d{2}(?:-\d{2})?\b/;
+	const said: string[] = [];
+	for (const line of lines.slice(top.line, parts[0]!.line - 1)) {
+		const day = DAY.exec(line)?.[0];
+		const labelled = /^((?:[-*]\s+)?\**(\w[\w ]*?)\**:\**)(\s*)(.*)$/.exec(line);
+		if (labelled && /^status$/i.test(labelled[2]!)) said.push(`${labelled[1]}${labelled[3]}${like(labelled[4]!, "proposed")}`);
+		else if (labelled && /^tickets?$/i.test(labelled[2]!)) said.push(`${labelled[1]} ${decision.ticket ?? ""}`.trimEnd());
+		else if (day && (labelled ? /^date$/i.test(labelled[2]!) : line.trim() === day)) said.push(line.replace(day, decision.date.slice(0, day.length)));
+	}
+	return [
+		...(front.length ? [fence(front)] : []),
+		`# ${heading}`,
+		"",
+		...(said.length ? [...said, ""] : []),
+		...parts.flatMap((part) => [`## ${part.text}`, "", ...(/^status$/i.test(part.text) ? ["Proposed", ""] : [])]),
+	]
+		.join("\n")
+		.trimEnd()
+		.concat("\n");
+}
+
 /** Whether a line is one a template wrote, not yet replaced. */
 export const isPrompt = (line: string | undefined) => Object.values(PROMPTS).some((prompt) => prompt === (line ?? "").trim());
 
@@ -340,6 +386,60 @@ export const catalogTemplate = (area: CatalogArea) => `# ${CATALOG_HEADS[area][0
 
 /** A registry's name: what it is called when it is one of those offered, its file's name otherwise. */
 export const registryTitle = (file: string) => REGISTRIES.find((r) => r.file.toLowerCase() === baseName(file).toLowerCase())?.title ?? baseName(file).replace(/\.[^.]+$/, "");
+
+/**
+ * The folder a project keeps its registries in, from the top of the workspace, where it is one of its own ("registry")
+ * and holds all of them. Nothing where they lie in several folders, or in the one this app makes.
+ */
+export function homeOfRegistries(files: readonly Pick<DocFile, "group" | "exists" | "outside" | "name">[]): string | undefined {
+	const folders = new Set(files.filter((file) => file.group === "registries" && file.exists && !isCatalog(file)).map((file) => file.outside ?? ""));
+	return folders.size === 1 ? [...folders][0] || undefined : undefined;
+}
+
+/** The folders people number their decisions in, beside the one in the knowledge base. */
+const DECISION_FOLDER = /^(?:decisions?|adrs?|decision-records?)$/i;
+/** The number a decision's file begins with, and how it is written: "0005". The day another one begins with is no number. */
+export const decisionNumber = (name: string) => /^(?!(?:19|20)\d\d[-_ .]\d\d(?!\d))(\d{1,5})(?=[-_ .])/.exec(baseName(name))?.[1] ?? "";
+
+/**
+ * Where a decision made here goes, by those that are there: the numbered ones in the one folder a project keeps for
+ * them in its docs ("decisions", "adr"), or the knowledge base's own where there is none, there are several, or the
+ * knowledge base has decisions already. `last` is the newest there, whose form a new one takes.
+ */
+export function homeOfDecisions(files: readonly Pick<DocFile, "group" | "exists" | "kind" | "name" | "path">[]): { folder: string; last: string } | undefined {
+	const numbered = files.filter((file) => file.exists && /\.(?:md|markdown)$/i.test(file.name) && decisionNumber(file.name));
+	if (numbered.some((file) => file.group === "knowledge" && file.kind === "decisions")) return undefined;
+	const own = numbered.filter((file) => file.group === "docs" && DECISION_FOLDER.test(baseName(dirName(file.path))));
+	if (new Set(own.map((file) => dirName(file.path))).size !== 1) return undefined;
+	const last = own.reduce((a, b) => (Number(decisionNumber(b.name)) > Number(decisionNumber(a.name)) ? b : a));
+	return { folder: dirName(last.path), last: last.path };
+}
+
+/** The file of a new decision beside those that are there: the next number, as wide as theirs, in small letters where theirs are. */
+export function decisionFile(names: readonly string[], title: string): { name: string; number: number } {
+	const numbers = names.map(decisionNumber).filter(Boolean);
+	const number = Math.max(0, ...numbers.map(Number)) + 1;
+	const small = numbers.length > 0 && names.filter(decisionNumber).every((name) => baseName(name) === baseName(name).toLowerCase());
+	return { name: `${String(number).padStart(numbers.at(-1)?.length ?? 4, "0")}-${small ? slug(title).toLowerCase() : slug(title)}.md`, number };
+}
+
+/**
+ * A decision in the project's own form with what is known of it put in: under the heading that asks for it, or under one
+ * of its own where the form has none.
+ */
+export function decisionHolding(text: string, parts: { context: string; decision: string }): string {
+	const put = (into: string, heading: string, like: RegExp, body: string) => {
+		if (!body.trim()) return into;
+		const found = documentHeadings(into).find((each) => each.level === 2 && like.test(each.text.trim()));
+		const lines = into.split("\n");
+		// Why comes before what: without a heading for it, the context is the first of them.
+		const first = heading === "Context" ? documentHeadings(into).find((each) => each.level === 2)?.line : undefined;
+		if (!found && first) return [...lines.slice(0, first - 1), `## ${heading}`, "", body.trim(), "", ...lines.slice(first - 1)].join("\n");
+		if (!found) return `${into.trimEnd()}\n\n## ${heading}\n\n${body.trim()}\n`;
+		return [...lines.slice(0, found.line), "", body.trim(), ...lines.slice(found.line)].join("\n");
+	};
+	return put(put(text, "Context", /^(?:context|background|problem|why|reasons?)\b/i, parts.context), "Decision", /^(?:decision|outcome|what (?:was|we) decided)\b/i, parts.decision);
+}
 
 /** How far a registry is, in a few words: "12 rows", or "8 of 12 done". */
 export function progress(file: Pick<DocFile, "rows" | "tally">): string {

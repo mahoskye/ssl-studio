@@ -414,19 +414,27 @@ function createMockDiffEditor(_host: any, initialOpts: Record<string, any> = {})
 const noopProxy = (extra: Record<string, any> = {}) =>
 	new Proxy(extra, { get: (target, prop) => (prop in target ? target[prop as any] : () => ({ dispose() {} })) });
 
+/** Who offers words over the lines of a file, and of which kind of file. */
+const lensProviders: [string, any][] = [];
+
 mock.module("monaco-editor/editor/editor.api", () => ({
 	Range: MockRange,
 	Selection: MockRange,
 	Emitter: class {
-		event = () => ({ dispose() {} });
-		fire() {}
-		dispose() {}
+		told = new Set<(what: unknown) => void>();
+		event = (run: (what: unknown) => void) => (this.told.add(run), { dispose: () => void this.told.delete(run) });
+		fire(what: unknown) {
+			for (const run of [...this.told]) run(what);
+		}
+		dispose() {
+			this.told.clear();
+		}
 	},
 	Uri: MockUri,
 	MarkerSeverity: { Hint: 1, Info: 2, Warning: 4, Error: 8 },
 	KeyMod: { CtrlCmd: 2048, Shift: 1024, Alt: 512 },
 	KeyCode: {},
-	languages: noopProxy({ getLanguages: () => [] }),
+	languages: noopProxy({ getLanguages: () => [], registerCodeLensProvider: (language: string, provider: any) => (lensProviders.push([language, provider]), { dispose() {} }) }),
 	editor: noopProxy({
 		EndOfLineSequence: { LF: 0, CRLF: 1 },
 		OverviewRulerLane: { Left: 1, Center: 2, Right: 4, Full: 7 },
@@ -592,7 +600,8 @@ const {
 	commit,
 } = await import("../src/view/git");
 const { closeReview, openComparison, openReview, otherFileInFront, partStep, renderMarkdownBlockHtml, resolveReviewTargetPath, review, reviewNow, ReviewView } = await import("../src/view/editor/Review");
-const { gitRemoteForRepo, gitFilesSinceCommand, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
+const { useProject } = await import("../src/view/project");
+const { gitRemoteForRepo, gitRevertForRepo, gitCherryPickForRepo, gitCreateBranchFromForRepo, gitCreateTagForRepo, gitDeleteTagForRepo, gitPushTagForRepo, gitFilesSinceCommand, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { useGitMarks } = await import("../src/view/editor/gitMarks");
 const gitPanelMod = await import("../src/view/panels/Git");
 const { commitShortcutLabel, GitPanel, gitPanelStateForTest, repoMultiSelectLabel, startAmend, undoLastCommit } = gitPanelMod;
@@ -1210,6 +1219,66 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 		);
 	});
 
+	test("[REQ-26] the words over a conflict are asked for again when the keyboard leaves the editor, and a second conflict is shown as text again", async () => {
+		const { useConflictMarks } = await import("../src/view/editor/conflictMarks");
+		const { markdownMode, setConflictedPaths, setMarkdownMode } = await import("../src/view/state");
+		const model = createMockModel("ours\n", "markdown", MockUri.file("/ws/words.md"));
+		let left = () => {};
+		const editor = noopProxy({ getModel: () => model, onDidBlurEditorText: (run: () => void) => ((left = run), { dispose: () => void (left = () => {}) }), createDecorationsCollection: () => ({ set() {}, clear() {} }) });
+		const stop = createRoot((dispose) => (useConflictMarks(editor as any), dispose));
+		const provider = lensProviders.find(([language]) => language === "*")![1];
+		let asked = 0;
+		const listening = provider.onDidChange(() => asked++);
+		// Without a conflict there is nothing to ask for.
+		left();
+		await Bun.sleep(5);
+		expect(asked).toBe(0);
+		model.setValue("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n");
+		left();
+		await Bun.sleep(5);
+		expect(asked).toBe(1);
+		expect(provider.provideCodeLenses(model).lenses.map((each: any) => each.command.title)).toEqual(["Accept current", "Accept incoming", "Accept both"]);
+		stop();
+		left();
+		await Bun.sleep(5);
+		expect(asked).toBe(1);
+		listening.dispose();
+
+		// Turned to Live by hand it stays so, through whatever git says next. A merge given up and made again shows the text.
+		setConflictedPaths(["/ws/words.md"]);
+		flush();
+		expect(markdownMode("/ws/words.md")).toBe("source");
+		setMarkdownMode("/ws/words.md", "live");
+		flush();
+		setConflictedPaths(["/ws/words.md"]);
+		flush();
+		expect(markdownMode("/ws/words.md")).toBe("live");
+		await withMockBackendWs(
+			(method) => (method === "read" ? { text: "text\n", encoding: "utf8", binary: false, size: 5, mtime: 1 } : null),
+			async () => {
+				setState((s) => {
+					s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
+				});
+				flush();
+				await openFile("/ws/words.md", { keep: true });
+				flush();
+				expect(documents.has("/ws/words.md")).toBe(true);
+				setConflictedPaths([]);
+				flush();
+				expect(markdownMode("/ws/words.md")).toBe("live");
+				setConflictedPaths(["/ws/words.md"]);
+				flush();
+				expect(markdownMode("/ws/words.md")).toBe("source");
+				closeTab("/ws/words.md");
+				setConflictedPaths([]);
+				setState((s) => {
+					s.workspace = null;
+				});
+				flush();
+			},
+		);
+	});
+
 	test("[REQ-25], [REQ-26] a merge that stops at a conflict opens it, keeps it as text, and its last side leads to staging and the commit", async () => {
 		const both = "head\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> pipettes\n";
 		let disk = "head\nours\n";
@@ -1298,9 +1367,18 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				closeTab("/ws/next.ssl");
 				flush();
 				expect(notice.now!()).not.toBeNull();
-				staged = true;
-				await refreshGit();
+				// Staged as the last one, it leads to the message that stands ready, not to nowhere.
+				const query = document.querySelectorAll;
+				const reached: string[] = [];
+				(document as any).querySelectorAll = (selector: string) => (selector.includes("data-message-for") ? [{ dataset: { messageFor: "/ws" }, value: "Merge", focus: () => reached.push("message"), setSelectionRange: () => {} }] : []);
+				try {
+					await stageSettled("/ws/settings.csv");
+					await Bun.sleep(60);
+				} finally {
+					document.querySelectorAll = query;
+				}
 				flush();
+				expect([staged, reached.at(-1)]).toEqual([true, "message"]);
 				expect(notice.now!()).toBeNull();
 				// Settled, and still in front: the page is not turned under the hand.
 				expect(tableTextMode("/ws/settings.csv")).toBe(true);
@@ -3370,5 +3448,139 @@ describe("a rendered comparison of a document", () => {
 		expect(after).toContain('aria-label="Done"');
 		// Drawn, never a field: a comparison is not a form.
 		expect(before + after).not.toContain("<input");
+	});
+});
+
+describe("tags, single commits and the graph", () => {
+	const workspace: Workspace = { id: "ws-tags", root: "/tags", name: "Tags", folders: [{ path: "/tags", name: "Tags", primary: true }] };
+	const commit = (n: number) => ({ sha: `${n}`.padStart(7, "a"), shortSha: `${n}`.padStart(7, "a"), time: 1, author: "T", subject: `n${n}`, files: [], refs: [], parents: [] });
+
+	test("[REQ-30], [REQ-31] a commit of the only other branch is offered at once, a tag can be pushed from its notice, and a branch begins at a tag", async () => {
+		const calls: unknown[][] = [];
+		let remotes: string[] = ["origin"];
+		await withMockBackendWs(
+			async (method, args) => {
+				if (/^git(CherryPick|Revert|CreateTag|DeleteTag|PushTag|CreateBranch)$/.test(method)) calls.push([method, ...args]);
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }, { name: "maint-5.1", current: false }] };
+				if (method === "gitCommitsToPick") return [commit(7)];
+				if (method === "gitCherryPick") return { ok: true, message: "Brought it over." };
+				if (method === "gitTags") return [{ name: "release-5.1", sha: "bbbbbbb", time: 1 }];
+				if (method === "gitRemotes") return remotes;
+				if (method === "gitPushTag") return args[1] ? { ok: true, message: `Pushed to ${args[1]}.` } : { ok: false, stop: "choose", message: "Which?", remotes: ["origin", "office"] };
+				if (method.startsWith("git") && method !== "gitRecentLog") return { ok: true, message: `${method} done` };
+				if (method === "gitRecentLog") return [commit(9)];
+				return null;
+			},
+			async () => {
+				resetViewTestState();
+				setState((s) => {
+					s.workspace = workspace;
+				});
+				flush();
+				await refreshGit();
+				flush();
+				const titles: string[] = [];
+				quickPickHandler = async (opts) => (titles.push(opts.title), opts.items.at(-1)!.value);
+				await gitCherryPickForRepo("/tags");
+				expect(titles).toEqual(["Tags — Bring a commit of maint-5.1 over to main"]);
+				expect(calls.splice(0)).toEqual([["gitCherryPick", "aaaaaa7", "/tags"]]);
+
+				// A commit of the graph is reverted without a question which one; from the palette it is chosen.
+				await gitRevertForRepo("/tags", "aaaaaa3");
+				expect(titles.length).toBe(1);
+				await gitRevertForRepo("/tags");
+				expect(titles.splice(1)).toEqual(["Tags — Revert a commit"]);
+				expect(calls.splice(0)).toEqual([["gitRevert", "aaaaaa3", "/tags"], ["gitRevert", "aaaaaa9", "/tags"]]);
+
+				askHandler = async () => "release 5.1.1";
+				await gitCreateTagForRepo("/tags", { ref: "aaaaaa7", name: "aaaaaa7" });
+				flush();
+				expect(calls.splice(0)).toEqual([["gitCreateTag", "release-5.1.1", "aaaaaa7", "/tags"]]);
+				const said = snapshot(state).messages.at(-1)!;
+				expect([said.text, said.action?.label]).toEqual(["gitCreateTag done", "Push tag"]);
+				await gitPushTagForRepo("/tags", "release-5.1.1");
+				flush();
+				expect(calls.splice(0).map((call) => call[2] ?? null)).toEqual([null, "office"]);
+				expect(snapshot(state).messages.at(-1)!.text).toBe("Pushed to office.");
+				remotes = [];
+				await gitCreateTagForRepo("/tags");
+				flush();
+				expect(snapshot(state).messages.at(-1)!.action).toBeUndefined();
+				calls.length = 0;
+
+				// Nothing is taken away for a question that was closed.
+				quickPickHandler = async (opts) => opts.items[0]!.value;
+				chooseHandler = async () => null;
+				await gitDeleteTagForRepo("/tags");
+				expect(calls).toEqual([]);
+				chooseHandler = async () => "Delete tag";
+				await gitDeleteTagForRepo("/tags");
+				expect(calls.splice(0)).toEqual([["gitDeleteTag", "release-5.1", "/tags"]]);
+
+				askHandler = async () => "maint-5.1.1";
+				await gitCreateBranchFromForRepo("/tags");
+				expect(calls.splice(0)).toEqual([["gitCreateBranch", "maint-5.1.1", "/tags", "refs/tags/release-5.1"]]);
+				chooseHandler = () => null;
+			},
+		);
+	});
+
+	test("[REQ-12], [REQ-13] the graph says when there are older commits and brings them, and the active ticket is offered first", async () => {
+		const asked: number[] = [];
+		let staged = true;
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [{ path: "/tags/docs/tickets/DEMO-1/notes.txt", staged: staged ? "modified" : null, unstaged: staged ? null : "modified" }] };
+				if (method === "gitRecentLog") return asked.push(args[0] as number), Array.from({ length: Math.min(args[0] as number, 40) }, (_, n) => commit(n));
+				if (method === "docs") return [{ path: "/tags/docs/tickets/DEMO-1.md", name: "docs/tickets/DEMO-1.md", group: "tickets", exists: true, title: "One", ticket: "DEMO-1", ticketFolder: "/tags/docs/tickets/DEMO-1" }];
+				if (method === "gitTicketLog" || method === "files" || method === "unsavedKept") return [];
+				if (method === "docAudit") return { issues: [], unusedAttachments: [] };
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return null;
+			},
+			async () => {
+				resetViewTestState();
+				setState((s) => {
+					s.workspace = workspace;
+					s.settings = { ...structuredClone(DEFAULT_SETTINGS), activeTicket: "DEMO-9" };
+				});
+				flush();
+				await refreshGit();
+				let dispose: (() => void) | undefined;
+				try {
+					createRoot((d) => {
+						dispose = d;
+						useProject();
+						GitPanel();
+					});
+					flush();
+					const panel = gitPanelStateForTest().mounted()!;
+					const settled = async (done: () => boolean) => {
+						for (let n = 0; n < 100 && !done(); n++) {
+							await Bun.sleep(5);
+							flush();
+						}
+					};
+					await settled(() => panel.graph().commits.length > 0);
+					expect([panel.graph().commits.length, panel.graph().older]).toEqual([25, true]);
+					panel.showOlderCommits();
+					flush();
+					await settled(() => panel.graph().commits.length > 25);
+					expect([panel.graph().commits.length, panel.graph().older]).toEqual([40, false]);
+					expect(asked.at(-1)).toBe(76);
+					await settled(() => panel.ticketChips().length > 1);
+					expect(panel.ticketChips()).toEqual(["DEMO-9", "DEMO-1"]);
+					staged = false;
+					await refreshGit();
+					flush();
+					// What is only changed counts as well where nothing is staged, with a ticket at work too.
+					expect(panel.ticketChips()).toEqual(["DEMO-9", "DEMO-1"]);
+					expect(panel.moreMenuItems().flatMap((item) => (typeof item === "object" && "label" in item ? [item.label] : []))).toEqual(expect.arrayContaining(["Cherry-Pick…", "Revert Commit…", "Create Tag…", "Merge Branch…"]));
+				} finally {
+					dispose?.();
+				}
+			},
+		);
 	});
 });

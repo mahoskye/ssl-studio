@@ -1260,7 +1260,8 @@ export function MenuBar() {
 								<Icon name="search" class="cmd-center-icon" />
 								<span class="cmd-center-name">{ws().name}</span>
 							</button>
-							<Show when={hasAnyTickets()}>
+							{/* A branch without the tickets does not take the pin away: what is active can be seen, and cleared. */}
+							<Show when={hasAnyTickets() || focusedTicket()}>
 								<button
 									type="button"
 									class={["title-ticket", { active: Boolean(focusedTicket()) }]}

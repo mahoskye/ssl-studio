@@ -203,6 +203,11 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | 2026-12-25 | REQ-02 rows | Counts of nothing | A title has the room: `0/5`, no files and "waiting" are in the tooltip; "1 open" shows. |
 | 2026-12-25 | REQ-02 registries | One folder | Tables in the project's own `registry` or `registries` folder are listed too. |
 | 2026-12-25 | REQ-01 setup | Usual names | The folders that are there are taken and named; no second tests folder is made. |
+| 2026-12-25 | REQ-14 registries | Home folder | Where all lie in the project's own folder, the heading says it and a new one goes there. |
+| 2026-12-25 | REQ-08 active | Not on branch | The pin stays, says that the ticket is not among those here, and can clear it. |
+| 2026-12-25 | REQ-18 checks | Series | Release notes and minutes, named by version or day in a folder, are not called unreferenced. |
+| 2026-12-25 | REQ-12 decisions | Home folder | One goes where the project numbers its own (`docs/adr`), in the form of the last one there. |
+| 2026-12-25 | REQ-12 decisions | About code | From the palette only selected code is named; "about this code" names the cursor's line. |
 
 ---
 

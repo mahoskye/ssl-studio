@@ -97,10 +97,16 @@ export function lookedSaid(steps: readonly Pick<Entry, "role" | "meta" | "text">
 	return said.charAt(0).toUpperCase() + said.slice(1);
 }
 
+/** How the line of a file ends that the agent changed and put back as it was. */
+export const CHANGED_BACK = " and changed it back";
+
 /** What a run of changes comes to: "Changed 11 files, created 3", and the lines that came and went. */
 export function changedSaid(steps: readonly Pick<Entry, "text">[]): { said: string; added: number; removed: number } {
 	const created = steps.filter((step) => step.text.startsWith("Created ")).length;
-	const changed = steps.length - created;
+	// As the list over the question box counts them: a file that is as it was before is none of them.
+	const back = steps.filter((step) => step.text.endsWith(CHANGED_BACK)).length;
+	const changed = steps.length - created - back;
+	if (back === steps.length) return { said: `Changed ${files(back)} and changed ${back === 1 ? "it" : "them"} back`, added: 0, removed: 0 };
 	const sum = (count: RegExp) => steps.reduce((all, step) => all + Number(count.exec(step.text)?.[1] ?? 0), 0);
-	return { said: changed && created ? `Changed ${files(changed)}, created ${created}` : `${changed ? "Changed" : "Created"} ${files(steps.length)}`, added: sum(/ \+(\d+)/), removed: sum(/ −(\d+)/) };
+	return { said: changed && created ? `Changed ${files(changed)}, created ${created}` : `${changed ? "Changed" : "Created"} ${files(changed + created)}`, added: sum(/ \+(\d+)/), removed: sum(/ −(\d+)/) };
 }

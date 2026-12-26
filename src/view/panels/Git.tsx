@@ -9,7 +9,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { lastCommitProblem, remoteDue } from "../../shared/gitRemote";
-import { amendProblem, branchLabel, changeLetter, changeWord, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED_NOT_STAGED, stagedOf, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
+import { amendProblem, branchLabel, changeLetter, changeWord, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED_NOT_STAGED, stagedOf, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
@@ -95,6 +95,9 @@ const GitRepoContext = createContext<{
 
 /** As many files as a list shows: a folder of thousands that git was never told to ignore must not become thousands of rows. */
 const ROWS_SHOWN = 500;
+/** How many commits the graph begins with, and how many more it brings each time it is asked. */
+const GRAPH_STEP = 25;
+const GRAPH_MORE = 50;
 const More = (props: { count: number }) => (
 	<Show when={props.count > 0}>
 		<p class="hint git-more">
@@ -170,7 +173,7 @@ async function lastCommitFor(repoRoot: string, step: "amend" | "undo") {
 }
 
 /** Puts the keyboard at the end of a repository's message. The box may only be drawn in a moment, when a command has just opened the panel. */
-function typeMessageFor(repoRoot: string, tries = 20) {
+export function typeMessageFor(repoRoot: string, tries = 20) {
 	const key = canonical(repoRoot);
 	setTimeout(() => {
 		const box = [...document.querySelectorAll<HTMLTextAreaElement>("textarea[data-message-for]")].find((each) => each.dataset.messageFor === key);
@@ -296,6 +299,9 @@ type MountedGitPanelForTest = {
 	make: () => Promise<void>;
 	stageAll: () => Promise<void>;
 	moreMenuItems: () => MenuItem[];
+	graph: () => { commits: string[]; older: boolean };
+	showOlderCommits: () => void;
+	ticketChips: () => string[];
 };
 let mountedPanelForTest: MountedGitPanelForTest | null = null;
 
@@ -451,6 +457,31 @@ export function GitPanel() {
 	const [commitScope, setCommitScope] = createSignal<"active" | "file">("active");
 	const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set());
 	const [expandedCommit, setExpandedCommit] = createSignal<string | null>(null);
+	/** The commit all files of which are listed, not only the first ones. */
+	const [allFilesOf, setAllFilesOf] = createSignal<string | null>(null);
+	/** The button for more goes away or down: the keyboard goes to the first row that it brings. */
+	const goesOnAt = (button: HTMLElement, rows: string) => {
+		const list = button.closest("ul");
+		const shown = list?.querySelectorAll(rows).length ?? 0;
+		if (!list) return;
+		const seen = new MutationObserver(() => {
+			const next = list.querySelectorAll<HTMLElement>(rows)[shown];
+			if (!next) return;
+			seen.disconnect();
+			if (document.activeElement === button || document.activeElement === document.body) next.focus({ preventScroll: true });
+		});
+		seen.observe(list, { childList: true, subtree: true });
+		setTimeout(() => seen.disconnect(), 10_000);
+	};
+	const MoreFiles = (at: { commit: TicketGitCommit; shown: number }) => (
+		<Show when={at.commit.files.length > at.shown && allFilesOf() !== at.commit.sha}>
+			<li>
+				<button type="button" class="git-graph-more" onClick={(e) => (goesOnAt(e.currentTarget, ".git-commit-file-btn"), setAllFilesOf(at.commit.sha))}>
+					{`Show ${at.commit.files.length - at.shown} more ${at.commit.files.length - at.shown === 1 ? "file" : "files"}`}
+				</button>
+			</li>
+		</Show>
+	);
 	// Reset component-local Source Control disclosure state on full workspace switch/close even while GitPanel stays mounted (C3-8).
 	const stopPanelReset = onWorkspaceFullReset(() => {
 		setDriftOpen(false);
@@ -468,7 +499,7 @@ export function GitPanel() {
 	const displayedCommitTicket = createMemo(() =>
 		resolveTicketCommitKey(commitScope(), activeTicketKey(), fileTicketKey()),
 	);
-	const branchMismatch = createMemo(() => detectBranchTicketMismatch(primaryStatus()?.branch, activeTicketKey()));
+	const branchMismatch = createMemo(() => detectBranchTicketMismatch(primaryStatus()?.branch, activeTicketKey(), docs().flatMap((d) => d.ticket ?? [])));
 	const runGitCmd = async (id: string) => {
 		const { runCommand } = await import("../commands");
 		runCommand(id);
@@ -792,14 +823,25 @@ export function GitPanel() {
 		};
 	});
 
-	const [recentCommits] = createAsyncQuery(
+	/** How many commits the graph asks for, and for which repository: one more than it shows says whether there are older ones. */
+	const [graphWants, setGraphWants] = createSignal({ root: "", many: GRAPH_STEP });
+	const graphMany = () => (graphWants().root === currentRepoRoot() ? graphWants().many : GRAPH_STEP);
+	const [askedCommits] = createAsyncQuery(
 		() => {
 			const root = currentRepoRoot();
 			const st = currentStatus();
-			return root && st && !st.initial ? { root, v: gitVersion() } : null;
+			return root && st && !st.initial ? { root, v: gitVersion(), many: graphMany() } : null;
 		},
-		async ({ root }): Promise<GitGraphCommit[]> => backend.gitRecentLog(25, root).catch(() => []),
+		async ({ root, many }): Promise<{ root: string; commits: GitGraphCommit[]; older: boolean }> => {
+			const found = await backend.gitRecentLog(many + 1, root).catch(() => []);
+			return { root, commits: found.slice(0, many), older: found.length > many };
+		},
 	);
+	const recentCommits = () => askedCommits()?.commits;
+	const olderCommits = () => askedCommits()?.older === true;
+	const showOlderCommits = () => setGraphWants({ root: currentRepoRoot(), many: graphMany() + GRAPH_MORE });
+	/** The first look, not one for older commits or after a change: the list stays while it is asked again. */
+	const graphLoading = () => askedCommits.loading && !(recentCommits()?.length && askedCommits()?.root === currentRepoRoot());
 
 	const [ticketCommits] = createAsyncQuery(
 		() => {
@@ -824,7 +866,7 @@ export function GitPanel() {
 	// While a merge is under way the box has what git would write of it, unless something was typed there.
 	const offered = new Map<string, string>();
 	createEffect(
-		() => (gitRepos() ?? [{ root: currentRepoRoot(), status: currentStatus() }]).map((repo) => [repo.root, repo.status?.merging] as const),
+		() => (gitRepos() ?? [{ root: currentRepoRoot(), status: currentStatus() }]).map((repo) => [repo.root, stepMessage(repo.status, docs().flatMap((d) => d.ticket ?? []))] as const),
 		(all) => {
 			for (const [root, said] of all) {
 				const before = offered.get(root);
@@ -850,7 +892,7 @@ export function GitPanel() {
 		const target = repo ?? currentRepo();
 		return folderTrailInRepo(path, target?.root || state.workspace?.root, target?.repoTop, target?.folderRoots);
 	};
-	/** Candidate ticket prefixes inferred from staged files first, then active focus / changed files, then active file. */
+	/** Candidate ticket prefixes: the active ticket, then what the staged files say, then changed files, then the active file. */
 	const suggestedTicketsFor = (stFiles: readonly GitFile[], chFiles: readonly GitFile[]) => {
 		const allDocs = docs();
 		const root = state.workspace?.root;
@@ -859,9 +901,11 @@ export function GitPanel() {
 			if (k && !keys.some((x) => x.toLowerCase() === k.toLowerCase())) keys.push(k);
 		};
 		const addOf = (files: readonly GitFile[]) => ticketsToOffer(files.map((f) => ticketsForFile(allDocs, f.path, root)), ticketAtHand()).forEach(add);
-		addOf(stFiles);
+		// The ticket at work first: it is the one that is meant most often.
 		if (state.settings.activeTicket?.trim()) add(state.settings.activeTicket.trim());
-		if (!keys.length) addOf(chFiles);
+		const atWork = keys.length;
+		addOf(stFiles);
+		if (keys.length === atWork) addOf(chFiles);
 		if (!keys.length) {
 			for (const k of ticketsForFile(allDocs, activePath(), root)) add(k);
 			if (!keys.length) add(ticketAtHand());
@@ -1205,6 +1249,28 @@ export function GitPanel() {
 		if (action === VIEW_DIFF) await openCommitFileDiff(commitItem, f);
 		else if (action === OPEN_CUR) openCommitCurrentFile(f);
 	};
+	/** What can be done with a commit of the graph. Where the folder is read-only it can still be named and compared with. */
+	const commitMenu = async (commitItem: GitGraphCommit, at: Point) => {
+		const startId = gitWorkspaceIdentity();
+		const root = currentRepoRoot() || undefined;
+		const place = { ref: commitItem.sha, name: commitItem.shortSha };
+		const ID = "Copy Commit ID";
+		const MESSAGE = "Copy Commit Message";
+		const TAG = "Create Tag…";
+		const BRANCH = "Create Branch…";
+		const SINCE = "Files Changed Since…";
+		const REVERT = "Revert Commit…";
+		const isLast = recentCommits()?.[0]?.sha === commitItem.sha;
+		const action = await chooseFromMenu(`${commitItem.shortSha} ${commitItem.subject}`, [...(repoReadOnly() ? [] : [TAG, BRANCH, REVERT]), ...(isLast ? [] : [SINCE]), ID, MESSAGE], at);
+		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
+		const { copyText, gitCreateBranchForRepo, gitCreateTagForRepo, gitFilesSinceCommand, gitRevertForRepo } = await import("../commands");
+		if (action === ID) await copyText(commitItem.sha, `Copied the ID of ${commitItem.shortSha}.`);
+		else if (action === MESSAGE) await copyText(await backend.gitCommitMessage(commitItem.sha, root).catch(() => commitItem.subject), `Copied the message of ${commitItem.shortSha}.`);
+		else if (action === TAG) await gitCreateTagForRepo(root, place);
+		else if (action === BRANCH) await gitCreateBranchForRepo(root, place);
+		else if (action === REVERT) await gitRevertForRepo(root, commitItem.sha);
+		else if (action === SINCE) await gitFilesSinceCommand(root, place);
+	};
 	const buildTicketChangelog = (key: string): string => {
 		const list = ticketCommits() ?? [];
 		if (!list.length) return "";
@@ -1299,7 +1365,10 @@ export function GitPanel() {
 			{ label: "Create Branch…", ...locked, run: async () => void (await import("../commands")).gitCreateBranchForRepo(root || undefined) },
 			currentStatus()?.merging === undefined
 				? { label: "Merge Branch…", ...locked, run: async () => void (await import("../commands")).gitMergeBranchForRepo(root || undefined) }
-				: { label: "Abort Merge…", ...locked, run: async () => void (await import("../commands")).gitAbortMergeForRepo(root || undefined) },
+				: { label: { merge: "Abort Merge…", "cherry-pick": "Abort Cherry-Pick…", revert: "Abort Revert…" }[currentStatus()?.step ?? "merge"], ...locked, run: async () => void (await import("../commands")).gitAbortMergeForRepo(root || undefined) },
+			{ label: "Cherry-Pick…", ...locked, run: async () => void (await import("../commands")).gitCherryPickForRepo(root || undefined) },
+			{ label: "Revert Commit…", ...locked, run: async () => void (await import("../commands")).gitRevertForRepo(root || undefined) },
+			{ label: "Create Tag…", ...locked, run: async () => void (await import("../commands")).gitCreateTagForRepo(root || undefined) },
 			{ label: "Stash…", disabled: ro, why: ro ? "Read-only workspace folder" : undefined, run: () => void runGitStash(currentRepoRoot() || undefined) },
 			{ label: "Show Line Commit & Ticket (Blame)", run: () => void runGitCmd("git-blame-line") },
 			{ label: "Files Changed Since…", run: async () => void (await import("../commands")).gitFilesSinceCommand(root || undefined) },
@@ -1324,6 +1393,9 @@ export function GitPanel() {
 		make,
 		stageAll,
 		moreMenuItems,
+		graph: () => ({ commits: (recentCommits() ?? []).map((c) => c.shortSha), older: olderCommits() }),
+		showOlderCommits,
+		ticketChips: visibleTicketChips,
 	};
 	mountedPanelForTest = testHandle;
 	onCleanup(() => {
@@ -2004,8 +2076,8 @@ export function GitPanel() {
 										<button
 											type="submit"
 											class="primary git-commit-btn"
-											aria-disabled={rProb() ? "true" : undefined}
-											title={rProb() || commitTitle(props.repo.root, rStagedTotal(), ` in ${props.repo.name}`)}
+											aria-disabled={rProb() && !commitAsks(st(), msg(), rProb()) ? "true" : undefined}
+											title={commitAsks(st(), msg(), rProb()) || rProb() || commitTitle(props.repo.root, rStagedTotal(), ` in ${props.repo.name}`)}
 										>
 											<Icon name="check" />
 											<span>{rBusy() ? "Committing…" : commitLabel(props.repo.root, rStagedTotal())}</span>
@@ -2344,8 +2416,8 @@ export function GitPanel() {
 						<button
 							type="submit"
 							class="primary git-commit-btn"
-							aria-disabled={problem() ? "true" : undefined}
-							title={problem() || commitTitle(currentRepoRoot(), stagedTotal())}
+							aria-disabled={problem() && !commitAsks(currentStatus(), message(), problem()) ? "true" : undefined}
+							title={commitAsks(currentStatus(), message(), problem()) || problem() || commitTitle(currentRepoRoot(), stagedTotal())}
 						>
 							<Icon name="check" />
 							<span>{busy() ? "Committing…" : commitLabel(currentRepoRoot(), stagedTotal())}</span>
@@ -2459,20 +2531,20 @@ export function GitPanel() {
 							<Show when={multiRepo() && currentRepo()}>
 								<span class="git-graph-repo-tag">{currentRepo()?.name}</span>
 							</Show>
-							<Show when={!currentStatus()?.initial && !recentCommits.loading && (recentCommits()?.length ?? 0) > 0}>
-								<span class="git-count-pill">{recentCommits()?.length ?? 0}</span>
+							<Show when={!currentStatus()?.initial && !graphLoading() && (recentCommits()?.length ?? 0) > 0}>
+								<span class="git-count-pill" title={olderCommits() ? "There are older commits than these" : undefined}>{`${recentCommits()?.length ?? 0}${olderCommits() ? "+" : ""}`}</span>
 							</Show>
 						</button>
 					</div>
 					<Show when={graphOpen()}>
 						<div class="git-accordion-body">
 							<Show
-								when={!currentStatus()?.initial && !recentCommits.loading && (recentCommits()?.length ?? 0) > 0}
+								when={!currentStatus()?.initial && !graphLoading() && (recentCommits()?.length ?? 0) > 0}
 								fallback={
 									<p class="hint git-graph-empty">
 										{currentStatus()?.initial
 											? "No commits yet on this branch."
-											: recentCommits.loading
+											: graphLoading()
 												? "Loading commit history…"
 												: "No local commits found."}
 									</p>
@@ -2493,11 +2565,24 @@ export function GitPanel() {
 														aria-expanded={c.files.length > 0 ? (expanded() ? "true" : "false") : undefined}
 														title={`${c.shortSha} · ${c.author} · ${new Date(c.time).toLocaleString()}\n${c.subject}${c.files.length ? `\n${c.files.length} changed ${c.files.length === 1 ? "file" : "files"} (click to inspect)` : ""}`}
 														onClick={() => c.files.length > 0 && setExpandedCommit(expanded() ? null : c.sha)}
+														onContextMenu={(e) => {
+															e.preventDefault();
+															e.stopPropagation();
+															const box = e.currentTarget.getBoundingClientRect();
+															void commitMenu(c, e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : { x: box.left + 16, y: box.bottom });
+														}}
+														onKeyDown={(e) => {
+															if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+																e.preventDefault();
+																const box = e.currentTarget.getBoundingClientRect();
+																void commitMenu(c, { x: box.left + 16, y: box.bottom });
+															}
+														}}
 													>
 														<span class="git-graph-rail" aria-hidden="true">
 															<span class={["git-graph-line top", { hide: idx() === 0 }]} />
 															<span class={["git-graph-node", { head: isHead(), merge: isMerge() }]} />
-															<span class={["git-graph-line bottom", { hide: idx() === (recentCommits()?.length ?? 1) - 1 }]} />
+															<span class={["git-graph-line bottom", { hide: !olderCommits() && idx() === (recentCommits()?.length ?? 1) - 1 }]} />
 														</span>
 														<span class="git-graph-main">
 															<span class="git-graph-top">
@@ -2519,7 +2604,7 @@ export function GitPanel() {
 													</button>
 													<Show when={expanded() && c.files.length > 0}>
 														<ul class="git-commit-files git-graph-files">
-															<For each={c.files.slice(0, 12)}>
+															<For each={allFilesOf() === c.sha ? c.files : c.files.slice(0, 12)}>
 																{(f) => {
 																	const stClass = f.status.startsWith("A")
 																		? "added"
@@ -2558,15 +2643,20 @@ export function GitPanel() {
 																	);
 																}}
 															</For>
-															<Show when={c.files.length > 12}>
-																<li class="meta">… and {c.files.length - 12} more</li>
-															</Show>
+															<MoreFiles commit={c} shown={12} />
 														</ul>
 													</Show>
 												</li>
 											);
 										}}
 									</For>
+									<Show when={olderCommits()}>
+										<li>
+											<button type="button" class="git-graph-more older" aria-disabled={askedCommits.loading ? "true" : undefined} onClick={(e) => !askedCommits.loading && (goesOnAt(e.currentTarget, ".git-graph-row"), showOlderCommits())}>
+												{askedCommits.loading ? "Loading older commits…" : "Show older commits"}
+											</button>
+										</li>
+									</Show>
 								</ul>
 							</Show>
 						</div>
@@ -2646,7 +2736,7 @@ export function GitPanel() {
 														</div>
 														<Show when={c.files.length > 0}>
 															<ul class="git-commit-files">
-																<For each={c.files.slice(0, 8)}>
+																<For each={allFilesOf() === c.sha ? c.files : c.files.slice(0, 8)}>
 																	{(f) => {
 																		const stClass = f.status.startsWith("A")
 																			? "added"
@@ -2685,9 +2775,7 @@ export function GitPanel() {
 																		);
 																	}}
 																</For>
-																<Show when={c.files.length > 8}>
-																	<li class="meta">… and {c.files.length - 8} more</li>
-																</Show>
+																<MoreFiles commit={c} shown={8} />
 															</ul>
 														</Show>
 													</li>

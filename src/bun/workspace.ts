@@ -483,10 +483,39 @@ export function shouldIgnoreWatchEvent(event: string, rel: string): boolean {
 	return !repository && (rel.split(/[\\/]/).some((part) => SKIP.has(part)) || rel.endsWith(TMP_SUFFIX));
 }
 
+/**
+ * Whether a change below a `.git` folder says that git has something else to tell: what is staged, where it stands, a
+ * merge under way, its branches and tags. Not its objects, its logs, or the locks it holds while it works, but for that of
+ * `HEAD`: beside a branch that moves, as in a commit, it is all that changes in that folder itself.
+ */
+export function isGitState(rel: string): boolean {
+	const parts = rel.split(/[\\/]/);
+	const at = parts.lastIndexOf(".git");
+	return at >= 0 && isGitStateFile(parts.slice(at + 1).join("/"));
+}
+
+const isGitStateFile = (name: string) => name === "HEAD.lock" || /^(index|[A-Z_]*HEAD|packed-refs|refs\/.+|rebase-(merge|apply)(\/.*)?)$/.test(name) && !name.endsWith(".lock");
+
+/** The folder git keeps its own files in, where it is not below `root`: of a folder inside a repository, or of a worktree. */
+export function gitFolderOutside(root: string): string | null {
+	for (let dir = root; ; dir = dirname(dir)) {
+		const at = join(dir, ".git");
+		const found = statSync(at, { throwIfNoEntry: false });
+		if (found?.isDirectory()) return dir === root ? null : at;
+		if (found?.isFile()) {
+			const named = /^gitdir: (.+)$/m.exec(readFileSync(at, "utf8"))?.[1]?.trim();
+			return named ? resolve(dir, named) : null;
+		}
+		if (dirname(dir) === dir) return null;
+	}
+}
+
 export class WorkspaceFiles {
 	readonly root: string;
 	readonly realRoot: string;
 	private watcher?: FSWatcher;
+	private gitWatcher?: FSWatcher;
+	private gitTimer?: ReturnType<typeof setTimeout>;
 	private watchTimer?: ReturnType<typeof setTimeout>;
 	private watchPending = new Set<string>();
 	/** How long work on a folder waits for the saves inside it to stop coming, in milliseconds. */
@@ -1363,13 +1392,21 @@ export class WorkspaceFiles {
 		return done.count ? { before: file.text, after: done.text, count: done.count } : null;
 	}
 
-	watch(onChange: (path: string) => void) {
+	/** Tells of each file that changes, and with `onGit` that git has something else to tell, whoever ran it. */
+	watch(onChange: (path: string) => void, onGit?: () => void) {
 		this.close();
+		// One command of git's touches several of its files.
+		const gitSoon = () => {
+			clearTimeout(this.gitTimer);
+			this.gitTimer = setTimeout(() => onGit?.(), 100);
+		};
+		if (onGit) this.watchGitOutside(gitSoon);
 		try {
 			const watcher = watch(this.root, { recursive: true }, (event, name) => {
 				if (this.watcher !== watcher) return;
 				if (!name) return;
 				const rel = String(name);
+				if (onGit && isGitState(rel)) return gitSoon();
 				if (shouldIgnoreWatchEvent(event, rel)) return;
 				const path = join(this.root, rel);
 				const own = sharedOwnWrites.get(fileKey(path));
@@ -1406,7 +1443,24 @@ export class WorkspaceFiles {
 		}
 	}
 
+	private watchGitOutside(changed: () => void) {
+		try {
+			const at = gitFolderOutside(this.root);
+			if (!at) return;
+			const watcher = watch(at, (_event, name) => {
+				if (this.gitWatcher === watcher && name && isGitStateFile(String(name))) changed();
+			});
+			watcher.on("error", () => {});
+			this.gitWatcher = watcher;
+		} catch {
+			// Not to be watched: coming back to the window asks git again.
+		}
+	}
+
 	close() {
+		clearTimeout(this.gitTimer);
+		this.gitWatcher?.close();
+		this.gitWatcher = undefined;
 		if (this.watchTimer !== undefined) {
 			clearTimeout(this.watchTimer);
 			this.watchTimer = undefined;

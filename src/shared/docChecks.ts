@@ -466,6 +466,9 @@ const isReservedDocName = (file: DocFile) => {
 	return base === "readme.md" || base === "agents.md" || base === "state.md" || base === "index.md";
 };
 
+/** One of a series, named by its version or its day (`releases/5.1.md`, `meetings/2027-04-08-new-boxes.md`): it is found by that, and nobody links to it. */
+const isOfSeries = (file: DocFile) => /[\\/]/.test(file.name) && /^(?:v?\d+(?:\.\d+)+|\d{4}-\d{2}(?:-\d{2})?)(?=[-_ .]|$)/i.test(file.name.split(/[\\/]/).pop()!);
+
 const KNOWLEDGE_LABEL: Record<string, string> = {
 	decisions: "decision",
 	questions: "question",
@@ -543,6 +546,7 @@ export function orphanDocChecks(
 		// A script in the schema folder (the DBA's SQL) is run, and not read by way of a link.
 		if (file.group !== "knowledge" && !/\.(md|markdown)$/i.test(file.name)) continue;
 		if (file.tickets?.length || file.codeRefs?.length) continue;
+		if (file.group === "docs" && isOfSeries(file)) continue;
 		if (file.group === "knowledge" && file.kind === "decisions" && (file.supersedes?.length || file.supersededBy?.length)) continue;
 		if (isLinkedByMeta(file.path) || inLinkedFolder(file)) continue;
 

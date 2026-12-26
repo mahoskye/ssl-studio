@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Git } from "../src/bun/git";
-import { branchLabel, commitProblem, conflictSaid, GIT_ACTIONS, rowMenuEntries, SETTLED_NOT_STAGED } from "../src/shared/gitStatus";
+import { branchLabel, stepMessage, commitAsks, commitProblem, conflictSaid, GIT_ACTIONS, NOTHING_STAGED, rowMenuEntries, SETTLED_NOT_STAGED } from "../src/shared/gitStatus";
 
 /** A repository with one commit: two scripts and a folder beside them. */
 async function repository(run: (at: { root: string; git: Git; sh: (...args: string[]) => string; put: (name: string, text: string) => void; read: (name: string) => string }) => Promise<void>) {
@@ -328,6 +328,320 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			expect([existsSync(join(at.root, "src/Long.ssl")), existsSync(join(at.root, "src/Longer.ssl"))]).toEqual([true, false]);
 			expect((await at.git.stash("pop")).ok).toBe(true);
 			expect([existsSync(join(at.root, "src/Long.ssl")), at.read("src/Longer.ssl")]).toEqual([false, `${long}\nmore;`]);
+		});
+	});
+});
+
+describe("one commit is brought over, and a release has its tag", () => {
+	/** A bug mended on `maint` in one commit, after another commit there; `main` has gone on by itself. */
+	const mended = async (at: { git: Git; sh: (...args: string[]) => string; put: (name: string, text: string) => void }, mainSays = ":RETURN 1;\n") => {
+		await at.git.createBranch("maint");
+		at.put("docs/b.md", "only for 5.1\n");
+		at.sh("add", "-A");
+		at.sh("commit", "-qm", "DEMO-1 A note for 5.1");
+		at.put("src/Due.ssl", ":RETURN 2;\n");
+		at.sh("commit", "-qam", "DEMO-2 The due day is right", "--author", "Ann <ann@example.com>");
+		await at.git.checkout("main");
+		at.put("src/Due.ssl", mainSays);
+		at.put("docs/a.md", "main\n");
+		at.sh("commit", "-qam", "main goes on");
+	};
+
+	test("[REQ-31] a commit of another branch is brought over with its message and who made it, and is offered last from then on", async () => {
+		await repository(async (at) => {
+			await mended(at);
+			const there = await at.git.commitsToPick("maint");
+			expect(there.map((commit) => commit.subject)).toEqual(["DEMO-2 The due day is right", "DEMO-1 A note for 5.1"]);
+			const done = await at.git.cherryPick(there[0]!.sha);
+			expect(done).toEqual({ ok: true, message: `Brought ${there[0]!.shortSha} "DEMO-2 The due day is right" over to main.` });
+			expect(at.read("src/Due.ssl")).toBe(":RETURN 2;\n");
+			expect(existsSync(join(at.root, "docs/b.md"))).toBe(false);
+			expect(at.sh("log", "-1", "--format=%an|%s").trim()).toBe("Ann|DEMO-2 The due day is right");
+			// By what it changes, not by its id, which is another one here.
+			const left = await at.git.commitsToPick("maint");
+			expect(left.map((commit) => [commit.subject, commit.brought])).toEqual([["DEMO-1 A note for 5.1", undefined], ["DEMO-2 The due day is right", true]]);
+			// Asked for all the same, it leaves nothing half done.
+			expect((await at.git.cherryPick(there[0]!.sha)).message).toBe(`main has what ${there[0]!.shortSha} "DEMO-2 The due day is right" changes already.`);
+			expect((await at.git.status())!.merging).toBeUndefined();
+			expect((await at.git.cherryPick("--abort")).ok).toBe(false);
+		});
+	});
+
+	test("[REQ-32] a commit is taken back into the staged changes, beside what is changed elsewhere, and is committed or given up", async () => {
+		await repository(async (at) => {
+			at.put("src/Due.ssl", ":RETURN 1;\n");
+			at.put("docs/a.md", "a\n");
+			at.sh("add", "-A");
+			at.sh("commit", "-qm", "DEMO-1 The first");
+			at.put("src/Due.ssl", ":RETURN 2;\n");
+			at.sh("commit", "-qam", "DEMO-2 The due day is right");
+			const sha = at.sh("rev-parse", "HEAD").trim();
+			at.put("docs/a.md", "goes on\n");
+			at.sh("commit", "-qam", "DEMO-3 It goes on");
+			const count = () => at.sh("rev-list", "--count", "HEAD").trim();
+			const before = count();
+
+			at.put("docs/a.md", "beside\n");
+			at.sh("add", "-A");
+			expect((await at.git.revert(sha)).message).toContain("there are staged changes, which would go into the same commit");
+			at.sh("restore", "--staged", "docs/a.md");
+
+			const done = await at.git.revert(sha);
+			expect([done.ok, done.message]).toEqual([true, `What ${sha.slice(0, 7)} "DEMO-2 The due day is right" did is taken back and staged. Look at it, then commit.`]);
+			// Nothing is committed yet, and what was changed beside it is not among it.
+			expect(count()).toBe(before);
+			expect([at.read("src/Due.ssl"), at.read("docs/a.md")]).toEqual([":RETURN 1;\n", "beside\n"]);
+			expect(at.sh("diff", "--cached", "--name-only").trim()).toBe("src/Due.ssl");
+			let status = (await at.git.status())!;
+			expect([status.step, branchLabel(status)]).toEqual(["revert", "main, reverting"]);
+			expect(stepMessage(status, ["DEMO-9"])).toBe(`DEMO-2 Revert "The due day is right"\n\nThis reverts commit ${sha}.`);
+			expect(stepMessage(status, ["OTHER-1"])).toStartWith('Revert "DEMO-2 The due day is right"');
+			expect((await at.git.revert(sha)).message).toBe("A revert is under way. Commit it or give it up first.");
+
+			expect((await at.git.abortMerge()).ok).toBe(true);
+			expect([at.read("src/Due.ssl"), at.read("docs/a.md")]).toEqual([":RETURN 2;\n", "beside\n"]);
+
+			await at.git.revert(sha);
+			status = (await at.git.status())!;
+			await at.git.commit(stepMessage(status, ["DEMO-9"])!);
+			expect(at.sh("log", "-1", "--format=%s").trim()).toBe('DEMO-2 Revert "The due day is right"');
+			expect((await at.git.status())!.step).toBeUndefined();
+			// It is gone already: nothing is left half done.
+			expect((await at.git.revert(sha)).message).toBe(`Nothing of what ${sha.slice(0, 7)} "DEMO-2 The due day is right" did is here any more.`);
+			expect([(await at.git.status())!.step, at.read("docs/a.md")]).toEqual([undefined, "beside\n"]);
+			expect((await at.git.revert("--abort")).ok).toBe(false);
+		});
+	});
+
+	test("[REQ-31] one that was taken back since can be brought over again, and a branch that is gone is not one with nothing to bring", async () => {
+		await repository(async (at) => {
+			await mended(at);
+			const [mend] = await at.git.commitsToPick("maint");
+			await at.git.cherryPick(mend!.sha);
+			await at.git.revert(at.sh("rev-parse", "HEAD").trim());
+			await at.git.commit("DEMO-2 Not yet");
+			expect(at.read("src/Due.ssl")).toBe(":RETURN 1;\n");
+			const again = (await at.git.commitsToPick("maint")).find((commit) => commit.brought)!;
+			expect((await at.git.cherryPick(again.sha)).ok).toBe(true);
+			expect(at.read("src/Due.ssl")).toBe(":RETURN 2;\n");
+			at.sh("branch", "-D", "maint");
+			await expect(at.git.commitsToPick("maint")).rejects.toThrow("There is no branch maint here.");
+		});
+	});
+
+	test("[REQ-26], [REQ-32] a revert is given up also after its files were changed again, and what was staged beside it is staged again when git refuses", async () => {
+		await repository(async (at) => {
+			await mended(at, ":RETURN 3;\n");
+			const sha = at.sh("rev-parse", "HEAD").trim();
+			await at.git.revert(sha);
+			at.put("src/Due.ssl", ":RETURN 77;\n");
+			at.put("src/Sheet.ssl", ":RETURN 8;\n");
+			at.sh("add", "src/Sheet.ssl");
+			at.put("src/Sheet.ssl", ":RETURN 9;\n");
+			const staged = () => at.sh("diff", "--cached");
+			const was = staged();
+			// Something git trips over: the lock of another git, there from the moment its files are looked at.
+			const refused = await at.git.abortMerge(() => writeFileSync(join(at.root, ".git", "index.lock"), ""));
+			expect(refused.message).toContain("could not be given up");
+			rmSync(join(at.root, ".git", "index.lock"));
+			expect(staged()).toBe(was);
+			expect((await at.git.abortMerge()).message).toBe("The revert was given up: its files are as they were before it. What you changed in Sheet.ssl is still there.");
+			expect([at.read("src/Due.ssl"), at.read("docs/a.md"), at.read("src/Sheet.ssl")]).toEqual([":RETURN 3;\n", "main\n", ":RETURN 9;\n"]);
+			expect((await at.git.status())!.step).toBeUndefined();
+		});
+	});
+
+	test("[REQ-26] a revert of a merge that a terminal began is not said to be given up", async () => {
+		await repository(async (at) => {
+			await mended(at);
+			at.sh("merge", "-q", "--no-edit", "maint");
+			at.sh("revert", "--no-commit", "-m", "1", "HEAD");
+			const was = at.sh("status", "--porcelain");
+			const said = await at.git.abortMerge();
+			expect(said).toEqual({ ok: false, message: "This revert is of a merge, and was begun in a terminal. Commit it, or give it up there: git revert --abort" });
+			expect([at.sh("status", "--porcelain"), (await at.git.status())!.step]).toEqual([was, "revert"]);
+		});
+	});
+
+	test("[REQ-26], [REQ-31] of several commits a terminal brings over, those that are made stay when the rest is given up, and those to come are told", async () => {
+		const three = async (at: Parameters<Parameters<typeof repository>[0]>[0]) => {
+			await at.git.createBranch("maint");
+			for (const [file, text, message] of [["docs/b.md", "b\n", "A"], ["src/Due.ssl", ":RETURN 2;\n", "#42 B"], ["docs/c.md", "c\n", "C"]] as const) {
+				at.put(file, text);
+				at.sh("add", "-A");
+				at.sh("commit", "-qm", `${message}\n\n# of it\nThe body`);
+			}
+			await at.git.checkout("main");
+			at.put("src/Due.ssl", ":RETURN 3;\n");
+			at.sh("commit", "-qam", "main goes on");
+			at.sh("cherry-pick", "main..maint");
+		};
+		await repository(async (at) => {
+			await three(at);
+			const status = (await at.git.status())!;
+			// A line that begins with "#" is the message's own, and git's list of conflicts is not.
+			expect([status.step, status.toCome, status.between, status.merging]).toEqual(["cherry-pick", 1, undefined, "#42 B\n\n# of it\nThe body"]);
+			expect((await at.git.abortMerge()).message).toBe("The cherry-pick was given up: its files are as they were before it. The commit still to come is left out, and those before stay.");
+			expect(at.sh("log", "-2", "--format=%s").trim()).toBe("A\nmain goes on");
+			expect([at.read("src/Due.ssl"), (await at.git.status())!.step, at.sh("status")]).toEqual([":RETURN 3;\n", undefined, expect.not.stringContaining("cherry-pick")]);
+		});
+		await repository(async (at) => {
+			await three(at);
+			at.put("src/Due.ssl", ":RETURN 5;\n");
+			at.sh("add", "-A");
+			await at.git.commit((await at.git.status())!.merging!);
+			expect(await at.git.messageOf(at.sh("rev-parse", "HEAD").trim())).toBe("#42 B\n\n# of it\nThe body");
+			let status = (await at.git.status())!;
+			expect([status.step, status.toCome, status.between]).toEqual(["cherry-pick", 1, true]);
+			expect(commitProblem(status, "x")).toBe("One more commit is to come, as begun in a terminal. Run git cherry-pick --continue there, or choose Abort Cherry-Pick in the menu of Source control");
+			// What is changed by then is a commit like any other.
+			at.put("docs/a.md", "beside\n");
+			status = (await at.git.status())!;
+			expect(commitProblem(status, "x")).toBe(NOTHING_STAGED);
+			expect((await at.git.abortMerge()).message).toBe("The cherry-pick was given up. The commit still to come is left out, and those before stay.");
+			expect([at.read("docs/a.md"), at.sh("log", "-1", "--format=%s").trim(), (await at.git.status())!.step]).toEqual(["beside\n", "#42 B", undefined]);
+		});
+		await repository(async (at) => {
+			await three(at);
+			at.put("src/Due.ssl", ":RETURN 5;\n");
+			at.sh("add", "-A");
+			await at.git.commit("B");
+			at.sh("cherry-pick", "--continue");
+			expect([at.sh("log", "-1", "--format=%s").trim(), (await at.git.status())!.step]).toEqual(["C", undefined]);
+		});
+	});
+
+	test("[REQ-31] a commit that git could not make is said to be staged, and one of which nothing is left takes no other file along", async () => {
+		await repository(async (at) => {
+			await mended(at);
+			const [mend] = await at.git.commitsToPick("maint");
+			at.put(".git/hooks/prepare-commit-msg", "#!/bin/sh\nexit 1\n");
+			chmodSync(join(at.root, ".git/hooks/prepare-commit-msg"), 0o755);
+			const stop = await at.git.cherryPick(mend!.sha);
+			expect([stop.ok, stop.staged, stop.conflict]).toEqual([false, true, undefined]);
+			expect(stop.message).toContain("is here and staged, but git did not commit it");
+			expect((await at.git.status())!.step).toBe("cherry-pick");
+		});
+		await repository(async (at) => {
+			await mended(at, ":RETURN 3;\n");
+			const [mend] = await at.git.commitsToPick("maint");
+			at.put("docs/a.md", "beside\n");
+			await at.git.cherryPick(mend!.sha);
+			at.sh("checkout", "--ours", "--", "src/Due.ssl");
+			at.sh("add", "src/Due.ssl");
+			const status = (await at.git.status())!;
+			const problem = commitProblem(status, status.merging!);
+			expect(problem).toBe("Nothing of it is staged. Stage what belongs to it, or choose Abort Cherry-Pick in the menu of Source control to go on without it");
+			expect(commitAsks(status, status.merging!, problem)).toBe("");
+		});
+	});
+
+	test("[REQ-31], [REQ-32] a conflict above the open folder is said to be there", async () => {
+		await repository(async (at) => {
+			await mended(at, ":RETURN 3;\n");
+			const below = new Git(join(at.root, "docs"));
+			try {
+				const [mend] = await below.commitsToPick("maint");
+				expect((await below.cherryPick(mend!.sha)).message).toEndWith("Due.ssl is above the folder that is open: open the whole repository for it.");
+			} finally {
+				below.dispose();
+			}
+		});
+	});
+
+	test("[REQ-32], [REQ-26] a commit whose lines were changed since stops at a conflict, and a merge is not reverted", async () => {
+		await repository(async (at) => {
+			await mended(at, ":RETURN 3;\n");
+			at.put("src/Due.ssl", ":RETURN 4;\n");
+			at.sh("commit", "-qam", "DEMO-4 Four");
+			const stop = await at.git.revert(at.sh("rev-parse", "HEAD~1").trim());
+			expect([stop.ok, stop.conflict]).toEqual([false, true]);
+			expect(stop.message).toContain("Due.ssl is in conflict. Settle it, then commit.");
+			expect((await at.git.status())!.step).toBe("revert");
+			await at.git.abortMerge();
+			expect(at.read("src/Due.ssl")).toBe(":RETURN 4;\n");
+			at.sh("merge", "-q", "-s", "ours", "--no-edit", "maint");
+			expect((await at.git.revert(at.sh("rev-parse", "HEAD").trim())).message).toContain("is a merge. Revert its commits one by one.");
+		});
+	});
+
+	test("[REQ-31], [REQ-26] a commit brought over that stops at a conflict has its message ready, is committed or given up, and what is changed beside it stays", async () => {
+		await repository(async (at) => {
+			await mended(at, ":RETURN 3;\n");
+			const [mend] = await at.git.commitsToPick("maint");
+			at.put("src/Due.ssl", ":RETURN 4;\n");
+			expect((await at.git.cherryPick(mend!.sha)).message).toContain("Commit or stash them first");
+			at.sh("checkout", "--", "src/Due.ssl");
+
+			const stop = await at.git.cherryPick(mend!.sha);
+			expect(stop.conflict).toBe(true);
+			expect(stop.message).toContain("Due.ssl is in conflict. Settle it, then commit.");
+			let status = (await at.git.status())!;
+			expect([status.merging, status.step]).toEqual(["DEMO-2 The due day is right", "cherry-pick"]);
+			expect(branchLabel(status)).toBe("main, cherry-picking");
+			expect((await at.git.cherryPick(mend!.sha)).message).toBe("A cherry-pick is under way. Commit it or give it up first.");
+
+			at.put("docs/a.md", "beside\n");
+			at.sh("add", "docs/a.md");
+			expect((await at.git.abortMerge()).message).toBe("The cherry-pick was given up: its files are as they were before it. What you changed in a.md is still there.");
+			expect([at.read("src/Due.ssl"), at.read("docs/a.md")]).toEqual([":RETURN 3;\n", "beside\n"]);
+			expect((await at.git.status())!.step).toBeUndefined();
+			at.sh("checkout", "--", "docs/a.md");
+
+			await at.git.cherryPick(mend!.sha);
+			// Settled for what was here: there is no commit in it, unlike in a merge.
+			at.put("src/Due.ssl", ":RETURN 3;\n");
+			at.sh("add", "-A");
+			status = (await at.git.status())!;
+			expect(commitProblem(status, status.merging!)).toContain("Nothing of it is left to commit here. To go on without it, choose Abort Cherry-Pick");
+			at.put("src/Due.ssl", ":RETURN 2;\n");
+			at.sh("add", "-A");
+			status = (await at.git.status())!;
+			expect(commitProblem(status, status.merging!)).toBe("");
+			await at.git.commit(status.merging!);
+			expect(at.sh("log", "-1", "--format=%an|%s").trim()).toBe("Ann|DEMO-2 The due day is right");
+			expect((await at.git.status())!.merging).toBeUndefined();
+		});
+	});
+
+	test("[REQ-30] a tag names a commit once, goes to the remote when asked, and a branch begins at it", async () => {
+		await repository(async (at) => {
+			await mended(at);
+			const [mend] = await at.git.commitsToPick("maint");
+			expect(await at.git.createTag("release-5.1.1", mend!.sha)).toEqual({ ok: true, message: `Tagged ${mend!.shortSha} "DEMO-2 The due day is right" as release-5.1.1.` });
+			expect((await at.git.createTag("release-5.1.1")).message).toBe("There is a tag release-5.1.1 already.");
+			expect((await at.git.createTag("-d")).ok).toBe(false);
+			expect((await at.git.createTag("two words")).ok).toBe(false);
+			expect((await at.git.createTag("last")).message).toContain('"main goes on"');
+			expect(at.sh("rev-parse", "release-5.1.1").trim()).toBe(mend!.sha);
+
+			expect((await at.git.pushTag("last")).message).toContain("no remote yet");
+			const remote = mkdtempSync(join(tmpdir(), "ssl-remote-"));
+			try {
+				Bun.spawnSync(["git", "init", "-q", "--bare", remote]);
+				at.sh("remote", "add", "origin", remote);
+				expect((await at.git.pushTag("last")).message).toBe("Pushed the tag last to origin.");
+				expect(at.sh("ls-remote", "--tags", "origin")).toContain("refs/tags/last");
+				expect(at.sh("ls-remote", "--tags", "origin")).not.toContain("release");
+				expect((await at.git.pushTag("last")).message).toBe("origin has the tag last already.");
+				expect((await at.git.deleteTag("last")).message).toStartWith("Removed the tag last, which was at ");
+				await at.git.createTag("last", mend!.sha);
+				expect((await at.git.pushTag("last")).message).toBe("origin has a tag last already, at another commit. It was left as it is.");
+			} finally {
+				rmSync(remote, { recursive: true, force: true });
+			}
+
+			expect((await at.git.createBranch("maint-5.1.1", undefined, "refs/tags/release-5.1.1")).message).toBe("Made the branch maint-5.1.1 and switched to it.");
+			expect(at.sh("rev-parse", "HEAD").trim()).toBe(mend!.sha);
+			expect((await at.git.createBranch("other", undefined, "--orphan")).ok).toBe(false);
+		});
+	});
+
+	test("[REQ-04] the graph gives as many commits as are asked for", async () => {
+		await repository(async (at) => {
+			for (let n = 0; n < 130; n++) at.sh("commit", "-q", "--allow-empty", "-m", `n${n}`);
+			expect((await at.git.recentLog(26)).length).toBe(26);
+			expect((await at.git.recentLog(126)).length).toBe(126);
 		});
 	});
 });
