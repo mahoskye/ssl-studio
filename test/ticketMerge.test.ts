@@ -16,8 +16,10 @@ describe("comments of a ticket", () => {
 		expect(read!.comments).toEqual([
 			{ when: "12/02/2026 10:02", text: "What about water; and salt?" },
 			{ when: "2026-12-21 16:12", text: expect.stringContaining("**Done**") as any },
+			// Nobody can tell who said it: it comes in as it stands.
+			{ text: "just words of someone" },
 		]);
-		expect(JSON.stringify(read)).not.toMatch(/lab\.lead|dev\.one|just words/);
+		expect(JSON.stringify(read)).not.toMatch(/lab\.lead|dev\.one/);
 	});
 
 	test("who wrote a comment comes in where that is asked for, and a comment is the same one with the name and without", () => {
@@ -87,9 +89,9 @@ describe("what an export would change in a ticket that is here", () => {
 		}
 	});
 
-	test("a cell with a number and semicolons is not a comment with a day: half of its words are not taken for one", () => {
+	test("a cell with a number and semicolons is a comment without a day: all of its words come in, not half of them", () => {
 		const [read] = ticketsFromTable(parseCsv('Issue key,Summary,Comment\nRGT-1,Check lots,"Use 5 mL; then stir; then wait"\n')).tickets;
-		expect(read!.comments ?? []).toEqual([]);
+		expect(read!.comments).toEqual([{ text: "Use 5 mL; then stir; then wait" }]);
 		for (const day of ["21/Dec/26 4:12 PM", "2026-12-21 16:12", "12/21/2026", "21.12.2026 16:12", "Dec 21, 2026 4:12 PM"])
 			expect(ticketsFromTable(parseCsv(`Issue key,Summary,Comment\nRGT-1,Check lots,"${day};x;Yes"\n`)).tickets[0]!.comments?.map((c) => c.text)).toEqual(["Yes"]);
 	});
@@ -97,7 +99,7 @@ describe("what an export would change in a ticket that is here", () => {
 	test("a new state, a new description and a new comment are each named, and what was written here stays", () => {
 		const was = file(first).replace("## Notes\n", "## Notes\n\nMy own note.\n").replace("- [ ] What must be", "- [x] What must be");
 		const merge = mergedTicket(was, ticket({ status: "In Progress", description: "What to check.\n\n### Also\n\nThe water.", comments: [...first.comments!, { when: "2026-12-02 10:00", text: "Second." }] }));
-		expect(merge.changes).toEqual(["status: To Do → In Progress", "description", "1 comment"]);
+		expect(merge.changes).toEqual(["status: To Do → In Progress", "description", "1 new comment"]);
 		expect(merge.fieldsOnly).toBe(false);
 		expect(merge.text).toContain("## What is asked\n\nWhat to check.\n\n### Also\n\nThe water.\n\n## What done looks like\n\n- [x] What must be");
 		expect(merge.text).toContain("My own note.");
@@ -107,10 +109,10 @@ describe("what an export would change in a ticket that is here", () => {
 	test("a comment worded anew here is not added again; two of one minute are two, in whatever order they come", () => {
 		expect(mergedTicket(file(first).replace("First.", "In short: no."), first).changes).toEqual([]);
 		const twice = { ...first, comments: [...first.comments!, { when: "2026-12-01 09:00", text: "And one more." }] };
-		expect(mergedTicket(file(first), twice).changes).toEqual(["1 comment"]);
+		expect(mergedTicket(file(first), twice).changes).toEqual(["1 new comment"]);
 		expect(mergedTicket(file(twice), twice).changes).toEqual([]);
 		const newestFirst = mergedTicket(file(first), { ...twice, comments: [...twice.comments].reverse() });
-		expect(newestFirst.changes).toEqual(["1 comment"]);
+		expect(newestFirst.changes).toEqual(["1 new comment"]);
 		expect(newestFirst.text).toContain("And one more.");
 	});
 
@@ -120,7 +122,7 @@ describe("what an export would change in a ticket that is here", () => {
 		const more = ["Yes", "done", "Ping me."].map((text, at) => ({ when: `2026-12-02 10:0${at}`, text }));
 		const all = ticket({ comments: [long, ...more], description: "Is it done? Yes." });
 		const merge = mergedTicket(was, all);
-		expect(merge.changes).toEqual(["3 comments"]);
+		expect(merge.changes).toEqual(["3 new comments"]);
 		expect(merge.text.endsWith("**2026-12-02 10:00**\n\nYes\n\n**2026-12-02 10:01**\n\ndone\n\n**2026-12-02 10:02**\n\nPing me.\n")).toBe(true);
 		expect(mergedTicket(merge.text, all).changes).toEqual([]);
 		expect(mergedTicket(merge.text.replace(/\n/g, "\r\n"), all).changes).toEqual([]);
@@ -129,7 +131,30 @@ describe("what an export would change in a ticket that is here", () => {
 	test("comments without a time are known by all of their words", () => {
 		const two = ticket({ comments: [{ text: "One.\n\nTwo." }, { text: "Yes" }, { text: "Yes" }] });
 		expect(mergedTicket(file(two), two).changes).toEqual([]);
-		expect(mergedTicket(file(two), ticket({ comments: [...two.comments!, { text: "One." }, { text: "Yes" }] })).changes).toEqual(["2 comments"]);
+		expect(mergedTicket(file(two), ticket({ comments: [...two.comments!, { text: "One." }, { text: "Yes" }] })).changes).toEqual(["2 new comments"]);
+	});
+
+	test("a comment without a time that came in under one that has it is not new the next time, whatever was changed above it", () => {
+		const both = ticket({ comments: [{ when: "2026-12-01 09:00", text: "First." }, { text: "Ask the lab.\n\nThen go on." }] });
+		expect(mergedTicket(file(both), both).changes).toEqual([]);
+		expect(mergedTicket(file(both).replace("First.", "In short: no."), both).changes).toEqual([]);
+		expect(mergedTicket(file(first), both).changes).toEqual(["1 new comment"]);
+	});
+
+	test("an export without a column of comments takes none away", () => {
+		const read = (csv: string) => ticketsFromTable(parseCsv(csv)).tickets[0]!;
+		const was = file(read('Issue key,Summary,Status,Comment\nRGT-1,Check lots,To Do,"Ask the lab first."\n')).replace("## Notes\n", "## Notes\n\nMy own note.\n");
+		expect(was).toContain("## Comments in the ticket system\n\nAsk the lab first.");
+		const merge = mergedTicket(was, read("Issue key,Summary,Status\nRGT-1,Check lots,Done\n"));
+		expect(merge.changes).toEqual(["status: To Do → Done"]);
+		expect(merge.text).toContain("Ask the lab first.");
+		// One more comment than the last time is the only thing that is new, and what was written here stays.
+		const last = read('Issue key,Summary,Status,Comment\nRGT-1,Check lots,To Do,"Ask the lab first."\n');
+		const next = read('Issue key,Summary,Status,Comment,Comment\nRGT-1,Check lots,To Do,"Ask the lab first.","They said yes."\n');
+		const more = mergedTicket(was, changedSince(next, signsOf(last)));
+		expect(more.changes).toEqual(["1 new comment"]);
+		expect(more.text).toContain("My own note.");
+		expect(more.text.endsWith("Ask the lab first.\n\nThey said yes.\n")).toBe(true);
 	});
 
 	test("a state set here is a difference like any other, said whole", () => {
@@ -141,7 +166,7 @@ describe("what an export would change in a ticket that is here", () => {
 	test("a file laid out another way keeps its words, and its line endings", () => {
 		const own = "---\r\nticket: RGT-1\r\ntitle: Check lots\r\nstatus: To Do\r\n---\r\n\r\n# Mine\r\n\r\nAll mine.\r\n";
 		const merge = mergedTicket(own, first);
-		expect(merge.changes).toEqual(["1 comment"]);
+		expect(merge.changes).toEqual(["1 new comment"]);
 		expect(merge.text.startsWith(own.trimEnd())).toBe(true);
 		expect(/[^\r]\n/.test(merge.text)).toBe(false);
 	});
@@ -152,6 +177,17 @@ describe("what done looks like, in a ticket that is here", () => {
 	const RUN = "When the run is in RUNS already it returns RUN_EXISTS and nothing changes";
 	const asked = (...items: string[]) => ticket({ acceptanceCriteria: list(...items) });
 	const here = (of: ImportedTicket) => file(of).replace(/^- \[ \] What must be true.*$/m, () => criteriaOf(of));
+
+	test("a ticket that is finished and gets a criterion says that it has something open", () => {
+		const was = here(asked("One row for each reading")).replaceAll("- [ ]", "- [x]").replace("status: To Do", "status: Done");
+		const merge = mergedTicket(was, { ...asked("One row for each reading", "The lot is written with it"), status: "Done" });
+		expect(merge.leftOpen).toBe("Done, with 1 criterion open");
+		// Not where it goes on, and not where only its title is new.
+		expect(mergedTicket(was, { ...asked("One row for each reading", "The lot is written with it"), status: "In Progress" }).leftOpen).toBe("");
+		expect(mergedTicket(was.replace("- [x]", "- [ ]"), { ...asked("One row for each reading"), status: "Done", title: "Check the lots" }).leftOpen).toBe("");
+		// Finished there, with nothing ticked here.
+		expect(mergedTicket(here(asked("a", "b")), { ...asked("a", "b"), status: "Closed" }).leftOpen).toBe("Closed, with 2 criteria open");
+	});
 
 	test("a criterion that was changed in the ticket system is named, and stands in the place of the old one, open", () => {
 		const was = here(asked("One row for each reading", RUN, "Nothing is written when it fails")).replaceAll("- [ ]", "- [x]");

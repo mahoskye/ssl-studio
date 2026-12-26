@@ -13,7 +13,7 @@ import { localDay } from "../../shared/dates";
 import { docChecks, type DocCheck } from "../../shared/docChecks";
 import { aggregateDocIssues, applyMultiSelectClick, hasAnyDocIssue, type DocIssueSummary } from "../../shared/docSelection";
 import { addToFrontMatterList, frontMatter, frontMatterRefusal, one, withFrontMatter } from "../../shared/frontMatter";
-import { CATALOG_AREAS, DOC_FOLDERS, docMatches, docsExportCapabilities, isActiveWorkDoc, isCatalog, KNOWLEDGE, progress, progressShort, projectDocLabel, registryTitle, SCHEMAS, STATE_FILE, toneOf } from "../../shared/projectDocs";
+import { CATALOG_AREAS, DOC_FOLDERS, docMatches, docsExportCapabilities, isActiveWorkDoc, isBlocked, isCatalog, KNOWLEDGE, progress, progressShort, projectDocLabel, registryTitle, rowTally, SCHEMAS, STATE_FILE, toneOf } from "../../shared/projectDocs";
 import { normalizeTag, tagSearchPattern, workspaceTags } from "../../shared/tags";
 import { descendantTickets, ticketWork } from "../../shared/workContext";
 import { docs, docsError, docsLoading, newDoc, newDocIn, newFolderIn, setUpProject, statusesFor } from "../project";
@@ -596,10 +596,11 @@ function DocRow(props: { file: DocFile; depth?: number }) {
 }
 
 /** A status as a small word beside a row, in the tone of what it comes to: done, under way, waiting, set aside. */
-function Status(props: { status?: string }) {
+/** `quiet`: in a narrow panel a ticket that is only waiting shows no mark, and its title has the room; one that is blocked does. */
+function Status(props: { status?: string; quiet?: boolean }) {
 	return (
 		<Show when={props.status}>
-			<span class={`meta doc-status tone-${toneOf(props.status)}`}>{props.status}</span>
+			<span class={["meta doc-status", `tone-${toneOf(props.status)}`, { quiet: Boolean(props.quiet) && toneOf(props.status) === "waiting" && !isBlocked(props.status) }]}>{props.status}</span>
 		</Show>
 	);
 }
@@ -1248,6 +1249,7 @@ function ItemRow(props: {
 							return `Ticket folder: ${n} ${n === 1 ? "file" : "files"}`;
 						})()
 					: "",
+				props.file.tasks ? `${props.file.tasks.done} of ${props.file.tasks.total} items ticked` : "",
 				props.file.tickets?.length ? `${props.file.group === "tickets" ? "Related to" : "For"} ${props.file.tickets.join(", ")}` : "",
 				props.linkDetail ? `Linked via: ${props.linkDetail}` : "",
 				...(props.file.problems ?? []),
@@ -1345,12 +1347,14 @@ function ItemRow(props: {
 				</span>
 			</Show>
 			{/* How far through its list a ticket or a spec is: what done looks like, ticked. */}
-			<Show when={props.file.tasks}>
-				<span class="meta doc-tasks" title={`${props.file.tasks!.done} of ${props.file.tasks!.total} items ticked`}>
-					{props.file.tasks!.done}/{props.file.tasks!.total}
-				</span>
+			<Show when={rowTally(props.file)}>
+				{(tally) => (
+					<span class={["meta doc-tasks", { "doc-left-open": tally().open }]} title={`${tally().open ? `${props.file.status}, with something open: ` : ""}${props.file.tasks!.done} of ${props.file.tasks!.total} items ticked`}>
+						{tally().text}
+					</span>
+				)}
 			</Show>
-			<Show when={props.file.ticketFolder}>
+			<Show when={props.file.ticketFolder && (props.file.ticketFileCount ?? props.file.ticketFiles?.length)}>
 				<span
 					class="meta doc-folder-badge"
 					title={`Ticket folder: ${props.file.ticketFileCount ?? props.file.ticketFiles?.length ?? 0} extra files. Right-click -> Browse ticket files in Explorer.`}
@@ -1390,7 +1394,7 @@ function ItemRow(props: {
 					{docIssues()!.extraWarn === 1 ? "1 warning" : `${docIssues()!.extraWarn} warnings`}
 				</span>
 			</Show>
-			<Status status={props.file.status} />
+			<Status status={props.file.status} quiet={props.file.group === "tickets"} />
 			<Show when={Boolean(state.dirty[canonical(props.file.path)])}>
 				<span class="tree-dirty-dot" title="Unsaved changes" aria-label="Unsaved changes" />
 			</Show>
@@ -1531,6 +1535,8 @@ function Work(props: { files: DocFile[]; empty?: string; filtered?: boolean }) {
 	const list = createMemo(() => workList(props.files, state.workspace?.root, { all: all() || props.filtered, sort: sort(), statusFor }));
 	/** How many finished tickets fold away, whether or not they are shown now. */
 	const everything = createMemo(() => (props.filtered || sort() !== "status" ? 0 : workList(props.files, state.workspace?.root, { sort: sort(), statusFor }).folded));
+	/** Those of them that are done with something of theirs not ticked. */
+	const leftOpen = createMemo(() => props.files.filter((d) => d.group === "tickets" && !isCatalog(d) && !/[\\/]archive[\\/]/i.test(d.path) && rowTally(d)?.open).length);
 	const catalogs = () => props.files.filter((d) => (d.group === "tickets" || d.group === "specs") && isCatalog(d));
 	/** The rows with what is under a shut ticket left out. What a filter found is shown, shut or not. */
 	const rows = createMemo(() => shownRows(list().rows, (row) => !props.filtered && isFolded(ticketFold(row.file))));
@@ -1539,6 +1545,8 @@ function Work(props: { files: DocFile[]; empty?: string; filtered?: boolean }) {
 	const archiveExpanded = () => Boolean(props.filtered) || archiveOpen();
 	const activeTicketCount = createMemo(() => list().rows.filter((r) => r.kind === "ticket").length);
 	const fold = (row: ReturnType<typeof rows>[number]) => ({ parent: row.parent, shut: row.shut, locked: props.filtered ? LOCKED : undefined, toggle: () => setFold(ticketFold(row.file), !row.shut) });
+	/** A twisty's room is left before every row only where one of them has a twisty. */
+	const anyParent = createMemo(() => [...rows(), ...archivedRows()].some((row) => row.parent));
 	const workRowFile = (row: ReturnType<typeof rows>[number]): DocFile =>
 		row.kind === "plan"
 			? { ...row.file, title: row.file.name.replace(/\.plan\.json$/i, "") }
@@ -1558,7 +1566,7 @@ function Work(props: { files: DocFile[]; empty?: string; filtered?: boolean }) {
 				note={workRowNote(row())}
 				linkDetail={row().link?.detail}
 				archived={isArchived}
-				fold={rowFold()}
+				fold={anyParent() ? rowFold() : undefined}
 			/>
 		);
 	};
@@ -1587,11 +1595,16 @@ function Work(props: { files: DocFile[]; empty?: string; filtered?: boolean }) {
 			<Show when={everything()}>
 				<Row class="tree-row doc-row doc-more" key="finished-tickets" title={all() ? "Leave out the tickets that are done or set aside" : "Show the tickets that are done or set aside"} onActivate={() => setAll(!all())}>
 					<span class="label">{all() ? "Hide" : "Show"} the {everything()} finished</span>
+					<Show when={leftOpen()}>
+						<span class="meta doc-tasks doc-left-open" title={`${leftOpen()} of them ${leftOpen() === 1 ? "has" : "have"} something that is not ticked`}>
+							{leftOpen()} still open
+						</span>
+					</Show>
 				</Row>
 			</Show>
 			{/* The same room for a twisty as the rows above, so that the marks line up down the list. */}
 			<For each={list().loose} keyed={(spec) => spec.path}>
-				{(spec) => <ItemRow file={spec()} note={spec().tickets?.length ? `for ${spec().tickets!.join(", ")}` : "spec, no ticket"} fold={NO_FOLD} />}
+				{(spec) => <ItemRow file={spec()} note={spec().tickets?.length ? `for ${spec().tickets!.join(", ")}` : "spec, no ticket"} fold={anyParent() ? NO_FOLD : undefined} />}
 			</For>
 			<Show when={archivedTicketCount() > 0}>
 				<Row
@@ -1732,7 +1745,7 @@ function Registries(props: { files: DocFile[]; empty?: string; filtered?: boolea
 	return (
 		<RowGroup fold="docs:registries" label="Registries" onMenu={(at) => void headMenu("registries", "Registries", at)} open={props.filtered} count={files().filter((d) => !isCatalog(d)).length} head={<Head title="Registries" folder={folderOf("registries")} />} rows={files().length > 0} empty={<Show when={props.empty}><p class="hint">{props.empty}</p></Show>}>
 			<For each={files().filter((d) => !isCatalog(d))} keyed={(file) => file.path}>
-				{(file) => <ItemRow file={{ ...file(), title: registryTitle(file().name) }} note={progress(file())} short={progressShort(file())} />}
+				{(file) => <ItemRow file={{ ...file(), title: `${file().outside ? `${file().outside}/` : ""}${registryTitle(file().name)}` }} note={progress(file())} short={progressShort(file())} />}
 			</For>
 			<For each={files().filter(isCatalog)} keyed={(catalog) => catalog.path}>
 				{(catalog) => <ItemRow file={catalog()} />}

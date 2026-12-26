@@ -69,8 +69,8 @@ the JSON its API returns
 
 - **The export stays where it was downloaded.** In the app the system's
   file dialog finds it. A CSV or JSON file in the project is chosen from a list.
-- **It asks first,** saying how many tickets are new and how many are
-  already here.
+- **New tickets take the form of those that are here:** a folder each, or a
+  file each. Only a project that has no ticket yet is asked which.
 - **A ticket already here changes only when you say so**
   ([ADR 0066](adr/0066-an-import-shows-what-differs-before-it-changes-a-ticket.md)).
   The tickets that differ are listed, each with what differs: its state,
@@ -79,12 +79,19 @@ the JSON its API returns
   export lists only what it says anew
   ([ADR 0086](adr/0086-an-import-remembers-what-the-export-said.md)).
 - **Comments come in** under "Comments in the ticket system", each with its
-  time, and once however often you import.
+  time, and once however often you import. A comment without a day comes in
+  as it stands
+  ([ADR 0089](adr/0089-what-an-export-holds-comes-in-or-is-named.md)).
+- **What did not come in is named:** the columns that hold something and have
+  no place in a ticket.
+- **A finished ticket that gets a new criterion** is said to have something
+  open: in the list, in the review and after it was taken.
 - **A ticket goes under what it is part of:** a sub-task under its parent,
   a story under its epic.
 - **A description comes across as Markdown,** every word kept.
 - **People are left out.** Reporter and assignee are not read, nor who wrote
-  a comment, unless the setting "Names in imported comments" is on.
+  a comment, unless the setting "Names in imported comments" is on. A comment
+  without a day may name somebody in its text: the import says so.
 
 | From | Read as |
 | --- | --- |
