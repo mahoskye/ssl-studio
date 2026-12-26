@@ -6,7 +6,7 @@
 //
 // Leaving a line is also when the indentation goes that the editor put on it and nobody wrote after. The editor takes it
 // away with the next key typed; one who goes up and saves instead saved a line of nothing but a tab.
-import { monaco } from "./monaco";
+import type { monaco } from "./monaco";
 
 /**
  * What the editor keeps to itself: the lines it indented in the last edit and that hold nothing else. It empties them with
@@ -22,7 +22,7 @@ export function emptyOwnIndents(model: monaco.editor.ITextModel, cursorLines: re
 	(model as OwnIndents)._trimAutoWhitespaceLines = null;
 	// The key that moved the cursor has ended the step already. A step of its own would be a Ctrl+Z that does nothing one sees.
 	model.popStackElement();
-	model.pushEditOperations(null, left.map((line) => ({ range: new monaco.Range(line, 1, line, model.getLineMaxColumn(line)), text: "" })), () => null);
+	model.pushEditOperations(null, left.map((line) => ({ range: { startLineNumber: line, startColumn: 1, endLineNumber: line, endColumn: model.getLineMaxColumn(line) }, text: "" })), () => null);
 }
 
 export function installUndoStops(editor: monaco.editor.IStandaloneCodeEditor, unsaved: () => boolean): monaco.IDisposable {
@@ -30,6 +30,10 @@ export function installUndoStops(editor: monaco.editor.IStandaloneCodeEditor, un
 		const model = editor.getModel();
 		// The cursor that goes along with typing, or with an undo, is no move.
 		if (!model || e.modelVersionId !== e.oldModelVersionId) return;
+		// Nor is one that another editor's change of the same text has pushed along: the document view over this one, or
+		// the other half of a split. The change is still being made then, and a step ended in the middle of it takes nothing
+		// in: the change could not be undone, and the undo before it went into a text that had changed since.
+		if (e.source === "modelChange" || e.source === "model") return;
 		// Not in a file that was just saved: a look at another line would make it unsaved again. The next key does it there.
 		if (unsaved()) emptyOwnIndents(model, [e.selection, ...e.secondarySelections].flatMap((s) => [s.startLineNumber, s.endLineNumber]));
 		model.pushStackElement();
