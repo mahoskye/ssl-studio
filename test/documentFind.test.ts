@@ -127,5 +127,10 @@ describe("the find box of a document", () => {
 			expect(press("Enter", at("replace"), keys)).toBe(true);
 			expect(view.state.doc.toString()).toBe(text.replaceAll("price", "cost"));
 		}
+		// Without Ctrl it is one of them, as in VS Code.
+		const { view, at, press } = open();
+		press("Enter", at("replace"));
+		press("Enter", at("replace"));
+		expect(view.state.doc.toString().split("cost")).toHaveLength(2);
 	});
 });

@@ -296,8 +296,19 @@ const hasTab = (path: string) => snapshot(state).groups.some((group) => group.ta
 const STOPPED = "The user stopped this.";
 /** What the person has changed in the files of this turn since the agent saw them. */
 let hand = theirLines();
-/** The next question may ask for anything, also for what the person wrote. */
-export const newTurn = () => void (hand = theirLines());
+/**
+ * The next question may ask for anything, also for what the person wrote. What is open goes by the text it has now: what
+ * the person changes there before the agent first looks at it is theirs as well.
+ */
+export function newTurn() {
+	hand = theirLines();
+	for (const [path, { binary, model }] of documents) if (!binary && !model.isDisposed()) hand.left(path, model.getValue());
+}
+/** Why a file that the person took away or renamed in this turn is not to be had by its old name. */
+const goneSaid = (path: string, rel: string) => {
+	const to = hand.nameNow(path);
+	return to ? `The user has renamed ${rel} while you work: it is ${relativeInWorkspace(to).replace(/\\/g, "/")} now.` : hand.knows(path) ? `The user has taken ${rel} away while you work, and wants it so.` : "";
+};
 /** The person is typing in an editor: another file in front of it would get the rest of the word. */
 const typing = () => {
 	const at = document.activeElement;
@@ -343,10 +354,15 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 			// Its own draft, which nobody has touched since: written anew, with the way back that it had.
 			const draft = made.get(path) ?? snapshot(changes).list.find((c) => c.path === path && c.before === null)?.after;
 			const now = await textOf(path);
+			if (now !== null) hand.found(path, now);
 			if (draft === undefined || now === null || plain(now) !== plain(draft)) return failed(`${rel} is there already. Read it, and change it with edit.`);
 			if (plain(now) === text) return failed(`${rel} has that text already.`);
+			const theirs = hand.refusal(path, text);
+			if (theirs) return failed(theirs);
 			return changeTo(path, rel, now, now.includes("\r\n") ? text.replace(/\n/g, "\r\n") : text, wanted, null);
 		}
+		const gone = goneSaid(path, rel);
+		if (gone) return failed(`${gone} It was not made again. If what was asked for cannot be done so, say that in your answer.`);
 		if (!wanted()) return failed(STOPPED);
 		if (!(await createFileWithText(path, text))) return failed(`${rel} was not created.`);
 		void scriptsCameTo(path, path, "file");
@@ -362,7 +378,7 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 	// A cell of a table that is being typed in belongs to the row it is in now.
 	if (name === "edit" && documents.has(path)) commitPendingEdits();
 	const text = await textOf(path);
-	if (text === null) return failed(await whatIsThere(rel));
+	if (text === null) return failed(goneSaid(path, rel) || (await whatIsThere(rel)));
 	hand.found(path, text);
 	if (name === "check") {
 		editorStep(`Checked ${short(rel)}`, "check");
@@ -384,13 +400,13 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 		}
 		if (at <= to) out.push(`(lines ${at} to ${to} are not shown: read them with from ${at})`);
 		editorStep(`Read ${short(rel)}${from > 1 || at <= lines.length ? `, lines ${from}-${at - 1}` : ""}`, "read");
-		const theirs = hand.said(path, text);
+		const theirs = hand.said(path);
 		return { text: (out.join("\n") || "The file is empty.") + (theirs && `\n\n${theirs}`) };
 	}
 	if (isPathReadOnly(path)) return failed(`${rel} is in a folder that is read-only here.`);
 	const next = edited(text, String(args.old_text ?? ""), String(args.new_text ?? ""));
 	if (typeof next === "string") return failed(next);
-	const theirs = hand.refusal(path, text, next.text);
+	const theirs = hand.refusal(path, next.text);
 	if (theirs) return failed(theirs);
 	return changeTo(path, rel, text, next.text, wanted);
 }
@@ -428,7 +444,7 @@ on("agent", ({ type, data }) => {
 	if (!turn) return;
 	const wanted = () => turnInEditors(call.sessionID) === turn;
 	last = last.then(async () => {
-		if (listening?.turn !== turn) (listening = { turn, ...listener(endTurn) }), newTurn();
+		if (listening?.turn !== turn) listening = { turn, ...listener(endTurn) };
 		const answer = !wanted() ? failed(STOPPED) : (listening.refusal(call) ?? listening.hear(call, await runEditorTool(call, wanted).catch((e) => failed(String(e?.message ?? e)))));
 		await backend.agent("editorAnswer", [{ id: call.id, ...answer }]).catch(() => {});
 	});
@@ -467,6 +483,7 @@ export function keepChanges(paths = snapshot(changes).list.map((c) => c.path)) {
 }
 
 pathChanges.renamed.add((rename) => {
+	hand.moved(rename);
 	for (const [path, text] of [...made]) if (rename(path) !== path) made.delete(path), made.set(rename(path), text);
 	const { list } = snapshot(changes);
 	if (!list.some((c) => rename(c.path) !== c.path)) return;

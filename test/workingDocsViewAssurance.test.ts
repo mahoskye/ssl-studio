@@ -1754,7 +1754,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 	});
 
 	test("[REQ-18] Health has the calls that lead to a script that is not here, though others of its category are", async () => {
-		const { releaseChecks, refreshReleaseChecks } = await import("../src/view/releaseChecks");
+		const { releaseChecks, refreshReleaseChecks, useReleaseChecksCount } = await import("../src/view/releaseChecks");
 		const seen: string[][] = [];
 		const look = async (withCalls: boolean) => {
 			await refreshReleaseChecks(withCalls);
@@ -1767,6 +1767,15 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				await look(false);
 				await look(true);
 				await look(false);
+				// Once they are mended the shell sees that by itself: its icon went on counting them until Health was opened.
+				const { session } = await import("../src/view/lsp/session");
+				(session as any).request = async () => ({ indexing: false, nodes: [], edges: [] });
+				const stop = createRoot((dispose) => (useReleaseChecksCount(5, 1000), dispose));
+				setState((s) => void (s.treeVersion += 1));
+				flush();
+				for (let i = 0; i < 100 && releaseChecks().length; i++) await new Promise((done) => setTimeout(done, 5));
+				stop();
+				expect(releaseChecks()).toEqual([]);
 			});
 		}, undefined, ["src/Shared.ssl", "src/Held.ssl"]);
 		const lost = ["Rules.ssl:1 warn Reagents.Gone is not here, and 3 files call it: Rules.ssl, Shared.ssl, Held.ssl."];

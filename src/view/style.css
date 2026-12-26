@@ -6065,8 +6065,6 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 }
 /* With something to send or get, that button takes its width beside the branch and not out of the branch's name. */
 .git-repo-section-acts:has(.git-remote-btn) { max-width: 66%; }
-/* Then the word that the list of repositories over it says as well makes room for the repository's name. */
-.git-repo-section-head:has(.git-remote-btn) .ws-badge-primary { display: none; }
 .git-repo-section-head:hover .git-repo-hover-acts,
 .git-repo-section-head:focus-within .git-repo-hover-acts {
 	display: inline-flex;

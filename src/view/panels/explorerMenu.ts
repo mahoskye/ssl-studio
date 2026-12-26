@@ -233,8 +233,7 @@ export function placeNamed(folder: string, name: string, roots: readonly string[
 	const problem = nameProblem(parts.join("/"));
 	if (problem) return { problem };
 	const path = joinPath(base, ...parts);
-	const root = roots.find((each) => isInside(each, folder));
-	return root && isInside(root, path) && !sameFolder(root, path) ? { path } : { problem: `“${name.trim()}” is outside the open folder.` };
+	return roots.some((root) => isInside(root, path) && !sameFolder(root, path)) ? { path } : { problem: `“${name.trim()}” is outside the open folder.` };
 }
 
 /** Held this long over a folder that is closed, something dragged opens it, as in VS Code. */

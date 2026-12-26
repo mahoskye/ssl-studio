@@ -414,10 +414,12 @@ export class WorkspaceCollection {
 		});
 	}
 
-	writeBytes(path: string, bytes: Uint8Array) {
+	/** `check` may refuse it at the last moment, when nothing else can come between. */
+	writeBytes(path: string, bytes: Uint8Array, check?: () => void) {
 		const full = this.assertWritable(path, "write");
 		return this.ownerOf(full).files.writeBytes(full, bytes, () => {
 			this.assertWritable(full, "write");
+			check?.();
 		});
 	}
 

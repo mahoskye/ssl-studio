@@ -32,22 +32,29 @@ Adds to [ADR 0022](0022-source-control-is-the-users-own-git.md),
 
 - **After a rename, the old name is looked for as well.** Where it is still
   written, the notice says in how many files, and leads to a search for it. The
-  IDE changes no text that the language server does not know as a call.
+  IDE changes no text that the language server does not know as a call. It
+  offers no new name where the file is no code any more, or where another file
+  still goes by the old one.
 - **Health lists the calls to scripts that are not in the project.** They come
-  from the language server's call graph. It is asked for by Health alone, as
-  the answer is long in a large project.
+  from the language server's call graph. Health asks for it, as the answer is
+  long in a large project, and the shell only while there are such calls: then
+  its count goes down when one is mended.
 - **A search says how many files `.gitignore` kept out of it,** and offers to
   search them too.
 - **A stash can be dropped.** The question names it, and the notice after it has
   an Undo that brings back the same one. It is dropped by its commit: when the
-  list has changed since it was shown, nothing is dropped.
+  list has changed since it was shown, nothing is dropped. Git drops by the
+  place in the list, so what it took is looked at, and put back if it was
+  another one.
 - **A folder brings back the folders that were added to it.** This holds until
   they are taken away, or are saved as a workspace file. One that is gone is
-  said once. One that another window has stays there. The app's own state
-  keeps this, not the project.
+  said once. One that another window has stays there. One that cannot be
+  reached, as on a drive that is away, is said and still kept. The app's own
+  state keeps this, not the project.
 - **A table in a document is changed where it was changed.** Rows that are the
   same stay as they are written. A table that is lined up stays so, and only
-  the Format action lines up one that is not.
+  the Format action lines up one that is not. Lined up is a table in which the
+  pipes of most lines stand under each other.
 - **A few names over many rows are no key.** Where the first column has at most
   one name for every four rows, no row is called a duplicate.
 - **Docs lists a project's documents by folder.** Decisions with numbers are

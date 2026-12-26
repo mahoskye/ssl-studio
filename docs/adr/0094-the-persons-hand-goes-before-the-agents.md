@@ -29,10 +29,14 @@ A turn of the agent takes minutes, and the person goes on working meanwhile.
 ## Decision
 
 - **What the person writes or takes out during a turn stays so for that turn.**
-  An edit of the agent that would undo it is not made. The agent is told which
-  lines are the person's, also when it reads the file.
+  An edit of the agent that would undo it is not made, in whatever way it would
+  write the file. The agent is told which lines are the person's, also when it
+  reads the file. The turn begins with the question: what is corrected before
+  the agent first looks at an open file counts too.
+- **A file the person deletes or renames meanwhile stays so.** The agent is told
+  its new name, and does not make one again that was taken away.
 - **The rest of the file is the agent's to change.** A passage that was only
-  laid out anew counts as the same.
+  laid out anew, or moved in or to another place, counts as the same.
 - **The next question may ask for anything,** also for what the person wrote.
 - **The status bar says "Agent at work"** while a question is out.
 - **A commit asks first when it would take files the agent has changed and is
@@ -41,16 +45,22 @@ A turn of the agent takes minutes, and the person goes on working meanwhile.
   the agent or nowhere.** Otherwise it gets a tab behind.
 - **A question sent while the agent works waits its turn.** It stands over the
   box, where it can be changed or taken away, and is asked when the reply ends.
-  A reply that failed or was stopped leaves it in the box.
-
+  A reply that failed or was stopped leaves it in the box. Work of several
+  turns, such as a build, is one job, and the question waits for the end of it.
+- **It is asked as it was written:** about the file that was in front then. More
+  of the same goes with it. A command, or a question about another file, is
+  asked by itself after it.
 - **What the agent says on the way to its next step is a thought** once it takes
   that step, and folds with them. What is longer than 300 characters, or has a
-  list, a table or code, is something it found out, and stands.
+  list, a table or code, is something it found out, and stands. So do the last
+  words of a turn that is over, whatever it looked at after them.
 
 ## Consequences
 
-- The person's lines are known by their text. A line that was typed in and is
-  also found elsewhere is held to be kept as long as one of them stands.
+- The person's lines are known by their place, which moves with what is written
+  above them. A line like one that was taken out may be written elsewhere.
+- Whole lines are compared, without their blanks. The IDE does not read SSL
+  here: a line of the person's is lost to it when anything in it changes.
 - What git or another program changes in a file during a turn counts as the
   person's: a file that was discarded is not written again behind their back.
 - A small model may end its turn early when an edit is refused. It is told to

@@ -228,6 +228,9 @@ Append-only log of changes from the initial design.
 | `2026-12-26` | Pull while merging | Offered | It is offered again when the merge is committed or given up. |
 | `2026-12-26` | Repository's name | Cut to a letter | It is whole. The branch gives way to it. |
 | `2026-12-26` | After a stash | One change per file | All open files together are one change of the tree: 9 s became less than one. |
+| `2026-12-26` | Two stashes at once | Dropped the new one | What git took is looked at, and put back when it is not the one that was shown. |
+| `2026-12-26` | Stash, file is here | Git's raw status | It names the new files that did not come back, and that the stash is kept. |
+| `2026-12-26` | Ahead and behind | Only `Pull 1` | The row of a repository says both when both are due. |
 
 ---
 

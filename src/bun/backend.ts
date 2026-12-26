@@ -2,7 +2,7 @@
 import type { FileClipboard } from "./fileClipboard";
 import { openInSystemApp, revealPathInFileManager, systemPrefersDark } from "./system";
 import { homedir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { existsSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
 import type { BackendApi, BackendEvents, GitActionResult, HistoryStats, Info, KeptText, LinkTo, LspState, NameIn, SnapshotSource, Workspace, WorkspaceGitRepo } from "../shared/protocol";
 import { linkWritten } from "../shared/docLinks";
@@ -20,7 +20,7 @@ import { clearRecent, foldersKeptWith, keepFoldersWith, recent, removeRecent, Se
 import { CustomizationsStore } from "./customizations";
 import { findLsp, findOpencode, sslFunctions, strictFindings } from "./tools";
 import { dirs } from "./paths";
-import { browse, leadsTo, newFolderOutside, places, writeOutside } from "./places";
+import { browse, leadsTo, newFolderOutside, places, thereAlready, writeOutside } from "./places";
 import { foldersToHold, OpenFolders, openElsewhere, servedElsewhere } from "./openFolders";
 import { Unsaved, UnsavedPathError, unsavedNotKept } from "./unsaved";
 import { fileKey, foldsCase, isPathInsideRoot, relativeWithinRoot, resolveRealPath } from "./workspace";
@@ -1041,33 +1041,39 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		}
 	}
 
-	/** Folders that were open with this one and are another window's now: still kept with it, though they are not here. */
+	/** Folders that were open with this one, and are another window's now or not to be reached: still kept with it, though they are not here. */
 	let keptElsewhere: KeptFolder[] = [];
 
 	/**
 	 * A folder opened by itself comes with the folders that were added to it (ADR 0093). One that is gone is said once
 	 * and no longer kept; one that another window has is left to that window, so that it is in nobody's way.
 	 */
-	function withFoldersKept(alone: WorkspaceCollection): { collection: WorkspaceCollection; missingFolders?: string[]; withKept?: boolean } {
+	function withFoldersKept(alone: WorkspaceCollection): { collection: WorkspaceCollection; elsewhere: string[]; missingFolders?: string[]; withKept?: boolean } {
 		keptElsewhere = [];
 		const kept = foldersKeptWith(alone.root);
-		if (!kept.length) return { collection: alone };
+		if (!kept.length) return { collection: alone, elsewhere: [] };
 		const beside = kept.filter((each) => fileKey(each.path) !== fileKey(alone.root));
+		const gone: KeptFolder[] = [];
 		const there = beside.filter((each) => {
 			try {
-				return statSync(each.path).isDirectory();
-			} catch {
-				return false; // Gone, or not to be reached.
+				if (statSync(each.path).isDirectory()) return true;
+				gone.push(each);
+			} catch (e: any) {
+				// A drive that is not plugged in or a share that is away comes back: only a folder that is gone from where it was is.
+				if (e?.code === "ENOENT" && existsSync(parse(each.path).root)) gone.push(each);
 			}
+			return false;
 		});
 		// The folder itself is asked for first: where it is open in another window, that one comes to the front.
-		if (!own.hold([alone.root])) keptElsewhere = there.filter((each) => !each.readOnly && own.hold([each.path]));
-		const here = there.filter((each) => !keptElsewhere.includes(each));
-		const missingFolders = beside.filter((each) => !there.includes(each)).map((each) => each.path);
-		if (missingFolders.length) void keepFolders(alone.root, kept.filter((each) => !missingFolders.includes(each.path)));
-		if (!here.length) return { collection: alone, missingFolders };
+		const others = own.hold([alone.root]) ? [] : there.filter((each) => !each.readOnly && own.hold([each.path]));
+		const missing = beside.filter((each) => !there.includes(each));
+		keptElsewhere = [...others, ...missing.filter((each) => !gone.includes(each))];
+		const here = there.filter((each) => !others.includes(each));
+		if (gone.length) void keepFolders(alone.root, kept.filter((each) => !gone.includes(each)));
+		const told = { elsewhere: others.map((each) => each.name), missingFolders: missing.map((each) => each.path) };
+		if (!here.length) return { collection: alone, ...told };
 		alone.close();
-		return { collection: WorkspaceCollection.fromFolders(kept.filter((each) => here.includes(each) || !beside.includes(each)).map((each) => ({ ...each, primary: !beside.includes(each) }))), missingFolders, withKept: true };
+		return { collection: WorkspaceCollection.fromFolders(kept.filter((each) => here.includes(each) || !beside.includes(each)).map((each) => ({ ...each, primary: !beside.includes(each) }))), ...told, withKept: true };
 	}
 
 	const keepFolders = (root: string, folders: readonly KeptFolder[], before?: string) =>
@@ -1081,8 +1087,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			keptElsewhere = [];
 			return activateWorkspace(collection, { missingFolders });
 		}
-		const { collection: whole, ...opts } = withFoldersKept(collection);
-		const elsewhere = keptElsewhere.map((each) => each.name);
+		const { collection: whole, elsewhere, ...opts } = withFoldersKept(collection);
 		const snapshot = await activateWorkspace(whole, opts);
 		if (!snapshot) holdOnly(workspace);
 		else if (elsewhere.length && !disposed && workspace === whole) host.emit("notice", { kind: "info", text: `${elsewhere.join(", ")} ${elsewhere.length === 1 ? "is" : "are"} open in another window and left out here.` });
@@ -1296,12 +1301,14 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					ws.assertWritable(targetPath, "save");
 				}
 				const prevId = ws.id;
+				const hadFile = Boolean(ws.workspaceFile);
 				let committedSnap: Workspace | null = null;
 				await ws.saveWorkspaceAs(targetPath, undefined, checkTarget, async (resolvedFile) => {
 					if (disposed || workspace !== ws) return;
 					await recent(resolvedFile).catch((e) => console.error(`The list of recent workspaces was not written: ${e?.message ?? e}`));
-					// The file describes it from here on, and the folder by itself is the folder by itself again.
-					await keepFolders(ws.root, []);
+					// The file describes it from here on, and the folder by itself is the folder by itself again: but for the
+					// folders that are not in the file, and where it was another file's all along.
+					if (!hadFile) await keepFolders(ws.root, keptElsewhere.length ? [...ws.folders.filter((each) => each.primary), ...keptElsewhere] : []);
 					if (disposed || workspace !== ws) return;
 					const idChanged = prevId !== resolvedFile;
 					let nextStore: DebugStateStore | null = null;
@@ -2450,7 +2457,9 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				handedOut.add(full);
 				return { path: full, bytes: bytes.byteLength };
 			}
-			const written = await ws.writeBytes(full, bytes);
+			const written = await ws.writeBytes(full, bytes, () => {
+				if (!request.replace && existsSync(full)) throw new Error(thereAlready(basename(full)));
+			});
 			emitPeerFileChanged(ws, written.path);
 			return { path: written.path, bytes: written.size };
 		},

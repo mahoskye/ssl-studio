@@ -90,6 +90,28 @@ describe("Advanced Tables navigation & formatting", () => {
 		expect(back.focusCol).toBe(2);
 	});
 
+	test("Tab and Enter into a cell that a short row was written without have a place for it", () => {
+		const typed = (edit: ReturnType<typeof stepTableCell>, text: string) => {
+			const { from, to } = focusRangeInTableEdit(edit);
+			return `${edit.text.slice(0, from)}${text}${edit.text.slice(to)}`.split("\n");
+		};
+		const short = ["| Name | Count | Note |", "| --- | --- | --- |", "| Alpha |", "| Beta | 2 | z |", "| Gamma |"];
+		const table = (lines: string[]) => parseMarkdownTable(lines, 2)!;
+		const one = typed(stepTableCell(table(short), 1, 0, 1), "5");
+		// The other short row is left as it is written.
+		expect(one).toEqual([short[0]!, short[1]!, "| Alpha | 5 |  |", short[3]!, short[4]!]);
+		expect(typed(stepTableCell(table(one), 1, 1, 1), "new")[2]).toBe("| Alpha | 5 | new |");
+		expect(typed(enterTableRow(table(short), 2, 2), "w")[4]).toBe("| Gamma |  | w |");
+		expect(stepTableCell(table(short), 2, 0, -1).lines).toEqual(short.with(2, "| Alpha |  |  |"));
+	});
+
+	test("a blank too many in one row does not make a table lined up, and one row out of line does not undo it", () => {
+		const rows = ["| a | b |", "|---|---|", "| 1  | 2 |", "| longer text | 2 |", "| x | y |"];
+		expect(insertTableRow(parseMarkdownTable(rows, 2)!, 1, "below").lines).toEqual([...rows.slice(0, 3), "|  |  |", ...rows.slice(3)]);
+		const lined = ["| Name  | Count |", "| ----- | ----- |", "| Alpha | 2     |", "| Longer | 3 |"];
+		expect(insertTableRow(parseMarkdownTable(lined, 2)!, 1, "below").lines).toEqual(["| Name   | Count |", "| ------ | ----- |", "| Alpha  | 2     |", "|        |       |", "| Longer | 3     |"]);
+	});
+
 	test("Enter advances to same column on next row and appends at end", () => {
 		const table = parseMarkdownTable(SAMPLE, 4)!;
 		const down = enterTableRow(table, 1, 1);

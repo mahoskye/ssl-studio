@@ -63,6 +63,14 @@ describe("the agent's conversation", () => {
 		]);
 	});
 
+	test("the last words of a turn that is over stand, whatever it looked at after them", () => {
+		const turn = [said("user", "Is it right?"), said("agent", "Let me look."), step("read", "Read a.ssl"), said("agent", "Yes: the date is the order's."), step("check", "Checked a.ssl")];
+		expect(shown(turn)).toEqual(["user: Is it right?", "thought: Let me look.", "looked: Read a.ssl", "agent: Yes: the date is the order's.", "looked: Checked a.ssl"]);
+		// While it is out it may have more to say, and the turn before it is over all the same.
+		expect(shown(turn, true)).toEqual(["user: Is it right?", "thought: Let me look. / Yes: the date is the order's.", "looked: Read 1 file, checked 1 file"]);
+		expect(shown([...turn, said("user", "And b?"), step("read", "Read b.ssl")], true)).toContain("agent: Yes: the date is the order's.");
+	});
+
 	test("the thoughts of a reply stand above it, and thinking shows as such until the first word", () => {
 		const reply = thought("Hm.", { streaming: true });
 		expect(feedOf([reply], true)).toMatchObject([{ kind: "thought", live: true }]);

@@ -1136,8 +1136,12 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 
 				// Q3: List stashes -> pick stash@{1} -> pick Apply stash@{1}
 				const pickQueue = ["list", "stash@{1}", "apply"];
-				quickPickHandler = async () => pickQueue.shift() ?? null;
+				let actions: any;
+				quickPickHandler = async (opts) => ((actions ??= opts), pickQueue.shift() ?? null);
 				await gitStashForRepo("/ws");
+				// "pop", as git and the command call it, finds it: the list said "Nothing is stashed." to that.
+				expect(actions.items.filter((item: any) => /pop/.test(item.keywords ?? "")).map((item: any) => item.value)).toEqual(["pop", "list"]);
+				expect(actions.empty).toBe("No matching action.");
 				expect(calls.some((c) => c.method === "gitStash" && c.args[0] === "apply" && c.args[1] === "stash@{1}")).toBe(true);
 				expect(documents.get("/ws/dirty.ssl")?.model.getValue()).toBe("from-stash-1\n");
 

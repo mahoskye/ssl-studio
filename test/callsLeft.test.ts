@@ -3,7 +3,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { flush } from "solid-js";
 import { callsLeft } from "../src/shared/callPath";
-import { replaceIn } from "../src/shared/searchPattern";
+import { replaceIn, SEARCH_LIMIT } from "../src/shared/searchPattern";
 import { connectTestRpc, disconnectTestRpc, first, openChanged, resetAll, setState, state, typeInto } from "./viewWithFakeServer";
 
 const { followRename } = await import("../src/view/projectDocs");
@@ -73,6 +73,26 @@ describe("after a rename in the Explorer", () => {
 		await followRename("/ws/src/Invoices", "/ws/src/Billing", []);
 		expect(searched).toEqual([["Invoices\\.(PriceCalc|Ledger)", { regex: true, wholeWord: true }]]);
 		expect(said()).toEqual(["The old names are still written in One.ssl."]);
+	});
+
+	test("there is nothing to replace where the file is no code any more, or another one still goes by the name", async () => {
+		found("/ws/src/A/One.ssl");
+		await followRename("/ws/src/Invoices/PriceCalc.ssl", "/ws/src/Invoices/PriceCalc.ssl.bak", []);
+		expect(said()).toEqual(["“Invoices.PriceCalc” is still written in One.ssl."]);
+		expect(state.notices[0]!.action?.label).toBe("Show");
+		setState((s) => void (s.notices = []));
+		found("/ws/src/A/One.ssl");
+		const { answers } = first;
+		first.answers = (method, args) => (method === "files" ? ["/ws/src/Invoices/PriceCalc.ssl", "/ws/src/Invoices/OpenPrices.ds"] : answers!(method, args));
+		await followRename("/ws/src/Invoices/PriceCalc.ds", "/ws/src/Invoices/OpenPrices.ds", []);
+		expect(said()).toEqual(["“Invoices.PriceCalc” is still written in One.ssl. PriceCalc.ssl goes by it too."]);
+		expect(state.notices[0]!.action?.label).toBe("Show");
+	});
+
+	test("where the search gives no more, it says that there may be", async () => {
+		found(...Array.from({ length: SEARCH_LIMIT }, (_, i) => `/ws/src/A/${i % 2 ? "One" : "Two"}.ssl`));
+		await followRename("/ws/src/Invoices/PriceCalc.ssl", "/ws/src/Pricing/PriceRule.ssl", []);
+		expect(said()).toEqual(["“Invoices.PriceCalc” is still written in at least 2 files. It is “Pricing.PriceRule” now."]);
 	});
 
 	test("a text that is not saved counts as it is on screen", async () => {

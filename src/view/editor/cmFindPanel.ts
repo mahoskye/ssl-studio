@@ -167,7 +167,7 @@ export function cmFindPanel(view: EditorView): Panel {
 		if (e.key === "Tab" && !e.shiftKey && e.target === [...dom.querySelectorAll<HTMLElement>("input, button")].filter((el) => el.offsetParent && !el.matches(":disabled")).at(-1)) return e.preventDefault(), find.select();
 		if (e.key !== "Enter") return;
 		if (e.target === find) (e.preventDefault(), (e.shiftKey ? findPrevious : findNext)(view));
-		else if (e.target === replace) (e.preventDefault(), (e.ctrlKey || e.metaKey || e.altKey ? replaceAll : replaceNext)(view));
+		else if (e.target === replace) (e.preventDefault(), (e.ctrlKey || e.metaKey ? replaceAll : replaceNext)(view));
 	});
 	take(getSearchQuery(view.state));
 	tell(view.state);

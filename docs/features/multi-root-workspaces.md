@@ -140,6 +140,7 @@ Append-only log of changes from the initial design.
 | `2026-12-23` | One window a folder | One window assumed | A second window wrote over the first one's unsaved text (ADR 0072). |
 | `2026-12-25` | Layout | Workspace setting | It is kept on this computer for each workspace, also a read-only one (ADR 0083). |
 | `2026-12-26` | Added folders | Forgotten | A folder brings back the ones that were added to it, until they are taken out (ADR 0093). |
+| `2026-12-26` | Folder not reached | Forgotten | It is kept until it is back; saving a workspace file forgets only what the file has. |
 
 ---
 

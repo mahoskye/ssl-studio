@@ -3416,15 +3416,15 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 								}]
 							: []),
 						...(entries[0]
-							? [{ label: "Bring back the latest stash", value: "pop" as const, detail: stashName(entries[0].message), icon: "discard" as const }]
+							? [{ label: "Bring back the latest stash", value: "pop" as const, detail: stashName(entries[0].message), keywords: "pop unstash", icon: "discard" as const }]
 							: []),
 					]
 				: []),
 			...(entries.length
-				? [{ label: `All stashes (${entries.length})…`, value: "list" as const, detail: targetReadOnly ? "Copy what one says" : "Bring one back, or drop it", icon: "list-flat" as const }]
+				? [{ label: `All stashes (${entries.length})…`, value: "list" as const, detail: targetReadOnly ? "Copy what one says" : "Bring one back, or drop it", keywords: "pop apply unstash", icon: "list-flat" as const }]
 				: []),
 		],
-		empty: "Nothing is stashed.",
+		empty: "No matching action.",
 	});
 	if (!action || isStale()) return;
 	if (action === "push" || action === "push-all") {

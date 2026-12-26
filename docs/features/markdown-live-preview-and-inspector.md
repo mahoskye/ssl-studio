@@ -185,6 +185,8 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | Save SVG | Drawing's menu | A drawing is saved as a picture in a place that is browsed for (ADR 0092). |
 | `2026-12-26` | Find box | Keys, focus | Ctrl+H begins in Find. Tab stays in the box. Ctrl+Alt+Enter replaces all, as in a script. |
 | `2026-12-26` | Undo | Another editor | A hidden editor of the same text ends no step of undo any more (ADR 0090). |
+| `2026-12-26` | Short row in Raw | Next cell missed | `Tab` and `Enter` into a cell the row was written without make a place for it. |
+| `2026-12-26` | One blank too many | All rows changed | A table is lined up when most of its lines are. |
 
 ---
 

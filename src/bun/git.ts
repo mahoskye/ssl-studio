@@ -131,6 +131,8 @@ const LONG_PATHS = process.platform === "win32" ? ["-c", "core.longpaths=true"] 
 
 const SKIP_NESTED_GIT_SCAN = new Set(["node_modules", ".ssl-studio", ".hutch"]);
 
+const DROP_MOVED = "The list of stashes has changed since it was shown. Nothing was dropped.";
+
 /** Default bounds for the nested-repository scan (F-12): folder depth, directory entries read, repositories reported. */
 export const NESTED_REPO_SCAN_LIMITS: Readonly<NestedRepoScanLimits> = { maxDepth: 12, maxEntries: 2000, maxRepos: 20 };
 export type NestedRepoScanLimits = { maxDepth: number; maxEntries: number; maxRepos: number };
@@ -1888,6 +1890,11 @@ export class Git {
 				const said = `${text(ran.out)}\n${ran.err}`.trim();
 				if (/^CONFLICT /m.test(said)) return { ok: false, message: `${which} is back, and in some files it met other changes: settle those. The stash is kept until you drop it.` };
 				if (/would be overwritten by merge/.test(said)) return { ok: false, message: `${which} was not put back: it changes files that have changes here not committed yet. Commit or stash them first.` };
+				if (/could not restore untracked files/i.test(said)) {
+					// Git puts all the others back and names these in between, among a whole status.
+					const there = [...said.matchAll(/^(.+) already exists, no checkout$/gm)].map(([, path]) => path!);
+					return { ok: false, message: `${which} is back, but not ${there.length ? namesSaid(there) : "all of its new files"}: ${there.length === 1 ? "a file of that name is" : "files of those names are"} here already. The stash is kept, with what it has of ${there.length === 1 ? "it" : "them"}.` };
+				}
 				if (/No stash entries found/i.test(said)) return { ok: false, message: "Nothing is stashed." };
 				return { ok: false, message: said || `git stash ${action} failed.` };
 			}
@@ -1902,10 +1909,16 @@ export class Git {
 				return ran.code === 0 ? { ok: true, message: `The stash "${stashName(said) || "WIP"}" is in the list again.` } : { ok: false, message: ran.err.trim() || "git stash store failed." };
 			}
 			const now = await this.run(["rev-parse", "--verify", "--quiet", said]);
-			if (text(now.out).trim() !== id) return { ok: false, message: "The list of stashes has changed since it was shown. Nothing was dropped." };
+			if (text(now.out).trim() !== id) return { ok: false, message: DROP_MOVED };
 			const name = stashName(text((await this.run(["log", "-g", "-1", "--format=%gs", said])).out).trim());
-			const ran = await this.run(["stash", "drop", "--quiet", said], { guard });
-			return ran.code === 0 ? { ok: true, message: `Dropped the stash "${name}".` } : { ok: false, message: ran.err.trim() || "git stash drop failed." };
+			const ran = await this.run(["stash", "drop", said], { guard });
+			if (ran.code !== 0) return { ok: false, message: ran.err.trim() || "git stash drop failed." };
+			// One stashed in between, here or in a terminal, moves the others down: git says which one it took, and that goes back.
+			const taken = /\(([0-9a-f]{40,64})\)\s*$/.exec(text(ran.out))?.[1];
+			if (!taken || taken === id) return { ok: true, message: `Dropped the stash "${name}".` };
+			const subject = text((await this.run(["log", "-1", "--format=%s", taken])).out).trim();
+			const back = await this.run(["stash", "store", "-m", subject || "WIP", taken], { guard });
+			return { ok: false, message: back.code === 0 ? DROP_MOVED : `The stash "${stashName(subject)}" was dropped in place of the one that was shown. "git stash store ${taken}" in a terminal brings it back.` };
 		}
 		return { ok: false, message: `Unsupported stash action: ${String(action)}` };
 	}

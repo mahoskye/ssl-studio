@@ -201,6 +201,8 @@ Append-only log of changes from the initial living spec.
 | `2026-12-26` | Drag | To rows in sight | The list goes on at its edges, and a folder that is waited on opens. |
 | `2026-12-26` | Size badge | On every file | It is for scripts: the house limit says nothing about a log or a price list. |
 | `2026-12-26` | Save as… | Not there | A copy under another name, in a place that is browsed for (ADR 0092). |
+| `2026-12-26` | Script put aside | `.bak` in the calls | Renamed to what is no code, or with its old name still taken, it offers only to show the calls. |
+| `2026-12-26` | Way beside | Refused | A name may lead into another folder that is open. |
 
 ---
 

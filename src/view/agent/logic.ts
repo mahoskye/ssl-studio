@@ -467,12 +467,18 @@ export function cutNote(cut: boolean, kept: boolean): string | null {
 
 export const NOT_SENT = "Not sent, because the reply before it was stopped or failed. Send it when you are ready.";
 
-/** A question that is asked when the reply ends, as in VS Code: with the file and the ticket it was written about. */
-export type Waiting = { text: string; path: string | null; ticket: string };
+/** A question that is asked when the reply ends, as in VS Code: with the file, the place in it and the ticket it was written about. */
+export type Waiting = { text: string; path: string | null; ticket: string; at?: { lineNumber: number; column: number } | null };
 
-/** One more question for the agent at work. They go as one: a reply takes minutes, and what is added is mostly about the same. */
-export const waitsWith = (waiting: Waiting | null, next: Waiting): Waiting =>
-	waiting ? { text: `${waiting.text}\n\n${next.text}`, path: waiting.path === next.path ? next.path : null, ticket: next.ticket || waiting.ticket } : next;
+/**
+ * One more question for the agent at work. They go as one, as a reply takes minutes and what is added is mostly about the
+ * same. A command is one by itself, and so is a question about another file or ticket: it would be asked about the wrong one.
+ */
+export function waitsWith(waiting: readonly Waiting[], next: Waiting): Waiting[] {
+	const before = waiting.at(-1);
+	const same = before && before.path === next.path && (!before.ticket || !next.ticket || before.ticket === next.ticket) && ![before, next].some(({ text }) => typedCommand(text));
+	return same ? [...waiting.slice(0, -1), { ...next, text: `${before.text}\n\n${next.text}`, ticket: next.ticket || before.ticket }] : [...waiting, next];
+}
 
 /** The project's scripts by path, those beside the open one first, in as many lines as fit. */
 export function scriptsSaid(paths: readonly string[], open: string, most: number): string {

@@ -31,14 +31,23 @@ const MOST_ON_THE_WAY = 300;
  * looked like six answers. What is longer, or has a list, a table or code, is something found out, and stands.
  */
 const onTheWay = (text: string) => text.trim().length <= MOST_ON_THE_WAY && !/^\s*(?:[-*+>#|]|\d+[.)]\s|```|~~~)/m.test(text);
-/** Which entries a step of the same turn comes after. */
-function beforeAStep(entries: readonly Entry[]): Set<Entry> {
+/**
+ * Which entries a step of the same turn comes after. The last words of a turn that is over are none of them: an answer
+ * that was checked once more after it was given would be gone from the conversation.
+ */
+function beforeAStep(entries: readonly Entry[], busy: boolean): Set<Entry> {
 	const found = new Set<Entry>();
 	let goesOn = false;
+	let more = busy;
 	for (const entry of entries.toReversed()) {
 		if (stepOf(entry)) goesOn = true;
-		else if (entry.role !== "agent") goesOn = false;
-		else if (goesOn) found.add(entry);
+		else if (entry.role !== "agent") {
+			goesOn = false;
+			if (entry.role === "user") more = false;
+		} else if (written(entry)) {
+			if (goesOn && more) found.add(entry);
+			more = true;
+		}
 	}
 	return found;
 }
@@ -58,7 +67,7 @@ export function feedOf(entries: readonly Entry[], busy: boolean): FeedRow[] {
 	let first = 0;
 	let thinking = false;
 	let looking = false;
-	const goesOn = beforeAStep(entries);
+	const goesOn = beforeAStep(entries, busy);
 	const close = (last: boolean) => {
 		if (thoughts.length) rows.push({ id: `thought:${first}`, kind: "thought", thoughts, live: thinking });
 		if (looked.length) rows.push({ id: `looked:${looked[0]!.id}`, kind: "looked", steps: looked, live: busy && last && looking });

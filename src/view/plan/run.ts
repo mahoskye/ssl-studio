@@ -5,7 +5,7 @@
 import { fallbackSkillPrompt } from "../../shared/sslStarterPack";
 import { createEffect, createSignal, createStore, snapshot, untrack } from "solid-js";
 import { backend, fileExists } from "../backend";
-import { ask, agent, budgetNow, currentModelNow, interrupt, start } from "../agent/store";
+import { ask, agent, budgetNow, currentModelNow, inOneJob, interrupt, start } from "../agent/store";
 import { choose } from "../dialogs";
 import { openReview, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
@@ -609,7 +609,7 @@ export const begin = (path: string, running: AssistState["running"], work: () =>
 	update(path, { running, warnings: [], progress: "" });
 	let task: Promise<void>;
 	try {
-		task = work();
+		task = inOneJob(work);
 	} catch (e) {
 		task = Promise.reject(e);
 	}

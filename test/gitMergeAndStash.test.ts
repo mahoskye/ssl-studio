@@ -333,6 +333,8 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			put("src/Due.ssl", ":RETURN 3;\n");
 			await git.stash("push", "third");
 			expect(await git.stash("drop", second!.ref, undefined, { id: second!.id })).toEqual({ ok: false, message: "The list of stashes has changed since it was shown. Nothing was dropped." });
+			// Nor one from the middle: it is left where it is, and not taken out and put back on top.
+			expect(await git.stash("drop", first!.ref, undefined, { id: first!.id })).toEqual({ ok: false, message: "The list of stashes has changed since it was shown. Nothing was dropped." });
 			expect(await names()).toEqual(["third", "second", "first"]);
 			expect(await git.stash("drop", "stash@{1}", undefined, { id: second!.id })).toEqual({ ok: true, message: 'Dropped the stash "second".' });
 			expect(await names()).toEqual(["third", "first"]);
@@ -342,6 +344,33 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			expect(read("src/Due.ssl")).toBe(':RETURN "second";\n');
 			for (const id of [undefined, "", "--all", first!.id!.slice(0, 12)]) expect((await git.stash("drop", "stash@{0}", undefined, { id })).message).toStartWith("Invalid stash reference");
 			expect(await names()).toEqual(["third", "first"]);
+		});
+	});
+
+	test("[REQ-09] a stash made while another one is being dropped is not the one that goes", async () => {
+		await repository(async ({ git, put }) => {
+			put("src/Due.ssl", ":RETURN 2;\n");
+			await git.stash("push", "old one");
+			const [old] = (await git.stash("list")).entries!;
+			put("src/Due.ssl", ":RETURN 3;\n");
+			// Asked together, as from two windows: git takes them in turns, and the drop is of a place in the list.
+			const [dropped] = await Promise.all([git.stash("drop", old!.ref, undefined, { id: old!.id }), git.stash("push", "precious")]);
+			const left = (await git.stash("list")).entries!.map((entry) => stashName(entry.message));
+			expect(left.filter((name) => name === "precious")).toHaveLength(1);
+			expect(left.includes("old one")).toBe(!dropped.ok);
+			expect((await git.stash("pop")).message).toContain('The stash "precious" is back');
+		});
+	});
+
+	test("[REQ-09] a stash whose new file is here again says which one it kept", async () => {
+		await repository(async ({ git, put, read }) => {
+			put("src/Due.ssl", ":RETURN 2;\n");
+			for (const name of ["a", "b"]) put(`docs/new ${name}.md`, `${name}\n`);
+			await git.stash("push", "mine", undefined, { untracked: true });
+			put("docs/new a.md", "another\n");
+			expect(await git.stash("pop")).toEqual({ ok: false, message: 'The stash "mine" is back, but not new a.md: a file of that name is here already. The stash is kept, with what it has of it.' });
+			expect([read("src/Due.ssl"), read("docs/new a.md"), read("docs/new b.md")]).toEqual([":RETURN 2;\n", "another\n", "b\n"]);
+			expect((await git.stash("list")).entries).toHaveLength(1);
 		});
 	});
 

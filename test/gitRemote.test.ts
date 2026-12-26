@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Git } from "../src/bun/git";
-import { canFetch, lastCommitProblem, remoteDue, remoteTrouble, withoutSecrets } from "../src/shared/gitRemote";
+import { branchBeside, canFetch, lastCommitProblem, remoteDue, remoteTrouble, withoutSecrets } from "../src/shared/gitRemote";
 import { removeFolder } from "./removeFolder";
 
 const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-git-remote-")));
@@ -251,6 +251,9 @@ describe("in words", () => {
 		// To ask is offered with nothing due as well: a colleague may have pushed since.
 		expect([canFetch(status, false), canFetch(status, true), canFetch({ ...status, upstream: undefined }, false), canFetch(null, false)]).toEqual([true, false, false, false]);
 		expect(remoteDue({ ...status, upstream: undefined, remotes: 1 })).toBe("publish");
+		// The button has one way: with both due the branch has both, and otherwise it need not say what the button does.
+		const beside = (more: object) => branchBeside({ branch: "main", files: [], ...status, ...more } as any);
+		expect([beside({ ahead: 2 }), beside({ behind: 1 }), beside({ ahead: 2, behind: 1 }), beside({})]).toEqual(["main", "main", "main ↑2 ↓1", "main"]);
 		expect(remoteDue({ ...status, upstream: undefined, remotes: 0 })).toBe("");
 		expect(lastCommitProblem({ sha: "a", message: "", parents: 2 }, "undo")).toContain("a merge");
 		expect(lastCommitProblem({ sha: "a", message: "", parents: 2 }, "amend")).toBe("");

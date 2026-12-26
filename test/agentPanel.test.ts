@@ -139,11 +139,15 @@ describe("Send while the agent is busy (item 4)", () => {
 		for (const busy of [false, true]) expect(composerSend("  \n", busy)).toEqual({ draft: "  \n" });
 	});
 
-	test("what is added goes with what waits already, and with the open file only when all of it was written about that", () => {
+	test("what is added goes with what waits already, and by itself when it is a command or about another file or ticket", () => {
 		const first = { text: "Check the prices", path: "/ws/a.ssl", ticket: "LIMS-1" };
-		expect(waitsWith(null, first)).toBe(first);
-		expect(waitsWith(first, { text: "And the tests", path: "/ws/a.ssl", ticket: "" })).toEqual({ text: "Check the prices\n\nAnd the tests", path: "/ws/a.ssl", ticket: "LIMS-1" });
-		expect(waitsWith(first, { text: "And this", path: "/ws/b.ssl", ticket: "LIMS-2" })).toEqual({ text: "Check the prices\n\nAnd this", path: null, ticket: "LIMS-2" });
+		const texts = (...more: Partial<typeof first>[]) => more.reduce((waiting, next) => waitsWith(waiting, { ...first, ...next }), waitsWith([], first)).map((each) => each.text);
+		expect(waitsWith([], first)).toEqual([first]);
+		expect(waitsWith([first], { text: "And the tests", path: "/ws/a.ssl", ticket: "" })).toEqual([{ text: "Check the prices\n\nAnd the tests", path: "/ws/a.ssl", ticket: "LIMS-1" }]);
+		expect(texts({ text: "And this", path: "/ws/b.ssl" }, { text: "Both of it", path: "/ws/b.ssl" })).toEqual(["Check the prices", "And this\n\nBoth of it"]);
+		expect(texts({ text: "And this", ticket: "LIMS-2" })).toHaveLength(2);
+		// In the middle of a question it went out as plain text, and the command's own was never sent.
+		expect(texts({ text: "/review" }, { text: "Then the plan" })).toEqual(["Check the prices", "/review", "Then the plan"]);
 	});
 });
 

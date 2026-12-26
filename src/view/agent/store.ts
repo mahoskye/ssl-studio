@@ -295,6 +295,8 @@ export const [agent, setAgent] = createStore({
 	doing: "",
 	/** The turn that is out is a plan's, a tidy's or a review's, whose words do not come into this conversation. */
 	elsewhere: false,
+	/** Work of several turns is under way, such as a build: between two of them nothing else is asked. */
+	job: false,
 	/** Stop was asked for, and the turn has not ended yet. */
 	stopping: false,
 	/** The kept session the chat continues, if any. */
@@ -1917,12 +1919,34 @@ export async function ask(
 		}
 		if (stillCurrent() && channel === "chat") persistCurrentThread();
 		// Once what asked has seen to its answer.
-		if (isOwnTurn) setTimeout(() => turnEnds.forEach((told) => told(well)));
+		if (isOwnTurn && jobs) jobWell = well;
+		else if (isOwnTurn) setTimeout(() => turnEnds.forEach((told) => told(well)));
 	}
 }
 
-/** Told when a turn has ended, with whether it ended as it should: not stopped, and not failed. */
+/** Told when a turn has ended, or the last one of a job, with whether it ended as it should: not stopped, and not failed. */
 export const turnEnds = new Set<(well: boolean) => void>();
+
+let jobs = 0;
+let jobWell = true;
+/** Whether work of several turns is under way. A question asked between two of them took the build's next turn from it. */
+export const jobIsOut = () => jobs > 0;
+/** Does work that asks the agent several times as one job: what waits for the agent waits for the end of it. */
+export async function inOneJob<T>(work: () => Promise<T>): Promise<T> {
+	if (!jobs++) jobWell = true;
+	setAgent((s) => void (s.job = true));
+	try {
+		return await work();
+	} catch (e) {
+		jobWell = false;
+		throw e;
+	} finally {
+		if (!--jobs) {
+			setAgent((s) => void (s.job = false));
+			setTimeout(() => !jobs && !activeTurn && turnEnds.forEach((told) => told(jobWell)));
+		}
+	}
+}
 
 /**
  * Asks a turn that the app ended for its closing words, in the same conversation and with no tool that answers. It had

@@ -187,11 +187,26 @@ export function parseMarkdownTable(lines: readonly string[], cursorLine: number)
 	};
 }
 
-/** Whether somebody has lined the columns of a table up: a cell has more blanks than the one beside its pipe. */
-const linedUp = (lines: readonly string[]) => lines.some((line) => /[^\s|] {2,}\||(?<!\\)\| {2,}[^\s|]/.test(line));
+/**
+ * Whether somebody has lined the columns of a table up: the pipes of most of its lines stand under each other, and it
+ * took blanks to get them there. One blank too many in a single row is no reason to write every other row anew.
+ */
+function linedUp(lines: readonly string[]): boolean {
+	const alike = new Map<string, string[]>();
+	for (const line of lines) {
+		const pipes = Array.from({ length: line.length }, (_, i) => i).filter((i) => isUnescapedPipe(line, i)).join();
+		const those = alike.get(pipes);
+		if (those) those.push(line);
+		else alike.set(pipes, [line]);
+	}
+	return [...alike.values()].some((those) => those.length * 2 > lines.length && those.some((line) => /[^\s|] {2,}\||(?<!\\)\| {2,}[^\s|]/.test(line)));
+}
 
-/** The lines of a table after an edit: lined up where it was, and otherwise each row that is the same as it stands. */
-function tableLines(table: MarkdownTable): string[] {
+/**
+ * The lines of a table after an edit: lined up where it was, and otherwise each row that is the same as it stands. A row
+ * may be written with fewer cells than the table has columns: the one that the cursor goes to has a place for it.
+ */
+function tableLines(table: MarkdownTable, focusRow = -1, focusCol = -1): string[] {
 	const { written, prefix } = table;
 	if (!written) return formatTableLines(table);
 	const same = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((cell, i) => cell === b[i]);
@@ -202,6 +217,7 @@ function tableLines(table: MarkdownTable): string[] {
 		const all = [...Array.from({ length: cols }, (_, c) => cells[c] ?? ""), ...beyond];
 		const line = written.rows[r];
 		const stands = (line !== undefined && splitTableRow(line, prefix)) || [];
+		if (r === focusRow && focusCol >= stands.length) return plain(all);
 		// A row may be written without its last cells: it is the same row while those are empty.
 		while (stands.length && stands.length < cols && !beyond.length) stands.push("");
 		return same(stands, all) ? line! : plain(all);
@@ -338,7 +354,7 @@ export function focusRangeInTableEdit(edit: TableEdit, prefix = ""): { from: num
 }
 
 /** What writes `table` over the one it was made from. */
-export function makeEdit(table: MarkdownTable, focusRow: number, focusCol: number, selectCell = false, lines = tableLines(table)): TableEdit {
+export function makeEdit(table: MarkdownTable, focusRow: number, focusCol: number, selectCell = false, lines = tableLines(table, focusRow, focusCol)): TableEdit {
 	return {
 		startLine: table.startLine,
 		endLine: table.endLine,

@@ -6,7 +6,8 @@ import type { monaco } from "./editor/monaco";
 import type { Renamed } from "./lsp/session";
 import { callsLeft, CODE_FILE, scriptCallName, type Moved } from "../shared/callPath";
 import { baseName, isInside } from "../shared/paths";
-import { searchPattern } from "../shared/searchPattern";
+import { namesSaid } from "../shared/gitStatus";
+import { SEARCH_LIMIT, searchPattern } from "../shared/searchPattern";
 import { backend } from "./backend";
 import { choose } from "./dialogs";
 import { sslCommentSpans } from "./editor/textmate";
@@ -229,22 +230,28 @@ export async function sayCallsLeft(pairs: readonly Moved[]) {
 	const called = (path: string) => scriptCallName(relativeInWorkspace(path, workspace), project?.code ?? "");
 	const moved: Moved[] = pairs.filter(({ from }) => CODE_FILE.test(from)).map(({ from, to }) => ({ from: called(from), to: called(to) }));
 	const folders = pairs.filter(({ from }) => !CODE_FILE.test(from));
-	if (folders.length)
-		for (const path of (await backend.files().catch(() => null)) ?? [])
-			for (const { from, to } of folders) if (CODE_FILE.test(path) && isInside(to, path)) moved.push({ from: called(from + path.slice(to.length)), to: called(path) });
+	const scripts = ((await backend.files().catch(() => null)) ?? []).filter((path) => CODE_FILE.test(path));
+	for (const path of scripts)
+		for (const { from, to } of folders) if (isInside(to, path)) moved.push({ from: called(from + path.slice(to.length)), to: called(path) });
 	const left = callsLeft(moved);
 	if (!left) return;
+	// Put aside as something that is no code, it goes by no name any more; and another file may still go by the old one.
+	const aside = pairs.some(({ from, to }) => CODE_FILE.test(from) && !CODE_FILE.test(to));
+	const names = new Set(moved.map(({ from }) => from.toLowerCase()));
+	const still = scripts.filter((path) => names.has(called(path).toLowerCase()) && !pairs.some(({ from }) => canonical(from) === canonical(path)));
+	if (aside || still.length) delete left.replacement;
 	const how = { regex: left.regex, wholeWord: true };
 	const word = searchPattern(left.query, how);
 	const open = new Map([...documents.values()].filter((doc) => isUnsaved(doc.path)).map((doc) => [canonical(doc.path), doc.model.getValue()]));
-	const saved = (await backend.search(left.query, how).catch(() => [])).map((hit) => canonical(hit.path));
+	const hits = await backend.search(left.query, how).catch(() => []);
+	const saved = hits.map((hit) => canonical(hit.path));
 	if (epoch !== workspaceResetEpoch()) return;
 	const files = new Set(saved.filter((path) => !open.has(path)));
 	for (const [path, text] of open) if (((word.lastIndex = 0), word.test(text))) files.add(path);
 	if (!files.size) return;
 	const one = moved.length === 1;
 	notify(
-		`${one ? `“${moved[0]!.from}”` : "The old names"} ${one ? "is" : "are"} still written in ${files.size === 1 ? baseName([...files][0]!) : `${files.size} files`}.${left.replacement === undefined ? "" : one ? ` It is “${moved[0]!.to}” now.` : ""}`,
+		`${one ? `“${moved[0]!.from}”` : "The old names"} ${one ? "is" : "are"} still written in ${files.size === 1 ? baseName([...files][0]!) : `${hits.length >= SEARCH_LIMIT ? "at least " : ""}${files.size} files`}.${still.length ? ` ${namesSaid(still)} ${still.length === 1 ? "goes" : "go"} by ${one ? "it" : "them"} too.` : left.replacement === undefined ? "" : one ? ` It is “${moved[0]!.to}” now.` : ""}`,
 		"info",
 		{ label: left.replacement === undefined ? "Show" : "Replace…", run: () => void import("./panels/Search").then(({ searchFor }) => searchFor(left.query, { ...how, ...(left.replacement === undefined ? {} : { replacement: left.replacement }) })) },
 	);

@@ -42,7 +42,7 @@ invariants:
 
 | Wave | Feature | Held | Scope & ADRs |
 | --- | --- | --- | --- |
-| `W1` | [Multi-Root](multi-root-workspaces.md) | 5 of 61 | Multi-root workspaces, RO locks, multi-window (0056) |
+| `W1` | [Multi-Root](multi-root-workspaces.md) | 6 of 61 | Multi-root workspaces, RO locks, multi-window (0056) |
 | `W1` | [Debugger & SQL](debugger-and-datasource-runner.md) | 1 of 77 | Pluggable DAP, breakpoints, local SQL runner (0038, 0055) |
 | `W1` | [Settings & Themes](settings-themes-and-customizations.md) | 2 of 68 | Layered settings, Style Profile, themes, starter pack (0053, 0058) |
 | `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | 14 of 61 | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
@@ -57,7 +57,7 @@ invariants:
 | `W3` | [Blocks & Graph](blocks-view-and-call-graph.md) | 2 of 64 | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
 | `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | 6 of 69 | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
 | `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | 9 of 67 | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
-| `W4` | [Health & Diag](health-problems-and-output.md) | 5 of 65 | Health, Problems, Output channels, Document Outline (0018, 0047) |
+| `W4` | [Health & Diag](health-problems-and-output.md) | 6 of 65 | Health, Problems, Output channels, Document Outline (0018, 0047) |
 | `W4` | [Reference](reference-panel-and-read-assist.md) | 1 of 58 | Built-in SSL reference catalog & Read Assist (0003, 0032) |
 | `W4` | [Terminal & Self](integrated-terminal-and-selftest.md) | 3 of 59 | Integrated PTY terminal, system info & IDE self-test (0001) |
 

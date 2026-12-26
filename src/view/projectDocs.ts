@@ -5438,7 +5438,7 @@ export async function saveDocxExport(
 			...(Object.keys(rasterizedImages).length ? { rasterizedImages } : {}),
 			...(options?.toc !== undefined ? { toc: options.toc } : {}),
 			headerFooter: options?.headerFooter ?? true,
-			replace: place.replacing,
+			replace: place.replacing || exists,
 		});
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 		setState((s) => { s.treeVersion += 1; });

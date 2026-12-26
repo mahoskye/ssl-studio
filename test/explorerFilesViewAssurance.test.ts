@@ -986,7 +986,9 @@ describe("B6, B8, B9 & Path/Drop Helpers [REQ-05][REQ-07][REQ-08][REQ-09][KNOB-0
 		expect(placeNamed("/w/app/src/Orders", "Days.ssl", roots)).toEqual({ path: "/w/app/src/Orders/Days.ssl" });
 		expect(placeNamed("/w/app/src/Orders", " ../Shared/Days.ssl ", roots)).toEqual({ path: "/w/app/src/Shared/Days.ssl" });
 		expect(placeNamed("C:\\p\\src\\Orders", "..\\Shared\\Days.ssl", ["C:\\p"])).toEqual({ path: "C:\\p\\src\\Shared\\Days.ssl" });
-		for (const name of ["../../../Days.ssl", "../../../lib/Days.ssl", "../../../app"]) expect(placeNamed("/w/app/src/Orders", name, roots).problem).toContain("outside the open folder");
+		// The other folder is open as well.
+		expect(placeNamed("/w/app/src/Orders", "../../../lib/Days.ssl", roots)).toEqual({ path: "/w/lib/Days.ssl" });
+		for (const name of ["../../../Days.ssl", "../../../libs/Days.ssl", "../../../app", "../../../lib"]) expect(placeNamed("/w/app/src/Orders", name, roots).problem).toContain("outside the open folder");
 		for (const name of ["", "..", "a/../b.ssl", "a//b.ssl"]) expect(placeNamed("/w/app/src/Orders", name, roots).problem).not.toBeUndefined();
 
 		expect(sanitizeDropName("ghost.ssl-studio-tmp")).toBe("ghost");

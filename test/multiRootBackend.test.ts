@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { BackendEvents } from "../src/shared/protocol";
@@ -666,6 +666,44 @@ describe("the folders that were added to a folder come back with it (ADR 0093)",
 		const later = await run(app);
 		expect(later.folders).toEqual(["app (first)", "docs", "shared"]);
 		expect(later.said).toEqual([]);
+	});
+
+	test("[STATE-02] one that cannot be reached is not forgotten, nor is one that another window has when the others are saved as a file", async () => {
+		const root = makeTempDir();
+		const [app, shared, docs] = [folder(root, "app"), folder(root, "shared"), folder(root, "docs")];
+		await run(app, (api) => api.addWorkspaceFolder(shared));
+		// Kept from a drive that is not there today, or in a folder that cannot be looked into.
+		const windows = process.platform === "win32";
+		const far = windows ? "Q:\\" : folder(root, "far");
+		const away = join(far, "forms");
+		if (!windows) mkdirSync(away);
+		const file = join(dirs.state, "folders.json");
+		const sets = JSON.parse(readFileSync(file, "utf8"));
+		sets[0].folders.push({ path: away, name: "forms", primary: false, readOnly: false });
+		writeFileSync(file, JSON.stringify(sets));
+		if (!windows) chmodSync(far, 0);
+		try {
+			const today = await run(app, (api) => api.addWorkspaceFolder(docs));
+			expect(today.folders).toEqual(["app (first)", "shared"]);
+			expect(today.said).toEqual(["Skipped missing workspace folder: forms."]);
+		} finally {
+			if (!windows) chmodSync(far, 0o755);
+		}
+		expect((JSON.parse(readFileSync(file, "utf8")) as { folders: { name: string }[] }[])[0]!.folders.map((each) => each.name)).toEqual(["app", "shared", "docs", "forms"]);
+		await run(shared, () => run(app, (api) => api.saveWorkspaceAs(app, "less.ssl-workspace")));
+		expect((await run(app)).folders.slice(0, 2)).toEqual(["app (first)", "shared"]);
+	});
+
+	test("[STATE-03] a workspace file saved under another name says nothing of its first folder by itself", async () => {
+		const root = makeTempDir();
+		const [app, shared, docs] = [folder(root, "app"), folder(root, "shared"), folder(root, "docs")];
+		await run(app, async (api) => {
+			await api.addWorkspaceFolder(docs);
+			await api.saveWorkspaceAs(app, "one.ssl-workspace");
+		});
+		await run(app, (api) => api.addWorkspaceFolder(shared));
+		await run(join(app, "one.ssl-workspace"), (api) => api.saveWorkspaceAs(app, "two.ssl-workspace"));
+		expect((await run(app)).folders).toEqual(["app (first)", "shared"]);
 	});
 
 	test("[STATE-03] saved as a workspace file, the file has them and the folder is open alone", async () => {

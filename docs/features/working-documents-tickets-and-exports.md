@@ -211,6 +211,9 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | 2026-12-26 | Exports | In project only | In the app they go anywhere on the disk, by the browse dialog (ADR 0092). |
 | 2026-12-26 | Docs | List by folder | Project documents stand under their folders, and decisions with numbers by their numbers. |
 | 2026-12-26 | Docs | One fold button | It shuts all groups or opens them. Two took the panel's name away in a narrow window. |
+| `2026-12-26` | Word file has come | Written over | One that came while the export was made is asked about, in the project as outside it. |
+| `2026-12-26` | Folder takes no file | A temporary name | It says that you are not allowed to make files there, or that a program holds the file. |
+| `2026-12-26` | Link to nothing yet | Written over | An export follows it, and one that leads in a circle is said. |
 
 ---
 

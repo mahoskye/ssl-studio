@@ -1,5 +1,6 @@
 // Fetch, pull and push, and the last commit while it is still only here (ADR 0022): what each can come to, and
 // what git's own words mean for whoever has to do something about them. No process: text in, words out.
+import { branchLabel, branchName, type GitStatus } from "./gitStatus";
 
 export type RemoteStep = "fetch" | "pull" | "push";
 
@@ -68,6 +69,9 @@ export function remoteDue(status: { initial: boolean; detached: boolean; upstrea
 	if (!status.upstream) return status.remotes ? "publish" : "";
 	return status.behind ? "pull" : status.ahead ? "push" : "";
 }
+
+/** The branch beside a button that says what is due does not say it again. With both ways due the button has one of them. */
+export const branchBeside = (status: GitStatus): string => (remoteDue(status) && !(status.ahead && status.behind) ? branchName(status) : branchLabel(status));
 
 /** Whether there is a colleague's work to ask for: also when nothing is due, which is when nobody knows of it. */
 export const canFetch = (status: { upstream?: string } | null | undefined, readOnly: boolean) => Boolean(status?.upstream) && !readOnly;

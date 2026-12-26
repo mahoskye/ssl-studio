@@ -988,11 +988,12 @@ describe("R8C P1 — workspace switch, cancel openFolder, watcher race, recentTa
 			if (method === "setupUndo") return new Promise((r) => (resolveUndo = r));
 			return null;
 		};
-		const treeBefore = state.treeVersion;
 		const undoing = undoSetUp();
 		await new Promise((r) => setTimeout(r, 10));
 		setState((s) => { s.workspace = { root: "/ws2", name: "ws2" }; });
 		flush();
+		// Counted after the wait: a change told to the test before this one may still be seen to in it.
+		const treeBefore = state.treeVersion;
 		resolveUndo({ removed: ["README.md"], kept: [] });
 		await undoing;
 		flush();

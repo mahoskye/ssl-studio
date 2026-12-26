@@ -8,8 +8,8 @@ import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
-import { canFetch, lastCommitProblem, remoteDue } from "../../shared/gitRemote";
-import { amendProblem, branchLabel, branchName, changeLetter, changeWord, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED_NOT_STAGED, stagedOf, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
+import { branchBeside, canFetch, lastCommitProblem, remoteDue } from "../../shared/gitRemote";
+import { amendProblem, branchLabel, changeLetter, changeWord, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED_NOT_STAGED, stagedOf, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
@@ -1866,10 +1866,9 @@ export function GitPanel() {
 			const cur = st();
 			return cur ? branchLabel(cur) : "";
 		};
-		/** Where a button beside it says what is due, the branch does not say it again. */
 		const rBranchShort = () => {
 			const cur = st();
-			return cur && remoteDue(cur) ? branchName(cur) : rBranchText();
+			return cur ? branchBeside(cur) : "";
 		};
 		const rStaged = () => {
 			const cur = st();
@@ -1950,10 +1949,8 @@ export function GitPanel() {
 					>
 						<Icon name={open() ? "chevron-down" : "chevron-right"} class="twisty" />
 						<Icon name="repo" class="git-repo-icon" />
+						{/* Which one is the primary folder says the list of repositories over it: here the word took the name's room. */}
 						<span class="git-repo-name">{props.repo.name}</span>
-						<Show when={isPrim()}>
-							<span class="ws-badge ws-badge-primary">Primary</span>
-						</Show>
 						<Show when={isRo()}>
 							<span class="ws-badge ws-badge-ro" title="Read-only repository">
 								<Icon name="lock" />

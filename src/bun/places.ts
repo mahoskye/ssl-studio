@@ -4,11 +4,11 @@
 // Everything here waits on the disk without holding this process up: a drive of the network may take seconds.
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, chmod, mkdir, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import type { Browsed, BrowseEntry, BrowsePlace } from "../shared/protocol";
-import { saveReplacing } from "./atomic";
+import { heldElsewhere, heldError, heldNote, saveReplacing } from "./atomic";
 
 /** More than this and a folder is not read through by eye: the rest is counted, and typing a name still finds it. */
 const MOST = 5000;
@@ -92,6 +92,7 @@ async function asNamed(at: string): Promise<string> {
 
 const listed = (all: BrowseEntry[]): Pick<Browsed, "entries" | "more"> => ({ entries: all.slice(0, MOST), more: Math.max(0, all.length - MOST) });
 
+const NOT_ALLOWED = new Set(["EACCES", "EPERM", "EROFS"]);
 const refused = (path: string, e: any) => (e?.code === "EACCES" || e?.code === "EPERM" ? `You are not allowed to look into ${path}.` : `${path} cannot be read: ${e?.message ?? e}`);
 
 async function inside(at: string, paths: typeof posix, platform: NodeJS.Platform): Promise<BrowseEntry[]> {
@@ -113,17 +114,26 @@ async function inside(at: string, paths: typeof posix, platform: NodeJS.Platform
 /** Fails when it is there already, as the dialog says then. */
 export const newFolderOutside = (path: string) => mkdir(path);
 
-/** Where a path leads once every link on the way is followed, the part of it that is not there yet left as it is. */
-export async function leadsTo(path: string): Promise<string> {
+/**
+ * Where a path leads once every link on the way is followed, the part of it that is not there yet left as it is. A link
+ * to what is not there is one too: taken for a new name, it was written over.
+ */
+export async function leadsTo(path: string, followed = 0): Promise<string> {
 	const paths = process.platform === "win32" ? win32 : posix;
+	if (followed > 40) throw new Error(`${path} is a link that leads in a circle.`);
 	const rest: string[] = [];
 	for (let at = path; ; at = paths.dirname(at)) {
 		const real = await realpath(at).catch(() => null);
 		if (real) return paths.join(real, ...rest);
+		const link = await readlink(at).catch(() => null);
+		if (link !== null) return leadsTo(paths.join(paths.resolve(await leadsTo(paths.dirname(at), followed + 1), link), ...rest), followed + 1);
 		if (paths.dirname(at) === at) return path;
 		rest.unshift(paths.basename(at));
 	}
 }
+
+/** Of a file that has come since the person was asked where to save. */
+export const thereAlready = (name: string) => `${name} is there already, and was left as it is. Save again to be asked about it.`;
 
 /**
  * Writes a file where the person said, outside any folder that is open, as carefully as one in the project is saved:
@@ -136,7 +146,7 @@ export async function writeOutside(path: string, data: string | Uint8Array, repl
 	const name = paths.basename(path);
 	const old = await stat(target).catch(() => null);
 	if (old?.isDirectory()) throw new Error(`${path} is a folder.`);
-	if (old && !replace) throw new Error(`${name} is there already, and was left as it is. Save again to be asked about it.`);
+	if (old && !replace) throw new Error(thereAlready(name));
 	if (old) {
 		await access(target, constants.W_OK).catch(() => {
 			throw new Error(`${name} is read-only: it is not written over from here. Make the file writable, then save again.`);
@@ -153,12 +163,18 @@ export async function writeOutside(path: string, data: string | Uint8Array, repl
 		}
 		return;
 	}
-	await mkdir(paths.dirname(target), { recursive: true });
-	const temp = paths.join(paths.dirname(target), `.${randomUUID()}.tmp`);
+	const folder = paths.dirname(target);
+	const temp = paths.join(folder, `.${randomUUID()}.tmp`);
 	try {
-		await writeFile(temp, data, { flag: "wx" });
+		await mkdir(folder, { recursive: true })
+			.then(() => writeFile(temp, data, { flag: "wx" }))
+			.catch((e) => {
+				throw NOT_ALLOWED.has(e?.code) ? heldError(`${name} was not saved: you are not allowed to make files in ${folder}.`, e) : e;
+			});
 		if (old) await chmod(temp, old.mode & 0o7777).catch(() => {});
-		await saveReplacing(temp, target);
+		await saveReplacing(temp, target).catch((e) => {
+			throw old && heldElsewhere(e) ? heldError(heldNote(name, "saved"), e) : NOT_ALLOWED.has(e?.code) ? heldError(`${name} was not saved: you are not allowed to change ${folder}.`, e) : e;
+		});
 	} finally {
 		await rm(temp, { force: true }).catch(() => {});
 	}

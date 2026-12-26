@@ -1,7 +1,7 @@
 // Where a file is saved, and which folder is opened, is browsed for (ADR 0092): what the backend says of the disk,
 // what the dialog makes of what is typed and clicked, and what it will not do.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, lstatSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { createRoot, flush } from "solid-js";
@@ -143,6 +143,54 @@ describe("what may be written outside the open folders", () => {
 			await expect(api.exportDocx({ path: word.path, title: "Plan", markdown: "# Plan\n" })).rejects.toThrow("there already");
 			await api.exportDocx({ path: word.path, title: "Plan", markdown: "# Plan\n", replace: true });
 		});
+	});
+
+	test("an export to Word into the project is no different: what has come since is asked about", async () => {
+		await on({}, async (api) => {
+			const path = join(project, "docs", "Plan.docx");
+			await api.exportDocx({ path, title: "Plan", markdown: "# Plan\n", replace: false });
+			writeFileSync(path, "mine");
+			await expect(api.exportDocx({ path, title: "Plan", markdown: "# Plan\n", replace: false })).rejects.toThrow("Plan.docx is there already, and was left as it is.");
+			expect(readFileSync(path, "utf8")).toBe("mine");
+			await api.exportDocx({ path, title: "Plan", markdown: "# Plan\n", replace: true });
+			expect(readFileSync(path).subarray(0, 2).toString()).toBe("PK");
+			rmSync(path);
+		});
+	});
+
+	test("a folder that takes no new files says so, and names no file that nobody asked for", async () => {
+		const shut = join(beside, "shut");
+		mkdirSync(shut);
+		const windows = process.platform === "win32";
+		const leave = (args: string[]) => expect(Bun.spawnSync(["icacls", shut, ...args]).exitCode).toBe(0);
+		windows ? leave(["/deny", "*S-1-1-0:(WD,AD)"]) : chmodSync(shut, 0o555);
+		try {
+			await on({}, async (api) => {
+				const said = await api.writeOutside(join(shut, "list.csv"), "one\n").then(() => "", (e) => String(e?.message ?? e));
+				expect(said).toBe(`list.csv was not saved: you are not allowed to make files in ${shut}.`);
+			});
+		} finally {
+			windows ? leave(["/remove:d", "*S-1-1-0"]) : chmodSync(shut, 0o755);
+			rmSync(shut, { recursive: true });
+		}
+	});
+
+	test("a link to what is not there yet is followed as well, and one that leads in a circle is told", async () => {
+		const [later, soon] = [join(beside, "later"), join(beside, "soon")];
+		symlinkSync(later, soon, "junction");
+		symlinkSync(join(beside, "b"), join(beside, "a"), "junction");
+		symlinkSync(join(beside, "a"), join(beside, "b"), "junction");
+		await on({}, async (api) => {
+			await api.writeOutside(join(soon, "x.csv"), "x");
+			expect(readFileSync(join(later, "x.csv"), "utf8")).toBe("x");
+			expect(lstatSync(soon).isSymbolicLink()).toBe(true);
+			// Into an open folder it does not lead either, though that has no such place yet.
+			symlinkSync(join(project, "docs", "none"), join(beside, "in"), "junction");
+			await expect(api.writeOutside(join(beside, "in", "x.csv"), "x")).rejects.toThrow("leads into an open folder");
+			await expect(api.writeOutside(join(beside, "a", "x.csv"), "x")).rejects.toThrow("leads in a circle");
+		});
+		for (const link of [soon, join(beside, "a"), join(beside, "b"), join(beside, "in")]) rmSync(link);
+		rmSync(later, { recursive: true });
 	});
 
 	test("what is written over there keeps its permissions and its other names, and stays when it is read-only", async () => {

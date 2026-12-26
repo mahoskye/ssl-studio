@@ -2205,7 +2205,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						detail: r.skippedProtected && !r.invalidJson ? `${r.skippedProtected} protected` : undefined,
 					})),
 				],
-				empty: roDetail ? `No eligible matches remain to replace (${roDetail}).` : "No eligible matches remain to replace.",
+				empty: rows.length ? "No matching files." : roDetail ? `No eligible matches remain to replace (${roDetail}).` : "No eligible matches remain to replace.",
 			});
 			if (!stillValid()) return;
 			if (!picked) return;
