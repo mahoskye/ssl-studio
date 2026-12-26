@@ -50,7 +50,7 @@ import {
 } from "../shared/docExport";
 import { languageFor } from "../shared/languages";
 import { changedSince, mergedTicket, signOf, signsOf, withComments, type TicketMerge, type TicketSigns } from "../shared/ticketMerge";
-import { calledOutside, changesDatabase, releaseContents, type CalledOutside, type ReleaseCall, type ReleaseContents, type TicketSource } from "../shared/releaseContents";
+import { calledOutside, callsToNothing, changesDatabase, releaseContents, type CalledOutside, type ReleaseCall, type ReleaseContents, type TicketSource } from "../shared/releaseContents";
 import { headingAnchor, MAX_SHORT, MAX_TEXT } from "../shared/docTables";
 import {
 	addToFrontMatterList,
@@ -89,7 +89,6 @@ import {
 	codeSection,
 	decisionTemplate,
 	DOC_FOLDERS,
-	docsExportCapabilities,
 	KNOWLEDGE,
 	PROMPTS,
 	promptTemplate,
@@ -150,7 +149,8 @@ import {
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, notify, openFile, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, notify, openFile, pathInWorkspace, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { sayCallsLeft } from "./renames";
 
 const today = () => localDay();
 const root = () => state.workspace?.root ?? "";
@@ -2220,6 +2220,8 @@ export async function followRename(from: string, to: string, beforeDocs?: DocFil
 	await followRegistryPaths(allPairs, registryHits);
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	await followCodeCommentLinks(allPairs, codeHits);
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	await sayCallsLeft(allPairs);
 }
 
 /**
@@ -5039,30 +5041,12 @@ function downloadBlobFile(filename: string, content: string, mime: string) {
 	setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** Default export destination directory for a document/ticket (ticket bundle `exports/` or `<docs>/exports/`). */
-export function defaultExportDir(ticketFolder?: string | null): string {
-	if (ticketFolder) return joinPath(ticketFolder, "exports");
-	const r = state.workspace?.root;
-	if (!r) return "";
-	return joinPath(r, ...folderParts(state.project?.docs ?? "docs"), "exports");
-}
-
-/** True when the default export directory (or Primary folder) is read-only. */
-export function isExportTargetReadOnly(ticketFolder?: string | null): boolean {
-	if (isPrimaryReadOnly()) return true;
-	const dir = defaultExportDir(ticketFolder);
-	return Boolean(dir && isPathReadOnly(dir));
-}
-
-/** Computes current export & settings write capabilities for Docs / Markdown Inspector / Command Palette gating (ADR 0056). */
-export function exportCaps(ticketFolder?: string | null) {
-	return docsExportCapabilities({
-		inApp,
-		primaryReadOnly: isPrimaryReadOnly(),
-		workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-		exportTargetReadOnly: isExportTargetReadOnly(ticketFolder),
-	});
-}
+/**
+ * Whether a Word document can be saved at all: in the app anywhere on the disk, in a browser tab in an open folder that
+ * is not read-only. Any other export is a download there, so nothing speaks against one.
+ */
+export const canExportDocx = (): boolean => inApp || workspaceFolders(state.workspace).some((folder) => !isPathReadOnly(folder.path));
+const NOWHERE_FOR_WORD = "Every open folder is read-only: there is nowhere to save a Word document from a browser tab.";
 
 const openOutside = (path: string) => backend.openExternal(path).catch((e: any) => notify(`${baseName(path)} was not opened: ${String(e?.message ?? e)}`, "error"));
 
@@ -5079,10 +5063,6 @@ export async function saveExportFile(
 	const startEpoch = workspaceResetEpoch();
 	const useApp = options?.desktop ?? inApp;
 	if (useApp && startRoot) {
-		if (isPrimaryReadOnly()) {
-			notify("Cannot save export inside a read-only Primary folder.", "error");
-			return false;
-		}
 		const ending = /\.[a-z0-9]+$/i.exec(filename)?.[0].toLowerCase();
 		const place = await exportPlace("Save the export", startRoot, defaultRelPath, { anywhere: true, endings: ending ? [ending] : [] });
 		if (!place) return false;
@@ -5091,7 +5071,8 @@ export async function saveExportFile(
 		if (place.away) {
 			try {
 				const payload = typeof content === "function" ? await content(dest) : content;
-				await backend.writeOutside(dest, payload);
+				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
+				await backend.writeOutside(dest, payload, place.replacing);
 				notify(`Saved export to ${dest}.`, "info", { label: "Open externally", run: () => void openOutside(dest) });
 				return true;
 			} catch (e: any) {
@@ -5116,7 +5097,7 @@ export async function saveExportFile(
 			// Compute payload BEFORE creating or touching any file on disk.
 			const payload = typeof content === "function" ? await content(dest) : content;
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
-			if (isPrimaryReadOnly() || isPathReadOnly(dest)) {
+			if (isPathReadOnly(dest)) {
 				notify("Cannot save export inside a read-only workspace folder.", "error");
 				return false;
 			}
@@ -5125,7 +5106,7 @@ export async function saveExportFile(
 				if (!exists) {
 					await backend.create(dest, "file");
 					if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-					if (isPrimaryReadOnly() || isPathReadOnly(dest)) throw new Error("Cannot save export inside a read-only workspace folder.");
+					if (isPathReadOnly(dest)) throw new Error("Cannot save export inside a read-only workspace folder.");
 					try {
 						await backend.write(dest, payload);
 					} catch (e) {
@@ -5142,7 +5123,7 @@ export async function saveExportFile(
 				} else {
 					await backend.historyKeep(dest).catch(() => {});
 					if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-					if (isPrimaryReadOnly() || isPathReadOnly(dest)) throw new Error("Cannot save export inside a read-only workspace folder.");
+					if (isPathReadOnly(dest)) throw new Error("Cannot save export inside a read-only workspace folder.");
 					await backend.write(dest, payload);
 				}
 				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
@@ -5408,8 +5389,8 @@ export async function saveDocxExport(
 		notify("Open a workspace folder before exporting to Word (.docx).", "error");
 		return false;
 	}
-	if (isPrimaryReadOnly()) {
-		notify("Cannot save Word export inside a read-only Primary folder.", "error");
+	if (!canExportDocx()) {
+		notify(NOWHERE_FOR_WORD, "error");
 		return false;
 	}
 	const startRoot = state.workspace.root;
@@ -5440,7 +5421,7 @@ export async function saveDocxExport(
 			rasterizeVectorAndWebpImagesForDocx(markdown, baseDocPath),
 		]);
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
-		if (!place.away && (isPrimaryReadOnly() || isPathReadOnly(dest))) {
+		if (!place.away && isPathReadOnly(dest)) {
 			notify("Cannot save Word export inside a read-only workspace folder.", "error");
 			return false;
 		}
@@ -5457,6 +5438,7 @@ export async function saveDocxExport(
 			...(Object.keys(rasterizedImages).length ? { rasterizedImages } : {}),
 			...(options?.toc !== undefined ? { toc: options.toc } : {}),
 			headerFooter: options?.headerFooter ?? true,
+			replace: place.replacing,
 		});
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 		setState((s) => { s.treeVersion += 1; });
@@ -5516,25 +5498,7 @@ export async function exportDocAs(
 	path: string,
 	format: "html-copy" | "jira-copy" | "html-download" | "print" | "docx",
 ): Promise<void> {
-	const caps = exportCaps();
-	if (format === "docx" && !caps.canExportDocx) {
-		notify(
-			isPrimaryReadOnly()
-				? "Cannot save Word export inside a read-only Primary folder."
-				: "Cannot save Word export inside a read-only export folder.",
-			"error",
-		);
-		return;
-	}
-	if (format === "html-download" && !caps.canExportTextOrHtml) {
-		notify(
-			isPrimaryReadOnly()
-				? "Cannot save HTML export inside a read-only Primary folder."
-				: "Cannot save HTML export inside a read-only export folder.",
-			"error",
-		);
-		return;
-	}
+	if (format === "docx" && !canExportDocx()) return notify(NOWHERE_FOR_WORD, "error");
 	const startRoot = state.workspace?.root;
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
@@ -5621,16 +5585,7 @@ export async function exportTicketPacket(ticketPath: string, key: string, format
 	if (!ready()) return;
 	const allDocs = docs();
 	const ticketDoc = allDocs.find((d) => canonical(d.path) === canonical(ticketPath));
-	const caps = exportCaps(ticketDoc?.ticketFolder);
-	if (format === "docx" ? !caps.canExportDocx : !caps.canExportTextOrHtml) {
-		notify(
-			isPrimaryReadOnly()
-				? "Cannot save Release Packet export inside a read-only Primary folder."
-				: "Cannot save Release Packet export inside a read-only export folder.",
-			"error",
-		);
-		return;
-	}
+	if (format === "docx" && !canExportDocx()) return notify(NOWHERE_FOR_WORD, "error");
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
@@ -5882,8 +5837,11 @@ const CALLS_UNKNOWN = "What these scripts call was not looked at: the language s
 /** How long the language server may take over what calls what: a release is not held up by one that does not answer. */
 const CALLS_WAIT = 8_000;
 
+/** A path as the lists of a release have it: a file in another folder of the workspace begins with that folder's name. */
+const labelled = (path: string) => (isInside(root(), path) ? relativeTo(root(), path) : relativeInWorkspace(path)).split("\\").join("/");
+
 /** Every call from one file to another, as the language server has them; null where it cannot say. */
-async function callsBetween(labelled: (path: string) => string): Promise<ReleaseCall[] | null> {
+async function callsBetween(): Promise<ReleaseCall[] | null> {
 	const [{ session }, { loadGraph }, { relationOf, scriptOf }] = await Promise.all([import("./lsp/session"), import("./graph/load"), import("./graph/model")]);
 	if (state.lsp.state !== "running" || !session.supports("ssl/callGraph")) return null;
 	const stop = new AbortController();
@@ -5895,13 +5853,17 @@ async function callsBetween(labelled: (path: string) => string): Promise<Release
 		if (!graph || graph.truncated) return null;
 		const unknown = new Map(graph.nodes.filter((node) => node.kind === "unresolved").map((node) => [node.id, node.name]));
 		return graph.edges
-			.filter((edge) => edge.crossScript)
+			// A script may call itself by its whole name too, and by the one it had before.
+			.filter((edge) => edge.crossScript || edge.sites.some(({ as }) => as?.includes(".")))
 			// A procedure or a method that is not found is a mistake in the script, which Problems shows, and no file to look for.
 			.filter((edge) => !unknown.has(edge.to) || !(/^doproc$/i.test(edge.kind ?? "") || relationOf(edge.kind) === "method"))
-			.map((edge) => {
+			.flatMap((edge) => {
 				const name = unknown.get(edge.to);
-				const to = labelled(scriptOf(edge.to));
-				return { from: labelled(scriptOf(edge.from)), to: name === undefined ? to : null, name: name ?? to };
+				const file = labelled(scriptOf(edge.to));
+				const call = { from: labelled(scriptOf(edge.from)), to: name === undefined ? file : null, name: name ?? file };
+				if (!edge.sites.length) return [call];
+				const written = relationOf(edge.kind) !== "method";
+				return edge.sites.map(({ path, line, as }) => ({ ...call, ...(written && as ? { name: as } : {}), at: { path, line: line + 1 } }));
 			});
 	} finally {
 		clearTimeout(timer);
@@ -5921,7 +5883,6 @@ async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly 
 	const further = workspaceFolders()
 		.filter((folder) => canonical(folder.path) !== canonical(here))
 		.map(({ path, name }) => ({ path, name: isInside(here, path) ? relativeTo(here, path).split("\\").join("/") : name }));
-	const labelled = (path: string) => (isInside(here, path) ? relativeTo(here, path) : relativeInWorkspace(path)).split("\\").join("/");
 	const repos: { root: string | undefined; name: string }[] = [{ root: undefined, name: "" }, ...further.map((folder) => ({ root: folder.path, name: folder.name }))];
 	const [statuses, all] = await Promise.all([Promise.all(repos.map((repo) => backend.gitStatus(repo.root).catch(() => null))), backend.files().catch(() => [])]);
 	const tracked = repos.filter((_, at) => statuses[at]);
@@ -6025,7 +5986,7 @@ async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly 
 			`> [!warning] ${open.length === 1 ? "One file is" : `${open.length} files are`} not committed\n> The commit named here does not hold ${open.length === 1 ? "it" : "them"} as ${open.length === 1 ? "it is" : "they are"} now: ${shown}${open.length > 8 ? ` and ${open.length - 8} more` : ""}.`,
 		);
 	}
-	const calls = withCalls && found.scripts.length ? await (withCalls.calls ??= callsBetween(labelled).catch(() => null)) : null;
+	const calls = withCalls && found.scripts.length ? await (withCalls.calls ??= callsBetween().catch(() => null)) : null;
 	const outside = calls && calledOutside(found.scripts, calls);
 	if (outside?.missing.length)
 		contentNotes.push(
@@ -6048,9 +6009,10 @@ async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly 
 /**
  * What the releases that are not out yet need looked at (ADR 0065), for Health, which shows it for as long as it is so:
  * what their scripts call that is not in them, what was changed and is gone, and what is not committed. `known` is false
- * where the language server did not say what calls what, as while it still reads the files.
+ * where the language server did not say what calls what, as while it still reads the files. `withCalls` looks at every
+ * call there is for `lost`: the ones that lead to a script or a procedure that is not here.
  */
-export async function openReleaseChecks(): Promise<{ checks: DocCheck[]; known: boolean }> {
+export async function openReleaseChecks(withCalls = false): Promise<{ checks: DocCheck[]; lost?: DocCheck[]; known: boolean }> {
 	const allDocs = docs();
 	const byRelease = new Map<string, DocFile[]>();
 	for (const doc of allDocs) {
@@ -6080,7 +6042,19 @@ export async function openReleaseChecks(): Promise<{ checks: DocCheck[]; known: 
 			path: [...byRelease.values()].find((tickets) => tickets.some((doc) => toneOf(doc.status) !== "done"))![0]!.path,
 			text: `${uncommitted.length === 1 ? "One file is" : `${uncommitted.length} files are`} not committed, so no release holds ${uncommitted.length === 1 ? "it" : "them"} as ${uncommitted.length === 1 ? "it is" : "they are"} now: ${uncommitted.slice(0, 8).join(", ")}${uncommitted.length > 8 ? ` and ${uncommitted.length - 8} more` : ""}.`,
 		});
-	return { checks, known };
+	if (!withCalls) return { checks, known };
+	const [calls, files] = await Promise.all([(asked.calls ??= callsBetween().catch(() => null)), backend.files().catch(() => [])]);
+	if (!calls) return { checks, known: false };
+	const lost = callsToNothing(calls, (files ?? []).map(labelled), state.project?.code ?? "").map((one): DocCheck => {
+		const by = one.by.map(baseName);
+		return {
+			level: "warn",
+			path: one.at?.path ?? pathInWorkspace(one.by[0]!),
+			...(one.at ? { line: one.at.line } : {}),
+			text: `${one.name} is not here, and ${by.length === 1 ? `${by[0]} calls it` : `${by.length} files call it: ${by.slice(0, 4).join(", ")}${by.length > 4 ? ` and ${by.length - 4} more` : ""}`}.`,
+		};
+	});
+	return { checks, lost, known };
 }
 
 /**
@@ -6115,16 +6089,7 @@ export async function exportDeploymentManifest(
 	if (!ready()) return;
 	const allDocs = docs();
 	const ticketDoc = allDocs.find((d) => canonical(d.path) === canonical(ticketPath));
-	const caps = exportCaps(ticketDoc?.ticketFolder);
-	if (format === "docx" ? !caps.canExportDocx : !caps.canExportTextOrHtml) {
-		notify(
-			isPrimaryReadOnly()
-				? "Cannot save Deployment Manifest export inside a read-only Primary folder."
-				: "Cannot save Deployment Manifest export inside a read-only export folder.",
-			"error",
-		);
-		return;
-	}
+	if (format === "docx" && !canExportDocx()) return notify(NOWHERE_FOR_WORD, "error");
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
@@ -6990,16 +6955,7 @@ export async function exportReleaseBundle(
 	options?: { release?: string; tickets?: DocFile[] },
 ): Promise<void> {
 	if (!ready()) return;
-	const caps = exportCaps();
-	if (format === "docx" ? !caps.canExportDocx : format ? !caps.canExportTextOrHtml : !caps.canExportTextOrHtml && !caps.canExportDocx) {
-		notify(
-			isPrimaryReadOnly()
-				? "Cannot save Release Bundle exports inside a read-only Primary folder."
-				: "Cannot save Release Bundle exports inside a read-only export folder.",
-			"error",
-		);
-		return;
-	}
+	if (format === "docx" && !canExportDocx()) return notify(NOWHERE_FOR_WORD, "error");
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
@@ -7187,7 +7143,7 @@ export async function exportReleaseBundle(
 			placeholder: "Choose export format…",
 			searchable: false,
 			items: [
-				...(caps.canExportDocx
+				...(canExportDocx()
 					? [{ label: "Word (.docx)", value: "docx" as const, icon: "file" as const, description: "Formatted Word dossier with TOC, tables, and embedded diagrams" }]
 					: []),
 				{ label: "HTML (Print / PDF)", value: "html", icon: "eye", description: "Standalone print-ready HTML with embedded images and Mermaid SVGs" },
@@ -7379,16 +7335,7 @@ export async function exportRtm(
 	options?: { release?: string; tickets?: DocFile[] },
 ): Promise<void> {
 	if (!ready()) return;
-	const caps = exportCaps();
-	if (format === "docx" ? !caps.canExportDocx : format ? !caps.canExportTextOrHtml : !caps.canExportTextOrHtml && !caps.canExportDocx) {
-		notify(
-			isPrimaryReadOnly()
-				? "Cannot save Traceability Matrix exports inside a read-only Primary folder."
-				: "Cannot save Traceability Matrix exports inside a read-only export folder.",
-			"error",
-		);
-		return;
-	}
+	if (format === "docx" && !canExportDocx()) return notify(NOWHERE_FOR_WORD, "error");
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
@@ -7482,7 +7429,7 @@ export async function exportRtm(
 			searchable: false,
 			items: [
 				{ label: "CSV (.csv)", value: "csv", icon: "table", description: "Spreadsheet / QMS audit import with validation evidence columns" },
-				...(caps.canExportDocx
+				...(canExportDocx()
 					? [{ label: "Word (.docx)", value: "docx" as const, icon: "file" as const, description: "Formatted Word RTM dossier with table of contents" }]
 					: []),
 				{ label: "HTML (Print / PDF)", value: "html", icon: "eye", description: "Standalone print-ready HTML matrix" },
@@ -8415,27 +8362,24 @@ export async function openReleaseReadiness(): Promise<void> {
 	const releaseTicketDocs = evals.map((e) => e.doc);
 
 	type DrillAction = { kind: "bundle" } | { kind: "rtm" } | { kind: "open"; path: string };
-	const readinessCaps = exportCaps();
-	const exportDrillItems: QuickPickOption<DrillAction>[] = readinessCaps.canExportTextOrHtml
-		? [
-				{
-					label: `Export Release Bundle for ${chosenRelease}…`,
-					value: { kind: "bundle" },
-					icon: "layers",
-					detail: releaseTicketDocs.length === 1 ? "1 ticket" : `${releaseTicketDocs.length} tickets`,
-					description: "Assemble Release Bundle, Runbook, Checksums & Release Notes",
-					keywords: "export release bundle cab",
-				},
-				{
-					label: `Export Traceability Matrix (RTM) for ${chosenRelease}…`,
-					value: { kind: "rtm" },
-					icon: "table",
-					detail: releaseTicketDocs.length === 1 ? "1 ticket" : `${releaseTicketDocs.length} tickets`,
-					description: "Export audit-ready RTM (CSV, Word, HTML, or Markdown)",
-					keywords: "export rtm traceability matrix",
-				},
-			]
-		: [];
+	const exportDrillItems: QuickPickOption<DrillAction>[] = [
+		{
+			label: `Export Release Bundle for ${chosenRelease}…`,
+			value: { kind: "bundle" },
+			icon: "layers",
+			detail: releaseTicketDocs.length === 1 ? "1 ticket" : `${releaseTicketDocs.length} tickets`,
+			description: "Assemble Release Bundle, Runbook, Checksums & Release Notes",
+			keywords: "export release bundle cab",
+		},
+		{
+			label: `Export Traceability Matrix (RTM) for ${chosenRelease}…`,
+			value: { kind: "rtm" },
+			icon: "table",
+			detail: releaseTicketDocs.length === 1 ? "1 ticket" : `${releaseTicketDocs.length} tickets`,
+			description: "Export audit-ready RTM (CSV, Word, HTML, or Markdown)",
+			keywords: "export rtm traceability matrix",
+		},
+	];
 	const drillItems: QuickPickOption<DrillAction>[] = [
 		...exportDrillItems,
 		...evals.map((ev, i) => {
@@ -8454,7 +8398,7 @@ export async function openReleaseReadiness(): Promise<void> {
 				badge: { text: r ? readyWord(r) : "NOT READY", tone: r?.ready ? ("done" as const) : ("active" as const) },
 				detail: r ? `${r.pass}/${r.total} checks` : undefined,
 				description: warnSummary,
-				divide: i === 0 && exportDrillItems.length > 0,
+				divide: i === 0,
 				keywords: `${ev.doc.ticket} ${ev.doc.title ?? ""} ${ev.doc.status ?? ""} ${warnSummary}`,
 			};
 		}),

@@ -555,18 +555,6 @@ export const PRIMARY_MUTATING_MENU_COMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Working-document export commands that write to the workspace on desktop
- * (`inApp`) while downloading via Blob in browser builds.
- */
-export const DESKTOP_EXPORT_MENU_COMMANDS: ReadonlySet<string> = new Set([
-	"export-doc-html",
-	"export-ticket-packet",
-	"export-deployment-manifest",
-	"export-release-bundle",
-	"export-rtm",
-]);
-
-/**
  * What a right-click on a text box offers, of the box's own commands: only
  * what would do something now. Nothing to cut from a box that cannot be typed
  * in, nothing to copy with nothing selected, no paste where the window may not

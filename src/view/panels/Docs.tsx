@@ -7,13 +7,13 @@ import { DocMark } from "../FileMark";
 import { modalOpen } from "../modal";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import type { DocFile } from "../../shared/protocol";
-import { backend, inApp } from "../backend";
+import { backend } from "../backend";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { localDay } from "../../shared/dates";
 import { docChecks, type DocCheck } from "../../shared/docChecks";
 import { aggregateDocIssues, applyMultiSelectClick, hasAnyDocIssue, type DocIssueSummary } from "../../shared/docSelection";
 import { addToFrontMatterList, frontMatter, frontMatterRefusal, one, withFrontMatter } from "../../shared/frontMatter";
-import { CATALOG_AREAS, DOC_FOLDERS, docMatches, docsExportCapabilities, homeOfRegistries, isActiveWorkDoc, isBlocked, isCatalog, KNOWLEDGE, progress, progressShort, projectDocLabel, registryTitle, rowTally, SCHEMAS, STATE_FILE, toneOf } from "../../shared/projectDocs";
+import { CATALOG_AREAS, DOC_FOLDERS, docMatches, homeOfDecisions, homeOfRegistries, isActiveWorkDoc, isBlocked, isCatalog, KNOWLEDGE, plainDocs, progress, progressShort, projectDocLabel, registryTitle, rowTally, SCHEMAS, STATE_FILE, toneOf } from "../../shared/projectDocs";
 import { normalizeTag, tagSearchPattern, workspaceTags } from "../../shared/tags";
 import { descendantTickets, ticketWork } from "../../shared/workContext";
 import { docs, docsError, docsLoading, newDoc, newDocIn, newFolderIn, setUpProject, statusesFor } from "../project";
@@ -34,7 +34,7 @@ import {
 	importLegacyDoc,
 	importTickets,
 	isArchivedTicket,
-	isExportTargetReadOnly,
+	canExportDocx,
 	linkSchemaDocToSql,
 	newKnowledge,
 	newRegistry,
@@ -69,7 +69,7 @@ import { gitStatus } from "../git";
 import { docAuditData, refreshDocAudit } from "../docAudit";
 import { changeLetter } from "../../shared/gitStatus";
 import { recall, remember } from "../graph/canvas";
-import { focusRowsBelow, IconButton, isFolded, Row, RowGroup, Rows, setFold, setFolds, type Point } from "./Rows";
+import { focusRowsBelow, FoldAll, IconButton, isFolded, Row, RowGroup, Rows, setFold, type Point } from "./Rows";
 import { chooseFromMenu, type RowMenuEntry, rowMenuOpen } from "./RowMenu";
 import { Menu, type MenuItem } from "../Menu";
 import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
@@ -183,8 +183,7 @@ export function countArchivableDocs(selected: readonly DocFile[]): number {
 }
 
 /** Builds the Docs panel `+` header menu items respecting Primary and nested Read-Only folders (C2-D2, C2-D4). */
-export function buildDocsHeaderMenuItems(options?: { inApp?: boolean }): MenuItem[] {
-	const hostInApp = options?.inApp ?? inApp;
+export function buildDocsHeaderMenuItems(): MenuItem[] {
 	const root = state.workspace?.root ?? "";
 	const docsDir = root ? joinPath(root, ...folderParts(state.project?.docs ?? "docs")) : "";
 	const docsRo = isDocTargetReadOnly(docsDir);
@@ -203,13 +202,6 @@ export function buildDocsHeaderMenuItems(options?: { inApp?: boolean }): MenuIte
 	const stateRo = isDocTargetReadOnly(docsDir ? joinPath(docsDir, STATE_FILE) : "");
 	const canUpdateAnyCatalog = !docsRo || !schemaRo || !isDocTargetReadOnly(codeDir) || !isDocTargetReadOnly(testsDir);
 	const canStartFolderCatalog = !docsRo || !isDocTargetReadOnly(codeDir) || !isDocTargetReadOnly(testsDir);
-	const caps = docsExportCapabilities({
-		inApp: hostInApp,
-		primaryReadOnly: isPrimaryReadOnly(),
-		workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-		exportTargetReadOnly: isExportTargetReadOnly(),
-	});
-	const canExportBundle = caps.canExportTextOrHtml || caps.canExportDocx;
 	const groups: MenuItem[][] = [
 		[
 			...(!ticketsRo
@@ -257,12 +249,8 @@ export function buildDocsHeaderMenuItems(options?: { inApp?: boolean }): MenuIte
 		],
 		[
 			{ label: "Release Readiness…", run: () => void openReleaseReadiness() },
-			...(canExportBundle
-				? [
-						{ label: "Export Release Bundle…", run: () => void exportReleaseBundle() },
-						{ label: "Export Traceability Matrix (RTM)…", run: () => void exportRtm() },
-					]
-				: []),
+			{ label: "Export Release Bundle…", run: () => void exportReleaseBundle() },
+			{ label: "Export Traceability Matrix (RTM)…", run: () => void exportRtm() },
 			...(!docsRo || !schemaRo ? [{ label: "Import Word / HTML doc…", run: () => void importLegacyDoc() }] : []),
 			{ label: "Onboard existing workspace…", run: () => void onboardBrownfieldWorkspace() },
 		],
@@ -910,8 +898,7 @@ export async function archiveAllDoneTickets(): Promise<void> {
  * menu key or Shift+F10 (ADR 0010).
  */
 /** Builds context menu entries for a Docs row respecting file, Layout 2 ticketFolder, and destination RO locks (C2-P2-4). */
-export function buildDocRowMenuItems(file: DocFile, options?: { inApp?: boolean }): RowMenuEntry[] | null {
-	const hostInApp = options?.inApp ?? inApp;
+export function buildDocRowMenuItems(file: DocFile): RowMenuEntry[] | null {
 	const root = state.workspace?.root;
 	const catalog = isCatalog(file);
 	const manifest = file.group === "registries" && /(^|[\\/])files\.csv$/i.test(file.name);
@@ -992,18 +979,6 @@ export function buildDocRowMenuItems(file: DocFile, options?: { inApp?: boolean 
 	const testRunsDir = file.ticketFolder ? joinPath(file.ticketFolder, "test-runs") : docsDir ? joinPath(docsDir, "tests") : "";
 	const canGenProtocol = !ro && !isDocTargetReadOnly(testRunsDir);
 
-	const caps = docsExportCapabilities({
-		inApp: hostInApp,
-		primaryReadOnly: isPrimaryReadOnly(),
-		workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-		exportTargetReadOnly: isExportTargetReadOnly(),
-	});
-	const ticketCaps = docsExportCapabilities({
-		inApp: hostInApp,
-		primaryReadOnly: isPrimaryReadOnly(),
-		workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-		exportTargetReadOnly: isExportTargetReadOnly(file.ticketFolder),
-	});
 	const workflowSection: RowMenuEntry[] = ro
 		? [
 				...(isTicket && file.ticketFolder ? [{ label: "Ticket folder", children: [SHOW_TICKET_FOLDER] }] : []),
@@ -1028,16 +1003,16 @@ export function buildDocRowMenuItems(file: DocFile, options?: { inApp?: boolean 
 			];
 
 	const ticketPacketEntries: RowMenuEntry[] = [
-		...(ticketCaps.canExportTextOrHtml ? [EXPORT_PACKET_HTML] : []),
-		...(ticketCaps.canExportDocx ? [EXPORT_PACKET_DOCX] : []),
-		...(ticketCaps.canExportTextOrHtml ? [EXPORT_PACKET_MD] : []),
+		EXPORT_PACKET_HTML,
+		...(canExportDocx() ? [EXPORT_PACKET_DOCX] : []),
+		EXPORT_PACKET_MD,
 	];
 	const ticketManifestEntries: RowMenuEntry[] = [
-		...(ticketCaps.canExportTextOrHtml ? [EXPORT_MANIFEST_MD, EXPORT_MANIFEST_CSV] : []),
-		...(ticketCaps.canExportDocx ? [EXPORT_MANIFEST_DOCX] : []),
+		EXPORT_MANIFEST_MD, EXPORT_MANIFEST_CSV,
+		...(canExportDocx() ? [EXPORT_MANIFEST_DOCX] : []),
 	];
 	const ticketAuditEntries: RowMenuEntry[] = [
-		...(caps.canExportTextOrHtml ? [EXPORT_TICKET_RTM] : []),
+		EXPORT_TICKET_RTM,
 		...(canGenProtocol ? [GEN_TEST_PROTOCOL] : []),
 	];
 	const exportChildren: RowMenuEntry[] = markdown
@@ -1046,8 +1021,8 @@ export function buildDocRowMenuItems(file: DocFile, options?: { inApp?: boolean 
 				EXPORT_JIRA_COPY,
 				"separator",
 				EXPORT_PRINT,
-				...(caps.canExportTextOrHtml ? [EXPORT_HTML_FILE] : []),
-				...(caps.canExportDocx ? [EXPORT_DOCX_FILE] : []),
+				EXPORT_HTML_FILE,
+				...(canExportDocx() ? [EXPORT_DOCX_FILE] : []),
 				...(isTicket && file.ticket
 					? ([
 							...(ticketPacketEntries.length ? (["separator", ...ticketPacketEntries] as RowMenuEntry[]) : []),
@@ -1080,7 +1055,7 @@ export function buildDocRowMenuItems(file: DocFile, options?: { inApp?: boolean 
 		? [
 				OPEN,
 				SIDE,
-				...(isTicket && file.ticket && caps.canSetActiveTicket ? [SET_ACTIVE_TICKET] : []),
+				...(isTicket && file.ticket && !isWorkspaceSettingsReadOnly() ? [SET_ACTIVE_TICKET] : []),
 				...(workflowSection.length ? (["separator", ...workflowSection] as RowMenuEntry[]) : []),
 				...(exportSection.length ? (["separator", ...exportSection] as RowMenuEntry[]) : []),
 				"separator",
@@ -1415,8 +1390,15 @@ const LOCKED = "Shown open while the filter is narrowing the list";
 const NO_FOLD = { parent: false, shut: false, toggle: () => {} };
 /** The name what lies at the top of the schema folder folds under: one no folder there can have, whatever it is called. */
 const SCHEMA_TOP = "docs:schema:/";
+/** The same for the docs folder. */
+const DOCS_TOP = "docs:docs:/";
 /** The name a ticket folds under: what is under it (its plans, its specs, the tickets that are part of it) is shut away with it. */
 const ticketFold = (file: DocFile) => `docs:ticket:${file.path}`;
+/** Reads the documents anew. The disk is watched, so it is seldom needed, and stands in the menu. */
+const refreshDocs = () =>
+	setState((s) => {
+		s.treeVersion += 1;
+	});
 /** Every name the panel folds under: its groups, the kinds of the knowledge base, and each ticket. */
 const allFolds = () => [
 	...(["project", "work", "knowledge", "registries", "docs", "schema", "plans", "tags"] as const).map((group) => `docs:${group}`),
@@ -1427,6 +1409,8 @@ const allFolds = () => [
 	...SCHEMAS.map((kind) => `docs:schema:${kind.id}`),
 	...schemaList(docs()).kinds.flatMap((kind) => [`docs:schema:${kind.id}`, ...kind.parts.map((part) => `docs:schema:${kind.id}/${part.name}`)]),
 	"docs:knowledge:other",
+	DOCS_TOP,
+	...plainDocs(docs()).folders.map((folder) => `docs:docs:${folder.name}`),
 	...docs()
 		.filter((file) => file.group === "tickets" || (file.group === "plans" && /\.plan\.json$/i.test(file.name)))
 		.map(ticketFold),
@@ -1490,7 +1474,12 @@ async function headMenu(section: DocSection, title: string, at: Point) {
  * The folder a list is, as its heading and its menu say it: with no "." in it, and nothing for the project's own
  * folder, which a docs folder set to "." is.
  */
-const folderOf = (section: DocSection) => (state.project ? ((section === "registries" ? homeOfRegistries(docs()) : undefined) ?? sectionFolder(section, state.project)) : undefined);
+const folderOf = (section: DocSection) => (state.project ? ((section === "registries" ? homeOfRegistries(docs()) : section === "knowledge:decisions" ? ownDecisions() : undefined) ?? sectionFolder(section, state.project)) : undefined);
+/** The folder of its own a project keeps its decisions in, from the top of the workspace. */
+const ownDecisions = () => {
+	const home = homeOfDecisions(docs());
+	return home && state.workspace ? relativeTo(state.workspace.root, home.folder).split("\\").join("/") : undefined;
+};
 
 /** A group's heading, with the folder it is in. */
 const Head = (props: { title: string; folder?: string }) => (
@@ -1640,7 +1629,8 @@ function Work(props: { files: DocFile[]; empty?: string; filtered?: boolean }) {
 
 /** The knowledge base: its decisions, questions, snippets and notes, each kind together. */
 function Knowledge(props: { files: DocFile[]; empty?: string; filtered?: boolean }) {
-	const files = () => props.files.filter((d) => d.group === "knowledge");
+	/** The project's own decisions are among them, wherever it keeps them (ADR 0093). */
+	const files = () => [...props.files.filter((d) => d.group === "knowledge"), ...plainDocs(props.files, docs()).decisions.map((d) => ({ ...d, kind: "decisions", title: d.heading }))];
 	const kinds = () => [...KNOWLEDGE.map((k) => ({ id: k.id as string, name: k.name })), { id: "", name: "Other" }].map((kind) => ({ ...kind, files: files().filter((d) => !isCatalog(d) && (kind.id ? d.kind === kind.id : !KNOWLEDGE.some((k) => k.id === d.kind))) })).filter((kind) => kind.files.length);
 	return (
 		<RowGroup fold="docs:knowledge" label="Knowledge base" onMenu={(at) => void headMenu("knowledge", "Knowledge base", at)} open={props.filtered} count={files().filter((d) => !isCatalog(d)).length} role="group" head={<Head title="Knowledge base" folder={folderOf("knowledge")} />} rows={files().length > 0} empty={<Show when={props.empty}><p class="hint">{props.empty}</p></Show>}>
@@ -1739,6 +1729,41 @@ function Schema(props: { files: DocFile[]; empty?: string; filtered?: boolean })
 	);
 }
 
+/** The project's other documents: those in a folder of the docs folder under its name, then those at the top. */
+function Plain(props: { files: DocFile[]; empty?: string; filtered?: boolean }) {
+	const list = createMemo(() => plainDocs(props.files, docs()));
+	/** The catalog of the docs folder: the one the app keeps, which says so of itself. */
+	const own = (file: DocFile) => isCatalog(file) && file.catalog?.area === "docs";
+	const top = () => list().top.filter((file) => !own(file));
+	const folders = () => list().folders;
+	const Files = (p: { files: DocFile[]; depth?: number }) => <For each={p.files} keyed={(file) => file.path}>{(file) => <DocRow file={file()} depth={p.depth} />}</For>;
+	return (
+		<RowGroup fold="docs:docs" label="Docs" onMenu={(at) => void headMenu("docs", "Docs", at)} open={props.filtered} count={top().length + folders().reduce((sum, folder) => sum + folder.files.length, 0)} role={folders().length ? "group" : undefined} head={<Head title="Docs" folder={folderOf("docs")} />} rows={folders().length + list().top.length > 0} empty={<Show when={props.empty}><p class="hint">{props.empty}</p></Show>}>
+			<Show when={folders().length} fallback={<Files files={top()} />}>
+				<For each={folders()} keyed={(folder) => folder.name}>
+					{(folder) => (
+						<RowGroup fold={`docs:docs:${folder().name}`} label={folder().name} onMenu={(at) => void headMenu(`docs:${folder().name}`, folder().name, at)} open={props.filtered} count={folder().files.length} headClass="doc-kind" head={folder().name}>
+							<Files files={folder().files} depth={1} />
+						</RowGroup>
+					)}
+				</For>
+				<Show when={top().length}>
+					<RowGroup fold={DOCS_TOP} label="At the top" open={props.filtered} count={top().length} headClass="doc-kind" head="At the top">
+						<Files files={top()} depth={1} />
+					</RowGroup>
+				</Show>
+			</Show>
+			<Show when={list().top.some(own)}>
+				<div role="listbox" aria-label="The docs folder's catalog">
+					<For each={list().top.filter(own)} keyed={(catalog) => catalog.path}>
+						{(catalog) => <ItemRow file={catalog()} />}
+					</For>
+				</div>
+			</Show>
+		</RowGroup>
+	);
+}
+
 /** The registries: each with how far it is. */
 function Registries(props: { files: DocFile[]; empty?: string; filtered?: boolean }) {
 	const files = () => props.files.filter((d) => d.group === "registries");
@@ -1774,8 +1799,8 @@ function Group(props: { title: string; folder?: string; group: DocFile["group"];
 		<RowGroup
 			fold={`docs:${props.group}`}
 			label={props.title}
-			// The lists that are a folder of the project's: "Project" is the files at its top, and has no menu.
-			onMenu={props.group === "docs" || props.group === "plans" ? (at) => void headMenu(props.group as DocSection, props.title, at) : undefined}
+			// The list that is a folder of the project's: "Project" is the files at its top, and has no menu.
+			onMenu={props.group === "plans" ? (at) => void headMenu(props.group as DocSection, props.title, at) : undefined}
 			open={props.filtered}
 			count={nonCatalog().length}
 			head={<Head title={props.title} folder={props.folder} />}
@@ -2445,17 +2470,6 @@ export function Docs() {
 	};
 	const selectedTicketCount = createMemo(() => selectedDocs().filter((d) => d.group === "tickets" && !isCatalog(d) && d.ticket).length);
 	const selectedArchivableCount = createMemo(() => countArchivableDocs(selectedDocs()));
-	const docsExportCaps = () =>
-		docsExportCapabilities({
-			inApp,
-			primaryReadOnly: isPrimaryReadOnly(),
-			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-			exportTargetReadOnly: isExportTargetReadOnly(),
-		});
-	const canBundleExport = () => {
-		const c = docsExportCaps();
-		return c.canExportTextOrHtml || c.canExportDocx;
-	};
 	const openBulkMenu = async (at: Point) => {
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey(state.workspace);
@@ -2470,7 +2484,7 @@ export function Docs() {
 		const ARCHIVE = `Archive (${selectedArchivableCount()} selected)…`;
 		const CLEAR = "Clear selection";
 		const ro = bulkTargetsReadOnly(selectedDocs());
-		const bundleAllowed = selectedTicketCount() > 0 && canBundleExport();
+		const bundleAllowed = selectedTicketCount() > 0;
 		const entries: RowMenuEntry[] = ro
 			? [
 					...(bundleAllowed ? [BUNDLE, "separator" as const] : []),
@@ -2522,28 +2536,6 @@ export function Docs() {
 				<Show when={!isPrimaryReadOnly()}>
 					<IconButton label="New document" title="New…: a ticket, a spec, a plan, a decision, a table or another document" icon="add" onClick={() => void newInDocs()} />
 				</Show>
-				<Show when={isPrimaryReadOnly()}>
-					<Menu
-						floating
-						label="Release readiness and read-only exports"
-						title="Release Readiness and read-only exports"
-						items={() => {
-							const caps = docsExportCaps();
-							return [
-								{ label: "Release Readiness…", run: () => void openReleaseReadiness() },
-								...(caps.canExportTextOrHtml
-									? [
-											"separator" as const,
-											{ label: "Export Release Bundle…", run: () => void exportReleaseBundle() },
-											{ label: "Export Traceability Matrix (RTM)…", run: () => void exportRtm() },
-										]
-									: []),
-							];
-						}}
-					>
-						<Icon name="ellipsis" />
-					</Menu>
-				</Show>
 				<Menu
 					floating
 					class={filtering() ? "docs-filter-menu on" : "docs-filter-menu"}
@@ -2578,14 +2570,26 @@ export function Docs() {
 				>
 					<Icon name={filtering() ? "filter-filled" : "filter"} />
 				</Menu>
-				<IconButton label="Collapse all" title={filtering() ? `Collapse all: not while filtering. ${LOCKED}.` : "Collapse all: shut every group and ticket"} icon="collapse-all" disabled={filtering()} onClick={() => setFolds(allFolds(), true)} />
-				<IconButton label="Expand all" title={filtering() ? `Expand all: not while filtering. ${LOCKED}.` : "Expand all: open every group and ticket"} icon="expand-all" disabled={filtering()} onClick={() => setFolds(allFolds(), false)} />
-				<IconButton label="Refresh the document list" title="Refresh" icon="refresh" onClick={() => setState((s) => { s.treeVersion += 1; })} />
-				<Show when={!isPrimaryReadOnly()}>
-					<Menu floating label="Import, export and catalogs" title="Import, export, catalogs…" items={() => splitDocsMenu(buildDocsHeaderMenuItems()).rest}>
-						<Icon name="ellipsis" />
-					</Menu>
-				</Show>
+				<FoldAll names={allFolds} what="group and ticket" why={filtering() ? `Not while filtering. ${LOCKED}.` : undefined} />
+				<Menu
+					floating
+					label="Refresh, import, export and catalogs"
+					title="Refresh, import, export, catalogs…"
+					items={() => [
+						{ label: "Refresh", run: refreshDocs },
+						"separator" as const,
+						...(isPrimaryReadOnly()
+							? [
+									{ label: "Release Readiness…", run: () => void openReleaseReadiness() },
+									"separator" as const,
+									{ label: "Export Release Bundle…", run: () => void exportReleaseBundle() },
+									{ label: "Export Traceability Matrix (RTM)…", run: () => void exportRtm() },
+								]
+							: splitDocsMenu(buildDocsHeaderMenuItems()).rest),
+					]}
+				>
+					<Icon name="ellipsis" />
+				</Menu>
 			</div>
 			<Show when={state.project?.description}>
 				<p class="hint">{state.project?.description}</p>
@@ -2617,7 +2621,10 @@ export function Docs() {
 			</Show>
 			<Show when={!reading() && failure()}>
 				<p class="hint warn" role="alert">
-					The documents could not be listed: {failure()}. Press Refresh, above, to try again.
+					The documents could not be listed: {failure()}.{" "}
+					<button type="button" onClick={refreshDocs}>
+						Try again
+					</button>
 				</p>
 			</Show>
 			{/* Only an index that says something untrue is told of here (ADR 0031). That a folder has none is in Health. */}
@@ -2771,11 +2778,9 @@ export function Docs() {
 								Governance…
 							</button>
 						</Show>
-						<Show when={canBundleExport()}>
-							<button type="button" class="docs-stale-btn" disabled={!selectedTicketCount()} onClick={() => void bulkBundleOrRtm()}>
-								Bundle / RTM…
-							</button>
-						</Show>
+						<button type="button" class="docs-stale-btn" disabled={!selectedTicketCount()} onClick={() => void bulkBundleOrRtm()}>
+							Bundle / RTM…
+						</button>
 						<Show when={!bulkTargetsReadOnly(selectedDocs())}>
 							<button type="button" class="docs-stale-btn" disabled={!selectedArchivableCount()} onClick={() => void bulkArchive()}>
 								Archive…
@@ -2815,7 +2820,7 @@ export function Docs() {
 					</Show>
 				</Show>
 				<Show when={has("docs")}>
-					<Group title="Docs" folder={folderOf("docs")} group="docs" files={shown()} filtered={filtering()} empty={settled() ? "No Markdown files here yet. Use New, above, to add one." : undefined} />
+					<Plain files={shown()} filtered={filtering()} empty={settled() ? "No Markdown files here yet. Use New, above, to add one." : undefined} />
 				</Show>
 				<Show when={has("schema")}>
 					<Schema files={shown()} filtered={filtering()} empty={settled() ? "Nothing described yet. Use New, above, to describe a table, a message or a file layout." : undefined} />

@@ -5,7 +5,7 @@
 import { cpSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { cp, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
-import type { Entry, FileText, SearchHit, Settings, Workspace, WorkspaceFolder } from "../shared/protocol";
+import type { Entry, FileText, SearchHit, SearchScan, Settings, Workspace, WorkspaceFolder } from "../shared/protocol";
 import type { OpenText, SearchOptions } from "../shared/searchPattern";
 import {
 	parseWorkspaceFile,
@@ -609,7 +609,7 @@ export class WorkspaceCollection {
 		return (await this.searchScan(query, options)).hits;
 	}
 
-	async searchScan(query: string, options: SearchOptions, open?: readonly OpenText[]): Promise<{ hits: SearchHit[]; timedOut: boolean; marks?: Record<string, string> }> {
+	async searchScan(query: string, options: SearchOptions, open?: readonly OpenText[]): Promise<SearchScan> {
 		const empty = () => (open ? { hits: [] as SearchHit[], timedOut: false, marks: {} as Record<string, string> } : { hits: [] as SearchHit[], timedOut: false });
 		if (this._closed) return empty();
 		// Keep untitled buffers (`!isAbsolute`) and live workspace files, dropping removed-folder absolute paths (C3-P2-D1).
@@ -624,13 +624,14 @@ export class WorkspaceCollection {
 			const singleMarks = res.marks
 				? Object.fromEntries(Object.entries(res.marks).filter(([p]) => keepOpenPath(p)))
 				: undefined;
-			return singleMarks ? { hits: singleHits, timedOut: res.timedOut, marks: singleMarks } : { hits: singleHits, timedOut: res.timedOut };
+			return { ...res, hits: singleHits, ...(singleMarks ? { marks: singleMarks } : {}) };
 		}
 		const deadline = performance.now() + WorkspaceFiles.searchTimeoutMs;
 		const seenKeys = new Set<string>();
 		const allHits: SearchHit[] = [];
 		const allMarks: Record<string, string> | undefined = open ? {} : undefined;
 		let timedOut = false;
+		let ignored = 0;
 
 		// Iterate an immutable snapshot so concurrent `removeFolder()` never index-shifts and skips sibling roots (C3-D7).
 		for (const folder of snapshotFolders) {
@@ -662,6 +663,7 @@ export class WorkspaceCollection {
 			if (this._closed) return empty();
 			if (!this._folders.includes(folder)) continue;
 			allHits.push(...res.hits);
+			ignored += res.ignored ?? 0;
 			if (allMarks && res.marks) Object.assign(allMarks, res.marks);
 			if (res.timedOut) {
 				timedOut = true;
@@ -688,7 +690,7 @@ export class WorkspaceCollection {
 		const finalMarks: Record<string, string> | undefined = allMarks
 			? Object.fromEntries(Object.entries(allMarks).filter(([p]) => keepOpenPath(p)))
 			: undefined;
-		return finalMarks ? { hits: finalHits, timedOut, marks: finalMarks } : { hits: finalHits, timedOut };
+		return { hits: finalHits, timedOut, ...(finalMarks ? { marks: finalMarks } : {}), ...(ignored ? { ignored } : {}) };
 	}
 
 	replaced(path: string, query: string, replacement: string, options: SearchOptions) {
@@ -966,9 +968,8 @@ export class WorkspaceCollection {
 		return this.serializeMutation(async () => {
 			const resolvedFile = this.assertWorkspaceFileWritable(targetFilePath, "save", false, check);
 			const parentDir = dirname(resolvedFile);
-			if (!existsSync(parentDir) || !statSync(parentDir).isDirectory()) {
-				throw new Error(`Destination folder does not exist: ${parentDir}`);
-			}
+			if (existsSync(parentDir) && !statSync(parentDir).isDirectory()) throw new Error(`${parentDir} is a file, not a folder.`);
+			mkdirSync(parentDir, { recursive: true });
 			let settingsToWrite: Partial<Settings> = workspaceSettings ? (stripUserOnly(workspaceSettings as Record<string, unknown>) as Partial<Settings>) : {};
 			if (!workspaceSettings && this._workspaceFile) {
 				const prev = await this.readWorkspaceFileSettings();

@@ -24,13 +24,31 @@ export type FeedRow =
 const MOST_CHANGED = 3;
 
 const written = (entry: Entry) => entry.role === "agent" && Boolean(entry.text.trim() || (!entry.streaming && !entry.reasoning?.trim()));
+/** The longest word on the way: over 38 conversations of five working days the longest of them had 225 characters. */
+const MOST_ON_THE_WAY = 300;
+/**
+ * What says no more than what comes next ("Let me read more files"). It stands only until that step is taken: six of them
+ * looked like six answers. What is longer, or has a list, a table or code, is something found out, and stands.
+ */
+const onTheWay = (text: string) => text.trim().length <= MOST_ON_THE_WAY && !/^\s*(?:[-*+>#|]|\d+[.)]\s|```|~~~)/m.test(text);
+/** Which entries a step of the same turn comes after. */
+function beforeAStep(entries: readonly Entry[]): Set<Entry> {
+	const found = new Set<Entry>();
+	let goesOn = false;
+	for (const entry of entries.toReversed()) {
+		if (stepOf(entry)) goesOn = true;
+		else if (entry.role !== "agent") goesOn = false;
+		else if (goesOn) found.add(entry);
+	}
+	return found;
+}
 /** Whether an entry belongs to the stretch of work it stands in. What was asked, answered or went wrong ends one. */
 export const isWork = (entry: Entry) => Boolean(stepOf(entry)) || (entry.role === "agent" && !written(entry));
 
 /**
  * The rows of the conversation. Between two things that were written, what the agent did is one stretch: a line for its
  * thoughts, a line for what it looked at, and the files it changed, whatever order they came in. An agent that changes
- * and checks by turns would otherwise still fill the panel.
+ * and checks by turns would otherwise still fill the panel. What it says on the way to its next step is a thought.
  */
 export function feedOf(entries: readonly Entry[], busy: boolean): FeedRow[] {
 	const rows: FeedRow[] = [];
@@ -40,6 +58,7 @@ export function feedOf(entries: readonly Entry[], busy: boolean): FeedRow[] {
 	let first = 0;
 	let thinking = false;
 	let looking = false;
+	const goesOn = beforeAStep(entries);
 	const close = (last: boolean) => {
 		if (thoughts.length) rows.push({ id: `thought:${first}`, kind: "thought", thoughts, live: thinking });
 		if (looked.length) rows.push({ id: `looked:${looked[0]!.id}`, kind: "looked", steps: looked, live: busy && last && looking });
@@ -49,16 +68,18 @@ export function feedOf(entries: readonly Entry[], busy: boolean): FeedRow[] {
 	};
 	for (const entry of entries) {
 		const thought = entry.role === "agent" ? entry.reasoning?.trim() : "";
-		if (thought) {
+		const inPassing = goesOn.has(entry) && written(entry) && onTheWay(entry.text);
+		if (thought || inPassing) {
 			first ||= entry.id;
-			thoughts.push(thought);
+			if (thought) thoughts.push(thought);
+			if (inPassing) thoughts.push(entry.text.trim());
 			thinking = Boolean(entry.streaming) && !entry.text.trim();
 		}
 		const step = stepOf(entry);
 		looking = Boolean(step) && step !== "change";
 		if (step === "change") changed.push(entry);
 		else if (step) looked.push(entry);
-		else if (!isWork(entry)) {
+		else if (!inPassing && !isWork(entry)) {
 			close(false);
 			rows.push({ id: `entry:${entry.id}`, kind: "entry", entry });
 		}

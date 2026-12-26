@@ -1097,8 +1097,8 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 							ok: true,
 							message: "2 stashes",
 							entries: [
-								{ ref: "stash@{0}", message: "WIP on main: latest" },
-								{ ref: "stash@{1}", message: "WIP on main: older" },
+								{ ref: "stash@{0}", message: "WIP on main: latest", id: "a".repeat(40) },
+								{ ref: "stash@{1}", message: "WIP on main: older", id: "b".repeat(40) },
 							],
 						};
 					}
@@ -1140,6 +1140,23 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				await gitStashForRepo("/ws");
 				expect(calls.some((c) => c.method === "gitStash" && c.args[0] === "apply" && c.args[1] === "stash@{1}")).toBe(true);
 				expect(documents.get("/ws/dirty.ssl")?.model.getValue()).toBe("from-stash-1\n");
+
+				// One is dropped after a yes, by its commit, and the note has the way back.
+				const stashCalls = () => calls.filter((c) => c.method === "gitStash" && c.args[0] !== "list").map((c) => [c.args[0], c.args[1], (c.args[3] as any)?.id]);
+				const before = stashCalls().length;
+				for (const answer of [null, "Drop it"]) {
+					const queue = ["list", "stash@{1}", "drop"];
+					quickPickHandler = async () => queue.shift() ?? null;
+					chooseHandler = async () => answer;
+					await gitStashForRepo("/ws");
+				}
+				flush();
+				expect(stashCalls().slice(before)).toEqual([["drop", "stash@{1}", "b".repeat(40)]]);
+				const dropped = snapshot(state).notices.at(-1)!;
+				expect(dropped.action?.label).toBe("Undo");
+				dropped.action!.run();
+				for (let tries = 0; tries < 100 && stashCalls().length < before + 2; tries++) await Bun.sleep(1);
+				expect(stashCalls().at(-1)).toEqual(["store", "WIP on main: older", "b".repeat(40)]);
 
 				// ERR-06: Read-only repo hides Apply/Pop in stash entry follow-up menu (only Copy summary offered)
 				setState((s) => {
@@ -2219,6 +2236,38 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				finish?.();
 				await recPromise;
 				expect(documents.has("/wsA/keep.ssl")).toBe(true);
+			},
+		);
+	});
+
+	test("[REQ-09] what a stash or a branch changes on the disk is one change of the tree, however many files are open", async () => {
+		// Each version of the tree has the documents read through for their links: with 57 files open a stash took nine seconds.
+		const ws: Workspace = { id: "ws-many", root: "/many", name: "Many", folders: [{ path: "/many", name: "Many", primary: true }] };
+		const names = ["a.ssl", "b.ssl", "c.md", "d.sql"].map((name) => `/many/${name}`);
+		let text = ":RETURN 1;\n";
+		let mtime = 1;
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitRepos") return [{ root: "/many", name: "Many", folderRoots: ["/many"], readOnly: false, status: { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] } }];
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+				if (method === "sizes") return Object.fromEntries((args[0] as string[]).map((path) => [path, text.length]));
+				if (method === "read") return { text, encoding: "utf-8", binary: undefined, size: text.length, mtime };
+				return { ok: true, message: "ok" };
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = structuredClone(ws);
+				});
+				flush();
+				await refreshGit();
+				for (const path of names) await openFile(path);
+				text = ":RETURN 2;\n";
+				mtime = 2;
+				const before = snapshot(state).treeVersion;
+				await reconcileOpenTabsForRepo("/many");
+				flush();
+				expect(names.map((path) => documents.get(path)?.model.getValue())).toEqual(names.map(() => text));
+				expect(snapshot(state).treeVersion).toBe(before);
 			},
 		);
 	});

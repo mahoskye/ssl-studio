@@ -246,6 +246,9 @@ describe("ADR 0056: Multi-root workspace lifecycle, read-only guards, and nested
 			await expect(backend.api.removeWorkspaceFolder(dirC)).rejects.toThrow(/only folder/i);
 
 			// Save Workspace As into a new file
+			// A folder that is not there yet is made, as the dialog says it is.
+			expect(await backend.api.saveWorkspaceAs(join(base, "handed", "over"), "first")).not.toBeNull();
+			expect(existsSync(join(base, "handed", "over", "first.ssl-workspace"))).toBe(true);
 			const saved = await backend.api.saveWorkspaceAs(base, "renamed");
 			expect(saved?.workspaceFile).toBe(join(base, "renamed.ssl-workspace"));
 			expect(existsSync(join(base, "renamed.ssl-workspace"))).toBe(true);
@@ -595,5 +598,84 @@ describe("ADR 0056: 3-tier Settings, Multi-root Search, Per-folder History, Unsa
 		} finally {
 			backend.dispose();
 		}
+	});
+});
+
+describe("the folders that were added to a folder come back with it (ADR 0093)", () => {
+	const folder = (root: string, name: string) => {
+		const path = join(root, name);
+		mkdirSync(path);
+		return path;
+	};
+	/** One run of the program: what it opened with, what is done in it, and what it said. */
+	const run = async (target: string, act: (api: ReturnType<typeof createBackend>["api"]) => Promise<unknown> = async () => {}) => {
+		const { host, events } = makeTestHost();
+		const backend = createBackend(host);
+		try {
+			const ws = await backend.api.openFolder(target);
+			await act(backend.api);
+			return {
+				folders: ws?.folders?.map((each) => `${each.name}${each.primary ? " (first)" : ""}${each.readOnly ? " (read-only)" : ""}`) ?? [],
+				said: events.filter((each) => each.event === "notice").map((each) => (each.payload as { text: string }).text),
+				recent: await backend.api.recent(),
+			};
+		} finally {
+			backend.dispose();
+		}
+	};
+
+	test("[STATE-02] added, locked and taken away again: each start opens what was open last", async () => {
+		const root = makeTempDir();
+		const [app, shared, forms] = [folder(root, "app"), folder(root, "shared"), folder(root, "forms")];
+		expect((await run(app)).folders).toEqual(["app (first)"]);
+		await run(app, async (api) => {
+			await api.addWorkspaceFolder(shared);
+			await api.addWorkspaceFolder(forms, { readOnly: true });
+		});
+		const again = await run(app);
+		expect(again.folders).toEqual(["app (first)", "shared", "forms (read-only)"]);
+		expect(again.recent).toEqual([app]);
+		expect(again.said).toEqual([]);
+		// The other folder by itself is that folder by itself.
+		expect((await run(shared)).folders).toEqual(["shared (first)"]);
+		// Another is the first: it brings the others along, and the one before is open alone.
+		const turned = await run(app, (api) => api.setWorkspaceFolderOptions(shared, { primary: true }));
+		expect(turned.recent[0]).toBe(shared);
+		expect((await run(shared)).folders).toEqual(["app", "shared (first)", "forms (read-only)"]);
+		expect((await run(app)).folders).toEqual(["app (first)"]);
+		await run(shared, async (api) => {
+			await api.removeWorkspaceFolder(app);
+			await api.removeWorkspaceFolder(forms);
+		});
+		expect((await run(shared)).folders).toEqual(["shared (first)"]);
+	});
+
+	test("[STATE-02] one that is gone is said once; one that another window has stays there, and comes back later", async () => {
+		const root = makeTempDir();
+		const [app, shared, forms] = [folder(root, "app"), folder(root, "shared"), folder(root, "forms")];
+		await run(app, async (api) => {
+			await api.addWorkspaceFolder(shared);
+			await api.addWorkspaceFolder(forms);
+		});
+		rmSync(forms, { recursive: true });
+		await run(shared, async () => {
+			const beside = await run(app, (api) => api.addWorkspaceFolder(folder(root, "docs")));
+			expect(beside.folders).toEqual(["app (first)"]);
+			expect(beside.said).toEqual(["Skipped missing workspace folder: forms.", "shared is open in another window and left out here."]);
+		});
+		const later = await run(app);
+		expect(later.folders).toEqual(["app (first)", "docs", "shared"]);
+		expect(later.said).toEqual([]);
+	});
+
+	test("[STATE-03] saved as a workspace file, the file has them and the folder is open alone", async () => {
+		const root = makeTempDir();
+		const [app, shared] = [folder(root, "app"), folder(root, "shared")];
+		await run(app, async (api) => {
+			await api.addWorkspaceFolder(shared);
+			await api.saveWorkspaceAs(app, "both.ssl-workspace");
+		});
+		expect((await run(app)).folders).toEqual(["app (first)"]);
+		expect((await run(join(app, "both.ssl-workspace"))).folders).toEqual(["app (first)", "shared"]);
 	});
 });

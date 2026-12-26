@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Git } from "../src/bun/git";
-import { lastCommitProblem, remoteDue, remoteTrouble, withoutSecrets } from "../src/shared/gitRemote";
+import { canFetch, lastCommitProblem, remoteDue, remoteTrouble, withoutSecrets } from "../src/shared/gitRemote";
 import { removeFolder } from "./removeFolder";
 
 const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-git-remote-")));
@@ -246,6 +246,10 @@ describe("in words", () => {
 		expect(remoteDue(status)).toBe("");
 		expect(remoteDue({ ...status, ahead: 2 })).toBe("push");
 		expect(remoteDue({ ...status, ahead: 2, behind: 1 })).toBe("pull");
+		// What is being merged has been pulled already.
+		expect(remoteDue({ ...status, ahead: 2, behind: 1, merging: "Merge" })).toBe("");
+		// To ask is offered with nothing due as well: a colleague may have pushed since.
+		expect([canFetch(status, false), canFetch(status, true), canFetch({ ...status, upstream: undefined }, false), canFetch(null, false)]).toEqual([true, false, false, false]);
 		expect(remoteDue({ ...status, upstream: undefined, remotes: 1 })).toBe("publish");
 		expect(remoteDue({ ...status, upstream: undefined, remotes: 0 })).toBe("");
 		expect(lastCommitProblem({ sha: "a", message: "", parents: 2 }, "undo")).toContain("a merge");

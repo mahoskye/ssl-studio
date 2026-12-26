@@ -69,13 +69,12 @@ describe("Markdown pipe table parsing & cell locating", () => {
 });
 
 describe("Advanced Tables navigation & formatting", () => {
-	test("Tab steps through cells, formats columns, and appends a row from the last cell", () => {
+	test("Tab steps through cells and appends a row from the last cell", () => {
 		const table = parseMarkdownTable(SAMPLE, 4)!;
 		const next = stepTableCell(table, 1, 1, 1);
 		expect(next.focusRow).toBe(1);
 		expect(next.focusCol).toBe(2);
-		expect(next.lines[0]).toBe("| Name  | Count | Notes               |");
-		expect(next.lines[1]).toBe("| ----- | ----: | :------------------ |");
+		expect(next.lines).toEqual(SAMPLE.slice(2, 6));
 
 		// From the very last cell (row 2, col 2), Tab appends a fresh row 3 and focuses (3, 0).
 		const added = stepTableCell(table, 2, 2, 1);

@@ -245,7 +245,7 @@ export function StatusBar() {
 	const problemsKeys = () => cmds()?.keysFor("problems") ?? "";
 
 	const lsp = createMemo(() => lspIndicator(state.lsp, state.info?.lsp, Boolean(state.workspace), lspAnswering()));
-	const agentInfo = createMemo(() => agentIndicator(agent.status, state.info?.opencode));
+	const agentInfo = createMemo(() => agentIndicator(agent.status, state.info?.opencode, agent.busy && !agent.elsewhere));
 
 	const surface = createMemo(() => {
 		void state.kindVersion;

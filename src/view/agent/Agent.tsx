@@ -62,6 +62,7 @@ import {
 	stop,
 	switchThread,
 	syncWorkspaceThreads,
+	turnEnds,
 	type Entry,
 } from "./store";
 import {
@@ -69,6 +70,9 @@ import {
 	buildReviewFixPrompt,
 	composeQuestion,
 	composerSend,
+	errorText,
+	NOT_SENT,
+	waitsWith,
 	followsEnd,
 	scriptsSaid,
 	typedCommand,
@@ -83,6 +87,7 @@ import {
 	type NewFile,
 	type FencedBlock,
 	type PreparedContextResult,
+	type Waiting,
 } from "./logic";
 import { formatDiagnosticsForPrompt, formatDiagnosticWithHint, SSL_ESSENTIALS_GUARDRAIL, sslLayout, STARTER_PACK_ITEMS, type DiagnosticLike } from "../../shared/sslStarterPack";
 import { buildReplyLinkIndex, followReplyKeyDown, followReplyLink, renderReply, type ReplyLinkIndex } from "./markdown";
@@ -216,6 +221,10 @@ export function attachFileToAgent(path: string) {
 
 // Module-level Agent context & draft controls so panel switches preserve unsent work and `Ctrl+Alt+I` shares the exact same selections.
 const [draft, setDraft] = createSignal("");
+/** Why the question in the box was not sent. */
+const [notSent, setNotSent] = createSignal("");
+/** The question that is asked when the reply ends. */
+const [waiting, setWaiting] = createSignal<Waiting | null>(null);
 const [withSelection, setWithSelection] = createSignal(true);
 const [activeReplyIndex, setActiveReplyIndex] = createSignal<ReplyLinkIndex | undefined>(undefined);
 const [withWork, setWithWork] = createSignal(recall("agent.withWork") !== "no");
@@ -541,6 +550,8 @@ function ensureAgentWorkspace(): boolean {
 	setPendingDraft((cur) => (cur && cur.originRoot !== (rawKey ?? "") ? null : cur));
 	setActiveReplyIndex(undefined);
 	setDraft("");
+	setNotSent("");
+	setWaiting(null);
 	setWithSelection(true);
 	setPersonaModelHint("");
 	setRuntimeAgents([]);
@@ -579,6 +590,8 @@ onWorkspaceFullReset(() => {
 	setActiveReplyIndex(undefined);
 	lent = null;
 	setDraft("");
+	setNotSent("");
+	setWaiting(null);
 	setWithSelection(true);
 	setPersonaModelHint("");
 	setRuntimeAgents([]);
@@ -1560,6 +1573,60 @@ export async function askAbout(
 		releasePreparing();
 	}
 }
+
+/** Asks with what the panel is set to send along. `asks` is a command's text, where the question is one. */
+function askWith(next: Waiting, asks = next.text): Promise<boolean> {
+	const ctx = snapshot(agentCtx);
+	return askAbout(asks, untrack(withSelection) && next.path === activePath(), Boolean(next.ticket) && (ctx.pickedTicket !== null || untrack(withWork)), {
+		...(asks === next.text ? {} : { shown: next.text }),
+		ticket: next.ticket,
+		workOptions: {
+			includeSchema: ctx.withSchema,
+			includeRegistries: ctx.withRegistries,
+			includeState: ctx.withState,
+			ticketFiles: ctx.attachedFiles,
+		},
+	});
+}
+
+const writtenNow = (question: string): Waiting => {
+	const { pickedTicket } = snapshot(agentCtx);
+	return { text: question, path: activePath(), ticket: pickedTicket === null ? resolvedAutoTicketNow(question) : pickedTicket };
+};
+
+/** Has a question wait for the reply that is out. */
+export const askWhenDone = (question: string) => {
+	const next = writtenNow(question);
+	setWaiting((before) => waitsWith(before, next));
+};
+/** What stands in the box, what waits, and why something was not sent. */
+export const composerNow = () => ({ draft: untrack(draft), waiting: untrack(waiting)?.text ?? null, notSent: untrack(notSent) });
+
+/** The panel's own way to ask, which knows the commands; null while the panel is out of sight. */
+let askFromPanel: ((next: Waiting) => void) | null = null;
+
+/** Asks the question that waits, now that nothing is out. */
+function nextQuestion() {
+	const next = untrack(waiting);
+	if (!next || snapshot(agent).busy || preparingLock || (!askFromPanel && typedCommand(next.text))) return;
+	setWaiting(null);
+	if (askFromPanel) return askFromPanel(next);
+	ensureAgentWorkspace();
+	void askWith(next).then((sent) => {
+		if (!sent && !untrack(draft).trim()) setDraft(next.text);
+	}, (e) => notify(`The question was not sent: ${errorText(e)}`, "error"));
+}
+
+/** Puts the question that waits back in the box, before what is being typed there. */
+function questionBack(why = "") {
+	const next = untrack(waiting);
+	if (!next) return;
+	setWaiting(null);
+	setDraft([next.text, untrack(draft)].filter((text) => text.trim()).join("\n\n"));
+	setNotSent(why);
+}
+
+turnEnds.add((well) => (well ? nextQuestion() : questionBack(NOT_SENT)));
 
 /** A file a reply is compared with, as it was read: its text, or why it has none to compare with. */
 export type ReviewTarget = { text: string } | { refused: "binary" | "unreadable"; reason?: string };
@@ -2756,7 +2823,6 @@ export function AgentPanel() {
 	);
 	/** The box the question is typed in, for a starter to hand the keyboard to. */
 	let box: HTMLTextAreaElement | undefined;
-	const [notSent, setNotSent] = createSignal("");
 	createEffect(
 		() => pendingDraft(),
 		(handed) => {
@@ -3194,19 +3260,14 @@ export function AgentPanel() {
 		return () => observer.disconnect();
 	});
 	createEffect(draft, (text) => contextBack(text));
-	// The reason goes when it no longer holds.
-	createEffect(
-		() => !isBusy(),
-		(idle) => {
-			if (idle) setNotSent("");
-		},
-	);
-
 	const send = () => {
 		const result = composerSend(untrack(draft), snapshot(agent).busy || preparingLock);
 		setDraft(result.draft);
-		setNotSent(result.why ?? "");
-		if (result.send === null) return;
+		setNotSent("");
+		if (result.wait) askWhenDone(result.wait);
+		if (result.send) askNow(writtenNow(result.send));
+	};
+	const askNow = (next: Waiting) => {
 		toEnd();
 		ensureAgentWorkspace();
 		const sendWs = snapshot(state).workspace;
@@ -3214,36 +3275,30 @@ export function AgentPanel() {
 		const sendKey = sendRawKey ? canonical(sendRawKey) : null;
 		const sendRoot = sendWs?.root ? canonical(sendWs.root) : null;
 		const sendReset = workspaceResetEpoch();
-		const ctx = snapshot(agentCtx);
-		const targetTicket = ctx.pickedTicket === null ? resolvedAutoTicketNow(result.send) : ctx.pickedTicket;
-		const sendWork = Boolean(targetTicket) && (ctx.pickedTicket !== null || untrack(withWork));
-		const command = commandIn(result.send);
+		const command = commandIn(next.text);
 		void (async () => {
-			const asks = command ? await applySlashCommand(command.item, command.args) : result.send!;
-			const sent = asks !== null && await safely("The question was not sent", () =>
-				askAbout(asks, untrack(withSelection), sendWork, {
-					...(command ? { shown: result.send! } : {}),
-					ticket: targetTicket,
-					workOptions: {
-						includeSchema: ctx.withSchema,
-						includeRegistries: ctx.withRegistries,
-						includeState: ctx.withState,
-						ticketFiles: ctx.attachedFiles,
-					},
-				}),
-			);
+			const asks = command ? await applySlashCommand(command.item, command.args) : next.text;
+			const sent = asks !== null && await safely("The question was not sent", () => askWith(next, asks));
 			if (!sent && !untrack(draft).trim() && sameWorkspaceSession(sendKey, sendRoot, sendReset)) {
-				setDraft(result.send!);
+				setDraft(next.text);
 			}
 			else if (sent) contextBack();
 		})();
 	};
+	askFromPanel = askNow;
+	onCleanup(() => {
+		if (askFromPanel === askNow) askFromPanel = null;
+	});
+	// A command that was to be asked while the panel was out of sight.
+	onSettled(() => void queueMicrotask(() => !unmounted && nextQuestion()));
+
 	const pickModel = async (select: HTMLSelectElement) => {
 		const saved = await safely("The model was not changed", () => chooseModel(select.value));
 		// Declined, or not saved: the list goes back to the model still in use.
 		if (!saved) select.value = currentModelNow();
 	};
 	const newConversation = () => {
+		questionBack();
 		sentContext = { session: null, root: lastWorkspaceKey, hashes: new Map() };
 		setSentTick((n) => n + 1);
 		setAskedTicket(null);
@@ -4493,10 +4548,26 @@ export function AgentPanel() {
 						</For>
 					</div>
 				</Show>
+				<Show when={waiting()}>
+					{(next) => (
+						<div class="composer-next" role="group" aria-label="Asked when this reply ends">
+							<Icon name="history" />
+							<span class="composer-next-text" title={next().text}>
+								<strong>Next:</strong> {next().text}
+							</span>
+							<button type="button" class="icon-btn" aria-label="Edit the next question" title="Put it back in the box" onClick={() => (questionBack(), box?.focus())}>
+								<Icon name="edit" />
+							</button>
+							<button type="button" class="icon-btn" aria-label="Take the next question away" title="Do not ask it" onClick={() => (setWaiting(null), box?.focus())}>
+								<Icon name="close" />
+							</button>
+						</div>
+					)}
+				</Show>
 				<textarea
 					ref={box}
 					aria-label="Question for the agent"
-					placeholder={`Ask about this code or type / for commands (${composerSendShortcutLabel()})`}
+					placeholder={agent.busy ? `Type the next question: it is asked when this reply ends (${composerSendShortcutLabel()})` : `Ask about this code or type / for commands (${composerSendShortcutLabel()})`}
 					value={draft()}
 					onInput={(e) => {
 						setSlashDismissedFor(null);
@@ -4645,6 +4716,11 @@ export function AgentPanel() {
 							</button>
 						}
 					>
+						<Show when={draft().trim()}>
+							<button type="submit" class="primary" title={`Ask this when the reply ends (${composerSendShortcutLabel()})`}>
+								Ask next
+							</button>
+						</Show>
 						<button type="button" class="agent-stop" title={agent.stopping ? "opencode was asked to stop this reply. Press again to ask once more." : "Stop this reply"} onClick={() => void safely("The reply was not stopped", interrupt)}>
 							<Icon name="debug-stop" /> {agent.stopping ? "Stopping…" : "Stop"}
 						</button>

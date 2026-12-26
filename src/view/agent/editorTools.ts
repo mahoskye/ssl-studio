@@ -2,6 +2,7 @@
 // language server makes of it (ADR 0076). Each changed file is kept or undone by the person (`changes`).
 import { createStore, flush, snapshot } from "solid-js";
 import { room } from "../../shared/contextBudget";
+import { namesSaid } from "../../shared/gitStatus";
 import type { EditorAnswer, EditorCall } from "../../shared/editorTools";
 import { baseName } from "../../shared/paths";
 import { OS } from "../../shared/osWords";
@@ -21,7 +22,8 @@ import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemo
 import { CHANGED_BACK } from "./feed";
 import { passageReplaced } from "./logic";
 import { listener } from "./listener";
-import { budgetNow, editorStep, endTurn, safely, sameStretch, turnInEditors } from "./store";
+import { theirLines } from "./theirLines";
+import { agent, budgetNow, editorStep, endTurn, safely, sameStretch, turnInEditors } from "./store";
 
 /** What one reading brings to a small model, in characters. A larger one has room for more (ADR 0073). */
 const READ_CHARS = 8_000;
@@ -292,8 +294,16 @@ const short = (rel: string) => rel.split("/").slice(-2).join("/");
 const hasTab = (path: string) => snapshot(state).groups.some((group) => group.tabs.includes(path));
 
 const STOPPED = "The user stopped this.";
+/** What the person has changed in the files of this turn since the agent saw them. */
+let hand = theirLines();
+/** The next question may ask for anything, also for what the person wrote. */
+export const newTurn = () => void (hand = theirLines());
 /** The person is typing in an editor: another file in front of it would get the rest of the word. */
-const typing = () => Boolean(document.activeElement?.closest?.(".monaco-editor"));
+const typing = () => {
+	const at = document.activeElement;
+	// In a script, a document, a table's cell, the terminal or a box: anywhere but where the agent is asked.
+	return Boolean(at?.closest?.(".monaco-editor, .cm-editor, .xterm, input, textarea, [contenteditable='true']")) && !at?.closest?.('[data-panel="agent"]');
+};
 
 /** Carries out one call of the agent. `wanted` says whether its turn is still the one that is out. */
 export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "args">, wanted: () => boolean = () => true): Promise<EditorAnswer> {
@@ -343,6 +353,7 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 		setState((s) => void (s.treeVersion += 1));
 		await openFile(path, { keep: true, ...(typing() ? { behind: true } : { quiet: true }) });
 		record(path, null, text, null, true, []);
+		hand.left(path, text);
 		const added = linesOf(text).length;
 		const id = editorStep(`Created ${short(rel)}  +${added}`, "change");
 		if (id !== undefined) changing.set(rel, { id, from: null });
@@ -352,6 +363,7 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 	if (name === "edit" && documents.has(path)) commitPendingEdits();
 	const text = await textOf(path);
 	if (text === null) return failed(await whatIsThere(rel));
+	hand.found(path, text);
 	if (name === "check") {
 		editorStep(`Checked ${short(rel)}`, "check");
 		return { text: (await findingsSaid(path, text)) || "The language server checks SSL files only." };
@@ -372,11 +384,14 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 		}
 		if (at <= to) out.push(`(lines ${at} to ${to} are not shown: read them with from ${at})`);
 		editorStep(`Read ${short(rel)}${from > 1 || at <= lines.length ? `, lines ${from}-${at - 1}` : ""}`, "read");
-		return { text: out.join("\n") || "The file is empty." };
+		const theirs = hand.said(path, text);
+		return { text: (out.join("\n") || "The file is empty.") + (theirs && `\n\n${theirs}`) };
 	}
 	if (isPathReadOnly(path)) return failed(`${rel} is in a folder that is read-only here.`);
 	const next = edited(text, String(args.old_text ?? ""), String(args.new_text ?? ""));
 	if (typeof next === "string") return failed(next);
+	const theirs = hand.refusal(path, text, next.text);
+	if (theirs) return failed(theirs);
 	return changeTo(path, rel, text, next.text, wanted);
 }
 
@@ -394,6 +409,7 @@ async function changeTo(path: string, rel: string, now: string, next: string, wa
 	const put = await putIn(path, next, now, problems);
 	if (!put) return failed(`${rel} could not be changed. Read it again.`);
 	stepOn(rel, now, put.after);
+	hand.left(path, put.after);
 	// All that is wrong in a file the agent made is its own: nothing of it was there before.
 	const found = await findingsSaid(path, put.after, before === null || against === null ? undefined : (before ?? now), problems);
 	const formatted = !put.why && plain(put.after) !== plain(next) ? " It was formatted as it was saved: read it before you change it again." : "";
@@ -412,13 +428,26 @@ on("agent", ({ type, data }) => {
 	if (!turn) return;
 	const wanted = () => turnInEditors(call.sessionID) === turn;
 	last = last.then(async () => {
-		if (listening?.turn !== turn) listening = { turn, ...listener(endTurn) };
+		if (listening?.turn !== turn) (listening = { turn, ...listener(endTurn) }), newTurn();
 		const answer = !wanted() ? failed(STOPPED) : (listening.refusal(call) ?? listening.hear(call, await runEditorTool(call, wanted).catch((e) => failed(String(e?.message ?? e)))));
 		await backend.agent("editorAnswer", [{ id: call.id, ...answer }]).catch(() => {});
 	});
 });
 
 const comparison = (path: string) => `What the agent changed: ${relativeInWorkspace(path)}`;
+
+/**
+ * Asks before a commit takes files that the agent is in the middle of: nothing in Source control said that it was still
+ * at work, and what it took back or left half done went along (ADR 0094). Says whether to go on.
+ */
+export async function agentDoneWith(files: readonly string[]): Promise<boolean> {
+	const { busy, elsewhere } = snapshot(agent);
+	const its = new Set(snapshot(changes).list.map((c) => canonical(c.path)));
+	const open = busy && !elsewhere ? files.filter((path) => its.has(canonical(path))) : [];
+	if (!open.length) return true;
+	const NOW = "Commit now";
+	return (await choose(`The agent is still at work and may change ${namesSaid(open)} again. Commit ${open.length === 1 ? "it as it is" : "them as they are"}?`, [NOW])) === NOW;
+}
 
 const letGo = (path: string) => {
 	// There is nothing left to compare.

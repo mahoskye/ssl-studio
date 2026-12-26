@@ -34,7 +34,6 @@ import {
 	groupModels,
 	hashContextText,
 	MINE,
-	NOT_SENT,
 	Turns,
 	USE_IT,
 } from "../src/view/agent/logic";
@@ -1090,8 +1089,8 @@ describe("Pairwise Matrix #2 & Pure Agent Logic — Context Budget, Unified Diff
 		turns.end();
 		expect(turns.busy).toBe(false);
 
-		// composerSend preserves draft while busy (STATE-09).
-		expect(composerSend("  check EQ-01  ", true)).toEqual({ send: null, draft: "  check EQ-01  ", why: NOT_SENT });
+		// While a reply is out the question waits for its end (STATE-09).
+		expect(composerSend("  check EQ-01  ", true)).toEqual({ wait: "check EQ-01", draft: "" });
 		expect(composerSend("  check EQ-01  ", false)).toEqual({ send: "check EQ-01", draft: "" });
 
 		// The line under a reply: a stopped one has no count of tokens, and does not say it was interrupted as well.
@@ -1145,6 +1144,8 @@ describe("Pairwise Matrix #2 & Pure Agent Logic — Context Budget, Unified Diff
 
 		// StatusBar indicator states (REQ-01).
 		expect(agentIndicator({ state: "ready", version: "2.3.1" }, { ok: true, version: "2.3.1" }).tone).toBe("ok");
+		// At work it says so, wherever one is: only the panel itself did, and a commit was made over it.
+		expect(agentIndicator({ state: "ready", version: "2.3.1" }, { ok: true, version: "2.3.1" }, true)).toMatchObject({ tone: "busy", label: "Agent at work" });
 		expect(agentIndicator({ state: "starting" }, { ok: true, version: "2.3.1" }).tone).toBe("busy");
 		expect(agentIndicator({ state: "failed", message: "boom" }, { ok: true }).tone).toBe("error");
 		expect(agentIndicator({ state: "off" }, { ok: true }).tone).toBe("idle");

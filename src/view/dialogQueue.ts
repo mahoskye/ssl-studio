@@ -14,6 +14,8 @@ export type Request = {
 	input: boolean;
 	/** Mask input characters (`type="password"`) for runtime credentials/tokens. */
 	secret?: boolean;
+	/** Why what is typed cannot be used, or "": it is said in the box, which stays open with the text in it. */
+	check?: (value: string) => string | Promise<string>;
 	/** The buttons before "Cancel", which every dialog has. */
 	buttons: string[];
 	/** The button that cannot be undone: never the Enter default. */
@@ -210,7 +212,7 @@ export class DialogQueue {
 	}
 
 	/** A prompt: the text entered, or null when cancelled. */
-	ask(title: string, value = "", options?: { secret?: boolean }): Promise<string | null> {
+	ask(title: string, value = "", options?: Pick<Request, "secret" | "check">): Promise<string | null> {
 		return new Promise((resolve) =>
 			this.push({
 				kind: "dialog",
@@ -218,6 +220,7 @@ export class DialogQueue {
 				value,
 				input: true,
 				secret: options?.secret,
+				check: options?.check,
 				buttons: ["OK"],
 				resolve: (a) => resolve(a && a.button === "OK" ? a.value : null),
 			}),

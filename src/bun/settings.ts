@@ -3,7 +3,7 @@
 // (.ssl-studio/settings.json): each later one wins. The agent's model alone
 // goes the other way, the user's over the project's (SettingsStore.load).
 import { randomUUID } from "node:crypto";
-import { accessSync, closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, statSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { DEBUG_AUTH_MODES, DEBUG_BACKENDS } from "../shared/debugProtocol";
 import { SQL_DIALECTS } from "../shared/format";
@@ -860,6 +860,40 @@ export async function removeRecent(target: string): Promise<string[]> {
 			.filter((p) => !sameRecentPath(p, target));
 		await atomicWrite(path, JSON.stringify(list, null, 2) + "\n");
 		return list.filter((p) => existsSync(p));
+	});
+}
+
+/** A folder of a workspace that no file describes, as it is kept from one start to the next. */
+export type KeptFolder = { path: string; name: string; primary: boolean; readOnly: boolean };
+type KeptFolders = { root: string; folders: KeptFolder[] };
+
+const MAX_KEPT_FOLDER_SETS = 50;
+const keptFoldersPath = () => join(dirs.state, "folders.json");
+const isKeptFolder = (each: any): each is KeptFolder => typeof each?.path === "string" && Boolean(each.path) && typeof each.name === "string";
+const keptFolderSets = (raw: unknown): KeptFolders[] =>
+	Array.isArray(raw) ? raw.filter((each) => typeof each?.root === "string" && Array.isArray(each.folders)).map((each) => ({ root: each.root, folders: each.folders.filter(isKeptFolder) })) : [];
+
+/**
+ * The folders this one was last open with, itself among them; empty when it was open alone (ADR 0093). Read at once:
+ * a folder is the window's from the moment it is opened, which waits for nothing.
+ */
+export function foldersKeptWith(root: string): KeptFolder[] {
+	try {
+		const folders = keptFolderSets(JSON.parse(readFileSync(keptFoldersPath(), "utf8"))).find((each) => sameRecentPath(each.root, root))?.folders ?? [];
+		return folders.length > 1 ? folders : [];
+	} catch {
+		return []; // None kept yet, or not readable: the folder opens alone.
+	}
+}
+
+/** Keeps the folders that are open with this one. Alone, or from a workspace file, nothing is kept. `before` was the first folder until now. */
+export async function keepFoldersWith(root: string, folders: readonly KeptFolder[], before = root): Promise<void> {
+	return recentSaves.run("folders", async () => {
+		const sets = keptFolderSets(await readJson<unknown[]>(keptFoldersPath(), [], Array.isArray));
+		const others = sets.filter((each) => !sameRecentPath(each.root, root) && !sameRecentPath(each.root, before));
+		if (folders.length < 2 && others.length === sets.length) return;
+		const next = folders.length > 1 ? [{ root, folders: folders.map(({ path, name, primary, readOnly }) => ({ path, name, primary, readOnly })) }, ...others] : others;
+		await atomicWrite(keptFoldersPath(), JSON.stringify(next.slice(0, MAX_KEPT_FOLDER_SETS), null, 2) + "\n");
 	});
 }
 

@@ -229,6 +229,9 @@
 	max-width: 100%;
 	height: auto;
 	margin: 0 auto;
+	/* The editor breaks a long word. A drawing's boxes were measured with their words whole, and hide a second line. */
+	overflow-wrap: normal;
+	word-break: normal;
 }
 
 .cm-md-mermaid-loading {
@@ -1336,11 +1339,6 @@
 	transition: opacity 130ms ease, background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
-.cm-tbl-add-col[hidden],
-.cm-tbl-add-row[hidden] {
-	display: none !important;
-}
-
 .cm-tbl-add-col {
 	width: 22px;
 	margin-left: 5px;
@@ -1641,14 +1639,6 @@
 .cm-md-callout-title {
 	flex: 1;
 	min-width: 0;
-}
-
-.cm-md-callout-title[hidden],
-.cm-callout-title-input[hidden],
-.cm-callout-actions[hidden],
-.cm-md-callout-fold[hidden],
-.cm-callout-type-picker[hidden] {
-	display: none !important;
 }
 
 .cm-callout-title-input {
@@ -2051,9 +2041,9 @@
 	outline: none;
 }
 
+/* One row, whose text gives way: the button that closes it stays at the end of it. */
 .md-lightbox-bar {
 	display: flex;
-	flex-wrap: wrap;
 	align-items: center;
 	gap: var(--space-2) var(--space-3);
 	min-width: 0;
@@ -2145,9 +2135,9 @@
 }
 
 .md-mermaid-lightbox-canvas {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
+	/* The drawing's own size, which the zoom is a part of, whatever the window. */
+	flex: none;
+	box-sizing: content-box;
 	padding: var(--space-5);
 	border-radius: var(--radius-md);
 	background: var(--editor-bg);
@@ -2157,7 +2147,8 @@
 }
 
 .md-mermaid-lightbox-canvas svg {
-	max-width: none;
+	max-width: none !important;
+	width: 100%;
 	height: auto;
 	display: block;
 }

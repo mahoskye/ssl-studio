@@ -1,7 +1,7 @@
 // Where a file is saved, and which folder is opened, is browsed for (ADR 0092): what the backend says of the disk,
 // what the dialog makes of what is typed and clicked, and what it will not do.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { createRoot, flush } from "solid-js";
@@ -12,8 +12,9 @@ import { DialogQueue, type PathBrowserOptions, type PathBrowserRequest } from ".
 import { connectTestRpc, dialogs, dirty, disconnectTestRpc, documents, files, first, openChanged, PROCEDURE, resetAll, save, setState, state, textOf, typeInto, until } from "./viewWithFakeServer";
 
 const { createPathBrowserState } = await import("../src/view/PathBrowser");
-const { newUntitled } = await import("../src/view/state");
+const { newUntitled, openFile } = await import("../src/view/state");
 const { exportPlace } = await import("../src/view/exportPlace");
+const { canExportDocx, saveExportFile } = await import("../src/view/projectDocs");
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "ssl-browse-")));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -88,6 +89,24 @@ describe("what the disk holds", () => {
 		expect(found.some((place) => place.name === "Downloads")).toBe(false);
 	});
 
+	test("a folder and a file are named in the capitals they have, however they were typed", async () => {
+		const shouted = await browse(join(project, "DOCS"));
+		const file = await browse(join(project, "docs", "PLAN.MD"));
+		// Where the system tells capitals apart it is another folder, and not there.
+		expect(shouted.path).toBe(shouted.there ? join(project, "docs") : join(project, "DOCS"));
+		expect(file.there ? file.file : "Plan.md").toBe("Plan.md");
+		expect(shouted.there).toBe(existsSync(join(project, "DOCS")));
+	});
+
+	test("a person without a desktop folder of their own has no second Home", async () => {
+		const home = join(base, "plain");
+		mkdirSync(join(home, ".config"), { recursive: true });
+		writeFileSync(join(home, ".config", "user-dirs.dirs"), 'XDG_DESKTOP_DIR="$HOME/"\nXDG_DOCUMENTS_DIR="$HOME/Papers"\n');
+		mkdirSync(join(home, "Papers"));
+		expect((await places(home, "linux", {})).map((place) => place.name)).toEqual(["Home", "Papers", "Computer"]);
+		rmSync(home, { recursive: true });
+	});
+
 	test("a link to a folder is a folder", async () => {
 		// Windows makes a junction of it, which needs no leave.
 		symlinkSync(beside, join(project, "src", "out"), "junction");
@@ -112,13 +131,59 @@ describe("what may be written outside the open folders", () => {
 		await on({}, async (api) => {
 			const path = join(beside, "list.csv");
 			await api.writeOutside(path, "one\n");
-			await api.writeOutside(path, "two\n");
+			// One that has come since the dialog looked is not written over without a yes.
+			await expect(api.writeOutside(path, "two\n")).rejects.toThrow("there already");
+			expect(readFileSync(path, "utf8")).toBe("one\n");
+			await api.writeOutside(path, "two\n", true);
 			expect(readFileSync(path, "utf8")).toBe("two\n");
 			expect((await browse(beside)).entries.map((entry) => entry.name)).toEqual(["list.csv"]);
 			const word = await api.exportDocx({ path: join(beside, "Plan.docx"), title: "Plan", markdown: "# Plan\n\nText.\n" });
 			expect(word.path).toBe(join(beside, "Plan.docx"));
 			expect(readFileSync(word.path).subarray(0, 2).toString()).toBe("PK");
+			await expect(api.exportDocx({ path: word.path, title: "Plan", markdown: "# Plan\n" })).rejects.toThrow("there already");
+			await api.exportDocx({ path: word.path, title: "Plan", markdown: "# Plan\n", replace: true });
 		});
+	});
+
+	test("what is written over there keeps its permissions and its other names, and stays when it is read-only", async () => {
+		await on({}, async (api) => {
+			const path = join(beside, "kept.csv");
+			const other = join(beside, "same.csv");
+			writeFileSync(path, "one\n");
+			chmodSync(path, 0o600);
+			const mode = statSync(path).mode;
+			await api.writeOutside(path, "two\n", true);
+			expect(statSync(path).mode).toBe(mode);
+			linkSync(path, other);
+			await api.writeOutside(path, "three\n", true);
+			expect(readFileSync(other, "utf8")).toBe("three\n");
+			rmSync(other);
+			chmodSync(path, 0o444);
+			await expect(api.writeOutside(path, "four\n", true)).rejects.toThrow("kept.csv is read-only");
+			expect(readFileSync(path, "utf8")).toBe("three\n");
+			chmodSync(path, 0o600);
+			rmSync(path);
+		});
+	});
+
+	test("a link is followed before it is written through: not into an open folder, and not into Git's own", async () => {
+		mkdirSync(join(beside, "repo", ".git"), { recursive: true });
+		symlinkSync(join(project, "docs"), join(beside, "in"), "junction");
+		symlinkSync(join(beside, "repo", ".git"), join(beside, "own"), "junction");
+		await on({}, async (api) => {
+			await expect(api.writeOutside(join(beside, "in", "x.csv"), "x")).rejects.toThrow("leads into an open folder");
+			await expect(api.writeOutside(join(beside, "own", "new", "config"), "x")).rejects.toThrow(".git");
+			expect(existsSync(join(project, "docs", "x.csv"))).toBe(false);
+			expect(existsSync(join(beside, "repo", ".git", "new"))).toBe(false);
+			// And the other way: one in the project that leads out of it is told to be one.
+			symlinkSync(beside, join(project, "src", "out"), "junction");
+			expect((await api.browse(join(project, "src", "out"))).leads).toBe(beside);
+			expect((await api.browse(join(project, "src"))).leads).toBeUndefined();
+			rmSync(join(project, "src", "out"));
+		});
+		rmSync(join(beside, "in"));
+		rmSync(join(beside, "own"));
+		rmSync(join(beside, "repo"), { recursive: true });
 	});
 
 	test("nothing is written into an open folder that way, nor into Git's own", async () => {
@@ -156,7 +221,7 @@ describe("the questions", () => {
 		const view = join(import.meta.dir, "../src/view");
 		const asking = [...new Bun.Glob("**/*.{ts,tsx}").scanSync(view)].flatMap((file) => [...readFileSync(join(view, file), "utf8").matchAll(/\bask\(\s*([`"'][^`"']*)/g)].map((found) => `${file}: ${found[1]!.replace(/\$\{[^}]*\}/g, "")}`));
 		expect(asking.length).toBeGreaterThan(10);
-		expect(asking.filter((question) => /\bpath\b|\bwhere to\b|\b(?:folder|file) to\b/i.test(question))).toEqual([]);
+		expect(asking.filter((question) => /\bpath\b|\bwhere to\b|\b(?:folder|file) to\b|\bexport\b/i.test(question))).toEqual([]);
 	});
 });
 
@@ -285,6 +350,89 @@ describe("the dialog", () => {
 		rmSync(join(project, "docs", "2026"), { recursive: true });
 	});
 
+	test("a file the listing leaves out, or that has come since, is asked about all the same", async () => {
+		const answers = first.answers;
+		// As a folder of six thousand files answers: the first of them, and how many more there are.
+		first.answers = async (method, args) => {
+			const said = await answers(method, args);
+			return method === "browse" ? { ...(said as object), entries: [], more: 4 } : said;
+		};
+		const { pb, picked, settled, enter } = await open({ within, dir: join(project, "docs"), name: "x.md" });
+		await enter("Plan.md");
+		expect(picked).toEqual([]);
+		expect(pb.taken()).toBe(join(project, "docs", "Plan.md"));
+		await pb.accept(true);
+		await settled();
+		expect(picked).toEqual([{ path: join(project, "docs", "Plan.md"), replacing: true }]);
+		// And a file is opened from there by its whole name.
+		const file = await open({ mode: "file", dir: join(project, "docs") });
+		expect(file.pb.quiet()).toBe("4 more are not listed. Type a whole name to go to one.");
+		await file.enter("list 9.csv");
+		expect(file.picked).toEqual([{ path: join(project, "docs", "list 9.csv"), replacing: false }]);
+	});
+
+	test("what is typed while the disk is slow counts, and the dialog says that it waits", async () => {
+		const answers = first.answers;
+		let answer = () => {};
+		const { pb, picked, settled, enter } = await open({ within, name: "a.md" });
+		first.answers = async (method, args) => {
+			if (method === "browse" && String(args[0]).endsWith("notes")) await new Promise<void>((done) => (answer = done));
+			return answers(method, args);
+		};
+		pb.type("docs/notes/first.md");
+		flush();
+		const asked = pb.accept();
+		await new Promise((done) => setTimeout(done, 650));
+		await until(() => (flush(), pb.waiting()));
+		pb.type("second.md");
+		flush();
+		expect([pb.waiting(), pb.busy()]).toEqual([false, false]);
+		answer();
+		await asked;
+		await settled();
+		expect(picked).toEqual([]);
+		expect([pb.typed(), pb.dir()]).toEqual(["second.md", project]);
+		await enter("second.md");
+		expect(picked).toEqual([{ path: join(project, "second.md"), replacing: false }]);
+	});
+
+	test("a folder is gone into by its name in other capitals where the disk takes it for the same", async () => {
+		first.answers = (method, args) => (method === "browse" ? { path: String(args[0]).replace(/docs/i, "Docs"), there: true, entries: /docs/i.test(String(args[0])) ? [] : [{ name: "Docs", path: "C:\\ws\\Docs", kind: "dir" }], more: 0 } : []);
+		const { pb, picked, enter } = await open({ dir: "C:\\ws", name: "a.md", ending: ".md" });
+		await enter("docs");
+		expect(picked).toEqual([]);
+		expect([pb.dir(), pb.typed()]).toEqual(["C:\\ws\\Docs", "a.md"]);
+	});
+
+	test("Escape leaves the folder being named, or the question, before it leaves the dialog", async () => {
+		const { pb, enter } = await open({ within, dir: join(project, "docs"), name: "a.md" });
+		pb.setMaking("2027");
+		flush();
+		expect(pb.stepBack()).toBe(true);
+		flush();
+		expect(pb.making()).toBe(null);
+		await enter("Plan.md");
+		expect(pb.stepBack()).toBe(true);
+		flush();
+		expect([pb.taken(), pb.typed()]).toEqual([null, "Plan.md"]);
+		expect(pb.stepBack()).toBe(false);
+	});
+
+	test("through a folder that is a link out of the project nothing is saved in it, and an export says where it goes", async () => {
+		const answers = first.answers;
+		first.answers = async (method, args) => {
+			const said = (await answers(method, args)) as { path: string };
+			return method === "browse" && String(args[0]).startsWith(join(project, "src")) ? { ...said, leads: beside } : said;
+		};
+		const own = await open({ within, dir: join(project, "src"), name: "a.md" });
+		await own.enter("a.md");
+		expect(own.picked).toEqual([]);
+		expect(own.pb.problem()).toContain("outside lab");
+		const out = await open({ places: within, dir: join(project, "src"), name: "a.csv" });
+		await out.enter("a.csv");
+		expect(out.picked).toEqual([{ path: join(beside, "a.csv"), replacing: false }]);
+	});
+
 	test("why it cannot go here is said here", async () => {
 		const { pb, picked, enter } = await open({ within, dir: join(project, "docs"), problem: (path) => (path.includes(`${sep}docs${sep}`) ? "This folder is read-only." : "") });
 		await enter("a.md");
@@ -357,6 +505,7 @@ describe("the dialog", () => {
 		await openChanged("/ws/src/Demo.ssl");
 		const now = textOf("/ws/src/Demo.ssl");
 		let offered = "";
+		setState((s) => void (s.conflicts["/ws/src/Demo.ssl"] = true));
 		dialogs.ask = (_title, value) => ((offered = value ?? ""), "/ws/src/Copy");
 		expect(await save("/ws/src/Demo.ssl", { as: true })).toBe(true);
 		flush();
@@ -367,6 +516,8 @@ describe("the dialog", () => {
 		expect(state.groups[0]!.active).toBe("/ws/src/Copy.ssl");
 		expect(textOf("/ws/src/Copy.ssl")).toBe(now);
 		expect(dirty("/ws/src/Copy.ssl")).toBeFalsy();
+		// What was wrong between the old file and its edits went with them.
+		expect(state.conflicts["/ws/src/Demo.ssl"]).toBeUndefined();
 		// Its own name again is a plain save, and closing the dialog is nothing at all.
 		typeInto("/ws/src/Copy.ssl", "nMore := 2;\n");
 		flush();
@@ -376,6 +527,51 @@ describe("the dialog", () => {
 		dialogs.ask = () => "/ws/src/Copy.ssl";
 		expect(await save("/ws/src/Copy.ssl", { as: true })).toBe(true);
 		expect(files.written.at(-1)?.text).toStartWith("nMore := 2;\n");
+	});
+
+	test("Save as over a file keeps what was in it, and what differs only in its line ends is saved", async () => {
+		setState((s) => {
+			s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
+		});
+		flush();
+		// Line ends of Windows, and one of the other kind in a cell.
+		files.disk.set("/ws/old.csv", { text: "a,b\r\n1,2\r\n", mtime: 1 });
+		files.disk.set("/ws/list.csv", { text: 'id,note\r\n1,"two\nlines"\r\n', mtime: 1 });
+		await openFile("/ws/list.csv", { keep: true });
+		typeInto("/ws/list.csv", "own ");
+		flush();
+		const kept: string[] = [];
+		first.answers = (method, args) => (method === "sizes" ? { "/ws/old.csv": 10 } : method === "historyKeep" ? (kept.push(`${args[0]}: ${files.disk.get(String(args[0]))?.text}`), true) : undefined);
+		dialogs.ask = () => "/ws/old.csv";
+		dialogs.choose = () => "Overwrite";
+		expect(await save("/ws/list.csv", { as: true })).toBe(true);
+		flush();
+		expect(kept).toEqual(["/ws/old.csv: a,b\r\n1,2\r\n"]);
+		// The state undo comes back to is the one that was saved.
+		const doc = documents.get("/ws/old.csv")!;
+		expect(doc.savedVersion).toBe(doc.model.getAlternativeVersionId());
+	});
+
+	test("a read-only project keeps nobody from exporting: elsewhere in the app, in another open folder in a tab", async () => {
+		const folders = (other: boolean) => {
+			setState((s) => {
+				s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: true }, { path: "/other", name: "other", readOnly: !other }] };
+			});
+			flush();
+		};
+		folders(true);
+		expect(canExportDocx()).toBe(true);
+		let offered = "";
+		dialogs.ask = (_title, value) => ((offered = value ?? ""), null);
+		await exportPlace("Save it", "/ws", "docs/exports/A.docx", { anywhere: false });
+		expect(offered).toBe("/other/A.docx");
+		folders(false);
+		expect(canExportDocx()).toBe(false);
+		const wrote: unknown[] = [];
+		first.answers = (method, args) => (method === "writeOutside" ? (wrote.push(args), true) : undefined);
+		dialogs.ask = () => "/home/lab/list.csv";
+		expect(await saveExportFile("docs/exports/list.csv", "list.csv", "a\n", "text/csv", { desktop: true })).toBe(true);
+		expect(wrote).toEqual([["/home/lab/list.csv", "a\n", false]]);
 	});
 
 	test("an export goes anywhere in the app, and in a tab only in the open folders", async () => {

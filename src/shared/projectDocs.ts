@@ -415,6 +415,25 @@ export function homeOfDecisions(files: readonly Pick<DocFile, "group" | "exists"
 	return { folder: dirName(last.path), last: last.path };
 }
 
+/**
+ * The documents that no other list has, as the Docs panel lists them (ADR 0093): those in a folder under its name, then
+ * those at the top. The decisions of a project that keeps them in a folder of its own are the knowledge base's.
+ */
+export function plainDocs<F extends Pick<DocFile, "group" | "exists" | "kind" | "name" | "path">>(files: readonly F[], all: readonly F[] = files): { folders: { name: string; files: F[] }[]; top: F[]; decisions: F[] } {
+	const home = homeOfDecisions(all)?.folder;
+	const docs = files.filter((file) => file.group === "docs");
+	const decisions = docs.filter((file) => home !== undefined && dirName(file.path) === home);
+	const folders = new Map<string, F[]>();
+	const top: F[] = [];
+	for (const file of docs) {
+		if (decisions.includes(file)) continue;
+		const at = file.name.split(/[\\/]/);
+		if (at.length === 1) top.push(file);
+		else folders.set(at[0]!, [...(folders.get(at[0]!) ?? []), file]);
+	}
+	return { folders: [...folders].map(([name, inside]) => ({ name, files: inside })), top, decisions };
+}
+
 /** The file of a new decision beside those that are there: the next number, as wide as theirs, in small letters where theirs are. */
 export function decisionFile(names: readonly string[], title: string): { name: string; number: number } {
 	const numbers = names.map(decisionNumber).filter(Boolean);
@@ -800,33 +819,3 @@ export function isActiveWorkDoc(
 	return false;
 }
 
-export type DocsExportCapabilities = {
-	canWriteWorkspace: boolean;
-	canReadiness: boolean;
-	canCopyOrPrint: boolean;
-	canExportTextOrHtml: boolean;
-	canExportDocx: boolean;
-	canSetActiveTicket: boolean;
-};
-
-/**
- * Computes which Docs panel read-only, export, and active-ticket actions are
- * enabled given host mode (`inApp` desktop vs browser), Primary folder read-only
- * state, and workspace settings writability (ADR 0056).
- */
-export function docsExportCapabilities(options: {
-	inApp: boolean;
-	primaryReadOnly: boolean;
-	workspaceSettingsReadOnly: boolean;
-	exportTargetReadOnly?: boolean;
-}): DocsExportCapabilities {
-	const exportLocked = options.primaryReadOnly || Boolean(options.exportTargetReadOnly);
-	return {
-		canWriteWorkspace: !options.primaryReadOnly,
-		canReadiness: true,
-		canCopyOrPrint: true,
-		canExportTextOrHtml: !options.inApp || !exportLocked,
-		canExportDocx: !exportLocked,
-		canSetActiveTicket: !options.workspaceSettingsReadOnly,
-	};
-}

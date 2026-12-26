@@ -667,6 +667,15 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		expect(out).toContain("src/SampleFlow.ssl");
 	});
 
+	test("[REQ-18] a data source and a script called by name are found among the files of the folder", async () => {
+		const { planObj } = setupPlanWorkspace();
+		diskFiles.set("/ws/src/DueDates/Holidays.ds", "SELECT DAY FROM HOLIDAYS\n");
+		diskFiles.set("/ws/src/DueDates/SaveDueDates.ssl", ":RETURN .T.;\n");
+		const out = await survey({ ...planObj, goal: "Leave out the days of DueDates.Holidays" });
+		expect(out).toContain("SELECT DAY FROM HOLIDAYS");
+		expect(await readContext([{ procedure: "DueDates.SaveDueDates" }])).toContain('ExecFunction("DueDates.SaveDueDates", {...})');
+	});
+
 	test("[REQ-18][REQ-19][REQ-20][REQ-23][REQ-24][CTR-06][ERR-09] B2: RO workspace blocks refine, writeSpec, answer, startBuild, discardRun & writeTests BEFORE spending LLM turns or writing", async () => {
 		const { planPath } = setupPlanWorkspace({ readOnly: true, built: true });
 		await refine(planPath);

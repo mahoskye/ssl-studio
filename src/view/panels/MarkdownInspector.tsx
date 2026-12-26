@@ -27,7 +27,7 @@ import {
 import { findHeadingLine } from "../../shared/markdownEdit";
 import { docByName, linkedFrom, namedLink, nameFor } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
-import { DOC_FOLDERS, docsExportCapabilities, isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
+import { DOC_FOLDERS, isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import { rowsLine } from "../../shared/registryTickets";
 import { filterSchemaUsageGroups, groupSchemaUsages, type SchemaUsageCategory } from "../../shared/schemaIndex";
 import { tagSearchPattern, workspaceTags } from "../../shared/tags";
@@ -79,7 +79,7 @@ import {
 	generateTestExecutionProtocol,
 	hidesTemplateHeader,
 	isArchivedTicket,
-	isExportTargetReadOnly,
+	canExportDocx,
 	linkDocumentToTicket,
 	linkNonTicketToTicket,
 	linkSchemaDocToSql,
@@ -95,7 +95,7 @@ import {
 	unlinkSchemaDocSql,
 	withTitleFrontMatter,
 } from "../projectDocs";
-import { activePath, canonical, documents, folderForPath, historyChanged, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, save, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { activePath, canonical, documents, folderForPath, historyChanged, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, save, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { createWithText } from "../templater";
 import {
 	chooseDefaultLinksTab,
@@ -1612,37 +1612,19 @@ export function MarkdownInspector() {
 		if (!p) return [];
 		const t = ticket();
 		const me = listed();
-		const docExportCaps = docsExportCapabilities({
-			inApp,
-			primaryReadOnly: isPrimaryReadOnly(),
-			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-			exportTargetReadOnly: isExportTargetReadOnly(),
-		});
-		const caps = docsExportCapabilities({
-			inApp,
-			primaryReadOnly: isPrimaryReadOnly(),
-			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-			exportTargetReadOnly: isExportTargetReadOnly(me?.ticketFolder),
-		});
 		const ticketPacketItems: MenuItem[] = [
-			...(caps.canExportTextOrHtml ? [{ label: `Export ${t} packet (HTML)…`, run: () => void exportTicketPacket(p, t!, "html") }] : []),
-			...(caps.canExportDocx ? [{ label: `Export ${t} packet (Word .docx)…`, run: () => void exportTicketPacket(p, t!, "docx") }] : []),
-			...(caps.canExportTextOrHtml ? [{ label: `Export ${t} packet (Markdown)…`, run: () => void exportTicketPacket(p, t!, "markdown") }] : []),
+			{ label: `Export ${t} packet (HTML)…`, run: () => void exportTicketPacket(p, t!, "html") },
+			...(canExportDocx() ? [{ label: `Export ${t} packet (Word .docx)…`, run: () => void exportTicketPacket(p, t!, "docx") }] : []),
+			{ label: `Export ${t} packet (Markdown)…`, run: () => void exportTicketPacket(p, t!, "markdown") },
 		];
 		const ticketManifestItems: MenuItem[] = [
-			...(caps.canExportTextOrHtml
-				? [
-						{ label: "Deployment manifest (Markdown)…", run: () => void exportDeploymentManifest(p, t!, "markdown") },
-						{ label: "Deployment manifest (CSV)…", run: () => void exportDeploymentManifest(p, t!, "csv") },
-						{ label: "Deployment manifest (HTML)…", run: () => void exportDeploymentManifest(p, t!, "html") },
-					]
-				: []),
-			...(caps.canExportDocx ? [{ label: "Deployment manifest (Word .docx)…", run: () => void exportDeploymentManifest(p, t!, "docx") }] : []),
+			{ label: "Deployment manifest (Markdown)…", run: () => void exportDeploymentManifest(p, t!, "markdown") },
+			{ label: "Deployment manifest (CSV)…", run: () => void exportDeploymentManifest(p, t!, "csv") },
+			{ label: "Deployment manifest (HTML)…", run: () => void exportDeploymentManifest(p, t!, "html") },
+			...(canExportDocx() ? [{ label: "Deployment manifest (Word .docx)…", run: () => void exportDeploymentManifest(p, t!, "docx") }] : []),
 		];
 		const ticketAuditItems: MenuItem[] = [
-			...(docExportCaps.canExportTextOrHtml
-				? [{ label: `Requirements Traceability Matrix (RTM)…`, run: () => void exportRtm(undefined, me ? { tickets: [me] } : undefined) }]
-				: []),
+			{ label: `Requirements Traceability Matrix (RTM)…`, run: () => void exportRtm(undefined, me ? { tickets: [me] } : undefined) },
 			...(!isPrimaryReadOnly()
 				? [{ label: "Generate Test Execution Protocol…", run: () => void generateTestExecutionProtocol(p) }]
 				: []),
@@ -1652,8 +1634,8 @@ export function MarkdownInspector() {
 			{ label: "Copy as Jira / Confluence markup", run: () => void exportDocAs(p, "jira-copy") },
 			"separator",
 			{ label: "Print / Save as PDF…", run: () => void exportDocAs(p, "print") },
-			...(docExportCaps.canExportTextOrHtml ? [{ label: "Export standalone HTML…", run: () => void exportDocAs(p, "html-download") }] : []),
-			...(docExportCaps.canExportDocx ? [{ label: "Export as Word (.docx)…", run: () => void exportDocAs(p, "docx") }] : []),
+			{ label: "Export standalone HTML…", run: () => void exportDocAs(p, "html-download") },
+			...(canExportDocx() ? [{ label: "Export as Word (.docx)…", run: () => void exportDocAs(p, "docx") }] : []),
 			...(!isRead()
 				? [
 						"separator" as const,
@@ -2289,31 +2271,13 @@ export function MarkdownInspector() {
 										const me = listed();
 										const canCreateInPrimary = !isPrimaryReadOnly();
 										const canEditTicket = !isFileReadOnly();
-										const docExportCaps = docsExportCapabilities({
-											inApp,
-											primaryReadOnly: isPrimaryReadOnly(),
-											workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-											exportTargetReadOnly: isExportTargetReadOnly(),
-										});
-										const caps = docsExportCapabilities({
-											inApp,
-											primaryReadOnly: isPrimaryReadOnly(),
-											workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-											exportTargetReadOnly: isExportTargetReadOnly(me?.ticketFolder),
-										});
 										const exportItems: MenuItem[] = [
-											...(caps.canExportTextOrHtml
-												? [
-														{ label: "Deployment manifest (Markdown)…", run: () => void exportDeploymentManifest(p, t, "markdown") },
-														{ label: "Deployment manifest (CSV)…", run: () => void exportDeploymentManifest(p, t, "csv") },
-													]
-												: []),
-											...(caps.canExportDocx ? [{ label: "Deployment manifest (Word .docx)…", run: () => void exportDeploymentManifest(p, t, "docx") }] : []),
-											...(caps.canExportTextOrHtml ? [{ label: "Release packet (HTML)…", run: () => void exportTicketPacket(p, t, "html") }] : []),
-											...(caps.canExportDocx ? [{ label: "Release packet (Word .docx)…", run: () => void exportTicketPacket(p, t, "docx") }] : []),
-											...(docExportCaps.canExportTextOrHtml
-												? [{ label: "Requirements Traceability Matrix (RTM)…", run: () => void exportRtm(undefined, me ? { tickets: [me] } : undefined) }]
-												: []),
+											{ label: "Deployment manifest (Markdown)…", run: () => void exportDeploymentManifest(p, t, "markdown") },
+											{ label: "Deployment manifest (CSV)…", run: () => void exportDeploymentManifest(p, t, "csv") },
+											...(canExportDocx() ? [{ label: "Deployment manifest (Word .docx)…", run: () => void exportDeploymentManifest(p, t, "docx") }] : []),
+											{ label: "Release packet (HTML)…", run: () => void exportTicketPacket(p, t, "html") },
+											...(canExportDocx() ? [{ label: "Release packet (Word .docx)…", run: () => void exportTicketPacket(p, t, "docx") }] : []),
+											{ label: "Requirements Traceability Matrix (RTM)…", run: () => void exportRtm(undefined, me ? { tickets: [me] } : undefined) },
 										];
 										return [
 											...(canCreateInPrimary

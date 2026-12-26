@@ -6,7 +6,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "../src/bun/agent";
-import { attempt, composerSend, decideModel, MINE, NOT_SENT, stepAction, Turns, USE_IT, type StepState } from "../src/view/agent/logic";
+import { attempt, composerSend, decideModel, MINE, stepAction, Turns, USE_IT, waitsWith, type StepState } from "../src/view/agent/logic";
 import { KEEP, LOSE_EDITS, REPLACE, reviewFlow, type Reviewable } from "../src/view/editor/reviewFlow";
 
 const fake = ["bun", join(import.meta.dir, "fake-opencode.ts")];
@@ -122,21 +122,28 @@ describe("choosing a model (item 2)", () => {
 });
 
 describe("Send while the agent is busy (item 4)", () => {
-	test("keeps the draft and says why it was not sent", async () => {
+	test("the question waits for the reply to end, and leaves the box free", async () => {
 		const { agent, events, turns } = make({ FAKE_MODE: "wait" });
 		turns.begin();
 		const asking = agent.ask({ text: "first question", keep: true });
 		await until(() => events.some((e) => e.type === "session.execution.started"));
-		expect(composerSend("  a second question\nover two lines ", turns.busy)).toEqual({ send: null, draft: "  a second question\nover two lines ", why: NOT_SENT });
+		expect(composerSend("  a second question\nover two lines ", turns.busy)).toEqual({ wait: "a second question\nover two lines", draft: "" });
 		await turns.stop();
 		await asking;
 		turns.end();
-		// The reply has ended: the same draft now goes out, and only then is it cleared.
+		// The reply has ended: the same draft now goes out.
 		expect(composerSend("  a second question\nover two lines ", turns.busy)).toEqual({ send: "a second question\nover two lines", draft: "" });
 	});
 
 	test("an empty draft sends nothing and says nothing", () => {
-		expect(composerSend("  \n", false)).toEqual({ send: null, draft: "  \n" });
+		for (const busy of [false, true]) expect(composerSend("  \n", busy)).toEqual({ draft: "  \n" });
+	});
+
+	test("what is added goes with what waits already, and with the open file only when all of it was written about that", () => {
+		const first = { text: "Check the prices", path: "/ws/a.ssl", ticket: "LIMS-1" };
+		expect(waitsWith(null, first)).toBe(first);
+		expect(waitsWith(first, { text: "And the tests", path: "/ws/a.ssl", ticket: "" })).toEqual({ text: "Check the prices\n\nAnd the tests", path: "/ws/a.ssl", ticket: "LIMS-1" });
+		expect(waitsWith(first, { text: "And this", path: "/ws/b.ssl", ticket: "LIMS-2" })).toEqual({ text: "Check the prices\n\nAnd this", path: null, ticket: "LIMS-2" });
 	});
 });
 

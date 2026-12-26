@@ -357,16 +357,18 @@ const {
 	rewriteFileLinksBeforeParse,
 } = await import("../src/view/agent/markdown");
 const { loadKatex } = await import("../src/view/editor/markdownHtml");
-const { CLOSING_WORDS, composeQuestion, newFilesIn, stepAction } = await import("../src/view/agent/logic");
+const { CLOSING_WORDS, composeQuestion, newFilesIn, NOT_SENT, stepAction } = await import("../src/view/agent/logic");
 const {
 	AgentPanel,
 	aggregateReleaseNotesCommits,
 	answeredQuestion,
 	askAbout,
+	askWhenDone,
 	attachFileToAgent,
 	buildExportThreadItems,
 	buildGitDiffSlice,
 	collectGoverningDocsForContext,
+	composerNow,
 	composerSendShortcutLabel,
 	configuredPaidModelFor,
 	currentAgentContext,
@@ -1495,6 +1497,50 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 		const saved = await chooseModel("openrouter/paid-model");
 		expect(prompted).toBe(true);
 		expect(saved).toBe(false);
+	});
+
+	test("[REQ-05][STATE-09] A question that waits is asked when the reply ends, and comes back to the box when it was stopped or failed", async () => {
+		const ws = makeWorkspace({ root: "/ws-next" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.1" };
+		});
+		flush();
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		const asked: string[] = [];
+		let during: (() => void) | null = null;
+		let outcome: AgentReply["outcome"] = "succeeded";
+		rpcHandler = (method, args) => {
+			if (method === "agent" && args[0] === "ask") {
+				asked.push((args[1] as any[])[0].text);
+				const act = during;
+				during = null;
+				act?.();
+				return { sessionID: "sess-next", text: "Done.", outcome };
+			}
+			if (method === "agentThreadsList") return [];
+			return null;
+		};
+		const settled = async () => {
+			for (let i = 0; i < 10; i++) await new Promise((done) => setTimeout(done, 2));
+			flush();
+		};
+		// Two while it works go out as one, with the panel out of sight as well.
+		during = () => (askWhenDone("And the tests?"), askWhenDone("Then the plan."), flush(), expect(composerNow().waiting).toBe("And the tests?\n\nThen the plan."));
+		await askAbout("Change it", false, false);
+		await settled();
+		expect(asked).toHaveLength(2);
+		expect(asked[1]).toContain("And the tests?\n\nThen the plan.");
+		expect(composerNow()).toEqual({ draft: "", waiting: null, notSent: "" });
+		// Not after a reply that failed: it was mostly about that.
+		during = () => askWhenDone("Commit it");
+		outcome = "failed";
+		await askAbout("Change it back", false, false);
+		await settled();
+		expect(asked).toHaveLength(3);
+		expect(composerNow()).toEqual({ draft: "Commit it", waiting: null, notSent: NOT_SENT });
 	});
 
 	test("[Defect-3][Defect-4][REQ-05][STATE-02][STATE-10][REQ-11] askAbout enforces Q5 session drop, Save-As mid-turn retention, Turn-1 model-switch closeSession, and dot-folder Review diff", async () => {
@@ -2960,7 +3006,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 	});
 
 	test("[REQ-21] the agent's tools change the text in the editor, say what the change broke, and leave it to be kept or undone", async () => {
-		const { runEditorTool, changeSaid, changes, keepChanges, undoChanges, lineCounts, restoreChanges, setChanges } = await import("../src/view/agent/editorTools");
+		const { runEditorTool, changeSaid, changes, keepChanges, undoChanges, lineCounts, restoreChanges, setChanges, newTurn, agentDoneWith } = await import("../src/view/agent/editorTools");
 		const { applyText, save } = await import("../src/view/state");
 		const { analyze } = session;
 		const root = "/ws-tools";
@@ -3034,6 +3080,38 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect(files.get(at("src/One.ssl"))).toBe(text);
 			expect(changes.list).toHaveLength(0);
 
+			// What the person puts right while the agent works stays so: it took its own line back over the correction (ADR 0094).
+			newTurn();
+			await edit("x := 1;", "x := 7;");
+			applyText(at("src/One.ssl"), now().replace("x := 7;", "x := Right();"));
+			await save(at("src/One.ssl"));
+			const backAgain = await edit("x := Right();", "x := 7;");
+			expect(backAgain.failed).toBe(true);
+			expect(backAgain.text).toContain("x := Right();");
+			expect(now()).toContain("x := Right();");
+			expect((await runEditorTool({ name: "read", args: { path: "src/One.ssl" } })).text).toContain("Written by the user:\n  x := Right();");
+			// Asked anew, it may.
+			newTurn();
+			expect((await edit("x := Right();", "x := 7;")).failed).toBeUndefined();
+			// A commit of a file it is at work in asks first, and one of other files does not.
+			let commitAsked = "";
+			const chosen = chooseHandler;
+			chooseHandler = (prompt: string) => ((commitAsked = prompt), null);
+			expect(await agentDoneWith([at("src/One.ssl")])).toBe(true);
+			setAgent((s) => void (s.busy = true));
+			flush();
+			expect(await agentDoneWith([at("src/Other.ssl")])).toBe(true);
+			expect(commitAsked).toBe("");
+			expect(await agentDoneWith([at("src/Other.ssl"), at("src/One.ssl")])).toBe(false);
+			expect(commitAsked).toBe("The agent is still at work and may change One.ssl again. Commit it as it is?");
+			setAgent((s) => void (s.busy = false));
+			chooseHandler = (_p, buttons) => buttons[0] ?? null;
+			await undoChanges();
+			flush();
+			chooseHandler = chosen;
+			expect(now()).toBe(text);
+			newTurn();
+
 			versions.length = 0;
 			await edit("x := 1;", "x := 6;");
 			keepChanges();
@@ -3059,6 +3137,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			await save(at("src/One.ssl"));
 			flush();
 
+			newTurn();
 			// A save that fails is told, and made up for by the next edit.
 			refuse = "The disk is full.";
 			expect((await edit("x := 6;", "x := 8;")).text).toContain("not saved");
@@ -3183,7 +3262,17 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			flush();
 
 			// Made, then mended: Undo leaves neither the file nor its tab.
+			// It comes to the front where the agent is asked, and not where somebody writes: in a document, a table, the terminal.
+			const front = () => snapshot(state).groups[0]!.active;
+			const was = front();
+			const at_ = (inAgent: boolean) => ({ closest: (what: string) => (what.includes('data-panel="agent"') ? inAgent : what.includes(".cm-editor")) });
+			(document as any).activeElement = at_(false);
+			await runEditorTool({ name: "create", args: { path: "src/Behind.ssl", text: "n := 1;" } });
+			expect(front()).toBe(was);
+			(document as any).activeElement = at_(true);
 			await runEditorTool({ name: "create", args: { path: "src/New.ssl", text: "n := 1;" } });
+			expect(front()).toBe(at("src/New.ssl"));
+			(document as any).activeElement = null;
 			await edit("src/New.ssl", "n := 1;", "n := 2;");
 			flush();
 			await undoChanges();
@@ -6072,10 +6161,10 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 		expect(typedCommand("Is a / b right?")).toBeNull();
 		// The box is drawn by a browser only: what Send does with a command is held here in the source.
 		const src = readFileSync(resolve(import.meta.dir, "../src/view/agent/Agent.tsx"), "utf8");
-		const send = src.slice(src.indexOf("	const send = () => {"), src.indexOf("	const pickModel ="));
-		expect(send).toContain("command ? await applySlashCommand(command.item, command.args) : result.send!");
-		expect(send).toContain("askAbout(asks,");
-		expect(send).toContain("{ shown: result.send! }");
+		const send = src.slice(src.indexOf("	const askNow = (next: Waiting) => {"), src.indexOf("	const pickModel ="));
+		expect(send).toContain("command ? await applySlashCommand(command.item, command.args) : next.text");
+		expect(send).toContain("askWith(next, asks)");
+		expect(src).toContain("{ shown: next.text }");
 		const asked: any[] = [];
 		rpcHandler = (method, args) => {
 			if (method === "catalogFiles") return ["/ws-command/src/Lots/Expiry.ssl"];

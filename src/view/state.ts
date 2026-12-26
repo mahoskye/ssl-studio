@@ -3907,6 +3907,9 @@ export async function save(
 		}
 		const version = doc.model.getAlternativeVersionId();
 		const text = named ? tableTextToWrite(path, doc.model.getValue(), doc.savedText) : doc.model.getValue();
+		// What is written over is kept as any other overwriting here keeps it.
+		if (onDisk) await backend.historyKeep(target).catch(() => {});
+		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
 		const created = await guarded(() => backend.write(target, text, true, doc.encoding));
 		if (!created) return false;
 		if (!named) savedIn = dirName(target);
@@ -3937,6 +3940,8 @@ export async function save(
 			realDoc = existing;
 		} else {
 			realDoc = attach(target, currentText, { text, mtime: created.mtime });
+			// The editor's text may differ from the file's in its line ends alone, and is saved all the same.
+			realDoc.savedVersion = stillDirty ? -1 : realDoc.model.getAlternativeVersionId();
 			realDoc.encoding = created.encoding ?? doc.encoding ?? "utf-8";
 		}
 		setState((s) => {
@@ -3952,6 +3957,7 @@ export async function save(
 			}
 			delete s.dirty[path];
 			s.dirty[target] = stillDirty;
+			delete s.conflicts[path];
 			delete s.conflicts[target];
 			s.treeVersion += 1;
 			if (wasBinary) s.kindVersion += 1;
@@ -4398,8 +4404,12 @@ export async function changingOnDisk<T>(path: string, change: () => Promise<T>):
 /** How long a file must be away before it is said to be gone, in milliseconds. */
 const GONE_AFTER = 400;
 
-/** A file was changed on disk by something other than a save here: the tree, the language server and an open copy follow. */
-export async function fileChangedOnDisk(changed: string, options?: { deferTree?: boolean }) {
+/**
+ * A file was changed on disk by something other than a save here: the tree, the language server and an open copy follow.
+ * With each new version of the tree the documents are read through for their links, so many files in a row are one: the
+ * watcher's come together (`deferTree`), and who goes through a list tells the tree itself at its end (`treeAfter`).
+ */
+export async function fileChangedOnDisk(changed: string, options?: { deferTree?: boolean; treeAfter?: boolean }) {
 	const path = canonical(changed);
 	if (awaited.has(path)) return;
 	const startEpoch = workspaceResetEpoch();
@@ -4407,7 +4417,7 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 	invalidateImageCache(path);
 	if (options?.deferTree) {
 		scheduleWatcherTreeRefresh(startRoot, startEpoch);
-	} else {
+	} else if (!options?.treeAfter) {
 		cancelWatcherTreeRefresh();
 		setState((s) => {
 			s.treeVersion += 1;

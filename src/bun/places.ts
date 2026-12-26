@@ -3,10 +3,11 @@
 //
 // Everything here waits on the disk without holding this process up: a drive of the network may take seconds.
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, chmod, mkdir, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, posix, win32 } from "node:path";
-import type { Browsed, BrowsePlace } from "../shared/protocol";
+import { basename, isAbsolute, join, posix, resolve, win32 } from "node:path";
+import type { Browsed, BrowseEntry, BrowsePlace } from "../shared/protocol";
 import { saveReplacing } from "./atomic";
 
 /** More than this and a folder is not read through by eye: the rest is counted, and typing a name still finds it. */
@@ -39,7 +40,8 @@ async function ownFolders(home: string, platform: NodeJS.Platform, env: NodeJS.P
 		const said = await readFile(join(env.XDG_CONFIG_HOME && isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : join(home, ".config"), "user-dirs.dirs"), "utf8").catch(() => "");
 		return usual.map((name) => {
 			const at = new RegExp(`^XDG_${name === "Downloads" ? "DOWNLOAD" : name.toUpperCase()}_DIR="(.*)"`, "m").exec(said)?.[1];
-			return at ? at.replace(/^\$HOME(?=\/|$)/, home) : join(home, name);
+			// "$HOME/" is how a person without such a folder says so: it is home then, however it ends.
+			return at ? resolve(at.replace(/^\$HOME(?=\/|$)/, home)) : join(home, name);
 		});
 	}
 	// OneDrive takes the desktop and the documents over, and leaves the old folders behind, often empty.
@@ -67,19 +69,32 @@ export async function browse(dir: string | undefined, home = homedir(), platform
 	const paths = platform === "win32" ? win32 : posix;
 	// "\folder" stands on whichever drive this process was started on, which nobody can see.
 	if (!paths.isAbsolute(said) || (platform === "win32" && /^[\\/](?![\\/])/.test(said))) throw new Error(`${said} is not a whole path.`);
-	const at = paths.resolve(said);
+	const at = await asNamed(paths.resolve(said));
 	const found = await stat(at).catch((e: any) => {
 		if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return null;
 		throw new Error(refused(at, e));
 	});
 	if (!found) return { path: at, there: false, entries: [], more: 0 };
-	if (!found.isDirectory()) return { path: paths.dirname(at), there: true, file: paths.basename(at), ...(await inside(paths.dirname(at), paths, platform)) };
-	return { path: at, there: true, ...(await inside(at, paths, platform)) };
+	if (!found.isDirectory()) {
+		return { path: paths.dirname(at), there: true, file: paths.basename(at), ...listed(await inside(paths.dirname(at), paths, platform)) };
+	}
+	return { path: at, there: true, ...listed(await inside(at, paths, platform)) };
 }
+
+/**
+ * A path in the capitals the disk has it in: Windows and macOS find a file whatever the capitals, and one opened by two
+ * spellings is two files to everything that goes by the path. One that leads through a link is left as it was asked for.
+ */
+async function asNamed(at: string): Promise<string> {
+	const real = await realpath(at).catch(() => at);
+	return real.toLowerCase() === at.toLowerCase() ? real : at;
+}
+
+const listed = (all: BrowseEntry[]): Pick<Browsed, "entries" | "more"> => ({ entries: all.slice(0, MOST), more: Math.max(0, all.length - MOST) });
 
 const refused = (path: string, e: any) => (e?.code === "EACCES" || e?.code === "EPERM" ? `You are not allowed to look into ${path}.` : `${path} cannot be read: ${e?.message ?? e}`);
 
-async function inside(at: string, paths: typeof posix, platform: NodeJS.Platform): Promise<Pick<Browsed, "entries" | "more">> {
+async function inside(at: string, paths: typeof posix, platform: NodeJS.Platform): Promise<BrowseEntry[]> {
 	const found = await readdir(at, { withFileTypes: true }).catch((e: any) => {
 		throw new Error(refused(at, e));
 	});
@@ -92,22 +107,57 @@ async function inside(at: string, paths: typeof posix, platform: NodeJS.Platform
 		}),
 	);
 	all.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) : a.kind === "dir" ? -1 : 1));
-	return { entries: all.slice(0, MOST), more: Math.max(0, all.length - MOST) };
+	return all;
 }
 
 /** Fails when it is there already, as the dialog says then. */
 export const newFolderOutside = (path: string) => mkdir(path);
 
-/** Writes a file where the person said, outside any folder that is open. Whole or not at all, as a save is. */
-export async function writeOutside(path: string, data: string | Uint8Array): Promise<void> {
+/** Where a path leads once every link on the way is followed, the part of it that is not there yet left as it is. */
+export async function leadsTo(path: string): Promise<string> {
 	const paths = process.platform === "win32" ? win32 : posix;
-	await mkdir(paths.dirname(path), { recursive: true });
-	if (await isFolder(path)) throw new Error(`${path} is a folder.`);
-	// Through a link, to the file it leads to: the link stays one.
-	const target = await realpath(path).catch(() => path);
-	const temp = `${target}.${randomUUID()}.tmp`;
+	const rest: string[] = [];
+	for (let at = path; ; at = paths.dirname(at)) {
+		const real = await realpath(at).catch(() => null);
+		if (real) return paths.join(real, ...rest);
+		if (paths.dirname(at) === at) return path;
+		rest.unshift(paths.basename(at));
+	}
+}
+
+/**
+ * Writes a file where the person said, outside any folder that is open, as carefully as one in the project is saved:
+ * whole or not at all, not over a file that is read-only, with the permissions the old one had, and under every name it
+ * has. `replace` is their yes to what is there; without it a file that has come since is left alone.
+ */
+export async function writeOutside(path: string, data: string | Uint8Array, replace: boolean): Promise<void> {
+	const paths = process.platform === "win32" ? win32 : posix;
+	const target = await leadsTo(path);
+	const name = paths.basename(path);
+	const old = await stat(target).catch(() => null);
+	if (old?.isDirectory()) throw new Error(`${path} is a folder.`);
+	if (old && !replace) throw new Error(`${name} is there already, and was left as it is. Save again to be asked about it.`);
+	if (old) {
+		await access(target, constants.W_OK).catch(() => {
+			throw new Error(`${name} is read-only: it is not written over from here. Make the file writable, then save again.`);
+		});
+	}
+	if (old && old.nlink > 1) {
+		// A new file in its place would leave its other names with the old text.
+		const file = await open(target, "r+");
+		try {
+			await file.truncate(0);
+			await file.writeFile(data);
+		} finally {
+			await file.close();
+		}
+		return;
+	}
+	await mkdir(paths.dirname(target), { recursive: true });
+	const temp = paths.join(paths.dirname(target), `.${randomUUID()}.tmp`);
 	try {
-		await writeFile(temp, data);
+		await writeFile(temp, data, { flag: "wx" });
+		if (old) await chmod(temp, old.mode & 0o7777).catch(() => {});
 		await saveReplacing(temp, target);
 	} finally {
 		await rm(temp, { force: true }).catch(() => {});

@@ -33,21 +33,32 @@ simple file dialog for how it looks and is typed in.
 - **The name box has the keyboard.** It takes a name, a path from the folder
   shown, or a whole path, also from `~`. The arrow keys go to the folders. In a
   dialog that opens something, letters look for a name in the folder shown.
+  `Escape` first leaves what was begun last: the name of a new folder, or the
+  question about a file that is there.
 - **A file that is there is asked about in the dialog.** A "no" leaves the
-  dialog and the name as they were. `Enter` is no "yes".
+  dialog and the name as they were. `Enter` is no "yes". The disk is asked once
+  more at the moment of saving, and nothing is written over without that "yes":
+  a file that has come since then is left as it is, and the app says so. What
+  "Save as…" writes over is kept in Local History.
 - **A folder that is not there is shown as that first.** The next `Enter`
   makes it. "New folder" makes one here.
 - **What belongs in the project stays in it.** A script, a note or a list of
   files can only be saved in an open folder, and the dialog says so. Read-only
   folders are refused there as well.
 - **An export goes anywhere in the desktop app:** Word, HTML, CSV, a table. It
-  is written whole or not at all, and never into Git's own folder. A browser
-  tab writes only in the open folders, or gives the file to the browser's
-  downloads.
+  is written whole or not at all, and never into Git's own folder. A read-only
+  file is refused, a link is followed, and one that leads into an open folder
+  counts as a place in that folder. A browser tab writes only in the open
+  folders, or gives the file to the browser's downloads.
+- **A read-only project can be exported from.** The dialog begins in an open
+  folder that can be written, or in the home folder. Only a Word document from
+  a browser tab needs such a folder.
 - **"Save as…" (`Ctrl+Shift+S`) is new.** The open text goes under another
   name, with what was not saved yet, and that file is open from then on. The
   one it came from stays as it was saved last.
-- **The settings that hold a path have a "Browse…" button.**
+- **The settings that hold a path have a "Browse…" button.** It shows the app's
+  own dialog on every system, also in the desktop app: a setting may name a
+  program or a folder, and the box takes a typed path as well.
 
 ## Alternatives considered
 

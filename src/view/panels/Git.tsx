@@ -8,8 +8,8 @@ import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
-import { lastCommitProblem, remoteDue } from "../../shared/gitRemote";
-import { amendProblem, branchLabel, changeLetter, changeWord, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED_NOT_STAGED, stagedOf, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
+import { canFetch, lastCommitProblem, remoteDue } from "../../shared/gitRemote";
+import { amendProblem, branchLabel, branchName, changeLetter, changeWord, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED_NOT_STAGED, stagedOf, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
@@ -21,7 +21,7 @@ import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
 import { openComparison } from "../editor/Review";
 import { FileMark } from "../FileMark";
-import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, openConflict, refreshGit, remoteStepOf, repoForPath, savedForCommit, showChange, stage, takeSide, unstage } from "../git";
+import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, openConflict, refreshGit, remoteStepOf, repoForPath, savedForCommit, showChange, stage, takeEverywhere, takeSide, unstage } from "../git";
 import { recall, remember } from "../graph/canvas";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
@@ -985,6 +985,8 @@ export function GitPanel() {
 		else if (action === UNSTAGE) await unstage([file], repoRoot || currentRepoRoot() || undefined);
 		else if (action === GIT_ACTIONS.acceptCurrent) await takeSide(file, "current");
 		else if (action === GIT_ACTIONS.acceptIncoming) await takeSide(file, "incoming");
+		else if (action === GIT_ACTIONS.acceptAllCurrent) await takeEverywhere(file.path, "current");
+		else if (action === GIT_ACTIONS.acceptAllIncoming) await takeEverywhere(file.path, "incoming");
 		else if (action === STASH) await runGitStashFiles([file.path], repoRoot || currentRepoRoot() || undefined);
 		else if (action === DISCARD || action === TRASH) await discard(file);
 		else if (action === COPY_PATH || action === COPY_RELATIVE || action === COPY_NAME) {
@@ -1048,9 +1050,16 @@ export function GitPanel() {
 		await stageThem();
 		return true;
 	};
+	/** The files a commit would take now: the staged ones, or all of them where none is. */
+	const agentIsDone = async (status: GitStatus | null | undefined): Promise<boolean> => {
+		if (!status) return true;
+		const files = stagedOf(status).length ? stagedOf(status) : unstagedOf(status);
+		return (await import("../agent/editorTools")).agentDoneWith(files.map((file) => file.path));
+	};
 	const make = async () => {
 		const asked = gitWorkspaceIdentity();
 		if (currentStatus() && !repoReadOnly() && message().trim() && !(await savedForCommit(currentRepoRoot() || undefined))) return;
+		if (message().trim() && !(await agentIsDone(currentStatus()))) return;
 		if (!(await mayCommit(problem(), message(), currentStatus(), stageAll))) return;
 		// Staged for this commit just now, or asked about: what stands in its way by now is said.
 		if (gitWorkspaceIdentity() !== asked) return;
@@ -1117,6 +1126,7 @@ export function GitPanel() {
 		if (!ro && submitted.trim()) {
 			if (!(await savedForCommit(repo.root))) return;
 			repo = gitRepos()?.find((each) => canonical(each.root) === rk) ?? repo;
+			if (!(await agentIsDone(repo.status))) return;
 		}
 		const prob = ro
 			? "This workspace folder is read-only"
@@ -1856,6 +1866,11 @@ export function GitPanel() {
 			const cur = st();
 			return cur ? branchLabel(cur) : "";
 		};
+		/** Where a button beside it says what is due, the branch does not say it again. */
+		const rBranchShort = () => {
+			const cur = st();
+			return cur && remoteDue(cur) ? branchName(cur) : rBranchText();
+		};
 		const rStaged = () => {
 			const cur = st();
 			return cur ? stagedOf(cur) : [];
@@ -1969,7 +1984,7 @@ export function GitPanel() {
 								onClick={() => !isRo() && void runGitSwitchBranch(props.repo.root)}
 							>
 								<Icon name="git-branch" />
-								<span>{rBranchText()}</span>
+								<span>{rBranchShort()}</span>
 							</button>
 							<Show when={!isRo()}>
 								<RemoteDue root={props.repo.root} status={st()} name={props.repo.name} />
@@ -2535,6 +2550,10 @@ export function GitPanel() {
 								<span class="git-count-pill" title={olderCommits() ? "There are older commits than these" : undefined}>{`${recentCommits()?.length ?? 0}${olderCommits() ? "+" : ""}`}</span>
 							</Show>
 						</button>
+						{/* The way to a colleague's work, in sight also when nothing is due beside the branch. */}
+						<Show when={canFetch(currentStatus(), repoReadOnly())}>
+							<IconButton label="Fetch" title={`Fetch: ask ${currentStatus()?.upstream} what is new, without changing any file`} icon="repo-fetch" onClick={() => !remoteStepOf(currentRepoRoot()) && void runGitRemote("fetch", currentRepoRoot())} />
+						</Show>
 					</div>
 					<Show when={graphOpen()}>
 						<div class="git-accordion-body">

@@ -62,8 +62,12 @@ export function lastCommitProblem(last: LastCommit | null, step: "amend" | "undo
 }
 
 /** What the branch bar offers beside the branch: one step, the one that is due. "" when there is none. */
-export function remoteDue(status: { initial: boolean; detached: boolean; upstream?: string; ahead: number; behind: number; remotes?: number }): "" | "publish" | "pull" | "push" {
-	if (status.initial || status.detached) return "";
+export function remoteDue(status: { initial: boolean; detached: boolean; upstream?: string; ahead: number; behind: number; remotes?: number; merging?: string }): "" | "publish" | "pull" | "push" {
+	// What was pulled counts as behind until the merge is committed, and a second pull would be refused.
+	if (status.initial || status.detached || status.merging !== undefined) return "";
 	if (!status.upstream) return status.remotes ? "publish" : "";
 	return status.behind ? "pull" : status.ahead ? "push" : "";
 }
+
+/** Whether there is a colleague's work to ask for: also when nothing is due, which is when nobody knows of it. */
+export const canFetch = (status: { upstream?: string } | null | undefined, readOnly: boolean) => Boolean(status?.upstream) && !readOnly;

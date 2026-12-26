@@ -53,13 +53,12 @@ import {
 import { checkTables, cellText, shownLength } from "../src/shared/docTables";
 import { addToFrontMatterList, frontMatter, frontMatterRefusal, one, withFrontMatter } from "../src/shared/frontMatter";
 import { mergeManifest } from "../src/shared/manifest";
-import { DESKTOP_EXPORT_MENU_COMMANDS, MUTATING_MENU_COMMANDS, PRIMARY_MUTATING_MENU_COMMANDS } from "../src/shared/menuBar";
+import { MUTATING_MENU_COMMANDS, PRIMARY_MUTATING_MENU_COMMANDS } from "../src/shared/menuBar";
 import {
 	CATALOG_FILES_MAX,
 	catalogItems,
 	docKindOf,
 	docMatches,
-	docsExportCapabilities,
 	isActiveWorkDoc,
 	isCatalog,
 	projectDocLabel,
@@ -287,33 +286,6 @@ describe("1. Red→Green Ratchets (Backend & Shared: B1, B3, B4, Q1, Q2)", () =>
 
 		expect(isActiveWorkDoc(doc({ path: "/ws/schema/interfaces/hl7.md", name: "interfaces/hl7.md", group: "schema", kind: "interfaces", status: "draft" }))).toBe(true);
 		expect(isActiveWorkDoc(doc({ path: "/ws/docs/knowledge/decisions/0002-b.md", name: "decisions/0002-b.md", group: "knowledge", kind: "decisions", status: "waiting" }))).toBe(true);
-	});
-
-	test("Q2 [ERR-02][CTR-06][REQ-08][REQ-20][REQ-21]: docsExportCapabilities gates desktop writes, docx, and activeTicket accurately under RO Primary", () => {
-		expect(docsExportCapabilities({ inApp: true, primaryReadOnly: true, workspaceSettingsReadOnly: true })).toEqual({
-			canWriteWorkspace: false,
-			canReadiness: true,
-			canCopyOrPrint: true,
-			canExportTextOrHtml: false,
-			canExportDocx: false,
-			canSetActiveTicket: false,
-		});
-		expect(docsExportCapabilities({ inApp: true, primaryReadOnly: true, workspaceSettingsReadOnly: false })).toEqual({
-			canWriteWorkspace: false,
-			canReadiness: true,
-			canCopyOrPrint: true,
-			canExportTextOrHtml: false,
-			canExportDocx: false,
-			canSetActiveTicket: true,
-		});
-		expect(docsExportCapabilities({ inApp: false, primaryReadOnly: true, workspaceSettingsReadOnly: true })).toEqual({
-			canWriteWorkspace: false,
-			canReadiness: true,
-			canCopyOrPrint: true,
-			canExportTextOrHtml: true,
-			canExportDocx: false,
-			canSetActiveTicket: false,
-		});
 	});
 });
 
@@ -1348,39 +1320,7 @@ describe("10. Cycle 2 Backend Nested-RO, Multi-Root & Capability Ratchets", () =
 		}
 	});
 
-	test("C2-D4 & C2-D5 [ERR-02][CTR-06][REQ-20][REQ-21]: docsExportCapabilities honors nested exportTargetReadOnly and menuBar exports Working Docs RO command sets", () => {
-		// Writable Primary + nested RO docs/exports: desktop blocks both text/HTML & docx; browser allows Blob text/HTML but blocks docx
-		expect(
-			docsExportCapabilities({
-				inApp: true,
-				primaryReadOnly: false,
-				workspaceSettingsReadOnly: false,
-				exportTargetReadOnly: true,
-			}),
-		).toEqual({
-			canWriteWorkspace: true,
-			canReadiness: true,
-			canCopyOrPrint: true,
-			canExportTextOrHtml: false,
-			canExportDocx: false,
-			canSetActiveTicket: true,
-		});
-		expect(
-			docsExportCapabilities({
-				inApp: false,
-				primaryReadOnly: false,
-				workspaceSettingsReadOnly: false,
-				exportTargetReadOnly: true,
-			}),
-		).toEqual({
-			canWriteWorkspace: true,
-			canReadiness: true,
-			canCopyOrPrint: true,
-			canExportTextOrHtml: true,
-			canExportDocx: false,
-			canSetActiveTicket: true,
-		});
-
+	test("C2-D4 & C2-D5 [ERR-02][CTR-06][REQ-20][REQ-21]: menuBar exports Working Docs RO command sets", () => {
 		// Shared MenuBar Working Docs RO command sets (C2-D5 & C2-P2-2)
 		for (const id of ["set-doc-status", "record-doc-approval", "link-doc-to-ticket"]) {
 			expect(MUTATING_MENU_COMMANDS.has(id), `MUTATING_MENU_COMMANDS includes ${id}`).toBe(true);
@@ -1410,9 +1350,6 @@ describe("10. Cycle 2 Backend Nested-RO, Multi-Root & Capability Ratchets", () =
 			"export-docx",
 		]) {
 			expect(PRIMARY_MUTATING_MENU_COMMANDS.has(id), `PRIMARY_MUTATING_MENU_COMMANDS includes ${id}`).toBe(true);
-		}
-		for (const id of ["export-doc-html", "export-ticket-packet", "export-deployment-manifest", "export-release-bundle", "export-rtm"]) {
-			expect(DESKTOP_EXPORT_MENU_COMMANDS.has(id), `DESKTOP_EXPORT_MENU_COMMANDS includes ${id}`).toBe(true);
 		}
 	});
 

@@ -150,7 +150,7 @@ Lifecycle states (`STATE-*`) and failure/recovery paths (`ERR-*`).
 | `STATE-09` | Trash w/ dirty tab | Keep dirty tab | Closes clean tabs, notifies dirty tab stays open (`save to put back`); `heldFromBefore` guards path. |
 | `STATE-10` | Concurrent I/O | Serialized order | `Serial` + `heldAcrossPaths` + `linked` finish without mixed bytes, lost saves, or deadlock. |
 | `ERR-01` | Path escape / loop | Reject `outside` | Blocks `..`, sibling prefix, outside/dangling symlinks & loops (`>40`) before disk access. |
-| `ERR-02` | Invalid name | Inline toast err | Rejects empty, `.`, `..`, empty slash segments, control/NUL chars & `*.ssl-studio-tmp`. |
+| `ERR-02` | Invalid name | Said in the box | Not empty, `.`, control/NUL chars or `*.ssl-studio-tmp`; `..` only inside the open folder. |
 | `ERR-03` | Target exists | Reject `already` | Blocks overwrite of file, dir, or dangling link; allows same-inode case-only rename only. |
 | `ERR-04` | Self / descendant | Refuse move/copy | Blocks moving/copying dir into itself/descendant (incl. symlink) & moving to current parent. |
 | `ERR-05` | Read-only target | Refuse write | Blocks OS read-only file (`W_OK`), unwritable dir (names file+dir, not tmp) & IDE RO folder. |
@@ -196,6 +196,11 @@ Append-only log of changes from the initial living spec.
 | `2026-12-25` | Open editors | Sign at wrong end | A folder that begins with `_` or `.` is shown as it is written. |
 | `2026-12-25` | Keyboard comes in | On the first row | It lands on the file that is open. |
 | `2026-12-25` | Every row | `Ctrl+A` did nothing | `Ctrl+A` chooses all that is shown (ADR 0084). |
+| `2026-12-26` | Old name in calls | Nothing said | After a rename or a move, calls with the old name are found and shown (ADR 0093). |
+| `2026-12-26` | Name box | Shut with an error | It stays open, says why, and keeps what was typed. A name may lead upwards in the project. |
+| `2026-12-26` | Drag | To rows in sight | The list goes on at its edges, and a folder that is waited on opens. |
+| `2026-12-26` | Size badge | On every file | It is for scripts: the house limit says nothing about a log or a price list. |
+| `2026-12-26` | Save as… | Not there | A copy under another name, in a place that is browsed for (ADR 0092). |
 
 ---
 

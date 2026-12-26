@@ -4,12 +4,14 @@
 // undo it in all the files, and so does this.
 import type { monaco } from "./editor/monaco";
 import type { Renamed } from "./lsp/session";
-import { baseName } from "../shared/paths";
+import { callsLeft, CODE_FILE, scriptCallName, type Moved } from "../shared/callPath";
+import { baseName, isInside } from "../shared/paths";
+import { searchPattern } from "../shared/searchPattern";
 import { backend } from "./backend";
 import { choose } from "./dialogs";
 import { sslCommentSpans } from "./editor/textmate";
 import { snapshot } from "solid-js";
-import { dismiss, documents, isPathReadOnly, isUnsaved, notify, saidNow, saveAll, state } from "./state";
+import { canonical, dismiss, documents, isPathReadOnly, isUnsaved, notify, relativeInWorkspace, saidNow, saveAll, state, workspaceResetEpoch } from "./state";
 
 type Changed = {
 	path: string;
@@ -214,6 +216,38 @@ export function followRename({ files: given, from, to, said }: Renamed, say: () 
 			if (doc.savedVersion === savedBefore) changed = changed.filter((other) => other !== each);
 		});
 	}
+}
+
+/**
+ * Says where scripts and data sources that were moved or renamed are still called by the name they had. A call is a text
+ * in SSL: nothing is wrong with it until it runs. Search has both names then, and what is replaced is gone through there.
+ */
+export async function sayCallsLeft(pairs: readonly Moved[]) {
+	const { workspace, project } = snapshot(state);
+	if (!workspace) return;
+	const epoch = workspaceResetEpoch();
+	const called = (path: string) => scriptCallName(relativeInWorkspace(path, workspace), project?.code ?? "");
+	const moved: Moved[] = pairs.filter(({ from }) => CODE_FILE.test(from)).map(({ from, to }) => ({ from: called(from), to: called(to) }));
+	const folders = pairs.filter(({ from }) => !CODE_FILE.test(from));
+	if (folders.length)
+		for (const path of (await backend.files().catch(() => null)) ?? [])
+			for (const { from, to } of folders) if (CODE_FILE.test(path) && isInside(to, path)) moved.push({ from: called(from + path.slice(to.length)), to: called(path) });
+	const left = callsLeft(moved);
+	if (!left) return;
+	const how = { regex: left.regex, wholeWord: true };
+	const word = searchPattern(left.query, how);
+	const open = new Map([...documents.values()].filter((doc) => isUnsaved(doc.path)).map((doc) => [canonical(doc.path), doc.model.getValue()]));
+	const saved = (await backend.search(left.query, how).catch(() => [])).map((hit) => canonical(hit.path));
+	if (epoch !== workspaceResetEpoch()) return;
+	const files = new Set(saved.filter((path) => !open.has(path)));
+	for (const [path, text] of open) if (((word.lastIndex = 0), word.test(text))) files.add(path);
+	if (!files.size) return;
+	const one = moved.length === 1;
+	notify(
+		`${one ? `“${moved[0]!.from}”` : "The old names"} ${one ? "is" : "are"} still written in ${files.size === 1 ? baseName([...files][0]!) : `${files.size} files`}.${left.replacement === undefined ? "" : one ? ` It is “${moved[0]!.to}” now.` : ""}`,
+		"info",
+		{ label: left.replacement === undefined ? "Show" : "Replace…", run: () => void import("./panels/Search").then(({ searchFor }) => searchFor(left.query, { ...how, ...(left.replacement === undefined ? {} : { replacement: left.replacement }) })) },
+	);
 }
 
 /** Every place that has a name, whole, in Search: from there they are gone through, or replaced. */

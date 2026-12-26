@@ -17,7 +17,7 @@ import { activeLiveEditor, isInMarkdownTextEditor, saveMarkdownSyncAnchor } from
 import { linkWritten } from "../shared/docLinks";
 import { folderParts } from "../shared/docSections";
 import { canFormatNonSsl } from "../shared/format";
-import { docsExportCapabilities, isCatalog, registryTitle, toneOf } from "../shared/projectDocs";
+import { isCatalog, registryTitle, toneOf } from "../shared/projectDocs";
 import { generateMermaidErDiagram, parseCreateTables, type SqlTableDef } from "../shared/sqlSchema";
 import { textOrWhy, unreadFilesSaid, type UnreadFile } from "../shared/tablePower";
 import { workspaceTags } from "../shared/tags";
@@ -25,7 +25,7 @@ import { shouldTerminalAllowShellCommand } from "../shared/terminal";
 import { docsGoverningFile } from "../shared/workContext";
 import { headingWikiLinkForDoc } from "./editor/markdownHtml";
 import { runMonacoMarkdownAction } from "./editor/markdownKeys";
-import { backend, fileExists, inApp } from "./backend";
+import { backend, fileExists } from "./backend";
 import { linksTo } from "./linksTo";
 import { monaco } from "./editor/monaco";
 import { applyTextEdits } from "./lsp/edits";
@@ -67,7 +67,7 @@ import {
 	importLegacyDoc,
 	importTickets,
 	isArchivedTicket,
-	isExportTargetReadOnly,
+	canExportDocx,
 	linkDocumentToTicket,
 	linkNonTicketToTicket,
 	newKnowledge,
@@ -706,6 +706,8 @@ export const commands: Command[] = [
 	{ id: "git-unstage-selected", label: "Git: Unstage Selected Ranges", detail: "Take the selected lines of a staged change, or the one the cursor is in, out of the next commit", run: () => void stagePartCommand(true) },
 	{ id: "git-next-conflict", label: "Git: Next Conflict", detail: "Go to the next place in this file where a merge left both sides", run: () => void goToConflictCommand() },
 	{ id: "git-previous-conflict", label: "Git: Previous Conflict", detail: "Go to the one before", run: () => void goToConflictCommand(true) },
+	{ id: "git-accept-all-current", label: "Git: Accept All Current", detail: "In every conflict of this file, keep what is here", run: () => void acceptAllCommand("current") },
+	{ id: "git-accept-all-incoming", label: "Git: Accept All Incoming", detail: "In every conflict of this file, take what comes in", run: () => void acceptAllCommand("incoming") },
 	{ id: "git-fetch", label: "Git: Fetch", detail: "Ask the remote what is new, without changing any file", run: () => void gitRemoteForRepo("fetch") },
 	{ id: "git-pull", label: "Git: Pull", detail: "Bring in what the branch on the remote has", run: () => void gitRemoteForRepo("pull") },
 	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote", run: () => void gitRemoteForRepo("push") },
@@ -727,29 +729,15 @@ export const commands: Command[] = [
 		const startEpoch = workspaceResetEpoch();
 		const key = ticketAtHand();
 		const ticketDoc = key ? docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase()) : undefined;
-		const caps = docsExportCapabilities({
-			inApp,
-			primaryReadOnly: isPrimaryReadOnly(),
-			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-			exportTargetReadOnly: isExportTargetReadOnly(ticketDoc?.ticketFolder),
-		});
-		if (!caps.canExportTextOrHtml && !caps.canExportDocx) {
-			return notify(
-				isPrimaryReadOnly()
-					? "Cannot save Release Packet exports inside a read-only Primary folder."
-					: "Cannot save Release Packet exports inside a read-only export folder.",
-				"error",
-			);
-		}
 		if (!key) return notify("Open or activate a ticket first.");
 		if (!ticketDoc) return notify(`Ticket ${key} was not found.`, "error");
 		const fmt = await quickPick<"html" | "docx" | "markdown">({
 			title: `Export release packet for ${key}`,
 			placeholder: "Choose export format…",
 			items: [
-				...(caps.canExportTextOrHtml ? [{ label: "HTML (.html)", value: "html" as const, detail: "Standalone printable webpage", icon: "file" as const }] : []),
-				...(caps.canExportDocx ? [{ label: "Word (.docx)", value: "docx" as const, detail: "Microsoft Word document", icon: "file" as const }] : []),
-				...(caps.canExportTextOrHtml ? [{ label: "Markdown (.md)", value: "markdown" as const, detail: "Combined Markdown packet", icon: "file" as const }] : []),
+				{ label: "HTML (.html)", value: "html" as const, detail: "Standalone printable webpage", icon: "file" as const },
+				...(canExportDocx() ? [{ label: "Word (.docx)", value: "docx" as const, detail: "Microsoft Word document", icon: "file" as const }] : []),
+				{ label: "Markdown (.md)", value: "markdown" as const, detail: "Combined Markdown packet", icon: "file" as const },
 			],
 		});
 		if (!fmt || state.workspace?.root !== startRoot || workspaceKey(state.workspace) !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
@@ -761,30 +749,16 @@ export const commands: Command[] = [
 		const startEpoch = workspaceResetEpoch();
 		const key = ticketAtHand();
 		const ticketDoc = key ? docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase()) : undefined;
-		const caps = docsExportCapabilities({
-			inApp,
-			primaryReadOnly: isPrimaryReadOnly(),
-			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-			exportTargetReadOnly: isExportTargetReadOnly(ticketDoc?.ticketFolder),
-		});
-		if (!caps.canExportTextOrHtml && !caps.canExportDocx) {
-			return notify(
-				isPrimaryReadOnly()
-					? "Cannot save Deployment Manifest exports inside a read-only Primary folder."
-					: "Cannot save Deployment Manifest exports inside a read-only export folder.",
-				"error",
-			);
-		}
 		if (!key) return notify("Open or activate a ticket first.");
 		if (!ticketDoc) return notify(`Ticket ${key} was not found.`, "error");
 		const fmt = await quickPick<"markdown" | "docx" | "csv" | "html">({
 			title: `Export deployment manifest for ${key}`,
 			placeholder: "Choose export format…",
 			items: [
-				...(caps.canExportTextOrHtml ? [{ label: "Markdown (.md)", value: "markdown" as const, detail: "Transport runbook & checklist", icon: "file" as const }] : []),
-				...(caps.canExportDocx ? [{ label: "Word (.docx)", value: "docx" as const, detail: "Microsoft Word sign-off packet", icon: "file" as const }] : []),
-				...(caps.canExportTextOrHtml ? [{ label: "CSV (.csv)", value: "csv" as const, detail: "Tabular object transport sheet", icon: "table" as const }] : []),
-				...(caps.canExportTextOrHtml ? [{ label: "HTML (.html)", value: "html" as const, detail: "Standalone printable manifest", icon: "file" as const }] : []),
+				{ label: "Markdown (.md)", value: "markdown" as const, detail: "Transport runbook & checklist", icon: "file" as const },
+				...(canExportDocx() ? [{ label: "Word (.docx)", value: "docx" as const, detail: "Microsoft Word sign-off packet", icon: "file" as const }] : []),
+				{ label: "CSV (.csv)", value: "csv" as const, detail: "Tabular object transport sheet", icon: "table" as const },
+				{ label: "HTML (.html)", value: "html" as const, detail: "Standalone printable manifest", icon: "file" as const },
 			],
 		});
 		if (!fmt || state.workspace?.root !== startRoot || workspaceKey(state.workspace) !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
@@ -3278,6 +3252,14 @@ async function goToConflictCommand(back = false) {
 	if (!editor || !goToConflict(editor, back)) notify("There is no conflict in this file.");
 }
 
+async function acceptAllCommand(side: "current" | "incoming") {
+	const path = activePath();
+	const { hasConflictMarks } = await import("../shared/gitStatus");
+	const model = path ? documents.get(path)?.model : undefined;
+	if (!path || !model || model.isDisposed() || !hasConflictMarks(model.getValue())) return notify("There is no conflict in this file.");
+	await (await import("./git")).takeEverywhere(path, side);
+}
+
 /** Stashes chosen files, those git does not follow yet among them. */
 export async function gitStashFiles(paths: string[], repoRoot?: string) {
 	const { gitWorkspaceIdentity } = await import("./git");
@@ -3439,7 +3421,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 					]
 				: []),
 			...(entries.length
-				? [{ label: `All stashes (${entries.length})…`, value: "list" as const, detail: "Bring one back, or copy what it says", icon: "list-flat" as const }]
+				? [{ label: `All stashes (${entries.length})…`, value: "list" as const, detail: targetReadOnly ? "Copy what one says" : "Bring one back, or drop it", icon: "list-flat" as const }]
 				: []),
 		],
 		empty: "Nothing is stashed.",
@@ -3484,7 +3466,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	}
 	const pickedRef = await quickPick<string>({
 		title: `${prefix}Stashes (${entries.length})`,
-		placeholder: "Select a stash entry to apply, pop, or copy…",
+		placeholder: "Select a stash entry to apply, pop, drop, or copy…",
 		items: entries.map((e) => ({
 			label: stashName(e.message),
 			value: e.ref,
@@ -3497,7 +3479,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	if (isStale()) return;
 	const entry = entries.find((e) => e.ref === pickedRef);
 	const summary = entry ? `${entry.ref}: ${entry.message}` : pickedRef;
-	const subAction = await quickPick<"apply" | "pop" | "copy">({
+	const subAction = await quickPick<"apply" | "pop" | "drop" | "copy">({
 		title: `${prefix}${pickedRef}`,
 		placeholder: entry?.message || "Choose an action for this stash entry…",
 		items: [
@@ -3515,6 +3497,12 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 							detail: "Restore this stash into the working tree and drop it if clean",
 							icon: "discard" as const,
 						},
+						{
+							label: `Drop ${pickedRef}…`,
+							value: "drop" as const,
+							detail: "Throw this stash away without bringing it back",
+							icon: "trash" as const,
+						},
 					]
 				: []),
 			{
@@ -3529,6 +3517,17 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	if (subAction === "copy") {
 		await copyText(summary, `Copied ${pickedRef}.`);
 		return;
+	}
+	if (subAction === "drop") {
+		const DROP = "Drop it";
+		const answer = await choose(`Drop the stash "${stashName(entry?.message ?? "")}"? What it holds is in no file and in no commit.`, [DROP], { danger: DROP });
+		if (answer !== DROP || isStale()) return;
+		const change = (what: "drop" | "store", said: string) =>
+			backend.gitStash(what, said, target.root, { id: entry?.id }).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+		const res = await change("drop", pickedRef);
+		if (isStale()) return;
+		const undo = { label: "Undo", run: () => void change("store", entry!.message).then((back) => notify(back.message, back.ok ? "info" : "error")) };
+		return notify(res.message, res.ok ? "info" : "error", res.ok ? undo : undefined);
 	}
 	if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot modify the Git stash in a read-only workspace folder.", "error");
 	if (isStale()) return;
@@ -3749,8 +3748,8 @@ export function installKeys() {
 			if (id === "toggle-markdown-mode" && !isMarkdown(activePath())) return;
 			// Ctrl+S inside Settings (JSON) or the Agent Customizations inline drawer saves that draft instead of the background code tab (REQ-06, REQ-17; N-4).
 			if (shouldLetLocalTextareaHandleSave(id, targetEl)) return;
-			// Ctrl+Alt+Enter inside Search or an editor's find box is Replace All rather than Follow Link.
-			if (id === "open-link" && targetEl?.closest('[data-panel="search"], .monaco-editor .find-widget')) return;
+			// Ctrl+Alt+Enter inside Search or an editor's find box, a document's and a table's too, is Replace All rather than Follow Link.
+			if (id === "open-link" && targetEl?.closest('[data-panel="search"], .monaco-editor .find-widget, .table-find-bar')) return;
 			// Alt+C/W/R/P inside Search, Monaco's find widget, or Terminal's find bar toggle match switches
 			// without letting MenuBar's Alt+R open the Run menu (ADR 0034, C3-8).
 			if (!id && shouldLetSearchHandleAltKey(e, Boolean(targetEl?.closest('[data-panel="search"], .monaco-editor .find-widget, .term-find-bar')))) return;

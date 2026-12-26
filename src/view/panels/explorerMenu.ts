@@ -2,7 +2,9 @@
 // so it can be tested.
 import { OS } from "../../shared/osWords";
 import type { RowMenuEntry } from "../../shared/contextMenu";
-import { dirName, isInside, relativeTo } from "../../shared/paths";
+import { level } from "../../shared/houseStyle";
+import { dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
+import { isScript } from "../quickRank";
 
 export const OPEN = "Open";
 export const OPEN_SIDE = "Open to the side";
@@ -219,6 +221,35 @@ export function nameProblem(name: string): string {
 	if (parts.some((part) => part.toLowerCase().endsWith(".ssl-studio-tmp"))) return "Names ending in .ssl-studio-tmp are reserved for temporary saves.";
 	return "";
 }
+
+/**
+ * Where a name typed for something in `folder` puts it, or why it cannot go there. The name may have folders in it, and
+ * may begin beside the folder: `../Shared/DayCount.ssl`.
+ */
+export function placeNamed(folder: string, name: string, roots: readonly string[]): { path: string; problem?: undefined } | { path?: undefined; problem: string } {
+	const parts = name.trim().split(/[\\/]/);
+	let base = folder;
+	while (parts.length > 1 && parts[0] === "..") base = dirName(base), parts.shift();
+	const problem = nameProblem(parts.join("/"));
+	if (problem) return { problem };
+	const path = joinPath(base, ...parts);
+	const root = roots.find((each) => isInside(each, folder));
+	return root && isInside(root, path) && !sameFolder(root, path) ? { path } : { problem: `“${name.trim()}” is outside the open folder.` };
+}
+
+/** Held this long over a folder that is closed, something dragged opens it, as in VS Code. */
+export const OPENS_AFTER_MS = 500;
+const EDGE = 32;
+const MOST_A_STEP = 14;
+/** How far a list goes on under something held near its upper or lower edge, a step: the nearer, the farther. */
+export function edgeStep(y: number, top: number, bottom: number): number {
+	const near = Math.min(EDGE, (bottom - top) / 4);
+	const into = y < top + near ? y - (top + near) : y > bottom - near ? y - (bottom - near) : 0;
+	return into ? Math.sign(into) * Math.ceil(MOST_A_STEP * Math.min(1, Math.abs(into) / near)) : 0;
+}
+
+/** How a file stands to the house limit. It is one of scripts: a price list or a log may be as long as it is. */
+export const sizeMark = (name: string, size: number | undefined, limit: number) => (isScript(name) ? level(size ?? 0, limit) : "ok");
 
 const sameFolder = (a: string, b: string) => isInside(a, b) && isInside(b, a);
 

@@ -8,7 +8,7 @@ import type { BackendApi, BackendEvents, GitActionResult, HistoryStats, Info, Ke
 import { linkWritten } from "../shared/docLinks";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
 import { isWorkspaceFilePath, sameWorkspaceId } from "../shared/workspaceFile";
-import { hasControlChars, hasDotGitSegment, hasScratchSegment } from "../shared/paths";
+import { hasControlChars, hasDotGitSegment, hasScratchSegment, isInside } from "../shared/paths";
 import { redactSecrets } from "../shared/redact";
 import { renameReplacing } from "./atomic";
 import { markdownToDocx, parseDocxToMarkdown } from "./docx";
@@ -16,11 +16,11 @@ import { decode } from "./encoding";
 import { copyNotKept, History, historyNotKept } from "./history";
 import { LspProcess } from "./lsp";
 import { catalogFilesOf, docAudit, docsTruncated, EXPORT_TYPES, fileManifest, linksTo, listDocs, namesIn, readExport, readProject, setupProject, tomlProblem, undoSetup } from "./project";
-import { clearRecent, recent, removeRecent, SettingsStore } from "./settings";
+import { clearRecent, foldersKeptWith, keepFoldersWith, recent, removeRecent, SettingsStore, type KeptFolder } from "./settings";
 import { CustomizationsStore } from "./customizations";
 import { findLsp, findOpencode, sslFunctions, strictFindings } from "./tools";
 import { dirs } from "./paths";
-import { browse, newFolderOutside, places, writeOutside } from "./places";
+import { browse, leadsTo, newFolderOutside, places, writeOutside } from "./places";
 import { foldersToHold, OpenFolders, openElsewhere, servedElsewhere } from "./openFolders";
 import { Unsaved, UnsavedPathError, unsavedNotKept } from "./unsaved";
 import { fileKey, foldsCase, isPathInsideRoot, relativeWithinRoot, resolveRealPath } from "./workspace";
@@ -437,12 +437,15 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	/** What was exported outside the open folders since the app was started: only that may be opened from its notice. */
 	const handedOut = new Set<string>();
 	/** A path outside the open folders that something may be written to. A browser tab writes nowhere but in them. */
-	const outside = (path: string): string => {
+	const outside = async (path: string): Promise<string> => {
 		if (restricted()) throw new Error(`outside the workspace: ${path}`);
 		if (!isAbsolute(path)) throw new Error(`${path} is not a whole path.`);
 		const full = resolve(path);
 		if (workspace?.findOwner(full)) throw new Error(`${path} is inside an open folder.`);
-		if (hasDotGitSegment(full)) throw new Error("Nothing is written into Git's own folder (.git).");
+		// A link out there may lead in here, past what an open folder does not allow.
+		const real = await leadsTo(full);
+		if (workspace?.findOwner(real)) throw new Error(`${path} leads into an open folder, to ${real}. Save it there by that name.`);
+		if (hasDotGitSegment(full) || hasDotGitSegment(real)) throw new Error("Nothing is written into Git's own folder (.git).");
 		return full;
 	};
 	const rejectRoot = (ws: WorkspaceCollection, full: string, action: string) => {
@@ -896,7 +899,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 
 	async function activateWorkspace(
 		nextWs: WorkspaceCollection,
-		opts: { missingFolders?: string[]; emitChanged?: boolean } = {},
+		opts: { missingFolders?: string[]; emitChanged?: boolean; withKept?: boolean } = {},
 	): Promise<Workspace | null> {
 		// Asked first of all: refused, this window stays with the folder it has. Not waited for when it is free, so
 		// that the folder is this window's from the moment it is opened.
@@ -980,7 +983,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				const proj = await readProject(nextWs.root).catch(() => null);
 				if (!isStale() && proj?.schema) projectSchemaFolder = proj.schema;
 				await syncAgentConfig().catch((e) => console.error(`The agent's settings for the opened folder were not refreshed: ${e?.message ?? e}`));
-				const recentTarget = nextWs.workspaceFile ?? (nextWs.folders.length === 1 ? nextWs.root : null);
+				const recentTarget = nextWs.workspaceFile ?? (nextWs.folders.length === 1 || opts.withKept ? nextWs.root : null);
 				if (!isStale() && recentTarget) {
 					await recent(recentTarget).catch((e) => console.error(`The list of recent folders was not written: ${e?.message ?? e}`));
 				}
@@ -1038,11 +1041,52 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		}
 	}
 
+	/** Folders that were open with this one and are another window's now: still kept with it, though they are not here. */
+	let keptElsewhere: KeptFolder[] = [];
+
+	/**
+	 * A folder opened by itself comes with the folders that were added to it (ADR 0093). One that is gone is said once
+	 * and no longer kept; one that another window has is left to that window, so that it is in nobody's way.
+	 */
+	function withFoldersKept(alone: WorkspaceCollection): { collection: WorkspaceCollection; missingFolders?: string[]; withKept?: boolean } {
+		keptElsewhere = [];
+		const kept = foldersKeptWith(alone.root);
+		if (!kept.length) return { collection: alone };
+		const beside = kept.filter((each) => fileKey(each.path) !== fileKey(alone.root));
+		const there = beside.filter((each) => {
+			try {
+				return statSync(each.path).isDirectory();
+			} catch {
+				return false; // Gone, or not to be reached.
+			}
+		});
+		// The folder itself is asked for first: where it is open in another window, that one comes to the front.
+		if (!own.hold([alone.root])) keptElsewhere = there.filter((each) => !each.readOnly && own.hold([each.path]));
+		const here = there.filter((each) => !keptElsewhere.includes(each));
+		const missingFolders = beside.filter((each) => !there.includes(each)).map((each) => each.path);
+		if (missingFolders.length) void keepFolders(alone.root, kept.filter((each) => !missingFolders.includes(each.path)));
+		if (!here.length) return { collection: alone, missingFolders };
+		alone.close();
+		return { collection: WorkspaceCollection.fromFolders(kept.filter((each) => here.includes(each) || !beside.includes(each)).map((each) => ({ ...each, primary: !beside.includes(each) }))), missingFolders, withKept: true };
+	}
+
+	const keepFolders = (root: string, folders: readonly KeptFolder[], before?: string) =>
+		keepFoldersWith(root, folders, before).catch((e) => console.error(`The folders open with ${basename(root)} were not kept: ${e?.message ?? e}`));
+
 	async function openTarget(target: string | string[]): Promise<Workspace | null> {
 		if (disposed) throw new Error("backend is disposed");
 		const opened = collectionFor(target);
 		const { collection, missingFolders } = opened instanceof Promise ? await opened : opened;
-		return activateWorkspace(collection, { missingFolders });
+		if (collection.workspaceFile || collection.folders.length > 1) {
+			keptElsewhere = [];
+			return activateWorkspace(collection, { missingFolders });
+		}
+		const { collection: whole, ...opts } = withFoldersKept(collection);
+		const elsewhere = keptElsewhere.map((each) => each.name);
+		const snapshot = await activateWorkspace(whole, opts);
+		if (!snapshot) holdOnly(workspace);
+		else if (elsewhere.length && !disposed && workspace === whole) host.emit("notice", { kind: "info", text: `${elsewhere.join(", ")} ${elsewhere.length === 1 ? "is" : "are"} open in another window and left out here.` });
+		return snapshot;
 	}
 
 	/** Per-workspace FIFO queue serializing live folder mutations + `syncLiveMutation` so concurrent RPCs never interleave `prevId`/`prevPrimary`, DB migrations, or `workspaceChanged` emissions (C3-3). */
@@ -1068,6 +1112,13 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		reconcileFolderMaps(ws);
 		recordWasOpen(ws);
 		holdOnly(ws);
+		if (!ws.workspaceFile) {
+			keptElsewhere = keptElsewhere.filter((each) => !ws.folders.some((folder) => fileKey(folder.path) === fileKey(each.path)));
+			await keepFolders(ws.root, [...ws.folders, ...keptElsewhere], opts.prevPrimary);
+			// The list of recent folders names a workspace that no file describes by its first folder.
+			if (opts.primaryChanged) await recent(ws.root).catch((e) => console.error(`The list of recent folders was not written: ${e?.message ?? e}`));
+			if (disposed || workspace !== ws) return ws.toWorkspace();
+		}
 		if (opts.idChanged) {
 			const prevThreads = agentThreads;
 			const nextThreads = createAgentThreadsStore(ws.root, ws.id);
@@ -1249,6 +1300,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				await ws.saveWorkspaceAs(targetPath, undefined, checkTarget, async (resolvedFile) => {
 					if (disposed || workspace !== ws) return;
 					await recent(resolvedFile).catch((e) => console.error(`The list of recent workspaces was not written: ${e?.message ?? e}`));
+					// The file describes it from here on, and the folder by itself is the folder by itself again.
+					await keepFolders(ws.root, []);
 					if (disposed || workspace !== ws) return;
 					const idChanged = prevId !== resolvedFile;
 					let nextStore: DebugStateStore | null = null;
@@ -1368,7 +1421,15 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		clearRecent: () => clearRecent(),
 		list: async (dir) => need().list(dir),
 		// Names only, and no more than opening the folder would show: any folder may be opened, in a browser tab too.
-		browse: async (dir) => browse(dir),
+		browse: async (dir) => {
+			const found = await browse(dir);
+			// A link in an open folder that leads out of it: nothing is saved through it, and the dialog has to say so.
+			if (workspace && !workspace.closed && !workspace.findOwner(found.path)) {
+				const real = await leadsTo(found.path);
+				if (workspace.toWorkspace().folders?.some((folder) => isInside(folder.path, found.path)) && !workspace.findOwner(real)) found.leads = real;
+			}
+			return found;
+		},
 		browsePlaces: async () => places(),
 		browseNewFolder: async (path) => {
 			if (workspace && (restricted() || workspace.findOwner(path))) {
@@ -1377,12 +1438,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				await ws.create(full, "dir");
 				return emitPeerFileChanged(ws, full);
 			}
-			await newFolderOutside(outside(path));
+			await newFolderOutside(await outside(path));
 		},
-		writeOutside: async (path, text) => {
-			const full = outside(path);
+		writeOutside: async (path, text, replace) => {
+			const full = await outside(path);
 			assertSafeExportFilename(full);
-			await writeOutside(full, text);
+			await writeOutside(full, text, Boolean(replace));
 			handedOut.add(full);
 		},
 		files: async () => {
@@ -2352,7 +2413,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const ws = need();
 			assertSafeExportFilename(request.path);
 			const away = !restricted() && isAbsolute(request.path) && !ws.findOwner(request.path);
-			const full = away ? outside(request.path) : ws.assertWritable(request.path);
+			const full = away ? await outside(request.path) : ws.assertWritable(request.path);
 			if (!away) {
 				for (const seg of relative(ws.ownerOf(full).path, full).split(/[\\/]+/).filter(Boolean)) {
 					assertSafeExportSegment(seg);
@@ -2385,7 +2446,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			};
 			const bytes = markdownToDocx(opts);
 			if (away) {
-				await writeOutside(full, bytes);
+				await writeOutside(full, bytes, Boolean(request.replace));
 				handedOut.add(full);
 				return { path: full, bytes: bytes.byteLength };
 			}

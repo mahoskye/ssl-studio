@@ -588,11 +588,28 @@ describe("P3: a live table: an edit of one cell changes that cell's text and not
 		expect(parseTableRaw(editCell(OPERATORS, 2, 1, ""))!.extra![2]).toEqual(["b in SSL"]);
 	});
 
-	test("what the live table wrote for it before is what the whole-table edit still writes, now with the cell kept", () => {
-		// `updateTableCell` is still how the table is worked out for an action on rows or columns.
-		expect(updateTableCell(parseTableRaw(OPERATORS)!, 1, 1, "plain text").text).toBe(
+	test("an action on rows or columns leaves every row that is the same as it is written; a table that is lined up stays so", () => {
+		const lines = OPERATORS.split("\n");
+		expect(updateTableCell(parseTableRaw(OPERATORS)!, 1, 1, "plain text").lines).toEqual([...lines.slice(0, 2), "| `a` | plain text |", ...lines.slice(3)]);
+		expect(insertTableRow(parseTableRaw(OPERATORS)!, 1, "below").lines).toEqual([...lines.slice(0, 3), "|  |  |", ...lines.slice(3)]);
+		expect(moveTableRow(parseTableRaw(OPERATORS)!, 2, 0, 1)!.lines).toEqual([...lines.slice(0, 3), lines[4]!, lines[3]!]);
+		expect(setTableAlignment(parseTableRaw(OPERATORS)!, 0, 1, "right").lines).toEqual([lines[0]!, "| --- | ---: |", ...lines.slice(2)]);
+		// One that somebody has lined up is lined up again.
+		const lined = formatTable(parseTableRaw(OPERATORS)!, 0, 0).text;
+		expect(updateTableCell(parseTableRaw(lined)!, 1, 1, "plain text").text).toBe(
 			["| Operator | Meaning    |", "| -------- | ---------- |", "| `a`      | plain text |", "| or       | written a  | b in SSL |", "| and      | both       |"].join("\n"),
 		);
+	});
+
+	test("a cell of a table that is lined up takes its blanks and gives them back; elsewhere none come or go", () => {
+		const lined = ["| Status    | Who   |", "| --------- | ----- |", "| \`DONE\`    | LEAD  |".replaceAll("\\", ""), "|           | SALES |"].join("\n");
+		expect(editCell(lined, 1, 0, "`HELD`")).toBe(lined.replace("DONE", "HELD"));
+		expect(editCell(lined, 1, 0, "`CLOSED`")).toBe(lined.replace("`DONE`   ", "`CLOSED` "));
+		expect(editCell(lined, 2, 0, "`OPEN`")).toBe(lined.replace("|           | SALES", "| `OPEN`    | SALES"));
+		expect(editCell(lined, 2, 1, "JOB")).toBe(lined.replace("SALES |", "JOB   |"));
+		// More than there is room for: the row is longer, and no other line is touched.
+		expect(editCell(lined, 1, 0, "`NOT_DONE_YET`")).toBe(lined.replace("`DONE`   ", "`NOT_DONE_YET`"));
+		expect(editCell(OPERATORS, 2, 1, "it")).toBe(OPERATORS.replace("written a", "it"));
 	});
 
 	test("odd spacing, escaped pipes, code with a pipe and a header written without outer pipes stay as written", () => {
@@ -749,8 +766,8 @@ describe("P3: actions that write the table again keep the cells beyond the heade
 
 	test("Format, and Tab or Enter in a table edited as text: the cell stays in its row, after the last column", () => {
 		expect(formatTable(table(), 1, 0).lines[3]).toBe("| or       | written a | b in SSL |");
-		expect(stepTableCell(table(), 1, 0, 1).lines[3]).toBe("| or       | written a | b in SSL |");
-		expect(enterTableRow(table(), 1, 0).lines[3]).toBe("| or       | written a | b in SSL |");
+		expect(stepTableCell(table(), 1, 0, 1).lines[3]).toBe("| or | written a | b in SSL |");
+		expect(enterTableRow(table(), 1, 0).lines[3]).toBe("| or | written a | b in SSL |");
 		// Format of what Format wrote changes nothing more.
 		const once = formatTable(table(), 1, 0).text;
 		expect(formatTable(parseTableRaw(once)!, 1, 0).text).toBe(once);
@@ -777,8 +794,8 @@ describe("P3: actions that write the table again keep the cells beyond the heade
 	});
 
 	test("a column added, removed, moved or aligned: the cell stays after the row's last column, in no column", () => {
-		expect(insertTableColumn(table(), 0, 0, "left").lines[3]).toBe("|        | or       | written a | b in SSL |");
-		expect(insertTableColumn(table(), 0, 1, "right").lines[3]).toBe("| or       | written a |        | b in SSL |");
+		expect(insertTableColumn(table(), 0, 0, "left").lines[3]).toBe("|  | or | written a | b in SSL |");
+		expect(insertTableColumn(table(), 0, 1, "right").lines[3]).toBe("| or | written a |  | b in SSL |");
 		expect(read(insertTableColumn(table(), 0, 1, "right"))[2]).toEqual({ cells: ["or", "written a", ""], extra: ["b in SSL"] });
 		expect(read(deleteTableColumn(table(), 0, 1))[2]).toEqual({ cells: ["or"], extra: ["b in SSL"] });
 		expect(read(deleteTableColumn(table(), 0, 0))[2]).toEqual({ cells: ["written a"], extra: ["b in SSL"] });
@@ -925,7 +942,8 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(liveKeyBindings(LIVE_KEYS_AS_THEY_CAME).length).toBe(Object.keys(LIVE_KEYS_AS_THEY_CAME).length);
 	});
 
-	test("a key of the list is a key here, by this editor's name for it; two presses and unknown commands are not", () => {
+	test("a key of the list is a key here, by this editor's name for it; two presses and unknown commands are not", async () => {
+		const { LIVE_KEYS_AS_THEY_CAME } = await import("../src/shared/editorKeymap");
 		const bindings = liveKeyBindings({
 			"ctrl+shift+d": "editor.action.duplicateSelection",
 			"ctrl+shift+{": "editor.fold",
@@ -939,6 +957,10 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(bindings.map((binding) => binding.key)).toEqual(["Ctrl-Shift-d", "Ctrl-Shift-[", "Alt-Shift-ArrowUp", "F3", "Cmd-Shift-d"]);
 		expect(bindings.every((binding) => binding.preventDefault === true && typeof binding.run === "function")).toBe(true);
 		expect(bindings[0]!.run).toBe(LIVE_COMMANDS["editor.action.duplicateSelection"]);
+		// In the find box the finding ones work too: Ctrl+H there opens the second half, and no key of the text's reaches it.
+		expect(bindings.filter((binding) => binding.scope?.includes("search-panel")).map((binding) => binding.key)).toEqual(["F3"]);
+		const inTheBox = liveKeyBindings(LIVE_KEYS_AS_THEY_CAME).filter((binding) => binding.scope === "editor search-panel");
+		expect(inTheBox.map((binding) => binding.key).sort()).toEqual(["Ctrl-f", "Ctrl-h", "F3", "Shift-F3"]);
 		expect(liveKeyBindings({})).toEqual([]);
 	});
 

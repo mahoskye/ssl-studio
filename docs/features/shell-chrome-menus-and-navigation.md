@@ -346,6 +346,8 @@ and crash recovery.
 | `2026-12-25` | Tab in front | `REQ-12` | It stays in sight when a tab opens beside it or its name grows; it was cut off at the right. |
 | `2026-12-26` | Paths by typing | `REQ-09` | A place on the disk is browsed for, in one dialog; a path may still be typed (ADR 0092). |
 | `2026-12-26` | Copy Path menu | `REQ-05` | Its entries are in File > File Actions: "Save as…" has its place in the menu. |
+| `2026-12-26` | Browse dialog | `REQ-09` | Saving and exporting browse for a place. A path is typed only by choice (ADR 0092). |
+| `2026-12-26` | Palette order | `REQ-08` | Words that begin like the typed ones go before letters that lie scattered in a name. |
 
 ---
 

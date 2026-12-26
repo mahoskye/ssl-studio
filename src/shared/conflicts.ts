@@ -45,6 +45,17 @@ export function linesTaken(lines: readonly string[], conflict: Conflict, side: S
 	return side === "current" ? current : side === "incoming" ? incoming : [...current, ...incoming];
 }
 
+/** The edits that take a side in some of a text's conflicts. Their lines go with their ends, so that no empty line is left. */
+export const takingEdits = (lines: readonly string[], conflicts: readonly Conflict[], side: Side, eol: string) =>
+	conflicts.map((conflict) => {
+		const taken = linesTaken(lines, conflict, side);
+		const last = conflict.end === lines.length;
+		return {
+			range: last ? { startLineNumber: conflict.start, startColumn: 1, endLineNumber: conflict.end, endColumn: lines.at(-1)!.length + 1 } : { startLineNumber: conflict.start, startColumn: 1, endLineNumber: conflict.end + 1, endColumn: 1 },
+			text: taken.join(eol) + (last || !taken.length ? "" : eol),
+		};
+	});
+
 /** The conflict to go to from a line: the next one after it or the last one before, round the ends. */
 export function conflictFrom(conflicts: readonly Conflict[], line: number, back = false): Conflict | undefined {
 	return back ? (conflicts.findLast((each) => each.start < line) ?? conflicts.at(-1)) : (conflicts.find((each) => each.start > line) ?? conflicts[0]);

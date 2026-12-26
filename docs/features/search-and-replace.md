@@ -309,6 +309,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-25` | Order of files | As the disk had them | By name, numbers in their order; of more than 2,000 hits the same ones are shown each time. |
 | `2026-12-25` | List after a save | As it was found | A listed file that is saved is searched again, so a changed line does not stay. |
 | `2026-12-25` | Safe docs question | Always said | A replace in scripts alone no longer speaks of YAML keys and Markdown links. |
+| `2026-12-26` | Ignored files | Left out silently | How many .gitignore kept out is said, with a way to search them too (ADR 0093). |
 
 ---
 

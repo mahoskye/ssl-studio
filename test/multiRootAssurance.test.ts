@@ -1086,8 +1086,9 @@ describe("Spec-Derived Backend Contracts, CLI, Primary Ownership, Git, Search, H
 				await expect(backend.api.saveSettings("folder", { fontSize: 20 }, dirB)).rejects.toThrow();
 				expect(readFileSync(brokenSettingsPath, "utf8")).toBe("{ invalid json !!!");
 
-				// ERR-08: saveWorkspaceAs rejects invalid filenames and missing parent directories.
-				await expect(backend.api.saveWorkspaceAs(join(root, "no-such-dir"), "x.ssl-workspace")).rejects.toThrow();
+				// ERR-08: saveWorkspaceAs rejects invalid filenames, and a file where the folder should be.
+				writeFileSync(join(root, "no-folder"), "");
+				await expect(backend.api.saveWorkspaceAs(join(root, "no-folder"), "x.ssl-workspace")).rejects.toThrow("is a file, not a folder");
 				await expect(backend.api.saveWorkspaceAs(dirA, "../escape.ssl-workspace")).rejects.toThrow();
 			} finally {
 				backend.dispose();
@@ -1332,6 +1333,15 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — Backend (D1, D3, D4, D8, D10)"
 			try {
 				await backend.api.openFolder(parent);
 				await backend.api.addWorkspaceFolder(child);
+
+				// What .gitignore names is counted, not passed over in silence: here a log of either folder, and only where it was asked for.
+				writeFileSync(join(parent, ".gitignore"), "sub/\n*.log\n");
+				writeFileSync(join(child, ".gitignore"), "*.log\n");
+				for (const log of [join(parent, "night.log"), join(child, "night.log")]) writeFileSync(log, "FIND_ME_TOKEN\n");
+				expect((await backend.api.searchScan("FIND_ME_TOKEN", {})).ignored).toBe(2);
+				expect((await backend.api.searchScan("FIND_ME_TOKEN", { include: "*.ssl" })).ignored).toBeUndefined();
+				const all = await backend.api.searchScan("FIND_ME_TOKEN", { useExcludes: false });
+				expect([all.hits.length, all.ignored]).toEqual([4, undefined]);
 
 				// (a) Find in folder… targeting child ("sub/**") must find childFile (not dropped by parent's premature seenKeys.add).
 				const scoped = await backend.api.searchScan("FIND_ME_TOKEN", { include: "sub/**" });
@@ -1619,8 +1629,8 @@ describe("Cycle 3 Adversarial QA Ratchets (C3-3, C3-4, C3-5, C3-10)", () => {
 			// (c) Concurrent gitRepos() + dispose() MUST also resolve cleanly with zero post-dispose errors.
 			const { host: host2 } = makeTestHost();
 			const backend2 = createBackend(host2);
-			await backend2.api.openFolder(dirA);
-			await backend2.api.addWorkspaceFolder(dirB);
+			// B comes back with A: it was added to it before (ADR 0093).
+			expect((await backend2.api.openFolder(dirA))?.folders?.map((each) => each.path)).toEqual([dirA, dirC, dirB]);
 			const reposPromise = backend2.api.gitRepos();
 			backend2.dispose();
 			const afterDispose = await reposPromise;
@@ -1803,8 +1813,8 @@ describe("Cycle 3 Adversarial QA Ratchets (C3-3, C3-4, C3-5, C3-10)", () => {
 
 				// (b) addWorkspaceFolder, setWorkspaceFolderOptions, and reorderWorkspaceFolders racing closeWorkspace():
 				// MUST all settle cleanly (add -> null, others -> snapshot) without throwing or leaving a workspace open.
-				await backend.api.openFolder(dirA);
-				await backend.api.addWorkspaceFolder(dirB);
+				// B comes back with A: taking A away did not get through (ADR 0093).
+				expect((await backend.api.openFolder(dirA))?.folders?.map((each) => each.path)).toEqual([dirA, dirB]);
 				events.length = 0;
 				const [addRes, optRes, reorderRes] = await Promise.all([
 					backend.api.addWorkspaceFolder(dirC),

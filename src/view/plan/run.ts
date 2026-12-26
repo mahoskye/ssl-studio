@@ -319,10 +319,9 @@ async function fileCalled(ref: string): Promise<{ file: string; call: string; co
 	const wanted = `.${ref.trim().toLowerCase()}`;
 	for (const path of (await backend.files().catch(() => null)) ?? []) {
 		if (!/\.(ssl|srvscr|ds)(\.txt)?$/i.test(path)) continue;
-		const full = resolvePath(ws?.root ?? "", path);
-		const file = allowedWorkspaceContextRel(full, ws);
+		const file = allowedWorkspaceContextRel(path, ws);
 		if (!file || !`.${scriptCallName(file, codeFolderNow())}`.toLowerCase().endsWith(wanted)) continue;
-		const code = await readPlanDoc(full);
+		const code = await readPlanDoc(path);
 		if (code === null) return null;
 		return { file, call: /\.ds(\.txt)?$/i.test(file) ? runDataSource(file, codeFolderNow()) : `ExecFunction("${scriptCallName(file, codeFolderNow())}", {...})`, code: code.trim() };
 	}
@@ -473,10 +472,10 @@ export async function survey(plan: Plan, also = ""): Promise<string> {
 	const inHits = new Set(found.hits.map((h) => h.file));
 	for (const file of ((await backend.files().catch(() => null)) ?? []).filter((f) => /\.ds(\.txt)?$/i.test(f))) {
 		if (!stillHere()) return "";
-		const fRel = allowedWorkspaceContextRel(resolvePath(root, file), snapshot(state).workspace);
+		const fRel = allowedWorkspaceContextRel(file, snapshot(state).workspace);
 		if (!fRel || sources.length >= 8) continue;
 		if (!inHits.has(fRel) && !saidLow.includes(scriptCallName(fRel, codeFolderNow()).toLowerCase())) continue;
-		const text = await readPlanDoc(resolvePath(root, file));
+		const text = await readPlanDoc(file);
 		if (text) sources.push({ file: fRel, call: runDataSource(fRel, codeFolderNow()), text: cut(text.trim(), room(MAX_SOURCE_CHARS, budgetNow())) });
 	}
 	if (sources.length) found.sources = sources;

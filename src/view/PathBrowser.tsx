@@ -11,9 +11,13 @@ import { backend } from "./backend";
 import type { PathBrowserRequest } from "./dialogQueue";
 import { FileMark } from "./FileMark";
 import { Icon } from "./Icon";
+import { isMacPlatform } from "./keys";
 import { Modal } from "./modal";
 
 export type PickedPath = { path: string; replacing: boolean };
+
+/** Whether a name there is found whatever its capitals: on Windows' own disks, and as macOS comes. */
+const sameWhateverTheCase = (path: string) => /^([a-z]:|\\\\)/i.test(path) || isMacPlatform();
 
 type Row = { kind: "up" | "dir" | "file"; name: string; path: string };
 
@@ -24,6 +28,8 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 	const [selected, setSelected] = createSignal(-1);
 	const [problem, setProblem] = createSignal("");
 	const [busy, setBusy] = createSignal(false);
+	/** A folder that has not answered for a while: a drive of the network, or one that is asleep. */
+	const [waiting, setWaiting] = createSignal(false);
 	/** The file that is there already, once the person has asked to save over it: it is asked here, so a "no" loses nothing. */
 	const [taken, setTaken] = createSignal<string | null>(null);
 	/** The name of the folder being made, while it is typed. */
@@ -48,6 +54,7 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 	const look = async (path: string): Promise<Browsed | null> => {
 		const mine = ++seq;
 		setBusy(true);
+		const slow = setTimeout(() => mine === seq && !done && setWaiting(true), 600);
 		try {
 			const found = await backend.browse(path);
 			return mine === seq && !done ? found : null;
@@ -55,8 +62,15 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 			if (mine === seq && !done) setProblem(said(e));
 			return null;
 		} finally {
-			if (mine === seq) setBusy(false);
+			clearTimeout(slow);
+			if (mine === seq) still();
 		}
+	};
+	/** Nothing is waited for any more, whatever the disk still answers. */
+	const still = () => {
+		seq++;
+		setBusy(false);
+		setWaiting(false);
 	};
 	const show = (found: Browsed) => {
 		setListing(found);
@@ -109,7 +123,7 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 		const now = listing();
 		if (!now) return busy() ? "Reading the folder…" : "";
 		if (!now.there) return "This folder is not there yet. It is made when you save.";
-		if (now.more) return `${now.more.toLocaleString("en")} more are not listed. Type a name to go to one.`;
+		if (now.more) return `${now.more.toLocaleString("en")} more are not listed. Type a whole name to go to one.`;
 		if (rows().some((row) => row.kind !== "up")) return "";
 		if (filter()) return `Nothing here has “${typed().trim()}” in its name.`;
 		const files = now.entries.filter((entry) => entry.kind === "file" && !entry.hidden).length;
@@ -137,6 +151,8 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 	});
 
 	const type = (text: string) => {
+		// What was asked of the disk was for the name before this one.
+		if (busy() && listing()) still();
 		setTyped(text);
 		setProblem("");
 		setTaken(null);
@@ -144,24 +160,28 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 		setSelected(!saving && text.trim() && !/[\\/~]/.test(text) ? 0 : -1);
 	};
 
-	/** Takes `name` in `folder`, once nothing speaks against it. `there` is what the folder holds. */
-	const save = (folder: Browsed, name: string, replace: boolean) => {
+	/** Takes `name` in `folder`, once nothing speaks against it: the disk is asked, since a listing may be cut short or old. */
+	const save = async (folder: Browsed, name: string, replace: boolean) => {
 		const file = req.ending ? withAnyEnding(name, req.ending) : withEnding(name, req.endings);
 		const wrong = nameTrouble(file);
 		if (wrong) return setProblem(wrong);
-		const path = joinPath(folder.path, file);
-		const trouble = outOfReach(path) || req.problem(path);
+		// Through a link out of the project nothing is written, but where it leads something may be.
+		const at = folder.leads ?? folder.path;
+		const trouble = outOfReach(joinPath(at, file)) || req.problem(joinPath(at, file));
 		if (trouble) return setProblem(trouble);
-		// Windows and macOS do not tell capitals apart in a name; Linux does.
-		const same = folder.entries.find((entry) => entry.name === file) ?? (/^([a-z]:|\\\\)/i.test(folder.path) ? folder.entries.find((entry) => entry.name.toLowerCase() === file.toLowerCase()) : undefined);
-		if (same?.kind === "dir") return setProblem(`${file} is the name of a folder here.`);
-		if (same && req.existing === "refuse") return setProblem(`${file} is here already. Give it another name.`);
-		if (same && req.existing === "replace" && !replace) {
+		const found = folder.there ? await look(joinPath(at, file)) : null;
+		if (folder.there && !found) return;
+		if (found?.there && !found.file) return setProblem(`${file} is the name of a folder here.`);
+		// Under the name it has: Windows and macOS find a file whatever the capitals.
+		const path = joinPath(at, found?.file ?? file);
+		if (!found?.file) return finishOnce({ path, replacing: false });
+		if (req.existing === "refuse") return setProblem(`${found.file} is here already. Give it another name.`);
+		if (req.existing === "replace" && !replace) {
 			setProblem("");
 			setTaken(path);
 			return;
 		}
-		finishOnce({ path, replacing: Boolean(same) });
+		finishOnce({ path, replacing: true });
 	};
 
 	/** What Enter in the box and the button do: save under the name, or open the folder shown or the one typed. */
@@ -173,10 +193,12 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 		const way = splitTyped(text);
 		if (!way.path) {
 			// A plain name: the folder of that name is gone into, whatever the case.
-			const folder = saving ? now.entries.find((entry) => entry.kind === "dir" && entry.name === text) : undefined;
+			const folders = now.entries.filter((entry) => entry.kind === "dir");
+			const folder = saving ? (folders.find((entry) => entry.name === text) ?? folders.find((entry) => sameWhateverTheCase(now.path) && entry.name.toLowerCase() === text.toLowerCase())) : undefined;
 			if (folder) return void ((await go(folder.path)) && setTyped(req.name));
 			if (saving) return save(now, text, replace);
-			return activate(rows()[Math.max(0, selected())]);
+			// One that is not among those listed is gone to by its whole name.
+			if (rows().length || !now.more) return activate(rows()[Math.max(0, selected())]);
 		}
 		const whole = wayFrom(now.path, text);
 		const far = way.home ? "" : outOfReach(whole);
@@ -203,7 +225,7 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 		show(folder);
 		setTyped(name);
 		// A folder that is not there is shown as that before anything is made of it: it may be a slip of the keys.
-		if (folder.there) save(folder, name, replace);
+		if (folder.there) await save(folder, name, replace);
 	};
 
 	const activate = (row: Row | undefined) => {
@@ -232,9 +254,18 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 		if (!done) await go(path);
 	};
 
+	/** What Escape leaves first: the folder being named, the question about the file that is there. False when it closes the dialog. */
+	const stepBack = () => {
+		if (making() === null && taken() === null) return false;
+		setMaking(null);
+		setTaken(null);
+		setProblem("");
+		return true;
+	};
+
 	const buttonSaid = createMemo(() => (saving ? "Save" : req.mode === "folder" ? `${req.verb} ${baseName(dir()) || dir()}` : "Open"));
 
-	return { listing, places, typed, type, selected, setSelected, problem, busy, taken, setTaken, making, setMaking, saving, dir, go, start, rows, quiet, crumbs, accept, activate, move, makeFolder, buttonSaid, cancel: () => finishOnce(null) };
+	return { listing, places, typed, type, selected, setSelected, problem, busy, waiting, taken, setTaken, making, setMaking, saving, dir, go, start, rows, quiet, crumbs, accept, activate, move, makeFolder, stepBack, buttonSaid, cancel: () => finishOnce(null) };
 }
 
 export function PathBrowser(props: { req: PathBrowserRequest; finish: (picked: PickedPath | null) => void }) {
@@ -276,7 +307,7 @@ export function PathBrowser(props: { req: PathBrowserRequest; finish: (picked: P
 	const place = createMemo(() => pb.places().filter((p) => isInside(p.path, pb.dir())).sort((a, b) => b.path.length - a.path.length)[0]?.path);
 
 	return (
-		<Modal class="quickpick quickpick-dialog path-browser" top asked label={req.title} onClose={pb.cancel}>
+		<Modal class="quickpick quickpick-dialog path-browser" top asked label={req.title} onClose={pb.cancel} onKey={(e) => e.key === "Escape" && pb.stepBack() && (e.preventDefault(), e.stopImmediatePropagation(), back(), true)}>
 			<div class="quickpick-head">
 				<span class="quickpick-title">{req.title}</span>
 				<button type="button" class="quickpick-close" aria-label="Close" title="Close (Escape)" onClick={pb.cancel}>
@@ -367,10 +398,12 @@ export function PathBrowser(props: { req: PathBrowserRequest; finish: (picked: P
 					)}
 				</For>
 			</div>
-			<Show when={pb.quiet()}>
-				<div class="quick-status" role="status">
-					{pb.quiet()}
-				</div>
+			<Show when={pb.waiting() ? "The disk is taking its time…" : pb.quiet()}>
+				{(said) => (
+					<div class="quick-status" role="status">
+						{said()}
+					</div>
+				)}
 			</Show>
 			<div class="path-browser-foot">
 				<div id={problemId} class="path-browser-said" role="alert">

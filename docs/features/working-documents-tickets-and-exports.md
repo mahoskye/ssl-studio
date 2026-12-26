@@ -209,6 +209,8 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | 2026-12-25 | REQ-12 decisions | Home folder | One goes where the project numbers its own (`docs/adr`), in the form of the last one there. |
 | 2026-12-25 | REQ-12 decisions | About code | From the palette only selected code is named; "about this code" names the cursor's line. |
 | 2026-12-26 | Exports | In project only | In the app they go anywhere on the disk, by the browse dialog (ADR 0092). |
+| 2026-12-26 | Docs | List by folder | Project documents stand under their folders, and decisions with numbers by their numbers. |
+| 2026-12-26 | Docs | One fold button | It shuts all groups or opens them. Two took the panel's name away in a narrow window. |
 
 ---
 

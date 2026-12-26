@@ -1795,6 +1795,7 @@ export async function ask(
 	if (channel === "chat") {
 		addEntry({ role: "user", text: options.show ?? text, ...(options.turn ? { turn: options.turn } : {}) });
 	}
+	let well = false;
 	try {
 		if (snapshot(agent).status.state !== "ready") await start();
 		if (!stillCurrent()) return null;
@@ -1837,6 +1838,7 @@ export async function ask(
 
 		const outcome = because ? { because } : reply.outcome === "interrupted" && turns.stopping ? "stopped by you" : reply.outcome;
 		const stopped = outcome !== reply.outcome;
+		well = outcome === "succeeded";
 		if (channel === "chat") {
 			if (turnState.streamedEntryId === null && typeof reply.text === "string" && (reply.text.length > 0 || Boolean(reply.reasoning))) {
 				addEntry({
@@ -1914,8 +1916,13 @@ export async function ask(
 			});
 		}
 		if (stillCurrent() && channel === "chat") persistCurrentThread();
+		// Once what asked has seen to its answer.
+		if (isOwnTurn) setTimeout(() => turnEnds.forEach((told) => told(well)));
 	}
 }
+
+/** Told when a turn has ended, with whether it ended as it should: not stopped, and not failed. */
+export const turnEnds = new Set<(well: boolean) => void>();
 
 /**
  * Asks a turn that the app ended for its closing words, in the same conversation and with no tool that answers. It had

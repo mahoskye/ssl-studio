@@ -34,7 +34,10 @@ import {
 	folderFor,
 	holdsRoot,
 	menuEntriesFor,
+	edgeStep,
 	nameProblem,
+	placeNamed,
+	sizeMark,
 	NEW_FILE,
 	NEW_FOLDER,
 	OPEN,
@@ -973,6 +976,18 @@ describe("B6, B8, B9 & Path/Drop Helpers [REQ-05][REQ-07][REQ-08][REQ-09][KNOB-0
 		expect(nameProblem("../escape.ssl")).not.toBe("");
 		expect(nameProblem("ok.ssl")).toBe("");
 		expect(nameProblem("sub/deep/ok.ssl")).toBe("");
+		// Held at an edge of the tree, a thing dragged takes the tree on; in the middle it stays.
+		expect([edgeStep(300, 100, 500), edgeStep(133, 100, 500), edgeStep(467, 100, 500)]).toEqual([0, 0, 0]);
+		expect(edgeStep(101, 100, 500)).toBeLessThan(edgeStep(125, 100, 500));
+		expect(edgeStep(125, 100, 500)).toBeLessThan(0);
+		expect(edgeStep(499, 100, 500)).toBe(-edgeStep(101, 100, 500));
+		// Where a typed name puts it: under the folder, beside it, and never outside of what is open (ADR 0093).
+		const roots = ["/w/app", "/w/lib"];
+		expect(placeNamed("/w/app/src/Orders", "Days.ssl", roots)).toEqual({ path: "/w/app/src/Orders/Days.ssl" });
+		expect(placeNamed("/w/app/src/Orders", " ../Shared/Days.ssl ", roots)).toEqual({ path: "/w/app/src/Shared/Days.ssl" });
+		expect(placeNamed("C:\\p\\src\\Orders", "..\\Shared\\Days.ssl", ["C:\\p"])).toEqual({ path: "C:\\p\\src\\Shared\\Days.ssl" });
+		for (const name of ["../../../Days.ssl", "../../../lib/Days.ssl", "../../../app"]) expect(placeNamed("/w/app/src/Orders", name, roots).problem).toContain("outside the open folder");
+		for (const name of ["", "..", "a/../b.ssl", "a//b.ssl"]) expect(placeNamed("/w/app/src/Orders", name, roots).problem).not.toBeUndefined();
 
 		expect(sanitizeDropName("ghost.ssl-studio-tmp")).toBe("ghost");
 		expect(sanitizeDropName(".ssl-studio-tmp")).toBe("imported");
@@ -1029,6 +1044,7 @@ describe("B4, B10 & Visual/A11y Invariants [REQ-03][REQ-11][REQ-14][KNOB-03][KNO
 		expect(level(10 * 1024, DEFAULT_SETTINGS.limits.bytes)).toBe("ok");
 		expect(level(45 * 1024, DEFAULT_SETTINGS.limits.bytes)).toBe("near");
 		expect(level(55 * 1024, DEFAULT_SETTINGS.limits.bytes)).toBe("over");
+		expect(["Big.ssl", "Big.ds", "night.log", "price-list.csv", "seed.sql"].map((name) => sizeMark(name, 55 * 1024, DEFAULT_SETTINGS.limits.bytes))).toEqual(["over", "over", "ok", "ok", "ok"]);
 
 		// KNOB-03 / KNOB-08 helpers
 		expect(clampExplorerHeight("999", OPEN_EDITORS_MIN_H, OPEN_EDITORS_MAX_H, 120)).toBe(OPEN_EDITORS_MAX_H);
@@ -2624,6 +2640,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-5..C3-10)", () => {
 			rpcHandlers.docs = () => [];
 			rpcHandlers.linksTo = () => [];
 			rpcHandlers.namesIn = () => [];
+			rpcHandlers.search = () => [];
 			explorerPrompts.ask = async () => "Renamed.ssl";
 			await renameFile("/w/primary/Old.ssl");
 			expect(historyEvents).toContain("/w/primary/Old.ssl");

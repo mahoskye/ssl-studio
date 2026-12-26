@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { history } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
@@ -89,7 +90,7 @@ mock.module(resolve(import.meta.dir, "../src/view/editor/markdownLive.ts"), () =
 }));
 
 const { connect } = await import("../src/view/backend");
-const { resolveMermaidSvgDimensions } = await import("../src/view/editor/cmMermaid");
+const { mermaidFit, resolveMermaidSvgDimensions } = await import("../src/view/editor/cmMermaid");
 const { cmJoinLines, cmRedo, cmToggleBold, cmUndo, historyFallbackFacet } = await import("../src/view/editor/cmKeymap");
 const { applyMarkdownFormatToTextarea } = await import("../src/view/editor/cmLiveShared");
 const { computeTextareaCompletions } = await import("../src/view/editor/cmCompletion");
@@ -137,6 +138,26 @@ describe("Round 4A — Mermaid PNG SVG dimension resolution", () => {
 		expect(resolveMermaidSvgDimensions("520", "310", null)).toEqual({ width: 520, height: 310 });
 		expect(resolveMermaidSvgDimensions("420px", "260px", { width: 0, height: 0 })).toEqual({ width: 420, height: 260 });
 		expect(resolveMermaidSvgDimensions("100%", "310", null)).toEqual({ width: 800, height: 310 });
+	});
+
+	test("a drawing is opened whole: at its own size where the window has room, else as large as fits", () => {
+		const svg = (box: string) => `<svg viewBox="${box}" width="100%"></svg>`;
+		expect(mermaidFit(svg("0 0 640 320"), 1440, 900)).toEqual({ width: 640, fit: 1 });
+		const tall = mermaidFit(svg("-8 -8 900.4 3000"), 1440, 900);
+		expect(tall.width).toBe(901);
+		expect(tall.fit * 3000).toBeLessThan(900);
+		expect(tall.fit * 3000).toBeGreaterThan(700);
+		const wide = mermaidFit(svg("0 0 4000 200"), 720, 800);
+		expect(wide.fit * 4000).toBeLessThan(720);
+		expect(wide.fit * 4000).toBeGreaterThan(560);
+		expect(mermaidFit("<svg></svg>", 1440, 900)).toEqual({ width: 800, fit: 1 });
+	});
+
+	test("a label is not broken by the editor's own line breaking: its box was measured with the words whole", () => {
+		const css = readFileSync(resolve(import.meta.dir, "../src/view/editor/cmLive.css"), "utf8");
+		const rule = /\.cm-md-mermaid-stage svg \{([^}]*)\}/.exec(css)?.[1] ?? "";
+		expect(rule).toContain("overflow-wrap: normal;");
+		expect(rule).toContain("word-break: normal;");
 	});
 });
 

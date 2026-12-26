@@ -47,6 +47,8 @@ export type Browsed = {
 	entries: BrowseEntry[];
 	/** How many more there are than were listed. */
 	more: number;
+	/** The folder this one is a link to, when it stands in an open folder and leads out of it. */
+	leads?: string;
 };
 export type BrowseEntry = { name: string; path: string; kind: "file" | "dir"; hidden?: boolean };
 /** Somewhere to begin: the person's own folders, and the drives. */
@@ -328,14 +330,19 @@ export type GitMergeResult = GitActionResult & { conflict?: boolean; staged?: bo
 export type StageParts = { unstage?: boolean; original: string; proposed: string; from?: string; changes: PartChange[] };
 
 /** What a stash takes: only these files, and also those git does not follow yet. */
-export type GitStashOptions = { paths?: string[]; untracked?: boolean };
-export type GitStashResult = { ok: boolean; message: string; entries?: { ref: string; message: string }[] };
+/** `id` is the stash's commit: "stash@{1}" is another one as soon as somebody stashes something. */
+export type GitStashOptions = { paths?: string[]; untracked?: boolean; id?: string };
+export type GitStashAction = "push" | "pop" | "apply" | "list" | "drop" | "store";
+export type GitStashResult = { ok: boolean; message: string; entries?: { ref: string; message: string; id?: string }[] };
 
 /**
  * One match of a search. A hit of a regular expression that is to be replaced from (`searchScan` with `open`)
  * says also where its groups lie on the line: what it becomes is then worked out without running the expression.
  */
 export type SearchHit = { path: string; line: number; column: number; length: number; text: string; textOffset?: number } & Groups;
+
+/** What a search found, and whether its time ran out. `ignored` files the search was for, too, were not looked in, as `.gitignore` names them. */
+export type SearchScan = { hits: SearchHit[]; timedOut: boolean; marks?: Record<string, string>; ignored?: number };
 
 export type ToolStatus = {
 	/** Found and runnable. */
@@ -564,8 +571,11 @@ export interface BackendApi {
 	browsePlaces(): Promise<BrowsePlace[]>;
 	/** Makes a folder where something is being saved. Outside the open folders only in the app. */
 	browseNewFolder(path: string): Promise<void>;
-	/** Writes an export outside the open folders, in the app only. Inside them a file is written as any other is. */
-	writeOutside(path: string, text: string): Promise<void>;
+	/**
+	 * Writes an export outside the open folders, in the app only. Inside them a file is written as any other is.
+	 * `replace` is the person's yes to replacing what is there; without it a file that is there is left alone, and this fails.
+	 */
+	writeOutside(path: string, text: string, replace?: boolean): Promise<void>;
 	/** Every file in the workspace (for quick open), up to a limit. */
 	files(): Promise<string[]>;
 	/** Sizes in bytes of workspace files (missing ones are left out). */
@@ -621,7 +631,7 @@ export interface BackendApi {
 	/** Switches to an existing local Git branch. */
 	gitCheckout(branch: string, repoRoot?: string): Promise<GitActionResult>;
 	/** Pushes, pops, applies (optionally by validated `stash@{n}` ref in `message`), or lists local Git stash entries. */
-	gitStash(action: "push" | "pop" | "apply" | "list", message?: string, repoRoot?: string, options?: GitStashOptions): Promise<GitStashResult>;
+	gitStash(action: GitStashAction, message?: string, repoRoot?: string, options?: GitStashOptions): Promise<GitStashResult>;
 	/** Makes a branch where the folder stands, or at a tag, a branch or a commit, and switches to it. */
 	gitCreateBranch(branch: string, repoRoot?: string, from?: string): Promise<GitActionResult>;
 	/** Merges a local branch into the one that is checked out. */
@@ -690,7 +700,7 @@ export interface BackendApi {
 	 * Given, even empty, the answer has `marks` too: for each file something was found in, a mark of its text as it
 	 * was searched (`textMark`), for a replace to be held to (`asSearched`).
 	 */
-	searchScan(query: string, options: SearchOptions, open?: OpenText[]): Promise<{ hits: SearchHit[]; timedOut: boolean; marks?: Record<string, string> }>;
+	searchScan(query: string, options: SearchOptions, open?: OpenText[]): Promise<SearchScan>;
 	/**
 	 * Replaces every match in the files named, on disk, each as it is written now. Says how many in each; a file
 	 * that could not be written is left as it was and says why. Each file as it was is kept in local history.
@@ -769,6 +779,8 @@ export interface BackendApi {
 		rasterizedImages?: Record<string, string>;
 		toc?: boolean;
 		headerFooter?: boolean;
+		/** The person's yes to replacing a file outside the open folders. */
+		replace?: boolean;
 	}): Promise<{ path: string; bytes: number }>;
 	/** Imports a `.docx`, `.html`, or `.md` document into the workspace as Markdown (extracting embedded images). */
 	importDocFile(request: {

@@ -833,8 +833,12 @@ describe("Integrated Terminal & Selftest — Backend RPC & Browser Web Host", ()
 					}
 				} else {
 					await be.api.openFolder(primary);
-					await be.api.addWorkspaceFolder(secondary);
-					await be.api.addWorkspaceFolder(roDir, { readOnly: true });
+					// From the second time on the folder brings the two along (ADR 0093).
+					const { folders } = (await be.api.workspace())!;
+					if (folders!.length === 1) {
+						await be.api.addWorkspaceFolder(secondary);
+						await be.api.addWorkspaceFolder(roDir, { readOnly: true });
+					}
 				}
 				const reqCwd =
 					row.cwd === "primary"
@@ -867,8 +871,9 @@ describe("Integrated Terminal & Selftest — Backend RPC & Browser Web Host", ()
 			}
 
 			// Live multi-root mutation (Primary switch) preserves active terminals; closeWorkspace disposes them
+			// The folder brings the other one along: it was added to it above (ADR 0093).
 			await be.api.openFolder(primary);
-			await be.api.addWorkspaceFolder(secondary);
+			expect((await be.api.workspace())!.folders!.map((each) => each.path)).toContain(secondary);
 			const live = await be.api.terminalCreate({ title: "SurvivesPrimarySwitch" });
 			await be.api.setWorkspaceFolderOptions(secondary, { primary: true });
 			expect((await be.api.terminalList()).some((t) => t.id === live.id)).toBe(true);

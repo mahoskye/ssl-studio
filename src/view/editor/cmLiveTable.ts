@@ -18,6 +18,7 @@ import {
 	docLineToTableRow,
 	enterTableRow,
 	formatTable,
+	makeEdit,
 	insertTableColumn,
 	insertTableRow,
 	locateTableCell,
@@ -113,7 +114,7 @@ export function mergeTsvIntoTable(
 			working.rows[safeRow + rOff]![safeCol + cOff] = serializeTableCell(srcRow[cOff]!);
 		}
 	}
-	return formatTable(working, safeRow + grid.length - 1, safeCol + maxCols - 1);
+	return makeEdit(working, safeRow + grid.length - 1, safeCol + maxCols - 1);
 }
 
 /**
@@ -384,7 +385,7 @@ export class TableWidget extends WidgetType {
 				const { dest } = place;
 				if (place.away) {
 					try {
-						await backend.writeOutside(dest, csvText);
+						await backend.writeOutside(dest, csvText, place.replacing);
 						notify(`Exported table to ${dest}.`);
 					} catch (err: any) {
 						notify(`Could not export CSV: ${err?.message ?? err}`, "error");

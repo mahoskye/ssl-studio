@@ -656,3 +656,12 @@ mahoskye/starlims-lsp#410, L27 as #411.
 - **Wanted:** a check of its own that can be turned on, for a name that is assigned and
   declared nowhere in the file. The style guide asks for `:DECLARE` for every local
   variable.
+
+### L29: a call whose script is not there is called resolved (found on 2026-12-26, not filed yet)
+
+- **Now:** `DoProc("Reports.DayCount.LateCount")` after the script was moved to
+  `Orders/DueDate.ssl`: `ssl/callGraph` gives the call with `resolved: true` and leads to
+  `LateCount` of `Orders.DueDate`, since a procedure of that name is there. Only `target`
+  still has the written name. The app compares the two by itself to list such a call.
+- **Wanted:** `resolved: false` where the script that is named does not exist. A script of
+  another name could be given beside it, as a guess.

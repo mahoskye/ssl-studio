@@ -44,7 +44,7 @@ import { assistOf, planAgentHandoffOptions } from "../plan/run";
 import { docs, isMarkdown } from "../project";
 import { activeDoc, activePath, applyText, holdsPendingEdit, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, planMode, setMarkdownMode, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, loadMarkdownTemplates, manageTemplates, newNoteFromTemplate } from "../templater";
-import { IconButton, Row, RowGroup, Rows, setFolds } from "./Rows";
+import { FoldAll, IconButton, Row, RowGroup, Rows } from "./Rows";
 import { SectionSplitter } from "./SectionSplitter";
 
 let lastHandledPlanTabSeq = 0;
@@ -816,8 +816,7 @@ export function Palette() {
 			<div class="panel-title">
 				<span>Palette</span>
 				<Show when={!graphBridge() && !planBridge() && activeMdPath()}>
-					<IconButton label="Collapse all" title="Collapse all sections" icon="collapse-all" onClick={() => setFolds(MD_PALETTE_FOLDS, true)} />
-					<IconButton label="Expand all" title="Expand all sections" icon="expand-all" onClick={() => setFolds(MD_PALETTE_FOLDS, false)} />
+					<FoldAll names={() => MD_PALETTE_FOLDS} what="section" />
 				</Show>
 			</div>
 			<Show

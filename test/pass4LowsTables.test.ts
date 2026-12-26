@@ -247,7 +247,7 @@ describe("B9-2: the table's export asks before it writes over a text file too la
 		const start = src.indexOf("export async function exportTableRowsToFile(");
 		const end = src.indexOf("export type OffsetTextEdit", start);
 		const fn = src.slice(start, end);
-		expect(fn).toContain("const exists = await fileExists(dest);");
+		expect(fn).toContain("const exists = !place.away && (await fileExists(dest));");
 		expect(fn).not.toContain("backend.read(");
 		expect(fn.indexOf("await fileExists(dest)")).toBeGreaterThan(-1);
 		expect(fn.indexOf("await fileExists(dest)")).toBeLessThan(fn.indexOf("Overwrite existing file"));

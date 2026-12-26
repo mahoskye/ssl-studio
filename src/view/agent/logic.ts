@@ -156,7 +156,7 @@ const WITH_READING_TOOLS = [
 const WITH_EDITOR_TOOLS = [
 	"You have tools for this project: editor_read, editor_search, editor_reference, editor_edit, editor_create and editor_check. What is written above is as it is now: read only what is not there. What SSL has and how it is called is in editor_reference, not in the project: do not search the project for examples of it, and make no file to try it out.",
 	"If code is to change, or a file is to be made, call editor_edit or editor_create at once: no code and no analysis in your answer before or after it. Where the tool's answer names something that your change broke, put it right with another edit. Rename nothing, and change no other line than what is asked needs. Then say in one to three sentences what is different now, without the code: the user sees it in the editor.",
-	"You cannot run anything here, neither SSL nor SQL nor a test, and a search does not count or add up. A number that you were not given and have not read does not go into a test, a document or your answer as if it were known: leave the place out, and say which number the user has to find. Write nowhere that something was worked out, tested or works when nobody has run it. When you wrote code or a test, end with what the user still has to run.",
+	"You cannot run anything here, neither SSL nor SQL nor a test, and a search does not count or add up. Nor can you commit or push: what you made is written, not committed. A number that you were not given and have not read does not go into a test, a document or your answer as if it were known: leave the place out, and say which number the user has to find. Write nowhere that something was worked out, tested or works when nobody has run it. When you wrote code or a test, end with what the user still has to run.",
 	"If the user asks a question, answer it and change nothing.",
 ];
 
@@ -465,7 +465,14 @@ export function cutNote(cut: boolean, kept: boolean): string | null {
 	return `This prompt looks cut off: the model took in exactly as much as its context holds, or less than it was sent, so it missed part of it${kept ? ", most likely the start of this conversation: the ticket and the earlier questions" : ""}. With Ollama, set a larger context (docs/INSTALL.md)${kept ? ", or start a new conversation" : ""}.`;
 }
 
-export const NOT_SENT = "Not sent: the agent is still working on the last request. Your question is kept here. Send it when the reply ends, or stop the reply.";
+export const NOT_SENT = "Not sent, because the reply before it was stopped or failed. Send it when you are ready.";
+
+/** A question that is asked when the reply ends, as in VS Code: with the file and the ticket it was written about. */
+export type Waiting = { text: string; path: string | null; ticket: string };
+
+/** One more question for the agent at work. They go as one: a reply takes minutes, and what is added is mostly about the same. */
+export const waitsWith = (waiting: Waiting | null, next: Waiting): Waiting =>
+	waiting ? { text: `${waiting.text}\n\n${next.text}`, path: waiting.path === next.path ? next.path : null, ticket: next.ticket || waiting.ticket } : next;
 
 /** The project's scripts by path, those beside the open one first, in as many lines as fit. */
 export function scriptsSaid(paths: readonly string[], open: string, most: number): string {
@@ -499,12 +506,11 @@ export function followsEnd(at: { scrollTop: number; scrollHeight: number; client
 	return { pinned: atEnd || (was.pinned && at.scrollTop >= was.top), top: at.scrollTop };
 }
 
-/** What Send does with the draft. The draft is cleared only when it goes out. */
-export function composerSend(draft: string, busy: boolean): { send: string | null; draft: string; why?: string } {
+/** What Send does with the draft: it goes out, or it waits for the reply to end. */
+export function composerSend(draft: string, busy: boolean): { send?: string; wait?: string; draft: string } {
 	const question = draft.trim();
-	if (!question) return { send: null, draft };
-	if (busy) return { send: null, draft, why: NOT_SENT };
-	return { send: question, draft: "" };
+	if (!question) return { draft };
+	return { ...(busy ? { wait: question } : { send: question }), draft: "" };
 }
 
 export type StepState = "pending" | "running" | "review" | "accepted" | "rejected" | "unchanged" | "failed";

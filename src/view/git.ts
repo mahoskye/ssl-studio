@@ -480,6 +480,20 @@ export async function takeSide(file: GitFile, side: "current" | "incoming"): Pro
 	await openFirstConflict(repoForPath(file.path)?.root);
 }
 
+/** Takes a side in every place of a file that is in conflict. The rest stays as git put it together, and nothing is saved. */
+export async function takeEverywhere(path: string, side: "current" | "incoming"): Promise<void> {
+	const startId = gitWorkspaceIdentity();
+	if (isFileOrRepoReadOnly(path)) return notify("Cannot settle a conflict in a read-only workspace folder.", "error");
+	await openConflict(path);
+	if (gitWorkspaceIdentity() !== startId) return;
+	const { takeAll, afterLastConflict } = await import("./editor/conflictMarks");
+	const model = documents.get(canonical(path))?.model;
+	if (!model || model.isDisposed()) return;
+	const took = takeAll(model, side);
+	if (hasConflictMarks(model.getValue())) return notify(`${took ? `What is left in ${baseName(path)}` : baseName(path)} is to be settled by hand.`);
+	if (took) await afterLastConflict(canonical(path));
+}
+
 /** The next file with something to settle, if there is one: first those that are settled in their text. */
 export async function openFirstConflict(repoRoot?: string): Promise<void> {
 	const left = repoStatusFor(repoRoot)?.files.filter((each) => each.unstaged === "conflict" && !each.settled) ?? [];
@@ -617,7 +631,7 @@ async function seenAgain(path: string, there: boolean, isStale: () => boolean): 
 		// Reload cleanly from disk (unsaved changes included) without closing the open tab.
 		await revert(canon);
 	} else {
-		await fileChangedOnDisk(path);
+		await fileChangedOnDisk(path, { treeAfter: true });
 	}
 	if (isStale()) return;
 	historyChanged.fire(canon);
@@ -704,7 +718,7 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 		if (isStale()) return;
 		if (!onDisk) fileRemoved(file.path);
 		else if (documents.get(canon)) await revert(canon);
-		else await fileChangedOnDisk(file.path);
+		else await fileChangedOnDisk(file.path, { treeAfter: true });
 		if (isStale()) return;
 		historyChanged.fire(canon);
 		done++;
@@ -736,7 +750,7 @@ export function repoRootsFor(repoRoot?: string): string[] {
 /**
  * Reconciles open editor buffers belonging to `repoRoot` immediately after a disk-mutating Git command
  * (`checkout`, `stash push/pop/apply`) so clean tabs reload/close without relying solely on OS `fs.watch`,
- * while dirty tabs are flagged if changed on disk (ADR 0009).
+ * while dirty tabs are flagged if changed on disk (ADR 0009). The caller gives the tree its new version afterwards, once.
  */
 export async function reconcileOpenTabsForRepo(repoRoot?: string): Promise<void> {
 	const startId = gitWorkspaceIdentity();
@@ -752,7 +766,7 @@ export async function reconcileOpenTabsForRepo(repoRoot?: string): Promise<void>
 		if (existing && !(p in existing)) {
 			fileRemoved(p);
 		} else {
-			await fileChangedOnDisk(p);
+			await fileChangedOnDisk(p, { treeAfter: true });
 		}
 	}
 }

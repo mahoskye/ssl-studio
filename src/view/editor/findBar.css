@@ -147,6 +147,3 @@
 .cm-find-second {
 	padding-left: calc(32px * var(--ui-scale));
 }
-.cm-find-bar [hidden] {
-	display: none;
-}

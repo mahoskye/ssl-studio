@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Git } from "../src/bun/git";
-import { branchLabel, stepMessage, commitAsks, commitProblem, conflictSaid, GIT_ACTIONS, NOTHING_STAGED, rowMenuEntries, SETTLED_NOT_STAGED } from "../src/shared/gitStatus";
+import { branchLabel, stepMessage, commitAsks, commitProblem, conflictSaid, GIT_ACTIONS, NOTHING_STAGED, rowMenuEntries, SETTLED_NOT_STAGED, stashName } from "../src/shared/gitStatus";
 
 /** A repository with one commit: two scripts and a folder beside them. */
 async function repository(run: (at: { root: string; git: Git; sh: (...args: string[]) => string; put: (name: string, text: string) => void; read: (name: string) => string }) => Promise<void>) {
@@ -231,6 +231,10 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			const offered = (file: (typeof files)[number]) => rowMenuEntries(file, false).includes(GIT_ACTIONS.acceptIncoming);
 			expect(files.map(offered)).toEqual([true, true, true]);
 			expect(offered({ ...files[0]!, twoTexts: true })).toBe(false);
+			// A text has its places, and a side is taken in each of them until none is left.
+			const all = (settled?: true) => rowMenuEntries({ ...files[0]!, twoTexts: true, ...(settled ? { settled } : {}) }, false).filter((each) => each === GIT_ACTIONS.acceptAllCurrent || each === GIT_ACTIONS.acceptAllIncoming);
+			expect(all()).toEqual([GIT_ACTIONS.acceptAllCurrent, GIT_ACTIONS.acceptAllIncoming]);
+			expect(all(true)).toEqual([]);
 			// Whose the one in the folder is, for a page that cannot show it by marks.
 			expect(await at.git.sides(bytes)).toEqual({ current: 5, incoming: 7, folder: "current" });
 			expect(await at.git.sides(gone)).toEqual({ current: null, incoming: 11, folder: "incoming" });
@@ -295,6 +299,49 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			} finally {
 				below.dispose();
 			}
+		});
+	});
+
+	test("[REQ-09] with the new files, all of them are put aside and come back: at the repository's top and from a folder below it", async () => {
+		await repository(async ({ root, git, put, read }) => {
+			const below = new Git(join(root, "src"));
+			try {
+				for (const [at, name] of [[git, "all"], [below, "src only"]] as const) {
+					put("src/Due.ssl", ":RETURN 2;\n");
+					put("src/New.ssl", ":RETURN 9;\n");
+					expect(await at.stash("push", name, undefined, { untracked: true })).toEqual({ ok: true, message: `Stashed the changes of 2 files: ${name}.` });
+					expect([existsSync(join(root, "src/New.ssl")), read("src/Due.ssl")]).toEqual([false, ":RETURN 1;\n"]);
+					expect((await at.stash("pop")).ok).toBe(true);
+					expect([read("src/New.ssl"), read("src/Due.ssl")]).toEqual([":RETURN 9;\n", ":RETURN 2;\n"]);
+				}
+			} finally {
+				below.dispose();
+			}
+		});
+	});
+
+	test("[REQ-09] one stash is dropped, the one that was shown and no other, and can be had back", async () => {
+		await repository(async ({ git, put, read }) => {
+			for (const name of ["first", "second"]) {
+				put("src/Due.ssl", `:RETURN "${name}";\n`);
+				await git.stash("push", name);
+			}
+			const names = async () => (await git.stash("list")).entries!.map((entry) => stashName(entry.message));
+			const [second, first] = (await git.stash("list")).entries!;
+			expect(await names()).toEqual(["second", "first"]);
+			// Somebody has stashed something since the list was shown: the same name is another one now.
+			put("src/Due.ssl", ":RETURN 3;\n");
+			await git.stash("push", "third");
+			expect(await git.stash("drop", second!.ref, undefined, { id: second!.id })).toEqual({ ok: false, message: "The list of stashes has changed since it was shown. Nothing was dropped." });
+			expect(await names()).toEqual(["third", "second", "first"]);
+			expect(await git.stash("drop", "stash@{1}", undefined, { id: second!.id })).toEqual({ ok: true, message: 'Dropped the stash "second".' });
+			expect(await names()).toEqual(["third", "first"]);
+			expect(await git.stash("store", second!.message, undefined, { id: second!.id })).toEqual({ ok: true, message: 'The stash "second" is in the list again.' });
+			expect(await names()).toEqual(["second", "third", "first"]);
+			expect((await git.stash("pop")).ok).toBe(true);
+			expect(read("src/Due.ssl")).toBe(':RETURN "second";\n');
+			for (const id of [undefined, "", "--all", first!.id!.slice(0, 12)]) expect((await git.stash("drop", "stash@{0}", undefined, { id })).message).toStartWith("Invalid stash reference");
+			expect(await names()).toEqual(["third", "first"]);
 		});
 	});
 
