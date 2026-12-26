@@ -252,7 +252,7 @@ describe("what may be written outside the open folders", () => {
 			expect(existsSync(join(beside, "repo", ".git", "new"))).toBe(false);
 			// And the other way: one in the project that leads out of it is told to be one.
 			symlinkSync(beside, join(project, "src", "out"), "junction");
-			expect((await api.browse(join(project, "src", "out"))).leads).toBe(beside);
+			expect((await api.browse(join(project, "src", "out"))).leads).toBe(realpathSync.native(beside));
 			expect((await api.browse(join(project, "src"))).leads).toBeUndefined();
 			rmSync(join(project, "src", "out"));
 		});
