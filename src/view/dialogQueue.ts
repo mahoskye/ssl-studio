@@ -103,7 +103,55 @@ export type FileBrowserRequest = {
 	resolve: (picked: { path: string; rel: string } | null) => void;
 };
 
-export type DialogOverlay = DialogRequest | QuickPickRequest | QuickPickManyRequest | FileBrowserRequest;
+/** A path to save to or to open, browsed for on the disk (PathBrowser.tsx, ADR 0092). */
+export type PathBrowserOptions = {
+	title: string;
+	mode: "save" | "folder" | "file";
+	/** What its button does with the folder shown: "Open" it, "Use" it, "Add" it. */
+	verb?: string;
+	/** The folder it opens in. For a save it may not be there yet. */
+	dir: string;
+	/** The name a save starts with. */
+	name?: string;
+	/** The endings a saved file may have, the first the one it is given: ".csv". */
+	endings?: readonly string[];
+	/** What a name typed without any ending gets, where any is allowed. */
+	ending?: string;
+	/** The endings of the files to open, and what they are called together. */
+	types?: readonly string[];
+	kindOfFile?: string;
+	/** The only folders it may go in; with none given, anywhere. */
+	within?: readonly { name: string; path: string }[];
+	/** Folders to begin from, before the person's own. */
+	places?: readonly { name: string; path: string }[];
+	/** What of a file that is there: replaced, once that is said yes to; not taken; or taken as it is, for the caller to open. */
+	existing?: "replace" | "refuse" | "take";
+	/** Why nothing can be saved there, or nothing. */
+	problem?: (path: string) => string;
+	/** What replacing this file means, where it is more than its text on the disk. */
+	replaceNote?: (path: string) => string;
+};
+
+export type PathBrowserRequest = {
+	kind: "path";
+	title: string;
+	mode: "save" | "folder" | "file";
+	verb: string;
+	dir: string;
+	name: string;
+	endings: readonly string[];
+	ending: string;
+	types: readonly string[] | null;
+	kindOfFile: string;
+	within: readonly { name: string; path: string }[] | null;
+	places: { name: string; path: string }[];
+	existing: "replace" | "refuse" | "take";
+	problem: (path: string) => string;
+	replaceNote: (path: string) => string;
+	resolve: (picked: { path: string; replacing: boolean } | null) => void;
+};
+
+export type DialogOverlay = DialogRequest | QuickPickRequest | QuickPickManyRequest | FileBrowserRequest | PathBrowserRequest;
 
 /** The button Enter presses: the first one, unless it is the dangerous one. Null is Cancel. */
 export function defaultButton(request: Pick<Request, "buttons" | "danger">): string | null {
@@ -239,6 +287,30 @@ export class DialogQueue {
 		);
 	}
 
+	/** A path browsed for: where it is, and whether a file there is to be replaced. Null when cancelled. */
+	browsePath(options: PathBrowserOptions): Promise<{ path: string; replacing: boolean } | null> {
+		return new Promise((resolve) =>
+			this.push({
+				kind: "path",
+				title: options.title,
+				mode: options.mode,
+				verb: options.verb ?? "Open",
+				dir: options.dir,
+				name: options.name ?? "",
+				endings: options.endings ?? [],
+				ending: options.ending ?? "",
+				types: options.types ?? null,
+				kindOfFile: options.kindOfFile ?? "files to open",
+				within: options.within ?? null,
+				places: [...(options.within ?? options.places ?? [])],
+				existing: options.existing ?? "replace",
+				problem: options.problem ?? (() => ""),
+				replaceNote: options.replaceNote ?? (() => ""),
+				resolve,
+			}),
+		);
+	}
+
 	/** Answers the open dialog (null cancels it) and shows the next. A request that is not the open one is ignored. */
 	finish(request: Request, answer: Answer | null) {
 		if (this.waiting[0] !== request) return;
@@ -252,6 +324,7 @@ export class DialogQueue {
 	finishOverlay<T>(overlay: QuickPickRequest<T>, value: T | null): void;
 	finishOverlay<T>(overlay: QuickPickManyRequest<T>, value: T[] | null): void;
 	finishOverlay(overlay: FileBrowserRequest, value: { path: string; rel: string } | null): void;
+	finishOverlay(overlay: PathBrowserRequest, value: { path: string; replacing: boolean } | null): void;
 	finishOverlay(overlay: DialogOverlay, value: any): void;
 	finishOverlay(overlay: DialogOverlay, value: any): void {
 		if (this.waiting[0] !== overlay) return;

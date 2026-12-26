@@ -4,6 +4,7 @@
 // live keyboard/shortcut routing, real Search.tsx exports, seeded 120-step Search UI
 // state-machine, 27-theme WCAG AA contrast sweep, CTR-02/CTR-10/CTR-11/CTR-12 contracts.
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createEffect, createRoot, createSignal, flush, snapshot } from "solid-js";
@@ -315,7 +316,7 @@ function drainDialogQueue() {
 		flush();
 	}
 }
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	currentDialogOverlay,
 	finishDialogOverlay,
 	Dialogs: () => null,

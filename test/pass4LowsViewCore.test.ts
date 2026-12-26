@@ -6,6 +6,7 @@
 // here, with Monaco and the dialogs replaced (the set-up of solid2AuditCore.test.ts, copied). The desktop window
 // itself and the error card's markup cannot be run here: what is held of them is said at each test.
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -313,7 +314,7 @@ for (const lang of [
 
 let askHandler: (prompt: string, initial?: string) => Promise<string | null> | string | null = () => null;
 let chooseHandler: (prompt: string, options?: string[]) => Promise<string | null> | string | null = () => null;
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
 	choose: async (prompt: string, options?: string[]) => chooseHandler(prompt, options),
 	quickPick: async () => null,

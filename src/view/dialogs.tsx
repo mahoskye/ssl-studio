@@ -22,6 +22,7 @@ import {
 	type DialogOverlay,
 	type FileBrowserPinnedItem,
 	type FileBrowserRequest,
+	type PathBrowserOptions,
 	type QuickPickItemData,
 	type QuickPickManyRequest,
 	type QuickPickRequest,
@@ -30,6 +31,7 @@ import {
 import { FileMark } from "./FileMark";
 import { Icon, type IconName } from "./Icon";
 import { Modal } from "./modal";
+import { PathBrowser } from "./PathBrowser";
 import { fileTier, matchWords } from "./quickRank";
 import { canonical, isInsideWorkspace, isPathReadOnly, onWorkspaceFullReset, relativeInWorkspace, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 
@@ -113,6 +115,14 @@ export function browseWorkspaceFile(options: {
 		pinnedLabel: options.pinnedLabel,
 		exclude,
 	});
+}
+
+/**
+ * Asks where to save a file, or, where the system's own dialog cannot be had, which file or folder to open: browsed
+ * for on the disk, or typed (ADR 0092). Never `ask` for a path.
+ */
+export function browsePath(options: PathBrowserOptions): Promise<{ path: string; replacing: boolean } | null> {
+	return queue.browsePath(options);
 }
 
 /** Asks for a line of text. Null when cancelled. Pass `{ secret: true }` to mask runtime credentials. */
@@ -1121,6 +1131,7 @@ export function Dialogs() {
 	onCleanup(
 		onWorkspaceFullReset(() => {
 			queue.cancelOverlaysByKind("file", null);
+			queue.cancelOverlaysByKind("path", null);
 		}),
 	);
 	return (
@@ -1132,6 +1143,8 @@ export function Dialogs() {
 					<QuickPickModal req={active} />
 				) : active.kind === "pick-many" ? (
 					<QuickPickManyModal req={active} />
+				) : active.kind === "path" ? (
+					<PathBrowser req={active} finish={(picked) => queue.finishOverlay(active, picked)} />
 				) : (
 					<FileBrowserModal req={active} />
 				)

@@ -1,6 +1,7 @@
 // Deterministic view-layer, LSP session, state-reconciliation, and UI-contract
 // assurance tests for Multi-Root Workspaces (docs/features/multi-root-workspaces.md, ADR 0056).
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -258,7 +259,7 @@ mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.
 let askHandler: (prompt: string, initial?: string) => Promise<string | null> | string | null = () => null;
 let chooseHandler: (prompt: string, options?: string[]) => Promise<string | null> | string | null = () => null;
 let quickPickHandler: (opts: any) => Promise<any> | any = () => null;
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	Dialogs: () => null,
 	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
 	choose: async (prompt: string, options?: string[]) => chooseHandler(prompt, options),

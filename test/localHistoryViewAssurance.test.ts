@@ -4,6 +4,7 @@
 // seeded History panel review/scrub/filter/base FSM, 27-theme WCAG AA contrast sweep, and
 // REQ-10..18, KNOB-01..03, KNOB-07, CTR-07..11, STATE-01..04, STATE-08..09, ERR-03, ERR-05..08.
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRoot, createSignal, flush, snapshot } from "solid-js";
@@ -918,7 +919,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 			}),
 		}));
 		// Full DialogQueue.unified export isolation so alphabetical LC_ALL=C CI order never poisons downstream view tests (C3-D9).
-		mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+		mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 			currentDialogOverlay: () => histDialogOverlay(),
 			finishDialogOverlay: (overlay: DialogOverlay, value: any) => histDialogQueue.finishOverlay(overlay, value),
 			ask: async (prompt: string, initial = "", options?: { secret?: boolean }) =>

@@ -4,6 +4,7 @@
 // this file puts the replacements in place before the view's modules are loaded, so a test takes those modules
 // from here. Not a test file itself: test/formatOnSaveWait.test.ts and test/lspNotAnswering.test.ts run on it.
 import { expect, mock } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { resolve } from "node:path";
 import { flush, snapshot } from "solid-js";
 import { DEFAULT_SETTINGS, type BackendEvents } from "../src/shared/protocol";
@@ -322,7 +323,7 @@ export function installFakes() {
 		mock.module(`monaco-editor/languages/definitions/${lang}/register`, () => ({}));
 	}
 
-	mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+	mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 		ask: async (prompt: string, initial?: string) => dialogs.ask(prompt, initial),
 		choose: async (prompt: string, options?: string[]) => dialogs.choose(prompt, options),
 		quickPick: async () => null,
@@ -434,6 +435,8 @@ export const asked = (method: string) => lsp.sent.filter((m) => m.method === met
 
 // --- The files, as the backend holds them ---
 /** The files as the backend holds them, each write, and how many times the server was asked to restart. */
+/** Answers a call of the backend before the files here do: a test sets it. Undefined leaves it to them. */
+export const first = { answers: (() => undefined) as (method: string, args: unknown[]) => unknown };
 export const files = { disk: new Map<string, { text: string; mtime: number }>(), written: [] as { path: string; text: string }[], restarts: 0 };
 
 export const PROCEDURE = ":PROCEDURE Demo;\n:RETURN 1;\n:ENDPROC;\n";
@@ -507,7 +510,10 @@ export function resetAll() {
 	lsp.answers = () => SILENT;
 	dialogs.ask = () => null;
 	dialogs.choose = () => null;
-	rpcHandler = (method, args) => {
+	first.answers = () => undefined;
+	rpcHandler = async (method, args) => {
+		const said = await first.answers(method, args);
+		if (said !== undefined) return said;
 		const path = String(args[0]);
 		if (method === "read") {
 			const file = files.disk.get(path);

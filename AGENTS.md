@@ -48,7 +48,8 @@
     browser) whenever the user picks from a list of items, tickets, statuses,
     or files — never a horizontal button-bar modal. Reserve centered modals
     (`choose()` / `ask()`) for compact binary/destructive confirmations and
-    single-line prompts. Menus and popovers must clamp inside the viewport and
+    single-line prompts. A place on the disk is browsed for (`browsePath()`,
+    ADR 0092), never asked for as text. Menus and popovers must clamp inside the viewport and
     flip upward/left near window edges.
   - **Keybindings & editing ergonomics:** Sublime Text. While a text editor
     has the keyboard, its editing keys come before the shell's (ADR 0034).

@@ -37,6 +37,21 @@ import type { PartChange } from "./stageParts";
 
 export type Entry = { name: string; path: string; kind: "file" | "dir"; size: number };
 
+/** A folder anywhere on the disk, as the browse dialog shows it (ADR 0092). */
+export type Browsed = {
+	path: string;
+	/** False for a folder that is not there yet: what is saved in it makes it. */
+	there: boolean;
+	/** The file's name, when what was asked for is a file: `path` is then the folder it is in. */
+	file?: string;
+	entries: BrowseEntry[];
+	/** How many more there are than were listed. */
+	more: number;
+};
+export type BrowseEntry = { name: string; path: string; kind: "file" | "dir"; hidden?: boolean };
+/** Somewhere to begin: the person's own folders, and the drives. */
+export type BrowsePlace = { name: string; path: string };
+
 export type WorkspaceFolder = {
 	/** Resolved absolute path to the folder root. */
 	path: string;
@@ -544,6 +559,13 @@ export interface BackendApi {
 	removeRecent(path: string): Promise<string[]>;
 	clearRecent(): Promise<void>;
 	list(dir: string): Promise<Entry[]>;
+	/** A folder anywhere on the disk, by its whole path, "~" for the person's own; theirs when none is given. */
+	browse(dir?: string): Promise<Browsed>;
+	browsePlaces(): Promise<BrowsePlace[]>;
+	/** Makes a folder where something is being saved. Outside the open folders only in the app. */
+	browseNewFolder(path: string): Promise<void>;
+	/** Writes an export outside the open folders, in the app only. Inside them a file is written as any other is. */
+	writeOutside(path: string, text: string): Promise<void>;
 	/** Every file in the workspace (for quick open), up to a limit. */
 	files(): Promise<string[]>;
 	/** Sizes in bytes of workspace files (missing ones are left out). */

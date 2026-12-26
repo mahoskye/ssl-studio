@@ -127,7 +127,8 @@ import {
 import { folderParts, typedParts } from "../shared/docSections";
 import type { DocFile, LinkTo, NameIn, TicketGitCommit } from "../shared/protocol";
 import { backend, fileExists, inApp } from "./backend";
-import { ask, browseWorkspaceFile, choose, quickPick, quickPickMany, type QuickPickOption } from "./dialogs";
+import { ask, browsePath, browseWorkspaceFile, choose, quickPick, quickPickMany, type QuickPickOption } from "./dialogs";
+import { exportPlace, placeSaid } from "./exportPlace";
 import { recall, remember } from "./graph/canvas";
 import { tasks, taskTally, toggleTask } from "../shared/tasks";
 import type { LinkMend } from "../shared/docChecks";
@@ -149,7 +150,7 @@ import {
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, notify, openFile, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, notify, openFile, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 
 const today = () => localDay();
 const root = () => state.workspace?.root ?? "";
@@ -653,7 +654,8 @@ export async function importTickets(given?: string) {
 		if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		[typed, from, text] = [baseName(picked.path), picked.path, picked.text];
 	} else {
-		typed ||= (await ask("The exported file (CSV or JSON): its path in this folder, or its whole path anywhere"))?.trim() ?? "";
+		// A browser tab may read only what is in the open folders: the dialog shows no more than that.
+		typed ||= (await browsePath({ title: "Import tickets", mode: "file", dir: startRoot, types: [".csv", ".tsv", ".json"], kindOfFile: "exports (CSV or JSON)", within: foldersToBrowse() }))?.path ?? "";
 		if (!typed || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		// As a person writes a path: in quotes when it was copied, from "~" for their own folder, or up and out of this one.
 		const said = typed.replace(/^(["'])(.*)\1$/, "$2");
@@ -5062,7 +5064,9 @@ export function exportCaps(ticketFolder?: string | null) {
 	});
 }
 
-/** Saves an exported file into the workspace in desktop Electrobun builds, or downloads via Blob in browser builds. */
+const openOutside = (path: string) => backend.openExternal(path).catch((e: any) => notify(`${baseName(path)} was not opened: ${String(e?.message ?? e)}`, "error"));
+
+/** Saves an exported file where the person says in desktop Electrobun builds, or downloads via Blob in browser builds. */
 export async function saveExportFile(
 	defaultRelPath: string,
 	filename: string,
@@ -5079,14 +5083,21 @@ export async function saveExportFile(
 			notify("Cannot save export inside a read-only Primary folder.", "error");
 			return false;
 		}
-		const picked = (await ask("Save export to (path in workspace)", defaultRelPath))?.trim();
-		if (!picked) return false;
+		const ending = /\.[a-z0-9]+$/i.exec(filename)?.[0].toLowerCase();
+		const place = await exportPlace("Save the export", startRoot, defaultRelPath, { anywhere: true, endings: ending ? [ending] : [] });
+		if (!place) return false;
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
-		const cleanRel = picked.replace(/\\/g, "/").replace(/^\/+/, "");
-		const dest = resolvePath(startRoot, cleanRel);
-		if (!isInside(startRoot, dest)) {
-			notify("Export path must stay inside the workspace.", "error");
-			return false;
+		const { dest } = place;
+		if (place.away) {
+			try {
+				const payload = typeof content === "function" ? await content(dest) : content;
+				await backend.writeOutside(dest, payload);
+				notify(`Saved export to ${dest}.`, "info", { label: "Open externally", run: () => void openOutside(dest) });
+				return true;
+			} catch (e: any) {
+				notify(`Could not save export: ${e?.message ?? e}`, "error");
+				return false;
+			}
 		}
 		if (isPathReadOnly(dest)) {
 			notify("Cannot save export inside a read-only workspace folder.", "error");
@@ -5095,7 +5106,7 @@ export async function saveExportFile(
 		try {
 			const exists = await fileExists(dest);
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
-			if (exists) {
+			if (exists && !place.replacing) {
 				const OVERWRITE = "Overwrite file";
 				if ((await choose(`${relativeTo(startRoot, dest)} already exists. Overwrite it?`, [OVERWRITE], { danger: OVERWRITE })) !== OVERWRITE) {
 					return false;
@@ -5404,22 +5415,16 @@ export async function saveDocxExport(
 	const startRoot = state.workspace.root;
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
-	const picked = (await ask("Save Word document to (path in workspace)", defaultRelPath))?.trim();
-	if (!picked) return false;
+	const place = await exportPlace("Save the Word document", startRoot, defaultRelPath, { anywhere: inApp, endings: [".docx"] });
+	if (!place) return false;
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
-	const cleanRel = picked.replace(/\\/g, "/").replace(/^\/+/, "");
-	const withExt = /\.docx$/i.test(cleanRel) ? cleanRel : `${cleanRel}.docx`;
-	const dest = resolvePath(startRoot, withExt);
-	if (!isInside(startRoot, dest)) {
-		notify("Export path must stay inside the workspace.", "error");
-		return false;
-	}
-	if (isPathReadOnly(dest)) {
+	const { dest } = place;
+	if (!place.away && isPathReadOnly(dest)) {
 		notify("Cannot save Word export inside a read-only workspace folder.", "error");
 		return false;
 	}
 	try {
-		const exists = await fileExists(dest);
+		const exists = !place.away && !place.replacing && (await fileExists(dest));
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 		if (exists) {
 			const OVERWRITE = "Overwrite file";
@@ -5435,7 +5440,7 @@ export async function saveDocxExport(
 			rasterizeVectorAndWebpImagesForDocx(markdown, baseDocPath),
 		]);
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
-		if (isPrimaryReadOnly() || isPathReadOnly(dest)) {
+		if (!place.away && (isPrimaryReadOnly() || isPathReadOnly(dest))) {
 			notify("Cannot save Word export inside a read-only workspace folder.", "error");
 			return false;
 		}
@@ -5455,10 +5460,10 @@ export async function saveDocxExport(
 		});
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 		setState((s) => { s.treeVersion += 1; });
-		notify(`Saved Word document to ${relativeTo(startRoot, res.path)}.`, "info", {
+		notify(`Saved Word document to ${placeSaid({ ...place, dest: res.path })}.`, "info", {
 			label: "Open externally",
 			run: () => {
-				if (sameWorkspace(startRoot, startWsKey, startEpoch)) void backend.openExternal(res.path);
+				if (sameWorkspace(startRoot, startWsKey, startEpoch)) void openOutside(res.path);
 			},
 		});
 		return true;
@@ -7617,9 +7622,10 @@ export async function importLegacyDoc(
 
 	let sourcePath = explicitSourcePath?.trim() || undefined;
 	if (!sourcePath && state.info?.host !== "app") {
-		const typed = (await ask("Full path to the .docx, .html, or .md file to import"))?.trim();
-		if (!typed || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-		sourcePath = typed.replace(/^(["'])(.*)\1$/, "$2");
+		// A browser tab may read only what is in the open folders.
+		const picked = await browsePath({ title: "Import a document", mode: "file", dir: startRoot, types: [".docx", ".html", ".htm", ".md", ".markdown"], kindOfFile: "documents to import", within: foldersToBrowse() });
+		if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+		sourcePath = picked.path;
 	}
 	if (isPrimaryReadOnly() || isPathReadOnly(destDir)) {
 		notify("Cannot import into a read-only workspace folder.", "error");

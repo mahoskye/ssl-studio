@@ -5,6 +5,7 @@
 // fileRemoved / heldFromBefore tests, FilterBox lifecycle, FileMark/fileIcon, and a
 // seeded 120-step Explorer UI state-machine test.
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRoot, createSignal, flush, snapshot } from "solid-js";
@@ -413,7 +414,7 @@ const explorerDialogQueue = DialogQueue.unified(setExplorerDialogOverlay);
 const currentDialogOverlay = () => explorerDialogOverlay();
 const finishDialogOverlay = (overlay: DialogOverlay, value: any) => explorerDialogQueue.finishOverlay(overlay, value);
 function installExplorerDialogsMock() {
-	mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+	mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 		currentDialogOverlay,
 		finishDialogOverlay,
 		ask: (title: string, value = "", options?: { secret?: boolean }) => explorerDialogQueue.ask(title, value, options),

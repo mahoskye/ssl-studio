@@ -3,6 +3,7 @@
 // and adversarial assurance tests for Planning Mode & Flowcharts
 // (docs/features/planning-mode-and-flowcharts.md).
 import { afterAll, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -250,7 +251,7 @@ const [planDialogOverlay, setPlanDialogOverlay] = createSignal<DialogOverlay | n
 const planDialogQueue = DialogQueue.unified(setPlanDialogOverlay);
 let planTestActive = true;
 
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	currentDialogOverlay: () => planDialogOverlay(),
 	finishDialogOverlay: (overlay: DialogOverlay, value: any) => planDialogQueue.finishOverlay(overlay, value),
 	ask: async (title: string, initial = "", options?: { secret?: boolean }) => {

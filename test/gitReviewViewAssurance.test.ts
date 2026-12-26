@@ -2,6 +2,7 @@
 // Git panel, command-flow, and 27-theme WCAG AA contrast assurance tests for
 // Source Control & Review (docs/features/source-control-and-review.md).
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import DOMPurify from "dompurify";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -461,7 +462,7 @@ const gitDialogQueue = DialogQueue.unified(setGitDialogOverlay);
 let askHandler: ((prompt: string, initial?: string) => Promise<string | null> | string | null) | null = () => null;
 let chooseHandler: ((prompt: string, options?: string[], opts?: any) => Promise<string | null> | string | null) | null = () => null;
 let quickPickHandler: ((options: any) => Promise<any> | any) | null = () => null;
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	currentDialogOverlay: () => gitDialogOverlay(),
 	finishDialogOverlay: (overlay: DialogOverlay, value: any) => gitDialogQueue.finishOverlay(overlay, value),
 	ask: async (prompt: string, initial = "", options?: { secret?: boolean }) =>

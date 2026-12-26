@@ -188,6 +188,8 @@ Append-only log of changes from the initial design.
 | `2026-12-25` | Undo at a jump | One long step | Typing before `Ctrl+G` and after it went back together, one of them out of sight (0090). |
 | `2026-12-25` | Enter before code | Left as it was | `:ENDPROC;` went a level in, and a line behind a new `:IF` stayed out (0090). |
 | `2026-12-25` | Own indentation | Kept on leaving | Enter twice and a save left a line of one tab in the file (0090). |
+| `2026-12-26` | Save as | Not there | `Ctrl+Shift+S`: under another name, with what was typed; the old file stays (0092). |
+| `2026-12-26` | First save | Began at the top | The next new file is offered the folder the last one went to (0092). |
 
 ---
 

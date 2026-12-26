@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { flush } from "solid-js";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -318,7 +319,7 @@ for (const lang of [
 
 let askAnswer: string | null = null;
 let chooseAnswer: string | null = null;
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	ask: async () => askAnswer,
 	choose: async () => chooseAnswer,
 	quickPick: async () => null,

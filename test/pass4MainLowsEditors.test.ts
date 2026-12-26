@@ -14,6 +14,7 @@
 // from, and that they read them from it. The review's choice runs in the real state module against a backend that
 // is a function here, with Monaco and the dialogs replaced (the set-up of pass4LowsViewCore.test.ts, copied).
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ChangeSet } from "@codemirror/state";
@@ -336,7 +337,7 @@ for (const lang of [
 
 let askHandler: (prompt: string, initial?: string) => Promise<string | null> | string | null = () => null;
 let chooseHandler: (prompt: string, options?: string[]) => Promise<string | null> | string | null = () => null;
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
 	choose: async (prompt: string, options?: string[]) => chooseHandler(prompt, options),
 	quickPick: async () => null,

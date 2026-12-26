@@ -3,6 +3,7 @@
 // (docs/features/agent-integration-and-tidy.md).
 // Never invokes live paid providers or reads ~/.config/opencode/service.json (AGENTS.md).
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -283,7 +284,7 @@ let chooseHandler: (prompt: string, buttons: string[]) => string | null = (_p, b
 let quickPickHandler: (options: PickOptions) => unknown = (opts) => opts.items[0]?.value ?? null;
 let browseHandler: (options: { title?: string; root: string }) => { path: string; rel: string } | null = () => null;
 
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	Dialogs: () => null,
 	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
 	choose: async (prompt: string, buttons: string[]) => chooseHandler(prompt, buttons),

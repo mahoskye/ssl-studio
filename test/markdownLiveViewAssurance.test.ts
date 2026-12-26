@@ -4,6 +4,7 @@
 // Spec: docs/features/markdown-live-preview-and-inspector.md
 import { removeFolder } from "./removeFolder";
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -398,7 +399,7 @@ async function waitForDialog(timeoutMs = 1000): Promise<DialogOverlay | null> {
 	}
 	return activeTestOverlay;
 }
-mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), () => ({
+mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), () => withBrowse({
 	currentDialogOverlay,
 	finishDialogOverlay,
 	createFileBrowserState: realCreateFileBrowserState,

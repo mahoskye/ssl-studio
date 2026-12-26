@@ -2,6 +2,7 @@
 // saveSetting rollback, theme security, and 27-theme WCAG AA assurance tests for Settings, Themes & Customizations
 // (docs/features/settings-themes-and-customizations.md).
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createEffect, createMemo, createRoot, createSignal, flush, snapshot } from "solid-js";
@@ -181,7 +182,7 @@ const settingsDialogQueue = DialogQueue.unified(setSettingsDialogOverlay);
 const currentDialogOverlay = () => settingsDialogOverlay();
 const finishDialogOverlay = (overlay: DialogOverlay, value: any) => settingsDialogQueue.finishOverlay(overlay, value);
 function installSettingsDialogsMock() {
-	mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+	mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 		currentDialogOverlay,
 		finishDialogOverlay,
 		ask: (title: string, value = "", options?: { secret?: boolean }) => settingsDialogQueue.ask(title, value, options),
@@ -260,6 +261,7 @@ const {
 	state,
 	syncActiveFolderSettings,
 	syncLivePreviewMode,
+	focusRequest,
 } = await import("../src/view/state");
 
 function drainDialogQueue() {
@@ -514,6 +516,9 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 							s.workspace = structuredClone(MULTI_WS);
 						});
 						flush();
+						// Each asks for the keyboard once it is in front: what is typed next goes into its search box.
+						const keyboardWentTo: string[] = [];
+						const stopListening = focusRequest.listen((target) => void keyboardWentTo.push(`${target} ${snapshot(state).centerView}`));
 						openSettings("minimap");
 						flush();
 						expect(snapshot(state).centerView).toBe("settings");
@@ -521,6 +526,8 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 						openCustomizationsHub("mcp");
 						flush();
 						expect(snapshot(state).centerView).toBe("customizations");
+						stopListening();
+						expect(keyboardWentTo).toEqual(["editor settings", "editor customizations"]);
 						bumpCustomizationsVersion();
 						flush();
 

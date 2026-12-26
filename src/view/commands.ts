@@ -6,7 +6,7 @@ import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRe
 import { OS, shownPath } from "../shared/osWords";
 import { flush, snapshot } from "solid-js";
 import { DEFAULT_MATERIAL, isThemeMaterial, oklchThemeId, parseOklchThemeId, TONE_INFO, TONES } from "../shared/oklchTheme";
-import { ask, browseWorkspaceFile, choose, quickPick, type QuickPickOption } from "./dialogs";
+import { ask, browsePath, browseWorkspaceFile, choose, quickPick, type QuickPickOption } from "./dialogs";
 import { activeEditor, lastActiveMarkdownPath } from "./editor/EditorGroup";
 import { formatFenceInModel, formatNonSslModel, hadRecentFormatError, languageName } from "./editor/languages";
 import { pickLanguageMode } from "./editor/languagePicker";
@@ -130,12 +130,16 @@ import {
 	notifyServerDown,
 	openFile,
 	openFolder,
+	openFolderAsked,
 	openLinePicker,
 	openNewWindow,
 	openToSide,
 	openWorkspaceFile,
+	openWorkspaceFileAsked,
 	previousTab,
 	primaryFolder,
+	READ_ONLY_HERE,
+	foldersToBrowse,
 	readOnlyFolderForPath,
 	recentFiles,
 	refreshRecentFolders,
@@ -527,8 +531,8 @@ const newCode = async (kind: Parameters<typeof newCodeFile>[0]) => {
 export const commands: Command[] = [
 	// Files and tabs
 	{ id: "new-window", label: "File: New Window", detail: "Open a new SSL Studio window", run: () => void openNewWindow() },
-	{ id: "open-folder", label: "Open folder…", run: () => void openFolderCommand() },
-	{ id: "open-workspace", label: "File: Open Workspace from File…", detail: "Open a .ssl-workspace or .code-workspace file", run: () => void openWorkspaceCommand() },
+	{ id: "open-folder", label: "Open folder…", run: () => void openFolderAsked() },
+	{ id: "open-workspace", label: "File: Open Workspace from File…", detail: "Open a .ssl-workspace or .code-workspace file", run: () => void openWorkspaceFileAsked() },
 	{ id: "add-workspace-folder", label: "Workspaces: Add Folder to Workspace…", detail: "Add another folder to the current workspace", run: () => void addWorkspaceFolderCommand() },
 	{ id: "remove-workspace-folder", label: "Workspaces: Remove Folder from Workspace…", detail: "Remove a folder from the current workspace without deleting files on disk", run: () => void removeWorkspaceFolderCommand() },
 	{ id: "save-workspace-as", label: "Workspaces: Save Workspace As…", detail: "Save the open folders, Primary/Read-Only flags, and workspace settings to a .ssl-workspace file", run: () => void saveWorkspaceAsCommand() },
@@ -553,6 +557,7 @@ export const commands: Command[] = [
 	{ id: "trash-file", label: `${OS.moveToBin}…`, detail: "The Explorer's file, or the open one", run: () => void explorerDelete() },
 	{ id: "reveal-in-file-manager", label: `Reveal in ${OS.fileManager}`, detail: "Highlight the Explorer's entry or active file in the system file manager", run: () => void explorerRevealInFileManager() },
 	{ id: "save", label: "Save", run: () => void save() },
+	{ id: "save-as", label: "Save as…", detail: "The open text under another name, or in another folder. The file it came from stays as it was saved last", run: () => void save(undefined, { as: true }) },
 	{ id: "save-all", label: "Save all", run: () => void saveAll() },
 	{ id: "revert", label: "Revert file", detail: "Back to what is on disk", run: () => { const p = activePathNow(); if (p) void revert(p); } },
 	{ id: "close", label: "Close tab", detail: "What is in front: the file, or the call graph or Settings before it", run: closeFront },
@@ -1598,19 +1603,6 @@ async function askCommand() {
 	showPanel("agent");
 	const ctx = currentAgentContext();
 	await askAbout(question, true, ctx.includeWork, { ticket: ctx.ticket, workOptions: ctx.workOptions });
-}
-
-async function openFolderCommand() {
-	if (inApp) return openFolder();
-	// A browser tab has no folder dialog: ask for a path instead.
-	const path = await ask("Folder to open (absolute path)", state.workspace?.root ?? "");
-	if (path) await openFolder(path);
-}
-
-async function openWorkspaceCommand() {
-	if (inApp) return openWorkspaceFile();
-	const path = await ask("Workspace file to open (.ssl-workspace or .code-workspace path)", state.workspace?.workspaceFile ?? "");
-	if (path) await openWorkspaceFile(path);
 }
 
 async function addWorkspaceFolderCommand() {
@@ -3218,12 +3210,13 @@ export async function gitFilesSinceCommand(explicitRepoRoot?: string, place?: Gi
 		if (!files.length) return;
 	}
 	let where = `changed-since-${picked.name.replace(/[^\w.-]+/g, "-")}.csv`;
+	let folder = target.root ?? state.workspace!.root;
 	let path: string;
 	for (;;) {
-		const said = (await ask("Save the list as (a path in the project)", where))?.trim();
-		if (!said || isStale()) return;
-		where = /\.(?:csv|tsv)$/i.test(said) ? said : `${said}.csv`;
-		path = canonical(isInsideWorkspace(where) ? where : joinPath(target.root ?? state.workspace!.root, ...where.split(/[\\/]/)));
+		const to = await browsePath({ title: "Save the list of files", mode: "save", dir: folder, name: where, endings: [".csv", ".tsv"], within: foldersToBrowse(), existing: "refuse", problem: (at) => (isPathReadOnly(at) ? READ_ONLY_HERE : "") });
+		if (!to || isStale()) return;
+		path = canonical(to.path);
+		[folder, where] = [dirName(path), baseName(path)];
 		try {
 			if (await createFileWithText(path, filesCsv(files))) break;
 			if (isStale()) return;

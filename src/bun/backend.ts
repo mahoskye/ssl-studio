@@ -8,7 +8,7 @@ import type { BackendApi, BackendEvents, GitActionResult, HistoryStats, Info, Ke
 import { linkWritten } from "../shared/docLinks";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
 import { isWorkspaceFilePath, sameWorkspaceId } from "../shared/workspaceFile";
-import { hasControlChars, hasScratchSegment } from "../shared/paths";
+import { hasControlChars, hasDotGitSegment, hasScratchSegment } from "../shared/paths";
 import { redactSecrets } from "../shared/redact";
 import { renameReplacing } from "./atomic";
 import { markdownToDocx, parseDocxToMarkdown } from "./docx";
@@ -20,6 +20,7 @@ import { clearRecent, recent, removeRecent, SettingsStore } from "./settings";
 import { CustomizationsStore } from "./customizations";
 import { findLsp, findOpencode, sslFunctions, strictFindings } from "./tools";
 import { dirs } from "./paths";
+import { browse, newFolderOutside, places, writeOutside } from "./places";
 import { foldersToHold, OpenFolders, openElsewhere, servedElsewhere } from "./openFolders";
 import { Unsaved, UnsavedPathError, unsavedNotKept } from "./unsaved";
 import { fileKey, foldsCase, isPathInsideRoot, relativeWithinRoot, resolveRealPath } from "./workspace";
@@ -432,6 +433,17 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	const need = () => {
 		if (disposed || !workspace || workspace.closed) throw new Error("no workspace open");
 		return workspace;
+	};
+	/** What was exported outside the open folders since the app was started: only that may be opened from its notice. */
+	const handedOut = new Set<string>();
+	/** A path outside the open folders that something may be written to. A browser tab writes nowhere but in them. */
+	const outside = (path: string): string => {
+		if (restricted()) throw new Error(`outside the workspace: ${path}`);
+		if (!isAbsolute(path)) throw new Error(`${path} is not a whole path.`);
+		const full = resolve(path);
+		if (workspace?.findOwner(full)) throw new Error(`${path} is inside an open folder.`);
+		if (hasDotGitSegment(full)) throw new Error("Nothing is written into Git's own folder (.git).");
+		return full;
 	};
 	const rejectRoot = (ws: WorkspaceCollection, full: string, action: string) => {
 		if (ws.holdsRoot(full)) {
@@ -1355,6 +1367,24 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		removeRecent: (path) => removeRecent(path),
 		clearRecent: () => clearRecent(),
 		list: async (dir) => need().list(dir),
+		// Names only, and no more than opening the folder would show: any folder may be opened, in a browser tab too.
+		browse: async (dir) => browse(dir),
+		browsePlaces: async () => places(),
+		browseNewFolder: async (path) => {
+			if (workspace && (restricted() || workspace.findOwner(path))) {
+				const ws = need();
+				const full = ws.assertWritable(path, "create");
+				await ws.create(full, "dir");
+				return emitPeerFileChanged(ws, full);
+			}
+			await newFolderOutside(outside(path));
+		},
+		writeOutside: async (path, text) => {
+			const full = outside(path);
+			assertSafeExportFilename(full);
+			await writeOutside(full, text);
+			handedOut.add(full);
+		},
 		files: async () => {
 			const all: string[] = [];
 			for (const path of need().files()) if (all.push(path) >= 20_000) break;
@@ -2309,7 +2339,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			return docAudit(ws.primary.files, await readProject(ws.root), attachmentsFolder, { ...options, templatesFolder: effective });
 		},
 		openExternal: async (path) => {
-			const full = assertSafeWorkspaceHostPath(need(), path, "open");
+			const full = handedOut.has(resolve(path)) ? resolve(path) : assertSafeWorkspaceHostPath(need(), path, "open");
 			if (!existsSync(full)) throw new Error(`Path does not exist: ${path}`);
 			await openInSystemApp(full);
 		},
@@ -2321,15 +2351,17 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		exportDocx: async (request) => {
 			const ws = need();
 			assertSafeExportFilename(request.path);
-			const full = ws.assertWritable(request.path);
-			const ownerRoot = ws.ownerOf(full).path;
-			for (const seg of relative(ownerRoot, full).split(/[\\/]+/).filter(Boolean)) {
-				assertSafeExportSegment(seg);
+			const away = !restricted() && isAbsolute(request.path) && !ws.findOwner(request.path);
+			const full = away ? outside(request.path) : ws.assertWritable(request.path);
+			if (!away) {
+				for (const seg of relative(ws.ownerOf(full).path, full).split(/[\\/]+/).filter(Boolean)) {
+					assertSafeExportSegment(seg);
+				}
 			}
 			if (extname(full).toLowerCase() !== ".docx") {
 				throw new Error(`Export path must end with .docx: ${relative(ws.root, full)}`);
 			}
-			const baseDir = request.baseDir ? ws.inside(request.baseDir) : dirname(full);
+			const baseDir = request.baseDir ? ws.inside(request.baseDir) : away ? ws.root : dirname(full);
 			const opts: Parameters<typeof markdownToDocx>[0] & {
 				attachmentsFolder?: string;
 				docsFolder?: string;
@@ -2352,6 +2384,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				...(request.headerFooter !== undefined ? { headerFooter: request.headerFooter } : {}),
 			};
 			const bytes = markdownToDocx(opts);
+			if (away) {
+				await writeOutside(full, bytes);
+				handedOut.add(full);
+				return { path: full, bytes: bytes.byteLength };
+			}
 			const written = await ws.writeBytes(full, bytes);
 			emitPeerFileChanged(ws, written.path);
 			return { path: written.path, bytes: written.size };

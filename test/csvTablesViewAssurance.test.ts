@@ -2,6 +2,7 @@
 // multi-root, read-only, async-race, and public hygiene assurance tests for
 // CSV Registries & Table Editor (docs/features/csv-registries-and-table-editor.md).
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -848,7 +849,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				registerEditorOpener: () => ({ dispose() {} }),
 			}),
 		}));
-		mock.module(resolve(ROOT, "src/view/dialogs.tsx"), () => ({
+		mock.module(resolve(ROOT, "src/view/dialogs.tsx"), () => withBrowse({
 			currentDialogOverlay: () => activeOverlay,
 			ask: (title: string, value = "", options?: { secret?: boolean }) => testDialogQueue.ask(title, value, options),
 			choose: (title: string, buttons: string[], options?: { danger?: string; details?: Record<string, string> }) =>

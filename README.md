@@ -150,7 +150,7 @@ edits the file in the editor, and you save it.
 | Ctrl+P, Ctrl+T | Go to file, go to symbol |
 | Ctrl+Shift+P, F1 | All commands, the text editor's too |
 | Ctrl+G | Go to a line of the open file |
-| Ctrl+S, Ctrl+Alt+S | Save (formats the changed procedures), save all |
+| Ctrl+S, Ctrl+Shift+S, Ctrl+Alt+S | Save (formats the changed procedures), save as, save all |
 | Ctrl+W, Ctrl+Shift+T | Close tab (also Ctrl+F4), reopen the last closed tab |
 | Ctrl+Shift+I | Format the document (also Alt+Shift+F) |
 | Ctrl+`, Ctrl+Shift+` | Terminal, new terminal |

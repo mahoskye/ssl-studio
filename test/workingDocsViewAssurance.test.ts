@@ -3,6 +3,7 @@
 // Working Documents, Tickets & Exports.
 // Spec: docs/features/working-documents-tickets-and-exports.md
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -290,7 +291,7 @@ let chooseHandler: (prompt: string, options?: string[], opts?: any) => Promise<s
 let quickPickHandler: (options: any) => Promise<any> | any = () => null;
 let quickPickManyHandler: (options: any) => Promise<any> | any = () => null;
 function workingDocsDialogsExports() {
-	return {
+	return withBrowse({
 		currentDialogOverlay: () => activeTestOverlay,
 		finishDialogOverlay: (overlay: DialogOverlay, value: unknown) => testDialogQueue.finishOverlay(overlay, value),
 		createFileBrowserState: realCreateFileBrowserState,
@@ -310,7 +311,7 @@ function workingDocsDialogsExports() {
 			dialogSuiteActive ? Promise.resolve(null) : testDialogQueue.browseWorkspaceFile(options),
 		Dialogs: () => null,
 		FileBrowserModal: () => null,
-	};
+	});
 }
 function installWorkingDocsDialogsMock() {
 	mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), workingDocsDialogsExports);

@@ -98,6 +98,7 @@ export const MENU_BAR: BarMenu[] = [
 			]),
 			"separator",
 			forFile("Save", "save"),
+			forFile("Save as…", "save-as"),
 			forFile("Save all", "save-all"),
 			forFile("Revert file", "revert"),
 			"separator",
@@ -140,8 +141,7 @@ export const MENU_BAR: BarMenu[] = [
 				forFolder(`${OS.moveToBin}…`, "trash-file"),
 				"separator",
 				forFolder(`Reveal in ${OS.fileManager}`, "reveal-in-file-manager"),
-			]),
-			sub("Copy Path", [
+				"separator",
 				forFile("Copy path", "copy-path"),
 				forFile("Copy path in the project", "copy-relative-path"),
 				forFile("Copy file name", "copy-file-name"),
