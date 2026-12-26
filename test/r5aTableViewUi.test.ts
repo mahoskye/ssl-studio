@@ -537,6 +537,40 @@ describe("The chip of a column's filter, and what Replace all says", () => {
 		expect(replaceAll).not.toContain("notify(");
 		expect(src).toContain("{replacedNow() ? `${replacedNow()} replaced` : findQuery()");
 	});
+
+	test("the states at the bottom are counted among the rows that the other filters leave", () => {
+		const strip = src.slice(src.indexOf('class="table-status-strip"'), src.indexOf('class="table-footer-right"'));
+		expect(strip).toMatch(/const count = \(\) => optionsForColumn\(stCol\(\)\)\.find\(/);
+		expect(strip).toContain('<span class="table-status-pill-count">{count()}</span>');
+	});
+
+	test("the keyboard stays in the find bar when the last one is replaced and its buttons go off", () => {
+		// Before the change is made: with it the button is off, and the keyboard is nowhere already.
+		expect(src).toMatch(/keepKeyboardInFindBar\(\);\s*const changed = applyCellUpdates\(updates\);\s*if \(!changed\) return;\s*setFindMatchIdx\(0\);/);
+		expect(src).toMatch(/if \(findMatches\(\)\.length === 1\) keepKeyboardInFindBar\(\);/);
+	});
+
+	test("Ctrl+H goes to the find box, and to the replace box only from there", () => {
+		const open = src.slice(src.indexOf("const openFind = "), src.indexOf("const closeFind = "));
+		expect(open).toContain("const toReplace = withReplace && findOpen() && Boolean(findInputEl) && document.activeElement === findInputEl;");
+		expect(open).toMatch(/if \(toReplace\) \{\s*replaceInputEl\?\.focus\(\);/);
+	});
+
+	test("Escape makes one cell of several chosen ones, and never takes the keyboard from the table", () => {
+		const escape = src.slice(src.indexOf("const hasSelectionOrFind ="), src.indexOf("/** Selected row indices"));
+		expect(escape).toMatch(/if \(!cellAnchor\(\)\) return;\s*e\.preventDefault\(\);\s*setCellAnchor\(null\);/);
+		expect(escape).not.toContain("clearCellSelection()");
+	});
+
+	test("Tab goes from the find box to the replace box and back, and a paste in the bar is not written into a cell", () => {
+		const bar = src.slice(src.indexOf('class="table-find-bar"'));
+		const box = bar.slice(bar.indexOf("ref={findInputEl}"));
+		const find = box.slice(0, box.indexOf("<button"));
+		expect(find).toMatch(/e\.key === "Tab" && !e\.shiftKey && replaceOpen\(\) && !isReadOnly\(\)\) \{[^}]*e\.preventDefault\(\);\s*replaceInputEl\?\.select\(\);/);
+		const replace = bar.slice(bar.indexOf("ref={replaceInputEl}"));
+		expect(replace.slice(0, replace.indexOf("<button"))).toMatch(/e\.key === "Tab" && e\.shiftKey\) \{\s*e\.preventDefault\(\);\s*findInputEl\?\.select\(\);/);
+		expect(src.slice(src.indexOf("onPaste={(e) => {"), src.indexOf("void pasteGridAt(raw)"))).toContain('closest("input, textarea, .table-find-bar")) return;');
+	});
 });
 
 describe("Source invariants across TableView.tsx, CsvFormatDialog.tsx, and tableViewExtra.css", () => {

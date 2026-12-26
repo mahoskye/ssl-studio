@@ -1733,8 +1733,18 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			return git.branches();
 		},
 		gitCheckout: (branch, repoRoot) => changeBranches(repoRoot, "switch Git branches", (git, guard) => git.checkout(branch, guard)),
-		gitCreateBranch: (branch, repoRoot) => changeBranches(repoRoot, "make a Git branch", (git, guard) => git.createBranch(branch, guard)),
+		gitCreateBranch: (branch, repoRoot, from) => changeBranches(repoRoot, "make a Git branch", (git, guard) => git.createBranch(branch, guard, from)),
 		gitMerge: (branch, repoRoot) => changeBranches(repoRoot, "merge a Git branch", (git, guard) => git.merge(branch, guard)),
+		gitCommitsToPick: async (branch, repoRoot) => {
+			if (disposed || !workspace || workspace.closed) return [];
+			const { git } = await resolveRepoTarget(repoRoot);
+			return git.commitsToPick(branch);
+		},
+		gitCherryPick: (sha, repoRoot) => changeBranches(repoRoot, "bring a Git commit over", (git, guard) => git.cherryPick(sha, guard)),
+		gitRevert: (sha, repoRoot) => changeBranches(repoRoot, "revert a Git commit", (git, guard) => git.revert(sha, guard)),
+		gitCreateTag: (tag, sha, repoRoot) => changeBranches(repoRoot, "make a Git tag", (git, guard) => git.createTag(tag, sha, guard)),
+		gitDeleteTag: (tag, repoRoot) => changeBranches(repoRoot, "remove a Git tag", (git, guard) => git.deleteTag(tag, guard)),
+		gitPushTag: (tag, remote, repoRoot) => changeBranches(repoRoot, "push a Git tag", (git, guard) => git.pushTag(tag, remote, guard)),
 		gitMergeAbort: (repoRoot) => changeBranches(repoRoot, "give up a merge", (git, guard) => git.abortMerge(guard)),
 		gitStash: async (action, message, repoRoot, options) => {
 			if (disposed || !workspace || workspace.closed) return { ok: false, message: "No workspace open." };

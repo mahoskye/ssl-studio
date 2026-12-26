@@ -495,7 +495,14 @@ export async function stageSettled(path: string): Promise<void> {
 	if (snapshot(state).dirty[canonical(path)] && !(await save(canonical(path)))) return;
 	if (gitWorkspaceIdentity() !== startId) return;
 	await stage([{ path, staged: null, unstaged: "conflict", settled: true }]);
-	if (gitWorkspaceIdentity() === startId) await openFirstConflict(repoForPath(path)?.root);
+	if (gitWorkspaceIdentity() !== startId) return;
+	const repo = repoForPath(path);
+	const status = repoStatusFor(repo?.root);
+	if (!repo || status?.files.some((each) => each.unstaged === "conflict" && !each.settled)) return openFirstConflict(repo?.root);
+	// It was the last one: the commit is next, and its message stands there already.
+	if (status?.merging === undefined || status.files.some((each) => each.unstaged === "conflict")) return;
+	(await import("./panels/registry")).showPanel("git");
+	(await import("./panels/Git")).typeMessageFor(repo.root);
 }
 
 /** Commits what is staged. True when it was made. */

@@ -14,6 +14,7 @@ import type { EditorView } from "@codemirror/view";
 import { createRoot, flush } from "solid-js";
 import { createBackend } from "../src/bun/backend";
 import { contrast, TEXT } from "../src/shared/contrast";
+import { lineChange } from "../src/shared/markdownEdit";
 import { yamlBoxStep } from "../src/shared/frontMatter";
 import { MUTATING_MENU_COMMANDS } from "../src/shared/menuBar";
 import { allOklchThemes } from "../src/shared/oklchTheme";
@@ -1079,6 +1080,23 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		);
 		void dispatches;
 		void toggledOffsets;
+	});
+
+	test("[REQ-08] toggling the boxes of several lines leaves them selected, so that the same again takes it back", async () => {
+		const doc = "- [ ] one\n- [ ] two\nplain";
+		// From inside the first line to inside the second.
+		const view = makeHeadlessView(EditorState.create({ doc, selection: EditorSelection.range(0, doc.indexOf("two")), extensions: [history()] }));
+		cmToggleCheckbox(view);
+		expect(view.state.doc.toString()).toBe("- [x] one\n- [x] two\nplain");
+		const { from, to } = view.state.selection.main;
+		expect([from, to]).toEqual([0, doc.indexOf("two")]);
+		const inside = makeHeadlessView(EditorState.create({ doc, selection: EditorSelection.range(doc.indexOf("one"), doc.length), extensions: [history()] }));
+		cmToggleCheckbox(inside);
+		expect(inside.state.selection.main.from).toBe(doc.indexOf("one"));
+		// Source writes the same least change into Monaco, which moves a selection that begins where the text is replaced.
+		expect(lineChange("- [ ] one", "- [x] one")).toEqual({ from: 3, to: 4, insert: "x" });
+		expect(lineChange("one", "- [ ] one")).toEqual({ from: 0, to: 0, insert: "- [ ] " });
+		expect(readSrc("src/view/editor/markdownKeys.ts")).toContain("new monaco.Range(n, from + 1, n, to + 1), text: insert");
 	});
 
 	test("[B6] [CTR-15] [REQ-08] all CM6 editing/navigation commands (including Shift-Enter, PastePlain & AutoWrap) return false & dispatch zero changes in readOnly mode", () => {

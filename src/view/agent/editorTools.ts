@@ -12,11 +12,13 @@ import { closeReview, currentReviewSync, openReview } from "../editor/Review";
 import { languageFor } from "../editor/languages";
 import { monaco } from "../editor/monaco";
 import { changedRanges } from "../lsp/edits";
+import { diagnostics, session, type Diagnostic } from "../lsp/session";
 import { analyzeStrictly } from "../lsp/strict";
 import { isAllowedContextPath } from "../plan/assist";
 import { referenceSaid } from "../panels/Reference";
 import { createFileWithText } from "../project";
-import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemoved, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, pathChanges, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, snapshotUnsavedPaths, state, workspaceKey } from "../state";
+import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemoved, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openAtName, openFile, pathChanges, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, snapshotUnsavedPaths, state, workspaceKey } from "../state";
+import { CHANGED_BACK } from "./feed";
 import { passageReplaced } from "./logic";
 import { listener } from "./listener";
 import { budgetNow, editorStep, endTurn, safely, sameStretch, turnInEditors } from "./store";
@@ -29,7 +31,7 @@ const MAX_FINDINGS = 12;
 const MAX_NAMED = 12;
 
 /** A file the agent changed, until the person has kept or undone it. `before` is null for a file it made. `after` is how it left it. */
-export type AgentChange = { path: string; before: string | null; after: string; added: number; removed: number; /** The person typed in it between two edits of the agent. */ typed?: true; /** It is saved as it is made, so undoing it is saved too. Not so where the file had unsaved work in it. */ saved?: true };
+export type AgentChange = { path: string; before: string | null; after: string; added: number; removed: number; /** The person typed in it between two edits of the agent. */ typed?: true; /** It is saved as it is made, so undoing it is saved too. Not so where the file had unsaved work in it. */ saved?: true; /** What the language server said of the file before the agent, as `problemKey` names it. */ had?: string[] };
 export const [changes, setChanges] = createStore({ list: [] as AgentChange[] });
 /** The files the agent made, each as it left it: as long as nobody else has changed one, it may write it anew. */
 const made = new Map<string, string>();
@@ -62,7 +64,7 @@ export function restoreChanges() {
 	try {
 		const kept = JSON.parse(localStorage.getItem(storedAt(workspace)) ?? "[]") as AgentChange[];
 		const sound = kept.filter((c) => typeof c?.path === "string" && typeof c.after === "string" && (c.before === null || typeof c.before === "string"));
-		if (sound.length) setChanges((s) => void (s.list = sound.map((c) => ({ path: c.path, before: c.before, after: c.after, ...(c.typed ? { typed: true as const } : {}), ...(c.saved ? { saved: true as const } : {}), ...lineCounts(c.before ?? "", c.after) }))));
+		if (sound.length) setChanges((s) => void (s.list = sound.map((c) => ({ path: c.path, before: c.before, after: c.after, ...(c.typed ? { typed: true as const } : {}), ...(c.saved ? { saved: true as const } : {}), ...(Array.isArray(c.had) ? { had: c.had.map(String) } : {}), ...lineCounts(c.before ?? "", c.after) }))));
 	} catch {
 		// What is stored cannot be read.
 	}
@@ -155,16 +157,41 @@ export async function textOf(path: string): Promise<string | null> {
 	return backend.read(path).then((file) => (file.binary ? null : file.text), () => null);
 }
 
-/** What the language server finds in a text that was not there `before`, for the agent to put right. */
-async function findingsSaid(path: string, text: string, before?: string): Promise<string> {
+/** A problem by what it says and not by its line, which moves with each edit. */
+const problemKey = (d: { code?: string; message: string }) => `${d.code}|${d.message}`;
+/** What the language server says of a file that is open here: errors and warnings. Null when it does not say. */
+async function findingsIn(path: string): Promise<Diagnostic[] | null> {
+	const model = documents.get(path)?.model;
+	if (!model || model.isDisposed() || !isSsl(path)) return null;
+	return ((await session.findingsNow(model).catch(() => null)) ?? null)?.filter((d) => d.severity <= 2) ?? null;
+}
+
+/** The problems a file has now and did not have before the agent changed it. */
+export function newProblems(change: AgentChange): readonly Diagnostic[] {
+	if (!change.had) return [];
+	const had = new Set(change.had);
+	return (diagnostics[monaco.Uri.file(change.path).toString()] ?? []).filter((d) => d.severity <= 2 && !had.has(problemKey(d))).toSorted((a, b) => a.severity - b.severity || a.line - b.line);
+}
+
+/** Opens a file at the first problem that came with the agent's change. */
+export async function seeProblem(change: AgentChange) {
+	const first = newProblems(change)[0];
+	if (first) await openAtName(change.path, first.line);
+}
+
+/** What the language server finds in a text that was not there `before`, for the agent to put right. `had` is what it said of the file then. */
+async function findingsSaid(path: string, text: string, before?: string, had: readonly string[] = []): Promise<string> {
 	if (!isSsl(path)) return "";
 	const [now, was] = await Promise.all([
 		analyzeStrictly(text, baseName(path), before).catch(() => null),
 		before === undefined || !before.trim() ? null : analyzeStrictly(before, baseName(path)).catch(() => null),
 	]);
 	if (!now || now.timedOut) return "The language server did not answer, so this is not checked.";
-	const old = new Set((was?.diagnostics ?? []).map((d) => `${d.code}|${d.message}`));
-	const found = now.diagnostics.filter((d) => d.severity <= 2 && !old.has(`${d.code}|${d.message}`)).toSorted((a, b) => a.severity - b.severity || a.line - b.line);
+	const old = new Set([...(was?.diagnostics ?? []).map(problemKey), ...(before === undefined ? [] : had)]);
+	// Which calls name nothing in the project is only said of the file itself: the text above is checked by itself.
+	const alone = new Set(now.diagnostics.map(problemKey));
+	const inProject = ((await findingsIn(path)) ?? []).filter((d) => !alone.has(problemKey(d)));
+	const found = [...now.diagnostics, ...inProject].filter((d) => d.severity <= 2 && !old.has(problemKey(d))).toSorted((a, b) => a.severity - b.severity || a.line - b.line);
 	if (!found.length) return before === undefined ? "The language server finds nothing wrong." : "The language server finds nothing new.";
 	return [`The language server finds${before === undefined ? "" : " since this change"}:`, ...found.slice(0, MAX_FINDINGS).map((d) => `- ${formatDiagnosticWithHint(d)}`), ...(found.length > MAX_FINDINGS ? [`- and ${found.length - MAX_FINDINGS} more`] : [])].join("\n");
 }
@@ -186,13 +213,13 @@ export function mark(path: string, change?: Pick<AgentChange, "before">) {
 	else marks.delete(path);
 }
 
-function record(path: string, before: string | null, after: string, found = before, saved = false) {
+function record(path: string, before: string | null, after: string, found = before, saved = false, problems?: string[]) {
 	if (before === null || made.has(path)) made.set(path, after);
 	setChanges((s) => {
 		const had = s.list.find((c) => c.path === path);
 		if (had && found !== null && plain(found) !== plain(had.after)) had.typed = true;
 		if (had) Object.assign(had, { after, ...(saved ? { saved: true } : {}), ...lineCounts(had.before ?? "", after) });
-		else s.list.push({ path, before, after, ...(saved ? { saved: true as const } : {}), ...lineCounts(before ?? "", after) });
+		else s.list.push({ path, before, after, ...(saved ? { saved: true as const } : {}), ...(problems ? { had: problems } : {}), ...lineCounts(before ?? "", after) });
 		// Changed and changed back: there is nothing left to keep.
 		s.list = s.list.filter((c) => c.before === null || plain(c.before) !== plain(c.after));
 	});
@@ -207,7 +234,7 @@ function record(path: string, before: string | null, after: string, found = befo
  * them to save: that is said, as is a save that failed. Local history gets the file as it was before the first edit,
  * and as it is when it is kept: a version for each of some eighty edits would push out the person's own.
  */
-async function putIn(path: string, text: string, now: string): Promise<{ after: string; why?: string } | null> {
+async function putIn(path: string, text: string, now: string, problems?: string[]): Promise<{ after: string; why?: string } | null> {
 	const had = snapshot(changes).list.find((c) => c.path === path);
 	const unsaved = Boolean(snapshot(state).dirty[path]);
 	// Unsaved because an earlier save of the agent's own failed, and nobody has typed since.
@@ -219,7 +246,7 @@ async function putIn(path: string, text: string, now: string): Promise<{ after: 
 	if (!applyText(path, text)) return null;
 	const after = doc.model.getValue();
 	const before = had ? had.before : now;
-	record(path, before, after, now, saves);
+	record(path, before, after, now, saves, problems);
 	if (!saves) return { after, why: "it has changes of the user's that are not saved" };
 	let why = "";
 	if (!(await save(path, { passing: true, unasked: (because) => void (why = because) }))) return { after, why: why || "the save failed" };
@@ -256,7 +283,8 @@ function stepOn(rel: string, now: string, after: string) {
 }
 
 /** What became of a file: from the text it had to the one it has, and not the sum of the edits on the way there. */
-export const changeSaid = (rel: string, from: string | null, after: string) => (from === null ? `Created ${short(rel)}  +${linesOf(after).length}` : `Changed ${short(rel)}  ${countsSaid(lineCounts(from, after))}`);
+export const changeSaid = (rel: string, from: string | null, after: string) =>
+	from === null ? `Created ${short(rel)}  +${linesOf(after).length}` : plain(from) === plain(after) ? `Changed ${short(rel)}${CHANGED_BACK}` : `Changed ${short(rel)}  ${countsSaid(lineCounts(from, after))}`;
 
 /** A file's folder and name: what tells it apart in a narrow panel. */
 const short = (rel: string) => rel.split("/").slice(-2).join("/");
@@ -314,7 +342,7 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 		void scriptsCameTo(path, path, "file");
 		setState((s) => void (s.treeVersion += 1));
 		await openFile(path, { keep: true, ...(typing() ? { behind: true } : { quiet: true }) });
-		record(path, null, text, null, true);
+		record(path, null, text, null, true, []);
 		const added = linesOf(text).length;
 		const id = editorStep(`Created ${short(rel)}  +${added}`, "change");
 		if (id !== undefined) changing.set(rel, { id, from: null });
@@ -356,15 +384,18 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 async function changeTo(path: string, rel: string, now: string, next: string, wanted: () => boolean, against?: null): Promise<EditorAnswer> {
 	if (!documents.has(path) || !hasTab(path)) await openFile(path, { keep: true, behind: true });
 	const doc = documents.get(path);
-	if (!wanted()) return failed(STOPPED);
 	if (!doc || doc.model.isDisposed()) return failed(`${rel} could not be opened in an editor, so it was not changed.`);
 	if (doc.model.getValue() !== now) return failed(`${rel} was changed by the user just now. Read it again.`);
-	const before = snapshot(changes).list.find((c) => c.path === path)?.before;
-	const put = await putIn(path, next, now);
+	const known = snapshot(changes).list.find((c) => c.path === path);
+	const before = known?.before;
+	const problems = known ? known.had : (await findingsIn(path))?.map(problemKey);
+	// Stop may have come while the file was opened or looked at: nothing is changed after it.
+	if (!wanted()) return failed(STOPPED);
+	const put = await putIn(path, next, now, problems);
 	if (!put) return failed(`${rel} could not be changed. Read it again.`);
 	stepOn(rel, now, put.after);
 	// All that is wrong in a file the agent made is its own: nothing of it was there before.
-	const found = await findingsSaid(path, put.after, before === null || against === null ? undefined : (before ?? now));
+	const found = await findingsSaid(path, put.after, before === null || against === null ? undefined : (before ?? now), problems);
 	const formatted = !put.why && plain(put.after) !== plain(next) ? " It was formatted as it was saved: read it before you change it again." : "";
 	return { text: `Changed ${rel}.${put.why ? ` It is not saved, so nothing that runs has this change yet: ${put.why}.` : formatted}\n${found}`.trim() };
 }

@@ -246,6 +246,25 @@ export function isUnrecognizedBadgeValue(rule: CsvColumnFormatRule | null | unde
 	return !keys.some((key) => key.trim().toLowerCase() === lower);
 }
 
+/**
+ * Whether a column speaks the words of its rule. The rules the app comes with know a column by its name alone, and one
+ * called "State" may have states of its own (IN USE, FULL): those are no slips. Such a rule counts where most of what
+ * is filled in is its own. A rule somebody has made for the project always does.
+ */
+export function ruleFitsColumn(rule: CsvColumnFormatRule | null | undefined, values: Iterable<string>): boolean {
+	if (!rule) return false;
+	const words = (of: CsvColumnFormatRule) => JSON.stringify(Object.keys(of.values).sort());
+	if (!CSV_STATUS_PRESETS.some((preset) => preset.config.rules.some((own) => words(own) === words(rule)))) return true;
+	let known = 0;
+	let filled = 0;
+	for (const value of values) {
+		if (!value.trim()) continue;
+		filled++;
+		if (!isUnrecognizedBadgeValue(rule, value)) known++;
+	}
+	return !filled || known * 2 >= filled;
+}
+
 /** Returns the configured canonical `{ value, tone }` badge options for a column rule (deduplicated case-insensitively). */
 export function knownBadgeValues(rule: CsvColumnFormatRule | null | undefined): { value: string; tone: BadgeTone }[] {
 	if (!rule) return [];

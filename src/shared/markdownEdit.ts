@@ -173,6 +173,15 @@ export function toggleCheckboxLines(lines: string[]): string[] {
 	});
 }
 
+/** What of a line is another once it is `after`: the least of it, so that a selection that begins or ends in the line keeps its place. */
+export function lineChange(before: string, after: string): { from: number; to: number; insert: string } {
+	let from = 0;
+	while (from < before.length && from < after.length && before[from] === after[from]) from++;
+	let end = 0;
+	while (end < before.length - from && end < after.length - from && before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
+	return { from, to: before.length - end, insert: after.slice(from, after.length - end) };
+}
+
 const IS_URL = /^https?:\/\/\S+$/i;
 
 /**

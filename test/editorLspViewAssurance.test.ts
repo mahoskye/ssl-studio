@@ -222,6 +222,7 @@ function createFakeEditor(initialOptions: Record<string, any> = {}) {
 			return { dispose: () => void contentListeners.delete(cb) };
 		},
 		onDidChangeModel: () => ({ dispose() {} }),
+		onDidBlurEditorText: () => ({ dispose() {} }),
 		onDidChangeModelLanguage: () => ({ dispose() {} }),
 		onDidChangeModelDecorations: () => ({ dispose() {} }),
 		onDidChangeCursorPosition: () => ({ dispose() {} }),

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { branchLabel, changeLetter, commitProblem, GIT_ACTIONS, parseStatus, rowActions, stagedOf, unstagedOf } from "../src/shared/gitStatus";
+import { branchLabel, changeLetter, commitAsks, commitProblem, GIT_ACTIONS, parseStatus, rowActions, stagedOf, unstagedOf } from "../src/shared/gitStatus";
 import { lineChanges } from "../src/shared/lineDiff";
 
 const said = (...entries: string[]) => entries.join("\0") + "\0";
@@ -85,6 +85,12 @@ describe("whether a commit can be made", () => {
 	test("it needs a repository, something staged and a message", () => {
 		expect(commitProblem(null, "x")).toContain("not in a git repository");
 		expect(commitProblem(clean, "x")).toContain("Nothing is staged");
+		// The button asks where only the staging is missing, and is not shown as dead there. With nothing to commit it is.
+		const changed = { ...clean, files: [{ path: "a.ssl", staged: null, unstaged: "modified" as const }] };
+		const nested = { ...clean, files: [{ path: "tools/", staged: null, unstaged: "untracked" as const, repository: true as const }] };
+		const asked = (status: typeof changed | typeof nested | typeof clean, message: string) => commitAsks(status, message, commitProblem(status, message));
+		expect(asked(changed, "x")).toBe("Nothing is staged: asks whether to commit the changed file");
+		expect([asked(changed, " "), asked(clean, "x"), asked(nested, "x")]).toEqual(["", "", ""]);
 		expect(commitProblem(staged, "  ")).toContain("Say what the commit does");
 		expect(commitProblem(staged, "Count rush work on Saturdays")).toBe("");
 	});

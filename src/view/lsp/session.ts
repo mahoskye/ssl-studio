@@ -715,6 +715,23 @@ export class LspSession {
 		}
 	}
 
+	/**
+	 * What the server has published for a file that is open in an editor, as its text is now. Of text that is in no file
+	 * (`analyze`) it does not say which calls name nothing in the project, since that text is no part of the project. The
+	 * server reads what it is sent in order, so an answer to a question says that the text before it was checked.
+	 */
+	async findingsNow(model: monaco.editor.ITextModel): Promise<Diagnostic[] | null> {
+		if (!this.hasOpen(model)) return null;
+		const uri = model.uri.toString();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const answered = await Promise.race([
+			this.request("textDocument/documentSymbol", { textDocument: { uri } }).then(() => true, () => false),
+			new Promise<false>((resolve) => void (timer = setTimeout(() => resolve(false), 8000))),
+		]);
+		clearTimeout(timer);
+		return answered ? [...(diagnosticsByOwner.get(uri)?.get(LSP_MARKER_OWNER) ?? [])] : null;
+	}
+
 	/** Calls in text not in any editor, named by the procedure that makes them. The server reads an open document from its buffer. */
 	async scratchCalls(text: string): Promise<{ from: string; target: string; resolved: boolean; line?: number }[]> {
 		await this.ready();

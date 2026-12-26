@@ -96,6 +96,10 @@ import {
 	questionTemplate,
 	referenceTemplate,
 	REGISTRIES,
+	decisionFile,
+	decisionLike,
+	homeOfDecisions,
+	homeOfRegistries,
 	registryTitle,
 	SCHEMAS,
 	schemaTemplate,
@@ -145,7 +149,7 @@ import {
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, notify, openFile, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, notify, openFile, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 
 const today = () => localDay();
 const root = () => state.workspace?.root ?? "";
@@ -164,6 +168,25 @@ const projectFolder = (said: string | undefined, usual: string) => joinPath(root
 const schemaFolder = () => projectFolder(state.project?.schema, "schema");
 const catalogFolders = (): AreaFolders => ({ docs: docsFolder(), schema: schemaFolder(), tests: projectFolder(state.project?.tests, "tests"), code: projectFolder(state.project?.code, "src") });
 const areaFolder = (area: CatalogArea) => areaPath(area, catalogFolders());
+/** Where a registry goes that is made here: beside those the project has, where they all lie in one folder of its own. */
+const registriesFolder = () => {
+	const own = homeOfRegistries(docs());
+	return own ? joinPath(root(), ...folderParts(own)) : areaFolder("registries");
+};
+/** The folder a new decision goes in: where the project numbers its own, or the knowledge base's. */
+export const decisionsFolder = () => homeOfDecisions(docs())?.folder ?? joinPath(areaFolder("knowledge"), "decisions");
+/** Where a new decision goes, by what is there now: its path, and its text in the form of the project's own. */
+async function placeOfDecision(title: string, ticket: string | undefined): Promise<{ path: string; text: string }> {
+	const files = await backend.docs();
+	const home = homeOfDecisions(files);
+	const beside = home
+		? files.filter((file) => file.group === "docs" && dirName(file.path) === home.folder)
+		: files.filter((file) => file.group === "knowledge" && file.kind === "decisions");
+	const { name, number } = decisionFile(beside.map((file) => file.name), title);
+	const last = home ? await current(home.last) : null;
+	const own = last === null ? null : decisionLike(last, { title, number, date: today(), ticket });
+	return { path: joinPath(home?.folder ?? joinPath(areaFolder("knowledge"), "decisions"), name), text: own ?? decisionTemplate({ title, date: today(), ticket }) };
+}
 /** An area's folder as it is said: "tickets", or one of the project's own folders by the name the project gives it. */
 const areaSaid = (area: CatalogArea) => (area === "schema" || area === "docs" || isFileArea(area) ? relativeTo(root(), areaFolder(area)).split("\\").join("/") : DOC_FOLDERS[area]);
 /**
@@ -935,14 +958,15 @@ export async function newKnowledge(
 	kind: KnowledgeKind["id"],
 	options?: { ticket?: string; codePath?: string; codeLine?: number; allowEmptySelection?: boolean },
 ) {
-	if (!writablePrimary(() => joinPath(areaFolder("knowledge"), kind))) return;
+	const folderOf = () => (kind === "decisions" ? decisionsFolder() : joinPath(areaFolder("knowledge"), kind));
+	if (!writablePrimary(folderOf)) return;
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
 	const what = KNOWLEDGE.find((k) => k.id === kind)!;
-	const folder = joinPath(areaFolder("knowledge"), kind);
+	const folder = folderOf();
 	// Read before anything is asked: a dialog takes the keyboard, and the selection with it.
-	const allowEmpty = kind !== "snippets" && Boolean(options?.allowEmptySelection || options?.codePath || activeEditor()?.hasTextFocus());
+	const allowEmpty = kind !== "snippets" && Boolean(options?.allowEmptySelection || options?.codePath);
 	const code =
 		kind === "questions" || kind === "decisions" || kind === "snippets"
 			? codeAtHand({ allowEmptySelection: allowEmpty, codePath: options?.codePath, codeLine: options?.codeLine })
@@ -977,10 +1001,9 @@ export async function newKnowledge(
 		: "";
 	if (kind === "questions") return start(joinPath(folder, `${slug(title)}.md`), questionTemplate({ title, date: today(), ticket }) + about, "knowledge");
 	// Decisions are numbered, so that one can be named by its number and they list in the order they were made.
-	const taken = (await backend.docs()).filter((d) => d.group === "knowledge" && d.kind === "decisions").map((d) => Number(/^(\d+)/.exec(baseName(d.name))?.[1] ?? 0));
+	const made = await placeOfDecision(title, ticket);
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-	const number = String(Math.max(0, ...taken) + 1).padStart(4, "0");
-	await start(joinPath(folder, `${number}-${slug(title)}.md`), decisionTemplate({ title, date: today(), ticket }) + about, "knowledge");
+	await start(made.path, made.text + about, "knowledge");
 }
 
 /** A folder's catalog as a notice names it: "docs/INDEX.md", or the file alone for a folder that is the project's own. */
@@ -1114,7 +1137,7 @@ async function schemaRows(): Promise<string> {
 
 /** A registry: a table of what a migration must carry across, each row with how far it has come. */
 export async function newRegistry() {
-	if (!writablePrimary(() => areaFolder("registries"))) return;
+	if (!writablePrimary(() => registriesFolder())) return;
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
@@ -1147,14 +1170,14 @@ export async function newRegistry() {
 	if (kind?.id === "database") {
 		const rows = await schemaRows();
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-		return start(joinPath(areaFolder("registries"), kind.file), `${csvRow(kind.columns)}\n${rows}`, "registries");
+		return start(joinPath(registriesFolder(), kind.file), `${csvRow(kind.columns)}\n${rows}`, "registries");
 	}
-	if (kind) return start(joinPath(areaFolder("registries"), kind.file), `${csvRow(kind.columns)}\n`, "registries");
+	if (kind) return start(joinPath(registriesFolder(), kind.file), `${csvRow(kind.columns)}\n`, "registries");
 	const name = (await ask("What the registry lists, in a word or two"))?.trim();
 	if (!name || !slug(name) || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const columns = (await ask("Its columns, separated by commas. A status column says how far each row has come.", "name, status, note"))?.split(",").map((c) => c.trim()).filter(Boolean);
 	if (!columns?.length || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-	await start(joinPath(areaFolder("registries"), `${slug(name).toLowerCase()}.csv`), `${csvRow(columns)}\n`, "registries");
+	await start(joinPath(registriesFolder(), `${slug(name).toLowerCase()}.csv`), `${csvRow(columns)}\n`, "registries");
 }
 
 /** The project's word for a status that the application sets itself. */
@@ -2589,11 +2612,11 @@ export async function staleCatalogSummaryAsync(): Promise<{ stale: DocFile[]; mi
 
 /** Writes the file manifest afresh from the folder: what is new, what has changed, what has gone. A person's status and notes are kept. */
 export async function updateManifest() {
-	if (!writablePrimary(() => joinPath(areaFolder("registries"), REGISTRIES.find((r) => r.id === "files")!.file))) return;
+	if (!writablePrimary(() => joinPath(registriesFolder(), REGISTRIES.find((r) => r.id === "files")!.file))) return;
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
-	const path = joinPath(areaFolder("registries"), REGISTRIES.find((r) => r.id === "files")!.file);
+	const path = joinPath(registriesFolder(), REGISTRIES.find((r) => r.id === "files")!.file);
 	try {
 		const own = relativeTo(startRoot, path).split("\\").join("/");
 		const files = (await backend.manifest()).filter((file) => file.path !== own);
@@ -3074,7 +3097,7 @@ export function registryTextWithRow(text: string, path: string, name: string, ke
 
 /** Appends a new row to a chosen CSV registry pre-filled with `key` in its Ticket column (adding a `ticket` column if missing). */
 export async function addRegistryRowForTicket(key: string, initialItem?: string): Promise<void> {
-	if (!writablePrimary(() => areaFolder("registries"))) return;
+	if (!writablePrimary(() => registriesFolder())) return;
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
@@ -3778,11 +3801,12 @@ export async function promoteToKnowledge(
 	kind: "decisions" | "questions" | "reference",
 	input: { title?: string; body: string; decision?: string; ticket?: string; heading?: string; sourcePlan?: string; codePath?: string },
 ): Promise<string | null> {
-	if (!writablePrimary(() => joinPath(areaFolder("knowledge"), kind))) return null;
+	const folderOf = () => (kind === "decisions" ? decisionsFolder() : joinPath(areaFolder("knowledge"), kind));
+	if (!writablePrimary(folderOf)) return null;
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
-	const folder = joinPath(areaFolder("knowledge"), kind);
+	const folder = folderOf();
 	const defaultTitle = input.title?.trim() || "";
 	const promptLabel =
 		kind === "decisions"
@@ -3817,7 +3841,7 @@ export async function promoteToKnowledge(
 	}
 
 	// Duplicate ADR guard: check if a decision with the same slug/title already exists before minting a new number.
-	const allDecisions = (await backend.docs()).filter((d) => d.exists && d.group === "knowledge" && d.kind === "decisions");
+	const allDecisions = (await backend.docs()).filter((d) => d.exists && (dirName(d.path) === folder || (d.group === "knowledge" && d.kind === "decisions")));
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return null;
 	const wantedSlug = slug(title).toLowerCase();
 	const existingMatch = allDecisions.find((d) => {
@@ -3838,9 +3862,8 @@ export async function promoteToKnowledge(
 		}
 	}
 
-	const taken = allDecisions.map((d) => Number(/^(\d+)/.exec(baseName(d.name))?.[1] ?? 0));
-	const number = String(Math.max(0, ...taken) + 1).padStart(4, "0");
-	const dest = joinPath(folder, `${number}-${slug(title)}.md`);
+	const { path: dest } = await placeOfDecision(title, ticket);
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return null;
 	const header = decisionTemplate({ title, date: today(), ticket }).replace(/## Context[\s\S]*$/, "");
 
 	// Build context citation (from sourcePlan or active code file if applicable).
@@ -3952,7 +3975,7 @@ export async function saveAsSnippet(code: string, langHint?: string): Promise<st
 
 /** Promotes an answered Question document into a numbered Decision ADR pre-filled with the question & answer. */
 export async function promoteQuestionToDecision(questionPath: string): Promise<void> {
-	if (!writablePrimary(() => joinPath(areaFolder("knowledge"), "decisions"))) return;
+	if (!writablePrimary(decisionsFolder)) return;
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
@@ -3969,13 +3992,8 @@ export async function promoteQuestionToDecision(questionPath: string): Promise<v
 	const qStem = baseName(questionPath).replace(/\.(md|markdown)$/i, "");
 	const title = (await ask("Decision title for this settled question", qTitle.replace(/\?+$/, "")))?.trim();
 	if (!title || !slug(title) || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-	const folder = joinPath(areaFolder("knowledge"), "decisions");
-	const taken = (await backend.docs())
-		.filter((d) => d.group === "knowledge" && d.kind === "decisions")
-		.map((d) => Number(/^(\d+)/.exec(baseName(d.name))?.[1] ?? 0));
+	const { path: dest } = await placeOfDecision(title, ticket);
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-	const number = String(Math.max(0, ...taken) + 1).padStart(4, "0");
-	const dest = joinPath(folder, `${number}-${slug(title)}.md`);
 	const header = decisionTemplate({ title, date: today(), ticket }).replace(/## Context[\s\S]*$/, "");
 	const body = [
 		header.trimEnd(),
@@ -6627,6 +6645,11 @@ export async function setActiveTicket(key: string | null): Promise<void> {
 	const saved = await saveSetting({ activeTicket: clean }, "workspace");
 	if (!saved || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	notify(clean ? `Active ticket set to ${clean} (Agent, Git, Search & Graph follow it).` : "Cleared active ticket focus.");
+	// Without tickets here the pin goes once nothing is active, and the keyboard that was on it goes to the editor.
+	setTimeout(() => {
+		const has = typeof document === "undefined" ? null : document.activeElement;
+		if (typeof document !== "undefined" && (!has || has === document.body || !has.isConnected)) focusEditor();
+	}, 0);
 }
 
 /** Interactive StatusBar / Command Palette switcher for the active working ticket. */
@@ -6642,9 +6665,10 @@ export async function pickActiveTicket(): Promise<void> {
 			const bActive = toneOf(b.status) === "active" ? 0 : toneOf(b.status) === "waiting" ? 1 : 2;
 			return aActive - bActive || (a.ticket ?? "").localeCompare(b.ticket ?? "", undefined, { numeric: true });
 		});
-	if (!allTickets.length) return notify("No tickets exist yet. Create one from Docs -> New -> New ticket….");
-
 	const cur = state.settings.activeTicket?.trim() ?? "";
+	// One that is active and not here (a branch without the tickets) can be cleared all the same.
+	if (!allTickets.length && !cur) return notify("No tickets exist yet. Create one from Docs -> New -> New ticket….");
+
 	const curDoc = cur ? allTickets.find((t) => t.ticket?.toLowerCase() === cur.toLowerCase()) : undefined;
 
 	type Action = { kind: "open" } | { kind: "browse" } | { kind: "clear" } | { kind: "select"; ticket: string };
@@ -6696,7 +6720,7 @@ export async function pickActiveTicket(): Promise<void> {
 	}
 
 	const picked = await quickPick<Action>({
-		title: cur ? `Active ticket: ${cur}` : "Switch active ticket",
+		title: cur ? `Active ticket: ${cur}${curDoc ? "" : ", which is not among the tickets here"}` : "Switch active ticket",
 		placeholder: "Filter by ticket key, title, status, or release…",
 		items,
 		empty: "No matching tickets.",
@@ -6710,7 +6734,7 @@ export async function pickActiveTicket(): Promise<void> {
 		}
 		return;
 	}
-	if (picked.kind === "clear") return void setActiveTicket(null);
+	if (picked.kind === "clear") return setActiveTicket(null);
 	if (picked.kind === "select") await setActiveTicket(picked.ticket);
 }
 
@@ -7739,7 +7763,7 @@ export async function onboardBrownfieldWorkspace(): Promise<void> {
 		}
 	}
 
-	const registriesDir = areaFolder("registries");
+	const registriesDir = registriesFolder();
 	const dbCsvPath = joinPath(registriesDir, REGISTRIES.find((r) => r.id === "database")!.file);
 	const filesCsvPath = joinPath(registriesDir, REGISTRIES.find((r) => r.id === "files")!.file);
 	const studioDir = joinPath(wsRoot, ".ssl-studio");
@@ -8789,7 +8813,7 @@ export async function splitTicketSubticket(targetPath?: string): Promise<void> {
  * citing `relativeTo(root, sourcePath)`, creating `database.csv` with standard columns if missing.
  */
 export async function addDatabaseRegistryRow(objectName: string, sourcePath: string, line?: number): Promise<void> {
-	if (!writablePrimary(() => joinPath(areaFolder("registries"), "database.csv"))) return;
+	if (!writablePrimary(() => joinPath(registriesFolder(), "database.csv"))) return;
 	const startRoot = root();
 	const startKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
@@ -8797,7 +8821,7 @@ export async function addDatabaseRegistryRow(objectName: string, sourcePath: str
 	if (!cleanObj) return;
 	const dbKind = REGISTRIES.find((r) => r.id === "database")!;
 	const existingDoc = docs().find((d) => d.exists && d.group === "registries" && /(^|[\\/])database\.csv$/i.test(d.name));
-	const dbPath = existingDoc?.path ?? joinPath(areaFolder("registries"), dbKind.file);
+	const dbPath = existingDoc?.path ?? joinPath(registriesFolder(), dbKind.file);
 	const relSrc = relativeTo(startRoot, sourcePath).split("\\").join("/");
 	const citeNote = line ? `Referenced in ${relSrc}:${line}` : `Referenced in ${relSrc}`;
 

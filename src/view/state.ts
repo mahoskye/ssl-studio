@@ -2274,7 +2274,12 @@ export function setPlanMode(_path: string, mode: PlanViewMode, group?: number) {
  * sides are lines, which a table took for rows and Live view for a quote. One the user turns to another view stays there.
  */
 const [conflicted, setConflicted] = createSignal<ReadonlyMap<string, "text" | "chosen">>(new Map());
+let inConflict: ReadonlySet<string> = new Set();
 export function setConflictedPaths(paths: readonly string[]) {
+	// In conflict once more (the merge was given up, and made again): the view chosen the last time says nothing of this one.
+	const again = paths.filter((path) => !inConflict.has(path));
+	inConflict = new Set(paths);
+	if (again.some((path) => untrack(conflicted).get(path) === "chosen")) setConflicted((prev) => new Map([...prev, ...again.map((path) => [path, "text"] as const)]));
 	setConflicted((prev) => {
 		// One that is settled keeps its view while it is open: a save is no reason to turn the page under the hand.
 		const all = [...new Set([...paths, ...[...prev.keys()].filter((path) => docs.has(path))])];

@@ -9,6 +9,7 @@ import {
 	nextFootnoteNumber,
 	smartListBackspace,
 	smartListIndent,
+	lineChange,
 	toggleCheckboxLines,
 	toggleInlineWrap,
 } from "../../shared/markdownEdit";
@@ -84,7 +85,8 @@ export function runMonacoMarkdownAction(editor: monaco.editor.IStandaloneCodeEdi
 				const line = model.getLineContent(n);
 				const next = toggled[n - startLine]!;
 				if (next !== line) {
-					edits.push({ range: new monaco.Range(n, 1, n, model.getLineMaxColumn(n)), text: next, forceMoveMarkers: true });
+					const { from, to, insert } = lineChange(line, next);
+					edits.push({ range: new monaco.Range(n, from + 1, n, to + 1), text: insert, forceMoveMarkers: true });
 				}
 			}
 			if (edits.length) {

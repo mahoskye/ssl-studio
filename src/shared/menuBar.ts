@@ -1360,19 +1360,26 @@ export type BranchTicketMismatch = {
 /**
  * Detects when the checked-out Git branch names a ticket key (e.g. `feature/DEMO-101-fix`)
  * that differs from the workspace's active working ticket (`DEMO-102`).
+ *
+ * `maint-5.1`, `release-12` and `hotfix-2` have the shape of a key and are none: what stands before the number has to
+ * be what the project's tickets begin with (`known`), or the active one. A number that goes on (`DEMO-5.1`) is a
+ * version, whatever stands before it.
  */
 export function detectBranchTicketMismatch(
 	branch: string | null | undefined,
 	activeTicket: string | null | undefined,
+	known: readonly string[] = [],
 ): BranchTicketMismatch | null {
 	const rawBranch = branch?.trim() ?? "";
 	const rawActive = activeTicket?.trim() ?? "";
 	if (!rawBranch || !rawActive) return null;
+	const beginningOf = (key: string) => key.trim().toLowerCase().replace(/-\d+$/, "");
+	const beginnings = new Set([rawActive, ...known].map(beginningOf));
 	const found: string[] = [];
-	const re = /(?:^|[^A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,15}-\d+)(?=$|[^A-Za-z0-9])/g;
+	const re = /(?:^|[^A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,15}-\d+)(?=$|[^A-Za-z0-9.]|\.(?!\d))/g;
 	let m: RegExpExecArray | null;
 	while ((m = re.exec(rawBranch))) {
-		found.push(m[1]!);
+		if (beginnings.has(beginningOf(m[1]!))) found.push(m[1]!);
 	}
 	if (!found.length) return null;
 	if (found.some((k) => k.toLowerCase() === rawActive.toLowerCase())) return null;

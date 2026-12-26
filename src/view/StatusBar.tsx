@@ -420,7 +420,7 @@ export function StatusBar() {
 							onClick={() => showPanel("git")}
 						>
 							<Icon name="git-branch" />
-							{branchText()}
+							<span class="git-branch-name">{branchText()}</span>
 							<Show when={changedCount()}>
 								<span class="git-count">{changedCount()}</span>
 							</Show>

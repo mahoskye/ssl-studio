@@ -675,6 +675,73 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		expect(await promote("dropped")).toContain("status: dropped");
 	});
 
+	test("[REQ-12] a decision goes beside those the project numbers itself, and in their form", async () => {
+		const last = `${ROOT}/docs/adr/0007-two-sign.md`;
+		const at = `${ROOT}/docs/knowledge/questions/Which-lots.md`;
+		const files: Record<string, string> = {
+			[last]: "# 7. Two sign\n\n2026-09-01\n\n## Why\n\nOne was not enough.\n\n## What was decided\n\nTwo.\n",
+			[at]: "---\nkind: question\nstatus: open\ntitle: Which lots?\n---\n\n# Which lots?\n\n## Answer\n\nAll of them.\n",
+		};
+		const listed: DocFile[] = [
+			{ path: last, name: "adr/0007-two-sign.md", group: "docs", exists: true, title: "7. Two sign" },
+			{ path: at, name: "Which-lots.md", group: "knowledge", kind: "questions", exists: true, title: "Which lots?", status: "open" },
+		];
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0] ?? "");
+				if (method === "docs") return listed;
+				if (method === "read") {
+					if (files[path] === undefined) throw new Error("ENOENT");
+					return { binary: false, text: files[path], mtime: 1, encoding: "utf-8" };
+				}
+				if (method === "create" || method === "write") {
+					files[path] = String(args[1] ?? "");
+					return { mtime: 2 };
+				}
+				return null;
+			},
+			async () => {
+				const { createRoot } = await import("solid-js");
+				let stop: (() => void) | undefined;
+				createRoot((dispose) => {
+					stop = dispose;
+					useProject();
+				});
+				await new Promise((r) => setTimeout(r, 220));
+				try {
+					askHandler = () => "Three sign";
+					await viewDocs.newKnowledge("decisions");
+					const made = `${ROOT}/docs/adr/0008-three-sign.md`;
+					expect(files[made]).toMatch(/^# 8\. Three sign\n\n\d{4}-\d\d-\d\d\n\n## Why\n\n## What was decided\n$/);
+					listed.push({ path: made, name: "adr/0008-three-sign.md", group: "docs", exists: true, title: "8. Three sign" });
+					askHandler = () => "All lots";
+					await viewDocs.promoteQuestionToDecision(at);
+					expect(files[`${ROOT}/docs/adr/0009-all-lots.md`]).toContain("## Decision\n\nAll of them.");
+					askHandler = () => "No lots";
+					await viewDocs.promoteToKnowledge("decisions", { body: "Said so." });
+					// The list does not have the ninth yet: the file is there, and is not written over.
+					expect(Object.keys(files).filter((path) => path.includes("/knowledge/decisions/"))).toEqual([]);
+					// With the cursor in a script and nothing selected, only "about this code" names the line.
+					const script = `${ROOT}/src/A.ssl`;
+					const { editors } = await import("../src/view/editor/EditorGroup");
+					const asked: string[] = [];
+					askHandler = (prompt) => (asked.push(prompt), null);
+					setState((s) => { s.groups = [{ tabs: [script], active: script }]; s.activeGroup = 0; });
+					await new Promise((r) => setTimeout(r, 0));
+					editors[0] = { hasTextFocus: () => true, getModel: () => ({ getLanguageId: () => "ssl" }), getSelection: () => ({ isEmpty: () => true }), getPosition: () => ({ lineNumber: 3 }) } as unknown as (typeof editors)[number];
+					await viewDocs.newKnowledge("decisions");
+					await viewDocs.newKnowledge("decisions", { allowEmptySelection: true });
+					delete editors[0];
+					expect(asked).toEqual(["The decision, in a few words", "The decision, in a few words (about line 3 of A.ssl)"]);
+				} finally {
+					setState((s) => { s.groups = [{ tabs: [], active: null }]; });
+					stop?.();
+				}
+			},
+		);
+		for (const path of Object.keys(files)) documents.delete(path);
+	});
+
 	test("B8 [REQ-07][ERR-03]: closeoutTicket aborts cleanly without writing STATE.md or clearing activeTicket when setStatus fails", async () => {
 		const ticketPath = `${ROOT}/docs/tickets/LIMS-99.md`;
 		const statePath = `${ROOT}/docs/STATE.md`;
@@ -2018,6 +2085,57 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 
 		expect(state.workspace?.root).toBe("/ws/switched-f");
 		expect(saveSettingsCalls).toBe(0);
+	});
+
+	/** The project's documents as given, for as long as something is done with them. */
+	const withDocs = async (files: DocFile[], answer: (method: string, args: any[]) => unknown, run: () => Promise<void>) =>
+		withMockBackend(
+			(method, args) => (method === "docs" ? files : answer(method, args)),
+			async () => {
+				const { createRoot } = await import("solid-js");
+				const stop = createRoot((dispose) => (useProject(), dispose));
+				await new Promise((r) => setTimeout(r, 220));
+				try {
+					await run();
+				} finally {
+					stop();
+				}
+			},
+		);
+
+	test("[REQ-08] an active ticket that is not on this branch is named in the picker and can be cleared", async () => {
+		let asked: any;
+		const saved: any[] = [];
+		quickPickHandler = (options) => ((asked = options), options.items.find((item: any) => item.value.kind === "clear")?.value ?? null);
+		setState((s) => {
+			s.settings.activeTicket = "BIO-305";
+		});
+		flush();
+		await withDocs(
+			[],
+			(method, args) => (method === "saveSettings" ? (saved.push(args), { ...state.settings, activeTicket: "" }) : null),
+			async () => {
+				await viewDocs.pickActiveTicket();
+				// It is saved without being waited for.
+				for (let i = 0; i < 50 && !saved.length; i++) await new Promise((r) => setTimeout(r, 5));
+			},
+		);
+		expect(asked?.title).toBe("Active ticket: BIO-305, which is not among the tickets here");
+		expect(asked.items.map((item: any) => item.label)).toEqual(["Clear active ticket (BIO-305)"]);
+		expect(saved).toHaveLength(1);
+		expect(JSON.stringify(saved[0])).toContain('"activeTicket":null');
+	});
+
+	test("[REQ-14] a new registry goes to the folder that the project keeps its own in", async () => {
+		const made: string[] = [];
+		const table = (name: string, outside?: string): DocFile => ({ path: `${ROOT}/${outside ?? "docs/registries"}/${name}`, name, group: "registries", exists: true, ...(outside ? { outside } : {}) });
+		const make = async (files: DocFile[]) => {
+			quickPickHandler = () => "settings";
+			await withDocs(files, (method, args) => (method === "create" ? (made.push(String(args[0])), null) : method === "read" ? Promise.reject(new Error("ENOENT: not there")) : null), async () => void (await viewDocs.newRegistry()));
+		};
+		await make([table("boxes.csv", "registry")]);
+		await make([table("boxes.csv")]);
+		expect(made).toEqual([`${ROOT}/registry/settings.csv`, `${ROOT}/docs/registries/settings.csv`]);
 	});
 
 	test("D14 [CTR-07][STATE-02][REQ-02][REQ-07][REQ-08][REQ-10][REQ-16]: RowMenu auto-closes on workspace switch and Docs menus + commands.ts doc pickers guard startRoot", () => {

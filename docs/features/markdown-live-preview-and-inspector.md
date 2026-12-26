@@ -179,6 +179,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-25` | Changed elsewhere | Kept its number | The cursor stays with its text when something else changes the document. |
 | `2026-12-25` | One table bar | Tables | It stands over the table with the rest under "…", and the text below stays where it is. |
 | `2026-12-25` | Find in a table | Tables | After Escape the cell with the match is open and the match chosen. |
+| `2026-12-25` | Toggle checkbox | Selection | The lines stay selected, the first one too, so that the same again takes it back. |
 
 ---
 

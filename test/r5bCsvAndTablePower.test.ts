@@ -4,6 +4,8 @@ import {
 	csvRow,
 	deleteCsvColumn,
 	parseClipboardGrid,
+	csvDuplicateKeys,
+	csvKeyIsPair,
 	parseCsv,
 } from "../src/shared/csv";
 import {
@@ -13,6 +15,7 @@ import {
 	effectiveCsvTableConfig,
 	isUnrecognizedBadgeValue,
 	knownBadgeValues,
+	ruleFitsColumn,
 	ruleForColumn,
 } from "../src/shared/csvFormat";
 import {
@@ -206,6 +209,29 @@ describe("Round 5B: parseCsv delimiter auto-detection", () => {
 });
 
 describe("Round 5B: csvFormat case deduplication and manifest/schema statuses", () => {
+	test("a column that is called State and has states of its own is no column of slips, and a slip among the app's words is one", () => {
+		const own = ruleForColumn(effectiveCsvTableConfig(), "State")!;
+		expect(ruleFitsColumn(own, ["IN USE", "FULL", "EMPTY", ""])).toBe(false);
+		// One word in common makes it no status column of the app's.
+		expect(ruleFitsColumn(own, ["STORED", "OUT", "SENT", "Disposed"])).toBe(false);
+		expect(ruleFitsColumn(own, ["verified", "blocked", "verifed"])).toBe(true);
+		expect(ruleFitsColumn(own, [])).toBe(true);
+		// Whoever has made a rule for the project means it, whatever the column has.
+		const made = effectiveCsvTableConfig({ rules: [{ columns: ["State"], values: { "IN USE": "active" } }] });
+		expect(ruleFitsColumn(ruleForColumn(made, "State"), ["FULL", "EMPTY"])).toBe(true);
+		expect(ruleFitsColumn(null, ["x"])).toBe(false);
+	});
+
+	test("a section and a setting name a row together, and one name that is there twice is a slip", () => {
+		const settings = "Section,Setting\nMAIL,SENDER\nTEMP,A\nTEMP,B\nTEMP,C\nTRANSPORT,A\nTRANSPORT,B\n";
+		expect(csvKeyIsPair(parseCsv(settings))).toBe(true);
+		expect(csvDuplicateKeys(parseCsv(`${settings}TRANSPORT,b\n`), 0, 1)).toEqual([{ key: "TRANSPORT, B", rows: [5, 6] }]);
+		expect(csvKeyIsPair(parseCsv(`${settings}TRANSPORT,b\n`))).toBe(true);
+		expect(csvKeyIsPair(parseCsv("Id,Name\nA-1,x\nA-1,y\nA-2,z\n"))).toBe(false);
+		expect(csvKeyIsPair(parseCsv("Id,Name\nA-1,x\nA-2,z\nA-1,y\nA-2,w\n"))).toBe(false);
+		expect(csvKeyIsPair(parseCsv("Id,Name\nA-1,x\nA-1,x\nA-2,z\nA-2,z\n"))).toBe(false);
+	});
+
 	test("DEFAULT_CSV_TABLE_CONFIG and CSV_STATUS_PRESETS have no case-colliding keys", () => {
 		for (const preset of CSV_STATUS_PRESETS) {
 			for (const rule of preset.config.rules) {

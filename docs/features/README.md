@@ -48,12 +48,12 @@ invariants:
 | `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | 13 of 61 | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
 | `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | 12 of 77 | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
 | `W2` | [Explorer & Files](explorer-and-workspace-files.md) | 4 of 68 | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |
-| `W2` | [Git & Review](source-control-and-review.md) | 16 of 69 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
+| `W2` | [Git & Review](source-control-and-review.md) | 20 of 72 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
 | `W2` | [Search & Replace](search-and-replace.md) | 2 of 62 | Workspace regex/glob search, safe replace & RO skips (0050) |
 | `W2` | [Local History](local-history-and-snapshots.md) | 1 of 54 | SQLite snapshots, size limits, timeline diff & restore (0052) |
 | `W3` | [Markdown Live](markdown-live-preview-and-inspector.md) | 4 of 64 | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
-| `W3` | [Working Docs](working-documents-tickets-and-exports.md) | 13 of 68 | `project.toml`, tickets/specs/catalogs, imports, DOCX (0012–0031) |
-| `W3` | [CSV & Tables](csv-registries-and-table-editor.md) | 5 of 61 | Lossless text-backed CSV/TSV/TAB grid, registry checks (0019) |
+| `W3` | [Working Docs](working-documents-tickets-and-exports.md) | 15 of 68 | `project.toml`, tickets/specs/catalogs, imports, DOCX (0012–0031) |
+| `W3` | [CSV & Tables](csv-registries-and-table-editor.md) | 6 of 61 | Lossless text-backed CSV/TSV/TAB grid, registry checks (0019) |
 | `W3` | [Blocks & Graph](blocks-view-and-call-graph.md) | 2 of 64 | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
 | `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | 6 of 69 | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
 | `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | 8 of 67 | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |

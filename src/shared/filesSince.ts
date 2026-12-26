@@ -20,22 +20,43 @@ export type FileSince = { path: string; change: FilesSince["files"][number]["cha
 const STANDARDS = new Set(["AES", "CP", "CVE", "ECMA", "IEC", "ISO", "MD", "RFC", "RSA", "SHA", "TLS", "UTF", "WCAG"]);
 const prefixOf = (key: string) => key.slice(0, key.indexOf("-"));
 
-/** The tickets a commit's message names, each once, in their order there. `known` are the keys of the project's own. */
+/**
+ * The tickets a commit's message names, each once, in their order there. `known` are the keys of the project's own: where
+ * the message names one of that kind, a word of the same form (a freezer, a device) is no ticket.
+ */
 export function ticketsNamed(message: string, known: readonly string[] = []): string[] {
 	const own = new Set(known.map((key) => prefixOf(key.toUpperCase())));
 	const found = [...message.matchAll(/(?<![\w-])[A-Z][A-Z0-9_]{1,19}-\d+(?![\w-]|\.\d)/g)].map(([key]) => key);
-	return [...new Set(found)].filter((key) => own.has(prefixOf(key)) || !STANDARDS.has(prefixOf(key)));
+	const ours = [...new Set(found)].filter((key) => own.has(prefixOf(key)));
+	return ours.length ? ours : [...new Set(found)].filter((key) => !STANDARDS.has(prefixOf(key)));
 }
 
 const inOrder = (a: string, b: string) => a.localeCompare(b, "en", { numeric: true });
 
-/** Each file with the tickets of the commits that touched it, and the subjects of those that name none. */
+/** The commits that were taken back since, with the ones that did it, as git writes it in their messages. */
+function takenBack(commits: readonly TicketGitCommit[]): Set<string> {
+	const out = new Set<string>();
+	// The newest first: what reverts a commit counts for nothing when it was reverted itself.
+	for (const commit of commits) {
+		if (out.has(commit.sha)) continue;
+		const of = /^This reverts commit ([0-9a-f]{40})\b/m.exec(commit.subject)?.[1];
+		if (of && commits.some((each) => each.sha === of)) out.add(commit.sha).add(of);
+	}
+	return out;
+}
+
+/**
+ * Each file with the tickets of the commits that touched it, and the subjects of those that name none. A commit that was
+ * reverted since is left out with the revert, unless a file has no other: something of it is left then.
+ */
 export function filesWithTickets(since: FilesSince, known: readonly string[] = []): FileSince[] {
 	const touched = new Map<string, { tickets: Set<string>; unnamed: string[] }>();
+	const gone = takenBack(since.commits);
+	const stays = new Set(since.commits.filter((commit) => !gone.has(commit.sha)).flatMap((commit) => commit.files.map((file) => file.path)));
 	for (const commit of since.commits) {
 		const tickets = ticketsNamed(commit.subject, known);
 		for (const { path, inWorkspace } of commit.files) {
-			if (inWorkspace === false) continue;
+			if (inWorkspace === false || (gone.has(commit.sha) && stays.has(path))) continue;
 			const of = touched.get(path) ?? { tickets: new Set(), unnamed: [] };
 			touched.set(path, of);
 			for (const ticket of tickets) of.tickets.add(ticket);

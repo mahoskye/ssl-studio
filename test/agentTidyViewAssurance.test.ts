@@ -2827,9 +2827,9 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			flush();
 			setChanges((s) => { s.list = ["a.ssl", "b.ssl"].map((name) => ({ path: at(name), before: "x", after: "x\ny", added: 1, removed: 0 })); });
 			flush();
-			// Saved once more and asked again: nothing was decided.
-			await refreshGit();
-			flush();
+			// Its turn is over, and git is asked again: nothing was decided.
+			busy(true), busy(false);
+			await answered();
 			expect(changes.list).toHaveLength(2);
 			files = [{ path: at("a.ssl"), staged: "modified", unstaged: null }, files[1]];
 			inGit = "x\ny";
@@ -2850,6 +2850,26 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 				expect(changes.list).toHaveLength(left);
 			}
 
+			// Every line of the agent's written anew by the person, and committed: that is decided too. Of another branch
+			// git has another text without anybody having committed one.
+			let branch = "main";
+			const before = rpcHandler;
+			rpcHandler = (method, args) => (method === "gitStatus" ? { branch, detached: false, files } : before(method, args));
+			for (const [on, left, first] of [["side", 1, "x"], ["main", 0, "x"], ["main", 0, null]] as const) {
+				[branch, inFile, inGit] = ["main", "x\ny", first as string];
+				files = [{ path: at("c.ssl"), staged: null, unstaged: "modified" }];
+				setChanges((s) => { s.list = [{ path: at("c.ssl"), before: "x", after: "x\ny", added: 1, removed: 0 }]; });
+				busy(true), busy(false);
+				await answered();
+				expect(changes.list).toHaveLength(1);
+				[branch, inFile, inGit, files] = [on, "x of theirs", "x of theirs", []];
+				await answered();
+				expect(changes.list).toHaveLength(left);
+				setChanges((s) => { s.list = []; });
+				await answered();
+			}
+			rpcHandler = before;
+
 			busy(true), busy(false);
 			expect(answerUnseen()).toBe(false);
 			show(false);
@@ -2863,6 +2883,64 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			dispose();
 			setChanges((s) => { s.list = []; });
 			setState((s) => { s.settings.layout = layout; s.rightView = inFront; });
+			flush();
+		}
+	});
+
+	test("[REQ-21] a call to a procedure the script does not have is told to the agent and counted in the list of its changes, and one that was there before is not", async () => {
+		const { runEditorTool, changes, newProblems, seeProblem, keepChanges, restoreChanges, setChanges } = await import("../src/view/agent/editorTools");
+		const { activePath, closeTab } = await import("../src/view/state");
+		const { analyze, findingsNow } = session;
+		const path = canonical("/ws-calls/src/Label.ssl");
+		const files = new Map([[path, "sOld := DoProc(\"Gone\");\nsPlace := DoProc(\"Place\");\n"]]);
+		// Of a text by itself the server does not say which calls name nothing in the project; of the file it does.
+		session.analyze = (async () => ({ diagnostics: [], symbols: [], timedOut: false })) as any;
+		session.findingsNow = (async (model: any) => {
+			const found = model.getValue().split("\n").flatMap((line: string, n: number) => ["Gone", "Join"].flatMap((name) => (line.includes(`"${name}"`) ? [{ line: n + 1, column: 1, endLine: n + 1, endColumn: 2, severity: 2 as const, code: "unknown_procedure", source: "starlims-lsp", message: `No procedure '${name}' in this script` }] : [])));
+			publishFindings(model, "starlims-lsp", found);
+			flush();
+			return found;
+		}) as any;
+		rpcHandler = (method, args) => {
+			if (method === "sizes") return Object.fromEntries((args[0] as string[]).filter((each) => files.has(canonical(each))).map((each) => [each, 1]));
+			if (method === "read") return { text: files.get(canonical(String(args[0]))), mtime: 1, binary: false };
+			if (method === "write") return (files.set(canonical(String(args[0])), String(args[1])), { mtime: 1 });
+			if (method === "files") return [...files.keys()];
+			return null;
+		};
+		const edit = (old_text: string, new_text: string) => runEditorTool({ name: "edit", args: { path: "src/Label.ssl", old_text, new_text } });
+		const said = () => newProblems(changes.list[0]!).map((d) => `${d.line} ${d.message}`);
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-calls" }); });
+			flush();
+			const first = await edit("DoProc(\"Place\")", "DoProc(\"Join\")");
+			flush();
+			expect(first.text).toContain("No procedure 'Join' in this script");
+			expect(first.text).not.toContain("Gone");
+			expect(said()).toEqual(["2 No procedure 'Join' in this script"]);
+			// A second edit is still measured by the file from before the agent, past a reload too.
+			setChanges((s) => { s.list = []; });
+			flush();
+			restoreChanges();
+			flush();
+			expect((await edit("sPlace :=", "sWhere :=")).text).toContain("No procedure 'Join'");
+			flush();
+			expect(said()).toHaveLength(1);
+			setState((s) => { s.groups[s.activeGroup]!.active = null; });
+			flush();
+			await seeProblem(snapshot(changes).list[0]!);
+			flush();
+			expect(activePath()).toBe(path);
+			expect((await edit("DoProc(\"Join\")", "DoProc(\"Gone\")")).text).toContain("finds nothing new");
+			flush();
+			expect(said()).toEqual([]);
+			expect((await runEditorTool({ name: "check", args: { path: "src/Label.ssl" } })).text).toContain("No procedure 'Gone'");
+		} finally {
+			keepChanges();
+			session.analyze = analyze;
+			session.findingsNow = findingsNow;
+			await closeTab(path);
+			setState((s) => { s.workspace = null; });
 			flush();
 		}
 	});
@@ -2988,6 +3066,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect(files.get(at("tests/OneTests.ssl"))).toBe("t := 1;\n");
 			// Changed three times and back again: the conversation and the list say the same of it.
 			expect(changeSaid("tests/OneTests.ssl", null, "t := 1;\n")).toBe("Created tests/OneTests.ssl  +1");
+			expect(changeSaid("src/One.ssl", "a := 1;\n", "a := 1;\r\n")).toBe("Changed src/One.ssl and changed it back");
 			expect(changeSaid("src/One.ssl", "a := 1;\nb := 2;\n", "a := 1;\nb := 3;\nc := 4;\n")).toBe("Changed src/One.ssl  +2 −1");
 			expect(snapshot(changes).list[0]).toMatchObject({ before: null, added: 1, removed: 0 });
 			await undoChanges();

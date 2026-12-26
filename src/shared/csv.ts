@@ -822,14 +822,15 @@ export function deleteCsvRows(text: string, table: Table, rowIndices: readonly n
 	return edits ? applyCsvEdits(text, edits) : null;
 }
 
-/** Finds duplicate non-empty primary keys in column `colIdx` (case-insensitive). */
-export function csvDuplicateKeys(table: Table, colIdx = 0): { key: string; rows: number[] }[] {
-	if (colIdx < 0 || colIdx >= table.header.length) return [];
+/** Finds duplicate non-empty primary keys in column `colIdx`, or in the columns from there to `lastCol` together (case-insensitive). */
+export function csvDuplicateKeys(table: Table, colIdx = 0, lastCol = colIdx): { key: string; rows: number[] }[] {
+	if (colIdx < 0 || lastCol >= table.header.length) return [];
 	const byKey = new Map<string, { display: string; rows: number[] }>();
 	for (let r = 0; r < table.rows.length; r++) {
-		const raw = (table.rows[r]?.[colIdx]?.text ?? "").trim();
-		if (!raw) continue;
-		const k = raw.toLowerCase();
+		const parts = Array.from({ length: lastCol - colIdx + 1 }, (_, at) => (table.rows[r]?.[colIdx + at]?.text ?? "").trim());
+		if (!parts[0]) continue;
+		const raw = parts.join(", ");
+		const k = parts.join("\0").toLowerCase();
 		const entry = byKey.get(k);
 		if (entry) entry.rows.push(r);
 		else byKey.set(k, { display: raw, rows: [r] });
@@ -837,6 +838,18 @@ export function csvDuplicateKeys(table: Table, colIdx = 0): { key: string; rows:
 	return [...byKey.values()]
 		.filter((v) => v.rows.length > 1)
 		.map((v) => ({ key: v.display, rows: v.rows }));
+}
+
+/**
+ * True where the first two columns name a row together, as a section and a setting do: several names of the first column
+ * come more than once, each time in rows that stand together, and with the second column most of those are different.
+ * One name that is there twice is a slip, and so is one that comes again further down.
+ */
+export function csvKeyIsPair(table: Table): boolean {
+	const repeated = csvDuplicateKeys(table, 0);
+	if (table.header.length < 2 || repeated.length < 2 || repeated.some(({ rows }) => rows.at(-1)! - rows[0]! !== rows.length - 1)) return false;
+	const count = (entries: readonly { rows: number[] }[]) => entries.reduce((sum, { rows }) => sum + rows.length, 0);
+	return count(csvDuplicateKeys(table, 0, 1)) * 2 < count(repeated);
 }
 
 /**

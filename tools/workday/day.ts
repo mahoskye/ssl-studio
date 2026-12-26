@@ -324,10 +324,10 @@ async function host(folder: string) {
 				}
 				const most = rest.length > 1 && Number.isFinite(last) ? last : rest[0] === "agent" ? 110 : 60;
 				const words = (rest.length > 1 && Number.isFinite(last) ? rest.slice(0, -1) : rest).join(" ");
-				const until = Date.now() + most * 1000;
-				// A turn begins with the app gathering what goes with the question, before anything is sent.
+				// A turn begins with the app gathering what goes with the question, before anything is sent. That is not part of the wait.
 				if (words === "agent") for (let i = 0; i < 100 && !agentBusy; i++) await sleep(100);
 				const began = Date.now();
+				const until = began + most * 1000;
 				while (Date.now() < until) {
 					if (words === "agent" ? !agentBusy : (await browser.page<string>("text")).toLowerCase().includes(words.toLowerCase())) return after("wait", { for: words, ms: Date.now() - began });
 					await sleep(250);

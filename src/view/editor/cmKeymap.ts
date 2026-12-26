@@ -53,6 +53,7 @@ import {
 	pasteUrlOverSelection,
 	smartListBackspace,
 	smartListIndent,
+	lineChange,
 	toggleCheckboxLines,
 	toggleInlineWrap,
 	WRAP_PAIRS,
@@ -224,7 +225,8 @@ export const cmToggleCheckbox: Command = (view) => {
 		const line = view.state.doc.line(n);
 		const next = toggled[i]!;
 		if (next !== line.text) {
-			changes.push({ from: line.from, to: line.to, insert: next });
+			const { from, to, insert } = lineChange(line.text, next);
+			changes.push({ from: line.from + from, to: line.from + to, insert });
 			if (line.from <= main.head) mainDelta += next.length - line.text.length;
 		}
 	}

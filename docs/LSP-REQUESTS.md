@@ -646,3 +646,13 @@ mahoskye/starlims-lsp#410, L27 as #411.
   only action offered is to suppress the finding.
 - **Wanted:** where only the `*/` is stranded, a message that says so, and a fix
   that takes it away.
+
+### L28: a variable that only an assignment makes (found on 2026-12-25, not filed yet)
+
+- **Now:** `aRow := aLines[nAt][2];` in a procedure that has no `:DECLARE` for `aRow`
+  gives no finding, also with `undeclaredVariables` on: the check leaves out on purpose
+  what an assignment creates. The agent wrote such a script and was told that nothing is
+  wrong with it.
+- **Wanted:** a check of its own that can be turned on, for a name that is assigned and
+  declared nowhere in the file. The style guide asks for `:DECLARE` for every local
+  variable.

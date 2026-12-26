@@ -579,7 +579,8 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		expect(env.LC_CTYPE).toBe("de_DE.UTF-8");
 		const gitSrc = readRepo("src/bun/git.ts");
 		expect(gitSrc).not.toMatch(/shell\s*:\s*true/);
-		for (const forbidden of [/"--force/, /"-f"/, /"\+refs/, /"--mirror"/, /"--delete"/, /"clone"/, /"rebase"/, /"cherry-pick"/, /"--hard"/, /"clean"/]) {
+		// A cherry-pick makes a new commit and rewrites none (ADR 0091).
+		for (const forbidden of [/"--force/, /"-f"/, /"\+refs/, /"--mirror"/, /"--delete"/, /"clone"/, /"rebase"/, /"--hard"/, /"clean"/]) {
 			expect(gitSrc).not.toMatch(forbidden);
 		}
 
@@ -877,6 +878,10 @@ describe("Pairwise knob covering matrix (pairwise.py, 12 rows, 109/109 pairs)", 
 		expect(formatRelativeCommitTime(now - 30_000, now)).toBe("now");
 		expect(formatRelativeCommitTime(now - 5 * 60_000, now)).toBe("5m");
 		expect(formatRelativeCommitTime(now - 3 * 3_600_000, now)).toBe("3h");
+		// Seconds ahead are another clock; a day ahead is a date, and not "now".
+		expect(formatRelativeCommitTime(now + 20_000, now)).toBe("now");
+		expect(formatRelativeCommitTime(now + 30 * 86_400_000, now)).toMatch(/\d/);
+		expect(formatRelativeCommitTime(now + 5 * 60_000, now)).toBe(formatRelativeCommitTime(now - 9 * 86_400_000, now).replace(/\d+(?=\D*$)/, String(new Date(now + 5 * 60_000).getDate())));
 		expect(commitSubjectMetrics("a".repeat(50)).level).toBe("ok");
 		expect(commitSubjectMetrics("a".repeat(51)).level).toBe("warn");
 		expect(commitSubjectMetrics("a".repeat(73)).level).toBe("over");

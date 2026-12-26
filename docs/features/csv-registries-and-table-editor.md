@@ -154,6 +154,12 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-25 | A filter's chip | Its words open the filter, its cross clears it; a click on the words had thrown it away. |
 | 2026-12-25 | After a paste | All that was pasted is selected, from its top left cell. |
 | 2026-12-25 | Replace all | The find bar says how many cells; a notice each time piled up over the table. |
+| 2026-12-25 | A column "State" | Values of its own (IN USE) are no issues unless most of the column has the app's words. |
+| 2026-12-25 | Section and setting | The two name a row together: a section that comes several times is no duplicate key. |
+| 2026-12-25 | States at the bottom | Counted among the rows the other filters leave; they were of the whole file. |
+| 2026-12-25 | Escape on a cell | The cell stays active and keeps the keyboard; several chosen cells become that one. |
+| 2026-12-25 | `Ctrl+H` from a cell | To the find box, and from there to the replace box, as in VS Code. |
+| 2026-12-25 | Find bar, Tab | From the find box to the replace box and back. A paste in the bar is for no cell. |
 
 ---
 

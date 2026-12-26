@@ -599,11 +599,21 @@ export interface BackendApi {
 	gitCheckout(branch: string, repoRoot?: string): Promise<GitActionResult>;
 	/** Pushes, pops, applies (optionally by validated `stash@{n}` ref in `message`), or lists local Git stash entries. */
 	gitStash(action: "push" | "pop" | "apply" | "list", message?: string, repoRoot?: string, options?: GitStashOptions): Promise<GitStashResult>;
-	/** Makes a branch where the folder stands, and switches to it. */
-	gitCreateBranch(branch: string, repoRoot?: string): Promise<GitActionResult>;
+	/** Makes a branch where the folder stands, or at a tag, a branch or a commit, and switches to it. */
+	gitCreateBranch(branch: string, repoRoot?: string, from?: string): Promise<GitActionResult>;
 	/** Merges a local branch into the one that is checked out. */
 	gitMerge(branch: string, repoRoot?: string): Promise<GitMergeResult>;
-	/** Gives up a merge that is not finished. */
+	/** The commits of another local branch whose change is not here, the newest first. */
+	gitCommitsToPick(branch: string, repoRoot?: string): Promise<TicketGitCommit[]>;
+	/** Brings one commit over to the branch that is checked out (cherry-pick). */
+	gitCherryPick(sha: string, repoRoot?: string): Promise<GitMergeResult>;
+	/** Takes back what one commit did, and leaves that staged to be looked at and committed. */
+	gitRevert(sha: string, repoRoot?: string): Promise<GitMergeResult>;
+	/** Names a commit, the last one when none is given; takes such a name away; sends it to a remote. */
+	gitCreateTag(tag: string, sha?: string, repoRoot?: string): Promise<GitActionResult>;
+	gitDeleteTag(tag: string, repoRoot?: string): Promise<GitActionResult>;
+	gitPushTag(tag: string, remote?: string, repoRoot?: string): Promise<GitRemoteResult>;
+	/** Gives up a merge that is not finished, or a commit that is being brought over or taken back. */
 	gitMergeAbort(repoRoot?: string): Promise<GitActionResult>;
 	/** The remotes the repository knows, by name. */
 	gitRemotes(repoRoot?: string): Promise<string[]>;

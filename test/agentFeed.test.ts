@@ -71,5 +71,9 @@ describe("the agent's conversation", () => {
 		expect(more.map((row) => row.kind)).toEqual(["changed", "entry"]);
 		expect(more[0]!.kind === "changed" && changedSaid(more[0]!.steps)).toEqual({ said: "Changed 3 files, created 1", added: 377, removed: 17 });
 		expect(changedSaid([changes[1]!]).said).toBe("Created 1 file");
+		// Changed and changed back is no changed file: the list over the question box has none of it either.
+		const back = step("change", "Changed Tests/ReportTests.ssl and changed it back");
+		expect(changedSaid([...changes, back]).said).toBe("Changed 2 files, created 1");
+		expect(changedSaid([back, back])).toEqual({ said: "Changed 2 files and changed them back", added: 0, removed: 0 });
 	});
 });
