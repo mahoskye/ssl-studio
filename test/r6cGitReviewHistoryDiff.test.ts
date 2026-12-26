@@ -371,7 +371,7 @@ describe("Round 6B frontend repair regression guards", () => {
 		expect(src).toContain("const req = ++showingChange");
 		expect(src).toContain("await revert(canon)");
 		expect(src).toContain("historyChanged.fire(canon)");
-		expect(src).toContain("if (!onDisk) {\n\t\tfileRemoved(file.path);");
+		expect(src).toContain("if (!onDisk) {\n\t\tfileRemoved(path);");
 		// Unsaved-changes toast must be inside the .then() success callback, not after the promise settles.
 		const stageBlock = src.slice(src.indexOf("export async function stage("), src.indexOf("export function unstagePaths("));
 		expect(stageBlock).toContain(".then(\n\t\tasync () => {");

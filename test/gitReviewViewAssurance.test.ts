@@ -1148,6 +1148,49 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 		);
 	});
 
+	test("[REQ-26] a merge goes first to what is settled in its text, and asks of a file without marks which side it is to be", async () => {
+		const both = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> pipettes\n";
+		const left = new Map<string, object>([["/ws/scan.bin", {}], ["/ws/Due.ssl", { twoTexts: true }]]);
+		const taken: unknown[] = [];
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "read") return String(args[0]).endsWith(".bin") ? { text: "", binary: true, size: 3, mtime: 1 } : { text: both, encoding: "utf8", binary: false, size: both.length, mtime: 1 };
+				if (method === "sizes") return Object.fromEntries((args[0] as string[]).map((path) => [path, 1]));
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, merging: "Merge", files: [...left].map(([path, more]) => ({ path, staged: null, unstaged: "conflict", ...more })) };
+				if (method === "gitTakeSide") return taken.push(args), left.delete(String(args[0])), null;
+				return null;
+			},
+			async () => {
+				const { openFirstConflict, refreshGit } = await import("../src/view/git");
+				setState((s) => {
+					s.workspace = { id: "ws-sides", root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
+				});
+				flush();
+				await refreshGit();
+				flush();
+				let offered: any;
+				quickPickHandler = async (opts) => ((offered = opts), "Accept incoming");
+				await openFirstConflict("/ws");
+				flush();
+				expect(snapshot(state).groups[0]!.active).toBe("/ws/Due.ssl");
+				expect(offered).toBeUndefined();
+				left.delete("/ws/Due.ssl");
+				await refreshGit();
+				flush();
+				await openFirstConflict("/ws");
+				expect([offered.title, offered.placeholder]).toEqual(["scan.bin", "Changed on both sides, and git cannot put the two together."]);
+				expect(taken).toEqual([["/ws/scan.bin", "incoming"]]);
+				flush();
+				expect(snapshot(state).messages.at(-1)!.text).toBe("scan.bin is taken as the other branch has it, and staged.");
+				closeTab("/ws/Due.ssl");
+				setState((s) => {
+					s.workspace = null;
+				});
+				flush();
+			},
+		);
+	});
+
 	test("[REQ-25], [REQ-26] a merge that stops at a conflict opens it, keeps it as text, and its last side leads to staging and the commit", async () => {
 		const both = "head\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> pipettes\n";
 		let disk = "head\nours\n";

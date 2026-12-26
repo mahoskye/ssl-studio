@@ -4,12 +4,12 @@
 // pull or a push leaves this machine, and only when the user asks for one.
 import { OS } from "../shared/osWords";
 import { createEffect, createMemo, createSignal, onSettled, snapshot } from "solid-js";
-import { branchLabel, changeWord, hasConflictMarks, namesSaid, stagedOf, type GitFile, type GitStatus } from "../shared/gitStatus";
+import { branchLabel, changeWord, conflictSaid, GIT_ACTIONS, hasConflictMarks, namesSaid, stagedOf, type GitFile, type GitStatus } from "../shared/gitStatus";
 import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
 import { baseName, isInside } from "../shared/paths";
 import type { BackendEvents, WorkspaceGitRepo } from "../shared/protocol";
 import { backend, inApp, on } from "./backend";
-import { choose } from "./dialogs";
+import { choose, quickPick } from "./dialogs";
 import { openReview } from "./editor/Review";
 import { languageFor } from "./editor/languages";
 import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, log, notify, onWorkspaceFullReset, openFile, revert, save, setConflictedPaths, setState, state, workspaceKey } from "./state";
@@ -400,17 +400,63 @@ export async function savedForCommit(repoRoot?: string): Promise<boolean> {
 /** Whether git has the file as one in conflict that is not staged yet. */
 export const isInConflict = (path: string): boolean => Boolean(repoForPath(path)?.status?.files.some((file) => file.unstaged === "conflict" && canonical(file.path) === canonical(path)));
 
-/** Opens a file in conflict where the first of git's marks is, ready to be settled. */
+/**
+ * Opens a file in conflict where the first of git's marks is, ready to be settled. One that git put no marks in (a
+ * spreadsheet, a file one side removed) has nothing in it that says so: there the question is which side it is to be.
+ */
 export async function openConflict(path: string): Promise<void> {
+	const file = repoForPath(path)?.status?.files.find((each) => each.unstaged === "conflict" && canonical(each.path) === canonical(path));
+	if (file && !file.twoTexts && !isOwnRepository(file)) return chooseSide(file);
 	const open = documents.get(canonical(path));
 	const text = open && !open.binary && !open.model.isDisposed() ? open.model.getValue() : await backend.read(path).then((file) => (file.binary ? "" : file.text), () => "");
 	const line = text.split(/\r?\n/).findIndex((each) => /^<{7}(?: |$)/.test(each)) + 1;
 	await openFile(path, { keep: true, ...(line ? { reveal: { line } } : {}) });
 }
 
-/** The next file with something to settle, if there is one. */
+/** Asks which side a file is to be, where git could not put the two together. */
+async function chooseSide(file: GitFile): Promise<void> {
+	const startId = gitWorkspaceIdentity();
+	const OPEN = "Open the file";
+	const picked = await quickPick<string>({
+		title: baseName(file.path),
+		placeholder: conflictSaid(file),
+		items: [
+			{ label: GIT_ACTIONS.acceptCurrent, value: GIT_ACTIONS.acceptCurrent, description: file.gone === "here" ? "Leave it removed" : "Keep the file as it is here", icon: "check" },
+			{ label: GIT_ACTIONS.acceptIncoming, value: GIT_ACTIONS.acceptIncoming, description: file.gone === "there" ? "Remove it here too" : "Take the file as the other branch has it", icon: "git-merge" },
+			{ label: OPEN, value: OPEN, description: "Settle it by hand, then stage it", icon: "go-to-file" },
+		],
+	});
+	if (!picked || gitWorkspaceIdentity() !== startId) return;
+	if (picked === OPEN) return void (await openFile(file.path, { keep: true }));
+	await takeSide(file, picked === GIT_ACTIONS.acceptCurrent ? "current" : "incoming");
+}
+
+/** Settles a file with one side of it, whole, and goes on to the next one in conflict. */
+export async function takeSide(file: GitFile, side: "current" | "incoming"): Promise<void> {
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	if (isFileOrRepoReadOnly(file.path)) return notify("Cannot settle a conflict in a read-only workspace folder.", "error");
+	if (documents.get(canonical(file.path)) && snapshot(state).dirty[canonical(file.path)]) {
+		const TAKE = "Take it";
+		if ((await choose(`${baseName(file.path)} has changes that are not saved. They go when one side is taken whole.`, [TAKE], { danger: TAKE })) !== TAKE || isStale()) return;
+	}
+	try {
+		await changingOnDisk(file.path, () => backend.gitTakeSide(file.path, side));
+	} catch (e) {
+		return failed(`${baseName(file.path)} is not settled`)(e);
+	}
+	if (isStale()) return;
+	await seenAgain(file.path, true, isStale);
+	if (isStale()) return;
+	const removed = file.gone === (side === "current" ? "here" : "there");
+	notify(`${baseName(file.path)} is ${removed ? "removed" : side === "current" ? "kept as it was here" : "taken as the other branch has it"}, and staged.`);
+	await openFirstConflict(repoForPath(file.path)?.root);
+}
+
+/** The next file with something to settle, if there is one: first those that are settled in their text. */
 export async function openFirstConflict(repoRoot?: string): Promise<void> {
-	const file = repoStatusFor(repoRoot)?.files.find((each) => each.unstaged === "conflict" && !each.settled);
+	const left = repoStatusFor(repoRoot)?.files.filter((each) => each.unstaged === "conflict" && !each.settled) ?? [];
+	const file = left.find((each) => each.twoTexts) ?? left[0];
 	if (file) await openConflict(file.path);
 }
 
@@ -520,18 +566,24 @@ export async function discard(file: GitFile): Promise<void> {
 		return failed("Not discarded")(e);
 	}
 	if (isStale()) return;
-	const onDisk = await backend.sizes([file.path]).then(
-		(sizes) => (sizes ? file.path in sizes : !untracked),
-		() => !untracked,
+	await seenAgain(file.path, !untracked, isStale);
+}
+
+/** Shows a file as git has just left it: read again where it is open, or gone. `there`: whether it is, when that cannot be asked. */
+async function seenAgain(path: string, there: boolean, isStale: () => boolean): Promise<void> {
+	const canon = canonical(path);
+	const onDisk = await backend.sizes([path]).then(
+		(sizes) => (sizes ? path in sizes : there),
+		() => there,
 	);
 	if (isStale()) return;
 	if (!onDisk) {
-		fileRemoved(file.path);
+		fileRemoved(path);
 	} else if (documents.get(canon)) {
 		// Reload cleanly from disk (unsaved changes included) without closing the open tab.
 		await revert(canon);
 	} else {
-		await fileChangedOnDisk(file.path);
+		await fileChangedOnDisk(path);
 	}
 	if (isStale()) return;
 	historyChanged.fire(canon);

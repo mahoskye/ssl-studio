@@ -2962,6 +2962,17 @@ export const breaks: readonly Break[] = [
 		test: "test/workingDocsViewAssurance.test.ts",
 		name: "[REQ-09] only what was answered is remembered: a look left with Esc comes again, and so does a ticket put back as it was",
 	},
+	{
+		task: "commit",
+		what: "The other branch's version of a spreadsheet cannot be taken",
+		spec: "source-control-and-review",
+		id: "REQ-26",
+		file: "src/bun/git.ts",
+		find: "side === \"current\" ? \"--ours\" : \"--theirs\"",
+		replace: "\"--ours\"",
+		test: "test/gitMergeAndStash.test.ts",
+		name: "[REQ-26] a file git put no marks in is settled with one side of it, and is removed where that side has removed it",
+	},
 ];
 
 /** A file's text with the break in it. */

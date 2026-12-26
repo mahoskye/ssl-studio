@@ -180,6 +180,7 @@ Append-only log of changes from the initial design.
 | `2026-12-25` | Giving a merge up | Staged work gone | What was changed beside the merge stays, staged or not. |
 | `2026-12-25` | No marks from git | Called settled | A binary or UTF-16 file in conflict is staged on purpose, by its own row. |
 | `2026-12-25` | Stash of a file | Took staged ones | What is staged of other files stays staged; a renamed file goes whole. |
+| `2026-12-25` | One side, whole | In the terminal | A file without git's marks asks which side it is to be, and is staged so (ADR 0085). |
 
 ---
 

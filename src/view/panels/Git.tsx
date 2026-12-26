@@ -21,7 +21,7 @@ import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
 import { openComparison } from "../editor/Review";
 import { FileMark } from "../FileMark";
-import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, openConflict, refreshGit, remoteStepOf, repoForPath, savedForCommit, showChange, stage, unstage } from "../git";
+import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, openConflict, refreshGit, remoteStepOf, repoForPath, savedForCommit, showChange, stage, takeSide, unstage } from "../git";
 import { recall, remember } from "../graph/canvas";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
@@ -917,6 +917,8 @@ export function GitPanel() {
 		else if (action === SHOW) await showChange(file, false);
 		else if (action === STAGE) await stage([file]);
 		else if (action === UNSTAGE) await unstage([file], repoRoot || currentRepoRoot() || undefined);
+		else if (action === GIT_ACTIONS.acceptCurrent) await takeSide(file, "current");
+		else if (action === GIT_ACTIONS.acceptIncoming) await takeSide(file, "incoming");
 		else if (action === STASH) await runGitStashFiles([file.path], repoRoot || currentRepoRoot() || undefined);
 		else if (action === DISCARD || action === TRASH) await discard(file);
 		else if (action === COPY_PATH || action === COPY_RELATIVE || action === COPY_NAME) {

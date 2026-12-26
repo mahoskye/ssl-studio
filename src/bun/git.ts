@@ -1292,6 +1292,20 @@ export class Git {
 		await this.done(["restore", "--worktree", "--", await this.here(path)], { guard });
 	}
 
+	/**
+	 * Settles a file in conflict with one side of it, whole, and stages it: the version here, or the one that comes in.
+	 * Where that side has removed the file it is removed.
+	 */
+	async takeSide(path: string, side: "current" | "incoming", guard?: () => void): Promise<void> {
+		const name = await this.here(path);
+		// <mode> <id> <stage> TAB <path>: stage 2 is the version here, 3 the one that comes in.
+		const held = (await this.done(["ls-files", "-u", "-z", "--", name])).split("\0").map((each) => each.split("\t")[0]!.split(" ")[2]);
+		if (!held.some(Boolean)) throw new Error("it is not in conflict any more.");
+		if (!held.includes(side === "current" ? "2" : "3")) return void (await this.done(["rm", "-q", "--", name], { guard }));
+		await this.done(["checkout", side === "current" ? "--ours" : "--theirs", "--", name], { guard });
+		await this.done(["add", "--", name], { guard });
+	}
+
 	/** Single-line Git blame attribution (`git blame -L line,line --porcelain -- <rel>`). Null outside a repo or on untracked files. */
 	async blameLine(path: string, line: number): Promise<GitBlameLine | null> {
 		const lineNum = Math.floor(Number(line));
@@ -1412,9 +1426,10 @@ export class Git {
 		if (ran.code === 0) return { ok: true, message: `Merged ${clean} into ${here}${waiting ? `: ${commits(waiting)}` : ""}.` };
 		const said = `${text(ran.out)}\n${ran.err}`.trim();
 		if (/^CONFLICT /m.test(said)) {
-			const left = this.prefix ? (await this.pathsSaid(["diff", "--name-only", "--diff-filter=U", "-z"])).filter((path) => !path.startsWith(this.prefix)) : [];
+			const open = [...new Set(await this.pathsSaid(["diff", "--name-only", "--diff-filter=U", "-z"]))];
+			const left = open.filter((path) => !path.startsWith(this.prefix));
 			const above = left.length ? ` ${namesSaid(left)} ${left.length === 1 ? "is" : "are"} above the folder that is open: open the whole repository for ${left.length === 1 ? "it" : "them"}.` : "";
-			return { ok: false, conflict: true, message: `${clean} is merged into ${here}, except where both changed the same lines. Settle those files, then commit.${above}` };
+			return { ok: false, conflict: true, message: `${clean} is merged into ${here}, except for ${open.length === 1 ? "one file" : `${open.length} files`} that both sides changed. Settle ${open.length === 1 ? "it" : "them"}, then commit.${above}` };
 		}
 		return { ok: false, message: /would be overwritten by merge/.test(said) ? `${clean} was not merged: it changes files that have changes here not committed yet. Commit or stash them first.` : `${clean} was not merged. git said: ${said}` };
 	}

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Git } from "../src/bun/git";
-import { branchLabel, commitProblem, SETTLED_NOT_STAGED } from "../src/shared/gitStatus";
+import { branchLabel, commitProblem, conflictSaid, GIT_ACTIONS, rowMenuEntries, SETTLED_NOT_STAGED } from "../src/shared/gitStatus";
 
 /** A repository with one commit: two scripts and a folder beside them. */
 async function repository(run: (at: { root: string; git: Git; sh: (...args: string[]) => string; put: (name: string, text: string) => void; read: (name: string) => string }) => Promise<void>) {
@@ -204,6 +204,47 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			await stopped(at, "registry/points.csv", ["a\n", "b\n", "c\n"]);
 			await at.git.merge("pipettes");
 			expect((await at.git.status())!.files.map((file) => [file.settled, file.twoTexts])).toEqual([[undefined, undefined]]);
+		});
+	});
+
+	test("[REQ-26] a file git put no marks in is settled with one side of it, and is removed where that side has removed it", async () => {
+		await repository(async (at) => {
+			const [bytes, gone, changed] = ["docs/scan.bin", "src/Due.ssl", "src/Sheet.ssl"].map((name) => join(at.root, name)) as [string, string, string];
+			await stopped(at, "docs/scan.bin", ["\0base", "\0theirs", "\0ours"]);
+			// Due.ssl is removed here and changed there, Sheet.ssl the other way round.
+			at.sh("rm", "-q", "src/Due.ssl");
+			at.put("src/Sheet.ssl", ":RETURN 5;\n");
+			at.sh("commit", "-qam", "ours too");
+			at.sh("switch", "-q", "pipettes");
+			at.sh("rm", "-q", "src/Sheet.ssl");
+			at.put("src/Due.ssl", ":RETURN 7;\n");
+			at.sh("commit", "-qam", "theirs too");
+			at.sh("switch", "-q", "main");
+			expect((await at.git.merge("pipettes")).conflict).toBe(true);
+			const files = (await at.git.status())!.files;
+			expect(files.map((file) => conflictSaid(file))).toEqual([
+				"Changed on both sides, and git cannot put the two together.",
+				"Removed here, and changed in what is merged.",
+				"Changed here, and removed in what is merged.",
+			]);
+			const offered = (file: (typeof files)[number]) => rowMenuEntries(file, false).includes(GIT_ACTIONS.acceptIncoming);
+			expect(files.map(offered)).toEqual([true, true, true]);
+			expect(offered({ ...files[0]!, twoTexts: true })).toBe(false);
+			await at.git.takeSide(bytes, "incoming");
+			await at.git.takeSide(gone, "incoming");
+			await at.git.takeSide(changed, "incoming");
+			expect(at.read("docs/scan.bin")).toBe("\0theirs");
+			expect(at.read("src/Due.ssl")).toBe(":RETURN 7;\n");
+			expect(existsSync(changed)).toBe(false);
+			const now = (await at.git.status())!;
+			expect(now.files.filter((file) => file.unstaged)).toEqual([]);
+			expect(commitProblem(now, now.merging!)).toBe("");
+			await expect(at.git.takeSide(bytes, "current")).rejects.toThrow("not in conflict any more");
+			// The other way round.
+			await at.git.abortMerge();
+			await at.git.merge("pipettes");
+			for (const path of [bytes, gone, changed]) await at.git.takeSide(path, "current");
+			expect([at.read("docs/scan.bin"), existsSync(gone), at.read("src/Sheet.ssl")]).toEqual(["\0ours", false, ":RETURN 5;\n"]);
 		});
 	});
 

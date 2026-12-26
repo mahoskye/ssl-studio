@@ -611,6 +611,8 @@ export interface BackendApi {
 	 * does not follow goes to the trash. The file as it was is kept in its local history first.
 	 */
 	gitDiscard(path: string): Promise<void>;
+	/** Settles a file in conflict with one side of it, whole, and stages it. A text as it was is kept in its local history first. */
+	gitTakeSide(path: string, side: "current" | "incoming"): Promise<void>;
 	/** A picture's bytes, for showing it: its kind ("image/png") and the bytes in base64. */
 	image(path: string): Promise<{ type: string; base64: string }>;
 	/** Saves a binary picture (base64 payload) inside the workspace (e.g. clipboard paste or drag-and-drop into Markdown). */
