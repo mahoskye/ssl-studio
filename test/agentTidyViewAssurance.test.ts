@@ -2797,8 +2797,9 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		const { refreshGit } = await import("../src/view/git");
 		const at = (name: string) => canonical(`/ws-kept/${name}`);
 		let files: unknown[] = [at("a.ssl"), at("b.ssl")].map((path) => ({ path, staged: null, unstaged: "modified" }));
-		let inFile = "";
-		rpcHandler = (method) => (method === "gitStatus" ? { branch: "main", detached: false, files } : method === "read" ? { text: inFile, mtime: 1, binary: false } : null);
+		let inFile = "x\ny";
+		let inGit = "x";
+		rpcHandler = (method) => (method === "gitStatus" ? { branch: "main", detached: false, files } : method === "read" ? { text: inFile, mtime: 1, binary: false } : method === "gitBase" ? inGit : null);
 		const layout = structuredClone(snapshot(state).settings.layout);
 		const inFront = snapshot(state).rightView;
 		const show = (shown: boolean) => {
@@ -2807,6 +2808,12 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		};
 		const busy = (is: boolean) => {
 			setAgent((s) => { s.busy = is; s.elsewhere = false; });
+			flush();
+		};
+		const answered = async () => {
+			await refreshGit();
+			flush();
+			await new Promise((r) => setTimeout(r, 5));
 			flush();
 		};
 		let dispose = () => {};
@@ -2818,34 +2825,28 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			flush();
 			await refreshGit();
 			flush();
-			setChanges((s) => { s.list = ["a.ssl", "b.ssl"].map((name) => ({ path: at(name), before: "x", after: "y", added: 1, removed: 1 })); });
+			setChanges((s) => { s.list = ["a.ssl", "b.ssl"].map((name) => ({ path: at(name), before: "x", after: "x\ny", added: 1, removed: 0 })); });
 			flush();
 			// Saved once more and asked again: nothing was decided.
 			await refreshGit();
 			flush();
 			expect(changes.list).toHaveLength(2);
 			files = [{ path: at("a.ssl"), staged: "modified", unstaged: null }, files[1]];
-			await refreshGit();
-			flush();
+			inGit = "x\ny";
+			await answered();
 			expect(snapshot(changes).list.map((c) => c.path)).toEqual([at("b.ssl")]);
 			// Staged while the agent's change is only in the editor: it was in nothing that was staged.
 			setState((s) => { s.dirty[at("b.ssl")] = true; });
 			files = [{ path: at("b.ssl"), staged: "modified", unstaged: null }];
-			await refreshGit();
-			flush();
+			await answered();
 			expect(changes.list).toHaveLength(1);
-			// Stashed: git lists it no more, and the change is out of the file. Committed, with a line of the person's: it is in it.
+			// Stashed: the change is out of the file. Ignored: git has no text of it. Edited since git was asked: another one.
+			// Committed, with a line of the person's: it is in both.
 			setState((s) => { delete s.dirty[at("b.ssl")]; });
-			for (const [text, left] of [["x", 1], ["y\nand more", 0]] as const) {
-				inFile = text;
-				files = [{ path: at("b.ssl"), staged: null, unstaged: "modified" }];
-				await refreshGit();
-				flush();
-				files = [];
-				await refreshGit();
-				flush();
-				await new Promise((r) => setTimeout(r, 5));
-				flush();
+			files = [];
+			for (const [text, git, left] of [["x", "x", 1], ["x\ny", null, 1], ["x\ny", "x", 1], ["x\r\ny\r\nmore", "x\ny\nmore", 0]] as const) {
+				[inFile, inGit] = [text, git as string];
+				await answered();
 				expect(changes.list).toHaveLength(left);
 			}
 

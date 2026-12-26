@@ -1,16 +1,36 @@
 // What goes on with the agent while its panel is not on the screen (ADR 0088). Called once, from the window.
 import { createEffect, createSignal, snapshot } from "solid-js";
-import type { GitFile } from "../../shared/gitStatus";
+import { sameLines } from "../../shared/stageParts";
+import { backend } from "../backend";
 import { gitRepos } from "../git";
 import { isShown } from "../panels/registry";
 import { canonical, state, workspaceKey } from "../state";
-import { changes, keepChanges, stillHas, textOf } from "./editorTools";
-import { keptByGit } from "./keptByGit";
+import { changes, keepChanges, restoreChanges, stillHas, textOf } from "./editorTools";
 import { agent } from "./store";
 
 /** An answer has come while the panel was covered or closed. The panel's button says so until the panel is shown. */
 const [answerUnseen, setAnswerUnseen] = createSignal(false);
 export { answerUnseen };
+
+/**
+ * Of the files the agent changed, those that are staged or committed whole are kept: who puts a change into a commit has
+ * decided about it, as in VS Code (ADR 0088). Told by git's own text: the file is as git has it, with the agent's change
+ * in it. That holds for a commit made while the app was closed too. It does not for a file that git ignores, for one
+ * staged in part, for a change that is only in the editor, or for one that a stash has taken out of the file.
+ */
+async function keepWhatIsInGit(unstaged: ReadonlySet<string>) {
+	const workspace = workspaceKey(snapshot(state).workspace);
+	await Promise.resolve();
+	restoreChanges();
+	for (const change of snapshot(changes).list) {
+		const path = canonical(change.path);
+		if (unstaged.has(path) || snapshot(state).dirty[path]) continue;
+		const [inGit, text] = await Promise.all([backend.gitBase(change.path, "index").catch(() => null), textOf(change.path)]);
+		if (workspaceKey(snapshot(state).workspace) !== workspace || snapshot(agent).busy) return;
+		const same = snapshot(changes).list.find((each) => each.path === change.path);
+		if (inGit !== null && text !== null && sameLines(inGit, text) && same?.after === change.after && stillHas(change, text)) keepChanges([change.path]);
+	}
+}
 
 export function useAgentOutOfSight() {
 	createEffect(
@@ -26,32 +46,12 @@ export function useAgentOutOfSight() {
 		},
 	);
 
-	let files: { workspace: string | null; of: GitFile[] } | undefined;
 	createEffect(
 		() => [gitRepos(), agent.busy] as const,
 		([repos, busy]) => {
-			// While the agent writes, what git said a moment ago may be of the file before its last edit.
-			if (busy) return;
-			const workspace = workspaceKey(snapshot(state).workspace);
-			// Git that did not answer says nothing about a file.
-			if (!repos || repos.some((repo) => repo.error)) return void (files = undefined);
-			const now = repos.flatMap((repo) => (repo.status?.files ?? []).map((file) => ({ ...file, path: canonical(file.path) })));
-			const before = files?.workspace === workspace ? files.of : undefined;
-			files = { workspace, of: now };
-			if (!before) return;
-			const listed = new Set(now.map((file) => file.path));
-			const kept = new Set(keptByGit(snapshot(changes).list.map((change) => canonical(change.path)), before, now));
-			for (const change of snapshot(changes).list) {
-				// What is only in the editor was in nothing that was staged.
-				if (!kept.has(canonical(change.path)) || snapshot(state).dirty[canonical(change.path)]) continue;
-				if (listed.has(canonical(change.path))) keepChanges([change.path]);
-				// Not listed any more: committed, or stashed away with the change in it.
-				else
-					void textOf(change.path).then((text) => {
-						const same = snapshot(changes).list.find((each) => each.path === change.path);
-						if (text !== null && same?.after === change.after && workspaceKey(snapshot(state).workspace) === workspace && stillHas(change, text)) keepChanges([change.path]);
-					});
-			}
+			// While the agent writes nothing is decided, and git that did not answer says nothing about a file.
+			if (busy || !repos || repos.some((repo) => repo.error)) return;
+			void keepWhatIsInGit(new Set(repos.flatMap((repo) => repo.status?.files ?? []).filter((file) => file.unstaged).map((file) => canonical(file.path))));
 		},
 	);
 }

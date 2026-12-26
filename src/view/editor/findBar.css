@@ -4,7 +4,9 @@
 	flex-wrap: wrap;
 	align-items: center;
 	gap: var(--space-2);
-	padding: var(--space-1) var(--space-4);
+	/* The room on the right is its cross's, which stays in the corner however many rows the bar needs. */
+	position: relative;
+	padding: var(--space-1) calc(30px * var(--ui-scale)) var(--space-1) var(--space-4);
 	border-bottom: 1px solid var(--border);
 	background: var(--tab-bg);
 	font-size: var(--text-sm);
@@ -105,7 +107,9 @@
 	cursor: default;
 }
 .table-find-close {
-	margin-left: auto;
+	position: absolute;
+	top: var(--space-1);
+	right: var(--space-1);
 }
 .table-find-input.invalid {
 	border-color: var(--error, var(--warning));
@@ -123,23 +127,21 @@
 
 /* In a document it stands above the page, and may be narrower. */
 .cm-find-bar {
-	position: relative;
-	padding: var(--space-1) calc(30px * var(--ui-scale)) var(--space-1) var(--space-3);
 	font-family: var(--ui-font);
+}
+/* CodeMirror has a padding of its own for this bar, which would put the cross over the count. */
+.cm-panels .cm-panel.cm-search.cm-find-bar {
+	padding: var(--space-1) calc(30px * var(--ui-scale)) var(--space-1) var(--space-3);
 }
 .cm-find-bar .table-find-group {
 	flex: 1 1 100%;
 	flex-wrap: wrap;
 }
 .cm-find-bar .table-find-input {
-	flex: 0 1 210px;
+	flex: 1 1 90px;
 	min-width: 90px;
+	max-width: 210px;
 	width: auto;
-}
-.cm-find-bar .table-find-close {
-	position: absolute;
-	top: var(--space-1);
-	right: var(--space-1);
 }
 /* What to put there stands under what to find: as far in as the button that opens it is wide. */
 .cm-find-second {

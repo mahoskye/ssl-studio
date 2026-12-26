@@ -39,7 +39,7 @@ its folding and to [ADR 0076](0076-the-agent-works-in-the-open-files.md).
   read is not written as known, and to end with what the person still has to run.
 - **More than three files changed** in one stretch are one line, as what it looked at is.
 - **Staging or committing a file keeps the agent's change in it,** as in VS Code. Staged in
-  part does not.
+  part does not. Git's own text decides, so a commit made while the app was closed counts too.
 - **An answer that comes while the panel is covered** is marked on the panel's button.
 
 ## Consequences

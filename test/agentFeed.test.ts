@@ -1,7 +1,6 @@
 // What the agent's conversation shows of a turn (src/view/agent/feed.ts, ADR 0082).
 import { describe, expect, test } from "bun:test";
 import { changedSaid, feedOf, lookedSaid, type StepKind } from "../src/view/agent/feed";
-import { keptByGit } from "../src/view/agent/keptByGit";
 import type { Entry } from "../src/view/agent/store";
 
 let id = 0;
@@ -72,16 +71,5 @@ describe("the agent's conversation", () => {
 		expect(more.map((row) => row.kind)).toEqual(["changed", "entry"]);
 		expect(more[0]!.kind === "changed" && changedSaid(more[0]!.steps)).toEqual({ said: "Changed 3 files, created 1", added: 377, removed: 17 });
 		expect(changedSaid([changes[1]!]).said).toBe("Created 1 file");
-	});
-});
-
-describe("the files the agent changed", () => {
-	const file = (path: string, staged: "modified" | null, unstaged: "modified" | "untracked" | "conflict" | null) => ({ path, staged, unstaged });
-	test("one that was staged or committed whole is kept, and nothing else is", () => {
-		const changed = ["/p/staged", "/p/committed", "/p/part", "/p/ignored", "/p/new"];
-		const before = [file("/p/staged", null, "modified"), file("/p/committed", null, "untracked"), file("/p/part", null, "modified")];
-		const now = [file("/p/staged", "modified", null), file("/p/part", "modified", "modified")];
-		expect(keptByGit(changed, before, now)).toEqual(["/p/staged", "/p/committed"]);
-		expect(keptByGit(changed, now, now)).toEqual([]);
 	});
 });
