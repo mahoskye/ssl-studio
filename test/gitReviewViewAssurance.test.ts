@@ -580,7 +580,7 @@ const {
 	useGit,
 	commit,
 } = await import("../src/view/git");
-const { closeReview, openComparison, openReview, renderMarkdownBlockHtml, resolveReviewTargetPath, review, reviewNow, ReviewView } = await import("../src/view/editor/Review");
+const { closeReview, openComparison, openReview, otherFileInFront, renderMarkdownBlockHtml, resolveReviewTargetPath, review, reviewNow, ReviewView } = await import("../src/view/editor/Review");
 const { gitRemoteForRepo, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { useGitMarks } = await import("../src/view/editor/gitMarks");
 const gitPanelMod = await import("../src/view/panels/Git");
@@ -3156,6 +3156,30 @@ describe("a change that is shown follows what git has of the file", () => {
 			await Bun.sleep(20);
 			flush();
 			expect(reviewNow()).toMatchObject({ original: "b\n", proposed: "b\n", same: "Nothing differs any more: a.ssl is as the last commit has it." });
+		});
+	});
+
+	test("[REQ-14] while the change of another file is in front, the open file's outline and properties are not beside it", async () => {
+		const at = { head: "a\n", index: "a\n", disk: "b\n", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		await withFile(at, async () => {
+			await openFile("/follow/ticket.md", { keep: true });
+			flush();
+			expect(otherFileInFront()).toBeNull();
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			expect(activePath()).toBe("/follow/ticket.md");
+			expect(otherFileInFront()).toBe("/follow/a.ssl");
+			closeReview();
+			flush();
+			expect(otherFileInFront()).toBeNull();
+			// Its own file open behind it: what stands beside it is its own.
+			await openFile("/follow/a.ssl", { keep: true });
+			flush();
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			expect(otherFileInFront()).toBeNull();
+			closeTab("/follow/ticket.md");
+			closeTab("/follow/a.ssl");
 		});
 	});
 

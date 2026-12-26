@@ -373,7 +373,7 @@ const { canGo, goAlong, noteCursor, parseViewKey, resetNavigationTrail, useNavig
 const { graphFocusId, registerGraphBridge, setGraphFocusId, setGraphHas } = await import("../src/view/graph/graphBridge");
 const { anyMenuOpen, Modal, ROW_MENU_MODAL_KEYS, setFocusFallback } = await import("../src/view/modal");
 const { chooseFromMenu, createPointerTracker, RowMenu, rowMenuOpen, stepKeptMenuKey } = await import("../src/view/panels/RowMenu");
-const { attachTabStripResizeObserver, CenterTabStrip, centerTabCloseMenuEntry, nextTabStripIndex, reviewedTargetPathFor } = await import("../src/view/editor/CenterTabStrip");
+const { attachTabStripResizeObserver, CenterTabStrip, centerTabCloseMenuEntry, nextTabStripIndex, reviewedTargetPathFor, useFrontTabInSight } = await import("../src/view/editor/CenterTabStrip");
 const { buildGoverningMenuItems, editorGroupShortcutTooltips } = await import("../src/view/editor/EditorGroup");
 const { createPickerState, matchesDocType, Picker, QUICK_PICK_COMMAND_MODE, QuickPick, quickModeForCommand, symbolsFor } = await import("../src/view/QuickPick");
 const { isCurrentRecentWorkspace, Welcome } = await import("../src/view/Welcome");
@@ -1332,6 +1332,28 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 		expect(overflowChecks).toBe(1);
 		ro?.disconnect();
 		expect(resizeObservers[resizeObservers.length - 1]!.targets.size).toBe(0);
+	});
+
+	test("[REQ-12] a tab that comes beside the one in front, or a longer name on it, leaves it in sight", async () => {
+		const host = new MockElement("div", "tabs");
+		const front = new MockElement("div", "tab active");
+		host.appendChild(front);
+		const [what, setWhat] = createSignal("a.ssl");
+		const dispose = createRoot((d) => {
+			useFrontTabInSight(what, () => host as any, () => {});
+			return d;
+		});
+		try {
+			flush();
+			await Promise.resolve();
+			const before = front.scrolledIntoView;
+			setWhat("a.ssl\0b.ssl");
+			flush();
+			await Promise.resolve();
+			expect(front.scrolledIntoView).toBe(before + 1);
+		} finally {
+			dispose();
+		}
 	});
 
 	test("[REQ-07][CTR-04][STATE-08] B4: Modal yields ArrowLeft/ArrowRight to kept RowMenu submenus and pointer tracker blocks still-pointer jumps", () => {

@@ -17,7 +17,7 @@ import { choose } from "../dialogs";
 import { session } from "../lsp/session";
 import { modalOpen } from "../modal";
 import { rowMenuOpen } from "../panels/RowMenu";
-import { canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, openFile, relativeInWorkspace, setState, state, notify, workspaceResetEpoch } from "../state";
+import { activePath, canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, openFile, relativeInWorkspace, setState, state, notify, workspaceResetEpoch } from "../state";
 import type { Workspace } from "../../shared/protocol";
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
 import { changeAt, chosenOf, partChange, sameLines, type PartChange } from "../../shared/stageParts";
@@ -252,6 +252,16 @@ export function resolveReviewTargetPath(
 		return canon(joinPath(wsRoot, ...raw.split(/[\\/]/)));
 	}
 	return canon(raw);
+}
+
+/**
+ * The file whose change is in front while another one is open behind it: what stands beside the editor (an outline, a
+ * document's properties with their buttons) would be that other file's, and be taken for this one's. Null otherwise.
+ */
+export function otherFileInFront(): string | null {
+	const r = state.centerView === "editors" ? review() : null;
+	const path = resolveReviewTargetPath(r?.path, state.workspace?.root, isInsideWorkspace, canonical);
+	return path && path !== activePath() ? path : null;
 }
 
 /**
