@@ -688,6 +688,8 @@ export const commands: Command[] = [
 	{ id: "git-create-branch", label: "Git: Create Branch…", detail: "Make a branch where the folder stands now, and switch to it", run: () => void gitCreateBranchForRepo() },
 	{ id: "git-merge-branch", label: "Git: Merge Branch…", detail: "Bring another local branch into this one", run: () => void gitMergeBranchForRepo() },
 	{ id: "git-abort-merge", label: "Git: Abort Merge…", detail: "Give up a merge that is not finished, and put the files back", run: () => void gitAbortMergeForRepo() },
+	{ id: "git-stage-selected", label: "Git: Stage Selected Ranges", detail: "Put the selected lines, or the change the cursor is in, into the next commit", run: () => void stagePartCommand(false) },
+	{ id: "git-unstage-selected", label: "Git: Unstage Selected Ranges", detail: "Take the selected lines of a staged change, or the one the cursor is in, out of the next commit", run: () => void stagePartCommand(true) },
 	{ id: "git-next-conflict", label: "Git: Next Conflict", detail: "Go to the next place in this file where a merge left both sides", run: () => void goToConflictCommand() },
 	{ id: "git-previous-conflict", label: "Git: Previous Conflict", detail: "Go to the one before", run: () => void goToConflictCommand(true) },
 	{ id: "git-fetch", label: "Git: Fetch", detail: "Ask the remote what is new, without changing any file", run: () => void gitRemoteForRepo("fetch") },
@@ -3032,6 +3034,13 @@ export async function gitAbortMergeForRepo(explicitRepoRoot?: string) {
 	if (isStale()) return;
 	if (res.ok) await afterGitChanged(target.root, isStale);
 	notify(res.message, res.ok ? "info" : "error");
+}
+
+async function stagePartCommand(unstage: boolean) {
+	const at = activeEditor()?.getSelection();
+	const { stageSelection } = await import("./git");
+	// Up to the start of a line is without that line.
+	await stageSelection(unstage, at ? { first: at.startLineNumber, last: !at.isEmpty() && at.endColumn === 1 ? at.endLineNumber - 1 : at.endLineNumber, empty: at.isEmpty() } : null);
 }
 
 async function goToConflictCommand(back = false) {

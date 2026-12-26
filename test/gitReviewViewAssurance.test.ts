@@ -576,10 +576,11 @@ const {
 	reconcileOpenTabsForRepo,
 	refreshGit,
 	showChange,
+	stageSelection,
 	useGit,
 	commit,
 } = await import("../src/view/git");
-const { closeReview, openComparison, openReview, renderMarkdownBlockHtml, resolveReviewTargetPath, review, ReviewView } = await import("../src/view/editor/Review");
+const { closeReview, openComparison, openReview, renderMarkdownBlockHtml, resolveReviewTargetPath, review, reviewNow, ReviewView } = await import("../src/view/editor/Review");
 const { gitRemoteForRepo, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { useGitMarks } = await import("../src/view/editor/gitMarks");
 const gitPanelMod = await import("../src/view/panels/Git");
@@ -3074,6 +3075,85 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 				}
 			},
 		);
+	});
+});
+
+describe("a change that is shown follows what git has of the file", () => {
+	/** A folder of one file, with git's texts of it as the test sets them. */
+	async function withFile(at: { head: string; index: string; disk: string; staged: GitStatus["files"][number]["staged"]; unstaged: GitStatus["files"][number]["unstaged"] }, run: (calls: unknown[][]) => Promise<void>) {
+		const calls: unknown[][] = [];
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: at.staged || at.unstaged ? [{ path: "/follow/a.ssl", staged: at.staged, unstaged: at.unstaged }] : [] } satisfies GitStatus;
+				if (method === "gitBase") return args[1] === "head" ? at.head : at.index;
+				if (method === "read") return { text: at.disk, encoding: "utf-8", binary: false, size: at.disk.length, mtime: 1 };
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "gitStageParts") {
+					calls.push(args);
+					at.index = at.disk;
+					at.staged = "modified";
+					at.unstaged = null;
+				}
+				return null;
+			},
+			async () => {
+				resetViewTestState();
+				setState((s) => {
+					s.workspace = { id: "ws-follow", root: "/follow", name: "Follow", folders: [{ path: "/follow", name: "Follow", primary: true }] };
+				});
+				flush();
+				await refreshGit();
+				flush();
+				try {
+					await run(calls);
+				} finally {
+					closeReview();
+					flush();
+				}
+			},
+		);
+	}
+
+	test("[REQ-28] after a commit it says that nothing differs any more, and after staging what it is then compared with", async () => {
+		const at = { head: "a\n", index: "a\n", disk: "b\n", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		await withFile(at, async () => {
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			expect(reviewNow()).toMatchObject({ original: "a\n", proposed: "b\n", compare: { left: "The last commit" } });
+			// A part of it is staged elsewhere: the left side is what is staged.
+			Object.assign(at, { index: "a2\n", staged: "modified" });
+			await refreshGit();
+			await Bun.sleep(20);
+			flush();
+			expect(reviewNow()).toMatchObject({ original: "a2\n", proposed: "b\n", compare: { left: "As it is staged" } });
+			Object.assign(at, { head: "b\n", index: "b\n", staged: null, unstaged: null });
+			await refreshGit();
+			await Bun.sleep(20);
+			flush();
+			expect(reviewNow()).toMatchObject({ original: "b\n", proposed: "b\n", same: "Nothing differs any more: a.ssl is as the last commit has it." });
+		});
+	});
+
+	test("[REQ-27] in the editor the selected lines are staged, of the texts they were chosen in; unsaved ones are not", async () => {
+		const at = { head: "a\nb\nc\n", index: "a\nb\nc\n", disk: "A\nb\nC\n", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		await withFile(at, async (calls) => {
+			await openFile("/follow/a.ssl", { keep: true });
+			flush();
+			await stageSelection(false, { first: 2, last: 2, empty: true });
+			expect(calls).toEqual([]);
+			setState((s) => {
+				s.dirty["/follow/a.ssl"] = true;
+			});
+			flush();
+			await stageSelection(false, { first: 3, last: 3, empty: true });
+			expect(calls).toEqual([]);
+			setState((s) => {
+				s.dirty = {};
+			});
+			flush();
+			await stageSelection(false, { first: 2, last: 3, empty: false });
+			expect(calls).toEqual([["/follow/a.ssl", { original: at.head, proposed: at.disk, changes: [{ from: 3, fromEnd: 4, to: 3, toEnd: 4 }] }]]);
+		});
 	});
 });
 

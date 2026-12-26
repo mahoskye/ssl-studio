@@ -32,6 +32,7 @@ import type { OutputChannelId, OutputLevel } from "./outputChannels";
 import type { TerminalCreateRequest, TerminalInfo, TerminalProfile } from "./terminal";
 import type { Groups, OpenText, SearchOptions } from "./searchPattern";
 import type { GitStatus } from "./gitStatus";
+import type { PartChange } from "./stageParts";
 
 export type Entry = { name: string; path: string; kind: "file" | "dir"; size: number };
 
@@ -300,6 +301,12 @@ export type GitActionResult = { ok: boolean; message: string };
 /** `conflict`: the branch is in, and some files have both sides' lines, to be settled. */
 export type GitMergeResult = GitActionResult & { conflict?: boolean };
 /** What a stash takes: only these files, and also those git does not follow yet. */
+/**
+ * Chosen lines of a file's changes. `original` and `proposed` are the two texts they were chosen in: git's and the
+ * folder's, or with `unstage` the last commit's and the one that is staged. `from` is the name the file had there.
+ */
+export type StageParts = { unstage?: boolean; original: string; proposed: string; from?: string; changes: PartChange[] };
+
 export type GitStashOptions = { paths?: string[]; untracked?: boolean };
 export type GitStashResult = { ok: boolean; message: string; entries?: { ref: string; message: string }[] };
 
@@ -604,6 +611,8 @@ export interface BackendApi {
 	/** Puts files into the next commit as they are now; takes them out of it again. */
 	gitStage(paths: string[]): Promise<void>;
 	gitUnstage(paths: string[]): Promise<void>;
+	/** Puts chosen lines of a file's changes into the next commit, or takes them out of it. The file in the folder stays as it is (ADR 0087). */
+	gitStageParts(path: string, parts: StageParts): Promise<void>;
 	/** Commits what is staged. Says what git said of it, in a line. */
 	gitCommit(message: string, repoRoot?: string): Promise<string>;
 	/**

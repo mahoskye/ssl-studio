@@ -7,11 +7,14 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { Subprocess } from "bun";
 import { hasConflictMarks, namesSaid, parseStatus, stashName, type GitFile, type GitStatus } from "../shared/gitStatus";
 import { commits, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RemoteOptions } from "../shared/gitRemote";
-import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeResult, GitStashOptions, GitStashResult, TicketGitCommit } from "../shared/protocol";
-import { decode, looksBinary } from "./encoding";
+import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeResult, GitStashOptions, GitStashResult, StageParts, TicketGitCommit } from "../shared/protocol";
+import { sameLines, turned, withChanges } from "../shared/stageParts";
+import { decode, encode, encodingOf, looksBinary, type Encoding } from "./encoding";
 
+/** Given no keyboard; now and then a text to read. */
+type GitProc = Subprocess<"ignore" | Uint8Array, "pipe", "pipe">;
 type Ran = { code: number; out: Uint8Array; err: string; truncated?: boolean };
-type RunOptions = { timeoutMs?: number; maxStdoutBytes?: number; cwd?: string; guard?: () => void };
+type RunOptions = { stdin?: Uint8Array; timeoutMs?: number; maxStdoutBytes?: number; cwd?: string; guard?: () => void };
 
 /** As many paths as one git command is given. */
 const BATCH = 100;
@@ -59,12 +62,12 @@ export function gitTreeKillCommand(pid: number | undefined, platform: string = p
 	return ["taskkill", "/T", "/F", "/PID", String(pid)];
 }
 
-function isGitProcEnded(proc: Subprocess<"ignore", "pipe", "pipe">): boolean {
+function isGitProcEnded(proc: GitProc): boolean {
 	return proc.exitCode !== null || proc.signalCode !== null;
 }
 
 /** Terminates a git child process with Windows tree-kill (`taskkill /T /F`) and POSIX `SIGKILL` escalation. */
-function terminateGitProc(proc: Subprocess<"ignore", "pipe", "pipe">, force = false, graceMs = 450): void {
+function terminateGitProc(proc: GitProc, force = false, graceMs = 450): void {
 	if (isGitProcEnded(proc)) return;
 	const winCmd = gitTreeKillCommand(proc.pid);
 	if (winCmd) {
@@ -466,6 +469,19 @@ function parseCommitLogZ(
 	return commits;
 }
 
+/**
+ * The encoding two versions of a file are both in, null when they are in different ones. A text of plain letters alone
+ * reads the same as UTF-8 and as Windows-1252, and says nothing of which it is: then the other one does.
+ */
+function commonEncoding(a: Uint8Array, b: Uint8Array): Encoding | null {
+	const [one, two] = [encodingOf(a), encodingOf(b)];
+	if (one === two) return one;
+	const plain = (bytes: Uint8Array) => bytes.every((byte) => byte < 0x80);
+	const either = (encoding: Encoding) => encoding === "utf-8" || encoding === "windows-1252";
+	if (a.length === 0 || (plain(a) && either(two))) return two;
+	return b.length === 0 || (plain(b) && either(one)) ? one : null;
+}
+
 export class Git {
 	private top: string | null | undefined;
 	private realTop: string | null = null;
@@ -478,7 +494,7 @@ export class Git {
 	/** The question git is answering now, or answered last: the next one waits for it. */
 	private last: Promise<unknown> = Promise.resolve();
 	/** Active git child processes killed on `dispose()` (removed only once `proc.exited` settles). */
-	private active = new Set<Subprocess<"ignore", "pipe", "pipe">>();
+	private active = new Set<GitProc>();
 	/** Immediate cancel/kill hooks for active spawns so `dispose()` releases hanging stream reads too. */
 	private activeCancels = new Set<() => void>();
 	private disposed = false;
@@ -548,7 +564,7 @@ export class Git {
 		const maxStdoutBytes = options?.maxStdoutBytes ?? this.defaultMaxStdoutBytes;
 		const cwd = options?.cwd ?? this.root;
 		const proc = Bun.spawn(["git", "--no-optional-locks", "--literal-pathspecs", ...LONG_PATHS, "-C", cwd, ...args], {
-			stdin: "ignore",
+			stdin: options?.stdin ?? "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
 			env: gitEnv(),
@@ -1233,6 +1249,67 @@ export class Git {
 	/** Puts files into the next commit as they are now: changed, new or gone. */
 	async stage(paths: string[], guard?: () => void): Promise<void> {
 		for (const some of await this.batches(paths)) await this.done(["add", "-A", "--", ...some], { guard });
+	}
+
+	/**
+	 * Puts chosen lines of a file's changes into the next commit, or takes them out of it, and leaves the rest and the
+	 * file in the folder as they are (ADR 0087). `original` and `proposed` are the two texts the lines were chosen in:
+	 * where git or the folder has another one by now it is refused, since the line numbers may mean other lines.
+	 */
+	async stageParts(path: string, parts: StageParts, guard?: () => void): Promise<void> {
+		const { unstage, original, proposed, changes, from } = parts;
+		const name = basename(path);
+		const does = unstage ? "unstage" : "stage";
+		if (!changes.length) throw new Error(`No change is chosen to ${does}.`);
+		const gitPath = await this.namedOrRepo(path);
+		const top = (await this.repository())!;
+		// <mode> <id> <stage> TAB <path>
+		const entries = (await this.done(["ls-files", "-s", "-z", "--", gitPath], { cwd: top })).split("\0").filter(Boolean).map((entry) => entry.split("\t")[0]!.split(" "));
+		const [mode = "", held = "", side = ""] = entries[0] ?? [];
+		if (entries.length > 1 || side !== "0") throw new Error(entries.length ? `${name} is in conflict. Settle it first.` : `Git has no text of ${name} yet: stage the file whole.`);
+		if (!mode.startsWith("100")) throw new Error(`${name} is not a text file: ${does} it whole.`);
+		const bytes = async (args: string[], missing = false): Promise<Uint8Array> => {
+			const ran = await this.run(args);
+			if (ran.truncated) throw new Error(`${name} is too large to ${does} in parts: ${does} it whole.`);
+			if (ran.code !== 0 && !missing) throw new Error(ran.err.trim() || `git ${args[0]} failed`);
+			return ran.code === 0 ? ran.out : new Uint8Array(0);
+		};
+		const index = await bytes(["cat-file", "blob", held]);
+		const other = unstage ? await bytes(["cat-file", "blob", `HEAD:${from ? await this.namedOrRepo(from) : gitPath}`], true) : this.inFolder(path, name);
+		if (looksBinary(index) || looksBinary(other)) throw new Error(`${name} is not text: ${does} it whole.`);
+		const encoding = unstage ? commonEncoding(index, other) ?? encodingOf(index) : await this.encodingInGit(gitPath, top, index, other, name);
+		const staged = decode(index).text;
+		const beside = decode(other).text;
+		if (!sameLines(staged, unstage ? proposed : original) || !sameLines(beside, unstage ? original : proposed)) throw new Error(`${name} has changed since this was shown. Look again, and choose the lines once more.`);
+		const next = withChanges(staged, beside, unstage ? turned(changes) : changes);
+		// Nothing is left of a file the last commit does not have: it is taken out, and not kept as an empty one.
+		if (unstage && !next && !other.length) return this.unstage([path], guard);
+		const id = (await this.done(["hash-object", "-w", "--stdin", "--no-filters"], { stdin: encode(next, encoding), guard })).trim();
+		await this.done(["update-index", "--cacheinfo", `${mode},${id},${gitPath}`], { cwd: top, guard });
+	}
+
+	/** A file's bytes as they are in the folder. */
+	private inFolder(path: string, name: string): Uint8Array {
+		const there = lstatSync(path, { throwIfNoEntry: false });
+		if (!there?.isFile()) throw new Error(there ? `${name} is not a text file any more: stage it whole.` : `${name} is no longer in the folder: stage it whole.`);
+		return readFileSync(path);
+	}
+
+	/**
+	 * What a file's text is written in where git holds it. git may be told to keep a file in another form than it has in
+	 * the folder: then a line of the folder's cannot be put into git's text as it is.
+	 */
+	private async encodingInGit(gitPath: string, top: string, index: Uint8Array, folder: Uint8Array, name: string): Promise<Encoding> {
+		const said = (await this.done(["check-attr", "-z", "filter", "ident", "working-tree-encoding", "--", gitPath], { cwd: top })).split("\0");
+		const set = (attribute: string) => {
+			const value = said[said.indexOf(attribute) + 1];
+			return Boolean(value) && value !== "unspecified" && value !== "unset";
+		};
+		if (set("filter") || set("ident")) throw new Error(`Git keeps ${name} in another form than the folder does: stage it whole.`);
+		if (set("working-tree-encoding")) return encodingOf(index);
+		const both = commonEncoding(index, folder);
+		if (!both) throw new Error(`${name} is saved in another encoding than git has it in: stage it whole.`);
+		return both;
 	}
 
 	/** Takes files out of the next commit, including both sides of staged renames. Their text in the folder stays as it is. */

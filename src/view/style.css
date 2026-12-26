@@ -436,6 +436,9 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .monaco-editor .git-mark.modified.hunk-start { border-top: 1px solid var(--info); border-radius: 2px 2px 0 0; }
 .monaco-editor .git-mark.modified.hunk-end { border-bottom: 1px solid var(--info); border-radius: 0 0 2px 2px; }
 .monaco-editor .git-mark.removed { width: 7px !important; box-shadow: inset 0 -3px 0 var(--error); }
+/* Stages the change it stands beside, or takes it out of the next commit. */
+.monaco-editor .part-step { display: flex !important; align-items: center; justify-content: center; border-radius: 4px; color: var(--muted); cursor: pointer; }
+.monaco-editor .part-step:hover { color: var(--strong-fg); background: color-mix(in srgb, var(--accent) 22%, transparent); }
 .monaco-editor .git-mark.removed-above { width: 7px !important; box-shadow: inset 0 3px 0 var(--error); }
 
 /* --- VS Code-aligned Source Control panel (ADR 0022 & ADR 0032) --- */

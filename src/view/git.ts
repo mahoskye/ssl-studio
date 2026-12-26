@@ -7,10 +7,11 @@ import { createEffect, createMemo, createSignal, onSettled, snapshot } from "sol
 import { branchLabel, changeWord, conflictSaid, GIT_ACTIONS, hasConflictMarks, namesSaid, stagedOf, type GitFile, type GitStatus } from "../shared/gitStatus";
 import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
 import { baseName, isInside } from "../shared/paths";
+import { changeAt, chosenOf, partsBetween, sameLines, type PartChange } from "../shared/stageParts";
 import type { BackendEvents, WorkspaceGitRepo } from "../shared/protocol";
 import { backend, inApp, on } from "./backend";
 import { choose, quickPick } from "./dialogs";
-import { openReview } from "./editor/Review";
+import { currentReviewSync, followComparison, openReview, partStep, type Compared } from "./editor/Review";
 import { languageFor } from "./editor/languages";
 import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, log, notify, onWorkspaceFullReset, openFile, revert, save, setConflictedPaths, setState, state, workspaceKey } from "./state";
 
@@ -100,9 +101,10 @@ export function gitKindMapForAll(): Map<string, GitChangeKind> {
 }
 
 /** Finds the workspace git repository that owns `path` (longest matching folder root wins). */
-export function repoForPath(path: string | null | undefined): WorkspaceGitRepo | null {
+export const repoForPath = (path: string | null | undefined): WorkspaceGitRepo | null => repoAmong(repos(), path);
+
+function repoAmong(list: readonly WorkspaceGitRepo[] | undefined, path: string | null | undefined): WorkspaceGitRepo | null {
 	if (!path) return null;
-	const list = repos();
 	if (!list?.length) return null;
 	let best: WorkspaceGitRepo | null = null;
 	let bestLen = -1;
@@ -172,6 +174,7 @@ export async function refreshGit(): Promise<void> {
 		}
 		setStatus(primaryStatus);
 		setRepos(nextRepos);
+		answered = nextRepos;
 		setConflictedPaths(nextRepos.flatMap((repo) => repo.status?.files ?? []).filter((file) => file.unstaged === "conflict" && !file.settled).map((file) => canonical(file.path)));
 		if (firstForRoot && primaryStatus) {
 			log(`Repository ready on ${branchLabel(primaryStatus)} (${primaryStatus.files.length} changed ${primaryStatus.files.length === 1 ? "file" : "files"}).`, "git", "info");
@@ -185,7 +188,13 @@ export async function refreshGit(): Promise<void> {
 		log(`git status failed: ${msg}`, "git", "error");
 	}
 	setGitVersion((v) => v + 1);
+	void followComparison();
 }
+
+/** What git answered last, there at once: the signals above say it only when the next drawing begins. */
+let answered: readonly WorkspaceGitRepo[] = [];
+/** What git answered last of one file; undefined where it lists none of that name. */
+const listedNow = (path: string): GitFile | undefined => repoAmong(answered, path)?.status?.files.find((each) => canonical(each.path) === canonical(path));
 
 /** Asks git again soon: a run of saves or file changes is one question. */
 export function refreshGitSoon() {
@@ -755,39 +764,119 @@ export async function showChange(file: GitFile, staged: boolean): Promise<void> 
 	try {
 		// A file in conflict has three texts in git, not one: it opens where both sides stand in it, to be settled there.
 		if (kind === "conflict") return await openConflict(file.path);
-		// Staged: the last commit against what is staged. Not staged: what is staged against the folder.
-		const was = kind === "added" ? "" : await backend.gitBase(file.from && staged ? file.from : file.path, staged ? "head" : "index");
+		const shown = await textsOf(file, staged);
 		if (stale()) return;
-		const staging = staged && file.staged !== "deleted" ? await backend.gitBase(file.path, "index") : "";
-		if (stale()) return;
-		// git has it, and not as text: bytes are not shown side by side.
-		if (was === null || staging === null) return notify(`${baseName(file.path)} is not text in git: there is nothing of it to compare.`);
-		const before = was;
-		let after = "";
-		if (staged) after = staging;
-		else if (file.unstaged !== "deleted") {
-			const open = documents.get(canonical(file.path));
-			if (open?.binary) return notify(`${baseName(file.path)} is not text: there is nothing of it to compare.`);
-			const usableOpen = open && !open.model.isDisposed() ? open : null;
-			const read = usableOpen ? null : await backend.read(file.path);
-			if (stale()) return;
-			if (read?.binary) return notify(`${baseName(file.path)} is not text: there is nothing of it to compare.`);
-			after = usableOpen ? usableOpen.model.getValue() : read!.text;
-		}
-		if (stale()) return;
+		if (typeof shown === "string") return notify(shown);
 		await openReview({
-			title: `${baseName(file.path)}: ${kind ? changeWord(kind) : "changed"}${staged ? ", staged" : ""}`,
+			...shown,
 			path: file.path,
-			original: before,
-			proposed: after,
 			language: languageFor(file.path),
-			compare: staged ? { left: "The last commit", right: "Staged for the next commit" } : { left: file.staged ? "As it is staged" : "The last commit", right: "As it is now" },
-			effect: "The file and what git has of it. Nothing here changes either.",
-			opensFile: file.unstaged !== "deleted" && !(staged && file.staged === "deleted"),
+			effect: "The file and what git has of it. Nothing here changes the file.",
+			follow: () => comparedNow(file, staged),
+			...(kind === "modified" || kind === "renamed" || (staged && kind === "added")
+				? { parts: { unstage: staged, take: (changes, texts) => takeParts(file.path, staged, changes, texts) } }
+				: {}),
 			onAccept: () => {},
 		});
 	} catch (e) {
 		if (stale()) return;
 		failed(`${baseName(file.path)} could not be compared`)(e);
 	}
+}
+
+/** The two texts of a change with what they are called, or why there are none to show. */
+async function textsOf(file: GitFile, staged: boolean): Promise<Compared | string> {
+	const name = baseName(file.path);
+	const kind = staged ? file.staged : file.unstaged;
+	// Staged: the last commit against what is staged. Not staged: what is staged against the folder.
+	const was = kind === "added" ? "" : await backend.gitBase(file.from && staged ? file.from : file.path, staged ? "head" : "index");
+	const staging = staged && file.staged !== "deleted" ? await backend.gitBase(file.path, "index") : "";
+	// git has it, and not as text: bytes are not shown side by side.
+	if (was === null || staging === null) return `${name} is not text in git: there is nothing of it to compare.`;
+	let after = "";
+	if (staged) after = staging;
+	else if (file.unstaged !== "deleted") {
+		const open = documents.get(canonical(file.path));
+		if (open?.binary) return `${name} is not text: there is nothing of it to compare.`;
+		const usableOpen = open && !open.model.isDisposed() ? open : null;
+		const read = usableOpen ? null : await backend.read(file.path);
+		if (read?.binary) return `${name} is not text: there is nothing of it to compare.`;
+		after = usableOpen ? usableOpen.model.getValue() : read!.text;
+	}
+	return {
+		title: `${name}: ${kind ? changeWord(kind) : "changed"}${staged ? ", staged" : ""}`,
+		original: was,
+		proposed: after,
+		compare: staged ? { left: "The last commit", right: "Staged for the next commit" } : { left: file.staged ? "As it is staged" : "The last commit", right: "As it is now" },
+		opensFile: file.unstaged !== "deleted" && !(staged && file.staged === "deleted"),
+	};
+}
+
+/** What a change that is shown has become: what is left of it, or that nothing is. Null where that cannot be told. */
+async function comparedNow(was: GitFile, staged: boolean): Promise<Compared | null> {
+	const name = baseName(was.path);
+	const file = listedNow(was.path);
+	const kind = staged ? file?.staged : file?.unstaged;
+	if (kind === "conflict" || kind === "untracked") return null;
+	if (file && kind) {
+		const shown = await textsOf(file, staged);
+		if (typeof shown === "string") return null;
+		return sameLines(shown.original, shown.proposed) && kind === "modified" ? { ...shown, same: "No line of it differs: what git lists is in its line ends, its encoding or its permissions." } : shown;
+	}
+	// Nothing of it is listed any more: the text it now has, on both sides.
+	const text = (await backend.gitBase(was.path, "index").catch(() => null)) ?? "";
+	return {
+		title: `${name}: ${staged ? "nothing staged" : "no change"}`,
+		original: text,
+		proposed: text,
+		compare: staged ? { left: "The last commit", right: "Staged for the next commit" } : { left: file?.staged ? "As it is staged" : "The last commit", right: "As it is now" },
+		opensFile: Boolean(text) && file?.staged !== "deleted",
+		same: staged ? `Nothing of ${name} is staged any more.` : `Nothing differs any more: ${name} is as ${file?.staged ? "it is staged" : "the last commit has it"}.`,
+	};
+}
+
+/** Puts chosen lines of a file into the next commit, or takes them out of it. True when it was done. */
+async function takeParts(path: string, unstage: boolean, changes: PartChange[], texts: { original: string; proposed: string }): Promise<boolean> {
+	const what = unstage ? "Not unstaged" : "Not staged";
+	if (isFileOrRepoReadOnly(path)) return notify(`${what}: the folder is open read-only.`, "error"), false;
+	const startId = gitWorkspaceIdentity();
+	// git takes what is on disk: lines that are only in the editor would be in the next commit and in no file.
+	if (!unstage && snapshot(state).dirty[canonical(path)]) {
+		notify(`${baseName(path)} has unsaved changes. Save it, then choose what to stage.`, "info", { label: "Save", run: () => void save(canonical(path)) });
+		return false;
+	}
+	const from = unstage ? listedNow(path)?.from : undefined;
+	try {
+		await backend.gitStageParts(path, { ...texts, changes, ...(unstage ? { unstage } : {}), ...(from ? { from } : {}) });
+	} catch (e: any) {
+		if (gitWorkspaceIdentity() !== startId) return false;
+		notify(`${what}. ${String(e?.message ?? e)}`, "error");
+		await refreshGit();
+		return false;
+	}
+	if (gitWorkspaceIdentity() !== startId) return false;
+	await refreshGit();
+	return true;
+}
+
+/**
+ * Stages what is chosen: in a comparison that is in front the change the cursor is in or the lines selected, and in the
+ * editor the same of the file, against what is staged of it. Taking out again is asked of a staged change that is shown.
+ */
+export async function stageSelection(unstage: boolean, at: { first: number; last: number; empty: boolean } | null): Promise<void> {
+	const step = partStep();
+	if (step && step.unstage === unstage) return step.take();
+	if (unstage || currentReviewSync()) return notify(unstage ? "Open a staged change in Source control first, and choose the lines there." : "Open a change that is not staged first, or the file.");
+	const path = activePath();
+	const open = path ? documents.get(canonical(path)) : undefined;
+	if (!path || !open || open.binary) return notify("Open a file git follows, and put the cursor in a change or select its lines.");
+	if (!at) return notify(`Open the change of ${baseName(path)} in Source control, and choose the lines there.`);
+	const original = await backend.gitBase(path, "index").catch(() => null);
+	if (original === null) return notify(`Git has no text of ${baseName(path)} yet: stage the file whole.`);
+	const proposed = open.model.getValue();
+	const changes = partsBetween(original, proposed);
+	if (!changes) return notify(`Too much of ${baseName(path)} has changed to tell its lines apart: stage it whole.`);
+	const chosen = at.empty ? [changeAt(changes, at.first)].filter((each) => each !== undefined) : chosenOf(changes, { first: at.first, last: at.last, side: "after" });
+	if (!chosen.length) return notify(changes.length ? "The cursor is in no change. Put it in one, or select the lines." : `Nothing of ${baseName(path)} is left to stage.`);
+	if (await takeParts(path, false, chosen, { original, proposed })) notify(`Staged ${at.empty ? "the change" : "the selected lines"} of ${baseName(path)}.`);
 }

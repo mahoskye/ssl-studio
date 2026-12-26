@@ -1847,6 +1847,18 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				emitPeerGitChanged(ws, { repoRoot: bucket.folder.path });
 			}
 		},
+		gitStageParts: async (path, parts) => {
+			const ws = need();
+			const what = parts.unstage ? "unstage changes" : "stage changes";
+			const full = ws.assertWritable(path);
+			rejectRoot(ws, full, parts.unstage ? "unstage" : "stage");
+			const owner = ws.ownerOf(full);
+			const g = requireGitForFolder(ws, owner);
+			const blocker = await findReadOnlyBlockerForRepo(ws, g, owner);
+			if (blocker) throw new Error(readOnlyRepoMessage(blocker, what));
+			await g.stageParts(full, parts, () => assertRepoMutableSync(ws, g, owner, what));
+			emitPeerGitChanged(ws, { repoRoot: owner.path });
+		},
 		gitCommit: async (message, repoRoot) => {
 			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
 			const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
