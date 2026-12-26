@@ -72,10 +72,10 @@ export function asCode(text: string, ends: readonly number[], types: readonly nu
 const LINES_UP = 200;
 
 /**
- * The line on which the statement that ends line `line` begins, if that statement opens a block; null if it does not,
- * or if the line does not end one. `codeAt` gives a line as code (`asCode`), and null where that is not known.
+ * The statement that ends line `line`: the line it begins on, and its keyword if it has one. Null if the line does not end
+ * one. `codeAt` gives a line as code (`asCode`), and null where that is not known.
  */
-export function openedAt(line: number, codeAt: (line: number) => string | null, openers: ReadonlySet<string>): number | null {
+export function statementEndingAt(line: number, codeAt: (line: number) => string | null): { line: number; word: string | undefined } | null {
 	const last = codeAt(line)?.trimEnd();
 	if (!last?.endsWith(";")) return null;
 	let part = last.slice(0, -1);
@@ -90,8 +90,13 @@ export function openedAt(line: number, codeAt: (line: number) => string | null, 
 		if (above === null) return null;
 		part = above;
 	}
-	const word = first && /^:\w+/.exec(first.text)?.[0].toUpperCase();
-	return word && openers.has(word) ? first!.line : null;
+	return first && { line: first.line, word: /^:\w+/.exec(first.text)?.[0].toUpperCase() };
+}
+
+/** The line on which the statement that ends line `line` begins, if that statement opens a block; null if it does not. */
+export function openedAt(line: number, codeAt: (line: number) => string | null, openers: ReadonlySet<string>): number | null {
+	const ended = statementEndingAt(line, codeAt);
+	return ended?.word && openers.has(ended.word) ? ended.line : null;
 }
 
 /** How far up the beginning of a block is looked for. */
@@ -118,6 +123,44 @@ export function levelWith(line: number, codeAt: (line: number) => string | null,
 		}
 	}
 	return null;
+}
+
+/** The spaces and tabs a line begins with. */
+export const indentOf = (text: string) => /^[ \t]*/.exec(text)![0];
+
+/**
+ * Where Enter puts the code it takes down with it to line `line`, and the line above, from which it took it: the
+ * indentation of each, and null for one that stays (ADR 0090). The code is level with the statement above it, a `level`
+ * further in if that opens a block, and at its block if it ends one or goes on with one. The line above is taken out if it
+ * ends a block: its ";" was typed in front of that code, when it was not known yet to be alone on its line. `comment`
+ * says whether a line is a comment and nothing else; code under one is level with it too.
+ */
+export function levelsAfterEnter(
+	line: number,
+	textAt: (line: number) => string,
+	codeAt: (line: number) => string | null,
+	words: BlockWords,
+	level: string,
+	comment: (line: number) => boolean = () => false,
+): { above: string | null; code: string | null } {
+	/** The indentation of the block that line `at` is to stand level with, if that is further out than it is. */
+	const outTo = (at: number, indents: (line: number) => string) => {
+		const block = levelWith(at, codeAt, words);
+		const now = block === null ? null : indents(block);
+		const was = indentOf(textAt(at));
+		return now !== null && now.length < was.length && was.startsWith(now) ? now : null;
+	};
+	const above = outTo(line - 1, (at) => indentOf(textAt(at)));
+	const indents = (at: number) => (at === line - 1 && above !== null ? above : indentOf(textAt(at)));
+	const was = indentOf(textAt(line));
+	const word = /^\s*(:\w+)/.exec(codeAt(line) ?? "")?.[1]!.toUpperCase();
+	if (word && (words.end.has(word) || words.turn.has(word))) return { above, code: outTo(line, indents) };
+	const ended = comment(line - 1) ? { line: line - 1, word: undefined } : statementEndingAt(line - 1, codeAt);
+	if (!ended) return { above, code: null };
+	const at = indents(ended.line);
+	if (ended.word && words.hold.has(ended.word)) return { above, code: at + level === was ? null : at + level };
+	// Out and never in: the code had an indentation of its own, and the new line got that of the line above as well.
+	return { above, code: at.length < was.length && was.startsWith(at) ? at : null };
 }
 
 /** Whether a change is a ";" typed at each of `cursors` cursors, and nothing else. */

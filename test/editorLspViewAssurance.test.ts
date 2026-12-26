@@ -225,6 +225,7 @@ function createFakeEditor(initialOptions: Record<string, any> = {}) {
 		onDidChangeModelLanguage: () => ({ dispose() {} }),
 		onDidChangeModelDecorations: () => ({ dispose() {} }),
 		onDidChangeCursorPosition: () => ({ dispose() {} }),
+		onDidChangeCursorSelection: () => ({ dispose() {} }),
 		onMouseDown: () => ({ dispose() {} }),
 		onMouseMove: () => ({ dispose() {} }),
 		onMouseLeave: () => ({ dispose() {} }),
@@ -1799,6 +1800,21 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 				expect((await enter(text, [last])).text).toBe(`${text}\n${/^\s*/.exec(text.split("\n")[last - 1]!)![0]}`);
 			}
 			expect((await enter(":IF a;", [1], { locked: true })).text).toBe(":IF a;\n");
+			// Code that Enter takes down with it goes where it belongs (ADR 0090), and the cursor stays in front of it.
+			const down = (text: string, code: string) => {
+				const lines = text.split("\n");
+				const own = /^\s*/.exec(lines.at(-1)!)![0];
+				return pressed("\n", [...lines, own + code], [lines.length + 1], { before: code });
+			};
+			expect(await down("\t:IF a;", "x := 1;")).toEqual({ text: "\t:IF a;\n\t\tx := 1;", cursors: [[2, 3]] });
+			expect(await down(":PROCEDURE A;\n\tx := 1;", ":ENDPROC;")).toEqual({ text: ":PROCEDURE A;\n\tx := 1;\n:ENDPROC;", cursors: [[3, 1]] });
+			expect((await down(":IF a;\n\tx := 1;", ":ELSE;")).text).toEndWith("\n:ELSE;");
+			// ":ENDIF;" was typed in front of code, and only Enter leaves it alone on its line: it goes out, and the code with it.
+			expect((await down("\t:IF a;\n\t\tx := 1;\n\t\t:ENDIF;", "y := 1;")).text).toBe("\t:IF a;\n\t\tx := 1;\n\t:ENDIF;\n\ty := 1;");
+			// The code brought its own tab along, and got that of the line above as well.
+			expect((await down("\tx := 1;", "\ty := 1;")).text).toBe("\tx := 1;\n\ty := 1;");
+			// In the middle of a statement, under an empty line and in a comment nothing is known of where it belongs.
+			for (const [text, code] of [["\tx :=", "\t1;"], ["\t", "y := 1;"], ["\t/* why", "\tso;"]] as const) expect((await down(text, code)).text).toBe(`${text}\n\t${code}`);
 
 			// The line goes level with its own block, over blocks that have ended, and the cursor stays behind the ";".
 			expect(await end(":IF a;\n\tx := 1;\n\t:ENDIF", [3])).toEqual({ text: ":IF a;\n\tx := 1;\n:ENDIF;", cursors: [[3, 8]] });
@@ -1819,6 +1835,41 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 			Object.assign(session, orig);
 			resetGrammarForTest();
 		}
+	});
+
+	test("[REQ-25] A jump ends the step that Ctrl+Z takes back, and the editor's own indentation leaves a line with the cursor", async () => {
+		const { installUndoStops } = await import("../src/view/editor/undoStops");
+		const lines = ["x := 1;", "\t", "\t\t", "y := 1;"];
+		const done: string[] = [];
+		const model: any = {
+			_trimAutoWhitespaceLines: [2, 3],
+			getLineCount: () => lines.length,
+			getLineContent: (line: number) => lines[line - 1],
+			getLineMaxColumn: (line: number) => lines[line - 1]!.length + 1,
+			popStackElement: () => done.push("reopen"),
+			pushStackElement: () => done.push("end"),
+			pushEditOperations: (_: unknown, edits: any[]) => done.push(...edits.map((e) => `empty ${e.range.startLineNumber}:${e.range.startColumn}-${e.range.endColumn}`)),
+		};
+		let moved!: (e: any) => void;
+		let unsaved = true;
+		const stops = installUndoStops({ getModel: () => model, onDidChangeCursorSelection: (fn: any) => ((moved = fn), { dispose() {} }) } as any, () => unsaved);
+		const to = (line: number, was = 5, now = 5) => {
+			done.length = 0;
+			moved({ selection: new FakeSelection(line, 1, line, 1), secondarySelections: [], modelVersionId: now, oldModelVersionId: was });
+			return [...done];
+		};
+		// Typing moves the cursor too, and is one step with what was typed before it.
+		expect(to(4, 4, 5)).toEqual([]);
+		// A file that was just saved is not made unsaved by a look at another line.
+		unsaved = false;
+		expect(to(4)).toEqual(["end"]);
+		unsaved = true;
+		// Line 3 still has the cursor. Line 2 goes with the step that indented it, and only once.
+		expect(to(3)).toEqual(["reopen", "empty 2:1-2", "end"]);
+		expect(to(4)).toEqual(["end"]);
+		stops.dispose();
+		// It is the editor's own word for these lines: without it nothing is emptied, and this would not be noticed.
+		expect(readFileSync(join(import.meta.dir, "../node_modules/monaco-editor/esm/vs/editor/common/model/textModel.js"), "utf8")).toContain("this._trimAutoWhitespaceLines = result.trimAutoWhitespaceLineNumbers");
 	});
 
 	test("[REQ-11] [REQ-12] [KNOB-01] [KNOB-12] [CTR-07] [STATE-02] [STATE-03] [ERR-03] Format-on-save caps, silence transition, range formatting, and surrogate-safe minimal edits", async () => {

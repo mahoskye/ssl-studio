@@ -46,7 +46,7 @@ invariants:
 | `W1` | [Debugger & SQL](debugger-and-datasource-runner.md) | 1 of 77 | Pluggable DAP, breakpoints, local SQL runner (0038, 0055) |
 | `W1` | [Settings & Themes](settings-themes-and-customizations.md) | 1 of 68 | Layered settings, Style Profile, themes, starter pack (0053, 0058) |
 | `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | 13 of 61 | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
-| `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | 11 of 76 | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
+| `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | 12 of 77 | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
 | `W2` | [Explorer & Files](explorer-and-workspace-files.md) | 4 of 68 | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |
 | `W2` | [Git & Review](source-control-and-review.md) | 10 of 66 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
 | `W2` | [Search & Replace](search-and-replace.md) | 2 of 62 | Workspace regex/glob search, safe replace & RO skips (0050) |

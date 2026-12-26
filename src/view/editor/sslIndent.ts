@@ -9,11 +9,11 @@
 // level in at once, and the ";" of ":ENDIF;" or ":ELSE;" takes that line back out, by what the server said when it
 // started (shared/blockIndent.ts, ADR 0068 and 0069): nothing is asked, and no other line is touched.
 import { snapshot } from "solid-js";
-import { asCode, isEnd, isEnter, levelWith, NO_BLOCK_WORDS, openedAt, type BlockWords } from "../../shared/blockIndent";
+import { asCode, indentOf, isEnd, isEnter, levelsAfterEnter, levelWith, NO_BLOCK_WORDS, openedAt, type BlockWords } from "../../shared/blockIndent";
 import { columnAfterIndent, newLineIndent, newLineQuestion, ownLineIndent, ownLineQuestion, typedForIndent } from "../../shared/formatterIndent";
 import { session } from "../lsp/session";
 import { folderForPath, isPathReadOnly, resolveLiveSettingsForPath, state } from "../state";
-import { monaco } from "./monaco";
+import { monaco, sslCommentTokens } from "./monaco";
 
 function modelPathOf(model: monaco.editor.ITextModel): string | undefined {
 	return model.uri?.scheme === "file" ? model.uri.fsPath || model.uri.path : model.uri?.path;
@@ -81,7 +81,14 @@ function codeAt(model: monaco.editor.ITextModel, line: number): string | null {
 	);
 }
 
-/** Puts each cursor that Enter has just left under an opened block one level in from it. */
+/** Whether a line is one comment and nothing else, by what the language configuration says one opens and closes with. */
+function isComment(text: string): boolean {
+	const own = text.trim();
+	const { open, close } = sslCommentTokens?.() ?? {};
+	return Boolean(open && close && own.startsWith(open) && own.indexOf(close) === own.length - close.length);
+}
+
+/** Puts each cursor that Enter has just left under an opened block one level in from it, and the code it took down with it. */
 function indentAfterOpener(editor: monaco.editor.IStandaloneCodeEditor, model: monaco.editor.ITextModel) {
 	const selections = editor.getSelections();
 	if (!words.hold.size || !selections || editor.getModel() !== model || isEditorOrModelReadOnly(editor, model)) return;
@@ -91,11 +98,17 @@ function indentAfterOpener(editor: monaco.editor.IStandaloneCodeEditor, model: m
 	const after = selections.map((selection) => {
 		const line = selection.positionLineNumber;
 		const was = model.getLineContent(line);
-		// Enter in the middle of a line moves code down with it, which is as likely the block's end as its first line.
-		if (line < 2 || !selection.isEmpty() || was.trim()) return selection;
+		if (line < 2 || !selection.isEmpty()) return selection;
+		if (was.trim()) {
+			const now = levelsAfterEnter(line, (n) => model.getLineContent(n), (n) => codeAt(model, n), words, level, (n) => isComment(model.getLineContent(n)));
+			for (const [at, indent] of [[line - 1, now.above], [line, now.code]] as const)
+				if (indent !== null) edits.push({ range: new monaco.Range(at, 1, at, indentOf(model.getLineContent(at)).length + 1), text: indent, isAutoWhitespaceEdit: false });
+			if (now.code === null) return selection;
+			return selectionLike(selection, line, now.code.length + 1, line, now.code.length + 1);
+		}
 		const from = openedAt(line - 1, (n) => codeAt(model, n), words.hold);
 		if (from === null) return selection;
-		const now = /^[ \t]*/.exec(model.getLineContent(from))![0] + level;
+		const now = indentOf(model.getLineContent(from)) + level;
 		if (now === was) return selection;
 		// Only added to where it can be: the editor then takes these spaces away again if the line is left empty, as it
 		// does with those it put there itself.
@@ -120,8 +133,8 @@ function outdentCloser(editor: monaco.editor.IStandaloneCodeEditor, model: monac
 		if (!selection.isEmpty() || text.slice(column - 1).trim() || read(line)?.[column - 2] !== ";") return selection;
 		const level = levelWith(line, read, words);
 		if (level === null) return selection;
-		const was = /^[ \t]*/.exec(text)![0];
-		const now = /^[ \t]*/.exec(model.getLineContent(level))![0];
+		const was = indentOf(text);
+		const now = indentOf(model.getLineContent(level));
 		// Out and never in: a line that stands where it is wanted, or was put further out by hand, stays.
 		if (now.length >= was.length || !was.startsWith(now)) return selection;
 		edits.push({ range: new monaco.Range(line, now.length + 1, line, was.length + 1), text: "" });

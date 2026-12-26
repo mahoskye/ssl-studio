@@ -6,6 +6,9 @@
 after `:IF …;` without running the formatter. How the app knows which lines
 those are is the agent's.
 
+"Only an empty new line is moved" superseded by
+[ADR 0090](0090-enter-places-the-code-it-takes-down.md).
+
 Adds to [ADR 0054](0054-formatting-and-indentation-are-opt-in.md),
 whose defaults stay. Under
 [ADR 0003](0003-the-language-server-owns-ssl.md).
