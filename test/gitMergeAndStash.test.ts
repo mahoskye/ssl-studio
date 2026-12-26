@@ -715,7 +715,10 @@ describe("one commit is brought over, and a release has its tag", () => {
 
 	test("[REQ-04] the graph gives as many commits as are asked for", async () => {
 		await repository(async (at) => {
-			for (let n = 0; n < 130; n++) at.sh("commit", "-q", "--allow-empty", "-m", `n${n}`);
+			// All in one run of git: a run for each takes Windows half a minute.
+			const commits = Array.from({ length: 130 }, (_, n) => `commit refs/heads/main\ncommitter T <t@example.com> ${1_800_000_000 + n} +0000\ndata ${`n${n}`.length}\nn${n}\n${n ? "" : "from refs/heads/main^0\n"}\n`);
+			expect(Bun.spawnSync(["git", "-C", at.root, "fast-import", "--quiet"], { stdin: Buffer.from(commits.join("")) }).exitCode).toBe(0);
+			expect(at.sh("rev-list", "--count", "HEAD").trim()).toBe("131");
 			expect((await at.git.recentLog(26)).length).toBe(26);
 			expect((await at.git.recentLog(126)).length).toBe(126);
 		});
