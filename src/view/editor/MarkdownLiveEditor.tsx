@@ -76,10 +76,12 @@ import { cmMarkdownCompletion } from "./cmCompletion";
 import {
 	activeTableAtCursor,
 	cmAutoWrapExtension,
+	cmClosingMarks,
 	cmMarkdownKeymap,
 	cmSearchTop,
 	cmSmartPasteExtension,
 	historyFallbackFacet,
+	keptInABox,
 	liveKeymap,
 	runCmAction,
 	runTableAction,
@@ -1496,10 +1498,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 					(active.classList.contains("cm-tbl-cell-input") || active.classList.contains("cm-callout-body-input"))
 				) {
 					if (applyMarkdownFormatToTextarea(active, id)) return true;
-					// What a cell does not do is not done to the table's hidden text either.
-					if (id.startsWith("md-")) return false;
 				}
-				if (active.classList.contains("cm-callout-title-input") && id.startsWith("md-")) return false;
 			}
 			const done = runCmAction(view, id);
 			queueMicrotask(() => updateTableHud(view));
@@ -1514,6 +1513,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			return true;
 		},
 		insertText: (str, cursorOffset, opts) => {
+			if (keptInABox(view)) return false;
 			const r = view.state.selection.main;
 			let from = r.from;
 			let to = r.to;
@@ -1548,6 +1548,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				requestAnimationFrame(() => focusLiveWidgetAt(view, pos));
 			}
 			queueMicrotask(() => updateTableHud(view));
+			return true;
 		},
 		getTopLine: () => currentTopLine(view),
 		foldAll: () => {
@@ -1736,6 +1737,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				markdownFoldService,
 				cmMarkdownCompletion(() => props.path),
 				cmAutoWrapExtension,
+				cmClosingMarks,
 				cmSmartPasteExtension(() => props.path),
 				// The code editor's keys for the commands this editor has too, as Settings has them now (ADR 0041).
 				liveKeymap(liveKeysNow()),
@@ -2127,9 +2129,6 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				}
 			}}
 			onMouseDown={(e) => {
-				setState((s) => {
-					s.activeGroup = props.group;
-				});
 				// In Live mode, clicking empty page margin below editor puts cursor at the end (Obsidian feel).
 				if (!isRead() && (e.target === hostEl || e.target === pageEl)) {
 					if (!cmView) return;

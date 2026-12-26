@@ -28,7 +28,8 @@ export type LiveEditorHandle = {
 	reveal(range: { line: number; column?: number; endLine?: number; endColumn?: number }): void;
 	runAction(id: string): boolean;
 	openLinkAtCursor(): boolean;
-	insertText(text: string, cursorOffset?: number, opts?: { asBlock?: boolean }): void;
+	/** Puts text where the cursor is. False, and said, while the keyboard is in a table or a callout: the cursor is not there. */
+	insertText(text: string, cursorOffset?: number, opts?: { asBlock?: boolean }): boolean;
 	getTopLine?(): number;
 	foldAll?(): void;
 	unfoldAll?(): void;
@@ -150,6 +151,8 @@ export function openReadFind(): boolean {
 	return true;
 }
 
+/** What holds such boxes. It has the keyboard itself with several cells marked, or after a click beside them. */
+export const CARDS = ".cm-md-table-card, .cm-md-callout";
 /** The boxes of a page's drawn tables and callouts: a cell, a callout's text and its title. */
 export const PAGE_BOXES = ".cm-tbl-cell-input, .cm-callout-body-input, .cm-callout-title-input";
 /**
@@ -169,6 +172,12 @@ const FROM_A_PAGE_BOX = new Set([
 	"editor.unfoldAll",
 ]);
 export const worksFromAPageBox = (command: string) => FROM_A_PAGE_BOX.has(command);
+
+/** Commands of the app's own list that write where the text's cursor is. */
+const AT_THE_CURSOR = new Set(["md-insert-template", "md-insert-callout", "md-insert-table", "md-insert-image", "md-insert-footnote", "md-format-code-block"]);
+export const NOT_FROM_A_BOX = "That is for the text of the document. The keyboard is in a table or a callout.";
+/** Why such a command is not run now. Run, it asked what to put in and then wrote it out of sight, where the cursor was last. */
+export const whyNotFromABox = (command: string, has: Element | null = document.activeElement): string => (AT_THE_CURSOR.has(command) && has?.closest?.(CARDS) ? NOT_FROM_A_BOX : "");
 /** The active group's live Markdown editor, when it is mounted and showing Markdown Live mode. */
 export const activeLiveEditor = (): LiveEditorHandle | undefined => liveEditors[state.activeGroup];
 

@@ -14,16 +14,19 @@ import {
 	toggleInlineWrap,
 } from "../../shared/markdownEdit";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
-import { markdownEnter } from "../../shared/markdownEnter";
+import { closingMarksBelow, markdownEnter } from "../../shared/markdownEnter";
 import { canonical, isPathReadOnly, notify } from "../state";
-import { monaco } from "./monaco";
+import { monaco, onTyped } from "./monaco";
 
 /**
  * Enter, when it is typing a line's end: not while a list of suggestions, a snippet or a rename has the key. A list
  * whose chosen word is there already does not have it (see `acceptSuggestionOnEnter`).
  */
-export const TYPING =
-	"editorTextFocus && !editorReadonly && editorLangId == 'markdown' && (!suggestWidgetVisible || !suggestionMakesTextEdit) && !inlineSuggestionVisible && !inSnippetMode && !renameInputVisible && !parameterHintsVisible";
+const typingWhile = (list: string) =>
+	`editorTextFocus && !editorReadonly && editorLangId == 'markdown' && ${list} && !inlineSuggestionVisible && !inSnippetMode && !renameInputVisible && !parameterHintsVisible`;
+export const TYPING = typingWhile("(!suggestWidgetVisible || !suggestionMakesTextEdit)");
+/** The other keys are the list's as long as it is there: Tab takes what is marked in it. */
+export const NO_LIST = typingWhile("!suggestWidgetVisible");
 const MD_EDITABLE = "editorLangId == 'markdown' && !editorReadonly";
 
 /** Applies an offset-based TextEditResult from `shared/markdownEdit.ts` onto a Monaco model cleanly. */
@@ -166,7 +169,7 @@ export function continueLists(editor: monaco.editor.IStandaloneCodeEditor): mona
 			label: `Markdown: ${direction} list item`,
 			precondition: MD_EDITABLE,
 			keybindings: [key],
-			keybindingContext: TYPING,
+			keybindingContext: NO_LIST,
 			run: () => {
 				const model = editor.getModel();
 				const sel = editor.getSelection();
@@ -216,7 +219,7 @@ export function continueLists(editor: monaco.editor.IStandaloneCodeEditor): mona
 			label: "Markdown: strip list or heading marker",
 			precondition: MD_EDITABLE,
 			keybindings: [monaco.KeyCode.Backspace],
-			keybindingContext: TYPING,
+			keybindingContext: NO_LIST,
 			run: () => {
 				const model = editor.getModel();
 				const selections = editor.getSelections();
@@ -265,6 +268,18 @@ export function continueLists(editor: monaco.editor.IStandaloneCodeEditor): mona
 			}),
 		);
 	}
+
+	// The marks that end a block of code, typed over those that Enter had put there.
+	disposables.push(
+		onTyped(editor, (typed) => {
+			const [model, at] = [editor.getModel(), editor.getPosition()];
+			if (!/^[`~]$/.test(typed) || !model || !at || model.getLanguageId() !== "markdown" || editor.getSelections()?.length !== 1) return;
+			const gone = closingMarksBelow(model.getValue(), model.getOffsetAt(at));
+			if (!gone) return;
+			const [from, to] = [model.getPositionAt(gone.from), model.getPositionAt(gone.to)];
+			editor.executeEdits("markdown-marks", [{ range: new monaco.Range(from.lineNumber, from.column, to.lineNumber, to.column), text: "" }]);
+		}),
+	);
 
 	return { dispose: () => disposables.forEach((d) => d.dispose()) };
 }

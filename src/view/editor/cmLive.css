@@ -1204,6 +1204,17 @@
 	font-style: italic;
 }
 
+/* A table or a callout that is written in and was scrolled away from. Not hidden: what is hidden has no keyboard. */
+.cm-box-away {
+	position: fixed;
+	inset: 0 auto auto 0;
+	width: 0;
+	height: 0;
+	overflow: hidden;
+	opacity: 0;
+	pointer-events: none;
+}
+
 /* Interactive Live Table Grid & Read-mode Table Widget (ADR 0028). */
 .cm-md-table-wrap {
 	position: relative;
@@ -1289,7 +1300,9 @@
 .cm-tbl-cell-input {
 	display: block;
 	width: 100%;
-	min-width: 60px;
+	/* As wide as its text: by itself it asks for 20 letters, and the column jumped as a cell in it was opened. */
+	field-sizing: content;
+	min-width: 1ch;
 	min-height: 22px;
 	margin: 0;
 	padding: 0;
@@ -1470,6 +1483,17 @@
 	}
 	.cm-tbl-bar[data-more="false"] :is(.cm-tbl-pos, .cm-tbl-sep, .cm-tbl-group > :first-child) {
 		display: none;
+	}
+}
+
+/* Beside two panels in a small window: whole, with nothing between what is in it. */
+@container (max-width: 240px) {
+	.cm-tbl-bar[data-more="false"] {
+		gap: 0;
+		padding: 1px;
+	}
+	.cm-tbl-bar[data-more="false"] button {
+		padding: 2px 4px;
 	}
 }
 

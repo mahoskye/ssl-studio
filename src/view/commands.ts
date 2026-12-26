@@ -14,7 +14,7 @@ import { pickLanguageMode } from "./editor/languagePicker";
 import { displayEditorKey, editorKeysOf, editorTakesKey, liveTakesKey, markdownKeysNow } from "./editor/editorKeys";
 import { installEditorEnterGuard } from "./editor/enterGuard";
 import { editorCommandLabel, isEditorCommand, LIVE_EDITOR_COMMANDS, sentenceCase } from "../shared/editorKeymap";
-import { activeLiveEditor, isInMarkdownTextEditor, markdownBoxTakes, saveMarkdownSyncAnchor } from "./editor/liveBridge";
+import { activeLiveEditor, isInMarkdownTextEditor, markdownBoxTakes, saveMarkdownSyncAnchor, whyNotFromABox } from "./editor/liveBridge";
 import { linkWritten } from "../shared/docLinks";
 import { folderParts } from "../shared/docSections";
 import { canFormatNonSsl } from "../shared/format";
@@ -1197,6 +1197,8 @@ async function problemsLeft(text: string, path: string): Promise<string> {
 export function runCommand(id: string, options: { remember?: boolean } = {}) {
 	const command = commands.find((c) => c.id === id) ?? (id.startsWith(EDITOR_PREFIX) ? editorCommands().find((c) => c.id === id) : undefined);
 	if (!command) return;
+	const why = whyNotFromABox(id);
+	if (why) return notify(why);
 	if (options.remember) recent = noteUsed(recent, id);
 	command.run();
 }
@@ -1971,8 +1973,7 @@ async function generateErDiagramCommand() {
 		}
 		const live = activeLiveEditor();
 		if (live) {
-			live.insertText(`${diagram}\n`, undefined, { asBlock: true });
-			notify("Inserted Mermaid ER diagram.");
+			if (live.insertText(`${diagram}\n`, undefined, { asBlock: true })) notify("Inserted Mermaid ER diagram.");
 			return;
 		}
 		const editor = activeEditor();

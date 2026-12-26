@@ -33,6 +33,7 @@ import {
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
+import { boxesAway } from "./cmBoxesAway";
 import { inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
 import { cmFindPanel, openFind } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
@@ -78,13 +79,13 @@ import {
 	type MarkdownTable,
 	type TableEdit,
 } from "../../shared/markdownTables";
-import { markdownEnter } from "../../shared/markdownEnter";
+import { closingMarksBelow, markdownEnter } from "../../shared/markdownEnter";
 import { backend } from "../backend";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { showPanel } from "../panels/registry";
 import { canonical, folderForPath, notify, openLinePicker, state as appState, workspaceResetEpoch } from "../state";
-import { PAGE_BOXES, worksFromAPageBox } from "./liveBridge";
+import { CARDS, NOT_FROM_A_BOX, PAGE_BOXES, worksFromAPageBox } from "./liveBridge";
 import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type BoxHeld, type CalloutWidgetHost, type HistoryFallback, type TableWidgetHost } from "./cmLiveShared";
 import { IMAGE_FILE_RE, saveImageAttachment } from "./imageResolve";
 import {
@@ -167,13 +168,18 @@ const stepTo = (step: Command): Command => (view) => {
 };
 
 /** What holds such boxes. It has the keyboard itself with several cells marked, or after a click beside them. */
-const CARDS = ".cm-md-table-card, .cm-md-callout";
 const cardInUse = () => (document.activeElement instanceof HTMLElement ? document.activeElement.closest<TableWidgetHost & CalloutWidgetHost>(CARDS) : null);
 /** The one of this page that has the keyboard. */
 const cardOf = (view: EditorView) => {
 	const card = cardInUse();
 	return card && view.dom.contains(card) ? card : null;
 };
+/** Says that what was asked for is for the text of the document, when the keyboard is in such a box. */
+export function keptInABox(view: EditorView): boolean {
+	if (!cardOf(view)) return false;
+	notify(NOT_FROM_A_BOX);
+	return true;
+}
 /** The name of the keys that work in such a box. */
 const IN_A_BOX = "box";
 
@@ -220,6 +226,8 @@ export const cmSearchTop: Extension = [
 	// tab, until a switch was pressed: then nothing was found.
 	search({ top: true, literal: true, createPanel: cmFindPanel }),
 	findEndsInTheCell,
+	// Before the next one: a find begun in a box out of sight begins with the box in the page.
+	boxesAway,
 	// The box of a table's cell, or of a callout, keeps every key to itself. A find ends in a cell, and the next one
 	// could not be begun there: what was typed to be looked for replaced what the cell said.
 	boxKeys,
@@ -980,6 +988,15 @@ export const cmAutoWrapExtension: Extension = EditorView.inputHandler.of((view, 
 	return true;
 });
 
+/** The marks that end a block of code, typed over those that Enter had put there. */
+export const cmClosingMarks: Extension = EditorView.inputHandler.of((view, from, to, text) => {
+	if (view.state.readOnly || !/^[`~]$/.test(text) || view.state.selection.ranges.length !== 1) return false;
+	const gone = closingMarksBelow(view.state.sliceDoc(0, from) + text + view.state.sliceDoc(to), from + 1);
+	if (!gone) return false;
+	view.dispatch({ changes: { from, to: to + gone.to - gone.from, insert: text }, selection: EditorSelection.cursor(from + 1), scrollIntoView: true, userEvent: "input.type" });
+	return true;
+});
+
 /** Extracts pasted or dropped image files from a clipboard / drag-and-drop `DataTransfer`. */
 export function extractImageFiles(dt: DataTransfer | null): File[] {
 	if (!dt) return [];
@@ -1420,8 +1437,11 @@ export function runCmAction(view: EditorView, id: string): boolean {
 	if (listed && FINDING.has(id)) return fromTheBox(view, listed, OPENS_THE_BAR.has(id));
 	const card = cardOf(view);
 	if (card && !worksFromAPageBox(id)) {
-		notify("That is for the text of the document. The keyboard is in a table or a callout.");
-		return false;
+		// Cells that are marked are copied as Ctrl+C copies them, and a table can be formatted from any of its cells.
+		if (id === "editor.action.clipboardCopyAction" && card.__liveCopy?.()) return true;
+		if (id === "editor.action.selectAll" && !boxInUse()) return chooseAroundTheTable(view);
+		if (id === "md-table-format" && card.__liveFormat?.()) return true;
+		return !keptInABox(view);
 	}
 	if (!card) view.focus();
 	if (listed) return listed(view);

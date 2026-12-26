@@ -6,6 +6,7 @@ import { canFormatNonSsl, fixedSqlDialectFor, SQL_DIALECTS, sqlDialectInfo } fro
 import { createMiddleCloseTracker } from "../../shared/middleClickGuard";
 import { bringFindBarBack } from "./findBar";
 import { continueLists } from "./markdownKeys";
+import { listsWhileTyping } from "./markdownLinks";
 import { emitSplitScrollSync, liveEditorAt, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor } from "./liveBridge";
 import { MarkdownLiveEditor } from "./MarkdownLiveEditor";
 import { Icon } from "../Icon";
@@ -574,6 +575,7 @@ export function EditorGroup(props: { index: number }) {
 		// The code's own face, read before any custom font overrides.
 		codeFont = editor.getOption(monaco.editor.EditorOption.fontFamily);
 		const listKeys = continueLists(editor);
+		const lists = listsWhileTyping(editor);
 		// "Toggle comment" as a script needs it, under the editor's own commands and keys.
 		const commentCommands = installCommentCommands(editor);
 		// A new line, and a statement as it is ended, indented as the formatter indents them.
@@ -667,6 +669,7 @@ export function EditorGroup(props: { index: number }) {
 			stop();
 			stopFocus();
 			listKeys.dispose();
+			lists.dispose();
 			commentCommands.dispose();
 			formatterIndent.dispose();
 			undoStops.dispose();
@@ -973,11 +976,18 @@ export function EditorGroup(props: { index: number }) {
 		bands[(bands.indexOf(document.activeElement as HTMLElement) + (e.key === "ArrowDown" ? 1 : -1) + bands.length) % bands.length]?.focus();
 	};
 	let section!: HTMLElement;
-	/** The pane that is pressed in is the one the window's commands are for. */
+	/**
+	 * The pane with the keyboard is the one the window's commands are for. A press brings it there, but not a press on a
+	 * box to tick or a button that leaves the keyboard where it is: Ctrl+S saved this file then, not the one written in.
+	 */
 	const takeOver = () =>
 		setState((s) => {
 			s.activeGroup = props.index;
 		});
+	const inAnotherPane = () => {
+		const pane = document.activeElement?.closest("section.group");
+		return Boolean(pane && pane !== section);
+	};
 	/** Where the dragged tab would land in this group if it were let go over `before`. */
 	const markDrop = (index: number, before: string | null) => {
 		if (!dragged) return;
@@ -1192,10 +1202,11 @@ export function EditorGroup(props: { index: number }) {
 		<section
 			ref={(el) => {
 				section = el;
-				// Heard before what is pressed hears it: a table's cell and a callout keep the press to themselves, and Ctrl+S
-				// went to the file in the other pane.
-				el.addEventListener("mousedown", takeOver, true);
+				el.addEventListener("focusin", takeOver);
+				// Heard before what is pressed hears it: a table's cell and a callout keep the press to themselves.
+				el.addEventListener("mousedown", () => !inAnotherPane() && takeOver(), true);
 			}}
+			onMouseDown={(e) => !e.defaultPrevented && takeOver()}
 			class={[
 				"group",
 				{

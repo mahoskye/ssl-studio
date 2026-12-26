@@ -27,7 +27,8 @@ import {
 } from "../../shared/markdownEdit";
 import { listEnter } from "../../shared/markdownText";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
-import { onWorkspaceFullReset, workspaceResetEpoch } from "../state";
+import { canonical, documents, onWorkspaceFullReset, state as appState, workspaceResetEpoch } from "../state";
+import { boxesAway, goesOnIn, type BoxWidget } from "./cmBoxesAway";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
 import { extractImageFiles } from "./cmKeymap";
 import {
@@ -37,6 +38,7 @@ import {
 	liveCallbacksFacet,
 	onceGone,
 	onlyBorrowed,
+	placeClicked,
 	renderInlineHtml,
 	setRawEditBlockEffect,
 	type CalloutWidgetHost,
@@ -204,12 +206,14 @@ function runHistory(view: EditorView, dir: "undo" | "redo") {
 	}
 }
 
-export class CalloutWidget extends WidgetType {
+export class CalloutWidget extends WidgetType implements BoxWidget {
+	cameFrom: number | null | undefined = undefined;
+
 	constructor(
 		private readonly parsed: ParsedCallout,
 		private readonly bodyMarkdown: string,
-		private readonly from: number,
-		private readonly to: number,
+		readonly from: number,
+		readonly to: number,
 		private readonly startLine: number,
 		private readonly endLine: number,
 		private readonly filePath: string,
@@ -242,7 +246,7 @@ export class CalloutWidget extends WidgetType {
 	updateDOM(dom: HTMLElement, view: EditorView): boolean {
 		const el = dom as CalloutDomElement;
 		const ctrl = el.__calloutCtrl;
-		if (!ctrl) return false;
+		if (!ctrl || !goesOnIn(this, ctrl.from)) return false;
 
 		ctrl.view = view;
 		ctrl.parsed = this.parsed;
@@ -267,6 +271,8 @@ export class CalloutWidget extends WidgetType {
 	}
 
 	toDOM(view: EditorView): HTMLElement {
+		const kept = view.plugin(boxesAway)?.returns(this);
+		if (kept) return kept;
 		const root = document.createElement("div") as CalloutDomElement;
 		root.className = `cm-md-callout tone-${this.parsed.spec.tone}`;
 		root.dataset.calloutType = this.parsed.spec.type;
@@ -435,7 +441,11 @@ export class CalloutWidget extends WidgetType {
 			const nextTitle = patch.title ?? (document.activeElement === titleInput ? titleInput.value : ctrl.parsed.title);
 			const nextFold = patch.fold !== undefined ? patch.fold : ctrl.parsed.fold;
 			const nextBody = patch.body ?? (ctrl.bodyTextarea ? ctrl.bodyTextarea.value : ctrl.bodyMarkdown);
-			const keepEmpty = patch.keepEmptyBodyLine ?? (ctrl.editingBody || document.activeElement === titleInput || ctrl.pickerOpen);
+			// A callout of one line gets no second one while only its title is written.
+			const keepEmpty = Boolean(nextBody || ctrl.editingBody) && (patch.keepEmptyBodyLine ?? (ctrl.editingBody || document.activeElement === titleInput || ctrl.pickerOpen));
+			// Saved as it stands, it is not tidied as it is left: that made the file unsaved again.
+			const file = canonical(ctrl.filePath);
+			const saved = documents.has(file) && !appState.dirty[file];
 			const curFrom = Math.min(ctrl.from, ctrl.view.state.doc.length);
 			const curTo = Math.min(ctrl.to, ctrl.view.state.doc.length);
 			const existing = ctrl.view.state.sliceDoc(curFrom, curTo);
@@ -445,7 +455,7 @@ export class CalloutWidget extends WidgetType {
 				existing,
 				keepEmpty,
 				ctrl.linePrefix,
-				typedBlock,
+				saved ? null : typedBlock,
 			);
 			if (serialized === null) return;
 			typedBlock = keepEmpty ? serialized : null;
@@ -1176,7 +1186,8 @@ export class CalloutWidget extends WidgetType {
 			if (ctrl.readMode) return;
 			e.preventDefault();
 			e.stopPropagation();
-			ctrl.openBodyEditor(true);
+			const place = placeClicked(bodyEl, e, ctrl.bodyMarkdown);
+			ctrl.openBodyEditor(place === null ? true : { cursorOffset: place });
 		});
 
 		bodyEl.addEventListener("click", (e) => {
@@ -1204,6 +1215,7 @@ export class CalloutWidget extends WidgetType {
 
 	destroy(dom: HTMLElement) {
 		const ctrl = (dom as CalloutDomElement).__calloutCtrl;
+		ctrl?.view.plugin(boxesAway)?.leaves(dom as CalloutDomElement, CalloutWidget);
 		ctrl?.bodyCompleter?.dispose();
 		ctrl?.disposeOutsideClick();
 	}

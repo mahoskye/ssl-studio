@@ -354,6 +354,7 @@ and crash recovery.
 | `2026-12-26` | Editor's commands | Key of another | A key that the app has for something else is not shown beside them (ADR 0098). |
 | `2026-12-26` | Palette over a list | Typed into it | The keys for all commands and for a file take the place of a list that is open. |
 | `2026-12-26` | Dialog from the bar | Keyboard to the bar | It goes back to what the menu bar had it from: a cell, the editor, a panel. |
+| `2026-12-26` | Click beside a cell | Letter to a button | A box that such a click closes was left, not lost: the next key goes nowhere. |
 
 ---
 

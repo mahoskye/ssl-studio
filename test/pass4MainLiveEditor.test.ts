@@ -165,7 +165,7 @@ if (typeof (globalThis as any).location === "undefined") {
 
 const { liveBlockField, liveCallbacksFacet, liveInteractionExtension } = await import("../src/view/editor/cmLivePlugin");
 const { continueLists } = await import("../src/view/editor/markdownKeys");
-const { cmDuplicateLineOrSelection, cmInsertCursor, cmInsertLineAbove, cmJoinLines, cmOwnKeys, cmSmartEnter, cmToggleComment, LIVE_COMMANDS, liveKeyBindings, runTableAction } = await import("../src/view/editor/cmKeymap");
+const { cmClosingMarks, cmDuplicateLineOrSelection, cmInsertCursor, cmInsertLineAbove, cmJoinLines, cmOwnKeys, cmSmartEnter, cmToggleComment, LIVE_COMMANDS, liveKeyBindings, runTableAction } = await import("../src/view/editor/cmKeymap");
 const { extraCellsNote, mergeTsvIntoTable } = await import("../src/view/editor/cmLiveTable");
 const { frontMatter } = await import("../src/shared/frontMatter");
 const {
@@ -1046,7 +1046,8 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 	});
 
 	/** Enter in the Source view: what it leaves in the text, and the cursor, both as if lines ended in \n. */
-	const sourceEnter = (doc: string, at: number, eol: string) => {
+	/** The Source view's own editor, with the cursor at a place of the document, and what is done there: Enter, or letters. */
+	const inSource = (doc: string, at: number, eol: string, keys = "") => {
 		let text = doc.replaceAll("\n", eol);
 		const offsetAt = (p: { lineNumber: number; column: number }) => text.split(eol).slice(0, p.lineNumber - 1).reduce((sum, line) => sum + line.length + eol.length, 0) + p.column - 1;
 		const positionAt = (offset: number) => ({ lineNumber: text.slice(0, offset).split(eol).length, column: offset - text.slice(0, offset).lastIndexOf("\n") });
@@ -1054,9 +1055,11 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		const put = (from: number, to: number, words: string) => void (text = text.slice(0, from) + words.replace(/\r?\n/g, eol) + text.slice(to));
 		const selection = () => ({ isEmpty: () => true, getPosition: () => cursor, getStartPosition: () => cursor, getEndPosition: () => cursor });
 		const actions: any[] = [];
+		const hearing: ((typed: string) => void)[] = [];
 		const editor: any = {
 			addAction: (action: any) => (actions.push(action), { dispose() {} }),
-			getModel: () => ({ getValue: () => text, getEOL: () => eol, getOffsetAt: offsetAt, getPositionAt: positionAt }),
+			onDidType: (hear: (typed: string) => void) => (hearing.push(hear), { dispose() {} }),
+			getModel: () => ({ getLanguageId: () => "markdown", getValue: () => text, getEOL: () => eol, getOffsetAt: offsetAt, getPositionAt: positionAt }),
 			getSelections: () => [selection()],
 			getSelection: selection,
 			getPosition: () => cursor,
@@ -1072,7 +1075,13 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 			focus() {},
 		};
 		continueLists(editor);
-		actions.find((action) => action.id === "app.markdown-enter").run();
+		for (const key of keys) {
+			const from = offsetAt(cursor);
+			put(from, from, key);
+			cursor = positionAt(from + 1);
+			for (const hear of hearing) hear(key);
+		}
+		if (!keys) actions.find((action) => action.id === "app.markdown-enter").run();
 		return { text: text.replaceAll(eol, "\n"), at: text.slice(0, offsetAt(cursor)).replaceAll(eol, "\n").length };
 	};
 
@@ -1083,7 +1092,7 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 			const text = view.state.doc.toString();
 			// The Source view does the same with it, also where the file's lines end as Windows ends them.
 			const plain = `${doc.slice(0, at)}\n${doc.slice(at)}`;
-			for (const eol of ["\n", "\r\n"]) expect(sourceEnter(doc, at, eol)).toEqual(done ? { text, at: view.state.selection.main.head } : { text: plain, at: at + 1 });
+			for (const eol of ["\n", "\r\n"]) expect(inSource(doc, at, eol)).toEqual(done ? { text, at: view.state.selection.main.head } : { text: plain, at: at + 1 });
 			return { done, text, at: view.state.selection.main.head };
 		};
 		expect(enter("# A\n\n```ssl")).toEqual({ done: true, text: "# A\n\n```ssl\n\n```", at: 12 });
@@ -1101,6 +1110,10 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(enter("> 1. ```ssl\n>    x := 1;\n>    ```", 24)).toEqual({ done: true, text: "> 1. ```ssl\n>    x := 1;\n>    \n>    ```", at: 30 });
 		expect(enter("> ```ssl\n>   x := 1;\n> ```", 20)).toEqual({ done: true, text: "> ```ssl\n>   x := 1;\n>   \n> ```", at: 25 });
 		expect(enter("> ```ssl\n> \n> ```", 11).text).toBe("> ```ssl\n> \n> \n> ```");
+		// Before the first letter of the code, and before the quote's own mark, the whole of it goes down, and no mark into it.
+		for (const at of [9, 10, 11]) expect([at, enter("> ```ssl\n> x := 1;\n> ```", at)]).toEqual([at, { done: true, text: "> ```ssl\n> \n> x := 1;\n> ```", at: 14 }]);
+		expect(enter("> 1. ```ssl\n>    x := 1;\n>    ```", 17)).toEqual({ done: true, text: "> 1. ```ssl\n>    \n>    x := 1;\n>    ```", at: 23 });
+		expect(enter("> ```\n>x\n> ```", 7).text).toBe("> ```\n>\n> x\n> ```");
 		// A list goes on, and so does a quote. An empty item or line of it ends it, and a line's end is no more than that.
 		expect(enter("- one")).toEqual({ done: true, text: "- one\n- ", at: 8 });
 		expect(enter("> words here", 7).text).toBe("> words\n> here");
@@ -1108,5 +1121,35 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(enter("\nplain", 0)).toEqual({ done: false, text: "\nplain", at: 0 });
 		// Nor at a fence that closes one.
 		expect(enter("```\nx\n```").text).toBe("```\nx\n```");
+	});
+
+	test("the marks that close a block, typed by hand, take the place of those that Enter had put below", async () => {
+		const { EditorView } = await import("@codemirror/view");
+		/** What is typed at the bar, one letter after the other, in the live text and in the Source view. */
+		const typed = (marked: string, letters: string) => {
+			const [doc, at] = [marked.replace("|", ""), marked.indexOf("|")];
+			let state = EditorState.create({ doc, selection: EditorSelection.cursor(at), extensions: [markdown({ base: markdownLanguage }), cmClosingMarks] });
+			for (const letter of letters) {
+				const view: any = { get state() { return state; }, dispatch: (...specs: any[]) => void (state = state.update(...specs).state) };
+				const { head } = state.selection.main;
+				if (!state.facet(EditorView.inputHandler).some((hear) => hear(view, head, head, letter, () => null as any))) view.dispatch(state.replaceSelection(letter));
+			}
+			const live = { text: state.doc.toString(), at: state.selection.main.head };
+			for (const eol of ["\n", "\r\n"]) expect(inSource(doc, at, eol, letters)).toEqual(live);
+			return `${live.text.slice(0, live.at)}|${live.text.slice(live.at)}`;
+		};
+		expect(typed("```ssl\nx := 1;\n|\n```\n\nafter", "```")).toBe("```ssl\nx := 1;\n```|\n\nafter");
+		expect(typed("~~~\nx\n|\n~~~", "~~~")).toBe("~~~\nx\n~~~|");
+		expect(typed("> ```ssl\n> x := 1;\n> |\n> ```\n\nafter", "```")).toBe("> ```ssl\n> x := 1;\n> ```|\n\nafter");
+		expect(typed("1. ```ssl\n   x := 1;\n   |\n   ```", "```")).toBe("1. ```ssl\n   x := 1;\n   ```|");
+		// Not those of another block, nor marks that are part of the code, nor where something stands behind the cursor.
+		expect(typed("```ssl\nx := 1;\n|\n```js\ny\n```", "```")).toBe("```ssl\nx := 1;\n```|\n```js\ny\n```");
+		expect(typed("```md\n|\n~~~\n```", "~~~")).toBe("```md\n~~~|\n~~~\n```");
+		expect(typed("```ssl\nx\n| y\n```", "```")).toBe("```ssl\nx\n```| y\n```");
+		// Also where something else in the document is still open.
+		expect(typed("```ssl\nx\n|\n```\n\nafter\n\n~~~\nz", "```")).toBe("```ssl\nx\n```|\n\nafter\n\n~~~\nz");
+		// A new block above one that is there keeps that one whole.
+		expect(typed("```ssl\nx\n|\n```\ny\n```", "```")).toBe("```ssl\nx\n```|\n```\ny\n```");
+		expect(typed("|\n```\nx\n```", "```")).toBe("```|\n```\nx\n```");
 	});
 });

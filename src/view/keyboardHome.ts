@@ -49,12 +49,22 @@ export function keepKeyboard(): () => void {
 		if (bringKeyboardBack(e.key === "Tab" && e.shiftKey) && ["Enter", " ", "Tab"].includes(e.key)) e.preventDefault();
 	};
 	/** The person has gone elsewhere since, if only to select a few words. */
-	const point = () => void (keyboardIsLost() && (last = null));
+	let pointing = false;
+	const point = () => {
+		if (keyboardIsLost()) last = null;
+		pointing = true;
+		setTimeout(() => (pointing = false));
+	};
+	// Left by a press beside everything, it is not lost: a table's cell closes its box then, and the next letter put the
+	// keyboard on a button of the table.
+	const leave = (e: FocusEvent) => void (pointing && !e.relatedTarget && (last = null));
 	document.addEventListener("focusin", remember);
+	document.addEventListener("focusout", leave);
 	document.addEventListener("keydown", press, true);
 	document.addEventListener("pointerdown", point, true);
 	return () => {
 		document.removeEventListener("focusin", remember);
+		document.removeEventListener("focusout", leave);
 		document.removeEventListener("keydown", press, true);
 		document.removeEventListener("pointerdown", point, true);
 	};

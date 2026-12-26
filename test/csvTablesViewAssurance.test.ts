@@ -1411,7 +1411,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 
 				// Register a fake live editor handle so canInsert is true, then switch active tab to mdB before picking "insert"
 				let inserted = false;
-				const fakeLive: any = { insertText: () => { inserted = true; } };
+				const fakeLive: any = { insertText: () => (inserted = true) };
 				liveBridgeMod.registerLiveEditor(0, fakeLive);
 				try {
 					commandsMod.runCommand("generate-er-diagram");

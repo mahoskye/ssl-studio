@@ -67,3 +67,25 @@ export function listEnter(line: string, cursor: number): { start: string } | { k
 	const next = number ? `${Number(number[1]) + 1}${number[2]}` : sign;
 	return { start: `${lead}${next}${gap}${box ? `[ ]${box.slice(3)}` : ""}` };
 }
+
+/**
+ * Where in the Markdown `source` the place `at` of the text stands that it is drawn as (`shown`). Marks and the targets of
+ * links are not drawn, so the word at that place is looked for: the third "the" is the third one in both. Null when the
+ * source has no such word, as with a formula.
+ */
+export function placeInSource(source: string, shown: string, at: number): number | null {
+	const words = (text: string) => [...text.matchAll(/[\p{L}\p{N}]+/gu)];
+	const drawn = words(shown);
+	const last = drawn.findLast((word) => word.index <= at);
+	const word = last ?? drawn[0];
+	if (!word) return null;
+	const nth = drawn.filter((each) => each.index <= word.index && each[0] === word[0]).length;
+	const plain = source.replace(/\]\([^)\n]*\)|\[\[[^\]|\n]*\|/g, (hidden) => " ".repeat(hidden.length));
+	const there = words(plain).filter((each) => each[0] === word[0])[nth - 1];
+	if (!there) return null;
+	if (!last) return there.index;
+	// Behind the word, as far as what follows is the same in both.
+	let along = Math.min(at - word.index, word[0].length);
+	while (along < at - word.index && shown[word.index + along] === source[there.index + along]) along++;
+	return there.index + along;
+}

@@ -31,10 +31,34 @@ export function markdownEnter(text: string, at: number, eol = "\n"): TextEditRes
 	if (fenced(text).some(([start, end]) => from > start && at <= end)) return null;
 	// The same in a quote, where the next line begins as the code's lines do: with the quote's mark, and under its item.
 	const inCode = codeLineInQuote(text, number);
-	if (inCode !== null) return put(at, at, `${eol}${inCode}${/^[ \t]*/.exec(line.slice(inCode.length, Math.max(inCode.length, col)))![0]}`);
+	if (inCode !== null) {
+		// Before the code itself, the line is parted where the code begins: the quote's mark is no part of what goes down.
+		const begins = line.startsWith(inCode) ? inCode.length : Math.min(inCode.length, /^[ \t>]*/.exec(line)![0].length);
+		const place = from + Math.max(begins, col);
+		return put(place, place, `${eol}${inCode}${/^[ \t]*/.exec(line.slice(begins, Math.max(begins, col)))![0]}`);
+	}
 	// The next item of a list, or the next line of a quote. An empty one ends it.
 	const next = listEnter(line, col) ?? blockquoteEnter(line, col);
 	if (!next) return null;
 	if ("keep" in next) return put(from + next.keep, from + line.length, "");
 	return put(at, at + /^[ \t]*/.exec(line.slice(col))![0].length, `${eol}${next.start}`);
+}
+
+/**
+ * What goes once the marks that close a block of code are typed by hand, with those right below that Enter had put there:
+ * the ones below. Left, they opened a block over all the rest of the document. `at` is behind the mark that was typed
+ * last. `null` where the marks below are for something else.
+ */
+export function closingMarksBelow(text: string, at: number): { from: number; to: number } | null {
+	const from = text.lastIndexOf("\n", at - 1) + 1;
+	const end = text.indexOf("\n", at);
+	const marks = /(`{3,}|~{3,})$/.exec(text.slice(from, at))?.[1];
+	if (!marks || end < 0 || text.slice(at, end).trim()) return null;
+	const below = text.indexOf("\n", end + 1) < 0 ? text.length : text.indexOf("\n", end + 1);
+	if (text.slice(end + 1, below).replace(/^[\s>]*/, "").trimEnd() !== marks) return null;
+	const number = text.slice(0, from).split("\n").length;
+	const fences = findMarkdownCodeFences(text);
+	// Those typed end a block, and with that those below begin one that nothing ends.
+	if (!fences.some((fence) => fence.closeLine === number) || !fences.some((fence) => fence.openLine === number + 1 && fence.closeLine === null)) return null;
+	return { from: at, to: text[below - 1] === "\r" ? below - 1 : below };
 }

@@ -531,7 +531,7 @@ describe("Round 4A — liveBridge identity-checked unregistration", () => {
 		reveal() {},
 		runAction: () => false,
 		openLinkAtCursor: () => false,
-		insertText() {},
+		insertText: () => true,
 	});
 
 	test("stale pane cleanup never wipes a replacement pane's Live handle or Read finder", () => {

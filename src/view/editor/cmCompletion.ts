@@ -24,7 +24,7 @@ import { baseName, dirName, isInside, relativePath, relativeTo } from "../../sha
 import { isCatalog } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import { extractSchemaColumns, findSchemaDocForIdentifier } from "../../shared/schemaIndex";
-import { extractTags, isLikelyHexColorTag, workspaceTags } from "../../shared/tags";
+import { isLikelyHexColorTag, tagsToChoose, workspaceTags } from "../../shared/tags";
 import { backend } from "../backend";
 import { docs, statusesFor } from "../project";
 import { canonical, documents, folderForPath, onWorkspaceFullReset, state, workspaceKey, workspaceResetEpoch } from "../state";
@@ -610,24 +610,14 @@ function markdownCompletionSource(filePath: () => string) {
 		if (tagMatch && !/^[ \t]{0,3}#/.test(before) && !insideBackticks(before.slice(0, tagMatch.index))) {
 			const typed = tagMatch[1]!;
 			const typedLower = typed.toLowerCase();
-			const byLower = new Map<string, { tag: string; count: number }>();
-			for (const bucket of workspaceTags(allDocs)) {
-				byLower.set(bucket.tag.toLowerCase(), { tag: bucket.tag, count: bucket.count });
-			}
-			for (const localTag of extractTags(fullText)) {
-				const k = localTag.toLowerCase();
-				if (!byLower.has(k)) byLower.set(k, { tag: localTag, count: 1 });
-			}
-			const tags = [...byLower.values()];
+			const tags = tagsToChoose(allDocs, fullText, context.pos - typed.length, context.pos);
 			const longer = tags.some((entry) => entry.tag.toLowerCase() !== typedLower && entry.tag.toLowerCase().includes(typedLower));
-			const options: Completion[] = (longer ? tags : tags.filter((entry) => entry.tag.toLowerCase() !== typedLower))
-				.sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag, undefined, { sensitivity: "base" }))
-				.map((entry) => ({
-					label: `#${entry.tag}`,
-					detail: entry.count > 1 ? `${entry.count} docs` : undefined,
-					apply: entry.tag,
-					type: "keyword",
-				}));
+			const options: Completion[] = (longer ? tags : tags.filter((entry) => entry.tag.toLowerCase() !== typedLower)).map((entry) => ({
+				label: `#${entry.tag}`,
+				detail: entry.count > 1 ? `${entry.count} docs` : undefined,
+				apply: entry.tag,
+				type: "keyword",
+			}));
 			if (options.length) {
 				const from = context.pos - typed.length;
 				return {

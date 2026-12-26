@@ -74,7 +74,14 @@ function makeFakeElement(tag = "div") {
 		disabled: false,
 		checked: false,
 		tabIndex: 0,
-		isConnected: true,
+		_removed: false,
+		/** Taken out of the page itself, or with what holds it. */
+		get isConnected(): boolean {
+			return !el._removed && (el.parentElement?.isConnected ?? true);
+		},
+		set isConnected(is: boolean) {
+			el._removed = !is;
+		},
 		parentElement: null as any,
 		parentNode: null as any,
 		style: {} as Record<string, string>,
@@ -133,8 +140,11 @@ function makeFakeElement(tag = "div") {
 		},
 		appendChild(child: any) {
 			if (child && typeof child === "object") {
+				const was = child.parentElement?.children;
+				if (was?.includes?.(child)) was.splice(was.indexOf(child), 1);
 				child.parentElement = el;
 				child.parentNode = el;
+				if (child._removed) child._removed = false;
 				children.push(child);
 			}
 			return child;
@@ -215,7 +225,7 @@ function makeFakeElement(tag = "div") {
 			el.selectionEnd = e;
 		},
 		getBoundingClientRect: () => ({ left: 0, top: 0, right: 200, bottom: 24, width: 200, height: 24 }),
-		matches: (sel: string) => sel.split(", ").some((each) => (each.startsWith("[role=") ? el.getAttribute("role") === each.slice(6, -1) : each.startsWith(".") ? classes.has(each.slice(1)) : el.tagName.toLowerCase() === each.toLowerCase())),
+		matches: (sel: string) => sel.split(", ").some((each) => (each.startsWith("[role=") ? el.getAttribute("role") === each.slice(6, -1) : each.startsWith(".") ? classes.has(each.slice(1)) : each.endsWith("[data-row]") && el.dataset.row === undefined ? false : el.tagName.toLowerCase() === each.toLowerCase().replace("[data-row]", ""))),
 		closest(sel: string) {
 			for (let cur: any = el; cur; cur = cur.parentElement) if (cur.matches?.(sel)) return cur;
 			return null;
@@ -235,7 +245,7 @@ function makeFakeElement(tag = "div") {
 			const out: any[] = [];
 			const match = (node: any) => {
 				if (!node || typeof node !== "object") return false;
-				if (sel.startsWith(".")) return sel.slice(1).split(".").every((c) => Boolean(node.classList?.contains(c)));
+				if (sel.startsWith(".")) return sel.split(", ").some((each) => each.slice(1).split(".").every((c) => Boolean(node.classList?.contains(c))));
 				const place = /^\[data-row="(\d+)"\]\[data-col="(\d+)"\]$/.exec(sel);
 				if (place) return node.dataset?.row === place[1] && node.dataset?.col === place[2];
 				if (sel.includes("[type=")) {
@@ -658,6 +668,7 @@ function makeHeadlessView(stateInit: EditorState): EditorView & { dispatches: nu
 		dispatches: 0,
 		dom: { isConnected: true, querySelectorAll: () => [] },
 		focus() {},
+		plugin: () => null,
 		posAtCoords: () => 0,
 		dispatch(...specs: TransactionSpec[]) {
 			this.dispatches++;
@@ -996,6 +1007,7 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 			state: st,
 			dom: makeFakeElement("div"),
 			focus() {},
+			plugin: () => null,
 			posAtDOM: () => 0,
 			dispatch(spec: any) {
 				dispatches.push(spec);
@@ -1403,14 +1415,21 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 	});
 
 	test("[REQ-08] in the Source view Enter goes on with a list also while a list of words is open that has nothing to add", async () => {
-		const { TYPING } = await import("../src/view/editor/markdownKeys");
+		const { NO_LIST, TYPING } = await import("../src/view/editor/markdownKeys");
 		const { ContextKeyExpr } = (await import(`${REPO_ROOT}/node_modules/monaco-editor/esm/vs/platform/contextkey/common/contextkey.js`)) as any;
-		const has = (more: Record<string, unknown>) => {
+		const has = (more: Record<string, unknown>, when = TYPING) => {
 			const keys: Record<string, unknown> = { editorTextFocus: true, editorLangId: "markdown", suggestionMakesTextEdit: true, ...more };
-			return ContextKeyExpr.deserialize(TYPING).evaluate({ getValue: (key: string) => keys[key] });
+			return ContextKeyExpr.deserialize(when).evaluate({ getValue: (key: string) => keys[key] });
 		};
 		expect([has({}), has({ suggestWidgetVisible: true }), has({ suggestWidgetVisible: true, suggestionMakesTextEdit: false })]).toEqual([true, false, true]);
 		expect([has({ editorReadonly: true }), has({ renameInputVisible: true }), has({ editorLangId: "ssl" })]).toEqual([false, false, false]);
+		// Tab is the list's, whatever is marked in it: it put blanks behind a word that was typed in full.
+		expect([has({}, NO_LIST), has({ suggestWidgetVisible: true, suggestionMakesTextEdit: false }, NO_LIST)]).toEqual([true, false]);
+		const when = new Map<string, string>();
+		const { continueLists } = await import("../src/view/editor/markdownKeys");
+		const done = { dispose() {} };
+		continueLists({ addAction: (action: any) => (when.set(action.id, action.keybindingContext), done), onDidType: () => done } as any);
+		expect([...when.entries()].filter(([id]) => /^app\.markdown-(enter|indent|outdent|backspace)$/.test(id)).map(([id, context]) => [id.slice(13), context === TYPING ? "typing" : context === NO_LIST ? "no list" : context])).toEqual([["enter", "typing"], ["indent", "no list"], ["outdent", "no list"], ["backspace", "no list"]]);
 	});
 
 	test("[B7] [CTR-14] CommonMark §4.5: inline ```code``` backtick info strings never open phantom fences across view scanners", () => {
@@ -4692,7 +4711,7 @@ describe("a diagram that is being drawn leaves the rest of the app alone", () =>
 });
 
 describe("finding in the drawn table and callout themselves, from where the keyboard is in them", () => {
-	const names = ["HTMLTextAreaElement", "HTMLInputElement"];
+	const names = ["HTMLTextAreaElement", "HTMLInputElement", "HTMLElement"];
 	const cleans = Function.prototype as any;
 	const global = globalThis as any;
 	const before = names.map((name) => global[name]);
@@ -4703,17 +4722,18 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		// Without a page there is nothing to clean rendered Markdown with, and none of these looks at it.
 		cleans.sanitize = (html: string) => html;
 		(document as any).createTextNode = (text: string) => Object.assign(document.createElement("span"), { textContent: text });
-		[global.HTMLTextAreaElement, global.HTMLInputElement] = ["TEXTAREA", "INPUT"].map((tag) => class { static [Symbol.hasInstance](each: any): boolean { return each?.tagName === tag; } });
+		[global.HTMLTextAreaElement, global.HTMLInputElement, global.HTMLElement] = ["TEXTAREA", "INPUT", ""].map((tag) => class { static [Symbol.hasInstance](each: any): boolean { return tag ? each?.tagName === tag : Boolean(each?.tagName); } });
 		// What loses the keyboard hears of it, as in a page: that is when a box writes what it holds.
 		let active: any = document.body;
 		Object.defineProperty(document, "activeElement", {
 			configurable: true,
-			get: () => active,
+			// What is not in the page has no keyboard.
+			get: () => (active?.isConnected === false ? document.body : active),
 			set: (next: any) => {
 				const last = active;
 				active = next;
 				if (last === next) return;
-				for (const type of ["blur", "focusout"]) last?.dispatchEvent?.(Object.assign(new Event(type, { bubbles: type === "focusout" }), { relatedTarget: next }));
+				for (const type of ["blur", "focusout"]) last?.dispatchEvent?.(Object.assign(new Event(type, { bubbles: type === "focusout" }), { relatedTarget: next === document.body ? null : next }));
 				next?.dispatchEvent?.(new Event("focusin", { bubbles: true }));
 				for (const [hear, once] of [...heard]) once && heard.delete(hear), hear();
 			},
@@ -4730,11 +4750,14 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		heard.clear();
 	});
 
+	const settled = () => new Promise((done) => setTimeout(done, 5));
+
 	/** A document in the live view, with its tables and callouts drawn by their own code and kept up with the text. */
 	const page = async (doc: string, words = "") => {
 		const { liveBlockField } = await import("../src/view/editor/cmLivePlugin");
 		const { liveCallbacksFacet } = await import("../src/view/editor/cmLiveShared");
-		const { inTheTextField, keptDrawnField, searchBegunField } = await import("../src/view/editor/cmBoxState");
+		const { fromOutside, inTheTextField, keptDrawnField, searchBegunField } = await import("../src/view/editor/cmBoxState");
+		const { boxesAway } = await import("../src/view/editor/cmBoxesAway");
 		const { boxKeys, cmSearchTop, LIVE_COMMANDS, liveKeymap } = await import("../src/view/editor/cmKeymap");
 		const { LIVE_KEYS_AS_THEY_CAME } = await import("../src/shared/editorKeymap");
 		const { cmFindPanel } = await import("../src/view/editor/cmFindPanel");
@@ -4747,40 +4770,50 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		const find = () => bar!.dom.querySelector("textarea") as any;
 		const root: any = document.createElement("div");
 		root.append(content);
-		const cards = new Map<string, any>();
-		const drawnBy = new Map<string, any>();
+		let cards: any[] = [];
+		const drawnBy = new Map<any, any>();
 		const starts = new Map<any, number>();
-		/** Draws what the text says now: a table or callout that was there is kept up, another one is made. */
+		let scrolled = false;
+		let away: any = null;
+		const toSight = (EditorViewReal.scrollIntoView(0) as any).type;
+		/**
+		 * Draws what the text says now, as the library does: a widget goes on in the element of one that is equal to it, or
+		 * else in the first one of its kind that it takes, and what is left over is dropped. Nothing is drawn out of sight.
+		 */
 		const draw = () => {
-			const seen = new Set<string>();
-			view.state.field(liveBlockField).between(0, view.state.doc.length, (from: number, _to: number, { spec: { widget } }: any) => {
-				const kind = widget?.constructor.name;
-				if (kind !== "TableWidget" && kind !== "CalloutWidget") return;
-				const id = `${kind}${[...seen].filter((each) => each.startsWith(kind)).length}`;
-				seen.add(id);
-				const same = cards.has(id) && widget.eq(drawnBy.get(id));
-				drawnBy.set(id, widget);
-				if (!same && (!cards.has(id) || !widget.updateDOM(cards.get(id), view))) {
-					cards.get(id)?.remove();
-					cards.set(id, widget.toDOM(view));
-					root.append(cards.get(id));
-				}
-				starts.set(cards.get(id), from);
-			});
-			for (const [id, card] of cards) if (!seen.has(id)) card.remove(), cards.delete(id);
+			const [old, now]: [any[], any[]] = [cards, []];
+			if (!scrolled)
+				view.state.field(liveBlockField).between(0, view.state.doc.length, (from: number, _to: number, { spec: { widget } }: any) => {
+					if (!/^(Table|Callout)Widget$/.test(widget?.constructor.name)) return;
+					const left = old.filter((card) => !now.includes(card) && drawnBy.get(card).constructor === widget.constructor);
+					const card = left.find((each) => widget.eq(drawnBy.get(each))) ?? left.find((each) => widget.updateDOM(each, view)) ?? widget.toDOM(view);
+					if (!old.includes(card)) root.append(card);
+					drawnBy.set(card, widget);
+					starts.set(card, from);
+					now.push(card);
+				});
+			cards = now;
+			for (const card of old.filter((each) => !now.includes(each))) {
+				drawnBy.get(card).destroy(card);
+				const has = card.contains(document.activeElement);
+				card.remove();
+				if (has) (document as any).activeElement = document.body;
+			}
 		};
 		const steps: any[] = [];
 		Object.assign(view, {
 			dom: root,
 			root: document,
 			contentDOM: content,
-			plugin: () => null,
+			plugin: (which: unknown) => (which === boxesAway ? away : null),
 			focus: () => content.focus(),
 			posAtDOM: (card: any) => starts.get(card),
 			dispatch: (...specs: TransactionSpec[]) => {
 				const tr = view.state.update(...specs);
 				view.state = tr.state;
 				steps.push(tr);
+				if (tr.effects.some((effect: any) => effect.is(toSight))) scrolled = false;
+				away?.update({ view, startState: tr.startState, state: tr.state, transactions: [tr], docChanged: tr.docChanged });
 				draw();
 				if (searchPanelOpen(view.state) && !bar) {
 					bar = cmFindPanel(view);
@@ -4796,12 +4829,12 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 				for (const hear of tr.startState.facet(EditorViewReal.updateListener)) hear({ view, startState: tr.startState, state: tr.state, transactions: [tr], docChanged: tr.docChanged } as any);
 			},
 		});
+		away = (boxesAway as any).create(view);
 		draw();
 		const inBoxes = (boxKeys as any).create(view);
 		content.focus();
 		if (words) view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: words, literal: true })) });
 		const box = () => (/cm-(tbl-cell|callout-(body|title))-input/.test((document.activeElement as any).className) ? (document.activeElement as any) : null);
-		const settled = () => new Promise((done) => setTimeout(done, 5));
 		return {
 			view,
 			steps,
@@ -4835,6 +4868,11 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 				if (name === "F") find().focus();
 				await settled();
 				return this.where();
+			},
+			/** A key as the page hears it on the way down to where the keyboard is, and no more than that. */
+			async press(key: string, more = {}) {
+				for (const hear of root._listeners.get("keydown") ?? []) hear(Object.assign(new Event("keydown", { bubbles: true }), { key, code: key, target: document.activeElement, ...more }));
+				await settled();
 			},
 			/** Letters typed where the keyboard is. */
 			async type(letters: string) {
@@ -4884,8 +4922,21 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 				await settled();
 				return this.where();
 			},
-			card: () => [...cards.values()][0],
-			cards: () => cards.size,
+			card: () => cards[0],
+			cards: () => cards.length,
+			/** The page is scrolled away from its tables and callouts, or back to them. */
+			async scroll(from: "away" | "back") {
+				scrolled = from === "away";
+				away.update({ view, startState: view.state, state: view.state, transactions: [], docChanged: false });
+				draw();
+				await settled();
+			},
+			inSight: () => !scrolled,
+			/** A change that was not made here: the agent's, or one in another pane. */
+			async outside(next: string) {
+				view.dispatch({ changes: textChanges(view.state.doc.toString(), next).map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })), annotations: fromOutside.of(true) });
+				await settled();
+			},
 		};
 	};
 	const TABLE = "| A | B |\n| --- | --- |\n| due | **due** \\| or due |";
@@ -5130,7 +5181,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 
 	test("Undo in the menu takes back what was typed in a callout, not its empty last line", async () => {
 		const { runCmAction } = await import("../src/view/editor/cmKeymap");
-		for (const [doc, at] of [["> [!note] When\n\nafter", 14], ["> [!note] When\n> text\n> \n\nafter", 21]] as const) {
+		for (const [doc, at] of [["> [!note] When\n\nafter", 14], ["> [!note] When\n> text\n> \n\nafter", 21], ["> [!note] When\n> text\n> \n\nafter", 14]] as const) {
 			const it = await page(doc);
 			it.view.dispatch({ selection: { anchor: doc.length } });
 			await it.open(at);
@@ -5147,6 +5198,51 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			await it.leave();
 			expect(it.text().split("\n\nafter")[0]!.split("\n").at(-1)).not.toMatch(/^>\s*$/);
 		}
+	});
+
+	test("a callout of one line stays one while only its title is written, and one that was saved is not tidied as it is left", async () => {
+		const { appState, docs } = await import("../src/view/state").then((m) => ({ appState: m, docs: m.documents }));
+		const one = await page("> [!note] When\n\nafter");
+		one.view.dispatch({ selection: { anchor: one.text().length } });
+		await one.open(14);
+		await one.type("s");
+		expect(one.text()).toBe("> [!note] Whens\n\nafter");
+		await one.leave();
+		expect(one.text()).toBe("> [!note] Whens\n\nafter");
+
+		// A new line at the end of its text is written with it. Left as it was typed, it goes away; saved, it stays saved.
+		const file = appState.canonical("/ws/doc.md");
+		for (const saved of [false, true]) {
+			const it = await page("> [!note] When\n> text\n\nafter");
+			await it.open(21);
+			await it.type("\n");
+			expect(it.text()).toBe("> [!note] When\n> text\n>\n\nafter");
+			if (saved) docs.set(file, { path: file } as any);
+			try {
+				await it.leave();
+				expect([saved, it.text()]).toEqual([saved, `> [!note] When\n> text\n${saved ? ">\n" : ""}\nafter`]);
+			} finally {
+				docs.delete(file);
+			}
+		}
+	});
+
+	test("what writes at the text's cursor says that the keyboard is elsewhere, and does nothing, from a cell or a callout", async () => {
+		const { keptInABox, runCmAction } = await import("../src/view/editor/cmKeymap");
+		const { whyNotFromABox } = await import("../src/view/editor/liveBridge");
+		for (const [doc, words] of LEFT) {
+			const it = await page(doc);
+			expect([keptInABox(it.view), whyNotFromABox("md-insert-template")]).toEqual([false, ""]);
+			await it.open(doc.indexOf(words));
+			expect([keptInABox(it.view), whyNotFromABox("md-insert-template") !== "", whyNotFromABox("save")]).toEqual([true, true, ""]);
+			expect(it.text()).toBe(doc);
+		}
+		// A table is formatted from any of its cells: that writes no more than the table.
+		const it = await page("| A | Bee |\n| - | - |\n| one | two |\n\nafter");
+		await it.open(it.text().indexOf("two"));
+		const box = it.box();
+		expect(runCmAction(it.view, "md-table-format")).toBe(true);
+		expect([it.text(), it.box()]).toEqual(["| A   | Bee |\n| --- | --- |\n| one | two |\n\nafter", box]);
 	});
 
 	test("a row or a column that comes from elsewhere leaves the letters in the cell they are typed in", async () => {
@@ -5176,6 +5272,209 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		expect(after("| a |\n| b |", "| a2 |\n| b |", 1, 1)).toEqual({ row: 1, col: 1 });
 		expect(after("| a |\n| b |", "| x |\n| a |\n| b |", 0, 1)).toEqual({ row: 0, col: 1 });
 		expect(after("| a |\n| b |", "| a |", 2)).toEqual({ row: 2, col: 0 });
+	});
+
+	const [T1, T2] = ["| Name | Note |\n| --- | --- |\n| due | two |\n| one | red |", "| K | V |\n| --- | --- |\n| k1 | v1 |\n| k2 | v2 |"];
+	const [C1, C2] = ["> [!note] When\n> body red", "> [!tip] Other\n> new text"];
+
+	test("a table or a callout that comes in above, goes, or changes places leaves the letters in the one they are typed in", async () => {
+		const text = (...parts: string[]) => ["# A page", ...parts, "end\n"].join("\n\n");
+		for (const [was, next] of [
+			[[T1], [T2, T1]],
+			[["words", T1], ["words", `${T2}\n\n${T1}`]],
+			[[T2, T1], [T1]],
+			[[T2, T1], [T1, T2]],
+			[[T1], [T1.replace("red", "blue"), T1]],
+			[[C1], [C2, C1]],
+			[[C2, C1], [C1]],
+			[[C2, C1], [C1, C2]],
+			[[T1], [C2, T1]],
+			[[C1], [T2, C1]],
+		] as const) {
+			const it = await page(text(...was));
+			await it.open(it.text().indexOf("red") + 3);
+			await it.type("X");
+			const box = it.box();
+			await it.outside(text(...next).replace(/red/, "redX"));
+			expect([next.length, it.box() === box]).toEqual([next.length, true]);
+			await it.type("Q");
+			expect(it.text()).toBe(text(...next).replace(/red/, "redXQ"));
+		}
+	});
+
+	test("the box of a cell is as wide as its text, so that no column moves as it is opened", () => {
+		const css = readFileSync(resolve(import.meta.dir, "../src/view/editor/cmLive.css"), "utf8");
+		const rule = css.slice(css.indexOf("\n.cm-tbl-cell-input {"), css.indexOf("}", css.indexOf("\n.cm-tbl-cell-input {")));
+		expect(rule).toContain("field-sizing: content;");
+		expect(rule).toContain("width: 100%;");
+	});
+
+	test("a click on a word in a cell or in a callout opens it with the cursor in that word", async () => {
+		const names = ["caretRangeFromPoint", "createTreeWalker"];
+		const had = names.map((name) => (document as any)[name]);
+		const filter = global.NodeFilter;
+		global.NodeFilter = { SHOW_TEXT: 4, SHOW_ELEMENT: 1 };
+		try {
+			for (const [doc, drawn, text, at, stands] of [
+				["| A | B |\n| --- | --- |\n| x | **two** red words |\n\nend", "td", ["two", " red words"], [1, 6], "tbl-cell 13: "],
+				["> [!note] When\n> first **here**\n> second red\n\nend", ".cm-md-callout-body", ["first here", null, "second red"], [2, 3], "callout-body 18: "],
+			] as const) {
+				const it = await page(doc);
+				const place = drawn === "td" ? it.card().querySelectorAll("td")[1] : it.card().querySelector(drawn);
+				const nodes = text.map((nodeValue) => (nodeValue === null ? Object.assign(document.createElement("br"), { tagName: "BR" }) : { nodeValue, parentElement: place }));
+				let next = 0;
+				(document as any).createTreeWalker = () => ({ nextNode: () => nodes[next++] ?? null });
+				(document as any).caretRangeFromPoint = () => ({ startContainer: nodes[at[0]] ?? nodes[1], startOffset: at[1] });
+				place.dispatchEvent(Object.assign(new Event("mousedown", { bubbles: true }), { button: 0 }));
+				await settled();
+				expect(it.where()).toBe(stands);
+				// On nothing that is written the cursor is at the end, as before.
+				(document as any).caretRangeFromPoint = () => null;
+				await it.leave();
+				place.dispatchEvent(Object.assign(new Event("mousedown", { bubbles: true }), { button: 0 }));
+				await settled();
+				expect(it.where()).toBe(`${stands.split(" ")[0]} ${it.box().value.length}: `);
+			}
+		} finally {
+			names.forEach((name, i) => ((document as any)[name] = had[i]));
+			global.NodeFilter = filter;
+		}
+	});
+
+	test("the box that is written in is kept as the page is scrolled away from it, and a letter brings the page back", async () => {
+		for (const [block, words] of [[T1, "red"], [C1, "red"], [C1, "When"]] as const) {
+			const it = await page(`# A\n\n${block}\n\nlast`);
+			const at = () => it.text().indexOf(words) + words.length;
+			await it.open(at());
+			await it.type("X");
+			const box = it.box();
+			await it.scroll("away");
+			// It has the keyboard as before: a shortcut is for it, and it is no reason to go back there.
+			expect([it.cards(), it.box() === box, it.where().includes(`${words.length + (words === "red" && block === C1 ? 5 : 0) + 1}: `)]).toEqual([0, true, true]);
+			await it.press("s", { ctrlKey: true });
+			expect(it.inSight()).toBe(false);
+			// What comes in meanwhile, here above it, moves it along.
+			await it.outside(it.text().replace("# A\n", `# A\n\n${block === T1 ? T2 : C2}\n`));
+			expect([it.inSight(), it.box() === box]).toEqual([false, true]);
+			await it.press("Q");
+			expect([it.inSight(), it.box() === box]).toEqual([true, true]);
+			await it.type("Q");
+			expect(it.text()).toContain(block.replace(words, `${words}XQ`));
+
+			// Scrolled back to by hand, it is there as it was left.
+			await it.scroll("away");
+			await it.scroll("back");
+			expect([it.box() === box, document.querySelectorAll?.(".cm-box-away").length ?? 0]).toEqual([true, 0]);
+			await it.type("!");
+			expect(it.text()).toContain(`${words}XQ!`);
+
+			// What a shortcut does in it is to be seen, too.
+			await it.scroll("away");
+			await it.type("z");
+			expect([it.inSight(), it.box() === box]).toEqual([true, true]);
+
+			// The keyboard goes somewhere else for good: it is drawn anew, and closed.
+			await it.scroll("away");
+			await it.leave();
+			// Letters typed there leave the page where it is.
+			it.view.dispatch({ changes: { from: it.view.state.doc.length, insert: "." } });
+			await settled();
+			expect([it.inSight(), it.text().endsWith("last.")]).toEqual([false, true]);
+			await it.scroll("back");
+			expect([it.box(), it.card().dataset.editing]).toEqual([null, "false"]);
+		}
+	});
+
+	test("where the table or the callout that is written in is gone, what is typed next stands in its place", async () => {
+		for (const [block, words] of [[T1, "red"], [C1, "red"]] as const)
+			for (const far of [false, true]) {
+				const it = await page(`before\n\n${block}\n\nmiddle\n\n${T2}\n\n${C2}\n\nend\n`);
+				await it.open(it.text().indexOf(words));
+				if (far) await it.scroll("away");
+				await it.outside(it.text().replace(`${block}\n\n`, ""));
+				expect(it.where()).toBe(`text ${it.text().indexOf("middle")}: `);
+				await it.type("Q");
+				expect(it.text()).toContain("before\n\nQmiddle\n");
+			}
+	});
+
+	test("the cell that is written in stays open and goes with its row, however the table is sorted", async () => {
+		const it = await page("| K | N |\n| --- | --- |\n| b | two |\n| c | six |\n| a | one |\n\nafter");
+		await it.open(it.text().indexOf("two") + 3);
+		await it.type("X");
+		const box = it.box();
+		const rows = () => it.text().split("\n").slice(2, 5).map((line) => line.replace(/[| ]+/g, " ").trim());
+		// By the head of another column, twice, and by a head of its own.
+		for (const [button, letter, after] of [[0, "Y", ["a one", "b twoXY", "c six"]], [0, "Z", ["c six", "b twoXYZ", "a one"]], [1, "!", ["a one", "c six", "b twoXYZ!"]]] as const) {
+			it.card().querySelectorAll(".cm-tbl-th-sort")[button].dispatchEvent(new Event("click", { bubbles: true }));
+			expect(it.box()).toBe(box);
+			await it.type(letter);
+			expect(rows()).toEqual([...after]);
+		}
+		expect(Number(box.parentElement.dataset.row)).toBe(3);
+	});
+
+	test("a row that comes in while a menu or a dialog is open leaves the box there to go back to", async () => {
+		for (const role of ["menu", "dialog"]) {
+			const it = await page("| A |\n| --- |\n| one |\n| two |\n\nafter");
+			await it.open(it.text().indexOf("two") + 3);
+			const box = it.box();
+			const open = await it.leave(role);
+			const at = it.text().indexOf("| one |");
+			it.view.dispatch({ changes: { from: at, insert: "| zero |\n" } });
+			// It takes no keyboard from what is open, and it is the one that the keyboard was in.
+			expect([role, document.activeElement === open, box.isConnected]).toEqual([role, true, true]);
+			box.focus();
+			await it.type("X");
+			expect(it.text()).toBe("| A |\n| --- |\n| zero |\n| one |\n| twoX |\n\nafter");
+		}
+	});
+
+	test("rows and columns are found again wherever they went, and marked cells only as long as they stand together", async () => {
+		const { cellAfterChange, parseTableRaw, rangeAfterChange } = await import("../src/shared/markdownTables");
+		const cells = (heads: string, rows: string[]) => parseTableRaw([heads, heads.replace(/[^|]+/g, " - "), ...rows].join("\n"))!;
+		const was = cells("| A | B |", ["| a | 1 |", "| b | 2 |", "| c | 3 |", "| d | 4 |"]);
+		const row = (now: ReturnType<typeof cells>) => [1, 2, 3, 4].map((at) => cellAfterChange(was, now, { row: at, col: 1 }).row);
+		expect(row(cells("| A | B |", ["| d | 4 |", "| c | 3 |", "| b | 2 |", "| a | 1 |"]))).toEqual([4, 3, 2, 1]);
+		expect(row(cells("| A | B |", ["| b | 2 |", "| c | 3 |", "| a | 1 |", "| d | 4 |"]))).toEqual([3, 1, 2, 4]);
+		// Its rows in another order and a column more, all in one change.
+		const both = cells("| New | A | B |", ["| x | d | 4 |", "| x | a | 1 |", "| x | b | 2 |", "| x | c | 3 |"]);
+		expect([row(both), cellAfterChange(was, both, { row: 1, col: 1 })]).toEqual([[2, 3, 4, 1], { row: 2, col: 2 }]);
+
+		const marked = (now: ReturnType<typeof cells>, [minRow, maxRow, minCol, maxCol] = [2, 3, 0, 1]) => {
+			const range = rangeAfterChange(was, now, { minRow: minRow!, maxRow: maxRow!, minCol: minCol!, maxCol: maxCol! });
+			return range && [range.minRow, range.maxRow, range.minCol, range.maxCol];
+		};
+		expect(marked(cells("| A | B |", ["| x | 0 |", "| a | 1 |", "| b | 2 |", "| c | 3 |", "| d | 4 |"]))).toEqual([3, 4, 0, 1]);
+		// One of them is gone, or all: no other one is marked for it.
+		expect(marked(cells("| A | B |", ["| a | 1 |", "| c | 3 |", "| d | 4 |"]))).toEqual([2, 2, 0, 1]);
+		expect(marked(cells("| A | B |", ["| a | 1 |", "| d | 4 |"]))).toBeNull();
+		// Turned round there would be others between them and beside them.
+		expect(marked(cells("| A | B |", ["| a | 1 |", "| c | 3 |", "| b | 2 |", "| d | 4 |"]))).toBeNull();
+	});
+
+	test("under a menu the cells of a table stay marked, and Edit > Copy copies them", async () => {
+		const { runCmAction } = await import("../src/view/editor/cmKeymap");
+		const it = await page(`${TABLE}\n\nafter`);
+		const copied: string[] = [];
+		const plain = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+		Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void copied.push(text) } });
+		try {
+			it.card().__liveTableFocus(0, { held: { on: "cells", range: { minRow: 0, maxRow: 1, minCol: 0, maxCol: 0 } } });
+			const menu = await it.leave("menu");
+			expect(it.card().dataset.hasRange).toBe("true");
+			menu.remove();
+			it.card().focus();
+			expect(runCmAction(it.view, "editor.action.clipboardCopyAction")).toBe(true);
+			for (let i = 0; i < 100 && !copied.length; i++) await new Promise((done) => setTimeout(done, 5));
+			expect(copied).toEqual(["A\ndue"]);
+			// Somewhere else for good they are not marked any more.
+			await it.leave();
+			expect(it.card().dataset.hasRange).toBe("false");
+		} finally {
+			if (plain) Object.defineProperty(navigator, "clipboard", plain);
+			else delete (navigator as any).clipboard;
+		}
 	});
 
 	test("a change to the text above a table and below it leaves its cell as it is", async () => {

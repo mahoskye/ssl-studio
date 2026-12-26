@@ -226,8 +226,7 @@ function insertIntoActiveEditor(text: string, cursorOffset: number | null, opts?
 	}
 	const live = activeLiveEditor();
 	if (live) {
-		live.insertText(text, cursorOffset ?? undefined, opts);
-		return true;
+		return live.insertText(text, cursorOffset ?? undefined, opts);
 	}
 	const editor = activeEditor();
 	const model = editor?.getModel();

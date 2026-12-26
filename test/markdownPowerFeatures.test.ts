@@ -1,8 +1,11 @@
 import { describe, expect, mock, test } from "bun:test";
 import { resolve } from "node:path";
+import { whereBlocksWent } from "../src/shared/blocksWent";
 import { langBeingWritten } from "../src/shared/fencedFormat";
 import { parseMarkdownTable, splitTableRow } from "../src/shared/markdownTables";
+import { placeInSource } from "../src/shared/markdownText";
 import type { DocFile } from "../src/shared/protocol";
+import { tagsToChoose } from "../src/shared/tags";
 
 // Minimal headless browser & Monaco shims so editor modules load cleanly under Bun tests.
 if (typeof (globalThis as any).window === "undefined") {
@@ -78,7 +81,9 @@ const {
 	extractOutgoingLinks,
 	findUnlinkedMentions,
 	linkifyMentionInText,
+	listsWhileTyping,
 	mentionTermsForDoc,
+	registerMarkdownLinks,
 	SOURCE_FENCE_LANGS,
 } = await import("../src/view/editor/markdownLinks");
 
@@ -370,6 +375,97 @@ describe("a word typed in full, with longer ones that begin like it", () => {
 			expect([value, offered(mode, value, one, true)]).toEqual([value, [whole]]);
 		}
 		expect([collectTicketOptions(one, "DEMO-1", false).length, collectTicketOptions(one, "DEMO-1", true).length]).toEqual([0, 1]);
+	});
+});
+
+describe("the place in the Markdown that a click on what is drawn is for", () => {
+	/** Both with a bar: in what is drawn, where the click is, and in the source, where the cursor comes to stand. */
+	const at = (source: string, shown: string) => {
+		const place = placeInSource(source, shown.replace("|", ""), shown.indexOf("|"));
+		return place === null ? null : `${source.slice(0, place)}|${source.slice(place)}`;
+	};
+	test("is in the word that was clicked, past the marks that are not drawn", () => {
+		for (const [source, shown, placed] of [
+			["plain red words", "plain r|ed words", "plain r|ed words"],
+			["the cat, the dog and the end", "the cat, the dog and th|e end", "the cat, the dog and th|e end"],
+			["**bold** and `code` here", "bold and co|de here", "**bold** and `co|de` here"],
+			["see [the note](docs/note.md) of note", "see the note of no|te", "see [the note](docs/note.md) of no|te"],
+			["see [[DEMO-1|the ticket]] now", "see the tick|et now", "see [[DEMO-1|the tick|et]] now"],
+			["- one\n- [ ] two\n- three", "\none\n two\nthr|ee", "- one\n- [ ] two\n- thr|ee"],
+			// Beside the words: behind the last one before, with the marks that both have; and before the first one.
+			["first line.\nsecond", "first line.|\nsecond", "first line.|\nsecond"],
+			["**bold** end", "| bold end", "**|bold** end"],
+		] as const)
+			expect([shown, at(source, shown)]).toEqual([shown, placed]);
+	});
+	test("is not known where the source says something else, or nothing", () => {
+		expect([at("$x^2$", "ergebn|is"), at("", "|"), at("![[pic.png]]", "|")]).toEqual([null, null, null]);
+	});
+});
+
+describe("where the tables and callouts of a document went with a change", () => {
+	const [A, B, C] = ["| A | B |\n| - | - |\n| one | red |", "| K | V |\n| - | - |\n| k1 | v1 |", "| X |\n| - |\n| x |"];
+	test("one that says the same is the same, wherever it stands now", () => {
+		expect(whereBlocksWent([A], [B, A])).toEqual([1]);
+		expect(whereBlocksWent([A, B], [B, A])).toEqual([1, 0]);
+		expect(whereBlocksWent([A, B, C], [C])).toEqual([null, null, 0]);
+		expect(whereBlocksWent([A, A], [A, B, A])).toEqual([0, 2]);
+		// Lined up afresh it says the same, too.
+		expect(whereBlocksWent([A], [B, A.replaceAll("| - ", "| --- ").replace("| one |", "| one     |")])).toEqual([1]);
+	});
+	test("one that was changed itself is the one that is most like it, or what stands at its place", () => {
+		const [changed, longer] = [A.replace("red", "blue"), `${A}\n| two | green |\n| three | grey |`];
+		expect(whereBlocksWent([A], [B, changed])).toEqual([1]);
+		expect(whereBlocksWent([A, B], [C, longer, B])).toEqual([1, 2]);
+		expect(whereBlocksWent(["> [!note] When"], ["> [!tip] Other\n> x", "> [!note] Whens"])).toEqual([1]);
+		expect(whereBlocksWent([A, B], [A, C])).toEqual([0, 1]);
+		// It is gone, and another one that is nothing like it does not take its place where more than one could.
+		expect(whereBlocksWent([A], [B, C])).toEqual([null]);
+		expect(whereBlocksWent([A], [])).toEqual([null]);
+	});
+});
+
+describe("tags to choose from while one is written", () => {
+	const tagged = (path: string, tags: string[]) => ({ ...SAMPLE_DOCS[0]!, path: `${ROOT}/docs/${path}.md`, tags });
+	const files = [tagged("a", ["alpha", "alphabet"]), tagged("b", ["alphabet"])];
+	/** What is offered with the cursor at the bar, behind a tag that is begun. */
+	const at = (marked: string) => {
+		const place = marked.indexOf("|");
+		const text = marked.replace("|", "");
+		return tagsToChoose(files, text, text.lastIndexOf("#", place - 1) + 1, place).map(({ tag }) => tag);
+	};
+	test("what is being written is none of them, and the same word elsewhere in the document is one", () => {
+		expect(at("About #alph|")).toEqual(["alphabet", "alpha"]);
+		expect(at("About #al|ph and more")).toEqual(["alphabet", "alpha"]);
+		expect(at("#alph is one\n\nAbout #alph|")).toEqual(["alphabet", "alph", "alpha"]);
+		expect(at("#own and #Alpha\n\n#o|")).toEqual(["alphabet", "alpha", "own"]);
+	});
+});
+
+describe("the lists of the Source view, as letters come", () => {
+	test("one is opened by the letters of a tag, a link or a language, and by no other word, and only our own is asked", async () => {
+		registerMarkdownLinks();
+		const typed = (line: string, more: { state?: number; language?: string } = {}) => {
+			const asked: [unknown[], boolean][] = [];
+			let hear: (typed: string) => void = () => {};
+			listsWhileTyping({
+				onDidType: (each: typeof hear) => ((hear = each), { dispose() {} }),
+				getModel: () => ({ getLanguageId: () => more.language ?? "markdown", getLineContent: () => line }),
+				getPosition: () => ({ lineNumber: 1, column: line.length + 1 }),
+				getContribution: () => ({ model: { state: more.state ?? 0 }, triggerSuggest: (from: Set<unknown>, auto: boolean) => void asked.push([[...from], auto]) }),
+			} as any);
+			hear(line.slice(-1));
+			return asked;
+		};
+		for (const line of ["About #a", "See [[oth", "```ss", "~~~j", "> [!no"]) {
+			const [first, ...more] = typed(line);
+			expect([line, first?.[1], more.length]).toEqual([line, true, 0]);
+			expect(first![0]).toHaveLength(1);
+			expect(typeof (first![0][0] as any).provideCompletionItems).toBe("function");
+		}
+		for (const line of ["Plain words", "# Heading", "About #a ", "(1"]) expect([line, typed(line)]).toEqual([line, []]);
+		// It is there already, or this is no document.
+		expect([typed("#a", { state: 1 }), typed("#a", { language: "ssl" })]).toEqual([[], []]);
 	});
 });
 

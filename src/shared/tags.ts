@@ -179,6 +179,18 @@ export function workspaceTags(files: readonly DocFile[]): TagBucket[] {
 	return [...map.values()].sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag, undefined, { sensitivity: "base" }));
 }
 
+/**
+ * The tags to choose from where one is being written, from `from` to `to`: those of the project, with how many documents
+ * have each, and those of this document. What is written there is none of them yet: counted, the beginning of a word was
+ * a word of its own, and Enter left it at that.
+ */
+export function tagsToChoose(files: readonly DocFile[], text: string, from: number, to: number): { tag: string; count: number }[] {
+	const rest = /^[A-Za-z0-9_/-]*/.exec(text.slice(to))![0].length;
+	const known = new Map(workspaceTags(files).map(({ tag, count }) => [tag.toLowerCase(), { tag, count }]));
+	for (const tag of extractTags(text.slice(0, from) + text.slice(to + rest))) if (!known.has(tag.toLowerCase())) known.set(tag.toLowerCase(), { tag, count: 1 });
+	return [...known.values()].sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag, undefined, { sensitivity: "base" }));
+}
+
 /** Unified regex query string matching both inline `#tag` prose AND YAML frontmatter `tags:` list/array entries. */
 export function tagSearchPattern(tag: string): string {
 	const clean = tag.trim().replace(/^#+/, "");

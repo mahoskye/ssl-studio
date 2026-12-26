@@ -210,6 +210,18 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | Code's commands | Changed hidden text | From a cell or a callout they are not offered in the menu, and the palette says why. |
 | `2026-12-26` | Row from outside | Letters in another | The cell that is written in is found again after a change, and so are the marked ones. |
 | `2026-12-26` | Enter in Source | Differed from Live | One rule for both views: quotes go on, code in a quoted item too, an open fence is closed. |
+| `2026-12-26` | Sorted by its head | Letters elsewhere | The cell that is written in goes with its row, and so it does when rows are moved from outside. |
+| `2026-12-26` | New table above | Took the letters | Each drawn table and callout is found again after a change; the open box stays with its own. |
+| `2026-12-26` | Scrolled while open | Keyboard was lost | The open cell or callout stays with the keyboard out of sight, and a letter brings the page back. |
+| `2026-12-26` | Table deleted | Keyboard on nothing | What is typed next stands in the text where the table or the callout stood. |
+| `2026-12-26` | Click on a word | Cursor at the end | A cell or a callout opens with the cursor in the word that was clicked, as in Obsidian. |
+| `2026-12-26` | Marks by hand | Opened a new block | Typed at the end of a block, they take the place of those that Enter had put below them. |
+| `2026-12-26` | Tag typed in part | Enter left it | What is being written is no tag of the document yet, so Enter takes the one that is offered. |
+| `2026-12-26` | Tags in Source | No list | The lists of tags, links and languages open while they are typed, and prose has none. |
+| `2026-12-26` | Insert from a cell | Went out of sight | What writes at the text's cursor is greyed out there, and the palette says why. |
+| `2026-12-26` | Marked cells | Copy was refused | Under a menu they stay marked, and Copy is for them. Turned round, they are marked no more. |
+| `2026-12-26` | Saved callout | Unsaved again | A callout that was saved as it stands is not tidied as it is left. |
+| `2026-12-26` | Cell opened | Columns jumped | The box is as wide as its text, so that no column moves as a cell is opened or left. |
 
 ---
 

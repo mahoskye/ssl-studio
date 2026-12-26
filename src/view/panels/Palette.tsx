@@ -250,8 +250,7 @@ export async function insertTableInMd(): Promise<boolean> {
 	const target = await ensureEditableMd();
 	if (!target) return false;
 	if (target.kind === "live") {
-		target.live.runAction("md-table-insert");
-		return true;
+		return target.live.runAction("md-table-insert");
 	}
 	const { text, cursorOffset } = createEmptyTable(3, 2);
 	insertBlockIntoMonaco(target.editor, target.model, `${text}\n`, cursorOffset, {
@@ -269,8 +268,7 @@ export async function insertMermaidInMd(): Promise<boolean> {
 	const block = "```mermaid\nflowchart LR\n\tA[Start] --> B[End]\n```\n";
 	const cursorOffset = "```mermaid\nflowchart LR\n\t".length;
 	if (target.kind === "live") {
-		target.live.insertText(block, cursorOffset, { asBlock: true });
-		return true;
+		return target.live.insertText(block, cursorOffset, { asBlock: true });
 	}
 	insertBlockIntoMonaco(target.editor, target.model, block, cursorOffset, { asBlock: true, source: "md-mermaid-insert" });
 	return true;

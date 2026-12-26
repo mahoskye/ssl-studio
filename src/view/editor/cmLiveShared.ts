@@ -10,12 +10,14 @@ import { marked } from "marked";
 import { linkWritten } from "../../shared/docLinks";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import { insertLinkEdit, toggleCheckboxLines, toggleInlineWrap, type UndoChange } from "../../shared/markdownEdit";
+import type { TableCellRange } from "../../shared/markdownTables";
+import { placeInSource } from "../../shared/markdownText";
 import { docByName } from "../../shared/namedLinks";
 import { dirName, relativePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
 import { docs } from "../project";
 import { canonical, state as appState } from "../state";
-import { finishMarkdown, type NameResolver, type TableCellRange, type TicketRef } from "./markdownHtml";
+import { finishMarkdown, type NameResolver, type TicketRef } from "./markdownHtml";
 
 export type HoverTarget =
 	| { kind: "href"; href: string; anchor: HTMLElement }
@@ -116,6 +118,10 @@ export type TableWidgetHost = HTMLDivElement & BoxOwner & {
 	__liveTableFocus?: (pos: number, opts?: { select?: boolean; to?: number; held?: BoxHeld | null }) => boolean;
 	/** Marks all its cells. False when they were marked already. */
 	__liveMarkAll?: () => boolean;
+	/** Copies the cells that are marked. False when none is. */
+	__liveCopy?: () => boolean;
+	/** Writes the table afresh with its bars below one another. */
+	__liveFormat?: () => boolean;
 };
 
 /** What of the state decides whether a table or a callout is drawn, beside the document, the selection and the search. */
@@ -156,6 +162,26 @@ export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select
 		if (el.__liveCalloutFocus?.(pos, opts)) return true;
 	}
 	return false;
+}
+
+/**
+ * The place in the Markdown of a cell or of a callout's text that a click on what it is drawn as is for: the box opened
+ * with its cursor at the end, and a word in the middle took a second click. Null when it is on nothing that is written.
+ */
+export function placeClicked(drawn: HTMLElement, e: MouseEvent, source: string): number | null {
+	const caret = document.caretRangeFromPoint?.(e.clientX, e.clientY);
+	if (!caret || !drawn.contains(caret.startContainer)) return null;
+	const walk = document.createTreeWalker(drawn, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+	let [shown, at]: [string, number | null] = ["", null];
+	for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+		// The last word of a line and the first one of the next are not one.
+		if (node instanceof Element) shown += /^(?:STRONG|EM|A|CODE|DEL|MARK|SPAN|SUB|SUP|U|KBD)$/.test(node.tagName) ? "" : "\n";
+		else if (!node.parentElement?.closest("button, svg")) {
+			if (node === caret.startContainer) at = shown.length + caret.startOffset;
+			shown += node.nodeValue ?? "";
+		}
+	}
+	return at === null ? null : placeInSource(source, shown, at);
 }
 
 /** Menus and dialogs borrow the keyboard: what had it has it again as they close. */

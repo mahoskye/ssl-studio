@@ -7,7 +7,7 @@ import { csvRow } from "../../shared/csv";
 import { MAX_SHORT, headingAnchor } from "../../shared/docTables";
 import { frontMatter } from "../../shared/frontMatter";
 import { documentHeadings, parseCalloutHeader } from "../../shared/markdownEdit";
-import { cellValueForEdit, type MarkdownTable } from "../../shared/markdownTables";
+import { cellValueForEdit, type MarkdownTable, type TableCellRange } from "../../shared/markdownTables";
 import { nameFor, namedLinksIn } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, resolvePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
@@ -1346,13 +1346,6 @@ export function computeSelectLine(doc: string, from: number, to: number): { from
 }
 
 // --- Pure Live Table TSV / CSV & Range Helpers (shared with cmLiveTable.ts) --
-
-export type TableCellRange = {
-	minRow: number;
-	maxRow: number;
-	minCol: number;
-	maxCol: number;
-};
 
 /** Normalizes two cell coordinates into an inclusive rectangular cell range. */
 export function normalizeTableRange(

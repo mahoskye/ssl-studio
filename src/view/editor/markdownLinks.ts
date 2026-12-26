@@ -15,7 +15,7 @@ import { buildDocNameIndex, docByName, lookupInIndex, nameBeingWritten, nameChoi
 import { baseName, relativeTo } from "../../shared/paths";
 import { isCatalog } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
-import { extractTags, isLikelyHexColorTag, workspaceTags } from "../../shared/tags";
+import { isLikelyHexColorTag, tagsToChoose } from "../../shared/tags";
 import { ticketMatcher } from "../../shared/ticketRefs";
 import { backend } from "../backend";
 import { docs } from "../project";
@@ -23,7 +23,7 @@ import { canonical, documents, folderForPath, openFile, state, workspaceKey, wor
 import { buildRelativeLinkCompletions } from "./cmCompletion";
 import { listWorkspaceImages } from "./imageResolve";
 import { marksFor } from "./markdownLive";
-import { monaco } from "./monaco";
+import { monaco, onTyped } from "./monaco";
 
 /** Languages offered on opening ```` ```<lang> ```` fences in Source mode (matching CM6 Live). */
 export const SOURCE_FENCE_LANGS: readonly [string, string][] = [
@@ -545,8 +545,27 @@ async function readDocTextForCompletion(path: string): Promise<string> {
 	return backend.read(path).then((r) => (r.binary ? "" : r.text), () => "");
 }
 
+/** What fills the lists of the Source view: links, tags, callouts and the languages of code. */
+let markdownLists: monaco.languages.CompletionItemProvider | undefined;
+
+/**
+ * Opens the list that fits what is being written in the Source view as its letters come: a sign opened it, and none of
+ * the letters behind that. Nobody else is asked, or the words of the document came in with prose.
+ */
+export function listsWhileTyping(editor: monaco.editor.IStandaloneCodeEditor): monaco.IDisposable {
+	return onTyped(editor, (typed) => {
+		const [model, at] = [editor.getModel(), editor.getPosition()];
+		if (!markdownLists || !model || !at || model.getLanguageId() !== "markdown" || !/[\w/+-]$/.test(typed)) return;
+		const line = model.getLineContent(at.lineNumber);
+		const [before, after] = [line.slice(0, at.column - 1), line.slice(at.column - 1)];
+		if (!/[`~]{3}[\w+-]+$/.test(before) && !classifySourceCompletion(before, after)) return;
+		const lists = editor.getContribution("editor.contrib.suggestController") as unknown as { model: { state: number }; triggerSuggest(from: Set<unknown>, auto: boolean): void } | null;
+		if (lists && !lists.model.state) lists.triggerSuggest(new Set([markdownLists]), true);
+	});
+}
+
 export function registerMarkdownLinks() {
-	monaco.languages.registerCompletionItemProvider("markdown", {
+	monaco.languages.registerCompletionItemProvider("markdown", (markdownLists = {
 		triggerCharacters: ["(", "[", "#", "!", "`"],
 		async provideCompletionItems(model, position) {
 			const line = model.getLineContent(position.lineNumber);
@@ -598,15 +617,7 @@ export function registerMarkdownLinks() {
 			// Prose `#tag` completion
 			if (ctx.kind === "tag") {
 				const range = new monaco.Range(position.lineNumber, position.column - ctx.typed.length, position.lineNumber, position.column);
-				const byLower = new Map<string, { tag: string; count: number }>();
-				for (const bucket of workspaceTags(docs())) {
-					byLower.set(bucket.tag.toLowerCase(), { tag: bucket.tag, count: bucket.count });
-				}
-				for (const localTag of extractTags(fullText)) {
-					const k = localTag.toLowerCase();
-					if (!byLower.has(k)) byLower.set(k, { tag: localTag, count: 1 });
-				}
-				const sorted = [...byLower.values()].sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag, undefined, { sensitivity: "base" }));
+				const sorted = tagsToChoose(docs(), fullText, offset - ctx.typed.length, offset);
 				return {
 					suggestions: sorted.map((entry, idx) => ({
 						label: { label: `#${entry.tag}`, description: entry.count > 1 ? `${entry.count} docs` : undefined },
@@ -726,7 +737,7 @@ export function registerMarkdownLinks() {
 				})),
 			};
 		},
-	});
+	}));
 
 	// A link leads where it leads from anywhere in it: its words, and its address when that is in sight. Between two
 	// pairs of brackets it names a document, and leads to the one the name means (ADR 0025).

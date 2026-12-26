@@ -476,7 +476,7 @@ describe("Reference Panel View — B1 RO insert lock, URL safety, Solid 2 mount 
 
 		// 2. Read-Only folder file with CM6 Live handle registered -> still blocked fail-closed!
 		const liveInserted: string[] = [];
-		registerLiveEditor(0, { path: roPath, insertText: (t: string) => liveInserted.push(t) } as any);
+		registerLiveEditor(0, { path: roPath, insertText: (t: string) => (liveInserted.push(t), true) } as any);
 		expect(insertReferenceText("AAdd")).toBe(false);
 		expect(liveInserted).toEqual([]);
 		registerLiveEditor(0, undefined);
@@ -490,9 +490,12 @@ describe("Reference Panel View — B1 RO insert lock, URL safety, Solid 2 mount 
 			s.groups[0]!.active = rwMd;
 		});
 		flush();
-		registerLiveEditor(0, { path: rwMd, insertText: (t: string) => liveInserted.push(t) } as any);
+		registerLiveEditor(0, { path: rwMd, insertText: (t: string) => (liveInserted.push(t), true) } as any);
 		expect(insertReferenceText("LimsType")).toBe(true);
 		expect(liveInserted).toEqual(["LimsType"]);
+		// The keyboard is in a table's cell: nothing is put in, and nothing says that it was.
+		registerLiveEditor(0, { path: rwMd, insertText: () => false } as any);
+		expect(insertReferenceText("LimsType")).toBe(false);
 		registerLiveEditor(0, undefined);
 
 		// 4. Writable Primary file in visible Monaco -> inserts cleanly
@@ -1797,7 +1800,7 @@ describe("Cycle 2 Ratchet — C2-1..C2-8 behavioral Solid 2.0.3, multi-root, dis
 		});
 		flush();
 		const staleLiveInserted: string[] = [];
-		registerLiveEditor(0, { path: "/ws/primary/docs/Other.md", insertText: (t: string) => staleLiveInserted.push(t) } as any);
+		registerLiveEditor(0, { path: "/ws/primary/docs/Other.md", insertText: (t: string) => (staleLiveInserted.push(t), true) } as any);
 		expect(insertReferenceText("AAdd")).toBe(false);
 		expect(staleLiveInserted).toEqual([]);
 		registerLiveEditor(0, undefined);

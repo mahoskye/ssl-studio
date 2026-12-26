@@ -227,6 +227,7 @@ function createFakeEditor(initialOptions: Record<string, any> = {}) {
 		onDidChangeModelLanguage: () => ({ dispose() {} }),
 		onDidChangeModelDecorations: () => ({ dispose() {} }),
 		onDidChangeCursorPosition: () => ({ dispose() {} }),
+		onDidType: () => ({ dispose() {} }),
 		onDidChangeCursorSelection: () => ({ dispose() {} }),
 		onMouseDown: () => ({ dispose() {} }),
 		onMouseMove: () => ({ dispose() {} }),
@@ -1101,25 +1102,46 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 		expect(msg).not.toContain("untitled:");
 	});
 
-	test("[REQ-22] a press anywhere in a pane makes it the one that commands are for, before what is pressed hears of it", async () => {
+	test("[REQ-22] the pane that has the keyboard is the one that commands are for, and a press that leaves it elsewhere changes nothing", async () => {
 		const g = globalThis as any;
 		const heard: any[] = [];
 		let dispose = () => {};
 		const was = snapshot(state).activeGroup;
+		const active = Object.getOwnPropertyDescriptor(document, "activeElement");
+		let has: any = null;
+		Object.defineProperty(document, "activeElement", { configurable: true, get: () => has });
 		g.__sslCaptureJsx = true;
 		try {
 			const pane: any = createRoot((d) => ((dispose = d), EditorGroup({ index: 1 })));
-			pane.props.ref({ ...makeDummyEl("section"), addEventListener: (...how: unknown[]) => void heard.push(how) });
+			const here = { ...makeDummyEl("section"), addEventListener: (...how: unknown[]) => void heard.push(how) };
+			pane.props.ref(here);
+			const on = (name: string) => heard.find(([type]) => type === name)!;
+			/** The pane that commands are for after what is done, with the first one before. */
+			const after = (done: () => void) => {
+				setState((s) => { s.activeGroup = 0; });
+				flush();
+				done();
+				flush();
+				return state.activeGroup;
+			};
 			// A table's cell and a callout keep the press to themselves: only what listens on the way down hears it.
-			const [, press, down] = heard.find(([type]) => type === "mousedown");
-			expect(down).toBe(true);
-			setState((s) => { s.activeGroup = 0; });
-			flush();
-			press();
-			flush();
-			expect(state.activeGroup).toBe(1);
+			expect(on("mousedown")[2]).toBe(true);
+			const [press, comes] = [on("mousedown")[1], on("focusin")[1]];
+			expect(after(comes)).toBe(1);
+			has = { closest: () => null };
+			expect(after(press)).toBe(1);
+			has = { closest: () => here };
+			expect(after(press)).toBe(1);
+			// The keyboard is in the other pane. A box to tick here leaves it there, and Ctrl+S is for what is written in.
+			has = { closest: () => ({}) };
+			expect(after(press)).toBe(0);
+			expect(after(() => pane.props.onMouseDown({ defaultPrevented: true }))).toBe(0);
+			// A press that nothing keeps to itself is for this pane, also beside its text.
+			expect(after(() => pane.props.onMouseDown({ defaultPrevented: false }))).toBe(1);
 		} finally {
 			delete g.__sslCaptureJsx;
+			if (active) Object.defineProperty(document, "activeElement", active);
+			else delete (document as any).activeElement;
 			dispose();
 			setState((s) => { s.activeGroup = was; });
 			flush();
@@ -2816,6 +2838,28 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 			expect([label, inCell.get(label)?.why]).toEqual([label, "For the code: the keyboard is in a text box"]);
 		}
 		for (const label of ["Undo", "Find", "Replace", "Select all"]) expect([label, inCell.get(label)?.why ?? ""]).toEqual([label, ""]);
+
+		// On the table itself, with cells marked or after a click beside them: copying is for the cells, and what writes at the
+		// text's cursor is for nobody. The same for the app's own commands from a cell.
+		const { NOT_FROM_A_BOX } = await import("../src/view/editor/liveBridge");
+		const onTable = (marked: boolean) => {
+			const card: any = { closest: (which: string) => (which.includes(".cm-md-table-card") ? card : null), dataset: { hasRange: String(marked) } };
+			return new Map([editMenu, selectionMenu].flatMap((menu) => [...flattenItems(itemsOf(menu.entries, null, { from: card }))]));
+		};
+		for (const marked of [true, false]) {
+			const all = onTable(marked);
+			const why = (label: string) => all.get(label)?.why ?? "";
+			expect([why("Copy"), why("Cut"), why("Select all"), why("Insert template…")]).toEqual([marked ? "" : NOT_FROM_A_BOX, NOT_FROM_A_BOX, "", NOT_FROM_A_BOX]);
+		}
+		expect(rwByLabel.get("Copy")?.why ?? "").toBe("");
+		const said = snapshot(state).messages.length;
+		const active = Object.getOwnPropertyDescriptor(document, "activeElement");
+		Object.defineProperty(document, "activeElement", { configurable: true, get: () => ({ closest: () => ({}) }) });
+		runCommand("md-insert-template");
+		if (active) Object.defineProperty(document, "activeElement", active);
+		else delete (document as any).activeElement;
+		flush();
+		expect(snapshot(state).messages.slice(said).map((m) => m.text)).toEqual([NOT_FROM_A_BOX]);
 
 		// Mid-prompt read-only lock race in wrapInRegion(): locking folder while ask() is open aborts edit safely.
 		const rwDoc = documents.get(rwFile)!;

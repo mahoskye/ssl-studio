@@ -241,8 +241,7 @@ export function insertReferenceText(label: string): boolean {
 			notify(`Switch to an editable text view to insert ${label}.`);
 			return false;
 		}
-		live.insertText(label);
-		return true;
+		return live.insertText(label);
 	}
 	const editor = activeEditor();
 	const model = editor?.getModel();

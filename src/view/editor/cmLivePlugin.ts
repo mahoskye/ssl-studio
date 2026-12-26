@@ -30,6 +30,7 @@ import { canonical, documents, folderForPath, notify, onWorkspaceFullReset, open
 import { safeDecodeUriComponent } from "../panels/markdownBridge";
 import { currentThemeVersion } from "../themes/themes";
 import { inBoxes } from "./cmBlockBox";
+import { followBoxes } from "./cmBoxesAway";
 import { CalloutWidget } from "./cmLiveCallout";
 import { MermaidLivePreviewWidget, MermaidWidget } from "./cmMermaid";
 import { buildHoverPreview } from "./hoverPreview";
@@ -1985,7 +1986,9 @@ export const liveBlockField = StateField.define<DecorationSet>({
 		const rawChanged = blocksShownSig(tr.startState) !== blocksShownSig(tr.state);
 		const searchChanged = searchStateSig(tr.startState) !== searchStateSig(tr.state);
 		if (tr.docChanged || tr.selection || tr.reconfigured || refreshed || rawChanged || searchChanged || syntaxTree(tr.startState) !== syntaxTree(tr.state)) {
-			return buildBlockDecorations(tr.state);
+			const now = buildBlockDecorations(tr.state);
+			followBoxes(value, now, tr);
+			return now;
 		}
 		return value;
 	},
