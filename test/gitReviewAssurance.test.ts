@@ -1423,6 +1423,8 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 		const tab1 = await openWs();
 		const tab2 = await openWs();
 		try {
+			// What one window tells the others. That git's own files changed is told to every window, by whatever ran git.
+			const fromPeer = (e: { event: string; payload: any }) => e.event === "gitChanged" && !e.payload?.outside;
 			const waitForPeerEvent = async (pred: (e: { event: string; payload: any }) => boolean) => {
 				const deadline = Date.now() + 3000;
 				while (Date.now() < deadline) {
@@ -1438,48 +1440,48 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 			tab1.events.length = 0;
 			tab2.events.length = 0;
 			await tab1.call("gitStage", [f]);
-			await waitForPeerEvent((e) => e.event === "gitChanged" && !e.payload.diskChanged);
-			expect(tab1.events.filter((e) => e.event === "gitChanged")).toEqual([]);
+			await waitForPeerEvent((e) => fromPeer(e) && !e.payload.diskChanged);
+			expect(tab1.events.filter((e) => fromPeer(e))).toEqual([]);
 
 			// 2. gitUnstage from tab1 -> tab2 gets gitChanged
 			tab1.events.length = 0;
 			tab2.events.length = 0;
 			await tab1.call("gitUnstage", [f]);
-			await waitForPeerEvent((e) => e.event === "gitChanged" && !e.payload.diskChanged);
-			expect(tab1.events.filter((e) => e.event === "gitChanged")).toEqual([]);
+			await waitForPeerEvent((e) => fromPeer(e) && !e.payload.diskChanged);
+			expect(tab1.events.filter((e) => fromPeer(e))).toEqual([]);
 
 			// 3. gitStage + gitCommit from tab1 -> tab2 gets gitChanged
 			await tab1.call("gitStage", [f]);
 			tab1.events.length = 0;
 			tab2.events.length = 0;
 			await tab1.call("gitCommit", "peer sync commit", root);
-			await waitForPeerEvent((e) => e.event === "gitChanged");
-			expect(tab1.events.filter((e) => e.event === "gitChanged")).toEqual([]);
+			await waitForPeerEvent((e) => fromPeer(e));
+			expect(tab1.events.filter((e) => fromPeer(e))).toEqual([]);
 
 			// 4. gitCheckout from tab1 -> tab2 gets gitChanged with diskChanged: true
 			tab1.events.length = 0;
 			tab2.events.length = 0;
 			const co = await tab1.call("gitCheckout", "feat/peer", root);
 			expect(co.ok).toBe(true);
-			await waitForPeerEvent((e) => e.event === "gitChanged" && e.payload.diskChanged === true);
-			expect(tab1.events.filter((e) => e.event === "gitChanged")).toEqual([]);
+			await waitForPeerEvent((e) => fromPeer(e) && e.payload.diskChanged === true);
+			expect(tab1.events.filter((e) => fromPeer(e))).toEqual([]);
 
 			// 5. gitStash push & pop -> tab2 gets gitChanged with diskChanged: true
 			writeFileSync(f, ":RETURN 3;\n");
 			tab1.events.length = 0;
 			tab2.events.length = 0;
 			expect((await tab1.call("gitStash", "push", "peer wip", root)).ok).toBe(true);
-			await waitForPeerEvent((e) => e.event === "gitChanged" && e.payload.diskChanged === true);
+			await waitForPeerEvent((e) => fromPeer(e) && e.payload.diskChanged === true);
 			tab2.events.length = 0;
 			expect((await tab1.call("gitStash", "pop", undefined, root)).ok).toBe(true);
-			await waitForPeerEvent((e) => e.event === "gitChanged" && e.payload.diskChanged === true);
+			await waitForPeerEvent((e) => fromPeer(e) && e.payload.diskChanged === true);
 
 			// 6. gitDiscard -> tab2 gets gitChanged with diskChanged: true and path
 			tab1.events.length = 0;
 			tab2.events.length = 0;
 			await tab1.call("gitDiscard", f);
-			await waitForPeerEvent((e) => e.event === "gitChanged" && e.payload.diskChanged === true && e.payload.path === f);
-			expect(tab1.events.filter((e) => e.event === "gitChanged")).toEqual([]);
+			await waitForPeerEvent((e) => fromPeer(e) && e.payload.diskChanged === true && e.payload.path === f);
+			expect(tab1.events.filter((e) => fromPeer(e))).toEqual([]);
 		} finally {
 			tab1.ws.close();
 			tab2.ws.close();
