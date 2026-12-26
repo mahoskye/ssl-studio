@@ -248,7 +248,7 @@ describe("what a review of these catalogs found", () => {
 		const root = fresh("folders-shared");
 		toml(root, 'code = "scripts"\ntests = "scripts"');
 		const wrote = await setupProject(root);
-		expect(wrote.filter((path) => path.startsWith("scripts"))).toEqual([join("scripts", "INDEX.md")]);
+		expect(wrote.filter((path) => path.startsWith("scripts"))).toEqual(["scripts/INDEX.md"]);
 		expect(readFileSync(join(root, "scripts", "INDEX.md"), "utf8").startsWith("# Code\n")).toBe(true);
 		const docs = await listDocs(new WorkspaceFiles(root), await readProject(root));
 		expect(docs.filter((d) => d.catalog && d.group === "project").map((d) => d.catalog!.area)).toEqual(["code"]);

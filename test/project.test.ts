@@ -84,7 +84,7 @@ test("the document list puts README and AGENTS first, missing or not, and says w
 		["project", "README.md", true, true],
 		["project", "AGENTS.md", true, false],
 		["project", "project.toml", true, undefined],
-		["docs", join("adr", "0001-first.md"), true, undefined],
+		["docs", "adr/0001-first.md", true, undefined],
 		["docs", "INDEX.md", true, undefined],
 		["schema", "INDEX.md", true, undefined],
 		["schema", "ORDERS.sql", true, undefined],
