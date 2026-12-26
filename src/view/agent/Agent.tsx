@@ -105,6 +105,7 @@ import { Waited } from "./Waited";
 import { wrapInCodeFence } from "../../shared/markdownFences";
 import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdownReviewExtraction, type ExtractedPlanTestCase } from "../../shared/menuBar";
 import { baseName, dirName, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
+import { folderParts } from "../../shared/docSections";
 import { summarizePlanForPrompt } from "../../shared/planSummary";
 import { DOC_FOLDERS, frontValue, isCatalog, promptText, registryTitle, slug } from "../../shared/projectDocs";
 import type {
@@ -1316,9 +1317,11 @@ const BEGINS_LINES = 40;
  * One that is empty, as a new file is, shows nothing: the next is taken.
  */
 async function scriptBeside(paths: readonly string[], open: string | undefined, root: string): Promise<{ name: string; begins: string } | undefined> {
-	const isScript = (path: string) => /\.ssl$/i.test(path);
-	const scripts = paths.filter((path) => isScript(path) && !isTestScript(path));
-	const inOrder = new Set([...(open && isScript(open) ? [open] : []), ...scripts.filter((each) => open && isInside(dirName(open), each)), ...scripts]);
+	// A test, or a snippet kept with the documents, is no example of the project's code, in front or not.
+	const docs = folderParts(snapshot(state).project?.docs ?? "docs");
+	const isExample = (path: string) => /\.ssl$/i.test(path) && !isTestScript(path) && !(docs.length && isInside(joinPath(root, ...docs), path));
+	const scripts = paths.filter(isExample);
+	const inOrder = new Set([...(open && isExample(open) ? [open] : []), ...scripts.filter((each) => open && isInside(dirName(open), each)), ...scripts]);
 	for (const path of [...inOrder].slice(0, 8)) {
 		const text = (await readForPrompt(path, root)) ?? "";
 		const begins = text.split(/\r?\n/).slice(0, BEGINS_LINES).join("\n").trim().slice(0, 2400);

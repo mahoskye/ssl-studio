@@ -61,6 +61,12 @@ test("a script that was never saved is none of the project's", () => {
 	const g = fromCallGraph({ nodes, edges } as any, (uri) => uri.replace(/^(file:\/\/|untitled:)/, ""));
 	expect(g.scripts.map(({ path }) => path)).toEqual(["/w/Due.ssl"]);
 	expect(uncalledScripts(g, () => false).map(({ path }) => path)).toEqual(["/w/Due.ssl"]);
+	// What only it calls, and the project does not have, goes with it.
+	const target = (name: string) => ({ id: `?${name}`, kind: "unresolved", name });
+	const call = (from: string, name: string) => ({ from, to: `?${name}`, kind: "ExecFunction", resolved: false, location: loc(from) });
+	const both = fromCallGraph({ nodes: [...nodes, target("Foo.Bar"), target("Foo.Baz")], edges: [call("untitled:Untitled-1", "Foo.Bar"), call(saved, "Foo.Baz")] } as any, (uri) => uri.replace(/^(file:\/\/|untitled:)/, ""));
+	expect(both.nodes.map(({ name }) => name)).toEqual(["Foo.Baz"]);
+	expect(both.scripts.flatMap(({ procedures }) => procedures.map(({ name }) => name))).toEqual(["Foo.Baz"]);
 });
 
 test("filters", () => {

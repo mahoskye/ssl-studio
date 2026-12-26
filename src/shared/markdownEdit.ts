@@ -4,7 +4,6 @@
 import { fenced } from "./catalog";
 import { scanQuotePrefix } from "./codeTokens";
 import { headingAnchor } from "./docTables";
-import { findMarkdownCodeFences } from "./fencedFormat";
 import { bodyOffset, frontMatter, plainMarkdown } from "./frontMatter";
 import { closedHtmlCommentSpans } from "./htmlComments";
 import { isFenceClose, matchFenceOpen, stripFencedBlocks, type FenceOpener } from "./markdownFences";
@@ -183,7 +182,18 @@ export function toggleCheckboxLines(lines: string[], kept: (at: number) => boole
  * defined. With everything chosen, the `---` and `ticket:` of a ticket became tasks, and it was a ticket no more.
  */
 export function linesWithoutTasks(text: string): (line: number) => boolean {
-	const lines = text.split("\n");
+	const left = noWords(text.split("\n"), bodyOffset(text));
+	return (line) => left.has(line);
+}
+
+/** What quotes a line once: a quote is read as a text of its own, so that its code, tables and comments are known as well. */
+const QUOTED = /^[ \t]{0,3}>[ \t]?/;
+/** The definition of a link: an address and at most a title follow it. "[Ann]: check the limits" is none, and is words. */
+const LINK_DEFINED = /^\[[^\]]+\]:[ \t]*(?:<[^<>]*>|\S+)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?$/;
+
+/** The numbers of those lines, of a text that begins its words at `begins`. */
+function noWords(lines: readonly string[], begins = 0, quoted = false): Set<number> {
+	const text = lines.join("\n");
 	const starts = [0];
 	for (const line of lines) starts.push(starts[starts.length - 1]! + line.length + 1);
 	const left = new Set<number>();
@@ -197,26 +207,34 @@ export function linesWithoutTasks(text: string): (line: number) => boolean {
 			if (first >= from && first < to && starts[i]! + line.trimEnd().length <= to) left.add(i + 1);
 		});
 	};
-	leaveWithin(0, bodyOffset(text));
-	// One of them knows the code in an item of a list, the other that in a quote.
+	leaveWithin(0, begins);
 	for (const [from, to] of fenced(text)) leaveWithin(from, to);
-	for (const { openLine, closeLine, bodyEndLine } of findMarkdownCodeFences(text)) leave(openLine, closeLine ?? bodyEndLine);
-	for (const { from, to } of closedHtmlCommentSpans(text)) if (!left.has(starts.findLastIndex((start) => start <= from) + 1)) leaveWithin(from, to);
+	// A comment that is only named, in code, begins and ends none.
+	const spoken = lines.map((line, i) => (left.has(i + 1) ? " ".repeat(line.length) : line.replace(/(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g, (code) => " ".repeat(code.length)))).join("\n");
+	for (const { from, to } of closedHtmlCommentSpans(spoken)) leaveWithin(from, to);
+	for (let n = 1; n <= lines.length; n++) {
+		if (left.has(n) || !QUOTED.test(lines[n - 1]!)) continue;
+		let last = n;
+		while (last < lines.length && !left.has(last + 1) && QUOTED.test(lines[last]!)) last++;
+		const inside = noWords(lines.slice(n - 1, last).map((line) => line.replace(QUOTED, "")), 0, true);
+		for (const at of inside) left.add(n + at - 1);
+		n = last;
+	}
 	for (let n = 1; n <= lines.length; n++) {
 		if (left.has(n)) continue;
 		const line = lines[n - 1]!;
-		const quote = scanQuotePrefix(line).offset;
-		const words = line.slice(quote).trim();
-		if (words.startsWith("|") || /^\$\$[^$]+\$\$$/.test(words) || /^\[[^\]]+\]:([ \t]|$)/.test(words) || (quote > 0 && /^\[![\w-]+\]/.test(words))) left.add(n);
+		if (QUOTED.test(line)) continue;
+		const words = line.trim();
+		if (words.startsWith("|") || /^\$\$[^$]+\$\$$/.test(words) || LINK_DEFINED.test(words) || /^\[\^[^\]]+\]:/.test(words) || (quoted && /^\[![\w-]+\]/.test(words))) left.add(n);
 		else if (words.includes("|")) {
 			const table = parseMarkdownTable(lines, n - 1);
 			if (table) leave(table.startLine + 1, table.endLine + 1);
 		} else if (words === "$$") {
-			const end = lines.findIndex((other, i) => i >= n && other.slice(scanQuotePrefix(other).offset).trim() === "$$");
+			const end = lines.findIndex((other, i) => i >= n && other.trim() === "$$");
 			leave(n, end < 0 ? n : end + 1);
 		}
 	}
-	return (line) => left.has(line);
+	return left;
 }
 
 /** What of a line is another once it is `after`: the least of it, so that a selection that begins or ends in the line keeps its place. */
@@ -226,6 +244,29 @@ export function lineChange(before: string, after: string): { from: number; to: n
 	let end = 0;
 	while (end < before.length - from && end < after.length - from && before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
 	return { from, to: before.length - end, insert: after.slice(from, after.length - end) };
+}
+
+/** The last step of undo: whether it ends in typing or in deleting, and where and when. */
+export type UndoStep = { kind: "type" | "del" | "other"; at: number; time: number };
+/** How long after a letter the next one is still taken back with it. */
+const ONE_STEP_WAIT = 450;
+
+/**
+ * The step of undo that a change is, and whether it goes on with the last one, as a letter does that is typed after
+ * another. What is typed in the box of a table's cell or of a callout (`box`) is written with all that the box holds:
+ * which letter it was is told by the least that changed. Each one was a step of its own there.
+ */
+export function undoStep(last: UndoStep | null, change: { from: number; removed: string; inserted: string; kind: UndoStep["kind"] | "box" }, now: number): { step: UndoStep; joins: boolean } {
+	let { from, removed, inserted } = change;
+	let kind = change.kind === "box" ? "other" : change.kind;
+	if (change.kind === "box") {
+		const least = lineChange(removed, inserted);
+		removed = removed.slice(least.from, least.to);
+		[from, inserted] = [from + least.from, least.insert];
+		if (!removed !== !inserted) kind = inserted ? "type" : "del";
+	}
+	const goesOn = kind === "type" ? !removed && from === last?.at : kind === "del" && !inserted && from + removed.length === last?.at;
+	return { step: { kind, at: from + inserted.length, time: now }, joins: goesOn && last?.kind === kind && now - last.time < ONE_STEP_WAIT };
 }
 
 const IS_URL = /^https?:\/\/\S+$/i;

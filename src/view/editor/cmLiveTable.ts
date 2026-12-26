@@ -49,6 +49,7 @@ import {
 	followRenderedAnchor,
 	historyFallbackFacet,
 	hoverTargetForAnchor,
+	isTyping,
 	liveCallbacksFacet,
 	renderInlineHtml,
 	setRawEditBlockEffect,
@@ -466,7 +467,7 @@ export class TableWidget extends WidgetType {
 		 * again, padded, at every letter: lines the user was not in were rewritten, and a row with more cells than
 		 * the header lost them.
 		 */
-		const commitActiveCell = (): boolean => {
+		const commitActiveCell = (typed = false): boolean => {
 			if (!ctrl.activeCell || !ctrl.activeTextarea || !ctrl.table) return false;
 			const { row, col } = ctrl.activeCell;
 			const curRaw = ctrl.table.rows[row]?.[col] ?? "";
@@ -481,7 +482,7 @@ export class TableWidget extends WidgetType {
 			try {
 				ctrl.view.dispatch({
 					changes: { from: at + edit.from, to: at + edit.to, insert: edit.insert },
-					userEvent: "input.table",
+					userEvent: typed ? "input.table.typed" : "input.table",
 				});
 			} finally {
 				ctrl.selfDispatching = false;
@@ -912,9 +913,9 @@ export class TableWidget extends WidgetType {
 					}
 				});
 
-				ta.addEventListener("input", () => {
+				ta.addEventListener("input", (e) => {
 					fitTextarea(ta);
-					commitActiveCell();
+					commitActiveCell(isTyping(e));
 					completer.update();
 				});
 

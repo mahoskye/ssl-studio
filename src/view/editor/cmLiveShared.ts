@@ -135,6 +135,9 @@ export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select
 	return false;
 }
 
+/** Whether a box's text was changed by a letter typed or deleted, which are taken back several at a time. */
+export const isTyping = (e: Event) => /^(?:insertText|insertCompositionText|deleteContentBackward)$/.test((e as InputEvent).inputType ?? "");
+
 /**
  * Applies standard Markdown inline formatting shortcuts (`Ctrl+B`, `Ctrl+I`, `Ctrl+K`,
  * `Ctrl+L`, `Ctrl+Shift+X`, `Ctrl+Alt+H`) directly inside a table cell or

@@ -748,7 +748,7 @@ describe("P3: a live table: an edit of one cell changes that cell's text and not
 
 	test("the widget writes a cell through that function, and Tab and Enter no longer write the table (read from the source: it needs a DOM)", () => {
 		const widget = source("src/view/editor/cmLiveTable.ts");
-		const commit = widget.slice(widget.indexOf("const commitActiveCell = (): boolean => {"), widget.indexOf("const sortByColumnInPlace"));
+		const commit = widget.slice(widget.indexOf("const commitActiveCell = (typed = false): boolean => {"), widget.indexOf("const sortByColumnInPlace"));
 		expect(commit).toContain("tableCellTextEdit(ctrl.raw, ctrl.table, row, col, nextVal)");
 		expect(commit).toContain("changes: { from: at + edit.from, to: at + edit.to, insert: edit.insert }");
 		expect(commit).not.toContain("updateTableCell");
@@ -1068,6 +1068,12 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 			box: () => box()!,
 			where,
 			leave: () => leaveTheBox(view),
+			/** The find bar open, with `words` in it. */
+			bar(sought: string) {
+				Object.assign(view, { root: { activeElement: null } });
+				openSearchPanel(view);
+				view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: sought, literal: true })) });
+			},
 			/** The keyboard on the table itself, as with several cells marked. */
 			whole: () => put(new Whole("", "cm-md-table-card", table)),
 			open: (pos: number, end = pos) => (drawn.startsWith(">") ? callout.__liveCalloutFocus(pos, { to: end }) : table.__liveTableFocus(pos, { to: end })),
@@ -1107,6 +1113,17 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 			expect(page.view.state.selection.main.from).toBe(5 + TABLE.indexOf("due"));
 		} finally {
 			page.done();
+		}
+		// With nothing to be found they stay marked: the keyboard goes into no cell, where the next letter would be written.
+		const none = await drawnPage(`due\n\n${TABLE}\n`, "gone", TABLE);
+		try {
+			const table = none.whole();
+			none.view.dispatch({ selection: { anchor: 2 } });
+			await none.press();
+			expect(document.activeElement).toBe(table as any);
+			expect(none.view.state.selection.main.from).toBe(2);
+		} finally {
+			none.done();
 		}
 	});
 
@@ -1166,6 +1183,10 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		const page = await drawnPage(`${TABLE}\n`, "gone", TABLE);
 		try {
 			const doc = page.view.state.doc.toString();
+			page.open(doc.lastIndexOf("due"), doc.lastIndexOf("due") + 3);
+			expect(await page.press()).toBe("tbl-cell-input 13: due");
+			// Also while the find bar is open: the letters typed next were written under the table.
+			page.bar("zzz");
 			page.open(doc.lastIndexOf("due"), doc.lastIndexOf("due") + 3);
 			expect(await page.press()).toBe("tbl-cell-input 13: due");
 		} finally {

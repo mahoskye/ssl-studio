@@ -98,6 +98,9 @@ function makeFakeElement(tag = "div") {
 			toggle: (n: string, force?: boolean) => (force === undefined ? (classes.has(n) ? (classes.delete(n), false) : (classes.add(n), true)) : force ? (classes.add(n), true) : (classes.delete(n), false)),
 		},
 		_text: "",
+		get lastChild() {
+			return children.at(-1) ?? null;
+		},
 		get textContent() {
 			return this._text;
 		},
@@ -229,6 +232,8 @@ function makeFakeElement(tag = "div") {
 			const match = (node: any) => {
 				if (!node || typeof node !== "object") return false;
 				if (sel.startsWith(".")) return sel.slice(1).split(".").every((c) => Boolean(node.classList?.contains(c)));
+				const place = /^\[data-row="(\d+)"\]\[data-col="(\d+)"\]$/.exec(sel);
+				if (place) return node.dataset?.row === place[1] && node.dataset?.col === place[2];
 				if (sel.includes("[type=")) {
 					const m = /^([a-z]+)\[type=["']?([^"'\]]+)["']?\]$/i.exec(sel);
 					if (m) return node.tagName?.toLowerCase() === m[1]!.toLowerCase() && (node.type === m[2] || node.getAttribute?.("type") === m[2]);
@@ -4611,5 +4616,99 @@ describe("a diagram that is being drawn leaves the rest of the app alone", () =>
 		await warmMermaid(mermaid, "sequenceDiagram\n  C->>D: again");
 		await warmMermaid(mermaid, "gantt\n  title Plan");
 		expect(asked).toEqual(["render flowchart TD", "parse sequenceDiagram", "parse gantt"]);
+	});
+});
+
+describe("the drawn table and callout themselves: where a find goes in them, and what is chosen in them", () => {
+	// Without a page there is nothing to clean rendered Markdown with, and none of these looks at it.
+	const cleans = Function.prototype as any;
+	beforeEach(() => {
+		cleans.sanitize = (html: string) => html;
+		(document as any).createTextNode = (text: string) => Object.assign(document.createElement("span"), { textContent: text });
+	});
+	afterEach(() => {
+		delete cleans.sanitize;
+		delete (document as any).createTextNode;
+	});
+
+	/** A block of a document as the live view draws it, kept up with the text as the view would. */
+	const drawn = async (doc: string, kind: "TableWidget" | "CalloutWidget") => {
+		const { liveBlockField } = await import("../src/view/editor/cmLivePlugin");
+		const { liveCallbacksFacet } = await import("../src/view/editor/cmLiveShared");
+		const start = EditorState.create({ doc, selection: { anchor: doc.length }, extensions: [history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), liveBlockField] });
+		const widget = (state: EditorState) => {
+			let found: any = null;
+			state.field(liveBlockField).between(0, state.doc.length, (_from, _to, deco) => void (deco.spec.widget?.constructor.name === kind && (found ??= deco.spec.widget)));
+			return found;
+		};
+		const view: any = makeHeadlessView(start);
+		const dom: any = widget(start).toDOM(view);
+		const dispatch = view.dispatch.bind(view);
+		const events: unknown[] = [];
+		view.dispatch = (...specs: TransactionSpec[]) => (events.push(...specs.map((spec) => spec.userEvent)), dispatch(...specs), widget(view.state)?.updateDOM(dom, view));
+		return { view, dom, events, box: () => (globalThis as any).document.activeElement, text: () => view.state.doc.toString() as string };
+	};
+
+	test("in a table a match is chosen in its cell, and what is chosen there is where it stands in the text", async () => {
+		const doc = "words\n\n| A | B |\n| --- | --- |\n| one | **due** \\| or due |\n\nafter";
+		const { dom, box, text } = await drawn(doc, "TableWidget");
+		const last = doc.lastIndexOf("due |");
+		expect(dom.__liveTableFocus(last, { to: last + 3 })).toBe(true);
+		const cell = box();
+		expect(cell.value.slice(cell.selectionStart, cell.selectionEnd)).toBe("due");
+		expect(cell.selectionStart).toBe(cell.value.lastIndexOf("due"));
+		expect(dom.__liveTableChosen()).toEqual({ from: last, to: last + 3 });
+		cell.setSelectionRange(0, 7);
+		expect(dom.__liveTableChosen()).toEqual({ from: doc.indexOf("**due"), to: doc.indexOf("**due") + 7 });
+		// The line under the header is in no cell: nothing is chosen in the one beside it.
+		expect(dom.__liveTableFocus(doc.indexOf("---"), { to: doc.indexOf("---") + 3 })).toBe(true);
+		expect(box().selectionStart).toBe(box().selectionEnd);
+		expect(text()).toBe(doc);
+	});
+
+	test("in a callout a match is chosen in its title or its text, and what is chosen there is where it stands", async () => {
+		const doc = "> [!note] When due\n> one, due\n\nafter";
+		const { dom, box } = await drawn(doc, "CalloutWidget");
+		for (const at of [doc.indexOf("due"), doc.lastIndexOf("due")]) {
+			expect(dom.__liveCalloutFocus(at, { to: at + 3 })).toBe(true);
+			expect(box().value.slice(box().selectionStart, box().selectionEnd)).toBe("due");
+			expect(dom.__liveCalloutChosen()).toEqual({ from: at, to: at + 3 });
+		}
+		box().setSelectionRange(0, 3);
+		expect(dom.__liveCalloutChosen()).toEqual({ from: doc.indexOf("one"), to: doc.indexOf("one") + 3 });
+	});
+
+	test("a letter typed in a cell, a callout or its title is known as typed, so that Ctrl+Z takes back more than one", async () => {
+		const table = await drawn("| A |\n| --- |\n| one |\n\nafter", "TableWidget");
+		table.dom.__liveTableFocus(16, { to: 16 });
+		const callout = await drawn("> [!note] When\n> one\n\nafter", "CalloutWidget");
+		const write = (box: any, text: string, inputType?: string) => {
+			box.value = text;
+			box.dispatchEvent(Object.assign(new Event("input", { bubbles: true }), { inputType }));
+		};
+		write(table.box(), "one!", "insertText");
+		write(table.box(), "**one!**");
+		expect(table.events).toEqual(["input.table.typed", "input.table"]);
+		callout.dom.__liveCalloutFocus(17, { to: 17 });
+		write(callout.box(), "one!", "insertText");
+		write(callout.box(), "one! pasted", "insertFromPaste");
+		callout.dom.__liveCalloutFocus(11, { to: 11 });
+		write(callout.box(), "Whe", "deleteContentBackward");
+		expect(callout.events).toEqual(["input.callout.typed", "input.callout", "input.callout.typed"]);
+		expect(callout.text()).toBe("> [!note] Whe\n> one! pasted\n\nafter");
+	});
+
+	test("the caret in an empty line at a callout's end is in the callout still when the keyboard goes to the find box", async () => {
+		const doc = "> [!note] When due\n> a due\n\nafter words";
+		const { dom, box, text } = await drawn(doc, "CalloutWidget");
+		dom.__liveCalloutFocus(doc.indexOf("a due"), { to: doc.indexOf("a due") });
+		const body = box();
+		body.value = "a due\n\n";
+		body.setSelectionRange(7, 7);
+		body.dispatchEvent(new Event("input", { bubbles: true }));
+		expect(text()).toBe("> [!note] When due\n> a due\n>\n>\n\nafter words");
+		const end = "> [!note] When due\n> a due".length;
+		expect(dom.__liveCalloutChosen()).toEqual({ from: end, to: end });
+		expect(text()).toBe(doc);
 	});
 });

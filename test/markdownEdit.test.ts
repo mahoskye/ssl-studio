@@ -16,6 +16,7 @@ import {
 	linesWithoutTasks,
 	toggleCheckboxLines,
 	toggleInlineWrap,
+	undoStep,
 	withImageWidth,
 } from "../src/shared/markdownEdit";
 
@@ -114,6 +115,15 @@ describe("what is no task in a document", () => {
 		expect(made("a | b\n--- | ---\n1 | 2\n\nthis | that\n\n$$\nx = y\n$$\n$$z$$\n")).toEqual(["- [ ] this | that"]);
 		expect(made("Title\n=====\n\nSub\n--\n\n<!-- catalog\nmore -->\nwords <!-- why -->\n[1]: https://example.com\n[^2]: a note\n[x] y")).toEqual(["- [ ] Title", "- [ ] Sub", "- [ ] words <!-- why -->", "- [ ] [x] y"]);
 	});
+	test("code that begins on an item's own line ends where it ends, in a quote as well", () => {
+		expect(made("1. ```ssl\n   x := 1;\n   ```\n2. Run it\n\n- Tell the lab\n\nCall them")).toEqual(["2. [ ] Run it", "- [ ] Tell the lab", "- [ ] Call them"]);
+		expect(made("> 1. ```ssl\n>    x := 1;\n>    ```\n> 2. Run it\n\nCall them")).toEqual(["> 2. [ ] Run it", "- [ ] Call them"]);
+		expect(made("> > [!tip] Within\n> > words\n> > | a | b |\n> > | - | - |\n> after")).toEqual(["> > - [ ] words", "> - [ ] after"]);
+	});
+	test("a comment that is only named in code is none, and a name in brackets defines no link", () => {
+		expect(made("Begin with `<!--` here\none\nEnd with `-->` there")).toEqual(["- [ ] Begin with `<!--` here", "- [ ] one", "- [ ] End with `-->` there"]);
+		expect(made('[Ann]: check the limits\n[a]: <b c> "Title"\n[b]: https://example.com (why)')).toEqual(["- [ ] [Ann]: check the limits"]);
+	});
 	test("an empty line under the properties is no part of them", () => {
 		expect(["---\na: 1\n---\n\nwords", "```\nx\n```\n\nwords"].map((page) => linesWithoutTasks(page)(4))).toEqual([false, false]);
 	});
@@ -134,6 +144,36 @@ describe("the places of a callout's words", () => {
 		const places = calloutPlaces(["- > [!note] Title", "  > words"], "  ");
 		expect(places.at("- > [!note] Title\n  > ".length)).toEqual({ body: true, at: 0 });
 		expect(calloutPlaces(["> [!note]"]).from(false, 4)).toBe(9);
+	});
+});
+
+describe("one step of undo", () => {
+	/** How many steps a row of changes makes: each is the text before and after it, written whole as a box writes it. */
+	const steps = (texts: string[], wait = 100, kind: "box" | "other" = "box") => {
+		let last: Parameters<typeof undoStep>[0] = null;
+		let count = 0;
+		texts.slice(1).forEach((inserted, i) => {
+			const { step, joins } = undoStep(last, { from: 40, removed: texts[i]!, inserted, kind }, i * wait);
+			if (!joins) count++;
+			last = step;
+		});
+		return count;
+	};
+	test("a word typed in a table's cell or a callout is one, and so is one deleted from its end", () => {
+		expect(steps(["> due", "> due t", "> due to", "> due tod", "> due todd"])).toBe(1);
+		expect(steps(["> today", "> toda", "> tod", "> to"])).toBe(1);
+		// Typed, then deleted: two. After a while, elsewhere in the box, or not typed at all: each its own.
+		expect(steps(["a", "ab", "abc", "ab", "a"])).toBe(2);
+		expect(steps(["a", "ab", "abc"], 500)).toBe(2);
+		expect(steps(["one two", "one two!", "one! two!"])).toBe(2);
+		expect(steps(["a", "ab", "abc"], 100, "other")).toBe(2);
+	});
+	test("in the text itself the letters follow one another by their places", () => {
+		const first = undoStep(null, { from: 5, removed: "", inserted: "a", kind: "type" }, 0);
+		expect(first).toEqual({ joins: false, step: { kind: "type", at: 6, time: 0 } });
+		expect(undoStep(first.step, { from: 6, removed: "", inserted: "b", kind: "type" }, 100).joins).toBe(true);
+		expect(undoStep(first.step, { from: 9, removed: "", inserted: "b", kind: "type" }, 100).joins).toBe(false);
+		expect(undoStep({ kind: "del", at: 6, time: 0 }, { from: 5, removed: "b", inserted: "", kind: "del" }, 100).joins).toBe(true);
 	});
 });
 

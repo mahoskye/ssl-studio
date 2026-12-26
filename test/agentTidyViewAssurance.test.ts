@@ -6349,7 +6349,10 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 			if (method === "agent" && args[0] === "ask") return (asked.push([args[1]].flat()[0]), { sessionID: "s-cmd", outcome: "succeeded", text: "None." });
 			return null;
 		};
-		setState((s) => { s.workspace = makeWorkspace({ root: "/test/ws-command" }); });
+		// A snippet kept with the documents is in front: it is no example of the project's code.
+		const snippet = canonical("/test/ws-command/docs/knowledge/snippets/Kept.ssl");
+		documents.set(snippet, { path: snippet, model: createFakeModel("/* KEPT;\n:RETURN 2;\n", "ssl", makeUri("file", snippet)), savedVersion: 1 } as any);
+		setState((s) => { s.workspace = makeWorkspace({ root: "/test/ws-command" }); s.groups = [{ tabs: [snippet], active: snippet } as any]; s.activeGroup = 0; });
 		setAgent((s) => { s.status = { state: "ready", version: "2.6.7" } as any; s.models = [{ providerID: "ollama", id: "m", name: "M", local: true, tools: true, variants: [] }] as any; });
 		flush();
 		await askAbout("Follow it through.", false, false, { shown: "/ssl-review" });
@@ -6360,6 +6363,8 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 		expect(asked[0].text).toContain("no code that was not asked for");
 		// And how the project's own begin: what a new one is to look like.
 		expect(asked[0].text).toContain("src/Lots/Expiry.ssl begins so:\n```ssl\n/* EXPIRY - when a lot is over;");
+		documents.delete(snippet);
+		setState((s) => { s.groups = [{ tabs: [], active: null } as any]; });
 		const mine = snapshot(agent).entries.filter((e) => e.role === "user").at(-1)!;
 		expect(mine.text).toStartWith("/ssl-review");
 		expect(mine.text).not.toContain("Follow it through.");

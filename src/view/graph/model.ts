@@ -258,7 +258,13 @@ export function fromCallGraph(input: CallGraphIn, toPath: (uri: string) => strin
 		if (e.location) edge.sites.push({ path: toPath(e.location.uri), line: e.location.range.start.line, ...(e.target ? { as: e.target } : {}) });
 		edges.set(key, edge);
 	}
-	return { scripts: [...scriptsByPath.values()].sort((a, b) => a.path.localeCompare(b.path)), nodes, edges: [...edges.values()], topLevel: [...topLevel] };
+	// A target that is not in the project stands there for the calls to it: with the last of them left out it goes too.
+	const called = new Set([...edges.values()].map((edge) => edge.to));
+	const shown = nodes.filter((node) => node.kind !== "unresolved" || called.has(node.id));
+	const targets = scriptsByPath.get(UNRESOLVED);
+	if (targets) targets.procedures = targets.procedures.filter((each) => called.has(procId(UNRESOLVED, each.name)));
+	if (targets?.procedures.length === 0) scriptsByPath.delete(UNRESOLVED);
+	return { scripts: [...scriptsByPath.values()].sort((a, b) => a.path.localeCompare(b.path)), nodes: shown, edges: [...edges.values()], topLevel: [...topLevel] };
 }
 
 // --- Scripts folded to one node ------------------------------------------------

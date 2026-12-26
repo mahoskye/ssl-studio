@@ -16,7 +16,7 @@ import { linkLeads, withLinkFile } from "../../shared/docLinks";
 import { fenceAtLine, fenceFormatTarget } from "../../shared/fencedFormat";
 import { frontMatter, frontMatterInnerSpan, one } from "../../shared/frontMatter";
 import { tagSearchPattern } from "../../shared/tags";
-import { buildCalloutBlock, documentHeadings, findHeadingLine, withImageWidth } from "../../shared/markdownEdit";
+import { buildCalloutBlock, documentHeadings, findHeadingLine, undoStep, withImageWidth, type UndoStep } from "../../shared/markdownEdit";
 import type { TableAlign } from "../../shared/markdownTables";
 import { docByName, namedLink } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
@@ -1355,29 +1355,21 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	};
 
 	// --- Sync CM6 Transaction -> Monaco ITextModel (CRLF-safe, typing-coalesced undo) ---
-	let lastSyncKind = "";
-	let lastSyncAt = 0;
-	let lastSyncPos = -1;
+	let lastStep: UndoStep | null = null;
 	const resetSyncCoalesce = () => {
-		lastSyncKind = "";
-		lastSyncAt = 0;
-		lastSyncPos = -1;
+		lastStep = null;
 	};
 	const pushTransactionToModel = (tr: Transaction) => {
 		if (!model || !tr.docChanged || syncingFromModel || isReadOnlyFile()) return;
 		const startDoc = tr.startState.doc;
 		const edits: monaco.editor.IIdentifiedSingleEditOperation[] = [];
-		let firstFromA = -1;
-		let firstToA = -1;
-		let firstInsertLen = 0;
+		let first = { from: -1, removed: "", inserted: "" };
 		tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
 			const sLine = startDoc.lineAt(fromA);
 			const eLine = startDoc.lineAt(toA);
 			const insertedText = inserted.toString();
 			if (edits.length === 0) {
-				firstFromA = fromA;
-				firstToA = toA;
-				firstInsertLen = insertedText.length;
+				first = { from: fromA, removed: startDoc.sliceString(fromA, toA), inserted: insertedText };
 			}
 			edits.push({
 				range: new monaco.Range(sLine.number, fromA - sLine.from + 1, eLine.number, toA - eLine.from + 1),
@@ -1386,21 +1378,15 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			});
 		});
 		if (!edits.length) return;
-		const now = Date.now();
-		const kind = tr.isUserEvent("input.type") ? "type" : tr.isUserEvent("delete.backward") ? "del" : "other";
-		const contiguous =
-			edits.length === 1 &&
-			((kind === "type" && firstFromA === lastSyncPos && firstToA === firstFromA) ||
-				(kind === "del" && firstToA === lastSyncPos && firstInsertLen === 0));
-		const coalesce = (kind === "type" || kind === "del") && kind === lastSyncKind && contiguous && now - lastSyncAt < 450;
-		lastSyncKind = kind;
-		lastSyncAt = now;
-		lastSyncPos = edits.length === 1 ? firstFromA + firstInsertLen : -1;
+		const typed = tr.isUserEvent("input.type") ? "type" : tr.isUserEvent("delete.backward") ? "del" : tr.isUserEvent("input.table.typed") || tr.isUserEvent("input.callout.typed") ? "box" : "other";
+		const { step, joins } = undoStep(lastStep, { ...first, kind: typed }, Date.now());
+		const alone = edits.length === 1;
+		lastStep = { ...step, at: alone ? step.at : -1 };
 		syncingFromCm = true;
 		try {
-			if (!coalesce) model.pushStackElement();
+			if (!joins || !alone) model.pushStackElement();
 			model.pushEditOperations([], edits, () => null);
-			if (kind === "other") model.pushStackElement();
+			if (step.kind === "other") model.pushStackElement();
 			setText(model.getValue());
 		} finally {
 			syncingFromCm = false;

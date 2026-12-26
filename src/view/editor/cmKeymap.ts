@@ -139,11 +139,14 @@ const boxInUse = () => {
 	return (box instanceof HTMLTextAreaElement || box instanceof HTMLInputElement) && box.matches(BOXES) ? box : null;
 };
 
-/** Opens the box of a drawn table or callout that the selection is in, with what is selected chosen in it. */
-function intoTheBox(view: EditorView) {
+/**
+ * Opens the box of a drawn table or callout that the selection is in, with what is selected chosen in it. While the find
+ * bar is open the match is shown in the text itself, and only a find that found nothing goes back (`barOpen`).
+ */
+function intoTheBox(view: EditorView, barOpen = false) {
 	const { from, to } = view.state.selection.main;
 	queueMicrotask(() => {
-		if (!view.dom.isConnected || !view.dom.contains(document.activeElement) || searchPanelOpen(view.state) || !focusLiveWidgetAt(view, from, { to })) return;
+		if (!view.dom.isConnected || !view.dom.contains(document.activeElement) || searchPanelOpen(view.state) !== barOpen || !focusLiveWidgetAt(view, from, { to })) return;
 		const box = boxInUse();
 		if (box) endedIn.set(view, { box, value: box.value, from: box.selectionStart, to: box.selectionEnd, match: view.state.selection.main });
 	});
@@ -188,30 +191,41 @@ export const cmSearchTop: Extension = [
 	boxKeys,
 ];
 
-/** Goes from such a box into the text, with the words that were chosen in it chosen there; from the table or callout itself to its beginning. */
+/** Goes from such a box into the text, with the words that were chosen in it chosen there. */
 export function leaveTheBox(view: EditorView) {
 	const card = cardInUse();
-	if (!card) return;
 	const box = boxInUse();
+	if (!card || !box) return;
 	const was = endedIn.get(view);
 	const { main } = view.state.selection;
 	// Nothing was done in it since a search ended there: the match itself is gone on from. The box may not hold it (a
 	// `[!note]`, the line under a table's header), and the same match was found for ever.
-	const untouched = was && was.box === box && was.value === box.value && was.from === box.selectionStart && was.to === box.selectionEnd && was.match.eq(main);
-	const start = box ? null : view.posAtDOM(card);
-	const chosen = start !== null ? { from: start, to: start } : untouched ? main : (card.__liveTableChosen?.() ?? card.__liveCalloutChosen?.() ?? main);
+	const untouched = was?.box === box && was.value === box.value && was.from === box.selectionStart && was.to === box.selectionEnd && was.match.eq(main);
+	const chosen = untouched ? main : (card.__liveTableChosen?.() ?? card.__liveCalloutChosen?.() ?? main);
 	// What was typed in the box is written into the text as the box is left, without empty lines at its end.
 	view.focus();
 	const { length } = view.state.doc;
 	view.dispatch({ selection: { anchor: Math.min(chosen.from, length), head: Math.min(chosen.to, length) } });
 }
 
-/** Runs a command that finds, begun in such a box. Where there is nothing to be found the keyboard goes back into the box. */
+/**
+ * Runs a command that finds, begun in such a box. Where there is nothing to be found the keyboard goes back into the box,
+ * and where it is on the table itself, with several cells marked, it stays there, with them marked.
+ */
 function fromTheBox(view: EditorView, run: Command): boolean {
+	const card = cardInUse();
+	if (card && !boxInUse()) {
+		const { selection } = view.state;
+		view.dispatch({ selection: { anchor: view.posAtDOM(card) } });
+		const done = run(view);
+		if (!done) view.dispatch({ selection });
+		else if (cardInUse() === card) view.focus();
+		return done;
+	}
 	leaveTheBox(view);
 	const done = run(view);
 	// Left in the text of a drawn table, what is chosen there is out of sight, and the next letter replaced it.
-	if (!done && !searchPanelOpen(view.state)) intoTheBox(view);
+	if (!done) intoTheBox(view, searchPanelOpen(view.state));
 	return done;
 }
 

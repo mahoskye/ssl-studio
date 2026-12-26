@@ -32,6 +32,7 @@ import {
 	followRenderedAnchor,
 	historyFallbackFacet,
 	hoverTargetForAnchor,
+	isTyping,
 	liveCallbacksFacet,
 	renderInlineHtml,
 	setRawEditBlockEffect,
@@ -424,7 +425,7 @@ export class CalloutWidget extends WidgetType {
 
 		// The block as this card last wrote it with the body's last empty line kept (see calloutCommitText).
 		let typedBlock: string | null = null;
-		const commitCallout = (patch: { type?: string; title?: string; fold?: "+" | "-" | null; body?: string; keepEmptyBodyLine?: boolean }) => {
+		const commitCallout = (patch: { type?: string; title?: string; fold?: "+" | "-" | null; body?: string; keepEmptyBodyLine?: boolean; typed?: boolean }) => {
 			const nextType = patch.type ?? ctrl.parsed.spec.type;
 			const nextTitle = patch.title ?? (document.activeElement === titleInput ? titleInput.value : ctrl.parsed.title);
 			const nextFold = patch.fold !== undefined ? patch.fold : ctrl.parsed.fold;
@@ -447,7 +448,7 @@ export class CalloutWidget extends WidgetType {
 			try {
 				ctrl.view.dispatch({
 					changes: { from: curFrom, to: curTo, insert: serialized },
-					userEvent: "input.callout",
+					userEvent: patch.typed ? "input.callout.typed" : "input.callout",
 				});
 			} finally {
 				ctrl.selfDispatching = false;
@@ -655,9 +656,9 @@ export class CalloutWidget extends WidgetType {
 				}
 			});
 
-			ta.addEventListener("input", () => {
+			ta.addEventListener("input", (e) => {
 				fitTextarea(ta);
-				commitCallout({ body: ta.value, keepEmptyBodyLine: true });
+				commitCallout({ body: ta.value, keepEmptyBodyLine: true, typed: isTyping(e) });
 				completer.update();
 			});
 
@@ -954,8 +955,12 @@ export class CalloutWidget extends WidgetType {
 			const body = document.activeElement === ctrl.bodyTextarea;
 			const box = body ? ctrl.bodyTextarea : document.activeElement === titleInput ? titleInput : null;
 			if (!box) return null;
+			const { selectionStart, selectionEnd } = box;
+			// As it is written when the callout is left, without empty lines at its end: a place in one of those would be
+			// in what stands below the callout.
+			if (body) commitCallout({ body: box.value, keepEmptyBodyLine: false });
 			const of = places();
-			return { from: ctrl.from + of.from(body, box.selectionStart ?? 0), to: ctrl.from + of.from(body, box.selectionEnd ?? 0) };
+			return { from: ctrl.from + of.from(body, selectionStart ?? 0), to: ctrl.from + of.from(body, selectionEnd ?? 0) };
 		};
 
 		// --- Header interactions ---
@@ -979,8 +984,8 @@ export class CalloutWidget extends WidgetType {
 		});
 
 		titleInput.addEventListener("mousedown", (e) => e.stopPropagation());
-		titleInput.addEventListener("input", () => {
-			commitCallout({ title: titleInput.value, keepEmptyBodyLine: true });
+		titleInput.addEventListener("input", (e) => {
+			commitCallout({ title: titleInput.value, keepEmptyBodyLine: true, typed: isTyping(e) });
 		});
 		titleInput.addEventListener("keydown", (e) => {
 			if (e.isComposing || e.keyCode === 229) return;
