@@ -6613,10 +6613,6 @@ export async function renameTagAcrossWorkspace(oldTag: string): Promise<void> {
 /** Sets (or clears) the persisted workspace-level active ticket coordinating Agent, Git, Search, Docs, Graph & Explorer. */
 export async function setActiveTicket(key: string | null): Promise<void> {
 	if (!state.workspace) return;
-	if (isWorkspaceSettingsReadOnly()) {
-		notify("Cannot change the active ticket because workspace settings are read-only.", "error");
-		return;
-	}
 	const startRoot = state.workspace.root;
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();

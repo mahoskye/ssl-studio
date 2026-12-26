@@ -441,7 +441,7 @@ export type Settings = {
 	csvTable?: CsvTableConfig;
 	/** SQL dialect used when formatting standalone .sql files (default "tsql" for SQL Server STARLIMS). */
 	sqlDialect?: SqlDialect;
-	/** Active focused ticket key (persisted per workspace) coordinating Agent, Git, Search, Docs, Graph & Explorer. */
+	/** Active focused ticket key (kept for each workspace with the app's own files, in no settings file) coordinating Agent, Git, Search, Docs, Graph & Explorer. */
 	activeTicket?: string;
 };
 

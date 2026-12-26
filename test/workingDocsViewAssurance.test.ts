@@ -539,8 +539,8 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		}
 	});
 
-	test("B6 [REQ-08][ERR-02]: setActiveTicket refuses RO workspace settings and does NOT toast success if saveSetting fails", async () => {
-		// Case 1: read-only workspace settings -> rejects before calling saveSetting
+	test("B6 [REQ-08][ERR-02]: setActiveTicket needs no writable workspace settings (ADR 0087) and does NOT toast success if saveSetting fails", async () => {
+		// Case 1: a folder that is only read -> the ticket is kept outside of it, so it is set there too
 		resetViewState({ readOnly: true });
 		let rpcCalls = 0;
 		await withMockBackend(
@@ -552,9 +552,9 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				await viewDocs.setActiveTicket("LIMS-10");
 			},
 		);
-		expect(rpcCalls).toBe(0);
-		expect(state.messages.some((n) => n.text.includes("Active ticket set to"))).toBe(false);
-		expect(state.messages.some((n) => n.kind === "error")).toBe(true);
+		expect(rpcCalls).toBe(1);
+		expect(state.messages.some((n) => n.text.includes("Active ticket set to"))).toBe(true);
+		expect(state.messages.some((n) => n.kind === "error")).toBe(false);
 
 		// Case 2: writable workspace, but backend.saveSettings throws -> must NOT fire success toast
 		resetViewState({ readOnly: false });

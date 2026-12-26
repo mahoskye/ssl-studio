@@ -242,6 +242,39 @@ describe("Layered Settings, Security Boundaries & Atomicity [REQ-01][REQ-06][CTR
 		expect(stripUserOnly(dirtyObj)).toEqual({ fontSize: 16 });
 	});
 
+	test("[REQ-01] the ticket somebody works on is kept for each folder outside of it, and goes from a settings file that is written", async () => {
+		await withSandbox(async ({ wsA, wsB }) => {
+			const file = join(wsA, ".ssl-studio", "settings.json");
+			mkdirSync(join(wsA, ".ssl-studio"), { recursive: true });
+			writeFileSync(file, JSON.stringify({ activeTicket: "MET-1", fontSize: 15 }));
+			const before = readFileSync(file, "utf8");
+			let root: string | null = wsA;
+			let readOnly = false;
+			const store = new SettingsStore({ primaryRoot: () => root, isReadOnly: () => readOnly });
+			// What a colleague had committed there is not the ticket worked on here.
+			const loaded = await store.load();
+			expect(loaded.effective.activeTicket).toBeUndefined();
+			expect(loaded.workspace.activeTicket).toBeUndefined();
+			expect((await store.save("workspace", { activeTicket: "MET-2" })).activeTicket).toBe("MET-2");
+			expect(readFileSync(file, "utf8")).toBe(before);
+			// Another window, or the app started again.
+			expect((await new SettingsStore(() => wsA).load()).effective.activeTicket).toBe("MET-2");
+			root = wsB;
+			expect((await store.load()).effective.activeTicket).toBeUndefined();
+			root = wsA;
+			// A folder that is only read has one too.
+			readOnly = true;
+			expect((await store.save("workspace", { activeTicket: "MET-3" })).activeTicket).toBe("MET-3");
+			readOnly = false;
+			// The old key goes with the next setting that is written.
+			expect((await store.save("workspace", { fontSize: 16 })).activeTicket).toBe("MET-3");
+			expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ fontSize: 16 });
+			await store.writeFile("workspace", '{"fontSize":17,"activeTicket":"MET-9"}');
+			expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ fontSize: 17 });
+			expect((await store.save("workspace", { activeTicket: null })).activeTicket).toBeUndefined();
+		});
+	});
+
 	test("[REQ-06][CTR-03][CTR-04][ERR-01][ERR-02][ERR-03] SettingsStore readFile/writeFile, corrupt preservation, atomicWrite perms, and symlink confinement", async () => {
 		await withSandbox(async ({ box, config, wsA }) => {
 			const store = new SettingsStore(() => wsA);
