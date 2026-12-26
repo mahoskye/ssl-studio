@@ -87,7 +87,7 @@ describe("a project's folders on disk", () => {
 	test("set up, each new folder starts as its catalog and none as a README", async () => {
 		const root = fresh("folders-setup");
 		const wrote = await setupProject(root);
-		for (const folder of ["docs", "schema", "tests", "src"]) expect(wrote).toContain(join(folder, "INDEX.md"));
+		for (const folder of ["docs", "schema", "tests", "src"]) expect(wrote).toContain(`${folder}/INDEX.md`);
 		// The project's own README and AGENTS are still written: they are the project's, not a folder's.
 		expect(wrote.filter((path) => /README\.md$/.test(path))).toEqual(["README.md"]);
 		// Said so as to be true of any project: one that keeps no catalog for a folder is not told it has one.
