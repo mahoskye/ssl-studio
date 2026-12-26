@@ -444,7 +444,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		if (workspace?.findOwner(full)) throw new Error(`${path} is inside an open folder.`);
 		// A link out there may lead in here, past what an open folder does not allow.
 		const real = await leadsTo(full);
-		if (workspace?.findOwner(real)) throw new Error(`${path} leads into an open folder, to ${real}. Save it there by that name.`);
+		const here = workspace?.nameHere(real);
+		if (here) throw new Error(`${path} leads into an open folder, to ${here}. Save it there by that name.`);
 		if (hasDotGitSegment(full) || hasDotGitSegment(real)) throw new Error("Nothing is written into Git's own folder (.git).");
 		return full;
 	};
@@ -1433,7 +1434,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			// A link in an open folder that leads out of it: nothing is saved through it, and the dialog has to say so.
 			if (workspace && !workspace.closed && !workspace.findOwner(found.path)) {
 				const real = await leadsTo(found.path);
-				if (workspace.toWorkspace().folders?.some((folder) => isInside(folder.path, found.path)) && !workspace.findOwner(real)) found.leads = real;
+				if (workspace.toWorkspace().folders?.some((folder) => isInside(folder.path, found.path)) && !workspace.nameHere(real)) found.leads = real;
 			}
 			return found;
 		},

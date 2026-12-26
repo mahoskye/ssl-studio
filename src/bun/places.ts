@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, chmod, mkdir, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, posix, resolve, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import type { Browsed, BrowseEntry, BrowsePlace } from "../shared/protocol";
 import { heldElsewhere, heldError, heldNote, saveReplacing } from "./atomic";
 
@@ -83,12 +83,18 @@ export async function browse(dir: string | undefined, home = homedir(), platform
 
 /**
  * A path in the capitals the disk has it in: Windows and macOS find a file whatever the capitals, and one opened by two
- * spellings is two files to everything that goes by the path. One that leads through a link is left as it was asked for.
+ * spellings is two files to everything that goes by the path. A link on the way, and a folder that Windows has a short
+ * name for too (C:\Users\RUNNER~1), stay as they were asked for.
  */
 async function asNamed(at: string): Promise<string> {
-	const real = await realpath(at).catch(() => at);
-	return real.toLowerCase() === at.toLowerCase() ? real : at;
+	const [dir, name] = [dirname(at), basename(at)];
+	const real = await realpath(at).catch(() => null);
+	if (dir === at) return real && alike(real, at) ? real : at;
+	const above = await asNamed(dir);
+	const own = real !== null && alike(basename(real), name) && alike(dirname(real), await realpath(dir).catch(() => ""));
+	return join(above, own ? basename(real) : name);
 }
+const alike = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
 const listed = (all: BrowseEntry[]): Pick<Browsed, "entries" | "more"> => ({ entries: all.slice(0, MOST), more: Math.max(0, all.length - MOST) });
 
@@ -165,15 +171,17 @@ export async function writeOutside(path: string, data: string | Uint8Array, repl
 	}
 	const folder = paths.dirname(target);
 	const temp = paths.join(folder, `.${randomUUID()}.tmp`);
+	// The folder by the name it was asked for, unless a link leads to another one.
+	const shown = async () => ((await leadsTo(paths.dirname(path)).catch(() => "")) === folder ? paths.dirname(path) : folder);
 	try {
 		await mkdir(folder, { recursive: true })
 			.then(() => writeFile(temp, data, { flag: "wx" }))
-			.catch((e) => {
-				throw NOT_ALLOWED.has(e?.code) ? heldError(`${name} was not saved: you are not allowed to make files in ${folder}.`, e) : e;
+			.catch(async (e) => {
+				throw NOT_ALLOWED.has(e?.code) ? heldError(`${name} was not saved: you are not allowed to make files in ${await shown()}.`, e) : e;
 			});
 		if (old) await chmod(temp, old.mode & 0o7777).catch(() => {});
-		await saveReplacing(temp, target).catch((e) => {
-			throw old && heldElsewhere(e) ? heldError(heldNote(name, "saved"), e) : NOT_ALLOWED.has(e?.code) ? heldError(`${name} was not saved: you are not allowed to change ${folder}.`, e) : e;
+		await saveReplacing(temp, target).catch(async (e) => {
+			throw old && heldElsewhere(e) ? heldError(heldNote(name, "saved"), e) : NOT_ALLOWED.has(e?.code) ? heldError(`${name} was not saved: you are not allowed to change ${await shown()}.`, e) : e;
 		});
 	} finally {
 		await rm(temp, { force: true }).catch(() => {});

@@ -4,7 +4,7 @@
 // .ssl-workspace / .code-workspace JSONC persistence.
 import { cpSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { cp, rm } from "node:fs/promises";
-import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Entry, FileText, SearchHit, SearchScan, Settings, Workspace, WorkspaceFolder } from "../shared/protocol";
 import type { OpenText, SearchOptions } from "../shared/searchPattern";
 import {
@@ -263,6 +263,15 @@ export class WorkspaceCollection {
 			}
 		}
 		return best;
+	}
+
+	/**
+	 * A real path, as the open folder it is in is named here; null when it is in none. A folder opened through a link, or by
+	 * the short name Windows has for it, is not found by its real path.
+	 */
+	nameHere(real: string): string | null {
+		const owner = this._folders.filter((folder) => isPathInsideRoot(folder.realRoot, real, false)).toSorted((a, b) => b.realRoot.length - a.realRoot.length)[0];
+		return owner ? join(owner.path, relative(owner.realRoot, real)) : null;
 	}
 
 	ownerOf(targetPath: string): ManagedWorkspaceFolder {

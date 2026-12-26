@@ -96,6 +96,16 @@ describe("what the disk holds", () => {
 		expect(shouted.path).toBe(shouted.there ? join(project, "docs") : join(project, "DOCS"));
 		expect(file.there ? file.file : "Plan.md").toBe("Plan.md");
 		expect(shouted.there).toBe(existsSync(join(project, "DOCS")));
+		// Behind a link too, which keeps the name it was asked for by, and what is not there yet is in a folder that is.
+		symlinkSync(project, join(base, "Way"), "junction");
+		const there = shouted.there ? "docs" : "DOCS";
+		expect((await browse(join(base, "Way", "DOCS"))).path).toBe(join(base, "Way", there));
+		expect((await browse(join(project, "DOCS", "New"))).path).toBe(join(project, there, "New"));
+		mkdirSync(join(base, "far", "WAY"), { recursive: true });
+		symlinkSync(join(base, "far", "WAY"), join(base, "far", "x"), "junction");
+		expect((await browse(join(base, "far", "x"))).path).toBe(join(base, "far", "x"));
+		rmSync(join(base, "Way"));
+		rmSync(join(base, "far"), { recursive: true });
 	});
 
 	test("a person without a desktop folder of their own has no second Home", async () => {
@@ -116,8 +126,8 @@ describe("what the disk holds", () => {
 });
 
 const host = (extra: Partial<Host> = {}): Host => ({ app: "test", kind: "app", emit: () => {}, pick: async () => null, trash: async () => {}, quit: () => {}, ...extra }) as Host;
-async function on(extra: Partial<Host>, work: (api: ReturnType<typeof createBackend>["api"]) => Promise<void>) {
-	const backend = createBackend(host(extra), project);
+async function on(extra: Partial<Host>, work: (api: ReturnType<typeof createBackend>["api"]) => Promise<void>, folder = project) {
+	const backend = createBackend(host(extra), folder);
 	await backend.ready;
 	try {
 		await work(backend.api);
@@ -191,6 +201,23 @@ describe("what may be written outside the open folders", () => {
 		});
 		for (const link of [soon, join(beside, "a"), join(beside, "b"), join(beside, "in")]) rmSync(link);
 		rmSync(later, { recursive: true });
+	});
+
+	test("an open folder is known by its real name as well: one that was opened through a link, or by a short name", async () => {
+		const [lab, into] = [join(base, "the lab"), join(beside, "docs of it")];
+		symlinkSync(project, lab, "junction");
+		symlinkSync(join(project, "docs"), into, "junction");
+		await on(
+			{},
+			async (api) => {
+				for (const way of [join(into, "x.csv"), join(project, "docs", "x.csv")]) await expect(api.writeOutside(way, "x")).rejects.toThrow(`leads into an open folder, to ${join(lab, "docs", "x.csv")}. Save it there by that name.`);
+				expect(existsSync(join(project, "docs", "x.csv"))).toBe(false);
+				await api.writeOutside(join(beside, "x.csv"), "x");
+				expect(readFileSync(join(beside, "x.csv"), "utf8")).toBe("x");
+			},
+			lab,
+		);
+		for (const path of [lab, into, join(beside, "x.csv")]) rmSync(path);
 	});
 
 	test("what is written over there keeps its permissions and its other names, and stays when it is read-only", async () => {
