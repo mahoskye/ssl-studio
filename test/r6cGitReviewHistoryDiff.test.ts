@@ -367,7 +367,9 @@ describe("Round 6B frontend repair regression guards", () => {
 		expect(src).toContain("if (file.from && (!root || isInside(root, file.from))) add(file.from)");
 		expect(src).toContain("statusRoot = undefined;");
 		expect(src).toContain("if (statusRoot !== root) setStatus(undefined);");
-		expect(src).toContain("if (open?.binary) return notify");
+		// The reason there is nothing to compare is given back, and said where the change was asked for.
+		expect(src).toContain("if (open?.binary) return `${name} is not text");
+		expect(src).toContain('if (typeof shown === "string") return notify(shown);');
 		expect(src).toContain("const req = ++showingChange");
 		expect(src).toContain("await revert(canon)");
 		expect(src).toContain("historyChanged.fire(canon)");
