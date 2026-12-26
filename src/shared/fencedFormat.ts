@@ -117,6 +117,25 @@ function asWritten(lines: readonly string[], { linePrefix, quoteDepth, quotePref
 	return linePrefix;
 }
 
+/**
+ * What is written so far of the language of a block of code, with the cursor behind it on the line that begins the
+ * block. `null` elsewhere: marks that close a block look the same, and a language put behind them opens it again.
+ */
+export function langBeingWritten(text: string, at: number): string | null {
+	const from = text.lastIndexOf("\n", at - 1) + 1;
+	const end = text.indexOf("\n", at);
+	const typed = /(?:`{3,}|~{3,})([A-Za-z0-9_+-]*)$/.exec(text.slice(from, at))?.[1];
+	if (typed === undefined || text.slice(at, end < 0 ? undefined : end).trim()) return null;
+	const line = text.slice(0, from).split("\n").length;
+	return findMarkdownCodeFences(text).some((fence) => fence.openLine === line) ? typed : null;
+}
+
+/** What a line of code in a quote begins with, for a line (from 1) that is one. `null` for the marks round it, and outside of quotes. */
+export function codeLineInQuote(text: string, line: number): string | null {
+	const block = findMarkdownCodeFences(text).find((fence) => fence.openLine < line && line <= (fence.closeLine ?? fence.bodyEndLine));
+	return block && block.closeLine !== line && block.linePrefix.trimStart().startsWith(">") ? block.linePrefix : null;
+}
+
 /** Finds every fenced code block in a Markdown document, skipping YAML frontmatter. */
 export function findMarkdownCodeFences(text: string): MarkdownCodeFence[] {
 	const lines = scanLines(text);

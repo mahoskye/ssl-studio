@@ -755,6 +755,9 @@ export function EditorGroup(props: { index: number }) {
 				wordBasedSuggestions: "matchingDocuments",
 				// A name typed in full is written: Enter after it begins the next line.
 				acceptSuggestionOnEnter: "smart",
+				// No list of words while prose is written, as in VS Code: Enter took one in place of what was typed. Links,
+				// tags and languages come with the signs they begin with.
+				quickSuggestions: isMarkdown(path) ? false : { other: true, comments: false, strings: false },
 				stickyScroll: { enabled: true },
 				wrappingStrategy: "simple",
 				padding: { top: 0, bottom: 0 },
@@ -970,6 +973,11 @@ export function EditorGroup(props: { index: number }) {
 		bands[(bands.indexOf(document.activeElement as HTMLElement) + (e.key === "ArrowDown" ? 1 : -1) + bands.length) % bands.length]?.focus();
 	};
 	let section!: HTMLElement;
+	/** The pane that is pressed in is the one the window's commands are for. */
+	const takeOver = () =>
+		setState((s) => {
+			s.activeGroup = props.index;
+		});
 	/** Where the dragged tab would land in this group if it were let go over `before`. */
 	const markDrop = (index: number, before: string | null) => {
 		if (!dragged) return;
@@ -1182,7 +1190,12 @@ export function EditorGroup(props: { index: number }) {
 
 	return (
 		<section
-			ref={section}
+			ref={(el) => {
+				section = el;
+				// Heard before what is pressed hears it: a table's cell and a callout keep the press to themselves, and Ctrl+S
+				// went to the file in the other pane.
+				el.addEventListener("mousedown", takeOver, true);
+			}}
 			class={[
 				"group",
 				{
@@ -1191,11 +1204,6 @@ export function EditorGroup(props: { index: number }) {
 					"first-tab-active": Boolean(groupTabs().length && groupTabs()[0] === active()),
 				},
 			]}
-			onMouseDown={() =>
-				setState((s) => {
-					s.activeGroup = props.index;
-				})
-			}
 		>
 			<Show when={groupTabs().length > 0}>
 				<div class="tabs-row">

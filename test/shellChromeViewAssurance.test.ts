@@ -1710,10 +1710,13 @@ describe("Toasts, Hidden MenuBar, MRU Tabs, Filter Funnel, Key Resolution & Erro
 		try {
 			await runInBox(new MockTextAreaElement("cm-tbl-cell-input") as any, "undo");
 			await runInBox(new MockInputElement("cm-callout-title-input") as any, "redo");
+			// The list of commands gives the keyboard back to the cell it was opened from. It is not taken to the text first.
+			const { editorCommands } = await import("../src/view/commands");
+			editorCommands().find((command) => command.id.endsWith("editor.action.commentLine"))!.run();
 		} finally {
 			registerLiveEditor(state.activeGroup, undefined);
 		}
-		expect(ran).toEqual(["undo", "redo"]);
+		expect(ran).toEqual(["undo", "redo", "editor.action.commentLine"]);
 		const origClip = (globalThis as any).navigator.clipboard;
 		(globalThis as any).navigator.clipboard = { readText: () => Promise.reject(new Error("denied")) };
 		try {
@@ -2032,6 +2035,53 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 				}
 			},
 		);
+	});
+
+	test("[REQ-09] a dialog that is opened with the keyboard on the menu bar gives it back to what the bar had it from", () => {
+		const g = globalThis as any;
+		const was = g.document.activeElement;
+		const [barEl, cell] = [new MockElement("div", "menubar-menus"), new MockElement("textarea", "cm-tbl-cell-input")];
+		const name = barEl.appendChild(new MockElement("button", "menubar-name"));
+		let fallbacks = 0;
+		setFocusFallback(() => void fallbacks++);
+		let bar: any = null;
+		const find = (node: any): void => {
+			if (Array.isArray(node)) return node.forEach(find);
+			if (!node || typeof node !== "object") return;
+			if (node.props?.class === "menubar-menus") bar = node.props;
+			find(node.props?.children);
+		};
+		g.__sslCaptureJsx = true;
+		const disposeBar = createRoot((d) => (find(MenuBar()), d));
+		delete g.__sslCaptureJsx;
+		flush();
+		const pick = () => {
+			const dispose = createRoot((d) => (Modal({ class: "quickpick", top: true, asked: true, label: "All commands", onClose: () => {}, children: null }), d));
+			flush();
+			g.document.activeElement = null;
+			dispose();
+			flush();
+			return g.document.activeElement;
+		};
+		try {
+			bar.ref(barEl);
+			// From a table's cell to the bar, as a click on "Edit" and Escape leave it, and from there the list of commands.
+			g.document.activeElement = name;
+			bar.onFocusIn({ relatedTarget: cell });
+			expect(pick()).toBe(cell);
+			expect(fallbacks).toBe(0);
+			// Opened from the cell itself it is as it was; and what the bar had from nothing goes to the editor.
+			g.document.activeElement = cell;
+			expect(pick()).toBe(cell);
+			g.document.activeElement = name;
+			bar.onFocusOut({ relatedTarget: null });
+			pick();
+			expect(fallbacks).toBe(1);
+		} finally {
+			disposeBar();
+			setFocusFallback(() => {});
+			g.document.activeElement = was;
+		}
 	});
 
 	test("[REQ-06][REQ-07][ERR-03] C3-5: open MenuBar dropdowns and async <Menu> popups close on workspace reset and ignore stale async loads", async () => {

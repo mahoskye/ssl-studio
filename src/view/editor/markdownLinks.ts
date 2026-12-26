@@ -8,9 +8,9 @@
 import { fenced } from "../../shared/catalog";
 import { fileLinks, hrefWritten, linkBeingWritten, linkLeads } from "../../shared/docLinks";
 import { headingAnchor } from "../../shared/docTables";
+import { langBeingWritten } from "../../shared/fencedFormat";
 import { frontMatter } from "../../shared/frontMatter";
 import { CALLOUT_PRESETS, CALLOUT_SPECS, documentHeadings, findHeadingLine } from "../../shared/markdownEdit";
-import { unclosedFenceIn } from "../../shared/markdownFences";
 import { buildDocNameIndex, docByName, lookupInIndex, nameBeingWritten, nameChoices, namedLink, namePlaces } from "../../shared/namedLinks";
 import { baseName, relativeTo } from "../../shared/paths";
 import { isCatalog } from "../../shared/projectDocs";
@@ -44,7 +44,6 @@ export const SOURCE_FENCE_LANGS: readonly [string, string][] = [
 ];
 
 export type SourceCompletionKind =
-	| { kind: "fence"; typed: string }
 	| { kind: "callout"; typed: string; restLen: number; hasClose: boolean }
 	| { kind: "embed"; typed: string; restLen: number; closed: boolean }
 	| { kind: "wiki-heading"; docName: string; typed: string; restLen: number; closed: boolean }
@@ -56,28 +55,14 @@ function insideBackticks(lineBefore: string): boolean {
 	return (lineBefore.match(/`/g)?.length ?? 0) % 2 === 1;
 }
 
-/** True when prior lines before the current line leave an unclosed code fence open (CommonMark §4.5). */
-export function hasUnclosedPriorFence(textBeforeLine: string): boolean {
-	if (!textBeforeLine) return false;
-	return unclosedFenceIn(textBeforeLine) !== null;
-}
-
 /**
  * Pure classifier for Monaco Source-mode Markdown completions (parity with CM6 Live):
- * detects ```` ```lang ````, `> [!callout`, `![[embed`, `[[doc#heading`, `[[doc`, `](path`, and `#tag`.
+ * detects `> [!callout`, `![[embed`, `[[doc#heading`, `[[doc`, `](path`, and `#tag`.
  */
 export function classifySourceCompletion(
 	before: string,
 	after: string,
-	inOpenFence = false,
 ): SourceCompletionKind | null {
-	// 0. Opening fenced code block language: ```<lang>
-	const fenceOpen = /^[ \t]{0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)$/.exec(before);
-	if (fenceOpen && after.trim() === "" && !inOpenFence) {
-		return { kind: "fence", typed: fenceOpen[2]! };
-	}
-	if (inOpenFence) return null;
-
 	// 1. Obsidian callout type: `> [!` or `>[!`
 	const callout = /^[ \t]{0,3}>[ \t]*\[!([A-Za-z0-9_-]*)$/.exec(before);
 	if (callout) {
@@ -569,15 +554,10 @@ export function registerMarkdownLinks() {
 			const after = line.slice(position.column - 1);
 			const fullText = model.getValue();
 			const offset = model.getOffsetAt(position);
-			const lineStartOffset = offset - (position.column - 1);
-			const inOpenFence = hasUnclosedPriorFence(fullText.slice(0, lineStartOffset));
-
-			const ctx = classifySourceCompletion(before, after, inOpenFence);
-			if (!ctx) return { suggestions: [] };
-
 			// Opening code fence language completion (` ```lang `)
-			if (ctx.kind === "fence") {
-				const range = new monaco.Range(position.lineNumber, position.column - ctx.typed.length, position.lineNumber, position.column);
+			const lang = /[`~]{3}[A-Za-z0-9_+-]*$/.test(before) ? langBeingWritten(fullText, offset) : null;
+			if (lang !== null) {
+				const range = new monaco.Range(position.lineNumber, position.column - lang.length, position.lineNumber, position.column);
 				return {
 					suggestions: SOURCE_FENCE_LANGS.map(([lang, detail], idx) => ({
 						label: { label: lang, description: detail },
@@ -588,6 +568,9 @@ export function registerMarkdownLinks() {
 					})),
 				};
 			}
+
+			const ctx = classifySourceCompletion(before, after);
+			if (!ctx) return { suggestions: [] };
 
 			// Outside code fence opening lines, never suggest Markdown link/callout/tag syntax inside fenced code blocks.
 			if (fenced(fullText).some(([from, to]) => offset >= from && offset <= to)) return { suggestions: [] };

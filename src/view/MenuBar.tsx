@@ -33,10 +33,10 @@ import { activeBlocksView } from "./blocks/blocksBridge";
 import { activeEditor } from "./editor/EditorGroup";
 import { baseEditorKeys, displayEditorKey, editorKeysOf } from "./editor/editorKeys";
 import { editorKeyLeft } from "./keys";
-import { activeLiveEditor, PAGE_BOXES, hasTableFind, openReadFind, openTableFind } from "./editor/liveBridge";
+import { activeLiveEditor, PAGE_BOXES, hasTableFind, openReadFind, openTableFind, worksFromAPageBox } from "./editor/liveBridge";
 import { review } from "./editor/Review";
 import { Menu, type MenuItem } from "./Menu";
-import { setMenuPopupOpen } from "./modal";
+import { setKeyboardLender, setMenuPopupOpen } from "./modal";
 import { canGo } from "./navigation";
 import { isPlanPath } from "./plan/model";
 import { docs, isMarkdown, isTable } from "./project";
@@ -477,7 +477,7 @@ export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, o
 			const noPaste = entry.editor === PASTE && !navigator.clipboard?.readText ? NO_PASTE : "";
 			const inBox = FIELD_COMMANDS[entry.editor];
 			// With the keyboard in a text box, the box's own commands work on the box, and the code's are not for it.
-			if (box && (inBox || !box.matches(PAGE_BOXES))) {
+			if (box && (inBox || !box.matches(PAGE_BOXES) || !worksFromAPageBox(entry.editor))) {
 				if (!inBox) return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => {}, why: "For the code: the keyboard is in a text box" };
 				const readOnlyWhy = MUTATING_BOX_COMMANDS.has(inBox) ? boxCannotEdit(box) : "";
 				return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => void runInBox(box, inBox), why: readOnlyWhy || noPaste };
@@ -935,10 +935,12 @@ export function MenuBar() {
 			else if (bar?.contains(document.activeElement)) leave();
 			else names()[stop()]?.focus();
 		});
+		setKeyboardLender((has) => (bar?.contains(has) ? before : has));
 		window.addEventListener("mousemove", track, true);
 		return () => {
 			clearTimers();
 			onOpenMenu(null);
+			setKeyboardLender((has) => has);
 			document.removeEventListener("mousedown", outside, true);
 			window.removeEventListener("resize", reposition);
 			window.removeEventListener("mousemove", track, true);
@@ -1130,7 +1132,7 @@ export function MenuBar() {
 				class="menubar-menus"
 				role="menubar"
 				aria-label="Menus"
-				ref={bar}
+				ref={(el) => void (bar = el)}
 				onKeyDown={onKey}
 				onFocusIn={(e) => {
 					const from = e.relatedTarget as HTMLElement | null;

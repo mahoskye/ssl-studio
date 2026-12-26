@@ -45,6 +45,10 @@ let focusFallback: () => void = () => {};
 /** Where the keyboard goes on close when what had it before is gone: the active editor. */
 export const setFocusFallback = (focus: () => void) => (focusFallback = focus);
 
+let lentBy: (has: HTMLElement) => HTMLElement | null = (has) => has;
+/** The menu bar only borrows the keyboard: a dialog opened from it gives it back to what the bar had it from. */
+export const setKeyboardLender = (find: typeof lentBy) => (lentBy = find);
+
 let paletteFor: (e: KeyboardEvent) => (() => void) | null = () => null;
 /** Which of the app's own lists at the top of the window (all commands, go to file) a key opens. */
 export const setPaletteKeys = (find: typeof paletteFor) => (paletteFor = find);
@@ -196,7 +200,7 @@ export function Modal(props: {
 
 	onSettled(() => {
 		// Capture what had the keyboard after any outgoing modal's cleanup has restored focus, right before this modal takes it.
-		previous = typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		previous = typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? lentBy(document.activeElement) : null;
 		stack.push(entry);
 		setDepth(stack.length);
 		syncIsolation();

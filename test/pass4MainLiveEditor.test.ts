@@ -113,6 +113,14 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 			public endColumn: number,
 		) {}
 	},
+	Selection: class {
+		constructor(
+			public selectionStartLineNumber: number,
+			public selectionStartColumn: number,
+			public positionLineNumber: number,
+			public positionColumn: number,
+		) {}
+	},
 	Emitter: class {
 		event = () => ({ dispose() {} });
 		fire() {}
@@ -156,6 +164,7 @@ if (typeof (globalThis as any).location === "undefined") {
 }
 
 const { liveBlockField, liveCallbacksFacet, liveInteractionExtension } = await import("../src/view/editor/cmLivePlugin");
+const { continueLists } = await import("../src/view/editor/markdownKeys");
 const { cmDuplicateLineOrSelection, cmInsertCursor, cmInsertLineAbove, cmJoinLines, cmOwnKeys, cmSmartEnter, cmToggleComment, LIVE_COMMANDS, liveKeyBindings, runTableAction } = await import("../src/view/editor/cmKeymap");
 const { extraCellsNote, mergeTsvIntoTable } = await import("../src/view/editor/cmLiveTable");
 const { frontMatter } = await import("../src/shared/frontMatter");
@@ -1036,11 +1045,46 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(source_mode).not.toMatch(/KeyCode\.Key[BIKXHC]\b/);
 	});
 
+	/** Enter in the Source view: what it leaves in the text, and the cursor, both as if lines ended in \n. */
+	const sourceEnter = (doc: string, at: number, eol: string) => {
+		let text = doc.replaceAll("\n", eol);
+		const offsetAt = (p: { lineNumber: number; column: number }) => text.split(eol).slice(0, p.lineNumber - 1).reduce((sum, line) => sum + line.length + eol.length, 0) + p.column - 1;
+		const positionAt = (offset: number) => ({ lineNumber: text.slice(0, offset).split(eol).length, column: offset - text.slice(0, offset).lastIndexOf("\n") });
+		let cursor = positionAt(doc.slice(0, at).replaceAll("\n", eol).length);
+		const put = (from: number, to: number, words: string) => void (text = text.slice(0, from) + words.replace(/\r?\n/g, eol) + text.slice(to));
+		const selection = () => ({ isEmpty: () => true, getPosition: () => cursor, getStartPosition: () => cursor, getEndPosition: () => cursor });
+		const actions: any[] = [];
+		const editor: any = {
+			addAction: (action: any) => (actions.push(action), { dispose() {} }),
+			getModel: () => ({ getValue: () => text, getEOL: () => eol, getOffsetAt: offsetAt, getPositionAt: positionAt }),
+			getSelections: () => [selection()],
+			getSelection: selection,
+			getPosition: () => cursor,
+			setSelection: (to: any) => void (cursor = { lineNumber: to.positionLineNumber, column: to.positionColumn }),
+			executeEdits: (_source: string, edits: any[]) => edits.forEach(({ range, text: words }) => put(offsetAt({ lineNumber: range.startLineNumber, column: range.startColumn }), offsetAt({ lineNumber: range.endLineNumber, column: range.endColumn }), words)),
+			trigger: (_source: string, _what: string, { text: words }: { text: string }) => {
+				const from = offsetAt(cursor);
+				put(from, from, words);
+				cursor = positionAt(from + eol.length);
+			},
+			pushUndoStop() {},
+			revealPosition() {},
+			focus() {},
+		};
+		continueLists(editor);
+		actions.find((action) => action.id === "app.markdown-enter").run();
+		return { text: text.replaceAll(eol, "\n"), at: text.slice(0, offsetAt(cursor)).replaceAll(eol, "\n").length };
+	};
+
 	test("Enter after a fence that nothing closes opens a line in it and closes it under that, as Obsidian does", () => {
 		const enter = (doc: string, at = doc.length) => {
 			const view = headless(EditorState.create({ doc, selection: EditorSelection.cursor(at), extensions: [markdown({ base: markdownLanguage })] }));
 			const done = cmSmartEnter(view);
-			return { done, text: view.state.doc.toString(), at: view.state.selection.main.head };
+			const text = view.state.doc.toString();
+			// The Source view does the same with it, also where the file's lines end as Windows ends them.
+			const plain = `${doc.slice(0, at)}\n${doc.slice(at)}`;
+			for (const eol of ["\n", "\r\n"]) expect(sourceEnter(doc, at, eol)).toEqual(done ? { text, at: view.state.selection.main.head } : { text: plain, at: at + 1 });
+			return { done, text, at: view.state.selection.main.head };
 		};
 		expect(enter("# A\n\n```ssl")).toEqual({ done: true, text: "# A\n\n```ssl\n\n```", at: 12 });
 		// In a quote, the quote goes on; in the middle of a document, before an empty line, too.
@@ -1052,6 +1096,16 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(enter("1. ```ssl")).toEqual({ done: true, text: "1. ```ssl\n   \n   ```", at: 13 });
 		expect(enter("- ```ssl\n- next", 8).text).toBe("- ```ssl\n  \n- next");
 		expect(enter("1. ```ssl\n   x := 1;\n   ```", 9)).toEqual({ done: true, text: "1. ```ssl\n   \n   x := 1;\n   ```", at: 13 });
+		// In a quote each line of the code begins as the code does, under its item, and an empty one does not end the quote.
+		expect(enter("> 1. ```ssl")).toEqual({ done: true, text: "> 1. ```ssl\n>    \n>    ```", at: 17 });
+		expect(enter("> 1. ```ssl\n>    x := 1;\n>    ```", 24)).toEqual({ done: true, text: "> 1. ```ssl\n>    x := 1;\n>    \n>    ```", at: 30 });
+		expect(enter("> ```ssl\n>   x := 1;\n> ```", 20)).toEqual({ done: true, text: "> ```ssl\n>   x := 1;\n>   \n> ```", at: 25 });
+		expect(enter("> ```ssl\n> \n> ```", 11).text).toBe("> ```ssl\n> \n> \n> ```");
+		// A list goes on, and so does a quote. An empty item or line of it ends it, and a line's end is no more than that.
+		expect(enter("- one")).toEqual({ done: true, text: "- one\n- ", at: 8 });
+		expect(enter("> words here", 7).text).toBe("> words\n> here");
+		expect(enter("> a\n> ")).toEqual({ done: true, text: "> a\n", at: 4 });
+		expect(enter("\nplain", 0)).toEqual({ done: false, text: "\nplain", at: 0 });
 		// Nor at a fence that closes one.
 		expect(enter("```\nx\n```").text).toBe("```\nx\n```");
 	});

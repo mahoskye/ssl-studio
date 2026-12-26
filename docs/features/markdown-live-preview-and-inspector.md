@@ -204,6 +204,12 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | Menu from a cell | Lost the cell | A menu, the palette or a dialog gives the keyboard back to the cell; undo there works. |
 | `2026-12-26` | Whole word + Enter | Taken from list | Enter after a word typed in full starts the next line; one typed in part is completed. |
 | `2026-12-26` | Code in an item | Began item 2 | Enter after `1. ` and the mark of a block of code opens and closes the block under the item. |
+| `2026-12-26` | End of code marks | Got a language | Languages are offered where code begins, also in an item or a quote, never where it ends. |
+| `2026-12-26` | Prose in Source | Words swapped | No list of words opens while a document is written in the Source view, as in VS Code. |
+| `2026-12-26` | `DEMO-1` + Enter | Became `DEMO-10` | A key or tag typed in full is the first in the list, so it stays; alone it is no list. |
+| `2026-12-26` | Code's commands | Changed hidden text | From a cell or a callout they are not offered in the menu, and the palette says why. |
+| `2026-12-26` | Row from outside | Letters in another | The cell that is written in is found again after a change, and so are the marked ones. |
+| `2026-12-26` | Enter in Source | Differed from Live | One rule for both views: quotes go on, code in a quoted item too, an open fence is closed. |
 
 ---
 

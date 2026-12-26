@@ -2,6 +2,7 @@
 // Zero DOM or editor dependencies — every operation is a deterministic transformation
 // of plain Markdown lines so every edit remains undoable plain text (ADR 0002).
 import { scanQuotePrefix } from "./codeTokens";
+import { alignLines, LINE_CAME, LINE_GONE } from "./lineDiff";
 
 export type TableAlign = "none" | "left" | "center" | "right";
 
@@ -393,6 +394,35 @@ function editRows(table: MarkdownTable, edit: (rows: { cells: string[]; extra: s
 export function parseTableRaw(raw: string): MarkdownTable | null {
 	const lines = raw.replace(/\r\n/g, "\n").split("\n");
 	return parseMarkdownTable(lines, 0);
+}
+
+/** The place in `now` of the line at `at` in `was`: its own, or, where it was changed itself, the one at its place between those that were not. */
+function placeAfterChange(was: readonly string[], now: readonly string[], at: number): number {
+	const steps = alignLines(was, now);
+	if (!steps) return at;
+	let [i, j] = [0, 0];
+	// Where the stretch of lines that differ begins, in the one and in the other.
+	let [from, begins] = [0, 0];
+	for (const step of steps) {
+		if (step === LINE_GONE) i++;
+		else if (step === LINE_CAME) j++;
+		else if (i === at) return j;
+		else if (i > at) break;
+		else [from, begins] = [++i, ++j];
+	}
+	return Math.min(begins + at - from, Math.max(begins, j - 1));
+}
+
+/**
+ * Where a cell is after its table was changed from outside: its row and its column found again. Kept by its numbers, a
+ * row that came in above it put the next letters into another row.
+ */
+export function cellAfterChange(was: MarkdownTable, now: MarkdownTable, cell: { row: number; col: number }): { row: number; col: number } {
+	const lines = (table: MarkdownTable) => table.rows.slice(1).map((row) => row.join("\u0000"));
+	return {
+		row: cell.row === 0 ? 0 : 1 + placeAfterChange(lines(was), lines(now), cell.row - 1),
+		col: placeAfterChange(was.rows[0] ?? [], now.rows[0] ?? [], cell.col),
+	};
 }
 
 /** Converts a raw GFM cell string into comfortable multi-line editor text (`<br>` → newline, `\|` → `|`). */

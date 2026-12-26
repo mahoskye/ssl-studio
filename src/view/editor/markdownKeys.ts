@@ -2,7 +2,7 @@
 // CodeMirror 6 Live Preview 1:1): smart list Enter/Tab/Backspace, and Obsidian's
 // inline formatting commands, whose keys are Markdown's own list in Settings
 // (ADR 0041). Every rule lives in shared/markdownEdit.ts and
-// shared/markdownText.ts and mutates only the touched ranges (ADR 0002).
+// shared/markdownEnter.ts and mutates only the touched ranges (ADR 0002).
 import { fenced } from "../../shared/catalog";
 import {
 	insertLinkEdit,
@@ -14,13 +14,16 @@ import {
 	toggleInlineWrap,
 } from "../../shared/markdownEdit";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
-import { listEnter } from "../../shared/markdownText";
+import { markdownEnter } from "../../shared/markdownEnter";
 import { canonical, isPathReadOnly, notify } from "../state";
 import { monaco } from "./monaco";
 
-/** Enter, when it is typing a line's end: not while a list of suggestions, a snippet or a rename has the key. */
-const TYPING =
-	"editorTextFocus && !editorReadonly && editorLangId == 'markdown' && !suggestWidgetVisible && !inlineSuggestionVisible && !inSnippetMode && !renameInputVisible && !parameterHintsVisible";
+/**
+ * Enter, when it is typing a line's end: not while a list of suggestions, a snippet or a rename has the key. A list
+ * whose chosen word is there already does not have it (see `acceptSuggestionOnEnter`).
+ */
+export const TYPING =
+	"editorTextFocus && !editorReadonly && editorLangId == 'markdown' && (!suggestWidgetVisible || !suggestionMakesTextEdit) && !inlineSuggestionVisible && !inSnippetMode && !renameInputVisible && !parameterHintsVisible";
 const MD_EDITABLE = "editorLangId == 'markdown' && !editorReadonly";
 
 /** Applies an offset-based TextEditResult from `shared/markdownEdit.ts` onto a Monaco model cleanly. */
@@ -148,26 +151,10 @@ export function continueLists(editor: monaco.editor.IStandaloneCodeEditor): mona
 				const model = editor.getModel();
 				const selections = editor.getSelections();
 				if (!model || selections?.length !== 1 || !selections[0]!.isEmpty()) return plainEnter();
-				const at = selections[0]!.getPosition();
-				const line = model.getLineContent(at.lineNumber);
-				const next = listEnter(line, at.column - 1);
-				if (!next) return plainEnter();
-				const offset = model.getOffsetAt(at);
-				const lineFrom = offset - at.column + 1;
-				if (fenced(model.getValue()).some(([from, to]) => lineFrom > from && offset <= to)) return plainEnter();
-				const gap = /^[ \t]*/.exec(line.slice(at.column - 1))![0].length;
-				const edit =
-					"start" in next
-						? { range: new monaco.Range(at.lineNumber, at.column, at.lineNumber, at.column + gap), text: `${model.getEOL()}${next.start}` }
-						: { range: new monaco.Range(at.lineNumber, next.keep + 1, at.lineNumber, model.getLineMaxColumn(at.lineNumber)), text: "" };
-				const after =
-					"start" in next
-						? new monaco.Selection(at.lineNumber + 1, next.start.length + 1, at.lineNumber + 1, next.start.length + 1)
-						: new monaco.Selection(at.lineNumber, next.keep + 1, at.lineNumber, next.keep + 1);
-				editor.pushUndoStop();
-				editor.executeEdits("markdown-list", [edit], [after]);
-				editor.pushUndoStop();
-				editor.revealPosition(after.getPosition());
+				const edit = markdownEnter(model.getValue(), model.getOffsetAt(selections[0]!.getPosition()), model.getEOL());
+				if (!edit) return plainEnter();
+				applyOffsetEdit(editor, "markdown-list", () => edit);
+				editor.revealPosition(editor.getPosition()!);
 			},
 		}),
 	);

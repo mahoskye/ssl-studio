@@ -13,6 +13,12 @@ export const searchBegunField = StateField.define<boolean>({
 	update: (was, tr) => (tr.effects.some((effect) => effect.is(searchBegunHere)) ? true : tr.selection ? false : was),
 });
 
+/** Whether the cursor was last put where it is in the text itself, and no drawn table or callout has been written in since. */
+export const inTheTextField = StateField.define<boolean>({
+	create: () => false,
+	update: (was, tr) => (tr.effects.some((effect) => effect.is(keepDrawn)) ? false : was || Boolean(tr.selection && ["select", "input", "delete", "move"].some((event) => tr.isUserEvent(event)))),
+});
+
 /** Says that a cell or a box of the drawn table or callout that begins there is being written in. */
 export const keepDrawn = StateEffect.define<number>();
 /** On a change that was not made in this editor: by the agent, in another pane, on the disk. */

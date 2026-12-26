@@ -36,6 +36,7 @@ import {
 	hoverTargetForAnchor,
 	liveCallbacksFacet,
 	onceGone,
+	onlyBorrowed,
 	renderInlineHtml,
 	setRawEditBlockEffect,
 	type CalloutWidgetHost,
@@ -860,10 +861,12 @@ export class CalloutWidget extends WidgetType {
 				completer.close();
 				const nextEl = e.relatedTarget instanceof Node ? e.relatedTarget : null;
 				const stayInCallout = Boolean(nextEl && root.contains(nextEl));
-				commitCallout({ body: ta.value, keepEmptyBodyLine: stayInCallout });
+				// Under a menu its last empty line stays: taken away then, it was what Undo in the menu brought back.
+				const borrowed = onlyBorrowed(e.relatedTarget);
+				commitCallout({ body: ta.value, keepEmptyBodyLine: stayInCallout || borrowed });
 				if (stayInCallout) return;
 				// Defer preview swap by 1 frame so clicking a line below the callout lands on the exact clicked line first!
-				onceGone(root, () => ctrl.bodyTextarea === ta && ctrl.closeBodyEditor(false));
+				onceGone(root, () => ctrl.bodyTextarea === ta && ctrl.closeBodyEditor(borrowed));
 			});
 
 			ctrl.bodyTextarea = ta;
@@ -1058,7 +1061,9 @@ export class CalloutWidget extends WidgetType {
 		titleInput.addEventListener("blur", (e) => {
 			const nextEl = e.relatedTarget instanceof Node ? e.relatedTarget : null;
 			const stayInCallout = Boolean(nextEl && root.contains(nextEl));
-			commitCallout({ title: titleInput.value, keepEmptyBodyLine: stayInCallout || ctrl.editingBody });
+			const borrowed = onlyBorrowed(e.relatedTarget);
+			commitCallout({ title: titleInput.value, keepEmptyBodyLine: stayInCallout || borrowed || ctrl.editingBody });
+			if (borrowed) onceGone(root, () => root.isConnected && commitCallout({ title: titleInput.value, keepEmptyBodyLine: ctrl.editingBody }));
 		});
 
 		foldableBtn.addEventListener("mousedown", (e) => {

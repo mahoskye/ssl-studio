@@ -160,6 +160,8 @@ export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select
 
 /** Menus and dialogs borrow the keyboard: what had it has it again as they close. */
 const BORROWS = "[role=menubar], [role=menu], [role=dialog]";
+/** True when the keyboard goes to one of those: what it leaves is not done with. */
+export const onlyBorrowed = (next: EventTarget | null): boolean => next instanceof HTMLElement && Boolean(next.closest(BORROWS));
 /**
  * Runs `gone` once the keyboard has left a drawn table or callout for good. The box stays open under a menu or a dialog:
  * put away, it could not have the keyboard back, and what was typed next stood where the cursor of the text was.

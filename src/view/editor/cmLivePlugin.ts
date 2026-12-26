@@ -59,7 +59,7 @@ import {
 	type LiveCallbacks,
 } from "./cmLiveShared";
 import { TableWidget } from "./cmLiveTable";
-import { keptDrawnField, searchBegunField } from "./cmBoxState";
+import { inTheTextField, keptDrawnField, searchBegunField } from "./cmBoxState";
 import { continuesItem, parseListLine } from "../../shared/listIndent";
 import { IMAGE_FILE_RE, loadImageUrl, pictureDrawnAgain, pictureWasMissing } from "./imageResolve";
 
@@ -120,27 +120,32 @@ function searchMatchesBlock(state: EditorState, from: number, to: number): boole
 const keptDrawn = (state: EditorState, from: number, to: number): boolean =>
 	Boolean(state.field(keptDrawnField, false)?.some((at) => at >= from && at < to)) && !isRawEditing(state, from, to);
 
+/**
+ * True for the one line that a table or a callout is still being begun on, with the cursor in it. Also for one that was
+ * written in its box before, when the cursor came to it in the text: drawn, it took the letters out of sight.
+ */
+const writtenAsText = (state: EditorState, from: number, to: number, kept: boolean): boolean =>
+	!state.facet(readOnlyModeFacet) && selectionTouches(state, from, to) && (!kept || Boolean(state.field(inTheTextField, false)));
+
 /** Tables stay interactive widgets in Live mode unless explicitly in `Raw` mode, searched, or mid-typing a 2-line delimiter row. */
 function tableShouldStayRaw(state: EditorState, from: number, to: number, startLine: number, endLine: number): boolean {
-	if (keptDrawn(state, from, to)) return false;
-	if (searchMatchesBlock(state, from, to)) return true;
-	if (state.facet(readOnlyModeFacet)) return false;
-	if (isRawEditing(state, from, to)) return true;
+	const kept = keptDrawn(state, from, to);
 	if (endLine === startLine + 1 && endLine <= state.doc.lines) {
 		const delim = state.doc.line(endLine);
-		if (selectionTouches(state, delim.from, delim.to)) return true;
+		if (writtenAsText(state, delim.from, delim.to, kept)) return true;
 	}
-	return false;
+	if (kept) return false;
+	if (searchMatchesBlock(state, from, to)) return true;
+	return !state.facet(readOnlyModeFacet) && isRawEditing(state, from, to);
 }
 
 /** Callouts stay interactive cards in Live mode unless explicitly in `Raw` mode, searched, or mid-typing a 1-line `> [!` header. */
 function calloutShouldStayRaw(state: EditorState, from: number, to: number, startLine: number, endLine: number): boolean {
-	if (keptDrawn(state, from, to)) return false;
+	const kept = keptDrawn(state, from, to);
+	if (startLine === endLine && writtenAsText(state, from, to, kept) && !state.field(searchBegunField, false)) return true;
+	if (kept) return false;
 	if (searchMatchesBlock(state, from, to)) return true;
-	if (state.facet(readOnlyModeFacet)) return false;
-	if (isRawEditing(state, from, to)) return true;
-	if (startLine === endLine && selectionTouches(state, from, to) && !state.field(searchBegunField, false)) return true;
-	return false;
+	return !state.facet(readOnlyModeFacet) && isRawEditing(state, from, to);
 }
 
 /**

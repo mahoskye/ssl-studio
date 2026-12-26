@@ -997,7 +997,7 @@ export function editorCommands(): Command[] {
 		if (!name || own.has(name.toLowerCase())) return null;
 		return { id: EDITOR_PREFIX + id, label: name, run };
 	};
-	if (live) return LIVE_EDITOR_COMMANDS.map((id) => entry(id, editorCommandLabel(id), () => (live.focus(), live.runAction(id)))).filter((c): c is Command => Boolean(c));
+	if (live) return LIVE_EDITOR_COMMANDS.map((id) => entry(id, editorCommandLabel(id), () => void live.runAction(id))).filter((c): c is Command => Boolean(c));
 	if (!editor) return [];
 	return editor
 		.getSupportedActions()

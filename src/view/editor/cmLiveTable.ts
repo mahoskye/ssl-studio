@@ -12,6 +12,7 @@ import { EditorSelection } from "@codemirror/state";
 import { EditorView, WidgetType } from "@codemirror/view";
 import { pasteUrlOverSelection } from "../../shared/markdownEdit";
 import {
+	cellAfterChange,
 	cellRangeInLine,
 	cellValueForEdit,
 	chosenInBox,
@@ -173,7 +174,8 @@ type TableController = {
 	barEl: HTMLDivElement;
 	addColBtn: HTMLButtonElement;
 	addRowBtn: HTMLButtonElement;
-	syncAll: () => void;
+	/** Draws the table again. With `moved`, the cell that is written in is another one now, though the table has as many. */
+	syncAll: (moved?: boolean) => void;
 	openCell: (row: number, col: number, opts?: { select?: boolean; atEnd?: boolean }) => void;
 	closeActiveCell: (commit?: boolean) => void;
 };
@@ -260,14 +262,28 @@ export class TableWidget extends WidgetType {
 		ctrl.filePath = this.filePath;
 		ctrl.readMode = this.readMode;
 		ctrl.docsSig = this.docsSig;
-		ctrl.table = parseTableRaw(this.raw);
+		const was = ctrl.table;
+		const now = (ctrl.table = parseTableRaw(this.raw));
+		let moved = false;
+		if (was && now && prevRaw !== this.raw && !ctrl.selfDispatching) {
+			const cell = ctrl.activeCell;
+			if (cell && !ctrl.pendingFocus) {
+				ctrl.activeCell = cellAfterChange(was, now, cell);
+				moved = ctrl.activeCell.row !== cell.row || ctrl.activeCell.col !== cell.col;
+			}
+			const marked = ctrl.selectedRange;
+			if (marked) {
+				const [first, last] = [cellAfterChange(was, now, { row: marked.minRow, col: marked.minCol }), cellAfterChange(was, now, { row: marked.maxRow, col: marked.maxCol })];
+				ctrl.selectedRange = first.row <= last.row && first.col <= last.col ? { minRow: first.row, minCol: first.col, maxRow: last.row, maxCol: last.col } : null;
+			}
+		}
 
 		if (this.readMode && ctrl.activeCell) {
 			ctrl.closeActiveCell(false);
 		}
 
 		if (prevRead !== this.readMode || prevRaw !== this.raw || prevDocsSig !== this.docsSig || ctrl.pendingFocus) {
-			ctrl.syncAll();
+			ctrl.syncAll(moved);
 		}
 		return true;
 	}
@@ -1163,7 +1179,7 @@ export class TableWidget extends WidgetType {
 			}
 		};
 
-		ctrl.syncAll = () => {
+		ctrl.syncAll = (moved = false) => {
 			const t = ctrl.table;
 			if (!t) {
 				ctrl.activeCompleter?.dispose();
@@ -1190,7 +1206,7 @@ export class TableWidget extends WidgetType {
 				existingRows.length === t.rows.length &&
 				(existingRows[0]?.children.length ?? 0) === t.alignments.length;
 
-			if (sameShape && ctrl.activeCell && ctrl.activeTextarea?.isConnected && !ctrl.pendingFocus) {
+			if (sameShape && !moved && ctrl.activeCell && ctrl.activeTextarea?.isConnected && !ctrl.pendingFocus) {
 				for (let r = 0; r < t.rows.length; r++) {
 					const tr = existingRows[r]!;
 					for (let c = 0; c < t.alignments.length; c++) {
@@ -1218,6 +1234,8 @@ export class TableWidget extends WidgetType {
 
 			ctrl.activeCompleter?.dispose();
 			ctrl.activeCompleter = null;
+			const box = ctrl.pendingFocus ? null : ctrl.activeTextarea;
+			const caret = box && { value: box.value, from: box.selectionStart, to: box.selectionEnd };
 			const preserve = ctrl.pendingFocus ?? (ctrl.activeCell ? { ...ctrl.activeCell, select: false } : null);
 			ctrl.pendingFocus = null;
 			ctrl.activeCell = null;
@@ -1262,6 +1280,8 @@ export class TableWidget extends WidgetType {
 
 			if (!ctrl.readMode && preserve) {
 				ctrl.openCell(preserve.row, preserve.col, { select: preserve.select, atEnd: !preserve.select });
+				const opened = ctrl.activeTextarea as HTMLTextAreaElement | null;
+				if (caret && opened?.value === caret.value) opened.setSelectionRange(caret.from, caret.to);
 			} else {
 				renderBar();
 			}

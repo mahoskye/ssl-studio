@@ -152,6 +152,23 @@ export function openReadFind(): boolean {
 
 /** The boxes of a page's drawn tables and callouts: a cell, a callout's text and its title. */
 export const PAGE_BOXES = ".cm-tbl-cell-input, .cm-callout-body-input, .cm-callout-title-input";
+/**
+ * What the menu and the list of commands do with the keyboard in one of those boxes: finding, undo, and what is for the
+ * whole document. The others work where the text's own cursor is, which is somewhere else then, and out of sight.
+ */
+const FROM_A_PAGE_BOX = new Set([
+	"undo",
+	"redo",
+	"actions.find",
+	"editor.action.startFindReplaceAction",
+	"editor.action.nextMatchFindAction",
+	"editor.action.previousMatchFindAction",
+	"editor.action.gotoLine",
+	"editor.action.quickOutline",
+	"editor.foldAll",
+	"editor.unfoldAll",
+]);
+export const worksFromAPageBox = (command: string) => FROM_A_PAGE_BOX.has(command);
 /** The active group's live Markdown editor, when it is mounted and showing Markdown Live mode. */
 export const activeLiveEditor = (): LiveEditorHandle | undefined => liveEditors[state.activeGroup];
 

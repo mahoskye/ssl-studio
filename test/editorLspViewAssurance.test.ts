@@ -1101,6 +1101,31 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 		expect(msg).not.toContain("untitled:");
 	});
 
+	test("[REQ-22] a press anywhere in a pane makes it the one that commands are for, before what is pressed hears of it", async () => {
+		const g = globalThis as any;
+		const heard: any[] = [];
+		let dispose = () => {};
+		const was = snapshot(state).activeGroup;
+		g.__sslCaptureJsx = true;
+		try {
+			const pane: any = createRoot((d) => ((dispose = d), EditorGroup({ index: 1 })));
+			pane.props.ref({ ...makeDummyEl("section"), addEventListener: (...how: unknown[]) => void heard.push(how) });
+			// A table's cell and a callout keep the press to themselves: only what listens on the way down hears it.
+			const [, press, down] = heard.find(([type]) => type === "mousedown");
+			expect(down).toBe(true);
+			setState((s) => { s.activeGroup = 0; });
+			flush();
+			press();
+			flush();
+			expect(state.activeGroup).toBe(1);
+		} finally {
+			delete g.__sslCaptureJsx;
+			dispose();
+			setState((s) => { s.activeGroup = was; });
+			flush();
+		}
+	});
+
 	test("[REQ-12] a click on a file's tab gives the keyboard to the file; the arrow keys keep it on the tabs", async () => {
 		const { focusRequest } = await import("../src/view/state");
 		rpcHandler = (method) => (method === "read" ? { text: "a\n", mtime: 1, encoding: "utf-8" } : method === "settings" ? mockSettingsReply() : null);
@@ -2779,6 +2804,19 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 			expect(rwByLabel.get(label)?.why ?? "", `writable ${label}`).toBe("");
 		}
 
+		// With the keyboard in a cell or a callout: what works on the text's cursor, which is out of sight, is not for it.
+		const cell: any = { matches: (which: string) => which.includes(".cm-tbl-cell-input"), closest: () => null, readOnly: false };
+		const selectionMenu = MENU_BAR.find((m) => m.name === "Selection")!;
+		const g = globalThis as any;
+		const boxes = ["HTMLInputElement", "HTMLTextAreaElement"].map((name) => [name, g[name]] as const);
+		for (const [name, kind] of boxes) g[name] = kind ?? class {};
+		const inCell = new Map([...flattenItems(itemsOf(editMenu.entries, cell)), ...flattenItems(itemsOf(selectionMenu.entries, cell))]);
+		for (const [name, kind] of boxes) kind ? (g[name] = kind) : delete g[name];
+		for (const label of ["Toggle line comment", "Toggle block comment", "Expand selection", "Copy line down", "Move line up", "Duplicate selection", "Join lines", "Add cursor below", "Select all occurrences"]) {
+			expect([label, inCell.get(label)?.why]).toEqual([label, "For the code: the keyboard is in a text box"]);
+		}
+		for (const label of ["Undo", "Find", "Replace", "Select all"]) expect([label, inCell.get(label)?.why ?? ""]).toEqual([label, ""]);
+
 		// Mid-prompt read-only lock race in wrapInRegion(): locking folder while ask() is open aborts edit safely.
 		const rwDoc = documents.get(rwFile)!;
 		const beforeText = rwDoc.model.getValue();
@@ -2966,6 +3004,9 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 				// A paragraph of a document is one line: it is wrapped, whatever is set for code.
 				const showFirst = (path: string) => (setState((s) => { s.groups[0]!.active = path; }), flush(), ed0._opts.wordWrap);
 				expect([showFirst(pNote), showFirst(pFile)]).toEqual(["on", "off"]);
+				// Words are offered while code is written, and not while prose is.
+				const offered = (path: string) => (showFirst(path), ed0._opts.quickSuggestions);
+				expect([offered(pNote), offered(pFile)]).toEqual([false, { other: true, comments: false, strings: false }]);
 
 				// KNOB-06 behavioral check: narrowing Group 0 below MINIMAP_FROM (640px) hides minimap dynamically.
 				ed0._setLayoutWidth(580);

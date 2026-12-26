@@ -1,0 +1,40 @@
+// What Enter does at a place in a Markdown document. The Source view and the live one ask here, so that a line goes on
+// in the same way in both.
+
+import { fenced } from "./catalog";
+import { withoutItemMark } from "./codeTokens";
+import { codeLineInQuote, findMarkdownCodeFences } from "./fencedFormat";
+import { blockquoteEnter, type TextEditResult } from "./markdownEdit";
+import { listEnter } from "./markdownText";
+
+/** The edit for Enter at `at`. `null` where it is no more than the end of a line. */
+export function markdownEnter(text: string, at: number, eol = "\n"): TextEditResult | null {
+	const from = at === 0 ? 0 : text.lastIndexOf("\n", at - 1) + 1;
+	const lineAt = (start: number) => text.slice(start, text.indexOf("\n", start) < 0 ? undefined : text.indexOf("\n", start)).replace(/\r$/, "");
+	const line = lineAt(from);
+	const col = at - from;
+	const number = text.slice(0, from).split("\n").length;
+	const put = (changeFrom: number, changeTo: number, insert: string, cursor = changeFrom + insert.length): TextEditResult => ({ changeFrom, changeTo, insert, selFrom: cursor, selTo: cursor });
+	// An opening fence that nothing closes yet: Enter opens a line inside it and puts the closing fence under that,
+	// as Obsidian does. Left open, every line after it in the document read as code until a fence came. Not where a
+	// line of text follows the fence: that is a block being put round lines already written.
+	const following = text.indexOf("\n", at) < 0 ? "" : lineAt(text.indexOf("\n", at) + 1);
+	if (col === line.length && !following.replace(/^[\s>]*/, "")) {
+		const open = findMarkdownCodeFences(text).find((fence) => fence.openLine === number);
+		const fence = open && open.closeLine === null ? /^[\s>]*(`{3,}|~{3,})/.exec(withoutItemMark(line))?.[1] : undefined;
+		if (open && fence) {
+			const inside = `${eol}${open.linePrefix}`;
+			return put(at, at, `${inside}${inside}${fence}`, at + inside.length);
+		}
+	}
+	// Code has no lists and no quotes. The line that opens it is not inside it.
+	if (fenced(text).some(([start, end]) => from > start && at <= end)) return null;
+	// The same in a quote, where the next line begins as the code's lines do: with the quote's mark, and under its item.
+	const inCode = codeLineInQuote(text, number);
+	if (inCode !== null) return put(at, at, `${eol}${inCode}${/^[ \t]*/.exec(line.slice(inCode.length, Math.max(inCode.length, col)))![0]}`);
+	// The next item of a list, or the next line of a quote. An empty one ends it.
+	const next = listEnter(line, col) ?? blockquoteEnter(line, col);
+	if (!next) return null;
+	if ("keep" in next) return put(from + next.keep, from + line.length, "");
+	return put(at, at + /^[ \t]*/.exec(line.slice(col))![0].length, `${eol}${next.start}`);
+}

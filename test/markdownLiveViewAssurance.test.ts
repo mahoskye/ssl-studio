@@ -495,11 +495,9 @@ const {
 	validateFrontmatterProperty,
 } = await import("../src/view/editor/markdownHtml");
 const {
-	classifySourceCompletion,
 	extractLineContextSnippet,
 	extractOutgoingLinks,
 	findUnlinkedMentions,
-	hasUnclosedPriorFence,
 	linkifyMentionInText,
 	resolveSourceWikiPlace,
 } = await import("../src/view/editor/markdownLinks");
@@ -1361,6 +1359,12 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		const part = await asked("```ss");
 		expect(part.enter()).toBe(true);
 		expect(part.view.state.doc.toString()).toBe("```ssl");
+		// The same with a tag that others begin like: it is not made one of those.
+		const tag = await asked("#alphabet\n\n#alphabetic and #alpha twice\n\nfor #alpha");
+		expect(tag.enter()).toBe(false);
+		expect(tag.view.state.doc.toString()).toEndWith("for #alpha");
+		// The marks that close a block typed by hand, under an item: no list, and nothing for the Enter to take.
+		await expect(asked("1. ```ssl\n   x := 1;\n   ```")).rejects.toThrow();
 		const whole = await asked("```ssl");
 		expect(whole.enter()).toBe(false);
 		expect(completionStatus(whole.view.state)).toBeNull();
@@ -1398,22 +1402,25 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		}
 	});
 
-	test("[B7] [CTR-14] CommonMark §4.5: inline ```code``` backtick info strings never open phantom fences across view scanners", () => {
-		// 1. Source-mode hasUnclosedPriorFence
-		expect(hasUnclosedPriorFence("```inline``` is not a fence\n")).toBe(false);
-		expect(hasUnclosedPriorFence("```ssl\n:DECLARE x;\n")).toBe(true);
-		expect(hasUnclosedPriorFence("```ssl\n:DECLARE x;\n```\n")).toBe(false);
+	test("[REQ-08] in the Source view Enter goes on with a list also while a list of words is open that has nothing to add", async () => {
+		const { TYPING } = await import("../src/view/editor/markdownKeys");
+		const { ContextKeyExpr } = (await import(`${REPO_ROOT}/node_modules/monaco-editor/esm/vs/platform/contextkey/common/contextkey.js`)) as any;
+		const has = (more: Record<string, unknown>) => {
+			const keys: Record<string, unknown> = { editorTextFocus: true, editorLangId: "markdown", suggestionMakesTextEdit: true, ...more };
+			return ContextKeyExpr.deserialize(TYPING).evaluate({ getValue: (key: string) => keys[key] });
+		};
+		expect([has({}), has({ suggestWidgetVisible: true }), has({ suggestWidgetVisible: true, suggestionMakesTextEdit: false })]).toEqual([true, false, true]);
+		expect([has({ editorReadonly: true }), has({ renameInputVisible: true }), has({ editorLangId: "ssl" })]).toEqual([false, false, false]);
+	});
 
-		// 2. CM6 fence language completion after an inline ```code``` line
+	test("[B7] [CTR-14] CommonMark §4.5: inline ```code``` backtick info strings never open phantom fences across view scanners", () => {
+		// 1. CM6 fence language completion after an inline ```code``` line
 		const ext = cmMarkdownCompletion(() => "/ws/docs/a.md");
 		expect(ext).toBeDefined();
-		// Also verify source scanners in cmCompletion, cmLivePlugin, hoverPreview use canonical CommonMark §4.5 helpers (markdownFences.ts)
-		expect(readSrc("src/view/editor/cmCompletion.ts")).toContain("unclosedFenceIn");
+		// Also verify source scanners in cmLivePlugin, hoverPreview use canonical CommonMark §4.5 helpers (markdownFences.ts)
 		expect(readSrc("src/view/editor/cmLivePlugin.ts")).toContain("matchFenceOpen");
 		expect(readSrc("src/view/editor/hoverPreview.ts")).toContain("unclosedFenceIn");
 		expect(readSrc("src/view/editor/hoverPreview.ts")).toContain("matchFenceOpen");
-		// 3. Classify Source completion after inline ```code``` line works
-		expect(classifySourceCompletion("```s", "", hasUnclosedPriorFence("```inline``` prose\n\n"))).toEqual({ kind: "fence", typed: "s" });
 	});
 
 	test("[B8] [CTR-01] [STATE-02] MarkdownLiveEditor.tsx external sync uses surrogate-safe computeMinimalTextChange", () => {
@@ -4727,11 +4734,11 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 	const page = async (doc: string, words = "") => {
 		const { liveBlockField } = await import("../src/view/editor/cmLivePlugin");
 		const { liveCallbacksFacet } = await import("../src/view/editor/cmLiveShared");
-		const { keptDrawnField, searchBegunField } = await import("../src/view/editor/cmBoxState");
+		const { inTheTextField, keptDrawnField, searchBegunField } = await import("../src/view/editor/cmBoxState");
 		const { boxKeys, cmSearchTop, LIVE_COMMANDS, liveKeymap } = await import("../src/view/editor/cmKeymap");
 		const { LIVE_KEYS_AS_THEY_CAME } = await import("../src/shared/editorKeymap");
 		const { cmFindPanel } = await import("../src/view/editor/cmFindPanel");
-		const extensions = [history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), liveBlockField, searchBegunField, keptDrawnField, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME)];
+		const extensions = [history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), liveBlockField, searchBegunField, keptDrawnField, inTheTextField, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME)];
 		const view: any = makeHeadlessView(EditorState.create({ doc, extensions }));
 		const content: any = document.createElement("div");
 		// The find bar is the app's own, too.
@@ -4954,7 +4961,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 
 	test("so does the empty text of a callout that has only a title", async () => {
 		// The document's editor has the field that says so among its own.
-		expect(readFileSync(resolve(REPO_ROOT, "src/view/editor/MarkdownLiveEditor.tsx"), "utf8")).toMatch(/\trawEditBlockField,\n\t+searchBegunField,\n\t+keptDrawnField,\n\t+gitMarksField/);
+		expect(readFileSync(resolve(REPO_ROOT, "src/view/editor/MarkdownLiveEditor.tsx"), "utf8")).toMatch(/\trawEditBlockField,\n\t+searchBegunField,\n\t+keptDrawnField,\n\t+inTheTextField,\n\t+gitMarksField/);
 		for (const keys of [["F3"], ["Ctrl+F", "Escape"]] as const) {
 			const it = await page("> [!note] When\n\nafter", "gone");
 			// While the caret is in its line such a callout is text.
@@ -5078,6 +5085,14 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			box.focus();
 			await it.type("word");
 			expect(it.text()).toBe(after(`${typed}word`));
+			// What works on the text's own cursor, which is out of sight, is not done from here.
+			const { LIVE_COMMANDS } = await import("../src/view/editor/cmKeymap");
+			const { worksFromAPageBox } = await import("../src/view/editor/liveBridge");
+			const as = [it.text(), it.view.state.selection.main.toJSON(), it.where()];
+			const refused = Object.keys(LIVE_COMMANDS).filter((id) => !worksFromAPageBox(id));
+			expect(refused.length).toBeGreaterThan(25);
+			for (const id of refused) expect([id, runCmAction(it.view, id)]).toEqual([id, false]);
+			expect([it.text(), it.view.state.selection.main.toJSON(), it.where()]).toEqual(as);
 			// Undo from the menu is that of the document, and the keyboard stays.
 			runCmAction(it.view, "undo");
 			expect(it.box()).toBe(box);
@@ -5086,6 +5101,81 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			await it.leave();
 			expect(it.card().dataset.editing).toBe("false");
 		}
+	});
+
+	test("a callout or a table of one line that was written in is text once the cursor comes to it in the text", async () => {
+		for (const [doc, title, between] of [["> [!note] When\nlast", 14, "\n"], ["| A | B |\n| --- | --- |\n\nlast", 3, "\n\n"]] as const) {
+			const it = await page(doc);
+			it.view.dispatch({ selection: { anchor: doc.length } });
+			const seen: number[] = [];
+			const see = () => seen.push(it.cards());
+			await it.open(title);
+			await it.type("s");
+			it.view.contentDOM.focus();
+			it.view.dispatch({ selection: { anchor: it.text().length }, userEvent: "select.pointer" });
+			see();
+			// Backspace at the beginning of what is below: the cursor is at its end.
+			const at = it.text().lastIndexOf(between);
+			it.view.dispatch({ changes: { from: at, to: at + between.length }, selection: { anchor: at }, userEvent: "delete.backward" });
+			see();
+			// Taken back there, it is a line of its own again, and its box can be written in.
+			it.view.dispatch({ changes: { from: at, insert: between }, selection: { anchor: at + between.length }, userEvent: "input" });
+			see();
+			await it.open(title);
+			await it.type("t");
+			see();
+			expect(seen).toEqual([1, 0, 1, 1]);
+		}
+	});
+
+	test("Undo in the menu takes back what was typed in a callout, not its empty last line", async () => {
+		const { runCmAction } = await import("../src/view/editor/cmKeymap");
+		for (const [doc, at] of [["> [!note] When\n\nafter", 14], ["> [!note] When\n> text\n> \n\nafter", 21]] as const) {
+			const it = await page(doc);
+			it.view.dispatch({ selection: { anchor: doc.length } });
+			await it.open(at);
+			const as = it.box().value;
+			await it.type("x");
+			const box = it.box();
+			await it.leave("menu");
+			box.focus();
+			runCmAction(it.view, "undo");
+			expect([it.box(), box.value]).toEqual([box, as]);
+			// Left for good, no empty line of its own making is left in the text.
+			await it.type("z");
+			await it.leave("dialog");
+			await it.leave();
+			expect(it.text().split("\n\nafter")[0]!.split("\n").at(-1)).not.toMatch(/^>\s*$/);
+		}
+	});
+
+	test("a row or a column that comes from elsewhere leaves the letters in the cell they are typed in", async () => {
+		const { cellAfterChange, parseTableRaw } = await import("../src/shared/markdownTables");
+		for (const [from, to] of [
+			["| two |", "| zero |\n| two |"],
+			["| A |\n| --- |\n| one |\n| two |", "| New | A |\n| --- | --- |\n| n | one |\n| n | two |"],
+			["| one |\n", ""],
+			// As many as before, in another order.
+			["| one |\n| two |", "| two |\n| one |"],
+		] as const) {
+			const it = await page("| A |\n| --- |\n| one |\n| two |\n\nafter");
+			await it.open(it.text().indexOf("two") + 1);
+			const next = it.text().replace(from, to);
+			it.view.dispatch({ changes: textChanges(it.text(), next).map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })) });
+			expect(it.where()).toBe("tbl-cell 1: ");
+			// The box is in the row of the table that says so, not only what it holds.
+			const rows = next.split("\n\n")[0]!.split("\n");
+			expect(Number(it.box().parentElement.dataset.row)).toBe(rows.findIndex((line) => line.includes("two")) - 1);
+			await it.type("X");
+			expect(it.text()).toBe(next.replace("two", "tXwo"));
+		}
+		// Its own row was changed too, and one came above: it is the one at its place among those that are not as they were.
+		const cells = (raw: string) => parseTableRaw(`| A | B |\n| - | - |\n${raw}`)!;
+		const after = (was: string, now: string, row: number, col = 0) => cellAfterChange(cells(was), cells(now), { row, col });
+		expect(after("| a |\n| b |\n| c |", "| x |\n| a |\n| b2 |\n| c |", 2)).toEqual({ row: 3, col: 0 });
+		expect(after("| a |\n| b |", "| a2 |\n| b |", 1, 1)).toEqual({ row: 1, col: 1 });
+		expect(after("| a |\n| b |", "| x |\n| a |\n| b |", 0, 1)).toEqual({ row: 0, col: 1 });
+		expect(after("| a |\n| b |", "| a |", 2)).toEqual({ row: 2, col: 0 });
 	});
 
 	test("a change to the text above a table and below it leaves its cell as it is", async () => {

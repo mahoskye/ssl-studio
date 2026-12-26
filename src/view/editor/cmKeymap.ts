@@ -33,12 +33,11 @@ import {
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
+import { inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
 import { cmFindPanel, openFind } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, ViewPlugin, type Command, type KeyBinding } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
-import { findMarkdownCodeFences } from "../../shared/fencedFormat";
 import { linkWritten } from "../../shared/docLinks";
 import { liveKeyName } from "../../shared/editorKeymap";
 import { DRAG_TYPE, dropEffectFor } from "../../shared/editorDocHelpers";
@@ -47,7 +46,6 @@ import { nameFor } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, relativePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
 import {
-	blockquoteEnter,
 	insertLinkEdit,
 	nextFootnoteNumber,
 	parseCalloutHeader,
@@ -59,7 +57,6 @@ import {
 	toggleInlineWrap,
 	WRAP_PAIRS,
 } from "../../shared/markdownEdit";
-import { withoutItemMark } from "../../shared/codeTokens";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import {
 	createEmptyTable,
@@ -81,13 +78,13 @@ import {
 	type MarkdownTable,
 	type TableEdit,
 } from "../../shared/markdownTables";
-import { listEnter } from "../../shared/markdownText";
+import { markdownEnter } from "../../shared/markdownEnter";
 import { backend } from "../backend";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { showPanel } from "../panels/registry";
 import { canonical, folderForPath, notify, openLinePicker, state as appState, workspaceResetEpoch } from "../state";
-import { PAGE_BOXES } from "./liveBridge";
+import { PAGE_BOXES, worksFromAPageBox } from "./liveBridge";
 import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type BoxHeld, type CalloutWidgetHost, type HistoryFallback, type TableWidgetHost } from "./cmLiveShared";
 import { IMAGE_FILE_RE, saveImageAttachment } from "./imageResolve";
 import {
@@ -192,7 +189,7 @@ export const boxKeys = ViewPlugin.define((view) => {
 		queueMicrotask(() => {
 			asked = false;
 			const at = view.dom.isConnected ? cardOf(view)?.__liveFrom?.() : undefined;
-			if (at !== undefined && !view.state.field(keptDrawnField, false)?.includes(at)) view.dispatch({ effects: keepDrawn.of(at) });
+			if (at !== undefined && (view.state.field(inTheTextField, false) || !view.state.field(keptDrawnField, false)?.includes(at))) view.dispatch({ effects: keepDrawn.of(at) });
 		});
 	};
 	view.dom.addEventListener("focusin", tell);
@@ -531,61 +528,20 @@ export const cmSmartEnter: Command = (view) => {
 		return done;
 	}
 
+	// 2. A block of code, a list's item or a quote goes on as it does in the Source view.
 	if (!range.empty) return false;
-	const line = view.state.doc.lineAt(range.head);
-	const col = range.head - line.from;
-	// An opening fence that nothing closes yet: Enter opens a line inside it and puts the closing fence under that,
-	// as Obsidian does. Left open, every line after it in the document read as code until a fence came. Not where a
-	// line of text follows the fence: that is a block being put round lines already written.
-	const after = line.number < view.state.doc.lines ? view.state.doc.line(line.number + 1).text : "";
-	if (col === line.text.length && !after.replace(/^[\s>]*/, "")) {
-		const open = findMarkdownCodeFences(view.state.doc.toString()).find((fence) => fence.openLine === line.number);
-		const fence = open && open.closeLine === null ? /^[\s>]*(`{3,}|~{3,})/.exec(withoutItemMark(line.text))?.[1] : undefined;
-		if (open && fence) {
-			const prefix = open.linePrefix;
-			const insert = `\n${prefix}\n${prefix}${fence}`;
-			view.dispatch({
-				changes: { from: line.to, insert },
-				selection: EditorSelection.cursor(line.to + 1 + prefix.length),
-				scrollIntoView: true,
-				userEvent: "input.enter",
-			});
-			return true;
-		}
-	}
-	// Never continue Markdown lists/blockquotes inside fenced code blocks. The line that opens one is not inside it.
-	if (fenced(view.state.doc.toString()).some(([from, to]) => line.from > from && range.head <= to)) return false;
-
-	// 2. List items (`- `, `1. `, `- [ ] `, including inside quotes `> - `).
-	const isCalloutHeader = Boolean(parseCalloutHeader(line.text));
-	const next = listEnter(line.text, col) ?? blockquoteEnter(line.text, col);
-	if (!next) return false;
-	if ("start" in next) {
-		const gap = /^[ \t]*/.exec(line.text.slice(col))![0].length;
-		const insert = `\n${next.start}`;
-		const newHead = range.head + insert.length;
-		const rawBlock = view.state.field(rawEditBlockField, false);
-		view.dispatch({
-			changes: { from: range.head, to: range.head + gap, insert },
-			selection: EditorSelection.cursor(newHead),
-			scrollIntoView: true,
-			userEvent: "input.enter",
-		});
-		if (isCalloutHeader && !rawBlock) {
-			if (!focusLiveWidgetAt(view, newHead, { suppressEnter: true })) {
-				queueMicrotask(() => focusLiveWidgetAt(view, newHead, { suppressEnter: true }));
-			}
-		}
-		return true;
-	}
-	// Empty list / blockquote line: terminate block cleanly.
-	const keepEnd = line.from + next.keep;
+	const edit = markdownEnter(view.state.doc.toString(), range.head);
+	if (!edit) return false;
+	const fromCallout = edit.insert && parseCalloutHeader(view.state.doc.lineAt(range.head).text) && !view.state.field(rawEditBlockField, false);
 	view.dispatch({
-		changes: { from: keepEnd, to: line.to, insert: "" },
-		selection: EditorSelection.cursor(keepEnd),
+		changes: { from: edit.changeFrom, to: edit.changeTo, insert: edit.insert },
+		selection: EditorSelection.cursor(edit.selFrom),
 		scrollIntoView: true,
 		userEvent: "input.enter",
 	});
+	if (fromCallout && !focusLiveWidgetAt(view, edit.selFrom, { suppressEnter: true })) {
+		queueMicrotask(() => focusLiveWidgetAt(view, edit.selFrom, { suppressEnter: true }));
+	}
 	return true;
 };
 
@@ -1462,7 +1418,12 @@ export function runCmAction(view: EditorView, id: string): boolean {
 	const listed = LIVE_COMMANDS[id];
 	// From a cell or a callout these do what their keys do there.
 	if (listed && FINDING.has(id)) return fromTheBox(view, listed, OPENS_THE_BAR.has(id));
-	if (!cardOf(view) || (id !== "undo" && id !== "redo")) view.focus();
+	const card = cardOf(view);
+	if (card && !worksFromAPageBox(id)) {
+		notify("That is for the text of the document. The keyboard is in a table or a callout.");
+		return false;
+	}
+	if (!card) view.focus();
 	if (listed) return listed(view);
 	switch (id) {
 		case "undo":

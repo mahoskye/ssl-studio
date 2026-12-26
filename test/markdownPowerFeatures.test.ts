@@ -1,5 +1,6 @@
 import { describe, expect, mock, test } from "bun:test";
 import { resolve } from "node:path";
+import { langBeingWritten } from "../src/shared/fencedFormat";
 import { parseMarkdownTable, splitTableRow } from "../src/shared/markdownTables";
 import type { DocFile } from "../src/shared/protocol";
 
@@ -65,7 +66,7 @@ mock.module(resolve(import.meta.dir, "../src/view/editor/markdownLive.ts"), () =
 	marksFor: async () => [],
 }));
 
-const { SLASH_COMMANDS, buildSlashCommandSnippet, computeTextareaCompletions } = await import(
+const { SLASH_COMMANDS, buildSlashCommandSnippet, collectTicketOptions, computeTextareaCompletions } = await import(
 	"../src/view/editor/cmCompletion"
 );
 const { resolveSmartPasteText } = await import("../src/view/editor/cmKeymap");
@@ -76,7 +77,6 @@ const {
 	extractLineContextSnippet,
 	extractOutgoingLinks,
 	findUnlinkedMentions,
-	hasUnclosedPriorFence,
 	linkifyMentionInText,
 	mentionTermsForDoc,
 	SOURCE_FENCE_LANGS,
@@ -345,42 +345,77 @@ describe("Widget & inline YAML textarea completions", () => {
 	});
 });
 
-describe("Monaco Source completion parity helpers", () => {
-	test("classifies fence langs, callouts, embeds, wikilink headings, links, and tags accurately", () => {
-		expect(SOURCE_FENCE_LANGS.some(([lang]) => lang === "ssl")).toBe(true);
-		expect(classifySourceCompletion("```ss", "", false)).toEqual({ kind: "fence", typed: "ss" });
-		expect(classifySourceCompletion("```ss", "", true)).toBeNull();
-		expect(hasUnclosedPriorFence("```ssl\n:DECLARE x;\n")).toBe(true);
-		expect(hasUnclosedPriorFence("```ssl\n:DECLARE x;\n```\n")).toBe(false);
+describe("a word typed in full, with longer ones that begin like it", () => {
+	const ticket = (key: string, tags: string[]) => ({ ...SAMPLE_DOCS.find((d) => d.ticket)!, path: `${ROOT}/docs/tickets/${key}.md`, name: `${key}.md`, ticket: key, title: `About ${key}`, tags });
+	const some = [ticket("DEMO-10", ["alphabet"]), ticket("DEMO-1", ["alpha", "alphabet"]), ticket("DEMO-11", ["alphabet"])];
+	const offered = (mode: "markdown" | "yaml", value: string, list = some, explicit = false) =>
+		computeTextareaCompletions({ mode, value, caret: value.length, filePath: `${ROOT}/docs/a.md`, docs: list, root: ROOT, explicit })?.items.map((item) => item.insert) ?? null;
+	test("is the first in the list, so that Enter does not make it another one", () => {
+		expect(offered("markdown", "See DEMO-1")).toEqual(["DEMO-1", "DEMO-10", "DEMO-11"]);
+		expect(offered("markdown", "About #alpha")).toEqual(["alpha", "alphabet"]);
+		expect(offered("yaml", "ticket: DEMO-1")).toEqual(["DEMO-1", "DEMO-10", "DEMO-11"]);
+		expect(offered("yaml", "tags: [x, alpha")).toEqual(["alpha", "alphabet"]);
+		// In the text the list puts them by how well they fit and what each has before the others: 100 less for one that goes on.
+		const many = [...Array.from({ length: 200 }, (_, i) => ticket(`DEMO-1${String(i).padStart(3, "0")}`, [])), ticket("DEMO-1", [])];
+		const options = collectTicketOptions(many, "DEMO-1", false);
+		expect(options[0]!.label).toBe("DEMO-1");
+		const typedBefore = collectTicketOptions(many, "DEMO-", false);
+		const boost = (key: string) => typedBefore.find((option) => option.label === key)!.boost!;
+		expect(boost("DEMO-1")).toBeGreaterThan(boost("DEMO-1000") - 100);
+	});
+	test("is no list by itself, unless it is asked for", () => {
+		const one = [ticket("DEMO-1", ["alpha"])];
+		for (const [mode, value, whole] of [["markdown", "See DEMO-1", "DEMO-1"], ["markdown", "About #alpha", "alpha"], ["yaml", "ticket: DEMO-1", "DEMO-1"]] as const) {
+			expect([value, offered(mode, value, one)]).toEqual([value, null]);
+			expect([value, offered(mode, value, one, true)]).toEqual([value, [whole]]);
+		}
+		expect([collectTicketOptions(one, "DEMO-1", false).length, collectTicketOptions(one, "DEMO-1", true).length]).toEqual([0, 1]);
+	});
+});
 
-		expect(classifySourceCompletion("> [!war", "", false)).toEqual({
+describe("the language of a block of code, while it is written", () => {
+	/** The text with a bar where the cursor is. */
+	const at = (marked: string) => langBeingWritten(marked.replace("|", ""), marked.indexOf("|"));
+	test("is known where a block begins, also behind an item's mark and in a quote", () => {
+		for (const [text, typed] of [["```|", ""], ["# A\n\n```ss|\n\nText", "ss"], ["~~~sq|", "sq"], ["1. ```s|", "s"], ["- a\n  - ```js|\n- b", "js"], ["> ```x|\n> more", "x"], ["1. a\n\n   ```|", ""], ["```inline``` prose\n\n```s|", "s"], ["```ssl\r\nx\r\n```\r\n```|\r\n", ""]] as const) expect([text, at(text)]).toEqual([text, typed]);
+	});
+	test("is not asked for behind the marks that close one, in code, and in words", () => {
+		for (const text of ["```ssl\nx := 1;\n```|", "1. ```ssl\n   x := 1;\n   ```|", "1.\t```ssl\n\tx := 1;\n\t```|\n2. b", "- a\n  - ```js\n    1\n    ```|", "> ```sql\n> select 1\n> ```|", "```md\n~~~s|\n```", "Words ```s|", "```ssl x|", "```s|sl", "``|"]) expect([text, at(text)]).toEqual([text, null]);
+	});
+});
+
+describe("Monaco Source completion parity helpers", () => {
+	test("classifies callouts, embeds, wikilink headings, links, and tags accurately", () => {
+		expect(SOURCE_FENCE_LANGS.some(([lang]) => lang === "ssl")).toBe(true);
+
+		expect(classifySourceCompletion("> [!war", "")).toEqual({
 			kind: "callout",
 			typed: "war",
 			restLen: 0,
 			hasClose: false,
 		});
-		expect(classifySourceCompletion("> [!tip", "] Title", false)).toEqual({
+		expect(classifySourceCompletion("> [!tip", "] Title")).toEqual({
 			kind: "callout",
 			typed: "tip",
 			restLen: 0,
 			hasClose: true,
 		});
 
-		expect(classifySourceCompletion("Look ![[shot", "", false)).toEqual({
+		expect(classifySourceCompletion("Look ![[shot", "")).toEqual({
 			kind: "embed",
 			typed: "shot",
 			restLen: 0,
 			closed: false,
 		});
 
-		expect(classifySourceCompletion("See [[Due-dates#Cal", "]]", false)).toEqual({
+		expect(classifySourceCompletion("See [[Due-dates#Cal", "]]")).toEqual({
 			kind: "wiki-heading",
 			docName: "Due-dates",
 			typed: "Cal",
 			restLen: 0,
 			closed: true,
 		});
-		expect(classifySourceCompletion("Jump [[#Over", "", false)).toEqual({
+		expect(classifySourceCompletion("Jump [[#Over", "")).toEqual({
 			kind: "wiki-heading",
 			docName: "",
 			typed: "Over",
@@ -388,22 +423,22 @@ describe("Monaco Source completion parity helpers", () => {
 			closed: false,
 		});
 
-		expect(classifySourceCompletion("See [[DEMO", "", false)).toEqual({
+		expect(classifySourceCompletion("See [[DEMO", "")).toEqual({
 			kind: "wiki",
 			typed: "DEMO",
 			restLen: 0,
 			closed: false,
 		});
-		expect(classifySourceCompletion("See [spec](../specs/Due", ")", false)).toEqual({
+		expect(classifySourceCompletion("See [spec](../specs/Due", ")")).toEqual({
 			kind: "link",
 			typed: "../specs/Due",
 			restLen: 0,
 		});
-		expect(classifySourceCompletion("Category #rou", "", false)).toEqual({ kind: "tag", typed: "rou" });
+		expect(classifySourceCompletion("Category #rou", "")).toEqual({ kind: "tag", typed: "rou" });
 		// Never suggest tags on ATX headings or CSS hex colors.
-		expect(classifySourceCompletion("## Heading", "", false)).toBeNull();
-		expect(classifySourceCompletion("Color #ffaa00", "", false)).toBeNull();
-		expect(classifySourceCompletion("Inline `[[code", "", false)).toBeNull();
+		expect(classifySourceCompletion("## Heading", "")).toBeNull();
+		expect(classifySourceCompletion("Color #ffaa00", "")).toBeNull();
+		expect(classifySourceCompletion("Inline `[[code", "")).toBeNull();
 	});
 });
 
