@@ -17,9 +17,10 @@ import { choose } from "../dialogs";
 import { session } from "../lsp/session";
 import { modalOpen } from "../modal";
 import { rowMenuOpen } from "../panels/RowMenu";
-import { canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, openFile, relativeInWorkspace, setState, state, notify, workspaceResetEpoch } from "../state";
+import { activePath, canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, openFile, relativeInWorkspace, setState, state, notify, workspaceResetEpoch } from "../state";
 import type { Workspace } from "../../shared/protocol";
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
+import { changeAt, chosenOf, partChange, sameLines, type PartChange } from "../../shared/stageParts";
 import { recall, remember } from "../graph/canvas";
 import { CenterTabStrip } from "./CenterTabStrip";
 import { observeMarkerHoverSeverity } from "./hoverSeverity";
@@ -60,6 +61,10 @@ export type Review = {
 	 * two sides. Neither side can be edited, and the one button closes.
 	 */
 	compare?: { left: string; right: string };
+	/** Gives the comparison again, as what it compares is by now; null where that cannot be told, and it stays as it is. */
+	follow?: () => Promise<Compared | null>;
+	/** A part of the change can be staged, or taken out again: the chosen lines, of the two texts that are shown. True when it was done. */
+	parts?: { unstage: boolean; take: (changes: PartChange[], shown: { original: string; proposed: string }) => Promise<boolean> };
 	/** The file at `path` is there to be edited: the comparison has a button that goes to it, at the line looked at. */
 	opensFile?: boolean;
 	/** True when replacing this review loses nothing (read-only comparisons) and needs no prompt. */
@@ -82,6 +87,9 @@ export type Review = {
 	/** Optional callback invoked after Quick Fix edits the proposal so caller-specific checks (e.g. No SSL errors, Tidy delta, Plan build) stay accurate. */
 	onRefreshChecks?: (proposedText: string) => Promise<{ checks: Check[]; note?: string; hasNote?: boolean; problems?: Problem[] } | null>;
 };
+
+/** What a comparison shows that follows what it compares. `same`: that nothing differs, and as what the file then is. */
+export type Compared = Pick<Review, "title" | "original" | "proposed" | "compare" | "opensFile"> & { same?: string };
 
 /** A finding of the language server in the proposed code, with every line it was found on. */
 export type Problem = { lines: number[]; error: boolean; message: string };
@@ -189,6 +197,28 @@ export function refreshSslProposalChecks(
 		note: topFindings.length ? topFindings.map((d) => `- ${formatDiagnosticWithHint(d)}`).join("\n") : undefined,
 	};
 }
+/** The comparison in front as it is by now, where that is another than it was opened with. */
+const [compared, setCompared] = createSignal<{ of: Review; now: Compared } | null>(null);
+let following = 0;
+/** Brings the comparison in front up to date: a commit, a file staged or a save has changed what it compares. */
+export async function followComparison(): Promise<void> {
+	const r = currentReview;
+	if (!r?.follow) return;
+	const mine = ++following;
+	const now = await r.follow().catch(() => null);
+	if (now && mine === following && currentReview === r) setCompared({ of: r, now });
+}
+/** What the review in front shows by now; null when there is none. */
+export const reviewNow = (): Compared | null => {
+	const r = review();
+	const latest = compared();
+	return r && latest?.of === r ? latest.now : r;
+};
+/** Stages or takes out what is chosen in the comparison in front; set while one is drawn that can. */
+let takingPart: { unstage: boolean; take: () => void } | null = null;
+/** The step on a part of a file that the comparison in front has, or null. */
+export const partStep = (): { unstage: boolean; take: () => void } | null => takingPart;
+
 export const currentReviewSync = (): Review | null => currentReview;
 export { review };
 
@@ -222,6 +252,16 @@ export function resolveReviewTargetPath(
 		return canon(joinPath(wsRoot, ...raw.split(/[\\/]/)));
 	}
 	return canon(raw);
+}
+
+/**
+ * The file whose change is in front while another one is open behind it: what stands beside the editor (an outline, a
+ * document's properties with their buttons) would be that other file's, and be taken for this one's. Null otherwise.
+ */
+export function otherFileInFront(): string | null {
+	const r = state.centerView === "editors" ? review() : null;
+	const path = resolveReviewTargetPath(r?.path, state.workspace?.root, isInsideWorkspace, canonical);
+	return path && path !== activePath() ? path : null;
 }
 
 /**
@@ -425,6 +465,10 @@ export function ReviewView() {
 	let proposedModel: monaco.editor.ITextModel | undefined;
 	let untouched = 0;
 	const r = untrack(review)!;
+	const now = createMemo((): Compared => {
+		const latest = compared();
+		return latest?.of === r ? latest.now : r;
+	});
 	const isMdReview = /\.(md|markdown)$/i.test(r.path ?? "") || r.language === "markdown";
 	const isCsvReview = /\.(csv|tsv|tab)$/i.test(r.path ?? "") || r.language === "csv";
 	const reviewFormat: ReviewFormat = isMdReview ? "markdown" : isCsvReview ? "csv" : "code";
@@ -467,8 +511,8 @@ export function ReviewView() {
 		remember(layoutKey, next);
 	};
 	const isCodeDiff = () => diffLayout() === "split" || diffLayout() === "inline";
-	const renderedDiff = createMemo(() => (isMdReview && diffLayout() === "rendered" ? buildRenderedMarkdownDiff(r.original, liveProposed()) : null));
-	const csvDiff = createMemo(() => (isCsvReview && diffLayout() === "table" ? diffCsvTables(r.original, liveProposed(), r.path) : null));
+	const renderedDiff = createMemo(() => (isMdReview && diffLayout() === "rendered" ? buildRenderedMarkdownDiff(now().original, liveProposed()) : null));
+	const csvDiff = createMemo(() => (isCsvReview && diffLayout() === "table" ? diffCsvTables(now().original, liveProposed(), r.path) : null));
 	const targetFullPath = createMemo(() =>
 		resolveReviewTargetPath(r.path, state.workspace?.root, isInsideWorkspace, canonical),
 	);
@@ -479,8 +523,8 @@ export function ReviewView() {
 	);
 	const canFixWithAgent = createMemo(() => canShowFixWithAgent(r, isReadOnly(), liveChecks()));
 	const canQuickFix = createMemo(() => canShowQuickFix(r, isReadOnly(), quickFixState()?.fixedCount ?? 0));
-	const leftLabel = r.compare?.left ?? r.sides?.left ?? "Now";
-	const rightLabel = r.compare?.right ?? r.sides?.right ?? "Proposed";
+	const leftLabel = () => now().compare?.left ?? r.sides?.left ?? "Now";
+	const rightLabel = () => now().compare?.right ?? r.sides?.right ?? "Proposed";
 	const label = r.acceptLabel ?? "Accept";
 	const rejectLabel = r.rejectLabel ?? "Reject";
 	const file = () => (r.path ? (r.path.startsWith("untitled:") ? r.path : isInsideWorkspace(r.path) ? relativeInWorkspace(r.path) : relativeTo(state.workspace?.root, r.path)) : "");
@@ -567,9 +611,54 @@ export function ReviewView() {
 		});
 	};
 
+	const changesNow = (): PartChange[] => (editor?.getLineChanges() ?? []).map(partChange);
+	/** Whether the cursor is in a change, or lines of one are chosen. */
+	const [partHere, setPartHere] = createSignal(false);
+	const [taking, setTaking] = createSignal(false);
+	/** Set by a part that was staged: the next working out of the changes goes on to the one after it. */
+	let stepped = false;
+	/** What of the changes is chosen, in the side the keyboard is in: the lines selected or, with none, the whole change the cursor is in. */
+	const partsChosen = (): PartChange[] => {
+		const before = Boolean(editor?.getOriginalEditor().hasTextFocus());
+		const side = before ? editor?.getOriginalEditor() : editor?.getModifiedEditor();
+		const at = side?.getSelection();
+		if (!at) return [];
+		const which = before ? ("before" as const) : ("after" as const);
+		if (at.isEmpty()) return [changeAt(changesNow(), at.startLineNumber, which)].filter((each) => each !== undefined);
+		// Up to the start of a line is without that line.
+		return chosenOf(changesNow(), { first: at.startLineNumber, last: at.endColumn === 1 ? at.endLineNumber - 1 : at.endLineNumber, side: which });
+	};
+	const choosePart = () => void setPartHere(Boolean(r.parts) && partsChosen().length > 0);
+	const takePart = async (changes: PartChange[]) => {
+		if (!r.parts || taking()) return;
+		if (!isCodeDiff()) {
+			chooseLayout("split");
+			return notify(`Choose the lines to ${r.parts.unstage ? "unstage" : "stage"} here, then ask again.`);
+		}
+		if (!changes.length) return notify("The cursor is in no change. Put it in one, or select the lines.");
+		setTaking(true);
+		stepped = true;
+		try {
+			const shown = untrack(now);
+			if (!(await r.parts.take(changes, { original: shown.original, proposed: shown.proposed }))) stepped = false;
+		} finally {
+			if (mountedAlive) {
+				setTaking(false);
+				// The button that was pressed took the keyboard along when it went dim: it goes to the change that is next.
+				if (!document.activeElement || document.activeElement === document.body) editor?.getModifiedEditor().focus();
+			}
+		}
+	};
+	const step = r.parts && { unstage: r.parts.unstage, take: () => void takePart(partsChosen()) };
+	if (step) takingPart = step;
+	onCleanup(() => {
+		if (takingPart === step) takingPart = null;
+	});
+
 	onSettled(() => {
-		const original = monaco.editor.createModel(r.original, r.language);
-		const proposed = (proposedModel = monaco.editor.createModel(r.proposed, r.language));
+		const begun = untrack(now);
+		const original = monaco.editor.createModel(begun.original, r.language);
+		const proposed = (proposedModel = monaco.editor.createModel(begun.proposed, r.language));
 		if (r.original.includes("\n")) proposed.setEOL(original.getEndOfLineSequence());
 		// Keep liveProposed synced to proposedModel's normalized EOL (e.g. CRLF from Windows/Designer originals)
 		// BEFORE the Quick Fix probe runs so applyQuickFix's source-equality guard matches cleanly (ADR 0059).
@@ -587,6 +676,9 @@ export function ReviewView() {
 			fontFamily: codeFont,
 			fixedOverflowWidgets: true,
 			selectionClipboard: false,
+			diffWordWrap: state.settings.wordWrap ? "on" : "off",
+			// What git lists is shown whole: a line set in by one more blank is a change to it too, and can be staged.
+			...(r.follow ? { ignoreTrimWhitespace: false, glyphMargin: Boolean(r.parts) } : {}),
 			// As in the editor (ADR 0034): the same click adds a cursor on both sides of a comparison.
 			multiCursorModifier: state.settings.ctrlClickAddsCursor === false ? "alt" : "ctrlCmd",
 		}));
@@ -599,14 +691,45 @@ export function ReviewView() {
 		let shown = false;
 		const sized = diff.onDidUpdateDiff(() => {
 			const changes = diff.getLineChanges();
-			setSize(changeSize(changes, { before: Boolean(r.original), after: Boolean(diff.getModifiedEditor().getModel()?.getValueLength()) }));
-			if (shown || !changes) return;
+			setSize(changeSize(changes, { before: Boolean(original.getValueLength()), after: Boolean(proposed.getValueLength()) }));
+			drawParts();
+			if ((shown && !stepped) || !changes) return;
+			// Where a part was just staged, on to the change after it; the first one again behind the last.
+			const from = shown ? (diff.getModifiedEditor().getPosition()?.lineNumber ?? 1) : 1;
 			shown = true;
-			if (!changes[0]) return;
-			const first = Math.max(1, changes[0].modifiedStartLineNumber);
-			diff.getModifiedEditor().setPosition({ lineNumber: first, column: 1 });
-			diff.getModifiedEditor().revealLineInCenterIfOutsideViewport(first);
+			stepped = false;
+			const next = changes.find((change) => Math.max(change.modifiedEndLineNumber, change.modifiedStartLineNumber) >= from) ?? changes[0];
+			if (!next) return;
+			// In a line longer than the window the change itself may be far to the right: its first letters are brought into view.
+			const letter = next.charChanges?.find((change) => change.modifiedStartLineNumber > 0);
+			const position = letter ? { lineNumber: letter.modifiedStartLineNumber, column: letter.modifiedStartColumn } : { lineNumber: Math.max(1, next.modifiedStartLineNumber), column: 1 };
+			diff.getModifiedEditor().setPosition(position);
+			diff.getModifiedEditor().revealPositionInCenterIfOutsideViewport(position);
 		});
+		// Beside each change stands the step that stages it alone, or takes it out again, as VS Code has it.
+		const marks = r.parts && diff.getModifiedEditor().createDecorationsCollection();
+		const says = r.parts?.unstage ? "Unstage this change" : "Stage this change";
+		const drawParts = () => {
+			marks?.set(
+				changesNow().map((change) => {
+					const line = Math.max(1, change.to < change.toEnd ? change.to : change.to - 1);
+					return { range: new monaco.Range(line, 1, line, 1), options: { glyphMarginClassName: `part-step codicon codicon-${r.parts!.unstage ? "remove" : "add"}`, glyphMarginHoverMessage: { value: says } } };
+				}),
+			);
+			choosePart();
+		};
+		const pressed = !r.parts ? [] : [
+			diff.getModifiedEditor().onMouseDown((e) => {
+				if (e.target.type !== monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN || !e.event.leftButton || !e.target.element?.classList.contains("part-step")) return;
+				const change = changeAt(changesNow(), e.target.position?.lineNumber ?? 0);
+				if (change) void takePart([change]);
+			}),
+			...[diff.getOriginalEditor(), diff.getModifiedEditor()].flatMap((side) => [
+				side.onDidChangeCursorSelection(choosePart),
+				side.onDidFocusEditorText(choosePart),
+				side.addAction({ id: "ssl-studio.stagePart", label: r.parts!.unstage ? "Unstage Selected Ranges" : "Stage Selected Ranges", contextMenuGroupId: "1_git", run: () => void takePart(partsChosen()) }),
+			]),
+		];
 		const synced = proposed.onDidChangeContent(() => {
 			setLiveProposed(proposed.getValue());
 			// When Ctrl+Z undoes back to the untouched proposal, restore the initial check badges and note immediately.
@@ -660,6 +783,7 @@ export function ReviewView() {
 			if (canCloseOnWindowEscape) window.removeEventListener("keydown", onWindowEscape);
 			if (syncFrame) cancelAnimationFrame(syncFrame);
 			sized.dispose();
+			for (const each of pressed) each.dispose();
 			synced.dispose();
 			for (const stop of stopHoverSevs) stop();
 			editor = undefined;
@@ -678,6 +802,20 @@ export function ReviewView() {
 			});
 		};
 	});
+	// What is compared has changed: the texts are changed where they stand, so that the place looked at stays.
+	createEffect(now, (latest) => {
+		const sides = editor?.getModel();
+		if (!sides) return;
+		for (const [side, model, text] of [[editor!.getOriginalEditor(), sides.original, latest.original], [editor!.getModifiedEditor(), sides.modified, latest.proposed]] as const) {
+			if (sameLines(model.getValue(), text)) continue;
+			const at = side.getPosition();
+			const top = side.getScrollTop();
+			model.setValue(text);
+			if (at) side.setPosition(model.validatePosition(at));
+			side.setScrollTop(top);
+		}
+	});
+	let hidden = false;
 	// Both sides follow the Font size, Code font (including resets to default), read-only state, and explicit Side-by-Side / Inline layout choice.
 	createEffect(
 		() => ({
@@ -686,16 +824,26 @@ export function ReviewView() {
 			sideBySide: diffLayout() !== "inline",
 			codeDiff: isCodeDiff(),
 			readOnly: isReadOnly(),
+			wrap: Boolean(state.settings.wordWrap),
 		}),
-		({ fontSize, fontFamily, sideBySide, codeDiff, readOnly }) => {
+		({ fontSize, fontFamily, sideBySide, codeDiff, readOnly, wrap }) => {
 			editor?.updateOptions({
 				fontSize,
 				fontFamily,
 				readOnly,
 				renderSideBySide: sideBySide,
 				useInlineViewWhenSpaceIsLimited: false,
+				diffWordWrap: wrap ? "on" : "off",
 			});
-			if (codeDiff) queueMicrotask(() => editor?.layout());
+			const wasHidden = hidden;
+			hidden = !codeDiff;
+			if (codeDiff)
+				queueMicrotask(() => {
+					editor?.layout();
+					// Nothing could be brought into view while the rendered one or the table stood in its place.
+					const at = wasHidden && editor?.getModifiedEditor().getPosition();
+					if (at) editor?.getModifiedEditor().revealPositionInCenterIfOutsideViewport(at);
+				});
 		},
 	);
 
@@ -849,7 +997,7 @@ export function ReviewView() {
 				<div class="diff-bar review-bar">
 					<div class="review-head">
 						<div class="review-what">
-							<strong>{r.title}</strong>
+							<strong>{now().title}</strong>
 							<Show when={file()}>
 								<span class="review-path" title={shownPath(r.path ?? "")}>
 									{file()}
@@ -858,7 +1006,7 @@ export function ReviewView() {
 						</div>
 						<p class="review-effect">
 							{r.compare
-								? (r.effect ??
+								? (now().same ?? r.effect ??
 									(diffLayout() === "rendered"
 										? "Shown rendered side by side. Nothing here changes either."
 										: diffLayout() === "table"
@@ -902,7 +1050,12 @@ export function ReviewView() {
 							when={!r.compare}
 							fallback={
 								<>
-									<Show when={r.opensFile && r.path}>
+									<Show when={r.parts && isCodeDiff()}>
+										<button type="button" disabled={!partHere() || taking()} title={r.parts?.unstage ? "Take the change the cursor is in, or the lines selected, out of the next commit" : "Put the change the cursor is in, or the lines selected, into the next commit"} onClick={() => void takePart(partsChosen())}>
+											{r.parts?.unstage ? "Unstage change" : "Stage change"}
+										</button>
+									</Show>
+									<Show when={now().opensFile && r.path}>
 										<button type="button" title="Open the file to edit it, at the line the cursor is on" onClick={openIt}>
 											Open file
 										</button>
@@ -1017,9 +1170,9 @@ export function ReviewView() {
 				{/* Column headers bound strictly to the active diff layout (Defect B11 fix). */}
 				<Show when={diffLayout() === "split" || diffLayout() === "rendered"}>
 					<div class={["diff-sides", { rendered: diffLayout() === "rendered" }]} aria-hidden="true">
-						<span>{leftLabel}</span>
+						<span>{leftLabel()}</span>
 						<span>
-							{rightLabel}{" "}
+							{rightLabel()}{" "}
 							<Show when={!isReadOnly() && diffLayout() === "split"}>
 								<span class="hint">you can edit this side</span>
 							</Show>
@@ -1033,9 +1186,9 @@ export function ReviewView() {
 				<Show when={diffLayout() === "inline"}>
 					<div class="diff-sides inline" aria-hidden="true">
 						<span class="diff-inline-label">
-							{leftLabel}
+							{leftLabel()}
 							<Icon name="arrow-right" class="diff-inline-sep" />
-							{rightLabel}
+							{rightLabel()}
 							<Show when={!isReadOnly()}>
 								<span class="hint">you can edit the proposed lines</span>
 							</Show>
@@ -1110,7 +1263,7 @@ export function ReviewView() {
 											ref={(el) => keepLevel((leftPaneEl = el))}
 											onScroll={() => syncRenderedScroll("left")}
 										>
-											<div class="review-rendered-pane-label" aria-hidden="true">{leftLabel}</div>
+											<div class="review-rendered-pane-label" aria-hidden="true">{leftLabel()}</div>
 											<Show when={showFm()}>
 												<Show
 													when={diff().fmBeforeHtml}
@@ -1137,7 +1290,7 @@ export function ReviewView() {
 											ref={(el) => (rightPaneEl = el)}
 											onScroll={() => syncRenderedScroll("right")}
 										>
-											<div class="review-rendered-pane-label" aria-hidden="true">{rightLabel}</div>
+											<div class="review-rendered-pane-label" aria-hidden="true">{rightLabel()}</div>
 											<Show when={showFm()}>
 												<Show
 													when={diff().fmAfterHtml}

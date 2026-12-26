@@ -220,7 +220,8 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			at.put("src/Due.ssl", ":RETURN 7;\n");
 			at.sh("commit", "-qam", "theirs too");
 			at.sh("switch", "-q", "main");
-			expect((await at.git.merge("pipettes")).conflict).toBe(true);
+			// Not "both changed the same lines": one of them removed a file here, and one is no text.
+			expect(await at.git.merge("pipettes")).toEqual({ ok: false, conflict: true, message: "pipettes is merged into main, and 3 files are in conflict. Settle them, then commit." });
 			const files = (await at.git.status())!.files;
 			expect(files.map((file) => conflictSaid(file))).toEqual([
 				"Changed on both sides, and git cannot put the two together.",
@@ -230,7 +231,13 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			const offered = (file: (typeof files)[number]) => rowMenuEntries(file, false).includes(GIT_ACTIONS.acceptIncoming);
 			expect(files.map(offered)).toEqual([true, true, true]);
 			expect(offered({ ...files[0]!, twoTexts: true })).toBe(false);
+			// Whose the one in the folder is, for a page that cannot show it by marks.
+			expect(await at.git.sides(bytes)).toEqual({ current: 5, incoming: 7, folder: "current" });
+			expect(await at.git.sides(gone)).toEqual({ current: null, incoming: 11, folder: "incoming" });
+			at.put("docs/scan.bin", "\0a third");
+			expect((await at.git.sides(bytes))!.folder).toBe("neither");
 			await at.git.takeSide(bytes, "incoming");
+			expect(await at.git.sides(bytes)).toBeNull();
 			await at.git.takeSide(gone, "incoming");
 			await at.git.takeSide(changed, "incoming");
 			expect(at.read("docs/scan.bin")).toBe("\0theirs");

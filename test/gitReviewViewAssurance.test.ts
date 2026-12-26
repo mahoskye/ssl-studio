@@ -576,11 +576,12 @@ const {
 	reconcileOpenTabsForRepo,
 	refreshGit,
 	showChange,
+	stageSelection,
 	useGit,
 	commit,
 } = await import("../src/view/git");
-const { closeReview, openComparison, openReview, renderMarkdownBlockHtml, resolveReviewTargetPath, review, ReviewView } = await import("../src/view/editor/Review");
-const { gitRemoteForRepo, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
+const { closeReview, openComparison, openReview, otherFileInFront, renderMarkdownBlockHtml, resolveReviewTargetPath, review, reviewNow, ReviewView } = await import("../src/view/editor/Review");
+const { gitRemoteForRepo, gitFilesSinceCommand, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { useGitMarks } = await import("../src/view/editor/gitMarks");
 const gitPanelMod = await import("../src/view/panels/Git");
 const { commitShortcutLabel, GitPanel, gitPanelStateForTest, repoMultiSelectLabel, startAmend, undoLastCommit } = gitPanelMod;
@@ -1148,9 +1149,9 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 		);
 	});
 
-	test("[REQ-26] a merge goes first to what is settled in its text, and asks of a file without marks which side it is to be", async () => {
+	test("[REQ-26] a merge goes first to what is settled in its text, and asks of a file without marks which side it is to be, where that has no page that offers both", async () => {
 		const both = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> pipettes\n";
-		const left = new Map<string, object>([["/ws/scan.bin", {}], ["/ws/Due.ssl", { twoTexts: true }]]);
+		const left = new Map<string, object>([["/ws/Gone.ssl", { gone: "here" }], ["/ws/scan.bin", {}], ["/ws/Due.ssl", { twoTexts: true }]]);
 		const taken: unknown[] = [];
 		await withMockBackendWs(
 			async (method, args) => {
@@ -1161,7 +1162,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				return null;
 			},
 			async () => {
-				const { openFirstConflict, refreshGit } = await import("../src/view/git");
+				const { conflictWithoutMarks, openFirstConflict, refreshGit } = await import("../src/view/git");
 				setState((s) => {
 					s.workspace = { id: "ws-sides", root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
 				});
@@ -1178,10 +1179,17 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				await refreshGit();
 				flush();
 				await openFirstConflict("/ws");
-				expect([offered.title, offered.placeholder]).toEqual(["scan.bin", "Changed on both sides, and git cannot put the two together."]);
-				expect(taken).toEqual([["/ws/scan.bin", "incoming"]]);
+				expect([offered.title, offered.placeholder]).toEqual(["Gone.ssl", "Removed here, and changed in what is merged."]);
+				expect(taken).toEqual([["/ws/Gone.ssl", "incoming"]]);
 				flush();
-				expect(snapshot(state).messages.at(-1)!.text).toBe("scan.bin is taken as the other branch has it, and staged.");
+				expect(snapshot(state).messages.at(-1)!.text).toBe("Gone.ssl is taken as the other branch has it, and staged.");
+				// The next one is no text: its page says so and offers both, and no question lies over it.
+				expect(snapshot(state).groups[0]!.active).toBe("/ws/scan.bin");
+				expect(conflictWithoutMarks("/ws/scan.bin")).toBeDefined();
+				expect(conflictWithoutMarks("/ws/Due.ssl")).toBeUndefined();
+				await openFirstConflict("/ws");
+				expect(taken).toHaveLength(1);
+				closeTab("/ws/scan.bin");
 				closeTab("/ws/Due.ssl");
 				setState((s) => {
 					s.workspace = null;
@@ -1216,7 +1224,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 			async () => {
 				const { gitCreateBranchForRepo } = await import("../src/view/commands");
 				const { refreshGit, savedForCommit, stageSettled } = await import("../src/view/git");
-				const { takeSide } = await import("../src/view/editor/conflictMarks");
+				const { afterLastConflict, takeSide } = await import("../src/view/editor/conflictMarks");
 				const { markdownMode, setTableTextMode, tableTextMode } = await import("../src/view/state");
 				setState((s) => {
 					s.workspace = ws;
@@ -1265,6 +1273,24 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				expect(disk).toBe("head\ntheirs\n");
 				expect(staged).toBe(true);
 				flush();
+				// Said of the file in front, and gone with it: of a merge of six files six such words stood over the work.
+				staged = false;
+				await refreshGit();
+				flush();
+				await afterLastConflict("/ws/settings.csv");
+				flush();
+				const notice = snapshot(state).messages.at(-1)!;
+				expect([notice.text, notice.now!()]).toEqual(["No conflict is left in settings.csv.", "No conflict is left in settings.csv."]);
+				await openFile("/ws/next.ssl", { keep: true });
+				flush();
+				expect(notice.now!()).toBeNull();
+				closeTab("/ws/next.ssl");
+				flush();
+				expect(notice.now!()).not.toBeNull();
+				staged = true;
+				await refreshGit();
+				flush();
+				expect(notice.now!()).toBeNull();
 				// Settled, and still in front: the page is not turned under the hand.
 				expect(tableTextMode("/ws/settings.csv")).toBe(true);
 				expect(typeof takeSide).toBe("function");
@@ -3072,6 +3098,153 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 					dispose();
 					repoModel.dispose();
 				}
+			},
+		);
+	});
+});
+
+describe("a change that is shown follows what git has of the file", () => {
+	/** A folder of one file, with git's texts of it as the test sets them. */
+	async function withFile(at: { head: string; index: string; disk: string; staged: GitStatus["files"][number]["staged"]; unstaged: GitStatus["files"][number]["unstaged"] }, run: (calls: unknown[][]) => Promise<void>) {
+		const calls: unknown[][] = [];
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: at.staged || at.unstaged ? [{ path: "/follow/a.ssl", staged: at.staged, unstaged: at.unstaged }] : [] } satisfies GitStatus;
+				if (method === "gitBase") return args[1] === "head" ? at.head : at.index;
+				if (method === "read") return { text: at.disk, encoding: "utf-8", binary: false, size: at.disk.length, mtime: 1 };
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "gitStageParts") {
+					calls.push(args);
+					at.index = at.disk;
+					at.staged = "modified";
+					at.unstaged = null;
+				}
+				return null;
+			},
+			async () => {
+				resetViewTestState();
+				setState((s) => {
+					s.workspace = { id: "ws-follow", root: "/follow", name: "Follow", folders: [{ path: "/follow", name: "Follow", primary: true }] };
+				});
+				flush();
+				await refreshGit();
+				flush();
+				try {
+					await run(calls);
+				} finally {
+					closeReview();
+					flush();
+				}
+			},
+		);
+	}
+
+	test("[REQ-28] after a commit it says that nothing differs any more, and after staging what it is then compared with", async () => {
+		const at = { head: "a\n", index: "a\n", disk: "b\n", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		await withFile(at, async () => {
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			expect(reviewNow()).toMatchObject({ original: "a\n", proposed: "b\n", compare: { left: "The last commit" } });
+			// A part of it is staged elsewhere: the left side is what is staged.
+			Object.assign(at, { index: "a2\n", staged: "modified" });
+			await refreshGit();
+			await Bun.sleep(20);
+			flush();
+			expect(reviewNow()).toMatchObject({ original: "a2\n", proposed: "b\n", compare: { left: "As it is staged" } });
+			Object.assign(at, { head: "b\n", index: "b\n", staged: null, unstaged: null });
+			await refreshGit();
+			await Bun.sleep(20);
+			flush();
+			expect(reviewNow()).toMatchObject({ original: "b\n", proposed: "b\n", same: "Nothing differs any more: a.ssl is as the last commit has it." });
+		});
+	});
+
+	test("[REQ-14] while the change of another file is in front, the open file's outline and properties are not beside it", async () => {
+		const at = { head: "a\n", index: "a\n", disk: "b\n", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		await withFile(at, async () => {
+			await openFile("/follow/ticket.md", { keep: true });
+			flush();
+			expect(otherFileInFront()).toBeNull();
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			expect(activePath()).toBe("/follow/ticket.md");
+			expect(otherFileInFront()).toBe("/follow/a.ssl");
+			closeReview();
+			flush();
+			expect(otherFileInFront()).toBeNull();
+			// Its own file open behind it: what stands beside it is its own.
+			await openFile("/follow/a.ssl", { keep: true });
+			flush();
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			expect(otherFileInFront()).toBeNull();
+			closeTab("/follow/ticket.md");
+			closeTab("/follow/a.ssl");
+		});
+	});
+
+	test("[REQ-27] in the editor the selected lines are staged, of the texts they were chosen in; unsaved ones are not", async () => {
+		const at = { head: "a\nb\nc\n", index: "a\nb\nc\n", disk: "A\nb\nC\n", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		await withFile(at, async (calls) => {
+			await openFile("/follow/a.ssl", { keep: true });
+			flush();
+			await stageSelection(false, { first: 2, last: 2, empty: true });
+			expect(calls).toEqual([]);
+			setState((s) => {
+				s.dirty["/follow/a.ssl"] = true;
+			});
+			flush();
+			await stageSelection(false, { first: 3, last: 3, empty: true });
+			expect(calls).toEqual([]);
+			setState((s) => {
+				s.dirty = {};
+			});
+			flush();
+			await stageSelection(false, { first: 2, last: 3, empty: false });
+			expect(calls).toEqual([["/follow/a.ssl", { original: at.head, proposed: at.disk, changes: [{ from: 3, fromEnd: 4, to: 3, toEnd: 4 }] }]]);
+		});
+	});
+});
+
+describe("the files changed since a tag", () => {
+	test("[REQ-29] are saved where the user says, without those that differ in line ends alone when that is chosen, and nothing is written over", async () => {
+		const written: unknown[][] = [];
+		const asked: string[] = [];
+		const commit = (sha: string, subject: string, path: string) => ({ sha, shortSha: sha, time: 1, author: "T", subject, files: [{ status: "M", path, inWorkspace: true }] });
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+				if (method === "gitTags") return [{ name: "v4.2", sha: "aaaaaaa", time: 1 }];
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }] };
+				if (method === "gitRecentLog") return [{ ...commit("bbbbbbb", "last", "a"), refs: [], parents: [] }];
+				if (method === "gitFilesSince") return { files: [{ path: "src/Due.ssl", change: "changed" }, { path: "src/Ends.ssl", change: "changed" }], endsOnly: ["src/Ends.ssl"], commits: [commit("ccccccc", "MET-1: Due", "src/Due.ssl"), commit("ddddddd", "Tidy", "src/Ends.ssl")], notHere: 0 };
+				if (method === "create" && String(args[0]).endsWith("there.csv")) throw new Error("there.csv is there already.");
+				if (method === "write") return written.push(args.slice(0, 2)), { mtime: 2 };
+				if (method === "read") return { text: "File,Change,Tickets\n", encoding: "utf-8", binary: false, size: 20, mtime: 1 };
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return null;
+			},
+			async () => {
+				resetViewTestState();
+				setState((s) => {
+					s.workspace = { id: "ws-since", root: "/since", name: "Since", folders: [{ path: "/since", name: "Since", primary: true }] };
+				});
+				flush();
+				await refreshGit();
+				flush();
+				let offered: any;
+				quickPickHandler = async (opts) => ((offered = opts.items), opts.items[0].value);
+				chooseHandler = async (text) => (asked.push(text), "Leave out");
+				const names = ["there.csv", "turnover"];
+				askHandler = async () => names.shift() ?? null;
+				await gitFilesSinceCommand("/since");
+				flush();
+				expect(offered.map((item: any) => item.value.ref)).toEqual(["refs/tags/v4.2"]);
+				expect(asked).toEqual(["2 files have changed since v4.2. One of them differs only in line ends or blanks at line ends."]);
+				expect(written).toEqual([["/since/turnover.csv", "File,Change,Tickets\nsrc/Due.ssl,CHANGED,MET-1\n"]]);
+				expect(activePath()).toBe("/since/turnover.csv");
+				expect(snapshot(state).messages.at(-1)!.text).toBe("1 file changed since v4.2, in 1 commit.");
+				closeTab("/since/turnover.csv");
 			},
 		);
 	});

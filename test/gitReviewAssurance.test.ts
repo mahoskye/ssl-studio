@@ -27,6 +27,9 @@ import {
 	buildGitFileTree,
 	commitSubjectMetrics,
 	formatRelativeCommitTime,
+	GRAPH_MIN_H,
+	graphHeightFrom,
+	nextGraphHeight,
 	parseGitDecorations,
 	parseStoredGraphOpen,
 	parseStoredViewMode,
@@ -1746,4 +1749,24 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 			backend.dispose();
 		}
 	}, 30_000);
+});
+
+describe("the Source Control panel", () => {
+	test("[REQ-12] the graph keeps the height it was dragged to, and leaves room for the changes above it", () => {
+		expect([graphHeightFrom(null), graphHeightFrom(""), graphHeightFrom("tall")]).toEqual([null, null, null]);
+		expect(graphHeightFrom("240")).toBe(240);
+		expect(graphHeightFrom("3")).toBe(GRAPH_MIN_H);
+		// Its border goes down: it is lower. Up: higher, as far as there is room.
+		expect(nextGraphHeight(300, 80, 800)).toBe(220);
+		expect(nextGraphHeight(300, -80, 800)).toBe(380);
+		expect(nextGraphHeight(300, -900, 800)).toBe(540);
+		expect(nextGraphHeight(300, 900, 800)).toBe(GRAPH_MIN_H);
+		// In a window with no room for both.
+		expect(nextGraphHeight(300, -900, 200)).toBe(GRAPH_MIN_H);
+	});
+
+	test("[REQ-11] a row's words are not marked as text when rows are chosen with Shift", () => {
+		const css = readFileSync(join(import.meta.dir, "../src/view/style.css"), "utf8");
+		expect(css).toMatch(/^\[data-row\] \{ user-select: none; \}$/m);
+	});
 });

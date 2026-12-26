@@ -343,6 +343,7 @@ and crash recovery.
 | `2026-12-25` | Activity bar | `REQ-03` | A right click opens a menu; it moved the panel to the other side at once. |
 | `2026-12-25` | Ctrl+A | `REQ-05` | With the keyboard on a button it marks nothing of the window. |
 | `2026-12-25` | Same notice again | `REQ-16` | "Cleared 3 cells" takes the place of "Cleared 1 cell"; the bell keeps both. |
+| `2026-12-25` | Tab in front | `REQ-12` | It stays in sight when a tab opens beside it or its name grows; it was cut off at the right. |
 
 ---
 

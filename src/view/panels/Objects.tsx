@@ -13,7 +13,8 @@ import { headingWikiLinkForDoc } from "../editor/markdownHtml";
 import { mdOutline } from "../editor/mdOutline";
 import { monaco } from "../editor/monaco";
 import { isSafeDiagnosticUri, lspReadyEpoch, session, type WorkspaceSymbol } from "../lsp/session";
-import { activeDoc, activePath, canonical, documents, isInsideWorkspace, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, canonical, displayName, documents, isInsideWorkspace, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { otherFileInFront } from "../editor/Review";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { cycleRegionColor, isRegion, regionColor, symbolPath } from "../editor/regions";
 import { isPlanPath, PROCEDURE_DRAG } from "../plan/model";
@@ -1299,8 +1300,27 @@ function PlanOutline(props: { filter?: string; compact?: boolean; label?: string
 	);
 }
 
-/** Shared symbol tree used by both the Document outline panel and Explorer's collapsible Outline drawer. */
+/** Shared symbol tree used by both the Document outline panel and Explorer's collapsible Outline drawer: of the file in front, or none. */
 export function SymbolOutline(props: { filter?: string; compact?: boolean; label?: string }) {
+	return (
+		<Show
+			when={otherFileInFront()}
+			fallback={<OpenFileOutline filter={props.filter} compact={props.compact} label={props.label} />}
+		>
+			{(path) => (
+				<p class="hint">
+					A change in {displayName(path())} is in front.{" "}
+					<button type="button" class="link" onClick={() => void openFile(path(), { keep: true })}>
+						Open the file
+					</button>{" "}
+					for its outline.
+				</p>
+			)}
+		</Show>
+	);
+}
+
+function OpenFileOutline(props: { filter?: string; compact?: boolean; label?: string }) {
 	const path = () => activePath();
 	const filter = () => props.filter ?? "";
 	const toggle = (key: string) =>
@@ -1455,12 +1475,12 @@ export function createObjectsFilterState() {
 export function Objects() {
 	const { filter, setFilter, filterBox } = createObjectsFilterState();
 	const [planTab, setPlanTab] = createSignal<"outline" | "procedures">("outline");
-	const isPlan = () => isPlanPath(activePath());
-	const isMd = () => isMarkdown(activePath());
+	const isPlan = () => !otherFileInFront() && isPlanPath(activePath());
+	const isMd = () => !otherFileInFront() && isMarkdown(activePath());
 	const mdTab = activeMarkdownTab;
 	const showMdInfo = () => isMd() && mdTab() === "info";
-	const showOutlineControls = () => !(isPlan() && planTab() === "procedures") && !showMdInfo();
-	const showFilterInput = () => !showMdInfo();
+	const showOutlineControls = () => !(isPlan() && planTab() === "procedures") && showFilterInput();
+	const showFilterInput = () => !showMdInfo() && !otherFileInFront();
 
 	let mdInfoTabEl: HTMLButtonElement | undefined;
 	let mdOutlineTabEl: HTMLButtonElement | undefined;

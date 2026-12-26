@@ -17,6 +17,7 @@ import { isLocalModelRef } from "./agent";
 import { saveReplacing } from "./atomic";
 import { dirs, workspaceDir } from "./paths";
 import { projectSettings, readProject } from "./project";
+import { historyKey } from "./history";
 import { Serial } from "./serial";
 import { assertPathInsideRoot, hasDotGitPathSegment, isGitMetadataPath, isPathInsideRoot, resolveRealPath } from "./workspace";
 
@@ -41,6 +42,13 @@ export const USER_ONLY_SETTINGS = new Set([
 	"editorKeys",
 	"markdownKeys",
 ]);
+
+/**
+ * The ticket somebody works on is theirs, and is another one tomorrow. In the project's settings.json it was a change
+ * to commit at every switch, and a colleague's ticket after every pull. It is kept beside the app's own files, for
+ * each workspace, and is in none of the settings files (ADR 0087).
+ */
+const OWN_STATE = "activeTicket";
 
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const OBJECT_KEYS = new Set(["layout", "limits", "regionColors", "keys", "editorKeys", "markdownKeys", "ssl"]);
@@ -67,7 +75,7 @@ function clonePlain(obj: Record<string, unknown>): Record<string, unknown> {
 export function stripUserOnly<T extends Record<string, unknown>>(obj: T): Partial<Settings> {
 	const out: Record<string, unknown> = {};
 	for (const [k, v] of Object.entries(obj)) {
-		if (UNSAFE_KEYS.has(k) || USER_ONLY_SETTINGS.has(k)) continue;
+		if (UNSAFE_KEYS.has(k) || USER_ONLY_SETTINGS.has(k) || k === OWN_STATE) continue;
 		out[k] = v;
 	}
 	return out as Partial<Settings>;
@@ -443,6 +451,24 @@ export class SettingsStore {
 		return primary;
 	}
 
+	/** Where the ticket of the workspace that is open is kept; null when none is open. */
+	private ticketFile(): string | null {
+		const of = this.ctx.workspaceFile?.() ?? this.root();
+		return of ? join(dirs.state, "ticket", `${historyKey(of, of).rootKey}.json`) : null;
+	}
+
+	private async ticket(): Promise<string | undefined> {
+		const path = this.ticketFile();
+		const kept = path ? (await readJson<{ ticket?: unknown }>(path, {}, isPlainObject))?.ticket : undefined;
+		return typeof kept === "string" && kept.trim() ? kept : undefined;
+	}
+
+	private async saveTicket(ticket: unknown): Promise<void> {
+		const path = this.ticketFile();
+		if (!path) throw new Error("no workspace open");
+		await atomicWrite(path, JSON.stringify({ of: this.ctx.workspaceFile?.() ?? this.root(), ticket: typeof ticket === "string" ? ticket : "" }) + "\n");
+	}
+
 	private path(scope: SettingsScope, folderRoot?: string) {
 		if (scope === "user") return join(dirs.config, "settings.json");
 		if (this.usingWorkspaceFile(scope)) return this.ctx.workspaceFile!()!;
@@ -468,7 +494,7 @@ export class SettingsStore {
 			if (wrong) problems.push(`${path} ${wrong}, so none of its settings are used. It is not written over until it is mended by hand, or removed.`);
 			return held;
 		};
-		const user = checked(await read(this.path("user")));
+		const { [OWN_STATE]: _, ...user } = checked(await read(this.path("user")));
 		const primaryRoot = this.root();
 		let rawWorkspace: Record<string, unknown> = {};
 		if (primaryRoot) {
@@ -520,6 +546,8 @@ export class SettingsStore {
 		const effective = rawFolder !== undefined && folder ? merge(user, project, workspace, folder) : merge(user, project, workspace);
 		const own = typeof user.agentModel === "string" && user.agentModel.trim() !== "";
 		if (!own && isLocalModelRef(chosen.agentModel)) effective.agentModel = chosen.agentModel;
+		const ticket = await this.ticket();
+		if (ticket) effective.activeTicket = ticket;
 		return {
 			effective,
 			user,
@@ -530,6 +558,20 @@ export class SettingsStore {
 	}
 
 	async save(scope: SettingsScope, patch: SettingsPatch, folderRoot?: string) {
+		if (isPlainObject(patch) && OWN_STATE in patch) {
+			const { [OWN_STATE]: ticket, ...rest } = patch;
+			const of = this.ticketFile();
+			await this.saves.run("settings", async () => {
+				if (this.ticketFile() !== of) throw new Error("Workspace changed before settings could be saved.");
+				if (ticket !== undefined) await this.saveTicket(ticket);
+			});
+			if (!Object.keys(rest).length) return (await this.load(folderRoot)).effective;
+			return this.saveIn(scope, rest, folderRoot);
+		}
+		return this.saveIn(scope, patch, folderRoot);
+	}
+
+	private async saveIn(scope: SettingsScope, patch: SettingsPatch, folderRoot?: string) {
 		const expectedPrimary = this.root();
 		const expectedWsFile = this.ctx.workspaceFile?.() ?? null;
 		const isWsFile = this.usingWorkspaceFile(scope);
@@ -562,7 +604,7 @@ export class SettingsStore {
 			}
 			const next: Record<string, unknown> = {};
 			for (const [key, value] of Object.entries(current)) {
-				if (UNSAFE_KEYS.has(key)) continue;
+				if (UNSAFE_KEYS.has(key) || key === OWN_STATE) continue;
 				if (scope !== "user" && USER_ONLY_SETTINGS.has(key)) continue;
 				next[key] = value;
 			}
@@ -659,7 +701,7 @@ export class SettingsStore {
 			const next: Record<string, unknown> = {};
 			const strippedUserOnly: string[] = [];
 			for (const [key, value] of Object.entries(parsed)) {
-				if (UNSAFE_KEYS.has(key) || value === undefined || value === null) continue;
+				if (UNSAFE_KEYS.has(key) || key === OWN_STATE || value === undefined || value === null) continue;
 				if (scope !== "user" && USER_ONLY_SETTINGS.has(key)) {
 					strippedUserOnly.push(key);
 					continue;

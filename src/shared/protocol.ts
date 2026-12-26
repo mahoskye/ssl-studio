@@ -2,6 +2,7 @@
 // The same API travels over Electrobun's RPC in the app and over a WebSocket
 // in the browser host (src/bun/web.ts); src/bun/backend.ts implements it.
 
+import type { FilesSince } from "./filesSince";
 import type {
 	AgentCustomizationsSnapshot,
 	AgentMode,
@@ -32,6 +33,7 @@ import type { OutputChannelId, OutputLevel } from "./outputChannels";
 import type { TerminalCreateRequest, TerminalInfo, TerminalProfile } from "./terminal";
 import type { Groups, OpenText, SearchOptions } from "./searchPattern";
 import type { GitStatus } from "./gitStatus";
+import type { PartChange } from "./stageParts";
 
 export type Entry = { name: string; path: string; kind: "file" | "dir"; size: number };
 
@@ -299,8 +301,16 @@ export type GitBlameLine = { sha: string; shortSha: string; author: string; date
 export type GitBranchInfo = { name: string; current: boolean; upstream?: string; lastSubject?: string };
 export type GitBranchesResult = { current: string; branches: GitBranchInfo[] };
 export type GitActionResult = { ok: boolean; message: string };
+/** The sides of a file in conflict: how large each is, null where that side removed it. */
+export type GitSides = { current: number | null; incoming: number | null; folder: "current" | "incoming" | "neither" };
 /** `conflict`: the branch is in, and some files have both sides' lines, to be settled. */
 export type GitMergeResult = GitActionResult & { conflict?: boolean };
+/**
+ * Chosen lines of a file's changes. `original` and `proposed` are the two texts they were chosen in: git's and the
+ * folder's, or with `unstage` the last commit's and the one that is staged. `from` is the name the file had there.
+ */
+export type StageParts = { unstage?: boolean; original: string; proposed: string; from?: string; changes: PartChange[] };
+
 /** What a stash takes: only these files, and also those git does not follow yet. */
 export type GitStashOptions = { paths?: string[]; untracked?: boolean };
 export type GitStashResult = { ok: boolean; message: string; entries?: { ref: string; message: string }[] };
@@ -434,7 +444,7 @@ export type Settings = {
 	csvTable?: CsvTableConfig;
 	/** SQL dialect used when formatting standalone .sql files (default "tsql" for SQL Server STARLIMS). */
 	sqlDialect?: SqlDialect;
-	/** Active focused ticket key (persisted per workspace) coordinating Agent, Git, Search, Docs, Graph & Explorer. */
+	/** Active focused ticket key (kept for each workspace with the app's own files, in no settings file) coordinating Agent, Git, Search, Docs, Graph & Explorer. */
 	activeTicket?: string;
 };
 
@@ -575,6 +585,8 @@ export interface BackendApi {
 	gitTags(repoRoot?: string): Promise<{ name: string; sha: string; time: number }[]>;
 	/** Short/full HEAD commit SHA for audit manifests (null outside git or unborn HEAD). */
 	gitHeadSha(repoRoot?: string): Promise<string | null>;
+	/** What changed between a tag, a branch or a commit and the last commit here. Refused with a word where there is no such thing. */
+	gitFilesSince(ref: string, repoRoot?: string): Promise<FilesSince>;
 	/** Local Git commits in `from..to` range with changed file statuses (ADR 0022). */
 	gitRangeLog(from: string, to?: string, limit?: number, repoRoot?: string): Promise<TicketGitCommit[]>;
 	/** Before (`sha~1`) and after (`sha`) file text for a single Git commit diff. */
@@ -606,6 +618,8 @@ export interface BackendApi {
 	/** Puts files into the next commit as they are now; takes them out of it again. */
 	gitStage(paths: string[]): Promise<void>;
 	gitUnstage(paths: string[]): Promise<void>;
+	/** Puts chosen lines of a file's changes into the next commit, or takes them out of it. The file in the folder stays as it is (ADR 0087). */
+	gitStageParts(path: string, parts: StageParts): Promise<void>;
 	/** Commits what is staged. Says what git said of it, in a line. */
 	gitCommit(message: string, repoRoot?: string): Promise<string>;
 	/**
@@ -615,6 +629,8 @@ export interface BackendApi {
 	gitDiscard(path: string): Promise<void>;
 	/** Settles a file in conflict with one side of it, whole, and stages it. A text as it was is kept in its local history first. */
 	gitTakeSide(path: string, side: "current" | "incoming"): Promise<void>;
+	/** The two sides of a file in conflict, and which of them the folder holds. Null when it is not in conflict. */
+	gitSides(path: string): Promise<GitSides | null>;
 	/** A picture's bytes, for showing it: its kind ("image/png") and the bytes in base64. */
 	image(path: string): Promise<{ type: string; base64: string }>;
 	/** Saves a binary picture (base64 payload) inside the workspace (e.g. clipboard paste or drag-and-drop into Markdown). */

@@ -7,11 +7,15 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { Subprocess } from "bun";
 import { hasConflictMarks, namesSaid, parseStatus, stashName, type GitFile, type GitStatus } from "../shared/gitStatus";
 import { commits, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RemoteOptions } from "../shared/gitRemote";
-import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeResult, GitStashOptions, GitStashResult, TicketGitCommit } from "../shared/protocol";
-import { decode, looksBinary } from "./encoding";
+import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeResult, GitSides, GitStashOptions, GitStashResult, StageParts, TicketGitCommit } from "../shared/protocol";
+import type { FilesSince } from "../shared/filesSince";
+import { sameLines, turned, withChanges } from "../shared/stageParts";
+import { decode, encode, encodingOf, looksBinary, type Encoding } from "./encoding";
 
+/** Given no keyboard; now and then a text to read. */
+type GitProc = Subprocess<"ignore" | Uint8Array, "pipe", "pipe">;
 type Ran = { code: number; out: Uint8Array; err: string; truncated?: boolean };
-type RunOptions = { timeoutMs?: number; maxStdoutBytes?: number; cwd?: string; guard?: () => void };
+type RunOptions = { stdin?: Uint8Array; timeoutMs?: number; maxStdoutBytes?: number; cwd?: string; guard?: () => void };
 
 /** As many paths as one git command is given. */
 const BATCH = 100;
@@ -59,12 +63,12 @@ export function gitTreeKillCommand(pid: number | undefined, platform: string = p
 	return ["taskkill", "/T", "/F", "/PID", String(pid)];
 }
 
-function isGitProcEnded(proc: Subprocess<"ignore", "pipe", "pipe">): boolean {
+function isGitProcEnded(proc: GitProc): boolean {
 	return proc.exitCode !== null || proc.signalCode !== null;
 }
 
 /** Terminates a git child process with Windows tree-kill (`taskkill /T /F`) and POSIX `SIGKILL` escalation. */
-function terminateGitProc(proc: Subprocess<"ignore", "pipe", "pipe">, force = false, graceMs = 450): void {
+function terminateGitProc(proc: GitProc, force = false, graceMs = 450): void {
 	if (isGitProcEnded(proc)) return;
 	const winCmd = gitTreeKillCommand(proc.pid);
 	if (winCmd) {
@@ -466,6 +470,19 @@ function parseCommitLogZ(
 	return commits;
 }
 
+/**
+ * The encoding two versions of a file are both in, null when they are in different ones. A text of plain letters alone
+ * reads the same as UTF-8 and as Windows-1252, and says nothing of which it is: then the other one does.
+ */
+function commonEncoding(a: Uint8Array, b: Uint8Array): Encoding | null {
+	const [one, two] = [encodingOf(a), encodingOf(b)];
+	if (one === two) return one;
+	const plain = (bytes: Uint8Array) => bytes.every((byte) => byte < 0x80);
+	const either = (encoding: Encoding) => encoding === "utf-8" || encoding === "windows-1252";
+	if (a.length === 0 || (plain(a) && either(two))) return two;
+	return b.length === 0 || (plain(b) && either(one)) ? one : null;
+}
+
 export class Git {
 	private top: string | null | undefined;
 	private realTop: string | null = null;
@@ -478,7 +495,7 @@ export class Git {
 	/** The question git is answering now, or answered last: the next one waits for it. */
 	private last: Promise<unknown> = Promise.resolve();
 	/** Active git child processes killed on `dispose()` (removed only once `proc.exited` settles). */
-	private active = new Set<Subprocess<"ignore", "pipe", "pipe">>();
+	private active = new Set<GitProc>();
 	/** Immediate cancel/kill hooks for active spawns so `dispose()` releases hanging stream reads too. */
 	private activeCancels = new Set<() => void>();
 	private disposed = false;
@@ -548,7 +565,7 @@ export class Git {
 		const maxStdoutBytes = options?.maxStdoutBytes ?? this.defaultMaxStdoutBytes;
 		const cwd = options?.cwd ?? this.root;
 		const proc = Bun.spawn(["git", "--no-optional-locks", "--literal-pathspecs", ...LONG_PATHS, "-C", cwd, ...args], {
-			stdin: "ignore",
+			stdin: options?.stdin ?? "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
 			env: gitEnv(),
@@ -1218,6 +1235,40 @@ export class Git {
 		return parseCommitLogZ(text(ran.out), this.prefix, false);
 	}
 
+	/**
+	 * The files that differ between a tag, a branch or a commit and the last commit here, and the commits in between with
+	 * their whole messages. Where the other side has gone on by itself, it is what changed here since the two parted: what
+	 * was done over there is not undone here. A merge counts for what it settled itself, not for all it brought in.
+	 */
+	async filesSince(ref: string): Promise<FilesSince> {
+		if (!(await this.repository())) throw new Error("This folder is not in a git repository.");
+		const clean = ref.trim();
+		const found = clean && !clean.startsWith("-") ? await this.run(["rev-parse", "--verify", "--quiet", "--end-of-options", `${clean}^{commit}`]) : null;
+		if (!found || found.code !== 0) throw new Error(`git knows no tag, branch or commit ${clean || "without a name"} here.`);
+		const from = text(found.out).trim();
+		const parted = await this.run(["merge-base", from, "HEAD"]);
+		if (parted.code !== 0) throw new Error(`${clean} and what is here have no commit in common.`);
+		const base = text(parted.out).trim();
+		const plain = ["-c", "core.quotePath=false"];
+		const between = ["--no-renames", "--no-ext-diff", "-z", base, "HEAD", "--", "."];
+		const changed = parseNameStatusZ(await this.done([...plain, "diff", "--name-status", ...between]));
+		// With the ends of lines left out of it, a file that differs in nothing else has no line to count.
+		const counted = (await this.done([...plain, "diff", "--numstat", "--ignore-space-at-eol", ...between])).split("\0").map((each) => each.split("\t"));
+		const more = new Set(counted.filter(([added, gone]) => added !== "0" || gone !== "0").map((each) => each.slice(2).join("\t")));
+		const here = (path: string) => (this.prefix && path.startsWith(this.prefix) ? path.slice(this.prefix.length) : path);
+		// Every commit's own changes, and of a merge what it has from none of its parents.
+		const log = await this.done([...plain, "log", "-c", "--no-renames", "--format=%x1e%H%x1f%h%x1f%ct%x1f%an%x1f%B", "--name-status", "-z", `${from}..HEAD`, "--"]);
+		// One that is new and empty has no line to count either, and one whose mode alone changed is changed.
+		const modified = changed.filter(({ status }) => status === "M").map(({ path }) => path);
+		const modes = modified.some((path) => !more.has(path)) ? text((await this.run([...plain, "diff", "--summary", ...between])).out) : "";
+		return {
+			files: changed.map(({ status, path }) => ({ path: here(path), change: status === "A" ? "added" : status === "D" ? "deleted" : "changed" })),
+			endsOnly: modified.filter((path) => !more.has(path) && !modes.includes(` ${path}`)).map(here),
+			commits: parseCommitLogZ(log, this.prefix, false),
+			notHere: Number(await this.done(["rev-list", "--count", `HEAD..${from}`])) || 0,
+		};
+	}
+
 	/** Paths as git is given them, a hundred to a command: a command line is only so long, on Windows shortest of all. */
 	private async batches(paths: string[]): Promise<string[][]> {
 		const names = await Promise.all(paths.map((path) => this.here(path)));
@@ -1233,6 +1284,67 @@ export class Git {
 	/** Puts files into the next commit as they are now: changed, new or gone. */
 	async stage(paths: string[], guard?: () => void): Promise<void> {
 		for (const some of await this.batches(paths)) await this.done(["add", "-A", "--", ...some], { guard });
+	}
+
+	/**
+	 * Puts chosen lines of a file's changes into the next commit, or takes them out of it, and leaves the rest and the
+	 * file in the folder as they are (ADR 0087). `original` and `proposed` are the two texts the lines were chosen in:
+	 * where git or the folder has another one by now it is refused, since the line numbers may mean other lines.
+	 */
+	async stageParts(path: string, parts: StageParts, guard?: () => void): Promise<void> {
+		const { unstage, original, proposed, changes, from } = parts;
+		const name = basename(path);
+		const does = unstage ? "unstage" : "stage";
+		if (!changes.length) throw new Error(`No change is chosen to ${does}.`);
+		const gitPath = await this.namedOrRepo(path);
+		const top = (await this.repository())!;
+		// <mode> <id> <stage> TAB <path>
+		const entries = (await this.done(["ls-files", "-s", "-z", "--", gitPath], { cwd: top })).split("\0").filter(Boolean).map((entry) => entry.split("\t")[0]!.split(" "));
+		const [mode = "", held = "", side = ""] = entries[0] ?? [];
+		if (entries.length > 1 || side !== "0") throw new Error(entries.length ? `${name} is in conflict. Settle it first.` : `Git has no text of ${name} yet: stage the file whole.`);
+		if (!mode.startsWith("100")) throw new Error(`${name} is not a text file: ${does} it whole.`);
+		const bytes = async (args: string[], missing = false): Promise<Uint8Array> => {
+			const ran = await this.run(args);
+			if (ran.truncated) throw new Error(`${name} is too large to ${does} in parts: ${does} it whole.`);
+			if (ran.code !== 0 && !missing) throw new Error(ran.err.trim() || `git ${args[0]} failed`);
+			return ran.code === 0 ? ran.out : new Uint8Array(0);
+		};
+		const index = await bytes(["cat-file", "blob", held]);
+		const other = unstage ? await bytes(["cat-file", "blob", `HEAD:${from ? await this.namedOrRepo(from) : gitPath}`], true) : this.inFolder(path, name);
+		if (looksBinary(index) || looksBinary(other)) throw new Error(`${name} is not text: ${does} it whole.`);
+		const encoding = unstage ? commonEncoding(index, other) ?? encodingOf(index) : await this.encodingInGit(gitPath, top, index, other, name);
+		const staged = decode(index).text;
+		const beside = decode(other).text;
+		if (!sameLines(staged, unstage ? proposed : original) || !sameLines(beside, unstage ? original : proposed)) throw new Error(`${name} has changed since this was shown. Look again, and choose the lines once more.`);
+		const next = withChanges(staged, beside, unstage ? turned(changes) : changes);
+		// Nothing is left of a file the last commit does not have: it is taken out, and not kept as an empty one.
+		if (unstage && !next && !other.length) return this.unstage([path], guard);
+		const id = (await this.done(["hash-object", "-w", "--stdin", "--no-filters"], { stdin: encode(next, encoding), guard })).trim();
+		await this.done(["update-index", "--cacheinfo", `${mode},${id},${gitPath}`], { cwd: top, guard });
+	}
+
+	/** A file's bytes as they are in the folder. */
+	private inFolder(path: string, name: string): Uint8Array {
+		const there = lstatSync(path, { throwIfNoEntry: false });
+		if (!there?.isFile()) throw new Error(there ? `${name} is not a text file any more: stage it whole.` : `${name} is no longer in the folder: stage it whole.`);
+		return readFileSync(path);
+	}
+
+	/**
+	 * What a file's text is written in where git holds it. git may be told to keep a file in another form than it has in
+	 * the folder: then a line of the folder's cannot be put into git's text as it is.
+	 */
+	private async encodingInGit(gitPath: string, top: string, index: Uint8Array, folder: Uint8Array, name: string): Promise<Encoding> {
+		const said = (await this.done(["check-attr", "-z", "filter", "ident", "working-tree-encoding", "--", gitPath], { cwd: top })).split("\0");
+		const set = (attribute: string) => {
+			const value = said[said.indexOf(attribute) + 1];
+			return Boolean(value) && value !== "unspecified" && value !== "unset";
+		};
+		if (set("filter") || set("ident")) throw new Error(`Git keeps ${name} in another form than the folder does: stage it whole.`);
+		if (set("working-tree-encoding")) return encodingOf(index);
+		const both = commonEncoding(index, folder);
+		if (!both) throw new Error(`${name} is saved in another encoding than git has it in: stage it whole.`);
+		return both;
 	}
 
 	/** Takes files out of the next commit, including both sides of staged renames. Their text in the folder stays as it is. */
@@ -1304,6 +1416,19 @@ export class Git {
 		if (!held.includes(side === "current" ? "2" : "3")) return void (await this.done(["rm", "-q", "--", name], { guard }));
 		await this.done(["checkout", side === "current" ? "--ours" : "--theirs", "--", name], { guard });
 		await this.done(["add", "--", name], { guard });
+	}
+
+	/** Both sides of a file in conflict, for one that has no marks in it to say so. Null when it is not in conflict. */
+	async sides(path: string): Promise<GitSides | null> {
+		if (!(await this.repository())) return null;
+		const name = await this.here(path);
+		const held = new Map((await this.done(["ls-files", "-u", "-z", "--", name])).split("\0").filter(Boolean).map((each) => each.split("\t")[0]!.split(" ")).map(([, id, stage]) => [stage!, id!]));
+		if (!held.size) return null;
+		const size = async (id?: string) => (id ? Number(await this.done(["cat-file", "-s", id])) : null);
+		// As git would store it: its line ends may differ from those in the folder.
+		const there = existsSync(path) ? (await this.done(["hash-object", "--", name])).trim() : undefined;
+		const folder = there === held.get("2") ? "current" : there === held.get("3") ? "incoming" : "neither";
+		return { current: await size(held.get("2")), incoming: await size(held.get("3")), folder };
 	}
 
 	/** Single-line Git blame attribution (`git blame -L line,line --porcelain -- <rel>`). Null outside a repo or on untracked files. */
@@ -1429,7 +1554,7 @@ export class Git {
 			const open = [...new Set(await this.pathsSaid(["diff", "--name-only", "--diff-filter=U", "-z"]))];
 			const left = open.filter((path) => !path.startsWith(this.prefix));
 			const above = left.length ? ` ${namesSaid(left)} ${left.length === 1 ? "is" : "are"} above the folder that is open: open the whole repository for ${left.length === 1 ? "it" : "them"}.` : "";
-			return { ok: false, conflict: true, message: `${clean} is merged into ${here}, except for ${open.length === 1 ? "one file" : `${open.length} files`} that both sides changed. Settle ${open.length === 1 ? "it" : "them"}, then commit.${above}` };
+			return { ok: false, conflict: true, message: `${clean} is merged into ${here}, and ${open.length === 1 ? `${namesSaid(open)} is` : `${open.length} files are`} in conflict. Settle ${open.length === 1 ? "it" : "them"}, then commit.${above}` };
 		}
 		return { ok: false, message: /would be overwritten by merge/.test(said) ? `${clean} was not merged: it changes files that have changes here not committed yet. Commit or stash them first.` : `${clean} was not merged. git said: ${said}` };
 	}

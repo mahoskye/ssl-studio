@@ -54,6 +54,9 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 | `REQ-24` | Undo last commit | Cmd / menu | Leaves its changes staged and its message in the box; refused once a remote has the commit. |
 | `REQ-25` | Make & merge branch | Pill / cmd / menu | Makes a branch here; merges a local one with git's message in the box; a merge can be given up. |
 | `REQ-26` | Settle a conflict | Row / merge / lens | Opens the file as text at its first conflict; takes current, incoming or both; then stages. |
+| `REQ-27` | Stage a part | Diff / cmd / menu | Stages or unstages one change or the selected lines, index only; refused if a text changed. |
+| `REQ-28` | Diff follows git | Commit / stage | An open comparison shows what differs now, or says that nothing differs any more. |
+| `REQ-29` | Files changed since | Cmd / menu | Lists files since a tag, branch or commit with change and named tickets, saved as a CSV. |
 
 **Behavioral details:**
 - For `REQ-01` and `REQ-02`, `Git.repository(true)` checks `nearestDotGit(root)` on each `status()` or `init()` call so a folder initialized in a terminal (`git init`), cloned later, or stripped of `.git` is discovered without restarting the app, while avoiding redundant `rev-parse` spawns when `.git` has not moved. Paths inside a subdirectory workspace preserve leading spaces in both `--show-prefix` and `-z` filenames, and `git.diff()` defaults to `-- .` so parent-repository changes outside the workspace folder are never leaked.
@@ -64,6 +67,10 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 - For `REQ-21` and `REQ-22`, one button beside the branch says what is due (`remoteDue()`: Publish, Pull n, Push n) and is not there when nothing is. The network step runs beside the queue (`aside()`), so status and staging answer meanwhile; the merge of a pull runs inside it. `gitRemote` answers with where it stopped (`publish`, `choose`, `diverged`, `behind`, `conflict`) and `gitRemoteForRepo()` asks there. A branch that follows one of another name (made from `origin/main`) is published under its own.
 - For `REQ-23` and `REQ-24`, the commit is named by its SHA: one made meanwhile in a terminal is not changed in its place. The message box says that it is changing the last commit, takes the keyboard, and Cancel puts it back; words typed before stay.
 - For `REQ-25` and `REQ-26` (ADR 0085), `Git.merge()` answers `conflict` and `gitMergeBranchForRepo()` opens the first file there. `conflictsIn()` finds the sides, `conflictMarks.ts` draws them and offers them as code lenses in every language, and `takeSide()` is one undo step. `setConflictedPaths()` keeps a file in conflict in Source or Text while it is open, unless another view is chosen. `savedForCommit()` counts a file as settled by what the editor holds. A script with marks is not formatted on save.
+- For `REQ-26` (ADR 0087), a merge says how many files are in conflict and opens first one that has marks. A binary file in conflict has a page (`SidesOfConflict` in `FileView.tsx`) that says whose side is in the folder and offers both. "No conflict is left in…" goes when the file is staged or another is in front.
+- For `REQ-27` (ADR 0087), `stageParts.ts` makes the text to stage from the two that were shown and the changes chosen, and `Git.stageParts()` enters it with `hash-object` and `update-index`. It compares both texts with git and the folder first and refuses where one is another by now. The file in the folder is never written. From the editor the file has to be saved.
+- For `REQ-28`, a comparison is given `follow`, asked at each status of git (`comparedNow()`). It follows the editor's wrap setting, and `Alt+Z` works in it.
+- For `REQ-29` (ADR 0087), `Git.filesSince()` compares with the commit both sides have in common and reads each commit's own changes (`log -c`), and `filesSince.ts` puts the tickets to the files. Words like `UTF-8` are no ticket unless the project has tickets of that name. The notice says what is not in the list: changes that are not committed, and commits that only the other side has.
 - For `REQ-10` (`Q7`), `git-blame-line` warns when the active file has unsaved edits (noting blame reflects saved disk lines) and distinguishes cursor lines past disk EOF from `"outside Git or untracked file"`.
 - For `REQ-11` (`B9`), Tree View folder rows support `onMenu` keyboard context menus (`ContextMenu` / `Shift+F10` / right-click) for folder-level Stage, Unstage, and Discard (ADR 0010), and Graph commit file rows support `ContextMenu` / `Shift+F10` matching Ticket commit rows.
 - For `REQ-12` (`Q6`), `Git.recentLog(25)` passes `-m -M --first-parent` and `Git.commitFile()` passes `-m -M --first-parent` on `diff-tree` so merge commits list and diff renamed files against parent 1; Graph commit rows omit `aria-expanded` when a commit has zero changed files.
@@ -182,6 +189,16 @@ Append-only log of changes from the initial design.
 | `2026-12-25` | Stash of a file | Took staged ones | What is staged of other files stays staged; a renamed file goes whole. |
 | `2026-12-25` | One side, whole | In the terminal | A file without git's marks asks which side it is to be, and is staged so (ADR 0085). |
 | `2026-12-25` | Rendered review | Sides not level | What was added has as much room across from it, and changed front matter is in sight. |
+| `2026-12-25` | Part of a change | Whole files only | One change or the selected lines are staged or taken out from the diff (ADR 0087). |
+| `2026-12-25` | Diff after commit | Stayed as it was | It shows what differs now, or that nothing does any more. |
+| `2026-12-25` | Long lines in a diff | Never wrapped | They follow the editor's setting and `Alt+Z`, and the change is in sight. |
+| `2026-12-25` | Merge's message | Untrue of some | It says how many files are in conflict, and opens one with marks first. |
+| `2026-12-25` | Binary in conflict | A question only | Its page says whose side is in the folder and offers both. |
+| `2026-12-25` | Settled notices | Piled up | One at a time, gone once the file is staged or another is in front. |
+| `2026-12-25` | Shift with a click | Marked the words | It chooses rows, and marks no text. |
+| `2026-12-25` | Graph | Half the panel | Its upper border can be dragged; the height is remembered, a double click resets it. |
+| `2026-12-25` | Beside a diff | Another file's | Outline and properties of a file that is not the one compared are not shown. |
+| `2026-12-25` | Turnover list | By hand | Files changed since a tag, with the tickets their commits name (ADR 0087). |
 
 ---
 
@@ -217,6 +234,9 @@ Verified `2026-12-13` via Cycle 3 deterministic suites (Bun `1.4.4`, `LC_ALL=C` 
 | `REQ-24` | `PASS` | `unit, live-ui` | `test/gitRemote.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-24 |
 | `REQ-25` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-25 |
 | `REQ-26` | `PASS` | `unit, live-ui` | `test/conflicts.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-25 |
+| `REQ-27` | `PASS` | `unit, live-ui` | `test/stageParts.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-25 |
+| `REQ-28` | `PASS` | `unit, live-ui` | `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-25 |
+| `REQ-29` | `PASS` | `unit, live-ui` | `test/filesSince.test.ts`, `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-25 |
 | `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-03` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), `test/r6AgentGitSearch.test.ts`, QA live-ui |

@@ -177,7 +177,7 @@ steps of a commit, and, only when asked, a fetch, a pull or a push
 | Branch in status bar | Yes | Bring | Built: the branch, how far it is from the one it follows, and how many files changed |
 | Changes list | Yes | Bring | Built: a panel of what is staged and what is not, each with a letter for how it changed |
 | Diff a change | Yes | Bring | Built: a row opens the file beside what git has of it, to look at and not to edit |
-| Stage and commit | Yes | Bring | Built: stage and unstage one file or all, a message box, Commit (Ctrl+Enter) |
+| Stage and commit | Yes | Bring | Built: stage and unstage one file, all, or a part (ADR 0087), a message box, Commit (Ctrl+Enter) |
 | Discard a change | Yes | Bring | Built: it asks first, and the file as it was goes into local history |
 | Gutter marks | Yes | Bring | Built: new, changed and removed lines in the margin, against what is staged |
 | Explorer colours | No | Later | Changed and new files tinted; cheap once the list exists |

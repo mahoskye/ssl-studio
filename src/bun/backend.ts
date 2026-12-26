@@ -1705,6 +1705,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.headSha();
 		},
+		gitFilesSince: async (ref, repoRoot) => {
+			need();
+			const { git } = await resolveRepoTarget(repoRoot);
+			return git.filesSince(ref);
+		},
 		gitRangeLog: async (from, to, limit, repoRoot) => {
 			if (disposed || !workspace || workspace.closed) return [];
 			const { git } = await resolveRepoTarget(repoRoot);
@@ -1847,6 +1852,18 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				emitPeerGitChanged(ws, { repoRoot: bucket.folder.path });
 			}
 		},
+		gitStageParts: async (path, parts) => {
+			const ws = need();
+			const what = parts.unstage ? "unstage changes" : "stage changes";
+			const full = ws.assertWritable(path);
+			rejectRoot(ws, full, parts.unstage ? "unstage" : "stage");
+			const owner = ws.ownerOf(full);
+			const g = requireGitForFolder(ws, owner);
+			const blocker = await findReadOnlyBlockerForRepo(ws, g, owner);
+			if (blocker) throw new Error(readOnlyRepoMessage(blocker, what));
+			await g.stageParts(full, parts, () => assertRepoMutableSync(ws, g, owner, what));
+			emitPeerGitChanged(ws, { repoRoot: owner.path });
+		},
 		gitCommit: async (message, repoRoot) => {
 			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
 			const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
@@ -1863,6 +1880,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				guard();
 				await host.trash(full);
 			}),
+		gitSides: async (path) => {
+			const { git, full } = await resolveGitForPath(need(), path);
+			return git.sides(full);
+		},
 		gitTakeSide: (path, side) => writtenOver(path, "settle a conflict", (git, full, _followed, guard) => git.takeSide(full, side, guard)),
 		trash: async (path) => {
 			const ws = need();

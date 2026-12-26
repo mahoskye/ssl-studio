@@ -3,12 +3,14 @@
 // how large, and offer OS open/reveal/copy controls. There is nothing here to
 // type into, so nothing here can damage the file.
 import { createEffect, createSignal, Show, snapshot } from "solid-js";
+import { conflictSaid, GIT_ACTIONS } from "../../shared/gitStatus";
 import { sizeText } from "../../shared/fileKind";
 import { baseName, isInside, relativeTo } from "../../shared/paths";
 import { createAsyncQuery } from "../asyncQuery";
 import { backend } from "../backend";
+import { conflictWithoutMarks, gitVersion, takeSide } from "../git";
 import { Icon } from "../Icon";
-import { documents, folderForPath, notify, state } from "../state";
+import { documents, folderForPath, isPathReadOnly, notify, state } from "../state";
 
 const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4] as const;
 
@@ -29,6 +31,46 @@ export function markdownEmbedForPath(path: string): string {
 	const ws = snapshot(state).workspace;
 	const root = folderForPath(path, ws)?.path ?? ws?.root;
 	return markdownEmbedFor(root, path);
+}
+
+/** For a file in conflict that git could put no marks in: what became of it, whose the one shown is, and both sides. */
+function SidesOfConflict(props: { path: string }) {
+	const file = () => conflictWithoutMarks(props.path);
+	const [sides] = createAsyncQuery(
+		() => (file() ? ([props.path, gitVersion(), state.kindVersion] as const) : false),
+		([path]) => backend.gitSides(path),
+	);
+	const shown = () => (sides()?.folder === "current" ? "What is in the folder now is the one from here." : sides()?.folder === "incoming" ? "What is in the folder now is the one that comes in." : sides() ? "What is in the folder now is neither of the two: stage it to keep it." : "");
+	const size = (side: "current" | "incoming") => {
+		const of = sides();
+		return !of ? "" : of[side] === null ? "removed" : sizeText(of[side]!);
+	};
+	const take = (side: "current" | "incoming") => {
+		const one = file();
+		if (one) void takeSide(one, side);
+	};
+	return (
+		<Show when={file()}>
+			{(of) => (
+				<section class="file-conflict" aria-label="In conflict">
+					<p class="file-what">
+						<Icon name="warning" /> {baseName(props.path)} is in conflict.
+					</p>
+					<p>
+						{conflictSaid(of())} {shown()}
+					</p>
+					<div class="file-actions" role="group" aria-label="Which side it is to be">
+						<button type="button" class="primary" title="Keep the file as it is here, and stage it" disabled={isPathReadOnly(props.path)} onClick={() => take("current")}>
+							{GIT_ACTIONS.acceptCurrent} <small>{size("current")}</small>
+						</button>
+						<button type="button" class="primary" title="Take the file as the other branch has it, and stage it" disabled={isPathReadOnly(props.path)} onClick={() => take("incoming")}>
+							{GIT_ACTIONS.acceptIncoming} <small>{size("incoming")}</small>
+						</button>
+					</div>
+				</section>
+			)}
+		</Show>
+	);
 }
 
 export function FileView(props: { path: string }) {
@@ -95,6 +137,7 @@ export function FileView(props: { path: string }) {
 
 	return (
 		<div class="file-view" tabindex={0} role="group" aria-label={`${name()}, ${file()?.image ? "a picture" : "not text"}`}>
+			<SidesOfConflict path={props.path} />
 			<Show
 				when={file()?.image}
 				fallback={
@@ -102,7 +145,7 @@ export function FileView(props: { path: string }) {
 						<p class="file-what">{name()} is not text.</p>
 						<p>It holds {sizeText(file()?.size ?? 0)} that do not read as text, so it is not shown here, and nothing here changes it. Open it with the program it belongs to.</p>
 						<div class="file-actions" role="group" aria-label="File actions">
-							<button type="button" class="primary" title="Open with your system's default application" onClick={openExternally}>
+							<button type="button" class={conflictWithoutMarks(props.path) ? "" : "primary"} title="Open with your system's default application" onClick={openExternally}>
 								<Icon name="go-to-file" /> Open externally
 							</button>
 							<button type="button" title="Reveal this file in your system's file manager" onClick={revealInFolder}>

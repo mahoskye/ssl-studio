@@ -436,6 +436,9 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .monaco-editor .git-mark.modified.hunk-start { border-top: 1px solid var(--info); border-radius: 2px 2px 0 0; }
 .monaco-editor .git-mark.modified.hunk-end { border-bottom: 1px solid var(--info); border-radius: 0 0 2px 2px; }
 .monaco-editor .git-mark.removed { width: 7px !important; box-shadow: inset 0 -3px 0 var(--error); }
+/* Stages the change it stands beside, or takes it out of the next commit. */
+.monaco-editor .part-step { display: flex !important; align-items: center; justify-content: center; border-radius: 4px; color: var(--muted); cursor: pointer; }
+.monaco-editor .part-step:hover { color: var(--strong-fg); background: color-mix(in srgb, var(--accent) 22%, transparent); }
 .monaco-editor .git-mark.removed-above { width: 7px !important; box-shadow: inset 0 3px 0 var(--error); }
 
 /* --- VS Code-aligned Source Control panel (ADR 0022 & ADR 0032) --- */
@@ -542,6 +545,11 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .file-picture { min-height: 0; max-width: 100%; display: flex; background: repeating-conic-gradient(color-mix(in srgb, var(--fg) 10%, transparent) 0% 25%, transparent 0% 50%) 0 0 / 16px 16px; border: 1px solid var(--border); }
 .file-picture img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
 .file-facts { margin: 0; color: var(--muted); font-size: var(--text-md); text-align: center; }
+.file-conflict { width: min(52ch, 100%); flex: none; padding: var(--space-4) var(--space-5); border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border)); border-radius: var(--radius-md); color: var(--muted); }
+.file-conflict p { margin: 0 0 var(--space-3); }
+.file-conflict .file-what { color: var(--fg); font-size: var(--text-lg); }
+.file-conflict .file-what .codicon-glyph { color: var(--warning); }
+.file-conflict small { opacity: .8; }
 .file-note { max-width: 52ch; color: var(--muted); }
 .file-note .file-what { color: var(--fg); font-size: var(--text-lg); margin: 0 0 var(--space-3); }
 
@@ -702,6 +710,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 /* Reusable vertical section splitter inside side panels (Explorer, Palette, Reference).
    1px zero-net-flow sash overlaid directly on the divider border so mounting/unmounting
    never shifts section spacing while staying visible to assistive tools. */
+/* A row is pressed, not read as text: with Shift held a click chooses rows, and the browser marked their words too. */
+[data-row] { user-select: none; }
+.git-graph-row { user-select: none; }
+[data-row] :is(input, textarea) { user-select: text; }
 .section-splitter { flex: none; height: 1px; margin-top: -1px; position: relative; z-index: 2; cursor: row-resize; }
 .section-splitter::after { content: ""; position: absolute; left: 0; right: 0; top: -3px; height: 7px; }
 .section-splitter::before { content: ""; position: absolute; left: 16%; right: 16%; top: 0; height: 2px; border-radius: 99px; background: transparent; transition: background-color 120ms ease; pointer-events: none; }
@@ -2888,6 +2900,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 /* Bottom collapsible Source Control accordions (Graph + Ticket commits), matching Explorer's section chrome. */
 .git-accordion { flex: none; display: flex; flex-direction: column; min-height: 0; border-top: 1px solid var(--border); }
 .git-accordion.git-graph.open { max-height: 40%; }
+/* Dragged to a height of its own; in a lower window it gives way before the changes do. */
+.git-accordion.git-graph.open.sized { max-height: calc(100% - 180px); min-height: 72px; }
 .git-accordion.git-graph.open.tall { flex: 1 1 0; max-height: none; min-height: 120px; }
 .git-accordion.git-ticket-log.open { max-height: 38%; }
 .git-accordion-head { display: flex; align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 var(--space-1); min-height: calc(24px * var(--ui-scale)); flex: none; }

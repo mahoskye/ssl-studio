@@ -2,7 +2,7 @@
 // conflict what can be done with it. Which lines they are is worked out in src/shared/conflicts.ts.
 import { onCleanup } from "solid-js";
 import { conflictFrom, conflictsIn, linesTaken, type Conflict, type Side } from "../../shared/conflicts";
-import { canonical, documents, isPathReadOnly, notify } from "../state";
+import { activePath, canonical, documents, isPathReadOnly, notify } from "../state";
 import { monaco } from "./monaco";
 
 /** How long after the last key the marks are worked out again. */
@@ -27,13 +27,14 @@ export function takeSide(model: monaco.editor.ITextModel, start: number, side: S
 }
 
 /** The last one of a file is settled: said, with the way to the next file, or to the commit. */
-async function afterLast(path: string) {
+export async function afterLastConflict(path: string) {
 	const { baseName } = await import("../../shared/paths");
 	const { isInConflict, stageSettled } = await import("../git");
 	if (!isInConflict(path)) return;
 	const said = `No conflict is left in ${baseName(path)}.`;
-	// It stays until the file is staged, by this button or in any other way.
-	notify(said, "info", { label: "Save and stage", run: () => void stageSettled(path) }, () => (isInConflict(path) ? said : null));
+	// So until the file is staged, by this button or in any other way, and for the file in front: gone on to the next
+	// one, Source control has it, and a word of each stood over the work until the merge was done.
+	notify(said, "info", { label: "Save and stage", run: () => void stageSettled(path) }, () => (isInConflict(path) && activePath() === path ? said : null));
 }
 
 let registered = false;
@@ -42,7 +43,7 @@ function register() {
 	registered = true;
 	monaco.editor.registerCommand(TAKE, (_accessor, uri?: string, start?: number, side?: Side) => {
 		const model = uri ? monaco.editor.getModel(monaco.Uri.parse(uri)) : null;
-		if (model && start && side && takeSide(model, start, side) && !conflictsOf(model).length) void afterLast(canonical(model.uri.fsPath));
+		if (model && start && side && takeSide(model, start, side) && !conflictsOf(model).length) void afterLastConflict(canonical(model.uri.fsPath));
 	});
 	monaco.languages.registerCodeLensProvider("*", {
 		provideCodeLenses(model) {
