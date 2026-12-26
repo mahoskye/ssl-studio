@@ -45,6 +45,7 @@ export class WorkspaceCollection {
 	private _folderExtras = new Map<string, Record<string, unknown>>();
 	private _rawPaths = new Map<string, string>();
 	private _watchCb?: (path: string) => void;
+	private _gitCb?: () => void;
 	/** Per-instance async queue serializing folder/workspace mutations + persist + rollback atomically (C2-D8). */
 	private _mutationQueue: Promise<unknown> = Promise.resolve();
 
@@ -695,8 +696,9 @@ export class WorkspaceCollection {
 	}
 
 	/** Starts deduplicated recursive watchers across all folders (skipping roots covered by an ancestor root's watcher). */
-	watch(onChange: (path: string) => void) {
+	watch(onChange: (path: string) => void, onGit?: () => void) {
 		this._watchCb = onChange;
+		this._gitCb = onGit;
 		this.rewatch();
 	}
 
@@ -710,7 +712,7 @@ export class WorkspaceCollection {
 				(other) => other !== folder && isPathInsideRoot(other.realRoot, folder.realRoot, true),
 			);
 			if (coveredByAncestor) continue;
-			folder.files.watch(cb);
+			folder.files.watch(cb, this._gitCb);
 		}
 	}
 

@@ -48,7 +48,7 @@ invariants:
 | `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | 13 of 61 | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
 | `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | 12 of 77 | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
 | `W2` | [Explorer & Files](explorer-and-workspace-files.md) | 4 of 68 | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |
-| `W2` | [Git & Review](source-control-and-review.md) | 15 of 69 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
+| `W2` | [Git & Review](source-control-and-review.md) | 16 of 69 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
 | `W2` | [Search & Replace](search-and-replace.md) | 2 of 62 | Workspace regex/glob search, safe replace & RO skips (0050) |
 | `W2` | [Local History](local-history-and-snapshots.md) | 1 of 54 | SQLite snapshots, size limits, timeline diff & restore (0052) |
 | `W3` | [Markdown Live](markdown-live-preview-and-inspector.md) | 4 of 64 | CM6 live preview, inspector, wiki links, templater (0028, 0041) |

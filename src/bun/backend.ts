@@ -935,6 +935,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		const isStale = () => disposed || seq !== openSeq;
 		nextWs.watch((changed) => {
 			if (!isStale()) host.emit("fileChanged", { path: changed });
+		}, () => {
+			if (!isStale()) host.emit("gitChanged", { outside: true });
 		});
 
 		const snapshot = nextWs.toWorkspace();

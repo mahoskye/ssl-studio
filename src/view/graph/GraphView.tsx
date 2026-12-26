@@ -2017,7 +2017,7 @@ export function GraphView() {
 	const counted = () => {
 		const edges = graph()?.edges ?? [];
 		const classes = edges.filter((e) => ["creates", "inherits"].includes(relationOf(e.kind))).length;
-		return `${edges.length - classes} calls${classes ? `, ${classes} class relations` : ""}`;
+		return `${plural(edges.length - classes, "call")}${classes ? `, ${plural(classes, "class relation")}` : ""}`;
 	};
 
 	/** The focus as the bar names it: a procedure by its name, a script by its file. */
@@ -2025,7 +2025,7 @@ export function GraphView() {
 		const id = filter().focus ?? "";
 		return id.endsWith("#") ? baseName(id.slice(0, -1)) : id.slice(id.lastIndexOf("#") + 1);
 	};
-	const tally = () => (graph() ? `${graph()!.nodes.length} procedures, ${counted()}${graph()!.truncated ? " (incomplete: the language server had not read every script yet)" : ""}` : "");
+	const tally = () => (graph() ? `${plural(graph()!.nodes.length, "procedure")}, ${counted()}${graph()!.truncated ? " (incomplete: the language server had not read every script yet)" : ""}` : "");
 
 	// Expose Call Graph controls, targets, and legend to the context-coupled Palette panel.
 	createEffect(

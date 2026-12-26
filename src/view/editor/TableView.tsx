@@ -149,7 +149,7 @@ import {
 	type CodeCheckStop,
 	type KeyOs,
 	type SortSpec,
-	withLineBreak,
+	breaksLine, withLineBreak,
 	type TableIssue,
 	type TableViewStateSnapshot,
 	type UnreadFile,
@@ -7870,7 +7870,7 @@ export function TableView(props: { path: string; group?: number }) {
 																			value={initVal}
 																			rows={boxRows(initVal)}
 																			onInput={(e) => void (e.currentTarget.rows = boxRows(e.currentTarget.value))}
-																			aria-label={`${headerName(targetCol) || "Cell"}, row ${rowIdx + 1} (${tableModKeyLabel()}+Enter to save)`}
+																			aria-label={`${headerName(targetCol) || "Cell"}, row ${rowIdx + 1} (Shift+Enter for new line)`}
 																			ref={(el) =>
 																				queueMicrotask(() => {
 																					if (!el.isConnected) return;
@@ -7890,9 +7890,13 @@ export function TableView(props: { path: string; group?: number }) {
 																				if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
 																					e.preventDefault();
 																					finish(e.currentTarget.value, cellRange()?.isMulti ? "range" : "down");
-																				} else if (e.key === "Enter" && e.altKey) {
+																				} else if (e.key === "Enter" && breaksLine(e)) {
 																					e.preventDefault();
 																					breakLineIn(e.currentTarget);
+																				} else if (e.key === "Enter") {
+																					// As in Excel and Sheets, a cell of several lines too: Enter is done with it.
+																					e.preventDefault();
+																					finish(e.currentTarget.value, "down");
 																				} else if (e.key === "Tab") {
 																					e.preventDefault();
 																					finish(e.currentTarget.value, e.shiftKey ? "prev" : "next");
@@ -8079,7 +8083,7 @@ export function TableView(props: { path: string; group?: number }) {
 																	rows={boxRows(seed)}
 																	onInput={(e) => void (e.currentTarget.rows = boxRows(e.currentTarget.value))}
 																	placeholder={colLabel()}
-																	aria-label={`New row, ${colLabel()} (${tableModKeyLabel()}+Enter to save)`}
+																	aria-label={`New row, ${colLabel()} (Shift+Enter for new line)`}
 																	ref={(el) =>
 																		queueMicrotask(() => {
 																			if (!el.isConnected) return;
@@ -8094,9 +8098,13 @@ export function TableView(props: { path: string; group?: number }) {
 																		if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
 																			e.preventDefault();
 																			finish(e.currentTarget.value, "down");
-																		} else if (e.key === "Enter" && e.altKey) {
+																		} else if (e.key === "Enter" && breaksLine(e)) {
 																			e.preventDefault();
 																			breakLineIn(e.currentTarget);
+																		} else if (e.key === "Enter") {
+																			// As in Excel and Sheets, a cell of several lines too: Enter is done with it.
+																			e.preventDefault();
+																			finish(e.currentTarget.value, "down");
 																		} else if (e.key === "Tab") {
 																			e.preventDefault();
 																			finish(e.currentTarget.value, e.shiftKey ? "prev" : "next");

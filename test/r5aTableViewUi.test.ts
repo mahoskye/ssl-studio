@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { parseClipboardGrid, parseCsv } from "../src/shared/csv";
 import { badgeToneForValue, DEFAULT_CSV_TABLE_CONFIG } from "../src/shared/csvFormat";
 import type { DraftRule } from "../src/view/editor/CsvFormatDialog";
+import { breaksLine } from "../src/shared/tablePower";
 import type { OffsetTextEdit } from "../src/view/editor/TableView";
 
 // --- Minimal headless browser, CSS & Monaco shims so exported pure helpers from .tsx views can be imported directly ---
@@ -485,6 +486,18 @@ describe("Alt+Enter in a cell's box of several lines", () => {
 		},
 	});
 
+	test("Enter is done with a cell of several lines, Alt+Enter and Shift+Enter break the line", () => {
+		const key = { altKey: false, shiftKey: false, ctrlKey: false, metaKey: false };
+		expect(breaksLine(key)).toBe(false);
+		expect(breaksLine({ ...key, altKey: true })).toBe(true);
+		expect(breaksLine({ ...key, shiftKey: true })).toBe(true);
+		expect(breaksLine({ ...key, ctrlKey: true, altKey: true })).toBe(false);
+		// In both boxes, that of a row and that of a new row, what does not break the line saves.
+		const boxes = readFileSync(join(import.meta.dir, "../src/view/editor/TableView.tsx"), "utf8").split('class="table-cell-multiline"').slice(1);
+		expect(boxes).toHaveLength(2);
+		for (const box of boxes) expect(box.slice(0, box.indexOf('e.key === "Tab"'))).toMatch(/breaksLine\(e\)\) \{[^}]*breakLineIn[^}]*\} else if \(e\.key === "Enter"\) \{[^}]*finish\(e\.currentTarget\.value, "down"\)/);
+	});
+
 	test("makes a line break where the cursor is, in place of what is selected, and the box grows with its lines", () => {
 		const doc = (globalThis as any).document;
 		(globalThis as any).document = { ...doc, execCommand: undefined };
@@ -500,7 +513,7 @@ describe("Alt+Enter in a cell's box of several lines", () => {
 		}
 		// Both boxes have it: the one of a row, and the one of the blank last row.
 		const src = readSrc("../src/view/editor/TableView.tsx");
-		expect(src.split('} else if (e.key === "Enter" && e.altKey) {').length - 1).toBe(2);
+		expect(src.split('} else if (e.key === "Enter" && breaksLine(e)) {').length - 1).toBe(2);
 		expect(src.split("breakLineIn(e.currentTarget);").length - 1).toBe(2);
 	});
 });

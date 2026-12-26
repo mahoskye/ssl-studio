@@ -3457,6 +3457,28 @@ export const breaks: readonly Break[] = [
 		test: "test/agentTidyViewAssurance.test.ts",
 		name: "[REQ-21] what is staged is kept, and an answer that came while the panel was covered is told of on its button",
 	},
+	{
+		task: "registry",
+		what: "Enter in a cell of several lines adds an empty line to the registry",
+		spec: "csv-registries-and-table-editor",
+		id: "REQ-04",
+		file: "src/shared/tablePower.ts",
+		find: "(key.altKey || key.shiftKey) && !key.ctrlKey",
+		replace: "!key.ctrlKey",
+		test: "test/r5aTableViewUi.test.ts",
+		name: "Enter is done with a cell of several lines, Alt+Enter and Shift+Enter break the line",
+	},
+	{
+		task: "commit",
+		what: "A commit made in the terminal is not seen in Source control",
+		spec: "source-control-and-review",
+		id: "REQ-01",
+		file: "src/bun/workspace.ts",
+		find: "if (onGit && isGitState(rel)) return gitSoon();",
+		replace: "",
+		test: "test/explorerFilesAssurance.test.ts",
+		name: "[REQ-01] what git does in a terminal is told of: in a repository, below its top and in a worktree; its objects and logs are not",
+	},
 ];
 
 /** A file's text with the break in it. */

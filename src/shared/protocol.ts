@@ -914,7 +914,8 @@ export type BackendEvents = {
 	/** Emitted when customization files or MCP server config/trust change so sibling browser tabs refresh. */
 	customizationsChanged: { scope?: "user" | "workspace" };
 	/** Emitted to peer browser tabs when a Git mutation runs so sibling tabs refresh Source Control, gutter marks, and open buffers. */
-	gitChanged: { repoRoot?: string; diskChanged?: boolean; path?: string };
+	/** `outside`: git's own files have changed, by whatever ran it, a terminal or the app itself. */
+	gitChanged: { outside?: boolean; repoRoot?: string; diskChanged?: boolean; path?: string };
 	/** Emitted to peer browser tabs when a local history snapshot is written (save, replace, historyKeep) so sibling History panels stay synchronized. */
 	historyChanged: { path: string };
 	/** Emitted to peer browser tabs when per-workspace Agent SQLite threads are saved, pinned, deleted, cleared, or imported so sibling History panels stay synchronized. */

@@ -114,6 +114,8 @@ let collapsedRoot: string | undefined;
 const [blocksResetEpoch, setBlocksResetEpoch] = createSignal(0);
 
 /** Clears module-level Blocks session caches on full workspace switch/close, even when BlocksView is unmounted. */
+const linesText = (n: number) => `${n} ${n === 1 ? "line" : "lines"}`;
+
 export function resetBlocksSessionCache(): void {
 	collapsedByPath.clear();
 	codeOpenByPath.clear();
@@ -2139,7 +2141,7 @@ export function BlocksView(props: { path: string; group: number }) {
 			}
 			return found.slice(0, 4);
 		};
-		const size = () => `${bannerSpan().end - bannerSpan().start + 1} lines`;
+		const size = () => linesText(bannerSpan().end - bannerSpan().start + 1);
 		const latestDate = () => banner().modifications.at(-1)?.date ?? banner().date;
 		return (
 			<div
@@ -2324,7 +2326,7 @@ export function BlocksView(props: { path: string; group: number }) {
 				<div class="wb-card-foot">
 					<button type="button" class="wb-foot-btn" onClick={() => toggleCodeOpen(codeKey())}>
 						<Icon name={open() ? "chevron-up" : "code"} />
-						<span>{open() ? "Hide declaration" : `Show declaration (${p.node.end - p.node.start + 1} lines)`}</span>
+						<span>{open() ? "Hide declaration" : `Show declaration (${linesText(p.node.end - p.node.start + 1)})`}</span>
 					</button>
 					<button type="button" class="wb-foot-btn quiet" onClick={() => select(p.node, true)}>
 						<Icon name="go-to-file" />
@@ -2734,7 +2736,7 @@ export function BlocksView(props: { path: string; group: number }) {
 									<div class="wb-card-foot">
 										<button type="button" class="wb-foot-btn" onClick={() => toggleEntryCodeOpen(entryKey(), defaultOpen())}>
 											<Icon name={open() ? "chevron-up" : "code"} />
-											<span>{open() ? "Hide code" : `Show code (${lineCount()} lines)`}</span>
+											<span>{open() ? "Hide code" : `Show code (${linesText(lineCount())})`}</span>
 										</button>
 										<button type="button" class="wb-foot-btn quiet" onClick={() => select(span(), true, span().start)}>
 											<Icon name="go-to-file" />
@@ -3005,7 +3007,7 @@ export function BlocksView(props: { path: string; group: number }) {
 							onClick={(e) => (e.stopPropagation(), toggleCodeOpen(codeKey()))}
 						>
 							<Icon name={codeOpen() ? "chevron-up" : "code"} />
-							<span>{codeOpen() ? "Hide code" : `Show code (${lineCount()} lines)`}</span>
+							<span>{codeOpen() ? "Hide code" : `Show code (${linesText(lineCount())})`}</span>
 						</button>
 						<button type="button" class="wb-foot-btn quiet" onClick={(e) => (e.stopPropagation(), select(p.node, true, p.node.start))}>
 							<Icon name="go-to-file" />
@@ -3044,7 +3046,7 @@ export function BlocksView(props: { path: string; group: number }) {
 
 	function Block(p: { node: Node }) {
 		if (belongsToProcedureCard(p.node)) return null;
-		const size = () => `${p.node.end - p.node.start + 1} lines`;
+		const size = () => linesText(p.node.end - p.node.start + 1);
 		const from = () => `line ${p.node.start}`;
 		const laneEndLine = () => {
 			const closer = [...p.node.children].reverse().find((c) => c.closer);

@@ -1174,6 +1174,10 @@ export function pastedRange(
 	return { from: { row: rows[0]!, column: columns[0]! }, to: { row: rows.at(-1)!, column: columns.at(-1)! } };
 }
 
+/** What Enter does in a cell of several lines, as in Excel and Sheets: it is done with the cell, and Alt or Shift break the line. */
+export const breaksLine = (key: { altKey: boolean; shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }): boolean =>
+	(key.altKey || key.shiftKey) && !key.ctrlKey && !key.metaKey;
+
 /** The text of a cell with a line break where the cursor is, in place of what is selected, and where the cursor is after. */
 export function withLineBreak(text: string, from: number, to: number): { text: string; caret: number } {
 	return { text: `${text.slice(0, from)}\n${text.slice(to)}`, caret: from + 1 };
