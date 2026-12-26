@@ -5,6 +5,7 @@
 // multi-tab web host cleanup, ARIA/keyboard contracts, and 27-theme WCAG AA contrast.
 import { removeFolder } from "./removeFolder";
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -317,7 +318,7 @@ mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.
 let askHandler: (prompt: string, initial?: string, opts?: any) => Promise<string | null> | string | null = () => null;
 let chooseHandler: (prompt: string, options?: string[]) => Promise<string | null> | string | null = () => null;
 let browseHandler: (opts?: any) => Promise<{ path: string } | null> | { path: string } | null = () => null;
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	Dialogs: () => null,
 	ask: async (prompt: string, initial?: string, opts?: any) => askHandler(prompt, initial, opts),
 	choose: async (prompt: string, options?: string[]) => chooseHandler(prompt, options),

@@ -98,6 +98,7 @@ export const MENU_BAR: BarMenu[] = [
 			]),
 			"separator",
 			forFile("Save", "save"),
+			forFile("Save as…", "save-as"),
 			forFile("Save all", "save-all"),
 			forFile("Revert file", "revert"),
 			"separator",
@@ -140,8 +141,7 @@ export const MENU_BAR: BarMenu[] = [
 				forFolder(`${OS.moveToBin}…`, "trash-file"),
 				"separator",
 				forFolder(`Reveal in ${OS.fileManager}`, "reveal-in-file-manager"),
-			]),
-			sub("Copy Path", [
+				"separator",
 				forFile("Copy path", "copy-path"),
 				forFile("Copy path in the project", "copy-relative-path"),
 				forFile("Copy file name", "copy-file-name"),
@@ -552,18 +552,6 @@ export const PRIMARY_MUTATING_MENU_COMMANDS: ReadonlySet<string> = new Set([
 	"rename-tag",
 	"add-selection-to-registry",
 	"export-docx",
-]);
-
-/**
- * Working-document export commands that write to the workspace on desktop
- * (`inApp`) while downloading via Blob in browser builds.
- */
-export const DESKTOP_EXPORT_MENU_COMMANDS: ReadonlySet<string> = new Set([
-	"export-doc-html",
-	"export-ticket-packet",
-	"export-deployment-manifest",
-	"export-release-bundle",
-	"export-rtm",
 ]);
 
 /**

@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { Subprocess } from "bun";
 import { hasConflictMarks, namesSaid, parseStatus, stashName, type GitFile, type GitStatus, type GitStep } from "../shared/gitStatus";
 import { commits, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RemoteOptions } from "../shared/gitRemote";
-import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeResult, GitSides, GitStashOptions, GitStashResult, StageParts, TicketGitCommit } from "../shared/protocol";
+import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeResult, GitSides, GitStashAction, GitStashOptions, GitStashResult, StageParts, TicketGitCommit } from "../shared/protocol";
 import { takesBack, type FilesSince } from "../shared/filesSince";
 import { sameLines, turned, withChanges } from "../shared/stageParts";
 import { decode, encode, encodingOf, looksBinary, type Encoding } from "./encoding";
@@ -130,6 +130,8 @@ export function holdsOwnRepository(path: string): boolean {
 const LONG_PATHS = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
 
 const SKIP_NESTED_GIT_SCAN = new Set(["node_modules", ".ssl-studio", ".hutch"]);
+
+const DROP_MOVED = "The list of stashes has changed since it was shown. Nothing was dropped.";
 
 /** Default bounds for the nested-repository scan (F-12): folder depth, directory entries read, repositories reported. */
 export const NESTED_REPO_SCAN_LIMITS: Readonly<NestedRepoScanLimits> = { maxDepth: 12, maxEntries: 2000, maxRepos: 20 };
@@ -1822,19 +1824,22 @@ export class Git {
 		}
 	}
 
-	/** Pushes, pops, applies (optionally targeting a validated `stash@{n}` ref), or lists local Git stash entries. */
-	async stash(action: "push" | "pop" | "apply" | "list", message?: string, guard?: () => void, options: GitStashOptions = {}): Promise<GitStashResult> {
+	/**
+	 * Pushes, pops, applies (optionally targeting a validated `stash@{n}` ref), or lists local Git stash entries. "drop"
+	 * throws one away, and "store" puts that one's commit back in the list, which git keeps for some weeks.
+	 */
+	async stash(action: GitStashAction, message?: string, guard?: () => void, options: GitStashOptions = {}): Promise<GitStashResult> {
 		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
 		if (action === "list") {
-			const ran = await this.run(["stash", "list", "--format=%gd\x1f%gs"]);
+			const ran = await this.run(["stash", "list", "--format=%gd\x1f%H\x1f%gs"]);
 			if (ran.code !== 0) {
 				return { ok: false, message: (ran.err || text(ran.out)).trim() || "git stash list failed", entries: [] };
 			}
-			const entries: { ref: string; message: string }[] = [];
+			const entries: { ref: string; message: string; id?: string }[] = [];
 			for (const ln of text(ran.out).split(/\r?\n/)) {
 				if (!ln.trim()) continue;
-				const [ref, ...rest] = ln.split("\x1f");
-				if (ref?.trim()) entries.push({ ref: ref.trim(), message: rest.join(" ").trim() });
+				const [ref, id, ...rest] = ln.split("\x1f");
+				if (ref?.trim()) entries.push({ ref: ref.trim(), message: rest.join(" ").trim(), id });
 			}
 			return {
 				ok: true,
@@ -1848,10 +1853,11 @@ export class Git {
 			 * Below the repository's top a stash takes the workspace's folder and nothing else: without a path it took
 			 * every change in the repository, also in folders the workspace does not show. The path is "." read the
 			 * usual way, not as a literal name: told to read names literally, git 2.43 stashes the folder's changes
-			 * and then throws away the changes outside it. Files git does not follow stay where they are, as before.
+			 * and then throws away the changes outside it. Nor may a stash of everything be told so: what puts the new
+			 * files aside is a call of git's own with the path ":/", which then is no file, and they stay where they are.
 			 */
 			const push = (places: readonly string[]) => this.run([
-				...(places.length ? ["--no-literal-pathspecs"] : []),
+				"--no-literal-pathspecs",
 				"stash",
 				"push",
 				...(options.untracked ? ["--include-untracked"] : []),
@@ -1884,10 +1890,35 @@ export class Git {
 				const said = `${text(ran.out)}\n${ran.err}`.trim();
 				if (/^CONFLICT /m.test(said)) return { ok: false, message: `${which} is back, and in some files it met other changes: settle those. The stash is kept until you drop it.` };
 				if (/would be overwritten by merge/.test(said)) return { ok: false, message: `${which} was not put back: it changes files that have changes here not committed yet. Commit or stash them first.` };
+				if (/could not restore untracked files/i.test(said)) {
+					// Git puts all the others back and names these in between, among a whole status.
+					const there = [...said.matchAll(/^(.+) already exists, no checkout$/gm)].map(([, path]) => path!);
+					return { ok: false, message: `${which} is back, but not ${there.length ? namesSaid(there) : "all of its new files"}: ${there.length === 1 ? "a file of that name is" : "files of those names are"} here already. The stash is kept, with what it has of ${there.length === 1 ? "it" : "them"}.` };
+				}
 				if (/No stash entries found/i.test(said)) return { ok: false, message: "Nothing is stashed." };
 				return { ok: false, message: said || `git stash ${action} failed.` };
 			}
 			return { ok: true, message: action === "pop" ? `${which} is back in the files.` : `${which} is back in the files, and kept in the list too.` };
+		}
+		if (action === "drop" || action === "store") {
+			const said = message?.trim() ?? "";
+			const id = options.id ?? "";
+			if (!/^[0-9a-f]{40,64}$/.test(id) || (action === "drop" && !isSafeStashRef(said))) return { ok: false, message: `Invalid stash reference: ${said || id}` };
+			if (action === "store") {
+				const ran = await this.run(["stash", "store", "-m", said || "WIP", id], { guard });
+				return ran.code === 0 ? { ok: true, message: `The stash "${stashName(said) || "WIP"}" is in the list again.` } : { ok: false, message: ran.err.trim() || "git stash store failed." };
+			}
+			const now = await this.run(["rev-parse", "--verify", "--quiet", said]);
+			if (text(now.out).trim() !== id) return { ok: false, message: DROP_MOVED };
+			const name = stashName(text((await this.run(["log", "-g", "-1", "--format=%gs", said])).out).trim());
+			const ran = await this.run(["stash", "drop", said], { guard });
+			if (ran.code !== 0) return { ok: false, message: ran.err.trim() || "git stash drop failed." };
+			// One stashed in between, here or in a terminal, moves the others down: git says which one it took, and that goes back.
+			const taken = /\(([0-9a-f]{40,64})\)\s*$/.exec(text(ran.out))?.[1];
+			if (!taken || taken === id) return { ok: true, message: `Dropped the stash "${name}".` };
+			const subject = text((await this.run(["log", "-1", "--format=%s", taken])).out).trim();
+			const back = await this.run(["stash", "store", "-m", subject || "WIP", taken], { guard });
+			return { ok: false, message: back.code === 0 ? DROP_MOVED : `The stash "${stashName(subject)}" was dropped in place of the one that was shown. "git stash store ${taken}" in a terminal brings it back.` };
 		}
 		return { ok: false, message: `Unsupported stash action: ${String(action)}` };
 	}

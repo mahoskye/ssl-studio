@@ -1,14 +1,14 @@
 // Find and replace in a document: the bar a table has, in place of CodeMirror's own, with how many matches there are
 // and which one this is. The finding itself, its marks and its keys are CodeMirror's.
-import { closeSearchPanel, findNext, findPrevious, getSearchQuery, replaceAll, replaceNext, SearchQuery, setSearchQuery } from "@codemirror/search";
-import { StateEffect, type EditorState } from "@codemirror/state";
+import { closeSearchPanel, findNext, findPrevious, getSearchQuery, openSearchPanel, replaceAll, replaceNext, SearchQuery, setSearchQuery } from "@codemirror/search";
+import { EditorSelection, StateEffect, type EditorState } from "@codemirror/state";
 import { EditorView, runScopeHandlers, type Panel, type ViewUpdate } from "@codemirror/view";
 import { displayKey } from "../keys";
 import { ICON } from "../icons";
 import "./findBar.css";
 
 /** Opens the bar's second half: what to put in place of a match. */
-export const showReplace = StateEffect.define<null>();
+const showReplace = StateEffect.define<null>();
 
 /** More than these are not counted: "999+". */
 const MOST_COUNTED = 999;
@@ -97,7 +97,10 @@ export function cmFindPanel(view: EditorView): Panel {
 		if (!query?.search || !query.valid) return;
 		const from = view.state.selection.main.from;
 		const found = [query.getCursor(view.state, from).next(), query.getCursor(view.state).next()].find((next) => !next.done)?.value;
-		if (found) view.dispatch({ selection: { anchor: found.from, head: found.to }, effects: EditorView.scrollIntoView(found.from, { y: "center" }), userEvent: "select.search" });
+		if (!found) return;
+		// All of it, with some room beside it: a row of a table is one long line, and showed the first two letters.
+		const whole = EditorSelection.range(found.to, found.from);
+		view.dispatch({ selection: { anchor: found.from, head: found.to }, effects: EditorView.scrollIntoView(whole, { y: "center", xMargin: 40 }), userEvent: "select.search" });
 	};
 	const toggle = (text: string, title: string) => {
 		const el = button("table-find-toggle", title, () => {
@@ -160,6 +163,8 @@ export function cmFindPanel(view: EditorView): Panel {
 		if (runScopeHandlers(view, e, "search-panel")) return e.preventDefault();
 		// Tab goes from the one box to the other, as in VS Code: the buttons between have keys of their own.
 		if (e.key === "Tab" && !second.hidden && e.target === (e.shiftKey ? replace : find)) return e.preventDefault(), (e.shiftKey ? find : replace).select();
+		// The document is what comes after the bar, and a key typed there would write over the match that is selected in it.
+		if (e.key === "Tab" && !e.shiftKey && e.target === [...dom.querySelectorAll<HTMLElement>("input, button")].filter((el) => el.offsetParent && !el.matches(":disabled")).at(-1)) return e.preventDefault(), find.select();
 		if (e.key !== "Enter") return;
 		if (e.target === find) (e.preventDefault(), (e.shiftKey ? findPrevious : findNext)(view));
 		else if (e.target === replace) (e.preventDefault(), (e.ctrlKey || e.metaKey ? replaceAll : replaceNext)(view));
@@ -183,4 +188,16 @@ export function cmFindPanel(view: EditorView): Panel {
 			if (asked || update.docChanged || update.selectionSet) tell(update.state);
 		},
 	};
+}
+
+/** Opens the find bar. With replace, to the replace box only from the find box, as in VS Code and a table: from the text, what is typed next is searched for. */
+export function openFind(view: EditorView, replace: boolean): boolean {
+	const box = (name: string) => view.dom.querySelector<HTMLInputElement>(`.cm-search input[name='${name}']`);
+	const toReplace = Boolean(box("search")) && document.activeElement === box("search");
+	openSearchPanel(view);
+	if (replace && !view.state.readOnly) {
+		view.dispatch({ effects: showReplace.of(null) });
+		if (toReplace) box("replace")?.select();
+	}
+	return true;
 }

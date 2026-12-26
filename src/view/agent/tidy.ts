@@ -20,7 +20,7 @@ import { applyText, canonical, documents, folderForPath, historyChanged, isInsid
 import { isAllowedContextPath } from "../plan/assist";
 import { procedureSpans } from "../plan/build";
 import { createPaidTurnGuard } from "../plan/run";
-import { agent, ask, budgetNow, checkedTurnLevel, interrupt, safely } from "./store";
+import { agent, ask, budgetNow, checkedTurnLevel, inOneJob, interrupt, safely } from "./store";
 import { buildTidyPrompt, changedLines, editsIn, procedureOutline, type StepState } from "./logic";
 import { baseName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import type { Workspace } from "../../shared/protocol";
@@ -683,20 +683,22 @@ export async function runStep(index: number) {
 			);
 			// Writing out a long script to change a few of its lines takes a minute, and is a chance to change others.
 			const places = step.kind === "code" && text.split("\n").length > WHOLE_LINES;
-			let reply = await asking(places);
-			if (mine !== generation || !stillSameWorkspace()) return;
-			let edited = reply?.outcome === "succeeded" && step.kind === "code" ? editsIn(text, reply.text) : undefined;
-			if (edited === null || (places && edited === undefined && reply?.outcome === "succeeded" && !isExplicitUnchanged(reply.text))) {
+			const wanted = () => mine === generation && stillSameWorkspace();
+			const replied = await inOneJob(async () => {
+				const reply = await asking(places);
+				if (!wanted()) return null;
+				const edited = reply?.outcome === "succeeded" && step.kind === "code" ? editsIn(text, reply.text) : undefined;
+				if (edited !== null && !(places && edited === undefined && reply?.outcome === "succeeded" && !isExplicitUnchanged(reply.text))) return { reply, edited };
 				log(`${step.title}: the reply has no edits that can be made in the script as it is. Asking for the whole script instead.`, "agent", "info");
 				// The step was begun as one turn: a second one that may cost money is asked for.
-				if (!(await createPaidTurnGuard(`${step.title} again, for the whole script`, 1, () => mine === generation && stillSameWorkspace())(1))) {
-					if (mine !== generation || !stillSameWorkspace()) return;
-					return mark("failed", "The reply has no edits that can be made in the script as it is, and the whole script was not asked for. Try again.");
+				if (!(await createPaidTurnGuard(`${step.title} again, for the whole script`, 1, wanted)(1))) {
+					if (wanted()) mark("failed", "The reply has no edits that can be made in the script as it is, and the whole script was not asked for. Try again.");
+					return null;
 				}
-				reply = await asking(false);
-				if (mine !== generation || !stillSameWorkspace()) return;
-				edited = undefined;
-			}
+				return { reply: await asking(false), edited: undefined };
+			});
+			if (!replied || !wanted()) return;
+			const { reply, edited } = replied;
 			if (!reply) return mark("failed", "The request did not go through: see Output → Agent for details.");
 			if (reply.outcome !== "succeeded") return mark("failed", reply.outcome === "interrupted" ? `Stopped before it finished${reply.error ? `: ${reply.error}` : "."}` : `The reply ${reply.outcome === "timeout" ? "timed out" : "failed"}${reply.error ? `: ${reply.error}` : "."}`);
 			const markdown = fenced(reply.text, "markdown").join("\n\n") || (step.kind === "code" ? "" : reply.text.trim());

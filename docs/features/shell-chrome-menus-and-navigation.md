@@ -71,7 +71,7 @@ and crash recovery.
 | `REQ-06` | In-window MenuBar | ADR 0020, 0023 | 7 menus, `Alt`/`F10` nav, `Open Recent`, text-box edits; `menuBar:false` hides bar. |
 | `REQ-07` | Floating RowMenu | ADR 0023, 0032 | Anchored `Menu` & `RowMenu` clamp/flip in viewport, support submenus & kept-focus box. |
 | `REQ-08` | Unified QuickPick | ADR 0044, 0047 | Single palette routes prefixes, switches mode in place, `Home`/`End`, RO lock; a typed name first. |
-| `REQ-09` | Modals & Queue | ADR 0009, 0032 | FIFO queue serializes `ask`, `choose`, `quickPick`, `quickPickMany`, file browser. |
+| `REQ-09` | Modals & Queue | ADR 0009, 0092 | One queue for `ask`, `choose`, the quick picks, the file browser and `browsePath`. |
 | `REQ-10` | Lean StatusBar | ADR 0048, 0049 | Services on left; quiet right side on `settings`/`customizations`/`graph`/`welcome`. |
 | `REQ-11` | Nav trail & mouse | ADR 0020, 0032 | 50-stop Back/Forward (`FAR=10`) across editors & center views (`Alt+Left/Right`, M4/5). |
 | `REQ-12` | Tabs & MRU walk | ADR 0020, 0032 | `CenterTabStrip` tabs, pins, preview reuse, `Ctrl+Tab` MRU, reopen; `Ctrl+W` closes what is in front. |
@@ -344,6 +344,10 @@ and crash recovery.
 | `2026-12-25` | Ctrl+A | `REQ-05` | With the keyboard on a button it marks nothing of the window. |
 | `2026-12-25` | Same notice again | `REQ-16` | "Cleared 3 cells" takes the place of "Cleared 1 cell"; the bell keeps both. |
 | `2026-12-25` | Tab in front | `REQ-12` | It stays in sight when a tab opens beside it or its name grows; it was cut off at the right. |
+| `2026-12-26` | Paths by typing | `REQ-09` | A place on the disk is browsed for, in one dialog; a path may still be typed (ADR 0092). |
+| `2026-12-26` | Copy Path menu | `REQ-05` | Its entries are in File > File Actions: "Save as…" has its place in the menu. |
+| `2026-12-26` | Browse dialog | `REQ-09` | Saving and exporting browse for a place. A path is typed only by choice (ADR 0092). |
+| `2026-12-26` | Palette order | `REQ-08` | Words that begin like the typed ones go before letters that lie scattered in a name. |
 
 ---
 

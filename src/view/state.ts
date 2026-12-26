@@ -6,10 +6,8 @@ import { createSignal, createStore, flush, onFlush, reconcile, snapshot, untrack
 import { DEFAULT_SETTINGS, type Info, type KeptText, type LspState, type Project, type Settings, type SettingsPatch, type SettingsScope, type ThemeFile, type Workspace, type WorkspaceFolder } from "../shared/protocol";
 import {
 	folderForPath as findWorkspaceFolder,
-	isAbsolutePath,
 	isInsideAnyRoot,
 	isPathInReadOnlyFolder,
-	isWorkspaceFilePath,
 	primaryFolderOf,
 	readOnlyFolderForPath as findReadOnlyFolder,
 	pathInWorkspace as pathInWs, relativeInWorkspace as relativeInWs,
@@ -42,7 +40,7 @@ import { getPath, SERVER_DEFAULTS } from "../shared/styleProfile";
 import { clearUriDiagnostics, diagnostics, session, type Renamed } from "./lsp/session";
 import { followRename, showUses } from "./renames";
 import { changedRanges, FORMAT_WHOLE_UP_TO, minimalReplace } from "./lsp/edits";
-import { ask, choose } from "./dialogs";
+import { browsePath, choose } from "./dialogs";
 import { closeComparison, closeReplaceableReview, closeReview, closeReviewOutsideWorkspace, currentReviewSync, openReview, resolveReviewTargetPath } from "./editor/Review";
 import { flushCurrentThread, migrateWorkspaceThreadsKey, refreshAgentModels, resetChatSession, syncWorkspaceThreads } from "./agent/store";
 import { flushDebugPersistedState, migrateDebugWorkspaceKey, pruneDebugStateForWorkspace, syncDebugWorkspace } from "./debug/store";
@@ -52,7 +50,7 @@ import { resetAssists } from "./plan/run";
 import { clearEditorViewStates } from "./editor/EditorGroup";
 import { invalidateImageCache } from "./editor/imageResolve";
 import { hasConflictMarks } from "../shared/gitStatus";
-import { baseName, isInside, joinPath, plainFileError, resolvePath } from "../shared/paths";
+import { baseName, dirName, isInside, plainFileError } from "../shared/paths";
 import { lineEnds } from "../shared/fileKind";
 import { tableTextToWrite } from "../shared/csv";
 import { isPlanPath } from "./plan/model";
@@ -1070,6 +1068,35 @@ async function applyLiveWorkspaceChange(
 	void refreshRecentFolders();
 }
 
+const WORKSPACE_ENDINGS = [".ssl-workspace", ".code-workspace"] as const;
+export const READ_ONLY_HERE = "This folder is read-only. Choose another one, or unlock it first.";
+
+/** The folder an untitled file was last saved in: the next one mostly goes there too. */
+let savedIn: string | null = null;
+
+/** The open folders, as the browse dialog offers them. */
+export const foldersToBrowse = (ws: Workspace | null = snapshot(state).workspace): { name: string; path: string }[] => workspaceFolders(ws).map((folder) => ({ name: folder.name, path: folder.path }));
+
+/** Where the next project mostly is: beside the one that is open. The person's own folder when none is. */
+const besideWorkspace = (): string => {
+	const root = snapshot(state).workspace?.root;
+	return root ? dirName(root) : "";
+};
+
+/** Opens a folder the person looks up: with the system's dialog in the app, with the app's own in a browser tab. */
+export async function openFolderAsked(): Promise<void> {
+	if (inApp) return void (await openFolder());
+	const picked = await browsePath({ title: "Open a folder", mode: "folder", dir: besideWorkspace() });
+	if (picked) await openFolder(picked.path);
+}
+
+export async function openWorkspaceFileAsked(): Promise<void> {
+	if (inApp) return void (await openWorkspaceFile());
+	const file = snapshot(state).workspace?.workspaceFile;
+	const picked = await browsePath({ title: "Open a workspace file", mode: "file", dir: file ? dirName(file) : besideWorkspace(), types: WORKSPACE_ENDINGS, kindOfFile: "workspace files" });
+	if (picked) await openWorkspaceFile(picked.path);
+}
+
 /** Adds a folder to the open workspace (or opens it when no workspace is open). */
 export async function addWorkspaceFolder(
 	path?: string,
@@ -1078,9 +1105,9 @@ export async function addWorkspaceFolder(
 	const startWs = snapshot(state).workspace;
 	const startEpoch = workspaceResetEpoch();
 	if (!path && !inApp) {
-		const entered = (await ask("Folder to add to workspace (absolute path)"))?.trim();
-		if (!entered) return null;
-		path = entered;
+		const picked = await browsePath({ title: "Add a folder to the workspace", mode: "folder", verb: "Add", dir: besideWorkspace() });
+		if (!picked) return null;
+		path = picked.path;
 	}
 	const curWs = snapshot(state).workspace;
 	if (workspaceResetEpoch() !== startEpoch || Boolean(curWs) !== Boolean(startWs)) return null;
@@ -1367,21 +1394,20 @@ export async function saveWorkspaceAs(dir?: string, fileName?: string): Promise<
 		const suggestedStem = ws.workspaceFile
 			? baseName(ws.workspaceFile)
 			: `${primary?.name ?? ws.name}.ssl-workspace`;
-		if (cur.info?.host === "app") {
-			const entered = (await ask("Workspace file name (.ssl-workspace)", suggestedStem))?.trim();
-			if (!entered) return null;
-			targetName = isWorkspaceFilePath(entered) ? entered : `${entered}.ssl-workspace`;
-			// Leave `targetDir` undefined so desktop host opens native folder picker.
-		} else {
-			const reusableExisting =
-				ws.workspaceFile && isInsideWorkspace(ws.workspaceFile, ws) && !isPathReadOnly(ws.workspaceFile, ws)
-					? ws.workspaceFile
-					: null;
-			const defaultPath = reusableExisting ?? (writableDefault ? joinPath(writableDefault.path, suggestedStem) : suggestedStem);
-			const entered = (await ask("Save workspace file as (.ssl-workspace)", defaultPath))?.trim();
-			if (!entered) return null;
-			targetDir = isWorkspaceFilePath(entered) ? entered : `${entered}.ssl-workspace`;
-		}
+		// In a browser tab nothing is written outside the open folders; in the app the file may stand above them, or beside.
+		const anywhere = cur.info?.host === "app";
+		const kept = ws.workspaceFile && (anywhere || (isInsideWorkspace(ws.workspaceFile, ws) && !isPathReadOnly(ws.workspaceFile, ws))) ? dirName(ws.workspaceFile) : null;
+		const picked = await browsePath({
+			title: "Save the workspace file",
+			mode: "save",
+			dir: kept ?? writableDefault?.path ?? "",
+			name: suggestedStem,
+			endings: WORKSPACE_ENDINGS,
+			...(anywhere ? { places: foldersToBrowse(ws) } : { within: foldersToBrowse(ws) }),
+			problem: (path) => (isPathReadOnly(path, snapshot(state).workspace) ? READ_ONLY_HERE : ""),
+		});
+		if (!picked) return null;
+		targetDir = picked.path;
 	}
 	const liveWsBefore = snapshot(state).workspace;
 	if (workspaceResetEpoch() !== startEpoch || !liveWsBefore) return null;
@@ -3792,6 +3818,8 @@ export async function save(
 		format?: boolean;
 		/** True for one of many saves that follow each other: it makes no version in local history. */
 		passing?: boolean;
+		/** Asks for a name and a place, for a file that has them too: "Save as…". What was not saved in the old file goes with the new one. */
+		as?: boolean;
 		/** Receives the promoted file path when saving an untitled buffer. */
 		onPromoted?: (target: string) => void;
 		/**
@@ -3811,26 +3839,31 @@ export async function save(
 	path = resolvedPath;
 	const doc = docs.get(path);
 	if (!doc || doc.model.isDisposed()) return options.unasked?.("it is no longer open"), false;
-	// First save of a floating untitled buffer: ask for a path, write to disk, and promote the tab.
-	if (isUntitled(path)) {
+	const named = !isUntitled(path);
+	if (named && options.as && doc.binary) return notify(`${baseName(path)} is not text. Copy it in the Explorer to have it under another name.`), false;
+	// First save of a floating untitled buffer, or one under another name: ask for a path, write to disk, and promote the tab.
+	if (!named || options.as) {
 		if (options.unasked) return options.unasked("it has no file name yet, and one cannot be asked for here", true), false;
 		const ws = snapshot(state).workspace;
-		const writableBase = ws ? (workspaceFolders(ws).find((f) => !isPathReadOnly(f.path, ws))?.path ?? ws.root) : undefined;
-		const root = writableBase ?? ws?.root;
-		const suggested = `${displayName(path)}${defaultExtensionForLanguage(doc.model.getLanguageId())}`;
-		const entered = (await ask(root ? "Save file as (relative to workspace, or absolute path)" : "Save file as (absolute path)", suggested))?.trim();
-		if (!entered) return false;
+		if (!ws) return notify("Open a folder first: a file is saved in one.", "error"), false;
+		const root = workspaceFolders(ws).find((f) => !isPathReadOnly(f.path, ws))?.path ?? ws.root;
+		const ending = named ? (/\.[^.]+$/.exec(baseName(path))?.[0] ?? "") : defaultExtensionForLanguage(doc.model.getLanguageId(), doc.model.getValue());
+		const unsavedThere = (at: string) => Boolean(snapshot(state).dirty[canonical(at)]);
+		const picked = await browsePath({
+			title: `Save ${displayName(path)}${named ? " as" : ""}`,
+			mode: "save",
+			dir: named ? dirName(path) : savedIn && isInsideWorkspace(savedIn, ws) && !isPathReadOnly(savedIn, ws) ? savedIn : root,
+			name: named ? baseName(path) : `${displayName(path)}${ending}`,
+			ending,
+			within: foldersToBrowse(ws),
+			problem: (at) => (isPathReadOnly(at, snapshot(state).workspace) ? READ_ONLY_HERE : ""),
+			replaceNote: (at) => (canonical(at) !== path && unsavedThere(at) ? `${baseName(at)} is open with edits that are not saved. Saving replaces those edits and the file.` : ""),
+		});
+		if (!picked) return false;
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
-		const isAbs = isAbsolutePath(entered);
-		if (!isAbs && !root) return notify("Open a folder or enter an absolute file path to save.", "error"), false;
-		let resolvedTarget: string;
-		if (entered.startsWith("\\") && !entered.startsWith("\\\\")) {
-			const drive = root ? /^([a-zA-Z]:)/.exec(root) : null;
-			resolvedTarget = drive ? resolvePath(`${drive[1]}\\`, entered.slice(1)) : entered;
-		} else {
-			resolvedTarget = isAbs ? entered : joinPath(root!, ...entered.split(/[\\/]/).filter(Boolean));
-		}
-		const target = canonical(resolvedTarget);
+		const target = canonical(picked.path);
+		// Its own name again: a plain save.
+		if (target === path) return save(path, { ...options, as: false });
 		if (isPathReadOnly(target, snapshot(state).workspace)) {
 			notify("Cannot save into a read-only workspace folder. Choose a writable folder or unlock it first.", "error");
 			return false;
@@ -3843,7 +3876,8 @@ export async function save(
 		const existingBefore = docs.get(target);
 		const isOpen = Boolean(existingBefore && !existingBefore.model.isDisposed());
 		const isDirtyTarget = Boolean(snapshot(state).dirty[target]);
-		if (onDisk || isOpen || isDirtyTarget) {
+		// Asked in the dialog, where it was there when the folder was listed.
+		if (!picked.replacing && (onDisk || isOpen || isDirtyTarget)) {
 			const prompt = isDirtyTarget
 				? `${baseName(target)} is already open with unsaved edits. Overwriting it will replace both those edits and the file on disk.`
 				: `${baseName(target)} already exists. Overwriting it will replace its contents.`;
@@ -3872,9 +3906,13 @@ export async function save(
 			return false;
 		}
 		const version = doc.model.getAlternativeVersionId();
-		const text = doc.model.getValue();
+		const text = named ? tableTextToWrite(path, doc.model.getValue(), doc.savedText) : doc.model.getValue();
+		// What is written over is kept as any other overwriting here keeps it.
+		if (onDisk) await backend.historyKeep(target).catch(() => {});
+		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
 		const created = await guarded(() => backend.write(target, text, true, doc.encoding));
 		if (!created) return false;
+		if (!named) savedIn = dirName(target);
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
 		const currentText = doc.model.getValue();
 		const stillDirty = doc.model.getAlternativeVersionId() !== version && currentText !== text;
@@ -3902,6 +3940,8 @@ export async function save(
 			realDoc = existing;
 		} else {
 			realDoc = attach(target, currentText, { text, mtime: created.mtime });
+			// The editor's text may differ from the file's in its line ends alone, and is saved all the same.
+			realDoc.savedVersion = stillDirty ? -1 : realDoc.model.getAlternativeVersionId();
 			realDoc.encoding = created.encoding ?? doc.encoding ?? "utf-8";
 		}
 		setState((s) => {
@@ -3917,13 +3957,15 @@ export async function save(
 			}
 			delete s.dirty[path];
 			s.dirty[target] = stillDirty;
+			delete s.conflicts[path];
 			delete s.conflicts[target];
 			s.treeVersion += 1;
 			if (wasBinary) s.kindVersion += 1;
 		});
 		// Commit the promoted tab before disposing the untitled Monaco model so editors detach first.
 		flush();
-		pathChanges.renamed.forEach((told) => told((p) => (p === path ? target : p)));
+		// A file that had a name keeps it, and what is known of it: it is another one that is open now.
+		if (!named) pathChanges.renamed.forEach((told) => told((p) => (p === path ? target : p)));
 		clearEditorViewStates(path);
 		if (wasBinary) invalidateImageCache(target);
 		if (docs.get(path) === doc) docs.delete(path);
@@ -4362,8 +4404,12 @@ export async function changingOnDisk<T>(path: string, change: () => Promise<T>):
 /** How long a file must be away before it is said to be gone, in milliseconds. */
 const GONE_AFTER = 400;
 
-/** A file was changed on disk by something other than a save here: the tree, the language server and an open copy follow. */
-export async function fileChangedOnDisk(changed: string, options?: { deferTree?: boolean }) {
+/**
+ * A file was changed on disk by something other than a save here: the tree, the language server and an open copy follow.
+ * With each new version of the tree the documents are read through for their links, so many files in a row are one: the
+ * watcher's come together (`deferTree`), and who goes through a list tells the tree itself at its end (`treeAfter`).
+ */
+export async function fileChangedOnDisk(changed: string, options?: { deferTree?: boolean; treeAfter?: boolean }) {
 	const path = canonical(changed);
 	if (awaited.has(path)) return;
 	const startEpoch = workspaceResetEpoch();
@@ -4371,7 +4417,7 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 	invalidateImageCache(path);
 	if (options?.deferTree) {
 		scheduleWatcherTreeRefresh(startRoot, startEpoch);
-	} else {
+	} else if (!options?.treeAfter) {
 		cancelWatcherTreeRefresh();
 		setState((s) => {
 			s.treeVersion += 1;

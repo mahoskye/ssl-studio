@@ -8,8 +8,7 @@ import { Icon } from "../Icon";
 import { FileMark } from "../FileMark";
 import { createEffect, createMemo, createSignal, createStore, For, onSettled, reconcile, Show, snapshot, untrack } from "solid-js";
 import type { DocFile, Entry, WorkspaceFolder } from "../../shared/protocol";
-import { level } from "../../shared/houseStyle";
-import { backend, inApp } from "../backend";
+import { backend, fileExists, inApp } from "../backend";
 import { linksTo } from "../linksTo";
 import { ask, choose, quickPick } from "../dialogs";
 import {
@@ -67,7 +66,10 @@ import {
 	holdsRoot,
 	menuEntriesFor,
 	menuForSeveral,
-	nameProblem,
+	edgeStep,
+	OPENS_AFTER_MS,
+	placeNamed,
+	sizeMark,
 	NEW_FILE,
 	NEW_FOLDER,
 	OPEN,
@@ -595,7 +597,7 @@ function EntryRow(props: { entry: Entry; depth: number }) {
 		const active = activePath();
 		return active !== null && sameExplorerPath(active, props.entry.path);
 	};
-	const size = () => level(props.entry.size, state.settings.limits.bytes);
+	const size = () => sizeMark(props.entry.name, props.entry.size, state.settings.limits.bytes);
 	const entry = (): Entry => ({ ...props.entry });
 	const isCut = () => {
 		const held = clip();
@@ -810,6 +812,16 @@ function expandAncestorsOf(path: string, fallbackParent?: string) {
 	}
 }
 
+/** For the box that asks for a name: why it will not do there, or that a file has it already. `now` is what is renamed. */
+const whyNot = (folder: string, now?: string) => async (name: string): Promise<string> => {
+	if (!name.trim()) return "";
+	const { path, problem } = placeNamed(folder, name, allWorkspaceRoots());
+	if (!path) return problem!;
+	// Another case of its own name is a name it may have.
+	if (now && path.toLowerCase() === now.toLowerCase()) return "";
+	return (await fileExists(path).catch(() => false)) ? `There is a file ${relativeInWorkspace(path).replace(/\\/g, "/")} already.` : "";
+};
+
 /** Asks for a name and makes the file or folder. Returns the path the keyboard should go back to. */
 async function create(parent: string, kind: "file" | "dir"): Promise<string | null> {
 	if (isPathReadOnly(parent)) {
@@ -817,11 +829,10 @@ async function create(parent: string, kind: "file" | "dir"): Promise<string | nu
 		return null;
 	}
 	const opCtx = captureExplorerOpContext();
-	const name = (await explorerPrompts.ask(`${kind === "file" ? NEW_FILE : NEW_FOLDER} in ${isInsideWorkspace(parent) ? relativeInWorkspace(parent).replace(/\\/g, "/") || baseName(parent) : baseName(parent)}`))?.trim();
+	const name = (await explorerPrompts.ask(`${kind === "file" ? NEW_FILE : NEW_FOLDER} in ${isInsideWorkspace(parent) ? relativeInWorkspace(parent).replace(/\\/g, "/") || baseName(parent) : baseName(parent)}`, "", { check: whyNot(parent) }))?.trim();
 	if (!name || !isExplorerOpCurrent(opCtx) || !isInsideWorkspace(parent)) return null;
-	const problem = nameProblem(name);
-	if (problem) return notify(problem, "error"), null;
-	const path = joinPath(parent, name);
+	const { path, problem } = placeNamed(parent, name, allWorkspaceRoots());
+	if (!path) return notify(problem!, "error"), null;
 	if (isPathReadOnly(path)) {
 		notify(`Cannot create a ${kind === "file" ? "file" : "folder"} inside a read-only workspace folder.`, "error");
 		return null;
@@ -858,12 +869,11 @@ async function rename(entry: Entry): Promise<string | null> {
 		return null;
 	}
 	const opCtx = captureExplorerOpContext();
-	const name = (await explorerPrompts.ask(`Rename ${entry.name}`, entry.name))?.trim();
+	const name = (await explorerPrompts.ask(`Rename ${entry.name}`, entry.name, { check: whyNot(dirName(entry.path), entry.path) }))?.trim();
 	if (!name || name === entry.name || !isExplorerOpCurrent(opCtx)) return null;
 	if (!isInsideWorkspace(entry.path) || holdsRoot(allWorkspaceRoots(), entry.path)) return null;
-	const problem = nameProblem(name);
-	if (problem) return notify(problem, "error"), null;
-	const to = joinPath(dirName(entry.path), name);
+	const { path: to, problem } = placeNamed(dirName(entry.path), name, allWorkspaceRoots());
+	if (!to) return notify(problem!, "error"), null;
 	if (holdsRoot(allWorkspaceRoots(), to)) return notify("The workspace folder itself cannot be renamed from here.", "error"), null;
 	if (isPathReadOnly(entry.path) || isPathReadOnly(to)) return notify("Cannot rename files into or inside a read-only workspace folder.", "error"), null;
 	if (await heldFromBefore(to)) return null;
@@ -1597,8 +1607,25 @@ export async function importExternalFiles(files: File[], into: string): Promise<
 }
 
 /** A row or external OS file is dragged over a folder: highlight when it can be moved or imported there. */
+let over: { path: string; since: number } | null = null;
+/**
+ * The place a thing is dragged to need not be in sight when the drag begins: the tree goes on at its edges, and a closed
+ * folder opens under it. The event comes again and again, also while the pointer rests.
+ */
+function wayTo(e: DragEvent, into: string) {
+	let tree = e.target as Element | null;
+	while (tree && !(tree.scrollHeight > tree.clientHeight && /auto|scroll/.test(getComputedStyle(tree).overflowY))) tree = tree.parentElement;
+	const box = tree?.getBoundingClientRect();
+	const step = box ? edgeStep(e.clientY, box.top, box.bottom) : 0;
+	if (step) tree!.scrollTop += step;
+	const path = explorerPathKey(into);
+	if (over?.path !== path || step) over = { path, since: Date.now() };
+	else if (Date.now() - over.since >= OPENS_AFTER_MS && !expanded().has(path)) toggle(into);
+}
+
 function dragOver(e: DragEvent, into: string) {
 	const roots = allWorkspaceRoots();
+	if (dragging || isExternalFileDrag(e)) wayTo(e, into);
 	if (!roots.length || isPathReadOnly(into)) return setDropInto(null);
 	if (isExternalFileDrag(e)) {
 		if (!isInsideWorkspace(into)) return setDropInto(null);

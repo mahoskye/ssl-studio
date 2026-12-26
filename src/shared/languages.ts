@@ -110,8 +110,12 @@ const DEFAULT_EXTENSIONS: Record<string, string> = {
 	fsharp: ".fs",
 };
 
-/** Default Save-As extension for an untitled document based on its Language Mode (defaults to `.ssl` for SSL / Plain Text). */
-export const defaultExtensionForLanguage = (id: string | undefined): string => (id && DEFAULT_EXTENSIONS[id]) || ".ssl";
+/** What a Markdown text begins with, and no script: a heading, a point to tick, or a block of properties. */
+const BEGINS_AS_MARKDOWN = /^\s*(?:#{1,6} \S|[-*] \[[ xX]\] |---\r?\n\w[\w -]*:)/;
+
+/** The extension an untitled document is offered with, by its Language Mode. Text nobody gave one is a script, unless it begins as Markdown does. */
+export const defaultExtensionForLanguage = (id: string | undefined, text = ""): string =>
+	(id && DEFAULT_EXTENSIONS[id]) || ((!id || id === "plaintext") && BEGINS_AS_MARKDOWN.test(text) ? ".md" : ".ssl");
 
 export type LanguagePickerEntry = {
 	id: string;

@@ -1,7 +1,7 @@
 // What a merge left to settle, drawn in the editor as VS Code draws it: the two sides in two colours, and over each
 // conflict what can be done with it. Which lines they are is worked out in src/shared/conflicts.ts.
 import { onCleanup } from "solid-js";
-import { conflictFrom, conflictsIn, linesTaken, type Conflict, type Side } from "../../shared/conflicts";
+import { conflictFrom, conflictsIn, takingEdits, type Conflict, type Side } from "../../shared/conflicts";
 import { activePath, canonical, documents, isPathReadOnly, notify } from "../state";
 import { monaco } from "./monaco";
 
@@ -15,15 +15,20 @@ const conflictsOf = (model: monaco.editor.ITextModel): Conflict[] => (model.isDi
 export function takeSide(model: monaco.editor.ITextModel, start: number, side: Side): boolean {
 	const conflict = conflictsOf(model).find((each) => each.start === start);
 	if (!conflict || conflict.unclear || isPathReadOnly(canonical(model.uri.fsPath))) return false;
-	const taken = linesTaken(model.getLinesContent(), conflict, side);
-	const last = conflict.end === model.getLineCount();
-	const text = taken.join(model.getEOL());
-	// The conflict's lines go with their line ends, so that nothing taken leaves no empty line behind.
-	const range = last ? new monaco.Range(conflict.start, 1, conflict.end, model.getLineMaxColumn(conflict.end)) : new monaco.Range(conflict.start, 1, conflict.end + 1, 1);
 	model.pushStackElement();
-	model.pushEditOperations([], [{ range, text: last || !taken.length ? text : text + model.getEOL() }], () => null);
+	model.pushEditOperations([], takingEdits(model.getLinesContent(), [conflict], side, model.getEOL()), () => null);
 	model.pushStackElement();
 	return true;
+}
+
+/** Takes a side in every place of the file that is still in conflict, as one step of undo. How many it took. */
+export function takeAll(model: monaco.editor.ITextModel, side: Side): number {
+	const open = conflictsOf(model).filter((each) => !each.unclear);
+	if (!open.length || isPathReadOnly(canonical(model.uri.fsPath))) return 0;
+	model.pushStackElement();
+	model.pushEditOperations([], takingEdits(model.getLinesContent(), open, side, model.getEOL()), () => null);
+	model.pushStackElement();
+	return open.length;
 }
 
 /** The last one of a file is settled: said, with the way to the next file, or to the commit. */

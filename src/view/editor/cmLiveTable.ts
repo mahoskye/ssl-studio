@@ -18,6 +18,7 @@ import {
 	docLineToTableRow,
 	enterTableRow,
 	formatTable,
+	makeEdit,
 	insertTableColumn,
 	insertTableRow,
 	locateTableCell,
@@ -34,7 +35,7 @@ import {
 	type TableAlign,
 	type TableEdit,
 } from "../../shared/markdownTables";
-import { baseName, isInside, relativeTo, resolvePath } from "../../shared/paths";
+import { baseName, relativeTo } from "../../shared/paths";
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { backend, fileExists, inApp } from "../backend";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
@@ -113,7 +114,7 @@ export function mergeTsvIntoTable(
 			working.rows[safeRow + rOff]![safeCol + cOff] = serializeTableCell(srcRow[cOff]!);
 		}
 	}
-	return formatTable(working, safeRow + grid.length - 1, safeCol + maxCols - 1);
+	return makeEdit(working, safeRow + grid.length - 1, safeCol + maxCols - 1);
 }
 
 /**
@@ -378,13 +379,17 @@ export class TableWidget extends WidgetType {
 				const defaultRel = isPrimary ? `${docsRel}/exports/${filename}` : `exports/${filename}`;
 				const startWs = workspaceKey();
 				const startEpoch = workspaceResetEpoch();
-				const { ask, choose } = await import("../dialogs");
-				const picked = (await ask("Export table CSV to (path in workspace)", defaultRel))?.trim();
-				if (!picked || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
-				const cleanRel = picked.replace(/\\/g, "/").replace(/^\/+/, "");
-				const dest = resolvePath(exportRoot, cleanRel);
-				if (!isInside(exportRoot, dest)) {
-					notify("Export path must stay inside the workspace.", "error");
+				const [{ choose }, { exportPlace, placeSaid }] = await Promise.all([import("../dialogs"), import("../exportPlace")]);
+				const place = await exportPlace("Export the table as CSV", exportRoot, defaultRel, { anywhere: true, endings: [".csv"] });
+				if (!place || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
+				const { dest } = place;
+				if (place.away) {
+					try {
+						await backend.writeOutside(dest, csvText, place.replacing);
+						notify(`Exported table to ${dest}.`);
+					} catch (err: any) {
+						notify(`Could not export CSV: ${err?.message ?? err}`, "error");
+					}
 					return;
 				}
 				if (isPathReadOnly(dest)) {
@@ -394,7 +399,7 @@ export class TableWidget extends WidgetType {
 				try {
 					const exists = await fileExists(dest);
 					if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
-					if (exists) {
+					if (exists && !place.replacing) {
 						const OVERWRITE = "Overwrite file";
 						if (
 							(await choose(`${relativeTo(exportRoot, dest)} already exists. Overwrite it?`, [OVERWRITE], {
@@ -421,7 +426,7 @@ export class TableWidget extends WidgetType {
 					setState((s) => {
 						s.treeVersion += 1;
 					});
-					notify(`Exported table to ${relativeTo(exportRoot, dest)}.`);
+					notify(`Exported table to ${placeSaid(place)}.`);
 				} catch (err: any) {
 					notify(`Could not export CSV: ${err?.message ?? err}`, "error");
 				}

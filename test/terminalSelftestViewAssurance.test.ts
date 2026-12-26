@@ -4,6 +4,7 @@
 // (docs/features/integrated-terminal-and-selftest.md).
 // Strictly saves & restores all globalThis shims, WebSocket, localStorage, and state in afterAll.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRoot, createSignal, flush } from "solid-js";
@@ -584,7 +585,7 @@ const termDialogQueue = DialogQueue.unified(setTermDialogOverlay);
 const termCurrentDialogOverlay = () => termDialogOverlay();
 const termFinishDialogOverlay = (overlay: DialogOverlay, value: any) => termDialogQueue.finishOverlay(overlay, value);
 function installTerminalDialogsMock() {
-	mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), () => ({
+	mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), () => withBrowse({
 		currentDialogOverlay: termCurrentDialogOverlay,
 		finishDialogOverlay: termFinishDialogOverlay,
 		ask: (title: string, value = "", options?: { secret?: boolean }) => termDialogQueue.ask(title, value, options),

@@ -58,6 +58,23 @@ export function setFold(name: string, shut: boolean) {
 	}
 }
 
+/**
+ * All groups of a panel with one button, as in the outline and in Search: it shuts them, and opens them when none is open.
+ * Two buttons took the room of the panel's own name in a narrow window.
+ */
+export function FoldAll(props: { names: () => readonly string[]; what: string; why?: string }) {
+	const allShut = () => props.names().every(isFolded);
+	return (
+		<IconButton
+			label={allShut() ? "Expand all" : "Collapse all"}
+			title={props.why || (allShut() ? `Expand all: open every ${props.what}` : `Collapse all: shut every ${props.what}`)}
+			icon={allShut() ? "expand-all" : "collapse-all"}
+			disabled={Boolean(props.why)}
+			onClick={() => setFolds(props.names(), !allShut())}
+		/>
+	);
+}
+
 /** How long a list waits for a row it was asked to focus, while it reloads. */
 const WANTED_MS = 2000;
 

@@ -95,6 +95,8 @@ export function lspIndicator(
 export function agentIndicator(
 	agentStatus: Pick<AgentStatus, "state" | "version" | "message">,
 	info: ToolStatus | undefined,
+	/** A question is out: it is said wherever one works, as the panel may be closed or behind another. */
+	working = false,
 ): ServiceIndicator {
 	if (info && !info.ok) {
 		const msg = info.message ?? "opencode was not found. The Agent panel needs opencode 2.2.5 or 2.3.x on PATH.";
@@ -109,6 +111,16 @@ export function agentIndicator(
 
 	const version = agentStatus.version ?? info?.version;
 	const verText = version ? `opencode ${version}` : "opencode";
+
+	if (working) {
+		return {
+			tone: "busy",
+			label: "Agent at work",
+			detail: "The agent is at work on your question and may change files.\nClick to open Agent.",
+			ariaLabel: "Agent at work on your question. Open Agent panel.",
+			actionable: true,
+		};
+	}
 
 	if (agentStatus.state === "ready") {
 		return {

@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { folderParts, folderSaid, IMPORT_TICKETS, kindOf, NEW_DOCUMENT, NEW_FOLDER, NEW_PLAN, NEW_REGISTRY, NEW_SPEC, NEW_TICKET, plainSection, schemaFolderOf, schemaOf, sectionFolder, sectionMenu, SHOW_FOLDER, typedDocument, typedParts, type DocSection } from "../src/shared/docSections";
+import { plainDocs } from "../src/shared/projectDocs";
+import type { DocFile } from "../src/shared/protocol";
 
 const folders = { docs: "docs", schema: "db/schema", plans: "design" };
 const sections: DocSection[] = ["work", "knowledge", "knowledge:decisions", "knowledge:questions", "knowledge:snippets", "knowledge:prompts", "knowledge:reference", "registries", "docs", "schema", "schema:database", "schema:interfaces", "schema:files", "schema:labels", "plans"];
@@ -22,6 +24,11 @@ describe("the folder of a list in the Docs panel", () => {
 		expect(sectionFolder("work", folders)).toBe("docs/tickets");
 		expect(sectionFolder("knowledge", folders)).toBe("docs/knowledge");
 		expect(sectionFolder("registries", folders)).toBe("docs/registries");
+		// A folder of the project's own in the docs folder: a document made from its heading goes in it.
+		expect(sectionFolder("docs:meetings", folders)).toBe("docs/meetings");
+		expect(sectionFolder("docs:meetings", { ...folders, docs: "." })).toBe("meetings");
+		expect(sectionMenu("docs:meetings")).toEqual([NEW_DOCUMENT, NEW_FOLDER, SHOW_FOLDER]);
+		expect(plainSection("docs:meetings")).toBe(true);
 	});
 
 	test("is the kind's own for a kind of the knowledge base", () => {
@@ -190,5 +197,29 @@ describe("where a typed name puts a new document", () => {
 		expect(typedDocument(".md")).toEqual({ problem: "A name is needed." });
 		expect(typedDocument("../README.md")).toEqual({ problem: "“../README.md” is not a name that can be used here." });
 		expect(typedDocument("guides/.md")).toEqual({ problem: "“guides/.md” is not a name that can be used here." });
+	});
+});
+
+describe("the documents no other list has", () => {
+	const doc = (name: string, group: DocFile["group"] = "docs", kind?: string): DocFile => ({ path: `/w/docs/${name}`, name, group, exists: true, ...(kind ? { kind } : {}) }) as DocFile;
+	const names = (files: readonly DocFile[], all?: readonly DocFile[]) => {
+		const { folders, top, decisions } = plainDocs(files, all);
+		return { folders: folders.map((folder) => [folder.name, ...folder.files.map((file) => file.name)]), top: top.map((file) => file.name), decisions: decisions.map((file) => file.name) };
+	};
+	const files = [doc("decisions/0001-one-library.md"), doc("decisions/README.md"), doc("glossary.md"), doc("meetings/2027-03-11.md"), doc("meetings/old/2026.md"), doc("tickets/A-1.md", "tickets")];
+
+	test("stand under the folder they are in, and the decisions a project numbers itself are the knowledge base's", () => {
+		expect(names(files)).toEqual({
+			folders: [["meetings", "meetings/2027-03-11.md", "meetings/old/2026.md"]],
+			top: ["glossary.md"],
+			decisions: ["decisions/0001-one-library.md", "decisions/README.md"],
+		});
+		// Narrowed by a filter, a decision without a number is one still: the whole list says where they are kept.
+		expect(names([doc("decisions/README.md")], files).decisions).toEqual(["decisions/README.md"]);
+	});
+
+	test("a folder that is called decisions and has no numbered ones is a folder like the others, and so is one beside the app's own", () => {
+		expect(names([doc("decisions/README.md")]).folders).toEqual([["decisions", "decisions/README.md"]]);
+		expect(names([...files, doc("knowledge/decisions/0001-kept.md", "knowledge", "decisions")]).decisions).toEqual([]);
 	});
 });

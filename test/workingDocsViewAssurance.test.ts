@@ -3,6 +3,7 @@
 // Working Documents, Tickets & Exports.
 // Spec: docs/features/working-documents-tickets-and-exports.md
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -17,7 +18,7 @@ import { inlineExportStyles } from "../src/shared/docExport";
 import { withFrontMatter } from "../src/shared/frontMatter";
 import { MENU_BAR } from "../src/shared/menuBar";
 import { allOklchThemes } from "../src/shared/oklchTheme";
-import { docsExportCapabilities, isActiveWorkDoc } from "../src/shared/projectDocs";
+import { isActiveWorkDoc } from "../src/shared/projectDocs";
 import { DEFAULT_SETTINGS, type DocFile, type Project } from "../src/shared/protocol";
 import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import { foldedFrom, moveIndex, treeStep, typeAhead, withFold } from "../src/view/panels/rowMoves";
@@ -290,7 +291,7 @@ let chooseHandler: (prompt: string, options?: string[], opts?: any) => Promise<s
 let quickPickHandler: (options: any) => Promise<any> | any = () => null;
 let quickPickManyHandler: (options: any) => Promise<any> | any = () => null;
 function workingDocsDialogsExports() {
-	return {
+	return withBrowse({
 		currentDialogOverlay: () => activeTestOverlay,
 		finishDialogOverlay: (overlay: DialogOverlay, value: unknown) => testDialogQueue.finishOverlay(overlay, value),
 		createFileBrowserState: realCreateFileBrowserState,
@@ -310,7 +311,7 @@ function workingDocsDialogsExports() {
 			dialogSuiteActive ? Promise.resolve(null) : testDialogQueue.browseWorkspaceFile(options),
 		Dialogs: () => null,
 		FileBrowserModal: () => null,
-	};
+	});
 }
 function installWorkingDocsDialogsMock() {
 	mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), workingDocsDialogsExports);
@@ -837,7 +838,6 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 	test("Q2 [ERR-02][REQ-08][REQ-20][REQ-21]: Docs.tsx keeps Release Readiness accessible in RO Primary and gates Set active ticket via isWorkspaceSettingsReadOnly", () => {
 		const docsSrc = readSrc("src/view/panels/Docs.tsx");
 		expect(docsSrc).toContain("isWorkspaceSettingsReadOnly");
-		expect(docsSrc).toContain("docsExportCapabilities");
 		// Read-only Primary must still expose Release Readiness in Docs panel header
 		const headerStart = docsSrc.indexOf('<div class="panel-title">');
 		const headerEnd = docsSrc.indexOf('<Show when={state.project?.description}>');
@@ -1024,11 +1024,6 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		expect(exportRpcCalls).toBe(0);
 		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
 
-		// Verify commands.ts and MarkdownInspector.tsx gate exports with docsExportCapabilities
-		const cmdSrc = readSrc("src/view/commands.ts");
-		expect(cmdSrc).toContain("docsExportCapabilities");
-		const inspSrc = readSrc("src/view/panels/MarkdownInspector.tsx");
-		expect(inspSrc).toContain("docsExportCapabilities");
 	});
 
 	test("D5 [CTR-07][STATE-02]: openReleaseReadiness, exportReleaseBundle, exportRtm, and saveExportFile abort cleanly if workspace root switches mid-prompt", async () => {
@@ -1659,7 +1654,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 	});
 
 	/** The language server says that `src/Rules.ssl` calls a script no ticket changed, one that is not there, a procedure that is not, and one in the release. */
-	async function withCalls(run: () => Promise<void>, indexing = () => false) {
+	async function withCalls(run: () => Promise<void>, indexing = () => false, renamed: string[] = []) {
 		const { session } = await import("../src/view/lsp/session");
 		const { monaco } = await import("../src/view/editor/monaco");
 		const uri = (name: string) => monaco.Uri.file(`${ROOT}/${name}`).toString();
@@ -1674,12 +1669,15 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				...["src/Rules.ssl", "src/Shared.ssl", "src/Held.ssl"].map((name) => ({ id: name, kind: "script", name, location: at(name) })),
 				{ id: "gone", kind: "unresolved", name: "Reagents.Gone" },
 				{ id: "typo", kind: "unresolved", name: "Mistyped" },
+				{ id: "hold", kind: "procedure", name: "Hold", location: at("src/Held.ssl") },
 			],
 			edges: [
 				{ from: "src/Rules.ssl", to: "src/Shared.ssl", kind: "ExecFunction", resolved: true, location: at("src/Rules.ssl") },
 				{ from: "src/Rules.ssl", to: "src/Held.ssl", kind: "ExecFunction", resolved: true, location: at("src/Rules.ssl") },
 				{ from: "src/Rules.ssl", to: "gone", kind: "ExecFunction", resolved: false, location: at("src/Rules.ssl") },
 				{ from: "src/Rules.ssl", to: "typo", kind: "DoProc", resolved: false, location: at("src/Rules.ssl") },
+				// By the name of its procedure alone the server finds it in a script of another name.
+				...renamed.map((name) => ({ from: name, to: "hold", kind: "ExecFunction", resolved: true, target: "Reagents.Gone.Hold", location: at(name) })),
 			],
 		});
 		setState((s) => void (s.lsp.state = "running"));
@@ -1753,6 +1751,35 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			},
 			{ known: true, texts: [] },
 		]);
+	});
+
+	test("[REQ-18] Health has the calls that lead to a script that is not here, though others of its category are", async () => {
+		const { releaseChecks, refreshReleaseChecks, useReleaseChecksCount } = await import("../src/view/releaseChecks");
+		const seen: string[][] = [];
+		const look = async (withCalls: boolean) => {
+			await refreshReleaseChecks(withCalls);
+			flush();
+			seen.push(releaseChecks().map((check) => `${check.path.replace(/^.*[\\/]/, "")}:${check.line} ${check.level} ${check.text}`));
+		};
+		await withCalls(async () => {
+			await bundleOf([], { ...calling, "src/Reagents/Lots.ssl": ":RETURN 1;" }, { log: {} }, [], undefined, async () => {
+				// The shell's own count does not ask for every call; what Health found stays.
+				await look(false);
+				await look(true);
+				await look(false);
+				// Once they are mended the shell sees that by itself: its icon went on counting them until Health was opened.
+				const { session } = await import("../src/view/lsp/session");
+				(session as any).request = async () => ({ indexing: false, nodes: [], edges: [] });
+				const stop = createRoot((dispose) => (useReleaseChecksCount(5, 1000), dispose));
+				setState((s) => void (s.treeVersion += 1));
+				flush();
+				for (let i = 0; i < 100 && releaseChecks().length; i++) await new Promise((done) => setTimeout(done, 5));
+				stop();
+				expect(releaseChecks()).toEqual([]);
+			});
+		}, undefined, ["src/Shared.ssl", "src/Held.ssl"]);
+		const lost = ["Rules.ssl:1 warn Reagents.Gone is not here, and 3 files call it: Rules.ssl, Shared.ssl, Held.ssl."];
+		expect(seen).toEqual([[], lost, lost]);
 	});
 
 	test("[REQ-21] a release of many tickets asks Git for several at a time, and lists them in the order of the tickets", async () => {
@@ -2283,34 +2310,24 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 });
 
 // =============================================================================
-// 2. Pairwise Matrix 2 — Host x PrimaryRO x WsSettingsRO x DocKind x HasFolder
+// 2. Pairwise Matrix 2 — PrimaryRO x WsSettingsRO x DocKind x HasFolder
 // =============================================================================
 
-describe("2. Pairwise Matrix 2 — Read-Only Primary, Host & Action Gating [ERR-02][CTR-06][REQ-08][REQ-20][REQ-21]", () => {
+describe("2. Pairwise Matrix 2 — Read-Only Primary & Action Gating [ERR-02][CTR-06][REQ-08][REQ-20][REQ-21]", () => {
 	const MATRIX_2 = [
-		{ host: "browser", primaryRO: false, wsSettingsRO: true, docKind: "catalog", hasFolder: false },
-		{ host: "app", primaryRO: true, wsSettingsRO: false, docKind: "spec", hasFolder: true },
-		{ host: "app", primaryRO: false, wsSettingsRO: true, docKind: "ticket", hasFolder: true },
-		{ host: "browser", primaryRO: true, wsSettingsRO: false, docKind: "readme", hasFolder: false },
-		{ host: "browser", primaryRO: false, wsSettingsRO: false, docKind: "ticket", hasFolder: false },
-		{ host: "app", primaryRO: true, wsSettingsRO: true, docKind: "readme", hasFolder: true },
-		{ host: "browser", primaryRO: false, wsSettingsRO: true, docKind: "spec", hasFolder: false },
-		{ host: "app", primaryRO: true, wsSettingsRO: false, docKind: "catalog", hasFolder: true },
-		{ host: "browser", primaryRO: false, wsSettingsRO: true, docKind: "readme", hasFolder: true },
-		{ host: "app", primaryRO: true, wsSettingsRO: true, docKind: "ticket", hasFolder: false },
+		{ primaryRO: false, wsSettingsRO: true, docKind: "catalog", hasFolder: false },
+		{ primaryRO: true, wsSettingsRO: false, docKind: "spec", hasFolder: true },
+		{ primaryRO: false, wsSettingsRO: true, docKind: "ticket", hasFolder: true },
+		{ primaryRO: true, wsSettingsRO: false, docKind: "readme", hasFolder: false },
+		{ primaryRO: false, wsSettingsRO: false, docKind: "ticket", hasFolder: false },
+		{ primaryRO: true, wsSettingsRO: true, docKind: "readme", hasFolder: true },
+		{ primaryRO: false, wsSettingsRO: true, docKind: "spec", hasFolder: false },
+		{ primaryRO: true, wsSettingsRO: false, docKind: "catalog", hasFolder: true },
+		{ primaryRO: false, wsSettingsRO: true, docKind: "readme", hasFolder: true },
+		{ primaryRO: true, wsSettingsRO: true, docKind: "ticket", hasFolder: false },
 	] as const;
 
-	test.each(MATRIX_2)("row %#: %o", ({ host, primaryRO, wsSettingsRO, docKind, hasFolder }) => {
-		const inApp = host === "app";
-		const caps = docsExportCapabilities({ inApp, primaryReadOnly: primaryRO, workspaceSettingsReadOnly: wsSettingsRO });
-		// Read-only Release Readiness & Copy/Print are ALWAYS available (Q2)
-		expect(caps.canReadiness).toBe(true);
-		expect(caps.canCopyOrPrint).toBe(true);
-		expect(caps.canWriteWorkspace).toBe(!primaryRO);
-		expect(caps.canExportDocx).toBe(!primaryRO);
-		expect(caps.canExportTextOrHtml).toBe(!inApp || !primaryRO);
-		expect(caps.canSetActiveTicket).toBe(!wsSettingsRO);
-
+	test.each(MATRIX_2)("row %#: %o", ({ primaryRO, wsSettingsRO, docKind, hasFolder }) => {
 		// Multi-root workspace settings writability check via real state helpers
 		const wsFile = wsSettingsRO ? undefined : "/ws/shared/lab.ssl-workspace";
 		resetViewState({ readOnly: primaryRO, workspaceFile: wsFile });
@@ -2965,7 +2982,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 		});
 		flush();
 		const labelsLocked = docsPanel
-			.buildDocsHeaderMenuItems({ inApp: true })
+			.buildDocsHeaderMenuItems()
 			.filter((e): e is { label: string; run: () => void } => e !== "separator")
 			.map((e) => e.label);
 		expect(labelsLocked).not.toContain("Customize templates…");
@@ -2975,7 +2992,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 		});
 		flush();
 		const labelsWritable = docsPanel
-			.buildDocsHeaderMenuItems({ inApp: true })
+			.buildDocsHeaderMenuItems()
 			.filter((e): e is { label: string; run: () => void } => e !== "separator")
 			.map((e) => e.label);
 		expect(labelsWritable).toContain("Customize templates…");
@@ -3105,7 +3122,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 		});
 		flush();
 		const labelsDesktop = docsPanel
-			.buildDocsHeaderMenuItems({ inApp: true })
+			.buildDocsHeaderMenuItems()
 			.filter((e): e is { label: string; run: () => void } => e !== "separator")
 			.map((e) => e.label);
 		// Writable design/ and schema/ stay available!
@@ -3113,19 +3130,13 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 		expect(labelsDesktop).toContain("Generate table doc from SQL…");
 		expect(labelsDesktop).toContain("Update catalogs");
 		expect(labelsDesktop).toContain("Release Readiness…");
-		// Nested-RO docs/ & docs/exports items are hidden on desktop (including C3-P5-3 Project state… which writes docs/STATE.md)
+		// Nested-RO docs/ items are hidden (including C3-P5-3 Project state… which writes docs/STATE.md)
 		expect(labelsDesktop).not.toContain("New ticket…");
 		expect(labelsDesktop).not.toContain("New document…");
 		expect(labelsDesktop).not.toContain("Project state…");
-		expect(labelsDesktop).not.toContain("Export Release Bundle…");
-		expect(labelsDesktop).not.toContain("Export Traceability Matrix (RTM)…");
-		// Browser host still allows Blob Release Bundle & RTM downloads
-		const labelsBrowser = docsPanel
-			.buildDocsHeaderMenuItems({ inApp: false })
-			.filter((e): e is { label: string; run: () => void } => e !== "separator")
-			.map((e) => e.label);
-		expect(labelsBrowser).toContain("Export Release Bundle…");
-		expect(labelsBrowser).toContain("Export Traceability Matrix (RTM)…");
+		// An export goes where the person says, so that docs/exports is locked does not take it away (ADR 0092).
+		expect(labelsDesktop).toContain("Export Release Bundle…");
+		expect(labelsDesktop).toContain("Export Traceability Matrix (RTM)…");
 
 		// Catalog Update helper stays true when a stale catalog sits in writable `schema/` even though `docs/` is RO
 		expect(
@@ -3153,7 +3164,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 		});
 		flush();
 		const labelsSchemaDbRo = docsPanel
-			.buildDocsHeaderMenuItems({ inApp: true })
+			.buildDocsHeaderMenuItems()
 			.filter((e): e is { label: string; run: () => void } => e !== "separator")
 			.map((e) => e.label);
 		expect(labelsSchemaDbRo).not.toContain("Generate table doc from SQL…");
@@ -3646,7 +3657,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 					flush();
 					await new Promise((r) => setTimeout(r, 220));
 
-					// Case A: docs/exports is RO, but active bundle ticket LIMS-1's ticketFolder is writable -> packet & manifest ENABLED, Release Bundle & RTM DISABLED on desktop!
+					// Case A: docs/exports is RO, but active bundle ticket LIMS-1's ticketFolder is writable -> every export stays: it is saved where the person says (ADR 0092)
 					setState((s) => {
 						s.workspace = {
 							id: "ws-p22-a",
@@ -3661,13 +3672,13 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 					});
 					flush();
 					await new Promise((r) => setTimeout(r, 220));
-					const caseA = flattenMenu(itemsOf(fileMenu.entries, null, { inApp: true }));
+					const caseA = flattenMenu(itemsOf(fileMenu.entries, null));
 					expect(caseA.get("Export ticket release packet…")?.why).toBe("");
 					expect(caseA.get("Export deployment manifest…")?.why).toBe("");
-					expect(caseA.get("Export Release Bundle…")?.why).toMatch(/read-only/i);
-					expect(caseA.get("Export Traceability Matrix (RTM)…")?.why).toMatch(/read-only/i);
+					expect(caseA.get("Export Release Bundle…")?.why).toBe("");
+					expect(caseA.get("Export Traceability Matrix (RTM)…")?.why).toBe("");
 
-					// Case B: docs/tickets/LIMS-1 is RO while docs/exports is writable -> packet, manifest, closeout, and test protocol ALL disabled!
+					// Case B: docs/tickets/LIMS-1 is RO while docs/exports is writable -> what writes into it (closeout, test protocol) is disabled, an export of it is not
 					setState((s) => {
 						s.workspace = {
 							id: "ws-p22-b",
@@ -3682,9 +3693,9 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 					});
 					flush();
 					await new Promise((r) => setTimeout(r, 220));
-					const caseB = flattenMenu([...itemsOf(fileMenu.entries, null, { inApp: true }), ...itemsOf(editMenu.entries, null, { inApp: true })]);
-					expect(caseB.get("Export ticket release packet…")?.why).toMatch(/read-only/i);
-					expect(caseB.get("Export deployment manifest…")?.why).toMatch(/read-only/i);
+					const caseB = flattenMenu([...itemsOf(fileMenu.entries, null), ...itemsOf(editMenu.entries, null)]);
+					expect(caseB.get("Export ticket release packet…")?.why).toBe("");
+					expect(caseB.get("Export deployment manifest…")?.why).toBe("");
 					expect(caseB.get("Close out active ticket…")?.why).toMatch(/read-only/i);
 					expect(caseB.get("Generate test execution protocol…")?.why).toMatch(/read-only/i);
 					expect(caseB.get("Export Release Bundle…")?.why).toBe("");
@@ -3715,7 +3726,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 			s.centerView = "editors";
 		});
 		flush();
-		const caseC = flattenMenu(itemsOf(fileMenu.entries, null, { inApp: true }));
+		const caseC = flattenMenu(itemsOf(fileMenu.entries, null));
 		expect(caseC.get("Record document approval…")?.why).toMatch(/read-only/i);
 		expect(caseC.get("Link document to ticket…")?.why).toMatch(/read-only/i);
 		expect(caseC.get("Set document status…")?.why).toBe("");
@@ -3847,7 +3858,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 		flush();
 		expect(docsPanel.hasArchivableDoneTickets([l2Ticket])).toBe(false);
 		expect(docsPanel.countArchivableDocs([l2Ticket])).toBe(0);
-		const l2Labels = flattenEntries(docsPanel.buildDocRowMenuItems(l2Ticket, { inApp: true }));
+		const l2Labels = flattenEntries(docsPanel.buildDocRowMenuItems(l2Ticket));
 		expect(l2Labels).not.toContain("Archive ticket…");
 		expect(l2Labels).not.toContain("Rename…");
 		expect(l2Labels).not.toContain("New file in ticket folder…");
@@ -3875,7 +3886,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 			};
 		});
 		flush();
-		const archTicketRoLabels = flattenEntries(docsPanel.buildDocRowMenuItems(flatTicket, { inApp: true }));
+		const archTicketRoLabels = flattenEntries(docsPanel.buildDocRowMenuItems(flatTicket));
 		expect(archTicketRoLabels).not.toContain("Archive ticket…");
 		expect(archTicketRoLabels).toContain("Set status");
 		expect(archTicketRoLabels).toContain("Rename…");
@@ -3900,7 +3911,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 			};
 		});
 		flush();
-		const archSpecRoLabels = flattenEntries(docsPanel.buildDocRowMenuItems(specDoc, { inApp: true }));
+		const archSpecRoLabels = flattenEntries(docsPanel.buildDocRowMenuItems(specDoc));
 		expect(archSpecRoLabels).not.toContain("Archive / Retire…");
 		expect(archSpecRoLabels).toContain("Rename…");
 
@@ -3926,11 +3937,11 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 			};
 		});
 		flush();
-		const unarchRoLabels = flattenEntries(docsPanel.buildDocRowMenuItems(archivedTicket, { inApp: true }));
+		const unarchRoLabels = flattenEntries(docsPanel.buildDocRowMenuItems(archivedTicket));
 		expect(unarchRoLabels).not.toContain("Unarchive ticket…");
 		expect(unarchRoLabels).not.toContain("Clone ticket…");
 
-		// 5. Nested-RO docs/exports with writable Layout 2 ticketFolder keeps ticket packet & manifest exports available while hiding generic HTML/DOCX/RTM
+		// 5. Nested-RO docs/exports takes no export away: each is saved where the person says (ADR 0092)
 		setState((s) => {
 			s.workspace = {
 				id: "ws-p24-5",
@@ -3943,13 +3954,13 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 			};
 		});
 		flush();
-		const expLabels = flattenEntries(docsPanel.buildDocRowMenuItems(l2Ticket, { inApp: true }));
+		const expLabels = flattenEntries(docsPanel.buildDocRowMenuItems(l2Ticket));
 		expect(expLabels).toContain("Release packet (HTML)…");
 		expect(expLabels).toContain("Release packet (Word .docx)…");
 		expect(expLabels).toContain("Deployment manifest (Markdown)…");
-		expect(expLabels).not.toContain("Export standalone HTML…");
-		expect(expLabels).not.toContain("Export as Word (.docx)…");
-		expect(expLabels).not.toContain("Traceability Matrix (RTM)…");
+		expect(expLabels).toContain("Export standalone HTML…");
+		expect(expLabels).toContain("Export as Word (.docx)…");
+		expect(expLabels).toContain("Traceability Matrix (RTM)…");
 	});
 
 	test("C2-P2-5 [CTR-07][REQ-16][STATE-02]: Docs bulk handlers & editDocFrontMatter abort cleanly on same-Primary workspaceKey switch", async () => {
@@ -5451,7 +5462,7 @@ describe("7. Cycle 3 Adversarial QA View Ratchets [REQ-02][REQ-07][REQ-09][REQ-1
 		});
 		flush();
 		const labelsTicketsOnlyRo = docsPanel
-			.buildDocsHeaderMenuItems({ inApp: true })
+			.buildDocsHeaderMenuItems()
 			.filter((e): e is { label: string; run: () => void } => e !== "separator")
 			.map((e) => e.label);
 		expect(labelsTicketsOnlyRo).not.toContain("New ticket…");

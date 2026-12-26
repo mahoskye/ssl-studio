@@ -370,7 +370,7 @@ describe("the demo project's working documents", () => {
 
 	test("a plan doc written beside a plan is listed with the plans, while specs stay in docs/specs/", async () => {
 		const docs = await listed();
-		expect(docs.filter((d) => d.group === "specs" && !d.catalog).map((d) => d.name.split("\\").join("/"))).toEqual(["Due-soon-report.md"]);
+		expect(docs.filter((d) => d.group === "specs" && !d.catalog).map((d) => d.name)).toEqual(["Due-soon-report.md"]);
 		expect(docs.filter((d) => d.group === "plans").map((d) => d.name)).toEqual(["SetSampleDueDates.plan.json", "SetSampleDueDates.plan.md"]);
 		expect(docs.find((d) => d.name === "Due-soon-report.md")).toMatchObject({ tickets: ["DEMO-103"], status: "in progress" });
 	});
@@ -390,7 +390,7 @@ describe("the demo project's working documents", () => {
 	test("the schema folder is listed by its kinds, a message under its system, and has a catalog like the other folders", async () => {
 		const docs = await listed();
 		const schema = docs.filter((d) => d.group === "schema");
-		const of = (kind: string) => schema.filter((d) => d.kind === kind).map((d) => d.name.split("\\").join("/"));
+		const of = (kind: string) => schema.filter((d) => d.kind === kind).map((d) => d.name);
 		expect(of("database")).toEqual([
 			"database/DEMO_HOLIDAYS.md",
 			"database/DEMO_HOLIDAYS.sql",
@@ -447,7 +447,7 @@ describe("the demo project's working documents", () => {
 			writeFileSync(join(root, "schema", "other", "Misc.md"), "# Misc\n");
 			const docs = (await listDocs(new WorkspaceFiles(root), await readProject(root))).filter((d) => d.group === "schema");
 			// What is not a description, SQL or a sample the app reads is not listed: a printer's own file is not.
-			expect(docs.map((d) => [d.kind, d.name.split("\\").join("/"), d.title])).toEqual([
+			expect(docs.map((d) => [d.kind, d.name, d.title])).toEqual([
 				["database", "database/ORDERS.md", "ORDERS"],
 				["interfaces", "Interfaces/Order-feed.md", "Order feed"],
 				["interfaces", "Interfaces/order-feed.yaml", undefined],

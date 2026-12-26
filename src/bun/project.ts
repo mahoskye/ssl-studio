@@ -97,6 +97,9 @@ export function projectSettings(project: Project): Partial<Settings> {
 	};
 }
 
+/** The way from a folder to a file, with "/" on every system, as documents and links have it. */
+const wayTo = (from: string, to: string) => relative(from, to).split(sep).join("/");
+
 /** The file's name as it is on disk, whatever its case (readme.md, Readme.md). */
 function found(root: string, name: string): string | undefined {
 	try {
@@ -293,7 +296,7 @@ function markdownCodeRefs(root: string, path: string, text: string, precomputedL
 	for (const link of precomputedLinks ?? linksIn(path, text)) {
 		if (!CODE_FILE_EXT_RE.test(link.file)) continue;
 		const target = linkTarget(root, path, link.file);
-		const rel = relative(root, target).split(sep).join("/");
+		const rel = wayTo(root, target);
 		if (!ESCAPES_RELATIVE.test(rel) && !isAbsolute(rel)) refs.add(rel);
 	}
 	if (text.includes("`")) {
@@ -679,7 +682,7 @@ function brokenLinksFrom(root: string, path: string, links: readonly DocLink[], 
 			// One file of that name elsewhere in the project is where it went, most likely. Two, and it is not ours to pick.
 			// The document itself is not where its own link was meant to lead.
 			const moved = (named?.(basename(file)) ?? []).filter((candidate) => candidate !== path);
-			const instead = moved.length === 1 ? relative(dirname(path), moved[0]!).split(sep).join("/") : "";
+			const instead = moved.length === 1 ? wayTo(dirname(path), moved[0]!) : "";
 			return { href, line, column, ...(instead ? { instead } : {}) };
 		});
 	return broken.length ? { broken } : {};
@@ -691,7 +694,7 @@ function brokenLinks(root: string, path: string, text: string, named?: (name: st
 
 /** True when a workspace file lives inside a frozen `docs/exports/` or nested `exports/` snapshot folder. */
 function isInExportsDir(root: string, filePath: string): boolean {
-	const rel = relative(root, filePath).split(sep).join("/").toLowerCase();
+	const rel = wayTo(root, filePath).toLowerCase();
 	return /(?:^|\/)exports\//.test(rel);
 }
 
@@ -744,7 +747,7 @@ export async function linksTo(files: WorkspaceFiles, target: string): Promise<Li
 		.split(/[\\/]+/)
 		.filter(Boolean)
 		.map(fold);
-	const targetRel = relative(root, resolvedTarget).split(sep).join("/");
+	const targetRel = wayTo(root, resolvedTarget);
 	// Every path that leads to the target says its name: a code line without it is not searched for paths at all.
 	const targetName = basename(resolvedTarget).toLowerCase();
 	const found: LinkTo[] = [];
@@ -773,7 +776,7 @@ export async function linksTo(files: WorkspaceFiles, target: string): Promise<Li
 	let codeRead = 0;
 	for (const path of files.files()) {
 		if (isInExportsDir(root, path)) continue;
-		const rel = relative(root, path).split(sep).join("/");
+		const rel = wayTo(root, path);
 		const isMd = MARKDOWN.test(path);
 		const isPlan = !isMd && PLAN_JSON.test(path);
 		const isReg = !isMd && !isPlan && REGISTRY_FILE_RE.test(rel);
@@ -1137,7 +1140,7 @@ export function docsTruncated(
 			total++;
 		}
 		if (total > limit) {
-			const rel = relative(root, full).split(sep).join("/") || ".";
+			const rel = wayTo(root, full) || ".";
 			if (seen.has(rel.toLowerCase())) return;
 			seen.add(rel.toLowerCase());
 			out.push({ folder: rel, limit, total });
@@ -1167,7 +1170,7 @@ export async function listDocs(
 	const seenTruncated = new Set<string>();
 	const recordTruncated = (full: string, limit: number, total: number) => {
 		if (!options?.truncatedOut && !options?.truncatedWithTotalsOut) return;
-		const rel = relative(root, full).split(sep).join("/") || ".";
+		const rel = wayTo(root, full) || ".";
 		if (seenTruncated.has(rel.toLowerCase())) return;
 		seenTruncated.add(rel.toLowerCase());
 		options?.truncatedOut?.push({ folder: rel, limit });
@@ -1292,7 +1295,7 @@ export async function listDocs(
 		const scanned: ScannedTicketEntry[] = [];
 		const ticketPaths = [...files.files(ticketsDir)].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true }));
 		for (const path of ticketPaths) {
-			const rel = relative(ticketsDir, path).split(sep).join("/");
+			const rel = wayTo(ticketsDir, path);
 			let size = 0;
 			try {
 				size = statSync(path).size;
@@ -1310,7 +1313,7 @@ export async function listDocs(
 			const path = resolved.entry.path;
 			const summary = await loadMdSummary(path);
 			if (!summary) continue;
-			const name = relative(ticketsDir, path);
+			const name = wayTo(ticketsDir, path);
 			if (resolved.isCatalog) {
 				list.push({ path, name, group: "tickets", exists: true, ...describedWithLiveSource(summary, root, path), ...brokenLinksFrom(root, path, summary.links, named) });
 				continue;
@@ -1356,7 +1359,7 @@ export async function listDocs(
 		const said = describedWithLiveSource(summary, root, path);
 		list.push({
 			path,
-			name: relative(area("specs"), path),
+			name: wayTo(area("specs"), path),
 			group: "specs",
 			exists: true,
 			...said,
@@ -1365,8 +1368,8 @@ export async function listDocs(
 	}
 	// The knowledge base: decisions, questions, snippets and notes, each kind in its folder.
 	for (const path of under(area("knowledge"), KNOWLEDGE_FILE_RE)) {
-		const name = relative(area("knowledge"), path);
-		const kind = name.includes(sep) ? name.split(sep)[0]! : "";
+		const name = wayTo(area("knowledge"), path);
+		const kind = name.includes("/") ? name.split("/")[0]! : "";
 		if (MARKDOWN.test(path)) {
 			const summary = await loadMdSummary(path);
 			if (!summary) continue;
@@ -1397,7 +1400,7 @@ export async function listDocs(
 	const knownTickets = new Set(list.flatMap((file) => (file.group === "tickets" && file.ticket ? [file.ticket.toLowerCase()] : [])));
 	const ownRegistries = registryFolders(root, project).flatMap((folder) => under(join(root, folder), TABLE).map((path) => ({ path, folder })));
 	for (const { path, folder } of [...under(area("registries"), REGISTRY_DOC_RE).map((path) => ({ path, folder: "" })), ...ownRegistries]) {
-		const name = relative(folder ? join(root, folder) : area("registries"), path);
+		const name = wayTo(folder ? join(root, folder) : area("registries"), path);
 		const outside = folder ? { outside: folder } : {};
 		if (MARKDOWN.test(path)) {
 			const summary = await loadMdSummary(path);
@@ -1449,7 +1452,7 @@ export async function listDocs(
 		// Its heading is not a name it is linked by: a plain document is linked by its file's name, as it always was.
 		list.push({
 			path,
-			name: relative(docs, path),
+			name: wayTo(docs, path),
 			group: "docs",
 			exists: true,
 			...(said.title ? { heading: said.title } : {}),
@@ -1485,8 +1488,8 @@ export async function listDocs(
 	// What the project's data looks like, each kind in its folder: descriptions in Markdown, and beside them the SQL
 	// that makes the tables, a message's own schema, a sample of a file (including STARLIMS lab/interface formats).
 	for (const path of under(join(root, project.schema), SCHEMA_FILE_RE, undefined, SCHEMA_DOC_LIMIT)) {
-		const name = relative(join(root, project.schema), path);
-		const folder = name.includes(sep) ? name.split(sep)[0]! : "";
+		const name = wayTo(join(root, project.schema), path);
+		const folder = name.includes("/") ? name.split("/")[0]! : "";
 		// A folder that is one of the known kinds in other capitals is that kind: on a disk that does not tell them
 		// apart it is the same folder, and nowhere is it a second kind beside it.
 		const kind = SCHEMAS.find((known) => known.id === folder.toLowerCase())?.id ?? folder;
@@ -1546,7 +1549,7 @@ export async function listDocs(
 			const mergedCodeRefs = [...new Set([...(said.codeRefs ?? []), ...paired.codeRefs])];
 			list.push({
 				path,
-				name: relative(join(root, project.plans), path),
+				name: wayTo(join(root, project.plans), path),
 				group: "plans",
 				exists: true,
 				...said,
@@ -1560,7 +1563,7 @@ export async function listDocs(
 		}
 		list.push({
 			path,
-			name: relative(join(root, project.plans), path),
+			name: wayTo(join(root, project.plans), path),
 			group: "plans",
 			exists: true,
 			...(mtime !== undefined ? { mtime } : {}),
@@ -1670,7 +1673,7 @@ export async function listDocs(
 		// 4. Non-doc file embed moved elsewhere in the workspace (`![[old/query.sql]]`)
 		if (place.embed || /[\\/]|\.[a-z0-9]{1,8}$/i.test(raw)) {
 			const moved = named(basename(raw)).filter((c) => c !== sourceDoc.path);
-			if (moved.length === 1) return relative(dirname(sourceDoc.path), moved[0]!).split(sep).join("/");
+			if (moved.length === 1) return wayTo(dirname(sourceDoc.path), moved[0]!);
 		}
 		return undefined;
 	};
@@ -1737,7 +1740,7 @@ export async function listDocs(
 			// The code's and the tests' catalogs are listed with the project's own files: those folders have no list of
 			// their own in the panel. A folder with more files than a catalog lists is not said to be out of date.
 			const paths = catalogFiles(files, folder);
-			list.push({ path: file, name: relative(root, file).split(sep).join("/"), group: "project", exists: true, ...brokenLinks(root, file, text, named), catalog: { stale: paths ? catalogStale(text, fileItems(paths)) : false, area: name } });
+			list.push({ path: file, name: wayTo(root, file), group: "project", exists: true, ...brokenLinks(root, file, text, named), catalog: { stale: paths ? catalogStale(text, fileItems(paths)) : false, area: name } });
 			continue;
 		}
 		// The entry of this area's group: a schema folder inside the docs folder is listed with the documents too.
@@ -1778,7 +1781,7 @@ function catalogued(area: (typeof CATALOG_AREAS)[number], folder: string, root: 
 export function catalogFiles(files: WorkspaceFiles, folder: string): string[] | null {
 	const paths: string[] = [];
 	for (const path of files.files(folder)) {
-		const name = relative(folder, path).split(sep).join("/");
+		const name = wayTo(folder, path);
 		if (name.toLowerCase() === CATALOG_FILE.toLowerCase() || name.endsWith(".ssl-studio-tmp") || name.split("/").some((part) => part.startsWith("."))) continue;
 		if (paths.push(name) > CATALOG_FILES_MAX) return null;
 	}
@@ -1831,7 +1834,7 @@ export async function fileManifest(files: WorkspaceFiles, project: Project): Pro
 	const apart = apartList.filter(Boolean).map((folder) => `${folder}/`);
 	const codeAtRoot = project.code.trim() === "." || project.code.trim() === "";
 	for (const path of files.files()) {
-		const name = relative(files.root, path).split(sep).join("/");
+		const name = wayTo(files.root, path);
 		if (apart.some((folder) => name.startsWith(folder))) continue;
 		if (!name.includes("/")) {
 			// Skip root project docs (README.md, AGENTS.md) and non-code root files unless code = ".".
@@ -2003,7 +2006,7 @@ export async function setupProject(
 			options.assertWritable(path);
 		}
 	}
-	const made = targets.map(([path]) => relative(root, path));
+	const made = targets.map(([path]) => wayTo(root, path));
 	if (dryRun) return made;
 	const wrote = new Map<string, string>();
 	try {
@@ -2036,7 +2039,7 @@ export async function setupProject(
 			lastSetup.set(canonicalSetupRoot(root), wrote);
 		}
 	}
-	return [...wrote.keys()].map((path) => relative(root, path));
+	return [...wrote.keys()].map((path) => wayTo(root, path));
 }
 
 /** What the last "Set up project" wrote in each folder, exactly as written, for taking it back. */
@@ -2069,7 +2072,7 @@ export async function undoSetup(
 	}
 	const removed: string[] = [];
 	const kept: string[] = [];
-	const name = (path: string) => relative(root, path);
+	const name = (path: string) => wayTo(root, path);
 	const blocked = (p: string) =>
 		Boolean(options?.isReadOnly?.(p) || options?.isGitMetadata?.(p) || isGitMetadataPath(resolvedRoot, realRoot, p));
 	for (const [path, content] of wrote ?? []) {
@@ -2645,7 +2648,7 @@ export async function docAudit(
 	const allSqlQueryFiles: string[] = [];
 	const SQL_OR_DS_RE = /\.(sql|ds)$/i;
 	for (const p of allWsFiles) {
-		const rel = relative(root, p).split(sep).join("/");
+		const rel = wayTo(root, p);
 		const relLow = rel.toLowerCase();
 		if (MARKDOWN.test(p)) {
 			allMdFiles.push(p);
@@ -2681,7 +2684,7 @@ export async function docAudit(
 	const schemaDrift: SchemaDriftItem[] = [];
 
 	for (const mdPath of allMdFiles) {
-		const rel = relative(root, mdPath).split(sep).join("/");
+		const rel = wayTo(root, mdPath);
 		const relLow = rel.toLowerCase();
 		const inSchema = Boolean(schemaPrefix && relLow.startsWith(schemaPrefix));
 		const foldedMd = fold(mdPath);

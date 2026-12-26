@@ -22,6 +22,7 @@ import {
 	type DialogOverlay,
 	type FileBrowserPinnedItem,
 	type FileBrowserRequest,
+	type PathBrowserOptions,
 	type QuickPickItemData,
 	type QuickPickManyRequest,
 	type QuickPickRequest,
@@ -30,6 +31,7 @@ import {
 import { FileMark } from "./FileMark";
 import { Icon, type IconName } from "./Icon";
 import { Modal } from "./modal";
+import { PathBrowser } from "./PathBrowser";
 import { fileTier, matchWords } from "./quickRank";
 import { canonical, isInsideWorkspace, isPathReadOnly, onWorkspaceFullReset, relativeInWorkspace, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 
@@ -115,8 +117,16 @@ export function browseWorkspaceFile(options: {
 	});
 }
 
-/** Asks for a line of text. Null when cancelled. Pass `{ secret: true }` to mask runtime credentials. */
-export function ask(title: string, value = "", options?: { secret?: boolean }): Promise<string | null> {
+/**
+ * Asks where to save a file, or, where the system's own dialog cannot be had, which file or folder to open: browsed
+ * for on the disk, or typed (ADR 0092). Never `ask` for a path.
+ */
+export function browsePath(options: PathBrowserOptions): Promise<{ path: string; replacing: boolean } | null> {
+	return queue.browsePath(options);
+}
+
+/** Asks for a line of text. Null when cancelled. `secret` masks runtime credentials; `check` says why a text cannot be used. */
+export function ask(title: string, value = "", options?: Parameters<typeof queue.ask>[2]): Promise<string | null> {
 	return queue.ask(title, value, options);
 }
 
@@ -1056,6 +1066,20 @@ function Dialog(props: { request: Request }) {
 	const inputId = createUniqueId();
 	let input: HTMLInputElement | undefined;
 	const enter = defaultButton(request);
+	// Read once: Solid writes an input's value anew with each other attribute of it that changes, and the box had the old
+	// name again in the moment in which it said what was wrong with the new one.
+	const first = request.value ?? "";
+	const [problem, setProblem] = createSignal("");
+	const problemId = createUniqueId();
+	/** A name that will not do keeps the box open: closed with a notice, what was typed was gone. */
+	const submit = async () => {
+		const value = input?.value ?? "";
+		const why = (await request.check?.(value)) ?? "";
+		if ((input?.value ?? "") !== value) return;
+		if (!why) return finish(enter);
+		setProblem(why);
+		input?.focus();
+	};
 	const finish = (button: string | null) => {
 		const value = input?.value ?? "";
 		if (request.secret && input) input.value = "";
@@ -1069,7 +1093,7 @@ function Dialog(props: { request: Request }) {
 			onClose={() => finish(null)}
 			onSubmit={(e) => {
 				e.preventDefault();
-				finish(enter);
+				void submit();
 			}}
 		>
 			<Show
@@ -1086,12 +1110,20 @@ function Dialog(props: { request: Request }) {
 						id={inputId}
 						type={request.secret ? "password" : "text"}
 						ref={input}
-						value={request.value ?? ""}
+						value={first}
 						data-autofocus="select"
 						autocomplete={request.secret ? "new-password" : "off"}
 						spellcheck="false"
+						aria-invalid={problem() ? "true" : undefined}
+						aria-describedby={problem() ? problemId : undefined}
+						onInput={() => problem() && setProblem("")}
 					/>
 				</label>
+				<Show when={problem()}>
+					<p id={problemId} class="dialog-problem" role="alert">
+						{problem()}
+					</p>
+				</Show>
 			</Show>
 			<div class={["buttons", { list: Boolean(request.details) }]}>
 				<For each={request.buttons}>
@@ -1121,6 +1153,7 @@ export function Dialogs() {
 	onCleanup(
 		onWorkspaceFullReset(() => {
 			queue.cancelOverlaysByKind("file", null);
+			queue.cancelOverlaysByKind("path", null);
 		}),
 	);
 	return (
@@ -1132,6 +1165,8 @@ export function Dialogs() {
 					<QuickPickModal req={active} />
 				) : active.kind === "pick-many" ? (
 					<QuickPickManyModal req={active} />
+				) : active.kind === "path" ? (
+					<PathBrowser req={active} finish={(picked) => queue.finishOverlay(active, picked)} />
 				) : (
 					<FileBrowserModal req={active} />
 				)

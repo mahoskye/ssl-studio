@@ -102,7 +102,7 @@ Lifecycle states (`STATE-*`) and error/recovery paths (`ERR-*`).
 | ID | State / Trigger | Expected | Recovery |
 | --- | --- | --- | --- |
 | `STATE-01` | Single-root mode | Flat Explorer/Git | No root rows, no Folder settings tab, no `<folder>/` path prefix. |
-| `STATE-02` | Untitled multi-root | `<Primary> (Ws)` | Workspace settings write to Primary; excluded from `recent.json`. |
+| `STATE-02` | Untitled multi-root | `<Primary> (Ws)` | Settings go to Primary; not in the Recent list, but Primary brings its added folders back. |
 | `STATE-03` | File-backed multi | Saved `.ssl-ws` | Title is file stem; folder/settings edits auto-persist when file writable. |
 | `STATE-04` | Lock dirty folder | Confirm modal | Offers `Save & Lock` or `Discard & Lock`; Cancel leaves folder writable. |
 | `STATE-05` | Remove dirty root | Confirm modal | Prompts for exclusive dirty files; auto-closes clean tabs from removed root. |
@@ -139,6 +139,8 @@ Append-only log of changes from the initial design.
 | `2026-12-08` | Cycle 3 QA ratchets | C3-1..10, P2..P3 | Same-Primary resets, mutation/picker races, external openFile, Git/unsaved, UNC, corrupt save. |
 | `2026-12-23` | One window a folder | One window assumed | A second window wrote over the first one's unsaved text (ADR 0072). |
 | `2026-12-25` | Layout | Workspace setting | It is kept on this computer for each workspace, also a read-only one (ADR 0083). |
+| `2026-12-26` | Added folders | Forgotten | A folder brings back the ones that were added to it, until they are taken out (ADR 0093). |
+| `2026-12-26` | Folder not reached | Forgotten | It is kept until it is back; saving a workspace file forgets only what the file has. |
 
 ---
 

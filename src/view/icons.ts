@@ -115,6 +115,7 @@ export const ICON = {
 	replace: "\ueb3d",
 	"replace-all": "\ueb3c",
 	repo: "\uea62",
+	"repo-fetch": "\uec1d",
 	report: "\ueb42",
 	save: "\ueb4b",
 	"save-all": "\ueb49",

@@ -4,6 +4,7 @@
 // seeded History panel review/scrub/filter/base FSM, 27-theme WCAG AA contrast sweep, and
 // REQ-10..18, KNOB-01..03, KNOB-07, CTR-07..11, STATE-01..04, STATE-08..09, ERR-03, ERR-05..08.
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRoot, createSignal, flush, snapshot } from "solid-js";
@@ -799,6 +800,12 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 	}
 
 	/** Runs `fn` connected to a loopback mock WS backend inside try/finally (3-OS alphabetical CI safe). */
+	/** Once the file's two snapshots are in the panel: 25 ms were too few on a busy machine. */
+	const listed = async (ctrl: import("../src/view/panels/History").HistoryController) => {
+		for (let i = 0; i < 300 && !ctrl.snapshots()[0]; i++) await Bun.sleep(10), flush();
+		expect(ctrl.snapshots()[0]).toBeDefined();
+	};
+
 	async function withMockBackendWs<T>(
 		handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
 		fn: (pushEvent: (event: string, payload: unknown) => void) => Promise<T>,
@@ -918,7 +925,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 			}),
 		}));
 		// Full DialogQueue.unified export isolation so alphabetical LC_ALL=C CI order never poisons downstream view tests (C3-D9).
-		mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+		mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 			currentDialogOverlay: () => histDialogOverlay(),
 			finishDialogOverlay: (overlay: DialogOverlay, value: any) => histDialogQueue.finishOverlay(overlay, value),
 			ask: async (prompt: string, initial = "", options?: { secret?: boolean }) =>
@@ -1114,6 +1121,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 						const primaryModel = setOpenDoc(primaryFile, ":RETURN 'edited-now';\n");
 						await Bun.sleep(25);
 						flush();
+						await listed(ctrl);
 						expect(ctrl.snapshots().length).toBe(2);
 						expect(fakeSlider.value).toBe("2");
 
@@ -1296,6 +1304,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 					setOpenDoc(fileA, ":RETURN 'a';\n");
 					await Bun.sleep(25);
 					flush();
+					await listed(ctrl);
 
 					const snapA2 = ctrl.snapshots()[0]!;
 					askHandler = () => new Promise<string | null>((r) => (resolveAsk = r));
@@ -1323,6 +1332,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 					setOpenDoc(fileB, ":RETURN 'b';\n");
 					await Bun.sleep(25);
 					flush();
+					await listed(ctrl);
 					const snapB = ctrl.snapshots()[0]!;
 					ctrl.setBaseRev(ctrl.snapToRev(snapB));
 					await ctrl.showSnapshot(snapB);
@@ -1380,6 +1390,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 					setOpenDoc(file, ":RETURN 'cur';\n");
 					await Bun.sleep(25);
 					flush();
+					await listed(ctrl);
 
 					ctrl.setFilter("restore");
 					ctrl.setBaseRev(ctrl.snapToRev(ctrl.snapshots()[0]!));
@@ -1584,6 +1595,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 						setOpenDoc(file, ":RETURN 'cur';\n");
 						await Bun.sleep(25);
 						flush();
+						await listed(ctrl);
 
 						holdReads = true;
 						const p = trigger(ctrl);
@@ -1657,6 +1669,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 					setOpenDoc(file, ":RETURN 'cur';\n");
 					await Bun.sleep(30);
 					flush();
+					await listed(ctrl);
 					expect(ctrl.snapshots().length).toBe(2);
 
 					// Select unpinned snap as baseRev and start scrubbing it
@@ -1810,6 +1823,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 						setOpenDoc(file, ":RETURN 'cur2';\n");
 						await Bun.sleep(30);
 						flush();
+						await listed(ctrl);
 						await ctrl.showSnapshot(ctrl.snapshots()[0]!);
 						flush();
 						const openRev = currentReviewSync();
@@ -1874,6 +1888,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 					setOpenDoc(file, ":RETURN 'cur';\n");
 					await Bun.sleep(30);
 					flush();
+					await listed(ctrl);
 
 					// Select snap 2000-0 as Compare Base
 					ctrl.setBaseRev(ctrl.snapToRev(ctrl.snapshots()[0]!));
@@ -1959,6 +1974,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 					setOpenDoc(fileA, ":RETURN 'cur';\n");
 					await Bun.sleep(30);
 					flush();
+					await listed(ctrl);
 
 					// 1. Open History replaceable Restore review, then unmount History (simulating Activity Bar -> Explorer)
 					await ctrl.showSnapshot(ctrl.snapshots()[0]!);
@@ -2102,6 +2118,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 					setOpenDoc(file, ":RETURN 'cur';\n");
 					await Bun.sleep(30);
 					flush();
+					await listed(ctrl);
 
 					// 1. Start slow snapshot read #1, trigger refreshAll() while in flight, then resolve stale #1
 					const slowP = ctrl.showSnapshot(ctrl.snapshots()[0]!);

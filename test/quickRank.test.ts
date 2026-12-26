@@ -114,4 +114,14 @@ describe("the command list", () => {
 		expect(filterCommands("new file", list).map((c) => c.id)).toEqual(["file", "layout", "window", "untitled"]);
 		expect(filterCommands(" New  File ", list)[0]!.id).toBe("file");
 	});
+
+	test("the group before a command's colon is not typed, and words that stand together come before the same words scattered", () => {
+		const list = [
+			{ id: "companion", label: "Docs: Create / add file to ticket folder…", detail: "" },
+			{ id: "open", label: "File: Open or Add Folder to the Window", detail: "" },
+			{ id: "add", label: "Workspaces: Add Folder to Workspace…", detail: "" },
+		];
+		expect(filterCommands("add folder to", list).map((c) => c.id)).toEqual(["add", "open", "companion"]);
+		expect(filterCommands("workspaces: add", list).map((c) => c.id)).toEqual(["add"]);
+	});
 });

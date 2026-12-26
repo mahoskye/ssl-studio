@@ -2096,8 +2096,19 @@ export async function mermaidSvgToPngBlob(svg: string, mode?: "dark" | "light"):
 	});
 }
 
+/** What stands around the drawing in its zoom window: the bar above it, and the margins of the stage and the sheet. */
+const AROUND = { width: 96, height: 136 };
+
+/** The size of a drawing's own, and how much of that size shows all of it in a window: never more than its own. */
+export function mermaidFit(svg: string, windowWidth: number, windowHeight: number): { width: number; fit: number } {
+	const own = parseViewBoxDims(/\bviewBox="([^"]+)"/.exec(svg)?.[1]);
+	if (!own?.width) return { width: 800, fit: 1 };
+	const fit = Math.min(1, (windowWidth - AROUND.width) / own.width, own.height ? (windowHeight - AROUND.height) / own.height : 1);
+	return { width: Math.ceil(own.width), fit: Math.max(0.05, Math.floor(fit * 100) / 100) };
+}
+
 /** Downloads an SVG or PNG blob via an ephemeral anchor link. */
-export function downloadMermaidBlob(blob: Blob, filename: string) {
+function downloadMermaidBlob(blob: Blob, filename: string) {
 	const url = URL.createObjectURL(blob);
 	const a = document.createElement("a");
 	a.href = url;

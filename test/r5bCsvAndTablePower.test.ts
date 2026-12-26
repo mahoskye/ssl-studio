@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
 	addCsvColumn,
 	csvRow,
 	deleteCsvColumn,
 	parseClipboardGrid,
 	csvDuplicateKeys,
+	csvKeyColumns,
 	csvKeyIsPair,
 	parseCsv,
 } from "../src/shared/csv";
@@ -15,6 +18,7 @@ import {
 	effectiveCsvTableConfig,
 	isUnrecognizedBadgeValue,
 	knownBadgeValues,
+	rowSaysGone,
 	ruleFitsColumn,
 	ruleForColumn,
 } from "../src/shared/csvFormat";
@@ -232,6 +236,23 @@ describe("Round 5B: csvFormat case deduplication and manifest/schema statuses", 
 		// Two rows copied below, their code forgotten, among many that have one of their own.
 		expect(csvKeyIsPair(parseCsv(`Id,Name\n${Array.from({ length: 40 }, (_, n) => `A-${n},x\n`).join("")}B-1,x\nB-1,y\nB-2,z\nB-2,w\n`))).toBe(false);
 		expect(csvKeyIsPair(parseCsv("Id,Name\nA-1,x\nA-1,x\nA-2,z\nA-2,z\n"))).toBe(false);
+	});
+
+	test("a few names over many rows each are what the rows belong to, and no key of theirs", () => {
+		const prices = `List,Item,Price\n${["STD", "R01", "R02"].flatMap((list) => Array.from({ length: 40 }, (_, n) => `${list},T-${n % 8},${n}\n`)).join("")}`;
+		expect(csvKeyColumns(parseCsv(prices))).toBe(0);
+		expect(csvKeyColumns(parseCsv("Section,Setting\nMAIL,SENDER\nTEMP,A\nTEMP,B\nTEMP,C\nTRANSPORT,A\nTRANSPORT,B\n"))).toBe(2);
+		// Codes, also where all of them were pasted a second time.
+		const codes = Array.from({ length: 30 }, (_, n) => `A-${n},x\n`).join("");
+		expect(csvKeyColumns(parseCsv(`Id,Name\n${codes}`))).toBe(1);
+		expect(csvKeyColumns(parseCsv(`Id,Name\n${codes}${codes}`))).toBe(1);
+		expect(csvKeyColumns(parseCsv("Id,Name\nA-1,x\nA-1,y\nA-2,z\n"))).toBe(1);
+	});
+
+	test("a list that says a file is deleted does not miss it", () => {
+		const list = parseCsv("File,Change,Note\na.ssl,DELETED,\nb.ssl,CHANGED,deleted\nc.ssl,removed,\nd.ssl\n");
+		expect(list.rows.map((cells) => rowSaysGone(list.header, cells))).toEqual([true, false, true, false]);
+		expect(readFileSync(join(import.meta.dir, "../src/view/editor/TableView.tsx"), "utf8")).toContain("return { path: resolved, missing: notThere && !gone, gone };");
 	});
 
 	test("DEFAULT_CSV_TABLE_CONFIG and CSV_STATUS_PRESETS have no case-colliding keys", () => {

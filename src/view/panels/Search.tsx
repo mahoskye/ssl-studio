@@ -100,6 +100,8 @@ const [useExcludes, setUseExcludes] = createSignal(true);
 /** Tree view (nested compacted folders) vs flat file list, persisted across reloads. */
 const [treeView, setTreeView] = createSignal(recall(VIEW_MODE_KEY) === "tree");
 const [replacement, setReplacement] = createSignal("");
+/** What is searched for on somebody else's word. */
+type Asked = { query: string; preserveScope?: boolean; replacement?: string } & SearchOptions;
 const [safeDocs, setSafeDocs] = createSignal(true);
 const [include, setInclude] = createSignal("");
 const [exclude, setExclude] = createSignal("");
@@ -189,7 +191,7 @@ function hitsByPath(hits: readonly SearchHit[]): Map<string, SearchHit[]> {
 	return map;
 }
 
-const [request, setRequest] = createSignal<({ query: string; preserveScope?: boolean } & SearchOptions) | null>(null);
+const [request, setRequest] = createSignal<Asked | null>(null);
 const [focusTick, setFocusTick] = createSignal(0);
 const [scopeRunTick, setScopeRunTick] = createSignal(0);
 /** Consumes a pending `focusTick` once so sidebar remounts never replay stale focus triggers (D1 / C2-D2). */
@@ -240,8 +242,8 @@ export const peekSearchStateForTest = () => ({
 	replacing: untrack(replacing),
 	status: untrack(status),
 });
-/** Shows the Search panel with this searched for: a table cell or code check asks where a value appears in code. */
-export function searchFor(query: string, options: SearchOptions = {}) {
+/** Shows the Search panel with this searched for: a table cell or code check asks where a value appears in code. With `replacement`, the row for it is open and filled in: what is replaced is still the user's to say. */
+export function searchFor(query: string, options: Omit<Asked, "query"> = {}) {
 	setRequest({ query, ...options });
 	showPanel("search");
 }
@@ -275,6 +277,8 @@ const [lineFiltered, setLineFiltered] = createSignal(false);
 const [truncated, setTruncated] = createSignal(false);
 /** True when the backend's scan ran out of time: what is listed is only what was found in the files it got to. */
 const [timedOut, setTimedOut] = createSignal(false);
+/** The files the search was for, too, that were not looked in because `.gitignore` names them. */
+const [ignoredFiles, setIgnoredFiles] = createSignal(0);
 /** Active ticket key when scoped to an active ticket via explicit `paths` allowlist. */
 const [ticketScopeKey, setTicketScopeKey] = createSignal<string | null>(null);
 /** Re-entrancy guard for Replace All and Replace Preview flows. */
@@ -429,6 +433,7 @@ export function resetSearchState() {
 	setLineFiltered(false);
 	setTruncated(false);
 	setTimedOut(false);
+	setIgnoredFiles(0);
 	setDismissedFiles(new Set<string>());
 	setDismissedLines(new Set<string>());
 	setCollapsed(new Set<string>());
@@ -865,6 +870,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		setLineFiltered(false);
 		setTruncated(false);
 		setTimedOut(false);
+		setIgnoredFiles(0);
 		if (!rawQuery) {
 			setHits([]);
 			setAsked("");
@@ -1110,6 +1116,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 
 			let merged: SearchHit[] = [];
 			let ranOutOfTime = false;
+			let ignored = 0;
 			const found: Record<string, string> = {};
 			// One call, but for more unsaved text than a call carries: the rest follows in calls that read no file
 			// (`paths: []`), one after another and none once the time has run out.
@@ -1120,6 +1127,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 				merged = merged.concat(scan.hits);
 				Object.assign(found, scan.marks);
 				ranOutOfTime = scan.timedOut;
+				ignored += scan.ignored ?? 0;
 				if (ranOutOfTime) break;
 			}
 			const wasTruncated = merged.length >= SEARCH_LIMIT;
@@ -1172,6 +1180,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			const prevDone = document.activeElement;
 			setTruncated(wasTruncated);
 			setTimedOut(ranOutOfTime);
+			setIgnoredFiles(ignored);
 			setMarks(found);
 			setHits(merged);
 			setStatus("done");
@@ -1273,6 +1282,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 				void untrack(() => run({ query: wanted.query }));
 				return;
 			}
+			if (wanted.replacement !== undefined) (setReplacing(true), setReplacement(wanted.replacement));
 			const nextRegex = Boolean(wanted.regex);
 			const nextWhole = Boolean(wanted.wholeWord);
 			const nextCase = Boolean(wanted.caseSensitive);
@@ -2002,7 +2012,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						done += result.count;
 						files++;
 						historyChanged.fire(canonical(result.path));
-						await fileChangedOnDisk(result.path);
+						await fileChangedOnDisk(result.path, { treeAfter: true });
 						if (!stillValid()) return;
 					}
 				}
@@ -2195,7 +2205,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						detail: r.skippedProtected && !r.invalidJson ? `${r.skippedProtected} protected` : undefined,
 					})),
 				],
-				empty: roDetail ? `No eligible matches remain to replace (${roDetail}).` : "No eligible matches remain to replace.",
+				empty: rows.length ? "No matching files." : roDetail ? `No eligible matches remain to replace (${roDetail}).` : "No eligible matches remain to replace.",
 			});
 			if (!stillValid()) return;
 			if (!picked) return;
@@ -3156,6 +3166,14 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						<button type="button" class="link search-status-action" onClick={restoreDismissed}>
 							Restore {dismissedHitCount()}
 						</button>
+					</Show>
+					<Show when={status() === "done" && ignoredFiles() > 0 && !docFilterNote()}>
+						<span class="search-status-left-out">
+							{count(ignoredFiles(), "file")} not searched: .gitignore names {ignoredFiles() === 1 ? "it" : "them"}.{" "}
+							<button type="button" class="link search-status-action" onClick={toggleUseExcludes} title="Search the files that .gitignore names and the folders that are left out (dist, build, node_modules), too">
+								Search {ignoredFiles() === 1 ? "it" : "them"} too
+							</button>
+						</span>
 					</Show>
 					<Show when={status() === "done" && !visibleHits().length && !dismissedHitCount() && (narrowed() || switchesOn().length > 0)}>
 						<button type="button" class="link search-status-action" onClick={clearAllFilters}>

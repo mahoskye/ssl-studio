@@ -6,6 +6,7 @@
 // logic. The field is its own state, run under Solid's runtime with the app's real pending edits; that the
 // drill-down's textarea is wired to it is read from the source in the last block, and proves no behaviour.
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRoot, createSignal, flush } from "solid-js";
@@ -312,7 +313,7 @@ for (const lang of [
 
 let askHandler: (prompt: string, initial?: string) => Promise<string | null> | string | null = () => null;
 let chooseHandler: (prompt: string, options?: string[]) => Promise<string | null> | string | null = () => null;
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
 	choose: async (prompt: string, options?: string[]) => chooseHandler(prompt, options),
 	quickPick: async () => null,
@@ -572,6 +573,31 @@ describe("a build, with opencode faked", () => {
 		flush();
 	}
 	afterAll(tidyUp);
+
+	test("a question that waits is asked when the whole build is done: it took the next unit's turn, which was then stuck", async () => {
+		const { askWhenDone, composerNow } = await import("../src/view/agent/Agent");
+		let first = true;
+		await setUp({
+			models: [local],
+			model: "ollama/qwen3",
+			reply: async (prompt) => {
+				const unit = unitAsked(prompt);
+				if (unit && first) (first = false), askWhenDone("What does it do?");
+				return unit ? codeFor(unit) : said("Fine.");
+			},
+		});
+		// The look at what came back takes a moment, in which nothing is asked of the agent.
+		const { analyze } = session;
+		(session as any).analyze = async (...args: Parameters<typeof analyze>) => (await new Promise((done) => setTimeout(done, 10)), analyze(...args));
+		await startBuild(planPath);
+		expect(runNow().units.filter((u) => u.status === "stuck")).toEqual([]);
+		expect(composerNow().waiting).toBe("What does it do?");
+		for (let i = 0; i < 100 && !prompts.at(-1)!.includes("What does it do?"); i++) await new Promise((done) => setTimeout(done, 5));
+		expect(prompts.findIndex((prompt) => prompt.includes("What does it do?"))).toBe(prompts.length - 1);
+		flush();
+		expect(composerNow()).toEqual({ draft: "", waiting: null, notSent: "" });
+		tidyUp();
+	});
 
 	// B7-4. The opinion is asked about what has passed, once: what came back does not change that.
 	test("a finished build whose second opinion came back empty is not asked for it again on each click", async () => {

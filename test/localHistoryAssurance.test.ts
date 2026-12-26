@@ -88,6 +88,12 @@ function makeHost() {
 	return { host, notices, trashed, peerHistory };
 }
 
+/** Adds a folder, unless the one that was opened brought it along: it does so from the second time on (ADR 0093). */
+async function addedOnce(backend: ReturnType<typeof createBackend>, dir: string) {
+	const { folders } = (await backend.api.workspace()) ?? {};
+	if (!folders?.some((each) => each.path === dir)) await backend.api.addWorkspaceFolder(dir);
+}
+
 describe("Phase 2 Red->Green Backend Ratchets (B7-B9, Q1-Q3)", () => {
 	test("[B7][CTR-03][STATE-10] History.close() prevents post-close queued writes or reads from reopening SQLite handles", async () => {
 		const ws = fresh("b7-ws");
@@ -1215,7 +1221,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets (C2-D1, C2-D6) — Red -> Green", 
 				const backend = createBackend(host);
 				try {
 					await backend.api.openFolder(dirA);
-					await backend.api.addWorkspaceFolder(dirB);
+					await addedOnce(backend, dirB);
 					await backend.api.write(fileA, ":RETURN 'a2';\n");
 					await backend.api.write(fileB, ":RETURN 'b2';\n");
 					const clearP = backend.api.historyClear(undefined, true);
@@ -1240,7 +1246,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets (C2-D1, C2-D6) — Red -> Green", 
 				const backend = createBackend(host);
 				try {
 					await backend.api.openFolder(dirA);
-					await backend.api.addWorkspaceFolder(dirB);
+					await addedOnce(backend, dirB);
 					await backend.api.write(fileA, ":RETURN 'a3';\n");
 					await backend.api.write(fileB, ":RETURN 'b3';\n");
 					const clearP = backend.api.historyClear(undefined, true);
@@ -1270,7 +1276,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets (C2-D1, C2-D6) — Red -> Green", 
 				const backend = createBackend(host);
 				try {
 					await backend.api.openFolder(dirA);
-					await backend.api.addWorkspaceFolder(dirB);
+					await addedOnce(backend, dirB);
 					const statsP = backend.api.historyStats();
 					const replaceP = backend.api.replace("RETURN", "RET", { caseSensitive: true }, [fileA, fileB]);
 					const importP = backend.api.importDocFile({ destDir: dirB, onConflict: "overwrite" });
@@ -1389,8 +1395,8 @@ describe("Cycle 2 Adversarial QA Bug Ratchets (C2-D1, C2-D6) — Red -> Green", 
 				const backend = createBackend(host);
 				try {
 					await backend.api.openFolder(dirPrimary);
-					await backend.api.addWorkspaceFolder(dirSecA);
-					await backend.api.addWorkspaceFolder(dirSecB);
+					await addedOnce(backend, dirSecA);
+					await addedOnce(backend, dirSecB);
 					await backend.api.write(fPrimary, ":RETURN 'p1';\n");
 					await backend.api.write(fSecA, ":RETURN 'a1';\n");
 					await backend.api.write(fSecB, ":RETURN 'b1';\n");
@@ -1417,8 +1423,10 @@ describe("Cycle 2 Adversarial QA Bug Ratchets (C2-D1, C2-D6) — Red -> Green", 
 				const backend = createBackend(host);
 				try {
 					await backend.api.openFolder(dirPrimary);
-					await backend.api.addWorkspaceFolder(dirSecA);
-					await backend.api.addWorkspaceFolder(dirSecB);
+					await addedOnce(backend, dirSecA);
+					await addedOnce(backend, dirSecB);
+					// It comes back as read-only as it was left.
+					await backend.api.setWorkspaceFolderOptions(dirPrimary, { readOnly: false });
 					await backend.api.write(fPrimary, ":RETURN 'p2';\n");
 					await backend.api.write(fSecA, ":RETURN 'a2';\n");
 					// Total snapshots across all 3 roots is 3 (p1+p2 in Primary=2, a2 in SecA=1, b1 in SecB=1 => 4).

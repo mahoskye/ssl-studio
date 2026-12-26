@@ -2,7 +2,7 @@
 // Manage Instructions (AGENTS.md & applyTo rules), Agent Skills (SKILL.md + references/scripts),
 // Custom Agents (.opencode/agents/*.md & *.agent.md), Prompt / Slash Commands (.opencode/commands/*.md),
 // and MCP Servers (User + Workspace mcp.json & opencode.json with SHA-256 trust gating).
-import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show, snapshot } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, Show, snapshot } from "solid-js";
 import {
 	formatShellArgs,
 	mergeStructuredCustomizationDocument,
@@ -27,12 +27,12 @@ import { summarizeStarterPackInstall } from "../../shared/sslStarterPack";
 import { agent as agentStore } from "../agent/store";
 import { backend, inApp, on } from "../backend";
 import { onOpenCustomizations, openSettings, type CustomizationsTab } from "../commands";
-import { ask, choose, quickPick } from "../dialogs";
+import { ask, browsePath, choose, quickPick } from "../dialogs";
 import { closeComparison, closeReplaceableReview } from "../editor/Review";
 import { Icon, type IconName } from "../Icon";
 import { Modal } from "../modal";
 import { matchWords } from "../quickRank";
-import { isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { focusEditor, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 
 function joinUnder(root: string, ...parts: string[]): string {
 	const sep = root.includes("\\") && !root.includes("/") ? "\\" : "/";
@@ -173,12 +173,9 @@ export async function runSslMcpSetupFlow(deps: {
 }): Promise<boolean> {
 	let chosenPath: string | undefined;
 	if (!deps.inAppHost) {
-		const entered = await ask(
-			"Enter the local folder path to ssl-mcp-server (or an ssl-style-guide checkout) to connect in User mcp.json:",
-			"",
-		);
-		if (!entered || !entered.trim() || deps.isDisposed()) return false;
-		chosenPath = entered.trim();
+		const picked = await browsePath({ title: "Find the ssl-mcp-server folder (or a copy of ssl-style-guide)", mode: "folder", verb: "Use", dir: "" });
+		if (!picked || deps.isDisposed()) return false;
+		chosenPath = picked.path;
 	}
 	deps.setBusy(true);
 	try {
@@ -2313,6 +2310,8 @@ export function openCustomizationsHub(tab?: CustomizationsTab) {
 		setState((s) => {
 			s.centerView = "customizations";
 		});
+		flush();
+		focusEditor();
 	} else {
 		setModalOpen(true);
 	}

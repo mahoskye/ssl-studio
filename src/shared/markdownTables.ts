@@ -22,6 +22,12 @@ export type MarkdownTable = {
 	 * count of cells for each row, and a table written back from it had lost the rest.
 	 */
 	extra?: string[][];
+	/**
+	 * The table's lines as they stand in the document, by row, and the one under the header; not set for a table whose
+	 * columns are lined up with blanks. A table written without them is not lined up for a row more: for one new row
+	 * git showed every line of it as changed (ADR 0093).
+	 */
+	written?: { rows: (string | undefined)[]; delimiter: string };
 };
 
 export type TableEdit = {
@@ -169,7 +175,56 @@ export function parseMarkdownTable(lines: readonly string[], cursorLine: number)
 	}
 
 	if (cursorLine > end) return null;
-	return { startLine: start, endLine: end, prefix, alignments, rows, ...(extra.some((cells) => cells.length) ? { extra } : {}) };
+	const own = lines.slice(start, end + 1);
+	return {
+		startLine: start,
+		endLine: end,
+		prefix,
+		alignments,
+		rows,
+		...(extra.some((cells) => cells.length) ? { extra } : {}),
+		...(linedUp(own) ? {} : { written: { rows: [own[0], ...own.slice(2)], delimiter: own[1]! } }),
+	};
+}
+
+/**
+ * Whether somebody has lined the columns of a table up: the pipes of most of its lines stand under each other, and it
+ * took blanks to get them there. One blank too many in a single row is no reason to write every other row anew.
+ */
+function linedUp(lines: readonly string[]): boolean {
+	const alike = new Map<string, string[]>();
+	for (const line of lines) {
+		const pipes = Array.from({ length: line.length }, (_, i) => i).filter((i) => isUnescapedPipe(line, i)).join();
+		const those = alike.get(pipes);
+		if (those) those.push(line);
+		else alike.set(pipes, [line]);
+	}
+	return [...alike.values()].some((those) => those.length * 2 > lines.length && those.some((line) => /[^\s|] {2,}\||(?<!\\)\| {2,}[^\s|]/.test(line)));
+}
+
+/**
+ * The lines of a table after an edit: lined up where it was, and otherwise each row that is the same as it stands. A row
+ * may be written with fewer cells than the table has columns: the one that the cursor goes to has a place for it.
+ */
+function tableLines(table: MarkdownTable, focusRow = -1, focusCol = -1): string[] {
+	const { written, prefix } = table;
+	if (!written) return formatTableLines(table);
+	const same = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((cell, i) => cell === b[i]);
+	const cols = table.alignments.length;
+	const plain = (cells: readonly string[]) => `${prefix}| ${cells.join(" | ")} |`;
+	const row = (cells: string[], r: number) => {
+		const beyond = table.extra?.[r] ?? [];
+		const all = [...Array.from({ length: cols }, (_, c) => cells[c] ?? ""), ...beyond];
+		const line = written.rows[r];
+		const stands = (line !== undefined && splitTableRow(line, prefix)) || [];
+		if (r === focusRow && focusCol >= stands.length) return plain(all);
+		// A row may be written without its last cells: it is the same row while those are empty.
+		while (stands.length && stands.length < cols && !beyond.length) stands.push("");
+		return same(stands, all) ? line! : plain(all);
+	};
+	const marks = { none: "---", left: ":---", center: ":---:", right: "---:" };
+	const delimiter = same(parseDelimiterRow(written.delimiter, prefix) ?? [], table.alignments) ? written.delimiter : plain(table.alignments.map((align) => marks[align]));
+	return [row(table.rows[0] ?? [], 0), delimiter, ...table.rows.slice(1).map((cells, r) => row(cells, r + 1))];
 }
 
 /**
@@ -298,8 +353,8 @@ export function focusRangeInTableEdit(edit: TableEdit, prefix = ""): { from: num
 	return { from: lineStart + cell.to, to: lineStart + cell.to };
 }
 
-function makeEdit(table: MarkdownTable, focusRow: number, focusCol: number, selectCell = false): TableEdit {
-	const lines = formatTableLines(table);
+/** What writes `table` over the one it was made from. */
+export function makeEdit(table: MarkdownTable, focusRow: number, focusCol: number, selectCell = false, lines = tableLines(table, focusRow, focusCol)): TableEdit {
 	return {
 		startLine: table.startLine,
 		endLine: table.endLine,
@@ -317,6 +372,7 @@ function cloneTable(table: MarkdownTable): MarkdownTable {
 		alignments: [...table.alignments],
 		rows: table.rows.map((r) => [...r]),
 		...(table.extra ? { extra: table.extra.map((cells) => [...cells]) } : {}),
+		...(table.written ? { written: { ...table.written, rows: [...table.written.rows] } } : {}),
 	};
 }
 
@@ -325,11 +381,12 @@ function cloneTable(table: MarkdownTable): MarkdownTable {
  * own text and go where the row goes. (A column added, removed or moved leaves them where they are, after the
  * row's last column: they belong to no column.)
  */
-function editRows(table: MarkdownTable, edit: (rows: { cells: string[]; extra: string[] }[]) => void): void {
-	const paired = table.rows.map((cells, r) => ({ cells, extra: table.extra?.[r] ?? [] }));
+function editRows(table: MarkdownTable, edit: (rows: { cells: string[]; extra: string[]; line?: string }[]) => void): void {
+	const paired: { cells: string[]; extra: string[]; line?: string }[] = table.rows.map((cells, r) => ({ cells, extra: table.extra?.[r] ?? [], line: table.written?.rows[r] }));
 	edit(paired);
 	table.rows = paired.map((row) => row.cells);
 	if (table.extra) table.extra = paired.map((row) => row.extra);
+	if (table.written) table.written.rows = paired.map((row) => row.line);
 }
 
 /** Parses a raw Markdown table string directly into a `MarkdownTable` (0-based line indices). */
@@ -410,16 +467,25 @@ export function tableCellTextEdit(raw: string, table: MarkdownTable, row: number
 	}
 
 	const cell = cellRangeInLine(lineText, col, table.prefix);
-	if (lineText.slice(cell.from, cell.to) === text) return null;
+	const was = lineText.slice(cell.from, cell.to);
+	if (was === text) return null;
+	// Where the columns are lined up the cell keeps its width for as long as it has blanks to give or to take.
+	if (!table.written && text && !text.endsWith("\\")) {
+		const blanks = /^ */.exec(lineText.slice(cell.to))![0].length;
+		const left = Math.max(1, blanks - (text.length - was.length));
+		if (left !== blanks && blanks && /^(?:none|left)$/.test(table.alignments[col]!) && lineText[cell.to + blanks] === "|") {
+			return { from: lineStart + cell.from, to: lineStart + cell.to + blanks, insert: text + " ".repeat(left) };
+		}
+	}
 	let insert = text;
 	if (!text && col === 0 && lineText[contentStart] !== "|") insert = "|";
 	else if (text.endsWith("\\") && lineText[cell.to] === "|") insert = `${text} `;
 	return { from: lineStart + cell.from, to: lineStart + cell.to, insert };
 }
 
-/** Formats the table cleanly while keeping cursor in `(row, col)`. */
+/** Lines the columns of the table up while keeping cursor in `(row, col)`. */
 export function formatTable(table: MarkdownTable, row: number, col: number): TableEdit {
-	return makeEdit(cloneTable(table), Math.max(0, row), col, false);
+	return makeEdit(cloneTable(table), Math.max(0, row), col, false, formatTableLines(table));
 }
 
 /** `Tab` / `Shift+Tab` cell navigation. Moving past the last cell automatically appends a new row. */

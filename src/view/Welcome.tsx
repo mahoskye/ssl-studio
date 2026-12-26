@@ -1,9 +1,8 @@
 // Shown until a folder is open.
 import { createEffect, For, Show } from "solid-js";
 import { createAsyncQuery } from "./asyncQuery";
-import { backend, inApp } from "./backend";
-import { ask } from "./dialogs";
-import { canonical, openFolder, openWorkspaceFile, recentVersion, setState, state } from "./state";
+import { backend } from "./backend";
+import { canonical, openFolder, openFolderAsked, openWorkspaceFile, openWorkspaceFileAsked, recentVersion, setState, state } from "./state";
 import { baseName } from "../shared/paths";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { FileMark } from "./FileMark";
@@ -53,28 +52,18 @@ export function Welcome() {
 		const mod = loaded() ?? (await commandsPromise);
 		mod?.runCommand(id);
 	};
-	const open = async () => {
-		if (inApp) return openFolder();
-		const path = await ask("Folder to open (absolute path)");
-		if (path) await openFolder(path);
-	};
-	const openWorkspace = async () => {
-		if (inApp) return openWorkspaceFile();
-		const path = await ask("Workspace file to open (.ssl-workspace or .code-workspace path)");
-		if (path) await openWorkspaceFile(path);
-	};
 	return (
 		<div class="welcome">
 			<h1>SSL Studio</h1>
 			<p class="hint">An SSL workspace: code, blocks, docs & tickets, a call graph and plans, all grounded in plain text.</p>
 			<div class="welcome-open">
-				<button class="primary" onClick={() => void open()}>
+				<button class="primary" onClick={() => void openFolderAsked()}>
 					Open folder…
 				</button>
 				<Show when={keys("open-folder")}>
 					<kbd>{keys("open-folder")}</kbd>
 				</Show>
-				<button onClick={() => void openWorkspace()}>
+				<button onClick={() => void openWorkspaceFileAsked()}>
 					Open workspace…
 				</button>
 				<Show when={state.workspace}>

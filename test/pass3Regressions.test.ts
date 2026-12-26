@@ -60,11 +60,11 @@ describe("Set up project: checked before the first write", () => {
 		linkFolder(elsewhere, join(root, "docs"));
 
 		const preview = await setupProject(root, true);
-		expect(preview).not.toContain(join("docs", "INDEX.md"));
+		expect(preview).not.toContain("docs/INDEX.md");
 		const wrote = await setupProject(root);
 		expect(wrote).toEqual(preview);
-		expect(wrote).toContain(join(".ssl-studio", "project.toml"));
-		expect(wrote).toContain(join("schema", "INDEX.md"));
+		expect(wrote).toContain(".ssl-studio/project.toml");
+		expect(wrote).toContain("schema/INDEX.md");
 		// Nothing was written through the link.
 		expect(readdirSync(elsewhere)).toEqual(["Notes.md"]);
 
@@ -90,7 +90,7 @@ describe("Set up project: checked before the first write", () => {
 		mkdirSync(join(root, ".ssl-studio"), { recursive: true });
 		writeFileSync(join(root, ".ssl-studio", "project.toml"), '[project]\nname = "P"\n\n[folders]\ncode = "app"\ntests = "app"\n');
 		const preview = await setupProject(root, true);
-		expect(preview.filter((path) => path === join("app", "INDEX.md"))).toHaveLength(1);
+		expect(preview.filter((path) => path === "app/INDEX.md")).toHaveLength(1);
 		expect(await setupProject(root)).toEqual(preview);
 	});
 });

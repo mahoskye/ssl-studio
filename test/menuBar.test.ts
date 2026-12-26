@@ -228,8 +228,8 @@ describe("the window's parts", () => {
 			expect(leaves("View").some((entry) => "command" in entry && entry.command === command)).toBe(true);
 	});
 
-	test("a file's name can be copied from File -> Copy Path, beside its paths", () => {
-		const copySub = entries("File").find((e) => isBarSubmenu(e) && e.label === "Copy Path");
+	test("a file's name can be copied from File -> File Actions, beside its paths", () => {
+		const copySub = entries("File").find((e) => isBarSubmenu(e) && e.label === "File Actions");
 		expect(copySub).toBeDefined();
 		const labels = isBarSubmenu(copySub!) ? copySub.entries.map((entry) => (entry === "separator" ? "" : entry.label)) : [];
 		expect(labels.indexOf("Copy file name")).toBe(labels.indexOf("Copy path in the project") + 1);

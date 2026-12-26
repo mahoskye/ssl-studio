@@ -63,4 +63,7 @@ Each surface of SSL Studio follows a clear product precedent unless a STARLIMS-s
 ## Consequences
 
 - `AGENTS.md` links to this ADR and lists the design-precedent table so every contributor and agent applies these standards upfront.
+- A place on the disk, to save to or to open, is browsed for in one dialog
+  (`browsePath()`, [ADR 0092](0092-a-place-on-the-disk-is-browsed-for.md)): never a
+  question for a typed path.
 - The precedent table is designed to grow as SSL Studio adds new surfaces (such as diff/merge tools, deployment runners, or STARLIMS Designer bridges).

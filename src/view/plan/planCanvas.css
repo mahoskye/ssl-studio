@@ -1942,10 +1942,6 @@ rect.plan-code-dot.red,
 
 /* --- Overhauled Assistant Tab Cards ------------------------------------------ */
 
-.plan-assist.in-palette[hidden] {
-	display: none !important;
-}
-
 .plan-assist.in-palette:not([hidden]) {
 	display: flex;
 	flex-direction: column;

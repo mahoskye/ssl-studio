@@ -4,6 +4,7 @@
 // Strictly saves & restores all globalThis shims, localStorage, state, and
 // diagnostics in afterAll for cross-OS CI isolation.
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 // @ts-expect-error monaco-editor package exports map "./base/common/uri.js" -> "./esm/vs/base/common/uri.js" without a sibling .d.ts
@@ -310,7 +311,7 @@ const healthDialogQueue = DialogQueue.unified(setHealthDialogOverlay);
 const currentDialogOverlay = () => healthDialogOverlay();
 const finishDialogOverlay = (overlay: DialogOverlay, value: any) => healthDialogQueue.finishOverlay(overlay, value);
 function installHealthDialogsMock() {
-	mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), () => ({
+	mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), () => withBrowse({
 		currentDialogOverlay,
 		finishDialogOverlay,
 		ask: (title: string, value = "", options?: { secret?: boolean }) => healthDialogQueue.ask(title, value, options),

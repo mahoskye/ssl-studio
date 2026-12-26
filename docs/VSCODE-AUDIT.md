@@ -64,7 +64,7 @@ of the text editor, and nothing of its own.
 | View menu | Yes | Bring | Built: commands, every panel, the bars, split, blocks, word wrap, zoom |
 | Go menu | Yes | Bring | Built: file, symbol, line, definition, references, bracket, problems, tabs |
 | Help menu | Yes | Bring | Built: all commands, keyboard shortcuts, the editor's commands, the versions |
-| Save as | No | Later | Paste in the Explorer makes a copy under another name |
+| Save as | Yes | Bring | Built: `Ctrl+Shift+S`; the place is browsed for (ADR 0092) |
 | Auto save | No | Later | Format on save and local history are here; saving is by hand |
 | Untitled files | No | Leave | A file is made where it will live |
 | Open recent | Partly | Later | On the Welcome page only; the File menu would list the folders |

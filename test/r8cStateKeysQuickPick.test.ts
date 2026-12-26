@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { flush } from "solid-js";
@@ -299,7 +300,7 @@ for (const lang of [
 
 let askHandler: (prompt: string, initial?: string) => Promise<string | null> | string | null = () => null;
 let chooseHandler: (prompt: string, options?: string[]) => Promise<string | null> | string | null = () => null;
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
 	choose: async (prompt: string, options?: string[]) => chooseHandler(prompt, options),
 	quickPick: async () => null,
@@ -987,11 +988,12 @@ describe("R8C P1 — workspace switch, cancel openFolder, watcher race, recentTa
 			if (method === "setupUndo") return new Promise((r) => (resolveUndo = r));
 			return null;
 		};
-		const treeBefore = state.treeVersion;
 		const undoing = undoSetUp();
 		await new Promise((r) => setTimeout(r, 10));
 		setState((s) => { s.workspace = { root: "/ws2", name: "ws2" }; });
 		flush();
+		// Counted after the wait: a change told to the test before this one may still be seen to in it.
+		const treeBefore = state.treeVersion;
 		resolveUndo({ removed: ["README.md"], kept: [] });
 		await undoing;
 		flush();

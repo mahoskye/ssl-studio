@@ -167,6 +167,7 @@ export const SHELL_KEYS: Record<string, string> = {
 	"ctrl+shift+p": "command-palette",
 	"ctrl+n": "new-untitled",
 	"ctrl+s": "save",
+	"ctrl+shift+s": "save-as",
 	"ctrl+alt+s": "save-all",
 	"ctrl+w": "close",
 	// What VS Code has on Windows for the same, and for the formatter below.

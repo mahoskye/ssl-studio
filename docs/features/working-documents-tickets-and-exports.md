@@ -45,7 +45,7 @@ Working Documents, Tickets & Exports turns a STARLIMS project folder into a stru
 | `REQ-17` | Rename follow | Renames prompt to update MD links, wikilinks, plans, CSV paths, code comments, ADRs (ADR 0017). |
 | `REQ-18` | Doc checks/audit | Live `docChecks`, cached `docAudit` (dirty buffers), ADR 0008 tables, and TOML/JSON/XML checks. |
 | `REQ-19` | Governance & IQ | Approval wizard (`Revision History`), IQ/OQ/PQ runs, Readiness Gate with an after-turnover list. |
-| `REQ-20` | Doc exports | Export MD to rich HTML, Jira markup, standalone HTML, iframe Print/PDF, and `.docx`. |
+| `REQ-20` | Doc exports | MD to rich HTML, Jira markup, standalone HTML, Print/PDF and `.docx`, saved anywhere (ADR 0092). |
 | `REQ-21` | Release exports | Packets, Manifests/Runbooks, Bundles/Notes & RTMs, from commits naming the ticket & links (0065). |
 | `REQ-22` | Legacy import | Import `.docx`/`.html`/`.md` with conflict prompt, image extraction, Track Changes & comments. |
 
@@ -208,6 +208,12 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | 2026-12-25 | REQ-18 checks | Series | Release notes and minutes, named by version or day in a folder, are not called unreferenced. |
 | 2026-12-25 | REQ-12 decisions | Home folder | One goes where the project numbers its own (`docs/adr`), in the form of the last one there. |
 | 2026-12-25 | REQ-12 decisions | About code | From the palette only selected code is named; "about this code" names the cursor's line. |
+| 2026-12-26 | Exports | In project only | In the app they go anywhere on the disk, by the browse dialog (ADR 0092). |
+| 2026-12-26 | Docs | List by folder | Project documents stand under their folders, and decisions with numbers by their numbers. |
+| 2026-12-26 | Docs | One fold button | It shuts all groups or opens them. Two took the panel's name away in a narrow window. |
+| `2026-12-26` | Word file has come | Written over | One that came while the export was made is asked about, in the project as outside it. |
+| `2026-12-26` | Folder takes no file | A temporary name | It says that you are not allowed to make files there, or that a program holds the file. |
+| `2026-12-26` | Link to nothing yet | Written over | An export follows it, and one that leads in a circle is said. |
 
 ---
 

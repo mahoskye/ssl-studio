@@ -1,5 +1,6 @@
 // What a release is made of (ADR 0065): the files in the commits that name its tickets, and what a ticket, its plan or
 // its specification links to. Nothing else: not what those files call, and not what only uses a setting of theirs.
+import { CODE_FILE, scriptCallName } from "./callPath";
 import { classifyDeploymentArtifact, REMOVED } from "./docExport";
 import { languageFor } from "./languages";
 import type { TicketGitCommit } from "./protocol";
@@ -221,7 +222,7 @@ export function releaseContents(
 }
 
 /** A call out of one file: `to` is null where the language server found nothing by that name in the folder. */
-export type ReleaseCall = { from: string; to: string | null; name: string };
+export type ReleaseCall = { from: string; to: string | null; /** As it stands in the call, "Orders.Desk.Open". */ name: string; at?: { path: string; line: number } };
 export type CalledOutside = { name: string; by: string[] };
 
 /**
@@ -242,6 +243,29 @@ export function calledOutside(scripts: readonly ReleaseScript[], calls: readonly
 	}
 	const sorted = (of: Map<string, CalledOutside>) => [...of.values()].map((one) => ({ ...one, by: one.by.sort() })).sort((a, b) => a.name.localeCompare(b.name));
 	return { unchanged: sorted(found.unchanged), missing: sorted(found.missing) };
+}
+
+/**
+ * The scripts and procedures that are called and are not in the folder, though others of their category are: one was
+ * renamed, moved or not brought along. Of a category with nothing here nothing can be said. `files` are the folder's.
+ * A call that the server led to a procedure of that name in a script of another name leads nowhere all the same. One whose
+ * script lies in a folder of another name does not: how the folders are named is the project's own affair.
+ */
+export function callsToNothing(calls: readonly ReleaseCall[], files: readonly string[], codeFolder = ""): (CalledOutside & { at?: ReleaseCall["at"] })[] {
+	const here = new Set(files.filter((path) => CODE_FILE.test(path)).map((path) => scriptCallName(path, codeFolder).toLowerCase()));
+	const categories = new Set([...here].filter((name) => name.includes(".")).map((name) => name.split(".")[0]));
+	const lost = new Map<string, CalledOutside & { at?: ReleaseCall["at"] }>();
+	for (const { from, to, name, at } of calls) {
+		const [category, script, ...rest] = name.split(".");
+		if (!script || rest.length > 1 || !categories.has(category!.toLowerCase())) continue;
+		const whole = `${category}.${script}`;
+		if (to !== null && (here.has(whole.toLowerCase()) || `.${scriptCallName(to, codeFolder)}`.toLowerCase().endsWith(`.${script.toLowerCase()}`))) continue;
+		const said = here.has(whole.toLowerCase()) ? name : whole;
+		const one = lost.get(said.toLowerCase()) ?? { name: said, by: [], ...(at ? { at } : {}) };
+		if (!one.by.includes(from)) one.by.push(from);
+		lost.set(said.toLowerCase(), one);
+	}
+	return [...lost.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /**

@@ -32,8 +32,8 @@ import {
 	undoSelection,
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
-import { findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { cmFindPanel, sameMatch, showReplace } from "./cmFindPanel";
+import { findNext, findPrevious, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
+import { cmFindPanel, openFind, sameMatch } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension } from "@codemirror/state";
 import { EditorView, keymap, type Command, type KeyBinding } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
@@ -763,20 +763,6 @@ export const cmSelectLine: Command = (view) => {
 	return true;
 };
 
-/** Opens the find bar. With replace, the keyboard is in what to find until there is something: then in what to put there. */
-function openFind(view: EditorView, replace: boolean): boolean {
-	openSearchPanel(view);
-	if (replace && !view.state.readOnly) {
-		view.dispatch({ effects: showReplace.of(null) });
-		if (getSearchQuery(view.state).search) queueMicrotask(() => {
-			const input = view.dom.querySelector<HTMLInputElement>(".cm-search input[name='replace']");
-			input?.focus();
-			input?.select();
-		});
-	}
-	return true;
-}
-
 async function cmCopy(view: EditorView, cut: boolean) {
 	if (cut && view.state.readOnly) return;
 	const startDoc = view.state.doc;
@@ -1300,6 +1286,9 @@ export const cmOwnKeys: readonly KeyBinding[] = [...searchKeymap, ...historyKeym
 	return IN_THE_FIND_BOX.has(binding.run) ? [{ ...binding, scope: "search-panel" }] : [binding];
 });
 
+/** The commands whose keys do the same while the keyboard is in the find box, as in the code editor. */
+const FINDING = new Set(["actions.find", "editor.action.startFindReplaceAction", "editor.action.nextMatchFindAction", "editor.action.previousMatchFindAction"]);
+
 /**
  * The keys of the code editor's commands in this editor, from the editor's keys as they are now (the key's name
  * as the shell names it, to the command's id). A key this editor has no name for, or a command it has not, is
@@ -1310,7 +1299,7 @@ export function liveKeyBindings(keys: Readonly<Record<string, string>>): KeyBind
 	for (const [name, id] of Object.entries(keys)) {
 		const key = liveKeyName(name);
 		const run = LIVE_COMMANDS[id];
-		if (key && run) bindings.push({ key, run, preventDefault: true });
+		if (key && run) bindings.push({ key, run, preventDefault: true, ...(FINDING.has(id) ? { scope: "editor search-panel" } : {}) });
 	}
 	return bindings;
 }

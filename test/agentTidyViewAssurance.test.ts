@@ -3,6 +3,7 @@
 // (docs/features/agent-integration-and-tidy.md).
 // Never invokes live paid providers or reads ~/.config/opencode/service.json (AGENTS.md).
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -283,7 +284,7 @@ let chooseHandler: (prompt: string, buttons: string[]) => string | null = (_p, b
 let quickPickHandler: (options: PickOptions) => unknown = (opts) => opts.items[0]?.value ?? null;
 let browseHandler: (options: { title?: string; root: string }) => { path: string; rel: string } | null = () => null;
 
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	Dialogs: () => null,
 	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
 	choose: async (prompt: string, buttons: string[]) => chooseHandler(prompt, buttons),
@@ -316,6 +317,8 @@ const {
 	resetChatSession,
 	SESSION_BREAK,
 	setAgent,
+	inOneJob,
+	jobIsOut,
 	startNewThread,
 	switchThread,
 	syncWorkspaceThreads,
@@ -356,16 +359,20 @@ const {
 	rewriteFileLinksBeforeParse,
 } = await import("../src/view/agent/markdown");
 const { loadKatex } = await import("../src/view/editor/markdownHtml");
-const { CLOSING_WORDS, composeQuestion, newFilesIn, stepAction } = await import("../src/view/agent/logic");
+const { CLOSING_WORDS, composeQuestion, newFilesIn, NOT_SENT, stepAction } = await import("../src/view/agent/logic");
 const {
 	AgentPanel,
 	aggregateReleaseNotesCommits,
 	answeredQuestion,
 	askAbout,
+	askWhenDone,
 	attachFileToAgent,
 	buildExportThreadItems,
 	buildGitDiffSlice,
 	collectGoverningDocsForContext,
+	composerNow,
+	takeBack,
+	waitingNow,
 	composerSendShortcutLabel,
 	configuredPaidModelFor,
 	currentAgentContext,
@@ -1494,6 +1501,143 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 		const saved = await chooseModel("openrouter/paid-model");
 		expect(prompted).toBe(true);
 		expect(saved).toBe(false);
+	});
+
+	test("[REQ-05][STATE-09] A question that waits is asked when the reply ends, and comes back to the box when it was stopped or failed", async () => {
+		const ws = makeWorkspace({ root: "/ws-next" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.1" };
+		});
+		flush();
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		const asked: string[] = [];
+		let during: (() => void) | null = null;
+		let outcome: AgentReply["outcome"] = "succeeded";
+		rpcHandler = (method, args) => {
+			if (method === "agent" && args[0] === "ask") {
+				asked.push((args[1] as any[])[0].text);
+				const act = during;
+				during = null;
+				act?.();
+				return { sessionID: "sess-next", text: "Done.", outcome };
+			}
+			if (method === "agentThreadsList") return [];
+			return null;
+		};
+		const settled = async () => {
+			for (let i = 0; i < 10; i++) await new Promise((done) => setTimeout(done, 2));
+			flush();
+		};
+		// Two while it works go out as one, with the panel out of sight as well.
+		during = () => (askWhenDone("And the tests?"), askWhenDone("Then the plan."), flush(), expect(composerNow().waiting).toBe("And the tests?\n\nThen the plan."));
+		await askAbout("Change it", false, false);
+		await settled();
+		expect(asked).toHaveLength(2);
+		expect(asked[1]).toContain("And the tests?\n\nThen the plan.");
+		expect(composerNow()).toEqual({ draft: "", waiting: null, notSent: "" });
+		// Not after a reply that failed: it was mostly about that.
+		during = () => askWhenDone("Commit it");
+		outcome = "failed";
+		await askAbout("Change it back", false, false);
+		await settled();
+		expect(asked).toHaveLength(3);
+		expect(composerNow()).toEqual({ draft: "Commit it", waiting: null, notSent: NOT_SENT });
+	});
+
+	test("[REQ-05][STATE-09] A question that waits is asked about the file it was written in, and what cannot be sent goes before what is being typed", async () => {
+		const ws = makeWorkspace({ root: "/ws-about" });
+		const at = (name: string) => canonical(`${ws.root}/${name}`);
+		setState((s) => {
+			s.workspace = ws;
+			s.groups = [{ tabs: [at("One.ssl"), at("Two.ssl")], active: at("One.ssl") }] as any;
+			s.activeGroup = 0;
+		});
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.1" };
+		});
+		for (const name of ["One.ssl", "Two.ssl"]) documents.set(at(name), { path: at(name), model: createFakeModel(`/* ${name};\n`, "ssl", makeUri("file", at(name))), savedText: "", binary: false } as any);
+		flush();
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		const asked: string[] = [];
+		let during: (() => void) | null = null;
+		rpcHandler = (method, args) => {
+			if (method === "agent" && args[0] === "ask") {
+				asked.push((args[1] as any[])[0].text);
+				during?.();
+				during = null;
+				return { sessionID: "sess-about", text: "Done.", outcome: "succeeded" };
+			}
+			if (method === "agentThreadsList") return [];
+			return null;
+		};
+		const settled = async () => {
+			for (let i = 0; i < 10; i++) await new Promise((done) => setTimeout(done, 2));
+			flush();
+		};
+		try {
+			// Written at the first script, and the second is in front by the time that it goes.
+			during = () => {
+				askWhenDone("Is this one right?");
+				setState((s) => void (s.groups[0]!.active = at("Two.ssl")));
+				flush();
+			};
+			await askAbout("Go", false, false);
+			await settled();
+			expect(asked).toHaveLength(2);
+			expect(snapshot(agent).entries.filter((e) => e.role === "user").at(-1)!.turn?.codePath).toBe(at("One.ssl"));
+			// In a job of several turns nothing goes between two of them, and nothing of what waits is lost.
+			await inOneJob(async () => {
+				askWhenDone("And now?");
+				expect(await askAbout("Between", false, false)).toBe(false);
+			});
+			await settled();
+			expect(asked).toHaveLength(3);
+			expect(asked[2]).toContain("And now?");
+			expect(jobIsOut() || snapshot(agent).job).toBe(false);
+			// It cannot be sent, and the box holds another one: both are there to be sent again.
+			const { model } = documents.get(at("One.ssl"))!;
+			const { getValue } = model;
+			await inOneJob(async () => {
+				askWhenDone("Half a thought");
+				flush();
+				throw new Error("Stopped");
+			}).catch(() => {});
+			await settled();
+			expect(composerNow()).toEqual({ draft: "Half a thought", waiting: null, notSent: NOT_SENT });
+			await inOneJob(async () => {
+				askWhenDone("Is it right?");
+				flush();
+				model.getValue = () => {
+					throw new Error("The editor is gone");
+				};
+			});
+			await settled();
+			model.getValue = getValue;
+			expect(asked).toHaveLength(3);
+			expect(composerNow()).toEqual({ draft: "Is it right?\n\nHalf a thought", waiting: null, notSent: "" });
+			// Each that waits has buttons of its own: one is taken away or put back in the box, and the others wait on.
+			await inOneJob(async () => {
+				for (const text of ["Why?", "/review", "How long?"]) askWhenDone(text);
+				flush();
+				const [why, review] = waitingNow();
+				takeBack(why!);
+				flush();
+				expect(composerNow().waiting).toBe("/review\n\nHow long?");
+				takeBack(review!, true);
+				flush();
+				expect(composerNow()).toEqual({ draft: "/review\n\nIs it right?\n\nHalf a thought", waiting: "How long?", notSent: "" });
+				takeBack(waitingNow()[0]!);
+			});
+			flush();
+			expect(composerNow().waiting).toBeNull();
+		} finally {
+			for (const name of ["One.ssl", "Two.ssl"]) documents.delete(at(name));
+			setState((s) => { s.groups = [{ tabs: [], active: null }] as any; });
+			flush();
+		}
 	});
 
 	test("[Defect-3][Defect-4][REQ-05][STATE-02][STATE-10][REQ-11] askAbout enforces Q5 session drop, Save-As mid-turn retention, Turn-1 model-switch closeSession, and dot-folder Review diff", async () => {
@@ -2959,7 +3103,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 	});
 
 	test("[REQ-21] the agent's tools change the text in the editor, say what the change broke, and leave it to be kept or undone", async () => {
-		const { runEditorTool, changeSaid, changes, keepChanges, undoChanges, lineCounts, restoreChanges, setChanges } = await import("../src/view/agent/editorTools");
+		const { runEditorTool, changeSaid, changes, keepChanges, undoChanges, lineCounts, restoreChanges, setChanges, newTurn, agentDoneWith } = await import("../src/view/agent/editorTools");
 		const { applyText, save } = await import("../src/view/state");
 		const { analyze } = session;
 		const root = "/ws-tools";
@@ -3033,6 +3177,38 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect(files.get(at("src/One.ssl"))).toBe(text);
 			expect(changes.list).toHaveLength(0);
 
+			// What the person puts right while the agent works stays so: it took its own line back over the correction (ADR 0094).
+			newTurn();
+			await edit("x := 1;", "x := 7;");
+			applyText(at("src/One.ssl"), now().replace("x := 7;", "x := Right();"));
+			await save(at("src/One.ssl"));
+			const backAgain = await edit("x := Right();", "x := 7;");
+			expect(backAgain.failed).toBe(true);
+			expect(backAgain.text).toContain("x := Right();");
+			expect(now()).toContain("x := Right();");
+			expect((await runEditorTool({ name: "read", args: { path: "src/One.ssl" } })).text).toContain("Written by the user:\n  x := Right();");
+			// Asked anew, it may.
+			newTurn();
+			expect((await edit("x := Right();", "x := 7;")).failed).toBeUndefined();
+			// A commit of a file it is at work in asks first, and one of other files does not.
+			let commitAsked = "";
+			const chosen = chooseHandler;
+			chooseHandler = (prompt: string) => ((commitAsked = prompt), null);
+			expect(await agentDoneWith([at("src/One.ssl")])).toBe(true);
+			setAgent((s) => void (s.busy = true));
+			flush();
+			expect(await agentDoneWith([at("src/Other.ssl")])).toBe(true);
+			expect(commitAsked).toBe("");
+			expect(await agentDoneWith([at("src/Other.ssl"), at("src/One.ssl")])).toBe(false);
+			expect(commitAsked).toBe("The agent is still at work and may change One.ssl again. Commit it as it is?");
+			setAgent((s) => void (s.busy = false));
+			chooseHandler = (_p, buttons) => buttons[0] ?? null;
+			await undoChanges();
+			flush();
+			chooseHandler = chosen;
+			expect(now()).toBe(text);
+			newTurn();
+
 			versions.length = 0;
 			await edit("x := 1;", "x := 6;");
 			keepChanges();
@@ -3058,6 +3234,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			await save(at("src/One.ssl"));
 			flush();
 
+			newTurn();
 			// A save that fails is told, and made up for by the next edit.
 			refuse = "The disk is full.";
 			expect((await edit("x := 6;", "x := 8;")).text).toContain("not saved");
@@ -3121,6 +3298,79 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		expect(lineCounts("a\nb\nc\nd", "a\nB\nc\nD")).toEqual({ added: 2, removed: 2 });
 	});
 
+	test("[REQ-21] what the person changes while the agent works holds in every way that it can write a file", async () => {
+		const { runEditorTool, keepChanges, newTurn } = await import("../src/view/agent/editorTools");
+		const { applyText, openFile, pathChanges, save } = await import("../src/view/state");
+		const { analyze } = session;
+		const root = "/ws-theirs";
+		const at = (rel: string) => canonical(`${root}/${rel}`);
+		const files = new Map([[at("src/One.ssl"), "x := 1;\ny := 2;\n"]]);
+		session.analyze = (async () => ({ diagnostics: [], symbols: [], timedOut: false })) as any;
+		rpcHandler = (method, args) => {
+			const path = canonical(String(args[0]));
+			if (method === "files") return [...files.keys()];
+			if (method === "sizes") return Object.fromEntries((args[0] as string[]).filter((p) => files.has(canonical(p))).map((p) => [p, 1]));
+			if (method === "read") {
+				if (!files.has(path)) throw new Error("ENOENT");
+				return { text: files.get(path), mtime: 1, binary: false };
+			}
+			if (method === "create") return void files.set(path, "");
+			if (method === "write") return (files.set(path, String(args[1])), { mtime: 1 });
+			return null;
+		};
+		const run = (name: "create" | "edit" | "read", path: string, args: object) => runEditorTool({ name, args: { path, ...args } });
+		const now = (rel: string) => documents.get(at(rel))!.model.getValue();
+		const theirs = async (rel: string, from: string, to: string) => {
+			applyText(at(rel), now(rel).replace(from, to));
+			await save(at(rel));
+			flush();
+		};
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root }); s.groups = [{ tabs: [], active: null }] as any; s.activeGroup = 0; });
+			flush();
+			// Corrected before the agent has looked at the file at all: it went by what it was asked with.
+			await openFile(at("src/One.ssl"), { keep: true });
+			flush();
+			newTurn();
+			await theirs("src/One.ssl", "x := 1;", "x := Right();");
+			expect((await run("edit", "src/One.ssl", { old_text: "x := Right();", new_text: "x := 1;" })).text).toContain("Your edit takes away what the user wrote");
+
+			// Its own draft, which it changed again after the correction: written anew as a whole it lost that.
+			await run("create", "src/New.ssl", { text: "a := 1;\nb := 2;" });
+			await theirs("src/New.ssl", "a := 1;", "a := Right();");
+			await run("edit", "src/New.ssl", { old_text: "b := 2;", new_text: "b := 3;" });
+			expect((await run("create", "src/New.ssl", { text: "a := 1;\nb := 4;" })).text).toContain("a := Right();");
+			expect(now("src/New.ssl")).toBe("a := Right();\nb := 3;\n");
+			expect((await run("create", "src/New.ssl", { text: "a := Right();\nb := 4;" })).failed).toBeUndefined();
+
+			// Under another name it is the same file, and the old name says so.
+			const [doc, to] = [documents.get(at("src/New.ssl"))!, at("src/Named.ssl")];
+			files.set(to, now("src/New.ssl"));
+			files.delete(at("src/New.ssl"));
+			documents.delete(at("src/New.ssl"));
+			documents.set(to, Object.assign(doc, { path: to }));
+			setState((s) => { for (const g of s.groups) g.tabs = g.tabs.map((path) => (path === at("src/New.ssl") ? to : path)); });
+			pathChanges.renamed.forEach((told) => told((path) => (path === at("src/New.ssl") ? to : path)));
+			flush();
+			expect((await run("edit", "src/Named.ssl", { old_text: "a := Right();", new_text: "a := 1;" })).text).toContain("a := Right();");
+			for (const answer of [await run("read", "src/New.ssl", {}), await run("create", "src/New.ssl", { text: "a := 1;" })]) expect(answer.text).toStartWith("The user has renamed src/New.ssl while you work: it is src/Named.ssl now.");
+
+			// Taken away by the person, it is not made again.
+			files.delete(to);
+			documents.delete(to);
+			expect((await run("create", "src/Named.ssl", { text: "a := 1;" })).text).toContain("The user has taken src/Named.ssl away");
+			expect(files.has(to)).toBe(false);
+			newTurn();
+			expect((await run("create", "src/Named.ssl", { text: "a := 1;" })).failed).toBeUndefined();
+		} finally {
+			session.analyze = analyze;
+			keepChanges();
+			for (const path of [...documents.keys()]) if (path.startsWith(canonical(root))) documents.delete(path);
+			setState((s) => { s.groups = [{ tabs: [], active: null }] as any; });
+			newTurn();
+		}
+	});
+
 	test("[REQ-21] what the person has in the editors comes to no harm from the agent's edits and their undo", async () => {
 		const { runEditorTool, changes, keepChanges, undoChanges } = await import("../src/view/agent/editorTools");
 		const { passageReplaced } = await import("../src/view/agent/logic");
@@ -3182,7 +3432,17 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			flush();
 
 			// Made, then mended: Undo leaves neither the file nor its tab.
+			// It comes to the front where the agent is asked, and not where somebody writes: in a document, a table, the terminal.
+			const front = () => snapshot(state).groups[0]!.active;
+			const was = front();
+			const at_ = (inAgent: boolean) => ({ closest: (what: string) => (what.includes('data-panel="agent"') ? inAgent : what.includes(".cm-editor")) });
+			(document as any).activeElement = at_(false);
+			await runEditorTool({ name: "create", args: { path: "src/Behind.ssl", text: "n := 1;" } });
+			expect(front()).toBe(was);
+			(document as any).activeElement = at_(true);
 			await runEditorTool({ name: "create", args: { path: "src/New.ssl", text: "n := 1;" } });
+			expect(front()).toBe(at("src/New.ssl"));
+			(document as any).activeElement = null;
 			await edit("src/New.ssl", "n := 1;", "n := 2;");
 			flush();
 			await undoChanges();
@@ -6071,10 +6331,10 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 		expect(typedCommand("Is a / b right?")).toBeNull();
 		// The box is drawn by a browser only: what Send does with a command is held here in the source.
 		const src = readFileSync(resolve(import.meta.dir, "../src/view/agent/Agent.tsx"), "utf8");
-		const send = src.slice(src.indexOf("	const send = () => {"), src.indexOf("	const pickModel ="));
-		expect(send).toContain("command ? await applySlashCommand(command.item, command.args) : result.send!");
-		expect(send).toContain("askAbout(asks,");
-		expect(send).toContain("{ shown: result.send! }");
+		const send = src.slice(src.indexOf("	const askNow = (next: Waiting) => {"), src.indexOf("	const pickModel ="));
+		expect(send).toContain("command ? await applySlashCommand(command.item, command.args) : next.text");
+		expect(send).toContain("askWith(next, asks)");
+		expect(src).toContain("{ shown: next.text }");
 		const asked: any[] = [];
 		rpcHandler = (method, args) => {
 			if (method === "catalogFiles") return ["/ws-command/src/Lots/Expiry.ssl"];

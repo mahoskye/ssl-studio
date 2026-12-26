@@ -3,6 +3,7 @@
 // Covers: B2, B3, B4 (view), B5, B6, B7, B8, B9, B12, Q2a (view), Q3a/Q3b, Q5a/Q5b, Q6,
 // plus seeded view/LSP/tab/unsaved state-machine and UI-contract checks.
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createMemo, createRoot, createSignal, flush, snapshot } from "solid-js";
@@ -578,7 +579,7 @@ let askCalls: { prompt: string; initial?: string }[] = [];
 let askHandler: (prompt: string, initial?: string) => string | null | Promise<string | null> = () => null;
 let chooseHandler: (prompt: string, options?: string[]) => string | null | Promise<string | null> = () => null;
 let quickPickHandler: ((options: any) => any) | null = null;
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	currentDialogOverlay,
 	finishDialogOverlay,
 	Dialogs: () => null,
@@ -1315,7 +1316,7 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 		documents.get(untitledSql)!.model.setValue("SELECT 1;\n");
 		askHandler = () => null; // cancel after inspecting suggested initial value
 		await save(untitledSql);
-		expect(askCalls.at(-1)?.initial).toBe("Untitled-1.sql");
+		expect(askCalls.at(-1)?.initial).toBe("/ws/Untitled-1.sql");
 
 		// Q3b: Untitled SSL with formatOnSave=true + running LSP formats on first save!
 		setState((s) => {
@@ -3626,21 +3627,25 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 			return null;
 		};
 
-		// 1. Windows UNC path must never be prefixed with /ws/...
+		// 1. Windows UNC path must never be prefixed with the project's folder, which is on that share here
+		setState((s) => {
+			s.workspace = { root: "\\\\fileserver\\lims", name: "lims", folders: [{ path: "\\\\fileserver\\lims", name: "lims", primary: true, readOnly: false }] };
+		});
+		flush();
 		const u1 = newUntitled(0, "ssl");
 		askHandler = () => "\\\\fileserver\\lims\\Out.ssl";
 		expect(await save(u1)).toBe(true);
 		expect(writtenPaths.at(-1)).toBe("\\\\fileserver\\lims\\Out.ssl");
 
-		// 2. Rooted backslash path under a Windows drive workspace root resolves to that drive root (C:\abs\Out.ssl), not C:\ws\abs\Out.ssl!
+		// 2. Rooted backslash path under a Windows drive workspace root resolves from that drive root (C:\ws\abs\Out.ssl), not to C:\ws\ws\abs\Out.ssl!
 		setState((s) => {
 			s.workspace = { root: "C:\\ws", name: "ws", folders: [{ path: "C:\\ws", name: "ws", primary: true, readOnly: false }] };
 		});
 		flush();
 		const u2 = newUntitled(0, "ssl");
-		askHandler = () => "\\abs\\Out.ssl";
+		askHandler = () => "\\ws\\abs\\Out.ssl";
 		expect(await save(u2)).toBe(true);
-		expect(writtenPaths.at(-1)).toBe("C:\\abs\\Out.ssl");
+		expect(writtenPaths.at(-1)).toBe("C:\\ws\\abs\\Out.ssl");
 	});
 
 	test("[REQ-22] [STATE-09] [ERR-14] C3-8: Discard & Remove on a Secondary folder disposes dirty non-tabbed documents (e.g. closed files edited by cross-file rename)", async () => {

@@ -6,7 +6,7 @@ import { baseName } from "../../shared/paths";
 import { createPaidTurnGuard } from "../plan/run";
 import { log, notify, workspaceResetEpoch } from "../state";
 import { editsIn, mendPrompt } from "./logic";
-import { ask, checkedTurnLevel } from "./store";
+import { ask, checkedTurnLevel, inOneJob } from "./store";
 
 /** One turn puts most right; a second takes what the first left, or brought in. */
 const ROUNDS = 2;
@@ -23,7 +23,9 @@ async function errorsIn(text: string, path: string, before: string) {
  * `text` with its errors put right, or as far as the agent came; null when nothing came of it, which is said.
  * `before` is what the text was changed from. `wanted` turns false when nobody waits for it any more.
  */
-export async function mend(text: string, path: string, before: string, wanted: () => boolean): Promise<string | null> {
+export const mend = (text: string, path: string, before: string, wanted: () => boolean): Promise<string | null> => inOneJob(() => mending(text, path, before, wanted));
+
+async function mending(text: string, path: string, before: string, wanted: () => boolean): Promise<string | null> {
 	const epoch = workspaceResetEpoch();
 	const active = () => wanted() && workspaceResetEpoch() === epoch;
 	const mayAsk = createPaidTurnGuard("Fix with Agent", ROUNDS, active);

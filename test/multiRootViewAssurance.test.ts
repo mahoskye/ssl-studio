@@ -1,6 +1,7 @@
 // Deterministic view-layer, LSP session, state-reconciliation, and UI-contract
 // assurance tests for Multi-Root Workspaces (docs/features/multi-root-workspaces.md, ADR 0056).
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -258,7 +259,7 @@ mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.
 let askHandler: (prompt: string, initial?: string) => Promise<string | null> | string | null = () => null;
 let chooseHandler: (prompt: string, options?: string[]) => Promise<string | null> | string | null = () => null;
 let quickPickHandler: (opts: any) => Promise<any> | any = () => null;
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	Dialogs: () => null,
 	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
 	choose: async (prompt: string, options?: string[]) => chooseHandler(prompt, options),
@@ -412,7 +413,7 @@ describe("LSP Multi-Root Initialization, Scoped SSL Settings & Rename Read-Only 
 							},
 						}),
 					);
-					await Bun.sleep(15);
+					for (let i = 0; i < 200 && !sentLsp.some((m) => m.id === 99); i++) await Bun.sleep(25);
 
 					const cfgReply = sentLsp.filter((m) => m.id === 99).at(-1);
 					expect(cfgReply).toBeDefined();
@@ -2582,7 +2583,9 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-1, C3-2, C3-6, C3-7, C3-8, C3
 					});
 					flush();
 					dbg.syncDebugWorkspace(st.canonical(rootA), rootA, false, rootA);
-					await Bun.sleep(25);
+					// What was kept of both folders is sent first: it is not to be counted below.
+					for (let i = 0; i < 200 && !pushedBpPaths.includes(fileB); i++) await Bun.sleep(25);
+					expect(pushedBpPaths).toContain(fileB);
 					seedTransientBState();
 					pushedBpPaths.length = 0;
 

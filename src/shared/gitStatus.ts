@@ -150,6 +150,9 @@ export function stepMessage(status: Pick<GitStatus, "merging" | "step"> | null |
 	return `${parts[1]}${parts[2]}${parts[3]}Revert "${parts[4]}${said!.slice(parts[0].length)}`;
 }
 
+/** The branch without what is due to its remote, for where a button beside it says that. */
+export const branchName = (status: GitStatus): string => branchLabel({ ...status, ahead: 0, behind: 0 });
+
 /** The branch as the status bar says it: its name, and how far it is from the branch it follows. */
 export function branchLabel(status: GitStatus): string {
 	const far = [status.ahead ? `↑${status.ahead}` : "", status.behind ? `↓${status.behind}` : ""].filter(Boolean).join(" ");
@@ -218,6 +221,8 @@ export const GIT_ACTIONS = {
 	stage: "Stage",
 	acceptCurrent: "Accept current",
 	acceptIncoming: "Accept incoming",
+	acceptAllCurrent: "Accept all current",
+	acceptAllIncoming: "Accept all incoming",
 	unstage: "Unstage",
 	stash: "Stash…",
 	discard: "Discard changes…",
@@ -250,8 +255,8 @@ export function rowMenuEntries(file: GitFile, staged: boolean, inWorkspace = tru
 		...(deleted || ownRepo ? [] : [GIT_ACTIONS.open]),
 		...(ownRepo ? [] : (["separator"] as RowMenuEntry[])),
 		staged ? GIT_ACTIONS.unstage : GIT_ACTIONS.stage,
-		// Where git put its marks in, each place is settled in the text. Elsewhere one side is taken whole.
-		...(!staged && kind === "conflict" && !file.twoTexts && !ownRepo ? [GIT_ACTIONS.acceptCurrent, GIT_ACTIONS.acceptIncoming] : []),
+		// Where git put its marks in, a side is taken in each place, and what git put together stays. Elsewhere it is taken whole.
+		...(!staged && kind === "conflict" && !ownRepo ? (file.twoTexts ? (file.settled ? [] : [GIT_ACTIONS.acceptAllCurrent, GIT_ACTIONS.acceptAllIncoming]) : [GIT_ACTIONS.acceptCurrent, GIT_ACTIONS.acceptIncoming]) : []),
 		...(staged || kind === "conflict" || ownRepo ? [] : [GIT_ACTIONS.stash]),
 		"separator",
 		{

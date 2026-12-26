@@ -23,14 +23,14 @@ import {
 	type TemplaterContext,
 } from "../shared/templater";
 import { backend, fileExists } from "./backend";
-import { ask, browseWorkspaceFile, choose, quickPick, type QuickPickOption } from "./dialogs";
+import { ask, browsePath, browseWorkspaceFile, choose, quickPick, type QuickPickOption } from "./dialogs";
 import { activeEditor } from "./editor/EditorGroup";
 import { listWorkspaceImages } from "./editor/imageResolve";
 import { activeLiveEditor } from "./editor/liveBridge";
 import { displayKeyForPlatform, isMacPlatform } from "./keys";
 import { isMarkdown } from "./project";
 import { ticketAtHand } from "./projectDocs";
-import { activePath, applyText, canonical, documents, fileRemoved, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, openFile, setMarkdownMode, setState, state, workspaceKey, workspaceResetEpoch } from "./state";
+import { activePath, applyText, canonical, documents, fileRemoved, folderForPath, foldersToBrowse, historyChanged, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, openFile, READ_ONLY_HERE, relativeInWorkspace, setMarkdownMode, setState, state, workspaceKey, workspaceResetEpoch } from "./state";
 
 /** Ensures a Markdown file is editable without pulling users out of Source mode if they prefer it. */
 function ensureEditableMarkdown(path: string, group?: number) {
@@ -423,16 +423,21 @@ export async function newNoteFromTemplate(explicit?: MarkdownTemplate): Promise<
 		if (cleanStem) stemName = cleanStem;
 	}
 	const defaultFile = `${defaultFolder ? `${defaultFolder}/` : ""}${stemName}.md`;
-	const targetRel = (await ask("Where to save the new note (path in workspace)", defaultFile))?.trim();
-	if (!targetRel || staleWs()) return;
-
-	const cleanRel = targetRel.replace(/\\/g, "/").replace(/^\/+/, "");
-	const withExt = /\.(md|markdown)$/i.test(cleanRel) ? cleanRel : `${cleanRel}.md`;
-	const dest = joinPath(root, ...withExt.split("/").filter(Boolean));
-	if (!isInside(root, dest)) {
-		notify("The file path must stay inside the workspace.", "error");
-		return;
-	}
+	const usual = joinPath(root, ...defaultFile.split("/").filter(Boolean));
+	const picked = await browsePath({
+		title: "Save the new note",
+		mode: "save",
+		dir: dirName(usual),
+		name: baseName(usual),
+		endings: [".md", ".markdown"],
+		within: foldersToBrowse(),
+		// One that is there is opened, not written over.
+		existing: "take",
+		problem: (path) => (isPathReadOnly(path) ? READ_ONLY_HERE : ""),
+	});
+	if (!picked || staleWs()) return;
+	const dest = canonical(picked.path);
+	const said = relativeInWorkspace(dest);
 	if (isPathReadOnly(dest)) {
 		notify("Cannot create a note inside a read-only workspace folder.", "error");
 		return;
@@ -444,7 +449,7 @@ export async function newNoteFromTemplate(explicit?: MarkdownTemplate): Promise<
 	const alreadyExists = await fileExists(dest);
 	if (staleWs()) return;
 	if (alreadyExists) {
-		notify(`${withExt} already exists — opened it instead.`);
+		notify(`${said} already exists — opened it instead.`);
 		await openFile(dest);
 		return;
 	}

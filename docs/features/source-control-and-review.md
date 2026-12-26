@@ -221,6 +221,16 @@ Append-only log of changes from the initial design.
 | `2026-12-25` | Offered tickets | Active one last | The ticket that is worked on is the first of the keys offered for a message. |
 | `2026-12-25` | Conflict, file open | No side offered | The words over it are asked for again once the keyboard has left; before, only a click brought them. |
 | `2026-12-25` | Conflict again | Stayed in Live | After a merge given up and made again, a document is shown as text again. |
+| `2026-12-26` | Stash, new files | Copied only | They leave the folder, and come back with it. |
+| `2026-12-26` | Drop a stash | Only in a terminal | The question names it, and the notice after it has Undo (ADR 0093). |
+| `2026-12-26` | Fetch | In a menu only | It is a button in the heading of the graph. |
+| `2026-12-26` | Accept all | One place at a time | One side for every place of a file, as one step of undo (ADR 0093). |
+| `2026-12-26` | Pull while merging | Offered | It is offered again when the merge is committed or given up. |
+| `2026-12-26` | Repository's name | Cut to a letter | It is whole. The branch gives way to it. |
+| `2026-12-26` | After a stash | One change per file | All open files together are one change of the tree: 9 s became less than one. |
+| `2026-12-26` | Two stashes at once | Dropped the new one | What git took is looked at, and put back when it is not the one that was shown. |
+| `2026-12-26` | Stash, file is here | Git's raw status | It names the new files that did not come back, and that the stash is kept. |
+| `2026-12-26` | Ahead and behind | Only `Pull 1` | The row of a repository says both when both are due. |
 
 ---
 

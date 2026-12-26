@@ -3,6 +3,7 @@
 // and adversarial assurance tests for Planning Mode & Flowcharts
 // (docs/features/planning-mode-and-flowcharts.md).
 import { afterAll, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -250,7 +251,7 @@ const [planDialogOverlay, setPlanDialogOverlay] = createSignal<DialogOverlay | n
 const planDialogQueue = DialogQueue.unified(setPlanDialogOverlay);
 let planTestActive = true;
 
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	currentDialogOverlay: () => planDialogOverlay(),
 	finishDialogOverlay: (overlay: DialogOverlay, value: any) => planDialogQueue.finishOverlay(overlay, value),
 	ask: async (title: string, initial = "", options?: { secret?: boolean }) => {
@@ -664,6 +665,15 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		const out = await survey(planObj);
 		expect(out).not.toContain("SampleFlow.plan.md");
 		expect(out).toContain("src/SampleFlow.ssl");
+	});
+
+	test("[REQ-18] a data source and a script called by name are found among the files of the folder", async () => {
+		const { planObj } = setupPlanWorkspace();
+		diskFiles.set("/ws/src/DueDates/Holidays.ds", "SELECT DAY FROM HOLIDAYS\n");
+		diskFiles.set("/ws/src/DueDates/SaveDueDates.ssl", ":RETURN .T.;\n");
+		const out = await survey({ ...planObj, goal: "Leave out the days of DueDates.Holidays" });
+		expect(out).toContain("SELECT DAY FROM HOLIDAYS");
+		expect(await readContext([{ procedure: "DueDates.SaveDueDates" }])).toContain('ExecFunction("DueDates.SaveDueDates", {...})');
 	});
 
 	test("[REQ-18][REQ-19][REQ-20][REQ-23][REQ-24][CTR-06][ERR-09] B2: RO workspace blocks refine, writeSpec, answer, startBuild, discardRun & writeTests BEFORE spending LLM turns or writing", async () => {

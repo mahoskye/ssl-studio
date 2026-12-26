@@ -87,7 +87,7 @@ describe("a project's folders on disk", () => {
 	test("set up, each new folder starts as its catalog and none as a README", async () => {
 		const root = fresh("folders-setup");
 		const wrote = await setupProject(root);
-		for (const folder of ["docs", "schema", "tests", "src"]) expect(wrote).toContain(join(folder, "INDEX.md"));
+		for (const folder of ["docs", "schema", "tests", "src"]) expect(wrote).toContain(`${folder}/INDEX.md`);
 		// The project's own README and AGENTS are still written: they are the project's, not a folder's.
 		expect(wrote.filter((path) => /README\.md$/.test(path))).toEqual(["README.md"]);
 		// Said so as to be true of any project: one that keeps no catalog for a folder is not told it has one.
@@ -248,7 +248,7 @@ describe("what a review of these catalogs found", () => {
 		const root = fresh("folders-shared");
 		toml(root, 'code = "scripts"\ntests = "scripts"');
 		const wrote = await setupProject(root);
-		expect(wrote.filter((path) => path.startsWith("scripts"))).toEqual([join("scripts", "INDEX.md")]);
+		expect(wrote.filter((path) => path.startsWith("scripts"))).toEqual(["scripts/INDEX.md"]);
 		expect(readFileSync(join(root, "scripts", "INDEX.md"), "utf8").startsWith("# Code\n")).toBe(true);
 		const docs = await listDocs(new WorkspaceFiles(root), await readProject(root));
 		expect(docs.filter((d) => d.catalog && d.group === "project").map((d) => d.catalog!.area)).toEqual(["code"]);

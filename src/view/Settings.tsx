@@ -34,7 +34,7 @@ import {
 	type SettingsCategoryId,
 	type SettingsLayers,
 } from "../shared/settingsSchema";
-import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show, snapshot, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, Show, snapshot, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
 	EDITOR_COMMANDS,
@@ -47,12 +47,12 @@ import {
 	pressesOf,
 } from "../shared/editorKeymap";
 import { startsEditorChord } from "../shared/menuBar";
-import { isInside, resolvePath } from "../shared/paths";
+import { dirName, isInside, joinPath, relativeTo, resolvePath } from "../shared/paths";
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type SettingsScope } from "../shared/protocol";
 import { resetChatSession } from "./agent/store";
-import { backend, inApp } from "./backend";
+import { backend, fileExists, inApp } from "./backend";
 import { commands, defaultKeysForPlatform, keymap, allKeysFor, onOpenSettings, openCustomizations } from "./commands";
-import { choose } from "./dialogs";
+import { browsePath, choose } from "./dialogs";
 import { closeComparison, closeReplaceableReview } from "./editor/Review";
 import {
 	baseEditorKeys,
@@ -76,7 +76,7 @@ import { clearSessionAuthSecret } from "./debug/store";
 import { SettingsJsonEditor } from "./settings/SettingsJsonEditor";
 import { StorageLimitsSection } from "./settings/StorageLimitsSection";
 import { session } from "./lsp/session";
-import { canonical, folderSettingsNonce, isFolderSettingsReadOnly, isMultiRootWorkspace, isWorkspaceSettingsReadOnly, loadSettings, notify, onWorkspaceFullReset, refreshInfo, restartLsp, saveSetting, setHouseIndentEverywhere, setState, state, syncLivePreviewMode, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { canonical, focusEditor, folderSettingsNonce, isFolderSettingsReadOnly, isMultiRootWorkspace, isWorkspaceSettingsReadOnly, loadSettings, notify, onWorkspaceFullReset, primaryFolder, refreshInfo, restartLsp, saveSetting, setHouseIndentEverywhere, setState, state, syncLivePreviewMode, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { openStyleProfile } from "./StyleProfile";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 
@@ -588,6 +588,33 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 		const next = check.value ?? "";
 		input.value = next;
 		return save(key, check.value).then((saved) => (saved ? next : false));
+	};
+
+	/** A folder of the project, looked up instead of typed. */
+	const browseRelFolder = async (key: "attachmentsFolder" | "templatesFolder", usual: string) => {
+		const ws = snapshot(state).workspace;
+		if (!ws) return;
+		const now = joinPath(ws.root, ...(shownSettings()[key]?.trim() || usual).split(/[\\/]/).filter(Boolean));
+		const there = await fileExists(now);
+		const picked = await browsePath({
+			title: key === "attachmentsFolder" ? "Folder for pictures and attachments" : "Folder of the note templates",
+			mode: "folder",
+			verb: "Use",
+			dir: there ? now : ws.root,
+			within: [{ name: primaryFolder(ws)?.name ?? ws.name, path: ws.root }],
+		});
+		if (!picked || snapshot(state).workspace?.root !== ws.root) return;
+		const inProject = relativeTo(ws.root, picked.path);
+		if (!inProject) return notify("Choose a folder in the project, not the project itself.", "error");
+		const check = validateWorkspaceFolderSetting(inProject);
+		if (!check.ok) return notify(check.error, "error");
+		await save(key, check.value);
+	};
+	/** The language server's own file, where another than the one that comes with the app is wanted. */
+	const browseServer = async () => {
+		const now = snapshot(state).settings.lspPath || snapshot(state).info?.lsp.path || "";
+		const picked = await browsePath({ title: "Find the language server (starlims-lsp)", mode: "file", dir: now ? dirName(now) : "" });
+		if (picked) await save("lspPath", picked.path);
 	};
 
 	const parsedQuery = createMemo(() => parseSettingsQuery(settingsQuery()));
@@ -1793,30 +1820,40 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 								</SettingRow>
 								<SettingRow setting="attachmentsFolder" wide>
 									{(ids) => (
-										<DraftInput
-											id={ids.control}
-											aria-describedby={ids.hint}
-											disabled={ids.disabled}
-											type="text"
-											placeholder="docs/attachments"
-											value={shownSettings().attachmentsFolder ?? ""}
-											onKeyDown={commitOnEnter}
-											onCommit={(_raw, el) => saveRelFolder("attachmentsFolder", el)}
-										/>
+										<div class="settings-path">
+											<DraftInput
+												id={ids.control}
+												aria-describedby={ids.hint}
+												disabled={ids.disabled}
+												type="text"
+												placeholder="docs/attachments"
+												value={shownSettings().attachmentsFolder ?? ""}
+												onKeyDown={commitOnEnter}
+												onCommit={(_raw, el) => saveRelFolder("attachmentsFolder", el)}
+											/>
+											<button type="button" disabled={ids.disabled || !state.workspace} onClick={() => void browseRelFolder("attachmentsFolder", "docs/attachments")}>
+												Browse…
+											</button>
+										</div>
 									)}
 								</SettingRow>
 								<SettingRow setting="templatesFolder" wide>
 									{(ids) => (
-										<DraftInput
-											id={ids.control}
-											aria-describedby={ids.hint}
-											disabled={ids.disabled}
-											type="text"
-											placeholder="docs/templates"
-											value={shownSettings().templatesFolder ?? ""}
-											onKeyDown={commitOnEnter}
-											onCommit={(_raw, el) => saveRelFolder("templatesFolder", el)}
-										/>
+										<div class="settings-path">
+											<DraftInput
+												id={ids.control}
+												aria-describedby={ids.hint}
+												disabled={ids.disabled}
+												type="text"
+												placeholder="docs/templates"
+												value={shownSettings().templatesFolder ?? ""}
+												onKeyDown={commitOnEnter}
+												onCommit={(_raw, el) => saveRelFolder("templatesFolder", el)}
+											/>
+											<button type="button" disabled={ids.disabled || !state.workspace} onClick={() => void browseRelFolder("templatesFolder", "docs/templates")}>
+												Browse…
+											</button>
+										</div>
 									)}
 								</SettingRow>
 								<SettingRow setting="importCommentNames">
@@ -1869,21 +1906,26 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 								</SettingRow>
 								<SettingRow setting="lspPath" wide>
 									{(ids) => (
-										<DraftInput
-											id={ids.control}
-											aria-describedby={ids.hint}
-											disabled={ids.disabled}
-											autocomplete="off"
-											spellcheck="false"
-											placeholder={state.info?.lsp.path ?? "Found automatically"}
-											value={state.settings.lspPath ?? ""}
-											onKeyDown={commitOnEnter}
-											onCommit={async (raw, el) => {
-												const trimmed = raw.trim();
-												el.value = trimmed;
-												return (await save("lspPath", trimmed)) ? trimmed : false;
-											}}
-										/>
+										<div class="settings-path">
+											<DraftInput
+												id={ids.control}
+												aria-describedby={ids.hint}
+												disabled={ids.disabled}
+												autocomplete="off"
+												spellcheck="false"
+												placeholder={state.info?.lsp.path ?? "Found automatically"}
+												value={state.settings.lspPath ?? ""}
+												onKeyDown={commitOnEnter}
+												onCommit={async (raw, el) => {
+													const trimmed = raw.trim();
+													el.value = trimmed;
+													return (await save("lspPath", trimmed)) ? trimmed : false;
+												}}
+											/>
+											<button type="button" disabled={ids.disabled} onClick={() => void browseServer()}>
+												Browse…
+											</button>
+										</div>
 									)}
 								</SettingRow>
 								<p class="settings-status-line">{serverStatusText()}</p>
@@ -2071,6 +2113,9 @@ export function SettingsDialog() {
 			setState((s) => {
 				s.centerView = "settings";
 			});
+			// What is typed next is what is looked for, as in VS Code: nothing had the keyboard.
+			flush();
+			focusEditor();
 		} else {
 			setActiveScope("user");
 			setModalOpen(true);

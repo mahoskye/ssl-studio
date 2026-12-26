@@ -150,7 +150,7 @@ describe("a project's schema folder on disk", () => {
 	test("set up, it starts as its catalog, which names the kinds it can hold; a kind's folder comes with its first description", async () => {
 		const root = fresh("schema-setup");
 		const wrote = await setupProject(root);
-		expect(wrote).toContain(join("schema", "INDEX.md"));
+		expect(wrote).toContain("schema/INDEX.md");
 		expect(wrote.some((path) => /schema[\\/].*README\.md$/i.test(path))).toBe(false);
 		const text = readFileSync(join(root, "schema", "INDEX.md"), "utf8");
 		for (const kind of ["database/", "interfaces/", "files/"]) expect(text).toContain(`- \`${kind}\`: `);

@@ -854,6 +854,16 @@ export function csvKeyIsPair(table: Table): boolean {
 }
 
 /**
+ * How many of the first columns name a row: one, two together, or none. A few names that stand over many rows each are
+ * what the rows belong to, as the list of a price is: all 1052 rows of a price list were said to be duplicates.
+ */
+export function csvKeyColumns(table: Table): 0 | 1 | 2 {
+	if (csvKeyIsPair(table)) return 2;
+	const names = table.rows.map((row) => (row[0]?.text ?? "").trim().toLowerCase()).filter(Boolean);
+	return new Set(names).size * 4 <= names.length ? 0 : 1;
+}
+
+/**
  * Parses clipboard text from Excel, Google Sheets, or plain text into a 2D cell grid.
  * Recognizes tab-delimited columns and RFC 4180 quoted multiline cells (including
  * single-cell quoted multiline values without tabs).

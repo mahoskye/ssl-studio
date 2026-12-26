@@ -19,12 +19,11 @@
 import { createMemo, createSignal, createUniqueId, For, onCleanup, onFlush, onSettled, Show, snapshot } from "solid-js";
 import { clampMenuBarLeftOffset, placeSubmenu, type RectBox } from "../shared/contextMenu";
 import { folderParts } from "../shared/docSections";
-import { DESKTOP_EXPORT_MENU_COMMANDS, FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, menuForLetter, missing, MUTATING_EDITOR_ACTIONS, MUTATING_MENU_COMMANDS, PRIMARY_MUTATING_MENU_COMMANDS, stepMenu, WORKSPACE_MUTATING_MENU_COMMANDS, type BarEntry, type Has } from "../shared/menuBar";
+import { FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, menuForLetter, missing, MUTATING_EDITOR_ACTIONS, MUTATING_MENU_COMMANDS, PRIMARY_MUTATING_MENU_COMMANDS, stepMenu, WORKSPACE_MUTATING_MENU_COMMANDS, type BarEntry, type Has } from "../shared/menuBar";
 import { baseName, joinPath } from "../shared/paths";
 import { DOC_FOLDERS, isCatalog } from "../shared/projectDocs";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { isEditorCommand } from "../shared/editorKeymap";
-import { inApp } from "./backend";
 import { keymap, keysFor, onOpenMenu, runCommand } from "./commands";
 import { debug, isDebuggableFile, isDebugLaunchPending, isDebugSessionActive, isRunnablePath } from "./debug/store";
 import { Icon } from "./Icon";
@@ -40,7 +39,7 @@ import { setMenuPopupOpen } from "./modal";
 import { canGo } from "./navigation";
 import { isPlanPath } from "./plan/model";
 import { docs, isMarkdown, isTable } from "./project";
-import { isExportTargetReadOnly, pickActiveTicket, ticketAtHand } from "./projectDocs";
+import { canExportDocx, pickActiveTicket, ticketAtHand } from "./projectDocs";
 import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, openFolder, openWorkspaceFile, planMode, readOnlyFolderForPath, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode, workspaceFolders, workspaceResetEpoch } from "./state";
 
 /** A file is in front, not the call graph or a review of changes. */
@@ -367,11 +366,10 @@ export function debugCommandWhy(commandId: string, now: Has): string {
 	}
 }
 
-function workingDocsMenuReadOnlyWhy(commandId: string, now: Has, hostInApp: boolean): string {
+function workingDocsMenuReadOnlyWhy(commandId: string, now: Has): string {
 	if (!now.folder) return "";
 	const isPrimaryMutator = PRIMARY_MUTATING_MENU_COMMANDS.has(commandId);
-	const isDesktopExport = DESKTOP_EXPORT_MENU_COMMANDS.has(commandId);
-	if (!isPrimaryMutator && !isDesktopExport) return "";
+	if (!isPrimaryMutator) return "";
 	const root = state.workspace?.root;
 	if (!root) return "";
 	const docsDir = joinPath(root, ...folderParts(state.project?.docs ?? "docs"));
@@ -383,17 +381,9 @@ function workingDocsMenuReadOnlyWhy(commandId: string, now: Has, hostInApp: bool
 		if (!key) return undefined;
 		return docs().find((d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket?.toLowerCase() === key.toLowerCase());
 	};
-	if (isDesktopExport) {
-		if (!hostInApp) return "";
-		const exportLocked =
-			commandId === "export-ticket-packet" || commandId === "export-deployment-manifest"
-				? isExportTargetReadOnly(activeTicketDoc()?.ticketFolder)
-				: isExportTargetReadOnly();
-		return exportLocked ? "Cannot save exports inside a read-only folder." : "";
-	}
 	switch (commandId) {
 		case "export-docx":
-			return isExportTargetReadOnly() ? "Cannot save Word (.docx) exports inside a read-only folder." : "";
+			return canExportDocx() ? "" : "Every open folder is read-only";
 		case "new-ticket":
 		case "import-tickets":
 			return targetRo(joinPath(docsDir, DOC_FOLDERS.tickets)) ? "The tickets folder is read-only. Unlock it to make changes." : "";
@@ -451,8 +441,7 @@ function nextBarItem(entries: readonly BarMenuEntry[], from: number, by: 1 | -1)
 }
 
 /** A menu's entries as they are now, with the keys they have. One that cannot run says why. `box` is the text box the keyboard was in. */
-export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, options?: { inApp?: boolean; inTerminal?: boolean }): BarMenuEntry[] {
-	const hostInApp = options?.inApp ?? inApp;
+export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, options?: { inTerminal?: boolean }): BarMenuEntry[] {
 	const now = has();
 	const bytes = now.file && documents.get(activePath()!)?.binary ? "The open file is not text" : "";
 	const build = (list: readonly BarEntry[]): BarMenuEntry[] =>
@@ -479,7 +468,7 @@ export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, o
 					MUTATING_MENU_COMMANDS.has(entry.command) && now.file && (entry.needs === "file" || inFront()) && isPathReadOnly(activePath())
 						? "This folder is read-only. Unlock it to edit this file."
 						: "";
-				const why = missing(entry, effective) || nowhere || allRoCmd || readOnlyCmd || workingDocsMenuReadOnlyWhy(entry.command, effective, hostInApp) || debugCommandWhy(entry.command, effective);
+				const why = missing(entry, effective) || nowhere || allRoCmd || readOnlyCmd || workingDocsMenuReadOnlyWhy(entry.command, effective) || debugCommandWhy(entry.command, effective);
 				return { kind: "item", label: entry.label, keys: commandKeysLabel(entry.command), run: () => runCommand(entry.command), why };
 			}
 			// A web view that may not read the clipboard cannot paste from a menu; the key still does.

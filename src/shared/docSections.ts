@@ -10,8 +10,9 @@ import { DOC_FOLDERS, KNOWLEDGE, SCHEMAS, type KnowledgeKind, type SchemaKind } 
 /**
  * A list of the Docs panel that has a folder of its own. "Project" has none: its files are at the top of the folder.
  * "schema:database" is a folder under the schema folder: one of the kinds the app knows, or one of the project's own.
+ * "docs:meetings" is a folder of the project's own in the docs folder.
  */
-export type DocSection = "work" | "knowledge" | `knowledge:${KnowledgeKind["id"]}` | "registries" | "docs" | "schema" | `schema:${string}` | "plans";
+export type DocSection = "work" | "knowledge" | `knowledge:${KnowledgeKind["id"]}` | "registries" | "docs" | `docs:${string}` | "schema" | `schema:${string}` | "plans";
 
 /** The folders the project's settings name, each from the top of the workspace. */
 export type SectionFolders = { docs: string; schema: string; plans: string };
@@ -48,6 +49,7 @@ export const schemaOf = (section: DocSection): SchemaKind | undefined => {
  * named the way every listing names it.
  */
 export function sectionFolder(section: DocSection, folders: SectionFolders): string {
+	if (section.startsWith("docs:")) return folderParts(`${folders.docs}/${section.slice("docs:".length)}`).join("/");
 	const kind = kindOf(section);
 	const under = schemaFolderOf(section);
 	const said = kind
@@ -75,7 +77,7 @@ export const folderParts = (folder: string) => folder.split(/[\\/]+/).filter((pa
 export const folderSaid = (folder: string) => (folderParts(folder).length ? `${folderParts(folder).join("/")}/` : "the project's folder");
 
 /** True for a section whose documents are plain Markdown, named by whoever writes them: a new one can go in a folder of its own. */
-export const plainSection = (section: DocSection) => section === "docs" || section === "schema" || section.startsWith("schema:");
+export const plainSection = (section: DocSection) => /^(?:docs|schema)(?::|$)/.test(section);
 
 /**
  * The menu of a section's heading: first what the section keeps, by the names

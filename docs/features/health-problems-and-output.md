@@ -168,6 +168,8 @@ Append-only chronological log of changes from the initial brownfield specificati
 | `2026-12-23` | Open releases | — | Health shows what they call and do not hold, for as long as it is so (ADR 0065). |
 | `2026-12-24` | Unclear names | Opened the first | A `[[name]]` two documents have is reported; `Choose…` writes the exact path (ADR 0025). |
 | `2026-12-25` | Forgotten documents | Files linked only | A link to a folder leads to the documents in it: they are not called unreferenced. |
+| `2026-12-26` | Calls to nothing | Not said | Health lists the calls to scripts that are not in the project (ADR 0093). |
+| `2026-12-26` | Mended call | Still counted | The icon's count goes down soon after the file is saved. |
 
 ---
 

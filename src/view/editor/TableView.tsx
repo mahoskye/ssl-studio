@@ -21,7 +21,7 @@ import {
 	csvDelimiterForPath,
 	csvDelimiterOf,
 	csvDuplicateKeys,
-	csvKeyIsPair,
+	csvKeyColumns,
 	csvEditsKeepingDelimiter,
 	csvFirstRecordCell,
 	csvRow,
@@ -60,6 +60,7 @@ import {
 	remapColumnIndex,
 	removeColumnFromRules,
 	rowMatchesColumnFilters,
+	rowSaysGone,
 	ruleFitsColumn,
 	ruleForColumn,
 	showColumn,
@@ -85,9 +86,10 @@ import { keyOf, keysIn, ticketColumn } from "../../shared/registryTickets";
 import { findSchemaDocForIdentifier } from "../../shared/schemaIndex";
 import { SEARCH_LIMIT, type SearchOptions } from "../../shared/searchPattern";
 import { extractSqlObjects } from "../../shared/sqlSchema";
-import { backend, fileExists } from "../backend";
+import { backend, fileExists, inApp } from "../backend";
 const copyText = (text: string, label: string) => import("../commands").then((m) => m.copyText(text, label));
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
+import { exportPlace, placeSaid } from "../exportPlace";
 import { Icon } from "../Icon";
 import { modalOpen } from "../modal";
 import { placeAnchoredMenu, submenuOrInline } from "../../shared/contextMenu";
@@ -323,33 +325,23 @@ export async function exportTableRowsToFile(opts: {
 		inWorkspace && relDir && relDir !== curDir && relDir !== "."
 			? `${relDir}/${suggestedFile}`
 			: suggestedFile;
-	const entered = (
-		await ask(
-			`Export ${opts.bodyRows.length} visible ${opts.bodyRows.length === 1 ? "row" : "rows"} as ${opts.fmt.toUpperCase()} file`,
-			defaultDest,
-		)
-	)?.trim();
-	if (!entered || stale()) return false;
-	const isAbs = entered.startsWith("/") || entered.startsWith("\\") || /^[a-zA-Z]:[\\/]/.test(entered);
-	const baseDir = inWorkspace && root ? root : curDir;
-	const dest = isAbs ? entered : resolvePath(baseDir, entered);
-	if (isPathReadOnly(dest)) {
+	const title = `Export ${opts.bodyRows.length} visible ${opts.bodyRows.length === 1 ? "row" : "rows"} as ${opts.fmt.toUpperCase()}`;
+	const place = await exportPlace(title, inWorkspace && root ? root : curDir, defaultDest, { anywhere: inApp, endings: [`.${opts.fmt}`] });
+	if (!place || stale()) return false;
+	const { dest } = place;
+	// Asked whether the file is there, not read: a text too large to open is refused by the read (the backend reads
+	// none over 20 MB), was taken for no file, and was written over with the export without the question.
+	const exists = !place.away && (await fileExists(dest));
+	if (stale()) return false;
+	// Come since the dialog looked: one it knew of was asked about there.
+	if (exists && !place.replacing) {
+		const ok = await choose(`Overwrite existing file “${placeSaid(place)}”?`, ["Overwrite"], { danger: "Overwrite" });
+		if (ok !== "Overwrite" || stale()) return false;
+	}
+	if (!place.away && isPathReadOnly(dest)) {
 		const folder = readOnlyFolderForPath(dest) ?? folderForPath(dest);
 		notify(`“${folder?.name ?? baseName(dest)}” is marked read-only. Unlock the folder to export there.`, "error");
 		return false;
-	}
-	// Asked whether the file is there, not read: a text too large to open is refused by the read (the backend reads
-	// none over 20 MB), was taken for no file, and was written over with the export without the question.
-	const exists = await fileExists(dest);
-	if (stale()) return false;
-	if (exists) {
-		const ok = await choose(`Overwrite existing file “${relativeTo(root, dest)}”?`, ["Overwrite"], { danger: "Overwrite" });
-		if (ok !== "Overwrite" || stale()) return false;
-		if (isPathReadOnly(dest)) {
-			const folder = readOnlyFolderForPath(dest) ?? folderForPath(dest);
-			notify(`“${folder?.name ?? baseName(dest)}” is marked read-only. Unlock the folder to export there.`, "error");
-			return false;
-		}
 	}
 	const delim: CsvDelimiter = opts.fmt === "tsv" ? "\t" : ",";
 	const firstRecordRow = (cells: readonly string[]) =>
@@ -359,11 +351,13 @@ export async function exportTableRowsToFile(opts: {
 		: opts.bodyRows.map((r, i) => (i === 0 ? firstRecordRow(r) : csvRow(r, delim)));
 	const content = `${lines.join("\n")}\n`;
 	const destKey = canonical(dest);
-	const openDest = documents.get(destKey);
+	const openDest = place.away ? undefined : documents.get(destKey);
 	try {
-		if (openDest && !openDest.model.isDisposed()) {
+		if (place.away) {
+			await backend.writeOutside(dest, content, place.replacing);
+		} else if (openDest && !openDest.model.isDisposed()) {
 			if (openDest.binary) {
-				notify(`Cannot overwrite open binary file “${relativeTo(root, dest)}”.`, "error");
+				notify(`Cannot overwrite open binary file “${placeSaid(place)}”.`, "error");
 				return false;
 			}
 			const wasClean = !state.dirty[destKey];
@@ -380,7 +374,7 @@ export async function exportTableRowsToFile(opts: {
 		setState((s) => {
 			s.treeVersion += 1;
 		});
-		notify(`Exported ${opts.bodyRows.length} ${opts.bodyRows.length === 1 ? "row" : "rows"} to ${relativeTo(root, dest)}.`);
+		notify(`Exported ${opts.bodyRows.length} ${opts.bodyRows.length === 1 ? "row" : "rows"} to ${placeSaid(place)}.`);
 		return true;
 	} catch (e: any) {
 		if (!stale()) {
@@ -1860,16 +1854,17 @@ export function TableView(props: { path: string; group?: number }) {
 		return findSchemaDocForIdentifier(trimmed, docs());
 	};
 
-	/** Resolves a workspace-relative file path in `files.*` or a `path`/`file` column against the file's owning folder root (ADR 0056). */
-	const fileLinkForCell = (col: number, rawVal: string): { path: string; missing: boolean } | null => {
+	/** Resolves a workspace-relative file path in `files.*` or a `path`/`file` column against the file's owning folder root (ADR 0056). A file that its `row` says is deleted is not `missing`: it is `gone`. */
+	const fileLinkForCell = (col: number, rawVal: string, row?: number): { path: string; missing: boolean; gone: boolean } | null => {
 		if (!isPathColumn(col)) return null;
 		const root = owningRoot();
 		if (!root) return null;
 		const resolved = resolveWorkspaceFileLink(root, rawVal);
 		if (!resolved || canonical(resolved) === canonical(root)) return null;
 		const knownFiles = wsFileSet();
-		const missing = knownFiles !== null && knownFiles.size > 0 && !knownFiles.has(canonical(resolved));
-		return { path: resolved, missing };
+		const notThere = knownFiles !== null && knownFiles.size > 0 && !knownFiles.has(canonical(resolved));
+		const gone = notThere && row !== undefined && rowSaysGone(table().header, table().rows[row] ?? []);
+		return { path: resolved, missing: notThere && !gone, gone };
 	};
 
 	/** Flags malformed paths (e.g. traversal outside owning folder or illegal characters) in `files.*` `path` columns. */
@@ -2082,10 +2077,10 @@ export function TableView(props: { path: string; group?: number }) {
 		if (!h0) return false;
 		if (NON_KEY_COL0_RE.test(h0)) return false;
 		if (columnRule(0)) return false;
-		return true;
+		return csvKeyColumns(table()) > 0;
 	});
 	/** What names a row: the first column, or the first two together. */
-	const keyIsPair = createMemo(() => isCol0KeyLike() && csvKeyIsPair(table()));
+	const keyIsPair = createMemo(() => isCol0KeyLike() && csvKeyColumns(table()) === 2);
 	const duplicateEntries = createMemo(() => (isCol0KeyLike() ? csvDuplicateKeys(table(), 0, keyIsPair() ? 1 : 0) : []));
 	const keyColumnsSaid = () => (keyIsPair() ? `“${headerName(0)}” and “${headerName(1) || "column 2"}”` : `“${headerName(0) || "Column 1"}”`);
 	const duplicateRowSet = createMemo(() => {
@@ -2150,7 +2145,7 @@ export function TableView(props: { path: string; group?: number }) {
 					}
 				}
 				if (pathCols.has(c) && trimmed) {
-					const fl = fileLinkForCell(c, raw);
+					const fl = fileLinkForCell(c, raw, r);
 					if (fl?.missing) {
 						issues.push({
 							row: r,
@@ -2250,6 +2245,14 @@ export function TableView(props: { path: string; group?: number }) {
 	// on every edit.
 	const columnOptions = createMemo(() => columnValueOptionsOnce(table().rows, baseRows(), colFilters()));
 	const optionsForColumn = (column: number) => columnOptions()(column);
+
+	/** The values a filter was seen with, as they are written: the last row that has one may be changed while the filter stands. */
+	const writtenAs = new Map<string, string>();
+	const filterSaid = (column: number, columnFilter: ColumnFilter) => {
+		const options = optionsForColumn(column);
+		for (const { key, label } of options) if (columnFilter.values?.has(key)) writtenAs.set(`${column} ${key}`, label);
+		return describeColumnFilter(headerName(column) || `Column ${column + 1}`, columnFilter, options, (key) => writtenAs.get(`${column} ${key}`));
+	};
 
 	const activeFilterCols = createMemo(() =>
 		[...colFilters().entries()]
@@ -6207,7 +6210,8 @@ export function TableView(props: { path: string; group?: number }) {
 		const hasRule = Boolean(columnRule(column));
 		const frozenHere = isFrozenCol(column);
 		const schemaDoc = schemaDocForCell(column, rawVal);
-		const fileLink = !schemaDoc ? fileLinkForCell(column, rawVal) : null;
+		const linked = !schemaDoc ? fileLinkForCell(column, rawVal, row) : null;
+		const fileLink = linked?.gone ? null : linked;
 		const cellUrl = !schemaDoc && !fileLink ? extractFirstHttpUrl(rawVal) : null;
 		const cellTicket = !schemaDoc && !fileLink && !cellUrl ? firstTicketForCell(column, rawVal) : undefined;
 		const totalRows = table().rows.length;
@@ -6856,7 +6860,7 @@ export function TableView(props: { path: string; group?: number }) {
 					{(col) => {
 						const summary = () => {
 							const colFilter = colFilters().get(col);
-							return colFilter ? describeColumnFilter(headerName(col) || `Column ${col + 1}`, colFilter, optionsForColumn(col)) : "";
+							return colFilter ? filterSaid(col, colFilter) : "";
 						};
 						return (
 							<span class="doc-status tone-active table-col-chip">
@@ -7417,7 +7421,7 @@ export function TableView(props: { path: string; group?: number }) {
 									const filterTip = () => {
 										const f = colFilters().get(col());
 										if (f && isColumnFilterActive(f)) {
-											return `${describeColumnFilter(name() || `Column ${col() + 1}`, f, optionsForColumn(col()))} — click to edit filter`;
+											return `${filterSaid(col(), f)} — click to edit filter`;
 										}
 										return `Filter ${name() || "this column"}`;
 									};
@@ -7699,7 +7703,10 @@ export function TableView(props: { path: string; group?: number }) {
 													return Boolean(findOpen() && m && m.row === index() && m.column === col());
 												};
 												const schemaDoc = () => schemaDocForCell(col(), value());
-												const fileLink = () => (!schemaDoc() ? fileLinkForCell(col(), value()) : null);
+												const fileLink = () => {
+													const found = schemaDoc() ? null : fileLinkForCell(col(), value(), index());
+													return found?.gone ? null : found;
+												};
 												const malformedPath = () => (!schemaDoc() && !fileLink() ? isMalformedFilePath(col(), value()) : false);
 												const cellTitle = () => {
 													if (emptyPrimaryKey()) return `Missing primary key in “${headerName(0) || "Column 1"}”`;

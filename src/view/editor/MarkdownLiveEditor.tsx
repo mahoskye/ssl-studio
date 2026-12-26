@@ -99,7 +99,7 @@ import {
 	type ImageLightboxInfo,
 } from "./cmLivePlugin";
 import { applyMarkdownFormatToTextarea, focusLiveWidgetAt, guardRenderedLinks, pressBecomes, type MermaidLightboxInfo } from "./cmLiveShared";
-import { copyMermaidAsPng, downloadMermaidBlob, mermaidLivePreviewTheme, renderMermaidSvgForExport } from "./cmMermaid";
+import { copyMermaidAsPng, mermaidFit, mermaidLivePreviewTheme, renderMermaidSvgForExport } from "./cmMermaid";
 import { cmMarkdownHighlight, cmStudioTheme } from "./cmTheme";
 import { buildFootnoteHoverPreview, buildHoverPreview, type HoverPreviewData } from "./hoverPreview";
 import { hydrateImagesInElement, rehydrateImages } from "./imageResolve";
@@ -291,7 +291,18 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	const [selBubble, setSelBubble] = createSignal<SelectionBubbleState | null>(null);
 	const [tableHud, setTableHud] = createSignal<ActiveTableHud | null>(null);
 	const [lightbox, setLightbox] = createSignal<(ImageLightboxInfo & { zoomFull?: boolean }) | null>(null);
-	const [mermaidBox, setMermaidBox] = createSignal<(MermaidLightboxInfo & { scale: number; x: number; y: number }) | null>(null);
+	const [mermaidBox, setMermaidBox] = createSignal<(MermaidLightboxInfo & { width: number; fit: number; scale: number; x: number; y: number }) | null>(null);
+	const zoomMermaid = (by: number) => setMermaidBox((c) => (c ? { ...c, scale: Math.max(Math.min(0.25, c.fit), Math.min(4, +(c.scale + by).toFixed(2))) } : null));
+	const mermaidAt = (at: "fit" | "size") => setMermaidBox((c) => (c ? { ...c, scale: at === "fit" ? c.fit : 1, x: 0, y: 0 } : null));
+	/** The window has another size: a drawing that was all in sight is again, and one that somebody has zoomed stays. */
+	const refitMermaid = () =>
+		setMermaidBox((c) => {
+			if (!c) return null;
+			const { fit } = mermaidFit(c.svg, window.innerWidth, window.innerHeight);
+			return c.scale === c.fit ? { ...c, fit, scale: fit, x: 0, y: 0 } : { ...c, fit };
+		});
+	window.addEventListener("resize", refitMermaid);
+	onCleanup(() => window.removeEventListener("resize", refitMermaid));
 	let mermaidPan: { startX: number; startY: number; origX: number; origY: number } | null = null;
 	/** Whether the pointer moved since it went down in the diagram viewer: the click that ends a pan follows no link. */
 	let mermaidDragged = false;
@@ -1727,7 +1738,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 						setSelBubble(null);
 						setHoverCard(null);
 						mermaidPan = null;
-						setMermaidBox({ ...info, scale: 1, x: 0, y: 0 });
+						const { width, fit } = mermaidFit(info.svg, window.innerWidth, window.innerHeight);
+						setMermaidBox({ ...info, width, fit, scale: fit, x: 0, y: 0 });
 					},
 					onResizeImage: resizeImageAt,
 					isYamlEditorOpen: () => markdownYamlEditorOpen(),
@@ -2545,17 +2557,17 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							if (e.ctrlKey || e.metaKey || e.altKey) return false;
 							if (e.key === "+" || e.key === "=") {
 								e.preventDefault();
-								setMermaidBox((c) => (c ? { ...c, scale: Math.min(4, +(c.scale + 0.25).toFixed(2)) } : null));
+								zoomMermaid(0.25);
 								return true;
 							}
 							if (e.key === "-" || e.key === "_") {
 								e.preventDefault();
-								setMermaidBox((c) => (c ? { ...c, scale: Math.max(0.25, +(c.scale - 0.25).toFixed(2)) } : null));
+								zoomMermaid(-0.25);
 								return true;
 							}
-							if (e.key === "0") {
+							if (e.key === "0" || e.key === "1") {
 								e.preventDefault();
-								setMermaidBox((c) => (c ? { ...c, scale: 1, x: 0, y: 0 } : null));
+								mermaidAt(e.key === "0" ? "fit" : "size");
 								return true;
 							}
 							if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") {
@@ -2571,13 +2583,15 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 					>
 						<div class="md-lightbox-bar">
 							<span class="md-lightbox-caption">Mermaid diagram</span>
-							<span class="md-lightbox-path">{Math.round(box().scale * 100)}% · scroll or +/- to zoom, drag or arrows to pan, 0 to reset</span>
+							<span class="md-lightbox-path" title="Scroll or +/- to zoom, drag or arrows to pan, 0 to fit, 1 for 100%">
+								{Math.round(box().scale * 100)}% · scroll or +/- to zoom, drag or arrows to pan, 0 to fit, 1 for 100%
+							</span>
 							<span class="spacer" />
 							<button
 								type="button"
 								class="md-lightbox-btn"
 								title="Zoom out (-)"
-								onClick={() => setMermaidBox((c) => (c ? { ...c, scale: Math.max(0.25, +(c.scale - 0.25).toFixed(2)) } : null))}
+								onClick={() => zoomMermaid(-0.25)}
 							>
 								<Icon name="zoom-out" />
 							</button>
@@ -2585,18 +2599,18 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 								type="button"
 								class="md-lightbox-btn"
 								title="Zoom in (+)"
-								onClick={() => setMermaidBox((c) => (c ? { ...c, scale: Math.min(4, +(c.scale + 0.25).toFixed(2)) } : null))}
+								onClick={() => zoomMermaid(0.25)}
 							>
 								<Icon name="zoom-in" />
 							</button>
 							<button
 								type="button"
 								class="md-lightbox-btn"
-								title="Reset zoom and pan (0)"
-								onClick={() => setMermaidBox((c) => (c ? { ...c, scale: 1, x: 0, y: 0 } : null))}
+								title="Show all of it (0)"
+								onClick={() => mermaidAt("fit")}
 							>
 								<Icon name="refresh" />
-								<span>Reset</span>
+								<span>Fit</span>
 							</button>
 							<button
 								type="button"
@@ -2617,14 +2631,14 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							<button
 								type="button"
 								class="md-lightbox-btn"
-								title="Download standalone SVG file"
+								title="Save it as an SVG file"
 								onClick={() =>
 									void (async () => {
 										const stem = baseName(props.path).replace(/\.(md|markdown)$/i, "");
 										const isDark = document.documentElement.dataset.editorTheme !== "light" && document.documentElement.dataset.theme !== "light";
 										const exportSvg = (await renderMermaidSvgForExport(box().code, isDark ? "dark" : "light")) || box().svg;
-										downloadMermaidBlob(new Blob([exportSvg], { type: "image/svg+xml;charset=utf-8" }), `${stem}-diagram.svg`);
-										notify(`Saved ${stem}-diagram.svg.`);
+										const { saveExportFile } = await import("../projectDocs");
+										await saveExportFile(joinPath(dirName(props.path), `${stem}-diagram.svg`), `${stem}-diagram.svg`, exportSvg, "image/svg+xml;charset=utf-8");
 									})()
 								}
 							>
@@ -2680,8 +2694,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							}}
 							onWheel={(e) => {
 								e.preventDefault();
-								const delta = e.deltaY < 0 ? 0.15 : -0.15;
-								setMermaidBox((c) => (c ? { ...c, scale: Math.max(0.25, Math.min(4, +(c.scale + delta).toFixed(2))) } : null));
+								zoomMermaid(e.deltaY < 0 ? 0.15 : -0.15);
 							}}
 							onPointerDown={(e) => {
 								if (e.button !== 0) return;
@@ -2717,7 +2730,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 						>
 							<div
 								class="md-mermaid-lightbox-canvas"
-								style={{ transform: `translate(${box().x}px, ${box().y}px) scale(${box().scale})` }}
+								style={{ width: `${box().width}px`, transform: `translate(${box().x}px, ${box().y}px) scale(${box().scale})` }}
 								innerHTML={box().svg}
 							/>
 						</div>

@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { defaultButton, DialogQueue, type Request } from "../src/view/dialogQueue";
 
 function queueWithScreen() {
@@ -35,6 +37,21 @@ describe("dialogs wait their turn", () => {
 		const cancelled = queue.ask("Name of the new plan");
 		queue.finish(queue.current!, null);
 		expect(await cancelled).toBeNull();
+	});
+
+	test("a prompt that is told why a text will not do keeps it in the box and says so", async () => {
+		const { queue } = queueWithScreen();
+		void queue.ask("Rename Days.ssl", "Days.ssl", { check: (name) => (name.includes("..") ? "outside" : "") });
+		expect(await queue.current!.check!("../x")).toBe("outside");
+		// The box itself is read from the source: it needs a page to stand in.
+		const box = readFileSync(join(import.meta.dir, "../src/view/dialogs.tsx"), "utf8");
+		const submit = box.slice(box.indexOf("const submit = async () => {"), box.indexOf("const finish = (button: string | null) => {"));
+		expect(submit).toContain("if (!why) return finish(enter);");
+		expect(submit).toContain("setProblem(why);");
+		expect(box).toContain('class="dialog-problem" role="alert"');
+		// An input whose value is asked for along with its other attributes gets it back whenever one of them changes.
+		expect(box).toContain("value={first}");
+		expect(box).not.toContain("value={request.");
 	});
 
 	test("an answer for a dialog that is not the open one is ignored", async () => {

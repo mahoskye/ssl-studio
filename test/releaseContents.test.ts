@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { docChecks } from "../src/shared/docChecks";
 import { assembleDeploymentManifestMarkdown, assembleDeploymentRunbook, evaluateTicketReadiness, readyWord } from "../src/shared/docExport";
 import type { DocFile, TicketGitCommit } from "../src/shared/protocol";
-import { calledOutside, changesDatabase, releaseContents, type TicketSource } from "../src/shared/releaseContents";
+import { calledOutside, callsToNothing, changesDatabase, releaseContents, type TicketSource } from "../src/shared/releaseContents";
 
 const FOLDERS = { code: "src", tests: "tests", docs: "docs" };
 let clock = 0;
@@ -246,5 +246,29 @@ describe("[REQ-21] what a release calls and does not hold", () => {
 		expect(removed.map((one) => one.ref)).toContain("src/Old.ssl");
 		expect(calledOutside(removed, [call("src/A.ssl", null, "Old")]).missing).toEqual([{ name: "Old", by: ["src/A.ssl"] }]);
 		expect(calledOutside(removed, [call("src/Old.ssl", "src/Far.ssl")]).unchanged).toEqual([]);
+	});
+
+	test("a call to a script that is gone from a category that is here leads nowhere; of a category of which nothing is here nothing is said", () => {
+		const files = ["src/Invoices/Ledger.ssl", "src/Invoices/Open.ds", "src/Orders/Desk.ssl", "docs/Reports/Notes.md"];
+		const lost = callsToNothing(
+			[
+				{ ...call("src/Orders/Desk.ssl", null, "Invoices.PriceCalc.PriceOf"), at: { path: "/ws/src/Orders/Desk.ssl", line: 12 } },
+				call("src/Invoices/Ledger.ssl", null, "invoices.pricecalc.NoPrice"),
+				call("src/Orders/Desk.ssl", null, "Invoices.Ledger.Gone"),
+				call("src/Orders/Desk.ssl", null, "System.Mail.Send"),
+				call("src/Orders/Desk.ssl", null, "Reports.Fax"),
+				call("src/Orders/Desk.ssl", null, "Plain"),
+				call("src/Orders/Desk.ssl", "src/Invoices/Ledger.ssl", "Invoices.Ledger"),
+				// The server led these two to a procedure of that name: in a script that has another name now, and in one whose folder has.
+				call("src/Orders/Late.ssl", "src/Invoices/Ledger.ssl", "Invoices.PriceCalc.Total"),
+				call("src/Orders/Late.ssl", "src/Desk/Slips.ssl", "Orders.Slips.Print"),
+			],
+			files,
+			"src",
+		);
+		expect(lost).toEqual([
+			{ name: "Invoices.Ledger.Gone", by: ["src/Orders/Desk.ssl"] },
+			{ name: "Invoices.PriceCalc", by: ["src/Orders/Desk.ssl", "src/Invoices/Ledger.ssl", "src/Orders/Late.ssl"], at: { path: "/ws/src/Orders/Desk.ssl", line: 12 } },
+		]);
 	});
 });

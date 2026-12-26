@@ -20,7 +20,7 @@ import {
 import { cp, open, rm, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { Entry, FileText, SearchHit } from "../shared/protocol";
+import type { Entry, FileText, SearchHit, SearchScan } from "../shared/protocol";
 import {
 	excerptForMatch,
 	matchesOn,
@@ -1171,9 +1171,10 @@ export class WorkspaceFiles {
 		options: SearchOptions,
 		open?: readonly OpenText[],
 		budget?: { deadline?: number; limit?: number; seenKeys?: Set<string>; folderName?: string; skipOpenScan?: boolean; skipDirKeys?: ReadonlySet<string> },
-	): Promise<{ hits: SearchHit[]; timedOut: boolean; marks?: Record<string, string> }> {
+	): Promise<SearchScan> {
 		const marks: Record<string, string> | undefined = open ? {} : undefined;
-		const answer = (hits: SearchHit[], timedOut: boolean) => (marks ? { hits, timedOut, marks } : { hits, timedOut });
+		let ignored = 0;
+		const answer = (hits: SearchHit[], timedOut: boolean): SearchScan => ({ hits, timedOut, ...(marks ? { marks } : {}), ...(ignored ? { ignored } : {}) });
 		if (!query) return answer([], false);
 		// A text too large to search is searched no more for being open than the file is on disk (`SEARCH_MAX_BYTES`).
 		const named = (open ?? []).filter((each) => typeof each?.path === "string");
@@ -1266,8 +1267,11 @@ export class WorkspaceFiles {
 						(relPathSet.has(foldPath(relPath)) || (folderPrefix !== "" && relPathSet.has(foldPath(prefixedRel)))));
 				if (!matched) continue;
 			}
-			if (gitignored && gitignored(relPath)) continue;
 			if (!filter(relPath, folderPrefix ? prefixedRel : undefined)) continue;
+			if (gitignored?.(relPath)) {
+				ignored++;
+				continue;
+			}
 			budget?.seenKeys?.add(key);
 			if (openKeys.size && openKeys.has(key)) continue;
 			let bytes: Uint8Array;

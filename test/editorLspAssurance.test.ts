@@ -427,6 +427,9 @@ setTimeout(() => process.exit(0), 20000);
 		expect(defaultExtensionForLanguage("ssl")).toBe(".ssl");
 		expect(defaultExtensionForLanguage("plaintext")).toBe(".ssl");
 		expect(defaultExtensionForLanguage(undefined)).toBe(".ssl");
+		// Text that begins as Markdown does is no script, unless its mode says so.
+		for (const text of ["# Minutes\n", "\n- [ ] one", "---\ntitle: x\n---\n"]) expect([defaultExtensionForLanguage("plaintext", text), defaultExtensionForLanguage("ssl", text)]).toEqual([".md", ".ssl"]);
+		for (const text of ["/* Due;\n", ":PROCEDURE X;", "#5", "-- a line"]) expect(defaultExtensionForLanguage("plaintext", text)).toBe(".ssl");
 		expect(defaultExtensionForLanguage("sql")).toBe(".sql");
 		expect(defaultExtensionForLanguage("pgsql")).toBe(".pgsql");
 		expect(defaultExtensionForLanguage("mysql")).toBe(".mysql");

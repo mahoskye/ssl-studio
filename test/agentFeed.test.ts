@@ -43,13 +43,32 @@ describe("the agent's conversation", () => {
 		expect(rows[1]!.kind === "looked" && rows[1]!.steps).toHaveLength(90);
 	});
 
-	test("what went wrong and what the agent writes in between are never folded, and part one stretch from the next", () => {
-		expect(shown([step("read", "Read a.ssl"), said("agent", "Now the tests."), step("read", "Read b.ssl"), said("note", "failed: no answer")])).toEqual([
-			"looked: Read a.ssl",
-			"agent: Now the tests.",
-			"looked: Read b.ssl",
-			"note: failed: no answer",
+	test("what went wrong and what the agent found out in between are never folded, and part one stretch from the next", () => {
+		const found = "Two of them call it:\n\n- `Orders.Desk`\n- `Orders.Mail`";
+		expect(shown([step("read", "Read a.ssl"), said("agent", found), step("read", "Read b.ssl"), said("note", "failed: no answer")])).toEqual(["looked: Read a.ssl", `agent: ${found}`, "looked: Read b.ssl", "note: failed: no answer"]);
+		const long = "The date is the machine's and not the lab's. ".repeat(8);
+		expect(shown([said("agent", long), step("read", "Read b.ssl")])).toEqual([`agent: ${long}`, "looked: Read b.ssl"]);
+	});
+
+	test("what the agent says on the way to its next step is a thought once it takes the step, and its answer is no such thing", () => {
+		const turn = [said("user", "Which are dead?"), said("agent", "I'll read them all."), step("read", "Read a.ssl"), said("agent", "Let me read more files."), step("read", "Read b.ssl")];
+		expect(shown([...turn, said("agent", "Let me read on.", { streaming: true })], true)).toEqual(["user: Which are dead?", "thought: I'll read them all. / Let me read more files.", "looked: Read 2 files", "agent: Let me read on."]);
+		expect(shown([...turn, said("agent", "None."), said("user", "And the data sources?"), step("read", "Read c.ds")])).toEqual([
+			"user: Which are dead?",
+			"thought: I'll read them all. / Let me read more files.",
+			"looked: Read 2 files",
+			"agent: None.",
+			"user: And the data sources?",
+			"looked: Read c.ds",
 		]);
+	});
+
+	test("the last words of a turn that is over stand, whatever it looked at after them", () => {
+		const turn = [said("user", "Is it right?"), said("agent", "Let me look."), step("read", "Read a.ssl"), said("agent", "Yes: the date is the order's."), step("check", "Checked a.ssl")];
+		expect(shown(turn)).toEqual(["user: Is it right?", "thought: Let me look.", "looked: Read a.ssl", "agent: Yes: the date is the order's.", "looked: Checked a.ssl"]);
+		// While it is out it may have more to say, and the turn before it is over all the same.
+		expect(shown(turn, true)).toEqual(["user: Is it right?", "thought: Let me look. / Yes: the date is the order's.", "looked: Read 1 file, checked 1 file"]);
+		expect(shown([...turn, said("user", "And b?"), step("read", "Read b.ssl")], true)).toContain("agent: Yes: the date is the order's.");
 	});
 
 	test("the thoughts of a reply stand above it, and thinking shows as such until the first word", () => {

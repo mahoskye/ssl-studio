@@ -10,7 +10,9 @@ export type ScriptIn = { path: string; bytes: number; procedures: ProcIn[]; /** 
 
 export type GraphNodeKind = "procedure" | "datasource" | "unresolved";
 export type GraphNode = { id: string; name: string; path: string; region?: string; line: number; kind?: GraphNodeKind };
-export type GraphEdge = { from: string; to: string; crossScript: boolean; sites: { path: string; line: number }[]; kind?: string; resolved?: boolean };
+/** `as` is what stands in the call, "Orders.Desk.Open": the server also finds a procedure by its name alone, in a script of another name. */
+export type CallSite = { path: string; line: number; as?: string };
+export type GraphEdge = { from: string; to: string; crossScript: boolean; sites: CallSite[]; kind?: string; resolved?: boolean };
 export type Graph = { scripts: ScriptIn[]; nodes: GraphNode[]; edges: GraphEdge[]; topLevel: string[] };
 
 export const procId = (path: string, name: string) => `${path}#${name}`;
@@ -202,7 +204,7 @@ export function fromCallGraph(input: CallGraphIn, toPath: (uri: string) => strin
 		// A call and a class relation between the same two are two edges: they say different things.
 		const key = `${from}→${to}→${relationOf(e.kind)}`;
 		const edge = edges.get(key) ?? { from, to, crossScript: scriptOf(from) !== scriptOf(to), sites: [], kind: e.kind, resolved: e.resolved };
-		if (e.location) edge.sites.push({ path: toPath(e.location.uri), line: e.location.range.start.line });
+		if (e.location) edge.sites.push({ path: toPath(e.location.uri), line: e.location.range.start.line, ...(e.target ? { as: e.target } : {}) });
 		edges.set(key, edge);
 	}
 	return { scripts: [...scriptsByPath.values()].sort((a, b) => a.path.localeCompare(b.path)), nodes, edges: [...edges.values()], topLevel: [...topLevel] };

@@ -1,6 +1,7 @@
 import { hasConflictMarks } from "../src/shared/gitStatus";
 import { describe, expect, test } from "bun:test";
-import { conflictFrom, conflictsIn, linesTaken } from "../src/shared/conflicts";
+import { conflictFrom, conflictsIn, linesTaken, takingEdits, type Side } from "../src/shared/conflicts";
+import { realModel } from "./realEditor";
 
 const merged = `:PROCEDURE Due;
 <<<<<<< HEAD
@@ -58,5 +59,49 @@ describe("what a merge left to settle", () => {
 		expect(conflictFrom(all, 9, true)!.start).toBe(2);
 		expect(conflictFrom(all, 1, true)!.start).toBe(9);
 		expect(conflictFrom([], 1)).toBeUndefined();
+	});
+});
+
+describe("a side in every place of a file at once, in the editor's own model", () => {
+	const list = [
+		"Test,Price",
+		"<<<<<<< HEAD",
+		"T-105,10.90",
+		"=======",
+		"T-105,10.70",
+		">>>>>>> side",
+		"T-106,12.00",
+		"<<<<<<< HEAD",
+		"T-122,14.30",
+		"T-123,11.30",
+		"=======",
+		">>>>>>> side",
+		"<<<<<<< HEAD",
+		"=======",
+		"T-214,61.30",
+		">>>>>>> side",
+	].join("\n");
+	const takeAll = (model: any, side: Side) => {
+		const lines = model.getLinesContent();
+		model.pushStackElement();
+		model.pushEditOperations([], takingEdits(lines, conflictsIn(lines).filter((each) => !each.unclear), side, "\n"), () => null);
+		model.pushStackElement();
+	};
+
+	test("[REQ-26] each place takes that side, what git put together stays, and one undo brings the places back", async () => {
+		const model = await realModel(list);
+		takeAll(model, "incoming");
+		expect(model.getValue()).toBe("Test,Price\nT-105,10.70\nT-106,12.00\nT-214,61.30");
+		model.undo();
+		expect(model.getValue()).toBe(list);
+		takeAll(model, "current");
+		expect(model.getValue()).toBe("Test,Price\nT-105,10.90\nT-106,12.00\nT-122,14.30\nT-123,11.30\n");
+	});
+
+	test("[REQ-26] a place that cannot be told apart is left to be settled by hand", async () => {
+		const unclear = "<<<<<<< HEAD\na\n=======\nb\n=======\nc\n>>>>>>> side\n";
+		const model = await realModel(`${unclear}<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> side\n`);
+		takeAll(model, "incoming");
+		expect(model.getValue()).toBe(`${unclear}y\n`);
 	});
 });

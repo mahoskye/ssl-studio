@@ -6,7 +6,7 @@ import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRe
 import { OS, shownPath } from "../shared/osWords";
 import { flush, snapshot } from "solid-js";
 import { DEFAULT_MATERIAL, isThemeMaterial, oklchThemeId, parseOklchThemeId, TONE_INFO, TONES } from "../shared/oklchTheme";
-import { ask, browseWorkspaceFile, choose, quickPick, type QuickPickOption } from "./dialogs";
+import { ask, browsePath, browseWorkspaceFile, choose, quickPick, type QuickPickOption } from "./dialogs";
 import { activeEditor, lastActiveMarkdownPath } from "./editor/EditorGroup";
 import { formatFenceInModel, formatNonSslModel, hadRecentFormatError, languageName } from "./editor/languages";
 import { pickLanguageMode } from "./editor/languagePicker";
@@ -17,7 +17,7 @@ import { activeLiveEditor, isInMarkdownTextEditor, saveMarkdownSyncAnchor } from
 import { linkWritten } from "../shared/docLinks";
 import { folderParts } from "../shared/docSections";
 import { canFormatNonSsl } from "../shared/format";
-import { docsExportCapabilities, isCatalog, registryTitle, toneOf } from "../shared/projectDocs";
+import { isCatalog, registryTitle, toneOf } from "../shared/projectDocs";
 import { generateMermaidErDiagram, parseCreateTables, type SqlTableDef } from "../shared/sqlSchema";
 import { textOrWhy, unreadFilesSaid, type UnreadFile } from "../shared/tablePower";
 import { workspaceTags } from "../shared/tags";
@@ -25,7 +25,7 @@ import { shouldTerminalAllowShellCommand } from "../shared/terminal";
 import { docsGoverningFile } from "../shared/workContext";
 import { headingWikiLinkForDoc } from "./editor/markdownHtml";
 import { runMonacoMarkdownAction } from "./editor/markdownKeys";
-import { backend, fileExists, inApp } from "./backend";
+import { backend, fileExists } from "./backend";
 import { linksTo } from "./linksTo";
 import { monaco } from "./editor/monaco";
 import { applyTextEdits } from "./lsp/edits";
@@ -67,7 +67,7 @@ import {
 	importLegacyDoc,
 	importTickets,
 	isArchivedTicket,
-	isExportTargetReadOnly,
+	canExportDocx,
 	linkDocumentToTicket,
 	linkNonTicketToTicket,
 	newKnowledge,
@@ -130,12 +130,16 @@ import {
 	notifyServerDown,
 	openFile,
 	openFolder,
+	openFolderAsked,
 	openLinePicker,
 	openNewWindow,
 	openToSide,
 	openWorkspaceFile,
+	openWorkspaceFileAsked,
 	previousTab,
 	primaryFolder,
+	READ_ONLY_HERE,
+	foldersToBrowse,
 	readOnlyFolderForPath,
 	recentFiles,
 	refreshRecentFolders,
@@ -527,8 +531,8 @@ const newCode = async (kind: Parameters<typeof newCodeFile>[0]) => {
 export const commands: Command[] = [
 	// Files and tabs
 	{ id: "new-window", label: "File: New Window", detail: "Open a new SSL Studio window", run: () => void openNewWindow() },
-	{ id: "open-folder", label: "Open folder…", run: () => void openFolderCommand() },
-	{ id: "open-workspace", label: "File: Open Workspace from File…", detail: "Open a .ssl-workspace or .code-workspace file", run: () => void openWorkspaceCommand() },
+	{ id: "open-folder", label: "Open folder…", run: () => void openFolderAsked() },
+	{ id: "open-workspace", label: "File: Open Workspace from File…", detail: "Open a .ssl-workspace or .code-workspace file", run: () => void openWorkspaceFileAsked() },
 	{ id: "add-workspace-folder", label: "Workspaces: Add Folder to Workspace…", detail: "Add another folder to the current workspace", run: () => void addWorkspaceFolderCommand() },
 	{ id: "remove-workspace-folder", label: "Workspaces: Remove Folder from Workspace…", detail: "Remove a folder from the current workspace without deleting files on disk", run: () => void removeWorkspaceFolderCommand() },
 	{ id: "save-workspace-as", label: "Workspaces: Save Workspace As…", detail: "Save the open folders, Primary/Read-Only flags, and workspace settings to a .ssl-workspace file", run: () => void saveWorkspaceAsCommand() },
@@ -553,6 +557,7 @@ export const commands: Command[] = [
 	{ id: "trash-file", label: `${OS.moveToBin}…`, detail: "The Explorer's file, or the open one", run: () => void explorerDelete() },
 	{ id: "reveal-in-file-manager", label: `Reveal in ${OS.fileManager}`, detail: "Highlight the Explorer's entry or active file in the system file manager", run: () => void explorerRevealInFileManager() },
 	{ id: "save", label: "Save", run: () => void save() },
+	{ id: "save-as", label: "Save as…", detail: "The open text under another name, or in another folder. The file it came from stays as it was saved last", run: () => void save(undefined, { as: true }) },
 	{ id: "save-all", label: "Save all", run: () => void saveAll() },
 	{ id: "revert", label: "Revert file", detail: "Back to what is on disk", run: () => { const p = activePathNow(); if (p) void revert(p); } },
 	{ id: "close", label: "Close tab", detail: "What is in front: the file, or the call graph or Settings before it", run: closeFront },
@@ -701,6 +706,8 @@ export const commands: Command[] = [
 	{ id: "git-unstage-selected", label: "Git: Unstage Selected Ranges", detail: "Take the selected lines of a staged change, or the one the cursor is in, out of the next commit", run: () => void stagePartCommand(true) },
 	{ id: "git-next-conflict", label: "Git: Next Conflict", detail: "Go to the next place in this file where a merge left both sides", run: () => void goToConflictCommand() },
 	{ id: "git-previous-conflict", label: "Git: Previous Conflict", detail: "Go to the one before", run: () => void goToConflictCommand(true) },
+	{ id: "git-accept-all-current", label: "Git: Accept All Current", detail: "In every conflict of this file, keep what is here", run: () => void acceptAllCommand("current") },
+	{ id: "git-accept-all-incoming", label: "Git: Accept All Incoming", detail: "In every conflict of this file, take what comes in", run: () => void acceptAllCommand("incoming") },
 	{ id: "git-fetch", label: "Git: Fetch", detail: "Ask the remote what is new, without changing any file", run: () => void gitRemoteForRepo("fetch") },
 	{ id: "git-pull", label: "Git: Pull", detail: "Bring in what the branch on the remote has", run: () => void gitRemoteForRepo("pull") },
 	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote", run: () => void gitRemoteForRepo("push") },
@@ -722,29 +729,15 @@ export const commands: Command[] = [
 		const startEpoch = workspaceResetEpoch();
 		const key = ticketAtHand();
 		const ticketDoc = key ? docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase()) : undefined;
-		const caps = docsExportCapabilities({
-			inApp,
-			primaryReadOnly: isPrimaryReadOnly(),
-			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-			exportTargetReadOnly: isExportTargetReadOnly(ticketDoc?.ticketFolder),
-		});
-		if (!caps.canExportTextOrHtml && !caps.canExportDocx) {
-			return notify(
-				isPrimaryReadOnly()
-					? "Cannot save Release Packet exports inside a read-only Primary folder."
-					: "Cannot save Release Packet exports inside a read-only export folder.",
-				"error",
-			);
-		}
 		if (!key) return notify("Open or activate a ticket first.");
 		if (!ticketDoc) return notify(`Ticket ${key} was not found.`, "error");
 		const fmt = await quickPick<"html" | "docx" | "markdown">({
 			title: `Export release packet for ${key}`,
 			placeholder: "Choose export format…",
 			items: [
-				...(caps.canExportTextOrHtml ? [{ label: "HTML (.html)", value: "html" as const, detail: "Standalone printable webpage", icon: "file" as const }] : []),
-				...(caps.canExportDocx ? [{ label: "Word (.docx)", value: "docx" as const, detail: "Microsoft Word document", icon: "file" as const }] : []),
-				...(caps.canExportTextOrHtml ? [{ label: "Markdown (.md)", value: "markdown" as const, detail: "Combined Markdown packet", icon: "file" as const }] : []),
+				{ label: "HTML (.html)", value: "html" as const, detail: "Standalone printable webpage", icon: "file" as const },
+				...(canExportDocx() ? [{ label: "Word (.docx)", value: "docx" as const, detail: "Microsoft Word document", icon: "file" as const }] : []),
+				{ label: "Markdown (.md)", value: "markdown" as const, detail: "Combined Markdown packet", icon: "file" as const },
 			],
 		});
 		if (!fmt || state.workspace?.root !== startRoot || workspaceKey(state.workspace) !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
@@ -756,30 +749,16 @@ export const commands: Command[] = [
 		const startEpoch = workspaceResetEpoch();
 		const key = ticketAtHand();
 		const ticketDoc = key ? docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase()) : undefined;
-		const caps = docsExportCapabilities({
-			inApp,
-			primaryReadOnly: isPrimaryReadOnly(),
-			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-			exportTargetReadOnly: isExportTargetReadOnly(ticketDoc?.ticketFolder),
-		});
-		if (!caps.canExportTextOrHtml && !caps.canExportDocx) {
-			return notify(
-				isPrimaryReadOnly()
-					? "Cannot save Deployment Manifest exports inside a read-only Primary folder."
-					: "Cannot save Deployment Manifest exports inside a read-only export folder.",
-				"error",
-			);
-		}
 		if (!key) return notify("Open or activate a ticket first.");
 		if (!ticketDoc) return notify(`Ticket ${key} was not found.`, "error");
 		const fmt = await quickPick<"markdown" | "docx" | "csv" | "html">({
 			title: `Export deployment manifest for ${key}`,
 			placeholder: "Choose export format…",
 			items: [
-				...(caps.canExportTextOrHtml ? [{ label: "Markdown (.md)", value: "markdown" as const, detail: "Transport runbook & checklist", icon: "file" as const }] : []),
-				...(caps.canExportDocx ? [{ label: "Word (.docx)", value: "docx" as const, detail: "Microsoft Word sign-off packet", icon: "file" as const }] : []),
-				...(caps.canExportTextOrHtml ? [{ label: "CSV (.csv)", value: "csv" as const, detail: "Tabular object transport sheet", icon: "table" as const }] : []),
-				...(caps.canExportTextOrHtml ? [{ label: "HTML (.html)", value: "html" as const, detail: "Standalone printable manifest", icon: "file" as const }] : []),
+				{ label: "Markdown (.md)", value: "markdown" as const, detail: "Transport runbook & checklist", icon: "file" as const },
+				...(canExportDocx() ? [{ label: "Word (.docx)", value: "docx" as const, detail: "Microsoft Word sign-off packet", icon: "file" as const }] : []),
+				{ label: "CSV (.csv)", value: "csv" as const, detail: "Tabular object transport sheet", icon: "table" as const },
+				{ label: "HTML (.html)", value: "html" as const, detail: "Standalone printable manifest", icon: "file" as const },
 			],
 		});
 		if (!fmt || state.workspace?.root !== startRoot || workspaceKey(state.workspace) !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
@@ -1598,19 +1577,6 @@ async function askCommand() {
 	showPanel("agent");
 	const ctx = currentAgentContext();
 	await askAbout(question, true, ctx.includeWork, { ticket: ctx.ticket, workOptions: ctx.workOptions });
-}
-
-async function openFolderCommand() {
-	if (inApp) return openFolder();
-	// A browser tab has no folder dialog: ask for a path instead.
-	const path = await ask("Folder to open (absolute path)", state.workspace?.root ?? "");
-	if (path) await openFolder(path);
-}
-
-async function openWorkspaceCommand() {
-	if (inApp) return openWorkspaceFile();
-	const path = await ask("Workspace file to open (.ssl-workspace or .code-workspace path)", state.workspace?.workspaceFile ?? "");
-	if (path) await openWorkspaceFile(path);
 }
 
 async function addWorkspaceFolderCommand() {
@@ -3218,12 +3184,13 @@ export async function gitFilesSinceCommand(explicitRepoRoot?: string, place?: Gi
 		if (!files.length) return;
 	}
 	let where = `changed-since-${picked.name.replace(/[^\w.-]+/g, "-")}.csv`;
+	let folder = target.root ?? state.workspace!.root;
 	let path: string;
 	for (;;) {
-		const said = (await ask("Save the list as (a path in the project)", where))?.trim();
-		if (!said || isStale()) return;
-		where = /\.(?:csv|tsv)$/i.test(said) ? said : `${said}.csv`;
-		path = canonical(isInsideWorkspace(where) ? where : joinPath(target.root ?? state.workspace!.root, ...where.split(/[\\/]/)));
+		const to = await browsePath({ title: "Save the list of files", mode: "save", dir: folder, name: where, endings: [".csv", ".tsv"], within: foldersToBrowse(), existing: "refuse", problem: (at) => (isPathReadOnly(at) ? READ_ONLY_HERE : "") });
+		if (!to || isStale()) return;
+		path = canonical(to.path);
+		[folder, where] = [dirName(path), baseName(path)];
 		try {
 			if (await createFileWithText(path, filesCsv(files))) break;
 			if (isStale()) return;
@@ -3283,6 +3250,14 @@ async function goToConflictCommand(back = false) {
 	const editor = activeEditor();
 	const { goToConflict } = await import("./editor/conflictMarks");
 	if (!editor || !goToConflict(editor, back)) notify("There is no conflict in this file.");
+}
+
+async function acceptAllCommand(side: "current" | "incoming") {
+	const path = activePath();
+	const { hasConflictMarks } = await import("../shared/gitStatus");
+	const model = path ? documents.get(path)?.model : undefined;
+	if (!path || !model || model.isDisposed() || !hasConflictMarks(model.getValue())) return notify("There is no conflict in this file.");
+	await (await import("./git")).takeEverywhere(path, side);
 }
 
 /** Stashes chosen files, those git does not follow yet among them. */
@@ -3441,15 +3416,15 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 								}]
 							: []),
 						...(entries[0]
-							? [{ label: "Bring back the latest stash", value: "pop" as const, detail: stashName(entries[0].message), icon: "discard" as const }]
+							? [{ label: "Bring back the latest stash", value: "pop" as const, detail: stashName(entries[0].message), keywords: "pop unstash", icon: "discard" as const }]
 							: []),
 					]
 				: []),
 			...(entries.length
-				? [{ label: `All stashes (${entries.length})…`, value: "list" as const, detail: "Bring one back, or copy what it says", icon: "list-flat" as const }]
+				? [{ label: `All stashes (${entries.length})…`, value: "list" as const, detail: targetReadOnly ? "Copy what one says" : "Bring one back, or drop it", keywords: "pop apply unstash", icon: "list-flat" as const }]
 				: []),
 		],
-		empty: "Nothing is stashed.",
+		empty: "No matching action.",
 	});
 	if (!action || isStale()) return;
 	if (action === "push" || action === "push-all") {
@@ -3491,7 +3466,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	}
 	const pickedRef = await quickPick<string>({
 		title: `${prefix}Stashes (${entries.length})`,
-		placeholder: "Select a stash entry to apply, pop, or copy…",
+		placeholder: "Select a stash entry to apply, pop, drop, or copy…",
 		items: entries.map((e) => ({
 			label: stashName(e.message),
 			value: e.ref,
@@ -3504,7 +3479,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	if (isStale()) return;
 	const entry = entries.find((e) => e.ref === pickedRef);
 	const summary = entry ? `${entry.ref}: ${entry.message}` : pickedRef;
-	const subAction = await quickPick<"apply" | "pop" | "copy">({
+	const subAction = await quickPick<"apply" | "pop" | "drop" | "copy">({
 		title: `${prefix}${pickedRef}`,
 		placeholder: entry?.message || "Choose an action for this stash entry…",
 		items: [
@@ -3522,6 +3497,12 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 							detail: "Restore this stash into the working tree and drop it if clean",
 							icon: "discard" as const,
 						},
+						{
+							label: `Drop ${pickedRef}…`,
+							value: "drop" as const,
+							detail: "Throw this stash away without bringing it back",
+							icon: "trash" as const,
+						},
 					]
 				: []),
 			{
@@ -3536,6 +3517,17 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	if (subAction === "copy") {
 		await copyText(summary, `Copied ${pickedRef}.`);
 		return;
+	}
+	if (subAction === "drop") {
+		const DROP = "Drop it";
+		const answer = await choose(`Drop the stash "${stashName(entry?.message ?? "")}"? What it holds is in no file and in no commit.`, [DROP], { danger: DROP });
+		if (answer !== DROP || isStale()) return;
+		const change = (what: "drop" | "store", said: string) =>
+			backend.gitStash(what, said, target.root, { id: entry?.id }).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+		const res = await change("drop", pickedRef);
+		if (isStale()) return;
+		const undo = { label: "Undo", run: () => void change("store", entry!.message).then((back) => notify(back.message, back.ok ? "info" : "error")) };
+		return notify(res.message, res.ok ? "info" : "error", res.ok ? undo : undefined);
 	}
 	if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot modify the Git stash in a read-only workspace folder.", "error");
 	if (isStale()) return;
@@ -3756,8 +3748,8 @@ export function installKeys() {
 			if (id === "toggle-markdown-mode" && !isMarkdown(activePath())) return;
 			// Ctrl+S inside Settings (JSON) or the Agent Customizations inline drawer saves that draft instead of the background code tab (REQ-06, REQ-17; N-4).
 			if (shouldLetLocalTextareaHandleSave(id, targetEl)) return;
-			// Ctrl+Alt+Enter inside Search or an editor's find box is Replace All rather than Follow Link.
-			if (id === "open-link" && targetEl?.closest('[data-panel="search"], .monaco-editor .find-widget')) return;
+			// Ctrl+Alt+Enter inside Search or an editor's find box, a document's and a table's too, is Replace All rather than Follow Link.
+			if (id === "open-link" && targetEl?.closest('[data-panel="search"], .monaco-editor .find-widget, .table-find-bar')) return;
 			// Alt+C/W/R/P inside Search, Monaco's find widget, or Terminal's find bar toggle match switches
 			// without letting MenuBar's Alt+R open the Run menu (ADR 0034, C3-8).
 			if (!id && shouldLetSearchHandleAltKey(e, Boolean(targetEl?.closest('[data-panel="search"], .monaco-editor .find-widget, .term-find-bar')))) return;

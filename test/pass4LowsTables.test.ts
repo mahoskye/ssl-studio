@@ -2,6 +2,7 @@
 // The backend reads no text over 20 MB (6bf5b41). What took a refused read for a missing file then wrote over the
 // file without asking, or took everything that came from it for gone.
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
+import { withBrowse } from "./browseStandIn";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
@@ -246,7 +247,7 @@ describe("B9-2: the table's export asks before it writes over a text file too la
 		const start = src.indexOf("export async function exportTableRowsToFile(");
 		const end = src.indexOf("export type OffsetTextEdit", start);
 		const fn = src.slice(start, end);
-		expect(fn).toContain("const exists = await fileExists(dest);");
+		expect(fn).toContain("const exists = !place.away && (await fileExists(dest));");
 		expect(fn).not.toContain("backend.read(");
 		expect(fn.indexOf("await fileExists(dest)")).toBeGreaterThan(-1);
 		expect(fn.indexOf("await fileExists(dest)")).toBeLessThan(fn.indexOf("Overwrite existing file"));
@@ -480,7 +481,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 let asked: string[] = [];
 let askHandler: (prompt: string, initial?: string) => string | null = () => null;
 let quickPickHandler: (options: { title?: string }) => unknown = () => null;
-mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrowse({
 	ask: async (prompt: string, initial?: string) => {
 		asked.push(prompt);
 		return askHandler(prompt, initial);
@@ -707,7 +708,7 @@ describe("B5-6: a new note from a template", () => {
 		source: "workspace" as const,
 		content: '# <% tp.file.title %>\n\nOwner: <% tp.system.prompt("Owner of the note") %>\n',
 	};
-	const answers = (target: string) => (prompt: string) => (prompt.startsWith("Title for new") ? "Big note" : prompt.startsWith("Where to save") ? target : "the lab");
+	const answers = (target: string) => (prompt: string) => (prompt.startsWith("Title for new") ? "Big note" : prompt === "Save the new note" ? target : "the lab");
 
 	test("a target too large to open is there: the template's own question is not asked, and nothing is made", async () => {
 		const root = workspace("note-big");
@@ -720,7 +721,7 @@ describe("B5-6: a new note from a template", () => {
 			askHandler = answers("docs/big-note.md");
 			await templater.newNoteFromTemplate(template);
 			// The owner was asked for, and only then did making the file fail with "already exists".
-			expect(asked).toEqual(["Title for new Probe", "Where to save the new note (path in workspace)"]);
+			expect(asked).toEqual(["Title for new Probe", "Save the new note"]);
 			expect(notices()).toContain("info: docs/big-note.md already exists — opened it instead.");
 			expect(notices().some((n) => n.includes("Could not create note from template"))).toBe(false);
 			expect(statSync(dest).size).toBe(BIG_BYTES);
@@ -737,7 +738,7 @@ describe("B5-6: a new note from a template", () => {
 			windowOn(root, backend);
 			askHandler = answers("docs/big-note.md");
 			await templater.newNoteFromTemplate(template);
-			expect(asked).toEqual(["Title for new Probe", "Where to save the new note (path in workspace)"]);
+			expect(asked).toEqual(["Title for new Probe", "Save the new note"]);
 			expect(notices()).toContain("info: docs/big-note.md already exists — opened it instead.");
 		} finally {
 			backend.dispose();
@@ -751,7 +752,7 @@ describe("B5-6: a new note from a template", () => {
 			windowOn(root, backend);
 			askHandler = answers("docs/notes/big-note");
 			await templater.newNoteFromTemplate(template);
-			expect(asked).toEqual(["Title for new Probe", "Where to save the new note (path in workspace)", "Owner of the note"]);
+			expect(asked).toEqual(["Title for new Probe", "Save the new note", "Owner of the note"]);
 			expect(readFileSync(join(root, "docs", "notes", "big-note.md"), "utf8")).toBe("# Big note\n\nOwner: the lab\n");
 			expect(notices().filter((n) => n.includes("already exists") || n.includes("Could not create"))).toEqual([]);
 		} finally {

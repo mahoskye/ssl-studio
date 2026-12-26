@@ -157,6 +157,8 @@ Append-only log of changes from the initial design.
 | `2026-12-25` | Explorer follows | No such setting | `explorerFollowsFile`, on: the tree opens to the file in front (ADR 0084). |
 | `2026-12-25` | Layout | Was a setting | Where the panels stand is no setting any more (ADR 0083). |
 | `2026-12-25` | Active ticket | In the project | Kept on this computer; it goes from a settings file that is written (ADR 0087). |
+| `2026-12-26` | Paths in settings | Typed only | Both project folders and the language server have a "Browse…" button (ADR 0092). |
+| `2026-12-26` | Settings opened | No keyboard | Its search box has the keyboard, as in VS Code; so has that of Customizations. |
 
 ---
 
