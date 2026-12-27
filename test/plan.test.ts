@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { addAfter, addBranch, addCall, addPlanTest, checkPlan, checkRefs, connect, duplicateNode, findingLine, hasManualLayout, insertOnEdge, isPlanPath, newPlan, nodeAtLine, nodeLines, parsePlan, planTestsOf, printPlan, removeEdge, removeNode, removePlanTest, renameGroup, resetPlanLayout, reverseEdge, setDecision, setEdgeLabel, setEdgeRoute, setGroup, setGroupOffset, setKind, setNodeOffset, setText, updatePlanTest, type Plan } from "../src/view/plan/model";
+import { addAfter, addBranch, addCall, addEnd, addPlanTest, canEnd, checkPlan, checkRefs, connect, duplicateNode, findingLine, hasManualLayout, insertOnEdge, isPlanPath, newPlan, nodeAtLine, nodeLines, parsePlan, planTestsOf, printPlan, removeEdge, removeNode, removePlanTest, renameGroup, resetPlanLayout, reverseEdge, setDecision, setEdgeLabel, setEdgeRoute, setGroup, setGroupOffset, setKind, setNodeOffset, setText, updatePlanTest, type Plan, toEnd } from "../src/view/plan/model";
 
 const sample = readFileSync(join(import.meta.dir, "../fixtures/workspace/design/Release.plan.json"), "utf8");
 const parsed = (text: string) => parsePlan(text).plan!;
@@ -63,6 +63,39 @@ describe("editing the chart", () => {
 		const two = addBranch(step, "n3")!.plan;
 		const three = addAfter(two, "n3").plan;
 		expect(three.edges.filter((e) => e.from === "n3").map((e) => e.label)).toEqual(["yes", "no", "option 3"]);
+	});
+	test("a process gets an end for each of its outcomes", () => {
+		// The new branch runs to the end that is there, and this one ends by itself.
+		const step = addAfter(newPlan("t"), "n1").plan;
+		const branched = addBranch(step, "n3")!.plan;
+		const own = addEnd(branched, "n4", "Refused")!;
+		expect(flow(own.plan)).toEqual(["n3>n2:yes", "n1>n3", "n3>n4:no", "n4>n5"]);
+		expect(own.plan.nodes.at(-1)).toEqual({ id: own.select!, kind: "end", text: "Refused" });
+		expect(codes(own.plan)).toEqual([]);
+		// Where the process goes on, or that end has no other way in, it is one more way out.
+		expect(flow(addEnd(step, "n3")!.plan)).toEqual(["n3>n2:yes", "n1>n3", "n3>n4:no"]);
+		expect(flow(addEnd(own.plan, "n3")!.plan)).toEqual(["n3>n2:yes", "n1>n3", "n3>n4:no", "n4>n5", "n3>n6:option 3"]);
+		expect(codes(addEnd(step, "n3")!.plan)).toEqual([]);
+		expect(addEnd(step, "n1")).toBeNull();
+		expect(addEnd(step, "n2")).toBeNull();
+		// Put on a way, that way ends there, and keeps its words.
+		const cut = insertOnEdge(branched, "n3", "n4", "end", "Refused")!.plan;
+		expect(flow(cut)).toEqual(["n3>n2:yes", "n1>n3", "n3>n5:no", "n4>n2"]);
+	});
+	test("a step that nothing comes after can become an end, and no other", () => {
+		const branched = addBranch(addAfter(newPlan("t"), "n1").plan, "n3")!.plan;
+		expect(["n1", "n2", "n3", "n4"].filter((id) => canEnd(branched, id))).toEqual(["n4"]);
+		const ended = toEnd(branched, "n4");
+		expect(flow(ended)).toEqual(["n3>n2:yes", "n1>n3", "n3>n4:no"]);
+		expect(ended.nodes.find((n) => n.id === "n4")!.kind).toBe("end");
+		expect(codes(ended)).toEqual([]);
+		expect(toEnd(branched, "n3")).toBe(branched);
+		// One that the process goes on from stays a step.
+		const two = addAfter(addAfter(newPlan("t"), "n1").plan, "n3").plan;
+		expect(["n3", "n4"].filter((id) => canEnd(two, id))).toEqual(["n4"]);
+		// The end behind it goes where nothing else leads there: it stood on its own then, and nobody could come to it.
+		const last = toEnd(two, "n4");
+		expect([flow(last), last.nodes.map((n) => `${n.id} ${n.kind}`), codes(last)]).toEqual([["n1>n3", "n3>n4"], ["n1 start", "n3 step", "n4 end"], []]);
 	});
 	test("a start, an end or a call cannot branch", () => {
 		const plan = addCall(newPlan("t"), "Helper", "n1").plan;

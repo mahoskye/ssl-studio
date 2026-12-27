@@ -22,7 +22,7 @@ import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemo
 import { CHANGED_BACK } from "./feed";
 import { passageReplaced } from "./logic";
 import { listener } from "./listener";
-import { theirLines } from "./theirLines";
+import { agentIsOut, placesIn, someOfAgent, stretches, theirLines, withTheirs } from "./theirLines";
 import { agent, budgetNow, editorStep, endTurn, safely, sameStretch, turnInEditors } from "./store";
 
 /** What one reading brings to a small model, in characters. A larger one has room for more (ADR 0073). */
@@ -33,13 +33,16 @@ const MAX_FINDINGS = 12;
 const MAX_NAMED = 12;
 
 /** A file the agent changed, until the person has kept or undone it. `before` is null for a file it made. `after` is how it left it. */
-export type AgentChange = { path: string; before: string | null; after: string; added: number; removed: number; /** The person typed in it between two edits of the agent. */ typed?: true; /** It is saved as it is made, so undoing it is saved too. Not so where the file had unsaved work in it. */ saved?: true; /** What the language server said of the file before the agent, as `problemKey` names it. */ had?: string[]; /** The session of opencode that changed it last. */ by?: string };
+export type AgentChange = { path: string; before: string | null; after: string; added: number; removed: number; /** The person has been at the agent's own lines between two of its edits: the two cannot be told apart. */ typed?: true; /** It is saved as it is made, so undoing it is saved too. Not so where the file had unsaved work in it. */ saved?: true; /** What the language server said of the file before the agent, as `problemKey` names it. */ had?: string[]; /** The session of opencode that changed it last. */ by?: string };
 export const [changes, setChanges] = createStore({ list: [] as AgentChange[] });
 /** The files the agent made, each as it left it: as long as nobody else has changed one, it may write it anew. */
 const made = new Map<string, string>();
 onWorkspaceFullReset(() => {
 	made.clear();
+	readSoFar.clear();
 	takenBack.clear();
+	notWritten.clear();
+	lastWritten.clear();
 	setChanges((s) => void (s.list = []));
 });
 
@@ -201,13 +204,28 @@ async function findingsSaid(path: string, text: string, before?: string, had?: r
 
 /** The marks on the lines that the agent changed, by file. They stay with their lines while the person types. */
 const marks = new Map<string, string[]>();
-export function mark(path: string, change?: Pick<AgentChange, "before">) {
+/** Where the agent's lines stand in a text that somebody may have gone on with since: what they wrote there is not among them. */
+function linesOfAgent({ before, after }: Pick<AgentChange, "before" | "after">, now: string): [number, number][] {
+	const left = linesOf(after);
+	const places = placesIn(left, linesOf(now));
+	const found: [number, number][] = [];
+	for (const [first, last] of changedRanges(linesOf(before ?? ""), left)) {
+		for (let line = first; line <= last; line++) {
+			const at = places[line] ?? -1;
+			if (at < 0) continue;
+			const open = found.at(-1);
+			if (open && open[1] === at - 1) open[1] = at;
+			else found.push([at, at]);
+		}
+	}
+	return found;
+}
+export function mark(path: string, change?: Pick<AgentChange, "before" | "after">) {
 	const model = documents.get(path)?.model;
 	if (!model || model.isDisposed()) return void marks.delete(path);
-	const ranges = change ? changedRanges(linesOf(change.before ?? ""), linesOf(model.getValue())) : [];
 	const ids = model.deltaDecorations(
 		marks.get(path) ?? [],
-		ranges.map(([first, last]) => ({
+		(change ? linesOfAgent(change, model.getValue()) : []).map(([first, last]) => ({
 			range: new monaco.Range(first + 1, 1, last + 1, 1),
 			options: { isWholeLine: true, className: "agent-changed-line", description: "changed by the agent" },
 		})),
@@ -216,14 +234,27 @@ export function mark(path: string, change?: Pick<AgentChange, "before">) {
 	else marks.delete(path);
 }
 
-function record(path: string, before: string | null, after: string, found = before, saved = false, problems?: string[]) {
+/** Notes what the agent has made of a file. Gives the text before it, in which what the person wrote since is now as well. */
+function record(path: string, before: string | null, after: string, found = before, saved = false, problems?: string[]): string | null {
 	if (before === null || made.has(path)) made.set(path, after);
 	// Changed again since it was undone: it is not as it was any more.
 	takenBack.delete(path);
 	const by = listening?.session;
+	let was = before;
 	setChanges((s) => {
 		const had = s.list.find((c) => c.path === path);
-		if (had && found !== null && plain(found) !== plain(had.after)) had.typed = true;
+		// What the person typed since the last edit is not the agent's: it goes into the text before it as well (ADR 0106).
+		if (had && found !== null && plain(found) !== plain(had.after)) {
+			const theirs = had.before === null || had.typed ? null : withTheirs(had.before, had.after, found);
+			if (theirs !== null) had.before = theirs;
+			// Stashed, or taken out by hand: what was there before is gone as well, and the agent begins anew.
+			else if (had.before !== null && (plain(found) === plain(had.before) || agentIsOut(had.before, had.after, found))) {
+				had.before = found;
+				delete had.typed;
+				if (!diskHasOf(path, had)) delete had.saved, lastWritten.delete(path);
+			} else had.typed = true;
+		}
+		if (had) was = had.before;
 		if (had) Object.assign(had, { after, ...(by ? { by } : {}), ...(saved ? { saved: true } : {}), ...lineCounts(had.before ?? "", after) });
 		else s.list.push({ path, before, after, ...(by ? { by } : {}), ...(saved ? { saved: true as const } : {}), ...(problems ? { had: problems } : {}), ...lineCounts(before ?? "", after) });
 		// Changed and changed back: there is nothing left to keep.
@@ -231,8 +262,26 @@ function record(path: string, before: string | null, after: string, found = befo
 	});
 	flush();
 	store();
-	mark(path, { before });
+	mark(path, snapshot(changes).list.find((c) => c.path === path));
+	return was;
 }
+
+/** The agent's text of a file as it was last written to the disk, and the one before the agent then. */
+const lastWritten = new Map<string, { before: string; after: string }>();
+/** Whether the disk has something of the agent's change, where the editor has it no more or has it otherwise. */
+const diskHasOf = (path: string, change: { before: string | null; after: string }) => {
+	const [disk, last] = [documents.get(path)?.savedText, lastWritten.get(path)];
+	return disk !== undefined && (someOfAgent(change.before ?? "", change.after, disk) || (last !== undefined && someOfAgent(last.before, last.after, disk)));
+};
+/** The saves of the agent's that are under way, by file. */
+const saving = new Map<string, Promise<unknown>>();
+/** Texts of the agent's that could not be saved, by file, and what the disk had. An editor that still has one holds nothing of the person's. */
+const notWritten = new Map<string, { text: string; disk: string }>();
+/** Whether a file holds something that the person has typed and not saved. */
+const unsavedOfTheirs = (path: string, now: string) => {
+	const own = notWritten.get(path);
+	return Boolean(snapshot(state).dirty[path]) && !(own?.text === plain(now) && own.disk === documents.get(path)?.savedText);
+};
 
 /**
  * Puts a text of the agent's in the file's editor and saves it, so that a command in the terminal, Git and everything
@@ -242,25 +291,37 @@ function record(path: string, before: string | null, after: string, found = befo
  */
 async function putIn(path: string, text: string, now: string, problems?: string[]): Promise<{ after: string; why?: string } | null> {
 	const had = snapshot(changes).list.find((c) => c.path === path);
-	const unsaved = Boolean(snapshot(state).dirty[path]);
-	// Unsaved because an earlier save of the agent's own failed, and nobody has typed since.
-	const own = Boolean(had?.saved && !had.typed && plain(now) === plain(had.after));
-	const saves = !unsaved || own;
+	const saves = !unsavedOfTheirs(path, now);
 	if (saves && !had?.saved) await backend.historyKeep(path, undefined, "save").catch(() => {});
 	const doc = documents.get(path);
 	if (!doc || doc.model.isDisposed() || doc.model.getValue() !== now) return null;
 	if (!applyText(path, text)) return null;
 	const after = doc.model.getValue();
-	const before = had ? had.before : now;
-	record(path, before, after, now, saves, problems);
-	if (!saves) return { after, why: "it has changes of the user's that are not saved" };
+	notWritten.delete(path);
+	const before = record(path, had ? had.before : now, after, now, false, problems);
+	if (!saves) return { after, why: UNSAVED };
 	let why = "";
-	if (!(await save(path, { passing: true, unasked: (because) => void (why = because) }))) return { after, why: why || "the save failed" };
-	// "Format on save" may have had a hand in it. What the person typed meanwhile is not in what was saved.
-	if (plain(doc.savedText) === plain(after)) return { after };
-	record(path, before, doc.savedText, after, true);
-	return { after: doc.savedText };
+	// "Format on save" may have a hand in it. What the person types meanwhile is neither saved nor taken for the agent's.
+	let written = after;
+	const disk = doc.savedText;
+	// The file may get another name while it is being saved, and its change may be kept.
+	let at = path;
+	const follow = (rename: (path: string) => string) => void (at = rename(at));
+	const listed = () => snapshot(changes).list.some((c) => c.path === at);
+	const asked = listed();
+	pathChanges.renamed.add(follow);
+	const underWay = save(path, { passing: true, untouched: true, writes: (text) => void (written = text), unasked: (because) => void (why = because) });
+	saving.set(path, underWay);
+	const saved = await underWay.finally(() => (saving.delete(path), pathChanges.renamed.delete(follow)));
+	if (!saved) notWritten.set(at, { text: plain(written), disk });
+	// Kept while it was being saved: it is not asked about again.
+	const kept = asked && !listed();
+	if (kept) versionKept(at);
+	else if (saved) lastWritten.set(at, { before: before ?? "", after: written });
+	if (!kept && (saved || plain(written) !== plain(after))) record(at, before, written, after, Boolean(saved));
+	return { after: written, ...(saved ? {} : { why: why || "the save failed" }) };
 }
+const UNSAVED = "it has changes of the user's that are not saved";
 
 const countsSaid = ({ added, removed }: { added: number; removed: number }) => `+${added} −${removed}`;
 
@@ -306,8 +367,62 @@ let hand = theirLines();
  */
 export function newTurn() {
 	hand = theirLines();
+	readSoFar.clear();
 	for (const [path, { binary, model }] of documents) if (!binary && !model.isDisposed()) hand.left(path, model.getValue());
 }
+/** Which lines of a file the agent has read, and of which text: one it knows the whole of it may write anew (ADR 0107). */
+const readSoFar = new Map<string, { text: string; lines: Set<number> }>();
+const LOST_SHOWN = 12;
+const linesIn = (text: string) => plain(text).replace(/\n$/, "").split("\n").length;
+function hasRead(path: string, text: string, from: number, until: number) {
+	const had = readSoFar.get(path);
+	const now = had?.text === plain(text) ? had : { text: plain(text), lines: new Set<number>() };
+	for (let line = from; line < until; line++) now.lines.add(line);
+	readSoFar.set(path, now);
+}
+/** Which lines it knows once a text is another one: what it put there itself, and of what a save laid out anew only what it knew before. */
+function knownOn(known: ReadonlySet<number>, before: string, after: string, byAgent: boolean): Set<number> {
+	const [was, is] = [linesOf(before), linesOf(after)];
+	const unknown = new Set<number>();
+	placesIn(was, is).forEach((place, at) => void (place >= 0 && !known.has(at + 1) && unknown.add(place + 1)));
+	for (const { at, gone, to, came } of byAgent ? [] : stretches(was, is)) {
+		if (was.slice(at, at + gone).every((_, i) => known.has(at + i + 1))) continue;
+		for (let line = 1; line <= came; line++) unknown.add(to + line);
+	}
+	return new Set(is.flatMap((_, at) => (unknown.has(at + 1) ? [] : [at + 1])));
+}
+/** Which lines of a text written anew are nowhere in the new one: one that only moved is not lost. */
+function lostSaid(before: string, after: string): string {
+	const left = new Map<string, number>();
+	for (const line of plain(after).split("\n")) left.set(line.trim(), (left.get(line.trim()) ?? 0) + 1);
+	const lost = plain(before).split("\n").map((line) => line.trim()).filter((line) => {
+		const had = left.get(line) ?? 0;
+		left.set(line, had - 1);
+		return line && had < 1;
+	});
+	if (!lost.length) return "Written anew: every line it had is still in it.";
+	return `Written anew. ${lost.length} ${lost.length === 1 ? "line" : "lines"} it had ${lost.length === 1 ? "is" : "are"} not in it any more:\n${lost.slice(0, LOST_SHOWN).map((line) => `- ${line.slice(0, 160)}`).join("\n")}${lost.length > LOST_SHOWN ? `\n- and ${lost.length - LOST_SHOWN} more` : ""}\nIf one of them should have stayed, put it back with edit.`;
+}
+/** What of a text the agent has not read, for it to read all of that at once. Nothing where it knows it all. */
+function unreadSaid(path: string, text: string): string {
+	if (!text.trim()) return "";
+	const known = readSoFar.get(path);
+	if (known?.text !== plain(text)) return "read the whole of it first: you have not read it as it is now";
+	const lines = plain(text).split("\n");
+	const missing: [number, number][] = [];
+	for (let line = 1; line <= linesIn(text); line++) {
+		if (known.lines.has(line)) continue;
+		// No reading shows it to its end.
+		if (lines[line - 1]!.length > room(READ_CHARS, budgetNow())) return `you would have to know all of it, and line ${line} is too long to be shown to you: change this file with edit`;
+		if (missing.at(-1)?.[1] === line - 1) missing.at(-1)![1] = line;
+		else missing.push([line, line]);
+	}
+	if (!missing.length) return "";
+	const said = missing.slice(0, MAX_NAMED).map(([first, last]) => (first === last ? `${first}` : `${first}-${last}`));
+	return `read the whole of it first: you have not read ${missing.length === 1 && missing[0]![0] === missing[0]![1] ? "line" : "lines"} ${said.join(", ")}${missing.length > said.length ? ` and ${missing.length - said.length} more places` : ""}`;
+}
+/** A text that went along with the question: the agent is told that it need not read it, so it counts as read. */
+export const wentAlong = (path: string, text: string) => hasRead(path, text, 1, linesIn(text) + 1);
 /** Why a file that the person took away or renamed in this turn is not to be had by its old name. */
 const goneSaid = (path: string, rel: string) => {
 	const to = hand.nameNow(path);
@@ -332,10 +447,15 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 		const [{ hits, timedOut }, files] = await Promise.all([backend.searchScan(sought, {}, unsaved), filesOfProject()]);
 		// A file is looked for by its name as well: told that nothing has it, a model doubts the file it has just made.
 		const named = files.filter((rel) => rel.toLowerCase().includes(sought.replace(/\\/g, "/").toLowerCase()));
-		const shown = hits.flatMap((hit) => {
+		// A line that has it more than once is one line of the answer: a row of test data came twice and three times. Of a
+		// long one each hit brings another piece, so it goes by the line's number.
+		const byLine = new Map<string, string>();
+		for (const hit of hits) {
 			const file = fileNamed(hit.path);
-			return typeof file === "string" ? [] : [`${file.rel}:${hit.line}: ${hit.text.trim().slice(0, 200)}`];
-		});
+			const at = typeof file === "string" ? "" : `${file.rel}:${hit.line}`;
+			if (at && !byLine.has(at)) byLine.set(at, `${at}: ${hit.text.trim().slice(0, 200)}`);
+		}
+		const shown = [...byLine.values()];
 		editorStep(`Looked for “${sought.slice(0, 60)}”: ${shown.length} ${shown.length === 1 ? "line" : "lines"}`, "search");
 		return { text: [...(named.length ? [`Files with that name: ${named.slice(0, MAX_NAMED).join(", ")}${named.length > MAX_NAMED ? ` and ${named.length - MAX_NAMED} more` : ""}`] : []), ...(shown.length ? shown.slice(0, MAX_HITS) : [named.length ? "No file has it in its text." : "Nothing in the project has it. If it is a part of SSL itself, look it up with editor_reference."]), ...(shown.length > MAX_HITS ? [`and ${shown.length - MAX_HITS} more lines`] : []), ...(timedOut ? ["The search ran out of time: there may be more."] : [])].join("\n") };
 	}
@@ -350,6 +470,8 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 	if (typeof file === "string") return failed(file);
 	const path = await spelled(file.path);
 	const rel = relativeInWorkspace(path).replace(/\\/g, "/");
+	// A cell of a table that is being typed in belongs to the row it is in now.
+	if ((name === "edit" || name === "create") && documents.has(path)) commitPendingEdits();
 	if (name === "create") {
 		if (typeof args.text !== "string" || !args.text.trim()) return failed("Give the whole text of the file.");
 		if (isPathReadOnly(path)) return failed(`${rel} is in a folder that is read-only here.`);
@@ -359,11 +481,17 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 			const draft = made.get(path) ?? snapshot(changes).list.find((c) => c.path === path && c.before === null)?.after;
 			const now = await textOf(path);
 			if (now !== null) hand.found(path, now);
-			if (draft === undefined || now === null || plain(now) !== plain(draft)) return failed(`${rel} is there already. Read it, and change it with edit.`);
+			const own = draft !== undefined && now !== null && plain(now) === plain(draft);
+			if (now === null) return failed(`${rel} is there already, and is not a text.`);
+			// Somebody else's: written anew only by who knows what stands in it.
+			const missing = own ? "" : unreadSaid(path, now);
+			if (missing) return failed(`${rel} is there already. To change a part of it, use edit. To write it anew, ${missing}.`);
 			if (plain(now) === text) return failed(`${rel} has that text already.`);
 			const theirs = hand.refusal(path, text);
 			if (theirs) return failed(theirs);
-			return changeTo(path, rel, now, now.includes("\r\n") ? text.replace(/\n/g, "\r\n") : text, wanted, null);
+			const anew = await changeTo(path, rel, now, now.includes("\r\n") ? text.replace(/\n/g, "\r\n") : text, wanted, ...(own ? ([null] as const) : []));
+			if (own || anew.failed) return anew;
+			return { text: `${anew.text}\n${lostSaid(now, (await textOf(path)) ?? text)}` };
 		}
 		const gone = goneSaid(path, rel);
 		if (gone) return failed(`${gone} It was not made again. If what was asked for cannot be done so, say that in your answer.`);
@@ -371,6 +499,8 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 		if (!(await createFileWithText(path, text))) return failed(`${rel} was not created.`);
 		void scriptsCameTo(path, path, "file");
 		setState((s) => void (s.treeVersion += 1));
+		// One of the name that the person has taken away meanwhile was another file: it is not what this one goes back to.
+		letGo(path);
 		await openFile(path, { keep: true, ...(typing() ? { behind: true } : { quiet: true }) });
 		record(path, null, text, null, true, []);
 		hand.left(path, text);
@@ -379,8 +509,6 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 		if (id !== undefined) changing.set(rel, { id, from: null });
 		return { text: `Created ${rel}.\n${await findingsSaid(path, text)}`.trim() };
 	}
-	// A cell of a table that is being typed in belongs to the row it is in now.
-	if (name === "edit" && documents.has(path)) commitPendingEdits();
 	const text = await textOf(path);
 	if (text === null) return failed(goneSaid(path, rel) || (await whatIsThere(rel)));
 	hand.found(path, text);
@@ -391,18 +519,25 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 	if (name === "read") {
 		const lines = plain(text).split("\n");
 		if (text && Number(args.from) > lines.length) return failed(`${rel} has ${lines.length} lines.`);
+		if (Number(args.to) >= 1 && Number(args.from) > Number(args.to)) return failed(`There is nothing from line ${args.from} to ${args.to}: from is the first line to read, to the last.`);
 		const [from, to] = [Math.max(1, Math.trunc(Number(args.from)) || 1), Math.min(lines.length, Math.trunc(Number(args.to)) || lines.length)];
 		const most = room(READ_CHARS, budgetNow());
 		const out: string[] = [];
 		let used = 0;
 		let at = from;
+		// A line longer than a whole part is not shown to its end, and has not been read.
+		let cut = 0;
 		for (; at <= to && used < most; at++) {
 			const line = lines[at - 1]!;
 			const left = most - used;
+			// One that does not fit any more begins the next part: shown by half, it would have to be read again.
+			if (line.length > left && at > from) break;
+			if (line.length > left) cut = at;
 			out.push(`${at}\t${line.length > left ? `${line.slice(0, left)} (the rest of this line is not shown)` : line}`);
 			used += line.length + 8;
 		}
 		if (at <= to) out.push(`(lines ${at} to ${to} are not shown: read them with from ${at})`);
+		hasRead(path, text, from, cut || at);
 		editorStep(`Read ${short(rel)}${from > 1 || at <= lines.length ? `, lines ${from}-${at - 1}` : ""}`, "read");
 		const theirs = hand.said(path);
 		return { text: (out.join("\n") || "The file is empty.") + (theirs && `\n\n${theirs}`) };
@@ -421,13 +556,16 @@ async function changeTo(path: string, rel: string, now: string, next: string, wa
 	const doc = documents.get(path);
 	if (!doc || doc.model.isDisposed()) return failed(`${rel} could not be opened in an editor, so it was not changed.`);
 	if (doc.model.getValue() !== now) return failed(`${rel} was changed by the user just now. Read it again.`);
-	const known = snapshot(changes).list.find((c) => c.path === path);
-	const before = known?.before;
-	const problems = known ? known.had : (await findingsIn(path))?.map(problemKey);
+	const listed = snapshot(changes).list.find((c) => c.path === path);
+	const before = listed?.before;
+	const problems = listed ? listed.had : (await findingsIn(path))?.map(problemKey);
 	// Stop may have come while the file was opened or looked at: nothing is changed after it.
 	if (!wanted()) return failed(STOPPED);
+	const known = readSoFar.get(path);
 	const put = await putIn(path, next, now, problems);
 	if (!put) return failed(`${rel} could not be changed. Read it again.`);
+	// What it changed itself it knows as well, and of the rest what it knew before.
+	if (known?.text === plain(now)) readSoFar.set(path, { text: plain(put.after), lines: knownOn(knownOn(known.lines, now, next, true), next, put.after, false) });
 	stepOn(rel, now, put.after);
 	hand.left(path, put.after);
 	// All that is wrong in a file the agent made is its own: nothing of it was there before.
@@ -469,9 +607,13 @@ export async function agentDoneWith(files: readonly string[]): Promise<boolean> 
 	return (await choose(`The agent is still at work and may change ${namesSaid(open)} again. Commit ${open.length === 1 ? "it as it is" : "them as they are"}?`, [NOW])) === NOW;
 }
 
+/** The file as it is gets its version in local history. */
+const versionKept = (path: string) => void backend.historyKeep(path, undefined, "save").then(() => historyChanged.fire(path), () => {});
+
 const letGo = (path: string) => {
 	// There is nothing left to compare.
 	if (currentReviewSync()?.title === comparison(path)) closeReview();
+	lastWritten.delete(path);
 	setChanges((s) => void (s.list = s.list.filter((c) => c.path !== path)));
 	flush();
 	store();
@@ -481,7 +623,7 @@ const letGo = (path: string) => {
 /** The change stays, and is no longer asked about. What was saved on the way has its version in local history from here. */
 export function keepChanges(paths = snapshot(changes).list.map((c) => c.path)) {
 	for (const path of paths) {
-		if (snapshot(changes).list.find((c) => c.path === path)?.saved) void backend.historyKeep(path, undefined, "save").then(() => historyChanged.fire(path), () => {});
+		if (snapshot(changes).list.find((c) => c.path === path)?.saved) versionKept(path);
 		letGo(path);
 	}
 }
@@ -489,7 +631,10 @@ export function keepChanges(paths = snapshot(changes).list.map((c) => c.path)) {
 pathChanges.renamed.add((rename) => {
 	hand.moved(rename);
 	for (const [path, session] of [...takenBack]) if (rename(path) !== path) takenBack.delete(path), takenBack.set(rename(path), session);
-	for (const [path, text] of [...made]) if (rename(path) !== path) made.delete(path), made.set(rename(path), text);
+	const follow = <T>(known: Map<string, T>) => {
+		for (const [path, what] of [...known]) if (rename(path) !== path) known.delete(path), known.set(rename(path), what);
+	};
+	follow(made), follow(notWritten), follow(lastWritten), follow(readSoFar);
 	const { list } = snapshot(changes);
 	if (!list.some((c) => rename(c.path) !== c.path)) return;
 	for (const [path, ids] of [...marks]) if (rename(path) !== path) marks.delete(path), marks.set(rename(path), ids);
@@ -518,8 +663,15 @@ export function takenBackIn(session: string | null): { files: string[]; told: ()
 /** Puts files back as they were before the agent. What the person has typed there since goes too, so that is asked. */
 export async function undoChanges(paths = snapshot(changes).list.map((c) => c.path)) {
 	const back: string[] = [];
+	const rid: string[] = [];
 	const gone: string[] = [];
+	/** What the disk still has of the agent's: a file with unsaved work of the person's in it, or one that could not be saved. */
+	const unsaved: string[] = [];
+	const onDisk = (path: string, change: AgentChange) => Boolean(snapshot(state).dirty[path]) && diskHasOf(path, change);
+	const NOT_SAVED = "is not saved: the file on the disk still has the agent's change";
 	const undo = async (path: string) => {
+		// Until it is written it cannot be told what the disk has.
+		await saving.get(path)?.catch(() => {});
 		const change = snapshot(changes).list.find((c) => c.path === path);
 		if (!change) return;
 		if (documents.has(path)) commitPendingEdits();
@@ -528,11 +680,26 @@ export async function undoChanges(paths = snapshot(changes).list.map((c) => c.pa
 			notify(`${baseName(path)} is not there any more, so there is nothing to undo.`);
 			return letGo(path);
 		}
-		if (change.typed || plain(now) !== plain(change.after)) {
+		// Stashed or discarded meanwhile, say.
+		if (change.before !== null && plain(now) === plain(change.before)) {
+			notify(`${baseName(path)} is as before the agent already${onDisk(path, change) ? `, and ${NOT_SAVED}` : ""}.`);
+			return letGo(path);
+		}
+		// What the person typed beside the agent's lines stays. Where the two cannot be told apart, all of it goes or nothing.
+		const apart = change.before === null || change.typed ? null : withTheirs(change.before, change.after, now);
+		// A stash took it out, and with it what the person had saved beside it: nothing of that is put back.
+		if (apart === null && change.before !== null && agentIsOut(change.before, change.after, now)) {
+			notify(`The agent's change is not in ${baseName(path)} any more, so there is nothing to undo.${onDisk(path, change) ? ` ${baseName(path)} ${NOT_SAVED}.` : ""}`);
+			return letGo(path);
+		}
+		const without = apart ?? change.before;
+		// What the person has not saved yet they save themselves.
+		const theirs = unsavedOfTheirs(path, now);
+		if (apart === null && (change.typed || plain(now) !== plain(change.after))) {
 			const anyway = change.before === null ? OS.moveToBin : "Undo all of it";
 			if ((await choose(`${baseName(path)} was changed after the agent's edit. Undoing takes those changes away too.`, [anyway], { danger: anyway })) !== anyway) return;
 		}
-		if (change.before === null) {
+		if (without === null) {
 			await backend.trash(path);
 			made.delete(path);
 			// Nothing of it is to be kept, saved or not.
@@ -543,22 +710,24 @@ export async function undoChanges(paths = snapshot(changes).list.map((c) => c.pa
 			setState((s) => void (s.treeVersion += 1));
 		} else {
 			if (!documents.has(path)) await openFile(path, { keep: true, behind: true });
-			if (!applyText(path, change.before)) {
+			if (!applyText(path, without)) {
 				notify(`${baseName(path)} could not be put back: it is not open in an editor.`, "error");
 				return;
 			}
-			// The file has the agent's change, so it gets the way back too. What was not saved is told of by the save.
-			if (change.saved) await save(path, { format: false });
+			// The file has the agent's change, so it gets the way back too.
+			if (!theirs) await save(path, { format: false, untouched: true });
+			if (onDisk(path, change)) unsaved.push(path);
+			notWritten.delete(path);
 		}
 		letGo(path);
-		(change.before === null ? gone : back).push(path);
+		(change.before === null ? gone : without !== null && plain(without) !== plain(change.before) ? rid : back).push(path);
 		if (change.by) takenBack.set(path, { session: change.by });
 	};
 	// One that cannot be undone keeps none of the others from it, nor from being said.
 	for (const path of paths) await undo(path).catch((e) => notify(`${baseName(path)} was not undone: ${String(e?.message ?? e)}`, "error"));
-	if (!back.length && !gone.length) return;
-	const said = [back.length ? `${namesSaid(back)} ${back.length === 1 ? "is" : "are"} as before the agent` : "", gone.length ? `${namesSaid(gone)} ${gone.length === 1 ? "is" : "are"} gone again` : ""];
-	notify(`${said.filter(Boolean).join(", and ")}.`);
+	if (!back.length && !rid.length && !gone.length) return;
+	const said = [back.length ? `${namesSaid(back)} ${back.length === 1 ? "is" : "are"} as before the agent` : "", rid.length ? `The agent's change is out of ${namesSaid(rid)}, and what you typed there stays` : "", gone.length ? `${namesSaid(gone)} ${gone.length === 1 ? "is" : "are"} gone again` : "", unsaved.length ? `${namesSaid(unsaved)} ${unsaved.length === 1 ? NOT_SAVED : "are not saved: the files on the disk still have the agent's change"}` : ""];
+	notify(`${said.filter(Boolean).join(". ")}.`);
 }
 
 /** The file before the agent beside what it is now. */
@@ -569,7 +738,8 @@ export async function seeChange(path: string) {
 	await openReview({
 		title: comparison(path),
 		path,
-		original: change.before ?? "",
+		// What the person typed beside it stands on both sides: it is no change of the agent's.
+		original: change.before === null ? "" : ((change.typed ? null : withTheirs(change.before, change.after, now)) ?? change.before),
 		proposed: now,
 		language: languageFor(path),
 		compare: { left: "Before the agent", right: "Now" },

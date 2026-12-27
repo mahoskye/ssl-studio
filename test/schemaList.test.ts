@@ -176,6 +176,8 @@ describe("a project's schema folder on disk", () => {
 		const root = fresh("schema-none");
 		mkdirSync(join(root, "schema", "database"), { recursive: true });
 		writeFileSync(join(root, "schema", "database", "ORDERS.md"), "# ORDERS\n\nOne row for each order.\n");
+		mkdirSync(join(root, "docs", "specs"), { recursive: true });
+		writeFileSync(join(root, "docs", "specs", "INDEX.md"), catalogTemplate("specs"));
 		const docs = await listDocs(new WorkspaceFiles(root), await readProject(root));
 		const check = docChecks(docs).find((found) => found.text.includes("no catalog"));
 		// By what it is, since a project may call the folder anything.

@@ -1129,6 +1129,7 @@ export const KEYS: readonly (readonly [keys: string, what: string])[] = [
 	["Arrow keys", "Move between nodes"],
 	["Enter", "Add the next step; while connecting, connect to the selected node"],
 	["B", "Add a branch: another way out"],
+	["Shift+Enter", "Add an end after the selected step"],
 	["F2", "Edit the words of the node, or the label of the selected way out"],
 	["D", "Turn a step into a decision, or back"],
 	["C", "Connect: move to the node it leads to, then Enter"],

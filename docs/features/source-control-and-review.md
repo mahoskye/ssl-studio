@@ -60,6 +60,7 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 | `REQ-30` | Tags | Cmd / menu / graph | Names a commit; deletes or pushes one tag when asked; a branch can begin at a tag or commit. |
 | `REQ-31` | Bring one over | Cmd / menu | Offers commits not here first; keeps message & author; a conflict goes as in a merge. |
 | `REQ-32` | Revert a commit | Graph / cmd / menu | Takes one commit back into the staged changes with its message; committed or given up by hand. |
+| `REQ-33` | Go to a change | `Alt+F5` / arrows | Steps to the next or previous change, in a comparison in each layout and in an open file. |
 
 **Behavioral details:**
 - For `REQ-01` and `REQ-02`, `Git.repository(true)` checks `nearestDotGit(root)` on each `status()` or `init()` call so a folder initialized in a terminal (`git init`), cloned later, or stripped of `.git` is discovered without restarting the app, while avoiding redundant `rev-parse` spawns when `.git` has not moved. Paths inside a subdirectory workspace preserve leading spaces in both `--show-prefix` and `-z` filenames, and `git.diff()` defaults to `-- .` so parent-repository changes outside the workspace folder are never leaked.
@@ -250,6 +251,29 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Branch, large text | One letter | The name keeps room for eight; the buttons go to a line below. |
 
 ---
+| `2026-12-27` | Files chosen | Let go by a save | Stay chosen while the list is read again; one that was gone and is back is not chosen. |
+| `2026-12-27` | Next change | Scrolling only | Arrows in a comparison's head, `Alt+F5` and `Shift+Alt+F5`, also in an open file. |
+| `2026-12-27` | New file's difference | Red line, one too many | The empty line of an empty text is neither shown as taken out nor counted. |
+| `2026-12-27` | Staging a document | Not offered rendered | `Stage change` is there in each layout, and shows the two side by side to choose from. |
+| `2026-12-27` | Doc readiness | Box over the message | One quiet line under the commit: its plan, spec and open ticket, and what is broken in it (0108). |
+| `2026-12-27` | Merge a branch | Local ones only | A remote's too, as last fetched, and one that has gone on there since the one of here. |
+| `2026-12-27` | Review a branch | After a switch | `Git: Review Branch…` shows all it brings, file by file, as the graph's first row. |
+| `2026-12-27` | Commit by command | Not there | `Git: Commit` and `Git: Stage All Changes` do what the panel's buttons do. |
+| `2026-12-27` | Commit message | Read after staging | The words are those of the moment the commit was asked for. |
+| `2026-12-27` | Changed in a merge | Said nothing | A file that was changed after the merge staged it is named, and staged if wanted. |
+| `2026-12-27` | Staging that fails | Committed without | There is no commit when git did not take a change that belongs in it. |
+| `2026-12-27` | Review Branch | Of the first alone | Shows a branch of the repository that was chosen, and its row gets the keyboard. |
+| `2026-12-27` | Main called develop | "Brings nothing" | Held against the branch that is checked out; what cannot be told is said. |
+| `2026-12-27` | Change to change | Stuck in a table | Goes on in tables, in the reading view, and past the first 500 rows of a comparison. |
+| `2026-12-27` | Branch looked at | It opened each time | Its row opens and has the keyboard once, when it is asked for. |
+| `2026-12-27` | Follows no branch | Nothing was offered | "Merge Branch…" has what the remote has of it, and Pull says so. |
+| `2026-12-27` | Main called `develop` | The remote's counted | The one here counts too, as with `main`. |
+| `2026-12-27` | Long tables | All above was drawn | The rows around a change are; "Show more" stands above and below. |
+| `2026-12-27` | A script's papers | Letters in a name | Whole words of a paper's name make the script's. |
+| `2026-12-27` | Main, no upstream | "No such branch" | Held against the remote's one of its name; without one it says so. |
+| `2026-12-27` | Pull, follows none | Named an empty way | "Merge Branch…" is named only when the remote's one has something new. |
+| `2026-12-27` | Publish | "Not on a remote" | Where the remote has one of that name it says so, and "Pull" goes on from there. |
+| `2026-12-27` | Open row of the graph | Folded when redrawn | It stays open or closed as it was left. |
 
 ## 6. Verification & Traceability
 
@@ -289,6 +313,7 @@ Verified `2026-12-13` via Cycle 3 deterministic suites (Bun `1.4.4`, `LC_ALL=C` 
 | `REQ-30` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts` |
 | `REQ-31` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts` |
 | `REQ-32` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `REQ-33` | `PASS` | `unit, live-ui` | `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-27 in each layout and in open files |
 | `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-03` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), `test/r6AgentGitSearch.test.ts`, QA live-ui |

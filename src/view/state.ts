@@ -3004,8 +3004,8 @@ let lookedAt: string | null = null;
 /**
  * Whether a file is coming to the front only to be looked at. Such a file leaves the keyboard where it is, on the
  * row that was clicked, so that the keys that follow (Delete, F2, copy, the arrows) are still the list's. (A look
- * that goes to a place in the file, as a search result's does, still puts the keyboard at that place.) So does a file
- * that is opened quietly: the agent makes one while the next question is being typed.
+ * that goes to a place in the file puts the keyboard at that place, unless it says `preserveFocus`, as a search
+ * result's does.) So does a file that is opened quietly: the agent makes one while the next question is being typed.
  */
 export const openedForALook = (path: string) => lookedAt === path;
 
@@ -3922,6 +3922,10 @@ export async function save(
 		format?: boolean;
 		/** True for one of many saves that follow each other: it makes no version in local history. */
 		passing?: boolean;
+		/** True for a save that nobody asked for (the agent's): what is typed in the file before it is written is not saved with it, and so nothing is. */
+		untouched?: boolean;
+		/** Is told the text that goes to the disk, when it does: "format on save" may have changed it. */
+		writes?: (text: string) => void;
 		/** Asks for a name and a place, for a file that has them too: "Save as…". What was not saved in the old file goes with the new one. */
 		as?: boolean;
 		/** Receives the promoted file path when saving an untitled buffer. */
@@ -3934,8 +3938,8 @@ export async function save(
 		unasked?: (why: string, asks?: boolean) => void;
 	} = {},
 ): Promise<Saved> {
-	// What is being typed in an open cell is part of what is saved.
-	commitPendingEdits();
+	// What is being typed in an open cell is part of what is saved, and not of a save that nobody asked for.
+	if (!options.untouched) commitPendingEdits();
 	const startEpoch = workspaceResetEpoch();
 	const curStart = snapshot(state);
 	const resolvedPath = path === undefined ? (curStart.groups[curStart.activeGroup]?.active ?? null) : path;
@@ -4094,6 +4098,7 @@ export async function save(
 		options.unasked?.("its workspace folder is read-only");
 		return false;
 	}
+	let asItWas = doc.model.getAlternativeVersionId();
 	if (!(await settleConflict(doc, options.unasked))) return false;
 	if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
 	if (isPathReadOnly(path, snapshot(state).workspace)) {
@@ -4105,9 +4110,12 @@ export async function save(
 	const curBeforeFormat = snapshot(state);
 	const docSettings = resolveLiveSettingsForPath(path, curBeforeFormat.workspace);
 	if (options.format !== false && docSettings.formatOnSave && doc.model.getLanguageId() === "ssl" && curBeforeFormat.lsp.state === "running") {
-		await formatChanged(doc);
+		// It lays out only a text that nobody has changed since.
+		const formatted = await formatChanged(doc);
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
+		if (formatted) asItWas = doc.model.getAlternativeVersionId();
 	}
+	if (options.untouched && doc.model.getAlternativeVersionId() !== asItWas) return options.unasked?.("the user is typing in it"), false;
 	if (isPathReadOnly(path, snapshot(state).workspace)) {
 		const folder = readOnlyFolderForPath(path, snapshot(state).workspace) ?? folderForPath(path, snapshot(state).workspace);
 		notify(`“${folder?.name ?? baseName(path)}” is marked read-only. Unlock the folder to save changes.`, "error");
@@ -4119,6 +4127,7 @@ export async function save(
 	const version = doc.model.getAlternativeVersionId();
 	// A table Excel wrote keeps its bare LF inside cells: the model made every line end of it CRLF when it was opened.
 	const text = tableTextToWrite(path, doc.model.getValue(), doc.savedText);
+	options.writes?.(text);
 	// "It was read as text": a file that holds a zero byte the user typed is still theirs to save.
 	let result: { mtime: number; encoding?: string };
 	try {
@@ -4235,20 +4244,21 @@ let saidUnformatted = 0;
  * Format on save formats only the lines changed since the last save (ARCHITECTURE), and leaves them as "Format
  * document" would: they are taken from a format of the whole document (`formatRangesAsDocument`). It holds the
  * save no longer than `formatOnSaveWait`: a server that runs and does not answer once kept Ctrl+S from writing
- * the file at all.
+ * the file at all. Says whether it has changed the text.
  */
-async function formatChanged(doc: Doc, targetPath?: string) {
-	if (doc.model.isDisposed()) return;
+async function formatChanged(doc: Doc, targetPath?: string): Promise<boolean> {
+	if (doc.model.isDisposed()) return false;
 	const checkPath = targetPath ?? doc.path;
-	if (!isUntitled(checkPath) && isPathReadOnly(checkPath, snapshot(state).workspace)) return;
+	if (!isUntitled(checkPath) && isPathReadOnly(checkPath, snapshot(state).workspace)) return false;
 	const eol = doc.model.getEOL();
 	const version = doc.model.getAlternativeVersionId();
 	const lines = doc.model.getValue().split(eol);
 	const ranges = changedRanges(doc.savedText.split(/\r?\n/), lines);
 	// With both sides of a merge still in it a script is no script: it is formatted when that is settled.
-	if (!ranges.length || hasConflictMarks(lines.join("\n"))) return;
+	if (!ranges.length || hasConflictMarks(lines.join("\n"))) return false;
 	// Set when the save has gone on without the answer: one that comes later is not put into a file already written.
 	let left = false;
+	let formatted = false;
 	const wanted = () =>
 		!left &&
 		!doc.model.isDisposed() &&
@@ -4260,7 +4270,7 @@ async function formatChanged(doc: Doc, targetPath?: string) {
 		const whole = doc.model.getValueLength() <= FORMAT_WHOLE_UP_TO ? await session.formatRangesAsDocument(doc.model, ranges, doc.model.getOptions()) : null;
 		if (!wanted()) return;
 		const edits = whole ?? (await session.formatRanges(doc.model, ranges, doc.model.getOptions(), true));
-		if (wanted() && edits.length) applyAsOneStep(doc.model, edits, "format-on-save");
+		if (wanted() && edits.length) applyAsOneStep(doc.model, edits, "format-on-save"), (formatted = true);
 	})().then(
 		() => "answered" as const,
 		(e: any) => {
@@ -4277,7 +4287,7 @@ async function formatChanged(doc: Doc, targetPath?: string) {
 	});
 	const outcome = await Promise.race([answered, waited]);
 	clearTimeout(timer);
-	if (outcome === "answered") return;
+	if (outcome === "answered") return formatted;
 	left = true;
 	log(`format on save skipped: the language server did not answer in ${wait / 1000} s`);
 	// The save has waited as long as it will. The session is told, so that the status bar and the panels say what
@@ -4286,15 +4296,16 @@ async function formatChanged(doc: Doc, targetPath?: string) {
 	if (session.answering) {
 		// It has answered something else since it was asked for this: the server is there, and slow over this file.
 		notify(`${displayName(doc.path)} was saved without formatting: the language server took longer than ${wait / 1000} s over it.`);
-		return;
+		return false;
 	}
 	// Said once for a silence, not at every save of it: Output has each.
-	if (saidUnformatted === session.silences) return;
+	if (saidUnformatted === session.silences) return false;
 	saidUnformatted = session.silences;
 	notify("The language server is not answering: files are saved without formatting until it does.", "info", {
 		label: "Restart",
 		run: () => (notify("Restarting the language server."), void restartLsp()),
 	});
+	return false;
 }
 
 /**

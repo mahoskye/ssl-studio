@@ -19,6 +19,15 @@ export const isPlanChartActive = (): boolean => {
 	return Boolean(doc && !doc.binary);
 };
 
+/**
+ * Whether the palette comes by itself for the chart in front. Not for one that is only looked at, as after one click
+ * in a list: the palette took the place of the list that was clicked in, the Explorer's files or what a search found.
+ */
+export const paletteOpensHere = (): boolean => {
+	const group = state.groups[state.activeGroup];
+	return isPlanChartActive() && !(group?.active && group.preview === group.active);
+};
+
 export type Side = "left" | "right";
 export const PANELS: { id: PanelId; icon: string; title: string; home: Side; when?: () => boolean; needs?: string }[] = [
 	// Every icon is a named Codicon from ICON (checked against Monaco's codiconsLibrary.js).
@@ -165,7 +174,12 @@ onWorkspaceFullReset(() => {
 	planPaletteMemory = { active: true, before: null };
 });
 
-export function showPanel(id: PanelId) {
+/** Whether a panel is shown beside the one that the keyboard is in, and does not take its place. */
+export const hasRoomBeside = (id: PanelId, keyboardIn?: PanelId): boolean =>
+	keyboardIn === id || (narrowPanels() ? keyboardIn === undefined && sideOf(id) === "left" : keyboardIn === undefined || sideOf(keyboardIn) !== sideOf(id));
+
+/** `quiet` leaves the keyboard where it is. */
+export function showPanel(id: PanelId, quiet = false) {
 	const cur = snapshot(state);
 	const side = sideOfFrom(cur, id);
 	// In narrow layout, right-docked panels open cleanly inside the left island slot without mutating dock settings.
@@ -180,7 +194,7 @@ export function showPanel(id: PanelId) {
 			s.rightView = id;
 			s.settings.layout.left = true;
 		});
-		setTimeout(() => focusPanel(id), 0);
+		if (!quiet) setTimeout(() => focusPanel(id), 0);
 		return;
 	}
 	setNarrowHosted(null);
@@ -190,7 +204,7 @@ export function showPanel(id: PanelId) {
 		s.settings.layout[side] = true;
 	});
 	// Once the panel is drawn. Asking for a panel that is already showing still takes the keyboard to it.
-	setTimeout(() => focusPanel(id), 0);
+	if (!quiet) setTimeout(() => focusPanel(id), 0);
 }
 
 /**

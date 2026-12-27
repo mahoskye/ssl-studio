@@ -305,6 +305,10 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-27` | Bar over a table | Two lines, narrow | One line: `CSV`, `Export` and `Align` are in the table's menu alone there. |
 | `2026-12-27` | Typing when locked | Nothing, no word | It says that the folder is marked read-only, as a table does. |
 | `2026-12-27` | Opened to read | No keyboard | It has the keyboard like any editor. The lock answers only keys pressed in it. |
+| `2026-12-27` | Jumps in Read | `REQ-18` | They land where the line is, also far away, and the paragraph lights up for a moment. |
+| `2026-12-27` | A look at a hit | `REQ-11` | It writes no front matter, and what is asked for one document is not done to the next. |
+| `2026-12-27` | Row of a long table | `REQ-03` | A jump in Read goes to the row itself, and the row lights up. |
+| `2026-12-27` | From Read to Live | `REQ-18` | The cursor is where the last jump went, so the next one goes on from there. |
 
 ---
 

@@ -4,6 +4,7 @@
 // - STARLIMS Release Readiness Gate evaluator
 // - Ticket Release Packet assembler (ticket + readiness + specs + plans + sub-tickets + decisions + questions + registries + folder manifest)
 import { csvRow } from "./csv";
+import { isForRelease } from "./releases";
 import { localDay } from "./dates";
 import { cellText, shownLength } from "./docTables";
 import { frontMatter, one, quoteYamlText } from "./frontMatter";
@@ -3598,7 +3599,7 @@ export function assembleReleaseNotesMarkdown(input: ReleaseBundleInput): string 
 		if (/epic/.test(ty)) return "Initiatives & Epics";
 		if (/story|feature|enhancement|improvement/.test(ty)) return "Features & Enhancements";
 		if (/task|sub-?task|chore|spike/.test(ty)) return "Tasks & Maintenance";
-		if (t.release && t.release.toLowerCase() !== input.releaseName.toLowerCase()) return `Release: ${t.release}`;
+		if (t.release && !isForRelease(t.release, input.releaseName)) return `Release: ${t.release}`;
 		const tone = toneOf(t.status);
 		if (tone === "done") return "Delivered Changes";
 		return "In-Scope Changes";

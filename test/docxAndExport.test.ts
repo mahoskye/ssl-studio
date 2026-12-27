@@ -644,6 +644,16 @@ describe("ticketImport metadata preservation (release, priority, tags)", () => {
 		expect(res.tickets[1]!.priority).toBe("Medium");
 		expect(res.tickets[1]!.tags).toEqual(["urgent"]);
 
+		// Mended in the version that runs and in the next one: both are kept. A ticket that moved on names old sprints too: one.
+		const two = ticketsFromTable(parseCsv('Issue key,Summary,Fix Version/s,Fix Version/s,Sprint,Sprint\nLIMS-52,Two lines,6.5.0,6.3.1,,\nLIMS-53,One cell,"6.5.0, 6.3.1",,,\nLIMS-54,Moved on,,,Sprint 12,Sprint 13'));
+		expect(two.tickets.map((ticket) => ticket.release)).toEqual(["6.3.1, 6.5.0", "6.3.1, 6.5.0", "Sprint 12"]);
+		// The name of one version stays as it is written, and a milestone is no second release beside one.
+		const named = ticketsFromTable(parseCsv('Issue key,Summary,Fix Version/s,Release,Milestone\nLIMS-55,A name,"Spring 2026, second drop",,\nLIMS-56,Both,,6.3.1,Go-live\nLIMS-57,Only that,,,Go-live'));
+		expect(named.tickets.map((ticket) => ticket.release)).toEqual(["Spring 2026, second drop", "6.3.1", "Go-live"]);
+		// Two names that a comma would make one of.
+		const both = ticketsFromTable(parseCsv("Issue key,Summary,Fix Version/s,Fix Version/s\nLIMS-58,Two names,Spring 2026,Summer 2026"));
+		expect(both.tickets[0]!.release).toBe("Spring 2026; Summer 2026");
+
 		const adoCsv = [
 			"Work Item ID,Title,State,Priority,Iteration Path,Tags,Description",
 			'701,Audit log,Active,1,LabCore\\R2026.11,"iso17025; audit","<div><table><tr><th>Col</th><th>Val</th></tr><tr><td>A</td><td>1</td></tr></table></div>"',
@@ -674,6 +684,8 @@ describe("ticketImport metadata preservation (release, priority, tags)", () => {
 		};
 		const jira = ticketsFromJson(jiraJson);
 		expect(jira.tickets[0]!.release).toBe("v3.0");
+		jiraJson.issues[0]!.fields.fixVersions = [{ name: "v3.0" }, { name: "v2.9.1" }];
+		expect(ticketsFromJson(jiraJson).tickets[0]!.release).toBe("v2.9.1, v3.0");
 		expect(jira.tickets[0]!.priority).toBe("Major");
 		expect(jira.tickets[0]!.tags).toEqual(["hl7", "bridge", "Interfaces"]);
 
@@ -690,5 +702,6 @@ describe("ticketImport metadata preservation (release, priority, tags)", () => {
 		const gh = ticketsFromJson(ghJson);
 		expect(gh.tickets[0]!.release).toBe("M5");
 		expect(gh.tickets[0]!.tags).toEqual(["testing", "docs"]);
+		expect(ticketsFromJson([{ ...ghJson[0], release: "6.3.1" }]).tickets[0]!.release).toBe("6.3.1");
 	});
 });

@@ -18,6 +18,10 @@ import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
 
 const ROOT = resolve(import.meta.dir, "..");
+/** Waits for what comes over the socket: on a machine at work it can take longer than a pause made for it. */
+async function until(is: () => boolean) {
+	for (let i = 0; i < 400 && !is(); i++) await Bun.sleep(5), flush();
+}
 const readSrc = (rel: string) => readFileSync(resolve(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
 function extractFnBody(src: string, anchor: string, maxLen = 8000): string {
@@ -64,7 +68,7 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 		const footBlock = extractFnBody(fmtSrc, '<div class="csv-fmt-foot">', 900);
 		expect(footBlock).toMatch(/disabled=\{workspaceReadOnly\(\)\}/);
 
-		const disableBlock = extractFnBody(tvSrc, "export async function disableColumnBadgeSetting(", 950);
+		const disableBlock = extractFnBody(tvSrc, "export async function disableColumnBadgeSetting(", 1000);
 		expect(disableBlock).toContain("isWorkspaceSettingsReadOnly");
 		expect(disableBlock).toMatch(/const\s+saved\s*=\s*await\s+saveSetting\(/);
 		expect(disableBlock).toMatch(/if\s*\(\s*!saved/);
@@ -531,6 +535,9 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		};
 		const model: any = {
 			uri: { toString: () => "file:///fake.csv" },
+			getLineCount: () => val.split(/\r\n|\n|\r/).length,
+			getLineContent: (line: number) => val.split(/\r\n|\n|\r/)[line - 1]!,
+			getLineMaxColumn: (line: number) => val.split(/\r\n|\n|\r/)[line - 1]!.length + 1,
 			getValue: () => {
 				if (disposed) throw new Error("Model is disposed");
 				return val;
@@ -1531,6 +1538,21 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		expect(liveBridgeMod.hasTableFind()).toBe(false);
 	});
 
+	test("[REQ-18] with a table in both halves of a split a jump goes to the half that is worked in", () => {
+		const path = stateMod.canonical("/ws/both.csv");
+		stateMod.documents.set(path, { path, model: makeFakeModel("a,b\n1,2\n3,4\n"), mtime: 1, savedVersion: 1, binary: false } as any);
+		stateMod.setState((s: any) => { s.groups = [{ tabs: [path], active: path }, { tabs: [path], active: path }]; s.activeGroup = 1; s.centerView = "editors"; });
+		flush();
+		const first = trackRoot(() => tableMod.TableView({ path, group: 0 }));
+		flush();
+		expect(stateMod.revealInFront(path, { line: 3 })).toBe(false);
+		const second = trackRoot(() => tableMod.TableView({ path, group: 1 }));
+		flush();
+		expect(stateMod.revealInFront(path, { line: 3 })).toBe(true);
+		first.dispose(), second.dispose();
+		flush();
+	});
+
 	test("[C2-D7][REQ-04][REQ-08][CTR-12][ERR-06][ERR-09] TableView guards disposed models, late read-only menu/edit transitions, multiline timer cleanup, and RO commitCell ghost advance", () => {
 		const tvSrc = readSrc("src/view/editor/TableView.tsx");
 		// All menu/QuickPick async handlers check isModelGone() after await
@@ -1620,6 +1642,37 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		// Rows that a filter hides between the marked ones are left alone, and nothing is asked: they were marked.
 		expect(await pasted("late", 3, 1, "done")).toEqual(["", "open,AB", "late,CD", "open,EF", "late,GH", "late,IJ"]);
 		expect(await pasted("a\nb", 1, 1, "done")).toEqual(["asked", "open,AB", "a,CD", "open,EF", "b,GH", "done,IJ"]);
+	});
+
+	test("[REQ-14] the line over a table goes to the row that has a cell too many", async () => {
+		const g = globalThis as any;
+		const path = join("/ws", "uneven.csv");
+		const model = makeFakeModel("id,state\n1,open\n2,open,and a word\n3,done\n", "csv");
+		stateMod.documents.set(stateMod.canonical(path), { path, model, mtime: 1, savedVersion: 1, binary: false } as any);
+		const held: unknown[] = [];
+		await withMockBackendWs(
+			async (method, args) => (method === "clipboard" ? (held.push(args[0]), true) : null),
+			async () => {
+				g.__sslCaptureJsx = true;
+				const find = (node: any, is: (node: any) => boolean): any => (Array.isArray(node) ? node.map((one) => find(one, is)).find(Boolean) : !node?.props ? undefined : is(node) ? node : find(node.props.children, is));
+				const { value: root, dispose } = trackRoot(() => tableMod.TableView({ path, group: 0 }) as any);
+				try {
+					flush();
+					await new Promise((next) => setTimeout(next, 10));
+					const line = find(root, (node) => node.props.class === "hint warn table-problems");
+					find(line, (node) => node.type === "button").props.onClick();
+					flush();
+					const el = {};
+					root.props.onKeyDown({ key: "c", ctrlKey: true, target: el, currentTarget: el, preventDefault() {}, stopPropagation() {} });
+					await new Promise((next) => setTimeout(next, 10));
+					expect(held).toEqual(["2"]);
+				} finally {
+					delete g.__sslCaptureJsx;
+					dispose();
+					forgetPlaces(path);
+				}
+			},
+		);
 	});
 
 	test("[REQ-09] a table is as it was left when one comes back to its tab, and after its file is renamed, and opens at its top once it was closed", async () => {
@@ -2100,8 +2153,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				expect(await waitForDialog()).toBeTruthy();
 				const epochBefore = stateMod.workspaceResetEpoch();
 				pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
-				await new Promise((r) => setTimeout(r, 30));
-				flush();
+				await until(() => stateMod.workspaceResetEpoch() > epochBefore);
 				expect(stateMod.workspaceResetEpoch()).toBeGreaterThan(epochBefore);
 				finishDialog("docs/registries/leaked-epoch.csv");
 				expect(await expP).toBe(false);
@@ -2112,10 +2164,10 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				flush();
 				deferSettings = true;
 				const badgeP = tableMod.disableColumnBadgeSetting("status", DEFAULT_CSV_TABLE_CONFIG, () => false);
-				await new Promise((r) => setTimeout(r, 20));
+				await until(() => settingsDeferred !== null);
+				const badgeEpoch = stateMod.workspaceResetEpoch();
 				pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
-				await new Promise((r) => setTimeout(r, 30));
-				flush();
+				await until(() => stateMod.workspaceResetEpoch() > badgeEpoch);
 				settingsDeferred?.resolve({ user: {}, workspace: { csvTable: DEFAULT_CSV_TABLE_CONFIG }, effective: structuredClone(DEFAULT_SETTINGS) });
 				settingsDeferred = null;
 				expect(await badgeP).toBe(false);

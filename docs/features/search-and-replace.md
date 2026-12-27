@@ -311,6 +311,10 @@ Append-only log of changes from the initial living spec.
 | `2026-12-25` | Safe docs question | Always said | A replace in scripts alone no longer speaks of YAML keys and Markdown links. |
 | `2026-12-26` | Ignored files | Left out silently | How many .gitignore kept out is said, with a way to search them too (ADR 0093). |
 | `2026-12-26` | Replace all asks | All that was found | The number is what is really replaced, with how many “Safe docs” leaves. |
+| `2026-12-27` | Click on a hit | Went into the file | One click shows the hit and stays in the list; a double click or Enter goes into the file. |
+| `2026-12-27` | Earlier searches | Began anew each time | `Up` and `Down` step through them one by one; the replacement has its own, both are kept. |
+| `2026-12-27` | Hit in front matter | Took the keyboard | One click shows it and leaves the keyboard on the hit, as with any other. |
+| `2026-12-27` | Front matter hits | Search went away | A look leaves the list in its place where there is no room beside it. |
 
 ---
 

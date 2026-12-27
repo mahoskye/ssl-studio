@@ -26,6 +26,9 @@ const REMOTE_TIMEOUT_MS = 300_000;
 const MAX_STDOUT_BYTES = 20 * 1024 * 1024;
 const MAX_STDERR_BYTES = 1 * 1024 * 1024;
 const MAX_SYMLINK_DEPTH = 40;
+/** Of so many branches here that follow none it is asked whether the remote's one of their name has gone on. */
+const LOOSE_BRANCHES = 20;
+const GIT_NO_ANSWER = "Git gave no answer about this branch. Try again.";
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 
 /** What `LC_ALL` sets besides the language of messages. */
@@ -1182,36 +1185,63 @@ export class Git {
 	 * What the branch that is checked out has and the main one has not: all its commits taken together, against where it
 	 * left. On the main branch itself it is what its remote does not have yet. Of the main branch here and that of the
 	 * remote the one counts that has more of it: a branch that began at a newer origin/main did not make what is new there.
+	 * Of another branch (`of`) it is said why nothing can be told, and one with nothing of its own has 0 commits. Where no
+	 * branch is known as the main one, it is held against the one that is checked out.
 	 */
-	async ownChanges(): Promise<GitOwnChanges | null> {
+	async ownChanges(of?: string): Promise<GitOwnChanges | null> {
 		if (!(await this.repository())) return null;
-		const branch = await this.headName();
+		// Another branch than the one that is checked out, here or as last fetched: a colleague's, looked at from here.
+		const other = of === undefined ? null : await this.branchAt(of);
+		const branch = of === undefined ? await this.headName() : other?.name;
 		if (!branch) return null;
+		const tip = other?.ref ?? "HEAD";
+		const cannot = (why: string) => {
+			if (other) throw new Error(why);
+			return null;
+		};
 		const known = await this.run(["for-each-ref", "--format=%(refname)%00%(upstream)%00%(symref)", "refs/heads/main", "refs/heads/master", ...["HEAD", "main", "master"].map((name) => `refs/remotes/*/${name}`)]);
-		if (known.code !== 0) return null;
+		if (known.code !== 0) return cannot(GIT_NO_ANSWER);
 		const refs = text(known.out).split(/\r?\n/).filter(Boolean).map((line) => line.split("\0")).filter(([ref]) => /^refs\/(?:heads|remotes\/.+)\/(?:HEAD|main|master)$/.test(ref!)); // "master/one" is asked for with "master".
+		// The main branch by another name ("develop"), as the remote says it: the one here counts as well.
+		const main = refs.flatMap(([ref, , points]) => (points?.startsWith(ref!.slice(0, -4)) ? [points.slice(ref!.length - 4)] : [])).find((name) => !/^(?:main|master)$/.test(name));
+		if (main) {
+			const named = await this.run(["for-each-ref", "--format=%(refname)%00%(upstream)%00%(symref)", `refs/heads/${main}`]);
+			refs.push(...text(named.out).split(/\r?\n/).map((line) => line.split("\0")).filter(([ref]) => ref === `refs/heads/${main}`));
+		}
 		const own = refs.find(([ref]) => ref === `refs/heads/${branch}`);
-		const bases = own ? [own[1]!] : refs.flatMap(([ref, upstream, points]) => (points ? [points] : [ref!, upstream!]));
+		// The main branch that follows none is held against the one of its name, where a remote has it.
+		const same = refs.flatMap(([ref, , points]) => [points || ref!]).filter((ref) => ref.startsWith("refs/remotes/") && ref.endsWith(`/${branch}`));
+		const bases = (own ? (own[1] ? [own[1]] : same) : refs.flatMap(([ref, upstream, points]) => (points ? [points] : [ref!, upstream!]))).filter((ref) => ref !== tip);
+		const from = [...new Set(bases.filter(Boolean))];
+		const here = other && !from.length && !own ? await this.headName() : "";
+		if (here && `refs/heads/${here}` !== tip) from.push(`refs/heads/${here}`);
+		if (here && (await this.run(["rev-parse", "--verify", "--quiet", "HEAD"])).code !== 0) return cannot(`Nothing is committed here yet, so there is nothing to hold ${branch} against.`);
+		if (!from.length && own) return cannot(`${branch} is the main branch, and no remote has it: there is nothing to hold it against.`);
+		if (!from.length) return cannot(`No branch here is known as the main one, so there is nothing to hold ${branch} against.`);
 		const counted = await Promise.all(
-			[...new Set(bases.filter(Boolean))].map(async (ref) => {
-				const ran = await this.run(["rev-list", "--count", `${ref}..HEAD`]);
+			from.map(async (ref) => {
+				const ran = await this.run(["rev-list", "--count", `${ref}..${tip}`]);
 				return { ref, commits: ran.code === 0 ? Number(text(ran.out)) : Number.NaN };
 			}),
 		);
 		const base = counted.filter((each) => Number.isFinite(each.commits)).sort((a, b) => a.commits - b.commits)[0];
-		// One commit is the first row of the graph already.
-		if (!base || base.commits < 2) return null;
-		const parted = await this.run(["merge-base", base.ref, "HEAD"]);
-		const head = await this.run(["rev-parse", "HEAD"]);
-		if (parted.code !== 0 || head.code !== 0) return null;
+		if (!base) return cannot(GIT_NO_ANSWER);
+		const name = base.ref.replace(/^refs\/(?:heads|remotes)\//, "");
+		if (other && !base.commits) return { branch, base: name, since: "", sha: "", commits: 0, files: [] };
+		// One commit of the branch that is checked out is the first row of the graph already.
+		if (!other && base.commits < 2) return null;
+		const parted = await this.run(["merge-base", base.ref, tip]);
+		const head = await this.run(["rev-parse", tip]);
+		if (parted.code === 1) return cannot(`${branch} and ${name} have no commit in common, so there is nothing to compare.`);
+		if (parted.code !== 0 || head.code !== 0) return cannot(GIT_NO_ANSWER);
 		const [since, sha] = [text(parted.out).trim(), text(head.out).trim()];
 		const changed = await this.run(["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--name-status", "-M", "-z", since, sha, "--"]);
-		if (changed.code !== 0 || changed.truncated) return null;
+		if (changed.code !== 0 || changed.truncated) return cannot(changed.truncated ? `${branch} changes too many files to list.` : GIT_NO_ANSWER);
 		const files = parseNameStatusZ(text(changed.out)).map(({ status, path }) => {
 			const inWorkspace = !this.prefix || path.startsWith(this.prefix);
 			return { status, path: inWorkspace ? path.slice(this.prefix.length) : path, repoPath: path, inWorkspace };
 		});
-		return { branch, base: base.ref.replace(/^refs\/(?:heads|remotes)\//, ""), since, sha, commits: base.commits, files };
+		return { branch, base: name, since, sha, commits: base.commits, files };
 	}
 
 	/** Reads a file's text before (`sha~1`, or `since`) and after (`sha`) a specific commit for commit-level diffing, following renames. */
@@ -1577,18 +1607,22 @@ export class Git {
 		const ran = await this.run([
 			"for-each-ref",
 			"--sort=-committerdate",
-			"--format=%(HEAD)\x1f%(refname:lstrip=2)\x1f%(upstream:short)\x1f%(subject)",
+			"--format=%(HEAD)\x1f%(refname:lstrip=2)\x1f%(upstream)\x1f%(upstream:track,nobracket)\x1f%(subject)",
 			"refs/heads",
 		]);
 		if (ran.code !== 0) return null;
 		const list: GitBranchInfo[] = [];
+		const further: GitBranchesResult["further"] = [];
 		for (const ln of text(ran.out).split(/\r?\n/)) {
 			if (!ln.trim()) continue;
-			const [headMark, name, upstream, ...subjectParts] = ln.split("\x1f");
+			const [headMark, name, upstream, track, ...subjectParts] = ln.split("\x1f");
 			const cleanName = (name ?? "").trim();
 			if (!cleanName) continue;
 			const current = (headMark ?? "").trim() === "*";
-			const up = (upstream ?? "").trim();
+			const up = (upstream ?? "").trim().replace(/^refs\/(?:heads|remotes)\//, "");
+			// What the branch on the remote has gone on by, as last fetched. A branch of this repository is no other place.
+			const behind = upstream?.startsWith("refs/remotes/") ? Number(/behind (\d+)/.exec(track ?? "")?.[1] ?? 0) : 0;
+			if (behind) further.push({ name: up, of: cleanName, behind });
 			const lastSubject = subjectParts.join(" ").trim();
 			list.push({
 				name: cleanName,
@@ -1606,11 +1640,32 @@ export class Git {
 				if (det.code === 0) current = text(det.out).trim();
 			}
 		}
-		return { current, branches: list, remote: await this.branchesElsewhere(new Set(list.map((each) => each.name))) };
+		const all = await this.branchesElsewhere();
+		const here = new Map(list.map((each) => [each.name, each]));
+		// One that was pushed without being tied to the remote's has gone on there all the same.
+		const loose = all.filter((each) => here.has(each.name) && !here.get(each.name)!.upstream).slice(0, LOOSE_BRANCHES);
+		const counts = await Promise.all(loose.map((each) => this.run(["rev-list", "--count", `refs/heads/${each.name}..refs/remotes/${each.remote}/${each.name}`])));
+		loose.forEach((each, at) => {
+			const behind = counts[at]!.code === 0 ? Number(text(counts[at]!.out)) : 0;
+			if (behind) further.push({ name: `${each.remote}/${each.name}`, of: each.name, behind });
+		});
+		return { current, branches: list, remote: all.filter((each) => !here.has(each.name)), further };
 	}
 
-	/** What the remotes had when they were asked last, without the branches there is one of the same name of here. */
-	private async branchesElsewhere(here: Set<string>): Promise<GitBranchesResult["remote"]> {
+	/**
+	 * A branch that is meant, one of here by its name or one of a remote by its whole name (`refs/remotes/origin/labels`),
+	 * as last fetched: as git is asked for it, and as people name it. Null where there is none.
+	 */
+	private async branchAt(said: string): Promise<{ ref: string; name: string; remote: boolean } | null> {
+		const clean = said.trim();
+		const remote = clean.startsWith("refs/remotes/");
+		const name = remote ? clean.slice("refs/remotes/".length) : clean;
+		const ref = remote ? clean : `refs/heads/${clean}`;
+		return isSafeBranchName(name) && (await this.run(["show-ref", "--verify", "--quiet", ref])).code === 0 ? { ref, name, remote } : null;
+	}
+
+	/** What the remotes had when they were asked last. */
+	private async branchesElsewhere(): Promise<GitBranchesResult["remote"]> {
 		const remotes = await this.remotes();
 		if (!remotes.length) return [];
 		const ran = await this.run(["for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=2)\x1f%(symref)\x1f%(subject)", "refs/remotes"]);
@@ -1623,7 +1678,7 @@ export class Git {
 				const remote = remotes.filter((each) => full.startsWith(`${each}/`)).sort((a, b) => b.length - a.length)[0];
 				if (!remote || points) return [];
 				const name = full.slice(remote.length + 1);
-				return here.has(name) ? [] : [{ name, remote, ...(subject.join(" ").trim() ? { lastSubject: subject.join(" ").trim() } : {}) }];
+				return [{ name, remote, ...(subject.join(" ").trim() ? { lastSubject: subject.join(" ").trim() } : {}) }];
 			});
 	}
 
@@ -1661,34 +1716,36 @@ export class Git {
 		if (!isSafeBranchName(clean)) return { ok: false, message: `${branch || "That"} cannot be a branch's name.` };
 		if ((await this.run(["show-ref", "--verify", "--quiet", `refs/heads/${clean}`])).code === 0) return { ok: false, message: `There is a branch ${clean} already.` };
 		const start = from?.trim();
-		if (start && !/^[0-9a-f]{7,40}$/i.test(start) && !(/^refs\/(?:tags|heads)\//.test(start) && isSafeBranchName(start.replace(/^refs\/[a-z]+\//, "")))) return { ok: false, message: `There is no ${from} here.` };
+		if (start && !/^[0-9a-f]{7,40}$/i.test(start) && !(/^refs\/(?:tags|heads|remotes)\//.test(start) && isSafeBranchName(start.replace(/^refs\/[a-z]+\//, "")))) return { ok: false, message: `There is no ${from} here.` };
 		const ran = await this.run(["switch", "--no-track", "-c", clean, ...(start ? [start] : [])], { guard });
 		if (ran.code !== 0) return { ok: false, message: ran.err.trim() || `The branch ${clean} could not be made.` };
 		return { ok: true, message: `Made the branch ${clean} and switched to it.` };
 	}
 
-	/** Brings a local branch into the one that is checked out. Where the two changed the same lines, git's marks are left in the files. */
+	/** Brings a branch, one of here or a remote's as last fetched, into the one that is checked out. Where the two changed the same lines, git's marks are left in the files. */
 	async merge(branch: string, guard?: () => void, how?: GitMergeHow): Promise<GitMergeResult> {
 		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
-		const clean = branch.trim();
-		if (!isSafeBranchName(clean) || (await this.run(["show-ref", "--verify", "--quiet", `refs/heads/${clean}`])).code !== 0) return { ok: false, message: `There is no branch ${branch} here.` };
+		const other = await this.branchAt(branch);
+		if (!other) return { ok: false, message: `There is no branch ${branch.replace(/^refs\/remotes\//, "")} here.` };
+		const { ref, name: clean } = other;
 		const under = this.merging();
 		if (under) return { ok: false, message: `A ${under.step ?? "merge"} is under way. Commit it or give it up first.` };
 		const branches = await this.branches();
 		const here = branches?.current || "this commit";
-		const waiting = await this.missing("HEAD", `refs/heads/${clean}`);
+		const waiting = await this.missing("HEAD", ref);
 		if (!waiting && (await this.hasCommit())) return { ok: true, message: `${here} has all of ${clean} already.` };
 		// Nothing of its own: git would move the branch on, and the history would not say that there was another one.
-		const onward = (await this.hasCommit()) && (await this.run(["merge-base", "--is-ancestor", "HEAD", `refs/heads/${clean}`])).code === 0;
+		const onward = (await this.hasCommit()) && (await this.run(["merge-base", "--is-ancestor", "HEAD", ref])).code === 0;
 		const isSet = async () => Boolean(await this.setting("merge.ff")) || (branches?.current ? /--(?:no-)?ff\b/.test(await this.setting(`branch.${branches.current}.mergeOptions`)) : false);
 		if (onward && !how && !(await isSet())) return { ok: false, forward: true, message: `${here} has nothing that ${clean} does not have.` };
-		// By its whole name where a tag is called the same, which would be merged in its place. Else by its own: git writes
-		// it at the end of each conflict. The words are git's own for a branch.
-		const tagged = (await this.run(["show-ref", "--verify", "--quiet", `refs/tags/${clean}`])).code === 0;
-		const words = `Merge branch '${clean}'${/^(?:main|master)$/.test(here) ? "" : ` into ${here}`}`;
-		const ran = await this.run(["merge", ...(how && onward ? [how === "commit" ? "--no-ff" : "--ff"] : []), "--no-edit", "-m", words, tagged ? `refs/heads/${clean}` : clean], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
+		// By its whole name where a tag, or for one of a remote a branch, is called the same, which would be merged in its
+		// place. Else by its own: git writes it at the end of each conflict. The words are git's own for a branch.
+		const same = await Promise.all(["tags", ...(other.remote ? ["heads"] : [])].map((kind) => this.run(["show-ref", "--verify", "--quiet", `refs/${kind}/${clean}`])));
+		const taken = same.some((ran) => ran.code === 0);
+		const words = `Merge ${other.remote ? "remote-tracking " : ""}branch '${clean}'${/^(?:main|master)$/.test(here) ? "" : ` into ${here}`}`;
+		const ran = await this.run(["merge", ...(how && onward ? [how === "commit" ? "--no-ff" : "--ff"] : []), "--no-edit", "-m", words, taken ? ref : clean], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
 		if (ran.code === 0) {
-			const moved = onward && (await this.run(["rev-parse", "HEAD"])).out.toString() === (await this.run(["rev-parse", `refs/heads/${clean}`])).out.toString();
+			const moved = onward && (await this.run(["rev-parse", "HEAD"])).out.toString() === (await this.run(["rev-parse", ref])).out.toString();
 			return { ok: true, message: moved ? `${here} was moved on to ${clean}: ${commits(waiting)}, and no merge commit.` : `Merged ${clean} into ${here}${waiting ? `: ${commits(waiting)}` : ""}.` };
 		}
 		const said = `${text(ran.out)}\n${ran.err}`.trim();
@@ -1708,9 +1765,9 @@ export class Git {
 	 */
 	async commitsToPick(branch: string, limit = 100): Promise<(TicketGitCommit & { brought?: true })[]> {
 		if (!(await this.repository())) throw new Error("This folder is not in a git repository.");
-		const clean = branch.trim();
-		if (!isSafeBranchName(clean) || (await this.run(["show-ref", "--verify", "--quiet", `refs/heads/${clean}`])).code !== 0) throw new Error(`There is no branch ${branch} here.`);
-		const beside = `HEAD...refs/heads/${clean}`;
+		const from = await this.branchAt(branch);
+		if (!from) throw new Error(`There is no branch ${branch.replace(/^refs\/remotes\//, "")} here.`);
+		const beside = `HEAD...${from.ref}`;
 		const log = async (args: string[]) => parseCommitLogZ(await this.done(["-c", "core.quotePath=false", "log", "--format=%x1e%H%x1f%h%x1f%ct%x1f%an%x1f%s", "--name-status", "-z", ...args]), this.prefix, false);
 		const [fresh, marked] = await Promise.all([
 			log(["-n", String(Math.max(1, Math.min(limit, 300))), "--no-merges", "--cherry-pick", "--right-only", "--end-of-options", beside, "--"]),
@@ -2095,7 +2152,10 @@ export class Git {
 		return this.withRemote(async () => {
 			const branch = await this.branchHere();
 			if (!branch) return { ok: false, message: "A commit is checked out, not a branch: there is nothing to pull into." };
-			if (!branch.remote || !branch.merge) return { ok: false, message: `The branch ${branch.name} follows no branch on a remote, so there is nothing to pull.` };
+			if (!branch.remote || !branch.merge) {
+				const [same] = (await this.branches())?.further.filter((each) => each.of === branch.name) ?? [];
+				return { ok: false, message: `The branch ${branch.name} follows no branch on a remote, so there is nothing to pull.${same ? ` “Merge Branch…” brings in what ${same.name} has.` : ""}` };
+			}
 			if (branch.remote !== ".") {
 				const ran = await this.aside(["fetch", "--end-of-options", branch.remote], { guard });
 				if (ran.code !== 0) return this.failed("pull", ran);
@@ -2141,8 +2201,9 @@ export class Git {
 			else if (followed && toFollowed) name = branch.merge;
 			else if (!followed || branch.merge !== branch.name) {
 				if (!options.publish) {
-					const now = followed ? `follows ${followed}/${branch.merge}, not a branch of its own name` : "is not on a remote yet";
-					return { ok: false, stop: "publish", message: `The branch ${branch.name} ${now}.` };
+					const [there] = (await this.branchesElsewhere()).filter((each) => each.name === branch.name && (!followed || each.remote === followed));
+					const now = there ? `does not follow ${there.remote}/${there.name}, which is there already` : followed ? `follows ${followed}/${branch.merge}, not a branch of its own name` : "is not on a remote yet";
+					return { ok: false, stop: "publish", message: `The branch ${branch.name} ${now}.`, ...(there ? { there: there.remote } : {}) };
 				}
 				if (options.remote && !remotes.includes(options.remote)) return { ok: false, message: `There is no remote named ${options.remote}.` };
 				remote = options.remote || followed || (remotes.length === 1 ? remotes[0]! : "");
@@ -2155,13 +2216,27 @@ export class Git {
 			const sending = known ? await this.missing(there, "HEAD") : 0;
 			const ran = await this.aside(["push", ...(publish ? ["--set-upstream"] : []), "--end-of-options", remote, `refs/heads/${branch.name}:refs/heads/${name}`], { guard });
 			if (ran.code !== 0) {
-				if (/\((non-fast-forward|fetch first)\)/.test(ran.err)) return { ok: false, stop: "behind", message: `${remote}/${name} has commits you don't have yet.`, said: withoutSecrets(ran.err) };
+				const behind = /\((non-fast-forward|fetch first)\)/.test(ran.err);
+				// It is to follow that one, and does so already where its commits have to be pulled first.
+				if (behind && publish && !(await this.follow(branch, remote, name, guard))) return { ok: false, message: `${remote} has a branch ${name} with commits you don't have, and this folder is set up to fetch other branches only.`, said: withoutSecrets(ran.err) };
+				if (behind) return { ok: false, stop: "behind", message: `${remote}/${name} has commits you don't have yet.`, said: withoutSecrets(ran.err) };
 				return this.failed("push", ran);
 			}
 			const said = withoutSecrets(ran.err);
 			if (/Everything up-to-date/i.test(said)) return { ok: true, message: `Nothing to push: ${remote}/${name} has everything.`, idle: true, said };
 			return { ok: true, message: publish && !known ? `Pushed ${branch.name} to ${remote}. It follows ${remote}/${name} from now on.` : sending ? `Pushed ${commits(sending)} to ${remote}/${name}.` : `Pushed to ${remote}/${name}.`, said };
 		});
+	}
+
+	/** Has a branch follow the one called `name` on a remote. False, and all is as before, where a fetch does not bring that one here: a clone of a single branch. */
+	private async follow(branch: { name: string; remote: string; merge: string }, remote: string, name: string, guard?: () => void): Promise<boolean> {
+		const set = async (values: [string, string][]) => {
+			for (const [key, value] of values) await this.run(["config", ...(value ? [`branch.${branch.name}.${key}`, value] : ["--unset", `branch.${branch.name}.${key}`])], { guard });
+		};
+		await set([["remote", remote], ["merge", `refs/heads/${name}`]]);
+		if (text((await this.run(["for-each-ref", "--format=%(upstream)", `refs/heads/${branch.name}`])).out).trim()) return true;
+		await set([["remote", branch.remote], ["merge", branch.merge && `refs/heads/${branch.merge}`]]);
+		return false;
 	}
 
 	/** A commit's whole message. */

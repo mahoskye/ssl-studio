@@ -136,6 +136,37 @@ describe("push", () => {
 		expect((await p.git.status())!.upstream).toBe("origin/LIMS-1");
 	}, 30_000);
 
+	test("[REQ-22] a branch that a remote has already is not called a new one, and is followed also when its commits have to be pulled first", async () => {
+		const p = project();
+		at(p.mine)("checkout", "-q", "-b", "pear");
+		p.add(p.mine, "C.ssl", "three\n");
+		at(p.mine)("push", "-q", "origin", "pear");
+		at(p.mine)("reset", "-q", "--hard", "HEAD~1");
+		p.add(p.mine, "D.ssl", "four\n");
+		expect(await p.git.push()).toMatchObject({ ok: false, stop: "publish", there: "origin", message: "The branch pear does not follow origin/pear, which is there already." });
+		expect(await p.git.push({ publish: true })).toMatchObject({ ok: false, stop: "behind", message: "origin/pear has commits you don't have yet." });
+		// It is what the question after that offers.
+		expect(await p.git.pull({ merge: true })).toMatchObject({ ok: true, message: "Pulled 1 commit from origin/pear." });
+		expect(await p.git.push()).toMatchObject({ ok: true, message: "Pushed 2 commits to origin/pear." });
+	}, 30_000);
+
+	test("[REQ-22] a clone of a single branch does not begin to follow one that it never fetches", async () => {
+		const p = project();
+		at(p.mine)("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main");
+		at(p.theirs)("checkout", "-q", "-b", "pear");
+		p.add(p.theirs, "C.ssl", "three\n");
+		at(p.theirs)("push", "-q", "origin", "pear");
+		at(p.mine)("checkout", "-q", "-b", "pear", "--track", "origin/main");
+		p.add(p.mine, "D.ssl", "four\n");
+		const alone = "origin has a branch pear with commits you don't have, and this folder is set up to fetch other branches only.";
+		const pushed = await p.git.push({ publish: true });
+		expect([pushed.ok, pushed.stop, pushed.message]).toEqual([false, undefined, alone]);
+		expect((await p.git.status())!.upstream).toBe("origin/main");
+		at(p.mine)("branch", "--unset-upstream");
+		expect((await p.git.push({ publish: true })).message).toBe(alone);
+		expect((await p.git.pull()).message).toBe("The branch pear follows no branch on a remote, so there is nothing to pull.");
+	}, 30_000);
+
 	test("[REQ-22] a branch made from origin/main is not pushed onto main", async () => {
 		const p = project();
 		at(p.mine)("checkout", "-q", "-b", "LIMS-2", "--track", "origin/main");

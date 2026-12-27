@@ -28,7 +28,7 @@ beforeEach(() => {
 	resetAll();
 	closeReview();
 	calls.length = 0;
-	branches = { current: "main", branches: [{ name: "main", current: true }, { name: "feature/a", current: false }], remote: [] } as any;
+	branches = { current: "main", branches: [{ name: "main", current: true }, { name: "feature/a", current: false }], remote: [], further: [] } as any;
 	setState((s) => {
 		s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
 		s.notices = [];
@@ -54,7 +54,7 @@ describe("branches", () => {
 	});
 
 	test("In a repository without a commit the branch of the same name on the remote can be gone to", async () => {
-		branches = { current: "main", branches: [], remote: [{ remote: "origin", name: "main", lastSubject: "A-1 First" }] } as any;
+		branches = { current: "main", branches: [], remote: [{ remote: "origin", name: "main", lastSubject: "A-1 First" }], further: [] } as any;
 		dialogs.quickPick = ({ items }) => items.find((item) => item.label === "origin/main")!.value;
 		await gitSwitchBranchForRepo("/ws");
 		expect(called("gitCheckout")).toEqual([["main", "/ws", "origin"]]);
@@ -63,7 +63,7 @@ describe("branches", () => {
 	test("A merge that git did not commit is shown as what it is, and the files are read again", async () => {
 		const before = first.answers;
 		first.answers = (method, args) => (method === "gitMerge" ? (calls.push({ method, args }), { ok: false, staged: true, message: "feature/a is merged and staged, but git did not commit it." }) : before(method, args));
-		dialogs.quickPick = () => "feature/a";
+		dialogs.quickPick = ({ items }) => items.find((item) => item.label === "feature/a")!.value;
 		await gitMergeBranchForRepo("/ws");
 		flush();
 		expect(said()).toContain("feature/a is merged and staged, but git did not commit it.");
@@ -74,7 +74,7 @@ describe("branches", () => {
 		const how: unknown[] = [];
 		const before = first.answers;
 		first.answers = (method, args) => (method === "gitMerge" ? (how.push(args[2] ?? null), args[2] ? { ok: true, message: "Merged." } : { ok: false, forward: true, message: "" }) : before(method, args));
-		dialogs.quickPick = () => "feature/a";
+		dialogs.quickPick = ({ items }) => items.find((item) => item.label === "feature/a")!.value;
 		const asked: (string[] | undefined)[] = [];
 		dialogs.choose = (_, options) => (asked.push(options), null);
 		await gitMergeBranchForRepo("/ws");
@@ -84,7 +84,7 @@ describe("branches", () => {
 		expect(how).toEqual([null, null, "commit"]);
 		// What is new on main is only taken in.
 		branches = { ...branches, current: "feature/a", branches: [{ name: "main", current: false }, { name: "feature/a", current: true }] } as any;
-		dialogs.quickPick = () => "main";
+		dialogs.quickPick = ({ items }) => items.find((item) => item.label === "main")!.value;
 		await gitMergeBranchForRepo("/ws");
 		expect(how.at(-1)).toBe("forward");
 		expect(asked).toEqual([["With a merge commit", "Move main on to it"]]);

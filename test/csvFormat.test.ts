@@ -85,6 +85,19 @@ describe("configurable CSV column badge formatting", () => {
 		expect(badgeToneForValue(prio, "other")).toBeNull();
 	});
 
+	test("two columns whose names differ only in their capitals have a rule each", () => {
+		const cfg = { badgeFormatting: true, rules: [{ columns: ["m"], values: { "10": "active" as const }, fallback: "none" as const }] };
+		// In a table that has the one of them only, it is the same name written another way.
+		expect(ruleForColumn(cfg, "M")).toBe(cfg.rules[0]!);
+		const both = ["Germ", "m", "M"];
+		expect(ruleForColumn(cfg, "m", both)).toBe(cfg.rules[0]!);
+		expect(ruleForColumn(cfg, "M", both)).toBeNull();
+		expect(ensureRuleForColumn(cfg, "M", ["100"], both).config.rules.map((rule) => rule.columns)).toEqual([["m"], ["M"]]);
+		expect(removeColumnFromRules(cfg, "M", both).rules).toHaveLength(1);
+		expect(removeColumnFromRules(cfg, "m", both).rules).toHaveLength(0);
+		expect(distinctTableValuesForColumns(parseCsv("Germ,m,M\nE. coli,10,100\n"), ["M"])).toEqual(["100"]);
+	});
+
 	test("removeColumnFromRules and ensureRuleForColumn update rules cleanly", () => {
 		const stripped = removeColumnFromRules(DEFAULT_CSV_TABLE_CONFIG, "status");
 		expect(ruleForColumn(stripped, "status")).toBeNull();

@@ -48,6 +48,18 @@ export function stretches(before: readonly string[], after: readonly string[], m
 	return found;
 }
 
+/** Where each line of one text is in a later one: its place there, or -1 for one that went. */
+export function placesIn(before: readonly string[], after: readonly string[]): Int32Array {
+	const places = new Int32Array(before.length);
+	let [at, by] = [0, 0];
+	for (const each of [...stretches(before, after), { at: before.length, gone: 0, to: 0, came: 0 }]) {
+		for (; at < each.at; at++) places[at] = at + by;
+		for (; at < each.at + each.gone; at++) places[at] = -1;
+		by = each.to + each.came - each.at - each.gone;
+	}
+	return places;
+}
+
 /** The lines that stand once in each of two lists, as pairs of places that go up in both. */
 function onceInBoth(a: readonly string[], b: readonly string[]): [number, number][] {
 	const places = (lines: readonly string[]) => {
@@ -144,6 +156,65 @@ function touches(gap: Gap, { at, gone }: Stretch, lines: readonly string[]): boo
 	while (from > 0 && !lines[from - 1]) from--;
 	while (until < lines.length && !lines[until]) until++;
 	return at <= until && at + gone >= from;
+}
+
+/**
+ * The text before the agent, with what the person has changed since the agent left it (ADR 0106): `left` is how the
+ * agent left the file, `now` what it is. Null where the person has been at the agent's own lines, or right at a place
+ * where the agent took some out: there it cannot be told what the text would be without the agent.
+ */
+export function withTheirs(before: string, left: string, now: string): string | null {
+	const [was, agents, theirs] = [linesOf(before), linesOf(left), linesOf(now)];
+	const byAgent = stretches(was, agents);
+	const out = was.slice();
+	// From the end, so that the places before it stay what they are.
+	for (const each of stretches(agents, theirs).toReversed()) {
+		const end = each.at + each.gone;
+		let by = 0;
+		for (const { to, came, gone } of byAgent) {
+			if (to + came <= each.at && (came || to < each.at)) by += gone - came;
+			else if (to < end || (to === end && !came)) return null;
+		}
+		out.splice(each.at + by, each.gone, ...theirs.slice(each.to, each.to + each.came));
+	}
+	return out.join(before.includes("\r\n") ? "\r\n" : "\n");
+}
+
+/**
+ * Whether the agent's change is out of a file, whatever else is different in it: all that the person changed is beside it
+ * in the text before the agent. Or they took lines of their own out as well, and nothing came or changed its place: a
+ * stash does that, right beside the agent's lines too.
+ */
+export function agentIsOut(before: string, left: string, now: string): boolean {
+	const [was, agents, is] = [timesIn(before), timesIn(left), timesIn(now)];
+	const [came, went] = [[...agents].some(([line, times]) => times > (was.get(line) ?? 0)), [...was].filter(([line, times]) => times > (agents.get(line) ?? 0))];
+	// One of several lines that are the same may be missing beside the place or at it: each that the agent took out has to be back.
+	if (!went.every(([line, times]) => (is.get(line) ?? 0) >= times)) return false;
+	if (withTheirs(left, before, now) !== null) return true;
+	if (!(came || went.length) || !went.every(([line, times]) => is.get(line) === times)) return false;
+	// All that is there stood there before the agent, in that order.
+	const first = linesOf(before).values();
+	return linesOf(now).every((line) => {
+		if (!line.trim()) return true;
+		for (let each = first.next(); !each.done; each = first.next()) if (each.value === line) return true;
+		return false;
+	});
+}
+
+/** How often each line stands in a text, empty ones aside. */
+function timesIn(text: string): Map<string, number> {
+	const lines = new Map<string, number>();
+	for (const line of linesOf(text)) if (line.trim()) lines.set(line, (lines.get(line) ?? 0) + 1);
+	return lines;
+}
+
+/** Whether a text has anything of what the agent did: a line that came with it, or one missing that it took out. */
+export function someOfAgent(before: string, left: string, text: string): boolean {
+	const [was, agents, is] = [timesIn(before), timesIn(left), timesIn(text)];
+	return [...new Set([...was.keys(), ...agents.keys()])].some((line) => {
+		const [had, has, there] = [was, agents, is].map((times) => times.get(line) ?? 0) as [number, number, number];
+		return has > had ? there > had : has < had && there < had;
+	});
 }
 
 const MOST = 6;

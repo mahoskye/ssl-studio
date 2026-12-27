@@ -68,8 +68,10 @@ const heading = () => snippetAsText(bannerTemplate())
 /**
  * How a script and its procedures are laid out: the heading Designer gives, and the program's own ways with procedures.
  * Shown and not described, since a small model copies a form that it sees and makes one up from a description.
+ * `keepsChanges`: some script here has a list of its changes in the heading. Where none has, a model that was told how to
+ * fill one in wrote a dated line over every script it touched.
  */
-export const sslLayout = (beside?: { name: string; begins: string }) => `HOW A SCRIPT IS LAID OUT. One that is there keeps its own layout. A new one ${beside ? `looks like those the project has. ${beside.name} begins so:
+export const sslLayout = (beside?: { name: string; begins: string; keepsChanges?: boolean }) => `HOW A SCRIPT IS LAID OUT. One that is there keeps its own layout. A new one ${beside ? `looks like those the project has. ${beside.name} begins so:
 \`\`\`ssl
 ${beside.begins}
 \`\`\`
@@ -102,7 +104,7 @@ ${heading()}
 	:RETURN Max(nMissing, 0);
 :ENDPROC;
 \`\`\`
-Other comments say why, and not what the next line does. When you change what a script does whose heading ends in an empty Modification block, write it there (what and why, and the date) and leave one empty block after it. A heading without one gets none.`;
+Other comments say why, and not what the next line does. ${!beside || beside.keepsChanges ? "When you change what a script does whose heading ends in an empty Modification block, write it there (what and why, and the date) and leave one empty block after it. A heading without one gets none." : "The heading of a script that is there changes only where what it says is no longer true. What was changed, and when, is kept by git: a script whose heading has no list of its changes gets none, and no line that tells of one."}`;
 
 /**
  * How a test of code that reads or writes tables goes. Without it a local model left the rows to the reader: every

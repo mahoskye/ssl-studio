@@ -389,6 +389,130 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 		});
 	});
 
+	test("[REQ-25], [REQ-12] a branch that a remote has is merged, looked at and begun at from here, as it was last fetched", async () => {
+		await repository(async ({ git, sh, put, root }) => {
+			const there = mkdtempSync(join(tmpdir(), "ssl-there-"));
+			try {
+				sh("clone", "-q", "--bare", root, there);
+				sh("remote", "add", "origin", there);
+				sh("switch", "-qc", "labels");
+				put("src/Due.ssl", ":RETURN 2;\n");
+				sh("commit", "-qam", "two");
+				sh("push", "-q", "-u", "origin", "labels");
+				put("docs/a.md", "b\n");
+				sh("commit", "-qam", "three");
+				sh("push", "-q", "origin", "labels", "labels:PLR-760");
+				sh("reset", "-q", "--hard", "HEAD~1");
+				sh("switch", "-q", "main");
+				// The one of here is a commit behind, and the other is not here at all.
+				const found = (await git.branches())!;
+				expect(found.branches.map((each) => each.name)).toEqual(["main", "labels"]);
+				expect(found.further).toEqual([{ name: "origin/labels", of: "labels", behind: 1 }]);
+				expect(found.remote.map((each) => each.name)).toEqual(["PLR-760"]);
+
+				const of = async (ref: string) => {
+					const own = await git.ownChanges(ref);
+					return own && [own.branch, own.base, own.commits, own.files.map((file) => file.path).sort().join(" ")];
+				};
+				expect(await of("labels")).toEqual(["labels", "main", 1, "src/Due.ssl"]);
+				expect(await of("refs/remotes/origin/labels")).toEqual(["origin/labels", "main", 2, "docs/a.md src/Due.ssl"]);
+				expect(await of("refs/remotes/origin/gone")).toBeNull();
+				expect(await git.ownChanges("main").catch((e) => e.message)).toBe("main is the main branch, and no remote has it: there is nothing to hold it against.");
+				expect((await git.commitsToPick("refs/remotes/origin/PLR-760")).map((each) => each.subject)).toEqual(["three", "two"]);
+
+				expect((await git.merge("refs/remotes/origin/gone")).message).toBe("There is no branch origin/gone here.");
+				// A branch of here that is called as the remote's one is not merged in its place.
+				sh("branch", "origin/PLR-760", "main");
+				expect((await git.merge("refs/remotes/origin/PLR-760", undefined, "commit")).message).toBe("Merged origin/PLR-760 into main: 2 commits.");
+				expect(sh("log", "-1", "--format=%s").trim()).toBe("Merge remote-tracking branch 'origin/PLR-760'");
+				// Nothing of its own any more: said of the branch it is held against.
+				expect(await of("refs/remotes/origin/labels")).toEqual(["origin/labels", "main", 0, ""]);
+
+				// Pushed without being tied to the remote's, which has gone on: it is there to be looked at all the same.
+				sh("branch", "loose", "refs/remotes/origin/labels~1");
+				sh("push", "-q", "origin", "refs/remotes/origin/labels:refs/heads/loose");
+				sh("branch", "level", "main");
+				sh("push", "-q", "origin", "level");
+				const now = (await git.branches())!;
+				expect(now.further).toEqual([{ name: "origin/labels", of: "labels", behind: 1 }, { name: "origin/loose", of: "loose", behind: 1 }]);
+				expect(now.remote.map((each) => each.name)).toEqual(["PLR-760"]);
+
+				expect((await git.createBranch("again", undefined, "refs/remotes/origin/labels")).ok).toBe(true);
+				expect(sh("log", "-1", "--format=%s").trim()).toBe("three");
+			} finally {
+				rmSync(there, { recursive: true, force: true });
+			}
+		});
+	});
+
+	test("[REQ-12] a branch is held against the one that is checked out where none is known as the main one, and what cannot be told is said", async () => {
+		await repository(async ({ git, sh, put }) => {
+			sh("branch", "-m", "main", "develop");
+			sh("switch", "-qc", "labels");
+			put("src/Due.ssl", ":RETURN 2;\n");
+			sh("commit", "-qam", "two");
+			// Of the branch itself nothing is shown unasked: there is none it is known to have left.
+			expect(await git.ownChanges()).toBeNull();
+			sh("switch", "-q", "develop");
+			expect(await git.ownChanges("labels")).toMatchObject({ branch: "labels", base: "develop", commits: 1 });
+			expect(await git.ownChanges("develop").catch((e) => e.message)).toBe("No branch here is known as the main one, so there is nothing to hold develop against.");
+			sh("switch", "-q", "--orphan", "papers");
+			put("b.md", "b\n");
+			sh("add", "-A");
+			sh("commit", "-qm", "of its own");
+			sh("switch", "-q", "develop");
+			expect(await git.ownChanges("papers").catch((e) => e.message)).toBe("papers and develop have no commit in common, so there is nothing to compare.");
+		});
+		// Nothing is committed here yet, and only the remote has something.
+		await repository(async ({ git, sh }) => {
+			sh("update-ref", "refs/remotes/origin/main", "HEAD");
+			sh("switch", "-q", "--orphan", "fresh");
+			sh("branch", "-D", "main");
+			expect(await git.ownChanges("refs/remotes/origin/main").catch((e) => e.message)).toBe("Nothing is committed here yet, so there is nothing to hold origin/main against.");
+		});
+	});
+
+	test("[REQ-12] where the remote says that the main branch is called otherwise, the one of that name here counts as well", async () => {
+		await repository(async ({ git, sh, put }) => {
+			sh("branch", "-m", "main", "develop");
+			sh("update-ref", "refs/remotes/origin/develop", "HEAD");
+			sh("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop");
+			const commit = (path: string) => (put(path, "x\n"), sh("add", "-A"), sh("commit", "-qm", path));
+			commit("one.md"), commit("two.md");
+			// Of develop itself: what its remote does not have.
+			sh("config", "branch.develop.remote", "origin"), sh("config", "branch.develop.merge", "refs/heads/develop");
+			sh("config", "remote.origin.url", "."), sh("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+			expect(await git.ownChanges()).toMatchObject({ branch: "develop", base: "origin/develop", commits: 2 });
+			sh("switch", "-qc", "feature");
+			commit("three.md");
+			sh("switch", "-q", "develop");
+			const found = (await git.ownChanges("feature"))!;
+			expect([found.base, found.commits, found.files.map((file) => file.path)]).toEqual(["develop", 1, ["three.md"]]);
+			sh("merge", "-q", "--ff-only", "feature");
+			expect(await git.ownChanges("feature")).toMatchObject({ base: "develop", commits: 0 });
+			// It need not follow the remote's for that.
+			sh("config", "--unset", "branch.develop.merge");
+			expect(await git.ownChanges()).toMatchObject({ branch: "develop", base: "origin/develop", commits: 3 });
+			sh("switch", "-q", "feature");
+			expect(await git.ownChanges("develop")).toMatchObject({ branch: "develop", base: "origin/develop", commits: 3 });
+		});
+	});
+
+	test("[REQ-23] a pull of a branch that follows none says what the remote has by its name", async () => {
+		await repository(async ({ git, sh }) => {
+			sh("switch", "-qc", "pear");
+			sh("config", "remote.origin.url", ".");
+			expect((await git.pull()).message).toBe("The branch pear follows no branch on a remote, so there is nothing to pull.");
+			// One with nothing new is not named: "Merge Branch…" does not have it either.
+			sh("update-ref", "refs/remotes/origin/pear", "HEAD");
+			expect((await git.pull()).message).toBe("The branch pear follows no branch on a remote, so there is nothing to pull.");
+			sh("commit", "-q", "--allow-empty", "-m", "two");
+			sh("update-ref", "refs/remotes/origin/pear", "HEAD");
+			sh("reset", "-q", "--hard", "HEAD~1");
+			expect((await git.pull()).message).toBe("The branch pear follows no branch on a remote, so there is nothing to pull. “Merge Branch…” brings in what origin/pear has.");
+		});
+	});
+
 	test("[REQ-25] a branch is merged and not the tag that is called the same", async () => {
 		await repository(async (at) => {
 			at.sh("tag", "rel");

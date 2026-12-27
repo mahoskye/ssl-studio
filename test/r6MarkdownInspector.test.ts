@@ -47,11 +47,59 @@ describe("Markdown Document panel tab persistence & defaults", () => {
 	});
 });
 
+describe("the reading view", () => {
+	test("a page is brought to a place whose height is only guessed until it is there", async () => {
+		const { bringInto } = await import("../src/view/editor/bringInto");
+		const frame = globalThis.requestAnimationFrame;
+		const frames: (() => void)[] = [];
+		globalThis.requestAnimationFrame = ((go: () => void) => frames.push(go)) as any;
+		const run = (many = 20) => { for (let n = 0; n < many && frames.length; n++) frames.shift()!(); };
+		const make = () => {
+			const told = new Map<string, () => void>();
+			const went: [number, string][] = [];
+			const page = { scrollTop: 0, scrollHeight: 40_000, clientHeight: 600, isConnected: true, scrollTo({ top, behavior }: { top: number; behavior: string }) { went.push([top, behavior]); page.scrollTop = top; }, addEventListener: (type: string, tell: () => void) => void told.set(type, tell), removeEventListener: (type: string) => void told.delete(type) };
+			return { page, told, went };
+		};
+		try {
+			const { page, told, went } = make();
+			let arrived = 0;
+			// What stands above is higher than it was taken for, once it is drawn.
+			const way = bringInto(page, () => (page.scrollTop < 3000 ? 3400 : 4396), () => arrived++);
+			run();
+			expect([went, page.scrollTop, arrived, way.stays(), told.size]).toEqual([[[3400, "instant"], [4396, "smooth"]], 4396, 1, true, 0]);
+			page.scrollTop = 4300;
+			expect(way.stays()).toBe(false);
+			// Whoever turns the wheel on the way wants to be elsewhere.
+			const other = make();
+			let top = 9000;
+			const left = bringInto(other.page, () => (top += 500), () => arrived++);
+			run(2);
+			other.told.get("wheel")!();
+			const at = other.went.length;
+			run();
+			expect([other.went.length, arrived, left.stays()]).toEqual([at, 1, true]);
+			// One that is not to be had does not go on for ever.
+			const never = make();
+			const now = performance.now;
+			let clock = 0;
+			performance.now = () => (clock += 100);
+			bringInto(never.page, () => (top += 500), () => arrived++);
+			run(1000);
+			performance.now = now;
+			expect([frames.length, arrived]).toEqual([0, 1]);
+		} finally {
+			globalThis.requestAnimationFrame = frame;
+		}
+	});
+});
+
 describe("Markdown inspector bridge request signals", () => {
 	test("requestMarkdownInspector switches to info, increments seq, propagates focus, and invokes panel opener", () => {
 		let openCalls = 0;
-		registerMarkdownPanelOpener(() => {
+		const quietly: boolean[] = [];
+		registerMarkdownPanelOpener((quiet) => {
 			openCalls++;
+			quietly.push(quiet);
 		});
 
 		chooseMarkdownPanelTab("outline");
@@ -74,11 +122,16 @@ describe("Markdown inspector bridge request signals", () => {
 		expect(second!.seq).toBeGreaterThan(first!.seq);
 		expect(openCalls).toBe(2);
 
+		// For a look, as one click on a search result is, the keyboard stays on the result.
+		requestMarkdownInspector("yaml", true);
+		flush();
+		expect([markdownPanelTabRequest()?.quiet, second?.quiet, quietly]).toEqual([true, undefined, [false, false, true]]);
+
 		requestMarkdownPanelTab("outline");
 		flush();
 		expect(activeMarkdownTab()).toBe("outline");
 		expect(markdownPanelTabRequest()?.tab).toBe("outline");
-		expect(openCalls).toBe(3);
+		expect(openCalls).toBe(4);
 
 		setMarkdownYamlEditorOpen(true);
 		flush();

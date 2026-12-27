@@ -17,14 +17,14 @@ import { parseCreateTables, sqlTablesToMarkdown } from "../src/shared/sqlSchema"
 import { extractTags } from "../src/shared/tags";
 import { importLeftOver, isTicketExport, ticketsFromTable } from "../src/shared/ticketImport";
 import { parseCsv } from "../src/shared/csv";
-import { commonestTickets, ticketsForFile, ticketsNotOver, ticketsToOffer, workLinkOf } from "../src/shared/workContext";
+import { commonestTickets, docsGoverningFile, docsToLookAt, ticketsForFile, ticketsNotOver, ticketsToOffer, workLinkOf } from "../src/shared/workContext";
 import { computeMinimalTextChange, cursorAfter, cursorsAfter, placeAfter, textChanges, whereChanged } from "../src/shared/textChanges";
 import { workList } from "../src/shared/workList";
 import { questionParts } from "../src/view/agent/feed";
 import { listener } from "../src/view/agent/listener";
 import { chosenInBox, chosenInCell } from "../src/shared/markdownTables";
 import { matchCount } from "../src/view/editor/cmFindPanel";
-import { changeSize, firstChangeIn, levelHeights } from "../src/view/editor/reviewFlow";
+import { changeSize, changeStops, CSV_DRAWN, firstChangeIn, levelHeights, partWith, rowsDrawn } from "../src/view/editor/reviewFlow";
 import { clipFollows, clipItems, countSaid, outermost, pastedFromOutside } from "../src/view/panels/explorerMoves";
 import { questionAndRest } from "../src/shared/contextMenu";
 import { rowPick } from "../src/view/panels/rowPick";
@@ -51,6 +51,33 @@ describe("a ticket's status", () => {
 		expect(statusSaid({ group: "tickets" }, "done", ["To Do", "Closed"])).toBe("Closed");
 		expect(statusSaid({ group: "tickets" }, "done", jira)).toBe("Done");
 		expect(statusSaid({ group: "tickets" }, "done", [])).toBe("done");
+	});
+});
+
+describe("beside a change of a script", () => {
+	test("its plan, its spec and its open ticket are named, and not what was written of it for its day", () => {
+		const file = (group: DocFile["group"], name: string, more: Partial<DocFile> = {}): DocFile => ({ path: `/ws/${name}`, name, group, exists: true, ...more });
+		const files = [
+			file("plans", "Desk.plan.json", { codeRefs: ["src/Desk.ssl"], tickets: ["PLR-1"] }),
+			file("plans", "Desk.plan.md"),
+			file("specs", "Desk.md", { codeRefs: ["src/Desk.ssl"], tickets: ["PLR-2"] }),
+			file("specs", "lots-desk.md", { namesScripts: ["Desk"] }),
+			file("specs", "Labels.md", { title: "Labels", namesScripts: ["Desk"] }),
+			file("specs", "Desktop.md", { title: "The deskbound", namesScripts: ["Desk"] }),
+			file("specs", "Old.md", { codeRefs: ["src/Desk.ssl"], status: "superseded" }),
+			file("knowledge", "0004-sent-is-sent.md", { kind: "decisions", namesScripts: ["Desk"] }),
+			file("docs", "reviews/PLR-712.md", { codeRefs: ["src/Desk.ssl"] }),
+			file("registries", "scripts.csv", { codeRefs: ["src/Desk.ssl"] }),
+			ticket("PLR-1", { status: "in progress" }),
+			ticket("PLR-2", { status: "done" }),
+		];
+		expect(docsToLookAt(files, "/ws/src/Desk.ssl", "/ws").map((each) => each.file.name)).toEqual(["Desk.plan.json", "Desk.plan.md", "Desk.md", "lots-desk.md", "PLR-1.md"]);
+		// Whoever asks for the script's papers gets them all.
+		expect(docsGoverningFile(files, "/ws/src/Desk.ssl", "/ws")).toHaveLength(12);
+		// However its words are written together or apart.
+		const called = (name: string, title?: string) => docsToLookAt([file("specs", name, { ...(title ? { title } : {}), namesScripts: ["DueList"] })], "/ws/src/DueList.ssl", "/ws").length;
+		expect([called("DueList.md"), called("due-list.md"), called("0007-due_list-again.md"), called("a.md", "The due list of lots"), called("duelist.md")]).toEqual([1, 1, 1, 1, 1]);
+		expect([called("OverdueList.md"), called("DueListing.md"), called("list-due.md")]).toEqual([0, 0, 0]);
 	});
 });
 
@@ -168,6 +195,24 @@ describe("an agent that is done and goes on asking", () => {
 		for (let i = 0; i < 7; i++) expect(call(other(i), { text: `${i}` }).failed).toBeUndefined();
 		expect(ended).toEqual([]);
 	});
+	test("one that looks and looks and never begins is told so, with the answer, and again after as many more", () => {
+		const { ended, call } = turn();
+		const told = Array.from({ length: 81 }, (_, i) => call(other(i), { text: `${i}` }).text);
+		expect(told[38]).toBe("38");
+		expect(told[39]).toStartWith("39\n\n(You have looked up 40 things in this turn and changed nothing.");
+		expect(told[40]).toBe("40");
+		expect(told[79]).toStartWith("79\n\n(You have looked up 80 things");
+		expect(told.filter((text) => text.includes("changed nothing"))).toHaveLength(2);
+		expect(ended).toEqual([]);
+		// Where the fortieth is one that it asked before, the next new one says it.
+		const again = turn();
+		const heard = Array.from({ length: 42 }, (_, i) => again.call(other(i === 39 ? 0 : i), { text: `${i === 39 ? 0 : i}` }).text);
+		expect(heard.flatMap((text, i) => (text.includes("changed nothing") ? [i] : []))).toEqual([40]);
+		// Not so once it has begun.
+		const begun = turn();
+		begun.call(edit, { text: "Changed." });
+		for (let i = 0; i < 45; i++) expect(begun.call(other(i), { text: `${i}` }).text).toBe(`${i}`);
+	});
 	test("one that is done and looks at one new thing after another is asked to answer too", () => {
 		const { call } = turn();
 		call(edit, { text: "Changed." });
@@ -184,8 +229,11 @@ test("a question is shown as it was typed, and what went with it apart", () => {
 
 test("a file that is new takes no line away", () => {
 	const all = { originalStartLineNumber: 1, originalEndLineNumber: 1, modifiedStartLineNumber: 1, modifiedEndLineNumber: 286 };
-	expect(changeSize([all], { before: false, after: true })).toBe("286 lines added or changed");
+	expect(changeSize([all], { before: 0, after: 286 })).toBe("286 lines added or changed");
 	expect(changeSize([all])).toBe("286 lines added or changed, 1 line removed or changed");
+	// The empty line behind the last line end is none of its lines; a line end that came or went there is said as that.
+	expect(changeSize([all], { before: 0, after: 285 })).toBe("285 lines added or changed");
+	expect(changeSize([{ originalStartLineNumber: 3, originalEndLineNumber: 0, modifiedStartLineNumber: 4, modifiedEndLineNumber: 4 }], { before: 3, after: 3 })).toBe("Only the end of the last line differs");
 });
 
 test("the find bar says how many matches there are, and which one this is", () => {
@@ -285,7 +333,36 @@ describe("several rows chosen together", () => {
 		expect(pastedFromOutside(renamed, [file("/w/a")])).toHaveLength(1);
 		expect(pastedFromOutside(gone, [file("/w/b"), file("/x/c")])).toHaveLength(2);
 	});
-	test("a row that went and came back is not chosen any more, and after Escape Ctrl begins anew", () => {
+	test("a list that is read again keeps what is chosen, and what is done with it has the rows as they are now", async () => {
+		// As Source control's list, after anybody has written a file: every row is made anew, of a new thing with the same key.
+		const read = (paths: readonly string[], round: number) => paths.map((path) => ({ path, round }));
+		const { pick, setRows, dispose } = createRoot((dispose) => {
+			const [shown, setRows] = createSignal(read(rows, 0));
+			const pick = rowPick<{ path: string; round: number }>(() => shown().map((row) => row.path));
+			createEffect(mapArray(shown, (row) => pick.drawn(() => row.path, () => row)), () => {});
+			return { pick, setRows, dispose };
+		});
+		flush();
+		pick.click("a", click());
+		pick.click("c", click({ ctrlKey: true }));
+		for (let round = 1; round < 4; round++) {
+			flush();
+			await Promise.resolve();
+			setRows(read(round === 2 ? ["new", ...rows] : rows, round));
+			flush();
+			await Promise.resolve();
+			flush();
+			expect(pick.with("a", { path: "a", round })).toEqual([{ path: "a", round }, { path: "c", round }]);
+		}
+		// One that was put away is not chosen any more, and the other alone is no choice of several.
+		setRows(read(["a", "b"], 4));
+		flush();
+		await Promise.resolve();
+		flush();
+		expect([pick.has("a"), pick.any()]).toEqual([false, true]);
+		dispose();
+	});
+	test("a row that went and came back is not chosen any more, and after Escape Ctrl begins anew", async () => {
 		const { pick, setRows, dispose } = createRoot((dispose) => {
 			const [shown, setRows] = createSignal<readonly string[]>(rows);
 			const pick = rowPick<string>(shown);
@@ -299,6 +376,7 @@ describe("several rows chosen together", () => {
 		flush();
 		setRows(["c", "d"]);
 		flush();
+		await Promise.resolve();
 		setRows(rows);
 		flush();
 		expect(pick.with("a", "a")).toEqual(["a"]);
@@ -713,6 +791,25 @@ describe("the third day's findings, in tickets and documents", () => {
 		expect(firstChangeIn(true, [])).toBe("fm");
 		expect(firstChangeIn(false, rows)).toBe("2");
 		expect(firstChangeIn(false, rows.slice(0, 2))).toBe("");
+	});
+	test("the changes one goes through are the same with the rows between them hidden, and the columns' names are one", () => {
+		const rows = [..."sms-mas+"].map((letter) => ({ kind: ({ s: "same", m: "modified", a: "added", "-": "same", "+": "added" } as Record<string, string>)[letter]! }));
+		expect(changeStops(false, rows)).toEqual([1, 4, 7]);
+		expect(changeStops(true, rows)).toEqual([-1, 1, 4, 7]);
+		expect([changeStops(true, []), changeStops(false, rows.slice(0, 1))]).toEqual([[-1], []]);
+	});
+	test("of a long table the rows around a change are drawn, and not all that stand above it", () => {
+		const whole = { from: 0, many: CSV_DRAWN };
+		expect([rowsDrawn(whole, 3), rowsDrawn(whole, 50_000)]).toEqual([{ first: 0, last: 3 }, { first: 0, last: 500 }]);
+		expect([partWith(499, whole, 50_000), partWith(-1, whole, 50_000)]).toEqual([whole, whole]);
+		const far = partWith(49_998, whole, 50_000);
+		// The last ones are as many as the first.
+		expect(rowsDrawn(far, 50_000)).toEqual({ first: 49_500, last: 50_000 });
+		const middle = partWith(1200, whole, 50_000);
+		expect([rowsDrawn(middle, 50_000), partWith(1300, middle, 50_000)]).toEqual([{ first: 1100, last: 1600 }, middle]);
+		expect([partWith(-1, middle, 50_000), partWith(1099, middle, 50_000)]).toEqual([whole, { from: 999, many: 500 }]);
+		// With the rows that are the same put away there are fewer than stood above it.
+		expect(rowsDrawn(far, 3)).toEqual({ first: 0, last: 3 });
 	});
 	test("what was added on one side has as much room across from it, so that both stay level", () => {
 		const block = (height: number, under = 4) => ({ height, under });

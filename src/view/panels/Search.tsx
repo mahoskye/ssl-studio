@@ -43,6 +43,7 @@ import { outline } from "../../shared/outline";
 import { workspaceTags } from "../../shared/tags";
 import { codeMatchesRef, descendantTickets, scriptsForTicket, ticketForFile, ticketWork } from "../../shared/workContext";
 import { recall, remember } from "../graph/canvas";
+import { boxHistory } from "./boxHistory";
 import { nodeLines, parsePlan } from "../plan/model";
 import { docs } from "../project";
 import { ticketAtHand } from "../projectDocs";
@@ -447,24 +448,20 @@ export function resetSearchState() {
 	openMdSpanCache.clear();
 }
 
-// --- Search query history (persisted across reloads, up to 25 queries) -------
-const HISTORY_KEY = "search.history";
-const HISTORY_MAX = 25;
-function loadHistory(): string[] {
-	try {
-		const parsed = JSON.parse(recall(HISTORY_KEY) ?? "[]");
-		return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, HISTORY_MAX) : [];
-	} catch {
-		return [];
-	}
-}
-const [queryHistory, setQueryHistory] = createSignal<string[]>(loadHistory());
-function recordHistory(q: string) {
-	const clean = q.trim();
-	if (!clean) return;
-	const next = [clean, ...queryHistory().filter((item) => item !== clean)].slice(0, HISTORY_MAX);
-	setQueryHistory(next);
-	remember(HISTORY_KEY, JSON.stringify(next));
+// --- Search query history (persisted across reloads) ---------------------------
+const searches = boxHistory("search.history");
+const replacements = boxHistory("search.replacements");
+/** A search typed is kept once it has stood this long, or the box is left: not each word on the way to it. */
+const STANDS_MS = 2000;
+let standing: ReturnType<typeof setTimeout> | undefined;
+/** ArrowUp and ArrowDown (also with Alt) in one of the two boxes. True when the box holds another text now. */
+function stepThrough(history: ReturnType<typeof boxHistory>, e: KeyboardEvent & { currentTarget: HTMLInputElement }): boolean {
+	if ((e.key !== "ArrowUp" && e.key !== "ArrowDown") || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return false;
+	const text = e.key === "ArrowUp" ? history.older(e.currentTarget.value) : history.newer();
+	if (text === undefined) return false;
+	e.preventDefault();
+	e.currentTarget.value = text;
+	return true;
 }
 
 // --- Expanded metadata search grammar ----------------------------------------
@@ -695,8 +692,6 @@ export type SearchTestHooks = {
 
 export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTestHooks?: (hooks: SearchTestHooks) => void }) {
 	let input = (props?.initialInputEl ?? undefined) as HTMLInputElement;
-	let historyIdx = -1;
-	let historyDraft = "";
 	const keepFocusInSearch = (prev: Element | null = document.activeElement) => recoverSearchFocus(prev, input);
 
 	const currentWsKey = createMemo(() => workspaceKey() ?? "");
@@ -902,8 +897,9 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			setCollapsed(new Set<string>());
 			setActiveHitKey(null);
 		}
-		if (overrides.record !== false) recordHistory(rawQuery);
-		historyIdx = -1;
+		clearTimeout(standing);
+		if (overrides.record !== false) (searches.leave(), searches.add(rawQuery));
+		else standing = setTimeout(() => untrack(asked) === rawQuery && searches.add(rawQuery), STANDS_MS);
 		setStatus("busy");
 		setAsked(rawQuery);
 		keepFocusInSearch(prevActive);
@@ -1271,6 +1267,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		(wanted) => {
 			if (!wanted || !input) return;
 			setRequest(null);
+			searches.leave();
 			input.value = wanted.query;
 			setTyped(wanted.query);
 			queueMicrotask(() => {
@@ -2292,10 +2289,12 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 	const openMatch = (line: LineHit, keep: boolean) => {
 		const first = line.matches[0]!;
 		setActiveHitKey(`${line.path}:${line.line}`);
-		if (asked()) recordHistory(asked());
+		searches.add(asked());
 		void openFile(line.path, {
 			...(keep ? { keep: true } : { preview: true }),
-			reveal: { line: line.line, column: first.column, endLine: line.line, endColumn: first.column + first.length },
+			// One click shows the place and leaves the keyboard on the hit, as VS Code does: Delete, which takes a hit off the
+			// list, deleted the text in the file. A double click or Enter goes to it.
+			reveal: { line: line.line, column: first.column, endLine: line.line, endColumn: first.column + first.length, preserveFocus: !keep },
 		});
 	};
 
@@ -2305,7 +2304,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		const startWsKey = workspaceKey();
 		const first = line.matches[0]!;
 		setActiveHitKey(`${line.path}:${line.line}`);
-		if (asked()) recordHistory(asked());
+		searches.add(asked());
 		await openToSide(line.path);
 		if (workspaceResetEpoch() !== startEpoch || state.workspace?.root !== startRoot || workspaceKey() !== startWsKey) return;
 		if (!isUntitled(line.path) && !isInsideWorkspace(line.path, snapshot(state).workspace)) return;
@@ -2891,13 +2890,14 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 									ref={(el) => (input = el)}
 									value={typed()}
 									onInput={(e) => {
-										historyIdx = -1;
+										searches.leave();
 										const val = e.currentTarget.value;
 										setTyped(val);
 										scheduleSearch({ query: val });
 									}}
 									onBlur={() => {
-										if (typed().trim() && asked() === typed()) recordHistory(typed());
+										searches.leave();
+										if (asked() === typed()) searches.add(typed());
 									}}
 									id="search-input"
 									data-autofocus=""
@@ -2908,30 +2908,12 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 									placeholder="Search"
 									onKeyDown={(e) => {
 										const el = e.currentTarget;
-										const hist = queryHistory();
-										if (
-											(e.key === "ArrowUp" || (e.altKey && e.key === "ArrowUp")) &&
-											hist.length &&
-											(e.altKey || historyIdx >= 0 || !el.value || (el.selectionStart === 0 && el.selectionEnd === 0))
-										) {
-											e.preventDefault();
-											if (historyIdx < 0) historyDraft = el.value;
-											historyIdx = Math.min(hist.length - 1, historyIdx + 1);
-											const nextVal = hist[historyIdx] ?? "";
-											el.value = nextVal;
-											setTyped(nextVal);
-											scheduleSearch({ query: nextVal }, 120);
+										if (stepThrough(searches, e)) {
+											setTyped(el.value);
+											scheduleSearch({ query: el.value }, 120);
 											return;
 										}
-										if ((e.key === "ArrowDown" || (e.altKey && e.key === "ArrowDown")) && historyIdx >= 0) {
-											e.preventDefault();
-											historyIdx--;
-											const nextVal = historyIdx < 0 ? historyDraft : (hist[historyIdx] ?? "");
-											el.value = nextVal;
-											setTyped(nextVal);
-											scheduleSearch({ query: nextVal }, 120);
-											return;
-										}
+										if (e.key === "ArrowUp") return e.preventDefault();
 										if (e.key === "ArrowDown" && focusRowsBelow(el)) e.preventDefault();
 									}}
 								/>
@@ -2971,7 +2953,9 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 										placeholder="Replace"
 										title={regex() ? "Replace ($1 for capture group, $& for whole match)" : "Replace"}
 										value={replacement()}
-										onInput={(e) => setReplacement(e.currentTarget.value)}
+										onInput={(e) => (replacements.leave(), setReplacement(e.currentTarget.value))}
+										onBlur={() => (replacements.leave(), replacements.add(replacement()))}
+										onKeyDown={(e) => void (stepThrough(replacements, e) && setReplacement(e.currentTarget.value))}
 									/>
 									<div class="search-inline-toggles">
 										<IconButton

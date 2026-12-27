@@ -57,6 +57,6 @@ export const takingEdits = (lines: readonly string[], conflicts: readonly Confli
 	});
 
 /** The conflict to go to from a line: the next one after it or the last one before, round the ends. */
-export function conflictFrom(conflicts: readonly Conflict[], line: number, back = false): Conflict | undefined {
+export function conflictFrom<T extends { start: number }>(conflicts: readonly T[], line: number, back = false): T | undefined {
 	return back ? (conflicts.findLast((each) => each.start < line) ?? conflicts.at(-1)) : (conflicts.find((each) => each.start > line) ?? conflicts[0]);
 }

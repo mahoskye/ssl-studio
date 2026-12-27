@@ -1070,6 +1070,34 @@ export function docsGoverningFile(
 	);
 }
 
+/** How a paper stands to a script it says something about, where a change of the script may make it untrue. */
+const SAYS_WHAT_IT_DOES = new Set(["plan target", "plan doc", "paired plan", "spec reference", "source:", "schema source:"]);
+
+/**
+ * Of the papers that go with a script, those to look at when it changes: its plan, its spec, the description of its
+ * table, and its ticket while that is open. A decision, a review or a row of a registry that only names the script was
+ * written for its day, and is not among them (ADR 0108). A spec that writes "Lots.Due" and gives no path is that script's
+ * own when its title or its file is called so too: any spec names some others that its script calls.
+ */
+export function docsToLookAt(files: readonly DocFile[], filePath: string, root?: string | null): GoverningDoc[] {
+	/** "DueList", "due-list" and "Due list" have the same words. */
+	const wordsOf = (text: string) => text.replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+	const script = wordsOf(slashes(filePath).split("/").at(-1)!.replace(/\.[^.]+$/, "")).join("");
+	/** Whole words of the name make the script's: "Overdue letters" is not of Due. */
+	const names = (words: readonly string[]) =>
+		words.some((_, from) => {
+			let so = "";
+			for (let at = from; at < words.length && so.length < script.length; at++) so += words[at];
+			return so === script;
+		});
+	const calledSo = (file: DocFile) => script !== "" && [file.title ?? "", slashes(file.name).split("/").at(-1)!].some((name) => names(wordsOf(name)));
+	return docsGoverningFile(files, filePath, root).filter(({ file, reason }) => {
+		const tone = toneOf(file.status);
+		if (file.group === "tickets") return tone !== "done" && tone !== "off";
+		return (SAYS_WHAT_IT_DOES.has(reason) || (reason === "names the script" && file.group === "specs" && calledSo(file))) && tone !== "off";
+	});
+}
+
 /**
  * Returns every script/code reference tied to a ticket across its plans, specs,
  * ticket body, linked notes/decisions/questions, and CSV registry rows.

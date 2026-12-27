@@ -437,7 +437,7 @@ const { answerUnit, discardRun, hasScopedSpecUnits, loadRun, readScript, resetBu
 const { updateAffectedTests, writeTests } = await import("../src/view/plan/testScript");
 const { driftFor, openProcedure, openScript, readDrift, readProcedurePreview, resolveLinkedDocPath, resolvePlanScriptPath, resolveReference, scriptUri } = await import("../src/view/plan/drift") as any;
 const { trackPlan } = await import("../src/view/plan/check");
-const { parsePlan, printPlan } = await import("../src/view/plan/model");
+const { edgeAtLine, nodeLines, parsePlan, printPlan } = await import("../src/view/plan/model");
 const { addQuestions, planHash, printSpec } = await import("../src/view/plan/assist");
 const { nodePrints, recordBuilt } = await import("../src/view/plan/built");
 const { forgetPlaces, placesGoAlong } = await import("../src/view/editor/places");
@@ -1547,6 +1547,42 @@ describe("Planning Mode — Bridge, Runtime Automation, Hygiene & Source Contrac
 // 3. CYCLE 2 REAL SOLID 2.0.3 MOUNTS & ADVERSARIAL RATCHETS (D1-D14)
 // =============================================================================
 describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () => {
+	test("[REQ-03] a chart goes to the step a search result is in, when it is opened there and when it is in front already", async () => {
+		const { planPath } = setupPlanWorkspace({ readOnly: false });
+		const { openFile, revealInFront } = await import("../src/view/state");
+		const text = documents.get(canonical(planPath))!.model.getValue();
+		const plan = (parsePlan(text) as { plan: any }).plan;
+		const lines = nodeLines(text, plan);
+		const [first, second] = plan.nodes.slice(1, 3).map((node: { id: string }) => lines.get(node.id)!);
+		setState((s) => {
+			s.centerView = "editors";
+			s.groups = [{ tabs: [planPath], active: planPath, pinned: [], mode: "text" }] as any;
+			s.activeGroup = 0;
+			s.cursor = { line: 1, column: 1 };
+		});
+		flush();
+		await openFile(planPath, { preview: true, reveal: { line: first, column: 5, preserveFocus: true } });
+		flush();
+		const dispose = createRoot((d) => {
+			PlanView({ path: planPath, group: 0, mode: "chart" });
+			return d;
+		});
+		flush();
+		await Bun.sleep(5);
+		flush();
+		expect(state.cursor.line).toBe(first);
+		// False when nothing in front takes the place that was asked for.
+		expect(revealInFront(planPath, { line: second, preserveFocus: true })).toBe(true);
+		flush();
+		expect(state.cursor.line).toBe(second);
+		dispose();
+		expect(revealInFront(planPath, { line: first })).toBe(false);
+		// A hit in an arrow is that arrow, on each of its lines.
+		const at = text.split("\n").findIndex((line: string) => line.includes('"to"')) + 1;
+		expect(edgeAtLine(text, at)).toEqual({ from: plan.edges[0].from, to: plan.edges[0].to });
+		expect(edgeAtLine(text, first)).toBeNull();
+	});
+
 	test("[D7][D10][D12][D13][REQ-02][REQ-03][REQ-15][REQ-16][REQ-24][CTR-10][STATE-09] Real Solid 2.0.3 createRoot mounts of PlanView (chart, text, corrupt, split), PlanTextView, PlanAssistant, PlanCodeDrilldown, PlanTests & Palette emit zero diagnostics and clean up bridges", async () => {
 		const { planPath, planObj } = setupPlanWorkspace({ readOnly: false, built: true });
 		const secondPath = "/ws/design/BenchUnit01.plan.json";
@@ -1875,7 +1911,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		await newPlanCommand();
 		expect(writeCalls.length).toBe(0);
 
-		// 4. Mid-prompt RO toggle blocks newPlanCommand before backend.write
+		// 4. Mid-prompt RO toggle blocks newPlanCommand before backend.write: the dialog itself says why
 		setupPlanWorkspace({ readOnly: false });
 		askHandler = async () => {
 			setState((s) => {
@@ -1893,7 +1929,13 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		};
 		await newPlanCommand();
 		expect(writeCalls.length).toBe(0);
-		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// A plan is the first folder's: another one is not offered, only to be refused then.
+		setupPlanWorkspace({ readOnly: false, extraFolders: [{ path: "/lib", name: "Library", primary: false, readOnly: false }] });
+		askHandler = async () => "/lib/BenchUnit04";
+		const saidBefore = state.messages.length;
+		await newPlanCommand();
+		expect([writeCalls.length, state.messages.slice(saidBefore).map((m) => m.text)]).toEqual([0, []]);
 
 		// 5. importMermaidPlanCommand aborts on same-Primary [A, B] -> [A, C] switch mid-prompt
 		setupPlanWorkspace({ readOnly: false });

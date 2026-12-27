@@ -538,21 +538,23 @@ export function MarkdownInspector() {
 		if (step.write !== null && d) writeYamlInner(d, step.write, written);
 	};
 
-	const focusYamlInput = () => {
+	const focusYamlInput = (quiet = false) => {
 		queueMicrotask(() => {
 			if (!yamlInputEl) return;
-			yamlInputEl.focus();
+			if (!quiet) yamlInputEl.focus();
 			yamlInputEl.scrollIntoView({ block: "nearest" });
 		});
 	};
 
-	const ensureFrontmatterAndOpenYaml = () => {
+	const ensureFrontmatterAndOpenYaml = (quiet = false) => {
 		if (isRead()) return;
 		const p = path();
 		const d = activeMdDoc();
 		if (!p || !d) return;
 		const cur = d.model.getValue();
 		if (!frontMatterInnerSpan(cur)) {
+			// A look alone changes nothing.
+			if (quiet) return;
 			if (hasUnclosedFrontMatter(cur)) {
 				notify("Fix the unclosed YAML frontmatter block (missing closing ---) in Source mode first.", "error");
 				return;
@@ -569,7 +571,7 @@ export function MarkdownInspector() {
 		}
 		setPropsOpen(true);
 		setEditYaml(true);
-		focusYamlInput();
+		focusYamlInput(quiet);
 	};
 
 	const toggleEditYaml = () => {
@@ -992,13 +994,14 @@ export function MarkdownInspector() {
 		(req) => {
 			if (!req || req.tab !== "info" || !req.focus || req.seq <= lastConsumedFocusSeq) return;
 			lastConsumedFocusSeq = req.seq;
+			if (req.path && canonical(req.path) !== untrack(path)) return;
 			const target = req.focus;
 			untrack(() => {
 				if (target === "properties") {
 					setPropsOpen(true);
 					requestAnimationFrame(() => propsSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
 				} else if (target === "yaml") {
-					if (!isRead()) ensureFrontmatterAndOpenYaml();
+					if (!isRead()) ensureFrontmatterAndOpenYaml(req.quiet);
 					else setPropsOpen(true);
 					requestAnimationFrame(() => propsSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
 				} else if (target === "work") {

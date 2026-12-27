@@ -186,6 +186,7 @@ describe("docChecks structural & health diagnostics", () => {
 				path: "/ws/docs/specs/orphan.md",
 				status: "draft",
 			}),
+			base({ group: "specs", name: "kept.md", path: "/ws/docs/specs/kept.md", status: "draft", tickets: ["LIMS-2"] }),
 		];
 		const notes = docChecks(files);
 		expect(notes.some((n) => n.text.includes("Duplicate ticket key LIMS-1"))).toBe(true);

@@ -1320,6 +1320,23 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		expect(state.messages.at(-1)?.text).toContain("“New script…” makes one");
 	});
 
+	test("[REQ-09] of several exports the one that has just come is offered first, and of those of one checkout the later name", async () => {
+		const came: Record<string, number> = { "_inbox/jira-export.csv": 10, "_inbox/jira-export-0608.csv": 10, "_inbox/jira-export-0610.csv": 90, "notes/prices.csv": 99 };
+		let offered: string[] = [];
+		quickPickHandler = (options: any) => ((offered = options.items.map((item: any) => item.label)), null);
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0]).replace(`${ROOT}/`, "");
+				if (method === "files") return Object.keys(came).map((each) => `${ROOT}/${each}`);
+				if (method === "read" && path in came) return { path: args[0], binary: false, text: "Issue key,Summary\n", mtime: came[path]! * 60_000 };
+				if (method === "docs") return [];
+				return null;
+			},
+			() => viewDocs.importTickets(),
+		);
+		expect(offered).toEqual(["jira-export-0610.csv", "jira-export-0608.csv", "jira-export.csv", "prices.csv", "Another file…"]);
+	});
+
 	test("[REQ-09] an imported ticket that says nothing of when it is done has no task that nobody asked for", async () => {
 		const files: Record<string, string> = {
 			"export.csv": 'Issue key,Summary,Status,Description\nEPIC-1,The whole of it,To Do,Bring it in.\nEPIC-2,A part,To Do,"Do it.\n\nh3. Acceptance criteria\n* It is there"\n',
@@ -1685,9 +1702,14 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		});
 		setState((s) => void (s.lsp.state = "running"));
 		flush();
+		// A server that goes on reading is not waited for as long as the app does.
+		const { callsWait } = viewDocs;
+		const waited = callsWait.ms;
+		callsWait.ms = 400;
 		try {
 			await run();
 		} finally {
+			callsWait.ms = waited;
 			session.capabilities = before.capabilities;
 			(session as any).request = before.request;
 			(session as any).waitReady = before.waitReady;
@@ -1740,6 +1762,8 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			});
 			// Everything of it is done: it is out, or as good as.
 			await bundleOf([releaseTicket("LIMS-7")], calling, changed, [], undefined, look);
+			// In two releases it is looked at for each, and the two together are none.
+			await bundleOf([releaseTicket("LIMS-7", { status: "in-progress", release: "R1, R2" })], calling, changed, [], undefined, look);
 		}, () => reading);
 		const uncommitted = "note: One file is not committed, so no release holds it as it is now: src/Held.ssl.";
 		expect(seen).toEqual([
@@ -1753,6 +1777,13 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				],
 			},
 			{ known: true, texts: [] },
+			{
+				known: true,
+				texts: ["R1", "R2"].flatMap((release) => [
+					`warn: Release ${release} calls what is not in this folder: Reagents.Gone (called by src/Rules.ssl). Make sure that the target has it.`,
+					`note: Release ${release} calls scripts that are not in it, and the target has to have them: src/Shared.ssl (called by src/Rules.ssl).`,
+				]),
+			},
 		]);
 	});
 
@@ -1778,7 +1809,8 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 	});
 
 	test("[REQ-18] Health has the calls that lead to a script that is not here, though others of its category are", async () => {
-		const { releaseChecks, refreshReleaseChecks, useReleaseChecksCount } = await import("../src/view/releaseChecks");
+		const { LOOKED_AT_UNASKED, releaseChecks, refreshReleaseChecks, useReleaseChecksCount } = await import("../src/view/releaseChecks");
+		const bySelf: unknown[] = [];
 		const seen: string[][] = [];
 		const look = async (withCalls: boolean) => {
 			await refreshReleaseChecks(withCalls);
@@ -1791,8 +1823,45 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				await look(false);
 				await look(true);
 				await look(false);
-				// Once they are mended the shell sees that by itself: its icon went on counting them until Health was opened.
+				// Counted beside the open script's name, it is listed there too.
+				const { Health } = await import("../src/view/panels/Health");
+				const g = globalThis as any;
+				const listed: string[] = [];
+				const go = (node: any): void => {
+					if (Array.isArray(node)) return node.forEach(go);
+					if (!node || typeof node !== "object" || ("when" in (node.props ?? {}) && !node.props.when)) return;
+					if (Array.isArray(node.props?.each)) listed.push(...node.props.each.flatMap((one: any) => (typeof one?.text === "string" ? [one.text] : [])));
+					const { when, children } = node.props ?? {};
+					go(when && typeof children === "function" ? children(() => when) : children);
+				};
+				setState((s) => void (s.groups = [{ tabs: [`${ROOT}/src/Rules.ssl`], active: `${ROOT}/src/Rules.ssl` }]));
+				flush();
+				g.__sslCaptureJsx = true;
+				try {
+					createRoot((dispose) => (go(Health()), dispose))();
+				} finally {
+					delete g.__sslCaptureJsx;
+					setState((s) => void (s.groups = [{ tabs: [], active: null }]));
+					flush();
+				}
+				expect(listed).toContain("Reagents.Gone is not here, and 3 files call it: Rules.ssl, Shared.ssl, Held.ssl.");
+				// One that is here under another category is named, as what there is: whether it is meant cannot be told from here.
 				const { session } = await import("../src/view/lsp/session");
+				const { monaco } = await import("../src/view/editor/monaco");
+				const at = (name: string) => ({ uri: monaco.Uri.file(`${ROOT}/${name}`).toString(), range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } } });
+				const names = ["src/Rules.ssl", "src/Reagents/Lots.ssl"];
+				(session as any).request = async () => ({
+					indexing: false,
+					nodes: [...names.map((name) => ({ id: name, kind: "script", name, location: at(name) })), { id: "old", kind: "unresolved", name: "Chemicals.Lots" }],
+					edges: [
+						{ from: names[0], to: names[1], kind: "ExecFunction", resolved: true, target: "Reagents.Lots", location: at(names[0]!) },
+						{ from: names[0], to: "old", kind: "ExecFunction", resolved: false, location: at(names[0]!) },
+					],
+				});
+				await refreshReleaseChecks(true);
+				flush();
+				expect(releaseChecks().map((check) => check.text)).toEqual(["Chemicals.Lots is not here, and Rules.ssl calls it. There is a Reagents.Lots here."]);
+				// Once they are mended the shell sees that by itself: its icon went on counting them until Health was opened.
 				(session as any).request = async () => ({ indexing: false, nodes: [], edges: [] });
 				const stop = createRoot((dispose) => (useReleaseChecksCount(5, 1000), dispose));
 				setState((s) => void (s.treeVersion += 1));
@@ -1802,6 +1871,35 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				expect(releaseChecks()).toEqual([]);
 			});
 		}, undefined, ["src/Shared.ssl", "src/Held.ssl"]);
+		// After a change of commit it looks by itself, once, and again when the server was started anew: a pull brings calls to
+		// what has another name here. Not in a large project.
+		await withCalls(async () => {
+			for (const scripts of [1, LOOKED_AT_UNASKED]) {
+				gitAsked.head = "3".repeat(40);
+				const files = { ...calling, "src/Reagents/Lots.ssl": ":RETURN 1;", ...Object.fromEntries(Array.from({ length: scripts }, (_, at) => [`src/More/S${at}.ssl`, ""])) };
+				await bundleOf([], files, { log: {} }, [], undefined, async () => {
+					const { session } = await import("../src/view/lsp/session");
+					const answer = (session as any).request;
+					let asked = 0;
+					(session as any).request = async () => ({ indexing: false, nodes: [], edges: [] });
+					await refreshReleaseChecks(true);
+					(session as any).request = async () => (asked++, answer());
+					const stop = createRoot((dispose) => (useReleaseChecksCount(5, 20), dispose));
+					flush();
+					await new Promise((done) => setTimeout(done, 60));
+					const first = asked;
+					setState((s) => void (s.lsp.state = "stopped"));
+					flush();
+					setState((s) => void (s.lsp.state = "running"));
+					flush();
+					await new Promise((done) => setTimeout(done, 60));
+					stop();
+					gitAsked.head = undefined;
+					bySelf.push([releaseChecks().map((check) => check.text), first, asked]);
+				});
+			}
+		});
+		expect(bySelf).toEqual([[["Reagents.Gone is not here, and Rules.ssl calls it."], 1, 2], [[], 0, 0]]);
 		const lost = ["Rules.ssl:1 warn Reagents.Gone is not here, and 3 files call it: Rules.ssl, Shared.ssl, Held.ssl."];
 		expect(seen).toEqual([[], lost, lost]);
 	});
@@ -3024,7 +3122,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 
 	test("C2-D3 [REQ-02][REQ-15][KNOB-06][STATE-05][CTR-07]: Docs filter state resets on full workspace switch (even with same Primary root), preserves on live mutation, and auto-clears deleted activeTag", async () => {
 		let curDocs: DocFile[] = [
-			{ path: `${ROOT}/docs/tickets/LIMS-1.md`, name: "LIMS-1.md", group: "tickets", exists: true, ticket: "LIMS-1", status: "open", release: "v2.0", tags: ["lims", "urgent"] },
+			{ path: `${ROOT}/docs/tickets/LIMS-1.md`, name: "LIMS-1.md", group: "tickets", exists: true, ticket: "LIMS-1", status: "open", release: "v2.1, v2.0", tags: ["lims", "urgent"] },
 		];
 		let truncResponse: { folder: string; limit: number; total: number }[] = [{ folder: "docs", limit: 500, total: 505 }];
 		await withMockBackend(
@@ -3061,6 +3159,8 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 					flush();
 					await new Promise((r) => setTimeout(r, 220));
 					expect(docs().length).toBe(1);
+					// One ticket for two releases: the filter offers each of them.
+					expect(ctrl.releases()).toEqual(["v2.0", "v2.1"]);
 
 					ctrl.setFilter("sample");
 					ctrl.setMode("active");

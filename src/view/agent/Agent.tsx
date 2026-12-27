@@ -16,7 +16,7 @@ import { diagnostics as lspDiagnostics, session as lspSession } from "../lsp/ses
 import { analyzeStrictly } from "../lsp/strict";
 import { mend } from "./mend";
 import { runDataSource, scriptCallName } from "../../shared/callPath";
-import { changes, keep, mark, newProblems, newTurn, restoreChanges, see, seeProblem, takenBackIn, undo, type AgentChange } from "./editorTools";
+import { changes, keep, mark, newProblems, newTurn, restoreChanges, see, seeProblem, takenBackIn, undo, wentAlong, type AgentChange } from "./editorTools";
 import { review, openReview, problemsOf, refreshSslProposalChecks, type Check, type Problem } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import {
@@ -91,6 +91,7 @@ import {
 	type PreparedContextResult,
 	type Waiting,
 } from "./logic";
+import { countHistoryEntries } from "../../shared/houseStyle";
 import { formatDiagnosticsForPrompt, formatDiagnosticWithHint, SSL_ESSENTIALS_GUARDRAIL, sslLayout, STARTER_PACK_ITEMS, type DiagnosticLike } from "../../shared/sslStarterPack";
 import { buildReplyLinkIndex, followReplyKeyDown, followReplyLink, renderReply, type ReplyLinkIndex } from "./markdown";
 import { notePath, proposalOf, resetTidy, runStep, showReview, startTidy, STEPS, tidy } from "./tidy";
@@ -133,10 +134,9 @@ import { docs, createFileWithText, isTestScript } from "../project";
 import { appendNoteToTicket, promoteToKnowledge, saveAsSnippet, staleCatalogSummary, staleCatalogSummaryAsync, ticketAtHand, updateCatalogs, workPrompt } from "../projectDocs";
 import { languageFor } from "../editor/languages";
 import { recall, remember } from "../graph/canvas";
-import { displayKeyForPlatform, isMacPlatform } from "../keys";
 
-/** Platform-aware shortcut label for sending the Agent composer prompt (`Cmd+Enter` on macOS, `Ctrl+Enter` elsewhere; C3-14). */
-export const composerSendShortcutLabel = (mac = isMacPlatform()): string => displayKeyForPlatform("ctrl+enter", mac);
+/** What the button's tip says of the keys (ADR 0109). */
+const SEND_KEYS = "Enter; Shift+Enter makes a new line";
 
 export type AgentDraftOptions = {
 	cleanContext?: boolean;
@@ -392,16 +392,22 @@ export function configuredPaidModelFor(
 	return !isLocalModelRef(modelRefStr, ownModels);
 }
 
-/** Pure keyboard guard for composer Ctrl/Cmd+Enter send, ignoring active IME composition (C2-08, ADR 0034). */
+/**
+ * Enter sends, as in VS Code's chat, and so does Ctrl/Cmd+Enter; Shift+Enter and Alt+Enter make a line (ADR 0109). An
+ * Enter that ends what an input method writes, and one that is held down, send nothing (C2-08).
+ */
 export function shouldSendOnComposerKeyDown(e: {
 	key: string;
 	ctrlKey?: boolean;
 	metaKey?: boolean;
+	shiftKey?: boolean;
+	altKey?: boolean;
+	repeat?: boolean;
 	isComposing?: boolean;
 	keyCode?: number;
 }): boolean {
-	if (e.isComposing || e.keyCode === 229) return false;
-	return e.key === "Enter" && Boolean(e.ctrlKey || e.metaKey);
+	if (e.isComposing || e.keyCode === 229 || e.repeat) return false;
+	return e.key === "Enter" && !e.shiftKey && !e.altKey;
 }
 
 /** True only while the same workspace identity remains open with no intervening full workspace reset (C2-01, C2-09). */
@@ -720,7 +726,7 @@ const cutShort = (sent: number) => `, first ${sent} characters`;
 const CUT_SHORT = /^procedure ([^,]+),.*, first (\d+) characters$/;
 
 /** `script` is the whole script's text, when the code is one procedure of it and the model has room for the rest too. */
-type QuestionCode = { label: string; code: string; script?: string };
+type QuestionCode = { label: string; code: string; script?: string; /** The text of the script, where the code is all of it. */ whole?: string };
 
 /** Where the user is when they ask. Taken at once: the agent may have to start first, and they can go to another file meanwhile. */
 /** Where a question is asked: the selection, or the place of the cursor. */
@@ -749,13 +755,14 @@ export async function codeForQuestion(asked = askedAt()): Promise<QuestionCode |
 	if (model.isDisposed()) return null;
 	const most = room(PROCEDURE_CHARS, budgetNow());
 	const script = model.getValue();
-	if (!found) return script.trim() && script.length <= most ? { label: `the whole script, lines 1-${model.getLineCount()}`, code: script } : null;
+	if (!found) return script.trim() && script.length <= most ? { label: `the whole script, lines 1-${model.getLineCount()}`, code: script, whole: script } : null;
 	const { startLineNumber, endLineNumber } = found.range;
 	const code = model.getValueInRange({ startLineNumber, startColumn: 1, endLineNumber, endColumn: model.getLineMaxColumn(endLineNumber) });
 	const sent = cut(code, most);
 	const label = `procedure ${found.name}, lines ${startLineNumber}-${endLineNumber}${sent === code ? "" : cutShort(most)}`;
 	// Only to a model with room to spare: to a small one the rest would push out what the user chose to send.
-	return { label, code: sent, ...(budgetNow().scale > 1 && script.length <= most && script.trim() !== code.trim() ? { script } : {}) };
+	const whole = sent.trim() === script.trim();
+	return { label, code: sent, ...(whole ? { whole: script } : budgetNow().scale > 1 && script.length <= most ? { script } : {}) };
 }
 
 /**
@@ -1317,16 +1324,17 @@ const BEGINS_LINES = 40;
  * project of forty scripts with short headings got new ones with the long heading of ours, for want of being shown one.
  * One that is empty, as a new file is, shows nothing: the next is taken.
  */
-async function scriptBeside(paths: readonly string[], open: string | undefined, root: string): Promise<{ name: string; begins: string } | undefined> {
+async function scriptBeside(paths: readonly string[], open: string | undefined, root: string): Promise<{ name: string; begins: string; keepsChanges: boolean } | undefined> {
 	// A test, or a snippet kept with the documents, is no example of the project's code, in front or not.
 	const docs = folderParts(snapshot(state).project?.docs ?? "docs");
 	const isExample = (path: string) => /\.ssl$/i.test(path) && !isTestScript(path) && !(docs.length && isInside(joinPath(root, ...docs), path));
 	const scripts = paths.filter(isExample);
 	const inOrder = new Set([...(open && isExample(open) ? [open] : []), ...scripts.filter((each) => open && isInside(dirName(open), each)), ...scripts]);
-	for (const path of [...inOrder].slice(0, 8)) {
-		const text = (await readForPrompt(path, root)) ?? "";
-		const begins = text.split(/\r?\n/).slice(0, BEGINS_LINES).join("\n").trim().slice(0, 2400);
-		if (begins) return { name: relativeTo(root, path).replace(/\\/g, "/"), begins };
+	const read = await Promise.all([...inOrder].slice(0, 8).map(async (path) => ({ path, lines: ((await readForPrompt(path, root)) ?? "").split(/\r?\n/).slice(0, BEGINS_LINES) })));
+	const keepsChanges = read.some(({ lines }) => countHistoryEntries(lines) > 0);
+	for (const { path, lines } of read) {
+		const begins = lines.join("\n").trim().slice(0, 2400);
+		if (begins) return { name: relativeTo(root, path).replace(/\\/g, "/"), begins, keepsChanges };
 	}
 	return undefined;
 }
@@ -1471,6 +1479,7 @@ async function runAskAbout(
 			question,
 		},
 	);
+	const attached = await Promise.all((workOpts.ticketFiles ?? []).map(async (file) => ({ at: file.path, all: await readWorkspaceFileForPrompt(file.path, wsNow) })));
 	if (!sameWorkspace()) return false;
 	// The conversation's session was ended while the context was being read (another model was picked, New, opencode
 	// stopped). What was prepared is what that session had not seen yet, and asking with its id would carry on the
@@ -1486,6 +1495,12 @@ async function runAskAbout(
 		editorTools,
 		takenBack: undone.files,
 	});
+	// A script or an attached file went along whole, and the agent is told not to read what is there: unless it was left
+	// out for want of room.
+	const lines = (of: string) => of.replaceAll("\r\n", "\n");
+	for (const { at, all } of [...(path ? [{ at: path, all: context?.script ?? context?.whole ?? null }] : []), ...attached]) {
+		if (all?.trim() && lines(text).includes(lines(all).trim())) wentAlong(canonical(at), all);
+	}
 	const nativeLabels = [
 		...(activeRuntimeAgent && ctx.activeCustomAgent ? [`agent:${ctx.activeCustomAgent.name}`] : []),
 		...resolvedNativeSkillIds.map((id) => `skill:${id}`),
@@ -2585,9 +2600,9 @@ function ChangedFiles(props: { leave: () => void }) {
 	createEffect(() => workspaceKey(), () => restoreChanges());
 	// A file that is opened again has its marks again.
 	createEffect(
-		() => [activePath(), activeDoc()?.model, list().find((c) => c.path === activePath())?.before] as const,
-		([path, model, before]) => {
-			if (path && model && before !== undefined) mark(path, { before });
+		() => [activePath(), activeDoc()?.model, list().find((c) => c.path === activePath())?.after] as const,
+		([path, model, after]) => {
+			if (path && model && after !== undefined) mark(path, snapshot(changes).list.find((c) => c.path === path));
 		},
 	);
 	const name = (path: string) => (list().filter((c) => baseName(c.path) === baseName(path)).length > 1 ? relativeInWorkspace(path) : baseName(path));
@@ -4187,6 +4202,8 @@ export function AgentPanel() {
 			e.preventDefault();
 			send();
 		}
+		// Held down, it makes no lines in the box that it has just emptied.
+		else if (e.repeat && e.key === "Enter" && !e.shiftKey) e.preventDefault();
 	};
 
 	const promptMenuItems = (): MenuItem[] => {
@@ -4611,7 +4628,7 @@ export function AgentPanel() {
 				<textarea
 					ref={box}
 					aria-label="Question for the agent"
-					placeholder={agent.busy || agent.job ? `Type the next question: it is asked when this reply ends (${composerSendShortcutLabel()})` : `Ask about this code or type / for commands (${composerSendShortcutLabel()})`}
+					placeholder={agent.busy || agent.job ? "Type the next question: it is asked when this reply ends" : "Ask about this code or type / for commands"}
 					value={draft()}
 					onInput={(e) => {
 						setSlashDismissedFor(null);
@@ -4755,13 +4772,13 @@ export function AgentPanel() {
 					<Show
 						when={agent.busy}
 						fallback={
-							<button class="primary" type="submit" disabled={isBusy()} title={`Send (${composerSendShortcutLabel()})${preSendEstimate().tokens > 0 ? `. About ${preSendEstimate().tokens.toLocaleString("en-US")} tokens: ${preSendEstimate().summary}` : ""}`}>
+							<button class="primary" type="submit" disabled={isBusy()} title={`Send (${SEND_KEYS})${preSendEstimate().tokens > 0 ? `. About ${preSendEstimate().tokens.toLocaleString("en-US")} tokens: ${preSendEstimate().summary}` : ""}`}>
 								Send
 							</button>
 						}
 					>
 						<Show when={draft().trim()}>
-							<button type="submit" class="primary" title={`Ask this when the reply ends (${composerSendShortcutLabel()})`}>
+							<button type="submit" class="primary" title={`Ask this when the reply ends (${SEND_KEYS})`}>
 								Ask next
 							</button>
 						</Show>

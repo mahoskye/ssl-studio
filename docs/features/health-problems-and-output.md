@@ -174,6 +174,14 @@ Append-only chronological log of changes from the initial brownfield specificati
 | `2026-12-27` | Read-only line | Of the project only | A file of another folder is told by that folder (`REQ-07`). |
 
 ---
+| `2026-12-27` | A renamed category | Its calls not said | A call by the category's old name leads nowhere, and Health says what the script is called here. |
+| `2026-12-27` | Calls after a pull | Only in Health | Up to 600 scripts the shell looks by itself after each change of commit, and its icon counts them. |
+| `2026-12-27` | Calls to nothing | Asked without end | While there was one, the shell asked for all calls every few seconds. Now only after a change. |
+| `2026-12-27` | Open file's checks | Counted, not shown | A script, a query and any other file list what is counted beside their name, as a document does. |
+| `2026-12-27` | Plan or spec | Wanted a ticket | Said only where another plan or spec has one (0108). |
+| `2026-12-27` | Calls to nothing | "Call yourself" | A script that covers one of a vendor's by the same name is no renamed category. |
+| `2026-12-27` | Renamed category | One cover hid it | It is told unless every script that is called has a cover. |
+| `2026-12-27` | Calls to nothing | "Here it is X" | "There is a X here": a cover for a vendor's script looks the same. |
 
 ## 6. Verification & Traceability
 

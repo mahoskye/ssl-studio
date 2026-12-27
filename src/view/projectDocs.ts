@@ -51,6 +51,8 @@ import {
 import { languageFor } from "../shared/languages";
 import { changedSince, mergedTicket, signOf, signsOf, withComments, type TicketMerge, type TicketSigns } from "../shared/ticketMerge";
 import { calledOutside, callsToNothing, changesDatabase, releaseContents, type CalledOutside, type ReleaseCall, type ReleaseContents, type TicketSource } from "../shared/releaseContents";
+import { CODE_FILE } from "../shared/callPath";
+import { allReleases, isForRelease, releasesOf, sharedRelease } from "../shared/releases";
 import { headingAnchor, MAX_SHORT, MAX_TEXT } from "../shared/docTables";
 import {
 	addToFrontMatterList,
@@ -150,7 +152,7 @@ import {
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, READ_ONLY_HERE, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { sayCallsLeft } from "./renames";
 
 const today = () => localDay();
@@ -584,16 +586,19 @@ export async function newTicketFile(ticketFolder: string, key: string) {
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
-	const relFolder = relativeTo(startRoot, ticketFolder).split("\\").join("/");
-	const raw = (await ask(`New file in ${relFolder}/ (e.g. notes, samples/legacy.sql, fixtures/input.json)`))?.trim();
-	if (!raw || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-	const parsed = typedParts(raw, "file");
-	if ("problem" in parsed) return notify(parsed.problem, "error");
-	const parts = parsed.parts;
-	const last = parts.at(-1)!;
-	const withExt = /\.[A-Za-z0-9]+$/.test(last) ? parts : [...parts.slice(0, -1), `${last}.md`];
-	const target = joinPath(ticketFolder, ...withExt);
-	const fileName = withExt.at(-1)!;
+	const picked = await browsePath({
+		title: `New file for ${key}`,
+		mode: "save",
+		verb: "Create",
+		dir: ticketFolder,
+		ending: ".md",
+		within: foldersToBrowse(),
+		existing: "refuse",
+		problem: (at) => (isPathReadOnly(at) ? READ_ONLY_HERE : ""),
+	});
+	if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	const target = canonical(picked.path);
+	const fileName = baseName(target);
 	const isMd = /\.(md|markdown)$/i.test(fileName);
 	const stemTitle = fileName.replace(/\.(md|markdown)$/i, "").replace(/[-_]+/g, " ");
 	const initial = isMd ? `# ${stemTitle}\n\nReference notes for ${key}.\n` : "";
@@ -623,11 +628,21 @@ export async function importTickets(given?: string) {
 	// The files here that may be one, to choose from; the export that is open first, then those that are called one.
 	const mayBe = (await backend.files().catch(() => null)) ?? [];
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	// One of another open folder is named by its whole path.
+	const whereIs = (path: string) => (/^([a-z]:|\/)/i.test(path) ? path : joinPath(startRoot, path));
 	const inProject = mayBe
 		.map((path) => (isInside(startRoot, path) ? relativeTo(startRoot, path) : path).split("\\").join("/"))
-		.filter((path) => exported.test(path) && notProjectJson(joinPath(startRoot, path)) && !canonical(joinPath(startRoot, path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|registries|schema)\//.test(path));
+		.filter((path) => exported.test(path) && notProjectJson(whereIs(path)) && !canonical(whereIs(path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|registries|schema)\//.test(path));
 	const called = (path: string) => (path === inFolder ? 2 : /jira|export|ticket|issue|backlog/i.test(baseName(path)) ? 1 : 0);
-	const files = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])].sort((a, b) => called(b) - called(a) || byName(a, b));
+	const all = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])];
+	// The one that has just come first: what came before it is most likely in already. Files of one checkout are as old as
+	// each other, and there the later name is the later export. The dates of a few are enough.
+	const exports = all.filter((path) => called(path) === 1).sort((a, b) => byName(b.replace(exported, ""), a.replace(exported, "")));
+	const came = new Map(await Promise.all(exports.slice(0, 20).map(async (path) => [path, given ? 0 : ((await backend.read(whereIs(path)).catch(() => null))?.mtime ?? 0)] as const)));
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	const minute = (path: string) => Math.round((came.get(path) ?? 0) / 60_000);
+	const later = (a: string, b: string) => minute(b) - minute(a) || exports.indexOf(a) - exports.indexOf(b);
+	const files = [...all].sort((a, b) => called(b) - called(a) || (called(a) === 1 ? later(a, b) : byName(a, b)));
 	if (given && isInside(startRoot, given)) typed = relativeTo(startRoot, given).split("\\").join("/");
 	// With none that looks like one, the app's own dialog is the shorter way.
 	else if (files.some(called) || (files.length && state.info?.host !== "app")) {
@@ -5872,7 +5887,7 @@ type AskedCalls = { calls?: Promise<ReleaseCall[] | null>; say?: boolean };
 const CALLS_UNKNOWN = "What these scripts call was not looked at: the language server did not say.";
 
 /** How long the language server may take over what calls what: a release is not held up by one that does not answer. */
-const CALLS_WAIT = 8_000;
+export const callsWait = { ms: 8_000 };
 
 /** A path as the lists of a release have it: a file in another folder of the workspace begins with that folder's name. */
 const labelled = (path: string) => (isInside(root(), path) ? relativeTo(root(), path) : relativeInWorkspace(path)).split("\\").join("/");
@@ -5882,13 +5897,16 @@ async function callsBetween(): Promise<ReleaseCall[] | null> {
 	const [{ session }, { loadGraph }, { relationOf, scriptOf }] = await Promise.all([import("./lsp/session"), import("./graph/load"), import("./graph/model")]);
 	if (state.lsp.state !== "running" || !session.supports("ssl/callGraph")) return null;
 	const stop = new AbortController();
-	const timer = setTimeout(() => stop.abort(), CALLS_WAIT);
+	const timer = setTimeout(() => stop.abort(), callsWait.ms);
 	try {
 		const given = new Promise<null>((done) => stop.signal.addEventListener("abort", () => done(null)));
 		const graph = await Promise.race([loadGraph(() => {}, stop.signal).catch(() => null), given]);
 		// While files are still being read, a call into one of them looks like a call to nothing.
 		if (!graph || graph.truncated) return null;
 		const unknown = new Map(graph.nodes.filter((node) => node.kind === "unresolved").map((node) => [node.id, node.name]));
+		// Thousands of calls between a few hundred files: each file's name is worked out once.
+		const labels = new Map<string, string>();
+		const label = (path: string) => labels.get(path) ?? (labels.set(path, labelled(path)), labels.get(path)!);
 		return graph.edges
 			// A script may call itself by its whole name too, and by the one it had before.
 			.filter((edge) => edge.crossScript || edge.sites.some(({ as }) => as?.includes(".")))
@@ -5896,8 +5914,8 @@ async function callsBetween(): Promise<ReleaseCall[] | null> {
 			.filter((edge) => !unknown.has(edge.to) || !(/^doproc$/i.test(edge.kind ?? "") || relationOf(edge.kind) === "method"))
 			.flatMap((edge) => {
 				const name = unknown.get(edge.to);
-				const file = labelled(scriptOf(edge.to));
-				const call = { from: labelled(scriptOf(edge.from)), to: name === undefined ? file : null, name: name ?? file };
+				const file = label(scriptOf(edge.to));
+				const call = { from: label(scriptOf(edge.from)), to: name === undefined ? file : null, name: name ?? file };
 				if (!edge.sites.length) return [call];
 				const written = relationOf(edge.kind) !== "method";
 				return edge.sites.map(({ path, line, as }) => ({ ...call, ...(written && as ? { name: as } : {}), at: { path, line: line + 1 } }));
@@ -6068,15 +6086,16 @@ async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly 
  * What the releases that are not out yet need looked at (ADR 0065), for Health, which shows it for as long as it is so:
  * what their scripts call that is not in them, what was changed and is gone, and what is not committed. `known` is false
  * where the language server did not say what calls what, as while it still reads the files. `withCalls` looks at every
- * call there is for `lost`: the ones that lead to a script or a procedure that is not here.
+ * call there is for `lost`: the ones that lead to a script or a procedure that is not here. With a number it does so
+ * in a project of up to so many scripts.
  */
-export async function openReleaseChecks(withCalls = false): Promise<{ checks: DocCheck[]; lost?: DocCheck[]; known: boolean }> {
+export async function openReleaseChecks(withCalls: boolean | { upTo: number } = false): Promise<{ checks: DocCheck[]; lost?: DocCheck[]; known: boolean }> {
 	const allDocs = docs();
 	const byRelease = new Map<string, DocFile[]>();
 	for (const doc of allDocs) {
-		const release = doc.release?.trim();
-		if (!release || !doc.exists || doc.group !== "tickets" || !doc.ticket || isCatalog(doc) || isArchivedTicket(doc) || toneOf(doc.status) === "off") continue;
-		byRelease.set(release, [...(byRelease.get(release) ?? []), doc]);
+		const releases = releasesOf(doc.release);
+		if (!releases.length || !doc.exists || doc.group !== "tickets" || !doc.ticket || isCatalog(doc) || isArchivedTicket(doc) || toneOf(doc.status) === "off") continue;
+		for (const release of releases) byRelease.set(release, [...(byRelease.get(release) ?? []), doc]);
 	}
 	const checks: DocCheck[] = [];
 	const asked: AskedCalls = {};
@@ -6101,7 +6120,9 @@ export async function openReleaseChecks(withCalls = false): Promise<{ checks: Do
 			text: `${uncommitted.length === 1 ? "One file is" : `${uncommitted.length} files are`} not committed, so no release holds ${uncommitted.length === 1 ? "it" : "them"} as ${uncommitted.length === 1 ? "it is" : "they are"} now: ${uncommitted.slice(0, 8).join(", ")}${uncommitted.length > 8 ? ` and ${uncommitted.length - 8} more` : ""}.`,
 		});
 	if (!withCalls) return { checks, known };
-	const [calls, files] = await Promise.all([(asked.calls ??= callsBetween().catch(() => null)), backend.files().catch(() => [])]);
+	const files = await backend.files().catch(() => []);
+	if (typeof withCalls === "object" && (files ?? []).filter((path) => CODE_FILE.test(path)).length > withCalls.upTo) return { checks, known: true };
+	const calls = await (asked.calls ??= callsBetween().catch(() => null));
 	if (!calls) return { checks, known: false };
 	const lost = callsToNothing(calls, (files ?? []).map(labelled), state.project?.code ?? "").map((one): DocCheck => {
 		const by = one.by.map(baseName);
@@ -6109,7 +6130,7 @@ export async function openReleaseChecks(withCalls = false): Promise<{ checks: Do
 			level: "warn",
 			path: one.at?.path ?? pathInWorkspace(one.by[0]!),
 			...(one.at ? { line: one.at.line } : {}),
-			text: `${one.name} is not here, and ${by.length === 1 ? `${by[0]} calls it` : `${by.length} files call it: ${by.slice(0, 4).join(", ")}${by.length > 4 ? ` and ${by.length - 4} more` : ""}`}.`,
+			text: `${one.name} is not here, and ${by.length === 1 ? `${by[0]} calls it` : `${by.length} files call it: ${by.slice(0, 4).join(", ")}${by.length > 4 ? ` and ${by.length - 4} more` : ""}`}.${one.now ? ` There is a ${one.now} here.` : ""}`,
 		};
 	});
 	return { checks, lost, known };
@@ -7018,9 +7039,7 @@ export async function exportReleaseBundle(
 	if (!allTickets.length) return notify("No tickets exist in this project yet.");
 
 	const activeTickets = allTickets.filter((t) => !isArchivedTicket(t));
-	const releases = [...new Set(activeTickets.map((t) => t.release?.trim()).filter((r): r is string => Boolean(r)))].sort((a, b) =>
-		a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }),
-	);
+	const releases = allReleases(activeTickets.map((t) => t.release));
 	const doneTickets = activeTickets.filter((t) => toneOf(t.status) === "done");
 	const inProgTickets = activeTickets.filter((t) => toneOf(t.status) === "active");
 
@@ -7030,20 +7049,19 @@ export async function exportReleaseBundle(
 	if (options?.tickets?.length) {
 		baseTickets = options.tickets.filter((t) => t.exists && t.group === "tickets" && t.ticket);
 		if (!options.release) {
-			const sharedRels = [...new Set(baseTickets.map((t) => t.release?.trim()).filter((r): r is string => Boolean(r)))];
-			if (sharedRels.length === 1) defaultReleaseName = sharedRels[0]!;
+			defaultReleaseName = sharedRelease(baseTickets.map((t) => t.release)) ?? defaultReleaseName;
 		}
 	} else if (options?.release) {
 		const targetRel = options.release.trim().toLowerCase();
 		baseTickets = activeTickets.filter((t) =>
-			targetRel === "unscheduled" ? !t.release?.trim() : t.release?.trim().toLowerCase() === targetRel,
+			targetRel === "unscheduled" ? !t.release?.trim() : isForRelease(t.release, targetRel),
 		);
 		if (!baseTickets.length) return notify(`No active tickets found for release ${options.release}.`);
 	} else {
 		type ScopeChoice = { label: string; detail: string; description: string; tickets?: DocFile[]; defaultName: string; custom?: boolean };
 		const scopeOptions: ScopeChoice[] = [];
 		for (const rel of releases) {
-			const matched = activeTickets.filter((t) => t.release?.trim().toLowerCase() === rel.toLowerCase());
+			const matched = activeTickets.filter((t) => isForRelease(t.release, rel));
 			scopeOptions.push({
 				label: `Release: ${rel}`,
 				detail: `${matched.length} ${matched.length === 1 ? "ticket" : "tickets"}`,
@@ -7130,8 +7148,7 @@ export async function exportReleaseBundle(
 			if (!pickedTickets || !pickedTickets.length) return;
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 			baseTickets = pickedTickets;
-			const sharedRels = [...new Set(baseTickets.map((t) => t.release?.trim()).filter((r): r is string => Boolean(r)))];
-			if (sharedRels.length === 1) defaultReleaseName = sharedRels[0]!;
+			defaultReleaseName = sharedRelease(baseTickets.map((t) => t.release)) ?? defaultReleaseName;
 		} else {
 			baseTickets = chosenScope.tickets ?? [];
 		}
@@ -7398,7 +7415,7 @@ export async function exportRtm(
 	if (!allTickets.length) return notify("No tickets exist in this project yet.");
 
 	const activeTickets = allTickets.filter((t) => !isArchivedTicket(t));
-	const releases = [...new Set(activeTickets.map((t) => t.release?.trim()).filter((r): r is string => Boolean(r)))].sort();
+	const releases = allReleases(activeTickets.map((t) => t.release));
 	const epics = activeTickets.filter((t) => t.ticket && descendantTickets(allDocs, t.ticket).length > 0);
 
 	let selectedTickets = activeTickets.length ? activeTickets : allTickets;
@@ -7417,7 +7434,7 @@ export async function exportRtm(
 	} else if (options?.release) {
 		const targetRel = options.release.trim().toLowerCase();
 		selectedTickets = activeTickets.filter((t) =>
-			targetRel === "unscheduled" ? !t.release?.trim() : t.release?.trim().toLowerCase() === targetRel,
+			targetRel === "unscheduled" ? !t.release?.trim() : isForRelease(t.release, targetRel),
 		);
 		scopeSlug = `${slug(options.release).toLowerCase()}-rtm`;
 		scopeTitle = `${scopeTitle} (${options.release})`;
@@ -7434,7 +7451,7 @@ export async function exportRtm(
 			},
 		];
 		for (const rel of releases) {
-			const matched = activeTickets.filter((t) => t.release?.trim().toLowerCase() === rel.toLowerCase());
+			const matched = activeTickets.filter((t) => isForRelease(t.release, rel));
 			scopeItems.push({
 				label: `Release: ${rel}`,
 				detail: `${matched.length} ${matched.length === 1 ? "ticket" : "tickets"}`,
@@ -8379,14 +8396,16 @@ export async function openReleaseReadiness(): Promise<void> {
 	type TicketEval = { doc: DocFile; report: ReturnType<typeof evaluateTicketReadiness>; staleRuns: number };
 	const byRelease = new Map<string, TicketEval[]>();
 	for (const t of activeTickets) {
-		const rel = t.release?.trim() || "Unscheduled";
+		const releases = releasesOf(t.release);
 		const report = evaluateTicketReadiness(allDocs, t.ticket!, readinessOf());
 		const staleRuns = allTestRuns.filter(
 			(r) => r.ticket.trim().toLowerCase() === t.ticket!.toLowerCase() && isTestRunStale(r, headSha),
 		).length;
-		const bucket = byRelease.get(rel) ?? [];
-		bucket.push({ doc: t, report, staleRuns });
-		byRelease.set(rel, bucket);
+		for (const rel of releases.length ? releases : ["Unscheduled"]) {
+			const bucket = byRelease.get(rel) ?? [];
+			bucket.push({ doc: t, report, staleRuns });
+			byRelease.set(rel, bucket);
+		}
 	}
 
 	const releaseNames = [...byRelease.keys()].sort((a, b) => {

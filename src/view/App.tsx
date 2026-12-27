@@ -52,7 +52,7 @@ import { Notices } from "./Notices";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
 import { activeDoc, activePath, dismiss, displayName, effectiveSettingsForPath, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, outlived, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
-import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, togglePanel } from "./panels/registry";
+import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, paletteOpensHere, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
 import { Welcome } from "./Welcome";
 import { ACTIVITY, BOTTOM_MIN, canFitBothPanels, CENTER_MIN, crowdedSides, dragBottomPanel, EDITOR_MIN_HEIGHT, fitPanels, formatWindowTitle, horizontalChrome, LEFT_MIN, READ_MIN, RIGHT_MIN } from "./layout";
@@ -328,15 +328,15 @@ export function App() {
 			recordOutlineActive(nowActive, nowActive ? prevSnap : null);
 		},
 	);
-	// Plan Palette ("palette") loads by default when viewing a plan chart and remembers
-	// whether the user left it active or inactive across tab switches and reloads.
+	// Plan Palette ("palette") loads by default when a plan chart is opened to stay (not for one only looked at) and
+	// remembers whether the user left it active or inactive across tab switches and reloads.
 	// Outside plan charts, Palette remains user-openable on SSL, Markdown, and Call Graph views.
 	let syncingPlanPalette = 0;
 	const paletteAvailKey = createMemo(
 		() => {
 			const side = sideOf("palette");
 			const key = side === "left" ? ("leftView" as const) : ("rightView" as const);
-			const inPlan = isPlanChartActive();
+			const inPlan = paletteOpensHere();
 			const avail = isPanelAvailable("palette");
 			return [wsMemoryKey(), isTabsReady(), inPlan, side, narrowPanels(), !avail && state[key] === "palette", avail, panelResetTick()] as const;
 		},

@@ -999,7 +999,7 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		const editYamlBlock = liveSrc.slice(editYamlIdx, liveSrc.indexOf("} else if (picked === FORMAT_BLOCK", editYamlIdx));
 		// Must NOT blindly inject `---title:...` at line 1 col 1 (which buries `<!-- template: ... -->` and ignores unclosed YAML!)
 		expect(editYamlBlock).not.toContain("new monaco.Range(1, 1, 1, 1)");
-		expect(editYamlBlock).toContain('requestMarkdownInspector("yaml")');
+		expect(editYamlBlock).toContain('requestMarkdownInspector("yaml", false, props.path)');
 	});
 
 	test("[B5] [CTR-15] [C2-MD-10] [C2-MD-13] [C2-MD-18] CalloutWidget, DetailsWidget & HeadingCopyLinkWidget handle keyboard click events, mouse+window Escape, and Read-mode listener disposal", () => {
@@ -2172,8 +2172,10 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 		expect(readSrc("src/view/editor/cmLive.css")).toContain(".cm-md-host[data-given]:focus { outline: none; }");
 		const live = readSrc("src/view/editor/MarkdownLiveEditor.tsx");
 		expect(live).toContain("if (isRead()) keyboardToReader(hostEl);\n\t\t\t\telse cmView?.focus();");
-		expect(live).toMatch(/const read = isRead\(\);[^;]*\n\s*hadKeyboard = [^;]*;\s*return read;/);
+		expect(live).toMatch(/const read = isRead\(\);[^;]*\n\s*hadKeyboard = [^;]*;\s*cursorAt = read \? undefined : untrack\(cursorFromRead\);\s*return read;/);
 		expect(live).toContain("if (hadKeyboard) queueMicrotask(() => (read ? keyboardToReader(hostEl) : cmView?.focus()));");
+		// The line of the last jump is taken once: a cursor that was moved since is where it was left.
+		expect(live).toMatch(/selection: \{ anchor: cursorAt \}[\s\S]{0,420}\n\t\t\twentTo = null;\n/);
 		expect(live).toMatch(/onMouseDown=\{\(e\) => \{[^{}]*if \(isRead\(\)\) queueMicrotask\(\(\) => \(!document\.activeElement \|\| document\.activeElement === document\.body\) && keyboardToReader\(hostEl\)\);/);
 		expect(readSrc("src/view/editor/EditorGroup.tsx")).toContain('else keyboardToReader(section?.querySelector<HTMLElement>(".cm-md-host"));');
 	});
@@ -7121,6 +7123,113 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			} finally {
 				clock.mockRestore();
 			}
+		}
+	});
+});
+
+describe("a place that is only looked at", () => {
+	test("what is asked for one document is not done to the next, and a look writes nothing", async () => {
+		const root = "/ws-look";
+		const plain = canonical(`${root}/Plain.md`);
+		const model = makeMockModel("# Plain\n");
+		const mockRpc = installMockBackend({ files: () => [plain], read: () => ({ text: model.getValue(), binary: false }) });
+		registerMarkdownPanelOpener(() => true);
+		let dispose: (() => void) | undefined;
+		try {
+			await connect();
+			documents.set(plain, { path: plain, model: model as any, saved: model.getValue(), binary: false } as any);
+			setState((s) => {
+				s.workspace = { root, name: "Look", folders: [{ path: root, name: "Look", primary: true, readOnly: false }] } as any;
+				s.activeGroup = 0;
+				s.groups = [{ tabs: [plain], active: plain, pinned: [], mdMode: "live" }] as any;
+			});
+			flush();
+			createRoot((d) => ((dispose = d), MarkdownInspector()));
+			flush();
+			const after = async (quiet: boolean, path: string) => {
+				requestMarkdownInspector("yaml", quiet, path);
+				flush();
+				await Bun.sleep(5);
+				flush();
+				return model.getValue();
+			};
+			expect(await after(false, `${root}/Other.md`)).toBe("# Plain\n");
+			expect(await after(true, plain)).toBe("# Plain\n");
+			// Who asks for the box of this one gets it.
+			expect(await after(false, plain)).toBe("---\ntitle: Plain\n---\n\n# Plain\n");
+		} finally {
+			dispose?.();
+			documents.delete(plain);
+			mockRpc.restore();
+		}
+	});
+
+	test("a line of a table is the row it is drawn as", async () => {
+		const { tableRowAt } = await import("../src/view/editor/cmLiveShared");
+		const { EditorState } = await import("@codemirror/state");
+		const state = EditorState.create({ doc: "Text\n\n| A |\n| --- |\n| one |\n| two |\n\nEnd\n" });
+		const table = { from: state.doc.line(3).from, to: state.doc.line(6).to };
+		const card = (at: number, name: string) => ({ at, querySelector: (what: string) => ({ closest: () => `${name} ${what}` }) });
+		const view = {
+			state,
+			lineBlockAt: (pos: number) => (pos >= table.from && pos <= table.to ? table : state.doc.lineAt(pos)),
+			posAtDOM: (each: any) => each.at,
+			contentDOM: { querySelectorAll: () => [card(0, "other"), card(table.from, "this")] },
+		} as any;
+		expect(Array.from({ length: 10 }, (_, i) => tableRowAt(view, i + 1) as any)).toEqual([null, null, null, null, 'this [data-row="1"]', 'this [data-row="2"]', null, null, null, null]);
+	});
+
+	test("the document's panel does not take the place of the list that was clicked in", async () => {
+		const { hasRoomBeside, setNarrowPanels, showPanel } = await import("../src/view/panels/registry");
+		const { requestMarkdownInspector: asked } = await import("../src/view/panels/markdownBridge");
+		// A test before this one has put its own there.
+		registerMarkdownPanelOpener((await import("../src/view/panels/Objects")).showDocumentPanel);
+		const { setState, state } = await import("../src/view/state");
+		const dock = { ...(state.settings.layout.dock ?? {}) };
+		const side = (search: "left" | "right", objects: "left" | "right") => (setState((s) => void (s.settings.layout.dock = { search, objects } as any)), flush(), hasRoomBeside("objects", "search"));
+		try {
+			expect([side("left", "right"), side("left", "left"), side("right", "right"), side("right", "left")]).toEqual([true, false, false, true]);
+			// From an editor it may come where it is, and it may always stay.
+			expect([hasRoomBeside("objects"), hasRoomBeside("objects", "objects")]).toEqual([true, true]);
+			// A narrow window has one place for all of them.
+			setNarrowPanels(true);
+			expect([side("left", "right"), side("right", "left"), hasRoomBeside("objects")]).toEqual([false, false, true]);
+			side("left", "right");
+			expect(hasRoomBeside("objects")).toBe(false);
+			// Neither does a panel that is only shown get the keyboard there.
+			const page = globalThis.document as any;
+			const [find, active] = [page.querySelector, page.activeElement];
+			const sought: string[] = [];
+			page.querySelector = (what: string) => (sought.push(what), null);
+			try {
+				for (const quiet of [true, false]) {
+					showPanel("objects", quiet);
+					flush();
+					await Bun.sleep(5);
+					expect([quiet, sought.some((what) => what.includes('data-panel="objects"'))]).toEqual([quiet, !quiet]);
+				}
+				// As the app does it: a click in Search on a line of the front matter, both lists on the left.
+				setNarrowPanels(false);
+				side("left", "left");
+				for (const [quiet, there] of [[true, "search"], [false, "objects"]] as const) {
+					setState((s) => void (s.leftView = "search"));
+					flush();
+					page.activeElement = { closest: () => ({ dataset: { panel: "search" } }) };
+					const before = markdownPanelTabRequest()?.seq;
+					asked("yaml", quiet);
+					flush();
+					expect(state.leftView).toBe(there);
+					// Where it is not shown nothing is asked of it, for whoever opens it next.
+					expect(markdownPanelTabRequest()?.seq === before).toBe(quiet);
+				}
+			} finally {
+				page.querySelector = find;
+				page.activeElement = active;
+			}
+		} finally {
+			setNarrowPanels(false);
+			setState((s) => void (s.settings.layout.dock = dock));
+			flush();
 		}
 	});
 });

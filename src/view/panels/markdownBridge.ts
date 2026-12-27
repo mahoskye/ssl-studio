@@ -13,6 +13,10 @@ export type MarkdownLinksTab = "backlinks" | "outgoing" | "unlinked";
 export type MarkdownPanelTabRequest = {
 	tab: MarkdownPanelTab;
 	focus?: MarkdownInspectorFocus;
+	/** Shown, and the keyboard stays where it is. */
+	quiet?: boolean;
+	/** The document it is asked for: another one that comes in front before it is answered has no part in it. */
+	path?: string;
 	seq: number;
 };
 
@@ -193,7 +197,7 @@ const [markdownYamlEditorOpen, setMarkdownYamlEditorOpen] = createSignal<boolean
 const [markdownLinksSummary, setMarkdownLinksSummary] = createSignal<MarkdownLinksSummary | null>(null);
 
 let reqSeq = 0;
-let panelOpener: (() => void) | null = null;
+let panelOpener: ((quiet: boolean) => boolean | void) | null = null;
 
 export {
 	activeMarkdownTab,
@@ -213,8 +217,8 @@ export function resetMarkdownBridgeState(): void {
 	setMarkdownLinksSummary(null);
 }
 
-/** Registers a synchronous callback to open the Document ("objects") side panel. */
-export function registerMarkdownPanelOpener(opener: () => void): void {
+/** Registers a synchronous callback to open the Document ("objects") side panel. It returns false where that is not shown for a look alone. */
+export function registerMarkdownPanelOpener(opener: (quiet: boolean) => boolean | void): void {
 	panelOpener = opener;
 }
 
@@ -225,14 +229,14 @@ export function chooseMarkdownPanelTab(tab: MarkdownPanelTab): void {
 	remember(MD_PANEL_TAB_KEY, tab);
 }
 
-/** Opens the right-hand Document panel onto the Info tab and optionally focuses a section. */
-export function requestMarkdownInspector(focus?: MarkdownInspectorFocus): void {
+/** Opens the right-hand Document panel onto the Info tab and optionally at a section, of the document at `path`. `quiet` leaves the keyboard where it is. */
+export function requestMarkdownInspector(focus?: MarkdownInspectorFocus, quiet = false, path?: string): void {
+	// Where the panel is not shown nothing is asked of it: whoever opened it next would get the answer.
+	if (panelOpener?.(quiet) === false) return;
 	setActiveMarkdownTab("info");
-	setMarkdownPanelTabRequest({ tab: "info", focus, seq: ++reqSeq });
-	if (panelOpener) {
-		panelOpener();
-	} else if (typeof document !== "undefined") {
-		void import("./registry").then((m) => m.showPanel("objects"));
+	setMarkdownPanelTabRequest({ tab: "info", focus, seq: ++reqSeq, ...(quiet ? { quiet } : {}), ...(path ? { path } : {}) });
+	if (!panelOpener && typeof document !== "undefined") {
+		void import("./registry").then((m) => m.showPanel("objects", quiet));
 	}
 }
 
@@ -241,7 +245,7 @@ export function requestMarkdownPanelTab(tab: MarkdownPanelTab, focus?: MarkdownI
 	setActiveMarkdownTab(tab);
 	setMarkdownPanelTabRequest({ tab, focus, seq: ++reqSeq });
 	if (panelOpener) {
-		panelOpener();
+		panelOpener(false);
 	} else if (typeof document !== "undefined") {
 		void import("./registry").then((m) => m.showPanel("objects"));
 	}

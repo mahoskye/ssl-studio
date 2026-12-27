@@ -1286,7 +1286,7 @@ describe("Pass 1 QA Bug Ratchets — View, LSP Rename & Commands (Red -> Green)"
 						{ path: "/ws/ro-lib", name: "RO Lib" },
 					]);
 					push("lspState", { state: "running" });
-					await Bun.sleep(20);
+					for (let i = 0; i < 200 && !sentLsp.some((m) => m.method === "initialize"); i++) await Bun.sleep(20);
 					const initReq = sentLsp.find((m) => m.method === "initialize");
 					push("lsp", JSON.stringify({ jsonrpc: "2.0", id: initReq.id, result: { capabilities: { renameProvider: true } } }));
 					await Bun.sleep(15);

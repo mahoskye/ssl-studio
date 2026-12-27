@@ -13,11 +13,14 @@ import { initialReviewLayout, reviewLayoutKey, type ReviewFormat, type ReviewLay
 import { formatDiagnosticWithHint } from "../../shared/sslStarterPack";
 import { Icon } from "../Icon";
 import { Waited } from "../agent/Waited";
-import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, flush, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { choose } from "../dialogs";
 import { session } from "../lsp/session";
 import { modalOpen } from "../modal";
 import { rowMenuOpen } from "../panels/RowMenu";
+import { IconButton } from "../panels/Rows";
+import { shellKeysLabel } from "../keys";
+import { conflictFrom } from "../../shared/conflicts";
 import { activePath, canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, openFile, relativeInWorkspace, setState, state, notify, workspaceResetEpoch } from "../state";
 import type { Workspace } from "../../shared/protocol";
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
@@ -28,7 +31,7 @@ import { observeMarkerHoverSeverity } from "./hoverSeverity";
 import { languageFor } from "./languages";
 import { drawnMarkdown, finishMarkdown, hydrateMathInElement } from "./markdownHtml";
 import { monaco } from "./monaco";
-import { changeSize, diffCsvTables, filterDiffRows, firstChangeIn, levelHeights, reviewFlow, shouldCloseComparisonOnEscape } from "./reviewFlow";
+import { changeSize, changeStops, columnsChanged, CSV_DRAWN, diffCsvTables, filterDiffRows, firstChangeIn, levelHeights, partWith, reviewFlow, rowsDrawn, shouldCloseComparisonOnEscape, type DrawnPart } from "./reviewFlow";
 
 /** `ok: null` is a check that could not be made, or a fact to keep in mind: it is never shown as a pass. */
 export type Check = { label: string; ok: boolean | null; detail?: string };
@@ -219,6 +222,10 @@ export const reviewNow = (): Compared | null => {
 let takingPart: { unstage: boolean; take: () => void } | null = null;
 /** The step on a part of a file that the comparison in front has, or null. */
 export const partStep = (): { unstage: boolean; take: () => void } | null => takingPart;
+
+/** Goes to the next change of the comparison in front, or the one before; set while one is drawn. */
+let steppingChange: ((back?: boolean) => void) | null = null;
+export const changeStep = (): ((back?: boolean) => void) | null => steppingChange;
 
 export const currentReviewSync = (): Review | null => currentReview;
 export { review };
@@ -513,6 +520,7 @@ export function ReviewView() {
 	};
 	const isCodeDiff = () => diffLayout() === "split" || diffLayout() === "inline";
 	const renderedDiff = createMemo(() => (isMdReview && diffLayout() === "rendered" ? buildRenderedMarkdownDiff(now().original, liveProposed()) : null));
+	const [csvPart, setCsvPart] = createSignal<DrawnPart>({ from: 0, many: CSV_DRAWN });
 	const csvDiff = createMemo(() => (isCsvReview && diffLayout() === "table" ? diffCsvTables(now().original, liveProposed(), r.path) : null));
 	const targetFullPath = createMemo(() =>
 		resolveReviewTargetPath(r.path, state.workspace?.root, isInsideWorkspace, canonical),
@@ -674,6 +682,61 @@ export function ReviewView() {
 		if (takingPart === step) takingPart = null;
 	});
 
+	const [empty, setEmpty] = createSignal({ before: false, after: false });
+	const stepKeys = (id: string) => {
+		const keys = shellKeysLabel(id, state.settings.keys);
+		return keys ? ` (${keys})` : "";
+	};
+	/** Puts the cursor at a change, and the change in sight. */
+	const goToChange = (next: monaco.editor.ILineChange) => {
+		const side = editor?.getModifiedEditor();
+		// In a line longer than the window the change itself may be far to the right: its first letters are brought into view.
+		const letter = next.charChanges?.find((change) => change.modifiedStartLineNumber > 0);
+		const position = letter ? { lineNumber: letter.modifiedStartLineNumber, column: letter.modifiedStartColumn } : { lineNumber: Math.max(1, next.modifiedStartLineNumber), column: 1 };
+		side?.setPosition(position);
+		side?.revealPositionInCenterIfOutsideViewport(position);
+	};
+	/** What is compared where the changes are shown rendered or as a table: the blocks or rows, and whether what stands above them changed too. */
+	const comparedRows = () => {
+		const [table, doc] = [csvDiff(), renderedDiff()];
+		if (table) return { rows: table.rows, above: columnsChanged(table), only: csvOnlyChanged() };
+		return { rows: doc?.rows ?? [], above: Boolean(doc?.fmChanged), only: mdOnlyChanged() };
+	};
+	/** The row or block where a change begins. Of a long table the part around it is drawn, and not all that is above. */
+	const drawnAt = (stop: number): HTMLElement | null => {
+		const { rows, only } = comparedRows();
+		const shown = filterDiffRows(rows, only);
+		const at = stop < 0 ? stop : shown.indexOf(rows[stop]!);
+		if (diffLayout() !== "table") return root?.querySelector(`.review-rendered-pane:last-child > [data-block-idx="${at < 0 ? "fm" : at}"]`) ?? null;
+		setCsvPart(partWith(at, csvPart(), shown.length));
+		flush();
+		return root?.querySelector(at < 0 ? ".review-csv-table thead > tr" : `.review-csv-table tbody > tr:nth-child(${at - rowsDrawn(csvPart(), shown.length).first + 1})`) ?? null;
+	};
+	/** Which of the changes one is at. Both of these layouts open at the first. */
+	let changeNumber = 0;
+	let blockAt: HTMLElement | null = null;
+	const stepToChange = (back = false) => {
+		if (isCodeDiff()) {
+			const changes = (editor?.getLineChanges() ?? []).map((change) => ({ change, start: Math.max(1, change.charChanges?.find((each) => each.modifiedStartLineNumber > 0)?.modifiedStartLineNumber ?? change.modifiedStartLineNumber) }));
+			const to = conflictFrom(changes, editor?.getModifiedEditor().getPosition()?.lineNumber ?? 1, back);
+			if (to) return goToChange(to.change);
+			return notify(editor?.getLineChanges() ? "Nothing differs here." : "The changes are still being worked out. Ask again in a moment.");
+		}
+		const { above, rows } = comparedRows();
+		const stops = changeStops(above, rows);
+		if (!stops.length) return notify("Nothing differs here.");
+		changeNumber = (Math.min(changeNumber, stops.length - 1) + (back ? -1 : 1) + stops.length) % stops.length;
+		blockAt?.classList.remove("change-here");
+		blockAt = drawnAt(stops[changeNumber]!);
+		blockAt?.classList.add("change-here");
+		blockAt?.scrollIntoView({ block: "center" });
+		if (diffLayout() === "rendered") syncRenderedScroll("right");
+	};
+	steppingChange = stepToChange;
+	onCleanup(() => {
+		if (steppingChange === stepToChange) steppingChange = null;
+	});
+
 	onSettled(() => {
 		const begun = untrack(now);
 		const original = monaco.editor.createModel(begun.original, r.language);
@@ -710,7 +773,10 @@ export function ReviewView() {
 		let shown = false;
 		const sized = diff.onDidUpdateDiff(() => {
 			const changes = diff.getLineChanges();
-			setSize(changeSize(changes, { before: Boolean(original.getValueLength()), after: Boolean(proposed.getValueLength()) }));
+			// The empty line behind the last line end is no line of the file, nor is the one an empty text has.
+			const lines = (model: monaco.editor.ITextModel) => model.getLineCount() - (model.getLineMaxColumn(model.getLineCount()) === 1 ? 1 : 0);
+			setSize(changeSize(changes, { before: lines(original), after: lines(proposed) }));
+			setEmpty({ before: !original.getValueLength(), after: !proposed.getValueLength() });
 			drawParts();
 			onWorkedOut?.();
 			if ((shown && !stepped) || !changes) return;
@@ -719,12 +785,7 @@ export function ReviewView() {
 			shown = true;
 			stepped = false;
 			const next = changes.find((change) => Math.max(change.modifiedEndLineNumber, change.modifiedStartLineNumber) >= from) ?? changes[0];
-			if (!next) return;
-			// In a line longer than the window the change itself may be far to the right: its first letters are brought into view.
-			const letter = next.charChanges?.find((change) => change.modifiedStartLineNumber > 0);
-			const position = letter ? { lineNumber: letter.modifiedStartLineNumber, column: letter.modifiedStartColumn } : { lineNumber: Math.max(1, next.modifiedStartLineNumber), column: 1 };
-			diff.getModifiedEditor().setPosition(position);
-			diff.getModifiedEditor().revealPositionInCenterIfOutsideViewport(position);
+			if (next) goToChange(next);
 		});
 		// Beside each change stands the step that stages it alone, or takes it out again, as VS Code has it.
 		const marks = r.parts && diff.getModifiedEditor().createDecorationsCollection();
@@ -1066,12 +1127,18 @@ export function ReviewView() {
 								</button>
 							</Show>
 						</div>
+						<Show when={size() !== "No lines differ"}>
+							<div class="change-steps" role="group" aria-label="Changes">
+								<IconButton label="Previous change" title={`Previous change${stepKeys("previous-change")}`} icon="arrow-up" onClick={() => stepToChange(true)} />
+								<IconButton label="Next change" title={`Next change${stepKeys("next-change")}`} icon="arrow-down" onClick={() => stepToChange()} />
+							</div>
+						</Show>
 						<Show
 							when={!r.compare}
 							fallback={
 								<>
-									<Show when={r.parts && isCodeDiff()}>
-										<button type="button" disabled={!partHere() || taking()} title={r.parts?.unstage ? "Take the change the cursor is in, or the lines selected, out of the next commit" : "Put the change the cursor is in, or the lines selected, into the next commit"} onClick={() => void takePart(partsChosen())}>
+									<Show when={r.parts}>
+										<button type="button" disabled={isCodeDiff() && (!partHere() || taking())} title={!isCodeDiff() ? "Shows the two side by side, where the change or its lines are chosen" : r.parts?.unstage ? "Take the change the cursor is in, or the lines selected, out of the next commit" : "Put the change the cursor is in, or the lines selected, into the next commit"} onClick={() => void takePart(partsChosen())}>
 											{r.parts?.unstage ? "Unstage change" : "Stage change"}
 										</button>
 									</Show>
@@ -1219,13 +1286,14 @@ export function ReviewView() {
 				<p class="visually-hidden" role="status">
 					{size()}
 				</p>
-				<div class="diff-host" ref={host} style={{ display: isCodeDiff() ? undefined : "none" }} />
+				<div class={["diff-host", { "nothing-before": empty().before, "nothing-after": empty().after }]} ref={host} style={{ display: isCodeDiff() ? undefined : "none" }} />
 				<Show when={diffLayout() === "rendered" && renderedDiff()}>
 					{(diff) => {
 						const visibleRows = () => filterDiffRows(diff().rows, mdOnlyChanged());
 						const showFm = () => Boolean((diff().fmBeforeHtml || diff().fmAfterHtml) && (!mdOnlyChanged() || diff().fmChanged));
 						const hasAnyVisible = () => visibleRows().length > 0 || showFm();
 						let changeShown = false;
+						changeNumber = 0;
 						createEffect(
 							() => (diffLayout() === "rendered" ? visibleRows() : null),
 							(rows) => {
@@ -1340,7 +1408,22 @@ export function ReviewView() {
 				</Show>
 				<Show when={diffLayout() === "table" && csvDiff()}>
 					{(diff) => {
-						const visibleRows = () => filterDiffRows(diff().rows, csvOnlyChanged());
+						const visibleRows = createMemo(() => filterDiffRows(diff().rows, csvOnlyChanged()));
+						const part = () => rowsDrawn(csvPart(), visibleRows().length);
+						/** The rows that were in sight stay where they are: those that came are found by going up. */
+						const showAbove = (list: Element | null) => {
+							const from = Math.max(0, part().first - CSV_DRAWN);
+							const [high, top] = [list?.scrollHeight ?? 0, list?.scrollTop ?? 0];
+							setCsvPart({ from, many: part().last - from });
+							flush();
+							if (list) list.scrollTop = top + list.scrollHeight - high;
+						};
+						// It opens at its first change, as the others do.
+						changeNumber = 0;
+						queueMicrotask(() => {
+							const first = mountedAlive && csvDiff() ? changeStops(columnsChanged(csvDiff()!), csvDiff()!.rows)[0] : undefined;
+							if (first !== undefined) drawnAt(first)?.scrollIntoView({ block: "center" });
+						});
 						return (
 							<div class="review-csv-wrap">
 								<div class="review-csv-bar">
@@ -1354,9 +1437,17 @@ export function ReviewView() {
 								</div>
 								<div class="review-csv-scroll">
 									<Show
-										when={visibleRows().length > 0}
+										when={visibleRows().length > 0 || columnsChanged(diff())}
 										fallback={<p class="hint" style={{ padding: "var(--space-5)" }}>No row differences between the two tables.</p>}
 									>
+										<Show when={part().first > 0}>
+											<p class="hint review-csv-more">
+												{part().first.toLocaleString("en")} {part().first === 1 ? "row" : "rows"} above.{" "}
+												<button type="button" class="link" onClick={(e) => showAbove(e.currentTarget.closest(".review-csv-scroll"))}>
+													Show more
+												</button>
+											</p>
+										</Show>
 										<table class="review-csv-table">
 											<thead>
 												<tr>
@@ -1377,7 +1468,7 @@ export function ReviewView() {
 												</tr>
 											</thead>
 											<tbody>
-												<For each={visibleRows().slice(0, 500)}>
+												<For each={visibleRows().slice(part().first, part().last)}>
 													{(row) => (
 														<tr class={`csv-row-${row.kind}`}>
 															<td class="csv-diff-gutter">
@@ -1410,8 +1501,13 @@ export function ReviewView() {
 											</tbody>
 										</table>
 									</Show>
-									<Show when={visibleRows().length > 500}>
-										<p class="hint" style={{ padding: "var(--space-4)" }}>Showing first 500 of {visibleRows().length} rows.</p>
+									<Show when={visibleRows().length > part().last}>
+										<p class="hint review-csv-more">
+											{(visibleRows().length - part().last).toLocaleString("en")} {visibleRows().length - part().last === 1 ? "row" : "rows"} below.{" "}
+											<button type="button" class="link" onClick={() => setCsvPart({ from: part().first, many: part().last - part().first + CSV_DRAWN })}>
+												Show more
+											</button>
+										</p>
 									</Show>
 								</div>
 							</div>

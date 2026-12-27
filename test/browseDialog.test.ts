@@ -305,7 +305,7 @@ describe("the questions", () => {
 		const view = join(import.meta.dir, "../src/view");
 		const asking = [...new Bun.Glob("**/*.{ts,tsx}").scanSync(view)].flatMap((file) => [...readFileSync(join(view, file), "utf8").matchAll(/\bask\(\s*([`"'][^`"']*)/g)].map((found) => `${file}: ${found[1]!.replace(/\$\{[^}]*\}/g, "")}`));
 		expect(asking.length).toBeGreaterThan(10);
-		expect(asking.filter((question) => /\bpath\b|\bwhere to\b|\b(?:folder|file) to\b|\bexport\b/i.test(question))).toEqual([]);
+		expect(asking.filter((question) => /\bpath\b|\bwhere to\b|\b(?:folder|file) to\b|\bexport\b|\bfolder may\b|\/\w+\.(?:sql|json|md)\b|\bnew (?:document|plan)\b/i.test(question))).toEqual([]);
 	});
 });
 

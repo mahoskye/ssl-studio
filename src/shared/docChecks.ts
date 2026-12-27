@@ -64,7 +64,7 @@ export type LinkMend = LinkEdit;
 
 /** A catalogued folder as a check names it: the schema folder is the project's own, wherever it lies. */
 const FOLDER_SAID: Record<CatalogArea, string> = { tickets: `${DOC_FOLDERS.tickets}/`, specs: `${DOC_FOLDERS.specs}/`, knowledge: `${DOC_FOLDERS.knowledge}/`, registries: `${DOC_FOLDERS.registries}/`, schema: "the schema folder", docs: "the docs folder", tests: "the tests folder", code: "the code folder" };
-/** The folders a catalog is asked for when they hold documents and have none. The docs, code and tests folders are not asked: theirs comes with "Set up project" or "Start folder catalogs", and a project may do without. */
+/** The folders a catalog is asked for when they hold documents and have none, in a project that keeps catalogs. The docs, code and tests folders are not asked: theirs comes with "Set up project" or "Start folder catalogs", and a project may do without. */
 const ASKED_FOR: readonly CatalogArea[] = ["tickets", "specs", "knowledge", "registries", "schema"];
 /** A sentence's first letter, where it opens with words and not with a folder's name. */
 const opening = (text: string) => (text.startsWith("the ") ? `T${text.slice(1)}` : text);
@@ -117,6 +117,8 @@ export function docChecks(
 		if (catalog?.catalog?.stale) stale.push(catalog);
 		else if (!catalog && ASKED_FOR.includes(area) && all.length) without.push(all[0]!);
 	}
+	// A project that has no catalog at all lacks none: it does without (ADR 0108).
+	if (!files.some((file) => file.exists && file.catalog && isCatalog(file))) without.length = 0;
 	const folders = (of: DocFile[]) => listed(of.map((file) => FOLDER_SAID[areaOf(file)]));
 	if (stale.length) checks.push({ level: "warn", text: stale.length === 1 ? `The catalog of ${folders(stale)} is out of date.` : `The catalogs of ${folders(stale)} are out of date.`, path: stale[0]!.path, fix: { kind: "catalogs" } });
 	if (without.length) checks.push({ level: "note", text: `${opening(folders(without))} ${without.length === 1 ? "has" : "have"} no catalog (${CATALOG_FILE}).`, path: without[0]!.path, fix: { kind: "catalogs" } });
@@ -247,12 +249,11 @@ export function docChecks(
 		}
 	}
 
-	// Orphaned hand-written specs not linked to any ticket (when the project uses tickets).
+	// Orphaned hand-written specs not linked to any ticket, where other specs are (ADR 0108).
 	if (tickets.length) {
-		for (const spec of specs) {
-			if (spec.tickets?.length) continue;
-			const matchedByTicket = tickets.some((t) => t.specs?.some((ref) => pathMatchesRef(spec.path, ref, t.path)));
-			if (!matchedByTicket) {
+		const loose = specs.filter((spec) => !spec.tickets?.length && !tickets.some((t) => t.specs?.some((ref) => pathMatchesRef(spec.path, ref, t.path))));
+		if (loose.length < specs.length) {
+			for (const spec of loose) {
 				checks.push({ level: "note", text: `Spec has no linked ticket: ${spec.title || spec.name}`, path: spec.path });
 			}
 		}
@@ -428,9 +429,10 @@ export function docChecks(
 		}
 	}
 
-	// Broader orphan detection: `.plan.json` files not linked to any ticket (neither `plan.ticket` nor any ticket's `plans:`).
-	const orphanPlans = files.filter((f) => {
-		if (!f.exists || f.group !== "plans" || !/\.plan\.json$/i.test(f.name)) return false;
+	// Broader orphan detection: `.plan.json` files not linked to any ticket (neither `plan.ticket` nor any ticket's `plans:`),
+	// where the other plans are: a project whose charts belong to no ticket misses nothing (ADR 0108).
+	const charts = files.filter((f) => f.exists && f.group === "plans" && /\.plan\.json$/i.test(f.name));
+	const orphanPlans = charts.filter((f) => {
 		if (f.tickets?.length) return false;
 		const normName = f.name.replace(/\\/g, "/").toLowerCase();
 		const linkedToTicket = tickets.some((t) =>
@@ -438,7 +440,7 @@ export function docChecks(
 		);
 		return !linkedToTicket;
 	});
-	if (orphanPlans.length && tickets.length) {
+	if (orphanPlans.length && orphanPlans.length < charts.length) {
 		checks.push({
 			level: "note",
 			text: `${count(orphanPlans.length, "plan has", "plans have")} no ticket linked${orphanPlans.length === 1 ? `: ${orphanPlans[0]!.heading || orphanPlans[0]!.name}` : "."}`,

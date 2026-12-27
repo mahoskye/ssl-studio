@@ -375,6 +375,8 @@ and crash recovery.
 | `2026-12-27` | Undo after Save as | The other’s text | The first file is as it was saved, with nothing to undo. |
 | `2026-12-27` | New file, restart | Cursor at its top | It is where it was in a file that was never saved. |
 | `2026-12-27` | Split over a restart | Both at one place | Each half is where it was, and a new file is in both. |
+| `2026-12-27` | Notifications list | Stayed open | Closes with Escape from anywhere, and when something in it is pressed. |
+| `2026-12-27` | Narrow, on the right | It took the keyboard | A panel that is only shown leaves it where it is. |
 
 ---
 

@@ -8,6 +8,7 @@ import { createAsyncQuery } from "../asyncQuery";
 import { modalOpen } from "../modal";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import type { DocFile } from "../../shared/protocol";
+import { allReleases, isForRelease } from "../../shared/releases";
 import { backend } from "../backend";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { localDay } from "../../shared/dates";
@@ -400,11 +401,7 @@ export function createDocsFilterController() {
 			if (shouldReset) setMode("all");
 		},
 	);
-	const releases = createMemo(() =>
-		[...new Set(docs().filter((d) => d.exists && !isCatalog(d) && d.release?.trim()).map((d) => d.release!.trim()))].sort((a, b) =>
-			a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }),
-		),
-	);
+	const releases = createMemo(() => allReleases(docs().filter((d) => d.exists && !isCatalog(d)).map((d) => d.release)));
 	createEffect(
 		() => {
 			const rel = releaseFilter();
@@ -2436,7 +2433,7 @@ export function Docs() {
 				if (isCatalog(d) || !d.tags?.some((t) => t.toLowerCase() === tagLower)) return false;
 			}
 			if (relLower) {
-				if (isCatalog(d) || d.release?.trim().toLowerCase() !== relLower) return false;
+				if (isCatalog(d) || !isForRelease(d.release, relLower)) return false;
 			}
 			if (mode() === "problems") {
 				if (!hasIssue(d)) return false;

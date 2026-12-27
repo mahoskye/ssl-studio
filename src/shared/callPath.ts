@@ -29,6 +29,12 @@ export type Moved = { from: string; to: string };
 const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
+ * The search for texts that end behind one of these categories, `"Germs."`: the rest of the name is put to it when the
+ * script runs, or it is no name at all. Which of the two only a reader can say, so nothing is put in its place.
+ */
+export const begunNames = (categories: readonly string[]) => `\\b${categories.length === 1 ? literal(categories[0]!) : `(${categories.map(literal).join("|")})`}\\.["'\\]]`;
+
+/**
  * The search for the calls that files left behind when they got another name or category, and what goes in their place.
  * `moved` has the names they are called by. SSL does not look at the case, so a name that changed in that alone still
  * works. Without `replacement` there is none that is right for all of them.

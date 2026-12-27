@@ -304,26 +304,28 @@ const isFileOrRepoReadOnly = (path: string): boolean => {
 	return Boolean(isPathReadOnly(path) || repo?.readOnly || repo?.folderRoots?.some((fr) => isPathReadOnly(fr)));
 };
 
-export async function stage(files: GitFile[]): Promise<void> {
-	if (!files.length) return;
+/** Puts files in the staging area. False where git did not take them, which is said. */
+export async function stage(files: GitFile[]): Promise<boolean> {
+	if (!files.length) return true;
 	if (files.some((f) => isFileOrRepoReadOnly(f.path))) {
 		notify("Cannot stage files in a read-only workspace folder.", "error");
-		return;
+		return false;
 	}
 	const startId = gitWorkspaceIdentity();
-	await backend.gitStage(files.map((file) => file.path)).then(
+	return backend.gitStage(files.map((file) => file.path)).then(
 		async () => {
-			if (!startId || gitWorkspaceIdentity() !== startId) return;
+			if (!startId || gitWorkspaceIdentity() !== startId) return false;
 			await refreshGit();
-			if (gitWorkspaceIdentity() !== startId) return;
+			if (gitWorkspaceIdentity() !== startId) return false;
 			// git stages what is on disk: edits that are only in the editor are not in it, and that is said.
 			const curDirty = snapshot(state).dirty;
 			const unsaved = files.filter((file) => curDirty[canonical(file.path)]);
 			if (unsaved.length) notify(`${unsaved.length === 1 ? `${baseName(unsaved[0]!.path)} has` : `${unsaved.length} of these files have`} unsaved changes: what is staged is what is saved.`);
+			return true;
 		},
 		(e) => {
-			if (!startId || gitWorkspaceIdentity() !== startId) return;
-			failed("Not staged")(e);
+			if (startId && gitWorkspaceIdentity() === startId) failed("Not staged")(e);
+			return false;
 		},
 	);
 }
@@ -378,6 +380,9 @@ export function repoStatusFor(repoRoot?: string): GitStatus | null {
  */
 export async function savedForCommit(repoRoot?: string): Promise<boolean> {
 	const startId = gitWorkspaceIdentity();
+	// What was changed after the merge had staged it is asked about, also where that was a moment ago.
+	if (repoStatusFor(repoRoot)?.merging !== undefined) await refreshGit();
+	if (gitWorkspaceIdentity() !== startId) return false;
 	const now = repoStatusFor(repoRoot);
 	if (!now) return true;
 	const roots = repoRootsFor(repoRoot);

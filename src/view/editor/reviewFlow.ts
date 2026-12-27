@@ -138,12 +138,12 @@ export function reviewFlow<R extends Reviewable>(io: ReviewIO<R>) {
 export type LineChange = { originalStartLineNumber: number; originalEndLineNumber: number; modifiedStartLineNumber: number; modifiedEndLineNumber: number };
 
 /** How large a proposed change is, in words: the lines it adds and the lines it takes away. The one line of a side without any text is none. */
-export function changeSize(changes: readonly LineChange[] | null | undefined, has: { before: boolean; after: boolean } = { before: true, after: true }): string {
+export function changeSize(changes: readonly LineChange[] | null | undefined, has: { before: number; after: number } = { before: Infinity, after: Infinity }): string {
 	if (!changes) return "";
-	const span = (start: number, end: number) => (end > 0 ? end - start + 1 : 0);
-	const removed = !has.before ? 0 : changes.reduce((n, c) => n + span(c.originalStartLineNumber, c.originalEndLineNumber), 0);
-	const added = !has.after ? 0 : changes.reduce((n, c) => n + span(c.modifiedStartLineNumber, c.modifiedEndLineNumber), 0);
-	if (!added && !removed) return "No lines differ";
+	const span = (start: number, end: number, last: number) => (end > 0 ? Math.max(0, Math.min(end, last) - start + 1) : 0);
+	const removed = changes.reduce((n, c) => n + span(c.originalStartLineNumber, c.originalEndLineNumber, has.before), 0);
+	const added = changes.reduce((n, c) => n + span(c.modifiedStartLineNumber, c.modifiedEndLineNumber, has.after), 0);
+	if (!added && !removed) return changes.length ? "Only the end of the last line differs" : "No lines differ";
 	const lines = (n: number) => `${n} ${n === 1 ? "line" : "lines"}`;
 	return [added ? `${lines(added)} added or changed` : "", removed ? `${lines(removed)} removed or changed` : ""].filter(Boolean).join(", ");
 }
@@ -175,6 +175,34 @@ export function firstChangeIn(frontMatterChanged: boolean, rows: readonly { kind
 	const first = rows.findIndex((row) => row.kind !== "same");
 	return first < 0 ? "" : String(first);
 }
+
+/**
+ * Where each change begins among all the rows, those that "changed only" hides among them: rows that changed one after
+ * another are one change, and stay two where rows between them are hidden. -1 is what stands above the rows: the front
+ * matter, or the columns' names.
+ */
+export function changeStops(above: boolean, rows: readonly { kind: string }[]): number[] {
+	const stops = rows.flatMap((row, at) => (row.kind !== "same" && (at === 0 || rows[at - 1]!.kind === "same") ? [at] : []));
+	return above ? [-1, ...stops] : stops;
+}
+
+/** How many rows of a comparison of tables are drawn at first, and with each step further. */
+export const CSV_DRAWN = 500;
+/** Of those, how many stand above a change that was gone to. */
+export const CSV_ABOVE = 100;
+/** The rows of a long table that are drawn: so many, from one on. */
+export type DrawnPart = { from: number; many: number };
+/** Of so many rows, the first that is drawn and the one after the last. Some always are, also when most were hidden since. */
+export function rowsDrawn({ from, many }: DrawnPart, rows: number): { first: number; last: number } {
+	const first = Math.min(from, Math.max(0, rows - CSV_DRAWN));
+	return { first, last: Math.min(rows, first + many) };
+}
+/** The part in which a row is drawn: the one that is, where it has it, else one around the row, and not all that is above. */
+export function partWith(at: number, part: DrawnPart, rows: number): DrawnPart {
+	const { first, last } = rowsDrawn(part, rows);
+	return (at < 0 ? first === 0 : at >= first && at < last) ? part : { from: Math.max(0, at - CSV_ABOVE), many: CSV_DRAWN };
+}
+export const columnsChanged = (diff: { headers: readonly { changed: boolean }[] }): boolean => diff.headers.some((column) => column.changed);
 
 /** What a block takes up in its side: its own height, and the room under it. */
 type Taken = { height: number; under: number };

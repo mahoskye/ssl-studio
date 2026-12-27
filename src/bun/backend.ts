@@ -1820,10 +1820,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.rangeLog(from, to, limit);
 		},
-		gitOwnChanges: async (repoRoot) => {
+		gitOwnChanges: async (repoRoot, of) => {
 			if (disposed || !workspace || workspace.closed) return null;
 			const { git } = await resolveRepoTarget(repoRoot);
-			return git.ownChanges();
+			return git.ownChanges(of);
 		},
 		gitCommitFile: async (path, sha, repoPath, since) => {
 			if (disposed || !workspace || workspace.closed) return { before: null, after: null };

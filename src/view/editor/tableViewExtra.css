@@ -154,6 +154,11 @@
 	text-align: right;
 	user-select: none;
 }
+.table-row-num.uneven,
+.table-view tbody tr:is(:hover, .row-selected, .row-current, .row-revealed) td.table-sel-col .table-row-num.uneven {
+	color: var(--warning);
+	font-weight: 600;
+}
 .table-row-num.draggable {
 	cursor: grab;
 }

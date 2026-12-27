@@ -370,7 +370,7 @@ const { commands, defaultKeysForPlatform, installKeys, keysFor, keysShownFor, mo
 const { effectiveKeys } = await import("../src/view/keys");
 const { activeLiveEditor, registerLiveEditor } = await import("../src/view/editor/liveBridge");
 const { markdownKeysLabel } = await import("../src/view/editor/editorKeys");
-const { getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, layoutResets, loadOutlineMemory, narrowHosted, outlineOpensHere, panelOn, PANELS, railPanels, resetOutlineActive, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setTight, sideOf, toggleSide } = await import("../src/view/panels/registry");
+const { getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, layoutResets, paletteOpensHere, loadOutlineMemory, narrowHosted, outlineOpensHere, panelOn, PANELS, railPanels, resetOutlineActive, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setTight, sideOf, toggleSide } = await import("../src/view/panels/registry");
 const { canGo, goAlong, noteCursor, parseViewKey, resetNavigationTrail, useNavigation } = await import("../src/view/navigation");
 const { graphFocusId, registerGraphBridge, setGraphFocusId, setGraphHas } = await import("../src/view/graph/graphBridge");
 const { anyMenuOpen, Modal, modalKey, ROW_MENU_MODAL_KEYS, setFocusFallback, setPaletteKeys } = await import("../src/view/modal");
@@ -386,6 +386,7 @@ const { FilterBox, filterMenuItem, filterToggle } = await import("../src/view/Fi
 const { boxContextKey } = await import("../src/view/contextMenu");
 const { itemsOf, MenuBar } = await import("../src/view/MenuBar");
 const { Notices } = await import("../src/view/Notices");
+const { showNotices } = await import("../src/view/state");
 const { createMenuController, Menu } = await import("../src/view/Menu");
 const { StatusBar, statusBarGoToLineTitle } = await import("../src/view/StatusBar");
 const { createSashSnapController, createSplitterDragController, Splitter } = await import("../src/view/Splitter");
@@ -1569,6 +1570,60 @@ describe("What shows by itself", () => {
 		mentionDone(false, "Could not switch to main.");
 		flush();
 		expect(snapshot(state).messages.map((m) => [m.kind, m.text])).toEqual([["error", "Could not switch to main."]]);
+	});
+});
+
+describe("The list of notices", () => {
+	test("[REQ-16] closes with Escape from anywhere, and when something in it is pressed", () => {
+		const g = globalThis as any;
+		const heard = new Set<(e: any) => void>();
+		const { addEventListener, removeEventListener } = g.window;
+		g.window.addEventListener = (type: string, told: any) => void (type === "keydown" && heard.add(told));
+		g.window.removeEventListener = (type: string, told: any) => void (type === "keydown" && heard.delete(told));
+		setState((s) => { s.messages = []; s.notices = []; });
+		let dispose = () => {};
+		try {
+			createRoot((end) => ((dispose = end), Notices()));
+			flush();
+			let kept = 0;
+			const escape = (used = false) => {
+				for (const told of [...heard]) told({ key: "Escape", defaultPrevented: used, preventDefault: () => kept++ });
+				flush();
+			};
+			// With nothing said and the list closed, the key is left to others.
+			escape();
+			expect([heard.size, kept]).toEqual([0, 0]);
+			let ran = 0;
+			notify("“Invoices.PriceCalc” is still written in 2 files.", "info", { label: "Replace…", run: () => void ran++ });
+			showNotices(true);
+			flush();
+			escape(true);
+			expect(snapshot(state).noticesOpen).toBe(true);
+			escape();
+			expect([snapshot(state).noticesOpen, snapshot(state).notices.length, kept]).toEqual([false, 1, 1]);
+
+			showNotices(true);
+			flush();
+			g.__sslCaptureJsx = true;
+			const find = (node: any, is: (props: any) => boolean): any => (Array.isArray(node) ? node.map((each) => find(each, is)).find(Boolean) : node?.props && (is(node.props) ? node.props : find(node.props.children, is)));
+			const press = createRoot((end) => {
+				const list = find(Notices(), (props) => props.when === true && props.children?.type?.name === "NoticeList").children;
+				const rows = find(list.type(list.props), (props) => Array.isArray(props.each));
+				const row = rows.children(rows.each[0]);
+				const action = find(row.type(row.props), (props) => props.when?.label === "Replace…");
+				const { onClick } = find(action.children(() => action.when), (props) => String(props.class).includes("toast-action") && props.onClick);
+				return end(), onClick as () => void;
+			});
+			press();
+			flush();
+			expect([ran, snapshot(state).noticesOpen, snapshot(state).notices.length]).toEqual([1, false, 0]);
+		} finally {
+			dispose();
+			delete g.__sslCaptureJsx;
+			Object.assign(g.window, { addEventListener, removeEventListener });
+			showNotices(false);
+			flush();
+		}
 	});
 });
 
@@ -2766,6 +2821,26 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 		resetOutlineActive();
 		expect(outlineOpensHere()).toBe(false);
 		for (const name of ["Lots.ssl", "Note.md", "data.json"]) documents.delete(canonical(`/ws/alone/${name}`));
+		setState((s) => { s.workspace = was.workspace; s.groups = was.groups; s.activeGroup = was.activeGroup; s.centerView = was.centerView; });
+		flush();
+	});
+
+	test("[REQ-03] a chart that is only looked at leaves the list it was clicked in where it is; opened to stay it brings its palette", () => {
+		const was = snapshot(state);
+		const path = canonical("/ws/look/docs/way.plan.json");
+		documents.set(path, { path, model: { getLanguageId: () => "json", isDisposed: () => false, getValue: () => "{}" } } as any);
+		const shown = (preview: string | null) => {
+			setState((s) => { s.groups = [{ tabs: [path], active: path, preview } as any]; s.activeGroup = 0; s.centerView = "editors"; });
+			flush();
+			return [isPanelAvailable("palette"), paletteOpensHere()];
+		};
+		setState((s) => { s.workspace = { root: "/ws/look", name: "look" } as any; });
+		flush();
+		expect([shown(path), shown(null)]).toEqual([[true, false], [true, true]]);
+		// Another tab of the group that is only looked at says nothing of the one in front.
+		expect(shown(canonical("/ws/look/other.ssl"))).toEqual([true, true]);
+		expect(readSrc("src/view/App.tsx")).toContain("const inPlan = paletteOpensHere();");
+		documents.delete(path);
 		setState((s) => { s.workspace = was.workspace; s.groups = was.groups; s.activeGroup = was.activeGroup; s.centerView = was.centerView; });
 		flush();
 	});

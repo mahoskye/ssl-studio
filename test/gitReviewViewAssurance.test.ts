@@ -981,6 +981,13 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				await gitRemoteForRepo("push", "/ws");
 				expect(steps).toEqual([["push", {}], ["push", { publish: true }], ["push", { publish: true, remote: "origin" }]]);
 
+				// Where one of them has it already the question names that one, and a yes goes there and asks no more.
+				steps.length = 0;
+				answers.push({ ok: false, stop: "publish", there: "fork", message: "The branch LIMS-1 does not follow fork/LIMS-1, which is there already." });
+				await gitRemoteForRepo("push", "/ws");
+				expect(asked.at(-1)).toBe("The branch LIMS-1 does not follow fork/LIMS-1, which is there already. Push to it, and follow it from now on?");
+				expect(steps).toEqual([["push", {}], ["push", { publish: true, remote: "fork" }]]);
+
 				// Behind: it offers the pull, and that stops again where both sides went on.
 				steps.length = 0;
 				answers.push({ ok: false, stop: "behind", message: "origin/LIMS-1 has commits you don't have yet." }, { ok: false, stop: "diverged", message: "Both went on." });
@@ -1087,6 +1094,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 							{ name: "feat/demo", current: false, lastSubject: "Feature tip" },
 						],
 						remote: [],
+						further: [],
 					};
 				}
 				if (method === "gitCheckout") {
@@ -1146,6 +1154,9 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				expect(actions.empty).toBe("No matching action.");
 				expect(calls.some((c) => c.method === "gitStash" && c.args[0] === "apply" && c.args[1] === "stash@{1}")).toBe(true);
 				expect(documents.get("/ws/dirty.ssl")?.model.getValue()).toBe("from-stash-1\n");
+
+				// With nothing changed there is one thing to do with a stash: "Stash changes…" stood first, and chosen.
+				expect(actions.items.map((item: any) => item.value)).toEqual(["pop", "list"]);
 
 				// One is dropped after a yes, by its commit, and the note has the way back.
 				const stashCalls = () => calls.filter((c) => c.method === "gitStash" && c.args[0] !== "list").map((c) => [c.args[0], c.args[1], (c.args[3] as any)?.id]);
@@ -1357,7 +1368,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				if (method === "sizes") return { "/ws/settings.csv": disk.length };
 				if (method === "gitStatus") return status();
 				if (method === "gitStage") return (staged = true), null;
-				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true, lastSubject: "" }, { name: "pipettes", current: false, lastSubject: "Tips" }], remote: [] };
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true, lastSubject: "" }, { name: "pipettes", current: false, lastSubject: "Tips" }], remote: [], further: [] };
 				if (method === "gitMerge") return (disk = both), (merging = "Merge branch 'pipettes'"), { ok: false, conflict: true, message: "Settle those files, then commit." };
 				if (method === "gitCreateBranch") return { ok: true, message: "made" };
 				return null;
@@ -1378,11 +1389,11 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 
 				// The branch pill leads to the merge, and that asks which branch.
 				let offered: any[] = [];
-				const picks = ["merge a branch", "pipettes"];
+				const picks = ["merge a branch", { ref: "pipettes", name: "pipettes" }];
 				quickPickHandler = async (opts) => ((offered = opts.items), picks.shift() ?? null);
 				await gitSwitchBranchForRepo("/ws");
 				flush();
-				expect(offered.map((i) => i.value)).toEqual(["pipettes"]);
+				expect(offered.map((i) => i.value.ref)).toEqual(["pipettes"]);
 				expect(calls.find((c) => c[0] === "gitMerge")?.[1]).toBe("pipettes");
 				const doc = documents.get("/ws/settings.csv")!;
 				expect(doc.model.getValue()).toBe(both);
@@ -1716,7 +1727,10 @@ describe("27-theme WCAG AA contrast sweep, XSS guard & panel/StatusBar contracts
 		const gitSrc = readSrc("src/view/panels/Git.tsx");
 		expect(gitSrc).toContain("makeForRepo(activeRepo)");
 		expect(gitSrc).toContain("draftMessageForRepo(activeRepo)");
-		expect(gitSrc).toContain("<Show when={isPrim()}>\n\t\t\t\t\t\t\t\t\t<BranchMismatchBanner />\n\t\t\t\t\t\t\t\t\t<DocDriftAdvisory />");
+		expect(gitSrc).toContain("<Show when={isPrim()}>\n\t\t\t\t\t\t\t\t\t<BranchMismatchBanner />\n");
+		// What may have to change along with it stands under the commit, not over its message (ADR 0108).
+		expect(gitSrc.match(/<\/form>\s*<\/Show>\s*(<Show when=\{isPrim\(\)\}>\s*)?<DocDriftAdvisory \/>/g)).toHaveLength(2);
+		expect(gitSrc.match(/<DocDriftAdvisory \/>/g)).toHaveLength(2);
 		expect(gitSrc).toContain("props.repo.error");
 		expect(gitSrc).toContain('aria-expanded={c.files.length > 0 ? (expanded() ? "true" : "false") : undefined}');
 		expect(gitSrc).toContain("folderMenu(");
@@ -1909,7 +1923,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				calls.push(`${method}:${String(args[0] ?? "")}`);
 				if (method === "gitRepos") return [mergedRepo];
 				if (method === "gitBranches") {
-					return { current: "main", branches: [{ name: "main", current: true }, { name: "feat", current: false }], remote: [] };
+					return { current: "main", branches: [{ name: "main", current: true }, { name: "feat", current: false }], remote: [], further: [] };
 				}
 				if (method === "gitStash" && args[0] === "list") {
 					return { ok: true, message: "1 stash", entries: [{ ref: "stash@{0}", message: "WIP" }] };
@@ -2092,7 +2106,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				}
 				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
 				if (method === "gitBranches") {
-					return { current: "main", branches: [{ name: "main", current: true }, { name: "feat", current: false }], remote: [] };
+					return { current: "main", branches: [{ name: "main", current: true }, { name: "feat", current: false }], remote: [], further: [] };
 				}
 				if (method === "gitStash" && args[0] === "list") {
 					return { ok: true, message: "1 stash", entries: [{ ref: "stash@{0}", message: "WIP" }] };
@@ -3428,6 +3442,63 @@ describe("a change that is shown follows what git has of the file", () => {
 		});
 	});
 
+	test("[REQ-33] one goes from change to change, in a comparison and in the open file, and round again behind the last", async () => {
+		const lines = (changed: number[]) => Array.from({ length: 30 }, (_, i) => (changed.includes(i + 1) ? `changed ${i + 1}` : `line ${i + 1}`)).join("\n");
+		const at = { head: lines([]), index: lines([]), disk: lines([3, 7, 8, 20]), staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		await withFile(at, async () => {
+			const change = (from: number, to: number) => ({ originalStartLineNumber: from, originalEndLineNumber: to, modifiedStartLineNumber: from, modifiedEndLineNumber: to });
+			shownDiff.changes = [change(3, 3), change(7, 8), change(20, 20)];
+			shownDiff.line = 1;
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			let dispose = () => {};
+			try {
+				createRoot((end) => ((dispose = end), ReviewView()));
+				flush();
+				for (const told of shownDiff.told) told();
+				const went = [shownDiff.line];
+				for (const id of ["next-change", "next-change", "next-change", "previous-change", "previous-change"]) went.push((runCommand(id), shownDiff.line));
+				expect(went).toEqual([3, 7, 20, 3, 20, 7]);
+			} finally {
+				dispose();
+				shownDiff.changes = [];
+				closeReview();
+				flush();
+			}
+			// No comparison in front: the lines of the file itself that differ from what git has.
+			const { takeReveal } = await import("../src/view/state");
+			await openFile("/follow/a.ssl", { keep: true });
+			const from = async (line: number, id: string) => {
+				setState((s) => void (s.cursor = { line, column: 1 }));
+				flush();
+				runCommand(id);
+				await Bun.sleep(30);
+				flush();
+				return takeReveal("/follow/a.ssl")?.line;
+			};
+			expect([await from(1, "next-change"), await from(3, "next-change"), await from(8, "next-change"), await from(20, "next-change"), await from(3, "previous-change")]).toEqual([3, 7, 20, 3, 20]);
+			// A table and a document that is read do not move the editor's cursor: they say where they are. One that has no
+			// place for a line stays where it was, and the next change is the next one all the same.
+			const { whileShown } = await import("../src/view/editor/places");
+			let there = 1;
+			const gone = whileShown(() => "/follow/a.ssl", () => 0, () => {}, () => ({ line: there, column: 1, top: 1 }));
+			const steps: (number | undefined)[] = [];
+			for (const lands of [3, 3, 15, 20]) {
+				steps.push(await from(1, "next-change"));
+				there = lands;
+				await Bun.sleep(5);
+			}
+			gone();
+			// Then somebody went to line 15.
+			expect(steps).toEqual([3, 7, 20, 20]);
+			at.index = at.disk;
+			const said = state.messages.length;
+			expect(await from(1, "next-change")).toBeUndefined();
+			expect(snapshot(state).messages.slice(said).map((one) => one.text)).toEqual(["Nothing in this file differs from what git has."]);
+			closeTab("/follow/a.ssl");
+		});
+	});
+
 	test("[REQ-28] a repository that does not answer has not said that nothing differs", async () => {
 		const at = { head: "a\n", index: "a\n", disk: "b\n", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
 		let failing = false;
@@ -3502,7 +3573,7 @@ describe("the files changed since a tag", () => {
 			async (method, args) => {
 				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
 				if (method === "gitTags") return [{ name: "v4.2", sha: "aaaaaaa", time: 1 }];
-				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }], remote: [] };
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }], remote: [], further: [] };
 				if (method === "gitRecentLog") return [{ ...commit("bbbbbbb", "last", "a"), refs: [], parents: [] }];
 				if (method === "gitFilesSince") return { files: [{ path: "src/Due.ssl", change: "changed" }, { path: "src/Ends.ssl", change: "changed" }], endsOnly: ["src/Ends.ssl"], commits: [commit("ccccccc", "MET-1: Due", "src/Due.ssl"), commit("ddddddd", "Tidy", "src/Ends.ssl")], notHere: 0 };
 				if (method === "create" && String(args[0]).endsWith("there.csv")) throw new Error("there.csv is there already.");
@@ -3559,7 +3630,7 @@ describe("tags, single commits and the graph", () => {
 			async (method, args) => {
 				if (/^git(CherryPick|Revert|CreateTag|DeleteTag|PushTag|CreateBranch)$/.test(method)) calls.push([method, ...args]);
 				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
-				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }, { name: "maint-5.1", current: false }], remote: [] };
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }, { name: "maint-5.1", current: false }], remote: [], further: [] };
 				if (method === "gitCommitsToPick") return [commit(7)];
 				if (method === "gitCherryPick") return { ok: true, message: "Brought it over." };
 				if (method === "gitTags") return [{ name: "release-5.1", sha: "bbbbbbb", time: 1 }];
@@ -3625,6 +3696,297 @@ describe("tags, single commits and the graph", () => {
 				await gitCreateBranchFromForRepo("/tags");
 				expect(calls.splice(0)).toEqual([["gitCreateBranch", "maint-5.1.1", "/tags", "refs/tags/release-5.1"]]);
 				chooseHandler = () => null;
+			},
+		);
+	});
+
+	test("[REQ-12], [REQ-25] a branch that is only on the remote, or has gone on there, is merged and read as a whole from here", async () => {
+		const calls: any[] = [];
+		const own = (branch: string, commits: number) => ({ branch, base: "main", since: "a".repeat(40), sha: "b".repeat(40), commits, files: [{ status: "M", path: "src/Due.ssl" }] });
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true, upstream: "origin/main" }, { name: "labels", current: false, upstream: "origin/labels", lastSubject: "Labels" }, { name: "old", current: false, upstream: "origin/labels" }, { name: "sheets", current: false, upstream: "origin/sheets" }], remote: [{ name: "PLR-760", remote: "origin", lastSubject: "Confirm" }], further: [{ name: "origin/main", of: "main", behind: 4 }, { name: "origin/labels", of: "old", behind: 9 }, { name: "origin/labels", of: "labels", behind: 1 }] };
+				if (method === "gitOwnChanges") return args[1] === undefined ? own("main", 2) : args[1] === "sheets" ? { ...own("sheets", 0), base: "develop" } : args[1] === "old" ? Promise.reject(new Error("old and main have no commit in common, so there is nothing to compare.")) : own(String(args[1]).replace("refs/remotes/", ""), 6);
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+				if (method === "gitRecentLog") return [commit(1)];
+				if (method === "gitTicketLog" || method === "files" || method === "unsavedKept" || method === "docs") return [];
+				if (method === "docAudit") return { issues: [], unusedAttachments: [] };
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "gitMerge") return calls.push(args), { ok: true, message: "merged" };
+				return null;
+			},
+			async () => {
+				resetViewTestState();
+				setState((s) => void (s.workspace = workspace));
+				flush();
+				await refreshGit();
+				let offered: string[] = [];
+				const pick = (name: string) => {
+					quickPickHandler = async (opts) => ((offered = opts.items.map((item: any) => `${item.label}${item.description ? ` (${item.description})` : ""}`)), opts.items.find((item: any) => item.label === name)?.value ?? null);
+				};
+				pick("origin/PLR-760");
+				runCommand("git-merge-branch");
+				await Bun.sleep(30);
+				// What the branch one is on has not from its remote is a pull, and not among them.
+				expect(offered).toEqual(["labels (Labels)", "old", "sheets", "origin/labels (1 commit that labels here does not have)", "origin/PLR-760 (Confirm)"]);
+				expect(calls).toEqual([["refs/remotes/origin/PLR-760", "/tags"]]);
+				let dispose = () => {};
+				try {
+					createRoot((end) => {
+						dispose = end;
+						useProject();
+						GitPanel();
+					});
+					flush();
+					const panel = gitPanelStateForTest().mounted()!;
+					const brought = async () => {
+						await Bun.sleep(40);
+						flush();
+						return panel.graph().brought;
+					};
+					expect(await brought()).toEqual(["main against main: 2, 1"]);
+					runCommand("git-review-branch");
+					expect(await brought()).toEqual(["origin/PLR-760 against main: 6, 1", "main against main: 2, 1"]);
+					expect(panel.expandedCommit()).toBe("reviewed");
+					// One that brings nothing leaves what is shown, and says so.
+					pick("sheets");
+					const said = state.messages.length;
+					runCommand("git-review-branch");
+					expect((await brought())[0]).toBe("origin/PLR-760 against main: 6, 1");
+					expect(snapshot(state).messages.slice(said).map((one) => one.text)).toEqual(["sheets brings nothing that develop does not have."]);
+					pick("old");
+					runCommand("git-review-branch");
+					await brought();
+					expect(state.messages.at(-1)!.text).toBe("old and main have no commit in common, so there is nothing to compare.");
+					// The row is open or closed as it was left, whatever git is asked again; and open when it is asked for anew.
+					panel.setExpandedCommit("");
+					await refreshGit();
+					await brought();
+					expect(panel.expandedCommit()).toBe("");
+					pick("origin/PLR-760");
+					runCommand("git-review-branch");
+					await brought();
+					expect(panel.expandedCommit()).toBe("reviewed");
+					// Drawn again later it is open or closed as it was left, and the panel does not open it by itself.
+					const drawnAgain = async () => {
+						dispose();
+						createRoot((end) => {
+							dispose = end;
+							useProject();
+							GitPanel();
+						});
+						flush();
+						await Bun.sleep(40);
+						flush();
+						const again = gitPanelStateForTest().mounted()!;
+						return [again.graph().brought[0], again.expandedCommit()];
+					};
+					expect(await drawnAgain()).toEqual(["origin/PLR-760 against main: 6, 1", "reviewed"]);
+					gitPanelStateForTest().mounted()!.setExpandedCommit(null);
+					flush();
+					expect(await drawnAgain()).toEqual(["origin/PLR-760 against main: 6, 1", null]);
+				} finally {
+					dispose();
+					quickPickHandler = () => null;
+				}
+			},
+		);
+	});
+
+	test("[REQ-12] what the remote has of the branch that is checked out is offered where the branch follows none, for there is no pull", async () => {
+		let upstream: string | undefined;
+		let offered: string[] = [];
+		await withMockBackendWs(
+			async (method) => {
+				if (method === "gitBranches") return { current: "pear", branches: [{ name: "main", current: false }, { name: "pear", current: true, ...(upstream ? { upstream } : {}) }], remote: [], further: [{ name: "origin/pear", of: "pear", behind: 1 }] };
+				if (method === "gitStatus") return { branch: "pear", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return method === "files" || method === "docs" ? [] : null;
+			},
+			async () => {
+				resetViewTestState();
+				setState((s) => void (s.workspace = workspace));
+				flush();
+				await refreshGit();
+				quickPickHandler = async (opts) => ((offered = opts.items.map((item: any) => item.label)), null);
+				try {
+					for (const [follows, there] of [[undefined, ["main", "origin/pear"]], ["origin/pear", ["main"]]] as const) {
+						upstream = follows;
+						runCommand("git-merge-branch");
+						await Bun.sleep(30);
+						expect(offered).toEqual([...there]);
+					}
+				} finally {
+					quickPickHandler = () => null;
+				}
+			},
+		);
+	});
+
+	test("[REQ-12], [REQ-04] a branch of the second repository is shown there, and all is staged of the one that was asked for", async () => {
+		const two: Workspace = { id: "ws-two", root: "/tags", name: "two", folders: [{ path: "/tags", name: "tags", primary: true }, { path: "/lib", name: "lib", primary: false }] };
+		const at = (files: any[]) => ({ branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files });
+		const staged = { path: "/lib/b.ssl", staged: "modified", unstaged: null };
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitRepos") return [{ root: "/tags", name: "tags", readOnly: false, status: at([]) }, { root: "/lib", name: "lib", readOnly: false, status: at([staged]) }];
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }, { name: "labels", current: false }], remote: [], further: [] };
+				if (method === "gitOwnChanges") return args[1] === undefined ? null : { branch: `${args[1]} of ${args[0]}`, base: "main", since: "a".repeat(40), sha: "b".repeat(40), commits: 1, files: [] };
+				if (method === "gitRecentLog" || method === "gitTicketLog" || method === "files" || method === "unsavedKept" || method === "docs") return [];
+				if (method === "docAudit") return { issues: [], unusedAttachments: [] };
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return null;
+			},
+			async () => {
+				resetViewTestState();
+				setState((s) => void (s.workspace = two));
+				flush();
+				await refreshGit();
+				const titles: string[] = [];
+				quickPickHandler = async (opts) => (titles.push(opts.title), opts.items.at(-1)!.value);
+				let dispose = () => {};
+				try {
+					createRoot((end) => {
+						dispose = end;
+						useProject();
+						GitPanel();
+					});
+					flush();
+					runCommand("git-review-branch");
+					await Bun.sleep(60);
+					flush();
+					await Bun.sleep(20);
+					flush();
+					expect(titles).toEqual(["Select repository — Review Branch", "lib — Review a branch"]);
+					expect(gitPanelStateForTest().focusedRepo()).toBe("/lib");
+					expect(gitPanelStateForTest().mounted()!.graph().brought).toEqual(["labels of /lib against main: 1, 0"]);
+					gitPanelStateForTest().seedForTest({}, [], "/tags");
+					flush();
+					const said = state.messages.length;
+					runCommand("git-stage-all");
+					await Bun.sleep(60);
+					expect(snapshot(state).messages.slice(said).map((one) => one.text)).toEqual(["Everything that is changed is staged already."]);
+				} finally {
+					dispose();
+					quickPickHandler = () => null;
+					gitPanelStateForTest().seedForTest({}, [], null);
+				}
+			},
+		);
+	});
+
+	test("[REQ-04], [REQ-05], [REQ-26] all is staged and committed from the keyboard, with the words of that moment, and in a merge what was changed after git staged it is asked about", async () => {
+		const calls: any[] = [];
+		let files: any[] = [{ path: "/tags/a.ssl", staged: null, unstaged: "modified" }];
+		let merging: string | undefined;
+		let refuses = false;
+		let typed: (() => void) | undefined;
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files, ...(merging ? { merging } : {}) };
+				if (method === "gitStage") {
+					calls.push(["stage", ...(args[0] as string[]).map((path) => path.split("/").at(-1))]);
+					if (refuses) throw new Error("Unable to create index.lock");
+					files = files.map((file) => ((args[0] as string[]).includes(file.path) ? { ...file, staged: "modified", unstaged: null } : file));
+					// Somebody types on while git is at work.
+					typed?.();
+					return null;
+				}
+				if (method === "gitCommit") return calls.push(["commit", args[0]]), (files = []), { shortSha: "1234567" };
+				if (method === "gitRecentLog" || method === "gitTicketLog" || method === "files" || method === "unsavedKept" || method === "docs") return [];
+				if (method === "docAudit") return { issues: [], unusedAttachments: [] };
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return null;
+			},
+			async () => {
+				resetViewTestState();
+				setState((s) => void (s.workspace = workspace));
+				flush();
+				await refreshGit();
+				const drafts = gitPanelStateForTest();
+				const write = (text: string) => (drafts.seedForTest({ "/tags": text }, [], null), flush());
+				let dispose = () => {};
+				const run = async (id: string) => {
+					runCommand(id);
+					await Bun.sleep(80);
+					flush();
+					return calls.splice(0);
+				};
+				const asked: string[] = [];
+				let answer: string | null = null;
+				chooseHandler = async (text) => (asked.push(text), answer);
+				try {
+					createRoot((end) => {
+						dispose = end;
+						useProject();
+						GitPanel();
+					});
+					flush();
+					expect(await run("git-stage-all")).toEqual([["stage", "a.ssl"]]);
+					const said = state.messages.length;
+					expect(await run("git-stage-all")).toEqual([]);
+					expect(snapshot(state).messages.slice(said).map((one) => one.text)).toEqual(["Everything that is changed is staged already."]);
+					// Without a message there is no commit yet: the box is gone to.
+					expect(await run("git-commit")).toEqual([]);
+					write("DEMO-1 Done");
+					expect(await run("git-commit")).toEqual([["commit", "DEMO-1 Done"]]);
+
+					files = [{ path: "/tags/a.ssl", staged: null, unstaged: "modified" }];
+					await refreshGit();
+					write("DEMO-2 Done");
+					typed = () => write("DEMO-2 Donexyz");
+					answer = "Stage it and commit";
+					expect(await run("git-commit")).toEqual([["stage", "a.ssl"], ["commit", "DEMO-2 Done"]]);
+					typed = undefined;
+
+					merging = "Merge branch 'labels'";
+					const merged = () => [{ path: "/tags/Number.ssl", staged: "modified", unstaged: "modified" }, { path: "/tags/Desk.ssl", staged: null, unstaged: "conflict", settled: true, twoTexts: true }];
+					files = merged();
+					await refreshGit();
+					write("Merge labels");
+					asked.length = 0;
+					answer = "Stage and commit";
+					expect(await run("git-commit")).toEqual([["stage", "Desk.ssl", "Number.ssl"], ["commit", "Merge labels"]]);
+					files = merged().slice(0, 1);
+					await refreshGit();
+					write("Merge labels");
+					answer = "Commit without the change";
+					expect(await run("git-commit")).toEqual([["commit", "Merge labels"]]);
+					files = merged().slice(0, 1);
+					await refreshGit();
+					write("Merge labels");
+					answer = null;
+					expect(await run("git-commit")).toEqual([]);
+					// Where git does not take the change, there is no commit without it.
+					const refused = async (now: any[], choice: string) => {
+						files = now;
+						await refreshGit();
+						write("Merge labels");
+						answer = choice;
+						refuses = true;
+						const did = await run("git-commit");
+						refuses = false;
+						return [did, state.messages.at(-1)!.text];
+					};
+					const notStaged = "Not staged: Unable to create index.lock";
+					expect(await refused(merged().slice(0, 1), "Stage it and commit")).toEqual([[["stage", "Number.ssl"]], notStaged]);
+					expect(await refused(merged(), "Stage and commit")).toEqual([[["stage", "Desk.ssl", "Number.ssl"]], notStaged]);
+					asked.splice(3);
+					// Changed a moment ago, and the panel does not know of it yet.
+					files = [{ path: "/tags/Number.ssl", staged: "modified", unstaged: null }];
+					await refreshGit();
+					write("Merge labels");
+					files = merged().slice(0, 1);
+					answer = null;
+					expect(await run("git-commit")).toEqual([]);
+					expect(asked.splice(3)).toEqual(["Number.ssl was changed after git had staged it. What was changed since is not in the commit."]);
+					const again = "Number.ssl was changed after git had staged it. What was changed since is not in the commit.";
+					expect(asked).toEqual(["Desk.ssl has no conflict left, and Number.ssl was changed after git had staged it. Stage them and commit?", again, again]);
+				} finally {
+					dispose();
+					chooseHandler = () => null;
+					write("");
+				}
 			},
 		);
 	});

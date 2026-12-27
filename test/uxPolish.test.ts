@@ -204,6 +204,10 @@ describe("Docs panel multi-select and unified Issues filter", () => {
 		expect(map.get("/ws/readme.md")!.extraWarn).toBe(0);
 		// DEMO-101's broken link check is already shown inline, so extraCount stays 0
 		expect(map.get("/ws/docs/tickets/demo-101.md")!.extraCount).toBe(0);
+		// What is wrong with a registry is one sign on its row, not a problem and a warning of the same words.
+		const table = { path: "/ws/registry/limits.csv", name: "limits.csv", group: "registries" as const, exists: true, problems: ["Row 7 has more cells than there are columns."] };
+		const signs = aggregateDocIssues([table], [{ level: "warn", text: "Limits: Row 7 has more cells than there are columns.", path: table.path }], null).get("/ws/registry/limits.csv")!;
+		expect([signs.total, signs.extraWarn]).toEqual([1, 0]);
 		// HOLIDAYS schema drift is counted ONCE, not twice across audit.issues + audit.schemaDrift
 		expect(map.get("/ws/schema/tables/holidays.md")!.extraCount).toBe(1);
 		expect(map.get("/ws/schema/tables/holidays.md")!.extraWarn).toBe(1);

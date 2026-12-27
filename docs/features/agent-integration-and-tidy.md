@@ -224,6 +224,20 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-26` | Script to go by | Never sent | A new script is asked to look like one of the project's. The turn says whose beginning went. |
 
 ---
+| `2026-12-27` | Typed beside agent | Counted as its own | Lines typed beside the agent's are neither counted as its change nor taken by Undo (ADR 0106). |
+| `2026-12-27` | Looks and no change | Nothing was said | Every 40 looks before its first change the agent is told to begin with what it knows. No limit. |
+| `2026-12-27` | Search of the agent | A line per hit | A line that has the word more than once is given once. |
+| `2026-12-27` | A script written anew | Only its own | The agent may write a file anew once it has read every line of it in the turn (ADR 0107). |
+| `2026-12-27` | Question box | `Ctrl+Enter` sent | Enter sends, `Shift+Enter` makes a line, `Ctrl+Enter` goes on sending (0109). |
+| `2026-12-27` | Lists of changes | Always explained | The agent is told how to fill one in only where some script keeps one in its heading. |
+| `2026-12-27` | Files changed | Five in sight | The list takes up to a third of the window before it scrolls. |
+| `2026-12-27` | Undo of the agent | Saved it all | What the person has not saved stays unsaved, and it is said (0106). |
+| `2026-12-27` | Undo after a stash | Put a change back | There is nothing to undo any more, and that is said (0106). |
+| `2026-12-27` | Marks of the agent | On other lines too | On the lines the agent wrote and that still stand, and on no other. |
+| `2026-12-27` | Written anew | One line at a time | A refusal names all that is unread. A script that went along whole counts as read (0107). |
+| `2026-12-27` | Typing meanwhile | Saved along | What is typed while the agent's change is being saved is neither saved nor counted as its own. |
+| `2026-12-27` | What the disk has | Not always so | After Undo it is said where the file on the disk still has the agent's change, and only there. |
+| `2026-12-27` | Keep while saving | The save undid it | Undo waits for a save that is under way, and what was kept is not asked about again. |
 
 ## 6. Verification & Traceability
 

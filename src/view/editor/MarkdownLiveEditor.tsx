@@ -2,6 +2,7 @@
 // Synced 1:1 with the open document's Monaco ITextModel (ADR 0002: plain text stays the single
 // source of truth for saves, undo across views, Git, Search, Diagnostics, Agent, and Document Outline).
 import { appMade } from "./appMade";
+import { bringInto } from "./bringInto";
 import { doubleClickKeepsItsWord } from "./cmDoubleClick";
 import { boxState, byUndo, chosenAgain, fromOutside } from "./cmBoxState";
 import { alongWithTheBox } from "./cmFollowBoxes";
@@ -103,7 +104,7 @@ import {
 	type HoverTarget,
 	type ImageLightboxInfo,
 } from "./cmLivePlugin";
-import { applyMarkdownFormatToTextarea, focusLiveWidgetAt, guardRenderedLinks, inSight, intoSight, pressBecomes, undoChangeOf, type MermaidLightboxInfo } from "./cmLiveShared";
+import { applyMarkdownFormatToTextarea, focusLiveWidgetAt, guardRenderedLinks, inSight, intoSight, pressBecomes, tableRowAt, undoChangeOf, type MermaidLightboxInfo } from "./cmLiveShared";
 import { copyMermaidAsPng, mermaidFit, mermaidLivePreviewTheme, renderMermaidSvgForExport } from "./cmMermaid";
 import { cmMarkdown, cmMarkdownHighlight, cmStudioTheme } from "./cmTheme";
 import { buildFootnoteHoverPreview, buildHoverPreview, type HoverPreviewData } from "./hoverPreview";
@@ -403,16 +404,42 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		documentHeadings(text()).map((h) => ({ id: h.anchor, text: h.text, level: h.level, line: h.line })),
 	);
 
+	/** The line that was gone to last where no cursor stands in it: in the front matter, or in the reading view. As long as nobody has moved since. */
+	let wentTo: { line: number; stays(): boolean } | null = null;
+	let onTheWay: ReturnType<typeof bringInto> | undefined;
+	/** Brings a line of the reading view into sight. */
+	const readTo = (line: number, topOf: () => number) => {
+		onTheWay?.stop();
+		if (!hostEl) return;
+		const way = (onTheWay = bringInto(hostEl, topOf, () => lightUp(line)));
+		wentTo = { line, stays: () => isRead() && way.stays() };
+	};
+	/** Where the cursor goes when the view is changed to Live: to the line that was gone to in the reading view. */
+	const cursorFromRead = () => {
+		if (!cmView || !wentTo || !onTheWay?.stays()) return undefined;
+		return wentTo.line > front().lines && wentTo.line <= cmView.state.doc.lines ? cmView.state.doc.line(wentTo.line).from : undefined;
+	};
+	/** The reading view has no cursor: where one was brought to shows for a moment, as in Obsidian. */
+	const lightUp = (line: number) => {
+		if (!cmView) return;
+		const fade = (what: HTMLElement | null) => what?.animate([{ backgroundColor: "color-mix(in srgb, var(--accent) 25%, transparent)" }, { backgroundColor: "transparent" }], { duration: 1500, easing: "ease-in" });
+		const row = tableRowAt(cmView, line);
+		if (row) return void fade(row);
+		const { node } = cmView.domAtPos(cmView.state.doc.line(Math.min(line, cmView.state.doc.lines)).from);
+		const near = node instanceof HTMLElement ? node : node.parentElement;
+		let block = near;
+		while (block && block.parentElement !== cmView.contentDOM) block = block.parentElement;
+		fade(block);
+	};
 	const scrollToLine = (line: number, focus = false, column = 1, endLine?: number, endColumn?: number) => {
 		if (!cmView) return;
 		const docObj = cmView.state.doc;
 		const ln = Math.max(1, Math.min(line, docObj.lines));
 		if (ln <= front().lines && yamlSpan()) {
-			if (isRead()) {
-				hostEl?.scrollTo({ top: 0, behavior: "smooth" });
-				return;
-			}
-			requestMarkdownInspector("yaml");
+			if (isRead()) return readTo(ln, () => 0);
+			const [view, head] = [cmView, cmView.state.selection.main.head];
+			wentTo = { line: ln, stays: () => view.state.selection.main.head === head };
+			requestMarkdownInspector("yaml", !focus, props.path);
 			return;
 		}
 		const startLine = docObj.line(ln);
@@ -424,12 +451,13 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			to = Math.min(endLineObj.to, endLineObj.from + Math.max(0, (endColumn ?? 1) - 1));
 		}
 		if (isRead()) {
-			const block = cmView.lineBlockAt(startLine.from);
-			if (hostEl && cmMountEl) {
-				const mountTop = cmMountEl.offsetTop;
-				hostEl.scrollTo({ top: Math.max(0, mountTop + block.top - 18), behavior: "smooth" });
-			}
-			return;
+			const view = cmView;
+			return readTo(ln, () => {
+				const row = tableRowAt(view, ln);
+				// A few rows above it stay in sight.
+				if (row && hostEl) return row.getBoundingClientRect().top - hostEl.getBoundingClientRect().top + hostEl.scrollTop - 90;
+				return (cmMountEl?.offsetTop ?? 0) + view.lineBlockAt(Math.min(startLine.from, view.state.doc.length)).top - 18;
+			});
 		}
 		cmView.dispatch({
 			selection: EditorSelection.range(from, to),
@@ -1343,7 +1371,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			else if (cursorLink?.kind === "href") void followLink(cursorLink.href);
 			else if (cursorLink?.kind === "ticket") followTicket(cursorLink.key);
 		} else if (picked === EDIT_YAML) {
-			requestMarkdownInspector("yaml");
+			requestMarkdownInspector("yaml", false, props.path);
 		} else if (picked === FORMAT_BLOCK && clickedFence) {
 			void formatCodeBlockAt(clickedFence.openLine).then((out) => {
 				if (out === "unchanged") notify("Code block is already formatted.");
@@ -1482,6 +1510,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	const placeNow = () => {
 		if (!cmView || !hostEl || !taken) return undefined;
 		const top = currentTopLine(cmView);
+		if (wentTo?.stays()) return { line: wentTo.line, column: 1, top };
 		if (untrack(isRead)) return { line: top, column: 1, top };
 		const head = cmView.state.selection.main.head;
 		const at = cmView.state.doc.lineAt(head);
@@ -1493,7 +1522,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		if (state.activeGroup !== props.group) return;
 		const r = takeReveal(props.path);
 		if (!r) return;
-		jumpToLine(r.line, r.column ?? 1, r.endLine, r.endColumn);
+		scrollToLine(r.line, !isRead() && !r.preserveFocus, r.column ?? 1, r.endLine, r.endColumn);
 	};
 
 	const makeHandle = (view: EditorView): LiveEditorHandle => ({
@@ -2030,11 +2059,13 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 
 	// Seamlessly switch between Live and Read modes on the SAME CM6 instance with zero flash or scroll jump!
 	let hadKeyboard = false;
+	let cursorAt: number | undefined;
 	createEffect(
 		() => {
 			const read = isRead();
 			// Asked before it is drawn: what can have the keyboard is another part of the page then, and the one that had it lets go of it.
 			hadKeyboard = Boolean(cmView && (document.activeElement === hostEl || cmView.contentDOM.contains(document.activeElement)));
+			cursorAt = read ? undefined : untrack(cursorFromRead);
 			return read;
 		},
 		(read) => {
@@ -2045,6 +2076,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			if (hadKeyboard) queueMicrotask(() => (read ? keyboardToReader(hostEl) : cmView?.focus()));
 			untrack(() =>
 				cmView!.dispatch({
+					...(cursorAt === undefined ? {} : { selection: { anchor: cursorAt } }),
 					effects: [
 						modeCompartment.reconfigure(modeExtensions(read)),
 						...(read ? [setRawEditBlockEffect.of(null)] : []),
@@ -2052,6 +2084,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 					],
 				}),
 			);
+			// Once: from here on the person's own cursor says where they are.
+			wentTo = null;
 			if (read) {
 				setTableHud(null);
 			} else {
@@ -2315,7 +2349,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							type="button"
 							class="cm-md-compact-meta"
 							title="Open Document Info panel (Properties, Work, Readiness & Links)"
-							onClick={() => requestMarkdownInspector("properties")}
+							onClick={() => requestMarkdownInspector("properties", false, props.path)}
 						>
 							<Show when={compactHeader().ticketLabel}>
 								<span class="cm-md-compact-key">{compactHeader().ticketLabel}</span>
@@ -2339,7 +2373,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							type="button"
 							class="cm-md-compact-btn"
 							title={compactHeader().linksTitle}
-							onClick={() => requestMarkdownInspector("links")}
+							onClick={() => requestMarkdownInspector("links", false, props.path)}
 						>
 							<Icon name="references" />
 							<span>{compactHeader().linksLabel}</span>

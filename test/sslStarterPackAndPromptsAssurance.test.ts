@@ -708,6 +708,17 @@ describe("ADR 0058: Tidy & Planning Mode upgraded prompts, retry hints & gracefu
 		expect(sslLayout()).toContain("Description.. :");
 	});
 
+	test("[REQ-14] how a list of changes in a heading is kept is told only where some script has one", () => {
+		const theirs = { name: "src/Reports/Due.ssl", begins: "/*\n * What is due this week\n;" };
+		const without = sslLayout({ ...theirs, keepsChanges: false });
+		expect(without).not.toContain("Modification");
+		expect(without).toContain("has no list of its changes gets none");
+		for (const layout of [sslLayout(), sslLayout({ ...theirs, keepsChanges: true })]) {
+			expect(layout).toContain("ends in an empty Modification block, write it there");
+			expect(layout).not.toContain("has no list of its changes gets none");
+		}
+	});
+
 	test("[REQ-14] tidy prompt injects SSL_ESSENTIALS_GUARDRAIL on code steps, baseline LSP diagnostics, and built-in skill fallback", () => {
 		const codePrompt = buildTidyPrompt({
 			step: { skill: "ssl-tidy-guards", title: "Guards", kind: "code" },

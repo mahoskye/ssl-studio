@@ -63,7 +63,7 @@ describe("parseCsv delimiter and headerless options", () => {
 		const t = parseCsv(ragged, { delimiter: "|", hasHeader: false });
 		expect(t.header.map((c) => c.text)).toEqual(["Column 1", "Column 2", "Column 3"]);
 		expect(t.rows).toHaveLength(2);
-		expect(t.problems).toEqual(["1 row has more or fewer cells than there are columns."]);
+		expect(t.problems).toEqual(["Row 1 has fewer cells than there are columns."]);
 
 		const empty = parseCsv("", { hasHeader: false });
 		expect(empty.header).toEqual([]);

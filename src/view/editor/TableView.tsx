@@ -20,7 +20,9 @@ import {
 	csvCell,
 	csvDelimiterForPath,
 	csvDelimiterOf,
+	beyondColumns,
 	csvDuplicateKeys,
+	nextUnevenRow,
 	csvKeyColumns,
 	csvEditsKeepingDelimiter,
 	csvFirstRecordCell,
@@ -279,11 +281,12 @@ export async function disableColumnBadgeSetting(
 	colName: string,
 	config: ReturnType<typeof effectiveCsvTableConfig>,
 	isDisposed: () => boolean,
+	headers: readonly string[] = [],
 ): Promise<boolean> {
 	const startWsKey = workspaceKey();
 	const startEpoch = workspaceResetEpoch();
 	const stale = () => isDisposed() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch;
-	const next = removeColumnFromRules(config, colName);
+	const next = removeColumnFromRules(config, colName, headers);
 	try {
 		const layers = state.workspace ? await backend.settings() : null;
 		if (stale()) return false;
@@ -917,7 +920,8 @@ export function TableView(props: { path: string; group?: number }) {
 		notify(firstRowRefusal(readWith), "info", { label: "Convert…", run: () => void (disposed || convertDelimiterInteractive()) });
 	const csvConfig = createMemo(() => effectiveCsvTableConfig(state.settings.csvTable));
 	const headerName = (col: number) => table().header[col]?.text.trim() ?? "";
-	const columnRule = (col: number) => ruleForColumn(csvConfig(), headerName(col));
+	const headerNames = createMemo(() => table().header.map((h) => h.text.trim()));
+	const columnRule = (col: number) => ruleForColumn(csvConfig(), headerName(col), headerNames());
 	/** The columns whose own words are the rule's: elsewhere no value is a slip, and the rule's words are not offered. */
 	const fittingCols = createMemo(() => new Set(table().header.flatMap((_, col) => (ruleFitsColumn(columnRule(col), table().rows.map((cells) => cells[col]?.text ?? "")) ? [col] : []))));
 
@@ -2460,13 +2464,11 @@ export function TableView(props: { path: string; group?: number }) {
 	);
 
 	const disableBadgeForColumn = async (colName: string) => {
-		await disableColumnBadgeSetting(colName, csvConfig(), () => disposed);
+		await disableColumnBadgeSetting(colName, csvConfig(), () => disposed, headerNames());
 	};
 
 	const matchedBadgeCols = createMemo(() =>
-		table().header
-			.map((h) => h.text.trim())
-			.filter((name) => Boolean(ruleForColumn(csvConfig(), name))),
+		headerNames().filter((name) => Boolean(ruleForColumn(csvConfig(), name, headerNames()))),
 	);
 
 	const canReorderRows = createMemo(() => !isReadOnly() && order().length === 0 && !hasActiveFilters() && groupByCol() === null);
@@ -4061,6 +4063,9 @@ export function TableView(props: { path: string; group?: number }) {
 		return `${dups.length} duplicate ${dups.length === 1 ? "key" : "keys"} in ${keyColumnsSaid()} (${preview}${dups.length > 3 ? ", …" : ""}).`;
 	});
 
+	const nextUneven = createMemo(() => nextUnevenRow(table(), current()));
+	const beyond = createMemo(() => beyondColumns(table(), current()));
+
 	/** Applies a single column value across all visible selected rows in one undoable edit. */
 	const bulkSetColumn = (colIdx: number, value: string) => {
 		if (!model) return;
@@ -4122,7 +4127,7 @@ export function TableView(props: { path: string; group?: number }) {
 	const statusCol = createMemo(() => {
 		const idx = columnOf(table(), "status");
 		if (idx >= 0) return idx;
-		return table().header.findIndex((h) => Boolean(ruleForColumn(csvConfig(), h.text.trim())));
+		return headerNames().findIndex((name) => Boolean(ruleForColumn(csvConfig(), name, headerNames())));
 	});
 
 	const bulkSetStatus = async () => {
@@ -5364,8 +5369,10 @@ export function TableView(props: { path: string; group?: number }) {
 
 	const revealAt = (r: Reveal) => {
 		const at = cellAt(r);
-		if (!at) return;
-		const { row: matchedRow, column: matchedCol } = at;
+		if (at) revealCell(at.row, at.column, r.preserveFocus);
+	};
+
+	const revealCell = (matchedRow: number, matchedCol: number, preserveFocus?: boolean) => {
 		if (hiddenCols().has(matchedCol)) showCol(matchedCol);
 		expandGroupForRow(matchedRow);
 		pinRowIfFiltered(matchedRow);
@@ -5383,7 +5390,7 @@ export function TableView(props: { path: string; group?: number }) {
 				if (!td) return false;
 				td.scrollIntoView({ block: "center", inline: "nearest" });
 				nudgeCellOutFromHeader(td);
-				td.focus();
+				if (!preserveFocus) td.focus();
 				return true;
 			};
 			const latestEntryIdx = visEntryIdxForRow(matchedRow);
@@ -5477,6 +5484,8 @@ export function TableView(props: { path: string; group?: number }) {
 		}
 		const stopReveal = revealSignal.listen((path) => {
 			if (canonical(path) !== canonical(props.path)) return;
+			// With the table in both halves of a split it is the one that is worked in.
+			if (props.group !== undefined && untrack(() => state.activeGroup) !== props.group) return;
 			const r = takeReveal(path) ?? takeReveal(props.path);
 			if (r) revealAt(r);
 		});
@@ -7456,7 +7465,17 @@ export function TableView(props: { path: string; group?: number }) {
 
 			<Show when={table().problems.length || duplicateKeyWarning()}>
 				<p class="hint warn table-problems" role="status">
-					{[...table().problems, ...(duplicateKeyWarning() ? [duplicateKeyWarning()] : [])].join(" ")} The Text view shows the file as written.
+					{[...table().problems, ...(duplicateKeyWarning() ? [duplicateKeyWarning()] : [])].join(" ")} The Text view shows the file as written.{" "}
+					<Show when={nextUneven() !== undefined}>
+						<button type="button" class="link" onClick={() => revealCell(nextUneven()!, 0)}>
+							Go to row {nextUneven()! + 1}
+						</button>
+					</Show>
+					<Show when={beyond()}>
+						<span class="table-beyond">
+							Row {current()! + 1} goes on after its last column: “{beyond()}”
+						</span>
+					</Show>
 				</p>
 			</Show>
 
@@ -7761,12 +7780,13 @@ export function TableView(props: { path: string; group?: number }) {
 										>
 											<div class="table-sel-inner">
 												<span
-													class={["table-row-num", { draggable: canReorderRows() && table().rows.length > 1 }]}
-													title={
-														canReorderRows() && table().rows.length > 1
-															? `Row ${index() + 1} — drag to reorder (or Alt+Up / Alt+Down)`
-															: `Row ${index() + 1}`
-													}
+													class={["table-row-num", { draggable: canReorderRows() && table().rows.length > 1, uneven: cells().length !== table().header.length }]}
+													title={[
+														`Row ${index() + 1}${canReorderRows() && table().rows.length > 1 ? " — drag to reorder (or Alt+Up / Alt+Down)" : ""}`,
+														cells().length === table().header.length ? "" : `It has ${cells().length} cells, and there are ${table().header.length} columns.`,
+													]
+														.filter(Boolean)
+														.join("\n")}
 												>
 													{index() + 1}
 												</span>

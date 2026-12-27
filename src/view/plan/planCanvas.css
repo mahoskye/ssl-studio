@@ -1057,8 +1057,7 @@
 	transition: border-color 110ms ease, background 110ms ease, color 110ms ease;
 }
 
-.plan-shape-tile.wide {
-	grid-column: 1 / -1;
+.plan-shape-tile[draggable="false"] {
 	cursor: pointer;
 }
 

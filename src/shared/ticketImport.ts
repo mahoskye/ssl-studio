@@ -4,6 +4,7 @@ import { adfToMarkdown, isAdf } from "./adf";
 import { withFenceClosed } from "./catalog";
 import { htmlToMarkdown } from "./htmlToMarkdown";
 import { ticketKey } from "./projectDocs";
+import { allReleases, releaseField } from "./releases";
 import { wikiToMarkdown } from "./wikiMarkup";
 
 export { htmlToMarkdown };
@@ -216,6 +217,14 @@ function cleanReleaseValue(raw: string): string {
 	if (!s) return "";
 	const gh = /\bname=([^,\]]+)/i.exec(s);
 	return (gh ? gh[1]! : s).replace(/\s+/g, " ").trim();
+}
+
+/**
+ * What a ticket is planned for, of the first kind that says something: every version it is to be fixed in or released
+ * with, for it can be two ("6.3.1, 6.5.0"). Of sprints and iterations one: a ticket that moved on names those before too.
+ */
+function releaseIn([versions = [], releases = [], ...others]: readonly (readonly string[])[]): string | undefined {
+	return releaseField(allReleases(versions)) || releaseField(allReleases(releases)) || others.flat().find(Boolean) || undefined;
 }
 
 /** Normalizes raw label/tag/component strings into clean deduplicated YAML tag tokens. */
@@ -447,7 +456,8 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 	// Release precedence: Fix Version/s -> Release / Milestone -> Sprint -> Iteration Path (multiple Jira columns supported).
 	const releaseGroups = [
 		allColumns(table, ["fix version/s", "fix versions", "fix version"]),
-		allColumns(table, ["release", "milestone"]),
+		allColumns(table, ["release"]),
+		allColumns(table, ["milestone"]),
 		allColumns(table, ["sprint"]),
 		allColumns(table, ["iteration path", "iteration"]),
 	];
@@ -494,9 +504,7 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 		const blockedBy = unique(keyed(own, blockedByCols.flatMap((index) => keysIn(at(index)))), [own, above ?? ""]);
 		const related = unique(keyed(own, relatedCols.flatMap((index) => keysIn(at(index)))), [own, above ?? "", ...blocks, ...blockedBy]);
 		const ac = described(at(acceptance), wiki, !wiki);
-		const release = releaseGroups
-			.flatMap((cols) => cols.map((ci) => cleanReleaseValue(at(ci))))
-			.find(Boolean);
+		const release = releaseIn(releaseGroups.map((cols) => cols.map((ci) => cleanReleaseValue(at(ci)))));
 		const priority = at(priorityCol).replace(/\s+/g, " ") || undefined;
 		const tags = normalizeImportTags(tagCols.map((ci) => at(ci)).filter(Boolean));
 		const comments = commentCols.flatMap((ci) => commentInCell(at(ci), names) ?? []);
@@ -635,16 +643,14 @@ export function ticketsFromJson(value: unknown, { names = false }: ImportOptions
 			}
 			return "";
 		};
-		const firstFrom = (v: unknown): string =>
-			Array.isArray(v) ? v.map(namedOrTitled).find(Boolean) ?? "" : namedOrTitled(v);
-		const release =
-			firstFrom(fields.fixVersions) ||
-			firstFrom(fields.fixVersion) ||
-			firstFrom(fields.release) ||
-			firstFrom(fields.milestone) ||
-			firstFrom(fields.sprint) ||
-			firstFrom(fields.iterationPath ?? fields["System.IterationPath"]) ||
-			undefined;
+		const from = (...values: unknown[]) => values.flatMap((v) => (Array.isArray(v) ? v : [v])).map(namedOrTitled);
+		const release = releaseIn([
+			[...from(fields.fixVersions), ...from(fields.fixVersion)],
+			from(fields.release),
+			from(fields.milestone),
+			from(fields.sprint),
+			from(fields.iterationPath ?? fields["System.IterationPath"]),
+		]);
 
 		const priority = clean(named(fields.priority ?? fields.severity)) || undefined;
 
