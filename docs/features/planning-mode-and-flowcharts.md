@@ -169,6 +169,8 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | Hit in a plan | Chart at its start | The chart shows the step or the arrow the search result is in, and selects it. |
 | `2026-12-27` | More than one end | Source view only | A shape, `Shift+Enter`, the menu, and `Convert to End` for a step nothing comes after. |
 | `2026-12-27` | New plan | A name alone | The browse dialog, from the plans folder on (0092). |
+| `2026-12-27` | Convert to End | Old end stayed | The end behind the step goes, where nothing else leads there. |
+| `2026-12-27` | New plan | Any folder offered | Only the first folder of a workspace: plans are kept there. |
 
 ## 6. Verification & Traceability
 

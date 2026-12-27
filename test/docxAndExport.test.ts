@@ -647,6 +647,9 @@ describe("ticketImport metadata preservation (release, priority, tags)", () => {
 		// Mended in the version that runs and in the next one: both are kept. A ticket that moved on names old sprints too: one.
 		const two = ticketsFromTable(parseCsv('Issue key,Summary,Fix Version/s,Fix Version/s,Sprint,Sprint\nLIMS-52,Two lines,6.5.0,6.3.1,,\nLIMS-53,One cell,"6.5.0, 6.3.1",,,\nLIMS-54,Moved on,,,Sprint 12,Sprint 13'));
 		expect(two.tickets.map((ticket) => ticket.release)).toEqual(["6.3.1, 6.5.0", "6.3.1, 6.5.0", "Sprint 12"]);
+		// The name of one version stays as it is written, and a milestone is no second release beside one.
+		const named = ticketsFromTable(parseCsv('Issue key,Summary,Fix Version/s,Release,Milestone\nLIMS-55,A name,"Spring 2026, second drop",,\nLIMS-56,Both,,6.3.1,Go-live\nLIMS-57,Only that,,,Go-live'));
+		expect(named.tickets.map((ticket) => ticket.release)).toEqual(["Spring 2026, second drop", "6.3.1", "Go-live"]);
 
 		const adoCsv = [
 			"Work Item ID,Title,State,Priority,Iteration Path,Tags,Description",
@@ -696,5 +699,6 @@ describe("ticketImport metadata preservation (release, priority, tags)", () => {
 		const gh = ticketsFromJson(ghJson);
 		expect(gh.tickets[0]!.release).toBe("M5");
 		expect(gh.tickets[0]!.tags).toEqual(["testing", "docs"]);
+		expect(ticketsFromJson([{ ...ghJson[0], release: "6.3.1" }]).tickets[0]!.release).toBe("6.3.1");
 	});
 });

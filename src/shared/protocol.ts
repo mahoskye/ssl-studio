@@ -318,9 +318,12 @@ export type GitGraphCommit = TicketGitCommit & { refs: string[]; parents: string
 export type GitOwnChanges = { branch: string; base: string; since: string; sha: string; commits: number; files: TicketGitCommit["files"] };
 export type GitBlameLine = { sha: string; shortSha: string; author: string; date: string; summary: string; ticket?: string; filename?: string };
 /** `behind`: how many commits the branch it follows on a remote has more, as last fetched. */
-export type GitBranchInfo = { name: string; current: boolean; upstream?: string; behind?: number; lastSubject?: string };
-/** `remote`: branches a remote has, as last fetched, and that have no branch of their name here. `name` is without the remote. */
-export type GitBranchesResult = { current: string; branches: GitBranchInfo[]; remote: { name: string; remote: string; lastSubject?: string }[] };
+export type GitBranchInfo = { name: string; current: boolean; upstream?: string; lastSubject?: string };
+/**
+ * `remote`: branches a remote has, as last fetched, and that have no branch of their name here. `name` is without the remote.
+ * `further`: those that have gone on since the branch `of` here, by their whole names, and by how many commits.
+ */
+export type GitBranchesResult = { current: string; branches: GitBranchInfo[]; remote: { name: string; remote: string; lastSubject?: string }[]; further: { name: string; of: string; behind: number }[] };
 export type GitActionResult = { ok: boolean; message: string };
 /** The sides of a file in conflict: how large each is, null where that side removed it. */
 /** Which text of a file: the last commit's, the staged one, or of a file in conflict what both began with, ours and theirs. */

@@ -456,7 +456,8 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 	// Release precedence: Fix Version/s -> Release / Milestone -> Sprint -> Iteration Path (multiple Jira columns supported).
 	const releaseGroups = [
 		allColumns(table, ["fix version/s", "fix versions", "fix version"]),
-		allColumns(table, ["release", "milestone"]),
+		allColumns(table, ["release"]),
+		allColumns(table, ["milestone"]),
 		allColumns(table, ["sprint"]),
 		allColumns(table, ["iteration path", "iteration"]),
 	];
@@ -645,7 +646,8 @@ export function ticketsFromJson(value: unknown, { names = false }: ImportOptions
 		const from = (...values: unknown[]) => values.flatMap((v) => (Array.isArray(v) ? v : [v])).map(namedOrTitled);
 		const release = releaseIn([
 			[...from(fields.fixVersions), ...from(fields.fixVersion)],
-			[...from(fields.release), ...from(fields.milestone)],
+			from(fields.release),
+			from(fields.milestone),
 			from(fields.sprint),
 			from(fields.iterationPath ?? fields["System.IterationPath"]),
 		]);

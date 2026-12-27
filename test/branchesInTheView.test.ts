@@ -28,7 +28,7 @@ beforeEach(() => {
 	resetAll();
 	closeReview();
 	calls.length = 0;
-	branches = { current: "main", branches: [{ name: "main", current: true }, { name: "feature/a", current: false }], remote: [] } as any;
+	branches = { current: "main", branches: [{ name: "main", current: true }, { name: "feature/a", current: false }], remote: [], further: [] } as any;
 	setState((s) => {
 		s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
 		s.notices = [];
@@ -54,7 +54,7 @@ describe("branches", () => {
 	});
 
 	test("In a repository without a commit the branch of the same name on the remote can be gone to", async () => {
-		branches = { current: "main", branches: [], remote: [{ remote: "origin", name: "main", lastSubject: "A-1 First" }] } as any;
+		branches = { current: "main", branches: [], remote: [{ remote: "origin", name: "main", lastSubject: "A-1 First" }], further: [] } as any;
 		dialogs.quickPick = ({ items }) => items.find((item) => item.label === "origin/main")!.value;
 		await gitSwitchBranchForRepo("/ws");
 		expect(called("gitCheckout")).toEqual([["main", "/ws", "origin"]]);

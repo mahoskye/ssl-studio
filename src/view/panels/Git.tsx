@@ -184,6 +184,7 @@ const [reviewed, setReviewed] = createSignal<{ root: string; ref: string } | nul
 /** Shows all that a branch brings as the first row of the graph, open. */
 export function reviewBranch(root: string, ref: string) {
 	setGraphOpen(true);
+	setFocusedRepoRoot(root);
 	setReviewed({ root, ref });
 }
 
@@ -321,7 +322,7 @@ type MountedGitPanelForTest = {
 	setCommitScope: (v: "active" | "file") => void;
 	initRepoFor: (targetRoot?: string, isRo?: boolean) => Promise<void>;
 	make: () => Promise<void>;
-	stageAll: () => Promise<void>;
+	stageAll: () => Promise<boolean>;
 	moreMenuItems: () => MenuItem[];
 	graph: () => { commits: string[]; older: boolean; brought: string[] };
 	showOlderCommits: () => void;
@@ -875,7 +876,7 @@ export function GitPanel() {
 	);
 	type Brought = TicketGitCommit & { since: { sha: string; name: string; tip: string }; many: number };
 	const broughtBy = (found: { root: string; own: GitOwnChanges | null } | undefined): Brought | null => {
-		if (!found?.own || found.root !== currentRepoRoot()) return null;
+		if (!found?.own?.commits || found.root !== currentRepoRoot()) return null;
 		const { branch, base, since, sha, commits, files } = found.own;
 		return { sha: `${since}..${sha}`, shortSha: branch, time: 0, author: "", subject: "", files, since: { sha: since, name: base, tip: sha }, many: commits };
 	};
@@ -893,10 +894,16 @@ export function GitPanel() {
 		async ({ root, ref }) => ({ root, own: await backend.gitOwnChanges(root, ref).catch(() => null) }),
 	);
 	const reviewedChanges = createMemo(() => (reviewedHere() ? broughtBy(askedReview()) : null));
+	let opened: ReturnType<typeof reviewed> = null;
+	let reviewedRow: HTMLButtonElement | undefined;
 	createEffect(
-		() => reviewedHere()?.ref,
-		(ref) => {
-			if (ref) setExpandedCommit(REVIEWED);
+		() => (reviewedChanges() ? reviewedHere() : null),
+		(at) => {
+			// Once for each time it is asked for: after that the row is open or closed as it was left.
+			if (!at || at === opened) return;
+			opened = at;
+			setExpandedCommit(REVIEWED);
+			setTimeout(() => reviewedRow?.focus());
 		},
 	);
 	const showOlderCommits = () => setGraphWants({ root: currentRepoRoot(), many: graphMany() + GRAPH_MORE });
@@ -1099,7 +1106,7 @@ export function GitPanel() {
 	 * asked whether all of them are meant, as VS Code asks; so it is with files that were in conflict and have none of
 	 * git's marks left. Else it is said why not. Says whether to go on.
 	 */
-	const mayCommit = async (why: string, text: string, status: GitStatus | null | undefined, stageThem: () => Promise<void>): Promise<boolean> => {
+	const mayCommit = async (why: string, text: string, status: GitStatus | null | undefined, stageThem: () => Promise<boolean>): Promise<boolean> => {
 		// What the merge brought in without a conflict is staged by git. Put right afterwards, it would go in as it came.
 		const again = status?.merging !== undefined ? status.files.filter((file) => file.staged && file.unstaged === "modified") : [];
 		const changedAgain = `${namesSaid(again.map((file) => file.path))} ${again.length === 1 ? "was" : "were"} changed after git had staged ${again.length === 1 ? "it" : "them"}`;
@@ -1107,16 +1114,15 @@ export function GitPanel() {
 			if (!again.length) return true;
 			const [WITH, WITHOUT] = again.length === 1 ? ["Stage it and commit", "Commit without the change"] : ["Stage them and commit", "Commit without the changes"];
 			const answer = await choose(`${changedAgain}. What was changed since is not in the commit.`, [WITH!, WITHOUT!]);
-			if (answer === WITH) await stage(again);
-			return Boolean(answer);
+			// Not without the change after all, where git does not take it.
+			return answer === WITH ? stage(again) : Boolean(answer);
 		}
 		if (why === SETTLED_NOT_STAGED && text.trim() && status) {
 			const settled = unstagedOf(status).filter((file) => file.settled);
 			const all = [...settled, ...again];
 			const STAGE_THEM = "Stage and commit";
 			if ((await choose(`${namesSaid(settled.map((file) => file.path))} ${settled.length === 1 ? "has" : "have"} no conflict left${again.length ? `, and ${changedAgain}` : ""}. Stage ${all.length === 1 ? "it" : "them"} and commit?`, [STAGE_THEM])) !== STAGE_THEM) return false;
-			await stage(all);
-			return true;
+			return stage(all);
 		}
 		const files = status ? unstagedOf(status).filter((file) => !isOwnRepository(file)) : [];
 		const open = files.find((file) => file.unstaged === "conflict" && !file.settled);
@@ -1124,8 +1130,7 @@ export function GitPanel() {
 		if (why !== NOTHING_STAGED || !text.trim() || !files.length) return notify(`${why}.`), false;
 		const all = `Stage ${files.length === 1 ? "it" : `all ${files.length}`} and commit`;
 		if ((await choose(`Nothing is staged. ${files.length === 1 ? `Commit ${baseName(files[0]!.path)}` : `Commit all ${files.length} changed files`}?`, [all])) !== all) return false;
-		await stageThem();
-		return true;
+		return stageThem();
 	};
 	/** The files a commit would take now: the staged ones, or all of them where none is. */
 	const agentIsDone = async (status: GitStatus | null | undefined): Promise<boolean> => {
@@ -1174,8 +1179,8 @@ export function GitPanel() {
 		});
 		if (drafted) setMessage(drafted);
 	};
-	/** Stages what is meant by "all": what git cannot take, or should not unasked, is left out and said. */
-	const stageAllFiles = async (all: readonly GitFile[]) => {
+	/** Stages what is meant by "all": what git cannot take, or should not unasked, is left out and said. False where git took none. */
+	const stageAllFiles = async (all: readonly GitFile[]): Promise<boolean> => {
 		const startId = gitWorkspaceIdentity();
 		// A folder with a repository of its own is not one of the files. Given to git in the one command with them,
 		// one that has no commit yet made git refuse the lot ("does not have a commit checked out"): nothing was
@@ -1184,8 +1189,8 @@ export function GitPanel() {
 		// A file that was in conflict and has none of git's marks left is staged with the others.
 		const open = all.filter((f) => f.unstaged === "conflict" && !f.settled);
 		const stageable = all.filter((f) => !own.includes(f) && !open.includes(f));
-		if (stageable.length) await stage(stageable);
-		if (!startId || gitWorkspaceIdentity() !== startId) return;
+		const taken = await stage(stageable);
+		if (!startId || gitWorkspaceIdentity() !== startId) return false;
 		if (own.length) {
 			notify(
 				own.length === 1
@@ -1196,6 +1201,7 @@ export function GitPanel() {
 		if (open.length) {
 			notify(`Not staged: ${namesSaid(open.map((f) => f.path))} ${open.length === 1 ? "is" : "are"} still in conflict.`, "info", { label: `Open ${baseName(open[0]!.path)}`, run: () => void openConflict(open[0]!.path) });
 		}
+		return taken;
 	};
 	const makeForRepo = async (repo: WorkspaceGitRepo) => {
 		const ro = isRepoReadOnly(repo);
@@ -1520,7 +1526,7 @@ export function GitPanel() {
 		return (
 			<li class={["git-graph-item git-graph-own", { expanded: open() }]}>
 				<div class="git-graph-own-head">
-					<button type="button" class="git-graph-row" aria-expanded={open() ? "true" : "false"} title={`All that ${at.own.shortSha} has and ${at.own.since.name} does not, file by file`} onClick={() => setExpandedCommit(open() ? null : at.id)}>
+					<button ref={(el) => void (at.onClose && (reviewedRow = el))} type="button" class="git-graph-row" aria-expanded={open() ? "true" : "false"} title={`All that ${at.own.shortSha} has and ${at.own.since.name} does not, file by file`} onClick={() => setExpandedCommit(open() ? null : at.id)}>
 						<span class="git-graph-main">
 							<span class="git-graph-top">
 								<span class="git-graph-subj">{at.words}</span>
@@ -1547,8 +1553,8 @@ export function GitPanel() {
 		const status = repo?.status ?? currentStatus();
 		if (step === "stage-all") {
 			const files = status ? unstagedOf(status) : [];
-			if (!files.length) return notify(staged().length ? "Everything that is changed is staged already." : "Nothing is changed.");
-			return stageAllFiles(files);
+			if (!files.length) return notify(status && stagedOf(status).length ? "Everything that is changed is staged already." : "Nothing is changed.");
+			return void (await stageAllFiles(files));
 		}
 		// As in VS Code, where a message is asked for when there is none yet. Here it has its place.
 		if (!messageForRepo(root).trim()) return typeMessageFor(root);

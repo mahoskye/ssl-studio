@@ -16,7 +16,7 @@ const LOOKED_LONG = 40;
 const MOST_REFUSED = 3;
 
 const TOLD_BEFORE = "You asked this before and nothing has changed since. If what was asked for is done, end now: say in a sentence or two what you made. If it is not, make the next change.";
-const notBegun = (looks: number) => `You have looked up ${looks} things in this turn and changed nothing. If a change was asked for, make the first one now with what you know, and look up the rest when you need it. If you were only asked to read, answer as soon as you can.`;
+const notBegun = (looks: number) => `You have looked up ${looks} things in this turn and changed nothing. If a change was asked for and you can make one, make the first now with what you know, and look up the rest when you need it. If you were only asked to read, answer as soon as you can.`;
 const times = (n: number) => (n === 3 ? "three times" : `${n} times`);
 const ANSWER_NOW = "Nothing more is looked up in this turn: you have been asking for what you were told already. Do not call a tool. Answer the user now, in one to four sentences: what you changed, what is still open, and what you could not check.";
 
@@ -31,6 +31,7 @@ export function listener(end: (why: string) => void) {
 	const said = new Map<string, { text: string; times: number }>();
 	let changed = false;
 	let looks = 0;
+	let toldAt = 0;
 	let again = 0;
 	let refused = 0;
 	return {
@@ -58,7 +59,11 @@ export function listener(end: (why: string) => void) {
 				refused = 1;
 				return { text: ANSWER_NOW, failed: true };
 			}
-			if (count === 1) return changed || looks % LOOKED_LONG ? answer : { ...answer, text: `${answer.text}\n\n(${notBegun(looks)})` };
+			if (count === 1) {
+				if (changed || looks - toldAt < LOOKED_LONG) return answer;
+				toldAt = looks;
+				return { ...answer, text: `${answer.text}\n\n(${notBegun(looks)})` };
+			}
 			if (count === 2) return { ...answer, text: `${answer.text}\n\n(${TOLD_BEFORE})` };
 			return { text: `You have asked this ${times(count)}, and the answer stands above. ${TOLD_BEFORE}`, failed: true };
 		},

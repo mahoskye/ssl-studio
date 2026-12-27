@@ -16,7 +16,7 @@ import { diagnostics as lspDiagnostics, session as lspSession } from "../lsp/ses
 import { analyzeStrictly } from "../lsp/strict";
 import { mend } from "./mend";
 import { runDataSource, scriptCallName } from "../../shared/callPath";
-import { changes, keep, mark, newProblems, newTurn, restoreChanges, see, seeProblem, takenBackIn, undo, type AgentChange } from "./editorTools";
+import { changes, keep, mark, newProblems, newTurn, restoreChanges, see, seeProblem, takenBackIn, undo, wentAlong, type AgentChange } from "./editorTools";
 import { review, openReview, problemsOf, refreshSslProposalChecks, type Check, type Problem } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import {
@@ -726,7 +726,7 @@ const cutShort = (sent: number) => `, first ${sent} characters`;
 const CUT_SHORT = /^procedure ([^,]+),.*, first (\d+) characters$/;
 
 /** `script` is the whole script's text, when the code is one procedure of it and the model has room for the rest too. */
-type QuestionCode = { label: string; code: string; script?: string };
+type QuestionCode = { label: string; code: string; script?: string; whole?: true };
 
 /** Where the user is when they ask. Taken at once: the agent may have to start first, and they can go to another file meanwhile. */
 /** Where a question is asked: the selection, or the place of the cursor. */
@@ -755,7 +755,7 @@ export async function codeForQuestion(asked = askedAt()): Promise<QuestionCode |
 	if (model.isDisposed()) return null;
 	const most = room(PROCEDURE_CHARS, budgetNow());
 	const script = model.getValue();
-	if (!found) return script.trim() && script.length <= most ? { label: `the whole script, lines 1-${model.getLineCount()}`, code: script } : null;
+	if (!found) return script.trim() && script.length <= most ? { label: `the whole script, lines 1-${model.getLineCount()}`, code: script, whole: true } : null;
 	const { startLineNumber, endLineNumber } = found.range;
 	const code = model.getValueInRange({ startLineNumber, startColumn: 1, endLineNumber, endColumn: model.getLineMaxColumn(endLineNumber) });
 	const sent = cut(code, most);
@@ -1493,6 +1493,9 @@ async function runAskAbout(
 		editorTools,
 		takenBack: undone.files,
 	});
+	// The script went along whole, and the agent is told not to read what is there: unless it was left out for want of room.
+	const whole = context?.script ?? (context?.whole ? context.code : null);
+	if (path && whole && text.replaceAll("\r\n", "\n").includes(whole.replaceAll("\r\n", "\n").trim())) wentAlong(canonical(path), whole);
 	const nativeLabels = [
 		...(activeRuntimeAgent && ctx.activeCustomAgent ? [`agent:${ctx.activeCustomAgent.name}`] : []),
 		...resolvedNativeSkillIds.map((id) => `skill:${id}`),
@@ -2592,9 +2595,9 @@ function ChangedFiles(props: { leave: () => void }) {
 	createEffect(() => workspaceKey(), () => restoreChanges());
 	// A file that is opened again has its marks again.
 	createEffect(
-		() => [activePath(), activeDoc()?.model, list().find((c) => c.path === activePath())?.before] as const,
-		([path, model, before]) => {
-			if (path && model && before !== undefined) mark(path, { before });
+		() => [activePath(), activeDoc()?.model, list().find((c) => c.path === activePath())?.after] as const,
+		([path, model, after]) => {
+			if (path && model && after !== undefined) mark(path, snapshot(changes).list.find((c) => c.path === path));
 		},
 	);
 	const name = (path: string) => (list().filter((c) => baseName(c.path) === baseName(path)).length > 1 ? relativeInWorkspace(path) : baseName(path));

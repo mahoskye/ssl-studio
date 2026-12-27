@@ -48,6 +48,18 @@ export function stretches(before: readonly string[], after: readonly string[], m
 	return found;
 }
 
+/** Where each line of one text is in a later one: its place there, or -1 for one that went. */
+export function placesIn(before: readonly string[], after: readonly string[]): Int32Array {
+	const places = new Int32Array(before.length);
+	let [at, by] = [0, 0];
+	for (const each of [...stretches(before, after), { at: before.length, gone: 0, to: 0, came: 0 }]) {
+		for (; at < each.at; at++) places[at] = at + by;
+		for (; at < each.at + each.gone; at++) places[at] = -1;
+		by = each.to + each.came - each.at - each.gone;
+	}
+	return places;
+}
+
 /** The lines that stand once in each of two lists, as pairs of places that go up in both. */
 function onceInBoth(a: readonly string[], b: readonly string[]): [number, number][] {
 	const places = (lines: readonly string[]) => {
@@ -166,6 +178,23 @@ export function withTheirs(before: string, left: string, now: string): string | 
 		out.splice(each.at + by, each.gone, ...theirs.slice(each.to, each.to + each.came));
 	}
 	return out.join(before.includes("\r\n") ? "\r\n" : "\n");
+}
+
+/**
+ * Whether the agent's change is out of a file, whatever else is different in it: all that the person changed is beside it
+ * in the text before the agent. Or they took lines of their own out as well, and nothing came: a stash does that, right
+ * beside the agent's lines too.
+ */
+export function agentIsOut(before: string, left: string, now: string): boolean {
+	if (withTheirs(left, before, now) !== null) return true;
+	const many = (text: string) => {
+		const lines = new Map<string, number>();
+		for (const line of linesOf(text)) if (line.trim()) lines.set(line, (lines.get(line) ?? 0) + 1);
+		return lines;
+	};
+	const [was, agents, is] = [many(before), many(left), many(now)];
+	const [came, went] = [[...agents].some(([line, times]) => times > (was.get(line) ?? 0)), [...was].filter(([line, times]) => times > (agents.get(line) ?? 0))];
+	return (came || went.length > 0) && [...is].every(([line, times]) => times <= (was.get(line) ?? 0)) && went.every(([line, times]) => is.get(line) === times);
 }
 
 const MOST = 6;

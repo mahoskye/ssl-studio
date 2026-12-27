@@ -33,6 +33,7 @@ import { applyTextEdits } from "./lsp/edits";
 import { lspAnswering, session, sslFormatFailure } from "./lsp/session";
 import { symbols } from "./panels/Objects";
 import { symbolPath } from "./editor/regions";
+import { placesShown } from "./editor/places";
 import { changeStep, leaveReview, otherFileInFront, review } from "./editor/Review";
 import { openStyleProfile } from "./StyleProfile";
 import { crowdedOut, layoutWasReset, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
@@ -1357,7 +1358,8 @@ export async function newPlanCommand() {
 		verb: "Create",
 		dir: planDirPath,
 		endings: [".plan.json"],
-		within: foldersToBrowse(),
+		// Plans are the first folder's: another one is not offered.
+		within: foldersToBrowse().filter((folder) => canonical(folder.path) === canonical(startRoot)),
 		existing: "refuse",
 		problem: (at) => (isPathReadOnly(at) ? READ_ONLY_HERE : ""),
 	});
@@ -2984,7 +2986,9 @@ export type GitPlace = { ref: string; name: string };
  * and those that have gone on since the one of here. By their whole names, as git is asked for them.
  */
 function remoteBranches(info: GitBranchesResult): QuickPickOption<GitPlace>[] {
-	const further = info.branches.flatMap((branch) => (branch.behind && branch.upstream ? [{ name: branch.upstream, description: `${branch.behind} ${branch.behind === 1 ? "commit" : "commits"} that ${branch.name} here does not have` }] : []));
+	// Several may follow the same one. It is there once, beside the one that goes by its name.
+	const ofItsName = info.further.filter((each) => each.name.endsWith(`/${each.of}`));
+	const further = [...new Map([...info.further, ...ofItsName].map((each) => [each.name, { name: each.name, description: `${each.behind} ${each.behind === 1 ? "commit" : "commits"} that ${each.of} here does not have` }])).values()];
 	const only = info.remote.map((branch) => ({ name: `${branch.remote}/${branch.name}`, description: branch.lastSubject }));
 	return [...further, ...only].map(({ name, description }, at) => ({ label: name, value: { ref: `refs/remotes/${name}`, name }, icon: "cloud" as const, detail: "as last fetched", description, divide: at === 0 }));
 }
@@ -3007,7 +3011,7 @@ const asRefName = (typed: string) => typed.trim().replace(/\s+/g, "-");
 /** The branches beside the one that is checked out, by the name git takes: those of here, then what the remotes have more. */
 const otherBranches = (info: GitBranchesResult, icon: "git-branch" | "git-merge"): QuickPickOption<GitPlace>[] => [
 	...info.branches.filter((branch) => !branch.current).map((branch) => ({ label: branch.name, value: { ref: branch.name, name: branch.name }, icon, description: branch.lastSubject })),
-	...remoteBranches({ ...info, branches: info.branches.filter((branch) => !branch.current) }),
+	...remoteBranches({ ...info, further: info.further.filter((each) => each.of !== info.current) }),
 ];
 
 /** Shows in Source control all that a branch brings, against the main one: how a colleague's work is read before it is merged. */
@@ -3025,11 +3029,15 @@ export async function gitReviewBranchForRepo(explicitRepoRoot?: string) {
 	if (!others.length) return notify("There is no other branch to look at.");
 	const place = await quickPick<GitPlace>({ title: `${target.name ? `${target.name} — ` : ""}Review a branch`, placeholder: "Which branch?", items: others });
 	if (!place || isStale()) return;
-	const own = await backend.gitOwnChanges(root, place.ref).catch(() => null);
+	const own = await backend.gitOwnChanges(root, place.ref).catch((e: any) => String(e?.message ?? e));
 	if (isStale()) return;
-	if (!own) return notify(`${place.name} brings nothing that the main branch does not have.`);
-	showWorkspacePanel("git");
-	(await import("./panels/Git")).reviewBranch(root, place.ref);
+	if (typeof own === "string") return notify(own, "error");
+	if (!own) return notify(`There is no branch ${place.name} here any more.`);
+	if (!own.commits) return notify(`${place.name} brings nothing that ${own.base} does not have.`);
+	const { reviewBranch } = await import("./panels/Git");
+	// Not to the panel's first row: that is one of some repository, and the graph would be that one's. The branch's row gets it.
+	showPanel("git", true);
+	reviewBranch(root, place.ref);
 }
 
 /** Staging all and committing happen in Source control, where what goes in is seen: these are its buttons, for the keyboard. */
@@ -3336,6 +3344,9 @@ async function stagePartCommand(unstage: boolean) {
 	await stageSelection(unstage, at ? { first: at.startLineNumber, last: !at.isEmpty() && at.endColumn === 1 ? at.endLineNumber - 1 : at.endLineNumber, empty: at.isEmpty() } : null);
 }
 
+/** The change that was gone to last, and the line one came to by that: a table has no row for the line below its last. */
+let wentToChange: { path: string; start: number; came: number } | null = null;
+
 async function goToChangeCommand(back = false) {
 	const step = changeStep();
 	if (step) return step(back);
@@ -3348,10 +3359,15 @@ async function goToChangeCommand(back = false) {
 	if (activePath() !== path || model.isDisposed()) return;
 	if (base === null) return notify("git has nothing of this file yet: all of it is new.");
 	const starts = lineChanges(base.split(/\r?\n/), model.getLinesContent()).map((change) => ({ start: Math.max(change.line, 1) }));
-	const to = conflictFrom(starts, snapshot(state).cursor.line, back);
+	// A table and a document that is only read do not move the editor's cursor: they say themselves where they are.
+	const lineNow = () => placesShown().find((each) => each.group === state.activeGroup && canonical(each.path) === canonical(path))?.place.line ?? snapshot(state).cursor.line;
+	const line = lineNow();
+	const to = conflictFrom(starts, wentToChange?.path === path && wentToChange.came === line ? wentToChange.start : line, back);
 	if (!to) return notify("Nothing in this file differs from what git has.");
 	const reveal = { line: to.start, column: 1 };
 	if (!revealInFront(path, reveal)) await openFile(path, { reveal });
+	await new Promise((next) => setTimeout(next));
+	wentToChange = { path, start: to.start, came: lineNow() };
 }
 
 async function goToConflictCommand(back = false) {

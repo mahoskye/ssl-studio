@@ -538,15 +538,15 @@ export function MarkdownInspector() {
 		if (step.write !== null && d) writeYamlInner(d, step.write, written);
 	};
 
-	const focusYamlInput = () => {
+	const focusYamlInput = (quiet = false) => {
 		queueMicrotask(() => {
 			if (!yamlInputEl) return;
-			yamlInputEl.focus();
+			if (!quiet) yamlInputEl.focus();
 			yamlInputEl.scrollIntoView({ block: "nearest" });
 		});
 	};
 
-	const ensureFrontmatterAndOpenYaml = () => {
+	const ensureFrontmatterAndOpenYaml = (quiet = false) => {
 		if (isRead()) return;
 		const p = path();
 		const d = activeMdDoc();
@@ -569,7 +569,7 @@ export function MarkdownInspector() {
 		}
 		setPropsOpen(true);
 		setEditYaml(true);
-		focusYamlInput();
+		focusYamlInput(quiet);
 	};
 
 	const toggleEditYaml = () => {
@@ -998,7 +998,7 @@ export function MarkdownInspector() {
 					setPropsOpen(true);
 					requestAnimationFrame(() => propsSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
 				} else if (target === "yaml") {
-					if (!isRead()) ensureFrontmatterAndOpenYaml();
+					if (!isRead()) ensureFrontmatterAndOpenYaml(req.quiet);
 					else setPropsOpen(true);
 					requestAnimationFrame(() => propsSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
 				} else if (target === "work") {

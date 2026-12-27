@@ -342,8 +342,13 @@ export const canEnd = (plan: Plan, id: string) => {
 	return (at?.kind === "step" || at?.kind === "call") && outOf(plan, id).every((e) => goesToEnd(plan, e));
 };
 
-/** The step as an end; its way to another end goes. */
-export const toEnd = (plan: Plan, id: string): Plan => (canEnd(plan, id) ? { ...setKind(plan, id, "end"), edges: plan.edges.filter((e) => e.from !== id) } : plan);
+/** The step as an end. Its way to another end goes, and that end with it where nothing else leads there. */
+export const toEnd = (plan: Plan, id: string): Plan => {
+	if (!canEnd(plan, id)) return plan;
+	const left = outOf(plan, id).filter((e) => into(plan, e.to).every((each) => each.from === id)).map((e) => e.to);
+	const { plan: rest } = left.reduce((now, end) => removeNode(now.plan, end), { plan: setKind(plan, id, "end") });
+	return { ...rest, edges: rest.edges.filter((e) => e.from !== id) };
+};
 
 /** Another way out. A step becomes a decision; the new branch runs to the first end. */
 export function addBranch(plan: Plan, id: string, kind: NodeKind = "step", text?: string, ref?: string): Edit | null {

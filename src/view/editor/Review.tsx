@@ -13,7 +13,7 @@ import { initialReviewLayout, reviewLayoutKey, type ReviewFormat, type ReviewLay
 import { formatDiagnosticWithHint } from "../../shared/sslStarterPack";
 import { Icon } from "../Icon";
 import { Waited } from "../agent/Waited";
-import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, flush, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { choose } from "../dialogs";
 import { session } from "../lsp/session";
 import { modalOpen } from "../modal";
@@ -31,7 +31,7 @@ import { observeMarkerHoverSeverity } from "./hoverSeverity";
 import { languageFor } from "./languages";
 import { drawnMarkdown, finishMarkdown, hydrateMathInElement } from "./markdownHtml";
 import { monaco } from "./monaco";
-import { changeSize, diffCsvTables, filterDiffRows, firstChangeIn, levelHeights, reviewFlow, shouldCloseComparisonOnEscape } from "./reviewFlow";
+import { changeSize, changeStops, columnsChanged, CSV_DRAWN, diffCsvTables, filterDiffRows, firstChangeIn, levelHeights, reviewFlow, shouldCloseComparisonOnEscape } from "./reviewFlow";
 
 /** `ok: null` is a check that could not be made, or a fact to keep in mind: it is never shown as a pass. */
 export type Check = { label: string; ok: boolean | null; detail?: string };
@@ -520,6 +520,7 @@ export function ReviewView() {
 	};
 	const isCodeDiff = () => diffLayout() === "split" || diffLayout() === "inline";
 	const renderedDiff = createMemo(() => (isMdReview && diffLayout() === "rendered" ? buildRenderedMarkdownDiff(now().original, liveProposed()) : null));
+	const [csvDrawn, setCsvDrawn] = createSignal(CSV_DRAWN);
 	const csvDiff = createMemo(() => (isCsvReview && diffLayout() === "table" ? diffCsvTables(now().original, liveProposed(), r.path) : null));
 	const targetFullPath = createMemo(() =>
 		resolveReviewTargetPath(r.path, state.workspace?.root, isInsideWorkspace, canonical),
@@ -695,27 +696,41 @@ export function ReviewView() {
 		side?.setPosition(position);
 		side?.revealPositionInCenterIfOutsideViewport(position);
 	};
-	/** The first block or row of each change, where the changes are shown rendered or as a table. */
-	const changedBlocks = (): HTMLElement[] => {
-		const all = [...(root?.querySelectorAll<HTMLElement>(diffLayout() === "table" ? ".review-csv-table tbody > tr" : ".review-rendered-pane:last-child > [data-block-idx]") ?? [])];
-		const same = (el: HTMLElement | undefined) => !el || el.matches(".csv-row-same, .md-diff-same") || (el.dataset.blockIdx === "fm" && !el.querySelector("ins, del, .md-diff-ins, .md-diff-del"));
-		return all.filter((el, at) => !same(el) && same(all[at - 1]));
+	/** What is compared where the changes are shown rendered or as a table: the blocks or rows, and whether what stands above them changed too. */
+	const comparedRows = () => {
+		const [table, doc] = [csvDiff(), renderedDiff()];
+		if (table) return { rows: table.rows, above: columnsChanged(table), only: csvOnlyChanged() };
+		return { rows: doc?.rows ?? [], above: Boolean(doc?.fmChanged), only: mdOnlyChanged() };
 	};
-	let blockAt: HTMLElement | undefined;
+	/** The row or block where a change begins, drawn for it where a long table was not drawn so far. */
+	const drawnAt = (stop: number): HTMLElement | null => {
+		const { rows, only } = comparedRows();
+		const at = stop < 0 ? stop : filterDiffRows(rows, only).indexOf(rows[stop]!);
+		if (diffLayout() !== "table") return root?.querySelector(`.review-rendered-pane:last-child > [data-block-idx="${at < 0 ? "fm" : at}"]`) ?? null;
+		if (at >= csvDrawn()) {
+			setCsvDrawn(at + CSV_DRAWN);
+			flush();
+		}
+		return root?.querySelector(at < 0 ? ".review-csv-table thead > tr" : `.review-csv-table tbody > tr:nth-child(${at + 1})`) ?? null;
+	};
+	/** Which of the changes one is at. Both of these layouts open at the first. */
+	let changeNumber = 0;
+	let blockAt: HTMLElement | null = null;
 	const stepToChange = (back = false) => {
 		if (isCodeDiff()) {
 			const changes = (editor?.getLineChanges() ?? []).map((change) => ({ change, start: Math.max(1, change.charChanges?.find((each) => each.modifiedStartLineNumber > 0)?.modifiedStartLineNumber ?? change.modifiedStartLineNumber) }));
 			const to = conflictFrom(changes, editor?.getModifiedEditor().getPosition()?.lineNumber ?? 1, back);
-			return to ? goToChange(to.change) : notify("Nothing differs here.");
+			if (to) return goToChange(to.change);
+			return notify(editor?.getLineChanges() ? "Nothing differs here." : "The changes are still being worked out. Ask again in a moment.");
 		}
-		const blocks = changedBlocks();
-		if (!blocks.length) return notify("Nothing differs here.");
-		// It opens at the first of them.
-		const at = Math.max(0, blockAt?.isConnected ? blocks.indexOf(blockAt) : 0);
+		const { above, rows } = comparedRows();
+		const stops = changeStops(above, rows);
+		if (!stops.length) return notify("Nothing differs here.");
+		changeNumber = (Math.min(changeNumber, stops.length - 1) + (back ? -1 : 1) + stops.length) % stops.length;
 		blockAt?.classList.remove("change-here");
-		blockAt = blocks[(at + (back ? -1 : 1) + blocks.length) % blocks.length]!;
-		blockAt.classList.add("change-here");
-		blockAt.scrollIntoView({ block: "center" });
+		blockAt = drawnAt(stops[changeNumber]!);
+		blockAt?.classList.add("change-here");
+		blockAt?.scrollIntoView({ block: "center" });
 		if (diffLayout() === "rendered") syncRenderedScroll("right");
 	};
 	steppingChange = stepToChange;
@@ -1279,6 +1294,7 @@ export function ReviewView() {
 						const showFm = () => Boolean((diff().fmBeforeHtml || diff().fmAfterHtml) && (!mdOnlyChanged() || diff().fmChanged));
 						const hasAnyVisible = () => visibleRows().length > 0 || showFm();
 						let changeShown = false;
+						changeNumber = 0;
 						createEffect(
 							() => (diffLayout() === "rendered" ? visibleRows() : null),
 							(rows) => {
@@ -1394,6 +1410,12 @@ export function ReviewView() {
 				<Show when={diffLayout() === "table" && csvDiff()}>
 					{(diff) => {
 						const visibleRows = () => filterDiffRows(diff().rows, csvOnlyChanged());
+						// It opens at its first change, as the others do.
+						changeNumber = 0;
+						queueMicrotask(() => {
+							const first = mountedAlive && csvDiff() ? changeStops(columnsChanged(csvDiff()!), csvDiff()!.rows)[0] : undefined;
+							if (first !== undefined) drawnAt(first)?.scrollIntoView({ block: "center" });
+						});
 						return (
 							<div class="review-csv-wrap">
 								<div class="review-csv-bar">
@@ -1407,7 +1429,7 @@ export function ReviewView() {
 								</div>
 								<div class="review-csv-scroll">
 									<Show
-										when={visibleRows().length > 0}
+										when={visibleRows().length > 0 || columnsChanged(diff())}
 										fallback={<p class="hint" style={{ padding: "var(--space-5)" }}>No row differences between the two tables.</p>}
 									>
 										<table class="review-csv-table">
@@ -1430,7 +1452,7 @@ export function ReviewView() {
 												</tr>
 											</thead>
 											<tbody>
-												<For each={visibleRows().slice(0, 500)}>
+												<For each={visibleRows().slice(0, csvDrawn())}>
 													{(row) => (
 														<tr class={`csv-row-${row.kind}`}>
 															<td class="csv-diff-gutter">
@@ -1463,8 +1485,13 @@ export function ReviewView() {
 											</tbody>
 										</table>
 									</Show>
-									<Show when={visibleRows().length > 500}>
-										<p class="hint" style={{ padding: "var(--space-4)" }}>Showing first 500 of {visibleRows().length} rows.</p>
+									<Show when={visibleRows().length > csvDrawn()}>
+										<p class="hint" style={{ padding: "var(--space-4)" }}>
+											Showing the first {csvDrawn()} of {visibleRows().length} rows.{" "}
+											<button type="button" class="link" onClick={() => setCsvDrawn(csvDrawn() + CSV_DRAWN)}>
+												Show more
+											</button>
+										</p>
 									</Show>
 								</div>
 							</div>

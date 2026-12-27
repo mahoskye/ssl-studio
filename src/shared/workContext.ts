@@ -1076,13 +1076,17 @@ const SAYS_WHAT_IT_DOES = new Set(["plan target", "plan doc", "paired plan", "sp
 /**
  * Of the papers that go with a script, those to look at when it changes: its plan, its spec, the description of its
  * table, and its ticket while that is open. A decision, a review or a row of a registry that only names the script was
- * written for its day, and is not among them (ADR 0108).
+ * written for its day, and is not among them (ADR 0108). A spec that writes "Lots.Due" and gives no path is that script's
+ * own when its title or its file is called so too: any spec names some others that its script calls.
  */
 export function docsToLookAt(files: readonly DocFile[], filePath: string, root?: string | null): GoverningDoc[] {
+	const letters = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+	const script = letters(slashes(filePath).split("/").at(-1)!.replace(/\.[^.]+$/, ""));
+	const calledSo = (file: DocFile) => script !== "" && [file.title ?? "", slashes(file.name).split("/").at(-1)!].some((name) => letters(name).includes(script));
 	return docsGoverningFile(files, filePath, root).filter(({ file, reason }) => {
 		const tone = toneOf(file.status);
 		if (file.group === "tickets") return tone !== "done" && tone !== "off";
-		return SAYS_WHAT_IT_DOES.has(reason) && tone !== "off";
+		return (SAYS_WHAT_IT_DOES.has(reason) || (reason === "names the script" && file.group === "specs" && calledSo(file))) && tone !== "off";
 	});
 }
 

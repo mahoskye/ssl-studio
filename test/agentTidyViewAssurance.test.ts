@@ -74,6 +74,7 @@ type FakeModel = {
 	getValue(): string;
 	setValue(v: string): void;
 	getEOL(): "\n" | "\r\n";
+	getValueLength(): number;
 	setEOL(seq: number): void;
 	getLanguageId(): string;
 	getVersionId(): number;
@@ -138,6 +139,9 @@ function createFakeModel(text: string, lang: string, uri: ReturnType<typeof make
 			this._version++;
 			this._altVersion++;
 			for (const cb of [...this._changeListeners]) cb({ changes: [{ range: this.getFullModelRange(), rangeLength: 0, text: v }] });
+		},
+		getValueLength() {
+			return this.getValue().length;
 		},
 		getEOL() {
 			return this._eol;
@@ -2432,11 +2436,18 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			// Kept with the turn: the reply is then known to be about a part of the file.
 			expect(snapshot(agent).entries.find((e) => e.role === "user")!.turn?.codePart).toBe("procedure DaysLeft, lines 2-4");
 
+			// Of a script it knows a procedure of, the agent has to read the rest before it writes it anew.
+			const { runEditorTool } = await import("../src/view/agent/editorTools");
+			const sameAgain = async () => (await runEditorTool({ name: "create", args: { path: "src/Lots.ssl", text } })).text;
+			expect(await sameAgain()).toContain("you have not read it as it is now");
+
 			at = { lineNumber: 5, column: 1 };
 			// Outside any procedure: a script that does its work in its own lines goes whole, and is reviewed as a whole.
 			expect(codeSaid(await codeForQuestion(), path)).toBe("the whole script, lines 1-9, of Lots.ssl");
 			await askAbout("And this?", true, false);
 			expect(asked[1]).toContain(":PROCEDURE IsUsable;");
+			// It is told not to read what stands above, so that counts as read.
+			expect(await sameAgain()).toBe("src/Lots.ssl has that text already.");
 			expect(snapshot(agent).entries.filter((e) => e.role === "user").at(-1)!.turn?.codePart).toBeUndefined();
 
 			// One too long for the model is not cut into something that reads as a whole.
@@ -3295,7 +3306,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			const rewrite = (text: string) => runEditorTool({ name: "create", args: { path: "src/One.ssl", text } });
 			const part = (from: number, to: number) => runEditorTool({ name: "read", args: { path: "src/One.ssl", from, to } });
 			await part(1, 4);
-			expect((await rewrite("v0 := 0;\nv5 := 6;")).text).toContain("you have not read line 5 and what follows");
+			expect((await rewrite("v0 := 0;\nv5 := 6;")).text).toContain("you have not read lines 5-6.");
 			await part(5, 6);
 			// A line that only moved is not lost.
 			const anew = await rewrite("v4 := 4;\nv0 := 0;\nv5 := 6;");
@@ -3460,7 +3471,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			flush();
 			expect(asked).toBe("");
 			// Not "as before the agent": what was typed is still there, and that is said.
-			expect(snapshot(state).notices.at(-1)?.text).toBe("The agent's change is out of Two.ssl, and what you typed there stays.");
+			expect(snapshot(state).notices.at(-1)?.text).toBe("The agent's change is out of Two.ssl, and what you typed there stays. Two.ssl is not saved, as before: the file on the disk still has the agent's change.");
 			expect(now("src/Two.ssl")).toBe("mine := 0;\nz := 1;\nmine := 1;\nmine := 2;\n");
 			expect(snapshot(changes).list).toEqual([]);
 
@@ -3524,7 +3535,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect((await runEditorTool({ name: "read", args: { path: "src/One.ssl", from: 50 } })).text).toBe("src/One.ssl has 3 lines.");
 			expect((await runEditorTool({ name: "read", args: { path: "src/Long.json" } })).text.length).toBeLessThan(100_000);
 			// One line, and not shown to its end: that is not a file it has read.
-			expect((await runEditorTool({ name: "create", args: { path: "src/Long.json", text: "{}" } })).text).toContain("read the whole of it first");
+			expect((await runEditorTool({ name: "create", args: { path: "src/Long.json", text: "{}" } })).text).toContain("line 1 is too long to be shown to you");
 			// A line of `=` in the passage is text like any other.
 			await edit("U.md", "Title\n=====\n\nold words", "Title\n=====\n\nnew words");
 			expect(now("U.md")).toBe("Title  \n=====\n\nnew words\n");
@@ -6929,3 +6940,194 @@ test("[REQ-08] the project's own prompts come before the app's questions, each g
 	expect(places.every((place) => place > 0)).toBe(true);
 	expect(places).toEqual(places.toSorted((a, b) => a - b));
 });
+
+describe("the agent's changes beside the person's, step after step (ADR 0106, ADR 0107)", () => {
+	const root = "/ws-beside";
+	const at = (rel: string) => canonical(`${root}/${rel}`);
+	/** Runs with these files on a made-up disk, and gives what the steps need: an edit of the agent's, what the person types, and what is there. */
+	async function onDisk(init: Record<string, string>, run: (on: Awaited<ReturnType<typeof stepsOn>>) => Promise<void>) {
+		const [choosing, { analyze }] = [chooseHandler, session];
+		const { keepChanges, newTurn } = await import("../src/view/agent/editorTools");
+		newTurn();
+		const on = await stepsOn(new Map(Object.entries(init).map(([rel, text]) => [at(rel), text])));
+		session.analyze = (async () => ({ diagnostics: [], symbols: [], timedOut: false })) as any;
+		setState((s) => { s.workspace = makeWorkspace({ root }); s.groups = [{ tabs: [], active: null }] as any; s.activeGroup = 0; });
+		flush();
+		try {
+			await run(on);
+		} finally {
+			keepChanges();
+			flush();
+			chooseHandler = choosing;
+			session.analyze = analyze;
+		}
+	}
+	async function stepsOn(files: Map<string, string>) {
+		const { runEditorTool, undoChanges } = await import("../src/view/agent/editorTools");
+		const { applyText, save } = await import("../src/view/state");
+		rpcHandler = (method, args) => {
+			const path = canonical(String(args[0]));
+			if (method === "files") return [...files.keys()];
+			if (method === "sizes") return Object.fromEntries((args[0] as string[]).filter((one) => files.has(canonical(one))).map((one) => [one, 1]));
+			if (method === "read") {
+				if (!files.has(path)) throw new Error("ENOENT");
+				return { text: files.get(path), mtime: 1, binary: false };
+			}
+			if (method === "write") return (files.set(path, String(args[1])), { mtime: 1 });
+			return null;
+		};
+		let asked = "";
+		chooseHandler = ((prompt: string, answers: string[]) => ((asked = prompt), answers[0] ?? null)) as any;
+		const call = async (name: "read" | "edit" | "create" | "search", args: Record<string, unknown>) => {
+			const answer = await runEditorTool({ name, args });
+			flush();
+			return answer;
+		};
+		return {
+			call,
+			edit: async (rel: string, old_text: string, new_text: string) => call("edit", { path: rel, old_text, new_text }),
+			typed: (rel: string, text: string) => (applyText(at(rel), text), flush()),
+			saved: async (rel: string, text: string) => (applyText(at(rel), text), flush(), await save(at(rel)), flush()),
+			undone: async () => ((asked = ""), await undoChanges(), flush(), { asked, said: snapshot(state).notices.at(-1)?.text }),
+			disk: (rel: string) => files.get(at(rel)),
+			now: (rel: string) => documents.get(at(rel))?.model.getValue(),
+		};
+	}
+	const listed = async () => snapshot((await import("../src/view/agent/editorTools")).changes).list;
+	const FIVE = "one\ntwo\nthree\nfour\nfive\n";
+
+	test("[REQ-21] what the person has not saved is saved neither by a later edit of the agent nor by its undo", async () => {
+		await onDisk({ "a.ssl": FIVE }, async ({ edit, typed, undone, disk, now }) => {
+			await edit("a.ssl", "one", "ONE");
+			typed("a.ssl", `ONE\ntwo\nthree\nfour\nfive\n:IF half typ\n`);
+			expect((await edit("a.ssl", "two", "TWO")).text).toContain("not saved");
+			// The one after that is no other case: the half line would have gone to the disk with it.
+			expect((await edit("a.ssl", "three", "THREE")).text).toContain("not saved");
+			expect(disk("a.ssl")).toBe(FIVE.replace("one", "ONE"));
+			const { asked, said } = await undone();
+			expect(asked).toBe("");
+			expect(now("a.ssl")).toBe(`${FIVE}:IF half typ\n`);
+			expect(disk("a.ssl")).not.toContain("half");
+			expect(said).toContain("a.ssl is not saved, as before: the file on the disk still has the agent's change.");
+		});
+	});
+
+	test("[REQ-21] a line that the person saved stays when the agent takes its change back and the save lays it out anew", async () => {
+		const formatRanges = (session as any).formatRangesAsDocument;
+		const before = { formatOnSave: snapshot(state).settings.formatOnSave, lsp: snapshot(state).lsp };
+		await onDisk({ "a.ssl": "a := 0;\nx:=1;\nb := 0;\n" }, async ({ edit, saved, undone, disk, now }) => {
+			setState((s) => { s.settings.formatOnSave = true; s.lsp = { state: "running" } as any; });
+			flush();
+			(session as any).formatRangesAsDocument = async (model: any) =>
+				model.getValue().split("\n").flatMap((line: string, i: number) => {
+					const to = line.replace(/(\w):=(\S)/, "$1 := $2");
+					return to === line ? [] : [{ range: new FakeRange(i + 1, 1, i + 1, line.length + 1), text: to }];
+				});
+			try {
+				await edit("a.ssl", "x:=1;", "x := 2;");
+				await saved("a.ssl", "a := 0;\nx := 2;\nb := 0;\nmine := 1;\n");
+				await edit("a.ssl", "x := 2;", "x:=1;");
+				expect(now("a.ssl")).toBe("a := 0;\nx := 1;\nb := 0;\nmine := 1;\n");
+				expect(await listed()).toMatchObject([{ added: 1, removed: 1 }]);
+				expect((await undone()).asked).toBe("");
+				expect([now("a.ssl"), disk("a.ssl")]).toEqual(["a := 0;\nx:=1;\nb := 0;\nmine := 1;\n", "a := 0;\nx:=1;\nb := 0;\nmine := 1;\n"]);
+			} finally {
+				(session as any).formatRangesAsDocument = formatRanges;
+				setState((s) => { s.settings.formatOnSave = before.formatOnSave; s.lsp = before.lsp as any; });
+				flush();
+			}
+		});
+	});
+
+	test("[REQ-21] after a stash that took the person's lines too there is nothing to undo, and nothing of it comes back", async () => {
+		for (const mine of [`ONE\ntwo\nthree\nfour\nfive\nmine\n`, `ONE\ntwo\nmine\nthree\nfour\nfive\n`])
+			await onDisk({ "a.ssl": FIVE }, async ({ edit, saved, undone, now }) => {
+				await edit("a.ssl", "one", "ONE");
+				await saved("a.ssl", mine);
+				// A line of its own right beside the person's.
+				await edit("a.ssl", "mine", "mine\nits own");
+				await edit("a.ssl", "four", "FOUR");
+				await saved("a.ssl", FIVE);
+				const { asked, said } = await undone();
+				expect([asked, said, now("a.ssl")]).toEqual(["", "The agent's change is not in a.ssl any more, so there is nothing to undo.", FIVE]);
+			});
+	});
+
+	test("[REQ-21] the marks stand on the agent's lines and on none of the person's", async () => {
+		const { mark } = await import("../src/view/agent/editorTools");
+		await onDisk({ "a.ssl": FIVE }, async ({ edit, saved }) => {
+			await edit("a.ssl", "two", "TWO");
+			const model = documents.get(at("a.ssl"))!.model as any;
+			let marked: number[][] = [];
+			model.deltaDecorations = (_: string[], those: any[]) => ((marked = those.map(({ range }) => [range.startLineNumber, range.endLineNumber])), those.map((_, i) => `mark${i}`));
+			await saved("a.ssl", "mine 1\none\nTWO\nthree\nfour\nmine 2\nfive\n");
+			mark(at("a.ssl"), (await listed())[0]);
+			expect(marked).toEqual([[3, 3]]);
+			// Taken back by the agent itself, there is nothing of its own any more.
+			await edit("a.ssl", "TWO", "two");
+			expect(marked).toEqual([]);
+			// Where the person has been at one of the agent's lines, the other is still the agent's.
+			await edit("a.ssl", "two", "TWO");
+			await edit("a.ssl", "four", "FOUR");
+			await saved("a.ssl", "mine 1\none\nTWO\nthree\nFOUR and mine\nmine 2\nfive\n");
+			mark(at("a.ssl"), (await listed())[0]);
+			expect(marked).toEqual([[3, 3]]);
+		});
+	});
+
+	test("[REQ-21] a long file that was read part by part, as it is told to, can be written anew, and a refusal names all that is missing", async () => {
+		const lines = Array.from({ length: 900 }, (_, i) => `nValue${i} := ${"x".repeat((i * 7) % 61)};`);
+		await onDisk({ "big.ssl": `${lines.join("\n")}\n`, "wide.ssl": `one\n${"x".repeat(90_000)}\nthree\n`, "empty.ssl": "\n" }, async ({ call }) => {
+			let parts = 0;
+			for (let from: number | undefined = 1; from; parts++) from = Number(/read them with from (\d+)\)/.exec((await call("read", { path: "big.ssl", from })).text)?.[1]) || undefined;
+			expect(parts).toBeGreaterThan(1);
+			expect((await call("create", { path: "big.ssl", text: "a := 1;" })).text).toContain("Written anew.");
+			const { newTurn } = await import("../src/view/agent/editorTools");
+			await call("create", { path: "big.ssl", text: lines.slice(0, 40).join("\n") });
+			const { keepChanges } = await import("../src/view/agent/editorTools");
+			keepChanges();
+			newTurn();
+			await call("read", { path: "big.ssl", from: 1, to: 9 });
+			await call("read", { path: "big.ssl", from: 11, to: 20 });
+			// What it reads before an edit of its own and after it comes together.
+			await call("edit", { path: "big.ssl", old_text: lines[1], new_text: "changed := 1;\nand := 2;" });
+			expect((await call("create", { path: "big.ssl", text: "a := 1;" })).text).toContain("you have not read lines 11, 22-41.");
+			// A line that no reading shows whole is said to be so, and not asked for again and again.
+			for (const from of [1, 2, 3]) await call("read", { path: "wide.ssl", from });
+			expect((await call("create", { path: "wide.ssl", text: "a := 1;" })).text).toContain("line 2 is too long to be shown to you: change this file with edit.");
+			// There is nothing to read in an empty one.
+			expect((await call("create", { path: "empty.ssl", text: "a := 1;" })).failed).toBeUndefined();
+		});
+	});
+
+	test("[REQ-21] the cell that is being typed in is put in its row before a table is written anew", async () => {
+		const { holdsPendingEdit, openFile } = await import("../src/view/state");
+		await onDisk({ "r.csv": "Name,Limit\nA,1\nB,2\n" }, async ({ call, now, typed }) => {
+			await openFile(at("r.csv"), { keep: true });
+			await call("read", { path: "r.csv" });
+			let open = true;
+			const off = holdsPendingEdit(() => {
+				if (!open) return;
+				open = false;
+				typed("r.csv", now("r.csv")!.split("\n").with(2, "B,99").join("\n"));
+			});
+			try {
+				const { text } = await call("create", { path: "r.csv", text: "Name,Limit\nNew,0\nA,1\nB,2" });
+				// It is another text than the one that was read, and what the person typed stands in it.
+				expect(text).toContain("is there already");
+				expect(now("r.csv")).toBe("Name,Limit\nA,1\nB,99\n");
+			} finally {
+				off();
+			}
+		});
+	});
+
+	test("[REQ-04] a line that has the word more than once is one line of the answer, long ones too", async () => {
+		await onDisk({ "seed.sql": "" }, async ({ call }) => {
+			const other = rpcHandler;
+			rpcHandler = (method, args) => (method === "searchScan" ? { hits: ["first piece LOT", "second piece LOT", "third LOT"].map((text, i) => ({ path: at("seed.sql"), line: i < 2 ? 7 : 8, text })), timedOut: false } : other(method, args));
+			expect((await call("search", { text: "LOT" })).text.split("\n")).toEqual(["seed.sql:7: first piece LOT", "seed.sql:8: third LOT"]);
+		});
+	});
+});
+

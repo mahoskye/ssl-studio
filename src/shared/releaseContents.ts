@@ -252,7 +252,8 @@ export function calledOutside(scripts: readonly ReleaseScript[], calls: readonly
  * another one: then the category was renamed, and `now` is what the script goes by. `files` are the folder's.
  * A call that the server led to a procedure of that name in a script of another name leads nowhere all the same. One whose
  * script lies in a folder of another name does not: how the folders are named is the project's own affair. But where
- * others call the scripts of that folder by its name, that is what they are called.
+ * others call the scripts of that folder by its name, that is what they are called. A script that calls one of its own name
+ * in the other category is a cover for that: no category was renamed there.
  */
 export function callsToNothing(calls: readonly ReleaseCall[], files: readonly string[], codeFolder = ""): (CalledOutside & { now?: string; at?: ReleaseCall["at"] })[] {
 	const here = new Map(files.filter((path) => CODE_FILE.test(path)).map((path) => scriptCallName(path, codeFolder)).map((name) => [name.toLowerCase(), name]));
@@ -260,9 +261,12 @@ export function callsToNothing(calls: readonly ReleaseCall[], files: readonly st
 	/** Of each category that is called, its scripts that are; and the categories that a call names as their folder is named. */
 	const calledOf = new Map<string, Set<string>>();
 	const known = new Set<string>();
-	for (const { name } of calls) {
+	const covers = new Set<string>();
+	for (const { from, name } of calls) {
 		const [category, script] = name.toLowerCase().split(".");
 		if (!script) continue;
+		const [folder, caller] = scriptCallName(from, codeFolder).toLowerCase().split(".");
+		if (caller === script && folder !== category) covers.add(`${category} ${folder}`);
 		calledOf.set(category!, (calledOf.get(category!) ?? new Set()).add(script));
 		if (here.has(`${category}.${script}`)) known.add(category!);
 	}
@@ -270,7 +274,7 @@ export function callsToNothing(calls: readonly ReleaseCall[], files: readonly st
 	const renamed = (category: string): string | undefined => {
 		if (categories.has(category)) return undefined;
 		const all = [...calledOf.get(category)!];
-		const has = [...known].filter((other) => all.every((script) => here.has(`${other}.${script}`)));
+		const has = [...known].filter((other) => !covers.has(`${category} ${other}`) && all.every((script) => here.has(`${other}.${script}`)));
 		return has.length === 1 ? has[0] : undefined;
 	};
 	const renames = new Map<string, string | undefined>();

@@ -24,7 +24,7 @@ import { questionParts } from "../src/view/agent/feed";
 import { listener } from "../src/view/agent/listener";
 import { chosenInBox, chosenInCell } from "../src/shared/markdownTables";
 import { matchCount } from "../src/view/editor/cmFindPanel";
-import { changeSize, firstChangeIn, levelHeights } from "../src/view/editor/reviewFlow";
+import { changeSize, changeStops, firstChangeIn, levelHeights } from "../src/view/editor/reviewFlow";
 import { clipFollows, clipItems, countSaid, outermost, pastedFromOutside } from "../src/view/panels/explorerMoves";
 import { questionAndRest } from "../src/shared/contextMenu";
 import { rowPick } from "../src/view/panels/rowPick";
@@ -61,6 +61,8 @@ describe("beside a change of a script", () => {
 			file("plans", "Desk.plan.json", { codeRefs: ["src/Desk.ssl"], tickets: ["PLR-1"] }),
 			file("plans", "Desk.plan.md"),
 			file("specs", "Desk.md", { codeRefs: ["src/Desk.ssl"], tickets: ["PLR-2"] }),
+			file("specs", "lots-desk.md", { namesScripts: ["Desk"] }),
+			file("specs", "Labels.md", { title: "Labels", namesScripts: ["Desk"] }),
 			file("specs", "Old.md", { codeRefs: ["src/Desk.ssl"], status: "superseded" }),
 			file("knowledge", "0004-sent-is-sent.md", { kind: "decisions", namesScripts: ["Desk"] }),
 			file("docs", "reviews/PLR-712.md", { codeRefs: ["src/Desk.ssl"] }),
@@ -68,9 +70,9 @@ describe("beside a change of a script", () => {
 			ticket("PLR-1", { status: "in progress" }),
 			ticket("PLR-2", { status: "done" }),
 		];
-		expect(docsToLookAt(files, "/ws/src/Desk.ssl", "/ws").map((each) => each.file.name)).toEqual(["Desk.plan.json", "Desk.plan.md", "Desk.md", "PLR-1.md"]);
+		expect(docsToLookAt(files, "/ws/src/Desk.ssl", "/ws").map((each) => each.file.name)).toEqual(["Desk.plan.json", "Desk.plan.md", "Desk.md", "lots-desk.md", "PLR-1.md"]);
 		// Whoever asks for the script's papers gets them all.
-		expect(docsGoverningFile(files, "/ws/src/Desk.ssl", "/ws")).toHaveLength(9);
+		expect(docsGoverningFile(files, "/ws/src/Desk.ssl", "/ws")).toHaveLength(11);
 	});
 });
 
@@ -197,6 +199,10 @@ describe("an agent that is done and goes on asking", () => {
 		expect(told[79]).toStartWith("79\n\n(You have looked up 80 things");
 		expect(told.filter((text) => text.includes("changed nothing"))).toHaveLength(2);
 		expect(ended).toEqual([]);
+		// Where the fortieth is one that it asked before, the next new one says it.
+		const again = turn();
+		const heard = Array.from({ length: 42 }, (_, i) => again.call(other(i === 39 ? 0 : i), { text: `${i === 39 ? 0 : i}` }).text);
+		expect(heard.flatMap((text, i) => (text.includes("changed nothing") ? [i] : []))).toEqual([40]);
 		// Not so once it has begun.
 		const begun = turn();
 		begun.call(edit, { text: "Changed." });
@@ -780,6 +786,12 @@ describe("the third day's findings, in tickets and documents", () => {
 		expect(firstChangeIn(true, [])).toBe("fm");
 		expect(firstChangeIn(false, rows)).toBe("2");
 		expect(firstChangeIn(false, rows.slice(0, 2))).toBe("");
+	});
+	test("the changes one goes through are the same with the rows between them hidden, and the columns' names are one", () => {
+		const rows = [..."sms-mas+"].map((letter) => ({ kind: ({ s: "same", m: "modified", a: "added", "-": "same", "+": "added" } as Record<string, string>)[letter]! }));
+		expect(changeStops(false, rows)).toEqual([1, 4, 7]);
+		expect(changeStops(true, rows)).toEqual([-1, 1, 4, 7]);
+		expect([changeStops(true, []), changeStops(false, rows.slice(0, 1))]).toEqual([[-1], []]);
 	});
 	test("what was added on one side has as much room across from it, so that both stay level", () => {
 		const block = (height: number, under = 4) => ({ height, under });

@@ -231,6 +231,10 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | Question box | `Ctrl+Enter` sent | Enter sends, `Shift+Enter` makes a line, `Ctrl+Enter` goes on sending (0109). |
 | `2026-12-27` | Lists of changes | Always explained | The agent is told how to fill one in only where some script keeps one in its heading. |
 | `2026-12-27` | Files changed | Five in sight | The list takes up to a third of the window before it scrolls. |
+| `2026-12-27` | Undo of the agent | Saved it all | What the person has not saved stays unsaved, and it is said (0106). |
+| `2026-12-27` | Undo after a stash | Put a change back | There is nothing to undo any more, and that is said (0106). |
+| `2026-12-27` | Marks of the agent | On other lines too | On the lines the agent wrote and that still stand, and on no other. |
+| `2026-12-27` | Written anew | One line at a time | A refusal names all that is unread. A script that went along whole counts as read (0107). |
 
 ## 6. Verification & Traceability
 

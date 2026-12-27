@@ -57,12 +57,15 @@ import {
 } from "./markdownBridge";
 import { computeMinimalTextChange } from "../../shared/textChanges";
 import { MarkdownInspector } from "./MarkdownInspector";
-import { showPanel } from "./registry";
+import { narrowPanels, showPanel, sideOf } from "./registry";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
 import { focusRowsBelow, focusRowsOrPanelFallback, handleTablistKeyDown, IconButton, Row, RowGroup, Rows, type Point, type RowsApi } from "./Rows";
 import { serverDown, serverSilent, sslOutlineEmpty } from "./server";
 
-registerMarkdownPanelOpener(() => showPanel("objects"));
+registerMarkdownPanelOpener((quiet) => {
+	// For a look alone it does not take the place of the list that was clicked in, where there is no room beside that.
+	if (!quiet || !narrowPanels() || sideOf("objects") === "left") showPanel("objects", quiet);
+});
 
 let lastAutoDefaultMdPath = "";
 let lastHandledMdTabReqSeq = 0;

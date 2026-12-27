@@ -93,6 +93,9 @@ describe("editing the chart", () => {
 		// One that the process goes on from stays a step.
 		const two = addAfter(addAfter(newPlan("t"), "n1").plan, "n3").plan;
 		expect(["n3", "n4"].filter((id) => canEnd(two, id))).toEqual(["n4"]);
+		// The end behind it goes where nothing else leads there: it stood on its own then, and nobody could come to it.
+		const last = toEnd(two, "n4");
+		expect([flow(last), last.nodes.map((n) => `${n.id} ${n.kind}`), codes(last)]).toEqual([["n1>n3", "n3>n4"], ["n1 start", "n3 step", "n4 end"], []]);
 	});
 	test("a start, an end or a call cannot branch", () => {
 		const plan = addCall(newPlan("t"), "Helper", "n1").plan;

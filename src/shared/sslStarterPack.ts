@@ -104,7 +104,7 @@ ${heading()}
 	:RETURN Max(nMissing, 0);
 :ENDPROC;
 \`\`\`
-Other comments say why, and not what the next line does. ${!beside || beside.keepsChanges ? "When you change what a script does whose heading ends in an empty Modification block, write it there (what and why, and the date) and leave one empty block after it. A heading without one gets none." : "The heading of a script that is there changes only where what it says is no longer true. What was changed, and when, is kept by git: no line of a script tells it."}`;
+Other comments say why, and not what the next line does. ${!beside || beside.keepsChanges ? "When you change what a script does whose heading ends in an empty Modification block, write it there (what and why, and the date) and leave one empty block after it. A heading without one gets none." : "The heading of a script that is there changes only where what it says is no longer true. What was changed, and when, is kept by git: a script whose heading has no list of its changes gets none, and no line that tells of one."}`;
 
 /**
  * How a test of code that reads or writes tables goes. Without it a local model left the rows to the reader: every

@@ -174,7 +174,8 @@ onWorkspaceFullReset(() => {
 	planPaletteMemory = { active: true, before: null };
 });
 
-export function showPanel(id: PanelId) {
+/** `quiet` leaves the keyboard where it is. */
+export function showPanel(id: PanelId, quiet = false) {
 	const cur = snapshot(state);
 	const side = sideOfFrom(cur, id);
 	// In narrow layout, right-docked panels open cleanly inside the left island slot without mutating dock settings.
@@ -199,7 +200,7 @@ export function showPanel(id: PanelId) {
 		s.settings.layout[side] = true;
 	});
 	// Once the panel is drawn. Asking for a panel that is already showing still takes the keyboard to it.
-	setTimeout(() => focusPanel(id), 0);
+	if (!quiet) setTimeout(() => focusPanel(id), 0);
 }
 
 /**

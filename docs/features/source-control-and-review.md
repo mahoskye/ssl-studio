@@ -261,6 +261,10 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Commit by command | Not there | `Git: Commit` and `Git: Stage All Changes` do what the panel's buttons do. |
 | `2026-12-27` | Commit message | Read after staging | The words are those of the moment the commit was asked for. |
 | `2026-12-27` | Changed in a merge | Said nothing | A file that was changed after the merge staged it is named, and staged if wanted. |
+| `2026-12-27` | Staging that fails | Committed without | There is no commit when git did not take a change that belongs in it. |
+| `2026-12-27` | Review Branch | Of the first alone | Shows a branch of the repository that was chosen, and its row gets the keyboard. |
+| `2026-12-27` | Main called develop | "Brings nothing" | Held against the branch that is checked out; what cannot be told is said. |
+| `2026-12-27` | Change to change | Stuck in a table | Goes on in tables, in the reading view, and past the first 500 rows of a comparison. |
 
 ## 6. Verification & Traceability
 

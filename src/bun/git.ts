@@ -26,6 +26,9 @@ const REMOTE_TIMEOUT_MS = 300_000;
 const MAX_STDOUT_BYTES = 20 * 1024 * 1024;
 const MAX_STDERR_BYTES = 1 * 1024 * 1024;
 const MAX_SYMLINK_DEPTH = 40;
+/** Of so many branches here that follow none it is asked whether the remote's one of their name has gone on. */
+const LOOSE_BRANCHES = 20;
+const GIT_NO_ANSWER = "Git gave no answer about this branch. Try again.";
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 
 /** What `LC_ALL` sets besides the language of messages. */
@@ -1182,6 +1185,8 @@ export class Git {
 	 * What the branch that is checked out has and the main one has not: all its commits taken together, against where it
 	 * left. On the main branch itself it is what its remote does not have yet. Of the main branch here and that of the
 	 * remote the one counts that has more of it: a branch that began at a newer origin/main did not make what is new there.
+	 * Of another branch (`of`) it is said why nothing can be told, and one with nothing of its own has 0 commits. Where no
+	 * branch is known as the main one, it is held against the one that is checked out.
 	 */
 	async ownChanges(of?: string): Promise<GitOwnChanges | null> {
 		if (!(await this.repository())) return null;
@@ -1190,31 +1195,44 @@ export class Git {
 		const branch = of === undefined ? await this.headName() : other?.name;
 		if (!branch) return null;
 		const tip = other?.ref ?? "HEAD";
+		const cannot = (why: string) => {
+			if (other) throw new Error(why);
+			return null;
+		};
 		const known = await this.run(["for-each-ref", "--format=%(refname)%00%(upstream)%00%(symref)", "refs/heads/main", "refs/heads/master", ...["HEAD", "main", "master"].map((name) => `refs/remotes/*/${name}`)]);
-		if (known.code !== 0) return null;
+		if (known.code !== 0) return cannot(GIT_NO_ANSWER);
 		const refs = text(known.out).split(/\r?\n/).filter(Boolean).map((line) => line.split("\0")).filter(([ref]) => /^refs\/(?:heads|remotes\/.+)\/(?:HEAD|main|master)$/.test(ref!)); // "master/one" is asked for with "master".
 		const own = refs.find(([ref]) => ref === `refs/heads/${branch}`);
 		const bases = (own ? [own[1]!] : refs.flatMap(([ref, upstream, points]) => (points ? [points] : [ref!, upstream!]))).filter((ref) => ref !== tip);
+		const from = [...new Set(bases.filter(Boolean))];
+		const here = other && !from.length && !own ? await this.headName() : "";
+		if (here && `refs/heads/${here}` !== tip) from.push(`refs/heads/${here}`);
+		if (!from.length && own) return null; // The main branch itself, with no remote.
+		if (!from.length) return cannot(`No branch here is known as the main one, so there is nothing to hold ${branch} against.`);
 		const counted = await Promise.all(
-			[...new Set(bases.filter(Boolean))].map(async (ref) => {
+			from.map(async (ref) => {
 				const ran = await this.run(["rev-list", "--count", `${ref}..${tip}`]);
 				return { ref, commits: ran.code === 0 ? Number(text(ran.out)) : Number.NaN };
 			}),
 		);
 		const base = counted.filter((each) => Number.isFinite(each.commits)).sort((a, b) => a.commits - b.commits)[0];
+		if (!base) return cannot(GIT_NO_ANSWER);
+		const name = base.ref.replace(/^refs\/(?:heads|remotes)\//, "");
+		if (other && !base.commits) return { branch, base: name, since: "", sha: "", commits: 0, files: [] };
 		// One commit of the branch that is checked out is the first row of the graph already.
-		if (!base || base.commits < (other ? 1 : 2)) return null;
+		if (!other && base.commits < 2) return null;
 		const parted = await this.run(["merge-base", base.ref, tip]);
 		const head = await this.run(["rev-parse", tip]);
-		if (parted.code !== 0 || head.code !== 0) return null;
+		if (parted.code === 1) return cannot(`${branch} and ${name} have no commit in common, so there is nothing to compare.`);
+		if (parted.code !== 0 || head.code !== 0) return cannot(GIT_NO_ANSWER);
 		const [since, sha] = [text(parted.out).trim(), text(head.out).trim()];
 		const changed = await this.run(["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--name-status", "-M", "-z", since, sha, "--"]);
-		if (changed.code !== 0 || changed.truncated) return null;
+		if (changed.code !== 0 || changed.truncated) return cannot(changed.truncated ? `${branch} changes too many files to list.` : GIT_NO_ANSWER);
 		const files = parseNameStatusZ(text(changed.out)).map(({ status, path }) => {
 			const inWorkspace = !this.prefix || path.startsWith(this.prefix);
 			return { status, path: inWorkspace ? path.slice(this.prefix.length) : path, repoPath: path, inWorkspace };
 		});
-		return { branch, base: base.ref.replace(/^refs\/(?:heads|remotes)\//, ""), since, sha, commits: base.commits, files };
+		return { branch, base: name, since, sha, commits: base.commits, files };
 	}
 
 	/** Reads a file's text before (`sha~1`, or `since`) and after (`sha`) a specific commit for commit-level diffing, following renames. */
@@ -1585,6 +1603,7 @@ export class Git {
 		]);
 		if (ran.code !== 0) return null;
 		const list: GitBranchInfo[] = [];
+		const further: GitBranchesResult["further"] = [];
 		for (const ln of text(ran.out).split(/\r?\n/)) {
 			if (!ln.trim()) continue;
 			const [headMark, name, upstream, track, ...subjectParts] = ln.split("\x1f");
@@ -1594,12 +1613,12 @@ export class Git {
 			const up = (upstream ?? "").trim().replace(/^refs\/(?:heads|remotes)\//, "");
 			// What the branch on the remote has gone on by, as last fetched. A branch of this repository is no other place.
 			const behind = upstream?.startsWith("refs/remotes/") ? Number(/behind (\d+)/.exec(track ?? "")?.[1] ?? 0) : 0;
+			if (behind) further.push({ name: up, of: cleanName, behind });
 			const lastSubject = subjectParts.join(" ").trim();
 			list.push({
 				name: cleanName,
 				current,
 				...(up ? { upstream: up } : {}),
-				...(behind ? { behind } : {}),
 				...(lastSubject ? { lastSubject } : {}),
 			});
 		}
@@ -1612,7 +1631,16 @@ export class Git {
 				if (det.code === 0) current = text(det.out).trim();
 			}
 		}
-		return { current, branches: list, remote: await this.branchesElsewhere(new Set(list.map((each) => each.name))) };
+		const all = await this.branchesElsewhere();
+		const here = new Map(list.map((each) => [each.name, each]));
+		// One that was pushed without being tied to the remote's has gone on there all the same.
+		const loose = all.filter((each) => here.has(each.name) && !here.get(each.name)!.upstream).slice(0, LOOSE_BRANCHES);
+		const counts = await Promise.all(loose.map((each) => this.run(["rev-list", "--count", `refs/heads/${each.name}..refs/remotes/${each.remote}/${each.name}`])));
+		loose.forEach((each, at) => {
+			const behind = counts[at]!.code === 0 ? Number(text(counts[at]!.out)) : 0;
+			if (behind) further.push({ name: `${each.remote}/${each.name}`, of: each.name, behind });
+		});
+		return { current, branches: list, remote: all.filter((each) => !here.has(each.name)), further };
 	}
 
 	/**
@@ -1627,8 +1655,8 @@ export class Git {
 		return isSafeBranchName(name) && (await this.run(["show-ref", "--verify", "--quiet", ref])).code === 0 ? { ref, name, remote } : null;
 	}
 
-	/** What the remotes had when they were asked last, without the branches there is one of the same name of here. */
-	private async branchesElsewhere(here: Set<string>): Promise<GitBranchesResult["remote"]> {
+	/** What the remotes had when they were asked last. */
+	private async branchesElsewhere(): Promise<GitBranchesResult["remote"]> {
 		const remotes = await this.remotes();
 		if (!remotes.length) return [];
 		const ran = await this.run(["for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=2)\x1f%(symref)\x1f%(subject)", "refs/remotes"]);
@@ -1641,7 +1669,7 @@ export class Git {
 				const remote = remotes.filter((each) => full.startsWith(`${each}/`)).sort((a, b) => b.length - a.length)[0];
 				if (!remote || points) return [];
 				const name = full.slice(remote.length + 1);
-				return here.has(name) ? [] : [{ name, remote, ...(subject.join(" ").trim() ? { lastSubject: subject.join(" ").trim() } : {}) }];
+				return [{ name, remote, ...(subject.join(" ").trim() ? { lastSubject: subject.join(" ").trim() } : {}) }];
 			});
 	}
 

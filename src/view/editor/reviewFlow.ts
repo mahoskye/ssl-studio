@@ -176,6 +176,20 @@ export function firstChangeIn(frontMatterChanged: boolean, rows: readonly { kind
 	return first < 0 ? "" : String(first);
 }
 
+/**
+ * Where each change begins among all the rows, those that "changed only" hides among them: rows that changed one after
+ * another are one change, and stay two where rows between them are hidden. -1 is what stands above the rows: the front
+ * matter, or the columns' names.
+ */
+export function changeStops(above: boolean, rows: readonly { kind: string }[]): number[] {
+	const stops = rows.flatMap((row, at) => (row.kind !== "same" && (at === 0 || rows[at - 1]!.kind === "same") ? [at] : []));
+	return above ? [-1, ...stops] : stops;
+}
+
+/** How many rows of a comparison of tables are drawn at first, and with each step further. */
+export const CSV_DRAWN = 500;
+export const columnsChanged = (diff: { headers: readonly { changed: boolean }[] }): boolean => diff.headers.some((column) => column.changed);
+
 /** What a block takes up in its side: its own height, and the room under it. */
 type Taken = { height: number; under: number };
 /** The least height each block needs, by its place, for the two sides of a comparison to stand level all the way down; 0 where its own does. */

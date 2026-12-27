@@ -283,6 +283,9 @@ describe("[REQ-21] what a release calls and does not hold", () => {
 		expect(lost(call("src/Lots/Due.ssl", "src/Organisms/GermLib.ssl", "Common.GermLib.NameOf"))).toEqual(["Common.GermLib > Organisms.GermLib"]);
 		// What the system brings along is not ours, though one of its scripts is named as one of ours.
 		expect(lost(call("src/Lots/Due.ssl", null, "System.Utils.Now"), call("src/Lots/Due.ssl", null, "System.Mail.Send"))).toEqual([]);
+		// Nor is it where the one of ours covers that one: the advice would have it call itself.
+		const cover = [call("src/Lots/Due.ssl", "src/Common/Utils.ssl", "Common.Utils.Now"), call("src/Common/Utils.ssl", null, "Vendor_Time.Utils.Now")];
+		expect(lost(...cover, call("src/Lots/Due.ssl", null, "Vendor_Time.Utils.Now"))).toEqual([]);
 		// A folder that nobody calls by its name is named as the project likes.
 		expect(lost(call("src/Lots/Due.ssl", "src/Desk/Slips.ssl", "Orders.Slips.Print"))).toEqual([]);
 	});

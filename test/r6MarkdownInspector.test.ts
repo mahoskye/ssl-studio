@@ -50,8 +50,10 @@ describe("Markdown Document panel tab persistence & defaults", () => {
 describe("Markdown inspector bridge request signals", () => {
 	test("requestMarkdownInspector switches to info, increments seq, propagates focus, and invokes panel opener", () => {
 		let openCalls = 0;
-		registerMarkdownPanelOpener(() => {
+		const quietly: boolean[] = [];
+		registerMarkdownPanelOpener((quiet) => {
 			openCalls++;
+			quietly.push(quiet);
 		});
 
 		chooseMarkdownPanelTab("outline");
@@ -74,11 +76,16 @@ describe("Markdown inspector bridge request signals", () => {
 		expect(second!.seq).toBeGreaterThan(first!.seq);
 		expect(openCalls).toBe(2);
 
+		// For a look, as one click on a search result is, the keyboard stays on the result.
+		requestMarkdownInspector("yaml", true);
+		flush();
+		expect([markdownPanelTabRequest()?.quiet, second?.quiet, quietly]).toEqual([true, undefined, [false, false, true]]);
+
 		requestMarkdownPanelTab("outline");
 		flush();
 		expect(activeMarkdownTab()).toBe("outline");
 		expect(markdownPanelTabRequest()?.tab).toBe("outline");
-		expect(openCalls).toBe(3);
+		expect(openCalls).toBe(4);
 
 		setMarkdownYamlEditorOpen(true);
 		flush();

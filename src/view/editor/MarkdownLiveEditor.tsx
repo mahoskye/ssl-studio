@@ -403,16 +403,25 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		documentHeadings(text()).map((h) => ({ id: h.anchor, text: h.text, level: h.level, line: h.line })),
 	);
 
+	/** The line that was gone to last where no cursor stands in it: in the front matter, or in the reading view. As long as nobody has moved since. */
+	let wentTo: { line: number; stays(): boolean } | null = null;
+	const readTo = (line: number, top: number) => {
+		if (!hostEl) return;
+		const host = hostEl;
+		const at = Math.max(0, Math.min(top, host.scrollHeight - host.clientHeight));
+		const there = performance.now() + 1000; // It glides there.
+		wentTo = { line, stays: () => performance.now() < there || Math.abs(host.scrollTop - at) < 3 };
+		host.scrollTo({ top: at, behavior: "smooth" });
+	};
 	const scrollToLine = (line: number, focus = false, column = 1, endLine?: number, endColumn?: number) => {
 		if (!cmView) return;
 		const docObj = cmView.state.doc;
 		const ln = Math.max(1, Math.min(line, docObj.lines));
 		if (ln <= front().lines && yamlSpan()) {
-			if (isRead()) {
-				hostEl?.scrollTo({ top: 0, behavior: "smooth" });
-				return;
-			}
-			requestMarkdownInspector("yaml");
+			if (isRead()) return readTo(ln, 0);
+			const [view, head] = [cmView, cmView.state.selection.main.head];
+			wentTo = { line: ln, stays: () => view.state.selection.main.head === head };
+			requestMarkdownInspector("yaml", !focus);
 			return;
 		}
 		const startLine = docObj.line(ln);
@@ -425,10 +434,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		}
 		if (isRead()) {
 			const block = cmView.lineBlockAt(startLine.from);
-			if (hostEl && cmMountEl) {
-				const mountTop = cmMountEl.offsetTop;
-				hostEl.scrollTo({ top: Math.max(0, mountTop + block.top - 18), behavior: "smooth" });
-			}
+			if (cmMountEl) readTo(ln, cmMountEl.offsetTop + block.top - 18);
 			return;
 		}
 		cmView.dispatch({
@@ -1482,6 +1488,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	const placeNow = () => {
 		if (!cmView || !hostEl || !taken) return undefined;
 		const top = currentTopLine(cmView);
+		if (wentTo?.stays()) return { line: wentTo.line, column: 1, top };
 		if (untrack(isRead)) return { line: top, column: 1, top };
 		const head = cmView.state.selection.main.head;
 		const at = cmView.state.doc.lineAt(head);

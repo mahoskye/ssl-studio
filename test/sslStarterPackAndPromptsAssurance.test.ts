@@ -712,10 +712,10 @@ describe("ADR 0058: Tidy & Planning Mode upgraded prompts, retry hints & gracefu
 		const theirs = { name: "src/Reports/Due.ssl", begins: "/*\n * What is due this week\n;" };
 		const without = sslLayout({ ...theirs, keepsChanges: false });
 		expect(without).not.toContain("Modification");
-		expect(without).toContain("no line of a script tells it");
+		expect(without).toContain("has no list of its changes gets none");
 		for (const layout of [sslLayout(), sslLayout({ ...theirs, keepsChanges: true })]) {
 			expect(layout).toContain("ends in an empty Modification block, write it there");
-			expect(layout).not.toContain("no line of a script tells it");
+			expect(layout).not.toContain("has no list of its changes gets none");
 		}
 	});
 

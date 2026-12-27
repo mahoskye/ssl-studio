@@ -406,7 +406,8 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 				sh("switch", "-q", "main");
 				// The one of here is a commit behind, and the other is not here at all.
 				const found = (await git.branches())!;
-				expect(found.branches.map((each) => [each.name, each.behind])).toEqual([["main", undefined], ["labels", 1]]);
+				expect(found.branches.map((each) => each.name)).toEqual(["main", "labels"]);
+				expect(found.further).toEqual([{ name: "origin/labels", of: "labels", behind: 1 }]);
 				expect(found.remote.map((each) => each.name)).toEqual(["PLR-760"]);
 
 				const of = async (ref: string) => {
@@ -424,13 +425,43 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 				sh("branch", "origin/PLR-760", "main");
 				expect((await git.merge("refs/remotes/origin/PLR-760", undefined, "commit")).message).toBe("Merged origin/PLR-760 into main: 2 commits.");
 				expect(sh("log", "-1", "--format=%s").trim()).toBe("Merge remote-tracking branch 'origin/PLR-760'");
-				expect(await of("refs/remotes/origin/labels")).toBeNull();
+				// Nothing of its own any more: said of the branch it is held against.
+				expect(await of("refs/remotes/origin/labels")).toEqual(["origin/labels", "main", 0, ""]);
+
+				// Pushed without being tied to the remote's, which has gone on: it is there to be looked at all the same.
+				sh("branch", "loose", "refs/remotes/origin/labels~1");
+				sh("push", "-q", "origin", "refs/remotes/origin/labels:refs/heads/loose");
+				sh("branch", "level", "main");
+				sh("push", "-q", "origin", "level");
+				const now = (await git.branches())!;
+				expect(now.further).toEqual([{ name: "origin/labels", of: "labels", behind: 1 }, { name: "origin/loose", of: "loose", behind: 1 }]);
+				expect(now.remote.map((each) => each.name)).toEqual(["PLR-760"]);
 
 				expect((await git.createBranch("again", undefined, "refs/remotes/origin/labels")).ok).toBe(true);
 				expect(sh("log", "-1", "--format=%s").trim()).toBe("three");
 			} finally {
 				rmSync(there, { recursive: true, force: true });
 			}
+		});
+	});
+
+	test("[REQ-12] a branch is held against the one that is checked out where none is known as the main one, and what cannot be told is said", async () => {
+		await repository(async ({ git, sh, put }) => {
+			sh("branch", "-m", "main", "develop");
+			sh("switch", "-qc", "labels");
+			put("src/Due.ssl", ":RETURN 2;\n");
+			sh("commit", "-qam", "two");
+			// Of the branch itself nothing is shown unasked: there is none it is known to have left.
+			expect(await git.ownChanges()).toBeNull();
+			sh("switch", "-q", "develop");
+			expect(await git.ownChanges("labels")).toMatchObject({ branch: "labels", base: "develop", commits: 1 });
+			expect(await git.ownChanges("develop").catch((e) => e.message)).toBe("No branch here is known as the main one, so there is nothing to hold develop against.");
+			sh("switch", "-q", "--orphan", "papers");
+			put("b.md", "b\n");
+			sh("add", "-A");
+			sh("commit", "-qm", "of its own");
+			sh("switch", "-q", "develop");
+			expect(await git.ownChanges("papers").catch((e) => e.message)).toBe("papers and develop have no commit in common, so there is nothing to compare.");
 		});
 	});
 

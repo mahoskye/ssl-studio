@@ -628,15 +628,17 @@ export async function importTickets(given?: string) {
 	// The files here that may be one, to choose from; the export that is open first, then those that are called one.
 	const mayBe = (await backend.files().catch(() => null)) ?? [];
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	// One of another open folder is named by its whole path.
+	const whereIs = (path: string) => (/^([a-z]:|\/)/i.test(path) ? path : joinPath(startRoot, path));
 	const inProject = mayBe
 		.map((path) => (isInside(startRoot, path) ? relativeTo(startRoot, path) : path).split("\\").join("/"))
-		.filter((path) => exported.test(path) && notProjectJson(joinPath(startRoot, path)) && !canonical(joinPath(startRoot, path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|registries|schema)\//.test(path));
+		.filter((path) => exported.test(path) && notProjectJson(whereIs(path)) && !canonical(whereIs(path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|registries|schema)\//.test(path));
 	const called = (path: string) => (path === inFolder ? 2 : /jira|export|ticket|issue|backlog/i.test(baseName(path)) ? 1 : 0);
 	const all = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])];
 	// The one that has just come first: what came before it is most likely in already. Files of one checkout are as old as
 	// each other, and there the later name is the later export. The dates of a few are enough.
 	const exports = all.filter((path) => called(path) === 1).sort((a, b) => byName(b.replace(exported, ""), a.replace(exported, "")));
-	const came = new Map(await Promise.all(exports.slice(0, 20).map(async (path) => [path, given ? 0 : ((await backend.read(joinPath(startRoot, path)).catch(() => null))?.mtime ?? 0)] as const)));
+	const came = new Map(await Promise.all(exports.slice(0, 20).map(async (path) => [path, given ? 0 : ((await backend.read(whereIs(path)).catch(() => null))?.mtime ?? 0)] as const)));
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const minute = (path: string) => Math.round((came.get(path) ?? 0) / 60_000);
 	const later = (a: string, b: string) => minute(b) - minute(a) || exports.indexOf(a) - exports.indexOf(b);

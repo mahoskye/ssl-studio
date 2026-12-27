@@ -3029,6 +3029,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .review-csv-table .csv-row-removed .csv-diff-gutter { color: var(--error); text-decoration: none; }
 .review-csv-table .csv-row-modified .csv-diff-gutter { color: var(--warning); }
 .review-csv-table .csv-cell-changed { background: color-mix(in srgb, var(--warning) 14%, transparent); }
+.review-csv-table thead th.csv-cell-changed { background: color-mix(in srgb, var(--warning) 14%, var(--side-bg)); }
 .csv-diff-old { background: color-mix(in srgb, var(--error) 12%, transparent); border-bottom: 1px solid color-mix(in srgb, var(--error) 45%, transparent); color: var(--strong-fg); text-decoration: line-through; padding: 0 3px; border-radius: 2px; }
 .csv-diff-new { background: color-mix(in srgb, var(--ok) 12%, transparent); border-bottom: 1px solid color-mix(in srgb, var(--ok) 45%, transparent); color: var(--strong-fg); text-decoration: none; padding: 0 3px; border-radius: 2px; font-weight: 500; }
 .csv-diff-arrow { color: var(--muted); }

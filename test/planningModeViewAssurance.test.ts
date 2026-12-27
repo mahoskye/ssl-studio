@@ -1930,6 +1930,13 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		await newPlanCommand();
 		expect(writeCalls.length).toBe(0);
 
+		// A plan is the first folder's: another one is not offered, only to be refused then.
+		setupPlanWorkspace({ readOnly: false, extraFolders: [{ path: "/lib", name: "Library", primary: false, readOnly: false }] });
+		askHandler = async () => "/lib/BenchUnit04";
+		const saidBefore = state.messages.length;
+		await newPlanCommand();
+		expect([writeCalls.length, state.messages.slice(saidBefore).map((m) => m.text)]).toEqual([0, []]);
+
 		// 5. importMermaidPlanCommand aborts on same-Primary [A, B] -> [A, C] switch mid-prompt
 		setupPlanWorkspace({ readOnly: false });
 		quickPickHandler = async () => ({ from: "text", name: "Imported", source: "flowchart TD\nA[Start] --> B[Verify EQ-01]" });
