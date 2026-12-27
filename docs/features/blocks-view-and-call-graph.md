@@ -152,6 +152,7 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Count in the graph | Cut when narrow | It leaves free what the overview takes, and no more. |
 
 ---
+| `2026-12-27` | Hidden call graph | Worked at each save | Out of sight it goes through no script; what changed is looked at when it is shown again. |
 
 ## 6. Verification & Traceability
 

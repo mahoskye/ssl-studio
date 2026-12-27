@@ -10223,6 +10223,17 @@ export const breaks: readonly Break[] = [
 		test: "test/explorerFilesAssurance.test.ts",
 		name: "shouldIgnoreWatchEvent allows .git rename while ignoring nested .git, UNLISTED, and *.ssl-studio-tmp, and what Windows makes while a file is replaced",
 	},
+	{
+		task: "follow",
+		what: "Once the call graph was opened, every save reads sixty scripts again behind the editor and stops the window",
+		spec: "blocks-view-and-call-graph",
+		id: "STATE-04",
+		file: "src/view/whileShown.ts",
+		find: "shown() ? read() : before === undefined ? none : before",
+		replace: "shown() || before !== undefined ? read() : none",
+		test: "test/whileShown.test.ts",
+		name: "out of sight nothing is read, and shown again it is read once, as it is then",
+	},
 ];
 
 /** A file's text with the break in it. */

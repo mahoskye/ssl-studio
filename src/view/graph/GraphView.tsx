@@ -19,6 +19,7 @@ import { choose as chooseAnswer, quickPick, type QuickPickOption } from "../dial
 import { findMatchingPlanNodeLine } from "../plan/assist";
 import { isPlanPath } from "../plan/model";
 import { elk } from "../elk";
+import { whileShown } from "../whileShown";
 import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, onFlush, Show, untrack } from "solid-js";
 import { level } from "../../shared/houseStyle";
 import { backend } from "../backend";
@@ -298,6 +299,9 @@ export function GraphView() {
 	let schemaScanSeq = 0;
 
 	const isGraphView = createMemo(() => state.centerView === "graph");
+	// The view stays mounted behind the editors. What it works out from the documents, for every script of the picture,
+	// waits until it is in sight: each save of a document made it read sixty scripts and stop the window meanwhile.
+	const docsInSight = whileShown<readonly DocFile[]>(isGraphView, docs, []);
 	createEffect(
 		() => isGraphView(),
 		(active) => {
@@ -367,7 +371,7 @@ export function GraphView() {
 	};
 
 	createEffect(
-		() => [graph(), docs()] as const,
+		() => [graph(), docsInSight()] as const,
 		([g, allDocs]) => {
 			if (!g || !hasSchemaTables(allDocs)) {
 				setSchemaTablesByScript(new Map());
@@ -592,7 +596,7 @@ export function GraphView() {
 	/** Governing docs per script path, computed in both Canvas and List modes. */
 	const governingDocsByScript = createMemo(() => {
 		const map = new Map<string, ReturnType<typeof docsGoverningFile>>();
-		const allDocs = docs();
+		const allDocs = docsInSight();
 		if (!allDocs.length) return map;
 		for (const s of graph()?.scripts ?? []) {
 			if (!s.path || s.path === UNRESOLVED) continue;
