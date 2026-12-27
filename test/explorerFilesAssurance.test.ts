@@ -273,7 +273,9 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 		writeFileSync(file, "one\n");
 		ws.watch((p) => seen.push(p));
 		try {
-			await Bun.sleep(80);
+			// A Mac tells a new watcher of what was written right before it, some 50 ms later.
+			await Bun.sleep(300);
+			seen.length = 0;
 			await ws.write(file, "one\ntwo\n");
 			await Bun.sleep(WorkspaceFiles.askAgainMs + 150);
 			expect(seen).toEqual([]);
