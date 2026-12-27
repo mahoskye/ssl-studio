@@ -2418,6 +2418,7 @@ export function GitPanel() {
 					<button
 						type="button"
 						class="git-branch-btn"
+						style={{ "--name-room": `calc(${Math.min(8, currentBranchText().length)}ch + 2.6em)` }}
 						disabled={repoReadOnly()}
 						title={
 							repoReadOnly()

@@ -405,7 +405,9 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 }
 @container bottom (max-width: 20em) {
 	.bottom-tabs { flex-wrap: wrap; gap: 1px 2px; }
-	.bottom-tabs > button[role="tab"] { padding: var(--space-1) 2px; letter-spacing: 0; }
+	.bottom-tabs > button[role="tab"] { padding: var(--space-1) 6px; letter-spacing: 0; }
+	/* The other files' problems are in the tab's tooltip: the room is for a gap between the names. */
+	.bottom-tabs .project-extra { display: none; }
 }
 @container bottom (max-width: 18.5em) {
 	.bottom-bar { flex-wrap: wrap; row-gap: 2px; }
@@ -457,8 +459,9 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .git-init-btn[aria-disabled="true"], .git-commit-btn[aria-disabled="true"] { opacity: 0.55; cursor: default; }
 .git-init-btn .codicon-glyph, .git-commit-btn .codicon-glyph { font-size: calc(14px * var(--ui-scale)); }
 
-.git-repo-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin: 0 var(--space-3) var(--space-2); padding: 1px 2px; flex: none; min-width: 0; }
-.git-branch-btn { flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: var(--space-2); padding: 2px var(--space-2); border-radius: var(--radius-sm); color: var(--fg); font-size: var(--text-md); font-weight: 500; text-align: left; }
+.git-repo-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); margin: 0 var(--space-3) var(--space-2); padding: 1px 2px; flex: none; min-width: 0; }
+/* The name keeps room for its first letters (Git.tsx): before it is cut to one, the buttons go to a line below. */
+.git-branch-btn { flex: 1 1 var(--name-room, auto); max-width: max-content; min-width: 0; display: inline-flex; align-items: center; gap: var(--space-2); padding: 2px var(--space-2); border-radius: var(--radius-sm); color: var(--fg); font-size: var(--text-md); font-weight: 500; text-align: left; }
 .git-branch-btn:hover { background: var(--hover); color: var(--strong-fg); }
 .git-branch-btn .codicon-glyph { flex: none; font-size: calc(13px * var(--ui-scale)); color: var(--accent); }
 .git-branch-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -779,7 +782,9 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .open-editor-row.dirty .open-editor-close:focus-visible .open-editor-dot { display: none; }
 .open-editor-row.dirty .open-editor-close:hover .open-editor-x,
 .open-editor-row.dirty .open-editor-close:focus-visible .open-editor-x { display: inline-block; }
-.open-editor-folder { max-width: 12ch; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+/* The name comes first: the folder has what is left beside it. */
+.open-editor-row .label { flex: 0 1 auto; }
+.open-editor-folder { flex: 1 1 0; min-width: 0; max-width: 12ch; margin-left: auto; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: right; }
 /* A row's menu (panels/RowMenu.tsx) looks like every other menu, opens where it was asked for, and closes on a click anywhere else. */
 .row-menu-shade { position: fixed; inset: 0; z-index: 84; }
 .row-menu-host { position: fixed; inset: 0; pointer-events: none; z-index: 85; }
@@ -2016,8 +2021,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .picture-map .mm-node { fill: color-mix(in srgb, var(--fg) 38%, transparent); stroke: none; }
 .picture-map .mm-mark { fill: var(--accent); stroke: none; }
 .picture-map:hover { opacity: 1; }
-/* What the pointer is on, in words, at the foot of the picture and clear of its corner map. */
-.graph-said { position: absolute; left: var(--space-4); bottom: var(--space-4); max-width: calc(100% - 250px); margin: 0; padding: var(--space-1) var(--space-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; font-size: var(--text-sm); color: var(--fg); background: color-mix(in srgb, var(--side-bg) 92%, transparent); border: 1px solid var(--input-border); border-radius: var(--radius-md); box-shadow: var(--shadow); }
+/* What the pointer is on, in words, at the foot of the picture and clear of its corner map, which takes this much at most (canvas.ts, MAP_MAX and MAP_SHARE). */
+.graph-said { position: absolute; left: var(--space-4); bottom: var(--space-4); max-width: calc(100% - min(200px, 24%) - 50px); margin: 0; padding: var(--space-1) var(--space-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; font-size: var(--text-sm); color: var(--fg); background: color-mix(in srgb, var(--side-bg) 92%, transparent); border: 1px solid var(--input-border); border-radius: var(--radius-md); box-shadow: var(--shadow); }
 /* The text editor's outline of the file: quiet too, until it is pointed at or dragged. */
 /* The drawing is faint, and not what it is drawn on: a long line runs on under the map, and showed through it. */
 .monaco-editor .minimap canvas { opacity: .5; transition: opacity .15s; }
@@ -2579,7 +2584,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .doc-status.tone-off { text-decoration: line-through; color: var(--muted); }
 
 /* A table of values, as a table: sticky header + sticky key column, single-row toolbar (ADR 0027), literal CSV cells. */
-.table-view { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.table-view { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+/* The frame of a table that has the keyboard lies over its rows: an outline is drawn under what stays put as they scroll. */
+.table-view:focus-visible { outline: none; }
+.table-view:focus-visible::after { content: ""; position: absolute; inset: 0; z-index: 7; border: 2px solid var(--accent); pointer-events: none; }
 .table-bar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-4); border-bottom: 1px solid var(--border); background: var(--tab-bg); }
 .table-bar .filter { width: clamp(96px, 11vw, 156px); margin: 0; }
 .table-bar .hint { margin: 0; white-space: nowrap; font-size: var(--text-sm); }

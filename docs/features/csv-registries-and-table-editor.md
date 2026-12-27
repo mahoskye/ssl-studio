@@ -165,6 +165,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-27 | Paste, marked cells | One value fills them all, as in Excel, and a block is repeated as often as it goes into them. |
 | 2026-12-27 | Copy, paste, fill | No notice over the table, except for what was left out (ADR 0103). |
 | 2026-12-27 | Place in a table | Sorting, filters, cells and scroll are there again with the tab (`REQ-09`, ADR 0104). |
+| `2026-12-27` | Frame of the table | Broken by the rows | It lies over the rows and columns that stay put. |
 
 ---
 

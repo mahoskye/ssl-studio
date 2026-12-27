@@ -811,6 +811,9 @@ describe("Desktop Window, Browser Host Security, Z-Index & 27-Theme Contrast Con
 		expect(tabExtBlock).toMatch(/\.bottom-tabs\s*\{[^}]*flex:\s*1 0 100%/);
 		const tabWrapBlock = extractBalancedBlock(css, "@container bottom (max-width: 20em)");
 		expect(tabWrapBlock).toMatch(/\.bottom-tabs\s*\{[^}]*flex-wrap:\s*wrap/);
+		// The names of the tabs stand apart there, so that they don't read as one phrase; the other files' count gives the room.
+		expect(tabWrapBlock).toMatch(/\.project-extra\s*\{\s*display:\s*none/);
+		expect(Number(tabWrapBlock.match(/button\[role="tab"\]\s*\{\s*padding:\s*var\(--space-1\)\s+(\d+)px/)?.[1])).toBeGreaterThanOrEqual(5);
 		// I-01 contract: MUTATING_EDITOR_ACTIONS classifies every mutating Edit/Selection action while excluding read-only-safe actions
 		for (const id of [
 			"undo",
@@ -1253,5 +1256,25 @@ describe("Deterministic Seeded State-Machine (Legal + Hostile Shell Sequences)",
 		while (q.active) q.finishOverlay(q.active, null);
 		expect(q.active).toBeNull();
 		expect(pendingPromises.length).toBeGreaterThan(0);
+	});
+
+	test("what a narrow or large-lettered window cuts first is not what one looks for: the branch keeps its name, the call graph its count", () => {
+		const css = readFileSync(new URL("../src/view/style.css", import.meta.url), "utf8");
+		const rule = (name: string) => css.match(new RegExp(`^\\${name}\\s*\\{([^}]*)\\}`, "m"))?.[1] ?? "";
+		// The branch's button asks for the room of its first letters, and what stands beside it goes to a line below.
+		expect(rule(".git-repo-bar")).toMatch(/flex-wrap:\s*wrap/);
+		expect(rule(".git-branch-btn")).toMatch(/flex:\s*1 1 var\(--name-room, auto\)/);
+		const git = readFileSync(new URL("../src/view/panels/Git.tsx", import.meta.url), "utf8");
+		expect(git).toMatch(/"--name-room": `calc\(\$\{Math\.min\(8, currentBranchText\(\)\.length\)\}ch/);
+		// Among the open editors the folder gives way before the file's name does.
+		expect(rule(".open-editor-row .label")).toMatch(/flex:\s*0 1 auto/);
+		expect(rule(".open-editor-folder")).toMatch(/flex:\s*1 1 0;\s*min-width:\s*0/);
+		// A table's frame is over its rows, those that stay put (z-index up to 6) as well.
+		expect(Number(rule(".table-view:focus-visible::after").match(/z-index:\s*(\d+)/)?.[1])).toBeGreaterThan(6);
+		// The words at the foot of the call graph leave free what its overview takes at most, and no more: canvas.ts has the same numbers.
+		const [, px, share] = rule(".graph-said").match(/max-width:\s*calc\(100% - min\((\d+)px, (\d+)%\)/) ?? [];
+		const canvas = readFileSync(new URL("../src/view/graph/canvas.ts", import.meta.url), "utf8");
+		expect(canvas).toContain(`const MAP_MAX: Size = { width: ${px},`);
+		expect(canvas).toContain(`const MAP_SHARE = { width: ${Number(share) / 100},`);
 	});
 });

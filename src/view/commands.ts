@@ -33,7 +33,7 @@ import { applyTextEdits } from "./lsp/edits";
 import { lspAnswering, session, sslFormatFailure } from "./lsp/session";
 import { symbols } from "./panels/Objects";
 import { symbolPath } from "./editor/regions";
-import { leaveReview, otherFileInFront } from "./editor/Review";
+import { leaveReview, otherFileInFront, review } from "./editor/Review";
 import { openStyleProfile } from "./StyleProfile";
 import { crowdedOut, layoutWasReset, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
 import { explorerDelete, explorerNewFile, explorerNewFolder, explorerMove, explorerRename, explorerRevealInFileManager, showExplorerAtOpenFile, showInExplorer } from "./panels/Explorer";
@@ -48,7 +48,7 @@ import { lineChanges } from "../shared/lineDiff";
 import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
 import { defaultLayout, type DocFile, type GitMergeHow, type GitMergeResult, type Settings, type SettingsPatch } from "../shared/protocol";
-import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
+import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, ON_THE_TEXT, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { byName } from "../shared/nameOrder";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { resolveMarkdownMode, resolvePlanMode, resolveTableTextMode } from "../shared/viewModes";
@@ -1190,10 +1190,17 @@ async function problemsLeft(text: string, path: string): Promise<string> {
 }
 
 /** Runs a command by id. `remember` puts it among the recently used, for the command list. */
+/** Why a command for the open text cannot run now: the call graph, a page or a review stands before it, and nobody would see what it does. */
+function whyBehind(id: string): string {
+	const cur = snapshot(state);
+	const behind = ON_THE_TEXT.has(id) && cur.workspace && (cur.centerView !== "editors" || review()) ? activePathNow() : null;
+	return behind ? `${displayName(behind)} is not in front. Go to it first.` : "";
+}
+
 export function runCommand(id: string, options: { remember?: boolean } = {}) {
 	const command = commands.find((c) => c.id === id) ?? (id.startsWith(EDITOR_PREFIX) ? editorCommands().find((c) => c.id === id) : undefined);
 	if (!command) return;
-	const why = whyNotFromABox(id);
+	const why = whyNotFromABox(id) || whyBehind(id);
 	if (why) return notify(why);
 	if (options.remember) recent = noteUsed(recent, id);
 	command.run();

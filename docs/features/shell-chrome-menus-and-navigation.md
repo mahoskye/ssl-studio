@@ -368,6 +368,8 @@ and crash recovery.
 | `2026-12-27` | Lists over text | Put it at its top | Closed with `Escape`, they give the keyboard back and move nothing under them (ADR 0104). |
 | `2026-12-27` | Narrow parts | By pixels | Their rules go by the text (`em`), so that a larger one has them sooner. |
 | `2026-12-27` | Locked folder | Notice, tab gone | The locks show it, and the open file's tab stays in sight. |
+| `2026-12-27` | Text out of sight | Nothing, no word | A command for the open text says that its file is not in front, by key and by name. |
+| `2026-12-27` | Narrow bottom tabs | As one phrase | The names stand apart; the other files’ count gives the room for it. |
 
 ---
 

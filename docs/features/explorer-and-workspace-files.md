@@ -208,6 +208,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-26` | Explorer's key | First row | It goes to the row of the open file (ADR 0098). |
 | `2026-12-27` | Open editors | Open file not seen | The list goes to the file that is open. |
 | `2026-12-27` | Order of names | `10` before `2` | One order for every list of files, scripts and procedures (`nameOrder.ts`), as one counts. |
+| `2026-12-27` | Open editors, narrow | Folder over name | The folder gives way before a letter of the file’s name does. |
 
 ---
 

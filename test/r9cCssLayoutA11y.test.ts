@@ -104,6 +104,7 @@ describe("R9C CSS syntax, custom properties & --accent-fg contract", () => {
 			"--md-list-lead",
 			"--md-list-indent",
 			"--md-live-mono",
+			"--name-room",
 			"--region",
 			"--right",
 			"--w",
