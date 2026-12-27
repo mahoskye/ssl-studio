@@ -3428,6 +3428,49 @@ describe("a change that is shown follows what git has of the file", () => {
 		});
 	});
 
+	test("[REQ-33] one goes from change to change, in a comparison and in the open file, and round again behind the last", async () => {
+		const lines = (changed: number[]) => Array.from({ length: 30 }, (_, i) => (changed.includes(i + 1) ? `changed ${i + 1}` : `line ${i + 1}`)).join("\n");
+		const at = { head: lines([]), index: lines([]), disk: lines([3, 7, 8, 20]), staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		await withFile(at, async () => {
+			const change = (from: number, to: number) => ({ originalStartLineNumber: from, originalEndLineNumber: to, modifiedStartLineNumber: from, modifiedEndLineNumber: to });
+			shownDiff.changes = [change(3, 3), change(7, 8), change(20, 20)];
+			shownDiff.line = 1;
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			let dispose = () => {};
+			try {
+				createRoot((end) => ((dispose = end), ReviewView()));
+				flush();
+				for (const told of shownDiff.told) told();
+				const went = [shownDiff.line];
+				for (const id of ["next-change", "next-change", "next-change", "previous-change", "previous-change"]) went.push((runCommand(id), shownDiff.line));
+				expect(went).toEqual([3, 7, 20, 3, 20, 7]);
+			} finally {
+				dispose();
+				shownDiff.changes = [];
+				closeReview();
+				flush();
+			}
+			// No comparison in front: the lines of the file itself that differ from what git has.
+			const { takeReveal } = await import("../src/view/state");
+			await openFile("/follow/a.ssl", { keep: true });
+			const from = async (line: number, id: string) => {
+				setState((s) => void (s.cursor = { line, column: 1 }));
+				flush();
+				runCommand(id);
+				await Bun.sleep(30);
+				flush();
+				return takeReveal("/follow/a.ssl")?.line;
+			};
+			expect([await from(1, "next-change"), await from(3, "next-change"), await from(8, "next-change"), await from(20, "next-change"), await from(3, "previous-change")]).toEqual([3, 7, 20, 3, 20]);
+			at.index = at.disk;
+			const said = state.messages.length;
+			expect(await from(1, "next-change")).toBeUndefined();
+			expect(snapshot(state).messages.slice(said).map((one) => one.text)).toEqual(["Nothing in this file differs from what git has."]);
+			closeTab("/follow/a.ssl");
+		});
+	});
+
 	test("[REQ-28] a repository that does not answer has not said that nothing differs", async () => {
 		const at = { head: "a\n", index: "a\n", disk: "b\n", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
 		let failing = false;

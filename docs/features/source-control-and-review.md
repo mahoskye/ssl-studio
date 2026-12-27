@@ -60,6 +60,7 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 | `REQ-30` | Tags | Cmd / menu / graph | Names a commit; deletes or pushes one tag when asked; a branch can begin at a tag or commit. |
 | `REQ-31` | Bring one over | Cmd / menu | Offers commits not here first; keeps message & author; a conflict goes as in a merge. |
 | `REQ-32` | Revert a commit | Graph / cmd / menu | Takes one commit back into the staged changes with its message; committed or given up by hand. |
+| `REQ-33` | Go to a change | `Alt+F5` / arrows | Steps to the next or previous change, in a comparison in each layout and in an open file. |
 
 **Behavioral details:**
 - For `REQ-01` and `REQ-02`, `Git.repository(true)` checks `nearestDotGit(root)` on each `status()` or `init()` call so a folder initialized in a terminal (`git init`), cloned later, or stripped of `.git` is discovered without restarting the app, while avoiding redundant `rev-parse` spawns when `.git` has not moved. Paths inside a subdirectory workspace preserve leading spaces in both `--show-prefix` and `-z` filenames, and `git.diff()` defaults to `-- .` so parent-repository changes outside the workspace folder are never leaked.
@@ -251,6 +252,9 @@ Append-only log of changes from the initial design.
 
 ---
 | `2026-12-27` | Files chosen | Let go by a save | Stay chosen while the list is read again; one that was gone and is back is not chosen. |
+| `2026-12-27` | Next change | Scrolling only | Arrows in a comparison's head, `Alt+F5` and `Shift+Alt+F5`, also in an open file. |
+| `2026-12-27` | New file's difference | Red line, one too many | The empty line of an empty text is neither shown as taken out nor counted. |
+| `2026-12-27` | Staging a document | Not offered rendered | `Stage change` is there in each layout, and shows the two side by side to choose from. |
 
 ## 6. Verification & Traceability
 
@@ -290,6 +294,7 @@ Verified `2026-12-13` via Cycle 3 deterministic suites (Bun `1.4.4`, `LC_ALL=C` 
 | `REQ-30` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts` |
 | `REQ-31` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts` |
 | `REQ-32` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `REQ-33` | `PASS` | `unit, live-ui` | `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-27 in each layout and in open files |
 | `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-03` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), `test/r6AgentGitSearch.test.ts`, QA live-ui |

@@ -198,8 +198,11 @@ test("a question is shown as it was typed, and what went with it apart", () => {
 
 test("a file that is new takes no line away", () => {
 	const all = { originalStartLineNumber: 1, originalEndLineNumber: 1, modifiedStartLineNumber: 1, modifiedEndLineNumber: 286 };
-	expect(changeSize([all], { before: false, after: true })).toBe("286 lines added or changed");
+	expect(changeSize([all], { before: 0, after: 286 })).toBe("286 lines added or changed");
 	expect(changeSize([all])).toBe("286 lines added or changed, 1 line removed or changed");
+	// The empty line behind the last line end is none of its lines; a line end that came or went there is said as that.
+	expect(changeSize([all], { before: 0, after: 285 })).toBe("285 lines added or changed");
+	expect(changeSize([{ originalStartLineNumber: 3, originalEndLineNumber: 0, modifiedStartLineNumber: 4, modifiedEndLineNumber: 4 }], { before: 3, after: 3 })).toBe("Only the end of the last line differs");
 });
 
 test("the find bar says how many matches there are, and which one this is", () => {

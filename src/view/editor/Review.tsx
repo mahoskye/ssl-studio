@@ -18,6 +18,9 @@ import { choose } from "../dialogs";
 import { session } from "../lsp/session";
 import { modalOpen } from "../modal";
 import { rowMenuOpen } from "../panels/RowMenu";
+import { IconButton } from "../panels/Rows";
+import { shellKeysLabel } from "../keys";
+import { conflictFrom } from "../../shared/conflicts";
 import { activePath, canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, openFile, relativeInWorkspace, setState, state, notify, workspaceResetEpoch } from "../state";
 import type { Workspace } from "../../shared/protocol";
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
@@ -219,6 +222,10 @@ export const reviewNow = (): Compared | null => {
 let takingPart: { unstage: boolean; take: () => void } | null = null;
 /** The step on a part of a file that the comparison in front has, or null. */
 export const partStep = (): { unstage: boolean; take: () => void } | null => takingPart;
+
+/** Goes to the next change of the comparison in front, or the one before; set while one is drawn. */
+let steppingChange: ((back?: boolean) => void) | null = null;
+export const changeStep = (): ((back?: boolean) => void) | null => steppingChange;
 
 export const currentReviewSync = (): Review | null => currentReview;
 export { review };
@@ -674,6 +681,48 @@ export function ReviewView() {
 		if (takingPart === step) takingPart = null;
 	});
 
+	const [empty, setEmpty] = createSignal({ before: false, after: false });
+	const stepKeys = (id: string) => {
+		const keys = shellKeysLabel(id, state.settings.keys);
+		return keys ? ` (${keys})` : "";
+	};
+	/** Puts the cursor at a change, and the change in sight. */
+	const goToChange = (next: monaco.editor.ILineChange) => {
+		const side = editor?.getModifiedEditor();
+		// In a line longer than the window the change itself may be far to the right: its first letters are brought into view.
+		const letter = next.charChanges?.find((change) => change.modifiedStartLineNumber > 0);
+		const position = letter ? { lineNumber: letter.modifiedStartLineNumber, column: letter.modifiedStartColumn } : { lineNumber: Math.max(1, next.modifiedStartLineNumber), column: 1 };
+		side?.setPosition(position);
+		side?.revealPositionInCenterIfOutsideViewport(position);
+	};
+	/** The first block or row of each change, where the changes are shown rendered or as a table. */
+	const changedBlocks = (): HTMLElement[] => {
+		const all = [...(root?.querySelectorAll<HTMLElement>(diffLayout() === "table" ? ".review-csv-table tbody > tr" : ".review-rendered-pane:last-child > [data-block-idx]") ?? [])];
+		const same = (el: HTMLElement | undefined) => !el || el.matches(".csv-row-same, .md-diff-same") || (el.dataset.blockIdx === "fm" && !el.querySelector("ins, del, .md-diff-ins, .md-diff-del"));
+		return all.filter((el, at) => !same(el) && same(all[at - 1]));
+	};
+	let blockAt: HTMLElement | undefined;
+	const stepToChange = (back = false) => {
+		if (isCodeDiff()) {
+			const changes = (editor?.getLineChanges() ?? []).map((change) => ({ change, start: Math.max(1, change.charChanges?.find((each) => each.modifiedStartLineNumber > 0)?.modifiedStartLineNumber ?? change.modifiedStartLineNumber) }));
+			const to = conflictFrom(changes, editor?.getModifiedEditor().getPosition()?.lineNumber ?? 1, back);
+			return to ? goToChange(to.change) : notify("Nothing differs here.");
+		}
+		const blocks = changedBlocks();
+		if (!blocks.length) return notify("Nothing differs here.");
+		// It opens at the first of them.
+		const at = Math.max(0, blockAt?.isConnected ? blocks.indexOf(blockAt) : 0);
+		blockAt?.classList.remove("change-here");
+		blockAt = blocks[(at + (back ? -1 : 1) + blocks.length) % blocks.length]!;
+		blockAt.classList.add("change-here");
+		blockAt.scrollIntoView({ block: "center" });
+		if (diffLayout() === "rendered") syncRenderedScroll("right");
+	};
+	steppingChange = stepToChange;
+	onCleanup(() => {
+		if (steppingChange === stepToChange) steppingChange = null;
+	});
+
 	onSettled(() => {
 		const begun = untrack(now);
 		const original = monaco.editor.createModel(begun.original, r.language);
@@ -710,7 +759,10 @@ export function ReviewView() {
 		let shown = false;
 		const sized = diff.onDidUpdateDiff(() => {
 			const changes = diff.getLineChanges();
-			setSize(changeSize(changes, { before: Boolean(original.getValueLength()), after: Boolean(proposed.getValueLength()) }));
+			// The empty line behind the last line end is no line of the file, nor is the one an empty text has.
+			const lines = (model: monaco.editor.ITextModel) => model.getLineCount() - (model.getLineMaxColumn(model.getLineCount()) === 1 ? 1 : 0);
+			setSize(changeSize(changes, { before: lines(original), after: lines(proposed) }));
+			setEmpty({ before: !original.getValueLength(), after: !proposed.getValueLength() });
 			drawParts();
 			onWorkedOut?.();
 			if ((shown && !stepped) || !changes) return;
@@ -719,12 +771,7 @@ export function ReviewView() {
 			shown = true;
 			stepped = false;
 			const next = changes.find((change) => Math.max(change.modifiedEndLineNumber, change.modifiedStartLineNumber) >= from) ?? changes[0];
-			if (!next) return;
-			// In a line longer than the window the change itself may be far to the right: its first letters are brought into view.
-			const letter = next.charChanges?.find((change) => change.modifiedStartLineNumber > 0);
-			const position = letter ? { lineNumber: letter.modifiedStartLineNumber, column: letter.modifiedStartColumn } : { lineNumber: Math.max(1, next.modifiedStartLineNumber), column: 1 };
-			diff.getModifiedEditor().setPosition(position);
-			diff.getModifiedEditor().revealPositionInCenterIfOutsideViewport(position);
+			if (next) goToChange(next);
 		});
 		// Beside each change stands the step that stages it alone, or takes it out again, as VS Code has it.
 		const marks = r.parts && diff.getModifiedEditor().createDecorationsCollection();
@@ -1066,12 +1113,18 @@ export function ReviewView() {
 								</button>
 							</Show>
 						</div>
+						<Show when={size() !== "No lines differ"}>
+							<div class="change-steps" role="group" aria-label="Changes">
+								<IconButton label="Previous change" title={`Previous change${stepKeys("previous-change")}`} icon="arrow-up" onClick={() => stepToChange(true)} />
+								<IconButton label="Next change" title={`Next change${stepKeys("next-change")}`} icon="arrow-down" onClick={() => stepToChange()} />
+							</div>
+						</Show>
 						<Show
 							when={!r.compare}
 							fallback={
 								<>
-									<Show when={r.parts && isCodeDiff()}>
-										<button type="button" disabled={!partHere() || taking()} title={r.parts?.unstage ? "Take the change the cursor is in, or the lines selected, out of the next commit" : "Put the change the cursor is in, or the lines selected, into the next commit"} onClick={() => void takePart(partsChosen())}>
+									<Show when={r.parts}>
+										<button type="button" disabled={isCodeDiff() && (!partHere() || taking())} title={!isCodeDiff() ? "Shows the two side by side, where the change or its lines are chosen" : r.parts?.unstage ? "Take the change the cursor is in, or the lines selected, out of the next commit" : "Put the change the cursor is in, or the lines selected, into the next commit"} onClick={() => void takePart(partsChosen())}>
 											{r.parts?.unstage ? "Unstage change" : "Stage change"}
 										</button>
 									</Show>
@@ -1219,7 +1272,7 @@ export function ReviewView() {
 				<p class="visually-hidden" role="status">
 					{size()}
 				</p>
-				<div class="diff-host" ref={host} style={{ display: isCodeDiff() ? undefined : "none" }} />
+				<div class={["diff-host", { "nothing-before": empty().before, "nothing-after": empty().after }]} ref={host} style={{ display: isCodeDiff() ? undefined : "none" }} />
 				<Show when={diffLayout() === "rendered" && renderedDiff()}>
 					{(diff) => {
 						const visibleRows = () => filterDiffRows(diff().rows, mdOnlyChanged());

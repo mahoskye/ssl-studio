@@ -33,7 +33,7 @@ import { applyTextEdits } from "./lsp/edits";
 import { lspAnswering, session, sslFormatFailure } from "./lsp/session";
 import { symbols } from "./panels/Objects";
 import { symbolPath } from "./editor/regions";
-import { leaveReview, otherFileInFront, review } from "./editor/Review";
+import { changeStep, leaveReview, otherFileInFront, review } from "./editor/Review";
 import { openStyleProfile } from "./StyleProfile";
 import { crowdedOut, layoutWasReset, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
 import { explorerDelete, explorerNewFile, explorerNewFolder, explorerMove, explorerRename, explorerRevealInFileManager, showExplorerAtOpenFile, showInExplorer } from "./panels/Explorer";
@@ -176,6 +176,7 @@ import {
 	workspaceKey,
 	type PanelId,
 	showNotices,
+	revealInFront,
 } from "./state";
 
 const activePathNow = () => {
@@ -703,6 +704,8 @@ export const commands: Command[] = [
 	{ id: "git-abort-merge", label: "Git: Abort Merge, Cherry-Pick or Revert…", detail: "Give up a merge, or a commit that is being brought over or taken back, before it is committed, and put the files back", run: () => void gitAbortMergeForRepo() },
 	{ id: "git-stage-selected", label: "Git: Stage Selected Ranges", detail: "Put the selected lines, or the change the cursor is in, into the next commit", run: () => void stagePartCommand(false) },
 	{ id: "git-unstage-selected", label: "Git: Unstage Selected Ranges", detail: "Take the selected lines of a staged change, or the one the cursor is in, out of the next commit", run: () => void stagePartCommand(true) },
+	{ id: "next-change", label: "Go to Next Change", detail: "In a comparison, or in this file: the next lines that differ from what git has", run: () => void goToChangeCommand() },
+	{ id: "previous-change", label: "Go to Previous Change", detail: "Go to the one before", run: () => void goToChangeCommand(true) },
 	{ id: "git-next-conflict", label: "Git: Next Conflict", detail: "Go to the next place in this file where a merge left both sides", run: () => void goToConflictCommand() },
 	{ id: "git-previous-conflict", label: "Git: Previous Conflict", detail: "Go to the one before", run: () => void goToConflictCommand(true) },
 	{ id: "git-accept-all-current", label: "Git: Accept All Current", detail: "In every conflict of this file, keep what is here", run: () => void acceptAllCommand("current") },
@@ -3268,6 +3271,24 @@ async function stagePartCommand(unstage: boolean) {
 	const { stageSelection } = await import("./git");
 	// Up to the start of a line is without that line.
 	await stageSelection(unstage, at ? { first: at.startLineNumber, last: !at.isEmpty() && at.endColumn === 1 ? at.endLineNumber - 1 : at.endLineNumber, empty: at.isEmpty() } : null);
+}
+
+async function goToChangeCommand(back = false) {
+	const step = changeStep();
+	if (step) return step(back);
+	const path = activePath();
+	const model = path ? documents.get(path)?.model : undefined;
+	if (!path || !model || model.isDisposed() || isUntitled(path)) return notify("There is no comparison and no file of git's in front.");
+	const { lineChanges } = await import("../shared/lineDiff");
+	const { conflictFrom } = await import("../shared/conflicts");
+	const base = await backend.gitBase(path, "index").catch(() => null);
+	if (activePath() !== path || model.isDisposed()) return;
+	if (base === null) return notify("git has nothing of this file yet: all of it is new.");
+	const starts = lineChanges(base.split(/\r?\n/), model.getLinesContent()).map((change) => ({ start: Math.max(change.line, 1) }));
+	const to = conflictFrom(starts, snapshot(state).cursor.line, back);
+	if (!to) return notify("Nothing in this file differs from what git has.");
+	const reveal = { line: to.start, column: 1 };
+	if (!revealInFront(path, reveal)) await openFile(path, { reveal });
 }
 
 async function goToConflictCommand(back = false) {

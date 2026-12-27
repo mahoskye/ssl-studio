@@ -214,6 +214,8 @@ export const SHELL_KEYS: Record<string, string> = {
 	"ctrl+shift+~": "terminal-new",
 	"ctrl+shift+m": "problems",
 	"ctrl+shift+f5": "debug-run",
+	"alt+f5": "next-change",
+	"alt+shift+f5": "previous-change",
 	"ctrl+f9": "debug-toggle-breakpoint",
 	"ctrl+,": "settings",
 	// As in VS Code, both: "Ask the agent…" had the first until ADR 0064, and has what opens the chat there.

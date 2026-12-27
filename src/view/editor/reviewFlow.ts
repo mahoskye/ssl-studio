@@ -138,12 +138,12 @@ export function reviewFlow<R extends Reviewable>(io: ReviewIO<R>) {
 export type LineChange = { originalStartLineNumber: number; originalEndLineNumber: number; modifiedStartLineNumber: number; modifiedEndLineNumber: number };
 
 /** How large a proposed change is, in words: the lines it adds and the lines it takes away. The one line of a side without any text is none. */
-export function changeSize(changes: readonly LineChange[] | null | undefined, has: { before: boolean; after: boolean } = { before: true, after: true }): string {
+export function changeSize(changes: readonly LineChange[] | null | undefined, has: { before: number; after: number } = { before: Infinity, after: Infinity }): string {
 	if (!changes) return "";
-	const span = (start: number, end: number) => (end > 0 ? end - start + 1 : 0);
-	const removed = !has.before ? 0 : changes.reduce((n, c) => n + span(c.originalStartLineNumber, c.originalEndLineNumber), 0);
-	const added = !has.after ? 0 : changes.reduce((n, c) => n + span(c.modifiedStartLineNumber, c.modifiedEndLineNumber), 0);
-	if (!added && !removed) return "No lines differ";
+	const span = (start: number, end: number, last: number) => (end > 0 ? Math.max(0, Math.min(end, last) - start + 1) : 0);
+	const removed = changes.reduce((n, c) => n + span(c.originalStartLineNumber, c.originalEndLineNumber, has.before), 0);
+	const added = changes.reduce((n, c) => n + span(c.modifiedStartLineNumber, c.modifiedEndLineNumber, has.after), 0);
+	if (!added && !removed) return changes.length ? "Only the end of the last line differs" : "No lines differ";
 	const lines = (n: number) => `${n} ${n === 1 ? "line" : "lines"}`;
 	return [added ? `${lines(added)} added or changed` : "", removed ? `${lines(removed)} removed or changed` : ""].filter(Boolean).join(", ");
 }
