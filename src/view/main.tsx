@@ -4,7 +4,7 @@ import { Errored, untrack } from "solid-js";
 import { render } from "@solidjs/web";
 import { App } from "./App";
 import { connect, backend, inApp, onConnectionLost } from "./backend";
-import { altForTheMenuBar, keepBrowserKeysOut, noSelectingTheWindow } from "./browserKeys";
+import { altForTheMenuBar, keepBrowserKeysOut, noSelectingTheWindow, oneAnswerToAKey } from "./browserKeys";
 import { installKeys, menuBarByAlt } from "./commands";
 import { installContextMenu } from "./contextMenu";
 import { applyEditorKeys, readEditorKeys } from "./editor/editorKeys";
@@ -45,6 +45,8 @@ function uncaught(reason: unknown) {
 }
 
 async function start() {
+	// Before anything else listens for keys.
+	oneAnswerToAKey(window, isWindowsPlatform());
 	await connect();
 	if (inApp) readThroughTheApp(navigator, backend);
 	// A window that was reloaded starts with no view open that holds typed text, and the backend still has what the

@@ -1134,6 +1134,13 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(both(bold.text, [[2, 5], [14, 17]], "md-bold")).toEqual({ text: words, all: [[8, 11], [0, 3]] });
 		expect(both(bold.text, [[5, 5], [17, 17]], "md-bold")).toEqual({ text: bold.text, all: [[19, 19], [7, 7]] });
 		expect(both(words, [[0, 3], [8, 11]], "md-link")).toEqual({ text: "[due]() one\n[due]() two and overdue\n", all: [[18, 18], [6, 6]] });
+		// Two cursors that ask for the same change: a quote's line without words is given up once. And one cursor in the blanks
+		// that the other one's Enter takes makes no line of its own. The Source view refuses two edits of the same place.
+		for (const [at, now] of [[["> one\n>   \nend", 8, 9], "> one\n\nend"], [["- one   two\nend", 5, 7], "- one\n- two\nend"]] as [[string, number, number], string][]) {
+			for (const eol of ["\n", "\r\n"]) expect(inSource(at[0], [[at[2], at[2]], [at[1], at[1]]], eol).text).toBe(now);
+			const view = headless(EditorState.create({ doc: at[0], selection: EditorSelection.create([EditorSelection.cursor(at[1]), EditorSelection.cursor(at[2])]), extensions: [EditorState.allowMultipleSelections.of(true), markdown({ base: markdownLanguage })] }));
+			expect([cmSmartEnter(view), text(view)]).toEqual([true, now]);
+		}
 		// A task of every line that has one of them.
 		for (const eol of ["\n", "\r\n"]) expect(inSource("one\ntwo\nthree", [[1, 1], [9, 9]], eol, "", "md-checkbox").text).toBe("- [ ] one\ntwo\n- [ ] three");
 	});

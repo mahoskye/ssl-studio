@@ -206,6 +206,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-26` | Move to folder… | Drag, cut, paste | In the menus and the command list. The folder is browsed for (ADR 0097). |
 | `2026-12-26` | New file | Keyboard stayed | The new file has the keyboard (ADR 0098). |
 | `2026-12-26` | Explorer's key | First row | It goes to the row of the open file (ADR 0098). |
+| `2026-12-27` | Open editors | Open file not seen | The list goes to the file that is open. |
 
 ---
 

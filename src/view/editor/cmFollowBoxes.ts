@@ -251,7 +251,7 @@ export const writesBeside = EditorView.domEventHandlers({
 	},
 	beforeinput: (e, view) => e.inputType === "insertText" && !e.isComposing && writtenBeside(view, e.data),
 	keydown: (e, view) => {
-		const composes = e.isComposing || e.keyCode === 229 || e.key === "Dead";
+		const composes = e.isComposing || e.keyCode === 229 || (e.key === "Dead" && !e.ctrlKey);
 		// A dead key alone writes nothing, and tells of no word that ended: Escape after it left the room.
 		if (!composes && [...e.key].length > 1 && !/^(?:Shift|AltGraph|CapsLock)$/.test(e.key)) takeRoomBack(view);
 		const box = besideTheCursor(view.state);

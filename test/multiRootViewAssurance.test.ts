@@ -757,6 +757,43 @@ describe("UI Contracts: Explorer, Tabs, Menus, Keybindings, Terminal, Git, Agent
 		expect(fileMenu.entries.some((r) => isBarSubmenu(r) && r.label === "Workspace")).toBe(true);
 	});
 
+	test("the list of open editors goes to the file that is open, and stays where it was scrolled to while that is the same one", async () => {
+		const st = await import("../src/view/state");
+		const { Explorer } = await import("../src/view/panels/Explorer");
+		const asked: string[] = [];
+		const before = document.querySelector;
+		const follows = st.state.settings.explorerFollowsFile;
+		(document as any).querySelector = (what: string) => (what.endsWith(".open-editor-row.selected") ? { scrollIntoView: () => asked.push(st.state.groups[0]!.active!) } : null);
+		await withMockBackendWs(
+			(method) => (method === "list" || method === "files" || method === "docs" || method === "gitRepos" ? [] : null),
+			async () => {
+				st.setState((s) => {
+					s.workspace = { root: "/ws/many", name: "many", folders: [{ path: "/ws/many", name: "many", primary: true }] };
+					s.groups = [{ tabs: Array.from({ length: 30 }, (_, i) => `/ws/many/${i}.ssl`), active: "/ws/many/29.ssl" }];
+					[s.activeGroup, s.centerView] = [0, "editors"];
+					// The tree's own row is looked for by another way.
+					s.settings.explorerFollowsFile = false;
+				});
+				flush();
+				const stop = createRoot((dispose) => (Explorer(), dispose));
+				const later = async (change?: (s: any) => void) => {
+					if (change) st.setState(change);
+					flush();
+					await Bun.sleep(5);
+				};
+				await later();
+				await later((s) => void (s.dirty = { "/ws/many/3.ssl": true }));
+				expect(asked).toEqual(["/ws/many/29.ssl"]);
+				await later((s) => void (s.groups[0].active = "/ws/many/3.ssl"));
+				expect(asked).toEqual(["/ws/many/29.ssl", "/ws/many/3.ssl"]);
+				stop();
+			},
+		);
+		(document as any).querySelector = before;
+		st.setState((s) => void ((s.settings.explorerFollowsFile = follows), (s.groups = [{ tabs: [], active: null }]), (s.dirty = {})));
+		flush();
+	});
+
 	test("[KNOB-06][KNOB-07][KNOB-08][REQ-09][REQ-19][REQ-20][REQ-21][REQ-22] keybinding default, live Solid 2.0.3 multi-root panel mounts (Explorer, Git, Settings, StatusBar, StyleProfile, Docs, Health, Debug), and behavioral RO command guards", async () => {
 		const { DEFAULT_KEYS, commands, runCommand } = await import("../src/view/commands");
 		// KNOB-08: ctrl+shift+n bound to new-window.

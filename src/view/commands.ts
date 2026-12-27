@@ -3681,7 +3681,7 @@ export function installKeys() {
 			// being recorded in Settings runs nothing (C3-9).
 			// Never intercept IME composition or AltGr character typing.
 			const menuOpenNow = anyMenuOpen() || (typeof document !== "undefined" && Boolean(document.querySelector(".menu-pop, .row-menu")));
-			if (e.isComposing || e.keyCode === 229 || modalOpen() || menuOpenNow || isModifierKey(e.key) || e.getModifierState?.("AltGraph")) return;
+			if (e.isComposing || e.keyCode === 229 || modalOpen() || menuOpenNow || isModifierKey(e) || e.getModifierState?.("AltGraph")) return;
 			const onMac = isMacPlatform();
 			const pressed = keyNamesForPlatform(e, onMac);
 			const targetEl = e.target instanceof Element ? e.target : document.activeElement;

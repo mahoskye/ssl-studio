@@ -2115,6 +2115,17 @@ export function Explorer() {
 				})(),
 			})),
 		);
+	// The list goes to the one that is open, as VS Code's does: with more files than it has room for, that was out of sight.
+	const openInList = createMemo(() => {
+		const row = openEdOpen() ? openEditorRows().find(({ active }) => active) : null;
+		return row && `${row.groupIndex}:${row.path}`;
+	});
+	createEffect(
+		openInList,
+		(row) => {
+			if (row) setTimeout(() => document.querySelector('[data-panel="explorer"] .open-editor-row.selected')?.scrollIntoView({ block: "nearest" }));
+		},
+	);
 	const openEditorMenu = async (path: string, groupIndex: number, at: Point) => {
 		const tabs = state.groups[groupIndex]?.tabs ?? [];
 		const others = othersOf(tabs, state.groups[groupIndex]?.pinned ?? [], path);

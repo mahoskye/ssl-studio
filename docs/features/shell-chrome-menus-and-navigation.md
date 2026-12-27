@@ -356,6 +356,9 @@ and crash recovery.
 | `2026-12-26` | Palette over a list | Typed into it | The keys for all commands and for a file take the place of a list that is open. |
 | `2026-12-26` | Dialog from the bar | Keyboard to the bar | It goes back to what the menu bar had it from: a cell, the editor, a panel. |
 | `2026-12-26` | Click beside a cell | Letter to a button | A box that such a click closes was left, not lost: the next key goes nowhere. |
+| `2026-12-27` | Accent, then Tab | Next cell was lost | On Windows an accent key waits for the next key. What the app handled writes nothing. |
+| `2026-12-27` | Accent, then Enter | Lost, and two lines | The accent is written, then Enter is told to the app once. |
+| `2026-12-27` | Ctrl+` | An accent key | With Ctrl it is the key in its place: it opens the terminal. |
 
 ---
 
