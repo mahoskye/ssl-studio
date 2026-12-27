@@ -1070,6 +1070,22 @@ export function docsGoverningFile(
 	);
 }
 
+/** How a paper stands to a script it says something about, where a change of the script may make it untrue. */
+const SAYS_WHAT_IT_DOES = new Set(["plan target", "plan doc", "paired plan", "spec reference", "source:", "schema source:"]);
+
+/**
+ * Of the papers that go with a script, those to look at when it changes: its plan, its spec, the description of its
+ * table, and its ticket while that is open. A decision, a review or a row of a registry that only names the script was
+ * written for its day, and is not among them (ADR 0108).
+ */
+export function docsToLookAt(files: readonly DocFile[], filePath: string, root?: string | null): GoverningDoc[] {
+	return docsGoverningFile(files, filePath, root).filter(({ file, reason }) => {
+		const tone = toneOf(file.status);
+		if (file.group === "tickets") return tone !== "done" && tone !== "off";
+		return SAYS_WHAT_IT_DOES.has(reason) && tone !== "off";
+	});
+}
+
 /**
  * Returns every script/code reference tied to a ticket across its plans, specs,
  * ticket body, linked notes/decisions/questions, and CSV registry rows.

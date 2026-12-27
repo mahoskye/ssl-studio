@@ -255,6 +255,12 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Next change | Scrolling only | Arrows in a comparison's head, `Alt+F5` and `Shift+Alt+F5`, also in an open file. |
 | `2026-12-27` | New file's difference | Red line, one too many | The empty line of an empty text is neither shown as taken out nor counted. |
 | `2026-12-27` | Staging a document | Not offered rendered | `Stage change` is there in each layout, and shows the two side by side to choose from. |
+| `2026-12-27` | Doc readiness | Box over the message | One quiet line under the commit: its plan, spec and open ticket, and what is broken in it (0108). |
+| `2026-12-27` | Merge a branch | Local ones only | A remote's too, as last fetched, and one that has gone on there since the one of here. |
+| `2026-12-27` | Review a branch | After a switch | `Git: Review Branch…` shows all it brings, file by file, as the graph's first row. |
+| `2026-12-27` | Commit by command | Not there | `Git: Commit` and `Git: Stage All Changes` do what the panel's buttons do. |
+| `2026-12-27` | Commit message | Read after staging | The words are those of the moment the commit was asked for. |
+| `2026-12-27` | Changed in a merge | Said nothing | A file that was changed after the merge staged it is named, and staged if wanted. |
 
 ## 6. Verification & Traceability
 

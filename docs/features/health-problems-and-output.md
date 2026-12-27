@@ -178,6 +178,7 @@ Append-only chronological log of changes from the initial brownfield specificati
 | `2026-12-27` | Calls after a pull | Only in Health | Up to 600 scripts the shell looks by itself after each change of commit, and its icon counts them. |
 | `2026-12-27` | Calls to nothing | Asked without end | While there was one, the shell asked for all calls every few seconds. Now only after a change. |
 | `2026-12-27` | Open file's checks | Counted, not shown | A script, a query and any other file list what is counted beside their name, as a document does. |
+| `2026-12-27` | Plan or spec | Wanted a ticket | Said only where another plan or spec has one (0108). |
 
 ## 6. Verification & Traceability
 

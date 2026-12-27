@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { catalogBlock, catalogLine, catalogList, catalogStale, withCatalog, CATALOG_END, CATALOG_START } from "../src/shared/catalog";
-import { columnOf, csvCell, csvRow, parseCsv, tally } from "../src/shared/csv";
+import { beyondColumns, columnOf, csvCell, csvRow, nextUnevenRow, parseCsv, tally } from "../src/shared/csv";
 import { addToFrontMatterList, formatFrontMatterInnerReplacement, frontMatter, frontMatterInnerSpan, many, one, summaryOf, titleOf } from "../src/shared/frontMatter";
 import { catalogTemplate, decisionTemplate, KNOWLEDGE, promptTemplate, promptText, questionTemplate, SCHEMAS, schemaTemplate, slug, specTemplate, statusChoices, ticketKey, ticketTemplate, toneOf } from "../src/shared/projectDocs";
 
@@ -90,8 +90,18 @@ describe("a table of values", () => {
 
 	test("what is wrong with it is said in words", () => {
 		expect(parseCsv("").problems).toEqual(["It has no first row to name its columns."]);
-		const table = parseCsv("a,,A\n1,2\n1,2,3,4\n1,2,3\n");
-		expect(table.problems).toEqual(["1 column has no name.", "More than one column is named A.", "2 rows have more or fewer cells than there are columns."]);
+		const table = parseCsv("a,,a\n1,2\n1,2,3,4\n1,2,3\n");
+		expect(table.problems).toEqual(["1 column has no name.", "More than one column is named a.", "Row 2 has more cells than there are columns.", "Row 1 has fewer cells than there are columns."]);
+		// The limits of a germ, n samples of which c may lie between m and M: two names.
+		expect(parseCsv("Germ,n,c,m,M\nE. coli,5,2,10,100\n").problems).toEqual([]);
+		const said = (lengths: number[]) => parseCsv(["a,b", ...lengths.map((many) => Array(many).fill("1").join(","))].join("\n")).problems;
+		expect(said([2, 3, 2, 3])).toEqual(["Rows 2 and 4 have more cells than there are columns."]);
+		expect(said([1, 1, 1, 1, 1])).toEqual(["Rows 1, 2, 3, 4 and 5 have fewer cells than there are columns."]);
+		const uneven = parseCsv("a|b\n1|2\n1|2|and a word|more\n1|2\n1\n", { delimiter: "|" });
+		expect([null, 0, 1, 2, 3].map((row) => nextUnevenRow(uneven, row))).toEqual([1, 1, 3, 3, 1]);
+		expect([null, 0, 1, 3].map((row) => beyondColumns(uneven, row))).toEqual(["", "", "and a word|more", ""]);
+		expect(nextUnevenRow(parseCsv("a,b\n1,2\n"), 0)).toBeUndefined();
+		expect(said(Array(19).fill(3))).toEqual(["Rows 1, 2, 3, 4, 5 and 14 more have more cells than there are columns."]);
 	});
 
 	test("a value is quoted only when it must be", () => {
@@ -578,8 +588,17 @@ describe("what the working documents need", () => {
 		// One update writes every catalog, so several are one thing to do.
 		expect(texts([file("tickets", "INDEX.md", { catalog: { stale: true } }), file("specs", "INDEX.md", { catalog: { stale: true } }), file("registries", "INDEX.md", { catalog: { stale: true } })])).toEqual(["The catalogs of tickets/, specs/ and registries/ are out of date."]);
 		// Plan docs live beside their plans in design/ (no catalog expected), whereas specs/ expects a catalog.
-		expect(texts([file("plans", "A.plan.md")])).toEqual([]);
-		expect(texts([file("specs", "A.md")])).toEqual(["specs/ has no catalog (INDEX.md)."]);
+		const kept = file("tickets", "INDEX.md", { catalog: { stale: false } });
+		expect(texts([kept, file("plans", "A.plan.md")])).toEqual([]);
+		expect(texts([kept, file("specs", "A.md")])).toEqual(["specs/ has no catalog (INDEX.md)."]);
+	});
+
+	test("a project that keeps no catalog is not told that it lacks one, nor one whose plans have no tickets that they lack them", () => {
+		const plan = (name: string, more: Partial<DocFile> = {}) => file("plans", `${name}.plan.json`, more);
+		expect(texts([file("specs", "A.md"), file("tickets", "A-1.md", { ticket: "A-1" }), plan("Overview"), plan("Labels")])).toEqual([]);
+		// An INDEX.md that somebody wrote by hand is no catalog of the app's.
+		expect(texts([file("specs", "A.md"), file("docs", "INDEX.md")])).toEqual([]);
+		expect(texts([file("tickets", "A-1.md", { ticket: "A-1" }), plan("Overview"), plan("Labels", { tickets: ["A-1"] })])).toEqual(["1 plan has no ticket linked: Overview.plan.json"]);
 	});
 
 	test("a registry that does not read as a table, and a spec or plan that is not where its ticket says, are wrong", () => {

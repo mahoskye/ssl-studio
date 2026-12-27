@@ -47,7 +47,7 @@ import { isDebugSessionActive, isDebugSteppingActive } from "./debug/store";
 import { lineChanges } from "../shared/lineDiff";
 import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
-import { defaultLayout, type DocFile, type GitMergeHow, type GitMergeResult, type Settings, type SettingsPatch } from "../shared/protocol";
+import { defaultLayout, type DocFile, type GitBranchesResult, type GitMergeHow, type GitMergeResult, type Settings, type SettingsPatch } from "../shared/protocol";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, ON_THE_TEXT, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { byName } from "../shared/nameOrder";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
@@ -629,7 +629,7 @@ export const commands: Command[] = [
 	{ id: "undo-setup-project", label: "Undo set up project", detail: "Removes what it created and nobody has changed since", run: () => void undoSetUp() },
 	{ id: "project-settings", label: "Open project settings", detail: "project.toml", run: () => void openProjectSettings() },
 	{ id: "new-doc", label: "New document…", run: () => void newDoc() },
-	{ id: "new-plan", label: "New plan…", run: () => void newPlanCommand() },
+	{ id: "new-plan", label: "New plan…", detail: "Draw a flow chart of what a script or a process does, step by step", run: () => void newPlanCommand() },
 	{ id: "new-ticket", label: "New ticket…", detail: "The work as it was asked for", run: () => void newTicket() },
 	{ id: "import-tickets", label: "Import tickets…", detail: "From a ticket system's export: a CSV table or its API's JSON", run: () => void importTickets() },
 	{ id: "new-spec", label: "New spec…", detail: "What is to be built, for a ticket", run: () => void newSpec() },
@@ -678,7 +678,7 @@ export const commands: Command[] = [
 	{ id: "link-doc-to-ticket", label: "Docs: Link current document to ticket…", detail: "Link the open document to a ticket, or link a document to the open ticket", run: () => void linkDocToTicketCommand() },
 	{ id: "archive-ticket", label: "Docs: Archive active ticket…", detail: "Move the active ticket (and its folder, if any) into tickets/archive/", run: () => void archiveActiveTicketCommand() },
 	{ id: "unarchive-ticket", label: "Docs: Unarchive ticket…", detail: "Restore an archived ticket from tickets/archive/ back into active tickets/", run: () => void unarchiveTicketCommand() },
-	{ id: "set-doc-status", label: "Docs: Change status of active document…", detail: "Update the YAML frontmatter status of the open Markdown document", run: () => void setDocStatusCommand() },
+	{ id: "set-doc-status", label: "Docs: Change status of active document…", detail: "Set the status of the open ticket, spec or decision: in progress, done, reopen it", run: () => void setDocStatusCommand() },
 	{ id: "create-ticket-folder", label: "Docs: Create / add file to ticket folder…", detail: "Promote a ticket into a bundle folder or add a companion file inside it", run: () => void createOrAddTicketFolderCommand() },
 	{ id: "import-legacy-doc", label: "Docs: Import Word (.docx) or HTML Document…", detail: "Import a Word (.docx), HTML, or Markdown file into workspace Markdown with images", run: () => void importLegacyDoc() },
 	{ id: "onboard-workspace", label: "Project: Onboard Existing Workspace…", detail: "Scan existing scripts, SQL DDL, and docs to seed project setup and registries", run: () => void onboardBrownfieldWorkspace() },
@@ -699,9 +699,12 @@ export const commands: Command[] = [
 	{ id: "git-create-tag", label: "Git: Create Tag…", detail: "Name the last commit, such as release-5.1.1", run: () => void gitCreateTagForRepo() },
 	{ id: "git-delete-tag", label: "Git: Delete Tag…", detail: "Take a tag away on this machine", run: () => void gitDeleteTagForRepo() },
 	{ id: "git-push-tag", label: "Git: Push Tag…", detail: "Send a tag to the remote: a push of the branch does not take it along", run: () => void gitPushTagForRepo() },
-	{ id: "git-merge-branch", label: "Git: Merge Branch…", detail: "Bring another local branch into this one", run: () => void gitMergeBranchForRepo() },
+	{ id: "git-review-branch", label: "Git: Review Branch…", detail: "Show all that a branch brings, a colleague's too, file by file and without going to it", run: () => void gitReviewBranchForRepo() },
+	{ id: "git-merge-branch", label: "Git: Merge Branch…", detail: "Bring another branch into this one, one of here or one of the remote's", run: () => void gitMergeBranchForRepo() },
 	{ id: "git-files-since", label: "Git: Files Changed Since…", detail: "List what changed since a tag, branch or commit, with the tickets of its commits: to compare, for a turnover or a changelog", run: () => void gitFilesSinceCommand() },
 	{ id: "git-abort-merge", label: "Git: Abort Merge, Cherry-Pick or Revert…", detail: "Give up a merge, or a commit that is being brought over or taken back, before it is committed, and put the files back", run: () => void gitAbortMergeForRepo() },
+	{ id: "git-commit", label: "Git: Commit", detail: "Commit what is staged with the message in Source control, or go there to write it", run: () => void gitPanelCommand("commit") },
+	{ id: "git-stage-all", label: "Git: Stage All Changes", detail: "Put every changed file into the next commit", run: () => void gitPanelCommand("stage-all") },
 	{ id: "git-stage-selected", label: "Git: Stage Selected Ranges", detail: "Put the selected lines, or the change the cursor is in, into the next commit", run: () => void stagePartCommand(false) },
 	{ id: "git-unstage-selected", label: "Git: Unstage Selected Ranges", detail: "Take the selected lines of a staged change, or the one the cursor is in, out of the next commit", run: () => void stagePartCommand(true) },
 	{ id: "next-change", label: "Go to Next Change", detail: "In a comparison, or in this file: the next lines that differ from what git has", run: () => void goToChangeCommand() },
@@ -2966,6 +2969,16 @@ async function afterGitChanged(repoRoot: string | undefined, isStale: () => bool
 /** A place in the history as git is asked for it, and as people name it. */
 export type GitPlace = { ref: string; name: string };
 
+/**
+ * The branches of the remotes, as last fetched, that have something for whoever is asked: those there is none of here,
+ * and those that have gone on since the one of here. By their whole names, as git is asked for them.
+ */
+function remoteBranches(info: GitBranchesResult): QuickPickOption<GitPlace>[] {
+	const further = info.branches.flatMap((branch) => (branch.behind && branch.upstream ? [{ name: branch.upstream, description: `${branch.behind} ${branch.behind === 1 ? "commit" : "commits"} that ${branch.name} here does not have` }] : []));
+	const only = info.remote.map((branch) => ({ name: `${branch.remote}/${branch.name}`, description: branch.lastSubject }));
+	return [...further, ...only].map(({ name, description }, at) => ({ label: name, value: { ref: `refs/remotes/${name}`, name }, icon: "cloud" as const, detail: "as last fetched", description, divide: at === 0 }));
+}
+
 /** The tags, the other branches and the last commits, for a question about one place in the history. */
 async function gitPlaces(root: string | undefined, withLast: boolean): Promise<QuickPickOption<GitPlace>[]> {
 	const [tags, branches, recent] = await Promise.all([backend.gitTags(root).catch(() => []), backend.gitBranches(root).catch(() => null), backend.gitRecentLog(50, root, true).catch(() => [])]);
@@ -2973,12 +2986,50 @@ async function gitPlaces(root: string | undefined, withLast: boolean): Promise<Q
 	return [
 		...tags.map((tag) => ({ label: tag.name, value: { ref: `refs/tags/${tag.name}`, name: tag.name }, icon: "tag" as const, description: day(tag.time) })),
 		...(branches?.branches ?? []).filter((branch) => !branch.current).map((branch, at) => ({ label: branch.name, value: { ref: `refs/heads/${branch.name}`, name: branch.name }, icon: "git-branch" as const, description: branch.lastSubject, divide: at === 0 && tags.length > 0 })),
+		...(branches ? remoteBranches(branches) : []),
 		...recent.slice(withLast ? 0 : 1).map((commit, at) => ({ label: commit.subject, value: { ref: commit.sha, name: commit.shortSha }, icon: "git-commit" as const, description: `${commit.shortSha} · ${day(commit.time)}`, divide: at === 0 })),
 	];
 }
 
 /** A name typed as words is meant with hyphens: git takes no space in it. */
 const asRefName = (typed: string) => typed.trim().replace(/\s+/g, "-");
+
+/** The branches beside the one that is checked out, by the name git takes: those of here, then what the remotes have more. */
+const otherBranches = (info: GitBranchesResult, icon: "git-branch" | "git-merge"): QuickPickOption<GitPlace>[] => [
+	...info.branches.filter((branch) => !branch.current).map((branch) => ({ label: branch.name, value: { ref: branch.name, name: branch.name }, icon, description: branch.lastSubject })),
+	...remoteBranches({ ...info, branches: info.branches.filter((branch) => !branch.current) }),
+];
+
+/** Shows in Source control all that a branch brings, against the main one: how a colleague's work is read before it is merged. */
+export async function gitReviewBranchForRepo(explicitRepoRoot?: string) {
+	const { gitWorkspaceIdentity } = await import("./git");
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const target = await resolveGitCommandRepo("Review Branch", explicitRepoRoot, true);
+	if (!target || isStale()) return;
+	const root = target.root ?? state.workspace?.root;
+	const info = await backend.gitBranches(root).catch(() => null);
+	if (!root || isStale()) return;
+	if (!info) return notify("This folder is not in a Git repository.");
+	const others = otherBranches(info, "git-branch").filter(({ label }) => !/^(?:main|master)$/.test(label));
+	if (!others.length) return notify("There is no other branch to look at.");
+	const place = await quickPick<GitPlace>({ title: `${target.name ? `${target.name} — ` : ""}Review a branch`, placeholder: "Which branch?", items: others });
+	if (!place || isStale()) return;
+	const own = await backend.gitOwnChanges(root, place.ref).catch(() => null);
+	if (isStale()) return;
+	if (!own) return notify(`${place.name} brings nothing that the main branch does not have.`);
+	showWorkspacePanel("git");
+	(await import("./panels/Git")).reviewBranch(root, place.ref);
+}
+
+/** Staging all and committing happen in Source control, where what goes in is seen: these are its buttons, for the keyboard. */
+async function gitPanelCommand(step: "commit" | "stage-all") {
+	const target = await resolveGitCommandRepo(step === "commit" ? "Commit" : "Stage All Changes", undefined, false);
+	const root = target?.root ?? state.workspace?.root;
+	if (!target || !root) return;
+	showWorkspacePanel("git");
+	await (await import("./panels/Git")).askOfPanel(step, root);
+}
 
 /** What the git commands below have in common: which repository, and whether it is still the one that is open. */
 async function gitCommandAt(label: string, explicitRepoRoot?: string) {
@@ -3057,11 +3108,12 @@ export async function gitCherryPickForRepo(explicitRepoRoot?: string) {
 	if (git.isStale()) return;
 	if (!info) return notify("This folder is not in a Git repository.");
 	const here = info.current || "this commit";
-	const others = info.branches.filter((branch) => !branch.current);
+	const others = otherBranches(info, "git-branch");
 	if (!others.length) return notify("There is no other branch to bring a commit over from.");
-	const from = others.length === 1 ? others[0]!.name : await quickPick<string>({ title: git.title(`Bring a commit over to ${here}`), placeholder: "From which branch?", items: others.map((branch) => ({ label: branch.name, value: branch.name, icon: "git-branch" as const, description: branch.lastSubject })) });
-	if (!from || git.isStale()) return;
-	const commits = await backend.gitCommitsToPick(from, git.root).catch((e: any) => void notify(`The commits of ${from} are not listed: ${String(e?.message ?? e)}`, "error"));
+	const place = others.length === 1 ? others[0]!.value : await quickPick<GitPlace>({ title: git.title(`Bring a commit over to ${here}`), placeholder: "From which branch?", items: others });
+	if (!place || git.isStale()) return;
+	const from = place.name;
+	const commits = await backend.gitCommitsToPick(place.ref, git.root).catch((e: any) => void notify(`The commits of ${from} are not listed: ${String(e?.message ?? e)}`, "error"));
 	if (!commits || git.isStale()) return;
 	if (!commits.length) return notify(`${here} has every commit of ${from}.`);
 	const sha = await quickPick<string>({
@@ -3147,16 +3199,17 @@ export async function gitMergeBranchForRepo(explicitRepoRoot?: string) {
 	const info = await backend.gitBranches(target.root).catch(() => null);
 	if (isStale()) return;
 	if (!info) return notify("This folder is not in a Git repository.");
-	const others = info.branches.filter((b) => !b.current);
+	const others = otherBranches(info, "git-merge");
 	if (!others.length) return notify("There is no other branch to merge.");
-	const picked = await quickPick<string>({
+	const place = await quickPick<GitPlace>({
 		title: `${target.name ? `${target.name} — ` : ""}Merge into ${info.current || "this commit"}`,
 		placeholder: "Which branch?",
-		items: others.map((b) => ({ label: b.name, value: b.name, icon: "git-merge" as const, description: b.lastSubject })),
+		items: others,
 	});
-	if (!picked || isStale()) return;
+	if (!place || isStale()) return;
+	const picked = place.name;
 	if (!(await confirmDirtyFilesForGitAction(`merging "${picked}"`, target.root, startId)) || isStale()) return;
-	const merge = (how?: GitMergeHow): Promise<GitMergeResult> => backend.gitMerge(picked, target.root, how).catch((e: any) => ({ ok: false, message: String(e?.message ?? e), conflict: false }));
+	const merge = (how?: GitMergeHow): Promise<GitMergeResult> => backend.gitMerge(place.ref, target.root, how).catch((e: any) => ({ ok: false, message: String(e?.message ?? e), conflict: false }));
 	let res = await merge();
 	if (isStale()) return;
 	if (res.forward) {
@@ -3164,7 +3217,7 @@ export async function gitMergeBranchForRepo(explicitRepoRoot?: string) {
 		const COMMIT = "With a merge commit";
 		const FORWARD = `Move ${here} on to it`;
 		// Taking in what is new on main is no event of its own. A finished branch is one.
-		const answer = await choose(`${here} has nothing that ${picked} does not have. Merge it with a commit of its own, which shows that it was a branch, or just move ${here} on?`, /^(?:main|master)$/.test(picked) ? [FORWARD, COMMIT] : [COMMIT, FORWARD]);
+		const answer = await choose(`${here} has nothing that ${picked} does not have. Merge it with a commit of its own, which shows that it was a branch, or just move ${here} on?`, /(?:^|\/)(?:main|master)$/.test(picked) ? [FORWARD, COMMIT] : [COMMIT, FORWARD]);
 		if (!answer || isStale()) return;
 		res = await merge(answer === COMMIT ? "commit" : "forward");
 		if (isStale()) return;
@@ -3357,7 +3410,7 @@ export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
 			})),
 			// A branch's name has no space in it, so none of these can be one.
 			{ label: "Create new branch…", value: NEW_BRANCH, icon: "add" as const, divide: true, detail: "From where the folder stands now" },
-			...(info.branches.some((b) => !b.current) ? [{ label: `Merge a branch into ${info.current || "this commit"}…`, value: MERGE_BRANCH, icon: "git-merge" as const }] : []),
+			...(otherBranches(info, "git-merge").length ? [{ label: `Merge a branch into ${info.current || "this commit"}…`, value: MERGE_BRANCH, icon: "git-merge" as const }] : []),
 		],
 	});
 	if (!answer || isStale()) return;
@@ -3461,7 +3514,8 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 		items: [
 			...(!targetReadOnly
 				? [
-						...(known || !fresh.length
+						// With nothing changed and something stashed there is one thing to do here: to bring it back.
+						...(known || !(fresh.length || entries.length)
 							? [{
 									label: "Stash changes…",
 									value: "push" as const,

@@ -176,13 +176,45 @@ export function parseCsv(text: string, options?: ParseCsvOptions): Table {
 		if (!names.length) problems.push("It has no first row to name its columns.");
 		const blank = names.filter((name) => !name).length;
 		if (blank) problems.push(`${blank} ${blank === 1 ? "column has" : "columns have"} no name.`);
-		const twice = [...new Set(names.filter((name, at) => name && names.findIndex((other) => other.toLowerCase() === name.toLowerCase()) !== at))];
+		// As they are written: "m" and "M" are two limits of the same test, "mg" and "Mg" a weight and a metal.
+		const twice = [...new Set(names.filter((name, at) => name && names.indexOf(name) !== at))];
 		if (twice.length) problems.push(`More than one column is named ${twice.join(", ")}.`);
 	}
-	const ragged = rows.filter((cells) => cells.length !== header.length).length;
-	if (ragged) problems.push(`${ragged} ${ragged === 1 ? "row has" : "rows have"} more or fewer cells than there are columns.`);
+	const uneven = rowsOfOtherLength({ header, rows });
+	if (uneven.longer.length) problems.push(`${rowsSaid(uneven.longer)} more cells than there are columns.`);
+	if (uneven.shorter.length) problems.push(`${rowsSaid(uneven.shorter)} fewer cells than there are columns.`);
 	if (unclosedQuotes) problems.push("A quoted value was not closed before the end of the file.");
 	return hasHeader ? { delimiter, header, rows, problems } : { delimiter, header, rows, problems, hasHeader: false };
+}
+
+/** The rows that hold more cells than there are columns, and those that hold fewer, by their place in `rows`. */
+export function rowsOfOtherLength(table: Pick<Table, "header" | "rows">): { longer: number[]; shorter: number[] } {
+	const longer: number[] = [];
+	const shorter: number[] = [];
+	table.rows.forEach((cells, at) => {
+		if (cells.length !== table.header.length) (cells.length > table.header.length ? longer : shorter).push(at);
+	});
+	return { longer, shorter };
+}
+
+/** The next row after `from` that has more or fewer cells than there are columns, and behind the last of them the first. */
+export function nextUnevenRow(table: Pick<Table, "header" | "rows">, from: number | null): number | undefined {
+	const { longer, shorter } = rowsOfOtherLength(table);
+	const uneven = [...longer, ...shorter].sort((a, b) => a - b);
+	return uneven.find((row) => row > (from ?? -1)) ?? uneven[0];
+}
+
+/** What a row goes on with after its last column, as it is written: no cell of the table shows it. */
+export const beyondColumns = (table: Pick<Table, "header" | "rows" | "delimiter">, row: number | null): string =>
+	row === null ? "" : (table.rows[row] ?? []).slice(table.header.length).map((cell) => cell.text).join(table.delimiter);
+
+/** How many rows a sentence names before it counts the rest. */
+const ROWS_NAMED = 5;
+/** "Row 7 has", "Rows 3, 9 and 12 have", "Rows 1, 2, 3, 4, 5 and 14 more have": numbered as the table numbers them. */
+function rowsSaid(rows: readonly number[]): string {
+	if (rows.length === 1) return `Row ${rows[0]! + 1} has`;
+	const names = rows.slice(0, rows.length > ROWS_NAMED ? ROWS_NAMED : rows.length - 1).map((row) => row + 1);
+	return `Rows ${names.join(", ")} and ${rows.length > ROWS_NAMED ? `${rows.length - ROWS_NAMED} more` : rows.at(-1)! + 1} have`;
 }
 
 /** A value as it is written in a cell: quoted when it holds the delimiter, a quote, a line end, or space at either end. */

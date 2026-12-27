@@ -317,7 +317,8 @@ export type GitGraphCommit = TicketGitCommit & { refs: string[]; parents: string
 /** What the branch that is checked out brings: `files` as they differ between the commit `since`, where it left `base`, and its last one. */
 export type GitOwnChanges = { branch: string; base: string; since: string; sha: string; commits: number; files: TicketGitCommit["files"] };
 export type GitBlameLine = { sha: string; shortSha: string; author: string; date: string; summary: string; ticket?: string; filename?: string };
-export type GitBranchInfo = { name: string; current: boolean; upstream?: string; lastSubject?: string };
+/** `behind`: how many commits the branch it follows on a remote has more, as last fetched. */
+export type GitBranchInfo = { name: string; current: boolean; upstream?: string; behind?: number; lastSubject?: string };
 /** `remote`: branches a remote has, as last fetched, and that have no branch of their name here. `name` is without the remote. */
 export type GitBranchesResult = { current: string; branches: GitBranchInfo[]; remote: { name: string; remote: string; lastSubject?: string }[] };
 export type GitActionResult = { ok: boolean; message: string };
@@ -632,7 +633,8 @@ export interface BackendApi {
 	gitRangeLog(from: string, to?: string, limit?: number, repoRoot?: string): Promise<TicketGitCommit[]>;
 	/** Before (`sha~1`) and after (`sha`) file text for a single Git commit diff. */
 	/** What the branch that is checked out has that the main one, or on that one its remote, does not. Null with less than two commits. */
-	gitOwnChanges(repoRoot?: string): Promise<GitOwnChanges | null>;
+	/** What the branch that is checked out brings, or another: by its name, or a remote's by its whole one ("refs/remotes/origin/labels"). */
+	gitOwnChanges(repoRoot?: string, of?: string): Promise<GitOwnChanges | null>;
 	/** A file before and after a commit; with `since`, before all that was committed after that one. */
 	gitCommitFile(path: string, sha: string, repoPath?: string, since?: string): Promise<{ before: string | null; after: string | null }>;
 	/** Single-line Git blame attribution (`git blame -L line,line --porcelain`). Null outside a repo or on untracked lines. */

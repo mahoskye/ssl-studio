@@ -2685,7 +2685,7 @@ describe("Cycle 3 Adversarial QA View Ratchets [REQ-03][REQ-06][REQ-15][REQ-16][
 			{ hits: [{ path, line: 2, column: 1, text: "needle := 1;", length: 6 }], marks: { [path]: textMark(text) }, text },
 		);
 		// The three that show a file ask for it: code, a document, a table.
-		for (const file of ["EditorGroup", "MarkdownLiveEditor", "TableView"]) expect(readSrc(`src/view/editor/${file}.tsx`)).toMatch(/!r\.preserveFocus/);
+		for (const file of ["EditorGroup", "MarkdownLiveEditor", "TableView"]) expect(readSrc(`src/view/editor/${file}.tsx`)).toMatch(/!(?:r\.)?preserveFocus/);
 	});
 	test("ArrowUp goes back one search after the other, also when each has been run in between, and the replacement has its own way back", async () => {
 		storage.clear();

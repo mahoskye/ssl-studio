@@ -63,7 +63,7 @@ describe("branches", () => {
 	test("A merge that git did not commit is shown as what it is, and the files are read again", async () => {
 		const before = first.answers;
 		first.answers = (method, args) => (method === "gitMerge" ? (calls.push({ method, args }), { ok: false, staged: true, message: "feature/a is merged and staged, but git did not commit it." }) : before(method, args));
-		dialogs.quickPick = () => "feature/a";
+		dialogs.quickPick = ({ items }) => items.find((item) => item.label === "feature/a")!.value;
 		await gitMergeBranchForRepo("/ws");
 		flush();
 		expect(said()).toContain("feature/a is merged and staged, but git did not commit it.");
@@ -74,7 +74,7 @@ describe("branches", () => {
 		const how: unknown[] = [];
 		const before = first.answers;
 		first.answers = (method, args) => (method === "gitMerge" ? (how.push(args[2] ?? null), args[2] ? { ok: true, message: "Merged." } : { ok: false, forward: true, message: "" }) : before(method, args));
-		dialogs.quickPick = () => "feature/a";
+		dialogs.quickPick = ({ items }) => items.find((item) => item.label === "feature/a")!.value;
 		const asked: (string[] | undefined)[] = [];
 		dialogs.choose = (_, options) => (asked.push(options), null);
 		await gitMergeBranchForRepo("/ws");
@@ -84,7 +84,7 @@ describe("branches", () => {
 		expect(how).toEqual([null, null, "commit"]);
 		// What is new on main is only taken in.
 		branches = { ...branches, current: "feature/a", branches: [{ name: "main", current: false }, { name: "feature/a", current: true }] } as any;
-		dialogs.quickPick = () => "main";
+		dialogs.quickPick = ({ items }) => items.find((item) => item.label === "main")!.value;
 		await gitMergeBranchForRepo("/ws");
 		expect(how.at(-1)).toBe("forward");
 		expect(asked).toEqual([["With a merge commit", "Move main on to it"]]);

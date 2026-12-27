@@ -11,6 +11,7 @@ import {
 	distinctTableValuesForColumns,
 	effectiveCsvTableConfig,
 	ensureRuleForColumn,
+	ruleForColumn,
 	type BadgeTone,
 	type CsvBadgeRule,
 	type CsvStatusPresetId,
@@ -116,7 +117,7 @@ export function CsvFormatDialog(props: {
 		const base = effectiveCsvTableConfig(state.settings.csvTable);
 		if (props.initialColumn?.trim()) {
 			const samples = distinctTableValuesForColumns(props.table, [props.initialColumn]);
-			const ensured = ensureRuleForColumn(base, props.initialColumn, samples);
+			const ensured = ensureRuleForColumn(base, props.initialColumn, samples, props.table.header.map((cell) => cell.text));
 			return { cfg: ensured.config, focusIdx: ensured.ruleIndex };
 		}
 		return { cfg: base, focusIdx: 0 };
@@ -174,8 +175,9 @@ export function CsvFormatDialog(props: {
 	};
 
 	const addRule = () => {
-		const existingCols = new Set(rules().flatMap((r) => parseColumns(r.columnsText).map((c) => c.toLowerCase())));
-		const firstUnused = props.table.header.map((h) => h.text.trim()).find((name) => name && !existingCols.has(name.toLowerCase())) ?? "";
+		const headers = props.table.header.map((h) => h.text.trim());
+		const named = { badgeFormatting: true, rules: rules().map((r) => ({ columns: parseColumns(r.columnsText), values: {} })) };
+		const firstUnused = headers.find((name) => name && !ruleForColumn(named, name, headers)) ?? "";
 		const samples = firstUnused ? distinctTableValuesForColumns(props.table, [firstUnused]).slice(0, 12) : [];
 		setEnabled(true);
 		setRules((list) => [

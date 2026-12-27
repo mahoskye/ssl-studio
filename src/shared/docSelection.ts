@@ -136,7 +136,10 @@ export function aggregateDocIssues(
 			chk.fix?.kind === "links" ||
 			chk.fix?.kind === "mend-wikilinks" ||
 			(directPaths.has(normalize(chk.path)) && /out of date|links to|not there|template/i.test(chk.text));
-		pushMsg(ensure(chk.path), chk.text, chk.level, !redundantDirect);
+		// What a registry's own sign says already ("Limits: Row 7 has …") is no second sign beside it.
+		const entry = ensure(chk.path);
+		if (entry.messages.some((said) => chk.text.endsWith(`: ${said}`))) continue;
+		pushMsg(entry, chk.text, chk.level, !redundantDirect);
 	}
 
 	const auditHasKind = new Set<string>();

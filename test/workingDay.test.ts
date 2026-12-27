@@ -17,7 +17,7 @@ import { parseCreateTables, sqlTablesToMarkdown } from "../src/shared/sqlSchema"
 import { extractTags } from "../src/shared/tags";
 import { importLeftOver, isTicketExport, ticketsFromTable } from "../src/shared/ticketImport";
 import { parseCsv } from "../src/shared/csv";
-import { commonestTickets, ticketsForFile, ticketsNotOver, ticketsToOffer, workLinkOf } from "../src/shared/workContext";
+import { commonestTickets, docsGoverningFile, docsToLookAt, ticketsForFile, ticketsNotOver, ticketsToOffer, workLinkOf } from "../src/shared/workContext";
 import { computeMinimalTextChange, cursorAfter, cursorsAfter, placeAfter, textChanges, whereChanged } from "../src/shared/textChanges";
 import { workList } from "../src/shared/workList";
 import { questionParts } from "../src/view/agent/feed";
@@ -51,6 +51,26 @@ describe("a ticket's status", () => {
 		expect(statusSaid({ group: "tickets" }, "done", ["To Do", "Closed"])).toBe("Closed");
 		expect(statusSaid({ group: "tickets" }, "done", jira)).toBe("Done");
 		expect(statusSaid({ group: "tickets" }, "done", [])).toBe("done");
+	});
+});
+
+describe("beside a change of a script", () => {
+	test("its plan, its spec and its open ticket are named, and not what was written of it for its day", () => {
+		const file = (group: DocFile["group"], name: string, more: Partial<DocFile> = {}): DocFile => ({ path: `/ws/${name}`, name, group, exists: true, ...more });
+		const files = [
+			file("plans", "Desk.plan.json", { codeRefs: ["src/Desk.ssl"], tickets: ["PLR-1"] }),
+			file("plans", "Desk.plan.md"),
+			file("specs", "Desk.md", { codeRefs: ["src/Desk.ssl"], tickets: ["PLR-2"] }),
+			file("specs", "Old.md", { codeRefs: ["src/Desk.ssl"], status: "superseded" }),
+			file("knowledge", "0004-sent-is-sent.md", { kind: "decisions", namesScripts: ["Desk"] }),
+			file("docs", "reviews/PLR-712.md", { codeRefs: ["src/Desk.ssl"] }),
+			file("registries", "scripts.csv", { codeRefs: ["src/Desk.ssl"] }),
+			ticket("PLR-1", { status: "in progress" }),
+			ticket("PLR-2", { status: "done" }),
+		];
+		expect(docsToLookAt(files, "/ws/src/Desk.ssl", "/ws").map((each) => each.file.name)).toEqual(["Desk.plan.json", "Desk.plan.md", "Desk.md", "PLR-1.md"]);
+		// Whoever asks for the script's papers gets them all.
+		expect(docsGoverningFile(files, "/ws/src/Desk.ssl", "/ws")).toHaveLength(9);
 	});
 });
 

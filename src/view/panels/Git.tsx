@@ -14,8 +14,8 @@ import { formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch, ticketsOfBranch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { baseName, relativeTo } from "../../shared/paths";
-import type { DocFile, GitGraphCommit, TicketGitCommit, WorkspaceGitRepo } from "../../shared/protocol";
-import { codeMatchesRef, docsGoverningFile, ticketsForFile, ticketsNotOver, ticketsToOffer, ticketWork } from "../../shared/workContext";
+import type { DocFile, GitGraphCommit, GitOwnChanges, TicketGitCommit, WorkspaceGitRepo } from "../../shared/protocol";
+import { codeMatchesRef, docsToLookAt, ticketsForFile, ticketsNotOver, ticketsToOffer, ticketWork } from "../../shared/workContext";
 import { backend } from "../backend";
 import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
@@ -103,6 +103,8 @@ const GRAPH_STEP = 25;
 const GRAPH_MORE = 50;
 /** The row of all that the branch brings, among the commits of which one is open. */
 const OWN = "own";
+/** The row of all that another branch brings, which somebody asked to look at. */
+const REVIEWED = "reviewed";
 const More = (props: { count: number }) => (
 	<Show when={props.count > 0}>
 		<p class="hint git-more">
@@ -175,6 +177,22 @@ async function lastCommitFor(repoRoot: string, step: "amend" | "undo") {
 		if (wsId && gitWorkspaceIdentity() === wsId) notify(`Git could not be asked about the last commit: ${e?.message ?? e}`, "error");
 	}
 	return null;
+}
+
+/** The branch that is looked at beside the one that is checked out, by its whole name for git, until it is put away. */
+const [reviewed, setReviewed] = createSignal<{ root: string; ref: string } | null>(null);
+/** Shows all that a branch brings as the first row of the graph, open. */
+export function reviewBranch(root: string, ref: string) {
+	setGraphOpen(true);
+	setReviewed({ root, ref });
+}
+
+/** What the panel does when a command asks for it, while it is drawn. */
+let doInPanel: ((step: "commit" | "stage-all", root: string) => Promise<void>) | null = null;
+/** Commits or stages everything as the panel's own buttons do. The panel may only be drawn in a moment, when the command has just opened it. */
+export async function askOfPanel(step: "commit" | "stage-all", root: string) {
+	for (let tries = 0; !doInPanel && tries < 40; tries++) await new Promise((next) => setTimeout(next, 25));
+	await doInPanel?.(step, root);
 }
 
 /** Puts the keyboard at the end of a repository's message. The box may only be drawn in a moment, when a command has just opened the panel. */
@@ -282,6 +300,7 @@ function resetGitPanelWorkspaceState() {
 	setAmending({});
 	setSelectedRepoRoots(new Set<string>());
 	setFocusedRepoRoot(null);
+	setReviewed(null);
 	setBusy(false);
 	setBusyRepos(new Set<string>());
 	setInitializing(false);
@@ -304,7 +323,7 @@ type MountedGitPanelForTest = {
 	make: () => Promise<void>;
 	stageAll: () => Promise<void>;
 	moreMenuItems: () => MenuItem[];
-	graph: () => { commits: string[]; older: boolean };
+	graph: () => { commits: string[]; older: boolean; brought: string[] };
 	showOlderCommits: () => void;
 	ticketChips: () => string[];
 };
@@ -675,7 +694,7 @@ export function GitPanel() {
 		// 1. Untouched governing docs for staged code/SQL files
 		const govMap = new Map<string, { file: DocFile; reason: string; unstaged?: GitFile }>();
 		for (const cf of stagedCode) {
-			for (const g of docsGoverningFile(allDocs, cf.path, root)) {
+			for (const g of docsToLookAt(allDocs, cf.path, root)) {
 				const k = canonical(g.file.path);
 				if (stagedSet.has(k) || govMap.has(k)) continue;
 				govMap.set(k, { file: g.file, reason: g.reason, unstaged: unstagedByPath.get(k) });
@@ -854,12 +873,32 @@ export function GitPanel() {
 		},
 		async ({ root }) => ({ root, own: await backend.gitOwnChanges(root).catch(() => null) }),
 	);
-	const ownChanges = createMemo((): (TicketGitCommit & { since: { sha: string; name: string; tip: string }; many: number }) | null => {
-		const found = askedOwn();
+	type Brought = TicketGitCommit & { since: { sha: string; name: string; tip: string }; many: number };
+	const broughtBy = (found: { root: string; own: GitOwnChanges | null } | undefined): Brought | null => {
 		if (!found?.own || found.root !== currentRepoRoot()) return null;
 		const { branch, base, since, sha, commits, files } = found.own;
 		return { sha: `${since}..${sha}`, shortSha: branch, time: 0, author: "", subject: "", files, since: { sha: since, name: base, tip: sha }, many: commits };
-	});
+	};
+	const ownChanges = createMemo(() => broughtBy(askedOwn()));
+	/** The same of a branch that somebody asked to look at. It goes when the branch has nothing of its own any more. */
+	const reviewedHere = () => {
+		const at = reviewed();
+		return at && canonical(at.root) === canonical(currentRepoRoot()) ? at : null;
+	};
+	const [askedReview] = createAsyncQuery(
+		() => {
+			const at = reviewedHere();
+			return at && currentStatus() ? { root: currentRepoRoot(), ref: at.ref, v: gitVersion() } : null;
+		},
+		async ({ root, ref }) => ({ root, own: await backend.gitOwnChanges(root, ref).catch(() => null) }),
+	);
+	const reviewedChanges = createMemo(() => (reviewedHere() ? broughtBy(askedReview()) : null));
+	createEffect(
+		() => reviewedHere()?.ref,
+		(ref) => {
+			if (ref) setExpandedCommit(REVIEWED);
+		},
+	);
 	const showOlderCommits = () => setGraphWants({ root: currentRepoRoot(), many: graphMany() + GRAPH_MORE });
 	/** The first look, not one for older commits or after a change: the list stays while it is asked again. */
 	const graphLoading = () => askedCommits.loading && !(recentCommits()?.length && askedCommits()?.root === currentRepoRoot());
@@ -1061,12 +1100,22 @@ export function GitPanel() {
 	 * git's marks left. Else it is said why not. Says whether to go on.
 	 */
 	const mayCommit = async (why: string, text: string, status: GitStatus | null | undefined, stageThem: () => Promise<void>): Promise<boolean> => {
-		if (!why) return true;
+		// What the merge brought in without a conflict is staged by git. Put right afterwards, it would go in as it came.
+		const again = status?.merging !== undefined ? status.files.filter((file) => file.staged && file.unstaged === "modified") : [];
+		const changedAgain = `${namesSaid(again.map((file) => file.path))} ${again.length === 1 ? "was" : "were"} changed after git had staged ${again.length === 1 ? "it" : "them"}`;
+		if (!why) {
+			if (!again.length) return true;
+			const [WITH, WITHOUT] = again.length === 1 ? ["Stage it and commit", "Commit without the change"] : ["Stage them and commit", "Commit without the changes"];
+			const answer = await choose(`${changedAgain}. What was changed since is not in the commit.`, [WITH!, WITHOUT!]);
+			if (answer === WITH) await stage(again);
+			return Boolean(answer);
+		}
 		if (why === SETTLED_NOT_STAGED && text.trim() && status) {
 			const settled = unstagedOf(status).filter((file) => file.settled);
+			const all = [...settled, ...again];
 			const STAGE_THEM = "Stage and commit";
-			if ((await choose(`${namesSaid(settled.map((file) => file.path))} ${settled.length === 1 ? "has" : "have"} no conflict left. Stage ${settled.length === 1 ? "it" : "them"} and commit?`, [STAGE_THEM])) !== STAGE_THEM) return false;
-			await stage(settled);
+			if ((await choose(`${namesSaid(settled.map((file) => file.path))} ${settled.length === 1 ? "has" : "have"} no conflict left${again.length ? `, and ${changedAgain}` : ""}. Stage ${all.length === 1 ? "it" : "them"} and commit?`, [STAGE_THEM])) !== STAGE_THEM) return false;
+			await stage(all);
 			return true;
 		}
 		const files = status ? unstagedOf(status).filter((file) => !isOwnRepository(file)) : [];
@@ -1086,13 +1135,14 @@ export function GitPanel() {
 	};
 	const make = async () => {
 		const asked = gitWorkspaceIdentity();
+		// The words as they are now: what is typed while something is asked, or staged, is not of this commit.
+		const submitted = message();
 		if (currentStatus() && !repoReadOnly() && message().trim() && !(await savedForCommit(currentRepoRoot() || undefined))) return;
 		if (message().trim() && !(await agentIsDone(currentStatus()))) return;
 		if (!(await mayCommit(problem(), message(), currentStatus(), stageAll))) return;
 		// Staged for this commit just now, or asked about: what stands in its way by now is said.
 		if (gitWorkspaceIdentity() !== asked) return;
 		if (problem()) return notify(`${problem()}.`);
-		const submitted = message();
 		const wsId = gitWorkspaceIdentity();
 		const startEpoch = gitPanelResetEpoch;
 		const repoRoot = currentRepoRoot() || undefined;
@@ -1451,6 +1501,7 @@ export function GitPanel() {
 			currentStatus()?.merging === undefined
 				? { label: "Merge Branch…", ...locked, run: async () => void (await import("../commands")).gitMergeBranchForRepo(root || undefined) }
 				: { label: { merge: "Abort Merge…", "cherry-pick": "Abort Cherry-Pick…", revert: "Abort Revert…" }[currentStatus()?.step ?? "merge"], ...locked, run: async () => void (await import("../commands")).gitAbortMergeForRepo(root || undefined) },
+			{ label: "Review Branch…", run: async () => void (await import("../commands")).gitReviewBranchForRepo(root || undefined) },
 			{ label: "Cherry-Pick…", ...locked, run: async () => void (await import("../commands")).gitCherryPickForRepo(root || undefined) },
 			{ label: "Revert Commit…", ...locked, run: async () => void (await import("../commands")).gitRevertForRepo(root || undefined) },
 			{ label: "Create Tag…", ...locked, run: async () => void (await import("../commands")).gitCreateTagForRepo(root || undefined) },
@@ -1463,6 +1514,50 @@ export function GitPanel() {
 			{ label: "Show Graph", checked: graphOpen(), run: toggleGraphOpen },
 		];
 	};
+	/** All that a branch brings, taken together, as one row above the commits. One that was asked for can be put away. */
+	const BroughtRow = (at: { own: Brought; id: string; words: string; onClose?: () => void }) => {
+		const open = () => expandedCommit() === at.id;
+		return (
+			<li class={["git-graph-item git-graph-own", { expanded: open() }]}>
+				<div class="git-graph-own-head">
+					<button type="button" class="git-graph-row" aria-expanded={open() ? "true" : "false"} title={`All that ${at.own.shortSha} has and ${at.own.since.name} does not, file by file`} onClick={() => setExpandedCommit(open() ? null : at.id)}>
+						<span class="git-graph-main">
+							<span class="git-graph-top">
+								<span class="git-graph-subj">{at.words}</span>
+							</span>
+							<span class="git-graph-meta">
+								<span class="git-graph-author">{`${at.own.many} ${at.own.many === 1 ? "commit" : "commits"}, ${at.own.files.length} ${at.own.files.length === 1 ? "file" : "files"}${at.onClose ? `, against ${at.own.since.name}` : ""}`}</span>
+							</span>
+						</span>
+					</button>
+					<Show when={at.onClose}>
+						<IconButton label="Put the branch away" title={`Put ${at.own.shortSha} away`} icon="close" onClick={() => at.onClose!()} />
+					</Show>
+				</div>
+				<Show when={open()}>
+					<ul class="git-commit-files git-graph-files">
+						<GraphFiles commit={at.own} />
+					</ul>
+				</Show>
+			</li>
+		);
+	};
+	const doForCommand = async (step: "commit" | "stage-all", root: string) => {
+		const repo = gitRepos()?.find((each) => canonical(each.root) === canonical(root));
+		const status = repo?.status ?? currentStatus();
+		if (step === "stage-all") {
+			const files = status ? unstagedOf(status) : [];
+			if (!files.length) return notify(staged().length ? "Everything that is changed is staged already." : "Nothing is changed.");
+			return stageAllFiles(files);
+		}
+		// As in VS Code, where a message is asked for when there is none yet. Here it has its place.
+		if (!messageForRepo(root).trim()) return typeMessageFor(root);
+		await (multiRepo() && repo ? makeForRepo(repo) : make());
+	};
+	doInPanel = doForCommand;
+	onCleanup(() => {
+		if (doInPanel === doForCommand) doInPanel = null;
+	});
 	const testHandle: MountedGitPanelForTest = {
 		collapsed,
 		setCollapsed: (next) => setCollapsed(next),
@@ -1478,7 +1573,7 @@ export function GitPanel() {
 		make,
 		stageAll,
 		moreMenuItems,
-		graph: () => ({ commits: (recentCommits() ?? []).map((c) => c.shortSha), older: olderCommits() }),
+		graph: () => ({ commits: (recentCommits() ?? []).map((c) => c.shortSha), older: olderCommits(), brought: [reviewedChanges(), ownChanges()].flatMap((own) => (own ? [`${own.shortSha} against ${own.since.name}: ${own.many}, ${own.files.length}`] : [])) }),
 		showOlderCommits,
 		ticketChips: visibleTicketChips,
 	};
@@ -1729,6 +1824,7 @@ export function GitPanel() {
 			)}
 		</Show>
 	);
+	/** One quiet line under the commit, where it is looked for: nothing is wrong, and nothing stands over the message (ADR 0108). */
 	const DocDriftAdvisory = () => (
 		<Show when={docDrift().total > 0}>
 			<div class="git-drift" role="region" aria-label="Documentation drift advisory">
@@ -1736,7 +1832,7 @@ export function GitPanel() {
 					type="button"
 					class="git-drift-toggle"
 					aria-expanded={driftOpen() ? "true" : "false"}
-					title="Non-blocking pre-commit checklist: governing docs, open ticket tasks/questions, plan specs, staged Markdown issues, registries, citations, and catalogs"
+					title="What may have to change along with what is staged: its plan, its spec, its ticket, links that lead nowhere. A commit does not wait for it."
 					onClick={() => setDriftOpen((v) => !v)}
 				>
 					<Icon name={driftOpen() ? "chevron-down" : "chevron-right"} class="twisty" />
@@ -1748,7 +1844,7 @@ export function GitPanel() {
 				<Show when={driftOpen()}>
 					<div class="git-drift-body">
 						<Show when={docDrift().governing.length > 0}>
-							<p class="git-drift-sub">Untouched governing docs</p>
+							<p class="git-drift-sub">Plans, specs and tickets not changed with it</p>
 							<ul class="git-drift-list">
 								<For each={docDrift().governing.slice(0, 8)}>
 									{(item) => (
@@ -2108,7 +2204,6 @@ export function GitPanel() {
 								</Show>
 								<Show when={isPrim()}>
 									<BranchMismatchBanner />
-									<DocDriftAdvisory />
 								</Show>
 								<Show when={!isRo()}>
 									<form class="git-commit" onSubmit={(e) => (e.preventDefault(), void makeForRepo(props.repo))}>
@@ -2171,6 +2266,9 @@ export function GitPanel() {
 											<span>{rBusy() ? "Committing…" : commitLabel(props.repo.root, rStagedTotal())}</span>
 										</button>
 									</form>
+								</Show>
+								<Show when={isPrim()}>
+									<DocDriftAdvisory />
 								</Show>
 								<Show when={rAbove()}>
 									<p class="hint warn git-above-note" role="status">
@@ -2446,7 +2544,6 @@ export function GitPanel() {
 					</div>
 				</div>
 				<BranchMismatchBanner />
-				<DocDriftAdvisory />
 				<Show when={!repoReadOnly()}>
 					<form class="git-commit" onSubmit={(e) => (e.preventDefault(), void make())}>
 						<AmendNote root={currentRepoRoot()} />
@@ -2510,6 +2607,7 @@ export function GitPanel() {
 						</button>
 					</form>
 				</Show>
+				<DocDriftAdvisory />
 				<Show when={above()}>
 					<p class="hint warn git-above-note" role="status">
 						{above()} more staged {above() === 1 ? "file is" : "files are"} above this folder in the repository, and not listed here. A commit takes {above() === 1 ? "it" : "them"} too.
@@ -2641,26 +2739,11 @@ export function GitPanel() {
 								}
 							>
 								<ul class="git-graph-list">
+									<Show when={reviewedChanges()}>
+										{(other) => <BroughtRow own={other()} id={REVIEWED} words={other().shortSha} onClose={() => setReviewed(null)} />}
+									</Show>
 									<Show when={ownChanges()}>
-										{(own) => (
-											<li class={["git-graph-item git-graph-own", { expanded: expandedCommit() === OWN }]}>
-												<button type="button" class="git-graph-row" aria-expanded={expandedCommit() === OWN ? "true" : "false"} title={`All that ${own().shortSha} has and ${own().since.name} does not, file by file`} onClick={() => setExpandedCommit(expandedCommit() === OWN ? null : OWN)}>
-													<span class="git-graph-main">
-														<span class="git-graph-top">
-															<span class="git-graph-subj">{own().shortSha === own().since.name.replace(/^[^/]*\//, "") ? `Not on ${own().since.name} yet` : `This branch against ${own().since.name}`}</span>
-														</span>
-														<span class="git-graph-meta">
-															<span class="git-graph-author">{`${own().many} commits, ${own().files.length} ${own().files.length === 1 ? "file" : "files"}`}</span>
-														</span>
-													</span>
-												</button>
-												<Show when={expandedCommit() === OWN}>
-													<ul class="git-commit-files git-graph-files">
-														<GraphFiles commit={own()} />
-													</ul>
-												</Show>
-											</li>
-										)}
+										{(own) => <BroughtRow own={own()} id={OWN} words={own().shortSha === own().since.name.replace(/^[^/]*\//, "") ? `Not on ${own().since.name} yet` : `This branch against ${own().since.name}`} />}
 									</Show>
 									<For each={recentCommits()}>
 										{(c, idx) => {

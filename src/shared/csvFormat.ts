@@ -205,15 +205,19 @@ export function effectiveCsvTableConfig(saved?: Partial<CsvTableConfig> | null):
 	return { badgeFormatting, rules };
 }
 
-/** Returns the active badge formatting rule for a CSV column header, or null if none applies. */
-export function ruleForColumn(config: CsvTableConfig, headerName: string): CsvBadgeRule | null {
+/**
+ * Whether a column that a rule names is the one with this header: "Status" is "status" in another table, but not where
+ * one table has them both (`headers`), as a microbiologist's has the limits "m" and "M".
+ */
+const namesColumn = (named: string, headerName: string, headers: readonly string[]): boolean => {
+	const [one, other] = [named.trim(), headerName.trim()];
+	return Boolean(other) && (one === other || (one.toLowerCase() === other.toLowerCase() && !headers.some((header) => header.trim() === one)));
+};
+
+/** Returns the active badge formatting rule for a CSV column header, or null if none applies. `headers` are all of the table's. */
+export function ruleForColumn(config: CsvTableConfig, headerName: string, headers: readonly string[] = []): CsvBadgeRule | null {
 	if (!config.badgeFormatting) return null;
-	const target = headerName.trim().toLowerCase();
-	if (!target) return null;
-	for (const rule of config.rules) {
-		if (rule.columns.some((c) => c.trim().toLowerCase() === target)) return rule;
-	}
-	return null;
+	return config.rules.find((rule) => rule.columns.some((column) => namesColumn(column, headerName, headers))) ?? null;
 }
 
 /** Resolves the visual badge tone for a cell value under `rule`, or null to render as plain text. */
@@ -298,13 +302,12 @@ export function suggestionsForColumn(rule: CsvBadgeRule | null, existingValues: 
 }
 
 /** Removes `headerName` from any matching badge rule (pruning rules left with no columns). */
-export function removeColumnFromRules(config: CsvTableConfig, headerName: string): CsvTableConfig {
-	const target = headerName.trim().toLowerCase();
+export function removeColumnFromRules(config: CsvTableConfig, headerName: string, headers: readonly string[] = []): CsvTableConfig {
 	const next = cloneCsvTableConfig(config);
 	next.rules = next.rules
 		.map((rule) => ({
 			...rule,
-			columns: rule.columns.filter((c) => c.trim().toLowerCase() !== target),
+			columns: rule.columns.filter((column) => !namesColumn(column, headerName, headers)),
 		}))
 		.filter((rule) => rule.columns.length > 0);
 	return next;
@@ -318,11 +321,11 @@ export function ensureRuleForColumn(
 	config: CsvTableConfig,
 	headerName: string,
 	sampleValues: readonly string[],
+	headers: readonly string[] = [],
 ): { config: CsvTableConfig; ruleIndex: number } {
 	const next = cloneCsvTableConfig(config);
 	next.badgeFormatting = true;
-	const target = headerName.trim().toLowerCase();
-	const existing = next.rules.findIndex((r) => r.columns.some((c) => c.trim().toLowerCase() === target));
+	const existing = next.rules.findIndex((rule) => rule.columns.some((column) => namesColumn(column, headerName, headers)));
 	if (existing >= 0) return { config: next, ruleIndex: existing };
 	const values: Record<string, BadgeTone> = {};
 	const seen = new Set<string>();
@@ -495,14 +498,11 @@ export function describeColumnFilter(header: string, filter: ColumnFilter, optio
 export const rowSaysGone = (header: readonly Cell[], cells: readonly Cell[]): boolean =>
 	header.some((head, at) => /^(?:change|action|status|state)$/i.test(head.text.trim()) && /^(?:deleted?|removed?|gone|dropped)$/i.test(cells[at]?.text.trim() ?? ""));
 
-/** Collects distinct non-empty values for all columns in `table` matching any name in `columns` (case-insensitive). */
+/** Collects distinct non-empty values for all columns in `table` that a name in `columns` stands for. */
 export function distinctTableValuesForColumns(table: Pick<Table, "header" | "rows">, columns: readonly string[]): string[] {
-	const wanted = new Set(columns.map((c) => c.trim().toLowerCase()).filter(Boolean));
-	if (!wanted.size) return [];
-	const indices: number[] = [];
-	table.header.forEach((cell, i) => {
-		if (wanted.has(cell.text.trim().toLowerCase())) indices.push(i);
-	});
+	const headers = table.header.map((cell) => cell.text);
+	const indices = headers.flatMap((header, i) => (columns.some((column) => namesColumn(column, header, headers)) ? [i] : []));
+	if (!indices.length) return [];
 	const seen = new Set<string>();
 	const out: string[] = [];
 	for (const row of table.rows) {

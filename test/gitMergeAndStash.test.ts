@@ -389,6 +389,51 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 		});
 	});
 
+	test("[REQ-25], [REQ-12] a branch that a remote has is merged, looked at and begun at from here, as it was last fetched", async () => {
+		await repository(async ({ git, sh, put, root }) => {
+			const there = mkdtempSync(join(tmpdir(), "ssl-there-"));
+			try {
+				sh("clone", "-q", "--bare", root, there);
+				sh("remote", "add", "origin", there);
+				sh("switch", "-qc", "labels");
+				put("src/Due.ssl", ":RETURN 2;\n");
+				sh("commit", "-qam", "two");
+				sh("push", "-q", "-u", "origin", "labels");
+				put("docs/a.md", "b\n");
+				sh("commit", "-qam", "three");
+				sh("push", "-q", "origin", "labels", "labels:PLR-760");
+				sh("reset", "-q", "--hard", "HEAD~1");
+				sh("switch", "-q", "main");
+				// The one of here is a commit behind, and the other is not here at all.
+				const found = (await git.branches())!;
+				expect(found.branches.map((each) => [each.name, each.behind])).toEqual([["main", undefined], ["labels", 1]]);
+				expect(found.remote.map((each) => each.name)).toEqual(["PLR-760"]);
+
+				const of = async (ref: string) => {
+					const own = await git.ownChanges(ref);
+					return own && [own.branch, own.base, own.commits, own.files.map((file) => file.path).sort().join(" ")];
+				};
+				expect(await of("labels")).toEqual(["labels", "main", 1, "src/Due.ssl"]);
+				expect(await of("refs/remotes/origin/labels")).toEqual(["origin/labels", "main", 2, "docs/a.md src/Due.ssl"]);
+				expect(await of("refs/remotes/origin/gone")).toBeNull();
+				expect(await of("main")).toBeNull();
+				expect((await git.commitsToPick("refs/remotes/origin/PLR-760")).map((each) => each.subject)).toEqual(["three", "two"]);
+
+				expect((await git.merge("refs/remotes/origin/gone")).message).toBe("There is no branch origin/gone here.");
+				// A branch of here that is called as the remote's one is not merged in its place.
+				sh("branch", "origin/PLR-760", "main");
+				expect((await git.merge("refs/remotes/origin/PLR-760", undefined, "commit")).message).toBe("Merged origin/PLR-760 into main: 2 commits.");
+				expect(sh("log", "-1", "--format=%s").trim()).toBe("Merge remote-tracking branch 'origin/PLR-760'");
+				expect(await of("refs/remotes/origin/labels")).toBeNull();
+
+				expect((await git.createBranch("again", undefined, "refs/remotes/origin/labels")).ok).toBe(true);
+				expect(sh("log", "-1", "--format=%s").trim()).toBe("three");
+			} finally {
+				rmSync(there, { recursive: true, force: true });
+			}
+		});
+	});
+
 	test("[REQ-25] a branch is merged and not the tag that is called the same", async () => {
 		await repository(async (at) => {
 			at.sh("tag", "rel");

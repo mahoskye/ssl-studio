@@ -287,6 +287,7 @@ ALTER TABLE ORDERS ADD (
 				exists: true,
 				title: "Orphan plan",
 			},
+			{ path: "/ws/design/Kept.plan.json", name: "Kept.plan.json", group: "plans", exists: true, tickets: ["T-1"] },
 		];
 		const findings = docChecks(files);
 		expect(findings.some((f) => f.text.includes("superseded by") && f.text.includes("0002-new"))).toBe(true);
