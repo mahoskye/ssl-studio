@@ -152,6 +152,7 @@ Append-only chronological log of changes from the initial brownfield specificati
 | `2026-12-25` | Panels' own keys | Went to the shell | Search, Explorer, Docs and the other panels open from the terminal by their keys. |
 
 ---
+| `2026-12-27` | App keys in a shell | Eight did nothing | The active ticket, settings, the right panel, save all and four more open from the terminal. |
 
 ## 6. Verification & Traceability
 

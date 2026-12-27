@@ -61,6 +61,16 @@ describe("Integrated Terminal — pure helpers, key guards, and 27-theme WCAG AA
 			"recent-tab",
 			// Sent to the shell, Ctrl+S held its output on Linux: what was typed after it ran unseen.
 			"save",
+			"save-as",
+			"save-all",
+			// A list, a panel or a window of the app's: what is typed next is meant for it. The ticket chosen with
+			// Ctrl+Alt+K went to the shell, and the one that was active before was closed instead.
+			"switch-active-ticket",
+			"open-active-ticket-side",
+			"toggle-right-panel",
+			"settings",
+			"new-window",
+			"blocks",
 			"zoom-in",
 			"zoom-out",
 			"zoom-reset",
