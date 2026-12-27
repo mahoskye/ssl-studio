@@ -87,6 +87,13 @@ describe("R9C CSS syntax, custom properties & --accent-fg contract", () => {
 		}
 	});
 
+	test("no style asks the app's outer parts what they hold, which restyles every label in the window at each letter", () => {
+		const outer = /(?:^|[\s,(>+~])(?:\*|html|body|main|aside|:root|#app|\.(?:app|center|editors|group|sidebar|rightbar|bottom|panel-body|editor-sheet|cm-editor|cm-content|monaco-editor))(?:[.:[][^\s>+~,{]*?)?:has\(/;
+		for (const rel of CSS_FILES)
+			for (const [at, line] of read(rel).split("\n").entries()) if (outer.test(line)) expect(`${rel}:${at + 1} ${line.trim()}`).toBe("a class on the element itself");
+		expect(outer.test(".app:not(:has(.rightbar)) .center {") && outer.test("  .editors.x:has(> .group) .tab {")).toBe(true);
+	});
+
 	test("every var(--...) across all 8 CSS files is defined in CSS or is a known inline runtime variable", () => {
 		// Element-scoped inline variables injected dynamically by TS views/decorations.
 		const RUNTIME_INLINE_VARS = new Set([

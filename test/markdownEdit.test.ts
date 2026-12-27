@@ -111,6 +111,8 @@ describe("bold and its like over more than one run of words", () => {
 		// Bold and italic are apart, and what is code or escaped is no mark.
 		expect([on("a ***b*** c", "a ***b*** c")[0], on("a ***b*** c", "a ***b*** c", "*")[0]]).toEqual(["**a *b* c**", "*a **b** c*"]);
 		expect([on("a `**x**` b", "a `**x**` b")[0], on("a \\*\\*x b", "a \\*\\*x b")[0], on("a `x` b", "a `x` b", "`")[0]]).toEqual(["**a `**x**` b**", "**a \\*\\*x b**", "`a x b`"]);
+		// The cells of a row are apart, also where a star stands in each.
+		expect([on("| 2*x | 3*y |", "x", "*")[0], on("| **a** | b |", "b")[0], on("> | a \\| **b** | c |", "a \\| **b**")[0]]).toEqual(["| 2**x* | 3*y |", "| **a** | **b** |", "> | **a \\| b** | c |"]);
 		// With the cursor in a word.
 		const at = "**foo bar**".indexOf("ar");
 		expect(apply("**foo bar**", toggleInlineWrap("**foo bar**", at, at, "**"))).toEqual({ text: "**foo** bar", sel: [9, 9] });

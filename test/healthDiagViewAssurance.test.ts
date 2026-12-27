@@ -854,6 +854,12 @@ describe("Health safe repair helpers, Problems scopedCounts/dedup, Outline colla
 		expect(scoped.active.errors).toBe(1);
 		expect(scoped.project.warnings).toBe(1);
 		expect(scoped.total.total).toBe(2);
+		// Every number and label asks for them: they are gathered once for a change, not once for each.
+		const gathered = collectMergedProblems();
+		expect(collectMergedProblems()).toBe(gathered);
+		publishFindings(otherModel as any, "starlims-lsp", []);
+		flush();
+		expect([collectMergedProblems() === gathered, counts().warnings]).toEqual([false, 0]);
 	});
 
 	test("Outline collapse keys scope per canonical file, applyOutlineCollapseAll toggles only active keys, and prefs persist [REQ-18] [KNOB-09] [KNOB-10] [KNOB-11]", () => {

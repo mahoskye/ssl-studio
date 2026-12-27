@@ -134,8 +134,15 @@ function markedSpans(text: string, marker: string): [number, number][] {
  */
 function remarked(text: string, a: number, b: number, marker: string, put?: boolean): (TextEditResult & { had: boolean }) | null {
 	const m = marker.length;
-	const from = text.lastIndexOf("\n", a - 1) + 1;
-	const to = text.indexOf("\n", b) < 0 ? text.length : text.indexOf("\n", b);
+	let from = text.lastIndexOf("\n", a - 1) + 1;
+	let to = text.indexOf("\n", b) < 0 ? text.length : text.indexOf("\n", b);
+	// In a table's row the cell is all there is: a star in the next one is not the other end of one in this.
+	if (/^(?:[ \t]*>)*[ \t]*\|/.test(text.slice(from, to)))
+		for (const { index } of text.slice(from, to).replace(/\\[^]/g, "  ").matchAll(/\|/g)) {
+			const line = text.lastIndexOf("\n", a - 1) + 1 + index;
+			if (line < a) from = line + 1;
+			else if (line >= b) to = Math.min(to, line);
+		}
 	// Up to the next words on both sides.
 	const [near, far] = [a - /[ \t]*$/.exec(text.slice(from, a))![0].length, b + /^[ \t]*/.exec(text.slice(b, to))![0].length];
 	const spans = markedSpans(text.slice(from, to), marker).map(([start, end]) => [start + from, end + from] as const).filter(([start, end]) => start <= far && end >= near);

@@ -8265,6 +8265,28 @@ export const breaks: readonly Break[] = [
 		test: "test/markdownEdit.test.ts",
 		name: "words of which some have the marks get one pair around all of them, and words within a pair lose it, as in a word processor",
 	},
+	{
+		task: "write",
+		what: "Every letter restyles every label in the window",
+		spec: "shell-chrome-menus-and-navigation",
+		id: "REQ-01",
+		file: "src/view/style.css",
+		find: ".editors.split .group.active .tab.active {",
+		replace: ".editors:has(> .group + .group) .group.active .tab.active {",
+		test: "test/r9cCssLayoutA11y.test.ts",
+		name: "no style asks the app's outer parts what they hold, which restyles every label in the window at each letter",
+	},
+	{
+		task: "write",
+		what: "All problems are gathered again for each number that shows them",
+		spec: "health-problems-and-output",
+		id: "REQ-08",
+		file: "src/view/panels/Problems.tsx",
+		find: "\treturn merged();",
+		replace: "\treturn gatherProblems();",
+		test: "test/healthDiagViewAssurance.test.ts",
+		name: "Problems problemPath, problemDedupKey, problemRowKey, counts & scopedCounts preserve untitled URIs and track active vs project [REQ-08] [REQ-09] [REQ-12] [CTR-08]",
+	},
 ];
 
 /** A file's text with the break in it. */

@@ -924,7 +924,7 @@ export function App() {
 					onReset={() => setState((s) => { s.settings.layout.leftWidth = Math.min(260, maxLeft()); })}
 				/>
 			</Show>
-			<main class="center" ref={centerEl}>
+			<main class={["center", { "at-the-edge": !(fit().right > 0 && state.workspace) }]} ref={centerEl}>
 				<Show when={setupBarVisible() && !state.info?.selftest}>
 					<div class="setup-bar" role="status">
 						<span>This folder is not set up as a project. Setting it up adds project settings and the files it has not yet, such as an AGENTS file; nothing is overwritten.</span>
@@ -937,7 +937,7 @@ export function App() {
 						</div>
 					</div>
 				</Show>
-				<div class={["editors", { "panel-maximized": layout().bottom && Boolean(state.workspace) && isBottomMaximized() }]}>
+				<div class={["editors", { split: state.centerView === "editors" && !review() && state.groups.length > 1, "panel-maximized": layout().bottom && Boolean(state.workspace) && isBottomMaximized() }]}>
 					<Show when={state.workspace} fallback={<Welcome />}>
 						<Show when={graphMounted() ? graphInstance() : 0} keyed>
 							<div
