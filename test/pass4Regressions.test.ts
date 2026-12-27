@@ -144,16 +144,15 @@ describe("M1 — code the server could not read is cut out of what is asked", ()
 
 	test("BlocksView gives each edit the raw lines as they stand after it (source only: the view is not mounted in a test)", () => {
 		const src = readSrc("src/view/blocks/BlocksView.tsx");
-		expect(src).toContain("const raw = rawSpans(tree.root, swapped).map((span) => spanAfterSwap(span, step.a, step.b));");
-		expect(src).toContain("await formatLines(swapped.start, swapped.end, raw);");
-		expect(src).toContain("const raw = rawSpans(tree.root, card).map((span) => ({ start: span.start + 1, end: span.end + 1 }));");
-		expect(src).toContain("await formatLines(card.start, card.end + 2, raw);");
+		expect(src).toContain("const raw = rawSpans(tree.root, swapped).map((span) => spanAfterSwap(span, way.a, way.b));");
+		// Only the card that was moved is formatted, and of a new region only its own two lines.
+		expect(src).toContain("if (autoFormat) await formatLines(own.start, own.end, raw);");
+		expect(src).toContain("await formatLines(card.start, card.end + 2, [{ start: card.start + 1, end: card.end + 1 }]);");
 		expect(src).toContain("...rawSpans(tree.root, { start: card.start - 1, end: card.start - 1 }),");
 		expect(src).toContain("...rawSpans(tree.root, { start: card.end + 1, end: card.end + 1 }).map(() => ({ start: card.start, end: card.start })),");
 		// The raw lines are taken from the tree before the text is changed: after it the tree's lines are no longer the text's.
 		for (const [first, then] of [
-			["const raw = rawSpans(tree.root, swapped)", 'replaceLines(swapped.start, swapped.end, swapped.lines.join("\\n"), false);'],
-			["const raw = rawSpans(tree.root, card)", "replaceLines(card.start, card.end, `/* region"],
+			["const raw = rawSpans(tree.root, swapped)", 'replaceLines(swapped.start, swapped.end, swapped.lines.join("\\n"), !autoFormat);'],
 			["...rawSpans(tree.root, { start: card.end + 1", "replaceLines(card.start, card.end, null, false);"],
 		] as const) {
 			expect(src.indexOf(first)).toBeGreaterThan(0);
@@ -182,7 +181,7 @@ describe("M1 — a statement typed anew keeps the depth it stood at", () => {
 	test("BlocksView puts what was typed in at that depth, and code the server could not read exactly as typed (source only)", () => {
 		const src = readSrc("src/view/blocks/BlocksView.tsx");
 		expect(src).toContain("const put = keepDepth(was, text);");
-		expect(src).toContain("replaceLines(n.start, n.end, put, false);");
+		expect(src).toContain("replaceLines(n.start, n.end, put, leaving);");
 		expect(src).toContain('if (n.kind === "raw") {\n\t\t\treplaceLines(n.start, n.end, text, true);');
 	});
 });
