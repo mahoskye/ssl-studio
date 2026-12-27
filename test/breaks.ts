@@ -10736,7 +10736,7 @@ export const breaks: readonly Break[] = [
 		id: "REQ-13",
 		file: "src/shared/workContext.ts",
 		find: "return (SAYS_WHAT_IT_DOES.has(reason) ||",
-		replace: "return tone !== \"off\";",
+		replace: "return (true ||",
 		test: "test/workingDay.test.ts",
 		name: "its plan, its spec and its open ticket are named, and not what was written of it for its day",
 	},
