@@ -2203,7 +2203,7 @@ export class Git {
 				if (!options.publish) {
 					const [there] = (await this.branchesElsewhere()).filter((each) => each.name === branch.name && (!followed || each.remote === followed));
 					const now = there ? `does not follow ${there.remote}/${there.name}, which is there already` : followed ? `follows ${followed}/${branch.merge}, not a branch of its own name` : "is not on a remote yet";
-					return { ok: false, stop: "publish", message: `The branch ${branch.name} ${now}.`, ...(there ? { there: true as const } : {}) };
+					return { ok: false, stop: "publish", message: `The branch ${branch.name} ${now}.`, ...(there ? { there: there.remote } : {}) };
 				}
 				if (options.remote && !remotes.includes(options.remote)) return { ok: false, message: `There is no remote named ${options.remote}.` };
 				remote = options.remote || followed || (remotes.length === 1 ? remotes[0]! : "");
@@ -2218,7 +2218,7 @@ export class Git {
 			if (ran.code !== 0) {
 				const behind = /\((non-fast-forward|fetch first)\)/.test(ran.err);
 				// It is to follow that one, and does so already where its commits have to be pulled first.
-				if (behind && publish) for (const [key, value] of [["remote", remote], ["merge", `refs/heads/${name}`]]) await this.run(["config", `branch.${branch.name}.${key}`, value!], { guard });
+				if (behind && publish && !(await this.follow(branch, remote, name, guard))) return { ok: false, message: `${remote} has a branch ${name} with commits you don't have, and this folder is set up to fetch other branches only.`, said: withoutSecrets(ran.err) };
 				if (behind) return { ok: false, stop: "behind", message: `${remote}/${name} has commits you don't have yet.`, said: withoutSecrets(ran.err) };
 				return this.failed("push", ran);
 			}
@@ -2226,6 +2226,17 @@ export class Git {
 			if (/Everything up-to-date/i.test(said)) return { ok: true, message: `Nothing to push: ${remote}/${name} has everything.`, idle: true, said };
 			return { ok: true, message: publish && !known ? `Pushed ${branch.name} to ${remote}. It follows ${remote}/${name} from now on.` : sending ? `Pushed ${commits(sending)} to ${remote}/${name}.` : `Pushed to ${remote}/${name}.`, said };
 		});
+	}
+
+	/** Has a branch follow the one called `name` on a remote. False, and all is as before, where a fetch does not bring that one here: a clone of a single branch. */
+	private async follow(branch: { name: string; remote: string; merge: string }, remote: string, name: string, guard?: () => void): Promise<boolean> {
+		const set = async (values: [string, string][]) => {
+			for (const [key, value] of values) await this.run(["config", ...(value ? [`branch.${branch.name}.${key}`, value] : ["--unset", `branch.${branch.name}.${key}`])], { guard });
+		};
+		await set([["remote", remote], ["merge", `refs/heads/${name}`]]);
+		if (text((await this.run(["for-each-ref", "--format=%(upstream)", `refs/heads/${branch.name}`])).out).trim()) return true;
+		await set([["remote", branch.remote], ["merge", branch.merge && `refs/heads/${branch.merge}`]]);
+		return false;
 	}
 
 	/** A commit's whole message. */

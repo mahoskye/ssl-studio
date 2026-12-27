@@ -981,6 +981,13 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				await gitRemoteForRepo("push", "/ws");
 				expect(steps).toEqual([["push", {}], ["push", { publish: true }], ["push", { publish: true, remote: "origin" }]]);
 
+				// Where one of them has it already the question names that one, and a yes goes there and asks no more.
+				steps.length = 0;
+				answers.push({ ok: false, stop: "publish", there: "fork", message: "The branch LIMS-1 does not follow fork/LIMS-1, which is there already." });
+				await gitRemoteForRepo("push", "/ws");
+				expect(asked.at(-1)).toBe("The branch LIMS-1 does not follow fork/LIMS-1, which is there already. Push to it, and follow it from now on?");
+				expect(steps).toEqual([["push", {}], ["push", { publish: true, remote: "fork" }]]);
+
 				// Behind: it offers the pull, and that stops again where both sides went on.
 				steps.length = 0;
 				answers.push({ ok: false, stop: "behind", message: "origin/LIMS-1 has commits you don't have yet." }, { ok: false, stop: "diverged", message: "Both went on." });

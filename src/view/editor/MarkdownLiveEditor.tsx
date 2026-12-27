@@ -2084,6 +2084,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 					],
 				}),
 			);
+			// Once: from here on the person's own cursor says where they are.
+			wentTo = null;
 			if (read) {
 				setTableHud(null);
 			} else {

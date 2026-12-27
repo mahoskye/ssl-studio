@@ -2174,6 +2174,8 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 		expect(live).toContain("if (isRead()) keyboardToReader(hostEl);\n\t\t\t\telse cmView?.focus();");
 		expect(live).toMatch(/const read = isRead\(\);[^;]*\n\s*hadKeyboard = [^;]*;\s*cursorAt = read \? undefined : untrack\(cursorFromRead\);\s*return read;/);
 		expect(live).toContain("if (hadKeyboard) queueMicrotask(() => (read ? keyboardToReader(hostEl) : cmView?.focus()));");
+		// The line of the last jump is taken once: a cursor that was moved since is where it was left.
+		expect(live).toMatch(/selection: \{ anchor: cursorAt \}[\s\S]{0,420}\n\t\t\twentTo = null;\n/);
 		expect(live).toMatch(/onMouseDown=\{\(e\) => \{[^{}]*if \(isRead\(\)\) queueMicrotask\(\(\) => \(!document\.activeElement \|\| document\.activeElement === document\.body\) && keyboardToReader\(hostEl\)\);/);
 		expect(readSrc("src/view/editor/EditorGroup.tsx")).toContain('else keyboardToReader(section?.querySelector<HTMLElement>(".cm-md-host"));');
 	});

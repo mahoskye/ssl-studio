@@ -3484,7 +3484,7 @@ export async function gitRemoteForRepo(step: RemoteStep, explicitRepoRoot?: stri
 		if (!res || isStale()) return;
 		if (res.stop === "publish") {
 			if ((await choose(`${res.message} ${res.there ? "Push to it, and follow it from now on" : "Push it as a new branch"}?`, ["Publish branch"])) !== "Publish branch") return;
-			options = { ...options, publish: true };
+			options = { ...options, publish: true, ...(res.there ? { remote: res.there } : {}) };
 		} else if (res.stop === "choose") {
 			const remote = await quickPick<string>({ title: "Publish the branch to", placeholder: "Choose a remote…", items: (res.remotes ?? []).map((name) => ({ label: name, value: name, icon: "repo" as const })) });
 			if (!remote) return;
