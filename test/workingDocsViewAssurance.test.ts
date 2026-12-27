@@ -1834,7 +1834,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 					const { when, children } = node.props ?? {};
 					go(when && typeof children === "function" ? children(() => when) : children);
 				};
-				setState((s) => void (s.groups = [{ tabs: [join(ROOT, "src/Rules.ssl")], active: join(ROOT, "src/Rules.ssl") }]));
+				setState((s) => void (s.groups = [{ tabs: [`${ROOT}/src/Rules.ssl`], active: `${ROOT}/src/Rules.ssl` }]));
 				flush();
 				g.__sslCaptureJsx = true;
 				try {
