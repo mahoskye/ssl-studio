@@ -122,6 +122,8 @@ export type TableWidgetHost = HTMLDivElement & BoxOwner & {
 	__liveMarkAll?: () => boolean;
 	/** Copies the cells that are marked. False when none is. */
 	__liveCopy?: () => boolean;
+	/** Copies the cells that are marked and empties them. False when none is, or nothing may be written. */
+	__liveCut?: () => boolean;
 	/** Writes the table afresh with its bars below one another. */
 	__liveFormat?: () => boolean;
 };

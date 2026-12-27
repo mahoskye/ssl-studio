@@ -607,6 +607,17 @@ export function tableCellTextEdit(raw: string, table: MarkdownTable, row: number
 	return { from: lineStart + cell.from, to: lineStart + cell.to, insert };
 }
 
+/** The edits that empty the cells of `range`, each in its own text of `raw` (see `tableCellTextEdit`), from the first on. */
+export function emptyCellsEdits(raw: string, table: MarkdownTable, range: TableCellRange): TableCellTextEdit[] {
+	const edits: TableCellTextEdit[] = [];
+	for (let row = range.minRow; row <= range.maxRow; row++)
+		for (let col = range.minCol; col <= range.maxCol; col++) {
+			const edit = tableCellTextEdit(raw, table, row, col, "");
+			if (edit) edits.push(edit);
+		}
+	return edits;
+}
+
 /** Lines the columns of the table up while keeping cursor in `(row, col)`. */
 export function formatTable(table: MarkdownTable, row: number, col: number): TableEdit {
 	return makeEdit(cloneTable(table), Math.max(0, row), col, false, formatTableLines(table));

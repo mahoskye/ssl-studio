@@ -10,6 +10,7 @@ import { whereBlocksWent } from "../../shared/blocksWent";
 import { behindMarks } from "../../shared/markdownText";
 import { BlockBox } from "./cmBlockBox";
 import { fromOutside, inTheTextField, keepDrawn } from "./cmBoxState";
+import { CARDS } from "./liveBridge";
 import { focusLiveWidgetAt, readOnlyModeFacet, type CalloutWidgetHost, type TableWidgetHost } from "./cmLiveShared";
 
 /** A drawn table or callout. */
@@ -92,13 +93,16 @@ export const goesOnIn = (now: BoxWidget, from: number): boolean => now.cameFrom 
 
 const onNothing = () => !document.activeElement || document.activeElement === document.body;
 
-/** Whether a table or a callout is drawn that the place is in, or at the beginning or the end of. */
-function inABox(state: EditorState, at: number, where: "in" | "begin" | "end" = "in"): boolean {
-	let found = false;
+/** Where the drawn table or callout stands that `fits`, of those at this place. */
+function boxAt(state: EditorState, at: number, fits: (from: number, to: number) => boolean): { from: number; to: number } | null {
+	let found: { from: number; to: number } | null = null;
 	for (const set of state.facet(EditorView.decorations))
-		if (typeof set !== "function") set.between(at, at, (from, to, { spec }) => void (found ||= isBox(innerOf(spec.widget)) && at <= to && (where === "in" ? from < at : at === (where === "begin" ? from : to))));
+		if (typeof set !== "function") set.between(at, at, (from, to, { spec }) => void (!found && isBox(innerOf(spec.widget)) && fits(from, to) && (found = { from, to })));
 	return found;
 }
+/** Whether a table or a callout is drawn that the place is in, or at the beginning or the end of. */
+const inABox = (state: EditorState, at: number, where: "in" | "begin" | "end" = "in"): boolean =>
+	Boolean(boxAt(state, at, (from, to) => at <= to && (where === "in" ? from < at : at === (where === "begin" ? from : to))));
 
 /** Where one goes on writing in a line that a table or a callout is left for: behind its marks, but not into another block. */
 export const writesFrom = (state: EditorState, line: Line): number => (inABox(state, line.from, "begin") ? line.from : line.from + behindMarks(line.text));
@@ -123,6 +127,30 @@ export const apartFromTheBox = EditorState.transactionFilter.of((tr) => {
 	return [tr, { changes: { from: line.from, insert: `${line.text.trimEnd()}\n` }, sequential: true }];
 });
 
+/**
+ * What is chosen in the text takes a drawn table or callout whole, or not at all. From a cell, which has the cursor with
+ * it, Shift and a click into the text took half of the table; and Shift+Right went into it letter by letter. Neither was
+ * to be seen, and Delete took it. What a search finds is chosen as it was found.
+ */
+export const boxesWhole = EditorState.transactionFilter.of((tr) => {
+	if (!tr.selection || tr.docChanged || tr.isUserEvent("select.search")) return tr;
+	const { main } = tr.startState.selection;
+	const inside = (at: number) => boxAt(tr.startState, at, (from, to) => from < at && at < to);
+	let whole = true;
+	const ranges = tr.selection.ranges.map((range) => {
+		const { anchor, head } = range;
+		const [begun, ends] = range.empty ? [null, null] : [inside(anchor), inside(head)];
+		if ((!begun && !ends) || (begun && ends && begun.from === ends.from)) return range;
+		whole = false;
+		const on = anchor < head;
+		// The end that moves comes out on the other side, also on its way back.
+		const back = ends && main.anchor === anchor && (on ? main.head >= ends.to : main.head <= ends.from);
+		const past = ends && (on === back ? ends.from : ends.to);
+		return EditorSelection.range(begun ? (on ? begun.from : begun.to) : anchor, past ?? head);
+	});
+	return whole ? tr : [tr, { selection: EditorSelection.create(ranges, tr.selection.mainIndex) }];
+});
+
 function folded(state: EditorState, at: number): boolean {
 	let found = false;
 	foldedRanges(state).between(at, at, () => void (found = true));
@@ -137,6 +165,8 @@ export const boxesFollowed = ViewPlugin.fromClass(
 	class {
 		/** Where the blocks went with the change that is being drawn, or null when nothing changes but what is in sight. */
 		private went: Map<Kind, Map<number, Went>> | null = null;
+		/** Whether anything was chosen when that was last shown. */
+		private shown = false;
 
 		constructor(readonly view: EditorView) {
 			view.contentDOM.addEventListener("focus", this.intoTheBox);
@@ -178,6 +208,24 @@ export const boxesFollowed = ViewPlugin.fromClass(
 
 		update({ state, startState }: ViewUpdate) {
 			this.went = state === startState ? null : (wentTo.get(state) ?? null);
+			this.showChosen(state);
+		}
+
+		/** Those that were only now drawn. */
+		docViewUpdate() {
+			this.showChosen(this.view.state);
+		}
+
+		/** A table or a callout within what is chosen looks it, as the text does: only the words on its buttons did. */
+		private showChosen(state: EditorState) {
+			const chosen = state.selection.ranges.filter((range) => !range.empty);
+			if (!chosen.length && !this.shown) return;
+			this.shown = chosen.length > 0;
+			for (const card of this.view.dom.querySelectorAll<Card>(CARDS)) {
+				const at = card.__liveFrom?.();
+				const box = at === undefined || !chosen.length ? null : boxAt(state, at, (from) => from === at);
+				card.dataset.chosen = String(Boolean(box && chosen.some(({ from, to }) => from <= box.from && box.to <= to)));
+			}
 		}
 
 		/** Opens the box that the cursor is in, when the keyboard comes to the text. The letters went in there out of sight. */

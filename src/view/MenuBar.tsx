@@ -485,7 +485,7 @@ export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, o
 				const readOnlyWhy = MUTATING_BOX_COMMANDS.has(inBox) ? boxCannotEdit(box) : "";
 				return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => void runInBox(box, inBox), why: readOnlyWhy || noPaste };
 			}
-			if (card && !worksFromAPageBox(entry.editor) && entry.editor !== "editor.action.selectAll" && !(entry.editor === "editor.action.clipboardCopyAction" && card.dataset.hasRange === "true"))
+			if (card && !worksFromAPageBox(entry.editor) && entry.editor !== "editor.action.selectAll" && !(card.dataset.hasRange === "true" && (entry.editor === "editor.action.clipboardCopyAction" || (entry.editor === "editor.action.clipboardCutAction" && !card.classList.contains("is-read")))))
 				return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => {}, why: NOT_FROM_A_BOX };
 			// With the keyboard in the Integrated Terminal (ADR 0032, I-2 Option A), route Copy/Paste/Find/Select All
 			// to the focused terminal and disable editor-only actions cleanly.

@@ -305,9 +305,10 @@ const selectedSearchSeed = (): string | undefined => {
 };
 /** Puts text on the clipboard: by the app's own way where there is one, by the web view's otherwise. */
 export async function copyText(text: string, said: string) {
-	const copied = (await backend.clipboard(text).catch(() => false)) || (await navigator.clipboard?.writeText(text).then(() => true, () => false));
+	const copied = Boolean((await backend.clipboard(text).catch(() => false)) || (await navigator.clipboard?.writeText(text).then(() => true, () => false)));
 	// What could not be copied is shown, so that it can be copied by hand.
 	notify(copied ? said : `Could not reach the clipboard. It was: ${text.length > 300 ? `${text.slice(0, 300)}…` : text}`, copied ? "info" : "error");
+	return copied;
 }
 
 /** A file's path, whole or from the project's folder, with the slashes the system writes; or its name alone. */

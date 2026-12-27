@@ -6,6 +6,7 @@ import { scanQuotePrefix } from "./codeTokens";
 import { headingAnchor } from "./docTables";
 import { bodyOffset, frontMatter, plainMarkdown } from "./frontMatter";
 import { isFenceClose, matchFenceOpen, stripFencedBlocks, type FenceOpener } from "./markdownFences";
+import { wordRuns } from "./markdownWords";
 import { tasks } from "./tasks";
 
 export type TextEditResult = {
@@ -43,21 +44,9 @@ function hasClosingMarkerInside(inner: string, marker: string): boolean {
 	return inner.includes(marker);
 }
 
-/**
- * Toggles an inline Markdown marker (`**`, `*`, `~~`, `` ` ``, `==`) around the
- * selection, matching Obsidian's behavior:
- * - If the selection (or the characters immediately flanking it) is already wrapped
- *   in `marker`, removes the markers and keeps the inner text selected.
- * - If the selection is empty and the cursor sits inside a word, toggles wrapping
- *   around that word.
- * - If the selection is empty on whitespace/punctuation, inserts `marker + marker`
- *   with the cursor centered between them.
- */
-export function toggleInlineWrap(text: string, from: number, to: number, marker: string): TextEditResult {
+/** The edit that takes `marker` from the words between two places, or null where it is not around them. */
+function withoutMarker(text: string, a: number, b: number, marker: string): TextEditResult | null {
 	const m = marker.length;
-	const a = Math.min(from, to);
-	const b = Math.max(from, to);
-
 	// 1. Selected text itself starts and ends with marker (e.g. user selected `**word**` or `***word***`).
 	if (b - a >= m * 2 && text.slice(a, a + m) === marker && text.slice(b - m, b) === marker) {
 		const selected = text.slice(a, b);
@@ -81,8 +70,54 @@ export function toggleInlineWrap(text: string, from: number, to: number, marker:
 	if (before === marker && after === marker && !extraStar && !hasClosingMarkerInside(text.slice(a, b), marker)) {
 		return { changeFrom: a - m, changeTo: b + m, insert: text.slice(a, b), selFrom: a - m, selTo: b - m };
 	}
+	return null;
+}
 
-	// 3. Non-empty selection: trim leading/trailing spaces outside the markers (just like Obsidian).
+/**
+ * Toggles an inline Markdown marker (`**`, `*`, `~~`, `` ` ``, `==`) around the
+ * selection, matching Obsidian's behavior:
+ * - If the selection (or the characters immediately flanking it) is already wrapped
+ *   in `marker`, removes the markers and keeps the inner text selected.
+ * - If the selection is empty and the cursor sits inside a word, toggles wrapping
+ *   around that word.
+ * - If the selection is empty on whitespace/punctuation, inserts `marker + marker`
+ *   with the cursor centered between them.
+ * - If the selection has several runs of words (`wordRuns`: paragraphs, items, cells), each
+ *   gets its own markers, or loses them when all have them. One pair around all of them is
+ *   no bold for Markdown, and behind a table's row it is one more cell.
+ */
+export function toggleInlineWrap(text: string, from: number, to: number, marker: string): TextEditResult {
+	const m = marker.length;
+	const a = Math.min(from, to);
+	const b = Math.max(from, to);
+	const plain = withoutMarker(text, a, b, marker);
+	if (plain) return plain;
+
+	const runs = b > a ? wordRuns(text, a, b) : [];
+	if (runs.length === 1 && !text.slice(a, b).trimEnd().includes("\n")) {
+		// Behind the sign of an item, a quote or a heading, and before the end of the line.
+		const [start, end] = runs[0]!;
+		return withoutMarker(text, start, end, marker) ?? { changeFrom: start, changeTo: end, insert: `${marker}${text.slice(start, end)}${marker}`, selFrom: start + m, selTo: end + m };
+	}
+	if (runs.length) {
+		const marked = runs.map(([start, end]) => withoutMarker(text, start, end, marker));
+		const off = marked.every(Boolean);
+		let [out, at, begin] = ["", -1, a];
+		for (const [i, [start, end]] of runs.entries()) {
+			const has = marked[i];
+			const [first, last] = has ? [has.changeFrom, has.changeTo] : [start, end];
+			if (at < 0) begin = Math.min(a, first);
+			out += text.slice(at < 0 ? begin : at, first);
+			out += has ? (off ? has.insert : text.slice(first, last)) : `${marker}${text.slice(start, end)}${marker}`;
+			at = last;
+		}
+		const done = Math.max(b, at);
+		out += text.slice(at, done);
+		// All of it stays chosen, with its marks: a table in it is chosen whole or not at all.
+		return { changeFrom: begin, changeTo: done, insert: out, selFrom: begin, selTo: begin + out.length };
+	}
+
+	// 3. Non-empty selection without words of its own (code): trim leading/trailing spaces outside the markers.
 	if (b > a) {
 		const selected = text.slice(a, b);
 		const lead = /^[ \t]*/.exec(selected)![0];

@@ -63,6 +63,32 @@ describe("Obsidian inline wrap toggling", () => {
 	});
 });
 
+describe("bold and its like over more than one run of words", () => {
+	const twice = (text: string, from = 0, to = text.length, marker = "**") => {
+		const once = apply(text, toggleInlineWrap(text, from, to, marker));
+		return [once.text, apply(once.text, toggleInlineWrap(once.text, ...once.sel, marker)).text, once.text.slice(...once.sel)];
+	};
+	test("each paragraph, item, heading and cell that is chosen gets marks of its own, and loses them again", () => {
+		const doc = [
+			"---", "title: x", "---", "one", "two", "", "- item", "- [ ] task", "", "> [!note] When", "> text", "", "## Head", "---", "",
+			"| A | B |", "| --- | --- |", "| x |  |", "", "```sql", "select 1", "```", "[^1]: a note", "",
+		].join("\n");
+		const bold = [
+			"---", "title: x", "---", "**one", "two**", "", "- **item**", "- [ ] **task**", "", "> [!note] When", "> **text**", "", "## **Head**", "---", "",
+			"| **A** | **B** |", "| --- | --- |", "| **x** |  |", "", "```sql", "select 1", "```", "[^1]: **a note**", "",
+		].join("\n");
+		// All of it stays chosen: a drawn table in it is chosen whole, or not at all.
+		expect(twice(doc)).toEqual([bold, doc, bold]);
+		// From the middle of one paragraph to the middle of the next, and one that has them already.
+		expect(twice("one two\n\nthree four", 4, 14)).toEqual(["one **two**\n\n**three** four", "one two\n\nthree four", "**two**\n\n**three**"]);
+		expect(twice("**a**\n\nb")[0]).toBe("**a**\n\n**b**");
+		expect(twice("*a*\n\n*b*", 0, 8, "*")[0]).toBe("a\n\nb");
+		// One line with its sign, or with its end: the words are what is chosen.
+		for (const line of ["- item", "word\n", "## item"]) expect(twice(line)).toEqual([line.replace(/item|word/, "**$&**"), line, line.trim().replace(/^\W+/, "")]);
+		expect(twice("```\nx y\n```", 4, 7)[0]).toBe("```\n**x y**\n```");
+	});
+});
+
 describe("Obsidian checkbox cycling (Ctrl+L)", () => {
 	test("cycles plain text -> unchecked -> checked -> unchecked and converts bullets", () => {
 		expect(toggleCheckboxLine("Write spec")).toBe("- [ ] Write spec");

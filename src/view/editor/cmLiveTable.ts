@@ -34,6 +34,7 @@ import {
 	setTableAlignment,
 	sortTableByColumn,
 	stepTableCell,
+	emptyCellsEdits,
 	tableCellTextEdit,
 	updateTableCell,
 	type MarkdownTable,
@@ -81,9 +82,11 @@ export { normalizeTableRange, serializeTableToCsv, serializeTableToTsv, type Tab
 
 /**
  * Parses clipboard TSV text (e.g. from Excel / Google Sheets / TableView) into a 2D cell matrix.
- * Returns null for single-cell text or plain multi-line prose without tabs.
+ * Returns null for single-cell text or plain multi-line prose without tabs. For cells that are marked (`column`) lines
+ * alone are cells below one another: so does a spreadsheet copy a column.
  */
-export function parseTsvGrid(raw: string): string[][] | null {
+export function parseTsvGrid(raw: string, column = false): string[][] | null {
+	if (column && /^[^\t]*\n/.test(raw) && !raw.includes("\t")) return raw.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n").map((line) => [line]);
 	if (!raw || !raw.includes("\t")) return null;
 	const normalized = raw.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
 	if (!normalized || !normalized.includes("\t")) return null;
@@ -102,8 +105,9 @@ export function mergeTsvIntoTable(
 	startRow: number,
 	startCol: number,
 	raw: string,
+	column = false,
 ): TableEdit | null {
-	const grid = parseTsvGrid(raw);
+	const grid = parseTsvGrid(raw, column);
 	if (!grid) return null;
 	const safeRow = Math.max(0, startRow);
 	const safeCol = Math.max(0, startCol);
@@ -179,6 +183,8 @@ type TableController = {
 	/** Tells the open box which cell it is in now. */
 	boxIsAt: ((row: number, col: number) => void) | null;
 	rangeAnchor: { row: number; col: number } | null;
+	/** Until when a paste is one onto cells that were marked, and not into the text of the one that is open. */
+	ontoMarkedUntil: number;
 	selectedRange: TableCellRange | null;
 	sortState: { col: number; dir: "asc" | "desc" } | null;
 	switchingCells: boolean;
@@ -388,6 +394,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			outside: false,
 			boxIsAt: null,
 			rangeAnchor: null,
+			ontoMarkedUntil: 0,
 			selectedRange: null,
 			sortState: null,
 			switchingCells: false,
@@ -416,17 +423,18 @@ export class TableWidget extends WidgetType implements BoxWidget {
 
 		const copyDelimited = async (format: "tsv" | "csv", range?: TableCellRange | null) => {
 			const t = latestTable();
-			if (!t) return;
+			if (!t) return false;
 			const payload = format === "tsv" ? serializeTableToTsv(t, range) : serializeTableToCsv(t, range);
 			const scope = range ? "selected cells" : "table";
 			const label = `Copied ${scope} as ${format.toUpperCase()}.`;
 			try {
 				const { copyText } = await import("../commands");
-				await copyText(payload, label);
+				return await copyText(payload, label);
 			} catch {
 				const ok = await navigator.clipboard?.writeText(payload).then(() => true, () => false);
 				if (ok) notify(label);
 				else notify("Could not reach the clipboard.", "error");
+				return Boolean(ok);
 			}
 		};
 
@@ -1019,7 +1027,8 @@ export class TableWidget extends WidgetType implements BoxWidget {
 					// 1. Multi-row or multi-column TSV paste expands across cells starting at (row, col), auto-growing rows/columns.
 					const latestUpd = updateTableCell(ctrl.table, clampedRow, clampedCol, ta.value);
 					const latestTbl = parseTableRaw(latestUpd.text) ?? ctrl.table;
-					const merged = mergeTsvIntoTable(latestTbl, clampedRow, clampedCol, raw);
+					const merged = mergeTsvIntoTable(latestTbl, clampedRow, clampedCol, raw, performance.now() < ctrl.ontoMarkedUntil);
+					ctrl.ontoMarkedUntil = 0;
 					if (merged) {
 						e.preventDefault();
 						completer.close();
@@ -1452,6 +1461,30 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			return true;
 		};
 
+		/** Empties the cells that are marked, and they stay marked. Each is a change of its own text, as when it is written in. */
+		const emptyMarked = () => {
+			const range = ctrl.selectedRange;
+			if (!ctrl.table || !range || ctrl.readMode) return;
+			if (ctrl.view.state.sliceDoc(ctrl.from, ctrl.to) !== ctrl.raw) return notify(NOT_WRITTEN, "error");
+			const changes = emptyCellsEdits(ctrl.raw, ctrl.table, range).map(({ from, to, insert }) => ({ from: ctrl.from + from, to: ctrl.from + to, insert }));
+			if (!changes.length) return;
+			ctrl.selfDispatching = true;
+			try {
+				ctrl.view.dispatch({ changes, userEvent: "delete.table" });
+			} finally {
+				ctrl.selfDispatching = false;
+			}
+			applyRangeClasses();
+		};
+
+		root.__liveCut = () => {
+			const range = ctrl.selectedRange;
+			if (!range || ctrl.readMode) return false;
+			// What did not get to the clipboard is not taken away, nor are other cells than were copied.
+			void copyDelimited("tsv", range).then((copied) => copied && ctrl.selectedRange === range && emptyMarked());
+			return true;
+		};
+
 		root.__liveFormat = () => {
 			const latest = latestTable();
 			if (!latest || ctrl.readMode) return false;
@@ -1483,13 +1516,34 @@ export class TableWidget extends WidgetType implements BoxWidget {
 		});
 
 		root.addEventListener("keydown", (e) => {
-			if (!ctrl.selectedRange || !ctrl.table) return;
 			if (document.activeElement?.closest(".cm-tbl-cell-input")) return;
+			// With the keyboard on the table itself, after a click beside its cells or with some marked.
+			if (e.target === root && (e.ctrlKey || e.metaKey) && !e.altKey && /^[zy]$/i.test(e.key)) {
+				e.preventDefault();
+				e.stopPropagation();
+				return runHistory(ctrl.view, e.shiftKey || e.key.toLowerCase() === "y" ? "redo" : "undo");
+			}
+			if (!ctrl.selectedRange || !ctrl.table) return;
 			if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "c") {
 				e.preventDefault();
 				e.stopPropagation();
 				void copyDelimited("tsv", ctrl.selectedRange);
 				return;
+			}
+			const chord = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey ? e.key.toLowerCase() : "";
+			const plain = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+			// As in a spreadsheet: they are emptied, cut, pasted over from the first one on, or the first one is written in.
+			if (!ctrl.readMode && ((plain && /^(?:Delete|Backspace|Enter)$/.test(e.key)) || chord === "x" || chord === "v")) {
+				e.stopPropagation();
+				// The browser pastes into the box that has the keyboard by then.
+				if (chord !== "v") e.preventDefault();
+				if (chord === "x") return void root.__liveCut!();
+				if (chord !== "v" && e.key !== "Enter") return emptyMarked();
+				const { minRow, minCol } = ctrl.selectedRange;
+				if (chord === "v") ctrl.ontoMarkedUntil = performance.now() + 400;
+				ctrl.selectedRange = null;
+				applyRangeClasses();
+				return ctrl.openCell(minRow, minCol, { select: true });
 			}
 			if (e.key === "Escape") {
 				e.preventDefault();

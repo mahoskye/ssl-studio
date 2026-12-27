@@ -3165,6 +3165,28 @@
 	line-height: 1;
 }
 
+/* A table or a callout that is chosen with the text around it: the colour of the text's selection over all of it, and none
+   of its own under the words of its buttons. The text's own colour, which runs on behind a table, does not show through. */
+.cm-editor .cm-content [data-chosen="true"] {
+	position: relative;
+}
+
+.cm-editor .cm-content .cm-md-table-card[data-chosen="true"] {
+	background: var(--editor-bg, var(--bg));
+}
+
+.cm-editor .cm-content [data-chosen="true"]::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	background: color-mix(in srgb, var(--editor-accent, var(--accent)) 24%, transparent);
+	pointer-events: none;
+}
+
+.cm-editor .cm-content [data-chosen="true"] ::selection {
+	background-color: transparent;
+}
+
 /* Shift+Click rectangular cell range selection highlight */
 .cm-md-table-wrap th.is-range-selected,
 .cm-md-table-wrap td.is-range-selected {

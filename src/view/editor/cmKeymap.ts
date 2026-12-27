@@ -33,7 +33,7 @@ import {
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { alongWithTheBox, apartFromTheBox, boxesFollowed } from "./cmFollowBoxes";
+import { alongWithTheBox, apartFromTheBox, boxesFollowed, boxesWhole } from "./cmFollowBoxes";
 import { fromOutside, inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
 import { cmFindPanel, openFind } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
@@ -258,6 +258,7 @@ export const cmSearchTop: Extension = [
 	findEndsInTheCell,
 	boxesFollowed,
 	apartFromTheBox,
+	boxesWhole,
 	// The box of a table's cell, or of a callout, keeps every key to itself. A find ends in a cell, and the next one
 	// could not be begun there: what was typed to be looked for replaced what the cell said.
 	boxKeys,
@@ -1467,8 +1468,9 @@ export function runCmAction(view: EditorView, id: string): boolean {
 	if (listed && FINDING.has(id)) return fromTheBox(view, listed, OPENS_THE_BAR.has(id));
 	const card = cardOf(view);
 	if (card && !worksFromAPageBox(id)) {
-		// Cells that are marked are copied as Ctrl+C copies them, and a table can be formatted from any of its cells.
+		// Cells that are marked are copied and cut as Ctrl+C and Ctrl+X do it, and a table can be formatted from any of its cells.
 		if (id === "editor.action.clipboardCopyAction" && card.__liveCopy?.()) return true;
+		if (id === "editor.action.clipboardCutAction" && card.__liveCut?.()) return true;
 		if (id === "editor.action.selectAll" && !boxInUse()) return chooseAroundTheTable(view);
 		if (id === "md-table-format" && card.__liveFormat?.()) return true;
 		return !keptInABox(view);

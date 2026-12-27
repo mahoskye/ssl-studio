@@ -4843,6 +4843,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 				if (tr.effects.some((effect: any) => effect.is(toSight))) scrolled = false;
 				away?.update({ view, startState: tr.startState, state: tr.state, transactions: [tr], docChanged: tr.docChanged });
 				draw();
+				away?.docViewUpdate();
 				if (searchPanelOpen(view.state) && !bar) {
 					bar = cmFindPanel(view);
 					root.append(bar.dom);
@@ -5139,15 +5140,21 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		findNext(it.view);
 		expect(it.cards()).toBe(0);
 		// One that is no callout any more is not remembered for the one that is written in its place.
-		const gone = await page("> [!note] When\n> text\n\nafter");
+		const gone = await page(`> [!note] When\n> text\n\n${TABLE}\n\nafter`);
 		await gone.key("Ctrl+F");
 		gone.look("tip");
 		await gone.open(12);
+		await gone.type("tip");
 		gone.view.contentDOM.focus();
-		gone.view.dispatch({ changes: [{ from: 0, to: 2 }, { from: 15, to: 17 }], selection: { anchor: 0 } });
-		expect([gone.text(), gone.cards()]).toEqual(["[!note] When\ntext\n\nafter", 0]);
+		expect(gone.cards()).toBe(2);
+		gone.view.dispatch({ changes: { from: 0, to: 2 }, selection: { anchor: 0 } });
+		expect([gone.text().slice(0, 10), gone.cards()]).toEqual(["[!note] Wh", 1]);
 		await gone.type("> ");
-		expect(gone.cards()).toBe(0);
+		expect(gone.cards()).toBe(1);
+		// Nor when the keyboard goes on from there into the table: the new one has a match in it to be seen.
+		await gone.open(gone.text().indexOf("due"));
+		await gone.type("x");
+		expect([gone.text().slice(0, 9), gone.cards()]).toEqual(["> [!note]", 1]);
 		// The keyboard comes to a cell with nothing else happening, and the first letter makes the word that is sought.
 		const first = await page("| A |\n| --- |\n| du |\n\nafter");
 		await first.key("Ctrl+F");
@@ -5770,6 +5777,122 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			if (plain) Object.defineProperty(navigator, "clipboard", plain);
 			else delete (navigator as any).clipboard;
 		}
+	});
+
+	test("cells that are marked are emptied, cut, pasted over and opened, as in a spreadsheet", async () => {
+		const { emptyCellsEdits, parseTableRaw } = await import("../src/shared/markdownTables");
+		const emptied = (raw: string, [minRow, maxRow, minCol, maxCol]: readonly [number, number, number, number]) =>
+			emptyCellsEdits(raw, parseTableRaw(raw)!, { minRow, maxRow, minCol, maxCol }).reduceRight((text, { from, to, insert }) => text.slice(0, from) + insert + text.slice(to), raw);
+		const doc = "| A | B |\n| --- | --- |\n| x | red |\n| y | a \\| b | more |\n| z |";
+		expect(emptied(doc, [1, 3, 1, 1])).toBe("| A | B |\n| --- | --- |\n| x |  |\n| y |  | more |\n| z |");
+		// A row without bars around it keeps its cells apart, and it is a table still.
+		const bare = emptied("A | B\n--- | ---\nx | y\nz | w", [1, 1, 0, 1]);
+		expect([bare.split("\n").length, parseTableRaw(bare)!.rows]).toEqual([4, [["A", "B"], ["", ""], ["z", "w"]]]);
+
+		const { runCmAction } = await import("../src/view/editor/cmKeymap");
+		const copied: string[] = [];
+		let refuses = false;
+		const plain = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+		Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => (refuses ? Promise.reject(new Error("no")) : void copied.push(text)) } });
+		const whole = `${T1}\n\nafter`;
+		const marked = async () => {
+			const it = await page(whole);
+			it.card().__liveTableFocus(0, { held: { on: "cells", range: { minRow: 1, maxRow: 2, minCol: 1, maxCol: 1 } } });
+			const key = async (name: string, more = {}) => {
+				const e = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: name, ...more });
+				it.card().dispatchEvent(e);
+				await settled();
+				return e.defaultPrevented;
+			};
+			return { it, key, marks: () => it.card().dataset.hasRange };
+		};
+		const empty = whole.replace("| two |", "|  |").replace("| red |", "|  |");
+		const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise((next) => setTimeout(next, 5)); };
+		try {
+			for (const name of ["Delete", "Backspace"]) {
+				const { it, key, marks } = await marked();
+				expect([await key(name), it.text(), marks(), it.where().startsWith("card")]).toEqual([true, empty, "true", true]);
+				// One step takes all of it back, and once more it is empty: the keyboard is on the table for both.
+				expect([await key("z", { ctrlKey: true }), it.text(), marks()]).toEqual([true, whole, "true"]);
+				expect([await key("y", { ctrlKey: true }), it.text()]).toEqual([true, empty]);
+				expect([await key("Z", { ctrlKey: true, shiftKey: true }), it.text()]).toEqual([true, empty]);
+				await key("z", { ctrlKey: true });
+				expect([await key(name, { shiftKey: true }), it.text()]).toEqual([false, whole]);
+			}
+			// By the key and by the menu: copied first, and left where the clipboard does not take them.
+			for (const cut of [(at: any) => at.key("x", { ctrlKey: true }), (at: any) => runCmAction(at.it.view, "editor.action.clipboardCutAction")]) {
+				copied.length = 0;
+				const at = await marked();
+				await cut(at);
+				await until(() => at.it.text() !== whole);
+				expect([copied, at.it.text()]).toEqual([["two\nred"], empty]);
+				refuses = true;
+				const kept = await marked();
+				await cut(kept);
+				await new Promise((next) => setTimeout(next, 40));
+				expect(kept.it.text()).toBe(whole);
+				refuses = false;
+			}
+			const { it, key, marks } = await marked();
+			// Enter writes in the first one, and what is pasted begins there.
+			expect([await key("Enter"), it.where(), marks()]).toEqual([true, "tbl-cell 0: two", "false"]);
+			const other = await marked();
+			expect([await other.key("v", { ctrlKey: true }), other.it.where()]).toEqual([false, "tbl-cell 0: two"]);
+			// A column, as a spreadsheet copies it, goes into the cells below one another. In a cell that is open it is one text.
+			const paste = (at: any, words: string) => {
+				const e = Object.assign(new Event("paste", { bubbles: true, cancelable: true }), { clipboardData: { getData: () => words } });
+				at.box().dispatchEvent(e);
+				return e.defaultPrevented;
+			};
+			expect([paste(other.it, "10\r\n20\r\n"), other.it.text()]).toEqual([true, whole.replace("| two |", "| 10 |").replace("| red |", "| 20 |")]);
+			expect(paste(it, "10\n20")).toBe(false);
+		} finally {
+			if (plain) Object.defineProperty(navigator, "clipboard", plain);
+			else delete (navigator as any).clipboard;
+		}
+	});
+
+	test("what is chosen in the text takes a table or a callout whole, and it looks chosen", async () => {
+		const doc = `one\n\n${TABLE}\n\ntwo\n\n> [!note] When\n> text\n\nlast`;
+		const [table, callout] = [[doc.indexOf("|"), doc.indexOf("\n\ntwo")], [doc.indexOf(">"), doc.indexOf("\n\nlast")]] as const;
+		const it = await page(doc);
+		const chosen = () => [it.view.state.selection.main.anchor, it.view.state.selection.main.head];
+		const shown = () => [...it.view.dom.querySelectorAll(".cm-md-table-card, .cm-md-callout")].map((card: any) => card.dataset.chosen === "true");
+		const choose = (anchor: number, head: number, userEvent = "select.pointer") => it.view.dispatch({ selection: { anchor, head }, userEvent });
+		// From a cell and from a callout, which have the cursor with them, to the text above and below.
+		for (const [[from, to], beyond] of [[table, doc.length - 1], [callout, doc.length - 1]] as const) {
+			await it.open(from + 3);
+			expect(chosen()[0]).toBeGreaterThan(from);
+			choose(from + 3, 1);
+			expect(chosen()).toEqual([to, 1]);
+			choose(from + 3, beyond);
+			expect(chosen()).toEqual([from, beyond]);
+		}
+		expect(shown()).toEqual([false, true]);
+		choose(1, doc.length - 1);
+		expect(shown()).toEqual([true, true]);
+		// From one of them into the other.
+		choose(table[0] + 3, callout[0] + 3);
+		expect(chosen()).toEqual([table[0], callout[1]]);
+		// Letter by letter: over it with the first one, and back again with the next, from either side.
+		for (const [begin, edge, past, step] of [[1, table[0], table[1], 1], [doc.length, table[1], table[0], -1]] as const) {
+			choose(begin, edge, "select");
+			choose(begin, edge + step, "select");
+			expect(chosen()).toEqual([begin, past]);
+			choose(begin, past - step, "select");
+			expect(chosen()).toEqual([begin, edge]);
+		}
+		// A cursor in one, words in one cell, and what a search found are as they were asked for.
+		for (const [anchor, head, event] of [[table[0] + 3, table[0] + 3, "select"], [table[0] + 2, table[0] + 4, "select"], [1, table[0] + 3, "select.search"]] as const) {
+			choose(anchor, head, event);
+			expect(chosen()).toEqual([anchor, head]);
+		}
+		choose(0, 0);
+		expect(shown()).toEqual([false, false]);
+		// Taken out with the text around it, and nothing of it stays.
+		choose(table[0] + 3, 1);
+		it.view.dispatch(it.view.state.replaceSelection(""));
+		expect(it.text()).toBe("o\n\ntwo\n\n> [!note] When\n> text\n\nlast");
 	});
 
 	test("a change to the text above a table and below it leaves its cell as it is", async () => {
