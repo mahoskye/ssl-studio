@@ -5657,6 +5657,13 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		await goes(typed, "before\n\n/table\n\nlast");
 		expect(typed.where()).toBe(`text ${"before\n\n/table".length}: `);
 
+		// A cursor that a command puts into a block opens that there, with the keyboard in the text.
+		const put = await page(`before\n\n${T1}\n\nlast`);
+		put.view.focus();
+		put.view.dispatch({ selection: { anchor: put.text().indexOf("red") + 1 } });
+		await settled();
+		expect([put.where(), put.box()?.value]).toEqual(["tbl-cell 1: ", "red"]);
+
 		// With the keyboard in the text, at the very end of a block too.
 		for (const block of [T1, C1]) {
 			const it = await page(`before\n\n${block}\n\nlast`);

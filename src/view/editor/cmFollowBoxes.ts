@@ -349,8 +349,6 @@ export const boxesFollowed = ViewPlugin.fromClass(
 	class {
 		/** Where the blocks went with the change that is being drawn, or null when nothing changes but what is in sight. */
 		private went: Map<Kind, Map<number, Went>> | null = null;
-		/** Whether the last change was made elsewhere. */
-		private outside = false;
 		/** Whether what is chosen was found: it stays chosen where it is, also in what no box holds. */
 		private found = false;
 		/** Whether what is being drawn was undone or done again. */
@@ -382,33 +380,30 @@ export const boxesFollowed = ViewPlugin.fromClass(
 			const from = card.__liveFrom!();
 			const held = card.__liveHeld?.() ?? null;
 			const { to, leftAt } = this.went ? (this.went.get(kind)?.get(from) ?? { to: null, leftAt: from }) : { to: from, leftAt: from };
-			const { outside } = this;
 			// Until then the page is in the middle of being drawn.
 			queueMicrotask(() => {
 				const { view } = this;
 				if (!view.dom.isConnected || card.isConnected || !onNothing()) return;
-				if (to === null) return this.gone(leftAt, outside);
+				if (to === null) return this.gone(leftAt);
 				// The fold has the cursor at the end of its heading.
 				if (folded(view.state, to)) return view.focus();
 				// It was drawn afresh, or stands out of sight now: with the cursor in it, it is drawn.
 				view.dispatch({ selection: EditorSelection.cursor(to), effects: keepDrawn.of(to), annotations: alongWithTheBox.of(true) });
-				if (!focusLiveWidgetAt(view, to, { held })) this.gone(to, outside);
+				if (!focusLiveWidgetAt(view, to, { held })) this.gone(to);
 			});
 		}
 
 		/**
 		 * What was written in is there no more. What is typed next stands where it stood, in a paragraph of its own: not in
-		 * the first line of a table or a callout that begins there, nor in the heading above. An undo has put the cursor to
-		 * what it changed itself.
+		 * the first line of a table or a callout that begins there, nor in the heading above. After an undo the keyboard is
+		 * at what that changed by then.
 		 */
-		gone(at: number, outside = true) {
+		gone(at: number) {
 			queueMicrotask(() => {
 				const { view } = this;
 				if (!view.dom.isConnected) return;
-				if (outside) {
-					const place = Math.min(at, view.state.doc.length);
-					view.dispatch({ selection: EditorSelection.cursor(place), effects: blockGone.of(place) });
-				}
+				const place = Math.min(at, view.state.doc.length);
+				view.dispatch({ selection: EditorSelection.cursor(place), effects: blockGone.of(place) });
 				if (onNothing()) view.focus();
 			});
 		}
@@ -435,7 +430,6 @@ export const boxesFollowed = ViewPlugin.fromClass(
 		update({ state, startState, transactions, docChanged, selectionSet, changes }: ViewUpdate) {
 			this.went = state === startState ? null : (wentTo.get(state) ?? null);
 			this.showChosen(state);
-			if (docChanged) this.outside = transactions.some((tr) => tr.annotation(fromOutside));
 			this.undone = transactions.some((tr) => tr.docChanged && (tr.annotation(byUndo) || tr.isUserEvent("undo") || tr.isUserEvent("redo")));
 			for (const tr of transactions)
 				for (const effect of tr.effects) if (effect.is(openBox)) queueMicrotask(() => this.view.hasFocus && focusLiveWidgetAt(this.view, effect.value));
