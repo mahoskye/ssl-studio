@@ -2247,7 +2247,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		const g = globalThis as any;
 		const path = canonical(planPath);
 		forgetPlaces();
-		/** Shows the chart in a window of that size, presses keys in it, leaves the tab. Says where the chart stood then. */
+		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step), leaves the tab. Says where the chart stood then. */
 		const shown = async (size: { width: number; height: number }, ...keys: string[]) => {
 			let page: any;
 			const drawn = <T,>(draw: () => T): T => {
@@ -2265,13 +2265,24 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 			try {
 				flush();
 				const canvas = part((props) => props["aria-label"]?.startsWith?.("Plan chart."));
-				const el = { getBoundingClientRect: () => ({ left: 0, top: 0, ...size }), focus() {}, closest: () => null };
+				const heard: Record<string, () => void> = {};
+				const el = { getBoundingClientRect: () => ({ left: 0, top: 0, ...size }), focus() {}, closest: () => null, addEventListener: (type: string, told: () => void) => (heard[type] = told) };
 				canvas.ref(el);
 				const at = () => part((props) => Boolean(props.when) && /^translate\(.*scale/.test(props.children?.props?.transform ?? ""))?.children.props.transform as string | undefined;
 				for (let tries = 0; tries < 200 && !at(); tries++) (await new Promise((next) => setTimeout(next, 5)), flush());
 				await new Promise((next) => setTimeout(next, 5));
 				flush();
-				for (const key of keys) canvas.onKeyDown({ key, preventDefault() {}, stopPropagation() {}, target: el, currentTarget: el }), flush();
+				const event = { preventDefault() {}, stopPropagation() {}, target: el, currentTarget: el };
+				for (const key of keys) {
+					if (key === "click" || key === "dblclick") {
+						const all = part((props) => typeof props.children === "function" && Array.isArray(props.each) && props.each.includes("n3"));
+						const one = runWithOwner(owner, () => drawn(() => all.children("n3").props));
+						const step = runWithOwner(owner, () => drawn(() => one.children(() => one.when).props));
+						if (key === "click") heard.click?.(), step.onClick(event);
+						else step.onDblClick(event);
+					} else canvas.onKeyDown({ ...event, key });
+					flush();
+				}
 				return at()!;
 			} finally {
 				dispose();
@@ -2294,6 +2305,14 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 			flush();
 			const near = await shown(wide, ..."++++++");
 			expect(await shown(wide)).toBe(near);
+			// What is clicked stays under the pointer, for the second click of a double-click. Then it is opened, and in sight as a whole.
+			forgetPlaces();
+			const before = await shown(low, "0", ..."++++++");
+			forgetPlaces();
+			expect(await shown(low, "0", ..."++++++", "click")).toBe(before);
+			forgetPlaces();
+			expect(await shown(low, "0", ..."++++++", "click", "dblclick")).not.toBe(before);
+			forgetPlaces();
 			// Under another name it is the same chart, and the first name has none.
 			placesGoAlong(path, "/ws/design/Other.plan.json");
 			setState((s) => void (s.cursor = { ...s.cursor, line: 1 }));

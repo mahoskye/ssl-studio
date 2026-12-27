@@ -47,14 +47,14 @@ import { flushDebugPersistedState, migrateDebugWorkspaceKey, pruneDebugStateForW
 import { reconcileTidyWorkspace, resetTidy } from "./agent/tidy";
 import { resetBuildRuns } from "./plan/buildRun";
 import { resetAssists } from "./plan/run";
-import { carryUndo } from "./editor/carryUndo";
+import { carryUndo, dropUndo } from "./editor/carryUndo";
 import { clearEditorViewStates } from "./editor/EditorGroup";
-import { keepPlaces, placesGoAlong } from "./editor/places";
+import { forgetPath, keepPlaces, placesGoAlong } from "./editor/places";
 import { invalidateImageCache } from "./editor/imageResolve";
 import { hasConflictMarks } from "../shared/gitStatus";
 import { baseName, dirName, isInside, plainFileError } from "../shared/paths";
 import { lineEnds } from "../shared/fileKind";
-import { tableTextToWrite } from "../shared/csv";
+import { isTablePath, tableTextToWrite } from "../shared/csv";
 import { isPlanPath } from "./plan/model";
 import { recheckPlans, trackPlan } from "./plan/check";
 import { trackDoc, trackJson, trackToml, trackXml } from "./docCheck";
@@ -1570,13 +1570,13 @@ const placesOf = (root: string) => (places?.root === root ? places : (places = {
 function writePlaces() {
 	clearTimeout(placesTimer);
 	placesTimer = undefined;
-	if (places) remember(placesKey(places.root), packPlaces(places.at));
+	if (places) remember(placesKey(places.root), packPlaces(new Map([...places.at].filter(([path]) => !isUntitled(path)))));
 }
 
-/** Keeps where the cursor and the scroll are in a file, for the next time the folder is opened. */
+/** Keeps where the cursor and the scroll are in a file, for the next time the folder is opened, and for a view of another kind. */
 export function rememberPlace(path: string, place: FilePlace) {
 	const root = workspaceKey(snapshot(state).workspace);
-	if (!root || !tabsReadyNow || isUntitled(path)) return;
+	if (!root || !tabsReadyNow) return;
 	// Another folder's, still waiting to be written.
 	if (places && places.root !== root) writePlaces();
 	const at = placesOf(root);
@@ -2507,9 +2507,28 @@ function giveUpUnsaved(doc: Doc) {
 	if (!doc.binary && !doc.model.isDisposed()) writeAnew(doc.model, doc.savedText, []);
 }
 
+/** What a file is shown as, by its name. */
+const shownAs = (path: string) => (isPlanPath(path) ? "chart" : isTablePath(path) ? "table" : /\.(md|markdown)$/i.test(path) ? "document" : "code");
+
+/** Where one is in an open file goes along to another path. Each kind of view knows its own places; from one to another the line and the column go. */
+function placeGoesAlong(from: string, to: string) {
+	placesGoAlong(from, to);
+	const place = rememberedPlace(from);
+	if (place) rememberPlace(to, place);
+	forgetPlace(from);
+	if (shownAs(from) !== shownAs(to)) forgetPath(to);
+}
+
+/** The file that had this path has another one. Its views kept their places by the first one as they went, and what comes to be there next is a new file. */
+function nothingLeftOf(path: string) {
+	clearEditorViewStates(path);
+	forgetPath(path);
+	forgetPlace(path);
+}
+
 /** An open file goes on under another path, as `now`: where one is in it, and what can be undone, are there too. Says whether Undo is. */
 function goesOnAs(now: Doc, was: Doc): boolean {
-	placesGoAlong(was.path, now.path);
+	placeGoesAlong(was.path, now.path);
 	return carryUndo(was.model, now.model);
 }
 
@@ -3603,7 +3622,7 @@ export function fileRenamed(oldPath: string, newPath: string) {
 				writeAnew(prevTarget.model, text, monaco.editor.getEditors());
 			}
 			prevTarget.savedVersion = !dirty && text === doc.savedText ? prevTarget.model.getAlternativeVersionId() : -1;
-			placesGoAlong(path, target);
+			placeGoesAlong(path, target);
 			moved = prevTarget;
 		} else {
 			if (prevTarget && prevTarget !== doc) {
@@ -3641,7 +3660,7 @@ export function fileRenamed(oldPath: string, newPath: string) {
 	flush();
 	keyboardGoesAlong();
 	for (const { path, target, doc, staleTarget } of moves) {
-		clearEditorViewStates(path);
+		nothingLeftOf(path);
 		invalidateImageCache(path);
 		invalidateImageCache(target);
 		if (staleTarget) disposeDoc(staleTarget);
@@ -3990,7 +4009,7 @@ export async function save(
 			}
 			existing.savedVersion = stillDirty ? -1 : existing.model.getAlternativeVersionId();
 			realDoc = existing;
-			placesGoAlong(path, target);
+			placeGoesAlong(path, target);
 		} else {
 			realDoc = attach(target, currentText, { text, mtime: created.mtime });
 			const undone = goesOnAs(realDoc, doc);
@@ -4021,9 +4040,11 @@ export async function save(
 		keyboardGoesAlong();
 		// A file that had a name keeps it, and what is known of it: it is another one that is open now.
 		if (!named) pathChanges.renamed.forEach((told) => told((p) => (p === path ? target : p)));
-		clearEditorViewStates(path);
+		if (named) clearEditorViewStates(path);
+		else nothingLeftOf(path);
 		if (wasBinary) invalidateImageCache(target);
-		if (named) giveUpUnsaved(doc);
+		// The first file is as it was saved, and its steps of Undo are the new one's.
+		if (named) giveUpUnsaved(doc), dropUndo(doc.model);
 		if (docs.get(path) === doc) docs.delete(path);
 		disposeDoc(doc);
 		session.saved(realDoc.model);

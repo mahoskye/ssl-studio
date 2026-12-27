@@ -1,6 +1,7 @@
 // Active CodeMirror 6 Live Preview handle registry: lets the menu bar, command
 // palette, status bar, navigation history, Agent panel, and working-doc actions
 // talk to the Markdown Live view with the exact same ergonomics as Monaco.
+import { keptByTab } from "./places";
 import { createSignal } from "solid-js";
 import { onWorkspaceFullReset, state } from "../state";
 
@@ -43,7 +44,7 @@ const tableColumnJumpers: Record<number, ((colIndex: number) => void) | undefine
 /** Where one was in a document: the cursor, whether it was in sight, the first line in sight, and whether the Live view left it. */
 type Place = { line: number; column: number; topLine?: number; seen?: boolean; live?: boolean };
 export type MarkdownSyncAnchor = Place & { at: number };
-const syncAnchors = new Map<string, MarkdownSyncAnchor>();
+const syncAnchors = keptByTab(new Map<string, MarkdownSyncAnchor>());
 onWorkspaceFullReset(() => {
 	syncAnchors.clear();
 });

@@ -303,6 +303,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-27` | Drag over cells | Chose letters | Marks from the first cell to that one, as in a spreadsheet. |
 | `2026-12-27` | Marks in addresses | Were put in | In the address of a link the keys do nothing: signs in it make it lead nowhere. |
 | `2026-12-27` | Bar over a table | Two lines, narrow | One line: `CSV`, `Export` and `Align` are in the table's menu alone there. |
+| `2026-12-27` | Typing when locked | Nothing, no word | It says that the folder is marked read-only, as a table does. |
 
 ---
 

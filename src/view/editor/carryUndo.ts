@@ -11,6 +11,15 @@ type WithSteps = monaco.editor.ITextModel & {
 	_overwriteAlternativeVersionId(version: number): void;
 };
 
+const carried = new Set<(from: monaco.editor.ITextModel, to: monaco.editor.ITextModel) => void>();
+/** For what is kept by a text's version: `to` has the numbers and the steps of `from` from now on. */
+export const onUndoCarried = (told: (from: monaco.editor.ITextModel, to: monaco.editor.ITextModel) => void) => void carried.add(told);
+
+/** Leaves nothing to undo in a text. The editor's service keeps the steps of a closed file for when it is opened again. */
+export function dropUndo(model: monaco.editor.ITextModel) {
+	(model as WithSteps)._undoRedoService?.removeElements(model.uri);
+}
+
 /**
  * Gives `to` the steps that Undo goes back in `from`, whose text it has, and the numbers of its versions, by which a text is
  * known to be the saved one. What had been undone and could be done again is not carried. Says whether it was done.
@@ -34,5 +43,6 @@ export function carryUndo(from: monaco.editor.ITextModel, to: monaco.editor.ITex
 	}
 	now._overwriteVersionId(from.getVersionId());
 	now._overwriteAlternativeVersionId(from.getAlternativeVersionId());
+	for (const told of carried) told(from, to);
 	return true;
 }

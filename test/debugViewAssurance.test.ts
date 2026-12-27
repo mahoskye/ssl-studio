@@ -3,7 +3,7 @@
 // Covers Q1-Q7 view logic, BUG-1..6 view regressions, dirty-buffer launches,
 // async hydration races, memory-only secret binding, breakpoint edit sync,
 // multi-tab web host cleanup, ARIA/keyboard contracts, and 27-theme WCAG AA contrast.
-import { realModel } from "./realEditor";
+import { realModel, realModels } from "./realEditor";
 import { removeFolder } from "./removeFolder";
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
 import { withBrowse } from "./browseStandIn";
@@ -239,6 +239,8 @@ class MockUri {
 const mockModels = new Map<string, any>();
 /** Those who are told of a text that is opened. */
 const createdModels = new Set<(model: any) => void>();
+/** The text models that the app makes for itself. */
+let makeModel = (text: string, language: string, uri: MockUri): any => createMockModel(text, language, uri);
 function createMockModel(text: string, language: string, uri: MockUri) {
 	let value = text;
 	let lang = language;
@@ -305,7 +307,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 		MouseTargetType: { GUTTER_GLYPH_MARGIN: 2 },
 		getEditors: () => [],
 		ScrollType: { Immediate: 1 },
-		createModel: (text: string, language: string, uri: MockUri) => createMockModel(text, language, uri),
+		createModel: (text: string, language: string, uri: MockUri) => makeModel(text, language, uri),
 		getModels: () => [...mockModels.values()],
 		onDidCreateModel: (fn: (model: any) => void) => (createdModels.add(fn), { dispose: () => createdModels.delete(fn) }),
 		getModel: (uri: MockUri) => mockModels.get(uri.toString()) ?? null,
@@ -339,6 +341,7 @@ const debugConsoleMod = await import("../src/view/panels/DebugConsole");
 const debugSettingsMod = await import("../src/view/settings/DebugSettingsSection");
 const debugMarksMod = await import("../src/view/editor/debugMarks");
 const { writeAnew } = await import("../src/view/editor/writeAnew");
+const { carryUndo } = await import("../src/view/editor/carryUndo");
 const commandsMod = await import("../src/view/commands");
 const menuBarMod = await import("../src/view/MenuBar");
 
@@ -1585,8 +1588,33 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 			/** Something is typed: a step of its own. */
 			type(at: [number, number, number, number], text: string): void;
 		};
+		const asScript = (path: string, model: any): Script => {
+			const sorted = (all: [number, ...unknown[]][]) => all.sort((a, b) => a[0] - b[0]);
+			return {
+				model,
+				marks: () =>
+					sorted(
+						model
+							.getAllMarginDecorations()
+							.filter((each: any) => each.options.glyphMarginClassName)
+							.map((each: any) => [each.range.startLineNumber, model.getLineContent(each.range.startLineNumber).trim(), each.options.glyphMarginClassName.replace("debug-bp-glyph", "").trim()]),
+					),
+				stored: () => {
+					debugMarksMod.flushActiveDebugMarks();
+					flush();
+					return sorted(snapshot(debugStoreMod.debug).breakpoints.filter((bp) => stateMod.canonical(bp.path) === path).map((bp) => [bp.line, bp.id]));
+				},
+				elsewhere: (next) => writeAnew(model, next, []),
+				type: ([startLineNumber, startColumn, endLineNumber, endColumn], next) => {
+					model.pushStackElement();
+					model.pushEditOperations([], [{ range: { startLineNumber, startColumn, endLineNumber, endColumn }, text: next }], () => null);
+					model.pushStackElement();
+				},
+			};
+		};
 		/** Opens scripts in the editor's own text models, with one editor on the first of them. */
-		async function withScripts(name: string, texts: Record<string, string>, run: (open: Record<string, Script>, setBreakpoints: (all: any[]) => void, exec: () => any[]) => Promise<void> | void) {
+		async function withScripts(name: string, texts: Record<string, string>, run: (open: Record<string, Script>, setBreakpoints: (all: any[]) => void, exec: () => any[], make: Awaited<ReturnType<typeof realModels>>) => Promise<void> | void) {
+			const make = await realModels();
 			const root = join(tmpBase, name);
 			await withMockBackendWs(
 				(method, args) => {
@@ -1620,31 +1648,10 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 					try {
 						for (const [file, text] of Object.entries(texts)) {
 							const path = stateMod.canonical(join(root, file));
-							const model = await realModel(text, { language: "ssl", uri: MockUri.file(path) });
+							const model = make(text, "ssl", MockUri.file(path));
 							models.push(model);
 							stateMod.documents.set(path, { path, model, savedVersion: model.getAlternativeVersionId(), savedText: text, mtime: 1 } as any);
-							const sorted = (all: [number, ...unknown[]][]) => all.sort((a, b) => a[0] - b[0]);
-							open[file] = {
-								model,
-								marks: () =>
-									sorted(
-										model
-											.getAllMarginDecorations()
-											.filter((each: any) => each.options.glyphMarginClassName)
-											.map((each: any) => [each.range.startLineNumber, model.getLineContent(each.range.startLineNumber).trim(), each.options.glyphMarginClassName.replace("debug-bp-glyph", "").trim()]),
-									),
-								stored: () => {
-									debugMarksMod.flushActiveDebugMarks();
-									flush();
-									return sorted(snapshot(debugStoreMod.debug).breakpoints.filter((bp) => stateMod.canonical(bp.path) === path).map((bp) => [bp.line, bp.id]));
-								},
-								elsewhere: (next) => writeAnew(model, next, []),
-								type: ([startLineNumber, startColumn, endLineNumber, endColumn], next) => {
-									model.pushStackElement();
-									model.pushEditOperations([], [{ range: { startLineNumber, startColumn, endLineNumber, endColumn }, text: next }], () => null);
-									model.pushStackElement();
-								},
-							};
+							open[file] = asScript(path, model);
 						}
 						const dispose = createRoot((d) => {
 							debugMarksMod.useDebugMarks(editor, active);
@@ -1663,6 +1670,7 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 									flush();
 								},
 								() => exec,
+								make,
 							);
 						} finally {
 							dispose();
@@ -1776,6 +1784,55 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 				// A line that is joined to the one above is not deleted.
 				script!.type([3, 3, 4, 1], "");
 				expect(script!.stored()).toEqual([[2, "b"], [3, "d"]]);
+			});
+		});
+
+		test("[REQ-14] go along to another name, with the lines that Undo brings back there, and stay with the first file after Save as", async () => {
+			await withScripts("renamed", { "Was.ssl": "a;\nb;\nc;\nd;\n" }, async ({ "Was.ssl": was }, setBreakpoints, _, make) => {
+				const path = (file: string) => stateMod.canonical(join(tmpBase, "renamed", file));
+				makeModel = (text, language, uri) => {
+					const model = make(text, language, uri as any);
+					for (const told of createdModels) told(model);
+					return model;
+				};
+				try {
+					setBreakpoints([{ id: "b", path: "Was.ssl", line: 2, condition: "n > 3" }, { id: "d", path: "Was.ssl", line: 4 }]);
+					// A line that goes before the rename, and one that comes in right before it, of which the store has not heard.
+					was!.type([2, 1, 3, 1], "");
+					expect(was!.stored()).toEqual([[3, "d"]]);
+					was!.type([1, 1, 1, 1], "top;\n");
+					stateMod.fileRenamed(path("Was.ssl"), path("Now.ssl"));
+					flush();
+					const now = asScript(path("Now.ssl"), stateMod.documents.get(path("Now.ssl"))!.model);
+					expect([now.stored(), was!.stored(), now.marks()]).toEqual([[[4, "d"]], [], [[4, "d;", ""]]]);
+					now.model.undo();
+					expect([now.stored(), now.marks()]).toEqual([[[3, "d"]], [[3, "d;", ""]]]);
+					now.model.undo();
+					expect([now.stored(), now.marks()]).toEqual([[[2, "b"], [4, "d"]], [[2, "b;", "conditional"], [4, "d;", ""]]]);
+					// And one that goes after it.
+					now.type([4, 1, 5, 1], "");
+					expect(now.stored()).toEqual([[2, "b"]]);
+					now.model.undo();
+					expect(now.stored()).toEqual([[2, "b"], [4, "d"]]);
+
+					// The new file has the steps of the first one after "Save as", and none of its breakpoints.
+					now.type([2, 1, 3, 1], "");
+					expect(now.stored()).toEqual([[3, "d"]]);
+					const copy = asScript(path("Copy.ssl"), makeModel(now.model.getValue(), "ssl", MockUri.file(path("Copy.ssl"))));
+					stateMod.documents.set(path("Copy.ssl"), { ...stateMod.documents.get(path("Now.ssl"))!, path: path("Copy.ssl"), model: copy.model });
+					expect(carryUndo(now.model, copy.model)).toBe(true);
+					await Promise.resolve();
+					copy.model.undo();
+					expect([copy.model.getValue(), copy.stored(), now.stored()]).toEqual(["a;\nb;\nc;\nd;\n", [], [[3, "d"]]]);
+					setBreakpoints([{ id: "c", path: "Copy.ssl", line: 3 }]);
+					copy.model.redo();
+					expect(copy.stored()).toEqual([[2, "c"]]);
+					copy.model.undo();
+					expect(copy.stored()).toEqual([[3, "c"]]);
+				} finally {
+					makeModel = createMockModel;
+					for (const file of ["Now.ssl", "Copy.ssl"]) stateMod.documents.get(path(file))?.model.dispose(), stateMod.documents.delete(path(file));
+				}
 			});
 		});
 

@@ -729,6 +729,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		canvas = el;
 		canvasElCleanup?.();
 		canvasElCleanup = undefined;
+		el.addEventListener?.("click", () => {
+			clicked = true;
+			setTimeout(() => (clicked = false));
+		}, true);
 		if (!fitted && !untrack(isTextMode) && untrack(layout) && fitAgain()) fitted = true;
 		if (typeof ResizeObserver === "undefined") return;
 		const observer = new ResizeObserver((entries) => {
@@ -1094,22 +1098,41 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		setView((v) => zoomAt(v, at ?? { x: box.width / 2, y: box.height / 2 }, factor, MIN_ZOOM, MAX_ZOOM));
 	};
 
+	/** Moves the chart as little as it takes to have a step, or an arrow's words, in sight and clear of the map in the corner. */
+	const bringIntoSight = (l: Layout, id: string | null | undefined, chosen: { from: string; to: string } | null) => {
+		if (!canvas) return;
+		const size = canvas.getBoundingClientRect();
+		if (size.width < 10 || size.height < 10) return;
+		const line = chosen && l.lines.find((x) => x.from === chosen.from && x.to === chosen.to);
+		const box = line ? { x: line.at.x - 30, y: line.at.y - 12, width: 60, height: 24 } : l.boxes.find((b) => b.node && b.id === id);
+		if (!box) return;
+		setView((v) => {
+			const shown = reveal(v, box, size);
+			return outOfSight(l, shown, size) ? clearOf(shown, box, mapArea(l, size)) : shown;
+		});
+	};
 	/** What was chosen when one left the chart is where it was then, in sight or not. */
 	let asLeft = Boolean(left && !left.fitted);
+	/**
+	 * Set while a click is dealt with. What is clicked is in sight, and stays under the pointer: the second click of a
+	 * double-click fell on the empty chart, where it made a new step.
+	 */
+	let clicked = false;
 	createEffect(
 		() => [selected(), edge(), layout()] as const,
 		([id, chosen, l]) => {
 			if (!l || !canvas || untrack(nodeDrag)?.moved) return;
 			if (asLeft) return void (asLeft = false);
-			const size = canvas.getBoundingClientRect();
-			if (size.width < 10 || size.height < 10) return;
-			const line = chosen && l.lines.find((x) => x.from === chosen.from && x.to === chosen.to);
-			const box = line ? { x: line.at.x - 30, y: line.at.y - 12, width: 60, height: 24 } : l.boxes.find((b) => b.node && b.id === id);
-			if (!box) return;
-			setView((v) => {
-				const shown = reveal(v, box, size);
-				return outOfSight(l, shown, size) ? clearOf(shown, box, mapArea(l, size)) : shown;
-			});
+			if (clicked) return;
+			bringIntoSight(l, id, chosen);
+		},
+	);
+	// A step that is opened for writing is in sight as a whole.
+	createEffect(
+		() => editing(),
+		(target) => {
+			const l = untrack(layout);
+			if (target && l) bringIntoSight(l, "node" in target ? target.node : null, "node" in target ? null : target);
 		},
 	);
 

@@ -370,6 +370,9 @@ and crash recovery.
 | `2026-12-27` | Locked folder | Notice, tab gone | The locks show it, and the open file's tab stays in sight. |
 | `2026-12-27` | Text out of sight | Nothing, no word | A command for the open text says that its file is not in front, by key and by name. |
 | `2026-12-27` | Narrow bottom tabs | As one phrase | The names stand apart; the other files’ count gives the room for it. |
+| `2026-12-27` | First save as `.md` | At the top | The line and column go along to another kind of view. |
+| `2026-12-27` | Split, reload | At the top | A script is where it was. |
+| `2026-12-27` | Undo after Save as | The other’s text | The first file is as it was saved, with nothing to undo. |
 
 ---
 

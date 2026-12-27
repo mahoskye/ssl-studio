@@ -17,6 +17,7 @@ import {
 } from "../debug/store";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { canonical, documents, isInsideWorkspace, isUntitled, state, workspaceResetEpoch } from "../state";
+import { onUndoCarried } from "./carryUndo";
 import { monaco } from "./monaco";
 import { placesIn, rangeOf, writtenElsewhere } from "./writeAnew";
 
@@ -171,7 +172,8 @@ function follow(model: monaco.editor.ITextModel) {
 		if (!path) return false;
 		const at = new Map(marked.map(({ bp, line }) => [bp.id, line]));
 		const known = snapshot(debug).breakpoints.filter((bp) => canonical(bp.path) === path);
-		const came = [...back.values()].filter(({ id }) => !known.some((bp) => bp.id === id));
+		// One that went under the file's former path comes back under the one it has now.
+		const came = [...back.values()].filter(({ id }) => !known.some((bp) => bp.id === id)).map((bp) => ({ ...bp, path: path! }));
 		back.clear();
 		if (!came.length && !known.some((bp) => deleted.has(bp.id) || (at.get(bp.id) ?? bp.line) !== bp.line)) return false;
 		void syncBreakpointLinesForFile(path, at, model.getLineCount(), new Set(deleted.keys()), came);
@@ -256,6 +258,17 @@ function follow(model: monaco.editor.ITextModel) {
 	return {
 		tell,
 		draw,
+		known: () => ({ deleted, standing, stood, stoodIn }),
+		/** The text has the numbers and the steps of Undo of another one now. With what is known of that one's lines, its file goes on as this one. */
+		goesOn: (was?: { deleted: ReadonlyMap<string, DebugBreakpoint>; standing: ReadonlyMap<string, number>; stood: typeof stood; stoodIn: typeof stoodIn }) => {
+			version = model.getAlternativeVersionId();
+			if (!was) return;
+			for (const [id, bp] of was.deleted) deleted.set(id, bp);
+			for (const [at, lines] of was.stood) stood.set(at, lines);
+			for (const [text, lines] of was.stoodIn) stoodIn.set(text, lines);
+			standing = was.standing;
+			texts = standing.size ? model.getLinesContent() : null;
+		},
 		/** The script is closed: what goes on with its file is not seen until it is opened again. */
 		close: () => {
 			tell();
@@ -289,6 +302,8 @@ function followOpenTexts() {
 	};
 	for (const model of monaco.editor.getModels()) begin(model);
 	monaco.editor.onDidCreateModel(begin);
+	// After "Save as" the first file is still there, and its breakpoints are its own.
+	onUndoCarried((from, to) => followed.get(to)?.goesOn(documents.get(canonical(from.uri.fsPath))?.model === from ? undefined : followed.get(from)?.known()));
 	monaco.editor.onDidChangeModelLanguage(({ model }) => followed.get(model)?.draw(snapshot(debug).breakpoints));
 	runWithOwner(null, () =>
 		createRoot(() =>

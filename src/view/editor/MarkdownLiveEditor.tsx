@@ -55,6 +55,7 @@ import {
 	notify,
 	openFile,
 	openedForALook,
+	readOnlyFolderForPath,
 	rememberedPlace,
 	rememberPlace,
 	revealSignal,
@@ -130,6 +131,15 @@ import { undoCursors } from "./undoCursors";
 type SavedLiveView = { anchor: number; head: number; scrollTop: number; folds?: [number, number][] };
 /** By the tab and by the file, two to a document. They outlive the tab. */
 const savedLiveViews = placesByTab<SavedLiveView>(160);
+
+/** Whether a key would write or take away something in an open document. Space and Enter are not among them: they turn the page and follow a link where nothing can be written. */
+export const wouldWrite = (e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "isComposing">): boolean =>
+	!e.isComposing && !e.altKey && (e.ctrlKey || e.metaKey ? /^[vx]$/i.test(e.key) : (e.key.length === 1 && e.key !== " ") || e.key === "Backspace" || e.key === "Delete");
+/** Whether somebody writes in a document that takes no letters. A click in one leaves the keyboard with the page, so the window hears for it. */
+export function typedInVain(e: KeyboardEvent, host: HTMLElement | undefined): boolean {
+	const has = document.activeElement;
+	return !e.defaultPrevented && wouldWrite(e) && (!has || has === document.body || Boolean(host?.contains(has) && !has.closest("input, textarea, select, .cm-panel")));
+}
 
 function safeDecodeFragment(raw: string): string {
 	try {
@@ -1900,6 +1910,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		const onKeyDownGlobal = (e: KeyboardEvent) => {
 			if (e.isComposing || e.keyCode === 229) return;
 			if (modalOpen()) return;
+			if (isReadOnlyFile() && props.mode !== "read" && state.activeGroup === props.group && state.centerView === "editors" && typedInVain(e, hostEl)) {
+				const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
+				notify(`“${folder?.name ?? baseName(props.path)}” is marked read-only. Unlock the folder to edit this document.`);
+			}
 			if (e.key === "Escape" && selBubble()) {
 				setSelBubble(null);
 			}

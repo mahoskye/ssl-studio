@@ -1029,6 +1029,8 @@ function ensurePathChangeHooks() {
 	pathHooksInstalled = true;
 
 	pathChanges.renamed.add((rename) => {
+		// Lines that moved a moment ago are told by the path the file still has.
+		debugMarksFlusher?.();
 		for (const [oldCanon, lang] of [...knownDataSourceLang.entries()]) {
 			const renamed = rename(oldCanon);
 			if (renamed !== oldCanon) {

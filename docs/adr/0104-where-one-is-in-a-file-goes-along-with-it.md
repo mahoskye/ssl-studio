@@ -27,7 +27,12 @@
   (`placesGoAlong`), in each group and for a folder that is renamed. So do
   the steps of Undo and the number of the saved text (`carryUndo.ts`), so that
   Undo back to what was saved leaves nothing to save. A view that is made anew
-  has the keyboard if the old one had it.
+  has the keyboard if the old one had it. What is kept by a text's version, as
+  the breakpoints are, hears of it (`onUndoCarried`).
+- **From one kind of view to another go the line and the column:** a new file
+  saved as a document, a document renamed to a text.
+- **What comes to be at the first path is a new file.** Nothing that was kept
+  by that path counts for it.
 - **A group that shows a file which another one shows too begins where that one
   is now,** as a split does in VS Code.
 - **A file that is closed is given up:** opened again, a script, table or chart

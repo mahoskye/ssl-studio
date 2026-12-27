@@ -162,6 +162,7 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Undo and Redo | Lost, or elsewhere | Each is where it was in that text. One that went with a deleted line comes back with it. |
 | `2026-12-27` | Closed unsaved | Lines went with it | Breakpoints are at the lines of the file again. |
 | `2026-12-27` | Breakpoints | By place | A line is known by what it says when lines change place (`REQ-14`). |
+| `2026-12-27` | Rename, then Undo | One line off | Breakpoints are with their lines, those of deleted lines too. |
 
 ---
 

@@ -544,7 +544,7 @@ const {
 const { computeMinimalTextChange, cursorsAfter, placeAfter, textChanges } = await import("../src/shared/textChanges");
 const { emitSplitScrollSync, liveEditorAt, onSplitScrollSync, registerLiveEditor, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor, unregisterLiveEditor } = await import("../src/view/editor/liveBridge");
 const { mdOutline, setMdOutline } = await import("../src/view/editor/mdOutline");
-const { MarkdownLiveEditor, selShortcutTitle, shouldOpenReadFind } = await import("../src/view/editor/MarkdownLiveEditor");
+const { MarkdownLiveEditor, selShortcutTitle, shouldOpenReadFind, typedInVain } = await import("../src/view/editor/MarkdownLiveEditor");
 const { activeDocIfCurrent, buildTemplaterContext, createWithText, insertCalloutInteractive, insertImageInteractive, newNoteFromTemplate, templatesFolderPath } = await import("../src/view/templater");
 const { applyMinimalModelEdit, Objects, outlineMenuItems } = await import("../src/view/panels/Objects");
 const { recall } = await import("../src/view/graph/canvas");
@@ -2135,6 +2135,29 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 		} finally {
 			mockRpc.restore();
 		}
+	});
+
+	test("[REQ-01] a locked document says why it takes no letters when somebody types in it, and not for a key that writes nothing or one meant for a box", () => {
+		const page = (globalThis as any).document;
+		const had = page.activeElement;
+		const [box, link, elsewhere] = [{ closest: () => ({}) }, { closest: () => null }, { closest: () => null }];
+		const host = { contains: (el: unknown) => el === box || el === link } as any;
+		const press = (key: string, more: object = {}) => typedInVain({ key, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, defaultPrevented: false, ...more } as KeyboardEvent, host);
+		try {
+			// After a click in such a document the page itself has the keyboard.
+			for (const [has, hears] of [[page.body, true], [null, true], [link, true], [box, false], [elsewhere, false]] as const) {
+				page.activeElement = has;
+				expect(press("a")).toBe(hears);
+			}
+			page.activeElement = page.body;
+			const writes = [press("7"), press("Backspace"), press("Delete"), press("v", { ctrlKey: true }), press("V", { metaKey: true }), press("x", { ctrlKey: true })];
+			expect(writes).toEqual(writes.map(() => true));
+			const others = [press(" "), press("Enter"), press("ArrowDown"), press("Escape"), press("c", { ctrlKey: true }), press("f", { altKey: true }), press("a", { isComposing: true }), press("a", { defaultPrevented: true })];
+			expect(others).toEqual(others.map(() => false));
+		} finally {
+			page.activeElement = had;
+		}
+		expect(readSrc("src/view/editor/MarkdownLiveEditor.tsx")).toMatch(/if \(isReadOnlyFile\(\) && props\.mode !== "read" && state\.activeGroup === props\.group && state\.centerView === "editors" && typedInVain\(e, hostEl\)\) \{[\s\S]{0,200}is marked read-only\. Unlock the folder to edit this document\./);
 	});
 
 	test("[C2-MD-02] [CTR-13] [ERR-06] [REQ-06] [REQ-07] [REQ-13] [REQ-14] multi-root Primary-at-index-1+ scopes backend linksTo, image resolution, image listing, and Secondary heading rename with RO Primary", async () => {
