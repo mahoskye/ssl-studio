@@ -394,16 +394,16 @@ describe("Blocks — a change that cannot be made says why (finding 3)", () => {
 		const src = readSrc("src/view/blocks/BlocksView.tsx");
 		const move = between(src, "const move = async (n: Node, direction: -1 | 1) => {", "const wrap = async (n: Node) => {");
 		expect(move).toContain("cardMove(parent, n, direction)");
-		expect(move).toContain("swapLines(model.getLinesContent(), step.a, step.b)");
+		expect(move).toContain("swapLines(model.getLinesContent(), way.a, way.b)");
 		// The cursor is put on the moved block after the replace and its range format, before the tree is read again.
-		const [format, select, reread] = [move.indexOf("await formatLines(swapped.start, swapped.end, raw);"), move.indexOf("select({ start: line, end: line + height });"), move.indexOf("editedHere();")];
+		const [format, select, reread] = [move.indexOf("await formatLines(own.start, own.end, raw);"), move.indexOf("select(there);"), move.indexOf("editedHere();")];
 		expect(format).toBeGreaterThan(0);
 		expect(select).toBeGreaterThan(format);
 		expect(reread).toBeGreaterThan(select);
-		expect(move).toContain("const line = step.line + (direction > 0 ? model.getLineCount() - linesBefore : 0);");
+		expect(move).toContain("const there = { start: way.line, end: way.line + height };");
 		const wrap = between(src, "const wrap = async (n: Node) => {", "const remove = async (n: Node) => {");
 		expect(wrap).toContain("cardOf(parent, n)");
-		expect(wrap).toContain("replaceLines(card.start, card.end, `/* region ${name};\\n${body}\\n/* endregion;`, false);");
+		expect(wrap).toContain("replaceLines(card.start, card.end, `${depth}/* region ${name};\\n${body}\\n${depth}/* endregion;`, false);");
 		const remove = between(src, "const remove = async (n: Node) => {", "const opened = (");
 		expect(remove).toContain('n.kind === "procedure" && parent ? cardOf(parent, n)');
 		expect(remove).toContain("replaceLines(card.start, card.end, null, false);");

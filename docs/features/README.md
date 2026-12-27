@@ -54,7 +54,7 @@ invariants:
 | `W3` | [Markdown Live](markdown-live-preview-and-inspector.md) | 11 of 64 | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
 | `W3` | [Working Docs](working-documents-tickets-and-exports.md) | 20 of 68 | `project.toml`, tickets/specs/catalogs, imports, DOCX (0012–0031) |
 | `W3` | [CSV & Tables](csv-registries-and-table-editor.md) | 8 of 61 | Lossless text-backed CSV/TSV/TAB grid, registry checks (0019) |
-| `W3` | [Blocks & Graph](blocks-view-and-call-graph.md) | 4 of 64 | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
+| `W3` | [Blocks & Graph](blocks-view-and-call-graph.md) | 6 of 64 | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
 | `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | 13 of 69 | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
 | `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | 12 of 67 | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
 | `W4` | [Health & Diag](health-problems-and-output.md) | 7 of 65 | Health, Problems, Output channels, Document Outline (0018, 0047) |

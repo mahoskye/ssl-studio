@@ -25,8 +25,9 @@ import { lspAnswering, session } from "../lsp/session";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { noteCursor } from "../navigation";
 import { docs, isMarkdown } from "../project";
-import { canonical, documents, effectiveSettingsForPath, folderForPath, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, readOnlyFolderForPath, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { canonical, documents, folderForPath, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, readOnlyFolderForPath, relativeInWorkspace, resolveLiveSettingsForPath, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
+import { keyboardIsLostIn } from "../keyboardHome";
 import { keyboardIsFree, registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
 import {
 	baseIndentOf,
@@ -713,6 +714,28 @@ export function BlocksView(props: { path: string; group: number }) {
 		ownEditVersion = doc()?.model.getVersionId() ?? -1;
 		ownEditAt = performance.now();
 	};
+	/**
+	 * The card that was chosen at each state of a text that an edit made here began or ended with, by Monaco's number
+	 * for that state, which undo and redo bring back. The text's cursor stays on its line, and that is another card's.
+	 */
+	const chosenAt = new WeakMap<monaco.editor.ITextModel, Map<number, Span>>();
+	/** The card that is chosen now, for the text as it is now: undo and redo come back to it. */
+	const noteChosen = (span: Span) => {
+		const model = doc()?.model;
+		if (!model || model.isDisposed()) return;
+		if (!chosenAt.has(model)) chosenAt.set(model, new Map());
+		chosenAt.get(model)!.set(model.getAlternativeVersionId(), { start: span.start, end: span.end });
+	};
+	/** One step of the text's own history, and the card the step was made on. */
+	const step = (which: "undo" | "redo") => {
+		const editor = editors[props.group];
+		const model = doc()?.model;
+		if (editor) editor.trigger("blocks", which, null);
+		else if (which === "redo") model?.redo();
+		else model?.undo();
+		const at = model && !model.isDisposed() ? chosenAt.get(model)?.get(model.getAlternativeVersionId()) : undefined;
+		if (at) select(at);
+	};
 	/** Reads the tree again after an edit made here. */
 	const editedHere = () => {
 		noteOwnEdit();
@@ -800,25 +823,28 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (!canChange(model) || !within(n)) return;
 		// The card as it is drawn moves past the card next to it: a procedure with its doc block, not past it.
 		const parent = parentOf(n);
-		const step = parent && cardMove(parent, n, direction);
-		if (!step || !within(step.a) || !within(step.b)) return;
+		const way = parent && cardMove(parent, n, direction);
+		if (!way || !within(way.a) || !within(way.b)) return;
 		const height = n.end - n.start;
-		const linesBefore = model.getLineCount();
-		const swapped = swapLines(model.getLinesContent(), step.a, step.b);
-		// Code the server could not read moves as it is written, and is not formatted where it lands.
-		const raw = rawSpans(tree.root, swapped).map((span) => spanAfterSwap(span, step.a, step.b));
+		const swapped = swapLines(model.getLinesContent(), way.a, way.b);
+		// Only the card that was moved is formatted, as with a card that is dragged: the one it passes was not touched,
+		// and its long lines came out wrapped anew in the difference. Code the server could not read moves as it is written.
+		const autoFormat = Boolean(resolveLiveSettingsForPath(props.path).formatOnSave);
+		const own = spanAfterSwap(direction < 0 ? way.b : way.a, way.a, way.b);
+		const raw = rawSpans(tree.root, swapped).map((span) => spanAfterSwap(span, way.a, way.b));
 		const startPath = props.path;
 		const startEpoch = workspaceResetEpoch();
-		replaceLines(swapped.start, swapped.end, swapped.lines.join("\n"), false);
+		noteChosen(n);
+		replaceLines(swapped.start, swapped.end, swapped.lines.join("\n"), !autoFormat);
 		noteOwnEdit();
-		await formatLines(swapped.start, swapped.end, raw);
+		if (autoFormat) await formatLines(own.start, own.end, raw);
 		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
 		// The block that was moved stays the selected one. The selected block is the one the text cursor is in,
 		// and the one edit that swaps the two left the cursor where the block used to be, inside its neighbour:
-		// a second Alt+Up or Alt+Down then moved the neighbour, which put the first block back. Moved down, the
-		// block ends where the swapped lines end, so lines the format added or took above it move it with them.
-		const line = step.line + (direction > 0 ? model.getLineCount() - linesBefore : 0);
-		select({ start: line, end: line + height });
+		// a second Alt+Up or Alt+Down then moved the neighbour, which put the first block back.
+		const there = { start: way.line, end: way.line + height };
+		select(there);
+		noteChosen(there);
 		editedHere();
 	};
 	const wrap = async (n: Node) => {
@@ -850,10 +876,11 @@ export function BlocksView(props: { path: string; group: number }) {
 		}
 		if (model.getVersionId() !== beforeVer || !within(card)) return notify("The text changed while the name was asked for. Nothing was wrapped: try again.");
 		const body = lines(card);
-		// What the server could not read in the card is a line further down under the region's first line.
-		const raw = rawSpans(tree.root, card).map((span) => ({ start: span.start + 1, end: span.end + 1 }));
-		replaceLines(card.start, card.end, `/* region ${name};\n${body}\n/* endregion;`, false);
-		await formatLines(card.start, card.end + 2, raw);
+		// The region's own two lines are formatted, and stand as deep as what they enclose: that stays as it is written.
+		const depth = /^[ \t]*/.exec(body)![0];
+		noteChosen(n);
+		replaceLines(card.start, card.end, `${depth}/* region ${name};\n${body}\n${depth}/* endregion;`, false);
+		await formatLines(card.start, card.end + 2, [{ start: card.start + 1, end: card.end + 1 }]);
 		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
 		editedHere();
 	};
@@ -881,7 +908,13 @@ export function BlocksView(props: { path: string; group: number }) {
 			...rawSpans(tree.root, { start: card.start - 1, end: card.start - 1 }),
 			...rawSpans(tree.root, { start: card.end + 1, end: card.end + 1 }).map(() => ({ start: card.start, end: card.start })),
 		];
+		// The card that comes up in its place is the chosen one, or the one before it at the end: on nothing, the
+		// text's cursor chose what holds them all, and the arrow keys began again at the first.
+		const after = parent && cardMove(parent, n, 1)?.b.start;
+		const line = after ? after - (card.end - card.start + 1) : parent && cardMove(parent, n, -1)?.a.start;
+		noteChosen(n);
 		replaceLines(card.start, card.end, null, false);
+		if (line) select({ start: line, end: line });
 		await formatEdited(editedLines(card.start, null, model.getLineCount()), raw);
 	};
 	/**
@@ -1091,15 +1124,19 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (!moved) return;
 		const startPath = props.path;
 		const startEpoch = workspaceResetEpoch();
-		const autoFormat = Boolean(effectiveSettingsForPath(props.path).formatOnSave);
+		const autoFormat = Boolean(resolveLiveSettingsForPath(props.path).formatOnSave);
 		const raw = autoFormat ? rawSpans(tree.root, { start: moved.start, end: moved.end }).map(moved.mapSpan) : [];
+		noteChosen({ start: payload.focusStart, end: card.end });
 		replaceLines(moved.start, moved.end, moved.lines.join("\n"), !autoFormat);
 		noteOwnEdit();
-		if (autoFormat) await formatLines(moved.start, moved.start + moved.lines.length - 1, raw);
+		// The card that was dragged, and none of those it was dragged past.
+		if (autoFormat) await formatLines(moved.newStart, moved.newStart + card.end - card.start, raw);
 		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
 		const focusOffset = Math.max(0, payload.focusStart - card.start);
 		const height = Math.max(0, card.end - payload.focusStart);
-		select({ start: moved.newStart + focusOffset, end: moved.newStart + focusOffset + height });
+		const there = { start: moved.newStart + focusOffset, end: moved.newStart + focusOffset + height };
+		select(there);
+		noteChosen(there);
 		editedHere();
 	};
 	const insertRawAt = (line: number, text: string): boolean => {
@@ -1653,7 +1690,6 @@ export function BlocksView(props: { path: string; group: number }) {
 		const inTextControl = Boolean(target?.closest("input, textarea"));
 		const mod = e.ctrlKey || e.metaKey;
 		const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-		const editor = editors[props.group];
 		const done = () => (e.preventDefault(), e.stopPropagation());
 		// Ctrl+F opens/focuses the workbench filter from anywhere inside Blocks (including toolbar & card buttons).
 		if (!editing() && mod && !e.shiftKey && !e.altKey && key === "f") return done(), openWorkbenchFilter();
@@ -1663,20 +1699,14 @@ export function BlocksView(props: { path: string; group: number }) {
 				done(),
 				void (isPathReadOnly(props.path)
 					? notify(`“${(readOnlyFolderForPath(props.path) ?? folderForPath(props.path))?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`)
-					: editor
-						? editor.trigger("blocks", e.shiftKey ? "redo" : "undo", null)
-						: e.shiftKey
-							? doc()?.model.redo()
-							: doc()?.model.undo())
+					: step(e.shiftKey ? "redo" : "undo"))
 			);
 		if (!editing() && !inTextControl && mod && !e.shiftKey && !e.altKey && key === "y")
 			return (
 				done(),
 				void (isPathReadOnly(props.path)
 					? notify(`“${(readOnlyFolderForPath(props.path) ?? folderForPath(props.path))?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`)
-					: editor
-						? editor.trigger("blocks", "redo", null)
-						: doc()?.model.redo())
+					: step("redo"))
 			);
 		// An open editor has its own keys; interactive badges & buttons handle their own Enter/Space/Arrows.
 		if (editing() || target?.closest("input, textarea, button, a")) return;
@@ -1763,6 +1793,13 @@ export function BlocksView(props: { path: string; group: number }) {
 		(key) => {
 			if (key) queueMicrotask(() => scroller?.querySelector(".selected")?.scrollIntoView({ block: "nearest" }));
 		},
+	);
+	// A button of a card is drawn anew with the card, and the keyboard was on it: after "Move down" or "Wrap in a
+	// region…" it was on nothing, and Ctrl+Z took nothing back.
+	createEffect(
+		() => read(),
+		() => queueMicrotask(() => scroller?.isConnected && keyboardIsLostIn(scroller) && scroller.focus({ preventScroll: true })),
+		{ defer: true },
 	);
 	// Leaving an edit gives the keys back to the view and clears the edit start version anchor.
 	createEffect(
@@ -3417,7 +3454,7 @@ export function BlocksView(props: { path: string; group: number }) {
 			>
 				<div
 					class="blocks-scroll"
-					ref={scroller}
+					ref={(el) => (scroller = el)}
 					tabindex={0}
 					role="group"
 					aria-label="Script and procedure workbench. Arrow keys move between cards."

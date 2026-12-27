@@ -1655,6 +1655,180 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 		expect(showSnipFn.indexOf("paletteDisposed")).toBeLessThan(showSnipFn.indexOf("snippetCache.set("));
 	});
 
+	describe("[REQ-06][REQ-08][STATE-09] what an edit of the cards leaves behind", () => {
+		/** A text with Monaco's history: steps that stay open until a stop, and a number for each state that undo brings back. */
+		const textWithHistory = (text: string, path: string) => {
+			const model = makeFakeModel(text, "ssl", path) as any;
+			type Step = { before: string; after: string; from: number; to: number };
+			const [done, undone]: [Step[], Step[]] = [[], []];
+			let [alt, highest, open] = [1, 1, false];
+			let own = text;
+			const tell = new Set<() => void>();
+			const lines = () => own.split("\n");
+			const offset = (line: number, column: number) => lines().slice(0, line - 1).reduce((sum, l) => sum + l.length + 1, 0) + column - 1;
+			const became = (value: string, id: number) => ((own = value), (alt = id), (version += 1), tell.forEach((f) => f()));
+			let version = 1;
+			return Object.assign(model, {
+				getValue: () => own,
+				getValueLength: () => own.length,
+				getLinesContent: lines,
+				getLineCount: () => lines().length,
+				getLineContent: (n: number) => lines()[n - 1]!,
+				getLineMaxColumn: (n: number) => lines()[n - 1]!.length + 1,
+				getVersionId: () => version,
+				getAlternativeVersionId: () => alt,
+				getEOL: () => "\n",
+				getOptions: () => ({ tabSize: 4, insertSpaces: false }),
+				onDidChangeContent: (f: () => void) => (tell.add(f), { dispose: () => void tell.delete(f) }),
+				pushStackElement: () => void (open = false),
+				pushEditOperations: (_: unknown, edits: { range: any; text: string }[]) => {
+					const before = own;
+					let next = own;
+					for (const e of [...edits].sort((a, b) => b.range.startLineNumber - a.range.startLineNumber))
+						next = next.slice(0, offset(e.range.startLineNumber, e.range.startColumn)) + e.text + next.slice(offset(e.range.endLineNumber, e.range.endColumn));
+					const id = ++highest;
+					if (open) Object.assign(done.at(-1)!, { after: next, to: id });
+					else done.push({ before, after: next, from: alt, to: id });
+					undone.length = 0;
+					open = true;
+					became(next, id);
+					return null;
+				},
+				undo: () => { const s = done.pop(); if (s) (open = false), undone.push(s), became(s.before, s.from); },
+				redo: () => { const s = undone.pop(); if (s) done.push(s), became(s.after, s.to); },
+			});
+		};
+		const SCRIPT = [":PROCEDURE GaugeLevel;", "\t:RETURN 1;", ":ENDPROC;", "", ":PROCEDURE WellDepth;", "\t:RETURN 2;", ":ENDPROC;", "", ":PROCEDURE RainSum;", "\t:RETURN 3;", ":ENDPROC;"];
+		/** The view as it is mounted, its keys, and a language server that marks each line it is asked to format. */
+		const mounted = async (run: (view: { model: any; key: (key: string, more?: object) => Promise<void>; chosen: () => string; scroller: any; focused: () => number }) => Promise<void>) => {
+			const root = join("/ws", "gauges");
+			const path = join(root, "src", "Levels.ssl");
+			const model = textWithHistory(SCRIPT.join("\n"), path);
+			const session = sessionMod.session as any;
+			const kept = { request: session.request, waitReady: session.waitReady, documentSymbols: session.documentSymbols, formatRanges: session.formatRanges };
+			session.waitReady = async () => {};
+			session.documentSymbols = async () => [];
+			session.formatRanges = async (m: any, [[from, to]]: [number, number][]) =>
+				m.getLinesContent().slice(from, to! + 1).flatMap((l: string, i: number) => (l && !l.endsWith("~") ? [{ range: { startLineNumber: from! + i + 1, startColumn: 1, endLineNumber: from! + i + 1, endColumn: l.length + 1 }, text: `${l}~` }] : []));
+			session.request = async (method: string) => {
+				if (method !== "ssl/syntaxTree") return null;
+				const text: string[] = model.getLinesContent();
+				const nodes = text.flatMap((l, i) => {
+					const name = /^:PROCEDURE (\w+)/.exec(l)?.[1];
+					const end = name ? text.findIndex((other, at) => at > i && other.startsWith(":ENDPROC")) : -1;
+					return name ? [{ kind: "procedure", keyword: "PROCEDURE", name, range: { start: { line: i, character: 0 }, end: { line: end, character: text[end]!.length } }, children: [] }] : [];
+				});
+				return { nodes };
+			};
+			stateMod.documents.set(path, { path, model, mtime: 1, savedVersion: 1, savedText: model.getValue(), binary: false } as any);
+			stateMod.setState((s) => {
+				s.workspace = { root, name: "gauges", folders: [{ path: root, name: "gauges", primary: true, readOnly: false }] };
+				s.groups = [{ tabs: [path], active: path, pinned: [], mode: "blocks" }];
+				s.activeGroup = 0;
+				s.cursor = { line: 1, column: 1 };
+				s.lsp = { state: "running" };
+			});
+			flush();
+			(globalThis as any).__sslCaptureJsx = true;
+			let view: any;
+			const dispose = createRoot((d) => ((view = blocksViewMod.BlocksView({ path, group: 0 })), d));
+			const parts = (node: any): any[] => (Array.isArray(node) ? node.flatMap(parts) : node?.props ? [node, ...parts(node.props.children)] : []);
+			const all = parts(view);
+			const outer = all.find((n) => typeof n.props.onKeyDown === "function");
+			const list = all.find((n) => String(n.props.class ?? "").includes("blocks-scroll"));
+			let focused = 0;
+			const scroller = Object.assign(Object.create((globalThis as any).HTMLElement.prototype), { isConnected: true, scrollTop: 0, querySelector: () => null, querySelectorAll: () => [], children: [], parentElement: null, focus: () => void focused++ });
+			list.props.ref(scroller);
+			const settle = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 0)), flush(); };
+			try {
+				await settle();
+				await run({
+					model,
+					key: async (key, more = {}) => {
+						outer.props.onKeyDown({ key, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, target: null, preventDefault() {}, stopPropagation() {}, ...more });
+						await settle();
+					},
+					chosen: () => /^:PROCEDURE (\w+)/.exec(model.getLinesContent()[stateMod.state.cursor.line! - 1] ?? "")?.[1] ?? "none",
+					scroller,
+					focused: () => focused,
+				});
+			} finally {
+				(globalThis as any).__sslCaptureJsx = false;
+				dispose();
+				Object.assign(session, kept);
+				flush();
+			}
+		};
+		const names = (model: any) => model.getLinesContent().filter((l: string) => l.startsWith(":PROC")).map((l: string) => l.slice(11));
+
+		test("a card that is moved past another is formatted, and the other is not", async () => {
+			stateMod.setState((s) => void (s.settings.formatOnSave = true));
+			await mounted(async ({ model, key }) => {
+				await key("ArrowDown", { altKey: true });
+				expect(names(model)).toEqual(["WellDepth;", "GaugeLevel;~", "RainSum;"]);
+				expect(model.getLinesContent().filter((l: string) => l.endsWith("~"))).toEqual([":PROCEDURE GaugeLevel;~", "\t:RETURN 1;~", ":ENDPROC;~"]);
+			});
+		});
+		test("a card is moved without a format where changed lines are not formatted on save", async () => {
+			await mounted(async ({ model, key }) => {
+				await key("ArrowDown", { altKey: true });
+				expect(names(model)).toEqual(["WellDepth;", "GaugeLevel;", "RainSum;"]);
+				await key("z", { ctrlKey: true });
+				expect(model.getValue()).toBe(SCRIPT.join("\n"));
+			});
+		});
+		test("undo and redo of a move choose the card that was moved", async () => {
+			stateMod.setState((s) => void (s.settings.formatOnSave = true));
+			await mounted(async ({ model, key, chosen }) => {
+				await key("ArrowDown", { altKey: true });
+				await key("ArrowDown", { altKey: true });
+				expect([names(model).at(-1), chosen()]).toEqual(["GaugeLevel;~", "GaugeLevel"]);
+				await key("z", { ctrlKey: true });
+				expect([names(model)[1], chosen()]).toEqual(["GaugeLevel;~", "GaugeLevel"]);
+				await key("z", { ctrlKey: true });
+				expect([model.getValue(), chosen()]).toEqual([SCRIPT.join("\n"), "GaugeLevel"]);
+				await key("y", { ctrlKey: true });
+				expect([names(model)[1], chosen()]).toEqual(["GaugeLevel;~", "GaugeLevel"]);
+			});
+		});
+		test("the card that comes up is chosen after one is deleted, and the deleted one after an undo", async () => {
+			await mounted(async ({ model, key, chosen }) => {
+				const { currentDialogOverlay, finishDialogOverlay } = await import("../src/view/dialogs");
+				const remove = async () => {
+					await key("Delete");
+					finishDialogOverlay(currentDialogOverlay()!, { button: "Delete", value: "" });
+					await key("Shift");
+				};
+				await key("ArrowDown");
+				expect(chosen()).toBe("WellDepth");
+				await remove();
+				expect([names(model), chosen()]).toEqual([["GaugeLevel;", "RainSum;"], "RainSum"]);
+				await remove();
+				expect([names(model), chosen()]).toEqual([["GaugeLevel;"], "GaugeLevel"]);
+				await key("z", { ctrlKey: true });
+				expect([names(model), chosen()]).toEqual([["GaugeLevel;", "RainSum;"], "RainSum"]);
+			});
+		});
+		test("a button that goes away with its card gives the keyboard to the cards, and one elsewhere does not", async () => {
+			const { rememberKeyboard } = await import("../src/view/keyboardHome");
+			await mounted(async ({ key, scroller, focused }) => {
+				const button = (parentElement: any) => Object.assign(Object.create((globalThis as any).HTMLElement.prototype), { isConnected: true, parentElement, children: [], matches: () => false, getClientRects: () => [1] });
+				const other = button(Object.assign(Object.create((globalThis as any).HTMLElement.prototype), { children: [], parentElement: null, isConnected: true }));
+				rememberKeyboard(other);
+				other.isConnected = false;
+				await key("ArrowDown", { altKey: true });
+				expect(focused()).toBe(0);
+				const moveDown = button(scroller);
+				rememberKeyboard(moveDown);
+				await key("ArrowDown", { altKey: true });
+				expect(focused()).toBe(0);
+				moveDown.isConnected = false;
+				await key("ArrowUp", { altKey: true });
+				expect(focused()).toBe(1);
+			});
+		});
+	});
+
 	test("[D10][REQ-06][ERR-04] wrap() and addNewRegion() check name !== null so empty OK triggers ERR-04 blank-name refusal instead of silently aborting", () => {
 		expect(regionNameRefusal("")).toBeString();
 		expect(regionNameRefusal("   ")).toBeString();
@@ -1954,7 +2128,7 @@ describe("Architectural Contracts, Spec Defaults & Public Repo Hygiene (CTR-01..
 
 		// Per-folder formatOnSave on card drag relocation & visible selection resolution
 		const dropCard = between(blocksSrc, "const dropCardPayload = async (", "const insertRawAt = (");
-		expect(dropCard).toContain("effectiveSettingsForPath(props.path).formatOnSave");
+		expect(dropCard).toContain("resolveLiveSettingsForPath(props.path).formatOnSave");
 		expect(dropCard).not.toContain("state.settings.formatOnSave");
 		expect(between(blocksSrc, "const findSelectedKey = () => {", "const clampLine = (line: number) => {")).toContain("resolveVisibleSelectionKey");
 		expect(between(blocksSrc, "const visible = createMemo(() => {", "const selectedNode = () => {")).toContain("hideEntries: Boolean(normFilter())");
