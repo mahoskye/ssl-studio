@@ -255,6 +255,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | Cell rewritten | Caret at its end | The caret stays at its word where that is there once, also with new text on both sides. |
 | `2026-12-26` | A step put between | 1, 2, 2 | Enter in a numbered list numbers the items below again, in both views and in a callout. |
 | `2026-12-26` | Click, long callout | Page at its end | The line that was clicked stays under the pointer as the callout becomes text. |
+| `2026-12-26` | Click by a table | Letters went nowhere | In the empty part beside a table's cells it opens the nearest one, at its end. |
 | `2026-12-26` | Escape in a quote | Broke the quote | The cursor comes behind the marks of the next line, of a list and a task too. |
 
 ---

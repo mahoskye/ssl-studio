@@ -1653,6 +1653,23 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			openedByPress(ctrl.activeTextarea, at, e);
 		});
 
+		// A press beside the cells is for the one next to it, as in a text one right of a line's end is for the line. The
+		// keyboard was on the block itself after it, and letters went nowhere.
+		root.addEventListener("mousedown", (e) => {
+			if (e.button !== 0 || e.shiftKey || ctrl.readMode || ![root, scroll, gridRow].includes(e.target as HTMLDivElement)) return;
+			// The bar that a wide table is scrolled by.
+			if (e.clientY >= scroll.getBoundingClientRect().top + scroll.clientHeight) return;
+			const nearest = <T extends Element>(all: readonly T[], fits: (at: DOMRect) => boolean) => all.find((each) => fits(each.getBoundingClientRect())) ?? all.at(-1);
+			const row = nearest([...tableEl.querySelectorAll("tr")], ({ bottom }) => e.clientY <= bottom);
+			const cell = row && nearest([...row.children] as HTMLTableCellElement[], ({ right }) => e.clientX <= right);
+			if (!cell) return;
+			e.preventDefault();
+			e.stopPropagation();
+			ctrl.selectedRange = null;
+			applyRangeClasses();
+			ctrl.openCell(Number(cell.dataset.row), Number(cell.dataset.col), { atEnd: true });
+		});
+
 		tableEl.addEventListener("click", (e) => {
 			const anchor = (e.target instanceof Element ? e.target : null)?.closest<HTMLAnchorElement>("a[href]");
 			if (!anchor) return;

@@ -7979,6 +7979,17 @@ export const breaks: readonly Break[] = [
 		test: "test/markdownLiveViewAssurance.test.ts",
 		name: "a line of a long callout that is clicked stays under the pointer, and one that is gone to is shown",
 	},
+	{
+		task: "write",
+		what: "After a click beside a small table letters go nowhere",
+		spec: "markdown-live-preview-and-inspector",
+		id: "REQ-03",
+		file: "src/view/editor/cmLiveTable.ts",
+		find: "if (e.button !== 0 || e.shiftKey || ctrl.readMode || ![root, scroll, gridRow].includes(e.target as HTMLDivElement)) return;",
+		replace: "if (e.button !== 0 || e.button === 0) return;",
+		test: "test/markdownLiveViewAssurance.test.ts",
+		name: "a click beside a table's cells opens the one next to it, and letters go there",
+	},
 ];
 
 /** A file's text with the break in it. */

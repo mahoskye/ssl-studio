@@ -5811,6 +5811,31 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		expect(it.text()).toBe("> [!note] When\n> 1. one\n> 2. new\n> words\n> 3. two\n> 4. red\n\nend");
 	});
 
+	test("a click beside a table's cells opens the one next to it, and letters go there", async () => {
+		for (const [x, y, value] of [[300, 15, "Note"], [300, 45, "two"], [300, 75, "red"], [300, 90, "red"], [20, 90, "one"]] as const) {
+			const it = await page(`# A\n\n${T1}\n\nend`);
+			const card: any = it.card();
+			const scroll = card.querySelector(".cm-md-table-scroll");
+			scroll.getBoundingClientRect = () => ({ top: 0, bottom: 110 });
+			scroll.clientHeight = 100;
+			card.querySelectorAll("tr").forEach((row: any, i: number) => {
+				row.getBoundingClientRect = () => ({ bottom: 30 * i + 30 });
+				row.children.forEach((cell: any, n: number) => void (cell.getBoundingClientRect = () => ({ right: 100 * n + 100 })));
+			});
+			const press = async (at: any, more = {}) => {
+				const e = Object.assign(new Event("mousedown", { bubbles: true, cancelable: true }), { button: 0, clientX: x, clientY: y, ...more });
+				at.dispatchEvent(e);
+				await settled();
+				return e.defaultPrevented;
+			};
+			// Not on the bar it is scrolled by, and not with Shift, which marks.
+			expect([await press(scroll, { clientY: 105 }), await press(scroll, { shiftKey: true }), Boolean(it.box())]).toEqual([false, false, false]);
+			expect([await press(scroll), it.box()?.value]).toEqual([true, value]);
+			await it.type("X");
+			expect(it.text()).toBe(`# A\n\n${T1.replace(value, `${value}X`)}\n\nend`);
+		}
+	});
+
 	test("a line of a long callout that is clicked stays under the pointer, and one that is gone to is shown", async () => {
 		const global = globalThis as any;
 		const { focusBox } = await import("../src/view/editor/cmLiveShared");
