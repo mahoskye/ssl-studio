@@ -1696,6 +1696,68 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		);
 	});
 
+	test("[REQ-09] the line of the chosen cell is kept for a restart and for a view of another kind, and a table that has it opens there", async () => {
+		const g = globalThis as any;
+		const path = stateMod.canonical(join("/ws", "line.csv"));
+		const model = makeFakeModel("id,state,by\n1,open,AB\n2,done,CD\n3,open,EF\n", "csv");
+		const lines = () => model.getValue().split("\n") as string[];
+		Object.assign(model, {
+			getPositionAt: (at: number) => {
+				const above = model.getValue().slice(0, at).split("\n");
+				return { lineNumber: above.length, column: above.at(-1)!.length + 1 };
+			},
+			getLineCount: () => lines().length,
+			getLineMaxColumn: (line: number) => lines()[line - 1]!.length + 1,
+			getOffsetAt: ({ lineNumber, column }: { lineNumber: number; column: number }) => lines().slice(0, lineNumber - 1).join("\n").length + (lineNumber > 1 ? 1 : 0) + column - 1,
+		});
+		stateMod.documents.set(path, { path, model, mtime: 1, savedVersion: 1, binary: false } as any);
+		const held: unknown[] = [];
+		await withMockBackendWs(
+			async (method, args) => (method === "clipboard" ? (held.push(args[0]), true) : null),
+			async () => {
+				const before = snapshot(stateMod.state).workspace;
+				stateMod.setState((s) => { s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] } as any; });
+				flush();
+				await stateMod.restoreTabs();
+				g.__sslCaptureJsx = true;
+				const el = {};
+				/** What Ctrl+C has right after the table opened, once these keys were pressed. */
+				const shown = async (...keys: string[]) => {
+					const { value: root, dispose } = trackRoot(() => tableMod.TableView({ path, group: 0 }) as any);
+					try {
+						for (const [key, more] of [["", {}], ...keys.map((key) => [key, {}]), ["c", { ctrlKey: true }], ["", {}]] as const) {
+							if (key) root.props.onKeyDown({ key, shiftKey: false, target: el, currentTarget: el, preventDefault() {}, stopPropagation() {}, ...(more as object) });
+							flush();
+							await new Promise((next) => setTimeout(next, 10));
+							flush();
+						}
+						return held.splice(0).at(-1);
+					} finally {
+						dispose();
+					}
+				};
+				try {
+					expect(await shown("ArrowDown", "ArrowDown", "ArrowRight")).toBe("done");
+					expect(stateMod.rememberedPlace(path)).toEqual({ line: 3, column: 3, top: 1 });
+					// A restart, or a text that is a table now.
+					forgetPlaces();
+					stateMod.rememberPlace(path, { line: 4, column: 8, top: 1 });
+					expect(await shown()).toBe("EF");
+					// At the top there is nothing to go to.
+					forgetPlaces();
+					stateMod.rememberPlace(path, { line: 1, column: 1, top: 1 });
+					expect(await shown()).toBeUndefined();
+				} finally {
+					delete g.__sslCaptureJsx;
+					stateMod.setState((s) => { s.workspace = before as any; });
+					flush();
+					stateMod.documents.delete(path);
+					forgetPlaces();
+				}
+			},
+		);
+	});
+
 	test("[REQ-07] cells that are copied, pasted, filled or emptied say nothing over the table, except what was left out or not copied", async () => {
 		const g = globalThis as any;
 		const path = join("/ws", "quiet.csv");

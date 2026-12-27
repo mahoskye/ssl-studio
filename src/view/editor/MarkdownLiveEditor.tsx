@@ -63,6 +63,7 @@ import {
 	setMarkdownMode,
 	setState,
 	state,
+	takePlaceInHalf,
 	takeReveal,
 	workspaceKey,
 	workspaceResetEpoch,
@@ -132,13 +133,21 @@ type SavedLiveView = { anchor: number; head: number; scrollTop: number; folds?: 
 /** By the tab and by the file, two to a document. They outlive the tab. */
 const savedLiveViews = placesByTab<SavedLiveView>(160);
 
+/** Gives the keyboard to a document that is only read. Its page moves by the keys then, and stays where it is. Only one who comes there with Tab sees a frame around it. */
+export function keyboardToReader(host: HTMLElement | null | undefined) {
+	if (!host) return;
+	host.dataset.given = "";
+	host.addEventListener("blur", () => delete host.dataset.given, { once: true });
+	host.focus({ preventScroll: true });
+}
+
 /** Whether a key would write or take away something in an open document. Space and Enter are not among them: they turn the page and follow a link where nothing can be written. */
 export const wouldWrite = (e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "isComposing">): boolean =>
 	!e.isComposing && !e.altKey && (e.ctrlKey || e.metaKey ? /^[vx]$/i.test(e.key) : (e.key.length === 1 && e.key !== " ") || e.key === "Backspace" || e.key === "Delete");
-/** Whether somebody writes in a document that takes no letters. A click in one leaves the keyboard with the page, so the window hears for it. */
+/** Whether somebody writes in a document that takes no letters, and not in a box in it. */
 export function typedInVain(e: KeyboardEvent, host: HTMLElement | undefined): boolean {
 	const has = document.activeElement;
-	return !e.defaultPrevented && wouldWrite(e) && (!has || has === document.body || Boolean(host?.contains(has) && !has.closest("input, textarea, select, .cm-panel")));
+	return !e.defaultPrevented && wouldWrite(e) && Boolean(has && host?.contains(has) && !has.closest("input, textarea, select, .cm-panel"));
 }
 
 function safeDecodeFragment(raw: string): string {
@@ -1470,7 +1479,15 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			folds,
 		});
 	};
-	onCleanup(whileShown(() => props.path, () => props.group, saveView));
+	const placeNow = () => {
+		if (!cmView || !hostEl || !taken) return undefined;
+		const top = currentTopLine(cmView);
+		if (untrack(isRead)) return { line: top, column: 1, top };
+		const head = cmView.state.selection.main.head;
+		const at = cmView.state.doc.lineAt(head);
+		return { line: at.number, column: head - at.from + 1, top };
+	};
+	onCleanup(whileShown(() => props.path, () => props.group, saveView, placeNow));
 
 	const applyReveal = () => {
 		if (state.activeGroup !== props.group) return;
@@ -1580,9 +1597,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	onSettled(() => {
 		if (!cmMountEl) return;
 		const initial = (model?.getValue() ?? "").replace(/\r\n/g, "\n");
-		const saved = savedLiveViews.of(props.path, props.group);
+		const half = takePlaceInHalf(props.path, props.group);
+		const saved = half ? undefined : savedLiveViews.of(props.path, props.group);
 		// The first time since the folder was opened: where it was left the last time.
-		const left = saved ? undefined : rememberedPlace(props.path);
+		const left = saved ? undefined : (half ?? rememberedPlace(props.path));
 		const anchor = takeMarkdownSyncAnchor(props.group, props.path);
 		// Where this view left it itself, it knows the place to the dot.
 		const syncAnchor = (saved && anchor?.live ? null : anchor) ?? (left && { line: left.line, column: left.column, topLine: left.top });
@@ -1956,10 +1974,11 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		syncCursorState(cmView, false);
 		applyReveal();
 		const keepExternalFocus = shouldPreserveExternalFocusOnMount(hostEl?.closest(".group") ?? hostEl, document.activeElement, document.body);
-		if (!isRead() && state.activeGroup === props.group && !openedForALook(props.path) && !keepExternalFocus) {
+		if (state.activeGroup === props.group && !openedForALook(props.path) && !keepExternalFocus) {
 			queueMicrotask(() => {
 				if (shouldPreserveExternalFocusOnMount(hostEl?.closest(".group") ?? hostEl, document.activeElement, document.body)) return;
-				cmView?.focus();
+				if (isRead()) keyboardToReader(hostEl);
+				else cmView?.focus();
 			});
 		}
 
@@ -2010,13 +2029,20 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	);
 
 	// Seamlessly switch between Live and Read modes on the SAME CM6 instance with zero flash or scroll jump!
+	let hadKeyboard = false;
 	createEffect(
-		() => isRead(),
+		() => {
+			const read = isRead();
+			// Asked before it is drawn: what can have the keyboard is another part of the page then, and the one that had it lets go of it.
+			hadKeyboard = Boolean(cmView && (document.activeElement === hostEl || cmView.contentDOM.contains(document.activeElement)));
+			return read;
+		},
 		(read) => {
 			if (!cmView) return;
 			if (read) {
 				setSelBubble(null);
 			}
+			if (hadKeyboard) queueMicrotask(() => (read ? keyboardToReader(hostEl) : cmView?.focus()));
 			untrack(() =>
 				cmView!.dispatch({
 					effects: [
@@ -2165,6 +2191,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				}
 			}}
 			onMouseDown={(e) => {
+				// The text's own part of the press takes the keyboard from everything, for a text that cannot have it.
+				if (isRead()) queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && keyboardToReader(hostEl));
 				// In Live mode, clicking empty page margin below editor puts cursor at the end (Obsidian feel).
 				if (!isRead() && (e.target === hostEl || e.target === pageEl)) {
 					if (!cmView) return;

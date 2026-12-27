@@ -8,14 +8,14 @@ import { bringFindBarBack } from "./findBar";
 import { continueLists } from "./markdownKeys";
 import { listsWhileTyping } from "./markdownLinks";
 import { emitSplitScrollSync, liveEditorAt, placeInSource, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor } from "./liveBridge";
-import { MarkdownLiveEditor } from "./MarkdownLiveEditor";
+import { keyboardToReader, MarkdownLiveEditor } from "./MarkdownLiveEditor";
 import { Icon } from "../Icon";
 import { RegionBoundary } from "../RegionBoundary";
 import { tabShown } from "../recentTabs";
 import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, mention, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tableTextMode, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
+import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, mention, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tableTextMode, takePlaceInHalf, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
 import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
@@ -60,6 +60,7 @@ import { getPath, SERVER_DEFAULTS } from "../../shared/styleProfile";
 import { level, RULER_MARGIN, rulerColumns } from "../../shared/houseStyle";
 import { noteCursor } from "../navigation";
 import { forgetPlaces, placesByTab, whileShown } from "./places";
+import type { FilePlace } from "./sessionTabs";
 
 /** Under a view that failed (RegionBoundary): what still works, since the tab strip above it does. */
 const VIEW_FAILED_HINT = "The file is still open: another view of it, or closing its tab, works as before.";
@@ -587,9 +588,8 @@ export function EditorGroup(props: { index: number }) {
 		});
 		/** Where the file is now, for the next time the folder is opened. Not while the editor goes from one file to another. */
 		const notePlace = () => {
-			const at = editor.getPosition();
-			if (!shown || !at || !isMonacoVisible() || editor.getModel() !== documents.get(shown)?.model) return;
-			rememberPlace(shown, { line: at.lineNumber, column: at.column, top: editor.getVisibleRanges()[0]?.startLineNumber ?? 1 });
+			const place = placeNow();
+			if (place) rememberPlace(shown!, place);
 		};
 		editor.onDidScrollChange((e) => {
 			if (!e.scrollTopChanged) return;
@@ -650,7 +650,7 @@ export function EditorGroup(props: { index: number }) {
 					if (disposed || state.activeGroup !== props.index || !showLive()) return;
 					const deferred = liveEditorAt(props.index);
 					if (deferred) deferred.focus();
-					else section?.querySelector<HTMLElement>(".cm-content")?.focus();
+					else keyboardToReader(section?.querySelector<HTMLElement>(".cm-md-host"));
 				});
 				return;
 			}
@@ -684,8 +684,14 @@ export function EditorGroup(props: { index: number }) {
 		if (!model || model.isDisposed()) return;
 		codePlaces.keep(path, props.index, editor.saveViewState());
 	}
+	/** The line and the column of the cursor, and the line at the top of the page. */
+	function placeNow(): FilePlace | undefined {
+		const at = editor?.getPosition();
+		if (disposed || !shown || !at || !untrack(isMonacoVisible) || editor.getModel() !== documents.get(shown)?.model) return undefined;
+		return { line: at.lineNumber, column: at.column, top: editor.getVisibleRanges()[0]?.startLineNumber ?? 1 };
+	}
 	// A tab about to leave for another group: where it was is kept now, since the group it goes to may ask first.
-	onCleanup(whileShown(() => shown, () => props.index, () => !disposed && shown && keepView(shown)));
+	onCleanup(whileShown(() => shown, () => props.index, () => !disposed && shown && keepView(shown), placeNow));
 
 	function reveal(path: string): ReturnType<typeof takeReveal> {
 		const r = takeReveal(path);
@@ -775,11 +781,12 @@ export function EditorGroup(props: { index: number }) {
 				shown = doc ? path : null;
 				if (doc && monacoShown) bringFindBarBack(ed);
 				if (doc) {
-					const view = codePlaces.of(path!, index);
+					const half = takePlaceInHalf(path!, index);
+					const view = half ? undefined : codePlaces.of(path!, index);
 					if (view) ed.restoreViewState(view);
 					else if (monacoShown) {
 						// The first time since the folder was opened: where it was left the last time.
-						const place = rememberedPlace(path!);
+						const place = half ?? rememberedPlace(path!);
 						if (place) {
 							const lines = doc.model.getLineCount();
 							const line = Math.min(place.line, lines);

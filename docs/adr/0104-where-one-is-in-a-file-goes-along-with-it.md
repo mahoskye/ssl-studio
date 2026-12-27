@@ -30,7 +30,14 @@
   has the keyboard if the old one had it. What is kept by a text's version, as
   the breakpoints are, hears of it (`onUndoCarried`).
 - **From one kind of view to another go the line and the column:** a new file
-  saved as a document, a document renamed to a text.
+  saved as a document, a document renamed to a text. A table tells the line of
+  its chosen cell.
+- **Two halves that show one file are two places,** also over a restart. With
+  one half closed the file is where the other one is.
+- **Undo stops at a saved text** before it goes on back, as in VS Code.
+- **A document that is only read has the keyboard** like any other view in
+  front, so that `Enter` is not meant for the tab one came from. A frame is
+  drawn around it only for somebody who comes there with `Tab`.
 - **What comes to be at the first path is a new file.** Nothing that was kept
   by that path counts for it.
 - **A group that shows a file which another one shows too begins where that one
@@ -48,4 +55,7 @@
 - `carryUndo.ts` uses names that Monaco does not publish. Where they are not
   there, Undo begins anew, and nothing else changes.
 - A table whose columns are others by then is shown from its top.
+- What a table was sorted and filtered by is not kept over a restart, only its
+  chosen cell. Of a file whose tab in one half is behind another, a restart
+  knows one place.
 - A new view keeps its place with `placesByTab` and `whileShown`.

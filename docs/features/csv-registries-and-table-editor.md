@@ -166,6 +166,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-27 | Copy, paste, fill | No notice over the table, except for what was left out (ADR 0103). |
 | 2026-12-27 | Place in a table | Sorting, filters, cells and scroll are there again with the tab (`REQ-09`, ADR 0104). |
 | `2026-12-27` | Frame of the table | Broken by the rows | It lies over the rows and columns that stay put. |
+| `2026-12-27` | Table, restart | At its top | The chosen cell is chosen again, by its line. A text made of the table opens there. |
 
 ---
 

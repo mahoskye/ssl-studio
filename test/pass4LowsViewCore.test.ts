@@ -1156,6 +1156,15 @@ describe("ADR 0042: unsaved text is kept, and comes back when the folder is open
 		expect(textOf(B)).toBe("two\n");
 	});
 
+	test("a new file that both halves showed comes back in both", async () => {
+		backendOf({}, [{ path: "untitled:Untitled-2", text: "draft\n" }]);
+		const half = { tabs: ["untitled:Untitled-2", "untitled:Untitled-7"], active: "untitled:Untitled-2" };
+		localStorage.setItem("ssl-studio.tabs:/ws", JSON.stringify({ groups: [half, half], activeGroup: 1 }));
+		await restoreTabs();
+		flush();
+		expect(tabs()).toEqual([["untitled:Untitled-2"], ["untitled:Untitled-2"]]);
+	});
+
 	test("a file that changed on disk meanwhile comes back with the kept text, marked: it is said, and saving asks which to keep", async () => {
 		for (const diskDate of [5, 1]) {
 			resetAll();

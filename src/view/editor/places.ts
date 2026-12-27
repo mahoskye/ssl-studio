@@ -2,6 +2,8 @@
 // looked at. A view is made anew each time its tab comes in front, or its file goes on under another name, and takes up here
 // what it left.
 
+import type { FilePlace } from "./sessionTabs";
+
 /** By the tab, since two groups show one file at two places, and by the file alone, for a group that shows it the first time. */
 const keyOf = (path: string, group?: number) => `${group ?? ""}:${path}`;
 const pathOf = (key: string) => key.slice(key.indexOf(":") + 1);
@@ -36,19 +38,29 @@ export function keptByPath<M extends Map<string, any>>(map: M): M {
 	return map;
 }
 
-const showing = new Set<(path: string, group?: number, butNot?: number) => void>();
-/** A view that is shown says how it keeps its place, for when it has to at once. Returns how to end that. */
-export function whileShown(path: () => string | null, group: () => number | undefined, keep: () => void): () => void {
-	const told = (of: string, at?: number, butNot?: number) => {
-		const here = group() ?? 0;
-		if (of === path() && here !== butNot && (at === undefined || at === here)) keep();
-	};
-	showing.add(told);
-	return () => void showing.delete(told);
+type Shown = { path(): string | null; group(): number | undefined; keep(): void; place?(): FilePlace | undefined };
+const showing = new Set<Shown>();
+/** A view that is shown says how it keeps its place, for when it has to at once, and which line that is. Returns how to end that. */
+export function whileShown(path: Shown["path"], group: Shown["group"], keep: Shown["keep"], place?: Shown["place"]): () => void {
+	const view = { path, group, keep, place };
+	showing.add(view);
+	return () => void showing.delete(view);
 }
 
 /** Has the views that show a file keep where they are in it now, in one group or in all but one that has just been given it and is at its top. */
-export const keepPlaces = (path: string, group?: number, butNot?: number): void => showing.forEach((told) => told(path, group, butNot));
+export function keepPlaces(path: string, group?: number, butNot?: number) {
+	for (const view of showing) {
+		const here = view.group() ?? 0;
+		if (path === view.path() && here !== butNot && (group === undefined || group === here)) view.keep();
+	}
+}
+
+/** Which files are shown now, in which group, and at which line. */
+export const placesShown = (): { path: string; group: number; place: FilePlace }[] =>
+	[...showing].flatMap((view) => {
+		const [path, place] = [view.path(), view.place?.()];
+		return path && place ? [{ path, group: view.group() ?? 0, place }] : [];
+	});
 
 /** An open file goes on under another path: where one was in it is there as well. */
 export function placesGoAlong(from: string, to: string) {

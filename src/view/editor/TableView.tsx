@@ -178,11 +178,14 @@ import {
 	onWorkspaceFullReset,
 	openFile,
 	readOnlyFolderForPath,
+	rememberedPlace,
+	rememberPlace,
 	revealSignal,
 	save,
 	saveSetting,
 	setState,
 	state,
+	takePlaceInHalf,
 	takeReveal,
 	workspaceKey,
 	workspaceResetEpoch,
@@ -191,6 +194,7 @@ import {
 import { CsvCodeCheckDialog } from "./CsvCodeCheckDialog";
 import { CsvFormatDialog } from "./CsvFormatDialog";
 import { placesByTab, whileShown } from "./places";
+import type { FilePlace } from "./sessionTabs";
 import { registerTableColumnJump, registerTableFind, unregisterTableColumnJump, unregisterTableFind } from "./liveBridge";
 import { rowsAsked, rowsShown } from "./tableRows";
 import "./findBar.css";
@@ -1235,15 +1239,42 @@ export function TableView(props: { path: string; group?: number }) {
 			left: scrollEl?.scrollLeft ?? 0,
 		});
 	};
-	onCleanup(whileShown(() => props.path, () => props.group, () => untrack(keepPlace)));
+	/** The line and the column of the chosen cell in the file: what a start of the app, and a view of another kind, know of a table's place. */
+	const placeNow = (): FilePlace | undefined => {
+		const cell = activeCell();
+		const start = takenUp && cell && !cell.ghost ? table().rows[cell.row]?.[cell.column]?.start : undefined;
+		if (start === undefined || isModelGone()) return undefined;
+		const at = model!.getPositionAt(start);
+		// With some of what stands above it, as a table shows a cell that was looked for.
+		return { line: at.lineNumber, column: at.column, top: Math.max(1, at.lineNumber - 12) };
+	};
+	createEffect(
+		() => activeCell(),
+		(cell) => {
+			const place = cell && untrack(placeNow);
+			if (place) rememberPlace(props.path, place);
+		},
+	);
+	onCleanup(whileShown(() => props.path, () => props.group, () => untrack(keepPlace), () => untrack(placeNow)));
 	onCleanup(() => untrack(keepPlace));
 	let takenUp = false;
 	/** The table is as it was left, if it still has those columns. What is asked for of it beside that comes after. */
 	const takeUp = () => {
 		if (takenUp || disposed) return;
-		const place = tablePlaces.of(props.path, props.group);
+		const half = takePlaceInHalf(props.path, props.group);
+		const place = half ? undefined : tablePlaces.of(props.path, props.group);
 		takenUp = true;
-		if (!place) return;
+		if (!place) {
+			// The first time since the folder was opened, or since it had another kind of view.
+			const left = half ?? rememberedPlace(props.path);
+			const cell = left && left.line > 1 ? cellAt(left) : null;
+			if (!cell || hiddenCols().has(cell.column)) return;
+			setActiveCell({ ghost: false, row: cell.row, column: cell.column });
+			flush();
+			ensureVisRowInWindow(visEntryIdxForRow(cell.row), "center");
+			queueMicrotask(() => !disposed && body?.querySelector(`tr[data-row="${cell.row}"] > td[data-col="${cell.column}"]`)?.scrollIntoView({ block: "center", inline: "nearest" }));
+			return;
+		}
 		setHasHeader(place.hasHeader);
 		setDelimiterOverride(place.delimiter);
 		flush();
@@ -5288,10 +5319,11 @@ export function TableView(props: { path: string; group?: number }) {
 		return { lineStart, lineEnd, offset };
 	};
 
-	const revealAt = (r: Reveal) => {
+	/** The cell that a line and a column of the text are in, or the nearest one. */
+	const cellAt = (r: Pick<Reveal, "line" | "column">): { row: number; column: number } | null => {
 		const raw = model?.getValue() ?? text();
 		const t = table();
-		if (!t.rows.length) return;
+		if (!t.rows.length) return null;
 		const { lineStart, lineEnd, offset } = offsetAtLineCol(raw, r.line, r.column ?? 1);
 		let matchedRow = -1;
 		for (let i = 0; i < t.rows.length; i++) {
@@ -5327,6 +5359,13 @@ export function TableView(props: { path: string; group?: number }) {
 				if (foundInHeader >= 0) matchedCol = foundInHeader;
 			}
 		}
+		return { row: matchedRow, column: matchedCol };
+	};
+
+	const revealAt = (r: Reveal) => {
+		const at = cellAt(r);
+		if (!at) return;
+		const { row: matchedRow, column: matchedCol } = at;
 		if (hiddenCols().has(matchedCol)) showCol(matchedCol);
 		expandGroupForRow(matchedRow);
 		pinRowIfFiltered(matchedRow);

@@ -1926,6 +1926,7 @@ describe("Cycle 3 Adversarial QA Ratchets — StyleProfile Resets/Leak, Disk Rel
 				uri: { scheme: "file", fsPath: secSettingsPath, toString: () => `file://${secSettingsPath}` },
 				isDisposed: () => false,
 				getLanguageId: () => "json",
+				pushStackElement() {},
 				getValue: () => '{"ssl":{"format":{"indentStyle":"space","indentSize":2}}}\n',
 				getAlternativeVersionId: () => 2,
 				getEOL: () => "\n",

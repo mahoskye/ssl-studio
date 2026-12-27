@@ -272,6 +272,7 @@ function createMockModel(text: string, language: string, uri: MockUri) {
 		onWillDispose: () => ({ dispose: () => {} }),
 		updateOptions() {},
 		detectIndentation() {},
+		pushStackElement() {},
 		isDisposed: () => disposed,
 		dispose: () => {
 			disposed = true;

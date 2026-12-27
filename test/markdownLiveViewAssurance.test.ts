@@ -544,7 +544,7 @@ const {
 const { computeMinimalTextChange, cursorsAfter, placeAfter, textChanges } = await import("../src/shared/textChanges");
 const { emitSplitScrollSync, liveEditorAt, onSplitScrollSync, registerLiveEditor, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor, unregisterLiveEditor } = await import("../src/view/editor/liveBridge");
 const { mdOutline, setMdOutline } = await import("../src/view/editor/mdOutline");
-const { MarkdownLiveEditor, selShortcutTitle, shouldOpenReadFind, typedInVain } = await import("../src/view/editor/MarkdownLiveEditor");
+const { keyboardToReader, MarkdownLiveEditor, selShortcutTitle, shouldOpenReadFind, typedInVain } = await import("../src/view/editor/MarkdownLiveEditor");
 const { activeDocIfCurrent, buildTemplaterContext, createWithText, insertCalloutInteractive, insertImageInteractive, newNoteFromTemplate, templatesFolderPath } = await import("../src/view/templater");
 const { applyMinimalModelEdit, Objects, outlineMenuItems } = await import("../src/view/panels/Objects");
 const { recall } = await import("../src/view/graph/canvas");
@@ -2144,12 +2144,12 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 		const host = { contains: (el: unknown) => el === box || el === link } as any;
 		const press = (key: string, more: object = {}) => typedInVain({ key, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, defaultPrevented: false, ...more } as KeyboardEvent, host);
 		try {
-			// After a click in such a document the page itself has the keyboard.
-			for (const [has, hears] of [[page.body, true], [null, true], [link, true], [box, false], [elsewhere, false]] as const) {
+			// A key pressed while nothing has the keyboard is not meant for it: a click in the document gives it the keyboard.
+			for (const [has, hears] of [[link, true], [box, false], [elsewhere, false], [page.body, false], [null, false]] as const) {
 				page.activeElement = has;
 				expect(press("a")).toBe(hears);
 			}
-			page.activeElement = page.body;
+			page.activeElement = link;
 			const writes = [press("7"), press("Backspace"), press("Delete"), press("v", { ctrlKey: true }), press("V", { metaKey: true }), press("x", { ctrlKey: true })];
 			expect(writes).toEqual(writes.map(() => true));
 			const others = [press(" "), press("Enter"), press("ArrowDown"), press("Escape"), press("c", { ctrlKey: true }), press("f", { altKey: true }), press("a", { isComposing: true }), press("a", { defaultPrevented: true })];
@@ -2158,6 +2158,24 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 			page.activeElement = had;
 		}
 		expect(readSrc("src/view/editor/MarkdownLiveEditor.tsx")).toMatch(/if \(isReadOnlyFile\(\) && props\.mode !== "read" && state\.activeGroup === props\.group && state\.centerView === "editors" && typedInVain\(e, hostEl\)\) \{[\s\S]{0,200}is marked read-only\. Unlock the folder to edit this document\./);
+	});
+
+	test("[REQ-01] a document that is only read has the keyboard once it is opened, clicked, locked or gone back to, without a frame around it", () => {
+		const [heard, focused] = [new Map<string, () => void>(), [] as unknown[]];
+		const host = { dataset: {} as Record<string, string>, addEventListener: (kind: string, told: () => void) => heard.set(kind, told), focus: (how: unknown) => focused.push(how) };
+		keyboardToReader(host as any);
+		keyboardToReader(null);
+		// The page stays where it is, and one who comes there with Tab sees where the keyboard is.
+		expect([focused, host.dataset]).toEqual([[{ preventScroll: true }], { given: "" }]);
+		heard.get("blur")!();
+		expect(host.dataset).toEqual({});
+		expect(readSrc("src/view/editor/cmLive.css")).toContain(".cm-md-host[data-given]:focus { outline: none; }");
+		const live = readSrc("src/view/editor/MarkdownLiveEditor.tsx");
+		expect(live).toContain("if (isRead()) keyboardToReader(hostEl);\n\t\t\t\telse cmView?.focus();");
+		expect(live).toMatch(/const read = isRead\(\);[^;]*\n\s*hadKeyboard = [^;]*;\s*return read;/);
+		expect(live).toContain("if (hadKeyboard) queueMicrotask(() => (read ? keyboardToReader(hostEl) : cmView?.focus()));");
+		expect(live).toMatch(/onMouseDown=\{\(e\) => \{[^{}]*if \(isRead\(\)\) queueMicrotask\(\(\) => \(!document\.activeElement \|\| document\.activeElement === document\.body\) && keyboardToReader\(hostEl\)\);/);
+		expect(readSrc("src/view/editor/EditorGroup.tsx")).toContain('else keyboardToReader(section?.querySelector<HTMLElement>(".cm-md-host"));');
 	});
 
 	test("[C2-MD-02] [CTR-13] [ERR-06] [REQ-06] [REQ-07] [REQ-13] [REQ-14] multi-root Primary-at-index-1+ scopes backend linksTo, image resolution, image listing, and Secondary heading rename with RO Primary", async () => {

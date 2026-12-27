@@ -5,7 +5,7 @@ import { flush } from "solid-js";
 import { realModels } from "./realEditor";
 import { connectTestRpc, dialogs, dirty, disconnectTestRpc, documents, fakeModels, files, making, PROCEDURE, resetAll, save, setState, textOf } from "./viewWithFakeServer";
 
-const { fileRenamed, focusRequest, moveTab, newUntitled, openFile, rememberedPlace, rememberPlace, restoreTabs } = await import("../src/view/state");
+const { closeTab, fileRenamed, focusRequest, moveTab, newUntitled, openFile, rememberedPlace, rememberPlace, restoreTabs, takePlaceInHalf } = await import("../src/view/state");
 const { forgetPlaces, keptByPath, keptByTab, placesByTab, whileShown } = await import("../src/view/editor/places");
 
 const [demo, fake] = ["/ws/src/Demo.ssl", making.model];
@@ -177,6 +177,84 @@ describe("a file under another path", () => {
 		fileRenamed("/ws/docs/Same.md", "/ws/docs/New.txt");
 		flush();
 		expect([documentAt.of("/ws/docs/New.txt", 0), rememberedPlace("/ws/docs/New.txt")]).toEqual([undefined, { ...place, line: 1 }]);
+	});
+
+	test("a script that both halves show is in each where it was left after a restart, and where the half is that stays when one is closed", async () => {
+		const line = (n: number) => ({ line: n, column: 1, top: n });
+		const root = (to: string) => (setState((s) => void (s.workspace = { root: to, name: "ws", folders: [{ path: to, name: "ws", primary: true }] })), flush());
+		/** What was written is read again. */
+		const restart = async () => {
+			await Bun.sleep(550);
+			root("/other");
+			rememberedPlace(demo);
+			root("/ws");
+		};
+		await restoreTabs();
+		await open();
+		setState((s) => void s.groups.push({ tabs: [demo], active: demo }));
+		flush();
+		let [left, right] = [line(153), line(3)];
+		const views = [whileShown(() => demo, () => 0, () => {}, () => left), whileShown(() => demo, () => 1, () => {}, () => right)];
+		try {
+			// Only the second one moves.
+			rememberPlace(demo, (right = line(41)));
+			await restart();
+			expect([rememberedPlace(demo), takePlaceInHalf(demo, 0), takePlaceInHalf(demo, 1)]).toEqual([line(41), line(153), line(41)]);
+			// It counts for the first view there, and not for one that is made later.
+			expect(takePlaceInHalf(demo, 1)).toBeUndefined();
+			// Under another name before the second half was looked at: its place goes along.
+			rememberPlace(demo, right);
+			await restart();
+			fileRenamed(demo, "/ws/src/Other.ssl");
+			flush();
+			expect([takePlaceInHalf(demo, 0), takePlaceInHalf("/ws/src/Other.ssl", 0), takePlaceInHalf("/ws/src/Other.ssl", 1)]).toEqual([undefined, line(153), line(41)]);
+			fileRenamed("/ws/src/Other.ssl", demo);
+			flush();
+			// The half that moved last is closed.
+			await restart();
+			views.pop()!();
+			await closeTab(demo, 1);
+			flush();
+			expect(takePlaceInHalf(demo, 1)).toBeUndefined();
+			await restart();
+			expect([rememberedPlace(demo), takePlaceInHalf(demo, 0)]).toEqual([line(153), undefined]);
+		} finally {
+			for (const gone of views) gone();
+			localStorage.removeItem("ssl-studio.places:/ws");
+		}
+	});
+
+	test("Undo stops at the text that was saved before it goes on back", async () => {
+		await open();
+		/** Letters typed without a pause are one step. */
+		const letters = (words: string, path = demo) => {
+			const model = documents.get(path)!.model as any;
+			const { endLineNumber, endColumn } = model.getFullModelRange();
+			for (const [i, text] of [...words].entries()) model.pushEditOperations([], [{ range: { startLineNumber: endLineNumber, startColumn: endColumn + i, endLineNumber, endColumn: endColumn + i }, text }], () => null);
+			flush();
+		};
+		const first = textOf(demo);
+		letters("/*one");
+		await save(demo);
+		letters("two");
+		expect(undo(demo)).toBe(`${first}/*one`);
+		expect(dirty(demo)).toBeFalsy();
+		expect(undo(demo)).toBe(first);
+		// "Save as" and a first save make a text of their own, and stop as well.
+		letters("/*one");
+		dialogs.ask = () => "/ws/src/Copy.ssl";
+		expect(await save(demo, { as: true, format: false })).toBe(true);
+		flush();
+		letters("two", "/ws/src/Copy.ssl");
+		expect(undo("/ws/src/Copy.ssl")).toBe(`${first}/*one`);
+		const path = newUntitled(0, "ssl");
+		letters("/*one", path);
+		dialogs.ask = () => "/ws/src/First.ssl";
+		expect(await save(path)).toBe(true);
+		flush();
+		const saved = textOf("/ws/src/First.ssl");
+		letters("two", "/ws/src/First.ssl");
+		expect([undo("/ws/src/First.ssl"), saved]).toEqual([saved, "/*one"]);
 	});
 
 	test("a file that comes to be at the first path is a new one, though the old view kept its place there as it went", async () => {

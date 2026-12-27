@@ -12,6 +12,8 @@
 	position: relative;
 	container-type: inline-size;
 }
+/* Given the keyboard by the app, as an editor gets it: the tab in front says where it is. Reached with Tab it has its frame. */
+.cm-md-host[data-given]:focus { outline: none; }
 
 .cm-md-page {
 	width: min(820px, 100%);

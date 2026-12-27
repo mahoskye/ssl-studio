@@ -49,7 +49,7 @@ import { resetBuildRuns } from "./plan/buildRun";
 import { resetAssists } from "./plan/run";
 import { carryUndo, dropUndo } from "./editor/carryUndo";
 import { clearEditorViewStates } from "./editor/EditorGroup";
-import { forgetPath, keepPlaces, placesGoAlong } from "./editor/places";
+import { forgetPath, keepPlaces, placesGoAlong, placesShown } from "./editor/places";
 import { invalidateImageCache } from "./editor/imageResolve";
 import { hasConflictMarks } from "../shared/gitStatus";
 import { baseName, dirName, isInside, plainFileError } from "../shared/paths";
@@ -1567,11 +1567,26 @@ let places: { root: string; at: Map<string, FilePlace> } | null = null;
 let placesTimer: ReturnType<typeof setTimeout> | undefined;
 const placesOf = (root: string) => (places?.root === root ? places : (places = { root, at: unpackPlaces(recall(placesKey(root))) })).at;
 
+/** A file that both halves of the window show has a place in each, kept beside its own by the number of the half. */
+const inHalf = (path: string, group: number) => `${path}\n${group}`;
+
 function writePlaces() {
 	clearTimeout(placesTimer);
 	placesTimer = undefined;
-	if (places) remember(placesKey(places.root), packPlaces(places.at));
+	if (!places) return;
+	const { workspace, groups } = snapshot(state);
+	const here = places.root === workspaceKey(workspace);
+	// With one half left there is nothing to tell apart any more.
+	if (here && tabsReadyNow && groups.length < 2) for (const key of [...places.at.keys()]) if (key.includes("\n")) places.at.delete(key);
+	const at = new Map(places.at);
+	// The half that moved last is not the one that is left when a half is closed.
+	const shown = here ? placesShown() : [];
+	for (const { path, group, place } of shown)
+		if (shown.some((other) => other.path === path && other.group !== group)) at.set(inHalf(path, group), place);
+		else if (at.has(path)) places.at.set(path, place), at.set(path, place);
+	remember(placesKey(places.root), packPlaces(at));
 }
+const writePlacesSoon = () => void (placesTimer ??= setTimeout(writePlaces, 500));
 
 /** Keeps where the cursor and the scroll are in a file, for the next time the folder is opened, and for a view of another kind. */
 export function rememberPlace(path: string, place: FilePlace) {
@@ -1583,13 +1598,15 @@ export function rememberPlace(path: string, place: FilePlace) {
 	// Put last: the files used longest ago are the ones let go.
 	at.delete(path);
 	at.set(path, place);
-	if (placesTimer === undefined) placesTimer = setTimeout(writePlaces, 500);
+	writePlacesSoon();
 }
 
 /** A file that was closed opens at its top the next time, as it does within a session. */
 function forgetPlace(path: string) {
 	const root = workspaceKey(snapshot(state).workspace);
-	if (root && tabsReadyNow && placesOf(root).delete(path) && placesTimer === undefined) placesTimer = setTimeout(writePlaces, 500);
+	if (!root || !tabsReadyNow) return;
+	const at = placesOf(root);
+	for (const key of [...at.keys()]) if (key === path || key.startsWith(`${path}\n`)) at.delete(key), writePlacesSoon();
 }
 
 /** Where a file was left the last time; nothing for one that was closed since, or never opened. */
@@ -1598,7 +1615,16 @@ export function rememberedPlace(path: string): FilePlace | undefined {
 	return root ? placesOf(root).get(path) : undefined;
 }
 
-if (typeof window !== "undefined") window.addEventListener?.("pagehide", () => placesTimer !== undefined && writePlaces());
+/** Where it was left in this half of the window, if both showed it the last time. That counts once, and before where the other half is. */
+export function takePlaceInHalf(path: string, group = 0): FilePlace | undefined {
+	const root = workspaceKey(snapshot(state).workspace);
+	const [at, key] = [root ? placesOf(root) : undefined, inHalf(path, group)];
+	const place = at?.get(key);
+	at?.delete(key);
+	return place;
+}
+
+if (typeof window !== "undefined") window.addEventListener?.("pagehide", writePlaces);
 
 /** The side panels there are, and the bottom ones: what a kept choice must be one of. */
 const LEFT_VIEWS: readonly PanelId[] = ["explorer", "objects", "palette", "reference", "search", "history", "health", "agent", "docs", "git", "debug"];
@@ -1704,7 +1730,8 @@ export async function restoreTabs() {
 				// A document with no file yet comes back where it was, if it was left with text.
 				if (isUntitled(path)) {
 					const kept = keptPending.get(path);
-					if (kept && attachUntitledKept(kept)) tabs.push(path);
+					// In the second half it is there already.
+					if ((kept && attachUntitledKept(kept)) || docs.has(path)) tabs.push(path);
 					continue;
 				}
 				if (!isInsideWorkspace(path, snapshot(state).workspace)) continue;
@@ -3327,6 +3354,8 @@ export async function closeTab(
 	}
 	if (removedGroup) removeRecentGroup(group);
 	clearEditorViewStates(closePath, group);
+	takePlaceInHalf(closePath, group);
+	writePlacesSoon();
 	if (!snapshot(state).groups.some((g) => g.tabs.includes(closePath))) {
 		flush();
 		clearEditorViewStates(closePath);
@@ -3551,11 +3580,13 @@ pathChanges.renamed.add((rename) => {
 		closedTabs[i] = rename(closedTabs[i]!);
 	}
 	// Where it was left, for the next time the folder is opened.
-	for (const [path, place] of [...(places?.at ?? [])])
-		if (rename(path) !== path) {
-			forgetPlace(path);
-			rememberPlace(rename(path), place);
-		}
+	const root = workspaceKey(snapshot(state).workspace);
+	for (const [key, place] of root ? [...placesOf(root)] : []) {
+		const [path, half] = key.split("\n") as [string, string?];
+		if (rename(path) === path) continue;
+		forgetPlace(path);
+		rememberPlace(half === undefined ? rename(path) : inHalf(rename(path), +half), place);
+	}
 });
 
 pathChanges.gone.add((gone) => {
@@ -4083,6 +4114,8 @@ export async function save(
 		options.unasked?.("its workspace folder is read-only");
 		return false;
 	}
+	// Undo stops at what is saved here before it goes on back.
+	doc.model.pushStackElement();
 	const version = doc.model.getAlternativeVersionId();
 	// A table Excel wrote keeps its bare LF inside cells: the model made every line end of it CRLF when it was opened.
 	const text = tableTextToWrite(path, doc.model.getValue(), doc.savedText);

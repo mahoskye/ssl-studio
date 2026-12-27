@@ -51,7 +51,7 @@ Observable, testable requirements backed by ADRs `0002`, `0003`, `0015`, `0019`,
 | `REQ-22` | Tabs & splits | Open/split/restore | Manages 1–2 groups, preview/pin, disambiguated labels, viewState, opener & tab restore. |
 | `REQ-23` | Editor UI chrome | Active tab shown | Folio header (fixed SQL pill), breadcrumbs, RO-safe regions, `FileView` & hover cards. |
 | `REQ-24` | Schema & Designer | Hover/click/copy | Schema/ticket/doc hover, links, def, completions, CodeLens & `Copy for Designer`. |
-| `REQ-25` | Undo steps | Jump / click / find | A jump ends the step `Ctrl+Z` takes back; the editor's own indent leaves a line with the cursor. |
+| `REQ-25` | Undo steps | Jump / find / save | A jump or a save ends a step of `Ctrl+Z`; the editor's own indent leaves a line with the cursor. |
 
 **Behavioral details:**
 - For `REQ-01` and `REQ-03`, `LspSession` tracks both `file:` and `untitled:` models (`isServed`) while ignoring internal `inmemory://` preview models. `readByServer` tracks SSL models and SQL-mode `.ds`/`.ds.txt` data sources (sent with `languageId: "ssl"` so `starlims-lsp` still reads headers/symbols, ADR 0038). Multi-owner diagnostics (`publishFindings`) keep `"starlims-lsp"`, `"json"`, `"xml"`, and `"toml"` markers isolated per owner. `LspSession.ensureStarted()` coalesces duplicate `running` / workspace-change starts so a live `starlims-lsp` process never receives a second `initialize`; live multi-root mutations sync `session.setRoot()` and untrack clean removed-folder models before LSP restart; `untrack(model)` and `handleDown()` clear `symbolAnswers` and `formatFailures`; `isScratchUri` handles malformed percent-encoding safely; and scratch URIs preserve `.srvscr.txt` alongside `.ssl.txt`/`.ds.txt`.
@@ -196,6 +196,7 @@ Append-only log of changes from the initial design.
 | `2026-12-26` | Two files in sight | Saved the other | A press into a pane, on a table's cell too, makes it the one that commands are for. |
 | `2026-12-26` | Box in other pane | Saved that file | Commands are for the pane with the keyboard; a press that leaves it elsewhere changes nothing. |
 | `2026-12-27` | Others write | Taken for Enter | An empty line or a `;` that another program writes indents nothing at the cursor. |
+| `2026-12-27` | Undo after a save | Went past it | Undo stops at the saved text, as in VS Code. |
 
 ---
 
