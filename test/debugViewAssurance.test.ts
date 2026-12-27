@@ -1903,6 +1903,12 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 				expect([script!.model.getLineContent(2), script!.stored()]).toEqual(["\tx := 1; y := 2;", [[2, "x"]]]);
 				script!.model.undo();
 				expect(script!.stored()).toEqual([[2, "x"], [3, "y"]]);
+				// One that comes back is of the same file as before, written the same way.
+				expect(new Set(snapshot(debugStoreMod.debug).breakpoints.map((bp) => bp.path)).size).toBe(1);
+				// In whatever order they were set.
+				setBreakpoints([{ id: "y", path: "Move.ssl", line: 3 }, { id: "x", path: "Move.ssl", line: 2 }]);
+				step([[2, 9, 3, 2], " "]);
+				expect(script!.stored()).toEqual([[2, "x"]]);
 			});
 		});
 

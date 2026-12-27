@@ -309,7 +309,7 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 		}
 	});
 
-	test("shouldIgnoreWatchEvent allows .git rename while ignoring nested .git, UNLISTED, and *.ssl-studio-tmp", () => {
+	test("shouldIgnoreWatchEvent allows .git rename while ignoring nested .git, UNLISTED, and *.ssl-studio-tmp, and what Windows makes while a file is replaced", () => {
 		expect(shouldIgnoreWatchEvent("rename", ".git")).toBe(false);
 		expect(shouldIgnoreWatchEvent("change", ".git")).toBe(true);
 		expect(shouldIgnoreWatchEvent("rename", ".git/HEAD")).toBe(true);
@@ -318,6 +318,7 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 		expect(shouldIgnoreWatchEvent("change", "sub\\node_modules\\a.js")).toBe(true);
 		expect(shouldIgnoreWatchEvent("change", ".ssl-studio/settings.json")).toBe(true);
 		expect(shouldIgnoreWatchEvent("rename", ".123.abcdef012345.ssl-studio-tmp")).toBe(true);
+		expect(["src\\Saved.ssl~RF654fda.TMP", "Saved.md~RF1a2b3c4d.TMP", "src\\RF1.TMP", "Report~RF.md"].map((name) => shouldIgnoreWatchEvent("rename", name))).toEqual([true, true, false, false]);
 		expect(shouldIgnoreWatchEvent("change", "src/Visible.ssl")).toBe(false);
 	});
 

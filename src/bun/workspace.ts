@@ -45,6 +45,8 @@ import { Serial } from "./serial";
 
 const SKIP = new Set<string>(UNLISTED);
 const TMP_SUFFIX = ".ssl-studio-tmp";
+/** What Windows calls a file for the moment in which another one takes its place: `Demo.ssl~RF654fda.TMP`. */
+const WINDOWS_REPLACES = /~RF[0-9a-f]+\.TMP$/i;
 const OWN_WRITE_TTL_MS = 5000;
 const MAX_SYMLINK_DEPTH = 40;
 const GITIGNORE_MAX_BYTES = 64 * 1024;
@@ -493,7 +495,7 @@ export function shouldIgnoreWatchEvent(event: string, rel: string): boolean {
 	// The `.git` folder itself appearing or going (git init, a clone, a repository removed) is told of, so
 	// that source control asks git again; what changes inside it is not.
 	const repository = event === "rename" && rel === ".git";
-	return !repository && (rel.split(/[\\/]/).some((part) => SKIP.has(part)) || rel.endsWith(TMP_SUFFIX));
+	return !repository && (rel.split(/[\\/]/).some((part) => SKIP.has(part)) || rel.endsWith(TMP_SUFFIX) || WINDOWS_REPLACES.test(rel));
 }
 
 /**

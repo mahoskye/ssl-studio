@@ -159,7 +159,8 @@ function follow(model: monaco.editor.ITextModel) {
 			marks,
 			at.map(({ bp, line }) => ({ range: new monaco.Range(line, 1, line, 1), options: drawn(bp) })),
 		);
-		marked = [...at];
+		// From the top on: of two whose lines become one, the upper one is on it.
+		marked = [...at].sort((a, b) => a.line - b.line);
 		standing = new Map([...[...deleted.keys()].map((id) => [id, 0] as const), ...at.map(({ bp, line }) => [bp.id, line] as const)]);
 		texts = standing.size ? (texts ?? model.getLinesContent()) : null;
 	};
@@ -173,7 +174,7 @@ function follow(model: monaco.editor.ITextModel) {
 		const at = new Map(marked.map(({ bp, line }) => [bp.id, line]));
 		const known = snapshot(debug).breakpoints.filter((bp) => canonical(bp.path) === path);
 		// One that went under the file's former path comes back under the one it has now.
-		const came = [...back.values()].filter(({ id }) => !known.some((bp) => bp.id === id)).map((bp) => ({ ...bp, path: path! }));
+		const came = [...back.values()].filter(({ id }) => !known.some((bp) => bp.id === id)).map((bp) => (canonical(bp.path) === path ? bp : { ...bp, path: path! }));
 		back.clear();
 		if (!came.length && !known.some((bp) => deleted.has(bp.id) || (at.get(bp.id) ?? bp.line) !== bp.line)) return false;
 		void syncBreakpointLinesForFile(path, at, model.getLineCount(), new Set(deleted.keys()), came);
@@ -204,7 +205,7 @@ function follow(model: monaco.editor.ITextModel) {
 		for (const { bp } of marked) if (!kept.has(bp.id)) deleted.set(bp.id, bp), back.delete(bp.id);
 		for (const [id, bp] of deleted) if (kept.has(id)) deleted.delete(id), back.set(id, bp);
 		texts = now;
-		place([...next.values()].sort((a, b) => a.line - b.line));
+		place([...next.values()]);
 		clearTimeout(telling);
 		telling = setTimeout(tell, 250);
 	};
