@@ -10058,6 +10058,28 @@ export const breaks: readonly Break[] = [
 		test: "test/markdownLiveViewAssurance.test.ts",
 		name: "[REQ-01] a locked document says why it takes no letters when somebody types in it, and not for a key that writes nothing or one meant for a box",
 	},
+	{
+		task: "close",
+		what: "A new file that was never saved comes back after a restart with the cursor at its top",
+		spec: "shell-chrome-menus-and-navigation",
+		id: "REQ-12",
+		file: "src/view/state.ts",
+		find: "\tif (!root || !tabsReadyNow) return;\n\t// Another folder's",
+		replace: "\tif (!root || !tabsReadyNow || isUntitled(path)) return;\n\t// Another folder's",
+		test: "test/pass4LowsViewCore.test.ts",
+		name: "the place a file was left at is kept for the folder, and let go when the file is closed",
+	},
+	{
+		task: "write",
+		what: "A new file begins where an earlier one of its name was left",
+		spec: "shell-chrome-menus-and-navigation",
+		id: "REQ-12",
+		file: "src/view/state.ts",
+		find: "\t// An earlier one of this name may have been left somewhere.\n\tforgetPlace(path);\n",
+		replace: "",
+		test: "test/pass4LowsViewCore.test.ts",
+		name: "the place a file was left at is kept for the folder, and let go when the file is closed",
+	},
 ];
 
 /** A file's text with the break in it. */

@@ -1570,7 +1570,7 @@ const placesOf = (root: string) => (places?.root === root ? places : (places = {
 function writePlaces() {
 	clearTimeout(placesTimer);
 	placesTimer = undefined;
-	if (places) remember(placesKey(places.root), packPlaces(new Map([...places.at].filter(([path]) => !isUntitled(path)))));
+	if (places) remember(placesKey(places.root), packPlaces(places.at));
 }
 
 /** Keeps where the cursor and the scroll are in a file, for the next time the folder is opened, and for a view of another kind. */
@@ -2447,6 +2447,8 @@ export function newUntitled(group = snapshot(state).activeGroup, language = "pla
 	// Not a name that unsaved text is still kept under, either: the two would be one document the next time.
 	while (docs.has(`untitled:Untitled-${n}`) || keptPending.has(`untitled:Untitled-${n}`)) n++;
 	const path = `untitled:Untitled-${n}`;
+	// An earlier one of this name may have been left somewhere.
+	forgetPlace(path);
 	attachUntitled(path, "", language);
 	closeComparison();
 	closeReplaceableReview();

@@ -1456,14 +1456,15 @@ describe("What is said goes when it is no longer so, and what is left unsaved is
 		await openAll(A, B);
 		rememberPlace(A, { line: 3, column: 2, top: 1 });
 		rememberPlace(B, { line: 1, column: 1, top: 1 });
-		// Where one is in a new file is known for its first save. The next new file has its name, so it is not written.
+		// A new file that was never saved is kept over a restart, and so is the place in it. The next one of its name begins at its top.
 		rememberPlace("untitled:Untitled-1", { line: 2, column: 1, top: 1 });
 		expect(rememberedPlace("untitled:Untitled-1")?.line).toBe(2);
 		expect(rememberedPlace(A)).toEqual({ line: 3, column: 2, top: 1 });
 		await sleep(600);
 		// Written for the next start, in the window's own storage.
 		expect(unpackPlaces(localStorage.getItem("ssl-studio.places:/ws")).get(A)).toEqual({ line: 3, column: 2, top: 1 });
-		expect(unpackPlaces(localStorage.getItem("ssl-studio.places:/ws")).has("untitled:Untitled-1")).toBe(false);
+		expect(unpackPlaces(localStorage.getItem("ssl-studio.places:/ws")).get("untitled:Untitled-1")?.line).toBe(2);
+		expect([newUntitled(), rememberedPlace("untitled:Untitled-1")]).toEqual(["untitled:Untitled-1", undefined]);
 		await closeTab(A);
 		expect(rememberedPlace(A)).toBeUndefined();
 	});

@@ -373,6 +373,7 @@ and crash recovery.
 | `2026-12-27` | First save as `.md` | At the top | The line and column go along to another kind of view. |
 | `2026-12-27` | Split, reload | At the top | A script is where it was. |
 | `2026-12-27` | Undo after Save as | The other’s text | The first file is as it was saved, with nothing to undo. |
+| `2026-12-27` | New file, restart | Cursor at its top | It is where it was in a file that was never saved. |
 
 ---
 
