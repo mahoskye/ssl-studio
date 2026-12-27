@@ -28,7 +28,9 @@ export async function loadGraph(progress: (says: string) => void, signal?: Abort
 	throwIfAborted(signal);
 	await session.waitReady();
 	throwIfAborted(signal);
-	const toPath = (uri: string) => monaco.Uri.parse(uri).fsPath;
+	// Every node and every call names its file: thousands of times the same few hundred.
+	const paths = new Map<string, string>();
+	const toPath = (uri: string) => paths.get(uri) ?? (paths.set(uri, monaco.Uri.parse(uri).fsPath), paths.get(uri)!);
 	const scratch = (path: string) => /[\\/]\.ssl-studio[\\/]/.test(path);
 	// One request (L2): data sources, :INCLUDEs and unresolved targets too.
 	let result = await session.request("ssl/callGraph", {});

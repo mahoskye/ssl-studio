@@ -226,6 +226,7 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-27` | Read-only folder | Offered files | What cannot be made there is not offered (`REQ-02`). |
 
 ---
+| `2026-12-27` | Two releases | Read as one name | "6.3.1, 6.5.0" is two releases in Health, the filter, bundles and the overview; an import keeps both. |
 
 ## 6. Verification & Traceability
 

@@ -1685,9 +1685,14 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		});
 		setState((s) => void (s.lsp.state = "running"));
 		flush();
+		// A server that goes on reading is not waited for as long as the app does.
+		const { callsWait } = viewDocs;
+		const waited = callsWait.ms;
+		callsWait.ms = 400;
 		try {
 			await run();
 		} finally {
+			callsWait.ms = waited;
 			session.capabilities = before.capabilities;
 			(session as any).request = before.request;
 			(session as any).waitReady = before.waitReady;
@@ -1740,6 +1745,8 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			});
 			// Everything of it is done: it is out, or as good as.
 			await bundleOf([releaseTicket("LIMS-7")], calling, changed, [], undefined, look);
+			// In two releases it is looked at for each, and the two together are none.
+			await bundleOf([releaseTicket("LIMS-7", { status: "in-progress", release: "R1, R2" })], calling, changed, [], undefined, look);
 		}, () => reading);
 		const uncommitted = "note: One file is not committed, so no release holds it as it is now: src/Held.ssl.";
 		expect(seen).toEqual([
@@ -1753,6 +1760,13 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				],
 			},
 			{ known: true, texts: [] },
+			{
+				known: true,
+				texts: ["R1", "R2"].flatMap((release) => [
+					`warn: Release ${release} calls what is not in this folder: Reagents.Gone (called by src/Rules.ssl). Make sure that the target has it.`,
+					`note: Release ${release} calls scripts that are not in it, and the target has to have them: src/Shared.ssl (called by src/Rules.ssl).`,
+				]),
+			},
 		]);
 	});
 
@@ -1778,7 +1792,8 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 	});
 
 	test("[REQ-18] Health has the calls that lead to a script that is not here, though others of its category are", async () => {
-		const { releaseChecks, refreshReleaseChecks, useReleaseChecksCount } = await import("../src/view/releaseChecks");
+		const { LOOKED_AT_UNASKED, releaseChecks, refreshReleaseChecks, useReleaseChecksCount } = await import("../src/view/releaseChecks");
+		const bySelf: unknown[] = [];
 		const seen: string[][] = [];
 		const look = async (withCalls: boolean) => {
 			await refreshReleaseChecks(withCalls);
@@ -1791,6 +1806,28 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				await look(false);
 				await look(true);
 				await look(false);
+				// Counted beside the open script's name, it is listed there too.
+				const { Health } = await import("../src/view/panels/Health");
+				const g = globalThis as any;
+				const listed: string[] = [];
+				const go = (node: any): void => {
+					if (Array.isArray(node)) return node.forEach(go);
+					if (!node || typeof node !== "object" || ("when" in (node.props ?? {}) && !node.props.when)) return;
+					if (Array.isArray(node.props?.each)) listed.push(...node.props.each.flatMap((one: any) => (typeof one?.text === "string" ? [one.text] : [])));
+					const { when, children } = node.props ?? {};
+					go(when && typeof children === "function" ? children(() => when) : children);
+				};
+				setState((s) => void (s.groups = [{ tabs: [join(ROOT, "src/Rules.ssl")], active: join(ROOT, "src/Rules.ssl") }]));
+				flush();
+				g.__sslCaptureJsx = true;
+				try {
+					createRoot((dispose) => (go(Health()), dispose))();
+				} finally {
+					delete g.__sslCaptureJsx;
+					setState((s) => void (s.groups = [{ tabs: [], active: null }]));
+					flush();
+				}
+				expect(listed).toContain("Reagents.Gone is not here, and 3 files call it: Rules.ssl, Shared.ssl, Held.ssl.");
 				// Once they are mended the shell sees that by itself: its icon went on counting them until Health was opened.
 				const { session } = await import("../src/view/lsp/session");
 				(session as any).request = async () => ({ indexing: false, nodes: [], edges: [] });
@@ -1802,6 +1839,35 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				expect(releaseChecks()).toEqual([]);
 			});
 		}, undefined, ["src/Shared.ssl", "src/Held.ssl"]);
+		// After a change of commit it looks by itself, once, and again when the server was started anew: a pull brings calls to
+		// what has another name here. Not in a large project.
+		await withCalls(async () => {
+			for (const scripts of [1, LOOKED_AT_UNASKED]) {
+				gitAsked.head = "3".repeat(40);
+				const files = { ...calling, "src/Reagents/Lots.ssl": ":RETURN 1;", ...Object.fromEntries(Array.from({ length: scripts }, (_, at) => [`src/More/S${at}.ssl`, ""])) };
+				await bundleOf([], files, { log: {} }, [], undefined, async () => {
+					const { session } = await import("../src/view/lsp/session");
+					const answer = (session as any).request;
+					let asked = 0;
+					(session as any).request = async () => ({ indexing: false, nodes: [], edges: [] });
+					await refreshReleaseChecks(true);
+					(session as any).request = async () => (asked++, answer());
+					const stop = createRoot((dispose) => (useReleaseChecksCount(5, 20), dispose));
+					flush();
+					await new Promise((done) => setTimeout(done, 60));
+					const first = asked;
+					setState((s) => void (s.lsp.state = "stopped"));
+					flush();
+					setState((s) => void (s.lsp.state = "running"));
+					flush();
+					await new Promise((done) => setTimeout(done, 60));
+					stop();
+					gitAsked.head = undefined;
+					bySelf.push([releaseChecks().map((check) => check.text), first, asked]);
+				});
+			}
+		});
+		expect(bySelf).toEqual([[["Reagents.Gone is not here, and Rules.ssl calls it."], 1, 2], [[], 0, 0]]);
 		const lost = ["Rules.ssl:1 warn Reagents.Gone is not here, and 3 files call it: Rules.ssl, Shared.ssl, Held.ssl."];
 		expect(seen).toEqual([[], lost, lost]);
 	});
@@ -3024,7 +3090,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 
 	test("C2-D3 [REQ-02][REQ-15][KNOB-06][STATE-05][CTR-07]: Docs filter state resets on full workspace switch (even with same Primary root), preserves on live mutation, and auto-clears deleted activeTag", async () => {
 		let curDocs: DocFile[] = [
-			{ path: `${ROOT}/docs/tickets/LIMS-1.md`, name: "LIMS-1.md", group: "tickets", exists: true, ticket: "LIMS-1", status: "open", release: "v2.0", tags: ["lims", "urgent"] },
+			{ path: `${ROOT}/docs/tickets/LIMS-1.md`, name: "LIMS-1.md", group: "tickets", exists: true, ticket: "LIMS-1", status: "open", release: "v2.1, v2.0", tags: ["lims", "urgent"] },
 		];
 		let truncResponse: { folder: string; limit: number; total: number }[] = [{ folder: "docs", limit: 500, total: 505 }];
 		await withMockBackend(
@@ -3061,6 +3127,8 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 					flush();
 					await new Promise((r) => setTimeout(r, 220));
 					expect(docs().length).toBe(1);
+					// One ticket for two releases: the filter offers each of them.
+					expect(ctrl.releases()).toEqual(["v2.0", "v2.1"]);
 
 					ctrl.setFilter("sample");
 					ctrl.setMode("active");

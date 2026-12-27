@@ -1754,6 +1754,20 @@ export function Health() {
 		</>
 	);
 
+	/** What the working documents need of this file, and the calls in it that lead nowhere: counted beside its name, for every kind of file. */
+	const renderWorkSection = () => (
+		<Show when={activeFileView().checks.length > 0}>
+			<section class="health-file-sec">
+				<div class="health-file-sec-head">
+					<h3>
+						Work &amp; links <span class="meta">{activeFileView().checks.length}</span>
+					</h3>
+				</div>
+				{renderCheckRows(() => activeFileView().checks)}
+			</section>
+		</Show>
+	);
+
 	const renderFindingsSection = () => (
 		<section class="health-file-sec">
 			<div class="health-file-sec-head">
@@ -2020,17 +2034,18 @@ export function Health() {
 
 								{/* SSL script: house limits, findings by rule, longest procedures, incoming citations */}
 								<Show when={activeFileView().kind === "ssl" && size()}>
+									{renderWorkSection()}
 									<section class="health-file-sec">
 										<div class="health-file-sec-head">
 											<h3 title="The house limits for one script (program decision 0006)">Size limits</h3>
 											<IconButton label="Style profile" title="Open the style profile" icon="gear" onClick={() => openStyleProfile()} />
 										</div>
-										<Meter label="Bytes" value={size()!.bytes} limit={limits().bytes} unit="KB" />
-										<Meter label="Code lines" value={size()!.codeLines} limit={limits().codeLines} />
+										<Meter label="Bytes" value={size()?.bytes ?? 0} limit={limits().bytes} unit="KB" />
+										<Meter label="Code lines" value={size()?.codeLines ?? 0} limit={limits().codeLines} />
 										<Meter
 											label="Banner changes"
 											title="Modification entries in the file's banner, against the house limit (program decision 0006). These are not the snapshots in Local history."
-											value={size()!.historyEntries}
+											value={size()?.historyEntries ?? 0}
 											limit={limits().historyEntries}
 											near={1}
 										/>
@@ -2103,16 +2118,7 @@ export function Health() {
 										</section>
 									</Show>
 
-									<Show when={activeFileView().checks.length > 0}>
-										<section class="health-file-sec">
-											<div class="health-file-sec-head">
-												<h3>
-													Work &amp; links <span class="meta">{activeFileView().checks.length}</span>
-												</h3>
-											</div>
-											{renderCheckRows(() => activeFileView().checks)}
-										</section>
-									</Show>
+									{renderWorkSection()}
 
 									<Show when={activeFileView().citations.length > 0}>
 										<section class="health-file-sec">
@@ -2194,6 +2200,7 @@ export function Health() {
 
 								{/* SQL / .ds file: schema drift, undocumented tables queried here, findings & citations */}
 								<Show when={activeFileView().kind === "sql"}>
+									{renderWorkSection()}
 									<Show when={activeFileView().schemaDrift.length > 0}>
 										<section class="health-file-sec">
 											<div class="health-file-sec-head">
@@ -2233,6 +2240,7 @@ export function Health() {
 										when={
 											activeFileView().schemaDrift.length === 0 &&
 											activeFileView().undocRefs.length === 0 &&
+											activeFileView().checks.length === 0 &&
 											activeFileByRule().length === 0 &&
 											activeFileView().citations.length === 0
 										}
@@ -2315,6 +2323,7 @@ export function Health() {
 
 								{/* Other file types (or SSL before size loads) */}
 								<Show when={activeFileView().kind === "other" || (activeFileView().kind === "ssl" && !size())}>
+									{renderWorkSection()}
 									<Show when={activeFileByRule().length > 0}>{renderFindingsSection()}</Show>
 									<Show when={activeFileView().citations.length > 0}>
 										<section class="health-file-sec">
@@ -2326,7 +2335,7 @@ export function Health() {
 											{renderCitationRows(() => activeFileView().citations)}
 										</section>
 									</Show>
-									<Show when={activeFileByRule().length === 0 && activeFileView().citations.length === 0}>
+									<Show when={activeFileByRule().length === 0 && activeFileView().citations.length === 0 && activeFileView().checks.length === 0}>
 										<div class="health-clean ok">
 											<Icon name="pass" />
 											<div class="health-clean-copy">

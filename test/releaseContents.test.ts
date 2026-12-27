@@ -271,4 +271,19 @@ describe("[REQ-21] what a release calls and does not hold", () => {
 			{ name: "Invoices.PriceCalc", by: ["src/Orders/Desk.ssl", "src/Invoices/Ledger.ssl", "src/Orders/Late.ssl"], at: { path: "/ws/src/Orders/Desk.ssl", line: 12 } },
 		]);
 	});
+
+	test("a call by the name that a category had before leads nowhere, though the server finds the script, and is told what it is called now", () => {
+		const files = ["src/Organisms/GermLib.ssl", "src/Organisms/GermGroup.ssl", "src/Common/Utils.ssl", "src/Desk/Slips.ssl", "src/Lots/Due.ssl"];
+		const right = [call("src/Lots/Due.ssl", "src/Organisms/GermLib.ssl", "Organisms.GermLib.NameOf"), call("src/Lots/Due.ssl", "src/Common/Utils.ssl", "Common.Utils.Trim")];
+		const lost = (...calls: ReturnType<typeof call>[]) => callsToNothing([...right, ...calls], files, "src").map(({ name, now }) => `${name} > ${now ?? ""}`);
+		// By the name of its procedure the server finds the script in its new folder; one that is called as a whole it does not.
+		expect(lost(call("src/Lots/Due.ssl", "src/Organisms/GermLib.ssl", "Germs.GermLib.NameOf"))).toEqual(["Germs.GermLib > Organisms.GermLib"]);
+		expect(lost(call("src/Lots/Due.ssl", null, "Germs.GermGroup"), call("src/Lots/Due.ssl", null, "germs.germlib.Gone"))).toEqual(["Germs.GermGroup > Organisms.GermGroup", "germs.germlib > Organisms.GermLib"]);
+		// A script that moved to another category, while others stayed.
+		expect(lost(call("src/Lots/Due.ssl", "src/Organisms/GermLib.ssl", "Common.GermLib.NameOf"))).toEqual(["Common.GermLib > Organisms.GermLib"]);
+		// What the system brings along is not ours, though one of its scripts is named as one of ours.
+		expect(lost(call("src/Lots/Due.ssl", null, "System.Utils.Now"), call("src/Lots/Due.ssl", null, "System.Mail.Send"))).toEqual([]);
+		// A folder that nobody calls by its name is named as the project likes.
+		expect(lost(call("src/Lots/Due.ssl", "src/Desk/Slips.ssl", "Orders.Slips.Print"))).toEqual([]);
+	});
 });
