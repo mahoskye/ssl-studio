@@ -378,7 +378,7 @@ describe("P2: the hidden front matter: what is done in the editor stays out of i
 		expect(text(view)).toBe(`${FM}\nit is closed\nand closed again\n`);
 
 		const all = headless(liveState(doc, EditorSelection.single(first, first + 4)));
-		selectSelectionMatches(all);
+		LIVE_COMMANDS["editor.action.selectHighlights"]!(all);
 		expect(cursors(all)).toEqual([[first, first + 4], [second, second + 4]]);
 	});
 
@@ -991,10 +991,12 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(bindings[0]!.run).toBe(LIVE_COMMANDS["editor.action.duplicateSelection"]);
 		// In the find box the finding ones work too: Ctrl+H there opens the second half, and no key of the text's reaches it.
 		expect(bindings.filter((binding) => binding.scope?.includes("search-panel")).map((binding) => binding.key)).toEqual(["F3"]);
-		// And in the box of a table's cell or of a callout, where a find ends and the next one begins.
-		for (const scope of ["editor search-panel", "box"]) {
+		// And in the box of a table's cell or of a callout, where a find ends and the next one begins. More words like the
+		// one the caret is in are chosen from there as well.
+		const finding = ["Ctrl-f", "Ctrl-h", "F3", "Shift-F3"];
+		for (const [scope, keys] of [["editor search-panel", finding], ["box", ["Alt-F3", "Ctrl-d", ...finding]]] as const) {
 			const inTheBox = liveKeyBindings(LIVE_KEYS_AS_THEY_CAME).filter((binding) => binding.scope === scope);
-			expect(inTheBox.map((binding) => binding.key).sort()).toEqual(["Ctrl-f", "Ctrl-h", "F3", "Shift-F3"]);
+			expect(inTheBox.map((binding) => binding.key).sort()).toEqual([...keys]);
 		}
 		expect(liveKeyBindings({})).toEqual([]);
 	});

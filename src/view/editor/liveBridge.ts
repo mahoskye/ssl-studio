@@ -166,6 +166,8 @@ const FROM_A_PAGE_BOX = new Set([
 	"editor.action.startFindReplaceAction",
 	"editor.action.nextMatchFindAction",
 	"editor.action.previousMatchFindAction",
+	"editor.action.addSelectionToNextFindMatch",
+	"editor.action.selectHighlights",
 	"editor.action.gotoLine",
 	"editor.action.quickOutline",
 	"editor.foldAll",

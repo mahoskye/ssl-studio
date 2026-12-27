@@ -242,6 +242,8 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | Paste from a menu | Grid in one cell | Does what `Ctrl+V` does there: fills the cells, makes a link of an address. |
 | `2026-12-26` | Cursors by a table | One in its rows | Added cursors and moved lines go past a drawn table or callout in one step. |
 | `2026-12-26` | Undo, many cursors | One was left | All of them are back, and a word they typed is one step. |
+| `2026-12-26` | Many words, a table | Chosen unseen | A block with one of several cursors in it is text until the cursor leaves it. |
+| `2026-12-26` | Ctrl+D in a cell | Did nothing | It chooses the word there, then the next ones; Alt+F3 chooses them all. |
 | `2026-12-26` | Escape in a quote | Broke the quote | The cursor comes behind the marks of the next line, of a list and a task too. |
 
 ---

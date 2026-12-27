@@ -42,6 +42,10 @@ Extends [ADR 0098](0098-the-keyboard-is-never-left-on-nothing.md).
 - **What is chosen in the text takes a table or a callout whole, or not at
   all,** and one that is chosen looks it. With the cursor in a cell, Shift and
   a click into the text would take half of the table unseen.
+- **With several cursors a block that holds one of them is text** until the
+  cursor leaves it, as with its "Raw" button. Drawn, it does not show what is
+  chosen in it, and one types into places out of sight. Cursors that are added
+  above or below, and lines that are moved, go past a drawn block.
 - **In the list of a code block's languages nothing is marked** until an arrow
   goes into it. `Enter` starts the next line, and `Tab` takes the first word.
 

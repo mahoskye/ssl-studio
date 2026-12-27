@@ -128,6 +128,13 @@ const keptDrawn = (state: EditorState, from: number, to: number): boolean =>
 const writtenAsText = (state: EditorState, from: number, to: number, kept: boolean): boolean =>
 	!state.facet(readOnlyModeFacet) && selectionTouches(state, from, to) && (!kept || Boolean(state.field(inTheTextField, false)));
 
+/**
+ * True for a block that holds one of several cursors. Drawn, it does not show what is chosen in it, and one typed into
+ * places out of sight. A block that is chosen whole is no such one.
+ */
+const holdsACursor = (state: EditorState, from: number, to: number): boolean =>
+	!state.facet(readOnlyModeFacet) && state.selection.ranges.length > 1 && state.selection.ranges.some((each) => each.from <= to && each.to >= from && (each.from > from || each.to < to));
+
 /** Tables stay interactive widgets in Live mode unless explicitly in `Raw` mode, searched, or mid-typing a 2-line delimiter row. */
 function tableShouldStayRaw(state: EditorState, from: number, to: number, startLine: number, endLine: number): boolean {
 	const kept = keptDrawn(state, from, to);
@@ -135,6 +142,7 @@ function tableShouldStayRaw(state: EditorState, from: number, to: number, startL
 		const delim = state.doc.line(endLine);
 		if (writtenAsText(state, delim.from, delim.to, kept)) return true;
 	}
+	if (holdsACursor(state, from, to)) return true;
 	if (kept) return false;
 	if (searchMatchesBlock(state, from, to)) return true;
 	return !state.facet(readOnlyModeFacet) && isRawEditing(state, from, to);
@@ -144,6 +152,7 @@ function tableShouldStayRaw(state: EditorState, from: number, to: number, startL
 function calloutShouldStayRaw(state: EditorState, from: number, to: number, startLine: number, endLine: number): boolean {
 	const kept = keptDrawn(state, from, to);
 	if (startLine === endLine && writtenAsText(state, from, to, kept) && !state.field(searchBegunField, false)) return true;
+	if (holdsACursor(state, from, to)) return true;
 	if (kept) return false;
 	if (searchMatchesBlock(state, from, to)) return true;
 	return !state.facet(readOnlyModeFacet) && isRawEditing(state, from, to);

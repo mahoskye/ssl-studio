@@ -32,8 +32,8 @@ import {
 	undoSelection,
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
-import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { alongWithTheBox, apartFromTheBox, boxesFollowed, boxesWhole, boxOver } from "./cmFollowBoxes";
+import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, SearchCursor, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
+import { alongWithTheBox, apartFromTheBox, boxesFollowed, boxesWhole, boxOver, staysAsText } from "./cmFollowBoxes";
 import { fromOutside, inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
 import { cmFindPanel, openFind } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
@@ -260,6 +260,7 @@ export const cmSearchTop: Extension = [
 	boxesFollowed,
 	apartFromTheBox,
 	boxesWhole,
+	staysAsText,
 	// The box of a table's cell, or of a callout, keeps every key to itself. A find ends in a cell, and the next one
 	// could not be begun there: what was typed to be looked for replaced what the cell said.
 	boxKeys,
@@ -300,6 +301,23 @@ function fromTheBox(view: EditorView, run: Command, opens: boolean): boolean {
 	view.focus();
 	if (toTheBar) begunIn.set(view, { held, doc: view.state.doc, main: view.state.selection.main });
 	return run(view);
+}
+
+/**
+ * Choosing the word at the caret, and more like it, begun in a drawn table or callout. The first word is chosen there;
+ * with another one the text's own cursors have them all, and the tables and callouts they are in are shown as text.
+ */
+function moreFromTheBox(view: EditorView, run: Command): boolean {
+	const card = cardOf(view);
+	if (!card) return run(view);
+	if (!boxInUse()) return keptInABox(view);
+	const chosen = chosenInTheBox(view, card);
+	view.dispatch({ selection: chosen, effects: searchBegunHere.of(null) });
+	run(view);
+	const { main, ranges } = view.state.selection;
+	if (ranges.length > 1) view.focus();
+	else focusLiveWidgetAt(view, main.from, { to: main.to });
+	return true;
 }
 
 /** Escape in such a box closes the find bar while it is open, as in the code editor, and the keyboard stays in the box. A list of proposals goes first. */
@@ -694,6 +712,27 @@ export const cmToggleComment: Command = (view) => {
 		changes: { from: line.from, to: line.to, insert: commented },
 		userEvent: "input.comment",
 	});
+	return true;
+};
+
+/**
+ * Chooses all that is like what is chosen, or like the word the cursor is in, also with some of it chosen already. As in
+ * the code editor a word that was not marked by hand is looked for whole. CodeMirror's own command did nothing then.
+ */
+const cmChooseAll: Command = (view) => {
+	const { state } = view;
+	const { main, ranges } = state.selection;
+	const word = state.wordAt(main.head);
+	const first = main.empty ? word : main;
+	if (!first) return false;
+	const whole = main.empty || (ranges.length > 1 && word?.eq(main));
+	const all: SelectionRange[] = [];
+	for (const at = new SearchCursor(state.doc, state.sliceDoc(first.from, first.to)); !at.next().done; ) {
+		const { from, to } = at.value;
+		const here = whole ? state.wordAt(from) : null;
+		if (!whole || (here?.from === from && here.to === to)) all.push(EditorSelection.range(from, to));
+	}
+	view.dispatch({ selection: EditorSelection.create(all, Math.max(0, all.findIndex((each) => each.from === first.from))), userEvent: "select.search.matches" });
 	return true;
 };
 
@@ -1345,7 +1384,7 @@ const markdownBindings: KeyBinding[] = [
 	// the code editor's are not listed with a key either, and stay (ADR 0039).
 	{ mac: "Ctrl-Cmd-ArrowUp", run: cmMoveLinesUp, preventDefault: true },
 	{ mac: "Ctrl-Cmd-ArrowDown", run: cmMoveLinesDown, preventDefault: true },
-	{ mac: "Ctrl-Cmd-g", run: selectSelectionMatches, preventDefault: true },
+	{ mac: "Ctrl-Cmd-g", run: cmChooseAll, preventDefault: true },
 	// Live Table & Callout keyboard entry on vertical boundary navigation.
 	{ key: "ArrowDown", run: cmStepIntoLiveWidget(1) },
 	{ key: "ArrowUp", run: cmStepIntoLiveWidget(-1) },
@@ -1384,7 +1423,7 @@ export const LIVE_COMMANDS: Readonly<Partial<Record<string, Command>>> = {
 	"editor.action.smartSelect.expand": (view) => cmExpandSelection(view),
 	"editor.action.smartSelect.shrink": (view) => cmShrinkSelection(view),
 	"editor.action.addSelectionToNextFindMatch": selectNextOccurrence,
-	"editor.action.selectHighlights": selectSelectionMatches,
+	"editor.action.selectHighlights": cmChooseAll,
 	"editor.action.insertCursorAbove": (view) => cmInsertCursor(view, -1),
 	"editor.action.insertCursorBelow": (view) => cmInsertCursor(view, 1),
 	"editor.action.insertCursorAtEndOfEachLineSelected": (view) => cmSplitIntoLines(view),
@@ -1450,6 +1489,9 @@ export const cmOwnKeys: readonly KeyBinding[] = [...searchKeymap, ...historyKeym
 const OPENS_THE_BAR = new Set(["actions.find", "editor.action.startFindReplaceAction"]);
 const FINDING = new Set([...OPENS_THE_BAR, "editor.action.nextMatchFindAction", "editor.action.previousMatchFindAction"]);
 
+/** The commands that choose one word more, or all of them. */
+const CHOOSING_MORE = new Set(["editor.action.addSelectionToNextFindMatch", "editor.action.selectHighlights"]);
+
 /**
  * The keys of the code editor's commands in this editor, from the editor's keys as they are now (the key's name
  * as the shell names it, to the command's id). A key this editor has no name for, or a command it has not, is
@@ -1464,6 +1506,7 @@ export function liveKeyBindings(keys: Readonly<Record<string, string>>): KeyBind
 		const finds = FINDING.has(id);
 		bindings.push({ key, run, preventDefault: true, ...(finds ? { scope: "editor search-panel" } : {}) });
 		if (finds) bindings.push({ key, run: (view) => fromTheBox(view, run, OPENS_THE_BAR.has(id)), preventDefault: true, scope: IN_A_BOX });
+		if (CHOOSING_MORE.has(id)) bindings.push({ key, run: (view) => moreFromTheBox(view, run), preventDefault: true, scope: IN_A_BOX });
 	}
 	return bindings;
 }
@@ -1487,6 +1530,7 @@ export function runCmAction(view: EditorView, id: string): boolean {
 	const listed = LIVE_COMMANDS[id];
 	// From a cell or a callout these do what their keys do there.
 	if (listed && FINDING.has(id)) return fromTheBox(view, listed, OPENS_THE_BAR.has(id));
+	if (listed && CHOOSING_MORE.has(id) && cardOf(view)) return moreFromTheBox(view, listed);
 	const card = cardOf(view);
 	if (card && !worksFromAPageBox(id)) {
 		// Cells that are marked are copied, cut and pasted onto as their keys do it, and a table can be formatted from any of its cells.

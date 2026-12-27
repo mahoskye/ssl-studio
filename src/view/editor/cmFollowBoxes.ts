@@ -2,16 +2,17 @@
 // The box that is written in and the text's cursor are one place: the cursor goes along with the box (`boxKeys`).
 // CodeMirror draws what is in sight and what holds the cursor, so the box stays in the page however far one scrolls,
 // and what asks for the cursor (Source view, the outline, a citation) is told the place that is written in.
-import { foldedRanges } from "@codemirror/language";
+import { foldedRanges, syntaxTree } from "@codemirror/language";
 import { searchPanelOpen } from "@codemirror/search";
 import { Annotation, EditorSelection, EditorState, type Line, type Transaction } from "@codemirror/state";
 import { EditorView, ViewPlugin, type DecorationSet, type ViewUpdate, type WidgetType } from "@codemirror/view";
 import { whereBlocksWent } from "../../shared/blocksWent";
+import { parseCalloutHeader } from "../../shared/markdownEdit";
 import { behindMarks } from "../../shared/markdownText";
 import { BlockBox } from "./cmBlockBox";
 import { fromOutside, inTheTextField, keepDrawn } from "./cmBoxState";
 import { CARDS } from "./liveBridge";
-import { focusLiveWidgetAt, readOnlyModeFacet, type CalloutWidgetHost, type TableWidgetHost } from "./cmLiveShared";
+import { focusLiveWidgetAt, readOnlyModeFacet, setRawEditBlockEffect, type CalloutWidgetHost, type TableWidgetHost } from "./cmLiveShared";
 
 /** A drawn table or callout. */
 export interface BoxWidget extends WidgetType {
@@ -133,10 +134,11 @@ export const apartFromTheBox = EditorState.transactionFilter.of((tr) => {
 /**
  * What is chosen in the text takes a drawn table or callout whole, or not at all. From a cell, which has the cursor with
  * it, Shift and a click into the text took half of the table; and Shift+Right went into it letter by letter. Neither was
- * to be seen, and Delete took it. What a search finds is chosen as it was found.
+ * to be seen, and Delete took it. What a search finds is chosen as it was found, and so is what a command chooses: the
+ * last word of a callout ends where the callout does.
  */
 export const boxesWhole = EditorState.transactionFilter.of((tr) => {
-	if (!tr.selection || tr.docChanged || tr.isUserEvent("select.search")) return tr;
+	if (!tr.selection || tr.docChanged || !tr.isUserEvent("select") || tr.isUserEvent("select.search")) return tr;
 	const { main } = tr.startState.selection;
 	const inside = (at: number) => boxAt(tr.startState, at, (from, to) => from < at && at < to);
 	let whole = true;
@@ -152,6 +154,21 @@ export const boxesWhole = EditorState.transactionFilter.of((tr) => {
 		return EditorSelection.range(begun ? (on ? begun.from : begun.to) : anchor, past ?? head);
 	});
 	return whole ? tr : [tr, { selection: EditorSelection.create(ranges, tr.selection.mainIndex) }];
+});
+
+/**
+ * A table or a callout that holds one of several cursors is shown as text. With all but one of them given up it stays so
+ * until the cursor leaves it, as with its "Raw" button: drawn at once, it had the cursor in it out of sight.
+ */
+export const staysAsText = EditorState.transactionExtender.of((tr) => {
+	const { startState, changes } = tr;
+	if (startState.selection.ranges.length < 2 || tr.newSelection.ranges.length > 1 || startState.facet(readOnlyModeFacet) || tr.annotation(alongWithTheBox)) return null;
+	const at = changes.invertedDesc.mapPos(tr.newSelection.main.head);
+	if (boxOver(startState, at)) return null;
+	let block: { from: number; to: number } | null = null;
+	for (let node: ReturnType<typeof syntaxTree>["topNode"] | null = syntaxTree(startState).resolveInner(at, -1); node; node = node.parent)
+		if (node.name === "Table" || (node.name === "Blockquote" && parseCalloutHeader(startState.doc.lineAt(node.from).text))) block = { from: node.from, to: node.to };
+	return block && { effects: setRawEditBlockEffect.of({ from: changes.mapPos(block.from, -1), to: changes.mapPos(block.to, 1) }) };
 });
 
 function folded(state: EditorState, at: number): boolean {

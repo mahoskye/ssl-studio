@@ -1658,9 +1658,16 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					await st.openFile(`${rootB}/b.ssl`);
 					// Seed ws1 debug state with a watch and flush so we PROVE debugPersistedSave/Load mocks are genuinely wired (C3-9)!
 					dbg.syncDebugWorkspace(st.canonical(ws1File), rootA, false, ws1File);
-					await Bun.sleep(20);
+					// Until the store is loaded nothing of it is written, and on a busy machine that takes a while.
+					const until = async (ready: () => boolean) => {
+						for (let i = 0; i < 250 && !ready(); i++) await Bun.sleep(20);
+					};
+					await until(() => debugLoads.includes(ws1File));
 					dbg.addWatch("nWs1Only");
-					await dbg.flushDebugPersistedState();
+					for (let i = 0; i < 250 && !debugSaves.some((d) => d.wsId === ws1File); i++) {
+						await Bun.sleep(20);
+						await dbg.flushDebugPersistedState();
+					}
 					flush();
 					expect(debugLoads).toContain(ws1File);
 					expect(debugSaves.some((d) => d.wsId === ws1File)).toBe(true);
@@ -1670,6 +1677,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					// MUST run full resets, load ws2's store, and MUST NOT overwrite ws2's DebugStateStore with ws1's watches!
 					await (st.handleRemoteWorkspaceChange as any)(ws2, "reset");
 					flush();
+					await until(() => debugLoads.includes(ws2File));
 					await Bun.sleep(40);
 					expect(fullResets).toBe(1);
 					expect(debugLoads).toContain(ws2File);

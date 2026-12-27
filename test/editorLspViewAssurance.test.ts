@@ -2834,10 +2834,10 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 		for (const [name, kind] of boxes) g[name] = kind ?? class {};
 		const inCell = new Map([...flattenItems(itemsOf(editMenu.entries, cell)), ...flattenItems(itemsOf(selectionMenu.entries, cell))]);
 		for (const [name, kind] of boxes) kind ? (g[name] = kind) : delete g[name];
-		for (const label of ["Toggle line comment", "Toggle block comment", "Expand selection", "Copy line down", "Move line up", "Duplicate selection", "Join lines", "Add cursor below", "Select all occurrences"]) {
+		for (const label of ["Toggle line comment", "Toggle block comment", "Expand selection", "Copy line down", "Move line up", "Duplicate selection", "Join lines", "Add cursor below"]) {
 			expect([label, inCell.get(label)?.why]).toEqual([label, "For the code: the keyboard is in a text box"]);
 		}
-		for (const label of ["Undo", "Find", "Replace", "Select all"]) expect([label, inCell.get(label)?.why ?? ""]).toEqual([label, ""]);
+		for (const label of ["Undo", "Find", "Replace", "Select all", "Select all occurrences"]) expect([label, inCell.get(label)?.why ?? ""]).toEqual([label, ""]);
 
 		// On the table itself, with cells marked or after a click beside them: Copy, Cut and Paste are for the cells, and what writes at the
 		// text's cursor is for nobody. The same for the app's own commands from a cell.

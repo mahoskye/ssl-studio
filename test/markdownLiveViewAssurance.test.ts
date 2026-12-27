@@ -4781,13 +4781,13 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 	/** A document in the live view, with its tables and callouts drawn by their own code and kept up with the text. */
 	const page = async (doc: string, words = "") => {
 		const { liveBlockField } = await import("../src/view/editor/cmLivePlugin");
-		const { liveCallbacksFacet } = await import("../src/view/editor/cmLiveShared");
+		const { liveCallbacksFacet, rawEditBlockField } = await import("../src/view/editor/cmLiveShared");
 		const { fromOutside, inTheTextField, keptDrawnField, searchBegunField } = await import("../src/view/editor/cmBoxState");
 		const { boxesFollowed } = await import("../src/view/editor/cmFollowBoxes");
 		const { boxKeys, cmSearchTop, LIVE_COMMANDS, liveKeymap } = await import("../src/view/editor/cmKeymap");
 		const { LIVE_KEYS_AS_THEY_CAME } = await import("../src/shared/editorKeymap");
 		const { cmFindPanel } = await import("../src/view/editor/cmFindPanel");
-		const extensions = [EditorState.allowMultipleSelections.of(true), history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), liveBlockField, searchBegunField, keptDrawnField, inTheTextField, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME)];
+		const extensions = [EditorState.allowMultipleSelections.of(true), history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), rawEditBlockField, liveBlockField, searchBegunField, keptDrawnField, inTheTextField, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME)];
 		const view: any = makeHeadlessView(EditorState.create({ doc, extensions }));
 		const content: any = document.createElement("div");
 		// The find bar is the app's own, too.
@@ -5908,6 +5908,59 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			if (plain) Object.defineProperty(navigator, "clipboard", plain);
 			else delete (navigator as any).clipboard;
 		}
+	});
+
+	test("where several cursors choose words in a table or a callout, it is shown as text, and just the words are chosen", async () => {
+		const { LIVE_COMMANDS } = await import("../src/view/editor/cmKeymap");
+		const doc = "due one\n\n| A | due |\n| --- | --- |\n| x | due |\n\nmid\n\n> [!note] due\n> is due\n\nend";
+		const places = [...doc.matchAll(/due/g)].map(({ index }) => [index, index + 3]);
+		const chosen = (it: any) => it.view.state.selection.ranges.map((range: any) => [range.from, range.to]);
+		const it = await page(doc);
+		it.view.dispatch({ selection: { anchor: 0, head: 3 } });
+		expect(it.cards()).toBe(2);
+		for (const [n, cards] of [[2, 1], [3, 1], [4, 0], [5, 0]] as const) {
+			LIVE_COMMANDS["editor.action.addSelectionToNextFindMatch"]!(it.view);
+			// The last one ends where the callout does: the callout was chosen whole.
+			expect([chosen(it), it.cards()]).toEqual([places.slice(0, n), cards]);
+		}
+		await it.type("so");
+		expect([it.text(), it.cards()]).toEqual([doc.replaceAll("due", "so"), 0]);
+		// With one of them left the block it is in is text until it is left.
+		it.view.dispatch({ selection: { anchor: it.view.state.selection.ranges[4].head } });
+		expect([it.text().slice(it.view.state.selection.main.head), it.cards()]).toEqual(["\n\nend", 1]);
+		await it.type("!");
+		expect(it.cards()).toBe(1);
+		it.view.dispatch({ selection: { anchor: 0 }, userEvent: "select" });
+		expect(it.cards()).toBe(2);
+
+		// Begun in a cell: the word at the caret first, in the cell, and then the next one, from the text.
+		const cell = await page(doc);
+		await cell.open(places[2]![0]! + 1);
+		await cell.press("d", { ctrlKey: true, keyCode: 68 });
+		expect([cell.where(), cell.cards()]).toEqual(["tbl-cell 0: due", 2]);
+		await cell.press("d", { ctrlKey: true, keyCode: 68 });
+		expect([cell.where(), chosen(cell), cell.cards()]).toEqual([`text ${places[2]![0]}: due`, places.slice(2, 4), 0]);
+		// All of them at once, and from the callout's text.
+		const all = await page(doc);
+		await all.open(places[4]![0]! + 1);
+		await all.press("F3", { altKey: true, keyCode: 114 });
+		expect([all.box(), chosen(all)]).toEqual([null, places]);
+		expect(all.box()).toBeNull();
+		// From the word the cursor is in, and with some of them chosen already: whole words, as the code editor does it.
+		for (const begun of [EditorSelection.single(1), EditorSelection.create([EditorSelection.range(0, 3), EditorSelection.range(4, 7)])]) {
+			const it = await page("due due overdue\n\n| due |\n| --- |\n| x |");
+			it.view.dispatch({ selection: begun });
+			LIVE_COMMANDS["editor.action.selectHighlights"]!(it.view);
+			expect(chosen(it)).toEqual([[0, 3], [4, 7], [19, 22]]);
+			it.view.dispatch({ selection: { anchor: 0, head: 3 } });
+			LIVE_COMMANDS["editor.action.selectHighlights"]!(it.view);
+			expect(chosen(it)).toEqual([[0, 3], [4, 7], [12, 15], [19, 22]]);
+		}
+		// The only one there is: the keyboard stays where it is, and cells that are marked say what the keys are for.
+		const only = await page(doc);
+		await only.open(doc.indexOf("x"));
+		for (const more of [{ ctrlKey: true, keyCode: 68 }, { ctrlKey: true, keyCode: 68 }]) await only.press("d", more);
+		expect([only.where(), only.cards()]).toEqual(["tbl-cell 0: x", 2]);
 	});
 
 	test("more cursors and lines that are moved go past a drawn table or callout, not into it", async () => {
