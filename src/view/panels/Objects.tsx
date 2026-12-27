@@ -46,7 +46,6 @@ import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox
 import {
 	activeMarkdownTab,
 	chooseMarkdownPanelTab,
-	computeMinimalTextChange,
 	defaultMarkdownPanelTab,
 	hasSavedMarkdownTab,
 	markdownLinksSummary,
@@ -55,6 +54,7 @@ import {
 	resetMarkdownBridgeState,
 	setActiveMarkdownTab,
 } from "./markdownBridge";
+import { computeMinimalTextChange } from "../../shared/textChanges";
 import { MarkdownInspector } from "./MarkdownInspector";
 import { showPanel } from "./registry";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";

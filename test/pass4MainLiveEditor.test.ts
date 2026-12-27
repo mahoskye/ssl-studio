@@ -784,6 +784,18 @@ test("code that begins on a list item's own line is drawn as code of its languag
 	expect(rooms.at(-1)).toBe(4);
 });
 
+test("two highlights in a line are two, however short their words are", async () => {
+	const { liveInlinePlugin } = await import("../src/view/editor/cmLivePlugin");
+	const highlighted = (doc: string) => {
+		const view: any = Object.assign(headless(liveState(doc, doc.length)), { visibleRanges: [{ from: 0, to: doc.length }] });
+		const found: string[] = [];
+		(liveInlinePlugin as any).create(view).decorations.between(0, doc.length, (from: number, to: number, deco: any) => void (/\bcm-md-highlight\b/.test(deco.spec.class ?? "") && found.push(doc.slice(from, to))));
+		return found;
+	};
+	expect(highlighted("Doses ==1== and ==2== of ==three== and ==a = b==.\n\nend")).toEqual(["1", "2", "three", "a = b"]);
+	expect(highlighted("a == b and c ==\n\nend")).toEqual([]);
+});
+
 describe("P3: actions that write the table again keep the cells beyond the header's columns", () => {
 	const table = () => parseTableRaw(OPERATORS)!;
 	const read = (edit: { text: string } | null) => rowsWithExtra(parseTableRaw(edit!.text)!);
@@ -1117,6 +1129,10 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(both(words, [[0, 3], [8, 11], [16, 19]], "md-bold")).toEqual({ text: "**due** one\n**due** two **and** overdue\n", all: [[14, 17], [2, 5], [26, 29]] });
 		// Two cursors in one word make it bold once, and both stay where they were in it.
 		expect(both(words, [[1, 1], [2, 2]], "md-bold")).toEqual({ text: "**due** one\ndue two and overdue\n", all: [[4, 4], [3, 3]] });
+		// The second press takes from all what the first one gave, and a cursor goes out of the pair without a change.
+		const bold = both(words, [[0, 3], [8, 11]], "md-bold");
+		expect(both(bold.text, [[2, 5], [14, 17]], "md-bold")).toEqual({ text: words, all: [[8, 11], [0, 3]] });
+		expect(both(bold.text, [[5, 5], [17, 17]], "md-bold")).toEqual({ text: bold.text, all: [[19, 19], [7, 7]] });
 		expect(both(words, [[0, 3], [8, 11]], "md-link")).toEqual({ text: "[due]() one\n[due]() two and overdue\n", all: [[18, 18], [6, 6]] });
 		// A task of every line that has one of them.
 		for (const eol of ["\n", "\r\n"]) expect(inSource("one\ntwo\nthree", [[1, 1], [9, 9]], eol, "", "md-checkbox").text).toBe("- [ ] one\ntwo\n- [ ] three");

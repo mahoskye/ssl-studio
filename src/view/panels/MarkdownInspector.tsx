@@ -99,7 +99,6 @@ import { activePath, canonical, documents, folderForPath, historyChanged, holdsP
 import { createWithText } from "../templater";
 import {
 	chooseDefaultLinksTab,
-	computeMinimalTextChange,
 	extractDisplayProperties,
 	freshResourceValue,
 	groupPropertiesForInspector,
@@ -113,6 +112,7 @@ import {
 	type InspectorPropertyFact,
 	type MarkdownLinksTab,
 } from "./markdownBridge";
+import { computeMinimalTextChange } from "../../shared/textChanges";
 import { codeExcludeGlob, searchFor } from "./Search";
 
 type HoverCardState = HoverPreviewData & {

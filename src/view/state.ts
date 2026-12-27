@@ -58,6 +58,7 @@ import { recheckPlans, trackPlan } from "./plan/check";
 import { trackDoc, trackJson, trackToml, trackXml } from "./docCheck";
 import { recall, remember } from "./graph/canvas";
 import { packPlaces, packTabs, packViews, placesKey, tabsKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
+import { writeAnew } from "./editor/writeAnew";
 import { movedAcross, othersOf, placed, previewed, rightOf, withPin } from "../shared/tabOrder";
 import { applyRecentPathDelete, applyRecentPathRename, mergeRecentPath } from "../shared/menuBar";
 import {
@@ -2290,6 +2291,9 @@ export function planMode(_path: string, group?: number): PlanViewMode {
 export function setPlanMode(_path: string, mode: PlanViewMode, group?: number) {
 	setState((s) => {
 		const g = group ?? s.activeGroup;
+		// The view set here is the one that plans open in from then on. The other half of a split, which may never have been
+		// given one, stays as it is: it was turned too.
+		for (const each of s.groups) each.planMode ??= resolvePlanMode(undefined, s.planViewMode);
 		if (s.groups[g]) s.groups[g]!.planMode = mode;
 		if (shouldUpdateDefaultMode(group, s.groups.length)) {
 			s.planViewMode = mode;
@@ -2330,6 +2334,8 @@ export function setMarkdownMode(path: string, mode: MarkdownViewMode, group?: nu
 	viewChosen(path);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
+		// As with plans: Ctrl+E in one half of a split turned both.
+		for (const each of s.groups) each.mdMode ??= resolveMarkdownMode(undefined, s.mdViewMode, s.settings.livePreview);
 		if (s.groups[g]) s.groups[g]!.mdMode = mode;
 		if (shouldUpdateDefaultMode(group, s.groups.length)) {
 			s.mdViewMode = mode;
@@ -2364,6 +2370,7 @@ export function setTableTextMode(path: string, text: boolean, group?: number) {
 	viewChosen(path);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
+		for (const each of s.groups) each.tableText ??= resolveTableTextMode(undefined, s.tableTextDefault);
 		if (s.groups[g]) s.groups[g]!.tableText = text;
 		if (shouldUpdateDefaultMode(group, s.groups.length)) {
 			s.tableTextDefault = text;
@@ -3555,7 +3562,7 @@ export function fileRenamed(oldPath: string, newPath: string) {
 			prevTarget.mtime = doc.mtime;
 			prevTarget.model.setEOL(doc.model.getEOL() === "\r\n" ? monaco.editor.EndOfLineSequence.CRLF : monaco.editor.EndOfLineSequence.LF);
 			if (prevTarget.model.getValue() !== text) {
-				prevTarget.model.pushEditOperations([], [{ range: prevTarget.model.getFullModelRange(), text }], () => null);
+				writeAnew(prevTarget.model, text, monaco.editor.getEditors());
 			}
 			prevTarget.savedVersion = !dirty && text === doc.savedText ? prevTarget.model.getAlternativeVersionId() : -1;
 			moved = prevTarget;
@@ -3937,7 +3944,7 @@ export async function save(
 					: monaco.editor.EndOfLineSequence.LF;
 			existing.model.setEOL(nextEol);
 			if (existing.model.getValue() !== currentText) {
-				existing.model.pushEditOperations([], [{ range: existing.model.getFullModelRange(), text: currentText }], () => null);
+				writeAnew(existing.model, currentText, monaco.editor.getEditors());
 			}
 			existing.savedVersion = stillDirty ? -1 : existing.model.getAlternativeVersionId();
 			realDoc = existing;
@@ -4336,7 +4343,7 @@ function applyFileToDoc(path: string, doc: Doc, file: { text: string; mtime: num
 	if (file.text.includes("\n")) doc.model.setEOL(lineEnds(file.text) === "\r\n" ? monaco.editor.EndOfLineSequence.CRLF : monaco.editor.EndOfLineSequence.LF);
 	// A step of undo of its own: one Ctrl+Z took back what was typed last and all that another program had written since.
 	doc.model.pushStackElement();
-	doc.model.pushEditOperations([], [{ range: doc.model.getFullModelRange(), text: file.text }], () => null);
+	writeAnew(doc.model, file.text, monaco.editor.getEditors());
 	doc.model.pushStackElement();
 	doc.savedText = file.text;
 	doc.savedVersion = doc.model.getAlternativeVersionId();

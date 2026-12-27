@@ -19,7 +19,7 @@ import { linkLeads, withLinkFile } from "../../shared/docLinks";
 import { fenceAtLine, fenceFormatTarget } from "../../shared/fencedFormat";
 import { frontMatter, frontMatterInnerSpan, one } from "../../shared/frontMatter";
 import { tagSearchPattern } from "../../shared/tags";
-import { buildCalloutBlock, documentHeadings, findHeadingLine, withImageWidth, writeUndoStep, type UndoStep } from "../../shared/markdownEdit";
+import { buildCalloutBlock, documentHeadings, findHeadingLine, withImageWidth, undoneTo, writeUndoStep, type UndoStep } from "../../shared/markdownEdit";
 import type { TableAlign } from "../../shared/markdownTables";
 import { docByName, namedLink } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
@@ -35,15 +35,12 @@ import { Modal, modalOpen } from "../modal";
 import { noteCursor } from "../navigation";
 import {
 	activeMarkdownTab,
-	computeMinimalTextChange,
-	cursorsAfter,
-	whereChanged,
-	textChanges,
 	formatCompactHeaderMeta,
 	markdownLinksSummary,
 	markdownYamlEditorOpen,
 	requestMarkdownInspector,
 } from "../panels/markdownBridge";
+import { computeMinimalTextChange, cursorsAfter, textChanges, whereChanged } from "../../shared/textChanges";
 import { isShown } from "../panels/registry";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { searchFor } from "../panels/Search";
@@ -1369,6 +1366,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		lastStep = null;
 	};
 	const cursors = model && undoCursors(model);
+	/** The version of the text before there was room in it for a word to be composed. */
+	let beforeRoom = 0;
 	const pushTransactionToModel = (tr: Transaction) => {
 		if (!model || !tr.docChanged || syncingFromModel || isReadOnlyFile()) return;
 		const startDoc = tr.startState.doc;
@@ -1384,9 +1383,13 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			});
 		});
 		if (!edits.length) return;
+		const givenUp = tr.isUserEvent("input.room.back");
+		if (tr.isUserEvent("input.room") && !givenUp) beforeRoom = model.getAlternativeVersionId();
 		syncingFromCm = true;
 		try {
-			cursors!.around(tr, () => (lastStep = writeUndoStep(model!, lastStep, undoChangeOf(tr), edits, Date.now())));
+			// Of a word that was given up there is no step: Ctrl+Z brought back the empty lines that were for it.
+			if (givenUp && undoneTo(model, beforeRoom)) resetSyncCoalesce();
+			else cursors!.around(tr, () => (lastStep = writeUndoStep(model!, lastStep, undoChangeOf(tr), edits, Date.now())));
 			setText(model.getValue());
 		} finally {
 			syncingFromCm = false;

@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { history, undo } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { closeSearchPanel, findNext, getSearchQuery, SearchQuery, searchPanelOpen, setSearchQuery } from "@codemirror/search";
-import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
+import { EditorSelection, EditorState, StateEffect, type TransactionSpec } from "@codemirror/state";
 import { EditorView as EditorViewReal, type EditorView, type Panel, keymap } from "@codemirror/view";
 import { createRoot, flush } from "solid-js";
 import { createBackend } from "../src/bun/backend";
@@ -502,7 +502,6 @@ const {
 	deduplicatedHeadingAnchorsByLine,
 	expandTransclusionsMarkdown,
 	extractFootnoteDefinition,
-	findInlineMathSpans,
 	headingWikiLinkForDoc,
 	isValidIsoDate,
 	MAX_TRANSCLUSION_DEPTH,
@@ -511,6 +510,7 @@ const {
 	serializeTableToTsv,
 	validateFrontmatterProperty,
 } = await import("../src/view/editor/markdownHtml");
+const { findInlineMathSpans } = await import("../src/shared/markdownText");
 const {
 	extractLineContextSnippet,
 	extractOutgoingLinks,
@@ -523,10 +523,6 @@ const {
 	activeMarkdownTab,
 	chooseDefaultLinksTab,
 	chooseMarkdownPanelTab,
-	computeMinimalTextChange,
-	placeAfter,
-	cursorsAfter,
-	textChanges,
 	defaultMarkdownPanelTab,
 	extractDisplayProperties,
 	formatCompactHeaderMeta,
@@ -545,6 +541,7 @@ const {
 	setMarkdownLinksSummary,
 	setMarkdownYamlEditorOpen,
 } = await import("../src/view/panels/markdownBridge");
+const { computeMinimalTextChange, cursorsAfter, placeAfter, textChanges } = await import("../src/shared/textChanges");
 const { emitSplitScrollSync, liveEditorAt, onSplitScrollSync, registerLiveEditor, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor, unregisterLiveEditor } = await import("../src/view/editor/liveBridge");
 const { mdOutline, setMdOutline } = await import("../src/view/editor/mdOutline");
 const { MarkdownLiveEditor, selShortcutTitle, shouldOpenReadFind } = await import("../src/view/editor/MarkdownLiveEditor");
@@ -5820,6 +5817,38 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			}
 	});
 
+	test("a dead key that wrote nothing leaves no empty lines in a file that is one table, whatever key comes next", async () => {
+		const { writesBeside } = await import("../src/view/editor/cmFollowBoxes");
+		const { keydown, compositionend } = (writesBeside as any).domEventHandlers;
+		const dead = { keyCode: 0, key: "Dead" };
+		const it = await page(T1);
+		for (const key of ["Escape", "ArrowUp", "F5"]) {
+			it.view.dispatch({ selection: { anchor: T1.length } });
+			await settled();
+			keydown(dead, it.view);
+			expect(it.text()).toBe(`${T1}\n\n`);
+			// Shift is on the way to a letter.
+			keydown({ keyCode: 16, key: "Shift" }, it.view);
+			expect(it.text()).toBe(`${T1}\n\n`);
+			keydown({ keyCode: 27, key }, it.view);
+			expect([key, it.text(), it.view.state.selection.main.head]).toEqual([key, T1, T1.length]);
+		}
+		// The letter it was for is written into its own paragraph, and that stays.
+		keydown(dead, it.view);
+		await it.type("é");
+		keydown({ keyCode: 27, key: "Escape" }, it.view);
+		expect(it.text()).toBe(`${T1}\n\né`);
+		// One who has gone elsewhere before the word was given up stays there.
+		const other = await page(`before\n\n${T1}\n\nlast`);
+		other.view.dispatch({ selection: { anchor: 8 + T1.length } });
+		await settled();
+		(writesBeside as any).domEventHandlers.compositionstart({}, other.view);
+		other.view.dispatch({ selection: { anchor: 3 } });
+		compositionend({ data: "" }, other.view);
+		await settled();
+		expect([other.text(), other.view.state.selection.main.head]).toEqual([`before\n\n${T1}\n\nlast`, 3]);
+	});
+
 	test("a word that is composed beside a table or a callout has the room for its paragraph before it begins", async () => {
 		const { writesBeside } = await import("../src/view/editor/cmFollowBoxes");
 		const inQuote = "> | A |\n> | - |\n> | x |\n>\n> after";
@@ -5859,6 +5888,14 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		}
 	});
 
+	test("a line that is chosen in a callout stays chosen when somebody else sorts the lines", async () => {
+		const it = await page("before\n\n> [!note] When\n> aa\n> bb\n> cc\n\nlast");
+		await it.open(it.text().indexOf("bb"), it.text().indexOf("bb") + 2);
+		expect(it.where()).toBe("callout-body 3: bb");
+		await it.outside(it.text().replace("> aa\n> bb\n> cc", "> cc\n> aa\n> bb"));
+		expect([it.box().value, it.where()]).toEqual(["cc\naa\nbb", "callout-body 6: bb"]);
+	});
+
 	test("a callout that is taken away while it is written in says nothing of letters that were lost: they were written", async () => {
 		const { flush } = await import("solid-js");
 		const { state: app } = await import("../src/view/state");
@@ -5875,6 +5912,45 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		expect([app.notices.at(-1)?.id, it.text()]).toEqual([had, "\nend"]);
 		await it.type("Wo");
 		expect(it.text()).toBe("Wo\n\nend");
+	});
+
+	test("with the last match replaced by the mouse in a cell or a callout the keyboard is there, and the next letter too", async () => {
+		for (const block of [T1, C1]) {
+			const it = await page(`before\n\n${block}\n\nlast`, "red");
+			const { openFind } = await import("../src/view/editor/cmFindPanel");
+			openFind(it.view, true);
+			await settled();
+			const bar: any = it.view.dom.querySelector(".cm-search");
+			const put = bar.querySelectorAll("textarea")[1];
+			put.value = "blue";
+			put.dispatchEvent(new Event("input", { bubbles: true }));
+			await it.key("F3");
+			const all = [...bar.querySelectorAll("button")].find((each: any) => each.textContent === "Replace all") as any;
+			all.focus();
+			all.dispatchEvent(new Event("click", { bubbles: true }));
+			await settled();
+			expect(it.where()).toStartWith(block === T1 ? "tbl-cell" : "callout-body");
+			await it.type("Q");
+			expect(it.text()).toBe(`before\n\n${block.replace("red", "blueQ")}\n\nlast`);
+		}
+	});
+
+	test("a press on the find bar that is on no button that works leaves the keyboard where it is", async () => {
+		const it = await page("one red", "red");
+		await it.key("Ctrl+F");
+		const bar: any = it.view.dom.querySelector(".cm-search");
+		const button = (name: string) => [...bar.querySelectorAll("button")].find((each: any) => each.textContent === name) as any;
+		const taken = (on: any) => {
+			const press = new Event("mousedown", { bubbles: true, cancelable: true });
+			on.dispatchEvent(press);
+			return press.defaultPrevented;
+		};
+		expect([bar, bar.querySelector(".table-find-count"), button("Replace"), bar.querySelector("textarea")].map(taken)).toEqual([true, true, false, false]);
+		// Without a match it does nothing, and the press goes to the bar under it: a browser tells of none on such a button.
+		it.look("green");
+		expect([button("Replace").disabled, taken(button("Replace"))]).toEqual([true, true]);
+		const css = await Bun.file(new URL("../src/view/editor/findBar.css", import.meta.url)).text();
+		for (const name of ["table-find-btn", "table-find-icon-btn"]) expect(css.split(`.${name}:disabled {`)[1]!.split("}")[0]).toContain("pointer-events: none");
 	});
 
 	test("a command puts a table right under another block a line further down, and the keyboard into it", async () => {
@@ -6191,28 +6267,44 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 
 	test("a double-click chooses the word that was pressed, and not the marks that came in with the first press", async () => {
 		const { doubleClickKeepsItsWord, wordPressed } = await import("../src/view/editor/cmDoubleClick");
-		const doc = "See **step two** and ==this== or [the page](u) x";
+		const doc = "See **step two** and ==this== or [the page](u) x and _under_ or __my_own_name__ or it_is";
 		const it = await page(doc);
-		const mousedown = (at: number, detail: number, more = {}) => {
+		const { mouseSelectionStyle } = EditorViewReal;
+		const [style] = it.view.state.update({ effects: StateEffect.appendConfig.of(doubleClickKeepsItsWord()) }).state.facet(mouseSelectionStyle) as any[];
+		const event = (more: object) => ({ button: 0, detail: 1, clientX: 100, clientY: 100, ...more });
+		/** A press on a place in the text; what it says of what is chosen, if the editor is not to do it. */
+		const press = (at: number, detail: number, more = {}) => {
 			it.view.posAtCoords = () => at;
-			return (handler as any).domEventHandlers.mousedown({ button: 0, detail, clientX: 1, clientY: 1, preventDefault() {}, ...more }, it.view);
+			const down = event({ detail, ...more });
+			const gesture = style(it.view, down);
+			return gesture && { gesture, chosen: said(gesture.get(down, false, false)) };
 		};
-		const handler = doubleClickKeepsItsWord();
-		const chosen = () => doc.slice(it.view.state.selection.main.from, it.view.state.selection.main.to);
+		const said = ({ main }: any) => `${main.anchor > main.head ? "back " : ""}${doc.slice(main.from, main.to)}`;
 		// The first press is on the word, right before its hidden marks or behind them, and the second one on these.
 		for (const [first, second, word] of [[8, 5, "step"], [4, 5, "step"], [6, 4, "step"], [doc.indexOf("==this"), doc.indexOf("==this") + 1, "this"], [doc.indexOf("the page"), doc.indexOf("[the"), "the"]] as const) {
-			it.view.dispatch({ selection: { anchor: 0 } });
-			mousedown(first, 1);
-			expect([first, mousedown(second, 2), chosen()]).toEqual([first, true, word]);
+			expect([first, press(first, 1)]).toEqual([first, null]);
+			expect([first, press(second, 2)?.chosen]).toEqual([first, word]);
 		}
-		// Where the word is still under the pointer the editor does it, and so where Shift, Ctrl or another button is pressed.
-		it.view.dispatch({ selection: { anchor: 0 } });
-		mousedown(8, 1);
-		expect([mousedown(8, 2), chosen()]).toEqual([undefined, ""]);
-		mousedown(8, 1);
-		expect([mousedown(5, 2, { shiftKey: true }), mousedown(5, 2), chosen()]).toEqual([undefined, undefined, ""]);
+		// `_` is a letter for the editor: what makes a word slanted is none of it, and what is in a name is.
+		for (const [at, word] of [["under", "under"], ["my_own", "my_own_name"], ["name", "my_own_name"], ["it_is", "it_is"]] as const) {
+			press(doc.indexOf(at) + 2, 1);
+			expect(press(doc.indexOf(at) + 2, 2)?.chosen).toBe(word);
+		}
+		// With the button held down, word by word, forwards and back. A hand that shakes chooses no more.
+		press(8, 1);
+		const { gesture } = press(5, 2);
+		const drag = (at: number, by: number) => ((it.view.posAtCoords = () => at), said(gesture.get(event({ clientX: 100 + by }), false, false)));
+		expect([drag(0, -3), drag(12, 30), drag(23, 90), drag(1, -60), drag(5, 40)]).toEqual(["step", "step two", "step two** and ==this", "back See **step", "step"]);
+		// What somebody else writes above meanwhile takes the word along.
+		gesture.update({ docChanged: true, changes: it.view.state.changes({ from: 0, insert: "ab " }) });
+		expect(gesture.get(event({}), false, false).main).toMatchObject({ from: 9, to: 13 });
+		// With Shift, Ctrl or another button the editor does it, and so it does where the first press was elsewhere.
+		press(8, 1);
+		expect([press(8, 2, { shiftKey: true }), press(8, 2)]).toEqual([null, null]);
+		press(8, 1);
+		expect(press(8, 2, { clientX: 300 })).toBeNull();
 		// Beside a sign there is none.
-		expect([wordPressed(it.view.state, doc.length - 2), wordPressed(it.view.state, doc.length)?.to]).toEqual([null, doc.length]);
+		expect([wordPressed(it.view.state, doc.indexOf(" x and")), wordPressed(it.view.state, doc.length)?.to]).toEqual([null, doc.length]);
 	});
 
 	test("a long table or callout says where on the page a place in it stands, so that undo and a letter show the caret and not its end", async () => {

@@ -57,11 +57,11 @@ import {
 	smartListIndent,
 	lineChange,
 	toggleCheckboxLines,
-	toggleInlineWrap,
 	type TextChange,
 	type TextEditResult,
 	WRAP_PAIRS,
 } from "../../shared/markdownEdit";
+import { toggleMarks } from "../../shared/markdownMarks";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import {
 	createEmptyTable,
@@ -356,13 +356,16 @@ const chooseAroundTheTable: Command = (view) => {
 };
 
 /** Makes an edit for each cursor and selection. */
-function changeEach(view: EditorView, compute: (from: number, to: number) => TextEditResult, userEvent: string, also?: readonly TextChange[]): boolean {
-	const { edits, chosen } = editEach(view.state.selection.ranges, compute, also);
+const changeEach = (view: EditorView, compute: (from: number, to: number) => TextEditResult, userEvent: string, also?: readonly TextChange[]): boolean =>
+	makeEdits(view, editEach(view.state.selection.ranges, compute, also), userEvent);
+
+/** Makes these edits, after which the cursors and selections are where `chosen` says. */
+function makeEdits(view: EditorView, { edits: changes, chosen }: ReturnType<typeof editEach>, userEvent: string): boolean {
 	view.dispatch({
-		changes: edits.map(({ changeFrom, changeTo, insert }) => ({ from: changeFrom, to: changeTo, insert })),
+		changes,
 		selection: EditorSelection.create(chosen.map(({ from, to }) => EditorSelection.range(from, to)), view.state.selection.mainIndex),
 		scrollIntoView: true,
-		userEvent,
+		userEvent: changes.length ? userEvent : "select",
 	});
 	return true;
 }
@@ -371,8 +374,7 @@ function changeEach(view: EditorView, compute: (from: number, to: number) => Tex
 function toggleWrapCommand(marker: string): Command {
 	return (view) => {
 		if (view.state.readOnly) return false;
-		const doc = view.state.doc.toString();
-		return changeEach(view, (from, to) => toggleInlineWrap(doc, from, to, marker), "input.format");
+		return makeEdits(view, toggleMarks(view.state.doc.toString(), view.state.selection.ranges, marker), "input.format");
 	};
 }
 

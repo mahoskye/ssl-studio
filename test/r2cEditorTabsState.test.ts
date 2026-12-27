@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tabLabels } from "../src/view/editor/tabs";
 import { packTabs, packViews, tabsKey, unpackTabs, viewsKey } from "../src/view/editor/sessionTabs";
+import { withEdits } from "./withEdits";
 
 // --- Headless browser & Monaco shims (compatible superset of markdownPowerFeatures.test.ts) ---
 const storage = new Map<string, string>();
@@ -185,9 +186,7 @@ function createFakeModel(text: string, lang: string, uri: ReturnType<typeof make
 		},
 		pushStackElement() {},
 		pushEditOperations(_before, edits) {
-			for (const edit of edits) {
-				this._value = edit.text;
-			}
+			this._value = withEdits(this._value, edits, this._eol);
 			this._version++;
 			this._altVersion++;
 			for (const cb of [...this._changeListeners]) cb({ changes: edits.map((e) => ({ range: e.range, rangeLength: 0, text: e.text })) });

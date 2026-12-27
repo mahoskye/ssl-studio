@@ -8,6 +8,7 @@ import { withBrowse } from "./browseStandIn";
 import { resolve } from "node:path";
 import { flush, snapshot } from "solid-js";
 import { DEFAULT_SETTINGS, type BackendEvents } from "../src/shared/protocol";
+import { withEdits } from "./withEdits";
 
 // --- Headless browser & Monaco shims (compatible superset of r2cEditorTabsState.test.ts / r8cStateKeysQuickPick.test.ts) ---
 const storage = new Map<string, string>();
@@ -189,18 +190,7 @@ function createFakeModel(text: string, lang: string, uri: ReturnType<typeof make
 		},
 		pushStackElement() {},
 		pushEditOperations(_before, edits) {
-			const offsetOf = (line: number, col: number) => {
-				const lines = this._value.split(this._eol);
-				let off = 0;
-				for (let i = 0; i < line - 1; i++) off += (lines[i]?.length ?? 0) + this._eol.length;
-				return off + (col - 1);
-			};
-			// As Monaco takes them: every edit of one call is placed in the text as it was before the call, so they go
-			// in from the last to the first.
-			const placed = edits
-				.map((edit) => ({ from: offsetOf(edit.range.startLineNumber, edit.range.startColumn), to: offsetOf(edit.range.endLineNumber, edit.range.endColumn), text: edit.text }))
-				.sort((a, b) => b.from - a.from);
-			for (const edit of placed) this._value = this._value.slice(0, edit.from) + edit.text + this._value.slice(edit.to);
+			this._value = withEdits(this._value, edits, this._eol);
 			this._version++;
 			this._altVersion++;
 			for (const cb of [...this._changeListeners]) cb({ changes: edits.map((e) => ({ range: e.range, rangeLength: 0, text: e.text })) });

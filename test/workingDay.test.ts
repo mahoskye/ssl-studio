@@ -18,7 +18,7 @@ import { extractTags } from "../src/shared/tags";
 import { importLeftOver, isTicketExport, ticketsFromTable } from "../src/shared/ticketImport";
 import { parseCsv } from "../src/shared/csv";
 import { commonestTickets, ticketsForFile, ticketsNotOver, ticketsToOffer, workLinkOf } from "../src/shared/workContext";
-import { computeMinimalTextChange, cursorAfter, cursorsAfter, placeAfter, textChanges, whereChanged } from "../src/view/panels/markdownBridge";
+import { computeMinimalTextChange, cursorAfter, cursorsAfter, placeAfter, textChanges, whereChanged } from "../src/shared/textChanges";
 import { workList } from "../src/shared/workList";
 import { questionParts } from "../src/view/agent/feed";
 import { listener } from "../src/view/agent/listener";
@@ -471,6 +471,52 @@ describe("the cursor, when something else changes the document", () => {
 				}
 			}
 		}
+	});
+	/** What is chosen, between « and », after somebody else wrote `now`. */
+	const chosen = (was: string, now: string) => {
+		const [text, anchor, head] = [was.replace(/[«»]/g, ""), was.indexOf("«"), was.indexOf("»") - 1];
+		return [[anchor, head], [head, anchor]].map(([anchor, head]) => {
+			const [range] = cursorsAfter([{ anchor: anchor!, head: head! }], textChanges(text, now), text);
+			const [from, to] = [Math.min(range!.anchor, range!.head), Math.max(range!.anchor, range!.head)];
+			return from === to ? `${now.slice(0, from)}|${now.slice(from)}` : `${now.slice(0, from)}«${now.slice(from, to)}»${now.slice(to)}`;
+		});
+	};
+	test("a line that is chosen with its end stays chosen, and no line that others put in below it", () => {
+		const both = (after: string) => [after, after];
+		expect(chosen("«- aa\n»- bb\n- cc", "- aa\n- NEW\n- bb\n- cc")).toEqual(both("«- aa\n»- NEW\n- bb\n- cc"));
+		expect(chosen("«- aa\n- bb\n»- cc", "- 0\n- aa\n- bb\n- NEW\n- cc")).toEqual(both("- 0\n«- aa\n- bb\n»- NEW\n- cc"));
+		// With more words, another number, moved, last in the file, and among lines that say the same.
+		expect(chosen("x\n«- aa\n»- bb\n", "x\n- aa too\n- bb\n")).toEqual(both("x\n«- aa too\n»- bb\n"));
+		expect(chosen("«1. aa\n»2. bb\n", "1. NEW\n2. aa\n3. bb\n")).toEqual(both("1. NEW\n«2. aa\n»3. bb\n"));
+		expect(chosen("- cc\n«- aa\n»- bb", "- bb\n- cc\n- aa")).toEqual(both("- bb\n- cc\n«- aa»"));
+		expect(chosen("same\n«same\n»x\n", "same\nsame\nNEW\nx\n")).toEqual(both("same\n«same\n»NEW\nx\n"));
+		// An empty line at the end of it, and what comes in behind that.
+		expect(chosen("«- aa\n\n»- bb\n", "- aa\n\nNEW\n- bb\n")).toEqual(both("«- aa\n\n»NEW\n- bb\n"));
+		expect(textChanges("a\n\nb\n", "a\n\nNEW\nb\n")).toEqual([{ start: 3, endPrev: 3, insert: "NEW\n" }]);
+		// It is gone: nothing is chosen.
+		expect(chosen("- x\n«- aa\n»- bb\n", "- x\n- bb\n")).toEqual(both("- x\n|- bb\n"));
+	});
+	test("of lines that were sorted none are chosen that were not before", () => {
+		expect(chosen("«cc\naa\n»bb\n", "aa\nbb\ncc\n")).toEqual(["aa\n|bb\ncc\n", "aa\nbb\n|cc\n"]);
+		expect(chosen("«aa\nbb»\ncc\n", "0\naa\nbb\ncc\n")).toEqual(["0\n«aa\nbb»\ncc\n", "0\n«aa\nbb»\ncc\n"]);
+	});
+	test("a cursor whose line is gone goes to the words of the next one, and one in a task stays in it when it is done", () => {
+		const after = (was: string, now: string) => {
+			const [text, at] = [was.replace("|", ""), was.indexOf("|")];
+			const [{ head } = { head: -1 }] = cursorsAfter([{ anchor: at, head: at }], textChanges(text, now), text);
+			return `${now.slice(0, head)}|${now.slice(head)}`;
+		};
+		expect(after("- [ ] do aa\n- [ ] do bb|\n- [ ] do cc", "- [ ] do aa\n- [ ] do cc")).toBe("- [ ] do aa\n- [ ] |do cc");
+		expect([after("> 1. a\n> 2. b|\n> 3. c\n", "> 1. a\n> 2. c\n"), after("a|a\n## bb\n", "## bb\n"), after("aa\nb|b", "aa\n")]).toEqual(["> 1. a\n> 2. |c\n", "## |bb\n", "aa\n|"]);
+		// At the beginning of its line it is at the beginning of the next.
+		expect(after("- aa\n|- bb\n- cc\n", "- aa\n- cc\n")).toBe("- aa\n|- cc\n");
+		expect([after("- [ ] do aa\n- [ ] do b|b\n", "- [x] do aa\n- [x] do bb\n"), after("- [ ] do b|b\n- [ ] do aa\n", "- [ ] do aa\n- [x] do bb\n"), after("1. [x] b|b\n2. [ ] aa\n", "1. [ ] aa\n2. [ ] bb\n")]).toEqual([
+			"- [x] do aa\n- [x] do b|b\n",
+			"- [ ] do aa\n- [x] do b|b\n",
+			"1. [ ] aa\n2. [ ] b|b\n",
+		]);
+		// Two tasks that only differ in being done are told apart by where they are.
+		expect(after("- [ ] a\n- [x] |a\nx\n", "new\n- [ ] a\n- [x] a\nx\n")).toBe("new\n- [ ] a\n- [x] |a\nx\n");
 	});
 	test("goes behind the marks of the line that undo changed when it was not there: in a box to tick the next letter made the task none", () => {
 		const place = (was: string, now: string) => {

@@ -12,7 +12,7 @@ Markdown Live Preview & Inspector turns `.md` and `.markdown` files into an Obsi
 
 **In scope:**
 - Unified CM6 `Live` and `Read` views (`MarkdownLiveEditor.tsx`, `cmLivePlugin.ts`, `cmLiveShared.ts`, `cmLiveTable.ts`, `cmLiveCallout.ts`, `cmMermaid.ts`, `cmCodeHighlight.ts`, `cmCompletion.ts`, `cmKeymap.ts`, `cmTheme.ts`, `liveBridge.ts`, `mdOutline.ts`) and view-mode switching (`Source` | `Live` | `Read`) in `EditorGroup.tsx` / `src/shared/viewModes.ts`.
-- Shared Markdown editing, table, fence, list, HTML-comment, HTML/TSV import, link, wikilink, tag, task, section-tree, citation, diff, and Templater logic (`src/shared/{markdownEdit,markdownTables,markdownFences,markdownText,markdownDiff,markdownLive,htmlComments,htmlToMarkdown,listIndent,docLinks,namedLinks,tags,tasks,docSections,docSelection,codeCitations,templater}.ts`).
+- Shared Markdown editing, table, fence, list, HTML-comment, HTML/TSV import, link, wikilink, tag, task, section-tree, citation, diff, and Templater logic (`src/shared/{markdownEdit,markdownTables,markdownFences,markdownText,markdownDiff,markdownLive,htmlComments,htmlToMarkdown,listIndent,docLinks,namedLinks,tags,tasks,docSections,docSelection,codeCitations,templater}.ts`), what a key does to bold and its like (`src/shared/markdownMarks.ts`), and where cursors are after somebody else's changes (`src/shared/textChanges.ts`).
 - Source-mode Markdown link/completion/formatting parity (`markdownLinks.ts`, `markdownKeys.ts`, `markdownHtml.ts`, `markdownCode.ts`, `hoverPreview.ts`, `imageResolve.ts`).
 - Right-hand Document panel (`MarkdownInspector.tsx`, `markdownBridge.ts`, Markdown `Info` | `Outline` tabs and section refactoring in `Objects.tsx`), Markdown `Palette.tsx` sections (Templater templates, callouts, blocks, kept snippets), and `src/view/templater.ts`.
 
@@ -267,6 +267,17 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | Composing given up | Empty lines stayed | Escape while a word is composed beside a table leaves the file as it was. |
 | `2026-12-26` | Double-click on bold | Chose the stars | It chooses the word that was pressed, also as the hidden marks come in. |
 | `2026-12-26` | Replace all | Dead keyboard | With nothing left to replace the keyboard is in the text, for Ctrl+Z. |
+| `2026-12-27` | Bold with cursors | Stars left over | One key press does all places at once, and the next one takes all of it back. |
+| `2026-12-27` | Bold beside a sign | Could not go off | A comma or a bracket that is chosen along does not count beside words. |
+| `2026-12-27` | Code beside code | One piece of two | Each piece keeps its own marks. |
+| `2026-12-27` | Short highlights | Drawn as one | Two in a line are two. With a blank within its signs, as in x == 1, it is none. |
+| `2026-12-27` | Lines sorted | Others were chosen | Chosen lines that others move stay chosen, or none are. None is replaced unseen. |
+| `2026-12-27` | A line deleted | Cursor in the box | It goes to the words of the next line, behind its marks. |
+| `2026-12-27` | Source view | Cursor moved | What another program writes above leaves each cursor in its words, in scripts too. |
+| `2026-12-27` | Double-click, drag | One word only | It goes on word by word, and leaves out the signs of _slanted_ words. |
+| `2026-12-27` | Composing given up | A step of undo | Ctrl+Z takes back what was written before it. A dead key and Escape leave nothing. |
+| `2026-12-27` | Replace all | Left the cell | The keyboard is where the last match was, in a cell too, also after two presses. |
+| `2026-12-27` | Ctrl+E in a split | Turned both halves | It turns the half that it is pressed in, for plans and tables too. |
 | `2026-12-27` | Lists sorted | Cursor left behind | A line somebody else moves, or gives another number, takes its cursor along. |
 | `2026-12-27` | Table moved | Dead keyboard | One that somebody else puts below another block keeps the keyboard in its cell. |
 | `2026-12-26` | Some words bold | Marks within marks | Ctrl+B over them gives one pair around all, and takes it away the next time. |

@@ -20,6 +20,7 @@ import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
+import { withEdits } from "./withEdits";
 
 // Minimal browser & Monaco shims (installed strictly inside beforeAll and saved/restored
 // in afterAll for 3-OS multi-file CI isolation).
@@ -192,9 +193,9 @@ function createMockModel(text: string, language: string, uri: MockUri) {
 			return off + Math.max(0, pos.column - 1);
 		},
 		pushStackElement: () => {},
-		pushEditOperations: (_sel: any, edits: { text: string }[]) => {
+		pushEditOperations: (_sel: any, edits: Parameters<typeof withEdits>[1]) => {
 			if (edits.length) {
-				value = edits[0]!.text;
+				value = withEdits(value, edits);
 				version++;
 				for (const l of listeners) l();
 			}

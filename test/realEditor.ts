@@ -33,6 +33,8 @@ export async function realOnlooker(model: any): Promise<any> {
 		getModel: () => model,
 		onDidChangeCursorSelection: (fn: (e: any) => void) => (listeners.add(fn), { dispose: () => listeners.delete(fn) }),
 		getSelection: () => cursor.getSelection(),
+		getSelections: () => cursor.getSelections(),
+		setSelections: (all: unknown[]) => cursor.setSelections(collector, "test", all, 0),
 		setSelection: (line: number, column: number) => cursor.setStates(collector, "test", 0, CursorState.fromModelSelections([new Selection(line, column, line, column)])),
 	};
 }

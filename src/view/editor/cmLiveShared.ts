@@ -9,9 +9,11 @@ import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { linkWritten } from "../../shared/docLinks";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
-import { insertLinkEdit, toggleCheckboxLines, toggleInlineWrap, type UndoChange } from "../../shared/markdownEdit";
+import { insertLinkEdit, toggleCheckboxLines, type UndoChange } from "../../shared/markdownEdit";
+import { toggleMarks } from "../../shared/markdownMarks";
+import { cursorsAfter, textChanges } from "../../shared/textChanges";
 import type { TableCellRange } from "../../shared/markdownTables";
-import { placeAfterEdit, placeInSource } from "../../shared/markdownText";
+import { placeInSource } from "../../shared/markdownText";
 import { docByName } from "../../shared/namedLinks";
 import { dirName, relativePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
@@ -308,9 +310,9 @@ export const NOT_WRITTEN = "What was typed last is not in the document: the text
  * is, as an undo puts it; it was at the end of the box after every change. What is chosen stays so while others write.
  */
 export function boxSays(box: HTMLTextAreaElement | HTMLInputElement, says: string, cursor: number | null, outside: boolean) {
-	const chosen = [box.selectionStart ?? 0, box.selectionEnd ?? 0].map((at) => placeAfterEdit(box.value, says, at)) as [number, number];
+	const [chosen] = cursorsAfter([{ anchor: box.selectionStart ?? 0, head: box.selectionEnd ?? 0 }], textChanges(box.value, says), box.value);
 	box.value = says;
-	if (cursor === null || (outside && chosen[0] !== chosen[1])) box.setSelectionRange(...chosen);
+	if (cursor === null || (outside && chosen!.anchor !== chosen!.head)) box.setSelectionRange(chosen!.anchor, chosen!.head);
 	else box.setSelectionRange(cursor, cursor);
 }
 
@@ -406,10 +408,10 @@ export function applyMarkdownFormatToTextarea(el: HTMLTextAreaElement, actionId:
 	};
 
 	if (actionId in markers) {
-		const res = toggleInlineWrap(val, start, end, markers[actionId]!);
-		el.setRangeText(res.insert, res.changeFrom, res.changeTo, "select");
-		el.setSelectionRange(res.selFrom, res.selTo);
-		el.dispatchEvent(new Event("input", { bubbles: true }));
+		const { edits, chosen } = toggleMarks(val, [{ from: start, to: end }], markers[actionId]!);
+		for (const { from, to, insert } of edits.toReversed()) el.setRangeText(insert, from, to);
+		el.setSelectionRange(chosen[0]!.from, chosen[0]!.to);
+		if (edits.length) el.dispatchEvent(new Event("input", { bubbles: true }));
 		return true;
 	}
 	if (actionId === "md-link") {

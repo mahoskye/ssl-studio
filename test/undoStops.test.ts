@@ -5,6 +5,7 @@ import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/
 import { byTheBox, inTheBoxField, keepDrawn } from "../src/view/editor/cmBoxState";
 import { aboutToWrite, undoCursors } from "../src/view/editor/undoCursors";
 import { installUndoStops } from "../src/view/editor/undoStops";
+import { writeAnew } from "../src/view/editor/writeAnew";
 import { realModel, realOnlooker } from "./realEditor";
 
 const range = (startLineNumber: number, startColumn: number, endLineNumber: number, endColumn: number) => ({ startLineNumber, startColumn, endLineNumber, endColumn });
@@ -39,6 +40,25 @@ describe("Undo with a second editor on the same text", () => {
 		model.redo();
 		model.redo();
 		expect(model.getValue()).toBe("gone for good");
+	});
+
+	test("A word that is given up while it is composed is no step: what was written before it is taken back next", async () => {
+		const { undoneTo } = await import("../src/shared/markdownEdit");
+		const model = await realModel("one\n");
+		change(model, range(1, 4, 1, 4), " two");
+		const before = model.getAlternativeVersionId();
+		// The empty lines that are for it, its letters, and none of them any more.
+		change(model, range(1, 8, 1, 8), "\n\n");
+		change(model, range(3, 1, 3, 1), "k");
+		change(model, range(3, 1, 3, 2), "");
+		expect(undoneTo(model, before)).toBe(true);
+		expect([model.getValue(), model.getAlternativeVersionId()]).toEqual(["one two\n", before]);
+		model.undo();
+		expect(model.getValue()).toBe("one\n");
+		// A version that no step leads to: the text stays as it is.
+		change(model, range(1, 1, 1, 1), "x");
+		expect(undoneTo(model, before)).toBe(false);
+		expect(model.getValue()).toBe("xone\n");
 	});
 
 	test("Letters typed in one half of a split are one step, whatever they do to the cursor in the other half", async () => {
@@ -247,5 +267,42 @@ describe("Undo with a second editor on the same text", () => {
 		model.pushEditOperations([], [{ range: range(2, 4, 2, 4), text: "!" }], () => null);
 		model.undo();
 		expect(model.getValue()).toBe("one!\ntwo\n");
+	});
+});
+
+describe("A file that another program writes while it is open in the code editor", () => {
+	/** The text after `now` was written for it, with the cursor of an editor that shows it, which stood at the `|` in `was`. */
+	const written = async (was: string, now: string, eol = "\n") => {
+		const [text, at] = [was.replace("|", "").replaceAll("\n", eol), was.indexOf("|")];
+		const model = await realModel(text);
+		const editor = await realOnlooker(model);
+		const lines = was.slice(0, at).split("\n");
+		editor.setSelection(lines.length, lines.at(-1)!.length + 1);
+		model.pushStackElement();
+		writeAnew(model, now, [editor, await realOnlooker(await realModel("another file"))]);
+		model.pushStackElement();
+		const { positionLineNumber: line, positionColumn: column } = editor.getSelection();
+		const place = model.getOffsetAt({ lineNumber: line, column });
+		const after = `${model.getValue().slice(0, place)}|${model.getValue().slice(place)}`;
+		model.undo();
+		expect(model.getValue()).toBe(text);
+		return after;
+	};
+
+	test("the cursor stays in its line whatever comes in above it, for each kind of line end, and one undo takes all of it back", async () => {
+		const [was, now] = ["a := 1;\nresult := a|;\nb := 2;\n", "/* new;\na := 1;\nresult := a;\nb := 3;\n"];
+		for (const eol of ["\n", "\r\n"]) expect(await written(was, now, eol)).toBe("/* new;\na := 1;\nresult := a|;\nb := 3;\n".replaceAll("\n", eol));
+		// What comes in has the line ends of the other kind.
+		expect(await written(was, now.replaceAll("\n", "\r\n"))).toBe("/* new;\na := 1;\nresult := a|;\nb := 3;\n");
+		expect([await written("a\n|b\n", "x\na\ny\nb\n"), await written("one|", ""), await written("|", "one\ntwo"), await written("one\ntwo|", "one\ntwo")]).toEqual(["x\na\ny\n|b\n", "|", "|one\ntwo", "one\ntwo|"]);
+	});
+
+	test("each of several cursors stays with its words, and what is chosen stays that, from its front or its back", async () => {
+		const model = await realModel("one\ntwo\nthree\n");
+		const editor = await realOnlooker(model);
+		const place = (line: number, from: number, to = from) => ({ selectionStartLineNumber: line, selectionStartColumn: from, positionLineNumber: line, positionColumn: to });
+		editor.setSelections([place(3, 6, 1), place(1, 2), place(2, 1, 4)]);
+		writeAnew(model, "zero\none\nand two\nthree\n", [editor]);
+		expect(editor.getSelections()).toMatchObject([place(4, 6, 1), place(2, 2), place(3, 5, 8)]);
 	});
 });

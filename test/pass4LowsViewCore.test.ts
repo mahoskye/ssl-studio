@@ -2004,3 +2004,28 @@ describe("B6-4: a query is loading from the update in which its question changes
 		expect(src).toContain("else if (loading()) setPendingEnter(true);");
 	});
 });
+
+describe("The view of one half of a split", () => {
+	beforeEach(resetAll);
+	test("is set for that half alone, and is what the next file of the kind opens in: Ctrl+E in one turned both", async () => {
+		const { markdownMode, planMode, setMarkdownMode, setPlanMode, setTableTextMode, tableTextMode } = await import("../src/view/state");
+		const halves = () => [markdownMode("/ws/a.md", 0), markdownMode("/ws/a.md", 1), planMode("/ws/a.plan.md", 0), planMode("/ws/a.plan.md", 1), tableTextMode("/ws/a.csv", 0), tableTextMode("/ws/a.csv", 1)];
+		setState((s) => {
+			// Neither half was given a view of its own yet.
+			s.groups = [{ tabs: [], active: null }, { tabs: [], active: null }];
+			[s.mdViewMode, s.planViewMode, s.tableTextDefault] = ["live", "chart", false];
+		});
+		flush();
+		expect(halves()).toEqual(["live", "live", "chart", "chart", false, false]);
+		setMarkdownMode("/ws/a.md", "read", 0);
+		setPlanMode("/ws/a.plan.md", "text", 0);
+		setTableTextMode("/ws/a.csv", true, 0);
+		flush();
+		expect(halves()).toEqual(["read", "live", "text", "chart", true, false]);
+		expect([state.mdViewMode, state.planViewMode, state.tableTextDefault]).toEqual(["read", "text", true]);
+		// Nor does the other half change the first one, or what is opened next.
+		setMarkdownMode("/ws/a.md", "source", 1);
+		flush();
+		expect([...halves().slice(0, 2), state.mdViewMode]).toEqual(["read", "source", "read"]);
+	});
+});

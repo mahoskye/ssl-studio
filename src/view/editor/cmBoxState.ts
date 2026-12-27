@@ -19,6 +19,8 @@ export const inTheTextField = StateField.define<boolean>({
 	update: (was, tr) => (tr.effects.some((effect) => effect.is(keepDrawn)) ? false : was || Boolean(tr.selection && ["select", "input", "delete", "move"].some((event) => tr.isUserEvent(event)))),
 });
 
+/** Asks for the box at this place to be opened, with its caret there, when the text has the keyboard. */
+export const openBox = StateEffect.define<number>();
 /** Says that a cell or a box of the drawn table or callout that begins there is being written in. */
 export const keepDrawn = StateEffect.define<number>();
 /** Whether the cursor stands where a cell or a box that is written in has it. In the text it is beside the block there. */

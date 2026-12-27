@@ -114,7 +114,7 @@ below:
 
 ### Wave 3 — Working Documents, Markdown, Tables & Visual Projections
 10. **`markdown-live-preview-and-inspector`** (`docs/features/markdown-live-preview-and-inspector.md`):
-    `src/shared/{markdownLive,markdownEdit,markdownTables,markdownFences,markdownText,markdownDiff,htmlComments,htmlToMarkdown,listIndent,docLinks,namedLinks,tags,tasks,docSections,docSelection,codeCitations,templater}.ts`,
+    `src/shared/{markdownLive,markdownEdit,markdownMarks,textChanges,markdownTables,markdownFences,markdownText,markdownDiff,htmlComments,htmlToMarkdown,listIndent,docLinks,namedLinks,tags,tasks,docSections,docSelection,codeCitations,templater}.ts`,
     `src/view/editor/{MarkdownLiveEditor,markdownLive,markdownLive.worker,liveBridge,cm*,markdownCode,markdownHtml,markdownKeys,markdownLinks,mdOutline,imageResolve}.*`,
     `src/view/panels/{MarkdownInspector,markdownBridge,Palette}.*`,
     `src/view/templater.ts`. ADRs: `0017`, `0024`, `0025`, `0028`, `0032`, `0041`.

@@ -12,10 +12,10 @@ import {
 	smartListIndent,
 	lineChange,
 	toggleCheckboxLines,
-	toggleInlineWrap,
 	type TextChange,
 	type TextEditResult,
 } from "../../shared/markdownEdit";
+import { toggleMarks } from "../../shared/markdownMarks";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import { closingMarksBelow, markdownEnters } from "../../shared/markdownEnter";
 import { canonical, isPathReadOnly, notify } from "../state";
@@ -32,21 +32,16 @@ export const TYPING = typingWhile("(!suggestWidgetVisible || !suggestionMakesTex
 export const NO_LIST = typingWhile("!suggestWidgetVisible");
 const MD_EDITABLE = "editorLangId == 'markdown' && !editorReadonly";
 
-/** Applies an offset-based TextEditResult from `shared/markdownEdit.ts` onto a Monaco model cleanly. */
-function applyOffsetEdit(
-	editor: monaco.editor.IStandaloneCodeEditor,
-	source: string,
-	compute: (text: string, from: number, to: number) => TextEditResult,
-	also?: readonly TextChange[],
-) {
+/** Makes the edits that `shared/` has for a text and the places chosen in it, given in the order of the text. */
+function applyEdits(editor: monaco.editor.IStandaloneCodeEditor, source: string, compute: (text: string, places: { from: number; to: number }[]) => ReturnType<typeof editEach>) {
 	const model = editor.getModel();
 	const selections = editor.getSelections();
 	if (!model || !selections?.length) return;
 	const text = model.getValue();
 	// The first one is the one that was there first, wherever it stands.
 	const places = selections.map((sel, i) => ({ from: model.getOffsetAt(sel.getStartPosition()), to: model.getOffsetAt(sel.getEndPosition()), first: i === 0 })).sort((a, b) => a.from - b.from);
-	const { edits, chosen } = editEach(places, (from, to) => compute(text, from, to), also);
-	const positions = edits.map((edit) => ({ from: model.getPositionAt(edit.changeFrom), to: model.getPositionAt(edit.changeTo) }));
+	const { edits, chosen } = compute(text, places);
+	const positions = edits.map((edit) => ({ from: model.getPositionAt(edit.from), to: model.getPositionAt(edit.to) }));
 	editor.pushUndoStop();
 	editor.executeEdits(source, edits.map(({ insert }, i) => ({ range: new monaco.Range(positions[i]!.from.lineNumber, positions[i]!.from.column, positions[i]!.to.lineNumber, positions[i]!.to.column), text: insert, forceMoveMarkers: true })));
 	const now = chosen.map(({ from, to }) => {
@@ -59,6 +54,10 @@ function applyOffsetEdit(
 	editor.focus();
 }
 
+/** Makes an edit for each cursor and selection. */
+const applyOffsetEdit = (editor: monaco.editor.IStandaloneCodeEditor, source: string, compute: (text: string, from: number, to: number) => TextEditResult, also?: readonly TextChange[]) =>
+	applyEdits(editor, source, (text, places) => editEach(places, (from, to) => compute(text, from, to), also));
+
 /** Runs an Obsidian Markdown formatting action (`md-bold`, `md-italic`, etc.) on a Monaco editor. */
 export function runMonacoMarkdownAction(editor: monaco.editor.IStandaloneCodeEditor, id: string): boolean {
 	const model = editor.getModel();
@@ -69,19 +68,19 @@ export function runMonacoMarkdownAction(editor: monaco.editor.IStandaloneCodeEdi
 	}
 	switch (id) {
 		case "md-bold":
-			applyOffsetEdit(editor, "md-bold", (t, a, b) => toggleInlineWrap(t, a, b, "**"));
+			applyEdits(editor, "md-bold", (text, places) => toggleMarks(text, places, "**"));
 			return true;
 		case "md-italic":
-			applyOffsetEdit(editor, "md-italic", (t, a, b) => toggleInlineWrap(t, a, b, "*"));
+			applyEdits(editor, "md-italic", (text, places) => toggleMarks(text, places, "*"));
 			return true;
 		case "md-strike":
-			applyOffsetEdit(editor, "md-strike", (t, a, b) => toggleInlineWrap(t, a, b, "~~"));
+			applyEdits(editor, "md-strike", (text, places) => toggleMarks(text, places, "~~"));
 			return true;
 		case "md-code":
-			applyOffsetEdit(editor, "md-code", (t, a, b) => toggleInlineWrap(t, a, b, "`"));
+			applyEdits(editor, "md-code", (text, places) => toggleMarks(text, places, "`"));
 			return true;
 		case "md-highlight":
-			applyOffsetEdit(editor, "md-highlight", (t, a, b) => toggleInlineWrap(t, a, b, "=="));
+			applyEdits(editor, "md-highlight", (text, places) => toggleMarks(text, places, "=="));
 			return true;
 		case "md-link":
 			applyOffsetEdit(editor, "md-link", insertLinkEdit);

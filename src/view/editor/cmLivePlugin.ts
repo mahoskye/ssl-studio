@@ -20,6 +20,7 @@ import { closedHtmlCommentSpans, commentBlockHideLines, isStandaloneHtmlComment 
 import { lineSegments, parseCalloutHeader, parseImageExpression, type ParsedImageSpec } from "../../shared/markdownEdit";
 import { isFenceClose as isMdFenceClose, matchFenceOpen, type FenceOpener } from "../../shared/markdownFences";
 import { parseMarkdownTable, parseTableRaw } from "../../shared/markdownTables";
+import { findInlineMathSpans, HIGHLIGHT } from "../../shared/markdownText";
 import { docByName, namedLink } from "../../shared/namedLinks";
 import { dirName, isInside, relativeTo, resolvePath } from "../../shared/paths";
 import { isLikelyHexColorTag } from "../../shared/tags";
@@ -37,7 +38,6 @@ import { buildHoverPreview } from "./hoverPreview";
 import { colourCode } from "./markdownCode";
 import {
 	deduplicatedHeadingAnchorsByLine,
-	findInlineMathSpans,
 	headingWikiLinkForDoc,
 	hydrateMathInElement,
 	renderKatexHtml,
@@ -2463,7 +2463,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 
 			// ==highlight==
 			if (text.includes("==")) {
-				for (const m of text.matchAll(/==([^\n=](?:[^\n]*?[^\n=])?)==/g)) {
+				for (const m of text.matchAll(HIGHLIGHT)) {
 					const mFrom = line.from + m.index;
 					const mTo = mFrom + m[0].length;
 					if (isSkipped(mFrom, mTo)) continue;

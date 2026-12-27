@@ -5,7 +5,7 @@ import { EditorSelection, StateEffect, type EditorState, type TransactionSpec } 
 import { EditorView, runScopeHandlers, type Panel, type ViewUpdate } from "@codemirror/view";
 import { displayKey } from "../keys";
 import { ICON } from "../icons";
-import { fromOutside, searchBegunField, searchBegunHere } from "./cmBoxState";
+import { fromOutside, openBox, searchBegunField, searchBegunHere } from "./cmBoxState";
 import "./findBar.css";
 
 /** Opens the bar's second half: what to put in place of a match. */
@@ -134,8 +134,15 @@ export function cmFindPanel(view: EditorView): Panel {
 	const next = button("icon-btn table-find-icon-btn", "Next match (Enter)", () => findNext(view), { icon: "arrow-down" });
 	const one = button("table-find-btn", "Replace this match (Enter)", () => (replaceNext(view), toTheText()), { text: "Replace" });
 	const all = button("table-find-btn", `Replace all matches (${displayKey("ctrl+enter")})`, () => (replaceAll(view), toTheText()), { text: "Replace all" });
-	/** With no match left these have nothing to do, and the keyboard was on nothing: Ctrl+Z did not take back what was replaced. */
-	const toTheText = () => void (one.disabled && view.focus());
+	/**
+	 * With no match left these have nothing to do, and the keyboard was on nothing: Ctrl+Z did not take back what was
+	 * replaced. It goes to where the last one was, also in a cell: the next letter was a paragraph under the table.
+	 */
+	const toTheText = () => {
+		if (!one.disabled) return;
+		view.focus();
+		view.dispatch({ effects: openBox.of(view.state.selection.main.head) });
+	};
 	const close = button("icon-btn table-find-icon-btn table-find-close", "Close (Escape)", () => {
 		const writing = document.activeElement?.closest(".cm-md-table-card, .cm-md-callout");
 		closeSearchPanel(view);
@@ -195,6 +202,11 @@ export function cmFindPanel(view: EditorView): Panel {
 		if (e.key !== "Enter") return;
 		if (e.target === find) (e.preventDefault(), (e.shiftKey ? findPrevious : findNext)(view));
 		else if (e.target === replace) (e.preventDefault(), (e.ctrlKey || e.metaKey ? replaceAll : replaceNext)(view));
+	});
+	// The second press of a double-click on "Replace", with nothing left to replace, was one on nothing, and took the keyboard there.
+	dom.addEventListener("mousedown", (e) => {
+		const on = (e.target as HTMLElement).closest<HTMLButtonElement>("textarea, button");
+		if (!on || on.disabled) e.preventDefault();
 	});
 	take(getSearchQuery(view.state));
 	tell(view.state);

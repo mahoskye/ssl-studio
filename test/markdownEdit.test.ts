@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { linesWithoutTasks, reader } from "../src/shared/markdownBlocks";
+import { linesWithoutTasks } from "../src/shared/markdownBlocks";
 import {
 	blockquoteEnter,
 	buildCalloutBlock,
@@ -17,218 +17,11 @@ import {
 	calloutPlaces,
 	toggleCheckboxLines,
 	lineChange,
-	toggleInlineWrap,
 	type UndoChange,
 	type UndoStep,
 	writeUndoStep,
 	withImageWidth,
 } from "../src/shared/markdownEdit";
-
-const apply = (text: string, edit: ReturnType<typeof toggleInlineWrap>) => ({
-	text: text.slice(0, edit.changeFrom) + edit.insert + text.slice(edit.changeTo),
-	sel: [edit.selFrom, edit.selTo] as [number, number],
-});
-
-describe("Obsidian inline wrap toggling", () => {
-	test("wraps and unwraps selected text cleanly for bold, italic, code, strike, highlight", () => {
-		const wrapped = apply("hello world", toggleInlineWrap("hello world", 6, 11, "**"));
-		expect(wrapped).toEqual({ text: "hello **world**", sel: [8, 13] });
-		const unwrapped = apply(wrapped.text, toggleInlineWrap(wrapped.text, 8, 13, "**"));
-		expect(unwrapped).toEqual({ text: "hello world", sel: [6, 11] });
-		// Unwraps when markers themselves are included in the selection.
-		const unwrappedIncl = apply(wrapped.text, toggleInlineWrap(wrapped.text, 6, 15, "**"));
-		expect(unwrappedIncl).toEqual({ text: "hello world", sel: [6, 11] });
-		// Highlight ==text== and inline `code`.
-		expect(apply("key fact", toggleInlineWrap("key fact", 0, 8, "==")).text).toBe("==key fact==");
-		expect(apply("run foo", toggleInlineWrap("run foo", 4, 7, "`")).text).toBe("run `foo`");
-	});
-
-	test("keeps outer spaces outside markers", () => {
-		expect(apply("hello world ", toggleInlineWrap("hello world ", 5, 12, "**"))).toEqual({
-			text: "hello **world** ",
-			sel: [8, 13],
-		});
-	});
-
-	test("toggles the word under a collapsed cursor, or inserts empty markers on blank space", () => {
-		const boldWord = apply("hello world", toggleInlineWrap("hello world", 8, 8, "**"));
-		expect(boldWord).toEqual({ text: "hello **world**", sel: [10, 10] });
-		const unboldWord = apply(boldWord.text, toggleInlineWrap(boldWord.text, 10, 10, "**"));
-		expect(unboldWord).toEqual({ text: "hello world", sel: [8, 8] });
-		expect(apply("hello ", toggleInlineWrap("hello ", 6, 6, "**"))).toEqual({ text: "hello ****", sel: [8, 8] });
-	});
-
-	test("italic * inside bold **word** wraps as ***word*** instead of breaking bold", () => {
-		const res = apply("**word**", toggleInlineWrap("**word**", 2, 6, "*"));
-		expect(res.text).toBe("***word***");
-	});
-});
-
-describe("bold and its like over more than one run of words", () => {
-	const twice = (text: string, from = 0, to = text.length, marker = "**") => {
-		const once = apply(text, toggleInlineWrap(text, from, to, marker));
-		return [once.text, apply(once.text, toggleInlineWrap(once.text, ...once.sel, marker)).text, once.text.slice(...once.sel)];
-	};
-	test("a word that is chosen in a table, a list or a quote gets marks where it stands, and nothing else is written", () => {
-		const doc = "one two\n\n| Lot | Day | X |\n| --- | --- | --- |\n| ab | cd | ef |\n\n- first item\n\n> [!note] Title\n> said here\n\n[^1]: a note";
-		for (const word of ["two", "Lot", "Day", "X", "ab", "cd", "ef", "first", "item", "said", "here", "note", "b", "c"]) {
-			const at = word === "note" ? doc.lastIndexOf(word) : doc.search(new RegExp(word.length > 1 || word === "X" ? `\\b${word}\\b` : word === "b" ? "b \\|" : "cd"));
-			for (const marker of ["**", "`"]) {
-				const { changeFrom, changeTo, insert, selFrom, selTo } = toggleInlineWrap(doc, at, at + word.length, marker);
-				const now = doc.slice(0, changeFrom) + insert + doc.slice(changeTo);
-				expect(now).toBe(`${doc.slice(0, at)}${marker}${word}${marker}${doc.slice(at + word.length)}`);
-				expect(now.slice(selFrom, selTo)).toBe(word);
-			}
-		}
-	});
-
-	test("each paragraph, item, heading and cell that is chosen gets marks of its own, and loses them again", () => {
-		const doc = [
-			"---", "title: x", "---", "one", "two", "", "- item", "- [ ] task", "", "> [!note] When", "> text", "", "## Head", "---", "",
-			"| A | B |", "| --- | --- |", "| x |  |", "", "```sql", "select 1", "```", "[^1]: a note", "",
-		].join("\n");
-		const bold = [
-			"---", "title: x", "---", "**one", "two**", "", "- **item**", "- [ ] **task**", "", "> [!note] When", "> **text**", "", "## **Head**", "---", "",
-			"| **A** | **B** |", "| --- | --- |", "| **x** |  |", "", "```sql", "select 1", "```", "[^1]: **a note**", "",
-		].join("\n");
-		// All of it stays chosen: a drawn table in it is chosen whole, or not at all.
-		expect(twice(doc)).toEqual([bold, doc, bold]);
-		// From the middle of one paragraph to the middle of the next, and one that has them already.
-		expect(twice("one two\n\nthree four", 4, 14)).toEqual(["one **two**\n\n**three** four", "one two\n\nthree four", "**two**\n\n**three**"]);
-		expect(twice("**a**\n\nb")[0]).toBe("**a**\n\n**b**");
-		expect(twice("*a*\n\n*b*", 0, 8, "*")[0]).toBe("a\n\nb");
-		// One line with its sign, or with its end: the words are what is chosen.
-		for (const line of ["- item", "word\n", "## item"]) expect(twice(line)).toEqual([line.replace(/item|word/, "**$&**"), line, line.trim().replace(/^\W+/, "")]);
-		expect(twice("```\nx y\n```", 4, 7)[0]).toBe("```\n**x y**\n```");
-	});
-
-	const on = (text: string, words: string, marker = "**") => twice(text, text.indexOf(words), text.indexOf(words) + words.length, marker).slice(0, 2);
-	test("words of which some have the marks get one pair around all of them, and words within a pair lose it, as in a word processor", () => {
-		expect(on("foo **bar** baz", "foo **bar** baz")).toEqual(["**foo bar baz**", "foo bar baz"]);
-		expect(on("**foo bar baz**", "bar")).toEqual(["**foo** bar **baz**", "**foo bar baz**"]);
-		expect(on("foo **bar** baz", "bar** baz")).toEqual(["foo **bar baz**", "foo bar baz"]);
-		expect(on("- one **two**\n- three", "one **two**\n- three")).toEqual(["- **one two**\n- **three**", "- one two\n- three"]);
-		// Bold and italic are apart, and what is code or escaped is no mark.
-		expect([on("a ***b*** c", "a ***b*** c")[0], on("a ***b*** c", "a ***b*** c", "*")[0]]).toEqual(["**a *b* c**", "*a **b** c*"]);
-		expect([on("a `**x**` b", "a `**x**` b")[0], on("a \\*\\*x b", "a \\*\\*x b")[0], on("a `x` b", "a `x` b", "`")[0]]).toEqual(["**a `**x**` b**", "**a \\*\\*x b**", "`a x b`"]);
-		// The cells of a row are apart, also where a star stands in each.
-		expect([on("| 2*x | 3*y |", "x", "*")[0], on("| **a** | b |", "b")[0], on("> | a \\| **b** | c |", "a \\| **b**")[0]]).toEqual(["| 2**x* | 3*y |", "| **a** | **b** |", "> | **a \\| b** | c |"]);
-		// With the cursor in a word.
-		const at = "**foo bar**".indexOf("ar");
-		expect(apply("**foo bar**", toggleInlineWrap("**foo bar**", at, at, "**"))).toEqual({ text: "**foo** bar", sel: [9, 9] });
-		// Every choice in every small text: the letters that are bold are those that were, but for the chosen ones.
-		const bold = (text: string) => {
-			let [now, out] = [false, ""];
-			for (let i = 0; i < text.length; i++) {
-				if (text.startsWith("**", i)) (now = !now), i++;
-				else out += now ? text[i]!.toUpperCase() : text[i];
-			}
-			return now ? null : out;
-		};
-		const parts = ["ab", "c", " ", "**de**", "**f g**"];
-		let tried = 0;
-		for (const text of new Set(parts.flatMap((a) => parts.flatMap((b) => parts.flatMap((c) => parts.map((d) => a + b + c + d)))))) {
-			if (text.includes("****")) continue;
-			const was = bold(text)!;
-			const places = [...text, ""].flatMap((_, i) => (text[i] === "*" && text[i - 1] === "*" ? [] : [i]));
-			for (const from of places)
-				for (const to of places) {
-					if (to <= from || !/\w/.test(text.slice(from, to))) continue;
-					const [a, b] = [from, to].map((at) => text.slice(0, at).replaceAll("**", "").length) as [number, number];
-					const chosen = was.slice(a, b);
-					const all = !/[a-z]/.test(chosen);
-					const should = (bold: boolean) => was.slice(0, a) + (bold ? chosen.toUpperCase() : chosen.toLowerCase()) + was.slice(b);
-					const [once, again] = twice(text, from, to) as [string, string, string];
-					if (bold(once) !== should(!all) || bold(again) !== should(all)) expect([text, from, to, once, again]).toEqual([]);
-					tried++;
-				}
-		}
-		expect(tried).toBeGreaterThan(5000);
-	});
-
-	test("other marks beside, around and within the words stay marks, and the second time everything is as it was", () => {
-		// Three stars in a row are two marks: which ones, the parser says. Told by their number, each press added more.
-		const italic = "Do *this **never** again* today.";
-		expect(on(italic, "again")).toEqual(["Do *this **never again*** today.", italic]);
-		expect(on("*aa **bb** cc* dd", "aa")).toEqual(["***aa bb** cc* dd", "*aa **bb** cc* dd"]);
-		expect(on("***aa** bb* dd", "bb")).toEqual(["***aa bb*** dd", "***aa** bb* dd"]);
-		// What is left of a pair stands around words: alone with a colon the stars showed, and beside other marks too.
-		expect([on("**Note:** keep it.", "Note")[0], on("**Status: open** text", "Status")[0], on("**aa (bb) cc**", "bb")[0]]).toEqual(["Note: keep it.", "Status: **open** text", "**aa** (bb) **cc**"]);
-		expect([on("**aa *bb* cc**", "bb")[0], on("**aa ~~bb cc~~**", "bb")[0]]).toEqual(["**aa** *bb* **cc**", "**aa** ~~bb **cc**~~"]);
-		// The address of a link is no words, and a pair does not begin within one and end outside.
-		expect([on("**[aa bb](u) cc**", "aa")[0], on("**aa [bb](u)**: cc", "aa")[0]]).toEqual(["[aa **bb**](u) **cc**", "aa **[bb](u)**: cc"]);
-		expect([on("**[aa](u)bb**", "bb")[0], on("**bb[aa](u)**", "bb")[0]]).toEqual(["[aa](u)bb", "bb[aa](u)"]);
-		// Bold words that go on in the next line.
-		expect(on("one **two\nthree** four", "three")).toEqual(["one **two**\nthree four", "one **two**\n**three** four"]);
-		// Asked for an earlier place after a later one.
-		const doc = "**a *b* c**\n\nd **e** f";
-		const off = (words: string) => apply(doc, toggleInlineWrap(doc, doc.indexOf(words), doc.indexOf(words) + 1, "**")).text;
-		expect([off("e"), off("c")]).toEqual(["**a *b* c**\n\nd e f", "**a *b*** c\n\nd **e** f"]);
-	});
-
-	test("an empty pair of marks goes with the next press, as do marks in code, where they are letters", () => {
-		for (const [text, marker] of [["a  b", "**"], ["a  b", "*"], ["a  b", "~~"], ["a  b", "`"], ["a  b", "=="], ["a ****", "*"], ["", "**"]] as const) {
-			const at = text === "" ? 0 : text === "a ****" ? 4 : 2;
-			const [once, again, chosen] = twice(text, at, at, marker);
-			expect([once, again, chosen]).toEqual([text.slice(0, at) + marker + marker + text.slice(at), text, ""]);
-		}
-		// Of three stars the other two stay.
-		expect([apply("*** ***", toggleInlineWrap("*** ***", 3, 4, "**")).text, twice("a ******", 5, 5, "*")[0]]).toEqual(["* *", "a ****"]);
-		for (const marker of ["**", "*", "~~", "`", "=="]) {
-			expect(on("```\nx y z\n```", "y", marker)).toEqual([`\`\`\`\nx ${marker}y${marker} z\n\`\`\``, "```\nx y z\n```"]);
-			if (marker !== "`") expect(on("a `x y z` b", "y", marker)).toEqual([`a \`x ${marker}y${marker} z\` b`, "a `x y z` b"]);
-			expect(twice("```\nx yy z\n```", 7, 7, marker).slice(0, 2)).toEqual([`\`\`\`\nx ${marker}yy${marker} z\n\`\`\``, "```\nx yy z\n```"]);
-		}
-	});
-
-	test("the letters that are bold, italic or struck through are for the parser those that were, but for the chosen word", () => {
-		const MARKED: Record<string, [string, string]> = { Emphasis: ["*", "EmphasisMark"], StrongEmphasis: ["**", "EmphasisMark"], Strikethrough: ["~~", "StrikethroughMark"] };
-		/** Each letter that is shown, with the marks that it has. */
-		const shown = (text: string) => {
-			const [has, hidden] = [Array.from(text, () => [] as string[]), new Set<number>()];
-			reader.parse(text).iterate({
-				enter: ({ name, from, to, node }) => {
-					if (name === "LinkMark" || name === "URL") for (let i = from; i < to; i++) hidden.add(i);
-					const [marker, marks] = MARKED[name] ?? [];
-					if (!marker) return;
-					for (let i = from; i < to; i++) has[i]!.push(marker);
-					for (const mark of node.getChildren(marks!)) for (let i = mark.from; i < mark.to; i++) hidden.add(i);
-				},
-			});
-			return [...text].flatMap((letter, at) => (hidden.has(at) ? [] : [{ letter, at, has: new Set(has[at]) }]));
-		};
-		let seed = 7;
-		const random = (n: number) => ((seed = (seed * 48271) % 2147483647), seed % n);
-		const make = (depth: number): string =>
-			Array.from({ length: 1 + random(3) }, () => {
-				const mark = ["", "", "", "", "*", "**", "~~", "**"][random(depth ? 8 : 4)]!;
-				return mark ? mark + make(depth - 1) + mark : ["ab", "cd", "e:", "(f)", "gh,", "[ij kl](9)", "[(m) n.](9)"][random(7)]!;
-			}).join(" ");
-		let tried = 0;
-		for (let i = 0; i < 12_000; i++) {
-			const text = make(2);
-			const was = shown(text);
-			// Marks that are none for the parser, as four stars are, are left as they are written.
-			if (was.some(({ letter }) => /[*~]/.test(letter)) || text.includes("****")) continue;
-			const words = [...text.matchAll(/[a-z]+/g)];
-			const { 0: word, index: from } = words[random(words.length)]!;
-			const marker = ["*", "**", "~~"][random(3)]!;
-			const [once, again] = twice(text, from, from + word.length, marker) as [string, string, string];
-			const had = was.find(({ at }) => at === from)!.has.has(marker);
-			for (const [now, wanted] of [[once, !had], [again, had]] as const) {
-				const is = shown(now);
-				const right = is.length === was.length && is.every(({ letter, has }, i) => {
-					const old = was[i]!;
-					const chosen = old.at >= from && old.at < from + word.length;
-					return letter === old.letter && (!/[a-z]/.test(letter) || Object.values(MARKED).every(([each]) => has.has(each) === (chosen && each === marker ? wanted : old.has.has(each))));
-				});
-				if (!right) expect([text, word, marker, once, again]).toEqual([]);
-			}
-			tried++;
-		}
-		expect(tried).toBeGreaterThan(8000);
-	});
-});
 
 describe("Obsidian checkbox cycling (Ctrl+L)", () => {
 	test("cycles plain text -> unchecked -> checked -> unchecked and converts bullets", () => {
@@ -365,6 +158,11 @@ describe("one step of undo", () => {
 		expect(steps([type(5, { box: one }), type(6, { box: one }), type(7, { box: other }), type(8), type(9)])).toBe(3);
 		expect(steps([type(5), { ...type(6), kind: "other" }, type(7)])).toBe(3);
 	});
+});
+
+const apply = (text: string, edit: ReturnType<typeof insertLinkEdit>) => ({
+	text: text.slice(0, edit.changeFrom) + edit.insert + text.slice(edit.changeTo),
+	sel: [edit.selFrom, edit.selTo] as [number, number],
 });
 
 describe("Links and smart URL paste", () => {

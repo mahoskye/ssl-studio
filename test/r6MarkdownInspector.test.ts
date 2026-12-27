@@ -6,7 +6,6 @@ import {
 	activeMarkdownTab,
 	chooseDefaultLinksTab,
 	chooseMarkdownPanelTab,
-	computeMinimalTextChange,
 	defaultMarkdownPanelTab,
 	extractDisplayProperties,
 	formatCompactHeaderMeta,
@@ -22,6 +21,7 @@ import {
 	setMarkdownLinksSummary,
 	setMarkdownYamlEditorOpen,
 } from "../src/view/panels/markdownBridge";
+import { computeMinimalTextChange } from "../src/shared/textChanges";
 
 describe("Markdown Document panel tab persistence & defaults", () => {
 	test("uses md.panel.tab storage key and parses valid values strictly", () => {

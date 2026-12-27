@@ -96,6 +96,9 @@ export function placeInSource(source: string, shown: string, at: number, inline 
 	return there.index + along;
 }
 
+/** Marked words, `==words==`, which no Markdown parser here knows. The first `==` that can end them does: of `==1== and ==2==` both are marked. */
+export const HIGHLIGHT = /==([^\s=](?:[^\n]*?[^\s=])??)==/g;
+
 /** What of a line is not drawn, and code between two marks, which is drawn word for word. */
 const HIDDEN = /(`+)(?!`)[^\n]*?[^`]\1(?!`)|<!--[^]*?-->|<\/?[a-z][\w-]*(?:\s[^>\n]*)?\/?>|&(?:#\d+|#x[\da-f]+|[a-z]\w*);|!\[[^\]\n]*\](?:\([^)\n]*\))?|\[![\w-]+\][+-]?|\]\([^)\n]*\)|\[\[[^\]|\n]*\|/gi;
 
@@ -112,14 +115,86 @@ export function placeInWord(was: string, now: string, at: number): number | null
 	return there!.length === 1 && here!.length === 1 ? here![0]!.index + at - there![0]!.index : null;
 }
 
-/** Where the place `at` of the text `was` is in `now`, by what both begin and end with. In what was changed, in the word it was in where that is there once, or else its end. */
-export function placeAfterEdit(was: string, now: string, at: number): number {
-	const least = Math.min(was.length, now.length);
-	let [start, end] = [0, 0];
-	while (start < least && was[start] === now[start]) start++;
-	while (end < least - start && was[was.length - 1 - end] === now[now.length - 1 - end]) end++;
-	if (at <= start) return at;
-	if (end && at >= was.length - end) return at + now.length - was.length;
-	const behind = now.length - end;
-	return placeInWord(was, now, at) ?? behind + /^[\p{L}\p{N}_]*/u.exec(now.slice(behind))![0].length;
+export type InlineMathSpan = { from: number; to: number; tex: string; display: boolean };
+
+/**
+ * Finds inline `$...$` (and single-line `$$...$$`) math spans on one line of prose while
+ * strictly skipping currency like `$100` or `$100 and $200` (requires non-space immediately
+ * inside delimiters and no digit immediately after closing `$`).
+ */
+export function findInlineMathSpans(text: string): InlineMathSpan[] {
+	if (!text.includes("$")) return [];
+	const spans: InlineMathSpan[] = [];
+	const escaped = (idx: number) => {
+		let bs = 0;
+		for (let k = idx - 1; k >= 0 && text[k] === "\\"; k--) bs++;
+		return bs % 2 === 1;
+	};
+	let i = 0;
+	while (i < text.length) {
+		if (text[i] !== "$" || escaped(i)) {
+			i++;
+			continue;
+		}
+		// Inline display math `$$...$$` on a single line
+		if (text[i + 1] === "$") {
+			let j = i + 2;
+			let close = -1;
+			while (j < text.length - 1) {
+				if (text[j] === "$" && text[j + 1] === "$" && !escaped(j)) {
+					close = j;
+					break;
+				}
+				j++;
+			}
+			if (close > i + 2) {
+				const tex = text.slice(i + 2, close).trim();
+				if (tex) {
+					spans.push({ from: i, to: close + 2, tex, display: true });
+					i = close + 2;
+					continue;
+				}
+			}
+			i += 2;
+			continue;
+		}
+		// Single `$`: reject if preceded by a digit or followed immediately by whitespace.
+		const prev = i > 0 ? text[i - 1]! : "";
+		const next = text[i + 1];
+		if ((prev && /\d/.test(prev)) || !next || /\s/.test(next) || next === "$") {
+			i++;
+			continue;
+		}
+		// Search for matching closing `$` on this line.
+		let j = i + 1;
+		let close = -1;
+		while (j < text.length) {
+			if (text[j] === "$" && !escaped(j)) {
+				if (text[j + 1] === "$") {
+					// Double dollar inside cannot close a single `$`
+					break;
+				}
+				const beforeClose = text[j - 1]!;
+				const afterClose = text[j + 1];
+				// Require non-whitespace right before closing `$` AND no digit right after closing `$`.
+				if (!/\s/.test(beforeClose) && (!afterClose || !/\d/.test(afterClose))) {
+					close = j;
+					break;
+				}
+				// Currency-like `$100 and $200` has space before or digit after — abandon this opening `$`.
+				break;
+			}
+			j++;
+		}
+		if (close > i + 1) {
+			const tex = text.slice(i + 1, close);
+			if (tex.trim()) {
+				spans.push({ from: i, to: close + 1, tex, display: false });
+				i = close + 1;
+				continue;
+			}
+		}
+		i++;
+	}
+	return spans;
 }

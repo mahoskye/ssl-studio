@@ -61,6 +61,7 @@ import { copyName, copyProblem, folderOf, moveProblem, type Clip } from "../src/
 import { moveIndex, treeStep, typeAhead } from "../src/view/panels/rowMoves";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
+import { withEdits } from "./withEdits";
 
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
 
@@ -213,8 +214,8 @@ function createFakeModel(value: string, language = "ssl", uri = makeUri("file", 
 		detectIndentation() {},
 		updateOptions() {},
 		pushStackElement() {},
-		pushEditOperations(_b: any[], edits: { text: string }[]) {
-			if (edits.length) text = edits[edits.length - 1]!.text;
+		pushEditOperations(_b: any[], edits: Parameters<typeof withEdits>[1]) {
+			text = withEdits(text, edits);
 			altVersion++;
 			for (const cb of [...changeListeners]) cb({});
 			return null;

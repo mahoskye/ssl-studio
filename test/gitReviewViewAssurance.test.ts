@@ -16,6 +16,7 @@ import { diffCsvTables, shouldCloseComparisonOnEscape } from "../src/view/editor
 import { folderRowMenuEntries, folderTrailInRepo, pruneRepoDrafts, relPathInRepo } from "../src/view/panels/gitTree";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
+import { withEdits } from "./withEdits";
 
 // --- 3-OS CI isolated browser, DOM & Monaco shims (capture ALL originals BEFORE mutating) ---
 const GLOBAL_KEYS = [
@@ -310,9 +311,9 @@ function createMockModel(text: string, language: string, uri?: MockUri) {
 			return { lineNumber: before.length, column: (before.at(-1)?.length ?? 0) + 1 };
 		},
 		pushStackElement: () => {},
-		pushEditOperations: (_sel: any, edits: { text: string }[]) => {
+		pushEditOperations: (_sel: any, edits: Parameters<typeof withEdits>[1]) => {
 			if (edits.length) {
-				value = edits[0]!.text;
+				value = withEdits(value, edits);
 				version++;
 				for (const l of listeners) l();
 			}

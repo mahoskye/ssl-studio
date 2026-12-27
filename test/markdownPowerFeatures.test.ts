@@ -3,7 +3,8 @@ import { resolve } from "node:path";
 import { whereBlocksWent } from "../src/shared/blocksWent";
 import { langBeingWritten } from "../src/shared/fencedFormat";
 import { parseMarkdownTable, splitTableRow } from "../src/shared/markdownTables";
-import { behindMarks, placeAfterEdit, placeInSource } from "../src/shared/markdownText";
+import { behindMarks, placeInSource } from "../src/shared/markdownText";
+import { cursorsAfter, textChanges } from "../src/shared/textChanges";
 import type { DocFile } from "../src/shared/protocol";
 import { tagsToChoose } from "../src/shared/tags";
 
@@ -414,7 +415,8 @@ describe("the place in the Markdown that a click on what is drawn is for", () =>
 	});
 	test("is kept by a change elsewhere in the text, and is the end of what was changed in it", () => {
 		const after = (was: string, now: string) => {
-			const place = placeAfterEdit(was.replace("|", ""), now, was.indexOf("|"));
+			const [text, at] = [was.replace("|", ""), was.indexOf("|")];
+			const place = cursorsAfter([{ anchor: at, head: at }], textChanges(text, now), text)[0]!.head;
 			return `${now.slice(0, place)}|${now.slice(place)}`;
 		};
 		expect([after("one t|wo", "zero one two"), after("one t|wo", "one two three"), after("one t|wo", "one two")]).toEqual(["zero one t|wo", "one t|wo three", "one t|wo"]);

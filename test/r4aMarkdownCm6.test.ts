@@ -330,6 +330,29 @@ describe("Round 4A — Textarea Alt+C at offset 0 & completion boundary safety",
 		expect(box.value).toBe("- [ ] words\n```ssl\nx := 1;\n```\n| a | b |\n| - | - |\n- [ ] more");
 	});
 
+	test("bold in the box of a callout is taken off again, stays with its words, and says of nothing it did not do", () => {
+		const box: any = {
+			value: "one two three\nfour",
+			selectionStart: 4,
+			selectionEnd: 7,
+			classList: { contains: () => true },
+			setRangeText: (text: string, start: number, end: number) => (box.value = `${box.value.slice(0, start)}${text}${box.value.slice(end)}`),
+			setSelectionRange: (from: number, to: number) => ([box.selectionStart, box.selectionEnd] = [from, to]),
+			dispatchEvent: () => (told++, true),
+		};
+		let told = 0;
+		const press = () => (expect(applyMarkdownFormatToTextarea(box, "md-bold")).toBe(true), [box.value, box.value.slice(box.selectionStart, box.selectionEnd)]);
+		expect(press()).toEqual(["one **two** three\nfour", "two"]);
+		expect(press()).toEqual(["one two three\nfour", "two"]);
+		// Two lines are two pieces: Markdown knows no bold over the end of a paragraph's line in a cell or a list.
+		box.setSelectionRange(8, 18);
+		expect(press()[0]).toBe("one two **three\nfour**");
+		expect(press()).toEqual(["one two three\nfour", "three\nfour"]);
+		const before = told;
+		box.setSelectionRange(3, 4);
+		expect([press()[0], told]).toEqual(["one two three\nfour", before]);
+	});
+
 	test("computeTextareaCompletions at caret 0 of leading-newline value handles lineStart cleanly", () => {
 		const res = computeTextareaCompletions({
 			mode: "yaml",

@@ -4,13 +4,13 @@
 // and what asks for the cursor (Source view, the outline, a citation) is told the place that is written in.
 import { foldedRanges, syntaxTree } from "@codemirror/language";
 import { searchPanelOpen } from "@codemirror/search";
-import { Annotation, type ChangeSet, EditorSelection, EditorState, StateEffect, Transaction, type Line, type Text } from "@codemirror/state";
+import { Annotation, type ChangeSet, EditorSelection, EditorState, Transaction, type Line, type Text } from "@codemirror/state";
 import { EditorView, ViewPlugin, type DecorationSet, type ViewUpdate, type WidgetType } from "@codemirror/view";
 import { whereBlocksWent } from "../../shared/blocksWent";
 import { parseCalloutHeader } from "../../shared/markdownEdit";
 import { behindMarks } from "../../shared/markdownText";
 import { BlockBox } from "./cmBlockBox";
-import { blockGone, blockGoneField, byTheBox, byUndo, chosenAgain, fromOutside, inTheBoxField, keepDrawn, roomMade } from "./cmBoxState";
+import { blockGone, blockGoneField, byTheBox, byUndo, chosenAgain, fromOutside, inTheBoxField, keepDrawn, openBox, roomMade } from "./cmBoxState";
 import { CARDS } from "./liveBridge";
 import { focusLiveWidgetAt, readOnlyModeFacet, setRawEditBlockEffect, type CalloutWidgetHost, type TableWidgetHost } from "./cmLiveShared";
 
@@ -31,8 +31,6 @@ type Card = TableWidgetHost | CalloutWidgetHost;
 /** Where a block stands after a change, `null` when it is gone or shown as text, and the place in the text it left. */
 type Went = { to: number | null; leftAt: number };
 
-/** Asks for the box at this place to be opened, with its caret there. */
-export const openBox = StateEffect.define<number>();
 /** Says that the cursor was moved to where the open box stands in the text. */
 export const alongWithTheBox = Annotation.define<boolean>();
 
@@ -253,8 +251,11 @@ export const writesBeside = EditorView.domEventHandlers({
 	},
 	beforeinput: (e, view) => e.inputType === "insertText" && !e.isComposing && writtenBeside(view, e.data),
 	keydown: (e, view) => {
+		const composes = e.isComposing || e.keyCode === 229 || e.key === "Dead";
+		// A dead key alone writes nothing, and tells of no word that ended: Escape after it left the room.
+		if (!composes && [...e.key].length > 1 && !/^(?:Shift|AltGraph|CapsLock)$/.test(e.key)) takeRoomBack(view);
 		const box = besideTheCursor(view.state);
-		if (box?.from === 0 && box.to === view.state.doc.length && (e.keyCode === 229 || e.key === "Dead")) makeRoom(view);
+		if (box?.from === 0 && box.to === view.state.doc.length && composes) makeRoom(view);
 		return false;
 	},
 	compositionstart: (_e, view) => makeRoom(view),
@@ -263,12 +264,15 @@ export const writesBeside = EditorView.domEventHandlers({
 });
 
 /** What takes back the room that was made last for a word to be composed, and the text with nothing in it yet. */
-const roomMadeLast = new WeakMap<EditorView, { doc: Text; back: ChangeSet; cursor: number }>();
+const roomMadeLast = new WeakMap<EditorView, { doc: Text; back: ChangeSet; cursor: number; at: number }>();
 /** The word was given up: the empty lines that were for it go again. They stayed in the file, and nobody had written them. */
 function takeRoomBack(view: EditorView) {
 	const room = roomMadeLast.get(view);
 	roomMadeLast.delete(view);
-	if (room && view.state.doc.eq(room.doc)) view.dispatch({ changes: room.back, selection: EditorSelection.cursor(room.cursor), userEvent: "input.room" });
+	if (!room || !view.state.doc.eq(room.doc)) return;
+	// One who has clicked elsewhere since stays there.
+	const { main } = view.state.selection;
+	view.dispatch({ changes: room.back, ...(main.empty && main.head === room.at ? { selection: EditorSelection.cursor(room.cursor) } : {}), userEvent: "input.room.back" });
 }
 
 /** Room for a word that is about to be composed, where that needs some. */
@@ -279,12 +283,9 @@ function makeRoom(view: EditorView): false {
 		const blank = need.under && view.state.doc.lineAt(main.head).text.endsWith(">") ? " " : "";
 		const { doc } = view.state;
 		const changes = view.state.changes(need.from === main.head ? { from: main.head, insert: need.before + need.after } : [{ from: need.from, insert: need.before }, { from: main.head, insert: blank + need.after }]);
-		view.dispatch({
-			changes,
-			selection: EditorSelection.cursor(main.head + need.before.length + blank.length),
-			userEvent: "input.room",
-		});
-		roomMadeLast.set(view, { doc: view.state.doc, back: changes.invert(doc), cursor: main.head });
+		const at = main.head + need.before.length + blank.length;
+		view.dispatch({ changes, selection: EditorSelection.cursor(at), userEvent: "input.room" });
+		roomMadeLast.set(view, { doc: view.state.doc, back: changes.invert(doc), cursor: main.head, at });
 	}
 	return false;
 }

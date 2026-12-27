@@ -10,7 +10,7 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { EditorSelection, EditorState } from "@codemirror/state";
 import { withFrontMatter } from "../src/shared/frontMatter";
 import { minimalReplace } from "../src/view/lsp/edits";
-import { computeMinimalTextChange } from "../src/view/panels/markdownBridge";
+import { computeMinimalTextChange } from "../src/shared/textChanges";
 
 // The same headless window and Monaco stand-ins as r4aMarkdownCm6.test.ts, so the editor's modules load under bun.
 if (typeof (globalThis as any).window === "undefined") {

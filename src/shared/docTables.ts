@@ -2,6 +2,7 @@
 // The rendered view uses the numbers to decide which columns never wrap; the
 // tests use the check on the documents this repository writes.
 import { marked } from "marked";
+import { HIGHLIGHT } from "./markdownText";
 
 /** A table has at most this many columns. */
 export const MAX_COLUMNS = 4;
@@ -55,8 +56,6 @@ const shownEntities = (text: string) =>
 
 /** A link by name, which the lexer does not know: `[[Target]]` shows its target, `[[Target|Alias]]` its alias. */
 const NAMED_LINK = /!?\[\[(?:[^[\]|]+\\?\|([^\]]+)|([^\]]+))\]\]/g;
-/** Marked words, which the lexer does not know either: `==words==` shows the words (as markdownHtml.ts reads them). */
-const MARKED = /==([^\n=](?:[^\n]*?[^\n=])?)==/g;
 
 /**
  * A stretch of plain text as the rendered page shows it: a link by name as its words, marked words without their
@@ -64,7 +63,7 @@ const MARKED = /==([^\n=](?:[^\n]*?[^\n=])?)==/g;
  * for code. A link by name is taken first, as the page takes it: `==` on either side of one marks nothing.
  */
 function shownRun(run: string): string {
-	const marks = (text: string) => text.replace(MARKED, "$1");
+	const marks = (text: string) => text.replace(HIGHLIGHT, "$1");
 	let out = "";
 	let at = 0;
 	for (const link of run.matchAll(NAMED_LINK)) {
