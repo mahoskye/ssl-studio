@@ -1,0 +1,82 @@
+// What is typed in a box of a view and in no document yet: a save, a close and the agent ask for it first (state.ts,
+// `holdsPendingEdit`). A view whose box is not asked loses the text without a word, and that was found four times, in
+// another view each time; so the last test here goes through all of them.
+import { describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { typedBox } from "../src/view/typedBox";
+
+const VIEW = resolve(import.meta.dir, "../src/view");
+const read = (rel: string) => readFileSync(join(VIEW, rel), "utf8").replace(/\r\n/g, "\n");
+
+/** Stands in for the app's rule: keeps what each view gave, and asks as a save does. */
+const app = () => {
+	const asked = new Map<() => void, (() => boolean) | undefined>();
+	return {
+		hold: (commit: () => void, typed?: () => boolean) => (asked.set(commit, typed), () => void asked.delete(commit)),
+		save: () => [...asked.keys()].forEach((commit) => commit()),
+		holding: () => [...asked.values()].some((typed) => typed?.()),
+	};
+};
+
+describe("what is typed in a box is handed over before a save", () => {
+	test("the text typed is taken, and nothing where none was typed", () => {
+		const { hold, save, holding } = app();
+		const box = typedBox(hold);
+		const taken: string[] = [];
+		const field = { value: "", isConnected: true };
+		box.show(field, "1.20", (typed) => void taken.push(typed));
+		expect([field.value, holding()]).toEqual(["1.20", false]);
+		save();
+		expect(taken).toEqual([]);
+		field.value = "1.35";
+		expect(holding()).toBe(true);
+		save();
+		expect(taken).toEqual(["1.35"]);
+	});
+
+	test("a box that is gone is not asked, and the next one is", () => {
+		const { hold, save } = app();
+		const box = typedBox(hold);
+		const taken: string[] = [];
+		const [first, second] = [{ value: "", isConnected: true }, { value: "", isConnected: true }];
+		box.show(first, "north", (typed) => void taken.push(`first ${typed}`));
+		first.value = "north gauge";
+		first.isConnected = false;
+		save();
+		box.show(second, "south", (typed) => void taken.push(`second ${typed}`));
+		second.value = "south gauge";
+		save();
+		expect(taken).toEqual(["second south gauge"]);
+		box.release();
+		save();
+		expect(taken).toHaveLength(1);
+	});
+
+	test("a line end the box makes its own is not typed text", () => {
+		const { hold, holding } = app();
+		let kept = "";
+		const area = { isConnected: true, get value() { return kept; }, set value(text: string) { kept = text.replace(/\r\n/g, "\n"); } };
+		typedBox(hold).show(area, "a := 1;\r\nb := 2;", () => {});
+		expect(holding()).toBe(false);
+	});
+
+	test("every view with a box that is written when it is left takes part", () => {
+		const files = (dir: string): string[] => readdirSync(join(VIEW, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)) : e.name.endsWith(".tsx") ? [join(dir, e.name).replace(/\\/g, "/")] : []));
+		// Boxes whose text is in no document: how far the graph goes, what is looked for, a filter.
+		const noDocument = ["FilterBox.tsx", "graph/Finder.tsx", "graph/GraphView.tsx", "panels/Search.tsx"];
+		const boxes = files("").filter((file) => /\bonBlur=/.test(read(file)) && !noDocument.includes(file));
+		expect(boxes.filter((file) => !/typedBox\(holdsPendingEdit\)|holdsPendingEdit\(|hold: holdsPendingEdit/.test(read(file)))).toEqual([]);
+		expect(boxes).toContain("plan/PlanView.tsx");
+	});
+
+	test("the boxes of a line, a condition, a property and a step's words hand over what they hold", () => {
+		const blocks = read("blocks/BlocksView.tsx");
+		expect(blocks.match(/opened\(el, untrack\(\(\) => [^,]+\), \(typed\) => commit(?:Edit|Condition)\((?:p|props)\.node, typed, true\)/g)).toHaveLength(3);
+		const inspector = read("panels/MarkdownInspector.tsx");
+		expect(inspector).toContain('box.show(el, untrack(() => editingProp()?.draft ?? ""), commit);');
+		// To the document the box was opened on: by the time a change of tab asks, another one may be in front.
+		expect(inspector).toContain("if (cur) commitInlinePropertyEdit(cur.key, cur.value, typed, cur.isDate, openedOn);");
+		expect(read("plan/PlanView.tsx")).toContain("typed.show(el, initial, (text) => {\n\t\t\t\t\t\t\t\t\t\t\t\tsettled = true;\n\t\t\t\t\t\t\t\t\t\t\t\tcommitEdit(text);");
+	});
+});

@@ -27,7 +27,8 @@ import { Menu, type MenuItem } from "../Menu";
 import { showPanel } from "../panels/registry";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { docs, isMarkdown } from "../project";
-import { activePath, applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, mention, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, revealSignal, setFolderReadOnly, setPlanMode, setState, state, takeReveal, workspaceKey, workspaceResetEpoch } from "../state";
+import { activePath, applyText, canonical, documents, folderForPath, historyChanged, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, mention, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, revealSignal, setFolderReadOnly, setPlanMode, setState, state, takeReveal, workspaceKey, workspaceResetEpoch } from "../state";
+import { typedBox } from "../typedBox";
 import { PlanTextView } from "./PlanTextView";
 import {
 	alignPlanNodes,
@@ -220,6 +221,9 @@ export function focusActivePlanFinder(): boolean {
 
 const NODE_FONT_PX = 13;
 const LABEL_FONT_PX = 12;
+/** The plus that adds a step: the radius of what is seen, and of what takes a press. */
+const PORT_SEEN = 9.5;
+const PORT_HIT = 14;
 const FIT_FLOOR = legibleScale(NODE_FONT_PX);
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 2.5;
@@ -2257,6 +2261,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		}
 		e.preventDefault();
 		e.stopPropagation();
+		// The second press of a double click: the first has added its step.
+		if (e.detail > 1) return;
 		cancelActiveDrag?.();
 		let cur: WireDrag = {
 			fromId,
@@ -3750,12 +3756,12 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 																	onClick={(e) => {
 																		e.stopPropagation();
 																		const l = line();
-																		if (l) insertBetween(l.from, l.to);
+																		if (l && !(e.detail > 1)) insertBetween(l.from, l.to);
 																	}}
 																>
 																	<title>Insert a step on this connection</title>
-																	<circle class="plan-port-hit" r="14" />
-																	<circle class="plan-port-bg" r="9.5" />
+																	<circle class="plan-port-hit" r={PORT_HIT} />
+																	<circle class="plan-port-bg" r={PORT_SEEN} />
 																	<path class="plan-port-plus" d="M-4,0 L4,0 M0,-4 L0,4" />
 																</g>
 															</Show>
@@ -3963,6 +3969,12 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 												if (!cur) return { x: 0, y: 0 };
 												return direction() === "RIGHT" ? { x: cx(), y: cur.y + cur.height } : { x: cur.x + cur.width, y: cy() };
 											};
+											// More room to press than the plus that is seen, but outward only: it reached into the lower
+											// third of the step's words, and a double click there, meant for them, added steps.
+											const portHit = (kind: "primary" | "branch") => {
+												const out = PORT_HIT - PORT_SEEN;
+												return (kind === "primary") === (direction() === "RIGHT") ? { r: PORT_HIT, cx: out, cy: 0 } : { r: PORT_HIT, cx: 0, cy: out };
+											};
 											const canBranch = () => n()?.kind === "step" || n()?.kind === "call" || n()?.kind === "decision";
 											const visualKind = () => (n()?.kind === "call" ? "step" : (n()?.kind ?? "step"));
 											const shapeRx = () => {
@@ -4141,10 +4153,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 																		transform={`translate(${primaryPort().x},${primaryPort().y})`}
 																		onMouseDown={(e) => startPortDrag(e, nid, primaryPort(), "primary")}
 																		onClick={(e) => e.stopPropagation()}
+																		onDblClick={(e) => e.stopPropagation()}
 																	>
 																		<title>Click to add the next step; drag to another node to connect</title>
-																		<circle class="plan-port-hit" r="14" />
-																		<circle class="plan-port-bg" r="9.5" />
+																		<circle class="plan-port-hit" {...portHit("primary")} />
+																		<circle class="plan-port-bg" r={PORT_SEEN} />
 																		<path class="plan-port-plus" d="M-4,0 L4,0 M0,-4 L0,4" />
 																	</g>
 																</Show>
@@ -4154,10 +4167,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 																		transform={`translate(${branchPort().x},${branchPort().y})`}
 																		onMouseDown={(e) => startPortDrag(e, nid, branchPort(), "branch")}
 																		onClick={(e) => e.stopPropagation()}
+																		onDblClick={(e) => e.stopPropagation()}
 																	>
 																		<title>Click to add a branch; drag to another node to connect</title>
-																		<circle class="plan-port-hit" r="14" />
-																		<circle class="plan-port-bg" r="9.5" />
+																		<circle class="plan-port-hit" {...portHit("branch")} />
+																		<circle class="plan-port-bg" r={PORT_SEEN} />
 																		<path class="plan-port-plus" d="M-4,0 L4,0 M0,-4 L0,4" />
 																	</g>
 																</Show>
@@ -4484,6 +4498,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 								const hasBox = createMemo(() => Boolean(box()));
 								let inputEl: HTMLInputElement | undefined;
 								let settled = false;
+								const typed = typedBox(holdsPendingEdit);
+								onCleanup(typed.release);
 								createEffect(
 									() => hasBox(),
 									(ready) => {
@@ -4509,6 +4525,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 										}
 										ref={(el) => {
 											inputEl = el;
+											typed.show(el, initial, (text) => {
+												settled = true;
+												commitEdit(text);
+											});
 										}}
 										onMouseDown={(e) => e.stopPropagation()}
 										onClick={(e) => e.stopPropagation()}

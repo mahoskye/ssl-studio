@@ -163,6 +163,8 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-26` | Bar of an arrow | Over the question | It hides no step and no name. A short arrow with a name has no grip: `Shift` and an arrow key. |
 | `2026-12-27` | Place in a chart | Fitted each time | Coming back to the tab shows the part that was looked at (ADR 0104, `REQ-07`). |
 | `2026-12-27` | Click on a step | Moved the chart | The chart stays under the pointer. A step opened for writing is brought into sight. |
+| `2026-12-27` | A box is asked | A save without it | A save, a close and the agent take the words of a step that are still being typed. |
+| `2026-12-27` | One plus, one step | Two, unasked | The plus takes no press in the step's words, and a double click on it adds one step. |
 
 ---
 | `2026-12-27` | Palette of a chart | Came with each look | Comes when a chart is opened to stay; one click in a list leaves the list where it is. |

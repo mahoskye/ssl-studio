@@ -1695,12 +1695,13 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 					return null;
 				},
 				undo: () => { const s = done.pop(); if (s) (open = false), undone.push(s), became(s.before, s.from); },
+				popStackElement: () => void (open = done.length > 0),
 				redo: () => { const s = undone.pop(); if (s) done.push(s), became(s.after, s.to); },
 			});
 		};
 		const SCRIPT = [":PROCEDURE GaugeLevel;", "\t:RETURN 1;", ":ENDPROC;", "", ":PROCEDURE WellDepth;", "\t:RETURN 2;", ":ENDPROC;", "", ":PROCEDURE RainSum;", "\t:RETURN 3;", ":ENDPROC;"];
 		/** The view as it is mounted, its keys, and a language server that marks each line it is asked to format. */
-		const mounted = async (run: (view: { model: any; key: (key: string, more?: object) => Promise<void>; chosen: () => string; scroller: any; focused: () => number }) => Promise<void>) => {
+		const mounted = async (run: (view: { model: any; key: (key: string, more?: object) => Promise<void>; settle: () => Promise<void>; filter: () => any; chosen: () => string; scroller: any; focused: () => number }) => Promise<void>) => {
 			const root = join("/ws", "gauges");
 			const path = join(root, "src", "Levels.ssl");
 			const model = textWithHistory(SCRIPT.join("\n"), path);
@@ -1710,8 +1711,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 			session.documentSymbols = async () => [];
 			session.formatRanges = async (m: any, [[from, to]]: [number, number][]) =>
 				m.getLinesContent().slice(from, to! + 1).flatMap((l: string, i: number) => (l && !l.endsWith("~") ? [{ range: { startLineNumber: from! + i + 1, startColumn: 1, endLineNumber: from! + i + 1, endColumn: l.length + 1 }, text: `${l}~` }] : []));
-			session.request = async (method: string) => {
-				if (method !== "ssl/syntaxTree") return null;
+			const structure = () => {
 				const text: string[] = model.getLinesContent();
 				const nodes = text.flatMap((l, i) => {
 					const name = /^:PROCEDURE (\w+)/.exec(l)?.[1];
@@ -1720,6 +1720,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 				});
 				return { nodes };
 			};
+			session.request = async (method: string) => (method === "ssl/syntaxTree" ? structure() : null);
 			stateMod.documents.set(path, { path, model, mtime: 1, savedVersion: 1, savedText: model.getValue(), binary: false } as any);
 			stateMod.setState((s) => {
 				s.workspace = { root, name: "gauges", folders: [{ path: root, name: "gauges", primary: true, readOnly: false }] };
@@ -1732,18 +1733,21 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 			(globalThis as any).__sslCaptureJsx = true;
 			let view: any;
 			const dispose = createRoot((d) => ((view = blocksViewMod.BlocksView({ path, group: 0 })), d));
-			const parts = (node: any): any[] => (Array.isArray(node) ? node.flatMap(parts) : node?.props ? [node, ...parts(node.props.children)] : []);
-			const all = parts(view);
+			// What the view is made of, with what its conditions hide: it is written down once, as it stood when it was made.
+			const frame = (node: any): any[] => (Array.isArray(node) ? node.flatMap(frame) : node?.props ? [node, ...frame(node.props.children)] : []);
+			const settle = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 0)), flush(); };
+			await settle();
+			const all = frame(view);
 			const outer = all.find((n) => typeof n.props.onKeyDown === "function");
 			const list = all.find((n) => String(n.props.class ?? "").includes("blocks-scroll"));
 			let focused = 0;
 			const scroller = Object.assign(Object.create((globalThis as any).HTMLElement.prototype), { isConnected: true, scrollTop: 0, querySelector: () => null, querySelectorAll: () => [], children: [], parentElement: null, focus: () => void focused++ });
 			list.props.ref(scroller);
-			const settle = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 0)), flush(); };
 			try {
-				await settle();
 				await run({
 					model,
+					settle,
+					filter: () => all.find((n: any) => n.props.class === "wb-filter-input"),
 					key: async (key, more = {}) => {
 						outer.props.onKeyDown({ key, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, target: null, preventDefault() {}, stopPropagation() {}, ...more });
 						await settle();
@@ -1807,6 +1811,29 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 				expect([names(model), chosen()]).toEqual([["GaugeLevel;"], "GaugeLevel"]);
 				await key("z", { ctrlKey: true });
 				expect([names(model), chosen()]).toEqual([["GaugeLevel;", "RainSum;"], "RainSum"]);
+			});
+		});
+		test("a move and its format are one step, also when the cursor is put elsewhere in between", async () => {
+			stateMod.setState((s) => void (s.settings.formatOnSave = true));
+			await mounted(async ({ model, key }) => {
+				const session = sessionMod.session as any;
+				const format = session.formatRanges;
+				session.formatRanges = async (...asked: any[]) => (model.pushStackElement(), format(...asked));
+				await key("ArrowDown", { altKey: true });
+				expect(names(model)[1]).toBe("GaugeLevel;~");
+				await key("z", { ctrlKey: true });
+				expect(model.getValue()).toBe(SCRIPT.join("\n"));
+			});
+		});
+		test("Down in the filter goes to the first card that fits", async () => {
+			await mounted(async ({ key, filter, chosen, focused, settle }) => {
+				await key("f", { ctrlKey: true });
+				filter().props.onInput({ currentTarget: { value: "rain" } });
+				await settle();
+				expect(chosen()).toBe("GaugeLevel");
+				filter().props.onKeyDown({ key: "ArrowDown", preventDefault() {}, stopPropagation() {} });
+				await settle();
+				expect([chosen(), focused()]).toEqual(["RainSum", 1]);
 			});
 		});
 		test("a button that goes away with its card gives the keyboard to the cards, and one elsewhere does not", async () => {
@@ -2116,8 +2143,8 @@ describe("Architectural Contracts, Spec Defaults & Public Repo Hygiene (CTR-01..
 		expect(onKey).toContain("beginEdit(conditionKey(node))");
 		expect(onKey).toContain("resolveBlockKeyAction(");
 
-		expect(between(blocksSrc, "const commitCondition = (n: Node, value: string) => {", "const commitEdit = (n: Node, text: string) => {")).toContain("isPathReadOnly(props.path)");
-		expect(between(blocksSrc, "const commitEdit = (n: Node, text: string) => {", "const drop = (e: DragEvent, line: number) => {")).toContain("isPathReadOnly(props.path)");
+		expect(between(blocksSrc, "const commitCondition = (n: Node, value: string, leaving = false) => {", "const commitEdit = (n: Node, text: string, leaving = false) => {")).toContain("isPathReadOnly(props.path)");
+		expect(between(blocksSrc, "const commitEdit = (n: Node, text: string, leaving = false) => {", "const drop = (e: DragEvent, line: number) => {")).toContain("isPathReadOnly(props.path)");
 		expect(between(blocksSrc, "const formatLines = async (", "const formatEdited = async (")).toContain("isPathReadOnly(props.path)");
 		const wrap = between(blocksSrc, "const wrap = async (n: Node) => {", "const remove = async (n: Node) => {");
 		expect(wrap.slice(wrap.indexOf("if (name === null) return;"))).toContain("isPathReadOnly(props.path)");
@@ -2977,7 +3004,7 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 
 						// Mark stale via scriptsCameTo when renaming a script away to a non-script (Main.ssl -> Main.txt), then close clears stale
 						await stateMod.scriptsCameTo(join(rootPrimary, "src", "Main.txt"), scriptPrimary, "file");
-						flush();
+						await waitUntil(() => graphBridgeMod.activeGraphBridge()?.scriptsStale?.() === true);
 						expect(graphBridgeMod.activeGraphBridge()?.scriptsStale?.()).toBe(true);
 						stateMod.setState((s) => {
 							s.workspace = null;

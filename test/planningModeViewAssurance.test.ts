@@ -2284,13 +2284,14 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		expect(textViewSrc).toContain('if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f")');
 	});
 
-	test("[REQ-07] a chart shows the part that was looked at when one comes back to its tab, and is fitted again the way it was", async () => {
+	/** The chart of a plan, drawn without a page: see `shown`. `done` puts the window back as it was. */
+	const drawnChart = () => {
 		const { planPath } = setupPlanWorkspace();
 		const g = globalThis as any;
 		const path = canonical(planPath);
 		forgetPlaces();
-		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step), leaves the tab. Says where the chart stood then. */
-		const shown = async (size: { width: number; height: number }, ...keys: string[]) => {
+		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step; what is given a function is what the last step is made of), leaves the tab. Says where the chart stood then. */
+		const shown = async (size: { width: number; height: number }, ...keys: (string | ((part: (is: (props: any) => boolean) => any) => void))[]) => {
 			let page: any;
 			const drawn = <T,>(draw: () => T): T => {
 				g.__sslCaptureJsx = true;
@@ -2316,11 +2317,12 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				flush();
 				const event = { preventDefault() {}, stopPropagation() {}, target: el, currentTarget: el };
 				for (const key of keys) {
-					if (key === "click" || key === "dblclick") {
+					if (typeof key === "function" || key === "click" || key === "dblclick") {
 						const all = part((props) => typeof props.children === "function" && Array.isArray(props.each) && props.each.includes("n3"));
 						const one = runWithOwner(owner, () => drawn(() => all.children("n3").props));
 						const step = runWithOwner(owner, () => drawn(() => one.children(() => one.when).props));
-						if (key === "click") heard.click?.(), step.onClick(event);
+						if (typeof key === "function") key((is) => find(step.children, is));
+						else if (key === "click") heard.click?.(), step.onClick(event);
 						else step.onDblClick(event);
 					} else canvas.onKeyDown({ ...event, key });
 					flush();
@@ -2336,6 +2338,17 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		for (const [name, own] of lent) g.window[name] = own;
 		const frame = g.requestAnimationFrame;
 		g.requestAnimationFrame = (draw: () => void) => setTimeout(draw);
+		const done = () => {
+			for (const [name] of lent) delete g.window[name];
+			if (frame) g.requestAnimationFrame = frame;
+			else delete g.requestAnimationFrame;
+			forgetPlaces();
+		};
+		return { path, shown, done };
+	};
+
+	test("[REQ-07] a chart shows the part that was looked at when one comes back to its tab, and is fitted again the way it was", async () => {
+		const { path, shown, done } = drawnChart();
 		const [wide, low, lower] = [{ width: 1200, height: 800 }, { width: 300, height: 90 }, { width: 280, height: 70 }];
 		try {
 			const [first, left] = [await shown(wide), await shown(wide, "-", "-")];
@@ -2368,10 +2381,43 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				expect(await shown(lower)).toBe(as);
 			}
 		} finally {
-			for (const [name] of lent) delete g.window[name];
-			if (frame) g.requestAnimationFrame = frame;
-			else delete g.requestAnimationFrame;
-			forgetPlaces();
+			done();
+		}
+	});
+
+	test("[REQ-04] a double click on a step's plus adds one step, and the plus takes no press in the step's words", async () => {
+		const { path, shown, done } = drawnChart();
+		const heard = new Map<string, (e: any) => void>();
+		const { addEventListener, removeEventListener } = window;
+		Object.assign(window, { addEventListener: (type: string, told: any) => void heard.set(type, told), removeEventListener: (type: string) => void heard.delete(type) });
+		const steps = () => JSON.parse(documents.get(path)!.model.getValue()).nodes.length;
+		try {
+			const before = steps();
+			let reach: any;
+			await shown({ width: 1200, height: 800 }, (part) => {
+				const plus = part((props) => props.class === "plan-port");
+				reach = find(plus, "plan-port-hit");
+				const press = (detail: number) => {
+					const at = { button: 0, buttons: 1, detail, clientX: 0, clientY: 0, preventDefault() {}, stopPropagation() {} };
+					plus.onMouseDown(at);
+					heard.get("mouseup")?.({ ...at, buttons: 0 });
+				};
+				press(1);
+				flush();
+				expect(steps()).toBe(before + 1);
+				press(2);
+				flush();
+				expect(steps()).toBe(before + 1);
+			});
+			// What is seen of it reaches 9.5 into the step, and so does what takes a press, in the way the chart goes.
+			expect(reach.r - Math.max(reach.cx, reach.cy)).toBe(9.5);
+			expect(readSrc("src/view/plan/PlanView.tsx")).toContain("if (l && !(e.detail > 1)) insertBetween(l.from, l.to);");
+		} finally {
+			Object.assign(window, { addEventListener, removeEventListener });
+			done();
+		}
+		function find(node: any, name: string): any {
+			return Array.isArray(node) ? node.map((each) => find(each, name)).find(Boolean) : node?.class === name ? node : node && (find(node.children, name) ?? (node.props && find(node.props, name)));
 		}
 	});
 

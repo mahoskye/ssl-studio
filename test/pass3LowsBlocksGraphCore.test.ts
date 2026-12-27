@@ -600,10 +600,10 @@ describe("Blocks — the lines an edit leaves to be formatted (finding 5b)", () 
 		expect(format).toContain("if (edits.length && formatStaysWithin(before, linesWithEdits(before, edits), run)) kept.push(...edits);");
 		expect(format).toContain("} finally {\n\t\t\tif (!model.isDisposed()) model.pushStackElement();");
 		const remove = between(src, "const remove = async (n: Node) => {", "const opened = (");
-		expect(remove).toContain("replaceLines(card.start, card.end, null, false);\n\t\tawait formatEdited(editedLines(card.start, null, model.getLineCount()), raw);");
-		const condition = between(src, "const commitCondition = (n: Node, value: string) => {", "const commitEdit = (n: Node, text: string) => {");
+		expect(remove).toContain("if (line) select({ start: line, end: line });\n\t\tawait formatEdited(editedLines(card.start, null, model.getLineCount()), raw);");
+		const condition = between(src, "const commitCondition = (n: Node, value: string, leaving = false) => {", "const commitEdit = (n: Node, text: string, leaving = false) => {");
 		expect(condition).toContain("void formatEdited({ start: h.line, end: h.line });");
-		const edit = between(src, "const commitEdit = (n: Node, text: string) => {", "const drop = (e: DragEvent, line: number) => {");
+		const edit = between(src, "const commitEdit = (n: Node, text: string, leaving = false) => {", "const drop = (e: DragEvent, line: number) => {");
 		expect(edit).toContain("void formatEdited(editedLines(n.start, put, model.getLineCount()));");
 		// Code the server could not read is written as typed and no format follows it.
 		expect(edit).toContain('if (n.kind === "raw") {\n\t\t\treplaceLines(n.start, n.end, text, true);\n\t\t\treturn editedHere();');

@@ -154,6 +154,9 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Undo keeps the card | Its neighbour | Undo and redo choose the card the step was made on, by the text's own number for that state. |
 | `2026-12-27` | Keyboard comes back | On nothing | A card's button goes with the redraw: the cards take the keyboard, and `Ctrl+Z` works at once. |
 | `2026-12-27` | Next card is chosen | The region's heading | After a delete the card that comes up is chosen, or the one before it at the end. |
+| `2026-12-27` | A box is asked | A save without it | A save, a close and the agent take the text still typed in a line's or a condition's box. |
+| `2026-12-27` | One step to undo | Two after a click | A click on another card no longer parts an edit from its format. |
+| `2026-12-27` | `Down` in the filter | Nothing happened | `Down` or `Enter` goes to the first card that fits. A box has a name for a screen reader. |
 
 ---
 | `2026-12-27` | Hidden call graph | Worked at each save | Out of sight it goes through no script; what changed is looked at when it is shown again. |

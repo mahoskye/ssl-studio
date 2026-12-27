@@ -309,6 +309,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-27` | A look at a hit | `REQ-11` | It writes no front matter, and what is asked for one document is not done to the next. |
 | `2026-12-27` | Row of a long table | `REQ-03` | A jump in Read goes to the row itself, and the row lights up. |
 | `2026-12-27` | From Read to Live | `REQ-18` | The cursor is where the last jump went, so the next one goes on from there. |
+| `2026-12-27` | A property is asked | `REQ-11` | A save, a close or a change of tab takes a property still being typed, to its own document. |
 
 ---
 
