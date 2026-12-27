@@ -40,14 +40,29 @@ const readFinders: Record<number, (() => void) | undefined> = {};
 const tableFinders: Record<number, ((replace?: boolean) => void) | undefined> = {};
 const tableColumnJumpers: Record<number, ((colIndex: number) => void) | undefined> = {};
 
-export type MarkdownSyncAnchor = { line: number; column: number; topLine?: number; at: number };
+/** Where one was in a document: the cursor, whether it was in sight, the first line in sight, and whether the Live view left it. */
+type Place = { line: number; column: number; topLine?: number; seen?: boolean; live?: boolean };
+export type MarkdownSyncAnchor = Place & { at: number };
 const syncAnchors = new Map<string, MarkdownSyncAnchor>();
 onWorkspaceFullReset(() => {
 	syncAnchors.clear();
 });
 
+/** What of the Source view's editor tells the other views where one is. */
+type SourceEditor = { getPosition(): { lineNumber: number; column: number } | null; getVisibleRanges(): readonly { startLineNumber: number; endLineNumber: number }[] };
+/** Where one is in the Source view. */
+export function placeInSource(editor: SourceEditor, top?: number): Place {
+	const [at, visible] = [editor.getPosition() ?? { lineNumber: 1, column: 1 }, editor.getVisibleRanges()];
+	return {
+		line: at.lineNumber,
+		column: at.column,
+		topLine: visible[0]?.startLineNumber ?? top ?? at.lineNumber,
+		seen: visible.some(({ startLineNumber, endLineNumber }) => startLineNumber <= at.lineNumber && at.lineNumber <= endLineNumber),
+	};
+}
+
 /** Saves cursor/scroll position before toggling between Markdown Live/Read and Source modes. */
-export function saveMarkdownSyncAnchor(group: number, path: string, anchor: { line: number; column: number; topLine?: number }) {
+export function saveMarkdownSyncAnchor(group: number, path: string, anchor: Place) {
 	syncAnchors.set(`${group}:${path}`, { ...anchor, at: Date.now() });
 }
 

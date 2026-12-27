@@ -14,6 +14,7 @@ import {
 	indentLess,
 	indentMore,
 	insertBlankLine,
+	insertNewline,
 	moveLineDown,
 	moveLineUp,
 	redo,
@@ -33,8 +34,8 @@ import {
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, SearchCursor, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { alongWithTheBox, apartFromTheBox, boxesFollowed, boxesWhole, boxOver, staysAsText } from "./cmFollowBoxes";
-import { fromOutside, inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
+import { alongWithTheBox, apartFromTheBox, besideTheCursor, boxesFollowed, boxesWhole, boxNotNibbled, boxOver, staysAsText, writesBeside } from "./cmFollowBoxes";
+import { fromOutside, inTheBoxField, inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
 import { cmFindPanel, openFind } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, ViewPlugin, type Command, type KeyBinding } from "@codemirror/view";
@@ -57,6 +58,7 @@ import {
 	lineChange,
 	toggleCheckboxLines,
 	toggleInlineWrap,
+	type TextChange,
 	type TextEditResult,
 	WRAP_PAIRS,
 } from "../../shared/markdownEdit";
@@ -81,7 +83,7 @@ import {
 	type MarkdownTable,
 	type TableEdit,
 } from "../../shared/markdownTables";
-import { closingMarksBelow, markdownEnter, markdownEnters } from "../../shared/markdownEnter";
+import { closingMarksBelow, markdownEnters } from "../../shared/markdownEnter";
 import { backend } from "../backend";
 import { readClipboard } from "../clipboard";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
@@ -206,7 +208,7 @@ export const boxKeys = ViewPlugin.define((view) => {
 			const { main, ranges } = view.state.selection;
 			// A match that was found stays chosen in the text, also where the table has no cell for it: the next one is behind it.
 			const there = ranges.length === 1 && main.head === head && (main.empty || main.anchor === anchor);
-			if (there && !view.state.field(inTheTextField, false) && view.state.field(keptDrawnField, false)?.includes(at)) return;
+			if (there && view.state.field(inTheBoxField, false) && !view.state.field(inTheTextField, false) && view.state.field(keptDrawnField, false)?.includes(at)) return;
 			view.dispatch({ ...(there ? {} : { selection: EditorSelection.cursor(head), userEvent: "select.box" }), effects: keepDrawn.of(at), annotations: alongWithTheBox.of(true) });
 		});
 	};
@@ -261,6 +263,8 @@ export const cmSearchTop: Extension = [
 	findEndsInTheCell,
 	boxesFollowed,
 	apartFromTheBox,
+	writesBeside,
+	boxNotNibbled,
 	boxesWhole,
 	staysAsText,
 	// The box of a table's cell, or of a callout, keeps every key to itself. A find ends in a cell, and the next one
@@ -338,8 +342,8 @@ const chooseAroundTheTable: Command = (view) => {
 };
 
 /** Makes an edit for each cursor and selection. */
-function changeEach(view: EditorView, compute: (from: number, to: number) => TextEditResult, userEvent: string): boolean {
-	const { edits, chosen } = editEach(view.state.selection.ranges, compute);
+function changeEach(view: EditorView, compute: (from: number, to: number) => TextEditResult, userEvent: string, also?: readonly TextChange[]): boolean {
+	const { edits, chosen } = editEach(view.state.selection.ranges, compute, also);
 	view.dispatch({
 		changes: edits.map(({ changeFrom, changeTo, insert }) => ({ from: changeFrom, to: changeTo, insert })),
 		selection: EditorSelection.create(chosen.map(({ from, to }) => EditorSelection.range(from, to)), view.state.selection.mainIndex),
@@ -411,7 +415,7 @@ export const cmToggleCheckbox: Command = (view) => {
 export function activeTableAtCursor(view: EditorView): { table: MarkdownTable; row: number; col: number } | null {
 	const main = view.state.selection.main;
 	const docText = view.state.doc.toString();
-	if (fenced(docText).some(([from, to]) => main.head >= from && main.head <= to)) return null;
+	if (besideTheCursor(view.state) || fenced(docText).some(([from, to]) => main.head >= from && main.head <= to)) return null;
 	const lines = docText.split("\n");
 	const line = view.state.doc.lineAt(main.head);
 	const lineIdx = line.number - 1;
@@ -469,13 +473,15 @@ export const cmInsertTable: Command = (view) => {
 	const insert = `${lead}${text}\n`;
 	const start = lead ? line.to : main.from;
 	const end = lead ? line.to : main.to;
-	const selFrom = start + lead.length + cursorOffset;
+	const inIt = start + lead.length + cursorOffset;
 	view.dispatch({
 		changes: { from: start, to: end, insert },
-		selection: EditorSelection.range(selFrom, selFrom + "Column 1".length),
+		selection: EditorSelection.range(inIt, inIt + "Column 1".length),
 		scrollIntoView: true,
 		userEvent: "input.table",
 	});
+	// Right under another block it was put a line further down.
+	const selFrom = view.state.selection.main.from;
 	if (!focusLiveWidgetAt(view, selFrom, { select: true })) {
 		requestAnimationFrame(() => focusLiveWidgetAt(view, selFrom, { select: true }));
 	}
@@ -549,10 +555,12 @@ export const cmSmartEnter: Command = (view) => {
 	const { ranges } = view.state.selection;
 	if (ranges.length !== 1) {
 		const doc = view.state.doc.toString();
-		const edit = ranges.every((each) => each.empty) ? markdownEnters(doc, ranges.map((each) => each.head)) : null;
-		return Boolean(edit && changeEach(view, edit, "input.enter"));
+		const enters = ranges.every((each) => each.empty) ? markdownEnters(doc, ranges.map((each) => each.head)) : null;
+		return Boolean(enters && changeEach(view, enters.edit, "input.enter", enters.also));
 	}
 	const range = view.state.selection.main;
+	// Beside a drawn table or callout it is a new line of the text.
+	if (besideTheCursor(view.state)) return insertNewline(view);
 	// 1. Inside a Markdown pipe table -> format and move to same column in next row (auto-adding row at end).
 	const tbl = activeTableAtCursor(view);
 	if (tbl) {
@@ -569,11 +577,12 @@ export const cmSmartEnter: Command = (view) => {
 
 	// 2. A block of code, a list's item or a quote goes on as it does in the Source view.
 	if (!range.empty) return false;
-	const edit = markdownEnter(view.state.doc.toString(), range.head);
-	if (!edit) return false;
+	const enters = markdownEnters(view.state.doc.toString(), [range.head]);
+	if (!enters) return false;
+	const edit = enters.edit(range.head);
 	const fromCallout = edit.insert && parseCalloutHeader(view.state.doc.lineAt(range.head).text) && !view.state.field(rawEditBlockField, false);
 	view.dispatch({
-		changes: { from: edit.changeFrom, to: edit.changeTo, insert: edit.insert },
+		changes: [{ from: edit.changeFrom, to: edit.changeTo, insert: edit.insert }, ...enters.also],
 		selection: EditorSelection.cursor(edit.selFrom),
 		scrollIntoView: true,
 		userEvent: "input.enter",
@@ -588,6 +597,7 @@ export const cmSmartEnter: Command = (view) => {
 function smartTab(direction: "indent" | "outdent"): Command {
 	return (view) => {
 		if (view.state.readOnly) return false;
+		if (besideTheCursor(view.state)) return focusLiveWidgetAt(view, view.state.selection.main.head);
 		if (view.state.selection.ranges.length === 1) {
 			const tbl = activeTableAtCursor(view);
 			if (tbl) return dispatchTableEdit(view, stepTableCell(tbl.table, tbl.row, tbl.col, direction === "indent" ? 1 : -1), tbl.table.prefix);
@@ -1341,6 +1351,8 @@ function cmStepIntoLiveWidget(dir: 1 | -1): Command {
 		if (!main.empty) return false;
 		const doc = view.state.doc;
 		const curLine = doc.lineAt(main.head);
+		const beside = besideTheCursor(view.state);
+		if (beside && main.head === (dir === 1 ? beside.from : beside.to)) return focusLiveWidgetAt(view, main.head);
 		if (dir === 1) {
 			if (curLine.number >= doc.lines) return false;
 			// Only cross into the next line's widget if ArrowDown would actually leave this line (handles wrapped paragraphs).
@@ -1357,6 +1369,14 @@ function cmStepIntoLiveWidget(dir: 1 | -1): Command {
 	};
 }
 
+/** Left and Right go into a drawn table or callout from beside it: they went past it, or stopped before it. */
+const cmStepInFromBeside =
+	(end: "from" | "to"): Command =>
+	(view) => {
+		const box = view.state.readOnly ? null : besideTheCursor(view.state);
+		return Boolean(box && view.state.selection.main.head === box[end] && focusLiveWidgetAt(view, box[end]));
+	};
+
 /**
  * The keys of this editor that no list in Settings holds: what Enter, Tab, Backspace and the arrows do in a
  * document, and undo. Every other key it has is one of two lists' (ADR 0041): Markdown's own keys, which the shell
@@ -1372,6 +1392,8 @@ const markdownBindings: KeyBinding[] = [
 	// Live Table & Callout keyboard entry on vertical boundary navigation.
 	{ key: "ArrowDown", run: cmStepIntoLiveWidget(1) },
 	{ key: "ArrowUp", run: cmStepIntoLiveWidget(-1) },
+	{ key: "ArrowRight", run: cmStepInFromBeside("from") },
+	{ key: "ArrowLeft", run: cmStepInFromBeside("to") },
 	// Smart Markdown tables, lists, callouts & block markers.
 	{ key: "Shift-Enter", run: cmTableShiftEnter },
 	{ key: "Enter", run: cmSmartEnter },

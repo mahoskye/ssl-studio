@@ -153,11 +153,16 @@ export type CalloutWidgetHost = HTMLDivElement & BoxOwner & {
 
 /**
  * Where a place in a drawn table or callout stands on the page, for CodeMirror to go to. It took the whole block for one
- * place: a step of undo in a long one showed its end, and what was written in was out of sight. Beside it, at its first
- * and its last place, the block is one unless it is written in.
+ * place: a step of undo in a long one showed its end, and what was written in was out of sight. Before it, at its first
+ * place, the block is one unless it is written in.
  */
 export function placeInCard(dom: HTMLElement, at: number, length: number): DOMRect | null {
-	if ((at <= 0 || at >= length) && !dom.contains(document.activeElement)) return null;
+	if (!dom.contains(document.activeElement)) {
+		if (at <= 0) return null;
+		// Right behind it the cursor of the text stands under it, where what is written next will be.
+		const all = dom.getBoundingClientRect();
+		if (at >= length) return new DOMRect(all.left, all.bottom + 4, 0, 20);
+	}
 	return (dom as BoxOwner & HTMLElement).__livePlace?.(at) ?? null;
 }
 
@@ -175,6 +180,49 @@ export function lineInBox(box: HTMLTextAreaElement, at: number): DOMRect {
 	const [top, height] = [mark.offsetTop, mark.offsetHeight];
 	copy.remove();
 	return new DOMRect(all.left, all.top + box.clientTop + top - box.scrollTop, all.width, height);
+}
+
+type OnThePage = { top: number; bottom: number };
+/** Whether a place is in sight on a page that scrolls. */
+export function inSight(page: Element, place: OnThePage): boolean {
+	const { top, bottom, height } = page.getBoundingClientRect();
+	return height > 0 && place.top >= top && place.bottom <= bottom;
+}
+/** Scrolls the page until a place that is out of sight is in its middle. */
+export function intoSight(page: Element, place: OnThePage | null | undefined) {
+	if (!place || inSight(page, place)) return;
+	const { top, bottom } = page.getBoundingClientRect();
+	page.scrollTop += (place.top + place.bottom - top - bottom) / 2;
+}
+
+/**
+ * Brings the box that is written in into sight: the whole block where the page holds it, and else the line of the place.
+ * Of one that is higher than the page its nearest edge was shown: words that were found were not to be seen, and those
+ * that were went elsewhere on the page.
+ */
+export function showBox(card: BoxOwner & HTMLElement, at: number) {
+	const page = card.closest(".cm-md-host");
+	if (page && isHigher(card, page)) intoSight(page, card.__livePlace?.(at));
+	else card.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+function isHigher(block: Element, page: Element): boolean {
+	const { height } = page.getBoundingClientRect();
+	return height > 0 && block.getBoundingClientRect().height > height;
+}
+
+/**
+ * Gives a box the keyboard, with its caret where it is. Left to itself the browser goes to where the caret was before,
+ * which in a new box is behind its last word: a click into a long callout showed the callout's end. `y` is where the
+ * line was pressed on: drawn, the lines are higher than they are written, and it stays under the pointer.
+ */
+export function focusBox(box: HTMLTextAreaElement, y: number | null = null) {
+	const page = box.closest(".cm-md-host");
+	box.focus({ preventScroll: true });
+	if (!page || (y === null && !isHigher(box, page))) return box.scrollIntoView({ block: "nearest", inline: "nearest" });
+	const line = lineInBox(box, box.selectionStart);
+	const off = y === null ? 0 : (line.top + line.bottom) / 2 - y;
+	if (Math.abs(off) > line.height) page.scrollTop += off;
+	else intoSight(page, line);
 }
 
 /**

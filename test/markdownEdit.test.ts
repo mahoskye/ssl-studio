@@ -11,6 +11,7 @@ import {
 	pasteUrlOverSelection,
 	serializeCalloutBlock,
 	smartListBackspace,
+	indentLines,
 	smartListIndent,
 	toggleCheckboxLine,
 	calloutPlaces,
@@ -258,6 +259,31 @@ describe("Links and smart URL paste", () => {
 });
 
 describe("Smart list indent and Backspace", () => {
+	test("in the text of a callout Tab moves the items among the lines that are chosen, or else the lines, and the caret goes along", () => {
+		/** `[` and `]` stand for what is chosen, `|` for a caret. */
+		const moved = (marked: string, direction: "indent" | "outdent") => {
+			const [from, to] = [marked.search(/[[|]/), marked.includes("]") ? marked.indexOf("]") - 1 : marked.indexOf("|")];
+			const now = indentLines(marked.replace(/[[\]|]/g, ""), from, to, direction);
+			if (!now) return null;
+			return now.from === now.to ? `${now.text.slice(0, now.from)}|${now.text.slice(now.from)}` : `${now.text.slice(0, now.from)}[${now.text.slice(now.from, now.to)}]${now.text.slice(now.to)}`;
+		};
+		for (const [before, after] of [
+			["- one\n- tw|o", "- one\n  - tw|o"],
+			["words\n[- one\n- two]\n- three", "words\n  [- one\n  - two]\n- three"],
+			// The lines between them stay, and a line of which only the beginning is chosen is not one of them.
+			["[words\n- one\n]- two", "[words\n  - one\n]- two"],
+			["wor|ds\nmore", "  wor|ds\nmore"],
+			["|", "  |"],
+			["[one\n\ntwo]", "  [one\n\n  two]"],
+		] as const) {
+			expect(moved(before, "indent")).toBe(after);
+			expect(moved(after, "outdent")).toBe(before);
+		}
+		expect([moved("- on|e", "outdent"), moved("one|", "outdent"), moved("```\n- co|de\n```", "indent")]).toEqual([null, null, null]);
+		expect(moved("\tone|", "outdent")).toBe("one|");
+		expect(moved(" |- one", "outdent")).toBe("|- one");
+	});
+
 	test("indents and outdents list lines from anywhere on the line", () => {
 		expect(smartListIndent("- item", "indent")).toEqual({ text: "  - item", delta: 2 });
 		expect(smartListIndent("  - item", "outdent")).toEqual({ text: "- item", delta: -2 });

@@ -3,6 +3,7 @@
 // Pure helpers here have zero browser/Monaco dependencies so they can be unit-tested directly.
 import { createSignal } from "solid-js";
 import { alignLines, LINE_CAME, LINE_GONE, LINE_SAME } from "../../shared/lineDiff";
+import { placeInWord } from "../../shared/markdownText";
 import { dirName, isInside, resolvePath } from "../../shared/paths";
 import { GOVERNANCE_PROPERTY_KEYS } from "../editor/markdownHtml";
 import { recall, remember } from "../graph/canvas";
@@ -134,6 +135,20 @@ const opensPair = (unit: number) => unit >= 0xd800 && unit <= 0xdbff;
 
 /** A stretch of a text from `start` to `endPrev`, and what stands there afterwards. */
 type TextChange = { start: number; endPrev: number; insert: string };
+
+/**
+ * Where a cursor is after changes made elsewhere: in the word it was in, also where the text on both sides of it was
+ * written again. Where that word is gone it is at the end of what came instead, and not in the middle of a word there.
+ * `text` is what was there before.
+ */
+export function cursorAfter(at: number, changes: readonly TextChange[], text: string): number {
+	const over = changes.find(({ start, endPrev }) => start < at && at <= endPrev);
+	const inWord = over ? placeInWord(text.slice(over.start, over.endPrev), over.insert, at - over.start) : null;
+	if (over && inWord !== null) return placeAfter(over.start, changes) + inWord;
+	const place = placeAfter(at, changes);
+	const ends = over && at < over.endPrev && /[\p{L}\p{N}_]$/u.test(over.insert) && place === placeAfter(over.start, changes) + over.insert.length;
+	return ends ? place + /^[\p{L}\p{N}_]*/u.exec(text.slice(over.endPrev))![0].length : place;
+}
 
 /** Where a place in the text is after changes to it: with the text it stands in. In what was replaced it keeps its number as far as the new text goes. */
 export function placeAfter(at: number, changes: readonly TextChange[]): number {

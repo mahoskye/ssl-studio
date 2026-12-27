@@ -13,6 +13,8 @@ import {
 	lineChange,
 	toggleCheckboxLines,
 	toggleInlineWrap,
+	type TextChange,
+	type TextEditResult,
 } from "../../shared/markdownEdit";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import { closingMarksBelow, markdownEnters } from "../../shared/markdownEnter";
@@ -34,7 +36,8 @@ const MD_EDITABLE = "editorLangId == 'markdown' && !editorReadonly";
 function applyOffsetEdit(
 	editor: monaco.editor.IStandaloneCodeEditor,
 	source: string,
-	compute: (text: string, from: number, to: number) => { changeFrom: number; changeTo: number; insert: string; selFrom: number; selTo: number },
+	compute: (text: string, from: number, to: number) => TextEditResult,
+	also?: readonly TextChange[],
 ) {
 	const model = editor.getModel();
 	const selections = editor.getSelections();
@@ -42,7 +45,7 @@ function applyOffsetEdit(
 	const text = model.getValue();
 	// The first one is the one that was there first, wherever it stands.
 	const places = selections.map((sel, i) => ({ from: model.getOffsetAt(sel.getStartPosition()), to: model.getOffsetAt(sel.getEndPosition()), first: i === 0 })).sort((a, b) => a.from - b.from);
-	const { edits, chosen } = editEach(places, (from, to) => compute(text, from, to));
+	const { edits, chosen } = editEach(places, (from, to) => compute(text, from, to), also);
 	const positions = edits.map((edit) => ({ from: model.getPositionAt(edit.changeFrom), to: model.getPositionAt(edit.changeTo) }));
 	editor.pushUndoStop();
 	editor.executeEdits(source, edits.map(({ insert }, i) => ({ range: new monaco.Range(positions[i]!.from.lineNumber, positions[i]!.from.column, positions[i]!.to.lineNumber, positions[i]!.to.column), text: insert, forceMoveMarkers: true })));
@@ -158,9 +161,9 @@ export function continueLists(editor: monaco.editor.IStandaloneCodeEditor): mona
 				const model = editor.getModel();
 				const selections = editor.getSelections();
 				if (!model || !selections?.every((each) => each.isEmpty())) return plainEnter();
-				const edit = markdownEnters(model.getValue(), selections.map((each) => model.getOffsetAt(each.getPosition())), model.getEOL());
-				if (!edit) return plainEnter();
-				applyOffsetEdit(editor, "markdown-list", (_text, at) => edit(at));
+				const enters = markdownEnters(model.getValue(), selections.map((each) => model.getOffsetAt(each.getPosition())), model.getEOL());
+				if (!enters) return plainEnter();
+				applyOffsetEdit(editor, "markdown-list", (_text, at) => enters.edit(at), enters.also);
 				editor.revealPosition(editor.getPosition()!);
 			},
 		}),

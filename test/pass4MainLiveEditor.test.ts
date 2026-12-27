@@ -1042,7 +1042,7 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		const keymap = source("src/view/editor/cmKeymap.ts");
 		const own = keymap.slice(keymap.indexOf("const markdownBindings: KeyBinding[] = ["), keymap.indexOf("export const LIVE_COMMANDS"));
 		const written = [...own.matchAll(/\{ (?:key|mac): "([^"]+)"/g)].map((match) => match[1]);
-		expect(written).toEqual(["Ctrl-Cmd-ArrowUp", "Ctrl-Cmd-ArrowDown", "Ctrl-Cmd-g", "ArrowDown", "ArrowUp", "Shift-Enter", "Enter", "Tab", "Shift-Tab", "Backspace", "Mod-z", "Mod-y", "Mod-Shift-z"]);
+		expect(written).toEqual(["Ctrl-Cmd-ArrowUp", "Ctrl-Cmd-ArrowDown", "Ctrl-Cmd-g", "ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft", "Shift-Enter", "Enter", "Tab", "Shift-Tab", "Backspace", "Mod-z", "Mod-y", "Mod-Shift-z"]);
 		// Markdown's commands have no key of their own in the code editor either.
 		const source_mode = source("src/view/editor/markdownKeys.ts");
 		expect(source_mode).not.toMatch(/KeyCode\.Key[BIKXHC]\b/);
@@ -1120,6 +1120,48 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(both(words, [[0, 3], [8, 11]], "md-link")).toEqual({ text: "[due]() one\n[due]() two and overdue\n", all: [[18, 18], [6, 6]] });
 		// A task of every line that has one of them.
 		for (const eol of ["\n", "\r\n"]) expect(inSource("one\ntwo\nthree", [[1, 1], [9, 9]], eol, "", "md-checkbox").text).toBe("- [ ] one\ntwo\n- [ ] three");
+	});
+
+	test("Enter in a numbered list numbers the items below again, for each cursor and in both views", () => {
+		/** `|` stands for a cursor. */
+		const enter = (marked: string) => {
+			const parts = marked.split("|");
+			const doc = parts.join("");
+			const places = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("").length).map((at) => [at, at] as const);
+			const shown = (words: string, all: readonly number[]) => [...all].sort((x, y) => y - x).reduce((now, at) => `${now.slice(0, at)}|${now.slice(at)}`, words);
+			const view = headless(EditorState.create({ doc, selection: EditorSelection.create(places.map(([at]) => EditorSelection.cursor(at))), extensions: [EditorState.allowMultipleSelections.of(true), markdown({ base: markdownLanguage })] }));
+			expect(cmSmartEnter(view)).toBe(true);
+			const now = shown(text(view), view.state.selection.ranges.map(({ head }) => head));
+			for (const eol of ["\n", "\r\n"]) {
+				const source = inSource(doc, places, eol);
+				expect(shown(source.text, source.all.map(([at]) => at!))).toBe(now);
+			}
+			return now;
+		};
+		for (const [before, after] of [
+			["1. one|\n2. two\n3. three\n\nend", "1. one\n2. |\n3. two\n4. three\n\nend"],
+			["1. on|e\n2. two", "1. on\n2. |e\n3. two"],
+			["> 1) one|\n> 2) two\n\n1) other", "> 1) one\n> 2) |\n> 3) two\n\n1) other"],
+			// What stands under an item, a lazy line, code and empty lines do not end the list.
+			["1. one|\n   more\n2. two\nlazy\n\n   - kid\n     5. five\n\n3. three\n   ```\n   4. code\n   ```\n4. four\n\nend", "1. one\n2. |\n   more\n3. two\nlazy\n\n   - kid\n     5. five\n\n4. three\n   ```\n   4. code\n   ```\n5. four\n\nend"],
+			// A list of its own, or one whose numbers go another way, is left as it is.
+			["1. one|\n1. two\n1. three", "1. one\n2. |\n1. two\n1. three"],
+			["1. one|\n2. two\n7. seven\n8. eight", "1. one\n2. |\n3. two\n7. seven\n8. eight"],
+			["1. one|\n2) two", "1. one\n2. |\n2) two"],
+			["1. one|\n\nwords\n\n2. two", "1. one\n2. |\n\nwords\n\n2. two"],
+			["1. one|\n## Head\n2. two", "1. one\n2. |\n## Head\n2. two"],
+			["1. one\n   1. in|\n   2. ner\n2. two", "1. one\n   1. in\n   2. |\n   3. ner\n2. two"],
+			// Under a longer number what belongs to it goes in as far.
+			["8. eight|\n9. nine\n   - kid\n     deep\n10. ten\n    - kid", "8. eight\n9. |\n10. nine\n    - kid\n      deep\n11. ten\n    - kid"],
+			// An empty item ends the list, and Enter twice leaves the numbers as they were.
+			["1. one\n2. |\n3. two\n4. three", "1. one\n|\n2. two\n3. three"],
+			// Several cursors, also two in one item, and in a list and the one within it.
+			["1. one|\n2. two|\n3. three\n\n- a|", "1. one\n2. |\n3. two\n4. |\n5. three\n\n- a\n- |"],
+			["1. o|n|e\n2. two", "1. o\n2. |n\n3. |e\n4. two"],
+			["1. one|\n   1. in|\n   2. ner\n2. two", "1. one\n2. |\n   1. in\n   2. |\n   3. ner\n3. two"],
+			["9. nine|\n10. ten|\n11. more", "9. nine\n10. |\n11. ten\n12. |\n13. more"],
+		] as const)
+			expect(enter(before)).toBe(after);
 	});
 
 	test("Enter after a fence that nothing closes opens a line in it and closes it under that, as Obsidian does", () => {

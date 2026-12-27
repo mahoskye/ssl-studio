@@ -19,15 +19,24 @@ export type TextEditResult = {
 	selTo: number;
 };
 
+/** What stands from `from` to `to` in a text is replaced. */
+export type TextChange = { from: number; to: number; insert: string };
+
 /**
  * An edit for each cursor or selection, in the order of the text, and where they are after all of them: both views ask
- * here. Two that come to the same edit make it once, and one that reaches into another's makes none of its own.
+ * here. Two that come to the same edit make it once, and one that reaches into another's makes none of its own. `also`
+ * is what changes with them elsewhere.
  */
-export function editEach(places: readonly { from: number; to: number }[], compute: (from: number, to: number) => TextEditResult): { edits: TextEditResult[]; chosen: { from: number; to: number }[] } {
+export function editEach(
+	places: readonly { from: number; to: number }[],
+	compute: (from: number, to: number) => TextEditResult,
+	also: readonly TextChange[] = [],
+): { edits: TextEditResult[]; chosen: { from: number; to: number }[] } {
 	const edits: TextEditResult[] = [];
+	const all: { from: number; to: number; insert?: string }[] = [...places, ...also].sort((a, b) => a.from - b.from);
 	/** What each place asks for, and which of the edits that is; -1 where it has none. */
-	const of = places.map(({ from, to }) => {
-		const [edit, last] = [compute(from, to), edits.at(-1)];
+	const of = all.map(({ from, to, insert }) => {
+		const [edit, last] = [insert === undefined ? compute(from, to) : { changeFrom: from, changeTo: to, insert, selFrom: from, selTo: from }, edits.at(-1)];
 		if (last && edit.changeFrom === last.changeFrom && edit.changeTo === last.changeTo) return { edit, at: edits.length - 1 };
 		if (last && edit.changeFrom < last.changeTo) return { edit, at: -1 };
 		return { edit, at: edits.push(edit) - 1 };
@@ -38,8 +47,9 @@ export function editEach(places: readonly { from: number; to: number }[], comput
 		const [before, inside] = [next < 0 ? edits.length : next, next >= 0 && edits[next]!.changeFrom < at ? edits[next]! : null];
 		return inside ? inside.changeFrom + moved(before) + inside.insert.length : at + moved(before);
 	};
-	const chosen = places.map(({ from, to }, i) => {
+	const chosen = all.flatMap(({ from, to, insert }, i) => {
 		const { edit, at } = of[i]!;
+		if (insert !== undefined) return [];
 		return at < 0 ? { from: through(from), to: through(to) } : { from: edit.selFrom + moved(at), to: edit.selTo + moved(at) };
 	});
 	return { edits, chosen };
@@ -343,6 +353,39 @@ export function smartListIndent(line: string, direction: "indent" | "outdent", i
 	if (spaces === 0) return { text: line, delta: 0 };
 	const remove = Math.min(spaces, indent.length);
 	return { text: `${quotePrefix}${rest.slice(remove)}`, delta: -remove };
+}
+
+/**
+ * Tab and Shift+Tab in the text of a callout: the items of a list among the lines that are chosen go in or out, or all of
+ * these lines where none is one. What is chosen, or the caret, goes with its line. Null when nothing is to be moved.
+ */
+export function indentLines(text: string, from: number, to: number, direction: "indent" | "outdent"): { text: string; from: number; to: number } | null {
+	const fences = fenced(text);
+	let at = 0;
+	const lines = text.split("\n").map((line) => {
+		const start = at;
+		at += line.length + 1;
+		const chosen = start + line.length >= from && (start < to || start <= from) && !fences.some(([a, b]) => start >= a && start < b);
+		return { line, start, chosen, item: chosen ? smartListIndent(line, direction) : null };
+	});
+	const list = lines.some(({ item }) => item);
+	const all = from < to;
+	const news = lines.map(({ line, chosen, item }) => {
+		if (item) return item.text;
+		if (!chosen || list || (all && !line.trim())) return line;
+		return direction === "indent" ? `  ${line}` : line.replace(/^(?: {1,2}|\t)/, "");
+	});
+	const now = news.join("\n");
+	if (now === text) return null;
+	const place = (place: number) => {
+		let before = 0;
+		for (const [i, { line, start }] of lines.entries()) {
+			if (place <= start + line.length) return Math.max(before, before + place - start + news[i]!.length - line.length);
+			before += news[i]!.length + 1;
+		}
+		return now.length;
+	};
+	return { text: now, from: place(from), to: place(to) };
 }
 
 /**

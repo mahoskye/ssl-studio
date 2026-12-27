@@ -4,7 +4,7 @@
 import { fenced } from "./catalog";
 import { withoutItemMark } from "./codeTokens";
 import { codeLineInQuote, findMarkdownCodeFences } from "./fencedFormat";
-import { blockquoteEnter, type TextEditResult } from "./markdownEdit";
+import { blockquoteEnter, type TextChange, type TextEditResult } from "./markdownEdit";
 import { listEnter } from "./markdownText";
 
 /** The edit for Enter at `at`. `null` where it is no more than the end of a line. */
@@ -44,14 +44,87 @@ export function markdownEnter(text: string, at: number, eol = "\n"): TextEditRes
 	return put(at, at + /^[ \t]*/.exec(line.slice(col))![0].length, `${eol}${next.start}`);
 }
 
-/** The same for each of several cursors. `null` where Enter is no more than the end of a line for any of them. */
-export function markdownEnters(text: string, ats: readonly number[], eol = "\n"): ((at: number) => TextEditResult) | null {
+/** An item of a numbered list: what leads it, its number and sign, and the blanks after. */
+const NUMBERED = /^((?:[ \t]*>)*[ \t]*)(\d{1,9})([.)])(?=[ \t]|$)([ \t]*)/;
+
+/**
+ * The numbers of the items below those that Enter begins or ends in a numbered list, as far as they go on one by one: as
+ * in Obsidian. The live view draws them as they are written, and a step in the middle made it 1, 2, 2. A list whose
+ * items all have the same number keeps them. What stands under an item goes in with a longer number: under "10." three
+ * blanks are not enough. `ats` are the cursors, and `more` is how many items came in above each.
+ */
+export function numbersBelow(text: string, ats: readonly number[]): { changes: TextChange[]; more: Map<number, number> } {
+	const [changes, more]: [TextChange[], Map<number, number>] = [[], new Map()];
+	const fences = fenced(text);
+	let at = 0;
+	const lines = text.split("\n").map((line) => {
+		const from = at;
+		at += line.length + 1;
+		return { from, line: line.replace(/\r$/, ""), inCode: fences.some(([start, end]) => from > start && from <= end) };
+	});
+	/** The cursors that begin an item at a line, or end the one with no words that stands there. */
+	const here = (i: number) =>
+		ats.flatMap((at) => {
+			const { from, line } = lines[i]!;
+			const next = at >= from && at <= from + line.length ? listEnter(line, at - from) : null;
+			return next && ("keep" in next || NUMBERED.test(next.start)) ? [{ at, ends: "keep" in next }] : [];
+		});
+	const seen = new Set<number>();
+	for (let first = 0; first < lines.length; first++) {
+		const item = !seen.has(first) && !lines[first]!.inCode ? NUMBERED.exec(lines[first]!.line) : null;
+		if (!item || !here(first).length) continue;
+		const [, lead = "", , sign] = item;
+		let [shift, before, blank, under, wider] = [0, Number(item[2]) - 1, false, 0, 0];
+		/** Whether what stands under the item goes in: all of it does, or nothing. */
+		let inward: boolean | null = null;
+		for (let i = first; i < lines.length; i++) {
+			const { from, line, inCode } = lines[i]!;
+			if (/^[\s>]*$/.test(line)) {
+				blank ||= !inCode;
+				continue;
+			}
+			const next = inCode ? null : NUMBERED.exec(line);
+			if (next?.[1] !== lead) {
+				// What stands under an item is part of it, and so is a line right behind its words.
+				const rest = line.startsWith(lead) ? line.slice(lead.length) : null;
+				const blanks = /^ */.exec(rest ?? "")![0].length;
+				if (blanks >= under) inward ??= blanks < under + wider;
+				if (blanks >= under && inward) changes.push({ from: from + lead.length, to: from + lead.length, insert: " ".repeat(wider) });
+				if (inCode || (rest !== null && (/^[ \t]/.test(rest) || (!blank && !/^(?:[-*+#>|]|\d+[.)]|`{3}|~{3})/.test(rest))))) continue;
+				break;
+			}
+			const number = Number(next[2]);
+			if (next[3] !== sign || number !== before + 1) break;
+			const now = String(number + shift);
+			[before, blank, under, wider, inward] = [number, false, next[0].length - lead.length, now.length - next[2]!.length, null];
+			seen.add(i);
+			if (shift) changes.push({ from: from + lead.length, to: from + lead.length + next[2]!.length, insert: now });
+			for (const { at, ends } of here(i)) more.set(at, shift), (shift += ends ? -1 : 1);
+		}
+	}
+	return { changes, more };
+}
+
+/**
+ * The same for each cursor, and the numbers that change below them. `null` where Enter is no more than the end of a line
+ * for any of them.
+ */
+export function markdownEnters(text: string, ats: readonly number[], eol = "\n"): { edit: (at: number) => TextEditResult; also: TextChange[] } | null {
 	const edits = new Map(ats.map((at) => [at, markdownEnter(text, at, eol)]));
 	if ([...edits.values()].every((edit) => !edit)) return null;
-	return (at) => {
+	const { changes, more } = numbersBelow(text, ats);
+	for (const [at, shift] of more) {
+		const [edit, item] = [edits.get(at), NUMBERED.exec(edits.get(at)?.insert.slice(eol.length) ?? "")];
+		if (!edit || !item || !shift) continue;
+		const number = String(Number(item[2]) + shift);
+		const longer = number.length - item[2]!.length;
+		edits.set(at, { ...edit, insert: `${eol}${item[1]}${number}${edit.insert.slice(eol.length + item[1]!.length + item[2]!.length)}`, selFrom: edit.selFrom + longer, selTo: edit.selTo + longer });
+	}
+	const edit = (at: number) => {
 		const insert = `${eol}${/^[ \t]*/.exec(text.slice(at && text.lastIndexOf("\n", at - 1) + 1, at))![0]}`;
 		return edits.get(at) ?? { changeFrom: at, changeTo: at, insert, selFrom: at + insert.length, selTo: at + insert.length };
 	};
+	return { edit, also: changes };
 }
 
 /**

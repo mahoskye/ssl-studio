@@ -14,7 +14,7 @@ import { pickLanguageMode } from "./editor/languagePicker";
 import { displayEditorKey, editorKeysOf, editorTakesKey, liveTakesKey, markdownKeysNow } from "./editor/editorKeys";
 import { installEditorEnterGuard } from "./editor/enterGuard";
 import { editorCommandLabel, isEditorCommand, LIVE_EDITOR_COMMANDS, sentenceCase } from "../shared/editorKeymap";
-import { activeLiveEditor, isInMarkdownTextEditor, markdownBoxTakes, saveMarkdownSyncAnchor, whyNotFromABox } from "./editor/liveBridge";
+import { activeLiveEditor, isInMarkdownTextEditor, markdownBoxTakes, placeInSource, saveMarkdownSyncAnchor, whyNotFromABox } from "./editor/liveBridge";
 import { linkWritten } from "../shared/docLinks";
 import { folderParts } from "../shared/docSections";
 import { canFormatNonSsl } from "../shared/format";
@@ -364,15 +364,7 @@ function toggleMarkdownMode() {
 	const next = currentMode === "read" ? (cur.settings.livePreview === false ? "source" : "live") : "read";
 	if (currentMode === "source" && next !== "source") {
 		const editor = activeEditor();
-		if (editor?.getModel()) {
-			const pos = editor.getPosition();
-			const topLine = editor.getVisibleRanges()[0]?.startLineNumber ?? pos?.lineNumber ?? 1;
-			saveMarkdownSyncAnchor(g, path, {
-				line: pos?.lineNumber ?? 1,
-				column: pos?.column ?? 1,
-				topLine,
-			});
-		}
+		if (editor?.getModel()) saveMarkdownSyncAnchor(g, path, placeInSource(editor));
 	}
 	setMarkdownMode(path, next, g);
 	if (next !== "read") queueMicrotask(focusEditor);

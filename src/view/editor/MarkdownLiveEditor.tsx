@@ -2,7 +2,7 @@
 // Synced 1:1 with the open document's Monaco ITextModel (ADR 0002: plain text stays the single
 // source of truth for saves, undo across views, Git, Search, Diagnostics, Agent, and Document Outline).
 import { appMade } from "./appMade";
-import { fromOutside, inTheTextField, keptDrawnField, searchBegunField } from "./cmBoxState";
+import { boxState, byUndo, fromOutside } from "./cmBoxState";
 import { alongWithTheBox } from "./cmFollowBoxes";
 import { history } from "@codemirror/commands";
 import { foldAll as cmFoldAll, foldEffect, foldedRanges, unfoldAll as cmUnfoldAll } from "@codemirror/language";
@@ -35,6 +35,7 @@ import { noteCursor } from "../navigation";
 import {
 	activeMarkdownTab,
 	computeMinimalTextChange,
+	cursorAfter,
 	placeAfter,
 	textChanges,
 	formatCompactHeaderMeta,
@@ -104,7 +105,7 @@ import {
 	type HoverTarget,
 	type ImageLightboxInfo,
 } from "./cmLivePlugin";
-import { applyMarkdownFormatToTextarea, focusLiveWidgetAt, guardRenderedLinks, pressBecomes, undoChangeOf, type MermaidLightboxInfo } from "./cmLiveShared";
+import { applyMarkdownFormatToTextarea, focusLiveWidgetAt, guardRenderedLinks, inSight, intoSight, pressBecomes, undoChangeOf, type MermaidLightboxInfo } from "./cmLiveShared";
 import { copyMermaidAsPng, mermaidFit, mermaidLivePreviewTheme, renderMermaidSvgForExport } from "./cmMermaid";
 import { cmMarkdownHighlight, cmStudioTheme } from "./cmTheme";
 import { buildFootnoteHoverPreview, buildHoverPreview, type HoverPreviewData } from "./hoverPreview";
@@ -1431,10 +1432,13 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		}
 		const head = cmView.state.selection.main.head;
 		const ln = cmView.state.doc.lineAt(head);
+		const cursor = cmView.coordsAtPos(head);
 		saveMarkdownSyncAnchor(props.group, props.path, {
 			line: ln.number,
 			column: head - ln.from + 1,
 			topLine,
+			seen: Boolean(hostEl && cursor && inSight(hostEl, cursor)),
+			live: true,
 		});
 	};
 
@@ -1547,8 +1551,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				scrollIntoView: true,
 				userEvent: "input",
 			});
-			if (!focusLiveWidgetAt(view, pos)) {
-				requestAnimationFrame(() => focusLiveWidgetAt(view, pos));
+			// Right under a table or a callout it was put a line further down.
+			const at = view.state.selection.main.head;
+			if (!focusLiveWidgetAt(view, at)) {
+				requestAnimationFrame(() => focusLiveWidgetAt(view, at));
 			}
 			queueMicrotask(() => updateTableHud(view));
 			return true;
@@ -1569,7 +1575,9 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		const saved = savedLiveViews.get(`${props.group}:${props.path}`);
 		// The first time since the folder was opened: where it was left the last time.
 		const left = saved ? undefined : rememberedPlace(props.path);
-		const syncAnchor = takeMarkdownSyncAnchor(props.group, props.path) ?? (left && { line: left.line, column: left.column, topLine: left.top });
+		const anchor = takeMarkdownSyncAnchor(props.group, props.path);
+		// Where this view left it itself, it knows the place to the dot.
+		const syncAnchor = (saved && anchor?.live ? null : anchor) ?? (left && { line: left.line, column: left.column, topLine: left.top });
 		const fm = frontMatter(initial);
 		const initialLines = initial.split("\n");
 		const lineColOffset = (lineNum: number, colNum: number): number => {
@@ -1648,9 +1656,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				cmStudioTheme,
 				cmMarkdownHighlight,
 				rawEditBlockField,
-				searchBegunField,
-				keptDrawnField,
-				inTheTextField,
+				boxState,
 				gitMarksField,
 				liveCallbacksFacet.of({
 					filePath: () => props.path,
@@ -1809,16 +1815,21 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 						hostEl.scrollTop = Math.max(0, (cmMountEl?.offsetTop ?? 0) + block.top);
 					}
 					lastTopLine = syncAnchor.topLine;
+					// A drawn block is one line for that, however long it is: the cursor in it was far below.
+					if ("seen" in syncAnchor && syncAnchor.seen) intoSight(hostEl, cmView.coordsAtPos(headPos));
 				} else {
 					cmView.dispatch({ effects: EditorView.scrollIntoView(headPos, { y: "center" }) });
 				}
 				updateOutlineScrollspy();
 			});
 		} else if (saved && hostEl) {
-			queueMicrotask(() => {
+			const there = () => {
 				if (hostEl) hostEl.scrollTop = saved.scrollTop;
 				updateOutlineScrollspy();
-			});
+			};
+			queueMicrotask(there);
+			// The box that is opened in the meantime brings the page to itself.
+			requestAnimationFrame(there);
 		} else {
 			queueMicrotask(updateOutlineScrollspy);
 		}
@@ -1866,9 +1877,9 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				// The cursor stays with the text it stands in, not at its number: a shorter status above moved it into the title.
 				cmView.dispatch({
 					changes: changes.map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })),
-					selection: applyingHistory ? cursors!.now() ?? EditorSelection.cursor(placeAfter(last.start, changes) + last.insert.length) : EditorSelection.range(placeAfter(main.anchor, changes), placeAfter(main.head, changes)),
+					selection: applyingHistory ? cursors!.now() ?? EditorSelection.cursor(placeAfter(last.start, changes) + last.insert.length) : EditorSelection.range(cursorAfter(main.anchor, changes, cur), cursorAfter(main.head, changes, cur)),
 					scrollIntoView: applyingHistory,
-					annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false), ...(applyingHistory ? [] : [fromOutside.of(true)])],
+					annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false), (applyingHistory ? byUndo : fromOutside).of(true)],
 				});
 			} finally {
 				syncingFromModel = false;

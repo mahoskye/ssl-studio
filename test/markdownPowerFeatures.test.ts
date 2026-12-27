@@ -418,7 +418,9 @@ describe("the place in the Markdown that a click on what is drawn is for", () =>
 			return `${now.slice(0, place)}|${now.slice(place)}`;
 		};
 		expect([after("one t|wo", "zero one two"), after("one t|wo", "one two three"), after("one t|wo", "one two")]).toEqual(["zero one t|wo", "one t|wo three", "one t|wo"]);
-		expect([after("a b|c d", "a xyz d"), after("abc|", "abcabc"), after("|abc", "")]).toEqual(["a xyz| d", "abcabc|", "|"]);
+		expect([after("a b|c d", "a xyz d"), after("abc|", "abcabc"), after("|abc", "")]).toEqual(["a xyz| d", "abc|abc", "|"]);
+		// With its word, where both sides of it are written again; and in no word that only ends alike.
+		expect([after("red| wine", "a dark red one"), after("the re|d", "a dark red wine"), after("dark wine|", "blue"), after("red red|", "no red red, red")]).toEqual(["a dark red| one", "a dark re|d wine", "blue|", "no red red, red|"]);
 	});
 	test("begins in a line behind the marks of a quote, a list, a task and a heading", () => {
 		for (const line of ["|words", "- |next", "  12) |next", "- [ ] |next", "> |more", ">|", "> > - |more", ">|more", "## |Head", "  |more", "|#tag", "|-dash", "|"]) expect(`${line.replace("|", "").slice(0, behindMarks(line.replace("|", "")))}|`).toBe(line.slice(0, line.indexOf("|") + 1));
@@ -478,22 +480,33 @@ describe("the lists of the Source view, as letters come", () => {
 		const [languages, editors] = [monaco.languages as any, monaco.editor as any];
 		const had = [languages.registerCompletionItemProvider, editors.getEditors];
 		let lists: any;
+		let another = () => {};
 		languages.registerCompletionItemProvider = (_language: string, given: any) => ((lists = given), { dispose() {} });
 		registerMarkdownLinks();
+		// The editor is for every file that is opened in it.
+		const [set, other]: [unknown[], unknown[]] = [[], []];
+		let shown: unknown = null;
+		const editor = { getModel: () => shown, updateOptions: (options: any) => void set.push(options.suggest.selectionMode), onDidChangeModel: (hear: () => void) => ((another = hear), { dispose: () => void (another = () => {}) }) };
+		editors.getEditors = () => [editor, { getModel: () => ({}), updateOptions: (options: unknown) => void other.push(options) }];
 		const marks = async (text: string) => {
 			const lines = text.split("\n");
-			const model = { getValue: () => text, getLineContent: (n: number) => lines[n - 1]!, getOffsetAt: () => text.length };
-			const [set, other]: [unknown[], unknown[]] = [[], []];
-			editors.getEditors = () => [{ getModel: () => model, updateOptions: (options: unknown) => void set.push(options) }, { getModel: () => ({}), updateOptions: (options: unknown) => void other.push(options) }];
+			const model = (shown = { getValue: () => text, getLineContent: (n: number) => lines[n - 1]!, getOffsetAt: () => text.length });
 			const { suggestions } = await lists.provideCompletionItems(model, { lineNumber: lines.length, column: lines.at(-1)!.length + 1 });
 			expect(other).toEqual([]);
-			return [suggestions.length > 0, ...set.map((each: any) => each.suggest.selectionMode)];
+			return [suggestions.length > 0, ...set.splice(0)];
 		};
 		try {
 			expect(await marks("words\n\n```js")).toEqual([true, "never"]);
+			expect(await marks("words\n\n```jsx")).toEqual([true]);
 			expect(await marks("> [!no")).toEqual([true, "always"]);
 			// The marks that close a block open no list, and what comes next has its first word marked again.
-			expect(await marks("```js\ncode\n```")).toEqual([false, "always"]);
+			expect([await marks("```js"), await marks("```js\ncode\n```")]).toEqual([[true, "never"], [false, "always"]]);
+			// Another file is shown in it, which may be code: there Enter takes the first word.
+			await marks("```js");
+			another();
+			expect(set.splice(0)).toEqual(["always"]);
+			another();
+			expect(set).toEqual([]);
 		} finally {
 			[languages.registerCompletionItemProvider, editors.getEditors] = had;
 		}

@@ -18,7 +18,7 @@ import { extractTags } from "../src/shared/tags";
 import { importLeftOver, isTicketExport, ticketsFromTable } from "../src/shared/ticketImport";
 import { parseCsv } from "../src/shared/csv";
 import { commonestTickets, ticketsForFile, ticketsNotOver, ticketsToOffer, workLinkOf } from "../src/shared/workContext";
-import { computeMinimalTextChange, placeAfter, textChanges } from "../src/view/panels/markdownBridge";
+import { computeMinimalTextChange, cursorAfter, placeAfter, textChanges } from "../src/view/panels/markdownBridge";
 import { workList } from "../src/shared/workList";
 import { questionParts } from "../src/view/agent/feed";
 import { listener } from "../src/view/agent/listener";
@@ -395,6 +395,18 @@ describe("the cursor, when something else changes the document", () => {
 		expect(after.slice(placeAfter(before.indexOf("# Title"), [change]))).toBe("# Title\n");
 		expect(placeAfter(2, [change])).toBe(2);
 		expect(placeAfter(before.length, [change])).toBe(after.length);
+	});
+	test("is with its word when it is a cursor and others write the text on both sides of it again", () => {
+		const after = (was: string, now: string) => {
+			const [text, at] = [was.replace("|", ""), was.indexOf("|")];
+			const place = cursorAfter(at, textChanges(text, now), text);
+			return `${now.slice(0, place)}|${now.slice(place)}`;
+		};
+		expect([after("one redQ|", "one a dark redQ wine"), after("a re|d day", "one red evening")]).toEqual(["one a dark redQ| wine", "one re|d evening"]);
+		// Where the word is there no more, it keeps its place as far as the text goes.
+		expect([after("a re|d day", "one blue evening"), after("before red|", "it"), after("red |", "blue red ")]).toEqual(["one |blue evening", "it|", "blue red |"]);
+		// Nor is it in a word that only ends as the text did.
+		expect([after("a dark red| wine", "blue"), after("wide re|d house", "wide"), after("a red wi|ne", "blue ine")]).toEqual(["blue|", "wide|", "blue i|ne"]);
 	});
 	test("stays there with a change before it and one after it, and what stands between is not replaced", () => {
 		const text = "due\n\n| A |\n| --- |\n| a |\n\ndue\n\nend";

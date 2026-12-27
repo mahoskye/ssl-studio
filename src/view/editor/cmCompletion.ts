@@ -342,8 +342,11 @@ function applySlashCommand(view: EditorView, cmd: SlashCommandDef, from: number,
 	}
 	const line = view.state.doc.lineAt(from);
 	const beforeOnLine = line.text.slice(0, from - line.from);
-	const lead = spec.block && beforeOnLine.trim() ? "\n\n" : "";
-	const insert = `${lead}${spec.insert}`;
+	const words = (n: number) => n >= 1 && n <= view.state.doc.lines && Boolean(view.state.doc.line(n).text.trim());
+	// A line of its own above and below: under a callout the next paragraph was more of it, and `---` under one made it a heading.
+	const lead = !spec.block ? "" : beforeOnLine.trim() ? "\n\n" : words(line.number - 1) ? "\n" : "";
+	const trail = spec.block && !spec.insert.endsWith("\n") && !line.text.slice(to - line.from).trim() && words(line.number + 1) ? "\n" : "";
+	const insert = `${lead}${spec.insert}${trail}`;
 	const selFrom = from + lead.length + spec.selFrom;
 	const selTo = from + lead.length + spec.selTo;
 	view.dispatch({

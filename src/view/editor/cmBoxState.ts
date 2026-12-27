@@ -1,6 +1,6 @@
 // Which drawn tables and callouts of a document are being written in, and which was left only for a search.
 import { getSearchQuery, searchPanelOpen, setSearchQuery } from "@codemirror/search";
-import { Annotation, StateEffect, StateField, type Transaction } from "@codemirror/state";
+import { Annotation, type Extension, StateEffect, StateField, type Transaction } from "@codemirror/state";
 
 /** Says that a selection was put into a drawn callout or table only to begin a search from it. */
 export const searchBegunHere = StateEffect.define<null>();
@@ -21,6 +21,25 @@ export const inTheTextField = StateField.define<boolean>({
 
 /** Says that a cell or a box of the drawn table or callout that begins there is being written in. */
 export const keepDrawn = StateEffect.define<number>();
+/** Whether the cursor stands where a cell or a box that is written in has it. In the text it is beside the block there. */
+export const inTheBoxField = StateField.define<boolean>({
+	create: () => false,
+	update: (was, tr) => tr.effects.some((effect) => effect.is(keepDrawn)) || (was && !tr.selection),
+});
+/** On what a drawn table or callout writes itself, from its cells and boxes. */
+export const byTheBox = Annotation.define<boolean>();
+/** Says that a drawn block was taken away here, with the keyboard in it. */
+export const blockGone = StateEffect.define<number>();
+/** The place where that was, until something is written or the cursor is moved. */
+export const blockGoneField = StateField.define<number | null>({
+	create: () => null,
+	update(was, tr) {
+		for (const effect of tr.effects) if (effect.is(blockGone)) return effect.value;
+		return tr.docChanged || tr.selection ? null : was;
+	},
+});
+/** On what an undo or a redo changes. */
+export const byUndo = Annotation.define<boolean>();
 /** On a change that was not made in this editor: by the agent, in another pane, on the disk. */
 export const fromOutside = Annotation.define<boolean>();
 
@@ -46,3 +65,6 @@ export const keptDrawnField = StateField.define<readonly number[]>({
 		return kept;
 	},
 });
+
+/** All that an editor with drawn tables and callouts has to know of them. */
+export const boxState: Extension = [searchBegunField, keptDrawnField, inTheTextField, inTheBoxField, blockGoneField];

@@ -48,8 +48,8 @@ import { backend, fileExists, inApp } from "../backend";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { pasteIntoBox } from "../clipboard";
 import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, setState, state as appState, workspaceKey, workspaceResetEpoch } from "../state";
-import { keepDrawn } from "./cmBoxState";
-import { boxesFollowed, goesOnIn, writesFrom, type BoxWidget } from "./cmFollowBoxes";
+import { byTheBox, keepDrawn } from "./cmBoxState";
+import { boxesFollowed, goesOnIn, placeUnder, type BoxWidget } from "./cmFollowBoxes";
 import { createWithText } from "../templater";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
 import {
@@ -62,6 +62,7 @@ import {
 	openedByPress,
 	placeClicked,
 	placeInCard,
+	showBox,
 	pressedAgain,
 	hoverTargetForAnchor,
 	liveCallbacksFacet,
@@ -307,12 +308,12 @@ export class TableWidget extends WidgetType implements BoxWidget {
 		if (was && now && prevRaw !== this.raw && !ctrl.selfDispatching) {
 			if (cell && !ctrl.pendingFocus) {
 				ctrl.movedTo = cellAfterChange(was, now, cell);
-				// Its row or column was deleted elsewhere: what is typed next is for no other cell.
+				// Its row or column is gone. Deleted elsewhere, what is typed next is for no other cell.
 				if (!ctrl.movedTo) {
 					const box = ctrl.activeTextarea;
 					[ctrl.activeCell, ctrl.activeTextarea] = [null, null];
 					box?.remove();
-					view.plugin(boxesFollowed)?.gone(this.from);
+					if (this.outside) view.plugin(boxesFollowed)?.gone(this.from);
 				}
 			}
 			if (ctrl.selectedRange) ctrl.selectedRange = rangeAfterChange(was, now, ctrl.selectedRange);
@@ -330,6 +331,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 		if (prevRead !== this.readMode || prevRaw !== this.raw || prevDocsSig !== this.docsSig || ctrl.pendingFocus) {
 			ctrl.syncAll(moved);
 		}
+		if (cell && prevRaw !== this.raw) view.plugin(boxesFollowed)?.goBack(this);
 		return true;
 	}
 
@@ -527,6 +529,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 				ctrl.view.dispatch({
 					changes: { from: curFrom, to: curTo, insert: edit.text },
 					userEvent: "input.table",
+					annotations: byTheBox.of(true),
 				});
 			} finally {
 				ctrl.selfDispatching = false;
@@ -579,7 +582,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 					changes: { from: at + edit.from, to: at + edit.to, insert: edit.insert },
 					...(caret && { selection: EditorSelection.cursor(at + caret.to), effects: keepDrawn.of(at) }),
 					userEvent: "input.table",
-					annotations: typedAs ? typedInBox.of(typedAs) : [],
+					annotations: [byTheBox.of(true), ...(typedAs ? [typedInBox.of(typedAs)] : [])],
 				});
 			} finally {
 				ctrl.selfDispatching = false;
@@ -610,34 +613,14 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			dispatchEdit(setTableAlignment(latest, 0, col, next), null);
 		};
 
-		const exitToDocument = (position: "above" | "below", createIfEof = true) => {
+		/** To the text above or below. No line is made for it: the first word that is written there makes its own. */
+		const exitToDocument = (position: "above" | "below") => {
 			commitActiveCell();
 			ctrl.closeActiveCell(false);
 			const doc = ctrl.view.state.doc;
-			if (position === "above") {
-				const targetLine = Math.max(1, ctrl.startLine - 1);
-				const ln = doc.line(targetLine);
-				ctrl.view.focus();
-				ctrl.view.dispatch({ selection: EditorSelection.cursor(ln.to), scrollIntoView: true });
-			} else {
-				const endLineNum = doc.lineAt(Math.min(ctrl.to, doc.length)).number;
-				if (endLineNum < doc.lines) {
-					const ln = doc.line(endLineNum + 1);
-					ctrl.view.focus();
-					ctrl.view.dispatch({ selection: EditorSelection.cursor(writesFrom(ctrl.view.state, ln)), scrollIntoView: true });
-				} else if (createIfEof) {
-					const endPos = doc.length;
-					ctrl.view.focus();
-					ctrl.view.dispatch({
-						changes: { from: endPos, to: endPos, insert: "\n\n" },
-						selection: EditorSelection.cursor(endPos + 2),
-						scrollIntoView: true,
-						userEvent: "input",
-					});
-				} else if (document.activeElement instanceof HTMLElement && root.contains(document.activeElement)) {
-					document.activeElement.blur();
-				}
-			}
+			const at = position === "below" ? placeUnder(ctrl.view.state, ctrl.to) : ctrl.startLine > 1 ? doc.line(ctrl.startLine - 1).to : ctrl.from;
+			ctrl.view.focus();
+			ctrl.view.dispatch({ selection: EditorSelection.cursor(at), scrollIntoView: true });
 		};
 
 		const renderCellDisplay = (cellEl: HTMLTableCellElement, rawVal: string) => {
@@ -1134,7 +1117,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 						e.preventDefault();
 						e.stopPropagation();
 						completer.close();
-						exitToDocument("below", false);
+						exitToDocument("below");
 						return;
 					}
 					if (e.key === "Tab") {
@@ -1445,6 +1428,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			const chosen = opts?.to === undefined || rawRow < 0 ? null : chosenInBox(line.text.slice(cell.from, cell.to), pos - line.from - cell.from, opts.to - line.from - cell.from);
 			if (chosen) ctrl.activeTextarea?.setSelectionRange(...chosen);
 			findCellEl(row, col)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+			showBox(root, pos - ctrl.from);
 			return true;
 		};
 
@@ -1473,7 +1457,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			if (!changes.length) return;
 			ctrl.selfDispatching = true;
 			try {
-				ctrl.view.dispatch({ changes, userEvent: "delete.table" });
+				ctrl.view.dispatch({ changes, userEvent: "delete.table", annotations: byTheBox.of(true) });
 			} finally {
 				ctrl.selfDispatching = false;
 			}

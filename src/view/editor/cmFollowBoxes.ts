@@ -4,13 +4,13 @@
 // and what asks for the cursor (Source view, the outline, a citation) is told the place that is written in.
 import { foldedRanges, syntaxTree } from "@codemirror/language";
 import { searchPanelOpen } from "@codemirror/search";
-import { Annotation, EditorSelection, EditorState, type Line, type Transaction } from "@codemirror/state";
+import { Annotation, type ChangeSet, EditorSelection, EditorState, StateEffect, Transaction, type Line } from "@codemirror/state";
 import { EditorView, ViewPlugin, type DecorationSet, type ViewUpdate, type WidgetType } from "@codemirror/view";
 import { whereBlocksWent } from "../../shared/blocksWent";
 import { parseCalloutHeader } from "../../shared/markdownEdit";
 import { behindMarks } from "../../shared/markdownText";
 import { BlockBox } from "./cmBlockBox";
-import { fromOutside, inTheTextField, keepDrawn } from "./cmBoxState";
+import { blockGone, blockGoneField, byTheBox, byUndo, fromOutside, inTheBoxField, keepDrawn } from "./cmBoxState";
 import { CARDS } from "./liveBridge";
 import { focusLiveWidgetAt, readOnlyModeFacet, setRawEditBlockEffect, type CalloutWidgetHost, type TableWidgetHost } from "./cmLiveShared";
 
@@ -31,6 +31,8 @@ type Card = TableWidgetHost | CalloutWidgetHost;
 /** Where a block stands after a change, `null` when it is gone or shown as text, and the place in the text it left. */
 type Went = { to: number | null; leftAt: number };
 
+/** Asks for the box at this place to be opened, with its caret there. */
+export const openBox = StateEffect.define<number>();
 /** Says that the cursor was moved to where the open box stands in the text. */
 export const alongWithTheBox = Annotation.define<boolean>();
 
@@ -53,6 +55,21 @@ const heightOf = ({ card, from, height }: BoxWidget) => (card?.isConnected && ca
 const wentTo = new WeakMap<EditorState, Map<Kind, Map<number, Went>>>();
 
 /**
+ * Whether what was changed of a block lies within it. The one that stands there is the same then, however little it says:
+ * there is nothing to guess about what was written here. Of what others wrote it is asked last: two blocks that changed
+ * places are each changed within. What was put in right before one or behind it may be a block of its own.
+ */
+function staysItself(tr: Transaction, { from, to }: BoxWidget): boolean {
+	const outside = tr.annotation(fromOutside);
+	let within = true;
+	tr.changes.iterChanges((start, end) => {
+		if (end < from || start > to) return;
+		within &&= start >= from && end <= to && !(start === end && (outside || !tr.annotation(byTheBox)) && (start === from || start === to));
+	});
+	return within;
+}
+
+/**
  * Finds out where the drawn tables and callouts went with a change. Without it the first one of a kind on the page was
  * given the element of the first one before: a table that the agent put in above took the box that was written in, and
  * the next letters with it.
@@ -69,11 +86,12 @@ export function followBoxes(before: DecorationSet, after: DecorationSet, tr: Tra
 			went.get(was.from)!.to = now.from;
 			free.delete(now.from);
 		};
+		const there = ({ from }: BoxWidget) => free.get(tr.changes.mapPos(from, 1)) ?? free.get(tr.changes.mapPos(from, -1));
 		const changed: BoxWidget[] = [];
 		for (const was of all.filter((each) => each.constructor === kind)) {
 			const leftAt = tr.changes.mapPos(was.from, 1);
 			went.set(was.from, { to: null, leftAt });
-			const same = tr.changes.touchesRange(was.from, was.to) ? undefined : free.get(leftAt);
+			const same = !tr.changes.touchesRange(was.from, was.to) || (!tr.annotation(fromOutside) && staysItself(tr, was)) ? there(was) : undefined;
 			if (same) pair(was, same);
 			else changed.push(was);
 		}
@@ -84,6 +102,10 @@ export function followBoxes(before: DecorationSet, after: DecorationSet, tr: Tra
 				rest.map((each) => tr.newDoc.sliceString(each.from, each.to)),
 				(was, now) => rest[now]!.from >= tr.changes.mapPos(changed[was]!.from, -1) && rest[now]!.from <= tr.changes.mapPos(changed[was]!.from, 1),
 			).forEach((to, i) => to !== null && pair(changed[i]!, rest[to]!));
+		for (const was of changed) {
+			const same = went.get(was.from)!.to === null && staysItself(tr, was) ? there(was) : undefined;
+			if (same) pair(was, same);
+		}
 		byKind.set(kind, went);
 	}
 	wentTo.set(tr.state, byKind);
@@ -108,27 +130,133 @@ const inABox = (state: EditorState, at: number, where: "in" | "begin" | "end" = 
 /** The drawn table or callout that the line at this place is part of. */
 export const boxOver = (state: EditorState, at: number) => boxAt(state, at, (from, to) => from <= at && at <= to);
 
+/** The drawn table or callout that begins or ends at this place. */
+const boxBeside = (state: EditorState, at: number) => boxAt(state, at, (from, to) => at === from || at === to);
+
+/** The drawn table or callout that the text's own cursor stands right before or right behind. */
+export function besideTheCursor(state: EditorState): { from: number; to: number } | null {
+	const { main, ranges } = state.selection;
+	return ranges.length === 1 && main.empty && !state.field(inTheBoxField, false) ? boxBeside(state, main.head) : null;
+}
+
 /** Where one goes on writing in a line that a table or a callout is left for: behind its marks, but not into another block. */
-export const writesFrom = (state: EditorState, line: Line): number => (inABox(state, line.from, "begin") ? line.from : line.from + behindMarks(line.text));
+const writesFrom = (state: EditorState, line: Line): number => (inABox(state, line.from, "begin") ? line.from : line.from + behindMarks(line.text));
 
 /**
- * What is written or pasted into the empty line right under a drawn table or callout comes one line further down. For
- * Markdown it was one more row there, or more of the callout: with the first letter the table was plain text again.
- * One who goes on with it by hand, with a bar or a quote's mark, does so.
+ * Where the cursor goes from a table or a callout to the text under it: into the next line. At the end of the document,
+ * and before the marks that open a block of code, it stays right behind the block: what is written there is a paragraph
+ * of its own (`apartFromTheBox`).
+ */
+export function placeUnder(state: EditorState, to: number): number {
+	const { number } = state.doc.lineAt(Math.min(to, state.doc.length));
+	const next = number < state.doc.lines ? state.doc.line(number + 1) : null;
+	return !next || /^[\s>]*(?:`{3,}|~{3,})/.test(next.text) ? Math.min(to, state.doc.length) : writesFrom(state, next);
+}
+
+/**
+ * What is needed before and after words at this place so that they are a paragraph of their own: beside a drawn table or
+ * callout, in the empty line right under one, and where one was taken away with the keyboard in it. For Markdown they
+ * were one more row there, or more of the callout, or they went on with the paragraph next to them.
+ */
+function roomAt(state: EditorState, at: number): { from: number; before: string; after: string; under: { from: number; to: number } | null } | null {
+	const { doc } = state;
+	const line = doc.lineAt(at);
+	const bare = (n: number) => n < 1 || n > doc.lines || /^[\s>]*$/.test(doc.line(n).text);
+	const box = boxBeside(state, at);
+	if (box) {
+		// The marks of the quotes it is in, without a callout's own.
+		const first = doc.lineAt(box.from).text;
+		const marks = (/^([\s>]*?)>[ \t]?\[!/.exec(first) ?? /^([\s>]*)/.exec(first)!)[1]!;
+		const blank = marks.trimEnd();
+		if (at === box.to) return { from: at, before: `\n${blank}\n${marks}`, after: bare(line.number + 1) ? "" : `\n${blank}`, under: null };
+		return { from: at, before: `${bare(line.number - 1) ? "" : `${blank}\n`}${marks}`, after: `\n${blank}\n`, under: null };
+	}
+	const under = line.number > 1 && bare(line.number) ? boxAt(state, line.from - 1, (_from, to) => to === line.from - 1) : null;
+	if (under) {
+		const blank = line.text.trimEnd();
+		return { from: line.from, before: `${blank}\n`, after: bare(line.number + 1) ? "" : `\n${blank}`, under };
+	}
+	if (state.field(blockGoneField, false) !== at) return null;
+	return {
+		from: at,
+		before: at > line.from ? "\n\n" : bare(line.number - 1) ? "" : "\n",
+		after: at < line.to ? "\n\n" : bare(line.number + 1) ? "" : "\n",
+		under: null,
+	};
+}
+
+/** What puts words of their own into the text: by hand, and by the commands that insert something. */
+const PUTS_IN = /^(?:input(?:\.(?:type|paste|drop|complete|table|footnote|callout|image))?|move\.drop)$/;
+/** Those that only the text itself has, whatever the box had last. */
+const FROM_THE_TEXT = /\.(?:type|paste|drop|complete)$/;
+
+/** That room, without the lines that the words bring along. */
+const unless = (room: string, words: string) => (/^\n[ \t>]*\n/.test(words) ? "" : words.startsWith("\n") ? room.slice(0, Math.max(0, room.lastIndexOf("\n"))) : room);
+
+/**
+ * Gives the words that are written, pasted, dropped or put in by a command beside a drawn table or callout the room they
+ * need. One who goes on with it by hand, with a bar or a quote's mark, does so, and sees it as text until the cursor
+ * leaves it. Words that are being composed have their room before they begin (`roomToCompose`): taken from under the
+ * keyboard's own window, the place would be lost.
  */
 export const apartFromTheBox = EditorState.transactionFilter.of((tr) => {
-	// Words that are being composed stay where they are: the place would be taken from under the keyboard's own window.
-	if (!tr.docChanged || !tr.isUserEvent("input") || tr.isUserEvent("input.type.compose")) return tr;
-	let [changes, at, first] = [0, 0, ""];
-	tr.changes.iterChanges((from, to, _from, _to, now) => {
-		changes++;
-		[at, first] = [from, from === to ? now.line(1).text.trim() : ""];
+	const event = tr.annotation(Transaction.userEvent) ?? "";
+	const { startState: state, changes } = tr;
+	if (!tr.docChanged || !PUTS_IN.test(event) || tr.annotation(byTheBox) || (state.field(inTheBoxField, false) && !FROM_THE_TEXT.test(event))) return tr;
+	const room: { from: number; insert: string }[] = [];
+	let byHand: { from: number; to: number } | null = null;
+	changes.iterChanges((from, to, start, end, now) => {
+		const words = now.toString();
+		const need = from === to && words.trim() ? roomAt(state, from) : null;
+		if (!need) return;
+		const { number, text } = state.doc.lineAt(from);
+		if (need.under && tr.isUserEvent("input.type") && (/^\s*>/.test(words) || (/^\s*\|/.test(words) && state.doc.line(number - 1).text.includes("|")))) {
+			byHand = { from: changes.mapPos(need.under.from, -1), to: end };
+			return;
+		}
+		const before = need.under ? need.before : unless(need.before, words);
+		if (before) room.push({ from: changes.mapPos(need.from, -1), insert: before });
+		if (need.under && text.endsWith(">")) room.push({ from: start, insert: " " });
+		const after = words.endsWith("\n") ? need.after.slice(1) : need.after;
+		if (after) room.push({ from: end, insert: after });
 	});
-	const { doc } = tr.startState;
-	const line = doc.lineAt(at);
-	if (changes !== 1 || !first || line.number === 1 || !/^[\s>]*$/.test(line.text) || !inABox(tr.startState, line.from - 1, "end")) return tr;
-	if (first.startsWith(">") || (first.includes("|") && doc.line(line.number - 1).text.includes("|"))) return tr;
-	return [tr, { changes: { from: line.from, insert: `${line.text.trimEnd()}\n` }, sequential: true }];
+	if (byHand) return [tr, { effects: setRawEditBlockEffect.of(byHand), sequential: true }];
+	return room.length ? [tr, { changes: room, sequential: true }] : tr;
+});
+
+/**
+ * Writing beside a drawn block. The browser has no place for a letter there, and put it into the line above: it goes to
+ * where the cursor is. And the room for a word that is composed, with an input method or a dead key, is made as it begins.
+ */
+export const writesBeside = EditorView.domEventHandlers({
+	beforeinput: (e, view) => {
+		const { state } = view;
+		if (e.inputType !== "insertText" || !e.data || e.isComposing || state.readOnly || !view.hasFocus || !state.selection.main.empty || !boxBeside(state, state.selection.main.head)) return false;
+		view.dispatch(state.replaceSelection(e.data), { userEvent: "input.type", scrollIntoView: true });
+		return true;
+	},
+	compositionstart: (_e, view) => {
+		const { main, ranges } = view.state.selection;
+		const need = ranges.length === 1 && main.empty && !view.state.readOnly ? roomAt(view.state, main.head) : null;
+		if (!need) return false;
+		const blank = need.under && view.state.doc.lineAt(main.head).text.endsWith(">") ? " " : "";
+		view.dispatch({
+			changes: need.from === main.head ? { from: main.head, insert: need.before + need.after } : [{ from: need.from, insert: need.before }, { from: main.head, insert: blank + need.after }],
+			selection: EditorSelection.cursor(main.head + need.before.length + blank.length),
+			userEvent: "input.room",
+		});
+		return false;
+	},
+});
+
+/**
+ * What deletes or changes a line goes into the drawn table or callout beside the cursor, and does nothing to it: it took
+ * the last letter of it, or made its last row something else, out of sight.
+ */
+export const boxNotNibbled = EditorState.transactionFilter.of((tr) => {
+	if (!tr.docChanged || tr.annotation(byTheBox) || !(tr.isUserEvent("delete") || tr.isUserEvent("input")) || tr.isUserEvent("input.replace") || tr.isUserEvent("input.checkbox")) return tr;
+	const box = besideTheCursor(tr.startState);
+	return box && tr.changes.touchesRange(box.from + 1, box.to - 1) ? { effects: openBox.of(tr.startState.selection.main.head) } : tr;
 });
 
 /**
@@ -185,12 +313,32 @@ export const boxesFollowed = ViewPlugin.fromClass(
 	class {
 		/** Where the blocks went with the change that is being drawn, or null when nothing changes but what is in sight. */
 		private went: Map<Kind, Map<number, Went>> | null = null;
+		/** Whether the last change was made elsewhere. */
+		private outside = false;
+		/** Whether what is chosen was found: it stays chosen where it is, also in what no box holds. */
+		private found = false;
+		/** Whether what is being drawn was undone or done again. */
+		undone = false;
 		/** Whether anything was chosen when that was last shown. */
 		private shown = false;
 
 		constructor(readonly view: EditorView) {
 			view.contentDOM.addEventListener("focus", this.intoTheBox);
+			view.dom.addEventListener("mousedown", this.below, true);
 		}
+
+		/** A click on the empty page under the table or the callout that ends the document goes there, not above it. */
+		private below = (e: MouseEvent) => {
+			const { view } = this;
+			const { length } = view.state.doc;
+			const last = e.button === 0 && !e.shiftKey && !view.state.facet(readOnlyModeFacet) ? boxAt(view.state, length, (_from, to) => to === length) : null;
+			const card = last && [...view.dom.querySelectorAll<Card>(CARDS)].find((each) => each.__liveFrom?.() === last.from);
+			if (!card || e.clientY <= card.getBoundingClientRect().bottom || (e.target instanceof Element && e.target.closest(".cm-panels"))) return;
+			e.preventDefault();
+			e.stopPropagation();
+			view.focus();
+			view.dispatch({ selection: EditorSelection.cursor(length), userEvent: "select.pointer" });
+		};
 
 		/** The card of a block of this kind is about to be taken out of the page. */
 		leaves(card: Card, kind: Kind) {
@@ -198,37 +346,80 @@ export const boxesFollowed = ViewPlugin.fromClass(
 			const from = card.__liveFrom!();
 			const held = card.__liveHeld?.() ?? null;
 			const { to, leftAt } = this.went ? (this.went.get(kind)?.get(from) ?? { to: null, leftAt: from }) : { to: from, leftAt: from };
+			const { outside } = this;
 			// Until then the page is in the middle of being drawn.
 			queueMicrotask(() => {
 				const { view } = this;
 				if (!view.dom.isConnected || card.isConnected || !onNothing()) return;
-				if (to === null) return this.gone(leftAt);
+				if (to === null) return this.gone(leftAt, outside);
 				// The fold has the cursor at the end of its heading.
 				if (folded(view.state, to)) return view.focus();
 				// It was drawn afresh, or stands out of sight now: with the cursor in it, it is drawn.
 				view.dispatch({ selection: EditorSelection.cursor(to), effects: keepDrawn.of(to), annotations: alongWithTheBox.of(true) });
-				if (!focusLiveWidgetAt(view, to, { held })) this.gone(to);
+				if (!focusLiveWidgetAt(view, to, { held })) this.gone(to, outside);
 			});
 		}
 
 		/**
-		 * What was written in is there no more. What is typed next stands where it stood: above a table or a callout that
-		 * begins there, not in its first line.
+		 * What was written in is there no more. What is typed next stands where it stood, in a paragraph of its own: not in
+		 * the first line of a table or a callout that begins there, nor in the heading above. An undo has put the cursor to
+		 * what it changed itself.
 		 */
-		gone(at: number) {
+		gone(at: number, outside = true) {
 			queueMicrotask(() => {
 				const { view } = this;
 				if (!view.dom.isConnected) return;
-				const line = view.state.doc.lineAt(Math.min(at, view.state.doc.length));
-				const above = line.number > 1 && inABox(view.state, line.from, "begin");
-				view.dispatch({ selection: EditorSelection.cursor(above ? line.from - 1 : Math.min(at, line.to)) });
+				if (outside) {
+					const place = Math.min(at, view.state.doc.length);
+					view.dispatch({ selection: EditorSelection.cursor(place), effects: blockGone.of(place) });
+				}
 				if (onNothing()) view.focus();
 			});
 		}
 
-		update({ state, startState }: ViewUpdate) {
+		/**
+		 * An undo changed the block that is written in: the keyboard goes to what it changed, into another cell too, and the
+		 * one beside it where the cell itself was taken away again.
+		 */
+		goBack({ from, to }: { from: number; to: number }) {
+			const { view } = this;
+			if (!this.undone) return;
+			// As the undo left it: the box that has the keyboard still puts it to its own place next.
+			const { main } = view.state.selection;
+			queueMicrotask(() => {
+				if (!view.dom.isConnected || !(onNothing() || (view.dom.contains(document.activeElement) && from <= main.head && main.head <= to + 1))) return;
+				// Of an empty row that is there again, the first cell.
+				const head = Math.max(from, Math.min(main.head, to));
+				const { from: begin, to: end, text } = view.state.doc.lineAt(head);
+				const at = head === end && /^[\s>]*\|[\s|]*$/.test(text) ? begin + text.indexOf("|") + 1 : head;
+				if (!focusLiveWidgetAt(view, at, { to: at })) view.focus();
+			});
+		}
+
+		update({ state, startState, transactions, docChanged, selectionSet, changes }: ViewUpdate) {
 			this.went = state === startState ? null : (wentTo.get(state) ?? null);
 			this.showChosen(state);
+			if (docChanged) this.outside = transactions.some((tr) => tr.annotation(fromOutside));
+			this.undone = transactions.some((tr) => tr.docChanged && (tr.annotation(byUndo) || tr.isUserEvent("undo") || tr.isUserEvent("redo")));
+			for (const tr of transactions)
+				for (const effect of tr.effects) if (effect.is(openBox)) queueMicrotask(() => this.view.hasFocus && focusLiveWidgetAt(this.view, effect.value));
+			// Also where the text had the keyboard already, as when one undoes there what was written in a cell.
+			if (selectionSet) this.found = transactions.some((tr) => tr.isUserEvent("select.search"));
+			if (docChanged || selectionSet) this.intoTheBox();
+			if (this.undone && this.view.hasFocus) this.backInto(startState, state, changes);
+		}
+
+		/** What was undone at the very end of a table or a callout, and not in the text beside it, is in the box too. */
+		private backInto(before: EditorState, now: EditorState, changes: ChangeSet) {
+			const { head } = now.selection.main;
+			const box = boxBeside(now, head);
+			if (!box) return;
+			let within = false;
+			changes.iterChangedRanges((from, to, start, end) => {
+				const was = boxAt(before, from, (first, last) => first <= from && to <= last);
+				within ||= (start < box.to && end > box.from) || Boolean(was && from < was.to && to > was.from);
+			});
+			if (within) queueMicrotask(() => this.view.hasFocus && focusLiveWidgetAt(this.view, head, { to: head }));
 		}
 
 		/** Those that were only now drawn. */
@@ -253,13 +444,15 @@ export const boxesFollowed = ViewPlugin.fromClass(
 			queueMicrotask(() => {
 				const { view } = this;
 				const { state } = view;
-				const { from, to } = state.selection.main;
-				if (!view.hasFocus || state.facet(readOnlyModeFacet) || searchPanelOpen(state) || state.field(inTheTextField, false) || folded(state, from) || !inABox(state, from)) return;
-				focusLiveWidgetAt(view, from, { to });
+				const { from, to, head } = state.selection.main;
+				if (this.found || !view.hasFocus || state.facet(readOnlyModeFacet) || state.selection.ranges.length > 1 || searchPanelOpen(state) || folded(state, from)) return;
+				const box = boxAt(state, head, (start, end) => start < head && head < end);
+				if (box && from >= box.from && to <= box.to) focusLiveWidgetAt(view, from, { to });
 			});
 
 		destroy() {
 			this.view.contentDOM.removeEventListener("focus", this.intoTheBox);
+			this.view.dom.removeEventListener("mousedown", this.below, true);
 		}
 	},
 );

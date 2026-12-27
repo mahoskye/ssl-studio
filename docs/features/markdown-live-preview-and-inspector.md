@@ -245,6 +245,16 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | Many words, a table | Chosen unseen | A block with one of several cursors in it is text until the cursor leaves it. |
 | `2026-12-26` | Ctrl+D in a cell | Did nothing | It chooses the word there, then the next ones; Alt+F3 chooses them all. |
 | `2026-12-26` | Enter, many cursors | Plain line ends | Each list and quote goes on, and marks go around each word, in both views. |
+| `2026-12-26` | Text after a table | Joined what follows | What is written, pasted, dropped or composed there has an empty line on both sides. |
+| `2026-12-26` | Block ends the file | Keyboard on nothing | `Escape`, the arrow down and a click under it go behind it; the first letter makes a paragraph. |
+| `2026-12-26` | Beside a table | Took its last letter | `Backspace`, `Tab` and the arrows go into it, and `Enter` begins a line of the text. |
+| `2026-12-26` | Undo in a table | Keyboard left it | It goes to the cell or the line that was undone, from another cell and from the text too. |
+| `2026-12-26` | Tab in a callout | Went to a splitter | The items of a list go in or out, or the lines that are chosen; the keyboard stays. |
+| `2026-12-26` | Long callout, find | Out of sight | What was found, or written in Source, is shown also in a block higher than the page. |
+| `2026-12-26` | `/callout` by text | Took it in | A block from the list has an empty line above and below where words stand. |
+| `2026-12-26` | Cell rewritten | Caret at its end | The caret stays at its word where that is there once, also with new text on both sides. |
+| `2026-12-26` | A step put between | 1, 2, 2 | Enter in a numbered list numbers the items below again, in both views and in a callout. |
+| `2026-12-26` | Click, long callout | Page at its end | The line that was clicked stays under the pointer as the callout becomes text. |
 | `2026-12-26` | Escape in a quote | Broke the quote | The cursor comes behind the marks of the next line, of a list and a task too. |
 
 ---

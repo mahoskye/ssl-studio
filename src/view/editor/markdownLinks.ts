@@ -564,6 +564,17 @@ export function listsWhileTyping(editor: monaco.editor.IStandaloneCodeEditor): m
 	});
 }
 
+/** The editors whose list has nothing marked now, each with what ends that when another file is shown in it. */
+const unmarked = new Map<monaco.editor.ICodeEditor, monaco.IDisposable>();
+/** Whether the first word of an editor's list is marked, for Enter to take. An editor is for every file that is opened in it. */
+function marksFirst(editor: monaco.editor.ICodeEditor, first: boolean) {
+	if (first !== unmarked.has(editor)) return;
+	unmarked.get(editor)?.dispose();
+	unmarked.delete(editor);
+	editor.updateOptions({ suggest: { selectionMode: first ? "always" : "never" } });
+	if (!first) unmarked.set(editor, editor.onDidChangeModel(() => marksFirst(editor, true)));
+}
+
 export function registerMarkdownLinks() {
 	monaco.languages.registerCompletionItemProvider("markdown", (markdownLists = {
 		triggerCharacters: ["(", "[", "#", "!", "`"],
@@ -576,7 +587,7 @@ export function registerMarkdownLinks() {
 			// Opening code fence language completion (` ```lang `)
 			const lang = /[`~]{3}[A-Za-z0-9_+-]*$/.test(before) ? langBeingWritten(fullText, offset) : null;
 			// Nothing in that list is marked until one goes into it, so Enter begins the next line of the code.
-			for (const editor of monaco.editor.getEditors()) if (editor.getModel() === model) editor.updateOptions({ suggest: { selectionMode: lang === null ? "always" : "never" } });
+			for (const editor of monaco.editor.getEditors()) if (editor.getModel() === model) marksFirst(editor, lang === null);
 			if (lang !== null) {
 				const range = new monaco.Range(position.lineNumber, position.column - lang.length, position.lineNumber, position.column);
 				return {

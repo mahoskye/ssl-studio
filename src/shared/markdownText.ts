@@ -100,11 +100,21 @@ const HIDDEN = /(`+)(?!`)[^\n]*?[^`]\1(?!`)|<!--[^]*?-->|<\/?[a-z][\w-]*(?:\s[^>
 export const behindMarks = (line: string): number =>
 	/^(?:[ \t]*>[ \t]?)*(?:[ \t]+(?=\S))?(?:(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?(?:#{1,6}[ \t]+)?/.exec(line)![0].length;
 
-/** Where the place `at` of the text `was` is in `now`, by what both begin and end with. In what was changed, its end. */
+/** Where the place `at` of the text `was` is in `now` when the word it is in, or right behind, is there once in both. */
+export function placeInWord(was: string, now: string, at: number): number | null {
+	const word = `${/[\p{L}\p{N}_]*$/u.exec(was.slice(0, at))![0]}${/^[\p{L}\p{N}_]*/u.exec(was.slice(at))![0]}`;
+	const once = (text: string) => word.length > 1 && text.split(word).length === 2;
+	return once(was) && once(now) ? now.indexOf(word) + at - was.indexOf(word) : null;
+}
+
+/** Where the place `at` of the text `was` is in `now`, by what both begin and end with. In what was changed, in the word it was in where that is there once, or else its end. */
 export function placeAfterEdit(was: string, now: string, at: number): number {
 	const least = Math.min(was.length, now.length);
 	let [start, end] = [0, 0];
 	while (start < least && was[start] === now[start]) start++;
 	while (end < least - start && was[was.length - 1 - end] === now[now.length - 1 - end]) end++;
-	return at >= was.length - end ? at + now.length - was.length : at <= start ? at : now.length - end;
+	if (at <= start) return at;
+	if (end && at >= was.length - end) return at + now.length - was.length;
+	const behind = now.length - end;
+	return placeInWord(was, now, at) ?? behind + /^[\p{L}\p{N}_]*/u.exec(now.slice(behind))![0].length;
 }

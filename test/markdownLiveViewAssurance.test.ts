@@ -220,6 +220,13 @@ function makeFakeElement(tag = "div") {
 			return focused;
 		},
 		scrollIntoView() {},
+		/** As a browser's: with "preserve" what is chosen goes along with what stands before it. */
+		setRangeText(words: string, from: number, to: number, mode: "end" | "preserve") {
+			const goes = (at: number) => (at > to ? at + words.length - (to - from) : at > from ? from + words.length : at);
+			const [s, e] = mode === "end" ? [from + words.length, from + words.length] : [goes(el.selectionStart), goes(el.selectionEnd)];
+			el.value = el.value.slice(0, from) + words + el.value.slice(to);
+			el.setSelectionRange(s, e);
+		},
 		setSelectionRange(s: number, e: number) {
 			el.selectionStart = s;
 			el.selectionEnd = e;
@@ -517,6 +524,7 @@ const {
 	chooseDefaultLinksTab,
 	chooseMarkdownPanelTab,
 	computeMinimalTextChange,
+	placeAfter,
 	textChanges,
 	defaultMarkdownPanelTab,
 	extractDisplayProperties,
@@ -1351,9 +1359,9 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 	test("[REQ-08] Enter takes a word from the list while it is being typed, and starts the next line once it is typed in full", async () => {
 		const { acceptCompletion, completionStatus, startCompletion } = await import("@codemirror/autocomplete");
 		/** The list as it is asked for at the end of the text, by the library's own part of the page. */
-		const asked = async (doc: string) => {
+		const asked = async (doc: string, at = doc.length) => {
 			const all = [cmMarkdownCompletion(() => "/ws/docs/a.md")].flat(5 as 1) as any[];
-			const view: any = { state: EditorState.create({ doc, selection: { anchor: doc.length }, extensions: all }), hasFocus: true, composing: false, dom: document.createElement("div") };
+			const view: any = { state: EditorState.create({ doc, selection: { anchor: at }, extensions: all }), hasFocus: true, composing: false, dom: document.createElement("div") };
 			const part = all.find((each) => each.create && each.baseExtensions).create(view);
 			view.dispatch = (...specs: TransactionSpec[]) => {
 				const tr = view.state.update(...specs);
@@ -1371,6 +1379,19 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		const callout = await asked("> [!warn");
 		expect(callout.enter()).toBe(true);
 		expect(callout.view.state.doc.toString()).toBe("> [!WARNING] ");
+		// A block has a line of its own above and below: the next paragraph was more of the callout, and the one above a line
+		// of dashes was a heading.
+		for (const [before, after, becomes] of [
+			["one\n/callout", "\ntwo", "one\n\n> [!important]\n> \n\ntwo"],
+			["one\n\n/callout", "\n\ntwo", "one\n\n> [!important]\n> \n\ntwo"],
+			["one\n/hr", "\ntwo", "one\n\n---\n\n\ntwo"],
+			["one /ssl", "", "one \n\n```ssl\n\n```"],
+			["/callout", "", "> [!important]\n> "],
+		] as const) {
+			const { view, enter } = await asked(before + after, before.length);
+			expect(enter()).toBe(true);
+			expect([before, view.state.doc.toString()]).toEqual([before, becomes]);
+		}
 		// The languages of a code block are only offered: "```js" and Enter made one of JSON. Tab takes the first, and Enter
 		// the one that was gone to.
 		const keys = (view: any, key: string) => view.state.facet(keymap).flat().filter((each: any) => each.key === key).some((each: any) => each.run?.(view));
@@ -4782,12 +4803,12 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 	const page = async (doc: string, words = "") => {
 		const { liveBlockField } = await import("../src/view/editor/cmLivePlugin");
 		const { liveCallbacksFacet, rawEditBlockField } = await import("../src/view/editor/cmLiveShared");
-		const { fromOutside, inTheTextField, keptDrawnField, searchBegunField } = await import("../src/view/editor/cmBoxState");
+		const { boxState, fromOutside } = await import("../src/view/editor/cmBoxState");
 		const { boxesFollowed } = await import("../src/view/editor/cmFollowBoxes");
 		const { boxKeys, cmSearchTop, LIVE_COMMANDS, liveKeymap } = await import("../src/view/editor/cmKeymap");
 		const { LIVE_KEYS_AS_THEY_CAME } = await import("../src/shared/editorKeymap");
 		const { cmFindPanel } = await import("../src/view/editor/cmFindPanel");
-		const extensions = [EditorState.allowMultipleSelections.of(true), history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), rawEditBlockField, liveBlockField, searchBegunField, keptDrawnField, inTheTextField, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME)];
+		const extensions = [EditorState.allowMultipleSelections.of(true), history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), rawEditBlockField, liveBlockField, boxState, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME)];
 		const view: any = makeHeadlessView(EditorState.create({ doc, extensions }));
 		const content: any = document.createElement("div");
 		// The find bar is the app's own, too.
@@ -4841,7 +4862,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 				view.state = tr.state;
 				steps.push(tr);
 				if (tr.effects.some((effect: any) => effect.is(toSight))) scrolled = false;
-				away?.update({ view, startState: tr.startState, state: tr.state, transactions: [tr], docChanged: tr.docChanged });
+				away?.update({ view, startState: tr.startState, state: tr.state, transactions: [tr], changes: tr.changes, docChanged: tr.docChanged, selectionSet: Boolean(tr.selection) });
 				draw();
 				away?.docViewUpdate();
 				if (searchPanelOpen(view.state) && !bar) {
@@ -5051,7 +5072,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 
 	test("so does the empty text of a callout that has only a title", async () => {
 		// The document's editor has the field that says so among its own.
-		expect(readFileSync(resolve(REPO_ROOT, "src/view/editor/MarkdownLiveEditor.tsx"), "utf8")).toMatch(/\trawEditBlockField,\n\t+searchBegunField,\n\t+keptDrawnField,\n\t+inTheTextField,\n\t+gitMarksField/);
+		expect(readFileSync(resolve(REPO_ROOT, "src/view/editor/MarkdownLiveEditor.tsx"), "utf8")).toMatch(/\trawEditBlockField,\n\t+boxState,\n\t+gitMarksField/);
 		for (const keys of [["F3"], ["Ctrl+F", "Escape"]] as const) {
 			const it = await page("> [!note] When\n\nafter", "gone");
 			// While the caret is in its line such a callout is text.
@@ -5465,9 +5486,9 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		const it = await page("before\n\n| A |\n| --- |\n| one |\n| two |\n| three |\n\nafter");
 		await it.open(it.text().indexOf("two") + 1);
 		await it.outside(it.text().replace("| two |\n", ""));
-		expect(it.where()).toBe(`text ${"before\n".length}: `);
-		await it.type("Q");
-		expect(it.text()).toBe("before\nQ\n| A |\n| --- |\n| one |\n| three |\n\nafter");
+		expect(it.where()).toBe(`text ${"before\n\n".length}: `);
+		await it.type("Qu");
+		expect(it.text()).toBe("before\n\nQu\n\n| A |\n| --- |\n| one |\n| three |\n\nafter");
 	});
 
 	test("out of a table or a callout one goes on behind the marks of the next line, and not into another block", async () => {
@@ -5493,11 +5514,12 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 	test("what is written in the empty line right under a table or a callout is a paragraph of its own", async () => {
 		const [inQuote, inList] = ["> | A | B |\n> | - | - |\n> | x | red |\n>\n> after", "- a\n\n  | A | B |\n  | - | - |\n  | x | red |\n\n- b"];
 		for (const [doc, words, typed, now] of [
-			[`${T1}\n\nlast`, "red", "So it is", `${T1}\n\nSo it is\nlast`],
+			[`${T1}\n\nlast`, "red", "So it is", `${T1}\n\nSo it is\n\nlast`],
 			[`${T1}\n`, "red", "So", `${T1}\n\nSo`],
-			[inQuote, "red", " So", inQuote.replace("\n>\n", "\n>\n> So\n")],
-			[inList, "red", "So", inList.replace("\n\n- b", "\n\nSo\n- b")],
-			[`${C1}\n\nlast`, "red", "So", `${C1}\n\nSo\nlast`],
+			[inQuote, "red", "So", inQuote.replace("\n>\n", "\n>\n> So\n>\n")],
+			[inQuote, "red", " So", inQuote.replace("\n>\n", "\n>\n> So\n>\n")],
+			[inList, "red", "So", inList.replace("\n\n- b", "\n\nSo\n\n- b")],
+			[`${C1}\n\nlast`, "red", "So", `${C1}\n\nSo\n\nlast`],
 			// Gone on with by hand.
 			[`${T1}\n\nlast`, "red", "| a | b |", `${T1}\n| a | b |\nlast`],
 			[`${C1}\n\nlast`, "red", "> more", `${C1}\n> more\nlast`],
@@ -5516,11 +5538,338 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			expect(it.card()).not.toBeNull();
 			while (it.text() !== doc) expect(undo(it.view)).toBe(true);
 		}
-		// Words that are pasted, and rows that are; what a program writes stays where it writes it.
-		for (const [insert, userEvent, now] of [["one\ntwo", "input.paste", `${T1}\n\none\ntwo\nlast`], ["a | b\nc | d", "input.paste", `${T1}\na | b\nc | d\nlast`], ["\n", "input", `${T1}\n\n\nlast`], ["one", "input.type.compose", `${T1}\none\nlast`], ["one", "", `${T1}\none\nlast`]] as const) {
+		// What is pasted, dropped or put in by a command does too, with bars in it as well; what a program writes stays where it writes it.
+		for (const [insert, userEvent, now] of [["one\ntwo", "input.paste", `${T1}\n\none\ntwo\n\nlast`], ["a | b\nc | d", "input.paste", `${T1}\n\na | b\nc | d\n\nlast`], ["words", "move.drop", `${T1}\n\nwords\n\nlast`], ["[^1]", "input.footnote", `${T1}\n\n[^1]\n\nlast`], ["| C |\n| - |\n", "input.table", `${T1}\n\n| C |\n| - |\n\nlast`], ["> more", "input.paste", `${T1}\n\n> more\n\nlast`], ["\n", "input", `${T1}\n\n\nlast`], ["one", "input.type.compose", `${T1}\none\nlast`], ["one", "", `${T1}\none\nlast`]] as const) {
 			const it = await page(`${T1}\n\nlast`);
 			it.view.dispatch({ changes: { from: T1.length + 1, insert }, selection: { anchor: T1.length + 1 + insert.length }, ...(userEvent && { userEvent }) });
 			expect([insert, userEvent, it.text(), it.view.state.sliceDoc(0, it.view.state.selection.main.head).endsWith(insert)]).toEqual([insert, userEvent, now, true]);
+		}
+	});
+
+	/** A key as the box itself hears it. */
+	const inTheBox = async (it: Awaited<ReturnType<typeof page>>, key: string, more = {}) => {
+		it.box().dispatchEvent(Object.assign(new Event("keydown", { bubbles: true }), { key, ...more }));
+		await settled();
+	};
+
+	test("a block goes on as the one it was after what is written in it, however little it says then", async () => {
+		const [narrow, wide, empty] = ["| Alpha |\n| --- |\n|  |", "| Alpha | |\n| --- | --- |\n|  |  |", "> [!note]\n> "];
+		for (const [block, word, typed] of [[narrow, "Alpha", "XYZ"], [wide, "Alpha", "XYZ"], [`> [!note] When\n> red`, "red", "XYZ"]] as const) {
+			const it = await page(`before\n\n${block}\n\nlast`);
+			const at = it.text().indexOf(word);
+			await it.open(at, at + word.length);
+			await it.type(typed);
+			expect(it.text()).toBe(`before\n\n${block.replace(word, typed)}\n\nlast`);
+			// Its last word is taken out, and another one written.
+			it.box().value = "";
+			it.box().setSelectionRange(0, 0);
+			it.box().dispatchEvent(new Event("input", { bubbles: true }));
+			await it.type("new");
+			expect(it.text()).toBe(`before\n\n${block.replace(word, "new")}\n\nlast`);
+		}
+		// Its kind is chosen, here or elsewhere, before there is a word in it.
+		const it = await page(`before\n\n${empty}\n\nlast`);
+		await it.open(it.text().indexOf("> \n") + 2);
+		await it.outside(it.text().replace("note", "tip"));
+		await it.type("Mind it");
+		expect(it.text()).toBe(`before\n\n> [!tip]\n> Mind it\n\nlast`);
+	});
+
+	test("what is undone in a table or a callout leaves the keyboard where that was, also in another cell, and from the text", async () => {
+		const { byUndo } = await import("../src/view/editor/cmBoxState");
+		/** An undo or a redo as the document does them: the text is that of the file's, and the cursor is behind what changed. */
+		const goes = async (it: Awaited<ReturnType<typeof page>>, next: string) => {
+			const changes = textChanges(it.text(), next);
+			const last = changes.at(-1)!;
+			it.view.dispatch({ changes: changes.map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })), selection: { anchor: placeAfter(last.start, changes) + last.insert.length }, scrollIntoView: true, annotations: byUndo.of(true) });
+			await settled();
+		};
+		const it = await page(`before\n\n${T1}\n\nlast`);
+		await it.open(it.text().indexOf("red") + 3);
+		// A row that Tab makes is taken back, and made again.
+		await inTheBox(it, "Tab");
+		expect([it.text(), it.where()]).toEqual([`before\n\n${T1}\n|  |  |\n\nlast`, "tbl-cell 0: "]);
+		await it.type("Q");
+		const [before, row, letter] = [`before\n\n${T1}\n\nlast`, `before\n\n${T1}\n|  |  |\n\nlast`, it.text()];
+		await goes(it, row);
+		await goes(it, before);
+		expect([it.where(), it.box().value]).toEqual(["tbl-cell 3: ", "red"]);
+		await goes(it, row);
+		expect(it.where()).toBe("tbl-cell 0: ");
+		await goes(it, letter);
+		await it.type("R");
+		expect(it.text()).toBe(`before\n\n${T1}\n| QR |  |\n\nlast`);
+
+		// What was written last was in another cell.
+		await it.open(it.text().indexOf("two") + 3);
+		const was = it.text();
+		await it.type("X");
+		await it.open(it.text().indexOf("red") + 3);
+		await goes(it, was);
+		expect([it.box().value, it.where()]).toEqual(["two", "tbl-cell 3: "]);
+
+		// So does one in a callout, from its text to its title.
+		const callout = await page(`before\n\n${C1}\n\nlast`);
+		await callout.open(callout.text().indexOf("When") + 4);
+		const untitled = callout.text();
+		await callout.type("X");
+		await callout.open(callout.text().indexOf("red") + 3);
+		await goes(callout, untitled);
+		expect([callout.box().value, callout.where()]).toEqual(["When", "callout-title 4: "]);
+
+		// Taken away by it, the table gives the keyboard to what stood there, at its end.
+		const typed = await page("before\n\n| A |\n| - |\n| x |\n\nlast");
+		await typed.open(typed.text().indexOf("A"));
+		await goes(typed, "before\n\n/table\n\nlast");
+		expect(typed.where()).toBe(`text ${"before\n\n/table".length}: `);
+
+		// With the keyboard in the text, at the very end of a block too.
+		for (const block of [T1, C1]) {
+			const it = await page(`before\n\n${block}\n\nlast`);
+			const was = it.text();
+			await it.open(was.indexOf("red") + 3);
+			await it.type("X");
+			it.view.focus();
+			it.view.dispatch({ selection: { anchor: 3 }, userEvent: "select" });
+			await settled();
+			await goes(it, was);
+			expect(it.where()).toBe(`${block === T1 ? "tbl-cell" : "callout-body"} ${block === T1 ? 3 : 8}: `);
+			await it.type("Q");
+			expect(it.text()).toContain(block.replace("red", "redQ"));
+			// What was written right under it is not in it.
+			const now = it.text();
+			it.view.focus();
+			it.view.dispatch({ selection: { anchor: 8 + block.length + 1 }, userEvent: "select" });
+			await settled();
+			await goes(it, now.replace("\n\nlast", "\n\nSo\n\nlast"));
+			await goes(it, now);
+			expect(it.where().startsWith("text ")).toBe(true);
+		}
+	});
+
+	test("out of a table or a callout that ends the document, or begins it, the keyboard is in the text, and no line is made", async () => {
+		const { writesBeside } = await import("../src/view/editor/cmFollowBoxes");
+		for (const [block, words] of [[T1, "red"], [C1, "red"]] as const)
+			for (const key of ["Escape", "ArrowDown", "click"]) {
+				const it = await page(`before\n\n${block}`);
+				await it.open(it.text().indexOf(words) + 3);
+				if (key === "click") {
+					// On the empty page under it.
+					it.card().getBoundingClientRect = () => ({ left: 0, top: 20, bottom: 50, height: 30 });
+					for (const y of [40, 60]) for (const hear of [...(it.view.dom._listeners.get("mousedown") ?? [])]) hear(Object.assign(new Event("mousedown", { bubbles: true }), { button: 0, clientY: y, target: it.view.contentDOM, preventDefault() {}, stopPropagation() {} }));
+					await settled();
+				} else await inTheBox(it, key);
+				expect([key, it.where(), it.text()]).toEqual([key, `text ${it.text().length}: `, `before\n\n${block}`]);
+				// The browser has no place there: the letter goes to where the cursor is.
+				const typed = { inputType: "insertText", data: "S" };
+				expect((writesBeside as any).domEventHandlers.beforeinput(typed, it.view)).toBe(true);
+				await it.type("o it is");
+				expect(it.text()).toBe(`before\n\n${block}\n\nSo it is`);
+				expect([(writesBeside as any).domEventHandlers.beforeinput(typed, it.view), it.cards()]).toEqual([false, 1]);
+			}
+		// The marks that open a block of code are not written behind.
+		for (const block of [T1, C1]) {
+			const it = await page(`${block}\n\`\`\`js\ncode\n\`\`\``);
+			await it.open(it.text().indexOf("red"));
+			await inTheBox(it, "Escape");
+			await it.type("So");
+			expect(it.text()).toBe(`${block}\n\nSo\n\n\`\`\`js\ncode\n\`\`\``);
+		}
+		// Up out of one that begins the document, there is a paragraph above it.
+		for (const [block, first] of [[T1, "Name"], [C1, "When"]] as const) {
+			const it = await page(`${block}\n\nlast`);
+			await it.open(it.text().indexOf(first));
+			await inTheBox(it, "ArrowUp");
+			await it.type("So");
+			expect(it.text()).toBe(`So\n\n${block}\n\nlast`);
+		}
+	});
+
+	test("beside a table or a callout nothing is taken from it: what deletes or changes its line goes into it", async () => {
+		for (const block of [T1, C1])
+			for (const [end, userEvent] of [["to", "delete.backward"], ["from", "delete.forward"], ["to", "delete.line"], ["to", "input.comment"]] as const) {
+				const doc = `before\n\n${block}\n\nlast`;
+				const it = await page(doc);
+				const [from, to] = [8, 8 + block.length];
+				it.view.dispatch({ selection: { anchor: end === "to" ? to : from } });
+				await settled();
+				expect(it.where()).toBe(`text ${end === "to" ? to : from}: `);
+				it.view.dispatch({ changes: userEvent === "input.comment" ? { from: to - 2, insert: "<!--" } : end === "to" ? { from: to - 1, to } : { from, to: from + 1 }, userEvent });
+				await settled();
+				expect([userEvent, it.text(), Boolean(it.box())]).toEqual([userEvent, doc, true]);
+			}
+		// The arrows go in.
+		const { cmMarkdownKeymap } = await import("../src/view/editor/cmKeymap");
+		const keys = EditorState.create({ extensions: cmMarkdownKeymap }).facet(keymap).flat();
+		for (const block of [T1, C1])
+			for (const [end, key] of [["from", "ArrowRight"], ["from", "ArrowDown"], ["to", "ArrowLeft"], ["to", "ArrowUp"]] as const) {
+				const it = await page(`before\n\n${block}\n\nlast`);
+				it.view.dispatch({ selection: { anchor: end === "to" ? 8 + block.length : 8 } });
+				await settled();
+				const run = keys.filter((each) => each.key === key).some((each) => each.run?.(it.view));
+				await settled();
+				expect([key, run, Boolean(it.box())]).toEqual([key, true, true]);
+			}
+		// Enter begins a line of the text, and Tab goes in.
+		for (const [end, command, now] of [["to", cmSmartEnter, `before\n\n${T1}\n\n\nlast`], ["to", cmSmartTabIndent, ""], ["from", cmSmartTabOutdent, ""]] as const) {
+			const it = await page(`before\n\n${T1}\n\nlast`);
+			it.view.dispatch({ selection: { anchor: end === "to" ? 8 + T1.length : 8 } });
+			await settled();
+			expect(command(it.view)).toBe(true);
+			await settled();
+			expect([it.text(), Boolean(it.box())]).toEqual([now || `before\n\n${T1}\n\nlast`, !now]);
+		}
+	});
+
+	test("a word that is composed beside a table or a callout has the room for its paragraph before it begins", async () => {
+		const { writesBeside } = await import("../src/view/editor/cmFollowBoxes");
+		const inQuote = "> | A |\n> | - |\n> | x |\n>\n> after";
+		for (const [doc, at, now] of [
+			[`${T1}\n\nlast`, T1.length + 1, `${T1}\n\né\n\nlast`],
+			[`${C1}\n\nlast`, C1.length + 1, `${C1}\n\né\n\nlast`],
+			[`${T1}\n\nlast`, T1.length, `${T1}\n\né\n\nlast`],
+			[inQuote, inQuote.indexOf(">\n") + 1, inQuote.replace("\n>\n", "\n>\n> é\n>\n")],
+			[`${T1}\n\nlast`, T1.length + 2, `${T1}\n\nélast`],
+		] as const) {
+			const it = await page(doc);
+			it.view.dispatch({ selection: { anchor: at } });
+			await settled();
+			expect((writesBeside as any).domEventHandlers.compositionstart({}, it.view)).toBe(false);
+			const had = it.view.state.selection.main.head;
+			// From here on the text changes only under the keyboard's own window.
+			it.view.dispatch(it.view.state.replaceSelection("´"), { userEvent: "input.type.compose" });
+			it.view.dispatch({ changes: { from: had, to: had + 1, insert: "é" }, userEvent: "input.type.compose" });
+			expect([at, it.text(), it.cards()]).toEqual([at, now, 1]);
+		}
+	});
+
+	test("a callout that is taken away while it is written in says nothing of letters that were lost: they were written", async () => {
+		const { flush } = await import("solid-js");
+		const { state: app } = await import("../src/view/state");
+		const it = await page(`${C1}\n\nend`);
+		await it.open(it.text().indexOf("red") + 3);
+		await it.type("Q");
+		const had = app.notices.at(-1)?.id;
+		const box = it.box();
+		await it.outside("\nend");
+		// The page takes the keyboard from the box as it goes.
+		box.dispatchEvent(new Event("blur"));
+		await settled();
+		flush();
+		expect([app.notices.at(-1)?.id, it.text()]).toEqual([had, "\nend"]);
+		await it.type("Wo");
+		expect(it.text()).toBe("Wo\n\nend");
+	});
+
+	test("a command puts a table right under another block a line further down, and the keyboard into it", async () => {
+		for (const block of [T1, C1]) {
+			const it = await page(`${block}\n\nlast`);
+			it.view.dispatch({ selection: { anchor: block.length + 1 } });
+			// From a menu, which has the keyboard.
+			await it.leave();
+			expect(cmInsertTable(it.view)).toBe(true);
+			await settled();
+			expect(it.text().startsWith(`${block}\n\n| Column 1`)).toBe(true);
+			expect([it.box()?.value, it.cards()]).toEqual(["Column 1", 2]);
+		}
+	});
+
+	test("Tab in a callout moves the items of a list in and out, as in the document, and keeps the keyboard", async () => {
+		const it = await page("> [!note] When\n> - one\n> - two\n\nend");
+		await it.open(it.text().indexOf("two") + 3);
+		await inTheBox(it, "Tab");
+		await it.type("X");
+		expect(it.text()).toBe("> [!note] When\n> - one\n>   - twoX\n\nend");
+		await inTheBox(it, "Tab", { shiftKey: true });
+		await it.type("Y");
+		expect(it.text()).toBe("> [!note] When\n> - one\n> - twoXY\n\nend");
+		await inTheBox(it, "Tab", { shiftKey: true });
+		expect([Boolean(it.box()), it.text()]).toEqual([true, "> [!note] When\n> - one\n> - twoXY\n\nend"]);
+	});
+
+	test("the Source view says whether its cursor is in sight, so that the other view shows it in a block higher than the page", async () => {
+		const { placeInSource } = await import("../src/view/editor/liveBridge");
+		const at = (lineNumber: number, ...visible: [number, number][]) => placeInSource({ getPosition: () => ({ lineNumber, column: 4 }), getVisibleRanges: () => visible.map(([startLineNumber, endLineNumber]) => ({ startLineNumber, endLineNumber })) }, 9);
+		expect([at(44, [26, 60]), at(44, [26, 43]), at(44, [3, 5], [40, 44]), at(44)]).toEqual([
+			{ line: 44, column: 4, topLine: 26, seen: true },
+			{ line: 44, column: 4, topLine: 26, seen: false },
+			{ line: 44, column: 4, topLine: 3, seen: true },
+			{ line: 44, column: 4, topLine: 9, seen: false },
+		]);
+	});
+
+	test("Enter in a callout's numbered list numbers the items below again, and the caret is in the new one", async () => {
+		const it = await page("> [!note] When\n> 1. one\n> 2. two\n> 3. red\n\nend");
+		await it.open(it.text().indexOf("one") + 3);
+		await inTheBox(it, "Enter");
+		await it.type("new");
+		expect(it.text()).toBe("> [!note] When\n> 1. one\n> 2. new\n> 3. two\n> 4. red\n\nend");
+		// Twice, and the list has a gap there and its numbers back.
+		await inTheBox(it, "Enter");
+		await inTheBox(it, "Enter");
+		await it.type("words");
+		expect(it.text()).toBe("> [!note] When\n> 1. one\n> 2. new\n> words\n> 3. two\n> 4. red\n\nend");
+	});
+
+	test("a line of a long callout that is clicked stays under the pointer, and one that is gone to is shown", async () => {
+		const global = globalThis as any;
+		const { focusBox } = await import("../src/view/editor/cmLiveShared");
+		const make = document.createElement;
+		const [names, had] = [["getComputedStyle", "DOMRect"], [global.getComputedStyle, global.DOMRect]];
+		global.getComputedStyle = () => ({});
+		global.DOMRect = class { constructor(public left: number, public top: number, public width: number, public height: number) {} get bottom() { return this.top + this.height; } };
+		// The line of the caret stands 1,000 px down in the box.
+		(document as any).createElement = (tag: string) => Object.assign(make.call(document, tag), { offsetTop: 1000, offsetHeight: 20 });
+		const rect = (top: number, height: number) => () => ({ left: 0, top, width: 90, bottom: top + height, height });
+		try {
+			for (const [top, y, scrolled] of [
+				// Drawn it was at 700, and written it is at 800: all of it goes up with it. Or as good as there.
+				[-200, 700, 210],
+				[-390, 600, 100],
+				// Gone to from elsewhere: in sight, and out of sight.
+				[-600, null, 100],
+				[0, null, 710],
+			] as const) {
+				const page = { scrollTop: 100, getBoundingClientRect: rect(100, 600) };
+				const said: unknown[] = [];
+				const box: any = { value: "words", selectionStart: 3, clientTop: 0, scrollTop: 0, clientWidth: 90, closest: () => page, focus: (how: unknown) => void said.push(how), getBoundingClientRect: rect(top, 3000), scrollIntoView: () => void said.push("whole") };
+				focusBox(box, y);
+				expect([top, page.scrollTop, said]).toEqual([top, scrolled, [{ preventScroll: true }]]);
+			}
+			// One that the page holds is shown whole.
+			const [page, said]: [unknown, unknown[]] = [{ getBoundingClientRect: rect(100, 600) }, []];
+			focusBox({ closest: () => page, focus() {}, getBoundingClientRect: rect(0, 300), scrollIntoView: () => void said.push("whole") } as any);
+			expect(said).toEqual(["whole"]);
+		} finally {
+			(document as any).createElement = make;
+			names.forEach((name, i) => (had[i] ? (global[name] = had[i]) : delete global[name]));
+		}
+		// The caret is where it was clicked before the keyboard comes: the browser goes there.
+		const it = await page(`${C1}\n\nend`);
+		const places: number[] = [];
+		(document as any).createElement = (tag: string) => {
+			const el: any = make.call(document, tag);
+			const focus = el.focus;
+			return tag === "textarea" ? Object.assign(el, { focus: (how: unknown) => (places.push(el.selectionStart), focus.call(el, how)) }) : el;
+		};
+		try {
+			await it.open(it.text().indexOf("red") + 1);
+			expect([places[0], it.where()]).toEqual([6, "callout-body 6: "]);
+		} finally {
+			(document as any).createElement = make;
+		}
+	});
+
+	test("a box that is higher than the page is shown with the line that is written in", async () => {
+		const { showBox } = await import("../src/view/editor/cmLiveShared");
+		const rect = (top: number, height: number) => () => ({ top, bottom: top + height, height });
+		for (const [height, line, scrolled] of [[200, 5000, 100], [4000, 3000, 2710], [4000, 300, 100], [4000, -50, -340]] as const) {
+			const pageEl = { scrollTop: 100, getBoundingClientRect: rect(100, 600) };
+			let whole = false;
+			const card: any = { scrollIntoView: () => void (whole = true), closest: () => pageEl, getBoundingClientRect: rect(0, height), __livePlace: rect(line, 20) };
+			showBox(card, 7);
+			// Shown as a whole, a block that begins or ends on the page would move, with the words that are there.
+			expect([height, line, pageEl.scrollTop, whole]).toEqual([height, line, scrolled, height < 600]);
 		}
 	});
 
@@ -5660,11 +6009,14 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 				widget = new BlockBox(widget);
 				const [dom, at] = [{ firstElementChild: it.card() } as any, block.indexOf(words) + 2];
 				const rect = (top: number, height: number) => () => new global.DOMRect(5, top, 90, height);
-				// Drawn: the cell, or about as far down as the line is in the text. Beside it, it is one block.
+				// Drawn: the cell, or about as far down as the line is in the text. Before it, it is one block.
 				if (block === T1) it.card().querySelectorAll("td")[3].getBoundingClientRect = rect(700, 30);
 				else it.card().querySelector(".cm-md-callout-body").getBoundingClientRect = rect(700, 30);
 				expect(widget.coordsAt(dom, at, 1)).toMatchObject({ top: 700, height: 30 });
-				expect([widget.coordsAt(dom, 0, 1), widget.coordsAt(dom, block.length, -1)]).toEqual([null, null]);
+				expect(widget.coordsAt(dom, 0, 1)).toBeNull();
+				// Right behind it the text's cursor stands under it: what is written there comes under it.
+				it.card().getBoundingClientRect = rect(600, 90);
+				expect(widget.coordsAt(dom, block.length, -1)).toMatchObject({ left: 5, top: 694, height: 20 });
 				if (block === C1) it.card().querySelector(".cm-md-callout-head").getBoundingClientRect = rect(640, 40);
 				if (block === C1) expect(widget.coordsAt(dom, 3, 1)).toMatchObject({ top: 640, height: 40 });
 
@@ -5695,8 +6047,8 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 				if (far) await it.scroll("away");
 				await it.outside(it.text().replace(`${block}\n\n`, ""));
 				expect(it.where()).toBe(`text ${it.text().indexOf("middle")}: `);
-				await it.type("Q");
-				expect(it.text()).toContain("before\n\nQmiddle\n");
+				await it.type("Qu");
+				expect(it.text()).toContain("before\n\nQu\n\nmiddle\n");
 			}
 	});
 

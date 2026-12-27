@@ -7,7 +7,7 @@ import { createMiddleCloseTracker } from "../../shared/middleClickGuard";
 import { bringFindBarBack } from "./findBar";
 import { continueLists } from "./markdownKeys";
 import { listsWhileTyping } from "./markdownLinks";
-import { emitSplitScrollSync, liveEditorAt, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor } from "./liveBridge";
+import { emitSplitScrollSync, liveEditorAt, placeInSource, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor } from "./liveBridge";
 import { MarkdownLiveEditor } from "./MarkdownLiveEditor";
 import { Icon } from "../Icon";
 import { RegionBoundary } from "../RegionBoundary";
@@ -400,15 +400,8 @@ export function EditorGroup(props: { index: number }) {
 
 	function saveSourceAnchor(path: string) {
 		if (disposed || !state.groups[props.index] || !editor || shown !== path) return;
-		const pos = editor.getPosition();
-		const visible = editor.getVisibleRanges();
-		const topLine = visible[0]?.startLineNumber ?? lastSourceTopLine ?? pos?.lineNumber ?? 1;
 		lastSavedSourceAnchorAt = Date.now();
-		saveMarkdownSyncAnchor(props.index, path, {
-			line: pos?.lineNumber ?? 1,
-			column: pos?.column ?? 1,
-			topLine,
-		});
+		saveMarkdownSyncAnchor(props.index, path, placeInSource(editor, lastSourceTopLine));
 	}
 
 	function applySourceAnchor(path: string): boolean {
@@ -425,6 +418,17 @@ export function EditorGroup(props: { index: number }) {
 			const top = Math.min(anchor.topLine, model.getLineCount());
 			lastSourceTopLine = top;
 			editor.revealLineNearTop(top, monaco.editor.ScrollType.Immediate);
+			// A drawn block is one line for the top of the page, however long: the cursor in it was far below. The lines are
+			// wrapped only by the next frame, and are more then.
+			if (anchor.seen) {
+				const seen = () => editor?.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Immediate);
+				seen();
+				cancelAnchorRaf();
+				anchorRaf = requestAnimationFrame(() => {
+					anchorRaf = undefined;
+					if (!disposed && shown === path && editor?.getPosition()?.lineNumber === line) seen();
+				});
+			}
 		} else {
 			editor.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Immediate);
 		}
