@@ -219,6 +219,9 @@ const noopProxy = (extra: Record<string, any> = {}) =>
 	new Proxy(extra, { get: (target, prop) => (prop in target ? target[prop as any] : () => ({ dispose() {} })) });
 
 /** What the dialogs answer: a test sets these. */
+/** How a text model is made. A test that needs the editor's own puts it here, and takes it away again. */
+export const making = { model: createFakeModel as (text: string, lang: string, uri: any) => any };
+
 export const dialogs = {
 	ask: (() => null) as (prompt: string, initial?: string) => Promise<string | null> | string | null,
 	choose: (() => null) as (prompt: string, options?: string[]) => Promise<string | null> | string | null,
@@ -263,7 +266,7 @@ export function installFakes() {
 			getEditors: () => [],
 			getModel: (uri: { toString(): string }) => fakeModels.get(uri.toString()) ?? null,
 			getModels: () => [...fakeModels.values()],
-			createModel: (text: string, lang: string, uri: ReturnType<typeof makeUri>) => createFakeModel(text, lang, uri),
+			createModel: (text: string, lang: string, uri: ReturnType<typeof makeUri>) => making.model(text, lang, uri),
 			setModelLanguage: (model: FakeModel, lang: string) => {
 				model._lang = lang;
 			},

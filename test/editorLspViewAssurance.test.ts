@@ -1175,6 +1175,37 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 		}
 	});
 
+	test("[REQ-12] the tab of the open file stays in sight when the ones before it get a lock", async () => {
+		rpcHandler = (method) => (method === "read" ? { text: "a\n", mtime: 1, encoding: "utf-8" } : method === "settings" ? mockSettingsReply() : null);
+		const was = snapshot(state).workspace;
+		for (const path of ["/ws/a/Wide.ssl", "/ws/Seen.ssl"]) await openFile(path, { keep: true });
+		flush();
+		const g = globalThis as any;
+		let [dispose, brought] = [() => {}, 0];
+		g.__sslCaptureJsx = true;
+		try {
+			const walk = (node: any): void => {
+				if (Array.isArray(node)) return node.forEach(walk);
+				if (!node || typeof node !== "object") return;
+				if (Array.isArray(node.props?.each) && typeof node.props.children === "function") return node.props.each.forEach((item: unknown) => walk(node.props.children(item, () => 0)));
+				if (node.props?.role === "tab" && /Seen/.test(String(node.props.title))) node.props.ref({ scrollIntoView: () => void brought++ });
+				walk(node.props?.children);
+			};
+			createRoot((d) => ((dispose = d), walk(EditorGroup({ index: 0 }))));
+			const after = async (done: () => unknown) => (await settle(), (brought = 0), await done(), await settle(), brought > 0);
+			const settle = async () => (flush(), await new Promise((r) => setTimeout(r, 5)));
+			expect(await after(() => {})).toBe(false);
+			const locked = (readOnly: boolean) => setState((s) => void (s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly }] }));
+			expect(await after(() => locked(true))).toBe(true);
+			expect(await after(() => locked(false))).toBe(true);
+		} finally {
+			delete g.__sslCaptureJsx;
+			dispose();
+			setState((s) => void (s.workspace = was));
+			flush();
+		}
+	});
+
 	test("[REQ-12] a click on a file's tab gives the keyboard to the file; the arrow keys keep it on the tabs", async () => {
 		const { focusRequest } = await import("../src/view/state");
 		rpcHandler = (method) => (method === "read" ? { text: "a\n", mtime: 1, encoding: "utf-8" } : method === "settings" ? mockSettingsReply() : null);
@@ -4536,8 +4567,8 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 	test("[REQ-22] [REQ-23] C3-13: narrow split tab-strip container-query rules and compact Folio breadcrumb ellipsis prevent mid-character clipping", () => {
 		const css = readSrc("../src/view/style.css");
 		expect(css).toContain("container-name: editor-group");
-		expect(css).toContain("@container editor-group (max-width: 340px)");
-		expect(css).toContain("@container editor-group (max-width: 260px)");
+		expect(css).toContain("@container editor-group (max-width: 26.2em)");
+		expect(css).toContain("@container editor-group (max-width: 20em)");
 		expect(css).toContain(".folio-crumb-path");
 		expect(css).toMatch(/\.folio-crumb-path\s*\{[^}]*text-overflow:\s*ellipsis/);
 

@@ -1,0 +1,46 @@
+# ADR 0104: Where one is in a file goes along with it
+
+**Status:** Accepted
+**Date:** 2026-12-27
+**Decided by:** the agent, in the audit of 2026-12-27. The precedent is VS Code
+([ADR 0032](0032-design-precedents-and-interaction-standards.md)).
+
+## Context
+
+- A new file that is saved the first time, a file that is renamed and one that
+  is saved as another get a text of their own in the code editor, since that
+  ties a text to one path. The old one was closed, and with it went the cursor,
+  what was folded, the place on the page, the keyboard, and all that Undo could
+  take back.
+- Each view kept its place in its own way: scripts by tab, documents by path,
+  tables and charts not at all. A table that was filtered and scrolled was at
+  its top again after a look at another tab.
+- A list over a document (`Ctrl+P`, the palette) that was closed with `Escape`
+  gave the keyboard back, and the document went to its first line.
+
+## Decision
+
+- **A view keeps where one is by tab,** in one shared way
+  (`src/view/editor/places.ts`): cursor and page, a table's sorting, filters
+  and chosen cells, the part of a chart. It is there as long as the tab is.
+- **Under another path the file is as it was.** The place goes along
+  (`placesGoAlong`), in each group and for a folder that is renamed. So do
+  the steps of Undo and the number of the saved text (`carryUndo.ts`), so that
+  Undo back to what was saved leaves nothing to save. A view that is made anew
+  has the keyboard if the old one had it.
+- **A group that shows a file which another one shows too begins where that one
+  is now,** as a split does in VS Code.
+- **A file that is closed is given up:** opened again, a script, table or chart
+  is at its top. A document is where it was left, as in Obsidian.
+- **Giving the keyboard back moves nothing.** What had it gets it with
+  `preventScroll`.
+
+## Consequences
+
+- What had been undone and could be done again is lost with another path.
+- A step that changed several files at once, such as renaming a procedure, is
+  theirs together. After one of them has another path, Undo stops there in it.
+- `carryUndo.ts` uses names that Monaco does not publish. Where they are not
+  there, Undo begins anew, and nothing else changes.
+- A table whose columns are others by then is shown from its top.
+- A new view keeps its place with `placesByTab` and `whileShown`.

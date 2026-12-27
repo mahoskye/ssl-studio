@@ -35,15 +35,26 @@ function reached(parts: readonly Place[], { from, to }: Place): [number, number]
 	return [first, end];
 }
 
-let read: { text: string; parts: Part[] } | null = null;
-/** The words of a text and what is in them, as it is drawn. Asked again for the same text, it is not read again. */
-function partsOf(text: string): Part[] {
-	if (read?.text === text) return read.parts;
+type Read = { text: string; parts: Part[]; addresses: Place[] };
+let read: Read | null = null;
+/**
+ * The words of a text and what is in them, as it is drawn, and the addresses, whose letters are none of the words: what is
+ * behind the words of a link, and all of a line that says where a link by name goes. Asked again for the same text, it is
+ * not read again.
+ */
+function readOf(text: string): Read {
+	if (read?.text === text) return read;
+	const addresses: Place[] = [];
 	const parts = wordRuns(text).map(([from, to]): Part => ({ from, to, marked: [], signs: [] }));
 	/** Whether the next one is another cell of the same line. */
 	const cells = parts.map(({ to }, i) => Boolean(parts[i + 1]) && !text.slice(to, parts[i + 1]!.from).includes("\n"));
 	reader.parse(text).iterate({
 		enter: ({ name, from, to, node }) => {
+			if (name === "LinkReference") {
+				addresses.push({ from, to });
+				for (const part of parts.slice(...reached(parts, { from, to }))) for (part.from = Math.max(part.from, Math.min(to, part.to)); part.from < part.to && /\s/.test(text[part.from]!); ) part.from++;
+				return false;
+			}
 			const isSign = ONE_SIGN.has(name) && !(name === "URL" && node.parent?.name === "Link");
 			const own = MARKS[name] ? node.getChildren(MARKS[name]) : [];
 			if (!isSign && own.length < 2) return;
@@ -51,6 +62,7 @@ function partsOf(text: string): Part[] {
 			// A star in one cell and a star in the next are no pair, also in a row that is no table yet.
 			for (let i = first; i < end - 1; i++) if (cells[i]) return;
 			// A link's words end where the second of its marks stands.
+			if (name === "Link" && own.length > 1) addresses.push({ from: own[1]!.from, to });
 			const mark = own.length > 1 ? { name, span: { from, to, begins: own[0]!.to, ends: own[1]!.from } } : null;
 			// The blanks that keep a backtick apart from those around it are part of these.
 			if (mark && name === "InlineCode" && /^ .*[^ ].* $/s.test(text.slice(mark.span.begins, mark.span.ends)) && (text[mark.span.begins + 1] === "`" || text[mark.span.ends - 2] === "`")) mark.span.begins++, mark.span.ends--;
@@ -79,8 +91,8 @@ function partsOf(text: string): Part[] {
 			marked.push({ name: "Highlight", span: { from, to, begins: from + 2, ends: to - 2 } });
 		}
 	}
-	read = { text, parts };
-	return parts;
+	read = { text, parts: parts.filter(({ from, to }) => from < to), addresses };
+	return read;
 }
 
 /** Whether marks between these two are some for Markdown: the words are on the side of `inside`. */
@@ -110,12 +122,14 @@ type Letter = { at: number; on: boolean; chosen: boolean; of: Marked | null; one
  * - In code what has no blank in it is one word, and one behind a backslash takes that along, which is no sign there.
  * - A cursor in a word or beside it is for that word, also where marks that are not shown stand between them. At the end
  *   of a pair's words the key goes out of the pair, and from right behind it in again: bold ends with the key that began it.
+ * - The address of a link has none, and the key does nothing there: code in it was no code, and the link led nowhere.
  * - Anywhere else there is an empty pair around the cursor, which goes with the next press.
  *
  * What is chosen stays that. The places come in the order of the text.
  */
 export function toggleMarks(text: string, places: readonly Place[], marker: string): { edits: TextChange[]; chosen: Place[] } {
 	const m = marker.length;
+	const { parts: all, addresses } = readOf(text);
 	/** The same without the blanks at its ends. */
 	const trimmed = (from: number, to: number): [number, number] => {
 		while (from < to && /\s/.test(text[from]!)) from++;
@@ -125,8 +139,8 @@ export function toggleMarks(text: string, places: readonly Place[], marker: stri
 	// A highlight ends with its line, the others with their paragraph.
 	const parts =
 		marker in NODE
-			? partsOf(text)
-			: partsOf(text).flatMap((part) =>
+			? all
+			: all.flatMap((part) =>
 					lineSegments(part.from, part.to, (pos) => (text.indexOf("\n", pos) + 1 || text.length + 1) - 1).map(([start, end]): Part => {
 						const [from, to] = trimmed(start, end);
 						return { from, to, marked: part.marked.filter(({ span }) => overlap(span, { from, to })), signs: part.signs.filter((sign) => overlap(sign, { from, to })) };
@@ -174,11 +188,12 @@ export function toggleMarks(text: string, places: readonly Place[], marker: stri
 			if (from < ends && to > begins) [from, to] = [Math.min(from, begins), Math.max(to, ends)];
 		}
 		while (!first && text[from - 1] === "\\") from--;
-		// Beside a backtick that is a letter the marks would be more backticks: all that is glued together is code then.
+		// Beside a backtick that is a letter the marks would be more backticks: what is glued on there is code as well then.
 		const { from: begin, to: end } = partAt(to);
-		if (!first && !last && (text[from - 1] === "`" || text[to] === "`")) {
-			while (from > begin && /\S/.test(text[from - 1]!) && !inside(from - 1)) from--;
-			while (to < end && /\S/.test(text[to]!) && !inside(to + 1)) to++;
+		if (!first && !last) {
+			const [before, behind] = [text[from - 1] === "`", text[to] === "`"];
+			while (before && from > begin && /\S/.test(text[from - 1]!) && !inside(from - 1)) from--;
+			while (behind && to < end && /\S/.test(text[to]!) && !inside(to + 1)) to++;
 		}
 		return { from, to };
 	};
@@ -233,12 +248,19 @@ export function toggleMarks(text: string, places: readonly Place[], marker: stri
 	/** Where each place is afterwards, once all the edits are known. */
 	const then: (() => Place)[] = [];
 	for (const each of places) {
+		// Right before the end of a link's words, and right behind the link, a cursor is in none of it.
+		if (addresses.some((address) => within(each, address) && (each.from < each.to || text[address.from] !== "]" || (each.from > address.from && each.to < address.to)))) {
+			then.push(() => ({ from: before(each.from), to: before(each.to) }));
+			continue;
+		}
 		const { from, to } = each.from < each.to ? asCode(each) : each;
 		const letters = (place: Place): Place => {
-			const has = lettersAround(text, place, marker);
+			const inside = text.slice(place.from, place.to);
+			// The end of a line alone has none around it: those are of the words in the two lines.
+			const has = /\S/.test(inside) || !inside.includes("\n") ? lettersAround(text, place, marker) : null;
 			if (has) edits.push({ from: has.from, to: has.begins, insert: "" }, { from: has.ends, to: has.to, insert: "" });
 			// Around blanks alone marks are none.
-			else if (/\S/.test(text.slice(place.from, place.to))) edits.push({ from: place.from, to: place.from, insert: marker }, { from: place.to, to: place.to, insert: marker });
+			else if (/\S/.test(inside)) edits.push({ from: place.from, to: place.from, insert: marker }, { from: place.to, to: place.to, insert: marker });
 			return has ? { from: has.begins, to: has.ends } : place;
 		};
 		if (from < to) {
@@ -273,8 +295,12 @@ export function toggleMarks(text: string, places: readonly Place[], marker: stri
 		}
 		const word = wordAt(from);
 		if (!word) {
-			edits.push({ from, to, insert: marker + marker });
-			then.push(() => ({ from: before(from) + m, to: before(from) + m }));
+			const pair = { from, to, insert: marker + marker };
+			edits.push(pair);
+			then.push(() => {
+				const at = before(from) + (edits.includes(pair) ? m : 0);
+				return { from: at, to: at };
+			});
 			continue;
 		}
 		const words = wordsIn(asCode(word));
@@ -305,6 +331,8 @@ export function toggleMarks(text: string, places: readonly Place[], marker: stri
 	for (const [i, region] of regions.entries()) edits.push(...marksIn(text, region, lettersOf[i]!, on, marker));
 
 	edits.sort((a, b) => a.from - b.from || a.to - b.to);
+	// With several cursors one can be between the two stars that the word of another loses. Nothing is put in there.
+	for (let i = 1; i < edits.length; ) edits[i]!.from < edits[i - 1]!.to ? edits.splice(i, 1) : i++;
 	/** Where a place is afterwards: before what is put in there, or behind it. In what was taken out it is where that began, or ended. */
 	const before = (at: number) => {
 		let moved = 0;

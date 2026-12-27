@@ -216,8 +216,8 @@ export function Modal(props: {
 			setDepth(stack.length);
 			syncIsolation();
 			if (!wasTop && !containedFocus) return;
-			// Back to what had the keyboard; when that was document.body, is gone, or cannot take it, the underlying modal or center fallback (I-02 / P2-2).
-			if (previous && previous !== document.body && previous.isConnected && !previous.closest("[inert]")) previous.focus();
+			// Back to what had the keyboard, without a scroll: a document that is longer than its window went to its top. When that was document.body, is gone, or cannot take it, the underlying modal or center fallback (I-02 / P2-2).
+			if (previous && previous !== document.body && previous.isConnected && !previous.closest("[inert]")) previous.focus({ preventScroll: true });
 			if (!previous || previous === document.body || (typeof document !== "undefined" && document.activeElement !== previous)) {
 				const nextTop = stack[stack.length - 1]?.dialog();
 				if (nextTop && nextTop.isConnected) nextTop.focus();

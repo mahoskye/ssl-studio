@@ -53,15 +53,17 @@ function project() {
 describe("fetch and pull", () => {
 	test("[REQ-21] a fetch says what is waiting and leaves the folder alone; a pull brings it in", async () => {
 		const p = project();
-		expect((await p.git.fetch()).message).toBe("Fetched. Nothing new for this branch.");
+		// Nothing in the window shows that it was asked: `idle` has it said.
+		expect(await p.git.fetch()).toMatchObject({ message: "Fetched. Nothing new for this branch.", idle: true });
 		p.theirCommit("B.ssl", "two\n");
 		const fetched = await p.git.fetch();
 		expect(fetched).toMatchObject({ ok: true, message: "Fetched. 1 commit to pull." });
+		expect(fetched.idle).toBeUndefined();
 		expect((await p.git.status())!.behind).toBe(1);
 		expect(() => readFileSync(join(p.mine, "B.ssl"))).toThrow();
 		expect(await p.git.pull()).toMatchObject({ ok: true, message: "Pulled 1 commit from origin/main." });
 		expect(readFileSync(join(p.mine, "B.ssl"), "utf8")).toBe("two\n");
-		expect((await p.git.pull()).message).toBe("Nothing to pull: origin/main has nothing new.");
+		expect(await p.git.pull()).toMatchObject({ message: "Nothing to pull: origin/main has nothing new.", idle: true });
 	}, 30_000);
 
 	test("[REQ-21] where both sides went on, a pull changes nothing until it is told to merge", async () => {
@@ -114,7 +116,7 @@ describe("push", () => {
 		expect(await p.git.push()).toMatchObject({ ok: true, message: "Pushed 1 commit to origin/main." });
 		expect(at(p.remote)("rev-list", "--count", "main")).toBe("2");
 		expect(at(p.remote)("rev-list", "--count", "other")).toBe("1");
-		expect((await p.git.push()).message).toBe("Nothing to push: origin/main has everything.");
+		expect(await p.git.push()).toMatchObject({ message: "Nothing to push: origin/main has everything.", idle: true });
 		at(p.theirs)("pull", "-q", "--ff-only", "origin", "main");
 		p.theirCommit("B.ssl", "two\n");
 		p.add(p.mine, "D.ssl", "four\n");

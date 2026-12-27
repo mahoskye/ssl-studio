@@ -316,7 +316,7 @@ describe("PlanView.tsx — pure helpers & layout invariants", () => {
 		expect(src).toMatch(/catch \(e: any\) \{\s*if \(run !== layoutRun\) return;/);
 
 		// Text -> Chart fit() effect watches isTextMode() and layout().
-		expect(src).toMatch(/createEffect\(\s*\(\) => \[isTextMode\(\), layout\(\)\] as const,\s*\(\[inText, l\]\) => \{\s*if \(inText \|\| !l \|\| fitted\) return;\s*if \(fit\(\)\)/);
+		expect(src).toMatch(/createEffect\(\s*\(\) => \[isTextMode\(\), layout\(\)\] as const,\s*\(\[inText, l\]\) => \{\s*if \(inText \|\| !l \|\| fitted\) return;\s*if \(fitAgain\(\)\)/);
 
 		// Float-bar non-editing buttons call refocus().
 		const floatBarIdx = src.indexOf('class="plan-float-bar"');

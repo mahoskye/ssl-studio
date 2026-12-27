@@ -7,7 +7,7 @@ import { withBrowse } from "./browseStandIn";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createRoot, createSignal, flush, snapshot } from "solid-js";
+import { createRoot, createSignal, flush, getOwner, runWithOwner, snapshot } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { checkTables } from "../src/shared/docTables";
 import { allOklchThemes } from "../src/shared/oklchTheme";
@@ -440,6 +440,7 @@ const { trackPlan } = await import("../src/view/plan/check");
 const { parsePlan, printPlan } = await import("../src/view/plan/model");
 const { addQuestions, planHash, printSpec } = await import("../src/view/plan/assist");
 const { nodePrints, recordBuilt } = await import("../src/view/plan/built");
+const { forgetPlaces, placesGoAlong } = await import("../src/view/editor/places");
 const { activePlanBridge, builderRequests, pendingField, registerPlanBridge, requestPlanPaletteTab, planPaletteTabRequest } = await import("../src/view/plan/planBridge");
 const { PlanView, planPictureSuggestedPath } = await import("../src/view/plan/PlanView");
 const { PlanTextView, planTextUndoAction, resolveBuilderSaveMode } = await import("../src/view/plan/PlanTextView");
@@ -2239,6 +2240,78 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 
 		const textViewSrc = readSrc("src/view/plan/PlanTextView.tsx");
 		expect(textViewSrc).toContain('if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f")');
+	});
+
+	test("[REQ-07] a chart shows the part that was looked at when one comes back to its tab, and is fitted again the way it was", async () => {
+		const { planPath } = setupPlanWorkspace();
+		const g = globalThis as any;
+		const path = canonical(planPath);
+		forgetPlaces();
+		/** Shows the chart in a window of that size, presses keys in it, leaves the tab. Says where the chart stood then. */
+		const shown = async (size: { width: number; height: number }, ...keys: string[]) => {
+			let page: any;
+			const drawn = <T,>(draw: () => T): T => {
+				g.__sslCaptureJsx = true;
+				try {
+					return draw();
+				} finally {
+					delete g.__sslCaptureJsx;
+				}
+			};
+			const [owner, dispose] = createRoot((d) => ((page = drawn(() => PlanView({ path, group: 0, mode: "chart" }))), [getOwner(), d] as const));
+			// What is drawn is read once when it is made, so it is made anew each time it is looked at.
+			const find = (node: any, is: (props: any) => boolean): any => (Array.isArray(node) ? node.map((each) => find(each, is)).find(Boolean) : node?.props && (is(node.props) ? node.props : find(node.props.children, is)));
+			const part = (is: (props: any) => boolean) => find(runWithOwner(owner, () => drawn(() => page.props.children.props.children(() => page.props.children.props.when))), is);
+			try {
+				flush();
+				const canvas = part((props) => props["aria-label"]?.startsWith?.("Plan chart."));
+				const el = { getBoundingClientRect: () => ({ left: 0, top: 0, ...size }), focus() {}, closest: () => null };
+				canvas.ref(el);
+				const at = () => part((props) => Boolean(props.when) && /^translate\(.*scale/.test(props.children?.props?.transform ?? ""))?.children.props.transform as string | undefined;
+				for (let tries = 0; tries < 200 && !at(); tries++) (await new Promise((next) => setTimeout(next, 5)), flush());
+				await new Promise((next) => setTimeout(next, 5));
+				flush();
+				for (const key of keys) canvas.onKeyDown({ key, preventDefault() {}, stopPropagation() {}, target: el, currentTarget: el }), flush();
+				return at()!;
+			} finally {
+				dispose();
+				await new Promise((next) => setTimeout(next, 5));
+			}
+		};
+		// What lays a chart out takes these from the window. The other tests here have no layout.
+		const lent = Object.entries({ Math, Array, Date, JSON, Object }).filter(([name]) => !(name in g.window));
+		for (const [name, own] of lent) g.window[name] = own;
+		const frame = g.requestAnimationFrame;
+		g.requestAnimationFrame = (draw: () => void) => setTimeout(draw);
+		const [wide, low, lower] = [{ width: 1200, height: 800 }, { width: 300, height: 90 }, { width: 280, height: 70 }];
+		try {
+			const [first, left] = [await shown(wide), await shown(wide, "-", "-")];
+			expect(left).not.toBe(first);
+			expect([await shown(wide), await shown(low)]).toEqual([left, left]);
+			// A chosen step is brought into sight when it is chosen, and not when one comes back to a part that has it not.
+			forgetPlaces();
+			setState((s) => void (s.cursor = { ...s.cursor, line: 1 + documents.get(path)!.model.getValue().split("\n").findIndex((line) => line.includes("Receive sample")) }));
+			flush();
+			const near = await shown(wide, ..."++++++");
+			expect(await shown(wide)).toBe(near);
+			// Under another name it is the same chart, and the first name has none.
+			placesGoAlong(path, "/ws/design/Other.plan.json");
+			setState((s) => void (s.cursor = { ...s.cursor, line: 1 }));
+			expect(await shown(wide)).toBe(first);
+			// Fitted to a window that has another size by then, it is fitted to that one: the whole of it, or what can be read of it.
+			const [legible, whole] = [(forgetPlaces(), await shown(lower)), await shown(lower, "0")];
+			expect(whole).not.toBe(legible);
+			for (const [key, as] of [[[], legible], [["0"], whole]] as const) {
+				forgetPlaces();
+				await shown(low, ...key);
+				expect(await shown(lower)).toBe(as);
+			}
+		} finally {
+			for (const [name] of lent) delete g.window[name];
+			if (frame) g.requestAnimationFrame = frame;
+			else delete g.requestAnimationFrame;
+			forgetPlaces();
+		}
 	});
 
 	test("[D14][KNOB-02][REQ-02][REQ-03][REQ-24] plan.direction persists in localStorage as a viewer preference, works on Read-Only plans, and never mutates .plan.json", () => {

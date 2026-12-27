@@ -7,13 +7,18 @@ const nothing = { dispose() {} };
 const stub = (over: Record<string, unknown> = {}): any =>
 	new Proxy(over, { get: (at: any, name) => (name in at ? at[name] : name === "then" ? undefined : String(name).startsWith("on") ? () => nothing : () => undefined) });
 
-export async function realModel(text: string, { language = "plaintext", uri = null }: { language?: string; uri?: unknown } = {}): Promise<any> {
+export const realModel = async (text: string, { language = "plaintext", uri = null }: { language?: string; uri?: unknown } = {}): Promise<any> => (await realModels())(text, language, uri);
+
+/** Makes text models that have one Undo between them, as those of the app do: each has its steps by its uri. */
+export async function realModels(): Promise<(text: string, language: string, uri: unknown) => any> {
 	const { TextModel } = await import(`${base}editor/common/model/textModel.js`);
 	const { UndoRedoService } = await import(`${base}platform/undoRedo/common/undoRedoService.js`);
 	const configuration = { brackets: null, comments: null, characterPair: null, getAutoClosingPairs: () => ({}), getSurroundingPairs: () => [], bracketsNew: { getBracketInfo: () => null, brackets: [] } };
-	return new TextModel(text, language, TextModel.DEFAULT_CREATION_OPTIONS, uri, new UndoRedoService(stub(), stub()), stub(), stub({ getLanguageConfiguration: () => configuration }), {
-		createInstance: () => stub({ getLanguageId: () => language }),
-	});
+	const undo = new UndoRedoService(stub(), stub());
+	return (text, language, uri) =>
+		new TextModel(text, language, TextModel.DEFAULT_CREATION_OPTIONS, uri, undo, stub(), stub({ getLanguageConfiguration: () => configuration }), {
+			createInstance: () => stub({ getLanguageId: () => language }),
+		});
 }
 
 /** An editor that has the model and not the keyboard: the code editor under a document, or the other half of a split. */

@@ -59,6 +59,7 @@ import {
 import { hydrateImagesInElement, saveImageAttachment } from "./imageResolve";
 import { colourCode } from "./markdownCode";
 import { hydrateMathInElement } from "./markdownHtml";
+import { keptByPath } from "./places";
 
 const TASK_AFTER_QUOTE_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)\[([ xX])\](?:[ \t]|$)/;
 
@@ -125,7 +126,7 @@ export function calloutCommitText(
 
 /** Remembered callout fold toggles so collapsing/expanding persists across Live <-> Read switches. */
 const CALLOUT_FOLD_STATE_MAX = 200;
-const calloutFoldState = new Map<string, boolean>();
+const calloutFoldState = keptByPath(new Map<string, boolean>());
 onWorkspaceFullReset(() => {
 	calloutFoldState.clear();
 });

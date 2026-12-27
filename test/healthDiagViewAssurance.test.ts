@@ -1443,11 +1443,11 @@ describe("Full Solid 2.0.3 dev-runtime mounts, async trackToml seq-guard, and CS
 			".bottom-bar .bottom-action.active, .bottom-bar .bottom-action.on, .bottom-bar .menu.bottom-action.on > button { color: var(--strong-fg); background: color-mix(in srgb, var(--accent) 16%, var(--panel-bg));",
 		);
 		expect(cssSrc).toContain(".output:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }");
-		expect(cssSrc).toContain("@container bottom (max-width: 440px)");
-		expect(cssSrc).toContain("@container problems (max-width: 480px)");
+		expect(cssSrc).toContain("@container bottom (max-width: 33.8em)");
+		expect(cssSrc).toContain("@container problems (max-width: 36.9em)");
 		expect(cssSrc).toContain(".pt-code, .pt-file-dir { display: none; }");
-		expect(cssSrc).toContain("@container problems (max-width: 420px)");
-		expect(cssSrc).toContain("@container problems (max-width: 260px)");
+		expect(cssSrc).toContain("@container problems (max-width: 32.3em)");
+		expect(cssSrc).toContain("@container problems (max-width: 20em)");
 	});
 });
 

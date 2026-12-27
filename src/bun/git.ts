@@ -2083,7 +2083,7 @@ export class Git {
 			const ran = await this.aside(remote ? ["fetch", "--end-of-options", remote] : ["fetch"], { guard });
 			if (ran.code !== 0) return this.failed("fetch", ran);
 			const waiting = branch?.merge ? await this.missing("HEAD", "@{upstream}") : 0;
-			return { ok: true, message: waiting ? `Fetched. ${commits(waiting)} to pull.` : "Fetched. Nothing new for this branch.", said: withoutSecrets(ran.err) };
+			return { ok: true, ...(waiting ? { message: `Fetched. ${commits(waiting)} to pull.` } : { message: "Fetched. Nothing new for this branch.", idle: true as const }), said: withoutSecrets(ran.err) };
 		});
 	}
 
@@ -2105,7 +2105,7 @@ export class Git {
 			if (named.code !== 0 || !upstream.startsWith("refs/")) return { ok: false, message: `${branch.remote} no longer has the branch ${branch.merge}.` };
 			const from = upstream.replace(/^refs\/(remotes|heads)\//, "");
 			const waiting = await this.missing("HEAD", upstream);
-			if (!waiting) return { ok: true, message: `Nothing to pull: ${from} has nothing new.` };
+			if (!waiting) return { ok: true, message: `Nothing to pull: ${from} has nothing new.`, idle: true };
 			const ran = await this.run(["pull", "--no-edit", ...(options.merge ? ["--no-rebase"] : []), ".", upstream], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
 			if (ran.code === 0) return { ok: true, message: `Pulled ${commits(waiting)} from ${from}.`, said: text(ran.out).trim() };
 			const said = `${text(ran.out)}\n${ran.err}`.trim();
@@ -2159,7 +2159,7 @@ export class Git {
 				return this.failed("push", ran);
 			}
 			const said = withoutSecrets(ran.err);
-			if (/Everything up-to-date/i.test(said)) return { ok: true, message: `Nothing to push: ${remote}/${name} has everything.`, said };
+			if (/Everything up-to-date/i.test(said)) return { ok: true, message: `Nothing to push: ${remote}/${name} has everything.`, idle: true, said };
 			return { ok: true, message: publish && !known ? `Pushed ${branch.name} to ${remote}. It follows ${remote}/${name} from now on.` : sending ? `Pushed ${commits(sending)} to ${remote}/${name}.` : `Pushed to ${remote}/${name}.`, said };
 		});
 	}

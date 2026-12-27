@@ -1441,12 +1441,6 @@ on("debug", (event: DebugEvent) => {
 	}
 });
 
-export function breakpointsForPath(path: string | null): DebugBreakpoint[] {
-	if (!path) return [];
-	const target = canonical(path);
-	return debug.breakpoints.filter((b) => canonical(b.path) === target);
-}
-
 async function applyBreakpointsForFile(path: string, nextForFile: DebugBreakpoint[]) {
 	const root = snapshot(state).workspace?.root;
 	if (!root || !pathInActiveWorkspace(path, root)) return;

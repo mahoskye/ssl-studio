@@ -931,6 +931,16 @@ export function parseClipboardGrid(raw: string): string[][] {
 }
 
 /**
+ * What a copied block puts onto cells that are marked, `rows` by `cols` of them: itself again and again where they are a
+ * whole number of it that way, as in Excel and Sheets. So one value fills them all. Otherwise it goes there once.
+ */
+export function filledGrid(grid: string[][], rows: number, cols: number): string[][] {
+	const width = grid.reduce((most, row) => Math.max(most, row.length), 0);
+	const wide = cols % width ? grid : grid.map((row) => Array.from({ length: cols }, (_, c) => row[c % width] ?? ""));
+	return rows % grid.length ? wide : Array.from({ length: rows }, (_, r) => wide[r % wide.length]!);
+}
+
+/**
  * Goes over the line breaks of a table's text, saying of each where it starts and ends and whether it is inside a
  * quoted cell. A quote opens a cell where `parseCsv` takes it to: at the start of a row, or right after the
  * delimiter. Anywhere else it is a character of its cell (`Join(list, ",")` in a tab-separated file opens nothing).

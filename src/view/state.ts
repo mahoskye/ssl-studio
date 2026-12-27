@@ -47,7 +47,9 @@ import { flushDebugPersistedState, migrateDebugWorkspaceKey, pruneDebugStateForW
 import { reconcileTidyWorkspace, resetTidy } from "./agent/tidy";
 import { resetBuildRuns } from "./plan/buildRun";
 import { resetAssists } from "./plan/run";
+import { carryUndo } from "./editor/carryUndo";
 import { clearEditorViewStates } from "./editor/EditorGroup";
+import { keepPlaces, placesGoAlong } from "./editor/places";
 import { invalidateImageCache } from "./editor/imageResolve";
 import { hasConflictMarks } from "../shared/gitStatus";
 import { baseName, dirName, isInside, plainFileError } from "../shared/paths";
@@ -161,6 +163,9 @@ const [state, setStore] = createStore({
 	/** Every notice not cleared yet, on screen or not: what the bell in the status bar opens. */
 	notices: [] as Message[],
 	noticesOpen: false,
+	/** What was said last and is not shown (`mention`), and how often something was. */
+	mentioned: "",
+	mentions: 0,
 	/** The newest notice that was there when that list was last looked at. */
 	noticesSeen: 0,
 	output: [] as string[],
@@ -223,6 +228,23 @@ export function notify(text: string, kind: Message["kind"] = "info", action?: Me
 	};
 	setTimeout(leave, NOTICE_MS);
 }
+
+/**
+ * Says what was done where the window shows it by itself: the files of a commit leave the list, the branch in the status
+ * bar has another name, pasted cells are there and chosen. As in VS Code that puts no notice over the work (ADR 0103):
+ * Output has it, and it is read aloud.
+ */
+export function mention(text: string) {
+	const safe = redactSecrets(text);
+	log(safe, "studio", "info");
+	setState((s) => {
+		s.mentioned = safe;
+		s.mentions += 1;
+	});
+}
+
+/** What came of something that shows by itself when it is done. Not done, it is a notice, which says why. */
+export const mentionDone = (done: boolean, text: string) => (done ? mention(text) : notify(text, "error"));
 
 /** Takes notices off the screen; the bell still has them. */
 export const tuckAway = (ids: readonly number[]) =>
@@ -1141,7 +1163,7 @@ export async function addWorkspaceFolder(
 		if (!updated || workspaceResetEpoch() !== startEpoch) return null;
 		await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
 		const addedFolder = workspaceFolders(updated).at(-1);
-		if (addedFolder) notify(`Added “${addedFolder.name}” to workspace.`);
+		if (addedFolder) mention(`Added “${addedFolder.name}” to workspace.`);
 		return updated;
 	} finally {
 		liveMutationsInFlight--;
@@ -1240,7 +1262,7 @@ export async function removeWorkspaceFolder(folderPath: string): Promise<boolean
 		// Not done, because another window has the folder this needs: the backend has said so (ADR 0072).
 		if (workspaceFolders(updated).some((f) => canonical(f.path) === canonical(target.path))) return false;
 		await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey, closedFolder: target.path });
-		notify(`Removed “${target.name}” from workspace.`);
+		mention(`Removed “${target.name}” from workspace.`);
 		return true;
 	} finally {
 		liveMutationsInFlight--;
@@ -1271,7 +1293,7 @@ export async function setPrimaryFolder(folderPath: string): Promise<boolean> {
 		if (!updated || workspaceResetEpoch() !== startEpoch) return false;
 		if (canonical(updated.root) !== canonical(target.path)) return false; // Another window has it (ADR 0072).
 		await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
-		notify(`“${target.name}” is now the Primary workspace folder.`);
+		mention(`“${target.name}” is now the Primary workspace folder.`);
 		return true;
 	} finally {
 		liveMutationsInFlight--;
@@ -1334,7 +1356,7 @@ export async function setFolderReadOnly(folderPath: string, readOnly: boolean): 
 		if (!updated || workspaceResetEpoch() !== startEpoch) return false;
 		if (Boolean(workspaceFolders(updated).find((f) => canonical(f.path) === canonical(target.path))?.readOnly) !== readOnly) return false; // Another window has it (ADR 0072).
 		await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
-		notify(readOnly ? `“${target.name}” marked read-only.` : `“${target.name}” is now writable.`);
+		mention(readOnly ? `“${target.name}” marked read-only.` : `“${target.name}” is now writable.`);
 		return true;
 	} finally {
 		liveMutationsInFlight--;
@@ -2480,6 +2502,22 @@ function attachUntitledKept(kept: KeptText): boolean {
 	return true;
 }
 
+/** What was not saved in it is given up: what goes with the lines, as breakpoints do, is where the file has them again. */
+function giveUpUnsaved(doc: Doc) {
+	if (!doc.binary && !doc.model.isDisposed()) writeAnew(doc.model, doc.savedText, []);
+}
+
+/** An open file goes on under another path, as `now`: where one is in it, and what can be undone, are there too. Says whether Undo is. */
+function goesOnAs(now: Doc, was: Doc): boolean {
+	placesGoAlong(was.path, now.path);
+	return carryUndo(was.model, now.model);
+}
+
+/** Its view is a new one then, and what had the keyboard in the old one is gone: the new one has it. */
+function keyboardGoesAlong() {
+	if (typeof document !== "undefined" && document.activeElement === document.body) focusEditor();
+}
+
 function disposeDoc(doc: Doc) {
 	doc.validatorDispose?.();
 	doc.validatorDispose = undefined;
@@ -3274,8 +3312,7 @@ export async function closeTab(
 		forgetPlace(closePath);
 		const doc = docs.get(closePath);
 		if (doc) {
-			// What was not saved is given up: what goes with the lines, as breakpoints do, is where the file has them again.
-			if (snapshot(state).dirty[closePath] && !isUntitled(closePath)) writeAnew(doc.model, doc.savedText, []);
+			if (snapshot(state).dirty[closePath] && !isUntitled(closePath)) giveUpUnsaved(doc);
 			docs.delete(closePath);
 			disposeDoc(doc);
 			setState((s) => {
@@ -3364,9 +3401,6 @@ export async function closeAllTabs(only?: number, options?: { prompt?: typeof ch
 	}
 }
 
-/** Told when a tab is about to leave its group for another: the group keeps where the cursor was in it, to hand on. */
-export const tabLeaving = new Set<(group: number, path: string) => void>();
-
 /** Moves the open tab to the other group, making one when there is only one. The keyboard's way to do what a drag does. */
 export function sendTabAcross() {
 	const cur = snapshot(state);
@@ -3386,7 +3420,7 @@ export function sendTabAcross() {
 export function moveTab(path: string, from: number, to: number, before: string | null) {
 	// A tab that is put somewhere by hand is one to keep.
 	keepTab(path);
-	if (from !== to) tabLeaving.forEach((told) => told(from, path));
+	if (from !== to) keepPlaces(path, from);
 	const curGroups = snapshot(state).groups as Group[];
 	const next = movedAcross(curGroups, path, from, to, before);
 	const removedGroup = next.groups.length < curGroups.length;
@@ -3495,6 +3529,12 @@ pathChanges.renamed.add((rename) => {
 	for (let i = 0; i < closedTabs.length; i++) {
 		closedTabs[i] = rename(closedTabs[i]!);
 	}
+	// Where it was left, for the next time the folder is opened.
+	for (const [path, place] of [...(places?.at ?? [])])
+		if (rename(path) !== path) {
+			forgetPlace(path);
+			rememberPlace(rename(path), place);
+		}
 });
 
 pathChanges.gone.add((gone) => {
@@ -3563,6 +3603,7 @@ export function fileRenamed(oldPath: string, newPath: string) {
 				writeAnew(prevTarget.model, text, monaco.editor.getEditors());
 			}
 			prevTarget.savedVersion = !dirty && text === doc.savedText ? prevTarget.model.getAlternativeVersionId() : -1;
+			placesGoAlong(path, target);
 			moved = prevTarget;
 		} else {
 			if (prevTarget && prevTarget !== doc) {
@@ -3570,6 +3611,8 @@ export function fileRenamed(oldPath: string, newPath: string) {
 				staleTarget = prevTarget;
 			}
 			moved = attach(target, text, { text: doc.savedText, mtime: doc.mtime });
+			// The numbers of its versions are those of before: Undo back to what was saved leaves nothing to save.
+			if (goesOnAs(moved, doc)) moved.savedVersion = dirty ? doc.savedVersion : moved.model.getAlternativeVersionId();
 			moved.encoding = doc.encoding;
 			moved.binary = doc.binary;
 		}
@@ -3596,6 +3639,7 @@ export function fileRenamed(oldPath: string, newPath: string) {
 	});
 	// Commit updated tabs before disposing old Monaco models so editors detach first.
 	flush();
+	keyboardGoesAlong();
 	for (const { path, target, doc, staleTarget } of moves) {
 		clearEditorViewStates(path);
 		invalidateImageCache(path);
@@ -3946,10 +3990,12 @@ export async function save(
 			}
 			existing.savedVersion = stillDirty ? -1 : existing.model.getAlternativeVersionId();
 			realDoc = existing;
+			placesGoAlong(path, target);
 		} else {
 			realDoc = attach(target, currentText, { text, mtime: created.mtime });
+			const undone = goesOnAs(realDoc, doc);
 			// The editor's text may differ from the file's in its line ends alone, and is saved all the same.
-			realDoc.savedVersion = stillDirty ? -1 : realDoc.model.getAlternativeVersionId();
+			realDoc.savedVersion = !stillDirty ? realDoc.model.getAlternativeVersionId() : undone ? version : -1;
 			realDoc.encoding = created.encoding ?? doc.encoding ?? "utf-8";
 		}
 		setState((s) => {
@@ -3972,10 +4018,12 @@ export async function save(
 		});
 		// Commit the promoted tab before disposing the untitled Monaco model so editors detach first.
 		flush();
+		keyboardGoesAlong();
 		// A file that had a name keeps it, and what is known of it: it is another one that is open now.
 		if (!named) pathChanges.renamed.forEach((told) => told((p) => (p === path ? target : p)));
 		clearEditorViewStates(path);
 		if (wasBinary) invalidateImageCache(target);
+		if (named) giveUpUnsaved(doc);
 		if (docs.get(path) === doc) docs.delete(path);
 		disposeDoc(doc);
 		session.saved(realDoc.model);

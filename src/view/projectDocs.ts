@@ -150,7 +150,7 @@ import {
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, notify, openFile, pathInWorkspace, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { sayCallsLeft } from "./renames";
 
 const today = () => localDay();
@@ -6442,18 +6442,14 @@ export async function closeoutTicket(ticketPath: string, key: string): Promise<v
 	// A record that was asked for and not made is said here too, where the close-out is summed up: why is in the
 	// notice raised when it failed.
 	const unrecorded = picked !== DONE_ONLY && !stateUpdated ? ` ${STATE_FILE} was not written.` : "";
-	notify(
-		`Closed out ${key}${detail}.${unrecorded}`,
-		"info",
-		hasStale
-			? {
-					label: "Update catalogs",
-					run: () => {
-						if (sameWorkspace(startRoot, startWsKey, startEpoch)) void updateCatalogs();
-					},
-				}
-			: undefined,
-	);
+	const closed = `Closed out ${key}${detail}.${unrecorded}`;
+	if (!hasStale) return unrecorded ? notify(closed) : mention(closed);
+	notify(closed, "info", {
+		label: "Update catalogs",
+		run: () => {
+			if (sameWorkspace(startRoot, startWsKey, startEpoch)) void updateCatalogs();
+		},
+	});
 }
 
 /** Computes inline protected character ranges on one Markdown line (code spans, comments, wikilinks, link destinations, HTML tags/attributes, bare URLs). */
@@ -6675,7 +6671,7 @@ export async function setActiveTicket(key: string | null): Promise<void> {
 	const clean = key?.trim() || null;
 	const saved = await saveSetting({ activeTicket: clean }, "workspace");
 	if (!saved || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-	notify(clean ? `Active ticket set to ${clean} (Agent, Git, Search & Graph follow it).` : "Cleared active ticket focus.");
+	mention(clean ? `Active ticket set to ${clean} (Agent, Git, Search & Graph follow it).` : "Cleared active ticket focus.");
 	// Without tickets here the pin goes once nothing is active, and the keyboard that was on it goes to the editor.
 	setTimeout(() => {
 		const has = typeof document === "undefined" ? null : document.activeElement;

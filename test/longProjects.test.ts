@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { WorkspaceFiles } from "../src/bun/workspace";
+import { assembleDeploymentRunbook } from "../src/shared/docExport";
 import { byName } from "../src/shared/nameOrder";
 import { nodePlaces, procedureGroups, type Node } from "../src/view/blocks/model";
 import { choices } from "../src/view/graph/model";
@@ -46,6 +47,9 @@ test("files and scripts are listed as one counts, whatever their capitals, in ev
 	// The files of the Problems, and its table sorted by file.
 	const tally = { errors: 1, warnings: 0, infos: 0, total: 1 } as any;
 	expect(sortProjectProblemFiles(mixed.map((name) => ({ canonPath: name, tally }) as any), new Set(), (each) => each.canonPath).map((each) => each.canonPath)).toEqual(counted);
+	// The scripts of a release, in its runbook.
+	const runbook = assembleDeploymentRunbook({ scripts: mixed.map((ref) => ({ ref, kind: "script", ticket: "" })) });
+	expect([...runbook.matchAll(/`(Export\d+\.ssl)`/gi)].map(([, name]) => name!).filter((name, i, all) => all.indexOf(name) === i)).toEqual(counted);
 	// The scripts and procedures to choose from in the call graph.
 	expect(choices({ nodes: mixed.map((name) => ({ id: name, name, path: name, kind: "procedure" }) as any) }, (path) => path).map((each) => each.name)).toEqual(counted);
 });

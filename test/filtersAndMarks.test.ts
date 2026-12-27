@@ -200,7 +200,7 @@ describe("the status bar, the Docs dots and a table's checkbox", () => {
 
 	test("every state dot keeps the room the ringed one needs", () => {
 		const css = source("src/view/style.css");
-		const block = css.slice(css.indexOf("@container docs (max-width: 380px)"));
+		const block = css.slice(css.indexOf("@container docs (max-width: 29.2em)"));
 		expect(block).toMatch(/\.doc-row \.doc-status \{[^}]*margin: 0 3px;/);
 		const active = block.match(/\.doc-row \.doc-status\.tone-active \{([^}]*)\}/)?.[1] ?? "";
 		expect(active).toContain("box-shadow: 0 0 0 2px var(--side-bg), 0 0 0 3px var(--accent)");

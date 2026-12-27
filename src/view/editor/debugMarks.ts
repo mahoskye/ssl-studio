@@ -2,6 +2,8 @@
 import { createEffect, createRoot, createSignal, onCleanup, runWithOwner, snapshot } from "solid-js";
 import { isSqlLanguage } from "../../shared/format";
 import type { DebugBreakpoint } from "../../shared/debugProtocol";
+import { linesAfter, type LineEdit, type LineNow } from "../../shared/lineMoves";
+import { textChanges } from "../../shared/textChanges";
 import {
 	activeExecutionFrame,
 	debug,
@@ -16,7 +18,7 @@ import {
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { canonical, documents, isInsideWorkspace, isUntitled, state, workspaceResetEpoch } from "../state";
 import { monaco } from "./monaco";
-import { writtenElsewhere } from "./writeAnew";
+import { placesIn, rangeOf, writtenElsewhere } from "./writeAnew";
 
 function escapeMonacoMarkdown(text: string): string {
 	return text.replace(/[\\`*_{}[\]()#+\-.!~|]/g, "\\$&");
@@ -110,40 +112,55 @@ function scriptOf(model: monaco.editor.ITextModel): string | null {
 	return path && documents.get(path)?.model === model && isDebuggablePath(path) ? path : null;
 }
 
-/** For how many changes that moved a breakpoint it is known where each was before. */
-const MOST_STEPS = 1000;
+/** For so many changes to a text it is known where each breakpoint was before, and for so many texts that were saved or that others wrote. */
+const MOST_STEPS = 20_000;
+const MOST_TEXTS = 8;
+
+type Placed = { bp: DebugBreakpoint; line: number };
+
+/** The texts of scripts that were closed with breakpoints in them. What another program does to them is seen when they are opened. */
+const closedAs = new Map<string, readonly string[]>();
 
 /**
  * Keeps the breakpoints of an open script with their lines while its text changes. The marks are in the text and not in
  * an editor that shows it, so this goes on behind another tab, where git and the agent write as well.
+ *
+ * There is one rule for it, whoever changes the text: a breakpoint is where its line is (`linesAfter`), and in a text that
+ * was here before it is where it was in it.
  */
 function follow(model: monaco.editor.ITextModel) {
 	let path: string | null = null;
-	/** Each with its mark in the text, the line it is at, and how long that line is. */
-	let marked: { bp: DebugBreakpoint; line: number; mark: string; length: number }[] = [];
-	let lineCount = model.getLineCount();
+	let marked: Placed[] = [];
+	let marks: string[] = [];
+	/** The lines as they were before the next change. Kept only while there is a breakpoint to look after. */
+	let texts: string[] | null = null;
 	let version = model.getAlternativeVersionId();
-	/** At which line each stood in the texts this one was, by the number a text has again after Undo. 0 where its line was deleted. */
-	const stood = new Map<number, ReadonlyMap<string, number>>();
-	const remember = (at: number, lines: ReadonlyMap<string, number>) => {
-		stood.set(at, lines);
-		if (stood.size > MOST_STEPS) stood.delete(stood.keys().next().value!);
-	};
-	/** Those that went with a line that was deleted. Undo brings them back with it. */
+	/** Those that went with a line that was taken out. They are back as soon as it is. */
 	const deleted = new Map<string, DebugBreakpoint>();
 	/** Those that came back so, and that the store does not have yet. */
 	const back = new Map<string, DebugBreakpoint>();
+	/** At which line each stands now, and stood in the texts this one was, by the number a text has again after Undo. 0 where its line was taken out. */
+	let standing: ReadonlyMap<string, number> = new Map();
+	const stood = new Map<number, ReadonlyMap<string, number>>();
+	/** The same by the text itself: git brings back what it took away. */
+	const stoodIn = new Map<string, ReadonlyMap<string, number>>();
 	/** Set while the store has not been told of the last changes. */
 	let telling: ReturnType<typeof setTimeout> | undefined;
 
-	const lines = (at: readonly { bp: DebugBreakpoint; line: number }[]) => new Map([...[...deleted.keys()].map((id) => [id, 0] as const), ...at.map(({ bp, line }) => [bp.id, line] as const)]);
+	const remember = <K,>(kept: Map<K, ReadonlyMap<string, number>>, at: K, most: number) => {
+		kept.delete(at);
+		kept.set(at, standing);
+		if (kept.size > most) kept.delete(kept.keys().next().value!);
+	};
 
-	const place = (at: readonly { bp: DebugBreakpoint; line: number }[]) => {
-		const marks = model.deltaDecorations(
-			marked.map(({ mark }) => mark),
+	const place = (at: readonly Placed[]) => {
+		marks = model.deltaDecorations(
+			marks,
 			at.map(({ bp, line }) => ({ range: new monaco.Range(line, 1, line, 1), options: drawn(bp) })),
 		);
-		marked = at.map(({ bp, line }, i) => ({ bp, line, mark: marks[i]!, length: model.getLineLength(line) }));
+		marked = [...at];
+		standing = new Map([...[...deleted.keys()].map((id) => [id, 0] as const), ...at.map(({ bp, line }) => [bp.id, line] as const)]);
+		texts = standing.size ? (texts ?? model.getLinesContent()) : null;
 	};
 
 	/** Tells the store where they are, if it has not been told. Says whether that changed anything there. */
@@ -161,68 +178,90 @@ function follow(model: monaco.editor.ITextModel) {
 		return true;
 	};
 
-	const changed = (e: monaco.editor.IModelContentChangedEvent) => {
-		const [was, linesWere] = [version, lineCount];
-		version = model.getAlternativeVersionId();
-		lineCount = model.getLineCount();
-		if (!marked.length && !deleted.size) return;
-		const inText = (line: number) => Math.max(1, Math.min(lineCount, line));
-		const before = lines(marked);
-		// The same text again: each is at the line where it was in it.
-		const again = e.isUndoing || e.isRedoing ? stood.get(version) : undefined;
-		// What another program wrote takes no breakpoint away: each goes with its line, also where that was moved, and where
-		// the line is gone it stays at the place.
-		const lineAfter = writtenElsewhere(model);
-		const deletes = e.isUndoing || e.isRedoing || lineAfter ? [] : e.changes.filter(({ range, text }) => range.endLineNumber > range.startLineNumber && text === "");
-		const replaces = lineAfter ? [] : e.changes.filter(({ range, text }) => range.endLineNumber > range.startLineNumber && text !== "");
-		const all = replaces.some(({ range, text }) => range.startLineNumber === 1 && range.endLineNumber >= linesWere && text.includes("\n"));
-		const markedAt = marked.map(({ mark, line }) => model.getDecorationRange(mark)?.startLineNumber ?? line);
-		const next: { bp: DebugBreakpoint; line: number }[] = [];
-		for (const [i, { bp, line, length }] of marked.entries()) {
+	/** Puts each where its line is in `now`, which `was` became by these edits. `again` is where they were in that text, if it was here before. */
+	const moveOn = (was: readonly string[], now: string[], edits: readonly LineEdit[], elsewhere: boolean, again?: ReadonlyMap<string, number>) => {
+		const lineNow = linesAfter(was, now, edits);
+		/** What others write takes no breakpoint away: where its line is gone it is on the next one that is left. */
+		const orNext = (line: number): LineNow | null => {
+			const itself = lineNow(line);
+			if (itself || !elsewhere) return itself;
+			for (let next = line + 1; next <= was.length; next++) if (lineNow(next)?.itself) return { line: lineNow(next)!.line, itself: false };
+			return { line: now.length, itself: false };
+		};
+		const found: (Placed & { sure: number })[] = [];
+		for (const { bp, line } of marked) {
 			const known = again?.get(bp.id);
-			// Only a line that is taken out whole takes its breakpoint along, not one that is joined to another.
-			const gone =
-				known === 0 ||
-				deletes.some(
-					({ range: { startLineNumber: from, startColumn, endLineNumber: to, endColumn } }) =>
-						(line > from && line < to) || (line === from && startColumn === 1) || (line === to && length > 0 && endColumn > length),
-				);
-			if (gone) {
-				deleted.set(bp.id, bp);
-				back.delete(bp.id);
-				continue;
-			}
-			// Where all of the text, or several lines with breakpoints, are written over, they keep the numbers of their lines.
-			const over = all || (replaces.length > 0 && markedAt.some((at, j) => j !== i && at === markedAt[i]));
-			next.push({ bp, line: known ?? inText(lineAfter ? lineAfter(line) : over ? line : markedAt[i]!) });
+			const there = known ? { line: known, itself: true } : known === 0 && !elsewhere ? null : orNext(line);
+			if (there) found.push({ bp, line: Math.min(there.line, now.length), sure: known ? 2 : there.itself ? 1 : 0 });
 		}
-		for (const [id, bp] of deleted) {
-			const line = again?.get(id);
-			if (!line) continue;
-			deleted.delete(id);
-			back.set(id, bp);
-			next.push({ bp, line });
-		}
-		const after = lines(next);
-		if ([...after].some(([id, line]) => before.get(id) !== line)) {
-			remember(was, before);
-			remember(version, after);
-		}
-		if (next.length !== marked.length || next.some(({ line }, i) => line !== markedAt[i])) place(next);
-		else marked = marked.map((each, i) => ({ ...each, line: next[i]!.line, length: model.getLineLength(next[i]!.line) }));
+		for (const [id, bp] of deleted) if (again?.get(id)) found.push({ bp, line: again.get(id)!, sure: 2 });
+		// Two are never on one line: it is that one's whose line it is.
+		const next = new Map<number, Placed>();
+		for (const { bp, line } of found.sort((a, b) => b.sure - a.sure)) if (!next.has(line)) next.set(line, { bp, line });
+		const kept = new Set([...next.values()].map(({ bp }) => bp.id));
+		for (const { bp } of marked) if (!kept.has(bp.id)) deleted.set(bp.id, bp), back.delete(bp.id);
+		for (const [id, bp] of deleted) if (kept.has(id)) deleted.delete(id), back.set(id, bp);
+		texts = now;
+		place([...next.values()].sort((a, b) => a.line - b.line));
 		clearTimeout(telling);
 		telling = setTimeout(tell, 250);
+	};
+
+	/** Where each was in the text that is here now, if it was here before: by Undo or Redo, or because others wrote it again. */
+	const stoodBefore = (e: monaco.editor.IModelContentChangedEvent, elsewhere: boolean): ReadonlyMap<string, number> | undefined => {
+		if (e.isUndoing || e.isRedoing) return stood.get(version);
+		if (!elsewhere) return undefined;
+		return stoodIn.get(model.getLinesContent().join("\n"));
+	};
+
+	const changed = (e: monaco.editor.IModelContentChangedEvent) => {
+		const was = version;
+		version = model.getAlternativeVersionId();
+		if (!texts || e.isEolChange) return;
+		remember(stood, was, MOST_STEPS);
+		const elsewhere = writtenElsewhere(model);
+		// The text as it was saved comes back too, when what was typed since is given up.
+		if (elsewhere || was === (path && documents.get(path)?.savedVersion)) remember(stoodIn, texts.join("\n"), MOST_TEXTS);
+		if (!e.isFlush && e.changes.every(({ range, text }) => range.startLineNumber === range.endLineNumber && !/[\r\n]/.test(text))) {
+			// Within its line nothing is moved.
+			for (const { range } of e.changes) texts[range.startLineNumber - 1] = model.getLineContent(range.startLineNumber);
+		} else moveOn(texts, model.getLinesContent(), e.changes, elsewhere, stoodBefore(e, elsewhere));
+		if (elsewhere) remember(stoodIn, texts.join("\n"), MOST_TEXTS);
+		remember(stood, version, MOST_STEPS);
 	};
 
 	/** Marks those the store has now. What it was not told of yet comes first: it calls this again. */
 	const draw = (bps: readonly DebugBreakpoint[]) => {
 		if (tell()) return;
 		path = scriptOf(model);
-		const here = path ? bps.filter((bp) => canonical(bp.path) === path && bp.line >= 1 && bp.line <= model.getLineCount()) : [];
-		if (here.length || marked.length) place(here.map((bp) => ({ bp, line: bp.line })));
+		const closed = path ? closedAs.get(path) : undefined;
+		if (path) closedAs.delete(path);
+		const lines = closed?.length ?? model.getLineCount();
+		const here = (path ? bps.filter((bp) => canonical(bp.path) === path && bp.line >= 1 && bp.line <= lines) : []).map((bp) => ({ bp, line: bp.line }));
+		const now = closed && here.length ? model.getLinesContent() : [];
+		const before = (now.length ? closed! : []).join("\n");
+		const changes = textChanges(before, now.join("\n"));
+		if (!changes.length) return void ((here.length || marked.length) && place(here));
+		// Another program wrote it while it was closed.
+		marked = here;
+		const { placeOf } = placesIn(before);
+		moveOn(
+			closed!,
+			now,
+			changes.map(({ start, endPrev, insert }) => ({ range: rangeOf(placeOf(start), placeOf(endPrev)), text: insert })),
+			true,
+		);
 	};
 	model.onDidChangeContent(changed);
-	return { tell, draw };
+	return {
+		tell,
+		draw,
+		/** The script is closed: what goes on with its file is not seen until it is opened again. */
+		close: () => {
+			tell();
+			if (path && texts && snapshot(debug).breakpoints.some((bp) => canonical(bp.path) === path)) closedAs.set(path, texts);
+		},
+	};
 }
 
 const followed = new Map<monaco.editor.ITextModel, ReturnType<typeof follow>>();
@@ -242,7 +281,7 @@ function followOpenTexts() {
 		const text = follow(model);
 		followed.set(model, text);
 		model.onWillDispose(() => {
-			text.tell();
+			text.close();
 			followed.delete(model);
 		});
 		// It is an open document in a moment.

@@ -356,6 +356,7 @@ const {
 	documents,
 	focusRequest,
 	handleRemoteWorkspaceChange,
+	mentionDone,
 	notify,
 	recallLocalLayout,
 	recentFolders,
@@ -384,6 +385,7 @@ const { focusRowsBelow } = await import("../src/view/panels/Rows");
 const { FilterBox, filterMenuItem, filterToggle } = await import("../src/view/FilterBox");
 const { boxContextKey } = await import("../src/view/contextMenu");
 const { itemsOf, MenuBar } = await import("../src/view/MenuBar");
+const { Notices } = await import("../src/view/Notices");
 const { createMenuController, Menu } = await import("../src/view/Menu");
 const { StatusBar, statusBarGoToLineTitle } = await import("../src/view/StatusBar");
 const { createSashSnapController, createSplitterDragController, Splitter } = await import("../src/view/Splitter");
@@ -1066,6 +1068,17 @@ describe("Cycle 2 Solid 2.0.3 Live Mounts & Reactivity Audit [T-01][D-01][D-02][
 			flush();
 			expect(fallbackCalls).toBe(1);
 			expect((globalThis as any).document.activeElement).toBe(searchInput);
+			// What had the keyboard gets it back where it is: a long document that was scrolled went to its top.
+			const how: unknown[] = [];
+			const text = new MockElement("div", "cm-content");
+			text.focus = (options?: unknown) => ((globalThis as any).document.activeElement = text, void how.push(options));
+			(globalThis as any).document.activeElement = text;
+			const closeList = createRoot((d) => (Modal({ class: "quickpick", top: true, asked: true, label: "Go to file", onClose: () => {}, children: null }), d));
+			flush();
+			(globalThis as any).document.activeElement = mockBody;
+			closeList();
+			flush();
+			expect([(globalThis as any).document.activeElement === text, how]).toEqual([true, [{ preventScroll: true }]]);
 		} finally {
 			setFocusFallback(() => {});
 		}
@@ -1527,6 +1540,35 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 
 	test("[REQ-14] nothing stands over the editors: a strip there offered to set the folder up with every opening of it", () => {
 		expect(readSrc("src/view/App.tsx")).toMatch(/<main class=\{\["center"[^\n]*>\s*(\{\/\*[^\n]*\*\/\}\s*)?<div class=\{\["editors"/);
+	});
+});
+
+describe("What shows by itself", () => {
+	test("[REQ-16] has no notice, on screen or behind the bell: Output keeps it and it is read aloud. Not done, it has one", () => {
+		setState((s) => { s.messages = []; s.notices = []; });
+		flush();
+		mentionDone(true, "Switched to branch 'main'");
+		flush();
+		const { messages, notices, outputEntries, mentions } = snapshot(state);
+		expect([messages, notices, outputEntries.at(-1)!.text]).toEqual([[], [], "Switched to branch 'main'"]);
+		const g = globalThis as any;
+		g.__sslCaptureJsx = true;
+		try {
+			const spoken = createRoot((dispose) => {
+				const all = JSON.stringify(Notices(), (_, value) => (typeof value === "function" ? undefined : value));
+				return dispose(), all;
+			});
+			// Made anew with each one, or the same words again would not be read out.
+			expect(spoken).toContain(`"class":"visually-hidden","role":"status","children":{"props":{"when":${mentions},"keyed":true,"children":{"type":"span","props":{"children":"Switched to branch 'main'"}}}}`);
+			mentionDone(true, "Switched to branch 'main'");
+			flush();
+			expect(snapshot(state).mentions).toBe(mentions + 1);
+		} finally {
+			delete g.__sslCaptureJsx;
+		}
+		mentionDone(false, "Could not switch to main.");
+		flush();
+		expect(snapshot(state).messages.map((m) => [m.kind, m.text])).toEqual([["error", "Could not switch to main."]]);
 	});
 });
 

@@ -1202,6 +1202,8 @@ export async function listDocs(
 	};
 	for (const name of Object.keys(PLACEHOLDER)) {
 		const actual = found(root, name);
+		// A folder that is not set up lacks none of a project's files: only those it has are listed (ADR 0102).
+		if (!actual && !project.configured) continue;
 		const path = join(root, actual ?? name);
 		// A README that is a link to a file outside the workspace is there by name, and is listed, but it is not read
 		// through: its headings and links are another project's, and opening it is refused in the same way. Nor is it
@@ -1228,7 +1230,7 @@ export async function listDocs(
 			...brokenLinks(root, path, text, named),
 		});
 	}
-	list.push({ path: project.path, name: PROJECT_FILE, group: "project", exists: project.configured, ...(project.configured ? { mtime: mtimeOf(project.path) } : {}) });
+	if (project.configured) list.push({ path: project.path, name: PROJECT_FILE, group: "project", exists: true, mtime: mtimeOf(project.path) });
 	const docs = join(root, project.docs);
 	// The state file is read from the docs folder directly, not through the workspace's listing: it is held to the
 	// workspace here, or a docs folder that is a link elsewhere had its state file listed with its title and summary.

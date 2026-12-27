@@ -70,13 +70,6 @@ export const isTestScript = (path: string) => isTestScriptInWorkspace(path, work
 /** A table of values: a registry, or any other CSV, TSV, or TAB file. */
 export const isTable = isTablePath;
 
-/** What the project should have and does not, in words for the user. */
-export function projectGaps(): { file: DocFile; problem: string }[] {
-	return docs()
-		.filter((d) => d.group === "project" && (!d.exists || d.untouched))
-		.map((file) => ({ file, problem: file.exists ? "not written yet" : "missing" }));
-}
-
 /** Keeps the document list current: call once, inside the app's root. */
 export function useProject() {
 	let session = "";

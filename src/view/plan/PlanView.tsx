@@ -27,7 +27,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { showPanel } from "../panels/registry";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { docs, isMarkdown } from "../project";
-import { activePath, applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, setFolderReadOnly, setPlanMode, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { activePath, applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, mention, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, setFolderReadOnly, setPlanMode, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { PlanTextView } from "./PlanTextView";
 import {
 	alignPlanNodes,
@@ -52,6 +52,7 @@ import {
 	type AlignAction,
 	type NodeRect,
 } from "./assist";
+import { placesByTab, whileShown } from "../editor/places";
 import { shouldPreserveExternalFocusOnMount } from "../shellEffects";
 import { nodeStatuses } from "./build";
 import { hasScopedSpecUnits, startBuild, startScopedBuild } from "./buildRun";
@@ -519,6 +520,10 @@ export function planPictureSuggestedPath(root: string | undefined, planPath: str
 	return relDir && relDir !== "." ? joinPath(relDir, fileName) : fileName;
 }
 
+/** The part of a chart one was looking at, or that it was fitted to the window, and the steps that were chosen. */
+type ChartPlace = { view: { x: number; y: number; scale: number }; fitted: "legible" | "whole" | null; chosen: Set<string> };
+const chartPlaces = placesByTab<ChartPlace>();
+
 export function PlanView(props: { path: string; group: number; mode?: "text" | "chart" }) {
 	let unmounted = false;
 	onCleanup(() => {
@@ -530,10 +535,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	const parsed = createMemo(() => parsePlan(text()));
 	const plan = () => parsed().plan;
 	const [baseLayout, setBaseLayout] = createSignal<Layout | null>(null);
-	const [view, setView] = createSignal({ x: 20, y: 20, scale: 1 });
+	const left = untrack(() => chartPlaces.of(props.path, props.group));
+	const [view, setView] = createSignal(left && !left.fitted ? left.view : { x: 20, y: 20, scale: 1 });
 	const [direction, setDirectionSignal] = createSignal<LayoutDirection>(recall(DIRECTION_KEY) === "RIGHT" ? "RIGHT" : "DOWN");
 	const [edge, setEdge] = createSignal<{ from: string; to: string } | null>(null);
-	const [selectedIds, setSelectedIds] = createSignal<Set<string>>(new Set());
+	const [selectedIds, setSelectedIds] = createSignal<Set<string>>(new Set(left?.chosen));
 	const [marquee, setMarquee] = createSignal<{ start: Point; cur: Point } | null>(null);
 	const [linking, setLinking] = createSignal<string | null>(null);
 	const [walked, setWalked] = createSignal<string[] | null>(null);
@@ -623,7 +629,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (next === direction()) return;
 		setDirectionSignal(next);
 		remember(DIRECTION_KEY, next);
-		fitted = false;
+		fitted = fittedWhole = false;
 	};
 	const toggleDirection = () => setDirection(direction() === "DOWN" ? "RIGHT" : "DOWN");
 
@@ -631,10 +637,16 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	let nodeProbe: SVGTextElement | undefined;
 	let labelProbe: SVGTextElement | undefined;
 	let stageProbe: SVGTextElement | undefined;
-	let fitted = false;
+	// One that was fitted is fitted again: the window may have another size.
+	let fitted = Boolean(left && !left.fitted);
 	let fittedView: { x: number; y: number; scale: number } | null = null;
-	let fittedWhole = false;
-	let seen = 0;
+	let fittedWhole = left?.fitted === "whole";
+	const keepPlace = () =>
+		untrack(() => fitted && chartPlaces.keep(props.path, props.group, { view: view(), fitted: view() !== fittedView ? null : fittedWhole ? "whole" : "legible", chosen: new Set(selectedIds()) }));
+	onCleanup(whileShown(() => props.path, () => props.group, keepPlace));
+	onCleanup(keepPlace);
+	/** How many suggested steps were in the chart when it was last laid out. */
+	let seen: number | null = null;
 
 	const measure = {
 		node: probeMeasure(() => nodeProbe, canvasMeasure(`${NODE_FONT_PX}px system-ui, sans-serif`, NODE_FONT_PX)),
@@ -700,9 +712,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				setUltraTight(width > 0 && width < 300);
 				if (!untrack(isTextMode) && width >= 10 && height >= 10) {
 					if (!fitted && untrack(layout)) {
-						if (fit()) fitted = true;
+						if (fitAgain()) fitted = true;
 					} else if (untrack(view) === fittedView) {
-						queueMicrotask(() => void (fittedWhole ? whole() : fit()));
+						queueMicrotask(() => void fitAgain());
 					}
 				}
 			});
@@ -717,14 +729,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		canvas = el;
 		canvasElCleanup?.();
 		canvasElCleanup = undefined;
-		if (!fitted && !untrack(isTextMode) && untrack(layout) && fit()) fitted = true;
+		if (!fitted && !untrack(isTextMode) && untrack(layout) && fitAgain()) fitted = true;
 		if (typeof ResizeObserver === "undefined") return;
 		const observer = new ResizeObserver((entries) => {
 			const rect = entries[0]?.contentRect;
 			const w = rect?.width ?? 0;
 			const h = rect?.height ?? 0;
 			if (!fitted && w >= 10 && h >= 10 && !untrack(isTextMode) && untrack(layout)) {
-				if (fit()) fitted = true;
+				if (fitAgain()) fitted = true;
 			}
 		});
 		observer.observe(el);
@@ -788,9 +800,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 					if (run !== layoutRun) return;
 					setBaseLayout(next);
 					flush();
-					if (!fitted || suggestions.length !== seen) {
-						if (fit()) fitted = true;
-					}
+					if (!fitted) {
+						if (fitAgain()) fitted = true;
+					} else if (seen !== null && suggestions.length !== seen) fit();
 					seen = suggestions.length;
 				} catch (e: any) {
 					if (run !== layoutRun) return;
@@ -1016,27 +1028,29 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (l && box && view() === fittedView && !fittedWhole && outOfSight(l, view(), box)) whole();
 		else fit();
 	};
-	const whole = () => {
-		const l = layout();
-		if (!l || !canvas) return;
+	const whole = (): boolean => {
+		const l = untrack(layout);
+		if (!l || !canvas) return false;
 		const box = canvas.getBoundingClientRect();
-		if (box.width < 10 || box.height < 10) return;
+		if (box.width < 10 || box.height < 10) return false;
 		fittedView = fitView(l, box, { floor: MIN_ZOOM });
 		fittedWhole = true;
 		setView(fittedView);
+		return true;
 	};
+	const fitAgain = () => (fittedWhole ? whole() : fit());
 
 	// Fit the chart when switching from Text mode to Chart mode if initial layout completed while unmounted.
 	createEffect(
 		() => [isTextMode(), layout()] as const,
 		([inText, l]) => {
 			if (inText || !l || fitted) return;
-			if (fit()) {
+			if (fitAgain()) {
 				fitted = true;
 				return;
 			}
 			const frame = requestAnimationFrame(() => {
-				if (!untrack(isTextMode) && !fitted && untrack(layout) && fit()) fitted = true;
+				if (!untrack(isTextMode) && !fitted && untrack(layout) && fitAgain()) fitted = true;
 			});
 			return () => cancelAnimationFrame(frame);
 		},
@@ -1080,10 +1094,13 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		setView((v) => zoomAt(v, at ?? { x: box.width / 2, y: box.height / 2 }, factor, MIN_ZOOM, MAX_ZOOM));
 	};
 
+	/** What was chosen when one left the chart is where it was then, in sight or not. */
+	let asLeft = Boolean(left && !left.fitted);
 	createEffect(
 		() => [selected(), edge(), layout()] as const,
 		([id, chosen, l]) => {
 			if (!l || !canvas || untrack(nodeDrag)?.moved) return;
+			if (asLeft) return void (asLeft = false);
 			const size = canvas.getBoundingClientRect();
 			if (size.width < 10 || size.height < 10) return;
 			const line = chosen && l.lines.find((x) => x.from === chosen.from && x.to === chosen.to);
@@ -1743,7 +1760,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			notify("Select one or more steps to copy.");
 			return;
 		}
-		notify(`Copied ${clip.nodes.length} ${clip.nodes.length === 1 ? "step" : "steps"}.`);
+		mention(`Copied ${clip.nodes.length} ${clip.nodes.length === 1 ? "step" : "steps"}.`);
 	};
 	const pasteSelection = () => {
 		if (unmounted) return;

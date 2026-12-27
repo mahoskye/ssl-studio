@@ -3,7 +3,7 @@
 // active code/text buffer.
 import { buildLanguagePickerEntries, languageName } from "../../shared/languages";
 import { quickPick } from "../dialogs";
-import { activeDoc, activePath, detectedLanguageOf, displayName, notify, setDocumentLanguage, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, detectedLanguageOf, displayName, mention, notify, setDocumentLanguage, workspaceResetEpoch } from "../state";
 
 export async function pickLanguageMode(): Promise<void> {
 	const path = activePath();
@@ -38,6 +38,6 @@ export async function pickLanguageMode(): Promise<void> {
 	});
 	if (!picked || picked === currentId || doc.model.isDisposed() || workspaceResetEpoch() !== startEpoch) return;
 	if (setDocumentLanguage(path, picked)) {
-		notify(`Language mode set to ${languageName(picked)}.`);
+		mention(`Language mode set to ${languageName(picked)}.`);
 	}
 }

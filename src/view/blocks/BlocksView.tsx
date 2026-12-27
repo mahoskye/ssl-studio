@@ -19,6 +19,7 @@ import { backend } from "../backend";
 import { docAuditData } from "../docAudit";
 import { monaco } from "../editor/monaco";
 import { editors } from "../editor/EditorGroup";
+import { keptByPath } from "../editor/places";
 import { regionColor } from "../editor/regions";
 import { lspAnswering, session } from "../lsp/session";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
@@ -105,11 +106,11 @@ function collectProcedureNames(node: Node): string[] {
 }
 
 // What is folded outlives the view, which is made anew for each tab and each switch to Blocks (`FoldMemory`, model.ts).
-const collapsedByPath: FoldMemory = new Map();
+const collapsedByPath: FoldMemory = keptByPath(new Map());
 /** Which cards have their embedded code pane expanded on demand, remembered per file across tab/mode switches. */
-const codeOpenByPath = new Map<string, Set<string>>();
+const codeOpenByPath = keptByPath(new Map<string, Set<string>>());
 /** Scroll position in Blocks mode, remembered per file so Back returns to the exact place. */
-const scrollTopByPath = new Map<string, number>();
+const scrollTopByPath = keptByPath(new Map<string, number>());
 let collapsedRoot: string | undefined;
 const [blocksResetEpoch, setBlocksResetEpoch] = createSignal(0);
 

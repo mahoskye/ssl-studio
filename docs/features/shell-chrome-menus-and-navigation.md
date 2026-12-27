@@ -223,7 +223,9 @@ and crash recovery.
   pointer is on the toasts or the window is not in front; an error with an
   action and a notice of something still so stay. `Esc` hides them, the X clears one.
   One that says the same as an older one with other numbers takes its place (`sayingOf`),
-  unless it is an error, has an action or is still so. The bell
+  unless it is an error, has an action or is still so. What was done and shows by
+  itself has no toast: `mention()` keeps it in Output and has it read aloud
+  ([ADR 0103](../adr/0103-what-the-window-shows-by-itself-is-not-said.md)). The bell
   at the end of the status bar (and `Show notifications`) opens all that were not
   cleared, 50 at most, and has a dot for one that left the screen unseen. A root
   crash offers `Save all`.
@@ -361,6 +363,11 @@ and crash recovery.
 | `2026-12-27` | Accent, then Enter | Lost, and two lines | The accent is written, then Enter is told to the app once. |
 | `2026-12-27` | Ctrl+` | An accent key | With Ctrl it is the key in its place: it opens the terminal. |
 | `2026-12-27` | Strip over editors | Came back each time | What a folder lacks is offered where it is looked for (ADR 0102). |
+| `2026-12-27` | Notices | One for every step | What the window shows by itself is in Output, and is read aloud (ADR 0103). |
+| `2026-12-27` | Place in a tab | Began at the top | Cursor, page, Undo and keyboard go along with a rename and a first save (ADR 0104). |
+| `2026-12-27` | Lists over text | Put it at its top | Closed with `Escape`, they give the keyboard back and move nothing under them (ADR 0104). |
+| `2026-12-27` | Narrow parts | By pixels | Their rules go by the text (`em`), so that a larger one has them sooner. |
+| `2026-12-27` | Locked folder | Notice, tab gone | The locks show it, and the open file's tab stays in sight. |
 
 ---
 

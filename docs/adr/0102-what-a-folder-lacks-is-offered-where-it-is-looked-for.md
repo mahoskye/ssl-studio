@@ -6,10 +6,11 @@
 coming back for a folder: visual noise that developers would not appreciate.
 What it became was decided by the agent.
 
-Supersedes one point of
+Supersedes two points of
 [ADR 0006](0006-a-project-has-settings-a-readme-and-an-agents-file.md): that a
-folder that is not set up is offered it once per session. The precedent is VS
-Code ([ADR 0032](0032-design-precedents-and-interaction-standards.md)).
+folder that is not set up is offered it once per session, and that the files of
+a project are listed and counted as missing in such a folder too. The precedent
+is VS Code ([ADR 0032](0032-design-precedents-and-interaction-standards.md)).
 
 ## Context
 
@@ -21,6 +22,9 @@ Code ([ADR 0032](0032-design-precedents-and-interaction-standards.md)).
   something else.
 - The same offer stood in the Docs panel, on the start page and in the command
   palette. With the Docs panel open the same button was on the screen twice.
+- Right below that offer the Docs panel listed `README.md`, `AGENTS.md` and
+  `project.toml` with a warning sign each, though none was there, and Health
+  counted the same three as warnings.
 - A folder that is marked read-only had a box in the colour of a warning in
   each of five panels, three lines of it, for as long as it was marked. The
   lock on the tab, the badge over the text, the window's title and the status
@@ -36,6 +40,8 @@ Code ([ADR 0032](0032-design-precedents-and-interaction-standards.md)).
 - **It is offered where it is looked for.** Setting up a project is one quiet
   line in the Docs panel, where the project's files are listed, a line of the
   start page, and a command. A folder that cannot be written is not offered it.
+- **A folder that is no project lacks nothing.** The files of a project that
+  are not there are listed, and counted by Health, in a project only.
 - **An offer in a panel is quiet:** a line with a link, not a filled button.
   The filled button is for what somebody has asked for.
 - **A state that somebody chose is one line in a panel:** a lock and "Read-only

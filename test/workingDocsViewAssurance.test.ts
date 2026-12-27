@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
-import { linksTo as backendLinksTo } from "../src/bun/project";
+import { linksTo as backendLinksTo, listDocs, readProject } from "../src/bun/project";
 import { WorkspaceFiles } from "../src/bun/workspace";
 import { BOUNDARY, contrast, TEXT } from "../src/shared/contrast";
 import { normalizeMenuEntries, placeMenu, placeSubmenu } from "../src/shared/contextMenu";
@@ -554,8 +554,10 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			},
 		);
 		expect(rpcCalls).toBe(1);
-		expect(state.messages.some((n) => n.text.includes("Active ticket set to"))).toBe(true);
-		expect(state.messages.some((n) => n.kind === "error")).toBe(false);
+		// The pin in the title bar shows it: nothing is laid over the work to say so.
+		expect(state.mentioned).toContain("Active ticket set to LIMS-10");
+		expect(state.messages).toHaveLength(0);
+		setState((s) => { s.mentioned = ""; });
 
 		// Case 2: writable workspace, but backend.saveSettings throws -> must NOT fire success toast
 		resetViewState({ readOnly: false });
@@ -568,7 +570,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				await viewDocs.setActiveTicket("LIMS-10");
 			},
 		);
-		expect(state.messages.some((n) => n.text.includes("Active ticket set to"))).toBe(false);
+		expect(state.mentioned).toBe("");
 		expect(state.messages.some((n) => n.kind === "error")).toBe(true);
 	});
 
@@ -954,7 +956,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 
 	test("D1 [REQ-02][REQ-06][CTR-10]: narrow @container docs hides .doc-archived-badge and .doc-release-pill so archived ticket labels never crush to 0px", () => {
 		const css = readSrc("src/view/style.css");
-		const start = css.indexOf("@container docs (max-width: 380px)");
+		const start = css.indexOf("@container docs (max-width: 29.2em)");
 		expect(start).toBeGreaterThan(-1);
 		const block = css.slice(start, css.indexOf("\n}", start) + 2);
 		expect(block).toContain(".doc-archived-badge");
@@ -2570,7 +2572,7 @@ describe("3. Live Headless View Workflows [REQ-07][REQ-08][REQ-12][REQ-14][REQ-1
 			},
 		);
 		expect(savedKey).toBe("LIMS-77");
-		expect(state.messages.some((m) => m.text.includes("Active ticket set to LIMS-77"))).toBe(true);
+		expect(state.mentioned).toContain("Active ticket set to LIMS-77");
 	});
 
 	test("[STATE-02][CTR-07][KNOB-08]: useProject & useDocAudit cancel stale loads on root switch and docs.lastApprover persists", async () => {
@@ -5950,6 +5952,102 @@ describe("a folder that is not set up as a project", () => {
 				expect(questions[0]).toContain("  .ssl-studio/project.toml\n  AGENTS.md");
 				expect(asked).toContain("setupPreview");
 				expect(asked).not.toContain("setupProject");
+			},
+		);
+	});
+
+	test("[REQ-01] lacks none of a project's files, so none is named that is not there", async () => {
+		const root = mkdtempSync(join(tmpdir(), "ssl-studio-plain-"));
+		const listed = async () => (await listDocs(new WorkspaceFiles(root), await readProject(root))).filter((d) => d.group === "project").map((d) => [d.name, d.exists]);
+		try {
+			expect(await listed()).toEqual([]);
+			writeFileSync(join(root, "README.md"), "# Samples\n");
+			expect(await listed()).toEqual([["README.md", true]]);
+			// A project lacks what it has not.
+			mkdirSync(join(root, ".ssl-studio"));
+			writeFileSync(join(root, ".ssl-studio", "project.toml"), "");
+			expect(await listed()).toEqual([["README.md", true], ["AGENTS.md", false], ["project.toml", true]]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+		const g = globalThis as any;
+		await withMockBackend(
+			(method) => (method === "docs" ? [] : null),
+			async () => {
+				/** Whether the panel has a section for them. */
+				const section = (configured: boolean) => {
+					resetViewState();
+					setState((s) => {
+						s.project = { ...BASE_PROJECT, configured };
+					});
+					flush();
+					let has = false;
+					const find = (node: any): void => {
+						if (Array.isArray(node)) return node.forEach(find);
+						if (!node || typeof node !== "object" || ("when" in (node.props ?? {}) && !node.props.when)) return;
+						if (node.props?.group === "project") has = true;
+						find(node.props?.children);
+					};
+					g.__sslCaptureJsx = true;
+					try {
+						createRoot((dispose) => (find(docsPanel.Docs()), dispose))();
+						return has;
+					} finally {
+						delete g.__sslCaptureJsx;
+					}
+				};
+				expect([section(false), section(true)]).toEqual([false, true]);
+			},
+		);
+	});
+
+	test("[REQ-02] a folder that is read-only is not offered the files it lacks, and Health says of a file in one what is off there", async () => {
+		const g = globalThis as any;
+		const [{ ReadOnlyLine }, { Health }] = [await import("../src/view/panels/Rows"), await import("../src/view/panels/Health")];
+		const project = ["README.md", "AGENTS.md"].map((name) => ({ path: join(ROOT, name), name, group: "project", exists: name === "README.md" }));
+		const walk = (panel: () => unknown, see: (node: any) => void) => {
+			const go = (node: any): void => {
+				if (Array.isArray(node)) return node.forEach(go);
+				if (!node || typeof node !== "object" || ("when" in (node.props ?? {}) && !node.props.when)) return;
+				see(node);
+				go(node.props?.children);
+			};
+			g.__sslCaptureJsx = true;
+			try {
+				createRoot((dispose) => (go(panel()), dispose))();
+			} finally {
+				delete g.__sslCaptureJsx;
+			}
+		};
+		await withMockBackend(
+			(method) => (method === "docs" ? project : null),
+			async () => {
+				const stop = createRoot((dispose) => (useProject(), dispose));
+				try {
+					const listed = async (readOnly: boolean) => {
+						resetViewState({ readOnly });
+						for (let tries = 0; tries < 100 && !docs().length; tries++) (await Bun.sleep(5), flush());
+						let names: string[] = [];
+						walk(docsPanel.Docs, ({ props }) => props?.group === "project" && (names = props.files.map((file: { name: string }) => file.name)));
+						return names;
+					};
+					expect([await listed(false), await listed(true)]).toEqual([["README.md", "AGENTS.md"], ["README.md"]]);
+					// One folder may be written to and another not: it is said of the file that is in front.
+					const lines = (active: string | null, primary = false) => {
+						resetViewState({ readOnly: primary });
+						setState((s) => {
+							s.workspace!.folders!.push({ path: "/shared", name: "shared", primary: false, readOnly: true });
+							s.groups = [{ tabs: active ? [active] : [], active }];
+						});
+						flush();
+						let n = 0;
+						walk(Health, (node) => node.type === ReadOnlyLine && n++);
+						return n;
+					};
+					expect([lines(join(ROOT, "a.ssl")), lines("/shared/b.ssl"), lines(null), lines(null, true), lines(join(ROOT, "a.ssl"), true)]).toEqual([0, 1, 0, 1, 1]);
+				} finally {
+					stop();
+				}
 			},
 		);
 	});

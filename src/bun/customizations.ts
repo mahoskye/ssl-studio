@@ -36,6 +36,7 @@ import {
 	type SkillItem,
 } from "../shared/agentCustomizations";
 import { withFrontMatter } from "../shared/frontMatter";
+import { byName } from "../shared/nameOrder";
 import { hasControlChars } from "../shared/paths";
 import { STARTER_PACK_ITEMS, type StarterPackInstallResult } from "../shared/sslStarterPack";
 import { saveReplacing } from "./atomic";
@@ -1376,7 +1377,7 @@ export class CustomizationsStore {
 		const scriptsRoot = join(skillDir, "scripts");
 		walk(refsRoot, refsRoot, "references", 0);
 		walk(scriptsRoot, scriptsRoot, "scripts", 0);
-		return out.sort((a, b) => a.relPath.localeCompare(b.relPath));
+		return out.sort((a, b) => byName(a.relPath, b.relPath));
 	}
 
 	/** Reads a bounded UTF-8 file inside an allowed skill's `references/` or `scripts/` folder. */

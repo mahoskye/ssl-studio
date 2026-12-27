@@ -129,6 +129,7 @@ import {
 	keepTab,
 	liveSettingsForPath,
 	nextTab,
+	mentionDone,
 	notify,
 	notifyServerDown,
 	openFile,
@@ -305,10 +306,11 @@ const selectedSearchSeed = (): string | undefined => {
 	return raw;
 };
 /** Puts text on the clipboard: by the app's own way where there is one, by the web view's otherwise. */
-export async function copyText(text: string, said: string) {
+export async function copyText(text: string, said?: string) {
 	const copied = Boolean((await backend.clipboard(text).catch(() => false)) || (await navigator.clipboard?.writeText(text).then(() => true, () => false)));
 	// What could not be copied is shown, so that it can be copied by hand.
-	notify(copied ? said : `Could not reach the clipboard. It was: ${text.length > 300 ? `${text.slice(0, 300)}…` : text}`, copied ? "info" : "error");
+	if (!copied) notify(`Could not reach the clipboard. It was: ${text.length > 300 ? `${text.slice(0, 300)}…` : text}`, "error");
+	else if (said) notify(said);
 	return copied;
 }
 
@@ -3122,7 +3124,7 @@ export async function gitCreateBranchForRepo(explicitRepoRoot?: string, from?: G
 	const res = await backend.gitCreateBranch(asRefName(typed), target.root, from?.ref).catch(gitFailed);
 	if (isStale()) return;
 	if (res.ok) await afterGitChanged(target.root, isStale);
-	notify(res.message, res.ok ? "info" : "error");
+	mentionDone(res.ok, res.message);
 }
 
 /** Merges a branch that is chosen into the one that is checked out. Files both sides changed are left to settle, and the first of them opens. */
@@ -3287,7 +3289,7 @@ export async function gitStashFiles(paths: string[], repoRoot?: string) {
 	const res = await backend.gitStash("push", stashMessage(msg), repoRoot, { paths, untracked: true }).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 	if (isStale()) return;
 	if (res.ok) await afterGitChanged(repoRoot, isStale);
-	notify(res.message, res.ok ? "info" : "error");
+	mentionDone(res.ok, res.message);
 }
 
 /** What a stash is called, when something was said: a ticket's key that was left standing as it was put there is that alone. */
@@ -3348,7 +3350,7 @@ export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
 	if (isStale()) return;
 	bumpTreeWithoutDoubleGitPoll();
 	await refreshGit();
-	notify(res.message || (res.ok ? `Switched to branch ${picked}.` : `Could not switch to branch ${picked}.`), res.ok ? "info" : "error");
+	mentionDone(res.ok, res.message || (res.ok ? `Switched to branch ${picked}.` : `Could not switch to branch ${picked}.`));
 }
 
 async function gitSwitchBranchCommand() {
@@ -3388,7 +3390,7 @@ export async function gitRemoteForRepo(step: RemoteStep, explicitRepoRoot?: stri
 		} else {
 			// "Push" is gone when there is nothing left to push.
 			setTimeout(bringKeyboardBack);
-			return notify(res.message, res.ok ? "info" : "error");
+			return res.idle ? notify(res.message) : mentionDone(res.ok, res.message);
 		}
 		if (isStale()) return;
 	}
@@ -3474,7 +3476,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 		if (isStale()) return;
 		bumpTreeWithoutDoubleGitPoll();
 		await refreshGit();
-		notify(res.message || (res.ok ? "Stashed working changes." : "Could not stash changes."), res.ok ? "info" : "error");
+		mentionDone(res.ok, res.message || (res.ok ? "Stashed working changes." : "Could not stash changes."));
 		return;
 	}
 	if (action === "pop") {
@@ -3489,7 +3491,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 		if (isStale()) return;
 		bumpTreeWithoutDoubleGitPoll();
 		await refreshGit();
-		notify(res.message || (res.ok ? "Popped latest stash." : "Could not pop stash."), res.ok ? "info" : "error");
+		mentionDone(res.ok, res.message || (res.ok ? "Popped latest stash." : "Could not pop stash."));
 		return;
 	}
 	if (!entries.length) {
@@ -3572,7 +3574,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	if (isStale()) return;
 	bumpTreeWithoutDoubleGitPoll();
 	await refreshGit();
-	notify(res.message || (res.ok ? `${subAction === "apply" ? "Applied" : "Popped"} ${pickedRef}.` : `Could not ${subAction} ${pickedRef}.`), res.ok ? "info" : "error");
+	mentionDone(res.ok, res.message || (res.ok ? `${subAction === "apply" ? "Applied" : "Popped"} ${pickedRef}.` : `Could not ${subAction} ${pickedRef}.`));
 }
 
 async function gitStashCommand() {

@@ -28,7 +28,7 @@ import { commitLanes } from "../../shared/commitLanes";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { appendNoteToTicket, staleCatalogSummary, ticketAtHand, updateCatalogs, updateManifest } from "../projectDocs";
-import { activePath, canonical, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, state, workspaceFolders, workspaceKey } from "../state";
+import { activePath, canonical, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, mention, mentionDone, notify, onWorkspaceFullReset, openFile, state, workspaceFolders, workspaceKey } from "../state";
 import {
 	buildGitFileTree,
 	buildRepoCommitDraft,
@@ -215,7 +215,7 @@ export async function undoLastCommit(repoRoot: string): Promise<void> {
 		if (gitWorkspaceIdentity() !== wsId) return;
 		cancelAmend(repoRoot);
 		setMessageForRepo(repoRoot, (cur) => (cur.trim() ? cur : message));
-		notify(`Undid “${message.split("\n")[0]}”. Its changes are staged again.`);
+		mention(`Undid “${message.split("\n")[0]}”. Its changes are staged again.`);
 		typeMessageFor(repoRoot);
 	} catch (e: any) {
 		if (gitWorkspaceIdentity() !== wsId) return;
@@ -984,7 +984,7 @@ export function GitPanel() {
 		try {
 			const res = await backend.gitInit(root || undefined);
 			if (isStale()) return;
-			notify(res.message, res.ok ? "info" : "error");
+			mentionDone(res.ok, res.message);
 			await refreshGit();
 		} catch (e: any) {
 			if (isStale()) return;

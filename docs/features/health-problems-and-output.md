@@ -170,6 +170,8 @@ Append-only chronological log of changes from the initial brownfield specificati
 | `2026-12-25` | Forgotten documents | Files linked only | A link to a folder leads to the documents in it: they are not called unreferenced. |
 | `2026-12-26` | Calls to nothing | Not said | Health lists the calls to scripts that are not in the project (ADR 0093). |
 | `2026-12-26` | Mended call | Still counted | The icon's count goes down soon after the file is saved. |
+| `2026-12-27` | Folder not set up | Three warnings | It lacks nothing: missing project files count in a project only (ADR 0102). |
+| `2026-12-27` | Read-only line | Of the project only | A file of another folder is told by that folder (`REQ-07`). |
 
 ---
 

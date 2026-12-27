@@ -20,6 +20,7 @@ import { activeDoc, activePath, canonical, documents, focusEditor, isInsideWorks
 import { docs, isMarkdown, isTable } from "./project";
 import { csvDelimiterForPath, parseCsv } from "../shared/csv";
 import { findHeadingLine } from "../shared/markdownEdit";
+import { byName } from "../shared/nameOrder";
 import { csvColumnOutline, hasOutline, markdownSectionTree, planStageOutline, type MarkdownSection } from "../shared/outline";
 import { isCatalog, registryTitle, toneOf } from "../shared/projectDocs";
 import type { DocFile } from "../shared/protocol";
@@ -557,7 +558,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 					taggedDocsRanked.push({ doc: d, tag: hitTag, exact: Boolean(exact) });
 				}
 			}
-			taggedDocsRanked.sort((a, b) => Number(b.exact) - Number(a.exact) || a.tag.localeCompare(b.tag) || docDisplayTitle(a.doc).localeCompare(docDisplayTitle(b.doc)));
+			taggedDocsRanked.sort((a, b) => Number(b.exact) - Number(a.exact) || a.tag.localeCompare(b.tag) || byName(docDisplayTitle(a.doc), docDisplayTitle(b.doc)));
 		}
 		const taggedDocItems: Item[] = taggedDocsRanked.slice(0, 30).map(({ doc: d, tag }) => ({
 			label: docDisplayTitle(d),

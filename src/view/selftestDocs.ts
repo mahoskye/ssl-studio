@@ -57,10 +57,12 @@ const healthMark = (name: string) =>
 	healthRows()
 		.find((r) => r.dataset.row?.toLowerCase() === name.toLowerCase() || r.querySelector("span")?.textContent === name)
 		?.querySelector(".meta")?.textContent ?? "";
+/** Whether the folder has this file of a project. */
+const existsAtTop = (name: string) => docs().some((d) => d.group === "project" && d.exists && d.name.toLowerCase() === name.toLowerCase());
 /** Health agrees with what the Bun side says about each root file. */
 const healthAgrees = () => {
 	const files = docs().filter((d) => d.group === "project");
-	return files.length > 0 && healthRows().length === files.length && files.every((f) => healthMark(f.name).includes(!f.exists ? "missing" : f.untouched ? "template" : ICON.check));
+	return (files.length > 0 || !state.project?.configured) && healthRows().length === files.length && files.every((f) => healthMark(f.name).includes(!f.exists ? "missing" : f.untouched ? "template" : ICON.check));
 };
 const link = (text: string) =>
 	[...(rendered()?.querySelectorAll<HTMLElement>("[data-md-href], [data-md-wiki], a") ?? [])].find((el) => el.textContent?.trim() === text);
@@ -156,12 +158,11 @@ async function run(steps: Steps, work: (step: (name: string, check: () => Promis
 export function selftestDocs(): Promise<Steps> {
 	return run({}, async (step) => {
 		showPanel("docs");
-		await step("panelOpens", () => until(() => state.project && row("project.toml")));
-		// README.md and AGENTS.md are listed whether or not they exist, each marked missing when it does not.
-		await step("rootFilesListed", async () => ["README.md", "AGENTS.md"].every((name) => Boolean(row(name))));
-		await step("missingMarked", async () => rows().every((r) => r.classList.contains("missing") === [...r.querySelectorAll(".meta")].some((m) => m.textContent === "missing")));
 		// The sample workspace has a plan in design/.
-		await step("plansListed", async () => row("Release.plan.json"));
+		await step("panelOpens", () => until(() => state.project && row("Release.plan.json")));
+		// In a project README.md and AGENTS.md are listed whether or not they exist, each marked missing when it does not. A folder that is none lacks nothing.
+		await step("rootFilesListed", async () => ["README.md", "AGENTS.md", "project.toml"].every((name) => Boolean(row(name)) === (state.project!.configured || existsAtTop(name))));
+		await step("missingMarked", async () => rows().every((r) => r.classList.contains("missing") === [...r.querySelectorAll(".meta")].some((m) => m.textContent === "missing")));
 		await step("setupOffered", async () => Boolean(setupButton()) === !state.project!.configured);
 		requestHealthScope("project");
 		showPanel("health");

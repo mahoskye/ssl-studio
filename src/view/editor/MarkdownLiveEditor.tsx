@@ -53,7 +53,6 @@ import {
 	isPathReadOnly,
 	isPrimaryReadOnly,
 	notify,
-	onWorkspaceFullReset,
 	openFile,
 	openedForALook,
 	rememberedPlace,
@@ -125,14 +124,12 @@ import { headingWikiLinkForDoc, hydrateMathInElement } from "./markdownHtml";
 import { extractOutgoingLinks } from "./markdownLinks";
 import { mdOutline, setMdOutline } from "./mdOutline";
 import { monaco } from "./monaco";
+import { placesByTab, whileShown } from "./places";
 import { undoCursors } from "./undoCursors";
 
 type SavedLiveView = { anchor: number; head: number; scrollTop: number; folds?: [number, number][] };
-const SAVED_LIVE_VIEWS_MAX = 80;
-const savedLiveViews = new Map<string, SavedLiveView>();
-onWorkspaceFullReset(() => {
-	savedLiveViews.clear();
-});
+/** By the tab and by the file, two to a document. They outlive the tab. */
+const savedLiveViews = placesByTab<SavedLiveView>(160);
 
 function safeDecodeFragment(raw: string): string {
 	try {
@@ -329,6 +326,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	let refreshSeq = 0;
 	let lastTopLine = 1;
 	let scrollSyncRaf = 0;
+	/** Where the page was scrolled to. Taken out of the window, as its place is written down, it says 0. */
+	let lastTop = 0;
 	let suppressSplitSyncUntil = 0;
 
 	const modeExtensions = (read: boolean): Extension => [
@@ -1136,7 +1135,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			const picked = await chooseFromMenu(`Actions for ${baseName(props.path)}`, items, at);
 			if (!picked || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 			const { copyPath, copyText } = await import("../commands");
-			if (picked === COPY) await copyText(words, "Copied the selected text.");
+			if (picked === COPY) await copyText(words);
 			else if (picked === OPEN && linkEl) {
 				if (linkEl.dataset.mdWiki) void followWiki(linkEl.dataset.mdWiki);
 				else if (linkEl.dataset.mdHref) void followLink(linkEl.dataset.mdHref);
@@ -1445,27 +1444,23 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		});
 	};
 
+	/** It stands where it was left. Until then it is at its top, and that is no place to keep. */
+	let taken = false;
 	const saveView = () => {
-		if (!cmView) return;
+		if (!cmView || !taken) return;
 		const main = cmView.state.selection.main;
 		const folds: [number, number][] = [];
 		foldedRanges(cmView.state).between(0, cmView.state.doc.length, (from, to) => {
 			folds.push([from, to]);
 		});
-		const key = `${props.group}:${props.path}`;
-		savedLiveViews.delete(key);
-		savedLiveViews.set(key, {
+		savedLiveViews.keep(props.path, props.group, {
 			anchor: main.anchor,
 			head: main.head,
-			scrollTop: hostEl?.scrollTop ?? 0,
+			scrollTop: hostEl?.isConnected ? hostEl.scrollTop : lastTop,
 			folds,
 		});
-		while (savedLiveViews.size > SAVED_LIVE_VIEWS_MAX) {
-			const oldest = savedLiveViews.keys().next().value;
-			if (oldest === undefined) break;
-			savedLiveViews.delete(oldest);
-		}
 	};
+	onCleanup(whileShown(() => props.path, () => props.group, saveView));
 
 	const applyReveal = () => {
 		if (state.activeGroup !== props.group) return;
@@ -1575,7 +1570,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	onSettled(() => {
 		if (!cmMountEl) return;
 		const initial = (model?.getValue() ?? "").replace(/\r\n/g, "\n");
-		const saved = savedLiveViews.get(`${props.group}:${props.path}`);
+		const saved = savedLiveViews.of(props.path, props.group);
 		// The first time since the folder was opened: where it was left the last time.
 		const left = saved ? undefined : rememberedPlace(props.path);
 		const anchor = takeMarkdownSyncAnchor(props.group, props.path);
@@ -1812,6 +1807,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		if (syncAnchor && hostEl) {
 			requestAnimationFrame(() => {
 				if (!cmView || !hostEl) return;
+				taken = true;
 				if (syncAnchor.topLine !== undefined) {
 					if (syncAnchor.topLine <= Math.max(1, fm.lines + 1)) {
 						hostEl.scrollTop = 0;
@@ -1830,6 +1826,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			});
 		} else if (saved && hostEl) {
 			const there = () => {
+				taken = true;
 				if (hostEl) hostEl.scrollTop = saved.scrollTop;
 				updateOutlineScrollspy();
 			};
@@ -1837,6 +1834,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			// The box that is opened in the meantime brings the page to itself.
 			requestAnimationFrame(there);
 		} else {
+			taken = true;
 			queueMicrotask(updateOutlineScrollspy);
 		}
 
@@ -2108,6 +2106,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			aria-label={`${baseName(props.path)}, ${isRead() ? "rendered" : "live preview"}`}
 			aria-haspopup="menu"
 			onScroll={() => {
+				if (hostEl.isConnected) lastTop = hostEl.scrollTop;
 				setSelBubble(null);
 				updateOutlineScrollspy();
 				scheduleReadAssist();

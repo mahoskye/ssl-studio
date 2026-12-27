@@ -30,7 +30,7 @@ import {
 	type InstructionItem,
 } from "../../shared/agentCustomizations";
 import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
-import { activeDoc, activePath, applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, log, notify, onWorkspaceFullReset, openFile, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, log, mention, notify, onWorkspaceFullReset, openFile, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import {
 	activeThreadWorkspaceKey,
 	agent,
@@ -106,6 +106,7 @@ import { wrapInCodeFence } from "../../shared/markdownFences";
 import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdownReviewExtraction, type ExtractedPlanTestCase } from "../../shared/menuBar";
 import { baseName, dirName, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
 import { folderParts } from "../../shared/docSections";
+import { byName } from "../../shared/nameOrder";
 import { summarizePlanForPrompt } from "../../shared/planSummary";
 import { DOC_FOLDERS, frontValue, isCatalog, promptText, registryTitle, slug } from "../../shared/projectDocs";
 import type {
@@ -219,7 +220,7 @@ export function attachFileToAgent(path: string) {
 		}
 	});
 	showPanel("agent");
-	notify(`Attached ${baseName(path)} to Agent context.`);
+	mention(`Attached ${baseName(path)} to Agent context.`);
 }
 
 // Module-level Agent context & draft controls so panel switches preserve unsent work and `Ctrl+Alt+I` shares the exact same selections.
@@ -1264,7 +1265,7 @@ async function prepareContextDelta(
 		const described = await describedTables(`${code}\n${contextSnapshot?.question ?? ""}`, all, budget, (path) => readForPrompt(path, root));
 		const count = described.tables?.length ?? 0;
 		// Always in the same order: the same tables are then not sent again when another script is open.
-		const said = tablesSaid({ ...described, tables: described.tables?.toSorted((a, b) => a.name.localeCompare(b.name)) });
+		const said = tablesSaid({ ...described, tables: described.tables?.toSorted((a, b) => byName(a.name, b.name)) });
 		if (said.length) addSlice("tables", count ? `${count} ${count === 1 ? "table" : "tables"}` : "table names", said.join("\n"));
 	}
 
@@ -2297,7 +2298,7 @@ function EntryView(props: { entry: Entry }) {
 			const bGov = govPaths.has(canonical(b.path)) ? 0 : 1;
 			const aTkt = curTicket && (a.ticket?.toLowerCase() === curTicket || a.tickets?.some((t) => t.toLowerCase() === curTicket)) ? 0 : 1;
 			const bTkt = curTicket && (b.ticket?.toLowerCase() === curTicket || b.tickets?.some((t) => t.toLowerCase() === curTicket)) ? 0 : 1;
-			return aGov - bGov || aTkt - bTkt || (a.title || a.name).localeCompare(b.title || b.name);
+			return aGov - bGov || aTkt - bTkt || byName(a.title || a.name, b.title || b.name);
 		});
 
 		const pickedPlan = await quickPick<DocFile>({
@@ -3438,7 +3439,7 @@ export function AgentPanel() {
 			const nextPinned = !activeThread.pinned;
 			const ok = await pinThread(activeThread.id, nextPinned);
 			if (ok && stillSameWs()) {
-				notify(nextPinned ? "Pinned current conversation." : "Unpinned current conversation.");
+				mention(nextPinned ? "Pinned current conversation." : "Unpinned current conversation.");
 			}
 			return;
 		}

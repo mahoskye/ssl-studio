@@ -321,13 +321,13 @@ describe("A file that another program writes while it is open in the code editor
 		expect(texts).toEqual(["zero\none two\n", "one two\n", "one\n"]);
 	});
 
-	test("while it is written, and only then, it can be told from what is typed, and where each line goes", async () => {
+	test("while it is written, and only then, it can be told from what is typed", async () => {
 		const model = await realModel("a;\nb;\nc;\n");
 		const told: unknown[] = [];
-		model.onDidChangeContent(() => told.push([1, 2, 3].map((line) => writtenElsewhere(model)?.(line))));
+		model.onDidChangeContent(() => told.push(writtenElsewhere(model)));
 		writeAnew(model, "c;\n:IF x;\n\ta;\n:ENDIF;\nb;\n", []);
 		change(model, range(1, 1, 1, 1), "x");
-		expect([told, writtenElsewhere(model)]).toEqual([[[3, 5, 1], [undefined, undefined, undefined]], null]);
+		expect([told, writtenElsewhere(model)]).toEqual([[true, false], false]);
 	});
 
 	test("each of several cursors stays with its words, and what is chosen stays that, from its front or its back", async () => {

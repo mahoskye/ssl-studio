@@ -14,7 +14,7 @@ import { backend, inApp, on } from "./backend";
 import { choose, quickPick } from "./dialogs";
 import { currentReviewSync, followComparison, openReview, partStep, type Compared } from "./editor/Review";
 import { languageFor } from "./editor/languages";
-import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, log, notify, onWorkspaceFullReset, openFile, revert, save, setConflictedPaths, setState, state, workspaceKey } from "./state";
+import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, log, mention, notify, onWorkspaceFullReset, openFile, revert, save, setConflictedPaths, setState, state, workspaceKey } from "./state";
 
 /** True when OS trash is available (desktop app host; browser host cannot move files to trash). */
 export const canTrashInHost = (): boolean => inApp || snapshot(state).info?.host === "app";
@@ -501,7 +501,7 @@ export async function takeSide(file: GitFile, side: "current" | "incoming"): Pro
 	await seenAgain(file.path, true, isStale);
 	if (isStale()) return;
 	const removed = file.gone === "both" || file.gone === (side === "current" ? "here" : "there");
-	notify(`${baseName(file.path)} is ${removed ? "removed" : side === "current" ? "kept as it was here" : "taken as it came in"}, and staged.`);
+	mention(`${baseName(file.path)} is ${removed ? "removed" : side === "current" ? "kept as it was here" : "taken as it came in"}, and staged.`);
 	await openFirstConflict(repoForPath(file.path)?.root);
 }
 
@@ -561,7 +561,7 @@ export async function commit(message: string, repoRoot?: string, amend?: string)
 		const said = await (amend ? backend.gitAmend(message, amend, repoRoot) : backend.gitCommit(message, repoRoot));
 		if (!startId || gitWorkspaceIdentity() !== startId) return false;
 		log(`git commit${amend ? " --amend" : ""}: ${said}`, "git", "info");
-		notify(`${amend ? "Changed the last commit" : "Committed"}: ${said}`);
+		mention(`${amend ? "Changed the last commit" : "Committed"}: ${said}`);
 		await refreshGit();
 		return true;
 	} catch (e: any) {
@@ -945,5 +945,5 @@ export async function stageSelection(unstage: boolean, at: { first: number; last
 	if (!changes) return notify(`Too much of ${baseName(path)} has changed to tell its lines apart: stage it whole.`);
 	const chosen = at.empty ? [changeAt(changes, at.first)].filter((each) => each !== undefined) : chosenOf(changes, { first: at.first, last: at.last, side: "after" });
 	if (!chosen.length) return notify(changes.length ? "The cursor is in no change. Put it in one, or select the lines." : `Nothing of ${baseName(path)} is left to stage.`);
-	if (await takeParts(path, false, chosen, { original, proposed })) notify(`Staged ${at.empty ? "the change" : "the selected lines"} of ${baseName(path)}.`);
+	if (await takeParts(path, false, chosen, { original, proposed })) mention(`Staged ${at.empty ? "the change" : "the selected lines"} of ${baseName(path)}.`);
 }

@@ -13,7 +13,7 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { closeSearchPanel, findNext, getSearchQuery, SearchQuery, searchPanelOpen, setSearchQuery } from "@codemirror/search";
 import { EditorSelection, EditorState, StateEffect, type TransactionSpec } from "@codemirror/state";
 import { EditorView as EditorViewReal, type EditorView, type Panel, keymap } from "@codemirror/view";
-import { createRoot, flush } from "solid-js";
+import { createRoot, flush, snapshot } from "solid-js";
 import { createBackend } from "../src/bun/backend";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { lineChange } from "../src/shared/markdownEdit";
@@ -6093,6 +6093,67 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		}
 	});
 
+	test("a press that goes on over the cells of a table marks them, within one cell it chooses letters, and back in the first one that is open", async () => {
+		const [win, doc] = [window as any, document as any];
+		const had = [win.addEventListener, win.removeEventListener, win.getSelection, doc.elementFromPoint];
+		const ears = new Map<string, (e: any) => void>();
+		win.addEventListener = (type: string, hear: (e: any) => void) => void ears.set(type, hear);
+		win.removeEventListener = (type: string, hear: (e: any) => void) => void (ears.get(type) === hear && ears.delete(type));
+		win.getSelection = () => null;
+		try {
+			const it = await page("# A\n\n| A | B | C |\n| --- | --- | --- |\n| 1 | two | 3 |\n| 4 | 5 | 6 |\n\nend");
+			const card: any = it.card();
+			const table = card.querySelector("table");
+			for (const each of [table, card.querySelector(".cm-md-table-scroll")]) each.getBoundingClientRect = () => ({ left: 0, top: 0, right: 300, bottom: 90 });
+			const cellAt = (x: number, y: number) => table.querySelectorAll("tr")[Math.floor(y / 30)]?.children[Math.floor(x / 100)] ?? null;
+			doc.elementFromPoint = cellAt;
+			const press = async (x: number, y: number, on: any = cellAt(x, y)) => {
+				on.dispatchEvent(Object.assign(new Event("mousedown", { bubbles: true, cancelable: true }), { button: 0, clientX: x, clientY: y }));
+				await settled();
+			};
+			/** The pointer goes there. Says what is marked, and whether letters may still be chosen by it. */
+			const go = async (x: number, y: number, buttons = 1) => {
+				let taken = false;
+				ears.get("mousemove")?.({ clientX: x, clientY: y, buttons, preventDefault: () => (taken = true), stopPropagation() {} });
+				await settled();
+				const range = card.__liveHeld().range;
+				return [range ? `${range.minRow}:${range.minCol} to ${range.maxRow}:${range.maxCol}` : "", taken];
+			};
+			const release = async () => (ears.get("mouseup")?.({}), await settled(), [...ears.keys()]);
+
+			await press(150, 45);
+			expect([await go(160, 45), await go(195, 45), it.box()?.value]).toEqual([["", false], ["", false], "two"]);
+			expect([await go(205, 45), Boolean(it.box())]).toEqual([["1:1 to 1:2", true], false]);
+			// Beyond the table it is for the cell at its edge, and what is marked follows the pointer back.
+			expect([await go(250, 400), await go(50, 75), await go(-20, 45)]).toEqual([["1:1 to 2:2", true], ["1:0 to 2:1", true], ["1:0 to 1:1", true]]);
+			expect([await release(), card.__liveHeld().range]).toEqual([[], { minRow: 1, maxRow: 1, minCol: 0, maxCol: 1 }]);
+			expect(it.text()).toContain("| 1 | two | 3 |");
+
+			// From the box that is open, with something typed in it: that is written.
+			await press(150, 45);
+			await release();
+			await it.type("X");
+			await press(150, 45, it.box());
+			// The words of an open cell may be chosen: the browser would carry them off.
+			const carried = new Event("dragstart", { cancelable: true });
+			ears.get("dragstart")!(carried);
+			expect(carried.defaultPrevented).toBe(true);
+			expect([await go(150, 75), await release()]).toEqual([["1:1 to 2:1", true], []]);
+			expect(it.text()).toContain("X");
+
+			// On and back again it is one cell, open and with all of it chosen.
+			await press(50, 75);
+			expect([await go(150, 75), await go(50, 75), await release()]).toEqual([["2:0 to 2:1", true], ["2:0 to 2:0", true], []]);
+			expect([it.box()?.value, it.where().split(": ")[1]]).toEqual(["4", "4"]);
+
+			// A hand that shakes on the line between two cells, and a button that was let go outside the window.
+			await press(99, 45);
+			expect([await go(101, 45), await go(150, 45, 0), [...ears.keys()]]).toEqual([["", false], ["", false], []]);
+		} finally {
+			[win.addEventListener, win.removeEventListener, win.getSelection, doc.elementFromPoint] = had;
+		}
+	});
+
 	test("a line of a long callout that is clicked stays under the pointer, and one that is gone to is shown", async () => {
 		const global = globalThis as any;
 		const { focusBox } = await import("../src/view/editor/cmLiveShared");
@@ -6488,8 +6549,10 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		expect(marked(cells("| A | B |", ["| a | 1 |", "| c | 3 |", "| b | 2 |", "| d | 4 |"]))).toBeNull();
 	});
 
-	test("under a menu the cells of a table stay marked, and Edit > Copy copies them", async () => {
+	test("under a menu the cells of a table stay marked, and Edit > Copy copies them, without a notice", async () => {
 		const { runCmAction } = await import("../src/view/editor/cmKeymap");
+		const { setState, state } = await import("../src/view/state");
+		setState((s) => { s.messages = []; });
 		const it = await page(`${TABLE}\n\nafter`);
 		const copied: string[] = [];
 		const plain = Object.getOwnPropertyDescriptor(navigator, "clipboard");
@@ -6502,7 +6565,9 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			it.card().focus();
 			expect(runCmAction(it.view, "editor.action.clipboardCopyAction")).toBe(true);
 			for (let i = 0; i < 100 && !copied.length; i++) await new Promise((done) => setTimeout(done, 5));
-			expect(copied).toEqual(["A\ndue"]);
+			await new Promise((done) => setTimeout(done, 5));
+			flush();
+			expect([copied, snapshot(state).messages]).toEqual([["A\ndue"], []]);
 			// Somewhere else for good they are not marked any more.
 			await it.leave();
 			expect(it.card().dataset.hasRange).toBe("false");
@@ -6584,6 +6649,12 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			};
 			expect([paste(other.it, "10\r\n20\r\n"), other.it.text()]).toEqual([true, whole.replace("| two |", "| 10 |").replace("| red |", "| 20 |")]);
 			expect(paste(it, "10\n20")).toBe(false);
+			// One value goes into all of them, as in a spreadsheet, and into one alone it is written by the browser.
+			const all = await marked();
+			await all.key("v", { ctrlKey: true });
+			expect([paste(all.it, "late"), all.it.text()]).toEqual([true, whole.replace("| two |", "| late |").replace("| red |", "| late |")]);
+			const single = await marked();
+			expect([await single.key("ArrowUp", { shiftKey: true }), await single.key("v", { ctrlKey: true }), paste(single.it, "late")]).toEqual([true, false, false]);
 
 			// Shift and an arrow mark one more or one less, from the cell it began with; an arrow alone, or Tab, goes into one.
 			const at = await marked();
@@ -6640,6 +6711,12 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			expect(runCmAction(marked.view, "editor.action.clipboardPasteAction")).toBe(true);
 			await until(() => marked.text() !== whole);
 			expect(marked.text()).toBe(whole.replace("| two |", "| 1 |").replace("| red |", "| 2 |"));
+			holds = "late";
+			const all = await page(whole);
+			all.card().__liveTableFocus(0, { held: { on: "cells", range: { minRow: 1, maxRow: 2, minCol: 0, maxCol: 1 } } });
+			runCmAction(all.view, "editor.action.clipboardPasteAction");
+			await until(() => all.text() !== whole);
+			expect(all.text().match(/late/g)).toHaveLength(4);
 		} finally {
 			for (const [name, was] of before) was ? (g[name] = was) : delete g[name];
 			(document as any).execCommand = execCommand;

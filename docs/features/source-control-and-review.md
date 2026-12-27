@@ -246,6 +246,7 @@ Append-only log of changes from the initial design.
 | `2026-12-26` | Accept all both | Place by place | It is in the row's menu and in the palette, beside current and incoming. |
 | `2026-12-26` | A stash is dropped | “In no commit” | The question says what may be lost with it. Its changes may well be committed by then. |
 | `2026-12-26` | Said aloud | No “merging” | The branch button says what is begun. A button for ten chosen files says ten files. |
+| `2026-12-27` | Commit and push | A notice each time | The list and the branch's count show it. A push of nothing is still said (ADR 0103). |
 
 ---
 

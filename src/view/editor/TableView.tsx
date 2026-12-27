@@ -27,6 +27,7 @@ import {
 	csvRow,
 	deleteCsvColumnEdits,
 	deleteCsvRowsEdits,
+	filledGrid,
 	insertRowEdit,
 	moveCsvRowEdit,
 	parseClipboardGrid,
@@ -87,7 +88,7 @@ import { findSchemaDocForIdentifier } from "../../shared/schemaIndex";
 import { SEARCH_LIMIT, type SearchOptions } from "../../shared/searchPattern";
 import { extractSqlObjects } from "../../shared/sqlSchema";
 import { backend, fileExists, inApp } from "../backend";
-const copyText = (text: string, label: string) => import("../commands").then((m) => m.copyText(text, label));
+const copyText = (text: string, label?: string) => import("../commands").then((m) => m.copyText(text, label));
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { exportPlace, placeSaid } from "../exportPlace";
 import { Icon } from "../Icon";
@@ -172,6 +173,7 @@ import {
 	holdsPendingEdit,
 	isPathReadOnly,
 	isWorkspaceSettingsReadOnly,
+	mention,
 	notify,
 	onWorkspaceFullReset,
 	openFile,
@@ -188,6 +190,7 @@ import {
 } from "../state";
 import { CsvCodeCheckDialog } from "./CsvCodeCheckDialog";
 import { CsvFormatDialog } from "./CsvFormatDialog";
+import { placesByTab, whileShown } from "./places";
 import { registerTableColumnJump, registerTableFind, unregisterTableColumnJump, unregisterTableFind } from "./liveBridge";
 import { rowsAsked, rowsShown } from "./tableRows";
 import "./findBar.css";
@@ -726,6 +729,34 @@ function menuPoint(e: MouseEvent, fallbackEl: Element | null): { x: number; y: n
 	return { x: rect.left + 8, y: rect.bottom };
 }
 
+/** Where one was in a table, and which of its rows and columns one had made it show. Its cell and its scroll are of the text it had. */
+type TablePlace = {
+	columns: string;
+	ui: ColumnUiSnapshot;
+	hasHeader: boolean;
+	delimiter: CsvDelimiter | "auto";
+	filter: string;
+	only: { dupes: boolean; issues: boolean; ticket: string | null };
+	collapsed: Set<string>;
+	rows: Set<number>;
+	cell: ActiveCell | null;
+	anchor: { row: number; column: number } | null;
+	top: number;
+	left: number;
+};
+const tablePlaces = placesByTab<TablePlace>();
+
+type ColumnUiSnapshot = {
+	colFilters: Map<number, ColumnFilter>;
+	order: SortSpec[];
+	frozenCols: number[];
+	hiddenCols: Set<number>;
+	colOrder: number[];
+	colWidths: Record<number, number>;
+	codeCheck: CodeCheckResult | null;
+	groupByCol: number | null;
+};
+
 export function TableView(props: { path: string; group?: number }) {
 	const model = documents.get(props.path)?.model;
 	let rootEl: HTMLDivElement | undefined;
@@ -766,16 +797,6 @@ export function TableView(props: { path: string; group?: number }) {
 	const [groupByCol, setGroupByCol] = createSignal<number | null>(null);
 	const [collapsedGroups, setCollapsedGroups] = createSignal<Set<string>>(new Set());
 
-	type ColumnUiSnapshot = {
-		colFilters: Map<number, ColumnFilter>;
-		order: SortSpec[];
-		frozenCols: number[];
-		hiddenCols: Set<number>;
-		colOrder: number[];
-		colWidths: Record<number, number>;
-		codeCheck: CodeCheckResult | null;
-		groupByCol: number | null;
-	};
 	const colSnapshots = new Map<string, ColumnUiSnapshot>();
 	/**
 	 * Where each column goes across a change of the columns (a delete, a new order), by the change's direction
@@ -1191,8 +1212,58 @@ export function TableView(props: { path: string; group?: number }) {
 				setGroupByCol(null);
 			}
 			setHydratedViewKey(`${storageKey}::${fileKey}`);
+			if (!takenUp) queueMicrotask(takeUp);
 		},
 	);
+
+	const columnsNow = () => table().header.map(({ text }) => text).join("\n");
+	/** Keeps where one is in the table, for when its tab is in front again or its file has another name. */
+	const keepPlace = () => {
+		if (!takenUp) return;
+		tablePlaces.keep(props.path, props.group, {
+			columns: columnsNow(),
+			ui: { ...captureColUi(), codeCheck: null },
+			hasHeader: hasHeader(),
+			delimiter: delimiterOverride(),
+			filter: filter(),
+			only: { dupes: onlyDupes(), issues: onlyIssues(), ticket: onlyTicket() },
+			collapsed: new Set(collapsedGroups()),
+			rows: new Set(selectedRows()),
+			cell: activeCell(),
+			anchor: cellAnchor(),
+			top: scrollEl?.scrollTop ?? 0,
+			left: scrollEl?.scrollLeft ?? 0,
+		});
+	};
+	onCleanup(whileShown(() => props.path, () => props.group, () => untrack(keepPlace)));
+	onCleanup(() => untrack(keepPlace));
+	let takenUp = false;
+	/** The table is as it was left, if it still has those columns. What is asked for of it beside that comes after. */
+	const takeUp = () => {
+		if (takenUp || disposed) return;
+		const place = tablePlaces.of(props.path, props.group);
+		takenUp = true;
+		if (!place) return;
+		setHasHeader(place.hasHeader);
+		setDelimiterOverride(place.delimiter);
+		flush();
+		if (columnsNow() !== place.columns) return;
+		restoreColUi(place.ui);
+		setFilter(place.filter);
+		setOnlyDupes(place.only.dupes);
+		setOnlyIssues(place.only.issues);
+		setOnlyTicket(place.only.ticket);
+		setCollapsedGroups(new Set(place.collapsed));
+		const count = table().rows.length;
+		setSelectedRows(new Set([...place.rows].filter((row) => row < count)));
+		if (place.cell && (place.cell.ghost || place.cell.row < count)) {
+			setActiveCell(place.cell);
+			setCellAnchor(place.anchor && place.anchor.row < count ? place.anchor : null);
+		}
+		flush();
+		scrollEl?.scrollTo({ top: place.top, left: place.left });
+		setScrollTop(place.top);
+	};
 
 	// Invalidate cached off-screen row heights when column widths, column visibility, format overrides, or grouping change.
 	createEffect(
@@ -1495,13 +1566,14 @@ export function TableView(props: { path: string; group?: number }) {
 
 	/** The ticket the rows are narrowed to: those whose ticket column names it, and no row that merely holds the same letters. */
 	const [onlyTicket, setOnlyTicket] = createSignal<string | null>(null);
-	// Rows asked for from a ticket's page.
+	// Rows asked for from a ticket's page: all of them, whatever the table was filtered by.
 	createEffect(
 		() => ({ asked: rowsAsked(), path: props.path }),
 		({ asked, path }) => {
 			if (!asked || canonical(asked.path) !== canonical(path)) return;
+			takeUp();
+			clearAllFilters();
 			setOnlyTicket(asked.ticket);
-			setPinnedRow(null);
 			rowsShown();
 		},
 	);
@@ -3021,7 +3093,7 @@ export function TableView(props: { path: string; group?: number }) {
 			}
 		}
 		const count = applyCellUpdates(updates);
-		if (count > 0) notify(`Cleared ${count} ${count === 1 ? "cell" : "cells"} (${tableModKeyLabel()}+Z to undo).`);
+		if (count > 0) mention(`Cleared ${count} ${count === 1 ? "cell" : "cells"} (${tableModKeyLabel()}+Z to undo).`);
 	};
 
 	const fillDownSelection = () => {
@@ -3065,7 +3137,7 @@ export function TableView(props: { path: string; group?: number }) {
 			}
 		}
 		const count = applyCellUpdates(updates);
-		if (count > 0) notify(`Filled down ${count} ${count === 1 ? "cell" : "cells"} (${tableModKeyLabel()}+Z to undo).`);
+		if (count > 0) mention(`Filled down ${count} ${count === 1 ? "cell" : "cells"} (${tableModKeyLabel()}+Z to undo).`);
 	};
 
 	/** Excel-style Ctrl+R fill-right across rectangular selection (or from cell directly to the left). */
@@ -3110,7 +3182,7 @@ export function TableView(props: { path: string; group?: number }) {
 			}
 		}
 		const count = applyCellUpdates(updates);
-		if (count > 0) notify(`Filled right ${count} ${count === 1 ? "cell" : "cells"} (${tableModKeyLabel()}+Z to undo).`);
+		if (count > 0) mention(`Filled right ${count} ${count === 1 ? "cell" : "cells"} (${tableModKeyLabel()}+Z to undo).`);
 	};
 
 	/** Excel-style bottom-right fill handle pointer drag with smart series progression (Alt = literal copy). */
@@ -3313,7 +3385,7 @@ export function TableView(props: { path: string; group?: number }) {
 				focusCell(endRowItem.index, endCol, { keepAnchor: true });
 			}
 			const said = fillNotice(changed, leftAlone, useLiteral, tableModKeyLabel());
-			if (said) notify(said);
+			if (said) (leftAlone ? notify : mention)(said);
 		};
 
 		cancelActiveFillDrag?.();
@@ -3339,7 +3411,7 @@ export function TableView(props: { path: string; group?: number }) {
 			}
 			block.push(rowVals);
 		}
-		await copyText(cellsToClipboardText(block), `Copied ${range.rowCount} × ${range.colCount} cells as TSV.`);
+		await copyText(cellsToClipboardText(block));
 	};
 
 	const copyCellRangeAsMarkdown = async (range: CellRangeRect) => {
@@ -3497,7 +3569,7 @@ export function TableView(props: { path: string; group?: number }) {
 				const count = applyCellUpdates(updates);
 				setEditing(null);
 				focusCell(row, column, { keepAnchor: true });
-				if (count > 0) notify(`Updated ${count} ${count === 1 ? "cell" : "cells"} in selection (${tableModKeyLabel()}+Z to undo).`);
+				if (count > 0) mention(`Updated ${count} ${count === 1 ? "cell" : "cells"} in selection (${tableModKeyLabel()}+Z to undo).`);
 				return;
 			}
 			changeCell(row, column, value);
@@ -3981,7 +4053,7 @@ export function TableView(props: { path: string; group?: number }) {
 		model.pushStackElement();
 		model.pushEditOperations([], ops, () => null);
 		model.pushStackElement();
-		notify(`Updated ${cellEdits.length} ${cellEdits.length === 1 ? "row" : "rows"} (${tableModKeyLabel()}+Z to undo).`);
+		mention(`Updated ${cellEdits.length} ${cellEdits.length === 1 ? "row" : "rows"} (${tableModKeyLabel()}+Z to undo).`);
 	};
 
 	const bulkDeleteSelected = async () => {
@@ -4718,14 +4790,16 @@ export function TableView(props: { path: string; group?: number }) {
 		}
 		const startWsKey = workspaceKey();
 		const startEpoch = workspaceResetEpoch();
-		const grid = parseClipboardGrid(raw);
-		if (!grid.length) return;
+		const copied = parseClipboardGrid(raw);
+		if (!copied.length) return;
 		const cols = visibleColumns();
 		// With more than one cell selected the paste starts at the selection's top-left cell, as in Excel and Sheets.
 		// It started at the active cell, which is the corner the selection was last dragged or extended to: a block
 		// pasted over a selection dragged downwards started at the selection's last cell.
 		const shown = displayRows();
-		const start = pasteStart(ac.ghost ? shown.length : shown.findIndex((r) => r.index === ac.row), cols.indexOf(ac.column), cellRange());
+		const marked = cellRange();
+		const start = pasteStart(ac.ghost ? shown.length : shown.findIndex((r) => r.index === ac.row), cols.indexOf(ac.column), marked);
+		const grid = marked?.isMulti ? filledGrid(copied, marked.rowCount, marked.colCount) : copied;
 		const startVisCol = start.visCol;
 		if (startVisCol < 0) return;
 		/** The row the paste starts at, by its place in the file; null on the blank last row. */
@@ -4736,7 +4810,8 @@ export function TableView(props: { path: string; group?: number }) {
 			changeCell(startRow, cols[startVisCol]!, grid[0]![0]!);
 			return;
 		}
-		if (grid.length > 1 && hasActiveFilters()) {
+		// Which rows are meant is asked where it goes on past the ones that are marked.
+		if (grid.length > (marked?.rowCount ?? 1) && hasActiveFilters()) {
 			const curList = displayRows();
 			const startVis = startRow === null ? curList.length : curList.findIndex((r) => r.index === startRow);
 			const remainingVis = startVis >= 0 ? Math.max(0, curList.length - startVis) : 0;
@@ -4854,7 +4929,7 @@ export function TableView(props: { path: string; group?: number }) {
 		// The notice gave the size of what was copied as the size of what was pasted. The widest row is found by a
 		// loop (`greatest`): with the rows spread into `Math.max`, a paste of 130,000 rows landed and then threw here.
 		const fit = pasteFit(greatest(grid, (r) => r.length), startVisCol, cols.length);
-		notify(pasteNotice(grid.length, fit.cols, fit.leftOut, tableModKeyLabel()));
+		(fit.leftOut ? notify : mention)(pasteNotice(grid.length, fit.cols, fit.leftOut, tableModKeyLabel()));
 		selectPasted();
 	};
 
@@ -6313,7 +6388,7 @@ export function TableView(props: { path: string; group?: number }) {
 		} else if (picked === "clear-range" && curRange) {
 			clearCellRange(curRange);
 		} else if (picked === "copy-cell") {
-			await copyText(formatSingleCellForClipboard(cells[column]?.text ?? ""), "Copied cell value.");
+			await copyText(formatSingleCellForClipboard(cells[column]?.text ?? ""));
 		} else if (picked === "copy-row") {
 			const raw = model ? rawRowText(model.getValue(), table(), row) : null;
 			await copyText(raw ?? csvRow(cells.map((c) => c.text), table().delimiter), "Copied row.");
@@ -6790,7 +6865,7 @@ export function TableView(props: { path: string; group?: number }) {
 					if (ac && !ac.ghost) {
 						const val = table().rows[ac.row]?.[ac.column]?.text ?? "";
 						e.preventDefault();
-						void copyText(formatSingleCellForClipboard(val), "Copied cell value.");
+						void copyText(formatSingleCellForClipboard(val));
 					}
 				}
 			}}

@@ -7,6 +7,7 @@ import { csvRow } from "./csv";
 import { localDay } from "./dates";
 import { cellText, shownLength } from "./docTables";
 import { frontMatter, one, quoteYamlText } from "./frontMatter";
+import { byName } from "./nameOrder";
 import { isBlocked, isCatalog, registryTitle, toneOf } from "./projectDocs";
 import type { DocFile } from "./protocol";
 import { codeMatchesRef, descendantTickets, scriptsForTicket, ticketWork, workFor } from "./workContext";
@@ -2838,7 +2839,7 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 		if (k.includes("trig")) return 5;
 		return 6;
 	};
-	nonTableSqlItems.sort((a, b) => nonTableRank(a.kind) - nonTableRank(b.kind) || a.label.localeCompare(b.label));
+	nonTableSqlItems.sort((a, b) => nonTableRank(a.kind) - nonTableRank(b.kind) || byName(a.label, b.label));
 	for (const obj of nonTableSqlItems) {
 		if (!NON_TABLE_KIND_RE.test(obj.kind) && tablesOfFile.has(normPathKey(obj.path ?? ""))) continue;
 		ddlLines.push(`- [ ] Apply ${obj.kind} \`${obj.label}\`${obj.path && obj.path !== obj.label ? ` (\`${obj.path}\`)` : ""}.`);
@@ -2871,7 +2872,7 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 		if (k && !uniqueScripts.has(k)) uniqueScripts.set(k, s);
 	}
 	const orderedScripts = [...uniqueScripts.values()].sort(
-		(a, b) => scriptPromotionRank(a) - scriptPromotionRank(b) || a.ref.localeCompare(b.ref),
+		(a, b) => scriptPromotionRank(a) - scriptPromotionRank(b) || byName(a.ref, b.ref),
 	);
 	if (orderedScripts.length || reports.length) {
 		for (const s of orderedScripts) {

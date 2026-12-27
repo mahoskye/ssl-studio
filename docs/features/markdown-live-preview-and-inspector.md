@@ -2,7 +2,7 @@
 
 **Status:** Active | **Area:** Markdown Authoring, Live Preview, Inspector & Templater | **Last Verified:** 2026-12-13
 
-**Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-a-requirement.md), [ADR 0008](../adr/0008-readable-tables.md), [ADR 0009](../adr/0009-theme-is-part-of-the-design.md), [ADR 0010](../adr/0010-keyboard-first-accessibility.md), [ADR 0017](../adr/0017-markdown-rendered-not-raw.md), [ADR 0025](../adr/0025-links-by-name.md), [ADR 0027](../adr/0027-ui-modernization-and-design-language.md), [ADR 0028](../adr/0028-codemirror-markdown-live-preview.md), [ADR 0030](../adr/0030-solid-2-reactivity-and-ui-architecture.md), [ADR 0032](../adr/0032-product-design-precedents.md), [ADR 0034](../adr/0034-editor-keybindings-precedence.md), [ADR 0041](../adr/0041-live-preview-shares-editor-keys.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [WORKING-DOCUMENTS.md](../WORKING-DOCUMENTS.md), [UI-DESIGN.md](../UI-DESIGN.md), [multi-root-workspaces.md](multi-root-workspaces.md), [settings-themes-and-customizations.md](settings-themes-and-customizations.md), [shell-chrome-menus-and-navigation.md](shell-chrome-menus-and-navigation.md), [code-editor-lsp-and-formatting.md](code-editor-lsp-and-formatting.md), [explorer-and-workspace-files.md](explorer-and-workspace-files.md), [source-control-and-review.md](source-control-and-review.md), [search-and-replace.md](search-and-replace.md), [local-history-and-snapshots.md](local-history-and-snapshots.md).
+**Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0017](../adr/0017-documents-link-to-each-other-and-the-links-are-kept-true.md), [ADR 0025](../adr/0025-documents-link-by-name-as-well-as-by-path.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0028](../adr/0028-codemirror-live-preview-for-markdown.md), [ADR 0030](../adr/0030-ticket-bundle-folders-and-selective-docs-visibility.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0041](../adr/0041-the-live-editors-keys-and-markdowns-follow-settings.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [WORKING-DOCUMENTS.md](../WORKING-DOCUMENTS.md), [UI-DESIGN.md](../UI-DESIGN.md), [multi-root-workspaces.md](multi-root-workspaces.md), [settings-themes-and-customizations.md](settings-themes-and-customizations.md), [shell-chrome-menus-and-navigation.md](shell-chrome-menus-and-navigation.md), [code-editor-lsp-and-formatting.md](code-editor-lsp-and-formatting.md), [explorer-and-workspace-files.md](explorer-and-workspace-files.md), [source-control-and-review.md](source-control-and-review.md), [search-and-replace.md](search-and-replace.md), [local-history-and-snapshots.md](local-history-and-snapshots.md).
 
 ---
 
@@ -288,6 +288,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-27` | Put into an `:IF` | Cursor was lost | A line that others indent further is that line, for the cursor and what is chosen. |
 | `2026-12-27` | Chosen line deleted | Part of the next one | Nothing is chosen then, and no cursor is in the middle of the next word. |
 | `2026-12-27` | Lists sorted | Cursor left behind | A line somebody else moves, or gives another number, takes its cursor along. |
+| `2026-12-27` | Paste, marked cells | First one only | One value fills them all, and a block is repeated as often as it goes into them. |
 | `2026-12-27` | Table moved | Dead keyboard | One that somebody else puts below another block keeps the keyboard in its cell. |
 | `2026-12-26` | Some words bold | Marks within marks | Ctrl+B over them gives one pair around all, and takes it away the next time. |
 | `2026-12-26` | A command by a table | Wrote into it | Beside a table or a callout only words are put in, as a paragraph of their own. |
@@ -299,6 +300,9 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | Item 9, then 10 | Items fell out | What stands under an item goes in as far as its new number needs. |
 | `2026-12-26` | Enter, then undo | A line too far | Undo puts the cursor where it was before the change, also right above a callout. |
 | `2026-12-26` | Escape in a quote | Broke the quote | The cursor comes behind the marks of the next line, of a list and a task too. |
+| `2026-12-27` | Drag over cells | Chose letters | Marks from the first cell to that one, as in a spreadsheet. |
+| `2026-12-27` | Marks in addresses | Were put in | In the address of a link the keys do nothing: signs in it make it lead nowhere. |
+| `2026-12-27` | Bar over a table | Two lines, narrow | One line: `CSV`, `Export` and `Align` are in the table's menu alone there. |
 
 ---
 

@@ -11,7 +11,16 @@ export type RemoteStep = "fetch" | "pull" | "push";
  */
 export type RemoteStop = "publish" | "choose" | "diverged" | "behind" | "conflict";
 
-export type GitRemoteResult = { ok: boolean; message: string; stop?: RemoteStop; remotes?: string[]; /** git's own words, for Output. */ said?: string };
+export type GitRemoteResult = {
+	ok: boolean;
+	message: string;
+	stop?: RemoteStop;
+	remotes?: string[];
+	/** There was nothing to bring or to send, which nothing in the window shows. */
+	idle?: true;
+	/** git's own words, for Output. */
+	said?: string;
+};
 
 /** What a push or a pull may be told, once the user has been asked. */
 export type RemoteOptions = {

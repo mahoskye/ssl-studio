@@ -873,26 +873,31 @@ const isKeptFolder = (each: any): each is KeptFolder => typeof each?.path === "s
 const keptFolderSets = (raw: unknown): KeptFolders[] =>
 	Array.isArray(raw) ? raw.filter((each) => typeof each?.root === "string" && Array.isArray(each.folders)).map((each) => ({ root: each.root, folders: each.folders.filter(isKeptFolder) })) : [];
 
+/** Whether there is something to keep: folders that are open together, or one alone that is locked or has a name of its own. */
+const saysMore = (folders: readonly KeptFolder[]) => folders.length > 1 || folders.some(({ path, name, readOnly }) => readOnly || name !== basename(path));
+
 /**
- * The folders this one was last open with, itself among them; empty when it was open alone (ADR 0093). Read at once:
- * a folder is the window's from the moment it is opened, which waits for nothing.
+ * The folders this one was last open with, itself among them (ADR 0093); itself alone when it is locked or has a name of
+ * its own (ADR 0105), and otherwise none. Read at once: a folder is the window's from the moment it is opened, which waits
+ * for nothing.
  */
 export function foldersKeptWith(root: string): KeptFolder[] {
 	try {
-		const folders = keptFolderSets(JSON.parse(readFileSync(keptFoldersPath(), "utf8"))).find((each) => sameRecentPath(each.root, root))?.folders ?? [];
-		return folders.length > 1 ? folders : [];
+		return keptFolderSets(JSON.parse(readFileSync(keptFoldersPath(), "utf8"))).find((each) => sameRecentPath(each.root, root))?.folders ?? [];
 	} catch {
 		return []; // None kept yet, or not readable: the folder opens alone.
 	}
 }
 
-/** Keeps the folders that are open with this one. Alone, or from a workspace file, nothing is kept. `before` was the first folder until now. */
+/** Keeps the folders that are open with this one, and what is said of each. `before` was the first folder until now: it is open alone from here on, locked if it was. */
 export async function keepFoldersWith(root: string, folders: readonly KeptFolder[], before = root): Promise<void> {
 	return recentSaves.run("folders", async () => {
 		const sets = keptFolderSets(await readJson<unknown[]>(keptFoldersPath(), [], Array.isArray));
 		const others = sets.filter((each) => !sameRecentPath(each.root, root) && !sameRecentPath(each.root, before));
-		if (folders.length < 2 && others.length === sets.length) return;
-		const next = folders.length > 1 ? [{ root, folders: folders.map(({ path, name, primary, readOnly }) => ({ path, name, primary, readOnly })) }, ...others] : others;
+		const alone = sameRecentPath(before, root) ? [] : folders.filter((each) => sameRecentPath(each.path, before)).map((each) => ({ ...each, primary: true }));
+		const own = [{ root, folders }, { root: before, folders: alone }].filter((each) => saysMore(each.folders));
+		if (!own.length && others.length === sets.length) return;
+		const next = [...own.map((each) => ({ root: each.root, folders: each.folders.map(({ path, name, primary, readOnly }) => ({ path, name, primary, readOnly })) })), ...others];
 		await atomicWrite(keptFoldersPath(), JSON.stringify(next.slice(0, MAX_KEPT_FOLDER_SETS), null, 2) + "\n");
 	});
 }

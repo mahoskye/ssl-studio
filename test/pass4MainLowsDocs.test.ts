@@ -1132,16 +1132,16 @@ describe("B4-10 — closing out a ticket", () => {
 		expect(disk.get(ticket)).toContain("status: done");
 	});
 
-	test("a STATE.md that is made holds the record, and the close-out says so", async () => {
+	test("a STATE.md that is made holds the record, and with nothing left out no notice says so", async () => {
 		await closeOut();
-		expect(notices()).toContain("Closed out DEMO-1 (recorded in STATE.md).");
+		expect([notices(), snapshot(state).mentioned]).toEqual([[], "Closed out DEMO-1 (recorded in STATE.md)."]);
 		expect(String(disk.get(stateFile))).toMatch(/## Completed\n\n- \d{4}-\d{2}-\d{2} — DEMO-1: due dates are shown\n$/);
 	});
 
 	test("so does one that was there, and one that cannot be written says that", async () => {
 		disk.set(stateFile, "# Where Demo stands\n\n## Completed\n\n- 2026-11-01 — DEMO-0: begun\n");
 		await closeOut();
-		expect(notices()).toContain("Closed out DEMO-1 (recorded in STATE.md).");
+		expect(snapshot(state).mentioned).toBe("Closed out DEMO-1 (recorded in STATE.md).");
 		expect(String(disk.get(stateFile))).toMatch(/## Completed\n\n- \d{4}-\d{2}-\d{2} — DEMO-1: due dates are shown\n- 2026-11-01 — DEMO-0: begun\n$/);
 		// The record cannot be written: the folder refuses the write.
 		resetAll();

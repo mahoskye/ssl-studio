@@ -61,6 +61,7 @@ import {
 } from "./cmLiveShared";
 import { TableWidget } from "./cmLiveTable";
 import { inTheTextField, keptDrawnField, searchBegunField } from "./cmBoxState";
+import { keptByPath } from "./places";
 import { continuesItem, parseListLine } from "../../shared/listIndent";
 import { IMAGE_FILE_RE, loadImageUrl, pictureDrawnAgain, pictureWasMissing } from "./imageResolve";
 
@@ -1142,7 +1143,7 @@ const DETAILS_OPEN_STATE_MAX = 200;
  * below a code fence that is being typed: until the fence is closed, none of them is read as a block.
  */
 const DETAILS_AWAY_MAX = 64;
-const detailsOpenState = new Map<string, (FoldKept | undefined)[]>();
+const detailsOpenState = keptByPath(new Map<string, (FoldKept | undefined)[]>());
 onWorkspaceFullReset(() => {
 	detailsOpenState.clear();
 });

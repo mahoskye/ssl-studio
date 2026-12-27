@@ -17,6 +17,7 @@ Match the established surface precedent rather than inventing new chrome:
 - **CSV / TSV registries:** Excel / Google Sheets.
 - **Plans & Call Graph:** Excalidraw / Miro.
 - **Offers (ADR 0102):** What a folder or a document could have and has not is offered in the panel or page where it is looked for, as one quiet line with a link. Never a strip over the editors, never a filled button beside somebody's work, and never something that comes back after "Not now". That a folder is read-only is one line in a panel (`ReadOnlyLine`), not a box in the colour of a warning.
+- **Notices (ADR 0075, ADR 0103):** What was done and shows by itself has none: `mention(text)`, or `mentionDone(ok, text)` where it may fail, keeps it in Output and has it read aloud. `notify()` is for what the window does not show: a refusal, what was left out, what brought nothing, where something went, or a next step.
 - **Panel filters (ADR 0050):** Keep list filters out of sight until requested. Put categorical filters in a header funnel menu (`filter` / `filter-filled` icon, accented when active) and render a removable chip under the panel title only while a filter is active.
 
 ## Solid 2.0.3 Patterns
@@ -39,6 +40,7 @@ SSL Studio runs Solid 2.0.3. Follow these idioms to avoid runtime and type bugs:
 - All icons come from Codicons via `src/view/icons.ts` and `<Icon name="..." />`. Never embed raw Unicode geometric symbols (`●`, `＋`, `⟳`) as icons.
 - Keep `ICON` keys in `src/view/icons.ts` sorted alphabetically and take exact codepoints from `node_modules/monaco-editor/esm/vs/base/common/codiconsLibrary.js`.
 - Give each panel its own dedicated row and action classes (for example `.history-row` / `.history-row-acts`) instead of borrowing another panel's classes (such as `.git-row` / `.git-acts`), because hover-action positioning varies by row metadata width.
+- `@container` rules count in `em` of 13 px, never in `px`: the interface can be set to 160 %, and a part of the window is narrow by what fits into it. Look at a change at that size too.
 - Hover action toolbars on rows should sit cleanly over the right side on hover/focus-within (with an opaque matching row background) so they consume zero resting layout width and never cause horizontal overflow at narrow (`720px`) widths.
 - Menus and popovers (`RowMenu.tsx` / `Menu.tsx`) must clamp inside the viewport and flip near window edges.
 

@@ -10,6 +10,7 @@ import { appMade } from "./appMade";
 import { cursorDocEnd, cursorDocStart, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView, WidgetType } from "@codemirror/view";
+import { filledGrid } from "../../shared/csv";
 import { pasteUrlOverSelection } from "../../shared/markdownEdit";
 import {
 	cellAfterChange,
@@ -102,17 +103,19 @@ export function parseTsvGrid(raw: string, column = false): string[][] | null {
 
 /**
  * Expands a multi-row or multi-column TSV paste across table cells starting at `(startRow, startCol)`,
- * automatically adding rows and columns as needed while preserving existing alignments and prefix.
+ * automatically adding rows and columns as needed while preserving existing alignments and prefix. `onto` is how many
+ * cells were marked, which it fills (`filledGrid`), one value also.
  */
 export function mergeTsvIntoTable(
 	table: MarkdownTable,
 	startRow: number,
 	startCol: number,
 	raw: string,
-	column = false,
+	onto: { rows: number; cols: number } | null = null,
 ): TableEdit | null {
-	const grid = parseTsvGrid(raw, column);
-	if (!grid) return null;
+	const copied = parseTsvGrid(raw, onto !== null) ?? (onto && onto.rows * onto.cols > 1 ? [[raw]] : null);
+	if (!copied) return null;
+	const grid = onto ? filledGrid(copied, onto.rows, onto.cols) : copied;
 	const safeRow = Math.max(0, startRow);
 	const safeCol = Math.max(0, startCol);
 	const maxCols = Math.max(...grid.map((r) => r.length));
@@ -187,8 +190,8 @@ type TableController = {
 	/** Tells the open box which cell it is in now. */
 	boxIsAt: ((row: number, col: number) => void) | null;
 	rangeAnchor: { row: number; col: number } | null;
-	/** Until when a paste is one onto cells that were marked, and not into the text of the one that is open. */
-	ontoMarkedUntil: number;
+	/** The cells that were marked, and until when a paste is one onto them and not into the text of the one that is open. */
+	onto: { rows: number; cols: number; until: number } | null;
 	selectedRange: TableCellRange | null;
 	sortState: { col: number; dir: "asc" | "desc" } | null;
 	switchingCells: boolean;
@@ -399,7 +402,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			outside: false,
 			boxIsAt: null,
 			rangeAnchor: null,
-			ontoMarkedUntil: 0,
+			onto: null,
 			selectedRange: null,
 			sortState: null,
 			switchingCells: false,
@@ -430,15 +433,15 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			const t = latestTable();
 			if (!t) return false;
 			const payload = format === "tsv" ? serializeTableToTsv(t, range) : serializeTableToCsv(t, range);
-			const scope = range ? "selected cells" : "table";
-			const label = `Copied ${scope} as ${format.toUpperCase()}.`;
+			// Cells that are marked are copied by the key as anywhere, which goes without saying.
+			const label = range && format === "tsv" ? undefined : `Copied ${range ? "selected cells" : "table"} as ${format.toUpperCase()}.`;
 			try {
 				const { copyText } = await import("../commands");
 				return await copyText(payload, label);
 			} catch {
 				const ok = await navigator.clipboard?.writeText(payload).then(() => true, () => false);
-				if (ok) notify(label);
-				else notify("Could not reach the clipboard.", "error");
+				if (!ok) notify("Could not reach the clipboard.", "error");
+				else if (label) notify(label);
 				return Boolean(ok);
 			}
 		};
@@ -686,10 +689,12 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			const t = ctrl.table;
 			if (!t) return;
 
-			const mkQuickBtn = (opts: { icon?: string; label?: string; title: string }, run: () => void) => {
+			const mkQuickBtn = (opts: { icon?: string; label?: string; title: string; wide?: number }, run: () => void) => {
 				const btn = document.createElement("button");
 				btn.type = "button";
 				btn.className = "cm-tbl-qbtn";
+				// In a narrow window it is in the table's menu alone: the bar stays one line, over the blank one above the table.
+				if (opts.wide) btn.dataset.wide = String(opts.wide);
 				btn.title = opts.title;
 				if (!opts.label) btn.setAttribute("aria-label", opts.title);
 				if (opts.icon) btn.appendChild(codicon(opts.icon));
@@ -730,7 +735,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 						sortByColumnInPlace(activeCol),
 					),
 					mkQuickBtn(
-						{ label: `Align ${alignTag}`, title: `Cycle alignment for column ${activeCol + 1} (Left / Center / Right)` },
+						{ wide: 2, label: `Align ${alignTag}`, title: `Cycle alignment for column ${activeCol + 1} (Left / Center / Right)` },
 						() => cycleColumnAlignment(activeCol),
 					),
 				);
@@ -747,12 +752,13 @@ export class TableWidget extends WidgetType implements BoxWidget {
 				),
 				mkQuickBtn(
 					{
+						wide: 1,
 						label: "CSV",
 						title: ctrl.selectedRange ? "Copy selected cells as CSV" : "Copy entire table as CSV",
 					},
 					() => void copyDelimited("csv", ctrl.selectedRange),
 				),
-				mkQuickBtn({ label: "Export .csv", title: "Export table as a .csv file" }, () => void exportCsv(ctrl.selectedRange)),
+				mkQuickBtn({ wide: 1, label: "Export .csv", title: "Export table as a .csv file" }, () => void exportCsv(ctrl.selectedRange)),
 			);
 		};
 
@@ -1013,8 +1019,8 @@ export class TableWidget extends WidgetType implements BoxWidget {
 					// 1. Multi-row or multi-column TSV paste expands across cells starting at (row, col), auto-growing rows/columns.
 					const latestUpd = updateTableCell(ctrl.table, clampedRow, clampedCol, ta.value);
 					const latestTbl = parseTableRaw(latestUpd.text) ?? ctrl.table;
-					const merged = mergeTsvIntoTable(latestTbl, clampedRow, clampedCol, raw, performance.now() < ctrl.ontoMarkedUntil);
-					ctrl.ontoMarkedUntil = 0;
+					const merged = mergeTsvIntoTable(latestTbl, clampedRow, clampedCol, raw, ctrl.onto && performance.now() < ctrl.onto.until ? ctrl.onto : null);
+					ctrl.onto = null;
 					if (merged) {
 						e.preventDefault();
 						completer.close();
@@ -1037,7 +1043,10 @@ export class TableWidget extends WidgetType implements BoxWidget {
 					}
 				});
 
-				ta.addEventListener("mousedown", (e) => pressedAgain(ta, e));
+				ta.addEventListener("mousedown", (e) => {
+					pressedAgain(ta, e);
+					if (e.button === 0 && !e.shiftKey && ctrl.activeCell) markAlong(e, { row: ctrl.activeCell.row, col: ctrl.activeCell.col });
+				});
 
 				ta.addEventListener("keydown", (e) => {
 					if (e.isComposing || e.keyCode === 229) return;
@@ -1480,12 +1489,18 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			ctrl.openCell(which === "first" ? range.minRow : range.maxRow, which === "first" ? range.minCol : range.maxCol, opts);
 		};
 
+		/** Opens the first of the cells that are marked for a paste onto all of them, which comes within `ms`. */
+		const pasteOnto = (ms: number) => {
+			const { minRow, maxRow, minCol, maxCol } = ctrl.selectedRange!;
+			openMarked("first", { select: true });
+			ctrl.onto = { rows: maxRow - minRow + 1, cols: maxCol - minCol + 1, until: performance.now() + ms };
+		};
+
 		root.__livePaste = () => {
 			if (!ctrl.selectedRange || ctrl.readMode) return false;
-			openMarked("first", { select: true });
 			// Reading the clipboard may take as long as somebody needs to allow it.
-			ctrl.ontoMarkedUntil = Infinity;
-			void pasteIntoBox(ctrl.activeTextarea!).finally(() => (ctrl.ontoMarkedUntil = 0));
+			pasteOnto(Infinity);
+			void pasteIntoBox(ctrl.activeTextarea!).finally(() => (ctrl.onto = null));
 			return true;
 		};
 
@@ -1555,15 +1570,13 @@ export class TableWidget extends WidgetType implements BoxWidget {
 				e.stopPropagation();
 				return markOn(ctrl.selectedRange, arrow);
 			}
-			// As in a spreadsheet: they are emptied, cut, pasted over from the first one on, or the first one is written in.
+			// As in a spreadsheet: they are emptied, cut, pasted over, or the first one is written in.
 			const letter = e.key.length === 1 && !e.isComposing && (bare || e.getModifierState?.("AltGraph"));
 			if (!ctrl.readMode && (letter || chord === "x" || chord === "v" || (bare && (arrow || e.key === "Tab" || (!e.shiftKey && /^(?:Delete|Backspace|Enter)$/.test(e.key)))))) {
 				e.stopPropagation();
-				if (letter || chord === "v") {
-					// The browser writes or pastes into the box that has the keyboard by then.
-					if (chord === "v") ctrl.ontoMarkedUntil = performance.now() + 400;
-					return openMarked("first", { select: true });
-				}
+				// The browser writes or pastes into the box that has the keyboard by then.
+				if (letter) return openMarked("first", { select: true });
+				if (chord === "v") return pasteOnto(400);
 				e.preventDefault();
 				if (chord === "x") return void root.__liveCut!();
 				if (e.key === "Enter") return openMarked("first", { select: true });
@@ -1592,6 +1605,62 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			if (onlyBorrowed(e.relatedTarget)) onceGone(root, unmark);
 			else unmark();
 		});
+
+		/** Lets go of the press that goes on over the cells. */
+		let letGo = () => {};
+		/**
+		 * A press that goes on into another cell marks from the first one to that one, as in a spreadsheet: it chose
+		 * letters of the first one, however far one went. Within that one it does so still.
+		 */
+		const markAlong = (press: MouseEvent, start: { row: number; col: number }) => {
+			letGo();
+			let marks = false;
+			const along = (e: MouseEvent) => {
+				if (!(e.buttons & 1)) return letGo();
+				// Beyond the table it is for the cell at its edge.
+				const [all, seen] = [tableEl.getBoundingClientRect(), scroll.getBoundingClientRect()];
+				const x = Math.max(Math.max(all.left, seen.left) + 1, Math.min(e.clientX, Math.min(all.right, seen.right) - 1));
+				const y = Math.max(Math.max(all.top, seen.top) + 1, Math.min(e.clientY, Math.min(all.bottom, seen.bottom) - 1));
+				const cell = document.elementFromPoint(x, y)?.closest<HTMLTableCellElement>("th[data-row], td[data-row]");
+				const there = cell && tableEl.contains(cell) ? { row: Number(cell.dataset.row), col: Number(cell.dataset.col) } : null;
+				// A hand that is not quite still on the line between two cells marks nothing.
+				if (!marks && (!there || (there.row === start.row && there.col === start.col) || Math.hypot(e.clientX - press.clientX, e.clientY - press.clientY) < 5)) return;
+				// No letters are chosen from now on, neither by the box nor by the browser.
+				e.preventDefault();
+				e.stopPropagation();
+				if (!there) return;
+				if (!marks) {
+					marks = true;
+					if (ctrl.activeCell) ctrl.closeActiveCell(true);
+					window.getSelection()?.removeAllRanges();
+				}
+				if (document.activeElement !== root) root.focus({ preventScroll: true });
+				ctrl.rangeAnchor = start;
+				ctrl.selectedRange = normalizeTableRange(start, there);
+				applyRangeClasses();
+				findCellEl(there.row, there.col)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+			};
+			const chooses = (e: Event) => marks && e.preventDefault();
+			// Words that are chosen would be taken along by the pointer, as to be put elsewhere, and it would mark nothing.
+			const carries = (e: Event) => e.preventDefault();
+			const ends = () => {
+				const range = ctrl.selectedRange;
+				letGo();
+				// Back in the first one: it is that cell alone, open and with all of it chosen.
+				if (marks && range && range.minRow === range.maxRow && range.minCol === range.maxCol) openMarked("first", { select: true });
+			};
+			window.addEventListener("mousemove", along, true);
+			window.addEventListener("mouseup", ends, true);
+			document.addEventListener("selectstart", chooses, true);
+			window.addEventListener("dragstart", carries, true);
+			letGo = () => {
+				window.removeEventListener("mousemove", along, true);
+				window.removeEventListener("mouseup", ends, true);
+				document.removeEventListener("selectstart", chooses, true);
+				window.removeEventListener("dragstart", carries, true);
+				letGo = () => {};
+			};
+		};
 
 		tableEl.addEventListener("mousedown", (e) => {
 			if (e.button !== 0) return;
@@ -1653,6 +1722,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			const at = placeClicked(cell, e, cellValueForEdit(ctrl.table?.rows[r]?.[c] ?? ""), true);
 			ctrl.openCell(r, c, { atEnd: true, at });
 			openedByPress(ctrl.activeTextarea, at, e);
+			markAlong(e, { row: r, col: c });
 		});
 
 		// A press beside the cells is for the one next to it, as in a text one right of a line's end is for the line. The

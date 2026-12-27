@@ -6,7 +6,7 @@
 mend what the day turns up). VS Code is the precedent (ADR 0032), except for
 the question.
 
-Extends [ADR 0085](0085-branches-are-made-and-merged-here.md).
+Extends [ADR 0085](0085-branches-are-made-and-merged-here-and-a-conflict-is-settled-in-the-file.md).
 
 ## Context
 

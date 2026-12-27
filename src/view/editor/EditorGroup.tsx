@@ -15,7 +15,7 @@ import { tabShown } from "../recentTabs";
 import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
+import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, mention, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tableTextMode, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
 import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
@@ -59,39 +59,28 @@ import { size as scriptSize } from "../StatusBar";
 import { getPath, SERVER_DEFAULTS } from "../../shared/styleProfile";
 import { level, RULER_MARGIN, rulerColumns } from "../../shared/houseStyle";
 import { noteCursor } from "../navigation";
+import { forgetPlaces, placesByTab, whileShown } from "./places";
 
 /** Under a view that failed (RegionBoundary): what still works, since the tab strip above it does. */
 const VIEW_FAILED_HINT = "The file is still open: another view of it, or closing its tab, works as before.";
 
 /**
- * Where the cursor and the scroll were in each file a group showed, by the group's place in the row and the file's
- * path. By place, since the groups are made again each time a review or a comparison closes, and are the same
- * groups to the user.
+ * Where the cursor and the scroll were in each file a group showed. By the group's place in the row, since the groups are
+ * made again each time a review or a comparison closes, and are the same groups to the user.
  */
-const viewStates = new Map<string, monaco.editor.ICodeEditorViewState | null>();
-/** The same by the file alone, as it was last left in any group: what a tab moved to another group opens with. */
-const lastViews = new Map<string, monaco.editor.ICodeEditorViewState | null>();
+const codePlaces = placesByTab<monaco.editor.ICodeEditorViewState | null>();
 /** Most recently active Markdown tab path (used by code-citation commands to compute relative paths cleanly). */
 const [lastMarkdownPath, setLastMarkdownPath] = createSignal<string | null>(null);
 export const lastActiveMarkdownPath = () => lastMarkdownPath();
 
-/** Clears saved Monaco editor view states: all entries (workspace switch), one tab in one group, or all entries for a closed file. */
+/** Lets go of where one was: in all files (another folder), in one tab of one group, or in a file that was closed. */
 export function clearEditorViewStates(path?: string, groupIndex?: number) {
+	forgetPlaces(path || undefined, groupIndex);
 	if (!path) {
-		viewStates.clear();
-		lastViews.clear();
 		setLastMarkdownPath(null);
 		return;
 	}
-	if (groupIndex !== undefined) {
-		viewStates.delete(`${groupIndex}:${path}`);
-		return;
-	}
-	for (const key of [...viewStates.keys()]) {
-		const sep = key.indexOf(":");
-		if (sep >= 0 && key.slice(sep + 1) === path) viewStates.delete(key);
-	}
-	lastViews.delete(path);
+	if (groupIndex !== undefined) return;
 	const lastMd = lastMarkdownPath();
 	if (lastMd && canonical(path) === canonical(lastMd)) {
 		setLastMarkdownPath(null);
@@ -218,7 +207,7 @@ export async function pickSqlDialectFor(
 	const found = SQL_DIALECTS.find((d) => d.label === picked);
 	if (!found || found.id === activeId) return false;
 	if (await applySqlDialectForPath(found.id, targetPath)) {
-		notify(`SQL formatting dialect set to ${found.label}.`);
+		mention(`SQL formatting dialect set to ${found.label}.`);
 		return true;
 	}
 	return false;
@@ -693,14 +682,10 @@ export function EditorGroup(props: { index: number }) {
 	function keepView(path: string) {
 		const model = editor?.getModel();
 		if (!model || model.isDisposed()) return;
-		const view = editor.saveViewState();
-		viewStates.set(`${props.index}:${path}`, view);
-		lastViews.set(path, view);
+		codePlaces.keep(path, props.index, editor.saveViewState());
 	}
 	// A tab about to leave for another group: where it was is kept now, since the group it goes to may ask first.
-	const leaving = (index: number, path: string) => !disposed && index === props.index && path === shown && editor && keepView(path);
-	tabLeaving.add(leaving);
-	onCleanup(() => tabLeaving.delete(leaving));
+	onCleanup(whileShown(() => shown, () => props.index, () => !disposed && shown && keepView(shown)));
 
 	function reveal(path: string): ReturnType<typeof takeReveal> {
 		const r = takeReveal(path);
@@ -790,7 +775,7 @@ export function EditorGroup(props: { index: number }) {
 				shown = doc ? path : null;
 				if (doc && monacoShown) bringFindBarBack(ed);
 				if (doc) {
-					const view = viewStates.get(`${index}:${path}`) ?? lastViews.get(path!);
+					const view = codePlaces.of(path!, index);
 					if (view) ed.restoreViewState(view);
 					else if (monacoShown) {
 						// The first time since the folder was opened: where it was left the last time.
@@ -862,9 +847,10 @@ export function EditorGroup(props: { index: number }) {
 	createEffect(
 		() => {
 			const path = active();
-			// Where it stands in the row matters too: a tab that is pinned moves to the front.
+			// Where it stands in the row matters too: a tab that is pinned moves to the front, and one that gets a lock is wider
+			// and moves those behind it along.
 			const at = path ? groupTabs().indexOf(path) : -1;
-			return { path, at };
+			return { path, at, locks: groupTabs().filter((each) => isPathReadOnly(each)).length };
 		},
 		({ path, at }) => {
 			if (path && at >= 0) queueMicrotask(() => tabs.get(path)?.scrollIntoView({ block: "nearest", inline: "nearest" }));

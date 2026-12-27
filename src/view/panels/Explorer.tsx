@@ -29,6 +29,7 @@ import {
 	isPathReadOnly,
 	isPrimaryReadOnly,
 	isUntitled,
+	mention,
 	notify,
 	onWorkspaceFullReset,
 	openFile,
@@ -1185,7 +1186,7 @@ async function pasteFromOutside(files: OutsideFile[], into: string): Promise<str
 	if (made.length) {
 		expandAncestorsOf(made[0]!, into);
 		void changed(...made);
-		notify(`Copied ${made.length === 1 ? baseName(made[0]!) : `${made.length} files and folders`} into ${baseName(into)}.`);
+		mention(`Copied ${made.length === 1 ? baseName(made[0]!) : `${made.length} files and folders`} into ${baseName(into)}.`);
 	}
 	if (failed.length) notify(`Could not copy ${failed.join("; ")}`, "error");
 	return made[0] ?? null;
@@ -1353,7 +1354,7 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 			else {
 				const [first, ...more] = chosen.map(({ path, kind }) => ({ path, kind }));
 				holdForPaste({ ...first!, more, cut: action === CUT });
-				notify(`${countSaid(chosen)} are ${action === CUT ? "cut: paste them into a folder to move them there." : "copied: paste them into a folder."}`);
+				mention(`${countSaid(chosen)} are ${action === CUT ? "cut: paste them into a folder to move them there." : "copied: paste them into a folder."}`);
 			}
 			back = entry.path;
 		} else if (action === CUT || action === COPY) {
@@ -1361,8 +1362,7 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 			else if (action === CUT && isPathReadOnly(entry.path)) notify("Cannot cut files from a read-only workspace folder. Use Copy instead.", "error");
 			else {
 				holdForPaste({ path: entry.path, kind: entry.kind, cut: action === CUT });
-				// Said, since nothing on screen shows a copy, and a cut row is only dimmed.
-				notify(action === CUT ? `${entry.name} is cut: paste it into a folder to move it there.` : `${entry.name} is copied: paste it into a folder.`);
+				mention(action === CUT ? `${entry.name} is cut: paste it into a folder to move it there.` : `${entry.name} is copied: paste it into a folder.`);
 			}
 			back = entry.path;
 		} else if (action === PASTE) back = await paste(entry);

@@ -2423,8 +2423,10 @@ export function Docs() {
 		return paths;
 	});
 	// A registry is known by what it is called, not by its file's name.
+	/** A file that a folder lacks is listed to be made with a click. One that is read-only has only what there is. */
+	const listed = createMemo(() => docs().filter((d) => d.exists || !isDocTargetReadOnly(d.path)));
 	const shown = createMemo(() => {
-		const list = docs();
+		const list = listed();
 		if (!filtering()) return list;
 		const tagLower = activeTag()?.toLowerCase() ?? "";
 		const relLower = releaseFilter().trim().toLowerCase();
@@ -2848,7 +2850,7 @@ export function Docs() {
 											: "No active or waiting documents right now."}
 					</p>
 				</Show>
-				<Show when={has("project")}>
+				<Show when={has("project") && (state.project?.configured || listed().some((d) => d.group === "project"))}>
 					<Group title="Project" group="project" files={shown()} filtered={filtering()} />
 				</Show>
 				<Show when={state.project?.configured || docs().some((d) => d.group === "tickets" || d.group === "specs" || d.group === "knowledge" || d.group === "registries")}>

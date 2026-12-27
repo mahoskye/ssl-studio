@@ -1201,7 +1201,7 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 		expect(debugPanelSrc).toMatch(/const addParam[\s\S]{0,120}setParams\(\(prev\)/);
 
 		// D5: Narrow bottom subtabs wrap instead of silently clipping SQL Trace / DB Diff, and param type select has >=72px width
-		expect(styleCss).toMatch(/@container bottom \(max-width:\s*4[48]0px\)[\s\S]{0,400}flex-wrap:\s*wrap/);
+		expect(styleCss).toMatch(/@container bottom \(max-width:\s*3[36]\.[89]em\)[\s\S]{0,400}flex-wrap:\s*wrap/);
 		expect(styleCss).toMatch(/\.debug-param-row[\s\S]{0,160}minmax\(7[2-9]px/);
 	});
 
@@ -1593,6 +1593,7 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 					if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
 					if (method === "debugPersistedSave") return;
 					if (method === "debugSetBreakpoints") return args[1];
+					if (method === "write") return { mtime: 2, encoding: "utf-8" };
 					return null;
 				},
 				async () => {
@@ -1778,6 +1779,75 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 			});
 		});
 
+		const lines = ":PROCEDURE A;\n\tx := 1;\n\ty := 2;\n\tz := 3;\n:ENDPROC;\n\n:PROCEDURE B;\n\tw := 4;\n:ENDPROC;\n";
+
+		test("[REQ-14] a line that another program takes out does not cost the next one its breakpoint, and both are back with it", async () => {
+			await withScripts("taken-out", { "Out.ssl": lines }, ({ "Out.ssl": script }, setBreakpoints) => {
+				setBreakpoints([{ id: "x", path: "Out.ssl", line: 2 }, { id: "y", path: "Out.ssl", line: 3, condition: "y > 1" }, { id: "w", path: "Out.ssl", line: 8 }]);
+				const all = [[2, "x := 1;", ""], [3, "y := 2;", "conditional"], [8, "w := 4;", ""]];
+				const without = lines.replace("\tx := 1;\n", "");
+				script!.elsewhere(without);
+				expect([script!.marks(), script!.stored()]).toEqual([[[2, "y := 2;", "conditional"], [7, "w := 4;", ""]], [[2, "y"], [7, "w"]]]);
+				// By Undo, and as git writes it when one goes to another branch and back.
+				script!.model.undo();
+				expect([script!.marks(), script!.stored()]).toEqual([all, [[2, "x"], [3, "y"], [8, "w"]]]);
+				for (let times = 0; times < 2; times++) {
+					script!.elsewhere(without);
+					expect(script!.stored()).toEqual([[2, "y"], [7, "w"]]);
+					script!.elsewhere(lines);
+					expect([script!.marks(), script!.stored()]).toEqual([all, [[2, "x"], [3, "y"], [8, "w"]]]);
+				}
+				// A step that moves none of them is known too: Undo of it, and of the one before.
+				setBreakpoints([{ id: "x", path: "Out.ssl", line: 2 }]);
+				script!.elsewhere(lines.replace("\tz := 3;\n", ""));
+				script!.elsewhere(`/* top;\n${lines.replace("\tz := 3;\n", "")}`);
+				expect(script!.stored()).toEqual([[3, "x"]]);
+				for (const _ of [1, 2]) script!.model.undo();
+				expect(script!.stored()).toEqual([[2, "x"]]);
+				// Words changed and no line moved, and then git brings that text again, or the one before.
+				for (const again of [lines.replace("4", "44"), lines]) {
+					script!.elsewhere(lines.replace("4", "44"));
+					script!.type([2, 1, 3, 1], "");
+					expect(script!.stored()).toEqual([]);
+					script!.elsewhere(again);
+					expect(script!.stored()).toEqual([[2, "x"]]);
+				}
+				// Alone, it goes to the next line when its own is taken out by others.
+				script!.elsewhere(without);
+				expect(script!.stored()).toEqual([[2, "x"]]);
+				expect(script!.marks()).toEqual([[2, "y := 2;", ""]]);
+			});
+		});
+
+		test("[REQ-14] go with their lines when these are moved past each other or sorted, and are never two on one line", async () => {
+			await withScripts("moved", { "Move.ssl": lines }, ({ "Move.ssl": script }, setBreakpoints) => {
+				const step = (...edits: [number[], string][]) => {
+					script!.model.pushStackElement();
+					script!.model.pushEditOperations([], edits.map(([[startLineNumber, startColumn, endLineNumber, endColumn], text]) => ({ range: { startLineNumber, startColumn, endLineNumber, endColumn }, text })), () => null);
+					script!.model.pushStackElement();
+				};
+				setBreakpoints([{ id: "x", path: "Move.ssl", line: 2 }, { id: "y", path: "Move.ssl", line: 3 }]);
+				// As the editor moves "x" down: the line below is taken out there and put in above it. And up again.
+				step([[2, 9, 3, 9], ""], [[2, 1, 2, 1], "\ty := 2;\n"]);
+				expect([script!.model.getLineContent(2), script!.marks(), script!.stored()]).toEqual(["\ty := 2;", [[2, "y := 2;", ""], [3, "x := 1;", ""]], [[2, "y"], [3, "x"]]]);
+				script!.model.undo();
+				expect(script!.stored()).toEqual([[2, "x"], [3, "y"]]);
+				step([[2, 1, 4, 9], "\tz := 3;\n\ty := 2;\n\tx := 1;"]);
+				expect(script!.stored()).toEqual([[3, "y"], [4, "x"]]);
+				script!.model.undo();
+				// Both written over by one line: one of them is on it, and Undo brings the other.
+				step([[2, 1, 3, 9], "\tq := 0;"]);
+				expect(script!.stored()).toEqual([[2, "x"]]);
+				script!.model.undo();
+				expect(script!.stored()).toEqual([[2, "x"], [3, "y"]]);
+				// Joined: it is the line of the first.
+				step([[2, 9, 3, 2], " "]);
+				expect([script!.model.getLineContent(2), script!.stored()]).toEqual(["\tx := 1; y := 2;", [[2, "x"]]]);
+				script!.model.undo();
+				expect(script!.stored()).toEqual([[2, "x"], [3, "y"]]);
+			});
+		});
+
 		test("[REQ-14] are at the lines of the file again when what was typed above them is given up with its tab", async () => {
 			await withScripts("given-up", { "Closed.ssl": "a;\nb;\n", "Saved.ssl": "a;\nb;\n" }, async (open, setBreakpoints) => {
 				setBreakpoints([{ id: "closed", path: "Closed.ssl", line: 2 }, { id: "saved", path: "Saved.ssl", line: 2 }]);
@@ -1794,6 +1864,59 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 				for (const path of paths) expect(await stateMod.closeTab(path, 0, { discard: true })).toBe(true);
 				flush();
 				expect([paths.map((path) => stateMod.documents.has(path)), open["Closed.ssl"]!.stored(), open["Saved.ssl"]!.stored()]).toEqual([[false, false], [[2, "closed"]], [[3, "saved"]]]);
+			});
+		});
+
+		test("[REQ-14] stay where the lines of the file are when what was typed in it is saved as another one", async () => {
+			await withScripts("saved-as", { "Mine.ssl": lines, "Copy.ssl": "a;\n\tw := 4;\n" }, async (open, setBreakpoints) => {
+				setBreakpoints([{ id: "w", path: "Mine.ssl", line: 8 }, { id: "theirs", path: "Copy.ssl", line: 2 }]);
+				const [mine, copy] = Object.values(open).map(({ model }) => stateMod.canonical(model.uri.fsPath)) as [string, string];
+				open["Mine.ssl"]!.type([1, 1, 1, 1], "/* mine;\n");
+				expect(open["Mine.ssl"]!.stored()).toEqual([[9, "w"]]);
+				stateMod.setState((s) => {
+					s.groups = [{ tabs: [mine, copy], active: mine }];
+					s.activeGroup = 0;
+					s.dirty = { [mine]: true };
+				});
+				flush();
+				askHandler = () => copy;
+				chooseHandler = () => "Overwrite";
+				expect(await stateMod.save(mine, { as: true, format: false })).toBe(true);
+				flush();
+				// The open one that was written over has its breakpoint at its line too.
+				expect([snapshot(stateMod.state).groups[0]!.tabs, open["Mine.ssl"]!.stored(), open["Copy.ssl"]!.stored()]).toEqual([[copy], [[8, "w"]], [[9, "theirs"]]]);
+			});
+		});
+
+		test("[REQ-14] come back when a line of the saved text that was deleted is given up, and go to their lines when the file is another one by then", async () => {
+			await withScripts("closed-meanwhile", { "Shut.ssl": lines }, async ({ "Shut.ssl": script }, setBreakpoints) => {
+				setBreakpoints([{ id: "x", path: "Shut.ssl", line: 2 }, { id: "w", path: "Shut.ssl", line: 8, condition: "w > 1" }]);
+				const path = stateMod.canonical(script!.model.uri.fsPath);
+				script!.type([1, 1, 1, 1], "/* mine;\n");
+				script!.type([3, 1, 4, 1], "");
+				expect(script!.stored()).toEqual([[8, "w"]]);
+				stateMod.setState((s) => {
+					s.groups = [{ tabs: [path], active: path }];
+					s.activeGroup = 0;
+					s.dirty = { [path]: true };
+				});
+				flush();
+				expect(await stateMod.closeTab(path, 0, { discard: true })).toBe(true);
+				flush();
+				expect(script!.stored()).toEqual([[2, "x"], [8, "w"]]);
+				// Another program puts a line above while it is closed. It is seen when the script is opened.
+				const text = `/* theirs;\n${lines}`;
+				const model = await realModel(text, { language: "ssl", uri: MockUri.file(path) });
+				stateMod.documents.set(path, { path, model, savedVersion: model.getAlternativeVersionId(), savedText: text, mtime: 2 } as any);
+				try {
+					for (const told of createdModels) told(model);
+					await Promise.resolve();
+					flush();
+					expect(script!.stored()).toEqual([[3, "x"], [9, "w"]]);
+				} finally {
+					stateMod.documents.delete(path);
+					model.dispose();
+				}
 			});
 		});
 	});

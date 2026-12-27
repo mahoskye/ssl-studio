@@ -222,6 +222,16 @@ describe("bold and its like over more than one run of words", () => {
 		expect([press("w¦ord two¦"), press("**one¦** and **two¦**")]).toEqual([["**w¦ord** **two¦**", "w¦ord two¦"], ["**one**¦ and **two**¦", "**one¦** and **two¦**"]]);
 	});
 
+	test("a cursor between the two stars that the word of another cursor loses puts none there", () => {
+		expect([press("*¦*wo¦rd**, next")[0], press("**wo¦rd*¦*, next")[0], press("=¦=wo¦rd==", "==")[0]]).toEqual(["¦wo¦rd, next", "wo¦rd¦, next", "¦wo¦rd"]);
+		// No two edits reach into each other, wherever two cursors are: the code editor would refuse them all.
+		for (const text of ["**ab** *c* d", "***ab*** ~~c~~", "==a b==`c`\n**d**", "*a **b** c*, _d_"])
+			for (const marker of ["**", "*", "~~", "`", "=="])
+				for (let one = 0; one < text.length; one++) for (let two = one + 1; two <= text.length; two++) toggledAt(text, [{ from: one, to: one }, { from: two, to: two }], marker);
+		// The end of a line alone takes none from the words in the two lines.
+		expect(press("**one**«\n»**two**")[0]).toBe("**one**«\n»**two**");
+	});
+
 	test("the key that began bold ends it, and goes in again from right behind it", () => {
 		for (const marker of ["**", "*", "~~", "`", "=="])
 			for (const words of ["two words", "Note:", "really?"]) {
@@ -396,6 +406,11 @@ describe("Marks beside what the parser takes for something else", () => {
 		// A backtick that stands alone would begin code with one mark.
 		expect(pressed("x`y and «that»", "`")).toEqual(["x`y and ``that``", "as it was"]);
 	});
+	test("what is glued to a piece of code is no code, and beside a backtick that stands alone it is", () => {
+		expect(pressed("a `x`«y»_z b", "`")[0]).toBe("a `xy`_z b");
+		expect(pressed("a`«b»c d", "`")).toEqual(["``a`b``c d", "as it was"]);
+		expect(pressed("a«b»`c d", "`")).toEqual(["a``b`c`` d", "as it was"]);
+	});
 	test("half an address or a footnote's sign is code with all of it, and so it is taken off", () => {
 		expect(pressed("see «https://a.example/»docs x", "`")).toEqual(["see `https://a.example/docs` x", "as it was"]);
 		expect(pressed("see [^«1] and https://a.ex»ample/docs x", "`")).toEqual(["see `[^1] and https://a.example/docs` x", "as it was"]);
@@ -409,6 +424,18 @@ describe("Marks beside what the parser takes for something else", () => {
 			expect(pressed("see https://lims.example/he¦lp now", marker)).toEqual([`see ${marker}https://lims.example/help${marker} now`, "as it was"]);
 		}
 		expect(pressed("x == 1 https://lims.example/q?a=¦b==", "==")[0]).toBe("x == 1 ==https://lims.example/q?a=b====");
+	});
+	test("the address of a link has no marks: the key does nothing in it, and they go around the words beside it", () => {
+		for (const marker of ["**", "*", "~~", "==", "`"]) {
+			for (const text of ["see [the page](docs/«guide»/start.md) and `x` more", "see [the page](docs/gu¦ide.md) and", "see [the page](<docs/my «guide».md>) and", "[one][«name»] x", "[ref]: https://a.«example»/x", "- [ref]: do¦cs/a.md", "words\n\n[ref]: docs/a.md \"The ti¦tle\"\nand words"])
+				expect([marker, pressed(text, marker)[0]]).toEqual([marker, text.replace(/[«»¦]/g, "")]);
+			const around = (word: string) => `${marker}${word}${marker}`;
+			expect(pressed("see [the pa¦ge](docs/a.md) x", marker)).toEqual([`see [the ${around("page")}](docs/a.md) x`, "as it was"]);
+			expect(pressed("see «[the page](docs/a.md)» x", marker)).toEqual([`see ${around("[the page](docs/a.md)")} x`, "as it was"]);
+			expect(pressed("«words\n\n[ref]: docs/a.md\n[b]: c\nmore words»", marker)).toEqual([`${around("words")}\n\n[ref]: docs/a.md\n[b]: c\n${around("more words")}`, "as it was"]);
+			// A footnote of one word looks like such a line.
+			expect(pressed("[^1]: Impor¦tant", marker)).toEqual([`[^1]: ${around("Important")}`, "as it was"]);
+		}
 	});
 	test("a star among the words ends no pair", () => {
 		expect(pressed("«a*b» x", "*")).toEqual(["*a*b* x", "as it was"]);

@@ -1638,8 +1638,8 @@ describe("27-Theme WCAG AA Contrast & Narrow Container Collapse [REQ-02][REQ-16]
 		expect(splitLine).not.toContain(".settings-workspace");
 		expect(splitLine).not.toContain(".cust-workspace");
 
-		expect(css).toContain("@container settings (max-width: 620px)");
-		expect(css).toContain("@container cust (max-width: 620px)");
+		expect(css).toContain("@container settings (max-width: 47.7em)");
+		expect(css).toContain("@container cust (max-width: 47.7em)");
 
 		const all27 = [
 			...allOklchThemes().map((t) => ({ name: t.name, s: t.studio })),
@@ -2213,9 +2213,9 @@ describe("Cycle 3 Adversarial QA Ratchets — StyleProfile Resets/Leak, Disk Rel
 		expect(kbHeadLine).toContain("auto;");
 		expect(kbHeadLine).not.toContain("minmax(140px");
 
-		const settingsContainerIdx = css.indexOf("@container settings (max-width: 620px)");
-		const kbMedIdx = css.indexOf("@container kb (max-width: 560px)");
-		const kbNarrowIdx = css.indexOf("@container kb (max-width: 320px)");
+		const settingsContainerIdx = css.indexOf("@container settings (max-width: 47.7em)");
+		const kbMedIdx = css.indexOf("@container kb (max-width: 43.1em)");
+		const kbNarrowIdx = css.indexOf("@container kb (max-width: 24.6em)");
 		expect(settingsContainerIdx).toBeGreaterThan(-1);
 		expect(kbMedIdx).toBeGreaterThan(settingsContainerIdx);
 		expect(kbNarrowIdx).toBeGreaterThan(kbMedIdx);

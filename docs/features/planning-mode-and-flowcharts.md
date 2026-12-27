@@ -161,6 +161,7 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-26` | Click on an arrow | Beside it only | A click on the line itself chooses the arrow too. |
 | `2026-12-26` | Plus of an arrow | On its middle | It stands beside the line, and one that is not seen takes no click. |
 | `2026-12-26` | Bar of an arrow | Over the question | It hides no step and no name. A short arrow with a name has no grip: `Shift` and an arrow key. |
+| `2026-12-27` | Place in a chart | Fitted each time | Coming back to the tab shows the part that was looked at (ADR 0104, `REQ-07`). |
 
 ---
 

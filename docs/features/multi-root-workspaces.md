@@ -142,6 +142,7 @@ Append-only log of changes from the initial design.
 | `2026-12-26` | Added folders | Forgotten | A folder brings back the ones that were added to it, until they are taken out (ADR 0093). |
 | `2026-12-26` | Folder not reached | Forgotten | It is kept until it is back; saving a workspace file forgets only what the file has. |
 | `2026-12-27` | Read-only panels | A box in five panels | One line with a lock, and what is off there as its hint (ADR 0102). |
+| `2026-12-27` | Lock, alone | Gone when closed | A folder by itself is locked, and has its name, when it is opened again (ADR 0105). |
 
 ---
 

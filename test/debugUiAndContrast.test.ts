@@ -211,7 +211,7 @@ describe("Debugger & Data Source Runner UI — 27-theme WCAG AA contrast & wirin
 
 		const styleSrc = repoRead("src/view/style.css");
 		expect(styleSrc).toContain("container: debug-panel / inline-size;");
-		expect(styleSrc).toContain("@container debug-panel (max-width: 240px)");
+		expect(styleSrc).toContain("@container debug-panel (max-width: 18.5em)");
 		expect(styleSrc).toContain(".debug-param-name,\n.debug-param-type,\n.debug-param-val {\n\twidth: 100%;");
 		expect(styleSrc).toContain(".debug-stack-row.active .debug-stack-loc");
 		expect(styleSrc).toContain(".debug-diff-ins td.debug-grid-rn");

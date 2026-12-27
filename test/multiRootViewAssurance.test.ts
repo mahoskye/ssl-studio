@@ -649,6 +649,9 @@ describe("View State: Folder Settings Activation, Local Layout Fallback, Dirty L
 					expect(await st.setFolderReadOnly(rootB, true)).toBe(true);
 					expect(st.isPathReadOnly(fileB)).toBe(true);
 					expect(snapshot(st.state).dirty[st.canonical(fileB)]).toBe(false);
+					// The lock shows it: it is read aloud, and no notice lies over the window (ADR 0103).
+					flush();
+					expect([snapshot(st.state).mentioned, snapshot(st.state).messages.filter((m) => /marked read-only\.$/.test(m.text))]).toEqual([expect.stringMatching(/marked read-only\.$/), []]);
 
 					// REQ-09: applyText MUST refuse to mutate a document inside a read-only folder!
 					expect(st.applyText(st.canonical(fileB), "// illegal mutation")).toBe(false);

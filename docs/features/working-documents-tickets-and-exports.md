@@ -221,6 +221,9 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-26` | “Done when” | Not a list | An export's list under those words is taken for what done looks like. |
 | `2026-12-26` | Tickets' commits | Read each time | They are read again after a commit; those of a ticket that has none yet, each time. |
 | `2026-12-27` | Folder not set up | A strip, each time | It is one quiet line in the Docs panel, and nothing brings it up elsewhere (ADR 0102). |
+| `2026-12-27` | Folder not set up | Three warnings | A project's files that are not there are named in a project only (ADR 0102). |
+| `2026-12-27` | Active, closed out | A notice each time | The title bar and the ticket show it; what was not written is said (ADR 0103). |
+| `2026-12-27` | Read-only folder | Offered files | What cannot be made there is not offered (`REQ-02`). |
 
 ---
 

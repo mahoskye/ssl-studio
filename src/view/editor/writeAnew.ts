@@ -3,7 +3,7 @@ import type * as monaco from "monaco-editor";
 import { cursorsAfter, textChanges } from "../../shared/textChanges";
 
 /** The places in a text by line and column, and by their number. */
-function placesIn(text: string) {
+export function placesIn(text: string) {
 	const begins = [0];
 	for (let end = text.indexOf("\n"); end >= 0; end = text.indexOf("\n", end + 1)) begins.push(end + 1);
 	return {
@@ -20,13 +20,17 @@ function placesIn(text: string) {
 	};
 }
 
-/** The text that is being written anew, while it is, and the line that a line of it is afterwards. */
-let writing: { model: monaco.editor.ITextModel; lineAfter: (line: number) => number } | null = null;
+type Place = { line: number; column: number };
+/** From one place to another, as the code editor has it. */
+export const rangeOf = (from: Place, to: Place) => ({ startLineNumber: from.line, startColumn: from.column, endLineNumber: to.line, endColumn: to.column });
+
+/** The text that is being written anew, while it is. */
+let writing: monaco.editor.ITextModel | null = null;
 /**
- * Where the lines of this text go that somebody else is writing at this moment, or null when nobody is: a change tells
- * nobody whose it is. An empty line that came from another program had the line at the cursor indented, as Enter does.
+ * Whether somebody else is writing this text at this moment: a change tells nobody whose it is. An empty line that came
+ * from another program had the line at the cursor indented, as Enter does.
  */
-export const writtenElsewhere = (model: monaco.editor.ITextModel): ((line: number) => number) | null => (writing?.model === model ? writing.lineAfter : null);
+export const writtenElsewhere = (model: monaco.editor.ITextModel): boolean => writing === model;
 
 /**
  * Gives a document the text that somebody else wrote for it, as the edits it differs by, in a step of undo of its own: one
@@ -47,16 +51,10 @@ export function writeAnew(model: monaco.editor.ITextModel, text: string, editors
 		})),
 	);
 	const edits = changes.map(({ start, endPrev, insert }) => {
-		const [from, to] = [before.placeOf(start), before.placeOf(endPrev)];
-		return { range: { startLineNumber: from.line, startColumn: from.column, endLineNumber: to.line, endColumn: to.column }, text: insert };
+		return { range: rangeOf(before.placeOf(start), before.placeOf(endPrev)), text: insert };
 	});
-	const lineAfter = (line: number) => {
-		const at = before.numberOf(line, 1);
-		const words = /^[ \t]*/.exec(was.slice(at).split("\n", 1)[0]!)![0].length;
-		return after.placeOf(cursorsAfter([{ anchor: at + words, head: at + words }], changes, was)[0]!.head).line;
-	};
 	model.pushStackElement();
-	writing = { model, lineAfter };
+	writing = model;
 	try {
 		model.pushEditOperations([], edits, () => null);
 	} finally {

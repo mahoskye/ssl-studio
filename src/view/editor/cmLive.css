@@ -23,7 +23,7 @@
 	position: relative;
 }
 
-@container (max-width: 480px) {
+@container (max-width: 36.9em) {
 	.cm-md-page {
 		padding: var(--space-3) var(--space-4) 0;
 	}
@@ -749,7 +749,7 @@
 	overflow-wrap: break-word;
 }
 
-@container (max-width: 520px) {
+@container (max-width: 40em) {
 	.md-work-guide-list > div {
 		grid-template-columns: 1fr;
 	}
@@ -1461,7 +1461,7 @@
 	z-index: 16;
 }
 
-@container (max-width: 480px) {
+@container (max-width: 36.9em) {
 	.cm-md-table-toolbar-wrap {
 		padding: 6px var(--space-3);
 	}
@@ -1475,8 +1475,20 @@
 	}
 }
 
+@container (max-width: 25em) {
+	.cm-tbl-qbtn[data-wide="1"] {
+		display: none;
+	}
+}
+
+@container (max-width: 17em) {
+	.cm-tbl-qbtn[data-wide="2"] {
+		display: none;
+	}
+}
+
 /* Beside two panels in a small window: whole, with nothing between what is in it. */
-@container (max-width: 240px) {
+@container (max-width: 18.5em) {
 	.cm-tbl-bar[data-more="false"] {
 		gap: 0;
 		padding: 1px;
@@ -3046,7 +3058,7 @@
 	z-index: 2;
 	pointer-events: none;
 	display: flex;
-	flex-wrap: wrap;
+	white-space: nowrap;
 	align-items: center;
 	justify-content: flex-end;
 	gap: 3px;

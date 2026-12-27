@@ -2177,7 +2177,7 @@ describe("Cycle 2 Pass 1 Ratchets [REQ-04][REQ-05][REQ-07][REQ-11][REQ-12][REQ-1
 			await explorerPaste(dest);
 			flush();
 			expect(copies).toEqual([["outside", "/home/lab/Form.pdf", "/w/app/dest/Form copy.pdf"], ["outside", "/home/lab/Lots", "/w/app/dest/Lots"]]);
-			expect(snapshot(state).messages.some((m) => m.text === "Copied 2 files and folders into dest.")).toBe(true);
+			expect(snapshot(state).mentioned).toBe("Copied 2 files and folders into dest.");
 		} finally {
 			for (const name of ["copyFromClipboard", "filesOnClipboard", "filesToClipboard", "copy"]) delete rpcHandlers[name];
 			resetExplorerWorkspaceState();
