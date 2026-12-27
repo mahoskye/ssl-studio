@@ -224,6 +224,7 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-26` | Script to go by | Never sent | A new script is asked to look like one of the project's. The turn says whose beginning went. |
 
 ---
+| `2026-12-27` | Typed beside agent | Counted as its own | Lines typed beside the agent's are neither counted as its change nor taken by Undo (ADR 0106). |
 
 ## 6. Verification & Traceability
 

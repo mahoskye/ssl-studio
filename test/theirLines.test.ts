@@ -1,6 +1,6 @@
 // The person's corrections in a file the agent works in stay as they are for the rest of its turn (ADR 0094).
 import { describe, expect, test } from "bun:test";
-import { stretches, theirLines } from "../src/view/agent/theirLines";
+import { stretches, theirLines, withTheirs } from "../src/view/agent/theirLines";
 
 const P = "/ws/src/CertText.ssl";
 const WROTE = ["/* head;", "", "Author....... :", "Date......... : 2027-11-08", ":IF nOld > 0;", '\toText:Add("Replaces " + LimsString(nOld));', ":ENDIF;", ":IF bGone;", "\tx := 1;", ":ENDIF;"].join("\n");
@@ -127,5 +127,51 @@ describe("what the person changes while the agent works", () => {
 		expect(stretches(["a"], ["a"])).toEqual([]);
 		// Too long to compare line by line: what stands once in both divides it.
 		expect(stretches(["a", "b", "c", "d", "e"], ["x", "b", "y", "d", "z"], 4)).toEqual([0, 2, 4].map((at) => ({ at, gone: 1, to: at, came: 1 })));
+	});
+});
+
+describe("what the person typed since is theirs when the agent's change is taken out (ADR 0106)", () => {
+	const text = (...lines: string[]) => lines.join("\n");
+
+	test("lines the person wrote elsewhere stay, before, behind and between the agent's", () => {
+		const before = text("one", "two", "three", "four", "five");
+		const left = text("one", "TWO", "and a half", "three", "four", "five");
+		expect(withTheirs(before, left, left)).toBe(before);
+		expect(withTheirs(before, left, text("mine", "one", "TWO", "and a half", "three", "four", "FIVE", "six"))).toBe(text("mine", "one", "two", "three", "four", "FIVE", "six"));
+		expect(withTheirs(before, left, text("one", "TWO", "and a half", "three", "mine", "five"))).toBe(text("one", "two", "three", "mine", "five"));
+		// Right behind the agent's lines is still beside them.
+		expect(withTheirs(before, left, text("one", "TWO", "and a half", "mine", "three", "four", "five"))).toBe(text("one", "two", "mine", "three", "four", "five"));
+	});
+
+	test("where the person has been at the agent's own lines nothing is guessed", () => {
+		const before = text("one", "two", "three", "four");
+		expect(withTheirs(before, text("one", "TWO", "three", "four"), text("one", "Two", "three", "four"))).toBeNull();
+		expect(withTheirs(before, text("one", "TWO", "three", "four"), text("one", "four"))).toBeNull();
+		// The agent took "two" out, and the person wrote just there.
+		expect(withTheirs(before, text("one", "three", "four"), text("one", "mine", "three", "four"))).toBeNull();
+	});
+
+	test("the ends of the lines stay the file's", () => {
+		expect(withTheirs("one\r\ntwo\r\n", "one\r\nTWO\r\n", "one\r\nTWO\r\nmine\r\n")).toBe("one\r\ntwo\r\nmine\r\n");
+	});
+
+	test("in 4,000 files changed by both in different places, what is left is the person's change alone", () => {
+		let seed = 7;
+		const some = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+		let merged = 0;
+		for (let n = 0; n < 4000; n++) {
+			// Ten blocks, each of its own lines, and one that neither touches between any two of them.
+			const blocks = Array.from({ length: 10 }, (_, i) => Array.from({ length: 1 + some(3) }, (_, k) => `${i}.${k}`));
+			const who = blocks.map(() => some(3));
+			const other = (lines: string[], by: string, i: number) => (some(3) ? lines.flatMap((line, k) => (some(2) ? [line] : [`${by} ${i}.${k}`, ...(some(2) ? [`${by} more ${i}.${k}`] : [])])) : []);
+			const agents = blocks.map((lines, i) => (who[i] === 1 ? other(lines, "agent", i) : lines));
+			const theirs = blocks.map((lines, i) => (who[i] === 2 ? other(lines, "person", i) : lines));
+			const whole = (parts: string[][]) => parts.flatMap((lines, i) => [...lines, `-- ${i} --`]).join("\n");
+			const now = blocks.map((_, i) => (who[i] === 1 ? agents[i]! : theirs[i]!));
+			const got = withTheirs(whole(blocks), whole(agents), whole(now));
+			if (got !== whole(theirs)) throw new Error(`Case ${n}: ${JSON.stringify(got)?.slice(0, 300)} instead of ${JSON.stringify(whole(theirs)).slice(0, 300)}`);
+			merged++;
+		}
+		expect(merged).toBe(4000);
 	});
 });

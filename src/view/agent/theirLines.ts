@@ -146,6 +146,28 @@ function touches(gap: Gap, { at, gone }: Stretch, lines: readonly string[]): boo
 	return at <= until && at + gone >= from;
 }
 
+/**
+ * The text before the agent, with what the person has changed since the agent left it (ADR 0106): `left` is how the
+ * agent left the file, `now` what it is. Null where the person has been at the agent's own lines, or right at a place
+ * where the agent took some out: there it cannot be told what the text would be without the agent.
+ */
+export function withTheirs(before: string, left: string, now: string): string | null {
+	const [was, agents, theirs] = [linesOf(before), linesOf(left), linesOf(now)];
+	const byAgent = stretches(was, agents);
+	const out = was.slice();
+	// From the end, so that the places before it stay what they are.
+	for (const each of stretches(agents, theirs).toReversed()) {
+		const end = each.at + each.gone;
+		let by = 0;
+		for (const { to, came, gone } of byAgent) {
+			if (to + came <= each.at && (came || to < each.at)) by += gone - came;
+			else if (to < end || (to === end && !came)) return null;
+		}
+		out.splice(each.at + by, each.gone, ...theirs.slice(each.to, each.to + each.came));
+	}
+	return out.join(before.includes("\r\n") ? "\r\n" : "\n");
+}
+
 const MOST = 6;
 const shown = (lines: readonly string[]) => [...lines.slice(0, MOST).map((line) => `  ${line.trim().slice(0, 160)}`), ...(lines.length > MOST ? [`  and ${lines.length - MOST} more`] : [])].join("\n");
 

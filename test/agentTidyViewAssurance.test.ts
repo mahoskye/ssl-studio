@@ -3376,7 +3376,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 	});
 
 	test("[REQ-21] what the person has in the editors comes to no harm from the agent's edits and their undo", async () => {
-		const { runEditorTool, changes, keepChanges, undoChanges } = await import("../src/view/agent/editorTools");
+		const { runEditorTool, changes, keepChanges, undoChanges, newTurn, seeChange } = await import("../src/view/agent/editorTools");
 		const { passageReplaced } = await import("../src/view/agent/logic");
 		const { applyText, openFile, pathChanges } = await import("../src/view/state");
 		const choosing = chooseHandler;
@@ -3417,13 +3417,51 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect(now("src/Two.ssl")).toBe("z := 3;\n");
 			expect([...documents.keys()].filter((path) => path.toLowerCase().endsWith("two.ssl"))).toHaveLength(1);
 
-			// Typed in between two edits: Undo asks, though the text is as the agent left it.
-			applyText(at("src/Two.ssl"), "z := 3;\nmine := 1;\n");
-			await edit("src/Two.ssl", "z := 3;", "z := 4;");
-			flush();
-			expect(snapshot(changes).list[0]!.typed).toBe(true);
+			// Typed beside the agent's lines, between two edits and after the last one: it is not counted as the agent's,
+			// and Undo leaves it there without a question (ADR 0106).
 			let asked = "";
 			chooseHandler = (async (prompt: string) => ((asked = prompt), null)) as any;
+			applyText(at("src/Two.ssl"), "z := 3;\nmine := 1;\nmine := 2;\n");
+			await edit("src/Two.ssl", "z := 3;", "z := 4;");
+			flush();
+			const { added, removed, typed } = snapshot(changes).list[0]!;
+			expect([added, removed, typed]).toEqual([1, 1, undefined]);
+			applyText(at("src/Two.ssl"), "mine := 0;\nz := 4;\nmine := 1;\nmine := 2;\n");
+			// The comparison has it on both sides.
+			await seeChange(at("src/Two.ssl"));
+			flush();
+			expect([currentReviewSync()!.original, currentReviewSync()!.proposed]).toEqual(["mine := 0;\nz := 1;\nmine := 1;\nmine := 2;\n", "mine := 0;\nz := 4;\nmine := 1;\nmine := 2;\n"]);
+			closeReview();
+			await undoChanges();
+			flush();
+			expect(asked).toBe("");
+			// Not "as before the agent": what was typed is still there, and that is said.
+			expect(snapshot(state).notices.at(-1)?.text).toBe("The agent's change is out of Two.ssl, and what you typed there stays.");
+			expect(now("src/Two.ssl")).toBe("mine := 0;\nz := 1;\nmine := 1;\nmine := 2;\n");
+			expect(snapshot(changes).list).toEqual([]);
+
+			// Put back by other hands, as by a stash: there is nothing to undo, and nothing to ask.
+			newTurn();
+			expect((await edit("src/Two.ssl", "z := 1;", "z := 2;")).failed).toBeUndefined();
+			flush();
+			expect(snapshot(changes).list).toHaveLength(1);
+			applyText(at("src/Two.ssl"), "mine := 0;\nz := 1;\nmine := 1;\nmine := 2;\n");
+			await undoChanges();
+			flush();
+			expect(asked).toBe("");
+			expect(snapshot(state).notices.at(-1)?.text).toBe("Two.ssl is as before the agent already.");
+			expect(snapshot(changes).list).toEqual([]);
+
+			// Typed in the agent's own line, the two cannot be told apart: Undo asks, though the text is as the agent left it.
+			newTurn();
+			expect((await edit("src/Two.ssl", "z := 1;", "z := 3;")).failed).toBeUndefined();
+			applyText(at("src/Two.ssl"), "mine := 0;\nz := 30;\nmine := 1;\nmine := 2;\n");
+			// In the same turn it may not touch that line at all (ADR 0094); the next question may ask for it.
+			expect((await edit("src/Two.ssl", "z := 30;", "z := 4;")).failed).toBe(true);
+			newTurn();
+			expect((await edit("src/Two.ssl", "z := 30;", "z := 4;")).failed).toBeUndefined();
+			flush();
+			expect(snapshot(changes).list[0]!.typed).toBe(true);
 			await undoChanges();
 			expect(asked).toContain("takes those changes away too");
 			expect(now("src/Two.ssl")).toContain("mine := 1;");

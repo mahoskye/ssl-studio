@@ -22,7 +22,7 @@ import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemo
 import { CHANGED_BACK } from "./feed";
 import { passageReplaced } from "./logic";
 import { listener } from "./listener";
-import { theirLines } from "./theirLines";
+import { theirLines, withTheirs } from "./theirLines";
 import { agent, budgetNow, editorStep, endTurn, safely, sameStretch, turnInEditors } from "./store";
 
 /** What one reading brings to a small model, in characters. A larger one has room for more (ADR 0073). */
@@ -33,7 +33,7 @@ const MAX_FINDINGS = 12;
 const MAX_NAMED = 12;
 
 /** A file the agent changed, until the person has kept or undone it. `before` is null for a file it made. `after` is how it left it. */
-export type AgentChange = { path: string; before: string | null; after: string; added: number; removed: number; /** The person typed in it between two edits of the agent. */ typed?: true; /** It is saved as it is made, so undoing it is saved too. Not so where the file had unsaved work in it. */ saved?: true; /** What the language server said of the file before the agent, as `problemKey` names it. */ had?: string[]; /** The session of opencode that changed it last. */ by?: string };
+export type AgentChange = { path: string; before: string | null; after: string; added: number; removed: number; /** The person has been at the agent's own lines between two of its edits: the two cannot be told apart. */ typed?: true; /** It is saved as it is made, so undoing it is saved too. Not so where the file had unsaved work in it. */ saved?: true; /** What the language server said of the file before the agent, as `problemKey` names it. */ had?: string[]; /** The session of opencode that changed it last. */ by?: string };
 export const [changes, setChanges] = createStore({ list: [] as AgentChange[] });
 /** The files the agent made, each as it left it: as long as nobody else has changed one, it may write it anew. */
 const made = new Map<string, string>();
@@ -223,7 +223,12 @@ function record(path: string, before: string | null, after: string, found = befo
 	const by = listening?.session;
 	setChanges((s) => {
 		const had = s.list.find((c) => c.path === path);
-		if (had && found !== null && plain(found) !== plain(had.after)) had.typed = true;
+		// What the person typed since the last edit is not the agent's: it goes into the text before it as well (ADR 0106).
+		if (had && found !== null && plain(found) !== plain(had.after)) {
+			const theirs = had.before === null || had.typed ? null : withTheirs(had.before, had.after, found);
+			if (theirs === null) had.typed = true;
+			else had.before = theirs;
+		}
 		if (had) Object.assign(had, { after, ...(by ? { by } : {}), ...(saved ? { saved: true } : {}), ...lineCounts(had.before ?? "", after) });
 		else s.list.push({ path, before, after, ...(by ? { by } : {}), ...(saved ? { saved: true as const } : {}), ...(problems ? { had: problems } : {}), ...lineCounts(before ?? "", after) });
 		// Changed and changed back: there is nothing left to keep.
@@ -231,7 +236,7 @@ function record(path: string, before: string | null, after: string, found = befo
 	});
 	flush();
 	store();
-	mark(path, { before });
+	mark(path, { before: snapshot(changes).list.find((c) => c.path === path)?.before ?? before });
 }
 
 /**
@@ -518,6 +523,7 @@ export function takenBackIn(session: string | null): { files: string[]; told: ()
 /** Puts files back as they were before the agent. What the person has typed there since goes too, so that is asked. */
 export async function undoChanges(paths = snapshot(changes).list.map((c) => c.path)) {
 	const back: string[] = [];
+	const rid: string[] = [];
 	const gone: string[] = [];
 	const undo = async (path: string) => {
 		const change = snapshot(changes).list.find((c) => c.path === path);
@@ -528,11 +534,19 @@ export async function undoChanges(paths = snapshot(changes).list.map((c) => c.pa
 			notify(`${baseName(path)} is not there any more, so there is nothing to undo.`);
 			return letGo(path);
 		}
-		if (change.typed || plain(now) !== plain(change.after)) {
+		// Stashed or discarded meanwhile, say.
+		if (change.before !== null && plain(now) === plain(change.before)) {
+			notify(`${baseName(path)} is as before the agent already.`);
+			return letGo(path);
+		}
+		// What the person typed beside the agent's lines stays. Where the two cannot be told apart, all of it goes or nothing.
+		const apart = change.before === null || change.typed ? null : withTheirs(change.before, change.after, now);
+		const without = apart ?? change.before;
+		if (apart === null && (change.typed || plain(now) !== plain(change.after))) {
 			const anyway = change.before === null ? OS.moveToBin : "Undo all of it";
 			if ((await choose(`${baseName(path)} was changed after the agent's edit. Undoing takes those changes away too.`, [anyway], { danger: anyway })) !== anyway) return;
 		}
-		if (change.before === null) {
+		if (without === null) {
 			await backend.trash(path);
 			made.delete(path);
 			// Nothing of it is to be kept, saved or not.
@@ -543,7 +557,7 @@ export async function undoChanges(paths = snapshot(changes).list.map((c) => c.pa
 			setState((s) => void (s.treeVersion += 1));
 		} else {
 			if (!documents.has(path)) await openFile(path, { keep: true, behind: true });
-			if (!applyText(path, change.before)) {
+			if (!applyText(path, without)) {
 				notify(`${baseName(path)} could not be put back: it is not open in an editor.`, "error");
 				return;
 			}
@@ -551,14 +565,14 @@ export async function undoChanges(paths = snapshot(changes).list.map((c) => c.pa
 			if (change.saved) await save(path, { format: false });
 		}
 		letGo(path);
-		(change.before === null ? gone : back).push(path);
+		(change.before === null ? gone : without !== null && plain(without) !== plain(change.before) ? rid : back).push(path);
 		if (change.by) takenBack.set(path, { session: change.by });
 	};
 	// One that cannot be undone keeps none of the others from it, nor from being said.
 	for (const path of paths) await undo(path).catch((e) => notify(`${baseName(path)} was not undone: ${String(e?.message ?? e)}`, "error"));
-	if (!back.length && !gone.length) return;
-	const said = [back.length ? `${namesSaid(back)} ${back.length === 1 ? "is" : "are"} as before the agent` : "", gone.length ? `${namesSaid(gone)} ${gone.length === 1 ? "is" : "are"} gone again` : ""];
-	notify(`${said.filter(Boolean).join(", and ")}.`);
+	if (!back.length && !rid.length && !gone.length) return;
+	const said = [back.length ? `${namesSaid(back)} ${back.length === 1 ? "is" : "are"} as before the agent` : "", rid.length ? `The agent's change is out of ${namesSaid(rid)}, and what you typed there stays` : "", gone.length ? `${namesSaid(gone)} ${gone.length === 1 ? "is" : "are"} gone again` : ""];
+	notify(`${said.filter(Boolean).join(". ")}.`);
 }
 
 /** The file before the agent beside what it is now. */
@@ -569,7 +583,8 @@ export async function seeChange(path: string) {
 	await openReview({
 		title: comparison(path),
 		path,
-		original: change.before ?? "",
+		// What the person typed beside it stands on both sides: it is no change of the agent's.
+		original: change.before === null ? "" : ((change.typed ? null : withTheirs(change.before, change.after, now)) ?? change.before),
 		proposed: now,
 		language: languageFor(path),
 		compare: { left: "Before the agent", right: "Now" },
