@@ -6800,8 +6800,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		const all = await page(doc);
 		await all.open(places[4]![0]! + 1);
 		await all.press("F3", { altKey: true, keyCode: 114 });
-		expect([all.box(), chosen(all)]).toEqual([null, places]);
-		expect(all.box()).toBeNull();
+		expect([Boolean(all.box()), chosen(all)]).toEqual([false, places]);
 		// From the word the cursor is in, and with some of them chosen already: whole words, as the code editor does it.
 		for (const begun of [EditorSelection.single(1), EditorSelection.create([EditorSelection.range(0, 3), EditorSelection.range(4, 7)])]) {
 			const it = await page("due due overdue\n\n| due |\n| --- |\n| x |");

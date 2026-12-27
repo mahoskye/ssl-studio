@@ -17,6 +17,11 @@ import { breaks, broken, type Break } from "../test/breaks";
 const root = resolve(import.meta.dir, "..");
 /** What a break makes of a test that never ends: stopped, and not counted as noticed. */
 const LONGEST = 120_000;
+/**
+ * The most memory a test may take, in bytes. One that compares an element of the page writes down, when it fails, all
+ * that hangs on it: 18 GB once, which took GitHub's machine away with everything on it.
+ */
+const LARGEST = 3 * 1024 ** 3;
 
 const git = (...args: string[]) => {
 	const run = Bun.spawnSync(["git", ...args], { cwd: root });
@@ -65,7 +70,7 @@ function newCopy(name: string): string {
 	return copy;
 }
 
-type Outcome = { failed: boolean; passed: number; skipped: boolean; ended: boolean };
+type Outcome = { failed: boolean; passed: number; skipped: boolean; ended: boolean; memory: number };
 async function run(copy: string, test: string, name: string): Promise<Outcome> {
 	const pattern = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 	const run = Bun.spawn([process.execPath, "test", test, "-t", pattern], { cwd: copy, stdout: "pipe", stderr: "pipe" });
@@ -82,6 +87,7 @@ async function run(copy: string, test: string, name: string): Promise<Outcome> {
 		passed: Number(/^\s*(\d+) pass$/m.exec(said)?.[1] ?? 0),
 		skipped: /^\s*[1-9]\d* skip$/m.test(said),
 		ended,
+		memory: run.resourceUsage()?.maxRSS ?? 0,
 	};
 }
 
@@ -101,6 +107,7 @@ async function tryOut(each: Break, copy: string) {
 		const after = await run(copy, each.test, each.name);
 		writeFileSync(path, whole);
 		if (!after.ended) why = "the test never ended";
+		else if (after.memory > LARGEST) why = `the test took ${(after.memory / 1024 ** 3).toFixed(1)} GB to say it: let it compare words and numbers, not elements of the page`;
 		else if (!after.failed) why = after.passed ? "the test still passes" : "the code no longer loads, which shows nothing";
 	}
 	if (why) missed.push(`${each.what}: ${why} (${each.test}, “${each.name}”)`);
