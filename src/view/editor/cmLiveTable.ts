@@ -46,6 +46,7 @@ import { baseName, relativeTo } from "../../shared/paths";
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { backend, fileExists, inApp } from "../backend";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
+import { pasteIntoBox } from "../clipboard";
 import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, setState, state as appState, workspaceKey, workspaceResetEpoch } from "../state";
 import { keepDrawn } from "./cmBoxState";
 import { boxesFollowed, goesOnIn, writesFrom, type BoxWidget } from "./cmFollowBoxes";
@@ -79,6 +80,8 @@ import {
 } from "./markdownHtml";
 
 export { normalizeTableRange, serializeTableToCsv, serializeTableToTsv, type TableCellRange };
+
+const ARROWS: Partial<Record<string, readonly [down: number, right: number]>> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
 
 /**
  * Parses clipboard TSV text (e.g. from Excel / Google Sheets / TableView) into a 2D cell matrix.
@@ -1485,6 +1488,36 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			return true;
 		};
 
+		/** Goes from the cells that are marked into the first one, or the last. */
+		const openMarked = (which: "first" | "last", opts: { select?: boolean; atEnd?: boolean }) => {
+			const range = ctrl.selectedRange!;
+			ctrl.selectedRange = null;
+			applyRangeClasses();
+			ctrl.openCell(which === "first" ? range.minRow : range.maxRow, which === "first" ? range.minCol : range.maxCol, opts);
+		};
+
+		root.__livePaste = () => {
+			if (!ctrl.selectedRange || ctrl.readMode) return false;
+			openMarked("first", { select: true });
+			// Reading the clipboard may take as long as somebody needs to allow it.
+			ctrl.ontoMarkedUntil = Infinity;
+			void pasteIntoBox(ctrl.activeTextarea!).finally(() => (ctrl.ontoMarkedUntil = 0));
+			return true;
+		};
+
+		/** Marks a row or a column more, or one less, on the side away from the cell where that was begun. */
+		const markOn = (range: TableCellRange, [down, right]: readonly [number, number]) => {
+			const { rows, alignments } = ctrl.table!;
+			const base = ctrl.rangeAnchor ?? { row: range.minRow, col: range.minCol };
+			const row = (base.row === range.minRow ? range.maxRow : range.minRow) + down;
+			const col = (base.col === range.minCol ? range.maxCol : range.minCol) + right;
+			if (row < 0 || row >= rows.length || col < 0 || col >= alignments.length) return;
+			ctrl.rangeAnchor = base;
+			ctrl.selectedRange = normalizeTableRange(base, { row, col });
+			applyRangeClasses();
+			findCellEl(row, col)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+		};
+
 		root.__liveFormat = () => {
 			const latest = latestTable();
 			if (!latest || ctrl.readMode) return false;
@@ -1531,19 +1564,27 @@ export class TableWidget extends WidgetType implements BoxWidget {
 				return;
 			}
 			const chord = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey ? e.key.toLowerCase() : "";
-			const plain = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
-			// As in a spreadsheet: they are emptied, cut, pasted over from the first one on, or the first one is written in.
-			if (!ctrl.readMode && ((plain && /^(?:Delete|Backspace|Enter)$/.test(e.key)) || chord === "x" || chord === "v")) {
+			const bare = !e.ctrlKey && !e.metaKey && !e.altKey;
+			const arrow = bare ? ARROWS[e.key] : undefined;
+			if (arrow && e.shiftKey) {
+				e.preventDefault();
 				e.stopPropagation();
-				// The browser pastes into the box that has the keyboard by then.
-				if (chord !== "v") e.preventDefault();
+				return markOn(ctrl.selectedRange, arrow);
+			}
+			// As in a spreadsheet: they are emptied, cut, pasted over from the first one on, or the first one is written in.
+			const letter = e.key.length === 1 && !e.isComposing && (bare || e.getModifierState?.("AltGraph"));
+			if (!ctrl.readMode && (letter || chord === "x" || chord === "v" || (bare && (arrow || e.key === "Tab" || (!e.shiftKey && /^(?:Delete|Backspace|Enter)$/.test(e.key)))))) {
+				e.stopPropagation();
+				if (letter || chord === "v") {
+					// The browser writes or pastes into the box that has the keyboard by then.
+					if (chord === "v") ctrl.ontoMarkedUntil = performance.now() + 400;
+					return openMarked("first", { select: true });
+				}
+				e.preventDefault();
 				if (chord === "x") return void root.__liveCut!();
-				if (chord !== "v" && e.key !== "Enter") return emptyMarked();
-				const { minRow, minCol } = ctrl.selectedRange;
-				if (chord === "v") ctrl.ontoMarkedUntil = performance.now() + 400;
-				ctrl.selectedRange = null;
-				applyRangeClasses();
-				return ctrl.openCell(minRow, minCol, { select: true });
+				if (e.key === "Enter") return openMarked("first", { select: true });
+				if (!arrow && e.key !== "Tab") return emptyMarked();
+				return openMarked((arrow ? arrow[0] + arrow[1] : e.shiftKey ? -1 : 1) < 0 ? "first" : "last", { atEnd: true });
 			}
 			if (e.key === "Escape") {
 				e.preventDefault();
@@ -1652,6 +1693,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			const COPY_TSV = hasRange ? "Copy selection as TSV" : "Copy table as TSV";
 			const COPY_CSV = hasRange ? "Copy selection as CSV" : "Copy table as CSV";
 			const EXPORT_CSV = "Export .csv…";
+			const EMPTY = "Clear selected cells";
 
 			const ROW_ABOVE = "Insert row above";
 			const ROW_BELOW = "Insert row below";
@@ -1709,6 +1751,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 						{ label: DEL_ROW, value: DEL_ROW, danger: true, disabled: row <= 0 || t.rows.length <= 1 },
 						{ label: DEL_COL, value: DEL_COL, danger: true, disabled: t.alignments.length <= 1 },
 						"separator",
+						...(hasRange ? [{ label: EMPTY, value: EMPTY, keys: "Delete" }] : []),
 						{ label: COPY_TSV, value: COPY_TSV, keys: hasRange ? copyKey : undefined },
 						COPY_CSV,
 						EXPORT_CSV,
@@ -1726,6 +1769,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 				if (picked === EXPORT_CSV) return void exportCsv(ctrl.selectedRange);
 				const cur = latestTable();
 				if (!cur || ctrl.readMode) return;
+				if (picked === EMPTY) return emptyMarked();
 				const runEdit = (edit: TableEdit | null) => {
 					if (!edit) return;
 					dispatchEdit(edit, { row: edit.focusRow, col: edit.focusCol, select: Boolean(edit.selectCell) });

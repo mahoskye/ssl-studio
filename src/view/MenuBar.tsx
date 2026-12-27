@@ -41,6 +41,7 @@ import { canGo } from "./navigation";
 import { isPlanPath } from "./plan/model";
 import { docs, isMarkdown, isTable } from "./project";
 import { canExportDocx, pickActiveTicket, ticketAtHand } from "./projectDocs";
+import { pasteIntoBox } from "./clipboard";
 import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, openFolder, openWorkspaceFile, planMode, readOnlyFolderForPath, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode, workspaceFolders, workspaceResetEpoch } from "./state";
 
 /** A file is in front, not the call graph or a review of changes. */
@@ -173,15 +174,10 @@ export async function runInBox(box: HTMLElement, name: (typeof FIELD_COMMANDS)[s
 	// The page's own history has what was typed in a cell or a callout, as Ctrl+Z there knows.
 	if ((name === "undo" || name === "redo") && box.matches(PAGE_BOXES)) return void activeLiveEditor()?.runAction(name);
 	if (name !== "paste") return void document.execCommand(name);
-	// A page may not paste by itself; it may read the clipboard where the web view allows, and type what it read.
-	const text = await navigator.clipboard.readText().catch(() => null);
-	// Refused: said, since a menu entry that does nothing looks broken. The key still pastes.
-	if (text === null) return notify("This window was not allowed to read the clipboard. Paste with the keyboard.");
-	box.focus();
-	document.execCommand("insertText", false, text);
+	await pasteIntoBox(box);
 }
 
-const PASTE = "editor.action.clipboardPasteAction";
+const [CUT, COPY, PASTE] = ["editor.action.clipboardCutAction", "editor.action.clipboardCopyAction", "editor.action.clipboardPasteAction"];
 const NO_PASTE = "This window cannot read the clipboard: paste with the keyboard";
 
 type BarMenuLeaf = {
@@ -485,7 +481,8 @@ export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, o
 				const readOnlyWhy = MUTATING_BOX_COMMANDS.has(inBox) ? boxCannotEdit(box) : "";
 				return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => void runInBox(box, inBox), why: readOnlyWhy || noPaste };
 			}
-			if (card && !worksFromAPageBox(entry.editor) && entry.editor !== "editor.action.selectAll" && !(card.dataset.hasRange === "true" && (entry.editor === "editor.action.clipboardCopyAction" || (entry.editor === "editor.action.clipboardCutAction" && !card.classList.contains("is-read")))))
+			const forMarkedCells = card?.dataset.hasRange === "true" && (entry.editor === COPY || (!card.classList.contains("is-read") && (entry.editor === CUT || entry.editor === PASTE)));
+			if (card && !worksFromAPageBox(entry.editor) && entry.editor !== "editor.action.selectAll" && !forMarkedCells)
 				return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => {}, why: NOT_FROM_A_BOX };
 			// With the keyboard in the Integrated Terminal (ADR 0032, I-2 Option A), route Copy/Paste/Find/Select All
 			// to the focused terminal and disable editor-only actions cleanly.

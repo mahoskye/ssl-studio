@@ -39,6 +39,9 @@ Extends [ADR 0098](0098-the-keyboard-is-never-left-on-nothing.md).
   one line further down. Markdown takes it for a row, or for more of the
   callout. A bar or a quote's mark goes on with the block by hand. `Escape`
   and the arrow down go to that line, out of a callout as out of a table.
+- **What is chosen in the text takes a table or a callout whole, or not at
+  all,** and one that is chosen looks it. With the cursor in a cell, Shift and
+  a click into the text would take half of the table unseen.
 - **In the list of a code block's languages nothing is marked** until an arrow
   goes into it. `Enter` starts the next line, and `Tab` takes the first word.
 

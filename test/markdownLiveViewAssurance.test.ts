@@ -5846,7 +5846,65 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			};
 			expect([paste(other.it, "10\r\n20\r\n"), other.it.text()]).toEqual([true, whole.replace("| two |", "| 10 |").replace("| red |", "| 20 |")]);
 			expect(paste(it, "10\n20")).toBe(false);
+
+			// Shift and an arrow mark one more or one less, from the cell it began with; an arrow alone, or Tab, goes into one.
+			const at = await marked();
+			const range = () => {
+				const { minRow, minCol, maxRow, maxCol } = at.it.card().__liveHeld().range;
+				return `${minRow}${minCol}-${maxRow}${maxCol}`;
+			};
+			const shift = { shiftKey: true };
+			expect(range()).toBe("11-21");
+			for (const [name, now] of [["ArrowLeft", "10-21"], ["ArrowUp", "10-11"], ["ArrowUp", "00-11"], ["ArrowUp", "00-11"], ["ArrowRight", "01-11"], ["ArrowDown", "11-11"]] as const)
+				expect([name, await at.key(name, shift), range()]).toEqual([name, true, now]);
+			for (const [name, more, where] of [["ArrowDown", {}, "red"], ["ArrowRight", {}, "red"], ["ArrowLeft", {}, "two"], ["Tab", {}, "red"], ["Tab", shift, "two"]] as const) {
+				const from = await marked();
+				expect([name, await from.key(name, more), from.it.box().value, from.marks()]).toEqual([name, true, where, "false"]);
+			}
+			// A letter is the browser's to write, into the first one and over what is in it. One of a command is not.
+			const typed = await marked();
+			expect([await typed.key("k", { ctrlKey: true }), typed.marks()]).toEqual([false, "true"]);
+			expect([await typed.key("Q", shift), typed.it.where(), [typed.it.box().selectionStart, typed.it.box().selectionEnd]]).toEqual([false, "tbl-cell 0: two", [0, 3]]);
 		} finally {
+			if (plain) Object.defineProperty(navigator, "clipboard", plain);
+			else delete (navigator as any).clipboard;
+		}
+	});
+
+	test("Paste from a menu does in a cell what its key does, and on marked cells", async () => {
+		const { runCmAction } = await import("../src/view/editor/cmKeymap");
+		const { runInBox } = await import("../src/view/MenuBar");
+		const g = globalThis as any;
+		const before = ["DataTransfer", "ClipboardEvent"].map((name) => [name, g[name]] as const);
+		const plain = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+		const written: string[] = [];
+		const { execCommand } = document as any;
+		g.DataTransfer = class { held: Record<string, string> = {}; setData(kind: string, text: string) { this.held[kind] = text; } getData(kind: string) { return this.held[kind] ?? ""; } };
+		g.ClipboardEvent = class extends Event { clipboardData: unknown; constructor(name: string, init: any) { super(name, init); this.clipboardData = init.clipboardData; } };
+		(document as any).execCommand = (_name: string, _ui: boolean, text: string) => (written.push(text), true);
+		let holds = "10\t20\n30\t40";
+		Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: async () => holds } });
+		const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise((next) => setTimeout(next, 5)); };
+		try {
+			const whole = `${T1}\n\nafter`;
+			const it = await page(whole);
+			await it.open(whole.indexOf("one"));
+			await runInBox(it.box() as any, "paste");
+			expect([it.text().slice(T1.indexOf("| one"), T1.length), written]).toEqual(["| 10 | 20 |\n| 30 | 40 |".slice(0, T1.length - T1.indexOf("| one")), []]);
+			// One word is written where the cursor is, as in any box.
+			holds = "word";
+			await runInBox(it.box() as any, "paste");
+			expect(written).toEqual(["word"]);
+			// A column goes into the cells below one another, however long reading it takes.
+			holds = "1\n2";
+			const marked = await page(whole);
+			marked.card().__liveTableFocus(0, { held: { on: "cells", range: { minRow: 1, maxRow: 2, minCol: 1, maxCol: 1 } } });
+			expect(runCmAction(marked.view, "editor.action.clipboardPasteAction")).toBe(true);
+			await until(() => marked.text() !== whole);
+			expect(marked.text()).toBe(whole.replace("| two |", "| 1 |").replace("| red |", "| 2 |"));
+		} finally {
+			for (const [name, was] of before) was ? (g[name] = was) : delete g[name];
+			(document as any).execCommand = execCommand;
 			if (plain) Object.defineProperty(navigator, "clipboard", plain);
 			else delete (navigator as any).clipboard;
 		}

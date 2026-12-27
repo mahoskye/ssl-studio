@@ -2839,7 +2839,7 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 		}
 		for (const label of ["Undo", "Find", "Replace", "Select all"]) expect([label, inCell.get(label)?.why ?? ""]).toEqual([label, ""]);
 
-		// On the table itself, with cells marked or after a click beside them: Copy and Cut are for the cells, and what writes at the
+		// On the table itself, with cells marked or after a click beside them: Copy, Cut and Paste are for the cells, and what writes at the
 		// text's cursor is for nobody. The same for the app's own commands from a cell.
 		const { NOT_FROM_A_BOX } = await import("../src/view/editor/liveBridge");
 		const onTable = (marked: boolean, read = false) => {
@@ -2851,7 +2851,8 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 			const why = (label: string) => all.get(label)?.why ?? "";
 			expect([why("Copy"), why("Cut"), why("Select all"), why("Insert template…")]).toEqual([marked ? "" : NOT_FROM_A_BOX, marked ? "" : NOT_FROM_A_BOX, "", NOT_FROM_A_BOX]);
 		}
-		expect(["Copy", "Cut"].map((label) => onTable(true, true).get(label)?.why ?? "")).toEqual(["", NOT_FROM_A_BOX]);
+		expect(["Copy", "Cut", "Paste"].map((label) => onTable(true, true).get(label)?.why ?? "")).toEqual(["", NOT_FROM_A_BOX, NOT_FROM_A_BOX]);
+		expect(onTable(true).get("Paste")?.why ?? "").not.toBe(NOT_FROM_A_BOX);
 		expect(rwByLabel.get("Copy")?.why ?? "").toBe("");
 		const said = snapshot(state).messages.length;
 		const active = Object.getOwnPropertyDescriptor(document, "activeElement");

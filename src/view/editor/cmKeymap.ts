@@ -81,6 +81,7 @@ import {
 } from "../../shared/markdownTables";
 import { closingMarksBelow, markdownEnter } from "../../shared/markdownEnter";
 import { backend } from "../backend";
+import { readClipboard } from "../clipboard";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { showPanel } from "../panels/registry";
@@ -956,30 +957,10 @@ export function resolveSmartPasteText(opts: {
 async function cmPaste(view: EditorView, plainOnly = false) {
 	if (view.state.readOnly) return;
 	const startEpoch = workspaceResetEpoch();
-	let plain: string | null = null;
-	let html = "";
-	if (!plainOnly && typeof navigator.clipboard?.read === "function") {
-		try {
-			const items = await navigator.clipboard.read();
-			for (const item of items) {
-				if (plain === null && item.types.includes("text/plain")) {
-					plain = await (await item.getType("text/plain")).text();
-				}
-				if (!html && item.types.includes("text/html")) {
-					html = await (await item.getType("text/html")).text();
-				}
-			}
-		} catch {
-			// Fall back to readText() when rich clipboard read is denied or unsupported.
-		}
-	}
-	if (plain === null) {
-		plain = await navigator.clipboard?.readText().catch(() => null);
-	}
+	const held = await readClipboard(plainOnly);
 	if (workspaceResetEpoch() !== startEpoch || !view.dom.isConnected || view.state.readOnly) return;
-	if (plain === null || plain === undefined) {
-		return notify(`This window was not allowed to read the clipboard. Paste with ${displayKeyForPlatform("ctrl+v", isMacPlatform())}.`);
-	}
+	if (!held) return notify(`This window was not allowed to read the clipboard. Paste with ${displayKeyForPlatform("ctrl+v", isMacPlatform())}.`);
+	const { plain, html } = held;
 	const main = view.state.selection.main;
 	const selected = view.state.sliceDoc(main.from, main.to);
 	const insideFence = fenced(view.state.doc.toString()).some(([a, b]) => main.from >= a && main.from <= b);
@@ -1468,9 +1449,10 @@ export function runCmAction(view: EditorView, id: string): boolean {
 	if (listed && FINDING.has(id)) return fromTheBox(view, listed, OPENS_THE_BAR.has(id));
 	const card = cardOf(view);
 	if (card && !worksFromAPageBox(id)) {
-		// Cells that are marked are copied and cut as Ctrl+C and Ctrl+X do it, and a table can be formatted from any of its cells.
+		// Cells that are marked are copied, cut and pasted onto as their keys do it, and a table can be formatted from any of its cells.
 		if (id === "editor.action.clipboardCopyAction" && card.__liveCopy?.()) return true;
 		if (id === "editor.action.clipboardCutAction" && card.__liveCut?.()) return true;
+		if (id === "editor.action.clipboardPasteAction" && card.__livePaste?.()) return true;
 		if (id === "editor.action.selectAll" && !boxInUse()) return chooseAroundTheTable(view);
 		if (id === "md-table-format" && card.__liveFormat?.()) return true;
 		return !keptInABox(view);

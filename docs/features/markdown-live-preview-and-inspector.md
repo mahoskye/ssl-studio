@@ -238,6 +238,8 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | Shift from a cell | Took half the table | What is chosen in the text takes a drawn table or callout whole, or not at all. |
 | `2026-12-26` | Table in selection | Only its buttons | The whole table or callout has the colour of what is chosen. |
 | `2026-12-26` | Bold over much | One pair of stars | Each paragraph, item, heading and cell gets its own marks; the same key takes them off. |
+| `2026-12-26` | Marked cells, arrows | Nothing | `Shift`+arrow marks more or fewer; an arrow, `Tab` or a letter goes into a cell. |
+| `2026-12-26` | Paste from a menu | Grid in one cell | Does what `Ctrl+V` does there: fills the cells, makes a link of an address. |
 | `2026-12-26` | Escape in a quote | Broke the quote | The cursor comes behind the marks of the next line, of a list and a task too. |
 
 ---
