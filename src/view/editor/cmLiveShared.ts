@@ -3,7 +3,7 @@
 // cmLiveCallout.ts, cmKeymap.ts, and MarkdownLiveEditor.tsx.
 import { keptDrawnField } from "./cmBoxState";
 import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
-import { Annotation, Facet, StateEffect, StateField, type EditorState, type Transaction } from "@codemirror/state";
+import { Annotation, Facet, StateEffect, StateField, type EditorState, type Text, type Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
@@ -324,10 +324,17 @@ export function watchTyping(box: HTMLTextAreaElement | HTMLInputElement): (e: Ev
 export function undoChangeOf(tr: Transaction): UndoChange {
 	const boxed = tr.annotation(typedInBox);
 	const changed: UndoChange[] = [];
+	let typed: Text | null = null;
 	const kind = tr.isUserEvent("input.type") ? "type" : tr.isUserEvent("delete.backward") ? "del" : "other";
-	tr.changes.iterChanges((from, to, _from, _to, inserted) => changed.push({ kind, from, to, at: from + inserted.length, composing: tr.isUserEvent("input.type.compose") }));
-	if (changed.length !== 1) return { kind: "other", from: -1, to: -1, at: -1 };
-	return boxed ?? changed[0]!;
+	let same = true;
+	tr.changes.iterChanges((from, to, _from, at, inserted) => {
+		same &&= !changed.length || inserted.eq(typed!);
+		typed = inserted;
+		changed.push({ kind, from, to, at, composing: tr.isUserEvent("input.type.compose") });
+	});
+	// Several cursors write and delete the same. Changes that are not alike are something else.
+	if (!changed.length || !same || (boxed && changed.length > 1)) return { kind: "other", from: -1, to: -1, at: -1 };
+	return boxed ?? { ...changed.at(-1)!, ...(changed.length > 1 && { cursors: changed.length }) };
 }
 
 /**

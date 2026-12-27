@@ -514,8 +514,9 @@ describe("P2: the hidden front matter: what is done in the editor stays out of i
 
 	test("where it is wired (read from the source: the key and the model listener need a window)", () => {
 		const keymap = source("src/view/editor/cmKeymap.ts");
-		// "Move line up" is CodeMirror's own command here, on whatever key Settings has it (ADR 0041).
-		expect(keymap).toContain('"editor.action.moveLinesUpAction": moveLineUp,');
+		// "Move line up" is CodeMirror's own command here where no drawn block is in the way, on whatever key Settings has it (ADR 0041).
+		expect(keymap).toContain('"editor.action.moveLinesUpAction": cmMoveLinesUp,');
+		expect(keymap).toContain("const cmMoveLinesUp = moveLinesOr(false, moveLineUp);");
 		const editor = source("src/view/editor/MarkdownLiveEditor.tsx");
 		// The filter is one of the live editor's extensions, and the model's text is dispatched with the mark the filter lets through.
 		expect(editor).toMatch(/liveBlockField,[\s\S]{0,200}liveInteractionExtension,/);

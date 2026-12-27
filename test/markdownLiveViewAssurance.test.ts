@@ -4787,7 +4787,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		const { boxKeys, cmSearchTop, LIVE_COMMANDS, liveKeymap } = await import("../src/view/editor/cmKeymap");
 		const { LIVE_KEYS_AS_THEY_CAME } = await import("../src/shared/editorKeymap");
 		const { cmFindPanel } = await import("../src/view/editor/cmFindPanel");
-		const extensions = [history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), liveBlockField, searchBegunField, keptDrawnField, inTheTextField, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME)];
+		const extensions = [EditorState.allowMultipleSelections.of(true), history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), liveBlockField, searchBegunField, keptDrawnField, inTheTextField, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME)];
 		const view: any = makeHeadlessView(EditorState.create({ doc, extensions }));
 		const content: any = document.createElement("div");
 		// The find bar is the app's own, too.
@@ -5910,6 +5910,43 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		}
 	});
 
+	test("more cursors and lines that are moved go past a drawn table or callout, not into it", async () => {
+		const { LIVE_COMMANDS } = await import("../src/view/editor/cmKeymap");
+		const doc = `one\n\n${TABLE}\n\ntwo\n\n> [!note] When\n> text\n\nlast`;
+		const run = (it: any, id: string, times = 1) => { for (let i = 0; i < times; i++) LIVE_COMMANDS[id]!(it.view); };
+		const lines = (it: any) => it.view.state.selection.ranges.map((range: any) => it.view.state.doc.lineAt(range.head).text);
+		const it = await page(doc);
+		it.view.dispatch({ selection: { anchor: 2 } });
+		run(it, "editor.action.insertCursorBelow", 5);
+		expect(lines(it)).toEqual(["one", "", "", "two", "", ""]);
+		it.view.dispatch({ selection: { anchor: doc.length } });
+		run(it, "editor.action.insertCursorAbove", 5);
+		expect(lines(it)).toEqual(["", "", "two", "", "", "last"]);
+		it.view.dispatch({ selection: { anchor: 0, head: doc.length } });
+		run(it, "editor.action.insertCursorAtEndOfEachLineSelected");
+		expect(lines(it)).toEqual(["one", "", "", "two", "", "", "last"]);
+
+		// A line goes on until it is above a block, and is under it with the next press: with an empty line between them.
+		const moving = await page(doc);
+		moving.view.dispatch({ selection: { anchor: 1, head: 3 } });
+		run(moving, "editor.action.moveLinesDownAction", 2);
+		const past = `\n${TABLE}\n\none\ntwo\n\n> [!note] When\n> text\n\nlast`;
+		expect([moving.text(), moving.cards(), moving.view.state.sliceDoc(moving.view.state.selection.main.from, moving.view.state.selection.main.to)]).toEqual([past, 2, "ne"]);
+		run(moving, "editor.action.moveLinesUpAction", 1);
+		expect([moving.text(), moving.cards()]).toEqual([doc.replace("one\n\n", "\none\n"), 2]);
+		run(moving, "editor.action.moveLinesUpAction", 1);
+		expect(moving.text()).toBe(doc);
+		// The last line of a document has none behind it, and a block that ends one has no empty line either.
+		moving.view.dispatch({ selection: { anchor: doc.length } });
+		run(moving, "editor.action.moveLinesUpAction");
+		expect([moving.text(), moving.cards()]).toEqual([doc.replace("> [!note] When\n> text\n\nlast", "last\n> [!note] When\n> text\n"), 2]);
+		const end = await page(`one\ntwo\n${TABLE}`);
+		end.view.dispatch({ selection: { anchor: 0, head: 5 } });
+		run(end, "editor.action.moveLinesDownAction");
+		expect([end.text(), end.cards(), end.view.state.selection.main.toJSON()]).toEqual([`${TABLE}\n\none\ntwo`, 1, { anchor: TABLE.length + 2, head: TABLE.length + 7 }]);
+		expect([undo(end.view), end.text()]).toEqual([true, `one\ntwo\n${TABLE}`]);
+	});
+
 	test("what is chosen in the text takes a table or a callout whole, and it looks chosen", async () => {
 		const doc = `one\n\n${TABLE}\n\ntwo\n\n> [!note] When\n> text\n\nlast`;
 		const [table, callout] = [[doc.indexOf("|"), doc.indexOf("\n\ntwo")], [doc.indexOf(">"), doc.indexOf("\n\nlast")]] as const;
@@ -6095,16 +6132,40 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		}
 	});
 
-	test("a word typed in a cell, a callout or its title is one step of undo, whatever the text has beside it", async () => {
+	/** How many steps of undo the changes of a page made, written as the document writes them. */
+	const undoSteps = async () => {
 		const { undoChangeOf } = await import("../src/view/editor/cmLiveShared");
 		const { writeUndoStep } = await import("../src/shared/markdownEdit");
-		/** How many steps of undo the changes of a page made, written as the document writes them. */
-		const count = (steps: any[]) => {
+		return (steps: any[]) => {
 			let [closed, last, made]: [boolean, any, number] = [true, null, 0];
 			const model = { pushStackElement: () => (closed = true), pushEditOperations: () => (closed && made++, (closed = false)) };
 			for (const tr of steps) if (tr.docChanged) last = writeUndoStep(model as any, last, undoChangeOf(tr), [], 0);
 			return made;
 		};
+	};
+
+	test("a word typed with several cursors is one step of undo, as with one", async () => {
+		const count = await undoSteps();
+		const it = await page("due one\n\ndue two\n\ndue");
+		const at = (...places: number[]) => it.view.dispatch({ selection: EditorSelection.create(places.map((each) => EditorSelection.cursor(each)), 0) });
+		const write = (letters: string, userEvent = "input.type") => { for (const letter of letters) it.view.dispatch({ ...it.view.state.replaceSelection(letter), userEvent }); };
+		at(3, 12, 21);
+		write(" and");
+		expect([it.text(), count(it.steps)]).toEqual(["due and one\n\ndue and two\n\ndue and", 1]);
+		for (let i = 0; i < 3; i++) it.view.dispatch(it.view.state.changeByRange((range: any) => ({ changes: { from: range.head - 1, to: range.head }, range: EditorSelection.cursor(range.head - 1) })), { userEvent: "delete.backward" });
+		expect([it.text(), count(it.steps)]).toEqual(["due  one\n\ndue  two\n\ndue ", 2]);
+		// With another cursor less, elsewhere, or not typed, it is another step.
+		at(3, 13);
+		write("s");
+		expect(count(it.steps)).toBe(3);
+		at(0, 10);
+		write("a");
+		write("b", "input.paste");
+		expect(count(it.steps)).toBe(5);
+	});
+
+	test("a word typed in a cell, a callout or its title is one step of undo, whatever the text has beside it", async () => {
+		const count = await undoSteps();
 		const LINED = "| Lot    | Day        |\n| ------ | ---------- |\n| 1      |            |\n\nafter";
 		for (const [doc, at] of [[LINED, LINED.indexOf("|            |") + 2], ["| A |\n| --- |\n| one |\n\nafter", 16], ["> [!note] When\n> one\n\nafter", 20], ["> [!note] When\n> one\n\nafter", 14]] as const) {
 			const it = await page(doc);

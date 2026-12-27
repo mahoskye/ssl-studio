@@ -33,7 +33,7 @@ import {
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { alongWithTheBox, apartFromTheBox, boxesFollowed, boxesWhole } from "./cmFollowBoxes";
+import { alongWithTheBox, apartFromTheBox, boxesFollowed, boxesWhole, boxOver } from "./cmFollowBoxes";
 import { fromOutside, inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
 import { cmFindPanel, openFind } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
@@ -703,10 +703,14 @@ export function cmInsertCursor(view: EditorView, dir: -1 | 1): boolean {
 	const current = view.state.selection.ranges;
 	const edge = dir < 0 ? current[0]! : current[current.length - 1]!;
 	const line = doc.lineAt(edge.head);
-	const nextNum = line.number + dir;
-	if (nextNum < 1 || nextNum > doc.lines) return false;
 	const col = edge.head - line.from;
-	const nextLine = doc.line(nextNum);
+	let nextLine = line;
+	// The lines of a drawn table or callout are out of sight: past it, as past what is folded in the code editor.
+	for (let box = null as ReturnType<typeof boxOver>; nextLine === line || box; box = boxOver(view.state, nextLine.from)) {
+		const nextNum = (box ? doc.lineAt(dir < 0 ? box.from : box.to) : nextLine).number + dir;
+		if (nextNum < 1 || nextNum > doc.lines) return false;
+		nextLine = doc.line(nextNum);
+	}
 	const pos = nextLine.from + Math.min(col, nextLine.length);
 	const ranges = [...current, EditorSelection.cursor(pos)];
 	view.dispatch({
@@ -715,6 +719,41 @@ export function cmInsertCursor(view: EditorView, dir: -1 | 1): boolean {
 	});
 	return true;
 }
+
+/**
+ * Moves the lines of the selection past a drawn table or callout in one step, and past the empty line behind it: right
+ * under a table a line is one more row for Markdown. Line by line they went through the middle of it, and it was plain
+ * text meanwhile.
+ */
+const moveLinesOr = (down: boolean, plain: Command): Command => (view) => {
+	const { state } = view;
+	const { doc } = state;
+	const { main, ranges } = state.selection;
+	if (state.readOnly || ranges.length > 1) return plain(view);
+	const [first, end] = [doc.lineAt(main.from), doc.lineAt(main.to)];
+	const last = !main.empty && main.to === end.from && end.number > first.number ? doc.line(end.number - 1) : end;
+	const next = down ? last.number + 1 : first.number - 1;
+	if (next < 1 || next > doc.lines) return plain(view);
+	const nextLine = doc.line(next);
+	const empty = !down && !nextLine.text.trim() && next > 1;
+	const box = boxOver(state, empty ? doc.line(next - 1).from : nextLine.from);
+	if (!box) return plain(view);
+	const words = doc.sliceString(first.from, last.to);
+	const after = down ? doc.lineAt(box.to) : null;
+	const behind = after && after.number < doc.lines && !doc.line(after.number + 1).text.trim() ? doc.line(after.number + 1) : null;
+	const insert = down ? `${behind ? "\n" : "\n\n"}${words}` : `${words}\n`;
+	const at = down ? (behind ?? after!).to : box.from;
+	const goes = down ? at - (last.to + 1) + (behind ? 1 : 2) : at - first.from;
+	view.dispatch({
+		changes: [down ? { from: first.from, to: last.to + 1 } : { from: first.from - 1, to: last.to }, { from: at, insert }],
+		selection: EditorSelection.range(main.anchor + goes, main.head + goes),
+		scrollIntoView: true,
+		userEvent: "move.line",
+	});
+	return true;
+};
+const cmMoveLinesUp = moveLinesOr(false, moveLineUp);
+const cmMoveLinesDown = moveLinesOr(true, moveLineDown);
 
 /** Expand selection (cursor -> word -> syntax node -> line -> document) matching VS Code `Shift+Alt+Right`. */
 const selectionStack = new WeakMap<EditorView, EditorSelection[]>();
@@ -873,7 +912,8 @@ export const cmSplitIntoLines: Command = (view) => {
 		const end = state.doc.lineAt(range.to);
 		const last = end.number > first && range.to === end.from ? end.number - 1 : end.number;
 		if (last === first) return [EditorSelection.cursor(range.empty ? range.head : range.to)];
-		return Array.from({ length: last - first + 1 }, (_, i) => EditorSelection.cursor(state.doc.line(first + i).to));
+		const lines = Array.from({ length: last - first + 1 }, (_, i) => state.doc.line(first + i)).filter((line) => !boxOver(state, line.from));
+		return lines.length ? lines.map((line) => EditorSelection.cursor(line.to)) : [range];
 	});
 	view.dispatch({ selection: EditorSelection.create(ranges, ranges.length - 1), scrollIntoView: true, userEvent: "select" });
 	return true;
@@ -1303,8 +1343,8 @@ function cmStepIntoLiveWidget(dir: 1 | -1): Command {
 const markdownBindings: KeyBinding[] = [
 	// On a Mac these three are held with Cmd and Ctrl both, a press the shell's names for keys have no name for:
 	// the code editor's are not listed with a key either, and stay (ADR 0039).
-	{ mac: "Ctrl-Cmd-ArrowUp", run: moveLineUp, preventDefault: true },
-	{ mac: "Ctrl-Cmd-ArrowDown", run: moveLineDown, preventDefault: true },
+	{ mac: "Ctrl-Cmd-ArrowUp", run: cmMoveLinesUp, preventDefault: true },
+	{ mac: "Ctrl-Cmd-ArrowDown", run: cmMoveLinesDown, preventDefault: true },
 	{ mac: "Ctrl-Cmd-g", run: selectSelectionMatches, preventDefault: true },
 	// Live Table & Callout keyboard entry on vertical boundary navigation.
 	{ key: "ArrowDown", run: cmStepIntoLiveWidget(1) },
@@ -1327,8 +1367,8 @@ const markdownBindings: KeyBinding[] = [
 export const LIVE_COMMANDS: Readonly<Partial<Record<string, Command>>> = {
 	"editor.action.duplicateSelection": (view) => cmDuplicateLineOrSelection(view),
 	"editor.action.joinLines": (view) => cmJoinLines(view),
-	"editor.action.moveLinesUpAction": moveLineUp,
-	"editor.action.moveLinesDownAction": moveLineDown,
+	"editor.action.moveLinesUpAction": cmMoveLinesUp,
+	"editor.action.moveLinesDownAction": cmMoveLinesDown,
 	"editor.action.copyLinesUpAction": copyLineUp,
 	"editor.action.copyLinesDownAction": copyLineDown,
 	"editor.action.deleteLines": deleteLine,

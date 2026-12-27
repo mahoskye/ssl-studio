@@ -224,9 +224,9 @@ export function lineChange(before: string, after: string): { from: number; to: n
 /**
  * What one change does, as undo has to know it: letters typed or deleted from `from` to `to`, with the caret at `at`
  * after it. The places are those of the document, or of the box they were typed in: a table's cell, or a callout. A box
- * says how long it waited for the letters, too.
+ * says how long it waited for the letters, too. With several cursors the places are those of the last one.
  */
-export type UndoChange = { kind: "type" | "del" | "other"; box?: object | null; from: number; to: number; at: number; waited?: number; composing?: boolean };
+export type UndoChange = { kind: "type" | "del" | "other"; box?: object | null; from: number; to: number; at: number; waited?: number; composing?: boolean; cursors?: number };
 /** The last step of undo, and when it was written. */
 export type UndoStep = UndoChange & { time: number };
 /** How long after a letter the next one is still taken back with it. */
@@ -234,10 +234,10 @@ const ONE_STEP_WAIT = 450;
 
 /** Whether a change goes on with the last step of undo, as a letter does that is typed right after another. */
 function goesOn(last: UndoStep | null, change: UndoChange, now: number): boolean {
-	if (!last || change.kind === "other" || change.kind !== last.kind || (change.box ?? null) !== (last.box ?? null)) return false;
+	if (!last || change.kind === "other" || change.kind !== last.kind || (change.box ?? null) !== (last.box ?? null) || change.cursors !== last.cursors) return false;
 	if (change.to !== last.at || (change.waited ?? now - last.time) >= ONE_STEP_WAIT) return false;
 	// A word that is being composed replaces what of it stood there.
-	return change.kind === "del" ? change.at === change.from : change.from === change.to || Boolean(change.composing);
+	return change.kind === "del" ? change.at === change.from || Boolean(change.cursors) : change.from === change.to || Boolean(change.composing);
 }
 
 /** Writes a change into the model that keeps the steps of undo, in the step before it or in one of its own. */

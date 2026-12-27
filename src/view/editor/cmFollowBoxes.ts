@@ -104,6 +104,9 @@ function boxAt(state: EditorState, at: number, fits: (from: number, to: number) 
 const inABox = (state: EditorState, at: number, where: "in" | "begin" | "end" = "in"): boolean =>
 	Boolean(boxAt(state, at, (from, to) => at <= to && (where === "in" ? from < at : at === (where === "begin" ? from : to))));
 
+/** The drawn table or callout that the line at this place is part of. */
+export const boxOver = (state: EditorState, at: number) => boxAt(state, at, (from, to) => from <= at && at <= to);
+
 /** Where one goes on writing in a line that a table or a callout is left for: behind its marks, but not into another block. */
 export const writesFrom = (state: EditorState, line: Line): number => (inABox(state, line.from, "begin") ? line.from : line.from + behindMarks(line.text));
 

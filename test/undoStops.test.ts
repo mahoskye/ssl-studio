@@ -1,6 +1,8 @@
 // The steps that Ctrl+Z takes back (ADR 0090), asked of the editor's own model rather than of a stand-in: a step that was
 // ended in the middle of a change held nothing, and what was overwritten in a document could not be had back.
 import { describe, expect, test } from "bun:test";
+import { EditorSelection, EditorState } from "@codemirror/state";
+import { undoCursors } from "../src/view/editor/undoCursors";
 import { installUndoStops } from "../src/view/editor/undoStops";
 import { realModel, realOnlooker } from "./realEditor";
 
@@ -49,6 +51,31 @@ describe("Undo with a second editor on the same text", () => {
 		expect(other.getSelection().positionColumn).toBe(8);
 		model.undo();
 		expect(model.getValue()).toBe("x := 1;\ny := 2;\n");
+	});
+
+	test("What was typed with several cursors in a document is taken back with all of them", async () => {
+		const model = await realModel("due one\ndue two\n");
+		const cursors = undoCursors(model);
+		let state = EditorState.create({ doc: "due one\ndue two\n", extensions: EditorState.allowMultipleSelections.of(true), selection: EditorSelection.create([EditorSelection.range(0, 3), EditorSelection.range(8, 11)], 1) });
+		const chosen = () => cursors.now()?.ranges.map((each) => [each.from, each.to]);
+		const type = (letters: string) => {
+			const tr = state.update(state.replaceSelection(letters));
+			cursors.around(tr, () => {
+				model.pushStackElement();
+				model.pushEditOperations([], state.selection.ranges.map((each, i) => ({ range: range(i + 1, 1 + each.from - 8 * i, i + 1, 1 + each.to - 8 * i), text: letters })), () => null);
+				model.pushStackElement();
+			});
+			state = tr.state;
+		};
+		type("X");
+		expect([model.getValue(), chosen()]).toEqual(["X one\nX two\n", [[1, 1], [7, 7]]]);
+		model.undo();
+		expect([model.getValue(), chosen()]).toEqual(["due one\ndue two\n", [[0, 3], [8, 11]]]);
+		model.redo();
+		expect(chosen()).toEqual([[1, 1], [7, 7]]);
+		// Another text, another place: nothing is said of one that had a single cursor.
+		change(model, range(1, 1, 1, 1), "a ");
+		expect(chosen()).toBeUndefined();
 	});
 
 	test("A cursor that is put somewhere still ends the step", async () => {

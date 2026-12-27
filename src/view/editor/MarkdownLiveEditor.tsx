@@ -127,6 +127,7 @@ import { headingWikiLinkForDoc, hydrateMathInElement } from "./markdownHtml";
 import { extractOutgoingLinks } from "./markdownLinks";
 import { mdOutline, setMdOutline } from "./mdOutline";
 import { monaco } from "./monaco";
+import { undoCursors } from "./undoCursors";
 
 type SavedLiveView = { anchor: number; head: number; scrollTop: number; folds?: [number, number][] };
 const SAVED_LIVE_VIEWS_MAX = 80;
@@ -1365,6 +1366,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	const resetSyncCoalesce = () => {
 		lastStep = null;
 	};
+	const cursors = model && undoCursors(model);
 	const pushTransactionToModel = (tr: Transaction) => {
 		if (!model || !tr.docChanged || syncingFromModel || isReadOnlyFile()) return;
 		const startDoc = tr.startState.doc;
@@ -1382,7 +1384,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		if (!edits.length) return;
 		syncingFromCm = true;
 		try {
-			lastStep = writeUndoStep(model, lastStep, undoChangeOf(tr), edits, Date.now());
+			cursors!.around(tr, () => (lastStep = writeUndoStep(model!, lastStep, undoChangeOf(tr), edits, Date.now())));
 			setText(model.getValue());
 		} finally {
 			syncingFromCm = false;
@@ -1864,7 +1866,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				// The cursor stays with the text it stands in, not at its number: a shorter status above moved it into the title.
 				cmView.dispatch({
 					changes: changes.map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })),
-					selection: applyingHistory ? EditorSelection.cursor(placeAfter(last.start, changes) + last.insert.length) : EditorSelection.range(placeAfter(main.anchor, changes), placeAfter(main.head, changes)),
+					selection: applyingHistory ? cursors!.now() ?? EditorSelection.cursor(placeAfter(last.start, changes) + last.insert.length) : EditorSelection.range(placeAfter(main.anchor, changes), placeAfter(main.head, changes)),
 					scrollIntoView: applyingHistory,
 					annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false), ...(applyingHistory ? [] : [fromOutside.of(true)])],
 				});
