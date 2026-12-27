@@ -31,7 +31,7 @@ import { observeMarkerHoverSeverity } from "./hoverSeverity";
 import { languageFor } from "./languages";
 import { drawnMarkdown, finishMarkdown, hydrateMathInElement } from "./markdownHtml";
 import { monaco } from "./monaco";
-import { changeSize, changeStops, columnsChanged, CSV_DRAWN, diffCsvTables, filterDiffRows, firstChangeIn, levelHeights, reviewFlow, shouldCloseComparisonOnEscape } from "./reviewFlow";
+import { changeSize, changeStops, columnsChanged, CSV_DRAWN, diffCsvTables, filterDiffRows, firstChangeIn, levelHeights, partWith, reviewFlow, rowsDrawn, shouldCloseComparisonOnEscape, type DrawnPart } from "./reviewFlow";
 
 /** `ok: null` is a check that could not be made, or a fact to keep in mind: it is never shown as a pass. */
 export type Check = { label: string; ok: boolean | null; detail?: string };
@@ -520,7 +520,7 @@ export function ReviewView() {
 	};
 	const isCodeDiff = () => diffLayout() === "split" || diffLayout() === "inline";
 	const renderedDiff = createMemo(() => (isMdReview && diffLayout() === "rendered" ? buildRenderedMarkdownDiff(now().original, liveProposed()) : null));
-	const [csvDrawn, setCsvDrawn] = createSignal(CSV_DRAWN);
+	const [csvPart, setCsvPart] = createSignal<DrawnPart>({ from: 0, many: CSV_DRAWN });
 	const csvDiff = createMemo(() => (isCsvReview && diffLayout() === "table" ? diffCsvTables(now().original, liveProposed(), r.path) : null));
 	const targetFullPath = createMemo(() =>
 		resolveReviewTargetPath(r.path, state.workspace?.root, isInsideWorkspace, canonical),
@@ -702,16 +702,15 @@ export function ReviewView() {
 		if (table) return { rows: table.rows, above: columnsChanged(table), only: csvOnlyChanged() };
 		return { rows: doc?.rows ?? [], above: Boolean(doc?.fmChanged), only: mdOnlyChanged() };
 	};
-	/** The row or block where a change begins, drawn for it where a long table was not drawn so far. */
+	/** The row or block where a change begins. Of a long table the part around it is drawn, and not all that is above. */
 	const drawnAt = (stop: number): HTMLElement | null => {
 		const { rows, only } = comparedRows();
-		const at = stop < 0 ? stop : filterDiffRows(rows, only).indexOf(rows[stop]!);
+		const shown = filterDiffRows(rows, only);
+		const at = stop < 0 ? stop : shown.indexOf(rows[stop]!);
 		if (diffLayout() !== "table") return root?.querySelector(`.review-rendered-pane:last-child > [data-block-idx="${at < 0 ? "fm" : at}"]`) ?? null;
-		if (at >= csvDrawn()) {
-			setCsvDrawn(at + CSV_DRAWN);
-			flush();
-		}
-		return root?.querySelector(at < 0 ? ".review-csv-table thead > tr" : `.review-csv-table tbody > tr:nth-child(${at + 1})`) ?? null;
+		setCsvPart(partWith(at, csvPart(), shown.length));
+		flush();
+		return root?.querySelector(at < 0 ? ".review-csv-table thead > tr" : `.review-csv-table tbody > tr:nth-child(${at - rowsDrawn(csvPart(), shown.length).first + 1})`) ?? null;
 	};
 	/** Which of the changes one is at. Both of these layouts open at the first. */
 	let changeNumber = 0;
@@ -1409,7 +1408,16 @@ export function ReviewView() {
 				</Show>
 				<Show when={diffLayout() === "table" && csvDiff()}>
 					{(diff) => {
-						const visibleRows = () => filterDiffRows(diff().rows, csvOnlyChanged());
+						const visibleRows = createMemo(() => filterDiffRows(diff().rows, csvOnlyChanged()));
+						const part = () => rowsDrawn(csvPart(), visibleRows().length);
+						/** The rows that were in sight stay where they are: those that came are found by going up. */
+						const showAbove = (list: Element | null) => {
+							const from = Math.max(0, part().first - CSV_DRAWN);
+							const [high, top] = [list?.scrollHeight ?? 0, list?.scrollTop ?? 0];
+							setCsvPart({ from, many: part().last - from });
+							flush();
+							if (list) list.scrollTop = top + list.scrollHeight - high;
+						};
 						// It opens at its first change, as the others do.
 						changeNumber = 0;
 						queueMicrotask(() => {
@@ -1432,6 +1440,14 @@ export function ReviewView() {
 										when={visibleRows().length > 0 || columnsChanged(diff())}
 										fallback={<p class="hint" style={{ padding: "var(--space-5)" }}>No row differences between the two tables.</p>}
 									>
+										<Show when={part().first > 0}>
+											<p class="hint review-csv-more">
+												{part().first.toLocaleString("en")} {part().first === 1 ? "row" : "rows"} above.{" "}
+												<button type="button" class="link" onClick={(e) => showAbove(e.currentTarget.closest(".review-csv-scroll"))}>
+													Show more
+												</button>
+											</p>
+										</Show>
 										<table class="review-csv-table">
 											<thead>
 												<tr>
@@ -1452,7 +1468,7 @@ export function ReviewView() {
 												</tr>
 											</thead>
 											<tbody>
-												<For each={visibleRows().slice(0, csvDrawn())}>
+												<For each={visibleRows().slice(part().first, part().last)}>
 													{(row) => (
 														<tr class={`csv-row-${row.kind}`}>
 															<td class="csv-diff-gutter">
@@ -1485,10 +1501,10 @@ export function ReviewView() {
 											</tbody>
 										</table>
 									</Show>
-									<Show when={visibleRows().length > csvDrawn()}>
-										<p class="hint" style={{ padding: "var(--space-4)" }}>
-											Showing the first {csvDrawn()} of {visibleRows().length} rows.{" "}
-											<button type="button" class="link" onClick={() => setCsvDrawn(csvDrawn() + CSV_DRAWN)}>
+									<Show when={visibleRows().length > part().last}>
+										<p class="hint review-csv-more">
+											{(visibleRows().length - part().last).toLocaleString("en")} {visibleRows().length - part().last === 1 ? "row" : "rows"} below.{" "}
+											<button type="button" class="link" onClick={() => setCsvPart({ from: part().first, many: part().last - part().first + CSV_DRAWN })}>
 												Show more
 											</button>
 										</p>

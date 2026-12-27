@@ -174,6 +174,10 @@ onWorkspaceFullReset(() => {
 	planPaletteMemory = { active: true, before: null };
 });
 
+/** Whether a panel is shown beside the one that the keyboard is in, and does not take its place. */
+export const hasRoomBeside = (id: PanelId, keyboardIn?: PanelId): boolean =>
+	keyboardIn === id || (narrowPanels() ? keyboardIn === undefined && sideOf(id) === "left" : keyboardIn === undefined || sideOf(keyboardIn) !== sideOf(id));
+
 /** `quiet` leaves the keyboard where it is. */
 export function showPanel(id: PanelId, quiet = false) {
 	const cur = snapshot(state);
@@ -190,7 +194,7 @@ export function showPanel(id: PanelId, quiet = false) {
 			s.rightView = id;
 			s.settings.layout.left = true;
 		});
-		setTimeout(() => focusPanel(id), 0);
+		if (!quiet) setTimeout(() => focusPanel(id), 0);
 		return;
 	}
 	setNarrowHosted(null);

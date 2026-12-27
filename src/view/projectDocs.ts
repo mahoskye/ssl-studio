@@ -6130,7 +6130,7 @@ export async function openReleaseChecks(withCalls: boolean | { upTo: number } = 
 			level: "warn",
 			path: one.at?.path ?? pathInWorkspace(one.by[0]!),
 			...(one.at ? { line: one.at.line } : {}),
-			text: `${one.name} is not here, and ${by.length === 1 ? `${by[0]} calls it` : `${by.length} files call it: ${by.slice(0, 4).join(", ")}${by.length > 4 ? ` and ${by.length - 4} more` : ""}`}.${one.now ? ` Here it is ${one.now}.` : ""}`,
+			text: `${one.name} is not here, and ${by.length === 1 ? `${by[0]} calls it` : `${by.length} files call it: ${by.slice(0, 4).join(", ")}${by.length > 4 ? ` and ${by.length - 4} more` : ""}`}.${one.now ? ` There is a ${one.now} here.` : ""}`,
 		};
 	});
 	return { checks, lost, known };

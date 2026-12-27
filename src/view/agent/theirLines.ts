@@ -182,19 +182,39 @@ export function withTheirs(before: string, left: string, now: string): string | 
 
 /**
  * Whether the agent's change is out of a file, whatever else is different in it: all that the person changed is beside it
- * in the text before the agent. Or they took lines of their own out as well, and nothing came: a stash does that, right
- * beside the agent's lines too.
+ * in the text before the agent. Or they took lines of their own out as well, and nothing came or changed its place: a
+ * stash does that, right beside the agent's lines too.
  */
 export function agentIsOut(before: string, left: string, now: string): boolean {
-	if (withTheirs(left, before, now) !== null) return true;
-	const many = (text: string) => {
-		const lines = new Map<string, number>();
-		for (const line of linesOf(text)) if (line.trim()) lines.set(line, (lines.get(line) ?? 0) + 1);
-		return lines;
-	};
-	const [was, agents, is] = [many(before), many(left), many(now)];
+	const [was, agents, is] = [timesIn(before), timesIn(left), timesIn(now)];
 	const [came, went] = [[...agents].some(([line, times]) => times > (was.get(line) ?? 0)), [...was].filter(([line, times]) => times > (agents.get(line) ?? 0))];
-	return (came || went.length > 0) && [...is].every(([line, times]) => times <= (was.get(line) ?? 0)) && went.every(([line, times]) => is.get(line) === times);
+	// One of several lines that are the same may be missing beside the place or at it: each that the agent took out has to be back.
+	if (!went.every(([line, times]) => (is.get(line) ?? 0) >= times)) return false;
+	if (withTheirs(left, before, now) !== null) return true;
+	if (!(came || went.length) || !went.every(([line, times]) => is.get(line) === times)) return false;
+	// All that is there stood there before the agent, in that order.
+	const first = linesOf(before).values();
+	return linesOf(now).every((line) => {
+		if (!line.trim()) return true;
+		for (let each = first.next(); !each.done; each = first.next()) if (each.value === line) return true;
+		return false;
+	});
+}
+
+/** How often each line stands in a text, empty ones aside. */
+function timesIn(text: string): Map<string, number> {
+	const lines = new Map<string, number>();
+	for (const line of linesOf(text)) if (line.trim()) lines.set(line, (lines.get(line) ?? 0) + 1);
+	return lines;
+}
+
+/** Whether a text has anything of what the agent did: a line that came with it, or one missing that it took out. */
+export function someOfAgent(before: string, left: string, text: string): boolean {
+	const [was, agents, is] = [timesIn(before), timesIn(left), timesIn(text)];
+	return [...new Set([...was.keys(), ...agents.keys()])].some((line) => {
+		const [had, has, there] = [was, agents, is].map((times) => times.get(line) ?? 0) as [number, number, number];
+		return has > had ? there > had : has < had && there < had;
+	});
 }
 
 const MOST = 6;

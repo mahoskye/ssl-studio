@@ -1080,9 +1080,17 @@ const SAYS_WHAT_IT_DOES = new Set(["plan target", "plan doc", "paired plan", "sp
  * own when its title or its file is called so too: any spec names some others that its script calls.
  */
 export function docsToLookAt(files: readonly DocFile[], filePath: string, root?: string | null): GoverningDoc[] {
-	const letters = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
-	const script = letters(slashes(filePath).split("/").at(-1)!.replace(/\.[^.]+$/, ""));
-	const calledSo = (file: DocFile) => script !== "" && [file.title ?? "", slashes(file.name).split("/").at(-1)!].some((name) => letters(name).includes(script));
+	/** "DueList", "due-list" and "Due list" have the same words. */
+	const wordsOf = (text: string) => text.replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+	const script = wordsOf(slashes(filePath).split("/").at(-1)!.replace(/\.[^.]+$/, "")).join("");
+	/** Whole words of the name make the script's: "Overdue letters" is not of Due. */
+	const names = (words: readonly string[]) =>
+		words.some((_, from) => {
+			let so = "";
+			for (let at = from; at < words.length && so.length < script.length; at++) so += words[at];
+			return so === script;
+		});
+	const calledSo = (file: DocFile) => script !== "" && [file.title ?? "", slashes(file.name).split("/").at(-1)!].some((name) => names(wordsOf(name)));
 	return docsGoverningFile(files, filePath, root).filter(({ file, reason }) => {
 		const tone = toneOf(file.status);
 		if (file.group === "tickets") return tone !== "done" && tone !== "off";

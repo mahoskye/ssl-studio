@@ -24,7 +24,7 @@ import { questionParts } from "../src/view/agent/feed";
 import { listener } from "../src/view/agent/listener";
 import { chosenInBox, chosenInCell } from "../src/shared/markdownTables";
 import { matchCount } from "../src/view/editor/cmFindPanel";
-import { changeSize, changeStops, firstChangeIn, levelHeights } from "../src/view/editor/reviewFlow";
+import { changeSize, changeStops, CSV_DRAWN, firstChangeIn, levelHeights, partWith, rowsDrawn } from "../src/view/editor/reviewFlow";
 import { clipFollows, clipItems, countSaid, outermost, pastedFromOutside } from "../src/view/panels/explorerMoves";
 import { questionAndRest } from "../src/shared/contextMenu";
 import { rowPick } from "../src/view/panels/rowPick";
@@ -63,6 +63,7 @@ describe("beside a change of a script", () => {
 			file("specs", "Desk.md", { codeRefs: ["src/Desk.ssl"], tickets: ["PLR-2"] }),
 			file("specs", "lots-desk.md", { namesScripts: ["Desk"] }),
 			file("specs", "Labels.md", { title: "Labels", namesScripts: ["Desk"] }),
+			file("specs", "Desktop.md", { title: "The deskbound", namesScripts: ["Desk"] }),
 			file("specs", "Old.md", { codeRefs: ["src/Desk.ssl"], status: "superseded" }),
 			file("knowledge", "0004-sent-is-sent.md", { kind: "decisions", namesScripts: ["Desk"] }),
 			file("docs", "reviews/PLR-712.md", { codeRefs: ["src/Desk.ssl"] }),
@@ -72,7 +73,11 @@ describe("beside a change of a script", () => {
 		];
 		expect(docsToLookAt(files, "/ws/src/Desk.ssl", "/ws").map((each) => each.file.name)).toEqual(["Desk.plan.json", "Desk.plan.md", "Desk.md", "lots-desk.md", "PLR-1.md"]);
 		// Whoever asks for the script's papers gets them all.
-		expect(docsGoverningFile(files, "/ws/src/Desk.ssl", "/ws")).toHaveLength(11);
+		expect(docsGoverningFile(files, "/ws/src/Desk.ssl", "/ws")).toHaveLength(12);
+		// However its words are written together or apart.
+		const called = (name: string, title?: string) => docsToLookAt([file("specs", name, { ...(title ? { title } : {}), namesScripts: ["DueList"] })], "/ws/src/DueList.ssl", "/ws").length;
+		expect([called("DueList.md"), called("due-list.md"), called("0007-due_list-again.md"), called("a.md", "The due list of lots"), called("duelist.md")]).toEqual([1, 1, 1, 1, 1]);
+		expect([called("OverdueList.md"), called("DueListing.md"), called("list-due.md")]).toEqual([0, 0, 0]);
 	});
 });
 
@@ -792,6 +797,19 @@ describe("the third day's findings, in tickets and documents", () => {
 		expect(changeStops(false, rows)).toEqual([1, 4, 7]);
 		expect(changeStops(true, rows)).toEqual([-1, 1, 4, 7]);
 		expect([changeStops(true, []), changeStops(false, rows.slice(0, 1))]).toEqual([[-1], []]);
+	});
+	test("of a long table the rows around a change are drawn, and not all that stand above it", () => {
+		const whole = { from: 0, many: CSV_DRAWN };
+		expect([rowsDrawn(whole, 3), rowsDrawn(whole, 50_000)]).toEqual([{ first: 0, last: 3 }, { first: 0, last: 500 }]);
+		expect([partWith(499, whole, 50_000), partWith(-1, whole, 50_000)]).toEqual([whole, whole]);
+		const far = partWith(49_998, whole, 50_000);
+		// The last ones are as many as the first.
+		expect(rowsDrawn(far, 50_000)).toEqual({ first: 49_500, last: 50_000 });
+		const middle = partWith(1200, whole, 50_000);
+		expect([rowsDrawn(middle, 50_000), partWith(1300, middle, 50_000)]).toEqual([{ first: 1100, last: 1600 }, middle]);
+		expect([partWith(-1, middle, 50_000), partWith(1099, middle, 50_000)]).toEqual([whole, { from: 999, many: 500 }]);
+		// With the rows that are the same put away there are fewer than stood above it.
+		expect(rowsDrawn(far, 3)).toEqual({ first: 0, last: 3 });
 	});
 	test("what was added on one side has as much room across from it, so that both stay level", () => {
 		const block = (height: number, under = 4) => ({ height, under });

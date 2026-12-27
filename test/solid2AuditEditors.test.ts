@@ -718,7 +718,7 @@ describe("Pass-2 adversarial audit fixes (Solid 2 keyed <For>, onSettled flush d
 		const src = readSrc("../src/view/editor/TableView.tsx");
 		const settledIdx = src.indexOf("const pending = takeReveal(props.path);");
 		expect(settledIdx).toBeGreaterThan(0);
-		const settledBlock = src.slice(Math.max(0, settledIdx - 400), settledIdx + 450);
+		const settledBlock = src.slice(Math.max(0, settledIdx - 400), settledIdx + 700);
 		expect(settledBlock).toContain("let disposed = false;");
 		expect(settledBlock).toMatch(/if \(pending\)\s*\{\s*queueMicrotask\(\(\) => \{\s*if \(!disposed\) revealAt\(pending\);\s*\}\);\s*\}/);
 		expect(settledBlock).toContain("disposed = true;");

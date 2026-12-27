@@ -2487,6 +2487,44 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		}
 	});
 
+	test("[REQ-06] a script of one procedure and an attached file go along whole, and count as read", async () => {
+		const { attachFileToAgent, codeForQuestion, currentAgentContext } = await import("../src/view/agent/Agent");
+		const { editors } = await import("../src/view/editor/EditorGroup");
+		const { runEditorTool } = await import("../src/view/agent/editorTools");
+		const [one, other, long] = ["One", "Other", "Long"].map((name) => canonical(`/ws-went/src/${name}.ssl`)) as [string, string, string];
+		const texts = { [one]: ":PROCEDURE Run;\n:RETURN 1;\n:ENDPROC;\n", [other]: "nOther := 1;\n", [long]: `${"nLong := 1;\n".repeat(500)}` };
+		const { groups, activeGroup } = snapshot(state);
+		const { documentSymbols } = session;
+		rpcHandler = (method, args) => (method === "agent" && args[0] === "ask" ? { sessionID: "s-went", text: "ok", outcome: "succeeded" } : method === "agentThreadsList" || method === "files" ? [] : null);
+		setState((s) => { s.workspace = makeWorkspace({ root: "/ws-went" }); s.groups = [{ tabs: [one], active: one } as any]; s.activeGroup = 0; });
+		setAgent((s) => { s.status = { state: "ready", version: "2.3.1" }; s.chatSession = null; s.entries = []; });
+		flush();
+		try {
+			for (const [path, text] of Object.entries(texts)) {
+				const model = Object.assign(createFakeModel(text, "ssl", makeUri("file", path)), { getLineMaxColumn: () => 99, getValueInRange: () => text.trimEnd() });
+				documents.set(path, { path, model, savedVersion: 1 } as any);
+			}
+			const range = { startLineNumber: 1, startColumn: 1, endLineNumber: 3, endColumn: 99 };
+			session.documentSymbols = async () => [{ name: "Run", kind: 11, range, selectionRange: range }] as any;
+			editors[0] = { getModel: () => documents.get(one)!.model, getPosition: () => ({ lineNumber: 2, column: 1 }), getSelection: () => ({ isEmpty: () => true }), onDidChangeCursorSelection: () => ({ dispose() {} }) } as any;
+			expect(await codeForQuestion()).toMatchObject({ label: "procedure Run, lines 1-3", whole: texts[one] });
+			attachFileToAgent(other);
+			attachFileToAgent(long);
+			flush();
+			await askAbout("What do these do?", true, false, { workOptions: currentAgentContext().workOptions });
+			const again = async (path: string) => (await runEditorTool({ name: "create", args: { path, text: texts[path] } })).text;
+			expect([await again(one), await again(other)]).toEqual(["src/One.ssl has that text already.", "src/Other.ssl has that text already."]);
+			// One that went along cut short does not.
+			expect(await again(long)).toContain("you have not read it as it is now");
+		} finally {
+			for (const path of Object.keys(texts)) documents.delete(path);
+			session.documentSymbols = documentSymbols;
+			delete editors[0];
+			setState((s) => { s.groups = groups; s.activeGroup = activeGroup; });
+			flush();
+		}
+	});
+
 	test("[REQ-06] a question from a ticket, or with nothing open, says what SSL is: the agent wrote another language", async () => {
 		const path = canonical("/ws-ask/docs/tickets/LOT-1.md");
 		const asked: string[] = [];
@@ -3471,7 +3509,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			flush();
 			expect(asked).toBe("");
 			// Not "as before the agent": what was typed is still there, and that is said.
-			expect(snapshot(state).notices.at(-1)?.text).toBe("The agent's change is out of Two.ssl, and what you typed there stays. Two.ssl is not saved, as before: the file on the disk still has the agent's change.");
+			expect(snapshot(state).notices.at(-1)?.text).toBe("The agent's change is out of Two.ssl, and what you typed there stays. Two.ssl is not saved: the file on the disk still has the agent's change.");
 			expect(now("src/Two.ssl")).toBe("mine := 0;\nz := 1;\nmine := 1;\nmine := 2;\n");
 			expect(snapshot(changes).list).toEqual([]);
 
@@ -3484,7 +3522,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			await undoChanges();
 			flush();
 			expect(asked).toBe("");
-			expect(snapshot(state).notices.at(-1)?.text).toBe("Two.ssl is as before the agent already.");
+			expect(snapshot(state).notices.at(-1)?.text).toBe("Two.ssl is as before the agent already, and is not saved: the file on the disk still has the agent's change.");
 			expect(snapshot(changes).list).toEqual([]);
 
 			// Typed in the agent's own line, the two cannot be told apart: Undo asks, though the text is as the agent left it.
@@ -7008,7 +7046,7 @@ describe("the agent's changes beside the person's, step after step (ADR 0106, AD
 			expect(asked).toBe("");
 			expect(now("a.ssl")).toBe(`${FIVE}:IF half typ\n`);
 			expect(disk("a.ssl")).not.toContain("half");
-			expect(said).toContain("a.ssl is not saved, as before: the file on the disk still has the agent's change.");
+			expect(said).toContain("a.ssl is not saved: the file on the disk still has the agent's change.");
 		});
 	});
 
@@ -7051,6 +7089,293 @@ describe("the agent's changes beside the person's, step after step (ADR 0106, AD
 				const { asked, said } = await undone();
 				expect([asked, said, now("a.ssl")]).toEqual(["", "The agent's change is not in a.ssl any more, so there is nothing to undo.", FIVE]);
 			});
+	});
+
+	/** With `format on save` on and the language server at work: `meanwhile` is what the person does while it is waited for. */
+	async function laidOutOnSave(run: () => Promise<void>, meanwhile: () => void = () => {}) {
+		const formatRanges = (session as any).formatRangesAsDocument;
+		const before = { formatOnSave: snapshot(state).settings.formatOnSave, lsp: snapshot(state).lsp };
+		setState((s) => { s.settings.formatOnSave = true; s.lsp = { state: "running" } as any; });
+		flush();
+		(session as any).formatRangesAsDocument = async (model: any) => {
+			const edits = model.getValue().split("\n").flatMap((line: string, i: number) => {
+				const to = line.replace(/(\w):=(\S)/, "$1 := $2");
+				return to === line ? [] : [{ range: new FakeRange(i + 1, 1, i + 1, line.length + 1), text: to }];
+			});
+			meanwhile();
+			return edits;
+		};
+		try {
+			await run();
+		} finally {
+			(session as any).formatRangesAsDocument = formatRanges;
+			setState((s) => { s.settings.formatOnSave = before.formatOnSave; s.lsp = before.lsp as any; });
+			flush();
+		}
+	}
+
+	test("[REQ-21] what is typed while the agent's change is being saved is not saved with it, nor taken for the agent's", async () => {
+		await onDisk({ "a.ssl": FIVE }, async ({ edit, typed, undone, disk, now }) => {
+			// Once while it is laid out, once while the disk is looked at.
+			const types = () => typed("a.ssl", `${now("a.ssl")}:IF half typ\n`);
+			let once = true;
+			await laidOutOnSave(async () => {
+				expect((await edit("a.ssl", "one", "ONE")).text).toContain("the user is typing in it");
+			}, () => once && ((once = false), types()));
+			expect([now("a.ssl"), disk("a.ssl")]).toEqual([`${FIVE.replace("one", "ONE")}:IF half typ\n`, FIVE]);
+			expect(await listed()).toMatchObject([{ added: 1, removed: 1 }]);
+			const { asked, said } = await undone();
+			expect([asked, said, now("a.ssl"), disk("a.ssl")]).toEqual(["", "The agent's change is out of a.ssl, and what you typed there stays.", `${FIVE}:IF half typ\n`, FIVE]);
+		});
+		await onDisk({ "b.ssl": FIVE }, async ({ edit, typed, disk, now }) => {
+			await edit("b.ssl", "one", "ONE");
+			const other = rpcHandler;
+			let reads = 0;
+			rpcHandler = async (method, args) => {
+				if (method === "read" && !reads++) await Promise.resolve(), typed("b.ssl", `${now("b.ssl")}half\n`);
+				return other(method, args);
+			};
+			await edit("b.ssl", "two", "TWO");
+			expect(reads).toBeGreaterThan(0);
+			expect(disk("b.ssl")).toBe(FIVE.replace("one", "ONE"));
+		});
+	});
+
+	test("[REQ-21] after a stash, or a change that was taken out by hand, the agent's next edit counts from what is there", async () => {
+		await onDisk({ "a.ssl": FIVE }, async ({ edit, saved, undone, now }) => {
+			await edit("a.ssl", "one", "ONE");
+			await saved("a.ssl", `ONE\ntwo\nthree\nfour\nfive\nmine\n`);
+			await edit("a.ssl", "two", "TWO");
+			await saved("a.ssl", FIVE);
+			await edit("a.ssl", "four", "FOUR");
+			expect(await listed()).toMatchObject([{ added: 1, removed: 1 }]);
+			const { asked } = await undone();
+			expect([asked, now("a.ssl")]).toEqual(["", FIVE]);
+		});
+		await onDisk({ "a.ssl": FIVE }, async ({ edit, saved, undone, now }) => {
+			await edit("a.ssl", "one", "ONE");
+			await saved("a.ssl", "one\nmine 1\nmine 2\ntwo\nthree\nfour\nfive\n");
+			await edit("a.ssl", "three", "THREE");
+			expect(await listed()).toMatchObject([{ added: 1, removed: 1 }]);
+			const { asked } = await undone();
+			expect([asked, now("a.ssl")]).toEqual(["", "one\nmine 1\nmine 2\ntwo\nthree\nfour\nfive\n"]);
+		});
+	});
+
+	test("[REQ-21] a line that the agent only moved is its change still, and what the disk has of it is said", async () => {
+		await onDisk({ "a.ssl": FIVE }, async ({ edit, saved, typed, undone, now }) => {
+			await edit("a.ssl", "one\ntwo\nthree\n", "three\n/* first;\none\ntwo\n");
+			await saved("a.ssl", "three\none\ntwo\nfour\nfive\n");
+			const { asked } = await undone();
+			expect(asked).toContain("a.ssl was changed after the agent's edit.");
+			expect(now("a.ssl")).toBe(FIVE);
+			// Taken out by hand and not saved: the file has it still.
+			await edit("a.ssl", "one", "ONE");
+			typed("a.ssl", "one\nmine\ntwo\nthree\nfour\nfive\n");
+			expect((await undone()).said).toBe("The agent's change is not in a.ssl any more, so there is nothing to undo. a.ssl is not saved: the file on the disk still has the agent's change.");
+		});
+	});
+
+	test("[REQ-21] after a save that failed, only what is so is said, and the next edit is saved", async () => {
+		await onDisk({ "a.ssl": "a:=0;\nb := 0;\n" }, async ({ edit, typed, saved, undone, disk, now }) => {
+			const good = rpcHandler;
+			const full = () => (rpcHandler = (method, args) => { if (method === "write") throw new Error("no space left"); return good(method, args); });
+			full();
+			await laidOutOnSave(async () => {
+				expect((await edit("a.ssl", "a:=0;", "a:=1;")).text).toContain("It is not saved");
+				expect(now("a.ssl")).toBe("a := 1;\nb := 0;\n");
+				rpcHandler = good;
+				// It is the agent's own text, laid out: nothing of the person's holds it back.
+				expect((await edit("a.ssl", "b := 0;", "b := 1;")).text).not.toContain("not saved");
+			});
+			expect(disk("a.ssl")).toBe("a := 1;\nb := 1;\n");
+			// Its undo fails: the editor has it back, the file has not.
+			full();
+			expect((await undone()).said).toBe("a.ssl is as before the agent. a.ssl is not saved: the file on the disk still has the agent's change.");
+			rpcHandler = good;
+			// Never written, it is not on the disk either.
+			const { newTurn } = await import("../src/view/agent/editorTools");
+			await saved("a.ssl", "a := 0;\n");
+			newTurn();
+			full();
+			await edit("a.ssl", "a := 0;", "a := 2;");
+			typed("a.ssl", "a := 2;\nmine\n");
+			expect((await undone()).said).toBe("The agent's change is out of a.ssl, and what you typed there stays.");
+			// What the person has saved since is no text of the agent's any more, also when they come back to it.
+			rpcHandler = good;
+			await saved("a.ssl", "a := 0;\n");
+			newTurn();
+			full();
+			await edit("a.ssl", "a := 0;", "a := 2;");
+			rpcHandler = good;
+			await saved("a.ssl", "a := 2;\nmore\n");
+			typed("a.ssl", "a := 2;\n");
+			expect((await edit("a.ssl", "a := 2;", "a := 3;")).text).toContain("not saved");
+			expect(disk("a.ssl")).toBe("a := 2;\nmore\n");
+		});
+	});
+
+	test("[REQ-21] a change that the person saved with their own work is taken out of the file as well", async () => {
+		await onDisk({ "a.ssl": FIVE }, async ({ edit, typed, undone, disk }) => {
+			const { openFile, save } = await import("../src/view/state");
+			await openFile(at("a.ssl"), { keep: true });
+			typed("a.ssl", `${FIVE}mine\n`);
+			await edit("a.ssl", "one", "ONE");
+			await save(at("a.ssl"));
+			flush();
+			expect(disk("a.ssl")).toContain("ONE");
+			expect((await undone()).said).toBe("a.ssl is as before the agent.");
+			expect(disk("a.ssl")).toBe(`${FIVE}mine\n`);
+		});
+	});
+
+	test("[REQ-21] what the agent knows of a file goes with its name, and does not grow by what a save lays out", async () => {
+		await onDisk({ "a.ssl": "a:=0;\nb := 0;\nc := 0;\n" }, async ({ call }) => {
+			await call("read", { path: "a.ssl", from: 2, to: 3 });
+			await laidOutOnSave(async () => void (await call("edit", { path: "a.ssl", old_text: "b := 0;", new_text: "b := 1;" })));
+			// Its first line was laid out by the save, and the agent has never seen it.
+			expect((await call("create", { path: "a.ssl", text: "x := 1;" })).text).toContain("you have not read line 1.");
+			await call("read", { path: "a.ssl", from: 1, to: 1 });
+			expect((await call("read", { path: "a.ssl", from: 3, to: 2 })).text).toBe("There is nothing from line 3 to 2: from is the first line to read, to the last.");
+			expect((await call("create", { path: "a.ssl", text: "x := 1;" })).text).toContain("Written anew.");
+		});
+		await onDisk({ "old.ssl": FIVE, "new.ssl": FIVE }, async ({ call }) => {
+			const { pathChanges } = await import("../src/view/state");
+			await call("read", { path: "old.ssl" });
+			pathChanges.renamed.forEach((told) => told((path) => (path === at("old.ssl") ? at("new.ssl") : path)));
+			expect((await call("create", { path: "new.ssl", text: "x := 1;" })).text).toContain("Written anew.");
+		});
+	});
+
+	test("[REQ-21] a file that the agent made where the person had taken one away is gone again when that is undone", async () => {
+		const { newTurn } = await import("../src/view/agent/editorTools");
+		const { closeTab } = await import("../src/view/state");
+		await onDisk(Object.fromEntries([["a.ssl", FIVE]]), async ({ edit, call, undone }) => {
+			await edit("a.ssl", "one", "ONE");
+			await closeTab(at("a.ssl"), 0, { discard: true, pinned: true });
+			flush();
+			const good = rpcHandler;
+			let there = false;
+			rpcHandler = (method, args) => {
+				if (!there && (method === "read" || method === "files" || method === "sizes")) return method === "read" ? Promise.reject(new Error("ENOENT")) : method === "files" ? [] : {};
+				if (method === "create" || method === "write") there = true;
+				return good(method, args);
+			};
+			newTurn();
+			expect((await call("create", { path: "a.ssl", text: "x := 1;" })).text).toContain("Created a.ssl.");
+			expect(await listed()).toMatchObject([{ before: null }]);
+			expect((await undone()).said).toContain("is gone again");
+		});
+	});
+
+	test("[REQ-21] Keep and Undo while the agent's change is being saved are not turned round by that save", async () => {
+		const { keepChanges, undoChanges } = await import("../src/view/agent/editorTools");
+		/** Runs what is pressed once the text is on its way to the disk, and lets it arrive a moment later. */
+		const whileWritten = async (run: () => Promise<unknown>, press: () => unknown) => {
+			const good = rpcHandler;
+			let once = true;
+			let pressed: unknown;
+			const kept: string[] = [];
+			rpcHandler = async (method, args) => {
+				if (method === "historyKeep") kept.push(String(args[0]));
+				if (method === "write" && once) (once = false), (pressed = press()), await Bun.sleep(5);
+				return good(method, args);
+			};
+			try {
+				await run();
+				await pressed;
+				flush();
+				return kept.length;
+			} finally {
+				rpcHandler = good;
+			}
+		};
+		await onDisk({ "k.ssl": FIVE, "u.ssl": FIVE }, async ({ edit, undone, disk, now }) => {
+			await edit("k.ssl", "five", "FIVE");
+			// One version is made of it, as with any that is kept.
+			expect(await whileWritten(() => edit("k.ssl", "one", "ONE"), () => keepChanges())).toBeGreaterThanOrEqual(1);
+			expect([(await listed()).length, disk("k.ssl")]).toEqual([0, "ONE\ntwo\nthree\nfour\nFIVE\n"]);
+			await undone();
+			expect(now("k.ssl")).toBe("ONE\ntwo\nthree\nfour\nFIVE\n");
+			await whileWritten(() => edit("u.ssl", "one", "ONE"), () => undoChanges());
+			expect([(await listed()).length, now("u.ssl"), disk("u.ssl")]).toEqual([0, FIVE, FIVE]);
+		});
+	});
+
+	test("[REQ-21] that the disk still has the agent's change is said only where it has", async () => {
+		await onDisk({ "s.ssl": FIVE, "x.ssl": FIVE }, async ({ edit, typed, saved, undone }) => {
+			await edit("s.ssl", "one", "ONE");
+			// A stash, and then a line of their own that is not saved.
+			await saved("s.ssl", FIVE);
+			typed("s.ssl", `${FIVE}mine\n`);
+			expect((await undone()).said).toBe("The agent's change is not in s.ssl any more, so there is nothing to undo.");
+			await edit("s.ssl", "one", "ONE");
+			await saved("s.ssl", FIVE);
+			typed("s.ssl", `${FIVE}mine\n`);
+			await edit("s.ssl", "three", "THREE");
+			expect((await undone()).said).toBe("s.ssl is as before the agent.");
+			// It has another text of the agent's than the editor had.
+			await edit("x.ssl", "five", "five\nX");
+			typed("x.ssl", `${FIVE}X\nmine\n`);
+			await edit("x.ssl", "X", "Y");
+			expect((await undone()).said).toBe("x.ssl is as before the agent. x.ssl is not saved: the file on the disk still has the agent's change.");
+		});
+	});
+
+	test("[REQ-21] what gets into an open field while the agent's change is saved stays in it, and what is typed while Undo saves is not saved", async () => {
+		const { holdsPendingEdit } = await import("../src/view/state");
+		await onDisk({ "f.csv": "Name,Limit\nA,1\n", "u.ssl": FIVE }, async ({ edit, typed, undone, disk, now }) => {
+			const good = rpcHandler;
+			let field = "";
+			const off = holdsPendingEdit(() => {
+				if (!field) return;
+				const row = field;
+				field = "";
+				typed("f.csv", `${now("f.csv")}${row}\n`);
+			});
+			// Typed after the tool has looked, while local history gets its version.
+			rpcHandler = (method, args) => (method === "historyKeep" && (field = "B,2"), good(method, args));
+			try {
+				await edit("f.csv", "A,1", "A,5");
+			} finally {
+				rpcHandler = good;
+			}
+			expect([field, disk("f.csv")]).toEqual(["B,2", "Name,Limit\nA,5\n"]);
+			expect(await listed()).toMatchObject([{ added: 1, removed: 1 }]);
+			expect((await undone()).said).toBe("The agent's change is out of f.csv, and what you typed there stays. f.csv is not saved: the file on the disk still has the agent's change.");
+			expect([now("f.csv"), disk("f.csv")]).toEqual(["Name,Limit\nA,1\nB,2\n", "Name,Limit\nA,5\n"]);
+			off();
+			// The disk is looked at before Undo's text goes to it.
+			await edit("u.ssl", "one", "ONE");
+			let once = true;
+			rpcHandler = async (method, args) => {
+				if (method === "read" && once) (once = false), await Promise.resolve(), typed("u.ssl", `${now("u.ssl")}half\n`);
+				return good(method, args);
+			};
+			const { said } = await undone();
+			rpcHandler = good;
+			expect([now("u.ssl"), disk("u.ssl")]).toEqual([`${FIVE}half\n`, FIVE.replace("one", "ONE")]);
+			expect(said).toBe("u.ssl is as before the agent. u.ssl is not saved: the file on the disk still has the agent's change.");
+		});
+	});
+
+	test("[REQ-21] a line the agent took out is missed also where others are the same, and a file that is renamed while it is saved keeps its change", async () => {
+		await onDisk({ "j.ssl": "a;\n:ENDIF;\n:ENDIF;\n:ENDIF;\nb;\n", "old.ssl": FIVE, "new.ssl": FIVE }, async ({ call, edit, saved, undone, now }) => {
+			await call("read", { path: "j.ssl" });
+			await call("create", { path: "j.ssl", text: "a;\n:ENDIF;\nx := 1;\n:ENDIF;\nb;" });
+			await saved("j.ssl", "a;\n:ENDIF;\n:ENDIF;\nb;\n");
+			const { asked } = await undone();
+			expect([asked, now("j.ssl")]).toEqual(["j.ssl was changed after the agent's edit. Undoing takes those changes away too.", "a;\n:ENDIF;\n:ENDIF;\n:ENDIF;\nb;\n"]);
+			const { pathChanges } = await import("../src/view/state");
+			const good = rpcHandler;
+			rpcHandler = async (method, args) => {
+				if (method === "write") pathChanges.renamed.forEach((told) => told((path) => (path === at("old.ssl") ? at("new.ssl") : path)));
+				return good(method, args);
+			};
+			await edit("old.ssl", "one", "ONE");
+			rpcHandler = good;
+			expect((await listed()).map((change) => change.path)).toEqual([at("new.ssl")]);
+		});
 	});
 
 	test("[REQ-21] the marks stand on the agent's lines and on none of the person's", async () => {

@@ -3760,8 +3760,56 @@ describe("tags, single commits and the graph", () => {
 					runCommand("git-review-branch");
 					await brought();
 					expect(panel.expandedCommit()).toBe("reviewed");
+					// Drawn again later it is open or closed as it was left, and the panel does not open it by itself.
+					const drawnAgain = async () => {
+						dispose();
+						createRoot((end) => {
+							dispose = end;
+							useProject();
+							GitPanel();
+						});
+						flush();
+						await Bun.sleep(40);
+						flush();
+						const again = gitPanelStateForTest().mounted()!;
+						return [again.graph().brought[0], again.expandedCommit()];
+					};
+					expect(await drawnAgain()).toEqual(["origin/PLR-760 against main: 6, 1", "reviewed"]);
+					gitPanelStateForTest().mounted()!.setExpandedCommit(null);
+					flush();
+					expect(await drawnAgain()).toEqual(["origin/PLR-760 against main: 6, 1", null]);
 				} finally {
 					dispose();
+					quickPickHandler = () => null;
+				}
+			},
+		);
+	});
+
+	test("[REQ-12] what the remote has of the branch that is checked out is offered where the branch follows none, for there is no pull", async () => {
+		let upstream: string | undefined;
+		let offered: string[] = [];
+		await withMockBackendWs(
+			async (method) => {
+				if (method === "gitBranches") return { current: "pear", branches: [{ name: "main", current: false }, { name: "pear", current: true, ...(upstream ? { upstream } : {}) }], remote: [], further: [{ name: "origin/pear", of: "pear", behind: 1 }] };
+				if (method === "gitStatus") return { branch: "pear", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return method === "files" || method === "docs" ? [] : null;
+			},
+			async () => {
+				resetViewTestState();
+				setState((s) => void (s.workspace = workspace));
+				flush();
+				await refreshGit();
+				quickPickHandler = async (opts) => ((offered = opts.items.map((item: any) => item.label)), null);
+				try {
+					for (const [follows, there] of [[undefined, ["main", "origin/pear"]], ["origin/pear", ["main"]]] as const) {
+						upstream = follows;
+						runCommand("git-merge-branch");
+						await Bun.sleep(30);
+						expect(offered).toEqual([...there]);
+					}
+				} finally {
 					quickPickHandler = () => null;
 				}
 			},

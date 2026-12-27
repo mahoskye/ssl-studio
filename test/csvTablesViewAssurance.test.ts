@@ -18,6 +18,10 @@ import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
 
 const ROOT = resolve(import.meta.dir, "..");
+/** Waits for what comes over the socket: on a machine at work it can take longer than a pause made for it. */
+async function until(is: () => boolean) {
+	for (let i = 0; i < 400 && !is(); i++) await Bun.sleep(5), flush();
+}
 const readSrc = (rel: string) => readFileSync(resolve(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
 function extractFnBody(src: string, anchor: string, maxLen = 8000): string {
@@ -531,6 +535,9 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		};
 		const model: any = {
 			uri: { toString: () => "file:///fake.csv" },
+			getLineCount: () => val.split(/\r\n|\n|\r/).length,
+			getLineContent: (line: number) => val.split(/\r\n|\n|\r/)[line - 1]!,
+			getLineMaxColumn: (line: number) => val.split(/\r\n|\n|\r/)[line - 1]!.length + 1,
 			getValue: () => {
 				if (disposed) throw new Error("Model is disposed");
 				return val;
@@ -1531,6 +1538,21 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		expect(liveBridgeMod.hasTableFind()).toBe(false);
 	});
 
+	test("[REQ-18] with a table in both halves of a split a jump goes to the half that is worked in", () => {
+		const path = stateMod.canonical("/ws/both.csv");
+		stateMod.documents.set(path, { path, model: makeFakeModel("a,b\n1,2\n3,4\n"), mtime: 1, savedVersion: 1, binary: false } as any);
+		stateMod.setState((s: any) => { s.groups = [{ tabs: [path], active: path }, { tabs: [path], active: path }]; s.activeGroup = 1; s.centerView = "editors"; });
+		flush();
+		const first = trackRoot(() => tableMod.TableView({ path, group: 0 }));
+		flush();
+		expect(stateMod.revealInFront(path, { line: 3 })).toBe(false);
+		const second = trackRoot(() => tableMod.TableView({ path, group: 1 }));
+		flush();
+		expect(stateMod.revealInFront(path, { line: 3 })).toBe(true);
+		first.dispose(), second.dispose();
+		flush();
+	});
+
 	test("[C2-D7][REQ-04][REQ-08][CTR-12][ERR-06][ERR-09] TableView guards disposed models, late read-only menu/edit transitions, multiline timer cleanup, and RO commitCell ghost advance", () => {
 		const tvSrc = readSrc("src/view/editor/TableView.tsx");
 		// All menu/QuickPick async handlers check isModelGone() after await
@@ -2131,8 +2153,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				expect(await waitForDialog()).toBeTruthy();
 				const epochBefore = stateMod.workspaceResetEpoch();
 				pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
-				await new Promise((r) => setTimeout(r, 30));
-				flush();
+				await until(() => stateMod.workspaceResetEpoch() > epochBefore);
 				expect(stateMod.workspaceResetEpoch()).toBeGreaterThan(epochBefore);
 				finishDialog("docs/registries/leaked-epoch.csv");
 				expect(await expP).toBe(false);
@@ -2143,10 +2164,10 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				flush();
 				deferSettings = true;
 				const badgeP = tableMod.disableColumnBadgeSetting("status", DEFAULT_CSV_TABLE_CONFIG, () => false);
-				await new Promise((r) => setTimeout(r, 20));
+				await until(() => settingsDeferred !== null);
+				const badgeEpoch = stateMod.workspaceResetEpoch();
 				pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
-				await new Promise((r) => setTimeout(r, 30));
-				flush();
+				await until(() => stateMod.workspaceResetEpoch() > badgeEpoch);
 				settingsDeferred?.resolve({ user: {}, workspace: { csvTable: DEFAULT_CSV_TABLE_CONFIG }, effective: structuredClone(DEFAULT_SETTINGS) });
 				settingsDeferred = null;
 				expect(await badgeP).toBe(false);

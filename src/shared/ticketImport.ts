@@ -4,7 +4,7 @@ import { adfToMarkdown, isAdf } from "./adf";
 import { withFenceClosed } from "./catalog";
 import { htmlToMarkdown } from "./htmlToMarkdown";
 import { ticketKey } from "./projectDocs";
-import { allReleases } from "./releases";
+import { allReleases, releaseField } from "./releases";
 import { wikiToMarkdown } from "./wikiMarkup";
 
 export { htmlToMarkdown };
@@ -224,7 +224,7 @@ function cleanReleaseValue(raw: string): string {
  * with, for it can be two ("6.3.1, 6.5.0"). Of sprints and iterations one: a ticket that moved on names those before too.
  */
 function releaseIn([versions = [], releases = [], ...others]: readonly (readonly string[])[]): string | undefined {
-	return allReleases(versions).join(", ") || allReleases(releases).join(", ") || others.flat().find(Boolean) || undefined;
+	return releaseField(allReleases(versions)) || releaseField(allReleases(releases)) || others.flat().find(Boolean) || undefined;
 }
 
 /** Normalizes raw label/tag/component strings into clean deduplicated YAML tag tokens. */

@@ -181,11 +181,16 @@ async function lastCommitFor(repoRoot: string, step: "amend" | "undo") {
 
 /** The branch that is looked at beside the one that is checked out, by its whole name for git, until it is put away. */
 const [reviewed, setReviewed] = createSignal<{ root: string; ref: string } | null>(null);
+/** The row of the graph that is open, as it was left: the panel is drawn anew each time it is shown. */
+const [expandedCommit, setExpandedCommit] = createSignal<string | null>(null);
+/** The one that was asked for and is not drawn yet: its row is opened and gets the keyboard once, and not each time the panel is drawn. */
+let toOpen: ReturnType<typeof reviewed> = null;
 /** Shows all that a branch brings as the first row of the graph, open. */
 export function reviewBranch(root: string, ref: string) {
 	setGraphOpen(true);
 	setFocusedRepoRoot(root);
-	setReviewed({ root, ref });
+	toOpen = { root, ref };
+	setReviewed(toOpen);
 }
 
 /** What the panel does when a command asks for it, while it is drawn. */
@@ -257,7 +262,7 @@ const RemoteDue = (props: { root: string; status: GitStatus | null | undefined; 
 	const words = () => {
 		const st = props.status;
 		const where = props.name ? ` in ${props.name}` : "";
-		if (due() === "publish") return { text: "Publish", icon: "arrow-up" as const, title: `The branch ${st!.branch} is not on a remote yet. Push it there${where}.` };
+		if (due() === "publish") return { text: "Publish", icon: "arrow-up" as const, title: `The branch ${st!.branch} follows no branch on a remote yet. Push it to one${where}.` };
 		if (due() === "pull") return { text: `Pull ${st!.behind}`, icon: "arrow-down" as const, title: `${st!.upstream} has ${st!.behind} ${st!.behind === 1 ? "commit" : "commits"} you don't have. Pull${where}.` };
 		return { text: `Push ${st!.ahead}`, icon: "arrow-up" as const, title: `${st!.ahead} ${st!.ahead === 1 ? "commit is" : "commits are"} only on this machine. Push to ${st!.upstream}${where}.` };
 	};
@@ -302,6 +307,7 @@ function resetGitPanelWorkspaceState() {
 	setSelectedRepoRoots(new Set<string>());
 	setFocusedRepoRoot(null);
 	setReviewed(null);
+	setExpandedCommit(null);
 	setBusy(false);
 	setBusyRepos(new Set<string>());
 	setInitializing(false);
@@ -481,7 +487,6 @@ export function GitPanel() {
 	const [commitsOpen, setCommitsOpen] = createSignal(false);
 	const [commitScope, setCommitScope] = createSignal<"active" | "file">("active");
 	const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set());
-	const [expandedCommit, setExpandedCommit] = createSignal<string | null>(null);
 	/** The commit all files of which are listed, not only the first ones. */
 	const [allFilesOf, setAllFilesOf] = createSignal<string | null>(null);
 	/** The button for more goes away or down: the keyboard goes to the first row that it brings. */
@@ -513,7 +518,6 @@ export function GitPanel() {
 		setCommitsOpen(false);
 		setCommitScope("active");
 		setCollapsed(new Set<string>());
-		setExpandedCommit(null);
 	});
 	onCleanup(stopPanelReset);
 	const activeTicketKey = () => state.settings.activeTicket?.trim() || "";
@@ -894,14 +898,13 @@ export function GitPanel() {
 		async ({ root, ref }) => ({ root, own: await backend.gitOwnChanges(root, ref).catch(() => null) }),
 	);
 	const reviewedChanges = createMemo(() => (reviewedHere() ? broughtBy(askedReview()) : null));
-	let opened: ReturnType<typeof reviewed> = null;
 	let reviewedRow: HTMLButtonElement | undefined;
 	createEffect(
 		() => (reviewedChanges() ? reviewedHere() : null),
 		(at) => {
 			// Once for each time it is asked for: after that the row is open or closed as it was left.
-			if (!at || at === opened) return;
-			opened = at;
+			if (!at || at !== toOpen) return;
+			toOpen = null;
 			setExpandedCommit(REVIEWED);
 			setTimeout(() => reviewedRow?.focus());
 		},

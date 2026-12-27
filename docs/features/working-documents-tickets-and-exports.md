@@ -232,6 +232,7 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-27` | Import tickets | By name | The export that has come last is offered first. |
 | `2026-12-27` | New document | Folder was typed | The browse dialog, from the docs folder on; a new file of a ticket too (0092). |
 | `2026-12-27` | Release with a comma | Cut in two | A field is more than one release only where all its parts are numbered alike. |
+| `2026-12-27` | Two named releases | Read as one | Names that a comma does not tell apart have a semicolon: "Spring 2026; Summer 2026". |
 
 ## 6. Verification & Traceability
 

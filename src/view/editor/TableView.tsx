@@ -5484,6 +5484,8 @@ export function TableView(props: { path: string; group?: number }) {
 		}
 		const stopReveal = revealSignal.listen((path) => {
 			if (canonical(path) !== canonical(props.path)) return;
+			// With the table in both halves of a split it is the one that is worked in.
+			if (props.group !== undefined && untrack(() => state.activeGroup) !== props.group) return;
 			const r = takeReveal(path) ?? takeReveal(props.path);
 			if (r) revealAt(r);
 		});

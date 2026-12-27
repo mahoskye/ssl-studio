@@ -553,6 +553,8 @@ export function MarkdownInspector() {
 		if (!p || !d) return;
 		const cur = d.model.getValue();
 		if (!frontMatterInnerSpan(cur)) {
+			// A look alone changes nothing.
+			if (quiet) return;
 			if (hasUnclosedFrontMatter(cur)) {
 				notify("Fix the unclosed YAML frontmatter block (missing closing ---) in Source mode first.", "error");
 				return;
@@ -992,6 +994,7 @@ export function MarkdownInspector() {
 		(req) => {
 			if (!req || req.tab !== "info" || !req.focus || req.seq <= lastConsumedFocusSeq) return;
 			lastConsumedFocusSeq = req.seq;
+			if (req.path && canonical(req.path) !== untrack(path)) return;
 			const target = req.focus;
 			untrack(() => {
 				if (target === "properties") {

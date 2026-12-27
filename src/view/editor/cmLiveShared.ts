@@ -227,6 +227,21 @@ export function focusBox(box: HTMLTextAreaElement, y: number | null = null) {
 	else intoSight(page, line);
 }
 
+/** The row that a line is drawn as, in a table: for the editor the whole table is one block. Null for its names, and outside of one. */
+export function tableRowAt(view: Pick<EditorView, "state" | "contentDOM" | "lineBlockAt" | "posAtDOM">, line: number): HTMLElement | null {
+	const { doc } = view.state;
+	if (line > doc.lines) return null;
+	const block = view.lineBlockAt(doc.line(line).from);
+	const under = line - doc.lineAt(block.from).number;
+	// Its second line is the one of dashes.
+	if (under < 2) return null;
+	const table = [...view.contentDOM.querySelectorAll<HTMLElement>(".cm-md-table-card")].find((each) => {
+		const at = view.posAtDOM(each);
+		return at >= block.from && at <= block.to;
+	});
+	return table?.querySelector(`[data-row="${under - 1}"]`)?.closest("tr") ?? null;
+}
+
 /**
  * If document offset `pos` falls inside a rendered interactive Table or Callout widget in `view`,
  * opens and focuses that exact table cell or callout title/body editor in place. With `to`, what stands from `pos`

@@ -180,6 +180,8 @@ Append-only chronological log of changes from the initial brownfield specificati
 | `2026-12-27` | Open file's checks | Counted, not shown | A script, a query and any other file list what is counted beside their name, as a document does. |
 | `2026-12-27` | Plan or spec | Wanted a ticket | Said only where another plan or spec has one (0108). |
 | `2026-12-27` | Calls to nothing | "Call yourself" | A script that covers one of a vendor's by the same name is no renamed category. |
+| `2026-12-27` | Renamed category | One cover hid it | It is told unless every script that is called has a cover. |
+| `2026-12-27` | Calls to nothing | "Here it is X" | "There is a X here": a cover for a vendor's script looks the same. |
 
 ## 6. Verification & Traceability
 

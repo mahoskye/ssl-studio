@@ -1202,12 +1202,21 @@ export class Git {
 		const known = await this.run(["for-each-ref", "--format=%(refname)%00%(upstream)%00%(symref)", "refs/heads/main", "refs/heads/master", ...["HEAD", "main", "master"].map((name) => `refs/remotes/*/${name}`)]);
 		if (known.code !== 0) return cannot(GIT_NO_ANSWER);
 		const refs = text(known.out).split(/\r?\n/).filter(Boolean).map((line) => line.split("\0")).filter(([ref]) => /^refs\/(?:heads|remotes\/.+)\/(?:HEAD|main|master)$/.test(ref!)); // "master/one" is asked for with "master".
+		// The main branch by another name ("develop"), as the remote says it: the one here counts as well.
+		const main = refs.flatMap(([ref, , points]) => (points?.startsWith(ref!.slice(0, -4)) ? [points.slice(ref!.length - 4)] : [])).find((name) => !/^(?:main|master)$/.test(name));
+		if (main) {
+			const named = await this.run(["for-each-ref", "--format=%(refname)%00%(upstream)%00%(symref)", `refs/heads/${main}`]);
+			refs.push(...text(named.out).split(/\r?\n/).map((line) => line.split("\0")).filter(([ref]) => ref === `refs/heads/${main}`));
+		}
 		const own = refs.find(([ref]) => ref === `refs/heads/${branch}`);
-		const bases = (own ? [own[1]!] : refs.flatMap(([ref, upstream, points]) => (points ? [points] : [ref!, upstream!]))).filter((ref) => ref !== tip);
+		// The main branch that follows none is held against the one of its name, where a remote has it.
+		const same = refs.flatMap(([ref, , points]) => [points || ref!]).filter((ref) => ref.startsWith("refs/remotes/") && ref.endsWith(`/${branch}`));
+		const bases = (own ? (own[1] ? [own[1]] : same) : refs.flatMap(([ref, upstream, points]) => (points ? [points] : [ref!, upstream!]))).filter((ref) => ref !== tip);
 		const from = [...new Set(bases.filter(Boolean))];
 		const here = other && !from.length && !own ? await this.headName() : "";
 		if (here && `refs/heads/${here}` !== tip) from.push(`refs/heads/${here}`);
-		if (!from.length && own) return null; // The main branch itself, with no remote.
+		if (here && (await this.run(["rev-parse", "--verify", "--quiet", "HEAD"])).code !== 0) return cannot(`Nothing is committed here yet, so there is nothing to hold ${branch} against.`);
+		if (!from.length && own) return cannot(`${branch} is the main branch, and no remote has it: there is nothing to hold it against.`);
 		if (!from.length) return cannot(`No branch here is known as the main one, so there is nothing to hold ${branch} against.`);
 		const counted = await Promise.all(
 			from.map(async (ref) => {
@@ -2143,7 +2152,10 @@ export class Git {
 		return this.withRemote(async () => {
 			const branch = await this.branchHere();
 			if (!branch) return { ok: false, message: "A commit is checked out, not a branch: there is nothing to pull into." };
-			if (!branch.remote || !branch.merge) return { ok: false, message: `The branch ${branch.name} follows no branch on a remote, so there is nothing to pull.` };
+			if (!branch.remote || !branch.merge) {
+				const [same] = (await this.branches())?.further.filter((each) => each.of === branch.name) ?? [];
+				return { ok: false, message: `The branch ${branch.name} follows no branch on a remote, so there is nothing to pull.${same ? ` “Merge Branch…” brings in what ${same.name} has.` : ""}` };
+			}
 			if (branch.remote !== ".") {
 				const ran = await this.aside(["fetch", "--end-of-options", branch.remote], { guard });
 				if (ran.code !== 0) return this.failed("pull", ran);
@@ -2189,8 +2201,9 @@ export class Git {
 			else if (followed && toFollowed) name = branch.merge;
 			else if (!followed || branch.merge !== branch.name) {
 				if (!options.publish) {
-					const now = followed ? `follows ${followed}/${branch.merge}, not a branch of its own name` : "is not on a remote yet";
-					return { ok: false, stop: "publish", message: `The branch ${branch.name} ${now}.` };
+					const [there] = (await this.branchesElsewhere()).filter((each) => each.name === branch.name && (!followed || each.remote === followed));
+					const now = there ? `does not follow ${there.remote}/${there.name}, which is there already` : followed ? `follows ${followed}/${branch.merge}, not a branch of its own name` : "is not on a remote yet";
+					return { ok: false, stop: "publish", message: `The branch ${branch.name} ${now}.`, ...(there ? { there: true as const } : {}) };
 				}
 				if (options.remote && !remotes.includes(options.remote)) return { ok: false, message: `There is no remote named ${options.remote}.` };
 				remote = options.remote || followed || (remotes.length === 1 ? remotes[0]! : "");
@@ -2203,7 +2216,10 @@ export class Git {
 			const sending = known ? await this.missing(there, "HEAD") : 0;
 			const ran = await this.aside(["push", ...(publish ? ["--set-upstream"] : []), "--end-of-options", remote, `refs/heads/${branch.name}:refs/heads/${name}`], { guard });
 			if (ran.code !== 0) {
-				if (/\((non-fast-forward|fetch first)\)/.test(ran.err)) return { ok: false, stop: "behind", message: `${remote}/${name} has commits you don't have yet.`, said: withoutSecrets(ran.err) };
+				const behind = /\((non-fast-forward|fetch first)\)/.test(ran.err);
+				// It is to follow that one, and does so already where its commits have to be pulled first.
+				if (behind && publish) for (const [key, value] of [["remote", remote], ["merge", `refs/heads/${name}`]]) await this.run(["config", `branch.${branch.name}.${key}`, value!], { guard });
+				if (behind) return { ok: false, stop: "behind", message: `${remote}/${name} has commits you don't have yet.`, said: withoutSecrets(ran.err) };
 				return this.failed("push", ran);
 			}
 			const said = withoutSecrets(ran.err);

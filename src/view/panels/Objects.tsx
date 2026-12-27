@@ -13,7 +13,7 @@ import { headingWikiLinkForDoc } from "../editor/markdownHtml";
 import { mdOutline } from "../editor/mdOutline";
 import { monaco } from "../editor/monaco";
 import { isSafeDiagnosticUri, lspReadyEpoch, session, type WorkspaceSymbol } from "../lsp/session";
-import { activeDoc, activePath, canonical, displayName, documents, isInsideWorkspace, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, canonical, displayName, documents, isInsideWorkspace, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch, type PanelId } from "../state";
 import { otherFileInFront } from "../editor/Review";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { cycleRegionColor, isRegion, regionColor, symbolPath } from "../editor/regions";
@@ -57,15 +57,20 @@ import {
 } from "./markdownBridge";
 import { computeMinimalTextChange } from "../../shared/textChanges";
 import { MarkdownInspector } from "./MarkdownInspector";
-import { narrowPanels, showPanel, sideOf } from "./registry";
+import { hasRoomBeside, isShown, showPanel } from "./registry";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
 import { focusRowsBelow, focusRowsOrPanelFallback, handleTablistKeyDown, IconButton, Row, RowGroup, Rows, type Point, type RowsApi } from "./Rows";
 import { serverDown, serverSilent, sslOutlineEmpty } from "./server";
 
-registerMarkdownPanelOpener((quiet) => {
-	// For a look alone it does not take the place of the list that was clicked in, where there is no room beside that.
-	if (!quiet || !narrowPanels() || sideOf("objects") === "left") showPanel("objects", quiet);
-});
+/** Shows the document's panel, where a place in it is asked for. False where it is not shown. */
+export function showDocumentPanel(quiet: boolean): boolean {
+	// For a look alone it does not take the place of the list that was clicked in.
+	const clickedIn = document.activeElement?.closest<HTMLElement>("[data-panel]")?.dataset.panel as PanelId | undefined;
+	if (quiet && !hasRoomBeside("objects", clickedIn)) return isShown("objects");
+	showPanel("objects", quiet);
+	return true;
+}
+registerMarkdownPanelOpener(showDocumentPanel);
 
 let lastAutoDefaultMdPath = "";
 let lastHandledMdTabReqSeq = 0;

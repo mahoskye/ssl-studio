@@ -235,6 +235,9 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | Undo after a stash | Put a change back | There is nothing to undo any more, and that is said (0106). |
 | `2026-12-27` | Marks of the agent | On other lines too | On the lines the agent wrote and that still stand, and on no other. |
 | `2026-12-27` | Written anew | One line at a time | A refusal names all that is unread. A script that went along whole counts as read (0107). |
+| `2026-12-27` | Typing meanwhile | Saved along | What is typed while the agent's change is being saved is neither saved nor counted as its own. |
+| `2026-12-27` | What the disk has | Not always so | After Undo it is said where the file on the disk still has the agent's change, and only there. |
+| `2026-12-27` | Keep while saving | The save undid it | Undo waits for a save that is under way, and what was kept is not asked about again. |
 
 ## 6. Verification & Traceability
 

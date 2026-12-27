@@ -417,7 +417,7 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 				expect(await of("labels")).toEqual(["labels", "main", 1, "src/Due.ssl"]);
 				expect(await of("refs/remotes/origin/labels")).toEqual(["origin/labels", "main", 2, "docs/a.md src/Due.ssl"]);
 				expect(await of("refs/remotes/origin/gone")).toBeNull();
-				expect(await of("main")).toBeNull();
+				expect(await git.ownChanges("main").catch((e) => e.message)).toBe("main is the main branch, and no remote has it: there is nothing to hold it against.");
 				expect((await git.commitsToPick("refs/remotes/origin/PLR-760")).map((each) => each.subject)).toEqual(["three", "two"]);
 
 				expect((await git.merge("refs/remotes/origin/gone")).message).toBe("There is no branch origin/gone here.");
@@ -462,6 +462,54 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 			sh("commit", "-qm", "of its own");
 			sh("switch", "-q", "develop");
 			expect(await git.ownChanges("papers").catch((e) => e.message)).toBe("papers and develop have no commit in common, so there is nothing to compare.");
+		});
+		// Nothing is committed here yet, and only the remote has something.
+		await repository(async ({ git, sh }) => {
+			sh("update-ref", "refs/remotes/origin/main", "HEAD");
+			sh("switch", "-q", "--orphan", "fresh");
+			sh("branch", "-D", "main");
+			expect(await git.ownChanges("refs/remotes/origin/main").catch((e) => e.message)).toBe("Nothing is committed here yet, so there is nothing to hold origin/main against.");
+		});
+	});
+
+	test("[REQ-12] where the remote says that the main branch is called otherwise, the one of that name here counts as well", async () => {
+		await repository(async ({ git, sh, put }) => {
+			sh("branch", "-m", "main", "develop");
+			sh("update-ref", "refs/remotes/origin/develop", "HEAD");
+			sh("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop");
+			const commit = (path: string) => (put(path, "x\n"), sh("add", "-A"), sh("commit", "-qm", path));
+			commit("one.md"), commit("two.md");
+			// Of develop itself: what its remote does not have.
+			sh("config", "branch.develop.remote", "origin"), sh("config", "branch.develop.merge", "refs/heads/develop");
+			sh("config", "remote.origin.url", "."), sh("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+			expect(await git.ownChanges()).toMatchObject({ branch: "develop", base: "origin/develop", commits: 2 });
+			sh("switch", "-qc", "feature");
+			commit("three.md");
+			sh("switch", "-q", "develop");
+			const found = (await git.ownChanges("feature"))!;
+			expect([found.base, found.commits, found.files.map((file) => file.path)]).toEqual(["develop", 1, ["three.md"]]);
+			sh("merge", "-q", "--ff-only", "feature");
+			expect(await git.ownChanges("feature")).toMatchObject({ base: "develop", commits: 0 });
+			// It need not follow the remote's for that.
+			sh("config", "--unset", "branch.develop.merge");
+			expect(await git.ownChanges()).toMatchObject({ branch: "develop", base: "origin/develop", commits: 3 });
+			sh("switch", "-q", "feature");
+			expect(await git.ownChanges("develop")).toMatchObject({ branch: "develop", base: "origin/develop", commits: 3 });
+		});
+	});
+
+	test("[REQ-23] a pull of a branch that follows none says what the remote has by its name", async () => {
+		await repository(async ({ git, sh }) => {
+			sh("switch", "-qc", "pear");
+			sh("config", "remote.origin.url", ".");
+			expect((await git.pull()).message).toBe("The branch pear follows no branch on a remote, so there is nothing to pull.");
+			// One with nothing new is not named: "Merge Branch…" does not have it either.
+			sh("update-ref", "refs/remotes/origin/pear", "HEAD");
+			expect((await git.pull()).message).toBe("The branch pear follows no branch on a remote, so there is nothing to pull.");
+			sh("commit", "-q", "--allow-empty", "-m", "two");
+			sh("update-ref", "refs/remotes/origin/pear", "HEAD");
+			sh("reset", "-q", "--hard", "HEAD~1");
+			expect((await git.pull()).message).toBe("The branch pear follows no branch on a remote, so there is nothing to pull. “Merge Branch…” brings in what origin/pear has.");
 		});
 	});
 

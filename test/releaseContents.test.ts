@@ -286,6 +286,11 @@ describe("[REQ-21] what a release calls and does not hold", () => {
 		// Nor is it where the one of ours covers that one: the advice would have it call itself.
 		const cover = [call("src/Lots/Due.ssl", "src/Common/Utils.ssl", "Common.Utils.Now"), call("src/Common/Utils.ssl", null, "Vendor_Time.Utils.Now")];
 		expect(lost(...cover, call("src/Lots/Due.ssl", null, "Vendor_Time.Utils.Now"))).toEqual([]);
+		// A script that still calls itself by the old name is no cover, where others that are called there have none.
+		const itself = [call("src/Organisms/GermLib.ssl", "src/Organisms/GermLib.ssl", "Germs.GermLib.NameOf"), call("src/Organisms/GermLib.ssl", null, "Germs.GermLib.Gone")];
+		for (const own of itself) expect(lost(own, call("src/Lots/Due.ssl", null, "Germs.GermLib"), call("src/Lots/Due.ssl", null, "Germs.GermGroup"))).toEqual(["Germs.GermGroup > Organisms.GermGroup", "Germs.GermLib > Organisms.GermLib"]);
+		// The cover is not told to call itself either where the server takes it for the script it covers.
+		expect(lost(call("src/Lots/Due.ssl", "src/Common/Utils.ssl", "Common.Utils.Now"), call("src/Common/Utils.ssl", "src/Common/Utils.ssl", "Vendor_Time.Utils.Now"))).toEqual([]);
 		// A folder that nobody calls by its name is named as the project likes.
 		expect(lost(call("src/Lots/Due.ssl", "src/Desk/Slips.ssl", "Orders.Slips.Print"))).toEqual([]);
 	});

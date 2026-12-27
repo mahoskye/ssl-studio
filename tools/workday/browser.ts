@@ -1,7 +1,7 @@
 // A browser of its own for one working day, driven over the DevTools protocol: real keys and a real mouse, in a
 // headless Chromium that no other day and no person is looking at. Nothing is installed for it: it uses a Chromium
 // that is on the machine (WORKDAY_CHROME names one).
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { LOOK } from "./look";
@@ -93,8 +93,10 @@ export class Browser {
 	private constructor(private proc: Bun.Subprocess, private ws: WebSocket) {}
 
 	static async open(url: string, profile: string, size: { width: number; height: number }, on: Handler): Promise<Browser> {
-		const proc = Bun.spawn([findChrome(), "--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, `--window-size=${size.width},${size.height}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false", "about:blank"], { stdout: "ignore", stderr: "ignore" });
+		// A browser that was here before leaves its number behind.
 		const file = join(profile, "DevToolsActivePort");
+		rmSync(file, { force: true });
+		const proc = Bun.spawn([findChrome(), "--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, `--window-size=${size.width},${size.height}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false", "about:blank"], { stdout: "ignore", stderr: "ignore" });
 		let port = "";
 		for (let i = 0; i < 100 && !port; i++) {
 			await sleep(100);

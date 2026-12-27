@@ -16,6 +16,8 @@ export type GitRemoteResult = {
 	message: string;
 	stop?: RemoteStop;
 	remotes?: string[];
+	/** The remote has a branch of this name already: it is not a new one that a push makes there. */
+	there?: true;
 	/** There was nothing to bring or to send, which nothing in the window shows. */
 	idle?: true;
 	/** git's own words, for Output. */

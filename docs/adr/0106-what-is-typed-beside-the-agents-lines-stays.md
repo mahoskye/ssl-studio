@@ -28,6 +28,9 @@ asks whenever something was typed in the file since. The rest of it stands.
   lines out and the person wrote others.
 - **A file that stands as before the agent has nothing to undo.** That is said,
   after a stash for example, and nothing is asked.
+- **Nothing that the person has not saved is saved for them,** neither with an edit
+  of the agent's nor with its Undo, also when they type while it is being saved.
+  Where the file on the disk then still has the agent's change, that is said.
 
 ## Consequences
 

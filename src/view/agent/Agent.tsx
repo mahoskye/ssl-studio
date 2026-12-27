@@ -726,7 +726,7 @@ const cutShort = (sent: number) => `, first ${sent} characters`;
 const CUT_SHORT = /^procedure ([^,]+),.*, first (\d+) characters$/;
 
 /** `script` is the whole script's text, when the code is one procedure of it and the model has room for the rest too. */
-type QuestionCode = { label: string; code: string; script?: string; whole?: true };
+type QuestionCode = { label: string; code: string; script?: string; /** The text of the script, where the code is all of it. */ whole?: string };
 
 /** Where the user is when they ask. Taken at once: the agent may have to start first, and they can go to another file meanwhile. */
 /** Where a question is asked: the selection, or the place of the cursor. */
@@ -755,13 +755,14 @@ export async function codeForQuestion(asked = askedAt()): Promise<QuestionCode |
 	if (model.isDisposed()) return null;
 	const most = room(PROCEDURE_CHARS, budgetNow());
 	const script = model.getValue();
-	if (!found) return script.trim() && script.length <= most ? { label: `the whole script, lines 1-${model.getLineCount()}`, code: script, whole: true } : null;
+	if (!found) return script.trim() && script.length <= most ? { label: `the whole script, lines 1-${model.getLineCount()}`, code: script, whole: script } : null;
 	const { startLineNumber, endLineNumber } = found.range;
 	const code = model.getValueInRange({ startLineNumber, startColumn: 1, endLineNumber, endColumn: model.getLineMaxColumn(endLineNumber) });
 	const sent = cut(code, most);
 	const label = `procedure ${found.name}, lines ${startLineNumber}-${endLineNumber}${sent === code ? "" : cutShort(most)}`;
 	// Only to a model with room to spare: to a small one the rest would push out what the user chose to send.
-	return { label, code: sent, ...(budgetNow().scale > 1 && script.length <= most && script.trim() !== code.trim() ? { script } : {}) };
+	const whole = sent.trim() === script.trim();
+	return { label, code: sent, ...(whole ? { whole: script } : budgetNow().scale > 1 && script.length <= most ? { script } : {}) };
 }
 
 /**
@@ -1478,6 +1479,7 @@ async function runAskAbout(
 			question,
 		},
 	);
+	const attached = await Promise.all((workOpts.ticketFiles ?? []).map(async (file) => ({ at: file.path, all: await readWorkspaceFileForPrompt(file.path, wsNow) })));
 	if (!sameWorkspace()) return false;
 	// The conversation's session was ended while the context was being read (another model was picked, New, opencode
 	// stopped). What was prepared is what that session had not seen yet, and asking with its id would carry on the
@@ -1493,9 +1495,12 @@ async function runAskAbout(
 		editorTools,
 		takenBack: undone.files,
 	});
-	// The script went along whole, and the agent is told not to read what is there: unless it was left out for want of room.
-	const whole = context?.script ?? (context?.whole ? context.code : null);
-	if (path && whole && text.replaceAll("\r\n", "\n").includes(whole.replaceAll("\r\n", "\n").trim())) wentAlong(canonical(path), whole);
+	// A script or an attached file went along whole, and the agent is told not to read what is there: unless it was left
+	// out for want of room.
+	const lines = (of: string) => of.replaceAll("\r\n", "\n");
+	for (const { at, all } of [...(path ? [{ at: path, all: context?.script ?? context?.whole ?? null }] : []), ...attached]) {
+		if (all?.trim() && lines(text).includes(lines(all).trim())) wentAlong(canonical(at), all);
+	}
 	const nativeLabels = [
 		...(activeRuntimeAgent && ctx.activeCustomAgent ? [`agent:${ctx.activeCustomAgent.name}`] : []),
 		...resolvedNativeSkillIds.map((id) => `skill:${id}`),

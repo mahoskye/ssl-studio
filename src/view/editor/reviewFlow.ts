@@ -188,6 +188,20 @@ export function changeStops(above: boolean, rows: readonly { kind: string }[]): 
 
 /** How many rows of a comparison of tables are drawn at first, and with each step further. */
 export const CSV_DRAWN = 500;
+/** Of those, how many stand above a change that was gone to. */
+export const CSV_ABOVE = 100;
+/** The rows of a long table that are drawn: so many, from one on. */
+export type DrawnPart = { from: number; many: number };
+/** Of so many rows, the first that is drawn and the one after the last. Some always are, also when most were hidden since. */
+export function rowsDrawn({ from, many }: DrawnPart, rows: number): { first: number; last: number } {
+	const first = Math.min(from, Math.max(0, rows - CSV_DRAWN));
+	return { first, last: Math.min(rows, first + many) };
+}
+/** The part in which a row is drawn: the one that is, where it has it, else one around the row, and not all that is above. */
+export function partWith(at: number, part: DrawnPart, rows: number): DrawnPart {
+	const { first, last } = rowsDrawn(part, rows);
+	return (at < 0 ? first === 0 : at >= first && at < last) ? part : { from: Math.max(0, at - CSV_ABOVE), many: CSV_DRAWN };
+}
 export const columnsChanged = (diff: { headers: readonly { changed: boolean }[] }): boolean => diff.headers.some((column) => column.changed);
 
 /** What a block takes up in its side: its own height, and the room under it. */

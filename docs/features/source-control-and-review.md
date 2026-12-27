@@ -265,6 +265,15 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Review Branch | Of the first alone | Shows a branch of the repository that was chosen, and its row gets the keyboard. |
 | `2026-12-27` | Main called develop | "Brings nothing" | Held against the branch that is checked out; what cannot be told is said. |
 | `2026-12-27` | Change to change | Stuck in a table | Goes on in tables, in the reading view, and past the first 500 rows of a comparison. |
+| `2026-12-27` | Branch looked at | It opened each time | Its row opens and has the keyboard once, when it is asked for. |
+| `2026-12-27` | Follows no branch | Nothing was offered | "Merge Branch…" has what the remote has of it, and Pull says so. |
+| `2026-12-27` | Main called `develop` | The remote's counted | The one here counts too, as with `main`. |
+| `2026-12-27` | Long tables | All above was drawn | The rows around a change are; "Show more" stands above and below. |
+| `2026-12-27` | A script's papers | Letters in a name | Whole words of a paper's name make the script's. |
+| `2026-12-27` | Main, no upstream | "No such branch" | Held against the remote's one of its name; without one it says so. |
+| `2026-12-27` | Pull, follows none | Named an empty way | "Merge Branch…" is named only when the remote's one has something new. |
+| `2026-12-27` | Publish | "Not on a remote" | Where the remote has one of that name it says so, and "Pull" goes on from there. |
+| `2026-12-27` | Open row of the graph | Folded when redrawn | It stays open or closed as it was left. |
 
 ## 6. Verification & Traceability
 

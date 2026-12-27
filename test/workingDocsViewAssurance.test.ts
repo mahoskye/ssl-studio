@@ -1845,8 +1845,23 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 					flush();
 				}
 				expect(listed).toContain("Reagents.Gone is not here, and 3 files call it: Rules.ssl, Shared.ssl, Held.ssl.");
-				// Once they are mended the shell sees that by itself: its icon went on counting them until Health was opened.
+				// One that is here under another category is named, as what there is: whether it is meant cannot be told from here.
 				const { session } = await import("../src/view/lsp/session");
+				const { monaco } = await import("../src/view/editor/monaco");
+				const at = (name: string) => ({ uri: monaco.Uri.file(`${ROOT}/${name}`).toString(), range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } } });
+				const names = ["src/Rules.ssl", "src/Reagents/Lots.ssl"];
+				(session as any).request = async () => ({
+					indexing: false,
+					nodes: [...names.map((name) => ({ id: name, kind: "script", name, location: at(name) })), { id: "old", kind: "unresolved", name: "Chemicals.Lots" }],
+					edges: [
+						{ from: names[0], to: names[1], kind: "ExecFunction", resolved: true, target: "Reagents.Lots", location: at(names[0]!) },
+						{ from: names[0], to: "old", kind: "ExecFunction", resolved: false, location: at(names[0]!) },
+					],
+				});
+				await refreshReleaseChecks(true);
+				flush();
+				expect(releaseChecks().map((check) => check.text)).toEqual(["Chemicals.Lots is not here, and Rules.ssl calls it. There is a Reagents.Lots here."]);
+				// Once they are mended the shell sees that by itself: its icon went on counting them until Health was opened.
 				(session as any).request = async () => ({ indexing: false, nodes: [], edges: [] });
 				const stop = createRoot((dispose) => (useReleaseChecksCount(5, 1000), dispose));
 				setState((s) => void (s.treeVersion += 1));

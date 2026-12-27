@@ -79,3 +79,8 @@ None open.
   checks of documents and the wrapping of a selection may take what comes after such code
   for code. It is rarely written so; the mend is one reader for all of them.
   *Seen by: the code, 2026-12-26.*
+- **Health is silent about a renamed category whose only call is a script's own.** A script
+  that calls itself by the name its category had before looks the same as one that covers a
+  vendor's script of its name, and a wrong hint is worse than none. As soon as another script
+  of that category is called by the old name, both are listed.
+  *Seen by: report, 2026-12-27.*

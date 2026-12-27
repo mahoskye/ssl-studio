@@ -3011,7 +3011,8 @@ const asRefName = (typed: string) => typed.trim().replace(/\s+/g, "-");
 /** The branches beside the one that is checked out, by the name git takes: those of here, then what the remotes have more. */
 const otherBranches = (info: GitBranchesResult, icon: "git-branch" | "git-merge"): QuickPickOption<GitPlace>[] => [
 	...info.branches.filter((branch) => !branch.current).map((branch) => ({ label: branch.name, value: { ref: branch.name, name: branch.name }, icon, description: branch.lastSubject })),
-	...remoteBranches({ ...info, further: info.further.filter((each) => each.of !== info.current) }),
+	// What the one that is checked out follows is pulled. Where it follows none, this is the way to what the remote has of it.
+	...remoteBranches({ ...info, further: info.further.filter((each) => each.of !== info.current || !info.branches.find((branch) => branch.current)?.upstream) }),
 ];
 
 /** Shows in Source control all that a branch brings, against the main one: how a colleague's work is read before it is merged. */
@@ -3482,7 +3483,7 @@ export async function gitRemoteForRepo(step: RemoteStep, explicitRepoRoot?: stri
 		const res = await remoteStep(step, target.root, options);
 		if (!res || isStale()) return;
 		if (res.stop === "publish") {
-			if ((await choose(`${res.message} Push it as a new branch?`, ["Publish branch"])) !== "Publish branch") return;
+			if ((await choose(`${res.message} ${res.there ? "Push to it, and follow it from now on" : "Push it as a new branch"}?`, ["Publish branch"])) !== "Publish branch") return;
 			options = { ...options, publish: true };
 		} else if (res.stop === "choose") {
 			const remote = await quickPick<string>({ title: "Publish the branch to", placeholder: "Choose a remote…", items: (res.remotes ?? []).map((name) => ({ label: name, value: name, icon: "repo" as const })) });
