@@ -16,6 +16,7 @@ import { isCatalog } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import { codeMatchesRef, docsGoverningFile } from "../../shared/workContext";
 import { backend } from "../backend";
+import { chosenAt } from "../chosenAt";
 import { docAuditData } from "../docAudit";
 import { monaco } from "../editor/monaco";
 import { editors } from "../editor/EditorGroup";
@@ -117,6 +118,7 @@ let collapsedRoot: string | undefined;
 const [blocksResetEpoch, setBlocksResetEpoch] = createSignal(0);
 
 /** Clears module-level Blocks session caches on full workspace switch/close, even when BlocksView is unmounted. */
+const chosenCards = chosenAt<Span>();
 const linesText = (n: number) => `${n} ${n === 1 ? "line" : "lines"}`;
 
 export function resetBlocksSessionCache(): void {
@@ -715,18 +717,8 @@ export function BlocksView(props: { path: string; group: number }) {
 		ownEditVersion = doc()?.model.getVersionId() ?? -1;
 		ownEditAt = performance.now();
 	};
-	/**
-	 * The card that was chosen at each state of a text that an edit made here began or ended with, by Monaco's number
-	 * for that state, which undo and redo bring back. The text's cursor stays on its line, and that is another card's.
-	 */
-	const chosenAt = new WeakMap<monaco.editor.ITextModel, Map<number, Span>>();
 	/** The card that is chosen now, for the text as it is now: undo and redo come back to it. */
-	const noteChosen = (span: Span) => {
-		const model = doc()?.model;
-		if (!model || model.isDisposed()) return;
-		if (!chosenAt.has(model)) chosenAt.set(model, new Map());
-		chosenAt.get(model)!.set(model.getAlternativeVersionId(), { start: span.start, end: span.end });
-	};
+	const noteChosen = (span: Span) => chosenCards.note(doc()?.model, { start: span.start, end: span.end });
 	/** One step of the text's own history, and the card the step was made on. */
 	const step = (which: "undo" | "redo") => {
 		const editor = editors[props.group];
@@ -734,7 +726,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (editor) editor.trigger("blocks", which, null);
 		else if (which === "redo") model?.redo();
 		else model?.undo();
-		const at = model && !model.isDisposed() ? chosenAt.get(model)?.get(model.getAlternativeVersionId()) : undefined;
+		const at = chosenCards.of(model);
 		if (at) select(at);
 	};
 	/** Reads the tree again after an edit made here. */

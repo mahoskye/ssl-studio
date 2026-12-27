@@ -299,6 +299,13 @@ function make(plan: Plan, kind: NodeKind, text: string, near?: PlanNode, ref?: s
 	return { id: nextId(plan), kind, text, ...(ref ? { ref } : {}), ...(near?.group ? { group: near.group } : {}) };
 }
 
+/** A plan with no nodes begins again as a new one does, at its start: what comes first can be added after it. */
+export function begun(plan: Plan): { plan: Plan; start: string } | null {
+	if (plan.nodes.length) return null;
+	const start = make(plan, "start", "Start");
+	return { plan: { ...plan, nodes: [start] }, start: start.id };
+}
+
 /** The next step: takes over the selected node's way out, or comes before an end. */
 export function addAfter(plan: Plan, id: string, kind: NodeKind = "step", text?: string, ref?: string): Edit {
 	const at = nodeOf(plan, id);
@@ -769,12 +776,12 @@ export function hasManualLayout(plan: Plan, dir: "DOWN" | "RIGHT" = "DOWN"): boo
 const pruneGroups = (plan: Plan): Plan => ({ ...plan, groups: plan.groups.filter((g) => plan.nodes.some((n) => n.group === g.id)) });
 
 /** Puts a node in the named group (a region in the code), or takes it out with an empty name. */
-export function setGroup(plan: Plan, id: string, name: string): Plan {
+export function setGroup(plan: Plan, id: string | ReadonlySet<string>, name: string): Plan {
 	const wanted = name.trim();
 	const existing = plan.groups.find((g) => g.name.toLowerCase() === wanted.toLowerCase());
 	const group = !wanted ? undefined : (existing ?? { id: nextId(plan, "g"), name: wanted });
 	const nodes = plan.nodes.map((n) => {
-		if (n.id !== id) return n;
+		if (typeof id === "string" ? n.id !== id : !id.has(n.id)) return n;
 		const { group: _old, ...rest } = n;
 		return (group ? { ...rest, group: group.id } : rest) as PlanNode;
 	});

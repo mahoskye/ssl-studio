@@ -11,6 +11,7 @@ import { isCatalog, registryTitle, ticketKey, toneOf } from "../../shared/projec
 import type { DocFile } from "../../shared/protocol";
 import { createAsyncQuery } from "../asyncQuery";
 import { backend, fileExists } from "../backend";
+import { chosenAt } from "../chosenAt";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { editors } from "../editor/EditorGroup";
 import { monaco } from "../editor/monaco";
@@ -100,6 +101,7 @@ import { recheckPlan } from "./check";
 import { driftFor, movedScriptOf, openProcedure, openReference, openScript, resolveLinkedDocPath, resolvePlanScriptPath, resolveReference, workspaceResetTick } from "./drift";
 import {
 	addAfter,
+	begun,
 	addBranch,
 	addCall,
 	addEnd,
@@ -219,6 +221,7 @@ export function focusActivePlanFinder(): boolean {
 }
 
 
+const chosenSteps = chosenAt<{ lead: string | null; ids: string[]; edge: { from: string; to: string } | null }>();
 const NODE_FONT_PX = 13;
 const LABEL_FONT_PX = 12;
 /** The plus that adds a step: the radius of what is seen, and of what takes a press. */
@@ -1801,16 +1804,31 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			refocus();
 		}
 	};
-	const copySelection = () => {
+	/** Says whether there was something to copy. */
+	const copySelection = (done = "Copied") => {
 		const p = plan();
 		const ids = activeSelectedIds();
-		if (!p || !ids.size) return;
+		if (!p || !ids.size) return false;
 		const clip = copySteps(p, ids, props.path);
 		if (!clip) {
 			notify("Select one or more steps to copy.");
-			return;
+			return false;
 		}
-		mention(`Copied ${clip.nodes.length} ${clip.nodes.length === 1 ? "step" : "steps"}.`);
+		mention(`${done} ${clip.nodes.length} ${clip.nodes.length === 1 ? "step" : "steps"}.`);
+		return true;
+	};
+	const cutSelection = () => {
+		if (isReadOnly()) return notifyReadOnly();
+		if (copySelection("Cut")) remove();
+	};
+	/** Every node that is in the plan. A suggested one is taken or left in the Assistant. */
+	const selectAll = () => {
+		const p = plan();
+		const ids = (p?.nodes ?? []).filter((n) => !n.pending).map((n) => n.id);
+		if (!p || !ids.length) return;
+		setEdge(null);
+		if (!selected()) moveCursor(nodeLines(text(), p).get(ids[0]!) ?? 1);
+		setSelectedIds(new Set(ids));
 	};
 	const pasteSelection = () => {
 		if (unmounted) return;
@@ -1823,12 +1841,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const res = pasteSteps(p, props.path, direction());
 		if (!res?.pastedIds.length) return;
 		const printed = printPlan(res.plan);
+		noteChosen();
 		if (!applyText(props.path, printed)) return;
 		setSelectedIds(new Set(res.pastedIds));
 		if (res.pastedIds[0]) {
 			const line = nodeLines(printed, res.plan).get(res.pastedIds[0]);
 			moveCursor(line ?? 1);
 		}
+		noteChosen(res.pastedIds[0], res.pastedIds);
 		refocus();
 	};
 	const highlightNodeTestPath = (nodeId: string) => {
@@ -1859,9 +1879,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const lead = selected();
 		const multi = selectedIds();
 		const printed = printPlan(next);
+		noteChosen(lead);
 		if (!applyText(props.path, printed)) return false;
 		if (selectId !== undefined) {
 			select(selectId, false, { text: printed, plan: next });
+			noteChosen(selectId, selectId ? [selectId] : []);
 			return true;
 		}
 		// The selection is the node on the text cursor's line, and the cursor does not hold its line through an edit
@@ -1872,6 +1894,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (line === null) return true;
 		moveCursor(line);
 		if (multi.size > 1) setSelectedIds(multi);
+		noteChosen(lead, multi.size > 1 ? multi : lead ? [lead] : []);
 		return true;
 	};
 	const applyEdit = (result: Edit | null, edit = false) => {
@@ -1885,9 +1908,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	};
 
 	const addNextFrom = (id?: string | null, kind: NodeKind = "step", label?: string, ref?: string) => {
-		const p = plan();
-		const at = id ?? selected() ?? p?.nodes.find((n) => n.kind === "start")?.id;
-		if (!p) return;
+		const now = plan();
+		if (!now) return;
+		const first = begun(now);
+		const p = first?.plan ?? now;
+		const at = first?.start ?? id ?? selected() ?? p.nodes.find((n) => n.kind === "start")?.id;
 		if (!at) return notify("Select a node to add after it.");
 		const defaultText = label ?? defaultNodeLabel(kind, ref);
 		const added = kind === "end" ? addEnd(p, at, defaultText) : addAfter(p, at, kind, defaultText, ref);
@@ -1942,11 +1967,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!p || !at) return notify("Select a step to place into a stage group.");
 		const startWs = workspaceKey();
 		const startEpoch = untrack(workspaceResetEpoch);
-		const name = (await ask("Stage group name (e.g. Validation, Approval)"))?.trim();
+		// Several that are chosen go into the stage together, when it was asked for on one of them.
+		const several = selectedIds().size > 1 && selectedIds().has(at) ? new Set(selectedIds()) : null;
+		const name = (await ask(several ? `Stage for these ${several.size} steps (e.g. Validation, Approval)` : "Stage group name (e.g. Validation, Approval)"))?.trim();
 		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch || isReadOnly()) return;
 		const latest = plan();
 		if (!latest) return;
-		if (name && latest.nodes.some((n) => n.id === at)) apply(setGroup(latest, at, name), at);
+		if (name && several) apply(setGroup(latest, several, name));
+		else if (name && latest.nodes.some((n) => n.id === at)) apply(setGroup(latest, at, name), at);
 		refocus();
 	};
 	const renameStageAsk = async (groupId: string) => {
@@ -2107,7 +2135,16 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!model || model.isDisposed()) return;
 		if (action === "undo") model.undo();
 		else model.redo();
+		const at = chosenSteps.of(model);
+		const now = at && parsePlan(model.getValue()).plan;
+		if (!at || !now) return;
+		select(at.lead, true, { text: model.getValue(), plan: now });
+		setSelectedIds(new Set(at.ids));
+		// An arrow that was deleted is not there for a redo to choose.
+		if (now.edges.some((e) => e.from === at.edge?.from && e.to === at.edge.to)) setEdge(at.edge);
 	};
+	/** What is chosen now, for the text as it is now: undo and redo come back to it. */
+	const noteChosen = (lead = selected(), ids: Iterable<string> = activeSelectedIds()) => chosenSteps.note(doc()?.model, { lead, ids: [...ids], edge: edge() });
 
 	const step = (dx: number, dy: number) => {
 		const l = layout();
@@ -2134,6 +2171,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			e.preventDefault();
 			copySelection();
 			return;
+		}
+		if (mod && !e.shiftKey && !e.altKey && key === "x") {
+			e.preventDefault();
+			return cutSelection();
+		}
+		if (mod && !e.shiftKey && !e.altKey && key === "a") {
+			e.preventDefault();
+			return selectAll();
 		}
 		if (mod && !e.shiftKey && !e.altKey && key === "v") {
 			e.preventDefault();
@@ -2602,6 +2647,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const STAGE = "Set stage group…";
 		const DUP = "Duplicate";
 		const COPY = "Copy selection";
+		const CUT = "Cut selection";
 		const RESET_POS = "Reset position";
 		const CODE = "Inspect code";
 		const CALL_GRAPH = "Show in Call Graph";
@@ -2632,7 +2678,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			...(n.kind !== "decision" && canDup ? [{ label: TO_DECISION, value: TO_DECISION, disabled: ro }] : []),
 			...(canEnd(plan()!, n.id) ? [{ label: TO_END, value: TO_END, disabled: ro }] : []),
 			{ label: STAGE, value: STAGE, disabled: ro },
-			...(canDup ? [{ label: DUP, value: DUP, disabled: ro }, { label: COPY, value: COPY, keys: displayKeyForPlatform("ctrl+c", isMacPlatform()) }] : []),
+			...(canDup ? [{ label: DUP, value: DUP, disabled: ro }, { label: CUT, value: CUT, keys: displayKeyForPlatform("ctrl+x", isMacPlatform()), disabled: ro }, { label: COPY, value: COPY, keys: displayKeyForPlatform("ctrl+c", isMacPlatform()) }] : []),
 			...alignGroup,
 			...(hasOffset ? [{ label: RESET_POS, value: RESET_POS, keys: "R", disabled: ro }] : []),
 		];
@@ -2692,6 +2738,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		else if (picked === STAGE) void addStageGroupAsk(n.id);
 		else if (picked === DUP) duplicateById(n.id);
 		else if (picked === COPY) copySelection();
+		else if (picked === CUT) cutSelection();
 		else if (picked === RESET_POS) resetNodePos(n.id);
 		else if (picked === CODE) openCode(n.id);
 		else if (picked === CALL_GRAPH) void showStepInGraph(n);
@@ -3013,6 +3060,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				text,
 				selectedId: selected,
 				selectedNode,
+				selectedCount: () => selectedIds().size,
 				selectedLinks: () => linksOf(selected()),
 				builtUnits: () => {
 					const cur = plan();

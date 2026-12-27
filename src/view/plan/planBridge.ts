@@ -27,6 +27,8 @@ export type ActivePlanBridge = {
 	text: () => string;
 	selectedId: () => string | null;
 	selectedNode: () => PlanNode | undefined;
+	/** How many are chosen on the chart. The fields of the panel are those of one of them, `selectedNode`. */
+	selectedCount?: () => number;
 	selectedLinks: () => BuiltUnit[];
 	builtUnits: () => BuiltUnit[];
 	groupName: () => string;

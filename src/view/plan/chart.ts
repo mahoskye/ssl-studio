@@ -1138,6 +1138,8 @@ export const KEYS: readonly (readonly [keys: string, what: string])[] = [
 	["Delete", "Delete the selected node or way out"],
 	["G", "Open the step's code"],
 	["+, −, 0", "Zoom in, zoom out, fit; 0 again shows the whole chart"],
+	["Ctrl+A", "Select every node"],
+	["Ctrl+C, Ctrl+X, Ctrl+V", "Copy, cut, paste the selected nodes, also into another plan"],
 	["Ctrl+Z, Ctrl+Y", "Undo, redo"],
 	["Esc", "Cancel, then clear the selection"],
 	["?", "Show or hide this list"],
@@ -1145,6 +1147,6 @@ export const KEYS: readonly (readonly [keys: string, what: string])[] = [
 
 /** Platform-formatted chart key list (renders `Cmd+Z, Cmd+Y` on macOS and `Ctrl+Z, Ctrl+Y` on Linux/Windows; C3-Q1). */
 export function planKeysForPlatform(mac = isMacPlatform()): readonly (readonly [keys: string, what: string])[] {
-	const undoRedo = `${displayKeyForPlatform("ctrl+z", mac)}, ${displayKeyForPlatform("ctrl+y", mac)}`;
-	return KEYS.map(([keys, what]) => (keys === "Ctrl+Z, Ctrl+Y" ? ([undoRedo, what] as const) : ([keys, what] as const)));
+	const shown = (key: string) => (key.startsWith("Ctrl+") ? displayKeyForPlatform(key.toLowerCase(), mac) : key);
+	return KEYS.map(([keys, what]) => [keys.split(", ").map(shown).join(", "), what] as const);
 }

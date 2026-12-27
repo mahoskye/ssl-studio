@@ -139,8 +139,22 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 			let disposed = false;
 			const changeListeners = new Set<() => void>();
 			const disposeListeners = new Set<() => void>();
+			// As Monaco has it: each edit makes a state with a number of its own, and undo and redo come back to that number.
+			let [state, states] = [1, 1];
+			const [done, undone]: { value: string; state: number }[][] = [[], []];
+			const back = (from: { value: string; state: number }[], to: { value: string; state: number }[]) => {
+				const there = from.pop();
+				if (!there) return;
+				to.push({ value, state });
+				[value, state] = [there.value, there.state];
+				version++;
+				for (const cb of [...changeListeners]) cb();
+			};
 			const model = {
 				uri,
+				getAlternativeVersionId: () => state,
+				undo: () => back(done, undone),
+				redo: () => back(undone, done),
 				getLanguageId: () => lang,
 				getValue: () => value,
 				getVersionId: () => version,
@@ -172,6 +186,9 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 					return off + Math.max(0, pos.column - 1);
 				},
 				pushEditOperations(_s: any, edits: { range: any; text: string }[]) {
+					done.push({ value, state });
+					undone.length = 0;
+					state = ++states;
 					for (const ed of edits) {
 						const lines = value.split("\n");
 						const startOff = (() => {
@@ -2324,7 +2341,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 						if (typeof key === "function") key((is) => find(step.children, is));
 						else if (key === "click") heard.click?.(), step.onClick(event);
 						else step.onDblClick(event);
-					} else canvas.onKeyDown({ ...event, key });
+					} else canvas.onKeyDown({ ...event, key: key.replace("ctrl+", ""), ctrlKey: key.startsWith("ctrl+") });
 					flush();
 				}
 				return at()!;
@@ -2383,6 +2400,65 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		} finally {
 			done();
 		}
+	});
+
+	test("[REQ-06] undo and redo choose what the step was made on: one step, several, or an arrow", async () => {
+		const { path, shown, done } = drawnChart();
+		const model = documents.get(path)!.model;
+		const plan = () => JSON.parse(model.getValue());
+		const lineOf = (id: string) => 1 + model.getValue().split("\n").findIndex((line: string) => line.includes(`"id": "${id}"`));
+		const choose = (id: string) => (setState((s) => void (s.cursor = { ...s.cursor, line: lineOf(id) })), flush());
+		const wide = { width: 1200, height: 800 };
+		try {
+			const ids = plan().nodes.map((n: any) => n.id);
+			choose("n2");
+			await shown(wide, "Delete", () => expect(plan().nodes.map((n: any) => n.id)).not.toContain("n2"), "ctrl+z", () => {
+				expect(plan().nodes.map((n: any) => n.id)).toEqual(ids);
+				expect(state.cursor.line).toBe(lineOf("n2"));
+			}, "ctrl+y", "ctrl+z", "Delete", () => expect(plan().nodes.map((n: any) => n.id)).not.toContain("n2"), "ctrl+z");
+			expect(plan().nodes).toHaveLength(ids.length);
+			// Several: all of them are chosen again, so a second Delete takes the same ones.
+			await shown(wide, "ctrl+a", "Delete", () => expect(plan().nodes).toEqual([]), "ctrl+z", () => expect(plan().nodes).toHaveLength(ids.length), "Delete", () => expect(plan().nodes).toEqual([]), "ctrl+z");
+			expect(plan().nodes.map((n: any) => n.id)).toEqual(ids);
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-06] Ctrl+A chooses every step, and Ctrl+X takes the chosen ones to where they are pasted", async () => {
+		const { path, shown, done } = drawnChart();
+		const texts = () => JSON.parse(documents.get(path)!.model.getValue()).nodes.map((n: any) => n.text);
+		const before = texts();
+		try {
+			await shown({ width: 1200, height: 800 }, "ctrl+a", "ctrl+x", () => expect(texts()).toEqual([]), "ctrl+v", () => expect(texts()).toEqual(before));
+			// Nothing is chosen: nothing is cut.
+			setState((s) => void (s.cursor = { ...s.cursor, line: 1 }));
+			await shown({ width: 1200, height: 800 }, "Escape", "ctrl+x", () => expect(texts()).toEqual(before));
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-04] a chart whose nodes are all gone begins again with a start and what was asked for", async () => {
+		const { path, shown, done } = drawnChart();
+		const kinds = () => JSON.parse(documents.get(path)!.model.getValue()).nodes.map((n: any) => n.kind);
+		try {
+			await shown({ width: 1200, height: 800 }, "ctrl+a", "Delete", () => expect(kinds()).toEqual([]), "Enter", () => expect(kinds()).toEqual(["start", "step"]));
+			expect(JSON.parse(documents.get(path)!.model.getValue()).edges).toHaveLength(1);
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-08] several chosen steps go into a stage together, and the panel says that its fields are those of one", async () => {
+		const { addAfter, newPlan, setGroup } = await import("../src/view/plan/model");
+		const plan = newPlan("Levels");
+		const two = addAfter(addAfter(plan, "n1", "step", "Read the gauge").plan, "n3", "step", "Write the level").plan;
+		const staged = setGroup(two, new Set(["n3", "n4"]), "Reading");
+		expect(staged.nodes.map((n) => [n.id, n.group])).toEqual([["n1", undefined], ["n2", undefined], ["n3", "g1"], ["n4", "g1"]]);
+		expect(staged.groups).toEqual([{ id: "g1", name: "Reading" }]);
+		expect(readSrc("src/view/plan/PlanView.tsx")).toContain("if (name && several) apply(setGroup(latest, several, name));");
+		expect(readSrc("src/view/panels/Palette.tsx")).toContain("one of {several()}");
 	});
 
 	test("[REQ-04] a double click on a step's plus adds one step, and the plus takes no press in the step's words", async () => {

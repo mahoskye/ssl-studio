@@ -40,7 +40,7 @@ Observable, testable requirements backed by ADRs `0002`–`0011`, `0013`, `0027`
 | `REQ-03` | ELK chart layout | Open / edit chart | Runs multi-pass ELK (`DOWN`/`RIGHT`), diamond tip ports, `compactRoutes`, `fitRegionBounds`. |
 | `REQ-04` | Direct editing | Ports / drag / drop | Adds step/decision/branch/call, inserts on wire, drags wires, drops shapes & procedures. |
 | `REQ-05` | Manual layout | Drag / nudge / align | Moves nodes/stages (`12px`+guides) & wire segments (`4px`); aligns/distributes & resets. |
-| `REQ-06` | Select & clipboard | Shift-drag / `Ctrl+C` | Supports marquee & multi-select, `Ctrl+C`/`Ctrl+V` steps, `Shift+2` zoom & float bar. |
+| `REQ-06` | Select & clipboard | Shift-drag / `Ctrl+C` | Marquee & multi-select, `Ctrl+A`, `Ctrl+C`/`X`/`V` steps, `Shift+2` zoom & float bar. |
 | `REQ-07` | Canvas nav & keys | Wheel / keys / `?` | Zooms/pans, Fit/Whole (`0`), Minimap, `FAR_UNDER` labels, `Finder`, `Keys`, no `Tab` bind. |
 | `REQ-08` | Stages & doc links | Stage / doc badge | Adds/renames stages (`regionColor`), links/creates step docs, jumps to code & Call Graph. |
 | `REQ-09` | Text & Focus view | Switch to `Text` | Shows structured outline, Focus view, click-branch Test Builder, doc chips & `Ctrl+Z/Y`. |
@@ -165,6 +165,10 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | Click on a step | Moved the chart | The chart stays under the pointer. A step opened for writing is brought into sight. |
 | `2026-12-27` | A box is asked | A save without it | A save, a close and the agent take the words of a step that are still being typed. |
 | `2026-12-27` | One plus, one step | Two, unasked | The plus takes no press in the step's words, and a double click on it adds one step. |
+| `2026-12-27` | Undo keeps choice | The neighbour | Undo and redo choose the steps or the arrow they were made on, as in Blocks. |
+| `2026-12-27` | `Ctrl+A`, `Ctrl+X` | Nothing happened | All nodes are chosen; the chosen ones are cut, to be pasted here or into another plan. |
+| `2026-12-27` | An empty chart | A dead end | What is added to a chart with no nodes comes after a new start. |
+| `2026-12-27` | A stage for several | One of them | All chosen steps go into the stage, and the panel says "one of 3" over the fields of one. |
 
 ---
 | `2026-12-27` | Palette of a chart | Came with each look | Comes when a chart is opened to stay; one click in a list leaves the list where it is. |

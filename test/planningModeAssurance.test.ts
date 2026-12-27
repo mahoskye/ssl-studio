@@ -1457,6 +1457,7 @@ describe("Cycle 3 Adversarial Ratchets — Prototype Keys, Mermaid Injection & P
 		const winKeys = planKeysForPlatform(false);
 		expect(macKeys.some(([k]) => k === "Cmd+Z, Cmd+Y")).toBe(true);
 		expect(macKeys.some(([k]) => /\bCtrl\+/i.test(k))).toBe(false);
+		expect([macKeys, winKeys].map((keys) => keys.some(([k]) => /^(Cmd|Ctrl)\+C, \1\+X, \1\+V$/.test(k)))).toEqual([true, true]);
 		expect(winKeys.some(([k]) => k === "Ctrl+Z, Ctrl+Y")).toBe(true);
 		expect(macKeys.some(([k]) => /\btab\b/i.test(k))).toBe(false);
 		expect(winKeys.some(([k]) => /\btab\b/i.test(k))).toBe(false);
