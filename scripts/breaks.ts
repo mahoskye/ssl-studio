@@ -6,10 +6,11 @@
 //   bun scripts/breaks.ts --task rename   only those of one everyday task (docs/qa/README.md)
 //   bun scripts/breaks.ts --only "ticket" only those that say this of what breaks
 //
-// Works in a copy of the project in the system's temporary folder: a break is never made in the files you work on.
+// Works in copies of the project in the system's temporary folder: a break is never made in the files you work on. As
+// many copies as the machine has processors, four at most, each with one break at a time.
 // Each test is run unbroken first. Exits 1 unless every break is noticed, and 2 when there was nothing to run.
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { breaks, broken, type Break } from "../test/breaks";
 
@@ -45,41 +46,51 @@ if (!chosen.length) {
 	process.exit(2);
 }
 
-const copy = mkdtempSync(join(tmpdir(), "ssl-studio-breaks-"));
-process.on("exit", () => rmSync(copy, { recursive: true, force: true }));
+const copies = mkdtempSync(join(tmpdir(), "ssl-studio-breaks-"));
+process.on("exit", () => rmSync(copies, { recursive: true, force: true }));
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => process.exit(130));
 /** Not git's to hold, and touched by no break: linked to. In a worktree they can be links already, which git then lists. */
 const linked = ["node_modules", "vendor", ".hutch", "dist"];
-for (const path of new Set(git("ls-files", "-co", "-z", "--exclude-standard"))) {
-	if (linked.includes(path) || !existsSync(join(root, path))) continue;
-	mkdirSync(dirname(join(copy, path)), { recursive: true });
-	cpSync(join(root, path), join(copy, path));
-}
+const files = [...new Set(git("ls-files", "-co", "-z", "--exclude-standard"))].filter((path) => !linked.includes(path));
 // Put there by scripts/assets.ts; the grammar's tests read it.
-const wasm = join("src", "view", "public", "onig.wasm");
-if (existsSync(join(root, wasm))) cpSync(join(root, wasm), join(copy, wasm));
-for (const path of linked) if (existsSync(join(root, path))) symlinkSync(join(root, path), join(copy, path), "junction");
+files.push(join("src", "view", "public", "onig.wasm"));
+function newCopy(name: string): string {
+	const copy = join(copies, name);
+	for (const path of files) {
+		if (!existsSync(join(root, path))) continue;
+		mkdirSync(dirname(join(copy, path)), { recursive: true });
+		cpSync(join(root, path), join(copy, path));
+	}
+	for (const path of linked) if (existsSync(join(root, path))) symlinkSync(join(root, path), join(copy, path), "junction");
+	return copy;
+}
 
 type Outcome = { failed: boolean; passed: number; skipped: boolean; ended: boolean };
-function run(test: string, name: string): Outcome {
+async function run(copy: string, test: string, name: string): Promise<Outcome> {
 	const pattern = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	const run = Bun.spawnSync([process.execPath, "test", test, "-t", pattern], { cwd: copy, stdout: "pipe", stderr: "pipe", timeout: LONGEST });
-	const said = `${run.stdout}${run.stderr}`;
+	const run = Bun.spawn([process.execPath, "test", test, "-t", pattern], { cwd: copy, stdout: "pipe", stderr: "pipe" });
+	let ended = true;
+	const stop = setTimeout(() => {
+		ended = false;
+		run.kill("SIGKILL");
+	}, LONGEST);
+	const said = (await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited])).slice(0, 2).join("");
+	clearTimeout(stop);
 	return {
 		// The test itself has to fail. Code that no longer loads fails every test there is, and shows nothing of this one.
 		failed: said.split("\n").some((line) => line.startsWith("(fail)") && line.includes(name)),
 		passed: Number(/^\s*(\d+) pass$/m.exec(said)?.[1] ?? 0),
 		skipped: /^\s*[1-9]\d* skip$/m.test(said),
-		ended: run.exitedDueToTimeout !== true,
+		ended,
 	};
 }
 
-const unbroken = new Map<string, Outcome>();
+const unbroken = new Map<string, Promise<Outcome>>();
 const missed: string[] = [];
-for (const each of chosen) {
+async function tryOut(each: Break, copy: string) {
 	const key = `${each.test}\0${each.name}`;
-	if (!unbroken.has(key)) unbroken.set(key, run(each.test, each.name));
-	const before = unbroken.get(key)!;
+	if (!unbroken.has(key)) unbroken.set(key, run(copy, each.test, each.name));
+	const before = await unbroken.get(key)!;
 	let why = "";
 	if (before.skipped) why = "the test is skipped here";
 	else if (before.failed || !before.passed) why = "the test does not pass as the code is";
@@ -87,7 +98,7 @@ for (const each of chosen) {
 		const path = join(copy, each.file);
 		const whole = readFileSync(path, "utf8");
 		writeFileSync(path, broken(whole, each));
-		const after = run(each.test, each.name);
+		const after = await run(copy, each.test, each.name);
 		writeFileSync(path, whole);
 		if (!after.ended) why = "the test never ended";
 		else if (!after.failed) why = after.passed ? "the test still passes" : "the code no longer loads, which shows nothing";
@@ -95,5 +106,12 @@ for (const each of chosen) {
 	if (why) missed.push(`${each.what}: ${why} (${each.test}, “${each.name}”)`);
 	console.log(`${why ? "MISSED " : "noticed"}  ${each.task.padEnd(12)} ${each.what}${why ? `  <- ${why}` : ""}`);
 }
+const waiting = [...chosen];
+await Promise.all(
+	Array.from({ length: Math.min(4, availableParallelism(), chosen.length) }, async (_, at) => {
+		const copy = newCopy(String(at));
+		for (let each = waiting.shift(); each; each = waiting.shift()) await tryOut(each, copy);
+	}),
+);
 console.log(`\n${chosen.length - missed.length} of ${chosen.length} breaks noticed.`);
 if (missed.length) process.exit(1);
