@@ -168,6 +168,20 @@ describe("an agent that is done and goes on asking", () => {
 		for (let i = 0; i < 7; i++) expect(call(other(i), { text: `${i}` }).failed).toBeUndefined();
 		expect(ended).toEqual([]);
 	});
+	test("one that looks and looks and never begins is told so, with the answer, and again after as many more", () => {
+		const { ended, call } = turn();
+		const told = Array.from({ length: 81 }, (_, i) => call(other(i), { text: `${i}` }).text);
+		expect(told[38]).toBe("38");
+		expect(told[39]).toStartWith("39\n\n(You have looked up 40 things in this turn and changed nothing.");
+		expect(told[40]).toBe("40");
+		expect(told[79]).toStartWith("79\n\n(You have looked up 80 things");
+		expect(told.filter((text) => text.includes("changed nothing"))).toHaveLength(2);
+		expect(ended).toEqual([]);
+		// Not so once it has begun.
+		const begun = turn();
+		begun.call(edit, { text: "Changed." });
+		for (let i = 0; i < 45; i++) expect(begun.call(other(i), { text: `${i}` }).text).toBe(`${i}`);
+	});
 	test("one that is done and looks at one new thing after another is asked to answer too", () => {
 		const { call } = turn();
 		call(edit, { text: "Changed." });

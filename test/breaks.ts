@@ -10289,6 +10289,28 @@ export const breaks: readonly Break[] = [
 		test: "test/terminalPanel.test.ts",
 		name: "shouldTerminalAllowShellCommand allows only shell-escape commands while preserving shell control keys",
 	},
+	{
+		task: "agent",
+		what: "An agent that only looks things up is never told that it has changed nothing",
+		spec: "agent-integration-and-tidy",
+		id: "REQ-21",
+		file: "src/view/agent/listener.ts",
+		find: "return changed || looks % LOOKED_LONG ? answer :",
+		replace: "return changed || looks ? answer :",
+		test: "test/workingDay.test.ts",
+		name: "one that looks and looks and never begins is told so, with the answer, and again after as many more",
+	},
+	{
+		task: "agent",
+		what: "The agent's search gives a line as often as the word stands in it",
+		spec: "agent-integration-and-tidy",
+		id: "REQ-21",
+		file: "src/view/agent/editorTools.ts",
+		find: "const shown = [...new Set(hits.flatMap(",
+		replace: "const shown = [...Array.from(hits.flatMap(",
+		test: "test/agentTidyViewAssurance.test.ts",
+		name: "[REQ-21] the agent's tools change the text in the editor, say what the change broke, and leave it to be kept or undone",
+	},
 ];
 
 /** A file's text with the break in it. */

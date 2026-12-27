@@ -225,6 +225,8 @@ Append-only chronological log of changes from the initial brownfield spec.
 
 ---
 | `2026-12-27` | Typed beside agent | Counted as its own | Lines typed beside the agent's are neither counted as its change nor taken by Undo (ADR 0106). |
+| `2026-12-27` | Looks and no change | Nothing was said | Every 40 looks before its first change the agent is told to begin with what it knows. No limit. |
+| `2026-12-27` | Search of the agent | A line per hit | A line that has the word more than once is given once. |
 
 ## 6. Verification & Traceability
 

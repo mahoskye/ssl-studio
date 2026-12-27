@@ -337,10 +337,11 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 		const [{ hits, timedOut }, files] = await Promise.all([backend.searchScan(sought, {}, unsaved), filesOfProject()]);
 		// A file is looked for by its name as well: told that nothing has it, a model doubts the file it has just made.
 		const named = files.filter((rel) => rel.toLowerCase().includes(sought.replace(/\\/g, "/").toLowerCase()));
-		const shown = hits.flatMap((hit) => {
+		// A line that has it more than once is one line of the answer: a row of test data came twice and three times.
+		const shown = [...new Set(hits.flatMap((hit) => {
 			const file = fileNamed(hit.path);
 			return typeof file === "string" ? [] : [`${file.rel}:${hit.line}: ${hit.text.trim().slice(0, 200)}`];
-		});
+		}))];
 		editorStep(`Looked for “${sought.slice(0, 60)}”: ${shown.length} ${shown.length === 1 ? "line" : "lines"}`, "search");
 		return { text: [...(named.length ? [`Files with that name: ${named.slice(0, MAX_NAMED).join(", ")}${named.length > MAX_NAMED ? ` and ${named.length - MAX_NAMED} more` : ""}`] : []), ...(shown.length ? shown.slice(0, MAX_HITS) : [named.length ? "No file has it in its text." : "Nothing in the project has it. If it is a part of SSL itself, look it up with editor_reference."]), ...(shown.length > MAX_HITS ? [`and ${shown.length - MAX_HITS} more lines`] : []), ...(timedOut ? ["The search ran out of time: there may be more."] : [])].join("\n") };
 	}

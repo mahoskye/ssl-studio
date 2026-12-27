@@ -3135,7 +3135,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			}
 			if (method === "trash") return (strictBackend.push(String(args[0])), void files.delete(canonical(String(args[0]))));
 			if (method === "files") return [...files.keys()];
-			if (method === "searchScan") return { hits: [{ path: at("src/One.ssl"), line: 3, column: 1, length: 1, text: "y := 2;" }, { path: at(".env"), line: 1, column: 1, length: 1, text: "SECRET=1" }], timedOut: false };
+			if (method === "searchScan") return { hits: [{ path: at("src/One.ssl"), line: 3, column: 1, length: 1, text: "y := 2;" }, { path: at("src/One.ssl"), line: 3, column: 4, length: 1, text: "y := 2;" }, { path: at(".env"), line: 1, column: 1, length: 1, text: "SECRET=1" }], timedOut: false };
 			return null;
 		};
 		const edit = (old_text: string, new_text: string, path = "src/One.ssl") => runEditorTool({ name: "edit", args: { path, old_text, new_text } });
@@ -3146,6 +3146,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect((await runEditorTool({ name: "read", args: { path: "src/One.ssl", from: 2, to: 3 } })).text).toBe("2\t\tOld();\n3\ty := 2;");
 			// What the agent may not see it is not shown, whichever way it asks.
 			for (const path of [".env", "../other/File.ssl", "/etc/passwd"]) expect((await runEditorTool({ name: "read", args: { path } })).failed).toBe(true);
+			// A line that has it twice is given once.
 			expect((await runEditorTool({ name: "search", args: { text: "=" } })).text).toBe("src/One.ssl:3: y := 2;");
 			// A file is found by its name as well, and one it may not see is not named.
 			expect((await runEditorTool({ name: "search", args: { text: "one.ssl" } })).text).toContain("Files with that name: src/One.ssl");
