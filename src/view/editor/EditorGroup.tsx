@@ -6,15 +6,16 @@ import { canFormatNonSsl, fixedSqlDialectFor, SQL_DIALECTS, sqlDialectInfo } fro
 import { createMiddleCloseTracker } from "../../shared/middleClickGuard";
 import { bringFindBarBack } from "./findBar";
 import { continueLists } from "./markdownKeys";
-import { emitSplitScrollSync, liveEditorAt, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor } from "./liveBridge";
-import { MarkdownLiveEditor } from "./MarkdownLiveEditor";
+import { listsWhileTyping } from "./markdownLinks";
+import { emitSplitScrollSync, liveEditorAt, placeInSource, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor } from "./liveBridge";
+import { keyboardToReader, MarkdownLiveEditor } from "./MarkdownLiveEditor";
 import { Icon } from "../Icon";
 import { RegionBoundary } from "../RegionBoundary";
 import { tabShown } from "../recentTabs";
 import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
+import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, mention, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tableTextMode, takePlaceInHalf, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
 import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
@@ -39,7 +40,7 @@ import { tabLabels } from "./tabs";
 import { Menu, type MenuItem } from "../Menu";
 import { shellKeysLabel } from "../keys";
 import { linksTo } from "../linksTo";
-import { docs, isMarkdown, isTable } from "../project";
+import { docs, isMarkdown, isTable, wrapsLines } from "../project";
 import { DOC_FOLDERS, isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import { docsGoverningFile, ticketForFile } from "../../shared/workContext";
 import { TableView } from "./TableView";
@@ -58,39 +59,29 @@ import { size as scriptSize } from "../StatusBar";
 import { getPath, SERVER_DEFAULTS } from "../../shared/styleProfile";
 import { level, RULER_MARGIN, rulerColumns } from "../../shared/houseStyle";
 import { noteCursor } from "../navigation";
+import { forgetPlaces, placesByTab, whileShown } from "./places";
+import type { FilePlace } from "./sessionTabs";
 
 /** Under a view that failed (RegionBoundary): what still works, since the tab strip above it does. */
 const VIEW_FAILED_HINT = "The file is still open: another view of it, or closing its tab, works as before.";
 
 /**
- * Where the cursor and the scroll were in each file a group showed, by the group's place in the row and the file's
- * path. By place, since the groups are made again each time a review or a comparison closes, and are the same
- * groups to the user.
+ * Where the cursor and the scroll were in each file a group showed. By the group's place in the row, since the groups are
+ * made again each time a review or a comparison closes, and are the same groups to the user.
  */
-const viewStates = new Map<string, monaco.editor.ICodeEditorViewState | null>();
-/** The same by the file alone, as it was last left in any group: what a tab moved to another group opens with. */
-const lastViews = new Map<string, monaco.editor.ICodeEditorViewState | null>();
+const codePlaces = placesByTab<monaco.editor.ICodeEditorViewState | null>();
 /** Most recently active Markdown tab path (used by code-citation commands to compute relative paths cleanly). */
 const [lastMarkdownPath, setLastMarkdownPath] = createSignal<string | null>(null);
 export const lastActiveMarkdownPath = () => lastMarkdownPath();
 
-/** Clears saved Monaco editor view states: all entries (workspace switch), one tab in one group, or all entries for a closed file. */
+/** Lets go of where one was: in all files (another folder), in one tab of one group, or in a file that was closed. */
 export function clearEditorViewStates(path?: string, groupIndex?: number) {
+	forgetPlaces(path || undefined, groupIndex);
 	if (!path) {
-		viewStates.clear();
-		lastViews.clear();
 		setLastMarkdownPath(null);
 		return;
 	}
-	if (groupIndex !== undefined) {
-		viewStates.delete(`${groupIndex}:${path}`);
-		return;
-	}
-	for (const key of [...viewStates.keys()]) {
-		const sep = key.indexOf(":");
-		if (sep >= 0 && key.slice(sep + 1) === path) viewStates.delete(key);
-	}
-	lastViews.delete(path);
+	if (groupIndex !== undefined) return;
 	const lastMd = lastMarkdownPath();
 	if (lastMd && canonical(path) === canonical(lastMd)) {
 		setLastMarkdownPath(null);
@@ -217,7 +208,7 @@ export async function pickSqlDialectFor(
 	const found = SQL_DIALECTS.find((d) => d.label === picked);
 	if (!found || found.id === activeId) return false;
 	if (await applySqlDialectForPath(found.id, targetPath)) {
-		notify(`SQL formatting dialect set to ${found.label}.`);
+		mention(`SQL formatting dialect set to ${found.label}.`);
 		return true;
 	}
 	return false;
@@ -399,15 +390,8 @@ export function EditorGroup(props: { index: number }) {
 
 	function saveSourceAnchor(path: string) {
 		if (disposed || !state.groups[props.index] || !editor || shown !== path) return;
-		const pos = editor.getPosition();
-		const visible = editor.getVisibleRanges();
-		const topLine = visible[0]?.startLineNumber ?? lastSourceTopLine ?? pos?.lineNumber ?? 1;
 		lastSavedSourceAnchorAt = Date.now();
-		saveMarkdownSyncAnchor(props.index, path, {
-			line: pos?.lineNumber ?? 1,
-			column: pos?.column ?? 1,
-			topLine,
-		});
+		saveMarkdownSyncAnchor(props.index, path, placeInSource(editor, lastSourceTopLine));
 	}
 
 	function applySourceAnchor(path: string): boolean {
@@ -424,6 +408,17 @@ export function EditorGroup(props: { index: number }) {
 			const top = Math.min(anchor.topLine, model.getLineCount());
 			lastSourceTopLine = top;
 			editor.revealLineNearTop(top, monaco.editor.ScrollType.Immediate);
+			// A drawn block is one line for the top of the page, however long: the cursor in it was far below. The lines are
+			// wrapped only by the next frame, and are more then.
+			if (anchor.seen) {
+				const seen = () => editor?.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Immediate);
+				seen();
+				cancelAnchorRaf();
+				anchorRaf = requestAnimationFrame(() => {
+					anchorRaf = undefined;
+					if (!disposed && shown === path && editor?.getPosition()?.lineNumber === line) seen();
+				});
+			}
 		} else {
 			editor.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Immediate);
 		}
@@ -574,6 +569,7 @@ export function EditorGroup(props: { index: number }) {
 		// The code's own face, read before any custom font overrides.
 		codeFont = editor.getOption(monaco.editor.EditorOption.fontFamily);
 		const listKeys = continueLists(editor);
+		const lists = listsWhileTyping(editor);
 		// "Toggle comment" as a script needs it, under the editor's own commands and keys.
 		const commentCommands = installCommentCommands(editor);
 		// A new line, and a statement as it is ended, indented as the formatter indents them.
@@ -592,9 +588,8 @@ export function EditorGroup(props: { index: number }) {
 		});
 		/** Where the file is now, for the next time the folder is opened. Not while the editor goes from one file to another. */
 		const notePlace = () => {
-			const at = editor.getPosition();
-			if (!shown || !at || !isMonacoVisible() || editor.getModel() !== documents.get(shown)?.model) return;
-			rememberPlace(shown, { line: at.lineNumber, column: at.column, top: editor.getVisibleRanges()[0]?.startLineNumber ?? 1 });
+			const place = placeNow();
+			if (place) rememberPlace(shown!, place);
 		};
 		editor.onDidScrollChange((e) => {
 			if (!e.scrollTopChanged) return;
@@ -619,7 +614,8 @@ export function EditorGroup(props: { index: number }) {
 			lastSourceTopLine = editor.getVisibleRanges()[0]?.startLineNumber ?? 1;
 			// A file taken up with the cursor where the editor already had it moves no cursor: without this the status bar
 			// would go on saying the last file's line.
-			const at = editor.getPosition();
+			// Not while the document's own view is what is shown: that one says where its cursor is.
+			const at = untrack(showLive) ? null : editor.getPosition();
 			if (at && state.activeGroup === props.index)
 				setState((s) => {
 					s.cursor = { line: at.lineNumber, column: at.column };
@@ -631,9 +627,11 @@ export function EditorGroup(props: { index: number }) {
 			// store's `activeGroup` (set on focus, just above) still reads as the old group until the next flush. The
 			// keyboard being here says the same thing sooner, so that first click is a place to go back to as well.
 			if (state.activeGroup !== props.index && !editor.hasTextFocus()) return;
-			setState((s) => {
-				s.cursor = { line: e.position.lineNumber, column: e.position.column };
-			});
+			// While the live view is what is shown, that one says where its cursor is.
+			if (!untrack(showLive))
+				setState((s) => {
+					s.cursor = { line: e.position.lineNumber, column: e.position.column };
+				});
 			// Where the cursor comes to rest is somewhere to go back to. Not where the editor puts it as it takes a file
 			// up or puts it back as it was, and not while Monaco is hidden behind Blocks/Markdown/Plan/Table views.
 			if (shown && isMonacoVisible() && e.source !== "model" && e.source !== "restoreState")
@@ -652,7 +650,7 @@ export function EditorGroup(props: { index: number }) {
 					if (disposed || state.activeGroup !== props.index || !showLive()) return;
 					const deferred = liveEditorAt(props.index);
 					if (deferred) deferred.focus();
-					else section?.querySelector<HTMLElement>(".cm-content")?.focus();
+					else keyboardToReader(section?.querySelector<HTMLElement>(".cm-md-host"));
 				});
 				return;
 			}
@@ -667,6 +665,7 @@ export function EditorGroup(props: { index: number }) {
 			stop();
 			stopFocus();
 			listKeys.dispose();
+			lists.dispose();
 			commentCommands.dispose();
 			formatterIndent.dispose();
 			undoStops.dispose();
@@ -683,14 +682,16 @@ export function EditorGroup(props: { index: number }) {
 	function keepView(path: string) {
 		const model = editor?.getModel();
 		if (!model || model.isDisposed()) return;
-		const view = editor.saveViewState();
-		viewStates.set(`${props.index}:${path}`, view);
-		lastViews.set(path, view);
+		codePlaces.keep(path, props.index, editor.saveViewState());
+	}
+	/** The line and the column of the cursor, and the line at the top of the page. */
+	function placeNow(): FilePlace | undefined {
+		const at = editor?.getPosition();
+		if (disposed || !shown || !at || !untrack(isMonacoVisible) || editor.getModel() !== documents.get(shown)?.model) return undefined;
+		return { line: at.lineNumber, column: at.column, top: editor.getVisibleRanges()[0]?.startLineNumber ?? 1 };
 	}
 	// A tab about to leave for another group: where it was is kept now, since the group it goes to may ask first.
-	const leaving = (index: number, path: string) => !disposed && index === props.index && path === shown && editor && keepView(path);
-	tabLeaving.add(leaving);
-	onCleanup(() => tabLeaving.delete(leaving));
+	onCleanup(whileShown(() => shown, () => props.index, () => !disposed && shown && keepView(shown), placeNow));
 
 	function reveal(path: string): ReturnType<typeof takeReveal> {
 		const r = takeReveal(path);
@@ -726,7 +727,7 @@ export function EditorGroup(props: { index: number }) {
 				fontSize: s.fontSize,
 				codeFontSetting: s.codeFont,
 				minimapEnabled: minimap(),
-				wordWrap: s.wordWrap,
+				wordWrap: wrapsLines(active(), s.wordWrap),
 				inlayHints: s.inlayHints,
 				indentOnType: Boolean(s.indentOnType),
 				ctrlClickAddsCursor: s.ctrlClickAddsCursor,
@@ -753,6 +754,11 @@ export function EditorGroup(props: { index: number }) {
 				renderLineHighlight: "line",
 				guides: { indentation: true },
 				wordBasedSuggestions: "matchingDocuments",
+				// A name typed in full is written: Enter after it begins the next line.
+				acceptSuggestionOnEnter: "smart",
+				// No list of words while prose is written, as in VS Code: Enter took one in place of what was typed. Links,
+				// tags and languages come with the signs they begin with.
+				quickSuggestions: isMarkdown(path) ? false : { other: true, comments: false, strings: false },
 				stickyScroll: { enabled: true },
 				wrappingStrategy: "simple",
 				padding: { top: 0, bottom: 0 },
@@ -775,11 +781,12 @@ export function EditorGroup(props: { index: number }) {
 				shown = doc ? path : null;
 				if (doc && monacoShown) bringFindBarBack(ed);
 				if (doc) {
-					const view = viewStates.get(`${index}:${path}`) ?? lastViews.get(path!);
+					const half = takePlaceInHalf(path!, index);
+					const view = half ? undefined : codePlaces.of(path!, index);
 					if (view) ed.restoreViewState(view);
 					else if (monacoShown) {
 						// The first time since the folder was opened: where it was left the last time.
-						const place = rememberedPlace(path!);
+						const place = half ?? rememberedPlace(path!);
 						if (place) {
 							const lines = doc.model.getLineCount();
 							const line = Math.min(place.line, lines);
@@ -847,15 +854,16 @@ export function EditorGroup(props: { index: number }) {
 	createEffect(
 		() => {
 			const path = active();
-			// Where it stands in the row matters too: a tab that is pinned moves to the front.
+			// Where it stands in the row matters too: a tab that is pinned moves to the front, and one that gets a lock is wider
+			// and moves those behind it along.
 			const at = path ? groupTabs().indexOf(path) : -1;
-			return { path, at };
+			return { path, at, locks: groupTabs().filter((each) => isPathReadOnly(each)).length };
 		},
 		({ path, at }) => {
 			if (path && at >= 0) queueMicrotask(() => tabs.get(path)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
 		},
 	);
-	const labels = () => tabLabels(groupTabs(), state.workspace);
+	const labels = createMemo(() => tabLabels(groupTabs(), state.workspace));
 	const activate = (path: string, focus = false) => {
 		if (focus) {
 			frontTab(path, props.index);
@@ -968,6 +976,18 @@ export function EditorGroup(props: { index: number }) {
 		bands[(bands.indexOf(document.activeElement as HTMLElement) + (e.key === "ArrowDown" ? 1 : -1) + bands.length) % bands.length]?.focus();
 	};
 	let section!: HTMLElement;
+	/**
+	 * The pane with the keyboard is the one the window's commands are for. A press brings it there, but not a press on a
+	 * box to tick or a button that leaves the keyboard where it is: Ctrl+S saved this file then, not the one written in.
+	 */
+	const takeOver = () =>
+		setState((s) => {
+			s.activeGroup = props.index;
+		});
+	const inAnotherPane = () => {
+		const pane = document.activeElement?.closest("section.group");
+		return Boolean(pane && pane !== section);
+	};
 	/** Where the dragged tab would land in this group if it were let go over `before`. */
 	const markDrop = (index: number, before: string | null) => {
 		if (!dragged) return;
@@ -1180,7 +1200,13 @@ export function EditorGroup(props: { index: number }) {
 
 	return (
 		<section
-			ref={section}
+			ref={(el) => {
+				section = el;
+				el.addEventListener("focusin", takeOver);
+				// Heard before what is pressed hears it: a table's cell and a callout keep the press to themselves.
+				el.addEventListener("mousedown", () => !inAnotherPane() && takeOver(), true);
+			}}
+			onMouseDown={(e) => !e.defaultPrevented && takeOver()}
 			class={[
 				"group",
 				{
@@ -1189,11 +1215,6 @@ export function EditorGroup(props: { index: number }) {
 					"first-tab-active": Boolean(groupTabs().length && groupTabs()[0] === active()),
 				},
 			]}
-			onMouseDown={() =>
-				setState((s) => {
-					s.activeGroup = props.index;
-				})
-			}
 		>
 			<Show when={groupTabs().length > 0}>
 				<div class="tabs-row">

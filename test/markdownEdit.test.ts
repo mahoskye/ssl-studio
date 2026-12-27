@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { linesWithoutTasks } from "../src/shared/markdownBlocks";
 import {
 	blockquoteEnter,
 	buildCalloutBlock,
@@ -10,52 +11,17 @@ import {
 	pasteUrlOverSelection,
 	serializeCalloutBlock,
 	smartListBackspace,
+	indentLines,
 	smartListIndent,
 	toggleCheckboxLine,
+	calloutPlaces,
 	toggleCheckboxLines,
-	toggleInlineWrap,
+	lineChange,
+	type UndoChange,
+	type UndoStep,
+	writeUndoStep,
 	withImageWidth,
 } from "../src/shared/markdownEdit";
-
-const apply = (text: string, edit: ReturnType<typeof toggleInlineWrap>) => ({
-	text: text.slice(0, edit.changeFrom) + edit.insert + text.slice(edit.changeTo),
-	sel: [edit.selFrom, edit.selTo] as [number, number],
-});
-
-describe("Obsidian inline wrap toggling", () => {
-	test("wraps and unwraps selected text cleanly for bold, italic, code, strike, highlight", () => {
-		const wrapped = apply("hello world", toggleInlineWrap("hello world", 6, 11, "**"));
-		expect(wrapped).toEqual({ text: "hello **world**", sel: [8, 13] });
-		const unwrapped = apply(wrapped.text, toggleInlineWrap(wrapped.text, 8, 13, "**"));
-		expect(unwrapped).toEqual({ text: "hello world", sel: [6, 11] });
-		// Unwraps when markers themselves are included in the selection.
-		const unwrappedIncl = apply(wrapped.text, toggleInlineWrap(wrapped.text, 6, 15, "**"));
-		expect(unwrappedIncl).toEqual({ text: "hello world", sel: [6, 11] });
-		// Highlight ==text== and inline `code`.
-		expect(apply("key fact", toggleInlineWrap("key fact", 0, 8, "==")).text).toBe("==key fact==");
-		expect(apply("run foo", toggleInlineWrap("run foo", 4, 7, "`")).text).toBe("run `foo`");
-	});
-
-	test("keeps outer spaces outside markers", () => {
-		expect(apply("hello world ", toggleInlineWrap("hello world ", 5, 12, "**"))).toEqual({
-			text: "hello **world** ",
-			sel: [8, 13],
-		});
-	});
-
-	test("toggles the word under a collapsed cursor, or inserts empty markers on blank space", () => {
-		const boldWord = apply("hello world", toggleInlineWrap("hello world", 8, 8, "**"));
-		expect(boldWord).toEqual({ text: "hello **world**", sel: [10, 10] });
-		const unboldWord = apply(boldWord.text, toggleInlineWrap(boldWord.text, 10, 10, "**"));
-		expect(unboldWord).toEqual({ text: "hello world", sel: [8, 8] });
-		expect(apply("hello ", toggleInlineWrap("hello ", 6, 6, "**"))).toEqual({ text: "hello ****", sel: [8, 8] });
-	});
-
-	test("italic * inside bold **word** wraps as ***word*** instead of breaking bold", () => {
-		const res = apply("**word**", toggleInlineWrap("**word**", 2, 6, "*"));
-		expect(res.text).toBe("***word***");
-	});
-});
 
 describe("Obsidian checkbox cycling (Ctrl+L)", () => {
 	test("cycles plain text -> unchecked -> checked -> unchecked and converts bullets", () => {
@@ -78,6 +44,127 @@ describe("Obsidian checkbox cycling (Ctrl+L)", () => {
 	});
 });
 
+describe("a whole document made into tasks", () => {
+	const page = ["---", "ticket: A-1", "related: []", "---", "", "# A-1", "", "one", "", "```ssl", "x := 1;", "```", "", "| a | b |", "| --- | --- |", "| 1 | 2 |", "", "---", "", "> two", "- three"].join("\n");
+	test("its properties, code, tables and rules stay what they are", () => {
+		const lines = page.split("\n");
+		const without = linesWithoutTasks(page);
+		const after = toggleCheckboxLines(lines, (at) => without(at + 1));
+		expect(after.filter((line, i) => line !== lines[i])).toEqual(["- [ ] one", "> - [ ] two", "- [ ] three"]);
+		// Once more, and the tasks are ticked, nothing else.
+		expect(toggleCheckboxLines(after, (at) => without(at + 1)).filter((line, i) => line !== after[i])).toEqual(["- [x] one", "> - [x] two", "- [x] three"]);
+	});
+	test("the first line of a table that is only begun stays too", () => {
+		const without = linesWithoutTasks("words\n| Part | What |\n");
+		expect([1, 2].map(without)).toEqual([false, true]);
+	});
+	test("one line of them alone stays too, and a line that is only words is none of them", () => {
+		const without = linesWithoutTasks(page);
+		expect(toggleCheckboxLines(["ticket: A-1"], () => without(2))).toEqual(["ticket: A-1"]);
+		expect([1, 2, 4, 8, 10, 11, 12, 14, 16, 20].map(without)).toEqual([true, true, true, false, true, true, true, true, true, false]);
+	});
+});
+
+describe("what is no task in a document", () => {
+	const made = (page: string) => {
+		const lines = page.split("\n");
+		const without = linesWithoutTasks(page);
+		return toggleCheckboxLines(lines, (at) => without(at + 1)).filter((line, i) => line !== lines[i]);
+	};
+	test("a callout keeps its first line, and code in a quote or an item stays code", () => {
+		expect(made("> [!note] Title\n> words\n>\n> ```ssl\n> x := 1;\n>\n> ```\n\n- item\n  ```\n  y\n  ```\nlast")).toEqual(["> - [ ] words", "- [ ] item", "- [ ] last"]);
+	});
+	test("a table without bars at its ends, formulas, comments, underlines and definitions stay what they are", () => {
+		expect(made("a | b\n--- | ---\n1 | 2\n\nthis | that\n\n$$\nx = y\n$$\n$$z$$\n")).toEqual(["- [ ] this | that"]);
+		expect(made("Title\n=====\n\nSub\n--\n\n<!-- catalog\nmore -->\nwords <!-- why -->\n[1]: https://example.com\n[^2]: a note\n[x] y")).toEqual(["- [ ] Title", "- [ ] Sub", "- [ ] words <!-- why -->", "- [ ] [x] y"]);
+	});
+	test("code, quotes and callouts stay in an item of an item, and in one that is indented by four", () => {
+		expect(made("- one\n  - two\n\n    ```sql\n    select 1 from dual\n    ```\n    - ```js\n      1\n      ```\nlast")).toEqual(["- [ ] one", "  - [ ] two", "last"].map((line) => (line === "last" ? "- [ ] last" : line)));
+		expect(made("1.  one\n\n    > [!note] Title\n    > words\n    >\n    > ```sql\n    > select 1\n    > ```\n\n    | a | b |\n    | - | - |\n    | 1 | 2 |")).toEqual(["1.  [ ] one", "    > - [ ] words"]);
+		expect(made("- > [!note] Title\n  > words")).toEqual(["  > - [ ] words"]);
+	});
+	test("a comment that code names opens none, one that nobody ends is words, and many lines with a bar take no time", () => {
+		expect(made("> ```html\n> <!-- x\n> ```\n\nTell the lab\n\n<!-- real -->\n\nCall them")).toEqual(["- [ ] Tell the lab", "- [ ] Call them"]);
+		expect(made("one\n\n<!-- begun\n\ntwo\n")).toEqual(["- [ ] one", "- [ ] <!-- begun", "- [ ] two"]);
+		const began = performance.now();
+		expect(made(Array.from({ length: 8000 }, (_, i) => `${i} this | that`).join("\n"))).toHaveLength(8000);
+		expect(performance.now() - began).toBeLessThan(2000);
+	});
+	test("code that begins on an item's own line ends where it ends, in a quote as well", () => {
+		expect(made("1. ```ssl\n   x := 1;\n   ```\n2. Run it\n\n- Tell the lab\n\nCall them")).toEqual(["2. [ ] Run it", "- [ ] Tell the lab", "- [ ] Call them"]);
+		expect(made("> 1. ```ssl\n>    x := 1;\n>    ```\n> 2. Run it\n\nCall them")).toEqual(["> 2. [ ] Run it", "- [ ] Call them"]);
+		expect(made("> > [!tip] Within\n> > words\n> > | a | b |\n> > | - | - |\n> after | that")).toEqual(["> > - [ ] words", "> - [ ] after | that"]);
+	});
+	test("a comment that is only named in code is none, and a name in brackets defines no link", () => {
+		expect(made("Begin with `<!--` here\none\nEnd with `-->` there")).toEqual(["- [ ] Begin with `<!--` here", "- [ ] one", "- [ ] End with `-->` there"]);
+		expect(made('[Ann]: check the limits\n[a]: <b c> "Title"\n[b]: https://example.com (why)')).toEqual(["- [ ] [Ann]: check the limits"]);
+	});
+	test("an empty line under the properties is no part of them", () => {
+		expect(["---\na: 1\n---\n\nwords", "```\nx\n```\n\nwords"].map((page) => linesWithoutTasks(page)(4))).toEqual([false, false]);
+	});
+});
+
+describe("the places of a callout's words", () => {
+	test("each place in the document has one in the box of the title or of the text, and back", () => {
+		const lines = ["> [!tip]- When [due] ", "> due one", ">", ">  two"];
+		const text = lines.join("\n");
+		const places = calloutPlaces(lines);
+		expect(["When", "]- ", "due]", "due one", "one"].map((words) => places.at(text.indexOf(words)))).toEqual([{ body: false, at: 0 }, { body: false, at: 0 }, { body: false, at: 6 }, { body: true, at: 0 }, { body: true, at: 4 }]);
+		expect(places.at(text.indexOf("two"))).toEqual({ body: true, at: 10 });
+		for (const words of ["due one", "one", "two"]) expect(places.from(true, places.at(text.indexOf(words)).at)).toBe(text.indexOf(words));
+		expect(places.from(false, 6)).toBe(text.indexOf("due]"));
+		expect(places.from(true, 99)).toBe(text.length);
+	});
+	test("one within an item of a list has the item's indent before it", () => {
+		const places = calloutPlaces(["- > [!note] Title", "  > words"], "  ");
+		expect(places.at("- > [!note] Title\n  > ".length)).toEqual({ body: true, at: 0 });
+		expect(calloutPlaces(["> [!note]"]).from(false, 4)).toBe(9);
+	});
+});
+
+test("what of a text is another is never half an emoji", () => {
+	const [smile, grin, pin] = ["\u{1F600}", "\u{1F601}", "\u{1D600}"];
+	for (const [before, after] of [[`a ${smile} b`, `a ${grin} b`], [`${smile}`, `${pin}`], [`${smile}${smile}`, `${smile}`], [smile, ""], ["", grin], ["one", "one"]] as const) {
+		const { from, to, insert } = lineChange(before, after);
+		expect(before.slice(0, from) + insert + before.slice(to)).toBe(after);
+		expect([before.slice(0, from), before.slice(from, to), insert].every((part) => part.isWellFormed())).toBe(true);
+	}
+});
+
+describe("one step of undo", () => {
+	/** The steps a row of changes makes, told by a model that keeps them as the code editor's does: changes up to a close are one. */
+	const steps = (changes: (UndoChange & { after?: number })[]) => {
+		let [closed, made, now]: [boolean, number, number] = [true, 0, 0];
+		let last: UndoStep | null = null;
+		const model = { pushStackElement: () => void (closed = true), pushEditOperations: () => (closed && made++, (closed = false)) };
+		for (const change of changes) last = writeUndoStep(model, last, change, [], (now += change.after ?? 100));
+		return made;
+	};
+	const type = (from: number, more: Partial<UndoChange & { after: number }> = {}) => ({ kind: "type" as const, from, to: from, at: from + 1, ...more });
+	const del = (to: number, more = {}) => ({ kind: "del" as const, from: to - 1, to, at: to - 1, ...more });
+	test("letters typed one after another are one, and so are those deleted one before another", () => {
+		expect(steps([type(5), type(6), type(7)])).toBe(1);
+		expect(steps([del(9), del(8), del(7)])).toBe(1);
+		expect(steps([type(5), type(6), del(7), del(6)])).toBe(2);
+		// What is typed over words that are chosen is one with what follows.
+		expect(steps([type(5), type(6, { from: 2, at: 3 }), type(3), type(4)])).toBe(2);
+		// A word that is composed replaces what of it stood there.
+		expect(steps([type(5, { composing: true }), type(6, { from: 5, at: 6, composing: true }), type(6, { from: 5, at: 7, composing: true })])).toBe(1);
+	});
+	test("after a while, elsewhere, in another box, or not typed, each is one of its own", () => {
+		expect(steps([type(5), type(6, { after: 450 })])).toBe(2);
+		expect(steps([type(5), type(9)])).toBe(2);
+		const [one, other] = [{}, {}];
+		expect(steps([type(5, { box: one }), type(6, { box: one }), type(7, { box: other }), type(8), type(9)])).toBe(3);
+		expect(steps([type(5), { ...type(6), kind: "other" }, type(7)])).toBe(3);
+	});
+});
+
+const apply = (text: string, edit: ReturnType<typeof insertLinkEdit>) => ({
+	text: text.slice(0, edit.changeFrom) + edit.insert + text.slice(edit.changeTo),
+	sel: [edit.selFrom, edit.selTo] as [number, number],
+});
+
 describe("Links and smart URL paste", () => {
 	test("insertLinkEdit handles selected text, selected URL, and empty cursor", () => {
 		expect(apply("see spec", insertLinkEdit("see spec", 4, 8))).toEqual({ text: "see [spec]()", sel: [11, 11] });
@@ -97,6 +184,31 @@ describe("Links and smart URL paste", () => {
 });
 
 describe("Smart list indent and Backspace", () => {
+	test("in the text of a callout Tab moves the items among the lines that are chosen, or else the lines, and the caret goes along", () => {
+		/** `[` and `]` stand for what is chosen, `|` for a caret. */
+		const moved = (marked: string, direction: "indent" | "outdent") => {
+			const [from, to] = [marked.search(/[[|]/), marked.includes("]") ? marked.indexOf("]") - 1 : marked.indexOf("|")];
+			const now = indentLines(marked.replace(/[[\]|]/g, ""), from, to, direction);
+			if (!now) return null;
+			return now.from === now.to ? `${now.text.slice(0, now.from)}|${now.text.slice(now.from)}` : `${now.text.slice(0, now.from)}[${now.text.slice(now.from, now.to)}]${now.text.slice(now.to)}`;
+		};
+		for (const [before, after] of [
+			["- one\n- tw|o", "- one\n  - tw|o"],
+			["words\n[- one\n- two]\n- three", "words\n  [- one\n  - two]\n- three"],
+			// The lines between them stay, and a line of which only the beginning is chosen is not one of them.
+			["[words\n- one\n]- two", "[words\n  - one\n]- two"],
+			["wor|ds\nmore", "  wor|ds\nmore"],
+			["|", "  |"],
+			["[one\n\ntwo]", "  [one\n\n  two]"],
+		] as const) {
+			expect(moved(before, "indent")).toBe(after);
+			expect(moved(after, "outdent")).toBe(before);
+		}
+		expect([moved("- on|e", "outdent"), moved("one|", "outdent"), moved("```\n- co|de\n```", "indent")]).toEqual([null, null, null]);
+		expect(moved("\tone|", "outdent")).toBe("one|");
+		expect(moved(" |- one", "outdent")).toBe("|- one");
+	});
+
 	test("indents and outdents list lines from anywhere on the line", () => {
 		expect(smartListIndent("- item", "indent")).toEqual({ text: "  - item", delta: 2 });
 		expect(smartListIndent("  - item", "outdent")).toEqual({ text: "- item", delta: -2 });

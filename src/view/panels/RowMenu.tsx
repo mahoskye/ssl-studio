@@ -148,7 +148,7 @@ export function stepKeptMenuKey(
 	marked: KeptMenuMark,
 ): KeptMenuKeyAction {
 	if (mods.ctrlKey || mods.metaKey || mods.altKey || (mods.shiftKey && key !== "Tab")) {
-		return isModifierKey(key) ? { action: "ignore" } : { action: "close", consume: false };
+		return isModifierKey({ key }) ? { action: "ignore" } : { action: "close", consume: false };
 	}
 	const depth = Math.min(Math.max(0, marked.depth), openSubs.length);
 	const entriesAt = (d: number) => (d === 0 ? rootEntries : openSubs[d - 1]?.entry.children ?? []);
@@ -211,7 +211,7 @@ export function stepKeptMenuKey(
 		return { action: "choose", value: cur.entry.value };
 	}
 	if (key === "Tab") return { action: "close", consume: true };
-	return isModifierKey(key) ? { action: "ignore" } : { action: "close", consume: false };
+	return isModifierKey({ key }) ? { action: "ignore" } : { action: "close", consume: false };
 }
 
 const hasCheckedEntry = (entries: readonly ResolvedMenuEntry[]) =>

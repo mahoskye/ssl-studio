@@ -12,6 +12,8 @@
 	position: relative;
 	container-type: inline-size;
 }
+/* Given the keyboard by the app, as an editor gets it: the tab in front says where it is. Reached with Tab it has its frame. */
+.cm-md-host[data-given]:focus { outline: none; }
 
 .cm-md-page {
 	width: min(820px, 100%);
@@ -23,7 +25,7 @@
 	position: relative;
 }
 
-@container (max-width: 480px) {
+@container (max-width: 36.9em) {
 	.cm-md-page {
 		padding: var(--space-3) var(--space-4) 0;
 	}
@@ -749,7 +751,7 @@
 	overflow-wrap: break-word;
 }
 
-@container (max-width: 520px) {
+@container (max-width: 40em) {
 	.md-work-guide-list > div {
 		grid-template-columns: 1fr;
 	}
@@ -1122,6 +1124,11 @@
 	margin-bottom: 4px;
 }
 
+/* After the mark of a list item, which keeps its place on the same line. In the letters of the code, as its width is. */
+.cm-md-code-in-item {
+	display: inline-block;
+}
+
 .cm-md-code-lang {
 	white-space: nowrap;
 	text-transform: uppercase;
@@ -1284,7 +1291,9 @@
 .cm-tbl-cell-input {
 	display: block;
 	width: 100%;
-	min-width: 60px;
+	/* As wide as its text: by itself it asks for 20 letters, and the column jumped as a cell in it was opened. */
+	field-sizing: content;
+	min-width: 1ch;
 	min-height: 22px;
 	margin: 0;
 	padding: 0;
@@ -1454,7 +1463,7 @@
 	z-index: 16;
 }
 
-@container (max-width: 480px) {
+@container (max-width: 36.9em) {
 	.cm-md-table-toolbar-wrap {
 		padding: 6px var(--space-3);
 	}
@@ -1465,6 +1474,29 @@
 	}
 	.cm-tbl-bar[data-more="false"] :is(.cm-tbl-pos, .cm-tbl-sep, .cm-tbl-group > :first-child) {
 		display: none;
+	}
+}
+
+@container (max-width: 25em) {
+	.cm-tbl-qbtn[data-wide="1"] {
+		display: none;
+	}
+}
+
+@container (max-width: 17em) {
+	.cm-tbl-qbtn[data-wide="2"] {
+		display: none;
+	}
+}
+
+/* Beside two panels in a small window: whole, with nothing between what is in it. */
+@container (max-width: 18.5em) {
+	.cm-tbl-bar[data-more="false"] {
+		gap: 0;
+		padding: 1px;
+	}
+	.cm-tbl-bar[data-more="false"] button {
+		padding: 2px 4px;
 	}
 }
 
@@ -3028,7 +3060,7 @@
 	z-index: 2;
 	pointer-events: none;
 	display: flex;
-	flex-wrap: wrap;
+	white-space: nowrap;
 	align-items: center;
 	justify-content: flex-end;
 	gap: 3px;
@@ -3145,6 +3177,28 @@
 .cm-tbl-th-sort .codicon-glyph {
 	font-size: 12px;
 	line-height: 1;
+}
+
+/* A table or a callout that is chosen with the text around it: the colour of the text's selection over all of it, and none
+   of its own under the words of its buttons. The text's own colour, which runs on behind a table, does not show through. */
+.cm-editor .cm-content [data-chosen="true"] {
+	position: relative;
+}
+
+.cm-editor .cm-content .cm-md-table-card[data-chosen="true"] {
+	background: var(--editor-bg, var(--bg));
+}
+
+.cm-editor .cm-content [data-chosen="true"]::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	background: color-mix(in srgb, var(--editor-accent, var(--accent)) 24%, transparent);
+	pointer-events: none;
+}
+
+.cm-editor .cm-content [data-chosen="true"] ::selection {
+	background-color: transparent;
 }
 
 /* Shift+Click rectangular cell range selection highlight */

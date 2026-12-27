@@ -76,7 +76,7 @@ and crash recovery.
 | `REQ-11` | Nav trail & mouse | ADR 0020, 0032 | 50-stop Back/Forward (`FAR=10`) across editors & center views (`Alt+Left/Right`, M4/5). |
 | `REQ-12` | Tabs & MRU walk | ADR 0020, 0032 | `CenterTabStrip` tabs, pins, preview reuse, `Ctrl+Tab` MRU, reopen; `Ctrl+W` closes what is in front. |
 | `REQ-13` | Shortcut routing | ADR 0010, 0034 | Routes IME/modal/chord/Markdown/Debug/Terminal/Editor/Shell keys; hints name only keys that work. |
-| `REQ-14` | Start & Welcome | ADR 0032 | `Start` & `.setup-bar` hide RO Primary writes; `Welcome` guards multi-root `Open now`. |
+| `REQ-14` | Start & Welcome | ADR 0032, 0102 | `Start` hides RO Primary writes; `Welcome` guards multi-root `Open now`; no strip over the editors. |
 | `REQ-15` | Quiet filter bar | ADR 0050 | `FilterBox` stays hidden behind funnel until invoked; `Down` jumps to rows below. |
 | `REQ-16` | Toasts & recovery | Confirmed | Toasts as VS Code has them, kept behind a bell; `RegionBoundary` isolates panes. |
 | `REQ-17` | Desktop hot-exit | ADR 0042 | The window opens as it was left, else `fitWindow`; `mayClose` flushes unsaved work silently. |
@@ -209,8 +209,9 @@ and crash recovery.
   tab, `-1` on others) with `ArrowLeft`/`ArrowRight`/`Home`/`End`/`Enter`/
   `Space` and scroll `.tab.active` into view on strip resize. `Start.tsx` hides
   Primary-write and nested-RO subfolder creation buttons (`setup-project`,
-  `new-ticket`, `new-plan`, `new-doc`) and `App.tsx` hides `.setup-bar` when
-  Primary is read-only. `Welcome.tsx` checks `(folders?.length ?? 1) <= 1` so
+  `new-ticket`, `new-plan`, `new-doc`) when Primary is read-only. Nothing stands
+  over the editors ([ADR 0102](../adr/0102-what-a-folder-lacks-is-offered-where-it-is-looked-for.md)).
+  `Welcome.tsx` checks `(folders?.length ?? 1) <= 1` so
   untitled multi-root workspaces never mislabel Primary as `"Open now"`.
   `recallLocalLayout` sanitizes field types when reading local layout fallback
   from `localStorage`.
@@ -222,7 +223,9 @@ and crash recovery.
   pointer is on the toasts or the window is not in front; an error with an
   action and a notice of something still so stay. `Esc` hides them, the X clears one.
   One that says the same as an older one with other numbers takes its place (`sayingOf`),
-  unless it is an error, has an action or is still so. The bell
+  unless it is an error, has an action or is still so. What was done and shows by
+  itself has no toast: `mention()` keeps it in Output and has it read aloud
+  ([ADR 0103](../adr/0103-what-the-window-shows-by-itself-is-not-said.md)). The bell
   at the end of the status bar (and `Show notifications`) opens all that were not
   cleared, 50 at most, and has a dot for one that left the screen unseen. A root
   crash offers `Save all`.
@@ -349,9 +352,29 @@ and crash recovery.
 | `2026-12-26` | Browse dialog | `REQ-09` | Saving and exporting browse for a place. A path is typed only by choice (ADR 0092). |
 | `2026-12-26` | Palette order | `REQ-08` | Words that begin like the typed ones go before letters that lie scattered in a name. |
 | `2026-12-26` | Button that goes | Keyboard on nothing | The next key goes to what is beside it (ADR 0098). |
+| `2026-12-26` | Paste from a menu | Windows asked first | The app's process reads the clipboard, for the code editor and the terminal too (ADR 0101). |
 | `2026-12-26` | A path is typed | Seen after Enter | It is followed folder by folder. Enter takes what is typed, never one like it. |
 | `2026-12-26` | “git push” typed | Push Tag first | A command that is typed out with its group comes first. |
 | `2026-12-26` | Editor's commands | Key of another | A key that the app has for something else is not shown beside them (ADR 0098). |
+| `2026-12-26` | Palette over a list | Typed into it | The keys for all commands and for a file take the place of a list that is open. |
+| `2026-12-26` | Dialog from the bar | Keyboard to the bar | It goes back to what the menu bar had it from: a cell, the editor, a panel. |
+| `2026-12-26` | Click beside a cell | Letter to a button | A box that such a click closes was left, not lost: the next key goes nowhere. |
+| `2026-12-27` | Accent, then Tab | Next cell was lost | On Windows an accent key waits for the next key. What the app handled writes nothing. |
+| `2026-12-27` | Accent, then Enter | Lost, and two lines | The accent is written, then Enter is told to the app once. |
+| `2026-12-27` | Ctrl+` | An accent key | With Ctrl it is the key in its place: it opens the terminal. |
+| `2026-12-27` | Strip over editors | Came back each time | What a folder lacks is offered where it is looked for (ADR 0102). |
+| `2026-12-27` | Notices | One for every step | What the window shows by itself is in Output, and is read aloud (ADR 0103). |
+| `2026-12-27` | Place in a tab | Began at the top | Cursor, page, Undo and keyboard go along with a rename and a first save (ADR 0104). |
+| `2026-12-27` | Lists over text | Put it at its top | Closed with `Escape`, they give the keyboard back and move nothing under them (ADR 0104). |
+| `2026-12-27` | Narrow parts | By pixels | Their rules go by the text (`em`), so that a larger one has them sooner. |
+| `2026-12-27` | Locked folder | Notice, tab gone | The locks show it, and the open file's tab stays in sight. |
+| `2026-12-27` | Text out of sight | Nothing, no word | A command for the open text says that its file is not in front, by key and by name. |
+| `2026-12-27` | Narrow bottom tabs | As one phrase | The names stand apart; the other files’ count gives the room for it. |
+| `2026-12-27` | First save as `.md` | At the top | The line and column go along to another kind of view. |
+| `2026-12-27` | Split, reload | At the top | A script is where it was. |
+| `2026-12-27` | Undo after Save as | The other’s text | The first file is as it was saved, with nothing to undo. |
+| `2026-12-27` | New file, restart | Cursor at its top | It is where it was in a file that was never saved. |
+| `2026-12-27` | Split over a restart | Both at one place | Each half is where it was, and a new file is in both. |
 
 ---
 

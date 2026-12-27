@@ -6,12 +6,12 @@
 //   mentions, fenced code headers, bullets, clickable task checkboxes, and blockquotes.
 // - FoldService (`markdownFoldService`): heading section & nested list folding.
 import { appMade } from "./appMade";
-import { foldGutter, foldService, syntaxTree } from "@codemirror/language";
+import { foldEffect, foldGutter, foldService, syntaxTree } from "@codemirror/language";
 import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
-import { EditorSelection, EditorState, StateField, Transaction, type ChangeSpec, type Extension, type Range, type SelectionRange, type Text } from "@codemirror/state";
+import { countColumn, EditorSelection, EditorState, StateField, Transaction, type ChangeSpec, type Extension, type Range, type SelectionRange, type Text } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
-import { fenceContainerIndent, isFenceClose, normalizeFenceLang, parseFenceOpen, scanQuotePrefix, stripQuotePrefix } from "../../shared/codeTokens";
+import { fenceContainerIndent, isFenceClose, normalizeFenceLang, parseFenceOpen, scanQuotePrefix, stripQuotePrefix, withoutItemMark } from "../../shared/codeTokens";
 import { fenceAtLine, fenceFormatTarget } from "../../shared/fencedFormat";
 import { hrefWritten, linkFile, linkLeads } from "../../shared/docLinks";
 import { headingAnchor } from "../../shared/docTables";
@@ -20,6 +20,7 @@ import { closedHtmlCommentSpans, commentBlockHideLines, isStandaloneHtmlComment 
 import { lineSegments, parseCalloutHeader, parseImageExpression, type ParsedImageSpec } from "../../shared/markdownEdit";
 import { isFenceClose as isMdFenceClose, matchFenceOpen, type FenceOpener } from "../../shared/markdownFences";
 import { parseMarkdownTable, parseTableRaw } from "../../shared/markdownTables";
+import { findInlineMathSpans, HIGHLIGHT } from "../../shared/markdownText";
 import { docByName, namedLink } from "../../shared/namedLinks";
 import { dirName, isInside, relativeTo, resolvePath } from "../../shared/paths";
 import { isLikelyHexColorTag } from "../../shared/tags";
@@ -30,13 +31,13 @@ import { canonical, documents, folderForPath, notify, onWorkspaceFullReset, open
 import { safeDecodeUriComponent } from "../panels/markdownBridge";
 import { currentThemeVersion } from "../themes/themes";
 import { inBoxes } from "./cmBlockBox";
+import { followBoxes } from "./cmFollowBoxes";
 import { CalloutWidget } from "./cmLiveCallout";
 import { MermaidLivePreviewWidget, MermaidWidget } from "./cmMermaid";
 import { buildHoverPreview } from "./hoverPreview";
 import { colourCode } from "./markdownCode";
 import {
 	deduplicatedHeadingAnchorsByLine,
-	findInlineMathSpans,
 	headingWikiLinkForDoc,
 	hydrateMathInElement,
 	renderKatexHtml,
@@ -52,12 +53,15 @@ import {
 	refreshLiveEffect,
 	renderInlineHtml,
 	searchStateSig,
+	blocksShownSig,
 	setRawEditBlockEffect,
 	type HoverTarget,
 	type ImageLightboxInfo,
 	type LiveCallbacks,
 } from "./cmLiveShared";
 import { TableWidget } from "./cmLiveTable";
+import { inTheTextField, keptDrawnField, searchBegunField } from "./cmBoxState";
+import { keptByPath } from "./places";
 import { continuesItem, parseListLine } from "../../shared/listIndent";
 import { IMAGE_FILE_RE, loadImageUrl, pictureDrawnAgain, pictureWasMissing } from "./imageResolve";
 
@@ -114,25 +118,45 @@ function searchMatchesBlock(state: EditorState, from: number, to: number): boole
 	}
 }
 
+/** True for a drawn block that is being written in, or was since the search last did something. */
+const keptDrawn = (state: EditorState, from: number, to: number): boolean =>
+	Boolean(state.field(keptDrawnField, false)?.some((at) => at >= from && at < to)) && !isRawEditing(state, from, to);
+
+/**
+ * True for the one line that a table or a callout is still being begun on, with the cursor in it. Also for one that was
+ * written in its box before, when the cursor came to it in the text: drawn, it took the letters out of sight.
+ */
+const writtenAsText = (state: EditorState, from: number, to: number, kept: boolean): boolean =>
+	!state.facet(readOnlyModeFacet) && selectionTouches(state, from, to) && (!kept || Boolean(state.field(inTheTextField, false)));
+
+/**
+ * True for a block that holds one of several cursors. Drawn, it does not show what is chosen in it, and one typed into
+ * places out of sight. A block that is chosen whole is no such one.
+ */
+const holdsACursor = (state: EditorState, from: number, to: number): boolean =>
+	!state.facet(readOnlyModeFacet) && state.selection.ranges.length > 1 && state.selection.ranges.some((each) => each.from <= to && each.to >= from && (each.from > from || each.to < to));
+
 /** Tables stay interactive widgets in Live mode unless explicitly in `Raw` mode, searched, or mid-typing a 2-line delimiter row. */
 function tableShouldStayRaw(state: EditorState, from: number, to: number, startLine: number, endLine: number): boolean {
-	if (searchMatchesBlock(state, from, to)) return true;
-	if (state.facet(readOnlyModeFacet)) return false;
-	if (isRawEditing(state, from, to)) return true;
+	const kept = keptDrawn(state, from, to);
 	if (endLine === startLine + 1 && endLine <= state.doc.lines) {
 		const delim = state.doc.line(endLine);
-		if (selectionTouches(state, delim.from, delim.to)) return true;
+		if (writtenAsText(state, delim.from, delim.to, kept)) return true;
 	}
-	return false;
+	if (holdsACursor(state, from, to)) return true;
+	if (kept) return false;
+	if (searchMatchesBlock(state, from, to)) return true;
+	return !state.facet(readOnlyModeFacet) && isRawEditing(state, from, to);
 }
 
 /** Callouts stay interactive cards in Live mode unless explicitly in `Raw` mode, searched, or mid-typing a 1-line `> [!` header. */
 function calloutShouldStayRaw(state: EditorState, from: number, to: number, startLine: number, endLine: number): boolean {
+	const kept = keptDrawn(state, from, to);
+	if (startLine === endLine && writtenAsText(state, from, to, kept) && !state.field(searchBegunField, false)) return true;
+	if (holdsACursor(state, from, to)) return true;
+	if (kept) return false;
 	if (searchMatchesBlock(state, from, to)) return true;
-	if (state.facet(readOnlyModeFacet)) return false;
-	if (isRawEditing(state, from, to)) return true;
-	if (startLine === endLine && selectionTouches(state, from, to)) return true;
-	return false;
+	return !state.facet(readOnlyModeFacet) && isRawEditing(state, from, to);
 }
 
 /**
@@ -593,11 +617,14 @@ class CodeHeaderWidget extends WidgetType {
 		private readonly openLine: number,
 		private readonly canFormat: boolean,
 		private readonly readOnly: boolean,
+		/** How many columns the mark of a list item takes that it stands after, on the same line. */
+		private readonly after = 0,
 	) {
 		super();
 	}
 	eq(other: CodeHeaderWidget) {
 		return (
+			other.after === this.after &&
 			other.lang === this.lang &&
 			other.linePos === this.linePos &&
 			other.openLine === this.openLine &&
@@ -748,7 +775,13 @@ class CodeHeaderWidget extends WidgetType {
 			view.dispatch({ selection: EditorSelection.cursor(Math.min(this.linePos, view.state.doc.length)) });
 		});
 		bar.append(label, actions);
-		return bar;
+		if (!this.after) return bar;
+		// The rest of the line, in letters of the code: as wide as the page it went to the line below its item's mark.
+		const rest = document.createElement("span");
+		rest.className = "cm-md-code-in-item";
+		rest.style.width = `calc(100% - ${this.after}ch - 2px)`;
+		rest.append(bar);
+		return rest;
 	}
 	ignoreEvent() {
 		return true;
@@ -1110,7 +1143,7 @@ const DETAILS_OPEN_STATE_MAX = 200;
  * below a code fence that is being typed: until the fence is closed, none of them is read as a block.
  */
 const DETAILS_AWAY_MAX = 64;
-const detailsOpenState = new Map<string, (FoldKept | undefined)[]>();
+const detailsOpenState = keptByPath(new Map<string, (FoldKept | undefined)[]>());
 onWorkspaceFullReset(() => {
 	detailsOpenState.clear();
 });
@@ -1508,7 +1541,8 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 				const startLine = state.doc.lineAt(node.from);
 				const endLine = state.doc.lineAt(node.to);
 				const open = parseFenceOpen(startLine.text);
-				if (open && normalizeFenceLang(open.lang) === "mermaid" && endLine.number > startLine.number) {
+				// A diagram takes whole lines: one that begins on the line of a list's item stays code.
+				if (open && withoutItemMark(startLine.text) === startLine.text && normalizeFenceLang(open.lang) === "mermaid" && endLine.number > startLine.number) {
 					const quoteDepth = scanQuotePrefix(open.quotePrefix).depth;
 					const containerIndent = fenceContainerIndent(startLine.text, open.quotePrefix);
 					const hasClose = isFenceClose(endLine.text, open.fenceChar, open.fenceLen, quoteDepth, containerIndent);
@@ -1959,10 +1993,12 @@ export const liveBlockField = StateField.define<DecorationSet>({
 	},
 	update(value, tr) {
 		const refreshed = tr.effects.some((e) => e.is(refreshLiveEffect) || e.is(setRawEditBlockEffect));
-		const rawChanged = tr.startState.field(rawEditBlockField, false) !== tr.state.field(rawEditBlockField, false);
+		const rawChanged = blocksShownSig(tr.startState) !== blocksShownSig(tr.state);
 		const searchChanged = searchStateSig(tr.startState) !== searchStateSig(tr.state);
 		if (tr.docChanged || tr.selection || tr.reconfigured || refreshed || rawChanged || searchChanged || syntaxTree(tr.startState) !== syntaxTree(tr.state)) {
-			return buildBlockDecorations(tr.state);
+			const now = buildBlockDecorations(tr.state);
+			followBoxes(value, now, tr);
+			return now;
 		}
 		return value;
 	},
@@ -2080,13 +2116,15 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 					const endLine = state.doc.lineAt(node.to);
 					const open = parseFenceOpen(startLine.text);
 					const lang = open?.lang ?? "";
+					/** The code begins on the line of a list's item: the item keeps its number. */
+					const inItem = withoutItemMark(startLine.text) !== startLine.text;
 					const quoteDepth = open ? scanQuotePrefix(open.quotePrefix).depth : 0;
 					const containerIndent = open ? fenceContainerIndent(startLine.text, open.quotePrefix) : "";
 					const hasClose =
 						endLine.number > startLine.number &&
 						(open ? isFenceClose(endLine.text, open.fenceChar, open.fenceLen, quoteDepth, containerIndent) : /^[ \t]*[`~]{3,}[ \t]*$/.test(endLine.text));
 					// When rendered as a MermaidWidget block decoration, skip line/header decorations.
-					if (normalizeFenceLang(lang) === "mermaid" && hasClose && !selectionTouches(state, node.from, node.to) && !isRawEditing(state, node.from, node.to) && !searchMatchesBlock(state, node.from, node.to)) {
+					if (normalizeFenceLang(lang) === "mermaid" && !inItem && hasClose && !selectionTouches(state, node.from, node.to) && !isRawEditing(state, node.from, node.to) && !searchMatchesBlock(state, node.from, node.to)) {
 						return false;
 					}
 					const bodyEndLine = hasClose ? endLine.number - 1 : endLine.number;
@@ -2098,12 +2136,13 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 						if (n === endLine.number) classes.push("cm-md-codeblock-last");
 						decos.push(Decoration.line({ class: classes.join(" ") }).range(ln.from));
 					}
-					if (!selectionTouches(state, startLine.from, startLine.to) && guard.canAdd(startLine.from, startLine.to)) {
+					const headFrom = inItem ? node.from : startLine.from;
+					if (!selectionTouches(state, startLine.from, startLine.to) && guard.canAdd(headFrom, startLine.to)) {
 						const canFormat = Boolean(fenceFormatTarget(lang)) && bodyEndLine >= startLine.number + 1;
 						decos.push(
 							Decoration.replace({
-								widget: new CodeHeaderWidget(lang, startLine.from, startLine.number, canFormat, state.facet(readOnlyModeFacet)),
-							}).range(startLine.from, startLine.to),
+								widget: new CodeHeaderWidget(lang, startLine.from, startLine.number, canFormat, state.facet(readOnlyModeFacet), inItem ? countColumn(state.sliceDoc(startLine.from, node.from), state.tabSize) : 0),
+							}).range(headFrom, startLine.to),
 						);
 					}
 					if (hasClose && !selectionTouches(state, endLine.from, endLine.to) && guard.canAdd(endLine.from, endLine.to)) {
@@ -2425,7 +2464,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 
 			// ==highlight==
 			if (text.includes("==")) {
-				for (const m of text.matchAll(/==([^\n=](?:[^\n]*?[^\n=])?)==/g)) {
+				for (const m of text.matchAll(HIGHLIGHT)) {
 					const mFrom = line.from + m.index;
 					const mTo = mFrom + m[0].length;
 					if (isSkipped(mFrom, mTo)) continue;
@@ -2573,7 +2612,7 @@ export const liveInlinePlugin = ViewPlugin.fromClass(
 			const refreshed = update.transactions.some(
 				(tr) => tr.reconfigured || tr.effects.some((e) => e.is(refreshLiveEffect) || e.is(setRawEditBlockEffect)),
 			);
-			const rawChanged = update.startState.field(rawEditBlockField, false) !== update.state.field(rawEditBlockField, false);
+			const rawChanged = blocksShownSig(update.startState) !== blocksShownSig(update.state);
 			const searchChanged = searchStateSig(update.startState) !== searchStateSig(update.state);
 			if (
 				update.docChanged ||
@@ -2932,6 +2971,9 @@ export const liveInteractionExtension: Extension = [
 const HEADING_FOLD_RE = /^[ \t]{0,3}(#{1,6})[ \t]+/;
 const LIST_FOLD_RE = /^([ \t]*)(?:[-*+]|\d{1,9}[.)])[ \t]+/;
 
+/** An arrow takes nobody's keyboard: pressed while a cell was written in, it was on nothing. */
+export const keepsTheKeyboard = (_view: EditorView, _line: unknown, e: Event) => (e.preventDefault(), true);
+
 export const markdownFoldService: Extension = [
 	foldService.of((state, lineStart) => {
 		const line = state.doc.lineAt(lineStart);
@@ -2982,7 +3024,15 @@ export const markdownFoldService: Extension = [
 		}
 		return null;
 	}),
+	// What is folded has the cursor at the end of its heading, as in VS Code. Left inside, the letters typed next went
+	// behind the last fold, into another section, and stood there the wrong way round.
+	EditorState.transactionFilter.of((tr) => {
+		const { anchor, head } = tr.newSelection.main;
+		const over = tr.effects.flatMap((effect) => (effect.is(foldEffect) && [anchor, head].some((at) => at > effect.value.from && at <= effect.value.to) ? [effect.value.from] : []));
+		return over.length ? [tr, { selection: EditorSelection.cursor(Math.min(...over)), sequential: true }] : tr;
+	}),
 	foldGutter({
+		domEventHandlers: { mousedown: keepsTheKeyboard },
 		markerDOM(open) {
 			const el = document.createElement("span");
 			el.className = "codicon-glyph";

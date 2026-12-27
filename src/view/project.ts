@@ -10,10 +10,11 @@ import { snippetAsText, TEMPLATES } from "../shared/houseStyle";
 import { languageFor } from "../shared/languages";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../shared/paths";
 import { keepAsking } from "./asyncQuery";
+import { isTestScriptInWorkspace } from "./graph/model";
 import { backend } from "./backend";
 import { ask, choose } from "./dialogs";
 import { showPanel } from "./panels/registry";
-import { activePath, canonical, fileRemoved, heldFromBefore, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, onWorkspaceFullReset, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "./state";
+import { activePath, canonical, fileRemoved, heldFromBefore, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, onWorkspaceFullReset, openFile, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 
 /**
  * Creates a brand-new file with `text`, removes any 0-byte orphan if writing fails,
@@ -61,15 +62,13 @@ export const statusesUsed = (file: { group?: string; kind?: string } | undefined
 export const statusesFor = (file: DocFile | undefined): string[] => statusChoices(file, statusesUsed(file));
 
 export const isMarkdown = (path: string | null | undefined) => Boolean(path && /\.(md|markdown)$/i.test(path));
+
+/** Whether a file's lines are wrapped at the editor's edge: a document's always, as in VS Code, since a paragraph is one line; all others by the setting. */
+export const wrapsLines = (path: string | null | undefined, setting: boolean | undefined) => Boolean(setting) || isMarkdown(path);
+/** Whether a script is one of the project's tests: in the folder its settings name, or, without settings, in one called Tests. */
+export const isTestScript = (path: string) => isTestScriptInWorkspace(path, workspaceFolders(), state.project?.tests || "tests", !state.project?.configured);
 /** A table of values: a registry, or any other CSV, TSV, or TAB file. */
 export const isTable = isTablePath;
-
-/** What the project should have and does not, in words for the user. */
-export function projectGaps(): { file: DocFile; problem: string }[] {
-	return docs()
-		.filter((d) => d.group === "project" && (!d.exists || d.untouched))
-		.map((file) => ({ file, problem: file.exists ? "not written yet" : "missing" }));
-}
 
 /** Keeps the document list current: call once, inside the app's root. */
 export function useProject() {

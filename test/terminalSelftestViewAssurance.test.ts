@@ -2186,12 +2186,12 @@ describe("Integrated Terminal & Self-Test — 27-Theme CSS AA, Commands & Source
 			}
 			return "";
 		};
-		const max580Block = extractBalanced(css, "@container bottom (max-width: 580px)");
+		const max580Block = extractBalanced(css, "@container bottom (max-width: 44.6em)");
 		expect(max580Block).toContain(".bottom-bar:has(.bottom-terminal-acts)");
 		expect(max580Block).toContain(".bottom-bar:has(.bottom-terminal-acts) .bottom-tabs");
 		expect(max580Block).toContain(".bottom-bar:has(.bottom-terminal-acts) .bottom-tab-acts");
-		expect(css).not.toContain("@container bottom (max-width: 360px)");
-		expect(css).toContain("@container bottom (max-width: 480px)");
+		expect(css).not.toContain("@container bottom (max-width: 27.7em)");
+		expect(css).toContain("@container bottom (max-width: 36.9em)");
 
 		const allThemes = [
 			...allOklchThemes().map((t) => ({

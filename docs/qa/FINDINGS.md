@@ -40,6 +40,11 @@ None open.
   (8.6 MB) handed over one after another by the framework, some 65 ms for each
   MB. What is left to take out of them is the panels that are not open.
   *Seen by: app on Windows, 2026-12-23.*
+- **After a crash the tabs may be those of some minutes before.** Which files are
+  open is kept in the page's own store, which the system's browser part writes
+  to the disk at a limited rate. Unsaved text is kept apart and at once, and
+  comes back with its file.
+  *Seen by: app on Windows, stopped from outside, 2026-12-27.*
 - **A short script scrolled the line being written out of sight** once: 16
   lines, scrolled to the end under the sticky line. Three tries to repeat it
   failed: typing brought the line back below the sticky line each time.
@@ -68,3 +73,9 @@ None open.
   neither is a class field that is gone. To be asked of `starlims-lsp`: diagnostics for the
   workspace's closed files, and for undeclared fields.
   *Seen by: app, 2026-12-25.*
+- **About forty places look for code in Markdown by a scan of their own**, and most know
+  no code that begins on a list item's own line (`1.` and the fence after it). The document
+  editor, making tasks, the outline and formatting do. The exports to Word and PDF, the
+  checks of documents and the wrapping of a selection may take what comes after such code
+  for code. It is rarely written so; the mend is one reader for all of them.
+  *Seen by: the code, 2026-12-26.*

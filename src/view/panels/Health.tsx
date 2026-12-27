@@ -20,11 +20,11 @@ import { docAuditData, refreshDocAudit } from "../docAudit";
 import { monaco } from "../editor/monaco";
 import { diagnostics, normalizeSeverity } from "../lsp/session";
 import { size } from "../StatusBar";
-import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, save, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, mention, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, save, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { baseName, dirName, isInside, joinPath } from "../../shared/paths";
 import { symbols } from "./Objects";
 import { SeverityMark, SEVERITY } from "./Problems";
-import { focusRowsBelow, focusRowsOrPanelFallback, handleTablistKeyDown, IconButton, Row, Rows, type Point } from "./Rows";
+import { focusRowsBelow, focusRowsOrPanelFallback, handleTablistKeyDown, IconButton, ReadOnlyLine, Row, Rows, type Point } from "./Rows";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
 import { Menu } from "../Menu";
 import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
@@ -346,7 +346,7 @@ export function createHealthActions(deps: {
 			if (!sameWorkspace()) return;
 			setState((s) => { s.treeVersion += 1; });
 			refreshDocAudit();
-			notify(`Ticked off task in ${task.ticket ?? task.title ?? baseName(task.path)}.`);
+			mention(`Ticked off task in ${task.ticket ?? task.title ?? baseName(task.path)}.`);
 		} catch (e: any) {
 			notify(`Could not update ${baseName(task.path)}: ${e?.message ?? e}`, "error");
 		}
@@ -1882,11 +1882,8 @@ export function Health() {
 					<Icon name="ellipsis" />
 				</Menu>
 			</div>
-			<Show when={isPrimaryReadOnly()}>
-				<div class="panel-ro-banner" role="status">
-					<Icon name="lock" />
-					<span>Primary folder is read-only — audits remain live; quick fixes and doc repairs are disabled.</span>
-				</div>
+			<Show when={healthScope() === "file" && activePath() ? isHealthPathReadOnly(activePath()!) : isPrimaryReadOnly()}>
+				<ReadOnlyLine what="folder" off="The checks go on. Quick fixes and repairs of documents are off." />
 			</Show>
 
 			{/* Top-level scope split: active document vs workspace-wide project governance */}

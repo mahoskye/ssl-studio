@@ -2,10 +2,12 @@
 // Synced 1:1 with the open document's Monaco ITextModel (ADR 0002: plain text stays the single
 // source of truth for saves, undo across views, Git, Search, Diagnostics, Agent, and Document Outline).
 import { appMade } from "./appMade";
+import { doubleClickKeepsItsWord } from "./cmDoubleClick";
+import { boxState, byUndo, chosenAgain, fromOutside } from "./cmBoxState";
+import { alongWithTheBox } from "./cmFollowBoxes";
 import { history } from "@codemirror/commands";
 import { foldAll as cmFoldAll, foldEffect, foldedRanges, unfoldAll as cmUnfoldAll } from "@codemirror/language";
 import { closeSearchPanel, openSearchPanel, searchPanelOpen } from "@codemirror/search";
-import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { Annotation, Compartment, EditorSelection, EditorState, RangeSetBuilder, StateEffect, StateField, Transaction, type Extension } from "@codemirror/state";
 import { Decoration, type DecorationSet, drawSelection, dropCursor, EditorView, highlightSpecialChars } from "@codemirror/view";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
@@ -16,7 +18,7 @@ import { linkLeads, withLinkFile } from "../../shared/docLinks";
 import { fenceAtLine, fenceFormatTarget } from "../../shared/fencedFormat";
 import { frontMatter, frontMatterInnerSpan, one } from "../../shared/frontMatter";
 import { tagSearchPattern } from "../../shared/tags";
-import { buildCalloutBlock, documentHeadings, findHeadingLine, withImageWidth } from "../../shared/markdownEdit";
+import { buildCalloutBlock, documentHeadings, findHeadingLine, withImageWidth, roomFor, writeUndoStep, type UndoStep } from "../../shared/markdownEdit";
 import type { TableAlign } from "../../shared/markdownTables";
 import { docByName, namedLink } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
@@ -32,12 +34,12 @@ import { Modal, modalOpen } from "../modal";
 import { noteCursor } from "../navigation";
 import {
 	activeMarkdownTab,
-	computeMinimalTextChange, placeAfter,
 	formatCompactHeaderMeta,
 	markdownLinksSummary,
 	markdownYamlEditorOpen,
 	requestMarkdownInspector,
 } from "../panels/markdownBridge";
+import { computeMinimalTextChange, cursorsAfter, textChanges, whereChanged } from "../../shared/textChanges";
 import { isShown } from "../panels/registry";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { searchFor } from "../panels/Search";
@@ -51,9 +53,9 @@ import {
 	isPathReadOnly,
 	isPrimaryReadOnly,
 	notify,
-	onWorkspaceFullReset,
 	openFile,
 	openedForALook,
+	readOnlyFolderForPath,
 	rememberedPlace,
 	rememberPlace,
 	revealSignal,
@@ -61,6 +63,7 @@ import {
 	setMarkdownMode,
 	setState,
 	state,
+	takePlaceInHalf,
 	takeReveal,
 	workspaceKey,
 	workspaceResetEpoch,
@@ -73,10 +76,12 @@ import { cmMarkdownCompletion } from "./cmCompletion";
 import {
 	activeTableAtCursor,
 	cmAutoWrapExtension,
+	cmClosingMarks,
 	cmMarkdownKeymap,
 	cmSearchTop,
 	cmSmartPasteExtension,
 	historyFallbackFacet,
+	keptInABox,
 	liveKeymap,
 	runCmAction,
 	runTableAction,
@@ -98,9 +103,9 @@ import {
 	type HoverTarget,
 	type ImageLightboxInfo,
 } from "./cmLivePlugin";
-import { applyMarkdownFormatToTextarea, focusLiveWidgetAt, guardRenderedLinks, pressBecomes, type MermaidLightboxInfo } from "./cmLiveShared";
+import { applyMarkdownFormatToTextarea, focusLiveWidgetAt, guardRenderedLinks, inSight, intoSight, pressBecomes, undoChangeOf, type MermaidLightboxInfo } from "./cmLiveShared";
 import { copyMermaidAsPng, mermaidFit, mermaidLivePreviewTheme, renderMermaidSvgForExport } from "./cmMermaid";
-import { cmMarkdownHighlight, cmStudioTheme } from "./cmTheme";
+import { cmMarkdown, cmMarkdownHighlight, cmStudioTheme } from "./cmTheme";
 import { buildFootnoteHoverPreview, buildHoverPreview, type HoverPreviewData } from "./hoverPreview";
 import { hydrateImagesInElement, rehydrateImages } from "./imageResolve";
 import { formatCodeFence } from "./languages";
@@ -121,13 +126,29 @@ import { headingWikiLinkForDoc, hydrateMathInElement } from "./markdownHtml";
 import { extractOutgoingLinks } from "./markdownLinks";
 import { mdOutline, setMdOutline } from "./mdOutline";
 import { monaco } from "./monaco";
+import { placesByTab, whileShown } from "./places";
+import { undoCursors } from "./undoCursors";
 
 type SavedLiveView = { anchor: number; head: number; scrollTop: number; folds?: [number, number][] };
-const SAVED_LIVE_VIEWS_MAX = 80;
-const savedLiveViews = new Map<string, SavedLiveView>();
-onWorkspaceFullReset(() => {
-	savedLiveViews.clear();
-});
+/** By the tab and by the file, two to a document. They outlive the tab. */
+const savedLiveViews = placesByTab<SavedLiveView>(160);
+
+/** Gives the keyboard to a document that is only read. Its page moves by the keys then, and stays where it is. Only one who comes there with Tab sees a frame around it. */
+export function keyboardToReader(host: HTMLElement | null | undefined) {
+	if (!host) return;
+	host.dataset.given = "";
+	host.addEventListener("blur", () => delete host.dataset.given, { once: true });
+	host.focus({ preventScroll: true });
+}
+
+/** Whether a key would write or take away something in an open document. Space and Enter are not among them: they turn the page and follow a link where nothing can be written. */
+export const wouldWrite = (e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "isComposing">): boolean =>
+	!e.isComposing && !e.altKey && (e.ctrlKey || e.metaKey ? /^[vx]$/i.test(e.key) : (e.key.length === 1 && e.key !== " ") || e.key === "Backspace" || e.key === "Delete");
+/** Whether somebody writes in a document that takes no letters, and not in a box in it. */
+export function typedInVain(e: KeyboardEvent, host: HTMLElement | undefined): boolean {
+	const has = document.activeElement;
+	return !e.defaultPrevented && wouldWrite(e) && Boolean(has && host?.contains(has) && !has.closest("input, textarea, select, .cm-panel"));
+}
 
 function safeDecodeFragment(raw: string): string {
 	try {
@@ -320,10 +341,12 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	const modeCompartment = new Compartment();
 	let syncingFromCm = false;
 	let syncingFromModel = false;
-	let applyingHistory = false;
+	let applyingHistory: "undo" | "redo" | null = null;
 	let refreshSeq = 0;
 	let lastTopLine = 1;
 	let scrollSyncRaf = 0;
+	/** Where the page was scrolled to. Taken out of the window, as its place is written down, it says 0. */
+	let lastTop = 0;
 	let suppressSplitSyncUntil = 0;
 
 	const modeExtensions = (read: boolean): Extension => [
@@ -1131,7 +1154,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			const picked = await chooseFromMenu(`Actions for ${baseName(props.path)}`, items, at);
 			if (!picked || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 			const { copyPath, copyText } = await import("../commands");
-			if (picked === COPY) await copyText(words, "Copied the selected text.");
+			if (picked === COPY) await copyText(words);
 			else if (picked === OPEN && linkEl) {
 				if (linkEl.dataset.mdWiki) void followWiki(linkEl.dataset.mdWiki);
 				else if (linkEl.dataset.mdHref) void followLink(linkEl.dataset.mdHref);
@@ -1355,30 +1378,21 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	};
 
 	// --- Sync CM6 Transaction -> Monaco ITextModel (CRLF-safe, typing-coalesced undo) ---
-	let lastSyncKind = "";
-	let lastSyncAt = 0;
-	let lastSyncPos = -1;
+	let lastStep: UndoStep | null = null;
 	const resetSyncCoalesce = () => {
-		lastSyncKind = "";
-		lastSyncAt = 0;
-		lastSyncPos = -1;
+		lastStep = null;
 	};
+	const cursors = model && undoCursors(model);
+	/** The version of the text before there was room in it for a word to be composed. */
+	const room = model ? roomFor(model) : null;
 	const pushTransactionToModel = (tr: Transaction) => {
 		if (!model || !tr.docChanged || syncingFromModel || isReadOnlyFile()) return;
 		const startDoc = tr.startState.doc;
 		const edits: monaco.editor.IIdentifiedSingleEditOperation[] = [];
-		let firstFromA = -1;
-		let firstToA = -1;
-		let firstInsertLen = 0;
 		tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
 			const sLine = startDoc.lineAt(fromA);
 			const eLine = startDoc.lineAt(toA);
 			const insertedText = inserted.toString();
-			if (edits.length === 0) {
-				firstFromA = fromA;
-				firstToA = toA;
-				firstInsertLen = insertedText.length;
-			}
 			edits.push({
 				range: new monaco.Range(sLine.number, fromA - sLine.from + 1, eLine.number, toA - eLine.from + 1),
 				text: insertedText,
@@ -1386,21 +1400,13 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			});
 		});
 		if (!edits.length) return;
-		const now = Date.now();
-		const kind = tr.isUserEvent("input.type") ? "type" : tr.isUserEvent("delete.backward") ? "del" : "other";
-		const contiguous =
-			edits.length === 1 &&
-			((kind === "type" && firstFromA === lastSyncPos && firstToA === firstFromA) ||
-				(kind === "del" && firstToA === lastSyncPos && firstInsertLen === 0));
-		const coalesce = (kind === "type" || kind === "del") && kind === lastSyncKind && contiguous && now - lastSyncAt < 450;
-		lastSyncKind = kind;
-		lastSyncAt = now;
-		lastSyncPos = edits.length === 1 ? firstFromA + firstInsertLen : -1;
+		const givenUp = tr.isUserEvent("input.room.back");
+		if (tr.isUserEvent("input.room") && !givenUp) room!.isMade();
 		syncingFromCm = true;
 		try {
-			if (!coalesce) model.pushStackElement();
-			model.pushEditOperations([], edits, () => null);
-			if (kind === "other") model.pushStackElement();
+			// Of a word that was given up there is no step: Ctrl+Z brought back the empty lines that were for it.
+			if (givenUp && room!.giveUp()) resetSyncCoalesce();
+			else cursors!.around(tr, () => (lastStep = writeUndoStep(model!, lastStep, undoChangeOf(tr), edits, Date.now())));
 			setText(model.getValue());
 		} finally {
 			syncingFromCm = false;
@@ -1447,34 +1453,41 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		}
 		const head = cmView.state.selection.main.head;
 		const ln = cmView.state.doc.lineAt(head);
+		const cursor = cmView.coordsAtPos(head);
 		saveMarkdownSyncAnchor(props.group, props.path, {
 			line: ln.number,
 			column: head - ln.from + 1,
 			topLine,
+			seen: Boolean(hostEl && cursor && inSight(hostEl, cursor)),
+			live: true,
 		});
 	};
 
+	/** It stands where it was left. Until then it is at its top, and that is no place to keep. */
+	let taken = false;
 	const saveView = () => {
-		if (!cmView) return;
+		if (!cmView || !taken) return;
 		const main = cmView.state.selection.main;
 		const folds: [number, number][] = [];
 		foldedRanges(cmView.state).between(0, cmView.state.doc.length, (from, to) => {
 			folds.push([from, to]);
 		});
-		const key = `${props.group}:${props.path}`;
-		savedLiveViews.delete(key);
-		savedLiveViews.set(key, {
+		savedLiveViews.keep(props.path, props.group, {
 			anchor: main.anchor,
 			head: main.head,
-			scrollTop: hostEl?.scrollTop ?? 0,
+			scrollTop: hostEl?.isConnected ? hostEl.scrollTop : lastTop,
 			folds,
 		});
-		while (savedLiveViews.size > SAVED_LIVE_VIEWS_MAX) {
-			const oldest = savedLiveViews.keys().next().value;
-			if (oldest === undefined) break;
-			savedLiveViews.delete(oldest);
-		}
 	};
+	const placeNow = () => {
+		if (!cmView || !hostEl || !taken) return undefined;
+		const top = currentTopLine(cmView);
+		if (untrack(isRead)) return { line: top, column: 1, top };
+		const head = cmView.state.selection.main.head;
+		const at = cmView.state.doc.lineAt(head);
+		return { line: at.number, column: head - at.from + 1, top };
+	};
+	onCleanup(whileShown(() => props.path, () => props.group, saveView, placeNow));
 
 	const applyReveal = () => {
 		if (state.activeGroup !== props.group) return;
@@ -1518,7 +1531,6 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				) {
 					if (applyMarkdownFormatToTextarea(active, id)) return true;
 				}
-				if (active.classList.contains("cm-callout-title-input") && id.startsWith("md-")) return false;
 			}
 			const done = runCmAction(view, id);
 			queueMicrotask(() => updateTableHud(view));
@@ -1533,6 +1545,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			return true;
 		},
 		insertText: (str, cursorOffset, opts) => {
+			if (keptInABox(view)) return false;
 			const r = view.state.selection.main;
 			let from = r.from;
 			let to = r.to;
@@ -1563,10 +1576,13 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				scrollIntoView: true,
 				userEvent: "input",
 			});
-			if (!focusLiveWidgetAt(view, pos)) {
-				requestAnimationFrame(() => focusLiveWidgetAt(view, pos));
+			// Right under a table or a callout it was put a line further down.
+			const at = view.state.selection.main.head;
+			if (!focusLiveWidgetAt(view, at)) {
+				requestAnimationFrame(() => focusLiveWidgetAt(view, at));
 			}
 			queueMicrotask(() => updateTableHud(view));
+			return true;
 		},
 		getTopLine: () => currentTopLine(view),
 		foldAll: () => {
@@ -1581,10 +1597,13 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	onSettled(() => {
 		if (!cmMountEl) return;
 		const initial = (model?.getValue() ?? "").replace(/\r\n/g, "\n");
-		const saved = savedLiveViews.get(`${props.group}:${props.path}`);
+		const half = takePlaceInHalf(props.path, props.group);
+		const saved = half ? undefined : savedLiveViews.of(props.path, props.group);
 		// The first time since the folder was opened: where it was left the last time.
-		const left = saved ? undefined : rememberedPlace(props.path);
-		const syncAnchor = takeMarkdownSyncAnchor(props.group, props.path) ?? (left && { line: left.line, column: left.column, topLine: left.top });
+		const left = saved ? undefined : (half ?? rememberedPlace(props.path));
+		const anchor = takeMarkdownSyncAnchor(props.group, props.path);
+		// Where this view left it itself, it knows the place to the dot.
+		const syncAnchor = (saved && anchor?.live ? null : anchor) ?? (left && { line: left.line, column: left.column, topLine: left.top });
 		const fm = frontMatter(initial);
 		const initialLines = initial.split("\n");
 		const lineColOffset = (lineNum: number, colNum: number): number => {
@@ -1631,23 +1650,24 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 									if (isRead()) return false;
 									resetSyncCoalesce();
 									const before = model.getValue();
-									applyingHistory = true;
+									applyingHistory = "undo";
 									try {
 										model.undo();
 									} finally {
-										applyingHistory = false;
+										applyingHistory = null;
 									}
 									return model.getValue() !== before;
 								},
 								redo: () => {
-									if (isRead()) return false;
+									// Ctrl+Y brought the empty lines for a word that was given up.
+									if (isRead() || room!.isNext()) return false;
 									resetSyncCoalesce();
 									const before = model.getValue();
-									applyingHistory = true;
+									applyingHistory = "redo";
 									try {
 										model.redo();
 									} finally {
-										applyingHistory = false;
+										applyingHistory = null;
 									}
 									return model.getValue() !== before;
 								},
@@ -1659,10 +1679,11 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				dropCursor(),
 				highlightSpecialChars(),
 				EditorView.lineWrapping,
-				markdown({ base: markdownLanguage, addKeymap: false, pasteURLAsLink: false }),
+				cmMarkdown,
 				cmStudioTheme,
 				cmMarkdownHighlight,
 				rawEditBlockField,
+				boxState,
 				gitMarksField,
 				liveCallbacksFacet.of({
 					filePath: () => props.path,
@@ -1748,10 +1769,12 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				liveInlinePlugin,
 				liveCodeHighlightPlugin,
 				mermaidLivePreviewTheme,
+				doubleClickKeepsItsWord(),
 				liveInteractionExtension,
 				markdownFoldService,
 				cmMarkdownCompletion(() => props.path),
 				cmAutoWrapExtension,
+				cmClosingMarks,
 				cmSmartPasteExtension(() => props.path),
 				// The code editor's keys for the commands this editor has too, as Settings has them now (ADR 0041).
 				liveKeymap(liveKeysNow()),
@@ -1770,6 +1793,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				EditorView.updateListener.of((update) => {
 					for (const tr of update.transactions) {
 						if (tr.docChanged) pushTransactionToModel(tr);
+						else if (tr.annotation(alongWithTheBox)) cursors?.along(tr.newSelection);
 					}
 					if (update.selectionSet) bumpLiveSelection();
 					if (update.docChanged || (update.selectionSet && update.state.selection.main.empty)) {
@@ -1782,7 +1806,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							queueMicrotask(() => updateTableHud(update.view));
 							// At the start of the text the page is at its top, with the ticket and its status above the text.
 							const { head, empty } = update.state.selection.main;
-							if (userMoved && update.selectionSet && empty && head <= textStart(update.state)) requestAnimationFrame(() => hostEl?.scrollTo({ top: 0 }));
+							if (userMoved && !update.transactions.some((tr) => tr.annotation(alongWithTheBox)) && update.selectionSet && empty && head <= textStart(update.state)) requestAnimationFrame(() => hostEl?.scrollTo({ top: 0 }));
 						}
 					}
 					// After any change of the view: a line drawn anew (a mark of git's, a name that became a link) has lost its shade.
@@ -1811,6 +1835,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		if (syncAnchor && hostEl) {
 			requestAnimationFrame(() => {
 				if (!cmView || !hostEl) return;
+				taken = true;
 				if (syncAnchor.topLine !== undefined) {
 					if (syncAnchor.topLine <= Math.max(1, fm.lines + 1)) {
 						hostEl.scrollTop = 0;
@@ -1820,17 +1845,24 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 						hostEl.scrollTop = Math.max(0, (cmMountEl?.offsetTop ?? 0) + block.top);
 					}
 					lastTopLine = syncAnchor.topLine;
+					// A drawn block is one line for that, however long it is: the cursor in it was far below.
+					if ("seen" in syncAnchor && syncAnchor.seen) intoSight(hostEl, cmView.coordsAtPos(headPos));
 				} else {
 					cmView.dispatch({ effects: EditorView.scrollIntoView(headPos, { y: "center" }) });
 				}
 				updateOutlineScrollspy();
 			});
 		} else if (saved && hostEl) {
-			queueMicrotask(() => {
+			const there = () => {
+				taken = true;
 				if (hostEl) hostEl.scrollTop = saved.scrollTop;
 				updateOutlineScrollspy();
-			});
+			};
+			queueMicrotask(there);
+			// The box that is opened in the meantime brings the page to itself.
+			requestAnimationFrame(there);
 		} else {
+			taken = true;
 			queueMicrotask(updateOutlineScrollspy);
 		}
 
@@ -1862,24 +1894,27 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		});
 
 		// Reflect external Monaco model edits (Undo/Redo, Revert, Status menu, Rename links, Search & Replace, Read-mode checkbox ticks) back into CM6.
-		const modelSub = model?.onDidChangeContent(() => {
+		const modelSub = model?.onDidChangeContent((e) => {
+			if (!e.isUndoing && !e.isRedoing) room!.written();
 			if (syncingFromCm || !cmView) return;
 			resetSyncCoalesce();
 			const next = model.getValue().replace(/\r\n/g, "\n");
 			setText(model.getValue());
 			const cur = cmView.state.doc.toString();
-			const diff = computeMinimalTextChange(cur, next);
-			if (!diff) return;
-			const nextEnd = diff.start + diff.insert.length;
+			const changes = textChanges(cur, next);
+			if (!changes.length) return;
 			syncingFromModel = true;
 			try {
-				const main = cmView.state.selection.main;
-				// The cursor stays with the text it stands in, not at its number: a shorter status above moved it into the title.
+				const again = applyingHistory && cursors!.chosen(applyingHistory);
+				const { ranges, mainIndex } = cmView.state.selection;
+				// Each cursor stays with the text it stands in, not at its number: a shorter status above moved it into the title.
+				const stay = () => EditorSelection.create(cursorsAfter(ranges, changes, cur).map(({ anchor, head }) => EditorSelection.range(anchor, head)), mainIndex);
 				cmView.dispatch({
-					changes: { from: diff.start, to: diff.endPrev, insert: diff.insert },
-					selection: applyingHistory ? EditorSelection.cursor(nextEnd) : EditorSelection.range(placeAfter(main.anchor, diff), placeAfter(main.head, diff)),
-					scrollIntoView: applyingHistory,
-					annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false)],
+					changes: changes.map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })),
+					selection: applyingHistory ? cursors!.now(applyingHistory) ?? EditorSelection.cursor(whereChanged(changes, next)) : stay(),
+					effects: again ? chosenAgain.of(again) : [],
+					scrollIntoView: Boolean(applyingHistory),
+					annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false), (applyingHistory ? byUndo : fromOutside).of(true)],
 				});
 			} finally {
 				syncingFromModel = false;
@@ -1893,6 +1928,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		const onKeyDownGlobal = (e: KeyboardEvent) => {
 			if (e.isComposing || e.keyCode === 229) return;
 			if (modalOpen()) return;
+			if (isReadOnlyFile() && props.mode !== "read" && state.activeGroup === props.group && state.centerView === "editors" && typedInVain(e, hostEl)) {
+				const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
+				notify(`“${folder?.name ?? baseName(props.path)}” is marked read-only. Unlock the folder to edit this document.`);
+			}
 			if (e.key === "Escape" && selBubble()) {
 				setSelBubble(null);
 			}
@@ -1935,10 +1974,11 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		syncCursorState(cmView, false);
 		applyReveal();
 		const keepExternalFocus = shouldPreserveExternalFocusOnMount(hostEl?.closest(".group") ?? hostEl, document.activeElement, document.body);
-		if (!isRead() && state.activeGroup === props.group && !openedForALook(props.path) && !keepExternalFocus) {
+		if (state.activeGroup === props.group && !openedForALook(props.path) && !keepExternalFocus) {
 			queueMicrotask(() => {
 				if (shouldPreserveExternalFocusOnMount(hostEl?.closest(".group") ?? hostEl, document.activeElement, document.body)) return;
-				cmView?.focus();
+				if (isRead()) keyboardToReader(hostEl);
+				else cmView?.focus();
 			});
 		}
 
@@ -1989,13 +2029,20 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	);
 
 	// Seamlessly switch between Live and Read modes on the SAME CM6 instance with zero flash or scroll jump!
+	let hadKeyboard = false;
 	createEffect(
-		() => isRead(),
+		() => {
+			const read = isRead();
+			// Asked before it is drawn: what can have the keyboard is another part of the page then, and the one that had it lets go of it.
+			hadKeyboard = Boolean(cmView && (document.activeElement === hostEl || cmView.contentDOM.contains(document.activeElement)));
+			return read;
+		},
 		(read) => {
 			if (!cmView) return;
 			if (read) {
 				setSelBubble(null);
 			}
+			if (hadKeyboard) queueMicrotask(() => (read ? keyboardToReader(hostEl) : cmView?.focus()));
 			untrack(() =>
 				cmView!.dispatch({
 					effects: [
@@ -2099,6 +2146,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			aria-label={`${baseName(props.path)}, ${isRead() ? "rendered" : "live preview"}`}
 			aria-haspopup="menu"
 			onScroll={() => {
+				if (hostEl.isConnected) lastTop = hostEl.scrollTop;
 				setSelBubble(null);
 				updateOutlineScrollspy();
 				scheduleReadAssist();
@@ -2143,9 +2191,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				}
 			}}
 			onMouseDown={(e) => {
-				setState((s) => {
-					s.activeGroup = props.group;
-				});
+				// The text's own part of the press takes the keyboard from everything, for a text that cannot have it.
+				if (isRead()) queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && keyboardToReader(hostEl));
 				// In Live mode, clicking empty page margin below editor puts cursor at the end (Obsidian feel).
 				if (!isRead() && (e.target === hostEl || e.target === pageEl)) {
 					if (!cmView) return;

@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tabLabels } from "../src/view/editor/tabs";
 import { packTabs, packViews, tabsKey, unpackTabs, viewsKey } from "../src/view/editor/sessionTabs";
+import { withEdits } from "./withEdits";
 
 // --- Headless browser & Monaco shims (compatible superset of markdownPowerFeatures.test.ts) ---
 const storage = new Map<string, string>();
@@ -185,9 +186,7 @@ function createFakeModel(text: string, lang: string, uri: ReturnType<typeof make
 		},
 		pushStackElement() {},
 		pushEditOperations(_before, edits) {
-			for (const edit of edits) {
-				this._value = edit.text;
-			}
+			this._value = withEdits(this._value, edits, this._eol);
 			this._version++;
 			this._altVersion++;
 			for (const cb of [...this._changeListeners]) cb({ changes: edits.map((e) => ({ range: e.range, rangeLength: 0, text: e.text })) });
@@ -465,6 +464,17 @@ describe("tabs.ts — tabLabels root-level duplicate handling", () => {
 		const labels = tabLabels(["/README.md", "/work/proj/README.md"], "/work/proj");
 		expect(labels.get("/README.md")).toBe("README.md");
 		expect(labels.get("/work/proj/README.md")).toBe("README.md · proj");
+	});
+
+	test("a hundred tabs are named by asking for the folders once, and not each against every other", () => {
+		let asked = 0;
+		const folders = [{ path: "/work", name: "work", primary: true }, { path: "/shared", name: "shared" }];
+		const workspace = { root: "/work", name: "work", get folders() { return asked++, folders; } } as any;
+		const tabs = Array.from({ length: 100 }, (_, i) => `/work/src/${i % 2 ? "a" : "b"}/File${i >> 1}.ssl`);
+		const labels = tabLabels(tabs, workspace);
+		expect(new Set(labels.values()).size).toBe(100);
+		expect(labels.get(tabs[1]!)).toBe("File0.ssl · work/a");
+		expect(asked).toBeLessThan(10);
 	});
 
 	test("omits trailing separator for bare relative duplicate filenames", () => {

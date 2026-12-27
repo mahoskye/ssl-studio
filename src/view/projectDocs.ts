@@ -132,6 +132,7 @@ import { recall, remember } from "./graph/canvas";
 import { tasks, taskTally, toggleTask } from "../shared/tasks";
 import type { LinkMend } from "../shared/docChecks";
 import { bareNameTarget, isPictureName, linkFile, linkWritten, ownLinkEdits, rewriteHeadingReferences, withLinkFiles, type LinkEdit } from "../shared/docLinks";
+import { byName } from "../shared/nameOrder";
 import { parsePlan, printPlan, isPlanPath } from "./plan/model";
 import { createFileWithText, docs, isMarkdown, statusesUsed } from "./project";
 import {
@@ -149,7 +150,7 @@ import {
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, notify, openFile, pathInWorkspace, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { sayCallsLeft } from "./renames";
 
 const today = () => localDay();
@@ -626,7 +627,7 @@ export async function importTickets(given?: string) {
 		.map((path) => (isInside(startRoot, path) ? relativeTo(startRoot, path) : path).split("\\").join("/"))
 		.filter((path) => exported.test(path) && notProjectJson(joinPath(startRoot, path)) && !canonical(joinPath(startRoot, path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|registries|schema)\//.test(path));
 	const called = (path: string) => (path === inFolder ? 2 : /jira|export|ticket|issue|backlog/i.test(baseName(path)) ? 1 : 0);
-	const files = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])].sort((a, b) => called(b) - called(a) || a.localeCompare(b));
+	const files = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])].sort((a, b) => called(b) - called(a) || byName(a, b));
 	if (given && isInside(startRoot, given)) typed = relativeTo(startRoot, given).split("\\").join("/");
 	// With none that looks like one, the app's own dialog is the shorter way.
 	else if (files.some(called) || (files.length && state.info?.host !== "app")) {
@@ -4505,7 +4506,7 @@ export async function linkSchemaDocToSql(mdPath: string): Promise<void> {
 		.sort((a, b) => {
 			const aSame = baseName(a.name).replace(/\.[^.]+$/, "").toLowerCase() === stem.toLowerCase() ? 0 : 1;
 			const bSame = baseName(b.name).replace(/\.[^.]+$/, "").toLowerCase() === stem.toLowerCase() ? 0 : 1;
-			return aSame - bSame || a.name.localeCompare(b.name);
+			return aSame - bSame || byName(a.name, b.name);
 		});
 
 	const GENERATE = "__generate__";
@@ -5910,6 +5911,27 @@ const calledBy = (one: CalledOutside) => `\`${one.name}\` (called by ${one.by.sl
 const fewOf = (all: readonly CalledOutside[]) => `${all.slice(0, 8).map(calledBy).join(", ")}${all.length > 8 ? ` and ${all.length - 8} more` : ""}`;
 
 /**
+ * The commits that name a ticket, for as long as the last commit is the same one: Health looks at a release after each
+ * change of git's, a file that was staged too, and asked for every ticket's history again each time.
+ */
+const ticketLogs = new Map<string, { head: string; commits: Map<string, Promise<TicketGitCommit[]>> }>();
+function ticketLogAt(repo: string | undefined, head: string | undefined, key: string): Promise<TicketGitCommit[]> {
+	const ask = () => backend.gitTicketLog(key, 1000, repo);
+	if (!head) return ask();
+	const place = canonical(repo ?? root());
+	let held = ticketLogs.get(place);
+	if (held?.head !== head) ticketLogs.set(place, (held = { head, commits: new Map() }));
+	const had = held.commits.get(key);
+	if (had) return had;
+	const { commits } = held;
+	const asked = ask();
+	commits.set(key, asked);
+	// None is also what a git that failed answers: it is asked again the next time.
+	void asked.then((found) => found.length || commits.delete(key), () => commits.delete(key));
+	return asked;
+}
+
+/**
  * What the tickets changed (ADR 0065): the files of the commits that name them, and the code they, their plans and their
  * specifications link to. With it the notes that go above the list: where it comes from, and what it does not hold.
  */
@@ -5921,13 +5943,13 @@ async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly 
 		.map(({ path, name }) => ({ path, name: isInside(here, path) ? relativeTo(here, path).split("\\").join("/") : name }));
 	const repos: { root: string | undefined; name: string }[] = [{ root: undefined, name: "" }, ...further.map((folder) => ({ root: folder.path, name: folder.name }))];
 	const [statuses, all] = await Promise.all([Promise.all(repos.map((repo) => backend.gitStatus(repo.root).catch(() => null))), backend.files().catch(() => [])]);
-	const tracked = repos.filter((_, at) => statuses[at]);
+	const tracked = repos.flatMap((repo, at) => (statuses[at] ? [{ ...repo, head: statuses[at].head }] : []));
 	/** The commits of every folder that has a repository, newest first, with the paths as this list has them. */
-	const fromAll = async (ask: (repo: string | undefined) => Promise<TicketGitCommit[] | null>) => {
+	const fromAll = async (ask: (repo: string | undefined, head: string | undefined) => Promise<TicketGitCommit[] | null>) => {
 		const lists = (
 			await Promise.all(
-				tracked.map(async ({ root: repo, name }) => {
-					const commits = (await ask(repo).catch(() => [])) ?? [];
+				tracked.map(async ({ root: repo, name, head }) => {
+					const commits = (await ask(repo, head).catch(() => [])) ?? [];
 					if (!name) return commits;
 					const at = (path: string) => `${name}/${path}`;
 					return commits.map((commit) => ({
@@ -5960,7 +5982,7 @@ async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly 
 		Array.from({ length: Math.min(GIT_AT_ONCE, queue.length) }, async () => {
 			for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
 				const asked = key;
-				commitsOf.set(asked, await fromAll((repo) => backend.gitTicketLog(asked, 1000, repo)));
+				commitsOf.set(asked, await fromAll((repo, head) => ticketLogAt(repo, head, asked)));
 			}
 		}),
 	);
@@ -6420,18 +6442,14 @@ export async function closeoutTicket(ticketPath: string, key: string): Promise<v
 	// A record that was asked for and not made is said here too, where the close-out is summed up: why is in the
 	// notice raised when it failed.
 	const unrecorded = picked !== DONE_ONLY && !stateUpdated ? ` ${STATE_FILE} was not written.` : "";
-	notify(
-		`Closed out ${key}${detail}.${unrecorded}`,
-		"info",
-		hasStale
-			? {
-					label: "Update catalogs",
-					run: () => {
-						if (sameWorkspace(startRoot, startWsKey, startEpoch)) void updateCatalogs();
-					},
-				}
-			: undefined,
-	);
+	const closed = `Closed out ${key}${detail}.${unrecorded}`;
+	if (!hasStale) return unrecorded ? notify(closed) : mention(closed);
+	notify(closed, "info", {
+		label: "Update catalogs",
+		run: () => {
+			if (sameWorkspace(startRoot, startWsKey, startEpoch)) void updateCatalogs();
+		},
+	});
 }
 
 /** Computes inline protected character ranges on one Markdown line (code spans, comments, wikilinks, link destinations, HTML tags/attributes, bare URLs). */
@@ -6653,7 +6671,7 @@ export async function setActiveTicket(key: string | null): Promise<void> {
 	const clean = key?.trim() || null;
 	const saved = await saveSetting({ activeTicket: clean }, "workspace");
 	if (!saved || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-	notify(clean ? `Active ticket set to ${clean} (Agent, Git, Search & Graph follow it).` : "Cleared active ticket focus.");
+	mention(clean ? `Active ticket set to ${clean} (Agent, Git, Search & Graph follow it).` : "Cleared active ticket focus.");
 	// Without tickets here the pin goes once nothing is active, and the keyboard that was on it goes to the editor.
 	setTimeout(() => {
 		const has = typeof document === "undefined" ? null : document.activeElement;

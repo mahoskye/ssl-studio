@@ -1,13 +1,19 @@
 // Shared CodeMirror 6 facets, effects, inline HTML renderer, widget focus helper,
 // and inline-formatting helpers used across cmLivePlugin.ts, cmLiveTable.ts,
 // cmLiveCallout.ts, cmKeymap.ts, and MarkdownLiveEditor.tsx.
+import { keptDrawnField, roomMade } from "./cmBoxState";
 import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
-import { Facet, StateEffect, StateField, type EditorState } from "@codemirror/state";
+import { Annotation, Facet, StateEffect, StateField, type EditorState, type Text, type Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { linkWritten } from "../../shared/docLinks";
-import { insertLinkEdit, toggleCheckboxLines, toggleInlineWrap } from "../../shared/markdownEdit";
+import { linesWithoutTasks } from "../../shared/markdownBlocks";
+import { insertLinkEdit, toggleCheckboxLines, type UndoChange } from "../../shared/markdownEdit";
+import { toggleMarks } from "../../shared/markdownMarks";
+import { cursorsAfter, textChanges } from "../../shared/textChanges";
+import type { TableCellRange } from "../../shared/markdownTables";
+import { placeInSource } from "../../shared/markdownText";
 import { docByName } from "../../shared/namedLinks";
 import { dirName, relativePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
@@ -94,8 +100,42 @@ export const rawEditBlockField = StateField.define<{ from: number; to: number } 
 	},
 });
 
-export type TableWidgetHost = HTMLDivElement & {
-	__liveTableFocus?: (pos: number, opts?: { select?: boolean }) => boolean;
+/** What the keyboard was on in a drawn table or callout: the box, all it held and what was chosen in it, or cells marked. */
+export type BoxHeld =
+	| { on: "cell"; row: number; col: number; value: string; from: number; to: number }
+	| { on: "cells"; range: TableCellRange | null }
+	| { on: "title" | "body"; value: string; from: number; to: number };
+
+/** What a drawn table and a callout both tell of the box in use. */
+type BoxOwner = {
+	/** Where it begins in the document. */
+	__liveFrom?: () => number;
+	/** Where in the document the words stand that are chosen in it, or its caret when none are. */
+	__liveChosen?: () => { from: number; to: number } | null;
+	/** Where a place in its text stands on the page, counted from where it begins. */
+	__livePlace?: (at: number) => DOMRect | null;
+	/** What it holds, for `held` to open it again just as it was. */
+	__liveHeld?: () => BoxHeld | null;
+};
+
+export type TableWidgetHost = HTMLDivElement & BoxOwner & {
+	__liveTableFocus?: (pos: number, opts?: { select?: boolean; to?: number; held?: BoxHeld | null }) => boolean;
+	/** Marks all its cells. False when they were marked already. */
+	__liveMarkAll?: () => boolean;
+	/** Copies the cells that are marked. False when none is. */
+	__liveCopy?: () => boolean;
+	/** Copies the cells that are marked and empties them. False when none is, or nothing may be written. */
+	__liveCut?: () => boolean;
+	/** Pastes onto them, from the first one on. */
+	__livePaste?: () => boolean;
+	/** Writes the table afresh with its bars below one another. */
+	__liveFormat?: () => boolean;
+};
+
+/** What of the state decides whether a table or a callout is drawn, beside the document, the selection and the search. */
+export const blocksShownSig = (state: EditorState): string => {
+	const raw = state.field(rawEditBlockField, false);
+	return `${raw ? `${raw.from}-${raw.to}` : ""}:${state.field(keptDrawnField, false)?.join() ?? ""}`;
 };
 
 /** Stable fingerprint of active CM6 search state so block, inline, and code-highlight plugins stay synced. */
@@ -109,15 +149,91 @@ export function searchStateSig(state: EditorState): string {
 	}
 }
 
-export type CalloutWidgetHost = HTMLDivElement & {
-	__liveCalloutFocus?: (pos: number, opts?: { suppressEnter?: boolean }) => boolean;
+export type CalloutWidgetHost = HTMLDivElement & BoxOwner & {
+	__liveCalloutFocus?: (pos: number, opts?: { suppressEnter?: boolean; to?: number; held?: BoxHeld | null }) => boolean;
 };
 
 /**
- * If document offset `pos` falls inside a rendered interactive Table or Callout widget in `view`,
- * opens and focuses that exact table cell or callout title/body editor in place.
+ * Where a place in a drawn table or callout stands on the page, for CodeMirror to go to. It took the whole block for one
+ * place: a step of undo in a long one showed its end, and what was written in was out of sight. Before it, at its first
+ * place, the block is one unless it is written in.
  */
-export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select?: boolean; suppressEnter?: boolean }): boolean {
+export function placeInCard(dom: HTMLElement, at: number, length: number): DOMRect | null {
+	if (!dom.contains(document.activeElement)) {
+		if (at <= 0) return null;
+		// Right behind it the cursor of the text stands under it, where what is written next will be.
+		const all = dom.getBoundingClientRect();
+		if (at >= length) return new DOMRect(all.left, all.bottom + 4, 0, 20);
+	}
+	return (dom as BoxOwner & HTMLElement).__livePlace?.(at) ?? null;
+}
+
+const AS_IN_THE_BOX = ["fontFamily", "fontSize", "fontWeight", "fontStyle", "letterSpacing", "lineHeight", "tabSize", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft"] as const;
+/** Where the line of a place in a box of several lines stands on the page. No browser tells: the text is set once more. */
+export function lineInBox(box: HTMLTextAreaElement, at: number): DOMRect {
+	const [own, all] = [getComputedStyle(box), box.getBoundingClientRect()];
+	const [copy, mark] = [document.createElement("div"), document.createElement("span")];
+	for (const name of AS_IN_THE_BOX) copy.style[name] = own[name];
+	Object.assign(copy.style, { position: "absolute", top: "0", left: "0", visibility: "hidden", boxSizing: "border-box", width: `${box.clientWidth}px`, whiteSpace: "pre-wrap", overflowWrap: "break-word" });
+	copy.append(box.value.slice(0, at));
+	mark.textContent = "|";
+	copy.append(mark);
+	document.body.append(copy);
+	const [top, height] = [mark.offsetTop, mark.offsetHeight];
+	copy.remove();
+	return new DOMRect(all.left, all.top + box.clientTop + top - box.scrollTop, all.width, height);
+}
+
+type OnThePage = { top: number; bottom: number };
+/** Whether a place is in sight on a page that scrolls. */
+export function inSight(page: Element, place: OnThePage): boolean {
+	const { top, bottom, height } = page.getBoundingClientRect();
+	return height > 0 && place.top >= top && place.bottom <= bottom;
+}
+/** Scrolls the page until a place that is out of sight is in its middle. */
+export function intoSight(page: Element, place: OnThePage | null | undefined) {
+	if (!place || inSight(page, place)) return;
+	const { top, bottom } = page.getBoundingClientRect();
+	page.scrollTop += (place.top + place.bottom - top - bottom) / 2;
+}
+
+/**
+ * Brings the box that is written in into sight: the whole block where the page holds it, and else the line of the place.
+ * Of one that is higher than the page its nearest edge was shown: words that were found were not to be seen, and those
+ * that were went elsewhere on the page.
+ */
+export function showBox(card: BoxOwner & HTMLElement, at: number) {
+	const page = card.closest(".cm-md-host");
+	if (page && isHigher(card, page)) intoSight(page, card.__livePlace?.(at));
+	else card.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+function isHigher(block: Element, page: Element): boolean {
+	const { height } = page.getBoundingClientRect();
+	return height > 0 && block.getBoundingClientRect().height > height;
+}
+
+/**
+ * Gives a box the keyboard, with its caret where it is. Left to itself the browser goes to where the caret was before,
+ * which in a new box is behind its last word: a click into a long callout showed the callout's end. `y` is where the
+ * line was pressed on: drawn, the lines are higher than they are written, and it stays under the pointer.
+ */
+export function focusBox(box: HTMLTextAreaElement, y: number | null = null) {
+	const page = box.closest(".cm-md-host");
+	box.focus({ preventScroll: true });
+	if (!page || (y === null && !isHigher(box, page))) return box.scrollIntoView({ block: "nearest", inline: "nearest" });
+	const line = lineInBox(box, box.selectionStart);
+	const off = y === null ? 0 : (line.top + line.bottom) / 2 - y;
+	if (Math.abs(off) > line.height) page.scrollTop += off;
+	else intoSight(page, line);
+}
+
+/**
+ * If document offset `pos` falls inside a rendered interactive Table or Callout widget in `view`,
+ * opens and focuses that exact table cell or callout title/body editor in place. With `to`, what stands from `pos`
+ * to there is chosen in it, or the caret is at `pos` when the box does not hold all of it. With `held`, the box is
+ * opened just as it was then, also with what the document does not keep: an empty line at a callout's end.
+ */
+export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select?: boolean; suppressEnter?: boolean; to?: number; held?: BoxHeld | null }): boolean {
 	if (view.state.facet(readOnlyModeFacet)) return false;
 	const tables = view.dom.querySelectorAll<TableWidgetHost>(".cm-md-table-card");
 	for (const el of tables) {
@@ -128,6 +244,150 @@ export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select
 		if (el.__liveCalloutFocus?.(pos, opts)) return true;
 	}
 	return false;
+}
+
+/**
+ * The place in the Markdown of a cell or of a callout's text that a click on what it is drawn as is for: the box opened
+ * with its cursor at the end, and a word in the middle took a second click. Null when it is on nothing that is written.
+ */
+export function placeClicked(drawn: HTMLElement, e: MouseEvent, source: string, inline = false): number | null {
+	const caret = document.caretRangeFromPoint?.(e.clientX, e.clientY);
+	if (!caret || !drawn.contains(caret.startContainer)) return null;
+	const walk = document.createTreeWalker(drawn, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+	let [shown, at]: [string, number | null] = ["", null];
+	for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+		// The last word of a line and the first one of the next are not one.
+		if (node instanceof Element) shown += /^(?:STRONG|EM|A|CODE|DEL|MARK|SPAN|SUB|SUP|U|KBD)$/.test(node.tagName) ? "" : "\n";
+		else if (!node.parentElement?.closest("button, svg")) {
+			if (node === caret.startContainer) at = shown.length + caret.startOffset;
+			shown += node.nodeValue ?? "";
+		}
+	}
+	return at === null ? null : placeInSource(source, shown, at, inline);
+}
+
+/** The box that a press opened, and the place in it which that press was for. */
+let pressed: { box: HTMLTextAreaElement; at: number } | null = null;
+export function openedByPress(box: HTMLTextAreaElement | null, at: number | null, press: MouseEvent) {
+	pressed = box && at !== null ? { box, at } : null;
+	if (!box || at === null) return;
+	const under = (e: MouseEvent) => {
+		const place = document.caretPositionFromPoint?.(e.clientX, e.clientY);
+		return place?.offsetNode === box ? place.offset : null;
+	};
+	// Drawn along, the press chooses the words from there on, as in the text. The box may have other words under the
+	// pointer than were drawn, so what counts is how far it went: a hand that is not quite still chooses nothing.
+	const along = (e: MouseEvent) => {
+		const [from, now] = [under(press), under(e)];
+		if (!(e.buttons & 1) || from === null || now === null) return;
+		const to = Math.max(0, Math.min(box.value.length, at + now - from));
+		box.setSelectionRange(Math.min(at, to), Math.max(at, to), to < at ? "backward" : "forward");
+	};
+	document.addEventListener("mousemove", along);
+	document.addEventListener("mouseup", () => document.removeEventListener("mousemove", along), { once: true, capture: true });
+}
+
+/**
+ * The second press of a double-click, on a box that the first one opened: it chooses the word that was pressed, and a
+ * third press the line. The marks came in with the box, so another word stands under the pointer by then.
+ */
+export function pressedAgain(box: HTMLTextAreaElement, e: MouseEvent) {
+	e.stopPropagation();
+	if (e.detail < 2) pressed = null;
+	if (pressed?.box !== box) return;
+	const [{ value }, { at }] = [box, pressed];
+	const word = [...value.matchAll(e.detail === 2 ? /[\p{L}\p{N}_]+/gu : /[^\n]+/g)].find(({ index, 0: { length } }) => at >= index && at <= index + length);
+	if (!word) return;
+	e.preventDefault();
+	box.setSelectionRange(word.index, word.index + word[0].length);
+}
+
+/** Said when the text under an open box is not the one it was opened for, so that nothing is written over another one. */
+export const NOT_WRITTEN = "What was typed last is not in the document: the text there was changed at the same moment. Click it again.";
+
+/**
+ * Gives an open box the text it has after a change that was not made in it. Its cursor goes to where the text's cursor
+ * is, as an undo puts it; it was at the end of the box after every change. What is chosen stays so while others write.
+ */
+export function boxSays(box: HTMLTextAreaElement | HTMLInputElement, says: string, cursor: number | null, outside: boolean) {
+	const [chosen] = cursorsAfter([{ anchor: box.selectionStart ?? 0, head: box.selectionEnd ?? 0 }], textChanges(box.value, says), box.value);
+	box.value = says;
+	if (cursor === null || (outside && chosen!.anchor !== chosen!.head)) box.setSelectionRange(chosen!.anchor, chosen!.head);
+	else box.setSelectionRange(cursor, cursor);
+}
+
+/** Menus and dialogs borrow the keyboard: what had it has it again as they close. */
+const BORROWS = "[role=menubar], [role=menu], [role=dialog]";
+/** True when the keyboard goes to one of those: what it leaves is not done with. */
+export const onlyBorrowed = (next: EventTarget | null): boolean => next instanceof HTMLElement && Boolean(next.closest(BORROWS));
+/**
+ * Runs `gone` once the keyboard has left a drawn table or callout for good. The box stays open under a menu or a dialog:
+ * put away, it could not have the keyboard back, and what was typed next stood where the cursor of the text was.
+ */
+export function onceGone(root: HTMLElement, gone: () => void) {
+	requestAnimationFrame(() => {
+		const has = document.activeElement;
+		if (has && root.contains(has)) return;
+		if (has?.closest(BORROWS)) document.addEventListener("focusin", () => onceGone(root, gone), { once: true });
+		else gone();
+	});
+}
+
+/** Says of a change that it was typed or deleted in the box of a table's cell or of a callout, and where in it. */
+export const typedInBox = Annotation.define<UndoChange>();
+
+/**
+ * Watches a box for letters typed and deleted, which undo takes back several at a time. What comes back is asked as the
+ * box is written into the document, and tells what was done in it since it was last written: a blank at a cell's end is
+ * written with the letter after it. Null when it was something else, as a paste.
+ */
+export function watchTyping(box: HTMLTextAreaElement | HTMLInputElement): (e: Event) => UndoChange | null {
+	let written = box.value;
+	let seen = box.value;
+	// The longest wait for a letter since it was last written. A blank at a cell's end is not written, and the time ran on.
+	let [last, waited] = [0, 0];
+	// What was put into it by the app itself is no typing.
+	box.addEventListener("beforeinput", () => {
+		if (box.value !== seen) written = seen = box.value;
+	});
+	box.addEventListener("input", () => {
+		const now = performance.now();
+		[seen, waited, last] = [box.value, Math.max(waited, now - last), now];
+	}, true);
+	return (e) => {
+		const [before, wait] = [written, waited];
+		const { value } = box;
+		written = seen = value;
+		waited = 0;
+		const type = (e as InputEvent).inputType ?? "";
+		const kind = type === "insertText" || type === "insertCompositionText" ? "type" : type === "deleteContentBackward" ? "del" : null;
+		const at = box.selectionEnd ?? value.length;
+		const to = before.length - (value.length - at);
+		if (!kind || to < 0) return null;
+		let from = 0;
+		while (from < Math.min(at, to) && before[from] === value[from]) from++;
+		return { kind, box, from, to, at, waited: wait, composing: type === "insertCompositionText" };
+	};
+}
+
+/** What a transaction does, as undo has to know it. */
+export function undoChangeOf(tr: Transaction): UndoChange {
+	const boxed = tr.annotation(typedInBox);
+	const changed: UndoChange[] = [];
+	let typed: Text | null = null;
+	const kind = tr.isUserEvent("input.type") ? "type" : tr.isUserEvent("delete.backward") ? "del" : "other";
+	// The first letter beside a table has empty lines around it. The next one goes on behind it, not behind them.
+	const { main } = tr.startState.selection;
+	if (kind === "type" && tr.annotation(roomMade)) return { kind, from: main.from, to: main.to, at: tr.newSelection.main.head };
+	let same = true;
+	tr.changes.iterChanges((from, to, _from, at, inserted) => {
+		same &&= !changed.length || inserted.eq(typed!);
+		typed = inserted;
+		changed.push({ kind, from, to, at, composing: tr.isUserEvent("input.type.compose") });
+	});
+	// Several cursors write and delete the same. Changes that are not alike are something else.
+	if (!changed.length || !same || (boxed && changed.length > 1)) return { kind: "other", from: -1, to: -1, at: -1 };
+	return boxed ?? { ...changed.at(-1)!, ...(changed.length > 1 && { cursors: changed.length }) };
 }
 
 /**
@@ -148,10 +408,10 @@ export function applyMarkdownFormatToTextarea(el: HTMLTextAreaElement, actionId:
 	};
 
 	if (actionId in markers) {
-		const res = toggleInlineWrap(val, start, end, markers[actionId]!);
-		el.setRangeText(res.insert, res.changeFrom, res.changeTo, "select");
-		el.setSelectionRange(res.selFrom, res.selTo);
-		el.dispatchEvent(new Event("input", { bubbles: true }));
+		const { edits, chosen } = toggleMarks(val, [{ from: start, to: end }], markers[actionId]!);
+		for (const { from, to, insert } of edits.toReversed()) el.setRangeText(insert, from, to);
+		el.setSelectionRange(chosen[0]!.from, chosen[0]!.to);
+		if (edits.length) el.dispatchEvent(new Event("input", { bubbles: true }));
 		return true;
 	}
 	if (actionId === "md-link") {
@@ -166,7 +426,9 @@ export function applyMarkdownFormatToTextarea(el: HTMLTextAreaElement, actionId:
 		const lineEndRaw = val.indexOf("\n", end);
 		const lineEnd = lineEndRaw < 0 ? val.length : lineEndRaw;
 		const chunk = val.slice(lineStart, lineEnd);
-		const nextChunk = toggleCheckboxLines(chunk.split("\n")).join("\n");
+		const without = linesWithoutTasks(val);
+		const first = val.slice(0, lineStart).split("\n").length;
+		const nextChunk = toggleCheckboxLines(chunk.split("\n"), (at) => without(first + at)).join("\n");
 		const delta = nextChunk.length - chunk.length;
 		el.setRangeText(nextChunk, lineStart, lineEnd, "end");
 		if (start === end) el.setSelectionRange(Math.max(lineStart, start + delta), Math.max(lineStart, start + delta));

@@ -59,6 +59,7 @@ Observable, testable behaviors backed by ADR 0055, ADR 0038, [DEBUGGER-PROTOCOL.
 - For `REQ-11`, Trace Replay expression evaluation (`TraceVariableStore.evaluateInFrame`) performs safe case-insensitive variable/field/index lookup (`Locals → Me → Publics → Session`, `.` or `:`, 1-based SSL array indexing including `aGrid[1, 2]`) with no SSL expression evaluator. `Step Over`, `Step Into`, and `Step Out` advance flatly by `+1` trace step for v1; logpoints emit `[Logpoint] <message>` to Debug Console without pausing, while normal and conditional breakpoints pause.
 - For `REQ-12`, `DebugManager` persists DAP `initialize` capabilities (`supportsStepBack`, etc.) onto `DebugSessionState.capabilities`; the Debug toolbar and `Run → Step Back` enable Step Back during paused `dap-stdio` sessions whenever `supportsStepBack === true`. Same-line snapped DAP breakpoints are deduplicated cleanly in `syncDapBreakpointsForFile`.
 - For `REQ-14` and `REQ-16`, `DebugPanel` caches last-ready LSP symbols and SQL `.ds` language modes across tab closes and panel unmount/remount, reads closed pinned targets from disk (`session.scratchSymbols` / `backend.read`), and never puts `data-autofocus` on the Run button. Cold `Ctrl+Shift+F5` launches top-level (`procedure: undefined`) until a procedure is chosen in the panel.
+- For `REQ-14`, a breakpoint is marked in the open text (`followOpenTexts` in `debugMarks.ts`), so that it goes with its line whoever writes and whether an editor shows the script or not. Lines that change place are known by what they say (`linesAfter` in `lineMoves.ts`): moved, sorted, joined, laid out anew or written by another program. A breakpoint goes with a line that is deleted, and Undo brings both back; after Undo and Redo each is at the line where it was in that text. A line that another program both moves and rewrites in one step is not known again.
 - For `REQ-18`, Result Grid paginates at 200 rows/page, keeps 50-entry REPL command history (`ArrowUp`/`ArrowDown`), caps Console and SQL Trace at 500 entries each, and renders `NULL` cells distinctly (`NULL` or `"" (NULL)` under `:NULLASBLANK`).
 - For `REQ-19`, active debug shortcuts never fire inside `.term-xterm`, Settings (`centerView === "settings"`), open menus (`.menu-pop`, `.row-menu`, `.menubar-menus`), or when overridden by non-empty user `keys`/`editorKeys`/`markdownKeys`.
 
@@ -156,6 +157,12 @@ Append-only log of changes from the initial design.
 | `2026-12-05` | Cycle 2 QA ratchets | `C2-D1..12, P2-D1..3` | All-root Primary, .ds SSL/NULLASBLANK, EPIPE, store/rename/params, F-keys, gutter & flex CSS. |
 | `2026-12-08` | Cycle 3 QA ratchets | `C3-D1..8, P2-D1..2` | Cross-URL/token auth, reset modals/params, redaction, Win/UNC paths, rename/tab sync & real tests. |
 | `2026-12-23` | No bridge set | Text only | The notice has `Set it`, which opens the setting. |
+| `2026-12-27` | Line moved elsewhere | Breakpoint was gone | Each goes with its line. Where that was deleted it stays at the place. |
+| `2026-12-27` | Script behind a tab | Stayed at a number | Breakpoints are held in the open text, not in an editor, and go with their lines there too. |
+| `2026-12-27` | Undo and Redo | Lost, or elsewhere | Each is where it was in that text. One that went with a deleted line comes back with it. |
+| `2026-12-27` | Closed unsaved | Lines went with it | Breakpoints are at the lines of the file again. |
+| `2026-12-27` | Breakpoints | By place | A line is known by what it says when lines change place (`REQ-14`). |
+| `2026-12-27` | Rename, then Undo | One line off | Breakpoints are with their lines, those of deleted lines too. |
 
 ---
 
@@ -178,7 +185,7 @@ Default-FAIL traceability matrix. Status becomes `PASS` only after observed test
 | `REQ-11` | `PASS` | `unit, live-ui` | `test/debugAssurance.test.ts`, `test/debugBackend.test.ts` |
 | `REQ-12` | `PASS` | `unit, contract` | `test/debugAssurance.test.ts`, `test/debugBackend.test.ts` |
 | `REQ-13` | `PASS` | `unit, contract` | `test/debugAssurance.test.ts`, `test/debugBackend.test.ts` |
-| `REQ-14` | `PASS` | `unit, live-ui` | `test/debugViewAssurance.test.ts`, `test/debugUiAndContrast.test.ts` |
+| `REQ-14` | `PASS` | `unit, live-ui` | `test/debugViewAssurance.test.ts`, `test/lineMoves.test.ts`, `test/debugUiAndContrast.test.ts` |
 | `REQ-15` | `PASS` | `unit, state-machine` | `test/debugViewAssurance.test.ts`, `test/debugUiAndContrast.test.ts` |
 | `REQ-16` | `PASS` | `unit, live-ui` | `test/debugViewAssurance.test.ts`, `test/debugUiAndContrast.test.ts` |
 | `REQ-17` | `PASS` | `unit, live-ui` | `test/debugAssurance.test.ts`, `test/debugBackend.test.ts` |

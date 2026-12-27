@@ -99,7 +99,6 @@ import { activePath, canonical, documents, folderForPath, historyChanged, holdsP
 import { createWithText } from "../templater";
 import {
 	chooseDefaultLinksTab,
-	computeMinimalTextChange,
 	extractDisplayProperties,
 	freshResourceValue,
 	groupPropertiesForInspector,
@@ -113,6 +112,8 @@ import {
 	type InspectorPropertyFact,
 	type MarkdownLinksTab,
 } from "./markdownBridge";
+import { computeMinimalTextChange } from "../../shared/textChanges";
+import { ReadOnlyLine } from "./Rows";
 import { codeExcludeGlob, searchFor } from "./Search";
 
 type HoverCardState = HoverPreviewData & {
@@ -1915,10 +1916,7 @@ export function MarkdownInspector() {
 	return (
 		<div class="md-inspector" aria-label="Markdown document information">
 			<Show when={path() && isPathReadOnly(path()!)}>
-				<div class="panel-ro-banner" role="status">
-					<Icon name="lock" />
-					<span>Read-only file — metadata and frontmatter editing are disabled.</span>
-				</div>
+				<ReadOnlyLine what="file" off="Its properties can be read, and not changed." />
 			</Show>
 			{/* Compact Action Strip */}
 			<div class="md-insp-toolbar" role="toolbar" aria-label="Document actions">

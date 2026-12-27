@@ -47,17 +47,20 @@ import { flushDebugPersistedState, migrateDebugWorkspaceKey, pruneDebugStateForW
 import { reconcileTidyWorkspace, resetTidy } from "./agent/tidy";
 import { resetBuildRuns } from "./plan/buildRun";
 import { resetAssists } from "./plan/run";
+import { carryUndo, dropUndo } from "./editor/carryUndo";
 import { clearEditorViewStates } from "./editor/EditorGroup";
+import { forgetPath, keepPlaces, placesGoAlong, placesShown } from "./editor/places";
 import { invalidateImageCache } from "./editor/imageResolve";
 import { hasConflictMarks } from "../shared/gitStatus";
 import { baseName, dirName, isInside, plainFileError } from "../shared/paths";
 import { lineEnds } from "../shared/fileKind";
-import { tableTextToWrite } from "../shared/csv";
+import { isTablePath, tableTextToWrite } from "../shared/csv";
 import { isPlanPath } from "./plan/model";
 import { recheckPlans, trackPlan } from "./plan/check";
 import { trackDoc, trackJson, trackToml, trackXml } from "./docCheck";
 import { recall, remember } from "./graph/canvas";
 import { packPlaces, packTabs, packViews, placesKey, tabsKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
+import { writeAnew } from "./editor/writeAnew";
 import { movedAcross, othersOf, placed, previewed, rightOf, withPin } from "../shared/tabOrder";
 import { applyRecentPathDelete, applyRecentPathRename, mergeRecentPath } from "../shared/menuBar";
 import {
@@ -135,8 +138,6 @@ const [state, setStore] = createStore({
 	workspace: null as Workspace | null,
 	/** The open folder's project settings; null until a folder is open. */
 	project: null as Project | null,
-	/** The "set up project" offer was turned down for this folder. */
-	setupDismissed: false,
 	info: null as Info | null,
 	lsp: { state: "stopped" } as LspState,
 	settings: structuredClone(DEFAULT_SETTINGS) as Settings,
@@ -162,6 +163,9 @@ const [state, setStore] = createStore({
 	/** Every notice not cleared yet, on screen or not: what the bell in the status bar opens. */
 	notices: [] as Message[],
 	noticesOpen: false,
+	/** What was said last and is not shown (`mention`), and how often something was. */
+	mentioned: "",
+	mentions: 0,
 	/** The newest notice that was there when that list was last looked at. */
 	noticesSeen: 0,
 	output: [] as string[],
@@ -224,6 +228,23 @@ export function notify(text: string, kind: Message["kind"] = "info", action?: Me
 	};
 	setTimeout(leave, NOTICE_MS);
 }
+
+/**
+ * Says what was done where the window shows it by itself: the files of a commit leave the list, the branch in the status
+ * bar has another name, pasted cells are there and chosen. As in VS Code that puts no notice over the work (ADR 0103):
+ * Output has it, and it is read aloud.
+ */
+export function mention(text: string) {
+	const safe = redactSecrets(text);
+	log(safe, "studio", "info");
+	setState((s) => {
+		s.mentioned = safe;
+		s.mentions += 1;
+	});
+}
+
+/** What came of something that shows by itself when it is done. Not done, it is a notice, which says why. */
+export const mentionDone = (done: boolean, text: string) => (done ? mention(text) : notify(text, "error"));
 
 /** Takes notices off the screen; the bell still has them. */
 export const tuckAway = (ids: readonly number[]) =>
@@ -917,7 +938,6 @@ async function hydrateOpenedWorkspace(workspace: Workspace, seq: number, prevKey
 		s.centerView = "editors";
 		s.treeVersion += 1;
 		s.project = null;
-		s.setupDismissed = false;
 	});
 	// Update threads & debug store AFTER `state.workspace` points at the new workspace so hydration and
 	// breakpoint filtering evaluate against the new folder list (never leaking removed roots on same-Primary resets; C3-1).
@@ -1143,7 +1163,7 @@ export async function addWorkspaceFolder(
 		if (!updated || workspaceResetEpoch() !== startEpoch) return null;
 		await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
 		const addedFolder = workspaceFolders(updated).at(-1);
-		if (addedFolder) notify(`Added “${addedFolder.name}” to workspace.`);
+		if (addedFolder) mention(`Added “${addedFolder.name}” to workspace.`);
 		return updated;
 	} finally {
 		liveMutationsInFlight--;
@@ -1242,7 +1262,7 @@ export async function removeWorkspaceFolder(folderPath: string): Promise<boolean
 		// Not done, because another window has the folder this needs: the backend has said so (ADR 0072).
 		if (workspaceFolders(updated).some((f) => canonical(f.path) === canonical(target.path))) return false;
 		await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey, closedFolder: target.path });
-		notify(`Removed “${target.name}” from workspace.`);
+		mention(`Removed “${target.name}” from workspace.`);
 		return true;
 	} finally {
 		liveMutationsInFlight--;
@@ -1273,7 +1293,7 @@ export async function setPrimaryFolder(folderPath: string): Promise<boolean> {
 		if (!updated || workspaceResetEpoch() !== startEpoch) return false;
 		if (canonical(updated.root) !== canonical(target.path)) return false; // Another window has it (ADR 0072).
 		await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
-		notify(`“${target.name}” is now the Primary workspace folder.`);
+		mention(`“${target.name}” is now the Primary workspace folder.`);
 		return true;
 	} finally {
 		liveMutationsInFlight--;
@@ -1336,7 +1356,7 @@ export async function setFolderReadOnly(folderPath: string, readOnly: boolean): 
 		if (!updated || workspaceResetEpoch() !== startEpoch) return false;
 		if (Boolean(workspaceFolders(updated).find((f) => canonical(f.path) === canonical(target.path))?.readOnly) !== readOnly) return false; // Another window has it (ADR 0072).
 		await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
-		notify(readOnly ? `“${target.name}” marked read-only.` : `“${target.name}” is now writable.`);
+		mention(readOnly ? `“${target.name}” marked read-only.` : `“${target.name}” is now writable.`);
 		return true;
 	} finally {
 		liveMutationsInFlight--;
@@ -1475,7 +1495,6 @@ export async function closeWorkspace(): Promise<boolean> {
 			s.centerView = "editors";
 			s.treeVersion += 1;
 			s.project = null;
-			s.setupDismissed = false;
 		});
 		loadRecentFilesForWorkspace(null);
 		flush();
@@ -1548,29 +1567,46 @@ let places: { root: string; at: Map<string, FilePlace> } | null = null;
 let placesTimer: ReturnType<typeof setTimeout> | undefined;
 const placesOf = (root: string) => (places?.root === root ? places : (places = { root, at: unpackPlaces(recall(placesKey(root))) })).at;
 
+/** A file that both halves of the window show has a place in each, kept beside its own by the number of the half. */
+const inHalf = (path: string, group: number) => `${path}\n${group}`;
+
 function writePlaces() {
 	clearTimeout(placesTimer);
 	placesTimer = undefined;
-	if (places) remember(placesKey(places.root), packPlaces(places.at));
+	if (!places) return;
+	const { workspace, groups } = snapshot(state);
+	const here = places.root === workspaceKey(workspace);
+	// With one half left there is nothing to tell apart any more.
+	if (here && tabsReadyNow && groups.length < 2) for (const key of [...places.at.keys()]) if (key.includes("\n")) places.at.delete(key);
+	const at = new Map(places.at);
+	// The half that moved last is not the one that is left when a half is closed.
+	const shown = here ? placesShown() : [];
+	for (const { path, group, place } of shown)
+		if (shown.some((other) => other.path === path && other.group !== group)) at.set(inHalf(path, group), place);
+		else if (at.has(path)) places.at.set(path, place), at.set(path, place);
+	remember(placesKey(places.root), packPlaces(at));
 }
+const writePlacesSoon = () => void (placesTimer ??= setTimeout(writePlaces, 500));
 
-/** Keeps where the cursor and the scroll are in a file, for the next time the folder is opened. */
+/** Keeps where the cursor and the scroll are in a file, for the next time the folder is opened, and for a view of another kind. */
 export function rememberPlace(path: string, place: FilePlace) {
 	const root = workspaceKey(snapshot(state).workspace);
-	if (!root || !tabsReadyNow || isUntitled(path)) return;
+	if (!root || !tabsReadyNow) return;
 	// Another folder's, still waiting to be written.
 	if (places && places.root !== root) writePlaces();
 	const at = placesOf(root);
 	// Put last: the files used longest ago are the ones let go.
 	at.delete(path);
 	at.set(path, place);
-	if (placesTimer === undefined) placesTimer = setTimeout(writePlaces, 500);
+	writePlacesSoon();
 }
 
 /** A file that was closed opens at its top the next time, as it does within a session. */
 function forgetPlace(path: string) {
 	const root = workspaceKey(snapshot(state).workspace);
-	if (root && tabsReadyNow && placesOf(root).delete(path) && placesTimer === undefined) placesTimer = setTimeout(writePlaces, 500);
+	if (!root || !tabsReadyNow) return;
+	const at = placesOf(root);
+	for (const key of [...at.keys()]) if (key === path || key.startsWith(`${path}\n`)) at.delete(key), writePlacesSoon();
 }
 
 /** Where a file was left the last time; nothing for one that was closed since, or never opened. */
@@ -1579,7 +1615,16 @@ export function rememberedPlace(path: string): FilePlace | undefined {
 	return root ? placesOf(root).get(path) : undefined;
 }
 
-if (typeof window !== "undefined") window.addEventListener?.("pagehide", () => placesTimer !== undefined && writePlaces());
+/** Where it was left in this half of the window, if both showed it the last time. That counts once, and before where the other half is. */
+export function takePlaceInHalf(path: string, group = 0): FilePlace | undefined {
+	const root = workspaceKey(snapshot(state).workspace);
+	const [at, key] = [root ? placesOf(root) : undefined, inHalf(path, group)];
+	const place = at?.get(key);
+	at?.delete(key);
+	return place;
+}
+
+if (typeof window !== "undefined") window.addEventListener?.("pagehide", writePlaces);
 
 /** The side panels there are, and the bottom ones: what a kept choice must be one of. */
 const LEFT_VIEWS: readonly PanelId[] = ["explorer", "objects", "palette", "reference", "search", "history", "health", "agent", "docs", "git", "debug"];
@@ -1685,7 +1730,8 @@ export async function restoreTabs() {
 				// A document with no file yet comes back where it was, if it was left with text.
 				if (isUntitled(path)) {
 					const kept = keptPending.get(path);
-					if (kept && attachUntitledKept(kept)) tabs.push(path);
+					// In the second half it is there already.
+					if ((kept && attachUntitledKept(kept)) || docs.has(path)) tabs.push(path);
 					continue;
 				}
 				if (!isInsideWorkspace(path, snapshot(state).workspace)) continue;
@@ -2290,6 +2336,9 @@ export function planMode(_path: string, group?: number): PlanViewMode {
 export function setPlanMode(_path: string, mode: PlanViewMode, group?: number) {
 	setState((s) => {
 		const g = group ?? s.activeGroup;
+		// The view set here is the one that plans open in from then on. The other half of a split, which may never have been
+		// given one, stays as it is: it was turned too.
+		for (const each of s.groups) each.planMode ??= resolvePlanMode(undefined, s.planViewMode);
 		if (s.groups[g]) s.groups[g]!.planMode = mode;
 		if (shouldUpdateDefaultMode(group, s.groups.length)) {
 			s.planViewMode = mode;
@@ -2330,6 +2379,8 @@ export function setMarkdownMode(path: string, mode: MarkdownViewMode, group?: nu
 	viewChosen(path);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
+		// As with plans: Ctrl+E in one half of a split turned both.
+		for (const each of s.groups) each.mdMode ??= resolveMarkdownMode(undefined, s.mdViewMode, s.settings.livePreview);
 		if (s.groups[g]) s.groups[g]!.mdMode = mode;
 		if (shouldUpdateDefaultMode(group, s.groups.length)) {
 			s.mdViewMode = mode;
@@ -2364,6 +2415,7 @@ export function setTableTextMode(path: string, text: boolean, group?: number) {
 	viewChosen(path);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
+		for (const each of s.groups) each.tableText ??= resolveTableTextMode(undefined, s.tableTextDefault);
 		if (s.groups[g]) s.groups[g]!.tableText = text;
 		if (shouldUpdateDefaultMode(group, s.groups.length)) {
 			s.tableTextDefault = text;
@@ -2422,6 +2474,8 @@ export function newUntitled(group = snapshot(state).activeGroup, language = "pla
 	// Not a name that unsaved text is still kept under, either: the two would be one document the next time.
 	while (docs.has(`untitled:Untitled-${n}`) || keptPending.has(`untitled:Untitled-${n}`)) n++;
 	const path = `untitled:Untitled-${n}`;
+	// An earlier one of this name may have been left somewhere.
+	forgetPlace(path);
 	attachUntitled(path, "", language);
 	closeComparison();
 	closeReplaceableReview();
@@ -2475,6 +2529,41 @@ function attachUntitledKept(kept: KeptText): boolean {
 		s.dirty[kept.path] = true;
 	});
 	return true;
+}
+
+/** What was not saved in it is given up: what goes with the lines, as breakpoints do, is where the file has them again. */
+function giveUpUnsaved(doc: Doc) {
+	if (!doc.binary && !doc.model.isDisposed()) writeAnew(doc.model, doc.savedText, []);
+}
+
+/** What a file is shown as, by its name. */
+const shownAs = (path: string) => (isPlanPath(path) ? "chart" : isTablePath(path) ? "table" : /\.(md|markdown)$/i.test(path) ? "document" : "code");
+
+/** Where one is in an open file goes along to another path. Each kind of view knows its own places; from one to another the line and the column go. */
+function placeGoesAlong(from: string, to: string) {
+	placesGoAlong(from, to);
+	const place = rememberedPlace(from);
+	if (place) rememberPlace(to, place);
+	forgetPlace(from);
+	if (shownAs(from) !== shownAs(to)) forgetPath(to);
+}
+
+/** The file that had this path has another one. Its views kept their places by the first one as they went, and what comes to be there next is a new file. */
+function nothingLeftOf(path: string) {
+	clearEditorViewStates(path);
+	forgetPath(path);
+	forgetPlace(path);
+}
+
+/** An open file goes on under another path, as `now`: where one is in it, and what can be undone, are there too. Says whether Undo is. */
+function goesOnAs(now: Doc, was: Doc): boolean {
+	placeGoesAlong(was.path, now.path);
+	return carryUndo(was.model, now.model);
+}
+
+/** Its view is a new one then, and what had the keyboard in the old one is gone: the new one has it. */
+function keyboardGoesAlong() {
+	if (typeof document !== "undefined" && document.activeElement === document.body) focusEditor();
 }
 
 function disposeDoc(doc: Doc) {
@@ -3265,12 +3354,15 @@ export async function closeTab(
 	}
 	if (removedGroup) removeRecentGroup(group);
 	clearEditorViewStates(closePath, group);
+	takePlaceInHalf(closePath, group);
+	writePlacesSoon();
 	if (!snapshot(state).groups.some((g) => g.tabs.includes(closePath))) {
 		flush();
 		clearEditorViewStates(closePath);
 		forgetPlace(closePath);
 		const doc = docs.get(closePath);
 		if (doc) {
+			if (snapshot(state).dirty[closePath] && !isUntitled(closePath)) giveUpUnsaved(doc);
 			docs.delete(closePath);
 			disposeDoc(doc);
 			setState((s) => {
@@ -3359,9 +3451,6 @@ export async function closeAllTabs(only?: number, options?: { prompt?: typeof ch
 	}
 }
 
-/** Told when a tab is about to leave its group for another: the group keeps where the cursor was in it, to hand on. */
-export const tabLeaving = new Set<(group: number, path: string) => void>();
-
 /** Moves the open tab to the other group, making one when there is only one. The keyboard's way to do what a drag does. */
 export function sendTabAcross() {
 	const cur = snapshot(state);
@@ -3381,7 +3470,7 @@ export function sendTabAcross() {
 export function moveTab(path: string, from: number, to: number, before: string | null) {
 	// A tab that is put somewhere by hand is one to keep.
 	keepTab(path);
-	if (from !== to) tabLeaving.forEach((told) => told(from, path));
+	if (from !== to) keepPlaces(path, from);
 	const curGroups = snapshot(state).groups as Group[];
 	const next = movedAcross(curGroups, path, from, to, before);
 	const removedGroup = next.groups.length < curGroups.length;
@@ -3490,6 +3579,14 @@ pathChanges.renamed.add((rename) => {
 	for (let i = 0; i < closedTabs.length; i++) {
 		closedTabs[i] = rename(closedTabs[i]!);
 	}
+	// Where it was left, for the next time the folder is opened.
+	const root = workspaceKey(snapshot(state).workspace);
+	for (const [key, place] of root ? [...placesOf(root)] : []) {
+		const [path, half] = key.split("\n") as [string, string?];
+		if (rename(path) === path) continue;
+		forgetPlace(path);
+		rememberPlace(half === undefined ? rename(path) : inHalf(rename(path), +half), place);
+	}
 });
 
 pathChanges.gone.add((gone) => {
@@ -3555,9 +3652,10 @@ export function fileRenamed(oldPath: string, newPath: string) {
 			prevTarget.mtime = doc.mtime;
 			prevTarget.model.setEOL(doc.model.getEOL() === "\r\n" ? monaco.editor.EndOfLineSequence.CRLF : monaco.editor.EndOfLineSequence.LF);
 			if (prevTarget.model.getValue() !== text) {
-				prevTarget.model.pushEditOperations([], [{ range: prevTarget.model.getFullModelRange(), text }], () => null);
+				writeAnew(prevTarget.model, text, monaco.editor.getEditors());
 			}
 			prevTarget.savedVersion = !dirty && text === doc.savedText ? prevTarget.model.getAlternativeVersionId() : -1;
+			placeGoesAlong(path, target);
 			moved = prevTarget;
 		} else {
 			if (prevTarget && prevTarget !== doc) {
@@ -3565,6 +3663,8 @@ export function fileRenamed(oldPath: string, newPath: string) {
 				staleTarget = prevTarget;
 			}
 			moved = attach(target, text, { text: doc.savedText, mtime: doc.mtime });
+			// The numbers of its versions are those of before: Undo back to what was saved leaves nothing to save.
+			if (goesOnAs(moved, doc)) moved.savedVersion = dirty ? doc.savedVersion : moved.model.getAlternativeVersionId();
 			moved.encoding = doc.encoding;
 			moved.binary = doc.binary;
 		}
@@ -3591,8 +3691,9 @@ export function fileRenamed(oldPath: string, newPath: string) {
 	});
 	// Commit updated tabs before disposing old Monaco models so editors detach first.
 	flush();
+	keyboardGoesAlong();
 	for (const { path, target, doc, staleTarget } of moves) {
-		clearEditorViewStates(path);
+		nothingLeftOf(path);
 		invalidateImageCache(path);
 		invalidateImageCache(target);
 		if (staleTarget) disposeDoc(staleTarget);
@@ -3937,14 +4038,16 @@ export async function save(
 					: monaco.editor.EndOfLineSequence.LF;
 			existing.model.setEOL(nextEol);
 			if (existing.model.getValue() !== currentText) {
-				existing.model.pushEditOperations([], [{ range: existing.model.getFullModelRange(), text: currentText }], () => null);
+				writeAnew(existing.model, currentText, monaco.editor.getEditors());
 			}
 			existing.savedVersion = stillDirty ? -1 : existing.model.getAlternativeVersionId();
 			realDoc = existing;
+			placeGoesAlong(path, target);
 		} else {
 			realDoc = attach(target, currentText, { text, mtime: created.mtime });
+			const undone = goesOnAs(realDoc, doc);
 			// The editor's text may differ from the file's in its line ends alone, and is saved all the same.
-			realDoc.savedVersion = stillDirty ? -1 : realDoc.model.getAlternativeVersionId();
+			realDoc.savedVersion = !stillDirty ? realDoc.model.getAlternativeVersionId() : undone ? version : -1;
 			realDoc.encoding = created.encoding ?? doc.encoding ?? "utf-8";
 		}
 		setState((s) => {
@@ -3967,10 +4070,14 @@ export async function save(
 		});
 		// Commit the promoted tab before disposing the untitled Monaco model so editors detach first.
 		flush();
+		keyboardGoesAlong();
 		// A file that had a name keeps it, and what is known of it: it is another one that is open now.
 		if (!named) pathChanges.renamed.forEach((told) => told((p) => (p === path ? target : p)));
-		clearEditorViewStates(path);
+		if (named) clearEditorViewStates(path);
+		else nothingLeftOf(path);
 		if (wasBinary) invalidateImageCache(target);
+		// The first file is as it was saved, and its steps of Undo are the new one's.
+		if (named) giveUpUnsaved(doc), dropUndo(doc.model);
 		if (docs.get(path) === doc) docs.delete(path);
 		disposeDoc(doc);
 		session.saved(realDoc.model);
@@ -4007,6 +4114,8 @@ export async function save(
 		options.unasked?.("its workspace folder is read-only");
 		return false;
 	}
+	// Undo stops at what is saved here before it goes on back.
+	doc.model.pushStackElement();
 	const version = doc.model.getAlternativeVersionId();
 	// A table Excel wrote keeps its bare LF inside cells: the model made every line end of it CRLF when it was opened.
 	const text = tableTextToWrite(path, doc.model.getValue(), doc.savedText);
@@ -4334,7 +4443,7 @@ function applyFileToDoc(path: string, doc: Doc, file: { text: string; mtime: num
 	// has now, and a change of line ends would survive the revert unseen.
 	// A text of one line has no line end to go back to: the editor keeps the kind it gave it when it was opened.
 	if (file.text.includes("\n")) doc.model.setEOL(lineEnds(file.text) === "\r\n" ? monaco.editor.EndOfLineSequence.CRLF : monaco.editor.EndOfLineSequence.LF);
-	doc.model.pushEditOperations([], [{ range: doc.model.getFullModelRange(), text: file.text }], () => null);
+	writeAnew(doc.model, file.text, monaco.editor.getEditors());
 	doc.savedText = file.text;
 	doc.savedVersion = doc.model.getAlternativeVersionId();
 	doc.mtime = file.mtime;
@@ -4600,7 +4709,6 @@ export async function handleRemoteWorkspaceChange(
 			s.treeVersion += 1;
 			s.kindVersion += 1;
 			s.project = null;
-			s.setupDismissed = false;
 		});
 		loadRecentFilesForWorkspace(null);
 		flush();
@@ -4658,7 +4766,6 @@ export async function handleRemoteWorkspaceChange(
 			s.treeVersion += 1;
 			s.kindVersion += 1;
 			s.project = null;
-			s.setupDismissed = false;
 		});
 		if (sameKeyReset) {
 			syncWorkspaceThreads(canonical(nextKey), nextKey, true);

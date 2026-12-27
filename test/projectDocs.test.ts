@@ -719,6 +719,9 @@ describe("tickets from a ticket system's export", () => {
 		const description = "As an analyst I want it refused.\n\n### Acceptance criteria\n\n1. Every lot is checked\n2. The caller gets a list\n   of the lots\n\n3. A lot in quarantine is refused\n\nSee the SOP.\n\n- not one of them";
 		const list = "- [ ] Every lot is checked\n- [ ] The caller gets a list\n  of the lots\n- [ ] A lot in quarantine is refused";
 		expect(acceptanceIn(description)).toBe(list);
+		// Nobody at an exporting ticket system has to say it in our words.
+		expect(acceptanceIn("Make it so.\n\nDone when\n- One\n- Two")).toBe("- [ ] One\n- [ ] Two");
+		expect(acceptanceIn("It is done when\n- One")).toBe("");
 		expect(acceptanceIn("**Acceptance criteria:**\n* One\n  * and under it\n* Two")).toBe("- [ ] One\n  - and under it\n- [ ] Two");
 		// Nothing is made of words that only mention it, nor of a heading with no list.
 		expect(acceptanceIn("The acceptance criteria are:\n- One")).toBe("");

@@ -243,7 +243,7 @@ async function host(folder: string) {
 		const f = await browser.page<any>("front");
 		const fresh = f.notices.filter((n: string) => !seen.has(n));
 		seen = new Set(f.notices);
-		log("act", { what, ...more, still, keyboard: f.keyboard, dialogs: f.dialogs.length, editors: f.editors });
+		log("act", { what, ...more, still, keyboard: f.keyboard, dialogs: f.dialogs.length, editors: f.editors, ...(f.stood.length ? { stood: f.stood } : {}) });
 		for (const text of fresh) log("notice", { text });
 		return [`Keyboard: ${f.keyboard}.`, ...f.dialogs.map((d: string) => `Open in front: ${d}`), ...fresh.map((n: string) => `Notice: ${n}`), ...(agentBusy ? ["The agent is at work."] : [])].join("\n");
 	};

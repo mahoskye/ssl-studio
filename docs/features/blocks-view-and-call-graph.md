@@ -3,7 +3,7 @@
 - **Status:** `Active`
 - **Area:** `src/view/blocks/{BlocksView,model,blocksBridge}.*`, `src/view/graph/{GraphView,model,canvas,unfold,load,picture,Finder,Minimap,graphBridge,graphExtra}.*`, `src/view/panels/{Palette,registry}.*`, `src/view/editor/EditorGroup.tsx`, `src/view/lsp/session.ts`, `src/view/{App,commands,style}.*`
 - **Last Verified:** `2026-12-14`
-- **Related Docs:** [ARCHITECTURE.md](../ARCHITECTURE.md), [LSP-REQUESTS.md](../LSP-REQUESTS.md), [UI-DESIGN.md](../UI-DESIGN.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0007](../adr/0007-design-is-a-requirement.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-the-blocks-view-builds-from-the-tree-the-language-server-sends.md), [ADR 0010](../adr/0010-blocks-and-text-share-one-edit-history.md), [ADR 0011](../adr/0011-large-call-graphs-fold-by-script-and-folder-before-layout.md), [ADR 0027](../adr/0027-ui-polish-standards.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0050](../adr/0050-hide-filter-and-search-bars-behind-ctrl-f.md), [ADR 0054](../adr/0054-formatting-and-indentation-are-opt-in.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Settings, Themes & Customizations](settings-themes-and-customizations.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+- **Related Docs:** [ARCHITECTURE.md](../ARCHITECTURE.md), [LSP-REQUESTS.md](../LSP-REQUESTS.md), [UI-DESIGN.md](../UI-DESIGN.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0011](../adr/0011-a-picture-is-of-what-can-be-followed.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md), [ADR 0054](../adr/0054-formatting-and-indentation-are-opt-in.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Settings, Themes & Customizations](settings-themes-and-customizations.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
 
 ---
 
@@ -147,6 +147,9 @@ Append-only log of changes from the initial design.
 | `2026-12-25` | Graph at the start | Calls missing | It waits until the server has read the project, and says so. |
 | `2026-12-25` | Keyboard in graph | Nowhere at first | The script it opens on has the keyboard, and has it again on coming back. |
 | `2026-12-25` | Tables of a script | Name of document | The table itself is named, where one document describes many. |
+| `2026-12-26` | Nobody calls it | Not to be asked | “Scripts nobody calls” shows them in the picture and as a list (ADR 0099). |
+| `2026-12-26` | Tests of a project | The set folder | Without settings, a folder called `Tests` holds tests too, also within the code. |
+| `2026-12-27` | Count in the graph | Cut when narrow | It leaves free what the overview takes, and no more. |
 
 ---
 

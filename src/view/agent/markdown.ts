@@ -188,8 +188,12 @@ export function finishReplyHtml(cleanHtml: string, index?: ReplyLinkIndex): stri
 export function renderReply(text: string, index?: ReplyLinkIndex): string {
 	const resolved = index ?? buildReplyLinkIndex(docs(), state.workspace?.root);
 	const clean = sanitizer().sanitize(replyMarkup(text), REPLY_PURIFY_CONFIG);
-	return finishReplyHtml(clean, resolved);
+	return nameBreaks(finishReplyHtml(clean, resolved));
 }
+
+/** Lets a name in a cell of a table go on to a next line after one of its marks: in the side panel's width it was cut within a word. */
+export const nameBreaks = (html: string) =>
+	html.replace(/<td\b[^>]*>.*?<\/td>/gs, (cell) => cell.replace(/<code>([^<]*)<\/code>/g, (_whole, name: string) => `<code>${name.replace(/([/\\._])(?=[A-Za-z])/g, "$1<wbr>")}</code>`));
 
 function safeDecode(value: string): string {
 	try {

@@ -6,7 +6,8 @@
 // means that a test names the ID), and site/ entries stay self-contained and clean.
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
+import { fileLinks } from "../src/shared/docLinks";
 import { checkTables } from "../src/shared/docTables";
 import { breaks } from "./breaks";
 
@@ -136,6 +137,14 @@ describe("Living feature specs CI traceability gate (docs/features/)", () => {
 			return [file, `${held.size} of ${parseFeatureSpec(file).verifiedRows.size}`];
 		});
 		expect(shown.toSorted()).toEqual(are.toSorted());
+	});
+
+	test("every link from one document of this repository to a file of it leads there", () => {
+		const docs = [...readdirSync(join(REPO_ROOT, "docs"), { recursive: true, encoding: "utf8" }).filter((path) => path.endsWith(".md")).map((path) => join(REPO_ROOT, "docs", path)), ...["README.md", "AGENTS.md"].map((name) => join(REPO_ROOT, name))];
+		const links = docs.flatMap((doc) => fileLinks(readFileSync(doc, "utf8")).map(({ file, line }) => ({ doc, line, to: resolve(dirname(doc), file) })));
+		expect(links.length).toBeGreaterThan(500);
+		// Another repository beside this one is not there on every computer.
+		expect(links.filter(({ to }) => to.startsWith(REPO_ROOT + sep) && !existsSync(to)).map(({ doc, line, to }) => `${doc}:${line} ${to}`)).toEqual([]);
 	});
 });
 

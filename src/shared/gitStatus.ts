@@ -34,6 +34,8 @@ export type GitStatus = {
 	detached: boolean;
 	/** The repository has no commit yet. */
 	initial: boolean;
+	/** The id of the last commit, when there is one. */
+	head?: string;
 	/** The branch this one follows, when it follows one. */
 	upstream?: string;
 	/** Commits here that the followed branch does not have, and the other way round. */
@@ -84,6 +86,7 @@ export function parseStatus(text: string): GitStatus {
 		if (entry.startsWith("# branch.oid ")) {
 			oid = entry.slice(13);
 			status.initial = oid === "(initial)";
+			if (!status.initial) status.head = oid;
 		} else if (entry.startsWith("# branch.head ")) {
 			status.branch = entry.slice(14);
 			status.detached = status.branch === "(detached)";
@@ -158,8 +161,15 @@ export const branchName = (status: GitStatus): string => branchLabel({ ...status
 /** The branch as the status bar says it: its name, and how far it is from the branch it follows. */
 export function branchLabel(status: GitStatus): string {
 	const far = [status.ahead ? `↑${status.ahead}` : "", status.behind ? `↓${status.behind}` : ""].filter(Boolean).join(" ");
-	return `${status.branch || "no branch"}${far ? ` ${far}` : ""}${status.merging === undefined ? "" : `, ${{ merge: "merging", "cherry-pick": "cherry-picking", revert: "reverting" }[status.step ?? "merge"]}`}`;
+	return `${status.branch || "no branch"}${far ? ` ${far}` : ""}${stepUnderWay(status)}`;
 }
+
+/** What of git's is begun and not finished, as it goes behind the branch's name. */
+export const stepUnderWay = (status: GitStatus | null | undefined): string =>
+	!status || status.merging === undefined ? "" : `, ${{ merge: "merging", "cherry-pick": "cherry-picking", revert: "reverting" }[status.step ?? "merge"]}`;
+
+/** What a button of a chosen file works on: with it, all the others that are chosen. */
+export const chosenSaid = (name: string, many: number): string => (many > 1 ? `${many} files` : name);
 
 export const NOTHING_STAGED = "Nothing is staged: stage the changes to commit";
 
@@ -225,6 +235,7 @@ export const GIT_ACTIONS = {
 	acceptIncoming: "Accept incoming",
 	acceptAllCurrent: "Accept all current",
 	acceptAllIncoming: "Accept all incoming",
+	acceptAllBoth: "Accept all both",
 	// As with "Accept current" and "Accept incoming": in a revert or a rebase the other side is no other branch.
 	currentChanges: "Show current changes",
 	incomingChanges: "Show incoming changes",
@@ -261,7 +272,7 @@ export function rowMenuEntries(file: GitFile, staged: boolean, inWorkspace = tru
 		...(ownRepo ? [] : (["separator"] as RowMenuEntry[])),
 		staged ? GIT_ACTIONS.unstage : GIT_ACTIONS.stage,
 		// Where git put its marks in, a side is taken in each place, and what git put together stays. Elsewhere it is taken whole.
-		...(!staged && kind === "conflict" && !ownRepo ? (file.twoTexts ? (file.settled ? [] : [GIT_ACTIONS.acceptAllCurrent, GIT_ACTIONS.acceptAllIncoming]) : file.gone === "both" ? [GIT_ACTIONS.acceptCurrent] : [GIT_ACTIONS.acceptCurrent, GIT_ACTIONS.acceptIncoming]) : []),
+		...(!staged && kind === "conflict" && !ownRepo ? (file.twoTexts ? (file.settled ? [] : [GIT_ACTIONS.acceptAllCurrent, GIT_ACTIONS.acceptAllIncoming, GIT_ACTIONS.acceptAllBoth]) : file.gone === "both" ? [GIT_ACTIONS.acceptCurrent] : [GIT_ACTIONS.acceptCurrent, GIT_ACTIONS.acceptIncoming]) : []),
 		// Where one side moved a text away, the marks hold all of it, and not the two lines that the other one changed.
 		// A side that removed the file changed nothing in it.
 		...(!staged && kind === "conflict" && !ownRepo && file.gone !== "both" ? (["separator", ...(file.gone === "there" ? [] : [GIT_ACTIONS.incomingChanges]), ...(file.gone === "here" ? [] : [GIT_ACTIONS.currentChanges])] as RowMenuEntry[]) : []),

@@ -70,7 +70,7 @@ import { gitStatus } from "../git";
 import { docAuditData, refreshDocAudit } from "../docAudit";
 import { changeLetter } from "../../shared/gitStatus";
 import { recall, remember } from "../graph/canvas";
-import { focusRowsBelow, FoldAll, IconButton, isFolded, Row, RowGroup, Rows, setFold, type Point } from "./Rows";
+import { focusRowsBelow, FoldAll, IconButton, isFolded, ReadOnlyLine, Row, RowGroup, Rows, setFold, type Point } from "./Rows";
 import { chooseFromMenu, type RowMenuEntry, rowMenuOpen } from "./RowMenu";
 import { Menu, type MenuItem } from "../Menu";
 import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
@@ -1869,6 +1869,8 @@ export function Docs() {
 	const reading = () => docsLoading() && !docs().length;
 	const failure = () => docsError();
 	const settled = () => !reading() && !failure();
+	/** What a group with nothing in it says, and how something gets there, where there is a New. */
+	const nothing = (what: string, how: string) => (settled() ? (isPrimaryReadOnly() ? what : `${what} ${how}`) : undefined);
 	const areas = createMemo(() => CATALOG_AREAS.filter((area) => area !== "schema" || folderParts(state.project?.schema ?? "schema").length > 0));
 	const staleCatalogs = createMemo(() => docs().filter((d) => d.exists && d.catalog?.stale));
 	const allDocChecks = createMemo(() => docChecks(docs(), areas()));
@@ -2421,8 +2423,10 @@ export function Docs() {
 		return paths;
 	});
 	// A registry is known by what it is called, not by its file's name.
+	/** A file that a folder lacks is listed to be made with a click. One that is read-only has only what there is. */
+	const listed = createMemo(() => docs().filter((d) => d.exists || !isDocTargetReadOnly(d.path)));
 	const shown = createMemo(() => {
-		const list = docs();
+		const list = listed();
 		if (!filtering()) return list;
 		const tagLower = activeTag()?.toLowerCase() ?? "";
 		const relLower = releaseFilter().trim().toLowerCase();
@@ -2641,23 +2645,21 @@ export function Docs() {
 				<p class="hint warn">project.toml could not be read, so the defaults apply: {state.project?.error}</p>
 			</Show>
 			<Show when={isPrimaryReadOnly()}>
-				<div class="panel-ro-banner" role="status">
-					<Icon name="lock" />
-					<span>Primary folder is read-only — documents can be read, while creating, editing, and project setup are disabled.</span>
-				</div>
+				<ReadOnlyLine what="folder" off="Documents can be read. Creating and changing them is off, and so is setting up the project." />
 			</Show>
-			<Show when={state.project && !state.project.configured}>
-				<div class="docs-setup">
-					<p class="hint">This folder is not set up as a project yet.</p>
+			{/* One quiet line where the project's files are listed: a folder works without them, and nothing else brings it up (ADR 0102). */}
+			<Show when={state.project && !state.project.configured && !isPrimaryReadOnly()}>
+				<p class="hint docs-setup">
+					Not set up as a project.{" "}
 					<button
-						class="primary"
-						disabled={isPrimaryReadOnly()}
-						title={isPrimaryReadOnly() ? "Unlock the Primary folder to set up project docs" : undefined}
-						onClick={() => !isPrimaryReadOnly() && void setUpProject()}
+						type="button"
+						class="link"
+						title="Adds project settings and the files this folder has not yet, such as README.md and AGENTS.md. It lists them first, and overwrites nothing."
+						onClick={() => void setUpProject()}
 					>
-						Set up project
+						Set up…
 					</button>
-				</div>
+				</p>
 			</Show>
 			<Show when={reading()}>
 				<p class="hint">Reading the project's documents…</p>
@@ -2848,31 +2850,31 @@ export function Docs() {
 											: "No active or waiting documents right now."}
 					</p>
 				</Show>
-				<Show when={has("project")}>
+				<Show when={has("project") && (state.project?.configured || listed().some((d) => d.group === "project"))}>
 					<Group title="Project" group="project" files={shown()} filtered={filtering()} />
 				</Show>
 				<Show when={state.project?.configured || docs().some((d) => d.group === "tickets" || d.group === "specs" || d.group === "knowledge" || d.group === "registries")}>
 					<Show when={has("tickets", "specs")}>
-						<Work files={shown()} filtered={filtering()} empty={settled() ? "No tickets yet. Use New, above, to add the ticket this work comes from." : undefined} />
+						<Work files={shown()} filtered={filtering()} empty={nothing("No tickets yet.", "Use New, above, to add the ticket this work comes from.")} />
 					</Show>
 					<Show when={has("knowledge")}>
-						<Knowledge files={shown()} filtered={filtering()} empty={settled() ? "Nothing kept yet. Use New, above, to write down a decision, a question or a snippet." : undefined} />
+						<Knowledge files={shown()} filtered={filtering()} empty={nothing("Nothing kept yet.", "Use New, above, to write down a decision, a question or a snippet.")} />
 					</Show>
 					<Show when={has("registries")}>
-						<Registries files={shown()} filtered={filtering()} empty={settled() ? "No registries yet. Use New, above, to start one: settings, files, database objects." : undefined} />
+						<Registries files={shown()} filtered={filtering()} empty={nothing("No registries yet.", "Use New, above, to start one: settings, files, database objects.")} />
 					</Show>
 				</Show>
 				<Show when={has("docs")}>
-					<Plain files={shown()} filtered={filtering()} empty={settled() ? "No Markdown files here yet. Use New, above, to add one." : undefined} />
+					<Plain files={shown()} filtered={filtering()} empty={nothing("No Markdown files here yet.", "Use New, above, to add one.")} />
 					<Show when={!filtering()}>
 						<OtherForms />
 					</Show>
 				</Show>
 				<Show when={has("schema")}>
-					<Schema files={shown()} filtered={filtering()} empty={settled() ? "Nothing described yet. Use New, above, to describe a table, a message or a file layout." : undefined} />
+					<Schema files={shown()} filtered={filtering()} empty={nothing("Nothing described yet.", "Use New, above, to describe a table, a message or a file layout.")} />
 				</Show>
 				<Show when={has("plans")}>
-					<Group title="Plans" folder={folderOf("plans")} group="plans" files={shown()} filtered={filtering()} empty={settled() ? "No plans yet. Use New, above, to draw one." : undefined} />
+					<Group title="Plans" folder={folderOf("plans")} group="plans" files={shown()} filtered={filtering()} empty={nothing("No plans yet.", "Use New, above, to draw one.")} />
 				</Show>
 				<Show when={tags().length > 0}>
 					<RowGroup fold="docs:tags" label="Tags" count={tags().length} head={<Head title="Tags" />} rows={true}>

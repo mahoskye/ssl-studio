@@ -727,7 +727,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 		if (e.isComposing || e.keyCode === 229) return true;
 		e.preventDefault();
 		e.stopImmediatePropagation();
-		if (isModifierKey(e.key)) return true;
+		if (isModifierKey(e)) return true;
 		if (e.key === "Escape") {
 			setCapturing(null);
 			setChord(null);

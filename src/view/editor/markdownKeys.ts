@@ -2,50 +2,61 @@
 // CodeMirror 6 Live Preview 1:1): smart list Enter/Tab/Backspace, and Obsidian's
 // inline formatting commands, whose keys are Markdown's own list in Settings
 // (ADR 0041). Every rule lives in shared/markdownEdit.ts and
-// shared/markdownText.ts and mutates only the touched ranges (ADR 0002).
+// shared/markdownEnter.ts and mutates only the touched ranges (ADR 0002).
 import { fenced } from "../../shared/catalog";
 import {
+	editEach,
 	insertLinkEdit,
 	nextFootnoteNumber,
 	smartListBackspace,
 	smartListIndent,
 	lineChange,
 	toggleCheckboxLines,
-	toggleInlineWrap,
+	type TextChange,
+	type TextEditResult,
 } from "../../shared/markdownEdit";
-import { listEnter } from "../../shared/markdownText";
+import { toggleMarks } from "../../shared/markdownMarks";
+import { linesWithoutTasks } from "../../shared/markdownBlocks";
+import { closingMarksBelow, markdownEnters } from "../../shared/markdownEnter";
 import { canonical, isPathReadOnly, notify } from "../state";
-import { monaco } from "./monaco";
+import { monaco, onTyped } from "./monaco";
 
-/** Enter, when it is typing a line's end: not while a list of suggestions, a snippet or a rename has the key. */
-const TYPING =
-	"editorTextFocus && !editorReadonly && editorLangId == 'markdown' && !suggestWidgetVisible && !inlineSuggestionVisible && !inSnippetMode && !renameInputVisible && !parameterHintsVisible";
+/**
+ * Enter, when it is typing a line's end: not while a list of suggestions, a snippet or a rename has the key. A list
+ * whose chosen word is there already does not have it (see `acceptSuggestionOnEnter`), nor one with nothing chosen.
+ */
+const typingWhile = (list: string) =>
+	`editorTextFocus && !editorReadonly && editorLangId == 'markdown' && ${list} && !inlineSuggestionVisible && !inSnippetMode && !renameInputVisible && !parameterHintsVisible`;
+export const TYPING = typingWhile("(!suggestWidgetVisible || !suggestionMakesTextEdit || !suggestWidgetHasFocusedSuggestion)");
+/** The other keys are the list's as long as it is there: Tab takes what is marked in it. */
+export const NO_LIST = typingWhile("!suggestWidgetVisible");
 const MD_EDITABLE = "editorLangId == 'markdown' && !editorReadonly";
 
-/** Applies an offset-based TextEditResult from `shared/markdownEdit.ts` onto a Monaco model cleanly. */
-function applyOffsetEdit(
-	editor: monaco.editor.IStandaloneCodeEditor,
-	source: string,
-	compute: (text: string, from: number, to: number) => { changeFrom: number; changeTo: number; insert: string; selFrom: number; selTo: number },
-) {
+/** Makes the edits that `shared/` has for a text and the places chosen in it, given in the order of the text. */
+function applyEdits(editor: monaco.editor.IStandaloneCodeEditor, source: string, compute: (text: string, places: { from: number; to: number }[]) => ReturnType<typeof editEach>) {
 	const model = editor.getModel();
-	const sel = editor.getSelection();
-	if (!model || !sel) return;
+	const selections = editor.getSelections();
+	if (!model || !selections?.length) return;
 	const text = model.getValue();
-	const from = model.getOffsetAt(sel.getStartPosition());
-	const to = model.getOffsetAt(sel.getEndPosition());
-	const res = compute(text, from, to);
-	const startPos = model.getPositionAt(res.changeFrom);
-	const endPos = model.getPositionAt(res.changeTo);
-	const range = new monaco.Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column);
+	// The first one is the one that was there first, wherever it stands.
+	const places = selections.map((sel, i) => ({ from: model.getOffsetAt(sel.getStartPosition()), to: model.getOffsetAt(sel.getEndPosition()), first: i === 0 })).sort((a, b) => a.from - b.from);
+	const { edits, chosen } = compute(text, places);
+	const positions = edits.map((edit) => ({ from: model.getPositionAt(edit.from), to: model.getPositionAt(edit.to) }));
 	editor.pushUndoStop();
-	editor.executeEdits(source, [{ range, text: res.insert, forceMoveMarkers: true }]);
-	const s1 = model.getPositionAt(res.selFrom);
-	const s2 = model.getPositionAt(res.selTo);
-	editor.setSelection(new monaco.Selection(s1.lineNumber, s1.column, s2.lineNumber, s2.column));
+	editor.executeEdits(source, edits.map(({ insert }, i) => ({ range: new monaco.Range(positions[i]!.from.lineNumber, positions[i]!.from.column, positions[i]!.to.lineNumber, positions[i]!.to.column), text: insert, forceMoveMarkers: true })));
+	const now = chosen.map(({ from, to }) => {
+		const [s1, s2] = [model.getPositionAt(from), model.getPositionAt(to)];
+		return new monaco.Selection(s1.lineNumber, s1.column, s2.lineNumber, s2.column);
+	});
+	const main = places.findIndex((each) => each.first);
+	editor.setSelections([now[main]!, ...now.filter((_, i) => i !== main)]);
 	editor.pushUndoStop();
 	editor.focus();
 }
+
+/** Makes an edit for each cursor and selection. */
+const applyOffsetEdit = (editor: monaco.editor.IStandaloneCodeEditor, source: string, compute: (text: string, from: number, to: number) => TextEditResult, also?: readonly TextChange[]) =>
+	applyEdits(editor, source, (text, places) => editEach(places, (from, to) => compute(text, from, to), also));
 
 /** Runs an Obsidian Markdown formatting action (`md-bold`, `md-italic`, etc.) on a Monaco editor. */
 export function runMonacoMarkdownAction(editor: monaco.editor.IStandaloneCodeEditor, id: string): boolean {
@@ -57,33 +68,36 @@ export function runMonacoMarkdownAction(editor: monaco.editor.IStandaloneCodeEdi
 	}
 	switch (id) {
 		case "md-bold":
-			applyOffsetEdit(editor, "md-bold", (t, a, b) => toggleInlineWrap(t, a, b, "**"));
+			applyEdits(editor, "md-bold", (text, places) => toggleMarks(text, places, "**"));
 			return true;
 		case "md-italic":
-			applyOffsetEdit(editor, "md-italic", (t, a, b) => toggleInlineWrap(t, a, b, "*"));
+			applyEdits(editor, "md-italic", (text, places) => toggleMarks(text, places, "*"));
 			return true;
 		case "md-strike":
-			applyOffsetEdit(editor, "md-strike", (t, a, b) => toggleInlineWrap(t, a, b, "~~"));
+			applyEdits(editor, "md-strike", (text, places) => toggleMarks(text, places, "~~"));
 			return true;
 		case "md-code":
-			applyOffsetEdit(editor, "md-code", (t, a, b) => toggleInlineWrap(t, a, b, "`"));
+			applyEdits(editor, "md-code", (text, places) => toggleMarks(text, places, "`"));
 			return true;
 		case "md-highlight":
-			applyOffsetEdit(editor, "md-highlight", (t, a, b) => toggleInlineWrap(t, a, b, "=="));
+			applyEdits(editor, "md-highlight", (text, places) => toggleMarks(text, places, "=="));
 			return true;
 		case "md-link":
 			applyOffsetEdit(editor, "md-link", insertLinkEdit);
 			return true;
 		case "md-checkbox": {
-			const sel = editor.getSelection();
-			if (!sel) return false;
-			const startLine = sel.startLineNumber;
-			const endLine = sel.endColumn === 1 && sel.endLineNumber > startLine ? sel.endLineNumber - 1 : sel.endLineNumber;
+			const lines = new Set<number>();
+			for (const sel of editor.getSelections() ?? []) {
+				const endLine = sel.endColumn === 1 && sel.endLineNumber > sel.startLineNumber ? sel.endLineNumber - 1 : sel.endLineNumber;
+				for (let n = sel.startLineNumber; n <= endLine; n++) lines.add(n);
+			}
+			const numbers = [...lines].sort((a, b) => a - b);
 			const edits: monaco.editor.IIdentifiedSingleEditOperation[] = [];
-			const toggled = toggleCheckboxLines(Array.from({ length: endLine - startLine + 1 }, (_, i) => model.getLineContent(startLine + i)));
-			for (let n = startLine; n <= endLine; n++) {
+			const without = linesWithoutTasks(model.getValue(monaco.editor.EndOfLinePreference.LF));
+			const toggled = toggleCheckboxLines(numbers.map((n) => model.getLineContent(n)), (at) => without(numbers[at]!));
+			for (const [i, n] of numbers.entries()) {
 				const line = model.getLineContent(n);
-				const next = toggled[n - startLine]!;
+				const next = toggled[i]!;
 				if (next !== line) {
 					const { from, to, insert } = lineChange(line, next);
 					edits.push({ range: new monaco.Range(n, from + 1, n, to + 1), text: insert, forceMoveMarkers: true });
@@ -145,27 +159,24 @@ export function continueLists(editor: monaco.editor.IStandaloneCodeEditor): mona
 			run: () => {
 				const model = editor.getModel();
 				const selections = editor.getSelections();
-				if (!model || selections?.length !== 1 || !selections[0]!.isEmpty()) return plainEnter();
-				const at = selections[0]!.getPosition();
-				const line = model.getLineContent(at.lineNumber);
-				const next = listEnter(line, at.column - 1);
-				if (!next) return plainEnter();
-				const offset = model.getOffsetAt(at);
-				if (fenced(model.getValue()).some(([from, to]) => offset >= from && offset <= to)) return plainEnter();
-				const gap = /^[ \t]*/.exec(line.slice(at.column - 1))![0].length;
-				const edit =
-					"start" in next
-						? { range: new monaco.Range(at.lineNumber, at.column, at.lineNumber, at.column + gap), text: `${model.getEOL()}${next.start}` }
-						: { range: new monaco.Range(at.lineNumber, next.keep + 1, at.lineNumber, model.getLineMaxColumn(at.lineNumber)), text: "" };
-				const after =
-					"start" in next
-						? new monaco.Selection(at.lineNumber + 1, next.start.length + 1, at.lineNumber + 1, next.start.length + 1)
-						: new monaco.Selection(at.lineNumber, next.keep + 1, at.lineNumber, next.keep + 1);
-				editor.pushUndoStop();
-				editor.executeEdits("markdown-list", [edit], [after]);
-				editor.pushUndoStop();
-				editor.revealPosition(after.getPosition());
+				if (!model || !selections?.every((each) => each.isEmpty())) return plainEnter();
+				const enters = markdownEnters(model.getValue(), selections.map((each) => model.getOffsetAt(each.getPosition())), model.getEOL());
+				if (!enters) return plainEnter();
+				applyOffsetEdit(editor, "markdown-list", (_text, at) => enters.edit(at), enters.also);
+				editor.revealPosition(editor.getPosition()!);
 			},
+		}),
+	);
+
+	// Tab takes the first word of a list that has none marked: of a code block's languages.
+	disposables.push(
+		editor.addAction({
+			id: "app.markdown-first-word",
+			label: "Markdown: take the first word of the list",
+			precondition: MD_EDITABLE,
+			keybindings: [monaco.KeyCode.Tab],
+			keybindingContext: typingWhile("suggestWidgetVisible && !suggestWidgetHasFocusedSuggestion"),
+			run: () => editor.trigger("keyboard", "focusAndAcceptSuggestion", {}),
 		}),
 	);
 
@@ -176,7 +187,7 @@ export function continueLists(editor: monaco.editor.IStandaloneCodeEditor): mona
 			label: `Markdown: ${direction} list item`,
 			precondition: MD_EDITABLE,
 			keybindings: [key],
-			keybindingContext: TYPING,
+			keybindingContext: NO_LIST,
 			run: () => {
 				const model = editor.getModel();
 				const sel = editor.getSelection();
@@ -226,7 +237,7 @@ export function continueLists(editor: monaco.editor.IStandaloneCodeEditor): mona
 			label: "Markdown: strip list or heading marker",
 			precondition: MD_EDITABLE,
 			keybindings: [monaco.KeyCode.Backspace],
-			keybindingContext: TYPING,
+			keybindingContext: NO_LIST,
 			run: () => {
 				const model = editor.getModel();
 				const selections = editor.getSelections();
@@ -275,6 +286,18 @@ export function continueLists(editor: monaco.editor.IStandaloneCodeEditor): mona
 			}),
 		);
 	}
+
+	// The marks that end a block of code, typed over those that Enter had put there.
+	disposables.push(
+		onTyped(editor, (typed) => {
+			const [model, at] = [editor.getModel(), editor.getPosition()];
+			if (!/^[`~]$/.test(typed) || !model || !at || model.getLanguageId() !== "markdown" || editor.getSelections()?.length !== 1) return;
+			const gone = closingMarksBelow(model.getValue(), model.getOffsetAt(at));
+			if (!gone) return;
+			const [from, to] = [model.getPositionAt(gone.from), model.getPositionAt(gone.to)];
+			editor.executeEdits("markdown-marks", [{ range: new monaco.Range(from.lineNumber, from.column, to.lineNumber, to.column), text: "" }]);
+		}),
+	);
 
 	return { dispose: () => disposables.forEach((d) => d.dispose()) };
 }

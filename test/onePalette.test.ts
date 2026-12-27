@@ -77,7 +77,7 @@ describe("this round's smaller fixes, where they are", () => {
 	test("in a narrow Problems list a long code goes under the message and leaves it its width", () => {
 		const css = source("src/view/style.css");
 		expect(css).toContain(".problems { container: problems / inline-size; }");
-		expect(css).toMatch(/@container problems \(max-width: 420px\) \{[^}]*\.tree-row\.problem \{ grid-template-columns: [^}]*\}\n\t\.tree-row\.problem \.label \{ grid-column: 2 \/ -1; \}/);
+		expect(css).toMatch(/@container problems \(max-width: 32\.3em\) \{[^}]*\.tree-row\.problem \{ grid-template-columns: [^}]*\}\n\t\.tree-row\.problem \.label \{ grid-column: 2 \/ -1; \}/);
 	});
 	test("the status bar names a file's indentation as VS Code does", async () => {
 		expect(source("src/view/StatusBar.tsx")).toContain("export const indentName = (spaces: boolean, size: number) => (spaces ? `Spaces: ${size}` : `Tab size: ${size}`);");

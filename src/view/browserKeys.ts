@@ -82,6 +82,49 @@ export function altForTheMenuBar(on: Window, toMenuBar: () => void): () => void 
 	};
 }
 
+/** Where a letter that is typed is written. */
+const IS_WRITTEN_IN = "input, textarea, [contenteditable='true'], .monaco-editor";
+
+/**
+ * An accent that has a key of its own (a dead key) waits in Windows for a key that writes something, also past the
+ * arrows, and is then sent as a character more before that key's own. When the app has done something with the key, the
+ * browser part leaves out only the first of the two: Tab in a table went to the next cell and wrote a tab over its
+ * words, and Enter made two lines. After such a key nothing is written. And the app is told of Enter once the accent
+ * before it is there (`accents`), which was lost: the ` that ends a piece of code is one on many keyboards.
+ */
+export function oneAnswerToAKey(on: Window, accents: boolean): () => void {
+	let last: KeyboardEvent | null = null;
+	let waits = false;
+	let enter: KeyboardEvent | null = null;
+	const down = (e: KeyboardEvent) => {
+		[last, enter] = [e, null];
+		if (e.key === "Dead") waits = accents;
+		else if ([...e.key].length === 1 || /^(?:Enter|Tab|Escape|Backspace)$/.test(e.key)) {
+			if (waits && e.key === "Enter" && !(e.ctrlKey || e.altKey || e.metaKey) && (e.target as Element | null)?.closest?.(IS_WRITTEN_IN)) {
+				enter = e;
+				e.stopImmediatePropagation();
+			}
+			waits = false;
+		}
+	};
+	const press = (e: KeyboardEvent) => {
+		let done = last?.defaultPrevented;
+		if (enter && e.key === "Enter") {
+			const { code, shiftKey } = enter;
+			done = !e.target!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code, shiftKey, keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true }));
+		}
+		if (!done) return;
+		e.preventDefault();
+		e.stopImmediatePropagation();
+	};
+	on.addEventListener("keydown", down, true);
+	on.addEventListener("keypress", press, true);
+	return () => {
+		on.removeEventListener("keydown", down, true);
+		on.removeEventListener("keypress", press, true);
+	};
+}
+
 /** What Ctrl+A chooses the text of when the keyboard is in it: a field, an editor, or something that is there to be read. */
 const HAS_TEXT = "input, textarea, select, [contenteditable=''], [contenteditable='true'], .monaco-editor, .xterm";
 

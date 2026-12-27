@@ -2,7 +2,7 @@
 // promoted to the top as a normal collapsible file group with clean hairline
 // delineation from other project files, and single-bar header actions (ADR 0050).
 import { Icon, type IconName } from "../Icon";
-import { createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createRoot, createSignal, For, runWithOwner, Show, untrack } from "solid-js";
 import { monaco } from "../editor/monaco";
 import { docAuditData } from "../docAudit";
 import { diagnostics, isSafeDiagnosticUri, normalizeSeverity, type Diagnostic } from "../lsp/session";
@@ -82,8 +82,17 @@ export function problemRowKey(uri: string, d: Pick<Diagnostic, "line" | "column"
 	return `${uri}#${d.line}:${d.column}:${d.code ?? ""}:${d.message}`;
 }
 
-export function collectMergedProblems(): { uri: string; path: string; canonPath: string; list: Diagnostic[] }[] {
-	const byPath = new Map<string, { uri: string; path: string; canonPath: string; list: Diagnostic[] }>();
+type FileProblems = { uri: string; path: string; canonPath: string; list: Diagnostic[] };
+let merged: (() => FileProblems[]) | undefined;
+
+/** The problems of the whole project by file. Gathered once for a change, however many counts, labels and lists show them. */
+export function collectMergedProblems(): FileProblems[] {
+	merged ??= runWithOwner(null, () => createRoot(() => createMemo(gatherProblems)));
+	return merged();
+}
+
+function gatherProblems(): FileProblems[] {
+	const byPath = new Map<string, FileProblems>();
 	const seenKeys = new Set<string>();
 	for (const [uri, list] of Object.entries(diagnostics)) {
 		if (!list?.length || !isSafeProblemUri(uri)) continue;
@@ -258,8 +267,7 @@ const clearAllProblemsFilters = () => {
 };
 
 const collapseAllProblems = () => {
-	const merged = collectMergedProblems();
-	dispatchFold({ type: "collapseAll", uris: merged.map((e) => e.uri) });
+	dispatchFold({ type: "collapseAll", uris: collectMergedProblems().map((e) => e.uri) });
 };
 
 const expandAllProblems = () => {

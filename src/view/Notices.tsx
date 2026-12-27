@@ -64,6 +64,12 @@ export function Notices() {
 					)}
 				</For>
 			</div>
+			{/* Made anew each time: the same words again are read out again. */}
+			<div class="visually-hidden" role="status">
+				<Show when={state.mentions} keyed>
+					<span>{state.mentioned}</span>
+				</Show>
+			</div>
 			<Show when={state.noticesOpen}>
 				<NoticeList />
 			</Show>

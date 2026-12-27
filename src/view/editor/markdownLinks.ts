@@ -8,14 +8,14 @@
 import { fenced } from "../../shared/catalog";
 import { fileLinks, hrefWritten, linkBeingWritten, linkLeads } from "../../shared/docLinks";
 import { headingAnchor } from "../../shared/docTables";
+import { langBeingWritten } from "../../shared/fencedFormat";
 import { frontMatter } from "../../shared/frontMatter";
 import { CALLOUT_PRESETS, CALLOUT_SPECS, documentHeadings, findHeadingLine } from "../../shared/markdownEdit";
-import { unclosedFenceIn } from "../../shared/markdownFences";
 import { buildDocNameIndex, docByName, lookupInIndex, nameBeingWritten, nameChoices, namedLink, namePlaces } from "../../shared/namedLinks";
 import { baseName, relativeTo } from "../../shared/paths";
 import { isCatalog } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
-import { extractTags, isLikelyHexColorTag, workspaceTags } from "../../shared/tags";
+import { isLikelyHexColorTag, tagsToChoose } from "../../shared/tags";
 import { ticketMatcher } from "../../shared/ticketRefs";
 import { backend } from "../backend";
 import { docs } from "../project";
@@ -23,7 +23,7 @@ import { canonical, documents, folderForPath, openFile, state, workspaceKey, wor
 import { buildRelativeLinkCompletions } from "./cmCompletion";
 import { listWorkspaceImages } from "./imageResolve";
 import { marksFor } from "./markdownLive";
-import { monaco } from "./monaco";
+import { monaco, onTyped } from "./monaco";
 
 /** Languages offered on opening ```` ```<lang> ```` fences in Source mode (matching CM6 Live). */
 export const SOURCE_FENCE_LANGS: readonly [string, string][] = [
@@ -44,7 +44,6 @@ export const SOURCE_FENCE_LANGS: readonly [string, string][] = [
 ];
 
 export type SourceCompletionKind =
-	| { kind: "fence"; typed: string }
 	| { kind: "callout"; typed: string; restLen: number; hasClose: boolean }
 	| { kind: "embed"; typed: string; restLen: number; closed: boolean }
 	| { kind: "wiki-heading"; docName: string; typed: string; restLen: number; closed: boolean }
@@ -56,28 +55,14 @@ function insideBackticks(lineBefore: string): boolean {
 	return (lineBefore.match(/`/g)?.length ?? 0) % 2 === 1;
 }
 
-/** True when prior lines before the current line leave an unclosed code fence open (CommonMark §4.5). */
-export function hasUnclosedPriorFence(textBeforeLine: string): boolean {
-	if (!textBeforeLine) return false;
-	return unclosedFenceIn(textBeforeLine) !== null;
-}
-
 /**
  * Pure classifier for Monaco Source-mode Markdown completions (parity with CM6 Live):
- * detects ```` ```lang ````, `> [!callout`, `![[embed`, `[[doc#heading`, `[[doc`, `](path`, and `#tag`.
+ * detects `> [!callout`, `![[embed`, `[[doc#heading`, `[[doc`, `](path`, and `#tag`.
  */
 export function classifySourceCompletion(
 	before: string,
 	after: string,
-	inOpenFence = false,
 ): SourceCompletionKind | null {
-	// 0. Opening fenced code block language: ```<lang>
-	const fenceOpen = /^[ \t]{0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)$/.exec(before);
-	if (fenceOpen && after.trim() === "" && !inOpenFence) {
-		return { kind: "fence", typed: fenceOpen[2]! };
-	}
-	if (inOpenFence) return null;
-
 	// 1. Obsidian callout type: `> [!` or `>[!`
 	const callout = /^[ \t]{0,3}>[ \t]*\[!([A-Za-z0-9_-]*)$/.exec(before);
 	if (callout) {
@@ -560,8 +545,38 @@ async function readDocTextForCompletion(path: string): Promise<string> {
 	return backend.read(path).then((r) => (r.binary ? "" : r.text), () => "");
 }
 
+/** What fills the lists of the Source view: links, tags, callouts and the languages of code. */
+let markdownLists: monaco.languages.CompletionItemProvider | undefined;
+
+/**
+ * Opens the list that fits what is being written in the Source view as its letters come: a sign opened it, and none of
+ * the letters behind that. Nobody else is asked, or the words of the document came in with prose.
+ */
+export function listsWhileTyping(editor: monaco.editor.IStandaloneCodeEditor): monaco.IDisposable {
+	return onTyped(editor, (typed) => {
+		const [model, at] = [editor.getModel(), editor.getPosition()];
+		if (!markdownLists || !model || !at || model.getLanguageId() !== "markdown" || !/[\w/+-]$/.test(typed)) return;
+		const line = model.getLineContent(at.lineNumber);
+		const [before, after] = [line.slice(0, at.column - 1), line.slice(at.column - 1)];
+		if (!/[`~]{3}[\w+-]+$/.test(before) && !classifySourceCompletion(before, after)) return;
+		const lists = editor.getContribution("editor.contrib.suggestController") as unknown as { model: { state: number }; triggerSuggest(from: Set<unknown>, auto: boolean): void } | null;
+		if (lists && !lists.model.state) lists.triggerSuggest(new Set([markdownLists]), true);
+	});
+}
+
+/** The editors whose list has nothing marked now, each with what ends that when another file is shown in it. */
+const unmarked = new Map<monaco.editor.ICodeEditor, monaco.IDisposable>();
+/** Whether the first word of an editor's list is marked, for Enter to take. An editor is for every file that is opened in it. */
+function marksFirst(editor: monaco.editor.ICodeEditor, first: boolean) {
+	if (first !== unmarked.has(editor)) return;
+	unmarked.get(editor)?.dispose();
+	unmarked.delete(editor);
+	editor.updateOptions({ suggest: { selectionMode: first ? "always" : "never" } });
+	if (!first) unmarked.set(editor, editor.onDidChangeModel(() => marksFirst(editor, true)));
+}
+
 export function registerMarkdownLinks() {
-	monaco.languages.registerCompletionItemProvider("markdown", {
+	monaco.languages.registerCompletionItemProvider("markdown", (markdownLists = {
 		triggerCharacters: ["(", "[", "#", "!", "`"],
 		async provideCompletionItems(model, position) {
 			const line = model.getLineContent(position.lineNumber);
@@ -569,15 +584,12 @@ export function registerMarkdownLinks() {
 			const after = line.slice(position.column - 1);
 			const fullText = model.getValue();
 			const offset = model.getOffsetAt(position);
-			const lineStartOffset = offset - (position.column - 1);
-			const inOpenFence = hasUnclosedPriorFence(fullText.slice(0, lineStartOffset));
-
-			const ctx = classifySourceCompletion(before, after, inOpenFence);
-			if (!ctx) return { suggestions: [] };
-
 			// Opening code fence language completion (` ```lang `)
-			if (ctx.kind === "fence") {
-				const range = new monaco.Range(position.lineNumber, position.column - ctx.typed.length, position.lineNumber, position.column);
+			const lang = /[`~]{3}[A-Za-z0-9_+-]*$/.test(before) ? langBeingWritten(fullText, offset) : null;
+			// Nothing in that list is marked until one goes into it, so Enter begins the next line of the code.
+			for (const editor of monaco.editor.getEditors()) if (editor.getModel() === model) marksFirst(editor, lang === null);
+			if (lang !== null) {
+				const range = new monaco.Range(position.lineNumber, position.column - lang.length, position.lineNumber, position.column);
 				return {
 					suggestions: SOURCE_FENCE_LANGS.map(([lang, detail], idx) => ({
 						label: { label: lang, description: detail },
@@ -588,6 +600,9 @@ export function registerMarkdownLinks() {
 					})),
 				};
 			}
+
+			const ctx = classifySourceCompletion(before, after);
+			if (!ctx) return { suggestions: [] };
 
 			// Outside code fence opening lines, never suggest Markdown link/callout/tag syntax inside fenced code blocks.
 			if (fenced(fullText).some(([from, to]) => offset >= from && offset <= to)) return { suggestions: [] };
@@ -615,15 +630,7 @@ export function registerMarkdownLinks() {
 			// Prose `#tag` completion
 			if (ctx.kind === "tag") {
 				const range = new monaco.Range(position.lineNumber, position.column - ctx.typed.length, position.lineNumber, position.column);
-				const byLower = new Map<string, { tag: string; count: number }>();
-				for (const bucket of workspaceTags(docs())) {
-					byLower.set(bucket.tag.toLowerCase(), { tag: bucket.tag, count: bucket.count });
-				}
-				for (const localTag of extractTags(fullText)) {
-					const k = localTag.toLowerCase();
-					if (!byLower.has(k)) byLower.set(k, { tag: localTag, count: 1 });
-				}
-				const sorted = [...byLower.values()].sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag, undefined, { sensitivity: "base" }));
+				const sorted = tagsToChoose(docs(), fullText, offset - ctx.typed.length, offset);
 				return {
 					suggestions: sorted.map((entry, idx) => ({
 						label: { label: `#${entry.tag}`, description: entry.count > 1 ? `${entry.count} docs` : undefined },
@@ -743,7 +750,7 @@ export function registerMarkdownLinks() {
 				})),
 			};
 		},
-	});
+	}));
 
 	// A link leads where it leads from anywhere in it: its words, and its address when that is in sight. Between two
 	// pairs of brackets it names a document, and leads to the one the name means (ADR 0025).

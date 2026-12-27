@@ -61,6 +61,7 @@ import { copyName, copyProblem, folderOf, moveProblem, type Clip } from "../src/
 import { moveIndex, treeStep, typeAhead } from "../src/view/panels/rowMoves";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
+import { withEdits } from "./withEdits";
 
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
 
@@ -213,8 +214,8 @@ function createFakeModel(value: string, language = "ssl", uri = makeUri("file", 
 		detectIndentation() {},
 		updateOptions() {},
 		pushStackElement() {},
-		pushEditOperations(_b: any[], edits: { text: string }[]) {
-			if (edits.length) text = edits[edits.length - 1]!.text;
+		pushEditOperations(_b: any[], edits: Parameters<typeof withEdits>[1]) {
+			text = withEdits(text, edits);
 			altVersion++;
 			for (const cb of [...changeListeners]) cb({});
 			return null;
@@ -2176,7 +2177,7 @@ describe("Cycle 2 Pass 1 Ratchets [REQ-04][REQ-05][REQ-07][REQ-11][REQ-12][REQ-1
 			await explorerPaste(dest);
 			flush();
 			expect(copies).toEqual([["outside", "/home/lab/Form.pdf", "/w/app/dest/Form copy.pdf"], ["outside", "/home/lab/Lots", "/w/app/dest/Lots"]]);
-			expect(snapshot(state).messages.some((m) => m.text === "Copied 2 files and folders into dest.")).toBe(true);
+			expect(snapshot(state).mentioned).toBe("Copied 2 files and folders into dest.");
 		} finally {
 			for (const name of ["copyFromClipboard", "filesOnClipboard", "filesToClipboard", "copy"]) delete rpcHandlers[name];
 			resetExplorerWorkspaceState();

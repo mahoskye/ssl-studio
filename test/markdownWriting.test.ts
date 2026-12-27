@@ -30,6 +30,15 @@ describe("Enter after an item's words starts the next item", () => {
 	test("with the space after the sign kept as it is", () => {
 		expect(atEnd("-   wide")).toEqual({ start: "-   " });
 	});
+	test("but after the mark of code that begins there: its next line is one of the code", () => {
+		expect(atEnd("1. ```ssl")).toEqual({ start: "   " });
+		expect(atEnd("> 10. ~~~sql")).toEqual({ start: ">     " });
+		expect(atEnd("1.\t```ssl")).toEqual({ start: "\t" });
+		expect(atEnd("    -\t```js")).toEqual({ start: "\t\t" });
+		// Words about code are words, and so is a mark with the cursor before it.
+		expect(atEnd("1. ```ssl``` is a mark")).toEqual({ start: "2. " });
+		expect(listEnter("1. ```ssl", 3)).toEqual({ start: "2. " });
+	});
 	test("from the middle of its words too: the rest goes to the new item", () => {
 		expect(listEnter("- milk and eggs", 6)).toEqual({ start: "- " });
 	});

@@ -255,7 +255,7 @@ async function copySelection(rt: TerminalRuntime) {
 	if (!text) return;
 	const { copyText } = await import("../commands");
 	if (epoch !== terminalWorkspaceEpoch) return;
-	await copyText(text, "Copied terminal selection.");
+	await copyText(text);
 }
 
 async function pasteIntoTerminal(rt: TerminalRuntime) {

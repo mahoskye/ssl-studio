@@ -13,6 +13,7 @@ import {
 	shouldUseQuickPick,
 	toggleMultiSelectIndex,
 } from "../shared/contextMenu";
+import { byName } from "../shared/nameOrder";
 import { baseName, dirName, isInside, relativeTo } from "../shared/paths";
 import { isPlainListJumpKey } from "../shared/quickPrefix";
 import { backend } from "./backend";
@@ -621,7 +622,7 @@ export function createFileBrowserState(req: FileBrowserRequest) {
 					row: { kind: "file", label: name, path: full, rel, detail: folder },
 				});
 			}
-			ranked.sort((a, b) => a.tier - b.tier || a.row.rel.length - b.row.rel.length || a.row.label.localeCompare(b.row.label));
+			ranked.sort((a, b) => a.tier - b.tier || a.row.rel.length - b.row.rel.length || byName(a.row.label, b.row.label));
 			return ranked.slice(0, 80).map((r) => r.row);
 		}
 

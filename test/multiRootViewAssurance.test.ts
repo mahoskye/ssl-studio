@@ -20,6 +20,7 @@ import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
+import { withEdits } from "./withEdits";
 
 // Minimal browser & Monaco shims (installed strictly inside beforeAll and saved/restored
 // in afterAll for 3-OS multi-file CI isolation).
@@ -192,9 +193,9 @@ function createMockModel(text: string, language: string, uri: MockUri) {
 			return off + Math.max(0, pos.column - 1);
 		},
 		pushStackElement: () => {},
-		pushEditOperations: (_sel: any, edits: { text: string }[]) => {
+		pushEditOperations: (_sel: any, edits: Parameters<typeof withEdits>[1]) => {
 			if (edits.length) {
-				value = edits[0]!.text;
+				value = withEdits(value, edits);
 				version++;
 				for (const l of listeners) l();
 			}
@@ -648,6 +649,9 @@ describe("View State: Folder Settings Activation, Local Layout Fallback, Dirty L
 					expect(await st.setFolderReadOnly(rootB, true)).toBe(true);
 					expect(st.isPathReadOnly(fileB)).toBe(true);
 					expect(snapshot(st.state).dirty[st.canonical(fileB)]).toBe(false);
+					// The lock shows it: it is read aloud, and no notice lies over the window (ADR 0103).
+					flush();
+					expect([snapshot(st.state).mentioned, snapshot(st.state).messages.filter((m) => /marked read-only\.$/.test(m.text))]).toEqual([expect.stringMatching(/marked read-only\.$/), []]);
 
 					// REQ-09: applyText MUST refuse to mutate a document inside a read-only folder!
 					expect(st.applyText(st.canonical(fileB), "// illegal mutation")).toBe(false);
@@ -754,6 +758,43 @@ describe("UI Contracts: Explorer, Tabs, Menus, Keybindings, Terminal, Git, Agent
 		const fileCmds = flattenBarEntries(fileMenu.entries).flatMap((e) => ("command" in e ? [e.command] : []));
 		expect(fileCmds).toContain("new-window");
 		expect(fileMenu.entries.some((r) => isBarSubmenu(r) && r.label === "Workspace")).toBe(true);
+	});
+
+	test("the list of open editors goes to the file that is open, and stays where it was scrolled to while that is the same one", async () => {
+		const st = await import("../src/view/state");
+		const { Explorer } = await import("../src/view/panels/Explorer");
+		const asked: string[] = [];
+		const before = document.querySelector;
+		const follows = st.state.settings.explorerFollowsFile;
+		(document as any).querySelector = (what: string) => (what.endsWith(".open-editor-row.selected") ? { scrollIntoView: () => asked.push(st.state.groups[0]!.active!) } : null);
+		await withMockBackendWs(
+			(method) => (method === "list" || method === "files" || method === "docs" || method === "gitRepos" ? [] : null),
+			async () => {
+				st.setState((s) => {
+					s.workspace = { root: "/ws/many", name: "many", folders: [{ path: "/ws/many", name: "many", primary: true }] };
+					s.groups = [{ tabs: Array.from({ length: 30 }, (_, i) => `/ws/many/${i}.ssl`), active: "/ws/many/29.ssl" }];
+					[s.activeGroup, s.centerView] = [0, "editors"];
+					// The tree's own row is looked for by another way.
+					s.settings.explorerFollowsFile = false;
+				});
+				flush();
+				const stop = createRoot((dispose) => (Explorer(), dispose));
+				const later = async (change?: (s: any) => void) => {
+					if (change) st.setState(change);
+					flush();
+					await Bun.sleep(5);
+				};
+				await later();
+				await later((s) => void (s.dirty = { "/ws/many/3.ssl": true }));
+				expect(asked).toEqual(["/ws/many/29.ssl"]);
+				await later((s) => void (s.groups[0].active = "/ws/many/3.ssl"));
+				expect(asked).toEqual(["/ws/many/29.ssl", "/ws/many/3.ssl"]);
+				stop();
+			},
+		);
+		(document as any).querySelector = before;
+		st.setState((s) => void ((s.settings.explorerFollowsFile = follows), (s.groups = [{ tabs: [], active: null }]), (s.dirty = {})));
+		flush();
 	});
 
 	test("[KNOB-06][KNOB-07][KNOB-08][REQ-09][REQ-19][REQ-20][REQ-21][REQ-22] keybinding default, live Solid 2.0.3 multi-root panel mounts (Explorer, Git, Settings, StatusBar, StyleProfile, Docs, Health, Debug), and behavioral RO command guards", async () => {
@@ -1658,9 +1699,16 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					await st.openFile(`${rootB}/b.ssl`);
 					// Seed ws1 debug state with a watch and flush so we PROVE debugPersistedSave/Load mocks are genuinely wired (C3-9)!
 					dbg.syncDebugWorkspace(st.canonical(ws1File), rootA, false, ws1File);
-					await Bun.sleep(20);
+					// Until the store is loaded nothing of it is written, and on a busy machine that takes a while.
+					const until = async (ready: () => boolean) => {
+						for (let i = 0; i < 250 && !ready(); i++) await Bun.sleep(20);
+					};
+					await until(() => debugLoads.includes(ws1File));
 					dbg.addWatch("nWs1Only");
-					await dbg.flushDebugPersistedState();
+					for (let i = 0; i < 250 && !debugSaves.some((d) => d.wsId === ws1File); i++) {
+						await Bun.sleep(20);
+						await dbg.flushDebugPersistedState();
+					}
 					flush();
 					expect(debugLoads).toContain(ws1File);
 					expect(debugSaves.some((d) => d.wsId === ws1File)).toBe(true);
@@ -1670,6 +1718,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					// MUST run full resets, load ws2's store, and MUST NOT overwrite ws2's DebugStateStore with ws1's watches!
 					await (st.handleRemoteWorkspaceChange as any)(ws2, "reset");
 					flush();
+					await until(() => debugLoads.includes(ws2File));
 					await Bun.sleep(40);
 					expect(fullResets).toBe(1);
 					expect(debugLoads).toContain(ws2File);

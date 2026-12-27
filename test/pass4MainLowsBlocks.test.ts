@@ -219,8 +219,8 @@ describe("Blocks — folds the user opened or closed are there again when the vi
 	test("BlocksView keeps the folds outside itself and sets the opening folds through the memory (source only: the view needs a DOM and Monaco to run)", () => {
 		const src = readSrc("src/view/blocks/BlocksView.tsx");
 		// One memory for the session, made where the module is loaded and not where a view is.
-		expect(src.indexOf("const collapsedByPath: FoldMemory = new Map();")).toBeGreaterThan(0);
-		expect(src.indexOf("const collapsedByPath: FoldMemory = new Map();")).toBeLessThan(src.indexOf("export function BlocksView("));
+		expect(src.indexOf("const collapsedByPath: FoldMemory = keptByPath(new Map());")).toBeGreaterThan(0);
+		expect(src.indexOf("const collapsedByPath: FoldMemory = keptByPath(new Map());")).toBeLessThan(src.indexOf("export function BlocksView("));
 		expect(src).toContain("const collapsed = () => foldsOf(collapsedByPath, props.path);");
 		// Each read of the tree asks the memory; nothing is decided by whether this view has shown a tree before.
 		expect(src).toContain("if (openFolds(collapsedByPath, path, root, model.getLineCount())) setCollapseVersion((v) => v + 1);");

@@ -203,6 +203,8 @@ export type Host = {
 	pick(kind: "folder" | "file", types?: string): Promise<string | null>;
 	trash(path: string): Promise<void>;
 	clipboard?(text: string): void;
+	/** The text on the system's clipboard, null when there is none on it. Absent in the browser host. */
+	clipboardText?(): string | null;
 	/** The files on the system's clipboard. Absent in the browser host, whose pages are given no way to it. */
 	files?: FileClipboard;
 	/** Names the window as the page does: what the title bar, the taskbar and Alt+Tab show. Absent in the browser host. */
@@ -1073,9 +1075,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		const here = there.filter((each) => !others.includes(each));
 		if (gone.length) void keepFolders(alone.root, kept.filter((each) => !gone.includes(each)));
 		const told = { elsewhere: others.map((each) => each.name), missingFolders: missing.map((each) => each.path) };
-		if (!here.length) return { collection: alone, ...told };
+		const whole = kept.filter((each) => here.includes(each) || !beside.includes(each));
+		if (!whole.length) return { collection: alone, ...told };
 		alone.close();
-		return { collection: WorkspaceCollection.fromFolders(kept.filter((each) => here.includes(each) || !beside.includes(each)).map((each) => ({ ...each, primary: !beside.includes(each) }))), ...told, withKept: true };
+		return { collection: WorkspaceCollection.fromFolders(whole.map((each) => ({ ...each, primary: !beside.includes(each) }))), ...told, withKept: true };
 	}
 
 	const keepFolders = (root: string, folders: readonly KeptFolder[], before?: string) =>
@@ -1308,9 +1311,9 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				await ws.saveWorkspaceAs(targetPath, undefined, checkTarget, async (resolvedFile) => {
 					if (disposed || workspace !== ws) return;
 					await recent(resolvedFile).catch((e) => console.error(`The list of recent workspaces was not written: ${e?.message ?? e}`));
-					// The file describes it from here on, and the folder by itself is the folder by itself again: but for the
-					// folders that are not in the file, and where it was another file's all along.
-					if (!hadFile) await keepFolders(ws.root, keptElsewhere.length ? [...ws.folders.filter((each) => each.primary), ...keptElsewhere] : []);
+					// The file describes it from here on, and the folder by itself is the folder by itself again, locked if it was: but
+					// for the folders that are not in the file, and where it was another file's all along.
+					if (!hadFile) await keepFolders(ws.root, [...ws.folders.filter((each) => each.primary), ...keptElsewhere]);
 					if (disposed || workspace !== ws) return;
 					const idChanged = prevId !== resolvedFile;
 					let nextStore: DebugStateStore | null = null;
@@ -1848,7 +1851,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		},
 		gitCherryPick: (sha, repoRoot) => changeBranches(repoRoot, "bring a Git commit over", (git, guard) => git.cherryPick(sha, guard)),
 		gitRevert: (sha, repoRoot) => changeBranches(repoRoot, "revert a Git commit", (git, guard) => git.revert(sha, guard)),
-		gitCreateTag: (tag, sha, repoRoot) => changeBranches(repoRoot, "make a Git tag", (git, guard) => git.createTag(tag, sha, guard)),
+		gitCreateTag: (tag, sha, repoRoot, message) => changeBranches(repoRoot, "make a Git tag", (git, guard) => git.createTag(tag, sha, guard, message)),
 		gitDeleteTag: (tag, repoRoot) => changeBranches(repoRoot, "remove a Git tag", (git, guard) => git.deleteTag(tag, guard)),
 		gitPushTag: (tag, remote, repoRoot) => changeBranches(repoRoot, "push a Git tag", (git, guard) => git.pushTag(tag, remote, guard)),
 		gitMergeAbort: (repoRoot) => changeBranches(repoRoot, "give up a merge", (git, guard) => git.abortMerge(guard)),
@@ -3257,6 +3260,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			host.clipboard(text);
 			return true;
 		},
+		clipboardHeld: async (withHtml) => (host.clipboardText ? { plain: host.clipboardText() ?? "", html: withHtml ? ((await host.files?.html()) ?? "") : "" } : null),
 		windowTitle: async (text) => host.title?.(text),
 		selftestNote: async (report) => {
 			const path = process.env.SSL_STUDIO_SELFTEST;

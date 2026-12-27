@@ -265,6 +265,30 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 		}
 	});
 
+	test("what somebody else writes right after a save is told of, and the save itself is not", async () => {
+		const root = fresh("b5-after-save");
+		const ws = new WorkspaceFiles(root);
+		const seen: string[] = [];
+		const file = join(root, "Saved.md");
+		writeFileSync(file, "one\n");
+		ws.watch((p) => seen.push(p));
+		try {
+			// A Mac tells a new watcher of what was written right before it, some 50 ms later.
+			await Bun.sleep(300);
+			seen.length = 0;
+			await ws.write(file, "one\ntwo\n");
+			await Bun.sleep(WorkspaceFiles.askAgainMs + 150);
+			expect(seen).toEqual([]);
+			// A formatter that runs on what is saved, or a teammate's sync, is not waited for: this is a moment later.
+			writeFileSync(file, "ONE\ntwo\n");
+			const deadline = Date.now() + 1000;
+			while (!seen.length && Date.now() < deadline) await Bun.sleep(20);
+			expect(seen).toEqual([file]);
+		} finally {
+			ws.close();
+		}
+	});
+
 	test("close() clears pending coalesced events and guards against post-close callbacks", async () => {
 		const root = fresh("b5-close");
 		const ws = new WorkspaceFiles(root);
@@ -287,7 +311,7 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 		}
 	});
 
-	test("shouldIgnoreWatchEvent allows .git rename while ignoring nested .git, UNLISTED, and *.ssl-studio-tmp", () => {
+	test("shouldIgnoreWatchEvent allows .git rename while ignoring nested .git, UNLISTED, and *.ssl-studio-tmp, and what Windows makes while a file is replaced", () => {
 		expect(shouldIgnoreWatchEvent("rename", ".git")).toBe(false);
 		expect(shouldIgnoreWatchEvent("change", ".git")).toBe(true);
 		expect(shouldIgnoreWatchEvent("rename", ".git/HEAD")).toBe(true);
@@ -296,6 +320,7 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 		expect(shouldIgnoreWatchEvent("change", "sub\\node_modules\\a.js")).toBe(true);
 		expect(shouldIgnoreWatchEvent("change", ".ssl-studio/settings.json")).toBe(true);
 		expect(shouldIgnoreWatchEvent("rename", ".123.abcdef012345.ssl-studio-tmp")).toBe(true);
+		expect(["src\\Saved.ssl~RF654fda.TMP", "Saved.md~RF1a2b3c4d.TMP", "src\\RF1.TMP", "Report~RF.md"].map((name) => shouldIgnoreWatchEvent("rename", name))).toEqual([true, true, false, false]);
 		expect(shouldIgnoreWatchEvent("change", "src/Visible.ssl")).toBe(false);
 	});
 

@@ -9,7 +9,7 @@ import { createBackend, type Host } from "../src/bun/backend";
 import { browse, isHiddenName, pathAsTyped, places } from "../src/bun/places";
 import { nameTrouble, splitTyped, typedSoFar, wayFrom, withAnyEnding, withEnding } from "../src/shared/browsePath";
 import { DialogQueue, type PathBrowserOptions, type PathBrowserRequest } from "../src/view/dialogQueue";
-import { connectTestRpc, dialogs, dirty, disconnectTestRpc, documents, files, first, openChanged, PROCEDURE, resetAll, save, setState, state, textOf, typeInto, until } from "./viewWithFakeServer";
+import { answered, connectTestRpc, dialogs, dirty, disconnectTestRpc, documents, files, first, openChanged, PROCEDURE, resetAll, save, setState, state, textOf, typeInto, until } from "./viewWithFakeServer";
 
 const { createPathBrowserState } = await import("../src/view/PathBrowser");
 const { newUntitled, openFile } = await import("../src/view/state");
@@ -339,7 +339,8 @@ describe("the dialog", () => {
 			return createPathBrowserState(req, (answer) => queue.finishOverlay(req, answer));
 		});
 		const settled = async () => {
-			for (let i = 0; i < 4; i++) await until(() => (flush(), !pb.busy())), await new Promise((done) => setTimeout(done, 5));
+			// What is typed is looked for on the disk without the dialog saying that it is busy.
+			for (let i = 0; i < 4; i++) flush(), await answered(), await until(() => (flush(), !pb.busy())), await new Promise((done) => setTimeout(done, 5));
 			flush();
 		};
 		void pb.start();
@@ -473,13 +474,8 @@ describe("the dialog", () => {
 	});
 
 	test("what is typed while the disk is slow counts, and the dialog says that it waits", async () => {
-		const answers = first.answers;
-		let answer = () => {};
 		const { pb, picked, settled, enter } = await open({ within, name: "a.md" });
-		first.answers = async (method, args) => {
-			if (method === "browse" && String(args[0]).endsWith("notes")) await new Promise<void>((done) => (answer = done));
-			return answers(method, args);
-		};
+		const answer = slowFor(join(project, "docs", "notes"));
 		pb.type("docs/notes/first.md");
 		flush();
 		const asked = pb.accept();
@@ -665,6 +661,10 @@ describe("the dialog", () => {
 
 		// One that merely has the letters is another file. One that the list leaves out is there all the same.
 		const short = await open({ mode: "file", within });
+		short.pb.type("docs/lan.md");
+		flush();
+		await short.settled();
+		expect(short.names()).toEqual(["Plan.md"]);
 		await short.enter("docs/lan.md");
 		expect([short.pb.problem(), short.picked]).toEqual([`${join(project, "docs", "lan.md")} is not there.`, []]);
 		const whole = first.answers;

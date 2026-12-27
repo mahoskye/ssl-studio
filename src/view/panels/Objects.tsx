@@ -21,6 +21,7 @@ import { isPlanPath, PROCEDURE_DRAG } from "../plan/model";
 import { docs, docsLoading, isMarkdown, isTable } from "../project";
 import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { frontMatter } from "../../shared/frontMatter";
+import { byName } from "../../shared/nameOrder";
 import {
 	canDropSection as canDropMdSection,
 	csvColumnOutline,
@@ -46,7 +47,6 @@ import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox
 import {
 	activeMarkdownTab,
 	chooseMarkdownPanelTab,
-	computeMinimalTextChange,
 	defaultMarkdownPanelTab,
 	hasSavedMarkdownTab,
 	markdownLinksSummary,
@@ -55,6 +55,7 @@ import {
 	resetMarkdownBridgeState,
 	setActiveMarkdownTab,
 } from "./markdownBridge";
+import { computeMinimalTextChange } from "../../shared/textChanges";
 import { MarkdownInspector } from "./MarkdownInspector";
 import { showPanel } from "./registry";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
@@ -365,7 +366,7 @@ export function groupWorkspaceProcedures(
 	}
 
 	return [...groups.values()]
-		.sort((a, b) => a.file.localeCompare(b.file) || a.key.localeCompare(b.key))
+		.sort((a, b) => byName(a.file, b.file) || byName(a.key, b.key))
 		.map((g) => ({
 			...g,
 			items: [...g.items].sort((a, b) => a.location.range.start.line - b.location.range.start.line),

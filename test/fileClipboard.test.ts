@@ -6,14 +6,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createBackend, type Host } from "../src/bun/backend";
-import { dropFiles, filesInUriList } from "../src/bun/fileClipboard";
+import { dropFiles, filesInUriList, htmlFragment } from "../src/bun/fileClipboard";
+import { readThroughTheApp } from "../src/view/appClipboard";
 import { pastedFromOutside } from "../src/view/panels/explorerMoves";
 import { removeFolder } from "./removeFolder";
 
 const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-file-clipboard-")));
 afterAll(() => removeFolder(tmp));
 
-async function opened(name: string, clipboard: { files: string[] } | null) {
+async function opened(name: string, clipboard: { files: string[]; text?: string | null; html?: string } | null) {
 	const root = join(tmp, name, "ws");
 	mkdirSync(root, { recursive: true });
 	const host: Host = {
@@ -23,7 +24,8 @@ async function opened(name: string, clipboard: { files: string[] } | null) {
 		pick: async () => null,
 		trash: async () => {},
 		quit: () => {},
-		...(clipboard ? { files: { read: async () => clipboard.files, write: async (paths: string[]) => ((clipboard.files = paths), true) } } : {}),
+		...(clipboard ? { files: { read: async () => clipboard.files, write: async (paths: string[]) => ((clipboard.files = paths), true), html: async () => clipboard.html ?? "" } } : {}),
+		...(clipboard ? { clipboard: (text: string) => void (clipboard.text = text), clipboardText: () => clipboard.text ?? null } : {}),
 	} as Host;
 	const backend = createBackend(host);
 	await backend.api.openFolder(root);
@@ -36,6 +38,17 @@ describe("the forms a system writes", () => {
 		expect(data.readUInt32LE(0)).toBe(20);
 		expect(data.readUInt32LE(16)).toBe(1);
 		expect(data.toString("utf16le", 20)).toBe("C:\\a b.ssl\0D:\\é.sql\0\0");
+	});
+
+	test("[REQ-07] the part of Windows' HTML that was copied, counted in bytes", () => {
+		const page = (part: string) => {
+			const [head, before] = [(from: number, to: number) => `Version:0.9\r\nStartHTML:0000000105\r\nEndHTML:0000009999\r\nStartFragment:${String(from).padStart(10, "0")}\r\nEndFragment:${String(to).padStart(10, "0")}\r\n`, "<html><body>\u00e9\r\n<!--StartFragment-->"];
+			const from = Buffer.byteLength(head(0, 0) + before);
+			return Buffer.from(`${head(from, from + Buffer.byteLength(part))}${before}${part}<!--EndFragment-->\r\n</body></html>\0`);
+		};
+		expect(htmlFragment(page("<b>\u00fcber</b> \u{1f9ea}"))).toBe("<b>\u00fcber</b> \u{1f9ea}");
+		// Not what it says it is: nothing, and the text is pasted.
+		for (const bad of ["", "<b>x</b>", "StartFragment:5\r\nEndFragment:4\r\n", "StartFragment:0\r\nEndFragment:4000\r\n"]) expect(htmlFragment(Buffer.from(bad))).toBe("");
 	});
 
 	test("[REQ-07] a Linux file manager's list of addresses", () => {
@@ -119,6 +132,36 @@ describe("in the backend", () => {
 		try {
 			expect(await browser.api.filesOnClipboard()).toBeNull();
 			expect(await browser.api.filesToClipboard([join(browser.root, "a.ssl")])).toBeNull();
+		} finally {
+			browser.dispose();
+		}
+	});
+
+	test("[REQ-07] in the app the page's reads of the clipboard are answered by the app, and Windows asks nothing", async () => {
+		const clipboard: { files: string[]; text?: string | null; html?: string } = { files: [], text: "a\tb", html: "<b>a</b>" };
+		const ws = await opened("text", clipboard);
+		const asked = () => Promise.reject(new Error("the system would ask"));
+		try {
+			const page = { clipboard: { readText: asked, read: asked } } as unknown as Navigator;
+			readThroughTheApp(page, ws.api);
+			expect(await page.clipboard.readText()).toBe("a\tb");
+			const [item] = await page.clipboard.read();
+			expect([item!.types, await (await item!.getType("text/plain")).text(), await (await item!.getType("text/html")).text()]).toEqual([["text/plain", "text/html"], "a\tb", "<b>a</b>"]);
+			[clipboard.text, clipboard.html] = ["new", ""];
+			expect([await page.clipboard.readText(), (await page.clipboard.read())[0]!.types]).toEqual(["new", ["text/plain"]]);
+			// A picture, say: there is no text.
+			clipboard.text = null;
+			expect([await page.clipboard.readText(), (await page.clipboard.read())[0]!.types]).toEqual(["", []]);
+			// A web view that has no clipboard is left as it is.
+			const without = {} as Navigator;
+			readThroughTheApp(without, ws.api);
+			expect(without).toEqual({} as Navigator);
+		} finally {
+			ws.dispose();
+		}
+		const browser = await opened("text-browser", null);
+		try {
+			expect(await browser.api.clipboardHeld(true)).toBeNull();
 		} finally {
 			browser.dispose();
 		}

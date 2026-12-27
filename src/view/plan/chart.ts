@@ -656,12 +656,41 @@ function pickClearPoint(a: Point, b: Point, avoid: readonly Point[]): Point {
 	return best;
 }
 
-/** Computes draggable segment handles for an orthogonal edge, clear of labels and insert ports. */
+/** A grip and an arrow's name each need this much of the arrow, from middle to middle. */
+const GRIP_ROOM = 17;
+
+/** How far beside its arrow the "+" stands that puts a step in it: clear of the line, which chooses the arrow. */
+const PLUS_AWAY = 20;
+
+/**
+ * Where the "+" of an arrow stands: beside the line at `at`, on the side where no step is. It stood on the middle of the
+ * line, where one clicks to choose the arrow, and a step was added. `apart`: `at` is not on the line, as beside the name
+ * of a short arrow.
+ */
+export function besideLine(points: readonly Point[], at: Point, boxes: readonly Rect[]): Point & { apart: boolean } {
+	const between = (v: number, a: number, b: number) => v >= Math.min(a, b) - 1 && v <= Math.max(a, b) + 1;
+	for (let i = 1; i < points.length; i++) {
+		const [a, b] = [points[i - 1]!, points[i]!];
+		if (!between(at.x, a.x, b.x) || !between(at.y, a.y, b.y)) continue;
+		const upright = Math.abs(a.x - b.x) < 1;
+		if (!upright && Math.abs(a.y - b.y) >= 1) continue;
+		const sides = [PLUS_AWAY, -PLUS_AWAY].map((away) => (upright ? { x: at.x + away, y: at.y } : { x: at.x, y: at.y - away }));
+		const free = (p: Point) => !boxes.some((box) => p.x + 11 > box.x && p.x - 11 < box.x + box.width && p.y + 11 > box.y && p.y - 11 < box.y + box.height);
+		return { ...(sides.find(free) ?? sides[0]!), apart: false };
+	}
+	return { ...at, apart: true };
+}
+
+/**
+ * Computes draggable segment handles for an orthogonal edge, clear of labels and insert ports. With `name`, where its name
+ * is drawn, a short arrow has none that would lie on it; the keys that bend an arrow ask without.
+ */
 export function edgeHandles(
 	basePoints: readonly Point[],
 	finalPoints: readonly Point[],
 	route?: RouteOffsets,
 	avoid: readonly Point[] = [],
+	name?: Point,
 ): EdgeHandle[] {
 	const handles: EdgeHandle[] = [];
 	if (basePoints.length >= 4 && finalPoints.length === basePoints.length) {
@@ -694,6 +723,9 @@ export function edgeHandles(
 			const shiftedA = isH ? { x: a.x, y: a.y + delta } : { x: a.x + delta, y: a.y };
 			const shiftedB = isH ? { x: b.x, y: b.y + delta } : { x: b.x + delta, y: b.y };
 			const pt = pickClearPoint(shiftedA, shiftedB, avoid);
+			// An arrow too short for both keeps its name: the grip lay on it, and the name could not be read. One that has
+			// been bent keeps the grip as well, or the bend could not be changed.
+			if (name && !delta && Math.hypot(name.x - pt.x, name.y - pt.y) < GRIP_ROOM) continue;
 			handles.push({ key, axis, x: pt.x, y: pt.y, segIndex: i, kind: "jog" });
 		}
 	}
@@ -1071,6 +1103,26 @@ export function clampFloatBarLeft(targetX: number, canvasWidth: number, halfWidt
 	const minLeft = Math.min(canvasWidth / 2, halfWidth + pad);
 	const maxLeft = Math.max(canvasWidth / 2, canvasWidth - halfWidth - pad);
 	return Math.max(minLeft, Math.min(maxLeft, targetX));
+}
+
+/** How much of the picture the bar of a chosen arrow takes up, from top to bottom. */
+export const FLOAT_BAR_HEIGHT = 36;
+
+/**
+ * Where a bar goes: the first of the places at which it hides nothing, or else the one where it hides least. The bar
+ * of a decision's "yes" lay on the question, and on the "no" beside it, while the two were being named.
+ */
+export function leastHiding(places: readonly { left: number; top: number }[], halfWidth: number, shown: readonly { x: number; y: number; width: number; height: number }[]): { left: number; top: number } | undefined {
+	const hides = ({ left, top }: { left: number; top: number }) =>
+		shown.reduce((sum, r) => sum + Math.max(0, Math.min(left + halfWidth, r.x + r.width) - Math.max(left - halfWidth, r.x)) * Math.max(0, Math.min(top + FLOAT_BAR_HEIGHT, r.y + r.height) - Math.max(top, r.y)), 0);
+	let best: { left: number; top: number } | undefined;
+	let least = Infinity;
+	for (const place of places) {
+		const area = hides(place);
+		if (area < least) (best = place), (least = area);
+		if (!area) break;
+	}
+	return best;
 }
 
 export const KEYS: readonly (readonly [keys: string, what: string])[] = [

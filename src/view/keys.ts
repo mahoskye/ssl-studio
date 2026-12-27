@@ -14,8 +14,11 @@ export type KeyPress = {
 };
 
 const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta", "AltGraph", "OS", "CapsLock", "NumLock", "ScrollLock", "Fn", "Dead", "Process", "Unidentified"]);
+/** An accent that has a key of its own is no accent with Ctrl: the key is then the one that is in its place, as Ctrl+` is. */
+const isAccentWithCtrl = (e: KeyPress) => e.key === "Dead" && Boolean(e.ctrlKey || e.metaKey) && !e.altKey;
+const ACCENT_PLACES: Record<string, string> = { Backquote: "`", Quote: "'" };
 /** A key that is only ever held with another: on its own it is not a shortcut. */
-export const isModifierKey = (key: string) => MODIFIER_KEYS.has(key);
+export const isModifierKey = (e: KeyPress) => MODIFIER_KEYS.has(e.key) && !isAccentWithCtrl(e);
 
 const modifiers = (e: KeyPress) => `${e.ctrlKey || e.metaKey ? "ctrl+" : ""}${e.altKey ? "alt+" : ""}${e.shiftKey ? "shift+" : ""}`;
 
@@ -26,7 +29,7 @@ const modifiers = (e: KeyPress) => `${e.ctrlKey || e.metaKey ? "ctrl+" : ""}${e.
  * where the key is typing a character.
  */
 export function keyNames(e: KeyPress): string[] {
-	const raw = modifiers(e) + (e.key === " " ? "space" : e.key.toLowerCase());
+	const raw = modifiers(e) + (e.key === " " ? "space" : ((isAccentWithCtrl(e) && ACCENT_PLACES[e.code ?? ""]) || e.key.toLowerCase()));
 	const digit = /^Digit(\d)$/.exec(e.code ?? "")?.[1];
 	const typing = e.getModifierState?.("AltGraph") || (e.ctrlKey && e.altKey);
 	return digit && e.key !== digit && !typing ? [modifiers(e) + digit, raw] : [raw];

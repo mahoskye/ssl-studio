@@ -1274,12 +1274,14 @@ export class Git {
 	/** Local Git tags sorted newest-first by committer/tagger date. */
 	async tags(): Promise<{ name: string; sha: string; time: number }[]> {
 		if (!(await this.repository())) return [];
-		const ran = await this.run(["for-each-ref", "--sort=-creatordate", "--format=%(refname:lstrip=2)\x1f%(objectname:short)\x1f%(creatordate:unix)", "refs/tags"]);
+		// A tag with a message is an object of its own, whose id is in no history: the commit it is on comes after a `*`.
+		const ran = await this.run(["for-each-ref", "--sort=-creatordate", "--format=%(refname:lstrip=2)\x1f%(objectname:short)\x1f%(*objectname:short)\x1f%(creatordate:unix)", "refs/tags"]);
 		if (ran.code !== 0) return [];
 		const out: { name: string; sha: string; time: number }[] = [];
 		for (const line of text(ran.out).split(/\r?\n/)) {
 			if (!line.trim()) continue;
-			const [name, sha, ts] = line.split("\x1f");
+			const [name, own, commit, ts] = line.split("\x1f");
+			const sha = commit || own;
 			if (name && sha) out.push({ name, sha, time: (Number(ts) || 0) * 1000 });
 		}
 		return out;
@@ -1782,7 +1784,7 @@ export class Git {
 	}
 
 	/** Gives a commit a name that stays, the last one when none is said. Only on this machine, until it is pushed. */
-	async createTag(tag: string, sha?: string, guard?: () => void): Promise<GitActionResult> {
+	async createTag(tag: string, sha?: string, guard?: () => void, message = ""): Promise<GitActionResult> {
 		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
 		const clean = tag.trim();
 		if (!isSafeBranchName(clean)) return { ok: false, message: `${tag || "That"} cannot be a tag's name.` };
@@ -1791,7 +1793,9 @@ export class Git {
 		const found = await this.run(["log", "-1", "--format=%h%x1f%s", "--end-of-options", at, "--"]);
 		if (found.code !== 0) return { ok: false, message: at === "HEAD" ? "There is no commit to tag yet." : `There is no commit ${at} here.` };
 		if ((await this.run(["show-ref", "--verify", "--quiet", `refs/tags/${clean}`])).code === 0) return { ok: false, message: `There is a tag ${clean} already.` };
-		const ran = await this.run(["tag", "--no-sign", "--end-of-options", clean, at], { guard });
+		// Its words are kept as they are written: git takes a line that begins with # out of them otherwise.
+		const says = message.trim() ? ["--annotate", "--cleanup=whitespace", `--message=${message.trim()}`] : [];
+		const ran = await this.run(["tag", "--no-sign", ...says, "--end-of-options", clean, at], { guard });
 		if (ran.code !== 0) return { ok: false, message: `The tag ${clean} was not made. git said: ${ran.err.trim()}` };
 		const [short, subject] = text(found.out).trim().split("\x1f");
 		return { ok: true, message: `Tagged ${short} "${subject}" as ${clean}.` };
@@ -2079,7 +2083,7 @@ export class Git {
 			const ran = await this.aside(remote ? ["fetch", "--end-of-options", remote] : ["fetch"], { guard });
 			if (ran.code !== 0) return this.failed("fetch", ran);
 			const waiting = branch?.merge ? await this.missing("HEAD", "@{upstream}") : 0;
-			return { ok: true, message: waiting ? `Fetched. ${commits(waiting)} to pull.` : "Fetched. Nothing new for this branch.", said: withoutSecrets(ran.err) };
+			return { ok: true, ...(waiting ? { message: `Fetched. ${commits(waiting)} to pull.` } : { message: "Fetched. Nothing new for this branch.", idle: true as const }), said: withoutSecrets(ran.err) };
 		});
 	}
 
@@ -2101,7 +2105,7 @@ export class Git {
 			if (named.code !== 0 || !upstream.startsWith("refs/")) return { ok: false, message: `${branch.remote} no longer has the branch ${branch.merge}.` };
 			const from = upstream.replace(/^refs\/(remotes|heads)\//, "");
 			const waiting = await this.missing("HEAD", upstream);
-			if (!waiting) return { ok: true, message: `Nothing to pull: ${from} has nothing new.` };
+			if (!waiting) return { ok: true, message: `Nothing to pull: ${from} has nothing new.`, idle: true };
 			const ran = await this.run(["pull", "--no-edit", ...(options.merge ? ["--no-rebase"] : []), ".", upstream], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
 			if (ran.code === 0) return { ok: true, message: `Pulled ${commits(waiting)} from ${from}.`, said: text(ran.out).trim() };
 			const said = `${text(ran.out)}\n${ran.err}`.trim();
@@ -2155,7 +2159,7 @@ export class Git {
 				return this.failed("push", ran);
 			}
 			const said = withoutSecrets(ran.err);
-			if (/Everything up-to-date/i.test(said)) return { ok: true, message: `Nothing to push: ${remote}/${name} has everything.`, said };
+			if (/Everything up-to-date/i.test(said)) return { ok: true, message: `Nothing to push: ${remote}/${name} has everything.`, idle: true, said };
 			return { ok: true, message: publish && !known ? `Pushed ${branch.name} to ${remote}. It follows ${remote}/${name} from now on.` : sending ? `Pushed ${commits(sending)} to ${remote}/${name}.` : `Pushed to ${remote}/${name}.`, said };
 		});
 	}

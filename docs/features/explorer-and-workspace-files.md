@@ -3,7 +3,7 @@
 - **Status:** `Active`
 - **Area:** `src/bun/{workspace,atomic,paths,serial,backend,system,index,web}.ts`, `src/bun/git.ts` (`scanOwnRepositories`), `src/shared/{paths,fileGlob,fileKind}.ts`, `src/view/panels/{Explorer,explorerMenu,explorerMoves}.*`, `src/view/{FileMark,fileIcon,FilterBox,state,commands,style.css}.*`
 - **Last Verified:** `2026-12-13`
-- **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0019](../adr/0019-a-file-is-written-back-in-what-it-was-written-in.md), [ADR 0021](../adr/0021-what-the-shell-does-to-files-it-does-without-loss.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md), [ADR 0051](../adr/0051-each-kind-of-document-has-its-own-mark.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+- **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0019](../adr/0019-a-file-is-written-back-in-what-it-was-written-in.md), [ADR 0021](../adr/0021-what-the-shell-does-to-files-it-does-without-loss.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md), [ADR 0051](../adr/0051-the-docs-panel-marks-a-document-by-its-kind.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
 
 ---
 
@@ -48,7 +48,7 @@ Observable, testable requirements backed by ADRs `0009`, `0021`, `0050`, `0051`,
 
 | ID | Behavior | Trigger | Expected outcome |
 | --- | --- | --- | --- |
-| `REQ-01` | Lazy directory tree | Mount / expand dir | Lists 1 dir at a time, dirs first (case-insensitive), skips `UNLISTED`, symlinks & tmp files. |
+| `REQ-01` | Lazy directory tree | Mount / expand dir | 1 dir at a time, dirs first, `2` before `10`; no `UNLISTED`, symlinks & tmp files. |
 | `REQ-02` | Open & preview file | Click / Enter / menu | Single-click/Space opens preview tab (or toggles dir); double-click/Enter keeps; open to side. |
 | `REQ-03` | Row badges & marks | Render tree row | Shows `FileMark`, script size badge (`limits.bytes`), dirty dot, Git letter & dir notes. |
 | `REQ-04` | Create file / dir | Menu / toolbar / cmd | `New file/folder…` expand dirs, refuse taken names; `New script/data source/class…` from a template. |
@@ -206,6 +206,10 @@ Append-only log of changes from the initial living spec.
 | `2026-12-26` | Move to folder… | Drag, cut, paste | In the menus and the command list. The folder is browsed for (ADR 0097). |
 | `2026-12-26` | New file | Keyboard stayed | The new file has the keyboard (ADR 0098). |
 | `2026-12-26` | Explorer's key | First row | It goes to the row of the open file (ADR 0098). |
+| `2026-12-27` | Open editors | Open file not seen | The list goes to the file that is open. |
+| `2026-12-27` | Order of names | `10` before `2` | One order for every list of files, scripts and procedures (`nameOrder.ts`), as one counts. |
+| `2026-12-27` | Open editors, narrow | Folder over name | The folder gives way before a letter of the file’s name does. |
+| `2026-12-27` | Saving on Windows | Told as a change | The file that Windows makes while another is replaced is not told of. |
 
 ---
 

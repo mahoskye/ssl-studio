@@ -715,6 +715,8 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 	let stateMod: typeof import("../src/view/state");
 	let backendMod: typeof import("../src/view/backend");
 	let tableMod: typeof import("../src/view/editor/TableView");
+	let forgetPlaces: typeof import("../src/view/editor/places").forgetPlaces;
+	let placesGoAlong: typeof import("../src/view/editor/places").placesGoAlong;
 	let fmtDialogMod: typeof import("../src/view/editor/CsvFormatDialog");
 	let chkDialogMod: typeof import("../src/view/editor/CsvCodeCheckDialog");
 	let tableRowsMod: typeof import("../src/view/editor/tableRows");
@@ -867,6 +869,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		liveBridgeMod = await import("../src/view/editor/liveBridge");
 		reviewMod = await import("../src/view/editor/Review");
 		tableMod = await import("../src/view/editor/TableView");
+		({ forgetPlaces, placesGoAlong } = await import("../src/view/editor/places"));
 		fmtDialogMod = await import("../src/view/editor/CsvFormatDialog");
 		chkDialogMod = await import("../src/view/editor/CsvCodeCheckDialog");
 		projectMod = await import("../src/view/project");
@@ -1411,7 +1414,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 
 				// Register a fake live editor handle so canInsert is true, then switch active tab to mdB before picking "insert"
 				let inserted = false;
-				const fakeLive: any = { insertText: () => { inserted = true; } };
+				const fakeLive: any = { insertText: () => (inserted = true) };
 				liveBridgeMod.registerLiveEditor(0, fakeLive);
 				try {
 					commandsMod.runCommand("generate-er-diagram");
@@ -1566,6 +1569,243 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		model.dispose();
 		expect(() => liveBridgeMod.openTableFind(false)).not.toThrow();
 		expect(() => mounted.dispose()).not.toThrow();
+	});
+
+	test("[REQ-07] what is pasted onto marked cells fills them, as in Excel, and which rows are meant is asked only past them", async () => {
+		const g = globalThis as any;
+		/** The rows after `raw` is pasted onto `down` by `right` cells from the second row's state on, and what was asked. */
+		const pasted = async (raw: string, down: number, right: number, filter = "") => {
+			const path = join("/ws", "marks.csv");
+			const model = makeFakeModel("id,state,by\n1,open,AB\n2,done,CD\n3,open,EF\n4,done,GH\n5,done,IJ\n", "csv");
+			stateMod.documents.set(stateMod.canonical(path), { path, model, mtime: 1, savedVersion: 1, binary: false } as any);
+			g.__sslCaptureJsx = true;
+			const { value: root, dispose } = trackRoot(() => tableMod.TableView({ path, group: 0 }) as any);
+			try {
+				flush();
+				if (filter) {
+					const box = (node: any): any => (Array.isArray(node) ? node.map(box).find(Boolean) : node?.props?.placeholder === "Filter rows" ? node : node?.props && box(node.props.children));
+					box(root).props.onInput(filter);
+					flush();
+				}
+				const el = {};
+				const press = (key: string, shiftKey = false) => {
+					root.props.onKeyDown({ key, shiftKey, target: el, currentTarget: el, preventDefault() {}, stopPropagation() {} });
+					flush();
+				};
+				for (const key of filter ? ["ArrowDown", "ArrowRight"] : ["ArrowDown", "ArrowDown", "ArrowRight"]) press(key);
+				for (let i = 1; i < down; i++) press("ArrowDown", true);
+				for (let i = 1; i < right; i++) press("ArrowRight", true);
+				root.props.onPaste({ target: null, clipboardData: { getData: () => raw }, preventDefault() {} });
+				await new Promise((next) => setTimeout(next, 5));
+				const asked = activeOverlay ? "asked" : "";
+				if (activeOverlay) finishDialog("Paste here");
+				await new Promise((next) => setTimeout(next, 5));
+				flush();
+				return [asked, ...model.getValue().split("\n").slice(1, -1).map((line: string) => line.slice(2))];
+			} finally {
+				delete g.__sslCaptureJsx;
+				dispose();
+				forgetPlaces(path);
+			}
+		};
+		const as = (...rows: string[]) => ["", "open,AB", ...rows];
+		// One value goes into all of them, and into one alone.
+		expect(await pasted("late", 3, 1)).toEqual(as("late,CD", "late,EF", "late,GH", "done,IJ"));
+		expect(await pasted("late", 2, 2)).toEqual(as("late,late", "late,late", "done,GH", "done,IJ"));
+		expect(await pasted("late", 1, 1)).toEqual(as("late,CD", "open,EF", "done,GH", "done,IJ"));
+		// A row or a block, as often as it goes into them, and once where they are no whole number of it.
+		expect(await pasted("late\tX", 3, 1)).toEqual(as("late,X", "late,X", "late,X", "done,IJ"));
+		expect(await pasted("a\nb\n", 4, 1)).toEqual(as("a,CD", "b,EF", "a,GH", "b,IJ"));
+		expect(await pasted("a\nb\n", 3, 1)).toEqual(as("a,CD", "b,EF", "done,GH", "done,IJ"));
+		// Rows that a filter hides between the marked ones are left alone, and nothing is asked: they were marked.
+		expect(await pasted("late", 3, 1, "done")).toEqual(["", "open,AB", "late,CD", "open,EF", "late,GH", "late,IJ"]);
+		expect(await pasted("a\nb", 1, 1, "done")).toEqual(["asked", "open,AB", "a,CD", "open,EF", "b,GH", "done,IJ"]);
+	});
+
+	test("[REQ-09] a table is as it was left when one comes back to its tab, and after its file is renamed, and opens at its top once it was closed", async () => {
+		const g = globalThis as any;
+		const [path, renamed] = [stateMod.canonical(join("/ws", "left.csv")), stateMod.canonical(join("/ws", "left-2.csv"))];
+		const model = makeFakeModel("id,state,by,ticket\n1,open,AB,LAB-7\n2,done,CD,LAB-8\n3,open,EF,LAB-7\n4,done,GH,LAB-8\n", "csv");
+		const at = (file: string, doc = model) => stateMod.documents.set(file, { path: file, model: doc, mtime: 1, savedVersion: 1, binary: false } as any);
+		at(path);
+		const held: unknown[] = [];
+		await withMockBackendWs(
+			async (method, args) => (method === "clipboard" ? (held.push(args[0]), true) : null),
+			async () => {
+				g.__sslCaptureJsx = true;
+				const find = (node: any): any => (Array.isArray(node) ? node.map(find).find(Boolean) : node?.props?.placeholder === "Filter rows" ? node : node?.props && find(node.props.children));
+				const el = {};
+				/** Shows the table, does something in it, says which cells are marked and which one the rows have above that, and leaves the tab. */
+				const shown = async (file: string, act?: (press: (key: string, more?: object) => void, filter: (words: string) => void) => void) => {
+					const { value: root, dispose } = trackRoot(() => tableMod.TableView({ path: file, group: 0 }) as any);
+					const press = (key: string, more: object = {}) => {
+						root.props.onKeyDown({ key, shiftKey: false, target: el, currentTarget: el, preventDefault() {}, stopPropagation() {}, ...more });
+						flush();
+					};
+					const wait = async () => (await new Promise((next) => setTimeout(next, 10)), flush());
+					try {
+						flush();
+						await wait();
+						act?.(press, (words) => (find(root).props.onInput(words), flush()));
+						held.length = 0;
+						const place = [press("c", { ctrlKey: true }), await wait(), held.at(-1) ?? ""].at(-1);
+						if (!place) return "";
+						press("ArrowUp");
+						press("c", { ctrlKey: true });
+						await wait();
+						for (const [key, more] of [["ArrowDown", {}], ["ArrowLeft", {}], ["ArrowRight", { shiftKey: true }]] as const) press(key, more);
+						return [place, held.at(-1)];
+					} finally {
+						dispose();
+						await wait();
+					}
+				};
+				try {
+					const left = await shown(path, (press, filter) => {
+						filter("done");
+						for (const key of ["ArrowDown", "ArrowDown", "ArrowRight"]) press(key);
+						press("ArrowRight", { shiftKey: true });
+					});
+					// The row above it is the second one: the filter hides the third.
+					expect(left).toEqual(["done\tGH", "CD"]);
+					expect(await shown(path)).toEqual(left);
+					// The rows of a ticket that are asked for on the way in are all shown, whatever the table was filtered by.
+					forgetPlaces();
+					await shown(path, (_, filter) => filter("done"));
+					tableRowsMod.askRows(path, "LAB-7");
+					expect(await shown(path, (press) => ["ArrowDown", "ArrowDown", "ArrowRight", "ArrowRight"].forEach((key) => press(key)))).toEqual(["EF", "AB"]);
+					forgetPlaces();
+					await shown(path, (press, filter) => {
+						filter("done");
+						for (const key of ["ArrowDown", "ArrowDown", "ArrowRight"]) press(key);
+						press("ArrowRight", { shiftKey: true });
+					});
+					// Under another name: the views are asked where one is before the path is another one.
+					placesGoAlong(path, renamed);
+					at(renamed);
+					expect(await shown(renamed)).toEqual(left);
+					// Other columns are another table: what was filtered and chosen in the one says nothing of it.
+					at(renamed, makeFakeModel("name,state,by\n1,open,AB\n2,done,CD\n3,open,EF\n4,done,GH\n5,done,IJ\n", "csv"));
+					expect([await shown(renamed), await shown(path)]).toEqual(["", ""]);
+				} finally {
+					delete g.__sslCaptureJsx;
+					for (const file of [path, renamed]) stateMod.documents.delete(file);
+					forgetPlaces();
+				}
+			},
+		);
+	});
+
+	test("[REQ-09] the line of the chosen cell is kept for a restart and for a view of another kind, and a table that has it opens there", async () => {
+		const g = globalThis as any;
+		const path = stateMod.canonical(join("/ws", "line.csv"));
+		const model = makeFakeModel("id,state,by\n1,open,AB\n2,done,CD\n3,open,EF\n", "csv");
+		const lines = () => model.getValue().split("\n") as string[];
+		Object.assign(model, {
+			getPositionAt: (at: number) => {
+				const above = model.getValue().slice(0, at).split("\n");
+				return { lineNumber: above.length, column: above.at(-1)!.length + 1 };
+			},
+			getLineCount: () => lines().length,
+			getLineMaxColumn: (line: number) => lines()[line - 1]!.length + 1,
+			getOffsetAt: ({ lineNumber, column }: { lineNumber: number; column: number }) => lines().slice(0, lineNumber - 1).join("\n").length + (lineNumber > 1 ? 1 : 0) + column - 1,
+		});
+		stateMod.documents.set(path, { path, model, mtime: 1, savedVersion: 1, binary: false } as any);
+		const held: unknown[] = [];
+		await withMockBackendWs(
+			async (method, args) => (method === "clipboard" ? (held.push(args[0]), true) : null),
+			async () => {
+				const before = snapshot(stateMod.state).workspace;
+				stateMod.setState((s) => { s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] } as any; });
+				flush();
+				await stateMod.restoreTabs();
+				g.__sslCaptureJsx = true;
+				const el = {};
+				/** What Ctrl+C has right after the table opened, once these keys were pressed. */
+				const shown = async (...keys: string[]) => {
+					const { value: root, dispose } = trackRoot(() => tableMod.TableView({ path, group: 0 }) as any);
+					try {
+						for (const [key, more] of [["", {}], ...keys.map((key) => [key, {}]), ["c", { ctrlKey: true }], ["", {}]] as const) {
+							if (key) root.props.onKeyDown({ key, shiftKey: false, target: el, currentTarget: el, preventDefault() {}, stopPropagation() {}, ...(more as object) });
+							flush();
+							await new Promise((next) => setTimeout(next, 10));
+							flush();
+						}
+						return held.splice(0).at(-1);
+					} finally {
+						dispose();
+					}
+				};
+				try {
+					expect(await shown("ArrowDown", "ArrowDown", "ArrowRight")).toBe("done");
+					expect(stateMod.rememberedPlace(path)).toEqual({ line: 3, column: 3, top: 1 });
+					// A restart, or a text that is a table now.
+					forgetPlaces();
+					stateMod.rememberPlace(path, { line: 4, column: 8, top: 1 });
+					expect(await shown()).toBe("EF");
+					// At the top there is nothing to go to.
+					forgetPlaces();
+					stateMod.rememberPlace(path, { line: 1, column: 1, top: 1 });
+					expect(await shown()).toBeUndefined();
+				} finally {
+					delete g.__sslCaptureJsx;
+					stateMod.setState((s) => { s.workspace = before as any; });
+					flush();
+					stateMod.documents.delete(path);
+					forgetPlaces();
+				}
+			},
+		);
+	});
+
+	test("[REQ-07] cells that are copied, pasted, filled or emptied say nothing over the table, except what was left out or not copied", async () => {
+		const g = globalThis as any;
+		const path = join("/ws", "quiet.csv");
+		const model = makeFakeModel("id,state,by\n1,open,AB\n2,done,CD\n3,open,EF\n", "csv");
+		stateMod.documents.set(stateMod.canonical(path), { path, model, mtime: 1, savedVersion: 1, binary: false } as any);
+		const held: unknown[] = [];
+		let takes = true;
+		await withMockBackendWs(
+			async (method, args) => (method === "clipboard" ? (held.push(args[0]), takes) : null),
+			async () => {
+				g.__sslCaptureJsx = true;
+				const { value: root, dispose } = trackRoot(() => tableMod.TableView({ path, group: 0 }) as any);
+				/** What stands over the table after it. */
+				const after = async (work: () => unknown) => {
+					stateMod.setState((s) => { s.messages = []; });
+					flush();
+					work();
+					await new Promise((next) => setTimeout(next, 30));
+					flush();
+					return snapshot(stateMod.state).messages.map((m) => m.text);
+				};
+				const el = {};
+				const press = (key: string, more: object = {}) => {
+					root.props.onKeyDown({ key, shiftKey: false, target: el, currentTarget: el, preventDefault() {}, stopPropagation() {}, ...more });
+					flush();
+				};
+				const paste = (raw: string) => root.props.onPaste({ target: null, clipboardData: { getData: () => raw }, preventDefault() {} });
+				try {
+					flush();
+					for (const key of ["ArrowDown", "ArrowRight"]) press(key);
+					expect(await after(() => press("c", { ctrlKey: true }))).toEqual([]);
+					press("ArrowDown", { shiftKey: true });
+					expect(await after(() => press("c", { ctrlKey: true }))).toEqual([]);
+					expect(held).toEqual(["open", "open\ndone"]);
+					expect(await after(() => paste("late"))).toEqual([]);
+					expect(await after(() => press("Delete"))).toEqual([]);
+					expect(await after(() => paste("a\nb"))).toEqual([]);
+					expect(await after(() => press("d", { ctrlKey: true }))).toEqual([]);
+					expect(model.getValue()).toBe("id,state,by\n1,a,AB\n2,a,CD\n3,open,EF\n");
+					expect(await after(() => paste("x\ty\tz"))).toEqual(["Pasted 2 × 2 cells (Ctrl+Z to undo). The last column copied was left out: there is no column for it after the last one shown."]);
+					takes = false;
+					expect((await after(() => press("c", { ctrlKey: true }))).join()).toStartWith("Could not reach the clipboard.");
+				} finally {
+					delete g.__sslCaptureJsx;
+					dispose();
+				}
+			},
+		);
 	});
 
 	test("[C2-D8][REQ-16][CTR-11] isPrimaryDatabaseRegistryPath uses longest-prefix folder ownership so nested Secondary inside Primary is never misclassified as Primary", () => {

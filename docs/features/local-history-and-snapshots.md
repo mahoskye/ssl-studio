@@ -301,7 +301,7 @@ and interactive controls live in the History panel UI.
 | `STATE-10` | Close / dispose | Close SQLite | Closes all folder handles on switch/remove/dispose; `closed` guard blocks late reopen (`B7`). |
 | `ERR-01` | Invalid snap ID | Reject `bad id` | Validates `^\d+-\d+$` before DB/FS access; rejects traversal (`../x`) with `bad snapshot id`. |
 | `ERR-02` | Outside-ws path | Reject outside | `ws.inside()` / `ws.assertWritable()` throw `outside the workspace` before DB access. |
-| `ERR-03` | Read-only folder | Block writes | Rejects mutating RPCs; shows RO banner & disables restore/checkpoint/delete; unlock recovers. |
+| `ERR-03` | Read-only folder | Block writes | Rejects mutating RPCs; says so in one line & disables restore/checkpoint/delete; unlock recovers. |
 | `ERR-04` | Unwritable base | Notice / refuse | Save succeeds w/ 1-time `historyNotKept` notice; discard/replace refuse w/ `copyNotKept`. |
 | `ERR-05` | Doc drift/disposed | Block restore | Keeps review open w/ drift/disposed error if buffer changed or closed; reopen diff retries. |
 | `ERR-06` | Binary file action | Notify non-text | Notifies `"is not text"`; skips diff/checkpoint; leaves scrubber idle w/o stuck highlight. |

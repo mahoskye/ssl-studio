@@ -18,114 +18,40 @@ export type TextEditResult = {
 	selTo: number;
 };
 
-const WORD_CHAR = /[\p{L}\p{N}_-]/u;
-
-/** True when `inner` contains an internal delimiter that would close `marker` early (e.g. `a** and **b`). */
-function hasClosingMarkerInside(inner: string, marker: string): boolean {
-	if (!inner) return false;
-	if (marker === "*") {
-		// Any odd-length run of `*` inside `inner` toggles italic state (`*a* and *b*`, `***a*** and ***b***`),
-		// whereas even-length `**` runs (`***word***`, `*a **b** c*`) belong to bold.
-		let i = 0;
-		while (i < inner.length) {
-			if (inner[i] === "*") {
-				let run = 1;
-				while (i + run < inner.length && inner[i + run] === "*") run++;
-				if (run % 2 === 1) return true;
-				i += run;
-			} else {
-				i++;
-			}
-		}
-		return false;
-	}
-	if (marker === "**") return /\*{2,}/.test(inner);
-	return inner.includes(marker);
-}
+/** What stands from `from` to `to` in a text is replaced. */
+export type TextChange = { from: number; to: number; insert: string };
 
 /**
- * Toggles an inline Markdown marker (`**`, `*`, `~~`, `` ` ``, `==`) around the
- * selection, matching Obsidian's behavior:
- * - If the selection (or the characters immediately flanking it) is already wrapped
- *   in `marker`, removes the markers and keeps the inner text selected.
- * - If the selection is empty and the cursor sits inside a word, toggles wrapping
- *   around that word.
- * - If the selection is empty on whitespace/punctuation, inserts `marker + marker`
- *   with the cursor centered between them.
+ * An edit for each cursor or selection, in the order of the text, and where they are after all of them: both views ask
+ * here. Two that come to the same edit make it once, and one that reaches into another's makes none of its own. `also`
+ * is what changes with them elsewhere.
  */
-export function toggleInlineWrap(text: string, from: number, to: number, marker: string): TextEditResult {
-	const m = marker.length;
-	const a = Math.min(from, to);
-	const b = Math.max(from, to);
-
-	// 1. Selected text itself starts and ends with marker (e.g. user selected `**word**` or `***word***`).
-	if (b - a >= m * 2 && text.slice(a, a + m) === marker && text.slice(b - m, b) === marker) {
-		const selected = text.slice(a, b);
-		const inner = text.slice(a + m, b - m);
-		let pureBold = false;
-		if (marker === "*") {
-			const leadStars = /^\*+/.exec(selected)?.[0].length ?? 0;
-			const trailStars = /\*+$/.exec(selected)?.[0].length ?? 0;
-			// `**word**` (even stars on both sides) is bold-only, not italic; `***word***` (3 stars) IS bold+italic.
-			pureBold = leadStars % 2 === 0 && trailStars % 2 === 0;
-		}
-		if (!pureBold && !hasClosingMarkerInside(inner, marker)) {
-			return { changeFrom: a, changeTo: b, insert: inner, selFrom: a, selTo: a + inner.length };
-		}
-	}
-
-	// 2. Markers sit directly outside the selection (`**|word|**`).
-	const before = a >= m ? text.slice(a - m, a) : "";
-	const after = b + m <= text.length ? text.slice(b, b + m) : "";
-	const extraStar = marker === "*" && text[a - 2] === "*" && text[b + 1] === "*" && !(text[a - 3] === "*" && text[b + 2] === "*");
-	if (before === marker && after === marker && !extraStar && !hasClosingMarkerInside(text.slice(a, b), marker)) {
-		return { changeFrom: a - m, changeTo: b + m, insert: text.slice(a, b), selFrom: a - m, selTo: b - m };
-	}
-
-	// 3. Non-empty selection: trim leading/trailing spaces outside the markers (just like Obsidian).
-	if (b > a) {
-		const selected = text.slice(a, b);
-		const lead = /^[ \t]*/.exec(selected)![0];
-		const trail = /[ \t]*$/.exec(selected)![0];
-		const core = selected.slice(lead.length, selected.length - trail.length);
-		if (core) {
-			const insert = `${lead}${marker}${core}${marker}${trail}`;
-			return {
-				changeFrom: a,
-				changeTo: b,
-				insert,
-				selFrom: a + lead.length + m,
-				selTo: a + lead.length + m + core.length,
-			};
-		}
-	}
-
-	// 4. Collapsed cursor inside a word: expand to word and toggle wrap on it.
-	if (a === b) {
-		let ws = a;
-		let we = a;
-		while (ws > 0 && WORD_CHAR.test(text[ws - 1]!)) ws--;
-		while (we < text.length && WORD_CHAR.test(text[we]!)) we++;
-		if (we > ws) {
-			// Check if that word is already flanked by `marker`.
-			const wBefore = ws >= m ? text.slice(ws - m, ws) : "";
-			const wAfter = we + m <= text.length ? text.slice(we, we + m) : "";
-			const wExtraStar = marker === "*" && text[ws - 2] === "*" && text[we + 1] === "*" && !(text[ws - 3] === "*" && text[we + 2] === "*");
-			if (wBefore === marker && wAfter === marker && !wExtraStar) {
-				const word = text.slice(ws, we);
-				const pos = Math.max(ws - m, a - m);
-				return { changeFrom: ws - m, changeTo: we + m, insert: word, selFrom: pos, selTo: pos };
-			}
-			const word = text.slice(ws, we);
-			return { changeFrom: ws, changeTo: we, insert: `${marker}${word}${marker}`, selFrom: a + m, selTo: a + m };
-		}
-		// Empty line / whitespace: insert paired markers and place cursor inside.
-		return { changeFrom: a, changeTo: b, insert: `${marker}${marker}`, selFrom: a + m, selTo: a + m };
-	}
-
-	// Fallback for whitespace-only selection.
-	const insert = `${marker}${text.slice(a, b)}${marker}`;
-	return { changeFrom: a, changeTo: b, insert, selFrom: a + m, selTo: b + m };
+export function editEach(
+	places: readonly { from: number; to: number }[],
+	compute: (from: number, to: number) => TextEditResult,
+	also: readonly TextChange[] = [],
+): { edits: TextChange[]; chosen: { from: number; to: number }[] } {
+	const edits: TextEditResult[] = [];
+	const all: { from: number; to: number; insert?: string }[] = [...places, ...also].sort((a, b) => a.from - b.from);
+	/** What each place asks for, and which of the edits that is; -1 where it has none. */
+	const of = all.map(({ from, to, insert }) => {
+		const [edit, last] = [insert === undefined ? compute(from, to) : { changeFrom: from, changeTo: to, insert, selFrom: from, selTo: from }, edits.at(-1)];
+		if (last && edit.changeFrom === last.changeFrom && edit.changeTo === last.changeTo) return { edit, at: edits.length - 1 };
+		if (last && edit.changeFrom < last.changeTo) return { edit, at: -1 };
+		return { edit, at: edits.push(edit) - 1 };
+	});
+	const moved = (upTo: number) => edits.slice(0, upTo).reduce((sum, each) => sum + each.insert.length - (each.changeTo - each.changeFrom), 0);
+	const through = (at: number) => {
+		const next = edits.findIndex((each) => each.changeTo > at);
+		const [before, inside] = [next < 0 ? edits.length : next, next >= 0 && edits[next]!.changeFrom < at ? edits[next]! : null];
+		return inside ? inside.changeFrom + moved(before) + inside.insert.length : at + moved(before);
+	};
+	const chosen = all.flatMap(({ from, to, insert }, i) => {
+		const { edit, at } = of[i]!;
+		if (insert !== undefined) return [];
+		return at < 0 ? { from: through(from), to: through(to) } : { from: edit.selFrom + moved(at), to: edit.selTo + moved(at) };
+	});
+	return { edits: edits.map(({ changeFrom, changeTo, insert }) => ({ from: changeFrom, to: changeTo, insert })), chosen };
 }
 
 /**
@@ -158,28 +84,95 @@ const TASK_LINE = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[([ xX])\](?=[ \t]|$)/;
 /**
  * The checkboxes of several lines at once. Where there are tasks among them only the tasks change, and all to the
  * same: ticked as long as one is open, else open again. With none, every line that has words becomes one. A
- * heading and an empty line never do.
+ * heading, a rule across the page and an empty line never do, nor do those `kept` names by their place in `lines`.
  */
-export function toggleCheckboxLines(lines: string[]): string[] {
-	if (lines.length === 1) return lines.map(toggleCheckboxLine);
-	const marks = lines.map((line) => TASK_LINE.exec(line.slice(scanQuotePrefix(line).offset))?.[1]);
+export function toggleCheckboxLines(lines: string[], kept: (at: number) => boolean = () => false): string[] {
+	if (lines.length === 1) return kept(0) ? lines : lines.map(toggleCheckboxLine);
+	const marks = lines.map((line, i) => (kept(i) ? null : TASK_LINE.exec(line.slice(scanQuotePrefix(line).offset)))?.[1]);
 	const anyTask = marks.some((mark) => mark !== undefined);
 	const anyOpen = marks.includes(" ");
 	return lines.map((line, i) => {
+		if (kept(i)) return line;
 		const mark = marks[i];
 		if (anyTask) return mark !== undefined && (mark === " ") === anyOpen ? toggleCheckboxLine(line) : line;
 		const words = line.slice(scanQuotePrefix(line).offset).trim();
-		return !words || /^#{1,6}([ \t]|$)/.test(words) ? line : toggleCheckboxLine(line);
+		return !words || /^#{1,6}([ \t]|$)/.test(words) || /^(=+|-{2,}|([-*_])([ \t]*\2){2,})$/.test(words) ? line : toggleCheckboxLine(line);
 	});
 }
 
-/** What of a line is another once it is `after`: the least of it, so that a selection that begins or ends in the line keeps its place. */
+/** What of a line, or of a text, is another once it is `after`: the least of it, so that a selection that begins or ends in the line keeps its place. */
 export function lineChange(before: string, after: string): { from: number; to: number; insert: string } {
 	let from = 0;
 	while (from < before.length && from < after.length && before[from] === after[from]) from++;
 	let end = 0;
 	while (end < before.length - from && end < after.length - from && before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
+	// Two emoji may differ in one half only, and half of one is no character.
+	if (/[\uD800-\uDBFF]/.test(before[from - 1] ?? "")) from--;
+	if (end && /[\uDC00-\uDFFF]/.test(before[before.length - end]!)) end--;
 	return { from, to: before.length - end, insert: after.slice(from, after.length - end) };
+}
+
+/**
+ * What one change does, as undo has to know it: letters typed or deleted from `from` to `to`, with the caret at `at`
+ * after it. The places are those of the document, or of the box they were typed in: a table's cell, or a callout. A box
+ * says how long it waited for the letters, too. With several cursors the places are those of the last one.
+ */
+export type UndoChange = { kind: "type" | "del" | "other"; box?: object | null; from: number; to: number; at: number; waited?: number; composing?: boolean; cursors?: number };
+/** The last step of undo, and when it was written. */
+export type UndoStep = UndoChange & { time: number };
+/** How long after a letter the next one is still taken back with it. */
+const ONE_STEP_WAIT = 450;
+
+/** Whether a change goes on with the last step of undo, as a letter does that is typed right after another. */
+function goesOn(last: UndoStep | null, change: UndoChange, now: number): boolean {
+	if (!last || change.kind === "other" || change.kind !== last.kind || (change.box ?? null) !== (last.box ?? null) || change.cursors !== last.cursors) return false;
+	if (change.to !== last.at || (change.waited ?? now - last.time) >= ONE_STEP_WAIT) return false;
+	// A word that is being composed replaces what of it stood there.
+	return change.kind === "del" ? change.at === change.from || Boolean(change.cursors) : change.from === change.to || Boolean(change.composing);
+}
+
+/** Writes a change into the model that keeps the steps of undo, in the step before it or in one of its own. */
+export function writeUndoStep<E>(model: { pushStackElement(): void; pushEditOperations(before: [], edits: E[], after: () => null): unknown }, last: UndoStep | null, change: UndoChange, edits: E[], now: number): UndoStep {
+	if (!goesOn(last, change, now)) model.pushStackElement();
+	model.pushEditOperations([], edits, () => null);
+	if (change.kind === "other") model.pushStackElement();
+	return { ...change, time: now };
+}
+
+/**
+ * Goes back to an earlier version of a text by its own steps, so that nothing of what came after is one more. False, with
+ * the text as it was, where they do not lead there.
+ */
+export function undoneTo(model: { getAlternativeVersionId(): number; undo(): unknown; redo(): unknown }, version: number): boolean {
+	let steps = 0;
+	while (model.getAlternativeVersionId() !== version) {
+		const now = model.getAlternativeVersionId();
+		model.undo();
+		if (model.getAlternativeVersionId() === now) {
+			while (steps-- > 0) model.redo();
+			return false;
+		}
+		steps++;
+	}
+	return true;
+}
+
+/** The steps around the empty lines that are made for a word before it is composed. Of one that is given up there is none, neither for undo nor for redo. */
+export function roomFor(model: Parameters<typeof undoneTo>[0]) {
+	let [before, left] = [null as number | null, null as number | null];
+	return {
+		isMade: () => void (before = model.getAlternativeVersionId()),
+		/** Takes the lines and the word back, or is false where the steps do not lead there. */
+		giveUp: () => {
+			const gone = before !== null && undoneTo(model, before);
+			left = gone ? before : null;
+			return gone;
+		},
+		/** Something else was written since: what redo has now is that. */
+		written: () => void (left = null),
+		/** Whether redo would bring these lines: nobody has asked for them. */
+		isNext: () => left !== null && model.getAlternativeVersionId() === left,
+	};
 }
 
 const IS_URL = /^https?:\/\/\S+$/i;
@@ -251,6 +244,39 @@ export function smartListIndent(line: string, direction: "indent" | "outdent", i
 	if (spaces === 0) return { text: line, delta: 0 };
 	const remove = Math.min(spaces, indent.length);
 	return { text: `${quotePrefix}${rest.slice(remove)}`, delta: -remove };
+}
+
+/**
+ * Tab and Shift+Tab in the text of a callout: the items of a list among the lines that are chosen go in or out, or all of
+ * these lines where none is one. What is chosen, or the caret, goes with its line. Null when nothing is to be moved.
+ */
+export function indentLines(text: string, from: number, to: number, direction: "indent" | "outdent"): { text: string; from: number; to: number } | null {
+	const fences = fenced(text);
+	let at = 0;
+	const lines = text.split("\n").map((line) => {
+		const start = at;
+		at += line.length + 1;
+		const chosen = start + line.length >= from && (start < to || start <= from) && !fences.some(([a, b]) => start >= a && start < b);
+		return { line, start, chosen, item: chosen ? smartListIndent(line, direction) : null };
+	});
+	const list = lines.some(({ item }) => item);
+	const all = from < to;
+	const news = lines.map(({ line, chosen, item }) => {
+		if (item) return item.text;
+		if (!chosen || list || (all && !line.trim())) return line;
+		return direction === "indent" ? `  ${line}` : line.replace(/^(?: {1,2}|\t)/, "");
+	});
+	const now = news.join("\n");
+	if (now === text) return null;
+	const place = (place: number) => {
+		let before = 0;
+		for (const [i, { line, start }] of lines.entries()) {
+			if (place <= start + line.length) return Math.max(before, before + place - start + news[i]!.length - line.length);
+			before += news[i]!.length + 1;
+		}
+		return now.length;
+	};
+	return { text: now, from: place(from), to: place(to) };
 }
 
 /**
@@ -406,6 +432,40 @@ export function parseCalloutHeader(line: string): ParsedCallout | null {
 	const fold = (m[2] as "+" | "-" | undefined) ?? null;
 	const title = m[3]?.trim() || spec.label;
 	return { spec, title, fold };
+}
+
+/**
+ * Where the words of a callout stand in its lines, which are those of the document: `at` places them in its box of text
+ * (`body`, the lines under the first joined without what quotes them) or in that of its title, and `from` the other way.
+ */
+export function calloutPlaces(lines: readonly string[], leadPrefix = "") {
+	const lead = (text: string) => {
+		const nested = leadPrefix && text.startsWith(leadPrefix) ? leadPrefix.length : 0;
+		return nested + (/^[ \t]{0,3}>[ \t]?/.exec(text.slice(nested))?.[0].length ?? 0);
+	};
+	const head = lines[0] ?? "";
+	// The title is the end of its line, after the kind of callout and its fold sign.
+	const title = head.length - (/\[![\w-]+\][+-]?[ \t]*(.*)$/.exec(head)?.[1] ?? "").length;
+	const starts = [0];
+	for (let i = 0; i < lines.length; i++) starts.push(starts[i]! + lines[i]!.length + 1);
+	return {
+		at(pos: number): { body: boolean; at: number } {
+			const line = Math.max(0, starts.findLastIndex((start, i) => i < lines.length && start <= pos));
+			if (line === 0) return { body: false, at: Math.max(0, pos - title) };
+			let before = 0;
+			for (let i = 1; i < line; i++) before += lines[i]!.length - lead(lines[i]!) + 1;
+			return { body: true, at: before + Math.max(0, pos - starts[line]! - lead(lines[line]!)) };
+		},
+		from(body: boolean, at: number): number {
+			if (!body) return Math.min(head.length, title + at);
+			for (let i = 1; i < lines.length; i++) {
+				const own = lines[i]!.length - lead(lines[i]!);
+				if (at <= own || i === lines.length - 1) return starts[i]! + lines[i]!.length - own + Math.min(at, own);
+				at -= own + 1;
+			}
+			return head.length;
+		},
+	};
 }
 
 /**

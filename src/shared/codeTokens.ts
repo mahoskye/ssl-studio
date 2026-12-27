@@ -87,13 +87,49 @@ export function normalizeFenceLang(raw: string | null | undefined): string {
 	return Object.hasOwn(CODE_LANGUAGE_ALIASES, token) ? CODE_LANGUAGE_ALIASES[token]! : token;
 }
 
+/** The marks of a list's items that code begins after on the same line (`1. ```ssl`), after those of a quote. */
+const ITEM_BEFORE_FENCE = /^((?:[ \t]*>)*)([ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+)(?=`{3}|~{3})/;
+
+/** The line that opens a block of code as the code's further lines are written: with room where an item's mark stands. */
+export const withoutItemMark = (line: string): string => line.replace(ITEM_BEFORE_FENCE, (_, quotes: string, marks: string) => quotes + marks.replace(/[^ \t]/g, " "));
+
+/** A tab goes on to the next column that is a multiple of this. */
+const TAB = 4;
+/** The column that a text ends at that begins at `column`. */
+export const columnAfter = (text: string, column = 0): number => {
+	for (const c of text) column += c === "\t" ? TAB - (column % TAB) : 1;
+	return column;
+};
+
+/**
+ * A line of code without the room that its item takes (`room`: blanks, or tabs, or both). What counts is how far the
+ * blanks reach, not how they are written. Null when the line begins before that. `column`: where the line begins, after
+ * the marks of a quote.
+ */
+export function pastRoom(line: string, room: string, column = 0): string | null {
+	const end = columnAfter(room, column);
+	let at = column;
+	let i = 0;
+	while (at < end && (line[i] === " " || line[i] === "\t")) at = columnAfter(line[i++]!, at);
+	return at < end ? null : " ".repeat(at - end) + line.slice(i);
+}
+
+/** What the lines of code begin with that begins on the line of a list's item: a quote's marks, and room for the item's. */
+export function codeLineStart(opening: string): string {
+	const { prefix, offset } = scanQuotePrefix(opening);
+	const room = /^[ \t]*/.exec(withoutItemMark(opening).slice(offset))![0];
+	const from = columnAfter(prefix);
+	const to = columnAfter(room, from);
+	return room.includes("\t") && !prefix ? "\t".repeat(to / TAB) + " ".repeat(to % TAB) : prefix + " ".repeat(to - from);
+}
+
 /**
  * Extracts container indentation (`>= 4` spaces or containing a tab) immediately after a
  * fence line's blockquote prefix. CommonMark top-level `0..3`-space fence indentation is
  * handled directly by `isFenceClose` and must NOT be treated as container indentation.
  */
 export function fenceContainerIndent(line: string, quotePrefix = ""): string {
-	const rest = quotePrefix ? line.slice(quotePrefix.length) : line;
+	const rest = withoutItemMark(line).slice(quotePrefix.length);
 	const m = /^[ \t]*/.exec(rest);
 	if (!m) return "";
 	const ws = m[0];
@@ -129,8 +165,9 @@ export function scanQuotePrefix(line: string, maxDepth = Infinity): { prefix: st
 
 const FENCE_OPEN_REST_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*(\S*)/;
 
-/** Parses an opening fenced code line (supporting top-level, list-indented, and blockquoted fences). */
-export function parseFenceOpen(line: string): FenceOpen | null {
+/** Parses an opening fenced code line: at the top level, in a list (also on the item's own line) or in a quote. */
+export function parseFenceOpen(opening: string): FenceOpen | null {
+	const line = withoutItemMark(opening);
 	const { prefix: quotePrefix, offset } = scanQuotePrefix(line);
 	const rest = line.slice(offset);
 	const match = FENCE_OPEN_REST_RE.exec(rest);
@@ -173,9 +210,7 @@ export function isFenceClose(
 		if (q.depth === 0) return false;
 		rest = line.slice(q.offset);
 	}
-	if (containerIndent && rest.startsWith(containerIndent)) {
-		rest = rest.slice(containerIndent.length);
-	}
+	if (containerIndent) rest = pastRoom(rest, containerIndent, columnAfter(line.slice(0, line.length - rest.length))) ?? rest;
 	let spaces = 0;
 	while (spaces < rest.length && rest[spaces] === " ") spaces++;
 	if (spaces > 3) return false;

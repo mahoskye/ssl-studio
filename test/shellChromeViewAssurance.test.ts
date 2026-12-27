@@ -356,6 +356,7 @@ const {
 	documents,
 	focusRequest,
 	handleRemoteWorkspaceChange,
+	mentionDone,
 	notify,
 	recallLocalLayout,
 	recentFolders,
@@ -367,11 +368,12 @@ const {
 } = await import("../src/view/state");
 const { commands, defaultKeysForPlatform, installKeys, keysFor, keysShownFor, moveActiveSidePanel, onOpenMenu, openMenu, openRecentCommand, resolveCommandKey, runCommand } = await import("../src/view/commands");
 const { effectiveKeys } = await import("../src/view/keys");
+const { activeLiveEditor, registerLiveEditor } = await import("../src/view/editor/liveBridge");
 const { markdownKeysLabel } = await import("../src/view/editor/editorKeys");
 const { getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, layoutResets, loadOutlineMemory, narrowHosted, outlineOpensHere, panelOn, PANELS, railPanels, resetOutlineActive, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setTight, sideOf, toggleSide } = await import("../src/view/panels/registry");
 const { canGo, goAlong, noteCursor, parseViewKey, resetNavigationTrail, useNavigation } = await import("../src/view/navigation");
 const { graphFocusId, registerGraphBridge, setGraphFocusId, setGraphHas } = await import("../src/view/graph/graphBridge");
-const { anyMenuOpen, Modal, ROW_MENU_MODAL_KEYS, setFocusFallback } = await import("../src/view/modal");
+const { anyMenuOpen, Modal, modalKey, ROW_MENU_MODAL_KEYS, setFocusFallback, setPaletteKeys } = await import("../src/view/modal");
 const { chooseFromMenu, createPointerTracker, RowMenu, rowMenuOpen, stepKeptMenuKey } = await import("../src/view/panels/RowMenu");
 const { attachTabStripResizeObserver, CenterTabStrip, centerTabCloseMenuEntry, nextTabStripIndex, reviewedTargetPathFor, useFrontTabInSight } = await import("../src/view/editor/CenterTabStrip");
 const { buildGoverningMenuItems, editorGroupShortcutTooltips } = await import("../src/view/editor/EditorGroup");
@@ -383,6 +385,7 @@ const { focusRowsBelow } = await import("../src/view/panels/Rows");
 const { FilterBox, filterMenuItem, filterToggle } = await import("../src/view/FilterBox");
 const { boxContextKey } = await import("../src/view/contextMenu");
 const { itemsOf, MenuBar } = await import("../src/view/MenuBar");
+const { Notices } = await import("../src/view/Notices");
 const { createMenuController, Menu } = await import("../src/view/Menu");
 const { StatusBar, statusBarGoToLineTitle } = await import("../src/view/StatusBar");
 const { createSashSnapController, createSplitterDragController, Splitter } = await import("../src/view/Splitter");
@@ -494,7 +497,6 @@ function resetViewState() {
 		s.quickPick = null;
 		s.project = null;
 		s.info = null;
-		s.setupDismissed = false;
 		s.bottomMaximized = false;
 		s.leftView = "explorer";
 		s.rightView = "agent";
@@ -1066,8 +1068,38 @@ describe("Cycle 2 Solid 2.0.3 Live Mounts & Reactivity Audit [T-01][D-01][D-02][
 			flush();
 			expect(fallbackCalls).toBe(1);
 			expect((globalThis as any).document.activeElement).toBe(searchInput);
+			// What had the keyboard gets it back where it is: a long document that was scrolled went to its top.
+			const how: unknown[] = [];
+			const text = new MockElement("div", "cm-content");
+			text.focus = (options?: unknown) => ((globalThis as any).document.activeElement = text, void how.push(options));
+			(globalThis as any).document.activeElement = text;
+			const closeList = createRoot((d) => (Modal({ class: "quickpick", top: true, asked: true, label: "Go to file", onClose: () => {}, children: null }), d));
+			flush();
+			(globalThis as any).document.activeElement = mockBody;
+			closeList();
+			flush();
+			expect([(globalThis as any).document.activeElement === text, how]).toEqual([true, [{ preventScroll: true }]]);
 		} finally {
 			setFocusFallback(() => {});
+		}
+		// The key for all commands takes the place of a list that is open, and of no other dialog.
+		const done: string[] = [];
+		setPaletteKeys((e) => (e.key === "F1" ? () => void done.push("commands") : null));
+		try {
+			for (const list of [true, false]) {
+				const dispose = createRoot((d) => {
+					Modal({ class: "quickpick", top: list, asked: true, label: "Which branch?", onClose: () => void done.push("closed"), children: null });
+					return d;
+				});
+				flush();
+				for (const key of ["a", "F1"]) modalKey({ key, preventDefault: () => void done.push(`took ${key}`), stopImmediatePropagation() {} } as any);
+				dispose();
+				flush();
+				done.push("-");
+			}
+			expect(done).toEqual(["took F1", "closed", "commands", "-", "-"]);
+		} finally {
+			setPaletteKeys(() => null);
 		}
 		// Backdrop mousedown handlers prevent default focus blur back to document.body
 		const modalSrc = readSrc("src/view/modal.tsx");
@@ -1478,7 +1510,7 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 		);
 	});
 
-	test("[REQ-14][STATE-01][STATE-02] B9/Q7 & D8: Welcome untitled multi-root guard, Start RO Primary creation filter, and App .setup-bar RO guard", () => {
+	test("[REQ-14][STATE-01][STATE-02] B9/Q7 & D8: Welcome untitled multi-root guard, Start RO Primary creation filter", () => {
 		const single = { root: "/ws/Primary", folders: [{ path: "/ws/Primary" }] };
 		const untitledMulti = { root: "/ws/Primary", folders: [{ path: "/ws/Primary" }, { path: "/ws/Lib" }] };
 		const savedMulti = { root: "/ws/Primary", workspaceFile: "/ws/team.ssl-workspace", folders: [{ path: "/ws/Primary" }, { path: "/ws/Lib" }] };
@@ -1504,10 +1536,39 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 		const rwConfigured = visibleStartWays({ configured: true, primaryReadOnly: false, availableIds: allIds }).map(([id]) => id);
 		expect(rwConfigured).not.toContain("setup-project");
 		expect(rwConfigured).toContain("new-ticket");
+	});
 
-		const appSrc = readSrc("src/view/App.tsx");
-		expect(appSrc).toMatch(/setupBarVisible\s*=\s*createMemo\([\s\S]*?isPrimaryReadOnly\(\)/);
-		expect(appSrc).toContain("<Show when={setupBarVisible() && !state.info?.selftest}>");
+	test("[REQ-14] nothing stands over the editors: a strip there offered to set the folder up with every opening of it", () => {
+		expect(readSrc("src/view/App.tsx")).toMatch(/<main class=\{\["center"[^\n]*>\s*(\{\/\*[^\n]*\*\/\}\s*)?<div class=\{\["editors"/);
+	});
+});
+
+describe("What shows by itself", () => {
+	test("[REQ-16] has no notice, on screen or behind the bell: Output keeps it and it is read aloud. Not done, it has one", () => {
+		setState((s) => { s.messages = []; s.notices = []; });
+		flush();
+		mentionDone(true, "Switched to branch 'main'");
+		flush();
+		const { messages, notices, outputEntries, mentions } = snapshot(state);
+		expect([messages, notices, outputEntries.at(-1)!.text]).toEqual([[], [], "Switched to branch 'main'"]);
+		const g = globalThis as any;
+		g.__sslCaptureJsx = true;
+		try {
+			const spoken = createRoot((dispose) => {
+				const all = JSON.stringify(Notices(), (_, value) => (typeof value === "function" ? undefined : value));
+				return dispose(), all;
+			});
+			// Made anew with each one, or the same words again would not be read out.
+			expect(spoken).toContain(`"class":"visually-hidden","role":"status","children":{"props":{"when":${mentions},"keyed":true,"children":{"type":"span","props":{"children":"Switched to branch 'main'"}}}}`);
+			mentionDone(true, "Switched to branch 'main'");
+			flush();
+			expect(snapshot(state).mentions).toBe(mentions + 1);
+		} finally {
+			delete g.__sslCaptureJsx;
+		}
+		mentionDone(false, "Could not switch to main.");
+		flush();
+		expect(snapshot(state).messages.map((m) => [m.kind, m.text])).toEqual([["error", "Could not switch to main."]]);
 	});
 });
 
@@ -1683,6 +1744,20 @@ describe("Toasts, Hidden MenuBar, MRU Tabs, Filter Funnel, Key Resolution & Erro
 
 		// ERR-02 behavioral clipboard denial check via runInBox
 		const { runInBox } = await import("../src/view/MenuBar");
+		// Undo in a cell or a callout of a page is the page's own: the box has no history of what is written in the text.
+		const { registerLiveEditor } = await import("../src/view/editor/liveBridge");
+		const ran: string[] = [];
+		registerLiveEditor(state.activeGroup, { runAction: (id: string) => (ran.push(id), true) } as any);
+		try {
+			await runInBox(new MockTextAreaElement("cm-tbl-cell-input") as any, "undo");
+			await runInBox(new MockInputElement("cm-callout-title-input") as any, "redo");
+			// The list of commands gives the keyboard back to the cell it was opened from. It is not taken to the text first.
+			const { editorCommands } = await import("../src/view/commands");
+			editorCommands().find((command) => command.id.endsWith("editor.action.commentLine"))!.run();
+		} finally {
+			registerLiveEditor(state.activeGroup, undefined);
+		}
+		expect(ran).toEqual(["undo", "redo", "editor.action.commentLine"]);
 		const origClip = (globalThis as any).navigator.clipboard;
 		(globalThis as any).navigator.clipboard = { readText: () => Promise.reject(new Error("denied")) };
 		try {
@@ -2003,6 +2078,53 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 		);
 	});
 
+	test("[REQ-09] a dialog that is opened with the keyboard on the menu bar gives it back to what the bar had it from", () => {
+		const g = globalThis as any;
+		const was = g.document.activeElement;
+		const [barEl, cell] = [new MockElement("div", "menubar-menus"), new MockElement("textarea", "cm-tbl-cell-input")];
+		const name = barEl.appendChild(new MockElement("button", "menubar-name"));
+		let fallbacks = 0;
+		setFocusFallback(() => void fallbacks++);
+		let bar: any = null;
+		const find = (node: any): void => {
+			if (Array.isArray(node)) return node.forEach(find);
+			if (!node || typeof node !== "object") return;
+			if (node.props?.class === "menubar-menus") bar = node.props;
+			find(node.props?.children);
+		};
+		g.__sslCaptureJsx = true;
+		const disposeBar = createRoot((d) => (find(MenuBar()), d));
+		delete g.__sslCaptureJsx;
+		flush();
+		const pick = () => {
+			const dispose = createRoot((d) => (Modal({ class: "quickpick", top: true, asked: true, label: "All commands", onClose: () => {}, children: null }), d));
+			flush();
+			g.document.activeElement = null;
+			dispose();
+			flush();
+			return g.document.activeElement;
+		};
+		try {
+			bar.ref(barEl);
+			// From a table's cell to the bar, as a click on "Edit" and Escape leave it, and from there the list of commands.
+			g.document.activeElement = name;
+			bar.onFocusIn({ relatedTarget: cell });
+			expect(pick()).toBe(cell);
+			expect(fallbacks).toBe(0);
+			// Opened from the cell itself it is as it was; and what the bar had from nothing goes to the editor.
+			g.document.activeElement = cell;
+			expect(pick()).toBe(cell);
+			g.document.activeElement = name;
+			bar.onFocusOut({ relatedTarget: null });
+			pick();
+			expect(fallbacks).toBe(1);
+		} finally {
+			disposeBar();
+			setFocusFallback(() => {});
+			g.document.activeElement = was;
+		}
+	});
+
 	test("[REQ-06][REQ-07][ERR-03] C3-5: open MenuBar dropdowns and async <Menu> popups close on workspace reset and ignore stale async loads", async () => {
 		let resolveRecent!: (v: string[]) => void;
 		let resolveMenuItems!: (v: any[]) => void;
@@ -2241,6 +2363,39 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 			await chooseFromMenu("Close", [], { x: 0, y: 0 });
 			await rmPromise;
 			onOpenMenu(null);
+		}
+	});
+
+	test("[REQ-07] bold and the other marks are written in a table's cell and a callout, and a cell keeps Ctrl+Alt+Enter", () => {
+		if (!shellKeysInstalled) {
+			installKeys();
+			shellKeysInstalled = true;
+		}
+		const ran: string[] = [];
+		const before = activeLiveEditor();
+		registerLiveEditor(state.activeGroup, { runAction: (id: string) => (ran.push(id), true), openLinkAtCursor: () => ran.push("open-link") } as any);
+		const editor = new MockElement("div", "cm-editor");
+		const table = new MockElement("div", "cm-md-table-wrap");
+		const cell = new MockElement("textarea", "cm-tbl-cell-input");
+		const callout = new MockElement("textarea", "cm-callout-body-input");
+		editor.appendChild(table);
+		table.appendChild(cell);
+		editor.appendChild(callout);
+		const press = (target: any, key: string, held: Record<string, boolean>) => {
+			ran.length = 0;
+			let prevented = false;
+			const pressed = { key, code: key.length === 1 ? `Key${key.toUpperCase()}` : key, altKey: false, ctrlKey: false, shiftKey: false, metaKey: false, ...held, isComposing: false, keyCode: 0, target, getModifierState: () => false, preventDefault: () => (prevented = true), stopPropagation() {} };
+			for (const listen of [...(winListeners.get("keydown") ?? [])]) listen(pressed);
+			return [...ran, prevented];
+		};
+		try {
+			expect(press(cell, "b", { ctrlKey: true })).toEqual(["md-bold", true]);
+			expect(press(callout, "i", { ctrlKey: true })).toEqual(["md-italic", true]);
+			expect(press(callout, "c", { altKey: true })).toEqual(["md-checkbox", true]);
+			expect(press(cell, "Enter", { ctrlKey: true, altKey: true })).toEqual([false]);
+			expect(press(editor, "Enter", { ctrlKey: true, altKey: true })).toEqual(["md-checkbox", true]);
+		} finally {
+			registerLiveEditor(state.activeGroup, before);
 		}
 	});
 

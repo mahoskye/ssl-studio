@@ -3,6 +3,7 @@
 // keys, a JSON document's keys, a SQL file's statements, a YAML file's top
 // keys, a CSV/TSV file's columns, and a Plan's stages & steps. SSL's own
 // outline comes from the language server and is not read here (ADR 0003).
+import { fenced } from "./catalog";
 import { csvDelimiterForPath, parseCsv } from "./csv";
 import { headingAnchor } from "./docTables";
 import { frontMatter, HEADING, plainMarkdown } from "./frontMatter";
@@ -70,29 +71,33 @@ export function outline(language: string | undefined, text: string, filePath?: s
 	}
 }
 
+/** For each line of a Markdown text, whether it is code: from the fence that opens it to the one that closes it. */
+function codeLines(lines: readonly string[]): boolean[] {
+	const ranges = fenced(lines.join("\n"));
+	let [at, next] = [0, 0];
+	return lines.map((line) => {
+		while (next < ranges.length && ranges[next]![1] < at) next++;
+		const inside = next < ranges.length && at >= ranges[next]![0];
+		at += line.length + 1;
+		return inside;
+	});
+}
+
 /** Headings, each holding the ones under it. A `#` inside a code fence or the front matter is not one. */
 function markdown(lines: string[]): OutlineItem[] {
 	const top: OutlineItem[] = [];
 	const open: { level: number; item: OutlineItem }[] = [];
 	let total = 0;
-	let fence = "";
 	let at = 0;
 	if (lines[0]?.trim() === "---") {
 		const end = lines.findIndex((line, i) => i > 0 && /^(---|\.\.\.)\s*$/.test(line));
 		if (end > 0) at = end + 1;
 	}
+	const begins = at;
+	const code = codeLines(lines.slice(begins));
 	for (; at < lines.length; at++) {
+		if (code[at - begins]) continue;
 		const line = lines[at]!;
-		const fenced = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-		if (fenced) {
-			// A fence is closed by one of its own marks, at least as long, with nothing after it: "```python" inside a block opens nothing and closes nothing.
-			// A backtick fence's opening line holds no further backtick: "```sql``` is a tag" is a span of code in a sentence.
-			const span = !fence && fenced[1]![0] === "`" && fenced[2]!.includes("`");
-			if (!fence && !span) fence = fenced[1]!;
-			else if (fence && fenced[1]![0] === fence[0] && fenced[1]!.length >= fence.length && !fenced[2]!.trim()) fence = "";
-			if (!span) continue;
-		}
-		if (fence) continue;
 		const heading = HEADING.exec(line);
 		if (!heading) continue;
 		const level = heading[1]!.length;
@@ -742,19 +747,12 @@ export function markdownSectionTree(text: string): MarkdownSection[] {
 	const open: MarkdownSection[] = [];
 	const usedSlugs = new Map<string, number>();
 	let total = 0;
-	let fence = "";
-	let at = frontMatter(text).lines;
+	const begins = frontMatter(text).lines;
+	const code = codeLines(lines.slice(begins));
 
-	for (; at < lines.length; at++) {
+	for (let at = begins; at < lines.length; at++) {
+		if (code[at - begins]) continue;
 		const line = lines[at]!;
-		const fenced = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-		if (fenced) {
-			const span = !fence && fenced[1]![0] === "`" && fenced[2]!.includes("`");
-			if (!fence && !span) fence = fenced[1]!;
-			else if (fence && fenced[1]![0] === fence[0] && fenced[1]!.length >= fence.length && !fenced[2]!.trim()) fence = "";
-			if (!span) continue;
-		}
-		if (fence) continue;
 
 		const heading = HEADING.exec(line);
 		if (heading) {
@@ -874,20 +872,17 @@ const STARTS_A_BLOCK = /^ {0,3}(?:[-*+](?:\s|$)|\d+[.)](?:\s|$)|[>|<])/;
  * "References" heading), not what is left over after it.
  */
 function closingLinesStart(lines: readonly DocLine[], lastHeading: number): number {
+	const code = codeLines(lines.slice(lastHeading + 1).map((line) => line.text));
 	const scan = (definitionsClose: boolean): { start: number; text: boolean } => {
 		let start = lines.length;
 		let text = false;
-		let fence = "";
 		// A footnote's text goes on in indented lines, and in the lines right under its first.
 		let footnote: "no" | "open" | "after blank" = "no";
 		for (let at = lastHeading + 1; at < lines.length; at++) {
 			const line = lines[at]!.text;
-			const fenced = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
 			let closing = false;
-			if (fence) {
-				if (fenced && fenced[1]![0] === fence[0] && fenced[1]!.length >= fence.length && !fenced[2]!.trim()) fence = "";
-			} else if (fenced && !(fenced[1]![0] === "`" && fenced[2]!.includes("`"))) {
-				fence = fenced[1]!;
+			if (code[at - lastHeading - 1]) {
+				// Code is text of its section, whatever it says.
 			} else if (!line.trim()) {
 				if (footnote === "open") footnote = "after blank";
 				continue;

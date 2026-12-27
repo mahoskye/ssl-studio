@@ -18,6 +18,10 @@ class Part {
 		this.children.push(child);
 		return child;
 	}
+	/** What had the keyboard hears that it goes, and where to. */
+	leave(to: Part | null) {
+		for (const run of heard.get("focusout") ?? []) run({ target: this, relatedTarget: to });
+	}
 	remove() {
 		this.parentElement!.children = this.parentElement!.children.filter((each) => each !== this);
 		this.parentElement = null;
@@ -41,6 +45,7 @@ class Part {
 		return this.children.flatMap((child) => [...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector)]);
 	}
 	focus() {
+		page.activeElement?.leave?.(this);
 		page.activeElement = this;
 		for (const run of heard.get("focusin") ?? []) run({ target: this });
 	}
@@ -150,6 +155,26 @@ describe("the keyboard is not left on nothing", () => {
 		head.remove();
 		expect(press("a")).toBe(false);
 		expect(page.activeElement).toBe(box);
+	});
+
+	test("a box that a click beside everything closes was left, and not lost: the next letter goes nowhere", async () => {
+		// A table's cell: it is there only while it is written in, and there are buttons beside it.
+		box.focus();
+		for (const run of heard.get("pointerdown") ?? []) run({ target: page.body });
+		box.leave(null);
+		box.remove();
+		expect(keyboardIsLost()).toBe(false);
+		press("Q");
+		expect(page.activeElement).toBe(page.body);
+		// A button that is pressed has the keyboard first, and loses it as its work is done.
+		for (const run of heard.get("pointerdown") ?? []) run({ target: push });
+		push.focus();
+		await new Promise((done) => setTimeout(done, 1));
+		push.leave(null);
+		push.remove();
+		expect(keyboardIsLost()).toBe(true);
+		press("Tab");
+		expect(page.activeElement).toBe(branch);
 	});
 
 	test("a click beside everything is no loss: the element is there, and nothing jumps back to it", () => {

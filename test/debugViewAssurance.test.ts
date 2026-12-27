@@ -3,6 +3,7 @@
 // Covers Q1-Q7 view logic, BUG-1..6 view regressions, dirty-buffer launches,
 // async hydration races, memory-only secret binding, breakpoint edit sync,
 // multi-tab web host cleanup, ARIA/keyboard contracts, and 27-theme WCAG AA contrast.
+import { realModel, realModels } from "./realEditor";
 import { removeFolder } from "./removeFolder";
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
 import { withBrowse } from "./browseStandIn";
@@ -236,6 +237,10 @@ class MockUri {
 }
 
 const mockModels = new Map<string, any>();
+/** Those who are told of a text that is opened. */
+const createdModels = new Set<(model: any) => void>();
+/** The text models that the app makes for itself. */
+let makeModel = (text: string, language: string, uri: MockUri): any => createMockModel(text, language, uri);
 function createMockModel(text: string, language: string, uri: MockUri) {
 	let value = text;
 	let lang = language;
@@ -267,6 +272,7 @@ function createMockModel(text: string, language: string, uri: MockUri) {
 		onWillDispose: () => ({ dispose: () => {} }),
 		updateOptions() {},
 		detectIndentation() {},
+		pushStackElement() {},
 		isDisposed: () => disposed,
 		dispose: () => {
 			disposed = true;
@@ -302,8 +308,9 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 		MouseTargetType: { GUTTER_GLYPH_MARGIN: 2 },
 		getEditors: () => [],
 		ScrollType: { Immediate: 1 },
-		createModel: (text: string, language: string, uri: MockUri) => createMockModel(text, language, uri),
+		createModel: (text: string, language: string, uri: MockUri) => makeModel(text, language, uri),
 		getModels: () => [...mockModels.values()],
+		onDidCreateModel: (fn: (model: any) => void) => (createdModels.add(fn), { dispose: () => createdModels.delete(fn) }),
 		getModel: (uri: MockUri) => mockModels.get(uri.toString()) ?? null,
 		setModelLanguage: (model: any, lang: string) => model.setLanguageId(lang),
 		setModelMarkers: () => {},
@@ -334,6 +341,8 @@ const debugPanelMod = await import("../src/view/panels/Debug");
 const debugConsoleMod = await import("../src/view/panels/DebugConsole");
 const debugSettingsMod = await import("../src/view/settings/DebugSettingsSection");
 const debugMarksMod = await import("../src/view/editor/debugMarks");
+const { writeAnew } = await import("../src/view/editor/writeAnew");
+const { carryUndo } = await import("../src/view/editor/carryUndo");
 const commandsMod = await import("../src/view/commands");
 const menuBarMod = await import("../src/view/MenuBar");
 
@@ -1196,7 +1205,7 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 		expect(debugPanelSrc).toMatch(/const addParam[\s\S]{0,120}setParams\(\(prev\)/);
 
 		// D5: Narrow bottom subtabs wrap instead of silently clipping SQL Trace / DB Diff, and param type select has >=72px width
-		expect(styleCss).toMatch(/@container bottom \(max-width:\s*4[48]0px\)[\s\S]{0,400}flex-wrap:\s*wrap/);
+		expect(styleCss).toMatch(/@container bottom \(max-width:\s*3[36]\.[89]em\)[\s\S]{0,400}flex-wrap:\s*wrap/);
 		expect(styleCss).toMatch(/\.debug-param-row[\s\S]{0,160}minmax\(7[2-9]px/);
 	});
 
@@ -1316,18 +1325,19 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 });
 
 describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C2-D6, C2-D8, C2-D11, C2-D12)", () => {
+	/** Begins to keep what the console is warned of, and gives what ends that. */
+	function keepWarnings(warnings: string[]) {
+		const [origWarn, origErr] = [console.warn, console.error];
+		console.warn = console.error = (...args: unknown[]) => void warnings.push(args.map(String).join(" "));
+		return () => void ([console.warn, console.error] = [origWarn, origErr]);
+	}
 	function captureSolidWarnings<T>(fn: () => T): { result: T; warnings: string[] } {
 		const warnings: string[] = [];
-		const origWarn = console.warn;
-		const origErr = console.error;
-		console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
-		console.error = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+		const end = keepWarnings(warnings);
 		try {
-			const result = fn();
-			return { result, warnings };
+			return { result: fn(), warnings };
 		} finally {
-			console.warn = origWarn;
-			console.error = origErr;
+			end();
 		}
 	}
 
@@ -1567,160 +1577,412 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 		);
 	});
 
-	test("[REQ-14] [REQ-15] [C2-D5] useDebugMarks renders breakpoint & execution decorations, tracks line shifts, and survives full-buffer format replace without collapsing", async () => {
-		const root = join(tmpBase, "c2-marks");
-		const file = join(root, "Script.ssl");
-		await withMockBackendWs(
-			(method, args) => {
-				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
-				if (method === "debugPersistedSave") return;
-				if (method === "debugSetBreakpoints") return args[1];
-				return null;
-			},
-			async () => {
-				const ws: Workspace = { root, name: "marks", id: root, folders: [{ path: root, name: "marks", primary: true }] };
-				stateMod.setState((s) => {
-					s.workspace = ws;
-				});
-				debugStoreMod.syncDebugWorkspace(stateMod.canonical(root), root);
-				await Bun.sleep(15);
-
-				const contentListeners: ((e: any) => void)[] = [];
-				let text = "line1\nline2\nline3\nline4\nline5\n";
-				const model: any = {
-					uri: MockUri.file(file),
-					getValue: () => text,
-					getLanguageId: () => "ssl",
-					getLineCount: () => text.split("\n").length,
-					getLineLength: (ln: number) => (text.split("\n")[ln - 1] ?? "").length,
-					getLineContent: (ln: number) => text.split("\n")[ln - 1] ?? "",
-					onDidChangeContent: (fn: (e: any) => void) => {
-						contentListeners.push(fn);
-						return { dispose: () => {} };
-					},
-					isDisposed: () => false,
-					dispose: () => {},
-				};
-				stateMod.documents.set(stateMod.canonical(file), {
-					path: stateMod.canonical(file),
-					model,
-					savedVersion: 1,
-					savedText: text,
-					mtime: 1,
-				} as any);
-
-				const makeDecoCollection = () => {
-					let current: any[] = [];
-					let ranges: { startLineNumber: number }[] = [];
-					return {
-						get items() {
-							return current;
-						},
-						setRanges(next: number[]) {
-							ranges = next.map((n) => ({ startLineNumber: n }));
-						},
-						set(next: any[]) {
-							current = next;
-							ranges = next.map((d) => ({ startLineNumber: d.range.startLineNumber }));
-						},
-						clear() {
-							current = [];
-							ranges = [];
-						},
-						getRange(idx: number) {
-							return ranges[idx];
-						},
-					};
-				};
-				const collections: ReturnType<typeof makeDecoCollection>[] = [];
-				const mockEditor: any = {
-					createDecorationsCollection: () => {
-						const c = makeDecoCollection();
-						collections.push(c);
-						return c;
-					},
-					getModel: () => model,
-					onDidChangeModel: () => ({ dispose: () => {} }),
-					onDidChangeModelLanguage: () => ({ dispose: () => {} }),
-					onDidChangeModelContent: (fn: (e: any) => void) => {
-						contentListeners.push(fn);
-						return { dispose: () => {} };
-					},
-					onMouseDown: () => ({ dispose: () => {} }),
-					onContextMenu: () => ({ dispose: () => {} }),
-				};
-
-				const { warnings } = captureSolidWarnings(() => {
-					const [activeSig] = createSignal<string | null>(file);
-					const dispose = createRoot((d) => {
-						debugMarksMod.useDebugMarks(mockEditor, activeSig);
-						return d;
+	describe("The breakpoints of the open scripts", () => {
+		type Script = {
+			model: any;
+			/** The breakpoints as they are drawn beside the lines: the line's number, its words, and the kind. */
+			marks(): unknown[];
+			/** Where the store has them. */
+			stored(): unknown[];
+			/** Another program writes the file. */
+			elsewhere(text: string): void;
+			/** Something is typed: a step of its own. */
+			type(at: [number, number, number, number], text: string): void;
+		};
+		const asScript = (path: string, model: any): Script => {
+			const sorted = (all: [number, ...unknown[]][]) => all.sort((a, b) => a[0] - b[0]);
+			return {
+				model,
+				marks: () =>
+					sorted(
+						model
+							.getAllMarginDecorations()
+							.filter((each: any) => each.options.glyphMarginClassName)
+							.map((each: any) => [each.range.startLineNumber, model.getLineContent(each.range.startLineNumber).trim(), each.options.glyphMarginClassName.replace("debug-bp-glyph", "").trim()]),
+					),
+				stored: () => {
+					debugMarksMod.flushActiveDebugMarks();
+					flush();
+					return sorted(snapshot(debugStoreMod.debug).breakpoints.filter((bp) => stateMod.canonical(bp.path) === path).map((bp) => [bp.line, bp.id]));
+				},
+				elsewhere: (next) => writeAnew(model, next, []),
+				type: ([startLineNumber, startColumn, endLineNumber, endColumn], next) => {
+					model.pushStackElement();
+					model.pushEditOperations([], [{ range: { startLineNumber, startColumn, endLineNumber, endColumn }, text: next }], () => null);
+					model.pushStackElement();
+				},
+			};
+		};
+		/** Opens scripts in the editor's own text models, with one editor on the first of them. */
+		async function withScripts(name: string, texts: Record<string, string>, run: (open: Record<string, Script>, setBreakpoints: (all: any[]) => void, exec: () => any[], make: Awaited<ReturnType<typeof realModels>>) => Promise<void> | void) {
+			const make = await realModels();
+			const root = join(tmpBase, name);
+			await withMockBackendWs(
+				(method, args) => {
+					if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+					if (method === "debugPersistedSave") return;
+					if (method === "debugSetBreakpoints") return args[1];
+					if (method === "write") return { mtime: 2, encoding: "utf-8" };
+					return null;
+				},
+				async () => {
+					stateMod.setState((s) => {
+						s.workspace = { root, name, id: root, folders: [{ path: root, name, primary: true }] };
 					});
+					debugStoreMod.syncDebugWorkspace(stateMod.canonical(root), root);
+					await Bun.sleep(15);
+					const open: Record<string, Script> = {};
+					const models: any[] = [];
+					let exec: any[] = [];
+					const nothing = () => ({ dispose() {} });
+					const editor: any = {
+						createDecorationsCollection: () => ({ set: (next: any[]) => (exec = next), clear: () => (exec = []) }),
+						getModel: () => models[0],
+						onDidChangeModel: nothing,
+						onDidChangeModelLanguage: nothing,
+						onMouseDown: nothing,
+						onContextMenu: nothing,
+					};
+					const [active] = createSignal<string | null>(join(root, Object.keys(texts)[0]!));
+					const warnings: string[] = [];
+					const end = keepWarnings(warnings);
 					try {
-						debugStoreMod.setDebug((s) => {
-							s.breakpoints = [
-								{ id: "bp_norm", path: file, line: 2, enabled: true },
-								{ id: "bp_cond", path: file, line: 3, enabled: true, condition: "a > 1" },
-								{ id: "bp_log", path: file, line: 4, enabled: true, logMessage: "hit" },
-								{ id: "bp_dis", path: file, line: 5, enabled: false },
-							];
-							s.session = {
-								sessionId: "dbg_m1",
-								phase: "paused",
-								backend: "dap-stdio",
-								targetPath: file,
-								targetKind: "script",
-								frames: [{ id: 1, name: "Main", path: file, line: 3 }],
-							};
+						for (const [file, text] of Object.entries(texts)) {
+							const path = stateMod.canonical(join(root, file));
+							const model = make(text, "ssl", MockUri.file(path));
+							models.push(model);
+							stateMod.documents.set(path, { path, model, savedVersion: model.getAlternativeVersionId(), savedText: text, mtime: 1 } as any);
+							open[file] = asScript(path, model);
+						}
+						const dispose = createRoot((d) => {
+							debugMarksMod.useDebugMarks(editor, active);
+							return d;
 						});
-						flush();
-
-						const bpMarks = collections[0]!;
-						const execMarks = collections[1]!;
-						expect(bpMarks.items).toHaveLength(4);
-						expect(bpMarks.items.map((d: any) => d.options.glyphMarginClassName)).toEqual([
-							"debug-bp-glyph",
-							"debug-bp-glyph conditional",
-							"debug-bp-glyph logpoint",
-							"debug-bp-glyph disabled",
-						]);
-						expect(execMarks.items).toHaveLength(1);
-						expect(execMarks.items[0].range.startLineNumber).toBe(3);
-
-						// Simulate inserting 2 lines above line 2 -> Monaco shifts decorations by +2 lines
-						text = "insA\ninsB\nline1\nline2\nline3\nline4\nline5\n";
-						bpMarks.setRanges([4, 5, 6, 7]);
-						for (const fn of contentListeners) {
-							fn({
-								isUndoing: false,
-								isRedoing: false,
-								changes: [{ range: new MockRange(1, 1, 1, 1), text: "insA\ninsB\n" }],
-							});
+						// The first editor is long there when these are opened.
+						for (const model of models) for (const told of createdModels) told(model);
+						await Promise.resolve();
+						try {
+							await run(
+								open,
+								(all) => {
+									debugStoreMod.setDebug((s) => {
+										s.breakpoints = all.map((bp) => ({ enabled: true, ...bp, path: join(root, bp.path) }));
+									});
+									flush();
+								},
+								() => exec,
+								make,
+							);
+						} finally {
+							dispose();
+							for (const model of models) {
+								stateMod.documents.delete(stateMod.canonical(model.uri.fsPath));
+								if (!model.isDisposed()) model.dispose();
+							}
 						}
-						debugMarksMod.flushActiveDebugMarks();
-						flush();
-						expect(snapshot(debugStoreMod.debug).breakpoints.map((b) => b.line)).toEqual([4, 5, 6, 7]);
-
-						// Simulate full-buffer Format replacement that collapses Monaco ranges to line 1 -> lines MUST be preserved!
-						bpMarks.setRanges([1, 1, 1, 1]);
-						for (const fn of contentListeners) {
-							fn({
-								isUndoing: false,
-								isRedoing: false,
-								changes: [{ range: new MockRange(1, 1, 8, 1), text }],
-							});
-						}
-						debugMarksMod.flushActiveDebugMarks();
-						flush();
-						expect(snapshot(debugStoreMod.debug).breakpoints.map((b) => b.line)).toEqual([4, 5, 6, 7]);
 					} finally {
-						dispose();
+						end();
 					}
-				});
+					expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+				},
+			);
+		}
+		const swapped = { was: ":PROCEDURE One;\nnSum := 1;\n:ENDPROC;\n\n:PROCEDURE Two;\nnLots := 2;\n:ENDPROC;\n", now: ":PROCEDURE Two;\nnLots := 2;\n:ENDPROC;\n\n:PROCEDURE One;\nnSum := 1;\n:ENDPROC;\n" };
 
-				expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
-			},
-		);
+		test("[REQ-14] [REQ-15] [C2-D5] are drawn beside their lines, go along when lines come in above, and stay where they are when all of the text is written over", async () => {
+			await withScripts("c2-marks", { "Script.ssl": "line1\nline2\nline3\nline4\nline5\n" }, ({ "Script.ssl": script }, setBreakpoints, exec) => {
+				setBreakpoints([
+					{ id: "bp_norm", path: "Script.ssl", line: 2 },
+					{ id: "bp_cond", path: "Script.ssl", line: 3, condition: "a > 1" },
+					{ id: "bp_log", path: "Script.ssl", line: 4, logMessage: "hit" },
+					{ id: "bp_dis", path: "Script.ssl", line: 5, enabled: false },
+				]);
+				debugStoreMod.setDebug((s) => {
+					const path = snapshot(s).breakpoints[0]!.path;
+					s.session = { sessionId: "dbg_m1", phase: "paused", backend: "dap-stdio", targetPath: path, targetKind: "script", frames: [{ id: 1, name: "Main", path, line: 3 }] };
+				});
+				flush();
+				expect(script!.marks()).toEqual([[2, "line2", ""], [3, "line3", "conditional"], [4, "line4", "logpoint"], [5, "line5", "disabled"]]);
+				expect(exec().map((each) => [each.range.startLineNumber, each.options.className])).toEqual([[3, "debug-exec-line"]]);
+
+				script!.type([1, 1, 1, 1], "insA\ninsB\n");
+				expect(script!.marks()).toEqual([[4, "line2", ""], [5, "line3", "conditional"], [6, "line4", "logpoint"], [7, "line5", "disabled"]]);
+				expect(script!.stored()).toEqual([[4, "bp_norm"], [5, "bp_cond"], [6, "bp_log"], [7, "bp_dis"]]);
+
+				// As a formatter may give it: every line is written again, and all the marks would fall on the first.
+				script!.type([1, 1, 8, 1], "INSA\nINSB\nLINE1\nLINE2\nLINE3\nLINE4\nLINE5\n");
+				expect(script!.marks()).toEqual([[4, "LINE2", ""], [5, "LINE3", "conditional"], [6, "LINE4", "logpoint"], [7, "LINE5", "disabled"]]);
+				expect(script!.stored()).toEqual([[4, "bp_norm"], [5, "bp_cond"], [6, "bp_log"], [7, "bp_dis"]]);
+				script!.model.undo();
+				expect(script!.marks()).toEqual([[4, "line2", ""], [5, "line3", "conditional"], [6, "line4", "logpoint"], [7, "line5", "disabled"]]);
+
+				// Another program moves "line2" to the end, puts an `:IF` around "line3" and "line4", and takes "line5" out:
+				// each goes with its line, and that of the one that is gone stays there.
+				script!.elsewhere("insA\ninsB\nline1\n:IF x;\n\tline3\n\tline4\n:ENDIF;\nline2\n");
+				expect(script!.stored()).toEqual([[5, "bp_cond"], [6, "bp_log"], [7, "bp_dis"], [8, "bp_norm"]]);
+
+				// One alone does not go to the first line either when everything is written over.
+				setBreakpoints([{ id: "only", path: "Script.ssl", line: 3 }]);
+				script!.type([1, 1, script!.model.getLineCount(), 1], "a;\nb;\nc;\nd;\n");
+				expect([script!.marks(), script!.stored()]).toEqual([[[3, "c;", ""]], [[3, "only"]]]);
+			});
+		});
+
+		test("[REQ-14] go with their lines too when git or the agent writes a script that is behind another tab", async () => {
+			await withScripts("behind", { "Front.ssl": "a;\n", "Behind.ssl": "/* One;\n/* Two;\nx := 1;\ny := 2;\n" }, ({ "Front.ssl": front, "Behind.ssl": behind }, setBreakpoints) => {
+				setBreakpoints([{ id: "front", path: "Front.ssl", line: 1 }, { id: "x", path: "Behind.ssl", line: 3 }, { id: "y", path: "Behind.ssl", line: 4 }]);
+				behind!.elsewhere("x := 1;\n:IF x > 0;\n\ty := 2;\n:ENDIF;\n");
+				expect(behind!.stored()).toEqual([[1, "x"], [3, "y"]]);
+				expect(behind!.marks()).toEqual([[1, "x := 1;", ""], [3, "y := 2;", ""]]);
+				// And what is replaced in all the files at once.
+				behind!.type([1, 1, 1, 1], "z := 0;\n");
+				expect(behind!.stored()).toEqual([[2, "x"], [4, "y"]]);
+				expect(front!.stored()).toEqual([[1, "front"]]);
+			});
+		});
+
+		test("[REQ-14] are back at their lines when Undo takes back what another program moved, and go along again with Redo", async () => {
+			await withScripts("undone", { "Swap.ssl": swapped.was }, ({ "Swap.ssl": script }, setBreakpoints) => {
+				setBreakpoints([{ id: "one", path: "Swap.ssl", line: 2 }, { id: "two", path: "Swap.ssl", line: 6 }]);
+				script!.elsewhere(swapped.now);
+				expect(script!.stored()).toEqual([[2, "two"], [6, "one"]]);
+				for (let times = 0; times < 2; times++) {
+					script!.model.undo();
+					expect(script!.model.getValue()).toBe(swapped.was);
+					expect(script!.stored()).toEqual([[2, "one"], [6, "two"]]);
+					script!.model.redo();
+					expect(script!.model.getValue()).toBe(swapped.now);
+					expect(script!.stored()).toEqual([[2, "two"], [6, "one"]]);
+				}
+				expect(script!.marks()).toEqual([[2, "nLots := 2;", ""], [6, "nSum := 1;", ""]]);
+				// One that is set after such a change goes along with its line when that is undone.
+				script!.elsewhere(`/* First;\n${swapped.now}`);
+				setBreakpoints([{ id: "one", path: "Swap.ssl", line: 7 }, { id: "two", path: "Swap.ssl", line: 3 }, { id: "new", path: "Swap.ssl", line: 4 }]);
+				script!.model.undo();
+				expect(script!.stored()).toEqual([[2, "two"], [3, "new"], [6, "one"]]);
+			});
+		});
+
+		test("[REQ-14] go with a line that is deleted, and come back with it by Undo, as they were", async () => {
+			await withScripts("deleted", { "Cut.ssl": "a;\nb;\nc;\nd;\n" }, ({ "Cut.ssl": script }, setBreakpoints) => {
+				setBreakpoints([{ id: "b", path: "Cut.ssl", line: 2, condition: "n > 3" }, { id: "c", path: "Cut.ssl", line: 3 }, { id: "d", path: "Cut.ssl", line: 4 }]);
+				script!.type([2, 1, 3, 1], "");
+				expect(script!.marks()).toEqual([[2, "c;", ""], [3, "d;", ""]]);
+				expect(script!.stored()).toEqual([[2, "c"], [3, "d"]]);
+				script!.model.undo();
+				expect(script!.marks()).toEqual([[2, "b;", "conditional"], [3, "c;", ""], [4, "d;", ""]]);
+				expect(script!.stored()).toEqual([[2, "b"], [3, "c"], [4, "d"]]);
+				expect(snapshot(debugStoreMod.debug).breakpoints[0]!.condition).toBe("n > 3");
+				script!.model.redo();
+				expect(script!.stored()).toEqual([[2, "c"], [3, "d"]]);
+				// Taken away by hand, it does not come back, and nor does it before the store was told of the line.
+				setBreakpoints([{ id: "d", path: "Cut.ssl", line: 3 }]);
+				script!.type([3, 1, 4, 1], "");
+				script!.model.undo();
+				expect(script!.stored()).toEqual([[3, "d"]]);
+				script!.model.undo();
+				expect(script!.stored()).toEqual([[2, "b"], [4, "d"]]);
+				// A line that is joined to the one above is not deleted.
+				script!.type([3, 3, 4, 1], "");
+				expect(script!.stored()).toEqual([[2, "b"], [3, "d"]]);
+			});
+		});
+
+		test("[REQ-14] go along to another name, with the lines that Undo brings back there, and stay with the first file after Save as", async () => {
+			await withScripts("renamed", { "Was.ssl": "a;\nb;\nc;\nd;\n" }, async ({ "Was.ssl": was }, setBreakpoints, _, make) => {
+				const path = (file: string) => stateMod.canonical(join(tmpBase, "renamed", file));
+				makeModel = (text, language, uri) => {
+					const model = make(text, language, uri as any);
+					for (const told of createdModels) told(model);
+					return model;
+				};
+				try {
+					setBreakpoints([{ id: "b", path: "Was.ssl", line: 2, condition: "n > 3" }, { id: "d", path: "Was.ssl", line: 4 }]);
+					// A line that goes before the rename, and one that comes in right before it, of which the store has not heard.
+					was!.type([2, 1, 3, 1], "");
+					expect(was!.stored()).toEqual([[3, "d"]]);
+					was!.type([1, 1, 1, 1], "top;\n");
+					stateMod.fileRenamed(path("Was.ssl"), path("Now.ssl"));
+					flush();
+					const now = asScript(path("Now.ssl"), stateMod.documents.get(path("Now.ssl"))!.model);
+					expect([now.stored(), was!.stored(), now.marks()]).toEqual([[[4, "d"]], [], [[4, "d;", ""]]]);
+					now.model.undo();
+					expect([now.stored(), now.marks()]).toEqual([[[3, "d"]], [[3, "d;", ""]]]);
+					now.model.undo();
+					expect([now.stored(), now.marks()]).toEqual([[[2, "b"], [4, "d"]], [[2, "b;", "conditional"], [4, "d;", ""]]]);
+					// And one that goes after it.
+					now.type([4, 1, 5, 1], "");
+					expect(now.stored()).toEqual([[2, "b"]]);
+					now.model.undo();
+					expect(now.stored()).toEqual([[2, "b"], [4, "d"]]);
+
+					// The new file has the steps of the first one after "Save as", and none of its breakpoints.
+					now.type([2, 1, 3, 1], "");
+					expect(now.stored()).toEqual([[3, "d"]]);
+					const copy = asScript(path("Copy.ssl"), makeModel(now.model.getValue(), "ssl", MockUri.file(path("Copy.ssl"))));
+					stateMod.documents.set(path("Copy.ssl"), { ...stateMod.documents.get(path("Now.ssl"))!, path: path("Copy.ssl"), model: copy.model });
+					expect(carryUndo(now.model, copy.model)).toBe(true);
+					await Promise.resolve();
+					copy.model.undo();
+					expect([copy.model.getValue(), copy.stored(), now.stored()]).toEqual(["a;\nb;\nc;\nd;\n", [], [[3, "d"]]]);
+					setBreakpoints([{ id: "c", path: "Copy.ssl", line: 3 }]);
+					copy.model.redo();
+					expect(copy.stored()).toEqual([[2, "c"]]);
+					copy.model.undo();
+					expect(copy.stored()).toEqual([[3, "c"]]);
+				} finally {
+					makeModel = createMockModel;
+					for (const file of ["Now.ssl", "Copy.ssl"]) stateMod.documents.get(path(file))?.model.dispose(), stateMod.documents.delete(path(file));
+				}
+			});
+		});
+
+		const lines = ":PROCEDURE A;\n\tx := 1;\n\ty := 2;\n\tz := 3;\n:ENDPROC;\n\n:PROCEDURE B;\n\tw := 4;\n:ENDPROC;\n";
+
+		test("[REQ-14] a line that another program takes out does not cost the next one its breakpoint, and both are back with it", async () => {
+			await withScripts("taken-out", { "Out.ssl": lines }, ({ "Out.ssl": script }, setBreakpoints) => {
+				setBreakpoints([{ id: "x", path: "Out.ssl", line: 2 }, { id: "y", path: "Out.ssl", line: 3, condition: "y > 1" }, { id: "w", path: "Out.ssl", line: 8 }]);
+				const all = [[2, "x := 1;", ""], [3, "y := 2;", "conditional"], [8, "w := 4;", ""]];
+				const without = lines.replace("\tx := 1;\n", "");
+				script!.elsewhere(without);
+				expect([script!.marks(), script!.stored()]).toEqual([[[2, "y := 2;", "conditional"], [7, "w := 4;", ""]], [[2, "y"], [7, "w"]]]);
+				// By Undo, and as git writes it when one goes to another branch and back.
+				script!.model.undo();
+				expect([script!.marks(), script!.stored()]).toEqual([all, [[2, "x"], [3, "y"], [8, "w"]]]);
+				for (let times = 0; times < 2; times++) {
+					script!.elsewhere(without);
+					expect(script!.stored()).toEqual([[2, "y"], [7, "w"]]);
+					script!.elsewhere(lines);
+					expect([script!.marks(), script!.stored()]).toEqual([all, [[2, "x"], [3, "y"], [8, "w"]]]);
+				}
+				// A step that moves none of them is known too: Undo of it, and of the one before.
+				setBreakpoints([{ id: "x", path: "Out.ssl", line: 2 }]);
+				script!.elsewhere(lines.replace("\tz := 3;\n", ""));
+				script!.elsewhere(`/* top;\n${lines.replace("\tz := 3;\n", "")}`);
+				expect(script!.stored()).toEqual([[3, "x"]]);
+				for (const _ of [1, 2]) script!.model.undo();
+				expect(script!.stored()).toEqual([[2, "x"]]);
+				// Words changed and no line moved, and then git brings that text again, or the one before.
+				for (const again of [lines.replace("4", "44"), lines]) {
+					script!.elsewhere(lines.replace("4", "44"));
+					script!.type([2, 1, 3, 1], "");
+					expect(script!.stored()).toEqual([]);
+					script!.elsewhere(again);
+					expect(script!.stored()).toEqual([[2, "x"]]);
+				}
+				// Alone, it goes to the next line when its own is taken out by others.
+				script!.elsewhere(without);
+				expect(script!.stored()).toEqual([[2, "x"]]);
+				expect(script!.marks()).toEqual([[2, "y := 2;", ""]]);
+			});
+		});
+
+		test("[REQ-14] go with their lines when these are moved past each other or sorted, and are never two on one line", async () => {
+			await withScripts("moved", { "Move.ssl": lines }, ({ "Move.ssl": script }, setBreakpoints) => {
+				const step = (...edits: [number[], string][]) => {
+					script!.model.pushStackElement();
+					script!.model.pushEditOperations([], edits.map(([[startLineNumber, startColumn, endLineNumber, endColumn], text]) => ({ range: { startLineNumber, startColumn, endLineNumber, endColumn }, text })), () => null);
+					script!.model.pushStackElement();
+				};
+				setBreakpoints([{ id: "x", path: "Move.ssl", line: 2 }, { id: "y", path: "Move.ssl", line: 3 }]);
+				// As the editor moves "x" down: the line below is taken out there and put in above it. And up again.
+				step([[2, 9, 3, 9], ""], [[2, 1, 2, 1], "\ty := 2;\n"]);
+				expect([script!.model.getLineContent(2), script!.marks(), script!.stored()]).toEqual(["\ty := 2;", [[2, "y := 2;", ""], [3, "x := 1;", ""]], [[2, "y"], [3, "x"]]]);
+				script!.model.undo();
+				expect(script!.stored()).toEqual([[2, "x"], [3, "y"]]);
+				step([[2, 1, 4, 9], "\tz := 3;\n\ty := 2;\n\tx := 1;"]);
+				expect(script!.stored()).toEqual([[3, "y"], [4, "x"]]);
+				script!.model.undo();
+				// Both written over by one line: one of them is on it, and Undo brings the other.
+				step([[2, 1, 3, 9], "\tq := 0;"]);
+				expect(script!.stored()).toEqual([[2, "x"]]);
+				script!.model.undo();
+				expect(script!.stored()).toEqual([[2, "x"], [3, "y"]]);
+				// Joined: it is the line of the first.
+				step([[2, 9, 3, 2], " "]);
+				expect([script!.model.getLineContent(2), script!.stored()]).toEqual(["\tx := 1; y := 2;", [[2, "x"]]]);
+				script!.model.undo();
+				expect(script!.stored()).toEqual([[2, "x"], [3, "y"]]);
+				// One that comes back is of the same file as before, written the same way.
+				expect(new Set(snapshot(debugStoreMod.debug).breakpoints.map((bp) => bp.path)).size).toBe(1);
+				// In whatever order they were set.
+				setBreakpoints([{ id: "y", path: "Move.ssl", line: 3 }, { id: "x", path: "Move.ssl", line: 2 }]);
+				step([[2, 9, 3, 2], " "]);
+				expect(script!.stored()).toEqual([[2, "x"]]);
+			});
+		});
+
+		test("[REQ-14] are at the lines of the file again when what was typed above them is given up with its tab", async () => {
+			await withScripts("given-up", { "Closed.ssl": "a;\nb;\n", "Saved.ssl": "a;\nb;\n" }, async (open, setBreakpoints) => {
+				setBreakpoints([{ id: "closed", path: "Closed.ssl", line: 2 }, { id: "saved", path: "Saved.ssl", line: 2 }]);
+				const paths = Object.values(open).map(({ model }) => stateMod.canonical(model.uri.fsPath));
+				for (const { type } of Object.values(open)) type([1, 1, 1, 1], "z;\n");
+				expect(Object.values(open).map(({ stored }) => stored())).toEqual([[[3, "closed"]], [[3, "saved"]]]);
+				stateMod.documents.get(paths[1]!)!.savedText = "z;\na;\nb;\n";
+				stateMod.setState((s) => {
+					s.groups = [{ tabs: paths, active: paths[0]! }];
+					s.activeGroup = 0;
+					s.dirty = { [paths[0]!]: true, [paths[1]!]: false };
+				});
+				flush();
+				for (const path of paths) expect(await stateMod.closeTab(path, 0, { discard: true })).toBe(true);
+				flush();
+				expect([paths.map((path) => stateMod.documents.has(path)), open["Closed.ssl"]!.stored(), open["Saved.ssl"]!.stored()]).toEqual([[false, false], [[2, "closed"]], [[3, "saved"]]]);
+			});
+		});
+
+		test("[REQ-14] stay where the lines of the file are when what was typed in it is saved as another one", async () => {
+			await withScripts("saved-as", { "Mine.ssl": lines, "Copy.ssl": "a;\n\tw := 4;\n" }, async (open, setBreakpoints) => {
+				setBreakpoints([{ id: "w", path: "Mine.ssl", line: 8 }, { id: "theirs", path: "Copy.ssl", line: 2 }]);
+				const [mine, copy] = Object.values(open).map(({ model }) => stateMod.canonical(model.uri.fsPath)) as [string, string];
+				open["Mine.ssl"]!.type([1, 1, 1, 1], "/* mine;\n");
+				expect(open["Mine.ssl"]!.stored()).toEqual([[9, "w"]]);
+				stateMod.setState((s) => {
+					s.groups = [{ tabs: [mine, copy], active: mine }];
+					s.activeGroup = 0;
+					s.dirty = { [mine]: true };
+				});
+				flush();
+				askHandler = () => copy;
+				chooseHandler = () => "Overwrite";
+				expect(await stateMod.save(mine, { as: true, format: false })).toBe(true);
+				flush();
+				// The open one that was written over has its breakpoint at its line too.
+				expect([snapshot(stateMod.state).groups[0]!.tabs, open["Mine.ssl"]!.stored(), open["Copy.ssl"]!.stored()]).toEqual([[copy], [[8, "w"]], [[9, "theirs"]]]);
+			});
+		});
+
+		test("[REQ-14] come back when a line of the saved text that was deleted is given up, and go to their lines when the file is another one by then", async () => {
+			await withScripts("closed-meanwhile", { "Shut.ssl": lines }, async ({ "Shut.ssl": script }, setBreakpoints) => {
+				setBreakpoints([{ id: "x", path: "Shut.ssl", line: 2 }, { id: "w", path: "Shut.ssl", line: 8, condition: "w > 1" }]);
+				const path = stateMod.canonical(script!.model.uri.fsPath);
+				script!.type([1, 1, 1, 1], "/* mine;\n");
+				script!.type([3, 1, 4, 1], "");
+				expect(script!.stored()).toEqual([[8, "w"]]);
+				stateMod.setState((s) => {
+					s.groups = [{ tabs: [path], active: path }];
+					s.activeGroup = 0;
+					s.dirty = { [path]: true };
+				});
+				flush();
+				expect(await stateMod.closeTab(path, 0, { discard: true })).toBe(true);
+				flush();
+				expect(script!.stored()).toEqual([[2, "x"], [8, "w"]]);
+				// Another program puts a line above while it is closed. It is seen when the script is opened.
+				const text = `/* theirs;\n${lines}`;
+				const model = await realModel(text, { language: "ssl", uri: MockUri.file(path) });
+				stateMod.documents.set(path, { path, model, savedVersion: model.getAlternativeVersionId(), savedText: text, mtime: 2 } as any);
+				try {
+					for (const told of createdModels) told(model);
+					await Promise.resolve();
+					flush();
+					expect(script!.stored()).toEqual([[3, "x"], [9, "w"]]);
+				} finally {
+					stateMod.documents.delete(path);
+					model.dispose();
+				}
+			});
+		});
 	});
 
 	test("[REQ-19] [KNOB-15] [C2-D8] commands.ts context-aware active-debug F-keys route while paused and stand down for idle, mouse-opened menus, Terminal, Settings, and user overrides", async () => {

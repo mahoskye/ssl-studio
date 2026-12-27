@@ -1142,7 +1142,8 @@ describe("R8C P1 — quickRank memoization, quickPrefix 1-char prefix, layout sa
 		const t0 = performance.now();
 		expect(fileTier(query, adversarial)).toBeNull();
 		const elapsed = performance.now() - t0;
-		expect(elapsed).toBeLessThan(50);
+		// Tried one way after another it takes many seconds. A busy machine alone took 58 ms once.
+		expect(elapsed).toBeLessThan(1000);
 
 		// Valid camelCase/acronym matching still works
 		expect(fileTier("ssdd", "Scripts/SetSampleDueDates.ssl")).toBe(2);

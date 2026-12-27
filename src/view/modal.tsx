@@ -9,6 +9,8 @@ import { rowMenuOpen } from "./panels/RowMenu";
 type Open = {
 	overlay: () => HTMLElement | undefined;
 	dialog: () => HTMLElement | undefined;
+	/** A list to pick from: "all commands" and "go to file" take its place, as in VS Code. */
+	list: () => boolean;
 	close: () => void;
 	key: (e: KeyboardEvent) => boolean | void;
 };
@@ -43,6 +45,14 @@ let focusFallback: () => void = () => {};
 /** Where the keyboard goes on close when what had it before is gone: the active editor. */
 export const setFocusFallback = (focus: () => void) => (focusFallback = focus);
 
+let lentBy: (has: HTMLElement) => HTMLElement | null = (has) => has;
+/** The menu bar only borrows the keyboard: a dialog opened from it gives it back to what the bar had it from. */
+export const setKeyboardLender = (find: typeof lentBy) => (lentBy = find);
+
+let paletteFor: (e: KeyboardEvent) => (() => void) | null = () => null;
+/** Which of the app's own lists at the top of the window (all commands, go to file) a key opens. */
+export const setPaletteKeys = (find: typeof paletteFor) => (paletteFor = find);
+
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 const focusable = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.getClientRects().length > 0);
 
@@ -67,41 +77,47 @@ function keepInside(e: KeyboardEvent, dialog: HTMLElement) {
 /** Keys yielded to an open RowMenu above a modal (including ArrowLeft/ArrowRight for submenu navigation). */
 export const ROW_MENU_MODAL_KEYS: readonly string[] = ["Escape", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Enter", "Tab"];
 
-// One listener for all modals, ahead of the keymap's (commands.ts) and of
-// anything in the page: the modal on top sees the key first.
-if (typeof window !== "undefined") {
-	window.addEventListener(
-		"keydown",
-		(e) => {
-			if (e.isComposing || e.keyCode === 229) return;
-			const top = stack[stack.length - 1];
-			if (!top) return;
-			// A menu opened over the dialog (a right-click in one of its boxes) has the keys while it is open: Escape shuts
-			// the menu, not the dialog under it.
-			// Only the keys the menu uses. Tab is one of them: it shuts the menu and moves nothing, in a dialog as elsewhere.
-			if (rowMenuOpen() && ((e.target instanceof Element && e.target.closest(".row-menu")) || ROW_MENU_MODAL_KEYS.includes(e.key))) return;
-			if (top.key(e)) return;
-			if (e.key === "Escape") {
-				e.preventDefault();
-				e.stopImmediatePropagation();
-				top.close();
-			} else if (e.key === "Tab") {
-				const dialog = top.dialog();
-				if (dialog) keepInside(e, dialog);
-			} else if (e.key === "Enter") {
-				// A click on a dialog's own padding leaves the focus on the dialog, where
-				// Enter would do nothing. It still means the dialog's default button.
-				const dialog = top.dialog();
-				const on = e.target as HTMLElement | null;
-				if (dialog instanceof HTMLFormElement && on && dialog.contains(on) && !on.closest("button, input, textarea, select, a[href], [contenteditable], [role=option]")) {
-					e.preventDefault();
-					dialog.requestSubmit();
-				}
-			}
-		},
-		true,
-	);
+/** What a key does while a modal is open. The one on top sees it first. */
+export function modalKey(e: KeyboardEvent) {
+	if (e.isComposing || e.keyCode === 229) return;
+	const top = stack[stack.length - 1];
+	if (!top) return;
+	// A menu opened over the dialog (a right-click in one of its boxes) has the keys while it is open: Escape shuts
+	// the menu, not the dialog under it.
+	// Only the keys the menu uses. Tab is one of them: it shuts the menu and moves nothing, in a dialog as elsewhere.
+	if (rowMenuOpen() && ((e.target instanceof Element && e.target.closest(".row-menu")) || ROW_MENU_MODAL_KEYS.includes(e.key))) return;
+	if (top.key(e)) return;
+	// What is typed next was typed into the list that is open, and Enter took what that found.
+	const palette = top.list() ? paletteFor(e) : null;
+	if (palette) {
+		e.preventDefault();
+		e.stopImmediatePropagation();
+		top.close();
+		palette();
+		return;
+	}
+	if (e.key === "Escape") {
+		e.preventDefault();
+		e.stopImmediatePropagation();
+		top.close();
+	} else if (e.key === "Tab") {
+		const dialog = top.dialog();
+		if (dialog) keepInside(e, dialog);
+	} else if (e.key === "Enter") {
+		// A click on a dialog's own padding leaves the focus on the dialog, where
+		// Enter would do nothing. It still means the dialog's default button.
+		const dialog = top.dialog();
+		const on = e.target as HTMLElement | null;
+		if (dialog instanceof HTMLFormElement && on && dialog.contains(on) && !on.closest("button, input, textarea, select, a[href], [contenteditable], [role=option]")) {
+			e.preventDefault();
+			dialog.requestSubmit();
+		}
+	}
 }
+
+// One listener for all modals, ahead of the keymap's (commands.ts) and of
+// anything in the page.
+if (typeof window !== "undefined") window.addEventListener("keydown", modalKey, true);
 
 const KEEP_INTERACTIVE_SELECTOR = ".row-menu-host, .row-menu-shade, .toasts";
 
@@ -180,11 +196,11 @@ export function Modal(props: {
 	let previous: HTMLElement | null = null;
 	let overlay: HTMLDivElement | undefined;
 	let dialog: HTMLElement | undefined;
-	const entry: Open = { overlay: () => overlay, dialog: () => dialog, close: () => props.onClose(), key: (e) => props.onKey?.(e) };
+	const entry: Open = { overlay: () => overlay, dialog: () => dialog, list: () => Boolean(props.top && props.asked), close: () => props.onClose(), key: (e) => props.onKey?.(e) };
 
 	onSettled(() => {
 		// Capture what had the keyboard after any outgoing modal's cleanup has restored focus, right before this modal takes it.
-		previous = typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		previous = typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? lentBy(document.activeElement) : null;
 		stack.push(entry);
 		setDepth(stack.length);
 		syncIsolation();
@@ -200,8 +216,8 @@ export function Modal(props: {
 			setDepth(stack.length);
 			syncIsolation();
 			if (!wasTop && !containedFocus) return;
-			// Back to what had the keyboard; when that was document.body, is gone, or cannot take it, the underlying modal or center fallback (I-02 / P2-2).
-			if (previous && previous !== document.body && previous.isConnected && !previous.closest("[inert]")) previous.focus();
+			// Back to what had the keyboard, without a scroll: a document that is longer than its window went to its top. When that was document.body, is gone, or cannot take it, the underlying modal or center fallback (I-02 / P2-2).
+			if (previous && previous !== document.body && previous.isConnected && !previous.closest("[inert]")) previous.focus({ preventScroll: true });
 			if (!previous || previous === document.body || (typeof document !== "undefined" && document.activeElement !== previous)) {
 				const nextTop = stack[stack.length - 1]?.dialog();
 				if (nextTop && nextTop.isConnected) nextTop.focus();

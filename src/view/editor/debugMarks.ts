@@ -1,10 +1,11 @@
-// Monaco editor gutter breakpoints and active execution frame decorations (ADR 0055).
-// Mirrors useGitMarks (src/view/editor/gitMarks.ts): mounted per EditorGroup editor.
-import { createEffect, createSignal, onCleanup, snapshot } from "solid-js";
+// The breakpoints of the open scripts, and the line where a paused run stands (ADR 0055).
+import { createEffect, createRoot, createSignal, onCleanup, runWithOwner, snapshot } from "solid-js";
 import { isSqlLanguage } from "../../shared/format";
+import type { DebugBreakpoint } from "../../shared/debugProtocol";
+import { linesAfter, type LineEdit, type LineNow } from "../../shared/lineMoves";
+import { textChanges } from "../../shared/textChanges";
 import {
 	activeExecutionFrame,
-	breakpointsForPath,
 	debug,
 	debugWorkspaceEpoch,
 	editBreakpointDetails,
@@ -16,17 +17,9 @@ import {
 } from "../debug/store";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { canonical, documents, isInsideWorkspace, isUntitled, state, workspaceResetEpoch } from "../state";
+import { onUndoCarried } from "./carryUndo";
 import { monaco } from "./monaco";
-
-const activeFlushers = new Set<() => boolean>();
-
-/** Flushes any pending debounced breakpoint line-shift syncs across open Monaco editors (used before Ctrl+F9 and launch). */
-export function flushActiveDebugMarks(): void {
-	for (const flush of activeFlushers) {
-		flush();
-	}
-}
-registerDebugMarksFlusher(flushActiveDebugMarks);
+import { placesIn, rangeOf, writtenElsewhere } from "./writeAnew";
 
 function escapeMonacoMarkdown(text: string): string {
 	return text.replace(/[\\`*_{}[\]()#+\-.!~|]/g, "\\$&");
@@ -87,291 +80,281 @@ export function applyGutterBreakpointChoice(opts: {
 	return false;
 }
 
-/** Draws breakpoint glyphs and active paused/replay execution line marks on one Monaco editor. */
-export function useDebugMarks(editor: monaco.editor.IStandaloneCodeEditor, active: () => string | null) {
-	const bpMarks = editor.createDecorationsCollection();
-	const execMarks = editor.createDecorationsCollection();
-	const [modelTick, setModelTick] = createSignal(0);
+/** How a breakpoint is drawn beside its line, and what is said of it there. */
+function drawn(bp: DebugBreakpoint): monaco.editor.IModelDecorationOptions {
+	const cls = !bp.enabled
+		? "debug-bp-glyph disabled"
+		: bp.logMessage
+			? "debug-bp-glyph logpoint"
+			: bp.condition
+				? "debug-bp-glyph conditional"
+				: bp.verified === false
+					? "debug-bp-glyph unverified"
+					: "debug-bp-glyph";
+	let detail = bp.logMessage
+		? `Logpoint: ${escapeMonacoMarkdown(bp.logMessage)}`
+		: bp.condition
+			? `Conditional breakpoint: ${escapeMonacoMarkdown(bp.condition)}`
+			: bp.enabled
+				? "Breakpoint (click to remove, right-click for options)"
+				: "Disabled breakpoint";
+	if (bp.verified === false && bp.message) detail += ` — Unverified: ${escapeMonacoMarkdown(bp.message)}`;
+	return {
+		isWholeLine: true,
+		stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+		glyphMarginClassName: cls,
+		glyphMarginHoverMessage: { value: detail },
+	};
+}
 
-	// Parallel tracking arrays mapping decoration index in `bpMarks` back to breakpoint ID, line & line length for edit tracking.
-	let trackedBpIds: string[] = [];
-	let trackedLines: number[] = [];
-	let trackedLineLengths: number[] = [];
-	let prevLineCount = 0;
-	let trackedPath: string | null = null;
-	let trackedModel: monaco.editor.ITextModel | null = null;
-	let editSyncTimer: ReturnType<typeof setTimeout> | undefined;
-	let hasPendingEditSync = false;
-	const pendingDeletedIds = new Set<string>();
-	const preservedLines = new Map<string, number>();
+/** The open script that a text is, where breakpoints can be in it. */
+function scriptOf(model: monaco.editor.ITextModel): string | null {
+	const path = model.uri.scheme === "file" ? canonical(model.uri.fsPath) : null;
+	return path && documents.get(path)?.model === model && isDebuggablePath(path) ? path : null;
+}
 
-	/**
-	 * Flushes pending line shifts / deletions to the debug store.
-	 * Returns `true` iff a breakpoint actually shifted or was removed (so callers know `debug.breakpoints` mutated).
-	 */
-	const flushLineSync = (redrawIfDiverged = true): boolean => {
-		clearTimeout(editSyncTimer);
-		editSyncTimer = undefined;
-		if (!hasPendingEditSync) return false;
-		hasPendingEditSync = false;
-		const path = trackedPath;
-		const model = trackedModel;
-		const removed = new Set(pendingDeletedIds);
-		const preserved = new Map(preservedLines);
-		pendingDeletedIds.clear();
-		preservedLines.clear();
-		if (!path || !model || model.isDisposed() || !trackedBpIds.length) {
-			return false;
-		}
-		const maxLine = model.getLineCount();
-		const lineMap = new Map<string, number>();
-		const sameModel = editor.getModel() === model;
-		let diverged = false;
-		for (let i = 0; i < trackedBpIds.length; i++) {
-			const id = trackedBpIds[i]!;
-			const actualLine = sameModel ? bpMarks.getRange(i)?.startLineNumber : undefined;
-			if (preserved.has(id)) {
-				const target = preserved.get(id)!;
-				lineMap.set(id, target);
-				if (actualLine !== undefined && actualLine !== target) diverged = true;
-			} else {
-				const target = actualLine ?? trackedLines[i];
-				if (target !== undefined) lineMap.set(id, target);
-			}
-		}
-		// Check synchronously whether any breakpoint actually shifted or was removed so unchanged edits never swallow redraws!
-		const canonPath = canonical(path);
-		const current = snapshot(debug).breakpoints.filter((b) => canonical(b.path) === canonPath);
-		let changed = false;
-		const seenLines = new Set<number>();
-		for (const bp of current) {
-			if (removed.has(bp.id)) {
-				changed = true;
-				break;
-			}
-			const cand = lineMap.get(bp.id) ?? bp.line;
-			if (cand < 1 || cand > maxLine || cand !== bp.line || seenLines.has(cand)) {
-				changed = true;
-				break;
-			}
-			seenLines.add(cand);
-		}
-		if (!changed) {
-			// If Monaco visually collapsed decorations (e.g. Revert/Format full-buffer replace) while store lines stayed
-			// unchanged, force a redraw so gutter dots immediately move back to their true lines!
-			if (diverged && redrawIfDiverged) {
-				setModelTick((n) => n + 1);
-			}
-			return false;
-		}
-		void syncBreakpointLinesForFile(path, lineMap, maxLine, removed);
+/** For so many changes to a text it is known where each breakpoint was before, and for so many texts that were saved or that others wrote. */
+const MOST_STEPS = 20_000;
+const MOST_TEXTS = 8;
+
+type Placed = { bp: DebugBreakpoint; line: number };
+
+/** The texts of scripts that were closed with breakpoints in them. What another program does to them is seen when they are opened. */
+const closedAs = new Map<string, readonly string[]>();
+
+/**
+ * Keeps the breakpoints of an open script with their lines while its text changes. The marks are in the text and not in
+ * an editor that shows it, so this goes on behind another tab, where git and the agent write as well.
+ *
+ * There is one rule for it, whoever changes the text: a breakpoint is where its line is (`linesAfter`), and in a text that
+ * was here before it is where it was in it.
+ */
+function follow(model: monaco.editor.ITextModel) {
+	let path: string | null = null;
+	let marked: Placed[] = [];
+	let marks: string[] = [];
+	/** The lines as they were before the next change. Kept only while there is a breakpoint to look after. */
+	let texts: string[] | null = null;
+	let version = model.getAlternativeVersionId();
+	/** Those that went with a line that was taken out. They are back as soon as it is. */
+	const deleted = new Map<string, DebugBreakpoint>();
+	/** Those that came back so, and that the store does not have yet. */
+	const back = new Map<string, DebugBreakpoint>();
+	/** At which line each stands now, and stood in the texts this one was, by the number a text has again after Undo. 0 where its line was taken out. */
+	let standing: ReadonlyMap<string, number> = new Map();
+	const stood = new Map<number, ReadonlyMap<string, number>>();
+	/** The same by the text itself: git brings back what it took away. */
+	const stoodIn = new Map<string, ReadonlyMap<string, number>>();
+	/** Set while the store has not been told of the last changes. */
+	let telling: ReturnType<typeof setTimeout> | undefined;
+
+	const remember = <K,>(kept: Map<K, ReadonlyMap<string, number>>, at: K, most: number) => {
+		kept.delete(at);
+		kept.set(at, standing);
+		if (kept.size > most) kept.delete(kept.keys().next().value!);
+	};
+
+	const place = (at: readonly Placed[]) => {
+		marks = model.deltaDecorations(
+			marks,
+			at.map(({ bp, line }) => ({ range: new monaco.Range(line, 1, line, 1), options: drawn(bp) })),
+		);
+		// From the top on: of two whose lines become one, the upper one is on it.
+		marked = [...at].sort((a, b) => a.line - b.line);
+		standing = new Map([...[...deleted.keys()].map((id) => [id, 0] as const), ...at.map(({ bp, line }) => [bp.id, line] as const)]);
+		texts = standing.size ? (texts ?? model.getLinesContent()) : null;
+	};
+
+	/** Tells the store where they are, if it has not been told. Says whether that changed anything there. */
+	const tell = (): boolean => {
+		if (telling === undefined) return false;
+		clearTimeout(telling);
+		telling = undefined;
+		if (!path) return false;
+		const at = new Map(marked.map(({ bp, line }) => [bp.id, line]));
+		const known = snapshot(debug).breakpoints.filter((bp) => canonical(bp.path) === path);
+		// One that went under the file's former path comes back under the one it has now.
+		const came = [...back.values()].filter(({ id }) => !known.some((bp) => bp.id === id)).map((bp) => (canonical(bp.path) === path ? bp : { ...bp, path: path! }));
+		back.clear();
+		if (!came.length && !known.some((bp) => deleted.has(bp.id) || (at.get(bp.id) ?? bp.line) !== bp.line)) return false;
+		void syncBreakpointLinesForFile(path, at, model.getLineCount(), new Set(deleted.keys()), came);
 		return true;
 	};
 
-	const flushForHost = () => flushLineSync(true);
-	activeFlushers.add(flushForHost);
+	/** Puts each where its line is in `now`, which `was` became by these edits. `again` is where they were in that text, if it was here before. */
+	const moveOn = (was: readonly string[], now: string[], edits: readonly LineEdit[], elsewhere: boolean, again?: ReadonlyMap<string, number>) => {
+		const lineNow = linesAfter(was, now, edits);
+		/** What others write takes no breakpoint away: where its line is gone it is on the next one that is left. */
+		const orNext = (line: number): LineNow | null => {
+			const itself = lineNow(line);
+			if (itself || !elsewhere) return itself;
+			for (let next = line + 1; next <= was.length; next++) if (lineNow(next)?.itself) return { line: lineNow(next)!.line, itself: false };
+			return { line: now.length, itself: false };
+		};
+		const found: (Placed & { sure: number })[] = [];
+		for (const { bp, line } of marked) {
+			const known = again?.get(bp.id);
+			const there = known ? { line: known, itself: true } : known === 0 && !elsewhere ? null : orNext(line);
+			if (there) found.push({ bp, line: Math.min(there.line, now.length), sure: known ? 2 : there.itself ? 1 : 0 });
+		}
+		for (const [id, bp] of deleted) if (again?.get(id)) found.push({ bp, line: again.get(id)!, sure: 2 });
+		// Two are never on one line: it is that one's whose line it is.
+		const next = new Map<number, Placed>();
+		for (const { bp, line } of found.sort((a, b) => b.sure - a.sure)) if (!next.has(line)) next.set(line, { bp, line });
+		const kept = new Set([...next.values()].map(({ bp }) => bp.id));
+		for (const { bp } of marked) if (!kept.has(bp.id)) deleted.set(bp.id, bp), back.delete(bp.id);
+		for (const [id, bp] of deleted) if (kept.has(id)) deleted.delete(id), back.set(id, bp);
+		texts = now;
+		place([...next.values()]);
+		clearTimeout(telling);
+		telling = setTimeout(tell, 250);
+	};
 
-	const modelChanged = editor.onDidChangeModel(() => {
-		// Flush any pending line-shift edits on the outgoing model, then immediately clear outgoing tracking state
-		// so same-turn edits on the incoming model before createEffect flushes can never touch the outgoing file's breakpoints.
-		flushLineSync(false);
-		trackedBpIds = [];
-		trackedLines = [];
-		trackedLineLengths = [];
-		prevLineCount = 0;
-		trackedPath = null;
-		trackedModel = null;
-		setModelTick((n) => n + 1);
-	});
+	/** Where each was in the text that is here now, if it was here before: by Undo or Redo, or because others wrote it again. */
+	const stoodBefore = (e: monaco.editor.IModelContentChangedEvent, elsewhere: boolean): ReadonlyMap<string, number> | undefined => {
+		if (e.isUndoing || e.isRedoing) return stood.get(version);
+		if (!elsewhere) return undefined;
+		return stoodIn.get(model.getLinesContent().join("\n"));
+	};
+
+	const changed = (e: monaco.editor.IModelContentChangedEvent) => {
+		const was = version;
+		version = model.getAlternativeVersionId();
+		if (!texts || e.isEolChange) return;
+		remember(stood, was, MOST_STEPS);
+		const elsewhere = writtenElsewhere(model);
+		// The text as it was saved comes back too, when what was typed since is given up.
+		if (elsewhere || was === (path && documents.get(path)?.savedVersion)) remember(stoodIn, texts.join("\n"), MOST_TEXTS);
+		if (!e.isFlush && e.changes.every(({ range, text }) => range.startLineNumber === range.endLineNumber && !/[\r\n]/.test(text))) {
+			// Within its line nothing is moved.
+			for (const { range } of e.changes) texts[range.startLineNumber - 1] = model.getLineContent(range.startLineNumber);
+		} else moveOn(texts, model.getLinesContent(), e.changes, elsewhere, stoodBefore(e, elsewhere));
+		if (elsewhere) remember(stoodIn, texts.join("\n"), MOST_TEXTS);
+		remember(stood, version, MOST_STEPS);
+	};
+
+	/** Marks those the store has now. What it was not told of yet comes first: it calls this again. */
+	const draw = (bps: readonly DebugBreakpoint[]) => {
+		if (tell()) return;
+		path = scriptOf(model);
+		const closed = path ? closedAs.get(path) : undefined;
+		if (path) closedAs.delete(path);
+		const lines = closed?.length ?? model.getLineCount();
+		const here = (path ? bps.filter((bp) => canonical(bp.path) === path && bp.line >= 1 && bp.line <= lines) : []).map((bp) => ({ bp, line: bp.line }));
+		const now = closed && here.length ? model.getLinesContent() : [];
+		const before = (now.length ? closed! : []).join("\n");
+		const changes = textChanges(before, now.join("\n"));
+		if (!changes.length) return void ((here.length || marked.length) && place(here));
+		// Another program wrote it while it was closed.
+		marked = here;
+		const { placeOf } = placesIn(before);
+		moveOn(
+			closed!,
+			now,
+			changes.map(({ start, endPrev, insert }) => ({ range: rangeOf(placeOf(start), placeOf(endPrev)), text: insert })),
+			true,
+		);
+	};
+	model.onDidChangeContent(changed);
+	return {
+		tell,
+		draw,
+		known: () => ({ deleted, standing, stood, stoodIn }),
+		/** The text has the numbers and the steps of Undo of another one now. With what is known of that one's lines, its file goes on as this one. */
+		goesOn: (was?: { deleted: ReadonlyMap<string, DebugBreakpoint>; standing: ReadonlyMap<string, number>; stood: typeof stood; stoodIn: typeof stoodIn }) => {
+			version = model.getAlternativeVersionId();
+			if (!was) return;
+			for (const [id, bp] of was.deleted) deleted.set(id, bp);
+			for (const [at, lines] of was.stood) stood.set(at, lines);
+			for (const [text, lines] of was.stoodIn) stoodIn.set(text, lines);
+			standing = was.standing;
+			texts = standing.size ? model.getLinesContent() : null;
+		},
+		/** The script is closed: what goes on with its file is not seen until it is opened again. */
+		close: () => {
+			tell();
+			if (path && texts && snapshot(debug).breakpoints.some((bp) => canonical(bp.path) === path)) closedAs.set(path, texts);
+		},
+	};
+}
+
+const followed = new Map<monaco.editor.ITextModel, ReturnType<typeof follow>>();
+
+/** Flushes any pending debounced breakpoint line-shift syncs across the open scripts (used before Ctrl+F9 and launch). */
+export function flushActiveDebugMarks(): void {
+	for (const { tell } of followed.values()) tell();
+}
+registerDebugMarksFlusher(flushActiveDebugMarks);
+
+let following = false;
+/** From the first editor on, every open text is followed, and every one that is opened later. */
+function followOpenTexts() {
+	if (following) return;
+	following = true;
+	const begin = (model: monaco.editor.ITextModel) => {
+		const text = follow(model);
+		followed.set(model, text);
+		model.onWillDispose(() => {
+			text.close();
+			followed.delete(model);
+		});
+		// It is an open document in a moment.
+		queueMicrotask(() => !model.isDisposed() && text.draw(snapshot(debug).breakpoints));
+	};
+	for (const model of monaco.editor.getModels()) begin(model);
+	monaco.editor.onDidCreateModel(begin);
+	// After "Save as" the first file is still there, and its breakpoints are its own.
+	onUndoCarried((from, to) => followed.get(to)?.goesOn(documents.get(canonical(from.uri.fsPath))?.model === from ? undefined : followed.get(from)?.known()));
+	monaco.editor.onDidChangeModelLanguage(({ model }) => followed.get(model)?.draw(snapshot(debug).breakpoints));
+	runWithOwner(null, () =>
+		createRoot(() =>
+			createEffect(
+				// Cloned in the compute, so that every field that is drawn is followed.
+				() => debug.breakpoints.map((bp) => ({ ...bp })),
+				(bps) => {
+					for (const { draw } of followed.values()) draw(bps);
+				},
+			),
+		),
+	);
+}
+
+/** Shows on one editor where a paused run stands, and takes the clicks beside its lines. */
+export function useDebugMarks(editor: monaco.editor.IStandaloneCodeEditor, active: () => string | null) {
+	followOpenTexts();
+	const execMarks = editor.createDecorationsCollection();
+	const [modelTick, setModelTick] = createSignal(0);
+	const modelChanged = editor.onDidChangeModel(() => setModelTick((n) => n + 1));
 	const langChanged = editor.onDidChangeModelLanguage(() => setModelTick((n) => n + 1));
 
 	createEffect(
 		() => {
-			const tick = modelTick();
-			const path = active();
-			// Clone reactive store proxies inside compute so Solid 2.0.3 tracks every rendered field
-			// and hands plain objects to the effect callback (zero STRICT_READ_UNTRACKED reads).
-			const bps = path ? breakpointsForPath(path).map((b) => ({ ...b })) : [];
+			modelTick();
 			const frame = activeExecutionFrame();
-			const execFrame = frame ? { ...frame } : null;
-			return { tick, path, bps, execFrame };
+			return { path: active(), execFrame: frame ? { ...frame } : null };
 		},
-		({ path, bps, execFrame }) => {
+		({ path, execFrame }) => {
 			const model = editor.getModel();
-			// If edits shifted decorations within the debounce window, flush before overwriting them!
-			// Only yield if a breakpoint actually changed (triggering an immediate re-run); never swallow Ctrl+F9/exec redraws.
-			if (hasPendingEditSync && trackedPath && trackedModel === model) {
-				if (flushLineSync(false)) return;
-			}
 			const doc = path ? documents.get(canonical(path)) : undefined;
-			if (!path || !model || !doc || doc.model !== model || !isDebuggablePath(path)) {
-				trackedBpIds = [];
-				trackedLines = [];
-				trackedLineLengths = [];
-				prevLineCount = 0;
-				trackedPath = null;
-				trackedModel = null;
-				bpMarks.clear();
+			const here = path && model && doc?.model === model && isDebuggablePath(path) && execFrame?.path && canonical(execFrame.path) === canonical(path);
+			if (!here || execFrame.line < 1 || execFrame.line > model.getLineCount()) {
 				execMarks.clear();
 				return;
 			}
-			const lineCount = model.getLineCount();
-
-			// Breakpoint gutter dots (stickiness keeps markers anchored to their line during edits)
-			const bpDecos: monaco.editor.IModelDeltaDecoration[] = [];
-			const ids: string[] = [];
-			const lines: number[] = [];
-			const lengths: number[] = [];
-			for (const bp of bps) {
-				if (bp.line < 1 || bp.line > lineCount) continue;
-				const cls = !bp.enabled
-					? "debug-bp-glyph disabled"
-					: bp.logMessage
-						? "debug-bp-glyph logpoint"
-						: bp.condition
-							? "debug-bp-glyph conditional"
-							: bp.verified === false
-								? "debug-bp-glyph unverified"
-								: "debug-bp-glyph";
-				let detail = bp.logMessage
-					? `Logpoint: ${escapeMonacoMarkdown(bp.logMessage)}`
-					: bp.condition
-						? `Conditional breakpoint: ${escapeMonacoMarkdown(bp.condition)}`
-						: bp.enabled
-							? "Breakpoint (click to remove, right-click for options)"
-							: "Disabled breakpoint";
-				if (bp.verified === false && bp.message) {
-					detail += ` — Unverified: ${escapeMonacoMarkdown(bp.message)}`;
-				}
-				ids.push(bp.id);
-				lines.push(bp.line);
-				lengths.push(model.getLineLength(bp.line));
-				bpDecos.push({
-					range: new monaco.Range(bp.line, 1, bp.line, 1),
+			execMarks.set([
+				{
+					range: new monaco.Range(execFrame.line, 1, execFrame.line, 1),
 					options: {
 						isWholeLine: true,
 						stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
-						glyphMarginClassName: cls,
-						glyphMarginHoverMessage: { value: detail },
+						className: "debug-exec-line",
+						glyphMarginClassName: "debug-exec-glyph",
+						glyphMarginHoverMessage: { value: `Active frame: ${escapeMonacoMarkdown(execFrame.name)} (line ${execFrame.line})` },
 					},
-				});
-			}
-			trackedBpIds = ids;
-			trackedLines = lines;
-			trackedLineLengths = lengths;
-			prevLineCount = lineCount;
-			trackedPath = path;
-			trackedModel = model;
-			bpMarks.set(bpDecos);
-
-			// Active paused / trace-replay execution line highlight
-			if (execFrame?.path && canonical(execFrame.path) === canonical(path) && execFrame.line >= 1 && execFrame.line <= lineCount) {
-				execMarks.set([
-					{
-						range: new monaco.Range(execFrame.line, 1, execFrame.line, 1),
-						options: {
-							isWholeLine: true,
-							stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
-							className: "debug-exec-line",
-							glyphMarginClassName: "debug-exec-glyph",
-							glyphMarginHoverMessage: { value: `Active frame: ${escapeMonacoMarkdown(execFrame.name)} (line ${execFrame.line})` },
-						},
-					},
-				]);
-			} else {
-				execMarks.clear();
-			}
+				},
+			]);
 		},
 	);
-
-	// Track line shifts and full-line deletions (e.g. Ctrl+Shift+K) without destroying breakpoints on Undo, SQL Format, or full-buffer replace.
-	const contentChanged = editor.onDidChangeModelContent((e) => {
-		const model = trackedModel;
-		if (!trackedPath || !model || editor.getModel() !== model || model.isDisposed() || !trackedBpIds.length) return;
-		const maxLine = model.getLineCount();
-
-		let hadMultiLineReplace = false;
-		let hadFullBufferReplace = false;
-		for (const change of e.changes) {
-			const r = change.range;
-			if (r.endLineNumber > r.startLineNumber && change.text !== "") {
-				hadMultiLineReplace = true;
-				if (r.startLineNumber === 1 && prevLineCount > 0 && r.endLineNumber >= prevLineCount && change.text.includes("\n")) {
-					hadFullBufferReplace = true;
-				}
-			}
-		}
-
-		if (e.isUndoing || e.isRedoing) {
-			// Undo/Redo within the debounce window cancels pending deletion marks cleanly.
-			pendingDeletedIds.clear();
-			preservedLines.clear();
-		} else {
-			for (const change of e.changes) {
-				const r = change.range;
-				if (r.endLineNumber > r.startLineNumber && change.text === "") {
-					for (let i = 0; i < trackedBpIds.length; i++) {
-						const ln = trackedLines[i]!;
-						const prevLen = trackedLineLengths[i] ?? 0;
-						// Delete only when the whole line is removed: strictly inside deleted span, full start line from col 1,
-						// OR end line consumed completely past its pre-edit length (never partial line joins from SQL Format!).
-						const deletedStrictlyInside = ln > r.startLineNumber && ln < r.endLineNumber;
-						const deletedFromCol1 = ln === r.startLineNumber && r.startColumn === 1 && r.endLineNumber > ln;
-						const deletedWholeEndLine = ln === r.endLineNumber && r.startLineNumber < ln && r.endColumn > prevLen && prevLen > 0;
-						if (deletedStrictlyInside || deletedFromCol1 || deletedWholeEndLine) {
-							pendingDeletedIds.add(trackedBpIds[i]!);
-						}
-					}
-				}
-			}
-		}
-
-		// Protect breakpoints (even 1 BP or Undo of Revert/Format!) from collapsing onto line 1 during full-buffer / multi-line replace.
-		if (hadMultiLineReplace) {
-			if (hadFullBufferReplace) {
-				for (let i = 0; i < trackedBpIds.length; i++) {
-					if (pendingDeletedIds.has(trackedBpIds[i]!)) continue;
-					const clamped = Math.max(1, Math.min(maxLine, trackedLines[i]!));
-					preservedLines.set(trackedBpIds[i]!, clamped);
-				}
-			} else {
-				const lineBuckets = new Map<number, number[]>();
-				for (let i = 0; i < trackedBpIds.length; i++) {
-					if (pendingDeletedIds.has(trackedBpIds[i]!)) continue;
-					const range = bpMarks.getRange(i);
-					if (!range) continue;
-					const arr = lineBuckets.get(range.startLineNumber) ?? [];
-					arr.push(i);
-					lineBuckets.set(range.startLineNumber, arr);
-				}
-				for (const indices of lineBuckets.values()) {
-					if (indices.length <= 1) continue;
-					for (const i of indices) {
-						const clamped = Math.max(1, Math.min(maxLine, trackedLines[i]!));
-						preservedLines.set(trackedBpIds[i]!, clamped);
-					}
-				}
-			}
-		}
-
-		// Refresh trackedLines & line lengths for sequential edits inside the debounce window.
-		for (let i = 0; i < trackedBpIds.length; i++) {
-			const id = trackedBpIds[i]!;
-			const nextLine = preservedLines.get(id) ?? bpMarks.getRange(i)?.startLineNumber ?? trackedLines[i]!;
-			const clamped = Math.max(1, Math.min(maxLine, nextLine));
-			trackedLines[i] = clamped;
-			trackedLineLengths[i] = model.getLineLength(clamped);
-		}
-		prevLineCount = maxLine;
-		hasPendingEditSync = true;
-		clearTimeout(editSyncTimer);
-		// Redraw immediately on next tick when preservedLines restored collapsed decorations so follow-up edits see real lines!
-		if (preservedLines.size > 0) {
-			editSyncTimer = setTimeout(() => flushLineSync(true), 0);
-		} else {
-			editSyncTimer = setTimeout(() => flushLineSync(true), 250);
-		}
-	});
 
 	// Left-click glyph margin toggles breakpoint immediately (ignore macOS Ctrl+Click context menu gesture).
 	const mouseDown = editor.onMouseDown((e) => {
@@ -380,7 +363,7 @@ export function useDebugMarks(editor: monaco.editor.IStandaloneCodeEditor, activ
 		const path = active();
 		const line = e.target.position?.lineNumber;
 		if (!path || !line || !isDebuggablePath(path)) return;
-		flushLineSync();
+		flushActiveDebugMarks();
 		void toggleBreakpoint(path, line);
 	});
 
@@ -392,9 +375,9 @@ export function useDebugMarks(editor: monaco.editor.IStandaloneCodeEditor, activ
 		if (!path || !line || !isDebuggablePath(path)) return;
 		e.event.preventDefault();
 		e.event.stopPropagation();
-		flushLineSync();
+		flushActiveDebugMarks();
 		const canonPath = canonical(path);
-		// Read from snapshot(debug) so Solid 2.0.3 sees line shifts just written synchronously by flushLineSync().
+		// Read from snapshot(debug) so Solid 2.0.3 sees line shifts just written by it.
 		const existing = snapshot(debug).breakpoints.find((b) => canonical(b.path) === canonPath && b.line === line);
 		const entries: RowMenuEntry[] = existing
 			? [
@@ -427,14 +410,10 @@ export function useDebugMarks(editor: monaco.editor.IStandaloneCodeEditor, activ
 	});
 
 	onCleanup(() => {
-		activeFlushers.delete(flushForHost);
-		flushLineSync(false);
 		modelChanged.dispose();
 		langChanged.dispose();
-		contentChanged.dispose();
 		mouseDown.dispose();
 		contextMenu.dispose();
-		bpMarks.clear();
 		execMarks.clear();
 	});
 }

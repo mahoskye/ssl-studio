@@ -522,7 +522,7 @@ describe("27-Theme WCAG AA Contrast, Keyboard/ARIA & Source Contracts [CTR-07][C
 
 		// CTR-11: Container query compact width hiding
 		expect(cssSrc).toContain(".history-panel { container: history / inline-size; }");
-		expect(cssSrc).toContain("@container history (max-width: 260px)");
+		expect(cssSrc).toContain("@container history (max-width: 20em)");
 
 		// CTR-07/CTR-08/CTR-09: Source-invariant contracts
 		expect(histSrc).toContain('!path.startsWith("untitled:") && Boolean(root && isInside(root, path))');

@@ -33,14 +33,15 @@ import { activeBlocksView } from "./blocks/blocksBridge";
 import { activeEditor } from "./editor/EditorGroup";
 import { baseEditorKeys, displayEditorKey, editorKeysOf } from "./editor/editorKeys";
 import { editorKeyLeft } from "./keys";
-import { activeLiveEditor, hasTableFind, openReadFind, openTableFind } from "./editor/liveBridge";
+import { activeLiveEditor, CARDS, hasTableFind, NOT_FROM_A_BOX, openReadFind, openTableFind, PAGE_BOXES, whyNotFromABox, worksFromAPageBox } from "./editor/liveBridge";
 import { review } from "./editor/Review";
 import { Menu, type MenuItem } from "./Menu";
-import { setMenuPopupOpen } from "./modal";
+import { setKeyboardLender, setMenuPopupOpen } from "./modal";
 import { canGo } from "./navigation";
 import { isPlanPath } from "./plan/model";
 import { docs, isMarkdown, isTable } from "./project";
 import { canExportDocx, pickActiveTicket, ticketAtHand } from "./projectDocs";
+import { pasteIntoBox } from "./clipboard";
 import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, openFolder, openWorkspaceFile, planMode, readOnlyFolderForPath, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode, workspaceFolders, workspaceResetEpoch } from "./state";
 
 /** A file is in front, not the call graph or a review of changes. */
@@ -170,16 +171,13 @@ export function isTerminalFocus(el: Element | null): boolean {
 export async function runInBox(box: HTMLElement, name: (typeof FIELD_COMMANDS)[string]) {
 	if (MUTATING_BOX_COMMANDS.has(name) && boxCannotEdit(box)) return;
 	box.focus();
+	// The page's own history has what was typed in a cell or a callout, as Ctrl+Z there knows.
+	if ((name === "undo" || name === "redo") && box.matches(PAGE_BOXES)) return void activeLiveEditor()?.runAction(name);
 	if (name !== "paste") return void document.execCommand(name);
-	// A page may not paste by itself; it may read the clipboard where the web view allows, and type what it read.
-	const text = await navigator.clipboard.readText().catch(() => null);
-	// Refused: said, since a menu entry that does nothing looks broken. The key still pastes.
-	if (text === null) return notify("This window was not allowed to read the clipboard. Paste with the keyboard.");
-	box.focus();
-	document.execCommand("insertText", false, text);
+	await pasteIntoBox(box);
 }
 
-const PASTE = "editor.action.clipboardPasteAction";
+const [CUT, COPY, PASTE] = ["editor.action.clipboardCutAction", "editor.action.clipboardCopyAction", "editor.action.clipboardPasteAction"];
 const NO_PASTE = "This window cannot read the clipboard: paste with the keyboard";
 
 type BarMenuLeaf = {
@@ -440,8 +438,11 @@ function nextBarItem(entries: readonly BarMenuEntry[], from: number, by: 1 | -1)
 	return from;
 }
 
-/** A menu's entries as they are now, with the keys they have. One that cannot run says why. `box` is the text box the keyboard was in. */
-export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, options?: { inTerminal?: boolean }): BarMenuEntry[] {
+/** A menu's entries as they are now, with the keys they have. One that cannot run says why. `box` is the text box the keyboard was in, and `from` what had it, box or not. */
+export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, options?: { inTerminal?: boolean; from?: HTMLElement | null }): BarMenuEntry[] {
+	const from = options?.from ?? box;
+	// The keyboard on a drawn table itself, with cells marked or after a click beside them.
+	const card = box ? null : from?.closest<HTMLElement>(CARDS);
 	const now = has();
 	const bytes = now.file && documents.get(activePath()!)?.binary ? "The open file is not text" : "";
 	const build = (list: readonly BarEntry[]): BarMenuEntry[] =>
@@ -468,18 +469,21 @@ export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, o
 					MUTATING_MENU_COMMANDS.has(entry.command) && now.file && (entry.needs === "file" || inFront()) && isPathReadOnly(activePath())
 						? "This folder is read-only. Unlock it to edit this file."
 						: "";
-				const why = missing(entry, effective) || nowhere || allRoCmd || readOnlyCmd || workingDocsMenuReadOnlyWhy(entry.command, effective) || debugCommandWhy(entry.command, effective);
+				const why = missing(entry, effective) || nowhere || allRoCmd || readOnlyCmd || workingDocsMenuReadOnlyWhy(entry.command, effective) || debugCommandWhy(entry.command, effective) || whyNotFromABox(entry.command, from);
 				return { kind: "item", label: entry.label, keys: commandKeysLabel(entry.command), run: () => runCommand(entry.command), why };
 			}
 			// A web view that may not read the clipboard cannot paste from a menu; the key still does.
 			const noPaste = entry.editor === PASTE && !navigator.clipboard?.readText ? NO_PASTE : "";
 			const inBox = FIELD_COMMANDS[entry.editor];
 			// With the keyboard in a text box, the box's own commands work on the box, and the code's are not for it.
-			if (box) {
+			if (box && (inBox || !box.matches(PAGE_BOXES) || !worksFromAPageBox(entry.editor))) {
 				if (!inBox) return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => {}, why: "For the code: the keyboard is in a text box" };
 				const readOnlyWhy = MUTATING_BOX_COMMANDS.has(inBox) ? boxCannotEdit(box) : "";
 				return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => void runInBox(box, inBox), why: readOnlyWhy || noPaste };
 			}
+			const forMarkedCells = card?.dataset.hasRange === "true" && (entry.editor === COPY || (!card.classList.contains("is-read") && (entry.editor === CUT || entry.editor === PASTE)));
+			if (card && !worksFromAPageBox(entry.editor) && entry.editor !== "editor.action.selectAll" && !forMarkedCells)
+				return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => {}, why: NOT_FROM_A_BOX };
 			// With the keyboard in the Integrated Terminal (ADR 0032, I-2 Option A), route Copy/Paste/Find/Select All
 			// to the focused terminal and disable editor-only actions cleanly.
 			if (options?.inTerminal) {
@@ -848,7 +852,7 @@ export function MenuBar() {
 		const from = bar?.contains(document.activeElement) ? before : (document.activeElement as HTMLElement | null);
 		const menuDef = MENU_BAR[index]!;
 		const box = textBox(from);
-		const loaded = itemsOf(menuDef.entries, box, { inTerminal: !box && isTerminalFocus(from) });
+		const loaded = itemsOf(menuDef.entries, box, { inTerminal: !box && isTerminalFocus(from), from });
 		const recentSub = loaded.find((it): it is BarMenuSub => it !== "separator" && it.kind === "submenu" && it.dynamic === "open-recent");
 		const prevFoldersKey = recentFolders().join("\0");
 		moving = true;
@@ -933,10 +937,12 @@ export function MenuBar() {
 			else if (bar?.contains(document.activeElement)) leave();
 			else names()[stop()]?.focus();
 		});
+		setKeyboardLender((has) => (bar?.contains(has) ? before : has));
 		window.addEventListener("mousemove", track, true);
 		return () => {
 			clearTimers();
 			onOpenMenu(null);
+			setKeyboardLender((has) => has);
 			document.removeEventListener("mousedown", outside, true);
 			window.removeEventListener("resize", reposition);
 			window.removeEventListener("mousemove", track, true);
@@ -1128,7 +1134,7 @@ export function MenuBar() {
 				class="menubar-menus"
 				role="menubar"
 				aria-label="Menus"
-				ref={bar}
+				ref={(el) => void (bar = el)}
 				onKeyDown={onKey}
 				onFocusIn={(e) => {
 					const from = e.relatedTarget as HTMLElement | null;

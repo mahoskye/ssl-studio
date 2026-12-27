@@ -14,6 +14,7 @@ import {
 	indentLess,
 	indentMore,
 	insertBlankLine,
+	insertNewline,
 	moveLineDown,
 	moveLineUp,
 	redo,
@@ -32,12 +33,13 @@ import {
 	undoSelection,
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
-import { findNext, findPrevious, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { cmFindPanel, openFind, sameMatch } from "./cmFindPanel";
-import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension } from "@codemirror/state";
-import { EditorView, keymap, type Command, type KeyBinding } from "@codemirror/view";
+import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, SearchCursor, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
+import { alongWithTheBox, apartFromTheBox, besideTheCursor, boxesFollowed, boxesWhole, boxNotNibbled, boxOver, staysAsText, writesBeside } from "./cmFollowBoxes";
+import { fromOutside, inTheBoxField, inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
+import { cmFindPanel, isForTheBar, openFind } from "./cmFindPanel";
+import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
+import { EditorView, keymap, runScopeHandlers, ViewPlugin, type Command, type KeyBinding } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
-import { findMarkdownCodeFences } from "../../shared/fencedFormat";
 import { linkWritten } from "../../shared/docLinks";
 import { liveKeyName } from "../../shared/editorKeymap";
 import { DRAG_TYPE, dropEffectFor } from "../../shared/editorDocHelpers";
@@ -46,7 +48,7 @@ import { nameFor } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, relativePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
 import {
-	blockquoteEnter,
+	editEach,
 	insertLinkEdit,
 	nextFootnoteNumber,
 	parseCalloutHeader,
@@ -55,9 +57,12 @@ import {
 	smartListIndent,
 	lineChange,
 	toggleCheckboxLines,
-	toggleInlineWrap,
+	type TextChange,
+	type TextEditResult,
 	WRAP_PAIRS,
 } from "../../shared/markdownEdit";
+import { toggleMarks } from "../../shared/markdownMarks";
+import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import {
 	createEmptyTable,
 	deleteTableColumn,
@@ -78,13 +83,16 @@ import {
 	type MarkdownTable,
 	type TableEdit,
 } from "../../shared/markdownTables";
-import { listEnter } from "../../shared/markdownText";
+import { closingMarksBelow, markdownEnters } from "../../shared/markdownEnter";
 import { backend } from "../backend";
+import { readClipboard } from "../clipboard";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { showPanel } from "../panels/registry";
 import { canonical, folderForPath, notify, openLinePicker, state as appState, workspaceResetEpoch } from "../state";
-import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type HistoryFallback } from "./cmLiveShared";
+import { CARDS, NOT_FROM_A_BOX, PAGE_BOXES, worksFromAPageBox } from "./liveBridge";
+import { aboutToWrite } from "./undoCursors";
+import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type BoxHeld, type CalloutWidgetHost, type HistoryFallback, type TableWidgetHost } from "./cmLiveShared";
 import { IMAGE_FILE_RE, saveImageAttachment } from "./imageResolve";
 import {
 	computeDuplicateLineOrSelection,
@@ -123,65 +131,251 @@ export const cmRedo: Command = (view) => {
 /**
  * Where the search ends is where typing goes on. While it is open a table stands as text and the match in it is
  * chosen; drawn again, the table has its cells, and the text around it took what was typed: it landed under the table,
- * and the next paragraph became one of its rows. So the cell is opened, with the match in it chosen.
+ * and the next paragraph became one of its rows. So the cell is opened, with the match in it chosen. Where the search
+ * went nowhere, the box it was begun in is opened again just as it was.
  */
 const findEndsInTheCell = EditorView.updateListener.of((update) => {
 	if (!searchPanelOpen(update.startState) || searchPanelOpen(update.state)) return;
 	const { view } = update;
-	const { from, to } = update.state.selection.main;
-	const words = update.state.sliceDoc(from, to);
-	// The match by its place among its like in the cell: the cell shows its text without the marks around it.
-	const line = update.state.doc.lineAt(from);
-	const cell = line.text.slice(0, from - line.from).replace(/^.*(?<!\\)\|/, "");
+	const begun = begunIn.get(view);
+	begunIn.delete(view);
+	if (cardInUse()) return;
+	intoTheBox(view, begun?.doc.eq(view.state.doc) && begun.main.eq(view.state.selection.main) ? begun.held : null);
+});
+
+/** The box a search was begun in as it was then, and the document and what was selected in it as the box was left. */
+const begunIn = new WeakMap<EditorView, { held: BoxHeld | null; doc: Text; main: SelectionRange }>();
+/** The box a search ended in, what it held and what was selected in the text then. */
+const endedIn = new WeakMap<EditorView, { box: Element; value: string; from: number | null; to: number | null; match: SelectionRange }>();
+/** The box that has the keyboard: a cell of a drawn table, or the title or the text of a callout. */
+const boxInUse = () => {
+	const box = document.activeElement;
+	return (box instanceof HTMLTextAreaElement || box instanceof HTMLInputElement) && box.matches(PAGE_BOXES) ? box : null;
+};
+
+/** Opens the box of a drawn table or callout that the selection is in, with what is selected chosen in it, or as it was (`held`). */
+function intoTheBox(view: EditorView, held: BoxHeld | null = null) {
 	queueMicrotask(() => {
-		if (!view.dom.isConnected || !view.dom.contains(document.activeElement) || searchPanelOpen(view.state) || !focusLiveWidgetAt(view, from, { select: true })) return;
-		const box = document.activeElement;
-		if (!words || !(box instanceof HTMLTextAreaElement)) return;
-		// A callout's box holds all of its lines, and has the cursor before the match already.
-		const at = box.classList.contains("cm-tbl-cell-input") ? sameMatch(cell, words, box.value) : box.selectionStart;
-		if (at >= 0 && box.value.startsWith(words, at)) box.setSelectionRange(at, at + words.length);
+		const { main } = view.state.selection;
+		if (!view.dom.isConnected || !view.dom.contains(document.activeElement) || searchPanelOpen(view.state) || !focusLiveWidgetAt(view, main.from, { to: main.to, held })) return;
+		const box = held ? null : boxInUse();
+		if (box) endedIn.set(view, { box, value: box.value, from: box.selectionStart, to: box.selectionEnd, match: main });
 	});
+}
+
+/**
+ * The next match, or the one before, with the find bar closed: in a table that is drawn it is chosen in its cell. In
+ * the text under the table it was not to be seen, and what was typed next replaced it.
+ */
+const stepTo = (step: Command): Command => (view) => {
+	const done = step(view);
+	if (done && !searchPanelOpen(view.state)) intoTheBox(view);
+	return done;
+};
+
+/** What holds such boxes. It has the keyboard itself with several cells marked, or after a click beside them. */
+const cardInUse = () => (document.activeElement instanceof HTMLElement ? document.activeElement.closest<TableWidgetHost & CalloutWidgetHost>(CARDS) : null);
+/** The one of this page that has the keyboard. */
+const cardOf = (view: EditorView) => {
+	const card = cardInUse();
+	return card && view.dom.contains(card) ? card : null;
+};
+/** Says that what was asked for is for the text of the document, when the keyboard is in such a box. */
+export function keptInABox(view: EditorView): boolean {
+	if (!cardOf(view)) return false;
+	notify(NOT_FROM_A_BOX);
+	return true;
+}
+/** The name of the keys that work in such a box. */
+const IN_A_BOX = "box";
+
+/**
+ * The keys of finding, taken from a drawn table or callout and its boxes before they have them. It also tells the state
+ * which of these is written in, and puts the text's cursor where that box has its own: scrolled out of sight, the box went
+ * with all that was typed next, and the Source view opened at another place. It does so once the page has settled: a box
+ * may gain the keyboard while the document is being drawn.
+ */
+export const boxKeys = ViewPlugin.define((view) => {
+	let asked = false;
+	const tell = () => {
+		if (asked) return;
+		asked = true;
+		queueMicrotask(() => {
+			asked = false;
+			const card = view.dom.isConnected ? cardOf(view) : null;
+			const at = card?.__liveFrom?.();
+			if (!card || at === undefined) return;
+			const { anchor, head } = chosenInTheBox(view, card);
+			const { main, ranges } = view.state.selection;
+			// A match that was found stays chosen in the text, also where the table has no cell for it: the next one is behind it.
+			const there = ranges.length === 1 && main.head === head && (main.empty || main.anchor === anchor);
+			if (there && view.state.field(inTheBoxField, false) && !view.state.field(inTheTextField, false) && view.state.field(keptDrawnField, false)?.includes(at)) return;
+			view.dispatch({ ...(there ? {} : { selection: EditorSelection.cursor(head), userEvent: "select.box" }), effects: keepDrawn.of(at), annotations: alongWithTheBox.of(true) });
+		});
+	};
+	const moved = () => void (cardOf(view) && tell());
+	/** What is chosen there is told before a key, a command or the browser does something to it: undo chooses it again. */
+	const before = () => {
+		const card = boxInUse() && cardOf(view);
+		if (!card) return;
+		const { anchor, head } = chosenInTheBox(view, card);
+		aboutToWrite(view.state.doc, { from: Math.min(anchor, head), to: Math.max(anchor, head) });
+	};
+	const chosenNow = () => (before(), moved());
+	/** A letter brings the page back to a box that was scrolled away from. So does what a command writes in it. */
+	const bringBack = () =>
+		queueMicrotask(() => {
+			const [box, card] = [boxInUse(), cardOf(view)];
+			// The editor is as long as its text: what scrolls is around it.
+			const page = view.dom.closest(".cm-md-host")?.getBoundingClientRect();
+			if (!box || !card || !page) return;
+			const all = box.getBoundingClientRect();
+			if (all.top >= page.top && all.bottom <= page.bottom) return;
+			const { head } = chosenInTheBox(view, card);
+			// Of a long one it is the caret's line that has to be seen.
+			const at = all.bottom <= page.top || all.top >= page.bottom ? null : card.__livePlace?.(head - card.__liveFrom!());
+			if (!at || at.bottom <= page.top || at.top >= page.bottom) view.dispatch({ effects: EditorView.scrollIntoView(head, { y: "center" }), annotations: alongWithTheBox.of(true) });
+		});
+	view.dom.addEventListener("focusin", tell);
+	document.addEventListener("selectionchange", chosenNow);
+	// A click into the find bar begins a search there as Ctrl+F does. The cross ends one, and takes no keyboard, nor does a
+	// press on what does nothing.
+	const toTheBar = (e: MouseEvent) => {
+		if (e.button === 0 && e.target instanceof Element && e.target.closest(".cm-search") && isForTheBar(e.target) && !e.target.closest(".table-find-close")) fromTheBox(view, () => true, true);
+	};
+	view.dom.addEventListener("mousedown", toTheBar, true);
+	view.dom.addEventListener("keydown", before, true);
+	view.dom.addEventListener("beforeinput", before, true);
+	const press = (e: KeyboardEvent) => {
+		if (e.isComposing || !(e.target instanceof HTMLElement) || !e.target.closest(CARDS) || !runScopeHandlers(view, e, IN_A_BOX)) return;
+		e.preventDefault();
+		e.stopPropagation();
+	};
+	view.dom.addEventListener("keydown", press, true);
+	return {
+		update(update) {
+			moved();
+			// A step of undo brings the page to what it changed itself.
+			if (update.docChanged && !update.transactions.some((tr) => tr.scrollIntoView || tr.annotation(fromOutside))) bringBack();
+		},
+		destroy() {
+			document.removeEventListener("selectionchange", chosenNow);
+			view.dom.removeEventListener("keydown", before, true);
+			view.dom.removeEventListener("beforeinput", before, true);
+			view.dom.removeEventListener("keydown", press, true);
+			view.dom.removeEventListener("focusin", tell);
+			view.dom.removeEventListener("mousedown", toTheBar, true);
+		},
+	};
 });
 
 /** Opens CodeMirror's search panel docked cleanly at the top of the Markdown page (matching VS Code & Obsidian). */
-export const cmSearchTop: Extension = [search({ top: true, createPanel: cmFindPanel }), findEndsInTheCell];
+export const cmSearchTop: Extension = [
+	// What is chosen is looked for as it stands. Else a line's end was written `\n` in the box and `\t` in a path was a
+	// tab, until a switch was pressed: then nothing was found.
+	search({ top: true, literal: true, createPanel: cmFindPanel }),
+	findEndsInTheCell,
+	boxesFollowed,
+	// The filters run from the last one up: what is left of a change once its words have their room is what is judged.
+	boxNotNibbled,
+	apartFromTheBox,
+	writesBeside,
+	boxesWhole,
+	staysAsText,
+	// The box of a table's cell, or of a callout, keeps every key to itself. A find ends in a cell, and the next one
+	// could not be begun there: what was typed to be looked for replaced what the cell said.
+	boxKeys,
+	keymap.of([
+		{ key: "Escape", run: (view) => closeTheBar(view), scope: IN_A_BOX },
+		{ key: "Mod-a", run: (view) => chooseAroundTheTable(view), scope: IN_A_BOX },
+	]),
+];
 
-/** Applies an Obsidian inline marker toggle (`**`, `*`, `~~`, `` ` ``, `==`) to every selection range, deduplicating overlapping spans. */
+/** What is chosen in the box in use, or its caret, as it stands in the text. With cells marked, the table's beginning. */
+export function chosenInTheBox(view: EditorView, card: TableWidgetHost | CalloutWidgetHost): { anchor: number; head: number } {
+	const box = boxInUse();
+	if (!box) return { anchor: view.posAtDOM(card), head: view.posAtDOM(card) };
+	const was = endedIn.get(view);
+	const { main } = view.state.selection;
+	// Nothing was done in it since a search ended there: the match itself is gone on from. The box may not hold it (a
+	// `[!note]`, the line under a table's header), and the same match was found for ever.
+	const untouched = was?.box === box && was.value === box.value && was.from === box.selectionStart && was.to === box.selectionEnd && was.match.eq(main);
+	const chosen = untouched ? main : (card.__liveChosen?.() ?? main);
+	const { length } = view.state.doc;
+	return { anchor: Math.min(chosen.from, length), head: Math.min(chosen.to, length) };
+}
+
+/**
+ * Runs a command that finds, begun in a drawn table or callout. The search goes on from what is chosen there, and the
+ * keyboard leaves only for a match: where there is none nothing was touched, neither what is typed nor the cells marked.
+ * It was left first and gone back to afterwards, and each thing that the document does not keep was lost on the way.
+ * With `opens`, the keyboard goes to the find bar, and what it left is kept for when the bar is closed.
+ */
+function fromTheBox(view: EditorView, run: Command, opens: boolean): boolean {
+	const card = cardOf(view);
+	if (!card) return run(view);
+	const query = getSearchQuery(view.state);
+	const toTheBar = opens || !query.valid;
+	if (!toTheBar && query.getCursor(view.state).next().done) return true;
+	const held = card.__liveHeld?.() ?? null;
+	view.dispatch({ selection: chosenInTheBox(view, card), effects: searchBegunHere.of(null) });
+	view.focus();
+	if (toTheBar) begunIn.set(view, { held, doc: view.state.doc, main: view.state.selection.main });
+	return run(view);
+}
+
+/**
+ * Choosing the word at the caret, and more like it, begun in a drawn table or callout. The first word is chosen there;
+ * with another one the text's own cursors have them all, and the tables and callouts they are in are shown as text.
+ */
+function moreFromTheBox(view: EditorView, run: Command): boolean {
+	const card = cardOf(view);
+	if (!card) return run(view);
+	if (!boxInUse()) return keptInABox(view);
+	const chosen = chosenInTheBox(view, card);
+	view.dispatch({ selection: chosen, effects: searchBegunHere.of(null) });
+	run(view);
+	const { main, ranges } = view.state.selection;
+	if (ranges.length > 1) view.focus();
+	else focusLiveWidgetAt(view, main.from, { to: main.to });
+	return true;
+}
+
+/** Escape in such a box closes the find bar while it is open, as in the code editor, and the keyboard stays in the box. A list of proposals goes first. */
+const closeTheBar: Command = (view) => searchPanelOpen(view.state) && !document.querySelector(".cm-widget-ac") && closeSearchPanel(view);
+
+/**
+ * Ctrl+A with the keyboard on a drawn table and in none of its cells, as after a click beside it: all its cells, as in a
+ * sheet, and once more the whole document. Every word of the window was marked, its menus and side bars with it.
+ */
+const chooseAroundTheTable: Command = (view) => {
+	if (document.activeElement?.matches("input, textarea")) return false;
+	const card = cardInUse();
+	if (!card || card.__liveMarkAll?.()) return Boolean(card);
+	view.focus();
+	return selectAll(view);
+};
+
+/** Makes an edit for each cursor and selection. */
+const changeEach = (view: EditorView, compute: (from: number, to: number) => TextEditResult, userEvent: string, also?: readonly TextChange[]): boolean =>
+	makeEdits(view, editEach(view.state.selection.ranges, compute, also), userEvent);
+
+/** Makes these edits, after which the cursors and selections are where `chosen` says. */
+function makeEdits(view: EditorView, { edits: changes, chosen }: ReturnType<typeof editEach>, userEvent: string): boolean {
+	view.dispatch({
+		changes,
+		selection: EditorSelection.create(chosen.map(({ from, to }) => EditorSelection.range(from, to)), view.state.selection.mainIndex),
+		scrollIntoView: true,
+		userEvent: changes.length ? userEvent : "select",
+	});
+	return true;
+}
+
+/** Applies an Obsidian inline marker toggle (`**`, `*`, `~~`, `` ` ``, `==`) to every selection range. */
 function toggleWrapCommand(marker: string): Command {
 	return (view) => {
 		if (view.state.readOnly) return false;
-		const doc = view.state.doc.toString();
-		const applied: { from: number; to: number; insert: string; prevDelta: number }[] = [];
-		const rawRanges: ({ kind: "direct"; from: number; to: number } | { kind: "mapped"; from: number; to: number })[] = [];
-		let delta = 0;
-		for (const range of view.state.selection.ranges) {
-			const res = toggleInlineWrap(doc, range.from, range.to, marker);
-			const prev = applied[applied.length - 1];
-			if (prev && res.changeFrom === prev.from && res.changeTo === prev.to) {
-				rawRanges.push({ kind: "direct", from: res.selFrom + prev.prevDelta, to: res.selTo + prev.prevDelta });
-				continue;
-			}
-			if (prev && res.changeFrom < prev.to) {
-				rawRanges.push({ kind: "mapped", from: range.from, to: range.to });
-				continue;
-			}
-			applied.push({ from: res.changeFrom, to: res.changeTo, insert: res.insert, prevDelta: delta });
-			rawRanges.push({ kind: "direct", from: res.selFrom + delta, to: res.selTo + delta });
-			delta += res.insert.length - (res.changeTo - res.changeFrom);
-		}
-		const changeSet = view.state.changes(applied.map((c) => ({ from: c.from, to: c.to, insert: c.insert })));
-		const nextRanges = rawRanges.map((r) =>
-			r.kind === "direct"
-				? EditorSelection.range(r.from, r.to)
-				: EditorSelection.range(changeSet.mapPos(r.from, 1), changeSet.mapPos(r.to, 1)),
-		);
-		view.dispatch({
-			changes: changeSet,
-			selection: EditorSelection.create(nextRanges, Math.min(view.state.selection.mainIndex, nextRanges.length - 1)),
-			scrollIntoView: true,
-			userEvent: "input.format",
-		});
-		return true;
+		return makeEdits(view, toggleMarks(view.state.doc.toString(), view.state.selection.ranges, marker), "input.format");
 	};
 }
 
@@ -195,15 +389,7 @@ export const cmToggleHighlight: Command = toggleWrapCommand("==");
 export const cmInsertLink: Command = (view) => {
 	if (view.state.readOnly) return false;
 	const doc = view.state.doc.toString();
-	const range = view.state.selection.main;
-	const res = insertLinkEdit(doc, range.from, range.to);
-	view.dispatch({
-		changes: { from: res.changeFrom, to: res.changeTo, insert: res.insert },
-		selection: EditorSelection.range(res.selFrom, res.selTo),
-		scrollIntoView: true,
-		userEvent: "input.format",
-	});
-	return true;
+	return changeEach(view, (from, to) => insertLinkEdit(doc, from, to), "input.format");
 };
 
 /** Cycles/toggles task checkboxes across every selected line (`Alt+C` / `Ctrl+Alt+Enter`). */
@@ -220,7 +406,8 @@ export const cmToggleCheckbox: Command = (view) => {
 	const changes: ChangeSpec[] = [];
 	const main = view.state.selection.main;
 	let mainDelta = 0;
-	const toggled = toggleCheckboxLines(sorted.map((n) => view.state.doc.line(n).text));
+	const without = linesWithoutTasks(view.state.doc.toString());
+	const toggled = toggleCheckboxLines(sorted.map((n) => view.state.doc.line(n).text), (at) => without(sorted[at]!));
 	for (const [i, n] of sorted.entries()) {
 		const line = view.state.doc.line(n);
 		const next = toggled[i]!;
@@ -245,7 +432,7 @@ export const cmToggleCheckbox: Command = (view) => {
 export function activeTableAtCursor(view: EditorView): { table: MarkdownTable; row: number; col: number } | null {
 	const main = view.state.selection.main;
 	const docText = view.state.doc.toString();
-	if (fenced(docText).some(([from, to]) => main.head >= from && main.head <= to)) return null;
+	if (besideTheCursor(view.state) || fenced(docText).some(([from, to]) => main.head >= from && main.head <= to)) return null;
 	const lines = docText.split("\n");
 	const line = view.state.doc.lineAt(main.head);
 	const lineIdx = line.number - 1;
@@ -303,13 +490,15 @@ export const cmInsertTable: Command = (view) => {
 	const insert = `${lead}${text}\n`;
 	const start = lead ? line.to : main.from;
 	const end = lead ? line.to : main.to;
-	const selFrom = start + lead.length + cursorOffset;
+	const inIt = start + lead.length + cursorOffset;
 	view.dispatch({
 		changes: { from: start, to: end, insert },
-		selection: EditorSelection.range(selFrom, selFrom + "Column 1".length),
+		selection: EditorSelection.range(inIt, inIt + "Column 1".length),
 		scrollIntoView: true,
 		userEvent: "input.table",
 	});
+	// Right under another block it was put a line further down.
+	const selFrom = view.state.selection.main.from;
 	if (!focusLiveWidgetAt(view, selFrom, { select: true })) {
 		requestAnimationFrame(() => focusLiveWidgetAt(view, selFrom, { select: true }));
 	}
@@ -380,8 +569,15 @@ export const cmTableShiftEnter: Command = (view) => {
 /** Smart Enter on tables, lists, and callouts/blockquotes. */
 export const cmSmartEnter: Command = (view) => {
 	if (view.state.readOnly) return false;
-	if (view.state.selection.ranges.length !== 1) return false;
+	const { ranges } = view.state.selection;
+	if (ranges.length !== 1) {
+		const doc = view.state.doc.toString();
+		const enters = ranges.every((each) => each.empty) ? markdownEnters(doc, ranges.map((each) => each.head)) : null;
+		return Boolean(enters && changeEach(view, enters.edit, "input.enter", enters.also));
+	}
 	const range = view.state.selection.main;
+	// Beside a drawn table or callout it is a new line of the text.
+	if (besideTheCursor(view.state)) return insertNewline(view);
 	// 1. Inside a Markdown pipe table -> format and move to same column in next row (auto-adding row at end).
 	const tbl = activeTableAtCursor(view);
 	if (tbl) {
@@ -396,61 +592,21 @@ export const cmSmartEnter: Command = (view) => {
 		return done;
 	}
 
+	// 2. A block of code, a list's item or a quote goes on as it does in the Source view.
 	if (!range.empty) return false;
-	const line = view.state.doc.lineAt(range.head);
-	const col = range.head - line.from;
-	// An opening fence that nothing closes yet: Enter opens a line inside it and puts the closing fence under that,
-	// as Obsidian does. Left open, every line after it in the document read as code until a fence came. Not where a
-	// line of text follows the fence: that is a block being put round lines already written.
-	const after = line.number < view.state.doc.lines ? view.state.doc.line(line.number + 1).text : "";
-	if (col === line.text.length && !after.replace(/^[\s>]*/, "")) {
-		const open = findMarkdownCodeFences(view.state.doc.toString()).find((fence) => fence.openLine === line.number);
-		const fence = open && open.closeLine === null ? /^[\s>]*(`{3,}|~{3,})/.exec(line.text)?.[1] : undefined;
-		if (open && fence) {
-			const prefix = open.linePrefix;
-			const insert = `\n${prefix}\n${prefix}${fence}`;
-			view.dispatch({
-				changes: { from: line.to, insert },
-				selection: EditorSelection.cursor(line.to + 1 + prefix.length),
-				scrollIntoView: true,
-				userEvent: "input.enter",
-			});
-			return true;
-		}
-	}
-	// Never continue Markdown lists/blockquotes inside fenced code blocks.
-	if (fenced(view.state.doc.toString()).some(([from, to]) => range.head >= from && range.head <= to)) return false;
-
-	// 2. List items (`- `, `1. `, `- [ ] `, including inside quotes `> - `).
-	const isCalloutHeader = Boolean(parseCalloutHeader(line.text));
-	const next = listEnter(line.text, col) ?? blockquoteEnter(line.text, col);
-	if (!next) return false;
-	if ("start" in next) {
-		const gap = /^[ \t]*/.exec(line.text.slice(col))![0].length;
-		const insert = `\n${next.start}`;
-		const newHead = range.head + insert.length;
-		const rawBlock = view.state.field(rawEditBlockField, false);
-		view.dispatch({
-			changes: { from: range.head, to: range.head + gap, insert },
-			selection: EditorSelection.cursor(newHead),
-			scrollIntoView: true,
-			userEvent: "input.enter",
-		});
-		if (isCalloutHeader && !rawBlock) {
-			if (!focusLiveWidgetAt(view, newHead, { suppressEnter: true })) {
-				queueMicrotask(() => focusLiveWidgetAt(view, newHead, { suppressEnter: true }));
-			}
-		}
-		return true;
-	}
-	// Empty list / blockquote line: terminate block cleanly.
-	const keepEnd = line.from + next.keep;
+	const enters = markdownEnters(view.state.doc.toString(), [range.head]);
+	if (!enters) return false;
+	const edit = enters.edit(range.head);
+	const fromCallout = edit.insert && parseCalloutHeader(view.state.doc.lineAt(range.head).text) && !view.state.field(rawEditBlockField, false);
 	view.dispatch({
-		changes: { from: keepEnd, to: line.to, insert: "" },
-		selection: EditorSelection.cursor(keepEnd),
+		changes: [{ from: edit.changeFrom, to: edit.changeTo, insert: edit.insert }, ...enters.also],
+		selection: EditorSelection.cursor(edit.selFrom),
 		scrollIntoView: true,
 		userEvent: "input.enter",
 	});
+	if (fromCallout && !focusLiveWidgetAt(view, edit.selFrom, { suppressEnter: true })) {
+		queueMicrotask(() => focusLiveWidgetAt(view, edit.selFrom, { suppressEnter: true }));
+	}
 	return true;
 };
 
@@ -458,6 +614,7 @@ export const cmSmartEnter: Command = (view) => {
 function smartTab(direction: "indent" | "outdent"): Command {
 	return (view) => {
 		if (view.state.readOnly) return false;
+		if (besideTheCursor(view.state)) return focusLiveWidgetAt(view, view.state.selection.main.head);
 		if (view.state.selection.ranges.length === 1) {
 			const tbl = activeTableAtCursor(view);
 			if (tbl) return dispatchTableEdit(view, stepTableCell(tbl.table, tbl.row, tbl.col, direction === "indent" ? 1 : -1), tbl.table.prefix);
@@ -566,16 +723,41 @@ export const cmToggleComment: Command = (view) => {
 	return true;
 };
 
+/**
+ * Chooses all that is like what is chosen, or like the word the cursor is in, also with some of it chosen already. As in
+ * the code editor a word that was not marked by hand is looked for whole. CodeMirror's own command did nothing then.
+ */
+const cmChooseAll: Command = (view) => {
+	const { state } = view;
+	const { main, ranges } = state.selection;
+	const word = state.wordAt(main.head);
+	const first = main.empty ? word : main;
+	if (!first) return false;
+	const whole = main.empty || (ranges.length > 1 && word?.eq(main));
+	const all: SelectionRange[] = [];
+	for (const at = new SearchCursor(state.doc, state.sliceDoc(first.from, first.to)); !at.next().done; ) {
+		const { from, to } = at.value;
+		const here = whole ? state.wordAt(from) : null;
+		if (!whole || (here?.from === from && here.to === to)) all.push(EditorSelection.range(from, to));
+	}
+	view.dispatch({ selection: EditorSelection.create(all, Math.max(0, all.findIndex((each) => each.from === first.from))), userEvent: "select.search.matches" });
+	return true;
+};
+
 /** Add a cursor directly above (-1) or below (+1) matching VS Code `Ctrl+Alt+Up/Down`. */
 export function cmInsertCursor(view: EditorView, dir: -1 | 1): boolean {
 	const doc = view.state.doc;
 	const current = view.state.selection.ranges;
 	const edge = dir < 0 ? current[0]! : current[current.length - 1]!;
 	const line = doc.lineAt(edge.head);
-	const nextNum = line.number + dir;
-	if (nextNum < 1 || nextNum > doc.lines) return false;
 	const col = edge.head - line.from;
-	const nextLine = doc.line(nextNum);
+	let nextLine = line;
+	// The lines of a drawn table or callout are out of sight: past it, as past what is folded in the code editor.
+	for (let box = null as ReturnType<typeof boxOver>; nextLine === line || box; box = boxOver(view.state, nextLine.from)) {
+		const nextNum = (box ? doc.lineAt(dir < 0 ? box.from : box.to) : nextLine).number + dir;
+		if (nextNum < 1 || nextNum > doc.lines) return false;
+		nextLine = doc.line(nextNum);
+	}
 	const pos = nextLine.from + Math.min(col, nextLine.length);
 	const ranges = [...current, EditorSelection.cursor(pos)];
 	view.dispatch({
@@ -584,6 +766,44 @@ export function cmInsertCursor(view: EditorView, dir: -1 | 1): boolean {
 	});
 	return true;
 }
+
+/**
+ * Moves the lines of the selection past a drawn table or callout in one step, and past the empty line behind it: right
+ * under a table a line is one more row for Markdown. Line by line they went through the middle of it, and it was plain
+ * text meanwhile.
+ */
+const moveLinesOr = (down: boolean, plain: Command): Command => (view) => {
+	const { state } = view;
+	const { doc } = state;
+	const { main, ranges } = state.selection;
+	if (state.readOnly || ranges.length > 1) return plain(view);
+	const [first, end] = [doc.lineAt(main.from), doc.lineAt(main.to)];
+	const last = !main.empty && main.to === end.from && end.number > first.number ? doc.line(end.number - 1) : end;
+	const next = down ? last.number + 1 : first.number - 1;
+	if (next < 1 || next > doc.lines) return plain(view);
+	const nextLine = doc.line(next);
+	const empty = !down && !nextLine.text.trim() && next > 1;
+	const box = boxOver(state, empty ? doc.line(next - 1).from : nextLine.from);
+	if (!box) return plain(view);
+	const words = doc.sliceString(first.from, last.to);
+	const after = down ? doc.lineAt(box.to) : null;
+	const behind = after && after.number < doc.lines && !doc.line(after.number + 1).text.trim() ? doc.line(after.number + 1) : null;
+	const insert = down ? `${behind ? "\n" : "\n\n"}${words}` : `${words}\n`;
+	const at = down ? (behind ?? after!).to : box.from;
+	const goes = down ? at - (last.to + 1) + (behind ? 1 : 2) : at - first.from;
+	const changes = state.changes([down ? { from: first.from, to: last.to + 1 } : { from: first.from - 1, to: last.to }, { from: at, insert }]);
+	// Lines that were chosen with their last break have none behind them at the end of the document.
+	const there = (place: number) => Math.min(place + goes, changes.newLength);
+	view.dispatch({
+		changes,
+		selection: EditorSelection.range(there(main.anchor), there(main.head)),
+		scrollIntoView: true,
+		userEvent: "move.line",
+	});
+	return true;
+};
+const cmMoveLinesUp = moveLinesOr(false, moveLineUp);
+const cmMoveLinesDown = moveLinesOr(true, moveLineDown);
 
 /** Expand selection (cursor -> word -> syntax node -> line -> document) matching VS Code `Shift+Alt+Right`. */
 const selectionStack = new WeakMap<EditorView, EditorSelection[]>();
@@ -742,7 +962,8 @@ export const cmSplitIntoLines: Command = (view) => {
 		const end = state.doc.lineAt(range.to);
 		const last = end.number > first && range.to === end.from ? end.number - 1 : end.number;
 		if (last === first) return [EditorSelection.cursor(range.empty ? range.head : range.to)];
-		return Array.from({ length: last - first + 1 }, (_, i) => EditorSelection.cursor(state.doc.line(first + i).to));
+		const lines = Array.from({ length: last - first + 1 }, (_, i) => state.doc.line(first + i)).filter((line) => !boxOver(state, line.from));
+		return lines.length ? lines.map((line) => EditorSelection.cursor(line.to)) : [range];
 	});
 	view.dispatch({ selection: EditorSelection.create(ranges, ranges.length - 1), scrollIntoView: true, userEvent: "select" });
 	return true;
@@ -826,30 +1047,10 @@ export function resolveSmartPasteText(opts: {
 async function cmPaste(view: EditorView, plainOnly = false) {
 	if (view.state.readOnly) return;
 	const startEpoch = workspaceResetEpoch();
-	let plain: string | null = null;
-	let html = "";
-	if (!plainOnly && typeof navigator.clipboard?.read === "function") {
-		try {
-			const items = await navigator.clipboard.read();
-			for (const item of items) {
-				if (plain === null && item.types.includes("text/plain")) {
-					plain = await (await item.getType("text/plain")).text();
-				}
-				if (!html && item.types.includes("text/html")) {
-					html = await (await item.getType("text/html")).text();
-				}
-			}
-		} catch {
-			// Fall back to readText() when rich clipboard read is denied or unsupported.
-		}
-	}
-	if (plain === null) {
-		plain = await navigator.clipboard?.readText().catch(() => null);
-	}
+	const held = await readClipboard(plainOnly);
 	if (workspaceResetEpoch() !== startEpoch || !view.dom.isConnected || view.state.readOnly) return;
-	if (plain === null || plain === undefined) {
-		return notify(`This window was not allowed to read the clipboard. Paste with ${displayKeyForPlatform("ctrl+v", isMacPlatform())}.`);
-	}
+	if (!held) return notify(`This window was not allowed to read the clipboard. Paste with ${displayKeyForPlatform("ctrl+v", isMacPlatform())}.`);
+	const { plain, html } = held;
 	const main = view.state.selection.main;
 	const selected = view.state.sliceDoc(main.from, main.to);
 	const insideFence = fenced(view.state.doc.toString()).some(([a, b]) => main.from >= a && main.from <= b);
@@ -886,6 +1087,15 @@ export const cmAutoWrapExtension: Extension = EditorView.inputHandler.of((view, 
 		scrollIntoView: true,
 		userEvent: "input.wrap",
 	});
+	return true;
+});
+
+/** The marks that end a block of code, typed over those that Enter had put there. */
+export const cmClosingMarks: Extension = EditorView.inputHandler.of((view, from, to, text) => {
+	if (view.state.readOnly || !/^[`~]$/.test(text) || view.state.selection.ranges.length !== 1) return false;
+	const gone = closingMarksBelow(view.state.sliceDoc(0, from) + text + view.state.sliceDoc(to), from + 1);
+	if (!gone) return false;
+	view.dispatch({ changes: { from, to: to + gone.to - gone.from, insert: text }, selection: EditorSelection.cursor(from + 1), scrollIntoView: true, userEvent: "input.type" });
 	return true;
 });
 
@@ -1158,6 +1368,8 @@ function cmStepIntoLiveWidget(dir: 1 | -1): Command {
 		if (!main.empty) return false;
 		const doc = view.state.doc;
 		const curLine = doc.lineAt(main.head);
+		const beside = besideTheCursor(view.state);
+		if (beside && main.head === (dir === 1 ? beside.from : beside.to)) return focusLiveWidgetAt(view, main.head);
 		if (dir === 1) {
 			if (curLine.number >= doc.lines) return false;
 			// Only cross into the next line's widget if ArrowDown would actually leave this line (handles wrapped paragraphs).
@@ -1174,6 +1386,14 @@ function cmStepIntoLiveWidget(dir: 1 | -1): Command {
 	};
 }
 
+/** Left and Right go into a drawn table or callout from beside it: they went past it, or stopped before it. */
+const cmStepInFromBeside =
+	(end: "from" | "to"): Command =>
+	(view) => {
+		const box = view.state.readOnly ? null : besideTheCursor(view.state);
+		return Boolean(box && view.state.selection.main.head === box[end] && focusLiveWidgetAt(view, box[end]));
+	};
+
 /**
  * The keys of this editor that no list in Settings holds: what Enter, Tab, Backspace and the arrows do in a
  * document, and undo. Every other key it has is one of two lists' (ADR 0041): Markdown's own keys, which the shell
@@ -1183,12 +1403,14 @@ function cmStepIntoLiveWidget(dir: 1 | -1): Command {
 const markdownBindings: KeyBinding[] = [
 	// On a Mac these three are held with Cmd and Ctrl both, a press the shell's names for keys have no name for:
 	// the code editor's are not listed with a key either, and stay (ADR 0039).
-	{ mac: "Ctrl-Cmd-ArrowUp", run: moveLineUp, preventDefault: true },
-	{ mac: "Ctrl-Cmd-ArrowDown", run: moveLineDown, preventDefault: true },
-	{ mac: "Ctrl-Cmd-g", run: selectSelectionMatches, preventDefault: true },
+	{ mac: "Ctrl-Cmd-ArrowUp", run: cmMoveLinesUp, preventDefault: true },
+	{ mac: "Ctrl-Cmd-ArrowDown", run: cmMoveLinesDown, preventDefault: true },
+	{ mac: "Ctrl-Cmd-g", run: cmChooseAll, preventDefault: true },
 	// Live Table & Callout keyboard entry on vertical boundary navigation.
 	{ key: "ArrowDown", run: cmStepIntoLiveWidget(1) },
 	{ key: "ArrowUp", run: cmStepIntoLiveWidget(-1) },
+	{ key: "ArrowRight", run: cmStepInFromBeside("from") },
+	{ key: "ArrowLeft", run: cmStepInFromBeside("to") },
 	// Smart Markdown tables, lists, callouts & block markers.
 	{ key: "Shift-Enter", run: cmTableShiftEnter },
 	{ key: "Enter", run: cmSmartEnter },
@@ -1207,8 +1429,8 @@ const markdownBindings: KeyBinding[] = [
 export const LIVE_COMMANDS: Readonly<Partial<Record<string, Command>>> = {
 	"editor.action.duplicateSelection": (view) => cmDuplicateLineOrSelection(view),
 	"editor.action.joinLines": (view) => cmJoinLines(view),
-	"editor.action.moveLinesUpAction": moveLineUp,
-	"editor.action.moveLinesDownAction": moveLineDown,
+	"editor.action.moveLinesUpAction": cmMoveLinesUp,
+	"editor.action.moveLinesDownAction": cmMoveLinesDown,
 	"editor.action.copyLinesUpAction": copyLineUp,
 	"editor.action.copyLinesDownAction": copyLineDown,
 	"editor.action.deleteLines": deleteLine,
@@ -1224,7 +1446,7 @@ export const LIVE_COMMANDS: Readonly<Partial<Record<string, Command>>> = {
 	"editor.action.smartSelect.expand": (view) => cmExpandSelection(view),
 	"editor.action.smartSelect.shrink": (view) => cmShrinkSelection(view),
 	"editor.action.addSelectionToNextFindMatch": selectNextOccurrence,
-	"editor.action.selectHighlights": selectSelectionMatches,
+	"editor.action.selectHighlights": cmChooseAll,
 	"editor.action.insertCursorAbove": (view) => cmInsertCursor(view, -1),
 	"editor.action.insertCursorBelow": (view) => cmInsertCursor(view, 1),
 	"editor.action.insertCursorAtEndOfEachLineSelected": (view) => cmSplitIntoLines(view),
@@ -1234,8 +1456,8 @@ export const LIVE_COMMANDS: Readonly<Partial<Record<string, Command>>> = {
 	cursorRedo: redoSelection,
 	"actions.find": (view) => openFind(view, false),
 	"editor.action.startFindReplaceAction": (view) => openFind(view, true),
-	"editor.action.nextMatchFindAction": findNext,
-	"editor.action.previousMatchFindAction": findPrevious,
+	"editor.action.nextMatchFindAction": stepTo(findNext),
+	"editor.action.previousMatchFindAction": stepTo(findPrevious),
 	// The app's box at the top of the window, as in the code editor (ADR 0044).
 	"editor.action.gotoLine": () => (openLinePicker(), true),
 	"editor.fold": foldCode,
@@ -1287,7 +1509,11 @@ export const cmOwnKeys: readonly KeyBinding[] = [...searchKeymap, ...historyKeym
 });
 
 /** The commands whose keys do the same while the keyboard is in the find box, as in the code editor. */
-const FINDING = new Set(["actions.find", "editor.action.startFindReplaceAction", "editor.action.nextMatchFindAction", "editor.action.previousMatchFindAction"]);
+const OPENS_THE_BAR = new Set(["actions.find", "editor.action.startFindReplaceAction"]);
+const FINDING = new Set([...OPENS_THE_BAR, "editor.action.nextMatchFindAction", "editor.action.previousMatchFindAction"]);
+
+/** The commands that choose one word more, or all of them. */
+const CHOOSING_MORE = new Set(["editor.action.addSelectionToNextFindMatch", "editor.action.selectHighlights"]);
 
 /**
  * The keys of the code editor's commands in this editor, from the editor's keys as they are now (the key's name
@@ -1299,7 +1525,11 @@ export function liveKeyBindings(keys: Readonly<Record<string, string>>): KeyBind
 	for (const [name, id] of Object.entries(keys)) {
 		const key = liveKeyName(name);
 		const run = LIVE_COMMANDS[id];
-		if (key && run) bindings.push({ key, run, preventDefault: true, ...(FINDING.has(id) ? { scope: "editor search-panel" } : {}) });
+		if (!key || !run) continue;
+		const finds = FINDING.has(id);
+		bindings.push({ key, run, preventDefault: true, ...(finds ? { scope: "editor search-panel" } : {}) });
+		if (finds) bindings.push({ key, run: (view) => fromTheBox(view, run, OPENS_THE_BAR.has(id)), preventDefault: true, scope: IN_A_BOX });
+		if (CHOOSING_MORE.has(id)) bindings.push({ key, run: (view) => moreFromTheBox(view, run), preventDefault: true, scope: IN_A_BOX });
 	}
 	return bindings;
 }
@@ -1320,8 +1550,21 @@ export const cmMarkdownKeymap: Extension = [Prec.high(keymap.of(markdownBindings
  * menus and the command palette 100% consistent across engines.
  */
 export function runCmAction(view: EditorView, id: string): boolean {
-	view.focus();
 	const listed = LIVE_COMMANDS[id];
+	// From a cell or a callout these do what their keys do there.
+	if (listed && FINDING.has(id)) return fromTheBox(view, listed, OPENS_THE_BAR.has(id));
+	if (listed && CHOOSING_MORE.has(id) && cardOf(view)) return moreFromTheBox(view, listed);
+	const card = cardOf(view);
+	if (card && !worksFromAPageBox(id)) {
+		// Cells that are marked are copied, cut and pasted onto as their keys do it, and a table can be formatted from any of its cells.
+		if (id === "editor.action.clipboardCopyAction" && card.__liveCopy?.()) return true;
+		if (id === "editor.action.clipboardCutAction" && card.__liveCut?.()) return true;
+		if (id === "editor.action.clipboardPasteAction" && card.__livePaste?.()) return true;
+		if (id === "editor.action.selectAll" && !boxInUse()) return chooseAroundTheTable(view);
+		if (id === "md-table-format" && card.__liveFormat?.()) return true;
+		return !keptInABox(view);
+	}
+	if (!card) view.focus();
 	if (listed) return listed(view);
 	switch (id) {
 		case "undo":

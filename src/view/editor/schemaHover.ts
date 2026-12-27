@@ -49,6 +49,7 @@ const refUri = (target: string | RefTarget) => {
 };
 
 import { extractCommentSpans, findCommentDocRefsInLines, findCommentDocRefsInSpans, type CommentDocRef, type CommentSpan } from "../../shared/editorDocHelpers";
+import { byName } from "../../shared/nameOrder";
 export { extractCommentSpans, findCommentDocRefsInLines, type CommentDocRef, type CommentSpan };
 
 const SQL_RESERVED_KEYWORDS = new Set([
@@ -1532,7 +1533,7 @@ export async function openSchemaAtCursor(): Promise<void> {
 	// Fallback: let user pick from documented schema files via searchable QuickPick (ADR 0032).
 	const schemaDocs = docs()
 		.filter((d) => d.exists && d.group === "schema" && !/index\.md$/i.test(d.name))
-		.sort((a, b) => (a.title || a.name).localeCompare(b.title || b.name, undefined, { sensitivity: "base" }));
+		.sort((a, b) => byName(a.title || a.name, b.title || b.name));
 	if (!schemaDocs.length) return notify("No schema documents exist in this project yet.");
 	const items: QuickPickOption<DocFile>[] = schemaDocs.map((d) => ({
 		value: d,

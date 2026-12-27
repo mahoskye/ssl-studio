@@ -68,8 +68,11 @@ test("a docs folder outside the project, or a broken file, falls back to the def
 
 test("the document list puts README and AGENTS first, missing or not, and says which are unwritten", async () => {
 	const root = fresh("docs");
+	mkdirSync(join(root, ".ssl-studio"));
+	writeFileSync(join(root, ".ssl-studio", "project.toml"), "");
 	let docs = await listDocs(new WorkspaceFiles(root), await readProject(root));
-	expect(docs.map((d) => [d.name, d.exists])).toEqual([["README.md", false], ["AGENTS.md", false], ["project.toml", false]]);
+	expect(docs.map((d) => [d.name, d.exists])).toEqual([["README.md", false], ["AGENTS.md", false], ["project.toml", true]]);
+	rmSync(join(root, ".ssl-studio"), { recursive: true });
 	// A new folder starts as its catalog, not as a README: for the code too, where there are no scripts yet.
 	expect(await setupProject(root)).toContain("src/INDEX.md");
 	mkdirSync(join(root, "docs", "adr"), { recursive: true });

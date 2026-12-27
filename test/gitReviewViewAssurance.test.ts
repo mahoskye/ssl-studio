@@ -16,6 +16,7 @@ import { diffCsvTables, shouldCloseComparisonOnEscape } from "../src/view/editor
 import { folderRowMenuEntries, folderTrailInRepo, pruneRepoDrafts, relPathInRepo } from "../src/view/panels/gitTree";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
+import { withEdits } from "./withEdits";
 
 // --- 3-OS CI isolated browser, DOM & Monaco shims (capture ALL originals BEFORE mutating) ---
 const GLOBAL_KEYS = [
@@ -310,9 +311,9 @@ function createMockModel(text: string, language: string, uri?: MockUri) {
 			return { lineNumber: before.length, column: (before.at(-1)?.length ?? 0) + 1 };
 		},
 		pushStackElement: () => {},
-		pushEditOperations: (_sel: any, edits: { text: string }[]) => {
+		pushEditOperations: (_sel: any, edits: Parameters<typeof withEdits>[1]) => {
 			if (edits.length) {
-				value = edits[0]!.text;
+				value = withEdits(value, edits);
 				version++;
 				for (const l of listeners) l();
 			}
@@ -1192,6 +1193,43 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 		);
 	});
 
+	test("[REQ-21] a commit, a push and a fetch that brings something show by themselves, and only what came to nothing has a notice", async () => {
+		let answer: { ok: boolean; message: string; idle?: true } = { ok: true, message: "" };
+		await withMockBackendWs(
+			async (method) => {
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, upstream: "origin/main", ahead: 1, behind: 0, files: [] };
+				if (method === "gitCommit") return "[main 1a2b3c4] Due days";
+				if (method === "gitRemote") return answer;
+				return null;
+			},
+			async () => {
+				const { commit, refreshGit } = await import("../src/view/git");
+				const { gitRemoteForRepo } = await import("../src/view/commands");
+				setState((s) => {
+					s.workspace = { id: "ws-said", root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
+				});
+				flush();
+				await refreshGit();
+				flush();
+				/** What stands over the work after it, and what is kept in Output and read aloud. */
+				const said = async (work: () => Promise<unknown>) => {
+					setState((s) => { s.messages = []; s.mentioned = ""; });
+					flush();
+					await work();
+					flush();
+					const { messages, mentioned, outputEntries } = snapshot(state);
+					expect(outputEntries.at(-1)!.text).toContain(mentioned || messages[0]!.text);
+					return [messages.map((m) => m.text), mentioned];
+				};
+				expect(await said(() => commit("Due days", "/ws"))).toEqual([[], "Committed: [main 1a2b3c4] Due days"]);
+				for (const [step, message, more] of [["push", "Pushed 1 commit to origin/main.", {}], ["fetch", "Fetched. 2 commits to pull.", {}], ["push", "Nothing to push: origin/main has everything.", { idle: true }], ["pull", "The remote did not answer.", { ok: false }]] as const) {
+					answer = { ok: true, message, ...more };
+					expect(await said(() => gitRemoteForRepo(step, "/ws"))).toEqual("idle" in more || "ok" in more ? [[message], ""] : [[], message]);
+				}
+			},
+		);
+	});
+
 	test("[REQ-26] a merge goes first to what is settled in its text, and asks of a file without marks which side it is to be, where that has no page that offers both", async () => {
 		const both = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> pipettes\n";
 		const left = new Map<string, object>([["/ws/Gone.ssl", { gone: "here" }], ["/ws/scan.bin", {}], ["/ws/Due.ssl", { twoTexts: true }]]);
@@ -1225,7 +1263,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				expect([offered.title, offered.placeholder]).toEqual(["Gone.ssl", "Removed here, and changed in what comes in."]);
 				expect(taken).toEqual([["/ws/Gone.ssl", "incoming"]]);
 				flush();
-				expect(snapshot(state).messages.at(-1)!.text).toBe("Gone.ssl is taken as it came in, and staged.");
+				expect(snapshot(state).mentioned).toBe("Gone.ssl is taken as it came in, and staged.");
 				// The next one is no text: its page says so and offers both, and no question lies over it.
 				expect(snapshot(state).groups[0]!.active).toBe("/ws/scan.bin");
 				expect(conflictWithoutMarks("/ws/scan.bin")).toBeDefined();
@@ -1686,6 +1724,10 @@ describe("27-theme WCAG AA contrast sweep, XSS guard & panel/StatusBar contracts
 		const statusSrc = readSrc("src/view/StatusBar.tsx");
 		expect(statusSrc).toContain("if (hit?.status) return hit;");
 		expect(statusSrc).toContain("total changed");
+		// What is said aloud: that a merge is not finished, and how many files a button of a chosen row works on.
+		expect(statusSrc).toContain("behind` : \"\"}${stepUnderWay(activeSt())}, ");
+		expect(gitSrc).toContain('aria-label={`${props.staged ? "Unstage" : "Stage"} ${chosenSaid(name(), many())}`}');
+		expect(gitSrc).toContain('"Discard the changes to"} ${chosenSaid(name(), many())}`}');
 	});
 
 	test("[REQ-15][CTR-10][REQ-06][ERR-08][REQ-03][ERR-01][REQ-07][REQ-19] Pass 1 QA D1/D2/D5/D6 ratchets: narrow Rendered MD stacking, unfiltered discardMany, staged submodule showChange & error-gated Init CTA", async () => {
@@ -3548,10 +3590,16 @@ describe("tags, single commits and the graph", () => {
 				expect(titles.splice(1)).toEqual(["Tags — Revert a commit"]);
 				expect(calls.splice(0)).toEqual([["gitRevert", "aaaaaa3", "/tags"], ["gitRevert", "aaaaaa9", "/tags"]]);
 
-				askHandler = async () => "release 5.1.1";
+				// Its name, then what it stands for. The second box closed, nothing is made.
+				const wanted: string[] = [];
+				askHandler = async (question: string) => (wanted.push(question), wanted.length % 2 ? "release 5.1.1" : null);
+				await gitCreateTagForRepo("/tags", { ref: "aaaaaa7", name: "aaaaaa7" });
+				expect(calls.splice(0)).toEqual([]);
+				expect(wanted).toEqual(["Name of the new tag at aaaaaa7", "What does release-5.1.1 stand for? Its message; it may be left empty."]);
+				askHandler = async (question: string) => (question.startsWith("Name") ? "release 5.1.1" : " The first one ");
 				await gitCreateTagForRepo("/tags", { ref: "aaaaaa7", name: "aaaaaa7" });
 				flush();
-				expect(calls.splice(0)).toEqual([["gitCreateTag", "release-5.1.1", "aaaaaa7", "/tags"]]);
+				expect(calls.splice(0)).toEqual([["gitCreateTag", "release-5.1.1", "aaaaaa7", "/tags", "The first one"]]);
 				const said = snapshot(state).messages.at(-1)!;
 				expect([said.text, said.action?.label]).toEqual(["gitCreateTag done", "Push tag"]);
 				await gitPushTagForRepo("/tags", "release-5.1.1");

@@ -2,6 +2,7 @@
 // Palette panel so Graph controls, scope filters, folding actions, and legend
 // items live cleanly in Palette while Call Graph is active.
 import { createSignal } from "solid-js";
+import type { FilterMode } from "./model";
 
 export type GraphLegendEntry = {
 	shape: "box" | "line";
@@ -18,9 +19,9 @@ export type GraphTargetEntry = {
 export type ActiveGraphBridge = {
 	mode: () => "graph" | "list";
 	setMode: (next: "graph" | "list") => void;
-	filterMode: () => "all" | "cross" | "around";
+	filterMode: () => FilterMode;
 	focusId?: () => string | undefined;
-	setFilterMode: (next: "all" | "cross") => void;
+	setFilterMode: (next: Exclude<FilterMode, "around">) => void;
 	folding: () => boolean;
 	allFolded: () => boolean;
 	anyFolded: () => boolean;

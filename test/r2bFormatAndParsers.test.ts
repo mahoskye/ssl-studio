@@ -164,6 +164,26 @@ describe("R2B: codeTokens & fencedFormat (ReDoS and CommonMark accuracy)", () =>
 		);
 		expect(replacedCrlf).toBe("```js\r\nconst x = 1;\r\n");
 	});
+
+	test("code that begins on a list item's own line is found, formatted under its mark, and ends with the item", () => {
+		const found = (md: string) => findMarkdownCodeFences(md).map(({ openLine, closeLine, rawLang, code, linePrefix }) => ({ openLine, closeLine, rawLang, code, linePrefix }));
+		const listed = "10. ```sql\n    select 1\n    ```\n11. Run it\n";
+		expect(found(listed)).toEqual([{ openLine: 1, closeLine: 3, rawLang: "sql", code: "select 1", linePrefix: "    " }]);
+		expect(replaceFencesInMarkdown(listed, findMarkdownCodeFences(listed), new Map([[1, formatFenceBodyForMarkdown("SELECT 1;\n", "    ", "\n")]]))).toBe("10. ```sql\n    SELECT 1;\n    ```\n11. Run it\n");
+		expect(found("> - ```js\n>   1\n>   ```\n> after\n")).toEqual([{ openLine: 1, closeLine: 3, rawLang: "js", code: "1", linePrefix: ">   " }]);
+		// A tab after the mark is the room for it by itself.
+		expect(found("1.\t```sql\n\tselect 1\n\t```\n2.\tRun it\n")).toEqual([{ openLine: 1, closeLine: 3, rawLang: "sql", code: "select 1", linePrefix: "\t" }]);
+		// What counts is how far the blanks reach. The code goes on being written as it is, with spaces or with tabs.
+		expect(found("1.\t```sql\n    select 1\n      x\n    ```\n2.\tRun it\n")).toEqual([{ openLine: 1, closeLine: 4, rawLang: "sql", code: "select 1\n  x", linePrefix: "    " }]);
+		expect(found("- a\n    -\t```js\n\t\t1\n\t\t```\n").at(0)).toEqual({ openLine: 2, closeLine: 4, rawLang: "js", code: "1", linePrefix: "\t\t" });
+		expect(found("- a\n    -\t```js\n        1\n        ```\n").at(0)).toEqual({ openLine: 2, closeLine: 4, rawLang: "js", code: "1", linePrefix: "        " });
+		expect(found("    -\t```js\n```\n").at(0)).toMatchObject({ linePrefix: "\t\t" });
+		expect(found("> 1.\t```js\n>       1\n>       ```\n").at(0)).toMatchObject({ closeLine: 3, code: "1", linePrefix: ">       " });
+		// Never closed: the item's end is its end, and the next block is one of its own.
+		expect(found("- ```js\n  1\n\nWords\n\n```sql\n2\n```\n").map(({ rawLang, closeLine }) => [rawLang, closeLine])).toEqual([["js", null], ["sql", 8]]);
+		// A mark within a sentence, or before a line of prose, begins no code.
+		expect(found("1. Use ```js here\n- `a`\n")).toEqual([]);
+	});
 });
 
 describe("R2B: bun/format & shared/format", () => {

@@ -650,6 +650,33 @@ describe("the folders that were added to a folder come back with it (ADR 0093)",
 		expect((await run(shared)).folders).toEqual(["shared (first)"]);
 	});
 
+	test("[STATE-02] a folder by itself that was locked or given a name is so when it is opened again, until that is taken back", async () => {
+		const root = makeTempDir();
+		const [app, shared] = [folder(root, "app"), folder(root, "shared")];
+		const opened = async (path: string) => (await run(path)).folders;
+		await run(app, (api) => api.setWorkspaceFolderOptions(app, { readOnly: true }));
+		const again = await run(app, async (api) => {
+			await expect(api.write(join(app, "a.ssl"), "x")).rejects.toThrow(/read-only/i);
+		});
+		expect([again.folders, again.recent, again.said]).toEqual([["app (first) (read-only)"], [app], []]);
+		// It keeps the lock when another folder is the first one, when that one is taken away, and beside a workspace file.
+		await run(app, async (api) => {
+			await api.addWorkspaceFolder(shared);
+			await api.setWorkspaceFolderOptions(shared, { primary: true });
+		});
+		expect([await opened(app), await opened(shared)]).toEqual([["app (first) (read-only)"], ["app (read-only)", "shared (first)"]]);
+		await run(app, (api) => api.saveWorkspaceAs(shared, "one.ssl-workspace"));
+		expect(await opened(app)).toEqual(["app (first) (read-only)"]);
+		// Unlocked in that file, it is unlocked there; by itself it is what it was.
+		await run(join(shared, "one.ssl-workspace"), (api) => api.setWorkspaceFolderOptions(app, { readOnly: false }));
+		expect([await opened(join(shared, "one.ssl-workspace")), await opened(app)]).toEqual([["app (first)"], ["app (first) (read-only)"]]);
+		await run(app, (api) => api.setWorkspaceFolderOptions(app, { readOnly: false, name: "Plate room" }));
+		expect(await opened(app)).toEqual(["Plate room (first)"]);
+		await run(app, (api) => api.setWorkspaceFolderOptions(app, { name: "app" }));
+		expect(await opened(app)).toEqual(["app (first)"]);
+		expect(readFileSync(join(dirs.state, "folders.json"), "utf8")).not.toContain(JSON.stringify(app).slice(1, -1) + '",\n    "folders"');
+	});
+
 	test("[STATE-02] one that is gone is said once; one that another window has stays there, and comes back later", async () => {
 		const root = makeTempDir();
 		const [app, shared, forms] = [folder(root, "app"), folder(root, "shared"), folder(root, "forms")];

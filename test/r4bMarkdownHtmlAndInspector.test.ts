@@ -703,6 +703,11 @@ describe("Round 4B — Callout DOM & SSR rendering fidelity", () => {
 // ---------------------------------------------------------------------------
 
 describe("Round 4B — Math, highlight, tag, form-element exclusions & KaTeX retry", () => {
+	test("two highlights of one letter in a line are two, and what is between them is none", () => {
+		const root = assertNoLiveXss(withDom(() => finishMarkdown("<p>Doses ==1== and ==2== of ==three==.</p>")));
+		expect(root.querySelectorAll("mark").map((m) => m.textContent)).toEqual(["1", "2", "three"]);
+	});
+
 	test("math nodes ($a == b == c$ and $x #foo$) are never rewritten by renderHighlights or renderTags", () => {
 		const input = [
 			"<p>Inline math $a == b == c$ and ==prose highlight== plus $x #foo$ and #prose-tag.</p>",

@@ -3,6 +3,7 @@
 // folder inside it under that folder's name (the systems a project exchanges
 // messages with, the areas of a database), what lies at the top of the schema
 // folder, and the folder's catalog. Pure, so it can be tested.
+import { byName } from "./nameOrder";
 import { isCatalog, SCHEMAS } from "./projectDocs";
 import type { DocFile } from "./protocol";
 
@@ -42,7 +43,6 @@ export type SchemaList = {
 
 const parts = (file: DocFile) => file.name.split(/[\\/]/);
 const isReadme = (file: DocFile) => /^readme\.(md|markdown)$/i.test(parts(file).at(-1) ?? "");
-const byName = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true }) || a.localeCompare(b);
 
 /**
  * The schema list. A kind the app knows is shown once the project is set up, empty or not (it is where the first of

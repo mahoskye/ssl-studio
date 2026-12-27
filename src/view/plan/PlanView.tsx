@@ -27,7 +27,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { showPanel } from "../panels/registry";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { docs, isMarkdown } from "../project";
-import { activePath, applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, setFolderReadOnly, setPlanMode, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { activePath, applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, mention, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, setFolderReadOnly, setPlanMode, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { PlanTextView } from "./PlanTextView";
 import {
 	alignPlanNodes,
@@ -52,12 +52,14 @@ import {
 	type AlignAction,
 	type NodeRect,
 } from "./assist";
+import { placesByTab, whileShown } from "../editor/places";
 import { shouldPreserveExternalFocusOnMount } from "../shellEffects";
 import { nodeStatuses } from "./build";
 import { hasScopedSpecUnits, startBuild, startScopedBuild } from "./buildRun";
 import { builtOf, chartChanges, pathsForNode, pathSummary, planPaths, unitsOfNode } from "./built";
 import {
 	applyRouteOffsets,
+	besideLine,
 	chartGraph,
 	clampFloatBarLeft,
 	CODE_INDICATOR_WORDS,
@@ -69,6 +71,7 @@ import {
 	describeNode,
 	edgeHandles,
 	floatBarHalfWidth,
+	leastHiding,
 	edgeMidpoint,
 	fitRegionBounds,
 	labelPoint,
@@ -517,6 +520,10 @@ export function planPictureSuggestedPath(root: string | undefined, planPath: str
 	return relDir && relDir !== "." ? joinPath(relDir, fileName) : fileName;
 }
 
+/** The part of a chart one was looking at, or that it was fitted to the window, and the steps that were chosen. */
+type ChartPlace = { view: { x: number; y: number; scale: number }; fitted: "legible" | "whole" | null; chosen: Set<string> };
+const chartPlaces = placesByTab<ChartPlace>();
+
 export function PlanView(props: { path: string; group: number; mode?: "text" | "chart" }) {
 	let unmounted = false;
 	onCleanup(() => {
@@ -528,10 +535,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	const parsed = createMemo(() => parsePlan(text()));
 	const plan = () => parsed().plan;
 	const [baseLayout, setBaseLayout] = createSignal<Layout | null>(null);
-	const [view, setView] = createSignal({ x: 20, y: 20, scale: 1 });
+	const left = untrack(() => chartPlaces.of(props.path, props.group));
+	const [view, setView] = createSignal(left && !left.fitted ? left.view : { x: 20, y: 20, scale: 1 });
 	const [direction, setDirectionSignal] = createSignal<LayoutDirection>(recall(DIRECTION_KEY) === "RIGHT" ? "RIGHT" : "DOWN");
 	const [edge, setEdge] = createSignal<{ from: string; to: string } | null>(null);
-	const [selectedIds, setSelectedIds] = createSignal<Set<string>>(new Set());
+	const [selectedIds, setSelectedIds] = createSignal<Set<string>>(new Set(left?.chosen));
 	const [marquee, setMarquee] = createSignal<{ start: Point; cur: Point } | null>(null);
 	const [linking, setLinking] = createSignal<string | null>(null);
 	const [walked, setWalked] = createSignal<string[] | null>(null);
@@ -621,7 +629,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (next === direction()) return;
 		setDirectionSignal(next);
 		remember(DIRECTION_KEY, next);
-		fitted = false;
+		fitted = fittedWhole = false;
 	};
 	const toggleDirection = () => setDirection(direction() === "DOWN" ? "RIGHT" : "DOWN");
 
@@ -629,10 +637,16 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	let nodeProbe: SVGTextElement | undefined;
 	let labelProbe: SVGTextElement | undefined;
 	let stageProbe: SVGTextElement | undefined;
-	let fitted = false;
+	// One that was fitted is fitted again: the window may have another size.
+	let fitted = Boolean(left && !left.fitted);
 	let fittedView: { x: number; y: number; scale: number } | null = null;
-	let fittedWhole = false;
-	let seen = 0;
+	let fittedWhole = left?.fitted === "whole";
+	const keepPlace = () =>
+		untrack(() => fitted && chartPlaces.keep(props.path, props.group, { view: view(), fitted: view() !== fittedView ? null : fittedWhole ? "whole" : "legible", chosen: new Set(selectedIds()) }));
+	onCleanup(whileShown(() => props.path, () => props.group, keepPlace));
+	onCleanup(keepPlace);
+	/** How many suggested steps were in the chart when it was last laid out. */
+	let seen: number | null = null;
 
 	const measure = {
 		node: probeMeasure(() => nodeProbe, canvasMeasure(`${NODE_FONT_PX}px system-ui, sans-serif`, NODE_FONT_PX)),
@@ -698,9 +712,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				setUltraTight(width > 0 && width < 300);
 				if (!untrack(isTextMode) && width >= 10 && height >= 10) {
 					if (!fitted && untrack(layout)) {
-						if (fit()) fitted = true;
+						if (fitAgain()) fitted = true;
 					} else if (untrack(view) === fittedView) {
-						queueMicrotask(() => void (fittedWhole ? whole() : fit()));
+						queueMicrotask(() => void fitAgain());
 					}
 				}
 			});
@@ -715,14 +729,18 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		canvas = el;
 		canvasElCleanup?.();
 		canvasElCleanup = undefined;
-		if (!fitted && !untrack(isTextMode) && untrack(layout) && fit()) fitted = true;
+		el.addEventListener?.("click", () => {
+			clicked = true;
+			setTimeout(() => (clicked = false));
+		}, true);
+		if (!fitted && !untrack(isTextMode) && untrack(layout) && fitAgain()) fitted = true;
 		if (typeof ResizeObserver === "undefined") return;
 		const observer = new ResizeObserver((entries) => {
 			const rect = entries[0]?.contentRect;
 			const w = rect?.width ?? 0;
 			const h = rect?.height ?? 0;
 			if (!fitted && w >= 10 && h >= 10 && !untrack(isTextMode) && untrack(layout)) {
-				if (fit()) fitted = true;
+				if (fitAgain()) fitted = true;
 			}
 		});
 		observer.observe(el);
@@ -786,9 +804,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 					if (run !== layoutRun) return;
 					setBaseLayout(next);
 					flush();
-					if (!fitted || suggestions.length !== seen) {
-						if (fit()) fitted = true;
-					}
+					if (!fitted) {
+						if (fitAgain()) fitted = true;
+					} else if (seen !== null && suggestions.length !== seen) fit();
 					seen = suggestions.length;
 				} catch (e: any) {
 					if (run !== layoutRun) return;
@@ -1014,27 +1032,29 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (l && box && view() === fittedView && !fittedWhole && outOfSight(l, view(), box)) whole();
 		else fit();
 	};
-	const whole = () => {
-		const l = layout();
-		if (!l || !canvas) return;
+	const whole = (): boolean => {
+		const l = untrack(layout);
+		if (!l || !canvas) return false;
 		const box = canvas.getBoundingClientRect();
-		if (box.width < 10 || box.height < 10) return;
+		if (box.width < 10 || box.height < 10) return false;
 		fittedView = fitView(l, box, { floor: MIN_ZOOM });
 		fittedWhole = true;
 		setView(fittedView);
+		return true;
 	};
+	const fitAgain = () => (fittedWhole ? whole() : fit());
 
 	// Fit the chart when switching from Text mode to Chart mode if initial layout completed while unmounted.
 	createEffect(
 		() => [isTextMode(), layout()] as const,
 		([inText, l]) => {
 			if (inText || !l || fitted) return;
-			if (fit()) {
+			if (fitAgain()) {
 				fitted = true;
 				return;
 			}
 			const frame = requestAnimationFrame(() => {
-				if (!untrack(isTextMode) && !fitted && untrack(layout) && fit()) fitted = true;
+				if (!untrack(isTextMode) && !fitted && untrack(layout) && fitAgain()) fitted = true;
 			});
 			return () => cancelAnimationFrame(frame);
 		},
@@ -1078,19 +1098,41 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		setView((v) => zoomAt(v, at ?? { x: box.width / 2, y: box.height / 2 }, factor, MIN_ZOOM, MAX_ZOOM));
 	};
 
+	/** Moves the chart as little as it takes to have a step, or an arrow's words, in sight and clear of the map in the corner. */
+	const bringIntoSight = (l: Layout, id: string | null | undefined, chosen: { from: string; to: string } | null) => {
+		if (!canvas) return;
+		const size = canvas.getBoundingClientRect();
+		if (size.width < 10 || size.height < 10) return;
+		const line = chosen && l.lines.find((x) => x.from === chosen.from && x.to === chosen.to);
+		const box = line ? { x: line.at.x - 30, y: line.at.y - 12, width: 60, height: 24 } : l.boxes.find((b) => b.node && b.id === id);
+		if (!box) return;
+		setView((v) => {
+			const shown = reveal(v, box, size);
+			return outOfSight(l, shown, size) ? clearOf(shown, box, mapArea(l, size)) : shown;
+		});
+	};
+	/** What was chosen when one left the chart is where it was then, in sight or not. */
+	let asLeft = Boolean(left && !left.fitted);
+	/**
+	 * Set while a click is dealt with. What is clicked is in sight, and stays under the pointer: the second click of a
+	 * double-click fell on the empty chart, where it made a new step.
+	 */
+	let clicked = false;
 	createEffect(
 		() => [selected(), edge(), layout()] as const,
 		([id, chosen, l]) => {
 			if (!l || !canvas || untrack(nodeDrag)?.moved) return;
-			const size = canvas.getBoundingClientRect();
-			if (size.width < 10 || size.height < 10) return;
-			const line = chosen && l.lines.find((x) => x.from === chosen.from && x.to === chosen.to);
-			const box = line ? { x: line.at.x - 30, y: line.at.y - 12, width: 60, height: 24 } : l.boxes.find((b) => b.node && b.id === id);
-			if (!box) return;
-			setView((v) => {
-				const shown = reveal(v, box, size);
-				return outOfSight(l, shown, size) ? clearOf(shown, box, mapArea(l, size)) : shown;
-			});
+			if (asLeft) return void (asLeft = false);
+			if (clicked) return;
+			bringIntoSight(l, id, chosen);
+		},
+	);
+	// A step that is opened for writing is in sight as a whole.
+	createEffect(
+		() => editing(),
+		(target) => {
+			const l = untrack(layout);
+			if (target && l) bringIntoSight(l, "node" in target ? target.node : null, "node" in target ? null : target);
 		},
 	);
 
@@ -1741,7 +1783,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			notify("Select one or more steps to copy.");
 			return;
 		}
-		notify(`Copied ${clip.nodes.length} ${clip.nodes.length === 1 ? "step" : "steps"}.`);
+		mention(`Copied ${clip.nodes.length} ${clip.nodes.length === 1 ? "step" : "steps"}.`);
 	};
 	const pasteSelection = () => {
 		if (unmounted) return;
@@ -2845,21 +2887,18 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			const line = l.lines.find((x) => x.from === chosenEdge.from && x.to === chosenEdge.to);
 			if (!line) return null;
 			const half = floatBarHalfWidth("edge", isCompact);
-			const left = clampFloatBarLeft(line.at.x * v.scale + v.x, width, half);
-			const aboveTop = line.at.y * v.scale + v.y - 46;
-			const belowTop = line.at.y * v.scale + v.y + 20;
-			// Prefer above the wire unless it would sit off-screen or cover the source/target node card.
-			const coversNode = (topY: number) =>
-				l.boxes.some((b) => {
-					if (!b.node) return false;
-					const bx1 = b.x * v.scale + v.x;
-					const by1 = b.y * v.scale + v.y;
-					const bx2 = (b.x + b.width) * v.scale + v.x;
-					const by2 = (b.y + b.height) * v.scale + v.y;
-					return left + half > bx1 && left - half < bx2 && topY + 34 > by1 && topY < by2;
-				});
-			const preferBelow = (aboveTop < 10 || coversNode(aboveTop)) && belowTop <= height - 46 && !coversNode(belowTop);
-			const top = Math.max(10, Math.min(height - 46, preferBelow ? belowTop : aboveTop < 10 ? belowTop : aboveTop));
+			const at = { x: line.at.x * v.scale + v.x, y: line.at.y * v.scale + v.y };
+			const onScreen = (r: { x: number; y: number; width: number; height: number }) => ({ x: r.x * v.scale + v.x, y: r.y * v.scale + v.y, width: r.width * v.scale, height: r.height * v.scale });
+			// The steps, and what the arrows say: the words of the other way out are what a name is chosen by.
+			const words = l.lines.filter((x) => x.shown && x.labelWidth > 0).map((x) => ({ x: x.at.x - x.labelWidth / 2, y: x.at.y - 10.5, width: x.labelWidth, height: 21 }));
+			const shown = [...l.boxes.filter((b) => b.node), ...words].map(onScreen);
+			const beside = half + 24 + (line.shown ? (line.labelWidth / 2) * v.scale : 0);
+			// Over the arrow and under it, then beside it, each a little further off: the nearest that hides nothing.
+			const places = [0, 48, 96]
+				.flatMap((off) => [[at.x, at.y - 46 - off], [at.x, at.y + 20 + off], [at.x + beside + off, at.y - 18], [at.x - beside - off, at.y - 18]] as const)
+				.filter(([, top]) => top >= 10 && top <= height - 46)
+				.map(([x, top]) => ({ left: clampFloatBarLeft(x, width, half), top }));
+			const { left, top } = leastHiding(places, half, shown) ?? { left: clampFloatBarLeft(at.x, width, half), top: Math.max(10, Math.min(height - 46, at.y - 46)) };
 			return { kind: "edge" as const, edge: line, left, top };
 		}
 		const selId = selected();
@@ -3626,6 +3665,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 												return Boolean(l && at !== null && (l.from === at || l.to === at));
 											};
 											const isDrop = () => dropEdgeKey() === ek;
+											const plus = createMemo(() => {
+												const l = line();
+												return l ? besideLine(l.points, l.mid, [...nodeBoxById().values()]) : { x: 0, y: 0, apart: true };
+											});
 											const activeDrag = () => {
 												const l = line();
 												const d = routeDrag();
@@ -3666,11 +3709,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 																class="g-edge"
 																marker-end={`url(#${arrowId(on() || onPath()?.ways.has(ek) ? "on" : near() ? "near" : ln().back ? "back" : "plain")})`}
 															/>
-															{/* Hover '+' button on edge midpoint to insert a step directly between two nodes. */}
+															{/* The '+' beside the arrow puts a step in it. */}
 															<Show when={!far() && !isReadOnly() && !ln().pending && !ln().removing && !activeDrag()}>
 																<g
-																	class="plan-port"
-																	transform={`translate(${ln().mid.x},${ln().mid.y})`}
+																	class={["plan-port", { apart: plus().apart }]}
+																	transform={`translate(${plus().x},${plus().y})`}
 																	onMouseDown={(e) => e.stopPropagation()}
 																	onClick={(e) => {
 																		e.stopPropagation();
@@ -4153,7 +4196,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 												const d = routeDrag();
 												const draggingThis = d && d.from === line.from && d.to === line.to ? d : null;
 												const r = draggingThis ? { ...(line.route ?? {}), [draggingThis.key]: draggingThis.curDelta } : line.route;
-												return edgeHandles(line.basePoints, line.points, r, line.shown ? [line.at, line.mid] : [line.mid]).map((h) => ({ line, h, active: draggingThis?.key === h.key }));
+												return edgeHandles(line.basePoints, line.points, r, line.shown ? [line.at, line.mid] : [line.mid], line.shown ? line.at : undefined).map((h) => ({ line, h, active: draggingThis?.key === h.key }));
 											};
 											return (
 												<g class="plan-edge-handles">

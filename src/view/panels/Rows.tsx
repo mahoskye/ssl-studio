@@ -531,6 +531,22 @@ export function IconButton(props: {
 	);
 }
 
+/**
+ * A panel's one quiet line where nothing can be written: a lock, and what is off here for whoever asks. The tab, the
+ * window's title and the status bar say it already, so it is no box in the colour of a warning (ADR 0102).
+ */
+export function ReadOnlyLine(props: { what: "folder" | "file"; off: string }) {
+	return (
+		<p class="hint panel-read-only" title={props.off}>
+			<Icon name="lock" />
+			<span>
+				Read-only {props.what}
+				<span class="visually-hidden">. {props.off}</span>
+			</span>
+		</p>
+	);
+}
+
 /** From a filter box, Down goes into the first list below it in document order. Returns true when it did. */
 export function focusRowsBelow(from: Element): boolean {
 	const panel = from.closest(".panel-body") ?? from.closest(".problems-wrap") ?? from.closest("[data-rows-scope]");

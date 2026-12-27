@@ -1,6 +1,7 @@
 // The files on the system's clipboard: what File Explorer, Finder or a Linux file manager put there when a file is
 // copied, and what they paste. A file there is its path, in a form of each system's own. Only the desktop app asks
-// (index.ts); a page in a browser has no business with it.
+// (index.ts); a page in a browser has no business with it. The HTML of what was copied is read here too: Electrobun
+// gives the text only.
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export type FileClipboard = {
@@ -8,6 +9,8 @@ export type FileClipboard = {
 	read(): Promise<string[] | null>;
 	/** Puts files there to be pasted as a copy. False when that could not be done. */
 	write(paths: string[]): Promise<boolean>;
+	/** What was copied as a page has it, empty where it is there as text only. */
+	html(): Promise<string>;
 };
 
 /** Windows' DROPFILES: where the names start, that they are UTF-16, then each name with a zero after it and one more at the end. */
@@ -30,14 +33,22 @@ export function filesInUriList(text: string): string[] {
 	});
 }
 
+/** The part of Windows' "HTML Format" that was copied. Its head says where that begins and ends, in bytes. */
+export function htmlFragment(data: Uint8Array): string {
+	const head = Buffer.from(data.subarray(0, 400)).toString("latin1");
+	const [from, to] = ["StartFragment", "EndFragment"].map((name) => Number(new RegExp(`^${name}:(\\d+)`, "m").exec(head)?.[1] ?? Number.NaN)) as [number, number];
+	return from >= 0 && to >= from && to <= data.length ? Buffer.from(data.subarray(from, to)).toString("utf8") : "";
+}
+
 async function windowsClipboard(): Promise<FileClipboard> {
-	const { dlopen, ptr } = await import("bun:ffi");
+	const { dlopen, ptr, toArrayBuffer } = await import("bun:ffi");
 	const { symbols: user } = dlopen("user32.dll", {
 		OpenClipboard: { args: ["u64"], returns: "i32" },
 		CloseClipboard: { args: [], returns: "i32" },
 		EmptyClipboard: { args: [], returns: "i32" },
 		GetClipboardData: { args: ["u32"], returns: "u64" },
 		SetClipboardData: { args: ["u32", "u64"], returns: "u64" },
+		RegisterClipboardFormatW: { args: ["ptr"], returns: "u32" },
 	});
 	const { symbols: shell } = dlopen("shell32.dll", { DragQueryFileW: { args: ["u64", "u32", "ptr", "u32"], returns: "u32" } });
 	const { symbols: kernel } = dlopen("kernel32.dll", {
@@ -45,10 +56,12 @@ async function windowsClipboard(): Promise<FileClipboard> {
 		GlobalFree: { args: ["u64"], returns: "u64" },
 		GlobalLock: { args: ["u64"], returns: "u64" },
 		GlobalUnlock: { args: ["u64"], returns: "i32" },
+		GlobalSize: { args: ["u64"], returns: "u64" },
 		RtlMoveMemory: { args: ["u64", "ptr", "u64"], returns: "void" },
 	});
 	const HDROP = 15;
 	const MOVEABLE = 2;
+	const HTML = user.RegisterClipboardFormatW(ptr(Buffer.from("HTML Format\0", "utf16le")));
 	/** Another program may have the clipboard open for a moment: it is asked again, for up to a quarter of a second. */
 	const opened = async <T>(work: () => T): Promise<T | null> => {
 		for (let attempt = 0; attempt < 10; attempt++) {
@@ -90,6 +103,17 @@ async function windowsClipboard(): Promise<FileClipboard> {
 			if (!taken) kernel.GlobalFree(memory);
 			return Boolean(taken);
 		},
+		html: async () =>
+			(await opened(() => {
+				const memory = user.GetClipboardData(HTML);
+				const at = memory && kernel.GlobalLock(memory);
+				if (!at) return "";
+				try {
+					return htmlFragment(new Uint8Array(toArrayBuffer(Number(at) as Parameters<typeof toArrayBuffer>[0], 0, Number(kernel.GlobalSize(memory)))));
+				} finally {
+					kernel.GlobalUnlock(memory);
+				}
+			})) ?? "",
 	};
 }
 
@@ -121,6 +145,15 @@ function run(paths) {
 	return board.writeObjects(all) ? "yes" : "no";
 }`;
 
+const MAC_HTML = `ObjC.import("AppKit");
+function run() {
+	const at = $.NSPasteboard.generalPasteboard.stringForType("public.html");
+	return at.isNil() ? "" : ObjC.unwrap(at);
+}`;
+
+/** What a program printed that was asked for a page's HTML. Some give it in UTF-16, which is not read. */
+const asHtml = (ran: { code: number; out: string } | null) => (ran?.code === 0 && !ran.out.includes("\0") ? ran.out : "");
+
 const macClipboard: FileClipboard = {
 	read: async () => {
 		const ran = await said(["osascript", "-l", "JavaScript", "-e", MAC_READ]);
@@ -132,6 +165,7 @@ const macClipboard: FileClipboard = {
 		}
 	},
 	write: async (paths) => (await said(["osascript", "-l", "JavaScript", "-e", MAC_WRITE, ...paths]))?.out.trim() === "yes",
+	html: async () => asHtml(await said(["osascript", "-l", "JavaScript", "-e", MAC_HTML])).trimEnd(),
 };
 
 /** Linux has no one way to it: `wl-clipboard` on Wayland and `xclip` on X11, where one is installed. */
@@ -153,6 +187,7 @@ function linuxClipboard(env: Record<string, string | undefined> = process.env): 
 			const list = paths.map((path) => `${pathToFileURL(path).href}\r\n`).join("");
 			return (await said(wayland ? ["wl-copy", "--type", "text/uri-list"] : ["xclip", "-selection", "clipboard", "-i", "-t", "text/uri-list"], list))?.code === 0;
 		},
+		html: async () => asHtml(await ask("text/html")),
 	};
 }
 
@@ -163,5 +198,6 @@ export function systemFileClipboard(platform: NodeJS.Platform = process.platform
 	return {
 		read: async () => (await clipboard())?.read().catch(() => null) ?? null,
 		write: async (paths) => (await (await clipboard())?.write(paths).catch(() => false)) ?? false,
+		html: async () => (await (await clipboard())?.html().catch(() => "")) ?? "",
 	};
 }

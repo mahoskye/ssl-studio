@@ -27,7 +27,7 @@ import {
 	undo,
 } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { openSearchPanel, search, SearchQuery, selectNextOccurrence, selectSelectionMatches, setSearchQuery } from "@codemirror/search";
+import { getSearchQuery, openSearchPanel, search, SearchQuery, selectNextOccurrence, selectSelectionMatches, setSearchQuery } from "@codemirror/search";
 import { EditorSelection, EditorState, Transaction, type Extension, type TransactionSpec } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 
@@ -113,6 +113,14 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 			public endColumn: number,
 		) {}
 	},
+	Selection: class {
+		constructor(
+			public selectionStartLineNumber: number,
+			public selectionStartColumn: number,
+			public positionLineNumber: number,
+			public positionColumn: number,
+		) {}
+	},
 	Emitter: class {
 		event = () => ({ dispose() {} });
 		fire() {}
@@ -156,7 +164,8 @@ if (typeof (globalThis as any).location === "undefined") {
 }
 
 const { liveBlockField, liveCallbacksFacet, liveInteractionExtension } = await import("../src/view/editor/cmLivePlugin");
-const { cmDuplicateLineOrSelection, cmInsertCursor, cmInsertLineAbove, cmJoinLines, cmOwnKeys, cmSmartEnter, cmToggleComment, LIVE_COMMANDS, liveKeyBindings, runTableAction } = await import("../src/view/editor/cmKeymap");
+const { continueLists, runMonacoMarkdownAction } = await import("../src/view/editor/markdownKeys");
+const { cmClosingMarks, cmDuplicateLineOrSelection, cmInsertCursor, cmInsertLineAbove, cmJoinLines, cmOwnKeys, cmSmartEnter, cmToggleComment, LIVE_COMMANDS, liveKeyBindings, cmInsertLink, cmToggleBold, runTableAction } = await import("../src/view/editor/cmKeymap");
 const { extraCellsNote, mergeTsvIntoTable } = await import("../src/view/editor/cmLiveTable");
 const { frontMatter } = await import("../src/shared/frontMatter");
 const {
@@ -369,7 +378,7 @@ describe("P2: the hidden front matter: what is done in the editor stays out of i
 		expect(text(view)).toBe(`${FM}\nit is closed\nand closed again\n`);
 
 		const all = headless(liveState(doc, EditorSelection.single(first, first + 4)));
-		selectSelectionMatches(all);
+		LIVE_COMMANDS["editor.action.selectHighlights"]!(all);
 		expect(cursors(all)).toEqual([[first, first + 4], [second, second + 4]]);
 	});
 
@@ -505,12 +514,13 @@ describe("P2: the hidden front matter: what is done in the editor stays out of i
 
 	test("where it is wired (read from the source: the key and the model listener need a window)", () => {
 		const keymap = source("src/view/editor/cmKeymap.ts");
-		// "Move line up" is CodeMirror's own command here, on whatever key Settings has it (ADR 0041).
-		expect(keymap).toContain('"editor.action.moveLinesUpAction": moveLineUp,');
+		// "Move line up" is CodeMirror's own command here where no drawn block is in the way, on whatever key Settings has it (ADR 0041).
+		expect(keymap).toContain('"editor.action.moveLinesUpAction": cmMoveLinesUp,');
+		expect(keymap).toContain("const cmMoveLinesUp = moveLinesOr(false, moveLineUp);");
 		const editor = source("src/view/editor/MarkdownLiveEditor.tsx");
 		// The filter is one of the live editor's extensions, and the model's text is dispatched with the mark the filter lets through.
 		expect(editor).toMatch(/liveBlockField,[\s\S]{0,200}liveInteractionExtension,/);
-		expect(editor).toContain("annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false)]");
+		expect(editor).toContain("annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false), ");
 	});
 });
 
@@ -742,7 +752,7 @@ describe("P3: a live table: an edit of one cell changes that cell's text and not
 
 	test("the widget writes a cell through that function, and Tab and Enter no longer write the table (read from the source: it needs a DOM)", () => {
 		const widget = source("src/view/editor/cmLiveTable.ts");
-		const commit = widget.slice(widget.indexOf("const commitActiveCell = (): boolean => {"), widget.indexOf("const sortByColumnInPlace"));
+		const commit = widget.slice(widget.indexOf("const commitActiveCell = (typed?: Event): boolean => {"), widget.indexOf("const sortByColumnInPlace"));
 		expect(commit).toContain("tableCellTextEdit(ctrl.raw, ctrl.table, row, col, nextVal)");
 		expect(commit).toContain("changes: { from: at + edit.from, to: at + edit.to, insert: edit.insert }");
 		expect(commit).not.toContain("updateTableCell");
@@ -750,6 +760,40 @@ describe("P3: a live table: an edit of one cell changes that cell's text and not
 		expect(widget).not.toContain("dispatchEdit(updated");
 		expect(widget.match(/commitActiveCell\(\);\n\t+ctrl\.openCell\(/g)?.length).toBeGreaterThanOrEqual(3);
 	});
+});
+
+test("code that begins on a list item's own line is drawn as code of its language, and the item keeps its number", async () => {
+	const { liveInlinePlugin } = await import("../src/view/editor/cmLivePlugin");
+	/** The heads of the blocks of code that are drawn: the text each stands for, and its language. */
+	const heads = (doc: string) => {
+		const view: any = Object.assign(headless(liveState(doc, doc.length)), { visibleRanges: [{ from: 0, to: doc.length }] });
+		const found: string[][] = [];
+		(liveInlinePlugin as any).create(view).decorations.between(0, doc.length, (from: number, to: number, deco: any) => {
+			if (deco.spec.widget?.constructor.name === "CodeHeaderWidget") found.push([doc.slice(from, to), deco.spec.widget.lang]), rooms.push(deco.spec.widget.after);
+		});
+		return found;
+	};
+	/** The columns each head leaves to what stands before it on its line. */
+	const rooms: number[] = [];
+	expect(heads("1. ```ssl\n   x := 1;\n   ```\n2. Run it\n")).toEqual([["```ssl", "ssl"]]);
+	expect(heads("10. ```sql\n    select 1\n    ```\n\nend\n")).toEqual([["```sql", "sql"]]);
+	expect(heads("- ```mermaid\n  graph TD\n  ```\n\nend\n")).toEqual([["```mermaid", "mermaid"]]);
+	expect(heads("```ssl\nx := 1;\n```\n\n   ~~~js\n   1\n   ~~~\n\nend\n")).toEqual([["```ssl", "ssl"], ["   ~~~js", "js"]]);
+	expect(rooms).toEqual([3, 4, 2, 0, 0]);
+	heads("1.\t```sql\n\tselect 1\n\t```\n\nend\n");
+	expect(rooms.at(-1)).toBe(4);
+});
+
+test("two highlights in a line are two, however short their words are", async () => {
+	const { liveInlinePlugin } = await import("../src/view/editor/cmLivePlugin");
+	const highlighted = (doc: string) => {
+		const view: any = Object.assign(headless(liveState(doc, doc.length)), { visibleRanges: [{ from: 0, to: doc.length }] });
+		const found: string[] = [];
+		(liveInlinePlugin as any).create(view).decorations.between(0, doc.length, (from: number, to: number, deco: any) => void (/\bcm-md-highlight\b/.test(deco.spec.class ?? "") && found.push(doc.slice(from, to))));
+		return found;
+	};
+	expect(highlighted("Doses ==1== and ==2== of ==three== and ==a = b==.\n\nend")).toEqual(["1", "2", "three", "a = b"]);
+	expect(highlighted("a == b and c ==\n\nend")).toEqual([]);
 });
 
 describe("P3: actions that write the table again keep the cells beyond the header's columns", () => {
@@ -939,7 +983,7 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(new Set(LIVE_EDITOR_COMMANDS).size).toBe(LIVE_EDITOR_COMMANDS.length);
 		// The keys it falls back on are keys of its own commands, each with a name this editor can be given.
 		expect(Object.values(LIVE_KEYS_AS_THEY_CAME).filter((id) => !LIVE_COMMANDS[id])).toEqual([]);
-		expect(liveKeyBindings(LIVE_KEYS_AS_THEY_CAME).length).toBe(Object.keys(LIVE_KEYS_AS_THEY_CAME).length);
+		expect(liveKeyBindings(LIVE_KEYS_AS_THEY_CAME).filter((binding) => binding.scope !== "box").length).toBe(Object.keys(LIVE_KEYS_AS_THEY_CAME).length);
 	});
 
 	test("a key of the list is a key here, by this editor's name for it; two presses and unknown commands are not", async () => {
@@ -954,14 +998,27 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 			"ctrl+alt+u": "editor.action.transformToUppercase",
 			"ctrl+é": "editor.action.joinLines",
 		});
-		expect(bindings.map((binding) => binding.key)).toEqual(["Ctrl-Shift-d", "Ctrl-Shift-[", "Alt-Shift-ArrowUp", "F3", "Cmd-Shift-d"]);
+		expect(bindings.filter((binding) => binding.scope !== "box").map((binding) => binding.key)).toEqual(["Ctrl-Shift-d", "Ctrl-Shift-[", "Alt-Shift-ArrowUp", "F3", "Cmd-Shift-d"]);
 		expect(bindings.every((binding) => binding.preventDefault === true && typeof binding.run === "function")).toBe(true);
 		expect(bindings[0]!.run).toBe(LIVE_COMMANDS["editor.action.duplicateSelection"]);
 		// In the find box the finding ones work too: Ctrl+H there opens the second half, and no key of the text's reaches it.
 		expect(bindings.filter((binding) => binding.scope?.includes("search-panel")).map((binding) => binding.key)).toEqual(["F3"]);
-		const inTheBox = liveKeyBindings(LIVE_KEYS_AS_THEY_CAME).filter((binding) => binding.scope === "editor search-panel");
-		expect(inTheBox.map((binding) => binding.key).sort()).toEqual(["Ctrl-f", "Ctrl-h", "F3", "Shift-F3"]);
+		// And in the box of a table's cell or of a callout, where a find ends and the next one begins. More words like the
+		// one the caret is in are chosen from there as well.
+		const finding = ["Ctrl-f", "Ctrl-h", "F3", "Shift-F3"];
+		for (const [scope, keys] of [["editor search-panel", finding], ["box", ["Alt-F3", "Ctrl-d", ...finding]]] as const) {
+			const inTheBox = liveKeyBindings(LIVE_KEYS_AS_THEY_CAME).filter((binding) => binding.scope === scope);
+			expect(inTheBox.map((binding) => binding.key).sort()).toEqual([...keys]);
+		}
 		expect(liveKeyBindings({})).toEqual([]);
+	});
+
+	test("what is chosen is looked for as it stands, also two lines and a path with a letter t behind its backslash", async () => {
+		const { cmSearchTop } = await import("../src/view/editor/cmKeymap");
+		const facet = headless(liveState("- one\n- two C:\\temp", EditorSelection.single(2, 11), [cmSearchTop])) as any;
+		Object.assign(facet, { root: { activeElement: null } });
+		openSearchPanel(facet);
+		expect(getSearchQuery(facet.state)).toMatchObject({ search: "one\n- two", literal: true });
 	});
 
 	test("the keys run their commands in a document", () => {
@@ -997,17 +1054,155 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		const keymap = source("src/view/editor/cmKeymap.ts");
 		const own = keymap.slice(keymap.indexOf("const markdownBindings: KeyBinding[] = ["), keymap.indexOf("export const LIVE_COMMANDS"));
 		const written = [...own.matchAll(/\{ (?:key|mac): "([^"]+)"/g)].map((match) => match[1]);
-		expect(written).toEqual(["Ctrl-Cmd-ArrowUp", "Ctrl-Cmd-ArrowDown", "Ctrl-Cmd-g", "ArrowDown", "ArrowUp", "Shift-Enter", "Enter", "Tab", "Shift-Tab", "Backspace", "Mod-z", "Mod-y", "Mod-Shift-z"]);
+		expect(written).toEqual(["Ctrl-Cmd-ArrowUp", "Ctrl-Cmd-ArrowDown", "Ctrl-Cmd-g", "ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft", "Shift-Enter", "Enter", "Tab", "Shift-Tab", "Backspace", "Mod-z", "Mod-y", "Mod-Shift-z"]);
 		// Markdown's commands have no key of their own in the code editor either.
 		const source_mode = source("src/view/editor/markdownKeys.ts");
 		expect(source_mode).not.toMatch(/KeyCode\.Key[BIKXHC]\b/);
+	});
+
+	/** Enter in the Source view: what it leaves in the text, and the cursor, both as if lines ended in \n. */
+	/** The Source view's own editor, with the cursor at a place of the document, and what is done there: Enter, or letters. */
+	const inSource = (doc: string, at: number | readonly (readonly [number, number])[], eol: string, keys = "", command = "") => {
+		let text = doc.replaceAll("\n", eol);
+		const offsetAt = (p: { lineNumber: number; column: number }) => text.split(eol).slice(0, p.lineNumber - 1).reduce((sum, line) => sum + line.length + eol.length, 0) + p.column - 1;
+		const positionAt = (offset: number) => ({ lineNumber: text.slice(0, offset).split(eol).length, column: offset - text.slice(0, offset).lastIndexOf("\n") });
+		const place = (offset: number) => positionAt(doc.slice(0, offset).replaceAll("\n", eol).length);
+		/** The first one is the one that was there first. */
+		let cursors = (typeof at === "number" ? [[at, at] as const] : at).map(([from, to]) => ({ from: place(from), to: place(to) }));
+		let cursor = cursors[0]!.to;
+		const put = (from: number, to: number, words: string) => void (text = text.slice(0, from) + words.replace(/\r?\n/g, eol) + text.slice(to));
+		const selection = ({ from, to } = { from: cursor, to: cursor }) => ({ isEmpty: () => offsetAt(from) === offsetAt(to), getPosition: () => to, getStartPosition: () => from, getEndPosition: () => to, startLineNumber: from.lineNumber, endLineNumber: to.lineNumber, endColumn: to.column });
+		const actions: any[] = [];
+		const hearing: ((typed: string) => void)[] = [];
+		const editor: any = {
+			addAction: (action: any) => (actions.push(action), { dispose() {} }),
+			onDidType: (hear: (typed: string) => void) => (hearing.push(hear), { dispose() {} }),
+			getModel: () => ({ uri: { scheme: "untitled" }, getLineContent: (n: number) => text.split(eol)[n - 1]!, getLanguageId: () => "markdown", getValue: () => text, getEOL: () => eol, getOffsetAt: offsetAt, getPositionAt: positionAt }),
+			getSelections: () => cursors.map(selection),
+			getSelection: () => selection(cursors[0]),
+			getPosition: () => cursor,
+			setSelections: (all: any[]) => {
+				cursors = all.map((to) => ({ from: { lineNumber: to.selectionStartLineNumber, column: to.selectionStartColumn }, to: { lineNumber: to.positionLineNumber, column: to.positionColumn } }));
+				cursor = cursors[0]!.to;
+			},
+			// All of them are said of the text as it was.
+			executeEdits: (_source: string, edits: any[]) => edits.toSorted((a, b) => b.range.startLineNumber - a.range.startLineNumber || b.range.startColumn - a.range.startColumn).forEach(({ range, text: words }) => put(offsetAt({ lineNumber: range.startLineNumber, column: range.startColumn }), offsetAt({ lineNumber: range.endLineNumber, column: range.endColumn }), words)),
+			trigger: (_source: string, _what: string, { text: words }: { text: string }) => {
+				const from = offsetAt(cursor);
+				put(from, from, words);
+				cursor = positionAt(from + eol.length);
+			},
+			pushUndoStop() {},
+			revealPosition() {},
+			focus() {},
+		};
+		continueLists(editor);
+		for (const key of keys) {
+			const from = offsetAt(cursor);
+			put(from, from, key);
+			cursor = positionAt(from + 1);
+			for (const hear of hearing) hear(key);
+		}
+		if (command) runMonacoMarkdownAction(editor, command);
+		else if (!keys) actions.find((action) => action.id === "app.markdown-enter").run();
+		const offset = (of: { lineNumber: number; column: number }) => text.slice(0, offsetAt(of)).replaceAll(eol, "\n").length;
+		return { text: text.replaceAll(eol, "\n"), at: offset(cursor), all: cursors.map(({ from, to }) => [offset(from), offset(to)]) };
+	};
+
+	test("with several cursors Enter goes on with each list and quote, and marks are put around each word, in both views", () => {
+		const both = (doc: string, places: [number, number][], command = "") => {
+			const view = headless(EditorState.create({ doc, selection: EditorSelection.create(places.map(([from, to]) => EditorSelection.range(from, to)), 1), extensions: [EditorState.allowMultipleSelections.of(true), markdown({ base: markdownLanguage })] }));
+			expect((command === "md-bold" ? cmToggleBold : command ? cmInsertLink : cmSmartEnter)(view)).toBe(true);
+			const { ranges, main } = view.state.selection;
+			const now = { text: text(view), all: [main, ...ranges.filter((each) => each !== main)].map(({ from, to }) => [from, to]) };
+			// The one that was there first is the first one of the Source view.
+			for (const eol of ["\n", "\r\n"]) expect(inSource(doc, [places[1]!, places[0]!, ...places.slice(2)], eol, "", command)).toMatchObject(now);
+			return now;
+		};
+		const doc = "- one\n- [x] two\n\n> said\n\n  plain here\n- \nend";
+		const after = (words: string) => doc.indexOf(words) + words.length;
+		expect(both(doc, [after("one"), after("two"), after("said"), after("plain"), after("here\n- ")].map((at) => [at, at] as [number, number]))).toEqual({
+			text: "- one\n- \n- [x] two\n- [ ] \n\n> said\n> \n\n  plain\n   here\n\nend",
+			all: [[25, 25], [8, 8], [36, 36], [48, 48], [54, 54]],
+		});
+		const words = "due one\ndue two and overdue\n";
+		expect(both(words, [[0, 3], [8, 11], [16, 19]], "md-bold")).toEqual({ text: "**due** one\n**due** two **and** overdue\n", all: [[14, 17], [2, 5], [26, 29]] });
+		// Two cursors in one word make it bold once, and both stay where they were in it.
+		expect(both(words, [[1, 1], [2, 2]], "md-bold")).toEqual({ text: "**due** one\ndue two and overdue\n", all: [[4, 4], [3, 3]] });
+		// The second press takes from all what the first one gave, and a cursor goes out of the pair without a change.
+		const bold = both(words, [[0, 3], [8, 11]], "md-bold");
+		expect(both(bold.text, [[2, 5], [14, 17]], "md-bold")).toEqual({ text: words, all: [[8, 11], [0, 3]] });
+		expect(both(bold.text, [[5, 5], [17, 17]], "md-bold")).toEqual({ text: bold.text, all: [[19, 19], [7, 7]] });
+		expect(both(words, [[0, 3], [8, 11]], "md-link")).toEqual({ text: "[due]() one\n[due]() two and overdue\n", all: [[18, 18], [6, 6]] });
+		// Two cursors that ask for the same change: a quote's line without words is given up once. And one cursor in the blanks
+		// that the other one's Enter takes makes no line of its own. The Source view refuses two edits of the same place.
+		for (const [at, now] of [[["> one\n>   \nend", 8, 9], "> one\n\nend"], [["- one   two\nend", 5, 7], "- one\n- two\nend"]] as [[string, number, number], string][]) {
+			for (const eol of ["\n", "\r\n"]) expect(inSource(at[0], [[at[2], at[2]], [at[1], at[1]]], eol).text).toBe(now);
+			const view = headless(EditorState.create({ doc: at[0], selection: EditorSelection.create([EditorSelection.cursor(at[1]), EditorSelection.cursor(at[2])]), extensions: [EditorState.allowMultipleSelections.of(true), markdown({ base: markdownLanguage })] }));
+			expect([cmSmartEnter(view), text(view)]).toEqual([true, now]);
+		}
+		// A task of every line that has one of them.
+		for (const eol of ["\n", "\r\n"]) expect(inSource("one\ntwo\nthree", [[1, 1], [9, 9]], eol, "", "md-checkbox").text).toBe("- [ ] one\ntwo\n- [ ] three");
+	});
+
+	test("Enter in a numbered list numbers the items below again, for each cursor and in both views", () => {
+		/** `|` stands for a cursor. */
+		const enter = (marked: string) => {
+			const parts = marked.split("|");
+			const doc = parts.join("");
+			const places = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("").length).map((at) => [at, at] as const);
+			const shown = (words: string, all: readonly number[]) => [...all].sort((x, y) => y - x).reduce((now, at) => `${now.slice(0, at)}|${now.slice(at)}`, words);
+			const view = headless(EditorState.create({ doc, selection: EditorSelection.create(places.map(([at]) => EditorSelection.cursor(at))), extensions: [EditorState.allowMultipleSelections.of(true), markdown({ base: markdownLanguage })] }));
+			expect(cmSmartEnter(view)).toBe(true);
+			const now = shown(text(view), view.state.selection.ranges.map(({ head }) => head));
+			for (const eol of ["\n", "\r\n"]) {
+				const source = inSource(doc, places, eol);
+				expect(shown(source.text, source.all.map(([at]) => at!))).toBe(now);
+			}
+			return now;
+		};
+		for (const [before, after] of [
+			["1. one|\n2. two\n3. three\n\nend", "1. one\n2. |\n3. two\n4. three\n\nend"],
+			["1. on|e\n2. two", "1. on\n2. |e\n3. two"],
+			["> 1) one|\n> 2) two\n\n1) other", "> 1) one\n> 2) |\n> 3) two\n\n1) other"],
+			// What stands under an item, a lazy line, code and empty lines do not end the list.
+			["1. one|\n   more\n2. two\nlazy\n\n   - kid\n     5. five\n\n3. three\n   ```\n   4. code\n   ```\n4. four\n\nend", "1. one\n2. |\n   more\n3. two\nlazy\n\n   - kid\n     5. five\n\n4. three\n   ```\n   4. code\n   ```\n5. four\n\nend"],
+			// A list of its own, or one whose numbers go another way, is left as it is.
+			["1. one|\n1. two\n1. three", "1. one\n2. |\n1. two\n1. three"],
+			["1. one|\n2. two\n7. seven\n8. eight", "1. one\n2. |\n3. two\n7. seven\n8. eight"],
+			["1. one|\n2) two", "1. one\n2. |\n2) two"],
+			["1. one|\n\nwords\n\n2. two", "1. one\n2. |\n\nwords\n\n2. two"],
+			["1. one|\n## Head\n2. two", "1. one\n2. |\n## Head\n2. two"],
+			["1. one\n   1. in|\n   2. ner\n2. two", "1. one\n   1. in\n   2. |\n   3. ner\n2. two"],
+			// Under a longer number what belongs to it goes in as far.
+			["8. eight|\n9. nine\n   - kid\n     deep\n10. ten\n    - kid", "8. eight\n9. |\n10. nine\n    - kid\n      deep\n11. ten\n    - kid"],
+			// And what stood under the item itself is under the one that comes in behind it.
+			["9. nine|\n   - kid\n     deep\n10. ten", "9. nine\n10. |\n    - kid\n      deep\n11. ten"],
+			["9. nine\n10. |\n    - kid", "9. nine\n|\n    - kid"],
+			// Numbers of one length keep it.
+			["01. one|\n02. two", "01. one\n02. |\n03. two"],
+			["09. nine|\n10. ten", "09. nine\n10. |\n11. ten"],
+			["1. one\n01. two|", "1. one\n01. two\n02. |"],
+			// An empty item ends the list, and Enter twice leaves the numbers as they were.
+			["1. one\n2. |\n3. two\n4. three", "1. one\n|\n2. two\n3. three"],
+			// Several cursors, also two in one item, and in a list and the one within it.
+			["1. one|\n2. two|\n3. three\n\n- a|", "1. one\n2. |\n3. two\n4. |\n5. three\n\n- a\n- |"],
+			["1. o|n|e\n2. two", "1. o\n2. |n\n3. |e\n4. two"],
+			["1. one|\n   1. in|\n   2. ner\n2. two", "1. one\n2. |\n   1. in\n   2. |\n   3. ner\n3. two"],
+			["9. nine|\n10. ten|\n11. more", "9. nine\n10. |\n11. ten\n12. |\n13. more"],
+		] as const)
+			expect(enter(before)).toBe(after);
 	});
 
 	test("Enter after a fence that nothing closes opens a line in it and closes it under that, as Obsidian does", () => {
 		const enter = (doc: string, at = doc.length) => {
 			const view = headless(EditorState.create({ doc, selection: EditorSelection.cursor(at), extensions: [markdown({ base: markdownLanguage })] }));
 			const done = cmSmartEnter(view);
-			return { done, text: view.state.doc.toString(), at: view.state.selection.main.head };
+			const text = view.state.doc.toString();
+			// The Source view does the same with it, also where the file's lines end as Windows ends them.
+			const plain = `${doc.slice(0, at)}\n${doc.slice(at)}`;
+			for (const eol of ["\n", "\r\n"]) expect(inSource(doc, at, eol)).toMatchObject(done ? { text, at: view.state.selection.main.head } : { text: plain, at: at + 1 });
+			return { done, text, at: view.state.selection.main.head };
 		};
 		expect(enter("# A\n\n```ssl")).toEqual({ done: true, text: "# A\n\n```ssl\n\n```", at: 12 });
 		// In a quote, the quote goes on; in the middle of a document, before an empty line, too.
@@ -1015,7 +1210,55 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(enter("```sql\n\nText after.", 6).text).toBe("```sql\n\n```\n\nText after.");
 		// Not where a line of text follows: a block put round lines already written is closed by hand.
 		expect(enter("```\nx := 1;", 3).text).toBe("```\nx := 1;");
+		// After an item's mark the code stands under it, also where an item follows, and in code that is closed already.
+		expect(enter("1. ```ssl")).toEqual({ done: true, text: "1. ```ssl\n   \n   ```", at: 13 });
+		expect(enter("- ```ssl\n- next", 8).text).toBe("- ```ssl\n  \n- next");
+		expect(enter("1. ```ssl\n   x := 1;\n   ```", 9)).toEqual({ done: true, text: "1. ```ssl\n   \n   x := 1;\n   ```", at: 13 });
+		// In a quote each line of the code begins as the code does, under its item, and an empty one does not end the quote.
+		expect(enter("> 1. ```ssl")).toEqual({ done: true, text: "> 1. ```ssl\n>    \n>    ```", at: 17 });
+		expect(enter("> 1. ```ssl\n>    x := 1;\n>    ```", 24)).toEqual({ done: true, text: "> 1. ```ssl\n>    x := 1;\n>    \n>    ```", at: 30 });
+		expect(enter("> ```ssl\n>   x := 1;\n> ```", 20)).toEqual({ done: true, text: "> ```ssl\n>   x := 1;\n>   \n> ```", at: 25 });
+		expect(enter("> ```ssl\n> \n> ```", 11).text).toBe("> ```ssl\n> \n> \n> ```");
+		// Before the first letter of the code, and before the quote's own mark, the whole of it goes down, and no mark into it.
+		for (const at of [9, 10, 11]) expect([at, enter("> ```ssl\n> x := 1;\n> ```", at)]).toEqual([at, { done: true, text: "> ```ssl\n> \n> x := 1;\n> ```", at: 14 }]);
+		expect(enter("> 1. ```ssl\n>    x := 1;\n>    ```", 17)).toEqual({ done: true, text: "> 1. ```ssl\n>    \n>    x := 1;\n>    ```", at: 23 });
+		expect(enter("> ```\n>x\n> ```", 7).text).toBe("> ```\n>\n> x\n> ```");
+		// A list goes on, and so does a quote. An empty item or line of it ends it, and a line's end is no more than that.
+		expect(enter("- one")).toEqual({ done: true, text: "- one\n- ", at: 8 });
+		expect(enter("> words here", 7).text).toBe("> words\n> here");
+		expect(enter("> a\n> ")).toEqual({ done: true, text: "> a\n", at: 4 });
+		expect(enter("\nplain", 0)).toEqual({ done: false, text: "\nplain", at: 0 });
 		// Nor at a fence that closes one.
 		expect(enter("```\nx\n```").text).toBe("```\nx\n```");
+	});
+
+	test("the marks that close a block, typed by hand, take the place of those that Enter had put below", async () => {
+		const { EditorView } = await import("@codemirror/view");
+		/** What is typed at the bar, one letter after the other, in the live text and in the Source view. */
+		const typed = (marked: string, letters: string) => {
+			const [doc, at] = [marked.replace("|", ""), marked.indexOf("|")];
+			let state = EditorState.create({ doc, selection: EditorSelection.cursor(at), extensions: [markdown({ base: markdownLanguage }), cmClosingMarks] });
+			for (const letter of letters) {
+				const view: any = { get state() { return state; }, dispatch: (...specs: any[]) => void (state = state.update(...specs).state) };
+				const { head } = state.selection.main;
+				if (!state.facet(EditorView.inputHandler).some((hear) => hear(view, head, head, letter, () => null as any))) view.dispatch(state.replaceSelection(letter));
+			}
+			const live = { text: state.doc.toString(), at: state.selection.main.head };
+			for (const eol of ["\n", "\r\n"]) expect(inSource(doc, at, eol, letters)).toMatchObject(live);
+			return `${live.text.slice(0, live.at)}|${live.text.slice(live.at)}`;
+		};
+		expect(typed("```ssl\nx := 1;\n|\n```\n\nafter", "```")).toBe("```ssl\nx := 1;\n```|\n\nafter");
+		expect(typed("~~~\nx\n|\n~~~", "~~~")).toBe("~~~\nx\n~~~|");
+		expect(typed("> ```ssl\n> x := 1;\n> |\n> ```\n\nafter", "```")).toBe("> ```ssl\n> x := 1;\n> ```|\n\nafter");
+		expect(typed("1. ```ssl\n   x := 1;\n   |\n   ```", "```")).toBe("1. ```ssl\n   x := 1;\n   ```|");
+		// Not those of another block, nor marks that are part of the code, nor where something stands behind the cursor.
+		expect(typed("```ssl\nx := 1;\n|\n```js\ny\n```", "```")).toBe("```ssl\nx := 1;\n```|\n```js\ny\n```");
+		expect(typed("```md\n|\n~~~\n```", "~~~")).toBe("```md\n~~~|\n~~~\n```");
+		expect(typed("```ssl\nx\n| y\n```", "```")).toBe("```ssl\nx\n```| y\n```");
+		// Also where something else in the document is still open.
+		expect(typed("```ssl\nx\n|\n```\n\nafter\n\n~~~\nz", "```")).toBe("```ssl\nx\n```|\n\nafter\n\n~~~\nz");
+		// A new block above one that is there keeps that one whole.
+		expect(typed("```ssl\nx\n|\n```\ny\n```", "```")).toBe("```ssl\nx\n```|\n```\ny\n```");
+		expect(typed("|\n```\nx\n```", "```")).toBe("```|\n```\nx\n```");
 	});
 });

@@ -74,6 +74,8 @@
 .table-find-btn:disabled {
 	opacity: 0.45;
 	cursor: default;
+	/* A press on it is one on the bar, which leaves the keyboard where it is: the browser puts it on nothing. */
+	pointer-events: none;
 }
 .table-find-toggle {
 	min-height: 0;
@@ -105,6 +107,7 @@
 .table-find-icon-btn:disabled {
 	opacity: 0.4;
 	cursor: default;
+	pointer-events: none;
 }
 .table-find-close {
 	position: absolute;
@@ -142,6 +145,12 @@
 	min-width: 90px;
 	max-width: 210px;
 	width: auto;
+	/* A line longer than the box scrolls with the cursor, as in a box of one line. */
+	white-space: pre;
+	overflow: auto;
+	scrollbar-width: none;
+	resize: none;
+	line-height: 1.4;
 }
 /* What to put there stands under what to find: as far in as the button that opens it is wide. */
 .cm-find-second {

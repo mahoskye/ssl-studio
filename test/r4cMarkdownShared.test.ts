@@ -31,7 +31,6 @@ import {
 	smartListBackspace,
 	smartListIndent,
 	toggleCheckboxLine,
-	toggleInlineWrap,
 	upsertTocBlock,
 	withImageWidth,
 } from "../src/shared/markdownEdit";
@@ -43,9 +42,7 @@ import {
 	splitTableRow,
 } from "../src/shared/markdownTables";
 import { isInside, relativeTo } from "../src/shared/paths";
-
-const applyEdit = (text: string, edit: ReturnType<typeof toggleInlineWrap>) =>
-	text.slice(0, edit.changeFrom) + edit.insert + text.slice(edit.changeTo);
+import { toggled } from "./toggled";
 
 describe("Round 4C — paths.ts containment & traversal hardening", () => {
 	test("isInside collapses . and .. segments so path traversal returns false", () => {
@@ -423,14 +420,14 @@ describe("Round 4C — listIndent.ts & markdownEdit.ts ReDoS, checkboxes, headin
 		expect(res.text).toContain("# Guide\n\n<!-- toc -->\n\n- [Setup](#setup)\n- [Usage](#usage)\n\n<!-- /toc -->");
 	});
 
-	test("toggleInlineWrap unwraps ***word*** with * cleanly and never corrupts **a** and **b**", () => {
-		expect(applyEdit("***word***", toggleInlineWrap("***word***", 0, 10, "*"))).toBe("**word**");
-		expect(applyEdit("***word***", toggleInlineWrap("***word***", 3, 7, "*"))).toBe("**word**");
-		expect(applyEdit("**word**", toggleInlineWrap("**word**", 0, 8, "*"))).toBe("***word***");
+	test("italic comes off ***word*** with * cleanly and never corrupts **a** and **b**", () => {
+		expect(toggled("***word***", 0, 10, "*").text).toBe("**word**");
+		expect(toggled("***word***", 3, 7, "*").text).toBe("**word**");
+		expect(toggled("**word**", 0, 8, "*").text).toBe("***word***");
 
-		const multiOuter = applyEdit("**a** and **b**", toggleInlineWrap("**a** and **b**", 0, 15, "**"));
+		const multiOuter = toggled("**a** and **b**", 0, 15, "**").text;
 		expect(multiOuter).not.toBe("a** and **b");
-		const multiInner = applyEdit("**a** and **b**", toggleInlineWrap("**a** and **b**", 2, 13, "**"));
+		const multiInner = toggled("**a** and **b**", 2, 13, "**").text;
 		expect(multiInner).not.toBe("a** and **b");
 	});
 

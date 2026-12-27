@@ -113,15 +113,9 @@ describe("Debugger & Data Source Runner UI — 27-theme WCAG AA contrast & wirin
 		expect(marksSrc).toContain("e.event.ctrlKey");
 		expect(marksSrc).toContain("e.isUndoing || e.isRedoing");
 		expect(marksSrc).toContain("escapeMonacoMarkdown(");
-		expect(marksSrc).toContain("if (diverged && redrawIfDiverged)");
-		expect(marksSrc).toContain("hadFullBufferReplace");
-		expect(marksSrc).toContain("const sameModel = editor.getModel() === model;");
-		expect(marksSrc).toContain("actualLine ?? trackedLines[i]");
-		expect(marksSrc).toContain("editor.getModel() !== model");
 		// Solid 2.0.3: clone reactive store proxies inside compute so effectFn never triggers STRICT_READ_UNTRACKED.
-		expect(marksSrc).toContain("breakpointsForPath(path).map((b) => ({ ...b }))");
-		expect(marksSrc).toContain("const execFrame = frame ? { ...frame } : null;");
-		expect(marksSrc).toContain("!doc || doc.model !== model");
+		expect(marksSrc).toContain("debug.breakpoints.map((bp) => ({ ...bp }))");
+		expect(marksSrc).toContain("execFrame: frame ? { ...frame } : null");
 		expect(marksSrc).toContain("snapshot(debug).breakpoints.find((b) => canonical(b.path) === canonPath && b.line === line)");
 		expect(marksSrc).toContain("registerDebugMarksFlusher(flushActiveDebugMarks);");
 
@@ -217,7 +211,7 @@ describe("Debugger & Data Source Runner UI — 27-theme WCAG AA contrast & wirin
 
 		const styleSrc = repoRead("src/view/style.css");
 		expect(styleSrc).toContain("container: debug-panel / inline-size;");
-		expect(styleSrc).toContain("@container debug-panel (max-width: 240px)");
+		expect(styleSrc).toContain("@container debug-panel (max-width: 18.5em)");
 		expect(styleSrc).toContain(".debug-param-name,\n.debug-param-type,\n.debug-param-val {\n\twidth: 100%;");
 		expect(styleSrc).toContain(".debug-stack-row.active .debug-stack-loc");
 		expect(styleSrc).toContain(".debug-diff-ins td.debug-grid-rn");

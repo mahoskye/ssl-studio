@@ -5,7 +5,7 @@
 **Decided by:** the agent, in a working day (delegated by the user's request to
 mend what the day turns up).
 
-Changes one point of [ADR 0020](0020-one-column-of-icons-and-panels-that-move.md): where the layout
+Changes one point of [ADR 0020](0020-the-shell-does-what-vs-code-does-and-stays-its-own.md): where the layout
 is kept.
 
 ## Context

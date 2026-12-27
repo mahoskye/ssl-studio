@@ -18,7 +18,7 @@ import { osWords, shownPath } from "../src/shared/osWords";
 import { plainFileError } from "../src/shared/paths";
 import { menuEntriesFor, OPEN_IN_TERMINAL } from "../src/view/panels/explorerMenu";
 import { sanitizeTerminalEnv } from "../src/shared/terminal";
-import { altForTheMenuBar, isBrowserKey, keepBrowserKeysOut, noSelectingTheWindow } from "../src/view/browserKeys";
+import { altForTheMenuBar, isBrowserKey, keepBrowserKeysOut, noSelectingTheWindow, oneAnswerToAKey } from "../src/view/browserKeys";
 import { removeFolder } from "./removeFolder";
 import { access, giveAccess, windows } from "./machine";
 
@@ -147,6 +147,78 @@ describe("keys that are the browser's stay out of the desktop app", () => {
 	test("keys that write and edit are the text's", () => {
 		for (const key of ["a", "c", "v", "x", "y", "z"]) expect(isBrowserKey({ key, ctrlKey: true, altKey: false, shiftKey: false, metaKey: false })).toBe(false);
 		for (const key of ["j", "Tab", "Enter", "Backspace", "ArrowLeft"]) expect(isBrowserKey({ key, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false })).toBe(false);
+	});
+});
+
+describe("an accent that has a key of its own, on Windows", () => {
+	/**
+	 * A window with a table's cell in it, as WebView2 has it: the accent waits for the next key that writes, which comes with
+	 * two characters, and of a key that the app has handled only the first is left out. `app` is what the app does.
+	 */
+	const cell = (app: (e: KeyboardEvent, on: { text: string }) => void, accents = true, field = "input, textarea") => {
+		class Key extends Event {
+			constructor(type: string, init: object) {
+				super(type, { cancelable: true });
+				for (const [name, value] of Object.entries(init)) Object.defineProperty(this, name, { value });
+			}
+		}
+		const on = Object.assign(new EventTarget(), { text: "", keys: [] as string[], closest: (what: string) => (what.startsWith(field) ? {} : null) });
+		const stop = oneAnswerToAKey(on as any, accents);
+		on.addEventListener("keydown", (e) => (on.keys.push((e as KeyboardEvent).key), app(e as KeyboardEvent, on)));
+		let waiting = "";
+		const press = (key: string, more: object = {}) => {
+			const own = ({ Enter: "\n", Tab: "\t", Escape: "\x1b" } as Record<string, string>)[key] ?? ([...key].length === 1 ? key : "");
+			const init = { key: key === "´" ? "Dead" : key, code: key, ctrlKey: false, altKey: false, metaKey: false, shiftKey: false, ...more };
+			const before = (globalThis as any).KeyboardEvent;
+			(globalThis as any).KeyboardEvent = Key;
+			try {
+				let left = on.dispatchEvent(new Key("keydown", init));
+				if (key === "´") return void (waiting = key);
+				if (!own) return;
+				for (const sign of waiting + own) {
+					if (left && on.dispatchEvent(new Key("keypress", { key: { "\n": "Enter", "\t": "Tab", "\x1b": "Escape" }[sign] ?? sign }))) on.text += sign;
+					left = true;
+				}
+				waiting = "";
+			} finally {
+				(globalThis as any).KeyboardEvent = before;
+			}
+		};
+		return { on, press, stop };
+	};
+	/** What a cell does: Tab and Enter go to the next one, whose words are chosen. */
+	const goesOn = (e: KeyboardEvent, on: { text: string }) => {
+		if (e.key === "Tab" || e.key === "Enter") e.preventDefault(), (on.text += "|");
+	};
+
+	test("Tab after it writes nothing into the next cell, also when arrows came between, and Enter comes after the accent", () => {
+		const { on, press, stop } = cell(goesOn);
+		press("´"), press("Tab");
+		expect(on.text).toBe("|");
+		press("´"), press("ArrowDown"), press("ArrowLeft"), press("Tab"), press("x");
+		expect(on.text).toBe("||x");
+		press("´"), press("Enter"), press("y");
+		expect(on.text).toBe("||x´|y");
+		// The app is told of each key once.
+		expect(on.keys).toEqual(["Dead", "Tab", "Dead", "ArrowDown", "ArrowLeft", "Tab", "x", "Dead", "Enter", "y"]);
+		// Let go of, the window is as it was: this is what came of it.
+		stop();
+		press("´"), press("Tab");
+		expect(on.text).toBe("||x´|y|\t");
+	});
+	test("a line that the app leaves to the field is made once, with the accent before it", () => {
+		const { on, press } = cell(() => {});
+		press("´"), press("Enter"), press("Enter"), press("´"), press("e");
+		expect(on.text).toBe("´\n\n´e");
+		expect(on.keys).toEqual(["Dead", "Enter", "Enter", "Dead", "e"]);
+	});
+	test("Enter with Ctrl, in a list, or where no accent waits is told at once", () => {
+		for (const [accents, field, more] of [[true, "input, textarea", { ctrlKey: true }], [true, ".row", {}], [false, "input, textarea", {}]] as const) {
+			const { on, press } = cell(goesOn, accents, field);
+			press("´"), press("Enter", more);
+			expect(on.text).toBe("|");
+			expect(on.keys).toEqual(["Dead", "Enter"]);
+		}
 	});
 });
 

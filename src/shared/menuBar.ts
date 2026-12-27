@@ -358,6 +358,11 @@ export const MENU_BAR: BarMenu[] = [
 	},
 ];
 
+/** The app's commands that work on the text in front, and on none that is out of sight. "Go to line" brings its file to the front itself. */
+export const ON_THE_TEXT: ReadonlySet<string> = new Set(
+	flattenBarEntries(MENU_BAR.flatMap((menu) => menu.entries)).flatMap((entry) => ("command" in entry && entry.needs === "text" && entry.command !== "go-to-line" ? [entry.command] : [])),
+);
+
 const WHY: Record<Needs, string> = {
 	folder: "Open a folder first",
 	file: "Open a file first",
@@ -751,6 +756,8 @@ export function shouldLetEditorHandleKey(info: {
 	) {
 		return true;
 	}
+	// In a cell of a document's table it adds a row.
+	if (info.inTable && info.inLiveMarkdown && info.id === "open-link" && info.pressed.some((k) => k === "ctrl+alt+enter" || k === "cmd+alt+enter")) return true;
 	const inTableGrid = info.inTableView ?? (info.inTable && !info.inLiveMarkdown);
 	if (
 		inTableGrid &&

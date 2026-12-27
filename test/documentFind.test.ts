@@ -39,7 +39,7 @@ class El {
 		return this.children.flatMap((el) => [el, ...el.all()]);
 	}
 	querySelectorAll() {
-		return this.all().filter((el) => el.tag === "input" || el.tag === "button");
+		return this.all().filter((el) => el.tag === "textarea" || el.tag === "button");
 	}
 }
 const page: { activeElement: El | null; createElement: (tag: string) => El } = { activeElement: null, createElement: (tag) => new El(tag) };
@@ -67,6 +67,7 @@ const open = () => {
 		for (const run of bar.listeners.keydown!) run({ key, target, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, preventDefault: () => (taken = true), ...more });
 		return taken;
 	};
+	view.panel = panel;
 	return { view, bar, at, press };
 };
 
@@ -105,6 +106,27 @@ describe("the find box of a document", () => {
 		expect(press("Tab", last, { shiftKey: true })).toBe(false);
 	});
 
+	test("once the last match is replaced with the mouse the keyboard is in the text, for Ctrl+Z to take it back", () => {
+		const { view, bar } = open();
+		const [one, all] = ["Replace", "Replace all"].map((name) => bar.all().find((el) => el.tag === "button" && el.textContent === name)!) as [El, El];
+		let went = 0;
+		view.focus = () => went++;
+		// What the box is told of a change, as the editor does it.
+		const { dispatch } = view;
+		const panel = view.panel;
+		view.dispatch = (...specs: any[]) => {
+			const { state: startState } = view;
+			const tr = view.state.update(...specs);
+			dispatch(...specs);
+			panel.update({ transactions: [tr], docChanged: tr.docChanged, selectionSet: Boolean(tr.selection), startState, state: view.state, changes: tr.changes });
+		};
+		const click = (button: El) => button.listeners.click!.forEach((run) => run({}));
+		click(one);
+		expect([went, one.disabled]).toEqual([0, false]);
+		click(all);
+		expect([went, all.disabled, view.state.doc.toString()]).toEqual([1, true, text.replaceAll("price", "cost")]);
+	});
+
 	test("what is typed is found at once, and the whole word is scrolled to, not its first letter", () => {
 		const { view, at } = open();
 		const shown: [number, number][] = [];
@@ -118,6 +140,17 @@ describe("the find box of a document", () => {
 		const from = text.indexOf("prices");
 		expect(shown).toEqual([[from, from + "prices".length]]);
 		expect(view.state.selection.main).toMatchObject({ from, to: from + "prices".length });
+	});
+
+	test("two lines pasted into the box are looked for as two lines, and the box shows them", () => {
+		const { view, at } = open();
+		view.state = EditorState.create({ doc: "- one\n- two\n- three", extensions: [search()] });
+		const box = at("search") as El & { rows: number };
+		expect([box.tag, box.rows]).toEqual(["textarea", 1]);
+		box.value = "one\n- two";
+		for (const run of box.listeners.input!) run({ target: box });
+		expect(box.rows).toBe(2);
+		expect(view.state.selection.main).toMatchObject({ from: 2, to: 11 });
 	});
 
 	test("Ctrl+Enter and Ctrl+Alt+Enter replace all", () => {

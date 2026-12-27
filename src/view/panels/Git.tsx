@@ -9,7 +9,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { branchBeside, canFetch, lastCommitProblem, remoteDue } from "../../shared/gitRemote";
-import { amendProblem, branchLabel, changeLetter, changeWord, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED, SETTLED_NOT_STAGED, stagedOf, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
+import { amendProblem, branchLabel, changeLetter, changeWord, chosenSaid, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED, SETTLED_NOT_STAGED, stagedOf, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch, ticketsOfBranch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
@@ -28,7 +28,7 @@ import { commitLanes } from "../../shared/commitLanes";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { appendNoteToTicket, staleCatalogSummary, ticketAtHand, updateCatalogs, updateManifest } from "../projectDocs";
-import { activePath, canonical, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, state, workspaceFolders, workspaceKey } from "../state";
+import { activePath, canonical, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, mention, mentionDone, notify, onWorkspaceFullReset, openFile, state, workspaceFolders, workspaceKey } from "../state";
 import {
 	buildGitFileTree,
 	buildRepoCommitDraft,
@@ -55,7 +55,7 @@ import { choose } from "../dialogs";
 import { chooseFromMenu } from "./RowMenu";
 import { rowPick } from "./rowPick";
 import { SectionSplitter } from "./SectionSplitter";
-import { IconButton, Row, Rows, type Point, type RowsApi } from "./Rows";
+import { IconButton, ReadOnlyLine, Row, Rows, type Point, type RowsApi } from "./Rows";
 
 const { show: SHOW, open: OPEN, stage: STAGE, unstage: UNSTAGE, stash: STASH, discard: DISCARD, trash: TRASH, copyPath: COPY_PATH, copyRelative: COPY_RELATIVE, copyName: COPY_NAME, showInExplorer: SHOW_EXPLORER } = GIT_ACTIONS;
 
@@ -215,7 +215,7 @@ export async function undoLastCommit(repoRoot: string): Promise<void> {
 		if (gitWorkspaceIdentity() !== wsId) return;
 		cancelAmend(repoRoot);
 		setMessageForRepo(repoRoot, (cur) => (cur.trim() ? cur : message));
-		notify(`Undid “${message.split("\n")[0]}”. Its changes are staged again.`);
+		mention(`Undid “${message.split("\n")[0]}”. Its changes are staged again.`);
 		typeMessageFor(repoRoot);
 	} catch (e: any) {
 		if (gitWorkspaceIdentity() !== wsId) return;
@@ -984,7 +984,7 @@ export function GitPanel() {
 		try {
 			const res = await backend.gitInit(root || undefined);
 			if (isStale()) return;
-			notify(res.message, res.ok ? "info" : "error");
+			mentionDone(res.ok, res.message);
 			await refreshGit();
 		} catch (e: any) {
 			if (isStale()) return;
@@ -1014,6 +1014,7 @@ export function GitPanel() {
 		else if (action === GIT_ACTIONS.incomingChanges) await showSide(file, "incoming");
 		else if (action === GIT_ACTIONS.acceptAllCurrent) await takeEverywhere(file.path, "current");
 		else if (action === GIT_ACTIONS.acceptAllIncoming) await takeEverywhere(file.path, "incoming");
+		else if (action === GIT_ACTIONS.acceptAllBoth) await takeEverywhere(file.path, "both");
 		else if (action === STASH) await runGitStashFiles([file.path], repoRoot || currentRepoRoot() || undefined);
 		else if (action === DISCARD || action === TRASH) await discard(file);
 		else if (action === COPY_PATH || action === COPY_RELATIVE || action === COPY_NAME) {
@@ -1574,13 +1575,13 @@ export function GitPanel() {
 					</Show>
 					<Show when={!props.staged && kind() !== "conflict" && !own()}>
 						<Show when={!rowRo() && !isPathReadOnly(props.file.path) && (kind() !== "untracked" || canTrashInHost())}>
-							<button type="button" tabindex={-1} title={many() > 1 ? `Discard the changes to ${many()} files…` : kind() === "untracked" ? `${OS.moveToBin}…` : "Discard changes…"} aria-label={`${kind() === "untracked" ? OS.moveToBin : "Discard the changes to"} ${name()}`} onClick={() => void (many() > 1 ? discardMany(chosen(), `${many()} chosen files`) : discard(props.file))}>
+							<button type="button" tabindex={-1} title={many() > 1 ? `Discard the changes to ${many()} files…` : kind() === "untracked" ? `${OS.moveToBin}…` : "Discard changes…"} aria-label={`${kind() === "untracked" && many() < 2 ? OS.moveToBin : "Discard the changes to"} ${chosenSaid(name(), many())}`} onClick={() => void (many() > 1 ? discardMany(chosen(), `${many()} chosen files`) : discard(props.file))}>
 								<Icon name="discard" />
 							</button>
 						</Show>
 					</Show>
 					<Show when={!rowRo() && !isPathReadOnly(props.file.path)}>
-						<button type="button" tabindex={-1} title={`${props.staged ? "Unstage" : "Stage"} ${many() > 1 ? `${many()} files` : "Changes"}`} aria-label={`${props.staged ? "Unstage" : "Stage"} ${name()}`} onClick={() => void (props.staged ? unstage(chosen(), rowRoot() || undefined) : many() > 1 ? stageAllFiles(chosen()) : stage([props.file]))}>
+						<button type="button" tabindex={-1} title={`${props.staged ? "Unstage" : "Stage"} ${many() > 1 ? `${many()} files` : "Changes"}`} aria-label={`${props.staged ? "Unstage" : "Stage"} ${chosenSaid(name(), many())}`} onClick={() => void (props.staged ? unstage(chosen(), rowRoot() || undefined) : many() > 1 ? stageAllFiles(chosen()) : stage([props.file]))}>
 							<Icon name={props.staged ? "remove" : "add"} />
 						</button>
 					</Show>
@@ -2103,10 +2104,7 @@ export function GitPanel() {
 							</Show>
 							<Show when={st()}>
 								<Show when={isRo()}>
-									<div class="panel-ro-banner git-repo-ro-banner" role="status">
-										<Icon name="lock" />
-										<span>Read-only folder — diffs, log, and blame remain viewable; staging, discarding, and commits are disabled.</span>
-									</div>
+									<ReadOnlyLine what="folder" off="Changes, the log and who wrote a line can be looked at. Staging, discarding and committing are off." />
 								</Show>
 								<Show when={isPrim()}>
 									<BranchMismatchBanner />
@@ -2374,10 +2372,7 @@ export function GitPanel() {
 				</section>
 			</Show>
 			<Show when={!multiRepo() && repoReadOnly()}>
-				<div class="panel-ro-banner" role="status">
-					<Icon name="lock" />
-					<span>Read-only folder — diffs, log, and blame remain viewable; staging, discarding, and commits are disabled.</span>
-				</div>
+				<ReadOnlyLine what="folder" off="Changes, the log and who wrote a line can be looked at. Staging, discarding and committing are off." />
 			</Show>
 			<Show when={gitFailure()}>
 				<p class="hint warn" role="alert">
@@ -2423,6 +2418,7 @@ export function GitPanel() {
 					<button
 						type="button"
 						class="git-branch-btn"
+						style={{ "--name-room": `calc(${Math.min(8, currentBranchText().length)}ch + 2.6em)` }}
 						disabled={repoReadOnly()}
 						title={
 							repoReadOnly()

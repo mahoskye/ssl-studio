@@ -109,4 +109,8 @@ export async function loadLanguageConfiguration() {
 	});
 }
 
+/** Hears what is typed in an editor, and nothing that comes into its text in another way. Its published type leaves this out. */
+export const onTyped = (editor: monaco.editor.IStandaloneCodeEditor, heard: (text: string) => void): monaco.IDisposable =>
+	(editor as unknown as { onDidType: (heard: (text: string) => void) => monaco.IDisposable }).onDidType(heard);
+
 export { monaco };

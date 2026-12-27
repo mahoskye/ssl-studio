@@ -82,6 +82,8 @@ export function report(folder: string): string {
 	out.push(`- ${slow.length} calls took over a second${slow.length ? `: ${slow.slice(0, 8).map((c) => `${c.method} ${seconds(c.ms)}`).join(", ")}` : ""}.`);
 	const stills = acts.filter((a) => a.what === "click" || a.what === "key").map((a) => a.still);
 	out.push(`- After a click or a key the page was still in ${middle(stills)} ms (middle); ${stills.filter((s) => s > 1000).length} took over a second.`);
+	const stood = acts.flatMap((a) => (a.stood ?? []).map((ms: number) => ({ ms, what: a.what }))).sort((a, b) => b.ms - a.ms);
+	out.push(`- ${stood.length} times the window answered nothing for 0.1 s or more${stood.length ? `: ${stood.slice(0, 8).map((s) => `${(s.ms / 1000).toFixed(2)} s at a ${s.what}`).join(", ")}` : ""}.`);
 	out.push("", "## The ledger", "");
 	for (const n of of("note").sort((a, b) => b.weight - a.weight || a.t - b.t)) out.push(`- **${n.weight} ${n.sort}** at ${minutes(n.t)}, ${n.goal}: ${n.text}`);
 	if (!of("note").length) out.push("Nothing was written down.");

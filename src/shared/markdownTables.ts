@@ -2,6 +2,7 @@
 // Zero DOM or editor dependencies — every operation is a deterministic transformation
 // of plain Markdown lines so every edit remains undoable plain text (ADR 0002).
 import { scanQuotePrefix } from "./codeTokens";
+import { alignLines, LINE_CAME, LINE_GONE } from "./lineDiff";
 
 export type TableAlign = "none" | "left" | "center" | "right";
 
@@ -395,11 +396,134 @@ export function parseTableRaw(raw: string): MarkdownTable | null {
 	return parseMarkdownTable(lines, 0);
 }
 
+/** Cells of a table that stand together, by their first and last row and column. */
+export type TableCellRange = {
+	minRow: number;
+	maxRow: number;
+	minCol: number;
+	maxCol: number;
+};
+
+/** Where a line is after a change, and whether it is there no more: then the place is that of what stands there now. */
+type Went = { place: number; gone: boolean };
+
+/**
+ * Tells of each line of `was` where it is in `now`: wherever it went, when it is still there word for word; else, as it
+ * was changed itself, at its place between those that were not.
+ */
+function whereLinesWent(was: readonly string[], now: readonly string[]): (at: number) => Went {
+	const steps = alignLines(was, now);
+	const stayed = new Map<number, number>();
+	let [i, j] = [0, 0];
+	for (const step of steps ?? []) {
+		if (step === LINE_GONE) i++;
+		else if (step === LINE_CAME) j++;
+		else stayed.set(i++, j++);
+	}
+	const taken = new Set(stayed.values());
+	return (at) => {
+		const same = stayed.get(at) ?? (!steps && now[at] === was[at] ? at : now.findIndex((line, place) => line === was[at] && !taken.has(place)));
+		if (same >= 0 || !steps) return { place: same >= 0 ? same : at, gone: false };
+		// The stretch of lines that differ, between the last that stayed before it and the first behind it.
+		let [before, behind] = [at - 1, at + 1];
+		while (before >= 0 && !stayed.has(before)) before--;
+		while (behind < was.length && !stayed.has(behind)) behind++;
+		const begins = before < 0 ? 0 : stayed.get(before)! + 1;
+		const ends = behind < was.length ? stayed.get(behind)! : now.length;
+		const place = begins + at - before - 1;
+		return { place: Math.min(place, Math.max(begins, ends - 1)), gone: place >= ends };
+	};
+}
+
+/**
+ * Where the rows and columns of a table went when it was changed from outside. Kept by its numbers, a cell was another one
+ * once a row had come in above it, and the next letters went into that. The columns are known by their heads, and the
+ * rows by what they say in the columns that both tables have.
+ */
+function whereCellsWent(was: MarkdownTable, now: MarkdownTable): { row: (row: number) => Went; col: (col: number) => Went } {
+	const [heads, headsNow] = [was.rows[0] ?? [], now.rows[0] ?? []];
+	const col = whereLinesWent(heads, headsNow);
+	const both = heads.flatMap((head, c) => (headsNow[col(c).place] === head ? [[c, col(c).place] as const] : []));
+	const lines = (table: MarkdownTable, side: 0 | 1) => table.rows.slice(1).map((cells) => both.map((pair) => cells[pair[side]] ?? "").join("\u0000"));
+	const body = whereLinesWent(lines(was, 0), lines(now, 1));
+	return {
+		col,
+		row: (row) => {
+			if (row === 0) return { place: 0, gone: false };
+			const went = body(row - 1);
+			return { place: went.place + 1, gone: went.gone };
+		},
+	};
+}
+
+/** The place of a cell of `was` in `now`, or null when its row or its column is there no more. */
+export function cellAfterChange(was: MarkdownTable, now: MarkdownTable, cell: { row: number; col: number }): { row: number; col: number } | null {
+	const went = whereCellsWent(was, now);
+	const [row, col] = [went.row(cell.row), went.col(cell.col)];
+	return row.gone || col.gone ? null : { row: row.place, col: col.place };
+}
+
+/**
+ * Where the cells are now that were marked, without those that are gone. Null when none is left, or when they stand in
+ * another order: others would be marked with them, and copied.
+ */
+export function rangeAfterChange(was: MarkdownTable, now: MarkdownTable, range: TableCellRange): TableCellRange | null {
+	const went = whereCellsWent(was, now);
+	const stretch = (first: number, last: number, where: (at: number) => Went) => {
+		const places: number[] = [];
+		for (let at = first; at <= last; at++) {
+			const { place, gone } = where(at);
+			if (gone) continue;
+			if (places.length && place <= places.at(-1)!) return null;
+			places.push(place);
+		}
+		return places.length ? ([places[0]!, places.at(-1)!] as const) : null;
+	};
+	const [rows, cols] = [stretch(range.minRow, range.maxRow, went.row), stretch(range.minCol, range.maxCol, went.col)];
+	return rows && cols && { minRow: rows[0], maxRow: rows[1], minCol: cols[0], maxCol: cols[1] };
+}
+
 /** Converts a raw GFM cell string into comfortable multi-line editor text (`<br>` → newline, `\|` → `|`). */
 export function cellValueForEdit(rawCell: string): string {
 	return rawCell
 		.replace(/<br\s*\/?>/gi, "\n")
 		.replace(/\\\|/g, "|");
+}
+
+/**
+ * The place in a cell's own text `raw` of each place in the box it is edited in (see `cellValueForEdit`): a line break
+ * is one there and `<br>` here, a bar `|` there and `\\|` here.
+ */
+function cellPlaces(raw: string): number[] {
+	const places: number[] = [];
+	const longer = /<br\s*\/?>|\\\|/iy;
+	for (let at = 0; at < raw.length; ) {
+		places.push(at);
+		longer.lastIndex = at;
+		at += longer.exec(raw)?.[0].length ?? 1;
+	}
+	places.push(raw.length);
+	return places;
+}
+
+/**
+ * What to choose in a cell's box so that `from` to `to` of the cell's own text is chosen: only the caret when the cell
+ * ends before `to`, and null when `from` is not in it.
+ */
+export function chosenInBox(raw: string, from: number, to: number): [number, number] | null {
+	if (from < 0 || from > raw.length) return null;
+	const places = cellPlaces(raw);
+	const inBox = (at: number) => places.findLastIndex((place) => place <= at);
+	return [inBox(from), inBox(to <= raw.length ? to : from)];
+}
+
+/** The other way: where `start` to `end` of a box that says `value` is in the cell's own text, once that is written. */
+export function chosenInCell(raw: string, value: string, start: number, end: number): [number, number] {
+	const places = cellPlaces(raw);
+	// A cell is written without the blanks before its words.
+	const lead = /^[ \t]*/.exec(value)![0].length;
+	const inText = (at: number) => places[Math.max(0, Math.min(places.length - 1, at - lead))]!;
+	return [inText(start), inText(end)];
 }
 
 /** Serializes edited cell text safely back into a single GFM table cell (newlines → `<br>`, every unescaped `|` → `\|`, including inside inline code per GFM §4.10). */
@@ -481,6 +605,17 @@ export function tableCellTextEdit(raw: string, table: MarkdownTable, row: number
 	if (!text && col === 0 && lineText[contentStart] !== "|") insert = "|";
 	else if (text.endsWith("\\") && lineText[cell.to] === "|") insert = `${text} `;
 	return { from: lineStart + cell.from, to: lineStart + cell.to, insert };
+}
+
+/** The edits that empty the cells of `range`, each in its own text of `raw` (see `tableCellTextEdit`), from the first on. */
+export function emptyCellsEdits(raw: string, table: MarkdownTable, range: TableCellRange): TableCellTextEdit[] {
+	const edits: TableCellTextEdit[] = [];
+	for (let row = range.minRow; row <= range.maxRow; row++)
+		for (let col = range.minCol; col <= range.maxCol; col++) {
+			const edit = tableCellTextEdit(raw, table, row, col, "");
+			if (edit) edits.push(edit);
+		}
+	return edits;
 }
 
 /** Lines the columns of the table up while keeping cursor in `(row, col)`. */
@@ -600,8 +735,11 @@ export function setTableAlignment(table: MarkdownTable, row: number, col: number
 export function sortTableByColumn(table: MarkdownTable, row: number, col: number, dir: "asc" | "desc"): TableEdit {
 	const next = cloneTable(table);
 	if (next.rows.length <= 2) return makeEdit(next, Math.max(0, row), col, false);
+	// The keyboard goes with its row.
+	let place = Math.max(0, row);
 	const strip = (s: string) => s.replace(/[`*_~[\]]/g, "").trim();
 	editRows(next, (rows) => {
+		const own = rows[place];
 		const body = rows.splice(1);
 		body.sort((a, b) => {
 			const av = strip(a.cells[col] ?? "");
@@ -610,8 +748,9 @@ export function sortTableByColumn(table: MarkdownTable, row: number, col: number
 			return dir === "asc" ? cmp : -cmp;
 		});
 		rows.push(...body);
+		if (own) place = rows.indexOf(own);
 	});
-	return makeEdit(next, Math.max(0, row), col, false);
+	return makeEdit(next, place, col, false);
 }
 
 /** Builds a clean starter GFM table with `cols` columns and `bodyRows` empty body rows. */

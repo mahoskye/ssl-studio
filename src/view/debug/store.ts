@@ -26,6 +26,7 @@ import {
 } from "../../shared/debugProtocol";
 import { isSqlLanguage } from "../../shared/format";
 import { isDataSourceName } from "../../shared/lexicalTokens";
+import { byName } from "../../shared/nameOrder";
 import { baseName, isInside, resolvePath } from "../../shared/paths";
 import type { Workspace } from "../../shared/protocol";
 import { backend, on } from "../backend";
@@ -545,7 +546,7 @@ async function sendBreakpointsForPath(path: string, list: DebugBreakpoint[]): Pr
 		if (myBpEpoch === bpEpoch && bpFileSeq.get(canonPath) === seq && Array.isArray(verified)) {
 			setDebug((s) => {
 				const others = s.breakpoints.filter((b) => canonical(b.path) !== canonPath);
-				s.breakpoints = [...others, ...verified].sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+				s.breakpoints = [...others, ...verified].sort((a, b) => byName(a.path, b.path) || a.line - b.line);
 			});
 		}
 	} catch (e: any) {
@@ -648,7 +649,7 @@ function startWorkspaceHydration(seq: number, canonRoot: string, rawRoot: string
 							}
 						}
 					}
-					s.breakpoints = merged.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+					s.breakpoints = merged.sort((a, b) => byName(a.path, b.path) || a.line - b.line);
 				} else {
 					s.breakpoints = safeBps;
 				}
@@ -1028,6 +1029,8 @@ function ensurePathChangeHooks() {
 	pathHooksInstalled = true;
 
 	pathChanges.renamed.add((rename) => {
+		// Lines that moved a moment ago are told by the path the file still has.
+		debugMarksFlusher?.();
 		for (const [oldCanon, lang] of [...knownDataSourceLang.entries()]) {
 			const renamed = rename(oldCanon);
 			if (renamed !== oldCanon) {
@@ -1134,7 +1137,7 @@ function ensurePathChangeHooks() {
 
 		if (!changed) return;
 		setDebug((s) => {
-			s.breakpoints = nextBps.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+			s.breakpoints = nextBps.sort((a, b) => byName(a.path, b.path) || a.line - b.line);
 			s.recentParams = nextRecent;
 			s.selectedFixtures = nextFixtures;
 			s.pinnedTarget = nextPinned;
@@ -1433,18 +1436,12 @@ on("debug", (event: DebugEvent) => {
 			if ((bpPendingCount.get(canonPath) ?? 0) > 0) return;
 			setDebug((s) => {
 				const others = s.breakpoints.filter((b) => canonical(b.path) !== canonPath);
-				s.breakpoints = [...others, ...event.breakpoints].sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+				s.breakpoints = [...others, ...event.breakpoints].sort((a, b) => byName(a.path, b.path) || a.line - b.line);
 			});
 			break;
 		}
 	}
 });
-
-export function breakpointsForPath(path: string | null): DebugBreakpoint[] {
-	if (!path) return [];
-	const target = canonical(path);
-	return debug.breakpoints.filter((b) => canonical(b.path) === target);
-}
 
 async function applyBreakpointsForFile(path: string, nextForFile: DebugBreakpoint[]) {
 	const root = snapshot(state).workspace?.root;
@@ -1453,7 +1450,7 @@ async function applyBreakpointsForFile(path: string, nextForFile: DebugBreakpoin
 	bpMutatedDuringHydrate = true;
 	setDebug((s) => {
 		const others = s.breakpoints.filter((b) => canonical(b.path) !== canonPath);
-		s.breakpoints = [...others, ...nextForFile].sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+		s.breakpoints = [...others, ...nextForFile].sort((a, b) => byName(a.path, b.path) || a.line - b.line);
 	});
 	persistWorkspaceDebugState();
 	await sendBreakpointsForPath(path, nextForFile);
@@ -1530,18 +1527,20 @@ export async function removeBreakpoint(bp: DebugBreakpoint) {
 }
 
 /**
- * Syncs breakpoint line numbers after Monaco text edits shift or delete lines inside `path`.
+ * Syncs breakpoint line numbers after Monaco text edits shift or delete lines inside `path`. `back` are those that Undo
+ * brought back with their lines.
  */
 export async function syncBreakpointLinesForFile(
 	path: string,
 	lineMapById: ReadonlyMap<string, number>,
 	maxLine: number,
 	removedIds?: ReadonlySet<string>,
+	back: readonly DebugBreakpoint[] = [],
 ) {
 	const canonPath = canonical(path);
-	const current = snapshot(debug).breakpoints.filter((b) => canonical(b.path) === canonPath);
+	const current = [...snapshot(debug).breakpoints.filter((b) => canonical(b.path) === canonPath), ...back];
 	if (!current.length) return;
-	let changed = false;
+	let changed = back.length > 0;
 	const seenLines = new Set<number>();
 	const next: DebugBreakpoint[] = [];
 	for (const bp of current) {

@@ -8,6 +8,7 @@ import { withBrowse } from "./browseStandIn";
 import { resolve } from "node:path";
 import { flush, snapshot } from "solid-js";
 import { DEFAULT_SETTINGS, type BackendEvents } from "../src/shared/protocol";
+import { withEdits } from "./withEdits";
 
 // --- Headless browser & Monaco shims (compatible superset of r2cEditorTabsState.test.ts / r8cStateKeysQuickPick.test.ts) ---
 const storage = new Map<string, string>();
@@ -189,18 +190,7 @@ function createFakeModel(text: string, lang: string, uri: ReturnType<typeof make
 		},
 		pushStackElement() {},
 		pushEditOperations(_before, edits) {
-			const offsetOf = (line: number, col: number) => {
-				const lines = this._value.split(this._eol);
-				let off = 0;
-				for (let i = 0; i < line - 1; i++) off += (lines[i]?.length ?? 0) + this._eol.length;
-				return off + (col - 1);
-			};
-			// As Monaco takes them: every edit of one call is placed in the text as it was before the call, so they go
-			// in from the last to the first.
-			const placed = edits
-				.map((edit) => ({ from: offsetOf(edit.range.startLineNumber, edit.range.startColumn), to: offsetOf(edit.range.endLineNumber, edit.range.endColumn), text: edit.text }))
-				.sort((a, b) => b.from - a.from);
-			for (const edit of placed) this._value = this._value.slice(0, edit.from) + edit.text + this._value.slice(edit.to);
+			this._value = withEdits(this._value, edits, this._eol);
 			this._version++;
 			this._altVersion++;
 			for (const cb of [...this._changeListeners]) cb({ changes: edits.map((e) => ({ range: e.range, rangeLength: 0, text: e.text })) });
@@ -229,6 +219,9 @@ const noopProxy = (extra: Record<string, any> = {}) =>
 	new Proxy(extra, { get: (target, prop) => (prop in target ? target[prop as any] : () => ({ dispose() {} })) });
 
 /** What the dialogs answer: a test sets these. */
+/** How a text model is made. A test that needs the editor's own puts it here, and takes it away again. */
+export const making = { model: createFakeModel as (text: string, lang: string, uri: any) => any };
+
 export const dialogs = {
 	ask: (() => null) as (prompt: string, initial?: string) => Promise<string | null> | string | null,
 	choose: (() => null) as (prompt: string, options?: string[]) => Promise<string | null> | string | null,
@@ -273,7 +266,7 @@ export function installFakes() {
 			getEditors: () => [],
 			getModel: (uri: { toString(): string }) => fakeModels.get(uri.toString()) ?? null,
 			getModels: () => [...fakeModels.values()],
-			createModel: (text: string, lang: string, uri: ReturnType<typeof makeUri>) => createFakeModel(text, lang, uri),
+			createModel: (text: string, lang: string, uri: ReturnType<typeof makeUri>) => making.model(text, lang, uri),
 			setModelLanguage: (model: FakeModel, lang: string) => {
 				model._lang = lang;
 			},
@@ -353,6 +346,12 @@ type RpcHandler = (method: string, args: unknown[]) => unknown | Promise<unknown
 let rpcHandler: RpcHandler = () => null;
 let failNextConnect = false;
 let liveSocket: TestRpcSocket | null = null;
+/** What the view asked of the backend in this test and has no answer to yet. */
+let unanswered = new Set<number>();
+/** Waits for what the view asked of the backend, for a while: an answer that is held back is not waited for longer. */
+export const answered = async () => {
+	for (let i = 0; i < 250 && unanswered.size; i++) await sleep(1);
+};
 
 class TestRpcSocket extends EventTarget {
 	static CONNECTING = 0;
@@ -376,6 +375,8 @@ class TestRpcSocket extends EventTarget {
 	}
 	send(raw: string) {
 		const { id, method, args } = JSON.parse(raw) as { id: number; method: string; args: unknown[] };
+		const asked = unanswered;
+		asked.add(id);
 		Promise.resolve()
 			.then(() => rpcHandler(method, args))
 			.then(
@@ -387,7 +388,8 @@ class TestRpcSocket extends EventTarget {
 					if (this.readyState !== 1) return;
 					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id, error: String(err?.message ?? err) }) }));
 				},
-			);
+			)
+			.finally(() => asked.delete(id));
 	}
 	close() {
 		this.readyState = 3;
@@ -501,6 +503,8 @@ export const formatsTheLine = (request: Sent) => [{ range: request.params.range 
 export function resetAll() {
 	// What was asked of the server and never answered is refused: a save left waiting on it in the test before ends there.
 	session.reset();
+	// Nor does a test wait for what the one before held back for good.
+	unanswered = new Set();
 	for (const doc of [...documents.values()]) doc.model?.dispose?.();
 	documents.clear();
 	fakeModels.clear();

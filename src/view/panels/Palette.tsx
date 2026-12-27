@@ -7,6 +7,7 @@ import { createAsyncQuery } from "../asyncQuery";
 import { snippetAsText, TEMPLATES, type Template } from "../../shared/houseStyle";
 import { CALLOUT_PRESETS } from "../../shared/markdownEdit";
 import { createEmptyTable } from "../../shared/markdownTables";
+import { byName } from "../../shared/nameOrder";
 import { baseName, relativeTo } from "../../shared/paths";
 import { isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
@@ -250,8 +251,7 @@ export async function insertTableInMd(): Promise<boolean> {
 	const target = await ensureEditableMd();
 	if (!target) return false;
 	if (target.kind === "live") {
-		target.live.runAction("md-table-insert");
-		return true;
+		return target.live.runAction("md-table-insert");
 	}
 	const { text, cursorOffset } = createEmptyTable(3, 2);
 	insertBlockIntoMonaco(target.editor, target.model, `${text}\n`, cursorOffset, {
@@ -269,8 +269,7 @@ export async function insertMermaidInMd(): Promise<boolean> {
 	const block = "```mermaid\nflowchart LR\n\tA[Start] --> B[End]\n```\n";
 	const cursorOffset = "```mermaid\nflowchart LR\n\t".length;
 	if (target.kind === "live") {
-		target.live.insertText(block, cursorOffset, { asBlock: true });
-		return true;
+		return target.live.insertText(block, cursorOffset, { asBlock: true });
 	}
 	insertBlockIntoMonaco(target.editor, target.model, block, cursorOffset, { asBlock: true, source: "md-mermaid-insert" });
 	return true;
@@ -516,7 +515,7 @@ export function Palette() {
 					if (d.group === "registries") return 5;
 					return 6;
 				};
-				return rank(a) - rank(b) || docDisplayName(a).localeCompare(docDisplayName(b), undefined, { sensitivity: "base" });
+				return rank(a) - rank(b) || byName(docDisplayName(a), docDisplayName(b));
 			});
 	const workspaceTickets = () =>
 		docs()
@@ -2027,6 +2026,17 @@ export function Palette() {
 									<Icon name="references" class="icon" />
 									<span class="label">Cross-script calls</span>
 									<span class="meta">{graph.filterMode() === "cross" ? "On" : ""}</span>
+								</Row>
+								<Row
+									class="tree-row palette-item plan-shape-item"
+									classList={{ active: graph.filterMode() === "uncalled" }}
+									key="graph:uncalled"
+									onActivate={() => graph.setFilterMode("uncalled")}
+									title="Show only the scripts that no other script calls"
+								>
+									<Icon name="search" class="icon" />
+									<span class="label">Scripts nobody calls</span>
+									<span class="meta">{graph.filterMode() === "uncalled" ? "On" : ""}</span>
 								</Row>
 								<Show when={graph.folding()}>
 									<Row

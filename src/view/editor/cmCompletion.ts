@@ -9,22 +9,22 @@
 // - `#tag`         -> workspace + document tags
 // - `TABLE.` / `TABLE` / `TICKET-` -> STARLIMS schema tables/columns & workspace ticket keys
 // - Plus lightweight `<textarea>` completion popover for Live Table cells, Callout bodies, and inline YAML.
-import { autocompletion, type Completion, type CompletionContext, type CompletionResult } from "@codemirror/autocomplete";
-import { EditorSelection, type Extension } from "@codemirror/state";
-import type { EditorView } from "@codemirror/view";
+import { acceptCompletion, autocompletion, closeCompletion, type Completion, type CompletionContext, type CompletionResult, completionStatus, selectedCompletion } from "@codemirror/autocomplete";
+import { EditorSelection, type EditorState, type Extension, Prec, StateEffect, StateField } from "@codemirror/state";
+import { type Command, type EditorView, keymap } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
 import { normalizeFenceLang, parseFenceOpen } from "../../shared/codeTokens";
 import { localDay } from "../../shared/dates";
 import { linkBeingWritten, linkChoices, linkWritten } from "../../shared/docLinks";
+import { langBeingWritten } from "../../shared/fencedFormat";
 import { CALLOUT_PRESETS, CALLOUT_SPECS, documentHeadings, generateToc, nextFootnoteNumber } from "../../shared/markdownEdit";
-import { unclosedFenceIn } from "../../shared/markdownFences";
 import { createEmptyTable } from "../../shared/markdownTables";
 import { docByName, nameBeingWritten, nameChoices } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, relativePath, relativeTo } from "../../shared/paths";
 import { isCatalog } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import { extractSchemaColumns, findSchemaDocForIdentifier } from "../../shared/schemaIndex";
-import { extractTags, isLikelyHexColorTag, workspaceTags } from "../../shared/tags";
+import { isLikelyHexColorTag, tagsToChoose, workspaceTags } from "../../shared/tags";
 import { backend } from "../backend";
 import { docs, statusesFor } from "../project";
 import { canonical, documents, folderForPath, onWorkspaceFullReset, state, workspaceKey, workspaceResetEpoch } from "../state";
@@ -290,24 +290,27 @@ function collectSchemaTableOptions(allDocs: readonly DocFile[], prefixLower: str
 	return options;
 }
 
+/**
+ * What fits a word, with the word itself first where it is one of them: written in full it is what is meant, and not a
+ * longer one. It was left out, and Enter after DEMO-1 wrote DEMO-10. Alone it is no list.
+ */
+function wholeFirst<T>(fitting: readonly T[], isWhole: (each: T) => boolean): T[] {
+	const whole = fitting.filter(isWhole);
+	return whole.length === fitting.length ? [] : [...whole, ...fitting.filter((each) => !isWhole(each))];
+}
+
 /** Collects workspace ticket key completions matching an uppercase typed prefix (e.g. `DEMO-`). */
-function collectTicketOptions(allDocs: readonly DocFile[], typed: string, explicit: boolean): Completion[] {
+export function collectTicketOptions(allDocs: readonly DocFile[], typed: string, explicit: boolean): Completion[] {
 	const upper = typed.toUpperCase();
-	const options: Completion[] = [];
-	let idx = 0;
-	for (const d of allDocs) {
-		if (!d.exists || d.group !== "tickets" || isCatalog(d) || !d.ticket) continue;
-		const keyUpper = d.ticket.toUpperCase();
-		if (!keyUpper.startsWith(upper)) continue;
-		if (!explicit && keyUpper === upper) continue;
-		options.push({
-			label: d.ticket,
-			detail: d.title ? `${d.title}${d.status ? ` (${d.status})` : ""}` : d.status || "Ticket",
-			type: "constant",
-			boost: 220 - Math.min(idx++, 100),
-		});
-	}
-	return options;
+	const fitting = allDocs.filter((d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket?.toUpperCase().startsWith(upper));
+	const sorted = wholeFirst(fitting, (d) => d.ticket!.toUpperCase() === upper);
+	return (sorted.length || !explicit ? sorted : fitting).map((d, idx) => ({
+		label: d.ticket!,
+		detail: d.title ? `${d.title}${d.status ? ` (${d.status})` : ""}` : d.status || "Ticket",
+		type: "constant",
+		// Less than what a word that fits in full has before one that goes on, whatever their places in the list.
+		boost: 220 - Math.min(idx, 90),
+	}));
 }
 
 function applySlashCommand(view: EditorView, cmd: SlashCommandDef, from: number, to: number) {
@@ -339,8 +342,11 @@ function applySlashCommand(view: EditorView, cmd: SlashCommandDef, from: number,
 	}
 	const line = view.state.doc.lineAt(from);
 	const beforeOnLine = line.text.slice(0, from - line.from);
-	const lead = spec.block && beforeOnLine.trim() ? "\n\n" : "";
-	const insert = `${lead}${spec.insert}`;
+	const words = (n: number) => n >= 1 && n <= view.state.doc.lines && Boolean(view.state.doc.line(n).text.trim());
+	// A line of its own above and below: under a callout the next paragraph was more of it, and `---` under one made it a heading.
+	const lead = !spec.block ? "" : beforeOnLine.trim() ? "\n\n" : words(line.number - 1) ? "\n" : "";
+	const trail = spec.block && !spec.insert.endsWith("\n") && !line.text.slice(to - line.from).trim() && words(line.number + 1) ? "\n" : "";
+	const insert = `${lead}${spec.insert}${trail}`;
 	const selFrom = from + lead.length + spec.selFrom;
 	const selTo = from + lead.length + spec.selTo;
 	view.dispatch({
@@ -366,11 +372,9 @@ function markdownCompletionSource(filePath: () => string) {
 		const after = line.text.slice(col);
 
 		// 0. Fenced code block language completion on an opening fence line: ```<lang>
-		const fenceOpenMatch = /^[ \t]{0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)$/.exec(before);
-		if (fenceOpenMatch && after.trim() === "") {
-			const prior = context.state.doc.sliceString(0, line.from);
-			if (!unclosedFenceIn(prior)) {
-				const typed = fenceOpenMatch[2]!;
+		if (/[`~]{3}[A-Za-z0-9_+-]*$/.test(before)) {
+			const typed = langBeingWritten(context.state.doc.toString(), context.pos);
+			if (typed !== null) {
 				const from = context.pos - typed.length;
 				const langs: [string, string][] = [
 					["ssl", "STARLIMS Scripting Language"],
@@ -609,23 +613,14 @@ function markdownCompletionSource(filePath: () => string) {
 		if (tagMatch && !/^[ \t]{0,3}#/.test(before) && !insideBackticks(before.slice(0, tagMatch.index))) {
 			const typed = tagMatch[1]!;
 			const typedLower = typed.toLowerCase();
-			const byLower = new Map<string, { tag: string; count: number }>();
-			for (const bucket of workspaceTags(allDocs)) {
-				byLower.set(bucket.tag.toLowerCase(), { tag: bucket.tag, count: bucket.count });
-			}
-			for (const localTag of extractTags(fullText)) {
-				const k = localTag.toLowerCase();
-				if (!byLower.has(k)) byLower.set(k, { tag: localTag, count: 1 });
-			}
-			const options: Completion[] = [...byLower.values()]
-				.filter((entry) => entry.tag.toLowerCase() !== typedLower)
-				.sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag, undefined, { sensitivity: "base" }))
-				.map((entry) => ({
-					label: `#${entry.tag}`,
-					detail: entry.count > 1 ? `${entry.count} docs` : undefined,
-					apply: entry.tag,
-					type: "keyword",
-				}));
+			const tags = tagsToChoose(allDocs, fullText, context.pos - typed.length, context.pos);
+			const longer = tags.some((entry) => entry.tag.toLowerCase() !== typedLower && entry.tag.toLowerCase().includes(typedLower));
+			const options: Completion[] = (longer ? tags : tags.filter((entry) => entry.tag.toLowerCase() !== typedLower)).map((entry) => ({
+				label: `#${entry.tag}`,
+				detail: entry.count > 1 ? `${entry.count} docs` : undefined,
+				apply: entry.tag,
+				type: "keyword",
+			}));
 			if (options.length) {
 				const from = context.pos - typed.length;
 				return {
@@ -681,13 +676,56 @@ function markdownCompletionSource(filePath: () => string) {
 	};
 }
 
+/** Goes into the list of a code block's languages. Until then nothing in it is marked, and Enter begins the next line. */
+const intoLanguages = StateEffect.define<null>();
+const inLanguages = StateField.define<boolean>({
+	create: () => false,
+	update: (was, tr) => tr.effects.some((effect) => effect.is(intoLanguages)) || (was && !tr.docChanged && !tr.selection),
+});
+/** Whether that list is open and only offered: "```js" and Enter made a block of JSON of it, and "```" one of SSL. */
+const languagesOffered = (state: EditorState): boolean => {
+	if (completionStatus(state) !== "active" || state.field(inLanguages, false)) return false;
+	const { head } = state.selection.main;
+	return /[`~]{3}[\w+-]*$/.test(state.sliceDoc(state.doc.lineAt(head).from, head)) && langBeingWritten(state.doc.toString(), head) !== null;
+};
+const goIntoLanguages: Command = (view) => {
+	if (!languagesOffered(view.state)) return false;
+	view.dispatch({ effects: intoLanguages.of(null) });
+	return true;
+};
+
+/** Enter with a word chosen in the list that is typed in full already: the list goes, and the Enter is one in the text. */
+export const enterAfterWhole: Command = (view) => {
+	if (languagesOffered(view.state)) return closeCompletion(view), false;
+	const chosen = selectedCompletion(view.state);
+	if (!chosen || typeof chosen.apply === "function") return false;
+	const whole = chosen.apply ?? chosen.label;
+	const { head } = view.state.selection.main;
+	if (view.state.sliceDoc(Math.max(0, head - whole.length), head) === whole) closeCompletion(view);
+	return false;
+};
+
 export function cmMarkdownCompletion(filePath: () => string): Extension {
-	return autocompletion({
-		override: [markdownCompletionSource(filePath)],
-		activateOnTyping: true,
-		icons: false,
-		maxRenderedOptions: 40,
-	});
+	return [
+		// Before the list's own keys, which have the same rank.
+		Prec.highest(
+			keymap.of([
+				{ key: "Enter", run: enterAfterWhole },
+				// Tab takes what the list has first or marked, as in the Source view.
+				{ key: "Tab", run: acceptCompletion },
+				{ key: "ArrowDown", run: goIntoLanguages },
+				{ key: "ArrowUp", run: goIntoLanguages },
+			]),
+		),
+		inLanguages,
+		autocompletion({
+			override: [markdownCompletionSource(filePath)],
+			activateOnTyping: true,
+			icons: false,
+			tooltipClass: (state) => (languagesOffered(state) ? "cm-list-offered" : ""),
+			maxRenderedOptions: 40,
+		}),
+	];
 }
 
 // --- Lightweight Popover Completion for Live Table, Callout & Inline YAML `<textarea>`s ---
@@ -825,13 +863,9 @@ export function computeTextareaCompletions(opts: {
 			candidates = [{ label: today, detail: "Today", insert: today }];
 		}
 
-		const filtered = candidates
-			.filter(
-				(c) =>
-					(!typedLower || c.label.toLowerCase().includes(typedLower) || c.insert.toLowerCase().includes(typedLower)) &&
-					(explicit || c.insert.toLowerCase() !== typedLower),
-			)
-			.slice(0, 10);
+		const fitting = candidates.filter((c) => !typedLower || c.label.toLowerCase().includes(typedLower) || c.insert.toLowerCase().includes(typedLower));
+		const sorted = wholeFirst(fitting, (c) => c.insert.toLowerCase() === typedLower);
+		const filtered = (sorted.length || !explicit ? sorted : fitting).slice(0, 10);
 		if (!filtered.length) return null;
 		return { from: caret - typedVal.length, to: caret, items: filtered };
 	}
@@ -857,8 +891,9 @@ export function computeTextareaCompletions(opts: {
 		const typed = tagMatch[1]!;
 		if (isLikelyHexColorTag(typed)) return null;
 		const q = typed.toLowerCase();
-		const items = workspaceTags(allDocs)
-			.filter((t) => t.tag.toLowerCase().includes(q) && (explicit || t.tag.toLowerCase() !== q))
+		const fitting = workspaceTags(allDocs).filter((t) => t.tag.toLowerCase().includes(q));
+		const sorted = wholeFirst(fitting, (t) => t.tag.toLowerCase() === q);
+		const items = (sorted.length || !explicit ? sorted : fitting)
 			.slice(0, 10)
 			.map((t) => ({ label: `#${t.tag}`, detail: t.count > 1 ? `${t.count} docs` : undefined, insert: t.tag }));
 		if (items.length) return { from: caret - typed.length, to: caret, items };
@@ -870,8 +905,9 @@ export function computeTextareaCompletions(opts: {
 		const typed = ticketMatch[1]!;
 		if (typed.includes("-") || typed.length >= 3 || explicit) {
 			const upper = typed.toUpperCase();
-			const items = allDocs
-				.filter((d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket && d.ticket.toUpperCase().startsWith(upper) && (explicit || d.ticket.toUpperCase() !== upper))
+			const fitting = allDocs.filter((d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket && d.ticket.toUpperCase().startsWith(upper));
+			const sorted = wholeFirst(fitting, (d) => d.ticket!.toUpperCase() === upper);
+			const items = (sorted.length || !explicit ? sorted : fitting)
 				.slice(0, 8)
 				.map((d) => ({ label: d.ticket!, detail: d.title || d.status, insert: d.ticket! }));
 			if (items.length) return { from: caret - typed.length, to: caret, items };
@@ -1041,6 +1077,7 @@ export function createTextareaCompleter(
 		popEl.style.top = `${placed.top}px`;
 	};
 
+	let lastWord = "";
 	const update = (explicit = false) => {
 		if (!ta.isConnected || ta.selectionStart !== ta.selectionEnd) {
 			close();
@@ -1060,8 +1097,11 @@ export function createTextareaCompleter(
 			close();
 			return;
 		}
+		// Another letter is another word: what was chosen for the last one is not what is meant now.
+		const word = ta.value.slice(match.from, match.to);
+		activeIdx = word === lastWord ? Math.min(activeIdx, match.items.length - 1) : 0;
+		lastWord = word;
 		current = match;
-		activeIdx = Math.min(activeIdx, match.items.length - 1);
 		render();
 	};
 
@@ -1089,9 +1129,14 @@ export function createTextareaCompleter(
 			return true;
 		}
 		if (e.key === "Enter" || e.key === "Tab") {
+			const picked = current.items[activeIdx];
+			// What is typed in full already is not taken from the list: the key does what it does without one.
+			if (picked && ta.value.slice(current.from, current.to) === picked.insert) {
+				close();
+				return false;
+			}
 			e.preventDefault();
 			e.stopPropagation();
-			const picked = current.items[activeIdx];
 			if (picked) applyItem(picked);
 			return true;
 		}

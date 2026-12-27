@@ -39,7 +39,6 @@ import {
 	smartListBackspace,
 	smartListIndent,
 	toggleCheckboxLine,
-	toggleInlineWrap,
 	upsertTocBlock,
 	withImageWidth,
 } from "../src/shared/markdownEdit";
@@ -87,6 +86,7 @@ import {
 	shouldUpdateDefaultMode,
 	type MarkdownViewMode,
 } from "../src/shared/viewModes";
+import { toggled } from "./toggled";
 
 // =============================================================================
 // 1. View Mode Resolution & Pairwise Matrix [REQ-01] [KNOB-01] [KNOB-07] [STATE-01]
@@ -225,10 +225,8 @@ describe("Markdown stats (Q1), inline editing, callouts, images & ToC [REQ-02] [
 	});
 
 	test("[REQ-09] inline wrapping, link insertion, checkbox cycling, and URL-over-selection paste", () => {
-		const bold = toggleInlineWrap("hello world", 6, 11, "**");
-		expect(bold.insert).toBe("**world**");
-		const unwrapped = toggleInlineWrap("hello **world**", 8, 13, "**");
-		expect(unwrapped.insert).toBe("world");
+		expect(toggled("hello world", 6, 11, "**").text).toBe("hello **world**");
+		expect(toggled("hello **world**", 8, 13, "**").text).toBe("hello world");
 
 		const link = insertLinkEdit("read docs here", 5, 9);
 		expect(link.insert).toBe("[docs]()");

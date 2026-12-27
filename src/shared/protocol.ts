@@ -655,8 +655,8 @@ export interface BackendApi {
 	gitCherryPick(sha: string, repoRoot?: string): Promise<GitMergeResult>;
 	/** Takes back what one commit did, and leaves that staged to be looked at and committed. */
 	gitRevert(sha: string, repoRoot?: string): Promise<GitMergeResult>;
-	/** Names a commit, the last one when none is given; takes such a name away; sends it to a remote. */
-	gitCreateTag(tag: string, sha?: string, repoRoot?: string): Promise<GitActionResult>;
+	/** Names a commit, the last one when none is given, with a message when there is one; takes such a name away; sends it to a remote. */
+	gitCreateTag(tag: string, sha?: string, repoRoot?: string, message?: string): Promise<GitActionResult>;
 	gitDeleteTag(tag: string, repoRoot?: string): Promise<GitActionResult>;
 	gitPushTag(tag: string, remote?: string, repoRoot?: string): Promise<GitRemoteResult>;
 	/** Gives up a merge that is not finished, or a commit that is being brought over or taken back. */
@@ -941,6 +941,8 @@ export interface BackendApi {
 	selftestNote(report: object): Promise<void>;
 	/** Copies text with the app's clipboard; false when the host has none (the UI falls back). */
 	clipboard(text: string): Promise<boolean>;
+	/** What was copied last, with a page's HTML when asked for it; null when the host may not read it (the UI asks the browser). */
+	clipboardHeld(withHtml: boolean): Promise<{ plain: string; html: string } | null>;
 	/** Names the app's own window as the page is named; nothing in the browser host, whose tab reads the page's. */
 	windowTitle(text: string): Promise<void>;
 }

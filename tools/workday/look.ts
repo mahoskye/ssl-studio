@@ -183,7 +183,7 @@ function inPage() {
 		const dialogs = [...document.querySelectorAll("[role=dialog],[role=alertdialog],[role=menu]")].filter((d) => onScreen(box(d))).map((d) => cut(clean(d.getAttribute("aria-label") || (d as HTMLElement).innerText), 120));
 		const notices = [...document.querySelectorAll<HTMLElement>(".toast")].filter((t) => onScreen(box(t))).map((t) => `${t.classList.contains("error") ? "ERROR " : ""}${cut(clean(t.querySelector<HTMLElement>(".toast-text")?.innerText ?? t.innerText), 300)}`);
 		const editors = [...document.querySelectorAll(".monaco-editor,.cm-editor")].filter((e) => onScreen(box(e)) && box(e).height > 60).length;
-		return { keyboard: inside, dialogs, notices, editors };
+		return { keyboard: inside, dialogs, notices, editors, stood: stood.splice(0) };
 	};
 
 	const settle = (most: number) =>
@@ -201,7 +201,24 @@ function inPage() {
 			}, 40);
 		});
 
-	return { look, find, choose, front, settle, text: () => clean(document.body.innerText) };
+	/** How long the window answered nothing, each time since `front` was last asked. From 0.1 s on a person notices. */
+	const stood: number[] = [];
+	/** When it was this script that kept it busy. */
+	const own: [number, number][] = [];
+	const timed = <A extends unknown[], R>(run: (...args: A) => R) => (...args: A): R => {
+		const from = performance.now();
+		try {
+			return run(...args);
+		} finally {
+			own.push([from, performance.now()]);
+		}
+	};
+	new PerformanceObserver((list) => {
+		for (const { startTime, duration } of list.getEntries()) if (duration >= 100 && !own.some(([from, to]) => from < startTime + duration && to > startTime)) stood.push(Math.round(duration));
+		own.splice(0, own.length - 20);
+	}).observe({ type: "longtask" });
+
+	return { look: timed(look), find: timed(find), choose: timed(choose), front, settle, text: timed(() => clean(document.body.innerText)) };
 }
 
 export const LOOK = inPage.toString();

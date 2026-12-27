@@ -183,7 +183,10 @@ function createFakeEditor(initialOptions: Record<string, any> = {}) {
 	const actions: any[] = [];
 	const layoutListeners = new Set<(l: { width: number; height: number }) => void>();
 	const contentListeners = new Set<(e: any) => void>();
+	const heard: [string, (e: any) => void][] = [];
 	const ed: any = {
+		/** Tells those who listen that the editor took up another file, or moved its cursor. */
+		_tell: (what: string, e?: any) => heard.forEach(([name, hear]) => name === what && hear(e)),
 		_opts: opts,
 		_optionUpdates: optionUpdates,
 		_actions: actions,
@@ -222,11 +225,12 @@ function createFakeEditor(initialOptions: Record<string, any> = {}) {
 			contentListeners.add(cb);
 			return { dispose: () => void contentListeners.delete(cb) };
 		},
-		onDidChangeModel: () => ({ dispose() {} }),
+		onDidChangeModel: (hear: (e: any) => void) => (heard.push(["onDidChangeModel", hear]), { dispose() {} }),
 		onDidBlurEditorText: () => ({ dispose() {} }),
 		onDidChangeModelLanguage: () => ({ dispose() {} }),
 		onDidChangeModelDecorations: () => ({ dispose() {} }),
-		onDidChangeCursorPosition: () => ({ dispose() {} }),
+		onDidChangeCursorPosition: (hear: (e: any) => void) => (heard.push(["onDidChangeCursorPosition", hear]), { dispose() {} }),
+		onDidType: () => ({ dispose() {} }),
 		onDidChangeCursorSelection: () => ({ dispose() {} }),
 		onMouseDown: () => ({ dispose() {} }),
 		onMouseMove: () => ({ dispose() {} }),
@@ -1101,6 +1105,107 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 		expect(msg).not.toContain("untitled:");
 	});
 
+	test("[REQ-22] the pane that has the keyboard is the one that commands are for, and a press that leaves it elsewhere changes nothing", async () => {
+		const g = globalThis as any;
+		const heard: any[] = [];
+		let dispose = () => {};
+		const was = snapshot(state).activeGroup;
+		const active = Object.getOwnPropertyDescriptor(document, "activeElement");
+		let has: any = null;
+		Object.defineProperty(document, "activeElement", { configurable: true, get: () => has });
+		g.__sslCaptureJsx = true;
+		try {
+			const pane: any = createRoot((d) => ((dispose = d), EditorGroup({ index: 1 })));
+			const here = { ...makeDummyEl("section"), addEventListener: (...how: unknown[]) => void heard.push(how) };
+			pane.props.ref(here);
+			const on = (name: string) => heard.find(([type]) => type === name)!;
+			/** The pane that commands are for after what is done, with the first one before. */
+			const after = (done: () => void) => {
+				setState((s) => { s.activeGroup = 0; });
+				flush();
+				done();
+				flush();
+				return state.activeGroup;
+			};
+			// A table's cell and a callout keep the press to themselves: only what listens on the way down hears it.
+			expect(on("mousedown")[2]).toBe(true);
+			const [press, comes] = [on("mousedown")[1], on("focusin")[1]];
+			expect(after(comes)).toBe(1);
+			has = { closest: () => null };
+			expect(after(press)).toBe(1);
+			has = { closest: () => here };
+			expect(after(press)).toBe(1);
+			// The keyboard is in the other pane. A box to tick here leaves it there, and Ctrl+S is for what is written in.
+			has = { closest: () => ({}) };
+			expect(after(press)).toBe(0);
+			expect(after(() => pane.props.onMouseDown({ defaultPrevented: true }))).toBe(0);
+			// A press that nothing keeps to itself is for this pane, also beside its text.
+			expect(after(() => pane.props.onMouseDown({ defaultPrevented: false }))).toBe(1);
+		} finally {
+			delete g.__sslCaptureJsx;
+			if (active) Object.defineProperty(document, "activeElement", active);
+			else delete (document as any).activeElement;
+			dispose();
+			setState((s) => { s.activeGroup = was; });
+			flush();
+		}
+	});
+
+	test("[REQ-22] while a document is shown in its own view, the code editor behind it says nothing of where the cursor is", async () => {
+		rpcHandler = (method) => (method === "read" ? { text: "a\nb\n", mtime: 1, encoding: "utf-8" } : method === "settings" ? mockSettingsReply() : null);
+		let dispose = () => {};
+		const cursor = () => (flush(), { ...snapshot(state).cursor });
+		try {
+			for (const [path, says] of [["/ws/Said.md", { line: 21, column: 38 }], ["/ws/Said.ssl", { line: 2, column: 1 }]] as const) {
+				await openFile(path, { keep: true });
+				createRoot((d) => ((dispose = d), EditorGroup({ index: 0 })));
+				flush();
+				const editor = createdEditors.at(-1)!;
+				for (const [what, told] of [["onDidChangeModel", undefined], ["onDidChangeCursorPosition", { position: { lineNumber: 2, column: 1 }, source: "model" }]] as const) {
+					setState((s) => { s.activeGroup = 0; s.cursor = { line: 21, column: 38 }; });
+					flush();
+					editor._setPosition(2, 1);
+					editor._tell(what, told);
+					expect([path, what, cursor()]).toEqual([path, what, says]);
+				}
+				dispose();
+			}
+		} finally {
+			dispose();
+		}
+	});
+
+	test("[REQ-12] the tab of the open file stays in sight when the ones before it get a lock", async () => {
+		rpcHandler = (method) => (method === "read" ? { text: "a\n", mtime: 1, encoding: "utf-8" } : method === "settings" ? mockSettingsReply() : null);
+		const was = snapshot(state).workspace;
+		for (const path of ["/ws/a/Wide.ssl", "/ws/Seen.ssl"]) await openFile(path, { keep: true });
+		flush();
+		const g = globalThis as any;
+		let [dispose, brought] = [() => {}, 0];
+		g.__sslCaptureJsx = true;
+		try {
+			const walk = (node: any): void => {
+				if (Array.isArray(node)) return node.forEach(walk);
+				if (!node || typeof node !== "object") return;
+				if (Array.isArray(node.props?.each) && typeof node.props.children === "function") return node.props.each.forEach((item: unknown) => walk(node.props.children(item, () => 0)));
+				if (node.props?.role === "tab" && /Seen/.test(String(node.props.title))) node.props.ref({ scrollIntoView: () => void brought++ });
+				walk(node.props?.children);
+			};
+			createRoot((d) => ((dispose = d), walk(EditorGroup({ index: 0 }))));
+			const after = async (done: () => unknown) => (await settle(), (brought = 0), await done(), await settle(), brought > 0);
+			const settle = async () => (flush(), await new Promise((r) => setTimeout(r, 5)));
+			expect(await after(() => {})).toBe(false);
+			const locked = (readOnly: boolean) => setState((s) => void (s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly }] }));
+			expect(await after(() => locked(true))).toBe(true);
+			expect(await after(() => locked(false))).toBe(true);
+		} finally {
+			delete g.__sslCaptureJsx;
+			dispose();
+			setState((s) => void (s.workspace = was));
+			flush();
+		}
+	});
+
 	test("[REQ-12] a click on a file's tab gives the keyboard to the file; the arrow keys keep it on the tabs", async () => {
 		const { focusRequest } = await import("../src/view/state");
 		rpcHandler = (method) => (method === "read" ? { text: "a\n", mtime: 1, encoding: "utf-8" } : method === "settings" ? mockSettingsReply() : null);
@@ -1699,6 +1804,45 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 			disp.dispose();
 			(session as any).formatText = origFormatText;
 			if (origAnswering) delete (session as any).answering;
+			model.dispose();
+		}
+	});
+
+	test("[REQ-10] a line that another program writes is no Enter: nothing is indented for it, nor for a ; that comes from there", async () => {
+		const { writeAnew } = await import("../src/view/editor/writeAnew");
+		setState((s) => {
+			s.lsp = { state: "running" };
+			s.settings.indentOnType = true;
+		});
+		flush();
+		let asked = 0;
+		const origFormatText = session.formatText.bind(session);
+		Object.defineProperty(session, "answering", { configurable: true, get: () => true });
+		(session as any).formatText = async () => (asked++, "\tsslStudioIndentProbe;\n");
+		const text = ":IF bOk;\nx := 1;\n:ENDIF;\n:RETURN 1\n";
+		const model = createFakeModel(text, "ssl", makeUri("file", "/ws/elsewhere.ssl"));
+		const disp = installFormatterIndent({
+			getModel: () => model,
+			hasTextFocus: () => true,
+			getOption: () => false,
+			getSelections: () => [new FakeSelection(2, 5, 2, 5)],
+			pushUndoStop() {},
+			onDidChangeModelContent: (fn: any) => model.onDidChangeContent(fn),
+			executeEdits: () => (asked++, true),
+		} as any);
+		try {
+			writeAnew(model, text.replace(":RETURN", "\n:RETURN"), []);
+			writeAnew(model, model.getValue().replace(":RETURN 1", ":RETURN 1;"), []);
+			await sleep(15);
+			expect([model.getValue(), asked]).toEqual([":IF bOk;\nx := 1;\n:ENDIF;\n\n:RETURN 1;\n", 0]);
+			// The same change by hand is one.
+			model.pushEditOperations([], [{ range: { startLineNumber: 4, startColumn: 1, endLineNumber: 4, endColumn: 1 }, text: "\n" }], () => null);
+			await sleep(15);
+			expect(asked).toBeGreaterThan(0);
+		} finally {
+			disp.dispose();
+			(session as any).formatText = origFormatText;
+			delete (session as any).answering;
 			model.dispose();
 		}
 	});
@@ -2779,6 +2923,43 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 			expect(rwByLabel.get(label)?.why ?? "", `writable ${label}`).toBe("");
 		}
 
+		// With the keyboard in a cell or a callout: what works on the text's cursor, which is out of sight, is not for it.
+		const cell: any = { matches: (which: string) => which.includes(".cm-tbl-cell-input"), closest: () => null, readOnly: false };
+		const selectionMenu = MENU_BAR.find((m) => m.name === "Selection")!;
+		const g = globalThis as any;
+		const boxes = ["HTMLInputElement", "HTMLTextAreaElement"].map((name) => [name, g[name]] as const);
+		for (const [name, kind] of boxes) g[name] = kind ?? class {};
+		const inCell = new Map([...flattenItems(itemsOf(editMenu.entries, cell)), ...flattenItems(itemsOf(selectionMenu.entries, cell))]);
+		for (const [name, kind] of boxes) kind ? (g[name] = kind) : delete g[name];
+		for (const label of ["Toggle line comment", "Toggle block comment", "Expand selection", "Copy line down", "Move line up", "Duplicate selection", "Join lines", "Add cursor below"]) {
+			expect([label, inCell.get(label)?.why]).toEqual([label, "For the code: the keyboard is in a text box"]);
+		}
+		for (const label of ["Undo", "Find", "Replace", "Select all", "Select all occurrences"]) expect([label, inCell.get(label)?.why ?? ""]).toEqual([label, ""]);
+
+		// On the table itself, with cells marked or after a click beside them: Copy, Cut and Paste are for the cells, and what writes at the
+		// text's cursor is for nobody. The same for the app's own commands from a cell.
+		const { NOT_FROM_A_BOX } = await import("../src/view/editor/liveBridge");
+		const onTable = (marked: boolean, read = false) => {
+			const card: any = { closest: (which: string) => (which.includes(".cm-md-table-card") ? card : null), classList: { contains: (name: string) => read && name === "is-read" }, dataset: { hasRange: String(marked) } };
+			return new Map([editMenu, selectionMenu].flatMap((menu) => [...flattenItems(itemsOf(menu.entries, null, { from: card }))]));
+		};
+		for (const marked of [true, false]) {
+			const all = onTable(marked);
+			const why = (label: string) => all.get(label)?.why ?? "";
+			expect([why("Copy"), why("Cut"), why("Select all"), why("Insert template…")]).toEqual([marked ? "" : NOT_FROM_A_BOX, marked ? "" : NOT_FROM_A_BOX, "", NOT_FROM_A_BOX]);
+		}
+		expect(["Copy", "Cut", "Paste"].map((label) => onTable(true, true).get(label)?.why ?? "")).toEqual(["", NOT_FROM_A_BOX, NOT_FROM_A_BOX]);
+		expect(onTable(true).get("Paste")?.why ?? "").not.toBe(NOT_FROM_A_BOX);
+		expect(rwByLabel.get("Copy")?.why ?? "").toBe("");
+		const said = snapshot(state).messages.length;
+		const active = Object.getOwnPropertyDescriptor(document, "activeElement");
+		Object.defineProperty(document, "activeElement", { configurable: true, get: () => ({ closest: () => ({}) }) });
+		runCommand("md-insert-template");
+		if (active) Object.defineProperty(document, "activeElement", active);
+		else delete (document as any).activeElement;
+		flush();
+		expect(snapshot(state).messages.slice(said).map((m) => m.text)).toEqual([NOT_FROM_A_BOX]);
+
 		// Mid-prompt read-only lock race in wrapInRegion(): locking folder while ask() is open aborts edit safely.
 		const rwDoc = documents.get(rwFile)!;
 		const beforeText = rwDoc.model.getValue();
@@ -2830,6 +3011,7 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 		const sSql = `${secondary}/query.sql`;
 		const pSql = `${primary}/local.sql`;
 		const imgFile = `${secondary}/assets/logo.png`;
+		const pNote = `${primary}/note.md`;
 
 		const savedDialectCalls: { scope: string; patch: Record<string, unknown>; folderRoot?: string }[] = [];
 		let secDialect = "postgresql";
@@ -2891,6 +3073,7 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 			[sFile, "ssl", ":RETURN 2;\n"],
 			[sSql, "sql", "SELECT 1;\n"],
 			[pSql, "sql", "SELECT 2;\n"],
+			[pNote, "markdown", "One line.\n"],
 		] as const) {
 			const m = createFakeModel(txt, lang, makeUri("file", p));
 			documents.set(p, { path: p, model: m, savedVersion: 1, savedText: txt, mtime: 1, encoding: "utf-8" });
@@ -2916,7 +3099,7 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 				],
 			};
 			s.groups = [
-				{ tabs: [pFile, pSql], active: pFile, mode: "text" },
+				{ tabs: [pFile, pSql, pNote], active: pFile, mode: "text" },
 				{ tabs: [sFile, sSql], active: sFile, mode: "text" },
 			];
 			s.activeGroup = 0;
@@ -2949,6 +3132,8 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 				expect(ed0._opts.inlayHints).toEqual({ enabled: "on" });
 				expect(ed0._opts.autoIndent).toBe("keep");
 				expect(ed0._opts.multiCursorModifier).toBe("ctrlCmd");
+				// Enter after a name typed in full is a new line, not the name taken from the list once more.
+				expect(ed0._opts.acceptSuggestionOnEnter).toBe("smart");
 				expect(ed0._opts.minimap).toEqual({ enabled: true });
 				expect(ed0._opts.rulers.some((r: any) => r.column === 90)).toBe(true);
 
@@ -2958,6 +3143,13 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 				expect(ed1._opts.multiCursorModifier).toBe("alt");
 				expect(ed1._opts.minimap).toEqual({ enabled: false });
 				expect(ed1._opts.rulers.some((r: any) => r.column === 120)).toBe(true);
+
+				// A paragraph of a document is one line: it is wrapped, whatever is set for code.
+				const showFirst = (path: string) => (setState((s) => { s.groups[0]!.active = path; }), flush(), ed0._opts.wordWrap);
+				expect([showFirst(pNote), showFirst(pFile)]).toEqual(["on", "off"]);
+				// Words are offered while code is written, and not while prose is.
+				const offered = (path: string) => (showFirst(path), ed0._opts.quickSuggestions);
+				expect([offered(pNote), offered(pFile)]).toEqual([false, { other: true, comments: false, strings: false }]);
 
 				// KNOB-06 behavioral check: narrowing Group 0 below MINIMAP_FROM (640px) hides minimap dynamically.
 				ed0._setLayoutWidth(580);
@@ -4375,8 +4567,8 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 	test("[REQ-22] [REQ-23] C3-13: narrow split tab-strip container-query rules and compact Folio breadcrumb ellipsis prevent mid-character clipping", () => {
 		const css = readSrc("../src/view/style.css");
 		expect(css).toContain("container-name: editor-group");
-		expect(css).toContain("@container editor-group (max-width: 340px)");
-		expect(css).toContain("@container editor-group (max-width: 260px)");
+		expect(css).toContain("@container editor-group (max-width: 26.2em)");
+		expect(css).toContain("@container editor-group (max-width: 20em)");
 		expect(css).toContain(".folio-crumb-path");
 		expect(css).toMatch(/\.folio-crumb-path\s*\{[^}]*text-overflow:\s*ellipsis/);
 

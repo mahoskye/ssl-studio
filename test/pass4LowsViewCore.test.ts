@@ -1156,6 +1156,15 @@ describe("ADR 0042: unsaved text is kept, and comes back when the folder is open
 		expect(textOf(B)).toBe("two\n");
 	});
 
+	test("a new file that both halves showed comes back in both", async () => {
+		backendOf({}, [{ path: "untitled:Untitled-2", text: "draft\n" }]);
+		const half = { tabs: ["untitled:Untitled-2", "untitled:Untitled-7"], active: "untitled:Untitled-2" };
+		localStorage.setItem("ssl-studio.tabs:/ws", JSON.stringify({ groups: [half, half], activeGroup: 1 }));
+		await restoreTabs();
+		flush();
+		expect(tabs()).toEqual([["untitled:Untitled-2"], ["untitled:Untitled-2"]]);
+	});
+
 	test("a file that changed on disk meanwhile comes back with the kept text, marked: it is said, and saving asks which to keep", async () => {
 		for (const diskDate of [5, 1]) {
 			resetAll();
@@ -1405,6 +1414,19 @@ describe("What is said goes when it is no longer so, and what is left unsaved is
 		expect(standing()).toEqual([CHANGED]);
 	});
 
+	test("what another program writes into an open file is a step of undo of its own, and not one with the letters typed before it", async () => {
+		const files = disk({ [A]: { text: "one\n", mtime: 1 } });
+		await openAll(A);
+		const model = documents.get(A)!.model as any;
+		const did: string[] = [];
+		const { pushStackElement, pushEditOperations } = model;
+		model.pushStackElement = () => (did.push("stop"), pushStackElement.call(model));
+		model.pushEditOperations = (...args: any[]) => (did.push("text"), pushEditOperations.apply(model, args));
+		files[A] = { text: "one\ntwo\n", mtime: 5 };
+		await fileChangedOnDisk(A);
+		expect([model.getValue(), did]).toEqual(["one\ntwo\n", ["stop", "text", "stop"]]);
+	});
+
 	test("what is open of a folder that was moved away is marked too: the system tells of the folder alone", async () => {
 		const files = disk({ [A]: { text: "one\n", mtime: 1 } });
 		await openAll(A);
@@ -1443,10 +1465,15 @@ describe("What is said goes when it is no longer so, and what is left unsaved is
 		await openAll(A, B);
 		rememberPlace(A, { line: 3, column: 2, top: 1 });
 		rememberPlace(B, { line: 1, column: 1, top: 1 });
+		// A new file that was never saved is kept over a restart, and so is the place in it. The next one of its name begins at its top.
+		rememberPlace("untitled:Untitled-1", { line: 2, column: 1, top: 1 });
+		expect(rememberedPlace("untitled:Untitled-1")?.line).toBe(2);
 		expect(rememberedPlace(A)).toEqual({ line: 3, column: 2, top: 1 });
 		await sleep(600);
 		// Written for the next start, in the window's own storage.
 		expect(unpackPlaces(localStorage.getItem("ssl-studio.places:/ws")).get(A)).toEqual({ line: 3, column: 2, top: 1 });
+		expect(unpackPlaces(localStorage.getItem("ssl-studio.places:/ws")).get("untitled:Untitled-1")?.line).toBe(2);
+		expect([newUntitled(), rememberedPlace("untitled:Untitled-1")]).toEqual(["untitled:Untitled-1", undefined]);
 		await closeTab(A);
 		expect(rememberedPlace(A)).toBeUndefined();
 	});
@@ -1989,5 +2016,30 @@ describe("B6-4: a query is loading from the update in which its question changes
 		expect(src).toContain("() => (pendingEnter() && !loading() ? { pick: true as const, item: items()[selected()] } : { pick: false as const }),");
 		expect(src).toContain("onInput={(e) => (setText(e.currentTarget.value), setSelected(0), setPendingEnter(false))}");
 		expect(src).toContain("else if (loading()) setPendingEnter(true);");
+	});
+});
+
+describe("The view of one half of a split", () => {
+	beforeEach(resetAll);
+	test("is set for that half alone, and is what the next file of the kind opens in: Ctrl+E in one turned both", async () => {
+		const { markdownMode, planMode, setMarkdownMode, setPlanMode, setTableTextMode, tableTextMode } = await import("../src/view/state");
+		const halves = () => [markdownMode("/ws/a.md", 0), markdownMode("/ws/a.md", 1), planMode("/ws/a.plan.md", 0), planMode("/ws/a.plan.md", 1), tableTextMode("/ws/a.csv", 0), tableTextMode("/ws/a.csv", 1)];
+		setState((s) => {
+			// Neither half was given a view of its own yet.
+			s.groups = [{ tabs: [], active: null }, { tabs: [], active: null }];
+			[s.mdViewMode, s.planViewMode, s.tableTextDefault] = ["live", "chart", false];
+		});
+		flush();
+		expect(halves()).toEqual(["live", "live", "chart", "chart", false, false]);
+		setMarkdownMode("/ws/a.md", "read", 0);
+		setPlanMode("/ws/a.plan.md", "text", 0);
+		setTableTextMode("/ws/a.csv", true, 0);
+		flush();
+		expect(halves()).toEqual(["read", "live", "text", "chart", true, false]);
+		expect([state.mdViewMode, state.planViewMode, state.tableTextDefault]).toEqual(["read", "text", true]);
+		// Nor does the other half change the first one, or what is opened next.
+		setMarkdownMode("/ws/a.md", "source", 1);
+		flush();
+		expect([...halves().slice(0, 2), state.mdViewMode]).toEqual(["read", "source", "read"]);
 	});
 });

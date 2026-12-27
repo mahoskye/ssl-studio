@@ -1,6 +1,7 @@
 // Graph mode's data: scripts, their regions and procedures, and the calls
 // between procedures, class relations and data sources. It comes whole from the
 // language server's call graph (`ssl/callGraph`, L2 in docs/LSP-REQUESTS.md).
+import { byName } from "../../shared/nameOrder";
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
 import type { WorkspaceFolder } from "../../shared/protocol";
 import { folderForPath as findFolderForPath, isInsideAnyRoot } from "../../shared/workspaceFile";
@@ -31,10 +32,60 @@ export const RELATION_WORDS: Record<Relation, string> = { call: "calls", inherit
 
 /** Around a focus: what it calls, what calls it, or both (when nothing is said). */
 export type Direction = "both" | "callers" | "callees";
-export type Filter = { mode: "all" | "cross" | "around"; focus?: string; depth: number; direction?: Direction };
+export type FilterMode = "all" | "cross" | "uncalled" | "around";
+export type Filter = { mode: FilterMode; focus?: string; depth: number; direction?: Direction };
 
-/** The ids a filter keeps: everything, cross-script calls only, or a focus and its neighbourhood. */
-export function visible(graph: Graph, filter: Filter): { nodes: Set<string>; edges: GraphEdge[] } {
+/** A script no other calls, and how many tests do: a test keeps nothing in use. */
+export type Uncalled = { path: string; tests: number };
+
+/** The scripts and data sources no other script calls. A test is started by a person, so it is not one itself. */
+export function uncalledScripts(graph: Pick<Graph, "scripts" | "edges">, inTests: (path: string) => boolean): Uncalled[] {
+	// Asked once for each script: a project of 10,000 has 60,000 calls, and asked for each the window stood still for a second.
+	const known = new Map<string, boolean>();
+	const isTest = (path: string) => {
+		if (!known.has(path)) known.set(path, inTests(path));
+		return known.get(path)!;
+	};
+	const called = new Set<string>();
+	const tests = new Map<string, Set<string>>();
+	for (const edge of graph.edges) {
+		const from = scriptOf(edge.from);
+		const to = scriptOf(edge.to);
+		if (from === to) continue;
+		if (!isTest(from)) called.add(to);
+		else tests.set(to, (tests.get(to) ?? new Set()).add(from));
+	}
+	return graph.scripts.filter(({ path }) => path !== UNRESOLVED && !called.has(path) && !isTest(path)).map(({ path }) => ({ path, tests: tests.get(path)?.size ?? 0 }));
+}
+
+/**
+ * What stands over that list: how many there are, what the graph cannot know, and that `tests` scripts are not in it.
+ * With `some`, only the scripts of a ticket are looked at, and nothing is said of the others.
+ */
+export function uncalledSaid(count: number, tests: number, some: boolean): string {
+	const what = count
+		? `${count === 1 ? "1 script or data source is" : `${count} scripts and data sources are`} called by no other script by name. A form, the scheduler or a name put together while a script runs may still start one: look before you remove it.`
+		: some
+			? "Each of the scripts shown is called by another one."
+			: "Every script is called by another one.";
+	return tests && !some ? `${what} ${tests === 1 ? "The one script in a folder of tests is" : `The ${tests} scripts in folders of tests are`} not listed.` : what;
+}
+
+/** Whether a script has neither a procedure nor a call at its top: nothing of it is in the graph but its file. */
+const standsAlone = (graph: Pick<Graph, "nodes" | "topLevel">, path: string) => !graph.topLevel.includes(path) && !graph.nodes.some((n) => n.path === path);
+/** Whether a script is drawn with a box for what is outside its procedures: the calls there, or the script as a whole. */
+export const hasOwnBox = (graph: Pick<Graph, "nodes" | "topLevel">, path: string) => graph.topLevel.includes(path) || standsAlone(graph, path);
+
+/** The ids a filter keeps: everything, cross-script calls only, the scripts nobody calls, or a focus and its neighbourhood. */
+export function visible(graph: Graph, filter: Filter, isTest: (path: string) => boolean = () => false): { nodes: Set<string>; edges: GraphEdge[] } {
+	if (filter.mode === "uncalled") {
+		const paths = new Set(uncalledScripts(graph, isTest).map(({ path }) => path));
+		const nodes = new Set(graph.nodes.filter((n) => paths.has(n.path)).map((n) => n.id));
+		const has = new Set(graph.nodes.map((n) => n.path));
+		const top = new Set(graph.topLevel);
+		for (const path of paths) if (!has.has(path) || top.has(path)) nodes.add(`${path}#`);
+		return { nodes, edges: graph.edges.filter((e) => nodes.has(e.from) && nodes.has(e.to)) };
+	}
 	if (filter.mode === "all") return { nodes: new Set([...graph.nodes.map((n) => n.id), ...graph.topLevel.map((p) => `${p}#`)]), edges: graph.edges };
 	if (filter.mode === "cross") {
 		const edges = graph.edges.filter((e) => e.crossScript);
@@ -111,7 +162,7 @@ export function aroundFocus(graph: Pick<Graph, "nodes" | "scripts">, edges: read
 	const whole = focus.endsWith("#");
 	const inFocus = (id: string) => (whole ? scriptOf(id) === focus.slice(0, -1) : id === focus);
 	const link = (e: GraphEdge, other: string, own: string): FocusLink => ({ other: proc(other), own: proc(own), count: Math.max(1, e.sites.length), relation: relationOf(e.kind) });
-	const order = (a: FocusLink, b: FocusLink) => a.other.path.localeCompare(b.other.path) || a.other.name.localeCompare(b.other.name) || a.own.name.localeCompare(b.own.name) || a.relation.localeCompare(b.relation);
+	const order = (a: FocusLink, b: FocusLink) => byName(a.other.path, b.other.path) || byName(a.other.name, b.other.name) || byName(a.own.name, b.own.name) || a.relation.localeCompare(b.relation);
 	return {
 		callers: edges.filter((e) => inFocus(e.to) && !inFocus(e.from)).map((e) => link(e, e.from, e.to)).sort(order),
 		callees: edges.filter((e) => inFocus(e.from) && !inFocus(e.to)).map((e) => link(e, e.to, e.from)).sort(order),
@@ -128,12 +179,11 @@ export function callList(graph: Graph, edges: GraphEdge[]): ListedScript[] {
 		if (!callers.has(from.id)) callers.set(from.id, { ...from, calls: [] });
 		callers.get(from.id)!.calls.push({ ...proc(e.to), crossScript: e.crossScript, count: Math.max(1, e.sites.length), relation: relationOf(e.kind) });
 	}
-	const byName = (a: ListedProc, b: ListedProc) => a.name.localeCompare(b.name);
 	return [...scripts]
-		.sort(([a], [b]) => a.localeCompare(b))
+		.sort(([a], [b]) => byName(a, b))
 		.map(([path, callers]) => ({
 			path,
-			callers: [...callers.values()].sort((a, b) => a.line - b.line || byName(a, b)).map((c) => ({ ...c, calls: [...c.calls].sort((a, b) => byName(a, b) || a.relation.localeCompare(b.relation)) })),
+			callers: [...callers.values()].sort((a, b) => a.line - b.line || byName(a.name, b.name)).map((c) => ({ ...c, calls: [...c.calls].sort((a, b) => byName(a.name, b.name) || a.relation.localeCompare(b.relation)) })),
 		}));
 }
 
@@ -173,8 +223,9 @@ export function fromCallGraph(input: CallGraphIn, toPath: (uri: string) => strin
 	for (const n of input.nodes) {
 		const uri = n.location?.uri ?? n.container;
 		const path = uri ? toPath(uri) : "";
-		// Not given an id, so the lines to and from it are left out with it.
-		if (path && notAScript(path)) continue;
+		// Not given an id, so the lines to and from it are left out with it. One that was never saved has no file to open,
+		// and is none of the project's scripts.
+		if (path && (notAScript(path) || /^untitled:/i.test(uri!))) continue;
 		if (n.kind === "script") {
 			if (n.isClass) script(path).isClass = true;
 			script(path).name = n.name;
@@ -207,7 +258,13 @@ export function fromCallGraph(input: CallGraphIn, toPath: (uri: string) => strin
 		if (e.location) edge.sites.push({ path: toPath(e.location.uri), line: e.location.range.start.line, ...(e.target ? { as: e.target } : {}) });
 		edges.set(key, edge);
 	}
-	return { scripts: [...scriptsByPath.values()].sort((a, b) => a.path.localeCompare(b.path)), nodes, edges: [...edges.values()], topLevel: [...topLevel] };
+	// A target that is not in the project stands there for the calls to it: with the last of them left out it goes too.
+	const called = new Set([...edges.values()].map((edge) => edge.to));
+	const shown = nodes.filter((node) => node.kind !== "unresolved" || called.has(node.id));
+	const targets = scriptsByPath.get(UNRESOLVED);
+	if (targets) targets.procedures = targets.procedures.filter((each) => called.has(procId(UNRESOLVED, each.name)));
+	if (targets?.procedures.length === 0) scriptsByPath.delete(UNRESOLVED);
+	return { scripts: [...scriptsByPath.values()].sort((a, b) => byName(a.path, b.path)), nodes: shown, edges: [...edges.values()], topLevel: [...topLevel] };
 }
 
 // --- Scripts folded to one node ------------------------------------------------
@@ -384,7 +441,7 @@ export function choices(graph: Pick<Graph, "nodes">, rel: (path: string) => stri
 	return graph.nodes
 		.filter((n) => n.kind !== "unresolved")
 		.map((n) => ({ id: n.id, name: n.name, where: rel(n.path) }))
-		.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) || a.where.localeCompare(b.where));
+		.sort((a, b) => byName(a.name, b.name) || byName(a.where, b.where));
 }
 
 /** The first few choices whose name has the typed text in it, whatever its case: names that start with it come first. */
@@ -534,7 +591,7 @@ export function computeImpactAnalysis(graph: Graph, seedNodeIds: string[], maxHo
 	}
 
 	const sortImpact = (a: ImpactNode, b: ImpactNode) =>
-		a.hop - b.hop || a.path.localeCompare(b.path) || a.name.localeCompare(b.name);
+		a.hop - b.hop || byName(a.path, b.path) || byName(a.name, b.name);
 
 	// 1. Multi-root upstream BFS (callers by hop 1..N)
 	const visitedUp = new Set<string>(seedSet);
@@ -608,9 +665,9 @@ export function computeImpactAnalysis(graph: Graph, seedNodeIds: string[], maxHo
 
 	const seeds = [...seedSet]
 		.map((id) => proc(id))
-		.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line || a.name.localeCompare(b.name));
+		.sort((a, b) => byName(a.path, b.path) || a.line - b.line || byName(a.name, b.name));
 	const uniquePaths = (list: readonly { path: string }[]) =>
-		[...new Set(list.map((x) => x.path).filter((p) => Boolean(p) && p !== UNRESOLVED))].sort((a, b) => a.localeCompare(b));
+		[...new Set(list.map((x) => x.path).filter((p) => Boolean(p) && p !== UNRESOLVED))].sort(byName);
 
 	const seedScripts = uniquePaths(seeds);
 	const affectedScripts = uniquePaths([...seeds, ...upstream, ...downstream, ...dataSources]);
@@ -718,7 +775,7 @@ export function formatImpactMarkdown(analysis: ImpactReport): string {
 	}
 
 	const downAll = [...analysis.downstream, ...analysis.dataSources].sort(
-		(a, b) => a.hop - b.hop || Number(a.kind === "datasource") - Number(b.kind === "datasource") || a.path.localeCompare(b.path) || a.name.localeCompare(b.name),
+		(a, b) => a.hop - b.hop || Number(a.kind === "datasource") - Number(b.kind === "datasource") || byName(a.path, b.path) || byName(a.name, b.name),
 	);
 	lines.push("", "### Downstream Callees & Data Sources", "");
 	if (!downAll.length) {
@@ -789,6 +846,8 @@ export function ticketSubgraphFilter(
 	for (const top of graph.topLevel) {
 		if (wanted.has(normGraphPath(top))) keep.add(`${top}#`);
 	}
+	// One without a procedure that nobody calls is known by its file alone.
+	for (const { path } of graph.scripts) if (wanted.has(normGraphPath(path)) && standsAlone(graph, path)) keep.add(`${path}#`);
 	for (const e of graph.edges) {
 		if (e.from.endsWith("#") && wanted.has(normGraphPath(scriptOf(e.from)))) keep.add(e.from);
 		if (e.to.endsWith("#") && wanted.has(normGraphPath(scriptOf(e.to)))) keep.add(e.to);
@@ -840,14 +899,19 @@ export function graphIdle(o: { workspace: boolean; lsp: string; lspMessage?: str
 
 /**
  * Checks whether `scriptPath` lies under `testFolder` relative to its owning workspace folder
- * (supporting both single-root and multi-root workspaces, ADR 0056).
+ * (supporting both single-root and multi-root workspaces, ADR 0056). With `byName` a folder that is called Tests holds
+ * tests too: a project keeps them within its code where STARLIMS runs them, and one that has no settings yet cannot
+ * say so. One that has settings said where they are, and its folder Tests may hold the tests of a laboratory.
  */
-export function isTestScriptInWorkspace(scriptPath: string, folders: readonly WorkspaceFolder[], testFolder: string): boolean {
+export function isTestScriptInWorkspace(scriptPath: string, folders: readonly WorkspaceFolder[], testFolder: string, byName = false): boolean {
 	const normFolder = testFolder.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
 	if (!normFolder || !scriptPath || scriptPath === UNRESOLVED) return false;
 	const owner = findFolderForPath(folders, scriptPath);
 	const rel = (owner ? relativeTo(owner.path, scriptPath) : scriptPath).replace(/\\/g, "/").toLowerCase();
-	return rel.startsWith(`${normFolder}/`);
+	if (rel.startsWith(`${normFolder}/`)) return true;
+	if (!byName || !owner) return false;
+	// A folder added to the workspace may be the tests themselves. The first one is the project, whatever it is called.
+	return /(?:^|\/)(?:unit ?)?tests?\//.test(folders.length > 1 && !owner.primary ? `${baseName(owner.path).toLowerCase()}/${rel}` : rel);
 }
 
 /**
@@ -905,7 +969,7 @@ export function buildImpactPickTargets(
 	}
 	const scripts = [...graph.scripts]
 		.filter((s) => s.path && s.path !== UNRESOLVED)
-		.sort((a, b) => displayPath(a.path).localeCompare(displayPath(b.path)));
+		.sort((a, b) => byName(displayPath(a.path), displayPath(b.path)));
 	for (const s of scripts) {
 		const rel = displayPath(s.path).replace(/\\/g, "/");
 		items.push({
@@ -918,7 +982,7 @@ export function buildImpactPickTargets(
 	}
 	const procs = [...graph.nodes]
 		.filter((n) => n.path && n.path !== UNRESOLVED && n.kind !== "unresolved")
-		.sort((a, b) => a.name.localeCompare(b.name) || displayPath(a.path).localeCompare(displayPath(b.path)));
+		.sort((a, b) => byName(a.name, b.name) || byName(displayPath(a.path), displayPath(b.path)));
 	for (const n of procs) {
 		const rel = displayPath(n.path).replace(/\\/g, "/");
 		items.push({

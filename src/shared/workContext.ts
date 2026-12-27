@@ -2,6 +2,7 @@ import { room, SMALL_BUDGET, SMALL_CONTEXT_CHARS, type ContextBudget } from "./c
 import { csvDelimiterForPath, parseCsv } from "./csv";
 import { frontMatter } from "./frontMatter";
 import { isFenceClose, matchFenceOpen, unclosedFenceIn } from "./markdownFences";
+import { byName } from "./nameOrder";
 import { dirName, resolvePath } from "./paths";
 import { summarizePlanForPrompt } from "./planSummary";
 import { isCatalog, registryTitle, toneOf } from "./projectDocs";
@@ -1065,7 +1066,7 @@ export function docsGoverningFile(
 	return chosen.sort(
 		(a, b) =>
 			(GOV_RANK[a.file.group] ?? 9) - (GOV_RANK[b.file.group] ?? 9) ||
-			a.file.name.localeCompare(b.file.name, undefined, { sensitivity: "base" }),
+			byName(a.file.name, b.file.name),
 	);
 }
 

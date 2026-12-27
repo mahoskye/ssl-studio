@@ -334,7 +334,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .sidebar.snap-hidden, .rightbar.snap-hidden, .bottom.snap-hidden { display: none; }
 @media (prefers-reduced-motion: reduce) { .splitter::before, .activity button { transition: none; } }
 .center { grid-row: 2; grid-column: 4; min-width: 0; min-height: 0; overflow: hidden; margin-bottom: var(--tray-gap); display: flex; flex-direction: column; }
-.app:not(:has(.rightbar)) .center { margin-right: var(--tray-gap); }
+.center.at-the-edge { margin-right: var(--tray-gap); }
 .editors { flex: 1 1 0; min-height: 0; min-width: 0; overflow: hidden; display: flex; gap: var(--tray-gap); }
 .editors.panel-maximized { display: none; }
 .splitter.y { flex: none; height: max(4px, var(--tray-gap)); cursor: row-resize; }
@@ -369,7 +369,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .output-channel-chevron { flex: none; color: var(--muted); font-size: calc(13px * var(--ui-scale)); }
 .bottom-bar .output-channel-menu > button:hover .output-channel-chevron,
 .bottom-bar .output-channel-menu > button[aria-expanded="true"] .output-channel-chevron { color: var(--fg); }
-@container bottom (max-width: 440px) {
+@container bottom (max-width: 33.8em) {
 	.bottom-bar { gap: 2px; padding: var(--space-1) var(--space-2); }
 	.bottom-tabs { gap: 2px; }
 	.bottom-tabs > button[role="tab"] { padding: var(--space-1) 3px; font-size: var(--text-xs); letter-spacing: .04em; }
@@ -385,29 +385,31 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	.output-channel-picker { min-width: 64px; margin-right: 2px; }
 	.bottom-bar .output-channel-menu > button { padding: 0 5px 0 7px; font-size: var(--text-xs); gap: var(--space-1); }
 }
-@container bottom (max-width: 580px) {
+@container bottom (max-width: 44.6em) {
 	.bottom-bar:has(.bottom-terminal-acts) { flex-wrap: wrap; row-gap: 2px; }
 	.bottom-bar:has(.bottom-terminal-acts) .bottom-tabs { flex: 1 0 100%; min-width: 0; }
 	.bottom-bar:has(.bottom-terminal-acts) .bottom-tab-acts { flex: 1 0 100%; min-width: 0; justify-content: flex-end; border-left: none; padding-left: 0; padding-top: 2px; border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent); }
 }
-@container bottom (max-width: 520px) {
+@container bottom (max-width: 40em) {
 	.bottom-bar:has(.bottom-output-acts) { flex-wrap: wrap; row-gap: 2px; }
 	.bottom-bar:has(.bottom-output-acts) .bottom-tabs { flex: 1 0 100%; min-width: 0; }
 	.bottom-bar:has(.bottom-output-acts) .bottom-tab-acts { flex: 1 0 100%; min-width: 0; justify-content: flex-end; border-left: none; padding-left: 0; padding-top: 2px; border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent); }
 	.bottom-bar:has(.bottom-output-acts) .bottom-output-acts { flex: 1 1 auto; min-width: 0; }
 	.bottom-bar:has(.bottom-output-acts) .output-channel-picker { flex: 1 1 0; width: auto; min-width: 0; max-width: none; }
 }
-@container bottom (max-width: 300px) {
+@container bottom (max-width: 23.1em) {
 	.bottom-tab-ext { display: none; }
 	.bottom-bar { flex-wrap: wrap; row-gap: 2px; }
 	.bottom-tabs { flex: 1 0 100%; min-width: 0; }
 	.bottom-tab-acts { flex: 1 0 100%; min-width: 0; justify-content: flex-end; border-left: none; padding-left: 0; padding-top: 2px; border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent); }
 }
-@container bottom (max-width: 260px) {
+@container bottom (max-width: 20em) {
 	.bottom-tabs { flex-wrap: wrap; gap: 1px 2px; }
-	.bottom-tabs > button[role="tab"] { padding: var(--space-1) 2px; letter-spacing: 0; }
+	.bottom-tabs > button[role="tab"] { padding: var(--space-1) 6px; letter-spacing: 0; }
+	/* The other files' problems are in the tab's tooltip: the room is for a gap between the names. */
+	.bottom-tabs .project-extra { display: none; }
 }
-@container bottom (max-width: 240px) {
+@container bottom (max-width: 18.5em) {
 	.bottom-bar { flex-wrap: wrap; row-gap: 2px; }
 	.bottom-tabs { flex: 1 0 100%; min-width: 0; }
 	.bottom-tab-acts { flex: 1 0 100%; min-width: 0; justify-content: flex-end; border-left: none; padding-left: 0; padding-top: 2px; border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent); }
@@ -457,8 +459,9 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .git-init-btn[aria-disabled="true"], .git-commit-btn[aria-disabled="true"] { opacity: 0.55; cursor: default; }
 .git-init-btn .codicon-glyph, .git-commit-btn .codicon-glyph { font-size: calc(14px * var(--ui-scale)); }
 
-.git-repo-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin: 0 var(--space-3) var(--space-2); padding: 1px 2px; flex: none; min-width: 0; }
-.git-branch-btn { flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: var(--space-2); padding: 2px var(--space-2); border-radius: var(--radius-sm); color: var(--fg); font-size: var(--text-md); font-weight: 500; text-align: left; }
+.git-repo-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); margin: 0 var(--space-3) var(--space-2); padding: 1px 2px; flex: none; min-width: 0; }
+/* The name keeps room for its first letters (Git.tsx): before it is cut to one, the buttons go to a line below. */
+.git-branch-btn { flex: 1 1 var(--name-room, auto); max-width: max-content; min-width: 0; display: inline-flex; align-items: center; gap: var(--space-2); padding: 2px var(--space-2); border-radius: var(--radius-sm); color: var(--fg); font-size: var(--text-md); font-weight: 500; text-align: left; }
 .git-branch-btn:hover { background: var(--hover); color: var(--strong-fg); }
 .git-branch-btn .codicon-glyph { flex: none; font-size: calc(13px * var(--ui-scale)); color: var(--accent); }
 .git-branch-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -662,7 +665,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .history-row.pinned .history-main .label { font-weight: 500; }
 .history-sub, .history-sha { flex: none; white-space: nowrap; font-size: var(--text-xs); color: var(--muted); }
 .history-sha { font-family: var(--code-font); }
-@container history (max-width: 260px) {
+@container history (max-width: 20em) {
 	.history-sub, .history-sha { display: none; }
 }
 .history-base-pill { flex: none; padding: 0 5px; border-radius: var(--radius-sm); background: var(--button-bg); color: var(--button-fg); font-size: 10px; font-weight: 600; line-height: 1.5; }
@@ -703,7 +706,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .tree-row.problem .meta { font-family: var(--code-font); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; min-width: 5ch; align-self: start; padding-top: 1px; }
 /* A narrow list: the code and the place go on a line under the message. Beside it, a long code
    (iif_guard_ineffective) left the message no width at all. */
-@container problems (max-width: 420px) {
+@container problems (max-width: 32.3em) {
 	.tree-row.problem { grid-template-columns: calc(18px * var(--ui-scale)) minmax(0, 1fr) auto; row-gap: 2px; }
 	.tree-row.problem .label { grid-column: 2 / -1; }
 	.tree-row.problem .code { grid-column: 2; grid-row: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
@@ -779,7 +782,9 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .open-editor-row.dirty .open-editor-close:focus-visible .open-editor-dot { display: none; }
 .open-editor-row.dirty .open-editor-close:hover .open-editor-x,
 .open-editor-row.dirty .open-editor-close:focus-visible .open-editor-x { display: inline-block; }
-.open-editor-folder { max-width: 12ch; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+/* The name comes first: the folder has what is left beside it. */
+.open-editor-row .label { flex: 0 1 auto; }
+.open-editor-folder { flex: 1 1 0; min-width: 0; max-width: 12ch; margin-left: auto; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: right; }
 /* A row's menu (panels/RowMenu.tsx) looks like every other menu, opens where it was asked for, and closes on a click anywhere else. */
 .row-menu-shade { position: fixed; inset: 0; z-index: 84; }
 .row-menu-host { position: fixed; inset: 0; pointer-events: none; z-index: 85; }
@@ -920,7 +925,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .tab.drop-before { box-shadow: inset 2px 0 0 var(--accent); }
 .tabs.drop-end::after { content: ""; flex: none; width: 2px; background: var(--accent); }
 /* Clean border on a single editor group; subtle top accent only when disambiguating split groups. */
-.editors:has(> .group + .group) .group.active .tab.active { box-shadow: inset 0 2px 0 var(--editor-accent); }
+.editors.split .group.active .tab.active { box-shadow: inset 0 2px 0 var(--editor-accent); }
 .tab:focus-visible { outline-offset: -2px; }
 .tab .name { overflow: hidden; text-overflow: ellipsis; max-width: 20ch; }
 @media (prefers-reduced-motion: reduce) { .tab { transition: none; } }
@@ -986,8 +991,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .start-ways .start-label { color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .start-ways .hint { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .start-ways kbd { margin-left: auto; flex: none; font: inherit; font-size: var(--text-sm); color: var(--muted); padding: 0 var(--space-3); border: 1px solid var(--input-border); border-radius: var(--radius-sm); background: var(--input-bg); white-space: nowrap; }
-@container (max-width: 340px) { .start-ways .hint { display: none; } }
-@container (max-width: 240px) { .start-ways kbd { display: none; } }
+@container (max-width: 26.2em) { .start-ways .hint { display: none; } }
+@container (max-width: 18.5em) { .start-ways kbd { display: none; } }
 .start .start-foot { margin: var(--space-5) 0 0 var(--space-4); }
 
 .diff { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
@@ -1065,15 +1070,15 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .pt-file-dir { flex: 1 1 24px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); color: var(--muted); }
 .pt-file-loc { flex: none; font-family: var(--code-font); font-size: var(--text-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
 .problems-table-divider { display: flex; align-items: center; padding: 2px var(--space-3); background: color-mix(in srgb, var(--fg) 2.5%, var(--panel-bg)); border-top: 1px solid var(--border); border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-@container problems (max-width: 480px) {
+@container problems (max-width: 36.9em) {
 	.problems-table-head, .problems-table-row { grid-template-columns: 24px minmax(80px, 1fr) minmax(84px, 128px); }
 	.pt-code, .pt-file-dir { display: none; }
 }
-@container problems (max-width: 420px) {
+@container problems (max-width: 32.3em) {
 	.problems .tree-row.problem .label { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
 	.problems-file-dir { display: none; }
 }
-@container problems (max-width: 260px) {
+@container problems (max-width: 20em) {
 	.problems-current-tag, .problems-divider-count { display: none; }
 }
 .output-wrap { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
@@ -1131,7 +1136,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .term-tab-row.selected .term-tab-acts { background: var(--selected); }
 .term-tab-act { display: inline-flex; align-items: center; justify-content: center; width: calc(20px * var(--ui-scale)); height: calc(20px * var(--ui-scale)); padding: 0; border-radius: var(--radius-sm); color: var(--muted); }
 .term-tab-act:hover { color: var(--strong-fg); background: color-mix(in srgb, var(--fg) 10%, transparent); }
-@container bottom (max-width: 480px) {
+@container bottom (max-width: 36.9em) {
 	.term-tabs { display: none; }
 }
 .sev.error { color: var(--error); }
@@ -1683,13 +1688,13 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .mode-switch button { font-size: var(--text-sm); padding: var(--space-1) var(--space-4); border: 0; border-radius: var(--radius-sm); color: var(--muted); line-height: 1.3; }
 .mode-switch button:hover { color: var(--strong-fg); background: transparent; }
 .mode-switch button.on { background: var(--side-bg); color: var(--strong-fg); font-weight: 500; box-shadow: 0 1px 2px rgb(0 0 0 / .16); }
-@container editor-group (max-width: 340px) {
+@container editor-group (max-width: 26.2em) {
 	.tabs-row .mode-switch button { padding: var(--space-1) var(--space-2); font-size: var(--text-xs); }
 	.tabs-row .tabs-scroll-btn { width: calc(18px * var(--ui-scale)); }
 	.tabs-row .tab { padding: 0 var(--space-1) 0 var(--space-2); gap: var(--space-1); }
 	.tabs-row .tab .name { max-width: 12ch; }
 }
-@container editor-group (max-width: 260px) {
+@container editor-group (max-width: 20em) {
 	.tabs-row .mode-switch { display: none; }
 }
 .editor-row.hidden { display: none; }
@@ -1919,11 +1924,11 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 @media (prefers-reduced-motion: reduce) {
 	.wb-region-drop { transition: none; }
 }
-@container blocks (max-width: 480px) {
+@container blocks (max-width: 36.9em) {
 	.wb-stats { display: none; }
 	.blocks-bar-acts { margin-left: 0; flex: 1; justify-content: flex-end; }
 }
-@container blocks (max-width: 400px) {
+@container blocks (max-width: 30.8em) {
 	.blocks-bar { padding: var(--space-2) var(--space-3); }
 	.blocks-scroll { padding: var(--space-3) var(--space-3) var(--space-8); }
 	.wb-region-body { padding: var(--space-2) var(--space-2) var(--space-1); }
@@ -1937,7 +1942,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	.wb-gutter { width: 34px; }
 	.wb-code-row { grid-template-columns: 34px minmax(0, 1fr); }
 }
-@container blocks (max-width: 310px) {
+@container blocks (max-width: 23.8em) {
 	.blocks-bar-long { display: none; }
 }
 
@@ -1995,6 +2000,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .graph-list li .hint { margin: 0 0 0 var(--space-3); }
 .graph-list-focus { margin-left: var(--space-3); color: var(--muted); font-size: var(--text-sm); }
 .graph-list-focus[aria-pressed="true"] { color: var(--accent); }
+.graph-list > .graph-uncalled { padding: 0; }
 /* Around a focus the list opens with the answer: what calls it and what it calls, side by side where there is room. */
 .graph-around > h3 { margin-top: 0; font-size: var(--text-lg); }
 .graph-around-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: var(--space-5); margin-bottom: var(--space-5); }
@@ -2015,8 +2021,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .picture-map .mm-node { fill: color-mix(in srgb, var(--fg) 38%, transparent); stroke: none; }
 .picture-map .mm-mark { fill: var(--accent); stroke: none; }
 .picture-map:hover { opacity: 1; }
-/* What the pointer is on, in words, at the foot of the picture and clear of its corner map. */
-.graph-said { position: absolute; left: var(--space-4); bottom: var(--space-4); max-width: calc(100% - 250px); margin: 0; padding: var(--space-1) var(--space-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; font-size: var(--text-sm); color: var(--fg); background: color-mix(in srgb, var(--side-bg) 92%, transparent); border: 1px solid var(--input-border); border-radius: var(--radius-md); box-shadow: var(--shadow); }
+/* What the pointer is on, in words, at the foot of the picture and clear of its corner map, which takes this much at most (canvas.ts, MAP_MAX and MAP_SHARE). */
+.graph-said { position: absolute; left: var(--space-4); bottom: var(--space-4); max-width: calc(100% - min(200px, 24%) - 50px); margin: 0; padding: var(--space-1) var(--space-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; font-size: var(--text-sm); color: var(--fg); background: color-mix(in srgb, var(--side-bg) 92%, transparent); border: 1px solid var(--input-border); border-radius: var(--radius-md); box-shadow: var(--shadow); }
 /* The text editor's outline of the file: quiet too, until it is pointed at or dragged. */
 /* The drawing is faint, and not what it is drawn on: a long line runs on under the map, and showed through it. */
 .monaco-editor .minimap canvas { opacity: .5; transition: opacity .15s; }
@@ -2300,7 +2306,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .cust-runtime-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 6px; border-radius: var(--radius-sm); background: var(--panel-bg); border: 1px solid var(--border); }
 .cust-runtime-desc { font-size: var(--text-xs); color: var(--muted); overflow-wrap: anywhere; }
 /* Narrow container collapse for both Settings & Customizations so 720px layouts never overflow */
-@container settings (max-width: 620px) {
+@container settings (max-width: 47.7em) {
 	.settings-topbar { padding: var(--space-2) var(--space-3) 0; }
 	.settings-split { flex-direction: column; }
 	.settings-toc { width: 100%; flex-direction: row; flex-wrap: wrap; overflow: visible; border-right: 0; border-bottom: 1px solid var(--border); padding: var(--space-2); gap: 4px; }
@@ -2308,16 +2314,16 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	.settings-toc-item.active { box-shadow: inset 0 -2px 0 var(--accent); }
 	.settings-content { padding: var(--space-3) var(--space-3) var(--space-6); }
 }
-@container kb (max-width: 560px) {
+@container kb (max-width: 43.1em) {
 	.settings-kb-head, .settings-kb-row { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto; column-gap: var(--space-2); }
 	.settings-kb-head > :nth-child(3), .settings-kb-head > :nth-child(4), .kb-ctx, .kb-src { display: none; }
 }
-@container kb (max-width: 320px) {
+@container kb (max-width: 24.6em) {
 	.settings-kb-head { display: none; }
 	.settings-kb-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 4px; }
 	.kb-cmd { grid-column: 1 / -1; }
 }
-@container cust (max-width: 620px) {
+@container cust (max-width: 47.7em) {
 	.cust-topbar { padding: var(--space-2) var(--space-3); }
 	.cust-split { flex-direction: column; }
 	.cust-nav { width: 100%; flex-direction: row; flex-wrap: wrap; overflow: visible; border-right: 0; border-bottom: 1px solid var(--border); padding: var(--space-2); gap: 4px; }
@@ -2451,13 +2457,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 
 /* Project: the set-up offer, the Docs panel and rendered Markdown. */
 /* The text keeps a readable measure: where there is less than that beside the two answers, they go under it, to the right, instead of leaving it a word to a line. */
-.setup-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-3) var(--space-4); padding: var(--space-3) var(--space-5); font-size: var(--text-md); background: var(--side-bg); border-bottom: 1px solid var(--border); }
-.setup-bar span { flex: 1 1 calc(260px * var(--ui-scale)); min-width: 0; }
-.setup-actions { flex: none; display: flex; align-items: center; gap: var(--space-4); }
-.setup-bar button { white-space: nowrap; }
-.setup-bar button:not(.primary) { padding: var(--space-3) var(--space-5); color: var(--muted); }
-.docs-setup { padding: 0 var(--space-5) var(--space-4); }
-.docs-setup .hint { margin: 0 0 var(--space-4); }
+.docs-setup button.link { padding: 0; white-space: nowrap; }
+.panel-read-only { display: flex; align-items: center; gap: var(--space-2); }
 .group-head .folder { text-transform: none; letter-spacing: 0; }
 /* A heading that folds its group: a bar across the list with its own ground and a twisty, so that it is not taken for one of the files under it. */
 .group-head.foldable, .doc-kind.foldable { display: flex; align-items: center; gap: var(--space-2); cursor: pointer; user-select: none; white-space: nowrap; }
@@ -2500,7 +2501,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .doc-row.doc-more .label { color: var(--muted); }
 /* In a narrow panel the title has the room: a state is a dot in its tone (the word is in the row's tooltip), and a note that only repeats where the row sits is left out. */
 [data-panel="docs"] { container: docs / inline-size; }
-@container docs (max-width: 380px) {
+@container docs (max-width: 29.2em) {
 	/* Every dot keeps the room the ringed one needs (3px each side), so done, waiting and under way line up in one column. */
 	.doc-row .doc-status { flex: none; box-sizing: border-box; width: 8px; height: 8px; margin: 0 3px; padding: 0; overflow: hidden; font-size: 0; border-radius: 50%; border-color: var(--muted); }
 	.doc-row .doc-status.tone-done { background: var(--ok, var(--fg)); border-color: transparent; }
@@ -2520,7 +2521,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	.doc-row .meta.warn::before { content: "\ea6c"; font: normal var(--text-md)/1 codicon; }
 }
 /* Narrower still, how far a ticket is waits in the tooltip as well; what a finished one has open does not. */
-@container docs (max-width: 230px) {
+@container docs (max-width: 17.7em) {
 	.doc-row .doc-tasks:not(.doc-left-open) { display: none; }
 }
 .doc-row .meta .short { display: none; }
@@ -2568,7 +2569,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .md-work-group li button { text-align: left; overflow-wrap: anywhere; }
 .md-work-note { color: var(--muted); font-size: var(--text-sm); }
 .md-work + .md { padding-top: var(--space-6); }
-@container (max-width: 520px) { .md-work-group { grid-template-columns: 1fr; gap: var(--space-1); } }
+@container (max-width: 40em) { .md-work-group { grid-template-columns: 1fr; gap: var(--space-1); } }
 /* What links to the document, under its text. */
 .md-linked { margin: var(--space-6) var(--space-7) var(--space-7); padding-top: var(--space-4); border-top: 1px solid var(--border); font-size: var(--text-md); }
 .md-linked h2 { margin: 0 0 var(--space-3); font-size: var(--text-sm); font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
@@ -2583,7 +2584,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .doc-status.tone-off { text-decoration: line-through; color: var(--muted); }
 
 /* A table of values, as a table: sticky header + sticky key column, single-row toolbar (ADR 0027), literal CSV cells. */
-.table-view { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.table-view { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+/* The frame of a table that has the keyboard lies over its rows: an outline is drawn under what stays put as they scroll. */
+.table-view:focus-visible { outline: none; }
+.table-view:focus-visible::after { content: ""; position: absolute; inset: 0; z-index: 7; border: 2px solid var(--accent); pointer-events: none; }
 .table-bar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-4); border-bottom: 1px solid var(--border); background: var(--tab-bg); }
 .table-bar .filter { width: clamp(96px, 11vw, 156px); margin: 0; }
 .table-bar .hint { margin: 0; white-space: nowrap; font-size: var(--text-sm); }
@@ -2861,6 +2865,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .md th, .md td { border: 1px solid var(--border); padding: var(--space-2) var(--space-5); text-align: left; vertical-align: top; overflow-wrap: normal; }
 .md th, .md td.short { white-space: nowrap; }
 .md th { background: var(--side-bg); font-weight: 600; }
+/* In the conversation a table has the width of a side panel: its words go on to a next line, in a name of code too, before it is wider than that. */
+.entry .md th, .entry .md td { min-width: 6em; white-space: normal; overflow-wrap: anywhere; }
 .md hr { border: 0; border-top: 1px solid var(--border); margin: 1.5em 0; }
 .md img { max-width: 100%; }
 
@@ -5092,7 +5098,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	gap: 4px;
 	align-items: center;
 }
-@container debug-panel (max-width: 320px) {
+@container debug-panel (max-width: 24.6em) {
 	.debug-param-row {
 		grid-template-columns: minmax(76px, 0.9fr) minmax(0, 1.25fr) calc(20px * var(--ui-scale));
 	}
@@ -5113,7 +5119,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 		grid-row: 2;
 	}
 }
-@container debug-panel (max-width: 240px) {
+@container debug-panel (max-width: 18.5em) {
 	.debug-param-row {
 		gap: 3px;
 	}
@@ -5476,7 +5482,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .debug-subtab-count.warn {
 	background: color-mix(in srgb, var(--warning) 16%, var(--side-bg));
 }
-@container bottom (max-width: 480px) {
+@container bottom (max-width: 36.9em) {
 	.debug-subtabs-bar {
 		flex-wrap: wrap;
 		gap: 4px;
@@ -6127,9 +6133,6 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .git-repo-section-body .git-empty-repo.compact {
 	margin: var(--space-1) var(--space-3) var(--space-2);
 	gap: var(--space-2);
-}
-.git-repo-ro-banner {
-	margin: 0 var(--space-3) var(--space-2);
 }
 .git-graph-repo-tag {
 	font-size: var(--text-xs);

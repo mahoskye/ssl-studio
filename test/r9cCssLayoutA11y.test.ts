@@ -87,6 +87,13 @@ describe("R9C CSS syntax, custom properties & --accent-fg contract", () => {
 		}
 	});
 
+	test("no style asks the app's outer parts what they hold, which restyles every label in the window at each letter", () => {
+		const outer = /(?:^|[\s,(>+~])(?:\*|html|body|main|aside|:root|#app|\.(?:app|center|editors|group|sidebar|rightbar|bottom|panel-body|editor-sheet|cm-editor|cm-content|monaco-editor))(?:[.:[][^\s>+~,{]*?)?:has\(/;
+		for (const rel of CSS_FILES)
+			for (const [at, line] of read(rel).split("\n").entries()) if (outer.test(line)) expect(`${rel}:${at + 1} ${line.trim()}`).toBe("a class on the element itself");
+		expect(outer.test(".app:not(:has(.rightbar)) .center {") && outer.test("  .editors.x:has(> .group) .tab {")).toBe(true);
+	});
+
 	test("every var(--...) across all 8 CSS files is defined in CSS or is a known inline runtime variable", () => {
 		// Element-scoped inline variables injected dynamically by TS views/decorations.
 		const RUNTIME_INLINE_VARS = new Set([
@@ -97,6 +104,7 @@ describe("R9C CSS syntax, custom properties & --accent-fg contract", () => {
 			"--md-list-lead",
 			"--md-list-indent",
 			"--md-live-mono",
+			"--name-room",
 			"--region",
 			"--right",
 			"--w",
@@ -340,22 +348,6 @@ describe("R9C strict Z-index hierarchy across all stylesheets, cmTheme.ts & cmCo
 		// Higher where the box a question to the agent is written in is under them (Agent.tsx).
 		expect(toasts).toContain("bottom: calc(var(--status-height) + var(--space-3));");
 		expect(toasts).not.toContain("bottom: 36px");
-	});
-});
-
-describe("The set-up offer in a narrow window", () => {
-	test("its two answers go under the text as a pair, rather than leave the text a word to a line", () => {
-		const bar = blockOf(styleCss, /^\.setup-bar\s*\{/m);
-		expect(bar).toContain("flex-wrap: wrap;");
-		expect(bar).toContain("justify-content: flex-end;");
-		// The text asks for a measure it can be read at; with less than that beside the answers, they wrap.
-		expect(blockOf(styleCss, /^\.setup-bar span\s*\{/m)).toContain("flex: 1 1 calc(260px * var(--ui-scale));");
-		expect(blockOf(styleCss, /^\.setup-actions\s*\{/m)).toContain("flex: none;");
-		// One group, so "Not now" never drops to a row of its own under "Set up project".
-		const app = read("src/view/App.tsx");
-		const group = /<div class="setup-actions">([\s\S]*?)<\/div>/.exec(app)?.[1] ?? "";
-		expect(group).toContain("Set up project");
-		expect(group).toContain("Not now");
 	});
 });
 

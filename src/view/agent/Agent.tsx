@@ -30,7 +30,7 @@ import {
 	type InstructionItem,
 } from "../../shared/agentCustomizations";
 import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
-import { activeDoc, activePath, applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, log, notify, onWorkspaceFullReset, openFile, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, log, mention, notify, onWorkspaceFullReset, openFile, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import {
 	activeThreadWorkspaceKey,
 	agent,
@@ -104,7 +104,9 @@ import { feedOf, GO_ON, lastAsked, questionParts, TURN_ENDED, type FeedRow } fro
 import { Waited } from "./Waited";
 import { wrapInCodeFence } from "../../shared/markdownFences";
 import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdownReviewExtraction, type ExtractedPlanTestCase } from "../../shared/menuBar";
-import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
+import { baseName, dirName, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
+import { folderParts } from "../../shared/docSections";
+import { byName } from "../../shared/nameOrder";
 import { summarizePlanForPrompt } from "../../shared/planSummary";
 import { DOC_FOLDERS, frontValue, isCatalog, promptText, registryTitle, slug } from "../../shared/projectDocs";
 import type {
@@ -127,7 +129,7 @@ import { ask as askDialog, browseWorkspaceFile, choose, quickPick, quickPickMany
 import { refreshDocAudit } from "../docAudit";
 import { gitRepos, gitStatus, gitVersion, repoForPath } from "../git";
 import { addPlanTest, parsePlan, planTestsOf, printPlan } from "../plan/model";
-import { docs, createFileWithText } from "../project";
+import { docs, createFileWithText, isTestScript } from "../project";
 import { appendNoteToTicket, promoteToKnowledge, saveAsSnippet, staleCatalogSummary, staleCatalogSummaryAsync, ticketAtHand, updateCatalogs, workPrompt } from "../projectDocs";
 import { languageFor } from "../editor/languages";
 import { recall, remember } from "../graph/canvas";
@@ -218,7 +220,7 @@ export function attachFileToAgent(path: string) {
 		}
 	});
 	showPanel("agent");
-	notify(`Attached ${baseName(path)} to Agent context.`);
+	mention(`Attached ${baseName(path)} to Agent context.`);
 }
 
 // Module-level Agent context & draft controls so panel switches preserve unsent work and `Ctrl+Alt+I` shares the exact same selections.
@@ -1263,12 +1265,14 @@ async function prepareContextDelta(
 		const described = await describedTables(`${code}\n${contextSnapshot?.question ?? ""}`, all, budget, (path) => readForPrompt(path, root));
 		const count = described.tables?.length ?? 0;
 		// Always in the same order: the same tables are then not sent again when another script is open.
-		const said = tablesSaid({ ...described, tables: described.tables?.toSorted((a, b) => a.name.localeCompare(b.name)) });
+		const said = tablesSaid({ ...described, tables: described.tables?.toSorted((a, b) => byName(a.name, b.name)) });
 		if (said.length) addSlice("tables", count ? `${count} ${count === 1 ? "table" : "tables"}` : "table names", said.join("\n"));
 	}
 
 	// 3c. Which scripts there are, by path. Asked for a handover or a plan, a model otherwise names scripts nobody wrote.
-	const codeFiles = root ? await backend.catalogFiles("code").catch(() => null) : null;
+	// The backend names them from the folder of the code on.
+	const codeFolder = root ? resolvePath(root, snapshot(state).project?.code ?? "src") : "";
+	const codeFiles = root ? ((await backend.catalogFiles("code").catch(() => null))?.map((path) => resolvePath(codeFolder, path)) ?? null) : null;
 	if (codeFiles) addSlice("scripts", codeFiles.length ? `${codeFiles.length} script ${codeFiles.length === 1 ? "name" : "names"}` : "no scripts yet", scriptsSaid(codeFiles.map((path) => relativeTo(root, path).replace(/\\/g, "/")), activeDocNow ? relativeTo(root, activeDocNow.path).replace(/\\/g, "/") : "", room(SCRIPT_NAMES_CHARS, budget)));
 
 	// 4. Project Registries (unified across Turn 1 and Turn 2+: ticket-filtered rows when a ticket is active!).
@@ -1297,8 +1301,10 @@ async function prepareContextDelta(
 	const known = matchingRules.some((r) => /ssl-language-essentials/i.test(r.id));
 	// The script a new one is to look like is the first one that was in front: another file is no reason to send it again.
 	const told = alreadySent.has("ssl-essentials");
-	const layout = told ? "" : sslLayout(await scriptBeside(codeFiles ?? [], activeDocNow?.path, root));
-	if (!told) addSlice("ssl-essentials", known ? "script layout" : "SSL essentials", known ? layout : `${SSL_ESSENTIALS_GUARDRAIL}\n\n${layout}`);
+	const beside = told ? undefined : await scriptBeside(codeFiles ?? [], activeDocNow?.path, root);
+	const layout = told ? "" : sslLayout(beside);
+	// The beginning of a script goes along: which one is said, also where no code was to go with the question.
+	if (!told) addSlice("ssl-essentials", `${known ? "script layout" : "SSL essentials"}${beside ? `, how ${baseName(beside.name)} begins` : ""}`, known ? layout : `${SSL_ESSENTIALS_GUARDRAIL}\n\n${layout}`);
 
 	return finish();
 }
@@ -1309,15 +1315,20 @@ const BEGINS_LINES = 40;
 /**
  * The beginning of a script that a new one is to look like: the one in front, or the first beside it. An inherited
  * project of forty scripts with short headings got new ones with the long heading of ours, for want of being shown one.
+ * One that is empty, as a new file is, shows nothing: the next is taken.
  */
 async function scriptBeside(paths: readonly string[], open: string | undefined, root: string): Promise<{ name: string; begins: string } | undefined> {
-	const scripts = paths.filter((path) => /\.ssl$/i.test(path) && !/tests?(\.ssl|[\\/])/i.test(path));
-	const folder = open?.slice(0, open.lastIndexOf("/") + 1);
-	const path = scripts.find((each) => open && canonical(each) === canonical(open)) ?? scripts.find((each) => folder && each.startsWith(folder)) ?? scripts[0];
-	if (!path) return undefined;
-	const text = (await readForPrompt(path, root)) ?? "";
-	const begins = text.split(/\r?\n/).slice(0, BEGINS_LINES).join("\n").trim().slice(0, 2400);
-	return begins ? { name: relativeTo(root, path).replace(/\\/g, "/"), begins } : undefined;
+	// A test, or a snippet kept with the documents, is no example of the project's code, in front or not.
+	const docs = folderParts(snapshot(state).project?.docs ?? "docs");
+	const isExample = (path: string) => /\.ssl$/i.test(path) && !isTestScript(path) && !(docs.length && isInside(joinPath(root, ...docs), path));
+	const scripts = paths.filter(isExample);
+	const inOrder = new Set([...(open && isExample(open) ? [open] : []), ...scripts.filter((each) => open && isInside(dirName(open), each)), ...scripts]);
+	for (const path of [...inOrder].slice(0, 8)) {
+		const text = (await readForPrompt(path, root)) ?? "";
+		const begins = text.split(/\r?\n/).slice(0, BEGINS_LINES).join("\n").trim().slice(0, 2400);
+		if (begins) return { name: relativeTo(root, path).replace(/\\/g, "/"), begins };
+	}
+	return undefined;
 }
 
 /**
@@ -2287,7 +2298,7 @@ function EntryView(props: { entry: Entry }) {
 			const bGov = govPaths.has(canonical(b.path)) ? 0 : 1;
 			const aTkt = curTicket && (a.ticket?.toLowerCase() === curTicket || a.tickets?.some((t) => t.toLowerCase() === curTicket)) ? 0 : 1;
 			const bTkt = curTicket && (b.ticket?.toLowerCase() === curTicket || b.tickets?.some((t) => t.toLowerCase() === curTicket)) ? 0 : 1;
-			return aGov - bGov || aTkt - bTkt || (a.title || a.name).localeCompare(b.title || b.name);
+			return aGov - bGov || aTkt - bTkt || byName(a.title || a.name, b.title || b.name);
 		});
 
 		const pickedPlan = await quickPick<DocFile>({
@@ -3428,7 +3439,7 @@ export function AgentPanel() {
 			const nextPinned = !activeThread.pinned;
 			const ok = await pinThread(activeThread.id, nextPinned);
 			if (ok && stillSameWs()) {
-				notify(nextPinned ? "Pinned current conversation." : "Unpinned current conversation.");
+				mention(nextPinned ? "Pinned current conversation." : "Unpinned current conversation.");
 			}
 			return;
 		}

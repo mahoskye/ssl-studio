@@ -1,6 +1,7 @@
 // App commands: the command list shows them, the keyboard runs them.
 // A command's keys are in DEFAULT_KEYS and nowhere else; the user's own are
 // in the `keys` setting.
+import type { Side } from "../shared/conflicts";
 import { stashName } from "../shared/gitStatus";
 import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
 import { OS, shownPath } from "../shared/osWords";
@@ -13,7 +14,7 @@ import { pickLanguageMode } from "./editor/languagePicker";
 import { displayEditorKey, editorKeysOf, editorTakesKey, liveTakesKey, markdownKeysNow } from "./editor/editorKeys";
 import { installEditorEnterGuard } from "./editor/enterGuard";
 import { editorCommandLabel, isEditorCommand, LIVE_EDITOR_COMMANDS, sentenceCase } from "../shared/editorKeymap";
-import { activeLiveEditor, isInMarkdownTextEditor, saveMarkdownSyncAnchor } from "./editor/liveBridge";
+import { activeLiveEditor, isInMarkdownTextEditor, markdownBoxTakes, placeInSource, saveMarkdownSyncAnchor, whyNotFromABox } from "./editor/liveBridge";
 import { linkWritten } from "../shared/docLinks";
 import { folderParts } from "../shared/docSections";
 import { canFormatNonSsl } from "../shared/format";
@@ -32,7 +33,7 @@ import { applyTextEdits } from "./lsp/edits";
 import { lspAnswering, session, sslFormatFailure } from "./lsp/session";
 import { symbols } from "./panels/Objects";
 import { symbolPath } from "./editor/regions";
-import { leaveReview } from "./editor/Review";
+import { leaveReview, otherFileInFront, review } from "./editor/Review";
 import { openStyleProfile } from "./StyleProfile";
 import { crowdedOut, layoutWasReset, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
 import { explorerDelete, explorerNewFile, explorerNewFolder, explorerMove, explorerRename, explorerRevealInFileManager, showExplorerAtOpenFile, showInExplorer } from "./panels/Explorer";
@@ -47,7 +48,8 @@ import { lineChanges } from "../shared/lineDiff";
 import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
 import { defaultLayout, type DocFile, type GitMergeHow, type GitMergeResult, type Settings, type SettingsPatch } from "../shared/protocol";
-import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
+import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, ON_THE_TEXT, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
+import { byName } from "../shared/nameOrder";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { resolveMarkdownMode, resolvePlanMode, resolveTableTextMode } from "../shared/viewModes";
 import { installRecentTabs, stepRecent } from "./recentTabs";
@@ -93,7 +95,7 @@ import {
 } from "./projectDocs";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, manageTemplates, newNoteFromTemplate } from "./templater";
 import { defaultKeysForPlatform, displayKeyForPlatform, editorKeyLeft, effectiveKeys, isMacPlatform, isModifierKey, keyNamesByLetter, keyNamesForPlatform, keysOf, type KeyPress } from "./keys";
-import { anyMenuOpen, modalOpen, setFocusFallback } from "./modal";
+import { anyMenuOpen, modalOpen, setFocusFallback, setPaletteKeys } from "./modal";
 import { noteUsed } from "./quickRank";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 import {
@@ -127,6 +129,7 @@ import {
 	keepTab,
 	liveSettingsForPath,
 	nextTab,
+	mentionDone,
 	notify,
 	notifyServerDown,
 	openFile,
@@ -303,10 +306,12 @@ const selectedSearchSeed = (): string | undefined => {
 	return raw;
 };
 /** Puts text on the clipboard: by the app's own way where there is one, by the web view's otherwise. */
-export async function copyText(text: string, said: string) {
-	const copied = (await backend.clipboard(text).catch(() => false)) || (await navigator.clipboard?.writeText(text).then(() => true, () => false));
+export async function copyText(text: string, said?: string) {
+	const copied = Boolean((await backend.clipboard(text).catch(() => false)) || (await navigator.clipboard?.writeText(text).then(() => true, () => false)));
 	// What could not be copied is shown, so that it can be copied by hand.
-	notify(copied ? said : `Could not reach the clipboard. It was: ${text.length > 300 ? `${text.slice(0, 300)}…` : text}`, copied ? "info" : "error");
+	if (!copied) notify(`Could not reach the clipboard. It was: ${text.length > 300 ? `${text.slice(0, 300)}…` : text}`, "error");
+	else if (said) notify(said);
+	return copied;
 }
 
 /** A file's path, whole or from the project's folder, with the slashes the system writes; or its name alone. */
@@ -362,15 +367,7 @@ function toggleMarkdownMode() {
 	const next = currentMode === "read" ? (cur.settings.livePreview === false ? "source" : "live") : "read";
 	if (currentMode === "source" && next !== "source") {
 		const editor = activeEditor();
-		if (editor?.getModel()) {
-			const pos = editor.getPosition();
-			const topLine = editor.getVisibleRanges()[0]?.startLineNumber ?? pos?.lineNumber ?? 1;
-			saveMarkdownSyncAnchor(g, path, {
-				line: pos?.lineNumber ?? 1,
-				column: pos?.column ?? 1,
-				topLine,
-			});
-		}
+		if (editor?.getModel()) saveMarkdownSyncAnchor(g, path, placeInSource(editor));
 	}
 	setMarkdownMode(path, next, g);
 	if (next !== "read") queueMicrotask(focusEditor);
@@ -582,7 +579,7 @@ export const commands: Command[] = [
 	{ id: "copy-path", label: "Copy path", detail: "The open file's whole path", run: () => void copyPath("whole") },
 	{ id: "copy-relative-path", label: "Copy path in the project", detail: "The open file's relative path, from the project's folder", run: () => void copyPath("relative") },
 	{ id: "copy-file-name", label: "Copy file name", detail: "The open file's name, without its folder", run: () => void copyPath("name") },
-	{ id: "word-wrap", label: "Toggle word wrap", detail: "Long lines wrapped at the editor's edge, or not", run: () => void switchSetting("wordWrap", !state.settings.wordWrap, (settings) => Boolean(settings.wordWrap)) },
+	{ id: "word-wrap", label: "Toggle word wrap", detail: "Long lines wrapped at the editor's edge, or not", run: () => (isMarkdown(otherFileInFront() ?? activePath()) ? notify("The lines of a document are always wrapped.") : void switchSetting("wordWrap", !state.settings.wordWrap, (settings) => Boolean(settings.wordWrap))) },
 	{ id: "live-preview", label: "Toggle Markdown live preview", detail: "A document drawn as it is written, or as its plain text", run: () => { const next = snapshot(state).settings.livePreview === false; syncLivePreviewMode(next); void switchSetting("livePreview", next, (settings) => settings.livePreview !== false).then((ok) => { if (!ok) syncLivePreviewMode(snapshot(state).settings.livePreview !== false); }); } },
 	{ id: "toggle-markdown-reading-highlight", label: "Toggle Markdown reading highlight", detail: "Subtly dim lines below the active cursor or mouse pointer in Markdown Live and Read views", run: () => void switchSetting("markdownReadingHighlight", state.settings.markdownReadingHighlight === false, (settings) => settings.markdownReadingHighlight !== false) },
 	{ id: "toggle-markdown-mode", label: "Toggle Markdown Live / Read view", detail: "Switch a Markdown note between Live Preview editing and Reading view", run: toggleMarkdownMode },
@@ -710,9 +707,10 @@ export const commands: Command[] = [
 	{ id: "git-previous-conflict", label: "Git: Previous Conflict", detail: "Go to the one before", run: () => void goToConflictCommand(true) },
 	{ id: "git-accept-all-current", label: "Git: Accept All Current", detail: "In every conflict of this file, keep what is here", run: () => void acceptAllCommand("current") },
 	{ id: "git-accept-all-incoming", label: "Git: Accept All Incoming", detail: "In every conflict of this file, take what comes in", run: () => void acceptAllCommand("incoming") },
+	{ id: "git-accept-all-both", label: "Git: Accept All Both", detail: "In every conflict of this file, keep both, what is here first", run: () => void acceptAllCommand("both") },
 	{ id: "git-fetch", label: "Git: Fetch", detail: "Ask the remote what is new, without changing any file", run: () => void gitRemoteForRepo("fetch") },
 	{ id: "git-pull", label: "Git: Pull", detail: "Bring in what the branch on the remote has", run: () => void gitRemoteForRepo("pull") },
-	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote", run: () => void gitRemoteForRepo("push") },
+	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote, or publish a branch that is new", run: () => void gitRemoteForRepo("push") },
 	{ id: "git-amend", label: "Git: Amend Last Commit…", detail: "Add what is staged to the last commit, or change its message, while no remote has it", run: () => void gitLastCommitCommand("amend") },
 	{ id: "git-undo-commit", label: "Git: Undo Last Commit", detail: "Take the last commit back and leave its changes staged, while no remote has it", run: () => void gitLastCommitCommand("undo") },
 	{ id: "git-stash", label: "Git: Stash Changes / Pop Stash…", detail: "Stash working tree changes, pop the latest stash, or inspect saved stashes", run: () => void gitStashCommand() },
@@ -995,7 +993,7 @@ export function editorCommands(): Command[] {
 		if (!name || own.has(name.toLowerCase())) return null;
 		return { id: EDITOR_PREFIX + id, label: name, run };
 	};
-	if (live) return LIVE_EDITOR_COMMANDS.map((id) => entry(id, editorCommandLabel(id), () => (live.focus(), live.runAction(id)))).filter((c): c is Command => Boolean(c));
+	if (live) return LIVE_EDITOR_COMMANDS.map((id) => entry(id, editorCommandLabel(id), () => void live.runAction(id))).filter((c): c is Command => Boolean(c));
 	if (!editor) return [];
 	return editor
 		.getSupportedActions()
@@ -1192,9 +1190,18 @@ async function problemsLeft(text: string, path: string): Promise<string> {
 }
 
 /** Runs a command by id. `remember` puts it among the recently used, for the command list. */
+/** Why a command for the open text cannot run now: the call graph, a page or a review stands before it, and nobody would see what it does. */
+function whyBehind(id: string): string {
+	const cur = snapshot(state);
+	const behind = ON_THE_TEXT.has(id) && cur.workspace && (cur.centerView !== "editors" || review()) ? activePathNow() : null;
+	return behind ? `${displayName(behind)} is not in front. Go to it first.` : "";
+}
+
 export function runCommand(id: string, options: { remember?: boolean } = {}) {
 	const command = commands.find((c) => c.id === id) ?? (id.startsWith(EDITOR_PREFIX) ? editorCommands().find((c) => c.id === id) : undefined);
 	if (!command) return;
+	const why = whyNotFromABox(id) || whyBehind(id);
+	if (why) return notify(why);
 	if (options.remember) recent = noteUsed(recent, id);
 	command.run();
 }
@@ -1969,8 +1976,7 @@ async function generateErDiagramCommand() {
 		}
 		const live = activeLiveEditor();
 		if (live) {
-			live.insertText(`${diagram}\n`, undefined, { asBlock: true });
-			notify("Inserted Mermaid ER diagram.");
+			if (live.insertText(`${diagram}\n`, undefined, { asBlock: true })) notify("Inserted Mermaid ER diagram.");
 			return;
 		}
 		const editor = activeEditor();
@@ -2127,7 +2133,7 @@ async function promoteQuestionCommand() {
 	}
 	const questions = allDocs
 		.filter((d) => d.exists && !isCatalog(d) && d.group === "knowledge" && d.kind === "questions" && !isPathReadOnly(d.path))
-		.sort((a, b) => Number(toneOf(b.status) === "done") - Number(toneOf(a.status) === "done") || a.name.localeCompare(b.name));
+		.sort((a, b) => Number(toneOf(b.status) === "done") - Number(toneOf(a.status) === "done") || byName(a.name, b.name));
 	if (!questions.length) return notify("No writable question documents exist in this project yet.");
 	const chosen = await quickPick<DocFile>({
 		title: "Promote question to decision (ADR)",
@@ -2989,7 +2995,10 @@ export async function gitCreateTagForRepo(explicitRepoRoot?: string, at?: GitPla
 	const typed = await ask(at ? `Name of the new tag at ${at.name}` : "Name of the new tag, at the last commit", "");
 	if (!typed?.trim() || git.isStale()) return;
 	const tag = asRefName(typed);
-	const res = await backend.gitCreateTag(tag, at?.ref, git.root).catch(gitFailed);
+	// As in VS Code: with words the tag says who made it, when and why; without, it is only a name for the commit.
+	const message = await ask(`What does ${tag} stand for? Its message; it may be left empty.`, "");
+	if (message === null || git.isStale()) return;
+	const res = await backend.gitCreateTag(tag, at?.ref, git.root, message.trim()).catch(gitFailed);
 	if (git.isStale()) return;
 	if (!res.ok) return notify(res.message, "error");
 	const remotes = await backend.gitRemotes(git.root).catch(() => []);
@@ -3122,7 +3131,7 @@ export async function gitCreateBranchForRepo(explicitRepoRoot?: string, from?: G
 	const res = await backend.gitCreateBranch(asRefName(typed), target.root, from?.ref).catch(gitFailed);
 	if (isStale()) return;
 	if (res.ok) await afterGitChanged(target.root, isStale);
-	notify(res.message, res.ok ? "info" : "error");
+	mentionDone(res.ok, res.message);
 }
 
 /** Merges a branch that is chosen into the one that is checked out. Files both sides changed are left to settle, and the first of them opens. */
@@ -3267,7 +3276,7 @@ async function goToConflictCommand(back = false) {
 	if (!editor || !goToConflict(editor, back)) notify("There is no conflict in this file.");
 }
 
-async function acceptAllCommand(side: "current" | "incoming") {
+async function acceptAllCommand(side: Side) {
 	const path = activePath();
 	const { hasConflictMarks } = await import("../shared/gitStatus");
 	const model = path ? documents.get(path)?.model : undefined;
@@ -3287,7 +3296,7 @@ export async function gitStashFiles(paths: string[], repoRoot?: string) {
 	const res = await backend.gitStash("push", stashMessage(msg), repoRoot, { paths, untracked: true }).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 	if (isStale()) return;
 	if (res.ok) await afterGitChanged(repoRoot, isStale);
-	notify(res.message, res.ok ? "info" : "error");
+	mentionDone(res.ok, res.message);
 }
 
 /** What a stash is called, when something was said: a ticket's key that was left standing as it was put there is that alone. */
@@ -3348,7 +3357,7 @@ export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
 	if (isStale()) return;
 	bumpTreeWithoutDoubleGitPoll();
 	await refreshGit();
-	notify(res.message || (res.ok ? `Switched to branch ${picked}.` : `Could not switch to branch ${picked}.`), res.ok ? "info" : "error");
+	mentionDone(res.ok, res.message || (res.ok ? `Switched to branch ${picked}.` : `Could not switch to branch ${picked}.`));
 }
 
 async function gitSwitchBranchCommand() {
@@ -3388,7 +3397,7 @@ export async function gitRemoteForRepo(step: RemoteStep, explicitRepoRoot?: stri
 		} else {
 			// "Push" is gone when there is nothing left to push.
 			setTimeout(bringKeyboardBack);
-			return notify(res.message, res.ok ? "info" : "error");
+			return res.idle ? notify(res.message) : mentionDone(res.ok, res.message);
 		}
 		if (isStale()) return;
 	}
@@ -3474,7 +3483,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 		if (isStale()) return;
 		bumpTreeWithoutDoubleGitPoll();
 		await refreshGit();
-		notify(res.message || (res.ok ? "Stashed working changes." : "Could not stash changes."), res.ok ? "info" : "error");
+		mentionDone(res.ok, res.message || (res.ok ? "Stashed working changes." : "Could not stash changes."));
 		return;
 	}
 	if (action === "pop") {
@@ -3489,7 +3498,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 		if (isStale()) return;
 		bumpTreeWithoutDoubleGitPoll();
 		await refreshGit();
-		notify(res.message || (res.ok ? "Popped latest stash." : "Could not pop stash."), res.ok ? "info" : "error");
+		mentionDone(res.ok, res.message || (res.ok ? "Popped latest stash." : "Could not pop stash."));
 		return;
 	}
 	if (!entries.length) {
@@ -3552,7 +3561,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	}
 	if (subAction === "drop") {
 		const DROP = "Drop it";
-		const answer = await choose(`Drop the stash "${stashName(entry?.message ?? "")}"? What it holds is in no file and in no commit.`, [DROP], { danger: DROP });
+		const answer = await choose(`Drop the stash "${stashName(entry?.message ?? "")}"? A change that is only in it goes with it.`, [DROP], { danger: DROP });
 		if (answer !== DROP || isStale()) return;
 		const change = (what: "drop" | "store", said: string) =>
 			backend.gitStash(what, said, target.root, { id: entry?.id }).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
@@ -3572,7 +3581,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	if (isStale()) return;
 	bumpTreeWithoutDoubleGitPoll();
 	await refreshGit();
-	notify(res.message || (res.ok ? `${subAction === "apply" ? "Applied" : "Popped"} ${pickedRef}.` : `Could not ${subAction} ${pickedRef}.`), res.ok ? "info" : "error");
+	mentionDone(res.ok, res.message || (res.ok ? `${subAction === "apply" ? "Applied" : "Popped"} ${pickedRef}.` : `Could not ${subAction} ${pickedRef}.`));
 }
 
 async function gitStashCommand() {
@@ -3663,6 +3672,11 @@ let stopEnterGuard: (() => void) | null = null;
 
 export function installKeys() {
 	setFocusFallback(focusEditor);
+	setPaletteKeys((e) => {
+		if (e.getModifierState?.("AltGraph")) return null;
+		const { id } = resolveCommandKey(e, keymap(), undefined, state.settings.keys ?? {});
+		return id === "command-palette" || id === "quick-open" ? () => runCommand(id) : null;
+	});
 	stopEnterGuard?.();
 	stopEnterGuard = typeof window !== "undefined" ? installEditorEnterGuard(window) : null;
 	// The code editor's own command list and "go to line" are the app's boxes at the top of the window, on the
@@ -3677,7 +3691,7 @@ export function installKeys() {
 			// being recorded in Settings runs nothing (C3-9).
 			// Never intercept IME composition or AltGr character typing.
 			const menuOpenNow = anyMenuOpen() || (typeof document !== "undefined" && Boolean(document.querySelector(".menu-pop, .row-menu")));
-			if (e.isComposing || e.keyCode === 229 || modalOpen() || menuOpenNow || isModifierKey(e.key) || e.getModifierState?.("AltGraph")) return;
+			if (e.isComposing || e.keyCode === 229 || modalOpen() || menuOpenNow || isModifierKey(e) || e.getModifierState?.("AltGraph")) return;
 			const onMac = isMacPlatform();
 			const pressed = keyNamesForPlatform(e, onMac);
 			const targetEl = e.target instanceof Element ? e.target : document.activeElement;
@@ -3694,10 +3708,10 @@ export function installKeys() {
 			// Markdown's own keys, as Settings has them, come before every other key while a document's text is
 			// edited, in either editor: Ctrl+B is bold there, and the side bar's key everywhere else (ADR 0041).
 			const inMarkdownText = isInMarkdownTextEditor(e.target, activeDoc()?.model.getLanguageId());
-			if (inMarkdownText) {
+			if (inMarkdownText || markdownBoxTakes(targetEl, "")) {
 				const markdown = markdownKeysNow();
 				const mdCmd = [...pressed, ...keyNamesByLetter(e, onMac)].map((name) => markdown[name]).find(Boolean);
-				if (mdCmd) {
+				if (mdCmd && (inMarkdownText || markdownBoxTakes(targetEl, mdCmd))) {
 					e.preventDefault();
 					e.stopPropagation();
 					runMarkdownEdit(mdCmd);

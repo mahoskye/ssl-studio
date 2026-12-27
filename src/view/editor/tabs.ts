@@ -11,19 +11,23 @@ export function tabLabels(tabs: string[], rootOrWorkspace?: string | Workspace |
 	const labels = new Map<string, string>();
 	const ws = rootOrWorkspace && typeof rootOrWorkspace === "object" ? rootOrWorkspace : null;
 	const root = typeof rootOrWorkspace === "string" ? rootOrWorkspace : (ws?.root ?? null);
-	const multiRoot = ws ? workspaceFoldersOf(ws).length > 1 : false;
+	// Once for them all: asked for each tab, with each compared to every other, opening a file took half a second
+	// where fifty were open.
+	const folders = ws ? workspaceFoldersOf(ws) : [];
+	const named = new Map<string, number>();
+	for (const path of tabs) named.set(baseName(path), (named.get(baseName(path)) ?? 0) + 1);
 
 	for (const path of tabs) {
 		if (path.startsWith("untitled:")) {
 			labels.set(path, path.slice("untitled:".length));
 			continue;
 		}
-		if (!tabs.some((other) => other !== path && baseName(other) === baseName(path))) {
+		if (named.get(baseName(path))! < 2) {
 			labels.set(path, baseName(path));
 			continue;
 		}
-		if (multiRoot && ws) {
-			const owner = folderForPath(workspaceFoldersOf(ws), path);
+		if (folders.length > 1) {
+			const owner = folderForPath(folders, path);
 			if (owner) {
 				const relDir = relativeTo(owner.path, dirName(path));
 				const tail = relDir && relDir !== "." ? relDir.split(/[\\/]/).filter(Boolean).slice(-1).join("/") : "";

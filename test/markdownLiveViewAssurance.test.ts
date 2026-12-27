@@ -3,16 +3,17 @@
 // and source-invariant assurance tests for Markdown Live Preview & Inspector.
 // Spec: docs/features/markdown-live-preview-and-inspector.md
 import { removeFolder } from "./removeFolder";
-import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { withBrowse } from "./browseStandIn";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { history } from "@codemirror/commands";
+import { history, undo } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
-import type { EditorView } from "@codemirror/view";
-import { createRoot, flush } from "solid-js";
+import { closeSearchPanel, findNext, getSearchQuery, SearchQuery, searchPanelOpen, setSearchQuery } from "@codemirror/search";
+import { EditorSelection, EditorState, StateEffect, type TransactionSpec } from "@codemirror/state";
+import { EditorView as EditorViewReal, type EditorView, type Panel, keymap } from "@codemirror/view";
+import { createRoot, flush, snapshot } from "solid-js";
 import { createBackend } from "../src/bun/backend";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { lineChange } from "../src/shared/markdownEdit";
@@ -73,7 +74,14 @@ function makeFakeElement(tag = "div") {
 		disabled: false,
 		checked: false,
 		tabIndex: 0,
-		isConnected: true,
+		_removed: false,
+		/** Taken out of the page itself, or with what holds it. */
+		get isConnected(): boolean {
+			return !el._removed && (el.parentElement?.isConnected ?? true);
+		},
+		set isConnected(is: boolean) {
+			el._removed = !is;
+		},
 		parentElement: null as any,
 		parentNode: null as any,
 		style: {} as Record<string, string>,
@@ -98,6 +106,12 @@ function makeFakeElement(tag = "div") {
 			toggle: (n: string, force?: boolean) => (force === undefined ? (classes.has(n) ? (classes.delete(n), false) : (classes.add(n), true)) : force ? (classes.add(n), true) : (classes.delete(n), false)),
 		},
 		_text: "",
+		get lastChild() {
+			return children.at(-1) ?? null;
+		},
+		get firstElementChild() {
+			return children[0] ?? null;
+		},
 		get textContent() {
 			return this._text;
 		},
@@ -126,8 +140,11 @@ function makeFakeElement(tag = "div") {
 		},
 		appendChild(child: any) {
 			if (child && typeof child === "object") {
+				const was = child.parentElement?.children;
+				if (was?.includes?.(child)) was.splice(was.indexOf(child), 1);
 				child.parentElement = el;
 				child.parentNode = el;
+				if (child._removed) child._removed = false;
 				children.push(child);
 			}
 			return child;
@@ -188,6 +205,10 @@ function makeFakeElement(tag = "div") {
 			return !ev.defaultPrevented;
 		},
 		_listeners: listeners,
+		select() {
+			el.focus();
+			el.setSelectionRange(0, el.value.length);
+		},
 		focus() {
 			focused = true;
 			if ((globalThis as any).document) (globalThis as any).document.activeElement = el;
@@ -199,18 +220,21 @@ function makeFakeElement(tag = "div") {
 			return focused;
 		},
 		scrollIntoView() {},
+		/** As a browser's: with "preserve" what is chosen goes along with what stands before it. */
+		setRangeText(words: string, from: number, to: number, mode: "end" | "preserve") {
+			const goes = (at: number) => (at > to ? at + words.length - (to - from) : at > from ? from + words.length : at);
+			const [s, e] = mode === "end" ? [from + words.length, from + words.length] : [goes(el.selectionStart), goes(el.selectionEnd)];
+			el.value = el.value.slice(0, from) + words + el.value.slice(to);
+			el.setSelectionRange(s, e);
+		},
 		setSelectionRange(s: number, e: number) {
 			el.selectionStart = s;
 			el.selectionEnd = e;
 		},
 		getBoundingClientRect: () => ({ left: 0, top: 0, right: 200, bottom: 24, width: 200, height: 24 }),
+		matches: (sel: string) => sel.split(", ").some((each) => (each.startsWith("[role=") ? el.getAttribute("role") === each.slice(6, -1) : each.startsWith(".") ? classes.has(each.slice(1)) : each.endsWith("[data-row]") && el.dataset.row === undefined ? false : el.tagName.toLowerCase() === each.toLowerCase().replace("[data-row]", ""))),
 		closest(sel: string) {
-			let cur: any = el;
-			while (cur) {
-				if (sel.startsWith(".") && cur.classList?.contains(sel.slice(1))) return cur;
-				if (cur.tagName?.toLowerCase() === sel.toLowerCase()) return cur;
-				cur = cur.parentElement;
-			}
+			for (let cur: any = el; cur; cur = cur.parentElement) if (cur.matches?.(sel)) return cur;
 			return null;
 		},
 		contains(target: any) {
@@ -228,7 +252,9 @@ function makeFakeElement(tag = "div") {
 			const out: any[] = [];
 			const match = (node: any) => {
 				if (!node || typeof node !== "object") return false;
-				if (sel.startsWith(".")) return sel.slice(1).split(".").every((c) => Boolean(node.classList?.contains(c)));
+				if (sel.startsWith(".")) return sel.split(", ").some((each) => each.slice(1).split(".").every((c) => Boolean(node.classList?.contains(c))));
+				const place = /^\[data-row="(\d+)"\]\[data-col="(\d+)"\]$/.exec(sel);
+				if (place) return node.dataset?.row === place[1] && node.dataset?.col === place[2];
 				if (sel.includes("[type=")) {
 					const m = /^([a-z]+)\[type=["']?([^"'\]]+)["']?\]$/i.exec(sel);
 					if (m) return node.tagName?.toLowerCase() === m[1]!.toLowerCase() && (node.type === m[2] || node.getAttribute?.("type") === m[2]);
@@ -438,7 +464,7 @@ const {
 	runTableAction,
 	saveAndInsertImageAttachments,
 } = await import("../src/view/editor/cmKeymap");
-const { buildRelativeLinkCompletions, buildSlashCommandSnippet, cmMarkdownCompletion, createTextareaCompleter, placeCompleterPopup, readTargetText } = await import("../src/view/editor/cmCompletion");
+const { buildRelativeLinkCompletions, buildSlashCommandSnippet, cmMarkdownCompletion, createTextareaCompleter, enterAfterWhole, placeCompleterPopup, readTargetText } = await import("../src/view/editor/cmCompletion");
 const {
 	clickedLink,
 	docsLinkSignature,
@@ -476,7 +502,6 @@ const {
 	deduplicatedHeadingAnchorsByLine,
 	expandTransclusionsMarkdown,
 	extractFootnoteDefinition,
-	findInlineMathSpans,
 	headingWikiLinkForDoc,
 	isValidIsoDate,
 	MAX_TRANSCLUSION_DEPTH,
@@ -485,12 +510,11 @@ const {
 	serializeTableToTsv,
 	validateFrontmatterProperty,
 } = await import("../src/view/editor/markdownHtml");
+const { findInlineMathSpans } = await import("../src/shared/markdownText");
 const {
-	classifySourceCompletion,
 	extractLineContextSnippet,
 	extractOutgoingLinks,
 	findUnlinkedMentions,
-	hasUnclosedPriorFence,
 	linkifyMentionInText,
 	resolveSourceWikiPlace,
 } = await import("../src/view/editor/markdownLinks");
@@ -499,7 +523,6 @@ const {
 	activeMarkdownTab,
 	chooseDefaultLinksTab,
 	chooseMarkdownPanelTab,
-	computeMinimalTextChange,
 	defaultMarkdownPanelTab,
 	extractDisplayProperties,
 	formatCompactHeaderMeta,
@@ -518,9 +541,10 @@ const {
 	setMarkdownLinksSummary,
 	setMarkdownYamlEditorOpen,
 } = await import("../src/view/panels/markdownBridge");
+const { computeMinimalTextChange, cursorsAfter, placeAfter, textChanges } = await import("../src/shared/textChanges");
 const { emitSplitScrollSync, liveEditorAt, onSplitScrollSync, registerLiveEditor, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor, unregisterLiveEditor } = await import("../src/view/editor/liveBridge");
 const { mdOutline, setMdOutline } = await import("../src/view/editor/mdOutline");
-const { MarkdownLiveEditor, selShortcutTitle, shouldOpenReadFind } = await import("../src/view/editor/MarkdownLiveEditor");
+const { keyboardToReader, MarkdownLiveEditor, selShortcutTitle, shouldOpenReadFind, typedInVain } = await import("../src/view/editor/MarkdownLiveEditor");
 const { activeDocIfCurrent, buildTemplaterContext, createWithText, insertCalloutInteractive, insertImageInteractive, newNoteFromTemplate, templatesFolderPath } = await import("../src/view/templater");
 const { applyMinimalModelEdit, Objects, outlineMenuItems } = await import("../src/view/panels/Objects");
 const { recall } = await import("../src/view/graph/canvas");
@@ -579,13 +603,13 @@ async function captureSolidDiagnostics(fn: () => Promise<void> | void): Promise<
 function makeMockModel(initial: string) {
 	let text = initial;
 	let disposed = false;
-	const listeners = new Set<() => void>();
+	const listeners = new Set<(e: { isUndoing: boolean; isRedoing: boolean }) => void>();
 	const lines = () => text.split(/\r?\n/);
 	return {
 		getValue: () => text,
 		setValue: (next: string) => {
 			text = next;
-			for (const fn of [...listeners]) fn();
+			for (const fn of [...listeners]) fn({ isUndoing: false, isRedoing: false });
 		},
 		getEOL: () => (text.includes("\r\n") ? "\r\n" : "\n"),
 		getLineCount: () => lines().length,
@@ -609,10 +633,10 @@ function makeMockModel(initial: string) {
 				const to = this.getOffsetAt({ lineNumber: e.range.endLineNumber, column: e.range.endColumn });
 				text = text.slice(0, from) + e.text + text.slice(to);
 			}
-			for (const fn of [...listeners]) fn();
+			for (const fn of [...listeners]) fn({ isUndoing: false, isRedoing: false });
 			return null;
 		},
-		onDidChangeContent(fn: () => void) {
+		onDidChangeContent(fn: (e: { isUndoing: boolean; isRedoing: boolean }) => void) {
 			listeners.add(fn);
 			return { dispose: () => listeners.delete(fn) };
 		},
@@ -650,6 +674,7 @@ function makeHeadlessView(stateInit: EditorState): EditorView & { dispatches: nu
 		dispatches: 0,
 		dom: { isConnected: true, querySelectorAll: () => [] },
 		focus() {},
+		plugin: () => null,
 		posAtCoords: () => 0,
 		dispatch(...specs: TransactionSpec[]) {
 			this.dispatches++;
@@ -988,6 +1013,7 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 			state: st,
 			dom: makeFakeElement("div"),
 			focus() {},
+			plugin: () => null,
 			posAtDOM: () => 0,
 			dispatch(spec: any) {
 				dispatches.push(spec);
@@ -1328,22 +1354,132 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		for (const call of transCalls) expect(call).toContain("docsSig");
 	});
 
-	test("[B7] [CTR-14] CommonMark §4.5: inline ```code``` backtick info strings never open phantom fences across view scanners", () => {
-		// 1. Source-mode hasUnclosedPriorFence
-		expect(hasUnclosedPriorFence("```inline``` is not a fence\n")).toBe(false);
-		expect(hasUnclosedPriorFence("```ssl\n:DECLARE x;\n")).toBe(true);
-		expect(hasUnclosedPriorFence("```ssl\n:DECLARE x;\n```\n")).toBe(false);
+	test("[REQ-08] Enter takes a word from the list while it is being typed, and starts the next line once it is typed in full", async () => {
+		const { acceptCompletion, completionStatus, startCompletion } = await import("@codemirror/autocomplete");
+		/** The list as it is asked for at the end of the text, by the library's own part of the page. */
+		const asked = async (doc: string, at = doc.length) => {
+			const all = [cmMarkdownCompletion(() => "/ws/docs/a.md")].flat(5 as 1) as any[];
+			const view: any = { state: EditorState.create({ doc, selection: { anchor: at }, extensions: all }), hasFocus: true, composing: false, dom: document.createElement("div") };
+			const part = all.find((each) => each.create && each.baseExtensions).create(view);
+			view.dispatch = (...specs: TransactionSpec[]) => {
+				const tr = view.state.update(...specs);
+				const startState = view.state;
+				view.state = tr.state;
+				part.update({ view, startState, state: tr.state, transactions: [tr], docChanged: tr.docChanged, selectionSet: Boolean(tr.selection) });
+			};
+			startCompletion(view);
+			for (let i = 0; i < 100 && completionStatus(view.state) !== "active"; i++) await new Promise((done) => setTimeout(done, 5));
+			expect(completionStatus(view.state)).toBe("active");
+			// The list takes no key in the first moment after it came.
+			await new Promise((done) => setTimeout(done, 90));
+			return { view, enter: () => enterAfterWhole(view) || acceptCompletion(view) };
+		};
+		const callout = await asked("> [!warn");
+		expect(callout.enter()).toBe(true);
+		expect(callout.view.state.doc.toString()).toBe("> [!WARNING] ");
+		// A block has a line of its own above and below: the next paragraph was more of the callout, and the one above a line
+		// of dashes was a heading.
+		for (const [before, after, becomes] of [
+			["one\n/callout", "\ntwo", "one\n\n> [!important]\n> \n\ntwo"],
+			["one\n\n/callout", "\n\ntwo", "one\n\n> [!important]\n> \n\ntwo"],
+			["one\n/hr", "\ntwo", "one\n\n---\n\n\ntwo"],
+			["one /ssl", "", "one \n\n```ssl\n\n```"],
+			["/callout", "", "> [!important]\n> "],
+		] as const) {
+			const { view, enter } = await asked(before + after, before.length);
+			expect(enter()).toBe(true);
+			expect([before, view.state.doc.toString()]).toEqual([before, becomes]);
+		}
+		// The languages of a code block are only offered: "```js" and Enter made one of JSON. Tab takes the first, and Enter
+		// the one that was gone to.
+		const keys = (view: any, key: string) => view.state.facet(keymap).flat().filter((each: any) => each.key === key).some((each: any) => each.run?.(view));
+		for (const [press, becomes] of [["Enter", "```js"], ["Tab", "```json"], ["ArrowDown Enter", "```json"], ["ArrowUp Enter", "```json"]] as const) {
+			const { view } = await asked("```js");
+			const did = press.split(" ").map((key) => (key === "Enter" ? enterAfterWhole(view) || (completionStatus(view.state) === "active" && acceptCompletion(view)) : keys(view, key)));
+			expect([press, did.at(-1), view.state.doc.toString()]).toEqual([press, press !== "Enter", becomes]);
+			expect(completionStatus(view.state)).toBeNull();
+		}
+		const second = (await asked("```")).view;
+		for (const key of ["ArrowDown", "ArrowDown"]) expect(keys(second, key)).toBe(true);
+		expect([enterAfterWhole(second), acceptCompletion(second), second.state.doc.toString()]).toEqual([false, true, "```sql"]);
+		// The same with a tag that others begin like: it is not made one of those.
+		const tag = await asked("#alphabet\n\n#alphabetic and #alpha twice\n\nfor #alpha");
+		expect(tag.enter()).toBe(false);
+		expect(tag.view.state.doc.toString()).toEndWith("for #alpha");
+		// The marks that close a block typed by hand, under an item: no list, and nothing for the Enter to take.
+		await expect(asked("1. ```ssl\n   x := 1;\n   ```")).rejects.toThrow();
+		const whole = await asked("```ssl");
+		expect(whole.enter()).toBe(false);
+		expect(completionStatus(whole.view.state)).toBeNull();
+		expect(whole.view.state.doc.toString()).toBe("```ssl");
+		// In a cell and in a callout's text, and with Tab. (Code and the Source view have an option of their editor for it.)
+		const ta: any = document.createElement("textarea");
+		ta.setRangeText = (words: string, from: number, to: number) => {
+			ta.value = ta.value.slice(0, from) + words + ta.value.slice(to);
+			ta.selectionStart = ta.selectionEnd = from + words.length;
+		};
+		document.body.appendChild(ta);
+		try {
+			const completer = createTextareaCompleter(ta, { mode: "yaml", filePath: () => "/ws/doc.md" });
+			for (const key of ["Enter", "Tab"]) {
+				ta.value = "stat";
+				ta.selectionStart = ta.selectionEnd = 4;
+				completer.update(true);
+				expect(completer.handleKeyDown(new KeyboardEvent("keydown", { key, cancelable: true }))).toBe(true);
+				expect(ta.value).toBe("status: ");
+				ta.value = "status: d";
+				ta.selectionStart = ta.selectionEnd = ta.value.length;
+				completer.update(true);
+				expect(completer.handleKeyDown(new KeyboardEvent("keydown", { key, cancelable: true }))).toBe(true);
+				const whole = ta.value;
+				expect(whole).toMatch(/^status: .+/);
+				completer.update(true);
+				expect(completer.isOpen()).toBe(true);
+				const pass = new KeyboardEvent("keydown", { key, cancelable: true });
+				expect([completer.handleKeyDown(pass), pass.defaultPrevented, completer.isOpen()]).toEqual([false, false, false]);
+				expect(ta.value).toBe(whole);
+			}
+			completer.dispose();
+		} finally {
+			ta.remove();
+		}
+	});
 
-		// 2. CM6 fence language completion after an inline ```code``` line
+	test("[REQ-08] in the Source view Enter goes on with a list also while a list of words is open that has nothing to add", async () => {
+		const { NO_LIST, TYPING } = await import("../src/view/editor/markdownKeys");
+		const { ContextKeyExpr } = (await import(`${REPO_ROOT}/node_modules/monaco-editor/esm/vs/platform/contextkey/common/contextkey.js`)) as any;
+		const has = (more: Record<string, unknown>, when = TYPING) => {
+			const keys: Record<string, unknown> = { editorTextFocus: true, editorLangId: "markdown", suggestionMakesTextEdit: true, suggestWidgetHasFocusedSuggestion: true, ...more };
+			return ContextKeyExpr.deserialize(when).evaluate({ getValue: (key: string) => keys[key] });
+		};
+		expect([has({}), has({ suggestWidgetVisible: true }), has({ suggestWidgetVisible: true, suggestionMakesTextEdit: false })]).toEqual([true, false, true]);
+		expect([has({ editorReadonly: true }), has({ renameInputVisible: true }), has({ editorLangId: "ssl" })]).toEqual([false, false, false]);
+		// Nothing in it is marked, as with the languages of a code block: the Enter is the text's.
+		expect(has({ suggestWidgetVisible: true, suggestWidgetHasFocusedSuggestion: false })).toBe(true);
+		// Tab is the list's, whatever is marked in it: it put blanks behind a word that was typed in full.
+		expect([has({}, NO_LIST), has({ suggestWidgetVisible: true, suggestionMakesTextEdit: false }, NO_LIST)]).toEqual([true, false]);
+		const when = new Map<string, string>();
+		const does = new Map<string, () => void>();
+		const { continueLists } = await import("../src/view/editor/markdownKeys");
+		const done = { dispose() {} };
+		const told: unknown[] = [];
+		continueLists({ addAction: (action: any) => (when.set(action.id, action.keybindingContext), does.set(action.id, action.run), done), onDidType: () => done, trigger: (_from: string, what: string) => void told.push(what) } as any);
+		// With nothing marked in the list Tab takes the first.
+		const first = when.get("app.markdown-first-word")!;
+		expect([has({}, first), has({ suggestWidgetVisible: true }, first), has({ suggestWidgetVisible: true, suggestWidgetHasFocusedSuggestion: false }, first)]).toEqual([false, false, true]);
+		does.get("app.markdown-first-word")!();
+		expect(told).toEqual(["focusAndAcceptSuggestion"]);
+		expect([...when.entries()].filter(([id]) => /^app\.markdown-(enter|indent|outdent|backspace)$/.test(id)).map(([id, context]) => [id.slice(13), context === TYPING ? "typing" : context === NO_LIST ? "no list" : context])).toEqual([["enter", "typing"], ["indent", "no list"], ["outdent", "no list"], ["backspace", "no list"]]);
+	});
+
+	test("[B7] [CTR-14] CommonMark §4.5: inline ```code``` backtick info strings never open phantom fences across view scanners", () => {
+		// 1. CM6 fence language completion after an inline ```code``` line
 		const ext = cmMarkdownCompletion(() => "/ws/docs/a.md");
 		expect(ext).toBeDefined();
-		// Also verify source scanners in cmCompletion, cmLivePlugin, hoverPreview use canonical CommonMark §4.5 helpers (markdownFences.ts)
-		expect(readSrc("src/view/editor/cmCompletion.ts")).toContain("unclosedFenceIn");
+		// Also verify source scanners in cmLivePlugin, hoverPreview use canonical CommonMark §4.5 helpers (markdownFences.ts)
 		expect(readSrc("src/view/editor/cmLivePlugin.ts")).toContain("matchFenceOpen");
 		expect(readSrc("src/view/editor/hoverPreview.ts")).toContain("unclosedFenceIn");
 		expect(readSrc("src/view/editor/hoverPreview.ts")).toContain("matchFenceOpen");
-		// 3. Classify Source completion after inline ```code``` line works
-		expect(classifySourceCompletion("```s", "", hasUnclosedPriorFence("```inline``` prose\n\n"))).toEqual({ kind: "fence", typed: "s" });
 	});
 
 	test("[B8] [CTR-01] [STATE-02] MarkdownLiveEditor.tsx external sync uses surrogate-safe computeMinimalTextChange", () => {
@@ -1351,7 +1487,7 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		const syncStart = liveSrc.indexOf("const modelSub = model?.onDidChangeContent(");
 		const syncEnd = liveSrc.indexOf("const stopReveal =", syncStart);
 		const syncBody = liveSrc.slice(syncStart, syncEnd);
-		expect(syncBody).toContain("computeMinimalTextChange");
+		expect(syncBody).toContain("textChanges(cur, next)");
 		expect(syncBody).not.toContain("cur.charCodeAt(");
 
 		// Behavioral verification: replacing one emoji with another sharing high surrogate never splits surrogate pair
@@ -1380,6 +1516,19 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		const hoverCardIdx = inspSrc.indexOf("md-hover-body md");
 		expect(hoverCardIdx).toBeGreaterThan(-1);
 		expect(inspSrc.slice(hoverCardIdx - 120, hoverCardIdx + 900)).toContain("guardRenderedLinks");
+	});
+
+	test("[REQ-07] the one word of a footnote is a word, bold as any other, and an address in one a link; a link that is defined by name stays that", async () => {
+		const { cmMarkdown } = await import("../src/view/editor/cmTheme");
+		const names = (doc: string) => {
+			const out: string[] = [];
+			cmMarkdown.language.parser.parse(doc).iterate({ enter: ({ name }) => void out.push(name) });
+			return out;
+		};
+		expect(names("[^1]: **word**")).toContain("StrongEmphasis");
+		expect(names("> [^long]: *word*")).toContain("Emphasis");
+		expect(names("[^1]: https://a.example/b")).not.toContain("LinkReference");
+		expect(names("[site]: https://a.example/b")).toContain("LinkReference");
 	});
 
 	test("[Q6] [REQ-07] [REQ-09] footnote auto-numbering skips YAML frontmatter and fenced code blocks across Live, Slash, and Source", () => {
@@ -1986,6 +2135,47 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 		} finally {
 			mockRpc.restore();
 		}
+	});
+
+	test("[REQ-01] a locked document says why it takes no letters when somebody types in it, and not for a key that writes nothing or one meant for a box", () => {
+		const page = (globalThis as any).document;
+		const had = page.activeElement;
+		const [box, link, elsewhere] = [{ closest: () => ({}) }, { closest: () => null }, { closest: () => null }];
+		const host = { contains: (el: unknown) => el === box || el === link } as any;
+		const press = (key: string, more: object = {}) => typedInVain({ key, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, defaultPrevented: false, ...more } as KeyboardEvent, host);
+		try {
+			// A key pressed while nothing has the keyboard is not meant for it: a click in the document gives it the keyboard.
+			for (const [has, hears] of [[link, true], [box, false], [elsewhere, false], [page.body, false], [null, false]] as const) {
+				page.activeElement = has;
+				expect(press("a")).toBe(hears);
+			}
+			page.activeElement = link;
+			const writes = [press("7"), press("Backspace"), press("Delete"), press("v", { ctrlKey: true }), press("V", { metaKey: true }), press("x", { ctrlKey: true })];
+			expect(writes).toEqual(writes.map(() => true));
+			const others = [press(" "), press("Enter"), press("ArrowDown"), press("Escape"), press("c", { ctrlKey: true }), press("f", { altKey: true }), press("a", { isComposing: true }), press("a", { defaultPrevented: true })];
+			expect(others).toEqual(others.map(() => false));
+		} finally {
+			page.activeElement = had;
+		}
+		expect(readSrc("src/view/editor/MarkdownLiveEditor.tsx")).toMatch(/if \(isReadOnlyFile\(\) && props\.mode !== "read" && state\.activeGroup === props\.group && state\.centerView === "editors" && typedInVain\(e, hostEl\)\) \{[\s\S]{0,200}is marked read-only\. Unlock the folder to edit this document\./);
+	});
+
+	test("[REQ-01] a document that is only read has the keyboard once it is opened, clicked, locked or gone back to, without a frame around it", () => {
+		const [heard, focused] = [new Map<string, () => void>(), [] as unknown[]];
+		const host = { dataset: {} as Record<string, string>, addEventListener: (kind: string, told: () => void) => heard.set(kind, told), focus: (how: unknown) => focused.push(how) };
+		keyboardToReader(host as any);
+		keyboardToReader(null);
+		// The page stays where it is, and one who comes there with Tab sees where the keyboard is.
+		expect([focused, host.dataset]).toEqual([[{ preventScroll: true }], { given: "" }]);
+		heard.get("blur")!();
+		expect(host.dataset).toEqual({});
+		expect(readSrc("src/view/editor/cmLive.css")).toContain(".cm-md-host[data-given]:focus { outline: none; }");
+		const live = readSrc("src/view/editor/MarkdownLiveEditor.tsx");
+		expect(live).toContain("if (isRead()) keyboardToReader(hostEl);\n\t\t\t\telse cmView?.focus();");
+		expect(live).toMatch(/const read = isRead\(\);[^;]*\n\s*hadKeyboard = [^;]*;\s*return read;/);
+		expect(live).toContain("if (hadKeyboard) queueMicrotask(() => (read ? keyboardToReader(hostEl) : cmView?.focus()));");
+		expect(live).toMatch(/onMouseDown=\{\(e\) => \{[^{}]*if \(isRead\(\)\) queueMicrotask\(\(\) => \(!document\.activeElement \|\| document\.activeElement === document\.body\) && keyboardToReader\(hostEl\)\);/);
+		expect(readSrc("src/view/editor/EditorGroup.tsx")).toContain('else keyboardToReader(section?.querySelector<HTMLElement>(".cm-md-host"));');
 	});
 
 	test("[C2-MD-02] [CTR-13] [ERR-06] [REQ-06] [REQ-07] [REQ-13] [REQ-14] multi-root Primary-at-index-1+ scopes backend linksTo, image resolution, image listing, and Secondary heading rename with RO Primary", async () => {
@@ -4611,5 +4801,2326 @@ describe("a diagram that is being drawn leaves the rest of the app alone", () =>
 		await warmMermaid(mermaid, "sequenceDiagram\n  C->>D: again");
 		await warmMermaid(mermaid, "gantt\n  title Plan");
 		expect(asked).toEqual(["render flowchart TD", "parse sequenceDiagram", "parse gantt"]);
+	});
+});
+
+describe("finding in the drawn table and callout themselves, from where the keyboard is in them", () => {
+	const names = ["HTMLTextAreaElement", "HTMLInputElement", "HTMLElement"];
+	const cleans = Function.prototype as any;
+	const global = globalThis as any;
+	const before = names.map((name) => global[name]);
+	const heard = new Map<() => void, boolean>();
+	/** What listens to anything else of the document itself, and for what. */
+	const heardOf = new Map<(e?: any) => void, string>();
+	const documentHears = (type: string, e: Record<string, unknown> = {}) => [...heardOf].forEach(([hear, of]) => of === type && hear(e));
+	const [plainListen, plainDeaf] = [document.addEventListener, document.removeEventListener];
+	const plainActive = Object.getOwnPropertyDescriptor(document, "activeElement")!;
+	beforeEach(() => {
+		// Without a page there is nothing to clean rendered Markdown with, and none of these looks at it.
+		cleans.sanitize = (html: string) => html;
+		(document as any).createTextNode = (text: string) => Object.assign(document.createElement("span"), { textContent: text });
+		[global.HTMLTextAreaElement, global.HTMLInputElement, global.HTMLElement] = ["TEXTAREA", "INPUT", ""].map((tag) => class { static [Symbol.hasInstance](each: any): boolean { return tag ? each?.tagName === tag : Boolean(each?.tagName); } });
+		// What loses the keyboard hears of it, as in a page: that is when a box writes what it holds.
+		let active: any = document.body;
+		Object.defineProperty(document, "activeElement", {
+			configurable: true,
+			// What is not in the page has no keyboard.
+			get: () => (active?.isConnected === false ? document.body : active),
+			set: (next: any) => {
+				const last = active;
+				active = next;
+				if (last === next) return;
+				for (const type of ["blur", "focusout"]) last?.dispatchEvent?.(Object.assign(new Event(type, { bubbles: type === "focusout" }), { relatedTarget: next === document.body ? null : next }));
+				next?.dispatchEvent?.(new Event("focusin", { bubbles: true }));
+				next?.dispatchEvent?.(new Event("focus"));
+				for (const [hear, once] of [...heard]) once && heard.delete(hear), hear();
+			},
+		});
+		(document as any).addEventListener = (type: string, hear: (e?: any) => void, more?: { once?: boolean }) => void (type === "focusin" ? heard.set(hear, Boolean(more?.once)) : heardOf.set(hear, type));
+		(document as any).removeEventListener = (_type: string, hear: () => void) => void (heard.delete(hear), heardOf.delete(hear));
+	});
+	afterEach(() => {
+		delete cleans.sanitize;
+		delete (document as any).createTextNode;
+		names.forEach((name, i) => (global[name] = before[i]));
+		Object.defineProperty(document, "activeElement", plainActive);
+		[(document as any).addEventListener, (document as any).removeEventListener] = [plainListen, plainDeaf];
+		heard.clear();
+		heardOf.clear();
+	});
+
+	const settled = () => new Promise((done) => setTimeout(done, 5));
+
+	/** A document in the live view, with its tables and callouts drawn by their own code and kept up with the text. */
+	const page = async (doc: string, words = "") => {
+		const { liveBlockField } = await import("../src/view/editor/cmLivePlugin");
+		const { liveCallbacksFacet, rawEditBlockField } = await import("../src/view/editor/cmLiveShared");
+		const { boxState, fromOutside } = await import("../src/view/editor/cmBoxState");
+		const { boxesFollowed } = await import("../src/view/editor/cmFollowBoxes");
+		const { boxKeys, cmMarkdownKeymap, cmSearchTop, LIVE_COMMANDS, liveKeymap } = await import("../src/view/editor/cmKeymap");
+		const { LIVE_KEYS_AS_THEY_CAME } = await import("../src/shared/editorKeymap");
+		const { cmFindPanel } = await import("../src/view/editor/cmFindPanel");
+		const extensions = [EditorState.allowMultipleSelections.of(true), history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), rawEditBlockField, liveBlockField, boxState, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME), cmMarkdownKeymap];
+		const view: any = makeHeadlessView(EditorState.create({ doc, extensions }));
+		const content: any = document.createElement("div");
+		// The find bar is the app's own, too.
+		let bar: Panel | null = null;
+		const inBar = () => Boolean(bar && bar.dom.contains(document.activeElement));
+		const find = () => bar!.dom.querySelector("textarea") as any;
+		const root: any = document.createElement("div");
+		root.className = "cm-md-host";
+		root.append(content);
+		let cards: any[] = [];
+		const drawnBy = new Map<any, any>();
+		const starts = new Map<any, number>();
+		let scrolled = false;
+		let away: any = null;
+		const toSight = (EditorViewReal.scrollIntoView(0) as any).type;
+		/**
+		 * Draws what the text says now, as the library does: a widget goes on in the element of one that is equal to it, or
+		 * else in the first one of its kind that it takes, and what is left over is dropped. Out of sight nothing else is drawn.
+		 */
+		const draw = () => {
+			const [old, now]: [any[], any[]] = [cards, []];
+			// What holds the cursor of the text is drawn wherever one looks.
+			const { head } = view.state.selection.main;
+			view.state.field(liveBlockField).between(0, view.state.doc.length, (from: number, to: number, { spec: { widget } }: any) => {
+					if (!/^(Table|Callout)Widget$/.test(widget?.constructor.name) || (scrolled && (head < from || head > to))) return;
+					const left = old.filter((card) => !now.includes(card) && drawnBy.get(card).constructor === widget.constructor);
+					const card = left.find((each) => widget.eq(drawnBy.get(each))) ?? left.find((each) => widget.updateDOM(each, view)) ?? widget.toDOM(view);
+					if (!old.includes(card)) root.append(card);
+					drawnBy.set(card, widget);
+					starts.set(card, from);
+					now.push(card);
+				});
+			cards = now;
+			// Past another one it is taken out of the page and put in again, and the keyboard is on nothing then.
+			const stayed = old.filter((card) => now.includes(card));
+			const goes = now.filter((card) => old.includes(card)).filter((card, i) => stayed[i] !== card);
+			for (const card of goes) {
+				const has = card.contains(document.activeElement);
+				card.remove();
+				root.append(card);
+				if (has) (document as any).activeElement = document.body;
+			}
+			for (const card of old.filter((each) => !now.includes(each))) {
+				drawnBy.get(card).destroy(card);
+				const has = card.contains(document.activeElement);
+				card.remove();
+				if (has) (document as any).activeElement = document.body;
+			}
+		};
+		const steps: any[] = [];
+		Object.assign(view, {
+			dom: root,
+			root: document,
+			contentDOM: content,
+			plugin: (which: unknown) => (which === boxesFollowed ? away : null),
+			focus: () => content.focus(),
+			posAtDOM: (card: any) => starts.get(card),
+			dispatch: (...specs: TransactionSpec[]) => {
+				const tr = view.state.update(...specs);
+				view.state = tr.state;
+				steps.push(tr);
+				if (tr.effects.some((effect: any) => effect.is(toSight))) scrolled = false;
+				away?.update({ view, startState: tr.startState, state: tr.state, transactions: [tr], changes: tr.changes, docChanged: tr.docChanged, selectionSet: Boolean(tr.selection) });
+				draw();
+				away?.docViewUpdate();
+				if (searchPanelOpen(view.state) && !bar) {
+					bar = cmFindPanel(view);
+					root.append(bar.dom);
+					bar.mount!();
+				} else if (!searchPanelOpen(view.state) && bar) {
+					if (inBar()) content.focus();
+					bar.dom.remove();
+					bar = null;
+				}
+				bar?.update!({ view, startState: tr.startState, state: tr.state, transactions: [tr], changes: tr.changes, docChanged: tr.docChanged, selectionSet: Boolean(tr.selection) } as any);
+				inBoxes.update({ docChanged: tr.docChanged, transactions: [tr] });
+				for (const hear of tr.startState.facet(EditorViewReal.updateListener)) hear({ view, startState: tr.startState, state: tr.state, transactions: [tr], docChanged: tr.docChanged } as any);
+			},
+		});
+		Object.defineProperty(view, "hasFocus", { get: () => document.activeElement === content });
+		away = (boxesFollowed as any).create(view);
+		draw();
+		const inBoxes = (boxKeys as any).create(view);
+		content.focus();
+		if (words) view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: words, literal: true })) });
+		const box = () => (/cm-(tbl-cell|callout-(body|title))-input/.test((document.activeElement as any).className) ? (document.activeElement as any) : null);
+		return {
+			view,
+			steps,
+			box,
+			text: () => view.state.doc.toString() as string,
+			/** What has the keyboard, and what is chosen there. */
+			where() {
+				const { main } = view.state.selection;
+				if (box()) return `${box().className.slice(3, -6)} ${box().selectionStart}: ${box().value.slice(box().selectionStart, box().selectionEnd)}`;
+				return document.activeElement === content ? `text ${main.from}: ${view.state.sliceDoc(main.from, main.to)}` : inBar() ? "bar" : `card ${(document.activeElement as any).className}`;
+			},
+			/** Puts the keyboard in the box that holds a place of the text, with what is there chosen. */
+			async open(from: number, to = from) {
+				const { focusLiveWidgetAt } = await import("../src/view/editor/cmLiveShared");
+				expect(focusLiveWidgetAt(view, from, { to })).toBe(true);
+				await settled();
+			},
+			/** A key as the page hears it: the editor has it before a box does; in the text and the find bar it is a command. */
+			async key(key: "F3" | "Shift+F3" | "Ctrl+F" | "Ctrl+A" | "Escape" | "Enter") {
+				const at: any = document.activeElement;
+				const shiftKey = key.startsWith("Shift");
+				const name = key.replace(/^(Shift|Ctrl)\+/, "");
+				const e: any = Object.assign(new Event("keydown", { bubbles: true }), { key: name.length === 1 ? name.toLowerCase() : name, code: name.length === 1 ? `Key${name}` : name, keyCode: { F3: 114, F: 70, A: 65, Escape: 27, Enter: 13 }[name], ctrlKey: key.startsWith("Ctrl"), shiftKey, target: at });
+				if (at === content || inBar()) {
+					if (name === "Escape") closeSearchPanel(view);
+					else LIVE_COMMANDS[name === "F" ? "actions.find" : shiftKey ? "editor.action.previousMatchFindAction" : "editor.action.nextMatchFindAction"]!(view);
+				} else {
+					for (const hear of root._listeners.get("keydown") ?? []) hear(e);
+					if (!e._stopPropagation) at.dispatchEvent(e);
+				}
+				if (name === "F") find().focus();
+				await settled();
+				return this.where();
+			},
+			/** A key as the page hears it on the way down to where the keyboard is, and no more than that. */
+			async press(key: string, more = {}) {
+				for (const hear of root._listeners.get("keydown") ?? []) hear(Object.assign(new Event("keydown", { bubbles: true }), { key, code: key, target: document.activeElement, ...more }));
+				await settled();
+			},
+			/** Letters typed where the keyboard is. */
+			async type(letters: string) {
+				for (const letter of letters) {
+					const at = box();
+					if (!at) {
+						expect(document.activeElement).toBe(content);
+						view.dispatch(view.state.replaceSelection(letter), { userEvent: "input.type" });
+						continue;
+					}
+					at.dispatchEvent(new Event("beforeinput", { bubbles: true }));
+					const [from, to] = [at.selectionStart, at.selectionEnd];
+					at.value = at.value.slice(0, from) + letter + at.value.slice(to);
+					at.setSelectionRange(from + 1, from + 1);
+					at.dispatchEvent(Object.assign(new Event("input", { bubbles: true }), { inputType: "insertText" }));
+				}
+				await settled();
+			},
+			/** Words typed into the find bar, letter by letter: each is looked for. */
+			look(sought: string) {
+				expect(inBar()).toBe(true);
+				for (let i = 1; i <= sought.length; i++) (find().value = sought.slice(0, i)), find().dispatchEvent(new Event("input", { bubbles: true }));
+			},
+			/** The caret of the box is moved, as by an arrow. */
+			async caret(to: number) {
+				box().setSelectionRange(to, to);
+				documentHears("selectionchange");
+				await settled();
+				return view.state.selection.main.head as number;
+			},
+			/** The keyboard goes somewhere else, for a while or for good: to a part of the window, or a dialog. */
+			async leave(role = "") {
+				const elsewhere: any = document.createElement("textarea");
+				if (role) elsewhere.setAttribute("role", role);
+				document.body.append(elsewhere);
+				elsewhere.focus();
+				await settled();
+				await settled();
+				return elsewhere;
+			},
+			/** A click into the words that are looked for: the page hears of the press, and then the keyboard goes there. */
+			/** A press on something of the find bar: the page hears of it before the bar does. */
+			async pressOn(on: any) {
+				const press = Object.assign(new Event("mousedown", { bubbles: true, cancelable: true }), { button: 0, target: on });
+				for (const hear of root._listeners.get("mousedown") ?? []) hear(press);
+				await settled();
+			},
+			async clickTheBar() {
+				for (const hear of root._listeners.get("mousedown") ?? []) hear(Object.assign(new Event("mousedown", { bubbles: true }), { button: 0, target: find() }));
+				find().focus();
+				await settled();
+			},
+			/** A click on the cross that closes the find bar. A press that is not taken gives the keyboard to the button. */
+			async cross() {
+				const cross: any = bar!.dom.querySelector(".table-find-close");
+				const press = new Event("mousedown", { bubbles: true, cancelable: true });
+				cross.dispatchEvent(press);
+				if (!press.defaultPrevented) cross.focus();
+				cross.dispatchEvent(new Event("click", { bubbles: true }));
+				await settled();
+				return this.where();
+			},
+			card: () => cards[0],
+			cards: () => cards.length,
+			/** The page is scrolled away from its tables and callouts, or back to them. */
+			async scroll(from: "away" | "back") {
+				scrolled = from === "away";
+				const has = box();
+				if (has) [has.getBoundingClientRect, has.scrollIntoView] = [() => (scrolled ? { top: -90, bottom: -70 } : { top: 2, bottom: 22 }), () => void (scrolled = false)];
+				away.update({ view, startState: view.state, state: view.state, transactions: [], docChanged: false });
+				draw();
+				await settled();
+			},
+			inSight: () => !scrolled,
+			/** A change that was not made here: the agent's, or one in another pane. */
+			async outside(next: string) {
+				const now = view.state.doc.toString();
+				const changes = textChanges(now, next);
+				const { ranges, mainIndex } = view.state.selection;
+				const stay = EditorSelection.create(cursorsAfter(ranges, changes, now).map(({ anchor, head }) => EditorSelection.range(anchor, head)), mainIndex);
+				view.dispatch({ changes: changes.map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })), selection: stay, annotations: fromOutside.of(true) });
+				await settled();
+			},
+		};
+	};
+	const TABLE = "| A | B |\n| --- | --- |\n| due | **due** \\| or due |";
+
+	test("what is chosen in a table's cell is chosen in the text as the keyboard goes to the find bar, and with nothing chosen the caret", async () => {
+		const doc = `Words.\n\n${TABLE}\n`;
+		for (const [from, to] of [[doc.lastIndexOf("due"), doc.lastIndexOf("due") + 3], [doc.lastIndexOf("or"), doc.lastIndexOf("or")], [doc.indexOf("**due"), doc.indexOf("**due") + 7]] as const) {
+			const it = await page(doc);
+			await it.open(from, to);
+			expect(it.where()).toBe(`tbl-cell ${from === doc.lastIndexOf("or") ? 10 : from === doc.lastIndexOf("due") ? 13 : 0}: ${doc.slice(from, to)}`);
+			expect(await it.key("Ctrl+F")).toBe("bar");
+			expect(it.view.state.selection.main).toMatchObject({ from, to });
+			expect(it.text()).toBe(doc);
+		}
+	});
+
+	test("the next match in a table that is drawn is chosen in its cell, with the find bar closed", async () => {
+		const it = await page(`${TABLE}\n\ndue\n`, "due");
+		const seen: string[] = [];
+		for (let i = 0; i < 5; i++) seen.push(await it.key("F3"));
+		expect(seen).toEqual(["tbl-cell 0: due", "tbl-cell 2: due", "tbl-cell 13: due", `text ${TABLE.length + 2}: due`, "tbl-cell 0: due"]);
+		expect(await it.key("Shift+F3")).toBe(`text ${TABLE.length + 2}: due`);
+		// What is typed over a match is not found again: the next one is.
+		await it.key("F3");
+		await it.type("new due");
+		expect(it.text()).toContain("| new due | **due**");
+		expect(await it.key("F3")).toBe("tbl-cell 2: due");
+	});
+
+	test("the next match in a callout goes from one to the next, through its title and its kind", async () => {
+		const CALLOUT = "> [!note] When due\n> due one, due\n>\n> a due";
+		const it = await page(`${CALLOUT}\n\ndue\n`, "due");
+		const seen: string[] = [];
+		for (let i = 0; i < 6; i++) seen.push(await it.key("F3"));
+		expect(seen).toEqual(["callout-title 5: due", "callout-body 0: due", "callout-body 9: due", "callout-body 16: due", `text ${CALLOUT.length + 2}: due`, "callout-title 5: due"]);
+		// What is chosen in its box by hand is where a find begun there goes on from.
+		await it.open(CALLOUT.indexOf("one"), CALLOUT.indexOf("one") + 3);
+		await it.key("Ctrl+F");
+		expect(it.view.state.selection.main).toMatchObject({ from: CALLOUT.indexOf("one"), to: CALLOUT.indexOf("one") + 3 });
+		// A match in the kind of the callout is in none of its boxes: the caret is beside it, and the next one is gone to.
+		const kind = await page(`${CALLOUT}\n\na note\n`, "note");
+		expect([await kind.key("F3"), await kind.key("F3")]).toEqual(["callout-title 0: ", `text ${CALLOUT.length + 4}: note`]);
+	});
+
+	test("a match in the line under a table's header, or in a cell more than it has, does not hold the search", async () => {
+		const MORE = "| A | B |\n| --- | --- |\n| 1 | 2 | -- |";
+		const it = await page(`${MORE}\n\n-- end\n`, "--");
+		const seen = [await it.key("F3"), await it.key("F3"), await it.key("F3"), await it.key("F3")];
+		// Nothing is chosen in the cell beside it, so that nothing is replaced there unseen.
+		expect(seen).toEqual(["tbl-cell 1: ", "tbl-cell 1: ", "tbl-cell 1: ", `text ${MORE.length + 2}: --`]);
+	});
+
+	/** A page, the box to begin in, what is typed there first, and what the page says when "word" is typed after the find. */
+	const LEFT: [string, string, string, (typed: string) => string][] = [
+		["| A | B |\n| --- | --- |\n| one | two |\n\nafter", "one", "one new ", (typed) => `| A | B |\n| --- | --- |\n| ${typed} | two |\n\nafter`],
+		["> [!note] When\n> a due\n\nafter words", "a due", "a due\n", (typed) => `> [!note] When\n${typed.split("\n").map((line) => `> ${line}`).join("\n")}\n\nafter words`],
+		["> [!note] When\n> a due\n\nafter words", "When", "When new ", (typed) => `> [!note] ${typed}\n> a due\n\nafter words`],
+	];
+	test("a find that finds nothing, or is given up, leaves the box as it was: what is typed next stands where the caret stood", async () => {
+		for (const [doc, words, typed, after] of LEFT) {
+			for (const keys of [["F3"], ["Ctrl+F", "Escape"], ["Shift+F3", "F3", "Ctrl+F", "Escape"]] as const) {
+				const it = await page(doc, "gone");
+				await it.open(doc.indexOf(words), doc.indexOf(words) + words.length);
+				await it.type(typed);
+				const stood = it.where();
+				for (const key of keys) await it.key(key);
+				expect([keys.join(), it.where()]).toEqual([keys.join(), stood]);
+				await it.type("word");
+				expect([keys.join(), it.text()]).toEqual([keys.join(), after(`${typed}word`)]);
+			}
+		}
+	});
+
+	test("so does the empty text of a callout that has only a title", async () => {
+		// The document's editor has the field that says so among its own.
+		expect(readFileSync(resolve(REPO_ROOT, "src/view/editor/MarkdownLiveEditor.tsx"), "utf8")).toMatch(/\trawEditBlockField,\n\t+boxState,\n\t+gitMarksField/);
+		for (const keys of [["F3"], ["Ctrl+F", "Escape"]] as const) {
+			const it = await page("> [!note] When\n\nafter", "gone");
+			// While the caret is in its line such a callout is text.
+			it.view.dispatch({ selection: { anchor: it.text().length } });
+			await it.open(12, 12);
+			if (keys.length === 2) {
+				await it.type("x ");
+				expect([await it.key("Ctrl+F"), await it.key("Escape")]).toEqual(["bar", "callout-title 4: "]);
+				await it.type("y");
+				expect(it.text()).toStartWith("> [!note] Whx yen\n");
+				return;
+			}
+			await it.key("Enter");
+			expect(it.where()).toBe("callout-body 0: ");
+			for (const key of keys) await it.key(key);
+			await it.type("word");
+			expect(it.text()).toBe("> [!note] When\n> word\n\nafter");
+		}
+	});
+
+	test("with the find bar open a find that finds nothing stays in the box, and Escape closes the bar and not the box", async () => {
+		for (const [doc, words, typed, after] of LEFT) {
+			const it = await page(doc, "gone");
+			await it.key("Ctrl+F");
+			it.look("gone");
+			// Neither the text nor the document moves to what was found on the way to it.
+			expect(it.view.state.selection.main.from).toBe(0);
+			await it.open(doc.indexOf(words), doc.indexOf(words) + words.length);
+			await it.type(typed);
+			const stood = it.where();
+			expect([await it.key("F3"), await it.key("Escape")]).toEqual([stood, stood]);
+			expect(searchPanelOpen(it.view.state)).toBe(false);
+			await it.type("word");
+			expect(it.text()).toBe(after(`${typed}word`));
+			// With the bar closed the key is the box's own again.
+			await it.key("Escape");
+			expect(it.box()).toBe(null);
+		}
+	});
+
+	test("a word typed in a cell or a callout stays there when it is what the open find bar looks for", async () => {
+		for (const [doc, words, typed, after] of LEFT) {
+			const it = await page(doc);
+			await it.key("Ctrl+F");
+			it.look("abc");
+			// The keyboard comes from another part of the window.
+			const elsewhere: any = document.createElement("textarea");
+			document.body.append(elsewhere);
+			elsewhere.focus();
+			await it.open(doc.indexOf(words), doc.indexOf(words) + words.length);
+			elsewhere.remove();
+			for (const letters of [typed, "abc", " ", "d"]) await it.type(letters);
+			expect(it.box()).not.toBe(null);
+			expect(it.text()).toBe(after(`${typed}abc d`));
+			// A click on the cross of the bar takes no keyboard from what is being written, nor what is chosen there.
+			const [box, end] = [it.box(), it.box().selectionStart];
+			box.setSelectionRange(end - 5, end - 2);
+			const stood = it.where();
+			expect(stood).toEndWith(": abc");
+			expect(await it.cross()).toBe(stood);
+			box.setSelectionRange(end, end);
+			await it.type("e");
+			expect(it.text()).toBe(after(`${typed}abc de`));
+		}
+	});
+
+	test("what was written in stays drawn until the search does something, wherever the keyboard goes meanwhile", async () => {
+		const THREE = `${TABLE}\n\n> [!note] When\n> text\n\n| C |\n| --- |\n| c |\n\nafter`;
+		const it = await page(THREE);
+		await it.key("Ctrl+F");
+		it.look("abc");
+		for (const words of ["due", "text", "c |"]) {
+			const at = it.text().lastIndexOf(words);
+			await it.open(at, at + 1);
+			await it.type("abc");
+		}
+		expect(it.text().match(/abc/g)).toHaveLength(3);
+		// To the text, and to nowhere, as in the middle of a click: the page would move under the mouse.
+		it.view.contentDOM.focus();
+		await it.leave();
+		expect(it.cards()).toBe(3);
+		// Something above them is written: they are the same ones.
+		it.view.dispatch({ changes: { from: 0, insert: "Words.\n\n" } });
+		expect(it.cards()).toBe(3);
+		// The next match is gone to: what has one is text, with the match to be seen in it.
+		findNext(it.view);
+		expect(it.cards()).toBe(0);
+		// One that is no callout any more is not remembered for the one that is written in its place.
+		const gone = await page(`> [!note] When\n> text\n\n${TABLE}\n\nafter`);
+		await gone.key("Ctrl+F");
+		gone.look("tip");
+		await gone.open(12);
+		await gone.type("tip");
+		gone.view.contentDOM.focus();
+		expect(gone.cards()).toBe(2);
+		gone.view.dispatch({ changes: { from: 0, to: 2 }, selection: { anchor: 0 } });
+		expect([gone.text().slice(0, 10), gone.cards()]).toEqual(["[!note] Wh", 1]);
+		await gone.type("> ");
+		expect(gone.cards()).toBe(1);
+		// Nor when the keyboard goes on from there into the table: the new one has a match in it to be seen.
+		await gone.open(gone.text().indexOf("due"));
+		await gone.type("x");
+		expect([gone.text().slice(0, 9), gone.cards()]).toEqual(["> [!note]", 1]);
+		// The keyboard comes to a cell with nothing else happening, and the first letter makes the word that is sought.
+		const first = await page("| A |\n| --- |\n| du |\n\nafter");
+		await first.key("Ctrl+F");
+		first.look("x");
+		await first.open(first.text().indexOf("du") + 2);
+		const box = first.box();
+		await first.leave("dialog");
+		first.view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: "due", literal: true })) });
+		box.focus();
+		await Promise.resolve();
+		await first.type("e");
+		expect([first.cards(), first.text().match(/due/g)!.length]).toEqual([1, 1]);
+	});
+
+	test("a menu or a dialog borrows the keyboard: the cell or the text it was in is as it was", async () => {
+		const { runCmAction } = await import("../src/view/editor/cmKeymap");
+		for (const [doc, words, typed, after] of LEFT) {
+			if (words === "When") continue;
+			const it = await page(doc);
+			await it.open(doc.indexOf(words), doc.indexOf(words) + words.length);
+			await it.type(typed);
+			const box = it.box();
+			const dialog = await it.leave("dialog");
+			// From its list to a menu of its own, say.
+			await it.leave("menu");
+			expect(it.card().dataset.editing).toBe("true");
+			dialog.remove();
+			box.focus();
+			await it.type("word");
+			expect(it.text()).toBe(after(`${typed}word`));
+			// What works on the text's own cursor, which is out of sight, is not done from here.
+			const { LIVE_COMMANDS } = await import("../src/view/editor/cmKeymap");
+			const { worksFromAPageBox } = await import("../src/view/editor/liveBridge");
+			const as = [it.text(), it.view.state.selection.main.toJSON(), it.where()];
+			const refused = Object.keys(LIVE_COMMANDS).filter((id) => !worksFromAPageBox(id));
+			expect(refused.length).toBeGreaterThan(25);
+			for (const id of refused) expect([id, runCmAction(it.view, id)]).toEqual([id, false]);
+			expect([it.text(), it.view.state.selection.main.toJSON(), it.where()]).toEqual(as);
+			// Undo from the menu is that of the document, and the keyboard stays.
+			runCmAction(it.view, "undo");
+			expect(it.box()).toBe(box);
+			// For good: it is put away.
+			await it.leave("dialog");
+			await it.leave();
+			expect(it.card().dataset.editing).toBe("false");
+		}
+	});
+
+	test("a callout or a table of one line that was written in is text once the cursor comes to it in the text", async () => {
+		for (const [doc, title, between] of [["> [!note] When\nlast", 14, "\n"], ["| A | B |\n| --- | --- |\n\nlast", 3, "\n\n"]] as const) {
+			const it = await page(doc);
+			it.view.dispatch({ selection: { anchor: doc.length } });
+			const seen: number[] = [];
+			const see = () => seen.push(it.cards());
+			await it.open(title);
+			await it.type("s");
+			it.view.contentDOM.focus();
+			it.view.dispatch({ selection: { anchor: it.text().length }, userEvent: "select.pointer" });
+			see();
+			// Backspace at the beginning of what is below: the cursor is at its end.
+			const at = it.text().lastIndexOf(between);
+			it.view.dispatch({ changes: { from: at, to: at + between.length }, selection: { anchor: at }, userEvent: "delete.backward" });
+			see();
+			// Taken back there, it is a line of its own again, and its box can be written in.
+			it.view.dispatch({ changes: { from: at, insert: between }, selection: { anchor: at + between.length }, userEvent: "input" });
+			see();
+			await it.open(title);
+			await it.type("t");
+			see();
+			expect(seen).toEqual([1, 0, 1, 1]);
+		}
+	});
+
+	test("Undo in the menu takes back what was typed in a callout, not its empty last line", async () => {
+		const { runCmAction } = await import("../src/view/editor/cmKeymap");
+		for (const [doc, at] of [["> [!note] When\n\nafter", 14], ["> [!note] When\n> text\n> \n\nafter", 21], ["> [!note] When\n> text\n> \n\nafter", 14]] as const) {
+			const it = await page(doc);
+			it.view.dispatch({ selection: { anchor: doc.length } });
+			await it.open(at);
+			const as = it.box().value;
+			await it.type("x");
+			const box = it.box();
+			await it.leave("menu");
+			box.focus();
+			runCmAction(it.view, "undo");
+			expect([it.box(), box.value]).toEqual([box, as]);
+			// Left for good, no empty line of its own making is left in the text.
+			await it.type("z");
+			await it.leave("dialog");
+			await it.leave();
+			expect(it.text().split("\n\nafter")[0]!.split("\n").at(-1)).not.toMatch(/^>\s*$/);
+		}
+	});
+
+	test("a callout of one line stays one while only its title is written, and one that was saved is not tidied as it is left", async () => {
+		const { appState, docs } = await import("../src/view/state").then((m) => ({ appState: m, docs: m.documents }));
+		const one = await page("> [!note] When\n\nafter");
+		one.view.dispatch({ selection: { anchor: one.text().length } });
+		await one.open(14);
+		await one.type("s");
+		expect(one.text()).toBe("> [!note] Whens\n\nafter");
+		await one.leave();
+		expect(one.text()).toBe("> [!note] Whens\n\nafter");
+
+		// A new line at the end of its text is written with it. Left as it was typed, it goes away; saved, it stays saved.
+		const file = appState.canonical("/ws/doc.md");
+		for (const saved of [false, true]) {
+			const it = await page("> [!note] When\n> text\n\nafter");
+			await it.open(21);
+			await it.type("\n");
+			expect(it.text()).toBe("> [!note] When\n> text\n>\n\nafter");
+			if (saved) docs.set(file, { path: file } as any);
+			try {
+				await it.leave();
+				expect([saved, it.text()]).toEqual([saved, `> [!note] When\n> text\n${saved ? ">\n" : ""}\nafter`]);
+			} finally {
+				docs.delete(file);
+			}
+		}
+	});
+
+	test("what writes at the text's cursor says that the keyboard is elsewhere, and does nothing, from a cell or a callout", async () => {
+		const { keptInABox, runCmAction } = await import("../src/view/editor/cmKeymap");
+		const { whyNotFromABox } = await import("../src/view/editor/liveBridge");
+		for (const [doc, words] of LEFT) {
+			const it = await page(doc);
+			expect([keptInABox(it.view), whyNotFromABox("md-insert-template")]).toEqual([false, ""]);
+			await it.open(doc.indexOf(words));
+			expect([keptInABox(it.view), whyNotFromABox("md-insert-template") !== "", whyNotFromABox("save")]).toEqual([true, true, ""]);
+			expect(it.text()).toBe(doc);
+		}
+		// A table is formatted from any of its cells: that writes no more than the table.
+		const it = await page("| A | Bee |\n| - | - |\n| one | two |\n\nafter");
+		await it.open(it.text().indexOf("two"));
+		const box = it.box();
+		expect(runCmAction(it.view, "md-table-format")).toBe(true);
+		expect([it.text(), it.box()]).toEqual(["| A   | Bee |\n| --- | --- |\n| one | two |\n\nafter", box]);
+	});
+
+	test("a row or a column that comes from elsewhere leaves the letters in the cell they are typed in", async () => {
+		const { cellAfterChange, parseTableRaw } = await import("../src/shared/markdownTables");
+		for (const [from, to] of [
+			["| two |", "| zero |\n| two |"],
+			["| A |\n| --- |\n| one |\n| two |", "| New | A |\n| --- | --- |\n| n | one |\n| n | two |"],
+			["| one |\n", ""],
+			// As many as before, in another order.
+			["| one |\n| two |", "| two |\n| one |"],
+		] as const) {
+			const it = await page("| A |\n| --- |\n| one |\n| two |\n\nafter");
+			await it.open(it.text().indexOf("two") + 1);
+			const next = it.text().replace(from, to);
+			it.view.dispatch({ changes: textChanges(it.text(), next).map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })) });
+			expect(it.where()).toBe("tbl-cell 1: ");
+			// The box is in the row of the table that says so, not only what it holds.
+			const rows = next.split("\n\n")[0]!.split("\n");
+			expect(Number(it.box().parentElement.dataset.row)).toBe(rows.findIndex((line) => line.includes("two")) - 1);
+			await it.type("X");
+			expect(it.text()).toBe(next.replace("two", "tXwo"));
+		}
+		// Its own row was changed too, and one came above: it is the one at its place among those that are not as they were.
+		const cells = (raw: string) => parseTableRaw(`| A | B |\n| - | - |\n${raw}`)!;
+		const after = (was: string, now: string, row: number, col = 0) => cellAfterChange(cells(was), cells(now), { row, col });
+		expect(after("| a |\n| b |\n| c |", "| x |\n| a |\n| b2 |\n| c |", 2)).toEqual({ row: 3, col: 0 });
+		expect(after("| a |\n| b |", "| a2 |\n| b |", 1, 1)).toEqual({ row: 1, col: 1 });
+		expect(after("| a |\n| b |", "| x |\n| a |\n| b |", 0, 1)).toEqual({ row: 0, col: 1 });
+		// It is gone: what is typed next is for no other one.
+		expect([after("| a |\n| b |", "| a |", 2), after("| a |\n| b |\n| c |", "| a |\n| c |", 2)]).toEqual([null, null]);
+	});
+
+	const [T1, T2] = ["| Name | Note |\n| --- | --- |\n| due | two |\n| one | red |", "| K | V |\n| --- | --- |\n| k1 | v1 |\n| k2 | v2 |"];
+	const [C1, C2] = ["> [!note] When\n> body red", "> [!tip] Other\n> new text"];
+
+	test("a table or a callout that comes in above, goes, or changes places leaves the letters in the one they are typed in", async () => {
+		const text = (...parts: string[]) => ["# A page", ...parts, "end\n"].join("\n\n");
+		for (const [was, next] of [
+			[[T1], [T2, T1]],
+			[["words", T1], ["words", `${T2}\n\n${T1}`]],
+			[[T2, T1], [T1]],
+			[[T2, T1], [T1, T2]],
+			[[T1], [T1.replace("red", "blue"), T1]],
+			[[C1], [C2, C1]],
+			[[C2, C1], [C1]],
+			[[C2, C1], [C1, C2]],
+			[[T1], [C2, T1]],
+			[[C1], [T2, C1]],
+		] as const) {
+			const it = await page(text(...was));
+			await it.open(it.text().indexOf("red") + 3);
+			await it.type("X");
+			const box = it.box();
+			await it.outside(text(...next).replace(/red/, "redX"));
+			expect([next.length, it.box() === box]).toEqual([next.length, true]);
+			await it.type("Q");
+			expect(it.text()).toBe(text(...next).replace(/red/, "redXQ"));
+		}
+	});
+
+	test("the box of a cell is as wide as its text, so that no column moves as it is opened", () => {
+		const css = readFileSync(resolve(import.meta.dir, "../src/view/editor/cmLive.css"), "utf8");
+		const rule = css.slice(css.indexOf("\n.cm-tbl-cell-input {"), css.indexOf("}", css.indexOf("\n.cm-tbl-cell-input {")));
+		expect(rule).toContain("field-sizing: content;");
+		expect(rule).toContain("width: 100%;");
+	});
+
+	test("the cursor of the text goes along with the box that is written in, and the box is open again where it is", async () => {
+		const [table, callout, list] = [`# A\n\n${T1}\n\nlast`, `# A\n\n${C1}\n\nlast`, "- a\n\n  | A | B |\n  | - | - |\n  | x |  a \\| b<br>c |\n\nlast"];
+		for (const [doc, words] of [[table, "red"], [callout, "red"], [callout, "When"], [list, "a \\|"]] as const) {
+			const it = await page(doc);
+			const head = () => it.view.state.selection.main.head as number;
+			await it.open(doc.indexOf(words) + 1);
+			expect([words, head(), it.view.state.selection.main.empty]).toEqual([words, doc.indexOf(words) + 1, true]);
+			const [at, done] = [it.box().selectionStart, it.steps.length];
+			await it.type("XY");
+			// The place comes with the letter: a second step for it made each one take half as long again.
+			expect([it.text().includes(`${words[0]}XY`), head(), it.steps.length - done]).toEqual([true, doc.indexOf(words) + 3, 2]);
+			expect([await it.caret(at + 1), await it.caret(at)]).toEqual([doc.indexOf(words) + 2, doc.indexOf(words) + 1]);
+
+			// The keyboard comes to the text, as when the document is opened again or the Source view is left.
+			await it.leave();
+			expect(it.box()).toBeNull();
+			it.view.focus();
+			await settled();
+			expect([it.box() !== null, it.box()?.selectionStart]).toEqual([true, at]);
+			// With the cursor somewhere else it stays in the text.
+			await it.leave();
+			it.view.dispatch({ selection: { anchor: 0 } });
+			it.view.focus();
+			await settled();
+			expect(it.where()).toBe("text 0: ");
+		}
+		// What is written as text while the cursor is in it is no box to go to.
+		const one = await page("# A\n\n> [!note] When\n\nlast");
+		one.view.dispatch({ selection: { anchor: 10 }, userEvent: "select" });
+		one.view.focus();
+		await settled();
+		expect(one.where()).toBe("text 10: ");
+	});
+
+	test("what is changed elsewhere, or taken back, in the cell or the callout that is written in leaves the caret at its place", async () => {
+		for (const [doc, words] of [["| A | B |\n| --- | --- |\n| x | alpha beta gamma |\n\nend", "alpha beta gamma"], ["> [!note] When\n> alpha beta gamma\n\nend", "alpha beta gamma"], ["> [!note] alpha beta gamma\n> body\n\nend", "alpha beta gamma"]] as const) {
+			const it = await page(doc);
+			await it.open(doc.indexOf("beta") + 4);
+			const at = words.indexOf("beta") + 4;
+			await it.type("X");
+			await it.outside(it.text().replace("gamma", "delta"));
+			expect([doc, it.box().value, it.box().selectionStart]).toEqual([doc, "alpha betaX delta", at + 1]);
+			await it.outside(it.text().replace("alpha", "alphabet"));
+			expect([it.box().value, it.box().selectionStart, it.view.state.selection.main.head]).toEqual(["alphabet betaX delta", at + 4, it.text().indexOf("betaX") + 5]);
+			// What is chosen stays chosen.
+			const beta = it.box().value.indexOf("betaX");
+			it.box().setSelectionRange(beta, beta + 5);
+			await it.outside(it.text().replace("alphabet", "a"));
+			expect([it.box().value, it.where().split(" ").at(-1)]).toEqual(["a betaX delta", "betaX"]);
+			// A step back puts the cursor of the text to what it changed, and the box follows.
+			const from = it.text().indexOf("betaX") + 4;
+			it.view.dispatch({ changes: { from, to: from + 1 }, selection: { anchor: from }, userEvent: "undo" });
+			await settled();
+			expect([it.box().value, it.box().selectionStart, it.box().selectionEnd]).toEqual(["a beta delta", 6, 6]);
+		}
+	});
+
+	test("a box writes only over the text it was opened for, and says so when another one stands there", async () => {
+		const { flush } = await import("solid-js");
+		const { state: app } = await import("../src/view/state");
+		const { NOT_WRITTEN } = await import("../src/view/editor/cmLiveShared");
+		for (const [block, words] of [[T1, "red"], [C1, "red"]] as const) {
+			const it = await page(`# A\n\n${block}\n\nlast`);
+			await it.open(it.text().indexOf(words) + 3);
+			// The text is another one by now, and the box was not told.
+			const now = `# A\n\nwords that came in\n\n${block}\n\nlast`;
+			it.view.state = it.view.state.update({ changes: { from: 0, to: it.text().length, insert: now } }).state;
+			const had = app.notices.at(-1)?.id;
+			await it.type("X");
+			flush();
+			const said = app.notices.at(-1);
+			expect([it.text(), said?.text, said?.id === had]).toEqual([now, NOT_WRITTEN, false]);
+		}
+	});
+
+	test("a block that is written in keeps its height for CodeMirror from letter to letter", async () => {
+		const { liveBlockField } = await import("../src/view/editor/cmLivePlugin");
+		for (const [block, words] of [[T1, "red"], [C1, "red"]] as const) {
+			const it = await page(`${block}\n\n${block === T1 ? T2 : C2}\n\nlast`);
+			it.card().parentElement.offsetHeight = 720;
+			await it.open(it.text().indexOf(words));
+			await it.type("XY");
+			const heights: number[] = [];
+			it.view.state.field(liveBlockField).between(0, it.text().length, (_from: number, _to: number, { spec }: any) => void (spec.widget && heights.push(spec.widget.estimatedHeight)));
+			expect(heights).toEqual([720, 720]);
+			// One that comes in has none yet.
+			await it.outside(`${it.text()}\n\n| Q |\n| - |\n| q |`);
+			heights.length = 0;
+			it.view.state.field(liveBlockField).between(0, it.text().length, (_from: number, _to: number, { spec }: any) => void (spec.widget && heights.push(spec.widget.estimatedHeight)));
+			expect(heights).toEqual([720, 720, -1]);
+		}
+	});
+
+	test("a block that is another one but for its head goes on where it stood", async () => {
+		// Alone, with the line above it, and without the empty line between them.
+		for (const above of ["before\n\n", "Now this\n\n", "before\n"]) {
+			const it = await page(`before\n\n${C1}\n\nlast`);
+			await it.open(it.text().indexOf("red"));
+			await it.outside(it.text().replace("before\n\n", above).replace("body red", "all that stood there is put another way"));
+			expect([above, it.box()?.value, it.box()?.selectionStart]).toEqual([above, "all that stood there is put another way", "all that".length]);
+			await it.type("!");
+			expect(it.text()).toBe(`${above}> [!note] When\n> all that! stood there is put another way\n\nlast`);
+		}
+	});
+
+	test("where a row is deleted elsewhere what is typed next stands above the table, and not in another row", async () => {
+		const it = await page("before\n\n| A |\n| --- |\n| one |\n| two |\n| three |\n\nafter");
+		await it.open(it.text().indexOf("two") + 1);
+		await it.outside(it.text().replace("| two |\n", ""));
+		expect(it.where()).toBe(`text ${"before\n\n".length}: `);
+		await it.type("Qu");
+		expect(it.text()).toBe("before\n\nQu\n\n| A |\n| --- |\n| one |\n| three |\n\nafter");
+	});
+
+	test("out of a table or a callout one goes on behind the marks of the next line, and not into another block", async () => {
+		const inQuote = "> | A |\n> | --- |\n> | one |\n>\n> more";
+		for (const [doc, words, at] of [
+			[inQuote, "one", inQuote.indexOf("more") - 3],
+			["- a\n\n  > [!note] When\n  > body\n- [ ] next", "body", 37],
+			["> [!note] When\n> body\n## Head", "body", 25],
+			["> [!note] When\n> body\n\n```js\nx\n```", "body", 22],
+			[`${T1}\n- item`, "red", T1.length + 3],
+			[`${C1}\n\n${C2}`, "red", C1.length + 1],
+			[`${T1}\n${C2}`, "red", T1.length + 1],
+			[`${C1}\n${T1}`, "red", C1.length + 1],
+		] as const) {
+			const it = await page(doc);
+			await it.open(doc.indexOf(words));
+			it.box().dispatchEvent(Object.assign(new Event("keydown", { bubbles: true }), { key: "Escape" }));
+			await settled();
+			expect([doc, it.view.state.selection.main.head]).toEqual([doc, at]);
+		}
+	});
+
+	test("what is written in the empty line right under a table or a callout is a paragraph of its own", async () => {
+		const [inQuote, inList] = ["> | A | B |\n> | - | - |\n> | x | red |\n>\n> after", "- a\n\n  | A | B |\n  | - | - |\n  | x | red |\n\n- b"];
+		for (const [doc, words, typed, now] of [
+			[`${T1}\n\nlast`, "red", "So it is", `${T1}\n\nSo it is\n\nlast`],
+			[`${T1}\n`, "red", "So", `${T1}\n\nSo`],
+			[inQuote, "red", "So", inQuote.replace("\n>\n", "\n>\n> So\n>\n")],
+			[inQuote, "red", " So", inQuote.replace("\n>\n", "\n>\n> So\n>\n")],
+			[inList, "red", "So", inList.replace("\n\n- b", "\n\nSo\n\n- b")],
+			[`${C1}\n\nlast`, "red", "So", `${C1}\n\nSo\n\nlast`],
+			// Gone on with by hand.
+			[`${T1}\n\nlast`, "red", "| a | b |", `${T1}\n| a | b |\nlast`],
+			[`${C1}\n\nlast`, "red", "> more", `${C1}\n> more\nlast`],
+		] as const) {
+			const it = await page(doc);
+			await it.open(doc.indexOf(words));
+			await it.leave();
+			const end = doc.indexOf("\n", doc.lastIndexOf(words)) + 1;
+			it.view.dispatch({ selection: { anchor: it.view.state.doc.lineAt(end).to } });
+			it.view.focus();
+			await it.type(typed);
+			expect([doc, it.text()]).toEqual([doc, now]);
+			expect(it.view.state.sliceDoc(0, it.view.state.selection.main.head).endsWith(typed)).toBe(true);
+			// Drawn on, and one step back takes the line out again with its first letter.
+			if (/^[|>]/.test(typed)) continue;
+			expect(it.card()).not.toBeNull();
+			while (it.text() !== doc) expect(undo(it.view)).toBe(true);
+		}
+		// What is pasted, dropped or put in by a command does too, with bars in it as well; what a program writes stays where it writes it.
+		for (const [insert, userEvent, now] of [["one\ntwo", "input.paste", `${T1}\n\none\ntwo\n\nlast`], ["a | b\nc | d", "input.paste", `${T1}\n\na | b\nc | d\n\nlast`], ["words", "move.drop", `${T1}\n\nwords\n\nlast`], ["[^1]", "input.footnote", `${T1}\n\n[^1]\n\nlast`], ["| C |\n| - |\n", "input.table", `${T1}\n\n| C |\n| - |\n\nlast`], ["> more", "input.paste", `${T1}\n\n> more\n\nlast`], ["\n", "input", `${T1}\n\n\nlast`], ["one", "input.type.compose", `${T1}\none\nlast`], ["one", "", `${T1}\none\nlast`]] as const) {
+			const it = await page(`${T1}\n\nlast`);
+			it.view.dispatch({ selection: { anchor: T1.length + 1 } });
+			it.view.dispatch({ changes: { from: T1.length + 1, insert }, selection: { anchor: T1.length + 1 + insert.length }, ...(userEvent && { userEvent }) });
+			expect([insert, userEvent, it.text(), it.view.state.sliceDoc(0, it.view.state.selection.main.head).endsWith(insert)]).toEqual([insert, userEvent, now, true]);
+		}
+	});
+
+	/** A key as the box itself hears it. */
+	const inTheBox = async (it: Awaited<ReturnType<typeof page>>, key: string, more = {}) => {
+		it.box().dispatchEvent(Object.assign(new Event("keydown", { bubbles: true }), { key, ...more }));
+		await settled();
+	};
+
+	test("a block goes on as the one it was after what is written in it, however little it says then", async () => {
+		const [narrow, wide, empty] = ["| Alpha |\n| --- |\n|  |", "| Alpha | |\n| --- | --- |\n|  |  |", "> [!note]\n> "];
+		for (const [block, word, typed] of [[narrow, "Alpha", "XYZ"], [wide, "Alpha", "XYZ"], [`> [!note] When\n> red`, "red", "XYZ"]] as const) {
+			const it = await page(`before\n\n${block}\n\nlast`);
+			const at = it.text().indexOf(word);
+			await it.open(at, at + word.length);
+			await it.type(typed);
+			expect(it.text()).toBe(`before\n\n${block.replace(word, typed)}\n\nlast`);
+			// Its last word is taken out, and another one written.
+			it.box().value = "";
+			it.box().setSelectionRange(0, 0);
+			it.box().dispatchEvent(new Event("input", { bubbles: true }));
+			await it.type("new");
+			expect(it.text()).toBe(`before\n\n${block.replace(word, "new")}\n\nlast`);
+		}
+		// Its kind is chosen, here or elsewhere, before there is a word in it.
+		const it = await page(`before\n\n${empty}\n\nlast`);
+		await it.open(it.text().indexOf("> \n") + 2);
+		await it.outside(it.text().replace("note", "tip"));
+		await it.type("Mind it");
+		expect(it.text()).toBe(`before\n\n> [!tip]\n> Mind it\n\nlast`);
+	});
+
+	test("what somebody else writes leaves each of several cursors where it is", async () => {
+		const it = await page("due one\n\ndue two\n\nlast");
+		it.view.dispatch({ selection: EditorSelection.create([EditorSelection.range(0, 3), EditorSelection.range(9, 12)], 1) });
+		await it.outside("First.\n\ndue one\n\ndue two\n\nLAST");
+		await it.type("Q");
+		expect([it.text(), it.view.state.selection.mainIndex]).toEqual(["First.\n\nQ one\n\nQ two\n\nLAST", 1]);
+	});
+
+	test("what is undone in a table or a callout leaves the keyboard where that was, also in another cell, and from the text", async () => {
+		const { byUndo } = await import("../src/view/editor/cmBoxState");
+		/** An undo or a redo as the document does them: the text is that of the file's, and the cursor is behind what changed. */
+		const goes = async (it: Awaited<ReturnType<typeof page>>, next: string) => {
+			const changes = textChanges(it.text(), next);
+			const last = changes.at(-1)!;
+			it.view.dispatch({ changes: changes.map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })), selection: { anchor: placeAfter(last.start, changes) + last.insert.length }, scrollIntoView: true, annotations: byUndo.of(true) });
+			await settled();
+		};
+		const it = await page(`before\n\n${T1}\n\nlast`);
+		await it.open(it.text().indexOf("red") + 3);
+		// A row that Tab makes is taken back, and made again.
+		await inTheBox(it, "Tab");
+		expect([it.text(), it.where()]).toEqual([`before\n\n${T1}\n|  |  |\n\nlast`, "tbl-cell 0: "]);
+		await it.type("Q");
+		const [before, row, letter] = [`before\n\n${T1}\n\nlast`, `before\n\n${T1}\n|  |  |\n\nlast`, it.text()];
+		await goes(it, row);
+		await goes(it, before);
+		expect([it.where(), it.box().value]).toEqual(["tbl-cell 3: ", "red"]);
+		await goes(it, row);
+		expect(it.where()).toBe("tbl-cell 0: ");
+		await goes(it, letter);
+		await it.type("R");
+		expect(it.text()).toBe(`before\n\n${T1}\n| QR |  |\n\nlast`);
+
+		// What was written last was in another cell.
+		await it.open(it.text().indexOf("two") + 3);
+		const was = it.text();
+		await it.type("X");
+		await it.open(it.text().indexOf("red") + 3);
+		await goes(it, was);
+		expect([it.box().value, it.where()]).toEqual(["two", "tbl-cell 3: "]);
+
+		// Or in another table or callout, or in the text: the letters that come next go there, and not where the keyboard was.
+		for (const [doc, word, from, where] of [
+			[`before\n\n${T1}\n\n${C1}\n\nlast`, "red", "body", "tbl-cell 3: "],
+			[`before\n\n${C1.replace("red", "blue")}\n\n${T1}\n\nlast`, "blue", "red", "callout-body 9: "],
+			[`before\n\n${T1}\n\nlast`, "before", "red", "text 6: "],
+		] as const) {
+			const it = await page(doc);
+			const end = doc.indexOf(word) + word.length;
+			it.view.dispatch({ changes: { from: end, insert: "X" } });
+			await it.open(it.text().indexOf(from) + 2);
+			expect(it.box()).not.toBeNull();
+			await goes(it, doc);
+			expect([word, it.where()]).toEqual([word, where]);
+			await it.type("Q");
+			expect(it.text()).toBe(doc.replace(word, `${word}Q`));
+		}
+
+		// So does one in a callout, from its text to its title.
+		const callout = await page(`before\n\n${C1}\n\nlast`);
+		await callout.open(callout.text().indexOf("When") + 4);
+		const untitled = callout.text();
+		await callout.type("X");
+		await callout.open(callout.text().indexOf("red") + 3);
+		await goes(callout, untitled);
+		expect([callout.box().value, callout.where()]).toEqual(["When", "callout-title 4: "]);
+
+		// Taken away by it, the table gives the keyboard to what stood there, at its end.
+		const typed = await page("before\n\n| A |\n| - |\n| x |\n\nlast");
+		await typed.open(typed.text().indexOf("A"));
+		await goes(typed, "before\n\n/table\n\nlast");
+		expect(typed.where()).toBe(`text ${"before\n\n/table".length}: `);
+
+		// A cursor that a command puts into a block opens that there, with the keyboard in the text.
+		const put = await page(`before\n\n${T1}\n\nlast`);
+		put.view.focus();
+		put.view.dispatch({ selection: { anchor: put.text().indexOf("red") + 1 } });
+		await settled();
+		expect([put.where(), put.box()?.value]).toEqual(["tbl-cell 1: ", "red"]);
+
+		// With the keyboard in the text, at the very end of a block too.
+		for (const block of [T1, C1]) {
+			const it = await page(`before\n\n${block}\n\nlast`);
+			const was = it.text();
+			await it.open(was.indexOf("red") + 3);
+			await it.type("X");
+			it.view.focus();
+			it.view.dispatch({ selection: { anchor: 3 }, userEvent: "select" });
+			await settled();
+			await goes(it, was);
+			expect(it.where()).toBe(`${block === T1 ? "tbl-cell" : "callout-body"} ${block === T1 ? 3 : 8}: `);
+			await it.type("Q");
+			expect(it.text()).toContain(block.replace("red", "redQ"));
+			// What was written right under it is not in it.
+			const now = it.text();
+			it.view.focus();
+			it.view.dispatch({ selection: { anchor: 8 + block.length + 1 }, userEvent: "select" });
+			await settled();
+			await goes(it, now.replace("\n\nlast", "\n\nSo\n\nlast"));
+			await goes(it, now);
+			expect(it.where().startsWith("text ")).toBe(true);
+		}
+	});
+
+	test("out of a table or a callout that ends the document, or begins it, the keyboard is in the text, and no line is made", async () => {
+		const { writesBeside } = await import("../src/view/editor/cmFollowBoxes");
+		for (const [block, words] of [[T1, "red"], [C1, "red"]] as const)
+			for (const key of ["Escape", "ArrowDown", "click"]) {
+				const it = await page(`before\n\n${block}`);
+				await it.open(it.text().indexOf(words) + 3);
+				if (key === "click") {
+					// On the empty page under it.
+					it.card().getBoundingClientRect = () => ({ left: 0, top: 20, bottom: 50, height: 30 });
+					for (const y of [40, 60]) for (const hear of [...(it.view.dom._listeners.get("mousedown") ?? [])]) hear(Object.assign(new Event("mousedown", { bubbles: true }), { button: 0, clientY: y, target: it.view.contentDOM, preventDefault() {}, stopPropagation() {} }));
+					await settled();
+				} else await inTheBox(it, key);
+				expect([key, it.where(), it.text()]).toEqual([key, `text ${it.text().length}: `, `before\n\n${block}`]);
+				// The browser has no place there: the letter goes to where the cursor is.
+				// The key counts: where the document is nothing but the block, the browser does not ask to write a letter.
+				const typed = { inputType: "insertText", data: "S" };
+				const { beforeinput, keypress } = (writesBeside as any).domEventHandlers;
+				const press = (more = {}) => keypress({ key: "S", getModifierState: () => false, ...more }, it.view);
+				expect([press({ ctrlKey: true }), press({ altKey: true }), press({ key: "Enter" })]).toEqual([false, false, false]);
+				expect(key === "click" ? beforeinput(typed, it.view) : press(key === "Escape" ? { ctrlKey: true, altKey: true, getModifierState: (name: string) => name === "AltGraph" } : {})).toBe(true);
+				await it.type("o it is");
+				expect(it.text()).toBe(`before\n\n${block}\n\nSo it is`);
+				expect([(writesBeside as any).domEventHandlers.beforeinput(typed, it.view), it.cards()]).toEqual([false, 1]);
+			}
+		// The marks that open a block of code are not written behind.
+		for (const block of [T1, C1]) {
+			const it = await page(`${block}\n\`\`\`js\ncode\n\`\`\``);
+			await it.open(it.text().indexOf("red"));
+			await inTheBox(it, "Escape");
+			await it.type("So");
+			expect(it.text()).toBe(`${block}\n\nSo\n\n\`\`\`js\ncode\n\`\`\``);
+		}
+		// Up out of one that begins the document, there is a paragraph above it.
+		for (const [block, first] of [[T1, "Name"], [C1, "When"]] as const) {
+			const it = await page(`${block}\n\nlast`);
+			await it.open(it.text().indexOf(first));
+			await inTheBox(it, "ArrowUp");
+			await it.type("So");
+			expect(it.text()).toBe(`So\n\n${block}\n\nlast`);
+		}
+	});
+
+	test("beside a table or a callout nothing is taken from it: what deletes or changes its line goes into it", async () => {
+		for (const block of [T1, C1])
+			for (const [end, userEvent] of [["to", "delete.backward"], ["from", "delete.forward"], ["to", "delete.line"], ["to", "input.comment"]] as const) {
+				const doc = `before\n\n${block}\n\nlast`;
+				const it = await page(doc);
+				const [from, to] = [8, 8 + block.length];
+				it.view.dispatch({ selection: { anchor: end === "to" ? to : from } });
+				await settled();
+				expect(it.where()).toBe(`text ${end === "to" ? to : from}: `);
+				it.view.dispatch({ changes: userEvent === "input.comment" ? { from: to - 2, insert: "<!--" } : end === "to" ? { from: to - 1, to } : { from, to: from + 1 }, userEvent });
+				await settled();
+				expect([userEvent, it.text(), Boolean(it.box())]).toEqual([userEvent, doc, true]);
+			}
+		// So does what moves its lines, doubles them or puts something before them, at the very edge of it.
+		for (const block of [T1, C1]) {
+			const last = block.lastIndexOf("\n") + 1;
+			for (const [end, userEvent, changes] of [
+				["to", "input.duplicate", { from: block.length, insert: `\n${block.slice(last)}` }],
+				["from", "input.indent", { from: 0, insert: "  " }],
+				["from", "move.line", { from: 0, to: block.indexOf("\n") + 1 }],
+				["to", "input.format", { from: last, insert: "- [ ] " }],
+				["to", "delete.forward", { from: block.length, to: block.length + 1 }],
+			] as const) {
+				const it = await page(`${block}\n\nlast`);
+				it.view.dispatch({ selection: { anchor: end === "to" ? block.length : 0 } });
+				await settled();
+				it.view.dispatch({ changes, userEvent });
+				await settled();
+				expect([userEvent, it.text(), Boolean(it.box())]).toEqual([userEvent, `${block}\n\nlast`, true]);
+			}
+			// What a command begins there is a paragraph of its own.
+			for (const [at, now] of [[0, `****\n\n${block}\n\nlast`], [block.length, `${block}\n\n****\n\nlast`], [block.length + 1, `${block}\n\n****\n\nlast`]] as const) {
+				const it = await page(`${block}\n\nlast`);
+				it.view.dispatch({ selection: { anchor: at } });
+				await settled();
+				it.view.dispatch({ changes: { from: at, insert: "****" }, selection: { anchor: at + 2 }, userEvent: "input.format" });
+				expect([at, it.text(), it.view.state.sliceDoc(it.view.state.selection.main.head - 2, it.view.state.selection.main.head + 2)]).toEqual([at, now, "****"]);
+			}
+		}
+		// The arrows go in.
+		const { cmMarkdownKeymap } = await import("../src/view/editor/cmKeymap");
+		const keys = EditorState.create({ extensions: cmMarkdownKeymap }).facet(keymap).flat();
+		for (const block of [T1, C1])
+			for (const [end, key] of [["from", "ArrowRight"], ["from", "ArrowDown"], ["to", "ArrowLeft"], ["to", "ArrowUp"]] as const) {
+				const it = await page(`before\n\n${block}\n\nlast`);
+				it.view.dispatch({ selection: { anchor: end === "to" ? 8 + block.length : 8 } });
+				await settled();
+				const run = keys.filter((each) => each.key === key).some((each) => each.run?.(it.view));
+				await settled();
+				expect([key, run, Boolean(it.box())]).toEqual([key, true, true]);
+			}
+		// Enter begins a line of the text, and Tab goes in.
+		for (const [end, command, now] of [["to", cmSmartEnter, `before\n\n${T1}\n\n\nlast`], ["to", cmSmartTabIndent, ""], ["from", cmSmartTabOutdent, ""]] as const) {
+			const it = await page(`before\n\n${T1}\n\nlast`);
+			it.view.dispatch({ selection: { anchor: end === "to" ? 8 + T1.length : 8 } });
+			await settled();
+			expect(command(it.view)).toBe(true);
+			await settled();
+			expect([it.text(), Boolean(it.box())]).toEqual([now || `before\n\n${T1}\n\nlast`, !now]);
+		}
+	});
+
+	test("a word that is given up while it is composed leaves nothing behind beside a table or a callout, and one that is written keeps its room", async () => {
+		const { writesBeside } = await import("../src/view/editor/cmFollowBoxes");
+		const { compositionstart, compositionend } = (writesBeside as any).domEventHandlers;
+		for (const [doc, at] of [[`${T1}\n\nlast`, T1.length], [`${C1}\n\nlast`, C1.length + 1], [T1, T1.length], ["words\n\nlast", 5]] as const)
+			for (const written of ["", "é"]) {
+				const it = await page(doc);
+				it.view.dispatch({ selection: { anchor: at } });
+				await settled();
+				compositionstart({}, it.view);
+				const from = it.view.state.selection.main.head;
+				it.view.dispatch({ changes: { from, insert: "ni" }, selection: { anchor: from + 2 }, userEvent: "input.type.compose" });
+				it.view.dispatch({ changes: { from, to: from + 2, insert: written }, selection: { anchor: from + written.length }, userEvent: "input.type.compose" });
+				const now = it.text();
+				compositionend({ data: written }, it.view);
+				await settled();
+				expect([doc, written, it.text(), it.view.state.selection.main.head]).toEqual(written ? [doc, written, now, from + 1] : [doc, written, doc, at]);
+			}
+	});
+
+	test("a dead key that wrote nothing leaves no empty lines in a file that is one table, whatever key comes next", async () => {
+		const { writesBeside } = await import("../src/view/editor/cmFollowBoxes");
+		const { keydown, compositionend } = (writesBeside as any).domEventHandlers;
+		const dead = { keyCode: 0, key: "Dead" };
+		const it = await page(T1);
+		for (const key of ["Escape", "ArrowUp", "F5"]) {
+			it.view.dispatch({ selection: { anchor: T1.length } });
+			await settled();
+			keydown(dead, it.view);
+			expect(it.text()).toBe(`${T1}\n\n`);
+			// Shift is on the way to a letter.
+			keydown({ keyCode: 16, key: "Shift" }, it.view);
+			expect(it.text()).toBe(`${T1}\n\n`);
+			keydown({ keyCode: 27, key }, it.view);
+			expect([key, it.text(), it.view.state.selection.main.head]).toEqual([key, T1, T1.length]);
+		}
+		// The letter it was for is written into its own paragraph, and that stays.
+		keydown(dead, it.view);
+		await it.type("é");
+		keydown({ keyCode: 27, key: "Escape" }, it.view);
+		expect(it.text()).toBe(`${T1}\n\né`);
+		// One who has gone elsewhere before the word was given up stays there.
+		const other = await page(`before\n\n${T1}\n\nlast`);
+		other.view.dispatch({ selection: { anchor: 8 + T1.length } });
+		await settled();
+		(writesBeside as any).domEventHandlers.compositionstart({}, other.view);
+		other.view.dispatch({ selection: { anchor: 3 } });
+		compositionend({ data: "" }, other.view);
+		await settled();
+		expect([other.text(), other.view.state.selection.main.head]).toEqual([`before\n\n${T1}\n\nlast`, 3]);
+	});
+
+	test("a word that is composed beside a table or a callout has the room for its paragraph before it begins", async () => {
+		const { writesBeside } = await import("../src/view/editor/cmFollowBoxes");
+		const inQuote = "> | A |\n> | - |\n> | x |\n>\n> after";
+		for (const [doc, at, now] of [
+			[`${T1}\n\nlast`, T1.length + 1, `${T1}\n\né\n\nlast`],
+			[`${C1}\n\nlast`, C1.length + 1, `${C1}\n\né\n\nlast`],
+			[`${T1}\n\nlast`, T1.length, `${T1}\n\né\n\nlast`],
+			[inQuote, inQuote.indexOf(">\n") + 1, inQuote.replace("\n>\n", "\n>\n> é\n>\n")],
+			[`${T1}\n\nlast`, T1.length + 2, `${T1}\n\nélast`],
+		] as const) {
+			const it = await page(doc);
+			it.view.dispatch({ selection: { anchor: at } });
+			await settled();
+			expect((writesBeside as any).domEventHandlers.compositionstart({}, it.view)).toBe(false);
+			const had = it.view.state.selection.main.head;
+			// From here on the text changes only under the keyboard's own window.
+			it.view.dispatch(it.view.state.replaceSelection("´"), { userEvent: "input.type.compose" });
+			it.view.dispatch({ changes: { from: had, to: had + 1, insert: "é" }, userEvent: "input.type.compose" });
+			expect([at, it.text(), it.cards()]).toEqual([at, now, 1]);
+		}
+		// Right behind a block the browser loses the word with its first letter, and says of no cursor. The next letters are
+		// written over it.
+		const it = await page(`before\n\n${T1}`);
+		it.view.dispatch({ selection: { anchor: it.text().length } });
+		await settled();
+		(writesBeside as any).domEventHandlers.compositionstart({}, it.view);
+		it.view.dispatch({ changes: { from: it.text().length, insert: "n" }, userEvent: "input.type.compose.start" });
+		it.view.dispatch(it.view.state.replaceSelection("ni"), { userEvent: "input.type.compose" });
+		expect(it.text()).toBe(`before\n\n${T1}\n\nni`);
+		// In a document that is one block there is nowhere to begin one: there is room from the key on.
+		for (const [key, text] of [[{ keyCode: 229, key: "Process" }, `${T1}\n\n`], [{ keyCode: 0, key: "Dead" }, `${T1}\n\n`], [{ keyCode: 65, key: "a" }, T1]] as const) {
+			const only = await page(T1);
+			only.view.dispatch({ selection: { anchor: T1.length } });
+			await settled();
+			expect((writesBeside as any).domEventHandlers.keydown(key, only.view)).toBe(false);
+			expect([key.key, only.text()]).toEqual([key.key, text]);
+		}
+	});
+
+	test("a line that is chosen in a callout stays chosen when somebody else sorts the lines", async () => {
+		const it = await page("before\n\n> [!note] When\n> aa\n> bb\n> cc\n\nlast");
+		await it.open(it.text().indexOf("bb"), it.text().indexOf("bb") + 2);
+		expect(it.where()).toBe("callout-body 3: bb");
+		await it.outside(it.text().replace("> aa\n> bb\n> cc", "> cc\n> aa\n> bb"));
+		expect([it.box().value, it.where()]).toEqual(["cc\naa\nbb", "callout-body 6: bb"]);
+	});
+
+	test("a callout that is taken away while it is written in says nothing of letters that were lost: they were written", async () => {
+		const { flush } = await import("solid-js");
+		const { state: app } = await import("../src/view/state");
+		const it = await page(`${C1}\n\nend`);
+		await it.open(it.text().indexOf("red") + 3);
+		await it.type("Q");
+		const had = app.notices.at(-1)?.id;
+		const box = it.box();
+		await it.outside("\nend");
+		// The page takes the keyboard from the box as it goes.
+		box.dispatchEvent(new Event("blur"));
+		await settled();
+		flush();
+		expect([app.notices.at(-1)?.id, it.text()]).toEqual([had, "\nend"]);
+		await it.type("Wo");
+		expect(it.text()).toBe("Wo\n\nend");
+	});
+
+	test("with the last match replaced by the mouse in a cell or a callout the keyboard is there, and the next letter too", async () => {
+		for (const block of [T1, C1]) {
+			const it = await page(`before\n\n${block}\n\nlast`, "red");
+			const { openFind } = await import("../src/view/editor/cmFindPanel");
+			openFind(it.view, true);
+			await settled();
+			const bar: any = it.view.dom.querySelector(".cm-search");
+			const put = bar.querySelectorAll("textarea")[1];
+			put.value = "blue";
+			put.dispatchEvent(new Event("input", { bubbles: true }));
+			await it.key("F3");
+			const all = [...bar.querySelectorAll("button")].find((each: any) => each.textContent === "Replace all") as any;
+			all.focus();
+			all.dispatchEvent(new Event("click", { bubbles: true }));
+			await settled();
+			expect(it.where()).toStartWith(block === T1 ? "tbl-cell" : "callout-body");
+			await it.type("Q");
+			expect(it.text()).toBe(`before\n\n${block.replace("red", "blueQ")}\n\nlast`);
+		}
+	});
+
+	test("a press on the find bar that is on no button that works leaves the keyboard where it is", async () => {
+		const it = await page("one red", "red");
+		await it.key("Ctrl+F");
+		const bar: any = it.view.dom.querySelector(".cm-search");
+		const button = (name: string) => [...bar.querySelectorAll("button")].find((each: any) => each.textContent === name) as any;
+		const taken = (on: any) => {
+			const press = new Event("mousedown", { bubbles: true, cancelable: true });
+			on.dispatchEvent(press);
+			return press.defaultPrevented;
+		};
+		expect([bar, bar.querySelector(".table-find-count"), button("Replace"), bar.querySelector("textarea")].map(taken)).toEqual([true, true, false, false]);
+		// Without a match it does nothing, and the press goes to the bar under it: a browser tells of none on such a button.
+		it.look("green");
+		expect([button("Replace").disabled, taken(button("Replace"))]).toEqual([true, true]);
+		const css = await Bun.file(new URL("../src/view/editor/findBar.css", import.meta.url)).text();
+		for (const name of ["table-find-btn", "table-find-icon-btn"]) expect(css.split(`.${name}:disabled {`)[1]!.split("}")[0]).toContain("pointer-events: none");
+	});
+
+	test("from a button of the find bar undo and redo are the text's, and in its boxes they are the box's own", async () => {
+		const it = await page("here, here and here");
+		const { openFind } = await import("../src/view/editor/cmFindPanel");
+		openFind(it.view, true);
+		await settled();
+		it.look("here");
+		const bar: any = it.view.dom.querySelector(".cm-search");
+		const one = [...bar.querySelectorAll("button")].find((each: any) => each.textContent === "Replace") as any;
+		one.dispatchEvent(new Event("click", { bubbles: true }));
+		expect(it.text()).toBe(", here and here");
+		const press = (on: any, key: string, shiftKey = false) => {
+			const e: any = new Event("keydown", { bubbles: true, cancelable: true });
+			on.dispatchEvent(Object.assign(e, { key, code: `Key${key.toUpperCase()}`, keyCode: key.toUpperCase().charCodeAt(0), ctrlKey: true, metaKey: false, altKey: false, shiftKey }));
+			return [e.defaultPrevented, it.text()];
+		};
+		expect(press(bar.querySelector("textarea"), "z")).toEqual([false, ", here and here"]);
+		expect(press(one, "z")).toEqual([true, "here, here and here"]);
+		expect(press(one, "y")).toEqual([true, ", here and here"]);
+		expect(press(one, "z")).toEqual([true, "here, here and here"]);
+		expect(press(one, "Z", true)).toEqual([true, ", here and here"]);
+	});
+
+	test("a press on nothing in the find bar leaves the keyboard in the cell or the callout", async () => {
+		for (const [doc, words, typed, after] of LEFT) {
+			const it = await page(doc);
+			const { openFind } = await import("../src/view/editor/cmFindPanel");
+			openFind(it.view, true);
+			await settled();
+			it.look("nowhere");
+			const bar: any = it.view.dom.querySelector(".cm-search");
+			const one = [...bar.querySelectorAll("button")].find((each: any) => each.textContent === "Replace") as any;
+			expect(one.disabled).toBe(true);
+			await it.open(doc.indexOf(words), doc.indexOf(words) + words.length);
+			await it.type(typed);
+			const stood = it.where();
+			for (const on of [one, bar, bar.querySelector(".table-find-count")]) {
+				await it.pressOn(on);
+				expect(it.where()).toBe(stood);
+			}
+			await it.type("word");
+			expect(it.text()).toBe(after(`${typed}word`));
+			await it.pressOn(bar.querySelector("textarea"));
+			expect(it.where()).not.toBe(stood);
+		}
+	});
+
+	test("a command puts a table right under another block a line further down, and the keyboard into it", async () => {
+		for (const block of [T1, C1]) {
+			const it = await page(`${block}\n\nlast`);
+			it.view.dispatch({ selection: { anchor: block.length + 1 } });
+			// From a menu, which has the keyboard.
+			await it.leave();
+			expect(cmInsertTable(it.view)).toBe(true);
+			await settled();
+			expect(it.text().startsWith(`${block}\n\n| Column 1`)).toBe(true);
+			expect([it.box()?.value, it.cards()]).toEqual(["Column 1", 2]);
+		}
+	});
+
+	test("Tab in a callout moves the items of a list in and out, as in the document, and keeps the keyboard", async () => {
+		const it = await page("> [!note] When\n> - one\n> - two\n\nend");
+		await it.open(it.text().indexOf("two") + 3);
+		await inTheBox(it, "Tab");
+		await it.type("X");
+		expect(it.text()).toBe("> [!note] When\n> - one\n>   - twoX\n\nend");
+		await inTheBox(it, "Tab", { shiftKey: true });
+		await it.type("Y");
+		expect(it.text()).toBe("> [!note] When\n> - one\n> - twoXY\n\nend");
+		await inTheBox(it, "Tab", { shiftKey: true });
+		expect([Boolean(it.box()), it.text()]).toEqual([true, "> [!note] When\n> - one\n> - twoXY\n\nend"]);
+	});
+
+	test("the Source view says whether its cursor is in sight, so that the other view shows it in a block higher than the page", async () => {
+		const { placeInSource } = await import("../src/view/editor/liveBridge");
+		const at = (lineNumber: number, ...visible: [number, number][]) => placeInSource({ getPosition: () => ({ lineNumber, column: 4 }), getVisibleRanges: () => visible.map(([startLineNumber, endLineNumber]) => ({ startLineNumber, endLineNumber })) }, 9);
+		expect([at(44, [26, 60]), at(44, [26, 43]), at(44, [3, 5], [40, 44]), at(44)]).toEqual([
+			{ line: 44, column: 4, topLine: 26, seen: true },
+			{ line: 44, column: 4, topLine: 26, seen: false },
+			{ line: 44, column: 4, topLine: 3, seen: true },
+			{ line: 44, column: 4, topLine: 9, seen: false },
+		]);
+	});
+
+	test("Enter in a callout's numbered list numbers the items below again, and the caret is in the new one", async () => {
+		const it = await page("> [!note] When\n> 1. one\n> 2. two\n> 3. red\n\nend");
+		await it.open(it.text().indexOf("one") + 3);
+		await inTheBox(it, "Enter");
+		await it.type("new");
+		expect(it.text()).toBe("> [!note] When\n> 1. one\n> 2. new\n> 3. two\n> 4. red\n\nend");
+		// Twice, and the list has a gap there and its numbers back.
+		await inTheBox(it, "Enter");
+		await inTheBox(it, "Enter");
+		await it.type("words");
+		expect(it.text()).toBe("> [!note] When\n> 1. one\n> 2. new\n> words\n> 3. two\n> 4. red\n\nend");
+	});
+
+	test("a click beside a table's cells opens the one next to it, and letters go there", async () => {
+		for (const [x, y, value] of [[300, 15, "Note"], [300, 45, "two"], [300, 75, "red"], [300, 90, "red"], [20, 90, "one"]] as const) {
+			const it = await page(`# A\n\n${T1}\n\nend`);
+			const card: any = it.card();
+			const scroll = card.querySelector(".cm-md-table-scroll");
+			scroll.getBoundingClientRect = () => ({ top: 0, bottom: 110 });
+			scroll.clientHeight = 100;
+			card.querySelectorAll("tr").forEach((row: any, i: number) => {
+				row.getBoundingClientRect = () => ({ bottom: 30 * i + 30 });
+				row.children.forEach((cell: any, n: number) => void (cell.getBoundingClientRect = () => ({ right: 100 * n + 100 })));
+			});
+			const press = async (at: any, more = {}) => {
+				const e = Object.assign(new Event("mousedown", { bubbles: true, cancelable: true }), { button: 0, clientX: x, clientY: y, ...more });
+				at.dispatchEvent(e);
+				await settled();
+				return e.defaultPrevented;
+			};
+			// Not on the bar it is scrolled by, and not with Shift, which marks.
+			expect([await press(scroll, { clientY: 105 }), await press(scroll, { shiftKey: true }), Boolean(it.box())]).toEqual([false, false, false]);
+			expect([await press(scroll), it.box()?.value]).toEqual([true, value]);
+			await it.type("X");
+			expect(it.text()).toBe(`# A\n\n${T1.replace(value, `${value}X`)}\n\nend`);
+		}
+	});
+
+	test("a press that goes on over the cells of a table marks them, within one cell it chooses letters, and back in the first one that is open", async () => {
+		const [win, doc] = [window as any, document as any];
+		const had = [win.addEventListener, win.removeEventListener, win.getSelection, doc.elementFromPoint];
+		const ears = new Map<string, (e: any) => void>();
+		win.addEventListener = (type: string, hear: (e: any) => void) => void ears.set(type, hear);
+		win.removeEventListener = (type: string, hear: (e: any) => void) => void (ears.get(type) === hear && ears.delete(type));
+		win.getSelection = () => null;
+		try {
+			const it = await page("# A\n\n| A | B | C |\n| --- | --- | --- |\n| 1 | two | 3 |\n| 4 | 5 | 6 |\n\nend");
+			const card: any = it.card();
+			const table = card.querySelector("table");
+			for (const each of [table, card.querySelector(".cm-md-table-scroll")]) each.getBoundingClientRect = () => ({ left: 0, top: 0, right: 300, bottom: 90 });
+			const cellAt = (x: number, y: number) => table.querySelectorAll("tr")[Math.floor(y / 30)]?.children[Math.floor(x / 100)] ?? null;
+			doc.elementFromPoint = cellAt;
+			const press = async (x: number, y: number, on: any = cellAt(x, y)) => {
+				on.dispatchEvent(Object.assign(new Event("mousedown", { bubbles: true, cancelable: true }), { button: 0, clientX: x, clientY: y }));
+				await settled();
+			};
+			/** The pointer goes there. Says what is marked, and whether letters may still be chosen by it. */
+			const go = async (x: number, y: number, buttons = 1) => {
+				let taken = false;
+				ears.get("mousemove")?.({ clientX: x, clientY: y, buttons, preventDefault: () => (taken = true), stopPropagation() {} });
+				await settled();
+				const range = card.__liveHeld().range;
+				return [range ? `${range.minRow}:${range.minCol} to ${range.maxRow}:${range.maxCol}` : "", taken];
+			};
+			const release = async () => (ears.get("mouseup")?.({}), await settled(), [...ears.keys()]);
+
+			await press(150, 45);
+			expect([await go(160, 45), await go(195, 45), it.box()?.value]).toEqual([["", false], ["", false], "two"]);
+			expect([await go(205, 45), Boolean(it.box())]).toEqual([["1:1 to 1:2", true], false]);
+			// Beyond the table it is for the cell at its edge, and what is marked follows the pointer back.
+			expect([await go(250, 400), await go(50, 75), await go(-20, 45)]).toEqual([["1:1 to 2:2", true], ["1:0 to 2:1", true], ["1:0 to 1:1", true]]);
+			expect([await release(), card.__liveHeld().range]).toEqual([[], { minRow: 1, maxRow: 1, minCol: 0, maxCol: 1 }]);
+			expect(it.text()).toContain("| 1 | two | 3 |");
+
+			// From the box that is open, with something typed in it: that is written.
+			await press(150, 45);
+			await release();
+			await it.type("X");
+			await press(150, 45, it.box());
+			// The words of an open cell may be chosen: the browser would carry them off.
+			const carried = new Event("dragstart", { cancelable: true });
+			ears.get("dragstart")!(carried);
+			expect(carried.defaultPrevented).toBe(true);
+			expect([await go(150, 75), await release()]).toEqual([["1:1 to 2:1", true], []]);
+			expect(it.text()).toContain("X");
+
+			// On and back again it is one cell, open and with all of it chosen.
+			await press(50, 75);
+			expect([await go(150, 75), await go(50, 75), await release()]).toEqual([["2:0 to 2:1", true], ["2:0 to 2:0", true], []]);
+			expect([it.box()?.value, it.where().split(": ")[1]]).toEqual(["4", "4"]);
+
+			// A hand that shakes on the line between two cells, and a button that was let go outside the window.
+			await press(99, 45);
+			expect([await go(101, 45), await go(150, 45, 0), [...ears.keys()]]).toEqual([["", false], ["", false], []]);
+		} finally {
+			[win.addEventListener, win.removeEventListener, win.getSelection, doc.elementFromPoint] = had;
+		}
+	});
+
+	test("a line of a long callout that is clicked stays under the pointer, and one that is gone to is shown", async () => {
+		const global = globalThis as any;
+		const { focusBox } = await import("../src/view/editor/cmLiveShared");
+		const make = document.createElement;
+		const [names, had] = [["getComputedStyle", "DOMRect"], [global.getComputedStyle, global.DOMRect]];
+		global.getComputedStyle = () => ({});
+		global.DOMRect = class { constructor(public left: number, public top: number, public width: number, public height: number) {} get bottom() { return this.top + this.height; } };
+		// The line of the caret stands 1,000 px down in the box.
+		(document as any).createElement = (tag: string) => Object.assign(make.call(document, tag), { offsetTop: 1000, offsetHeight: 20 });
+		const rect = (top: number, height: number) => () => ({ left: 0, top, width: 90, bottom: top + height, height });
+		try {
+			for (const [top, y, scrolled] of [
+				// Drawn it was at 700, and written it is at 800: all of it goes up with it. Or as good as there.
+				[-200, 700, 210],
+				[-390, 600, 100],
+				// Gone to from elsewhere: in sight, and out of sight.
+				[-600, null, 100],
+				[0, null, 710],
+			] as const) {
+				const page = { scrollTop: 100, getBoundingClientRect: rect(100, 600) };
+				const said: unknown[] = [];
+				const box: any = { value: "words", selectionStart: 3, clientTop: 0, scrollTop: 0, clientWidth: 90, closest: () => page, focus: (how: unknown) => void said.push(how), getBoundingClientRect: rect(top, 3000), scrollIntoView: () => void said.push("whole") };
+				focusBox(box, y);
+				expect([top, page.scrollTop, said]).toEqual([top, scrolled, [{ preventScroll: true }]]);
+			}
+			// One that the page holds is shown whole.
+			const [page, said]: [unknown, unknown[]] = [{ getBoundingClientRect: rect(100, 600) }, []];
+			focusBox({ closest: () => page, focus() {}, getBoundingClientRect: rect(0, 300), scrollIntoView: () => void said.push("whole") } as any);
+			expect(said).toEqual(["whole"]);
+		} finally {
+			(document as any).createElement = make;
+			names.forEach((name, i) => (had[i] ? (global[name] = had[i]) : delete global[name]));
+		}
+		// The caret is where it was clicked before the keyboard comes: the browser goes there.
+		const it = await page(`${C1}\n\nend`);
+		const places: number[] = [];
+		(document as any).createElement = (tag: string) => {
+			const el: any = make.call(document, tag);
+			const focus = el.focus;
+			return tag === "textarea" ? Object.assign(el, { focus: (how: unknown) => (places.push(el.selectionStart), focus.call(el, how)) }) : el;
+		};
+		try {
+			await it.open(it.text().indexOf("red") + 1);
+			expect([places[0], it.where()]).toEqual([6, "callout-body 6: "]);
+		} finally {
+			(document as any).createElement = make;
+		}
+	});
+
+	test("a box that is higher than the page is shown with the line that is written in", async () => {
+		const { showBox } = await import("../src/view/editor/cmLiveShared");
+		const rect = (top: number, height: number) => () => ({ top, bottom: top + height, height });
+		for (const [height, line, scrolled] of [[200, 5000, 100], [4000, 3000, 2710], [4000, 300, 100], [4000, -50, -340]] as const) {
+			const pageEl = { scrollTop: 100, getBoundingClientRect: rect(100, 600) };
+			let whole = false;
+			const card: any = { scrollIntoView: () => void (whole = true), closest: () => pageEl, getBoundingClientRect: rect(0, height), __livePlace: rect(line, 20) };
+			showBox(card, 7);
+			// Shown as a whole, a block that begins or ends on the page would move, with the words that are there.
+			expect([height, line, pageEl.scrollTop, whole]).toEqual([height, line, scrolled, height < 600]);
+		}
+	});
+
+	test("what is folded has the cursor at the end of its heading, and an arrow takes no keyboard", async () => {
+		const { keepsTheKeyboard, markdownFoldService } = await import("../src/view/editor/cmLivePlugin");
+		const { foldable, foldEffect, foldedRanges } = await import("@codemirror/language");
+		const doc = "# One\n\nintro\n\n## Two\n\nwords\n\n## Three\n\nlast";
+		const at = (anchor: number, head = anchor) => EditorState.create({ doc, selection: { anchor, head }, extensions: [markdown({ base: markdownLanguage }), markdownFoldService] });
+		for (const state of [at(doc.indexOf("words") + 2), at(doc.length), at(2, doc.indexOf("words"))]) {
+			const lines = Array.from({ length: state.doc.lines }, (_, i) => foldable(state, state.doc.line(i + 1).from, state.doc.line(i + 1).to));
+			const folded = state.update({ effects: lines.flatMap((range) => (range ? [foldEffect.of(range)] : [])) }).state;
+			expect([folded.selection.main.anchor, folded.selection.main.head, foldedRanges(folded).size > 0]).toEqual([5, 5, true]);
+		}
+		// Only what is folded over moves it.
+		const two = { from: doc.indexOf("## Two") + 6, to: doc.indexOf("words") + 5 };
+		expect(at(3).update({ effects: foldEffect.of(two) }).state.selection.main.head).toBe(3);
+		expect(at(two.from).update({ effects: foldEffect.of(two) }).state.selection.main.head).toBe(two.from);
+		expect(at(two.from + 3).update({ effects: foldEffect.of(two) }).state.selection.main.head).toBe(two.from);
+		const press = new Event("mousedown", { cancelable: true });
+		expect([keepsTheKeyboard(null as any, null, press), press.defaultPrevented]).toEqual([true, true]);
+	});
+
+	test("a click on a word in a cell or in a callout opens it with the cursor in that word", async () => {
+		const names = ["caretRangeFromPoint", "createTreeWalker", "caretPositionFromPoint"];
+		const had = names.map((name) => (document as any)[name]);
+		const filter = global.NodeFilter;
+		global.NodeFilter = { SHOW_TEXT: 4, SHOW_ELEMENT: 1 };
+		try {
+			for (const [doc, drawn, text, at, stands, there] of [
+				["| A | B |\n| --- | --- |\n| x | **two** red words |\n\nend", "td", ["two", " red words"], [1, 6], "tbl-cell 13: ", 43],
+				["> [!note] When\n> first **here**\n> second red\n\nend", ".cm-md-callout-body", ["first here", null, "second red"], [2, 3], "callout-body 18: ", 37],
+			] as const) {
+				const it = await page(doc);
+				const place = drawn === "td" ? it.card().querySelectorAll("td")[1] : it.card().querySelector(drawn);
+				const nodes = text.map((nodeValue) => (nodeValue === null ? Object.assign(document.createElement("br"), { tagName: "BR" }) : { nodeValue, parentElement: place }));
+				let next = 0;
+				(document as any).createTreeWalker = () => ({ nextNode: () => nodes[next++] ?? null });
+				(document as any).caretRangeFromPoint = () => ({ startContainer: nodes[at[0]] ?? nodes[1], startOffset: at[1] });
+				place.dispatchEvent(Object.assign(new Event("mousedown", { bubbles: true }), { button: 0 }));
+				await settled();
+				expect([it.where(), it.view.state.selection.main.head]).toEqual([stands, there]);
+				// The marks are there now, and another word is under the pointer: the second press is for the first one's.
+				const [box, again] = [it.box(), (detail: number) => Object.assign(new Event("mousedown", { bubbles: true, cancelable: true }), { button: 0, detail })];
+				const [second, third] = [again(2), again(3)];
+				box.dispatchEvent(second);
+				expect([it.where().split(": ")[1], second.defaultPrevented]).toEqual([drawn === "td" ? "words" : "second", true]);
+				box.dispatchEvent(third);
+				expect([it.where().split(": ")[1], third.defaultPrevented]).toEqual([drawn === "td" ? "**two** red words" : "second red", true]);
+				// A press of its own is the browser's.
+				const own = [again(1), again(2)];
+				own.forEach((each) => box.dispatchEvent(each));
+				expect(own.map((each) => each.defaultPrevented)).toEqual([false, false]);
+				// On nothing that is written the cursor is at the end, as before.
+				(document as any).caretRangeFromPoint = () => null;
+				await it.leave();
+				place.dispatchEvent(Object.assign(new Event("mousedown", { bubbles: true }), { button: 0 }));
+				await settled();
+				expect(it.where()).toBe(`${stands.split(" ")[0]} ${it.box().value.length}: `);
+			}
+			// Held and drawn along it chooses as much as the pointer went over, though the box has other words under it.
+			const it = await page("| A | B |\n| --- | --- |\n| x | **two** red words |\n\nend");
+			const place = it.card().querySelectorAll("td")[1];
+			const nodes = [{ nodeValue: "two", parentElement: place }, { nodeValue: " red words", parentElement: place }];
+			let next = 0;
+			(document as any).createTreeWalker = () => ({ nextNode: () => nodes[next++] ?? null });
+			(document as any).caretRangeFromPoint = () => ({ startContainer: nodes[1], startOffset: 1 });
+			(document as any).caretPositionFromPoint = (x: number) => ({ offsetNode: x < 0 ? null : it.box(), offset: x });
+			place.dispatchEvent(Object.assign(new Event("mousedown", { bubbles: true }), { button: 0, clientX: 4, clientY: 0 }));
+			const seen = [[4, 1], [7, 1], [-1, 1], [1, 1], [40, 1], [9, 0]].map(([clientX, buttons]) => (documentHears("mousemove", { clientX, clientY: 0, buttons }), it.where()));
+			expect(seen).toEqual(["tbl-cell 8: ", "tbl-cell 8: red", "tbl-cell 8: red", "tbl-cell 5: ** ", "tbl-cell 8: red words", "tbl-cell 8: red words"]);
+			documentHears("mouseup");
+			expect([...heardOf.values()].includes("mousemove")).toBe(false);
+		} finally {
+			names.forEach((name, i) => ((document as any)[name] = had[i]));
+			global.NodeFilter = filter;
+		}
+	});
+
+	test("the box that is written in is kept as the page is scrolled away from it, and a letter brings the page back", async () => {
+		for (const [block, words] of [[T1, "red"], [C1, "red"], [C1, "When"]] as const) {
+			const it = await page(`# A\n\n${block}\n\nlast`);
+			const at = () => it.text().indexOf(words) + words.length;
+			await it.open(at());
+			await it.type("X");
+			const box = it.box();
+			await it.scroll("away");
+			// It has the keyboard as before: a shortcut is for it, and it is no reason to go back there.
+			expect([it.cards(), it.box() === box, it.where().includes(`${words.length + (words === "red" && block === C1 ? 5 : 0) + 1}: `)]).toEqual([1, true, true]);
+			await it.press("s", { ctrlKey: true });
+			expect(it.inSight()).toBe(false);
+			// What comes in meanwhile, here above it, moves it along.
+			await it.outside(it.text().replace("# A\n", `# A\n\n${block === T1 ? T2 : C2}\n`));
+			expect([it.inSight(), it.box() === box]).toEqual([false, true]);
+			await it.type("Q");
+			expect([it.inSight(), it.box() === box]).toEqual([true, true]);
+			expect(it.text()).toContain(block.replace(words, `${words}XQ`));
+
+			// Scrolled back to by hand, it is there as it was left.
+			await it.scroll("away");
+			await it.scroll("back");
+			expect(it.box()).toBe(box);
+			await it.type("!");
+			expect(it.text()).toContain(`${words}XQ!`);
+
+			// What a shortcut does in it is to be seen, too.
+			await it.scroll("away");
+			await it.type("z");
+			expect([it.inSight(), it.box() === box]).toEqual([true, true]);
+
+			// The keyboard goes somewhere else for good: it is closed.
+			await it.scroll("away");
+			await it.leave();
+			// Letters typed there leave the page where it is.
+			it.view.dispatch({ changes: { from: it.view.state.doc.length, insert: "." } });
+			await settled();
+			expect([it.inSight(), it.text().endsWith("last.")]).toEqual([false, true]);
+			await it.scroll("back");
+			expect([it.box(), it.card().dataset.editing]).toEqual([null, "false"]);
+		}
+	});
+
+	test("the keyboard stays in a cell or a callout whose lines, or which itself, somebody else puts elsewhere", async () => {
+		const [table, callout] = ["| A | B |\n| - | - |\n| x | red |\n| y | blue |\n| z | grey |", "> [!note] When\n> first\n> second red\n> third"];
+		const two = "| C |\n| - |\n| nine |";
+		for (const [doc, next] of [
+			[`${table}\n\nlast`, `${table.replace("| x | red |\n| y | blue |\n| z | grey |", "| z | grey |\n| y | blue |\n| x | red |")}\n\nlast`],
+			[`${callout}\n\nlast`, `${callout.replace("> first\n> second red\n", "> second red\n> first\n")}\n\nlast`],
+			[`a\n\n${table}\n\nmid\n\n${two}\n\nlast`, `a\n\n${two}\n\nmid\n\n${table}\n\nlast`],
+			[`a\n\n${table}\n\nmid\n\n> [!note] N\n> body\n\nlast`, `a\n\n> [!note] N\n> body\n\nmid\n\n${table}\n\nlast`],
+			[`a\n\n${callout}\n\nmid\n\n${two}\n\nlast`, `a\n\n${two}\n\nmid\n\n${callout}\n\nlast`],
+		] as const) {
+			const it = await page(doc);
+			await it.open(doc.indexOf("red") + 2);
+			await it.outside(next);
+			expect([next, it.box() !== null, it.view.state.selection.main.head]).toEqual([next, true, next.indexOf("red") + 2]);
+			await it.type("Q");
+			expect(it.text()).toBe(next.replace("red", "reQd"));
+		}
+	});
+
+	test("undo chooses again what was chosen in a cell or a callout, from there and from the text", async () => {
+		const { byUndo, chosenAgain } = await import("../src/view/editor/cmBoxState");
+		for (const block of [T1, C1]) for (const from of ["box", "text"] as const) {
+			const it = await page(`before\n\n${block}\n\nlast`);
+			const [doc, at] = [it.text(), it.text().indexOf("red")];
+			await it.open(at + 3);
+			await it.type("X");
+			if (from === "text") {
+				await it.leave();
+				it.view.dispatch({ selection: { anchor: 2 } });
+				it.view.focus();
+				await settled();
+			}
+			it.view.dispatch({ changes: { from: at + 3, to: at + 4 }, selection: { anchor: at + 3 }, effects: chosenAgain.of({ from: at, to: at + 3 }), annotations: byUndo.of(true) });
+			await settled();
+			expect([block, from, it.text(), it.where().split(": ")[1]]).toEqual([block, from, doc, "red"]);
+			await it.type("Q");
+			expect(it.text()).toBe(doc.replace("red", "Q"));
+		}
+	});
+
+	test("what is chosen in a cell or a callout is told before a key or a command does something to it", async () => {
+		const { undoCursors } = await import("../src/view/editor/undoCursors");
+		const { byTheBox, keepDrawn } = await import("../src/view/editor/cmBoxState");
+		for (const block of [T1, C1]) {
+			const it = await page(`before\n\n${block}\n\nlast`);
+			const at = it.text().indexOf("red");
+			await it.open(at + 3);
+			const cursors = undoCursors({ getAlternativeVersionId: () => 1 });
+			const { state } = it.view;
+			const end = it.box().selectionStart;
+			it.box().setSelectionRange(end - 3, end);
+			documentHears("selectionchange");
+			cursors.around(state.update({ changes: { from: at, insert: "x" }, effects: keepDrawn.of(state.doc.line(3).from), annotations: byTheBox.of(true) }), () => {});
+			expect(cursors.chosen("undo")).toEqual({ from: at, to: at + 3 });
+		}
+	});
+
+	test("a double-click chooses the word that was pressed, and not the marks that came in with the first press", async () => {
+		const { doubleClickKeepsItsWord, wordPressed } = await import("../src/view/editor/cmDoubleClick");
+		const doc = "See **step two** and ==this== or [the page](u) x and _under_ or __my_own_name__ or it_is";
+		const it = await page(doc);
+		const { mouseSelectionStyle } = EditorViewReal;
+		const [style] = it.view.state.update({ effects: StateEffect.appendConfig.of(doubleClickKeepsItsWord()) }).state.facet(mouseSelectionStyle) as any[];
+		const event = (more: object) => ({ button: 0, detail: 1, clientX: 100, clientY: 100, ...more });
+		/** A press on a place in the text; what it says of what is chosen, if the editor is not to do it. */
+		const press = (at: number, detail: number, more = {}) => {
+			it.view.posAtCoords = () => at;
+			const down = event({ detail, ...more });
+			const gesture = style(it.view, down);
+			return gesture && { gesture, chosen: said(gesture.get(down, false, false)) };
+		};
+		const said = ({ main }: any) => `${main.anchor > main.head ? "back " : ""}${doc.slice(main.from, main.to)}`;
+		// The first press is on the word, right before its hidden marks or behind them, and the second one on these.
+		for (const [first, second, word] of [[8, 5, "step"], [4, 5, "step"], [6, 4, "step"], [doc.indexOf("==this"), doc.indexOf("==this") + 1, "this"], [doc.indexOf("the page"), doc.indexOf("[the"), "the"]] as const) {
+			expect([first, press(first, 1)]).toEqual([first, null]);
+			expect([first, press(second, 2)?.chosen]).toEqual([first, word]);
+		}
+		// `_` is a letter for the editor: what makes a word slanted is none of it, and what is in a name is.
+		for (const [at, word] of [["under", "under"], ["my_own", "my_own_name"], ["name", "my_own_name"], ["it_is", "it_is"]] as const) {
+			press(doc.indexOf(at) + 2, 1);
+			expect(press(doc.indexOf(at) + 2, 2)?.chosen).toBe(word);
+		}
+		// With the button held down, word by word, forwards and back. A hand that shakes chooses no more.
+		press(8, 1);
+		const { gesture } = press(5, 2);
+		const drag = (at: number, by: number) => ((it.view.posAtCoords = () => at), said(gesture.get(event({ clientX: 100 + by }), false, false)));
+		expect([drag(0, -3), drag(12, 30), drag(23, 90), drag(1, -60), drag(5, 40)]).toEqual(["step", "step two", "step two** and ==this", "back See **step", "step"]);
+		// What somebody else writes above meanwhile takes the word along.
+		gesture.update({ docChanged: true, changes: it.view.state.changes({ from: 0, insert: "ab " }) });
+		expect(gesture.get(event({}), false, false).main).toMatchObject({ from: 9, to: 13 });
+		// With Shift, Ctrl or another button the editor does it, and so it does where the first press was elsewhere.
+		press(8, 1);
+		expect([press(8, 2, { shiftKey: true }), press(8, 2)]).toEqual([null, null]);
+		press(8, 1);
+		expect(press(8, 2, { clientX: 300 })).toBeNull();
+		// Beside a sign there is none.
+		expect([wordPressed(it.view.state, doc.indexOf(" x and")), wordPressed(it.view.state, doc.length)?.to]).toEqual([null, doc.length]);
+	});
+
+	test("a long table or callout says where on the page a place in it stands, so that undo and a letter show the caret and not its end", async () => {
+		const { liveBlockField } = await import("../src/view/editor/cmLivePlugin");
+		const { BlockBox } = await import("../src/view/editor/cmBlockBox");
+		const names = ["getComputedStyle", "DOMRect"];
+		const had = names.map((name) => global[name]);
+		global.getComputedStyle = () => ({});
+		global.DOMRect = class { constructor(readonly left: number, readonly top: number, readonly width: number, readonly height: number) {} get bottom() { return this.top + this.height; } };
+		const make = document.createElement;
+		try {
+			for (const [block, words] of [[T1, "red"], [C1, "red"]] as const) {
+				const it = await page(`# A\n\n${block}\n\nlast`);
+				const from = it.text().indexOf(block);
+				let widget: any = null;
+				it.view.state.field(liveBlockField).between(from, from + 1, (_from: number, _to: number, { spec }: any) => void (widget = spec.widget));
+				// In the page each block is in an element of its own, which hands the question on.
+				widget = new BlockBox(widget);
+				const [dom, at] = [{ firstElementChild: it.card() } as any, block.indexOf(words) + 2];
+				const rect = (top: number, height: number) => () => new global.DOMRect(5, top, 90, height);
+				// Drawn: the cell, or about as far down as the line is in the text. Before it, it is one block.
+				if (block === T1) it.card().querySelectorAll("td")[3].getBoundingClientRect = rect(700, 30);
+				else it.card().querySelector(".cm-md-callout-body").getBoundingClientRect = rect(700, 30);
+				expect(widget.coordsAt(dom, at, 1)).toMatchObject({ top: 700, height: 30 });
+				expect(widget.coordsAt(dom, 0, 1)).toBeNull();
+				// Right behind it the text's cursor stands under it: what is written there comes under it.
+				it.card().getBoundingClientRect = rect(600, 90);
+				expect(widget.coordsAt(dom, block.length, -1)).toMatchObject({ left: 5, top: 694, height: 20 });
+				if (block === C1) it.card().querySelector(".cm-md-callout-head").getBoundingClientRect = rect(640, 40);
+				if (block === C1) expect(widget.coordsAt(dom, 3, 1)).toMatchObject({ top: 640, height: 40 });
+
+				// Written in: the box, and in one of many lines the line of the place, also at its last one.
+				await it.open(it.text().indexOf(words) + words.length);
+				Object.assign(it.box(), { getBoundingClientRect: rect(-500, 1400), clientTop: 0, scrollTop: 0, clientWidth: 90 });
+				(document as any).createElement = (tag: string) => Object.assign(make.call(document, tag), { offsetTop: 100, offsetHeight: 20 });
+				const stands = widget.coordsAt(dom, block === T1 ? at : block.length, 1);
+				expect([stands.top, stands.height]).toEqual(block === T1 ? [-500, 1400] : [-400, 20]);
+
+				// The box is in sight and its caret is not: a letter goes to the caret.
+				await it.scroll("away");
+				it.box().getBoundingClientRect = rect(-500, block === T1 ? 400 : 1400);
+				await it.type("X");
+				expect(it.inSight()).toBe(true);
+			}
+		} finally {
+			(document as any).createElement = make;
+			names.forEach((name, i) => (had[i] ? (global[name] = had[i]) : delete global[name]));
+		}
+	});
+
+	test("where the table or the callout that is written in is gone, what is typed next stands in its place", async () => {
+		for (const [block, words] of [[T1, "red"], [C1, "red"]] as const)
+			for (const far of [false, true]) {
+				const it = await page(`before\n\n${block}\n\nmiddle\n\n${T2}\n\n${C2}\n\nend\n`);
+				await it.open(it.text().indexOf(words));
+				if (far) await it.scroll("away");
+				await it.outside(it.text().replace(`${block}\n\n`, ""));
+				expect(it.where()).toBe(`text ${it.text().indexOf("middle")}: `);
+				await it.type("Qu");
+				expect(it.text()).toContain("before\n\nQu\n\nmiddle\n");
+			}
+	});
+
+	test("the cell that is written in stays open and goes with its row, however the table is sorted", async () => {
+		const it = await page("| K | N |\n| --- | --- |\n| b | two |\n| c | six |\n| a | one |\n\nafter");
+		await it.open(it.text().indexOf("two") + 3);
+		await it.type("X");
+		const box = it.box();
+		const rows = () => it.text().split("\n").slice(2, 5).map((line) => line.replace(/[| ]+/g, " ").trim());
+		// By the head of another column, twice, and by a head of its own.
+		for (const [button, letter, after] of [[0, "Y", ["a one", "b twoXY", "c six"]], [0, "Z", ["c six", "b twoXYZ", "a one"]], [1, "!", ["a one", "c six", "b twoXYZ!"]]] as const) {
+			it.card().querySelectorAll(".cm-tbl-th-sort")[button].dispatchEvent(new Event("click", { bubbles: true }));
+			expect(it.box()).toBe(box);
+			await it.type(letter);
+			expect(rows()).toEqual([...after]);
+		}
+		expect(Number(box.parentElement.dataset.row)).toBe(3);
+	});
+
+	test("a row that comes in while a menu or a dialog is open leaves the box there to go back to", async () => {
+		for (const role of ["menu", "dialog"]) {
+			const it = await page("| A |\n| --- |\n| one |\n| two |\n\nafter");
+			await it.open(it.text().indexOf("two") + 3);
+			const box = it.box();
+			const open = await it.leave(role);
+			const at = it.text().indexOf("| one |");
+			it.view.dispatch({ changes: { from: at, insert: "| zero |\n" } });
+			// It takes no keyboard from what is open, and it is the one that the keyboard was in.
+			expect([role, document.activeElement === open, box.isConnected]).toEqual([role, true, true]);
+			box.focus();
+			await it.type("X");
+			expect(it.text()).toBe("| A |\n| --- |\n| zero |\n| one |\n| twoX |\n\nafter");
+		}
+	});
+
+	test("rows and columns are found again wherever they went, and marked cells only as long as they stand together", async () => {
+		const { cellAfterChange, parseTableRaw, rangeAfterChange } = await import("../src/shared/markdownTables");
+		const cells = (heads: string, rows: string[]) => parseTableRaw([heads, heads.replace(/[^|]+/g, " - "), ...rows].join("\n"))!;
+		const was = cells("| A | B |", ["| a | 1 |", "| b | 2 |", "| c | 3 |", "| d | 4 |"]);
+		const row = (now: ReturnType<typeof cells>) => [1, 2, 3, 4].map((at) => cellAfterChange(was, now, { row: at, col: 1 })?.row);
+		expect(row(cells("| A | B |", ["| d | 4 |", "| c | 3 |", "| b | 2 |", "| a | 1 |"]))).toEqual([4, 3, 2, 1]);
+		expect(row(cells("| A | B |", ["| b | 2 |", "| c | 3 |", "| a | 1 |", "| d | 4 |"]))).toEqual([3, 1, 2, 4]);
+		// Its rows in another order and a column more, all in one change.
+		const both = cells("| New | A | B |", ["| x | d | 4 |", "| x | a | 1 |", "| x | b | 2 |", "| x | c | 3 |"]);
+		expect([row(both), cellAfterChange(was, both, { row: 1, col: 1 })]).toEqual([[2, 3, 4, 1], { row: 2, col: 2 }]);
+
+		const marked = (now: ReturnType<typeof cells>, [minRow, maxRow, minCol, maxCol] = [2, 3, 0, 1]) => {
+			const range = rangeAfterChange(was, now, { minRow: minRow!, maxRow: maxRow!, minCol: minCol!, maxCol: maxCol! });
+			return range && [range.minRow, range.maxRow, range.minCol, range.maxCol];
+		};
+		expect(marked(cells("| A | B |", ["| x | 0 |", "| a | 1 |", "| b | 2 |", "| c | 3 |", "| d | 4 |"]))).toEqual([3, 4, 0, 1]);
+		// One of them is gone, or all: no other one is marked for it.
+		expect(marked(cells("| A | B |", ["| a | 1 |", "| c | 3 |", "| d | 4 |"]))).toEqual([2, 2, 0, 1]);
+		expect(marked(cells("| A | B |", ["| a | 1 |", "| d | 4 |"]))).toBeNull();
+		// Turned round there would be others between them and beside them.
+		expect(marked(cells("| A | B |", ["| a | 1 |", "| c | 3 |", "| b | 2 |", "| d | 4 |"]))).toBeNull();
+	});
+
+	test("under a menu the cells of a table stay marked, and Edit > Copy copies them, without a notice", async () => {
+		const { runCmAction } = await import("../src/view/editor/cmKeymap");
+		const { setState, state } = await import("../src/view/state");
+		setState((s) => { s.messages = []; });
+		const it = await page(`${TABLE}\n\nafter`);
+		const copied: string[] = [];
+		const plain = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+		Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void copied.push(text) } });
+		try {
+			it.card().__liveTableFocus(0, { held: { on: "cells", range: { minRow: 0, maxRow: 1, minCol: 0, maxCol: 0 } } });
+			const menu = await it.leave("menu");
+			expect(it.card().dataset.hasRange).toBe("true");
+			menu.remove();
+			it.card().focus();
+			expect(runCmAction(it.view, "editor.action.clipboardCopyAction")).toBe(true);
+			for (let i = 0; i < 100 && !copied.length; i++) await new Promise((done) => setTimeout(done, 5));
+			await new Promise((done) => setTimeout(done, 5));
+			flush();
+			expect([copied, snapshot(state).messages]).toEqual([["A\ndue"], []]);
+			// Somewhere else for good they are not marked any more.
+			await it.leave();
+			expect(it.card().dataset.hasRange).toBe("false");
+		} finally {
+			if (plain) Object.defineProperty(navigator, "clipboard", plain);
+			else delete (navigator as any).clipboard;
+		}
+	});
+
+	test("cells that are marked are emptied, cut, pasted over and opened, as in a spreadsheet", async () => {
+		const { emptyCellsEdits, parseTableRaw } = await import("../src/shared/markdownTables");
+		const emptied = (raw: string, [minRow, maxRow, minCol, maxCol]: readonly [number, number, number, number]) =>
+			emptyCellsEdits(raw, parseTableRaw(raw)!, { minRow, maxRow, minCol, maxCol }).reduceRight((text, { from, to, insert }) => text.slice(0, from) + insert + text.slice(to), raw);
+		const doc = "| A | B |\n| --- | --- |\n| x | red |\n| y | a \\| b | more |\n| z |";
+		expect(emptied(doc, [1, 3, 1, 1])).toBe("| A | B |\n| --- | --- |\n| x |  |\n| y |  | more |\n| z |");
+		// A row without bars around it keeps its cells apart, and it is a table still.
+		const bare = emptied("A | B\n--- | ---\nx | y\nz | w", [1, 1, 0, 1]);
+		expect([bare.split("\n").length, parseTableRaw(bare)!.rows]).toEqual([4, [["A", "B"], ["", ""], ["z", "w"]]]);
+
+		const { runCmAction } = await import("../src/view/editor/cmKeymap");
+		const copied: string[] = [];
+		let refuses = false;
+		const plain = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+		Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => (refuses ? Promise.reject(new Error("no")) : void copied.push(text)) } });
+		const whole = `${T1}\n\nafter`;
+		const marked = async () => {
+			const it = await page(whole);
+			it.card().__liveTableFocus(0, { held: { on: "cells", range: { minRow: 1, maxRow: 2, minCol: 1, maxCol: 1 } } });
+			const key = async (name: string, more = {}) => {
+				const e = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: name, ...more });
+				it.card().dispatchEvent(e);
+				await settled();
+				return e.defaultPrevented;
+			};
+			return { it, key, marks: () => it.card().dataset.hasRange };
+		};
+		const empty = whole.replace("| two |", "|  |").replace("| red |", "|  |");
+		const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise((next) => setTimeout(next, 5)); };
+		try {
+			// Escape gives them up, and the keyboard is in the first of them: on the table itself no key does anything.
+			const given = await marked();
+			expect([await given.key("Escape"), given.marks(), given.it.where()]).toEqual([true, "false", "tbl-cell 3: "]);
+			await given.it.type("Q");
+			expect(given.it.text()).toBe(whole.replace("two", "twoQ"));
+			for (const name of ["Delete", "Backspace"]) {
+				const { it, key, marks } = await marked();
+				expect([await key(name), it.text(), marks(), it.where().startsWith("card")]).toEqual([true, empty, "true", true]);
+				// One step takes all of it back, and once more it is empty: the keyboard is on the table for both.
+				expect([await key("z", { ctrlKey: true }), it.text(), marks()]).toEqual([true, whole, "true"]);
+				expect([await key("y", { ctrlKey: true }), it.text()]).toEqual([true, empty]);
+				expect([await key("Z", { ctrlKey: true, shiftKey: true }), it.text()]).toEqual([true, empty]);
+				await key("z", { ctrlKey: true });
+				expect([await key(name, { shiftKey: true }), it.text()]).toEqual([false, whole]);
+			}
+			// By the key and by the menu: copied first, and left where the clipboard does not take them.
+			for (const cut of [(at: any) => at.key("x", { ctrlKey: true }), (at: any) => runCmAction(at.it.view, "editor.action.clipboardCutAction")]) {
+				copied.length = 0;
+				const at = await marked();
+				await cut(at);
+				await until(() => at.it.text() !== whole);
+				expect([copied, at.it.text()]).toEqual([["two\nred"], empty]);
+				refuses = true;
+				const kept = await marked();
+				await cut(kept);
+				await new Promise((next) => setTimeout(next, 40));
+				expect(kept.it.text()).toBe(whole);
+				refuses = false;
+			}
+			const { it, key, marks } = await marked();
+			// Enter writes in the first one, and what is pasted begins there.
+			expect([await key("Enter"), it.where(), marks()]).toEqual([true, "tbl-cell 0: two", "false"]);
+			const other = await marked();
+			expect([await other.key("v", { ctrlKey: true }), other.it.where()]).toEqual([false, "tbl-cell 0: two"]);
+			// A column, as a spreadsheet copies it, goes into the cells below one another. In a cell that is open it is one text.
+			const paste = (at: any, words: string) => {
+				const e = Object.assign(new Event("paste", { bubbles: true, cancelable: true }), { clipboardData: { getData: () => words } });
+				at.box().dispatchEvent(e);
+				return e.defaultPrevented;
+			};
+			expect([paste(other.it, "10\r\n20\r\n"), other.it.text()]).toEqual([true, whole.replace("| two |", "| 10 |").replace("| red |", "| 20 |")]);
+			expect(paste(it, "10\n20")).toBe(false);
+			// One value goes into all of them, as in a spreadsheet, and into one alone it is written by the browser.
+			const all = await marked();
+			await all.key("v", { ctrlKey: true });
+			expect([paste(all.it, "late"), all.it.text()]).toEqual([true, whole.replace("| two |", "| late |").replace("| red |", "| late |")]);
+			const single = await marked();
+			expect([await single.key("ArrowUp", { shiftKey: true }), await single.key("v", { ctrlKey: true }), paste(single.it, "late")]).toEqual([true, false, false]);
+
+			// Shift and an arrow mark one more or one less, from the cell it began with; an arrow alone, or Tab, goes into one.
+			const at = await marked();
+			const range = () => {
+				const { minRow, minCol, maxRow, maxCol } = at.it.card().__liveHeld().range;
+				return `${minRow}${minCol}-${maxRow}${maxCol}`;
+			};
+			const shift = { shiftKey: true };
+			expect(range()).toBe("11-21");
+			for (const [name, now] of [["ArrowLeft", "10-21"], ["ArrowUp", "10-11"], ["ArrowUp", "00-11"], ["ArrowUp", "00-11"], ["ArrowRight", "01-11"], ["ArrowDown", "11-11"]] as const)
+				expect([name, await at.key(name, shift), range()]).toEqual([name, true, now]);
+			for (const [name, more, where] of [["ArrowDown", {}, "red"], ["ArrowRight", {}, "red"], ["ArrowLeft", {}, "two"], ["Tab", {}, "red"], ["Tab", shift, "two"]] as const) {
+				const from = await marked();
+				expect([name, await from.key(name, more), from.it.box().value, from.marks()]).toEqual([name, true, where, "false"]);
+			}
+			// A letter is the browser's to write, into the first one and over what is in it. One of a command is not.
+			const typed = await marked();
+			expect([await typed.key("k", { ctrlKey: true }), typed.marks()]).toEqual([false, "true"]);
+			expect([await typed.key("Q", shift), typed.it.where(), [typed.it.box().selectionStart, typed.it.box().selectionEnd]]).toEqual([false, "tbl-cell 0: two", [0, 3]]);
+		} finally {
+			if (plain) Object.defineProperty(navigator, "clipboard", plain);
+			else delete (navigator as any).clipboard;
+		}
+	});
+
+	test("Paste from a menu does in a cell what its key does, and on marked cells", async () => {
+		const { runCmAction } = await import("../src/view/editor/cmKeymap");
+		const { runInBox } = await import("../src/view/MenuBar");
+		const g = globalThis as any;
+		const before = ["DataTransfer", "ClipboardEvent"].map((name) => [name, g[name]] as const);
+		const plain = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+		const written: string[] = [];
+		const { execCommand } = document as any;
+		g.DataTransfer = class { held: Record<string, string> = {}; setData(kind: string, text: string) { this.held[kind] = text; } getData(kind: string) { return this.held[kind] ?? ""; } };
+		g.ClipboardEvent = class extends Event { clipboardData: unknown; constructor(name: string, init: any) { super(name, init); this.clipboardData = init.clipboardData; } };
+		(document as any).execCommand = (_name: string, _ui: boolean, text: string) => (written.push(text), true);
+		let holds = "10\t20\n30\t40";
+		Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: async () => holds } });
+		const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise((next) => setTimeout(next, 5)); };
+		try {
+			const whole = `${T1}\n\nafter`;
+			const it = await page(whole);
+			await it.open(whole.indexOf("one"));
+			await runInBox(it.box() as any, "paste");
+			expect([it.text().slice(T1.indexOf("| one"), T1.length), written]).toEqual(["| 10 | 20 |\n| 30 | 40 |".slice(0, T1.length - T1.indexOf("| one")), []]);
+			// One word is written where the cursor is, as in any box.
+			holds = "word";
+			await runInBox(it.box() as any, "paste");
+			expect(written).toEqual(["word"]);
+			// A column goes into the cells below one another, however long reading it takes.
+			holds = "1\n2";
+			const marked = await page(whole);
+			marked.card().__liveTableFocus(0, { held: { on: "cells", range: { minRow: 1, maxRow: 2, minCol: 1, maxCol: 1 } } });
+			expect(runCmAction(marked.view, "editor.action.clipboardPasteAction")).toBe(true);
+			await until(() => marked.text() !== whole);
+			expect(marked.text()).toBe(whole.replace("| two |", "| 1 |").replace("| red |", "| 2 |"));
+			holds = "late";
+			const all = await page(whole);
+			all.card().__liveTableFocus(0, { held: { on: "cells", range: { minRow: 1, maxRow: 2, minCol: 0, maxCol: 1 } } });
+			runCmAction(all.view, "editor.action.clipboardPasteAction");
+			await until(() => all.text() !== whole);
+			expect(all.text().match(/late/g)).toHaveLength(4);
+		} finally {
+			for (const [name, was] of before) was ? (g[name] = was) : delete g[name];
+			(document as any).execCommand = execCommand;
+			if (plain) Object.defineProperty(navigator, "clipboard", plain);
+			else delete (navigator as any).clipboard;
+		}
+	});
+
+	test("where several cursors choose words in a table or a callout, it is shown as text, and just the words are chosen", async () => {
+		const { LIVE_COMMANDS } = await import("../src/view/editor/cmKeymap");
+		const doc = "due one\n\n| A | due |\n| --- | --- |\n| x | due |\n\nmid\n\n> [!note] due\n> is due\n\nend";
+		const places = [...doc.matchAll(/due/g)].map(({ index }) => [index, index + 3]);
+		const chosen = (it: any) => it.view.state.selection.ranges.map((range: any) => [range.from, range.to]);
+		const it = await page(doc);
+		it.view.dispatch({ selection: { anchor: 0, head: 3 } });
+		expect(it.cards()).toBe(2);
+		for (const [n, cards] of [[2, 1], [3, 1], [4, 0], [5, 0]] as const) {
+			LIVE_COMMANDS["editor.action.addSelectionToNextFindMatch"]!(it.view);
+			// The last one ends where the callout does: the callout was chosen whole.
+			expect([chosen(it), it.cards()]).toEqual([places.slice(0, n), cards]);
+		}
+		await it.type("so");
+		expect([it.text(), it.cards()]).toEqual([doc.replaceAll("due", "so"), 0]);
+		// With one of them left the block it is in is text until it is left.
+		it.view.dispatch({ selection: { anchor: it.view.state.selection.ranges[4].head } });
+		expect([it.text().slice(it.view.state.selection.main.head), it.cards()]).toEqual(["\n\nend", 1]);
+		await it.type("!");
+		expect(it.cards()).toBe(1);
+		it.view.dispatch({ selection: { anchor: 0 }, userEvent: "select" });
+		expect(it.cards()).toBe(2);
+
+		// Begun in a cell: the word at the caret first, in the cell, and then the next one, from the text.
+		const cell = await page(doc);
+		await cell.open(places[2]![0]! + 1);
+		await cell.press("d", { ctrlKey: true, keyCode: 68 });
+		expect([cell.where(), cell.cards()]).toEqual(["tbl-cell 0: due", 2]);
+		await cell.press("d", { ctrlKey: true, keyCode: 68 });
+		expect([cell.where(), chosen(cell), cell.cards()]).toEqual([`text ${places[2]![0]}: due`, places.slice(2, 4), 0]);
+		// All of them at once, and from the callout's text.
+		const all = await page(doc);
+		await all.open(places[4]![0]! + 1);
+		await all.press("F3", { altKey: true, keyCode: 114 });
+		expect([Boolean(all.box()), chosen(all)]).toEqual([false, places]);
+		// From the word the cursor is in, and with some of them chosen already: whole words, as the code editor does it.
+		for (const begun of [EditorSelection.single(1), EditorSelection.create([EditorSelection.range(0, 3), EditorSelection.range(4, 7)])]) {
+			const it = await page("due due overdue\n\n| due |\n| --- |\n| x |");
+			it.view.dispatch({ selection: begun });
+			LIVE_COMMANDS["editor.action.selectHighlights"]!(it.view);
+			expect(chosen(it)).toEqual([[0, 3], [4, 7], [19, 22]]);
+			it.view.dispatch({ selection: { anchor: 0, head: 3 } });
+			LIVE_COMMANDS["editor.action.selectHighlights"]!(it.view);
+			expect(chosen(it)).toEqual([[0, 3], [4, 7], [12, 15], [19, 22]]);
+		}
+		// The last word of a callout ends where the callout does, and is chosen for itself.
+		const last = await page("due\n\n> [!note] A\n> is due");
+		last.view.dispatch({ selection: { anchor: 0, head: 3 } });
+		LIVE_COMMANDS["editor.action.addSelectionToNextFindMatch"]!(last.view);
+		expect(chosen(last)).toEqual([[0, 3], [22, 25]]);
+		// The only one there is: the keyboard stays where it is, and cells that are marked say what the keys are for.
+		const only = await page(doc);
+		await only.open(doc.indexOf("x"));
+		for (const more of [{ ctrlKey: true, keyCode: 68 }, { ctrlKey: true, keyCode: 68 }]) await only.press("d", more);
+		expect([only.where(), only.cards()]).toEqual(["tbl-cell 0: x", 2]);
+	});
+
+	test("more cursors and lines that are moved go past a drawn table or callout, not into it", async () => {
+		const { LIVE_COMMANDS } = await import("../src/view/editor/cmKeymap");
+		const doc = `one\n\n${TABLE}\n\ntwo\n\n> [!note] When\n> text\n\nlast`;
+		const run = (it: any, id: string, times = 1) => { for (let i = 0; i < times; i++) LIVE_COMMANDS[id]!(it.view); };
+		const lines = (it: any) => it.view.state.selection.ranges.map((range: any) => it.view.state.doc.lineAt(range.head).text);
+		const it = await page(doc);
+		it.view.dispatch({ selection: { anchor: 2 } });
+		run(it, "editor.action.insertCursorBelow", 5);
+		expect(lines(it)).toEqual(["one", "", "", "two", "", ""]);
+		it.view.dispatch({ selection: { anchor: doc.length } });
+		run(it, "editor.action.insertCursorAbove", 5);
+		expect(lines(it)).toEqual(["", "", "two", "", "", "last"]);
+		it.view.dispatch({ selection: { anchor: 0, head: doc.length } });
+		run(it, "editor.action.insertCursorAtEndOfEachLineSelected");
+		expect(lines(it)).toEqual(["one", "", "", "two", "", "", "last"]);
+
+		// A line goes on until it is above a block, and is under it with the next press: with an empty line between them.
+		const moving = await page(doc);
+		moving.view.dispatch({ selection: { anchor: 1, head: 3 } });
+		run(moving, "editor.action.moveLinesDownAction", 2);
+		const past = `\n${TABLE}\n\none\ntwo\n\n> [!note] When\n> text\n\nlast`;
+		expect([moving.text(), moving.cards(), moving.view.state.sliceDoc(moving.view.state.selection.main.from, moving.view.state.selection.main.to)]).toEqual([past, 2, "ne"]);
+		run(moving, "editor.action.moveLinesUpAction", 1);
+		expect([moving.text(), moving.cards()]).toEqual([doc.replace("one\n\n", "\none\n"), 2]);
+		run(moving, "editor.action.moveLinesUpAction", 1);
+		expect(moving.text()).toBe(doc);
+		// The last line of a document has none behind it, and a block that ends one has no empty line either.
+		moving.view.dispatch({ selection: { anchor: doc.length } });
+		run(moving, "editor.action.moveLinesUpAction");
+		expect([moving.text(), moving.cards()]).toEqual([doc.replace("> [!note] When\n> text\n\nlast", "last\n> [!note] When\n> text\n"), 2]);
+		const end = await page(`one\ntwo\n${TABLE}`);
+		end.view.dispatch({ selection: { anchor: 0, head: 5 } });
+		run(end, "editor.action.moveLinesDownAction");
+		expect([end.text(), end.cards(), end.view.state.selection.main.toJSON()]).toEqual([`${TABLE}\n\none\ntwo`, 1, { anchor: TABLE.length + 2, head: TABLE.length + 7 }]);
+		expect([undo(end.view), end.text()]).toEqual([true, `one\ntwo\n${TABLE}`]);
+		// Chosen with its line break, a line has none behind it at the end.
+		end.view.dispatch({ selection: { anchor: 4, head: 8 } });
+		run(end, "editor.action.moveLinesDownAction");
+		const [now, { from, to }] = [end.text(), end.view.state.selection.main];
+		expect([now, now.slice(from, to)]).toEqual([`one\n${TABLE}\n\ntwo`, "two"]);
+	});
+
+	test("what is chosen in the text takes a table or a callout whole, and it looks chosen", async () => {
+		const doc = `one\n\n${TABLE}\n\ntwo\n\n> [!note] When\n> text\n\nlast`;
+		const [table, callout] = [[doc.indexOf("|"), doc.indexOf("\n\ntwo")], [doc.indexOf(">"), doc.indexOf("\n\nlast")]] as const;
+		const it = await page(doc);
+		const chosen = () => [it.view.state.selection.main.anchor, it.view.state.selection.main.head];
+		const shown = () => [...it.view.dom.querySelectorAll(".cm-md-table-card, .cm-md-callout")].map((card: any) => card.dataset.chosen === "true");
+		const choose = (anchor: number, head: number, userEvent = "select.pointer") => it.view.dispatch({ selection: { anchor, head }, userEvent });
+		// From a cell and from a callout, which have the cursor with them, to the text above and below.
+		for (const [[from, to], beyond] of [[table, doc.length - 1], [callout, doc.length - 1]] as const) {
+			await it.open(from + 3);
+			expect(chosen()[0]).toBeGreaterThan(from);
+			choose(from + 3, 1);
+			expect(chosen()).toEqual([to, 1]);
+			choose(from + 3, beyond);
+			expect(chosen()).toEqual([from, beyond]);
+		}
+		expect(shown()).toEqual([false, true]);
+		choose(1, doc.length - 1);
+		expect(shown()).toEqual([true, true]);
+		// From one of them into the other.
+		choose(table[0] + 3, callout[0] + 3);
+		expect(chosen()).toEqual([table[0], callout[1]]);
+		// Letter by letter: over it with the first one, and back again with the next, from either side.
+		for (const [begin, edge, past, step] of [[1, table[0], table[1], 1], [doc.length, table[1], table[0], -1]] as const) {
+			choose(begin, edge, "select");
+			choose(begin, edge + step, "select");
+			expect(chosen()).toEqual([begin, past]);
+			choose(begin, past - step, "select");
+			expect(chosen()).toEqual([begin, edge]);
+		}
+		// A cursor in one, words in one cell, and what a search found are as they were asked for.
+		for (const [anchor, head, event] of [[table[0] + 3, table[0] + 3, "select"], [table[0] + 2, table[0] + 4, "select"], [1, table[0] + 3, "select.search"]] as const) {
+			choose(anchor, head, event);
+			expect(chosen()).toEqual([anchor, head]);
+		}
+		choose(0, 0);
+		expect(shown()).toEqual([false, false]);
+		// Taken out with the text around it, and nothing of it stays.
+		choose(table[0] + 3, 1);
+		it.view.dispatch(it.view.state.replaceSelection(""));
+		expect(it.text()).toBe("o\n\ntwo\n\n> [!note] When\n> text\n\nlast");
+	});
+
+	test("a change to the text above a table and below it leaves its cell as it is", async () => {
+		const doc = `due\n\n${TABLE}\n\ndue`;
+		const it = await page(doc);
+		await it.key("Ctrl+F");
+		it.look("paid");
+		await it.open(doc.indexOf("| due") + 2, doc.indexOf("| due") + 5);
+		await it.type("paid");
+		const box = it.box();
+		const next = it.text().replace(/^due/, "paid later").replace(/due$/, "paid");
+		it.view.dispatch({ changes: textChanges(it.text(), next).map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })) });
+		expect(it.text()).toBe(next);
+		expect(it.box()).toBe(box);
+		await it.type("!");
+		expect(it.text()).toContain("| paid! |");
+	});
+
+	test("a click into the find bar begins a search in the cell or the callout, as Ctrl+F does", async () => {
+		for (const [doc, words, typed, after] of LEFT) {
+			const it = await page(doc);
+			await it.key("Ctrl+F");
+			it.look("x");
+			await it.open(doc.indexOf(words), doc.indexOf(words) + words.length);
+			await it.type(typed);
+			const stood = it.where();
+			await it.clickTheBar();
+			it.look("nowhere");
+			expect(await it.key("Escape")).toBe(stood);
+			await it.type("word");
+			expect(it.text()).toBe(after(`${typed}word`));
+		}
+	});
+
+	test("what is found on the way to a word that is nowhere does not hold the search: it is back where it was begun", async () => {
+		const it = await page("# Go to the lab\n\ngone by\n\nlast");
+		it.view.dispatch({ selection: { anchor: 20 } });
+		await it.key("Ctrl+F");
+		it.look("go");
+		expect(it.where()).toBe("bar");
+		expect(it.view.state.selection.main).toMatchObject({ from: 2, to: 4 });
+		it.look("goat");
+		expect(it.view.state.selection.main).toMatchObject({ from: 20, to: 20 });
+		// A match that was gone to by hand is where it goes on from.
+		it.look("go");
+		findNext(it.view);
+		expect(it.view.state.selection.main).toMatchObject({ from: 17, to: 19 });
+		it.look("gox");
+		expect(it.view.state.selection.main).toMatchObject({ from: 17, to: 19 });
+		// Another pane, or the agent, writes above it in the middle of the search. That is no step of the search.
+		it.look("last");
+		expect(it.view.state.selection.main.from).toBe(26);
+		const { fromOutside } = await import("../src/view/editor/cmBoxState");
+		it.view.dispatch({ changes: { from: 0, insert: "New.\n" }, selection: { anchor: 31, head: 35 }, annotations: fromOutside.of(true) });
+		it.look("lasting");
+		expect(it.view.state.selection.main).toMatchObject({ from: 22, to: 24 });
+	});
+
+	test("a find begun in a box while the bar stands open goes back to it as well", async () => {
+		const doc = "first\n\n> [!note] When\n\nlast gone by";
+		const it = await page(doc);
+		await it.key("Ctrl+F");
+		it.look("first");
+		await it.open(doc.indexOf("When"), doc.indexOf("When") + 4);
+		const stood = it.where();
+		await it.key("Ctrl+F");
+		it.look("gonx");
+		expect(it.card()).toBeDefined();
+		expect(await it.key("Escape")).toBe(stood);
+		await it.type("Then");
+		expect(it.text()).toStartWith("first\n\n> [!note] Then\n");
+		expect(it.text()).toEndWith("\n\nlast gone by");
+	});
+
+	test("what is undone in a callout of one line leaves the keyboard in its title", async () => {
+		const it = await page("first\n\n> [!note] When\n\nlast");
+		await it.open(it.text().indexOf("When"), it.text().indexOf("When") + 4);
+		await it.type("Then");
+		// Undo puts the caret where the document was changed: in the callout's line.
+		it.view.dispatch({ changes: { from: 7, to: it.text().indexOf("\n\nlast"), insert: "> [!note] When" }, selection: { anchor: 21 } });
+		expect(it.where()).toBe("callout-title 4: ");
+		await it.type("!");
+		expect(it.text()).toStartWith("first\n\n> [!note] When!\n");
+	});
+
+	test("a find begun in a callout's text looks for what is chosen there, and goes on from the caret, with an empty line at its end as well", async () => {
+		const doc = "> [!note] When\n> one due two due\n\nlast words";
+		const it = await page(doc, "due");
+		await it.open(doc.indexOf("two due") + 7);
+		await it.type("\n");
+		it.box().setSelectionRange(7, 7);
+		expect(await it.key("F3")).toBe("callout-body 12: due");
+		await it.open(doc.indexOf("two due") + 7);
+		await it.type("\n");
+		it.box().setSelectionRange(0, 3);
+		await it.key("Ctrl+F");
+		expect(it.view.state.selection.main).toMatchObject({ from: doc.indexOf("one"), to: doc.indexOf("one") + 3 });
+		expect(getSearchQuery(it.view.state).search).toBe("one");
+	});
+
+	test("with several cells of a table marked a find begins at the table, and where it leads nowhere they stay marked", async () => {
+		const doc = `due\n\n${TABLE}\n`;
+		const mark = async (words: string) => {
+			const it = await page(doc, words);
+			it.card().__liveTableFocus(5, { held: { on: "cells", range: { minRow: 0, maxRow: 1, minCol: 0, maxCol: 1 } } });
+			expect(it.where()).toMatch(/^card .*cm-md-table-card/);
+			return it;
+		};
+		const found = await mark("due");
+		expect(await found.key("F3")).toBe("tbl-cell 0: due");
+		expect(found.view.state.selection.main.from).toBe(5 + TABLE.indexOf("due"));
+		for (const keys of [["F3"], ["Ctrl+F", "Escape"]] as const) {
+			const it = await mark("gone");
+			for (const key of keys) expect(await it.key(key)).toMatch(/^bar|^card/);
+			expect(it.where()).toMatch(/^card .*cm-md-table-card/);
+			expect(it.card().dataset.hasRange).toBe("true");
+			expect(it.text()).toBe(doc);
+		}
+	});
+
+	test("Ctrl+A with the keyboard on a table's frame marks its cells, then the document, and in a cell it is the cell's own", async () => {
+		const it = await page(`${TABLE}\n\nlast\n`);
+		it.card().focus();
+		expect(await it.key("Ctrl+A")).toMatch(/^card/);
+		expect(it.card().__liveHeld()).toEqual({ on: "cells", range: { minRow: 0, maxRow: 1, minCol: 0, maxCol: 1 } });
+		expect(await it.key("Ctrl+A")).toBe(`text 0: ${it.text()}`);
+		await it.open(2);
+		expect(await it.key("Ctrl+A")).toBe("tbl-cell 0: ");
+		expect(it.card().dataset.hasRange).toBe("false");
+		// The cursor of the text went along into the cell, and chooses nothing.
+		expect([it.view.state.selection.main.from, it.view.state.selection.main.to]).toEqual([2, 2]);
+	});
+
+	test("where the find went on to a match, the keyboard goes there as the bar is closed, not back", async () => {
+		for (const [words, place] of [["last", `text ${TABLE.length + 2}: last`], ["or", "tbl-cell 10: or"]] as const) {
+			const it = await page(`${TABLE}\n\nlast\n`);
+			await it.open(TABLE.indexOf("due"));
+			await it.key("Ctrl+F");
+			it.look(words);
+			findNext(it.view);
+			expect(await it.key("Escape")).toBe(place);
+		}
+	});
+
+	/** How many steps of undo the changes of a page made, written as the document writes them. */
+	const undoSteps = async () => {
+		const { undoChangeOf } = await import("../src/view/editor/cmLiveShared");
+		const { writeUndoStep } = await import("../src/shared/markdownEdit");
+		return (steps: any[]) => {
+			let [closed, last, made]: [boolean, any, number] = [true, null, 0];
+			const model = { pushStackElement: () => (closed = true), pushEditOperations: () => (closed && made++, (closed = false)) };
+			for (const tr of steps) if (tr.docChanged) last = writeUndoStep(model as any, last, undoChangeOf(tr), [], 0);
+			return made;
+		};
+	};
+
+	test("a word typed with several cursors is one step of undo, as with one", async () => {
+		const count = await undoSteps();
+		const it = await page("due one\n\ndue two\n\ndue");
+		const at = (...places: number[]) => it.view.dispatch({ selection: EditorSelection.create(places.map((each) => EditorSelection.cursor(each)), 0) });
+		const write = (letters: string, userEvent = "input.type") => { for (const letter of letters) it.view.dispatch({ ...it.view.state.replaceSelection(letter), userEvent }); };
+		// The first letter beside a table brings empty lines along, and the word is one step all the same.
+		for (const at of [T1.length, T1.length + 1]) {
+			const beside = await page(`${T1}\n\nend`);
+			beside.view.dispatch({ selection: { anchor: at } });
+			await settled();
+			for (const letter of "word") beside.view.dispatch({ ...beside.view.state.replaceSelection(letter), userEvent: "input.type" });
+			expect([beside.text(), count(beside.steps)]).toEqual([`${T1}\n\nword\n\nend`, 1]);
+		}
+		at(3, 12, 21);
+		write(" and");
+		expect([it.text(), count(it.steps)]).toEqual(["due and one\n\ndue and two\n\ndue and", 1]);
+		for (let i = 0; i < 3; i++) it.view.dispatch(it.view.state.changeByRange((range: any) => ({ changes: { from: range.head - 1, to: range.head }, range: EditorSelection.cursor(range.head - 1) })), { userEvent: "delete.backward" });
+		expect([it.text(), count(it.steps)]).toEqual(["due  one\n\ndue  two\n\ndue ", 2]);
+		// With another cursor less, elsewhere, or not typed, it is another step.
+		at(3, 13);
+		write("s");
+		expect(count(it.steps)).toBe(3);
+		at(0, 10);
+		write("a");
+		write("b", "input.paste");
+		expect(count(it.steps)).toBe(5);
+	});
+
+	test("a word typed in a cell, a callout or its title is one step of undo, whatever the text has beside it", async () => {
+		const count = await undoSteps();
+		const LINED = "| Lot    | Day        |\n| ------ | ---------- |\n| 1      |            |\n\nafter";
+		for (const [doc, at] of [[LINED, LINED.indexOf("|            |") + 2], ["| A |\n| --- |\n| one |\n\nafter", 16], ["> [!note] When\n> one\n\nafter", 20], ["> [!note] When\n> one\n\nafter", 14]] as const) {
+			const it = await page(doc);
+			await it.open(at);
+			await it.type("aa  bb c");
+			expect([doc, count(it.steps)]).toEqual([doc, 1]);
+			// Typed over what is chosen it is one as well, and one of its own.
+			it.box().setSelectionRange(0, 2);
+			await it.type("new");
+			expect([doc, count(it.steps)]).toEqual([doc, 2]);
+			// A paste is one of its own, and so is what is typed after it.
+			Object.assign(it.box(), { value: `${it.box().value} pasted` });
+			it.box().setSelectionRange(it.box().value.length, it.box().value.length);
+			it.box().dispatchEvent(Object.assign(new Event("input", { bubbles: true }), { inputType: "insertFromPaste" }));
+			await it.type("xy");
+			expect([doc, count(it.steps)]).toEqual([doc, 4]);
+			// Letters that come slowly are one step still, with the blanks a cell's end does not write; after a rest it is another.
+			const clock = spyOn(performance, "now");
+			try {
+				let now = 1e6;
+				clock.mockImplementation(() => (now += 100));
+				await it.type("a b  c d");
+				expect([doc, count(it.steps)]).toEqual([doc, 5]);
+				now += 1000;
+				await it.type("e");
+				expect([doc, count(it.steps)]).toEqual([doc, 6]);
+			} finally {
+				clock.mockRestore();
+			}
+		}
 	});
 });

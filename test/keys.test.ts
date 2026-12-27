@@ -70,9 +70,20 @@ describe("what a key press is called", () => {
 	});
 
 	test("keys that are only held", () => {
-		expect(isModifierKey("Control")).toBe(true);
-		expect(isModifierKey("AltGraph")).toBe(true);
-		expect(isModifierKey("a")).toBe(false);
+		expect(isModifierKey({ key: "Control" })).toBe(true);
+		expect(isModifierKey({ key: "AltGraph" })).toBe(true);
+		expect(isModifierKey({ key: "a" })).toBe(false);
+	});
+
+	test("a key that writes an accent is the key in its place when Ctrl is held: Ctrl+` opened no terminal", () => {
+		expect(keyNames({ key: "Dead", code: "Backquote", ctrlKey: true })).toEqual(["ctrl+`"]);
+		expect(keyNames({ key: "Dead", code: "Backquote", ctrlKey: true, shiftKey: true })).toEqual(["ctrl+shift+`"]);
+		expect(keyNames({ key: "Dead", code: "Quote", metaKey: true })).toEqual(["ctrl+'"]);
+		expect(keyNames({ key: "Dead", code: "Digit6", ctrlKey: true, shiftKey: true })[0]).toBe("ctrl+shift+6");
+		expect(isModifierKey({ key: "Dead", ctrlKey: true })).toBe(false);
+		// By itself, and with Alt, it is for the letter that comes next.
+		expect(isModifierKey({ key: "Dead" })).toBe(true);
+		expect(isModifierKey({ key: "Dead", ctrlKey: true, altKey: true })).toBe(true);
 	});
 });
 

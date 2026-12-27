@@ -348,7 +348,7 @@ const { resetRecentTabs } = await import("../src/view/recentTabs");
 const { registerLiveEditor } = await import("../src/view/editor/liveBridge");
 const { resetTidy, runStep, sameNote, startTidy, tidy } = await import("../src/view/agent/tidy");
 const { agent, setAgent } = await import("../src/view/agent/store");
-const { REPLY_PURIFY_CONFIG, replyKeepsAttribute, replyMarkup } = await import("../src/view/agent/markdown");
+const { nameBreaks, REPLY_PURIFY_CONFIG, replyKeepsAttribute, replyMarkup } = await import("../src/view/agent/markdown");
 const { flowchartSourceRows, runCommand } = await import("../src/view/commands");
 
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
@@ -779,6 +779,14 @@ describe("B8-8: a reply's task list shows its boxes, drawn, and no input of any 
 		// What was kept before still is.
 		expect(replyKeepsAttribute("code", "class", "language-ssl")).toBe(true);
 		expect(replyKeepsAttribute("code", "class", "language-ssl task-box")).toBe(false);
+	});
+
+	test("a name in a cell of a table can go on to the next line after its marks, and one in the text or in a block of code cannot", () => {
+		const html = '<p><code>src/Due.ssl</code></p><table><tr><td><a href="#"><code>src/Lots/Due_days.ssl</code></a></td><td>v<code>3.9</code></td></tr></table><pre><code>a.b</code></pre>';
+		expect(nameBreaks(html)).toBe(html.replace("src/Lots/Due_days.ssl", "src/<wbr>Lots/<wbr>Due_<wbr>days.<wbr>ssl"));
+		// What is written with & stays one letter.
+		expect(nameBreaks("<td><code>a&amp;b/c</code></td>")).toBe("<td><code>a&amp;b/<wbr>c</code></td>");
+		expect(readSrc("../src/view/agent/markdown.ts")).toContain("return nameBreaks(finishReplyHtml(clean, resolved));");
 	});
 
 	test("the reply goes through that renderer and that sanitiser, and the box is drawn by the stylesheet (read from the source: DOMPurify needs a DOM)", () => {

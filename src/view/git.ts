@@ -4,6 +4,7 @@
 // pull or a push leaves this machine, and only when the user asks for one.
 import { OS } from "../shared/osWords";
 import { createEffect, createMemo, createSignal, onSettled, snapshot } from "solid-js";
+import type { Side } from "../shared/conflicts";
 import { branchLabel, changeWord, conflictSaid, GIT_ACTIONS, hasConflictMarks, namesSaid, stagedOf, type GitFile, type GitStatus } from "../shared/gitStatus";
 import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
 import { baseName, isInside } from "../shared/paths";
@@ -13,7 +14,7 @@ import { backend, inApp, on } from "./backend";
 import { choose, quickPick } from "./dialogs";
 import { currentReviewSync, followComparison, openReview, partStep, type Compared } from "./editor/Review";
 import { languageFor } from "./editor/languages";
-import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, log, notify, onWorkspaceFullReset, openFile, revert, save, setConflictedPaths, setState, state, workspaceKey } from "./state";
+import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, log, mention, notify, onWorkspaceFullReset, openFile, revert, save, setConflictedPaths, setState, state, workspaceKey } from "./state";
 
 /** True when OS trash is available (desktop app host; browser host cannot move files to trash). */
 export const canTrashInHost = (): boolean => inApp || snapshot(state).info?.host === "app";
@@ -443,11 +444,15 @@ async function chooseSide(file: GitFile): Promise<void> {
 		items: [
 			{ label: GIT_ACTIONS.acceptCurrent, value: GIT_ACTIONS.acceptCurrent, description: file.gone === "here" || file.gone === "both" ? "Leave it removed" : "Keep the file as it is here", icon: "check" as const },
 			{ label: GIT_ACTIONS.acceptIncoming, value: GIT_ACTIONS.acceptIncoming, description: file.gone === "there" ? "Remove it here too" : "Take the file as it comes in", icon: "git-merge" as const },
+			// What the other side changed in it is what decides whether it may stay removed.
+			...(file.gone === "there" ? [] : [{ label: GIT_ACTIONS.incomingChanges, value: GIT_ACTIONS.incomingChanges, description: "Nothing is settled by that", icon: "diff" as const }]),
+			...(file.gone === "here" ? [] : [{ label: GIT_ACTIONS.currentChanges, value: GIT_ACTIONS.currentChanges, description: "Nothing is settled by that", icon: "diff" as const }]),
 			{ label: OPEN, value: OPEN, description: "Settle it by hand, then stage it", icon: "go-to-file" as const },
-		].slice(0, file.gone === "both" ? 1 : 3),
+		].slice(0, file.gone === "both" ? 1 : undefined),
 	});
 	if (!picked || gitWorkspaceIdentity() !== startId) return;
 	if (picked === OPEN) return void (await openFile(file.path, { keep: true }));
+	if (picked === GIT_ACTIONS.incomingChanges || picked === GIT_ACTIONS.currentChanges) return showSide(file, picked === GIT_ACTIONS.currentChanges ? "current" : "incoming");
 	await takeSide(file, picked === GIT_ACTIONS.acceptCurrent ? "current" : "incoming");
 }
 
@@ -496,12 +501,12 @@ export async function takeSide(file: GitFile, side: "current" | "incoming"): Pro
 	await seenAgain(file.path, true, isStale);
 	if (isStale()) return;
 	const removed = file.gone === "both" || file.gone === (side === "current" ? "here" : "there");
-	notify(`${baseName(file.path)} is ${removed ? "removed" : side === "current" ? "kept as it was here" : "taken as it came in"}, and staged.`);
+	mention(`${baseName(file.path)} is ${removed ? "removed" : side === "current" ? "kept as it was here" : "taken as it came in"}, and staged.`);
 	await openFirstConflict(repoForPath(file.path)?.root);
 }
 
 /** Takes a side in every place of a file that is in conflict. The rest stays as git put it together, and nothing is saved. */
-export async function takeEverywhere(path: string, side: "current" | "incoming"): Promise<void> {
+export async function takeEverywhere(path: string, side: Side): Promise<void> {
 	const startId = gitWorkspaceIdentity();
 	if (isFileOrRepoReadOnly(path)) return notify("Cannot settle a conflict in a read-only workspace folder.", "error");
 	await openConflict(path);
@@ -556,7 +561,7 @@ export async function commit(message: string, repoRoot?: string, amend?: string)
 		const said = await (amend ? backend.gitAmend(message, amend, repoRoot) : backend.gitCommit(message, repoRoot));
 		if (!startId || gitWorkspaceIdentity() !== startId) return false;
 		log(`git commit${amend ? " --amend" : ""}: ${said}`, "git", "info");
-		notify(`${amend ? "Changed the last commit" : "Committed"}: ${said}`);
+		mention(`${amend ? "Changed the last commit" : "Committed"}: ${said}`);
 		await refreshGit();
 		return true;
 	} catch (e: any) {
@@ -940,5 +945,5 @@ export async function stageSelection(unstage: boolean, at: { first: number; last
 	if (!changes) return notify(`Too much of ${baseName(path)} has changed to tell its lines apart: stage it whole.`);
 	const chosen = at.empty ? [changeAt(changes, at.first)].filter((each) => each !== undefined) : chosenOf(changes, { first: at.first, last: at.last, side: "after" });
 	if (!chosen.length) return notify(changes.length ? "The cursor is in no change. Put it in one, or select the lines." : `Nothing of ${baseName(path)} is left to stage.`);
-	if (await takeParts(path, false, chosen, { original, proposed })) notify(`Staged ${at.empty ? "the change" : "the selected lines"} of ${baseName(path)}.`);
+	if (await takeParts(path, false, chosen, { original, proposed })) mention(`Staged ${at.empty ? "the change" : "the selected lines"} of ${baseName(path)}.`);
 }

@@ -40,6 +40,11 @@ describe("checkTables", () => {
 		expect(checkTables(table("| Table | Use |", "| [DEMO_SAMPLES](some/long/path/to/DEMO_SAMPLES.md) | `x` |"))).toEqual([]);
 	});
 
+	test("the signs of a highlight are not counted, also where two short ones stand in a cell", () => {
+		expect(checkTables(table("| Table | Use |", "| ==1== and ==2== of it | `x` |"))).toEqual([]);
+		expect(checkTables(table("| Table | Use |", "| ==1== and ==2== of it too | `x` |")).map((f) => f.message)).toEqual([]);
+	});
+
 	test("a long heading and an over-long cell are reported", () => {
 		const found = checkTables(table("| Name | What this column is for |", `| a | ${"word ".repeat(21)}|`));
 		expect(found.map((f) => f.message)).toEqual([

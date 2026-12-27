@@ -241,6 +241,13 @@ Append-only log of changes from the initial design.
 | `2026-12-26` | Commit to choose | Lost in a merge | One's own commits are in the list, however many a merge brought. |
 | `2026-12-26` | Settled, not staged | “in conflict” | The row has a tick until it is staged. |
 | `2026-12-26` | Ticket of a commit | A closed one | Tickets that are done are offered only when the commit is about them. |
+| `2026-12-26` | A tag's message | Only a name | It is asked after the name and may be left empty. Its words are kept as written (ADR 0099). |
+| `2026-12-26` | Side of a file | Asked unseen | What the other side changed can be looked at from the question itself (ADR 0099). |
+| `2026-12-26` | Accept all both | Place by place | It is in the row's menu and in the palette, beside current and incoming. |
+| `2026-12-26` | A stash is dropped | “In no commit” | The question says what may be lost with it. Its changes may well be committed by then. |
+| `2026-12-26` | Said aloud | No “merging” | The branch button says what is begun. A button for ten chosen files says ten files. |
+| `2026-12-27` | Commit and push | A notice each time | The list and the branch's count show it. A push of nothing is still said (ADR 0103). |
+| `2026-12-27` | Branch, large text | One letter | The name keeps room for eight; the buttons go to a line below. |
 
 ---
 

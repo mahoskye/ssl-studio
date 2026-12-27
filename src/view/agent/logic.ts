@@ -5,6 +5,7 @@
 import type { AgentPermissionProfile } from "../../shared/agentCustomizations";
 import { lcsAnchors } from "../../shared/markdownDiff";
 import { scanFencedBlocks, wrapInCodeFence } from "../../shared/markdownFences";
+import { byName } from "../../shared/nameOrder";
 import { formatDiagnosticWithHint, SSL_ESSENTIALS_GUARDRAIL, type DiagnosticLike } from "../../shared/sslStarterPack";
 
 export const errorText = (e: unknown) => String((e as { message?: unknown } | null)?.message ?? e);
@@ -97,12 +98,12 @@ export type ModelGroup<M> = { label: string; local: boolean; models: M[] };
  * each other provider by name with its own. Within a heading, by name.
  */
 export function groupModels<M extends ModelLike>(models: readonly M[]): ModelGroup<M>[] {
-	const byName = (a: M, b: M) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true });
-	const local = models.filter((m) => m.local).sort(byName);
+	const named = (a: M, b: M) => byName(a.name, b.name);
+	const local = models.filter((m) => m.local).sort(named);
 	const providers = [...new Set(models.filter((m) => !m.local).map((m) => m.providerID))].sort((a, b) => a.localeCompare(b));
 	return [
 		...(local.length ? [{ label: "On this machine", local: true, models: local }] : []),
-		...providers.map((id) => ({ label: `${id}: may cost money`, local: false, models: models.filter((m) => !m.local && m.providerID === id).sort(byName) })),
+		...providers.map((id) => ({ label: `${id}: may cost money`, local: false, models: models.filter((m) => !m.local && m.providerID === id).sort(named) })),
 	];
 }
 
@@ -493,7 +494,7 @@ export function scriptsSaid(paths: readonly string[], open: string, most: number
 	const near = (path: string) => Number(Boolean(folder) && path.startsWith(folder));
 	const said: string[] = [];
 	let used = 0;
-	for (const path of paths.toSorted((a, b) => near(b) - near(a) || a.localeCompare(b))) {
+	for (const path of paths.toSorted((a, b) => near(b) - near(a) || byName(a, b))) {
 		if ((used += path.length + 3) > most) break;
 		said.push(`- ${path}`);
 	}

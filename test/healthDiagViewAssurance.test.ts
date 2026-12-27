@@ -854,6 +854,12 @@ describe("Health safe repair helpers, Problems scopedCounts/dedup, Outline colla
 		expect(scoped.active.errors).toBe(1);
 		expect(scoped.project.warnings).toBe(1);
 		expect(scoped.total.total).toBe(2);
+		// Every number and label asks for them: they are gathered once for a change, not once for each.
+		const gathered = collectMergedProblems();
+		expect(collectMergedProblems()).toBe(gathered);
+		publishFindings(otherModel as any, "starlims-lsp", []);
+		flush();
+		expect([collectMergedProblems() === gathered, counts().warnings]).toEqual([false, 0]);
 	});
 
 	test("Outline collapse keys scope per canonical file, applyOutlineCollapseAll toggles only active keys, and prefs persist [REQ-18] [KNOB-09] [KNOB-10] [KNOB-11]", () => {
@@ -1437,11 +1443,11 @@ describe("Full Solid 2.0.3 dev-runtime mounts, async trackToml seq-guard, and CS
 			".bottom-bar .bottom-action.active, .bottom-bar .bottom-action.on, .bottom-bar .menu.bottom-action.on > button { color: var(--strong-fg); background: color-mix(in srgb, var(--accent) 16%, var(--panel-bg));",
 		);
 		expect(cssSrc).toContain(".output:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }");
-		expect(cssSrc).toContain("@container bottom (max-width: 440px)");
-		expect(cssSrc).toContain("@container problems (max-width: 480px)");
+		expect(cssSrc).toContain("@container bottom (max-width: 33.8em)");
+		expect(cssSrc).toContain("@container problems (max-width: 36.9em)");
 		expect(cssSrc).toContain(".pt-code, .pt-file-dir { display: none; }");
-		expect(cssSrc).toContain("@container problems (max-width: 420px)");
-		expect(cssSrc).toContain("@container problems (max-width: 260px)");
+		expect(cssSrc).toContain("@container problems (max-width: 32.3em)");
+		expect(cssSrc).toContain("@container problems (max-width: 20em)");
 	});
 });
 

@@ -113,6 +113,6 @@ export function installContextMenu() {
 		const pointed = !askedByKey(keyAt, pressAt, e.timeStamp);
 		const onWords = pointed ? wordBoxes(selection.getRangeAt(0)).some((rect) => e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) : selection.containsNode(on, true);
 		if (!onWords) return;
-		void chooseFromMenu("Actions for the selected text", [{ label: NAMES.copy, value: NAMES.copy, keys: boxContextKey("copy") }], at).then((picked) => picked === NAMES.copy && void copyText(words, "Copied the selected text."));
+		void chooseFromMenu("Actions for the selected text", [{ label: NAMES.copy, value: NAMES.copy, keys: boxContextKey("copy") }], at).then((picked) => picked === NAMES.copy && void copyText(words));
 	});
 }

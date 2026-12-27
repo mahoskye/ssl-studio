@@ -4,7 +4,7 @@ import { Errored, untrack } from "solid-js";
 import { render } from "@solidjs/web";
 import { App } from "./App";
 import { connect, backend, inApp, onConnectionLost } from "./backend";
-import { altForTheMenuBar, keepBrowserKeysOut, noSelectingTheWindow } from "./browserKeys";
+import { altForTheMenuBar, keepBrowserKeysOut, noSelectingTheWindow, oneAnswerToAKey } from "./browserKeys";
 import { installKeys, menuBarByAlt } from "./commands";
 import { installContextMenu } from "./contextMenu";
 import { applyEditorKeys, readEditorKeys } from "./editor/editorKeys";
@@ -19,6 +19,7 @@ import { applyFonts, applyTheme, resolveTheme, shapeEditorMenus } from "./themes
 import { redactSecrets } from "../shared/redact";
 import { errorCard } from "./errorCard";
 import { errors } from "./errors";
+import { readThroughTheApp } from "./appClipboard";
 import { isWindowsPlatform } from "./keys";
 
 export { errors };
@@ -44,7 +45,10 @@ function uncaught(reason: unknown) {
 }
 
 async function start() {
+	// Before anything else listens for keys.
+	oneAnswerToAKey(window, isWindowsPlatform());
 	await connect();
+	if (inApp) readThroughTheApp(navigator, backend);
 	// A window that was reloaded starts with no view open that holds typed text, and the backend still has what the
 	// page before it said (state.ts, `tellHolding`): told now, a close is not sent round by the view for nothing.
 	void backend.typingChanged(false).catch(() => undefined);

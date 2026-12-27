@@ -493,18 +493,21 @@
 
 /* --- Interactive Quick-Add & Wire-Drag Ports --------------------------------- */
 
+/* A "+" that is not seen takes no press: it lay unseen on the ends and the middle of the arrows, and a press there,
+   meant for the arrow, added a step. */
 .plan-port {
 	cursor: pointer;
 	opacity: 0;
+	pointer-events: none;
 	transition: opacity 130ms ease, transform 130ms ease;
 }
 
 .plan-node:hover .plan-port,
 .plan-node.selected .plan-port,
-.plan-port:hover,
-.plan-edge:hover .plan-port,
+.plan-edge:hover .plan-port:not(.apart),
 .plan-edge.on .plan-port {
 	opacity: 1;
+	pointer-events: auto;
 }
 
 .plan-port-bg {
@@ -544,7 +547,9 @@
 
 /* --- Edges & Branch Labels --------------------------------------------------- */
 
+/* The line that is seen lies over the wider one that is pressed: a press on it goes through. */
 .plan-edge .g-edge {
+	pointer-events: none;
 	opacity: 1;
 	stroke: color-mix(in srgb, var(--fg) 48%, var(--muted));
 	stroke-width: 1.6px;

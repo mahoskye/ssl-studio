@@ -3,7 +3,7 @@
 // SSL (via starlims-lsp), JavaScript/TypeScript, HTML, CSS/SCSS/Less, XML/XFD,
 // JSON/JSONC, and YAML without disturbing surrounding prose or markers.
 
-import { isFenceClose, normalizeFenceLang, parseFenceOpen, scanQuotePrefix } from "./codeTokens";
+import { codeLineStart, columnAfter, isFenceClose, normalizeFenceLang, parseFenceOpen, pastRoom, scanQuotePrefix, withoutItemMark } from "./codeTokens";
 import { canFormatNonSsl, type SqlDialect } from "./format";
 import { frontMatter } from "./frontMatter";
 
@@ -91,7 +91,7 @@ function scanLines(text: string): { text: string; from: number; to: number }[] {
 
 /** Extracts the leading blockquote + space/tab indentation before the opening fence delimiter. */
 function openingLinePrefix(line: string, quotePrefix: string): string {
-	const rest = line.slice(quotePrefix.length);
+	const rest = withoutItemMark(line).slice(quotePrefix.length);
 	const indentMatch = /^[ \t]*/.exec(rest);
 	return quotePrefix + (indentMatch ? indentMatch[0] : "");
 }
@@ -103,15 +103,37 @@ function stripFenceLinePrefix(line: string, quoteDepth: number, indent: string):
 		const q = scanQuotePrefix(rest, quoteDepth);
 		if (q.offset > 0) rest = rest.slice(q.offset);
 	}
-	if (indent.length > 0 && rest.startsWith(indent)) {
-		rest = rest.slice(indent.length);
-	} else if (indent.length > 0) {
-		// CommonMark strips up to `indent.length` leading spaces if a line has fewer.
-		let strip = 0;
-		while (strip < indent.length && strip < rest.length && rest[strip] === " ") strip++;
-		rest = rest.slice(strip);
+	// Of a line that begins sooner all its blanks are that room.
+	return indent ? (pastRoom(rest, indent, columnAfter(line.slice(0, line.length - rest.length))) ?? rest.replace(/^[ \t]+/, "")) : rest;
+}
+
+/** What the lines of an item's code begin with: as the first of them that is long enough has it, else as the item's mark has it. */
+function asWritten(lines: readonly string[], { linePrefix, quoteDepth, quotePrefix, indent }: { linePrefix: string; quoteDepth: number; quotePrefix: string; indent: string }): string {
+	const end = columnAfter(indent, columnAfter(quotePrefix));
+	for (const line of lines) {
+		const { offset } = scanQuotePrefix(line, quoteDepth);
+		for (let i = offset; line[i] === " " || line[i] === "\t"; i++) if (columnAfter(line.slice(0, i + 1)) === end) return line.slice(0, i + 1);
 	}
-	return rest;
+	return linePrefix;
+}
+
+/**
+ * What is written so far of the language of a block of code, with the cursor behind it on the line that begins the
+ * block. `null` elsewhere: marks that close a block look the same, and a language put behind them opens it again.
+ */
+export function langBeingWritten(text: string, at: number): string | null {
+	const from = text.lastIndexOf("\n", at - 1) + 1;
+	const end = text.indexOf("\n", at);
+	const typed = /(?:`{3,}|~{3,})([A-Za-z0-9_+-]*)$/.exec(text.slice(from, at))?.[1];
+	if (typed === undefined || text.slice(at, end < 0 ? undefined : end).trim()) return null;
+	const line = text.slice(0, from).split("\n").length;
+	return findMarkdownCodeFences(text).some((fence) => fence.openLine === line) ? typed : null;
+}
+
+/** What a line of code in a quote begins with, for a line (from 1) that is one. `null` for the marks round it, and outside of quotes. */
+export function codeLineInQuote(text: string, line: number): string | null {
+	const block = findMarkdownCodeFences(text).find((fence) => fence.openLine < line && line <= (fence.closeLine ?? fence.bodyEndLine));
+	return block && block.closeLine !== line && block.linePrefix.trimStart().startsWith(">") ? block.linePrefix : null;
 }
 
 /** Finds every fenced code block in a Markdown document, skipping YAML frontmatter. */
@@ -133,6 +155,8 @@ export function findMarkdownCodeFences(text: string): MarkdownCodeFence[] {
 		indent: string;
 		linePrefix: string;
 		rawLang: string;
+		/** It begins on the line of a list's item, and ends with the item when it is not closed. */
+		inItem: boolean;
 	} | null = null;
 
 	const finish = (closeIdx: number | null, implicitEndIdx?: number) => {
@@ -157,7 +181,7 @@ export function findMarkdownCodeFences(text: string): MarkdownCodeFence[] {
 			rawLang: active.rawLang,
 			languageId: target?.languageId ?? normalizeFenceLang(active.rawLang),
 			sqlDialectOverride: target?.sqlDialectOverride,
-			linePrefix: active.linePrefix,
+			linePrefix: active.inItem ? asWritten(lines.slice(bodyStartIdx, bodyEndIdx + 1).map((line) => line.text), active) : active.linePrefix,
 			code: bodyLines.join("\n"),
 		});
 		active = null;
@@ -169,6 +193,8 @@ export function findMarkdownCodeFences(text: string): MarkdownCodeFence[] {
 			if (active.quoteDepth > 0 && scanQuotePrefix(line, active.quoteDepth).depth < active.quoteDepth) {
 				// Leaving the enclosing blockquote closes the fence before this line without consuming it.
 				finish(null, i - 1);
+			} else if (active.inItem && /^\S/.test(line.slice(scanQuotePrefix(line, active.quoteDepth).offset))) {
+				finish(null, i - 1);
 			} else if (isFenceClose(line, active.fenceChar, active.fenceLen, active.quoteDepth, active.indent)) {
 				finish(i);
 				continue;
@@ -178,8 +204,10 @@ export function findMarkdownCodeFences(text: string): MarkdownCodeFence[] {
 		}
 		const open = parseFenceOpen(line);
 		if (open) {
-			const linePrefix = openingLinePrefix(line, open.quotePrefix);
-			const indent = linePrefix.slice(open.quotePrefix.length);
+			const inItem = withoutItemMark(line) !== line;
+			const written = openingLinePrefix(line, open.quotePrefix);
+			const linePrefix = inItem ? codeLineStart(line) : written;
+			const indent = written.slice(open.quotePrefix.length);
 			active = {
 				openIdx: i,
 				fenceChar: open.fenceChar,
@@ -189,6 +217,7 @@ export function findMarkdownCodeFences(text: string): MarkdownCodeFence[] {
 				indent,
 				linePrefix,
 				rawLang: open.lang,
+				inItem,
 			};
 		}
 	}
