@@ -3285,8 +3285,31 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect(files.get(at("tests/TwoTests.ssl"))).toBe("t := MadeUp();\nv := 3;\n");
 			applyText(at("tests/TwoTests.ssl"), "t := 5;\n");
 			flush();
-			expect((await create("t := 6;")).text).toContain("is there already");
+			expect((await create("t := 6;")).text).toContain("read the whole of it first: you have not read it as it is now");
 			expect(documents.get(at("tests/TwoTests.ssl"))!.model.getValue()).toBe("t := 5;\n");
+			keepChanges();
+			// Somebody else's it writes anew when it has read every line of it as it is, and says what went (ADR 0107).
+			const theirs = Array.from({ length: 6 }, (_, i) => `v${i} := ${i};`).join("\n");
+			applyText(at("src/One.ssl"), `${theirs}\n`);
+			newTurn();
+			const rewrite = (text: string) => runEditorTool({ name: "create", args: { path: "src/One.ssl", text } });
+			const part = (from: number, to: number) => runEditorTool({ name: "read", args: { path: "src/One.ssl", from, to } });
+			await part(1, 4);
+			expect((await rewrite("v0 := 0;\nv5 := 6;")).text).toContain("you have not read line 5 and what follows");
+			await part(5, 6);
+			// A line that only moved is not lost.
+			const anew = await rewrite("v4 := 4;\nv0 := 0;\nv5 := 6;");
+			expect(anew.failed).toBeUndefined();
+			expect(anew.text).toContain("Written anew. 4 lines it had are not in it any more:\n- v1 := 1;\n- v2 := 2;\n- v3 := 3;\n- v5 := 5;\nIf one");
+			flush();
+			// Changed by its own edit it knows it still; changed by the person it does not.
+			expect((await runEditorTool({ name: "edit", args: { path: "src/One.ssl", old_text: "v5 := 6;", new_text: "v5 := 7;" } })).failed).toBeUndefined();
+			const last = await rewrite("v5 := 8;\nv0 := 0;\nv4 := 4;\nv5 := 7;");
+			expect(last.failed).toBeUndefined();
+			expect(last.text).toContain("Written anew: every line it had is still in it.");
+			await undoChanges();
+			flush();
+			expect(now().split("\r\n")).toEqual([...theirs.split("\n"), ""]);
 			keepChanges();
 			flush();
 			setState((s) => { s.workspace = { ...makeWorkspace({ root }), readOnly: true, folders: [{ path: root, name: "ws-tools", primary: true, readOnly: true }] } as any; });
@@ -3500,6 +3523,8 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect(now("src/One.ssl")).toBe("x := 1;\ny := 2;\n");
 			expect((await runEditorTool({ name: "read", args: { path: "src/One.ssl", from: 50 } })).text).toBe("src/One.ssl has 3 lines.");
 			expect((await runEditorTool({ name: "read", args: { path: "src/Long.json" } })).text.length).toBeLessThan(100_000);
+			// One line, and not shown to its end: that is not a file it has read.
+			expect((await runEditorTool({ name: "create", args: { path: "src/Long.json", text: "{}" } })).text).toContain("read the whole of it first");
 			// A line of `=` in the passage is text like any other.
 			await edit("U.md", "Title\n=====\n\nold words", "Title\n=====\n\nnew words");
 			expect(now("U.md")).toBe("Title  \n=====\n\nnew words\n");

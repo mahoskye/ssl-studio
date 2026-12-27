@@ -39,6 +39,7 @@ export const [changes, setChanges] = createStore({ list: [] as AgentChange[] });
 const made = new Map<string, string>();
 onWorkspaceFullReset(() => {
 	made.clear();
+	readSoFar.clear();
 	takenBack.clear();
 	setChanges((s) => void (s.list = []));
 });
@@ -311,7 +312,37 @@ let hand = theirLines();
  */
 export function newTurn() {
 	hand = theirLines();
+	readSoFar.clear();
 	for (const [path, { binary, model }] of documents) if (!binary && !model.isDisposed()) hand.left(path, model.getValue());
+}
+/** Which lines of a file the agent has read, and of which text: one it knows the whole of it may write anew (ADR 0107). */
+const readSoFar = new Map<string, { text: string; lines: Set<number> }>();
+const LOST_SHOWN = 12;
+const linesIn = (text: string) => plain(text).replace(/\n$/, "").split("\n").length;
+function hasRead(path: string, text: string, from: number, until: number) {
+	const had = readSoFar.get(path);
+	const now = had?.text === plain(text) ? had : { text: plain(text), lines: new Set<number>() };
+	for (let line = from; line < until; line++) now.lines.add(line);
+	readSoFar.set(path, now);
+}
+/** Which lines of a text written anew are nowhere in the new one: one that only moved is not lost. */
+function lostSaid(before: string, after: string): string {
+	const left = new Map<string, number>();
+	for (const line of plain(after).split("\n")) left.set(line.trim(), (left.get(line.trim()) ?? 0) + 1);
+	const lost = plain(before).split("\n").map((line) => line.trim()).filter((line) => {
+		const had = left.get(line) ?? 0;
+		left.set(line, had - 1);
+		return line && had < 1;
+	});
+	if (!lost.length) return "Written anew: every line it had is still in it.";
+	return `Written anew. ${lost.length} ${lost.length === 1 ? "line" : "lines"} it had ${lost.length === 1 ? "is" : "are"} not in it any more:\n${lost.slice(0, LOST_SHOWN).map((line) => `- ${line.slice(0, 160)}`).join("\n")}${lost.length > LOST_SHOWN ? `\n- and ${lost.length - LOST_SHOWN} more` : ""}\nIf one of them should have stayed, put it back with edit.`;
+}
+/** The first line of the text that the agent has not read, or null where it has read them all. */
+function unread(path: string, text: string): number | null {
+	const known = readSoFar.get(path);
+	if (known?.text !== plain(text)) return 1;
+	for (let line = 1; line <= linesIn(text); line++) if (!known.lines.has(line)) return line;
+	return null;
 }
 /** Why a file that the person took away or renamed in this turn is not to be had by its old name. */
 const goneSaid = (path: string, rel: string) => {
@@ -365,11 +396,17 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 			const draft = made.get(path) ?? snapshot(changes).list.find((c) => c.path === path && c.before === null)?.after;
 			const now = await textOf(path);
 			if (now !== null) hand.found(path, now);
-			if (draft === undefined || now === null || plain(now) !== plain(draft)) return failed(`${rel} is there already. Read it, and change it with edit.`);
+			const own = draft !== undefined && now !== null && plain(now) === plain(draft);
+			if (now === null) return failed(`${rel} is there already, and is not a text.`);
+			// Somebody else's: written anew only by who knows what stands in it.
+			const missing = own ? null : unread(path, now);
+			if (missing !== null) return failed(`${rel} is there already. To change a part of it, use edit. To write it anew, read the whole of it first: ${missing === 1 ? "you have not read it as it is now" : `you have not read line ${missing} and what follows`}.`);
 			if (plain(now) === text) return failed(`${rel} has that text already.`);
 			const theirs = hand.refusal(path, text);
 			if (theirs) return failed(theirs);
-			return changeTo(path, rel, now, now.includes("\r\n") ? text.replace(/\n/g, "\r\n") : text, wanted, null);
+			const anew = await changeTo(path, rel, now, now.includes("\r\n") ? text.replace(/\n/g, "\r\n") : text, wanted, ...(own ? ([null] as const) : []));
+			if (own || anew.failed) return anew;
+			return { text: `${anew.text}\n${lostSaid(now, (await textOf(path)) ?? text)}` };
 		}
 		const gone = goneSaid(path, rel);
 		if (gone) return failed(`${gone} It was not made again. If what was asked for cannot be done so, say that in your answer.`);
@@ -402,13 +439,17 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 		const out: string[] = [];
 		let used = 0;
 		let at = from;
+		// A line that was not shown to its end is the last one, and has not been read.
+		let cut = 0;
 		for (; at <= to && used < most; at++) {
 			const line = lines[at - 1]!;
 			const left = most - used;
+			if (line.length > left) cut = at;
 			out.push(`${at}\t${line.length > left ? `${line.slice(0, left)} (the rest of this line is not shown)` : line}`);
 			used += line.length + 8;
 		}
 		if (at <= to) out.push(`(lines ${at} to ${to} are not shown: read them with from ${at})`);
+		hasRead(path, text, from, cut || at);
 		editorStep(`Read ${short(rel)}${from > 1 || at <= lines.length ? `, lines ${from}-${at - 1}` : ""}`, "read");
 		const theirs = hand.said(path);
 		return { text: (out.join("\n") || "The file is empty.") + (theirs && `\n\n${theirs}`) };
@@ -432,8 +473,11 @@ async function changeTo(path: string, rel: string, now: string, next: string, wa
 	const problems = known ? known.had : (await findingsIn(path))?.map(problemKey);
 	// Stop may have come while the file was opened or looked at: nothing is changed after it.
 	if (!wanted()) return failed(STOPPED);
+	const knew = unread(path, now) === null;
 	const put = await putIn(path, next, now, problems);
 	if (!put) return failed(`${rel} could not be changed. Read it again.`);
+	// What it changed itself it knows as well.
+	if (knew) hasRead(path, put.after, 1, linesIn(put.after) + 1);
 	stepOn(rel, now, put.after);
 	hand.left(path, put.after);
 	// All that is wrong in a file the agent made is its own: nothing of it was there before.
