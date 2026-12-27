@@ -1008,6 +1008,12 @@ export function nodeAtLine(text: string, plan: Plan, line: number): string | nul
 	return null;
 }
 
+/** The arrow whose lines hold a line of the text. */
+export function edgeAtLine(text: string, line: number): { from: string; to: string } | null {
+	const at = scanPlanJson(text).edges.find((entry) => line >= entry.startLine && line <= entry.endLine);
+	return at ? { from: at.from, to: at.to } : null;
+}
+
 /** Where a finding points in the text. */
 export function findingLine(text: string, plan: Plan, finding: Finding): number {
 	const scanned = scanPlanJson(text);

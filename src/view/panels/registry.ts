@@ -19,6 +19,15 @@ export const isPlanChartActive = (): boolean => {
 	return Boolean(doc && !doc.binary);
 };
 
+/**
+ * Whether the palette comes by itself for the chart in front. Not for one that is only looked at, as after one click
+ * in a list: the palette took the place of the list that was clicked in, the Explorer's files or what a search found.
+ */
+export const paletteOpensHere = (): boolean => {
+	const group = state.groups[state.activeGroup];
+	return isPlanChartActive() && !(group?.active && group.preview === group.active);
+};
+
 export type Side = "left" | "right";
 export const PANELS: { id: PanelId; icon: string; title: string; home: Side; when?: () => boolean; needs?: string }[] = [
 	// Every icon is a named Codicon from ICON (checked against Monaco's codiconsLibrary.js).

@@ -3004,8 +3004,8 @@ let lookedAt: string | null = null;
 /**
  * Whether a file is coming to the front only to be looked at. Such a file leaves the keyboard where it is, on the
  * row that was clicked, so that the keys that follow (Delete, F2, copy, the arrows) are still the list's. (A look
- * that goes to a place in the file, as a search result's does, still puts the keyboard at that place.) So does a file
- * that is opened quietly: the agent makes one while the next question is being typed.
+ * that goes to a place in the file puts the keyboard at that place, unless it says `preserveFocus`, as a search
+ * result's does.) So does a file that is opened quietly: the agent makes one while the next question is being typed.
  */
 export const openedForALook = (path: string) => lookedAt === path;
 

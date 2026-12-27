@@ -27,7 +27,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { showPanel } from "../panels/registry";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { docs, isMarkdown } from "../project";
-import { activePath, applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, mention, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, setFolderReadOnly, setPlanMode, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { activePath, applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, mention, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, revealSignal, setFolderReadOnly, setPlanMode, setState, state, takeReveal, workspaceKey, workspaceResetEpoch } from "../state";
 import { PlanTextView } from "./PlanTextView";
 import {
 	alignPlanNodes,
@@ -108,6 +108,7 @@ import {
 	hasManualLayout,
 	insertOnEdge,
 	isPlanPath,
+	edgeAtLine,
 	nodeAtLine,
 	nodeDocsOf,
 	nodeLines,
@@ -757,6 +758,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!model) return;
 		const sub = model.onDidChangeContent(() => setTextSignal(model.getValue()));
 		recheckPlan(model.uri.toString());
+		goToPlace();
+		const stopReveal = revealSignal.listen((path) => path === props.path && goToPlace());
 		const look = openedForALook(props.path);
 		const keepExternalFocus = shouldPreserveExternalFocusOnMount(canvas?.closest(".group") ?? canvas, document.activeElement, document.body);
 		if (!look && !keepExternalFocus) {
@@ -766,7 +769,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				if (!typingElsewhere() && !document.querySelector(".overlay")) canvas?.focus();
 			});
 		}
-		return () => sub.dispose();
+		return () => {
+			stopReveal();
+			sub.dispose();
+		};
 	});
 
 	// Re-run ELK only when chart topology, text, labels, groups, suggestions, or direction change — NOT on manual drag offsets.
@@ -1151,6 +1157,20 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const box = layout()?.boxes.find((b) => b.node && b.id === id);
 		if (box && canvas) setView((v) => centredOn(v, { x: box.x + box.width / 2, y: box.y + box.height / 2 }, canvas.getBoundingClientRect()));
 		refocus();
+	};
+
+	/** Goes to the place in the file that was asked for, as by a search result: the step or the arrow it is in. */
+	const goToPlace = () => {
+		if (state.activeGroup !== props.group) return;
+		const place = takeReveal(props.path);
+		if (!place) return;
+		const id = untrack(() => (plan() ? nodeAtLine(text(), plan()!, place.line) : null));
+		asLeft = false;
+		moveCursor(place.line);
+		setSelectedIds(id ? new Set([id]) : new Set<string>());
+		setEdge(id ? null : edgeAtLine(untrack(text), place.line));
+		if (id && untrack(isTextMode)) peekNode(id, { pan: true });
+		if (!place.preserveFocus) refocus();
 	};
 
 	/** Switch from Text view to Chart view centered on a step (or the current selection). */

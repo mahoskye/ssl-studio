@@ -35,12 +35,16 @@ export function rowPick<T>(rows: () => readonly string[]): RowPick<T> {
 			createEffect(
 				() => [key(), item()] as const,
 				([at, now]) => {
-					// A row that was gone and is there again is not one of those chosen: they were chosen for something else.
-					const back = !there.has(at) && untrack(picked).has(at);
 					there.set(at, now);
-					if (back) setPicked((all) => new Set([...all].filter((one) => one !== at)));
-					// A row that was read again is there before this one goes.
-					return () => void (there.get(at) === now && there.delete(at));
+					return () => {
+						if (there.get(at) !== now) return;
+						there.delete(at);
+						// Read again, as after a file was written, every row goes and one of its key comes in its place, before or after
+						// it: only then is it known which are gone. One that comes back later was chosen for something else.
+						queueMicrotask(() => {
+							if (!there.has(at) && untrack(picked).has(at)) setPicked((all) => new Set([...all].filter((one) => one !== at)));
+						});
+					};
 				},
 			),
 		has: (key) => picked().size > 1 && picked().has(key),

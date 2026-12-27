@@ -250,6 +250,7 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Branch, large text | One letter | The name keeps room for eight; the buttons go to a line below. |
 
 ---
+| `2026-12-27` | Files chosen | Let go by a save | Stay chosen while the list is read again; one that was gone and is back is not chosen. |
 
 ## 6. Verification & Traceability
 

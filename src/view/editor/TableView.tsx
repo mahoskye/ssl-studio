@@ -5383,7 +5383,7 @@ export function TableView(props: { path: string; group?: number }) {
 				if (!td) return false;
 				td.scrollIntoView({ block: "center", inline: "nearest" });
 				nudgeCellOutFromHeader(td);
-				td.focus();
+				if (!r.preserveFocus) td.focus();
 				return true;
 			};
 			const latestEntryIdx = visEntryIdxForRow(matchedRow);

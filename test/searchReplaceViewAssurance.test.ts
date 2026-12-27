@@ -7,7 +7,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "b
 import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createEffect, createRoot, createSignal, flush, snapshot } from "solid-js";
+import { createEffect, createRoot, createSignal, flush, snapshot, untrack } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { createMultiRootFileFilter } from "../src/shared/fileGlob";
 import { flattenBarEntries, MENU_BAR, menuForLetter } from "../src/shared/menuBar";
@@ -2612,6 +2612,120 @@ describe("Cycle 3 Adversarial QA View Ratchets [REQ-03][REQ-06][REQ-15][REQ-16][
 		expect(searchSrc).not.toContain('"Replace All (Ctrl+Alt+Enter)"');
 		expect(searchSrc).toContain("replaceAllShortcutLabel(");
 	});
+
+	/** The panel as it is drawn: the things with these properties. */
+	const drawnWith = (tree: unknown, fits: (props: any) => boolean) => {
+		const found: any[] = [];
+		const look = (one: any) => {
+			if (Array.isArray(one)) return one.forEach(look);
+			if (typeof one === "function" && !one.length) return look(untrack(one));
+			if (!one || typeof one !== "object" || !one.props) return;
+			if (one.type?.name === "For") return (one.props.each ?? []).forEach((item: unknown) => look(one.props.children(one.props.keyed ? () => item : item, () => 0)));
+			if (["FileGroupView", "FilePlaces", "HitRow"].includes(one.type?.name)) return look(one.type(one.props));
+			if (fits(one.props)) found.push(one.props);
+			look("fallback" in one.props && !one.props.when ? one.props.fallback : one.props.children);
+		};
+		look(tree);
+		return found;
+	};
+	/** Runs with the panel in place, and with every search that was made. */
+	const withPanel = (run: (tree: () => unknown, asked: string[]) => Promise<void>, found: { hits: unknown[]; marks: object; text: string } = { hits: [], marks: {}, text: "" }) => {
+		const asked: string[] = [];
+		return withMockBackendWs(
+			(method, args) => {
+				if (method === "searchScan") return (asked.push(String(args[0])), { hits: found.hits, truncated: false, timedOut: false, marks: found.marks });
+				if (method === "read") return { path: String(args[0]), text: found.text, mtime: 1 };
+				return method === "files" ? found.hits.map((hit: any) => hit.path) : null;
+			},
+			async () => {
+				resetSearchState();
+				setState((s) => void (s.workspace = { id: "/ws/app", root: "/ws/app", name: "app", folders: [{ path: "/ws/app", name: "app", primary: true }] }));
+				flush();
+				(globalThis as any).__sslCaptureJsx = true;
+				let dispose!: () => void;
+				/** Drawn again: what is found is kept outside the panel, and is in it as soon as it is drawn. */
+				const draw = () => {
+					dispose?.();
+					let tree: unknown;
+					createRoot((d) => ((dispose = d), (tree = (Search as any)({ initialInputEl: makeFakeInput(untrack(() => searchExtras.peekSearchStateForTest().typed)) }))));
+					flush();
+					return tree;
+				};
+				try {
+					await run(draw, asked);
+				} finally {
+					delete (globalThis as any).__sslCaptureJsx;
+					dispose();
+					resetSearchState();
+				}
+			},
+		);
+	};
+	test("one click on a hit shows it and leaves the keyboard in the list, where Delete takes the hit off; a double click goes into the file", async () => {
+		const { takeReveal } = await import("../src/view/state");
+		const text = "x\nneedle := 1;\n";
+		const path = "/ws/app/a.ssl";
+		await withPanel(
+			async (draw) => {
+				draw();
+				focusSearch("needle");
+				flush();
+				await Bun.sleep(40);
+				flush();
+				const [hit] = drawnWith(draw(), (props) => props.label === "needle := 1;");
+				hit.onActivate();
+				await Bun.sleep(30);
+				flush();
+				expect(takeReveal(path)).toMatchObject({ line: 2, column: 1, endColumn: 7, preserveFocus: true });
+				hit.onKeep();
+				await Bun.sleep(30);
+				flush();
+				expect(takeReveal(path)).toMatchObject({ line: 2, preserveFocus: false });
+			},
+			{ hits: [{ path, line: 2, column: 1, text: "needle := 1;", length: 6 }], marks: { [path]: textMark(text) }, text },
+		);
+		// The three that show a file ask for it: code, a document, a table.
+		for (const file of ["EditorGroup", "MarkdownLiveEditor", "TableView"]) expect(readSrc(`src/view/editor/${file}.tsx`)).toMatch(/!r\.preserveFocus/);
+	});
+	test("ArrowUp goes back one search after the other, also when each has been run in between, and the replacement has its own way back", async () => {
+		storage.clear();
+		const { boxHistory } = await import("../src/view/panels/boxHistory");
+		await withPanel(async (draw, asked) => {
+			const tree = draw();
+			/** A box, and a key pressed in it: what it holds afterwards. */
+			const box = (fits: (props: any) => boolean) => {
+				const [props] = drawnWith(tree, fits);
+				const el: any = { value: "", selectionStart: 0, selectionEnd: 0 };
+				const on = (extra: object) => ({ currentTarget: el, preventDefault() {}, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...extra });
+				return {
+					type: async (text: string) => ((el.value = text), props.onInput(on({})), flush(), await Bun.sleep(400)),
+					leave: () => (props.onBlur(on({})), flush()),
+					key: async (key: string) => (props.onKeyDown(on({ key })), flush(), await Bun.sleep(150), el.value),
+				};
+			};
+			const search = box((props) => props.id === "search-input");
+			for (const text of ["first", "second", "third"]) (await search.type(text), search.leave());
+			// The search that is there is no step back, and the one that is shown and run is where the next step begins.
+			expect([await search.key("ArrowUp"), await search.key("ArrowUp")]).toEqual(["second", "first"]);
+			expect(asked.slice(-2)).toEqual(["second", "first"]);
+			expect([await search.key("ArrowDown"), await search.key("ArrowDown")]).toEqual(["second", "third"]);
+			// Something typed is a new beginning.
+			await search.key("ArrowUp");
+			await search.type("secondly");
+			expect([await search.key("ArrowUp"), await search.key("ArrowUp"), await search.key("ArrowUp")]).toEqual(["third", "second", "first"]);
+			// One that has stood for a while is kept, though the box was not left: another typed over it was the end of it.
+			await search.type("fourth");
+			await Bun.sleep(2000);
+			await search.type("fifth");
+			expect(await search.key("ArrowUp")).toBe("fourth");
+
+			const replace = box((props) => "data-replace-input" in props);
+			for (const text of ["Germ", "Organism", ""]) (await replace.type(text), replace.leave());
+			expect([await replace.key("ArrowUp"), await replace.key("ArrowUp"), await replace.key("ArrowDown"), await replace.key("ArrowDown")]).toEqual(["Organism", "Germ", "Organism", ""]);
+		});
+		// Kept for the next time the app is opened.
+		expect(boxHistory("search.replacements").older("")).toBe("Organism");
+	}, 15_000);
 
 	test("C3-P2-D1 [REQ-18][STATE-05][STATE-08] in-flight Search run() prunes hits & marks from a secondary folder removed before searchScan resolves", async () => {
 		const fileA = "/ws/app/keep.ssl";

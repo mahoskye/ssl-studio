@@ -313,6 +313,8 @@ Append-only log of changes from the initial living spec.
 | `2026-12-26` | Replace all asks | All that was found | The number is what is really replaced, with how many “Safe docs” leaves. |
 
 ---
+| `2026-12-27` | Click on a hit | Went into the file | One click shows the hit and stays in the list; a double click or Enter goes into the file. |
+| `2026-12-27` | Earlier searches | Began anew each time | `Up` and `Down` step through them one by one; the replacement has its own, both are kept. |
 
 ## 6. Verification & Traceability
 

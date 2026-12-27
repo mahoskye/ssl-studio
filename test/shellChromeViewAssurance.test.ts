@@ -370,7 +370,7 @@ const { commands, defaultKeysForPlatform, installKeys, keysFor, keysShownFor, mo
 const { effectiveKeys } = await import("../src/view/keys");
 const { activeLiveEditor, registerLiveEditor } = await import("../src/view/editor/liveBridge");
 const { markdownKeysLabel } = await import("../src/view/editor/editorKeys");
-const { getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, layoutResets, loadOutlineMemory, narrowHosted, outlineOpensHere, panelOn, PANELS, railPanels, resetOutlineActive, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setTight, sideOf, toggleSide } = await import("../src/view/panels/registry");
+const { getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, layoutResets, paletteOpensHere, loadOutlineMemory, narrowHosted, outlineOpensHere, panelOn, PANELS, railPanels, resetOutlineActive, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setTight, sideOf, toggleSide } = await import("../src/view/panels/registry");
 const { canGo, goAlong, noteCursor, parseViewKey, resetNavigationTrail, useNavigation } = await import("../src/view/navigation");
 const { graphFocusId, registerGraphBridge, setGraphFocusId, setGraphHas } = await import("../src/view/graph/graphBridge");
 const { anyMenuOpen, Modal, modalKey, ROW_MENU_MODAL_KEYS, setFocusFallback, setPaletteKeys } = await import("../src/view/modal");
@@ -2766,6 +2766,26 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 		resetOutlineActive();
 		expect(outlineOpensHere()).toBe(false);
 		for (const name of ["Lots.ssl", "Note.md", "data.json"]) documents.delete(canonical(`/ws/alone/${name}`));
+		setState((s) => { s.workspace = was.workspace; s.groups = was.groups; s.activeGroup = was.activeGroup; s.centerView = was.centerView; });
+		flush();
+	});
+
+	test("[REQ-03] a chart that is only looked at leaves the list it was clicked in where it is; opened to stay it brings its palette", () => {
+		const was = snapshot(state);
+		const path = canonical("/ws/look/docs/way.plan.json");
+		documents.set(path, { path, model: { getLanguageId: () => "json", isDisposed: () => false, getValue: () => "{}" } } as any);
+		const shown = (preview: string | null) => {
+			setState((s) => { s.groups = [{ tabs: [path], active: path, preview } as any]; s.activeGroup = 0; s.centerView = "editors"; });
+			flush();
+			return [isPanelAvailable("palette"), paletteOpensHere()];
+		};
+		setState((s) => { s.workspace = { root: "/ws/look", name: "look" } as any; });
+		flush();
+		expect([shown(path), shown(null)]).toEqual([[true, false], [true, true]]);
+		// Another tab of the group that is only looked at says nothing of the one in front.
+		expect(shown(canonical("/ws/look/other.ssl"))).toEqual([true, true]);
+		expect(readSrc("src/view/App.tsx")).toContain("const inPlan = paletteOpensHere();");
+		documents.delete(path);
 		setState((s) => { s.workspace = was.workspace; s.groups = was.groups; s.activeGroup = was.activeGroup; s.centerView = was.centerView; });
 		flush();
 	});

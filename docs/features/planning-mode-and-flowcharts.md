@@ -165,6 +165,8 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | Click on a step | Moved the chart | The chart stays under the pointer. A step opened for writing is brought into sight. |
 
 ---
+| `2026-12-27` | Palette of a chart | Came with each look | Comes when a chart is opened to stay; one click in a list leaves the list where it is. |
+| `2026-12-27` | Hit in a plan | Chart at its start | The chart shows the step or the arrow the search result is in, and selects it. |
 
 ## 6. Verification & Traceability
 

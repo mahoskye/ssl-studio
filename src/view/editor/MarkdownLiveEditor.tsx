@@ -1493,7 +1493,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		if (state.activeGroup !== props.group) return;
 		const r = takeReveal(props.path);
 		if (!r) return;
-		jumpToLine(r.line, r.column ?? 1, r.endLine, r.endColumn);
+		scrollToLine(r.line, !isRead() && !r.preserveFocus, r.column ?? 1, r.endLine, r.endColumn);
 	};
 
 	const makeHandle = (view: EditorView): LiveEditorHandle => ({

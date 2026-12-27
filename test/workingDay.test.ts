@@ -299,7 +299,36 @@ describe("several rows chosen together", () => {
 		expect(pastedFromOutside(renamed, [file("/w/a")])).toHaveLength(1);
 		expect(pastedFromOutside(gone, [file("/w/b"), file("/x/c")])).toHaveLength(2);
 	});
-	test("a row that went and came back is not chosen any more, and after Escape Ctrl begins anew", () => {
+	test("a list that is read again keeps what is chosen, and what is done with it has the rows as they are now", async () => {
+		// As Source control's list, after anybody has written a file: every row is made anew, of a new thing with the same key.
+		const read = (paths: readonly string[], round: number) => paths.map((path) => ({ path, round }));
+		const { pick, setRows, dispose } = createRoot((dispose) => {
+			const [shown, setRows] = createSignal(read(rows, 0));
+			const pick = rowPick<{ path: string; round: number }>(() => shown().map((row) => row.path));
+			createEffect(mapArray(shown, (row) => pick.drawn(() => row.path, () => row)), () => {});
+			return { pick, setRows, dispose };
+		});
+		flush();
+		pick.click("a", click());
+		pick.click("c", click({ ctrlKey: true }));
+		for (let round = 1; round < 4; round++) {
+			flush();
+			await Promise.resolve();
+			setRows(read(round === 2 ? ["new", ...rows] : rows, round));
+			flush();
+			await Promise.resolve();
+			flush();
+			expect(pick.with("a", { path: "a", round })).toEqual([{ path: "a", round }, { path: "c", round }]);
+		}
+		// One that was put away is not chosen any more, and the other alone is no choice of several.
+		setRows(read(["a", "b"], 4));
+		flush();
+		await Promise.resolve();
+		flush();
+		expect([pick.has("a"), pick.any()]).toEqual([false, true]);
+		dispose();
+	});
+	test("a row that went and came back is not chosen any more, and after Escape Ctrl begins anew", async () => {
 		const { pick, setRows, dispose } = createRoot((dispose) => {
 			const [shown, setRows] = createSignal<readonly string[]>(rows);
 			const pick = rowPick<string>(shown);
@@ -313,6 +342,7 @@ describe("several rows chosen together", () => {
 		flush();
 		setRows(["c", "d"]);
 		flush();
+		await Promise.resolve();
 		setRows(rows);
 		flush();
 		expect(pick.with("a", "a")).toEqual(["a"]);
