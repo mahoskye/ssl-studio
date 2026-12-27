@@ -783,9 +783,12 @@ const moveLinesOr = (down: boolean, plain: Command): Command => (view) => {
 	const insert = down ? `${behind ? "\n" : "\n\n"}${words}` : `${words}\n`;
 	const at = down ? (behind ?? after!).to : box.from;
 	const goes = down ? at - (last.to + 1) + (behind ? 1 : 2) : at - first.from;
+	const changes = state.changes([down ? { from: first.from, to: last.to + 1 } : { from: first.from - 1, to: last.to }, { from: at, insert }]);
+	// Lines that were chosen with their last break have none behind them at the end of the document.
+	const there = (place: number) => Math.min(place + goes, changes.newLength);
 	view.dispatch({
-		changes: [down ? { from: first.from, to: last.to + 1 } : { from: first.from - 1, to: last.to }, { from: at, insert }],
-		selection: EditorSelection.range(main.anchor + goes, main.head + goes),
+		changes,
+		selection: EditorSelection.range(there(main.anchor), there(main.head)),
 		scrollIntoView: true,
 		userEvent: "move.line",
 	});

@@ -7539,6 +7539,28 @@ export const breaks: readonly Break[] = [
 		test: "test/markdownLiveViewAssurance.test.ts",
 		name: "where several cursors choose words in a table or a callout, it is shown as text, and just the words are chosen",
 	},
+	{
+		task: "write",
+		what: "Bold on a word in a cell writes a column more",
+		spec: "markdown-live-preview-and-inspector",
+		id: "REQ-08",
+		file: "src/shared/markdownWords.ts",
+		find: "if (start >= end) return;",
+		replace: "if (start === end) return;",
+		test: "test/markdownEdit.test.ts",
+		name: "a word that is chosen in a table, a list or a quote gets marks where it stands, and nothing else is written",
+	},
+	{
+		task: "write",
+		what: "A line chosen with its line break is not moved past a table that ends the document",
+		spec: "markdown-live-preview-and-inspector",
+		id: "REQ-08",
+		file: "src/view/editor/cmKeymap.ts",
+		find: "Math.min(place + goes, changes.newLength)",
+		replace: "place + goes",
+		test: "test/markdownLiveViewAssurance.test.ts",
+		name: "more cursors and lines that are moved go past a drawn table or callout, not into it",
+	},
 ];
 
 /** A file's text with the break in it. */

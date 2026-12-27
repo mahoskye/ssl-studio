@@ -68,6 +68,19 @@ describe("bold and its like over more than one run of words", () => {
 		const once = apply(text, toggleInlineWrap(text, from, to, marker));
 		return [once.text, apply(once.text, toggleInlineWrap(once.text, ...once.sel, marker)).text, once.text.slice(...once.sel)];
 	};
+	test("a word that is chosen in a table, a list or a quote gets marks where it stands, and nothing else is written", () => {
+		const doc = "one two\n\n| Lot | Day | X |\n| --- | --- | --- |\n| ab | cd | ef |\n\n- first item\n\n> [!note] Title\n> said here\n\n[^1]: a note";
+		for (const word of ["two", "Lot", "Day", "X", "ab", "cd", "ef", "first", "item", "said", "here", "note", "b", "c"]) {
+			const at = word === "note" ? doc.lastIndexOf(word) : doc.search(new RegExp(word.length > 1 || word === "X" ? `\\b${word}\\b` : word === "b" ? "b \\|" : "cd"));
+			for (const marker of ["**", "`"]) {
+				const { changeFrom, changeTo, insert, selFrom, selTo } = toggleInlineWrap(doc, at, at + word.length, marker);
+				const now = doc.slice(0, changeFrom) + insert + doc.slice(changeTo);
+				expect(now).toBe(`${doc.slice(0, at)}${marker}${word}${marker}${doc.slice(at + word.length)}`);
+				expect(now.slice(selFrom, selTo)).toBe(word);
+			}
+		}
+	});
+
 	test("each paragraph, item, heading and cell that is chosen gets marks of its own, and loses them again", () => {
 		const doc = [
 			"---", "title: x", "---", "one", "two", "", "- item", "- [ ] task", "", "> [!note] When", "> text", "", "## Head", "---", "",

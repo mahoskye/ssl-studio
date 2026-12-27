@@ -31,7 +31,8 @@ export function wordRuns(text: string, from: number, to: number): [number, numbe
 			[start, end] = [Math.max(start, from), Math.min(end, to)];
 			while (start < end && /\s/.test(text[start]!)) start++;
 			while (end > start && /\s/.test(text[end - 1]!)) end--;
-			if (start === end) return;
+			// Another cell of the line, or what stands before the choice, has no part in it.
+			if (start >= end) return;
 			if (goesOn && runs.length) runs[runs.length - 1]![1] = end;
 			else runs.push([start, end]);
 		};

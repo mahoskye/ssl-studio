@@ -5998,6 +5998,11 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		run(end, "editor.action.moveLinesDownAction");
 		expect([end.text(), end.cards(), end.view.state.selection.main.toJSON()]).toEqual([`${TABLE}\n\none\ntwo`, 1, { anchor: TABLE.length + 2, head: TABLE.length + 7 }]);
 		expect([undo(end.view), end.text()]).toEqual([true, `one\ntwo\n${TABLE}`]);
+		// Chosen with its line break, a line has none behind it at the end.
+		end.view.dispatch({ selection: { anchor: 4, head: 8 } });
+		run(end, "editor.action.moveLinesDownAction");
+		const [now, { from, to }] = [end.text(), end.view.state.selection.main];
+		expect([now, now.slice(from, to)]).toEqual([`one\n${TABLE}\n\ntwo`, "two"]);
 	});
 
 	test("what is chosen in the text takes a table or a callout whole, and it looks chosen", async () => {
