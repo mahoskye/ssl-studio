@@ -24,7 +24,7 @@ import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, hi
 import { baseName, dirName, isInside, joinPath } from "../../shared/paths";
 import { symbols } from "./Objects";
 import { SeverityMark, SEVERITY } from "./Problems";
-import { focusRowsBelow, focusRowsOrPanelFallback, handleTablistKeyDown, IconButton, Row, Rows, type Point } from "./Rows";
+import { focusRowsBelow, focusRowsOrPanelFallback, handleTablistKeyDown, IconButton, ReadOnlyLine, Row, Rows, type Point } from "./Rows";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
 import { Menu } from "../Menu";
 import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
@@ -1883,10 +1883,7 @@ export function Health() {
 				</Menu>
 			</div>
 			<Show when={isPrimaryReadOnly()}>
-				<div class="panel-ro-banner" role="status">
-					<Icon name="lock" />
-					<span>Primary folder is read-only — audits remain live; quick fixes and doc repairs are disabled.</span>
-				</div>
+				<ReadOnlyLine what="folder" off="The checks go on. Quick fixes and repairs of documents are off." />
 			</Show>
 
 			{/* Top-level scope split: active document vs workspace-wide project governance */}

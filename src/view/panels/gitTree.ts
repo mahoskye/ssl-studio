@@ -4,6 +4,7 @@
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { GIT_ACTIONS, type GitFile } from "../../shared/gitStatus";
 import { draftCommitMessage, type StagedChangeLike } from "../../shared/markdownDiff";
+import { byName } from "../../shared/nameOrder";
 import { baseName, dirName, isInside, relativeTo, resolvePath } from "../../shared/paths";
 
 export type GitTreeFile = {
@@ -80,13 +81,13 @@ export function buildGitFileTree(entries: readonly GitTreeFile[], section: strin
 			cur = only;
 		}
 		const folderChildren = [...cur.dirs.values()]
-			.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }))
+			.sort((a, b) => byName(a.name, b.name))
 			.map(finalizeDir);
 		const fileChildren: Extract<GitTreeNode, { kind: "file" }>[] = [...cur.files]
 			.sort((a, b) => {
 				const na = normRel(a.relPath).split("/").pop() ?? a.relPath;
 				const nb = normRel(b.relPath).split("/").pop() ?? b.relPath;
-				return na.localeCompare(nb, undefined, { sensitivity: "base" });
+				return byName(na, nb);
 			})
 			.map((entry) => ({
 				kind: "file",
@@ -109,13 +110,13 @@ export function buildGitFileTree(entries: readonly GitTreeFile[], section: strin
 	};
 
 	const topFolders = [...root.dirs.values()]
-		.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }))
+		.sort((a, b) => byName(a.name, b.name))
 		.map(finalizeDir);
 	const topFiles: Extract<GitTreeNode, { kind: "file" }>[] = [...root.files]
 		.sort((a, b) => {
 			const na = normRel(a.relPath).split("/").pop() ?? a.relPath;
 			const nb = normRel(b.relPath).split("/").pop() ?? b.relPath;
-			return na.localeCompare(nb, undefined, { sensitivity: "base" });
+			return byName(na, nb);
 		})
 		.map((entry) => ({
 			kind: "file",

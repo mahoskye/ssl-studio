@@ -8,7 +8,6 @@ import { alongWithTheBox } from "./cmFollowBoxes";
 import { history } from "@codemirror/commands";
 import { foldAll as cmFoldAll, foldEffect, foldedRanges, unfoldAll as cmUnfoldAll } from "@codemirror/language";
 import { closeSearchPanel, openSearchPanel, searchPanelOpen } from "@codemirror/search";
-import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { Annotation, Compartment, EditorSelection, EditorState, RangeSetBuilder, StateEffect, StateField, Transaction, type Extension } from "@codemirror/state";
 import { Decoration, type DecorationSet, drawSelection, dropCursor, EditorView, highlightSpecialChars } from "@codemirror/view";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
@@ -19,7 +18,7 @@ import { linkLeads, withLinkFile } from "../../shared/docLinks";
 import { fenceAtLine, fenceFormatTarget } from "../../shared/fencedFormat";
 import { frontMatter, frontMatterInnerSpan, one } from "../../shared/frontMatter";
 import { tagSearchPattern } from "../../shared/tags";
-import { buildCalloutBlock, documentHeadings, findHeadingLine, withImageWidth, undoneTo, writeUndoStep, type UndoStep } from "../../shared/markdownEdit";
+import { buildCalloutBlock, documentHeadings, findHeadingLine, withImageWidth, roomFor, writeUndoStep, type UndoStep } from "../../shared/markdownEdit";
 import type { TableAlign } from "../../shared/markdownTables";
 import { docByName, namedLink } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
@@ -105,7 +104,7 @@ import {
 } from "./cmLivePlugin";
 import { applyMarkdownFormatToTextarea, focusLiveWidgetAt, guardRenderedLinks, inSight, intoSight, pressBecomes, undoChangeOf, type MermaidLightboxInfo } from "./cmLiveShared";
 import { copyMermaidAsPng, mermaidFit, mermaidLivePreviewTheme, renderMermaidSvgForExport } from "./cmMermaid";
-import { cmMarkdownHighlight, cmStudioTheme } from "./cmTheme";
+import { cmMarkdown, cmMarkdownHighlight, cmStudioTheme } from "./cmTheme";
 import { buildFootnoteHoverPreview, buildHoverPreview, type HoverPreviewData } from "./hoverPreview";
 import { hydrateImagesInElement, rehydrateImages } from "./imageResolve";
 import { formatCodeFence } from "./languages";
@@ -1367,7 +1366,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	};
 	const cursors = model && undoCursors(model);
 	/** The version of the text before there was room in it for a word to be composed. */
-	let beforeRoom = 0;
+	const room = model ? roomFor(model) : null;
 	const pushTransactionToModel = (tr: Transaction) => {
 		if (!model || !tr.docChanged || syncingFromModel || isReadOnlyFile()) return;
 		const startDoc = tr.startState.doc;
@@ -1384,11 +1383,11 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		});
 		if (!edits.length) return;
 		const givenUp = tr.isUserEvent("input.room.back");
-		if (tr.isUserEvent("input.room") && !givenUp) beforeRoom = model.getAlternativeVersionId();
+		if (tr.isUserEvent("input.room") && !givenUp) room!.isMade();
 		syncingFromCm = true;
 		try {
 			// Of a word that was given up there is no step: Ctrl+Z brought back the empty lines that were for it.
-			if (givenUp && undoneTo(model, beforeRoom)) resetSyncCoalesce();
+			if (givenUp && room!.giveUp()) resetSyncCoalesce();
 			else cursors!.around(tr, () => (lastStep = writeUndoStep(model!, lastStep, undoChangeOf(tr), edits, Date.now())));
 			setText(model.getValue());
 		} finally {
@@ -1637,7 +1636,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 									return model.getValue() !== before;
 								},
 								redo: () => {
-									if (isRead()) return false;
+									// Ctrl+Y brought the empty lines for a word that was given up.
+									if (isRead() || room!.isNext()) return false;
 									resetSyncCoalesce();
 									const before = model.getValue();
 									applyingHistory = "redo";
@@ -1656,7 +1656,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				dropCursor(),
 				highlightSpecialChars(),
 				EditorView.lineWrapping,
-				markdown({ base: markdownLanguage, addKeymap: false, pasteURLAsLink: false }),
+				cmMarkdown,
 				cmStudioTheme,
 				cmMarkdownHighlight,
 				rawEditBlockField,
@@ -1868,7 +1868,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		});
 
 		// Reflect external Monaco model edits (Undo/Redo, Revert, Status menu, Rename links, Search & Replace, Read-mode checkbox ticks) back into CM6.
-		const modelSub = model?.onDidChangeContent(() => {
+		const modelSub = model?.onDidChangeContent((e) => {
+			if (!e.isUndoing && !e.isRedoing) room!.written();
 			if (syncingFromCm || !cmView) return;
 			resetSyncCoalesce();
 			const next = model.getValue().replace(/\r\n/g, "\n");

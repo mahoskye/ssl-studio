@@ -76,7 +76,7 @@ and crash recovery.
 | `REQ-11` | Nav trail & mouse | ADR 0020, 0032 | 50-stop Back/Forward (`FAR=10`) across editors & center views (`Alt+Left/Right`, M4/5). |
 | `REQ-12` | Tabs & MRU walk | ADR 0020, 0032 | `CenterTabStrip` tabs, pins, preview reuse, `Ctrl+Tab` MRU, reopen; `Ctrl+W` closes what is in front. |
 | `REQ-13` | Shortcut routing | ADR 0010, 0034 | Routes IME/modal/chord/Markdown/Debug/Terminal/Editor/Shell keys; hints name only keys that work. |
-| `REQ-14` | Start & Welcome | ADR 0032 | `Start` & `.setup-bar` hide RO Primary writes; `Welcome` guards multi-root `Open now`. |
+| `REQ-14` | Start & Welcome | ADR 0032, 0102 | `Start` hides RO Primary writes; `Welcome` guards multi-root `Open now`; no strip over the editors. |
 | `REQ-15` | Quiet filter bar | ADR 0050 | `FilterBox` stays hidden behind funnel until invoked; `Down` jumps to rows below. |
 | `REQ-16` | Toasts & recovery | Confirmed | Toasts as VS Code has them, kept behind a bell; `RegionBoundary` isolates panes. |
 | `REQ-17` | Desktop hot-exit | ADR 0042 | The window opens as it was left, else `fitWindow`; `mayClose` flushes unsaved work silently. |
@@ -209,8 +209,9 @@ and crash recovery.
   tab, `-1` on others) with `ArrowLeft`/`ArrowRight`/`Home`/`End`/`Enter`/
   `Space` and scroll `.tab.active` into view on strip resize. `Start.tsx` hides
   Primary-write and nested-RO subfolder creation buttons (`setup-project`,
-  `new-ticket`, `new-plan`, `new-doc`) and `App.tsx` hides `.setup-bar` when
-  Primary is read-only. `Welcome.tsx` checks `(folders?.length ?? 1) <= 1` so
+  `new-ticket`, `new-plan`, `new-doc`) when Primary is read-only. Nothing stands
+  over the editors ([ADR 0102](../adr/0102-what-a-folder-lacks-is-offered-where-it-is-looked-for.md)).
+  `Welcome.tsx` checks `(folders?.length ?? 1) <= 1` so
   untitled multi-root workspaces never mislabel Primary as `"Open now"`.
   `recallLocalLayout` sanitizes field types when reading local layout fallback
   from `localStorage`.
@@ -359,6 +360,7 @@ and crash recovery.
 | `2026-12-27` | Accent, then Tab | Next cell was lost | On Windows an accent key waits for the next key. What the app handled writes nothing. |
 | `2026-12-27` | Accent, then Enter | Lost, and two lines | The accent is written, then Enter is told to the app once. |
 | `2026-12-27` | Ctrl+` | An accent key | With Ctrl it is the key in its place: it opens the terminal. |
+| `2026-12-27` | Strip over editors | Came back each time | What a folder lacks is offered where it is looked for (ADR 0102). |
 
 ---
 

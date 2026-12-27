@@ -39,6 +39,7 @@ import { aroundFocus, buildImpactPickTargets, callList, choices, computeImpactAn
 import { asksFirst, chosenKey, layoutGate, openedFoldedNote, openingFolds, openingSize, pictureSize, shownWords, sizeOf, unfoldQuestion, type Chosen, type PictureSize } from "./unfold";
 import { baseName, dirName, joinPath } from "../../shared/paths";
 import { submenuOrInline, type RowMenuEntry } from "../../shared/contextMenu";
+import { byName } from "../../shared/nameOrder";
 
 type Box = {
 	id: string;
@@ -658,7 +659,7 @@ export function GraphView() {
 			...base,
 			targetLabel: label,
 			governingDocs: [...govMap.values()],
-			testScripts: [...testScriptSet].sort((a, b) => a.localeCompare(b)),
+			testScripts: [...testScriptSet].sort(byName),
 			schemaTables: [],
 		};
 		setImpactReport(initialReport);
@@ -2069,7 +2070,7 @@ export function GraphView() {
 							const procs = g.nodes.filter((n) => n.path === s.path).length;
 							return { id: `${s.path}#`, label: rel(s.path), meta: `${procs}` };
 						})
-						.sort((a, b) => a.label.localeCompare(b.label));
+						.sort((a, b) => byName(a.label, b.label));
 				},
 				focusTarget: (id) => {
 					if (!id) return void setFilter((f) => (f.mode === "around" ? { ...f, mode: "all", focus: undefined } : f));

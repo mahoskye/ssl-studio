@@ -36,7 +36,7 @@ import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirro
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, SearchCursor, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
 import { alongWithTheBox, apartFromTheBox, besideTheCursor, boxesFollowed, boxesWhole, boxNotNibbled, boxOver, staysAsText, writesBeside } from "./cmFollowBoxes";
 import { fromOutside, inTheBoxField, inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
-import { cmFindPanel, openFind } from "./cmFindPanel";
+import { cmFindPanel, isForTheBar, openFind } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, ViewPlugin, type Command, type KeyBinding } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
@@ -238,9 +238,10 @@ export const boxKeys = ViewPlugin.define((view) => {
 		});
 	view.dom.addEventListener("focusin", tell);
 	document.addEventListener("selectionchange", chosenNow);
-	// A click into the find bar begins a search there as Ctrl+F does. The cross ends one, and takes no keyboard.
+	// A click into the find bar begins a search there as Ctrl+F does. The cross ends one, and takes no keyboard, nor does a
+	// press on what does nothing.
 	const toTheBar = (e: MouseEvent) => {
-		if (e.button === 0 && e.target instanceof Element && e.target.closest(".cm-search") && !e.target.closest(".table-find-close")) fromTheBox(view, () => true, true);
+		if (e.button === 0 && e.target instanceof Element && e.target.closest(".cm-search") && isForTheBar(e.target) && !e.target.closest(".table-find-close")) fromTheBox(view, () => true, true);
 	};
 	view.dom.addEventListener("mousedown", toTheBar, true);
 	view.dom.addEventListener("keydown", before, true);

@@ -495,7 +495,6 @@ function resetViewState() {
 		s.quickPick = null;
 		s.project = null;
 		s.info = null;
-		s.setupDismissed = false;
 		s.bottomMaximized = false;
 		s.leftView = "explorer";
 		s.rightView = "agent";
@@ -1498,7 +1497,7 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 		);
 	});
 
-	test("[REQ-14][STATE-01][STATE-02] B9/Q7 & D8: Welcome untitled multi-root guard, Start RO Primary creation filter, and App .setup-bar RO guard", () => {
+	test("[REQ-14][STATE-01][STATE-02] B9/Q7 & D8: Welcome untitled multi-root guard, Start RO Primary creation filter", () => {
 		const single = { root: "/ws/Primary", folders: [{ path: "/ws/Primary" }] };
 		const untitledMulti = { root: "/ws/Primary", folders: [{ path: "/ws/Primary" }, { path: "/ws/Lib" }] };
 		const savedMulti = { root: "/ws/Primary", workspaceFile: "/ws/team.ssl-workspace", folders: [{ path: "/ws/Primary" }, { path: "/ws/Lib" }] };
@@ -1524,10 +1523,10 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 		const rwConfigured = visibleStartWays({ configured: true, primaryReadOnly: false, availableIds: allIds }).map(([id]) => id);
 		expect(rwConfigured).not.toContain("setup-project");
 		expect(rwConfigured).toContain("new-ticket");
+	});
 
-		const appSrc = readSrc("src/view/App.tsx");
-		expect(appSrc).toMatch(/setupBarVisible\s*=\s*createMemo\([\s\S]*?isPrimaryReadOnly\(\)/);
-		expect(appSrc).toContain("<Show when={setupBarVisible() && !state.info?.selftest}>");
+	test("[REQ-14] nothing stands over the editors: a strip there offered to set the folder up with every opening of it", () => {
+		expect(readSrc("src/view/App.tsx")).toMatch(/<main class=\{\["center"[^\n]*>\s*(\{\/\*[^\n]*\*\/\}\s*)?<div class=\{\["editors"/);
 	});
 });
 

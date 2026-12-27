@@ -136,8 +136,6 @@ const [state, setStore] = createStore({
 	workspace: null as Workspace | null,
 	/** The open folder's project settings; null until a folder is open. */
 	project: null as Project | null,
-	/** The "set up project" offer was turned down for this folder. */
-	setupDismissed: false,
 	info: null as Info | null,
 	lsp: { state: "stopped" } as LspState,
 	settings: structuredClone(DEFAULT_SETTINGS) as Settings,
@@ -918,7 +916,6 @@ async function hydrateOpenedWorkspace(workspace: Workspace, seq: number, prevKey
 		s.centerView = "editors";
 		s.treeVersion += 1;
 		s.project = null;
-		s.setupDismissed = false;
 	});
 	// Update threads & debug store AFTER `state.workspace` points at the new workspace so hydration and
 	// breakpoint filtering evaluate against the new folder list (never leaking removed roots on same-Primary resets; C3-1).
@@ -1476,7 +1473,6 @@ export async function closeWorkspace(): Promise<boolean> {
 			s.centerView = "editors";
 			s.treeVersion += 1;
 			s.project = null;
-			s.setupDismissed = false;
 		});
 		loadRecentFilesForWorkspace(null);
 		flush();
@@ -3278,6 +3274,8 @@ export async function closeTab(
 		forgetPlace(closePath);
 		const doc = docs.get(closePath);
 		if (doc) {
+			// What was not saved is given up: what goes with the lines, as breakpoints do, is where the file has them again.
+			if (snapshot(state).dirty[closePath] && !isUntitled(closePath)) writeAnew(doc.model, doc.savedText, []);
 			docs.delete(closePath);
 			disposeDoc(doc);
 			setState((s) => {
@@ -4341,10 +4339,7 @@ function applyFileToDoc(path: string, doc: Doc, file: { text: string; mtime: num
 	// has now, and a change of line ends would survive the revert unseen.
 	// A text of one line has no line end to go back to: the editor keeps the kind it gave it when it was opened.
 	if (file.text.includes("\n")) doc.model.setEOL(lineEnds(file.text) === "\r\n" ? monaco.editor.EndOfLineSequence.CRLF : monaco.editor.EndOfLineSequence.LF);
-	// A step of undo of its own: one Ctrl+Z took back what was typed last and all that another program had written since.
-	doc.model.pushStackElement();
 	writeAnew(doc.model, file.text, monaco.editor.getEditors());
-	doc.model.pushStackElement();
 	doc.savedText = file.text;
 	doc.savedVersion = doc.model.getAlternativeVersionId();
 	doc.mtime = file.mtime;
@@ -4610,7 +4605,6 @@ export async function handleRemoteWorkspaceChange(
 			s.treeVersion += 1;
 			s.kindVersion += 1;
 			s.project = null;
-			s.setupDismissed = false;
 		});
 		loadRecentFilesForWorkspace(null);
 		flush();
@@ -4668,7 +4662,6 @@ export async function handleRemoteWorkspaceChange(
 			s.treeVersion += 1;
 			s.kindVersion += 1;
 			s.project = null;
-			s.setupDismissed = false;
 		});
 		if (sameKeyReset) {
 			syncWorkspaceThreads(canonical(nextKey), nextKey, true);

@@ -1,6 +1,7 @@
 import { CATALOG_FILE, type CatalogItem } from "./catalog";
 import { frontMatter, quoteYamlText } from "./frontMatter";
 import { documentHeadings } from "./markdownEdit";
+import { byName } from "./nameOrder";
 import { baseName, dirName, isInside, joinPath, relativePath } from "./paths";
 import type { DocFile, DocGroup } from "./protocol";
 
@@ -507,7 +508,6 @@ export const CATALOG_FILES_MAX = 1000;
  * `paths` are from the catalog's folder, with "/" between their parts; the catalog itself is not among them.
  */
 export function fileItems(paths: readonly string[]): CatalogItem[] {
-	const byName = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
 	const folder = (path: string) => path.split("/").slice(0, -1).join("/");
 	return [...paths]
 		.filter((path) => path.toLowerCase() !== CATALOG_FILE.toLowerCase())
@@ -544,7 +544,6 @@ export function catalogItems(area: Exclude<CatalogArea, FileArea>, files: readon
 		return file.kind && parts.length > 2 ? `${kind}: ${parts[1]}` : kind;
 	};
 	/** Within the schema: by kind, then what lies in the kind's own folder before the folders inside it, each by name. */
-	const byName = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
 	const part = (file: DocFile) => (file.kind && file.name.split(/[\\/]/).length > 2 ? file.name.split(/[\\/]/)[1]! : "");
 	const schemaBefore = (a: DocFile, b: DocFile) => byName(a.kind ?? "", b.kind ?? "") || Number(Boolean(part(a))) - Number(Boolean(part(b))) || byName(part(a), part(b));
 	// The heading the working documents' catalogs are named under: kept apart from a folder a project calls the same.

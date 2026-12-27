@@ -1,6 +1,7 @@
 // The order of the quick pick's rows: files for "Go to file", commands for
 // the command list. It compares file names and labels only; it knows no SSL.
 // No DOM and no app state, so the tests can drive it.
+import { byName } from "../shared/nameOrder";
 import { baseName } from "../shared/paths";
 
 // --- files -------------------------------------------------------------------
@@ -111,7 +112,7 @@ export function rankSymbols<S extends { name: string }>(query: string, list: rea
 		if (tier >= 0) ranked.push({ symbol, tier });
 	}
 	return ranked
-		.sort((a, b) => a.tier - b.tier || a.symbol.name.length - b.symbol.name.length || a.symbol.name.localeCompare(b.symbol.name, undefined, { sensitivity: "base" }))
+		.sort((a, b) => a.tier - b.tier || a.symbol.name.length - b.symbol.name.length || byName(a.symbol.name, b.symbol.name))
 		.map((each) => each.symbol);
 }
 

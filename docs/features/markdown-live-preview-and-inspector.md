@@ -277,7 +277,16 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-27` | Double-click, drag | One word only | It goes on word by word, and leaves out the signs of _slanted_ words. |
 | `2026-12-27` | Composing given up | A step of undo | Ctrl+Z takes back what was written before it. A dead key and Escape leave nothing. |
 | `2026-12-27` | Replace all | Left the cell | The keyboard is where the last match was, in a cell too, also after two presses. |
-| `2026-12-27` | Ctrl+E in a split | Turned both halves | It turns the half that it is pressed in, for plans and tables too. |
+| `2026-12-27` | Ctrl+E in a split | Turned both halves | It turns the half that it is pressed in. |
+| `2026-12-27` | Bold in a path | More stars each time | On a name behind a backslash it goes on and off. As code it takes the backslash along. |
+| `2026-12-27` | Code with backticks | Broken by another | It keeps its two marks. Words with a backtick in them get two as well. |
+| `2026-12-27` | Bold in a footnote | Stars, not bold | A footnote of one word is words like any other, and an address in it a link. |
+| `2026-12-27` | Half an address | Pieces stayed code | Code goes around all of an address or a footnote's sign, and off all of it. |
+| `2026-12-27` | Find bar, no match | Left the cell | A press on nothing in the bar leaves the keyboard in the cell or the callout. |
+| `2026-12-27` | Undo from `Replace` | Did nothing | On a button of the find bar Ctrl+Z and Ctrl+Y are the text's, as in a table's bar. |
+| `2026-12-27` | Ctrl+Y | Brought empty lines | Of a word given up while composing nothing is left for undo or for redo. |
+| `2026-12-27` | Put into an `:IF` | Cursor was lost | A line that others indent further is that line, for the cursor and what is chosen. |
+| `2026-12-27` | Chosen line deleted | Part of the next one | Nothing is chosen then, and no cursor is in the middle of the next word. |
 | `2026-12-27` | Lists sorted | Cursor left behind | A line somebody else moves, or gives another number, takes its cursor along. |
 | `2026-12-27` | Table moved | Dead keyboard | One that somebody else puts below another block keeps the keyboard in its cell. |
 | `2026-12-26` | Some words bold | Marks within marks | Ctrl+B over them gives one pair around all, and takes it away the next time. |

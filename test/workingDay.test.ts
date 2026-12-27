@@ -405,12 +405,14 @@ describe("the cursor, when something else changes the document", () => {
 		expect([after("one redQ|", "one a dark redQ wine"), after("a re|d day", "one red evening")]).toEqual(["one a dark redQ| wine", "one re|d evening"]);
 		// Of what differs the last letter may be the same, and the word be in the change with all the others.
 		expect([after("end words here|\n", "end words and more here\nnew line\n"), after("so he|re\n", "so and there or here\nmore\n")]).toEqual(["end words and more here|\nnew line\n", "so and there or he|re\nmore\n"]);
+		// Right before its word, which more stands before now, it stays with that.
+		expect([after("|wine.\n", "good wine\n"), after("a|b ", "a ab")]).toEqual(["good |wine\n", "a a|b"]);
 		// Its word is gone: it is where it was by number, and behind the word that is there. A shorter text it is behind.
 		expect([after("body r|ed", "all that stood there"), after("say b|lack", "one two"), after("on the d|ay", "no")]).toEqual(["all that| stood there", "one two|", "no|"]);
 		// Where the word is there no more, it keeps its place as far as the text goes.
 		expect([after("a re|d day", "one blue evening"), after("before red|", "it"), after("red |", "blue red ")]).toEqual(["one |blue evening", "it|", "blue red |"]);
 		// Nor is it in a word that only ends as the text did.
-		expect([after("a dark red| wine", "blue"), after("wide re|d house", "wide"), after("a red wi|ne", "blue ine")]).toEqual(["blue|", "wide|", "blue i|ne"]);
+		expect([after("a dark red| wine", "blue"), after("wide re|d house", "wide"), after("a red wi|ne", "blue ine")]).toEqual(["blue|", "wide|", "blue ine|"]);
 	});
 	test("stays with its line when others put whole lines in above it, or take some away, also where the lines begin alike", () => {
 		const after = (was: string, now: string) => {
@@ -495,6 +497,54 @@ describe("the cursor, when something else changes the document", () => {
 		expect(textChanges("a\n\nb\n", "a\n\nNEW\nb\n")).toEqual([{ start: 3, endPrev: 3, insert: "NEW\n" }]);
 		// It is gone: nothing is chosen.
 		expect(chosen("- x\n«- aa\n»- bb\n", "- x\n- bb\n")).toEqual(both("- x\n|- bb\n"));
+	});
+	test("a line that somebody else put into a block is that line, with its cursor and what is chosen, and one that is gone leaves nothing chosen", () => {
+		const after = (was: string, now: string) => {
+			const [text, at] = [was.replace("|", ""), was.indexOf("|")];
+			const place = cursorAfter(at, textChanges(text, now), text);
+			return `${now.slice(0, place)}|${now.slice(place)}`;
+		};
+		const wrapped = "a := 1;\n:IF x > 0;\n\tGetLot(x);\n:ENDIF;\nb := 2;\n";
+		expect(after("a := 1;\nGetLot(x|);\nb := 2;\n", wrapped)).toBe(wrapped.replace("GetLot(x)", "GetLot(x|)"));
+		expect(after("a := 1;\n|GetLot(x);\nb := 2;\n", wrapped)).toBe(wrapped.replace("GetLot(x)", "|GetLot(x)"));
+		expect(after(wrapped.replace("GetLot(x)", "GetLot(x|)"), "a := 1;\nGetLot(x);\nb := 2;\n")).toBe("a := 1;\nGetLot(x|);\nb := 2;\n");
+		// Also one of several that say the same: it is told by those around it.
+		expect(after("Save();\na := 1;\nSave(|);\n", "Save();\n:IF x;\n\ta := 1;\n\tSave();\n:ENDIF;\n")).toBe("Save();\n:IF x;\n\ta := 1;\n\tSave(|);\n:ENDIF;\n");
+		// Put into one further down.
+		expect(after("Get|Lot(x);\na := 1;\nb := 2;\nc := 3;\n", "a := 1;\nb := 2;\nc := 3;\n:IF x;\n\tGetLot(x);\n:ENDIF;\n")).toBe("a := 1;\nb := 2;\nc := 3;\n:IF x;\n\tGet|Lot(x);\n:ENDIF;\n");
+		// Within the indentation it stays there, as far as there is some.
+		expect(after("\t\t|\tx := 1;\n", "\tx := 1;\n")).toBe("\t|x := 1;\n");
+		const both = (after: string) => [after, after];
+		expect(chosen("a := 1;\n«GetLot(x);\n»b := 2;\n", wrapped)).toEqual(both(wrapped.replace("\tGetLot(x);\n", "«\tGetLot(x);\n»")));
+		// The line that is chosen goes, and the next one gets another number: none of that is chosen.
+		for (const [was, now] of [["«nSum := 0;\n»:FOR i := 1 :TO 5;\n", ":FOR i := 1 :TO 10;\n"], ["- aa\n«- bb\n»- do 5 of these\n", "- aa\n- do 6 of these\n"], ["«a := 1;\n»x\n", "Save();\nx\n"]] as const)
+			for (const got of chosen(was, now)) expect(got).not.toContain("«");
+		// Of two lines the one that stays is chosen, whichever goes, and in what was rewritten the word that is still there.
+		expect(chosen("«nSum := 0;\nGetLot(x);\n»:FOR i := 1 :TO 5;\n", "GetLot(x);\n:FOR i := 1 :TO 10;\n")).toEqual(both("«GetLot(x);\n»:FOR i := 1 :TO 10;\n"));
+		expect(chosen("«GetLot(x);\nnSum := 0;\n»:FOR i := 1 :TO 5;\n", "GetLot(x);\n:FOR i := 1 :TO 10;\n")).toEqual(both("«GetLot(x);\n»:FOR i := 1 :TO 10;\n"));
+		expect(chosen("«nSum := 0;\nGetLot(x);\n»b := 2;\n", "Save();\nGetLot(x);\nb := 2;\n")).toEqual(both("Save();\n«GetLot(x);\n»b := 2;\n"));
+		expect(chosen("one «two» three", "ONE two THREE")).toEqual(both("ONE «two» THREE"));
+	});
+	test("of a word that is taken out the cursor is not in the next one, though both begin alike", () => {
+		const after = (was: string, now: string) => {
+			const [text, at] = [was.replace("|", ""), was.indexOf("|")];
+			const place = cursorAfter(at, textChanges(text, now), text);
+			return `${now.slice(0, place)}|${now.slice(place)}`;
+		};
+		expect([after("one two| three\n", "one three\n"), after("nTotal| + nTax;\n", "nTax;\n"), after("a := nTotal| + nTax;\n", "a := nTax;\n")]).toEqual(["one |three\n", "|nTax;\n", "a := |nTax;\n"]);
+		expect(textChanges("one three", "one two three")).toEqual([{ start: 4, endPrev: 4, insert: "two " }]);
+		// An emoji stays whole, and letters that are part of a word are told as such.
+		expect([textChanges("a 🔴🔴 b", "a 🔴 b"), textChanges("report", "reports")]).toEqual([[{ start: 4, endPrev: 6, insert: "" }], [{ start: 6, endPrev: 6, insert: "s" }]]);
+	});
+	test("a line that was cut in two, or changed with a new one beside it, is told from other lines", () => {
+		expect(textChanges("abcd\n", "abx\ncd\n")).toEqual([{ start: 2, endPrev: 2, insert: "x\n" }]);
+		expect(textChanges("x := 1;\ny := 1;\n", "x := 2;\nNew();\ny := 2;\n")).toEqual([{ start: 5, endPrev: 6, insert: "2" }, { start: 8, endPrev: 8, insert: "New();\n" }, { start: 13, endPrev: 14, insert: "2" }]);
+		// In a long list with one more at its beginning each item is that item with another number.
+		const list = (first: string[]) => [...first, ...Array.from({ length: 120 }, (_, i) => `do ${i}`)].map((each, i) => `${i + 100}. ${each}\n`).join("");
+		expect(textChanges(list([]), list(["new"]))).toHaveLength(121);
+		// So much that is another that no line is looked for in it.
+		const many = (word: string) => Array.from({ length: 200 }, (_, i) => `${word}${i} is a line\n`).join("");
+		expect(textChanges(many("a"), many("b"))).toHaveLength(1);
 	});
 	test("of lines that were sorted none are chosen that were not before", () => {
 		expect(chosen("«cc\naa\n»bb\n", "aa\nbb\ncc\n")).toEqual(["aa\n|bb\ncc\n", "aa\nbb\n|cc\n"]);

@@ -603,13 +603,13 @@ async function captureSolidDiagnostics(fn: () => Promise<void> | void): Promise<
 function makeMockModel(initial: string) {
 	let text = initial;
 	let disposed = false;
-	const listeners = new Set<() => void>();
+	const listeners = new Set<(e: { isUndoing: boolean; isRedoing: boolean }) => void>();
 	const lines = () => text.split(/\r?\n/);
 	return {
 		getValue: () => text,
 		setValue: (next: string) => {
 			text = next;
-			for (const fn of [...listeners]) fn();
+			for (const fn of [...listeners]) fn({ isUndoing: false, isRedoing: false });
 		},
 		getEOL: () => (text.includes("\r\n") ? "\r\n" : "\n"),
 		getLineCount: () => lines().length,
@@ -633,10 +633,10 @@ function makeMockModel(initial: string) {
 				const to = this.getOffsetAt({ lineNumber: e.range.endLineNumber, column: e.range.endColumn });
 				text = text.slice(0, from) + e.text + text.slice(to);
 			}
-			for (const fn of [...listeners]) fn();
+			for (const fn of [...listeners]) fn({ isUndoing: false, isRedoing: false });
 			return null;
 		},
-		onDidChangeContent(fn: () => void) {
+		onDidChangeContent(fn: (e: { isUndoing: boolean; isRedoing: boolean }) => void) {
 			listeners.add(fn);
 			return { dispose: () => listeners.delete(fn) };
 		},
@@ -1516,6 +1516,19 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		const hoverCardIdx = inspSrc.indexOf("md-hover-body md");
 		expect(hoverCardIdx).toBeGreaterThan(-1);
 		expect(inspSrc.slice(hoverCardIdx - 120, hoverCardIdx + 900)).toContain("guardRenderedLinks");
+	});
+
+	test("[REQ-07] the one word of a footnote is a word, bold as any other, and an address in one a link; a link that is defined by name stays that", async () => {
+		const { cmMarkdown } = await import("../src/view/editor/cmTheme");
+		const names = (doc: string) => {
+			const out: string[] = [];
+			cmMarkdown.language.parser.parse(doc).iterate({ enter: ({ name }) => void out.push(name) });
+			return out;
+		};
+		expect(names("[^1]: **word**")).toContain("StrongEmphasis");
+		expect(names("> [^long]: *word*")).toContain("Emphasis");
+		expect(names("[^1]: https://a.example/b")).not.toContain("LinkReference");
+		expect(names("[site]: https://a.example/b")).toContain("LinkReference");
 	});
 
 	test("[Q6] [REQ-07] [REQ-09] footnote auto-numbering skips YAML frontmatter and fenced code blocks across Live, Slash, and Source", () => {
@@ -4803,10 +4816,10 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		const { liveCallbacksFacet, rawEditBlockField } = await import("../src/view/editor/cmLiveShared");
 		const { boxState, fromOutside } = await import("../src/view/editor/cmBoxState");
 		const { boxesFollowed } = await import("../src/view/editor/cmFollowBoxes");
-		const { boxKeys, cmSearchTop, LIVE_COMMANDS, liveKeymap } = await import("../src/view/editor/cmKeymap");
+		const { boxKeys, cmMarkdownKeymap, cmSearchTop, LIVE_COMMANDS, liveKeymap } = await import("../src/view/editor/cmKeymap");
 		const { LIVE_KEYS_AS_THEY_CAME } = await import("../src/shared/editorKeymap");
 		const { cmFindPanel } = await import("../src/view/editor/cmFindPanel");
-		const extensions = [EditorState.allowMultipleSelections.of(true), history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), rawEditBlockField, liveBlockField, boxState, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME)];
+		const extensions = [EditorState.allowMultipleSelections.of(true), history(), markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/ws/doc.md" } as any), rawEditBlockField, liveBlockField, boxState, cmSearchTop, liveKeymap(LIVE_KEYS_AS_THEY_CAME), cmMarkdownKeymap];
 		const view: any = makeHeadlessView(EditorState.create({ doc, extensions }));
 		const content: any = document.createElement("div");
 		// The find bar is the app's own, too.
@@ -4972,6 +4985,12 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 				return elsewhere;
 			},
 			/** A click into the words that are looked for: the page hears of the press, and then the keyboard goes there. */
+			/** A press on something of the find bar: the page hears of it before the bar does. */
+			async pressOn(on: any) {
+				const press = Object.assign(new Event("mousedown", { bubbles: true, cancelable: true }), { button: 0, target: on });
+				for (const hear of root._listeners.get("mousedown") ?? []) hear(press);
+				await settled();
+			},
 			async clickTheBar() {
 				for (const hear of root._listeners.get("mousedown") ?? []) hear(Object.assign(new Event("mousedown", { bubbles: true }), { button: 0, target: find() }));
 				find().focus();
@@ -5951,6 +5970,52 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		expect([button("Replace").disabled, taken(button("Replace"))]).toEqual([true, true]);
 		const css = await Bun.file(new URL("../src/view/editor/findBar.css", import.meta.url)).text();
 		for (const name of ["table-find-btn", "table-find-icon-btn"]) expect(css.split(`.${name}:disabled {`)[1]!.split("}")[0]).toContain("pointer-events: none");
+	});
+
+	test("from a button of the find bar undo and redo are the text's, and in its boxes they are the box's own", async () => {
+		const it = await page("here, here and here");
+		const { openFind } = await import("../src/view/editor/cmFindPanel");
+		openFind(it.view, true);
+		await settled();
+		it.look("here");
+		const bar: any = it.view.dom.querySelector(".cm-search");
+		const one = [...bar.querySelectorAll("button")].find((each: any) => each.textContent === "Replace") as any;
+		one.dispatchEvent(new Event("click", { bubbles: true }));
+		expect(it.text()).toBe(", here and here");
+		const press = (on: any, key: string, shiftKey = false) => {
+			const e: any = new Event("keydown", { bubbles: true, cancelable: true });
+			on.dispatchEvent(Object.assign(e, { key, code: `Key${key.toUpperCase()}`, keyCode: key.toUpperCase().charCodeAt(0), ctrlKey: true, metaKey: false, altKey: false, shiftKey }));
+			return [e.defaultPrevented, it.text()];
+		};
+		expect(press(bar.querySelector("textarea"), "z")).toEqual([false, ", here and here"]);
+		expect(press(one, "z")).toEqual([true, "here, here and here"]);
+		expect(press(one, "y")).toEqual([true, ", here and here"]);
+		expect(press(one, "z")).toEqual([true, "here, here and here"]);
+		expect(press(one, "Z", true)).toEqual([true, ", here and here"]);
+	});
+
+	test("a press on nothing in the find bar leaves the keyboard in the cell or the callout", async () => {
+		for (const [doc, words, typed, after] of LEFT) {
+			const it = await page(doc);
+			const { openFind } = await import("../src/view/editor/cmFindPanel");
+			openFind(it.view, true);
+			await settled();
+			it.look("nowhere");
+			const bar: any = it.view.dom.querySelector(".cm-search");
+			const one = [...bar.querySelectorAll("button")].find((each: any) => each.textContent === "Replace") as any;
+			expect(one.disabled).toBe(true);
+			await it.open(doc.indexOf(words), doc.indexOf(words) + words.length);
+			await it.type(typed);
+			const stood = it.where();
+			for (const on of [one, bar, bar.querySelector(".table-find-count")]) {
+				await it.pressOn(on);
+				expect(it.where()).toBe(stood);
+			}
+			await it.type("word");
+			expect(it.text()).toBe(after(`${typed}word`));
+			await it.pressOn(bar.querySelector("textarea"));
+			expect(it.where()).not.toBe(stood);
+		}
 	});
 
 	test("a command puts a table right under another block a line further down, and the keyboard into it", async () => {

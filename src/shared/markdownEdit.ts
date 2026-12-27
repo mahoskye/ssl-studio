@@ -157,6 +157,24 @@ export function undoneTo(model: { getAlternativeVersionId(): number; undo(): unk
 	return true;
 }
 
+/** The steps around the empty lines that are made for a word before it is composed. Of one that is given up there is none, neither for undo nor for redo. */
+export function roomFor(model: Parameters<typeof undoneTo>[0]) {
+	let [before, left] = [null as number | null, null as number | null];
+	return {
+		isMade: () => void (before = model.getAlternativeVersionId()),
+		/** Takes the lines and the word back, or is false where the steps do not lead there. */
+		giveUp: () => {
+			const gone = before !== null && undoneTo(model, before);
+			left = gone ? before : null;
+			return gone;
+		},
+		/** Something else was written since: what redo has now is that. */
+		written: () => void (left = null),
+		/** Whether redo would bring these lines: nobody has asked for them. */
+		isNext: () => left !== null && model.getAlternativeVersionId() === left,
+	};
+}
+
 const IS_URL = /^https?:\/\/\S+$/i;
 
 /**

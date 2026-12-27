@@ -1,9 +1,11 @@
 // CodeMirror 6 theme wired directly to SSL Studio's OKLCH theme CSS variables
 // so all 25 built-in Warm Material themes (including Split Warm) and custom
 // VS Code themes render Markdown Live Preview with guaranteed WCAG AA contrast.
+import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { EditorView } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
+import { FOOTNOTES } from "../../shared/markdownBlocks";
 
 export const cmStudioTheme = EditorView.theme({
 	"&": {
@@ -146,6 +148,9 @@ export const cmStudioTheme = EditorView.theme({
 		color: "var(--accent)",
 	},
 });
+
+/** The language of a document, read as `reader` in `markdownBlocks.ts` reads it. */
+export const cmMarkdown = markdown({ base: markdownLanguage, extensions: FOOTNOTES, addKeymap: false, pasteURLAsLink: false });
 
 export const cmMarkdownHighlight = syntaxHighlighting(
 	HighlightStyle.define([

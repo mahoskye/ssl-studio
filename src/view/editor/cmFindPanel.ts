@@ -8,6 +8,10 @@ import { ICON } from "../icons";
 import { fromOutside, openBox, searchBegunField, searchBegunHere } from "./cmBoxState";
 import "./findBar.css";
 
+/** Whether a press on the find bar is one on something of it: not on a button that can do nothing now, nor beside them. */
+export const isForTheBar = (target: EventTarget | null): boolean =>
+	target instanceof Element && target.closest<HTMLButtonElement>("textarea, button")?.disabled === false;
+
 /** Opens the bar's second half: what to put in place of a match. */
 const showReplace = StateEffect.define<null>();
 
@@ -195,6 +199,8 @@ export function cmFindPanel(view: EditorView): Panel {
 	dom.addEventListener("keydown", (e) => {
 		if (e.isComposing) return;
 		if (runScopeHandlers(view, e, "search-panel")) return e.preventDefault();
+		// "Replace" keeps the keyboard while there is more to replace. From a button undo is the text's, as in a table's bar.
+		if ((e.ctrlKey || e.metaKey) && /^[zy]$/i.test(e.key) && e.target !== find && e.target !== replace && runScopeHandlers(view, e, "editor")) return e.preventDefault();
 		// Tab goes from the one box to the other, as in VS Code: the buttons between have keys of their own.
 		if (e.key === "Tab" && !second.hidden && e.target === (e.shiftKey ? replace : find)) return e.preventDefault(), (e.shiftKey ? find : replace).select();
 		// The document is what comes after the bar, and a key typed there would write over the match that is selected in it.
@@ -204,10 +210,7 @@ export function cmFindPanel(view: EditorView): Panel {
 		else if (e.target === replace) (e.preventDefault(), (e.ctrlKey || e.metaKey ? replaceAll : replaceNext)(view));
 	});
 	// The second press of a double-click on "Replace", with nothing left to replace, was one on nothing, and took the keyboard there.
-	dom.addEventListener("mousedown", (e) => {
-		const on = (e.target as HTMLElement).closest<HTMLButtonElement>("textarea, button");
-		if (!on || on.disabled) e.preventDefault();
-	});
+	dom.addEventListener("mousedown", (e) => void (isForTheBar(e.target) || e.preventDefault()));
 	take(getSearchQuery(view.state));
 	tell(view.state);
 

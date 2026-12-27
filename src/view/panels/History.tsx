@@ -39,7 +39,7 @@ import {
 	type TimelineItem,
 } from "./historyTimeline";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
-import { Row, Rows, type Point } from "./Rows";
+import { ReadOnlyLine, Row, Rows, type Point } from "./Rows";
 
 /** A row with the file it was loaded for: what the row does, it does to that file. */
 type Loaded<T> = T & { forPath: string };
@@ -1273,10 +1273,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 			</Show>
 
 			<Show when={isReadOnlyFile()}>
-				<div class="panel-ro-banner" role="status">
-					<Icon name="lock" />
-					<span>Read-only folder — diffs and time-travel playback are available; restore, checkpoints, and deletes are disabled.</span>
-				</div>
+				<ReadOnlyLine what="folder" off="Changes can be compared and played back. Restoring, checkpoints and deleting are off." />
 			</Show>
 
 			<Show when={activePath()} fallback={<p class="hint">No file open. Open a file to inspect its local snapshots, Git commits, and time-travel scrubber.</p>}>

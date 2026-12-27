@@ -5,7 +5,7 @@ import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/
 import { byTheBox, inTheBoxField, keepDrawn } from "../src/view/editor/cmBoxState";
 import { aboutToWrite, undoCursors } from "../src/view/editor/undoCursors";
 import { installUndoStops } from "../src/view/editor/undoStops";
-import { writeAnew } from "../src/view/editor/writeAnew";
+import { writeAnew, writtenElsewhere } from "../src/view/editor/writeAnew";
 import { realModel, realOnlooker } from "./realEditor";
 
 const range = (startLineNumber: number, startColumn: number, endLineNumber: number, endColumn: number) => ({ startLineNumber, startColumn, endLineNumber, endColumn });
@@ -55,6 +55,21 @@ describe("Undo with a second editor on the same text", () => {
 		expect([model.getValue(), model.getAlternativeVersionId()]).toEqual(["one two\n", before]);
 		model.undo();
 		expect(model.getValue()).toBe("one\n");
+		// Nor is it one for redo, until something else is written: then what comes back is that.
+		const { roomFor } = await import("../src/shared/markdownEdit");
+		const [other, room] = await realModel("one\n").then((model) => [model, roomFor(model)] as const);
+		expect([room.giveUp(), room.isNext()]).toEqual([false, false]);
+		room.isMade();
+		change(other, range(1, 4, 1, 4), "\n\n");
+		expect([room.giveUp(), other.getValue(), room.isNext()]).toEqual([true, "one\n", true]);
+		other.redo();
+		expect([other.getValue(), room.isNext()]).toEqual(["one\n\n\n", false]);
+		other.undo();
+		expect(room.isNext()).toBe(true);
+		room.written();
+		change(other, range(1, 4, 1, 4), "!");
+		other.undo();
+		expect(room.isNext()).toBe(false);
 		// A version that no step leads to: the text stays as it is.
 		change(model, range(1, 1, 1, 1), "x");
 		expect(undoneTo(model, before)).toBe(false);
@@ -295,6 +310,24 @@ describe("A file that another program writes while it is open in the code editor
 		// What comes in has the line ends of the other kind.
 		expect(await written(was, now.replaceAll("\n", "\r\n"))).toBe("/* new;\na := 1;\nresult := a|;\nb := 3;\n");
 		expect([await written("a\n|b\n", "x\na\ny\nb\n"), await written("one|", ""), await written("|", "one\ntwo"), await written("one\ntwo|", "one\ntwo")]).toEqual(["x\na\ny\n|b\n", "|", "|one\ntwo", "one\ntwo|"]);
+	});
+
+	test("it is a step of undo of its own, whoever wrote it: what was typed before it is taken back next", async () => {
+		const model = await realModel("one\n");
+		model.pushEditOperations([], [{ range: range(1, 4, 1, 4), text: " two" }], () => null);
+		writeAnew(model, "zero\none two\n", []);
+		model.pushEditOperations([], [{ range: range(2, 8, 2, 8), text: "!" }], () => null);
+		const texts = [0, 1, 2].map(() => (model.undo(), model.getValue()));
+		expect(texts).toEqual(["zero\none two\n", "one two\n", "one\n"]);
+	});
+
+	test("while it is written, and only then, it can be told from what is typed, and where each line goes", async () => {
+		const model = await realModel("a;\nb;\nc;\n");
+		const told: unknown[] = [];
+		model.onDidChangeContent(() => told.push([1, 2, 3].map((line) => writtenElsewhere(model)?.(line))));
+		writeAnew(model, "c;\n:IF x;\n\ta;\n:ENDIF;\nb;\n", []);
+		change(model, range(1, 1, 1, 1), "x");
+		expect([told, writtenElsewhere(model)]).toEqual([[[3, 5, 1], [undefined, undefined, undefined]], null]);
 	});
 
 	test("each of several cursors stays with its words, and what is chosen stays that, from its front or its back", async () => {

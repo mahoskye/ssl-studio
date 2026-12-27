@@ -3,6 +3,7 @@
 import { CODE_FILE, scriptCallName } from "./callPath";
 import { classifyDeploymentArtifact, REMOVED } from "./docExport";
 import { languageFor } from "./languages";
+import { byName } from "./nameOrder";
 import type { TicketGitCommit } from "./protocol";
 import { codeMatchesRef } from "./workContext";
 
@@ -241,7 +242,7 @@ export function calledOutside(scripts: readonly ReleaseScript[], calls: readonly
 		if (!one.by.includes(by)) one.by.push(by);
 		into.set(id, one);
 	}
-	const sorted = (of: Map<string, CalledOutside>) => [...of.values()].map((one) => ({ ...one, by: one.by.sort() })).sort((a, b) => a.name.localeCompare(b.name));
+	const sorted = (of: Map<string, CalledOutside>) => [...of.values()].map((one) => ({ ...one, by: one.by.sort(byName) })).sort((a, b) => byName(a.name, b.name));
 	return { unchanged: sorted(found.unchanged), missing: sorted(found.missing) };
 }
 
@@ -265,7 +266,7 @@ export function callsToNothing(calls: readonly ReleaseCall[], files: readonly st
 		if (!one.by.includes(from)) one.by.push(from);
 		lost.set(said.toLowerCase(), one);
 	}
-	return [...lost.values()].sort((a, b) => a.name.localeCompare(b.name));
+	return [...lost.values()].sort((a, b) => byName(a.name, b.name));
 }
 
 /**

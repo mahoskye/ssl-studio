@@ -5902,3 +5902,100 @@ describe("links in script comments follow a rename by the language server's comm
 		}
 	});
 });
+
+describe("a folder that is not set up as a project", () => {
+	test("[REQ-01] is offered it in one quiet line of the Docs panel, which lists the files first, and not where nothing can be written", async () => {
+		const g = globalThis as any;
+		const asked: string[] = [];
+		await withMockBackend(
+			(method) => {
+				asked.push(method);
+				return method === "setupPreview" ? [".ssl-studio/project.toml", "AGENTS.md"] : method === "docs" ? [] : null;
+			},
+			async () => {
+				/** What the panel draws of the offer, or null where it has none. */
+				const offer = (configured: boolean, readOnly: boolean) => {
+					resetViewState({ readOnly });
+					setState((s) => {
+						s.project = { ...BASE_PROJECT, configured };
+					});
+					flush();
+					let line: any = null;
+					const find = (node: any): void => {
+						if (Array.isArray(node)) return node.forEach(find);
+						if (!node || typeof node !== "object" || ("when" in (node.props ?? {}) && !node.props.when)) return;
+						if (String(node.props?.class ?? "").includes("docs-setup")) line = node;
+						find(node.props?.children);
+					};
+					g.__sslCaptureJsx = true;
+					try {
+						createRoot((dispose) => (find(docsPanel.Docs()), dispose))();
+					} finally {
+						delete g.__sslCaptureJsx;
+					}
+					return line;
+				};
+				expect(offer(true, false)).toBeNull();
+				expect(offer(false, true)).toBeNull();
+				const line = offer(false, false);
+				const [button] = line.props.children.filter((each: any) => each?.type === "button");
+				expect([line.type, line.props.children[0], button.props.children]).toEqual(["p", "Not set up as a project.", "Set up…"]);
+				// The loudest button of the window is for what is asked for, not for what is on offer.
+				expect(button.props.class).toBe("link");
+				const questions: string[] = [];
+				chooseHandler = (question: string) => (questions.push(question), null);
+				button.props.onClick();
+				await Bun.sleep(30);
+				expect(questions).toHaveLength(1);
+				expect(questions[0]).toContain("  .ssl-studio/project.toml\n  AGENTS.md");
+				expect(asked).toContain("setupPreview");
+				expect(asked).not.toContain("setupProject");
+			},
+		);
+	});
+
+	test("[REQ-02] a panel of a folder that is read-only says so in one line, with what is off there as its hint", async () => {
+		const g = globalThis as any;
+		const { ReadOnlyLine } = await import("../src/view/panels/Rows");
+		await withMockBackend(
+			(method) => (method === "docs" ? [] : null),
+			async () => {
+				const hints: string[] = [];
+				/** What the Docs panel says of it. What it says of groups with nothing in them goes into `hints`. */
+				const said = (readOnly: boolean) => {
+					resetViewState({ readOnly });
+					flush();
+					hints.length = 0;
+					const lines: any[] = [];
+					const find = (node: any): void => {
+						if (Array.isArray(node)) return node.forEach(find);
+						if (!node || typeof node !== "object" || ("when" in (node.props ?? {}) && !node.props.when)) return;
+						if (node.type === ReadOnlyLine) lines.push(node.props);
+						if (typeof node.props?.empty === "string") hints.push(node.props.empty);
+						find(node.props?.children);
+					};
+					g.__sslCaptureJsx = true;
+					try {
+						createRoot((dispose) => (find(docsPanel.Docs()), dispose))();
+						return lines.map((props) => ReadOnlyLine(props) as any);
+					} finally {
+						delete g.__sslCaptureJsx;
+					}
+				};
+				expect(said(false)).toEqual([]);
+				expect(hints).toContain("No plans yet. Use New, above, to draw one.");
+				const [line, ...more] = said(true);
+				expect(more).toEqual([]);
+				// There is no New to be used.
+				expect(hints).toContain("No plans yet.");
+				expect(hints.filter((each) => each.includes("New"))).toEqual([]);
+				expect([line.type, line.props.class]).toEqual(["p", "hint panel-read-only"]);
+				expect(line.props.title).toContain("Creating and changing them is off");
+				// The hint is for the mouse; whoever hears the page hears the same.
+				expect(JSON.stringify(line.props.children)).toContain("Creating and changing them is off");
+			},
+		);
+		// The settings pages say what to do instead, in a box. No panel has one.
+		for (const panel of readdirSync(resolve(REPO_ROOT, "src/view/panels"))) expect([panel, readSrc(`src/view/panels/${panel}`).includes("panel-ro-banner")]).toEqual([panel, false]);
+	});
+});

@@ -1,5 +1,6 @@
 // Search results by line: a line with two matches is one row with both
 // marked, not two rows that read the same. Pure, so it can be tested.
+import { byName } from "../../shared/nameOrder";
 import type { SearchHit } from "../../shared/protocol";
 import { tagSearchPattern } from "../../shared/tags";
 
@@ -540,8 +541,6 @@ export function buildSearchTree(files: readonly SearchFileGroup[]): SearchTreeNo
 		cur.files.push(file);
 	}
 
-	const cmp = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base" });
-
 	const buildDir = (dir: MutableDir): SearchTreeFolder => {
 		let cur = dir;
 		let name = cur.segment;
@@ -550,9 +549,9 @@ export function buildSearchTree(files: readonly SearchFileGroup[]): SearchTreeNo
 			name = `${name}/${only.segment}`;
 			cur = only;
 		}
-		const folderChildren = [...cur.dirs.values()].sort((a, b) => cmp(a.segment, b.segment)).map(buildDir);
+		const folderChildren = [...cur.dirs.values()].sort((a, b) => byName(a.segment, b.segment)).map(buildDir);
 		const fileChildren: SearchTreeFile[] = [...cur.files]
-			.sort((a, b) => cmp(splitResultPath(a.relPath).name, splitResultPath(b.relPath).name))
+			.sort((a, b) => byName(splitResultPath(a.relPath).name, splitResultPath(b.relPath).name))
 			.map((file) => ({
 				kind: "file",
 				key: `file:${file.path}`,
@@ -583,9 +582,9 @@ export function buildSearchTree(files: readonly SearchFileGroup[]): SearchTreeNo
 		};
 	};
 
-	const topFolders = [...root.dirs.values()].sort((a, b) => cmp(a.segment, b.segment)).map(buildDir);
+	const topFolders = [...root.dirs.values()].sort((a, b) => byName(a.segment, b.segment)).map(buildDir);
 	const topFiles: SearchTreeFile[] = [...root.files]
-		.sort((a, b) => cmp(splitResultPath(a.relPath).name, splitResultPath(b.relPath).name))
+		.sort((a, b) => byName(splitResultPath(a.relPath).name, splitResultPath(b.relPath).name))
 		.map((file) => ({
 			kind: "file",
 			key: `file:${file.path}`,

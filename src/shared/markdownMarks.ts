@@ -52,8 +52,12 @@ function partsOf(text: string): Part[] {
 			for (let i = first; i < end - 1; i++) if (cells[i]) return;
 			// A link's words end where the second of its marks stands.
 			const mark = own.length > 1 ? { name, span: { from, to, begins: own[0]!.to, ends: own[1]!.from } } : null;
+			// The blanks that keep a backtick apart from those around it are part of these.
+			if (mark && name === "InlineCode" && /^ .*[^ ].* $/s.test(text.slice(mark.span.begins, mark.span.ends)) && (text[mark.span.begins + 1] === "`" || text[mark.span.ends - 2] === "`")) mark.span.begins++, mark.span.ends--;
 			for (const part of parts.slice(first, end)) {
-				if (isSign) part.signs.push({ from, to });
+				// An address takes the marks behind it that end a highlight for its own.
+				const its = name === "URL" && /==$/.test(text.slice(from, to)) && /==[^\s=]/.test(text.slice(Math.max(part.from, text.lastIndexOf("\n", from) + 1), from) + text[from]) ? to - 2 : to;
+				if (isSign) part.signs.push({ from, to: its });
 				if (mark) part.marked.push(mark);
 			}
 		},
@@ -63,7 +67,12 @@ function partsOf(text: string): Part[] {
 		let words = text.slice(begin, end);
 		const hide = (from: number, to: number) => (words = words.slice(0, Math.max(from, 0)) + "\uE000".repeat(Math.min(to, words.length) - Math.max(from, 0)) + words.slice(to));
 		for (const { from, to } of signs) hide(from - begin, to - begin);
-		for (const { index, 0: sign } of [...words.matchAll(NAMED_LINK_OR_FOOTNOTE)]) signs.push({ from: begin + index, to: begin + index + sign.length }), hide(index, index + sign.length);
+		for (const { index, 0: sign } of [...words.matchAll(NAMED_LINK_OR_FOOTNOTE)]) {
+			const all = { from: begin + index, to: begin + index + sign.length };
+			signs.push(all), hide(index, index + sign.length);
+			// What the parser takes for a link in it is none.
+			for (let i = marked.length; i--; ) if (marked[i]!.name === "Link" && within(marked[i]!.span, all)) marked.splice(i, 1);
+		}
 		for (const { from, to } of findInlineMathSpans(words)) signs.push({ from: begin + from, to: begin + to }), hide(from, to);
 		for (const { index, 0: all } of words.matchAll(HIGHLIGHT)) {
 			const [from, to] = [begin + index, begin + index + all.length];
@@ -98,6 +107,7 @@ type Letter = { at: number; on: boolean; chosen: boolean; of: Marked | null; one
  * - Words that are chosen get one pair in each line, cell and paragraph, and words right beside them that have it are in
  *   that pair too. Within a longer pair they lose it alone.
  * - What is one sign, as a link by name or a piece of code is, has them around all of it.
+ * - In code what has no blank in it is one word, and one behind a backslash takes that along, which is no sign there.
  * - A cursor in a word or beside it is for that word, also where marks that are not shown stand between them. At the end
  *   of a pair's words the key goes out of the pair, and from right behind it in again: bold ends with the key that began it.
  * - Anywhere else there is an empty pair around the cursor, which goes with the next press.
@@ -139,6 +149,38 @@ export function toggleMarks(text: string, places: readonly Place[], marker: stri
 	const known = (at: number) => {
 		const { marked, signs } = partAt(at);
 		return marked.some(({ span }) => inMarks(at, span)) || signs.some((sign) => at >= sign.from && at < sign.to);
+	};
+
+	/**
+	 * Whether these marks are a pair that was put there and that the parser takes for something else, or for nothing. The
+	 * star behind the backslash of a path is a star for it, and with a star among the words the first pair ends there.
+	 */
+	const isPair = ({ from, ends }: Marked) => {
+		const escaped = (at: number) => partAt(at).signs.some((sign) => text[sign.from] === "\\" && sign.from === at - 1 && sign.to === at + 1);
+		const ofOne = (at: number) => partAt(at).marked.some((each) => isIts(each) && inMarks(at, each.span)) && !partAt(at).signs.some((sign) => at >= sign.from && at < sign.to);
+		return escaped(from) || escaped(ends) || (!known(from) && !known(ends)) || (ofOne(from) && !known(ends)) || (ofOne(ends) && !known(from));
+	};
+	/** What of the text is code with these words. Half an address was code with all of it, and half of it was so when it was taken off. */
+	const asCode = (place: Place): Place => {
+		let { from, to } = place;
+		if (marker !== "`" || !partAt(to).to) return place;
+		const inside = (at: number) => partAt(at).marked.find((each) => isIts(each) && at >= each.span.begins && at <= each.span.ends)?.span;
+		const [first, last] = [inside(from), inside(to)];
+		while (first && from > first.begins && /\S/.test(text[from - 1]!)) from--;
+		while (last && to < last.ends && /\S/.test(text[to]!)) to++;
+		// A link by name has blanks, and is one there too.
+		for (const { index, 0: sign } of first && first === last ? text.slice(first.begins, first.ends).matchAll(NAMED_LINK_OR_FOOTNOTE) : []) {
+			const [begins, ends] = [first!.begins + index, first!.begins + index + sign.length];
+			if (from < ends && to > begins) [from, to] = [Math.min(from, begins), Math.max(to, ends)];
+		}
+		while (!first && text[from - 1] === "\\") from--;
+		// Beside a backtick that is a letter the marks would be more backticks: all that is glued together is code then.
+		const { from: begin, to: end } = partAt(to);
+		if (!first && !last && (text[from - 1] === "`" || text[to] === "`")) {
+			while (from > begin && /\S/.test(text[from - 1]!) && !inside(from - 1)) from--;
+			while (to < end && /\S/.test(text[to]!) && !inside(to + 1)) to++;
+		}
+		return { from, to };
 	};
 
 	/** The word that a cursor is in or beside, or the sign that it is in. */
@@ -190,7 +232,8 @@ export function toggleMarks(text: string, places: readonly Place[], marker: stri
 	const runs: Place[] = [];
 	/** Where each place is afterwards, once all the edits are known. */
 	const then: (() => Place)[] = [];
-	for (const { from, to } of places) {
+	for (const each of places) {
+		const { from, to } = each.from < each.to ? asCode(each) : each;
 		const letters = (place: Place): Place => {
 			const has = lettersAround(text, place, marker);
 			if (has) edits.push({ from: has.from, to: has.begins, insert: "" }, { from: has.ends, to: has.to, insert: "" });
@@ -218,7 +261,7 @@ export function toggleMarks(text: string, places: readonly Place[], marker: stri
 			continue;
 		}
 		const empty = lettersAround(text, { from, to }, marker);
-		if (empty && !known(empty.from) && !known(empty.ends)) {
+		if (empty && isPair(empty)) {
 			edits.push({ from: empty.from, to: empty.to, insert: "" });
 			then.push(() => ({ from: before(empty.from), to: before(empty.from) }));
 			continue;
@@ -234,14 +277,14 @@ export function toggleMarks(text: string, places: readonly Place[], marker: stri
 			then.push(() => ({ from: before(from) + m, to: before(from) + m }));
 			continue;
 		}
-		const words = wordsIn(word);
+		const words = wordsIn(asCode(word));
 		if (words.length) runs.push(...words);
 		else letters(word);
 		const at = () => (from < word.to ? behind(from) : before(from));
 		then.push(() => ({ from: at(), to: at() }));
 	}
 
-	const regions = regionsOf(text, parts, runs, isIts, marker, known);
+	const regions = regionsOf(text, parts, runs, isIts, marker, isPair);
 	const lettersOf = regions.map(({ from, to, part, its, runs }): Letter[] => {
 		const [region, letters] = [{ from, to }, [] as Letter[]];
 		const signs = part.signs.filter((sign) => overlap(sign, region) && !its.some((span) => within(span, sign)));
@@ -291,7 +334,7 @@ type Region = Place & { part: Part; its: Marked[]; runs: Place[] };
  * Where marks change with those of the words in `runs`: these words, the pairs that hold some of them, and those right
  * beside them. A pair may go on in the next line of an item or a quote, whose sign is no word.
  */
-function regionsOf(text: string, parts: readonly Part[], runs: readonly Place[], isIts: (each: Named) => boolean, marker: string, known: (at: number) => boolean): Region[] {
+function regionsOf(text: string, parts: readonly Part[], runs: readonly Place[], isIts: (each: Named) => boolean, marker: string, isPair: (marks: Marked) => boolean): Region[] {
 	const regions = new Map<number, Region>();
 	const add = (place: Place) => {
 		const [first, end] = reached(parts, place);
@@ -312,18 +355,30 @@ function regionsOf(text: string, parts: readonly Part[], runs: readonly Place[],
 		region.runs.push(run);
 		// Marks right around it that are none for the parser, as in `**Total:**5`, go with the others.
 		const has = lettersAround(text, run, marker);
-		if (has && !known(has.from) && !known(has.ends)) its.push(has);
+		if (has && isPair(has)) {
+			// What the parser made of one of them is no pair then.
+			const shares = ({ from, to, begins, ends }: Marked) => [from, ends].some((at) => (at >= has.from && at < has.begins) || (at >= has.ends && at < has.to)) || (has.from >= from && has.from < begins) || (has.ends >= ends && has.ends < to);
+			region.its = [...its.filter((span) => !shares(span)), has];
+		}
 		for (const sign of part.signs) if (overlap(sign, run)) add(sign);
 		let [near, far] = [run.from, run.to];
 		while (near > part.from && isBlank(near - 1)) near--;
 		while (far < part.to && isBlank(far)) far++;
-		for (const span of its) if (span.from <= far && span.to >= near) add(span);
+		for (const span of region.its) if (span.from <= far && span.to >= near) add(span);
 	}
 	return [...regions].sort(([a], [b]) => a - b).map(([, region]) => region);
 }
 
+/** The marks before these words as code: other than the backticks in them, and than those that stand alone in what is `around`. */
+function codeMarks(words: string, around: string): string {
+	const has = new Set(`${words} ${around}`.match(/`+/g)?.map((run) => run.length));
+	let n = 1;
+	while (has.has(n)) n++;
+	return "`".repeat(n) + (/^`|`$/.test(words) ? " " : "");
+}
+
 /** What has to be written so that the letters of a part of a line that are to have the marks are those that have them. */
-function marksIn(text: string, region: Place, letters: Letter[], on: boolean, marker: string): TextChange[] {
+function marksIn(text: string, region: Region, letters: Letter[], on: boolean, marker: string): TextChange[] {
 	const isWord = ({ at, of }: Letter) => !of && /\S/.test(text[at]!);
 	const had = letters.map((letter) => letter.on);
 	for (const letter of letters) if (letter.chosen) letter.on = on;
@@ -342,13 +397,25 @@ function marksIn(text: string, region: Place, letters: Letter[], on: boolean, ma
 		if (on && before >= 0 && letters[before]!.on && letters[i]!.on) for (let blank = before + 1; blank < i; blank++) if (letters[blank]!.chosen || (marker !== "`" && (had[before] || had[i]))) letters[blank]!.on = true;
 		before = i;
 	}
-	const [opens, closes] = [new Set<number>(), new Set<number>()];
+	const [opens, closes] = [new Map<number, string>(), new Map<number, string>()];
+	/** The words around it that are no code: a backtick that stands alone there would begin some with one of the marks. */
+	const loose = () => {
+		const { from, to } = region.part;
+		let [out, at] = ["", from];
+		for (const { name, span } of region.part.marked) if (name === "InlineCode" && span.from >= at) (out += `${text.slice(at, span.from)} `), (at = span.to);
+		return out + text.slice(at, to);
+	};
 	const letterAt = (i: number, outside: string) => (letters[i] ? text[letters[i]!.at]! : outside);
 	const [left, right] = [text[region.from - 1] ?? " ", text[region.to] ?? " "];
 	for (let i = 0, end = 0; i < letters.length; i = end) {
 		end = i;
 		while (end < letters.length && letters[end]!.on === letters[i]!.on) end++;
 		if (!letters[i]!.on) continue;
+		const same = marker === "`" && region.its.find((span) => span.begins === letters[i]!.at && span.ends === letters[end - 1]!.at + 1);
+		if (same) {
+			opens.set(i, text.slice(same.from, same.begins)), closes.set(end, text.slice(same.ends, same.to));
+			continue;
+		}
 		// The marks stand at words: beside a blank they are none, nor between a word and a colon that is left alone with
 		// them. Other marks, and what is one sign, are gone past with all that is between them.
 		let [open, close] = [i, end];
@@ -371,12 +438,15 @@ function marksIn(text: string, region: Place, letters: Letter[], on: boolean, ma
 			close--;
 			while (over && close > open && letters[close - 1]!.at >= over.from) close--;
 		}
-		if (open < close) opens.add(open), closes.add(close);
+		if (open === close) continue;
+		const its = letters.slice(open, close).map(({ at }) => text[at]).join("");
+		const marks = marker === "`" ? codeMarks(its, loose()) : marker;
+		opens.set(open, marks), closes.set(close, [...marks].reverse().join(""));
 	}
 	const edits: TextChange[] = [];
 	for (let i = 0; i <= letters.length; i++) {
 		const [from, to] = [i ? letters[i - 1]!.at + 1 : region.from, letters[i]?.at ?? region.to];
-		const insert = (closes.has(i) ? marker : "") + (opens.has(i) ? marker : "");
+		const insert = (closes.get(i) ?? "") + (opens.get(i) ?? "");
 		if (text.slice(from, to) !== insert) edits.push({ from, to, insert });
 	}
 	return edits;

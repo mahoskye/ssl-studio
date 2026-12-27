@@ -7,6 +7,7 @@ import { createAsyncQuery } from "../asyncQuery";
 import { snippetAsText, TEMPLATES, type Template } from "../../shared/houseStyle";
 import { CALLOUT_PRESETS } from "../../shared/markdownEdit";
 import { createEmptyTable } from "../../shared/markdownTables";
+import { byName } from "../../shared/nameOrder";
 import { baseName, relativeTo } from "../../shared/paths";
 import { isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
@@ -514,7 +515,7 @@ export function Palette() {
 					if (d.group === "registries") return 5;
 					return 6;
 				};
-				return rank(a) - rank(b) || docDisplayName(a).localeCompare(docDisplayName(b), undefined, { sensitivity: "base" });
+				return rank(a) - rank(b) || byName(docDisplayName(a), docDisplayName(b));
 			});
 	const workspaceTickets = () =>
 		docs()

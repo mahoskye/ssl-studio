@@ -195,6 +195,7 @@ Append-only log of changes from the initial design.
 | `2026-12-26` | Whole name + Enter | Taken from list | Enter after a name typed in full starts the next line; one typed in part is completed. |
 | `2026-12-26` | Two files in sight | Saved the other | A press into a pane, on a table's cell too, makes it the one that commands are for. |
 | `2026-12-26` | Box in other pane | Saved that file | Commands are for the pane with the keyboard; a press that leaves it elsewhere changes nothing. |
+| `2026-12-27` | Others write | Taken for Enter | An empty line or a `;` that another program writes indents nothing at the cursor. |
 
 ---
 

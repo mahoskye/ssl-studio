@@ -1,9 +1,19 @@
 // Which lines of a Markdown document are words, asked of the parser the document editor draws it with.
-import { GFM, parser } from "@lezer/markdown";
+import { GFM, parser, type LeafBlock, type LeafBlockParser, type BlockContext, type MarkdownConfig } from "@lezer/markdown";
 import { bodyOffset } from "./frontMatter";
 
+type LeafParser = (cx: BlockContext, leaf: LeafBlock) => LeafBlockParser | null;
+/** How the parser tells where a link is defined. It gives that to nobody, and its next version may name it otherwise: then nothing is a definition here. */
+const { blockNames, leafBlockParsers } = parser as unknown as { blockNames: string[]; leafBlockParsers: (LeafParser | undefined)[] };
+const linkDefined = leafBlockParsers[blockNames.indexOf("LinkReference")];
+/**
+ * `[^1]: word` is a footnote and its word is one, whatever number of them there are. The parser takes a single one for the
+ * address of a link, in which nothing can be bold.
+ */
+export const FOOTNOTES: MarkdownConfig = { parseBlock: [{ name: "LinkReference", leaf: (cx, leaf) => (leaf.content.startsWith("[^") ? null : (linkDefined?.(cx, leaf) ?? null)) }] };
+
 /** The parser that a document is drawn with. */
-export const reader = parser.configure([GFM]);
+export const reader = parser.configure([GFM, FOOTNOTES]);
 /** What is no words, whatever it stands in: a quote, a callout, the items of a list. */
 const NO_WORDS = new Set(["FencedCode", "CodeBlock", "HTMLBlock", "CommentBlock", "ProcessingInstructionBlock", "LinkReference", "HorizontalRule", "Table"]);
 /** The marks before a line's own words: of quotes and of a list's items. */

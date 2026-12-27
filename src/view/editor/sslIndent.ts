@@ -14,6 +14,7 @@ import { columnAfterIndent, newLineIndent, newLineQuestion, ownLineIndent, ownLi
 import { session } from "../lsp/session";
 import { folderForPath, isPathReadOnly, resolveLiveSettingsForPath, state } from "../state";
 import { monaco, sslCommentTokens } from "./monaco";
+import { writtenElsewhere } from "./writeAnew";
 
 function modelPathOf(model: monaco.editor.ITextModel): string | undefined {
 	return model.uri?.scheme === "file" ? model.uri.fsPath || model.uri.path : model.uri?.path;
@@ -211,7 +212,7 @@ export function installFormatterIndent(editor: monaco.editor.IStandaloneCodeEdit
 	const typing = editor.onDidChangeModelContent((event) => {
 		if (applying || event.isUndoing || event.isRedoing || event.isFlush) return;
 		const model = editor.getModel();
-		if (!model || model.getLanguageId() !== "ssl" || !editor.hasTextFocus()) return;
+		if (!model || model.getLanguageId() !== "ssl" || !editor.hasTextFocus() || writtenElsewhere(model)) return;
 		// The cursors are put after what was typed once the change is made: they are read then, and nothing is drawn between.
 		if (event.changes.some((change) => change.text === ";" || change.text.includes("\n")))
 			queueMicrotask(() => {

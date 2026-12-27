@@ -4,7 +4,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { WorkspaceFiles } from "../src/bun/workspace";
+import { byName } from "../src/shared/nameOrder";
 import { nodePlaces, procedureGroups, type Node } from "../src/view/blocks/model";
+import { choices } from "../src/view/graph/model";
+import { buildGitFileTree } from "../src/view/panels/gitTree";
+import { sortProjectProblemFiles } from "../src/view/panels/problemsModel";
+import { buildSearchTree } from "../src/view/panels/searchLines";
 
 let root: string;
 beforeAll(() => {
@@ -20,6 +25,29 @@ const node = (kind: Node["kind"], start: number, children: Node[] = [], more: Pa
 test("search lists files by name, whatever order the disk gives them in", async () => {
 	const hits = await new WorkspaceFiles(root).search("nFound", {} as any);
 	expect(hits.map((h) => basename(h.path))).toEqual(["Last.ssl", ...[2, 5, 9, 10, 31, 41, 60, 77, 83, 98].map((n) => `Export${n}.ssl`)]);
+});
+
+test("files and scripts are listed as one counts, whatever their capitals, in every list of them", () => {
+	const mixed = ["Export10.ssl", "export2.ssl", "Export98.ssl", "Export9.ssl", "Export1.ssl"];
+	const counted = ["Export1.ssl", "export2.ssl", "Export9.ssl", "Export10.ssl", "Export98.ssl"];
+	expect([...mixed].sort(byName)).toEqual(counted);
+	expect(["2.10.0", "2.9.0", "2.9", "WAT-1000", "WAT-99"].sort(byName)).toEqual(["2.9", "2.9.0", "2.10.0", "WAT-99", "WAT-1000"]);
+	// Two that are alike to a reader are in the same order whichever comes first.
+	expect([["a.ssl", "A.ssl"].sort(byName), ["A.ssl", "a.ssl"].sort(byName)]).toEqual([["A.ssl", "a.ssl"], ["A.ssl", "a.ssl"]]);
+
+	// The Explorer, with its folders first.
+	expect(new WorkspaceFiles(root).list(root).map((each) => each.name)).toEqual(["Audit", ...[2, 5, 9, 10, 31, 41, 60, 77, 83, 98].map((n) => `Export${n}.ssl`)]);
+	// Source Control as a tree, beside the folders and in one.
+	const names = (nodes: readonly { name: string; children?: unknown }[]): string[] => nodes.flatMap((each) => [each.name, ...names((each.children as typeof nodes) ?? [])]);
+	const inFolders = (folder: string) => mixed.map((name) => `${folder}${name}`);
+	expect(names(buildGitFileTree([...inFolders("v10/"), ...inFolders("v9/"), ...mixed].map((relPath) => ({ relPath, file: { path: relPath } as any })), "changes"))).toEqual(["v9", ...counted, "v10", ...counted, ...counted]);
+	// What Search found, likewise.
+	expect(names(buildSearchTree([...inFolders("v10/"), ...inFolders("v9/"), ...mixed].map((relPath) => ({ relPath, path: relPath, lines: [], matchCount: 1 }) as any)))).toEqual(["v9", ...counted, "v10", ...counted, ...counted]);
+	// The files of the Problems, and its table sorted by file.
+	const tally = { errors: 1, warnings: 0, infos: 0, total: 1 } as any;
+	expect(sortProjectProblemFiles(mixed.map((name) => ({ canonPath: name, tally }) as any), new Set(), (each) => each.canonPath).map((each) => each.canonPath)).toEqual(counted);
+	// The scripts and procedures to choose from in the call graph.
+	expect(choices({ nodes: mixed.map((name) => ({ id: name, name, path: name, kind: "procedure" }) as any) }, (path) => path).map((each) => each.name)).toEqual(counted);
 });
 
 test("the place of every node of a long script is found in one walk", () => {

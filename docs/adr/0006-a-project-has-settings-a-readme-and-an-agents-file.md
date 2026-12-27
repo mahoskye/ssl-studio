@@ -1,6 +1,8 @@
 # ADR 0006: A project has settings, a README and an AGENTS file
 
-**Status:** Accepted
+**Status:** Accepted; one point superseded by
+[ADR 0102](0102-what-a-folder-lacks-is-offered-where-it-is-looked-for.md)
+(where a folder that is not set up is offered it)
 **Date:** 2026-11-09
 **Decided by:** the user asked for project settings in a dot directory (TOML or
 YAML), a README and an agents document at the root, and a side panel for the

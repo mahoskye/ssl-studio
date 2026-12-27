@@ -5,6 +5,7 @@ import { isCatalog } from "./projectDocs";
 import type { DocFile } from "./protocol";
 import { extractQueriedTablesFromSql, parseCreateTables, sqlTablesToMarkdown } from "./sqlSchema";
 import { room, type ContextBudget } from "./contextBudget";
+import { byName } from "./nameOrder";
 
 const SCHEMA_EXT_RE = /\.(md|markdown|sql|ddl|pks|pkb)$/i;
 const DROPPED_NOTE_RE = /\[deprecated\s*\/\s*dropped in sql\]/i;
@@ -330,7 +331,7 @@ export function referencedSchemaTables(codeText: string, files: readonly DocFile
 	const ordered = [...schemaDocs].sort((a, b) => {
 		const aMd = /\.(md|markdown)$/i.test(a.name) ? 0 : 1;
 		const bMd = /\.(md|markdown)$/i.test(b.name) ? 0 : 1;
-		return aMd - bMd || a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+		return aMd - bMd || byName(a.name, b.name);
 	});
 	const found: DocFile[] = [];
 	const seenKeys = new Set<string>();

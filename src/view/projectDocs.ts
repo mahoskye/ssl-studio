@@ -132,6 +132,7 @@ import { recall, remember } from "./graph/canvas";
 import { tasks, taskTally, toggleTask } from "../shared/tasks";
 import type { LinkMend } from "../shared/docChecks";
 import { bareNameTarget, isPictureName, linkFile, linkWritten, ownLinkEdits, rewriteHeadingReferences, withLinkFiles, type LinkEdit } from "../shared/docLinks";
+import { byName } from "../shared/nameOrder";
 import { parsePlan, printPlan, isPlanPath } from "./plan/model";
 import { createFileWithText, docs, isMarkdown, statusesUsed } from "./project";
 import {
@@ -626,7 +627,7 @@ export async function importTickets(given?: string) {
 		.map((path) => (isInside(startRoot, path) ? relativeTo(startRoot, path) : path).split("\\").join("/"))
 		.filter((path) => exported.test(path) && notProjectJson(joinPath(startRoot, path)) && !canonical(joinPath(startRoot, path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|registries|schema)\//.test(path));
 	const called = (path: string) => (path === inFolder ? 2 : /jira|export|ticket|issue|backlog/i.test(baseName(path)) ? 1 : 0);
-	const files = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])].sort((a, b) => called(b) - called(a) || a.localeCompare(b));
+	const files = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])].sort((a, b) => called(b) - called(a) || byName(a, b));
 	if (given && isInside(startRoot, given)) typed = relativeTo(startRoot, given).split("\\").join("/");
 	// With none that looks like one, the app's own dialog is the shorter way.
 	else if (files.some(called) || (files.length && state.info?.host !== "app")) {
@@ -4505,7 +4506,7 @@ export async function linkSchemaDocToSql(mdPath: string): Promise<void> {
 		.sort((a, b) => {
 			const aSame = baseName(a.name).replace(/\.[^.]+$/, "").toLowerCase() === stem.toLowerCase() ? 0 : 1;
 			const bSame = baseName(b.name).replace(/\.[^.]+$/, "").toLowerCase() === stem.toLowerCase() ? 0 : 1;
-			return aSame - bSame || a.name.localeCompare(b.name);
+			return aSame - bSame || byName(a.name, b.name);
 		});
 
 	const GENERATE = "__generate__";

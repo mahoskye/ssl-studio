@@ -55,7 +55,7 @@ import { choose } from "../dialogs";
 import { chooseFromMenu } from "./RowMenu";
 import { rowPick } from "./rowPick";
 import { SectionSplitter } from "./SectionSplitter";
-import { IconButton, Row, Rows, type Point, type RowsApi } from "./Rows";
+import { IconButton, ReadOnlyLine, Row, Rows, type Point, type RowsApi } from "./Rows";
 
 const { show: SHOW, open: OPEN, stage: STAGE, unstage: UNSTAGE, stash: STASH, discard: DISCARD, trash: TRASH, copyPath: COPY_PATH, copyRelative: COPY_RELATIVE, copyName: COPY_NAME, showInExplorer: SHOW_EXPLORER } = GIT_ACTIONS;
 
@@ -2104,10 +2104,7 @@ export function GitPanel() {
 							</Show>
 							<Show when={st()}>
 								<Show when={isRo()}>
-									<div class="panel-ro-banner git-repo-ro-banner" role="status">
-										<Icon name="lock" />
-										<span>Read-only folder — diffs, log, and blame remain viewable; staging, discarding, and commits are disabled.</span>
-									</div>
+									<ReadOnlyLine what="folder" off="Changes, the log and who wrote a line can be looked at. Staging, discarding and committing are off." />
 								</Show>
 								<Show when={isPrim()}>
 									<BranchMismatchBanner />
@@ -2375,10 +2372,7 @@ export function GitPanel() {
 				</section>
 			</Show>
 			<Show when={!multiRepo() && repoReadOnly()}>
-				<div class="panel-ro-banner" role="status">
-					<Icon name="lock" />
-					<span>Read-only folder — diffs, log, and blame remain viewable; staging, discarding, and commits are disabled.</span>
-				</div>
+				<ReadOnlyLine what="folder" off="Changes, the log and who wrote a line can be looked at. Staging, discarding and committing are off." />
 			</Show>
 			<Show when={gitFailure()}>
 				<p class="hint warn" role="alert">

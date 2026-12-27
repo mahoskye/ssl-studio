@@ -2,6 +2,7 @@
 // helpers for the Problems panel. Always prioritizes the active file at the top
 // with clear delineation from workspace-wide project findings.
 import type { Diagnostic } from "../lsp/session";
+import { byName } from "../../shared/nameOrder";
 import { redactSecrets } from "../../shared/redact";
 
 /** Maximum diagnostic rows rendered per file in Tree view to keep DOM bounded. */
@@ -146,7 +147,7 @@ export function sortProjectProblemFiles(
 		if (bOpen !== aOpen) return bOpen - aOpen;
 
 		if (b.tally.total !== a.tally.total) return b.tally.total - a.tally.total;
-		return displayPath(a).localeCompare(displayPath(b), undefined, { sensitivity: "base" });
+		return byName(displayPath(a), displayPath(b));
 	});
 }
 
@@ -279,7 +280,7 @@ export function buildProblemTableRows(
 				cmp = a.diagnostic.message.localeCompare(b.diagnostic.message, undefined, { sensitivity: "base" });
 				break;
 			case "file":
-				cmp = a.relPath.localeCompare(b.relPath, undefined, { sensitivity: "base" }) || a.diagnostic.line - b.diagnostic.line;
+				cmp = byName(a.relPath, b.relPath) || a.diagnostic.line - b.diagnostic.line;
 				break;
 		}
 		if (cmp !== 0) return cmp * factor;

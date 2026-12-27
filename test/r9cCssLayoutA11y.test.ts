@@ -350,22 +350,6 @@ describe("R9C strict Z-index hierarchy across all stylesheets, cmTheme.ts & cmCo
 	});
 });
 
-describe("The set-up offer in a narrow window", () => {
-	test("its two answers go under the text as a pair, rather than leave the text a word to a line", () => {
-		const bar = blockOf(styleCss, /^\.setup-bar\s*\{/m);
-		expect(bar).toContain("flex-wrap: wrap;");
-		expect(bar).toContain("justify-content: flex-end;");
-		// The text asks for a measure it can be read at; with less than that beside the answers, they wrap.
-		expect(blockOf(styleCss, /^\.setup-bar span\s*\{/m)).toContain("flex: 1 1 calc(260px * var(--ui-scale));");
-		expect(blockOf(styleCss, /^\.setup-actions\s*\{/m)).toContain("flex: none;");
-		// One group, so "Not now" never drops to a row of its own under "Set up project".
-		const app = read("src/view/App.tsx");
-		const group = /<div class="setup-actions">([\s\S]*?)<\/div>/.exec(app)?.[1] ?? "";
-		expect(group).toContain("Set up project");
-		expect(group).toContain("Not now");
-	});
-});
-
 describe("R9C WCAG AA contrast & opacity fixes across all 27 themes", () => {
 	test("contrast-destroying opacity reductions are removed on muted/syntax/interactive text", () => {
 		expect(blockOf(styleCss, /\.cmd-center-search\s*\{/)).not.toContain("opacity");

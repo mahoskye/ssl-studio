@@ -2452,13 +2452,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 
 /* Project: the set-up offer, the Docs panel and rendered Markdown. */
 /* The text keeps a readable measure: where there is less than that beside the two answers, they go under it, to the right, instead of leaving it a word to a line. */
-.setup-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-3) var(--space-4); padding: var(--space-3) var(--space-5); font-size: var(--text-md); background: var(--side-bg); border-bottom: 1px solid var(--border); }
-.setup-bar span { flex: 1 1 calc(260px * var(--ui-scale)); min-width: 0; }
-.setup-actions { flex: none; display: flex; align-items: center; gap: var(--space-4); }
-.setup-bar button { white-space: nowrap; }
-.setup-bar button:not(.primary) { padding: var(--space-3) var(--space-5); color: var(--muted); }
-.docs-setup { padding: 0 var(--space-5) var(--space-4); }
-.docs-setup .hint { margin: 0 0 var(--space-4); }
+.docs-setup button.link { padding: 0; white-space: nowrap; }
+.panel-read-only { display: flex; align-items: center; gap: var(--space-2); }
 .group-head .folder { text-transform: none; letter-spacing: 0; }
 /* A heading that folds its group: a bar across the list with its own ground and a twisty, so that it is not taken for one of the files under it. */
 .group-head.foldable, .doc-kind.foldable { display: flex; align-items: center; gap: var(--space-2); cursor: pointer; user-select: none; white-space: nowrap; }
@@ -6130,9 +6125,6 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .git-repo-section-body .git-empty-repo.compact {
 	margin: var(--space-1) var(--space-3) var(--space-2);
 	gap: var(--space-2);
-}
-.git-repo-ro-banner {
-	margin: 0 var(--space-3) var(--space-2);
 }
 .git-graph-repo-tag {
 	font-size: var(--text-xs);

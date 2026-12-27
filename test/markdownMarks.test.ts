@@ -364,3 +364,75 @@ describe("bold and its like over more than one run of words", () => {
 		expect(wrong.slice(0, wrong.length > 2 ? 5 : 0)).toEqual([]);
 	}, 30_000);
 });
+
+describe("Marks beside what the parser takes for something else", () => {
+	/** What the key makes of the text, once and once more, with the cursor `¦` or what is chosen between « and ». */
+	const pressed = (marked: string, marker: string) => {
+		const text = marked.replace(/[«»¦]/g, "");
+		const from = marked.search(/[«¦]/);
+		const place = { from, to: marked.includes("¦") ? from : marked.indexOf("»") - 1 };
+		const once = toggledAt(text, [place], marker);
+		const again = toggledAt(once.text, once.chosen, marker);
+		return [once.text, again.text === text ? "as it was" : again.text];
+	};
+	test("on a word of a path, right behind its backslash, they go on and off again", () => {
+		for (const marker of ["**", "*", "~~", "=="]) {
+			for (const [text, words] of [["in C:\\temp\\«report» now", "report"], ["in C:\\temp\\rep¦ort now", "report"], ["«C:\\temp\\» now", "C:\\temp\\"], ["D:\\lims\\«in»\\labels", "in"]] as const)
+				expect(pressed(text, marker)).toEqual([text.replace(/[«»¦]/g, "").replace(words, () => marker + words + marker), "as it was"]);
+			expect(pressed("| «C:\\temp\\» | b |\n| --- | --- |\n| c | d |", marker)[1]).toBe("as it was");
+		}
+	});
+	test("as code such a word takes its backslash along, and the next piece of code stays one", () => {
+		expect(pressed("in D:\\logs\\«today» press `Run` once", "`")).toEqual(["in D:\\logs`\\today` press `Run` once", "as it was"]);
+		expect(pressed("in D:\\logs\\to¦day press `Run` once", "`")).toEqual(["in D:\\logs`\\today` press `Run` once", "as it was"]);
+	});
+	test("code with backticks in it keeps the marks it has, and what has some gets more", () => {
+		expect(pressed("Run ``x`y`` «then» stop", "`")).toEqual(["Run ``x`y`` `then` stop", "as it was"]);
+		expect(pressed("a `` `b `` «c» d", "`")).toEqual(["a `` `b `` `c` d", "as it was"]);
+		expect(pressed("Run ``ab`` «then» stop", "`")).toEqual(["Run ``ab`` `then` stop", "as it was"]);
+		expect(pressed("«a ` b» c", "`")).toEqual(["``a ` b`` c", "as it was"]);
+		expect(pressed("x «`» y", "`")).toEqual(["x `` ` `` y", "as it was"]);
+		expect(pressed("Run ``x¦`y`` then", "`")).toEqual(["Run x`y then", "as it was"]);
+		// A backtick that stands alone would begin code with one mark.
+		expect(pressed("x`y and «that»", "`")).toEqual(["x`y and ``that``", "as it was"]);
+	});
+	test("half an address or a footnote's sign is code with all of it, and so it is taken off", () => {
+		expect(pressed("see «https://a.example/»docs x", "`")).toEqual(["see `https://a.example/docs` x", "as it was"]);
+		expect(pressed("see [^«1] and https://a.ex»ample/docs x", "`")).toEqual(["see `[^1] and https://a.example/docs` x", "as it was"]);
+		expect(pressed("[[No¦ te]] x", "`")).toEqual(["`[[No te]]` x", "as it was"]);
+		// Of two words in code the other one stays.
+		expect(pressed("`one t¦wo` x", "`")[0]).toBe("`one` two x");
+	});
+	test("a footnote's only word, and an address, have them once", () => {
+		for (const marker of ["**", "*", "~~", "==", "`"]) {
+			expect(pressed("[^1]: «tomorrow»", marker)).toEqual([`[^1]: ${marker}tomorrow${marker}`, "as it was"]);
+			expect(pressed("see https://lims.example/he¦lp now", marker)).toEqual([`see ${marker}https://lims.example/help${marker} now`, "as it was"]);
+		}
+		expect(pressed("x == 1 https://lims.example/q?a=¦b==", "==")[0]).toBe("x == 1 ==https://lims.example/q?a=b====");
+	});
+	test("a star among the words ends no pair", () => {
+		expect(pressed("«a*b» x", "*")).toEqual(["*a*b* x", "as it was"]);
+	});
+	test("in odd texts by chance the second press takes off what the first one put there", () => {
+		const signs = ["C:\\temp\\report", "D:\\lims\\in\\labels", "C:\\temp\\", "https://lims.example/help", "``x`y``", "`` `b ``", "`co de`", "[^1]", "[[No te]]", "a\\_b", "ab", "cd ef", "(gh)", "ij,", "**bo ld**", "*it*", "==hi gh==", "~~st~~", "[li nk](u)", "snake_case", "<b>t</b>", "&amp;", "$x$"];
+		const leads = ["", "- ", "> ", "[^2]: ", "## ", "- [ ] "];
+		let seed = 11;
+		const random = (n: number) => ((seed = (seed * 48271) % 2147483647), seed % n);
+		let tried = 0;
+		for (let i = 0; i < 3_000; i++) {
+			const [lead, some] = [leads[random(leads.length)]!, Array.from({ length: 1 + random(4) }, () => signs[random(signs.length)]!)];
+			const [nth, marker] = [random(some.length), ["**", "*", "`", "==", "~~"][random(5)]!];
+			const begin = lead.length + some.slice(0, nth).reduce((sum, each) => sum + each.length + 1, 0);
+			const word = /[a-z]{2,}/.exec(some[nth]!);
+			if (!word) continue;
+			const text = lead + some.join(" ");
+			const place = random(2) ? { from: begin, to: begin + some[nth]!.length } : { from: begin + word.index + 1, to: begin + word.index + 1 };
+			const once = toggledAt(text, [place], marker);
+			if (once.text.length <= text.length) continue;
+			tried++;
+			const again = toggledAt(once.text, once.chosen, marker).text;
+			if (again !== text) throw new Error(JSON.stringify([marker, text, place, once.text, again]));
+		}
+		expect(tried).toBeGreaterThan(1_500);
+	});
+});

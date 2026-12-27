@@ -16,6 +16,7 @@ Match the established surface precedent rather than inventing new chrome:
 - **Markdown authoring:** Obsidian. Keep prose top-first; place metadata and inspectors in the shared right-hand Document panel.
 - **CSV / TSV registries:** Excel / Google Sheets.
 - **Plans & Call Graph:** Excalidraw / Miro.
+- **Offers (ADR 0102):** What a folder or a document could have and has not is offered in the panel or page where it is looked for, as one quiet line with a link. Never a strip over the editors, never a filled button beside somebody's work, and never something that comes back after "Not now". That a folder is read-only is one line in a panel (`ReadOnlyLine`), not a box in the colour of a warning.
 - **Panel filters (ADR 0050):** Keep list filters out of sight until requested. Put categorical filters in a header funnel menu (`filter` / `filter-filled` icon, accented when active) and render a removable chip under the panel title only while a filter is active.
 
 ## Solid 2.0.3 Patterns

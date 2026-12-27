@@ -49,6 +49,7 @@ import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
 import { defaultLayout, type DocFile, type GitMergeHow, type GitMergeResult, type Settings, type SettingsPatch } from "../shared/protocol";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
+import { byName } from "../shared/nameOrder";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { resolveMarkdownMode, resolvePlanMode, resolveTableTextMode } from "../shared/viewModes";
 import { installRecentTabs, stepRecent } from "./recentTabs";
@@ -2123,7 +2124,7 @@ async function promoteQuestionCommand() {
 	}
 	const questions = allDocs
 		.filter((d) => d.exists && !isCatalog(d) && d.group === "knowledge" && d.kind === "questions" && !isPathReadOnly(d.path))
-		.sort((a, b) => Number(toneOf(b.status) === "done") - Number(toneOf(a.status) === "done") || a.name.localeCompare(b.name));
+		.sort((a, b) => Number(toneOf(b.status) === "done") - Number(toneOf(a.status) === "done") || byName(a.name, b.name));
 	if (!questions.length) return notify("No writable question documents exist in this project yet.");
 	const chosen = await quickPick<DocFile>({
 		title: "Promote question to decision (ADR)",

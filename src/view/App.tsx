@@ -35,7 +35,7 @@ import { Reference } from "./panels/Reference";
 import { Health } from "./panels/Health";
 import { countActivityHealthWarnings } from "./panels/healthModel";
 import { Docs } from "./panels/Docs";
-import { docs, setUpProject, useProject } from "./project";
+import { docs, useProject } from "./project";
 import { StyleProfile } from "./StyleProfile";
 import { AgentPanel } from "./agent/Agent";
 import { answerUnseen, useAgentOutOfSight } from "./agent/outOfSight";
@@ -51,7 +51,7 @@ import { useNavigation } from "./navigation";
 import { Notices } from "./Notices";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
-import { activeDoc, activePath, dismiss, displayName, effectiveSettingsForPath, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isPrimaryReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, outlived, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
+import { activeDoc, activePath, dismiss, displayName, effectiveSettingsForPath, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, outlived, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
 import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
 import { Welcome } from "./Welcome";
@@ -648,8 +648,7 @@ export function App() {
 	const [centerH, setCenterH] = createSignal(0);
 	const measureCenter = () => {
 		if (!centerEl) return;
-		const setup = centerEl.querySelector<HTMLElement>(".setup-bar");
-		setCenterH(Math.max(0, centerEl.clientHeight - (setup?.offsetHeight ?? 0)));
+		setCenterH(centerEl.clientHeight);
 	};
 	onSettled(keepKeyboard);
 	onSettled(() => {
@@ -659,14 +658,6 @@ export function App() {
 		ro.observe(centerEl);
 		return () => ro.disconnect();
 	});
-	const setupBarVisible = createMemo(() => Boolean(state.project && !state.project.configured && !state.setupDismissed && !isPrimaryReadOnly()));
-	createEffect(
-		() => setupBarVisible(),
-		() => {
-			// Re-measure when the setup bar appears or is dismissed.
-			queueMicrotask(measureCenter);
-		},
-	);
 	// Closing the bottom panel clears maximize so reopening shows the editor beside it.
 	createEffect(
 		() => !layout().bottom && state.bottomMaximized,
@@ -925,18 +916,7 @@ export function App() {
 				/>
 			</Show>
 			<main class={["center", { "at-the-edge": !(fit().right > 0 && state.workspace) }]} ref={centerEl}>
-				<Show when={setupBarVisible() && !state.info?.selftest}>
-					<div class="setup-bar" role="status">
-						<span>This folder is not set up as a project. Setting it up adds project settings and the files it has not yet, such as an AGENTS file; nothing is overwritten.</span>
-						{/* The two answers keep together: where the text has too little room beside them, they go under it as a pair. */}
-						<div class="setup-actions">
-							<button class="primary" onClick={() => void setUpProject()}>
-								Set up project
-							</button>
-							<button onClick={() => setState((s) => { s.setupDismissed = true; })}>Not now</button>
-						</div>
-					</div>
-				</Show>
+				{/* Nothing stands over the editors: what a folder has not is offered where it is looked for (ADR 0102). */}
 				<div class={["editors", { split: state.centerView === "editors" && !review() && state.groups.length > 1, "panel-maximized": layout().bottom && Boolean(state.workspace) && isBottomMaximized() }]}>
 					<Show when={state.workspace} fallback={<Welcome />}>
 						<Show when={graphMounted() ? graphInstance() : 0} keyed>

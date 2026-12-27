@@ -1777,6 +1777,45 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 		}
 	});
 
+	test("[REQ-10] a line that another program writes is no Enter: nothing is indented for it, nor for a ; that comes from there", async () => {
+		const { writeAnew } = await import("../src/view/editor/writeAnew");
+		setState((s) => {
+			s.lsp = { state: "running" };
+			s.settings.indentOnType = true;
+		});
+		flush();
+		let asked = 0;
+		const origFormatText = session.formatText.bind(session);
+		Object.defineProperty(session, "answering", { configurable: true, get: () => true });
+		(session as any).formatText = async () => (asked++, "\tsslStudioIndentProbe;\n");
+		const text = ":IF bOk;\nx := 1;\n:ENDIF;\n:RETURN 1\n";
+		const model = createFakeModel(text, "ssl", makeUri("file", "/ws/elsewhere.ssl"));
+		const disp = installFormatterIndent({
+			getModel: () => model,
+			hasTextFocus: () => true,
+			getOption: () => false,
+			getSelections: () => [new FakeSelection(2, 5, 2, 5)],
+			pushUndoStop() {},
+			onDidChangeModelContent: (fn: any) => model.onDidChangeContent(fn),
+			executeEdits: () => (asked++, true),
+		} as any);
+		try {
+			writeAnew(model, text.replace(":RETURN", "\n:RETURN"), []);
+			writeAnew(model, model.getValue().replace(":RETURN 1", ":RETURN 1;"), []);
+			await sleep(15);
+			expect([model.getValue(), asked]).toEqual([":IF bOk;\nx := 1;\n:ENDIF;\n\n:RETURN 1;\n", 0]);
+			// The same change by hand is one.
+			model.pushEditOperations([], [{ range: { startLineNumber: 4, startColumn: 1, endLineNumber: 4, endColumn: 1 }, text: "\n" }], () => null);
+			await sleep(15);
+			expect(asked).toBeGreaterThan(0);
+		} finally {
+			disp.dispose();
+			(session as any).formatText = origFormatText;
+			delete (session as any).answering;
+			model.dispose();
+		}
+	});
+
 	test("[REQ-10] Enter under a line that opens a block goes one level in at once, and a ; that ends one takes its line back out, with nothing asked and the formatter's indentation off", async () => {
 		const { loadGrammar, resetGrammarForTest } = await import("../src/view/editor/textmate");
 		const origFetch = globalThis.fetch;

@@ -1,6 +1,7 @@
 // Graph mode's data: scripts, their regions and procedures, and the calls
 // between procedures, class relations and data sources. It comes whole from the
 // language server's call graph (`ssl/callGraph`, L2 in docs/LSP-REQUESTS.md).
+import { byName } from "../../shared/nameOrder";
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
 import type { WorkspaceFolder } from "../../shared/protocol";
 import { folderForPath as findFolderForPath, isInsideAnyRoot } from "../../shared/workspaceFile";
@@ -161,7 +162,7 @@ export function aroundFocus(graph: Pick<Graph, "nodes" | "scripts">, edges: read
 	const whole = focus.endsWith("#");
 	const inFocus = (id: string) => (whole ? scriptOf(id) === focus.slice(0, -1) : id === focus);
 	const link = (e: GraphEdge, other: string, own: string): FocusLink => ({ other: proc(other), own: proc(own), count: Math.max(1, e.sites.length), relation: relationOf(e.kind) });
-	const order = (a: FocusLink, b: FocusLink) => a.other.path.localeCompare(b.other.path) || a.other.name.localeCompare(b.other.name) || a.own.name.localeCompare(b.own.name) || a.relation.localeCompare(b.relation);
+	const order = (a: FocusLink, b: FocusLink) => byName(a.other.path, b.other.path) || byName(a.other.name, b.other.name) || byName(a.own.name, b.own.name) || a.relation.localeCompare(b.relation);
 	return {
 		callers: edges.filter((e) => inFocus(e.to) && !inFocus(e.from)).map((e) => link(e, e.from, e.to)).sort(order),
 		callees: edges.filter((e) => inFocus(e.from) && !inFocus(e.to)).map((e) => link(e, e.to, e.from)).sort(order),
@@ -178,12 +179,11 @@ export function callList(graph: Graph, edges: GraphEdge[]): ListedScript[] {
 		if (!callers.has(from.id)) callers.set(from.id, { ...from, calls: [] });
 		callers.get(from.id)!.calls.push({ ...proc(e.to), crossScript: e.crossScript, count: Math.max(1, e.sites.length), relation: relationOf(e.kind) });
 	}
-	const byName = (a: ListedProc, b: ListedProc) => a.name.localeCompare(b.name);
 	return [...scripts]
-		.sort(([a], [b]) => a.localeCompare(b))
+		.sort(([a], [b]) => byName(a, b))
 		.map(([path, callers]) => ({
 			path,
-			callers: [...callers.values()].sort((a, b) => a.line - b.line || byName(a, b)).map((c) => ({ ...c, calls: [...c.calls].sort((a, b) => byName(a, b) || a.relation.localeCompare(b.relation)) })),
+			callers: [...callers.values()].sort((a, b) => a.line - b.line || byName(a.name, b.name)).map((c) => ({ ...c, calls: [...c.calls].sort((a, b) => byName(a.name, b.name) || a.relation.localeCompare(b.relation)) })),
 		}));
 }
 
@@ -264,7 +264,7 @@ export function fromCallGraph(input: CallGraphIn, toPath: (uri: string) => strin
 	const targets = scriptsByPath.get(UNRESOLVED);
 	if (targets) targets.procedures = targets.procedures.filter((each) => called.has(procId(UNRESOLVED, each.name)));
 	if (targets?.procedures.length === 0) scriptsByPath.delete(UNRESOLVED);
-	return { scripts: [...scriptsByPath.values()].sort((a, b) => a.path.localeCompare(b.path)), nodes: shown, edges: [...edges.values()], topLevel: [...topLevel] };
+	return { scripts: [...scriptsByPath.values()].sort((a, b) => byName(a.path, b.path)), nodes: shown, edges: [...edges.values()], topLevel: [...topLevel] };
 }
 
 // --- Scripts folded to one node ------------------------------------------------
@@ -441,7 +441,7 @@ export function choices(graph: Pick<Graph, "nodes">, rel: (path: string) => stri
 	return graph.nodes
 		.filter((n) => n.kind !== "unresolved")
 		.map((n) => ({ id: n.id, name: n.name, where: rel(n.path) }))
-		.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) || a.where.localeCompare(b.where));
+		.sort((a, b) => byName(a.name, b.name) || byName(a.where, b.where));
 }
 
 /** The first few choices whose name has the typed text in it, whatever its case: names that start with it come first. */
@@ -591,7 +591,7 @@ export function computeImpactAnalysis(graph: Graph, seedNodeIds: string[], maxHo
 	}
 
 	const sortImpact = (a: ImpactNode, b: ImpactNode) =>
-		a.hop - b.hop || a.path.localeCompare(b.path) || a.name.localeCompare(b.name);
+		a.hop - b.hop || byName(a.path, b.path) || byName(a.name, b.name);
 
 	// 1. Multi-root upstream BFS (callers by hop 1..N)
 	const visitedUp = new Set<string>(seedSet);
@@ -665,9 +665,9 @@ export function computeImpactAnalysis(graph: Graph, seedNodeIds: string[], maxHo
 
 	const seeds = [...seedSet]
 		.map((id) => proc(id))
-		.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line || a.name.localeCompare(b.name));
+		.sort((a, b) => byName(a.path, b.path) || a.line - b.line || byName(a.name, b.name));
 	const uniquePaths = (list: readonly { path: string }[]) =>
-		[...new Set(list.map((x) => x.path).filter((p) => Boolean(p) && p !== UNRESOLVED))].sort((a, b) => a.localeCompare(b));
+		[...new Set(list.map((x) => x.path).filter((p) => Boolean(p) && p !== UNRESOLVED))].sort(byName);
 
 	const seedScripts = uniquePaths(seeds);
 	const affectedScripts = uniquePaths([...seeds, ...upstream, ...downstream, ...dataSources]);
@@ -775,7 +775,7 @@ export function formatImpactMarkdown(analysis: ImpactReport): string {
 	}
 
 	const downAll = [...analysis.downstream, ...analysis.dataSources].sort(
-		(a, b) => a.hop - b.hop || Number(a.kind === "datasource") - Number(b.kind === "datasource") || a.path.localeCompare(b.path) || a.name.localeCompare(b.name),
+		(a, b) => a.hop - b.hop || Number(a.kind === "datasource") - Number(b.kind === "datasource") || byName(a.path, b.path) || byName(a.name, b.name),
 	);
 	lines.push("", "### Downstream Callees & Data Sources", "");
 	if (!downAll.length) {
@@ -969,7 +969,7 @@ export function buildImpactPickTargets(
 	}
 	const scripts = [...graph.scripts]
 		.filter((s) => s.path && s.path !== UNRESOLVED)
-		.sort((a, b) => displayPath(a.path).localeCompare(displayPath(b.path)));
+		.sort((a, b) => byName(displayPath(a.path), displayPath(b.path)));
 	for (const s of scripts) {
 		const rel = displayPath(s.path).replace(/\\/g, "/");
 		items.push({
@@ -982,7 +982,7 @@ export function buildImpactPickTargets(
 	}
 	const procs = [...graph.nodes]
 		.filter((n) => n.path && n.path !== UNRESOLVED && n.kind !== "unresolved")
-		.sort((a, b) => a.name.localeCompare(b.name) || displayPath(a.path).localeCompare(displayPath(b.path)));
+		.sort((a, b) => byName(a.name, b.name) || byName(displayPath(a.path), displayPath(b.path)));
 	for (const n of procs) {
 		const rel = displayPath(n.path).replace(/\\/g, "/");
 		items.push({

@@ -7,6 +7,7 @@
 import { fenced } from "./catalog";
 import { DOC_ORDER, linkChoices } from "./docLinks";
 import { frontMatter } from "./frontMatter";
+import { byName as inOrder } from "./nameOrder";
 import { baseName, relativeTo } from "./paths";
 import type { DocFile } from "./protocol";
 
@@ -335,6 +336,6 @@ export function linkedFrom(here: string, byPath: readonly { path: string; line: 
 		const at = group ? order.indexOf(group) : -1;
 		return at < 0 ? order.length : at;
 	};
-	return [...holders.values()].sort((a, b) => rank(a.path) - rank(b.path) || a.path.localeCompare(b.path));
+	return [...holders.values()].sort((a, b) => rank(a.path) - rank(b.path) || inOrder(a.path, b.path));
 }
 

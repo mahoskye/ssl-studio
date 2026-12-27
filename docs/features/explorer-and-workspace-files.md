@@ -48,7 +48,7 @@ Observable, testable requirements backed by ADRs `0009`, `0021`, `0050`, `0051`,
 
 | ID | Behavior | Trigger | Expected outcome |
 | --- | --- | --- | --- |
-| `REQ-01` | Lazy directory tree | Mount / expand dir | Lists 1 dir at a time, dirs first (case-insensitive), skips `UNLISTED`, symlinks & tmp files. |
+| `REQ-01` | Lazy directory tree | Mount / expand dir | 1 dir at a time, dirs first, `2` before `10`; no `UNLISTED`, symlinks & tmp files. |
 | `REQ-02` | Open & preview file | Click / Enter / menu | Single-click/Space opens preview tab (or toggles dir); double-click/Enter keeps; open to side. |
 | `REQ-03` | Row badges & marks | Render tree row | Shows `FileMark`, script size badge (`limits.bytes`), dirty dot, Git letter & dir notes. |
 | `REQ-04` | Create file / dir | Menu / toolbar / cmd | `New file/folder…` expand dirs, refuse taken names; `New script/data source/class…` from a template. |
@@ -207,6 +207,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-26` | New file | Keyboard stayed | The new file has the keyboard (ADR 0098). |
 | `2026-12-26` | Explorer's key | First row | It goes to the row of the open file (ADR 0098). |
 | `2026-12-27` | Open editors | Open file not seen | The list goes to the file that is open. |
+| `2026-12-27` | Order of names | `10` before `2` | One order for every list of files, scripts and procedures (`nameOrder.ts`), as one counts. |
 
 ---
 
