@@ -5,6 +5,7 @@
 // shared/markdownEnter.ts and mutates only the touched ranges (ADR 0002).
 import { fenced } from "../../shared/catalog";
 import {
+	editEach,
 	insertLinkEdit,
 	nextFootnoteNumber,
 	smartListBackspace,
@@ -14,7 +15,7 @@ import {
 	toggleInlineWrap,
 } from "../../shared/markdownEdit";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
-import { closingMarksBelow, markdownEnter } from "../../shared/markdownEnter";
+import { closingMarksBelow, markdownEnters } from "../../shared/markdownEnter";
 import { canonical, isPathReadOnly, notify } from "../state";
 import { monaco, onTyped } from "./monaco";
 
@@ -36,20 +37,21 @@ function applyOffsetEdit(
 	compute: (text: string, from: number, to: number) => { changeFrom: number; changeTo: number; insert: string; selFrom: number; selTo: number },
 ) {
 	const model = editor.getModel();
-	const sel = editor.getSelection();
-	if (!model || !sel) return;
+	const selections = editor.getSelections();
+	if (!model || !selections?.length) return;
 	const text = model.getValue();
-	const from = model.getOffsetAt(sel.getStartPosition());
-	const to = model.getOffsetAt(sel.getEndPosition());
-	const res = compute(text, from, to);
-	const startPos = model.getPositionAt(res.changeFrom);
-	const endPos = model.getPositionAt(res.changeTo);
-	const range = new monaco.Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column);
+	// The first one is the one that was there first, wherever it stands.
+	const places = selections.map((sel, i) => ({ from: model.getOffsetAt(sel.getStartPosition()), to: model.getOffsetAt(sel.getEndPosition()), first: i === 0 })).sort((a, b) => a.from - b.from);
+	const { edits, chosen } = editEach(places, (from, to) => compute(text, from, to));
+	const positions = edits.map((edit) => ({ from: model.getPositionAt(edit.changeFrom), to: model.getPositionAt(edit.changeTo) }));
 	editor.pushUndoStop();
-	editor.executeEdits(source, [{ range, text: res.insert, forceMoveMarkers: true }]);
-	const s1 = model.getPositionAt(res.selFrom);
-	const s2 = model.getPositionAt(res.selTo);
-	editor.setSelection(new monaco.Selection(s1.lineNumber, s1.column, s2.lineNumber, s2.column));
+	editor.executeEdits(source, edits.map(({ insert }, i) => ({ range: new monaco.Range(positions[i]!.from.lineNumber, positions[i]!.from.column, positions[i]!.to.lineNumber, positions[i]!.to.column), text: insert, forceMoveMarkers: true })));
+	const now = chosen.map(({ from, to }) => {
+		const [s1, s2] = [model.getPositionAt(from), model.getPositionAt(to)];
+		return new monaco.Selection(s1.lineNumber, s1.column, s2.lineNumber, s2.column);
+	});
+	const main = places.findIndex((each) => each.first);
+	editor.setSelections([now[main]!, ...now.filter((_, i) => i !== main)]);
 	editor.pushUndoStop();
 	editor.focus();
 }
@@ -82,16 +84,18 @@ export function runMonacoMarkdownAction(editor: monaco.editor.IStandaloneCodeEdi
 			applyOffsetEdit(editor, "md-link", insertLinkEdit);
 			return true;
 		case "md-checkbox": {
-			const sel = editor.getSelection();
-			if (!sel) return false;
-			const startLine = sel.startLineNumber;
-			const endLine = sel.endColumn === 1 && sel.endLineNumber > startLine ? sel.endLineNumber - 1 : sel.endLineNumber;
+			const lines = new Set<number>();
+			for (const sel of editor.getSelections() ?? []) {
+				const endLine = sel.endColumn === 1 && sel.endLineNumber > sel.startLineNumber ? sel.endLineNumber - 1 : sel.endLineNumber;
+				for (let n = sel.startLineNumber; n <= endLine; n++) lines.add(n);
+			}
+			const numbers = [...lines].sort((a, b) => a - b);
 			const edits: monaco.editor.IIdentifiedSingleEditOperation[] = [];
 			const without = linesWithoutTasks(model.getValue(monaco.editor.EndOfLinePreference.LF));
-			const toggled = toggleCheckboxLines(Array.from({ length: endLine - startLine + 1 }, (_, i) => model.getLineContent(startLine + i)), (at) => without(startLine + at));
-			for (let n = startLine; n <= endLine; n++) {
+			const toggled = toggleCheckboxLines(numbers.map((n) => model.getLineContent(n)), (at) => without(numbers[at]!));
+			for (const [i, n] of numbers.entries()) {
 				const line = model.getLineContent(n);
-				const next = toggled[n - startLine]!;
+				const next = toggled[i]!;
 				if (next !== line) {
 					const { from, to, insert } = lineChange(line, next);
 					edits.push({ range: new monaco.Range(n, from + 1, n, to + 1), text: insert, forceMoveMarkers: true });
@@ -153,10 +157,10 @@ export function continueLists(editor: monaco.editor.IStandaloneCodeEditor): mona
 			run: () => {
 				const model = editor.getModel();
 				const selections = editor.getSelections();
-				if (!model || selections?.length !== 1 || !selections[0]!.isEmpty()) return plainEnter();
-				const edit = markdownEnter(model.getValue(), model.getOffsetAt(selections[0]!.getPosition()), model.getEOL());
+				if (!model || !selections?.every((each) => each.isEmpty())) return plainEnter();
+				const edit = markdownEnters(model.getValue(), selections.map((each) => model.getOffsetAt(each.getPosition())), model.getEOL());
 				if (!edit) return plainEnter();
-				applyOffsetEdit(editor, "markdown-list", () => edit);
+				applyOffsetEdit(editor, "markdown-list", (_text, at) => edit(at));
 				editor.revealPosition(editor.getPosition()!);
 			},
 		}),

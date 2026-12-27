@@ -5956,6 +5956,11 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			LIVE_COMMANDS["editor.action.selectHighlights"]!(it.view);
 			expect(chosen(it)).toEqual([[0, 3], [4, 7], [12, 15], [19, 22]]);
 		}
+		// The last word of a callout ends where the callout does, and is chosen for itself.
+		const last = await page("due\n\n> [!note] A\n> is due");
+		last.view.dispatch({ selection: { anchor: 0, head: 3 } });
+		LIVE_COMMANDS["editor.action.addSelectionToNextFindMatch"]!(last.view);
+		expect(chosen(last)).toEqual([[0, 3], [22, 25]]);
 		// The only one there is: the keyboard stays where it is, and cells that are marked say what the keys are for.
 		const only = await page(doc);
 		await only.open(doc.indexOf("x"));

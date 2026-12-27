@@ -19,6 +19,32 @@ export type TextEditResult = {
 	selTo: number;
 };
 
+/**
+ * An edit for each cursor or selection, in the order of the text, and where they are after all of them: both views ask
+ * here. Two that come to the same edit make it once, and one that reaches into another's makes none of its own.
+ */
+export function editEach(places: readonly { from: number; to: number }[], compute: (from: number, to: number) => TextEditResult): { edits: TextEditResult[]; chosen: { from: number; to: number }[] } {
+	const edits: TextEditResult[] = [];
+	/** What each place asks for, and which of the edits that is; -1 where it has none. */
+	const of = places.map(({ from, to }) => {
+		const [edit, last] = [compute(from, to), edits.at(-1)];
+		if (last && edit.changeFrom === last.changeFrom && edit.changeTo === last.changeTo) return { edit, at: edits.length - 1 };
+		if (last && edit.changeFrom < last.changeTo) return { edit, at: -1 };
+		return { edit, at: edits.push(edit) - 1 };
+	});
+	const moved = (upTo: number) => edits.slice(0, upTo).reduce((sum, each) => sum + each.insert.length - (each.changeTo - each.changeFrom), 0);
+	const through = (at: number) => {
+		const next = edits.findIndex((each) => each.changeTo > at);
+		const [before, inside] = [next < 0 ? edits.length : next, next >= 0 && edits[next]!.changeFrom < at ? edits[next]! : null];
+		return inside ? inside.changeFrom + moved(before) + inside.insert.length : at + moved(before);
+	};
+	const chosen = places.map(({ from, to }, i) => {
+		const { edit, at } = of[i]!;
+		return at < 0 ? { from: through(from), to: through(to) } : { from: edit.selFrom + moved(at), to: edit.selTo + moved(at) };
+	});
+	return { edits, chosen };
+}
+
 const WORD_CHAR = /[\p{L}\p{N}_-]/u;
 
 /** True when `inner` contains an internal delimiter that would close `marker` early (e.g. `a** and **b`). */

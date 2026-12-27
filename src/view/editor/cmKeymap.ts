@@ -47,6 +47,7 @@ import { nameFor } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, relativePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
 import {
+	editEach,
 	insertLinkEdit,
 	nextFootnoteNumber,
 	parseCalloutHeader,
@@ -56,6 +57,7 @@ import {
 	lineChange,
 	toggleCheckboxLines,
 	toggleInlineWrap,
+	type TextEditResult,
 	WRAP_PAIRS,
 } from "../../shared/markdownEdit";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
@@ -79,7 +81,7 @@ import {
 	type MarkdownTable,
 	type TableEdit,
 } from "../../shared/markdownTables";
-import { closingMarksBelow, markdownEnter } from "../../shared/markdownEnter";
+import { closingMarksBelow, markdownEnter, markdownEnters } from "../../shared/markdownEnter";
 import { backend } from "../backend";
 import { readClipboard } from "../clipboard";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
@@ -335,42 +337,24 @@ const chooseAroundTheTable: Command = (view) => {
 	return selectAll(view);
 };
 
-/** Applies an Obsidian inline marker toggle (`**`, `*`, `~~`, `` ` ``, `==`) to every selection range, deduplicating overlapping spans. */
+/** Makes an edit for each cursor and selection. */
+function changeEach(view: EditorView, compute: (from: number, to: number) => TextEditResult, userEvent: string): boolean {
+	const { edits, chosen } = editEach(view.state.selection.ranges, compute);
+	view.dispatch({
+		changes: edits.map(({ changeFrom, changeTo, insert }) => ({ from: changeFrom, to: changeTo, insert })),
+		selection: EditorSelection.create(chosen.map(({ from, to }) => EditorSelection.range(from, to)), view.state.selection.mainIndex),
+		scrollIntoView: true,
+		userEvent,
+	});
+	return true;
+}
+
+/** Applies an Obsidian inline marker toggle (`**`, `*`, `~~`, `` ` ``, `==`) to every selection range. */
 function toggleWrapCommand(marker: string): Command {
 	return (view) => {
 		if (view.state.readOnly) return false;
 		const doc = view.state.doc.toString();
-		const applied: { from: number; to: number; insert: string; prevDelta: number }[] = [];
-		const rawRanges: ({ kind: "direct"; from: number; to: number } | { kind: "mapped"; from: number; to: number })[] = [];
-		let delta = 0;
-		for (const range of view.state.selection.ranges) {
-			const res = toggleInlineWrap(doc, range.from, range.to, marker);
-			const prev = applied[applied.length - 1];
-			if (prev && res.changeFrom === prev.from && res.changeTo === prev.to) {
-				rawRanges.push({ kind: "direct", from: res.selFrom + prev.prevDelta, to: res.selTo + prev.prevDelta });
-				continue;
-			}
-			if (prev && res.changeFrom < prev.to) {
-				rawRanges.push({ kind: "mapped", from: range.from, to: range.to });
-				continue;
-			}
-			applied.push({ from: res.changeFrom, to: res.changeTo, insert: res.insert, prevDelta: delta });
-			rawRanges.push({ kind: "direct", from: res.selFrom + delta, to: res.selTo + delta });
-			delta += res.insert.length - (res.changeTo - res.changeFrom);
-		}
-		const changeSet = view.state.changes(applied.map((c) => ({ from: c.from, to: c.to, insert: c.insert })));
-		const nextRanges = rawRanges.map((r) =>
-			r.kind === "direct"
-				? EditorSelection.range(r.from, r.to)
-				: EditorSelection.range(changeSet.mapPos(r.from, 1), changeSet.mapPos(r.to, 1)),
-		);
-		view.dispatch({
-			changes: changeSet,
-			selection: EditorSelection.create(nextRanges, Math.min(view.state.selection.mainIndex, nextRanges.length - 1)),
-			scrollIntoView: true,
-			userEvent: "input.format",
-		});
-		return true;
+		return changeEach(view, (from, to) => toggleInlineWrap(doc, from, to, marker), "input.format");
 	};
 }
 
@@ -384,15 +368,7 @@ export const cmToggleHighlight: Command = toggleWrapCommand("==");
 export const cmInsertLink: Command = (view) => {
 	if (view.state.readOnly) return false;
 	const doc = view.state.doc.toString();
-	const range = view.state.selection.main;
-	const res = insertLinkEdit(doc, range.from, range.to);
-	view.dispatch({
-		changes: { from: res.changeFrom, to: res.changeTo, insert: res.insert },
-		selection: EditorSelection.range(res.selFrom, res.selTo),
-		scrollIntoView: true,
-		userEvent: "input.format",
-	});
-	return true;
+	return changeEach(view, (from, to) => insertLinkEdit(doc, from, to), "input.format");
 };
 
 /** Cycles/toggles task checkboxes across every selected line (`Alt+C` / `Ctrl+Alt+Enter`). */
@@ -570,7 +546,12 @@ export const cmTableShiftEnter: Command = (view) => {
 /** Smart Enter on tables, lists, and callouts/blockquotes. */
 export const cmSmartEnter: Command = (view) => {
 	if (view.state.readOnly) return false;
-	if (view.state.selection.ranges.length !== 1) return false;
+	const { ranges } = view.state.selection;
+	if (ranges.length !== 1) {
+		const doc = view.state.doc.toString();
+		const edit = ranges.every((each) => each.empty) ? markdownEnters(doc, ranges.map((each) => each.head)) : null;
+		return Boolean(edit && changeEach(view, edit, "input.enter"));
+	}
 	const range = view.state.selection.main;
 	// 1. Inside a Markdown pipe table -> format and move to same column in next row (auto-adding row at end).
 	const tbl = activeTableAtCursor(view);

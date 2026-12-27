@@ -44,6 +44,16 @@ export function markdownEnter(text: string, at: number, eol = "\n"): TextEditRes
 	return put(at, at + /^[ \t]*/.exec(line.slice(col))![0].length, `${eol}${next.start}`);
 }
 
+/** The same for each of several cursors. `null` where Enter is no more than the end of a line for any of them. */
+export function markdownEnters(text: string, ats: readonly number[], eol = "\n"): ((at: number) => TextEditResult) | null {
+	const edits = new Map(ats.map((at) => [at, markdownEnter(text, at, eol)]));
+	if ([...edits.values()].every((edit) => !edit)) return null;
+	return (at) => {
+		const insert = `${eol}${/^[ \t]*/.exec(text.slice(at && text.lastIndexOf("\n", at - 1) + 1, at))![0]}`;
+		return edits.get(at) ?? { changeFrom: at, changeTo: at, insert, selFrom: at + insert.length, selTo: at + insert.length };
+	};
+}
+
 /**
  * What goes once the marks that close a block of code are typed by hand, with those right below that Enter had put there:
  * the ones below. Left, they opened a block over all the rest of the document. `at` is behind the mark that was typed
