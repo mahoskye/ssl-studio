@@ -256,6 +256,19 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | A step put between | 1, 2, 2 | Enter in a numbered list numbers the items below again, in both views and in a callout. |
 | `2026-12-26` | Click, long callout | Page at its end | The line that was clicked stays under the pointer as the callout becomes text. |
 | `2026-12-26` | Click by a table | Letters went nowhere | In the empty part beside a table's cells it opens the nearest one, at its end. |
+| `2026-12-26` | Redo after a cell | Went elsewhere | It goes to what it does again, wherever the keyboard was meanwhile. |
+| `2026-12-26` | Undo of a command | Cursor at line end | A line moved, or made a task, leaves the cursor in its words when it is undone. |
+| `2026-12-26` | Undo of a tick | Cursor in the box | The cursor comes behind the marks, so that the next letter leaves the task one. |
+| `2026-12-26` | Undo in a cell | Word not chosen | What was chosen before is chosen again, in a callout and from the text too. |
+| `2026-12-26` | Others write | One undo for both | What another program writes is a step of its own, not one with your letters. |
+| `2026-12-26` | Lines put in above | Cursor left behind | A cursor at a line's beginning, or behind its mark, stays with that line. |
+| `2026-12-26` | Bold beside italic | More stars each time | The parser says which marks are which. A second press gives the text as it was. |
+| `2026-12-26` | Bold off **Note:** | Stars in the text | Marks are never left alone with a colon or a bracket, where they are none. |
+| `2026-12-26` | Composing given up | Empty lines stayed | Escape while a word is composed beside a table leaves the file as it was. |
+| `2026-12-26` | Double-click on bold | Chose the stars | It chooses the word that was pressed, also as the hidden marks come in. |
+| `2026-12-26` | Replace all | Dead keyboard | With nothing left to replace the keyboard is in the text, for Ctrl+Z. |
+| `2026-12-27` | Lists sorted | Cursor left behind | A line somebody else moves, or gives another number, takes its cursor along. |
+| `2026-12-27` | Table moved | Dead keyboard | One that somebody else puts below another block keeps the keyboard in its cell. |
 | `2026-12-26` | Some words bold | Marks within marks | Ctrl+B over them gives one pair around all, and takes it away the next time. |
 | `2026-12-26` | A command by a table | Wrote into it | Beside a table or a callout only words are put in, as a paragraph of their own. |
 | `2026-12-26` | Undo from a cell | Keyboard stayed | The keyboard goes to what was undone, also out of a cell or a callout elsewhere. |

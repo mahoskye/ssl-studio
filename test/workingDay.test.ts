@@ -18,7 +18,7 @@ import { extractTags } from "../src/shared/tags";
 import { importLeftOver, isTicketExport, ticketsFromTable } from "../src/shared/ticketImport";
 import { parseCsv } from "../src/shared/csv";
 import { commonestTickets, ticketsForFile, ticketsNotOver, ticketsToOffer, workLinkOf } from "../src/shared/workContext";
-import { computeMinimalTextChange, cursorAfter, placeAfter, textChanges } from "../src/view/panels/markdownBridge";
+import { computeMinimalTextChange, cursorAfter, cursorsAfter, placeAfter, textChanges, whereChanged } from "../src/view/panels/markdownBridge";
 import { workList } from "../src/shared/workList";
 import { questionParts } from "../src/view/agent/feed";
 import { listener } from "../src/view/agent/listener";
@@ -411,6 +411,74 @@ describe("the cursor, when something else changes the document", () => {
 		expect([after("a re|d day", "one blue evening"), after("before red|", "it"), after("red |", "blue red ")]).toEqual(["one |blue evening", "it|", "blue red |"]);
 		// Nor is it in a word that only ends as the text did.
 		expect([after("a dark red| wine", "blue"), after("wide re|d house", "wide"), after("a red wi|ne", "blue ine")]).toEqual(["blue|", "wide|", "blue i|ne"]);
+	});
+	test("stays with its line when others put whole lines in above it, or take some away, also where the lines begin alike", () => {
+		const after = (was: string, now: string) => {
+			const [text, at] = [was.replace("|", ""), was.indexOf("|")];
+			const place = cursorAfter(at, textChanges(text, now), text);
+			return `${now.slice(0, place)}|${now.slice(place)}`;
+		};
+		expect(after("first\n|second line\n", "first\nput in between\nsecond line\n")).toBe("first\nput in between\n|second line\n");
+		expect(after("- alpha\n|- beta\n", "- alpha\n- new\n- beta\n")).toBe("- alpha\n- new\n|- beta\n");
+		expect(after("> one\n> |two\n", "> one\n> new\n> two\n")).toBe("> one\n> new\n> |two\n");
+		expect(after("- on|e a\n", "- one b\n- one c\n- one a\n")).toBe("- one b\n- one c\n- on|e a\n");
+		expect(after("- one b\n- one c\n- on|e a\n", "- one a\n")).toBe("- on|e a\n");
+		// An item keeps its cursor with another number, and a line that was moved takes it along.
+		expect(after("1. a\n|2. save\n3. b\n", "1. a\n2. look\n3. save\n4. b\n")).toBe("1. a\n2. look\n|3. save\n4. b\n");
+		expect(after("> 9. |save\n> 10. b\n", "> 9. new\n> 10. save\n> 11. b\n")).toBe("> 9. new\n> 10. |save\n> 11. b\n");
+		expect(after("- on|e\n- two\n- three\n", "- three\n- two\n- one\n")).toBe("- three\n- two\n- on|e\n");
+		expect(after("1. one\n2. |two\n10. x\n", "9. x\n10. two\n11. one\n")).toBe("9. x\n10. |two\n11. one\n");
+		// Of two that say the same it is not said which one is which.
+		expect(after("same\nx\nsa|me\n", "same\nx\nnew\nsame\n")).toBe("same\nx\nnew\nsa|me\n");
+		expect(textChanges("1. a\n2. save\n3. b\n", "1. a\n2. look\n3. save\n4. b\n")).toEqual([{ start: 5, endPrev: 5, insert: "2. look\n" }, { start: 5, endPrev: 6, insert: "3" }, { start: 13, endPrev: 14, insert: "4" }]);
+		// The empty line at the end is written in: what an agent adds stands above it. In the middle of a line it is no line that comes in.
+		expect([after("a\n|", "a\nb\n"), after("ab|cd\n", "abx\ncd\n")]).toEqual(["a\nb\n|", "ab|x\ncd\n"]);
+		// What is chosen from the beginning of a line on stays that, and no more.
+		const [text, now] = ["one\ntwo\nend\n", "one\nnew\ntwo\nend\n"];
+		for (const [anchor, head] of [[4, 7], [7, 4]] as const) {
+			const [range] = cursorsAfter([{ anchor, head }], textChanges(text, now), text);
+			expect([range!.anchor, range!.head]).toEqual([anchor + 4, head + 4]);
+		}
+		// In the middle of a line what comes in right before it is not chosen either.
+		expect(cursorsAfter([{ anchor: 4, head: 7 }], textChanges("say red", "say dark red"), "say red")).toEqual([{ anchor: 9, head: 12 }]);
+		// Every place in every line, with one or two others that come in or go, or in another order. Items have the numbers they have then.
+		const pool = ["one a", "one b", "- one c", "- one d", "- [ ] e f", "- [ ] g h", "> i j", "> k l", "> - m", "> - n", "# o p", "#. q", "#. r", "> #. u", "  s t"];
+		const numbered = (lines: string[]) => lines.map((line, i) => line.replace("#.", `${i + 8}.`));
+		let seed = 5;
+		const random = (n: number) => ((seed = (seed * 48271) % 2147483647), seed % n);
+		for (let i = 0; i < 4_000; i++) {
+			const left = [...pool];
+			const some = (n: number) => Array.from({ length: n }, () => left.splice(random(left.length), 1)[0]!);
+			const [few, more] = [some(2 + random(4)), some(1 + random(2))];
+			const where = random(few.length + 1);
+			const many = [...few.slice(0, where), ...more, ...few.slice(where)];
+			const left2 = [...few];
+			const sorted = few.map(() => left2.splice(random(left2.length), 1)[0]!);
+			for (const [was, now] of [[few, many], [many, few], [few, sorted]] as const) {
+				const [had, has] = [numbered(was), numbered(now)];
+				const [text, next] = [had, has].map((lines) => `${lines.join("\n")}\n`) as [string, string];
+				const changes = textChanges(text, next);
+				for (const each of few) {
+					const [line, there] = [had[was.indexOf(each)]!, has[now.indexOf(each)]!];
+					const number = each.indexOf("#.");
+					for (let col = 0; col <= line.length; col++) {
+						// Within a number of two figures there is no place that stays the same.
+						if (number >= 0 && col > number && col < number + /\d+/.exec(line)![0].length) continue;
+						const place = cursorAfter(text.indexOf(`${line}\n`) + col, changes, text);
+						const should = next.indexOf(`${there}\n`) + col + (number >= 0 && col > number ? there.length - line.length : 0);
+						if (place !== should) throw new Error(JSON.stringify([text, next, line, col, place, should]));
+					}
+				}
+			}
+		}
+	});
+	test("goes behind the marks of the line that undo changed when it was not there: in a box to tick the next letter made the task none", () => {
+		const place = (was: string, now: string) => {
+			const at = whereChanged(textChanges(was, now), now);
+			return `${now.slice(0, at)}|${now.slice(at)}`;
+		};
+		expect(place("a\n- [x] task\n", "a\n- [ ] task\n")).toBe("a\n- [ ] |task\n");
+		expect(place("> 2. two\n", "> 1. two\n")).toBe("> 1. |two\n");
 	});
 	test("stays there with a change before it and one after it, and what stands between is not replaced", () => {
 		const text = "due\n\n| A |\n| --- |\n| a |\n\ndue\n\nend";

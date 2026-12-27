@@ -4843,6 +4843,15 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 					now.push(card);
 				});
 			cards = now;
+			// Past another one it is taken out of the page and put in again, and the keyboard is on nothing then.
+			const stayed = old.filter((card) => now.includes(card));
+			const goes = now.filter((card) => old.includes(card)).filter((card, i) => stayed[i] !== card);
+			for (const card of goes) {
+				const has = card.contains(document.activeElement);
+				card.remove();
+				root.append(card);
+				if (has) (document as any).activeElement = document.body;
+			}
 			for (const card of old.filter((each) => !now.includes(each))) {
 				drawnBy.get(card).destroy(card);
 				const has = card.contains(document.activeElement);
@@ -5792,6 +5801,25 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		}
 	});
 
+	test("a word that is given up while it is composed leaves nothing behind beside a table or a callout, and one that is written keeps its room", async () => {
+		const { writesBeside } = await import("../src/view/editor/cmFollowBoxes");
+		const { compositionstart, compositionend } = (writesBeside as any).domEventHandlers;
+		for (const [doc, at] of [[`${T1}\n\nlast`, T1.length], [`${C1}\n\nlast`, C1.length + 1], [T1, T1.length], ["words\n\nlast", 5]] as const)
+			for (const written of ["", "é"]) {
+				const it = await page(doc);
+				it.view.dispatch({ selection: { anchor: at } });
+				await settled();
+				compositionstart({}, it.view);
+				const from = it.view.state.selection.main.head;
+				it.view.dispatch({ changes: { from, insert: "ni" }, selection: { anchor: from + 2 }, userEvent: "input.type.compose" });
+				it.view.dispatch({ changes: { from, to: from + 2, insert: written }, selection: { anchor: from + written.length }, userEvent: "input.type.compose" });
+				const now = it.text();
+				compositionend({ data: written }, it.view);
+				await settled();
+				expect([doc, written, it.text(), it.view.state.selection.main.head]).toEqual(written ? [doc, written, now, from + 1] : [doc, written, doc, at]);
+			}
+	});
+
 	test("a word that is composed beside a table or a callout has the room for its paragraph before it begins", async () => {
 		const { writesBeside } = await import("../src/view/editor/cmFollowBoxes");
 		const inQuote = "> | A |\n> | - |\n> | x |\n>\n> after";
@@ -6102,6 +6130,89 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			await it.scroll("back");
 			expect([it.box(), it.card().dataset.editing]).toEqual([null, "false"]);
 		}
+	});
+
+	test("the keyboard stays in a cell or a callout whose lines, or which itself, somebody else puts elsewhere", async () => {
+		const [table, callout] = ["| A | B |\n| - | - |\n| x | red |\n| y | blue |\n| z | grey |", "> [!note] When\n> first\n> second red\n> third"];
+		const two = "| C |\n| - |\n| nine |";
+		for (const [doc, next] of [
+			[`${table}\n\nlast`, `${table.replace("| x | red |\n| y | blue |\n| z | grey |", "| z | grey |\n| y | blue |\n| x | red |")}\n\nlast`],
+			[`${callout}\n\nlast`, `${callout.replace("> first\n> second red\n", "> second red\n> first\n")}\n\nlast`],
+			[`a\n\n${table}\n\nmid\n\n${two}\n\nlast`, `a\n\n${two}\n\nmid\n\n${table}\n\nlast`],
+			[`a\n\n${table}\n\nmid\n\n> [!note] N\n> body\n\nlast`, `a\n\n> [!note] N\n> body\n\nmid\n\n${table}\n\nlast`],
+			[`a\n\n${callout}\n\nmid\n\n${two}\n\nlast`, `a\n\n${two}\n\nmid\n\n${callout}\n\nlast`],
+		] as const) {
+			const it = await page(doc);
+			await it.open(doc.indexOf("red") + 2);
+			await it.outside(next);
+			expect([next, it.box() !== null, it.view.state.selection.main.head]).toEqual([next, true, next.indexOf("red") + 2]);
+			await it.type("Q");
+			expect(it.text()).toBe(next.replace("red", "reQd"));
+		}
+	});
+
+	test("undo chooses again what was chosen in a cell or a callout, from there and from the text", async () => {
+		const { byUndo, chosenAgain } = await import("../src/view/editor/cmBoxState");
+		for (const block of [T1, C1]) for (const from of ["box", "text"] as const) {
+			const it = await page(`before\n\n${block}\n\nlast`);
+			const [doc, at] = [it.text(), it.text().indexOf("red")];
+			await it.open(at + 3);
+			await it.type("X");
+			if (from === "text") {
+				await it.leave();
+				it.view.dispatch({ selection: { anchor: 2 } });
+				it.view.focus();
+				await settled();
+			}
+			it.view.dispatch({ changes: { from: at + 3, to: at + 4 }, selection: { anchor: at + 3 }, effects: chosenAgain.of({ from: at, to: at + 3 }), annotations: byUndo.of(true) });
+			await settled();
+			expect([block, from, it.text(), it.where().split(": ")[1]]).toEqual([block, from, doc, "red"]);
+			await it.type("Q");
+			expect(it.text()).toBe(doc.replace("red", "Q"));
+		}
+	});
+
+	test("what is chosen in a cell or a callout is told before a key or a command does something to it", async () => {
+		const { undoCursors } = await import("../src/view/editor/undoCursors");
+		const { byTheBox, keepDrawn } = await import("../src/view/editor/cmBoxState");
+		for (const block of [T1, C1]) {
+			const it = await page(`before\n\n${block}\n\nlast`);
+			const at = it.text().indexOf("red");
+			await it.open(at + 3);
+			const cursors = undoCursors({ getAlternativeVersionId: () => 1 });
+			const { state } = it.view;
+			const end = it.box().selectionStart;
+			it.box().setSelectionRange(end - 3, end);
+			documentHears("selectionchange");
+			cursors.around(state.update({ changes: { from: at, insert: "x" }, effects: keepDrawn.of(state.doc.line(3).from), annotations: byTheBox.of(true) }), () => {});
+			expect(cursors.chosen("undo")).toEqual({ from: at, to: at + 3 });
+		}
+	});
+
+	test("a double-click chooses the word that was pressed, and not the marks that came in with the first press", async () => {
+		const { doubleClickKeepsItsWord, wordPressed } = await import("../src/view/editor/cmDoubleClick");
+		const doc = "See **step two** and ==this== or [the page](u) x";
+		const it = await page(doc);
+		const mousedown = (at: number, detail: number, more = {}) => {
+			it.view.posAtCoords = () => at;
+			return (handler as any).domEventHandlers.mousedown({ button: 0, detail, clientX: 1, clientY: 1, preventDefault() {}, ...more }, it.view);
+		};
+		const handler = doubleClickKeepsItsWord();
+		const chosen = () => doc.slice(it.view.state.selection.main.from, it.view.state.selection.main.to);
+		// The first press is on the word, right before its hidden marks or behind them, and the second one on these.
+		for (const [first, second, word] of [[8, 5, "step"], [4, 5, "step"], [6, 4, "step"], [doc.indexOf("==this"), doc.indexOf("==this") + 1, "this"], [doc.indexOf("the page"), doc.indexOf("[the"), "the"]] as const) {
+			it.view.dispatch({ selection: { anchor: 0 } });
+			mousedown(first, 1);
+			expect([first, mousedown(second, 2), chosen()]).toEqual([first, true, word]);
+		}
+		// Where the word is still under the pointer the editor does it, and so where Shift, Ctrl or another button is pressed.
+		it.view.dispatch({ selection: { anchor: 0 } });
+		mousedown(8, 1);
+		expect([mousedown(8, 2), chosen()]).toEqual([undefined, ""]);
+		mousedown(8, 1);
+		expect([mousedown(5, 2, { shiftKey: true }), mousedown(5, 2), chosen()]).toEqual([undefined, undefined, ""]);
+		// Beside a sign there is none.
+		expect([wordPressed(it.view.state, doc.length - 2), wordPressed(it.view.state, doc.length)?.to]).toEqual([null, doc.length]);
 	});
 
 	test("a long table or callout says where on the page a place in it stands, so that undo and a letter show the caret and not its end", async () => {

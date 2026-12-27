@@ -132,8 +132,10 @@ export function cmFindPanel(view: EditorView): Panel {
 	const regexBtn = toggle(".*", "Use regular expression");
 	const previous = button("icon-btn table-find-icon-btn", "Previous match (Shift+Enter)", () => findPrevious(view), { icon: "arrow-up" });
 	const next = button("icon-btn table-find-icon-btn", "Next match (Enter)", () => findNext(view), { icon: "arrow-down" });
-	const one = button("table-find-btn", "Replace this match (Enter)", () => replaceNext(view), { text: "Replace" });
-	const all = button("table-find-btn", `Replace all matches (${displayKey("ctrl+enter")})`, () => replaceAll(view), { text: "Replace all" });
+	const one = button("table-find-btn", "Replace this match (Enter)", () => (replaceNext(view), toTheText()), { text: "Replace" });
+	const all = button("table-find-btn", `Replace all matches (${displayKey("ctrl+enter")})`, () => (replaceAll(view), toTheText()), { text: "Replace all" });
+	/** With no match left these have nothing to do, and the keyboard was on nothing: Ctrl+Z did not take back what was replaced. */
+	const toTheText = () => void (one.disabled && view.focus());
 	const close = button("icon-btn table-find-icon-btn table-find-close", "Close (Escape)", () => {
 		const writing = document.activeElement?.closest(".cm-md-table-card, .cm-md-callout");
 		closeSearchPanel(view);

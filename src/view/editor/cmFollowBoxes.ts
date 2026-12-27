@@ -4,13 +4,13 @@
 // and what asks for the cursor (Source view, the outline, a citation) is told the place that is written in.
 import { foldedRanges, syntaxTree } from "@codemirror/language";
 import { searchPanelOpen } from "@codemirror/search";
-import { Annotation, type ChangeSet, EditorSelection, EditorState, StateEffect, Transaction, type Line } from "@codemirror/state";
+import { Annotation, type ChangeSet, EditorSelection, EditorState, StateEffect, Transaction, type Line, type Text } from "@codemirror/state";
 import { EditorView, ViewPlugin, type DecorationSet, type ViewUpdate, type WidgetType } from "@codemirror/view";
 import { whereBlocksWent } from "../../shared/blocksWent";
 import { parseCalloutHeader } from "../../shared/markdownEdit";
 import { behindMarks } from "../../shared/markdownText";
 import { BlockBox } from "./cmBlockBox";
-import { blockGone, blockGoneField, byTheBox, byUndo, fromOutside, inTheBoxField, keepDrawn, roomMade } from "./cmBoxState";
+import { blockGone, blockGoneField, byTheBox, byUndo, chosenAgain, fromOutside, inTheBoxField, keepDrawn, roomMade } from "./cmBoxState";
 import { CARDS } from "./liveBridge";
 import { focusLiveWidgetAt, readOnlyModeFacet, setRawEditBlockEffect, type CalloutWidgetHost, type TableWidgetHost } from "./cmLiveShared";
 
@@ -258,7 +258,18 @@ export const writesBeside = EditorView.domEventHandlers({
 		return false;
 	},
 	compositionstart: (_e, view) => makeRoom(view),
+	// Once the editor has seen what is left of the word.
+	compositionend: (_e, view) => void setTimeout(() => takeRoomBack(view)),
 });
+
+/** What takes back the room that was made last for a word to be composed, and the text with nothing in it yet. */
+const roomMadeLast = new WeakMap<EditorView, { doc: Text; back: ChangeSet; cursor: number }>();
+/** The word was given up: the empty lines that were for it go again. They stayed in the file, and nobody had written them. */
+function takeRoomBack(view: EditorView) {
+	const room = roomMadeLast.get(view);
+	roomMadeLast.delete(view);
+	if (room && view.state.doc.eq(room.doc)) view.dispatch({ changes: room.back, selection: EditorSelection.cursor(room.cursor), userEvent: "input.room" });
+}
 
 /** Room for a word that is about to be composed, where that needs some. */
 function makeRoom(view: EditorView): false {
@@ -266,11 +277,14 @@ function makeRoom(view: EditorView): false {
 	const need = ranges.length === 1 && main.empty && !view.state.readOnly ? roomAt(view.state, main.head) : null;
 	if (need) {
 		const blank = need.under && view.state.doc.lineAt(main.head).text.endsWith(">") ? " " : "";
+		const { doc } = view.state;
+		const changes = view.state.changes(need.from === main.head ? { from: main.head, insert: need.before + need.after } : [{ from: need.from, insert: need.before }, { from: main.head, insert: blank + need.after }]);
 		view.dispatch({
-			changes: need.from === main.head ? { from: main.head, insert: need.before + need.after } : [{ from: need.from, insert: need.before }, { from: main.head, insert: blank + need.after }],
+			changes,
 			selection: EditorSelection.cursor(main.head + need.before.length + blank.length),
 			userEvent: "input.room",
 		});
+		roomMadeLast.set(view, { doc: view.state.doc, back: changes.invert(doc), cursor: main.head });
 	}
 	return false;
 }
@@ -353,6 +367,10 @@ export const boxesFollowed = ViewPlugin.fromClass(
 		private found = false;
 		/** Whether what is being drawn was undone or done again. */
 		undone = false;
+		/** What was chosen in a box before what was undone, to be chosen there again. */
+		private again: { from: number; to: number } | null = null;
+		/** The box that had the keyboard before the page was drawn. */
+		private had: HTMLElement | null = null;
 		/** Whether anything was chosen when that was last shown. */
 		private shown = false;
 
@@ -416,14 +434,14 @@ export const boxesFollowed = ViewPlugin.fromClass(
 			const { view } = this;
 			if (!this.undone) return;
 			// As the undo left it: the box that has the keyboard still puts it to its own place next.
-			const { main } = view.state.selection;
+			const [{ main }, { again }] = [view.state.selection, this];
 			queueMicrotask(() => {
 				if (!view.dom.isConnected || !(onNothing() || (view.dom.contains(document.activeElement) && from <= main.head && main.head <= to + 1))) return;
 				// Of an empty row that is there again, the first cell.
 				const head = Math.max(from, Math.min(main.head, to));
 				const { from: begin, to: end, text } = view.state.doc.lineAt(head);
 				const at = head === end && /^[\s>]*\|[\s|]*$/.test(text) ? begin + text.indexOf("|") + 1 : head;
-				if (!focusLiveWidgetAt(view, at, { to: at })) view.focus();
+				if (!focusLiveWidgetAt(view, again?.from ?? at, { to: again?.to ?? at })) view.focus();
 			});
 		}
 
@@ -431,11 +449,16 @@ export const boxesFollowed = ViewPlugin.fromClass(
 			this.went = state === startState ? null : (wentTo.get(state) ?? null);
 			this.showChosen(state);
 			this.undone = transactions.some((tr) => tr.docChanged && (tr.annotation(byUndo) || tr.isUserEvent("undo") || tr.isUserEvent("redo")));
+			this.again = null;
 			for (const tr of transactions)
-				for (const effect of tr.effects) if (effect.is(openBox)) queueMicrotask(() => this.view.hasFocus && focusLiveWidgetAt(this.view, effect.value));
+				for (const effect of tr.effects)
+					if (effect.is(chosenAgain)) this.again = effect.value;
+					else if (effect.is(openBox)) queueMicrotask(() => this.view.hasFocus && focusLiveWidgetAt(this.view, effect.value));
 			// Also where the text had the keyboard already, as when one undoes there what was written in a cell.
 			if (selectionSet) this.found = transactions.some((tr) => tr.isUserEvent("select.search"));
 			if (docChanged || selectionSet) this.intoTheBox();
+			const active = document.activeElement;
+			this.had = docChanged && active instanceof HTMLElement && this.view.dom.contains(active) && active.closest(CARDS) ? active : null;
 			if (this.undone) this.toWhatWasUndone(startState, state, changes);
 		}
 
@@ -457,9 +480,10 @@ export const boxesFollowed = ViewPlugin.fromClass(
 			// The block that has the keyboard may be out of sight, and not drawn any more, where the page goes there too.
 			const card = document.activeElement?.closest<Card>(CARDS);
 			const from = card && view.dom.contains(card) ? card.__liveFrom?.() : undefined;
+			const { again } = this;
 			queueMicrotask(() => {
 				if (!view.dom.isConnected) return;
-				const into = () => within && focusLiveWidgetAt(view, head, { to: head });
+				const into = () => within && focusLiveWidgetAt(view, again?.from ?? head, { to: again?.to ?? head });
 				if (view.hasFocus) return void into();
 				if (from === undefined || !(onNothing() || view.dom.contains(document.activeElement))) return;
 				// In the block that has the keyboard, `goBack` sees to it.
@@ -471,6 +495,9 @@ export const boxesFollowed = ViewPlugin.fromClass(
 
 		/** Those that were only now drawn. */
 		docViewUpdate() {
+			// A block that was moved past another one is taken out of the page and put in again: that takes the keyboard from it.
+			if (this.had?.isConnected && onNothing()) this.had.focus({ preventScroll: true });
+			this.had = null;
 			this.showChosen(this.view.state);
 		}
 
@@ -487,15 +514,16 @@ export const boxesFollowed = ViewPlugin.fromClass(
 		}
 
 		/** Opens the box that the cursor is in, when the keyboard comes to the text. The letters went in there out of sight. */
-		private intoTheBox = () =>
+		private intoTheBox = () => {
+			const { view, again } = this;
 			queueMicrotask(() => {
-				const { view } = this;
 				const { state } = view;
 				const { from, to, head } = state.selection.main;
 				if (this.found || !view.hasFocus || state.facet(readOnlyModeFacet) || state.selection.ranges.length > 1 || searchPanelOpen(state) || folded(state, from)) return;
 				const box = boxAt(state, head, (start, end) => start < head && head < end);
-				if (box && from >= box.from && to <= box.to) focusLiveWidgetAt(view, from, { to });
+				if (box && from >= box.from && to <= box.to) focusLiveWidgetAt(view, again?.from ?? from, { to: again?.to ?? to });
 			});
+		};
 
 		destroy() {
 			this.view.contentDOM.removeEventListener("focus", this.intoTheBox);

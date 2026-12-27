@@ -1,9 +1,9 @@
 // The steps that Ctrl+Z takes back (ADR 0090), asked of the editor's own model rather than of a stand-in: a step that was
 // ended in the middle of a change held nothing, and what was overwritten in a document could not be had back.
 import { describe, expect, test } from "bun:test";
-import { EditorSelection, EditorState } from "@codemirror/state";
+import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
 import { byTheBox, inTheBoxField, keepDrawn } from "../src/view/editor/cmBoxState";
-import { undoCursors } from "../src/view/editor/undoCursors";
+import { aboutToWrite, undoCursors } from "../src/view/editor/undoCursors";
 import { installUndoStops } from "../src/view/editor/undoStops";
 import { realModel, realOnlooker } from "./realEditor";
 
@@ -109,6 +109,109 @@ describe("Undo with a second editor on the same text", () => {
 		expect(head("redo")).toBeUndefined();
 		model.undo();
 		expect(head("undo")).toBeUndefined();
+	});
+
+	/** An editor on that text, and its document: `write` changes both as the editor does, and gives the state it has then. */
+	const both = async (text: string) => {
+		const model = await realModel(text);
+		const cursors = undoCursors(model);
+		return {
+			model,
+			cursors,
+			write: (state: EditorState, spec: TransactionSpec) => {
+				const tr = state.update(spec);
+				cursors.around(tr, () => {
+					model.pushStackElement();
+					const edits: any[] = [];
+					tr.changes.iterChanges((from, to, _start, _end, words) => {
+						const [at, end] = [model.getPositionAt(from), model.getPositionAt(to)];
+						edits.push({ range: range(at.lineNumber, at.column, end.lineNumber, end.column), text: words.toString() });
+					});
+					model.pushEditOperations([], edits, () => null);
+					model.pushStackElement();
+				});
+				return tr.state;
+			},
+		};
+	};
+
+	test("Undo of a command on a line, one that moves it or makes a task of it, leaves the cursor in the words it was in", async () => {
+		const text = "1. open\n2. save\n3. close\n\nend\n";
+		const at = text.indexOf("ve");
+		const line = text.indexOf("2.");
+		for (const changes of [
+			// Moved down: the line below it is taken away and stands above it.
+			[{ from: line, insert: "3. close\n" }, { from: line + "2. save".length, to: line + "2. save\n3. close".length }],
+			[{ from: line, insert: "\t" }],
+			[{ from: line + 3, insert: "[ ] " }],
+			[{ from: line + "2. save".length, insert: "\n3. " }],
+		]) {
+			const { model, cursors, write } = await both(text);
+			const now = write(EditorState.create({ doc: text, selection: { anchor: at } }), { changes });
+			model.undo();
+			expect([model.getValue(), cursors.now("undo")?.main.head]).toEqual([text, at]);
+			model.redo();
+			expect([model.getValue(), cursors.now("redo")?.main.head]).toEqual([now.doc.toString(), now.selection.main.head]);
+		}
+		// A box that is ticked in another line has nothing to do with the cursor: undo goes to the box.
+		const { model, cursors, write } = await both(text);
+		write(EditorState.create({ doc: text, selection: { anchor: text.length - 1 } }), { changes: { from: line + 3, insert: "[ ] " } });
+		model.undo();
+		expect(cursors.now("undo")).toBeUndefined();
+	});
+
+	test("Redo goes to what it does again, and not to a cell that was written in later", async () => {
+		const text = "| A | B |\n| - | - |\n| x | y |\n\nend\n";
+		const { model, cursors, write } = await both(text);
+		const boxed = (state: EditorState, at: number) => state.update({ selection: { anchor: at }, effects: keepDrawn.of(0) }).state;
+		const start = EditorState.create({ doc: text, extensions: inTheBoxField });
+		const [end, y] = [text.indexOf("end") + 2, text.indexOf("y") + 1];
+		const first = write(start, { selection: { anchor: end + 1 }, changes: { from: end, insert: "X" } });
+		// The box says with its letter where its cursor is.
+		const letter = { changes: { from: y, insert: "K" }, selection: { anchor: y + 1 }, effects: keepDrawn.of(0), annotations: byTheBox.of(true) };
+		write(boxed(first, y), letter);
+		model.undo();
+		model.undo();
+		// The keyboard goes elsewhere meanwhile, with a cursor in the cell or in the text.
+		cursors.along(EditorSelection.single(y));
+		model.redo();
+		expect([model.getValue().includes("enXd"), cursors.now("redo")?.main.head]).toEqual([true, end + 1]);
+		model.redo();
+		expect(cursors.now("redo")?.main.head).toBe(y + 1);
+
+		// A row that a key makes does not say it: the place is where the keyboard goes next, as long as that is the text.
+		const other = await both(text);
+		const row = { changes: { from: text.indexOf("\n\nend"), insert: "\n|  |  |" }, annotations: byTheBox.of(true) };
+		other.write(boxed(start, y), row);
+		const cell = text.indexOf("\n\nend") + 3;
+		other.cursors.along(EditorSelection.single(cell));
+		other.model.undo();
+		other.cursors.along(EditorSelection.single(y));
+		other.model.redo();
+		expect(other.cursors.now("redo")?.main.head).toBe(cell);
+		const late = await both(text);
+		late.write(boxed(start, y), row);
+		late.model.undo();
+		late.cursors.along(EditorSelection.single(y));
+		expect(late.cursors.now("redo")).toBeUndefined();
+	});
+
+	test("What was chosen in a cell is told by undo, and by nothing else", async () => {
+		const text = "| A | B |\n| - | - |\n| x | red |\n";
+		const { model, cursors, write } = await both(text);
+		const at = text.indexOf("red");
+		const state = EditorState.create({ doc: text, extensions: inTheBoxField }).update({ selection: { anchor: at + 3 }, effects: keepDrawn.of(0) }).state;
+		aboutToWrite(state.doc, { from: at, to: at + 3 });
+		const letter = { changes: { from: at, to: at + 3, insert: "n" }, selection: { anchor: at + 1 }, effects: keepDrawn.of(0), annotations: byTheBox.of(true) };
+		const now = write(state, letter);
+		expect(cursors.chosen("undo")).toBeUndefined();
+		model.undo();
+		expect([cursors.chosen("undo"), cursors.chosen("redo")]).toEqual([{ from: at, to: at + 3 }, undefined]);
+		model.redo();
+		// Written in the text, it is the text that has it chosen.
+		write(EditorState.create({ doc: now.doc, selection: { anchor: 2, head: 3 } }), { changes: { from: 2, to: 3, insert: "Z" } });
+		model.undo();
+		expect([cursors.chosen("undo"), cursors.now("undo")?.main.from]).toEqual([undefined, 2]);
 	});
 
 	test("In a callout undo goes back to the line that was written in, and redo to the one that Enter began", async () => {

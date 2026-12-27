@@ -4334,7 +4334,10 @@ function applyFileToDoc(path: string, doc: Doc, file: { text: string; mtime: num
 	// has now, and a change of line ends would survive the revert unseen.
 	// A text of one line has no line end to go back to: the editor keeps the kind it gave it when it was opened.
 	if (file.text.includes("\n")) doc.model.setEOL(lineEnds(file.text) === "\r\n" ? monaco.editor.EndOfLineSequence.CRLF : monaco.editor.EndOfLineSequence.LF);
+	// A step of undo of its own: one Ctrl+Z took back what was typed last and all that another program had written since.
+	doc.model.pushStackElement();
 	doc.model.pushEditOperations([], [{ range: doc.model.getFullModelRange(), text: file.text }], () => null);
+	doc.model.pushStackElement();
 	doc.savedText = file.text;
 	doc.savedVersion = doc.model.getAlternativeVersionId();
 	doc.mtime = file.mtime;

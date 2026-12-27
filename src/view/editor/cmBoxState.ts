@@ -40,6 +40,8 @@ export const blockGoneField = StateField.define<number | null>({
 		return tr.docChanged || tr.selection ? null : was;
 	},
 });
+/** Says what was chosen in a cell or a callout before the change that an undo takes back: it is chosen there again. */
+export const chosenAgain = StateEffect.define<{ from: number; to: number }>();
 /** On what an undo or a redo changes. */
 export const byUndo = Annotation.define<boolean>();
 /** On a change that was not made in this editor: by the agent, in another pane, on the disk. */

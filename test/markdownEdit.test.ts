@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { linesWithoutTasks } from "../src/shared/markdownBlocks";
+import { linesWithoutTasks, reader } from "../src/shared/markdownBlocks";
 import {
 	blockquoteEnter,
 	buildCalloutBlock,
@@ -102,8 +102,8 @@ describe("bold and its like over more than one run of words", () => {
 		expect(twice("```\nx y\n```", 4, 7)[0]).toBe("```\n**x y**\n```");
 	});
 
+	const on = (text: string, words: string, marker = "**") => twice(text, text.indexOf(words), text.indexOf(words) + words.length, marker).slice(0, 2);
 	test("words of which some have the marks get one pair around all of them, and words within a pair lose it, as in a word processor", () => {
-		const on = (text: string, words: string, marker = "**") => twice(text, text.indexOf(words), text.indexOf(words) + words.length, marker).slice(0, 2);
 		expect(on("foo **bar** baz", "foo **bar** baz")).toEqual(["**foo bar baz**", "foo bar baz"]);
 		expect(on("**foo bar baz**", "bar")).toEqual(["**foo** bar **baz**", "**foo bar baz**"]);
 		expect(on("foo **bar** baz", "bar** baz")).toEqual(["foo **bar baz**", "foo bar baz"]);
@@ -144,6 +144,89 @@ describe("bold and its like over more than one run of words", () => {
 				}
 		}
 		expect(tried).toBeGreaterThan(5000);
+	});
+
+	test("other marks beside, around and within the words stay marks, and the second time everything is as it was", () => {
+		// Three stars in a row are two marks: which ones, the parser says. Told by their number, each press added more.
+		const italic = "Do *this **never** again* today.";
+		expect(on(italic, "again")).toEqual(["Do *this **never again*** today.", italic]);
+		expect(on("*aa **bb** cc* dd", "aa")).toEqual(["***aa bb** cc* dd", "*aa **bb** cc* dd"]);
+		expect(on("***aa** bb* dd", "bb")).toEqual(["***aa bb*** dd", "***aa** bb* dd"]);
+		// What is left of a pair stands around words: alone with a colon the stars showed, and beside other marks too.
+		expect([on("**Note:** keep it.", "Note")[0], on("**Status: open** text", "Status")[0], on("**aa (bb) cc**", "bb")[0]]).toEqual(["Note: keep it.", "Status: **open** text", "**aa** (bb) **cc**"]);
+		expect([on("**aa *bb* cc**", "bb")[0], on("**aa ~~bb cc~~**", "bb")[0]]).toEqual(["**aa** *bb* **cc**", "**aa** ~~bb **cc**~~"]);
+		// The address of a link is no words, and a pair does not begin within one and end outside.
+		expect([on("**[aa bb](u) cc**", "aa")[0], on("**aa [bb](u)**: cc", "aa")[0]]).toEqual(["[aa **bb**](u) **cc**", "aa **[bb](u)**: cc"]);
+		expect([on("**[aa](u)bb**", "bb")[0], on("**bb[aa](u)**", "bb")[0]]).toEqual(["[aa](u)bb", "bb[aa](u)"]);
+		// Bold words that go on in the next line.
+		expect(on("one **two\nthree** four", "three")).toEqual(["one **two**\nthree four", "one **two**\n**three** four"]);
+		// Asked for an earlier place after a later one.
+		const doc = "**a *b* c**\n\nd **e** f";
+		const off = (words: string) => apply(doc, toggleInlineWrap(doc, doc.indexOf(words), doc.indexOf(words) + 1, "**")).text;
+		expect([off("e"), off("c")]).toEqual(["**a *b* c**\n\nd e f", "**a *b*** c\n\nd **e** f"]);
+	});
+
+	test("an empty pair of marks goes with the next press, as do marks in code, where they are letters", () => {
+		for (const [text, marker] of [["a  b", "**"], ["a  b", "*"], ["a  b", "~~"], ["a  b", "`"], ["a  b", "=="], ["a ****", "*"], ["", "**"]] as const) {
+			const at = text === "" ? 0 : text === "a ****" ? 4 : 2;
+			const [once, again, chosen] = twice(text, at, at, marker);
+			expect([once, again, chosen]).toEqual([text.slice(0, at) + marker + marker + text.slice(at), text, ""]);
+		}
+		// Of three stars the other two stay.
+		expect([apply("*** ***", toggleInlineWrap("*** ***", 3, 4, "**")).text, twice("a ******", 5, 5, "*")[0]]).toEqual(["* *", "a ****"]);
+		for (const marker of ["**", "*", "~~", "`", "=="]) {
+			expect(on("```\nx y z\n```", "y", marker)).toEqual([`\`\`\`\nx ${marker}y${marker} z\n\`\`\``, "```\nx y z\n```"]);
+			if (marker !== "`") expect(on("a `x y z` b", "y", marker)).toEqual([`a \`x ${marker}y${marker} z\` b`, "a `x y z` b"]);
+			expect(twice("```\nx yy z\n```", 7, 7, marker).slice(0, 2)).toEqual([`\`\`\`\nx ${marker}yy${marker} z\n\`\`\``, "```\nx yy z\n```"]);
+		}
+	});
+
+	test("the letters that are bold, italic or struck through are for the parser those that were, but for the chosen word", () => {
+		const MARKED: Record<string, [string, string]> = { Emphasis: ["*", "EmphasisMark"], StrongEmphasis: ["**", "EmphasisMark"], Strikethrough: ["~~", "StrikethroughMark"] };
+		/** Each letter that is shown, with the marks that it has. */
+		const shown = (text: string) => {
+			const [has, hidden] = [Array.from(text, () => [] as string[]), new Set<number>()];
+			reader.parse(text).iterate({
+				enter: ({ name, from, to, node }) => {
+					if (name === "LinkMark" || name === "URL") for (let i = from; i < to; i++) hidden.add(i);
+					const [marker, marks] = MARKED[name] ?? [];
+					if (!marker) return;
+					for (let i = from; i < to; i++) has[i]!.push(marker);
+					for (const mark of node.getChildren(marks!)) for (let i = mark.from; i < mark.to; i++) hidden.add(i);
+				},
+			});
+			return [...text].flatMap((letter, at) => (hidden.has(at) ? [] : [{ letter, at, has: new Set(has[at]) }]));
+		};
+		let seed = 7;
+		const random = (n: number) => ((seed = (seed * 48271) % 2147483647), seed % n);
+		const make = (depth: number): string =>
+			Array.from({ length: 1 + random(3) }, () => {
+				const mark = ["", "", "", "", "*", "**", "~~", "**"][random(depth ? 8 : 4)]!;
+				return mark ? mark + make(depth - 1) + mark : ["ab", "cd", "e:", "(f)", "gh,", "[ij kl](9)", "[(m) n.](9)"][random(7)]!;
+			}).join(" ");
+		let tried = 0;
+		for (let i = 0; i < 12_000; i++) {
+			const text = make(2);
+			const was = shown(text);
+			// Marks that are none for the parser, as four stars are, are left as they are written.
+			if (was.some(({ letter }) => /[*~]/.test(letter)) || text.includes("****")) continue;
+			const words = [...text.matchAll(/[a-z]+/g)];
+			const { 0: word, index: from } = words[random(words.length)]!;
+			const marker = ["*", "**", "~~"][random(3)]!;
+			const [once, again] = twice(text, from, from + word.length, marker) as [string, string, string];
+			const had = was.find(({ at }) => at === from)!.has.has(marker);
+			for (const [now, wanted] of [[once, !had], [again, had]] as const) {
+				const is = shown(now);
+				const right = is.length === was.length && is.every(({ letter, has }, i) => {
+					const old = was[i]!;
+					const chosen = old.at >= from && old.at < from + word.length;
+					return letter === old.letter && (!/[a-z]/.test(letter) || Object.values(MARKED).every(([each]) => has.has(each) === (chosen && each === marker ? wanted : old.has.has(each))));
+				});
+				if (!right) expect([text, word, marker, once, again]).toEqual([]);
+			}
+			tried++;
+		}
+		expect(tried).toBeGreaterThan(8000);
 	});
 });
 

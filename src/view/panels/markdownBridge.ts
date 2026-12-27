@@ -3,7 +3,7 @@
 // Pure helpers here have zero browser/Monaco dependencies so they can be unit-tested directly.
 import { createSignal } from "solid-js";
 import { alignLines, LINE_CAME, LINE_GONE, LINE_SAME } from "../../shared/lineDiff";
-import { placeInWord } from "../../shared/markdownText";
+import { behindMarks, placeInWord } from "../../shared/markdownText";
 import { dirName, isInside, resolvePath } from "../../shared/paths";
 import { GOVERNANCE_PROPERTY_KEYS } from "../editor/markdownHtml";
 import { recall, remember } from "../graph/canvas";
@@ -142,6 +142,12 @@ type TextChange = { start: number; endPrev: number; insert: string };
  * `text` is what was there before.
  */
 export function cursorAfter(at: number, changes: readonly TextChange[], text: string): number {
+	if (!changes.length) return at;
+	const withLine = withItsLine(at, changes, text);
+	if (withLine !== null) return withLine;
+	// At the beginning of a line it stays with that line where whole lines come in above it.
+	const above = at === 0 || text[at - 1] === "\n" ? changes.find(({ start, endPrev, insert }) => start === at && endPrev === at && insert.endsWith("\n")) : undefined;
+	if (above) return placeAfter(at, changes) + above.insert.length;
 	const over = changes.find(({ start, endPrev }) => start < at && at <= endPrev);
 	// A change is told by the letters that differ, and may end within the cursor's word: it is looked for whole.
 	const begin = (at: number) => at - /[\p{L}\p{N}_]*$/u.exec(text.slice(0, at))![0].length;
@@ -161,6 +167,34 @@ export function cursorAfter(at: number, changes: readonly TextChange[], text: st
 	return /[\p{L}\p{N}_]$/u.test(came) ? place + /^[\p{L}\p{N}_]*/u.exec(rest)![0].length : place;
 }
 
+/** Where a place is when its line is in the text once, before and after, wherever that is now: moved, as in a list that was sorted, or not. Null otherwise. */
+function withItsLine(at: number, changes: readonly TextChange[], text: string): number | null {
+	const begins = at ? text.lastIndexOf("\n", at - 1) + 1 : 0;
+	const line = text.slice(begins).split("\n", 1)[0]!;
+	const like = line.replace(ITS_NUMBER, "$1#");
+	/** The one line that says the same, whatever number it has as an item. */
+	const only = (lines: string[]): { from: number; line: string } | null => {
+		let [from, found] = [0, null as { from: number; line: string } | null];
+		for (const each of lines) {
+			if (each.replace(ITS_NUMBER, "$1#") === like) {
+				if (found) return null;
+				found = { from, line: each };
+			}
+			from += each.length + 1;
+		}
+		return found;
+	};
+	if (!line.trim() || !only(text.split("\n"))) return null;
+	let [now, done] = ["", 0];
+	for (const { start, endPrev, insert } of changes) (now += text.slice(done, start) + insert), (done = endPrev);
+	const there = only((now + text.slice(done)).split("\n"));
+	if (!there) return null;
+	const nth = at - begins;
+	// Behind its number it stays behind that, whatever this is now.
+	const number = ITS_NUMBER.exec(line);
+	return there.from + (number && nth > number[1]!.length ? Math.max(number[1]!.length, nth + there.line.length - line.length) : nth);
+}
+
 /** All the cursors of an editor, and what each has chosen, after somebody else's changes to its text. What comes in right before what is chosen is not chosen. */
 export function cursorsAfter(ranges: readonly { anchor: number; head: number }[], changes: readonly TextChange[], text: string): { anchor: number; head: number }[] {
 	return ranges.map((range) => {
@@ -168,9 +202,20 @@ export function cursorsAfter(ranges: readonly { anchor: number; head: number }[]
 		if (range.anchor === range.head) return { anchor, head };
 		const [front, back] = [Math.min(range.anchor, range.head), Math.max(anchor, head)];
 		const before = changes.find(({ start, endPrev }) => start === front && endPrev === front)?.insert.length ?? 0;
-		const first = Math.min(back, Math.min(anchor, head) + before);
+		const first = Math.min(back, before ? Math.max(Math.min(anchor, head), placeAfter(front, changes) + before) : Math.min(anchor, head));
 		return range.anchor < range.head ? { anchor: first, head: back } : { anchor: back, head: first };
 	});
+}
+
+/**
+ * Where undo goes when it takes back what was not written at the cursor: behind the last change in `text`, and to the words of
+ * that line, not among the marks before them. In a box to tick, the next letter made the task a line like any other.
+ */
+export function whereChanged(changes: readonly TextChange[], text: string): number {
+	const last = changes.at(-1)!;
+	const at = placeAfter(last.start, changes) + last.insert.length;
+	const begins = at ? text.lastIndexOf("\n", at - 1) + 1 : 0;
+	return Math.max(at, begins + behindMarks(text.slice(begins).split("\n", 1)[0]!));
 }
 
 /** Where a place in the text is after changes to it: with the text it stands in. In what was replaced it keeps its number as far as the new text goes. */
@@ -217,34 +262,54 @@ export function computeMinimalTextChange(
 /** So many steps are gone to find which lines a change left alone; a text that differs more is one stretch. */
 const MOST_STEPS = 200_000;
 
+/** The number of an item in a list, behind what stands before it. An item that is put in above gives all those below another. */
+const ITS_NUMBER = /^((?:[ \t]*>)*[ \t]*)(\d{1,9})(?=[.)](?:[ \t]|$))/;
+
 /**
  * All that is another in `next`, stretch by stretch, in order. As one stretch, from the first that differs to the last, a
- * change above a table and below it replaced the table too: its cell was shut, and the letters typed next were lost.
+ * change above a table and below it replaced the table too: its cell was shut, and the letters typed next were lost. Lines
+ * are compared whole, and an item with another number is still that item: told by the letters that differ, a new one stood
+ * behind the mark of the next, and the cursor there stayed in the new one.
  */
 export function textChanges(prev: string, next: string): TextChange[] {
 	const all = computeMinimalTextChange(prev, next);
 	if (!all) return [];
-	const [was, now] = [prev.slice(all.start, all.endPrev).split("\n"), all.insert.split("\n")];
-	const rows = was.length > 2 && now.length > 2 ? alignLines(was, now, MOST_STEPS) : null;
-	if (!rows) return [all];
+	const from = all.start ? prev.lastIndexOf("\n", all.start - 1) + 1 : 0;
+	const to = prev.indexOf("\n", all.endPrev) < 0 ? prev.length : prev.indexOf("\n", all.endPrev);
+	const [was, now] = [prev.slice(from, to), next.slice(from, next.length - (prev.length - to))].map((text) => text.split("\n")) as [string[], string[]];
+	if (was.length === 1 && now.length === 1) return [all];
+	const [wasLike, nowLike] = [was, now].map((lines) => lines.map((line) => line.replace(ITS_NUMBER, "$1#"))) as [string[], string[]];
+	// Those that begin and end the stretch need no steps, however many come in between.
+	let [head, tail] = [0, 0];
+	const least = Math.min(was.length, now.length);
+	while (tail < least && wasLike.at(-1 - tail) === nowLike.at(-1 - tail)) tail++;
+	while (head < least - tail && wasLike[head] === nowLike[head]) head++;
+	const between = [wasLike.slice(head, was.length - tail), nowLike.slice(head, now.length - tail)] as const;
+	const some = between[0].length && between[1].length ? alignLines(...between, MOST_STEPS) : null;
+	const rows = [...Array<number>(head).fill(LINE_SAME), ...(some ?? [...between[0].map(() => LINE_GONE), ...between[1].map(() => LINE_CAME)]), ...Array<number>(tail).fill(LINE_SAME)];
 	const out: TextChange[] = [];
 	// Up to where both texts are done with: the end of the last line that is in both, less its line's end.
-	let [doneWas, doneNow] = [0, 0];
-	const between = (toWas: number, toNow: number) => {
-		const change = computeMinimalTextChange(prev.slice(all.start + doneWas, all.start + toWas), all.insert.slice(doneNow, toNow));
-		if (change) out.push({ start: all.start + doneWas + change.start, endPrev: all.start + doneWas + change.endPrev, insert: change.insert });
+	let [doneWas, doneNow] = [from, from];
+	const upTo = (toWas: number, toNow: number) => {
+		const change = computeMinimalTextChange(prev.slice(doneWas, toWas), next.slice(doneNow, toNow));
+		if (change) out.push({ start: doneWas + change.start, endPrev: doneWas + change.endPrev, insert: change.insert });
 	};
-	let [atWas, atNow, w, n] = [0, 0, 0, 0];
+	let [atWas, atNow, w, n] = [from, from, 0, 0];
 	for (const row of rows) {
 		if (row === LINE_SAME) {
-			between(atWas, atNow);
-			doneWas = atWas + was[w]!.length;
-			doneNow = atNow + now[n]!.length;
+			upTo(atWas, atNow);
+			const [before, after] = [was[w]!, now[n]!];
+			if (before !== after) {
+				const [{ 1: marks, 2: number }, { 2: another }] = [ITS_NUMBER.exec(before)!, ITS_NUMBER.exec(after)!];
+				out.push({ start: atWas + marks!.length, endPrev: atWas + marks!.length + number!.length, insert: another! });
+			}
+			doneWas = atWas + before.length;
+			doneNow = atNow + after.length;
 		}
 		if (row !== LINE_CAME) atWas += was[w++]!.length + 1;
 		if (row !== LINE_GONE) atNow += now[n++]!.length + 1;
 	}
-	between(all.endPrev - all.start, all.insert.length);
+	upTo(to, next.length - (prev.length - to));
 	return out;
 }
 

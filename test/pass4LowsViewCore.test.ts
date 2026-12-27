@@ -1405,6 +1405,19 @@ describe("What is said goes when it is no longer so, and what is left unsaved is
 		expect(standing()).toEqual([CHANGED]);
 	});
 
+	test("what another program writes into an open file is a step of undo of its own, and not one with the letters typed before it", async () => {
+		const files = disk({ [A]: { text: "one\n", mtime: 1 } });
+		await openAll(A);
+		const model = documents.get(A)!.model as any;
+		const did: string[] = [];
+		const { pushStackElement, pushEditOperations } = model;
+		model.pushStackElement = () => (did.push("stop"), pushStackElement.call(model));
+		model.pushEditOperations = (...args: any[]) => (did.push("text"), pushEditOperations.apply(model, args));
+		files[A] = { text: "one\ntwo\n", mtime: 5 };
+		await fileChangedOnDisk(A);
+		expect([model.getValue(), did]).toEqual(["one\ntwo\n", ["stop", "text", "stop"]]);
+	});
+
 	test("what is open of a folder that was moved away is marked too: the system tells of the folder alone", async () => {
 		const files = disk({ [A]: { text: "one\n", mtime: 1 } });
 		await openAll(A);

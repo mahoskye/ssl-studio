@@ -91,6 +91,7 @@ import { docs } from "../project";
 import { showPanel } from "../panels/registry";
 import { canonical, folderForPath, notify, openLinePicker, state as appState, workspaceResetEpoch } from "../state";
 import { CARDS, NOT_FROM_A_BOX, PAGE_BOXES, worksFromAPageBox } from "./liveBridge";
+import { aboutToWrite } from "./undoCursors";
 import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type BoxHeld, type CalloutWidgetHost, type HistoryFallback, type TableWidgetHost } from "./cmLiveShared";
 import { IMAGE_FILE_RE, saveImageAttachment } from "./imageResolve";
 import {
@@ -213,6 +214,14 @@ export const boxKeys = ViewPlugin.define((view) => {
 		});
 	};
 	const moved = () => void (cardOf(view) && tell());
+	/** What is chosen there is told before a key, a command or the browser does something to it: undo chooses it again. */
+	const before = () => {
+		const card = boxInUse() && cardOf(view);
+		if (!card) return;
+		const { anchor, head } = chosenInTheBox(view, card);
+		aboutToWrite(view.state.doc, { from: Math.min(anchor, head), to: Math.max(anchor, head) });
+	};
+	const chosenNow = () => (before(), moved());
 	/** A letter brings the page back to a box that was scrolled away from. So does what a command writes in it. */
 	const bringBack = () =>
 		queueMicrotask(() => {
@@ -228,12 +237,14 @@ export const boxKeys = ViewPlugin.define((view) => {
 			if (!at || at.bottom <= page.top || at.top >= page.bottom) view.dispatch({ effects: EditorView.scrollIntoView(head, { y: "center" }), annotations: alongWithTheBox.of(true) });
 		});
 	view.dom.addEventListener("focusin", tell);
-	document.addEventListener("selectionchange", moved);
+	document.addEventListener("selectionchange", chosenNow);
 	// A click into the find bar begins a search there as Ctrl+F does. The cross ends one, and takes no keyboard.
 	const toTheBar = (e: MouseEvent) => {
 		if (e.button === 0 && e.target instanceof Element && e.target.closest(".cm-search") && !e.target.closest(".table-find-close")) fromTheBox(view, () => true, true);
 	};
 	view.dom.addEventListener("mousedown", toTheBar, true);
+	view.dom.addEventListener("keydown", before, true);
+	view.dom.addEventListener("beforeinput", before, true);
 	const press = (e: KeyboardEvent) => {
 		if (e.isComposing || !(e.target instanceof HTMLElement) || !e.target.closest(CARDS) || !runScopeHandlers(view, e, IN_A_BOX)) return;
 		e.preventDefault();
@@ -247,7 +258,9 @@ export const boxKeys = ViewPlugin.define((view) => {
 			if (update.docChanged && !update.transactions.some((tr) => tr.scrollIntoView || tr.annotation(fromOutside))) bringBack();
 		},
 		destroy() {
-			document.removeEventListener("selectionchange", moved);
+			document.removeEventListener("selectionchange", chosenNow);
+			view.dom.removeEventListener("keydown", before, true);
+			view.dom.removeEventListener("beforeinput", before, true);
 			view.dom.removeEventListener("keydown", press, true);
 			view.dom.removeEventListener("focusin", tell);
 			view.dom.removeEventListener("mousedown", toTheBar, true);

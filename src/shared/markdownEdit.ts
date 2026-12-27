@@ -5,6 +5,7 @@ import { fenced } from "./catalog";
 import { scanQuotePrefix } from "./codeTokens";
 import { headingAnchor } from "./docTables";
 import { bodyOffset, frontMatter, plainMarkdown } from "./frontMatter";
+import { reader } from "./markdownBlocks";
 import { isFenceClose, matchFenceOpen, stripFencedBlocks, type FenceOpener } from "./markdownFences";
 import { wordRuns } from "./markdownWords";
 import { tasks } from "./tasks";
@@ -57,128 +58,165 @@ export function editEach(
 
 const WORD_CHAR = /[\p{L}\p{N}_-]/u;
 
-/** True when `inner` contains an internal delimiter that would close `marker` early (e.g. `a** and **b`). */
-function hasClosingMarkerInside(inner: string, marker: string): boolean {
-	if (!inner) return false;
-	if (marker === "*") {
-		// Any odd-length run of `*` inside `inner` toggles italic state (`*a* and *b*`, `***a*** and ***b***`),
-		// whereas even-length `**` runs (`***word***`, `*a **b** c*`) belong to bold.
-		let i = 0;
-		while (i < inner.length) {
-			if (inner[i] === "*") {
-				let run = 1;
-				while (i + run < inner.length && inner[i + run] === "*") run++;
-				if (run % 2 === 1) return true;
-				i += run;
-			} else {
-				i++;
-			}
-		}
-		return false;
-	}
-	if (marker === "**") return /\*{2,}/.test(inner);
-	return inner.includes(marker);
+/** What the parser calls the words with these marks around them. The other two it does not know, or reads as they stand. */
+const NODE: Record<string, string> = { "*": "Emphasis", "**": "StrongEmphasis", "~~": "Strikethrough" };
+/** What has marks of its own around words, and what the parser calls those. A link has its address behind them too. */
+const MARKS: Record<string, string> = { Emphasis: "EmphasisMark", StrongEmphasis: "EmphasisMark", Strikethrough: "StrikethroughMark", InlineCode: "CodeMark", Link: "LinkMark", Image: "LinkMark" };
+
+/** A stretch with marks around it: from the first of them to the last, and what is between them. */
+type Marked = { from: number; to: number; begins: number; ends: number };
+
+type Named = { name: string; span: Marked };
+let read: { text: string; marks: Named[]; begins: number; asked: number } | null = null;
+/**
+ * The words with marks around them that a stretch of a text has a part of, as the parser reads all of it. What is escaped
+ * or code has none. Asked for one run of words after the other, the text is read once, and gone through once.
+ */
+function marksIn(text: string, from: number, to: number): Named[] {
+	if (read?.text !== text) read = { text, marks: allMarks(text), begins: 0, asked: 0 };
+	const { marks } = read;
+	// Runs are asked for from the first one on: what ended before this one is not looked at again.
+	if (from < read.asked) read.begins = 0;
+	read.asked = from;
+	while (read.begins < marks.length && marks[read.begins]!.span.to <= from) read.begins++;
+	const out: Named[] = [];
+	for (let i = read.begins; i < marks.length && marks[i]!.span.from < to; i++) if (marks[i]!.span.to > from) out.push(marks[i]!);
+	return out;
 }
 
-/** The edit that takes `marker` from the words between two places, or null where it is not around them. */
-function withoutMarker(text: string, a: number, b: number, marker: string): TextEditResult | null {
-	const m = marker.length;
-	// 1. Selected text itself starts and ends with marker (e.g. user selected `**word**` or `***word***`).
-	if (b - a >= m * 2 && text.slice(a, a + m) === marker && text.slice(b - m, b) === marker) {
-		const selected = text.slice(a, b);
-		const inner = text.slice(a + m, b - m);
-		let pureBold = false;
-		if (marker === "*") {
-			const leadStars = /^\*+/.exec(selected)?.[0].length ?? 0;
-			const trailStars = /\*+$/.exec(selected)?.[0].length ?? 0;
-			// `**word**` (even stars on both sides) is bold-only, not italic; `***word***` (3 stars) IS bold+italic.
-			pureBold = leadStars % 2 === 0 && trailStars % 2 === 0;
-		}
-		if (!pureBold && !hasClosingMarkerInside(inner, marker)) {
-			return { changeFrom: a, changeTo: b, insert: inner, selFrom: a, selTo: a + inner.length };
-		}
-	}
-
-	// 2. Markers sit directly outside the selection (`**|word|**`).
-	const before = a >= m ? text.slice(a - m, a) : "";
-	const after = b + m <= text.length ? text.slice(b, b + m) : "";
-	const extraStar = marker === "*" && text[a - 2] === "*" && text[b + 1] === "*" && !(text[a - 3] === "*" && text[b + 2] === "*");
-	if (before === marker && after === marker && !extraStar && !hasClosingMarkerInside(text.slice(a, b), marker)) {
-		return { changeFrom: a - m, changeTo: b + m, insert: text.slice(a, b), selFrom: a - m, selTo: b - m };
-	}
-	return null;
+function allMarks(text: string): Named[] {
+	const marks: Named[] = [];
+	reader.parse(text).iterate({
+		enter: ({ name, from, to, node }) => {
+			const own = MARKS[name] ? node.getChildren(MARKS[name]) : [];
+			// A link's words end where the second of its marks stands.
+			if (own.length > 1) marks.push({ name, span: { from, to, begins: own[0]!.to, ends: own[1]!.from } });
+		},
+	});
+	return marks;
 }
 
-/** Where the words with `marker` around them begin and end in a text, the marks included. What is escaped or code has none. */
-function markedSpans(text: string, marker: string): [number, number][] {
+/** The words with `marker` around them between two places, told by the letters: for the marks the parser does not know, and those of code. */
+function markedBetween(text: string, from: number, to: number, marker: string): Marked[] {
+	const its: Marked[] = [];
 	const m = marker.length;
-	const shown = text.replace(marker === "`" ? /\\[^]/g : /\\[^]|(`+)(?!`)[^]*?[^`]\1(?!`)/g, (all) => "\uE000".repeat(all.length));
-	const spans: [number, number][] = [];
+	const shown = text.slice(from, to).replace(marker === "`" ? /\\[^]/g : /\\[^]|(`+)(?!`)[^]*?[^`]\1(?!`)/g, (all) => "\uE000".repeat(all.length));
 	let open = -1;
-	for (const { 0: { length }, index } of shown.matchAll(marker[0] === "*" ? /\*+/g : marker[0] === "`" ? /`+/g : marker[0] === "~" ? /~+/g : /=+/g)) {
-		// Three stars are both, the bold ones outside. Four are the end of one and the beginning of the next.
-		const both = marker[0] === "*" && length === 3;
-		if (length !== m && !both && !(marker === "**" && length === 4)) continue;
+	for (const { 0: { length }, index } of shown.matchAll(marker === "`" ? /`+/g : /=+/g)) {
+		if (length !== m) continue;
 		if (open >= 0 && /\S/.test(shown[index - 1] ?? " ")) {
-			spans.push([open, index + (both ? (m === 1 ? 1 : 3) : m)]);
-			open = length === 4 ? index + 2 : -1;
-		} else if (open < 0 && length < 4 && /\S/.test(shown[index + length] ?? " ")) open = index + (both && m === 1 ? 2 : 0);
+			its.push({ from: from + open, to: from + index + m, begins: from + open + m, ends: from + index });
+			open = -1;
+		} else if (open < 0 && /\S/.test(shown[index + m] ?? " ")) open = index;
 	}
-	return spans;
+	return its;
+}
+
+/** Takes away marks that stand right around two places, or at the ends of what is between them, where they are letters like any other: an empty pair, and those in code. */
+function withoutLetters(text: string, a: number, b: number, marker: string): (TextEditResult & { had: true }) | null {
+	const m = marker.length;
+	/** Of three stars one is for italic and two are for bold. */
+	const counts = (stars: number) => (marker === "*" ? stars % 2 === 1 : marker === "**" ? stars > 1 : stars === m);
+	const run = (from: number, step: 1 | -1, until: number) => {
+		let n = 0;
+		while (from + n * step !== until && text[from + n * step] === marker[0]) n++;
+		return n;
+	};
+	if (counts(run(a - 1, -1, -1)) && counts(run(b, 1, text.length))) return { changeFrom: a - m, changeTo: b + m, insert: text.slice(a, b), selFrom: a - m, selTo: b - m, had: true };
+	if (b - a >= m * 2 && counts(run(a, 1, b)) && counts(run(b - 1, -1, a - 1))) return { changeFrom: a, changeTo: b, insert: text.slice(a + m, b - m), selFrom: a, selTo: b - m * 2, had: true };
+	return null;
 }
 
 /**
  * Puts `marker` around all the words between two places when some of them have it already, or takes it from them when all
  * have it: as a word processor does. Put around them as they were, they had marks within marks, and the next time more.
- * Words right beside them that have it are under one pair with them then. Null where none of all these has it.
+ * Words right beside them that have it are under one pair with them then. Null where none of all these has it, and nothing
+ * else is known of the marks there.
  */
 function remarked(text: string, a: number, b: number, marker: string, put?: boolean): (TextEditResult & { had: boolean }) | null {
-	const m = marker.length;
-	let from = text.lastIndexOf("\n", a - 1) + 1;
-	let to = text.indexOf("\n", b) < 0 ? text.length : text.indexOf("\n", b);
+	const begins = text.lastIndexOf("\n", a - 1) + 1;
+	const ends = text.indexOf("\n", b) < 0 ? text.length : text.indexOf("\n", b);
 	// In a table's row the cell is all there is: a star in the next one is not the other end of one in this.
-	if (/^(?:[ \t]*>)*[ \t]*\|/.test(text.slice(from, to)))
-		for (const { index } of text.slice(from, to).replace(/\\[^]/g, "  ").matchAll(/\|/g)) {
-			const line = text.lastIndexOf("\n", a - 1) + 1 + index;
-			if (line < a) from = line + 1;
-			else if (line >= b) to = Math.min(to, line);
+	let cell = null as { from: number; to: number } | null;
+	if (/^(?:[ \t]*>)*[ \t]*\|/.test(text.slice(begins, ends))) {
+		cell = { from: begins, to: ends };
+		for (const { index } of text.slice(begins, ends).replace(/\\[^]/g, "  ").matchAll(/\|/g)) {
+			if (begins + index < a) cell.from = begins + index + 1;
+			else if (begins + index >= b) cell.to = Math.min(cell.to, begins + index);
 		}
+	}
+	const { from, to } = cell ?? { from: begins, to: ends };
+	const known = marksIn(text, from, to).filter(({ span }) => !cell || (span.from >= from && span.to <= to));
+	if (marker !== "`" && known.some(({ name, span }) => name === "InlineCode" && span.begins <= a && b <= span.ends)) {
+		const has = withoutLetters(text, a, b, marker);
+		return has && put ? { changeFrom: a, changeTo: b, insert: text.slice(a, b), selFrom: a, selTo: b, had: true } : has;
+	}
+	const its = NODE[marker] ? known.flatMap(({ name, span }) => (name === NODE[marker] ? span : [])) : markedBetween(text, from, to, marker);
 	// Up to the next words on both sides.
 	const [near, far] = [a - /[ \t]*$/.exec(text.slice(from, a))![0].length, b + /^[ \t]*/.exec(text.slice(b, to))![0].length];
-	const spans = markedSpans(text.slice(from, to), marker).map(([start, end]) => [start + from, end + from] as const).filter(([start, end]) => start <= far && end >= near);
-	if (!spans.length) return null;
-	const [first, last] = [Math.min(a, spans[0]![0]), Math.max(b, spans.at(-1)![1])];
-	const letters: { at: number; on: boolean; chosen: boolean }[] = [];
+	const spans = its.filter((span) => span.from <= far && span.to >= near);
+	if (!spans.length && !NODE[marker]) return null;
+	const [first, last] = [Math.min(a, ...spans.map((span) => span.from)), Math.max(b, ...spans.map((span) => span.to))];
+	// One of them may stand within another.
+	const there = its.filter((span) => span.from < last && span.to > first);
+	const others = marker === "`" ? [] : known.flatMap(({ name, span }) => (name !== NODE[marker] && span.from < last && span.to > first ? span : []));
+	const inMarks = (at: number) => (span: Marked) => (at >= span.from && at < span.begins) || (at >= span.ends && at < span.to);
+	const letters: { at: number; on: boolean; chosen: boolean; of: Marked | undefined }[] = [];
 	for (let at = first; at < last; at++) {
-		const span = spans.find(([start, end]) => start <= at && at < end);
-		if (!span || (at >= span[0] + m && at < span[1] - m)) letters.push({ at, on: Boolean(span), chosen: at >= a && at < b });
+		if (there.some(inMarks(at))) continue;
+		letters.push({ at, on: there.some((span) => at >= span.from && at < span.to), chosen: at >= a && at < b, of: others.find(inMarks(at)) });
 	}
-	const had = letters.every(({ at, on, chosen }) => on || !chosen || !/\S/.test(text[at]!));
+	const words = (letter: (typeof letters)[number]) => !letter.of && /\S/.test(text[letter.at]!);
+	const had = letters.every((letter) => letter.on || !letter.chosen || !words(letter));
 	const on = put ?? !had;
 	for (const letter of letters) if (letter.chosen) letter.on = on;
+	// Other marks go with the words between them: around some of these only, one pair would begin in the other.
+	for (const letter of letters) {
+		const { of } = letter;
+		if (of) letter.on = of.from >= first && of.to <= last && letters.every((each) => each.on || !words(each) || each.at < of.begins || each.at >= of.ends);
+	}
 	// The blanks between two words that have it now do too, so that one pair is enough.
-	for (let i = 0, before = -1; on && i < letters.length; i++) {
+	for (let i = 0, before = -1; i < letters.length; i++) {
 		if (!/\S/.test(text[letters[i]!.at]!)) continue;
-		if (before >= 0 && letters[before]!.on && letters[i]!.on) for (let blank = before + 1; blank < i; blank++) letters[blank]!.on = true;
+		if (on && before >= 0 && letters[before]!.on && letters[i]!.on) for (let blank = before + 1; blank < i; blank++) letters[blank]!.on = true;
 		before = i;
 	}
 	let [insert, selFrom, selTo] = ["", -1, -1];
 	for (let i = 0; i < letters.length; ) {
 		let end = i;
 		while (end < letters.length && letters[end]!.on === letters[i]!.on) end++;
-		// The marks stand at the words themselves: beside a blank they are none.
-		const words = letters.slice(i, end).flatMap(({ at }, nth) => (/\S/.test(text[at]!) ? [i + nth] : []));
-		for (; i < end; i++) {
+		// The marks stand at words: beside a blank they are none, nor between a word and a colon that is left alone with them.
+		const says = letters.slice(i, end).map(({ at }) => text[at]!);
+		let [open, close] = [0, says.length];
+		const outside = [(insert || text.slice(0, first)).at(-1) ?? " ", (end < letters.length ? text[letters[end]!.at] : text[last]) ?? " "] as const;
+		if (NODE[marker]) {
+			// Other marks are gone past with all that is between them.
+			const past = (nth: number, next: number, to: (of: Marked) => number) => {
+				const { of } = letters[i + nth]!;
+				if (!of) return next;
+				const there = letters.findIndex(({ at }) => at >= to(of));
+				return (there < 0 ? letters.length : there) - i;
+			};
+			while (open < close && !holds(open ? says[open - 1]! : outside[0], says[open]!)) open = Math.max(open + 1, past(open, open + 1, (of) => of.to));
+			while (close > open && !holds(close < says.length ? says[close]! : outside[1], says[close - 1]!)) close = Math.min(close - 1, past(close - 1, close - 1, (of) => of.from));
+		} else {
+			while (open < close && !/\S/.test(says[open]!)) open++;
+			while (close > open && !/\S/.test(says[close - 1]!)) close--;
+		}
+		for (let nth = 0; i < end; i++, nth++) {
 			const { at, on, chosen } = letters[i]!;
-			if (on && i === words[0]) insert += marker;
+			if (on && open < close && nth === open) insert += marker;
 			if (chosen && selFrom < 0) selFrom = first + insert.length;
 			insert += text[at];
 			if (chosen) selTo = first + insert.length;
-			if (on && i === words.at(-1)) insert += marker;
+			if (on && open < close && nth === close - 1) insert += marker;
 		}
 	}
 	return selFrom < 0 ? null : { changeFrom: first, changeTo: last, insert, selFrom, selTo, had };
 }
+
+/** Whether marks between these two are some for Markdown: the words are on the side of `inside`. */
+const holds = (outside: string, inside: string): boolean => /\S/.test(inside) && (!/[\p{P}\p{S}]/u.test(inside) || /[\s\p{P}\p{S}]/u.test(outside));
 
 /**
  * Toggles an inline Markdown marker (`**`, `*`, `~~`, `` ` ``, `==`) around the
@@ -198,28 +236,24 @@ export function toggleInlineWrap(text: string, from: number, to: number, marker:
 	const m = marker.length;
 	const a = Math.min(from, to);
 	const b = Math.max(from, to);
-	const plain = withoutMarker(text, a, b, marker);
-	if (plain) return plain;
-
 	const runs = b > a ? wordRuns(text, a, b) : [];
 	if (runs.length === 1 && !text.slice(a, b).trimEnd().includes("\n")) {
 		// Behind the sign of an item, a quote or a heading, and before the end of the line.
 		const [start, end] = runs[0]!;
-		const has = withoutMarker(text, start, end, marker) ?? remarked(text, start, end, marker);
+		const has = remarked(text, start, end, marker);
 		return has ?? { changeFrom: start, changeTo: end, insert: `${marker}${text.slice(start, end)}${marker}`, selFrom: start + m, selTo: end + m };
 	}
 	if (runs.length) {
 		const some = runs.map(([start, end]) => remarked(text, start, end, marker));
-		const off = runs.every(([start, end], i) => withoutMarker(text, start, end, marker) ?? some[i]?.had);
-		const marked = runs.map(([start, end], i) => withoutMarker(text, start, end, marker) ?? (some[i] && remarked(text, start, end, marker, !off)));
+		const off = some.every((has) => has?.had);
+		const marked = runs.map(([start, end], i) => some[i] && remarked(text, start, end, marker, !off));
 		let [out, at, begin] = ["", -1, a];
 		for (const [i, [start, end]] of runs.entries()) {
 			const has = marked[i];
-			const whole = has && !("had" in has);
 			const [first, last] = has ? [has.changeFrom, has.changeTo] : [start, end];
 			if (at < 0) begin = Math.min(a, first);
 			out += text.slice(at < 0 ? begin : at, first);
-			out += has ? (off || !whole ? has.insert : text.slice(first, last)) : `${marker}${text.slice(start, end)}${marker}`;
+			out += has ? has.insert : `${marker}${text.slice(start, end)}${marker}`;
 			at = last;
 		}
 		const done = Math.max(b, at);
@@ -230,6 +264,8 @@ export function toggleInlineWrap(text: string, from: number, to: number, marker:
 
 	// 3. Non-empty selection without words of its own (code): trim leading/trailing spaces outside the markers.
 	if (b > a) {
+		const has = withoutLetters(text, a, b, marker);
+		if (has) return has;
 		const selected = text.slice(a, b);
 		const lead = /^[ \t]*/.exec(selected)![0];
 		const trail = /[ \t]*$/.exec(selected)![0];
@@ -253,21 +289,14 @@ export function toggleInlineWrap(text: string, from: number, to: number, marker:
 		while (ws > 0 && WORD_CHAR.test(text[ws - 1]!)) ws--;
 		while (we < text.length && WORD_CHAR.test(text[we]!)) we++;
 		if (we > ws) {
-			// Check if that word is already flanked by `marker`.
-			const wBefore = ws >= m ? text.slice(ws - m, ws) : "";
-			const wAfter = we + m <= text.length ? text.slice(we, we + m) : "";
-			const wExtraStar = marker === "*" && text[ws - 2] === "*" && text[we + 1] === "*" && !(text[ws - 3] === "*" && text[we + 2] === "*");
-			if (wBefore === marker && wAfter === marker && !wExtraStar) {
-				const word = text.slice(ws, we);
-				const pos = Math.max(ws - m, a - m);
-				return { changeFrom: ws - m, changeTo: we + m, insert: word, selFrom: pos, selTo: pos };
-			}
-			const has = remarked(text, ws, we, marker);
+			const has = wordRuns(text, ws, we).length ? remarked(text, ws, we, marker) : withoutLetters(text, ws, we, marker);
 			if (has) return { ...has, selFrom: has.selFrom + a - ws, selTo: has.selFrom + a - ws };
 			const word = text.slice(ws, we);
 			return { changeFrom: ws, changeTo: we, insert: `${marker}${word}${marker}`, selFrom: a + m, selTo: a + m };
 		}
-		// Empty line / whitespace: insert paired markers and place cursor inside.
+		// Empty line / whitespace: insert paired markers and place cursor inside, or take them away again.
+		const has = withoutLetters(text, a, b, marker);
+		if (has) return has;
 		return { changeFrom: a, changeTo: b, insert: `${marker}${marker}`, selFrom: a + m, selTo: a + m };
 	}
 

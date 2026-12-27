@@ -2,7 +2,8 @@
 // Synced 1:1 with the open document's Monaco ITextModel (ADR 0002: plain text stays the single
 // source of truth for saves, undo across views, Git, Search, Diagnostics, Agent, and Document Outline).
 import { appMade } from "./appMade";
-import { boxState, byUndo, fromOutside } from "./cmBoxState";
+import { doubleClickKeepsItsWord } from "./cmDoubleClick";
+import { boxState, byUndo, chosenAgain, fromOutside } from "./cmBoxState";
 import { alongWithTheBox } from "./cmFollowBoxes";
 import { history } from "@codemirror/commands";
 import { foldAll as cmFoldAll, foldEffect, foldedRanges, unfoldAll as cmUnfoldAll } from "@codemirror/language";
@@ -36,7 +37,7 @@ import {
 	activeMarkdownTab,
 	computeMinimalTextChange,
 	cursorsAfter,
-	placeAfter,
+	whereChanged,
 	textChanges,
 	formatCompactHeaderMeta,
 	markdownLinksSummary,
@@ -1742,6 +1743,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				liveInlinePlugin,
 				liveCodeHighlightPlugin,
 				mermaidLivePreviewTheme,
+				doubleClickKeepsItsWord(),
 				liveInteractionExtension,
 				markdownFoldService,
 				cmMarkdownCompletion(() => props.path),
@@ -1870,16 +1872,17 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			setText(model.getValue());
 			const cur = cmView.state.doc.toString();
 			const changes = textChanges(cur, next);
-			const last = changes.at(-1);
-			if (!last) return;
+			if (!changes.length) return;
 			syncingFromModel = true;
 			try {
+				const again = applyingHistory && cursors!.chosen(applyingHistory);
 				const { ranges, mainIndex } = cmView.state.selection;
 				// Each cursor stays with the text it stands in, not at its number: a shorter status above moved it into the title.
 				const stay = () => EditorSelection.create(cursorsAfter(ranges, changes, cur).map(({ anchor, head }) => EditorSelection.range(anchor, head)), mainIndex);
 				cmView.dispatch({
 					changes: changes.map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })),
-					selection: applyingHistory ? cursors!.now(applyingHistory) ?? EditorSelection.cursor(placeAfter(last.start, changes) + last.insert.length) : stay(),
+					selection: applyingHistory ? cursors!.now(applyingHistory) ?? EditorSelection.cursor(whereChanged(changes, next)) : stay(),
+					effects: again ? chosenAgain.of(again) : [],
 					scrollIntoView: Boolean(applyingHistory),
 					annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false), (applyingHistory ? byUndo : fromOutside).of(true)],
 				});

@@ -2,7 +2,8 @@
 import { GFM, parser } from "@lezer/markdown";
 import { bodyOffset } from "./frontMatter";
 
-const reader = parser.configure([GFM]);
+/** The parser that a document is drawn with. */
+export const reader = parser.configure([GFM]);
 /** What is no words, whatever it stands in: a quote, a callout, the items of a list. */
 const NO_WORDS = new Set(["FencedCode", "CodeBlock", "HTMLBlock", "CommentBlock", "ProcessingInstructionBlock", "LinkReference", "HorizontalRule", "Table"]);
 /** The marks before a line's own words: of quotes and of a list's items. */
