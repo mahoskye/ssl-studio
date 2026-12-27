@@ -32,6 +32,9 @@ export class BlockBox extends WidgetType {
 	get estimatedHeight(): number {
 		return this.inner.estimatedHeight;
 	}
+	coordsAt(dom: HTMLElement, pos: number, side: number) {
+		return this.inner.coordsAt(dom.firstElementChild as HTMLElement, pos, side);
+	}
 	ignoreEvent(event: Event): boolean {
 		return this.inner.ignoreEvent(event);
 	}

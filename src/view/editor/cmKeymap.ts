@@ -33,8 +33,8 @@ import {
 } from "@codemirror/commands";
 import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { boxesAway } from "./cmBoxesAway";
-import { inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
+import { alongWithTheBox, apartFromTheBox, boxesFollowed } from "./cmFollowBoxes";
+import { fromOutside, inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
 import { cmFindPanel, openFind } from "./cmFindPanel";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, ViewPlugin, type Command, type KeyBinding } from "@codemirror/view";
@@ -185,7 +185,9 @@ const IN_A_BOX = "box";
 
 /**
  * The keys of finding, taken from a drawn table or callout and its boxes before they have them. It also tells the state
- * which of these is written in, once the page has settled: a box may gain the keyboard while the document is being drawn.
+ * which of these is written in, and puts the text's cursor where that box has its own: scrolled out of sight, the box went
+ * with all that was typed next, and the Source view opened at another place. It does so once the page has settled: a box
+ * may gain the keyboard while the document is being drawn.
  */
 export const boxKeys = ViewPlugin.define((view) => {
 	let asked = false;
@@ -194,11 +196,34 @@ export const boxKeys = ViewPlugin.define((view) => {
 		asked = true;
 		queueMicrotask(() => {
 			asked = false;
-			const at = view.dom.isConnected ? cardOf(view)?.__liveFrom?.() : undefined;
-			if (at !== undefined && (view.state.field(inTheTextField, false) || !view.state.field(keptDrawnField, false)?.includes(at))) view.dispatch({ effects: keepDrawn.of(at) });
+			const card = view.dom.isConnected ? cardOf(view) : null;
+			const at = card?.__liveFrom?.();
+			if (!card || at === undefined) return;
+			const { anchor, head } = chosenInTheBox(view, card);
+			const { main, ranges } = view.state.selection;
+			// A match that was found stays chosen in the text, also where the table has no cell for it: the next one is behind it.
+			const there = ranges.length === 1 && main.head === head && (main.empty || main.anchor === anchor);
+			if (there && !view.state.field(inTheTextField, false) && view.state.field(keptDrawnField, false)?.includes(at)) return;
+			view.dispatch({ ...(there ? {} : { selection: EditorSelection.cursor(head), userEvent: "select.box" }), effects: keepDrawn.of(at), annotations: alongWithTheBox.of(true) });
 		});
 	};
+	const moved = () => void (cardOf(view) && tell());
+	/** A letter brings the page back to a box that was scrolled away from. So does what a command writes in it. */
+	const bringBack = () =>
+		queueMicrotask(() => {
+			const [box, card] = [boxInUse(), cardOf(view)];
+			// The editor is as long as its text: what scrolls is around it.
+			const page = view.dom.closest(".cm-md-host")?.getBoundingClientRect();
+			if (!box || !card || !page) return;
+			const all = box.getBoundingClientRect();
+			if (all.top >= page.top && all.bottom <= page.bottom) return;
+			const { head } = chosenInTheBox(view, card);
+			// Of a long one it is the caret's line that has to be seen.
+			const at = all.bottom <= page.top || all.top >= page.bottom ? null : card.__livePlace?.(head - card.__liveFrom!());
+			if (!at || at.bottom <= page.top || at.top >= page.bottom) view.dispatch({ effects: EditorView.scrollIntoView(head, { y: "center" }), annotations: alongWithTheBox.of(true) });
+		});
 	view.dom.addEventListener("focusin", tell);
+	document.addEventListener("selectionchange", moved);
 	// A click into the find bar begins a search there as Ctrl+F does. The cross ends one, and takes no keyboard.
 	const toTheBar = (e: MouseEvent) => {
 		if (e.button === 0 && e.target instanceof Element && e.target.closest(".cm-search") && !e.target.closest(".table-find-close")) fromTheBox(view, () => true, true);
@@ -211,8 +236,13 @@ export const boxKeys = ViewPlugin.define((view) => {
 	};
 	view.dom.addEventListener("keydown", press, true);
 	return {
-		update: () => void (cardOf(view) && tell()),
+		update(update) {
+			moved();
+			// A step of undo brings the page to what it changed itself.
+			if (update.docChanged && !update.transactions.some((tr) => tr.scrollIntoView || tr.annotation(fromOutside))) bringBack();
+		},
 		destroy() {
+			document.removeEventListener("selectionchange", moved);
 			view.dom.removeEventListener("keydown", press, true);
 			view.dom.removeEventListener("focusin", tell);
 			view.dom.removeEventListener("mousedown", toTheBar, true);
@@ -226,8 +256,8 @@ export const cmSearchTop: Extension = [
 	// tab, until a switch was pressed: then nothing was found.
 	search({ top: true, literal: true, createPanel: cmFindPanel }),
 	findEndsInTheCell,
-	// Before the next one: a find begun in a box out of sight begins with the box in the page.
-	boxesAway,
+	boxesFollowed,
+	apartFromTheBox,
 	// The box of a table's cell, or of a callout, keeps every key to itself. A find ends in a cell, and the next one
 	// could not be begun there: what was typed to be looked for replaced what the cell said.
 	boxKeys,

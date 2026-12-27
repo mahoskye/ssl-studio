@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { whereBlocksWent } from "../src/shared/blocksWent";
 import { langBeingWritten } from "../src/shared/fencedFormat";
 import { parseMarkdownTable, splitTableRow } from "../src/shared/markdownTables";
-import { placeInSource } from "../src/shared/markdownText";
+import { behindMarks, placeAfterEdit, placeInSource } from "../src/shared/markdownText";
 import type { DocFile } from "../src/shared/protocol";
 import { tagsToChoose } from "../src/shared/tags";
 
@@ -395,8 +395,33 @@ describe("the place in the Markdown that a click on what is drawn is for", () =>
 			// Beside the words: behind the last one before, with the marks that both have; and before the first one.
 			["first line.\nsecond", "first line.|\nsecond", "first line.|\nsecond"],
 			["**bold** end", "| bold end", "**|bold** end"],
+			// What is not drawn is not counted: a code block's language, a sign by its name, tags, a list's numbers.
+			["say sql\n```sql\nselect sql\n```\nsql", "say sql\nselect s|ql\nsql", "say sql\n```sql\nselect s|ql\n```\nsql"],
+			["say sql\n```sql\nselect sql\n```\nsql", "say sql\nselect sql\ns|ql", "say sql\n```sql\nselect sql\n```\ns|ql"],
+			["~~~ js\nlet js", "let j|s", "~~~ js\nlet j|s"],
+			["R&amp;D amp &#39;39", "R&D am|p '39", "R&amp;D am|p &#39;39"],
+			["<b>b</b> and <!-- b --> b", "b and b|", "<b>b</b> and <!-- b --> b|"],
+			["1. one\n2. 1 more", "one\n1| more", "1. one\n2. 1| more"],
+			["- [x] an x here", " an x| here", "- [x] an x| here"],
+			["![red](red.png) red", " re|d", "![red](red.png) re|d"],
+			["> [!tip] a tip", "a ti|p", "> [!tip] a ti|p"],
+			// In code it is drawn as it is written.
+			["`<b> &amp; [a](b)` b", "<b> &amp; [a](b) |b", "`<b> &amp; [a](b)` |b"],
 		] as const)
 			expect([shown, at(source, shown)]).toEqual([shown, placed]);
+		// A cell has no lists.
+		expect(placeInSource("1. first 1", "1. first 1", 1, true)).toBe(1);
+	});
+	test("is kept by a change elsewhere in the text, and is the end of what was changed in it", () => {
+		const after = (was: string, now: string) => {
+			const place = placeAfterEdit(was.replace("|", ""), now, was.indexOf("|"));
+			return `${now.slice(0, place)}|${now.slice(place)}`;
+		};
+		expect([after("one t|wo", "zero one two"), after("one t|wo", "one two three"), after("one t|wo", "one two")]).toEqual(["zero one t|wo", "one t|wo three", "one t|wo"]);
+		expect([after("a b|c d", "a xyz d"), after("abc|", "abcabc"), after("|abc", "")]).toEqual(["a xyz| d", "abcabc|", "|"]);
+	});
+	test("begins in a line behind the marks of a quote, a list, a task and a heading", () => {
+		for (const line of ["|words", "- |next", "  12) |next", "- [ ] |next", "> |more", ">|", "> > - |more", ">|more", "## |Head", "  |more", "|#tag", "|-dash", "|"]) expect(`${line.replace("|", "").slice(0, behindMarks(line.replace("|", "")))}|`).toBe(line.slice(0, line.indexOf("|") + 1));
 	});
 	test("is not known where the source says something else, or nothing", () => {
 		expect([at("$x^2$", "ergebn|is"), at("", "|"), at("![[pic.png]]", "|")]).toEqual([null, null, null]);
@@ -413,14 +438,19 @@ describe("where the tables and callouts of a document went with a change", () =>
 		// Lined up afresh it says the same, too.
 		expect(whereBlocksWent([A], [B, A.replaceAll("| - ", "| --- ").replace("| one |", "| one     |")])).toEqual([1]);
 	});
-	test("one that was changed itself is the one that is most like it, or what stands at its place", () => {
+	test("one that was changed itself is the one that is most like it, and at its place the one with its head", () => {
 		const [changed, longer] = [A.replace("red", "blue"), `${A}\n| two | green |\n| three | grey |`];
 		expect(whereBlocksWent([A], [B, changed])).toEqual([1]);
 		expect(whereBlocksWent([A, B], [C, longer, B])).toEqual([1, 2]);
-		expect(whereBlocksWent(["> [!note] When"], ["> [!tip] Other\n> x", "> [!note] Whens"])).toEqual([1]);
-		expect(whereBlocksWent([A, B], [A, C])).toEqual([0, 1]);
-		// It is gone, and another one that is nothing like it does not take its place where more than one could.
-		expect(whereBlocksWent([A], [B, C])).toEqual([null]);
+		// A column that comes in changes each of its lines.
+		expect(whereBlocksWent([C], [A, "| New | X |\n| - | - |\n| n | x |"])).toEqual([1]);
+		// Written afresh under its old head it is the same one where it stood, and elsewhere another one.
+		const [note, afresh] = ["> [!note] When\n> one or two old words", "> [!note] When\n> all of this is new here"];
+		expect([whereBlocksWent([note], [afresh], () => true), whereBlocksWent([note], [afresh])]).toEqual([[0], [null]]);
+		expect([whereBlocksWent(["> [!note] When"], ["> [!note] Whens"], () => true), whereBlocksWent(["> [!note] When"], ["> [!note] Other"])]).toEqual([[0], [null]]);
+		// It is gone, and another one that is nothing like it does not take its place, wherever it stands.
+		expect([whereBlocksWent([A, B], [A, C], () => true), whereBlocksWent([A], [B, C], () => true)]).toEqual([[0, null], [null]]);
+		expect(whereBlocksWent(["| |\n| - |\n| |"], ["| |\n| - |\n| |\n| |"], () => true)).toEqual([0]);
 		expect(whereBlocksWent([A], [])).toEqual([null]);
 	});
 });
@@ -443,6 +473,32 @@ describe("tags to choose from while one is written", () => {
 });
 
 describe("the lists of the Source view, as letters come", () => {
+	test("of a code block's languages nothing is marked until one goes into the list, and of others the first", async () => {
+		const { monaco } = await import("../src/view/editor/monaco");
+		const [languages, editors] = [monaco.languages as any, monaco.editor as any];
+		const had = [languages.registerCompletionItemProvider, editors.getEditors];
+		let lists: any;
+		languages.registerCompletionItemProvider = (_language: string, given: any) => ((lists = given), { dispose() {} });
+		registerMarkdownLinks();
+		const marks = async (text: string) => {
+			const lines = text.split("\n");
+			const model = { getValue: () => text, getLineContent: (n: number) => lines[n - 1]!, getOffsetAt: () => text.length };
+			const [set, other]: [unknown[], unknown[]] = [[], []];
+			editors.getEditors = () => [{ getModel: () => model, updateOptions: (options: unknown) => void set.push(options) }, { getModel: () => ({}), updateOptions: (options: unknown) => void other.push(options) }];
+			const { suggestions } = await lists.provideCompletionItems(model, { lineNumber: lines.length, column: lines.at(-1)!.length + 1 });
+			expect(other).toEqual([]);
+			return [suggestions.length > 0, ...set.map((each: any) => each.suggest.selectionMode)];
+		};
+		try {
+			expect(await marks("words\n\n```js")).toEqual([true, "never"]);
+			expect(await marks("> [!no")).toEqual([true, "always"]);
+			// The marks that close a block open no list, and what comes next has its first word marked again.
+			expect(await marks("```js\ncode\n```")).toEqual([false, "always"]);
+		} finally {
+			[languages.registerCompletionItemProvider, editors.getEditors] = had;
+		}
+	});
+
 	test("one is opened by the letters of a tag, a link or a language, and by no other word, and only our own is asked", async () => {
 		registerMarkdownLinks();
 		const typed = (line: string, more: { state?: number; language?: string } = {}) => {

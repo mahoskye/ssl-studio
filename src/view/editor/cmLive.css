@@ -1204,17 +1204,6 @@
 	font-style: italic;
 }
 
-/* A table or a callout that is written in and was scrolled away from. Not hidden: what is hidden has no keyboard. */
-.cm-box-away {
-	position: fixed;
-	inset: 0 auto auto 0;
-	width: 0;
-	height: 0;
-	overflow: hidden;
-	opacity: 0;
-	pointer-events: none;
-}
-
 /* Interactive Live Table Grid & Read-mode Table Widget (ADR 0028). */
 .cm-md-table-wrap {
 	position: relative;

@@ -27,8 +27,9 @@ import {
 } from "../../shared/markdownEdit";
 import { listEnter } from "../../shared/markdownText";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
-import { canonical, documents, onWorkspaceFullReset, state as appState, workspaceResetEpoch } from "../state";
-import { boxesAway, goesOnIn, type BoxWidget } from "./cmBoxesAway";
+import { canonical, documents, notify, onWorkspaceFullReset, state as appState, workspaceResetEpoch } from "../state";
+import { keepDrawn } from "./cmBoxState";
+import { boxesFollowed, goesOnIn, writesFrom, type BoxWidget } from "./cmFollowBoxes";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
 import { extractImageFiles } from "./cmKeymap";
 import {
@@ -38,7 +39,13 @@ import {
 	liveCallbacksFacet,
 	onceGone,
 	onlyBorrowed,
+	NOT_WRITTEN,
+	boxSays,
+	lineInBox,
+	openedByPress,
 	placeClicked,
+	placeInCard,
+	pressedAgain,
 	renderInlineHtml,
 	setRawEditBlockEffect,
 	type CalloutWidgetHost,
@@ -135,6 +142,10 @@ type CalloutController = {
 	bodyMarkdown: string;
 	from: number;
 	to: number;
+	/** Its text in the document, as it was drawn from. */
+	raw: string;
+	/** Whether what it shows now was changed elsewhere, and not by an undo. */
+	outside: boolean;
 	startLine: number;
 	endLine: number;
 	filePath: string;
@@ -208,6 +219,9 @@ function runHistory(view: EditorView, dir: "undo" | "redo") {
 
 export class CalloutWidget extends WidgetType implements BoxWidget {
 	cameFrom: number | null | undefined = undefined;
+	outside = false;
+	card: CalloutDomElement | null = null;
+	height = -1;
 
 	constructor(
 		private readonly parsed: ParsedCallout,
@@ -243,16 +257,27 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 		);
 	}
 
+	get estimatedHeight() {
+		return this.height;
+	}
+
+	coordsAt(dom: HTMLElement, pos: number) {
+		return placeInCard(dom, pos, this.to - this.from);
+	}
+
 	updateDOM(dom: HTMLElement, view: EditorView): boolean {
 		const el = dom as CalloutDomElement;
 		const ctrl = el.__calloutCtrl;
 		if (!ctrl || !goesOnIn(this, ctrl.from)) return false;
+		this.card = el;
 
 		ctrl.view = view;
 		ctrl.parsed = this.parsed;
 		ctrl.bodyMarkdown = this.bodyMarkdown;
 		ctrl.from = this.from;
 		ctrl.to = this.to;
+		ctrl.raw = view.state.sliceDoc(this.from, this.to);
+		ctrl.outside = this.outside;
 		ctrl.startLine = this.startLine;
 		ctrl.endLine = this.endLine;
 		ctrl.filePath = this.filePath;
@@ -271,8 +296,6 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 	}
 
 	toDOM(view: EditorView): HTMLElement {
-		const kept = view.plugin(boxesAway)?.returns(this);
-		if (kept) return kept;
 		const root = document.createElement("div") as CalloutDomElement;
 		root.className = `cm-md-callout tone-${this.parsed.spec.tone}`;
 		root.dataset.calloutType = this.parsed.spec.type;
@@ -349,6 +372,8 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 			bodyMarkdown: this.bodyMarkdown,
 			from: this.from,
 			to: this.to,
+			raw: view.state.sliceDoc(this.from, this.to),
+			outside: false,
 			startLine: this.startLine,
 			endLine: this.endLine,
 			filePath: this.filePath,
@@ -449,6 +474,8 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 			const curFrom = Math.min(ctrl.from, ctrl.view.state.doc.length);
 			const curTo = Math.min(ctrl.to, ctrl.view.state.doc.length);
 			const existing = ctrl.view.state.sliceDoc(curFrom, curTo);
+			// Its place was that of this text: nothing is written over another.
+			if (existing !== ctrl.raw) return void notify(NOT_WRITTEN, "error");
 			const serialized = calloutCommitText(
 				{ type: ctrl.parsed.spec.type, title: ctrl.parsed.title, fold: ctrl.parsed.fold, body: ctrl.bodyMarkdown },
 				{ type: nextType, title: nextTitle, fold: nextFold, body: nextBody },
@@ -462,10 +489,13 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 			const typed = patch.typed?.();
 			// Only what is another: written whole, a selection in it was moved to its beginning or its end.
 			const change = lineChange(existing, serialized);
+			const box = boxInUse();
+			const caret = box && calloutPlaces(serialized.split("\n"), ctrl.linePrefix).from(box !== titleInput, box.selectionEnd ?? 0);
 			ctrl.selfDispatching = true;
 			try {
 				ctrl.view.dispatch({
 					changes: { from: curFrom + change.from, to: curFrom + change.to, insert: change.insert },
+					...(caret !== null && { selection: EditorSelection.cursor(curFrom + Math.min(serialized.length, caret)), effects: keepDrawn.of(curFrom) }),
 					userEvent: "input.callout",
 					annotations: typed ? typedInBox.of(typed) : [],
 				});
@@ -479,11 +509,10 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 			const doc = ctrl.view.state.doc;
 			const endLn = doc.lineAt(Math.min(ctrl.to, doc.length)).number;
 			if (endLn < doc.lines) {
-				const after1 = doc.line(endLn + 1);
-				// If a blank separator sits between this callout and a line below, land on that next line (or the blank line if it's the end).
-				const target = !after1.text.trim() && endLn + 2 <= doc.lines ? doc.line(endLn + 2) : after1;
+				// The line right under it, as out of a table. One further there is another block at times: the cursor went
+				// behind a second callout, or before the marks that open a block of code.
 				ctrl.view.focus();
-				ctrl.view.dispatch({ selection: EditorSelection.cursor(target.from), scrollIntoView: true });
+				ctrl.view.dispatch({ selection: EditorSelection.cursor(writesFrom(ctrl.view.state, doc.line(endLn + 1))), scrollIntoView: true });
 			} else if (createLineIfEof) {
 				const endPos = doc.length;
 				ctrl.view.focus();
@@ -777,7 +806,7 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 				void saveAndInsertCalloutImages(images);
 			});
 
-			ta.addEventListener("mousedown", (e) => e.stopPropagation());
+			ta.addEventListener("mousedown", (e) => pressedAgain(ta, e));
 
 			ta.addEventListener("keydown", (e) => {
 				if (e.isComposing || e.keyCode === 229) return;
@@ -905,7 +934,8 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 
 			titleInput.hidden = ctrl.readMode;
 			if (!ctrl.selfDispatching && titleInput.value !== ctrl.parsed.title) {
-				titleInput.value = ctrl.parsed.title;
+				if (document.activeElement === titleInput) boxSays(titleInput, ctrl.parsed.title, cursorIn(false), ctrl.outside);
+				else titleInput.value = ctrl.parsed.title;
 			}
 			titleInput.placeholder = ctrl.parsed.spec.label;
 
@@ -927,7 +957,7 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 
 			if (ctrl.editingBody && ctrl.bodyTextarea?.isConnected) {
 				if (!ctrl.selfDispatching && ctrl.bodyTextarea.value !== ctrl.bodyMarkdown) {
-					ctrl.bodyTextarea.value = ctrl.bodyMarkdown;
+					boxSays(ctrl.bodyTextarea, ctrl.bodyMarkdown, cursorIn(true), ctrl.outside);
 					fitTextarea(ctrl.bodyTextarea);
 				}
 			} else {
@@ -940,6 +970,13 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 			const lines: string[] = [];
 			for (let n = ctrl.startLine; n <= ctrl.endLine && n <= doc.lines; n++) lines.push(doc.line(n).text);
 			return calloutPlaces(lines, ctrl.linePrefix);
+		};
+
+		/** The place of the text's cursor in the callout's text or its title, or null when it is not in there. */
+		const cursorIn = (body: boolean) => {
+			const { head } = ctrl.view.state.selection.main;
+			const place = head >= ctrl.from && head <= ctrl.to ? places().at(head - ctrl.from) : null;
+			return place?.body === body ? place.at : null;
 		};
 
 		// Programmatic focus entrypoint (e.g. after inserting a callout from Palette, template, or Enter on header).
@@ -985,6 +1022,17 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 		const boxInUse = () => (document.activeElement === titleInput ? titleInput : ctrl.bodyTextarea && document.activeElement === ctrl.bodyTextarea ? ctrl.bodyTextarea : null);
 
 		root.__liveFrom = () => ctrl.from;
+
+		root.__livePlace = (at) => {
+			const place = places().at(at);
+			if (place.body && ctrl.editingBody && ctrl.bodyTextarea?.isConnected) return lineInBox(ctrl.bodyTextarea, place.at);
+			const drawn = bodyEl.getBoundingClientRect();
+			// Folded, it has no text to be seen.
+			if (!place.body || !drawn.height) return (document.activeElement === titleInput ? titleInput : headEl).getBoundingClientRect();
+			// Drawn, it is about as far down as its line is in the text.
+			const [line, lines] = [ctrl.bodyMarkdown.slice(0, place.at).split("\n").length - 1, ctrl.bodyMarkdown.split("\n").length];
+			return new DOMRect(drawn.left, drawn.top + (drawn.height * line) / lines, drawn.width, drawn.height / lines);
+		};
 
 		root.__liveHeld = () => {
 			const box = boxInUse();
@@ -1188,6 +1236,7 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 			e.stopPropagation();
 			const place = placeClicked(bodyEl, e, ctrl.bodyMarkdown);
 			ctrl.openBodyEditor(place === null ? true : { cursorOffset: place });
+			openedByPress(ctrl.bodyTextarea, place, e);
 		});
 
 		bodyEl.addEventListener("click", (e) => {
@@ -1215,7 +1264,7 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 
 	destroy(dom: HTMLElement) {
 		const ctrl = (dom as CalloutDomElement).__calloutCtrl;
-		ctrl?.view.plugin(boxesAway)?.leaves(dom as CalloutDomElement, CalloutWidget);
+		ctrl?.view.plugin(boxesFollowed)?.leaves(dom as CalloutDomElement, CalloutWidget);
 		ctrl?.bodyCompleter?.dispose();
 		ctrl?.disposeOutsideClick();
 	}

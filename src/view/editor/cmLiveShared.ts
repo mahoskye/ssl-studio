@@ -11,7 +11,7 @@ import { linkWritten } from "../../shared/docLinks";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import { insertLinkEdit, toggleCheckboxLines, toggleInlineWrap, type UndoChange } from "../../shared/markdownEdit";
 import type { TableCellRange } from "../../shared/markdownTables";
-import { placeInSource } from "../../shared/markdownText";
+import { placeAfterEdit, placeInSource } from "../../shared/markdownText";
 import { docByName } from "../../shared/namedLinks";
 import { dirName, relativePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
@@ -110,6 +110,8 @@ type BoxOwner = {
 	__liveFrom?: () => number;
 	/** Where in the document the words stand that are chosen in it, or its caret when none are. */
 	__liveChosen?: () => { from: number; to: number } | null;
+	/** Where a place in its text stands on the page, counted from where it begins. */
+	__livePlace?: (at: number) => DOMRect | null;
 	/** What it holds, for `held` to open it again just as it was. */
 	__liveHeld?: () => BoxHeld | null;
 };
@@ -146,6 +148,32 @@ export type CalloutWidgetHost = HTMLDivElement & BoxOwner & {
 };
 
 /**
+ * Where a place in a drawn table or callout stands on the page, for CodeMirror to go to. It took the whole block for one
+ * place: a step of undo in a long one showed its end, and what was written in was out of sight. Beside it, at its first
+ * and its last place, the block is one unless it is written in.
+ */
+export function placeInCard(dom: HTMLElement, at: number, length: number): DOMRect | null {
+	if ((at <= 0 || at >= length) && !dom.contains(document.activeElement)) return null;
+	return (dom as BoxOwner & HTMLElement).__livePlace?.(at) ?? null;
+}
+
+const AS_IN_THE_BOX = ["fontFamily", "fontSize", "fontWeight", "fontStyle", "letterSpacing", "lineHeight", "tabSize", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft"] as const;
+/** Where the line of a place in a box of several lines stands on the page. No browser tells: the text is set once more. */
+export function lineInBox(box: HTMLTextAreaElement, at: number): DOMRect {
+	const [own, all] = [getComputedStyle(box), box.getBoundingClientRect()];
+	const [copy, mark] = [document.createElement("div"), document.createElement("span")];
+	for (const name of AS_IN_THE_BOX) copy.style[name] = own[name];
+	Object.assign(copy.style, { position: "absolute", top: "0", left: "0", visibility: "hidden", boxSizing: "border-box", width: `${box.clientWidth}px`, whiteSpace: "pre-wrap", overflowWrap: "break-word" });
+	copy.append(box.value.slice(0, at));
+	mark.textContent = "|";
+	copy.append(mark);
+	document.body.append(copy);
+	const [top, height] = [mark.offsetTop, mark.offsetHeight];
+	copy.remove();
+	return new DOMRect(all.left, all.top + box.clientTop + top - box.scrollTop, all.width, height);
+}
+
+/**
  * If document offset `pos` falls inside a rendered interactive Table or Callout widget in `view`,
  * opens and focuses that exact table cell or callout title/body editor in place. With `to`, what stands from `pos`
  * to there is chosen in it, or the caret is at `pos` when the box does not hold all of it. With `held`, the box is
@@ -168,7 +196,7 @@ export function focusLiveWidgetAt(view: EditorView, pos: number, opts?: { select
  * The place in the Markdown of a cell or of a callout's text that a click on what it is drawn as is for: the box opened
  * with its cursor at the end, and a word in the middle took a second click. Null when it is on nothing that is written.
  */
-export function placeClicked(drawn: HTMLElement, e: MouseEvent, source: string): number | null {
+export function placeClicked(drawn: HTMLElement, e: MouseEvent, source: string, inline = false): number | null {
 	const caret = document.caretRangeFromPoint?.(e.clientX, e.clientY);
 	if (!caret || !drawn.contains(caret.startContainer)) return null;
 	const walk = document.createTreeWalker(drawn, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
@@ -181,7 +209,57 @@ export function placeClicked(drawn: HTMLElement, e: MouseEvent, source: string):
 			shown += node.nodeValue ?? "";
 		}
 	}
-	return at === null ? null : placeInSource(source, shown, at);
+	return at === null ? null : placeInSource(source, shown, at, inline);
+}
+
+/** The box that a press opened, and the place in it which that press was for. */
+let pressed: { box: HTMLTextAreaElement; at: number } | null = null;
+export function openedByPress(box: HTMLTextAreaElement | null, at: number | null, press: MouseEvent) {
+	pressed = box && at !== null ? { box, at } : null;
+	if (!box || at === null) return;
+	const under = (e: MouseEvent) => {
+		const place = document.caretPositionFromPoint?.(e.clientX, e.clientY);
+		return place?.offsetNode === box ? place.offset : null;
+	};
+	// Drawn along, the press chooses the words from there on, as in the text. The box may have other words under the
+	// pointer than were drawn, so what counts is how far it went: a hand that is not quite still chooses nothing.
+	const along = (e: MouseEvent) => {
+		const [from, now] = [under(press), under(e)];
+		if (!(e.buttons & 1) || from === null || now === null) return;
+		const to = Math.max(0, Math.min(box.value.length, at + now - from));
+		box.setSelectionRange(Math.min(at, to), Math.max(at, to), to < at ? "backward" : "forward");
+	};
+	document.addEventListener("mousemove", along);
+	document.addEventListener("mouseup", () => document.removeEventListener("mousemove", along), { once: true, capture: true });
+}
+
+/**
+ * The second press of a double-click, on a box that the first one opened: it chooses the word that was pressed, and a
+ * third press the line. The marks came in with the box, so another word stands under the pointer by then.
+ */
+export function pressedAgain(box: HTMLTextAreaElement, e: MouseEvent) {
+	e.stopPropagation();
+	if (e.detail < 2) pressed = null;
+	if (pressed?.box !== box) return;
+	const [{ value }, { at }] = [box, pressed];
+	const word = [...value.matchAll(e.detail === 2 ? /[\p{L}\p{N}_]+/gu : /[^\n]+/g)].find(({ index, 0: { length } }) => at >= index && at <= index + length);
+	if (!word) return;
+	e.preventDefault();
+	box.setSelectionRange(word.index, word.index + word[0].length);
+}
+
+/** Said when the text under an open box is not the one it was opened for, so that nothing is written over another one. */
+export const NOT_WRITTEN = "What was typed last is not in the document: the text there was changed at the same moment. Click it again.";
+
+/**
+ * Gives an open box the text it has after a change that was not made in it. Its cursor goes to where the text's cursor
+ * is, as an undo puts it; it was at the end of the box after every change. What is chosen stays so while others write.
+ */
+export function boxSays(box: HTMLTextAreaElement | HTMLInputElement, says: string, cursor: number | null, outside: boolean) {
+	const chosen = [box.selectionStart ?? 0, box.selectionEnd ?? 0].map((at) => placeAfterEdit(box.value, says, at)) as [number, number];
+	box.value = says;
+	if (cursor === null || (outside && chosen[0] !== chosen[1])) box.setSelectionRange(...chosen);
+	else box.setSelectionRange(cursor, cursor);
 }
 
 /** Menus and dialogs borrow the keyboard: what had it has it again as they close. */

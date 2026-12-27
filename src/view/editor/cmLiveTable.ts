@@ -46,7 +46,8 @@ import type { RowMenuEntry } from "../../shared/contextMenu";
 import { backend, fileExists, inApp } from "../backend";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, setState, state as appState, workspaceKey, workspaceResetEpoch } from "../state";
-import { boxesAway, goesOnIn, type BoxWidget } from "./cmBoxesAway";
+import { keepDrawn } from "./cmBoxState";
+import { boxesFollowed, goesOnIn, writesFrom, type BoxWidget } from "./cmFollowBoxes";
 import { createWithText } from "../templater";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
 import {
@@ -54,7 +55,12 @@ import {
 	historyFallbackFacet,
 	onceGone,
 	onlyBorrowed,
+	NOT_WRITTEN,
+	boxSays,
+	openedByPress,
 	placeClicked,
+	placeInCard,
+	pressedAgain,
 	hoverTargetForAnchor,
 	liveCallbacksFacet,
 	renderInlineHtml,
@@ -168,6 +174,8 @@ type TableController = {
 	pendingFocus: { row: number; col: number; select?: boolean } | null;
 	/** Where the cell that is written in goes with the change being made to the table. */
 	movedTo: { row: number; col: number } | null;
+	/** Whether what it shows now was changed elsewhere, and not by an undo. */
+	outside: boolean;
 	/** Tells the open box which cell it is in now. */
 	boxIsAt: ((row: number, col: number) => void) | null;
 	rangeAnchor: { row: number; col: number } | null;
@@ -231,6 +239,9 @@ let showsMore = false;
 
 export class TableWidget extends WidgetType implements BoxWidget {
 	cameFrom: number | null | undefined = undefined;
+	outside = false;
+	card: TableDomElement | null = null;
+	height = -1;
 
 	constructor(
 		private readonly raw: string,
@@ -256,10 +267,19 @@ export class TableWidget extends WidgetType implements BoxWidget {
 		);
 	}
 
+	get estimatedHeight() {
+		return this.height;
+	}
+
+	coordsAt(dom: HTMLElement, pos: number) {
+		return placeInCard(dom, pos, this.to - this.from);
+	}
+
 	updateDOM(dom: HTMLElement, view: EditorView): boolean {
 		const el = dom as TableDomElement;
 		const ctrl = el.__tableCtrl;
 		if (!ctrl || !goesOnIn(this, ctrl.from)) return false;
+		this.card = el;
 
 		const prevRead = ctrl.readMode;
 		const prevRaw = ctrl.raw;
@@ -276,11 +296,21 @@ export class TableWidget extends WidgetType implements BoxWidget {
 		const now = (ctrl.table = parseTableRaw(this.raw));
 		const cell = ctrl.activeCell;
 		if (was && now && prevRaw !== this.raw && !ctrl.selfDispatching) {
-			if (cell && !ctrl.pendingFocus) ctrl.movedTo = cellAfterChange(was, now, cell);
+			if (cell && !ctrl.pendingFocus) {
+				ctrl.movedTo = cellAfterChange(was, now, cell);
+				// Its row or column was deleted elsewhere: what is typed next is for no other cell.
+				if (!ctrl.movedTo) {
+					const box = ctrl.activeTextarea;
+					[ctrl.activeCell, ctrl.activeTextarea] = [null, null];
+					box?.remove();
+					view.plugin(boxesFollowed)?.gone(this.from);
+				}
+			}
 			if (ctrl.selectedRange) ctrl.selectedRange = rangeAfterChange(was, now, ctrl.selectedRange);
 		}
 		const to = ctrl.movedTo;
 		ctrl.movedTo = null;
+		ctrl.outside = this.outside;
 		const moved = Boolean(cell && to && (to.row !== cell.row || to.col !== cell.col));
 		if (moved) ctrl.activeCell = to;
 
@@ -295,9 +325,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 	}
 
 	toDOM(view: EditorView): HTMLElement {
-		const kept = view.plugin(boxesAway)?.returns(this);
-		if (kept) return kept;
-		const root = document.createElement("div") as TableDomElement;
+		const root = (this.card = document.createElement("div") as TableDomElement);
 		root.className = "cm-md-table-wrap cm-md-table-card";
 		root.tabIndex = -1;
 		root.dataset.editing = "false";
@@ -357,6 +385,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			typedIn: null,
 			pendingFocus: null,
 			movedTo: null,
+			outside: false,
 			boxIsAt: null,
 			rangeAnchor: null,
 			selectedRange: null,
@@ -499,6 +528,24 @@ export class TableWidget extends WidgetType implements BoxWidget {
 		 * again, padded, at every letter: lines the user was not in were rewritten, and a row with more cells than
 		 * the header lost them.
 		 */
+		/** Where a cell stands in the text `raw` of the table. */
+		const cellIn = (raw: string, row: number, col: number) => {
+			const lines = raw.split("\n");
+			const line = lines[row === 0 ? 0 : row + 1];
+			if (line === undefined || !ctrl.table) return null;
+			const { from, to } = cellRangeInLine(line, col, ctrl.table.prefix);
+			const before = lines.slice(0, row === 0 ? 0 : row + 1).reduce((all, each) => all + each.length + 1, 0);
+			return { from: before + from, text: line.slice(from, to) };
+		};
+		/** Where in that text stands what is chosen in the open box. */
+		const chosenIn = (raw: string) => {
+			const { activeCell, activeTextarea: box } = ctrl;
+			const cell = activeCell && cellIn(raw, activeCell.row, activeCell.col);
+			if (!cell || !box) return null;
+			const [from, to] = chosenInCell(cell.text, box.value, box.selectionStart, box.selectionEnd);
+			return { from: cell.from + from, to: cell.from + to };
+		};
+
 		const commitActiveCell = (typed?: Event): boolean => {
 			if (!ctrl.activeCell || !ctrl.activeTextarea || !ctrl.table) return false;
 			const { row, col } = ctrl.activeCell;
@@ -510,11 +557,16 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			const typedAs = typed && (ctrl.typedIn?.(typed) ?? null);
 			// The cell's place was measured in the table's text: nothing is written unless that text is what stands there.
 			const at = Math.min(ctrl.from, ctrl.view.state.doc.length);
-			if (ctrl.view.state.sliceDoc(at, at + ctrl.raw.length) !== ctrl.raw) return false;
+			if (ctrl.view.state.sliceDoc(at, at + ctrl.raw.length) !== ctrl.raw) {
+				notify(NOT_WRITTEN, "error");
+				return false;
+			}
+			const caret = document.activeElement === ctrl.activeTextarea ? chosenIn(ctrl.raw.slice(0, edit.from) + edit.insert + ctrl.raw.slice(edit.to)) : null;
 			ctrl.selfDispatching = true;
 			try {
 				ctrl.view.dispatch({
 					changes: { from: at + edit.from, to: at + edit.to, insert: edit.insert },
+					...(caret && { selection: EditorSelection.cursor(at + caret.to), effects: keepDrawn.of(at) }),
 					userEvent: "input.table",
 					annotations: typedAs ? typedInBox.of(typedAs) : [],
 				});
@@ -561,7 +613,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 				if (endLineNum < doc.lines) {
 					const ln = doc.line(endLineNum + 1);
 					ctrl.view.focus();
-					ctrl.view.dispatch({ selection: EditorSelection.cursor(ln.from), scrollIntoView: true });
+					ctrl.view.dispatch({ selection: EditorSelection.cursor(writesFrom(ctrl.view.state, ln)), scrollIntoView: true });
 				} else if (createIfEof) {
 					const endPos = doc.length;
 					ctrl.view.focus();
@@ -990,9 +1042,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 					}
 				});
 
-				ta.addEventListener("mousedown", (e) => {
-					e.stopPropagation();
-				});
+				ta.addEventListener("mousedown", (e) => pressedAgain(ta, e));
 
 				ta.addEventListener("keydown", (e) => {
 					if (e.isComposing || e.keyCode === 229) return;
@@ -1192,6 +1242,13 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			}
 		};
 
+		/** The place of the text's cursor in the box of that cell, or null when it is not in there. */
+		const cursorInCell = (row: number, col: number) => {
+			const cell = cellIn(ctrl.raw, row, col);
+			const at = ctrl.view.state.selection.main.head - ctrl.from - (cell?.from ?? 0);
+			return cell && at >= 0 && at <= cell.text.length ? (chosenInBox(cell.text, at, at)?.[0] ?? null) : null;
+		};
+
 		/** Puts the open box, with all that is in it, into the cell it belongs to after the table was drawn again. */
 		const boxGoesTo = (box: HTMLTextAreaElement, t: MarkdownTable, cell: { row: number; col: number }, chosen: readonly [number, number]) => {
 			const row = Math.max(0, Math.min(t.rows.length - 1, cell.row));
@@ -1207,7 +1264,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			const align = t.alignments[col] ?? "none";
 			box.style.textAlign = align === "none" ? "" : align;
 			const says = cellValueForEdit(t.rows[row]?.[col] ?? "");
-			if (box.value !== says) box.value = says;
+			if (box.value !== says) boxSays(box, says, cursorInCell(row, col), ctrl.outside);
 			else box.setSelectionRange(...chosen);
 			fitTextarea(box);
 			renderBar();
@@ -1253,7 +1310,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 							if (!ctrl.selfDispatching) {
 								const nextText = cellValueForEdit(t.rows[r]?.[c] ?? "");
 								if (ctrl.activeTextarea.value !== nextText) {
-									ctrl.activeTextarea.value = nextText;
+									boxSays(ctrl.activeTextarea, nextText, cursorInCell(r, c), ctrl.outside);
 									fitTextarea(ctrl.activeTextarea);
 								}
 							}
@@ -1332,6 +1389,22 @@ export class TableWidget extends WidgetType implements BoxWidget {
 		};
 
 		// Programmatic focus entrypoint (e.g. after inserting a table, template with cursor in cell, or reveal).
+		/** The cell a place in the document is in, or the one beside it. */
+		const cellAt = (table: MarkdownTable, pos: number) => {
+			const doc = ctrl.view.state.doc;
+			const line = doc.lineAt(Math.min(pos, doc.length));
+			const rawRow = docLineToTableRow({ ...table, startLine: ctrl.startLine - 1, endLine: doc.lineAt(Math.min(ctrl.to, doc.length)).number - 1 }, line.number - 1);
+			const row = Math.max(0, Math.min(table.rows.length - 1, rawRow));
+			return { line, rawRow, row, col: locateTableCell(line.text, pos - line.from, table.alignments.length, table.prefix) };
+		};
+
+		root.__livePlace = (at) => {
+			if (!ctrl.table) return null;
+			const { row, col } = cellAt(ctrl.table, ctrl.from + at);
+			const open = ctrl.activeCell?.row === row && ctrl.activeCell.col === col ? ctrl.activeTextarea : null;
+			return (open ?? findCellEl(row, col))?.getBoundingClientRect() ?? null;
+		};
+
 		root.__liveTableFocus = (pos, opts) => {
 			if (ctrl.readMode || !ctrl.table) return false;
 			if (pos < ctrl.from || pos > ctrl.to) return false;
@@ -1352,16 +1425,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 				}
 				return true;
 			}
-			const doc = ctrl.view.state.doc;
-			const line = doc.lineAt(Math.min(pos, doc.length));
-			const localTable: MarkdownTable = {
-				...ctrl.table,
-				startLine: ctrl.startLine - 1,
-				endLine: doc.lineAt(Math.min(ctrl.to, doc.length)).number - 1,
-			};
-			const rawRow = docLineToTableRow(localTable, line.number - 1);
-			const row = Math.max(0, Math.min(ctrl.table.rows.length - 1, rawRow));
-			const col = locateTableCell(line.text, pos - line.from, ctrl.table.alignments.length, ctrl.table.prefix);
+			const { line, rawRow, row, col } = cellAt(ctrl.table, pos);
 			ctrl.openCell(row, col, { select: opts?.select, atEnd: !opts?.select });
 			const cell = cellRangeInLine(line.text, col, ctrl.table.prefix);
 			// The line under the header, and what a row has more than the header, are in no cell: the caret stays at the end of
@@ -1404,17 +1468,8 @@ export class TableWidget extends WidgetType implements BoxWidget {
 		};
 
 		root.__liveChosen = () => {
-			const box = ctrl.activeTextarea;
-			if (!ctrl.activeCell || !box || !ctrl.table) return null;
-			const { row, col } = ctrl.activeCell;
-			const { value, selectionStart, selectionEnd } = box;
-			const { doc } = ctrl.view.state;
-			const number = doc.lineAt(Math.min(ctrl.from, doc.length)).number + (row === 0 ? 0 : row + 1);
-			if (number > doc.lines) return null;
-			const line = doc.line(number);
-			const cell = cellRangeInLine(line.text, col, ctrl.table.prefix);
-			const [from, to] = chosenInCell(line.text.slice(cell.from, cell.to), value, selectionStart, selectionEnd);
-			return { from: line.from + cell.from + from, to: line.from + cell.from + to };
+			const chosen = chosenIn(ctrl.raw);
+			return chosen && { from: ctrl.from + chosen.from, to: ctrl.from + chosen.to };
 		};
 
 		// Keep clicks on the table card chrome/bars from bubbling to CM6.
@@ -1514,7 +1569,9 @@ export class TableWidget extends WidgetType implements BoxWidget {
 
 			e.preventDefault();
 			e.stopPropagation();
-			ctrl.openCell(r, c, { atEnd: true, at: placeClicked(cell, e, cellValueForEdit(ctrl.table?.rows[r]?.[c] ?? "")) });
+			const at = placeClicked(cell, e, cellValueForEdit(ctrl.table?.rows[r]?.[c] ?? ""), true);
+			ctrl.openCell(r, c, { atEnd: true, at });
+			openedByPress(ctrl.activeTextarea, at, e);
 		});
 
 		tableEl.addEventListener("click", (e) => {
@@ -1686,7 +1743,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 
 	destroy(dom: HTMLElement) {
 		const ctrl = (dom as TableDomElement).__tableCtrl;
-		ctrl?.view.plugin(boxesAway)?.leaves(dom as TableDomElement, TableWidget);
+		ctrl?.view.plugin(boxesFollowed)?.leaves(dom as TableDomElement, TableWidget);
 		ctrl?.activeCompleter?.dispose();
 	}
 

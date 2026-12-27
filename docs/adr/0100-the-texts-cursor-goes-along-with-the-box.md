@@ -1,0 +1,50 @@
+# ADR 0100: The text's cursor goes along with the box that is written in
+
+**Status:** Accepted
+**Date:** 2026-12-26
+**Decided by:** the agent, in a working day (delegated by the user's request to
+mend what the day turns up).
+
+Extends [ADR 0098](0098-the-keyboard-is-never-left-on-nothing.md).
+
+## Context
+
+- In the live view a table's cell and a callout are written in through a box of
+  their own. The text's own cursor stayed where it was before.
+- What asks for the text's cursor answered for that other place: the Source
+  view opened there, and so did a tab that was shown again.
+- CodeMirror takes a block out of the page when it is scrolled out of sight,
+  unless the cursor is in it. The open box was lost with it. A first mend kept
+  the box aside by hand. It wrote over the paragraphs after a long callout.
+- "Fold all" left the cursor inside what it folded. The next letters went,
+  back to front, behind the last paragraph of another section.
+
+## Decision
+
+- **The text's cursor is where the caret of the box is,** and goes along with
+  every letter and every arrow. CodeMirror then keeps the block in the page by
+  itself, and nothing is kept aside. A match of the find bar stays chosen.
+- **A drawn block says where a place in it stands on the page.** CodeMirror took
+  the whole of it for one place, and undo in a long table showed its end.
+- **A box writes only over the text it was opened for.** Where something else
+  stands by now, it writes nothing and says so.
+- **When the text gets the keyboard with its cursor in a table or a callout,**
+  the box there opens. Letters go nowhere out of sight.
+- **A change from elsewhere leaves the caret at its word.** A row, a column or
+  a block that is gone closes the box, and what is typed next stands in its
+  place.
+- **What is folded has the cursor at the end of its heading.** A fold arrow
+  takes nobody's keyboard.
+- **What is written in the empty line right under a table or a callout** comes
+  one line further down. Markdown takes it for a row, or for more of the
+  callout. A bar or a quote's mark goes on with the block by hand. `Escape`
+  and the arrow down go to that line, out of a callout as out of a table.
+- **In the list of a code block's languages nothing is marked** until an arrow
+  goes into it. `Enter` starts the next line, and `Tab` takes the first word.
+
+## Consequences
+
+- A letter in a cell is one change of the page, with the cursor in it. In a
+  document of 4,000 lines with 200 tables it takes 65 ms, and took 59 ms.
+- A block is known again after a change by its words and its place. One whose
+  words are mostly others, in another place, counts as gone.

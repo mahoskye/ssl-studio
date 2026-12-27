@@ -3,6 +3,7 @@
 // source of truth for saves, undo across views, Git, Search, Diagnostics, Agent, and Document Outline).
 import { appMade } from "./appMade";
 import { fromOutside, inTheTextField, keptDrawnField, searchBegunField } from "./cmBoxState";
+import { alongWithTheBox } from "./cmFollowBoxes";
 import { history } from "@codemirror/commands";
 import { foldAll as cmFoldAll, foldEffect, foldedRanges, unfoldAll as cmUnfoldAll } from "@codemirror/language";
 import { closeSearchPanel, openSearchPanel, searchPanelOpen } from "@codemirror/search";
@@ -1768,7 +1769,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							queueMicrotask(() => updateTableHud(update.view));
 							// At the start of the text the page is at its top, with the ticket and its status above the text.
 							const { head, empty } = update.state.selection.main;
-							if (userMoved && update.selectionSet && empty && head <= textStart(update.state)) requestAnimationFrame(() => hostEl?.scrollTo({ top: 0 }));
+							if (userMoved && !update.transactions.some((tr) => tr.annotation(alongWithTheBox)) && update.selectionSet && empty && head <= textStart(update.state)) requestAnimationFrame(() => hostEl?.scrollTo({ top: 0 }));
 						}
 					}
 					// After any change of the view: a line drawn anew (a mark of git's, a name that became a link) has lost its shade.

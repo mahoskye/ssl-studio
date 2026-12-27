@@ -456,10 +456,11 @@ function whereCellsWent(was: MarkdownTable, now: MarkdownTable): { row: (row: nu
 	};
 }
 
-/** The place of a cell of `was` in `now`. */
-export function cellAfterChange(was: MarkdownTable, now: MarkdownTable, cell: { row: number; col: number }): { row: number; col: number } {
+/** The place of a cell of `was` in `now`, or null when its row or its column is there no more. */
+export function cellAfterChange(was: MarkdownTable, now: MarkdownTable, cell: { row: number; col: number }): { row: number; col: number } | null {
 	const went = whereCellsWent(was, now);
-	return { row: went.row(cell.row).place, col: went.col(cell.col).place };
+	const [row, col] = [went.row(cell.row), went.col(cell.col)];
+	return row.gone || col.gone ? null : { row: row.place, col: col.place };
 }
 
 /**

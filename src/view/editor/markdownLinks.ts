@@ -575,6 +575,8 @@ export function registerMarkdownLinks() {
 			const offset = model.getOffsetAt(position);
 			// Opening code fence language completion (` ```lang `)
 			const lang = /[`~]{3}[A-Za-z0-9_+-]*$/.test(before) ? langBeingWritten(fullText, offset) : null;
+			// Nothing in that list is marked until one goes into it, so Enter begins the next line of the code.
+			for (const editor of monaco.editor.getEditors()) if (editor.getModel() === model) editor.updateOptions({ suggest: { selectionMode: lang === null ? "always" : "never" } });
 			if (lang !== null) {
 				const range = new monaco.Range(position.lineNumber, position.column - lang.length, position.lineNumber, position.column);
 				return {

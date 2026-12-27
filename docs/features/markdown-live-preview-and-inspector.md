@@ -222,6 +222,19 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | Marked cells | Copy was refused | Under a menu they stay marked, and Copy is for them. Turned round, they are marked no more. |
 | `2026-12-26` | Saved callout | Unsaved again | A callout that was saved as it stands is not tidied as it is left. |
 | `2026-12-26` | Cell opened | Columns jumped | The box is as wide as its text, so that no column moves as a cell is opened or left. |
+| `2026-12-26` | Long callout | Ate what follows | A box writes only over the text it was opened for, and says so when it cannot (ADR 0100). |
+| `2026-12-26` | Source from a cell | Opened elsewhere | The text's cursor goes along with the cell or the callout that is written in (ADR 0100). |
+| `2026-12-26` | Back to the text | Typed out of sight | With the cursor in a table or a callout, its box opens as the text gets the keyboard. |
+| `2026-12-26` | Undo in a box | Caret at its end | The caret stays at its word, also when the agent writes in the same cell or callout. |
+| `2026-12-26` | Row deleted | Typed into the next | The cell is closed, and what is typed next stands above the table. |
+| `2026-12-26` | Double-click | Another word | It chooses the word under the pointer, three clicks the line, and dragging as much as it covers. |
+| `2026-12-26` | Click after code | A word off | What is not drawn is not counted: a language, `&amp;`, tags, comments, the marks of a list. |
+| `2026-12-26` | Fold all | Letters elsewhere | The cursor is at the end of the folded heading, and an arrow leaves the keyboard where it is. |
+| `2026-12-26` | `js` + Enter | Became `json` | No language is marked until an arrow goes into the list. `Tab` takes the first one. |
+| `2026-12-26` | Undo in a long one | Page at its end | In a table or a callout taller than the window the caret stays in sight. |
+| `2026-12-26` | Text after a table | Became a row of it | A sentence in the line right under a table or a callout is a paragraph of its own. |
+| `2026-12-26` | Out of a callout | Past the next block | `Escape` and the arrow down go to the line right under it, as out of a table. |
+| `2026-12-26` | Escape in a quote | Broke the quote | The cursor comes behind the marks of the next line, of a list and a task too. |
 
 ---
 

@@ -6,7 +6,7 @@
 //   mentions, fenced code headers, bullets, clickable task checkboxes, and blockquotes.
 // - FoldService (`markdownFoldService`): heading section & nested list folding.
 import { appMade } from "./appMade";
-import { foldGutter, foldService, syntaxTree } from "@codemirror/language";
+import { foldEffect, foldGutter, foldService, syntaxTree } from "@codemirror/language";
 import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
 import { countColumn, EditorSelection, EditorState, StateField, Transaction, type ChangeSpec, type Extension, type Range, type SelectionRange, type Text } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
@@ -30,7 +30,7 @@ import { canonical, documents, folderForPath, notify, onWorkspaceFullReset, open
 import { safeDecodeUriComponent } from "../panels/markdownBridge";
 import { currentThemeVersion } from "../themes/themes";
 import { inBoxes } from "./cmBlockBox";
-import { followBoxes } from "./cmBoxesAway";
+import { followBoxes } from "./cmFollowBoxes";
 import { CalloutWidget } from "./cmLiveCallout";
 import { MermaidLivePreviewWidget, MermaidWidget } from "./cmMermaid";
 import { buildHoverPreview } from "./hoverPreview";
@@ -2961,6 +2961,9 @@ export const liveInteractionExtension: Extension = [
 const HEADING_FOLD_RE = /^[ \t]{0,3}(#{1,6})[ \t]+/;
 const LIST_FOLD_RE = /^([ \t]*)(?:[-*+]|\d{1,9}[.)])[ \t]+/;
 
+/** An arrow takes nobody's keyboard: pressed while a cell was written in, it was on nothing. */
+export const keepsTheKeyboard = (_view: EditorView, _line: unknown, e: Event) => (e.preventDefault(), true);
+
 export const markdownFoldService: Extension = [
 	foldService.of((state, lineStart) => {
 		const line = state.doc.lineAt(lineStart);
@@ -3011,7 +3014,15 @@ export const markdownFoldService: Extension = [
 		}
 		return null;
 	}),
+	// What is folded has the cursor at the end of its heading, as in VS Code. Left inside, the letters typed next went
+	// behind the last fold, into another section, and stood there the wrong way round.
+	EditorState.transactionFilter.of((tr) => {
+		const { anchor, head } = tr.newSelection.main;
+		const over = tr.effects.flatMap((effect) => (effect.is(foldEffect) && [anchor, head].some((at) => at > effect.value.from && at <= effect.value.to) ? [effect.value.from] : []));
+		return over.length ? [tr, { selection: EditorSelection.cursor(Math.min(...over)), sequential: true }] : tr;
+	}),
 	foldGutter({
+		domEventHandlers: { mousedown: keepsTheKeyboard },
 		markerDOM(open) {
 			const el = document.createElement("span");
 			el.className = "codicon-glyph";

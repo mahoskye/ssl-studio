@@ -1,0 +1,197 @@
+// Which drawn table or callout is which after a change, and where the keyboard goes when the one it was in is gone.
+// The box that is written in and the text's cursor are one place: the cursor goes along with the box (`boxKeys`).
+// CodeMirror draws what is in sight and what holds the cursor, so the box stays in the page however far one scrolls,
+// and what asks for the cursor (Source view, the outline, a citation) is told the place that is written in.
+import { foldedRanges } from "@codemirror/language";
+import { searchPanelOpen } from "@codemirror/search";
+import { Annotation, EditorSelection, EditorState, type Line, type Transaction } from "@codemirror/state";
+import { EditorView, ViewPlugin, type DecorationSet, type ViewUpdate, type WidgetType } from "@codemirror/view";
+import { whereBlocksWent } from "../../shared/blocksWent";
+import { behindMarks } from "../../shared/markdownText";
+import { BlockBox } from "./cmBlockBox";
+import { fromOutside, inTheTextField, keepDrawn } from "./cmBoxState";
+import { focusLiveWidgetAt, readOnlyModeFacet, type CalloutWidgetHost, type TableWidgetHost } from "./cmLiveShared";
+
+/** A drawn table or callout. */
+export interface BoxWidget extends WidgetType {
+	readonly from: number;
+	readonly to: number;
+	/** Where the same one stood before the last change; `null` for a new one, and `undefined` where nothing changed yet. */
+	cameFrom: number | null | undefined;
+	/** Whether the last change of the document was made elsewhere: by the agent, in another pane, on the disk. */
+	outside: boolean;
+	/** Its element, and how high it was when it was last in the page: -1 before that. */
+	card: Card | null;
+	height: number;
+}
+type Kind = WidgetType["constructor"];
+type Card = TableWidgetHost | CalloutWidgetHost;
+/** Where a block stands after a change, `null` when it is gone or shown as text, and the place in the text it left. */
+type Went = { to: number | null; leftAt: number };
+
+/** Says that the cursor was moved to where the open box stands in the text. */
+export const alongWithTheBox = Annotation.define<boolean>();
+
+const innerOf = (widget: WidgetType | undefined) => (widget instanceof BlockBox ? widget.inner : widget);
+const isBox = (widget: WidgetType | undefined): widget is BoxWidget => Boolean(widget && "cameFrom" in widget);
+
+function boxesIn(set: DecorationSet): BoxWidget[] {
+	const found: BoxWidget[] = [];
+	for (const at = set.iter(); at.value; at.next()) if (isBox(at.value.spec.widget)) found.push(at.value.spec.widget);
+	return found;
+}
+
+/**
+ * How high a block is with the room around it. Each letter written in one makes it a new one for CodeMirror, which
+ * takes a block it knows nothing of for one line: the page jumped, and a long callout counted as out of sight.
+ */
+const heightOf = ({ card, from, height }: BoxWidget) => (card?.isConnected && card.__liveFrom?.() === from ? (card.parentElement?.offsetHeight ?? height) : height);
+
+/** For each state of a document, where the blocks of the one before it went, by their kind and the place they had. */
+const wentTo = new WeakMap<EditorState, Map<Kind, Map<number, Went>>>();
+
+/**
+ * Finds out where the drawn tables and callouts went with a change. Without it the first one of a kind on the page was
+ * given the element of the first one before: a table that the agent put in above took the box that was written in, and
+ * the next letters with it.
+ */
+export function followBoxes(before: DecorationSet, after: DecorationSet, tr: Transaction): void {
+	const [all, news] = [boxesIn(before), boxesIn(after)];
+	const byKind = new Map<Kind, Map<number, Went>>();
+	for (const kind of new Set([...all, ...news].map((each) => each.constructor))) {
+		const free = new Map(news.filter((each) => each.constructor === kind).map((each) => [each.from, each]));
+		const went = new Map<number, Went>();
+		for (const each of free.values()) [each.cameFrom, each.outside] = [null, Boolean(tr.annotation(fromOutside))];
+		const pair = (was: BoxWidget, now: BoxWidget) => {
+			[now.cameFrom, now.height, now.card] = [was.from, heightOf(was), was.card];
+			went.get(was.from)!.to = now.from;
+			free.delete(now.from);
+		};
+		const changed: BoxWidget[] = [];
+		for (const was of all.filter((each) => each.constructor === kind)) {
+			const leftAt = tr.changes.mapPos(was.from, 1);
+			went.set(was.from, { to: null, leftAt });
+			const same = tr.changes.touchesRange(was.from, was.to) ? undefined : free.get(leftAt);
+			if (same) pair(was, same);
+			else changed.push(was);
+		}
+		const rest = [...free.values()];
+		if (changed.length && rest.length)
+			whereBlocksWent(
+				changed.map((each) => tr.startState.sliceDoc(each.from, each.to)),
+				rest.map((each) => tr.newDoc.sliceString(each.from, each.to)),
+				(was, now) => rest[now]!.from >= tr.changes.mapPos(changed[was]!.from, -1) && rest[now]!.from <= tr.changes.mapPos(changed[was]!.from, 1),
+			).forEach((to, i) => to !== null && pair(changed[i]!, rest[to]!));
+		byKind.set(kind, went);
+	}
+	wentTo.set(tr.state, byKind);
+}
+
+/** Whether what was drawn for the block at `from` is drawn on for `now`: they are the same one. */
+export const goesOnIn = (now: BoxWidget, from: number): boolean => now.cameFrom === undefined || now.cameFrom === from;
+
+const onNothing = () => !document.activeElement || document.activeElement === document.body;
+
+/** Whether a table or a callout is drawn that the place is in, or at the beginning or the end of. */
+function inABox(state: EditorState, at: number, where: "in" | "begin" | "end" = "in"): boolean {
+	let found = false;
+	for (const set of state.facet(EditorView.decorations))
+		if (typeof set !== "function") set.between(at, at, (from, to, { spec }) => void (found ||= isBox(innerOf(spec.widget)) && at <= to && (where === "in" ? from < at : at === (where === "begin" ? from : to))));
+	return found;
+}
+
+/** Where one goes on writing in a line that a table or a callout is left for: behind its marks, but not into another block. */
+export const writesFrom = (state: EditorState, line: Line): number => (inABox(state, line.from, "begin") ? line.from : line.from + behindMarks(line.text));
+
+/**
+ * What is written or pasted into the empty line right under a drawn table or callout comes one line further down. For
+ * Markdown it was one more row there, or more of the callout: with the first letter the table was plain text again.
+ * One who goes on with it by hand, with a bar or a quote's mark, does so.
+ */
+export const apartFromTheBox = EditorState.transactionFilter.of((tr) => {
+	// Words that are being composed stay where they are: the place would be taken from under the keyboard's own window.
+	if (!tr.docChanged || !tr.isUserEvent("input") || tr.isUserEvent("input.type.compose")) return tr;
+	let [changes, at, first] = [0, 0, ""];
+	tr.changes.iterChanges((from, to, _from, _to, now) => {
+		changes++;
+		[at, first] = [from, from === to ? now.line(1).text.trim() : ""];
+	});
+	const { doc } = tr.startState;
+	const line = doc.lineAt(at);
+	if (changes !== 1 || !first || line.number === 1 || !/^[\s>]*$/.test(line.text) || !inABox(tr.startState, line.from - 1, "end")) return tr;
+	if (first.startsWith(">") || (first.includes("|") && doc.line(line.number - 1).text.includes("|"))) return tr;
+	return [tr, { changes: { from: line.from, insert: `${line.text.trimEnd()}\n` }, sequential: true }];
+});
+
+function folded(state: EditorState, at: number): boolean {
+	let found = false;
+	foldedRanges(state).between(at, at, () => void (found = true));
+	return found;
+}
+
+/**
+ * Sees to it that the keyboard has a place when the table or the callout it was in is taken out of the page, and that
+ * it goes into the box, not behind it, where the cursor is in one.
+ */
+export const boxesFollowed = ViewPlugin.fromClass(
+	class {
+		/** Where the blocks went with the change that is being drawn, or null when nothing changes but what is in sight. */
+		private went: Map<Kind, Map<number, Went>> | null = null;
+
+		constructor(readonly view: EditorView) {
+			view.contentDOM.addEventListener("focus", this.intoTheBox);
+		}
+
+		/** The card of a block of this kind is about to be taken out of the page. */
+		leaves(card: Card, kind: Kind) {
+			if (!card.contains(document.activeElement)) return;
+			const from = card.__liveFrom!();
+			const held = card.__liveHeld?.() ?? null;
+			const { to, leftAt } = this.went ? (this.went.get(kind)?.get(from) ?? { to: null, leftAt: from }) : { to: from, leftAt: from };
+			// Until then the page is in the middle of being drawn.
+			queueMicrotask(() => {
+				const { view } = this;
+				if (!view.dom.isConnected || card.isConnected || !onNothing()) return;
+				if (to === null) return this.gone(leftAt);
+				// The fold has the cursor at the end of its heading.
+				if (folded(view.state, to)) return view.focus();
+				// It was drawn afresh, or stands out of sight now: with the cursor in it, it is drawn.
+				view.dispatch({ selection: EditorSelection.cursor(to), effects: keepDrawn.of(to), annotations: alongWithTheBox.of(true) });
+				if (!focusLiveWidgetAt(view, to, { held })) this.gone(to);
+			});
+		}
+
+		/**
+		 * What was written in is there no more. What is typed next stands where it stood: above a table or a callout that
+		 * begins there, not in its first line.
+		 */
+		gone(at: number) {
+			queueMicrotask(() => {
+				const { view } = this;
+				if (!view.dom.isConnected) return;
+				const line = view.state.doc.lineAt(Math.min(at, view.state.doc.length));
+				const above = line.number > 1 && inABox(view.state, line.from, "begin");
+				view.dispatch({ selection: EditorSelection.cursor(above ? line.from - 1 : Math.min(at, line.to)) });
+				if (onNothing()) view.focus();
+			});
+		}
+
+		update({ state, startState }: ViewUpdate) {
+			this.went = state === startState ? null : (wentTo.get(state) ?? null);
+		}
+
+		/** Opens the box that the cursor is in, when the keyboard comes to the text. The letters went in there out of sight. */
+		private intoTheBox = () =>
+			queueMicrotask(() => {
+				const { view } = this;
+				const { state } = view;
+				const { from, to } = state.selection.main;
+				if (!view.hasFocus || state.facet(readOnlyModeFacet) || searchPanelOpen(state) || state.field(inTheTextField, false) || folded(state, from) || !inABox(state, from)) return;
+				focusLiveWidgetAt(view, from, { to });
+			});
+
+		destroy() {
+			this.view.contentDOM.removeEventListener("focus", this.intoTheBox);
+		}
+	},
+);

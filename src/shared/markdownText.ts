@@ -71,16 +71,19 @@ export function listEnter(line: string, cursor: number): { start: string } | { k
 /**
  * Where in the Markdown `source` the place `at` of the text stands that it is drawn as (`shown`). Marks and the targets of
  * links are not drawn, so the word at that place is looked for: the third "the" is the third one in both. Null when the
- * source has no such word, as with a formula.
+ * source has no such word, as with a formula. A cell (`inline`) has no lists and no blocks of code.
  */
-export function placeInSource(source: string, shown: string, at: number): number | null {
+export function placeInSource(source: string, shown: string, at: number, inline = false): number | null {
 	const words = (text: string) => [...text.matchAll(/[\p{L}\p{N}]+/gu)];
 	const drawn = words(shown);
 	const last = drawn.findLast((word) => word.index <= at);
 	const word = last ?? drawn[0];
 	if (!word) return null;
 	const nth = drawn.filter((each) => each.index <= word.index && each[0] === word[0]).length;
-	const plain = source.replace(/\]\([^)\n]*\)|\[\[[^\]|\n]*\|/g, (hidden) => " ".repeat(hidden.length));
+	const blank = (hidden: string) => hidden.replace(/[^\n]/g, " ");
+	const LIST_MARK_OR_CODE = /^([ \t]*(`{3,}|~{3,}))(.*)(\n[^]*?(?:\n[ \t]*\2|$(?![^])))|^[ \t]*(?:\d+[.)]|[-*+])[ \t]+(?:\[[ x]\])?/gim;
+	const lines = inline ? source : source.replace(LIST_MARK_OR_CODE, (all, open?: string, _marks?: string, info?: string, code?: string) => (open === undefined ? blank(all) : blank(open + info) + code));
+	const plain = lines.replace(HIDDEN, (all) => (all.startsWith("`") ? all : blank(all)));
 	const there = words(plain).filter((each) => each[0] === word[0])[nth - 1];
 	if (!there) return null;
 	if (!last) return there.index;
@@ -88,4 +91,20 @@ export function placeInSource(source: string, shown: string, at: number): number
 	let along = Math.min(at - word.index, word[0].length);
 	while (along < at - word.index && shown[word.index + along] === source[there.index + along]) along++;
 	return there.index + along;
+}
+
+/** What of a line is not drawn, and code between two marks, which is drawn word for word. */
+const HIDDEN = /(`+)(?!`)[^\n]*?[^`]\1(?!`)|<!--[^]*?-->|<\/?[a-z][\w-]*(?:\s[^>\n]*)?\/?>|&(?:#\d+|#x[\da-f]+|[a-z]\w*);|!\[[^\]\n]*\](?:\([^)\n]*\))?|\[![\w-]+\][+-]?|\]\([^)\n]*\)|\[\[[^\]|\n]*\|/gi;
+
+/** How far into a line its own words begin: behind the marks of a quote, a list, a task or a heading. */
+export const behindMarks = (line: string): number =>
+	/^(?:[ \t]*>[ \t]?)*(?:[ \t]+(?=\S))?(?:(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?(?:#{1,6}[ \t]+)?/.exec(line)![0].length;
+
+/** Where the place `at` of the text `was` is in `now`, by what both begin and end with. In what was changed, its end. */
+export function placeAfterEdit(was: string, now: string, at: number): number {
+	const least = Math.min(was.length, now.length);
+	let [start, end] = [0, 0];
+	while (start < least && was[start] === now[start]) start++;
+	while (end < least - start && was[was.length - 1 - end] === now[now.length - 1 - end]) end++;
+	return at >= was.length - end ? at + now.length - was.length : at <= start ? at : now.length - end;
 }

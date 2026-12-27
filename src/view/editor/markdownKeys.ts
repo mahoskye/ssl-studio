@@ -20,11 +20,11 @@ import { monaco, onTyped } from "./monaco";
 
 /**
  * Enter, when it is typing a line's end: not while a list of suggestions, a snippet or a rename has the key. A list
- * whose chosen word is there already does not have it (see `acceptSuggestionOnEnter`).
+ * whose chosen word is there already does not have it (see `acceptSuggestionOnEnter`), nor one with nothing chosen.
  */
 const typingWhile = (list: string) =>
 	`editorTextFocus && !editorReadonly && editorLangId == 'markdown' && ${list} && !inlineSuggestionVisible && !inSnippetMode && !renameInputVisible && !parameterHintsVisible`;
-export const TYPING = typingWhile("(!suggestWidgetVisible || !suggestionMakesTextEdit)");
+export const TYPING = typingWhile("(!suggestWidgetVisible || !suggestionMakesTextEdit || !suggestWidgetHasFocusedSuggestion)");
 /** The other keys are the list's as long as it is there: Tab takes what is marked in it. */
 export const NO_LIST = typingWhile("!suggestWidgetVisible");
 const MD_EDITABLE = "editorLangId == 'markdown' && !editorReadonly";
@@ -159,6 +159,18 @@ export function continueLists(editor: monaco.editor.IStandaloneCodeEditor): mona
 				applyOffsetEdit(editor, "markdown-list", () => edit);
 				editor.revealPosition(editor.getPosition()!);
 			},
+		}),
+	);
+
+	// Tab takes the first word of a list that has none marked: of a code block's languages.
+	disposables.push(
+		editor.addAction({
+			id: "app.markdown-first-word",
+			label: "Markdown: take the first word of the list",
+			precondition: MD_EDITABLE,
+			keybindings: [monaco.KeyCode.Tab],
+			keybindingContext: typingWhile("suggestWidgetVisible && !suggestWidgetHasFocusedSuggestion"),
+			run: () => editor.trigger("keyboard", "focusAndAcceptSuggestion", {}),
 		}),
 	);
 

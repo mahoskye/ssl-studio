@@ -130,6 +130,10 @@ export const cmStudioTheme = EditorView.theme({
 		backgroundColor: "var(--selected)",
 		color: "var(--strong-fg)",
 	},
+	".cm-tooltip-autocomplete.cm-list-offered ul li[aria-selected]": {
+		backgroundColor: "transparent",
+		color: "inherit",
+	},
 	".cm-completionDetail": {
 		marginLeft: "auto",
 		fontStyle: "normal",

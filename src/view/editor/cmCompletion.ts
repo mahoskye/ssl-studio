@@ -9,8 +9,8 @@
 // - `#tag`         -> workspace + document tags
 // - `TABLE.` / `TABLE` / `TICKET-` -> STARLIMS schema tables/columns & workspace ticket keys
 // - Plus lightweight `<textarea>` completion popover for Live Table cells, Callout bodies, and inline YAML.
-import { autocompletion, closeCompletion, type Completion, type CompletionContext, type CompletionResult, selectedCompletion } from "@codemirror/autocomplete";
-import { EditorSelection, type Extension, Prec } from "@codemirror/state";
+import { acceptCompletion, autocompletion, closeCompletion, type Completion, type CompletionContext, type CompletionResult, completionStatus, selectedCompletion } from "@codemirror/autocomplete";
+import { EditorSelection, type EditorState, type Extension, Prec, StateEffect, StateField } from "@codemirror/state";
 import { type Command, type EditorView, keymap } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
 import { normalizeFenceLang, parseFenceOpen } from "../../shared/codeTokens";
@@ -673,8 +673,27 @@ function markdownCompletionSource(filePath: () => string) {
 	};
 }
 
+/** Goes into the list of a code block's languages. Until then nothing in it is marked, and Enter begins the next line. */
+const intoLanguages = StateEffect.define<null>();
+const inLanguages = StateField.define<boolean>({
+	create: () => false,
+	update: (was, tr) => tr.effects.some((effect) => effect.is(intoLanguages)) || (was && !tr.docChanged && !tr.selection),
+});
+/** Whether that list is open and only offered: "```js" and Enter made a block of JSON of it, and "```" one of SSL. */
+const languagesOffered = (state: EditorState): boolean => {
+	if (completionStatus(state) !== "active" || state.field(inLanguages, false)) return false;
+	const { head } = state.selection.main;
+	return /[`~]{3}[\w+-]*$/.test(state.sliceDoc(state.doc.lineAt(head).from, head)) && langBeingWritten(state.doc.toString(), head) !== null;
+};
+const goIntoLanguages: Command = (view) => {
+	if (!languagesOffered(view.state)) return false;
+	view.dispatch({ effects: intoLanguages.of(null) });
+	return true;
+};
+
 /** Enter with a word chosen in the list that is typed in full already: the list goes, and the Enter is one in the text. */
 export const enterAfterWhole: Command = (view) => {
+	if (languagesOffered(view.state)) return closeCompletion(view), false;
 	const chosen = selectedCompletion(view.state);
 	if (!chosen || typeof chosen.apply === "function") return false;
 	const whole = chosen.apply ?? chosen.label;
@@ -686,11 +705,21 @@ export const enterAfterWhole: Command = (view) => {
 export function cmMarkdownCompletion(filePath: () => string): Extension {
 	return [
 		// Before the list's own keys, which have the same rank.
-		Prec.highest(keymap.of([{ key: "Enter", run: enterAfterWhole }])),
+		Prec.highest(
+			keymap.of([
+				{ key: "Enter", run: enterAfterWhole },
+				// Tab takes what the list has first or marked, as in the Source view.
+				{ key: "Tab", run: acceptCompletion },
+				{ key: "ArrowDown", run: goIntoLanguages },
+				{ key: "ArrowUp", run: goIntoLanguages },
+			]),
+		),
+		inLanguages,
 		autocompletion({
 			override: [markdownCompletionSource(filePath)],
 			activateOnTyping: true,
 			icons: false,
+			tooltipClass: (state) => (languagesOffered(state) ? "cm-list-offered" : ""),
 			maxRenderedOptions: 40,
 		}),
 	];
