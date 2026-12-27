@@ -4,7 +4,7 @@
 // undo it in all the files, and so does this.
 import type { monaco } from "./editor/monaco";
 import type { Renamed } from "./lsp/session";
-import { callsLeft, CODE_FILE, scriptCallName, type Moved } from "../shared/callPath";
+import { begunNames, callsLeft, CODE_FILE, scriptCallName, type Moved } from "../shared/callPath";
 import { baseName, isInside } from "../shared/paths";
 import { namesSaid } from "../shared/gitStatus";
 import { SEARCH_LIMIT, searchPattern } from "../shared/searchPattern";
@@ -233,8 +233,9 @@ export async function sayCallsLeft(pairs: readonly Moved[]) {
 	const scripts = ((await backend.files().catch(() => null)) ?? []).filter((path) => CODE_FILE.test(path));
 	for (const path of scripts)
 		for (const { from, to } of folders) if (isInside(to, path)) moved.push({ from: called(from + path.slice(to.length)), to: called(path) });
+	await sayBegunNames(moved, scripts.map(called), epoch);
 	const left = callsLeft(moved);
-	if (!left) return;
+	if (!left || epoch !== workspaceResetEpoch()) return;
 	// Put aside as something that is no code, it goes by no name any more; and another file may still go by the old one.
 	const aside = pairs.some(({ from, to }) => CODE_FILE.test(from) && !CODE_FILE.test(to));
 	const names = new Set(moved.map(({ from }) => from.toLowerCase()));
@@ -254,6 +255,27 @@ export async function sayCallsLeft(pairs: readonly Moved[]) {
 		`${one ? `“${moved[0]!.from}”` : "The old names"} ${one ? "is" : "are"} still written in ${files.size === 1 ? baseName([...files][0]!) : `${hits.length >= SEARCH_LIMIT ? "at least " : ""}${files.size} files`}.${still.length ? ` ${namesSaid(still)} ${still.length === 1 ? "goes" : "go"} by ${one ? "it" : "them"} too.` : left.replacement === undefined ? "" : one ? ` It is “${moved[0]!.to}” now.` : ""}`,
 		"info",
 		{ label: left.replacement === undefined ? "Show" : "Replace…", run: () => void import("./panels/Search").then(({ searchFor }) => searchFor(left.query, { ...how, ...(left.replacement === undefined ? {} : { replacement: left.replacement }) })) },
+	);
+}
+
+/** Says where a name begins with a category that no script has any more: what is put together when it runs is no call yet. */
+async function sayBegunNames(moved: readonly Moved[], there: readonly string[], epoch: number) {
+	const category = (name: string) => (name.includes(".") ? name.slice(0, name.indexOf(".")) : "");
+	const kept = new Set(there.map((name) => category(name).toLowerCase()));
+	const gone = [...new Set(moved.map(({ from }) => category(from)))].filter((one) => one && !kept.has(one.toLowerCase()));
+	if (!gone.length) return;
+	const query = begunNames(gone);
+	const word = searchPattern(query, { regex: true });
+	const texts = new Map([...documents.values()].filter((doc) => isUnsaved(doc.path)).map((doc) => [canonical(doc.path), doc.model.getValue()]));
+	const hits = await backend.search(query, { regex: true }).catch(() => []);
+	if (epoch !== workspaceResetEpoch()) return;
+	const files = new Set(hits.map((hit) => canonical(hit.path)).filter((path) => CODE_FILE.test(path) && !texts.has(path)));
+	for (const [path, text] of texts) if (CODE_FILE.test(path) && ((word.lastIndex = 0), word.test(text))) files.add(path);
+	if (!files.size) return;
+	notify(
+		`${gone.map((one) => `“${one}.”`).join(" and ")} ${gone.length === 1 ? "is" : "are"} the beginning of a text in ${namesSaid([...files])}. A name put together there does not follow the rename.`,
+		"info",
+		{ label: "Show", run: () => void import("./panels/Search").then(({ searchFor }) => searchFor(query, { regex: true })) },
 	);
 }
 

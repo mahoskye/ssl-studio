@@ -101,8 +101,10 @@ import {
 	addAfter,
 	addBranch,
 	addCall,
+	addEnd,
 	addNodeDoc,
 	addPlanTest,
+	canEnd,
 	connect,
 	duplicateNode,
 	hasManualLayout,
@@ -115,6 +117,7 @@ import {
 	parsePlan,
 	printPlan,
 	PROCEDURE_DRAG,
+	toEnd,
 	removeEdge,
 	removeNode,
 	removePlanTest,
@@ -1883,7 +1886,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!p) return;
 		if (!at) return notify("Select a node to add after it.");
 		const defaultText = label ?? defaultNodeLabel(kind, ref);
-		applyEdit(addAfter(p, at, kind, defaultText, ref), true);
+		const added = kind === "end" ? addEnd(p, at, defaultText) : addAfter(p, at, kind, defaultText, ref);
+		if (added) applyEdit(added, true);
+		else notify(p.nodes.find((n) => n.id === at)?.kind === "end" ? "The process ends there already." : "Select the step that the process ends after.");
 	};
 	const addNext = () => addNextFrom(selected(), "step");
 	const addDecisionNode = () => addNextFrom(selected(), "decision", "Decision?");
@@ -1916,7 +1921,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	};
 	const changeKind = (id: string, kind: NodeKind) => {
 		const p = plan();
-		if (p) apply(setKind(p, id, kind), id);
+		if (p) apply(kind === "end" ? toEnd(p, id) : setKind(p, id, kind), id);
 	};
 	const duplicateById = (id?: string | null) => {
 		const p = plan();
@@ -2177,7 +2182,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			}
 		}
 		const actions: Record<string, () => void> = {
-			Enter: () => (linking() ? linkTo(selected()) : addNext()),
+			Enter: () => (linking() ? linkTo(selected()) : e.shiftKey ? addNextFrom(selected(), "end") : addNext()),
 			b: () => addBranchFrom(selected()),
 			F2: editSelection,
 			Delete: remove,
@@ -2583,9 +2588,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const EDIT = "Edit label";
 		const ADD_STEP = "Add step after";
 		const ADD_BRANCH = "Add branch";
+		const ADD_END = "Add end after";
 		const CONNECT = "Connect to another…";
 		const TO_STEP = "Convert to Step";
 		const TO_DECISION = "Convert to Decision";
+		const TO_END = "Convert to End";
 		const STAGE = "Set stage group…";
 		const DUP = "Duplicate";
 		const COPY = "Copy selection";
@@ -2609,13 +2616,15 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const ro = isReadOnly();
 		const alignGroup = alignSubmenu(effectiveCount);
 		const flowGroup: RowMenuEntry[] = [
-			...(n.kind !== "end" ? [{ label: ADD_STEP, value: ADD_STEP, keys: "Enter", disabled: ro }] : []),
+			...(n.kind !== "end" ? [{ label: ADD_STEP, value: ADD_STEP, keys: "Enter", disabled: ro }, { label: ADD_END, value: ADD_END, keys: "Shift+Enter", disabled: ro }] : []),
 			...(canBranch ? [{ label: ADD_BRANCH, value: ADD_BRANCH, keys: "B", disabled: ro }] : []),
 			...(n.kind !== "end" ? [{ label: CONNECT, value: CONNECT, keys: "C", disabled: ro }] : []),
 		];
 		const transformGroup: RowMenuEntry[] = [
-			...(n.kind === "decision" ? [{ label: TO_STEP, value: TO_STEP, disabled: ro }] : []),
+			// The one end of a process stays its end.
+			...(n.kind === "decision" || (n.kind === "end" && plan()!.nodes.some((other) => other.kind === "end" && other.id !== n.id)) ? [{ label: TO_STEP, value: TO_STEP, disabled: ro }] : []),
 			...(n.kind !== "decision" && canDup ? [{ label: TO_DECISION, value: TO_DECISION, disabled: ro }] : []),
+			...(canEnd(plan()!, n.id) ? [{ label: TO_END, value: TO_END, disabled: ro }] : []),
 			{ label: STAGE, value: STAGE, disabled: ro },
 			...(canDup ? [{ label: DUP, value: DUP, disabled: ro }, { label: COPY, value: COPY, keys: displayKeyForPlatform("ctrl+c", isMacPlatform()) }] : []),
 			...alignGroup,
@@ -2669,9 +2678,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (picked === EDIT) beginInlineEdit({ node: n.id });
 		else if (picked === ADD_STEP) addNextFrom(n.id, "step");
 		else if (picked === ADD_BRANCH) addBranchFrom(n.id);
+		else if (picked === ADD_END) addNextFrom(n.id, "end");
 		else if (picked === CONNECT) beginLink(n.id);
 		else if (picked === TO_STEP) changeKind(n.id, "step");
 		else if (picked === TO_DECISION) changeKind(n.id, "decision");
+		else if (picked === TO_END) changeKind(n.id, "end");
 		else if (picked === STAGE) void addStageGroupAsk(n.id);
 		else if (picked === DUP) duplicateById(n.id);
 		else if (picked === COPY) copySelection();
@@ -3066,6 +3077,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				setWalkedPath: (nodes) => setWalked(nodes),
 				addStep: () => (addNext(), refocus()),
 				addDecision: () => (addDecisionNode(), refocus()),
+				addEnd: () => (addNextFrom(selected(), "end"), refocus()),
 				addBranch: () => (addBranchFrom(selected()), refocus()),
 				addCall: () => void addCallAsk(),
 				addStageGroup: () => void addStageGroupAsk(),

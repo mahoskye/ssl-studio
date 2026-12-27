@@ -9,6 +9,8 @@ const MAX_SHOWN = 3;
 function Notice(props: { notice: Message }) {
 	const act = (run: () => void) => {
 		dismiss(props.notice.id);
+		// What it leads to comes into sight, and not under the list.
+		if (state.noticesOpen) showNotices(false);
 		run();
 	};
 	return (
@@ -35,13 +37,14 @@ export function Notices() {
 	// From wherever the keyboard is, as in VS Code, once nothing there had a use for the key: a list of completions, a
 	// menu and a dialog close first.
 	createEffect(
-		() => state.messages.length > 0 && !state.noticesOpen,
+		() => (state.noticesOpen ? "list" : state.messages.length > 0),
 		(on) => {
 			if (!on) return;
 			const key = (e: KeyboardEvent) => {
 				if (e.key !== "Escape" || e.defaultPrevented) return;
 				e.preventDefault();
-				tuckAway(snapshot(state).messages.map((m) => m.id));
+				if (on === "list") showNotices(false);
+				else tuckAway(snapshot(state).messages.map((m) => m.id));
 			};
 			window.addEventListener("keydown", key);
 			return () => window.removeEventListener("keydown", key);

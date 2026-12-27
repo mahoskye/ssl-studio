@@ -55,9 +55,8 @@ import { observeMarkerHoverSeverity } from "./hoverSeverity";
 import { Start } from "../Start";
 import { shouldPreserveExternalFocusOnMount } from "../shellEffects";
 import { FileMark } from "../FileMark";
-import { size as scriptSize } from "../StatusBar";
 import { getPath, SERVER_DEFAULTS } from "../../shared/styleProfile";
-import { level, RULER_MARGIN, rulerColumns } from "../../shared/houseStyle";
+import { RULER_MARGIN, rulerColumns } from "../../shared/houseStyle";
 import { noteCursor } from "../navigation";
 import { forgetPlaces, placesByTab, whileShown } from "./places";
 import type { FilePlace } from "./sessionTabs";
@@ -1120,15 +1119,7 @@ export function EditorGroup(props: { index: number }) {
 		const path = active();
 		if (!path) return null;
 		if (state.conflicts[path]) return { kind: "over", text: state.conflicts[path] === "gone" ? "No longer on disk" : "Changed on disk" };
-		if (path === activePath() && isSsl()) {
-			const s = scriptSize();
-			if (s) {
-				const limits = activeSettings().limits;
-				const levels = [level(s.bytes, limits.bytes), level(s.codeLines, limits.codeLines), level(s.historyEntries, limits.historyEntries, 1)];
-				if (levels.includes("over")) return { kind: "over", icon: "warning", text: "Over size limit", title: "Open Health panel to inspect script size limits", onClick: () => (requestHealthScope("file"), showPanel("health")) };
-				if (levels.includes("near")) return { kind: "near", icon: "warning", text: "Near size limit", title: "Open Health panel to inspect script size limits", onClick: () => (requestHealthScope("file"), showPanel("health")) };
-			}
-		}
+		// How large a script is, is said once: in the status bar, with its number.
 		// Doc-health alert: drifted #L code citations pointing to/from this file.
 		const canonPath = canonical(path);
 		const drifted = (docAuditData().citationIssues ?? []).filter(

@@ -317,6 +317,34 @@ export function addAfter(plan: Plan, id: string, kind: NodeKind = "step", text?:
 	return { plan: { ...plan, nodes: [...plan.nodes, node], edges }, select: node.id };
 }
 
+const goesToEnd = (plan: Plan, e: PlanEdge) => nodeOf(plan, e.to)?.kind === "end";
+
+/**
+ * An end of its own behind this step. Its way to an end that others lead to as well goes to the new one instead; any other
+ * step the process goes on from becomes a decision, as with any branch. Behind an end there is no other, nor beside the
+ * first step.
+ */
+export function addEnd(plan: Plan, id: string, text = "End"): Edit | null {
+	const at = nodeOf(plan, id);
+	if (!at || at.kind === "end") return null;
+	const outs = outOf(plan, id);
+	const last = outs.find((e) => goesToEnd(plan, e) && into(plan, e.to).length > 1);
+	if (at.kind === "start" && outs.length) return null;
+	if (at.kind === "decision" || outs.some((e) => e !== last)) return addBranch(at.kind === "call" ? setKind(plan, id, "step") : plan, id, "end", text);
+	const node = make(plan, "end", text, at);
+	const edges = last ? plan.edges.map((e) => (e === last ? { from: id, to: node.id, ...(e.label ? { label: e.label } : {}) } : e)) : [...plan.edges, { from: id, to: node.id }];
+	return { plan: { ...plan, nodes: [...plan.nodes, node], edges }, select: node.id };
+}
+
+/** Whether a step can become an end as it stands: the process does not go on from it. */
+export const canEnd = (plan: Plan, id: string) => {
+	const at = nodeOf(plan, id);
+	return (at?.kind === "step" || at?.kind === "call") && outOf(plan, id).every((e) => goesToEnd(plan, e));
+};
+
+/** The step as an end; its way to another end goes. */
+export const toEnd = (plan: Plan, id: string): Plan => (canEnd(plan, id) ? { ...setKind(plan, id, "end"), edges: plan.edges.filter((e) => e.from !== id) } : plan);
+
 /** Another way out. A step becomes a decision; the new branch runs to the first end. */
 export function addBranch(plan: Plan, id: string, kind: NodeKind = "step", text?: string, ref?: string): Edit | null {
 	const at = nodeOf(plan, id);
@@ -506,6 +534,8 @@ export function insertOnEdge(plan: Plan, from: string, to: string, kind: NodeKin
 	const node = make(plan, kind, text, sharedGroup, ref);
 	const { label, route: _oldRoute, ...restEdge } = existing;
 	const first: PlanEdge = { ...restEdge, from, to: node.id, ...(label ? { label } : {}) };
+	// This way ends here: what it led to keeps its other ways in.
+	if (kind === "end") return { plan: { ...plan, nodes: [...plan.nodes, node], edges: plan.edges.map((e, i) => (i === index ? first : e)) }, select: node.id };
 	const second: PlanEdge = { from: node.id, to };
 	const edges = [...plan.edges.slice(0, index), first, second, ...plan.edges.slice(index + 1)];
 	return { plan: { ...plan, nodes: [...plan.nodes, node], edges }, select: node.id };

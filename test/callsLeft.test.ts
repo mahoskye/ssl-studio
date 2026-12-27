@@ -2,8 +2,8 @@
 // calls until they run. What the app says of it then, and the search it has ready.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { flush } from "solid-js";
-import { callsLeft } from "../src/shared/callPath";
-import { replaceIn, SEARCH_LIMIT } from "../src/shared/searchPattern";
+import { begunNames, callsLeft } from "../src/shared/callPath";
+import { replaceIn, SEARCH_LIMIT, searchPattern } from "../src/shared/searchPattern";
 import { connectTestRpc, disconnectTestRpc, first, openChanged, resetAll, setState, state, typeInto } from "./viewWithFakeServer";
 
 const { followRename } = await import("../src/view/projectDocs");
@@ -49,9 +49,12 @@ describe("after a rename in the Explorer", () => {
 		flush();
 	});
 	const searched: unknown[][] = [];
+	/** The files with a text that ends behind a category. */
+	let begun: string[] = [];
 	const found = (...paths: string[]) => {
 		searched.length = 0;
 		first.answers = (method, args) => {
+			if (method === "search" && String(args[0]).startsWith("\\b")) return begun.map((path) => ({ path, line: 1, column: 1, length: 1, text: "" }));
 			if (method === "search") return searched.push(args), paths.map((path) => ({ path, line: 1, column: 1, length: 1, text: "" }));
 			if (method === "docs" || method === "linksTo" || method === "namesIn") return [];
 			if (method === "files") return ["/ws/src/Billing/PriceCalc.ssl", "/ws/src/Billing/Ledger.ssl", "/ws/src/Billing/Notes.md", "/ws/src/Other/A.ssl"];
@@ -73,6 +76,22 @@ describe("after a rename in the Explorer", () => {
 		await followRename("/ws/src/Invoices", "/ws/src/Billing", []);
 		expect(searched).toEqual([["Invoices\\.(PriceCalc|Ledger)", { regex: true, wholeWord: true }]]);
 		expect(said()).toEqual(["The old names are still written in One.ssl."]);
+	});
+
+	test("a name that is put together when the script runs is told of, and nothing is put in its place", async () => {
+		const word = searchPattern(begunNames(["Invoices"]), { regex: true });
+		const ends = (text: string) => text.match(word)?.length ?? 0;
+		expect(['"Invoices." + sKind + "Calc"', "'invoices.'", "[Invoices.]", '"Invoices.PriceCalc"', '"MyInvoices."', "Invoices. Then"].map(ends)).toEqual([1, 1, 1, 0, 0, 0]);
+		begun = ["/ws/src/A/One.ssl", "/ws/src/A/One.ssl", "/ws/docs/plan.md"];
+		found("/ws/src/A/Two.ssl");
+		await followRename("/ws/src/Invoices", "/ws/src/Billing", []);
+		expect(said()).toEqual(["“Invoices.” is the beginning of a text in One.ssl. A name put together there does not follow the rename.", "The old names are still written in Two.ssl."]);
+		expect(state.notices.map((notice) => notice.action?.label)).toEqual(["Show", "Replace…"]);
+		// The category is still there as long as one script is in it.
+		setState((s) => void (s.notices = []));
+		await followRename("/ws/src/Billing/Prices.ssl", "/ws/src/Pricing/Prices.ssl", []);
+		expect(said()).toEqual(["“Billing.Prices” is still written in Two.ssl. It is “Pricing.Prices” now."]);
+		begun = [];
 	});
 
 	test("there is nothing to replace where the file is no code any more, or another one still goes by the name", async () => {

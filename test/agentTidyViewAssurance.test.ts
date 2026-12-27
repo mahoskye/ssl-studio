@@ -373,7 +373,6 @@ const {
 	composerNow,
 	takeBack,
 	waitingNow,
-	composerSendShortcutLabel,
 	configuredPaidModelFor,
 	currentAgentContext,
 	isDocAreaReadOnly,
@@ -2275,13 +2274,14 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		}
 	});
 
-	test("[C2-08][CTR-13] IME composition events (isComposing / keyCode 229) never trigger composer Ctrl+Enter send or reply tag search", () => {
-		// Composer Ctrl/Cmd+Enter guard:
+	test("[C2-08][CTR-13] IME composition events (isComposing / keyCode 229) never send the question or search a reply's tag", () => {
+		// Enter sends, with Ctrl or Cmd as well, and Shift+Enter makes a line (ADR 0109).
+		expect(shouldSendOnComposerKeyDown({ key: "Enter", isComposing: false, keyCode: 13 })).toBe(true);
+		for (const other of [{ shiftKey: true }, { altKey: true }, { repeat: true }, { isComposing: true }, { keyCode: 229 }]) expect(shouldSendOnComposerKeyDown({ key: "Enter", ...other })).toBe(false);
 		expect(shouldSendOnComposerKeyDown({ key: "Enter", ctrlKey: true, isComposing: false, keyCode: 13 })).toBe(true);
 		expect(shouldSendOnComposerKeyDown({ key: "Enter", metaKey: true, isComposing: false, keyCode: 13 })).toBe(true);
 		expect(shouldSendOnComposerKeyDown({ key: "Enter", ctrlKey: true, isComposing: true, keyCode: 13 })).toBe(false);
 		expect(shouldSendOnComposerKeyDown({ key: "Enter", ctrlKey: true, isComposing: false, keyCode: 229 })).toBe(false);
-		expect(shouldSendOnComposerKeyDown({ key: "Enter", ctrlKey: false, metaKey: false })).toBe(false);
 
 		// Reply inline tag keyboard guard:
 		let prevented = 0;
@@ -4217,14 +4217,10 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		}
 	});
 
-	test("[C3-14][REQ-04][CTR-13] Agent.tsx uses dynamic macOS/Windows-Linux shortcut labels with zero hardcoded Ctrl+Enter UI copy", () => {
-		expect(composerSendShortcutLabel(true)).toBe("Cmd+Enter");
-		expect(composerSendShortcutLabel(false)).toBe("Ctrl+Enter");
+	test("[REQ-04][CTR-13] the box names no key, and the button's tip has both", () => {
 		const agentSrc = readSrc("src/view/agent/Agent.tsx");
-		expect(agentSrc).not.toContain('placeholder="Ask about this code (Ctrl+Enter)"');
-		expect(agentSrc).not.toContain('"Send (Ctrl+Enter)"');
-		expect(agentSrc).toContain("displayKeyForPlatform");
-		expect(agentSrc).toContain("isMacPlatform");
+		expect(agentSrc).toContain('"Ask about this code or type / for commands"');
+		expect(agentSrc).toContain('const SEND_KEYS = "Enter; Shift+Enter makes a new line";');
 	});
 
 	test("[C3-P2-01][REQ-13][CTR-06][STATE-05] peer save on active thread reloads fresh entries and never overwrites SQLite with stale sibling state", async () => {

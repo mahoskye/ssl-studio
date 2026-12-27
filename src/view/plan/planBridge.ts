@@ -64,6 +64,7 @@ export type ActivePlanBridge = {
 	setWalkedPath: (nodes: string[] | null) => void;
 	addStep: () => void;
 	addDecision: () => void;
+	addEnd: () => void;
 	addBranch: () => void;
 	addCall: () => void;
 	addStageGroup: () => void;

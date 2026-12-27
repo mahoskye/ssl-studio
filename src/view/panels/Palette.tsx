@@ -373,6 +373,15 @@ const PLAN_SHAPES: readonly PlanShapeItem[] = [
 		run: (p) => p.addBranch(),
 	},
 	{
+		id: "plan-end",
+		label: "End",
+		detail: "Outcome",
+		icon: "pass-filled",
+		dragKind: "end",
+		about: "Adds an end of its own after the selected step, for a process with more than one outcome. Drag onto any node or wire.",
+		run: (p) => p.addEnd(),
+	},
+	{
 		id: "plan-stage",
 		label: "Stage",
 		detail: "Phase",
@@ -382,7 +391,7 @@ const PLAN_SHAPES: readonly PlanShapeItem[] = [
 	},
 	{
 		id: "plan-connect",
-		label: "Connect steps",
+		label: "Connect",
 		detail: "Draw arrow",
 		icon: "symbol-event",
 		about: "Links the selected step to another step on the chart, or drag from any node's '+' port.",
@@ -1410,10 +1419,7 @@ export function Palette() {
 																				type="button"
 																				class={[
 																					"plan-shape-tile",
-																					{
-																						active: Boolean(shape.active?.(plan)),
-																						wide: shape.id === "plan-connect",
-																					},
+																					{ active: Boolean(shape.active?.(plan)) },
 																				]}
 																				disabled={plan.readOnly()}
 																				draggable={!plan.readOnly() && shape.dragKind ? "true" : "false"}

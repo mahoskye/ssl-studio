@@ -152,7 +152,7 @@ import {
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, READ_ONLY_HERE, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { sayCallsLeft } from "./renames";
 
 const today = () => localDay();
@@ -586,16 +586,19 @@ export async function newTicketFile(ticketFolder: string, key: string) {
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
-	const relFolder = relativeTo(startRoot, ticketFolder).split("\\").join("/");
-	const raw = (await ask(`New file in ${relFolder}/ (e.g. notes, samples/legacy.sql, fixtures/input.json)`))?.trim();
-	if (!raw || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-	const parsed = typedParts(raw, "file");
-	if ("problem" in parsed) return notify(parsed.problem, "error");
-	const parts = parsed.parts;
-	const last = parts.at(-1)!;
-	const withExt = /\.[A-Za-z0-9]+$/.test(last) ? parts : [...parts.slice(0, -1), `${last}.md`];
-	const target = joinPath(ticketFolder, ...withExt);
-	const fileName = withExt.at(-1)!;
+	const picked = await browsePath({
+		title: `New file for ${key}`,
+		mode: "save",
+		verb: "Create",
+		dir: ticketFolder,
+		ending: ".md",
+		within: foldersToBrowse(),
+		existing: "refuse",
+		problem: (at) => (isPathReadOnly(at) ? READ_ONLY_HERE : ""),
+	});
+	if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	const target = canonical(picked.path);
+	const fileName = baseName(target);
 	const isMd = /\.(md|markdown)$/i.test(fileName);
 	const stemTitle = fileName.replace(/\.(md|markdown)$/i, "").replace(/[-_]+/g, " ");
 	const initial = isMd ? `# ${stemTitle}\n\nReference notes for ${key}.\n` : "";
@@ -629,7 +632,15 @@ export async function importTickets(given?: string) {
 		.map((path) => (isInside(startRoot, path) ? relativeTo(startRoot, path) : path).split("\\").join("/"))
 		.filter((path) => exported.test(path) && notProjectJson(joinPath(startRoot, path)) && !canonical(joinPath(startRoot, path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|registries|schema)\//.test(path));
 	const called = (path: string) => (path === inFolder ? 2 : /jira|export|ticket|issue|backlog/i.test(baseName(path)) ? 1 : 0);
-	const files = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])].sort((a, b) => called(b) - called(a) || byName(a, b));
+	const all = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])];
+	// The one that has just come first: what came before it is most likely in already. Files of one checkout are as old as
+	// each other, and there the later name is the later export. The dates of a few are enough.
+	const exports = all.filter((path) => called(path) === 1).sort((a, b) => byName(b.replace(exported, ""), a.replace(exported, "")));
+	const came = new Map(await Promise.all(exports.slice(0, 20).map(async (path) => [path, given ? 0 : ((await backend.read(joinPath(startRoot, path)).catch(() => null))?.mtime ?? 0)] as const)));
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+	const minute = (path: string) => Math.round((came.get(path) ?? 0) / 60_000);
+	const later = (a: string, b: string) => minute(b) - minute(a) || exports.indexOf(a) - exports.indexOf(b);
+	const files = [...all].sort((a, b) => called(b) - called(a) || (called(a) === 1 ? later(a, b) : byName(a, b)));
 	if (given && isInside(startRoot, given)) typed = relativeTo(startRoot, given).split("\\").join("/");
 	// With none that looks like one, the app's own dialog is the shorter way.
 	else if (files.some(called) || (files.length && state.info?.host !== "app")) {

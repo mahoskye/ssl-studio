@@ -167,6 +167,8 @@ Append-only chronological log of changes from the initial brownfield spec.
 ---
 | `2026-12-27` | Palette of a chart | Came with each look | Comes when a chart is opened to stay; one click in a list leaves the list where it is. |
 | `2026-12-27` | Hit in a plan | Chart at its start | The chart shows the step or the arrow the search result is in, and selects it. |
+| `2026-12-27` | More than one end | Source view only | A shape, `Shift+Enter`, the menu, and `Convert to End` for a step nothing comes after. |
+| `2026-12-27` | New plan | A name alone | The browse dialog, from the plans folder on (0092). |
 
 ## 6. Verification & Traceability
 

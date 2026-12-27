@@ -354,7 +354,7 @@ export function createPathBrowserState(req: PathBrowserRequest, finish: (picked:
 
 	/** What the button does: a folder is named that it takes, and one that it only goes into is not said to be taken. */
 	const buttonSaid = createMemo(() => {
-		if (saving || req.mode !== "folder") return saving ? "Save" : "Open";
+		if (saving || req.mode !== "folder") return saving ? (req.verb === "Open" ? "Save" : req.verb) : "Open";
 		const text = typed().trim();
 		const name = splitTyped(text).path ? typedSoFar(text).name : text;
 		if (!name) return `${req.verb} ${baseName(dir()) || dir()}`;

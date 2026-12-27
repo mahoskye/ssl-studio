@@ -1619,7 +1619,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 /* What the agent changed: the lines in the editor, and the files over the question box until they are kept or undone. */
 .monaco-editor .agent-changed-line { background: color-mix(in srgb, var(--ok) 13%, transparent); }
 .agent-changes { flex: none; padding: var(--space-2) var(--space-4); border-top: 1px solid var(--border); font-size: var(--text-sm); color: var(--fg); }
-.agent-changes ul { margin: 0; padding: 0; max-height: 132px; overflow-y: auto; list-style: none; }
+.agent-changes ul { margin: 0; padding: 0; max-height: max(132px, 32vh); overflow-y: auto; list-style: none; }
 .agent-change { display: flex; align-items: center; gap: var(--space-2); min-height: calc(var(--target) + 4px); }
 .agent-change > strong { font-weight: 600; color: var(--strong-fg); }
 .agent-change .agent-change-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

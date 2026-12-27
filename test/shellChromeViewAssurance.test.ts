@@ -386,6 +386,7 @@ const { FilterBox, filterMenuItem, filterToggle } = await import("../src/view/Fi
 const { boxContextKey } = await import("../src/view/contextMenu");
 const { itemsOf, MenuBar } = await import("../src/view/MenuBar");
 const { Notices } = await import("../src/view/Notices");
+const { showNotices } = await import("../src/view/state");
 const { createMenuController, Menu } = await import("../src/view/Menu");
 const { StatusBar, statusBarGoToLineTitle } = await import("../src/view/StatusBar");
 const { createSashSnapController, createSplitterDragController, Splitter } = await import("../src/view/Splitter");
@@ -1569,6 +1570,60 @@ describe("What shows by itself", () => {
 		mentionDone(false, "Could not switch to main.");
 		flush();
 		expect(snapshot(state).messages.map((m) => [m.kind, m.text])).toEqual([["error", "Could not switch to main."]]);
+	});
+});
+
+describe("The list of notices", () => {
+	test("[REQ-16] closes with Escape from anywhere, and when something in it is pressed", () => {
+		const g = globalThis as any;
+		const heard = new Set<(e: any) => void>();
+		const { addEventListener, removeEventListener } = g.window;
+		g.window.addEventListener = (type: string, told: any) => void (type === "keydown" && heard.add(told));
+		g.window.removeEventListener = (type: string, told: any) => void (type === "keydown" && heard.delete(told));
+		setState((s) => { s.messages = []; s.notices = []; });
+		let dispose = () => {};
+		try {
+			createRoot((end) => ((dispose = end), Notices()));
+			flush();
+			let kept = 0;
+			const escape = (used = false) => {
+				for (const told of [...heard]) told({ key: "Escape", defaultPrevented: used, preventDefault: () => kept++ });
+				flush();
+			};
+			// With nothing said and the list closed, the key is left to others.
+			escape();
+			expect([heard.size, kept]).toEqual([0, 0]);
+			let ran = 0;
+			notify("“Invoices.PriceCalc” is still written in 2 files.", "info", { label: "Replace…", run: () => void ran++ });
+			showNotices(true);
+			flush();
+			escape(true);
+			expect(snapshot(state).noticesOpen).toBe(true);
+			escape();
+			expect([snapshot(state).noticesOpen, snapshot(state).notices.length, kept]).toEqual([false, 1, 1]);
+
+			showNotices(true);
+			flush();
+			g.__sslCaptureJsx = true;
+			const find = (node: any, is: (props: any) => boolean): any => (Array.isArray(node) ? node.map((each) => find(each, is)).find(Boolean) : node?.props && (is(node.props) ? node.props : find(node.props.children, is)));
+			const press = createRoot((end) => {
+				const list = find(Notices(), (props) => props.when === true && props.children?.type?.name === "NoticeList").children;
+				const rows = find(list.type(list.props), (props) => Array.isArray(props.each));
+				const row = rows.children(rows.each[0]);
+				const action = find(row.type(row.props), (props) => props.when?.label === "Replace…");
+				const { onClick } = find(action.children(() => action.when), (props) => String(props.class).includes("toast-action") && props.onClick);
+				return end(), onClick as () => void;
+			});
+			press();
+			flush();
+			expect([ran, snapshot(state).noticesOpen, snapshot(state).notices.length]).toEqual([1, false, 0]);
+		} finally {
+			dispose();
+			delete g.__sslCaptureJsx;
+			Object.assign(g.window, { addEventListener, removeEventListener });
+			showNotices(false);
+			flush();
+		}
 	});
 });
 

@@ -1320,6 +1320,23 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		expect(state.messages.at(-1)?.text).toContain("“New script…” makes one");
 	});
 
+	test("[REQ-09] of several exports the one that has just come is offered first, and of those of one checkout the later name", async () => {
+		const came: Record<string, number> = { "_inbox/jira-export.csv": 10, "_inbox/jira-export-0608.csv": 10, "_inbox/jira-export-0610.csv": 90, "notes/prices.csv": 99 };
+		let offered: string[] = [];
+		quickPickHandler = (options: any) => ((offered = options.items.map((item: any) => item.label)), null);
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0]).replace(`${ROOT}/`, "");
+				if (method === "files") return Object.keys(came).map((each) => `${ROOT}/${each}`);
+				if (method === "read" && path in came) return { path: args[0], binary: false, text: "Issue key,Summary\n", mtime: came[path]! * 60_000 };
+				if (method === "docs") return [];
+				return null;
+			},
+			() => viewDocs.importTickets(),
+		);
+		expect(offered).toEqual(["jira-export-0610.csv", "jira-export-0608.csv", "jira-export.csv", "prices.csv", "Another file…"]);
+	});
+
 	test("[REQ-09] an imported ticket that says nothing of when it is done has no task that nobody asked for", async () => {
 		const files: Record<string, string> = {
 			"export.csv": 'Issue key,Summary,Status,Description\nEPIC-1,The whole of it,To Do,Bring it in.\nEPIC-2,A part,To Do,"Do it.\n\nh3. Acceptance criteria\n* It is there"\n',

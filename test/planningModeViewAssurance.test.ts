@@ -1911,7 +1911,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		await newPlanCommand();
 		expect(writeCalls.length).toBe(0);
 
-		// 4. Mid-prompt RO toggle blocks newPlanCommand before backend.write
+		// 4. Mid-prompt RO toggle blocks newPlanCommand before backend.write: the dialog itself says why
 		setupPlanWorkspace({ readOnly: false });
 		askHandler = async () => {
 			setState((s) => {
@@ -1929,7 +1929,6 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		};
 		await newPlanCommand();
 		expect(writeCalls.length).toBe(0);
-		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
 
 		// 5. importMermaidPlanCommand aborts on same-Primary [A, B] -> [A, C] switch mid-prompt
 		setupPlanWorkspace({ readOnly: false });

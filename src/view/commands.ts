@@ -1351,11 +1351,21 @@ export async function newPlanCommand() {
 		return notify(`“${folder?.name ?? "The plans folder"}” is marked read-only. Unlock it to create a plan.`, "error");
 	}
 	const elsewhere = () => state.workspace?.root !== startRoot || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch;
-	const name = (await ask("Name of the new plan"))?.trim();
-	if (!name || elsewhere()) return;
+	const picked = await browsePath({
+		title: "New plan",
+		mode: "save",
+		verb: "Create",
+		dir: planDirPath,
+		endings: [".plan.json"],
+		within: foldersToBrowse(),
+		existing: "refuse",
+		problem: (at) => (isPathReadOnly(at) ? READ_ONLY_HERE : ""),
+	});
+	if (!picked || elsewhere()) return;
+	const name = baseName(picked.path).replace(/\.plan\.json$/i, "").trim();
 	const safeStem = sanitizePlanStem(name);
 	if (!safeStem) return notify("Enter a valid plan name.", "error");
-	const path = joinPath(startRoot, ...planDir, `${safeStem}.plan.json`);
+	const path = canonical(joinPath(dirName(picked.path), `${safeStem}.plan.json`));
 	if (!isInside(startRoot, path) || hasDotGitSegment(relativeTo(startRoot, path))) {
 		return notify("Enter a valid plan name.", "error");
 	}

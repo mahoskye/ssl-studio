@@ -12,7 +12,8 @@ export const browseByAsking = (ask: Ask) => async (options: PathBrowserOptions):
 	const said = (await ask(options.title, save ? joinPath(options.dir, options.name ?? "") : options.dir))?.trim();
 	if (!said) return null;
 	const named = !save ? said : options.ending ? withAnyEnding(said, options.ending) : withEnding(said, options.endings ?? []);
-	const path = wayFrom(options.within?.[0]?.path ?? options.places?.[0]?.path ?? options.dir, named);
+	// A name alone goes in the folder that the dialog opens in, as it does there.
+	const path = wayFrom(!/[\\/]/.test(said) ? options.dir : (options.within?.[0]?.path ?? options.places?.[0]?.path ?? options.dir), named);
 	const outside = options.within && !options.within.some((folder) => isInside(folder.path, path));
 	return outside || options.problem?.(path) ? null : { path, replacing: false };
 };

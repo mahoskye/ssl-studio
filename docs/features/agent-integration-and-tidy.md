@@ -228,6 +228,9 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | Looks and no change | Nothing was said | Every 40 looks before its first change the agent is told to begin with what it knows. No limit. |
 | `2026-12-27` | Search of the agent | A line per hit | A line that has the word more than once is given once. |
 | `2026-12-27` | A script written anew | Only its own | The agent may write a file anew once it has read every line of it in the turn (ADR 0107). |
+| `2026-12-27` | Question box | `Ctrl+Enter` sent | Enter sends, `Shift+Enter` makes a line, `Ctrl+Enter` goes on sending (0109). |
+| `2026-12-27` | Lists of changes | Always explained | The agent is told how to fill one in only where some script keeps one in its heading. |
+| `2026-12-27` | Files changed | Five in sight | The list takes up to a third of the window before it scrolls. |
 
 ## 6. Verification & Traceability
 

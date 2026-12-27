@@ -12,9 +12,9 @@ import { baseName, dirName, isInside, joinPath, relativeTo } from "../shared/pat
 import { keepAsking } from "./asyncQuery";
 import { isTestScriptInWorkspace } from "./graph/model";
 import { backend } from "./backend";
-import { ask, choose } from "./dialogs";
+import { ask, browsePath, choose } from "./dialogs";
 import { showPanel } from "./panels/registry";
-import { activePath, canonical, fileRemoved, heldFromBefore, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, onWorkspaceFullReset, openFile, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activePath, canonical, fileRemoved, foldersToBrowse, heldFromBefore, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, onWorkspaceFullReset, openFile, READ_ONLY_HERE, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 
 /**
  * Creates a brand-new file with `text`, removes any 0-byte orphan if writing fails,
@@ -203,8 +203,7 @@ export const newDoc = () => newDocIn();
 
 /**
  * A new Markdown file in one of the project's folders (the docs folder, when
- * none is named), opened as text. A name with a folder before it ("guides/Intro")
- * puts the document in that folder, which is made when it is not there.
+ * none is named), opened as text. Where it goes is browsed for from there on (ADR 0092).
  * Returns whether a document was made.
  */
 export async function newDocIn(folder?: string): Promise<boolean> {
@@ -218,13 +217,22 @@ export async function newDocIn(folder?: string): Promise<boolean> {
 	if (isPathReadOnly(joinPath(startRoot, ...into))) {
 		return notify("This document folder is read-only. Unlock it to create a document.", "error"), false;
 	}
-	// A slash in the name is a folder, not part of the name: said, since it is not what a title's slash means.
-	const typed = (await ask(`Name of the new document in ${folderSaid(into.join("/"))} (a folder may come first: guides/Intro)`))?.trim();
-	if (!typed) return false;
-	if (!sameWs()) return false;
-	const named = typedDocument(typed);
+	const picked = await browsePath({
+		title: "New document",
+		mode: "save",
+		verb: "Create",
+		dir: joinPath(startRoot, ...into),
+		endings: [".md", ".markdown"],
+		within: foldersToBrowse(),
+		existing: "refuse",
+		problem: (at) => (isPathReadOnly(at) ? READ_ONLY_HERE : ""),
+	});
+	if (!picked || !sameWs()) return false;
+	// Headed as it is called.
+	const named = typedDocument(baseName(picked.path));
 	if ("problem" in named) return notify(named.problem, "error"), false;
-	const path = joinPath(startRoot, ...into, ...named.folders, named.file);
+	const path = canonical(joinPath(dirName(picked.path), named.file));
+	if (!isInsideWorkspace(path)) return notify("A document of the project is kept in one of its folders.", "error"), false;
 	if (isPrimaryReadOnly() || isPathReadOnly(path)) {
 		return notify("This document folder is read-only. Unlock it to create a document.", "error"), false;
 	}
