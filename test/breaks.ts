@@ -7990,6 +7990,17 @@ export const breaks: readonly Break[] = [
 		test: "test/markdownLiveViewAssurance.test.ts",
 		name: "a click beside a table's cells opens the one next to it, and letters go there",
 	},
+	{
+		task: "write",
+		what: "The agent writes the words under the cursor anew, and it is inside one of them",
+		spec: "markdown-live-preview-and-inspector",
+		id: "REQ-08",
+		file: "src/view/panels/markdownBridge.ts",
+		find: "return /[\\p{L}\\p{N}_]$/u.test(came) ? place +",
+		replace: "return came === \"-\" ? place +",
+		test: "test/workingDay.test.ts",
+		name: "is with its word when it is a cursor and others write the text on both sides of it again",
+	},
 ];
 
 /** A file's text with the break in it. */

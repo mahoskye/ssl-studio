@@ -403,6 +403,8 @@ describe("the cursor, when something else changes the document", () => {
 			return `${now.slice(0, place)}|${now.slice(place)}`;
 		};
 		expect([after("one redQ|", "one a dark redQ wine"), after("a re|d day", "one red evening")]).toEqual(["one a dark redQ| wine", "one re|d evening"]);
+		// Its word is gone: it is where it was by number, and behind the word that is there. A shorter text it is behind.
+		expect([after("body r|ed", "all that stood there"), after("say b|lack", "one two"), after("on the d|ay", "no")]).toEqual(["all that| stood there", "one two|", "no|"]);
 		// Where the word is there no more, it keeps its place as far as the text goes.
 		expect([after("a re|d day", "one blue evening"), after("before red|", "it"), after("red |", "blue red ")]).toEqual(["one |blue evening", "it|", "blue red |"]);
 		// Nor is it in a word that only ends as the text did.

@@ -138,7 +138,7 @@ type TextChange = { start: number; endPrev: number; insert: string };
 
 /**
  * Where a cursor is after changes made elsewhere: in the word it was in, also where the text on both sides of it was
- * written again. Where that word is gone it is at the end of what came instead, and not in the middle of a word there.
+ * written again. Where that word is gone it keeps its number, but not in the middle of a word there: it is behind that.
  * `text` is what was there before.
  */
 export function cursorAfter(at: number, changes: readonly TextChange[], text: string): number {
@@ -146,8 +146,9 @@ export function cursorAfter(at: number, changes: readonly TextChange[], text: st
 	const inWord = over ? placeInWord(text.slice(over.start, over.endPrev), over.insert, at - over.start) : null;
 	if (over && inWord !== null) return placeAfter(over.start, changes) + inWord;
 	const place = placeAfter(at, changes);
-	const ends = over && at < over.endPrev && /[\p{L}\p{N}_]$/u.test(over.insert) && place === placeAfter(over.start, changes) + over.insert.length;
-	return ends ? place + /^[\p{L}\p{N}_]*/u.exec(text.slice(over.endPrev))![0].length : place;
+	if (!over || at === over.endPrev) return place;
+	const [came, rest] = [over.insert.slice(0, at - over.start), over.insert.slice(at - over.start) + text.slice(over.endPrev)];
+	return /[\p{L}\p{N}_]$/u.test(came) ? place + /^[\p{L}\p{N}_]*/u.exec(rest)![0].length : place;
 }
 
 /** Where a place in the text is after changes to it: with the text it stands in. In what was replaced it keeps its number as far as the new text goes. */

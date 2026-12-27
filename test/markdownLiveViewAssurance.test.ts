@@ -525,6 +525,7 @@ const {
 	chooseMarkdownPanelTab,
 	computeMinimalTextChange,
 	placeAfter,
+	cursorAfter,
 	textChanges,
 	defaultMarkdownPanelTab,
 	extractDisplayProperties,
@@ -4994,7 +4995,10 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			inSight: () => !scrolled,
 			/** A change that was not made here: the agent's, or one in another pane. */
 			async outside(next: string) {
-				view.dispatch({ changes: textChanges(view.state.doc.toString(), next).map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })), annotations: fromOutside.of(true) });
+				const now = view.state.doc.toString();
+				const changes = textChanges(now, next);
+				const [anchor, head] = [view.state.selection.main.anchor, view.state.selection.main.head].map((at) => cursorAfter(at, changes, now)) as [number, number];
+				view.dispatch({ changes: changes.map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })), selection: { anchor, head }, annotations: fromOutside.of(true) });
 				await settled();
 			},
 		};
@@ -5474,12 +5478,15 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 	});
 
 	test("a block that is another one but for its head goes on where it stood", async () => {
-		const it = await page(`before\n\n${C1}\n\nlast`);
-		await it.open(it.text().indexOf("red"));
-		await it.outside(it.text().replace("body red", "all that stood there is put another way"));
-		expect([it.box()?.value, it.box()?.selectionStart]).toEqual(["all that stood there is put another way", 0]);
-		await it.type("!");
-		expect(it.text()).toContain("> [!note] When\n> !all that stood there is put another way\n");
+		// Alone, with the line above it, and without the empty line between them.
+		for (const above of ["before\n\n", "Now this\n\n", "before\n"]) {
+			const it = await page(`before\n\n${C1}\n\nlast`);
+			await it.open(it.text().indexOf("red"));
+			await it.outside(it.text().replace("before\n\n", above).replace("body red", "all that stood there is put another way"));
+			expect([above, it.box()?.value, it.box()?.selectionStart]).toEqual([above, "all that stood there is put another way", "all that".length]);
+			await it.type("!");
+			expect(it.text()).toBe(`${above}> [!note] When\n> all that! stood there is put another way\n\nlast`);
+		}
 	});
 
 	test("where a row is deleted elsewhere what is typed next stands above the table, and not in another row", async () => {
