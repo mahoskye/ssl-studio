@@ -11197,7 +11197,7 @@ export const breaks: readonly Break[] = [
 		spec: "search-and-replace",
 		id: "REQ-01",
 		file: "src/view/panels/markdownBridge.ts",
-		find: "...(quiet ? { quiet } : {})",
+		find: "...(quiet ? { quiet } : {}), ",
 		replace: "",
 		test: "test/r6MarkdownInspector.test.ts",
 		name: "requestMarkdownInspector switches to info, increments seq, propagates focus, and invokes panel opener",
