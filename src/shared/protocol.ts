@@ -941,6 +941,8 @@ export interface BackendApi {
 	selftestNote(report: object): Promise<void>;
 	/** Copies text with the app's clipboard; false when the host has none (the UI falls back). */
 	clipboard(text: string): Promise<boolean>;
+	/** What was copied last, with a page's HTML when asked for it; null when the host may not read it (the UI asks the browser). */
+	clipboardHeld(withHtml: boolean): Promise<{ plain: string; html: string } | null>;
 	/** Names the app's own window as the page is named; nothing in the browser host, whose tab reads the page's. */
 	windowTitle(text: string): Promise<void>;
 }

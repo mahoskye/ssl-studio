@@ -125,6 +125,7 @@ function spawnWindow(target?: string | string[]) {
 				if (!Utils.moveToTrash(path)) throw new Error(`Could not move ${path} to the ${process.platform === "win32" ? "Recycle Bin" : "trash"}.`);
 			},
 			clipboard: (text) => Utils.clipboardWriteText(text),
+			clipboardText: () => Utils.clipboardReadText(),
 			files: systemFileClipboard(),
 			title: (text) => {
 				const from = performance.now();

@@ -360,6 +360,11 @@ export async function selftest() {
 		if (state.info?.selftestCycle && inApp && first) {
 			const there = await backend.filesToClipboard([first]);
 			report.fileClipboard = Boolean(there?.length === 1 && (await backend.filesOnClipboard())?.some((file) => file.path === there[0] && file.kind === "file"));
+			// A page that asks for the clipboard's text has it from the app, and no box of the system comes up in between.
+			report.clipboardText = await backend
+				.clipboard("DEMO-1\ttext")
+				.then(() => Promise.race([navigator.clipboard.readText(), new Promise((done) => setTimeout(() => done("no answer"), 5000))]))
+				.catch(String);
 		}
 		// The working documents are written too, so on the same copy, once it is a project.
 		if (state.info?.selftestCycle && docs && !(report.docsSetup as any)?.failed) report.work = await docs.selftestWork();
@@ -383,7 +388,7 @@ export async function selftest() {
 		(report.editorKeys === undefined || editorKeysOk(report.editorKeys as Record<string, unknown>)) &&
 		// On Windows: the browser's own keys did nothing, and Alt went to the menu bar and back.
 		(report.windowsKeys === undefined || Object.values(report.windowsKeys as Record<string, unknown>).every((each) => each === true)) &&
-		(!state.info?.selftestCycle || !inApp || report.fileClipboard === true) &&
+		(!state.info?.selftestCycle || !inApp || (report.fileClipboard === true && report.clipboardText === "DEMO-1\ttext")) &&
 		// In a Markdown document's Live editor, a key of the editor's list worked, a moved one moved, and bold was written.
 		(report.liveKeys === undefined || liveKeysOk(report.liveKeys as Record<string, unknown>)) &&
 		// A server that offers its views must answer with them.

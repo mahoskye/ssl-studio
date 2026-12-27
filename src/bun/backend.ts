@@ -203,6 +203,8 @@ export type Host = {
 	pick(kind: "folder" | "file", types?: string): Promise<string | null>;
 	trash(path: string): Promise<void>;
 	clipboard?(text: string): void;
+	/** The text on the system's clipboard, null when there is none on it. Absent in the browser host. */
+	clipboardText?(): string | null;
 	/** The files on the system's clipboard. Absent in the browser host, whose pages are given no way to it. */
 	files?: FileClipboard;
 	/** Names the window as the page does: what the title bar, the taskbar and Alt+Tab show. Absent in the browser host. */
@@ -3257,6 +3259,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			host.clipboard(text);
 			return true;
 		},
+		clipboardHeld: async (withHtml) => (host.clipboardText ? { plain: host.clipboardText() ?? "", html: withHtml ? ((await host.files?.html()) ?? "") : "" } : null),
 		windowTitle: async (text) => host.title?.(text),
 		selftestNote: async (report) => {
 			const path = process.env.SSL_STUDIO_SELFTEST;
