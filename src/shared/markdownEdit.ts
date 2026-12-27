@@ -109,11 +109,76 @@ function withoutMarker(text: string, a: number, b: number, marker: string): Text
 	return null;
 }
 
+/** Where the words with `marker` around them begin and end in a text, the marks included. What is escaped or code has none. */
+function markedSpans(text: string, marker: string): [number, number][] {
+	const m = marker.length;
+	const shown = text.replace(marker === "`" ? /\\[^]/g : /\\[^]|(`+)(?!`)[^]*?[^`]\1(?!`)/g, (all) => "\uE000".repeat(all.length));
+	const spans: [number, number][] = [];
+	let open = -1;
+	for (const { 0: { length }, index } of shown.matchAll(marker[0] === "*" ? /\*+/g : marker[0] === "`" ? /`+/g : marker[0] === "~" ? /~+/g : /=+/g)) {
+		// Three stars are both, the bold ones outside. Four are the end of one and the beginning of the next.
+		const both = marker[0] === "*" && length === 3;
+		if (length !== m && !both && !(marker === "**" && length === 4)) continue;
+		if (open >= 0 && /\S/.test(shown[index - 1] ?? " ")) {
+			spans.push([open, index + (both ? (m === 1 ? 1 : 3) : m)]);
+			open = length === 4 ? index + 2 : -1;
+		} else if (open < 0 && length < 4 && /\S/.test(shown[index + length] ?? " ")) open = index + (both && m === 1 ? 2 : 0);
+	}
+	return spans;
+}
+
+/**
+ * Puts `marker` around all the words between two places when some of them have it already, or takes it from them when all
+ * have it: as a word processor does. Put around them as they were, they had marks within marks, and the next time more.
+ * Words right beside them that have it are under one pair with them then. Null where none of all these has it.
+ */
+function remarked(text: string, a: number, b: number, marker: string, put?: boolean): (TextEditResult & { had: boolean }) | null {
+	const m = marker.length;
+	const from = text.lastIndexOf("\n", a - 1) + 1;
+	const to = text.indexOf("\n", b) < 0 ? text.length : text.indexOf("\n", b);
+	// Up to the next words on both sides.
+	const [near, far] = [a - /[ \t]*$/.exec(text.slice(from, a))![0].length, b + /^[ \t]*/.exec(text.slice(b, to))![0].length];
+	const spans = markedSpans(text.slice(from, to), marker).map(([start, end]) => [start + from, end + from] as const).filter(([start, end]) => start <= far && end >= near);
+	if (!spans.length) return null;
+	const [first, last] = [Math.min(a, spans[0]![0]), Math.max(b, spans.at(-1)![1])];
+	const letters: { at: number; on: boolean; chosen: boolean }[] = [];
+	for (let at = first; at < last; at++) {
+		const span = spans.find(([start, end]) => start <= at && at < end);
+		if (!span || (at >= span[0] + m && at < span[1] - m)) letters.push({ at, on: Boolean(span), chosen: at >= a && at < b });
+	}
+	const had = letters.every(({ at, on, chosen }) => on || !chosen || !/\S/.test(text[at]!));
+	const on = put ?? !had;
+	for (const letter of letters) if (letter.chosen) letter.on = on;
+	// The blanks between two words that have it now do too, so that one pair is enough.
+	for (let i = 0, before = -1; on && i < letters.length; i++) {
+		if (!/\S/.test(text[letters[i]!.at]!)) continue;
+		if (before >= 0 && letters[before]!.on && letters[i]!.on) for (let blank = before + 1; blank < i; blank++) letters[blank]!.on = true;
+		before = i;
+	}
+	let [insert, selFrom, selTo] = ["", -1, -1];
+	for (let i = 0; i < letters.length; ) {
+		let end = i;
+		while (end < letters.length && letters[end]!.on === letters[i]!.on) end++;
+		// The marks stand at the words themselves: beside a blank they are none.
+		const words = letters.slice(i, end).flatMap(({ at }, nth) => (/\S/.test(text[at]!) ? [i + nth] : []));
+		for (; i < end; i++) {
+			const { at, on, chosen } = letters[i]!;
+			if (on && i === words[0]) insert += marker;
+			if (chosen && selFrom < 0) selFrom = first + insert.length;
+			insert += text[at];
+			if (chosen) selTo = first + insert.length;
+			if (on && i === words.at(-1)) insert += marker;
+		}
+	}
+	return selFrom < 0 ? null : { changeFrom: first, changeTo: last, insert, selFrom, selTo, had };
+}
+
 /**
  * Toggles an inline Markdown marker (`**`, `*`, `~~`, `` ` ``, `==`) around the
  * selection, matching Obsidian's behavior:
  * - If the selection (or the characters immediately flanking it) is already wrapped
  *   in `marker`, removes the markers and keeps the inner text selected.
+ * - If some of the words have them already, all of them get one pair, and lose it the next time.
  * - If the selection is empty and the cursor sits inside a word, toggles wrapping
  *   around that word.
  * - If the selection is empty on whitespace/punctuation, inserts `marker + marker`
@@ -133,18 +198,21 @@ export function toggleInlineWrap(text: string, from: number, to: number, marker:
 	if (runs.length === 1 && !text.slice(a, b).trimEnd().includes("\n")) {
 		// Behind the sign of an item, a quote or a heading, and before the end of the line.
 		const [start, end] = runs[0]!;
-		return withoutMarker(text, start, end, marker) ?? { changeFrom: start, changeTo: end, insert: `${marker}${text.slice(start, end)}${marker}`, selFrom: start + m, selTo: end + m };
+		const has = withoutMarker(text, start, end, marker) ?? remarked(text, start, end, marker);
+		return has ?? { changeFrom: start, changeTo: end, insert: `${marker}${text.slice(start, end)}${marker}`, selFrom: start + m, selTo: end + m };
 	}
 	if (runs.length) {
-		const marked = runs.map(([start, end]) => withoutMarker(text, start, end, marker));
-		const off = marked.every(Boolean);
+		const some = runs.map(([start, end]) => remarked(text, start, end, marker));
+		const off = runs.every(([start, end], i) => withoutMarker(text, start, end, marker) ?? some[i]?.had);
+		const marked = runs.map(([start, end], i) => withoutMarker(text, start, end, marker) ?? (some[i] && remarked(text, start, end, marker, !off)));
 		let [out, at, begin] = ["", -1, a];
 		for (const [i, [start, end]] of runs.entries()) {
 			const has = marked[i];
+			const whole = has && !("had" in has);
 			const [first, last] = has ? [has.changeFrom, has.changeTo] : [start, end];
 			if (at < 0) begin = Math.min(a, first);
 			out += text.slice(at < 0 ? begin : at, first);
-			out += has ? (off ? has.insert : text.slice(first, last)) : `${marker}${text.slice(start, end)}${marker}`;
+			out += has ? (off || !whole ? has.insert : text.slice(first, last)) : `${marker}${text.slice(start, end)}${marker}`;
 			at = last;
 		}
 		const done = Math.max(b, at);
@@ -187,6 +255,8 @@ export function toggleInlineWrap(text: string, from: number, to: number, marker:
 				const pos = Math.max(ws - m, a - m);
 				return { changeFrom: ws - m, changeTo: we + m, insert: word, selFrom: pos, selTo: pos };
 			}
+			const has = remarked(text, ws, we, marker);
+			if (has) return { ...has, selFrom: has.selFrom + a - ws, selTo: has.selFrom + a - ws };
 			const word = text.slice(ws, we);
 			return { changeFrom: ws, changeTo: we, insert: `${marker}${word}${marker}`, selFrom: a + m, selTo: a + m };
 		}

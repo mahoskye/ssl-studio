@@ -1573,6 +1573,8 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			if (e.key === "Escape") {
 				e.preventDefault();
 				e.stopPropagation();
+				// The keyboard stays in the table, in the first of them: on the table itself no key did anything.
+				if (!ctrl.readMode) return openMarked("first", { atEnd: true });
 				ctrl.selectedRange = null;
 				applyRangeClasses();
 			}

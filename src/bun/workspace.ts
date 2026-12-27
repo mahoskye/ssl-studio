@@ -430,15 +430,28 @@ const IMAGE_MAX_BYTES = 20 * 1024 * 1024;
  */
 export const READ_MAX_BYTES = 20 * 1024 * 1024;
 
-/** Paths (normalized via fileKey) this process wrote recently; shared across roots so nested watchers suppress self-writes. */
-const sharedOwnWrites = new Map<string, number>();
+/** What of this process's own writes the watchers do not tell of, in milliseconds after them. */
+const OWN_WRITE_QUIET_MS = 1500;
+/** Paths (normalized via fileKey) this process wrote recently, and what stood there then; shared across roots so nested watchers suppress self-writes. */
+const sharedOwnWrites = new Map<string, { at: number; left: string }>();
 
+/** What tells the file at a path from what else may come to stand there. */
+function standsAt(full: string): string {
+	try {
+		const now = statSync(full);
+		return now.isDirectory() ? "folder" : `${now.ino} ${now.size} ${now.mtimeMs}`;
+	} catch {
+		return "";
+	}
+}
+
+/** Called before this process writes a file, and once more when it has. */
 export function markProcessOwnWrite(full: string) {
 	const now = Date.now();
-	for (const [k, ts] of sharedOwnWrites) {
-		if (now - ts > OWN_WRITE_TTL_MS) sharedOwnWrites.delete(k);
+	for (const [k, { at }] of sharedOwnWrites) {
+		if (now - at > OWN_WRITE_TTL_MS) sharedOwnWrites.delete(k);
 	}
-	sharedOwnWrites.set(fileKey(full), now);
+	sharedOwnWrites.set(fileKey(full), { at: now, left: standsAt(full) });
 }
 
 /**
@@ -518,12 +531,15 @@ export class WorkspaceFiles {
 	private gitTimer?: ReturnType<typeof setTimeout>;
 	private watchTimer?: ReturnType<typeof setTimeout>;
 	private watchPending = new Set<string>();
+	private askedAgain = new Map<string, ReturnType<typeof setTimeout>>();
 	/** How long work on a folder waits for the saves inside it to stop coming, in milliseconds. */
 	static quietMs = 10_000;
 	/** Safety time budget (ms) for `search()` across workspace files. */
 	static searchTimeoutMs = SEARCH_TIMEOUT_MS;
 	/** Coalesce window (ms) for deduplicating burst OS watcher events per path. */
 	static watchCoalesceMs = 30;
+	/** How long after an event for a file that was just saved it is looked at once more, in milliseconds. */
+	static askAgainMs = 200;
 	/** How a folder is moved: the system's rename, once. Here so that a test can make it fail as Windows does. */
 	static moveFolder: (from: string, to: string) => void = renameSync;
 
@@ -1405,6 +1421,25 @@ export class WorkspaceFiles {
 			this.gitTimer = setTimeout(() => onGit?.(), 100);
 		};
 		if (onGit) this.watchGitOutside(gitSoon);
+		/**
+		 * Whether this process wrote the file only just now. What stands there by then may be somebody else's already: a
+		 * formatter's, say, that runs on what is saved. In the middle of a save that cannot be told, so it is asked again.
+		 */
+		const ownJustNow = (path: string): boolean => {
+			const key = fileKey(path);
+			const own = sharedOwnWrites.get(key);
+			if (!own || Date.now() - own.at >= OWN_WRITE_QUIET_MS) return false;
+			if (own.left === standsAt(path)) return true;
+			clearTimeout(this.askedAgain.get(key));
+			this.askedAgain.set(
+				key,
+				setTimeout(() => {
+					this.askedAgain.delete(key);
+					if (sharedOwnWrites.get(key)?.left !== standsAt(path)) onChange(path);
+				}, WorkspaceFiles.askAgainMs),
+			);
+			return true;
+		};
 		try {
 			const watcher = watch(this.root, { recursive: true }, (event, name) => {
 				if (this.watcher !== watcher) return;
@@ -1413,8 +1448,7 @@ export class WorkspaceFiles {
 				if (onGit && isGitState(rel)) return gitSoon();
 				if (shouldIgnoreWatchEvent(event, rel)) return;
 				const path = join(this.root, rel);
-				const own = sharedOwnWrites.get(fileKey(path));
-				if (own && Date.now() - own < 1500) return;
+				if (ownJustNow(path)) return;
 				const delay = WorkspaceFiles.watchCoalesceMs;
 				if (delay <= 0) {
 					onChange(path);
@@ -1432,9 +1466,7 @@ export class WorkspaceFiles {
 					this.watchPending.clear();
 					for (const changedPath of batch) {
 						if (this.watcher !== watcher) return;
-						const recentOwn = sharedOwnWrites.get(fileKey(changedPath));
-						if (recentOwn && Date.now() - recentOwn < 1500) continue;
-						onChange(changedPath);
+						if (!ownJustNow(changedPath)) onChange(changedPath);
 					}
 				}, delay);
 			});
@@ -1470,6 +1502,8 @@ export class WorkspaceFiles {
 			this.watchTimer = undefined;
 		}
 		this.watchPending.clear();
+		for (const timer of this.askedAgain.values()) clearTimeout(timer);
+		this.askedAgain.clear();
 		this.watcher?.close();
 		this.watcher = undefined;
 	}

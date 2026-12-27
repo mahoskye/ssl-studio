@@ -262,9 +262,10 @@ export const cmSearchTop: Extension = [
 	search({ top: true, literal: true, createPanel: cmFindPanel }),
 	findEndsInTheCell,
 	boxesFollowed,
+	// The filters run from the last one up: what is left of a change once its words have their room is what is judged.
+	boxNotNibbled,
 	apartFromTheBox,
 	writesBeside,
-	boxNotNibbled,
 	boxesWhole,
 	staysAsText,
 	// The box of a table's cell, or of a callout, keeps every key to itself. A find ends in a cell, and the next one

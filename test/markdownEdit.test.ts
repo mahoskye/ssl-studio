@@ -101,6 +101,48 @@ describe("bold and its like over more than one run of words", () => {
 		for (const line of ["- item", "word\n", "## item"]) expect(twice(line)).toEqual([line.replace(/item|word/, "**$&**"), line, line.trim().replace(/^\W+/, "")]);
 		expect(twice("```\nx y\n```", 4, 7)[0]).toBe("```\n**x y**\n```");
 	});
+
+	test("words of which some have the marks get one pair around all of them, and words within a pair lose it, as in a word processor", () => {
+		const on = (text: string, words: string, marker = "**") => twice(text, text.indexOf(words), text.indexOf(words) + words.length, marker).slice(0, 2);
+		expect(on("foo **bar** baz", "foo **bar** baz")).toEqual(["**foo bar baz**", "foo bar baz"]);
+		expect(on("**foo bar baz**", "bar")).toEqual(["**foo** bar **baz**", "**foo bar baz**"]);
+		expect(on("foo **bar** baz", "bar** baz")).toEqual(["foo **bar baz**", "foo bar baz"]);
+		expect(on("- one **two**\n- three", "one **two**\n- three")).toEqual(["- **one two**\n- **three**", "- one two\n- three"]);
+		// Bold and italic are apart, and what is code or escaped is no mark.
+		expect([on("a ***b*** c", "a ***b*** c")[0], on("a ***b*** c", "a ***b*** c", "*")[0]]).toEqual(["**a *b* c**", "*a **b** c*"]);
+		expect([on("a `**x**` b", "a `**x**` b")[0], on("a \\*\\*x b", "a \\*\\*x b")[0], on("a `x` b", "a `x` b", "`")[0]]).toEqual(["**a `**x**` b**", "**a \\*\\*x b**", "`a x b`"]);
+		// With the cursor in a word.
+		const at = "**foo bar**".indexOf("ar");
+		expect(apply("**foo bar**", toggleInlineWrap("**foo bar**", at, at, "**"))).toEqual({ text: "**foo** bar", sel: [9, 9] });
+		// Every choice in every small text: the letters that are bold are those that were, but for the chosen ones.
+		const bold = (text: string) => {
+			let [now, out] = [false, ""];
+			for (let i = 0; i < text.length; i++) {
+				if (text.startsWith("**", i)) (now = !now), i++;
+				else out += now ? text[i]!.toUpperCase() : text[i];
+			}
+			return now ? null : out;
+		};
+		const parts = ["ab", "c", " ", "**de**", "**f g**"];
+		let tried = 0;
+		for (const text of new Set(parts.flatMap((a) => parts.flatMap((b) => parts.flatMap((c) => parts.map((d) => a + b + c + d)))))) {
+			if (text.includes("****")) continue;
+			const was = bold(text)!;
+			const places = [...text, ""].flatMap((_, i) => (text[i] === "*" && text[i - 1] === "*" ? [] : [i]));
+			for (const from of places)
+				for (const to of places) {
+					if (to <= from || !/\w/.test(text.slice(from, to))) continue;
+					const [a, b] = [from, to].map((at) => text.slice(0, at).replaceAll("**", "").length) as [number, number];
+					const chosen = was.slice(a, b);
+					const all = !/[a-z]/.test(chosen);
+					const should = (bold: boolean) => was.slice(0, a) + (bold ? chosen.toUpperCase() : chosen.toLowerCase()) + was.slice(b);
+					const [once, again] = twice(text, from, to) as [string, string, string];
+					if (bold(once) !== should(!all) || bold(again) !== should(all)) expect([text, from, to, once, again]).toEqual([]);
+					tried++;
+				}
+		}
+		expect(tried).toBeGreaterThan(5000);
+	});
 });
 
 describe("Obsidian checkbox cycling (Ctrl+L)", () => {

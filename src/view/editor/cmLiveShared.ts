@@ -1,7 +1,7 @@
 // Shared CodeMirror 6 facets, effects, inline HTML renderer, widget focus helper,
 // and inline-formatting helpers used across cmLivePlugin.ts, cmLiveTable.ts,
 // cmLiveCallout.ts, cmKeymap.ts, and MarkdownLiveEditor.tsx.
-import { keptDrawnField } from "./cmBoxState";
+import { keptDrawnField, roomMade } from "./cmBoxState";
 import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
 import { Annotation, Facet, StateEffect, StateField, type EditorState, type Text, type Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
@@ -374,6 +374,9 @@ export function undoChangeOf(tr: Transaction): UndoChange {
 	const changed: UndoChange[] = [];
 	let typed: Text | null = null;
 	const kind = tr.isUserEvent("input.type") ? "type" : tr.isUserEvent("delete.backward") ? "del" : "other";
+	// The first letter beside a table has empty lines around it. The next one goes on behind it, not behind them.
+	const { main } = tr.startState.selection;
+	if (kind === "type" && tr.annotation(roomMade)) return { kind, from: main.from, to: main.to, at: tr.newSelection.main.head };
 	let same = true;
 	tr.changes.iterChanges((from, to, _from, at, inserted) => {
 		same &&= !changed.length || inserted.eq(typed!);

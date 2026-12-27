@@ -265,6 +265,28 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 		}
 	});
 
+	test("what somebody else writes right after a save is told of, and the save itself is not", async () => {
+		const root = fresh("b5-after-save");
+		const ws = new WorkspaceFiles(root);
+		const seen: string[] = [];
+		const file = join(root, "Saved.md");
+		writeFileSync(file, "one\n");
+		ws.watch((p) => seen.push(p));
+		try {
+			await Bun.sleep(80);
+			await ws.write(file, "one\ntwo\n");
+			await Bun.sleep(WorkspaceFiles.askAgainMs + 150);
+			expect(seen).toEqual([]);
+			// A formatter that runs on what is saved, or a teammate's sync, is not waited for: this is a moment later.
+			writeFileSync(file, "ONE\ntwo\n");
+			const deadline = Date.now() + 1000;
+			while (!seen.length && Date.now() < deadline) await Bun.sleep(20);
+			expect(seen).toEqual([file]);
+		} finally {
+			ws.close();
+		}
+	});
+
 	test("close() clears pending coalesced events and guards against post-close callbacks", async () => {
 		const root = fresh("b5-close");
 		const ws = new WorkspaceFiles(root);

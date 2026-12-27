@@ -256,6 +256,15 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-26` | A step put between | 1, 2, 2 | Enter in a numbered list numbers the items below again, in both views and in a callout. |
 | `2026-12-26` | Click, long callout | Page at its end | The line that was clicked stays under the pointer as the callout becomes text. |
 | `2026-12-26` | Click by a table | Letters went nowhere | In the empty part beside a table's cells it opens the nearest one, at its end. |
+| `2026-12-26` | Some words bold | Marks within marks | Ctrl+B over them gives one pair around all, and takes it away the next time. |
+| `2026-12-26` | A command by a table | Wrote into it | Beside a table or a callout only words are put in, as a paragraph of their own. |
+| `2026-12-26` | Undo from a cell | Keyboard stayed | The keyboard goes to what was undone, also out of a cell or a callout elsewhere. |
+| `2026-12-26` | Composing by a table | First letter left | A word composed right behind a table or before it is written whole. |
+| `2026-12-26` | One table, no more | Letters lost | In a document that is one table, letters go before or behind it. |
+| `2026-12-26` | Escape with marks | Dead keyboard | Escape with cells marked leaves the keyboard in the first of them. |
+| `2026-12-26` | Others write | Cursors lost | Each cursor stays with its word, and what is chosen stays chosen. |
+| `2026-12-26` | Item 9, then 10 | Items fell out | What stands under an item goes in as far as its new number needs. |
+| `2026-12-26` | Enter, then undo | A line too far | Undo puts the cursor where it was before the change, also right above a callout. |
 | `2026-12-26` | Escape in a quote | Broke the quote | The cursor comes behind the marks of the next line, of a list and a task too. |
 
 ---

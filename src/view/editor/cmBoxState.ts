@@ -28,6 +28,8 @@ export const inTheBoxField = StateField.define<boolean>({
 });
 /** On what a drawn table or callout writes itself, from its cells and boxes. */
 export const byTheBox = Annotation.define<boolean>();
+/** On words beside a drawn table or callout that were given empty lines around them. */
+export const roomMade = Annotation.define<boolean>();
 /** Says that a drawn block was taken away here, with the keyboard in it. */
 export const blockGone = StateEffect.define<number>();
 /** The place where that was, until something is written or the cursor is moved. */

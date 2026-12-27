@@ -143,12 +143,34 @@ type TextChange = { start: number; endPrev: number; insert: string };
  */
 export function cursorAfter(at: number, changes: readonly TextChange[], text: string): number {
 	const over = changes.find(({ start, endPrev }) => start < at && at <= endPrev);
-	const inWord = over ? placeInWord(text.slice(over.start, over.endPrev), over.insert, at - over.start) : null;
-	if (over && inWord !== null) return placeAfter(over.start, changes) + inWord;
+	// A change is told by the letters that differ, and may end within the cursor's word: it is looked for whole.
+	const begin = (at: number) => at - /[\p{L}\p{N}_]*$/u.exec(text.slice(0, at))![0].length;
+	const end = (at: number) => at + /^[\p{L}\p{N}_]*/u.exec(text.slice(at))![0].length;
+	const [begins, ends] = [begin(at), end(at)];
+	const nth = over ? changes.indexOf(over) : changes.findIndex(({ start, endPrev }) => (start < ends && endPrev > begins) || (start < at && endPrev >= begins));
+	if (nth >= 0) {
+		const { start, endPrev, insert } = changes[nth]!;
+		const from = Math.max(changes[nth - 1]?.endPrev ?? 0, begin(Math.min(start, begins)));
+		const to = Math.min(changes[nth + 1]?.start ?? text.length, end(Math.max(endPrev, ends)));
+		const inWord = placeInWord(text.slice(from, to), text.slice(from, start) + insert + text.slice(endPrev, to), at - from);
+		if (inWord !== null) return placeAfter(from, changes) + inWord;
+	}
 	const place = placeAfter(at, changes);
 	if (!over || at === over.endPrev) return place;
 	const [came, rest] = [over.insert.slice(0, at - over.start), over.insert.slice(at - over.start) + text.slice(over.endPrev)];
 	return /[\p{L}\p{N}_]$/u.test(came) ? place + /^[\p{L}\p{N}_]*/u.exec(rest)![0].length : place;
+}
+
+/** All the cursors of an editor, and what each has chosen, after somebody else's changes to its text. What comes in right before what is chosen is not chosen. */
+export function cursorsAfter(ranges: readonly { anchor: number; head: number }[], changes: readonly TextChange[], text: string): { anchor: number; head: number }[] {
+	return ranges.map((range) => {
+		const [anchor, head] = [range.anchor, range.head].map((at) => cursorAfter(at, changes, text)) as [number, number];
+		if (range.anchor === range.head) return { anchor, head };
+		const [front, back] = [Math.min(range.anchor, range.head), Math.max(anchor, head)];
+		const before = changes.find(({ start, endPrev }) => start === front && endPrev === front)?.insert.length ?? 0;
+		const first = Math.min(back, Math.min(anchor, head) + before);
+		return range.anchor < range.head ? { anchor: first, head: back } : { anchor: back, head: first };
+	});
 }
 
 /** Where a place in the text is after changes to it: with the text it stands in. In what was replaced it keeps its number as far as the new text goes. */

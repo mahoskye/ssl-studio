@@ -43,6 +43,9 @@ const ITEM = /^((?:[ \t]*>)*[ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)(\[[ xX]\](?:[ \t]
 /** A rule drawn across the page reads like an item whose words are more of its sign: "- - -", "* * *". */
 const RULE = /^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 
+/** A list's number, written as another of its numbers is: after "01" comes "02". */
+export const numberAs = (like: string, number: number): string => String(number).padStart(like.startsWith("0") ? like.length : 0, "0");
+
 /**
  * What Enter does on a line of a list, with the cursor `cursor` characters
  * into it, as a notebook does it:
@@ -64,7 +67,7 @@ export function listEnter(line: string, cursor: number): { start: string } | { k
 	if (cursor < whole.length) return null;
 	if (!line.slice(whole.length).trim()) return { keep: /^(?:[ \t]*>[ \t]?)*/.exec(lead)![0].length };
 	const number = /^(\d+)([.)])$/.exec(sign);
-	const next = number ? `${Number(number[1]) + 1}${number[2]}` : sign;
+	const next = number ? `${numberAs(number[1]!, Number(number[1]) + 1)}${number[2]}` : sign;
 	return { start: `${lead}${next}${gap}${box ? `[ ]${box.slice(3)}` : ""}` };
 }
 
@@ -103,8 +106,10 @@ export const behindMarks = (line: string): number =>
 /** Where the place `at` of the text `was` is in `now` when the word it is in, or right behind, is there once in both. */
 export function placeInWord(was: string, now: string, at: number): number | null {
 	const word = `${/[\p{L}\p{N}_]*$/u.exec(was.slice(0, at))![0]}${/^[\p{L}\p{N}_]*/u.exec(was.slice(at))![0]}`;
-	const once = (text: string) => word.length > 1 && text.split(word).length === 2;
-	return once(was) && once(now) ? now.indexOf(word) + at - was.indexOf(word) : null;
+	if (word.length < 2) return null;
+	// The word itself, and not the end of a longer one.
+	const [there, here] = [was, now].map((text) => [...text.matchAll(new RegExp(`(?<![\\p{L}\\p{N}_])${word}(?![\\p{L}\\p{N}_])`, "gu"))]);
+	return there!.length === 1 && here!.length === 1 ? here![0]!.index + at - there![0]!.index : null;
 }
 
 /** Where the place `at` of the text `was` is in `now`, by what both begin and end with. In what was changed, in the word it was in where that is there once, or else its end. */

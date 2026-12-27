@@ -966,6 +966,7 @@ export class WorkspaceCollection {
 				});
 				markProcessOwnWrite(filePath);
 				await atomicWrite(filePath, text, "shared", "and save workspace settings again");
+				markProcessOwnWrite(filePath);
 			});
 		});
 	}
@@ -1016,6 +1017,7 @@ export class WorkspaceCollection {
 					});
 					markProcessOwnWrite(resolvedFile);
 					await atomicWrite(resolvedFile, text, "shared", "and save the workspace again");
+					markProcessOwnWrite(resolvedFile);
 					// Run caller's async pre-commit work (recent list, debug/thread SQLite migrations)
 					// BEFORE flipping `this._workspaceFile` so concurrent reads against the old workspace key
 					// never observe premature `[]` / `null` before `workspaceChanged` emits (C3-P9-01).
@@ -1065,6 +1067,7 @@ export class WorkspaceCollection {
 			});
 			markProcessOwnWrite(filePath);
 			await atomicWrite(filePath, text, "shared", "and update the workspace again");
+			markProcessOwnWrite(filePath);
 		});
 	}
 }

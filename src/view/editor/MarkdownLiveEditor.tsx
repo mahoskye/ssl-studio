@@ -35,7 +35,7 @@ import { noteCursor } from "../navigation";
 import {
 	activeMarkdownTab,
 	computeMinimalTextChange,
-	cursorAfter,
+	cursorsAfter,
 	placeAfter,
 	textChanges,
 	formatCompactHeaderMeta,
@@ -328,7 +328,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	const modeCompartment = new Compartment();
 	let syncingFromCm = false;
 	let syncingFromModel = false;
-	let applyingHistory = false;
+	let applyingHistory: "undo" | "redo" | null = null;
 	let refreshSeq = 0;
 	let lastTopLine = 1;
 	let scrollSyncRaf = 0;
@@ -1624,11 +1624,11 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 									if (isRead()) return false;
 									resetSyncCoalesce();
 									const before = model.getValue();
-									applyingHistory = true;
+									applyingHistory = "undo";
 									try {
 										model.undo();
 									} finally {
-										applyingHistory = false;
+										applyingHistory = null;
 									}
 									return model.getValue() !== before;
 								},
@@ -1636,11 +1636,11 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 									if (isRead()) return false;
 									resetSyncCoalesce();
 									const before = model.getValue();
-									applyingHistory = true;
+									applyingHistory = "redo";
 									try {
 										model.redo();
 									} finally {
-										applyingHistory = false;
+										applyingHistory = null;
 									}
 									return model.getValue() !== before;
 								},
@@ -1765,6 +1765,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				EditorView.updateListener.of((update) => {
 					for (const tr of update.transactions) {
 						if (tr.docChanged) pushTransactionToModel(tr);
+						else if (tr.annotation(alongWithTheBox)) cursors?.along(tr.newSelection);
 					}
 					if (update.selectionSet) bumpLiveSelection();
 					if (update.docChanged || (update.selectionSet && update.state.selection.main.empty)) {
@@ -1873,12 +1874,13 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			if (!last) return;
 			syncingFromModel = true;
 			try {
-				const main = cmView.state.selection.main;
-				// The cursor stays with the text it stands in, not at its number: a shorter status above moved it into the title.
+				const { ranges, mainIndex } = cmView.state.selection;
+				// Each cursor stays with the text it stands in, not at its number: a shorter status above moved it into the title.
+				const stay = () => EditorSelection.create(cursorsAfter(ranges, changes, cur).map(({ anchor, head }) => EditorSelection.range(anchor, head)), mainIndex);
 				cmView.dispatch({
 					changes: changes.map(({ start, endPrev, insert }) => ({ from: start, to: endPrev, insert })),
-					selection: applyingHistory ? cursors!.now() ?? EditorSelection.cursor(placeAfter(last.start, changes) + last.insert.length) : EditorSelection.range(cursorAfter(main.anchor, changes, cur), cursorAfter(main.head, changes, cur)),
-					scrollIntoView: applyingHistory,
+					selection: applyingHistory ? cursors!.now(applyingHistory) ?? EditorSelection.cursor(placeAfter(last.start, changes) + last.insert.length) : stay(),
+					scrollIntoView: Boolean(applyingHistory),
 					annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false), (applyingHistory ? byUndo : fromOutside).of(true)],
 				});
 			} finally {

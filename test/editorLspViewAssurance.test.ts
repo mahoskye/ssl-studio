@@ -183,7 +183,10 @@ function createFakeEditor(initialOptions: Record<string, any> = {}) {
 	const actions: any[] = [];
 	const layoutListeners = new Set<(l: { width: number; height: number }) => void>();
 	const contentListeners = new Set<(e: any) => void>();
+	const heard: [string, (e: any) => void][] = [];
 	const ed: any = {
+		/** Tells those who listen that the editor took up another file, or moved its cursor. */
+		_tell: (what: string, e?: any) => heard.forEach(([name, hear]) => name === what && hear(e)),
 		_opts: opts,
 		_optionUpdates: optionUpdates,
 		_actions: actions,
@@ -222,11 +225,11 @@ function createFakeEditor(initialOptions: Record<string, any> = {}) {
 			contentListeners.add(cb);
 			return { dispose: () => void contentListeners.delete(cb) };
 		},
-		onDidChangeModel: () => ({ dispose() {} }),
+		onDidChangeModel: (hear: (e: any) => void) => (heard.push(["onDidChangeModel", hear]), { dispose() {} }),
 		onDidBlurEditorText: () => ({ dispose() {} }),
 		onDidChangeModelLanguage: () => ({ dispose() {} }),
 		onDidChangeModelDecorations: () => ({ dispose() {} }),
-		onDidChangeCursorPosition: () => ({ dispose() {} }),
+		onDidChangeCursorPosition: (hear: (e: any) => void) => (heard.push(["onDidChangeCursorPosition", hear]), { dispose() {} }),
 		onDidType: () => ({ dispose() {} }),
 		onDidChangeCursorSelection: () => ({ dispose() {} }),
 		onMouseDown: () => ({ dispose() {} }),
@@ -1145,6 +1148,30 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 			dispose();
 			setState((s) => { s.activeGroup = was; });
 			flush();
+		}
+	});
+
+	test("[REQ-22] while a document is shown in its own view, the code editor behind it says nothing of where the cursor is", async () => {
+		rpcHandler = (method) => (method === "read" ? { text: "a\nb\n", mtime: 1, encoding: "utf-8" } : method === "settings" ? mockSettingsReply() : null);
+		let dispose = () => {};
+		const cursor = () => (flush(), { ...snapshot(state).cursor });
+		try {
+			for (const [path, says] of [["/ws/Said.md", { line: 21, column: 38 }], ["/ws/Said.ssl", { line: 2, column: 1 }]] as const) {
+				await openFile(path, { keep: true });
+				createRoot((d) => ((dispose = d), EditorGroup({ index: 0 })));
+				flush();
+				const editor = createdEditors.at(-1)!;
+				for (const [what, told] of [["onDidChangeModel", undefined], ["onDidChangeCursorPosition", { position: { lineNumber: 2, column: 1 }, source: "model" }]] as const) {
+					setState((s) => { s.activeGroup = 0; s.cursor = { line: 21, column: 38 }; });
+					flush();
+					editor._setPosition(2, 1);
+					editor._tell(what, told);
+					expect([path, what, cursor()]).toEqual([path, what, says]);
+				}
+				dispose();
+			}
+		} finally {
+			dispose();
 		}
 	});
 

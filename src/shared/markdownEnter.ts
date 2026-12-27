@@ -5,7 +5,7 @@ import { fenced } from "./catalog";
 import { withoutItemMark } from "./codeTokens";
 import { codeLineInQuote, findMarkdownCodeFences } from "./fencedFormat";
 import { blockquoteEnter, type TextChange, type TextEditResult } from "./markdownEdit";
-import { listEnter } from "./markdownText";
+import { listEnter, numberAs } from "./markdownText";
 
 /** The edit for Enter at `at`. `null` where it is no more than the end of a line. */
 export function markdownEnter(text: string, at: number, eol = "\n"): TextEditResult | null {
@@ -95,11 +95,12 @@ export function numbersBelow(text: string, ats: readonly number[]): { changes: T
 			}
 			const number = Number(next[2]);
 			if (next[3] !== sign || number !== before + 1) break;
-			const now = String(number + shift);
-			[before, blank, under, wider, inward] = [number, false, next[0].length - lead.length, now.length - next[2]!.length, null];
+			const now = numberAs(next[2]!, number + shift);
 			seen.add(i);
 			if (shift) changes.push({ from: from + lead.length, to: from + lead.length + next[2]!.length, insert: now });
 			for (const { at, ends } of here(i)) more.set(at, shift), (shift += ends ? -1 : 1);
+			// What stands under the item is under the one that comes in behind it, then.
+			[before, blank, under, wider, inward] = [number, false, next[0].length - lead.length, numberAs(next[2]!, number + shift).length - next[2]!.length, null];
 		}
 	}
 	return { changes, more };
@@ -116,7 +117,7 @@ export function markdownEnters(text: string, ats: readonly number[], eol = "\n")
 	for (const [at, shift] of more) {
 		const [edit, item] = [edits.get(at), NUMBERED.exec(edits.get(at)?.insert.slice(eol.length) ?? "")];
 		if (!edit || !item || !shift) continue;
-		const number = String(Number(item[2]) + shift);
+		const number = numberAs(item[2]!, Number(item[2]) + shift);
 		const longer = number.length - item[2]!.length;
 		edits.set(at, { ...edit, insert: `${eol}${item[1]}${number}${edit.insert.slice(eol.length + item[1]!.length + item[2]!.length)}`, selFrom: edit.selFrom + longer, selTo: edit.selTo + longer });
 	}

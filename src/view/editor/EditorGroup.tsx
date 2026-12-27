@@ -625,7 +625,8 @@ export function EditorGroup(props: { index: number }) {
 			lastSourceTopLine = editor.getVisibleRanges()[0]?.startLineNumber ?? 1;
 			// A file taken up with the cursor where the editor already had it moves no cursor: without this the status bar
 			// would go on saying the last file's line.
-			const at = editor.getPosition();
+			// Not while the document's own view is what is shown: that one says where its cursor is.
+			const at = untrack(showLive) ? null : editor.getPosition();
 			if (at && state.activeGroup === props.index)
 				setState((s) => {
 					s.cursor = { line: at.lineNumber, column: at.column };
@@ -637,9 +638,11 @@ export function EditorGroup(props: { index: number }) {
 			// store's `activeGroup` (set on focus, just above) still reads as the old group until the next flush. The
 			// keyboard being here says the same thing sooner, so that first click is a place to go back to as well.
 			if (state.activeGroup !== props.index && !editor.hasTextFocus()) return;
-			setState((s) => {
-				s.cursor = { line: e.position.lineNumber, column: e.position.column };
-			});
+			// While the live view is what is shown, that one says where its cursor is.
+			if (!untrack(showLive))
+				setState((s) => {
+					s.cursor = { line: e.position.lineNumber, column: e.position.column };
+				});
 			// Where the cursor comes to rest is somewhere to go back to. Not where the editor puts it as it takes a file
 			// up or puts it back as it was, and not while Monaco is hidden behind Blocks/Markdown/Plan/Table views.
 			if (shown && isMonacoVisible() && e.source !== "model" && e.source !== "restoreState")

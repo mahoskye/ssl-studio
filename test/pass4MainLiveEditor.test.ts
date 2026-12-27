@@ -1153,6 +1153,13 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 			["1. one\n   1. in|\n   2. ner\n2. two", "1. one\n   1. in\n   2. |\n   3. ner\n2. two"],
 			// Under a longer number what belongs to it goes in as far.
 			["8. eight|\n9. nine\n   - kid\n     deep\n10. ten\n    - kid", "8. eight\n9. |\n10. nine\n    - kid\n      deep\n11. ten\n    - kid"],
+			// And what stood under the item itself is under the one that comes in behind it.
+			["9. nine|\n   - kid\n     deep\n10. ten", "9. nine\n10. |\n    - kid\n      deep\n11. ten"],
+			["9. nine\n10. |\n    - kid", "9. nine\n|\n    - kid"],
+			// Numbers of one length keep it.
+			["01. one|\n02. two", "01. one\n02. |\n03. two"],
+			["09. nine|\n10. ten", "09. nine\n10. |\n11. ten"],
+			["1. one\n01. two|", "1. one\n01. two\n02. |"],
 			// An empty item ends the list, and Enter twice leaves the numbers as they were.
 			["1. one\n2. |\n3. two\n4. three", "1. one\n|\n2. two\n3. three"],
 			// Several cursors, also two in one item, and in a list and the one within it.

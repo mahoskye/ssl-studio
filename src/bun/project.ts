@@ -2104,6 +2104,7 @@ export async function undoSetup(
 			if (lstatSync(dir).isSymbolicLink() || readdirSync(dir).length) break;
 			markProcessOwnWrite(dir);
 			rmdirSync(dir);
+			markProcessOwnWrite(dir);
 		}
 	}
 	return { removed, kept };
