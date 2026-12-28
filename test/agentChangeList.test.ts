@@ -1,16 +1,15 @@
 // The list of what the agent changed, as it is drawn: what each row and each of its buttons is called, and which files
 // are in it. Drawn without a page: `__sslCaptureJsx` gives the elements as they are made.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { createEffect, createRoot, flush, snapshot } from "solid-js";
+import { createRoot, flush, snapshot } from "solid-js";
 import type { AgentChange } from "../src/view/agent/editorTools";
-import { answered, connectTestRpc, dirty, disconnectTestRpc, files, first, making, openFile, resetAll, setState, state, typeInto, until } from "./viewWithFakeServer";
+import { answered, connectTestRpc, disconnectTestRpc, files, first, making, openFile, resetAll, setState, state, until } from "./viewWithFakeServer";
 
 const { ChangedFiles } = await import("../src/view/agent/ChangedFiles");
 const { changes, setChanges } = await import("../src/view/agent/editorTools");
-const { isGone, useAgentOutOfSight } = await import("../src/view/agent/outOfSight");
+const { useAgentOutOfSight } = await import("../src/view/agent/outOfSight");
 const { agent, setAgent } = await import("../src/view/agent/store");
 const { refreshGit } = await import("../src/view/git");
-const { closeTab } = await import("../src/view/state");
 
 let dispose = () => {};
 const plainModel = making.model;
@@ -199,106 +198,48 @@ describe("the list of what the agent changed", () => {
 		expect([head(), listed()]).toEqual([[0, [], undefined], [made, one, two]]);
 	});
 
-	// Of the agent's eight lines the heading and the sentence are left, and the table is theirs.
-	const agents = "# Wells\n\nDepth of each well.\n\n| Well | Depth |\n|---|---|\n| 1 | 12 |\n| 2 | 15 |\n";
-	const theirs = "# Wells\n\nDepth of each well.\n\n| Station | Metres | Read |\n|---|---|---|\n| W-1 | 12.4 | April |\n| W-2 | 15.1 | April |\n| W-3 | 9.8 | May |\n";
-
-	test("a new file that somebody has rewritten stays in it while it is there, and when a stash brings it back as it was", async () => {
-		const [there, last] = ["/ws/snowline/docs/wells.md", "/ws/snowline/b.ssl"];
-		put(there, last);
-		files.disk.set(made, { text: theirs, mtime: 1 });
-		await watch({ ...change(made, null), after: agents, added: 8 }, change(there, null), change(last));
-		await look(last);
-		expect(named()).toEqual(["notes.md docs", "wells.md docs", "b.ssl snowline"]);
-		// It is put aside. The other one is never gone, and is written anew from its first line to its last, twice.
-		files.disk.delete(made);
-		files.disk.set(there, { text: "# Snow courses\n\nMeasured in April.\n", mtime: 2 });
-		await look(last);
-		expect([named(), listed()]).toEqual([["wells.md docs", "b.ssl snowline"], [made, there, last]]);
-		// Git on Windows ends the lines in its own way, which makes no other text of it.
-		files.disk.set(made, { text: theirs.replaceAll("\n", "\r\n"), mtime: 3 });
-		files.disk.set(there, { text: "# Snow pits\n\nDug in May.\n", mtime: 3 });
-		await look(last);
-		await look(last);
-		expect([named(), listed(), versions]).toEqual([["notes.md docs", "wells.md docs", "b.ssl snowline"], [made, there, last], []]);
-	});
-
-	test("a new file that was typed in and closed without saving comes back into it with a stash, which has what was saved", async () => {
+	test("a new file comes back into it with a stash, whatever the person had made of it, and however late it was seen", async () => {
 		const last = "/ws/snowline/b.ssl";
-		put(last);
-		files.disk.set(made, { text: theirs, mtime: 1 });
-		await openFile(made, { keep: true });
-		await watch({ ...change(made, null), after: agents }, change(last));
-		await look(last);
-		typeInto(made, "One more station.\n");
-		flush();
-		expect(dirty(made)).toBe(true);
-		await look(last);
-		await closeTab(made, 0, { discard: true, pinned: true });
-		files.disk.delete(made);
-		await look(last);
-		expect(named()).toEqual(["b.ssl snowline"]);
-		files.disk.set(made, { text: theirs, mtime: 2 });
+		put(made, last);
+		await watch(change(made, null), change(last));
 		await look(last);
 		expect(named()).toEqual(["notes.md docs", "b.ssl snowline"]);
-	});
-
-	test("a file somebody makes where one of the agent's was thrown away is their own; the agent's comes back with what was typed in it", async () => {
-		const [stashed, second, last] = ["/ws/snowline/docs/wells.md", "/ws/snowline/docs/pits.md", "/ws/snowline/b.ssl"];
-		put(made, stashed, second, last);
-		await watch({ ...change(made, null), saved: true }, change(stashed, null), change(second, null), change(last));
-		await look(last);
-		for (const path of [made, stashed, second]) files.disk.delete(path);
-		await look(last);
-		expect(named()).toEqual(["b.ssl snowline"]);
-		const theirs = "# Snow courses\n\nMeasured in April.\n";
-		files.disk.set(made, { text: theirs, mtime: 2 });
-		files.disk.set(second, { text: "# Pits\n", mtime: 2 });
-		// Brought back and gone on with before it was looked at: most of it is theirs now, and all of the agent's lines are in it.
-		files.disk.set(stashed, { text: "x\r\ny\r\nWell 7 is dry.\r\nWell 8 is not.\r\nWell 9 was not read.\r\n", mtime: 2 });
-		const seen = new Set<string>();
-		createRoot((end) => {
-			const before = dispose;
-			dispose = () => (end(), before());
-			createEffect(() => isGone(made) || !changes.list.some((one) => one.path === made), (away) => void (away || seen.add("in the list")));
-		});
-		await look(last);
-		expect([named(), listed(), [...seen]]).toEqual([["wells.md docs", "b.ssl snowline"], [stashed, last], []]);
-		// Nothing was decided about the agent's change, so it leaves no version, and the file is as they wrote it.
-		expect([versions, files.written, files.disk.get(made)!.text]).toEqual([[], [], theirs]);
-	});
-
-	test("nothing is decided about a file that has come back and cannot be read yet, nor about one that was not seen before it went", async () => {
-		const [own, unseen, last] = ["/ws/snowline/docs/wells.md", "/ws/snowline/docs/pits.md", "/ws/snowline/b.ssl"];
-		put(made, own, last);
-		await watch(change(made, null), change(own, null), change(unseen, null), change(last));
-		await look(last);
+		// Written anew from its first line to its last and put aside at once: it was never looked at with that text.
 		files.disk.delete(made);
-		files.disk.delete(own);
 		await look(last);
-		expect(named()).toEqual(["b.ssl snowline"]);
-		// Another program holds the two of them, as happens on Windows.
-		const answers = first.answers;
-		first.answers = (method, args) => {
-			if (method === "read" && [made, own].includes(args[0] as string)) throw new Error("EBUSY: resource busy or locked");
-			return answers(method, args);
-		};
-		put(made);
-		for (const path of [own, unseen]) files.disk.set(path, { text: "# Snow courses\n\nMeasured in April.\n", mtime: 2 });
+		expect([named(), listed()]).toEqual([["b.ssl snowline"], [made, last]]);
+		files.disk.set(made, { text: "# Snow courses\r\n\r\nMeasured in April.\r\n", mtime: 3 });
 		await look(last);
-		expect([named(), listed()]).toEqual([["pits.md docs", "b.ssl snowline"], [made, own, unseen, last]]);
-		// Once they can be read it is told which is which.
-		first.answers = answers;
 		await look(last);
-		await until(() => listed().length === 3);
-		expect([named(), listed()]).toEqual([["notes.md docs", "pits.md docs", "b.ssl snowline"], [made, unseen, last]]);
-		// One that is there and is held for a moment does not leave the list for that.
-		first.answers = (method, args) => {
-			if (method === "read" && args[0] === made) throw new Error("EBUSY: resource busy or locked");
-			return answers(method, args);
-		};
+		expect([named(), listed(), versions]).toEqual([["notes.md docs", "b.ssl snowline"], [made, last], []]);
+	});
+
+	test("a file that is made here by hand where one of the agent's was thrown away is their own, and one made where the agent's still is changes nothing", async () => {
+		const [document, there, last] = ["/ws/snowline/docs/wells.md", "/ws/snowline/docs/pits.md", "/ws/snowline/b.ssl"];
+		put(made, document, there, last);
+		await watch(change(made, null), change(document, null), change(there, null), change(last));
 		await look(last);
-		expect(named()).toEqual(["notes.md docs", "pits.md docs", "b.ssl snowline"]);
+		for (const path of [made, document]) files.disk.delete(path);
+		await look(last);
+		expect(named()).toEqual(["pits.md docs", "b.ssl snowline"]);
+		// A new document with a text to begin with, and "New file" in the Explorer.
+		const { explorerNewFile, explorerPrompts } = await import("../src/view/panels/Explorer");
+		const { createFileWithText } = await import("../src/view/project");
+		expect(await createFileWithText(document, "# Wells\n")).toBe(true);
+		expect(listed()).toEqual([made, there, last]);
+		const ask = explorerPrompts.ask;
+		explorerPrompts.ask = async () => "docs/notes.md";
+		try {
+			await explorerNewFile();
+		} finally {
+			explorerPrompts.ask = ask;
+		}
+		expect(listed()).toEqual([there, last]);
+		// The agent's is there: another program would have to make this one, and what the agent did is still to be decided.
+		await createFileWithText(there, "# Pits\n");
+		await look(last);
+		// Nothing was decided about the agent's change, so it leaves no version.
+		expect([named(), listed(), versions]).toEqual([["pits.md docs", "b.ssl snowline"], [there, last], []]);
 	});
 
 	test("a file the agent begins to write anew where its own was thrown away stays its own", async () => {

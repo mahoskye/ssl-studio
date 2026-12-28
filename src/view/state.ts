@@ -4284,6 +4284,15 @@ export const historyChanged = (() => {
 	};
 })();
 
+/** Says that the person has made a new file here, by its path. Of files that come from git or another program nothing is said. */
+export const fileMade = (() => {
+	const listeners = new Set<(path: string) => void>();
+	return {
+		fire: (path: string) => listeners.forEach((l) => l(path)),
+		listen: (l: (path: string) => void) => (listeners.add(l), () => void listeners.delete(l)),
+	};
+})();
+
 /**
  * Notifies Call Graph when a workspace SSL/DS script changes on disk via local save,
  * move/copy, removal, or WebSocket peer/watcher `fileChanged` (`C3-BG-Q1` Option A).

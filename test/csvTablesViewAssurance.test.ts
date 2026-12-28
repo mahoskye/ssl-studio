@@ -1685,7 +1685,11 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		expect(await pastedAfter((root, el) => (focused(root, el), down(root, el)))).toEqual(["1,open", "X,done"]);
 		/** The table hears of these, one after another: an event that it does not listen to goes by. What a hand does next comes in its own time ("then"), after all that the browser does in one go. */
 		const hears = async (root: any, el: object, ...events: string[]) => {
-			for (const event of events) event === "then" ? await new Promise((go) => setTimeout(go)) : event === "focus" ? focused(root, el) : root.props[`on${event}`]?.({ target: el, currentTarget: el });
+			for (const event of events) {
+				event === "then" ? await new Promise((go) => setTimeout(go)) : event === "focus" ? focused(root, el) : root.props[`on${event}`]?.({ target: el, currentTarget: el });
+				// Between two of its events a browser does what was put off until just after the first.
+				await Promise.resolve();
+			}
 		};
 		// In the order of a browser: the focus comes while the mouse is still down, and after a finger has left again.
 		const [mouse, finger] = [["PointerDown", "MouseDown", "focus"], ["PointerDown", "then", "PointerUp", "MouseDown", "focus", "MouseUp"]];

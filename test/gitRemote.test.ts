@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Git } from "../src/bun/git";
-import { branchBeside, canFetch, fetchSaid, lastCommitProblem, remoteDue, remoteTrouble, withoutSecrets } from "../src/shared/gitRemote";
+import { branchBeside, canFetch, fetchSaid, inTheWay, lastCommitProblem, remoteDue, remoteTrouble, switchTrouble, withoutSecrets } from "../src/shared/gitRemote";
 import { removeFolder } from "./removeFolder";
 
 const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-git-remote-")));
@@ -292,6 +292,23 @@ describe("in words", () => {
 		expect(remoteTrouble("pull", "fatal: unable to access 'https://git.example.test/a.git/': Could not resolve host: git.example.test")).toBe("Could not pull. git.example.test did not answer. Check the network or VPN, then try again.");
 		expect(remoteTrouble("push", "remote: pre-receive hook declined")).toBe("Could not push. Git said: remote: pre-receive hook declined");
 		expect(withoutSecrets("To https://sam:hunter2@git.example.test/a.git")).toBe("To https://git.example.test/a.git");
+	});
+
+	test("[ERR-11] what stands in git's way is named with its folder and once, a folder as a folder, and of a list that git cut off no number is said", () => {
+		const said = (what: string, names: string[], end = "Aborting") => `error: ${what}\n${names.map((name) => `\t${name}\n`).join("")}${end}`;
+		const [changed, unknown, folders] = ["Your local changes to the following files would be overwritten by checkout:", "The following untracked working tree files would be overwritten by checkout:", "Updating the following directories would lose untracked files in them:"];
+		const words = (text: string) => inTheWay("Not done.", text, " first");
+		expect(words(said(changed, ["README.md", "docs/README.md", "docs/README.md"]))).toBe("Not done. README.md and docs/README.md have changes that are not committed. Commit or stash them first.");
+		expect(words(said(unknown, ["library", "library", "library"]))).toBe("Not done. library is here already and not in git. Move it away first.");
+		expect(words(said(folders, ["Wells"]))).toBe("Not done. Wells is a folder with files that are not in git. Move them away first.");
+		expect(words(said(folders, ["Wells", "Snow"]))).toBe("Not done. Wells and Snow are folders with files that are not in git. Move them away first.");
+		// Git on Windows ends its lines in its own way.
+		expect(switchTrouble(`${said(changed, ["Rain.ssl"], "Please commit your changes.")}\n${said(folders, ["Wells"])}`.replaceAll("\n", "\r\n"), true)).toBe("Could not switch. Rain.ssl has changes that are not committed, and Wells is a folder with files that are not in git. Unlock the folder first, commit or stash the changes, move away what is not in git, then switch again.");
+		const many = Array.from({ length: 57 }, (_, n) => `docs/a-page-of-the-handbook-with-a-name-that-is-rather-long-${n + 10}.md`);
+		expect(words(said(changed, many.slice(0, 55)))).toBe(`Not done. ${many[0]}, ${many[1]} and 53 more files have changes that are not committed. Commit or stash them first.`);
+		for (const [what, tail] of [[changed, "have changes that are not committed. Commit or stash them first."], [unknown, "are here already and not in git. Move them away first."]] as const) expect(words(said(what, many))).toBe(`Not done. ${many[0]}, ${many[1]} and many more files ${tail}`);
+		// It stopped for something else, and that is said in its own words.
+		expect([words("fatal: Not possible to fast-forward, aborting."), switchTrouble("fatal: no such branch", true)]).toEqual(["", "fatal: no such branch"]);
 	});
 
 	test("[REQ-22] the step that is due: publish, pull before push, or none", () => {

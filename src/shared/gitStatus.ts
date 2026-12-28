@@ -183,8 +183,11 @@ export const NOTHING_STAGED = "Nothing is staged: stage the changes to commit";
 export const SETTLED_NOT_STAGED = "What was in conflict is settled, and not staged yet";
 
 /** Names for a sentence: "A.ssl", "A.ssl and B.ssl", "A.ssl, B.ssl and 3 more files". */
-export function namesSaid(paths: readonly string[]): string {
-	const names = paths.map((path) => path.replace(/\\/g, "/").split("/").at(-1)!);
+export const namesSaid = (paths: readonly string[]): string => listSaid(paths.map((path) => path.replace(/\\/g, "/").split("/").at(-1)!));
+
+/** The same for names that are said as they are. Where the list is known to go on, its end is left open. */
+export function listSaid(names: readonly string[], goesOn = false): string {
+	if (goesOn) return `${names.slice(0, 2).join(", ")} and many more files`;
 	if (names.length <= 2) return names.join(" and ");
 	return `${names[0]}, ${names[1]} and ${names.length - 2} more ${names.length === 3 ? "file" : "files"}`;
 }
