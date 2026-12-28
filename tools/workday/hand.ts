@@ -62,9 +62,9 @@ function placeOf(d: Driver, path: string): { folder: string; root: string; rel: 
 	return { folder, root: d.folders[folder]!, rel, full: resolve(d.folders[folder]!, rel) };
 }
 
-/** The tab in front: its line in a look. */
+/** Whether the file's tab is in front. A look leaves out titles that are long, as a path often is. */
 const inFront = async (d: Driver, place: { full: string }) =>
-	(await d.look("[role=tablist]")).split("\n").find((line) => /\btab\b.*\bselected\b/.test(line) && line.replaceAll("\\", "/").includes(place.full.replaceAll("\\", "/")));
+	(await d.measure<string[]>("[...document.querySelectorAll('[role=tab][aria-selected=true]')].map((tab) => tab.title.split('\\n')[0])")).some((title) => title.replaceAll("\\", "/") === place.full.replaceAll("\\", "/"));
 
 export async function open(d: Driver, path: string): Promise<string> {
 	const place = placeOf(d, path);
@@ -73,11 +73,13 @@ export async function open(d: Driver, path: string): Promise<string> {
 	if (await inFront(d, place)) return `${path} is in front.`;
 	await d.keys("mod+p");
 	await until("the box to find a file", async () => (await d.front()).keyboard.startsWith("combobox"));
-	await d.type(place.rel);
-	// Of files that have one name, the one in this folder. A row ends in its path, with the folder's name where there are more.
+	// With several folders open a row begins its path with the folder's name.
+	const shown = Object.keys(d.folders).length > 1 ? `${place.folder}/${place.rel}` : place.rel;
+	await d.type(shown);
+	// Of files that have one name, the one in this folder. A row ends in its path, or is nothing but it.
 	const row = await until(`${path} among the files found`, async () => {
 		const rows = linesOf(await d.look("[role=dialog]")).filter((l) => /\boption\b/.test(l.text));
-		return rows.find((l) => [` ${place.rel}"`, `/${place.rel}"`, `"${place.rel}"`].some((end) => l.text.replaceAll("\\", "/").includes(end)));
+		return rows.find((l) => [` ${shown}"`, `"${shown}"`].some((end) => l.text.replaceAll("\\", "/").includes(end)));
 	});
 	await d.click(row.n);
 	await until(`${path} in front`, () => inFront(d, place));

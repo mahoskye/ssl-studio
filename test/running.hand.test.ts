@@ -58,8 +58,13 @@ test("files are written, staged, committed and pushed by the pieces of work of a
 	expect((await app.front()).dialogs).toEqual([]);
 }));
 
-test("a ticket is ticked and closed by the pieces of work of a day, and only that ticket", inApp({ files: { ...WELLS, "docs/tickets/WL-71.md": WELLS["docs/tickets/WL-7.md"]!.replaceAll("WL-7", "WL-71") } }, async (app) => {
-	const hand = handOf(app, { wells: app.folder });
+test("a ticket is ticked and closed by the pieces of work of a day, and only that ticket", inApp({ files: { ...WELLS, "docs/tickets/WL-71.md": WELLS["docs/tickets/WL-7.md"]!.replaceAll("WL-7", "WL-71") }, beside: { base: { "AGENTS.md": "# Base\n" } } }, async (app) => {
+	const hand = handOf(app, { wells: app.folder, base: join(app.base, "work", "base") });
+	// Two files of one name, each in a folder of its own.
+	for (const path of ["base/AGENTS.md", "AGENTS.md"]) {
+		await WORK.open!.do(hand, [path]);
+		await app.sees(path === "AGENTS.md" ? "Scripts are in" : "# Base", ".cm-content");
+	}
 	const ticket = WELLS["docs/tickets/WL-7.md"]!;
 	expect(await WORK.tick!.do(hand, ["docs/tickets/WL-7.md"])).toBe("2 ticked in docs/tickets/WL-7.md.");
 	expect(app.disk("docs/tickets/WL-7.md")).toBe(ticket.replaceAll("- [ ]", "- [x]"));
