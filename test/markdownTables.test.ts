@@ -191,6 +191,9 @@ describe("Advanced Tables navigation & formatting", () => {
 		expect([2, 4].map((line) => step("md-table-row-below", inItem, line))).toEqual([2, 4].map((line) => [2, 4, line === 2 ? "  | a | b |\n  |---|---|\n  |  |  |\n  | 1 | one |" : "  | a | b |\n  |---|---|\n  | 1 | one |\n  |  |  |"]));
 		expect(step("md-table-format", inItem, 5)).toBeNull();
 		expect(step("md-table-format", "- x\n\n  | a | b |\n|---|---|\n| 1 | one |", 2)).toBeNull();
+		// An item is no row: not the one below a table, nor the one that a table begins in, whose mark would be a cell.
+		for (const item of ["- run `a | b`", "1. run `a | b`"]) expect(step("md-table-sort-desc", `  | a | b |\n  |---|---|\n  | 1 | one |\n  | 2 | two |\n${item}`, 3)).toEqual([0, 3, "  | a | b |\n  |---|---|\n  | 2 | two |\n  | 1 | one |"]);
+		for (const mark of ["- ", "1. ", "2. "]) for (const line of [0, 1, 2]) expect([mark, line, step("md-table-row-below", `${mark}| a | b |\n${" ".repeat(mark.length)}|---|---|\n${" ".repeat(mark.length)}| 1 | one |`, line)]).toEqual([mark, line, null]);
 	});
 
 	test("rows and cells that were chosen are chosen still after they have been moved or lined up", () => {
@@ -202,8 +205,8 @@ describe("Advanced Tables navigation & formatting", () => {
 			const now = chosenAfter(id, edit, at.cells, at.table.prefix);
 			return edit.text.slice(now.from, now.to);
 		};
-		expect(chosen("md-table-row-down", "| 1", "two |")).toBe("1 | one |\n| 2 | two |");
-		expect(chosen("md-table-row-up", "| 2", "red |")).toBe("2 | two |\n| 3 | red |");
+		expect(chosen("md-table-row-down", "| 1", "two |")).toBe("| 1 | one |\n| 2 | two |");
+		expect(chosen("md-table-row-up", "| 2", "red |")).toBe("| 2 | two |\n| 3 | red |");
 		expect(chosen("md-table-align-center", "1 |", "one")).toBe("1 | one");
 		// Of one row it is the cell, as before, and a row that is new has nothing in it.
 		expect([chosen("md-table-row-down", "one", "one"), chosen("md-table-row-below", "| 1", "two |")]).toEqual(["", ""]);

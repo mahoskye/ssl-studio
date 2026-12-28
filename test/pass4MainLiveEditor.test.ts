@@ -567,8 +567,8 @@ function randomTable(next: () => number): { raw: string; eol: string } {
 	const style = () => ({ lead: next() < 0.85, trail: next() < 0.85, pad: pick(["", " ", " ", "  ", "\t"]), indent: pick(["", "", "", " ", "   "]) });
 	const row = (cells: string[], st = style()) => {
 		if (cells.length === 1 && !cells[0] && next() < 0.3) return `${prefix}${st.indent}|`;
-		// Written without its leading pipe a row cannot open with an empty cell, and a row needs one pipe to be one.
-		const lead = st.lead || !cells[0]?.trim();
+		// Written without its leading pipe a row cannot open with an empty cell, nor with what begins an item of a list, and a row needs one pipe to be one.
+		const lead = st.lead || !cells[0]?.trim() || /^(?:[-*+]|1[.)])\s/.test(`${cells[0]} `);
 		const trail = st.trail || !cells[cells.length - 1]?.trim() || cells.length === 1;
 		// A cell that ends in an odd number of backslashes has a space before the pipe after it, or it would not be that cell.
 		const escapes = (c: string) => /\\*$/.exec(c)![0].length % 2 === 1;
@@ -1140,7 +1140,7 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		// Moved once they are chosen still, and a second step moves them on together.
 		const three = doc.replace("| two | 2 |", "| two | 2 |\n| six | 3 |\n| ten | 4 |");
 		const view = headless(EditorState.create({ doc: three, selection: { anchor: three.indexOf("| one"), head: three.indexOf("| six") }, extensions: [markdown({ base: markdownLanguage })] }));
-		for (const words of ["one | 1 |\n| two | 2 |", "one | 1 |\n| two | 2 |"]) {
+		for (const words of ["| one | 1 |\n| two | 2 |", "| one | 1 |\n| two | 2 |"]) {
 			const { from, to } = view.state.selection.main;
 			const now = inSource(text(view), [[from, to]], "\r\n", "", "md-table-row-down");
 			expect(runTableAction(view, "md-table-row-down")).toBe(true);

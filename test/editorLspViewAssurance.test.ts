@@ -2151,8 +2151,8 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 				const letter = 'sText := "Dear reader,\nthe gauge at the ford\n   \n  Level: 3 cm";';
 				expect(await paste(":IF a;\n\t:IF b;\n\t\t¦", `${letter}\nx := 1;`)).toBe(`:IF a;\n\t:IF b;\n\t\t${letter}\n\t\tx := 1;`);
 				// It stays too where it is set in like code, by a blank or by tabs: only SQL is laid out with the code.
-				for (const said of ['sText := "Level of the well\n\t\tis high";', 'sText := "Level\n is high";', 'sText := "Select a well\n\t\tfrom the list";']) expect(await paste(":IF a;\n\t:IF b;\n\t\t¦", said)).toBe(`:IF a;\n\t:IF b;\n\t\t${said}`);
-				expect(await paste(":IF a;\n\t:IF b;\n\t\t¦", 'sSql := "select LEVEL\n\t\tfrom LEVELS";')).toBe(':IF a;\n\t:IF b;\n\t\tsSql := "select LEVEL\n\t\t\tfrom LEVELS";');
+				for (const said of ['sText := "Level of the well\n\t\tis high";', 'sText := "Level\n is high";', 'sText := "Select a well\n\t\tfrom the list";', 'sText := "Close the valve\n\t\tOR call the office";', 'sText := "Level = high\n\t\tat the ford";', 'sText := "\n\t\tFROM: the office\n\t\tTO: the field";']) expect(await paste(":IF a;\n\t:IF b;\n\t\t¦", said)).toBe(`:IF a;\n\t:IF b;\n\t\t${said}`);
+				for (const [begins, goesOn] of [["select LEVEL", "from LEVELS"], ["Select Level", "From Levels Where Well = ?"], [" where DEPTH > 10", "and SITE = ?"], [" order by WELL,", "LEVEL"], ["with latest as (", "select max(DAY) from LEVELS)"], ["exec RECALC", "@SITE = ?"]]) expect(await paste(":IF a;\n\t:IF b;\n\t\t¦", `sSql := "${begins}\n\t\t${goesOn}";`)).toBe(`:IF a;\n\t:IF b;\n\t\tsSql := "${begins}\n\t\t\t${goesOn}";`);
 				expect(await paste(":IF a;\n\t¦", 'sSql := "\n\t\t\tSELECT A\n\n\t\t\t\tFROM B\n\t\t";\n\t\tx := 1;')).toBe(':IF a;\n\tsSql := "\n\t\tSELECT A\n\n\t\t\tFROM B\n\t";\n\tx := 1;');
 				expect(await paste(":IF a;\n\t¦", "\u00a0x := 1;\n\u00a0y := 1;")).toBe(":IF a;\n\t\u00a0x := 1;\n\t\u00a0y := 1;");
 				// Into a string it goes by its lines: SQL has no ";" at their ends.

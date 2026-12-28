@@ -121,6 +121,9 @@ describe("the ends of a line whose marks are not drawn", () => {
 		// The hand is not quite still, and may go on along the line: the marks that are drawn now are no part of what it marks.
 		for (const [x, to] of [[85, [86]], [85, [84, 87]], [83, [80]], [150, [149]], [150, [156, 120]]] as const) expect([x, to, click("see ‹[›plan‹](p.md)›", x, { to: [...to], shown: "see [plan](p.md)" })]).toEqual([x, to, "see [plan](p.md)¦"]);
 		expect(click("see ‹[›plan‹](p.md)›", 150, { to: [140, 40], shown: "see [plan](p.md)" })).toBe("see ¦[plan](p.md)¦");
+		// In the words a drag over one narrow letter marks it, but for the marks that are drawn there now and move them on.
+		expect(click("see plain", 54, { to: [56] })).toBe("see p¦l¦ain");
+		expect(click("see ‹[›plan‹](p.md)›", 60, { to: [61], shown: "see [plan](p.md)" })).toBe("see [pl¦an](p.md)");
 		// With Alt it is another cursor, and with the second press of a double click a word: both stay the editor's.
 		expect([click("see ‹[›plan‹](p.md)›", 300, { altKey: true }), click("see ‹[›plan‹](p.md)›", 300, { detail: 2 }), click("see ‹[›plan‹](p.md)›", 300, { button: 2 })]).toEqual([null, null, null]);
 	});

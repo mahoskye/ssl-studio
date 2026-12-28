@@ -268,6 +268,12 @@ describe("Round 5B: csvFormat case deduplication and manifest/schema statuses", 
 		expect(said("Gauge,Kind,Area,Level\nFord,float,OST,1\nMill,float,OST,2\nMill,float,VAN,3\nWeir,radar,VAN,4\nLock,radar,KEL,5\nBridge,float,KEL,6\n")).toEqual(["Mill"]);
 		// What the column is called says where the row holds, however that is written, and wherever the general one stands.
 		for (const name of ["Area", "SiteCode", "for_region", "Valid for", "LAB"]) expect([name, said(`Section,Name,${name},SetTo\nDIP,JUMP,OST,2\nDIP,WARN,VAN north,1\nDIP,JUMP,,1\nDIP,WARN,,1\nDIP,WARN,VAN north,3\n`)]).toEqual([name, ["DIP, WARN, VAN north"]]);
+		// A column that this list does not know goes by what is in it, and what is told of a row is no part of its name whatever word is in it.
+		const marked = (name: string) => said(`Section,Name,${name},SetTo\nDIP,JUMP,,1\nDIP,JUMP,ost,2\nDIP,WARN,,1\nDIP,LOW,,1\nDIP,HIGH,,1\nGAP,DAYS,,1\nGAP,HOURS,,1\nGAP,HOURS,van,2\nGAP,LEAST,,1\n`);
+		for (const name of ["Division", "Wellfield", "Bereich", "Valid in", "Area (empty: all)"]) expect([name, marked(name)]).toEqual([name, []]);
+		for (const name of ["Reason for change", "ChangedByUser", "Remark for the office", "Last user", "Location of file", "Note"]) expect([name, marked(name)]).toEqual([name, ["DIP, JUMP", "GAP, HOURS"]]);
+		// Most rows have a value there, and two of a pair go without.
+		expect(said("Section,Name,Limit,Unit\nDIP,JUMP,,m\nDIP,JUMP,2,m\nDIP,WARN,3,m\nDIP,LOW,4,m\nDIP,HIGH,5,m\nGAP,DAYS,6,d\nGAP,HOURS,,h\nGAP,HOURS,8,h\nGAP,LEAST,9,h\n")).toEqual(["DIP, JUMP", "GAP, HOURS"]);
 		const days = (...remarks: string[]) => said(`Well,Date,Remark,Level\n${["G-1", "G-2", "G-3"].flatMap((well, n) => ["01", "02", "03", "04"].map((day) => `${well},2026-01-${day},,3.4\n${day === "02" && remarks[n] ? `${well},2026-01-02,${remarks[n]},3.5\n` : ""}`)).join("")}`);
 		expect([days("", "read again"), days("again", "again"), days("read again", "after rain")]).toEqual([["G-2, 2026-01-02"], ["G-1, 2026-01-02", "G-2, 2026-01-02"], ["G-1, 2026-01-02", "G-2, 2026-01-02"]]);
 	});

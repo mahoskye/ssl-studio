@@ -104,27 +104,33 @@ const TITLE = /^\s*(?:#{1,6}\s+(.*?)|(?:\*\*|__)((?:(?!\*\*|__).)*)(?:\*\*|__)\s
 const MONTH = "(?:jan|feb|mar|apr|may|june?|july?|aug|sept?|oct|nov|dec)[a-z]*\\.?";
 const WHEN = new RegExp(`\\b(?:(?:on|of|from|since)\\s+)?(?:the\\s+)?(?:\\d{1,2}(?:st|nd|rd|th|\\.)?\\s+(?:of\\s+)?${MONTH}(?:\\s+\\d{4})?|${MONTH}\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+\\d{4})?|\\d{4}-\\d\\d-\\d\\d|\\d{1,2}[./]\\d{1,2}[./](?:\\d{2,4})?|(?:mon|tues|wednes|thurs|fri|satur|sun)day)`, "gi");
 const WHICH = /(?:\b(?:no|nr|number|part|round|version|release|sprint|phase|v)\.?\s*#?|\b)\d+(?:\.\d+)*\b\.?/gi;
-/** Words that may stand beside "acceptance criteria" in a title that is only that: they say that there are more of them. */
-const MORE = /^(?:new|newly|more|further|additional|additionally|added|extra|also|and|plus|second|third|fourth|other|changed|updated|revised|continued|cont|again|reopened|it|is|the|a|these|this|ac|dod)$/i;
-/** What they are for, or where they come from, in a title that goes on after them. Not that they hold no more. */
-const FOR = /^(?:for|from|by|of|after|since|at|during)(?:\s+|$)(?!.*\b(?:not|never|no|none|without|old|outdated|obsolete|former|superseded|rejected|withdrawn|dropped|cancell?ed|removed|replaced|later|is|are|was|were)\b)/i;
+/** Words that may follow right after "acceptance criteria" in a title that is only that. */
+const MORE = /^(?:new|newly|more|further|additional|additionally|added|extra|also|and|plus|again|other|changed|updated|revised|continued|cont|cont'd|i{1,3}|iv|ac|dod|it|is|the|a|this|these)$/i;
+/** What they are for, or where they come from. */
+const FOR = /^(?:for|from|by|of|after|since|at|during)(?:\s+|$)(?!.*\b(?:is|are|was|were)\b)/i;
+/** Words that say of them that they do not hold, or not yet, or that something else about them follows. */
+const NOT_THESE = /\b(?:not|never|no|none|nothing|without|longer|old|outdated|obsolete|former|superseded|rejected|withdrawn|dropped|cancell?ed|removed|deleted|replaced|deprecated|retired|struck|void|invalid|deferred|postponed|later|skipped|ignored?|met|fulfilled|questions?|notes?|comments?|discuss(?:ed|ion)|examples?|template|pending|unclear|parent|another|reference|history)\b/i;
+const IN_PLACE_OF = /\b(?:replac(?:es?|ing)|supersed(?:es?|ing)|instead of)\b/i;
+/** Words before them with which a title is about them: "Notes on the acceptance criteria", "How to know it is done when". */
+const ABOUT = /\b(?:how|why|what|whether|if|previous|earlier)\b|\b(?:on|about|of|to|for|from|with|after|before)\b(?!.*\b(?:is|are)\s*$)/i;
 
 /**
- * True for a title that says more than that they are the criteria: "New on 22 December, and also done when", "Further
- * acceptance criteria", "Acceptance criteria (added on Monday)", "Acceptance criteria no. 2". Every word of it has to be
- * known. Any other is about them, or says that they hold no longer, and there are too many ways to say that: "Notes on
- * the acceptance criteria", "Acceptance criteria - open questions", "Acceptance criteria (superseded)".
+ * True for a title that says they are the criteria, and more: "New on 22 December, and also done when", "Technical
+ * acceptance criteria", "Acceptance criteria (must have)", "Acceptance criteria: export". What is set apart from them by
+ * a bracket or a colon may be anything but a word that they hold no longer. What follows right after them has to be known,
+ * since it may as well go on to something else: "Acceptance criteria review".
  */
 function titlesCriteria(said: string): boolean {
 	const parts = said.split(new RegExp(`\\b${CRITERIA}\\b`, "i"));
-	if (parts.length < 2) return false;
+	if (parts.length < 2 || /~~|\?\s*$/.test(said)) return false;
 	return parts.every((part, i) =>
 		part.replace(WHEN, " ").replace(WHICH, " ").split(/[,;:()[\]/|&–—]|\s-+(?=\s|$)/).every((piece, at, all) => {
-			// Right before them, "for" and "of" make them what something else is about.
-			const free = i > 0 || at < all.length - 1;
+			if (NOT_THESE.test(piece) && !IN_PLACE_OF.test(piece)) return false;
+			if (i < parts.length - 1 && at === all.length - 1 && ABOUT.test(piece)) return false;
+			if (!i || at) return true;
 			const words = piece.trim().split(/\s+/);
-			while (words.length && (!/[\p{L}\p{N}]/u.test(words[0]!) || MORE.test(words[0]!.replace(/[^\p{L}\p{N}]/gu, "")))) words.shift();
-			return !words.length || (free && FOR.test(words.join(" ")));
+			while (words.length && (!/[\p{L}\p{N}]/u.test(words[0]!) || MORE.test(words[0]!.replace(/[^\p{L}\p{N}']/gu, "")))) words.shift();
+			return !words.length || FOR.test(words.join(" "));
 		}),
 	);
 }

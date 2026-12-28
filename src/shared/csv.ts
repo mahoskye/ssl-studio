@@ -888,19 +888,27 @@ export function csvKeyIsPair(table: Table): boolean {
 /** The first column says that it names a row by itself. */
 const namesByItself = (table: Table) => /(?:^|[ _.-])(?:id|key|code|nr|no|number)\.?$/i.test((table.header[0]?.text ?? "").trim());
 
-/** What a column is called that says for whom, or where, its row holds. */
-const HOLDS_FOR = /^(?:for|scope|areas?|regions?|districts?|zones?|sites?|stations?|locations?|places?|plants?|branch|office|department|laborator(?:y|ies)|labs?|teams?|roles?|users?|clients?|customers?|tenants?|projects?|environment|env|hosts?|servers?|instruments?|devices?|catchments?|basins?|countr(?:y|ies)|languages?|locale)$/i;
+/** What a column is called that says for whom, or where, its row holds: "Site", "LabCode", "Valid for". */
+const HOLDS_FOR = /^(?:.* )?(?:scope|areas?|regions?|districts?|divisions?|zones?|sites?|stations?|facilit(?:y|ies)|buildings?|locations?|places?|plants?|compan(?:y|ies)|branch|office|department|laborator(?:y|ies)|labs?|teams?|roles?|users?|clients?|customers?|tenants?|projects?|environment|env|platforms?|hosts?|servers?|instruments?|devices?|wellfields?|aquifers?|catchments?|basins?|countr(?:y|ies)|languages?|locale)(?: (?:code|id|name|key|nr|no))?$|^(?:(?:valid|applies|holds|only) )?for$|^(?:valid|applies|holds|only) (?:in|to|at)$/i;
+/** Words for what is told of a row, alone or beside one of those: "Changed by user", "Reason for change", "Location of file". */
+const TOLD_OF_IT = /\b(?:by|of|after|before|since|last|first|next|previous|old|new|see|used|waiting|asked|added|changed?|created|corrected|checked|replaced|replaces|superseded|successor|state|status|reason|remarks?|notes?|comments?|description|text|title|values?|default|units?|type|kind|dates?|day|time|version|tickets?|refs?|references?|source)\b/i;
 
 /**
  * True where a row is named by the first two columns and a third that says where it holds: a setting for one area beside
- * the general one. What stands in that column does not tell, only what it is called. A value, a remark or the number of
- * what came after may stand beside one row of two as well, and taken for a name it hides the two that are looked for.
+ * the general one. A value, a remark or the number of what came after may stand beside one row of two as well, and taken
+ * for a name it hides the two that are looked for. So what the column is called tells first, and where that says neither,
+ * what stands in it: single words, several of them, and mostly beside a row that has none.
  */
 function csvKeyIsTriple(table: Table): boolean {
-	const called = (table.header[2]?.text ?? "").replace(/(\p{Ll})(?=\p{Lu})/gu, "$1 ").split(/[^\p{L}]+/u);
-	if (table.header.length < 4 || !called.some((word) => HOLDS_FOR.test(word)) || namesByItself(table)) return false;
-	const inSections = csvDuplicateKeys(table, 0).reduce((sum, { rows }) => sum + rows.length, 0) * 2 >= table.rows.length;
-	return inSections && csvDuplicateKeys(table, 0, 1).length > 0;
+	const pairs = csvDuplicateKeys(table, 0, 1);
+	const count = (entries: readonly { rows: number[] }[]) => entries.reduce((sum, { rows }) => sum + rows.length, 0);
+	if (table.header.length < 4 || !pairs.length || namesByItself(table) || count(csvDuplicateKeys(table, 0)) * 2 < table.rows.length) return false;
+	const called = (table.header[2]?.text ?? "").replace(/\([^)]*\)/g, " ").replace(/(\p{Ll})(?=\p{Lu})/gu, "$1 ").replace(/[^\p{L}]+/gu, " ").trim();
+	if (TOLD_OF_IT.test(called) || HOLDS_FOR.test(called)) return !TOLD_OF_IT.test(called);
+	const third = (row: number) => (table.rows[row]?.[2]?.text ?? "").trim();
+	const special = table.rows.flatMap((_, row) => (third(row) ? [third(row)] : []));
+	const beside = pairs.filter(({ rows }) => rows.some((row) => !third(row))).flatMap(({ rows }) => rows.map(third).filter(Boolean));
+	return !special.some((said) => /\s/.test(said)) && beside.length * 2 >= special.length && new Set(beside).size > 1;
 }
 
 /**

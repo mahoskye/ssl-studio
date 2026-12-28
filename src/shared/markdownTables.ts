@@ -111,9 +111,10 @@ function linePrefix(line: string): string {
 	return line.slice(0, end);
 }
 
-/** A line of a table may be set in by up to three blanks more or less than the others. */
+/** A line of a table may be set in by up to three blanks more or less than the others. One that begins an item of a list is none, as in Markdown itself. */
 function looksLikeTableLine(line: string, prefix: string): boolean {
 	const own = linePrefix(line);
+	if (/^(?:[-*+]|1[.)])\s+\S/.test(line.slice(own.length)) && !parseDelimiterRow(line, own)) return false;
 	const uneven = own.trimEnd() === prefix.trimEnd() && !`${own}${prefix}`.includes("\t") && Math.abs(own.length - prefix.length) < 4;
 	return (line.startsWith(prefix) || uneven) && line.slice(Math.min(own.length, prefix.length)).includes("|");
 }
@@ -165,6 +166,7 @@ export function parseMarkdownTable(lines: readonly string[], cursorLine: number)
 	if (headerIdx < 0 || !aligns) return null;
 	if (cursorLine < headerIdx) return null;
 	start = headerIdx;
+	if (/^\d+[.)]\s+\|/.test(lines[start]!.trimStart())) return null;
 	const least = itemIndent(lines, start);
 	const outside = lines.findIndex((line, i) => i > start && i <= end && linePrefix(line).length < least);
 	if (outside > 0) end = outside - 1;
@@ -861,11 +863,11 @@ export function chosenAfter(step: string, edit: TableEdit, cells: TableCellRange
 		const line = row <= 0 ? 0 : row + 1;
 		const start = edit.lines.slice(0, line).reduce((all, each) => all + each.length + 1, 0);
 		const { from, to } = cellRangeInLine(edit.lines[line]!, col, prefix);
-		return { from: start + from, to: start + to, end: start + edit.lines[line]!.length };
+		return { from: start + from, to: start + to, start, end: start + edit.lines[line]!.length };
 	};
-	// Of several rows whole lines are chosen, from the cell in the first one on.
-	const last = cellAt(stay.maxRow, stay.maxCol);
-	return { from: cellAt(stay.minRow, stay.minCol).from, to: stay.maxRow > stay.minRow ? last.end : last.to };
+	// Of several rows whole lines are chosen.
+	const [first, last] = [cellAt(stay.minRow, stay.minCol), cellAt(stay.maxRow, stay.maxCol)];
+	return stay.maxRow > stay.minRow ? { from: first.start, to: last.end } : { from: first.from, to: last.to };
 }
 
 /** The table at a place of a text, by its line and what stands before it there, both from 0, and the cell. None in a block of code. */

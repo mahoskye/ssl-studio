@@ -4295,13 +4295,16 @@ describe("7. Cycle 3 Adversarial QA View Ratchets [REQ-02][REQ-07][REQ-09][REQ-1
 					useProject();
 				});
 				try {
-					await new Promise((r) => setTimeout(r, 200));
+					for (let i = 0; i < 100 && !docsCall; i++) await new Promise((r) => setTimeout(r, 20));
 					expect(docsCall).toBe(1);
 					// Same Primary root & same workspaceKey — ONLY workspaceResetEpoch() increments!
 					triggerSamePrimaryReset();
 					expect(workspaceResetEpoch()).toBeGreaterThan(epochBefore);
 					releaseFirstDocs();
-					await new Promise((r) => setTimeout(r, 220));
+					for (let i = 0; i < 100 && !docs().some((d) => d.name === "fresh.md"); i++) {
+						expect(docs().some((d) => d.name === "stale.md")).toBe(false);
+						await new Promise((r) => setTimeout(r, 20));
+					}
 					expect(docs().some((d) => d.name === "stale.md")).toBe(false);
 					expect(docs().some((d) => d.name === "fresh.md")).toBe(true);
 					await drainResets();

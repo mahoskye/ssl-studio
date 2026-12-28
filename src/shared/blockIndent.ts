@@ -279,10 +279,17 @@ function lostWidth(lines: readonly string[], filled: readonly number[], tabSize:
 	return Math.max(0, width(next) - (roles(end).in || (out && roles(end).begins) ? tabSize : 0) + (out ? tabSize : 0));
 }
 
-/** The words that lines of SQL begin with. In small letters "select" or "from" is English as well, so both ends of it have to be there. */
-const SQL_IN_CAPITALS = /(?:^|["'[])\s*\(*(?:SELECT|INSERT|UPDATE|DELETE|MERGE|FROM|WHERE|(?:(?:INNER|LEFT|RIGHT|FULL|CROSS) )?(?:OUTER )?JOIN|(?:ORDER|GROUP) BY|HAVING|UNION|AND|OR)\b/m;
-const SQL_BEGINS = /(?:^|["'[])\s*(?:select|insert into|update|delete from|merge)\b/m;
-const SQL_GOES_ON = /^\s*(?:from|set|values|where|(?:order|group) by|(?:(?:inner|left|right|full|cross) )?(?:outer )?join|using)\b/m;
+/** What a string with SQL in it begins with. Most of these words begin a sentence too, "Select a well" or "And then", so something has to be there as well that no sentence has. */
+const SQL_FIRST = /^\s*\(*\s*(?:select|insert into|update|delete from|merge|with|exec(?:ute)?|create|alter|truncate|from|where|(?:(?:inner|left|right|full|cross) )?(?:outer )?join|(?:order|group) by|having|union|and|or|on|set|values)(?=[\s(]|$)/i;
+/** A line that begins with a word of SQL in capitals; a sign that compares, or stands for a value; a table's or a column's name in capitals behind its word. */
+const SQL_SIGN = /^\s*\(*(?:SELECT|INSERT|UPDATE|DELETE|MERGE|FROM|WHERE|(?:(?:INNER|LEFT|RIGHT|FULL|CROSS) )?(?:OUTER )?JOIN|(?:ORDER|GROUP) BY|HAVING|UNION|VALUES|SET)(?=[\s(]|$)|[=<>]|[\s(,]\?(?=[\s,)"']|$)|\b(?:[Ff]rom|[Ii]nto|[Uu]pdate|[Jj]oin|[Tt]able|[Bb]y) [A-Z][A-Z\d_]+\b/m;
+
+/** True where a string that begins on the first of these lines holds SQL. Any quote there may be the one that opens it. */
+const holdsSql = (lines: readonly string[]): boolean =>
+	[...lines[0]!.matchAll(/["'[]/g)].some(({ index }) => {
+		const said = [lines[0]!.slice(index + 1), ...lines.slice(1)].join("\n");
+		return SQL_FIRST.test(said) && SQL_SIGN.test(said);
+	});
 
 /**
  * The lines of a string that runs over several which a move leaves alone: their blanks are part of what it says. Only
@@ -297,9 +304,7 @@ function saidAsItIs(lines: readonly string[], within: (line: number) => boolean,
 		while (end + 1 < lines.length && within(end + 1)) end++;
 		const begins = i - 1 === first ? from : widthOf(indentOf(lines[i - 1]!), tabSize);
 		// The quote that ends it may stand level with that line.
-		const said = lines.slice(i - 1, end + 1).join("\n");
-		const sql = SQL_IN_CAPITALS.test(said) || (SQL_BEGINS.test(said) && SQL_GOES_ON.test(said));
-		const laidOut = sql && lines.slice(i, end + 1).every((line, n, all) => !line.trim() || (n === all.length - 1 && /^\s*["'\]]/.test(line)) || widthOf(indentOf(line), tabSize) > begins);
+		const laidOut = holdsSql(lines.slice(i - 1, end + 1)) && lines.slice(i, end + 1).every((line, n, all) => !line.trim() || (n === all.length - 1 && /^\s*["'\]]/.test(line)) || widthOf(indentOf(line), tabSize) > begins);
 		if (!laidOut) stays.fill(true, i, end + 1);
 	}
 	return stays;

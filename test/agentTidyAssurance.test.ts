@@ -1104,7 +1104,7 @@ describe("Pairwise Matrix #2 & Pure Agent Logic — Context Budget, Unified Diff
 		// An error that is more than silence keeps its words: they say what to do. So does one that has another cause.
 		for (const said of ["500: model requires more system memory (9 GiB) than is available", "Cannot connect to API: self signed certificate in certificate chain", "MCP server docs failed to connect", "Tool read: connection timed out to share", "litellm.Timeout: Connection timed out. Timeout passed=600.0"]) expect(whyFailed(said)).toBe(said);
 		expect(triesAgain("500: model requires more system memory (9 GiB)\n than is available", 3)).toBe("The model's server answered with an error: 500: model requires more system memory (9 GiB) than is available. Trying again (3 times so far)…");
-		expect(["connect ECONNREFUSED 127.0.0.1:11434", "fetch failed", "Connection error."].map(notReached)).toEqual([true, true, true]);
+		expect(["connect ECONNREFUSED 127.0.0.1:11434", "fetch failed", "Connection error.", "dial tcp 10.0.0.5:11434: connect: connection timed out"].map(notReached)).toEqual([true, true, true, true]);
 		// cutNote & groupModels & decideModel (REQ-03, REQ-04).
 		expect(cutNote(false, true)).toBeNull();
 		expect(cutNote(true, true)).toContain("most likely the start");

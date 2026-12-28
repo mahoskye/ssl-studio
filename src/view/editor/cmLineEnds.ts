@@ -95,9 +95,9 @@ export const clickBesideGoesToTheEnd = (): Extension =>
 			const { pos, assoc } = view.posAndSideAtCoords({ x, y }, false);
 			const line = view.state.doc.lineAt(pos);
 			const words = seen.get(line.from) ?? (endFrom(view, pos) === null ? null : view.coordsAtPos(pos, -1));
-			if (!words || x <= words.right || y < words.top) return { pos, assoc };
+			if (!words || x <= words.right || y < words.top) return { pos, assoc, beside: false };
 			seen.set(line.from, words);
-			return { pos: line.to, assoc: -1 as const };
+			return { pos: line.to, assoc: -1 as const, beside: true };
 		};
 		let start = placeOf(press);
 		let before = view.state.selection;
@@ -109,7 +109,8 @@ export const clickBesideGoesToTheEnd = (): Extension =>
 				before = before.map(changes);
 			},
 			get(event, extend) {
-				const { pos, assoc } = isStill(event, press) ? start : placeOf(event);
+				// Pressed beside the words, or where they have moved from under it since, a hand that only trembles marks nothing.
+				const { pos, assoc } = isStill(event, press) && (start.beside || placeOf(press).pos !== start.pos) ? start : placeOf(event);
 				if (extend) return before.replaceRange(before.main.extend(pos, pos, assoc));
 				return EditorSelection.create([start.pos === pos ? EditorSelection.cursor(pos, assoc) : EditorSelection.range(start.pos, pos, undefined, undefined, assoc)]);
 			},
