@@ -99,7 +99,8 @@ export class Browser {
 		rmSync(file, { force: true });
 		const proc = Bun.spawn([findChrome(), "--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, `--window-size=${size.width},${size.height}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false", "about:blank"], { stdout: "ignore", stderr: "ignore" });
 		let port = "";
-		for (let i = 0; i < 100 && !port; i++) {
+		// Half a second here, and many on a machine that has just been started.
+		for (let i = 0; i < 400 && !port && proc.exitCode === null; i++) {
 			await sleep(100);
 			if (existsSync(file)) port = readFileSync(file, "utf8").split("\n")[0]!.trim();
 		}
