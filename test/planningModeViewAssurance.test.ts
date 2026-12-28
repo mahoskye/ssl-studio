@@ -2583,6 +2583,28 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		}
 	});
 
+	test("[REQ-06] with the chosen step taken out by somebody else nothing is chosen, and Delete takes no neighbour", async () => {
+		const { path, shown, done } = drawnChart();
+		const model = documents.get(path)!.model;
+		const { printPlan } = await import("../src/view/plan/model");
+		const ids = () => JSON.parse(model.getValue()).nodes.map((n: any) => n.id);
+		const before = ids();
+		setState((s) => void (s.cursor = { ...s.cursor, line: 1 + model.getValue().split("\n").findIndex((line: string) => line.includes('"id": "n2"')) }));
+		flush();
+		try {
+			const left = before.filter((id: string) => id !== "n2");
+			// Its stage is still named above, so that another step is on its line now.
+			const without = () => {
+				const plan = JSON.parse(model.getValue());
+				model.setValue(printPlan({ ...plan, nodes: plan.nodes.filter((n: any) => n.id !== "n2"), edges: [] }));
+				flush();
+			};
+			await shown({ width: 1200, height: 800 }, without, () => expect(ids()).toEqual(left), "Delete", () => expect(ids()).toEqual(left));
+		} finally {
+			done();
+		}
+	});
+
 	test("[REQ-04] a chart whose nodes are all gone begins again with a start and what was asked for", async () => {
 		const { path, shown, done } = drawnChart();
 		const kinds = () => JSON.parse(documents.get(path)!.model.getValue()).nodes.map((n: any) => n.kind);

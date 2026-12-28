@@ -1726,8 +1726,7 @@ export function MarkdownInspector() {
 			const cur = editingProp();
 			if (cur) commitInlinePropertyEdit(cur.key, cur.value, typed, cur.isDate, openedOn);
 		};
-		// The property is found again by its name.
-		const box = typedBox(holdsPendingEdit, { of: () => openedOn?.path, stays: true });
+		const box = typedBox(holdsPendingEdit, { of: () => openedOn?.path });
 		onCleanup(box.release);
 		return (
 			<input

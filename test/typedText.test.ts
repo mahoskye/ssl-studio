@@ -1,10 +1,11 @@
 // What is typed in a box of a view, and in no document yet, when somebody else changes a file: the agent, or another
-// program on the disk (`settleTyping`, state.ts).
+// program on the disk (`boxLeft`, state.ts; ADR 0110).
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { flush, snapshot } from "solid-js";
-import { connectTestRpc, disconnectTestRpc, files, first, openFile, resetAll, setState, state, typeInto } from "./viewWithFakeServer";
+import { connectTestRpc, disconnectTestRpc, files, first, openFile, resetAll, setState, state, typeInto, until } from "./viewWithFakeServer";
 
-const { documents, fileChangedOnDisk, holdsPendingEdit, settleTyping } = await import("../src/view/state");
+const { boxLeft, boxOpen, commitPendingEdits, documents, fileChangedOnDisk, holdsPendingEdit } = await import("../src/view/state");
+const { runEditorTool, waits } = await import("../src/view/agent/editorTools");
 const { sayNotPutIn } = await import("../src/view/notPutIn");
 
 const LEVELS = "/ws/Levels.ssl";
@@ -14,12 +15,16 @@ const open = async (path: string, text: string) => {
 	await openFile(path, { keep: true });
 	flush();
 };
-/** A box with words in it for `path`, and what became of them. */
-const box = (path: string | undefined, take: () => void = () => {}, stays = false) => {
-	const its = { words: true, asked: 0 };
-	const release = holdsPendingEdit(() => { if (its.words) its.asked++, (its.words = false), take(); }, () => its.words, path ? { of: () => path, stays } : {});
-	return Object.assign(its, { release });
+/** A box for `path` that somebody is at, and how often its words were asked for. Without a `path` it says none. */
+const box = (path: string | undefined, take: () => void = () => {}) => {
+	const its = { open: true, asked: 0 };
+	const release = holdsPendingEdit(() => { if (its.open) its.asked++, leave(), take(); }, () => its.open, path ? { of: () => path } : {});
+	/** Left without a word: Escape. */
+	const leave = () => void (its.open = false);
+	return Object.assign(its, { release, leave });
 };
+const text = (path: string) => documents.get(path)!.model.getValue();
+const marked = (path: string) => [Boolean(snapshot(state).dirty[path]), Boolean(snapshot(state).conflicts[path])];
 
 beforeAll(connectTestRpc);
 afterAll(disconnectTestRpc);
@@ -31,34 +36,76 @@ beforeEach(() => {
 });
 
 describe("what is typed in a box while somebody else changes a file", () => {
-	test("goes in first where it is for a line of that file, and is left alone everywhere else", async () => {
-		const [line, elsewhere, step, search] = [box(LEVELS), box(RAIN), box(LEVELS, undefined, true), box(undefined)];
-		await settleTyping(LEVELS);
-		expect([line, elsewhere, step, search].map((each) => each.asked)).toEqual([1, 0, 0, 0]);
-		for (const each of [line, elsewhere, step, search]) each.release();
-	});
-
-	test("does not go in in the middle of a word", async () => {
+	test("stays in its box, and the file is read when that is left", async () => {
+		await open(LEVELS, "nLevel := 1;\n");
 		const line = box(LEVELS);
-		let since = 0;
-		const settled = settleTyping(LEVELS, () => since);
+		files.disk.set(LEVELS, { text: "nLevel := 7;\n", mtime: 2 });
+		await fileChangedOnDisk(LEVELS);
+		await fileChangedOnDisk(LEVELS);
+		// The later of two changes counts, also when the first is read last.
+		files.disk.set(LEVELS, { text: "nLevel := 8;\n", mtime: 3 });
 		await Bun.sleep(150);
-		expect(line.asked).toBe(0);
-		since = 5000;
-		await settled;
-		expect(line.asked).toBe(1);
+		flush();
+		expect([line.asked, line.open, text(LEVELS), marked(LEVELS)]).toEqual([0, true, "nLevel := 1;\n", [false, false]]);
+		line.leave();
+		await until(() => text(LEVELS) === "nLevel := 8;\n");
+		expect(marked(LEVELS)).toEqual([false, false]);
 		line.release();
 	});
 
-	test("is an unsaved change like any other when the file changes on the disk, and the file is not read over it", async () => {
+	test("is an unsaved change like any other once its box is left, and the file is not read over it", async () => {
 		await open(LEVELS, "nLevel := 1;\n");
 		const line = box(LEVELS, () => typeInto(LEVELS, "nLevel := 2;\n"));
 		files.disk.set(LEVELS, { text: "nLevel := 7;\n", mtime: 2 });
 		await fileChangedOnDisk(LEVELS);
+		commitPendingEdits();
+		await until(() => marked(LEVELS)[1]!);
+		expect([text(LEVELS), marked(LEVELS)]).toEqual(["nLevel := 2;\nnLevel := 1;\n", [true, true]]);
+		// With other edits unsaved there is nothing to wait for: the file is marked at once, and the box stays.
+		line.open = true;
+		setState((s) => void delete s.conflicts[LEVELS]);
 		flush();
-		expect(documents.get(LEVELS)!.model.getValue()).toBe("nLevel := 2;\nnLevel := 1;\n");
-		expect([snapshot(state).dirty[LEVELS], snapshot(state).conflicts[LEVELS]]).toEqual([true, true]);
+		await fileChangedOnDisk(LEVELS);
+		flush();
+		expect([line.open, marked(LEVELS)]).toEqual([true, [true, true]]);
 		line.release();
+	});
+
+	test("holds up its own file and no other, and one that names none the file in front", async () => {
+		await open(RAIN, "nRain := 1;\n");
+		await open(LEVELS, "nLevel := 1;\n");
+		const line = box(RAIN);
+		expect([LEVELS, RAIN].map(boxOpen)).toEqual([false, true]);
+		line.release();
+		const notes = box(undefined);
+		expect([LEVELS, RAIN].map(boxOpen)).toEqual([true, false]);
+		expect(await boxLeft(RAIN)).toBe(true);
+		expect(await boxLeft(LEVELS, 120)).toBe(false);
+		notes.release();
+		expect(await boxLeft(LEVELS, 0)).toBe(true);
+	});
+
+	test("holds up the agent's edit, which goes in when the box is left and is refused when that takes too long", async () => {
+		await open(LEVELS, "nLevel := 1;\n");
+		(documents.get(LEVELS)!.model as any).deltaDecorations = () => [];
+		const line = box(LEVELS, () => typeInto(LEVELS, "nGauge := 4;\n"));
+		const edit = () => runEditorTool({ name: "edit", args: { path: "Levels.ssl", old_text: "nLevel := 1;", new_text: "nLevel := 3;" } }, () => true);
+		const { typing } = waits;
+		waits.typing = 120;
+		try {
+			expect(await edit()).toEqual({ failed: true, text: expect.stringContaining("is typing in Levels.ssl at this moment, so nothing was changed") });
+			expect([line.open, text(LEVELS)]).toEqual([true, "nLevel := 1;\n"]);
+			waits.typing = 5000;
+			const made = edit();
+			await Bun.sleep(150);
+			expect([line.open, text(LEVELS)]).toEqual([true, "nLevel := 1;\n"]);
+			commitPendingEdits();
+			expect((await made).failed).toBeFalsy();
+			expect(text(LEVELS)).toBe("nGauge := 4;\nnLevel := 3;\n");
+		} finally {
+			waits.typing = typing;
+			line.release();
+		}
 	});
 
 	test("is handed back to copy where it can go nowhere", () => {

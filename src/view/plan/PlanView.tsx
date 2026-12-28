@@ -1002,7 +1002,21 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		},
 	);
 	const selectedNode = () => plan()?.nodes.find((n) => n.id === selected());
+	/** How often something was chosen here, and the step that was chosen when that was last looked at. */
+	let choices = 0;
+	let was: { id: string | null; choices: number } = { id: null, choices };
+	// With a chosen step that somebody else takes out, nothing is chosen. The cursor stays on its line, which is a
+	// neighbour's then, and Delete took that one.
+	createEffect(
+		() => [selected(), validNodeIds()] as const,
+		([id, valid]) => {
+			const lost = was.id !== null && !valid.has(was.id) && was.choices === choices;
+			was = { id, choices };
+			if (lost && id && untrack(() => state.activeGroup) === props.group) select(null);
+		},
+	);
 	const moveCursor = (line: number) => {
+		choices++;
 		editors[props.group]?.setSelection(new monaco.Range(line, 1, line, 1));
 		setState((s) => {
 			s.activeGroup = props.group;
@@ -4640,7 +4654,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 								let inputEl: HTMLInputElement | undefined;
 								let settled = false;
 								// A step is found again by its number, so an edit of the agent's elsewhere in the chart leaves the box open.
-								const typed = typedBox(holdsPendingEdit, { of: () => untrack(() => props.path), stays: true });
+								const typed = typedBox(holdsPendingEdit, { of: () => untrack(() => props.path) });
 								onCleanup(typed.release);
 								const take = (value: string, back?: boolean) => {
 									settled = true;

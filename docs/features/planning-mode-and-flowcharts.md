@@ -188,6 +188,9 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | End moved by hand | Moved once more | It stands where it was put. Only ends that nobody moved are drawn in to their question. |
 | `2026-12-27` | Step being named | Closed by the agent | The box stays open while the chart changes elsewhere. If the step is gone, the words are given back. |
 | `2026-12-27` | Redo on the chart | Chose the old arrow | What was chosen after the edit is chosen again. |
+| `2026-12-27` | Cut and paste again | Test link was lost | A step that is put back has its tests and its stage's place again (`REQ-06`). |
+| `2026-12-27` | Step taken outside | Neighbour was chosen | Nothing is chosen when somebody else takes the chosen step out (`REQ-06`). |
+| `2026-12-27` | Number of a new step | Took a built end's | No step gets the number of a start or an end that was built (`REQ-04`). |
 
 ## 6. Verification & Traceability
 

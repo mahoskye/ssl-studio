@@ -512,6 +512,14 @@ async function captureSolidDiagnostics(fn: () => Promise<void> | void): Promise<
 	return found;
 }
 
+/** How many turns of the loop have gone since the view last asked its backend something or was answered. */
+let quiet = 0;
+/** Waits, and then for as long as questions and answers still go to and fro: on a busy computer a time alone is too short. */
+async function rest(ms: number) {
+	await Bun.sleep(ms);
+	for (quiet = 0; quiet < 4; quiet++) await Bun.sleep(1);
+}
+
 async function withMockBackendWs<T>(
 	handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
 	fn: (ctx: { push: <K extends keyof BackendEvents>(event: K, payload: BackendEvents[K]) => void }) => Promise<T>,
@@ -532,8 +540,10 @@ async function withMockBackendWs<T>(
 			},
 			async message(ws, raw) {
 				const call = JSON.parse(String(raw)) as { id: number; method: string; args: unknown[] };
+				quiet = 0;
 				try {
 					const result = await handler(call.method, call.args);
+					quiet = 0;
 					ws.send(JSON.stringify({ id: call.id, result }));
 				} catch (err: any) {
 					ws.send(JSON.stringify({ id: call.id, error: String(err?.message ?? err) }));
@@ -1028,7 +1038,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				(document as any).querySelectorAll = (selector: string) => (selector.includes("data-message-for") ? [area] : []);
 				try {
 					await startAmend("/ws");
-					await Bun.sleep(60);
+					await rest(60);
 				} finally {
 					(document as any).querySelectorAll = query;
 				}
@@ -1306,16 +1316,16 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 		const listening = provider.onDidChange(() => asked++);
 		// Without a conflict there is nothing to ask for.
 		left();
-		await Bun.sleep(5);
+		await rest(5);
 		expect(asked).toBe(0);
 		model.setValue("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n");
 		left();
-		await Bun.sleep(5);
+		await rest(5);
 		expect(asked).toBe(1);
 		expect(provider.provideCodeLenses(model).lenses.map((each: any) => each.command.title)).toEqual(["Accept current", "Accept incoming", "Accept both"]);
 		stop();
 		left();
-		await Bun.sleep(5);
+		await rest(5);
 		expect(asked).toBe(1);
 		listening.dispose();
 
@@ -1541,7 +1551,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				(document as any).querySelectorAll = (selector: string) => (selector.includes("data-message-for") ? [{ dataset: { messageFor: "/ws" }, value: "Merge", focus: () => reached.push("message"), setSelectionRange: () => {} }] : []);
 				try {
 					await stageSettled("/ws/settings.csv");
-					await Bun.sleep(60);
+					await rest(60);
 				} finally {
 					document.querySelectorAll = query;
 				}
@@ -1604,7 +1614,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				// Cursor at line 4 while saved disk file only has 2 lines -> warns about past saved disk EOF
 				blameResult = null;
 				runCommand("git-blame-line");
-				await Bun.sleep(40);
+				await rest(40);
 				flush();
 				expect(snapshot(state).messages.some((m) => /past the end of the saved file|unsaved/i.test(m.text))).toBe(true);
 
@@ -1620,7 +1630,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 					return null;
 				};
 				runCommand("git-blame-line");
-				await Bun.sleep(40);
+				await rest(40);
 				flush();
 				expect(seenBlameTitle).toMatch(/unsaved edits.*saved disk line/i);
 
@@ -1690,7 +1700,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 					return d;
 				});
 				flush();
-				await Bun.sleep(20);
+				await rest(20);
 				// Non-Git secondary folder must NOT call gitBase by falling back to Primary!
 				expect(baseCalls).toEqual([]);
 				expect(modelChangeCb).not.toBeNull();
@@ -1698,7 +1708,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				// Switch to a tracked file in RepoA while editor still holds plainModel (mismatched model!) -> marks MUST clear, not draw onto wrong model!
 				setActiveMarkPath("/repoA/tracked.ssl");
 				flush();
-				await Bun.sleep(20);
+				await rest(20);
 				expect(baseCalls).toContain("/repoA/tracked.ssl");
 				expect(applied.at(-1)).toEqual([]);
 
@@ -1924,7 +1934,7 @@ describe("27-theme WCAG AA contrast sweep, XSS guard & panel/StatusBar contracts
 				});
 				flush();
 				runCommand("git-blame-line");
-				await Bun.sleep(40);
+				await rest(40);
 				flush();
 				const msgs = snapshot(state).messages.map((m) => m.text);
 				expect(msgs.some((t) => /past the end of the saved file on disk \(2 lines\)/i.test(t))).toBe(true);
@@ -1939,7 +1949,7 @@ describe("27-theme WCAG AA contrast sweep, XSS guard & panel/StatusBar contracts
 				});
 				flush();
 				runCommand("git-blame-line");
-				await Bun.sleep(40);
+				await rest(40);
 				flush();
 				expect(baseCalls).toEqual([]);
 				expect(snapshot(state).messages.some((m) => /outside Git or untracked/i.test(m.text))).toBe(true);
@@ -2326,7 +2336,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 					return "diff";
 				};
 				runCommand("git-blame-line");
-				await Bun.sleep(40);
+				await rest(40);
 				flush();
 				expect(calls.some((c) => c.startsWith("gitCommitFile:"))).toBe(false);
 				expect(review()).toBeNull();
@@ -2383,7 +2393,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				expect(documents.has("/wsA/keep.ssl")).toBe(true);
 				releaseSizes = () => {};
 				const recPromise = reconcileOpenTabsForRepo("/wsA");
-				await Bun.sleep(15);
+				await rest(15);
 				setState((s) => {
 					s.workspace = structuredClone(wsOther);
 				});
@@ -2496,7 +2506,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 							s.workspace = structuredClone(wsA);
 						});
 						flush();
-						await Bun.sleep(25);
+						await rest(25);
 						await refreshGit();
 						flush();
 
@@ -2523,7 +2533,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 						const callsBeforeReset = repoCallCount;
 						await handleRemoteWorkspaceChange(structuredClone(wsA), "reset");
 						flush();
-						await Bun.sleep(25);
+						await rest(25);
 
 						// Even while GitPanel was unmounted, full reset wiped module-level drafts/filter/focus AND re-polled useGit!
 						expect(ps.drafts()).toEqual({});
@@ -2744,7 +2754,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 					Start();
 				});
 				flush();
-				await Bun.sleep(25);
+				await rest(25);
 				d1?.();
 				d1 = undefined;
 				createRoot((d) => {
@@ -2925,7 +2935,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 						s.workspace = structuredClone(ws);
 					});
 					flush();
-					await Bun.sleep(25);
+					await rest(25);
 					await openFile("/peer/a.ssl", { keep: true });
 					expect(gitStatus()?.files[0]?.staged).toBeNull();
 					const verBefore = gitVersion();
@@ -2933,7 +2943,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 					// 1. Peer stage notification updates gitStatus and bumps gitVersion (for gitMarks / Graph)
 					stagedNow = true;
 					push("gitChanged", { repoRoot: "/peer" });
-					await Bun.sleep(30);
+					await rest(30);
 					expect(gitStatus()?.files[0]?.staged).toBe("modified");
 					expect(gitVersion()).toBeGreaterThan(verBefore);
 
@@ -2941,7 +2951,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 					diskText = ":RETURN 99;\n";
 					const sizesBefore = sizesCalls;
 					push("gitChanged", { repoRoot: "/peer", diskChanged: true });
-					await Bun.sleep(40);
+					await rest(40);
 					expect(sizesCalls).toBeGreaterThan(sizesBefore);
 					expect(documents.get("/peer/a.ssl")?.model.getValue()).toBe(":RETURN 99;\n");
 				} finally {
@@ -3019,7 +3029,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 					language: "ssl",
 					onAccept: () => {},
 				});
-				await Bun.sleep(10);
+				await rest(10);
 
 				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
 				flush();
@@ -3260,7 +3270,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 						s.messages = [];
 					});
 					const staleInit = mounted.initRepoFor("/c38", false);
-					await Bun.sleep(10);
+					await rest(10);
 					expect(ps.initializing()).toBe(true);
 
 					// Reset workspace and start a brand-new init in the new workspace
@@ -3268,7 +3278,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 					flush();
 					expect(ps.initializing()).toBe(false);
 					const freshInit = mounted.initRepoFor("/c38", false);
-					await Bun.sleep(10);
+					await rest(10);
 					expect(ps.initializing()).toBe(true);
 
 					// Now resolve the STALE first init -> must NOT notify or clear freshInit's initializing() flag!
@@ -3292,7 +3302,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 						s.messages = [];
 					});
 					const staleStageAll = mounted.stageAll();
-					await Bun.sleep(10);
+					await rest(10);
 					await handleRemoteWorkspaceChange(structuredClone(wsA2), "reset");
 					flush();
 					setState((s) => {
@@ -3370,7 +3380,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 				});
 				try {
 					flush();
-					await Bun.sleep(25);
+					await rest(25);
 					expect(baseCalls).toEqual(["/repoA/tracked.ssl"]);
 					expect(applied.at(-1)?.length).toBeGreaterThan(0);
 
@@ -3388,7 +3398,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 					baseCalls.length = 0;
 					setActiveMarkPath("/newPlainC/plain.ssl");
 					flush();
-					await Bun.sleep(25);
+					await rest(25);
 					expect(baseCalls).toEqual([]);
 				} finally {
 					dispose();
@@ -3446,12 +3456,12 @@ describe("a change that is shown follows what git has of the file", () => {
 			// A part of it is staged elsewhere: the left side is what is staged.
 			Object.assign(at, { index: "a2\n", staged: "modified" });
 			await refreshGit();
-			await Bun.sleep(20);
+			await rest(20);
 			flush();
 			expect(reviewNow()).toMatchObject({ original: "a2\n", proposed: "b\n", compare: { left: "As it is staged" } });
 			Object.assign(at, { head: "b\n", index: "b\n", staged: null, unstaged: null });
 			await refreshGit();
-			await Bun.sleep(20);
+			await rest(20);
 			flush();
 			expect(reviewNow()).toMatchObject({ original: "b\n", proposed: "b\n", same: "Nothing differs any more: a.ssl is as the last commit has it." });
 		});
@@ -3500,35 +3510,35 @@ describe("a change that is shown follows what git has of the file", () => {
 				for (const told of shownDiff.told) told();
 				shownDiff.line = 3;
 				partStep()!.take();
-				await Bun.sleep(20);
+				await rest(20);
 				flush();
 				expect(calls).toHaveLength(1);
 				expect(calls[0]![1]).toMatchObject({ original: "a\nb\nc\n", changes: [{ from: 3, fromEnd: 4, to: 3, toEnd: 5 }] });
 				// The texts are new and the changes are still those of before: pressing again does nothing.
 				expect(reviewNow()!.original).toBe(at.disk);
 				partStep()!.take();
-				await Bun.sleep(20);
+				await rest(20);
 				expect(calls).toHaveLength(1);
 				shownDiff.changes = [];
 				for (const told of shownDiff.told) told();
-				await Bun.sleep(5);
+				await rest(5);
 				flush();
 				// The next comparison has its own changes again, and they are staged.
 				Object.assign(at, { index: "a\nb\nC\nD\n", unstaged: "modified" });
 				await refreshGit();
-				await Bun.sleep(20);
+				await rest(20);
 				flush();
 				// Still those of a text before: refused with a word.
 				shownDiff.changes = [line(3)];
 				shownDiff.line = 3;
 				partStep()!.take();
-				await Bun.sleep(20);
+				await rest(20);
 				expect(calls).toHaveLength(1);
 				shownDiff.changes = [line(1)];
 				shownDiff.line = 1;
 				for (const told of shownDiff.told) told();
 				partStep()!.take();
-				await Bun.sleep(20);
+				await rest(20);
 				expect(calls).toHaveLength(2);
 				expect(calls[1]![1]).toMatchObject({ original: "a\nb\nC\nD\n", changes: [{ from: 1, fromEnd: 2, to: 1, toEnd: 2 }] });
 			} finally {
@@ -3568,7 +3578,7 @@ describe("a change that is shown follows what git has of the file", () => {
 				setState((s) => void (s.cursor = { line, column: 1 }));
 				flush();
 				runCommand(id);
-				await Bun.sleep(30);
+				await rest(30);
 				flush();
 				return takeReveal("/follow/a.ssl")?.line;
 			};
@@ -3582,7 +3592,7 @@ describe("a change that is shown follows what git has of the file", () => {
 			for (const lands of [3, 3, 15, 20]) {
 				steps.push(await from(1, "next-change"));
 				there = lands;
-				await Bun.sleep(5);
+				await rest(5);
 			}
 			gone();
 			// Then somebody went to line 15.
@@ -3610,7 +3620,7 @@ describe("a change that is shown follows what git has of the file", () => {
 			flush();
 			failing = true;
 			await refreshGit();
-			await Bun.sleep(20);
+			await rest(20);
 			flush();
 			expect(reviewNow()).toMatchObject({ original: "a\n", proposed: "b\n" });
 			expect(reviewNow()!.same).toBeUndefined();
@@ -3822,7 +3832,7 @@ describe("tags, single commits and the graph", () => {
 				};
 				pick("origin/PLR-760");
 				runCommand("git-merge-branch");
-				await Bun.sleep(30);
+				await rest(30);
 				// What the branch one is on has not from its remote is a pull, and not among them.
 				expect(offered).toEqual(["labels (Labels)", "old", "sheets", "origin/labels (1 commit that labels here does not have)", "origin/PLR-760 (Confirm)"]);
 				expect(calls).toEqual([["refs/remotes/origin/PLR-760", "/tags"]]);
@@ -3836,7 +3846,7 @@ describe("tags, single commits and the graph", () => {
 					flush();
 					const panel = gitPanelStateForTest().mounted()!;
 					const brought = async () => {
-						await Bun.sleep(40);
+						await rest(40);
 						flush();
 						return panel.graph().brought;
 					};
@@ -3872,7 +3882,7 @@ describe("tags, single commits and the graph", () => {
 							GitPanel();
 						});
 						flush();
-						await Bun.sleep(40);
+						await rest(40);
 						flush();
 						const again = gitPanelStateForTest().mounted()!;
 						return [again.graph().brought[0], again.expandedCommit()];
@@ -3909,7 +3919,7 @@ describe("tags, single commits and the graph", () => {
 					for (const [follows, there] of [[undefined, ["main", "origin/pear"]], ["origin/pear", ["main"]]] as const) {
 						upstream = follows;
 						runCommand("git-merge-branch");
-						await Bun.sleep(30);
+						await rest(30);
 						expect(offered).toEqual([...there]);
 					}
 				} finally {
@@ -3985,9 +3995,9 @@ describe("tags, single commits and the graph", () => {
 					});
 					flush();
 					runCommand("git-review-branch");
-					await Bun.sleep(60);
+					await rest(60);
 					flush();
-					await Bun.sleep(20);
+					await rest(20);
 					flush();
 					expect(titles).toEqual(["Select repository — Review Branch", "lib — Review a branch"]);
 					expect(gitPanelStateForTest().focusedRepo()).toBe("/lib");
@@ -3996,7 +4006,7 @@ describe("tags, single commits and the graph", () => {
 					flush();
 					const said = state.messages.length;
 					runCommand("git-stage-all");
-					await Bun.sleep(60);
+					await rest(60);
 					expect(snapshot(state).messages.slice(said).map((one) => one.text)).toEqual(["Everything that is changed is staged already."]);
 				} finally {
 					dispose();
@@ -4040,7 +4050,7 @@ describe("tags, single commits and the graph", () => {
 				let dispose = () => {};
 				const run = async (id: string) => {
 					runCommand(id);
-					await Bun.sleep(80);
+					await rest(80);
 					flush();
 					return calls.splice(0);
 				};
@@ -4155,7 +4165,7 @@ describe("tags, single commits and the graph", () => {
 					const panel = gitPanelStateForTest().mounted()!;
 					const settled = async (done: () => boolean) => {
 						for (let n = 0; n < 100 && !done(); n++) {
-							await Bun.sleep(5);
+							await rest(5);
 							flush();
 						}
 					};

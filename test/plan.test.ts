@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { addAfter, addBranch, addCall, addEnd, addPlanTest, canEnd, checkPlan, checkRefs, connect, duplicateNode, findingLine, hasManualLayout, insertOnEdge, isPlanPath, newPlan, nodeAtLine, nodeLines, parsePlan, planTestsOf, printPlan, removeEdge, removeNode, removePlanTest, renameGroup, resetPlanLayout, reverseEdge, setDecision, setEdgeLabel, setEdgeRoute, setGroup, setGroupOffset, setKind, setNodeOffset, setText, updatePlanTest, type Plan, toEnd } from "../src/view/plan/model";
+import { copySteps, pasteSteps } from "../src/view/plan/assist";
 
 const sample = readFileSync(join(import.meta.dir, "../fixtures/workspace/design/Release.plan.json"), "utf8");
 const parsed = (text: string) => parsePlan(text).plan!;
@@ -15,6 +16,25 @@ describe("reading and printing a plan", () => {
 		const without = removeNode(built, step.select!)!.plan;
 		expect(addAfter({ ...without, tests: undefined } as unknown as Plan, "n1").select).toBe("n4");
 		expect(addAfter({ ...without, tests: built.tests } as Plan, "n1").select).toBe("n8");
+		// Starts and ends are of no unit: a build keeps them by their numbers alone.
+		expect(addAfter({ ...without, built: { units: [], nodes: { n1: "a", n3: "b", n9: "c" } }, tests: undefined } as unknown as Plan, "n1").select).toBe("n10");
+	});
+	test("a step that is cut and put back has its tests and its stage as they were, and a copy takes neither along", () => {
+		const step = addAfter(newPlan("Levels"), "n1", "step", "Read the gauge");
+		const staged = setGroup(step.plan, step.select!, "At the river");
+		const plan = { ...staged, groups: staged.groups.map((g) => ({ ...g, offset: { x: 40, y: 10 } })), tests: [{ id: "t1", title: "At noon", node: step.select }, { id: "t2", title: "By night" }] } as Plan;
+		copySteps(plan, new Set([step.select!]), "/ws/levels.plan.json");
+		const cut = removeNode(plan, step.select!)!.plan;
+		expect([cut.groups, planTestsOf(cut).map((t) => t.node)]).toEqual([[], [undefined, undefined]]);
+		const back = pasteSteps(cut, "/ws/levels.plan.json")!;
+		expect(back.pastedIds).toEqual([step.select!]);
+		expect([back.plan.groups, planTestsOf(back.plan)]).toEqual([plan.groups, planTestsOf(plan)]);
+		// A test that is another step's by now stays with that one.
+		const given = { ...cut, tests: planTestsOf(cut).map((t) => (t.id === "t1" ? { ...t, node: "n1" } : t)) } as Plan;
+		expect(planTestsOf(pasteSteps(given, "/ws/levels.plan.json")!.plan).map((t) => t.node)).toEqual(["n1", undefined]);
+		const beside = pasteSteps(plan, "/ws/levels.plan.json")!;
+		expect(beside.pastedIds).not.toEqual([step.select!]);
+		expect([beside.plan.groups, planTestsOf(beside.plan)]).toEqual([plan.groups, planTestsOf(plan)]);
 	});
 	test("names a plan by its file", () => {
 		expect(isPlanPath("design/Release.plan.json")).toBe(true);

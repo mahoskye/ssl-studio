@@ -163,6 +163,7 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Line being typed in | Lost with the file | The file changes on disk or by the agent: the line goes in first, as an unsaved change. |
 | `2026-12-27` | Words with no place | Gone with the box | A notice says so, with the words and “Copy it”. |
 | `2026-12-27` | Undo in Blocks | To an earlier card | Undoing an edit chooses the card it was made on, not one that was moved before. |
+| `2026-12-27` | Open box | Shut by a change | A file that changes on the disk is read once the box somebody types in is left (`REQ-05`). |
 
 ## 6. Verification & Traceability
 

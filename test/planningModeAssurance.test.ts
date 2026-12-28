@@ -1378,8 +1378,8 @@ describe("Cycle 3 Adversarial Ratchets — Prototype Keys, Mermaid Injection & P
 		expect(pasted.plan.nodes.find((n) => n.text === "Format value")?.group).toBe("g2");
 		expect(pasted.plan.nodes.find((n) => n.text === "Needs review?")?.group).toBe("g3");
 		expect(pasted.plan.nodes.find((n) => n.text === "Compute score")?.group).toBe("g4");
-		// Pasting a node whose group ID isn't in clip.groupNames must NEVER read Object.prototype.toString
-		const clipMissingGroup = { ...clip, groupNames: {} };
+		// Pasting a node whose stage isn't in clip.groups must NEVER read Object.prototype.toString
+		const clipMissingGroup = { ...clip, groups: [] };
 		const pastedNoCrash = pastePlanSelection(targetPlan, clipMissingGroup, "DOWN", 36, "/ws/B.plan.json");
 		expect(pastedNoCrash.pastedIds).toHaveLength(4);
 

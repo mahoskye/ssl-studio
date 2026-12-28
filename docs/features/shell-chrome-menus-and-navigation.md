@@ -379,6 +379,7 @@ and crash recovery.
 | `2026-12-27` | Narrow, on the right | It took the keyboard | A panel that is only shown leaves it where it is. |
 | `2026-12-27` | Command list | Our names only | VS Code's names find the commands too, and a name typed out comes first (`REQ-08`). |
 | `2026-12-27` | Chart beside commits | Palette in its place | Source control stays in the side panel when a chart comes to the front (`REQ-03`). |
+| `2026-12-27` | Changed on disk | Card until closed | The notice goes in time, as others do; the tab and the line over the text say it (`REQ-16`). |
 
 ---
 

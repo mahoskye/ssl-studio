@@ -1,7 +1,7 @@
 // The view of a file in conflict: text for as long as there is something to settle, and what is typed meanwhile (ADR 0110).
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { flush, snapshot } from "solid-js";
-import { connectTestRpc, disconnectTestRpc, files, first, openFile, resetAll, setState, state, typeInto } from "./viewWithFakeServer";
+import { connectTestRpc, disconnectTestRpc, files, first, openFile, resetAll, setState, sleep, state, typeInto, until } from "./viewWithFakeServer";
 
 const { editorMode, focusRequest, holdsPendingEdit, openToSide, setEditorMode, setTableTextMode, tableTextMode } = await import("../src/view/state");
 const { refreshGit } = await import("../src/view/git");
@@ -63,29 +63,20 @@ describe("a file in conflict", () => {
 		expect(tableTextMode(STATIONS, 0)).toBe(true);
 	});
 
-	test("[REQ-26] is not turned to its text before a box that is open in its view has handed its words over", async () => {
+	test("[REQ-26] is not turned to its text while somebody is at a box in its view, and turns when that is left", async () => {
 		await open(LEVELS, ":RETURN 1;\n");
 		setEditorMode(0, "blocks");
 		flush();
-		let handed = 0;
-		let words = true;
-		let takes = true;
-		const release = holdsPendingEdit(() => { handed++; if (takes) words = false; }, () => words);
+		let [handed, words] = [0, true];
+		const release = holdsPendingEdit(() => void handed++, () => words, { of: () => LEVELS });
 		await git(conflict(LEVELS));
-		expect([handed, editorMode(LEVELS, 0)]).toEqual([1, "text"]);
-		release();
-		await git();
-
-		// The script changed below the box and does not take its words: they stay in sight until the box is shut.
-		[handed, words, takes] = [0, true, false];
-		const shut = holdsPendingEdit(() => void handed++, () => words);
 		await git(conflict(LEVELS));
-		expect([handed > 0, editorMode(LEVELS, 0)]).toEqual([true, "blocks"]);
-		words = false;
-		shut();
-		await Bun.sleep(1);
+		await sleep(150);
 		flush();
-		expect(editorMode(LEVELS, 0)).toBe("text");
+		expect([handed, editorMode(LEVELS, 0)]).toEqual([0, "blocks"]);
+		words = false;
+		await until(() => (flush(), editorMode(LEVELS, 0) === "text"));
+		release();
 		await git();
 		setEditorMode(0, "text");
 	});

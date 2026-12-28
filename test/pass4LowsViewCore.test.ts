@@ -1373,6 +1373,29 @@ describe("What is said goes when it is no longer so, and what is left unsaved is
 		expect(standing()).toEqual([]);
 	});
 
+	test("that a file changed on disk is on its tab, and its notice goes when it was read; that it is gone stays", async () => {
+		const files = disk({ [A]: { text: "one\n", mtime: 1 }, [B]: { text: "two\n", mtime: 1 } });
+		await openAll(A, B);
+		for (const path of [A, B]) typeInto(path, "x");
+		flush();
+		files[A] = { text: "other\n", mtime: 5 };
+		files[B] = null;
+		const later = globalThis.setTimeout;
+		const read: (() => void)[] = [];
+		(globalThis as any).setTimeout = (run: () => void, ms: number) => (ms >= 5000 ? read.push(run) : later(run, ms));
+		try {
+			await fileChangedOnDisk(A);
+			await fileChangedOnDisk(B);
+		} finally {
+			globalThis.setTimeout = later;
+		}
+		expect(standing()).toHaveLength(2);
+		for (const run of read) run();
+		expect(standing()).toEqual(["b.ssl was deleted or moved on disk. Its unsaved edits are still open: save to put the file back."]);
+		expect(snapshot(state).conflicts[A]).toBe(true);
+		expect(snapshot(state).notices.slice(-2).map((m) => m.text.slice(0, 5))).toEqual(["a.ssl", "b.ssl"]);
+	});
+
 	test("an open file deleted on disk is marked and said, until it is there again", async () => {
 		const files = disk({ [A]: { text: "one\n", mtime: 1 }, [B]: { text: "two\n", mtime: 1 } });
 		await openAll(A, B);

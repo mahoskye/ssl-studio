@@ -7492,8 +7492,8 @@ describe("the agent's changes beside the person's, step after step (ADR 0106, AD
 		});
 	});
 
-	test("[REQ-21] the cell that is being typed in is put in its row before a table is written anew", async () => {
-		const { holdsPendingEdit, openFile } = await import("../src/view/state");
+	test("[REQ-21] a table is written anew only once the cell that somebody is typing in is left, and not over what is in it then", async () => {
+		const { commitPendingEdits, holdsPendingEdit, openFile } = await import("../src/view/state");
 		await onDisk({ "r.csv": "Name,Limit\nA,1\nB,2\n" }, async ({ call, now, typed }) => {
 			await openFile(at("r.csv"), { keep: true });
 			await call("read", { path: "r.csv" });
@@ -7502,9 +7502,13 @@ describe("the agent's changes beside the person's, step after step (ADR 0106, AD
 				if (!open) return;
 				open = false;
 				typed("r.csv", now("r.csv")!.split("\n").with(2, "B,99").join("\n"));
-			}, undefined, { of: () => at("r.csv") });
+			}, () => open, { of: () => at("r.csv") });
 			try {
-				const { text } = await call("create", { path: "r.csv", text: "Name,Limit\nNew,0\nA,1\nB,2" });
+				const written = call("create", { path: "r.csv", text: "Name,Limit\nNew,0\nA,1\nB,2" });
+				await Bun.sleep(120);
+				expect([open, now("r.csv")]).toEqual([true, "Name,Limit\nA,1\nB,2\n"]);
+				commitPendingEdits();
+				const { text } = await written;
 				// It is another text than the one that was read, and what the person typed stands in it.
 				expect(text).toContain("is there already");
 				expect(now("r.csv")).toBe("Name,Limit\nA,1\nB,99\n");

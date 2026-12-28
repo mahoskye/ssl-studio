@@ -278,7 +278,7 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Fetch, other branch | Nothing new | It says which branches and tags came, also when none is for the current one (`REQ-21`). |
 | `2026-12-27` | Stashes | In the palette only | A row under the changes says how many; it opens to their messages (`REQ-09`). |
 | `2026-12-27` | Typing after a save | Into a table's cell | A settled file has its view back once nothing of it is unsaved and no mark is left (`REQ-26`). |
-| `2026-12-27` | Conflict in Blocks | Open box taken away | What is typed in a box is handed over before the view turns to text (`REQ-26`). |
+| `2026-12-27` | Conflict in Blocks | Open box taken away | The view turns to text once the box that somebody types in is left (`REQ-26`). |
 | `2026-12-27` | Which repository | All were offered | A read-only one is left out where nothing can be done in it. With one left there is no question. |
 | `2026-12-27` | Asked about a stash | “stash@{0}” | The question has the stash's name, as its row has. |
 

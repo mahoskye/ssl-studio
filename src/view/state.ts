@@ -222,7 +222,11 @@ export function notify(text: string, kind: Message["kind"] = "info", action?: Me
 		s.messages = [...s.messages.filter((m) => !again(m)).slice(-4), message];
 		s.notices = [...s.notices.filter((m) => m.text !== shown).slice(1 - MAX_NOTICES), message];
 	});
-	if (now || (kind === "error" && action)) return;
+	if (!now && !(kind === "error" && action)) leavesInTime(id);
+}
+
+/** Takes a notice off the screen once there was time to read it. */
+function leavesInTime(id: number) {
 	const leave = () => {
 		if (noticesSeenNow()) return tuckAway([id]);
 		setTimeout(leave, NOTICE_MS / 2);
@@ -270,9 +274,14 @@ export const clearNotices = () =>
 /** The notices that are no longer so: to be taken away. Reads the state, for the effect in the shell that does it. */
 export const outlived = (): number[] => [...new Set([...state.messages, ...state.notices].filter((m) => m.now && m.now() === null).map((m) => m.id))];
 
-/** A notice that files changed on disk, or are gone: so for as long as one of them is marked as that, and not as the other. */
-const notifyMarked = (as: "changed" | "gone", paths: readonly string[], text: string) =>
+/**
+ * A notice that files changed on disk, or are gone: so for as long as one of them is marked as that, and not as the other.
+ * That one changed is on its tab and over its text too, and a save asks, so it does not stay over the work.
+ */
+function notifyMarked(as: "changed" | "gone", paths: readonly string[], text: string) {
 	notify(text, "error", undefined, () => (paths.some((path) => state.conflicts[path] === (as === "gone" ? "gone" : true)) ? text : null));
+	if (as === "changed") leavesInTime(nextMessage - 1);
+}
 
 /** For a notice that the language server is not running: so until it runs. */
 export function notifyServerDown(text: string) {
@@ -517,15 +526,13 @@ export const snapshotUnsavedPaths = () => {
 };
 
 /**
- * The file the typed text belongs to (a view that names none is asked for every file), and whether it finds its place
- * again by a name, as the step of a chart does: an edit elsewhere in the file then leaves its box alone.
+ * The file the typed text belongs to (a view that names none is asked for every file, and is at the one in front), and
+ * whether somebody is at the box, typed in or not. Without that it is open while it has text.
  */
-export type TypedFor = { of?: () => string | null | undefined; stays?: boolean };
+export type TypedFor = { of?: () => string | null | undefined; open?: () => boolean };
 /** The views that keep typed text outside the document, each by how it puts that text in, with how it says whether it has any (where it can). */
 const pendingEdits = new Map<() => void, TypedFor & { typed?: () => boolean }>();
 const isFor = (each: TypedFor, path?: string) => path === undefined || (each.of?.() ?? path) === path;
-/** Whether something is typed and in no document yet, in a box of this file where one is named. */
-const typedSomewhere = (path?: string) => [...pendingEdits.values()].some((each) => isFor(each, path) && each.typed?.());
 /** Whether the backend was last told that such a view may have text now. */
 let holdingTold = false;
 
@@ -547,10 +554,6 @@ function tellHolding() {
 		}
 		if (holding) break;
 	}
-	if (turnsLater && !typedSomewhere()) {
-		turnsLater = false;
-		queueMicrotask(() => setConflictedPaths(inConflict));
-	}
 	if (holding === holdingTold) return;
 	holdingTold = holding;
 	void backend.typingChanged(holding).catch(() => undefined);
@@ -559,8 +562,6 @@ function tellHolding() {
 // A view that says whether it has typed text is asked again after what can change the answer: a key, text put in a
 // field, a field left. A moment after, when the view has heard of it too.
 let holdingAsked = false;
-/** When something was last typed in a field, by `performance.now()`. */
-let typedAt = -Infinity;
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
 	const askAgain = () => {
 		if (holdingAsked || ![...pendingEdits.values()].some((each) => each.typed)) return;
@@ -571,7 +572,6 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 		}, 0);
 	};
 	for (const type of ["keydown", "input", "focusout"]) window.addEventListener(type, askAgain, true);
-	window.addEventListener("input", () => void (typedAt = performance.now()), true);
 }
 
 /**
@@ -594,13 +594,9 @@ export function holdsPendingEdit(commit: () => void, typed?: () => boolean, what
  * without it, and a close found nothing unsaved, asked nothing, and dropped it. With a `path`, only what is for that file.
  */
 export function commitPendingEdits(path?: string) {
-	putIn((each) => isFor(each, path));
-}
-
-function putIn(which: (each: TypedFor) => boolean) {
 	for (const [commit, each] of [...pendingEdits]) {
 		try {
-			if (!which(each)) continue;
+			if (!isFor(each, path)) continue;
 			commit();
 		} catch (e) {
 			log(`what was being typed could not be put in the document: ${e instanceof Error ? e.message : String(e)}`);
@@ -610,20 +606,25 @@ function putIn(which: (each: TypedFor) => boolean) {
 	tellHolding();
 }
 
-/** How long nothing is typed before a word is taken to be at its end, and how long that is waited for, in milliseconds. */
-const WORD_ENDS = 1200;
-const WORD_WAITS = 10_000;
+/** For how long no box is to be open before somebody is taken to be done: of a table one cell is typed after another. */
+const BOX_LEFT = 1000;
+
+/** Whether somebody is at a box for this file: a line, a cell, a property, the words of a step. */
+export const boxOpen = (path: string) => [...pendingEdits.values()].some((each) => (each.of ? each.of() : untrack(activePath)) === path && (each.open ?? each.typed)?.());
 
 /**
- * Before somebody else's change is put into an open file (the agent's, or one made on the disk): what is typed in a box
- * for a place in that file, a line or a cell, goes in first, since the place may be another's after it. Not in the middle
- * of a word, as the box is gone then and the rest is typed into nothing. A box that finds its place by name stays open.
+ * Waits until nobody is at a box for this file any more. Whoever changes an open file unasked, the disk, a merge or the
+ * agent, waits for this: a box that was shut under somebody's hands, wherever a word seemed to end, sent the rest of what
+ * they typed into a list, another cell or the code. False where that takes longer than `within`, in milliseconds.
  */
-export async function settleTyping(path: string, sinceTyped = () => performance.now() - typedAt) {
-	const placed = (each: TypedFor) => !each.stays && each.of?.() === path;
-	const until = performance.now() + WORD_WAITS;
-	while (performance.now() < until && sinceTyped() < WORD_ENDS && [...pendingEdits.values()].some((each) => placed(each) && each.typed?.())) await new Promise((done) => setTimeout(done, 100));
-	putIn(placed);
+export async function boxLeft(path: string, within = Infinity): Promise<boolean> {
+	const from = performance.now();
+	for (let last = -Infinity; ; await new Promise((done) => setTimeout(done, 100))) {
+		const now = performance.now();
+		if (boxOpen(path)) last = now;
+		if (now - last >= BOX_LEFT) return true;
+		if (now - from > within) return false;
+	}
 }
 
 /** What each group shows: its tab, and the view that tab is in. When it changes, the view that was there is taken away. */
@@ -2393,7 +2394,7 @@ export function setPlanMode(path: string, mode: PlanViewMode, group?: number) {
 const [conflicted, setConflicted] = createSignal<ReadonlyMap<string, ReadonlySet<number>>>(new Map());
 /** The files in conflict as git last said. One that is not saved yet leaves the list above later than this one. */
 let inConflict: readonly string[] = [];
-/** A file was to turn to its text while a box in its view held words that its document would not take. */
+/** A file is to turn to its text once the box that is open in its view is left. */
 let turnsLater = false;
 /** Whether the open text of a file is not settled, or not saved: git goes by the file alone. */
 const unsettled = (path: string) => untrack(() => Boolean(state.dirty[path])) || hasConflictMarks(documents.get(path)?.model.getValue() ?? "");
@@ -2409,13 +2410,13 @@ export function setConflictedPaths(paths: readonly string[]) {
 		untrack(() => state.groups.flatMap(({ active: path }, group) => (path && asTextBy(from, path, group) !== asTextBy(to, path, group) && !ownViewIsText(path, group) ? [{ path, group }] : [])));
 	let now = new Map([...paths, ...left].map((path) => [path, before.get(path) ?? new Set<number>()] as const));
 	const entering = turnsBetween(before, now).filter(({ path }) => !before.has(path));
-	turnsLater = false;
-	if (entering.length) {
-		// The view goes, and a box that is open in it.
-		for (const { path } of entering) commitPendingEdits(path);
-		if (entering.some(({ path }) => typedSomewhere(path))) {
+	// The view would go with the box that somebody is typing in, and the rest of it into the text.
+	const waits = entering.find(({ path }) => boxOpen(path))?.path;
+	if (waits) {
+		now = new Map([...now].filter(([path]) => before.has(path) || !boxOpen(path)));
+		if (!turnsLater) {
 			turnsLater = true;
-			now = new Map([...now].filter(([path]) => !entering.some((each) => each.path === path)));
+			void boxLeft(waits).then(() => ((turnsLater = false), setConflictedPaths(inConflict)));
 		}
 	}
 	const turned = turnsBetween(before, now);
@@ -4609,6 +4610,9 @@ export async function changingOnDisk<T>(path: string, change: () => Promise<T>):
 /** How long a file must be away before it is said to be gone, in milliseconds. */
 const GONE_AFTER = 400;
 
+/** Files that changed on the disk while somebody was at a box for them. */
+const readLater = new Set<string>();
+
 /**
  * A file was changed on disk by something other than a save here: the tree, the language server and an open copy follow.
  * With each new version of the tree the documents are read through for their links, so many files in a row are one: the
@@ -4726,16 +4730,17 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 		}
 		return;
 	}
-	// A line or a cell that is being typed in is an unsaved change like any other. Its box was taken away as the file was
-	// read anew, with what stood in it.
-	await settleTyping(path);
-	if (workspaceResetEpoch() !== startEpoch || docs.get(path) !== doc || doc.model.isDisposed()) return;
 	if (cur.dirty[path] || isUnsaved(path)) {
 		const known = snapshot(state).conflicts[path] === true;
 		setState((s) => {
 			s.conflicts[path] = true;
 		});
 		if (!known) notifyMarked("changed", [path], `${baseName(path)} changed on disk while you have unsaved edits. Saving will ask which to keep.`);
+	} else if (boxOpen(path)) {
+		// Looked at once more when the box is left. What was typed in it is an unsaved change by then, like any other.
+		if (readLater.has(path)) return;
+		readLater.add(path);
+		void boxLeft(path).then(() => (readLater.delete(path), fileChangedOnDisk(path, { deferTree: true })));
 	} else if (cur.workspace && isInsideWorkspace(path, cur.workspace)) {
 		applyFileToDoc(path, doc, file);
 		log(`reloaded ${path} after an external change`);

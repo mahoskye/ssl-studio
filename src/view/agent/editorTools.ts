@@ -20,7 +20,7 @@ import { isAllowedContextPath } from "../plan/assist";
 import { isPlanPath } from "../plan/model";
 import { referenceSaid } from "../panels/Reference";
 import { createFileWithText } from "../project";
-import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemoved, folderForPath, historyChanged, settleTyping, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openAtName, openFile, pathChanges, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, snapshotUnsavedPaths, state, workspaceKey } from "../state";
+import { applyText, canonical, closeTab, boxLeft, boxOpen, commitPendingEdits, documents, fileChangedOnDisk, fileRemoved, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openAtName, openFile, pathChanges, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, snapshotUnsavedPaths, state, workspaceKey } from "../state";
 import { CHANGED_BACK } from "./feed";
 import { passageReplaced } from "./logic";
 import { listener } from "./listener";
@@ -214,9 +214,10 @@ const COLUMNS_NOT_KNOWN = { code: "unknown-column", message: "" };
 /**
  * How long an edit of the agent's waits, in milliseconds: for a language server that works, whose own check gives up after
  * eight seconds, and for one that has fallen silent or for an extra like the columns. A server that ran and read nothing
- * kept the edit from being made at all. (An object, so that a test can shorten the wait.)
+ * kept the edit from being made at all. And for the person who is typing in a box of the file: the whole answer has a
+ * minute (bun/editorTools.ts). (An object, so that a test can shorten the wait.)
  */
-export const waits = { server: 9_000, moment: 2_000 };
+export const waits = { server: 9_000, moment: 2_000, typing: 30_000 };
 async function within<T>(ms: number, work: Promise<T>): Promise<T | null> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const late = new Promise<null>((done) => void (timer = setTimeout(() => done(null), ms)));
@@ -558,8 +559,14 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 	if (typeof file === "string") return failed(file);
 	const path = await spelled(file.path);
 	const rel = relativeInWorkspace(path).replace(/\\/g, "/");
-	// A cell of a table that is being typed in belongs to the row it is in now.
-	if ((name === "edit" || name === "create") && documents.has(path)) await settleTyping(path);
+	// The line or cell that somebody is typing in stays theirs until they leave it.
+	if ((name === "edit" || name === "create") && documents.has(path) && boxOpen(path)) {
+		if (!(await boxLeft(path, waits.typing))) {
+			editorStep(`Not changed, as you are typing in it: ${short(rel)}`, "change");
+			return failed(`The person is typing in ${rel} at this moment, so nothing was changed. Go on with something else and make this change after it. If it still cannot be made, say so in your answer.`);
+		}
+		await fileChangedOnDisk(path, { treeAfter: true });
+	}
 	if (name === "create") {
 		if (typeof args.text !== "string" || !args.text.trim()) return failed("Give the whole text of the file.");
 		if (isPathReadOnly(path)) return failed(`${rel} is in a folder that is read-only here.`);

@@ -16,7 +16,7 @@ export function typedBox(hold: (commit: () => void, typed?: () => boolean, what?
 			if (typing()) open!.take(open!.el.value);
 		},
 		typing,
-		what,
+		{ ...what, open: () => Boolean(open?.el.isConnected) },
 	);
 	const gone = () => {
 		if (!open) return;

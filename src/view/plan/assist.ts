@@ -1457,8 +1457,10 @@ export type PlanClipboard = {
 	edges: PlanEdge[];
 	/** Optional source plan identity (path/URI) to prevent cross-plan group-ID collisions. */
 	sourcePlanPath?: string;
-	/** Optional map of copied group ID -> stage name for matching stages by name across plans. */
-	groupNames?: Record<string, string>;
+	/** The stages of what was copied, as they were: found again by their names in another plan. */
+	groups?: PlanGroup[];
+	/** The tests of each step, by their ids. A step that is taken out leaves its tests behind without it. */
+	tests?: Record<string, string[]>;
 };
 
 /** Returns IDs of all nodes whose bounding box intersects the selection marquee rectangle. */
@@ -1622,10 +1624,9 @@ export function copyPlanSelection(plan: Plan, ids: ReadonlySet<string>, sourcePl
 	if (!nodes.length) return null;
 	const keptIds = new Set(nodes.map((n) => n.id));
 	const edges = plan.edges.filter((e) => keptIds.has(e.from) && keptIds.has(e.to) && !e.pending && !e.removing);
-	const groupNames: Record<string, string> = Object.create(null);
-	for (const g of plan.groups) {
-		if (nodes.some((n) => n.group === g.id)) groupNames[g.id] = g.name;
-	}
+	const groups = plan.groups.filter((g) => nodes.some((n) => n.group === g.id));
+	const tests: Record<string, string[]> = Object.create(null);
+	for (const { id, node } of planTestsOf(plan)) if (typeof node === "string" && keptIds.has(node)) (tests[node] ??= []).push(id);
 	return {
 		nodes: nodes.map((n) => ({ ...n, ...(n.docs ? { docs: [...n.docs] } : {}), ...(n.offset ? { offset: { ...n.offset } } : {}) })),
 		edges: edges.map((e) => {
@@ -1633,7 +1634,8 @@ export function copyPlanSelection(plan: Plan, ids: ReadonlySet<string>, sourcePl
 			return { ...restEdge, from: e.from, to: e.to, ...(typeof e.label === "string" && e.label ? { label: e.label } : {}) };
 		}),
 		...(sourcePlanPath ? { sourcePlanPath } : {}),
-		...(Object.keys(groupNames).length ? { groupNames } : {}),
+		...(groups.length ? { groups: groups.map((g) => ({ ...g })) } : {}),
+		...(Object.keys(tests).length ? { tests } : {}),
 	};
 }
 
@@ -1689,17 +1691,15 @@ export function pastePlanSelection(
 
 		let resolvedGroup: string | undefined;
 		if (typeof src.group === "string" && src.group) {
-			const copiedName =
-				clip.groupNames && Object.prototype.hasOwnProperty.call(clip.groupNames, src.group) && typeof clip.groupNames[src.group] === "string"
-					? clip.groupNames[src.group]
-					: undefined;
+			const copied = clip.groups?.find((g) => g.id === src.group);
+			const copiedName = copied?.name;
 			if (samePlan && copiedName !== undefined && stageNames.get(src.group) === copiedName) {
 				resolvedGroup = src.group;
 			} else if (copiedName) {
 				resolvedGroup = groupByName.get(copiedName.trim().toLowerCase());
 				// The stage went with the last step that was cut out of it, and comes back with the first.
 				if (!resolvedGroup && freshId === src.id && !working.groups.some((g) => g.id === src.group)) {
-					working = { ...working, groups: [...working.groups, { id: src.group, name: copiedName }] };
+					working = { ...working, groups: [...working.groups, { ...copied! }] };
 					stageNames.set(src.group, copiedName);
 					resolvedGroup = src.group;
 				}
@@ -1730,6 +1730,9 @@ export function pastePlanSelection(
 			...(nextOffset ? { offset: nextOffset } : {}),
 		};
 		working = { ...working, nodes: [...working.nodes, clone] };
+		// Its tests, too, where they are of no other step by now.
+		const its = freshId === src.id ? clip.tests?.[src.id] : undefined;
+		if (its && Array.isArray(working.tests)) working = { ...working, tests: working.tests.map((t) => (isObject(t) && t.node === undefined && its.includes(t.id as string) ? { ...t, node: freshId } : t)) as Plan["tests"] };
 	}
 
 	const newEdges: PlanEdge[] = [];

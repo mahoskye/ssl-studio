@@ -4,6 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import type { TypedFor } from "../src/view/state";
 import { typedBox } from "../src/view/typedBox";
 
 const VIEW = resolve(import.meta.dir, "../src/view");
@@ -12,8 +13,10 @@ const read = (rel: string) => readFileSync(join(VIEW, rel), "utf8").replace(/\r\
 /** Stands in for the app's rule: keeps what each view gave, and asks as a save does. */
 const app = () => {
 	const asked = new Map<() => void, (() => boolean) | undefined>();
+	const open = new Set<(() => boolean) | undefined>();
 	return {
-		hold: (commit: () => void, typed?: () => boolean) => (asked.set(commit, typed), () => void asked.delete(commit)),
+		hold: (commit: () => void, typed?: () => boolean, what?: TypedFor) => (asked.set(commit, typed), open.add(what?.open), () => void asked.delete(commit)),
+		open: () => [...open].some((is) => is?.()),
 		save: () => [...asked.keys()].forEach((commit) => commit()),
 		holding: () => [...asked.values()].some((typed) => typed?.()),
 	};
@@ -33,6 +36,20 @@ describe("what is typed in a box is handed over before a save", () => {
 		expect(holding()).toBe(true);
 		save();
 		expect(taken).toEqual(["1.35"]);
+	});
+
+	test("somebody is at a box from when it is drawn until it is gone, with nothing typed in it too", () => {
+		const { hold, open, holding } = app();
+		const box = typedBox(hold);
+		const field = { value: "", isConnected: true };
+		expect(open()).toBe(false);
+		box.show(field, "1.20", () => {});
+		expect([open(), holding()]).toEqual([true, false]);
+		box.done();
+		expect(open()).toBe(false);
+		box.show(field, "1.20", () => {});
+		field.isConnected = false;
+		expect(open()).toBe(false);
 	});
 
 	test("a box that is gone is not asked, and the next one is", () => {

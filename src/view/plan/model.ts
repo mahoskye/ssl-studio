@@ -273,8 +273,9 @@ export const nextNodeId = (plan: Plan) => nextId(plan);
 
 function nextId(plan: Plan, prefix = "n") {
 	const pattern = new RegExp(`^${prefix}(\\d+)$`);
-	// Also those that code and tests still go by: a new step with the number of one that is gone had that one's code.
-	const named = [...(isObject(plan.built) && Array.isArray(plan.built.units) ? plan.built.units : []).flatMap((u: any) => (Array.isArray(u?.nodes) ? u.nodes : [])), ...planTestsOf(plan).map((t) => t.node)];
+	// Also those that code, a build and tests still go by: a new step with the number of one that is gone had that one's code.
+	const built = isObject(plan.built) ? plan.built : {};
+	const named = [...(Array.isArray(built.units) ? built.units : []).flatMap((u: any) => (Array.isArray(u?.nodes) ? u.nodes : [])), ...(isObject(built.nodes) ? Object.keys(built.nodes) : []), ...planTestsOf(plan).map((t) => t.node)];
 	const used = [...plan.nodes.map((x) => x.id), ...plan.groups.map((x) => x.id), ...named].map((id) => pattern.exec(String(id))?.[1]).filter(Boolean).map(Number);
 	return `${prefix}${Math.max(0, ...used) + 1}`;
 }

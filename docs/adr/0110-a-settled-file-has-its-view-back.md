@@ -27,16 +27,24 @@ view while it is open."
   something of it is unsaved again, or its open text still has marks, it stays
   text: whoever types on after a save would type into a table.
 - **A view chosen by hand meanwhile stays,** in the half it was chosen in.
-- **A box that is open in the view hands its words over first,** as an unsaved
-  change like any other: before the view turns, and before a file that changed
-  on the disk is read anew. Where the document does not take them, the view
-  stays until the box is shut. Words that have no place any more are given back
-  in a notice, to copy.
+- **Nobody shuts a box that somebody else is at.** A line in the blocks, a cell,
+  a property, the words of a step: whoever changes the file unasked waits until
+  that box is left. The view turns to text then, and a file that changed on the
+  disk is read then. What was typed is an unsaved change by that time, and the
+  file is marked as changed on both sides like any other. The agent's edit waits
+  for half a minute; after that the agent is told that nothing was changed, and
+  why. Words that have no place any more are given back in a notice, to copy.
 - **Where git cannot answer for a moment, nothing turns.** A lock file is no
   word on a conflict.
 
 ## Consequences
 
 - A second conflict in the same file shows it as text once more.
+- The first draft had a box hand its words over at what seemed the end of a word.
+  Whoever paused for a second in mid-sentence lost the box, and typed the rest
+  into another cell, a list or the code. No wait is right for that, so the end of
+  a word is not guessed at.
+- For as long as a box is open, the file is shown as it was. Saving asks which to
+  keep, as it does for every file that changed on the disk.
 - The keyboard goes along, to the text and back, if it was in that file, and
   stays where it is if not.
