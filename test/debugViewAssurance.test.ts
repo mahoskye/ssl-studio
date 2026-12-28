@@ -15,6 +15,7 @@ import { dirs } from "../src/bun/paths";
 import { startWebHost } from "../src/bun/web";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
+import type { DebugDbDiff, DebugSessionState } from "../src/shared/debugProtocol";
 import type { BackendEvents, Settings, Workspace } from "../src/shared/protocol";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import { ICON } from "../src/view/icons";
@@ -966,6 +967,81 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 });
 
 describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
+	test("what a run gave is in front when it is over: its rows, what it changed when it gave none, or the console when it failed", async () => {
+		const root = join(tmpBase, "dbg-in-front");
+		const file = join(root, "src", "Mend.sql");
+		const nothing = { columns: [], rows: [], rowCount: 0 };
+		const rows = { columns: ["WELL"], rows: [["W-01"], ["W-03"]], rowCount: 2 };
+		const changed = { changed: true, tables: [{ table: "WELLS", columns: ["WELL"], inserted: [], deleted: [["W-02"]], beforeCount: 3, afterCount: 2 }] };
+		const same = { changed: false, tables: [] };
+		let gives: { result?: typeof rows | typeof nothing; diff?: DebugDbDiff; error?: string; wrote?: number } = {};
+		let kind: "sql" | "script" = "sql";
+		let during = () => {};
+		let runs = 0;
+		let push!: <K extends keyof BackendEvents>(event: K, payload: BackendEvents[K]) => void;
+		await withMockBackendWs(
+			(method) => {
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method !== "debugLaunch") return null;
+				const state = (phase: DebugSessionState["phase"], more = {}): DebugSessionState => ({ sessionId: `run_${runs}`, phase, backend: "local-sql", targetPath: file, targetKind: kind, frames: [], ...more });
+				runs++;
+				push("debug", { type: "state", state: state("launching") });
+				push("debug", { type: "state", state: state("running") });
+				during();
+				if (gives.wrote !== undefined) push("debug", { type: "sql", event: { id: 1, sql: "UPDATE WELLS SET NAME = 'Mill'", rowCount: gives.wrote } });
+				if (gives.result) push("debug", { type: "result", result: gives.result });
+				if (gives.diff) push("debug", { type: "dbDiff", diff: gives.diff });
+				push("debug", { type: "output", entry: { category: gives.error ? "stderr" : "stdout", text: gives.error ?? "Completed.", timestamp: 1 } });
+				const end = state(gives.error ? "failed" : "stopped", gives.error ? { error: gives.error } : {});
+				push("debug", { type: "state", state: end });
+				return end;
+			},
+			async (backendSide) => {
+				push = backendSide.push;
+				stateMod.setState((s) => {
+					s.workspace = { root, name: "wells", id: root, folders: [{ path: root, name: "wells", primary: true }] };
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(root), root);
+				await Bun.sleep(15);
+				const after = async (what: typeof gives, meanwhile = () => {}) => {
+					[gives, during] = [what, meanwhile];
+					expect(await debugStoreMod.launchDebug({ path: file, targetKind: kind, backend: "local-sql", parameters: [] })).toBe(true);
+					await until(() => ["stopped", "failed"].includes(snapshot(debugStoreMod.debug).session.phase) && snapshot(debugStoreMod.debug).session.sessionId === `run_${runs}`);
+					flush();
+					return [snapshot(debugStoreMod.debug).consoleTab, debugConsoleMod.gridSays()];
+				};
+				const CHANGED = "The run gave no rows. What it changed is under DB Diff.";
+				expect(await after({ result: nothing, diff: changed })).toEqual(["diff", CHANGED]);
+				// The next run begins at the grid again, whatever the one before gave.
+				expect(await after({ result: nothing, diff: same, wrote: 0 })).toEqual(["result", "The run gave no rows and changed none."]);
+				// What is not known is not said: of a large table not every row is compared, and a bridge may send no difference.
+				const TRACE = "The run gave no rows. What each statement did is under SQL Trace.";
+				expect(await after({ result: nothing, diff: same, wrote: 1 })).toEqual(["result", TRACE]);
+				expect(await after({ result: nothing, wrote: 1 })).toEqual(["result", TRACE]);
+				const partly = { tables: ["LEVELS", "WELLS"], rows: 5000 };
+				expect([same, { ...same, partly }, changed, { ...changed, partly }].map((diff) => debugConsoleMod.diffSays(diff))).toEqual([
+					"No database rows were inserted, updated, or deleted.",
+					"No row that was compared differs. Only the first 5,000 rows of LEVELS and WELLS are compared. What each statement did is under SQL Trace.",
+					"",
+					"Only the first 5,000 rows of LEVELS and WELLS are compared. What each statement did is under SQL Trace.",
+				]);
+				expect(await after({ result: nothing })).toEqual(["result", "The run gave no rows."]);
+				expect((await after({ result: rows, diff: changed }))[0]).toBe("result");
+				expect(await after({ error: "There is no table WELL in this run." })).toEqual(["console", "The run failed. The console says why."]);
+				// Who looks at the trace while it runs stays there, but for a failure.
+				const trace = () => debugStoreMod.setDebug((s) => void (s.consoleTab = "sql"));
+				expect(await after({ result: nothing, diff: changed }, trace)).toEqual(["sql", CHANGED]);
+				expect((await after({ error: "Cancelled." }, trace))[0]).toBe("console");
+				// A script begins on the console, and what it changed takes its place there too.
+				kind = "script";
+				expect((await after({ diff: same }))[0]).toBe("console");
+				expect((await after({ diff: changed, wrote: 1 }))[0]).toBe("diff");
+				expect((await after({ diff: changed }, trace))[0]).toBe("sql");
+				expect((await after({ result: rows, diff: changed }))[0]).toBe("result");
+			},
+		);
+	});
+
 	test("[STATE-02] [D7] launchPending serializes overlapping launches and clears prior console, SQL, result, diff, and watch values", async () => {
 		let releaseLaunch!: (val: any) => void;
 		let launchCalls = 0;

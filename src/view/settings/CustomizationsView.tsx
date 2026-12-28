@@ -31,7 +31,9 @@ import { ask, browsePath, choose, quickPick } from "../dialogs";
 import { closeComparison, closeReplaceableReview } from "../editor/Review";
 import { Icon, type IconName } from "../Icon";
 import { Modal } from "../modal";
+import { baseName, dirName } from "../../shared/paths";
 import { matchWords } from "../quickRank";
+import { asTyped, asWritten, type Draft, draftOf, type DraftOf, draftsHere, forgetDraft, keepDraft, overWhatIsThere, recallDrafts } from "./drafts";
 import { focusEditor, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 
 function joinUnder(root: string, ...parts: string[]): string {
@@ -385,6 +387,8 @@ type EditorDrawerState = {
 	sourceSlug: string;
 	readonly?: boolean;
 	plainMarkdown?: boolean;
+	/** What became of the file on the disk while text typed over it was not saved. */
+	file?: "changed" | "gone";
 	mode: "structured" | "raw";
 	original: string;
 	draft: string;
@@ -409,6 +413,28 @@ type McpFormState = {
 	allowTools: boolean;
 };
 
+const KIND_OF_TAB: Record<CustomizationsTab, CustomizationKind | "mcp"> = { instructions: "instruction", skills: "skill", agents: "agent", prompts: "prompt", mcp: "mcp" };
+
+const NEW_SERVER: DraftOf = { scope: "user", what: "mcp", path: "new" };
+const draftOfForm = (form: McpFormState): DraftOf => (form.editingExisting ? { scope: form.scope, what: "mcp", path: `${form.sourceFile}#${form.id}` } : NEW_SERVER);
+/** What is typed in the form, as text. The environment and the headers are not: they may hold a secret, and the form only passes them on. */
+const formText = (form: McpFormState) => JSON.stringify({ ...form, env: undefined, headers: undefined });
+
+const formOfServer = (entry: McpServerEntry): McpFormState => ({
+	editingExisting: true,
+	scope: entry.scope,
+	sourceFile: entry.sourceFile,
+	id: entry.id,
+	transport: entry.transport,
+	command: entry.command ?? "",
+	argsText: formatShellArgs(entry.args),
+	url: entry.url ?? "",
+	...(entry.env ? { env: { ...entry.env } } : {}),
+	...(entry.headers ? { headers: { ...entry.headers } } : {}),
+	disabled: Boolean(entry.disabled),
+	allowTools: Boolean(entry.allowTools),
+});
+
 export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	const [data, setData] = createSignal<AgentCustomizationsSnapshot | null>(null);
 	const [loading, setLoading] = createSignal(false);
@@ -417,6 +443,8 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	const [scopeFilter, setScopeFilter] = createSignal<ScopeFilter>("all");
 	const [drawer, setDrawer] = createSignal<EditorDrawerState | null>(null);
 	const [mcpForm, setMcpForm] = createSignal<McpFormState | null>(null);
+	/** The MCP form as it was opened: what tells whether anything was typed in it. */
+	const [mcpOpened, setMcpOpened] = createSignal("");
 	const [wsResetNonce, setWsResetNonce] = createSignal(0);
 	const [runtimeAgents, setRuntimeAgents] = createSignal<AgentRuntimeAgentInfo[]>([]);
 	const [runtimeSkills, setRuntimeSkills] = createSignal<RuntimeSkillEntry[]>([]);
@@ -426,11 +454,14 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	const [configuringSslMcp, setConfiguringSslMcp] = createSignal(false);
 	let loadSeq = 0;
 	let drawerSeq = 0;
+	/** Whether what was left unsaved here has been opened again: once, and again for another folder. */
+	let leftShown = false;
 	let disposed = false;
 	onCleanup(
 		onWorkspaceFullReset(() => {
 			loadSeq++;
 			drawerSeq++;
+			leftShown = false;
 			setDrawer((cur) => (cur?.scope === "workspace" ? null : cur));
 			setMcpForm((cur) => (cur?.scope === "workspace" ? null : cur));
 			setRuntimeAgents([]);
@@ -472,6 +503,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			if (disposed || seq !== loadSeq || workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setData(snap);
 			void loadRuntimeCatalog(seq, startEpoch, startWsKey);
+			void showLeft(snap);
 		} catch (e: any) {
 			if (disposed || seq !== loadSeq || workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setError(String(e?.message ?? e));
@@ -527,6 +559,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			if (wsKey !== prevWorkspaceKey) {
 				prevWorkspaceKey = wsKey;
 				drawerSeq++;
+				leftShown = false;
 				setDrawer((cur) => (cur?.scope === "workspace" ? null : cur));
 				setMcpForm((cur) => (cur?.scope === "workspace" ? null : cur));
 			}
@@ -624,6 +657,52 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	let contentEl: HTMLDivElement | undefined;
 	let drawerEl: HTMLDivElement | undefined;
 
+	// What is typed is held from the first key on, whichever way it is left (settings/drafts.ts).
+	const draftIn = (cur: EditorDrawerState): DraftOf => ({ scope: cur.scope, what: cur.kind, path: cur.path });
+	createEffect(
+		() => {
+			const cur = drawer();
+			return cur && !isItemLocked(cur.path, cur.scope, state.workspace, Boolean(cur.readonly)) ? { of: draftIn(cur), text: cur.draft, saved: cur.original } : null;
+		},
+		(now) => {
+			if (now) keepDraft(now.of, now.text, now.saved);
+		},
+	);
+	createEffect(
+		() => {
+			const form = mcpForm();
+			return form ? { of: draftOfForm(form), text: formText(form), saved: mcpOpened() } : null;
+		},
+		(now) => {
+			if (now) keepDraft(now.of, now.text, now.saved);
+		},
+	);
+	const unsavedPill = () => <span class="settings-pill accent">Unsaved</span>;
+	/** Whether a file has text here that is not saved. */
+	const unsaved = (what: CustomizationKind, item: { scope: CustomizationScope; path: string }) => Boolean(draftOf({ scope: item.scope, what, path: item.path }));
+
+	/** Opens the text that was left unsaved here, the one typed in last: it is in sight when one comes back, as an unsaved file's tab is. */
+	const showLeft = async (snap: AgentCustomizationsSnapshot) => {
+		if (leftShown) return;
+		leftShown = true;
+		await recallDrafts();
+		if (disposed) return;
+		const here = draftsHere(snapshot(state).workspace).filter((draft) => draft.what !== "json");
+		const form = here.findLast((draft) => draft.what === "mcp");
+		if (form && !mcpForm()) showLeftForm(form, snap.mcpServers);
+		const file = here.findLast((draft) => draft.what !== "mcp");
+		if (!file || drawer()) return;
+		const kind = file.what as CustomizationKind;
+		const items: { path: string; name?: string; slug?: string; readonly?: boolean; kind?: string }[] = { instruction: snap.instructions, skill: snap.skills, agent: snap.agents, prompt: snap.prompts }[kind];
+		const item = items.find((each) => each.path === file.path);
+		await openInlineEditor(file.path, {
+			kind,
+			slug: item?.slug ?? item?.name ?? (/^SKILL\.md$/i.test(baseName(file.path)) ? baseName(dirName(file.path)) : baseName(file.path).replace(/(\.\w+)?\.md$/i, "")),
+			readonly: item?.readonly,
+			plainMarkdown: kind === "instruction" && (item ? item.kind !== "rule" : /^(AGENTS|copilot-instructions)\.md$/.test(baseName(file.path))),
+		});
+	};
+
 	const openInlineEditor = async (
 		path: string,
 		meta: { kind: CustomizationKind; slug?: string; readonly?: boolean; plainMarkdown?: boolean },
@@ -632,13 +711,24 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		const startEpoch = workspaceResetEpoch();
 		const startWsKey = workspaceKey(snapshot(state).workspace);
 		try {
+			await recallDrafts();
+			// Text that was left unsaved of a file that is no longer there is shown all the same: saving puts the file back.
+			const left = draftsHere(snapshot(state).workspace).find((draft) => draft.what === meta.kind && draft.path === path);
 			const [res, assets] = await Promise.all([
-				backend.customizationRead(path),
+				backend.customizationRead(path).then(
+					(there) => ({ ...there, text: asTyped(there.text) }),
+					(e) => {
+						if (!left) throw e;
+						return { path, scope: left.scope as CustomizationScope, text: null };
+					},
+				),
 				meta.kind === "skill" ? backend.customizationSkillAssets(path).catch(() => []) : Promise.resolve([]),
 			]);
 			if (disposed || seq !== drawerSeq) return;
 			if (res.scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			const slug = meta.slug || "custom";
+			const typed = isItemLocked(res.path, res.scope, snapshot(state).workspace, Boolean(meta.readonly)) || left?.text === res.text ? undefined : left;
+			const text = typed?.text ?? res.text ?? "";
 			setDrawer({
 				path: res.path,
 				scope: res.scope,
@@ -647,9 +737,10 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 				...(meta.readonly ? { readonly: true } : {}),
 				...(meta.plainMarkdown ? { plainMarkdown: true } : {}),
 				mode: meta.plainMarkdown ? "raw" : "structured",
-				original: res.text,
-				draft: res.text,
-				fields: parseDrawerFields(meta.kind, res.text, slug),
+				...(typed && typed.saved !== res.text ? { file: res.text === null ? ("gone" as const) : ("changed" as const) } : {}),
+				original: typed?.saved ?? res.text ?? "",
+				draft: text,
+				fields: parseDrawerFields(meta.kind, text, slug),
 				saving: false,
 				...(assets.length ? { assets } : {}),
 				selectedAsset: null,
@@ -700,22 +791,55 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		const savedDraft = cur.draft;
 		const savedScope = cur.scope;
 		setDrawer((prev) => (prev && prev.path === savedPath ? { ...prev, saving: true } : prev));
+		const notSaving = () => setDrawer((prev) => (prev && prev.path === savedPath ? { ...prev, saving: false } : prev));
 		try {
-			await backend.customizationSave(savedPath, savedDraft);
+			// What stands on the disk is not written over without a word. A file that is gone is put back.
+			const there = await backend.customizationRead(savedPath).then((res) => res?.text, () => undefined);
+			if (disposed || drawer()?.path !== savedPath) return;
+			const how = await overWhatIsThere(`“${cur.sourceSlug}”`, there && asTyped(there), cur.original, savedDraft);
+			if (disposed || drawer()?.path !== savedPath) return;
+			if (how === "reload") reloadDrawer();
+			if (how !== "write") return void notSaving();
+			await backend.customizationSave(savedPath, asWritten(savedDraft, there ?? ""));
 			if (disposed) return;
 			if (savedScope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			setDrawer((prev) => {
 				if (!prev || prev.path !== savedPath) return prev;
-				return { ...prev, original: savedDraft, saving: false };
+				return { ...prev, original: savedDraft, saving: false, file: undefined };
 			});
 			bumpCustomizationsVersion();
 			notify("Saved customization file.");
 		} catch (e: any) {
 			if (!disposed) {
-				setDrawer((prev) => (prev && prev.path === savedPath ? { ...prev, saving: false } : prev));
+				notSaving();
 				notify(`Could not save file: ${String(e?.message ?? e)}`, "error");
 			}
 		}
+	};
+
+	/** Gives up what is typed for the file as it is on the disk. */
+	const reloadDrawer = () => {
+		const cur = drawer();
+		if (!cur) return;
+		forgetDraft(draftIn(cur));
+		setDrawer(null);
+		void openInlineEditor(cur.path, { kind: cur.kind, slug: cur.sourceSlug, readonly: cur.readonly, plainMarkdown: cur.plainMarkdown });
+	};
+
+	/** Closes the editor, as a tab is closed: what is not saved is asked about first. */
+	const closeDrawer = async () => {
+		const cur = drawer();
+		if (!cur) return;
+		if (draftOf(draftIn(cur))) {
+			const answer = await choose(`“${cur.sourceSlug}” has unsaved changes.`, ["Save", "Discard changes"], { danger: "Discard changes" });
+			if (disposed || !answer || drawer()?.path !== cur.path) return;
+			if (answer === "Save") {
+				await saveDrawer();
+				flush();
+				if (draftOf(draftIn(cur))) return;
+			} else forgetDraft(draftIn(cur));
+		}
+		setDrawer((now) => (now?.path === cur.path ? null : now));
 	};
 
 	const createItem = async (kind: CustomizationKind) => {
@@ -850,6 +974,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			if (disposed) return;
 			if (scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			if (drawer()?.path === path) setDrawer(null);
+			for (const what of ["skill", "agent", "instruction", "prompt"] as const) forgetDraft({ scope, what, path });
 			bumpCustomizationsVersion();
 			notify(`Deleted “${title}”.`);
 		} catch (e: any) {
@@ -866,7 +991,9 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			notify("Workspace MCP settings folder is read-only — unlock it or switch to User scope to add an MCP server.", "error");
 			return;
 		}
-		setMcpForm({
+		const left = draftOf(NEW_SERVER);
+		if (left) return showLeftForm(left, []);
+		openForm({
 			editingExisting: false,
 			scope: scopeFilter() === "workspace" && curWs && !mcpRo ? "workspace" : "user",
 			id: "",
@@ -884,20 +1011,36 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			notify("This workspace MCP configuration is read-only — unlock its folder to edit workspace MCP servers.", "error");
 			return;
 		}
-		setMcpForm({
-			editingExisting: true,
-			scope: entry.scope,
-			sourceFile: entry.sourceFile,
-			id: entry.id,
-			transport: entry.transport,
-			command: entry.command ?? "",
-			argsText: formatShellArgs(entry.args),
-			url: entry.url ?? "",
-			...(entry.env ? { env: { ...entry.env } } : {}),
-			...(entry.headers ? { headers: { ...entry.headers } } : {}),
-			disabled: Boolean(entry.disabled),
-			allowTools: Boolean(entry.allowTools),
-		});
+		const form = formOfServer(entry);
+		const left = draftOf(draftOfForm(form));
+		if (left) showLeftForm(left, [entry]);
+		else openForm(form);
+	};
+
+	const openForm = (form: McpFormState) => {
+		setMcpOpened(formText(form));
+		setMcpForm(form);
+	};
+
+	/** Opens a form as it was left. What it only passes on (environment, headers) is not kept with it, and is taken from its file. */
+	const showLeftForm = (left: Draft, servers: readonly McpServerEntry[]) => {
+		const form = JSON.parse(left.text) as McpFormState;
+		const entry = servers.find((each) => each.id === form.id && each.sourceFile === form.sourceFile);
+		setMcpOpened(left.saved);
+		if (form.editingExisting && entry) {
+			const { env, headers } = formOfServer(entry);
+			setMcpForm({ ...form, ...(env ? { env } : {}), ...(headers ? { headers } : {}) });
+			return;
+		}
+		// The server is no longer there, or never was: the form adds it.
+		if (form.editingExisting) forgetDraft(left);
+		setMcpForm({ ...form, editingExisting: false, sourceFile: undefined, ...(snapshot(state).workspace ? {} : { scope: "user" as const }) });
+	};
+
+	const closeForm = () => {
+		const form = mcpForm();
+		if (form) forgetDraft(draftOfForm(form));
+		setMcpForm(null);
 	};
 
 	const submitMcpForm = async (e: Event) => {
@@ -913,10 +1056,20 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		}
 		const cfg = buildMcpConfigFromForm(form);
 		try {
-			await backend.mcpSave(form.scope, cfg);
+			const entry = form.editingExisting ? (await backend.customizations())?.mcpServers.find((each) => each.id === form.id && each.sourceFile === form.sourceFile) : undefined;
+			if (disposed) return;
+			const how = await overWhatIsThere(`“${form.id}”`, entry && formText(formOfServer(entry)), mcpOpened(), formText(form));
+			if (disposed) return;
+			if (how === "reload") {
+				closeForm();
+				openForm(formOfServer(entry!));
+			}
+			if (how !== "write") return;
+			// What the form only passes on is as it stands in the file now.
+			await backend.mcpSave(form.scope, buildMcpConfigFromForm(entry ? { ...form, env: entry.env, headers: entry.headers } : form));
 			if (disposed) return;
 			if (form.scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
-			setMcpForm(null);
+			closeForm();
 			bumpCustomizationsVersion();
 			notify(
 				form.scope === "workspace"
@@ -1011,6 +1164,9 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			await backend.mcpDelete(entry.scope, entry.id);
 			if (disposed) return;
 			if (entry.scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
+			const of = draftOfForm(formOfServer(entry));
+			setMcpForm((cur) => (cur && draftOfForm(cur).path === of.path ? null : cur));
+			forgetDraft(of);
 			bumpCustomizationsVersion();
 			notify(`Removed MCP server “${entry.id}”.`);
 		} catch (err: any) {
@@ -1122,7 +1278,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 								class={["cust-nav-item", { active: activeTab() === tab.id }]}
 								onClick={() => {
 									setActiveTab(tab.id);
-									setMcpForm(null);
+									setMcpForm((cur) => (cur && draftOf(draftOfForm(cur)) ? cur : null));
 									// Close clean (unsaved-free) editor drawer on tab switch so items from other tabs do not linger.
 									setDrawer((cur) => (cur && cur.draft !== cur.original ? cur : null));
 									contentEl?.scrollTo?.({ top: 0 });
@@ -1130,6 +1286,9 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 							>
 								<Icon name={tab.icon} />
 								<span class="cust-nav-label">{tab.label}</span>
+								<Show when={draftsHere(state.workspace).some((draft) => draft.what === KIND_OF_TAB[tab.id])}>
+									<span class="dot" role="img" title="Unsaved changes" aria-label="unsaved changes" />
+								</Show>
 								<span class="settings-toc-count">{tabCount(tab.id)}</span>
 							</button>
 						)}
@@ -1202,11 +1361,10 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 								setDrawer((prev) => {
 									if (!prev || prev.path !== d().path) return prev;
 									const nextFields = { ...prev.fields, ...patch };
-									return {
-										...prev,
-										fields: nextFields,
-										draft: applyStructuredFields(prev.draft, prev.kind, nextFields),
-									};
+									const draft = applyStructuredFields(prev.draft, prev.kind, nextFields);
+									// The file's own words written in another way, with other quotes say, are no change of it.
+									const asItWas = applyStructuredFields(prev.original, prev.kind, parseDrawerFields(prev.kind, prev.original, prev.sourceSlug));
+									return { ...prev, fields: nextFields, draft: draft === asItWas ? prev.original : draft };
 								});
 							};
 							const toggleAgentSkill = (name: string) => {
@@ -1269,7 +1427,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 													type="button"
 													disabled={d().draft === d().original || d().saving}
 													onClick={() =>
-														setDrawer({
+														d().file === "changed" ? reloadDrawer() : setDrawer({
 															...d(),
 															draft: d().original,
 															fields: parseDrawerFields(d().kind, d().original, d().sourceSlug),
@@ -1281,17 +1439,29 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 												<button
 													type="button"
 													class="primary"
-													disabled={d().draft === d().original || d().saving}
+													disabled={(d().draft === d().original && d().file !== "gone") || d().saving}
 													onClick={() => void saveDrawer()}
 												>
 													{d().saving ? "Saving…" : "Save"}
 												</button>
 											</Show>
-											<button type="button" title="Close editor" aria-label="Close editor" onClick={() => setDrawer(null)}>
+											<button type="button" title="Close editor" aria-label="Close editor" onClick={() => void closeDrawer()}>
 												<Icon name="close" />
 											</button>
 										</div>
 									</div>
+
+									<Show when={!drawerLocked() && d().file}>
+										<div class="panel-ro-banner settings-ro-banner" role="status">
+											<Icon name="info" />
+											<span>{d().file === "gone" ? "This file is no longer on disk. Save to put it back." : "This file changed on disk while the text here was not saved. Saving asks which to keep."}</span>
+											<Show when={d().file === "changed"}>
+												<button type="button" class="link" onClick={reloadDrawer}>
+													Reload from disk
+												</button>
+											</Show>
+										</div>
+									</Show>
 
 									<Show
 										when={d().mode === "structured" && !d().plainMarkdown}
@@ -1687,6 +1857,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 										<div class="cust-card">
 											<div class="cust-card-head">
 												<span class="cust-card-title">{item.name}</span>
+												<Show when={unsaved("instruction", item)}>{unsavedPill()}</Show>
 												<span class={`settings-pill ${item.scope === "workspace" ? "accent" : "muted"}`}>
 													{item.scope === "workspace" ? "Workspace" : "User"}
 												</span>
@@ -1776,6 +1947,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 										<div class="cust-card">
 											<div class="cust-card-head">
 												<span class="cust-card-title">{skill.name}</span>
+												<Show when={unsaved("skill", skill)}>{unsavedPill()}</Show>
 												<span class={`settings-pill ${skill.scope === "workspace" ? "accent" : "muted"}`}>
 													{skill.scope === "workspace" ? "Workspace" : "User"}
 												</span>
@@ -1893,6 +2065,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 										<div class="cust-card">
 											<div class="cust-card-head">
 												<span class="cust-card-title">{agent.name}</span>
+												<Show when={unsaved("agent", agent)}>{unsavedPill()}</Show>
 												<span class={`settings-pill ${agent.scope === "workspace" ? "accent" : "muted"}`}>
 													{agent.scope === "workspace" ? "Workspace" : "User"}
 												</span>
@@ -2010,6 +2183,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 											<div class="cust-card-head">
 												<span class="settings-pill mono accent">{prompt.command}</span>
 												<span class="cust-card-title">{prompt.title}</span>
+												<Show when={unsaved("prompt", prompt)}>{unsavedPill()}</Show>
 												<span class={`settings-pill ${prompt.scope === "workspace" ? "accent" : "muted"}`}>
 													{prompt.scope === "workspace" ? "Workspace" : "User"}
 												</span>
@@ -2188,7 +2362,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 										<button type="submit" class="primary">
 											Save Server
 										</button>
-										<button type="button" onClick={() => setMcpForm(null)}>
+										<button type="button" onClick={closeForm}>
 											Cancel
 										</button>
 									</div>

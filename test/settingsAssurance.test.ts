@@ -187,6 +187,30 @@ describe("Layered Settings, Security Boundaries & Atomicity [REQ-01][REQ-06][CTR
 		});
 	});
 
+	test("a setting that is put back to its default is taken out of one's own file, stays in a project's until it is reset, and nothing else is touched", async () => {
+		await withSandbox(async ({ config, wsA, wsB }) => {
+			const file = (folder: string) => join(folder, ".ssl-studio", "settings.json");
+			const held = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+			const own = join(config, "settings.json");
+			// The minimap's default was written by hand: it is not what is changed here.
+			writeFileSync(own, '{ "wordWrap": true, "minimap": true, "of.another.version": 7, "limits": { "bytes": 9 }, "fontSize": 19 }');
+			mkdirSync(join(wsA, ".ssl-studio"), { recursive: true });
+			writeFileSync(join(wsA, ".ssl-studio", "project.toml"), '[style]\npreset = "server"\n');
+			const store = new SettingsStore({ primaryRoot: () => wsA, hasFolder: (r) => r === wsA || r === wsB });
+			await store.save("user", { fontSize: 13, limits: { ...DEFAULT_SETTINGS.limits } });
+			expect(Object.entries(held(own))).toEqual([["wordWrap", true], ["minimap", true], ["of.another.version", 7]]);
+			// In a project's file it stands: a colleague whose own setting differs has the project's.
+			await store.save("workspace", { wordWrap: false, formatOnSave: true, stylePreset: "house", fontSize: 14 });
+			await store.save("workspace", { formatOnSave: false });
+			expect(held(file(wsA))).toEqual({ wordWrap: false, formatOnSave: false, stylePreset: "house", fontSize: 14 });
+			await store.save("folder", { fontSize: 13, formatOnSave: false, inlayHints: false }, wsB);
+			expect(held(file(wsB))).toEqual({ fontSize: 13, formatOnSave: false, inlayHints: false });
+			// The first folder and the workspace have one file.
+			await store.save("folder", { fontSize: 13, formatOnSave: null } as any, wsA);
+			expect(held(file(wsA))).toEqual({ wordWrap: false, stylePreset: "house", fontSize: 13 });
+		});
+	});
+
 	test("[CTR-01][CTR-02][KNOB-02][KNOB-04][KNOB-05][KNOB-06][KNOB-07][KNOB-08][KNOB-09][KNOB-10][KNOB-11][KNOB-12] USER_ONLY alignment, SETTING_RULES clamping (fontSize 8..40), KNOB-05/KNOB-06 defaults, and raw preservation", async () => {
 		expect([...USER_ONLY_SETTINGS].sort()).toEqual([...USER_ONLY_SETTING_KEYS].map(String).sort());
 		expect(USER_ONLY_SETTINGS.size).toBe(15);
@@ -723,7 +747,9 @@ describe("Deterministic Seeded State-Machine Test — Settings & Customizations 
 							await expect(settingsStore.save(scope, { theme, lspPath: "/evil" }, scope === "folder" ? wsB : undefined)).rejects.toThrow(/read-only/i);
 						} else {
 							await settingsStore.save(scope, { theme, lspPath: "/evil" }, scope === "folder" ? wsB : undefined);
-							(scope === "workspace" ? modelWs : modelFolderB).theme = theme;
+							// The default is written only where it goes against what stands below.
+							const usual = theme === "system" && (scope === "workspace" || (modelWs.theme ?? "system") === "system");
+							(scope === "workspace" ? modelWs : modelFolderB).theme = usual ? undefined : theme;
 						}
 					} else if (op === 2) {
 						// Toggle corrupt user settings file / mend it
@@ -760,13 +786,13 @@ describe("Deterministic Seeded State-Machine Test — Settings & Customizations 
 						// Concurrent save serialization check
 						if (!wsRo) {
 							const [r1, r2] = await Promise.all([
-								settingsStore.save("workspace", { minimap: true }),
-								settingsStore.save("workspace", { wordWrap: false }),
+								settingsStore.save("workspace", { minimap: false }),
+								settingsStore.save("workspace", { wordWrap: true }),
 							]);
-							expect(r1.minimap).toBe(true);
-							expect(r2.wordWrap).toBe(false);
-							modelWs.minimap = true;
-							modelWs.wordWrap = false;
+							expect(r1.minimap).toBe(false);
+							expect(r2.wordWrap).toBe(true);
+							modelWs.minimap = false;
+							modelWs.wordWrap = true;
 						}
 					} else if (op === 6) {
 						// Save/update workspace MCP server (must revoke prior trust on change!)

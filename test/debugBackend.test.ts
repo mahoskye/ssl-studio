@@ -189,6 +189,13 @@ describe("Local SQL Data Source runner (ADR 0038 & ADR 0055)", () => {
 		expect(dmlRun.dbDiff.tables[0]!.inserted).toEqual([["I-3", "added", 99]]);
 		expect(dmlRun.dbDiff.tables[0]!.beforeCount).toBe(2);
 		expect(dmlRun.dbDiff.tables[0]!.afterCount).toBe(3);
+		expect(dmlRun.dbDiff.partly).toBeUndefined();
+
+		// Of a large table only the first rows are compared, and it is said of which: a row further down was changed here.
+		const many = "WITH RECURSIVE N(I) AS (SELECT 10 UNION ALL SELECT I + 1 FROM N WHERE I < 5009) INSERT INTO ITEMS SELECT 'I-' || I, 'dry', I FROM N;";
+		const far = (rows: string) => runLocalSqlDataSource({ sqlText: "UPDATE ITEMS SET NOTE = 'wet' WHERE ID = 'I-5009';", isDataSource: false, parameters: [], fixturePaths: [ddl, seed, (writeFileSync(join(ws, "03_many.sql"), rows), join(ws, "03_many.sql"))] });
+		expect(far(many).dbDiff).toEqual({ changed: false, tables: [], partly: { tables: ["ITEMS"], rows: 5000 } });
+		expect(far(many.replace("5009", "5007")).dbDiff).toEqual({ changed: false, tables: [] });
 
 		const split = splitSqlStatements("SELECT ';'; -- comment;\nSELECT 2;");
 		expect(split).toHaveLength(2);

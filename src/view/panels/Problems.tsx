@@ -6,7 +6,7 @@ import { createEffect, createMemo, createRoot, createSignal, For, runWithOwner, 
 import { monaco } from "../editor/monaco";
 import { docAuditData } from "../docAudit";
 import { diagnostics, isSafeDiagnosticUri, normalizeSeverity, type Diagnostic } from "../lsp/session";
-import { canonical, displayName, isInsideWorkspace, isUntitled, onWorkspaceFullReset, openFile, relativeInWorkspace, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { canonical, displayName, isInsideWorkspace, isUntitled, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { docIssueCode } from "../../shared/contextMenu";
 import { baseName, dirName, hasControlChars, hasDotGitSegment, hasScratchSegment } from "../../shared/paths";
 import { FilterBox, filterKey, filterMenuItem, filterShortcutLabel, filterToggle } from "../FilterBox";
@@ -189,6 +189,10 @@ const [problemsScope, setProblemsScope] = createSignal<ProblemsSourceScope>("all
 const [activeFileOnly, setActiveFileOnly] = createSignal(false);
 const [severityFilter, setSeverityFilter] = createSignal<ProblemsSeverityFilter>({ ...DEFAULT_SEVERITY_FILTER });
 const [problemsQuery, setProblemsQuery] = createSignal("");
+/** The one rule whose findings are shown, as `ruleOf` names it, or null for all of them. */
+const [problemsRule, setProblemsRule] = createSignal<string | null>(null);
+/** What a finding is called where findings are told apart by their rule. */
+export const ruleOf = (d: { code?: string }): string => d.code ?? "(no code)";
 const [viewMode, setViewMode] = createSignal<ProblemsViewMode>("tree");
 const [tableSort, setTableSort] = createSignal<ProblemsTableSort>({ key: "priority", dir: "asc" });
 const [foldState, setFoldState] = createSignal<ProblemsFoldState>(INITIAL_PROBLEMS_FOLD_STATE);
@@ -206,11 +210,16 @@ const problemsFilterBox = filterToggle(problemsQuery, setProblemsQuery);
 let lastProblemsRoot: string | undefined;
 let lastProblemsActivePath: string | null | undefined;
 
-const resetProblemsWorkspaceState = () => {
-	setProblemsScope("all");
-	setActiveFileOnly(false);
-	setSeverityFilter({ ...DEFAULT_SEVERITY_FILTER });
+const clearAllProblemsFilters = () => {
 	problemsFilterBox.clear();
+	setSeverityFilter({ ...DEFAULT_SEVERITY_FILTER });
+	setActiveFileOnly(false);
+	setProblemsRule(null);
+	setProblemsScope("all");
+};
+
+const resetProblemsWorkspaceState = () => {
+	clearAllProblemsFilters();
 	dispatchFold({ type: "resetWorkspace" });
 };
 
@@ -253,6 +262,7 @@ const isDocDiag = (uri: string, d: Diagnostic): boolean => {
 const isProblemsFiltering = () =>
 	isSeverityFiltered(severityFilter()) ||
 	Boolean(problemsQuery().trim()) ||
+	problemsRule() !== null ||
 	activeFileOnly() ||
 	problemsScope() !== "all";
 
@@ -260,11 +270,15 @@ const toggleSeverity = (key: keyof ProblemsSeverityFilter) => {
 	setSeverityFilter((prev) => ({ ...prev, [key]: !prev[key] }));
 };
 
-const clearAllProblemsFilters = () => {
-	problemsFilterBox.clear();
-	setSeverityFilter({ ...DEFAULT_SEVERITY_FILTER });
-	setActiveFileOnly(false);
-	setProblemsScope("all");
+/** Shows Problems with the findings of one rule. What it was narrowed by until then could hide them. */
+export const showRuleInProblems = (rule: string) => {
+	clearAllProblemsFilters();
+	setProblemsRule(rule);
+	dispatchFold({ type: "queryChanged" });
+	setState((s) => {
+		s.bottomView = "problems";
+		s.settings.layout.bottom = true;
+	});
 };
 
 const collapseAllProblems = () => {
@@ -468,6 +482,7 @@ export function Problems() {
 		const scope = problemsScope();
 		const sev = severityFilter();
 		const q = problemsQuery();
+		const rule = problemsRule();
 		const cur = fileInFront();
 		const filteredEntries = mergedFiles()
 			.map((entry) => {
@@ -476,6 +491,7 @@ export function Problems() {
 					if (scope === "docs" && !isDocDiag(entry.uri, d)) return false;
 					if (scope === "code" && isDocDiag(entry.uri, d)) return false;
 					if (!severityAllowed(d.severity, sev)) return false;
+					if (rule !== null && ruleOf(d) !== rule) return false;
 					if (!diagnosticMatchesQuery(d, displayPath, q)) return false;
 					return true;
 				});
@@ -492,7 +508,7 @@ export function Problems() {
 		});
 	});
 
-	const hasActiveTextOrSevFilter = () => Boolean(problemsQuery().trim()) || isSeverityFiltered(severityFilter());
+	const hasActiveTextOrSevFilter = () => Boolean(problemsQuery().trim()) || problemsRule() !== null || isSeverityFiltered(severityFilter());
 	const currentOpen = () => !currentCollapsed();
 	const projectSectionOpen = () =>
 		isProjectProblemsOpen(filteredPartition(), projectOpenOverride(), hasActiveTextOrSevFilter(), currentOpen());
@@ -550,6 +566,8 @@ export function Problems() {
 
 	const activeFilterChips = createMemo(() => {
 		const chips: { id: string; label: string; clear: () => void }[] = [];
+		const rule = problemsRule();
+		if (rule !== null) chips.push({ id: "rule", label: `${rule} only`, clear: () => setProblemsRule(null) });
 		if (activeFileOnly()) chips.push({ id: "active", label: "Active file only", clear: () => setActiveFileOnly(false) });
 		if (problemsScope() === "code") chips.push({ id: "code", label: "Code only", clear: () => setProblemsScope("all") });
 		if (problemsScope() === "docs") chips.push({ id: "docs", label: "Docs only", clear: () => setProblemsScope("all") });

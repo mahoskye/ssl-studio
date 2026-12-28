@@ -1,7 +1,8 @@
 // Bottom Debug panel (ADR 0055): Console REPL, Data Source Result Grid,
 // SQL Query Trace, and Fixture Database Before/After Row Diff.
 import { createEffect, createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
-import { formatDebugCell, formatDebugValue, type DebugDataSourceResult } from "../../shared/debugProtocol";
+import { formatDebugCell, formatDebugValue, type DebugDataSourceResult, type DebugDbDiff } from "../../shared/debugProtocol";
+import { listSaid } from "../../shared/gitStatus";
 import { baseName } from "../../shared/paths";
 import { copyText } from "../commands";
 import { clearDebugConsole, debug, evaluateRepl, setDebug, type DebugConsoleTab } from "../debug/store";
@@ -78,6 +79,27 @@ export function nextResultGridCell(
 	if (key === "End") return clamp(row, maxC);
 	return null;
 }
+
+/**
+ * What stands in the grid where there are no rows. That a run changed none is said only where that is known: DB Diff
+ * looks at the first rows of a table, a bridge need not send one, and what a statement did is in the trace.
+ */
+export function gridSays(): string {
+	if (debug.session.phase === "failed") return "The run failed. The console says why.";
+	if (!debug.result) return "No Data Source rows yet. Run a SQL or SSL Data Source (.ds) to inspect results here.";
+	if (debug.dbDiff?.changed) return "The run gave no rows. What it changed is under DB Diff.";
+	if (debug.sqlEvents.some((each) => each.rowCount !== 0)) return "The run gave no rows. What each statement did is under SQL Trace.";
+	return debug.dbDiff ? "The run gave no rows and changed none." : "The run gave no rows.";
+}
+
+/** What stands under DB Diff beside the rows that differ: that there are none, and which tables are not looked at whole. */
+export const diffSays = (diff: DebugDbDiff): string =>
+	[
+		diff.changed && diff.tables.length ? "" : diff.partly ? "No row that was compared differs." : "No database rows were inserted, updated, or deleted.",
+		diff.partly ? `Only the first ${diff.partly.rows.toLocaleString("en-US")} rows of ${listSaid(diff.partly.tables)} are compared. What each statement did is under SQL Trace.` : "",
+	]
+		.filter(Boolean)
+		.join(" ");
 
 export function DebugConsoleHeaderActions() {
 	return null;
@@ -335,7 +357,7 @@ export function DebugConsole() {
 							fallback={
 								<Show
 									when={debug.session.returnValue !== undefined}
-									fallback={<p class="debug-console-empty">No Data Source rows yet. Run a SQL or SSL Data Source (.ds) to inspect results here.</p>}
+									fallback={<p class="debug-console-empty">{gridSays()}</p>}
 								>
 									<div class="debug-scalar-return">
 										<strong>Return value:</strong>
@@ -510,10 +532,8 @@ export function DebugConsole() {
 							fallback={<p class="debug-console-empty">Run a Data Source or SQL script against local fixtures to inspect database mutations.</p>}
 						>
 							{(diff) => (
-								<Show
-									when={diff().changed && diff().tables.length > 0}
-									fallback={<p class="debug-console-empty">No database rows were inserted, updated, or deleted.</p>}
-								>
+								<>
+									<Show when={diffSays(diff())}>{(words) => <p class="debug-console-empty">{words()}</p>}</Show>
 									<For each={diff().tables}>
 										{(tbl) => {
 											const insTotal = () => tbl.insertedTotal ?? tbl.inserted.length;
@@ -560,7 +580,7 @@ export function DebugConsole() {
 											);
 										}}
 									</For>
-								</Show>
+								</>
 							)}
 						</Show>
 					</div>
