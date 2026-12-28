@@ -33,6 +33,7 @@ import {
 } from "../graph/GraphView";
 import { recall, remember } from "../graph/canvas";
 import { buildDriftAgentDraft, openQuestions } from "../plan/assist";
+import { unitsOfNode } from "../plan/built";
 import { CODE_INDICATOR_WORDS } from "../plan/chart";
 import { driftFor, movedScriptOf, resolveLinkedDocPath } from "../plan/drift";
 import { addNodeDoc, nodeDocsOf, removeNodeDoc, SHAPE_DRAG, type NodeKind, type Plan } from "../plan/model";
@@ -1968,16 +1969,20 @@ export function Palette() {
 																							onRemoveTestCase={(id) => plan.removeTestCase(id)}
 																							onTriggerScheduled={(scope) => plan.triggerScheduledBuild(scope)}
 																						/>
-																						<NodeImplementation
-																							plan={curPlan()}
-																							planUri={plan.planUri()}
-																							node={node()}
-																							open={nodeImplOpen()}
-																							onToggle={() => setNodeImplOpen((o) => !o)}
-																							onOpenUnit={(unit) => plan.openCodeUnit(unit)}
-																							onOpenRef={(ref) => plan.openReference(ref)}
-																							onOpenScript={(script, line) => plan.openScript(script, line)}
-																						/>
+																						{/* The start and the end have no code to link: what is shown of them is what was built. */}
+																						<Show when={actionable() || unitsOfNode(curPlan(), node().id).length > 0}>
+																							<NodeImplementation
+																								plan={curPlan()}
+																								planUri={plan.planUri()}
+																								node={node()}
+																								open={nodeImplOpen()}
+																								onToggle={() => setNodeImplOpen((o) => !o)}
+																								onOpenUnit={(unit) => plan.openCodeUnit(unit)}
+																								onOpenRef={(ref) => plan.openReference(ref)}
+																								onOpenScript={(script, line) => plan.openScript(script, line)}
+																								onLinkCode={plan.readOnly() || !actionable() ? undefined : () => plan.linkCode(node().id)}
+																							/>
+																						</Show>
 																					</>
 																				)}
 																			</Show>

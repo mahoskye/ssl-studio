@@ -47,6 +47,8 @@ import {
 	type ReleaseBundleTicket,
 	type TestRunPhase,
 	type TestRunSummary,
+	anchoredUnder,
+	titledOnce,
 } from "../shared/docExport";
 import { languageFor } from "../shared/languages";
 import { changedSince, mergedTicket, signOf, signsOf, withComments, type TicketMerge, type TicketSigns } from "../shared/ticketMerge";
@@ -153,7 +155,7 @@ import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
 import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, READ_ONLY_HERE, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
-import { sayCallsLeft } from "./renames";
+import { sayCallsLeft, sayClassLeft } from "./renames";
 
 const today = () => localDay();
 const root = () => state.workspace?.root ?? "";
@@ -2287,6 +2289,7 @@ export async function followRename(from: string, to: string, beforeDocs?: DocFil
 	await followCodeCommentLinks(allPairs, codeHits);
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	await sayCallsLeft(allPairs);
+	await sayClassLeft(allPairs);
 }
 
 /**
@@ -5568,15 +5571,18 @@ export async function exportDocAs(
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
 	const stillSame = () => (!startRoot ? workspaceResetEpoch() === startEpoch : sameWorkspace(startRoot, startWsKey, startEpoch));
-	const text = await current(path);
+	const whole = await current(path);
 	if (!stillSame()) return;
-	if (text === null) return notify("Could not read the document.", "error");
+	if (whole === null) return notify("Could not read the document.", "error");
+	// The page that is printed or saved has its title at the top. What is copied goes into another page, and stays as it is.
+	const copied = format === "html-copy" || format === "jira-copy";
+	const { title, text, anchor }: ReturnType<typeof titledOnce> = copied ? { title: "", text: whole } : titledOnce(whole, baseName(path).replace(/\.(md|markdown)$/i, ""));
 	const fm = frontMatter(text);
-	const title = one(fm.values.title) || baseName(path).replace(/\.(md|markdown)$/i, "");
 	const stem = baseName(path).replace(/\.(md|markdown)$/i, "");
 	const subtitle = state.project?.name ? `${state.project.name} · Exported ${today()}` : `Exported ${today()}`;
 	const meta = extractExportMeta(text);
 	const metaHtml = renderFrontMatterSummaryHtml(meta);
+	const page = (bodyHtml: string) => buildPrintableHtml(title, anchor ? anchoredUnder(anchor, bodyHtml) : bodyHtml, subtitle, metaHtml, undefined, anchor);
 
 	if (format === "jira-copy") {
 		const expanded = await expandTransclusionsForExport(text, path);
@@ -5607,8 +5613,7 @@ export async function exportDocAs(
 			`${docsRel}/exports/${stem}.html`,
 			`${stem}.html`,
 			async (destPath) => {
-				const bodyHtml = await renderCleanHtmlForExport(text, path, { exportDestPath: destPath });
-				return buildPrintableHtml(title, bodyHtml, subtitle, metaHtml);
+				return page(await renderCleanHtmlForExport(text, path, { exportDestPath: destPath }));
 			},
 			"text/html;charset=utf-8",
 		);
@@ -5641,8 +5646,7 @@ export async function exportDocAs(
 		return;
 	}
 
-	const fullHtml = buildPrintableHtml(title, bodyHtml, subtitle, metaHtml);
-	printHtmlDocument(fullHtml);
+	printHtmlDocument(page(bodyHtml));
 }
 
 /** Assembles and exports a complete Ticket Release Packet (HTML, Markdown, or Word .docx) rolling up recursive descendants, tests, governance metadata, & Readiness Gate. */
@@ -5931,7 +5935,9 @@ async function callsBetween(): Promise<ReleaseCall[] | null> {
 				const call = { from: label(scriptOf(edge.from)), to: name === undefined ? file : null, name: name ?? file };
 				if (!edge.sites.length) return [call];
 				const written = relationOf(edge.kind) !== "method";
-				return edge.sites.map(({ path, line, as }) => ({ ...call, ...(written && as ? { name: as } : {}), at: { path, line: line + 1 } }));
+				// Only what is run can be a procedure: what is included, read as data or made an object of is a script.
+				const whole = (kind = "") => /^(?:include|runds|inherit|create)/i.test(kind);
+				return edge.sites.map(({ path, line, as, kind }) => ({ ...call, ...(written && as ? { name: as, ...(whole(kind ?? edge.kind) ? { whole: true } : {}) } : {}), at: { path, line: line + 1 } }));
 			});
 	} finally {
 		clearTimeout(timer);
@@ -6076,7 +6082,7 @@ async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly 
 		);
 	}
 	const calls = withCalls && found.scripts.length ? await (withCalls.calls ??= callsBetween().catch(() => null)) : null;
-	const outside = calls && calledOutside(found.scripts, calls);
+	const outside = calls && calledOutside(found.scripts, calls, files, folders.code, folders.docs);
 	if (outside?.missing.length)
 		contentNotes.push(
 			`> [!warning] ${outside.missing.length === 1 ? "One name that is called is" : `${outside.missing.length} names that are called are`} not in this folder\n> Make sure that the target has ${outside.missing.length === 1 ? "it" : "them"}: ${fewOf(outside.missing)}.`,
@@ -6137,7 +6143,7 @@ export async function openReleaseChecks(withCalls: boolean | { upTo: number } = 
 	if (typeof withCalls === "object" && (files ?? []).filter((path) => CODE_FILE.test(path)).length > withCalls.upTo) return { checks, known: true };
 	const calls = await (asked.calls ??= callsBetween().catch(() => null));
 	if (!calls) return { checks, known: false };
-	const lost = callsToNothing(calls, (files ?? []).map(labelled), state.project?.code ?? "").map((one): DocCheck => {
+	const lost = callsToNothing(calls, (files ?? []).map(labelled), state.project?.code ?? "", state.project?.docs).map((one): DocCheck => {
 		const by = one.by.map(baseName);
 		return {
 			level: "warn",

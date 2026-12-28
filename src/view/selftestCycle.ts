@@ -130,6 +130,13 @@ export async function selftestCycle(plan: string): Promise<Record<string, boolea
 		});
 	} catch (e: any) {
 		steps.failed = String(e?.message ?? e);
+		// What the window showed then: the machine it failed on may be one nobody can look at.
+		steps.shown = JSON.stringify({
+			active: baseName(state.groups[state.activeGroup]?.active ?? ""),
+			notices: state.notices.slice(-6).map((n) => n.text.slice(0, 300)),
+			assistant: assistant().slice(0, 600),
+			built: parsePlan(documents.get(planPath)?.model.getValue() ?? "").plan?.built ?? null,
+		});
 	}
 	return steps;
 }

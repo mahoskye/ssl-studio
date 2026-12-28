@@ -6,6 +6,8 @@
 // cleanly in the Palette panel's Assistant tab so the chart stays unobstructed.
 import { elk } from "../elk";
 import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
+import { CODE_FILE } from "../../shared/callPath";
+import { DRAG_TYPE, dragEffect } from "../../shared/editorDocHelpers";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { isCatalog, registryTitle, ticketKey, toneOf } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
@@ -149,6 +151,7 @@ import {
 	type PlanOffset,
 	type RouteOffsets,
 } from "./model";
+import { codeName, pickCode, shortProcedureName } from "./codePick";
 import { builderRequests, registerPlanBridge, requestPlanPaletteTab, type ScheduledBuildScope } from "./planBridge";
 import "./planCanvas.css";
 import { assistOf, createSpecState, planAgentHandoffOptions, planText, specPath, specState } from "./run";
@@ -2175,13 +2178,25 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const startWs = workspaceKey();
 		const startEpoch = untrack(workspaceResetEpoch);
 		const button = !e || e.detail > 0 ? null : (e.currentTarget as HTMLElement);
-		const ref = (await ask("Procedure, script or data source this calls"))?.trim();
+		const code = await pickCode("What the new step calls");
 		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch || isReadOnly()) return;
 		const latest = plan();
 		if (!latest) return;
-		if (ref) applyEdit(addCall(latest, ref, afterId ?? selected() ?? undefined));
+		if (code) applyEdit(addCall(latest, code.ref, afterId ?? selected() ?? undefined, code.text));
 		if (button?.isConnected) button.focus();
 		else refocus();
+	};
+	/** Links a step that is there to code that is there: picked from the project, in place of the link it has. */
+	const linkCodeAsk = async (id?: string | null) => {
+		if (isReadOnly()) return notifyReadOnly();
+		const node = nodeFor(id ?? undefined);
+		if (!node || node.kind === "start" || node.kind === "end") return notify("Select the step that the code belongs to.");
+		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
+		const code = await pickCode(`Code behind "${textOf(node.text).trim() || node.id}"`, textOf(node.ref).trim());
+		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch || isReadOnly()) return;
+		if (code) setNodeField("ref", code.ref, node.id);
+		refocus();
 	};
 	const beginLink = (fromId?: string | null) => {
 		if (isReadOnly()) return notifyReadOnly();
@@ -2742,6 +2757,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const CUT = "Cut selection";
 		const RESET_POS = "Reset position";
 		const CODE = "Inspect code";
+		const LINK_CODE = textOf(n.ref).trim() ? "Link to other code…" : "Link to code…";
+		const UNLINK_CODE = "Remove link to code";
 		const CALL_GRAPH = "Show in Call Graph";
 		const TESTS = "Highlight test path";
 		const BUILD = linksOf(n.id).length > 0 ? "Rebuild this step with Agent" : "Build this step with Agent";
@@ -2776,6 +2793,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		];
 		const codeGroup: RowMenuEntry[] = [
 			...(hasCode ? [{ label: CODE, value: CODE, keys: "G" }, CALL_GRAPH] : []),
+			...(canDup ? [{ label: LINK_CODE, value: LINK_CODE, disabled: ro }] : []),
+			...(canDup && textOf(n.ref).trim() ? [{ label: UNLINK_CODE, value: UNLINK_CODE, disabled: ro }] : []),
 			TESTS,
 			...(canDup ? [BUILD] : []),
 			...(hasDrift ? [FIX_DRIFT] : []),
@@ -2834,6 +2853,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		else if (picked === RESET_POS) resetNodePos(n.id);
 		else if (picked === CODE) openCode(n.id);
 		else if (picked === CALL_GRAPH) void showStepInGraph(n);
+		else if (picked === LINK_CODE) void linkCodeAsk(n.id);
+		else if (picked === UNLINK_CODE) setNodeField("ref", "", n.id);
 		else if (picked === TESTS) highlightNodeTestPath(n.id);
 		else if (picked === BUILD) void runBuildStep(n.id);
 		else if (picked === FIX_DRIFT) void runFixDrift();
@@ -3231,6 +3252,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				addEnd: () => (addNextFrom(selected(), "end"), refocus()),
 				addBranch: () => (addBranchFrom(selected()), refocus()),
 				addCall: () => void addCallAsk(),
+				linkCode: (id) => void linkCodeAsk(id),
 				addStageGroup: () => void addStageGroupAsk(),
 				toggleConnect: () => (linking() ? setLinking(null) : beginLink(), refocus()),
 				toggleLayoutDir: toggleDirection,
@@ -3684,8 +3706,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 						onDragOver={(e) => {
 							if (isReadOnly()) return;
 							const types = e.dataTransfer?.types;
-							if (!types?.includes(PROCEDURE_DRAG) && !types?.includes(SHAPE_DRAG)) return;
+							const file = types?.includes(DRAG_TYPE["explorer-row"]);
+							if (!file && !types?.includes(PROCEDURE_DRAG) && !types?.includes(SHAPE_DRAG)) return;
 							e.preventDefault();
+							if (file && e.dataTransfer) e.dataTransfer.dropEffect = dragEffect("explorer-row", "chart") as DataTransfer["dropEffect"];
 							const pt = clientToCanvas(e.clientX, e.clientY);
 							const hitN = hitNodeAt(pt);
 							if (hitN) {
@@ -3705,15 +3729,18 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 							}
 						}}
 						onDrop={(e) => {
-							const procName = e.dataTransfer?.getData(PROCEDURE_DRAG);
+							const file = e.dataTransfer?.getData(DRAG_TYPE["explorer-row"]) ?? "";
+							const procName = e.dataTransfer?.getData(PROCEDURE_DRAG) || (CODE_FILE.test(file) ? codeName(file) : "");
 							const shapeKind = e.dataTransfer?.getData(SHAPE_DRAG);
 							const p = plan();
 							const targetNode = dropNodeId();
 							const targetEdge = dropEdgeKey();
 							setDropNodeId(null);
 							setDropEdgeKey(null);
-							if (!p || (!procName && !shapeKind)) return;
+							if (!p || (!procName && !shapeKind && !file)) return;
 							e.preventDefault();
+							const words = CODE_FILE.test(file) ? procName : shortProcedureName(procName);
+							if (!procName && !shapeKind) return notify(`Only a script or a data source can be a step of a chart, and ${baseName(file)} is neither.`);
 							if (isReadOnly()) {
 								notifyReadOnly();
 								return refocus();
@@ -3727,9 +3754,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 							if (procName) {
 								if (targetEdge) {
 									const [from, to] = targetEdge.split(">");
-									if (from && to) insertBetween(from, to, "call", procName, procName);
+									if (from && to) insertBetween(from, to, "call", words, procName);
 								} else {
-									applyEdit(addCall(p, procName, targetNode ?? selected() ?? undefined));
+									applyEdit(addCall(p, procName, targetNode ?? selected() ?? undefined, words));
 								}
 								return refocus();
 							}

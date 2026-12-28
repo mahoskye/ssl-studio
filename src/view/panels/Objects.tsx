@@ -17,6 +17,7 @@ import { activeDoc, activePath, canonical, displayName, documents, isInsideWorks
 import { otherFileInFront } from "../editor/Review";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { cycleRegionColor, isRegion, regionColor, symbolPath } from "../editor/regions";
+import { codeName } from "../plan/codePick";
 import { isPlanPath, PROCEDURE_DRAG } from "../plan/model";
 import { docs, docsLoading, isMarkdown, isTable } from "../project";
 import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
@@ -447,7 +448,7 @@ function Procedures(props: { filter: string }) {
 										draggable={true}
 										title={`${s().name} in ${script().file}`}
 										onDragStart={(e) => {
-											e.dataTransfer?.setData(PROCEDURE_DRAG, s().name);
+											e.dataTransfer?.setData(PROCEDURE_DRAG, codeName(script().fsPath, s().name));
 											if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
 										}}
 										onActivate={() => {

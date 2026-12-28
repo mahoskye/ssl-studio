@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import {
 	assembleRtmMarkdown,
 	assembleTicketPacketMarkdown,
 	buildPrintableHtml,
+	titledOnce,
 	buildRtmRows,
 	evaluateTicketReadiness,
 	extractExportMeta,
@@ -22,6 +23,7 @@ import {
 } from "../src/shared/docExport";
 import { checkTables } from "../src/shared/docTables";
 import { htmlToMarkdown, looksLikeRichHtml, tsvToMarkdownTable } from "../src/shared/htmlToMarkdown";
+import { documentHeadings } from "../src/shared/markdownEdit";
 import type { DocFile } from "../src/shared/protocol";
 import { ticketsFromJson, ticketsFromTable } from "../src/shared/ticketImport";
 
@@ -344,6 +346,62 @@ describe("htmlToMarkdown and tsvToMarkdownTable", () => {
 });
 
 describe("docExport — KaTeX HTML, Jira fixes, Governance/Test Readiness, Release Bundles, & RTM", () => {
+	test("a page has one title: the heading it opens with, and the file's name only where there is none", () => {
+		const of = (text: string) => titledOnce(text, "rain-intensity");
+		expect(of("# Rain by the *hour*\n\n## How\n\n# Rain by the hour\n")).toEqual({ title: "Rain by the hour", text: "\n## How\n\n# Rain by the hour\n", anchor: "rain-by-the-hour" });
+		expect(of("---\nticket: SN-406\n---\n\n# Peaks #\nText")).toEqual({ title: "Peaks", text: "---\nticket: SN-406\n---\n\nText", anchor: "peaks" });
+		// Where a link in it leads is no part of the anchor.
+		expect(of("# Peaks of [the winter](../winter.md)\nText")).toEqual({ title: "Peaks of the winter", text: "Text", anchor: "peaks-of-the-winter" });
+		// Said twice it is one title; a title property that says something else stands above the heading, as it did.
+		expect(of("---\ntitle: peaks\n---\n# Peaks\nText")).toEqual({ title: "Peaks", text: "---\ntitle: peaks\n---\nText", anchor: "peaks" });
+		const apart = "---\ntitle: For the office\n---\n# Peaks\nText";
+		expect(of(apart)).toEqual({ title: "For the office", text: apart });
+		// No heading at the top is a title: words before it, a smaller one, or one in a block of code.
+		for (const text of ["Words first.\n\n# Peaks\n", "## Peaks\n", "```\n# Peaks\n```\n", ""]) expect(of(text)).toEqual({ title: "rain-intensity", text });
+		const xml = new TextDecoder().decode(unpackZip(markdownToDocx({ ...of("# Peaks\n\nText\n"), markdown: of("# Peaks\n\nText\n").text, subtitle: "Rain · 2026-12-28" })).get("word/document.xml")!);
+		expect(xml.match(/Peaks/g)).toHaveLength(1);
+		expect(xml).not.toContain("rain-intensity");
+	});
+
+	test("the title of a page is the words its heading shows, and a note's number is none of them", () => {
+		const title = (heading: string, after = "\n\nText.\n") => titledOnce(`# ${heading}${after}`, "rain-intensity").title;
+		expect(["Peaks of [[SN-406]]", "Peaks of [[SN-406|the winter]]", "Peaks of [the winter](../winter.md)", "Peaks ==new==", "Rain &amp; snow", "5 \\* 3 mm", "The `Of [x]` of **rain**"].map((heading) => title(heading))).toEqual([
+			"Peaks of SN-406",
+			"Peaks of the winter",
+			"Peaks of the winter",
+			"Peaks new",
+			"Rain & snow",
+			"5 * 3 mm",
+			"The Of [x] of rain",
+		]);
+		// The mark of a note that the page has goes; square brackets without one are words, and so they are in code.
+		expect([title("Peaks[^1] since 1961[^from]", "\r\n\r\n[^1]: By hand.\r\n[^from]: By radar.\r\n"), title("Peaks[^1]"), title("Peaks[^1]", "\n\nNot [^1]: a note.\n"), title("Peaks[^1]", "\n\n[^1] is a mark.\n")]).toEqual(["Peaks since 1961", "Peaks[^1]", "Peaks[^1]", "Peaks[^1]"]);
+		expect(title("What `[^1]` and \\[^1] mean[^1]", "\n\n[^1]: A note.\n")).toBe("What [^1] and [^1] mean");
+	});
+
+	test("words in angle brackets stay in the title of a page, and a tag that marks something does not", () => {
+		const title = (heading: string) => titledOnce(`# ${heading}\n\nText.\n`, "rain-intensity").title;
+		const words = ["Reading <station>.csv", "How <Category>.<Script> is named", "Every <code>.csv of a <river gauge>", "Level <5 m> of a well", "D&eacute;bit of a spring"];
+		expect(words.map((heading) => title(heading))).toEqual(words);
+		expect(['<img src="gauge.png"> Rain', "Press <Kbd>F8</kbd>", "Press <Kbd>F8"].map((heading) => title(heading))).toEqual(["Rain", "Press F8", "Press <Kbd>F8"]);
+		expect(["A <b>bold</b> <station>", "Rain<br>and <!-- not yet --> snow", "What `<b>` and \\<b> are, <b>both</b>", "Reading \\<station>.csv", "<https://example.org/rain>"].map((heading) => title(heading))).toEqual(["A bold <station>", "Rain and snow", "What <b> and <b> are, both", "Reading <station>.csv", "https://example.org/rain"]);
+	});
+
+	test("a title property that says what the heading says is that title, however either of them marks it", () => {
+		const page = (property: string, heading: string) => titledOnce(`---\ntitle: "${property}"\n---\n\n# ${heading}\n\nText.\n\n[^1]: By hand.\n`, "rain-intensity");
+		const once = (title: string) => [title, false];
+		const said = (...both: [string, string]) => {
+			const made = page(...both);
+			return [made.title, made.text.includes("\n# ")];
+		};
+		expect(said("Peaks of [[SN-406]]", "Peaks of [[SN-406]]")).toEqual(once("Peaks of SN-406"));
+		expect(said("Peaks of SN-406", "Peaks of [[SN-406]][^1]")).toEqual(once("Peaks of SN-406"));
+		expect(said("Rain &amp; snow of <station>", "Rain &amp; snow of <station>")).toEqual(once("Rain & snow of <station>"));
+		expect(said("Peaks[^1]", "Peaks[^1]")).toEqual(once("Peaks"));
+		// Another one stays above it as it is written.
+		expect(said("Peaks of [[SN-407]]", "Peaks of [[SN-406]]")).toEqual(["Peaks of [[SN-407]]", true]);
+	});
+
 	test("buildPrintableHtml embeds KaTeX print CSS and frontmatter metadata summary card", () => {
 		const meta = extractExportMeta("---\nticket: LIMS-101\nstatus: approved\napproved-by: QA Lead\napproved-date: 2026-11-23\nrelease: v2.4\n---\n\n# Body\n");
 		expect(meta).toMatchObject({ Ticket: "LIMS-101", Status: "approved", "Approved by": "QA Lead", Release: "v2.4" });
@@ -705,5 +763,118 @@ describe("ticketImport metadata preservation (release, priority, tags)", () => {
 		expect(gh.tickets[0]!.release).toBe("M5");
 		expect(gh.tickets[0]!.tags).toEqual(["testing", "docs"]);
 		expect(ticketsFromJson([{ ...ghJson[0], release: "6.3.1" }]).tickets[0]!.release).toBe("6.3.1");
+	});
+});
+
+describe("a document that is exported or copied from the app", () => {
+	// Bun has no page to clean HTML in; what comes out here is what the app wrote.
+	mock.module("dompurify", () => ({ default: () => ({ isSupported: false, sanitize: (html: string) => html }) }));
+	let view: typeof import("./viewWithFakeServer");
+	beforeAll(async () => {
+		view = await import("./viewWithFakeServer");
+		await view.connectTestRpc();
+	});
+	afterAll(() => view.disconnectTestRpc());
+
+	/** Stands in for the page an export is made in. Of what is written into it, it knows the headings, which get their anchors there. */
+	const standInPage = () => {
+		const { document: page, NodeFilter: filter } = globalThis;
+		const url = URL.createObjectURL;
+		const blobs: Blob[] = [];
+		const made: any[] = [];
+		const element = () => {
+			const headings = () =>
+				[...(one.innerHTML as string).matchAll(/<(h[1-6]\b[^>]*)>(.*?)<\/h[1-6]>/g)].map(([, tag, inner]) => ({
+					textContent: inner!.replace(/<[^>]*>/g, ""),
+					set id(anchor: string) {
+						one.innerHTML = one.innerHTML.replace(`<${tag}>${inner}`, `<${tag} id="${anchor}">${inner}`);
+					},
+				}));
+			const one: any = { style: {}, innerHTML: "", srcdoc: "", content: { querySelectorAll: (what: string) => (what.startsWith("h1") ? headings() : []) }, querySelectorAll: () => [], setAttribute() {}, addEventListener() {}, click() {}, remove() {} };
+			made.push(one);
+			return one;
+		};
+		(globalThis as any).document = { documentElement: { dataset: {}, style: {} }, createElement: element, createTreeWalker: () => ({ nextNode: () => null }), querySelector: () => null, body: { appendChild() {} } };
+		(globalThis as any).NodeFilter = { SHOW_TEXT: 4 };
+		URL.createObjectURL = (blob) => (blobs.push(blob as Blob), "blob:x");
+		const putBack = () => (Object.assign(globalThis, { document: page, NodeFilter: filter }), (URL.createObjectURL = url));
+		return { blobs, made, putBack };
+	};
+
+	test("each heading of a page that is saved or printed has the anchor that a link in the document leads to, also where it says what the title says", async () => {
+		const { exportDocAs } = await import("../src/view/projectDocs");
+		const { files, first, resetAll, setState } = view;
+		resetAll();
+		const path = "/ws/docs/notes/rain.md";
+		first.answers = (method) => (method === "docs" ? [] : undefined);
+		setState((s) => void (s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] } as any));
+		const { blobs, made, putBack } = standInPage();
+		/** The anchors on the saved page and on the printed one, the title's first. */
+		const anchorsOf = async (text: string) => {
+			files.disk.set(path, { text, mtime: 1 });
+			blobs.length = made.length = 0;
+			await exportDocAs(path, "html-download");
+			await exportDocAs(path, "print");
+			return [await blobs[0]!.text(), made.find((one) => one.srcdoc).srcdoc as string].map((html) => [...html.matchAll(/<h[1-6]\b[^>]* id="([^"]*)">/g)].map((match) => match[1]));
+		};
+		try {
+			const again = "# Rain\n\nSee [the days](#rain-1) and [the hours](#rain-2).\n\n## Rain\n\n## Peaks\n\n### Rain\n\n## Rainfall\n\n### Peaks\n";
+			const anchors = ["rain", "rain-1", "peaks", "rain-2", "rainfall", "peaks-1"];
+			expect(documentHeadings(again).map((heading) => heading.anchor)).toEqual(anchors);
+			expect(await anchorsOf(again)).toEqual([anchors, anchors]);
+			// One that is written as HTML has something else in its tag as well.
+			expect(await anchorsOf(again.replace("## Rain\n", '<h2 align="center">Rain</h2>\n'))).toEqual([anchors, anchors]);
+			// A number of its own is no count.
+			expect(await anchorsOf("# Rain\n\n## Rain 1\n\n## Rain 2\n")).toEqual([["rain", "rain-1", "rain-2"], ["rain", "rain-1", "rain-2"]]);
+			// Under a title that is none of the headings they are counted from the first.
+			expect(await anchorsOf("---\ntitle: For the office\n---\n\n# Rain\n\n## Rain\n")).toEqual([["for-the-office", "rain", "rain-1"], ["for-the-office", "rain", "rain-1"]]);
+		} finally {
+			putBack();
+			resetAll();
+		}
+	});
+
+	test("one that is saved or printed has its heading as the title once, and what is copied keeps it as its heading", async () => {
+		const { exportDocAs } = await import("../src/view/projectDocs");
+		const { dialogs, files, first, resetAll, setState, state } = view;
+		resetAll();
+		const path = "/ws/docs/specs/rain-intensity.md";
+		// A link to the heading as the app writes it: with the number of its note, and with the name that a link in it leads by.
+		const heading = "# Peaks of [[SN-406|the winter]][^1]";
+		const { anchor } = documentHeadings(heading)[0]!;
+		expect(anchor).toBe("peaks-of-sn-406the-winter1");
+		files.disk.set(path, { text: `---\nstatus: draft\n---\n\n${heading}\n\nSee [above](#${anchor}).\n\n## How\n\n[^1]: By hand.\n`, mtime: 1 });
+		let word: any;
+		const copied: string[] = [];
+		first.answers = (method, args) => {
+			if (method === "exportDocx") return (word = args[0]), { path: word.path };
+			if (method === "clipboard") return copied.push(String(args[0])), true;
+			return method === "docs" ? [] : undefined;
+		};
+		dialogs.ask = (_title, value) => value ?? null;
+		setState((s) => void (s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] } as any));
+		const { blobs, made, putBack } = standInPage();
+		try {
+			await exportDocAs(path, "docx");
+			const xml = new TextDecoder().decode(unpackZip(markdownToDocx(word)).get("word/document.xml")!);
+			expect([word.path, word.title, xml.match(/Peaks of the winter/g)?.length, xml.includes("rain-intensity"), xml.includes("SN-406")]).toEqual(["/ws/docs/exports/rain-intensity.docx", "Peaks of the winter", 1, false, false]);
+			await exportDocAs(path, "html-download");
+			await exportDocAs(path, "print");
+			const printed = made.find((one) => one.srcdoc).srcdoc as string;
+			for (const html of [await blobs[0]!.text(), printed]) {
+				// The title is what a link to the heading leads to.
+				expect(html.match(/<h1[^>]*>.*?<\/h1>/g)).toEqual([`<h1 id="${anchor}">Peaks of the winter</h1>`]);
+				expect([html.match(/<title>(.*?)<\/title>/)?.[1], html.includes(`href="#${anchor}"`), html.includes("How</h2>"), html.split("<body")[1]!.match(/Peaks of/g)?.length]).toEqual(["Peaks of the winter", true, true, 1]);
+			}
+			await exportDocAs(path, "html-copy");
+			await exportDocAs(path, "jira-copy");
+			expect(copied.map((text) => text.match(/Peaks of/g)?.length)).toEqual([1, 1]);
+			expect(copied[0]).toMatch(/^<h1[^>]*>Peaks of .*the winter.*<\/h1>/);
+			expect(copied[1]).toMatch(/^h1\. Peaks of the winter\^\[1\]\^\n/);
+			expect([state.messages.filter((one) => one.kind === "error"), files.written, made.length > 0]).toEqual([[], [], true]);
+		} finally {
+			putBack();
+			resetAll();
+		}
 	});
 });

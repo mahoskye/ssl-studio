@@ -207,6 +207,10 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Paste a block | Set in by hand | `Ctrl+Shift+V` pastes it at the level of the place, as in Sublime Text (`REQ-10`). |
 | `2026-12-27` | Grey names | No menu | The right button on a parameter's grey name opens the editor's menu (`REQ-04`). |
 | `2026-12-27` | A letter in a string | Set in with the rest | Pasted with its level, a string keeps its lines as written; SQL moves with its code (`REQ-10`). |
+| `2026-12-28` | F2 on a class | Nothing to rename | It asks for the name of the file: that is what a class is called by (`REQ-22`). |
+| `2026-12-28` | Class file renamed | Old name kept | `Rename it too` changes the `:CLASS` line and nothing else (`REQ-22`). |
+| `2026-12-28` | Category with a dot | Calls left behind | A category that is renamed takes its calls along, whatever dots it has (`REQ-22`). |
+| `2026-12-28` | F2 in a region | Nothing to rename | A class that stands in a region asks for the name of its file as well (`REQ-22`). |
 
 ---
 

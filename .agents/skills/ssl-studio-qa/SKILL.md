@@ -32,6 +32,10 @@ bun scripts/breaks.ts --changed
 - Prefer a test that asks the real language server (`test/pinnedFormatter.ts`)
   over a made-up answer.
 - A test that reads the source as text does not count, though it fails.
+- Before a new test is kept, break the code twice: as the title says, and by a
+  small slip beside it (one more, `<=` for `<`, a call left out). Look at all that
+  comes out (text, cursor, what is said, where the keyboard is), take one uneven
+  example, press what a person presses, and wait for what you look at.
 
 Then the usual checks (`ssl-studio-testing-and-git`).
 
@@ -49,6 +53,9 @@ clicks. After each, look at the screen and at the files on disk.
   settings or clipboard without asking.
 
 ## 4. Have it checked by somebody else
+
+The one who checks looks at the tests of the change as well, with wrong versions of
+their own (ADR 0118).
 
 For a change that a developer will notice, give a fresh agent the text of
 [references/checker.md](references/checker.md), with the tasks and the branch

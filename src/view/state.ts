@@ -2985,6 +2985,7 @@ session.ensureModel = async (uri) => {
  * with nothing on screen to say so. And it is said how many files changed, when any but the one at hand did.
  */
 session.onRenamed = (rename) => followRename(rename, () => sayRenamed(rename));
+session.onClassRename = (path) => void import("./panels/Explorer").then(({ renameFile }) => renameFile(path));
 
 /** Whether an open document's text is not the one on disk, as it is this moment: `state.dirty` says it a little later. */
 export const isUnsaved = (path: string) => {

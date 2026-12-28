@@ -56,6 +56,10 @@ export type QuickPickSingleOptions<T = string> = {
 	empty?: string;
 	searchable?: boolean;
 	canPickMany?: false;
+	/** More that fits what is typed, where `items` is not all there is. */
+	find?: (text: string) => Promise<QuickPickOption<T>[]>;
+	/** What is typed as a row of its own, where it may be taken as it is: below the others, or above them with `first`. */
+	typed?: (text: string) => (QuickPickOption<T> & { first?: boolean }) | null;
 };
 
 export type QuickPickManyOptions<T = string> = {
@@ -152,28 +156,48 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 	const listId = createUniqueId();
 	const [query, setQuery] = createSignal("");
 	// It opens on what is chosen now, as VS Code's lists do: Enter by mistake changes nothing.
-	const [selected, setSelected] = createSignal(Math.max(0, req.items.findIndex((item) => item.checked)));
+	const [chosen, setChosen] = createSignal<QuickPickItemData<any> | null>(req.items.find((item) => item.checked) ?? null);
 	let listEl: HTMLDivElement | undefined;
+
+	// What was found stays, whichever answer comes first: the list shows what of it fits.
+	const [found, setFound] = createSignal<QuickPickItemData<any>[]>([]);
+	createEffect(
+		() => query().trim(),
+		(q) => {
+			if (!q || !req.find) return;
+			void req.find(q).then((more) => setFound((had) => [...had, ...more.filter((item) => !had.some((one) => one.value === item.value))]), () => {});
+		},
+	);
 
 	const filtered = createMemo(() => {
 		const q = query().trim();
 		if (!q) return req.items;
-		return req.items
+		const listed = new Set(req.items.map((item) => item.value));
+		const typed = req.typed?.(q);
+		const whole = (item: QuickPickItemData<any>) => Number(item.label.toLowerCase() === q.toLowerCase());
+		const fits = [...req.items, ...found().filter((item) => !listed.has(item.value))]
 			.map((item) => {
 				const secondary = `${item.detail ?? ""} ${item.description ?? ""} ${item.badge?.text ?? ""} ${item.keywords ?? ""}`;
 				return { item, score: matchWords(q, item.label, secondary) };
 			})
 			.filter((x) => x.score > 0)
-			.sort((a, b) => b.score - a.score)
+			// The one whose name was typed out is meant, and not a longer name that has it in it.
+			.sort((a, b) => whole(b.item) - whole(a.item) || b.score - a.score)
 			.map((x) => x.item);
+		if (!typed || fits.some((item) => item.value === typed.value)) return fits;
+		return typed.first ? [typed, ...fits] : [...fits, typed];
 	});
-
-	createEffect(
-		() => [filtered().length, selected()] as const,
-		([len, idx]) => {
-			if (idx >= len) setSelected(Math.max(0, len - 1));
-		},
-	);
+	/**
+	 * The number of the chosen row: the first until one is chosen with a key or the pointer. That one stays chosen when
+	 * more is found and the list is sorted anew, or Enter would take the row that has come to its place.
+	 */
+	const selected = createMemo(() => {
+		const row = chosen();
+		if (!row) return 0;
+		const at = filtered().indexOf(row);
+		return Math.max(0, at >= 0 ? at : filtered().findIndex((item) => item.value === row.value));
+	});
+	const choose = (idx: number) => setChosen(filtered()[Math.max(0, Math.min(idx, filtered().length - 1))] ?? null);
 	createEffect(
 		() => [selected(), filtered()] as const,
 		([idx]) => {
@@ -182,7 +206,7 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 	);
 
 	const finish = (value: any | null) => queue.finishOverlay(req, value);
-	const move = (by: number) => setSelected((i) => Math.max(0, Math.min(i + by, filtered().length - 1)));
+	const move = (by: number) => choose(selected() + by);
 	const pick = (item: QuickPickItemData<any> | undefined) => {
 		if (!item) return;
 		finish(item.value);
@@ -193,7 +217,7 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 		const at = `${e.clientX},${e.clientY}`;
 		if (at === pointer) return;
 		pointer = at;
-		setSelected(idx);
+		choose(idx);
 	};
 
 	return (
@@ -217,15 +241,15 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 					spellcheck="false"
 					placeholder={req.placeholder}
 					value={query()}
-					onInput={(e) => (setQuery(e.currentTarget.value), setSelected(0))}
+					onInput={(e) => (setQuery(e.currentTarget.value), setChosen(null))}
 					onKeyDown={(e) => {
 						if (e.isComposing || e.keyCode === 229) return;
 						if (e.key === "ArrowDown") (e.preventDefault(), move(1));
 						else if (e.key === "ArrowUp") (e.preventDefault(), move(-1));
 						else if (e.key === "PageDown") (e.preventDefault(), move(8));
 						else if (e.key === "PageUp") (e.preventDefault(), move(-8));
-						else if (isPlainListJumpKey(e) === "Home" && !query()) (e.preventDefault(), setSelected(0));
-						else if (isPlainListJumpKey(e) === "End" && !query()) (e.preventDefault(), setSelected(Math.max(0, filtered().length - 1)));
+						else if (isPlainListJumpKey(e) === "Home" && !query()) (e.preventDefault(), choose(0));
+						else if (isPlainListJumpKey(e) === "End" && !query()) (e.preventDefault(), choose(filtered().length - 1));
 						else if (e.key === "Enter") (e.preventDefault(), e.stopPropagation(), pick(filtered()[selected()]));
 					}}
 				/>
@@ -245,8 +269,8 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 					else if (e.key === "ArrowUp") (e.preventDefault(), move(-1));
 					else if (e.key === "PageDown") (e.preventDefault(), move(8));
 					else if (e.key === "PageUp") (e.preventDefault(), move(-8));
-					else if (e.key === "Home") (e.preventDefault(), setSelected(0));
-					else if (e.key === "End") (e.preventDefault(), setSelected(Math.max(0, filtered().length - 1)));
+					else if (e.key === "Home") (e.preventDefault(), choose(0));
+					else if (e.key === "End") (e.preventDefault(), choose(filtered().length - 1));
 					else if (e.key === "Enter" || e.key === " ") (e.preventDefault(), e.stopPropagation(), pick(filtered()[selected()]));
 				}}
 			>

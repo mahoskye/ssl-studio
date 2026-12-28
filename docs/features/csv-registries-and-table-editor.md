@@ -175,6 +175,12 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-27 | Tab while typing | It chooses the next cell, and typing replaces what that holds, as in Excel (`REQ-04`). |
 | 2026-12-27 | Setting of an area | A third column called Area, Site or the like is part of the key; a remark is not (`REQ-14`). |
 | 2026-12-27 | Old tickets | One older than the oldest in the project, or a word without a number, is not (`REQ-14`). |
+| 2026-12-28 | Opened table | The first cell is chosen, so a paste or an arrow has a place (`REQ-04`). |
+| 2026-12-28 | Short settings list | One value for a district beside the general one is no duplicate (`REQ-14`). |
+| 2026-12-28 | Beside the cells | A press there, or a tap, chooses no cell, and the table keeps the keyboard (`REQ-04`). |
+| 2026-12-28 | Key of a list | The fewest first columns whose names come again only as often as slips do (ADR 0120, `REQ-14`). |
+| 2026-12-28 | Readings in a list | A column for the value names settings, not readings, whose names come again too often (`REQ-14`). |
+| 2026-12-28 | ID beside a value | An ID is a name by itself, and a meaning or an owner is told of a row, no part of it (`REQ-14`). |
 
 ---
 

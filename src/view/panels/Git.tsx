@@ -6,7 +6,7 @@
 import { OS } from "../../shared/osWords";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
-import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
+import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { branchBeside, canFetch, lastCommitProblem, remoteDue } from "../../shared/gitRemote";
 import { amendProblem, branchLabel, changeLetter, changeWord, chosenSaid, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED, SETTLED_NOT_STAGED, stagedOf, standsOn, stashName, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
@@ -197,6 +197,11 @@ export const repoMultiSelectLabel = (mac = isMacPlatform()): string => (mac ? "C
 const [selectedRepoRoots, setSelectedRepoRoots] = createSignal<Set<string>>(new Set());
 /** Focused repository root driving Graph, Ticket commits, and header overflow actions in multi-root workspaces. */
 const [focusedRepoRoot, setFocusedRepoRoot] = createSignal<string | null>(null);
+/** The repository that was chosen in the panel, while it is one of those that are open. */
+export const chosenGitRepo = (): WorkspaceGitRepo | undefined => {
+	const root = untrack(focusedRepoRoot);
+	return root ? (untrack(gitRepos) ?? []).find((repo) => canonical(repo.root) === canonical(root)) : undefined;
+};
 /** Monotonic reset epoch so in-flight init/commit `finally` blocks from an earlier workspace never wipe a new workspace's busy state (C3-8). */
 let gitPanelResetEpoch = 0;
 
@@ -310,9 +315,9 @@ const runGitRemote = async (step: "fetch" | "pull" | "push", repoRoot: string, p
 const UNDER_WAY = { fetch: "Fetching…", pull: "Pulling…", push: "Pushing…" } as const;
 
 /** The one step over the network that is due beside the branch; nothing at all when there is none. */
-const RemoteDue = (props: { root: string; status: GitStatus | null | undefined; name?: string }) => {
+const RemoteDue = (props: { root: string; status: GitStatus | null | undefined; name?: string; locked?: boolean }) => {
 	const going = () => remoteStepOf(props.root);
-	const due = () => (props.status ? remoteDue(props.status) : "");
+	const due = () => (props.status ? remoteDue(props.status, props.locked) : "");
 	const words = () => {
 		const st = props.status;
 		const where = props.name ? ` in ${props.name}` : "";
@@ -399,6 +404,8 @@ type MountedGitPanelForTest = {
 	moreMenuItems: () => MenuItem[];
 	graph: () => { commits: string[]; older: boolean; brought: string[] };
 	showOlderCommits: () => void;
+	/** The menu of a commit of the graph, as a right-click on its row opens it. */
+	commitMenu: (shortSha: string) => void;
 	ticketChips: () => string[];
 };
 let mountedPanelForTest: MountedGitPanelForTest | null = null;
@@ -1191,8 +1198,11 @@ export function GitPanel() {
 		if (why === SETTLED_NOT_STAGED && text.trim() && status) {
 			const settled = unstagedOf(status).filter((file) => file.settled);
 			const all = [...settled, ...again];
+			// What else is changed stays where it is, and that is said: with files named one after another it read as if they were all there were.
+			const rest = unstagedOf(status).filter((file) => !all.includes(file) && !isOwnRepository(file));
+			const out = rest.length ? ` ${rest.length === 1 ? "Another changed file stays" : `${rest.length} other changed files stay`} out: ${namesSaid(rest.map((file) => file.path))}.` : "";
 			const STAGE_THEM = "Stage and commit";
-			if ((await choose(`${namesSaid(settled.map((file) => file.path))} ${settled.length === 1 ? "has" : "have"} no conflict left${again.length ? `, and ${changedAgain}` : ""}. Stage ${all.length === 1 ? "it" : "them"} and commit?`, [STAGE_THEM])) !== STAGE_THEM) return false;
+			if ((await choose(`${namesSaid(settled.map((file) => file.path))} ${settled.length === 1 ? "has" : "have"} no conflict left${again.length ? `, and ${changedAgain}` : ""}. Stage ${all.length === 1 ? "it" : "them"} and commit?${out}`, [STAGE_THEM])) !== STAGE_THEM) return false;
 			return stage(all);
 		}
 		const files = status ? unstagedOf(status).filter((file) => !isOwnRepository(file)) : [];
@@ -1461,7 +1471,7 @@ export function GitPanel() {
 			<MoreFiles commit={at.commit} shown={12} />
 		</>
 	);
-	/** What can be done with a commit of the graph. Where the folder is read-only it can still be named and compared with. */
+	/** What can be done with a commit of the graph. Where the folder is read-only it can still be named, compared with and gone to (ADR 0117). */
 	const commitMenu = async (commitItem: GitGraphCommit, at: Point) => {
 		const startId = gitWorkspaceIdentity();
 		const root = currentRepoRoot() || undefined;
@@ -1474,7 +1484,7 @@ export function GitPanel() {
 		const SINCE = "Files Changed Since…";
 		const REVERT = "Revert Commit…";
 		const isLast = recentCommits()?.[0]?.sha === commitItem.sha;
-		const action = await chooseFromMenu(`${commitItem.shortSha} ${commitItem.subject}`, [...(repoReadOnly() ? [] : [...(isLast ? [] : [CHECKOUT]), TAG, BRANCH, REVERT]), ...(isLast ? [] : [SINCE]), ID, MESSAGE], at);
+		const action = await chooseFromMenu(`${commitItem.shortSha} ${commitItem.subject}`, [...(isLast ? [] : [CHECKOUT]), ...(repoReadOnly() ? [] : [TAG, BRANCH, REVERT]), ...(isLast ? [] : [SINCE]), ID, MESSAGE], at);
 		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
 		const { copyText, gitCheckoutAtForRepo, gitCreateBranchForRepo, gitCreateTagForRepo, gitFilesSinceCommand, gitRevertForRepo } = await import("../commands");
 		if (action === ID) await copyText(commitItem.sha, `Copied the ID of ${commitItem.shortSha}.`);
@@ -1538,6 +1548,7 @@ export function GitPanel() {
 		const activeRepo = multiRepo() ? currentRepo() : null;
 		const root = currentRepoRoot();
 		const locked = { disabled: ro, why: ro ? "Read-only workspace folder" : undefined };
+		// What others have made can be taken in, and gone to, in a locked folder as well (ADR 0117).
 		return [
 			{
 				label: amendOf(root) ? "Amend" : "Commit",
@@ -1555,8 +1566,8 @@ export function GitPanel() {
 			{ label: "Amend Last Commit…", ...locked, checked: Boolean(amendOf(root)), run: () => void (amendOf(root) ? cancelAmend(root) : startAmend(root)) },
 			{ label: "Undo Last Commit", ...locked, run: () => void undoLastCommit(root) },
 			"separator",
-			{ label: "Fetch", ...locked, run: () => void runGitRemote("fetch", root) },
-			{ label: "Pull", ...locked, run: () => void runGitRemote("pull", root) },
+			{ label: "Fetch", run: () => void runGitRemote("fetch", root) },
+			{ label: "Pull", run: () => void runGitRemote("pull", root) },
 			{ label: "Push", ...locked, run: () => void runGitRemote("push", root) },
 			"separator",
 			{
@@ -1575,7 +1586,7 @@ export function GitPanel() {
 				run: () => void discardMany(ordinaryChanges()),
 			},
 			"separator",
-			{ label: "Switch Branch…", ...locked, run: () => void runGitSwitchBranch(root || undefined) },
+			{ label: "Switch Branch…", run: () => void runGitSwitchBranch(root || undefined) },
 			{ label: "Create Branch…", ...locked, run: async () => void (await import("../commands")).gitCreateBranchForRepo(root || undefined) },
 			currentStatus()?.merging === undefined
 				? { label: "Merge Branch…", ...locked, run: async () => void (await import("../commands")).gitMergeBranchForRepo(root || undefined) }
@@ -1658,6 +1669,7 @@ export function GitPanel() {
 		moreMenuItems,
 		graph: () => ({ commits: (recentCommits() ?? []).map((c) => c.shortSha), older: olderCommits(), brought: [reviewedChanges(), ownChanges()].flatMap((own) => (own ? [`${own.shortSha} against ${own.since.name}: ${own.many}, ${own.files.length}`] : [])) }),
 		showOlderCommits,
+		commitMenu: (shortSha) => void commitMenu(recentCommits()!.find((c) => c.shortSha === shortSha)!, { x: 1, y: 1 }),
 		ticketChips: visibleTicketChips,
 	};
 	mountedPanelForTest = testHandle;
@@ -2122,7 +2134,7 @@ export function GitPanel() {
 		const st = () => props.repo.status;
 		const rBranchShort = () => {
 			const cur = st();
-			return cur ? branchBeside(cur) : "";
+			return cur ? branchBeside(cur, isRo()) : "";
 		};
 		const rStaged = () => {
 			const cur = st();
@@ -2226,20 +2238,13 @@ export function GitPanel() {
 							<button
 								type="button"
 								class="git-repo-branch-pill"
-								disabled={isRo()}
-								title={
-									isRo()
-										? `${standsOn(st())} (read-only folder — branch switching disabled)`
-										: `${standsOn(st())}. Click to switch local branch in ${props.repo.name}.`
-								}
-								onClick={() => !isRo() && void runGitSwitchBranch(props.repo.root)}
+								title={`${standsOn(st())}. Click to switch local branch in ${props.repo.name}.`}
+								onClick={() => void runGitSwitchBranch(props.repo.root)}
 							>
 								<Icon name="git-branch" />
 								<span>{rBranchShort()}</span>
 							</button>
-							<Show when={!isRo()}>
-								<RemoteDue root={props.repo.root} status={st()} name={props.repo.name} />
-							</Show>
+							<RemoteDue root={props.repo.root} status={st()} name={props.repo.name} locked={isRo()} />
 						</Show>
 						<Show when={totalCount() > 0}>
 							<span class="git-count-pill">{totalCount()}</span>
@@ -2279,7 +2284,7 @@ export function GitPanel() {
 							</Show>
 							<Show when={st()}>
 								<Show when={isRo()}>
-									<ReadOnlyLine what="folder" off="Changes, the log and who wrote a line can be looked at. Staging, discarding and committing are off." />
+									<ReadOnlyLine what="folder" off="Changes, the log and who wrote a line can be looked at, and what is new can be pulled. Staging, discarding, committing and pushing are off." />
 								</Show>
 								<Show when={isPrim()}>
 									<BranchMismatchBanner />
@@ -2355,7 +2360,7 @@ export function GitPanel() {
 										{rAbove()} more staged {rAbove() === 1 ? "file is" : "files are"} above this folder in the repository, and not listed here. A commit takes {rAbove() === 1 ? "it" : "them"} too.
 									</p>
 								</Show>
-								<Show when={!(st()?.files.length ?? 0)}>
+								<Show when={!isRo() && !(st()?.files.length ?? 0)}>
 									<p class="hint git-clean-hint">No changes detected.</p>
 								</Show>
 								<Show when={st()?.files.length || st()?.stashes}>
@@ -2551,7 +2556,7 @@ export function GitPanel() {
 				</section>
 			</Show>
 			<Show when={!multiRepo() && repoReadOnly()}>
-				<ReadOnlyLine what="folder" off="Changes, the log and who wrote a line can be looked at. Staging, discarding and committing are off." />
+				<ReadOnlyLine what="folder" off="Changes, the log and who wrote a line can be looked at, and what is new can be pulled. Staging, discarding, committing and pushing are off." />
 			</Show>
 			<Show when={gitFailure()}>
 				<p class="hint warn" role="alert">
@@ -2598,15 +2603,12 @@ export function GitPanel() {
 						type="button"
 						class="git-branch-btn"
 						style={{ "--name-room": `calc(${Math.min(8, currentBranchText().length)}ch + 2.6em)` }}
-						disabled={repoReadOnly()}
 						title={
-							repoReadOnly()
-								? `${standsOn(currentStatus(), currentBranchText())} (read-only folder — branch switching disabled)`
-								: currentStatus()?.upstream
+								currentStatus()?.upstream
 									? `Branch ${currentBranchText()} (follows ${currentStatus()?.upstream}). Click to switch local branch.`
 									: `${standsOn(currentStatus(), currentBranchText())}. Click to switch local branch.`
 						}
-						onClick={() => !repoReadOnly() && void runGitSwitchBranch(currentRepoRoot() || undefined)}
+						onClick={() => void runGitSwitchBranch(currentRepoRoot() || undefined)}
 					>
 						<Icon name="git-branch" />
 						<span class="git-branch-name">{currentBranchText()}</span>
@@ -2614,9 +2616,7 @@ export function GitPanel() {
 							<span class="git-branch-note">initial</span>
 						</Show>
 					</button>
-					<Show when={!repoReadOnly()}>
-						<RemoteDue root={currentRepoRoot()} status={currentStatus()} />
-					</Show>
+					<RemoteDue root={currentRepoRoot()} status={currentStatus()} locked={repoReadOnly()} />
 					<div class="git-repo-acts">
 						<Show when={!repoReadOnly()}>
 							<IconButton label="Git stash" title="Stash changes / pop stash…" icon="layers" onClick={() => void runGitStash(currentRepoRoot() || undefined)} />
@@ -2803,7 +2803,7 @@ export function GitPanel() {
 							</Show>
 						</button>
 						{/* The way to a colleague's work, in sight also when nothing is due beside the branch. */}
-						<Show when={canFetch(currentStatus(), repoReadOnly())}>
+						<Show when={canFetch(currentStatus())}>
 							<IconButton label="Fetch" title={`Fetch: ask ${currentStatus()?.upstream} what is new, without changing any file`} icon="repo-fetch" onClick={() => !remoteStepOf(currentRepoRoot()) && void runGitRemote("fetch", currentRepoRoot())} />
 						</Show>
 					</div>

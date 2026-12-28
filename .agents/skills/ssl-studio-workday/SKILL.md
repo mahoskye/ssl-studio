@@ -27,7 +27,10 @@ $BUN tools/workday/judge.ts --prove
 $BUN tools/workday/day.ts app <scratch>/<round>/app
 ```
 
-The first must say that every reference passes and every fault is noticed.
+The first must say that every reference passes and every fault is noticed. For a project
+that has not been worked yet, or whose checks were changed, have a fresh agent plant faults
+that the papers forbid, and right solutions unlike the reference (`docs/qa/WORKDAY.md`,
+"What a check must stand"). Mend the checks that let one pass, and tell the user the share.
 The second makes one copy of the app for the whole round, so that work on the
 code meanwhile changes nothing under a developer.
 

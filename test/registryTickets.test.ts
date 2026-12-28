@@ -44,6 +44,71 @@ describe("a ticket and what it has to carry across", () => {
 		const check = docChecks([ticket, registry]).find((c) => c.text.includes("T-9"));
 		expect(check).toMatchObject({ level: "note", text: "T-9 is not among the tickets; Application settings names it.", path: registry.path, fix: { kind: "ticket", key: "T-9" } });
 	});
+	test("tickets from before the first that is kept here are one line, and one that is missing among them has its own", () => {
+		const at = (key: string): DocFile => ({ ...ticket, path: `/p/docs/tickets/${key}.md`, name: `${key}.md`, ticket: key });
+		const said = (kept: string[], named: string[]) => docChecks([...kept.map(at), { ...registry, tickets: named, forTickets: [] }]).filter((c) => /named|among/.test(c.text)).map((c) => [c.text, c.fix?.kind]);
+		expect(said(["SN-401", "SN-402"], ["SN-311", "SN-98", "sn-322", "SN-405", "WB-7"])).toEqual([
+			["3 older tickets are named and not kept here: SN-311, SN-98 and 1 more.", undefined],
+			["SN-405 is not among the tickets; Application settings names it.", "ticket"],
+			["WB-7 is not among the tickets; Application settings names it.", "ticket"],
+		]);
+		expect(said(["SN-401"], ["SN-311", "SN-322"])).toEqual([["2 older tickets are named and not kept here: SN-311 and SN-322.", undefined]]);
+		// Between two that are here nothing is old.
+		expect(said(["SN-401", "SN-404"], ["SN-402", "SN-403"]).map(([, fix]) => fix)).toEqual(["ticket", "ticket"]);
+		// One alone may as well be a slip, and says where it stands.
+		expect(said(["SN-401"], ["SN-40"])).toEqual([["SN-40 is not among the tickets; Application settings names it.", "ticket"]]);
+		expect(said([], ["SN-311", "SN-322"])).toHaveLength(2);
+	});
+	test("pressed in Health, the line of the older tickets opens the document that names the first of them", async () => {
+		const { connectTestRpc, disconnectTestRpc, files, first, resetAll, setState, state, until } = await import("./viewWithFakeServer");
+		const { createRoot, flush } = await import("solid-js");
+		await connectTestRpc();
+		resetAll();
+		const at = (path: string, more: Partial<DocFile>): DocFile => ({ ...ticket, path: `/ws/docs/${path}`, name: path, ...more });
+		const listed = [
+			at("tickets/SN-401.md", { ticket: "SN-401" }),
+			at("tickets/SN-402.md", { ticket: "SN-402", tickets: ["SN-409"] }),
+			at("specs/gaps.md", { group: "specs", ticket: undefined, tickets: ["SN-402", "SN-311"] }),
+			at("specs/hours.md", { group: "specs", ticket: undefined, tickets: ["SN-401", "SN-98", "SN-311"] }),
+		];
+		for (const { path } of listed) files.disk.set(path, { text: `# ${path}\n`, mtime: 1 });
+		first.answers = (method) => (method === "docs" ? listed : undefined);
+		const { docs, useProject } = await import("../src/view/project");
+		const { Health } = await import("../src/view/panels/Health");
+		const g = globalThis as any;
+		const stop = createRoot((dispose) => (useProject(), dispose));
+		try {
+			setState((s) => {
+				s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
+				s.groups = [{ tabs: [], active: null }];
+			});
+			flush();
+			await until(() => docs().length > 0);
+			const rows: any[] = [];
+			const go = (node: any): void => {
+				if (Array.isArray(node)) return node.forEach(go);
+				if (!node || typeof node !== "object") return;
+				const { each, when, children, onActivate } = node.props ?? {};
+				if (onActivate) rows.push(node.props);
+				if ("when" in (node.props ?? {}) && !when) return;
+				if (Array.isArray(each)) return each.forEach((one, index) => go(children(one, () => index)));
+				go(typeof children === "function" ? children(() => when) : children);
+			};
+			g.__sslCaptureJsx = true;
+			createRoot((dispose) => (go(Health()), dispose))();
+			delete g.__sslCaptureJsx;
+			const lines = rows.filter(({ label }) => /older tickets|not among/.test(label));
+			expect(lines.map(({ label }) => label)).toEqual(["2 older tickets are named and not kept here: SN-311 and SN-98.", "SN-409 is not among the tickets; SN-402 names it."]);
+			lines[0].onActivate();
+			await until(() => state.groups[0]?.active != null);
+			expect([state.groups[0]!.tabs, state.messages.filter((one) => one.kind === "error")]).toEqual([["/ws/docs/specs/gaps.md"], []]);
+		} finally {
+			delete g.__sslCaptureJsx;
+			stop();
+			resetAll();
+			await disconnectTestRpc();
+		}
+	});
 	test("a registry is not about the first ticket it names", () => {
 		const second: DocFile = { ...ticket, path: "/p/docs/tickets/T-2.md", name: "T-2.md", ticket: "T-2" };
 		expect(ticketAtHand([ticket, second, registry], registry.path)).toBe("");

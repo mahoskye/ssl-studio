@@ -330,6 +330,11 @@ describe("a node's state in words and as a mark", () => {
 	test("a node is named by its words, its kind and its state", () => {
 		expect(describeNode({ text: "Is the id usable?", kind: "decision" })).toBe("Is the id usable?, decision");
 		expect(describeNode({ text: "Check the id", kind: "call", ref: "IsUsableId" }, { unit: "passed", built: true })).toBe("Check the id, call to IsUsableId, passed, has code");
+		// What a step is linked to is said, whichever kind it is; a start and an end have no code, whatever the file says.
+		expect(describeNode({ text: "Add up the rain", kind: "step", ref: " Rain.Days.DaySum " }, { findings: 1 })).toBe("Add up the rain, step linked to Rain.Days.DaySum, 1 finding");
+		expect(describeNode({ text: "Above the mark?", kind: "decision", ref: "Rain.Levels.IsAbove" })).toBe("Above the mark?, decision linked to Rain.Levels.IsAbove");
+		expect(describeNode({ text: "A day", kind: "start", ref: "Rain.Days.DaySum" })).toBe("A day, start");
+		expect(describeNode({ text: "Done", kind: "end", ref: "Rain.Days.DaySum" })).toBe("Done, end");
 		expect(describeNode({ text: "Mark the sample released", kind: "step" }, { unit: "stuck", findings: 2 })).toBe("Mark the sample released, step, stuck, 2 findings");
 		expect(describeNode({ text: " ", kind: "step" }, { suggested: true })).toBe(`${NO_WORDS}, step, suggested by the agent`);
 	});

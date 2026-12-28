@@ -613,7 +613,7 @@ const {
 } = await import("../src/view/git");
 const { closeReview, openComparison, openReview, otherFileInFront, partStep, renderMarkdownBlockHtml, resolveReviewTargetPath, review, reviewNow, ReviewView } = await import("../src/view/editor/Review");
 const { useProject } = await import("../src/view/project");
-const { gitRemoteForRepo, gitRevertForRepo, gitCherryPickForRepo, gitCreateBranchFromForRepo, gitCreateTagForRepo, gitDeleteTagForRepo, gitPushTagForRepo, gitFilesSinceCommand, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
+const { gitCheckoutAtForRepo, gitRemoteForRepo, gitRevertForRepo, gitCherryPickForRepo, gitCreateBranchFromForRepo, gitCreateTagForRepo, gitDeleteTagForRepo, gitPushTagForRepo, gitFilesSinceCommand, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { useGitMarks } = await import("../src/view/editor/gitMarks");
 const gitPanelMod = await import("../src/view/panels/Git");
 const { commitShortcutLabel, GitPanel, gitPanelStateForTest, repoMultiSelectLabel, startAmend, undoLastCommit } = gitPanelMod;
@@ -2054,16 +2054,19 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 					promptCalls++;
 					return "feat";
 				};
-				chooseHandler = async () => {
+				const askedOf: string[] = [];
+				chooseHandler = async (prompt: string) => {
 					promptCalls++;
+					askedOf.push(prompt);
 					return "Save all & continue";
 				};
 				calls.length = 0;
 				await gitSwitchBranchForRepo("/mono/pkgB");
 				flush();
-				expect(promptCalls).toBe(0);
-				expect(calls.some((c) => c.startsWith("gitBranches:") || c.startsWith("write:") || c.startsWith("gitCheckout:"))).toBe(false);
-				expect(snapshot(state).messages.some((m) => /read-only/i.test(m.text))).toBe(true);
+				// Which branch, and whether the locked folder may be switched: without that nothing is saved for it (ADR 0117).
+				expect(promptCalls).toBe(2);
+				expect(askedOf[0]).toContain("is marked read-only. Switch it to feat?");
+				expect(calls.some((c) => c.startsWith("write:") || c.startsWith("gitCheckout:"))).toBe(false);
 
 				// Stash on /mono/pkgB must omit push/pop in top QuickPick and apply/pop in follow-up
 				const topItems: string[] = [];
@@ -3946,21 +3949,93 @@ describe("tags, single commits and the graph", () => {
 				resetViewTestState();
 				const offered: string[][] = [];
 				quickPickHandler = async (opts) => (offered.push(opts.items.map((item: any) => item.label)), null);
-				const fetchIn = async () => {
+				/** Runs it, and waits until it asks for a repository, or for something of git, as it is expected to. */
+				const run = async (command: string, comes: unknown[]) => {
 					setState((s) => void (s.workspace = { id: "ws-old", root: "/tags", name: "two", folders: repos.map((r, i) => ({ path: r.root, name: r.name, primary: !i })) } as any));
 					flush();
 					await refreshGit();
-					runCommand("git-fetch");
-					for (let tries = 0; tries < 40; tries++) await Bun.sleep(1), flush();
+					const many = comes.length;
+					runCommand(command);
+					for (const until = Date.now() + 5000; comes.length === many && Date.now() < until; ) await Bun.sleep(1), flush();
+					await rest(0);
 				};
-				await fetchIn();
+				await run("git-push", offered);
 				expect(offered).toEqual([["tags", "lib"]]);
 				expect(calls).toHaveLength(0);
 				// With one left there is nothing to ask.
 				repos = [repo("tags"), repo("old", true)];
-				await fetchIn();
+				await run("git-push", calls);
 				expect(offered).toHaveLength(1);
 				expect(calls.map((c) => c.includes("/tags"))).toEqual([true]);
+				// What others have made can be asked for there too (ADR 0117).
+				await run("git-fetch", offered);
+				expect(offered.slice(1)).toEqual([["tags", "old"]]);
+			},
+		);
+	});
+
+	test("[REQ-12] a locked folder takes in what others have made once that is said, and the repository is named that was chosen", async () => {
+		const at = (more = {}) => ({ branch: "main", detached: false, initial: false, ahead: 0, behind: 2, upstream: "origin/main", files: [], ...more });
+		const repos = [{ root: "/ours", name: "ours", readOnly: false, status: at({ behind: 0 }) }, { root: "/base", name: "base", readOnly: true, status: at() }];
+		const calls: any[][] = [];
+		const asked: string[] = [];
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitRepos") return repos;
+				if (method === "gitBranches") return { current: "main", branches: [{ name: "main", current: true }, { name: "side", current: false }], remote: [], further: [] };
+				if (method === "gitRemote" || method === "gitCheckout" || method === "gitCheckoutAt") return calls.push([method, ...args]), { ok: true, message: method === "gitRemote" ? "Pulled 2 commits." : "Switched." };
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return ["gitRecentLog", "gitTicketLog", "files", "unsavedKept", "docs", "gitTags"].includes(method) ? [] : null;
+			},
+			async () => {
+				resetViewTestState();
+				setState((s) => void (s.workspace = { id: "ws-base", root: "/ours", name: "two", folders: repos.map((r, i) => ({ path: r.root, name: r.name, primary: !i, readOnly: r.readOnly })) } as any));
+				flush();
+				await refreshGit();
+				let yes: string | null = null;
+				chooseHandler = async (prompt: string) => (asked.push(prompt), yes);
+				try {
+					await gitRemoteForRepo("pull", "/base");
+					expect(asked).toEqual(["“base” is marked read-only. Pull what is new from its remote? The folder stays locked, and nothing of yours is written to it."]);
+					expect(calls).toEqual([]);
+					yes = "Pull";
+					await gitRemoteForRepo("pull", "/base");
+					expect(calls).toEqual([["gitRemote", "pull", { locked: true }, "/base"]]);
+					flush();
+					expect(snapshot(state).mentioned).toBe("base: Pulled 2 commits.");
+					// Of one that is not locked nothing is asked; a push goes nowhere from a locked one, asked or not.
+					calls.length = asked.length = 0;
+					await gitRemoteForRepo("pull", "/ours");
+					expect([asked, calls[0]!.slice(0, 3)]).toEqual([[], ["gitRemote", "pull", {}]]);
+					await gitRemoteForRepo("push", "/base");
+					expect(calls).toHaveLength(1);
+					// Which repository is asked with the one first that was chosen in the panel, whatever file is in front.
+					let offered: string[] = [];
+					const first = async () => ((quickPickHandler = async (opts) => ((offered = opts.items.map((item: any) => item.label)), null)), await gitRemoteForRepo("pull"), offered[0]);
+					expect(await first()).toBe("ours");
+					const { chosenGitRepo, reviewBranch } = await import("../src/view/panels/Git");
+					reviewBranch("/base", "refs/heads/side");
+					flush();
+					expect(chosenGitRepo()?.name).toBe("base");
+					expect(await first()).toBe("base");
+					// A branch is gone to; none is made there, and none merged.
+					calls.length = 0;
+					yes = "Switch";
+					quickPickHandler = async (opts) => ((offered = opts.items.map((item: any) => item.label)), "side");
+					await gitSwitchBranchForRepo("/base");
+					expect(offered).toEqual(["main", "side", "Switch to a tag or commit…"]);
+					expect(calls).toEqual([["gitCheckout", "side", "/base", null, true]]);
+					const said = () => (flush(), snapshot(state).mentioned);
+					expect(said()).toBe("base: Switched.");
+					setState((s) => void (s.mentioned = ""));
+					calls.length = 0;
+					await gitCheckoutAtForRepo("/base", { ref: "refs/tags/v2", name: "v2" } as any);
+					expect(calls).toEqual([["gitCheckoutAt", "refs/tags/v2", "/base", true]]);
+					expect(said()).toBe("base: Switched.");
+				} finally {
+					chooseHandler = null as any;
+					quickPickHandler = () => null;
+				}
 			},
 		);
 	});
@@ -4089,6 +4164,21 @@ describe("tags, single commits and the graph", () => {
 					asked.length = 0;
 					answer = "Stage and commit";
 					expect(await run("git-commit")).toEqual([["stage", "Desk.ssl", "Number.ssl"], ["commit", "Merge labels"]]);
+					expect(asked.at(-1)).not.toContain("out:");
+					// A folder with a repository of its own is not staged from here: there is nothing to say about it.
+					const library = { path: "/tags/library", staged: null, unstaged: "modified", repository: true };
+					files = [...merged(), library];
+					await refreshGit();
+					write("Merge labels");
+					expect(await run("git-commit")).toEqual([["stage", "Desk.ssl", "Number.ssl"], ["commit", "Merge labels"]]);
+					expect(asked.at(-1)).not.toContain("out:");
+					// What else is changed is not in it, and that is said with its name.
+					files = [...merged(), { path: "/tags/Notes.ssl", staged: null, unstaged: "modified" }, library, { path: "/tags/More.ssl", staged: null, unstaged: "untracked" }];
+					await refreshGit();
+					write("Merge labels");
+					expect(await run("git-commit")).toEqual([["stage", "Desk.ssl", "Number.ssl"], ["commit", "Merge labels"]]);
+					expect(asked.at(-1)).toContain("commit? 2 other changed files stay out: Notes.ssl and More.ssl.");
+					asked.length = 1;
 					files = merged().slice(0, 1);
 					await refreshGit();
 					write("Merge labels");

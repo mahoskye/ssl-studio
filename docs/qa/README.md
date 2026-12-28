@@ -18,7 +18,9 @@ three standing projects with the agent, and is judged by running the result:
 2. **A test counts when it notices a break.** `test/breaks.ts` breaks one
    thing a developer relies on and names the test that has to fail.
    `bun scripts/breaks.ts` proves it. A test that mentions a spec's ID, and
-   passes, proves nothing of that ID.
+   passes, proves nothing of that ID. That every break is noticed is no measure
+   of the tests: what faults drawn at random find is
+   ([ADR 0118](../adr/0118-what-checks-the-app-is-itself-attacked.md)).
 3. **A claim runs out with its code.** When the code of a break is
    rewritten, the suite fails until somebody has looked at the break again.
 4. **Findings are ranked by harm** to somebody writing SSL, and a report has

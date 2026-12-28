@@ -16,6 +16,22 @@ export function scriptCallName(rel: string, codeFolder = ""): string {
 	return category ? `${category}.${name}` : name;
 }
 
+/**
+ * Whether a script or a data source is the one that a dotted name means: its own name, with the folders above it, is the
+ * whole of the name. A category may have dots of its own, `src/Rain.Days/DaySum.ssl` is `Rain.Days.DaySum`, so the name is
+ * never taken apart at its dots to look for it. `Days.DaySum` is not that one: a category is meant whole.
+ */
+export function isNamed(path: string, name: string): boolean {
+	const want = name.trim().replace(/[\\/]+/g, ".").replace(/^\.+|\.+$/g, "").toLowerCase();
+	if (!want) return false;
+	let own = "";
+	for (const part of path.replace(/\\/g, "/").replace(CODE_FILE, "").toLowerCase().split("/").filter(Boolean).reverse()) {
+		own = own ? `${part}.${own}` : part;
+		if (own.length >= want.length) return own === want;
+	}
+	return false;
+}
+
 /** How another script calls it, as it is written. A method is called on an object of its class. */
 export function callFrom(rel: string, procedure: string, kind: "procedure" | "method" = "procedure", codeFolder = ""): string {
 	const script = scriptCallName(rel, codeFolder);
@@ -42,7 +58,8 @@ export const begunNames = (categories: readonly string[]) => `\\b${categories.le
 export function callsLeft(moved: readonly Moved[]): { query: string; regex: boolean; replacement?: string } | null {
 	const names = moved.filter(({ from, to }) => from.includes(".") && from.toLowerCase() !== to.toLowerCase());
 	if (names.length < 2) return names[0] ? { query: names[0].from, regex: false, replacement: names[0].to } : null;
-	const parts = (name: string) => [name.slice(0, name.indexOf(".")), name.slice(name.indexOf(".") + 1)] as const;
+	// These are scripts, so what stands before the last dot is the category, with the dots of its own.
+	const parts = (name: string) => [name.slice(0, name.lastIndexOf(".")), name.slice(name.lastIndexOf(".") + 1)] as const;
 	const [was, is] = [parts(names[0]!.from)[0], parts(names[0]!.to)[0]];
 	// A folder that is a category, or several files that went into another one.
 	const together = names.every(({ from, to }) => parts(from)[0] === was && parts(to)[0] === is && parts(from)[1] === parts(to)[1]);

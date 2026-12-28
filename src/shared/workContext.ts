@@ -1,3 +1,4 @@
+import { isNamed } from "./callPath";
 import { room, SMALL_BUDGET, SMALL_CONTEXT_CHARS, type ContextBudget } from "./contextBudget";
 import { csvDelimiterForPath, parseCsv } from "./csv";
 import { frontMatter } from "./frontMatter";
@@ -901,14 +902,9 @@ export function codeMatchesRef(filePath: string, ref: string, root?: string | nu
 	}
 	// STARLIMS dotted module or 3-part procedure name (`DueDates.DueDateConstants`, `DueDates.DueDateSummary.Combine`).
 	if (!/\.(ssl|srvscr|ds|sql|ddl|pks|pkb|xfd|xml|hl7|astm|md|markdown|json|csv|tsv|tab|ya?ml|toml|txt|html?|css|tsx?|jsx?)$/i.test(clean)) {
-		const segments = clean.split(".").filter(Boolean);
-		const dottedAsPath = segments.join("/");
-		if (relNoExt === dottedAsPath || relNoExt.endsWith(`/${dottedAsPath}`)) return true;
-		// 3-part `Category.Script.Procedure`: strip trailing `.Procedure` and match `Category/Script`.
-		if (segments.length >= 3) {
-			const parentPath = segments.slice(0, -1).join("/");
-			if (relNoExt === parentPath || relNoExt.endsWith(`/${parentPath}`)) return true;
-		}
+		if (isNamed(relNoExt, clean)) return true;
+		// `Category.Script.Procedure`: without the procedure it is the script.
+		if (clean.split(".").filter(Boolean).length >= 3 && isNamed(relNoExt, clean.slice(0, clean.lastIndexOf(".")))) return true;
 	}
 	return false;
 }

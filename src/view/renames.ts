@@ -12,7 +12,8 @@ import { backend } from "./backend";
 import { choose } from "./dialogs";
 import { sslCommentSpans } from "./editor/textmate";
 import { snapshot } from "solid-js";
-import { canonical, dismiss, documents, isPathReadOnly, isUnsaved, notify, relativeInWorkspace, saidNow, saveAll, state, workspaceResetEpoch } from "./state";
+import { session } from "./lsp/session";
+import { applyText, canonical, dismiss, documents, isPathReadOnly, isUnsaved, notify, openFile, relativeInWorkspace, saidNow, saveAll, state, workspaceResetEpoch } from "./state";
 
 type Changed = {
 	path: string;
@@ -258,9 +259,47 @@ export async function sayCallsLeft(pairs: readonly Moved[]) {
 	);
 }
 
+/**
+ * Says where a class's file was renamed and the class in it still has the old name. Which statement names the class is the
+ * server's to say (ADR 0003); one that never had its file's name is left as it is.
+ */
+export async function sayClassLeft(pairs: readonly Moved[]) {
+	const stem = (path: string) => baseName(path).replace(/\.[^.]*$/, "");
+	const epoch = workspaceResetEpoch();
+	/** The text with the class named after its file, or null where there is nothing to change. */
+	const namedAnew = async ({ from, to }: Moved): Promise<string | null> => {
+		const open = documents.get(canonical(to))?.model;
+		const text = open && !open.isDisposed() ? open.getValue() : await backend.read(to).then((file) => (file.binary ? null : file.text), () => null);
+		const word = wholeWord(stem(from), stem(to));
+		if (text === null || !word.test(text)) return null;
+		const named = await session.classStatement(text).catch(() => null);
+		if (!named) return null;
+		const lines = text.split("\n");
+		const at = (place: { line: number; character: number }) => lines.slice(0, place.line).reduce((sum, line) => sum + line.length + 1, 0) + place.character;
+		const [start, end] = [at(named.start), at(named.end)];
+		const said = text.slice(start, end);
+		return word.test(said) ? text.slice(0, start) + said.replace(word, () => stem(to)) + text.slice(end) : null;
+	};
+	for (const pair of pairs) {
+		if (!CODE_FILE.test(pair.from) || !CODE_FILE.test(pair.to) || stem(pair.from) === stem(pair.to) || isPathReadOnly(pair.to)) continue;
+		if ((await namedAnew(pair)) === null || epoch !== workspaceResetEpoch()) continue;
+		notify(`The class in ${baseName(pair.to)} is still named “${stem(pair.from)}”.`, "info", {
+			label: "Rename it too",
+			run: () =>
+				void (async () => {
+					if (epoch !== workspaceResetEpoch()) return;
+					await openFile(pair.to, { keep: true });
+					// Read anew: something may have been typed there since.
+					const anew = await namedAnew(pair);
+					if (anew !== null) applyText(canonical(pair.to), anew);
+				})(),
+		});
+	}
+}
+
 /** Says where a name begins with a category that no script has any more: what is put together when it runs is no call yet. */
 async function sayBegunNames(moved: readonly Moved[], there: readonly string[], epoch: number) {
-	const category = (name: string) => (name.includes(".") ? name.slice(0, name.indexOf(".")) : "");
+	const category = (name: string) => name.slice(0, Math.max(0, name.lastIndexOf(".")));
 	const kept = new Set(there.map((name) => category(name).toLowerCase()));
 	const gone = [...new Set(moved.map(({ from }) => category(from)))].filter((one) => one && !kept.has(one.toLowerCase()));
 	if (!gone.length) return;

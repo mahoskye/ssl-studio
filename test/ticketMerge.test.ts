@@ -240,6 +240,18 @@ describe("what done looks like, in a ticket that is here", () => {
 		expect(mergedTicket(here(asked("a", "b")), { ...asked("a", "b"), status: "Closed" }).leftOpen).toBe("Closed, with 2 criteria open");
 	});
 
+	test("a ticket that is finished here says so when what it asks has other words now, and one that was not does not", () => {
+		const done = here(asked("a")).replaceAll("- [ ]", "- [x]").replace("status: To Do", "status: Done");
+		const other = { ...asked("a"), description: "From 07:50 on, not 07:30." };
+		const merge = mergedTicket(done, { ...other, status: "Done" });
+		expect([merge.changes, merge.leftOpen]).toEqual([["description"], "Done, and what it asks has changed"]);
+		// It is taken up again there, or was finished there meanwhile, with its last words: nothing is left to say.
+		expect(mergedTicket(done, { ...other, status: "Reopened" }).leftOpen).toBe("");
+		expect(mergedTicket(done.replace("status: Done", "status: In Progress"), { ...other, status: "Done" }).leftOpen).toBe("");
+		// A new criterion says more than that.
+		expect(mergedTicket(done, { ...other, ...{ acceptanceCriteria: list("a", "b") }, status: "Done" }).leftOpen).toBe("Done, with 1 criterion open");
+	});
+
 	test("a criterion that was changed in the ticket system is named, and stands in the place of the old one, open", () => {
 		const was = here(asked("One row for each reading", RUN, "Nothing is written when it fails")).replaceAll("- [ ]", "- [x]");
 		const merge = mergedTicket(was, asked("One row for each reading", `${RUN}, unless its STATUS is REJECTED`, "Nothing is written when it fails"));

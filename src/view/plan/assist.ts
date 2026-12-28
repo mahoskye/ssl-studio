@@ -3,15 +3,18 @@
 // no model. Replies use marker lines rather than fences, since a spec holds
 // fences of its own, and parsing is lenient, because models close markers the
 // wrong way (docs/spikes/planning-mode.md).
+import { CODE_FILE, isNamed, scriptCallName } from "../../shared/callPath";
 import { room, type ContextBudget } from "../../shared/contextBudget";
 import { scanFencedBlocks } from "../../shared/markdownFences";
 import { baseName, isAllowedContextPath, relativeTo } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
+import { fromBefore } from "../../shared/registryTickets";
 import { tablesSaid } from "../../shared/schemaIndex";
 import { codeMatchesRef } from "../../shared/workContext";
+import type { Edge } from "./build";
 import type { Drift, Reading } from "./built";
 import { offsetFor, standsOff, type LayoutDirection } from "./chart";
-import { nextNodeId, nodeDocsOf, nodeLines, parsePlan, planTestsOf, setNodeOffset, type Finding, type NodeKind, type Plan, type PlanEdge, type PlanGroup, type PlanNode, type PlanOffset } from "./model";
+import { codeOf, nextNodeId, nodeDocsOf, nodeLines, parsePlan, planTestsOf, setNodeOffset, type Finding, type NodeKind, type Plan, type PlanEdge, type PlanGroup, type PlanNode, type PlanOffset } from "./model";
 
 // --- reply blocks ----------------------------------------------------------------
 
@@ -407,7 +410,7 @@ export type Survey = {
 	otherTables?: string[];
 };
 
-const MAX_SURVEY_CHARS = 6000;
+export const MAX_SURVEY_CHARS = 6000;
 
 export function formatSurvey(s: Survey, budget?: ContextBudget): string {
 	const most = room(MAX_SURVEY_CHARS, budget);
@@ -708,7 +711,7 @@ export function syncPlanMermaidInMarkdown(markdown: string, mermaidBlock: string
 // --- pure plan validation & lightweight drift helpers (Wave 1.5) -----------------
 
 const normSlash = (p: string) => p.trim().replace(/\\/g, "/").replace(/^\.?\/+/, "").toLowerCase();
-const stripCodeExt = (p: string) => p.replace(/\.(ssl|srvscr|ds)$/i, "");
+const stripCodeExt = (p: string) => p.replace(CODE_FILE, "");
 const refLastPart = (ref: string) => stripCodeExt(ref.trim()).split(/[./\\]/).filter(Boolean).at(-1) ?? ref.trim();
 
 /** Extracts normalized non-empty target script paths from `plan.targets`. */
@@ -728,6 +731,27 @@ export function planTargetsOf(plan: Plan): string[] {
 	return out;
 }
 
+/** The whole name of a procedure, `Rain.Days.DaySum.Of`, or of a script, from the file it stands in. */
+export const nameIn = (script: string, procedure = "") => [scriptCallName(script), procedure].filter(Boolean).join(".");
+
+/**
+ * Whether what is called is what a step is linked to: the same name, or a procedure of the script or the class that is
+ * linked. Two whole names have to be the same; where one of them has no category or no script, only the rest can be
+ * compared. One word alone is a procedure: the script `GaugeLoad` has others besides the one with its name.
+ */
+export const isCallTo = (called: string, ref: string): boolean => {
+	const [to, code] = [called, ref].map((name) => `.${scriptCallName(name)}`.toLowerCase()) as [string, string];
+	return to.endsWith(code) || code.endsWith(to) || (/[.\\/]/.test(ref) && to.slice(0, to.lastIndexOf(".")).endsWith(code));
+};
+
+/**
+ * What a script calls, by whole names. The code has `DoProc("Of")` and `oGauge:Read`, and other scripts have an `Of` or a
+ * `Read` too: the server says where each call goes. It looks for a class and a data source by the last name alone, so
+ * these have the words that are written, and so has what it did not find.
+ */
+export const callsIn = <E extends Edge>(edges: readonly E[]): (E & { called: string })[] =>
+	edges.map((e) => ({ ...e, called: e.to?.procedure ? nameIn(e.to.script, e.to.procedure) : e.target.slice(e.target.lastIndexOf(":") + 1) }));
+
 export type WorkspaceSymbolHit = { name: string; kind?: number; containerName?: string; path: string };
 
 /**
@@ -745,10 +769,10 @@ export function refMatchesWorkspace(
 	const raw = ref.trim();
 	if (!raw) return false;
 	const relOf = (p: string) => normSlash(relativeTo(root, p));
-	const codeFiles = workspaceFiles.filter((f) => /\.(ssl|srvscr|ds)$/i.test(f));
+	const codeFiles = workspaceFiles.filter((f) => CODE_FILE.test(f));
 
 	// Explicit path or file extension (e.g. `src/DueDates/Holidays.ds`, `Orders/Helper.ssl`).
-	if (raw.includes("/") || raw.includes("\\") || /\.(ssl|srvscr|ds)$/i.test(raw)) {
+	if (raw.includes("/") || raw.includes("\\") || CODE_FILE.test(raw)) {
 		const clean = normSlash(raw);
 		return codeFiles.some((f) => {
 			const rel = relOf(f);
@@ -760,32 +784,22 @@ export function refMatchesWorkspace(
 	const parts = raw.split(".").filter(Boolean);
 	if (!parts.length) return false;
 	const last = parts.at(-1)!.toLowerCase();
-	const qualifiers = parts.slice(0, -1).map((p) => p.toLowerCase());
-	const qualPath = qualifiers.join("/");
+	const script = parts.slice(0, -1).join(".");
 
 	// 1. Match workspace symbols (verifying script/category qualifiers when qualified).
 	for (const sym of symbols) {
 		const symRel = relOf(sym.path);
 		if (symRel.startsWith(".ssl-studio/") || symRel.includes("/.ssl-studio/")) continue;
 		if (sym.name.toLowerCase() !== last) continue;
-		if (qualifiers.length === 0) return true;
-		const symNoExt = stripCodeExt(symRel);
-		if (symNoExt === qualPath || symNoExt.endsWith(`/${qualPath}`)) return true;
-		if (sym.containerName) {
-			const container = sym.containerName.trim().replace(/\\/g, "/").replace(/\./g, "/").toLowerCase();
-			if (container === qualPath || container.endsWith(`/${qualPath}`)) return true;
-		}
+		if (!script || isNamed(symRel, script)) return true;
+		if (sym.containerName && `.${sym.containerName.trim().replace(/[\\/]/g, ".")}`.toLowerCase().endsWith(`.${script.toLowerCase()}`)) return true;
 	}
 
 	// 2. Match script or data source files (e.g. `DueDates.Holidays` -> `src/DueDates/Holidays.ds` or `Orders.GetOpen.ds`).
-	const dottedPath = parts.map((p) => p.toLowerCase()).join("/");
-	const rawLower = raw.toLowerCase();
 	for (const f of codeFiles) {
 		const fRel = relOf(f);
 		if (fRel.startsWith(".ssl-studio/") || fRel.includes("/.ssl-studio/")) continue;
-		const fNoExt = stripCodeExt(fRel);
-		if (fNoExt === dottedPath || fNoExt.endsWith(`/${dottedPath}`)) return true;
-		if (fNoExt === rawLower || fNoExt.endsWith(`/${rawLower}`)) return true;
+		if (isNamed(fRel, raw)) return true;
 	}
 
 	return false;
@@ -794,11 +808,11 @@ export function refMatchesWorkspace(
 /** Validates `n.ref` on ALL actionable node kinds (`step`, `decision`, `call`). */
 export function checkPlanRefs(plan: Plan, known: (ref: string) => boolean): Finding[] {
 	return plan.nodes
-		.filter((n) => (n.kind === "call" || n.kind === "step" || n.kind === "decision") && typeof n.ref === "string" && n.ref.trim() && !known(n.ref.trim()))
+		.filter((n) => codeOf(n) && !known(codeOf(n)))
 		.map((n) => ({
 			severity: "warning" as const,
 			code: "plan-unresolved-ref",
-			message: `Nothing in the workspace is called ${n.ref!.trim()}.`,
+			message: `Nothing in the workspace is called ${codeOf(n)}.`,
 			node: n.id,
 		}));
 }
@@ -816,7 +830,8 @@ export function checkPlanDocs(plan: Plan, options: PlanDocCheckOptions): Finding
 	const out: Finding[] = [];
 	const ticket = typeof plan.ticket === "string" ? plan.ticket.trim() : "";
 	const tickets = (options.tickets ?? []).filter((t) => Boolean(t.ticket?.trim()));
-	if (ticket && tickets.length > 0 && !tickets.some((t) => t.ticket!.trim().toLowerCase() === ticket.toLowerCase())) {
+	// One from before those that are kept here was not mislaid: the project began to keep them later.
+	if (ticket && tickets.length > 0 && !tickets.some((t) => t.ticket!.trim().toLowerCase() === ticket.toLowerCase()) && !fromBefore(ticket, tickets.map((t) => t.ticket!))) {
 		out.push({
 			severity: "warning",
 			code: "plan-unknown-ticket",
@@ -939,50 +954,14 @@ export function manualPlanDrift(
 	const validReadings = [...readings.entries()].filter((entry): entry is [string, Reading] => entry[1] !== null);
 	if (!validReadings.length) return out;
 
-	const definedProcs = new Set<string>();
-	const calledTargets = new Set<string>();
-	const scriptNames = new Set<string>();
-	for (const [scriptPath, reading] of validReadings) {
-		const normPath = normSlash(scriptPath);
-		const noExtPath = stripCodeExt(normPath);
-		if (normPath) scriptNames.add(normPath);
-		if (noExtPath) scriptNames.add(noExtPath);
-		const stem = stripCodeExt(baseName(scriptPath)).toLowerCase();
-		if (stem) scriptNames.add(stem);
-		if (reading.name) {
-			scriptNames.add(reading.name.toLowerCase());
-			scriptNames.add(refLastPart(reading.name).toLowerCase());
-		}
-		for (const proc of reading.procedures) definedProcs.add(proc.name.toLowerCase());
-		for (const edge of reading.edges) {
-			calledTargets.add(edge.target.toLowerCase());
-			calledTargets.add(stripCodeExt(normSlash(edge.target)));
-			calledTargets.add(refLastPart(edge.target).toLowerCase());
-		}
-	}
+	/** The scripts, the procedures in them, and what they call. A name of the same last part in another script is another one. */
+	const there = validReadings.flatMap(([script, reading]) => [nameIn(script), ...reading.procedures.map((p) => nameIn(script, p.name)), ...callsIn(reading.edges).map((e) => e.called)]);
 
 	const labelTargets = checkedTargets.length ? checkedTargets.join(", ") : validReadings.map(([p]) => p).join(", ");
 	const unitLabel = checkedTargets[0] ?? validReadings[0]![0];
 	for (const n of plan.nodes) {
-		if (n.kind !== "call" && n.kind !== "step" && n.kind !== "decision") continue;
-		const ref = typeof n.ref === "string" ? n.ref.trim() : "";
-		if (!ref) continue;
-		const refLower = ref.toLowerCase();
-		const refNorm = normSlash(ref);
-		const refNoExt = stripCodeExt(refNorm);
-		const short = refLastPart(ref).toLowerCase();
-		if (
-			definedProcs.has(short) ||
-			calledTargets.has(short) ||
-			calledTargets.has(refLower) ||
-			calledTargets.has(refNoExt) ||
-			scriptNames.has(short) ||
-			scriptNames.has(refLower) ||
-			scriptNames.has(refNorm) ||
-			scriptNames.has(refNoExt)
-		) {
-			continue;
-		}
+		const ref = codeOf(n);
+		if (!ref || there.some((name) => isCallTo(name, ref))) continue;
 		out.push({
 			kind: "missing-call",
 			unit: unitLabel,
@@ -1808,7 +1787,7 @@ export function findMatchingPlanNodeLine(
 		if (tail !== procLower && trimmed.toLowerCase() !== procLower) return false;
 		const parts = trimmed.split(".").filter(Boolean);
 		if (parts.length <= 1) return true;
-		const scriptPart = parts.slice(0, -1).join("/");
+		const scriptPart = parts.slice(0, -1).join(".");
 		return codeMatchesRef(scriptPath, scriptPart, root, displayPath) || parts.slice(0, -1).some((p) => p.toLowerCase() === scriptStem);
 	};
 

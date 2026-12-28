@@ -294,6 +294,12 @@ const into = (plan: Plan, id: string) => plan.edges.filter((e) => e.to === id);
 const nodeOf = (plan: Plan, id: string) => plan.nodes.find((n) => n.id === id);
 
 /**
+ * The code a step is linked to, by the name it keeps, or "". A step and a decision have it as a `call` has ("Link to
+ * code…" leaves the kind as it is), so what asks for a step's code asks here and not for the kind.
+ */
+export const codeOf = (node: Pick<PlanNode, "kind" | "ref">): string => (node.kind !== "start" && node.kind !== "end" && typeof node.ref === "string" ? node.ref.trim() : "");
+
+/**
  * The label for a decision's next way out: one none of its ways out has. The number was the count of labels in
  * use plus one, which is taken as soon as a way out has been removed (yes, no, option 4: the next was "option 4"
  * again), and two branches of one decision then read the same on the chart and in the test paths.
@@ -396,9 +402,10 @@ export function addBranch(plan: Plan, id: string, kind: NodeKind = "step", text?
 	};
 }
 
-export function addCall(plan: Plan, ref: string, after?: string): Edit {
-	if (after && nodeOf(plan, after)) return addAfter(plan, after, "call", ref, ref);
-	const node = make(plan, "call", ref, undefined, ref);
+/** A step that calls `ref`. `text` is what stands on it, the name itself where it is left out. */
+export function addCall(plan: Plan, ref: string, after?: string, text = ref): Edit {
+	if (after && nodeOf(plan, after)) return addAfter(plan, after, "call", text, ref);
+	const node = make(plan, "call", text, undefined, ref);
 	return { plan: { ...plan, nodes: [...plan.nodes, node] }, select: node.id };
 }
 

@@ -157,13 +157,9 @@ export async function setUpProject() {
 		made.length ? { label: "Undo", run: () => { if (stillSameWs()) void undoSetUp(); } } : undefined,
 	);
 	showPanel("docs");
-	let readme: DocFile | undefined;
-	try {
-		readme = (await backend.docs()).find((d) => d.group === "project" && /^readme\.md$/i.test(d.name));
-	} catch {
-		return;
-	}
-	if (readme?.exists && stillSameWs()) await openFile(readme.path);
+	// The one with a sentence that somebody has to write. A README that was there before is not what was set up.
+	const toFillIn = ["README.md", "AGENTS.md"].find((name) => made.includes(name));
+	if (toFillIn) await openFile(joinPath(startRoot, toFillIn));
 }
 
 /**

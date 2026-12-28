@@ -1,11 +1,11 @@
 // Fetch, pull and push with the machine's own git, and the last commit while no remote has it (ADR 0022). Run
 // against real repositories: a bare one stands in for the remote, and a second clone for somebody else.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Git } from "../src/bun/git";
-import { branchBeside, canFetch, fetchSaid, lastCommitProblem, remoteDue, remoteTrouble, withoutSecrets } from "../src/shared/gitRemote";
+import { branchBeside, canFetch, fetchSaid, inTheWay, lastCommitProblem, remoteDue, remoteTrouble, withoutSecrets } from "../src/shared/gitRemote";
 import { removeFolder } from "./removeFolder";
 
 const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-git-remote-")));
@@ -64,6 +64,131 @@ describe("fetch and pull", () => {
 		expect(await p.git.pull()).toMatchObject({ ok: true, message: "Pulled 1 commit from origin/main." });
 		expect(readFileSync(join(p.mine, "B.ssl"), "utf8")).toBe("two\n");
 		expect(await p.git.pull()).toMatchObject({ message: "Nothing to pull: origin/main has nothing new.", idle: true });
+	}, 30_000);
+
+	test("[REQ-21] in the clone of a repository that was empty, the first commits are pulled, and a file in their way is named", async () => {
+		const p = project();
+		const [bare, fresh] = [join(p.mine, "..", "empty.git"), join(p.mine, "..", "fresh")];
+		at(p.mine)("init", "-q", "--bare", bare);
+		at(p.mine)("clone", "-q", bare, fresh);
+		const git = new Git(fresh);
+		expect(await git.pull()).toMatchObject({ ok: false, message: "origin has no branch main, as last fetched." });
+		at(p.theirs)("push", "-q", bare, "HEAD:main");
+		writeFileSync(join(fresh, "A.ssl"), "mine\n");
+		expect(await git.pull()).toMatchObject({ ok: false, message: "Could not pull. A.ssl is here already and not in git. Move it away, then pull again." });
+		expect(readFileSync(join(fresh, "A.ssl"), "utf8")).toBe("mine\n");
+		rmSync(join(fresh, "A.ssl"));
+		expect(await git.pull()).toMatchObject({ ok: true, message: "Pulled 1 commit from origin/main." });
+		expect(readFileSync(join(fresh, "A.ssl"), "utf8")).toBe("one\n");
+		expect(await git.pull()).toMatchObject({ message: "Nothing to pull: origin/main has nothing new.", idle: true });
+	}, 30_000);
+
+	test("[REQ-21], [ERR-11] in the clone of a repository that was empty, a fetch says what is to be pulled, and a staged file is not to be committed first", async () => {
+		const p = project();
+		const [bare, fresh] = [join(p.mine, "..", "empty.git"), join(p.mine, "..", "fresh")];
+		at(p.mine)("init", "-q", "--bare", bare);
+		at(p.mine)("clone", "-q", bare, fresh);
+		const git = new Git(fresh);
+		const due = async () => remoteDue((await git.status())!);
+		expect([(await git.fetch()).message, await due()]).toEqual(["Fetched. Nothing new.", ""]);
+		p.theirCommit("B.ssl", "two\n");
+		at(p.theirs)("push", "-q", bare, "HEAD:main");
+		const fetched = await git.fetch();
+		expect([fetched.message, fetched.idle, await due()]).toEqual(["Fetched. 2 commits to pull.", undefined, "pull"]);
+		// With a commit of one's own the two would have no history in common, and with none nothing can be stashed.
+		writeFileSync(join(fresh, "A.ssl"), "mine\n");
+		at(fresh)("add", "A.ssl");
+		expect(await git.pull()).toMatchObject({ ok: false, message: "Could not pull. A.ssl has changes that are not committed. Unstage it and move it away, then pull again." });
+		expect((await git.merge("refs/remotes/origin/main")).message).toBe("origin/main was not merged. A.ssl has changes that are not committed. Unstage it and move it away first.");
+		at(fresh)("rm", "-q", "--cached", "A.ssl");
+		rmSync(join(fresh, "A.ssl"));
+		expect([(await git.pull()).message, await due()]).toEqual(["Pulled 2 commits from origin/main.", ""]);
+	}, 30_000);
+
+	test("[REQ-21], [ERR-11] a rebase that was left lying before has nothing to do with a pull that is refused", async () => {
+		const p = project();
+		const mine = at(p.mine);
+		mine("switch", "-q", "-c", "gauges");
+		p.add(p.mine, "C.ssl", "three\n");
+		// It stops after the first commit; then the other branch is gone to, which git allows.
+		expect(() => mine("rebase", "-q", "--exec", "exit 1", "HEAD~1")).toThrow();
+		mine("checkout", "-q", "main");
+		p.theirCommit("A.ssl", "theirs\n");
+		writeFileSync(join(p.mine, "A.ssl"), "mine\n");
+		// "To go back" would end the old rebase, and what is not committed here with it.
+		expect((await p.git.pull()).message).toBe("Could not pull. A.ssl has changes that are not committed. Commit or stash them, then pull again.");
+	}, 30_000);
+
+	test("[REQ-21], [ERR-11] a pull whose merge is made and not committed says so, and shows no password", async () => {
+		const p = project();
+		p.add(p.mine, "C.ssl", "three\n");
+		p.theirCommit("B.ssl", "two\n");
+		mkdirSync(join(p.mine, ".git", "hooks"), { recursive: true });
+		writeFileSync(join(p.mine, ".git", "hooks", "pre-merge-commit"), "#!/bin/sh\necho 'not signed in to https://sam:hunter2@git.example.test/a.git' >&2\nexit 1\n", { mode: 0o755 });
+		const { ok, message, said } = await p.git.pull({ merge: true });
+		expect([ok, message.split("Git said: ")[0]]).toEqual([false, "What origin/main has is merged and staged, but git did not commit it. Commit it, or give the merge up. "]);
+		expect(`${message}${said}`).toContain("https://git.example.test/a.git");
+		expect(`${message}${said}`).not.toContain("hunter2");
+		expect((await p.git.status())!).toMatchObject({ merging: expect.stringContaining("Merge"), files: [{ staged: "added" }] });
+	}, 30_000);
+
+	test("[REQ-21], [REQ-25] a change that git put aside for a pull or a merge, and that met others when it came back, is told", async () => {
+		for (const how of ["pull", "merge"] as const) {
+			const p = project();
+			at(p.mine)("config", how === "pull" ? "rebase.autoStash" : "merge.autoStash", "true");
+			if (how === "pull") at(p.mine)("config", "pull.rebase", "true"), p.add(p.mine, "C.ssl", "three\n");
+			p.theirCommit("A.ssl", "theirs\n");
+			at(p.mine)("fetch", "-q");
+			writeFileSync(join(p.mine, "A.ssl"), "mine\n");
+			const met = "What was not committed here met other changes: settle those. All of it is kept as a stash, too.";
+			if (how === "pull") expect(await p.git.pull()).toMatchObject({ ok: false, stop: "conflict", message: `Pulled 1 commit from origin/main. ${met}` });
+			else expect(await p.git.merge("refs/remotes/origin/main", undefined, "forward")).toEqual({ ok: false, conflict: true, message: `Merged origin/main into main. ${met}` });
+			expect([(await p.git.status())!.files.map((f) => f.unstaged), (await p.git.stash("list")).entries?.length]).toEqual([["conflict"], 1]);
+		}
+	}, 30_000);
+
+	test("[REQ-21], [ERR-11] a pull that git leaves in the middle of a rebase says how to go on, and not to pull again", async () => {
+		const p = project();
+		const mine = at(p.mine);
+		mine("config", "pull.rebase", "true");
+		// Committed by mistake, then taken out of git and ignored: it is in the way of the first of the two.
+		p.add(p.mine, "local.cfg", "x\n");
+		mine("rm", "-q", "--cached", "local.cfg");
+		p.add(p.mine, ".gitignore", "local.cfg\n");
+		p.theirCommit("B.ssl", "two\n");
+		const said = "The pull stopped halfway. local.cfg is here already and not in git. Move it away, then run git rebase --continue in the terminal, or git rebase --abort to go back.";
+		expect((await p.git.pull()).message).toBe(said);
+		mine("rebase", "--abort");
+		// From a folder below it the same, and that the file is not in this one.
+		mkdirSync(join(p.mine, "wells"));
+		const below = new Git(join(p.mine, "wells"));
+		expect((await below.pull()).message).toBe(`${said} local.cfg is above the folder that is open: open the whole repository for it.`);
+		mine("rebase", "--abort");
+		mine("config", "pull.rebase", "false");
+		writeFileSync(join(p.mine, "B.ssl"), "mine\n");
+		expect((await below.pull()).message).toBe("Could not pull. B.ssl is here already and not in git. Move it away, then pull again. B.ssl is above the folder that is open: open the whole repository for it.");
+		rmSync(join(p.mine, "B.ssl"));
+		mine("config", "pull.rebase", "true");
+		// Stopped by something that is no file: git's own words, and the same two ways on.
+		rmSync(join(p.mine, "local.cfg"));
+		mine("config", "rebase.instructionFormat", "%s");
+		mine("config", "commit.gpgSign", "true");
+		mine("config", "gpg.program", "there-is-no-such-program");
+		// The subject of a commit is not git's word on it.
+		mine("commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "Rain data would be overwritten by an import");
+		const { ok, message } = await p.git.pull();
+		expect([ok, message.split(". ").slice(0, 2).join(". ")]).toEqual([false, "The pull stopped halfway. To go on, run git rebase --continue in the terminal, or git rebase --abort to go back"]);
+		mine("rebase", "--abort");
+		mine("config", "commit.gpgSign", "false");
+		// The older way of a rebase does not take the step again that was stopped, so the way on is another.
+		writeFileSync(join(p.mine, "local.cfg"), "x\n");
+		mine("config", "rebase.backend", "apply");
+		expect((await p.git.pull()).message).toBe("The pull stopped halfway. Run git rebase --abort in the terminal to go back. local.cfg is here already and not in git. Move it away, then pull again.");
+		mine("rebase", "--abort");
+		rmSync(join(p.mine, "local.cfg"));
+		// Refused before it began, it can be pulled again.
+		writeFileSync(join(p.mine, "A.ssl"), "changed\n");
+		expect((await p.git.pull()).message).toBe("Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.");
 	}, 30_000);
 
 	test("[REQ-21] a fetch says what came for other branches than the one checked out: new ones by name, and that main has gone on", async () => {
@@ -294,6 +419,54 @@ describe("in words", () => {
 		expect(withoutSecrets("To https://sam:hunter2@git.example.test/a.git")).toBe("To https://git.example.test/a.git");
 	});
 
+	test("[ERR-11] what stands in git's way is named with its folder and once, a folder as a folder, and of a list that git cut off no number is said", () => {
+		const said = (what: string, names: string[], end = "Aborting") => `error: ${what}\n${names.map((name) => `\t${name}\n`).join("")}${end}`;
+		const [changed, unknown, folders] = ["Your local changes to the following files would be overwritten by checkout:", "The following untracked working tree files would be overwritten by checkout:", "Updating the following directories would lose untracked files in them:"];
+		const words = (text: string) => inTheWay("Not done.", text, " first");
+		expect(words(said(changed, ["README.md", "docs/README.md", "docs/README.md"]))).toBe("Not done. README.md and docs/README.md have changes that are not committed. Commit or stash them first.");
+		expect(words(said(unknown, ["library", "library", "library"]))).toBe("Not done. library is here already and not in git. Move it away first.");
+		expect(words(said(folders, ["Wells"]))).toBe("Not done. Wells is a folder with files that are not in git. Move them away first.");
+		expect(words(said(folders, ["Wells", "Snow"]))).toBe("Not done. Wells and Snow are folders with files that are not in git. Move them away first.");
+		// Git on Windows ends its lines in its own way.
+		expect(inTheWay("Could not switch.", `${said(changed, ["Rain.ssl"], "Please commit your changes.")}\n${said(folders, ["Wells"])}`.replaceAll("\n", "\r\n"), ", then switch again", { locked: true })).toBe("Could not switch. Rain.ssl has changes that are not committed, and Wells is a folder with files that are not in git. Unlock the folder first, commit or stash the changes, move away what is not in git, then switch again.");
+		const many = Array.from({ length: 57 }, (_, n) => `docs/a-page-of-the-handbook-with-a-name-that-is-rather-long-${n + 10}.md`);
+		expect(words(said(changed, many.slice(0, 55)))).toBe(`Not done. ${many[0]}, ${many[1]} and 53 more files have changes that are not committed. Commit or stash them first.`);
+		for (const [what, tail] of [[changed, "have changes that are not committed. Commit or stash them first."], [unknown, "are here already and not in git. Move them away first."]] as const) expect(words(said(what, many))).toBe(`Not done. ${many[0]}, ${many[1]} and many more files ${tail}`);
+		// It is bytes that git counts: 78 names of 45 letters are not cut, and with four umlauts in each of them they are.
+		const pages = (folder: string) => Array.from({ length: 78 }, (_, n) => `${folder}/page ${n + 10} of the gauges.md`);
+		expect(words(said(changed, pages("Uberlaufe uber Hohen")))).toContain(" and 76 more files have");
+		expect(words(said(changed, pages("Überläufe über Höhen")))).toContain(" and many more files have");
+		// A file that git no longer follows here, and that the other branch has not.
+		expect(words(said("The following untracked working tree files would be removed by checkout:", ["Rain.ssl"]))).toBe("Not done. Rain.ssl is here already and not in git. Move it away first.");
+		// Where nothing is committed yet it names the first one alone, in the line itself.
+		expect(words("error: Untracked working tree file 'Wells/Rain gauges.ssl' would be overwritten by merge.\nfatal: read-tree failed")).toBe("Not done. Wells/Rain gauges.ssl is here already and not in git. Move it away first.");
+		expect(words("error: Entry 'Rain.ssl' not uptodate. Cannot merge.")).toBe("Not done. Rain.ssl has changes that are not committed. Commit or stash them first.");
+		// It stopped for something else, and that is said in its own words.
+		expect(words("fatal: Not possible to fast-forward, aborting.")).toBe("");
+		expect(words("Rebasing (1/2)\rerror: could not sign\nCould not apply 1a2b3c4... Your local changes would be overwritten by merge")).toBe("");
+		expect(words(`Rebasing (1/2)\r${said(unknown, ["local.cfg"])}`)).toBe("Not done. local.cfg is here already and not in git. Move it away first.");
+	});
+
+	test("[ERR-11] of a name that git says for each file under it, and cuts at the end, nothing is made up", () => {
+		const cut = (names: string[]) => `error: The following untracked working tree files would be overwritten by checkout:\n${names.map((name) => `\t${name}\n`).join("")}`.trimEnd();
+		const words = (names: string[], prefix = "") => inTheWay("Not done.", cut(names), " first", { prefix });
+		const often = (name: string, times = 700) => Array<string>(times).fill(name);
+		expect(words([...often("Wells"), "We"])).toBe("Not done. Wells is here already and not in git. Move it away first.");
+		expect(words([...often("Wells"), ...often("Rain gauges"), "Rain g"])).toBe("Not done. Wells, Rain gauges and many more files are here already and not in git. Move them away first.");
+		// The last of a list that was cut could be half a name, also where it is the second of two.
+		expect(words([...often("Wells"), "Snow"])).not.toContain("Snow");
+	});
+
+	test("[ERR-11] of files above the folder that is open it is said that they are there, for neither the panel nor a stash has them", () => {
+		const said = "error: Your local changes to the following files would be overwritten by merge:\n\tsnow/b.ssl\n\twells/a.ssl\nAborting";
+		expect(inTheWay("Not done.", said, " first", { prefix: "wells/" })).toBe("Not done. snow/b.ssl and wells/a.ssl have changes that are not committed. Commit or stash them first. b.ssl is above the folder that is open: open the whole repository for it.");
+		expect(remoteTrouble("pull", said, { prefix: "gauges/" })).toEndWith("then pull again. b.ssl and a.ssl are above the folder that is open: open the whole repository for them.");
+		expect(inTheWay("Not done.", said, " first")).not.toContain("above");
+		// One in another folder whose path ends in that of the open one is not in it, and the open folder is not above itself.
+		expect(inTheWay("Not done.", said.replaceAll("snow/", "old/wells/"), " first", { prefix: "wells/" })).toEndWith(" b.ssl is above the folder that is open: open the whole repository for it.");
+		for (const folder of ["wells", "wells/deep"]) expect(inTheWay("Not done.", `error: Updating the following directories would lose untracked files in them:\n\t${folder}\n`, " first", { prefix: "wells/deep/" })).toBe(`Not done. ${folder} is a folder with files that are not in git. Move them away first.`);
+	});
+
 	test("[REQ-22] the step that is due: publish, pull before push, or none", () => {
 		const status = { initial: false, detached: false, upstream: "origin/main", ahead: 0, behind: 0 };
 		expect(remoteDue(status)).toBe("");
@@ -302,11 +475,17 @@ describe("in words", () => {
 		// What is being merged has been pulled already.
 		expect(remoteDue({ ...status, ahead: 2, behind: 1, merging: "Merge" })).toBe("");
 		// To ask is offered with nothing due as well: a colleague may have pushed since.
-		expect([canFetch(status, false), canFetch(status, true), canFetch({ ...status, upstream: undefined }, false), canFetch(null, false)]).toEqual([true, false, false, false]);
+		expect([status, { ...status, behind: 2 }, { ...status, upstream: undefined }, null].map((one) => canFetch(one))).toEqual([true, true, false, false]);
 		expect(remoteDue({ ...status, upstream: undefined, remotes: 1 })).toBe("publish");
+		// Nothing is committed yet: what others have can come, and there is nothing to send.
+		expect([{ behind: 2 }, {}, { upstream: undefined, remotes: 1 }].map((more) => remoteDue({ ...status, ...more, initial: true }))).toEqual(["pull", "", ""]);
 		// The button has one way: with both due the branch has both, and otherwise it need not say what the button does.
 		const beside = (more: object) => branchBeside({ branch: "main", files: [], ...status, ...more } as any);
 		expect([beside({ ahead: 2 }), beside({ behind: 1 }), beside({ ahead: 2, behind: 1 }), beside({})]).toEqual(["main", "main", "main ↑2 ↓1", "main"]);
+		// A locked folder has no button for what is not pushed, so the branch goes on saying it.
+		expect([{}, { ahead: 2 }, { behind: 1 }, { ahead: 2, behind: 1 }, { upstream: undefined, remotes: 1 }].map((more) => remoteDue({ ...status, ...more }, true))).toEqual(["", "", "pull", "pull", ""]);
+		const locked = (more: object) => branchBeside({ branch: "main", files: [], ...status, ...more } as any, true);
+		expect([locked({ ahead: 2 }), locked({ behind: 1 }), locked({ ahead: 2, behind: 1 })]).toEqual(["main ↑2", "main", "main ↑2 ↓1"]);
 		expect(remoteDue({ ...status, upstream: undefined, remotes: 0 })).toBe("");
 		expect(lastCommitProblem({ sha: "a", message: "", parents: 2 }, "undo")).toContain("a merge");
 		expect(lastCommitProblem({ sha: "a", message: "", parents: 2 }, "amend")).toBe("");

@@ -1626,16 +1626,25 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 /* What the agent changed: the lines in the editor, and the files over the question box until they are kept or undone. */
 .monaco-editor .agent-changed-line { background: color-mix(in srgb, var(--ok) 13%, transparent); }
 .agent-changes { flex: none; padding: var(--space-2) var(--space-4); border-top: 1px solid var(--border); font-size: var(--text-sm); color: var(--fg); }
-.agent-changes ul { margin: 0; padding: 0; max-height: max(132px, 32vh); overflow-y: auto; list-style: none; }
+.agent-changes ul { container: agent-changes / inline-size; margin: 0; padding: 0; max-height: max(132px, 32vh); overflow-y: auto; list-style: none; }
 .agent-change { display: flex; align-items: center; gap: var(--space-2); min-height: calc(var(--target) + 4px); }
 .agent-change > strong { font-weight: 600; color: var(--strong-fg); }
-.agent-change .agent-change-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-change .agent-change-name { display: flex; align-items: baseline; gap: var(--space-1); min-width: 0; white-space: nowrap; }
+/* As in the lists of files: the name first, and what tells it from another of that name dimmed beside it, cut at its front. */
+.agent-change-file, .agent-change-folder { overflow: hidden; text-overflow: ellipsis; }
+.agent-change-file { flex: none; max-width: 100%; }
+.agent-change-folder { min-width: 0; direction: rtl; color: var(--muted); font-size: var(--text-xs); }
 .agent-change-counts { margin-right: auto; font: var(--text-xs) var(--code-font); white-space: nowrap; }
 .agent-change-counts .added { color: var(--ok); }
 .agent-change-counts .removed { color: var(--error); }
 .agent-change .agent-change-problems { flex: none; display: inline-flex; align-items: center; gap: 2px; min-height: var(--target); color: var(--warning); font-size: var(--text-xs); }
 .agent-change .agent-change-problems.error { color: var(--error); }
 .agent-change-new { font-size: var(--text-xs); color: var(--muted); }
+/* With little room which file it is comes before how much of it: the line above them has the sum. */
+@container agent-changes (max-width: 21em) {
+	.agent-change:not(:only-child) .agent-change-counts { display: none; }
+	.agent-change-name { margin-right: auto; }
+}
 .agent-change button:not(.link) { flex: none; min-height: var(--target); padding: 0 var(--space-3); font-size: var(--text-sm); }
 .agent-waiting { margin: 0; padding: var(--space-2) var(--space-4); font-size: var(--text-md); color: var(--muted); }
 .composer { position: relative; flex: none; border-top: 1px solid var(--border); padding: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }

@@ -241,6 +241,12 @@ function leftOpen(text: string): string {
 	return open ? `${status}, with ${open === 1 ? "1 criterion" : `${open} criteria`} open` : "";
 }
 
+/** The state of a finished ticket that is asked for something else than it was when it was finished; "" where it is not finished. */
+function askedAnew(text: string): string {
+	const status = one(frontMatter(text).values.status);
+	return toneOf(status) === "done" ? `${status}, and what it asks has changed` : "";
+}
+
 export function mergedTicket(was: string, ticket: ImportedTicket): TicketMerge {
 	const { values } = frontMatter(was);
 	const changes: string[] = [];
@@ -305,7 +311,9 @@ export function mergedTicket(was: string, ticket: ImportedTicket): TicketMerge {
 	if (now !== was && was.includes("\r\n") && !/(?:^|[^\r])\n/.test(was)) now = now.replace(/\r?\n/g, "\r\n");
 	// Said where this brings it about: a state that finishes the ticket, or a criterion that is new or changed.
 	const tells = changes.some((change) => /^status: | criteri(?:on|a) (?:new|changed)$/.test(change));
-	return { text: now, changes, fieldsOnly, unset, unclosed, leftOpen: tells ? leftOpen(now) : "" };
+	// Finished here before: one that comes in finished, with other words for what was asked, was finished by them.
+	const anew = changes.includes("description") && askedAnew(was) ? askedAnew(now) : "";
+	return { text: now, changes, fieldsOnly, unset, unclosed, leftOpen: (tells ? leftOpen(now) : "") || anew };
 }
 
 /** A short sign of a text: another text has another, and what it said cannot be read from it. */

@@ -7,10 +7,12 @@ import { monaco } from "../editor/monaco";
 import { flatRegions } from "../editor/regions";
 import { session } from "../lsp/session";
 import { canonical, documents, notify, onWorkspaceFullReset, openFile, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
+import { CODE_FILE, isNamed } from "../../shared/callPath";
 import { baseName, hasControlChars, hasDotGitSegment, isInside, relativeTo, resolvePath } from "../../shared/paths";
 import { manualPlanDrift, planTargetsOf, stageRegionDrift } from "./assist";
 import { lastPart, procedureBodySpan, scriptEntrySpan } from "./build";
 import { builtOf, driftOf, type BuiltUnit, type Drift, type Reading } from "./built";
+import type { Edge } from "./build";
 import type { Plan } from "./model";
 
 export { manualPlanDrift, stageRegionDrift };
@@ -130,12 +132,19 @@ export async function readingOf(script: string, root = untrack(() => state.works
 	if (!root) return null;
 	const uri = scriptUri(script, root);
 	if (!uri) return null;
-	return session.scriptCalls(uri).catch(() => null);
+	const calls = await session.scriptCalls(uri).catch(() => null);
+	return calls && { ...calls, edges: placedIn(root, calls.edges) };
 }
+
+/** Where calls go, by the paths in the project: the plan keeps the names that are made of them, and the folder is another one elsewhere. */
+export const placedIn = (root: string, edges: Edge[]): Edge[] => edges.map((e) => (e.to ? { ...e, to: { ...e.to, script: relativeTo(root, e.to.script) } } : e));
+
+/** A script, also as it is handed out: `DaySum.ssl.txt`. */
+const SSL_FILE = /\.(ssl|srvscr)(\.txt)?$/i;
 
 /** Reads `/* region <Stage>;` names for an SSL script via starlims-lsp DocumentSymbols (ADR 0003). */
 async function readScriptRegions(script: string, root: string, wsKey: string | null, epoch: number, resetEpoch: number): Promise<string[] | null> {
-	if (!isWsCurrent(root, wsKey, epoch, resetEpoch) || !/\.(ssl|srvscr)$/i.test(script)) return null;
+	if (!isWsCurrent(root, wsKey, epoch, resetEpoch) || !SSL_FILE.test(script)) return null;
 	const full = resolvePlanScriptPath(root, script);
 	if (!full) return null;
 	const openDoc = documents.get(canonical(full)) ?? documents.get(full);
@@ -179,7 +188,7 @@ export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
 
 	// Lightweight ref/target and stage-region drift check for manually authored plans (no `built.units`).
 	if (!built?.units.length) {
-		const sslTargets = targets.filter((t) => /\.(ssl|srvscr)$/i.test(t));
+		const sslTargets = targets.filter((t) => SSL_FILE.test(t));
 		if (!sslTargets.length) {
 			if (isDriftCurrent(uri, seq, root, wsKey, epoch, resetEpoch)) setDrift(uri, { items: [], moved: {}, checked: true });
 			return [];
@@ -286,7 +295,7 @@ export async function openScript(script: string, line?: number) {
 	await openFile(full, line ? { reveal: { line } } : undefined);
 }
 
-const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+export const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
 	new Promise((resolve) => {
 		const timer = setTimeout(() => resolve(fallback), ms);
 		promise.then(
@@ -311,7 +320,7 @@ export async function resolveReference(ref: string): Promise<ResolvedRef | null>
 	if (!root || !raw) return null;
 
 	// Explicit relative path or file extension (e.g. src/DueDates/Holidays.ds, Sample/Release.ssl).
-	if (raw.includes("/") || raw.includes("\\") || /\.(ssl|srvscr|ds)$/i.test(raw)) {
+	if (raw.includes("/") || raw.includes("\\") || CODE_FILE.test(raw)) {
 		const files = await backend.files().catch(() => [] as string[]);
 		if (!isWsCurrent(root, wsKey, epoch, resetEpoch)) return null;
 		const clean = raw.replace(/\\/g, "/").replace(/^\.?\/+/, "").toLowerCase();
@@ -324,16 +333,16 @@ export async function resolveReference(ref: string): Promise<ResolvedRef | null>
 		});
 		if (targetFile) {
 			const rel = relativeTo(root, targetFile).replace(/\\/g, "/");
-			return { name: baseName(targetFile).replace(/\.(ssl|srvscr|ds)$/i, ""), script: rel, line: 1, endLine: 40 };
+			return { name: baseName(targetFile).replace(CODE_FILE, ""), script: rel, line: 1, endLine: 40 };
 		}
 	}
 
-	const stripped = raw.replace(/\.(ssl|srvscr|ds)$/i, "");
+	const stripped = raw.replace(CODE_FILE, "");
 	const parts = stripped.split(/[./\\]/).filter(Boolean);
 	if (!parts.length) return null;
 	const shortName = parts.at(-1)!;
 	const qualifiers = parts.slice(0, -1).map((p) => p.toLowerCase());
-	const qualPath = qualifiers.join("/");
+	const qualified = parts.slice(0, -1).join(".");
 	const symbols = await withTimeout(session.workspaceSymbols(shortName).catch(() => []), 4000, []);
 	if (!isWsCurrent(root, wsKey, epoch, resetEpoch)) return null;
 	const matches = symbols
@@ -341,13 +350,8 @@ export async function resolveReference(ref: string): Promise<ResolvedRef | null>
 		.map((s) => {
 			const rel = relativeTo(root, monaco.Uri.parse(s.location.uri).fsPath).replace(/\\/g, "/");
 			const lower = rel.toLowerCase();
-			const noExt = lower.replace(/\.(ssl|srvscr|ds)$/i, "");
-			const container = (s.containerName ?? "").trim().replace(/\\/g, "/").replace(/\./g, "/").toLowerCase();
-			const exactQual =
-				qualifiers.length === 0 ||
-				noExt === qualPath ||
-				noExt.endsWith(`/${qualPath}`) ||
-				(Boolean(container) && (container === qualPath || container.endsWith(`/${qualPath}`)));
+			const container = (s.containerName ?? "").trim().replace(/[\\/]/g, ".").toLowerCase();
+			const exactQual = !qualified || isNamed(rel, qualified) || (Boolean(container) && `.${container}`.endsWith(`.${qualified.toLowerCase()}`));
 			const isProc = s.kind === 6 || s.kind === 12 ? 10 : 0;
 			const qualScore = qualifiers.reduce((acc, q) => acc + (lower.includes(q) ? 5 : 0), 0);
 			return { s, rel, exactQual, score: isProc + qualScore };
@@ -366,22 +370,12 @@ export async function resolveReference(ref: string): Promise<ResolvedRef | null>
 	// Dotted script, data source, or qualified procedure path (e.g. DueDates.Holidays, DueDates.SaveDueDates, DueDates.DueRules.RuleFor).
 	const files = await backend.files().catch(() => [] as string[]);
 	if (!isWsCurrent(root, wsKey, epoch, resetEpoch)) return null;
-	const candidates = [parts.join("/"), stripped, ...(parts.length >= 3 ? [parts.slice(0, -1).join("/")] : [])];
-	for (const base of candidates) {
-		const lowerBase = base.replace(/\\/g, "/").toLowerCase();
+	for (const name of [parts.join("."), ...(parts.length >= 3 ? [qualified] : [])]) {
 		const targetFile = files.find((f) => {
 			if (isHiddenWorkspaceMeta(f)) return false;
 			const rel = relativeTo(root, f).replace(/\\/g, "/").toLowerCase();
 			if (isHiddenWorkspaceMeta(rel)) return false;
-			const norm = f.replace(/\\/g, "/").toLowerCase();
-			return (
-				norm.endsWith(`/${lowerBase}.ssl`) ||
-				norm === `${lowerBase}.ssl` ||
-				norm.endsWith(`/${lowerBase}.srvscr`) ||
-				norm === `${lowerBase}.srvscr` ||
-				norm.endsWith(`/${lowerBase}.ds`) ||
-				norm === `${lowerBase}.ds`
-			);
+			return CODE_FILE.test(f) && isNamed(f, name);
 		});
 		if (targetFile) {
 			return { name: shortName, script: relativeTo(root, targetFile).replace(/\\/g, "/"), line: 1, endLine: 40 };
@@ -488,7 +482,7 @@ export async function readProcedurePreview(
 	const epoch = driftWsEpoch;
 	const rawName = target.name.trim();
 	if (!root || !rawName) return null;
-	const strippedName = rawName.replace(/\.(ssl|srvscr|ds)$/i, "");
+	const strippedName = rawName.replace(CODE_FILE, "");
 	const shortName = strippedName.split(/[./\\]/).filter(Boolean).at(-1) ?? lastPart(rawName);
 	let script = target.script ? (untrack(() => movedScriptOf(driftFor(uri).moved, target.name)) ?? target.script) : undefined;
 
@@ -512,12 +506,12 @@ export async function readProcedurePreview(
 	if (!isWsCurrent(root, wsKey, epoch, resetEpoch) || text === null) return null;
 
 	// Data-source `.ds` files hold SQL/query definitions directly (not SSL `:PROCEDURE` blocks).
-	if (/\.ds$/i.test(script)) {
+	if (/\.ds(\.txt)?$/i.test(script)) {
 		const lines = text.split(/\r?\n/);
 		const previewLines = lines.slice(0, 60);
 		while (previewLines.length > 1 && !previewLines.at(-1)!.trim()) previewLines.pop();
 		return {
-			name: baseName(script).replace(/\.ds$/i, ""),
+			name: baseName(script).replace(/\.ds(\.txt)?$/i, ""),
 			script,
 			line: 1,
 			endLine: Math.max(1, previewLines.length),
@@ -525,7 +519,7 @@ export async function readProcedurePreview(
 		};
 	}
 
-	const stem = baseName(script).replace(/\.(ssl|srvscr|ds)$/i, "").toLowerCase();
+	const stem = baseName(script).replace(CODE_FILE, "").toLowerCase();
 	const isScriptEntry = stem === shortName.toLowerCase();
 	const hit = await findSpanInScript(text, shortName, isScriptEntry);
 	if (!isWsCurrent(root, wsKey, epoch, resetEpoch)) return null;

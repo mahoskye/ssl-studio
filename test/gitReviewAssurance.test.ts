@@ -5,7 +5,7 @@ import { removeFolder } from "./removeFolder";
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createBackend, type Host } from "../src/bun/backend";
 import { containsOwnRepository, Git, gitEnv, isSafeRepoPath, isSafeStashRef, NESTED_REPO_SCAN_LIMITS, scanOwnRepositories } from "../src/bun/git";
 import { startWebHost } from "../src/bun/web";
@@ -541,6 +541,226 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 			expect(entries.length).toBeGreaterThanOrEqual(1);
 			const snap = await backend.api.snapshot(f, entries[0]!.id);
 			expect(snap).toBe("v2-unsaved-on-disk\n");
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-12][ERR-06] a locked folder is moved on to what others have made and to another place, and nothing of one's own is written", async () => {
+		const theirs = initRepo("lock-theirs");
+		const put = (text: string, subject: string) => (writeFileSync(join(theirs.root, "Lib.ssl"), text), theirs.runGit("add", "-A"), theirs.runGit("commit", "-q", "-m", subject));
+		put("one\n", "LIB-1: first");
+		theirs.runGit("tag", "v1");
+		const ours = initRepo("lock-ours");
+		ours.runGit("remote", "add", "origin", theirs.root);
+		ours.runGit("fetch", "-q", "origin");
+		ours.runGit("checkout", "-q", "-B", "main", "--track", "origin/main");
+		put("two\n", "LIB-2: second");
+		const here = () => readFileSync(join(ours.root, "Lib.ssl"), "utf8");
+		const backend = createBackend(makeHost(), [ours.root]);
+		await backend.ready;
+		await backend.api.setWorkspaceFolderOptions(ours.root, { readOnly: true });
+		try {
+			// Asking what there is changes no file.
+			expect((await backend.api.gitRemote("fetch", {}, ours.root)).ok).toBe(true);
+			expect((await backend.api.gitStatus(ours.root))!.behind).toBe(1);
+			// Without a word for it the folder stays as it is, and with it a push still goes nowhere.
+			expect((await backend.api.gitRemote("pull", {}, ours.root)).message).toMatch(/read-only/i);
+			expect((await backend.api.gitRemote("push", { locked: true }, ours.root)).message).toMatch(/read-only/i);
+			expect(here()).toBe("one\n");
+			expect((await backend.api.gitRemote("pull", { locked: true }, ours.root)).ok).toBe(true);
+			expect(here()).toBe("two\n");
+			expect((await backend.api.gitCheckoutAt("refs/tags/v1", ours.root)).message).toMatch(/read-only/i);
+			expect((await backend.api.gitCheckoutAt("refs/tags/v1", ours.root, true)).ok).toBe(true);
+			expect(here()).toBe("one\n");
+			expect((await backend.api.gitCheckout("main", ours.root, undefined, true)).ok).toBe(true);
+			expect(here()).toBe("two\n");
+			// A commit of one's own from before it was locked: the two are not merged there, and it says what to do.
+			ours.runGit("commit", "-q", "--allow-empty", "-m", "OUR-1: ours");
+			put("three\n", "LIB-3: third");
+			const apart = await backend.api.gitRemote("pull", { locked: true }, ours.root);
+			expect(apart.ok).toBe(false);
+			expect(apart.message).toContain("unlock the folder first");
+			expect([here(), ours.runGit("log", "--format=%s", "-1").trim()]).toEqual(["two\n", "OUR-1: ours"]);
+			// The lock is as it was.
+			await expect(backend.api.gitCommit("no", ours.root)).rejects.toThrow(/read-only/i);
+			await expect(backend.api.write(join(ours.root, "Lib.ssl"), "mine\n")).rejects.toThrow(/read-only/i);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	/** A library that others go on with, and the folder that follows it here: the backend has it open, locked or not. */
+	const followed = async (name: string) => {
+		const [theirs, ours] = [initRepo(`${name}-theirs`), initRepo(`${name}-ours`)];
+		const lib = join(ours.root, "Lib.ssl");
+		const put = (text: string, subject: string) => (writeFileSync(join(theirs.root, "Lib.ssl"), text), theirs.runGit("add", "-A"), theirs.runGit("commit", "-q", "-m", subject));
+		put("one\n", "LIB-1: first");
+		theirs.runGit("tag", "v1");
+		put("two\n", "LIB-2: second");
+		ours.runGit("remote", "add", "origin", theirs.root);
+		ours.runGit("fetch", "-q", "origin");
+		ours.runGit("checkout", "-q", "-B", "main", "--track", "origin/main");
+		const backend = createBackend(makeHost(), [ours.root]);
+		await backend.ready;
+		const lock = (readOnly: boolean) => backend.api.setWorkspaceFolderOptions(ours.root, { readOnly });
+		await lock(true);
+		const at = (repo: typeof ours) => repo.runGit("rev-parse", "HEAD").trim();
+		return { theirs, ours, lib, put, backend, lock, at };
+	};
+
+	test("[REQ-12] a locked folder that git is set up to merge in at each pull is moved on all the same, with no commit of its own", async () => {
+		const { theirs, ours, put, backend, lock, at } = await followed("lock-merges");
+		ours.runGit("config", "pull.ff", "false");
+		try {
+			put("three\n", "LIB-3: third");
+			expect(await backend.api.gitRemote("pull", { locked: true }, ours.root)).toMatchObject({ ok: true, message: "Pulled 1 commit from origin/main." });
+			expect(at(ours)).toBe(at(theirs));
+			// Open for writing, it is as git is set up here.
+			await lock(false);
+			put("four\n", "LIB-4: fourth");
+			expect((await backend.api.gitRemote("pull", {}, ours.root)).ok).toBe(true);
+			expect(ours.runGit("rev-list", "--parents", "-1", "HEAD").trim().split(" ").slice(2)).toEqual([at(theirs)]);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-12][ERR-06] changes in the way of a pull or a switch in a locked folder are left there, and it is said to unlock it first", async () => {
+		const { theirs, ours, lib, put, backend, lock, at } = await followed("lock-changed");
+		const first = theirs.runGit("rev-parse", "v1").trim();
+		ours.runGit("branch", "old", first);
+		const was = at(ours);
+		put("three\n", "LIB-3: third");
+		writeFileSync(lib, "two\nmine\n");
+		const { api } = backend;
+		const steps = (locked: boolean) => [
+			() => api.gitRemote("pull", locked ? { locked } : {}, ours.root),
+			() => api.gitCheckoutAt("refs/tags/v1", ours.root, locked),
+			() => api.gitCheckout("old", ours.root, undefined, locked),
+		];
+		const said = async (locked: boolean) => {
+			const words: string[] = [];
+			for (const step of steps(locked)) {
+				const { ok, message } = await step();
+				expect([ok, readFileSync(lib, "utf8"), at(ours), ours.runGit("branch", "--show-current").trim()]).toEqual([false, "two\nmine\n", was, "main"]);
+				words.push(message);
+			}
+			return words;
+		};
+		try {
+			const [pull, ...switches] = await said(true);
+			expect(pull).toBe("Could not pull. Lib.ssl has changes that are not committed. Unlock the folder first, commit or stash them, then pull again.");
+			expect(switches).toEqual(Array(2).fill("Could not switch. Lib.ssl has changes that are not committed. Unlock the folder first, commit or stash them, then switch again."));
+			// What git says of anything else stays as it is, also where the folder is locked.
+			expect((await api.gitCheckout("none", ours.root, undefined, true)).message).toBe('Local branch "none" was not found.');
+			await lock(false);
+			const [open, ...others] = await said(false);
+			expect(open).toBe("Could not pull. Lib.ssl has changes that are not committed. Commit or stash them, then pull again.");
+			expect(others).toEqual(Array(2).fill("Could not switch. Lib.ssl has changes that are not committed. Commit or stash them, then switch again."));
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-31][REQ-32] a commit whose subject reads like git's own words does not change what is said of a conflict", async () => {
+		const { ours, lib, backend, lock } = await followed("lock-subject");
+		const { api } = backend;
+		const commit = (text: string, message: string) => (writeFileSync(lib, text), ours.runGit("commit", "-qam", message), ours.runGit("rev-parse", "HEAD").trim());
+		try {
+			await lock(false);
+			ours.runGit("switch", "-qc", "side");
+			const subject = "Rain data would be overwritten by an import";
+			const theirs = commit("side\n", subject);
+			ours.runGit("switch", "-q", "main");
+			const mine = commit("mine\n", subject);
+			const [picked, undone] = [await api.gitCherryPick(theirs, ours.root), (ours.runGit("cherry-pick", "--abort"), commit("later\n", "Later"), await api.gitRevert(mine, ours.root))];
+			expect([picked, undone].map(({ ok, conflict, message }) => [ok, conflict, message.replace(/^(What )?[0-9a-f]{7,} /, "$1")])).toEqual([
+				[false, true, `"${subject}" is not yet brought over to main: Lib.ssl is in conflict. Settle it, then commit.`],
+				[false, true, `What "${subject}" did is not yet taken back: Lib.ssl is in conflict. Settle it, then commit.`],
+			]);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	/** Files as they are in a folder, without a commit. */
+	const have = (at: { root: string }, more: Record<string, string>) => {
+		for (const [name, text] of Object.entries(more)) mkdirSync(dirname(join(at.root, name)), { recursive: true }), writeFileSync(join(at.root, name), text);
+	};
+
+	test("[REQ-12][ERR-06] each file in the way of a pull or a switch is named, one that is not in git yet as that", async () => {
+		const { theirs, ours, put, backend, lock } = await followed("lock-named");
+		const { api } = backend;
+		// The next version has two more scripts, one of them in a folder, and the one after it another two.
+		have(theirs, { "Rain.ssl": "one\n", "Wells/Depth.ssl": "one\n" });
+		put("three\n", "LIB-3: third");
+		theirs.runGit("tag", "v3");
+		have(theirs, { "Rain.ssl": "two\n", "Wells/Depth.ssl": "two\n", "Snow Depth.ssl": "one\n", "Ice.ssl": "one\n" });
+		put("four\n", "LIB-4: fourth");
+		theirs.runGit("tag", "v4");
+		ours.runGit("fetch", "-q", "--tags", "origin");
+		ours.runGit("merge", "-q", "--ff-only", "v3");
+		const switched = async () => (await api.gitCheckoutAt("refs/tags/v4", ours.root, true)).message;
+		const pulled = async (locked = true) => (await api.gitRemote("pull", locked ? { locked } : {}, ours.root)).message;
+		try {
+			const [first, wells] = [{ "Rain.ssl": "mine\n" }, { "Wells/Depth.ssl": "mine\n" }];
+			have(ours, { ...first, ...wells });
+			expect([await switched(), await pulled()]).toEqual(["switch", "pull"].map((step) => `Could not ${step}. Rain.ssl and Wells/Depth.ssl have changes that are not committed. Unlock the folder first, commit or stash them, then ${step} again.`));
+			// One that is new here, beside a changed one, and then by itself.
+			have(ours, { "Snow Depth.ssl": "mine\n" });
+			ours.runGit("checkout", "-q", "--", "Wells");
+			expect([await switched(), await pulled()]).toEqual(["switch", "pull"].map((step) => `Could not ${step}. Rain.ssl has changes that are not committed, and Snow Depth.ssl is here already and not in git. Unlock the folder first, commit or stash the changes, move away what is not in git, then ${step} again.`));
+			ours.runGit("checkout", "-q", "--", ".");
+			expect([await switched(), await pulled()]).toEqual(["switch", "pull"].map((step) => `Could not ${step}. Snow Depth.ssl is here already and not in git. Unlock the folder first, move it away, then ${step} again.`));
+			await lock(false);
+			have(ours, { "Ice.ssl": "mine\n" });
+			expect(await pulled(false)).toBe("Could not pull. Ice.ssl and Snow Depth.ssl are here already and not in git. Move them away, then pull again.");
+			have(ours, first);
+			expect(["Rain.ssl", "Snow Depth.ssl", "Lib.ssl"].map((name) => readFileSync(join(ours.root, name), "utf8"))).toEqual(["mine\n", "mine\n", "three\n"]);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-12][ERR-06] a pull that git refuses for any change, without a name, says that there are changes", async () => {
+		const { theirs, ours, put, backend, lock } = await followed("any-change");
+		const pulled = async () => (await backend.api.gitRemote("pull", {}, ours.root)).message;
+		const refused = "Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.";
+		await lock(false);
+		have(theirs, { "Rain.ssl": "two\n" });
+		put("three\n", "LIB-3: third");
+		// In git here, and not what the pull brings.
+		have(ours, { "Depth.ssl": "one\n" });
+		ours.runGit("add", "-A");
+		ours.runGit("commit", "-q", "-m", "LIB-4: ours");
+		try {
+			// Set to put its own commits after theirs, git refuses for any change, and names none.
+			ours.runGit("config", "pull.rebase", "true");
+			have(ours, { "Depth.ssl": "mine\n" });
+			expect(await pulled()).toBe(refused);
+			ours.runGit("add", "Depth.ssl");
+			expect(await pulled()).toBe(refused);
+			// A pull that would make a merge commit stops at anything that is staged.
+			ours.runGit("config", "pull.rebase", "false");
+			expect(await pulled()).toBe(refused);
+			expect([readFileSync(join(ours.root, "Depth.ssl"), "utf8"), existsSync(join(ours.root, "Rain.ssl"))]).toEqual(["mine\n", false]);
+			ours.runGit("commit", "-q", "-m", "LIB-5: ours");
+			expect(await pulled()).toBe("Pulled 1 commit from origin/main.");
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-12][ERR-06] of more files in the way of a pull than git has room to name, it is not said how many", async () => {
+		const { theirs, ours, put, backend, lock } = await followed("many-named");
+		await lock(false);
+		const pages = Object.fromEntries(Array.from({ length: 150 }, (_, n) => [`Pages/A page of the handbook ${n + 100}.md`, "theirs\n"]));
+		have(theirs, pages);
+		put("three\n", "LIB-3: pages");
+		have(ours, pages);
+		try {
+			expect((await backend.api.gitRemote("pull", {}, ours.root)).message).toBe("Could not pull. Pages/A page of the handbook 100.md, Pages/A page of the handbook 101.md and many more files are here already and not in git. Move them away, then pull again.");
 		} finally {
 			backend.dispose();
 		}
@@ -1623,8 +1843,8 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 
 		// 2. Deterministic timeout during repository() (C3-P2-2): a git that answers late guarantees rev-parse times out & does NOT cache null
 		{
-			// Windows takes 60 ms to start git, and longer beside other tests.
-			const brief = windows ? 2500 : 40;
+			// Windows takes 60 ms to start git, and any machine longer beside other tests: the second half has to be in time.
+			const brief = windows ? 2500 : 600;
 			const gTimeout = new Git(root, brief);
 			const atSpeed = slowGit(brief * 6, () => true, true);
 			try {

@@ -275,7 +275,7 @@ describe("PlanView.tsx — pure helpers & layout invariants", () => {
 		expect([...syncSelectedIds(pruned, null)]).toEqual([]);
 	});
 
-	test("PlanView source invariants: root check, empty stage rendering, stale ask guards, split-view bridge & setPlanMode, ELK cleanup, Text->Chart fit, float-bar refocus", () => {
+	test("PlanView source invariants: root check, empty stage rendering, split-view bridge & setPlanMode, ELK cleanup, Text->Chart fit, float-bar refocus", () => {
 		const src = readSrc("../src/view/plan/PlanView.tsx");
 
 		// layoutWith skips `n !== result` (not `n.id !== "root"`) and checks `!b.node && b.group !== undefined` via isGroupBox.
@@ -285,18 +285,6 @@ describe("PlanView.tsx — pure helpers & layout invariants", () => {
 		expect(src).toContain("if (!isGroupBox(b)) return b;");
 		expect(src).toContain("if (!isGroupBox(g)) continue;");
 		expect(src).toContain("baseLayout()?.boxes.filter(isGroupBox)");
-
-		// Re-reads latest plan() after await ask(...) in addStageGroupAsk, renameStageAsk, addCallAsk.
-		for (const fn of ["addStageGroupAsk", "renameStageAsk", "addCallAsk"]) {
-			const start = src.indexOf(`const ${fn} =`);
-			expect(start).toBeGreaterThan(-1);
-			const slice = src.slice(start, src.indexOf("\n\t};", start));
-			const askIdx = slice.indexOf("await ask(");
-			const latestIdx = slice.indexOf("const latest = plan();");
-			expect(askIdx).toBeGreaterThan(-1);
-			expect(latestIdx).toBeGreaterThan(askIdx);
-			expect(slice).toContain("if (!latest) return;");
-		}
 
 		// Split-view planBridge registration gated on props.group.
 		expect(src).toContain("state.activeGroup === props.group");

@@ -31,6 +31,18 @@ export function keyOf(word: string, known?: ReadonlySet<string>): string {
 	return /^[A-Z][A-Z0-9_]*-\d[A-Za-z0-9.-]*$/.test(bare) && /[A-Za-z0-9]$/.test(bare) ? bare : "";
 }
 
+/**
+ * Whether a key is of a ticket from before those that are kept here: its number comes before that of every one of its
+ * kind. A project that took over a tracker's last twenty tickets names the older ones all over, and lacks none of them.
+ */
+export function fromBefore(key: string, kept: readonly string[]): boolean {
+	const parts = (one: string) => /^(.*?)(\d+)$/.exec(one.trim().toLowerCase());
+	const [, kind, number] = parts(key) ?? [];
+	if (number === undefined) return false;
+	const here = kept.flatMap((one) => (parts(one)?.[1] === kind ? [Number(parts(one)![2])] : []));
+	return here.length > 0 && here.every((other) => Number(number) < other);
+}
+
 /** The keys a cell names: one, or several apart by spaces, commas, semicolons or slashes. Words that are not keys are passed over. `known` is the project's tickets, in small letters. */
 export const keysIn = (cell: string, known?: ReadonlySet<string>) =>
 	cell

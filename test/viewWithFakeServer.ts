@@ -87,7 +87,9 @@ type FakeModel = {
 
 export const fakeModels = new Map<string, FakeModel>();
 
-const makeUri = (scheme: string, fsPath: string) => {
+const makeUri = (scheme: string, given: string) => {
+	// As Monaco has it: the letter of a drive is a small one.
+	const fsPath = scheme === "file" ? given.replace(/^[A-Z](?=:)/, (letter) => letter.toLowerCase()) : given;
 	const normalized = fsPath.replace(/\\/g, "/");
 	const raw = scheme === "file" ? `file://${normalized.startsWith("/") ? "" : "/"}${normalized}` : `${scheme}:${fsPath}`;
 	return { scheme, fsPath, path: normalized, toString: () => raw };
@@ -527,10 +529,16 @@ export function resetAll() {
 			return { ...file, encoding: "utf-8" };
 		}
 		if (method === "write") {
-			const file = { text: String(args[1]), mtime: (files.disk.get(path)?.mtime ?? 0) + 1 };
+			const was = files.disk.get(path);
+			const file = { text: String(args[1]), mtime: (was?.mtime ?? 0) + 1 };
 			files.disk.set(path, file);
 			files.written.push({ path, text: file.text });
-			return { mtime: file.mtime };
+			return { mtime: file.mtime, ...(was ? {} : { made: true }) };
+		}
+		if (method === "create") {
+			if (files.disk.has(path)) throw new Error(`already exists: ${path}`);
+			if (args[1] === "file") files.disk.set(path, { text: "", mtime: 1 });
+			return null;
 		}
 		if (method === "lspSend") {
 			const message = JSON.parse(String(args[0])) as Sent;

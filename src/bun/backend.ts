@@ -635,13 +635,13 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		throw new Error(`outside the workspace: ${repoRoot}`);
 	};
 	/** A step that changes which commit the folder stands on: not in a read-only folder, and the other windows hear of it. */
-	const changeBranches = async <R extends GitActionResult & { conflict?: boolean }>(repoRoot: string | undefined, what: string, step: (git: Git, guard: () => void) => Promise<R>): Promise<GitActionResult & Partial<R>> => {
+	const changeBranches = async <R extends GitActionResult & { conflict?: boolean }>(repoRoot: string | undefined, what: string, step: (git: Git, guard: () => void) => Promise<R>, locked = false): Promise<GitActionResult & Partial<R>> => {
 		if (disposed || !workspace || workspace.closed) return { ok: false, message: "No workspace open." } as GitActionResult & Partial<R>;
 		const { ws, folder, git } = await resolveRepoTarget(repoRoot);
-		const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
+		const blocker = locked ? undefined : await findReadOnlyBlockerForRepo(ws, git, folder);
 		if (blocker) return { ok: false, message: readOnlyRepoMessage(blocker, what) } as GitActionResult & Partial<R>;
 		try {
-			const res = await step(git, () => assertRepoMutableSync(ws, git, folder, what));
+			const res = await step(git, () => (locked ? assertRepoOpenSync(ws, folder) : assertRepoMutableSync(ws, git, folder, what)));
 			if (res.ok || res.conflict) emitPeerGitChanged(ws, { repoRoot: folder.path, diskChanged: true });
 			return res;
 		} catch (e: any) {
@@ -746,11 +746,14 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		targetFolder: ManagedWorkspaceFolder,
 		action: string,
 	): void => {
+		assertRepoOpenSync(ws, targetFolder);
+		const blocker = findReadOnlyBlockerForRepoSync(ws, targetGit, targetFolder);
+		if (blocker) throw new GitMutationGuardError(readOnlyRepoMessage(blocker, action));
+	};
+	const assertRepoOpenSync = (ws: WorkspaceCollection, targetFolder: ManagedWorkspaceFolder): void => {
 		if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(targetFolder.path)) {
 			throw new GitMutationGuardError("Workspace closed or changed.");
 		}
-		const blocker = findReadOnlyBlockerForRepoSync(ws, targetGit, targetFolder);
-		if (blocker) throw new GitMutationGuardError(readOnlyRepoMessage(blocker, action));
 	};
 	const readOnlyRepoMessage = (blocker: ManagedWorkspaceFolder, action: string) =>
 		`"${blocker.name}" is marked read-only. Unlock the folder to ${action}.`;
@@ -1840,8 +1843,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.branches();
 		},
-		gitCheckout: (branch, repoRoot, remote) => changeBranches(repoRoot, "switch Git branches", (git, guard) => git.checkout(branch, guard, remote)),
-		gitCheckoutAt: (place, repoRoot) => changeBranches(repoRoot, "switch to a Git commit", (git, guard) => git.checkoutAt(place, guard)),
+		gitCheckout: (branch, repoRoot, remote, locked) => changeBranches(repoRoot, "switch Git branches", (git, guard) => git.checkout(branch, guard, remote, locked), locked),
+		gitCheckoutAt: (place, repoRoot, locked) => changeBranches(repoRoot, "switch to a Git commit", (git, guard) => git.checkoutAt(place, guard, locked), locked),
 		gitCreateBranch: (branch, repoRoot, from) => changeBranches(repoRoot, "make a Git branch", (git, guard) => git.createBranch(branch, guard, from)),
 		gitMerge: (branch, repoRoot, how) => changeBranches(repoRoot, "merge a Git branch", (git, guard) => git.merge(branch, guard, how)),
 		gitCommitMessage: async (sha, repoRoot) => (await resolveRepoTarget(repoRoot)).git.messageOf(sha),
@@ -1889,9 +1892,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			if (disposed || !workspace || workspace.closed) return { ok: false, message: "No workspace open." };
 			const what = step === "fetch" ? "fetch" : step === "pull" ? "pull changes" : "push commits";
 			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
-			const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
+			// What is asked of the remote changes no file, and what others have made may come in where that was said (ADR 0117).
+			const through = step === "fetch" || (step === "pull" && options?.locked === true);
+			const blocker = through ? undefined : await findReadOnlyBlockerForRepo(ws, git, folder);
 			if (blocker) return { ok: false, message: readOnlyRepoMessage(blocker, what) };
-			const guard = () => assertRepoMutableSync(ws, git, folder, what);
+			const guard = () => (through ? assertRepoOpenSync(ws, folder) : assertRepoMutableSync(ws, git, folder, what));
 			try {
 				const res = step === "fetch" ? await git.fetch(guard) : step === "pull" ? await git.pull(options, guard) : await git.push(options, guard);
 				// A pull that stopped at a conflict has changed the files too.

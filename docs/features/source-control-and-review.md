@@ -288,6 +288,27 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | On no branch | Called a branch | Source control and the status bar say “On no branch”, with “Create branch…” (`REQ-34`). |
 | `2026-12-27` | Unstage all | Under the pointer | It is a command as well, and is about the repository with staged files (`REQ-04`). |
 | `2026-12-27` | Latest stash | In a list of steps | “Git: Pop Latest Stash” brings it back at once, from the repository that has one (`REQ-09`). |
+| `2026-12-28` | Locked folder | No fetch, no pull | Fetch works; pull and switch ask first, and only move it on (`REQ-12`, ADR 0117). |
+| `2026-12-28` | Several repositories | First, or in front | The one chosen in the panel stands first, and what is said begins with its name (`REQ-12`). |
+| `2026-12-28` | Answers of git | Named for some steps | Merge, tags, stashes, revert and the others say the repository, too (`REQ-12`). |
+| `2026-12-28` | Stage and commit? | Names some files | The question also names the changed files that stay out (`REQ-08`). |
+| `2026-12-28` | Locked folder, graph | No Fetch, no switch | Fetch stands at its head, and an older commit's menu switches to it (`REQ-12`, ADR 0117). |
+| `2026-12-28` | Changes in the way | Commit or stash them | A locked folder says which files, and to unlock it first (`ERR-06`, ADR 0117). |
+| `2026-12-28` | Files in the way | Told four ways | Switch, pull, merge, cherry-pick, revert and stash name them, with their folders (`ERR-06`). |
+| `2026-12-28` | Very many in the way | A wrong number | Git names only some of them, so it says "and many more files" (`ERR-06`). |
+| `2026-12-28` | Unsaved, but locked | Saving was offered | It says that the text cannot be saved there and stays in the editor (`REQ-12`). |
+| `2026-12-28` | A stash half back | Told as not back | Its new files are here by then: they are named, and the next pop is whole and ends the stash (`REQ-09`). |
+| `2026-12-28` | Rebase stops halfway | Pull again, it said | It says how to go on in the terminal, or how to go back (`REQ-21`). |
+| `2026-12-28` | No commit here yet | Commit them first | A merge or a pull names the file in its way; the first commits can be pulled (`REQ-21`). |
+| `2026-12-28` | Above the folder | Commit it, it said | It says that such a file is not in this folder, and to open the repository (`ERR-06`). |
+| `2026-12-28` | Folder of hundreds | A name made up | Git names the file in its way once for each of them, and cuts the last (`ERR-06`). |
+| `2026-12-28` | Commit's subject | Read as git's words | A conflict is told as one, also where the subject speaks of overwriting (`REQ-31`). |
+| `2026-12-28` | Old rebase | Pull named its end | A pull that is refused says nothing of a rebase that was left lying before it (`REQ-21`). |
+| `2026-12-28` | Pull, not committed | Could not pull | A merge that a hook did not let be committed is told as staged (`REQ-21`). |
+| `2026-12-28` | Put aside by git | Told as done | Changes that git put aside and that met others when they came back are told (`REQ-21`, `REQ-25`). |
+| `2026-12-28` | Empty clone | Nothing new, it said | A fetch says what is to be pulled, and the button offers it (`REQ-21`). |
+| `2026-12-28` | Staged, no commit | Commit it, it said | Unstage it and move it away: a commit of one's own would be a second history (`ERR-11`). |
+| `2026-12-28` | Stash, subfolder | New files not seen | Git tells which are back, also links and files with other line ends (`REQ-09`). |
 
 ## 6. Verification & Traceability
 

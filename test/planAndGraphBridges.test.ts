@@ -378,6 +378,9 @@ describe("Wave 1.5 — Plan docs, targets, refs, and lightweight drift validatio
 			"plan-unknown-ticket",
 		]);
 		expect(findings.find((f) => f.code === "plan-missing-doc")?.node).toBe("n2");
+		// A ticket from before the first that is kept here is not missing; one among them is.
+		const unknown = (key: string) => checkPlanDocs({ ...plan, ticket: key }, { tickets: [{ ticket: "DEMO-101" }, { ticket: "DEMO-104" }] }).some((f) => f.code === "plan-unknown-ticket");
+		expect(["DEMO-99", "demo-7", "DEMO-101", "DEMO-102", "DEMO-105", "OTHER-1"].map(unknown)).toEqual([false, false, false, true, true, true]);
 		expect(findings.find((f) => f.code === "plan-missing-doc")?.message).toContain("missing-q.md");
 		expect(findings.find((f) => f.code === "plan-missing-target")?.field).toBe("targets");
 		expect(findings.find((f) => f.code === "plan-missing-target")?.message).toContain("MissingTarget.ssl");
@@ -454,6 +457,14 @@ describe("Wave 1.5 — Plan docs, targets, refs, and lightweight drift validatio
 		expect(refMatchesWorkspace("DueDates.NoSuchDS", [], files, "/w")).toBe(false);
 	});
 
+	test("a file of code is known by its name also with .txt behind its ending, and a file that is no code is not", () => {
+		const there = (ref: string, file: string) => refMatchesWorkspace(ref, [], [`/w/${file}`], "/w");
+		for (const ending of [".ssl", ".srvscr", ".ds"])
+			for (const file of [`src/Rain.Days/DaySum${ending}`, `src/Rain.Days/DaySum${ending}.txt`]) expect([file, there("Rain.Days.DaySum", file), there(file, file), there("Rain.Days.Day", file)]).toEqual([file, true, true, false]);
+		expect(there("DaySum.ssl.txt", "src/Rain.Days/DaySum.ssl.txt")).toBe(true);
+		for (const file of ["src/Rain.Days/DaySum.txt", "src/Rain.Days/DaySum.sql.txt"]) expect([there("Rain.Days.DaySum", file), there(file, file)]).toEqual([false, false]);
+	});
+
 	test("stageRegionDrift and manualPlanDrift detect missing stage regions and unimplemented refs on manual plans", () => {
 		const plan: Plan = {
 			version: 1,
@@ -496,5 +507,48 @@ describe("Wave 1.5 — Plan docs, targets, refs, and lightweight drift validatio
 			["orphan", "n3"],
 			["missing-call", "n3"],
 		]);
+	});
+
+	test("on a chart drawn by hand the code behind a step is there when a procedure of that script, or that method, is called", () => {
+		const steps = [["s1", "Rain.Days.DaySum"], ["s2", "Rain.Days.Gauge.Read"], ["s3", "Rain.Levels.IsAbove"], ["s4", "src/Snow/Depth.ssl.txt"]];
+		const plan = { version: 1, title: "The melt of a day", targets: ["src/Snow/Melt.ssl"], groups: [], edges: [], nodes: steps.map(([id, ref]) => ({ id, kind: "step", text: `Step ${id}`, ref })) } as unknown as Plan;
+		const missed = (...targets: string[]) =>
+			manualPlanDrift(plan, new Map([["src/Snow/Melt.ssl", { name: "Snow.Melt", procedures: [{ name: "Report", line: 1 }], edges: targets.map((target) => ({ from: "Report", target, resolved: true })) }]]), undefined, ["src/Snow/Melt.ssl"]).map((d) => [d.kind, d.node]);
+		expect(missed("Rain.Days.DaySum.Of", "oGauge:Read", "Rain.Levels.IsAbove", "Snow.Depth.Mean")).toEqual([]);
+		// The name of another script that begins the same is another one.
+		expect(missed("Rain.Days.DaySums.Of", "oGauge:ReadAll", "Rain.Levels.IsAbove", "Snow.Depth")).toEqual([["missing-call", "s1"], ["missing-call", "s2"]]);
+	});
+
+	test("on a chart drawn by hand a step's code is in one of its scripts or called by it, and one of the same name elsewhere is not it", () => {
+		const targets = ["src/Snow/Melt.ssl", "src/Snow/Course.ssl.txt"];
+		/** The calls of the second script, each with the file and the procedure that the server says it goes to, if it has found it. */
+		const said = (ref: string, ...calls: [target: string, script?: string, procedure?: string][]) => {
+			const plan = { version: 1, title: "The melt of a day", targets, groups: [], edges: [], nodes: [{ id: "s0", kind: "start", text: "A day", ref: "Nowhere.At.All" }, { id: "s1", kind: "decision", text: "Above the mark?", ref }] } as unknown as Plan;
+			const reading = (name: string, procedures: string[], edges: typeof calls): Reading => ({ name, procedures: procedures.map((each, i) => ({ name: each, line: 1 + 9 * i })), edges: edges.map(([target, script, procedure]) => ({ from: procedures[0]!, target, resolved: Boolean(script), ...(script ? { to: { script, procedure } } : {}) })) });
+			return manualPlanDrift(plan, new Map([[targets[0]!, reading("Melt", ["Report", "Of"], [])], [targets[1]!, reading("Course", ["Depth"], calls)]]), undefined, targets).map((d) => d.message);
+		};
+		const missed = (ref: string) => [`The chart's "Above the mark?" references ${ref}, which is neither defined nor called in ${targets.join(", ")}.`];
+		for (const ref of ["Snow.Melt.Of", "of", "Snow.Course.Depth", "Snow.Melt", "Melt", "src/Snow/Course.ssl.txt", "src\\Snow\\Melt.ssl"]) expect([ref, said(ref)]).toEqual([ref, []]);
+		for (const ref of ["Rain.Days.DaySum.Of", "Snow.Course.Of", "Rain.Melt", "Rain/Melt.ssl", "Late"]) expect([ref, said(ref)]).toEqual([ref, missed(ref)]);
+		const daySum = "src/Rain.Days/DaySum.ssl";
+		expect(said("Rain.Days.DaySum.Of", ["Snow.Depth.Of", "src/Snow/Depth.ssl", "Of"], ["Rain.Days.DaySum", daySum])).toEqual(missed("Rain.Days.DaySum.Of"));
+		expect(said("Rain.Days.DaySum.Depth", ["Depth", targets[1]!, "Depth"])).toEqual(missed("Rain.Days.DaySum.Depth"));
+		expect(said("Rain.Days.DaySum.Of", ["Rain.Days.DaySum.Of", daySum, "Of"])).toEqual([]);
+		// A method is that of the class which the object is of, whatever the object is called.
+		expect(said("Rain.Gauge.Read", ["oGauge:Read", "src/Snow/Pillow.ssl", "Read"])).toEqual(missed("Rain.Gauge.Read"));
+		for (const ref of ["Rain.Gauge.Read", "Rain/Gauge", "Rain\\gauge.ssl"]) expect([ref, said(ref, ["oPillow:Read", "src/Rain/Gauge.ssl", "Read"])]).toEqual([ref, []]);
+		// The server finds a data source and a class by the last name alone, in each category that has one: the code says which it is.
+		const lists: [string, string][] = [["Wells.DayList", "src/Rain/DayList.ds"], ["Wells.DayList", "src/Wells/DayList.ds"], ["Snow.Gauge", "src/Rain/Gauge.ssl"], ["Snow.Gauge", "src/Snow/Gauge.ssl"]];
+		for (const ref of ["Wells.DayList", "src/Wells/DayList.ds", "Snow.Gauge"]) expect([ref, said(ref, ...lists)]).toEqual([ref, []]);
+		for (const ref of ["Rain.DayList", "src/Rain/DayList.ds", "Rain.Gauge"]) expect([ref, said(ref, ...lists)]).toEqual([ref, missed(ref)]);
+		// What is still to be written, and a method of an object that is handed in, are called though the server does not find them.
+		for (const ref of ["Wells.Levels.Mean", "Rain.Gauge.Read"]) expect([ref, said(ref, ["Wells.Levels.Mean"], ["oGauge:Read"])]).toEqual([ref, []]);
+		// A name that only ends with the word is another one.
+		expect(said("Mean", ["Rain.Days.DayMean", "src/Rain/Days.ssl", "DayMean"])).toEqual(missed("Mean"));
+	});
+	test("on a chart drawn by hand a step may be linked to a script that has no procedures", () => {
+		const targets = ["src/Rain.Days/DaySum.ssl"];
+		const said = (ref: string) => manualPlanDrift({ version: 1, title: "A day", targets, groups: [], edges: [], nodes: [{ id: "s1", kind: "step", text: "Add up the rain", ref }] } as unknown as Plan, new Map([[targets[0]!, { name: "DaySum", procedures: [], edges: [] }]]), undefined, targets).length;
+		expect(["src/Rain.Days/DaySum.ssl", "src\\Rain.Days\\daysum.ssl", "Rain.Days.DaySum", "DaySum", "Rain.Days.DayList", "Rain.Weeks.DaySum"].map(said)).toEqual([0, 0, 0, 0, 1, 1]);
 	});
 });

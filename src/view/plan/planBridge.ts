@@ -69,6 +69,8 @@ export type ActivePlanBridge = {
 	addEnd: () => void;
 	addBranch: () => void;
 	addCall: () => void;
+	/** Picks code of the project for the step: the selected one when `id` is left out. */
+	linkCode: (id?: string) => void;
 	addStageGroup: () => void;
 	toggleConnect: () => void;
 	toggleLayoutDir: () => void;
@@ -87,6 +89,13 @@ export { activePlanBridge, activePlanTab, planPaletteTabRequest, setActivePlanTa
 export function requestPlanPaletteTab(tab: "design" | "assistant") {
 	setActivePlanTab(tab);
 	setPlanPaletteTabRequest({ tab, seq: ++tabSeq });
+}
+
+/** The palette's command: code of the project for the step that is chosen in the chart in front. */
+export function linkStepToCode(): boolean {
+	const bridge = activePlanBridge();
+	bridge?.linkCode();
+	return Boolean(bridge);
 }
 
 /**

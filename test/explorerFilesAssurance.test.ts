@@ -638,6 +638,20 @@ describe("[REQ-04][REQ-05][REQ-06][CTR-04][CTR-05][STATE-10][ERR-03][ERR-04][ERR
 		ws.close();
 	});
 
+	test("a write says that it made the file only where none was", async () => {
+		const root = fresh("req04-made");
+		const backend = createBackend(makeHost(), root);
+		await backend.ready;
+		try {
+			const [file, empty] = [join(root, "Rain.ssl"), join(root, "Snow.ssl")];
+			writeFileSync(empty, "");
+			const made = async (path: string, text: string) => (await backend.api.write(path, text)).made;
+			expect([await made(file, ":RETURN 1;\n"), await made(file, ":RETURN 2;\n"), await made(empty, ":RETURN 1;\n")]).toEqual([true, undefined, undefined]);
+		} finally {
+			backend.dispose();
+		}
+	});
+
 	test("create, rename (incl. case-only), copy, and trash enforce root protection, self-move refusal, and no-overwrite", async () => {
 		const root = fresh("req04-06");
 		const host = makeHost();

@@ -478,6 +478,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		"navigator",
 		"Element",
 		"HTMLElement",
+		"HTMLInputElement",
 		"Node",
 	] as const;
 
@@ -688,6 +689,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 			get: () => ({ platform: currentPlatform, userAgent: currentPlatform }),
 		});
 		if (typeof (globalThis as any).HTMLElement === "undefined") (globalThis as any).HTMLElement = class {};
+		if (typeof (globalThis as any).HTMLInputElement === "undefined") (globalThis as any).HTMLInputElement = class {};
 		if (typeof (globalThis as any).Element === "undefined") (globalThis as any).Element = class {};
 		if (typeof (globalThis as any).Node === "undefined") (globalThis as any).Node = class {};
 	}
@@ -722,6 +724,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 	let stateMod: typeof import("../src/view/state");
 	let backendMod: typeof import("../src/view/backend");
 	let tableMod: typeof import("../src/view/editor/TableView");
+	let Modal: typeof import("../src/view/modal").Modal;
 	let forgetPlaces: typeof import("../src/view/editor/places").forgetPlaces;
 	let placesGoAlong: typeof import("../src/view/editor/places").placesGoAlong;
 	let fmtDialogMod: typeof import("../src/view/editor/CsvFormatDialog");
@@ -876,6 +879,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		liveBridgeMod = await import("../src/view/editor/liveBridge");
 		reviewMod = await import("../src/view/editor/Review");
 		tableMod = await import("../src/view/editor/TableView");
+		({ Modal } = await import("../src/view/modal"));
 		({ forgetPlaces, placesGoAlong } = await import("../src/view/editor/places"));
 		fmtDialogMod = await import("../src/view/editor/CsvFormatDialog");
 		chkDialogMod = await import("../src/view/editor/CsvCodeCheckDialog");
@@ -1642,6 +1646,93 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		// Rows that a filter hides between the marked ones are left alone, and nothing is asked: they were marked.
 		expect(await pasted("late", 3, 1, "done")).toEqual(["", "open,AB", "late,CD", "open,EF", "late,GH", "late,IJ"]);
 		expect(await pasted("a\nb", 1, 1, "done")).toEqual(["asked", "open,AB", "a,CD", "open,EF", "b,GH", "done,IJ"]);
+	});
+
+	test("[REQ-04] a table that is opened has its first cell at hand, and a press beside the cells chooses none", async () => {
+		const g = globalThis as any;
+		/** Its rows lie in a box of their own, which can be scrolled. */
+		const scroller = (node: any): any => (Array.isArray(node) ? node.map(scroller).find(Boolean) : [node?.props?.class].flat().includes("table-scroll") ? node : node?.props && !("each" in node.props) && typeof node.props.children !== "function" ? scroller(node.props.children) : undefined);
+		/** The first two rows after the table got the keyboard that way, and after a value was pasted. */
+		const pastedAfter = async (reach: (root: any, el: object) => unknown, scrollTop = 0, before: (root: any) => void = () => {}) => {
+			const [path, text] = [join("/ws", "opened.csv"), "id,state\n1,open\n2,done\n"];
+			const model = makeFakeModel(text, "csv");
+			stateMod.documents.set(stateMod.canonical(path), { path, model, mtime: 1, savedVersion: 1, binary: false } as any);
+			g.__sslCaptureJsx = true;
+			const { value: root, dispose } = trackRoot(() => tableMod.TableView({ path, group: 0 }) as any);
+			try {
+				scroller(root).props.ref({ scrollTop, scrollLeft: 0, clientHeight: 400, scrollTo() {}, getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 400 }) });
+				flush();
+				const el = {};
+				before(root);
+				flush();
+				await reach(root, el);
+				flush();
+				// Taken by a cell it is in the text in a while; with none chosen nobody takes it.
+				let taken = false;
+				root.props.onPaste({ target: null, clipboardData: { getData: () => "X" }, preventDefault: () => (taken = true) });
+				if (taken) await until(() => model.getValue() !== text);
+				return model.getValue().split("\n").slice(1, 3);
+			} finally {
+				delete g.__sslCaptureJsx;
+				dispose();
+				forgetPlaces(path);
+			}
+		};
+		const focused = (root: any, el: object) => root.props.onFocus({ target: el, currentTarget: el });
+		const down = (root: any, el: object) => (flush(), root.props.onKeyDown({ key: "ArrowDown", target: el, currentTarget: el, preventDefault() {}, stopPropagation() {} }));
+		expect(await pastedAfter(focused)).toEqual(["X,open", "2,done"]);
+		// The first arrow goes on from there.
+		expect(await pastedAfter((root, el) => (focused(root, el), down(root, el)))).toEqual(["1,open", "X,done"]);
+		/** The table hears of these, one after another: an event that it does not listen to goes by. What a hand does next comes in its own time ("then"), after all that the browser does in one go. */
+		const hears = async (root: any, el: object, ...events: string[]) => {
+			for (const event of events) {
+				event === "then" ? await new Promise((go) => setTimeout(go)) : event === "focus" ? focused(root, el) : root.props[`on${event}`]?.({ target: el, currentTarget: el });
+				// Between two of its events a browser does what was put off until just after the first.
+				await Promise.resolve();
+			}
+		};
+		// In the order of a browser: the focus comes while the mouse is still down, and after a finger has left again.
+		const [mouse, finger] = [["PointerDown", "MouseDown", "focus"], ["PointerDown", "then", "PointerUp", "MouseDown", "focus", "MouseUp"]];
+		// Pressed beside the cells, or a cell or a box in the table has the keyboard: none is chosen by that.
+		expect(await pastedAfter((root, el) => hears(root, el, ...mouse))).toEqual(["1,open", "2,done"]);
+		expect(await pastedAfter((root, el) => hears(root, el, ...finger))).toEqual(["1,open", "2,done"]);
+		expect(await pastedAfter((root) => root.props.onFocus({ target: {}, currentTarget: {} }))).toEqual(["1,open", "2,done"]);
+		// That press is over: gone away from and come back to, the table has its first cell at hand. So it is after a press on a
+		// button in it, which has the focus then, and which the table hears no end of where it is let go outside.
+		for (const press of [[...mouse, "then", "PointerUp", "MouseUp"], finger, ["PointerDown", "MouseDown", "then", "PointerUp", "MouseUp"], ["PointerDown", "MouseDown"]])
+			expect(await pastedAfter((root, el) => hears(root, el, ...press, "then", "focus"))).toEqual(["X,open", "2,done"]);
+		// The first cell is the first that is seen: of the rows that a filter leaves, and of the columns as they were moved.
+		const seen = (node: any, is: (node: any) => boolean): any => {
+			if (Array.isArray(node)) return node.reduce((found, one) => found ?? seen(one, is), undefined);
+			const props = node?.props;
+			if (!props || is(node)) return props && node;
+			const { children, each, keyed, when } = props;
+			if ("each" in props) return seen((each ?? []).map((item: unknown, at: number) => (keyed === false ? children(() => item, at) : children(item, () => at))), is);
+			if ("when" in props && !when) return undefined;
+			return seen(typeof children === "function" ? children(keyed ? when : () => when) : children, is);
+		};
+		const filter = (root: any) => seen(root, (node) => node.props.placeholder === "Filter rows").props.onInput("done");
+		/** Alt+Left on the head of the second column puts it first; the file has it second as before. */
+		const moveFirst = (root: any) => {
+			const head = seen(root, (node) => node.type === "th" && node.props["data-col"] === 1);
+			seen(head, (node) => node.props.class === "table-th-sort").props.onKeyDown({ key: "ArrowLeft", altKey: true, preventDefault() {} });
+		};
+		expect(await pastedAfter(focused, 0, filter)).toEqual(["1,open", "X,done"]);
+		// Rows that were scrolled to stay where they are, and what is behind a dialog is not gone to.
+		expect(await pastedAfter(focused, 240)).toEqual(["1,open", "2,done"]);
+		expect(
+			await pastedAfter((root, el) => {
+				const dialog = trackRoot(() => Modal({ class: "dialog", label: "Stations", onClose: () => {}, children: null as any }));
+				flush();
+				focused(root, el);
+				dialog.dispose();
+				flush();
+			}),
+		).toEqual(["1,open", "2,done"]);
+		// What was chosen stays: coming back to the table does not lead to its top.
+		expect(await pastedAfter((root, el) => (focused(root, el), down(root, el), focused(root, el)))).toEqual(["1,open", "X,done"]);
+		// The order of the columns is kept for the file, so this comes last.
+		expect(await pastedAfter(focused, 0, moveFirst)).toEqual(["1,X", "2,done"]);
 	});
 
 	test("[REQ-01] blanks in a cell are seen: several keep their width, and the ones at an end of a value are dots and no text", () => {
