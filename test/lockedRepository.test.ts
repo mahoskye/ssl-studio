@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { createRoot, flush, snapshot, untrack } from "solid-js";
 import { connectTestRpc, dialogs, dirty, disconnectTestRpc, files, first, openFile, resetAll, setState, state, textOf, typeInto, until } from "./viewWithFakeServer";
 
-const { gitCheckoutAtForRepo, gitRemoteForRepo, gitSwitchBranchForRepo } = await import("../src/view/commands");
+const { gitAbortMergeForRepo, gitCheckoutAtForRepo, gitCherryPickForRepo, gitCreateBranchForRepo, gitCreateTagForRepo, gitDeleteTagForRepo, gitMergeBranchForRepo, gitPushTagForRepo, gitRemoteForRepo, gitRevertForRepo, gitStashChoose, gitStashFiles, gitStashForRepo, gitSwitchBranchForRepo } = await import("../src/view/commands");
 const { refreshGit } = await import("../src/view/git");
 const { GitPanel, gitPanelStateForTest } = await import("../src/view/panels/Git");
 const { RowMenu } = await import("../src/view/panels/RowMenu");
@@ -323,6 +323,58 @@ describe("a repository in a locked folder", () => {
 		await gitRemoteForRepo("push");
 		expect(done).toEqual([["gitRemote", "push", {}, "/wells"]]);
 	});
+});
+
+test("[REQ-12] with several repositories open each command of git says which one its answer is of, and with one it does not", async () => {
+	const before = first.answers;
+	let ok = true;
+	first.answers = (method, args) => {
+		if (method === "gitTags") return [{ name: "v1", time: 1, sha: "aaaaaaa" }];
+		if (method === "gitRemotes") return ["origin"];
+		if (method === "gitCommitsToPick") return [commit("a", "First gauge")];
+		if (method === "gitStash" && args[0] === "list") return { ok: true, entries: [entry] };
+		if (/^git(CreateTag|DeleteTag|PushTag|CherryPick|Revert|CreateBranch|Merge|MergeAbort|Stash|Remote|Checkout|CheckoutAt)$/.test(method)) return done.push([method]), { ok, message: "Done." };
+		return before(method, args);
+	};
+	const entry = { ref: "stash@{0}", message: "On main: Snow", id: "c".repeat(40), time: 1 } as any;
+	/** Takes the row of that name in a list, and with none said its first. */
+	const pick = (row?: string) => (dialogs.quickPick = ({ items }) => items.find((item) => !row || item.label === row)!.value);
+	dialogs.ask = () => "Snow";
+	dialogs.choose = (_question, options = []) => options[0] ?? null;
+	const steps: [string, (root: string) => Promise<unknown>, string?][] = [
+		["gitCreateTag", (root) => gitCreateTagForRepo(root)],
+		["gitDeleteTag", (root) => gitDeleteTagForRepo(root)],
+		["gitPushTag", (root) => gitPushTagForRepo(root)],
+		["gitCherryPick", (root) => gitCherryPickForRepo(root)],
+		["gitRevert", (root) => gitRevertForRepo(root)],
+		["gitCreateBranch", (root) => gitCreateBranchForRepo(root)],
+		["gitCheckout", (root) => gitSwitchBranchForRepo(root), "side"],
+		["gitCheckoutAt", (root) => gitCheckoutAtForRepo(root)],
+		["gitMerge", (root) => gitMergeBranchForRepo(root)],
+		["gitMergeAbort", (root) => gitAbortMergeForRepo(root)],
+		["gitStash", (root) => gitStashFiles([`${root}/Snow.ssl`], root)],
+		["gitStash", (root) => gitStashForRepo(root), "Stash changes…"],
+		["gitStash", (root) => gitStashChoose(entry, root, false), "Pop"],
+		["gitStash", (root) => gitStashChoose(entry, root, false), "Drop…"],
+		["gitRemote", (root) => gitRemoteForRepo("fetch", root)],
+	];
+	const changed = { files: [{ path: "/rain/Snow.ssl", rel: "Snow.ssl", staged: null, unstaged: "modified" }] };
+	for (const [others, says] of [[[], "Done."], [[repo("ours", false)], "rain: Done."]] as const) {
+		await open(...others, repo("rain", false, changed));
+		for (const good of [true, false]) {
+			ok = good;
+			for (const [method, step, row] of steps) {
+				done.length = 0;
+				setState((s) => void ((s.notices = []), (s.mentioned = "")));
+				flush();
+				pick(row);
+				await step("/rain");
+				flush();
+				const { mentioned, notices } = snapshot(state);
+				expect([method, row, good, done[0]?.[0], [...notices.map((one) => one.text), mentioned].filter(Boolean)]).toEqual([method, row, good, method, [says]]);
+			}
+		}
+	}
 });
 
 test("[REQ-12] the repository that was chosen in the panel stands first where one is asked for, whichever file is in front", async () => {
