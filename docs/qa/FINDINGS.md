@@ -89,6 +89,11 @@ None open.
   a tab copied by hand is one: of a file that is unsaved in both, the text of the tab that was
   typed in last is there after a restart.
   *Seen by: app, 2026-12-27.*
+- **On a Mac, Cmd+G asks for a line.** Sublime Text and VS Code find the next match with it
+  there and ask for a line with Ctrl+G. The window's keys are written once for every
+  system, with Ctrl where a Mac holds Cmd, and Ctrl with a letter is left to the Mac's
+  own cursor keys. F3 finds the next match.
+  *Seen by: test in the app that says it is a Mac, 2026-12-28.*
 - **The names of procedures push search results down.** They come a quarter of a second
   after the results, one row above the lines of each, and move what is below them by 36
   pixels. Somebody who clicks in that moment folds the file above the one that was meant.
