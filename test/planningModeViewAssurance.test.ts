@@ -2307,6 +2307,9 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		const g = globalThis as any;
 		const path = canonical(planPath);
 		forgetPlaces();
+		/** Where the zoom buttons lie over the chart; null when nothing says so. */
+		let buttons: { x: number; y: number; width: number; height: number } | null = null;
+		const buttonsAt = (place: typeof buttons) => void (buttons = place);
 		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step; what is given a function is what the last step is made of), leaves the tab. Says where the chart stood then. */
 		const shown = async (size: { width: number; height: number }, ...keys: (string | ((part: (is: (props: any) => boolean) => any) => void))[]) => {
 			let page: any;
@@ -2328,6 +2331,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				const heard: Record<string, () => void> = {};
 				const el = { getBoundingClientRect: () => ({ left: 0, top: 0, ...size }), focus() {}, closest: () => null, addEventListener: (type: string, told: () => void) => (heard[type] = told) };
 				canvas.ref(el);
+				if (buttons) part((props) => props["aria-label"] === "Canvas controls").ref({ getBoundingClientRect: () => ({ left: buttons!.x, top: buttons!.y, width: buttons!.width, height: buttons!.height }) });
 				const at = () => part((props) => Boolean(props.when) && /^translate\(.*scale/.test(props.children?.props?.transform ?? ""))?.children.props.transform as string | undefined;
 				for (let tries = 0; tries < 200 && !at(); tries++) (await new Promise((next) => setTimeout(next, 5)), flush());
 				await new Promise((next) => setTimeout(next, 5));
@@ -2361,8 +2365,31 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 			else delete g.requestAnimationFrame;
 			forgetPlaces();
 		};
-		return { path, shown, done };
+		return { path, shown, done, buttonsAt };
 	};
+
+	test("[REQ-07] a chosen step is not left under the zoom buttons that lie over the chart", async () => {
+		const { path, shown, done, buttonsAt } = drawnChart();
+		const window = { width: 720, height: 420 };
+		// The first step is chosen, and the chart is as far in that it stands clear of the window's edge.
+		setState((s) => void (s.cursor = { ...s.cursor, line: 1 + documents.get(path)!.model.getValue().split("\n").findIndex((line) => line.includes("Receive sample")) }));
+		flush();
+		const y = (at: string) => Number(/translate\([-\d.]+[ ,]+([-\d.]+)/.exec(at)![1]);
+		try {
+			const free = await shown(window, "0");
+			forgetPlaces();
+			// Far from it they change nothing.
+			buttonsAt({ x: 700, y: 400, width: 20, height: 20 });
+			expect(await shown(window, "0", "ArrowDown", "ArrowUp")).toBe(free);
+			forgetPlaces();
+			// Along the whole lower half, where the step would be under them: it is moved up, out from under.
+			buttonsAt({ x: 0, y: y(free) + 40, width: 720, height: 60 });
+			const moved = await shown(window, "0", "ArrowDown", "ArrowUp");
+			expect(moved).not.toBe(free);
+		} finally {
+			done();
+		}
+	});
 
 	test("[REQ-07] a chart shows the part that was looked at when one comes back to its tab, and is fitted again the way it was", async () => {
 		const { path, shown, done } = drawnChart();
@@ -2420,6 +2447,58 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 			// Several: all of them are chosen again, so a second Delete takes the same ones.
 			await shown(wide, "ctrl+a", "Delete", () => expect(plan().nodes).toEqual([]), "ctrl+z", () => expect(plan().nodes).toHaveLength(ids.length), "Delete", () => expect(plan().nodes).toEqual([]), "ctrl+z");
 			expect(plan().nodes.map((n: any) => n.id)).toEqual(ids);
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-24] the paper beside a plan is read once, and compared with the chart as it changes", async () => {
+		const { createSpecState } = await import("../src/view/plan/run");
+		const { planHash } = await import("../src/view/plan/assist");
+		const { planPath, planDocPath } = setupPlanWorkspace();
+		const model = documents.get(canonical(planPath))!.model;
+		const written = model.getValue();
+		diskFiles.set(planDocPath, `# Paper\n\n<!-- plan ${planHash(JSON.parse(written))} -->\n`);
+		const [text, setText] = createSignal(written);
+		const type = (now: string) => (model.setValue(now), setText(now), flush());
+		const [state, dispose] = createRoot((d) => [createSpecState(() => planPath, text), d] as const);
+		try {
+			await new Promise((next) => setTimeout(next, 5));
+			flush();
+			expect(state()).toBe("current");
+			const reads = readCalls.filter((path) => path === planDocPath).length;
+			for (const words of ["Read", "Read the", "Read the level"]) type(written.replace("Receive sample", words));
+			await new Promise((next) => setTimeout(next, 5));
+			flush();
+			expect(state()).toBe("stale");
+			type(written);
+			expect(state()).toBe("current");
+			expect(readCalls.filter((path) => path === planDocPath)).toHaveLength(reads);
+		} finally {
+			dispose();
+			flush();
+		}
+	});
+
+	test("[REQ-04] Enter on a chosen way out puts a step on it, and opens no other", async () => {
+		const { path, shown, done } = drawnChart();
+		const plan = () => JSON.parse(documents.get(path)!.model.getValue());
+		const drawn = plan();
+		const question = { ...drawn, nodes: drawn.nodes.map((n: any) => (n.id === "n2" ? { ...n, kind: "decision" } : n)), edges: drawn.edges.map((e: any) => (e.from === "n2" ? { ...e, label: "Yes" } : e)) };
+		documents.get(path)!.model.setValue(JSON.stringify(question, null, 2));
+		const before = plan();
+		const way = before.edges.find((e: any) => e.from === "n2");
+		setState((s) => void (s.cursor = { ...s.cursor, line: 1 + documents.get(path)!.model.getValue().split("\n").findIndex((line: string) => line.includes('"id": "n2"')) }));
+		flush();
+		try {
+			await shown({ width: 1200, height: 800 }, "e", "Enter", () => {
+				const made = plan().nodes.find((n: any) => !before.nodes.some((old: any) => old.id === n.id));
+				expect(plan().nodes).toHaveLength(before.nodes.length + 1);
+				// Out of the step it goes as before, by the same label, and from the new one to where that way led.
+				expect(plan().edges.filter((e: any) => e.from === "n2")).toHaveLength(before.edges.filter((e: any) => e.from === "n2").length);
+				expect(plan().edges).toContainEqual({ ...way, to: made.id });
+				expect(plan().edges).toContainEqual({ from: made.id, to: way.to });
+			});
 		} finally {
 			done();
 		}
@@ -2688,7 +2767,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 
 		// 2. P3-1 + C3-4/C3-6: PlanAssistant tracks companionVersion(), workspaceKey() & reactive workspaceResetTick() and guards unmounted across async handlers
 		const assistantSrc = readSrc("src/view/plan/PlanAssistant.tsx");
-		expect(assistantSrc).toContain("() => [props.path, props.text, a().specVersion, companionVersion(), workspaceKey(), workspaceResetTick()] as const");
+		expect(assistantSrc).toContain("const spec = createSpecState(() => props.path, () => props.text);");
 		expect(assistantSrc).toContain("let unmounted = false;");
 		expect(assistantSrc).toContain("if (!unmounted && ans === DISCARD");
 		expect(assistantSrc).toContain("if (unmounted || !opts ||");

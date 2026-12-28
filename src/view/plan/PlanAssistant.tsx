@@ -4,7 +4,6 @@
 // text edits on the plan (ADR 0002).
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { createDraft } from "../draft";
-import { createAsyncQuery } from "../asyncQuery";
 import { Icon } from "../Icon";
 import { agent, currentModel, resume } from "../agent/store";
 import { Waited } from "../agent/Waited";
@@ -23,7 +22,7 @@ import { driftFor, openProcedure, openScript, resolvePlanScriptPath, workspaceRe
 import { TestCaseList, type TestCaseDraft } from "./PlanTests";
 import { updateAffectedTests, writeTests } from "./testScript";
 import { answerUnit, discardRun, loadRun, retryUnit, reviewBuild, reworkable, reworkByOpinion, runFile, scriptsToReview, startBuild, stopBuild } from "./buildRun";
-import { acceptAll, acceptSuggestion, answer, assistOf, createPlanDocTicker, declineSuggestion, dismissWarning, planAgentHandoffOptions, refine, specPath, specState, stopAssist, writeSpec } from "./run";
+import { acceptAll, acceptSuggestion, answer, assistOf, createSpecState, declineSuggestion, dismissWarning, planAgentHandoffOptions, refine, specPath, stopAssist, writeSpec } from "./run";
 
 const CODE_ORDER: readonly CodeIndicator[] = ["green", "yellow", "red", "blue", "grey"];
 
@@ -375,11 +374,7 @@ export function PlanAssistant(props: {
 		},
 	);
 
-	const companionVersion = createPlanDocTicker(() => props.path);
-	const [spec] = createAsyncQuery(
-		() => [props.path, props.text, a().specVersion, companionVersion(), workspaceKey(), workspaceResetTick()] as const,
-		([path]) => specState(path),
-	);
+	const spec = createSpecState(() => props.path, () => props.text);
 
 	const DISCARD = "Discard the build";
 	/** A build is paid for in tokens, and discarding it cannot be undone: ask first, say what goes, and let Enter mean Cancel (ADR 0009). */

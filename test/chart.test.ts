@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { estimateWidth } from "../src/view/graph/canvas";
-import { applyRouteOffsets, backEdges, besideLine, chartGraph, codeIndicator, compactRoutes, cycleEdge, describeEdge, describeNode, edgeHandles, edgeMidpoint, fitRegionBounds, KEYS, labelPoint, leastHiding, LINE, NO_WORDS, offsetFor, onDiamond, orthogonalRoute, placeEdgeLabel, REGION_PADDING, rerouteMovedEdge, routeOf, sizeNode, statusMark, statusWords, wrapText } from "../src/view/plan/chart";
+import { applyRouteOffsets, backEdges, besideLine, chartGraph, codeIndicator, compactRoutes, cycleEdge, describeEdge, describeNode, edgeHandles, edgeMidpoint, endsDrawnIn, FAR_LETTERS, fitRegionBounds, KEYS, labelPoint, leastHiding, LINE, namesBeside, NO_WORDS, offsetFor, onDiamond, orthogonalRoute, placeEdgeLabel, REGION_PADDING, rerouteMovedEdge, routeOf, sizeNode, statusMark, statusWords, wordsFromAfar, wrapText } from "../src/view/plan/chart";
 import { parsePlan, type NodeKind, type Plan } from "../src/view/plan/model";
 
 const read = (path: string) => parsePlan(readFileSync(join(import.meta.dir, "..", path), "utf8")).plan!;
@@ -647,5 +647,133 @@ describe("region bounds and minimum padding", () => {
 		// Without floor: honors minWidth for wide stage pills.
 		const minW = fitRegionBounds([member], [], { minWidth: 260 })!;
 		expect(minW.width).toBe(260);
+	});
+});
+
+describe("a step's words in the overview", () => {
+	/** Six tenths of the letter's height for each letter. */
+	const wide = (s: string) => s.length * 0.6 * FAR_LETTERS;
+	const asDrawn = (kind: NodeKind, text: string, scale: number) => wordsFromAfar(kind, text, sizeNode(kind, text, seven), scale, wide);
+	const question = "Is there a rule with this event in GN_STATE_RULES?";
+
+	test("are all there where the shape has room for them", () => {
+		expect(asDrawn("step", "Read the gauge", 0.55)).toEqual(["Read the gauge"]);
+		expect(asDrawn("end", "No: UNKNOWN_STATION", 0.55)).toEqual(["No: UNKNOWN_", "STATION"]);
+	});
+
+	test("are cut, and say so, where there is no room for the whole, and stay inside the shape", () => {
+		for (const scale of [0.55, 0.5, 0.45, 0.4, 0.36])
+			for (const kind of ["step", "decision", "end"] as const) {
+				const box = sizeNode(kind, question, seven);
+				const lines = asDrawn(kind, question, scale)!;
+				expect(lines.join(" ") === question || lines.at(-1)!.endsWith("…")).toBe(true);
+				expect(question.startsWith(lines.join(" ").replace(/…$/, "").trimEnd())).toBe(true);
+				const [high, across] = [lines.length * FAR_LETTERS * 1.2, Math.max(...lines.map(wide))];
+				expect(high).toBeLessThanOrEqual(box.height * scale);
+				expect(kind === "decision" ? across / (box.width * scale) + high / (box.height * scale) : across / (box.width * scale)).toBeLessThanOrEqual(1);
+			}
+		// Of a name that is too long, too, what goes in: its beginning alone would not say which end this is.
+		expect(asDrawn("end", "No: NOT_A_GAUGE", 0.4)).toEqual(["No: NOT_…"]);
+	});
+
+	test("are left out where not even their beginning has room", () => {
+		expect(asDrawn("step", question, 0.15)).toBeNull();
+		expect(asDrawn("decision", question, 0.12)).toBeNull();
+	});
+});
+
+describe("the names beside the steps, where the shapes are too small for any", () => {
+	const wide = (s: string) => s.length * 0.6 * FAR_LETTERS;
+	const scale = 0.3;
+	// Three steps in a column. The one in the middle is a question with its "no" to an end on the right.
+	const steps = [
+		{ id: "read", text: "Read the level", x: 0, y: 0, width: 200, height: 60 },
+		{ id: "asks", text: "Is it above the alarm level?", x: 0, y: 140, width: 200, height: 80 },
+		{ id: "tell", text: "Tell the observer", x: 0, y: 300, width: 200, height: 60 },
+		{ id: "no", text: "No: QUIET", x: 320, y: 220, width: 120, height: 40 },
+	];
+	const ways = [[{ x: 100, y: 60 }, { x: 100, y: 140 }], [{ x: 100, y: 220 }, { x: 100, y: 300 }], [{ x: 200, y: 180 }, { x: 380, y: 180 }, { x: 380, y: 220 }]];
+	const placed = (margin: number, of = steps, by = ways, down = true) =>
+		namesBeside(of, by, { width: 440, margin, down }, scale, wide).map((name) => {
+			const [width, height] = [Math.max(...name.lines.map(wide)) / scale, (name.lines.length * 11) / scale];
+			const x = name.side === "left" ? name.x - width : name.side === "right" ? name.x : name.x - width / 2;
+			return { ...name, text: name.lines.join(" "), box: { x, y: name.y - height / 2, width, height } };
+		});
+	const apart = (a: { x: number; y: number; width: number; height: number }, b: typeof a) => a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y;
+
+	test("stand on one side of the chart as far as they can, whole, and touch neither a shape nor each other", () => {
+		const names = placed(700);
+		expect(Object.fromEntries(names.map(({ id, text, side }) => [id, `${side}: ${text}`]))).toEqual({
+			read: "left: Read the level",
+			asks: "left: Is it above the alarm level?",
+			tell: "left: Tell the observer",
+			no: "left: No: QUIET",
+		});
+		for (const name of names) for (const thing of [...steps, ...names.filter((other) => other !== name).map((other) => other.box)]) expect(apart(name.box, thing)).toBe(true);
+	});
+
+	test("go to the other side where the first has no room, are cut at what stands there, and are left out where nothing would be left", () => {
+		// No room beside the chart: on the left there is none at all, and on the right as far as the chart goes.
+		const names = placed(0);
+		expect(names.find((name) => name.id === "read")).toMatchObject({ side: "right", text: "Read the l…" });
+		// The question has its own way on that side.
+		expect(names.some((name) => name.id === "asks")).toBe(false);
+		expect(names.every((name) => name.box.x >= 0 && name.box.x + name.box.width <= 440)).toBe(true);
+	});
+
+	test("keep off each other where the steps stand closer than the letters are high", () => {
+		const close = steps.map((step, i) => ({ ...step, x: 0, y: i * 20, width: 200, height: 12 }));
+		const names = placed(700, close, []);
+		expect(names.length).toBeGreaterThan(1);
+		for (const a of names) for (const b of names) if (a !== b) expect(apart(a.box, b.box)).toBe(true);
+	});
+
+	test("stand over their steps in a chart that goes across, or under where the way back stands over one, in a few lines", () => {
+		const across = [0, 1, 2].map((i) => ({ id: `s${i}`, text: "Read the level of the gauge at seven", x: i * 300, y: 100, width: 200, height: 60 }));
+		const end = { id: "no", text: "No: UNKNOWN_STATION", x: 230, y: 236, width: 180, height: 40 };
+		const by = [[{ x: 200, y: 130 }, { x: 300, y: 130 }], [{ x: 500, y: 130 }, { x: 600, y: 130 }], [{ x: 100, y: 160 }, { x: 100, y: 256 }, { x: 230, y: 256 }]];
+		const names = placed(0, [...across, end], by, false);
+		const of = Object.fromEntries(names.map(({ id, side, lines }) => [id, [side, ...lines]]));
+		// Over the end there is room for one line, which would be cut. The name goes where it stands whole.
+		expect(of).toEqual({ s0: ["over", "Read the", "level of the", "gauge at sev…"], s1: of.s1!, s2: of.s2!, no: ["under", "No: UNKNOWN_", "STATION"] });
+		expect([of.s1![0], of.s2![0]]).toEqual(["over", "over"]);
+		for (const name of names) for (const thing of [...across, end, ...names.filter((each) => each !== name).map((each) => each.box)]) expect(apart(name.box, thing)).toBe(true);
+	});
+});
+
+describe("the ends of a chart as ELK placed them", () => {
+	// Four questions one below the other, each with a "no" to an end of its own. ELK put each end further in than the last.
+	const HIGH = 120;
+	const steps = [0, 1, 2, 3].map((i) => ({ id: `q${i}`, x: 0, y: i * HIGH, width: 230, height: 80 }));
+	const ends = [0, 1, 2, 3].map((i) => ({ id: `no${i}`, x: 600 - i * 100, y: i * HIGH + 84, width: 170, height: 20 }));
+	const ways = ends.map((end, i) => ({ from: `q${i}`, to: end.id, points: [{ x: 230, y: i * HIGH + 40 }, { x: end.x + 85, y: i * HIGH + 40 }, { x: end.x + 85, y: end.y }] }));
+	const isEnd = (id: string) => id.startsWith("no");
+	const across = (boxes: readonly { id: string; x: number }[]) => boxes.filter((b) => isEnd(b.id)).map((b) => b.x);
+
+	test("come in to one column beside their questions, and their ways with them", () => {
+		const { boxes, routes } = endsDrawnIn([...steps, ...ends], ways, isEnd);
+		// The way out is as long as its "no" asks for, or the end clear of the question it stands beside.
+		expect(across(boxes)).toEqual([268, 268, 268, 268]);
+		expect(routes.map((r) => r.map((p) => p.x))).toEqual([0, 1, 2, 3].map(() => [230, 353, 353]));
+		expect(boxes.filter((b) => !isEnd(b.id))).toEqual(steps);
+		expect(boxes.map((b) => b.y)).toEqual([...steps, ...ends].map((b) => b.y));
+		// The layout that was given is as it was.
+		expect(across(ends)).toEqual([600, 500, 400, 300]);
+	});
+
+	test("stay behind what stands in between, and where something else leads to them too", () => {
+		const between = { id: "step", x: 300, y: 80, width: 100, height: 30 };
+		expect(across(endsDrawnIn([...steps, ...ends, between], ways, isEnd).boxes)).toEqual([438, 268, 268, 268]);
+		const shared = endsDrawnIn([...steps, ...ends], [...ways, { from: "q3", to: "no0", points: [{ x: 115, y: 440 }, { x: 685, y: 104 }] }], isEnd);
+		expect(across(shared.boxes)[0]).toBe(600);
+	});
+
+	test("come in from the left as from the right, and up as well where the chart runs across", () => {
+		const mirrored = <B extends { x: number; width: number }>(b: B) => ({ ...b, x: 230 - b.x - b.width });
+		const left = endsDrawnIn([...steps, ...ends.map(mirrored)], ways.map((w) => ({ ...w, points: w.points.map((p) => ({ ...p, x: 230 - p.x })) })), isEnd);
+		expect(across(left.boxes)).toEqual([0, 1, 2, 3].map(() => 230 - 268 - 170));
+		const turned = <B extends { x: number; y: number; width: number; height: number }>(b: B) => ({ ...b, x: b.y, y: b.x, width: b.height, height: b.width });
+		const down = endsDrawnIn([...steps, ...ends].map(turned), ways.map((w) => ({ ...w, points: w.points.map((p) => ({ x: p.y, y: p.x })) })), isEnd, "RIGHT");
+		expect(down.boxes.filter((b) => isEnd(b.id)).map((b) => b.y)).toEqual([268, 268, 268, 268]);
 	});
 });

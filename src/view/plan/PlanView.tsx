@@ -9,7 +9,6 @@ import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onC
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { isCatalog, registryTitle, ticketKey, toneOf } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
-import { createAsyncQuery } from "../asyncQuery";
 import { backend, fileExists } from "../backend";
 import { chosenAt } from "../chosenAt";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
@@ -75,6 +74,9 @@ import {
 	floatBarHalfWidth,
 	leastHiding,
 	edgeMidpoint,
+	endsDrawnIn,
+	FAR_LETTERS,
+	NAMES_OVER, namesBeside, wordsFromAfar,
 	fitRegionBounds,
 	labelPoint,
 	LINE,
@@ -147,7 +149,7 @@ import {
 } from "./model";
 import { builderRequests, registerPlanBridge, requestPlanPaletteTab, type ScheduledBuildScope } from "./planBridge";
 import "./planCanvas.css";
-import { assistOf, createPlanDocTicker, planAgentHandoffOptions, specPath, specState } from "./run";
+import { assistOf, createSpecState, planAgentHandoffOptions, specPath, specState } from "./run";
 import { updateAffectedTests, writeTests } from "./testScript";
 
 type Box = { id: string; x: number; y: number; width: number; height: number; node?: PlanNode; lines: string[]; group?: string; memberCount?: number; pillWidth?: number };
@@ -232,6 +234,10 @@ const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 2.5;
 const FAR_UNDER = 0.56;
 const FAR_NAME_PX = 11;
+/** From here on a step has room for some of its words in the overview. Under it they stand beside the step. */
+const FAR_WORDS_FROM = 0.36;
+/** Under this a stage's name has no room over its steps: it is written across them, and only the steps in no stage have one. */
+const FAR_STAGES_ONLY = 0.27;
 const DIRECTION_KEY = "plan.direction";
 
 const shortly = (text: string, most = 30) =>
@@ -321,12 +327,12 @@ export function syncSelectedIds(prev: ReadonlySet<string>, sel: string | null): 
 async function layoutPlan(plan: Plan, measure: { node: Measure; label: Measure; stage: Measure }, direction: LayoutDirection): Promise<Layout> {
 	const sized = new Map<string, Sized>();
 	for (const n of plan.nodes) if (!sized.has(n.id)) sized.set(n.id, sizeNode(n.kind, n.text, measure.node));
-	const first = await layoutWith(chartGraph(plan, sized, "EAST", "NORTH", direction), sized, measure);
+	const first = await layoutWith(chartGraph(plan, sized, "EAST", "NORTH", direction), sized, measure, direction);
 	let best = first;
 	for (const loopTip of first.sided ? (["EAST", "WEST"] as const) : (["EAST"] as const))
 		for (const returnsAt of first.returning ? (["NORTH", "WEST"] as const) : (["NORTH"] as const)) {
 			if (loopTip === "EAST" && returnsAt === "NORTH") continue;
-			const next = await layoutWith(chartGraph(plan, sized, loopTip, returnsAt, direction), sized, measure);
+			const next = await layoutWith(chartGraph(plan, sized, loopTip, returnsAt, direction), sized, measure, direction);
 			if (next.crossings < best.crossings || (next.crossings === best.crossings && next.length < best.length)) best = next;
 		}
 	return best.layout;
@@ -336,6 +342,7 @@ async function layoutWith(
 	{ graph, nodes, edges, groups, reversed, sided, returning, groupElkIds }: ChartGraphWithGroups,
 	sized: ReadonlyMap<string, Sized>,
 	measure: { node: Measure; label: Measure; stage: Measure },
+	direction: LayoutDirection,
 ): Promise<{ layout: Layout; crossings: number; length: number; sided: boolean; returning: boolean }> {
 	const result: any = await elk.layout(graph as any);
 	const boxes: Box[] = [];
@@ -380,7 +387,6 @@ async function layoutWith(
 	};
 	walk(result, 0, 0);
 	const diamond = (id: string) => boxes.find((b) => b.id === id && b.node?.kind === "decision");
-	const obstacles = labelObstaclesOf(boxes);
 	const placedLabels: { x: number; y: number; width: number; height: number }[] = [];
 	const rawEdges: { e: any; index: number; edge: Plan["edges"][number]; points: Point[] }[] = (result.edges ?? []).map((e: any) => {
 		const index = Number(String(e.id).slice(1));
@@ -394,8 +400,20 @@ async function layoutWith(
 		);
 		return { e, index, edge, points };
 	});
+	const stageOf = new Map(nodes.map((n) => [n.id, n.group]));
+	const cameFrom = new Map(edges.map((e) => [e.to, e.from]));
+	const drawn = endsDrawnIn(
+		boxes,
+		rawEdges.map((r) => ({ from: r.edge.from, to: r.edge.to, points: r.points })),
+		// Out of its stage it does not come: the frame is drawn round where it stood.
+		(id) => boxes.some((b) => b.id === id && b.node?.kind === "end") && stageOf.get(cameFrom.get(id) ?? "") === stageOf.get(id),
+		direction,
+	);
+	const moved = drawn.boxes.some((b, i) => b.x !== boxes[i]!.x || b.y !== boxes[i]!.y);
+	boxes.splice(0, boxes.length, ...drawn.boxes);
+	const obstacles = labelObstaclesOf(boxes);
 	const compacted = compactRoutes(
-		rawEdges.map((r) => ({ to: r.edge.to, points: r.points })),
+		rawEdges.map((r, i) => ({ to: r.edge.to, points: drawn.routes[i]! })),
 		boxes,
 	);
 	const lines: Line[] = rawEdges.map(({ e, index, edge }, ri) => {
@@ -438,8 +456,10 @@ async function layoutWith(
 		const next = fitRegionBounds(members, contained, { minWidth: (b.pillWidth ?? 90) + 20, floor: b });
 		return next ? { ...b, ...next } : b;
 	});
-	const maxX = fittedBoxes.reduce((m, b) => Math.max(m, b.x + b.width), result.width);
-	const maxY = fittedBoxes.reduce((m, b) => Math.max(m, b.y + b.height), result.height);
+	// What ELK left free round the chart is still free when the ends have come in, and no more than that.
+	const reach = (from: "x" | "y", size: "width" | "height") =>
+		(moved ? 12 : 0) + Math.max(0, ...fittedBoxes.map((b) => b[from] + b[size]), ...(moved ? lines.flatMap((l) => [...l.basePoints.map((p) => p[from]), l.at[from] + (from === "x" ? l.labelWidth / 2 : 11)]) : [result[size] as number]));
+	const [maxX, maxY] = [reach("x", "width"), reach("y", "height")];
 	return { layout: { boxes: fittedBoxes, lines, width: maxX, height: maxY }, crossings: crossings(lines.map((l) => l.basePoints)), length: routeLength(lines.map((l) => l.basePoints)), sided, returning };
 }
 
@@ -645,6 +665,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	const toggleDirection = () => setDirection(direction() === "DOWN" ? "RIGHT" : "DOWN");
 
 	let canvas!: HTMLDivElement;
+	/** The zoom buttons, which lie over the chart's lower left corner. */
+	let controls: HTMLDivElement | undefined;
 	let nodeProbe: SVGTextElement | undefined;
 	let labelProbe: SVGTextElement | undefined;
 	let stageProbe: SVGTextElement | undefined;
@@ -1053,7 +1075,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!l || !canvas) return false;
 		const box = canvas.getBoundingClientRect();
 		if (box.width < 10 || box.height < 10) return false;
-		fittedView = fitView(l, box, { floor: MIN_ZOOM });
+		const all = fitView(l, box, { floor: MIN_ZOOM });
+		// The names over a chart that goes across have their place above it.
+		const under = box.height - all.y - l.height * all.scale;
+		const over = untrack(direction) === "RIGHT" && all.scale < FAR_WORDS_FROM ? Math.max(0, Math.min(NAMES_OVER, under - all.y)) : 0;
+		fittedView = over ? { ...all, y: all.y + over } : all;
 		fittedWhole = true;
 		setView(fittedView);
 		return true;
@@ -1085,17 +1111,55 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const size = FAR_NAME_PX / scale;
 		return clearLabels(
 			l.boxes
-				.filter((b) => isGroupBox(b) || b.node?.kind === "start" || b.node?.kind === "end")
+				.filter((b) => scale < FAR_STAGES_ONLY && isGroupBox(b))
 				.map((b) => {
-					const stage = isGroupBox(b);
-					const words = stage ? b.group || "(unnamed)" : shortly(b.node!.text.trim());
+					const words = b.group || "(unnamed)";
 					const width = measureName(words) / scale;
 					const x = Math.max(0, Math.min(b.x + b.width / 2 - width / 2, l.width - width));
 					const y = Math.max(0, Math.min(b.y + b.height / 2 - size * 0.6, l.height - size * 1.2));
-					return { item: { words, stage }, x, y, width, height: size * 1.2, weight: (stage ? 1e15 : 0) + b.width * b.height };
+					return { item: words, x, y, width, height: size * 1.2, weight: b.width * b.height };
 				}),
 			size * 0.3,
 		).map((name) => ({ ...name, size }));
+	});
+	/** What the steps, the ways and the stages say in the overview, each in its own place. The whole of it is one look away. */
+	const farWords = createMemo(() => {
+		const scale = farScale();
+		const l = layout();
+		if (!scale || !l) return [];
+		const wide = (t: string) => (measureName(t) / FAR_NAME_PX) * FAR_LETTERS;
+		const size = FAR_LETTERS / scale;
+		const said: { x: number; y: number; size: number; lines: string[]; of: "step" | "way" | "stage"; at?: "start" | "end" }[] = [];
+		const margin = Math.max(0, ((canvas?.getBoundingClientRect().width ?? 0) / scale - l.width) / 2 - 8 / scale);
+		const stages = l.boxes.filter(isGroupBox);
+		const across = scale < FAR_STAGES_ONLY && stages.length > 0;
+		const heading = (b: Box) => ({ x: b.x + 12, y: b.y + 19 });
+		const boxes = across ? l.boxes.filter((b) => b.node && !b.node.group) : l.boxes;
+		// A step's name keeps off the stage's name, and where that goes across the steps, off the whole of the stage.
+		const kept = stages.map((b): Point[] => (across ? [{ x: b.x, y: b.y }, { x: b.x + b.width, y: b.y }, { x: b.x + b.width, y: b.y + b.height }, { x: b.x, y: b.y + b.height }, { x: b.x, y: b.y }] : [heading(b), { x: heading(b).x + Math.min(b.width - 24, wide(b.group ?? "") / scale), y: heading(b).y }]));
+		const beside = new Map(scale < FAR_WORDS_FROM ? namesBeside(boxes.filter((b) => b.node).map((b) => ({ ...b, text: b.node!.text })), [...l.lines.map((line) => line.points), ...kept], { width: l.width, margin, down: direction() === "DOWN" }, scale, wide).map((name) => [name.id, name] as const) : []);
+		for (const b of boxes) {
+			if (isGroupBox(b)) {
+				const lines = wordsFromAfar("step", b.group || "(unnamed)", { width: b.width - 16, height: 43 }, scale, wide);
+				if (lines) said.push({ ...heading(b), size, lines, of: "stage", at: "start" });
+				continue;
+			}
+			const name = beside.get(b.id);
+			if (name) {
+				said.push({ x: name.x, y: name.y, size, lines: name.lines, of: "step", at: name.side === "left" ? "end" : name.side === "right" ? "start" : undefined });
+				continue;
+			}
+			const lines = wordsFromAfar(b.node!.kind, b.node!.text, b, scale, wide);
+			if (lines) said.push({ x: b.x + b.width / 2, y: b.y + b.height / 2, size, lines, of: "step" });
+		}
+		const ways = l.lines.filter((line) => line.shown && scale >= FAR_WORDS_FROM).map((line) => {
+			const text = shortly(line.shown, 12);
+			const width = wide(text) / scale;
+			return { item: { text, at: line.at }, x: line.at.x - width / 2, y: line.at.y - size * 0.6, width, height: size * 1.2, weight: 0 };
+		});
+		const clear = (way: Rect) => l.boxes.every((b) => isGroupBox(b) || b.x > way.x + way.width || b.x + b.width < way.x || b.y > way.y + way.height || b.y + b.height < way.y);
+		for (const way of clearLabels(ways.filter(clear))) said.push({ ...way.item.at, size, lines: [way.item.text], of: "way" });
+		return said;
 	});
 	const comeIn = (at: Point) => {
 		const l = layout();
@@ -1114,7 +1178,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		setView((v) => zoomAt(v, at ?? { x: box.width / 2, y: box.height / 2 }, factor, MIN_ZOOM, MAX_ZOOM));
 	};
 
-	/** Moves the chart as little as it takes to have a step, or an arrow's words, in sight and clear of the map in the corner. */
+	/** The view moved as little as it takes to have a part of the chart in sight, and clear of the map and the zoom buttons that lie over it. */
+	const inSight = (v: { x: number; y: number; scale: number }, l: Layout, part: Rect, size: DOMRect) => {
+		const shown = reveal(v, part, size);
+		const clear = outOfSight(l, shown, size) ? clearOf(shown, part, mapArea(l, size)) : shown;
+		const buttons = controls?.getBoundingClientRect();
+		return buttons ? clearOf(clear, part, { x: buttons.left - size.left, y: buttons.top - size.top, width: buttons.width, height: buttons.height }) : clear;
+	};
+	/** Has a step, or an arrow's words, in sight. */
 	const bringIntoSight = (l: Layout, id: string | null | undefined, chosen: { from: string; to: string } | null) => {
 		if (!canvas) return;
 		const size = canvas.getBoundingClientRect();
@@ -1122,10 +1193,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const line = chosen && l.lines.find((x) => x.from === chosen.from && x.to === chosen.to);
 		const box = line ? { x: line.at.x - 30, y: line.at.y - 12, width: 60, height: 24 } : l.boxes.find((b) => b.node && b.id === id);
 		if (!box) return;
-		setView((v) => {
-			const shown = reveal(v, box, size);
-			return outOfSight(l, shown, size) ? clearOf(shown, box, mapArea(l, size)) : shown;
-		});
+		setView((v) => inSight(v, l, box, size));
 	};
 	/** What was chosen when one left the chart is where it was then, in sight or not. */
 	let asLeft = Boolean(left && !left.fitted);
@@ -1212,10 +1280,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			if (peekTimer) clearTimeout(peekTimer);
 			setPeeked({ id, pinned: true });
 			if (!isTextMode()) {
-				const box = layout()?.boxes.find((b) => b.node && b.id === id);
-				if (box && canvas) {
+				const l = layout();
+				const box = l?.boxes.find((b) => b.node && b.id === id);
+				if (l && box && canvas) {
 					const size = canvas.getBoundingClientRect();
-					setView((v) => reveal(v, box, size));
+					setView((v) => inSight(v, l, box, size));
 				}
 			}
 			peekTimer = setTimeout(() => {
@@ -1385,11 +1454,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const dir = kind === "specs" ? joinPath(root, ...docsParts, "specs") : joinPath(root, ...docsParts, "knowledge", kind);
 		return isPathReadOnly(dir);
 	};
-	const companionVersion = createPlanDocTicker(() => props.path);
-	const [planSpecState] = createAsyncQuery(
-		() => [props.path, text(), assistOf(props.path).specVersion, companionVersion(), workspaceKey(), workspaceResetTick()] as const,
-		([path]) => specState(path),
-	);
+	const planSpecState = createSpecState(() => props.path, text);
 	createEffect(
 		() => workspaceResetTick(),
 		() => {
@@ -2231,7 +2296,13 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			}
 		}
 		const actions: Record<string, () => void> = {
-			Enter: () => (linking() ? linkTo(selected()) : e.shiftKey ? addNextFrom(selected(), "end") : addNext()),
+			Enter: () => {
+				const way = edge();
+				if (linking()) linkTo(selected());
+				else if (e.shiftKey) addNextFrom(selected(), "end");
+				else if (way) insertBetween(way.from, way.to);
+				else addNext();
+			},
 			b: () => addBranchFrom(selected()),
 			F2: editSelection,
 			Delete: remove,
@@ -4336,13 +4407,25 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 											<For each={farNames()}>
 												{(name) => (
 													<text
-														class={{ folder: !name.item.stage }}
 														x={name.x + name.width / 2}
 														y={name.y + name.size * 0.95}
 														text-anchor="middle"
 														style={{ "font-size": `${name.size}px`, "stroke-width": `${name.size * 0.28}px` }}
 													>
-														{name.item.words}
+														{name.item}
+													</text>
+												)}
+											</For>
+											<For each={farWords()}>
+												{(said) => (
+													<text class={said.of} x={said.x} y={said.y} text-anchor={said.at ?? "middle"} style={{ "font-size": `${said.size}px`, "stroke-width": `${said.of === "way" ? said.size * 0.4 : 0}px` }}>
+														<For each={said.lines}>
+															{(line, i) => (
+																<tspan x={said.x} y={said.y + (i() - (said.lines.length - 1) / 2) * said.size * 1.2 + said.size * 0.35}>
+																	{line}
+																</tspan>
+															)}
+														</For>
 													</text>
 												)}
 											</For>
@@ -4490,7 +4573,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 						</Show>
 
 						{/* Floating bottom-left zoom, fit, and keyboard shortcuts pill. */}
-						<div class="plan-float-controls" role="group" aria-label="Canvas controls" onMouseDown={(e) => e.stopPropagation()}>
+						<div ref={(el) => (controls = el)} class="plan-float-controls" role="group" aria-label="Canvas controls" onMouseDown={(e) => e.stopPropagation()}>
 							<button type="button" title="Zoom out (−)" aria-label="Zoom out" onClick={(e) => (zoomBy(1 / 1.2), after(e))}>
 								<Icon name="remove" />
 							</button>

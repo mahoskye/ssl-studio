@@ -363,12 +363,10 @@ export function addBranch(plan: Plan, id: string, kind: NodeKind = "step", text?
 	if (!at || (at.kind !== "step" && at.kind !== "decision")) return null;
 	const label = text ?? (kind === "end" ? "End" : "New step");
 	const node = make(plan, kind, label, at, ref);
-	// What already leaves a step is its first branch.
-	let edges = plan.edges;
-	if (at.kind === "step") {
-		let labelled = false;
-		edges = edges.map((e) => (e.from === id && !e.label && !labelled ? ((labelled = true), { ...e, label: "yes" }) : e));
-	}
+	// What already leaves it is its first branch: also when it was made a decision first, and has said nothing of its way yet.
+	const outs = outOf(plan, id);
+	const first = at.kind === "step" || !outs.some((e) => e.label) ? outs.find((e) => !e.label) : undefined;
+	const edges = plan.edges.map((e) => (e === first ? { ...e, label: "yes" } : e));
 	const nodes = plan.nodes.map((n) => (n.id === id ? { ...n, kind: "decision" as const } : n));
 	const after = { ...plan, nodes, edges };
 	const end = plan.nodes.find((n) => n.kind === "end");

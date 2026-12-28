@@ -60,6 +60,12 @@ describe("editing the chart", () => {
 	});
 	test("more branches get their own labels, and adding after a decision branches", () => {
 		const step = addAfter(newPlan("t"), "n1").plan;
+		// Made a decision first, and then given its other way: the same as the other way round.
+		const asked = addBranch(setKind(step, "n3", "decision"), "n3")!.plan;
+		expect(asked.edges).toEqual(addBranch(step, "n3")!.plan.edges);
+		// A way that has been named keeps its name, and the one beside it that has none is left to be named.
+		const named = { ...setKind(step, "n3", "decision"), edges: [{ from: "n1", to: "n3" }, { from: "n3", to: "n2", label: "above" }, { from: "n3", to: "n2" }] };
+		expect(addBranch(named, "n3")!.plan.edges.filter((e) => e.from === "n3").map((e) => e.label)).toEqual(["above", undefined, "yes"]);
 		const two = addBranch(step, "n3")!.plan;
 		const three = addAfter(two, "n3").plan;
 		expect(three.edges.filter((e) => e.from === "n3").map((e) => e.label)).toEqual(["yes", "no", "option 3"]);

@@ -63,6 +63,118 @@ export function sizeNode(kind: NodeKind, text: string, measure: Measure): Sized 
 	return { lines, width: Math.max(shape.width, Math.ceil((widest + 16) / (1 - words / height))), height };
 }
 
+/** The letters of the overview, in the window's own pixels: the smallest that are still read without an effort. */
+export const FAR_LETTERS = 9.5;
+/** The least of a step's words that is worth showing. */
+const FAR_LEAST = 4;
+
+/**
+ * A step's words as the overview shows them, where the chart is too small for its own letters: larger than the chart is
+ * drawn, in as many lines as its shape has room for, and cut where it has room for no more. Null where not even the
+ * beginning has room. `measure` gives a text's width in these letters.
+ */
+export function wordsFromAfar(kind: NodeKind, text: string, box: Size, scale: number, measure: Measure): string[] | null {
+	const [width, height] = [box.width * scale, box.height * scale];
+	const round = kind === "start" || kind === "end" ? Math.min(height, 24) / 2 : 0;
+	/** How wide `n` lines may be. In a diamond the room gets narrower with each line. */
+	const room = (n: number) => {
+		const high = n * FAR_LETTERS * 1.2;
+		return kind === "decision" ? width * (1 - high / height) - 4 : high <= height ? width - round - 8 : 0;
+	};
+	let cut: string[] | null = null;
+	for (let n = 1; room(n) > FAR_LETTERS; n++) {
+		const lines = cutTo(text.trim().replace(/\s+/g, " ") || NO_WORDS, n, room(n), measure);
+		if (lines && lines.join("").length > (cut?.join("").length ?? 0)) cut = lines;
+		if (cut && !cut.at(-1)!.endsWith("…")) break;
+	}
+	return cut;
+}
+
+/** How far a name stands from its shape, the widest it gets beside it, and the least room it is written into, in the window's pixels. */
+const [BESIDE, BESIDE_MOST, BESIDE_LEAST] = [5, 210, 46];
+/** Over or under its shape a name is this much wider than it, and has at most so many lines. */
+const [OVER_WIDER, OVER_LINES] = [18, 3];
+/** The height that names over a chart take, in the window's pixels. */
+export const NAMES_OVER = BESIDE + OVER_LINES * FAR_LETTERS * 1.2;
+type Stands = "left" | "right" | "over" | "under";
+export type NameBeside = { id: string; lines: string[]; side: Stands; /** Where the name is held: its end at the shape, or its middle over or under it. */ x: number; /** The middle of its lines. */ y: number };
+
+/** As much of a text as goes into `lines` lines of that width, and "…" where there is more. Null where hardly anything goes in. */
+function cutTo(text: string, lines: number, width: number, measure: Measure): string[] | null {
+	const all = wrapText(text, width, measure);
+	if (all.length <= lines && all.every((line) => measure(line) <= width)) return all;
+	const kept: string[] = [];
+	let rest = text;
+	for (const line of all.slice(0, lines - 1)) {
+		if (measure(line) > width) break;
+		kept.push(line);
+		rest = rest.slice(line.length).trimStart();
+	}
+	// The last line has as much of the rest as goes in, also of a word: "No: NOT_A_GA…" says which end it is, "No:…" does not.
+	while (rest && measure(`${rest}…`) > width) rest = rest.slice(0, -1).trimEnd();
+	if (rest) kept.push(`${rest}…`);
+	return kept.join("").length > FAR_LEAST ? kept : null;
+}
+
+/**
+ * The steps' names beside their shapes, as a map has them, where the shapes are too small to hold any: to the left or the
+ * right in a chart that goes down, over or under in one that goes across. One side is taken for the whole chart, the one
+ * that shows more, and the other where a way or a shape stands in the first. A name is cut at what stands in its way, and
+ * left out where hardly anything would be left. `margin` is the free room beside the chart.
+ */
+export function namesBeside(steps: readonly (Rect & { id: string; text: string })[], ways: readonly (readonly Point[])[], chart: { width: number; margin: number; down: boolean }, scale: number, measure: Measure): NameBeside[] {
+	const [gap, high] = [BESIDE / scale, (FAR_LETTERS * 1.2) / scale];
+	const thick = 2 / scale;
+	const inTheWay: Rect[] = [...steps];
+	for (const way of ways)
+		way.slice(1).forEach((to, i) => {
+			const from = way[i]!;
+			inTheWay.push({ x: Math.min(from.x, to.x) - thick, y: Math.min(from.y, to.y) - thick, width: Math.abs(from.x - to.x) + 2 * thick, height: Math.abs(from.y - to.y) + 2 * thick });
+		});
+	type Placed = NameBeside & { box: Rect };
+	const words = (step: { text: string }) => step.text.trim().replace(/\s+/g, " ") || NO_WORDS;
+	const wide = (lines: string[]) => Math.max(...lines.map(measure)) / scale;
+	const beside = (step: Rect & { id: string; text: string }, side: Stands, also: readonly Rect[]): Placed | null => {
+		const y = step.y + step.height / 2;
+		const [left, x] = side === "left" ? [true, step.x - gap] : [false, step.x + step.width + gap];
+		let room = Math.min(BESIDE_MOST / scale, left ? x + chart.margin : chart.width + chart.margin - x);
+		for (const things of [inTheWay, also])
+			for (const thing of things) {
+				if (thing === step || thing.y >= y + high / 2 || thing.y + thing.height <= y - high / 2) continue;
+				if (left ? thing.x < x + gap : thing.x + thing.width > x - gap) room = Math.min(room, left ? x - (thing.x + thing.width) - gap : thing.x - gap - x);
+			}
+		const lines = room * scale < BESIDE_LEAST ? null : cutTo(words(step), 1, room * scale, measure);
+		return lines && { id: step.id, lines, side, x, y, box: { x: left ? x - wide(lines) : x, y: y - high / 2, width: wide(lines), height: high } };
+	};
+	const overOrUnder = (step: Rect & { id: string; text: string }, side: Stands, also: readonly Rect[]): Placed | null => {
+		const x = step.x + step.width / 2;
+		for (let most = OVER_LINES; most; most--) {
+			const lines = cutTo(words(step), most, step.width * scale + OVER_WIDER, measure);
+			if (!lines) return null;
+			const height = lines.length * high;
+			const box = { x: x - wide(lines) / 2, y: side === "over" ? step.y - gap - height : step.y + step.height + gap, width: wide(lines), height };
+			const free = (thing: Rect) => thing === step || thing.x >= box.x + box.width || thing.x + thing.width <= box.x || thing.y >= box.y + box.height || thing.y + thing.height <= box.y;
+			if (inTheWay.every(free) && also.every(free)) return { id: step.id, lines, side, x, y: box.y + height / 2, box };
+		}
+		return null;
+	};
+	const written = chart.down ? beside : overOrUnder;
+	const letters = (side: Stands) => steps.reduce((sum, step) => sum + (written(step, side, [])?.lines.join("").length ?? 0), 0);
+	const [one, other]: [Stands, Stands] = chart.down ? ["right", "left"] : ["over", "under"];
+	const names: Placed[] = [];
+	const sides = letters(other) > letters(one) ? [other, one] : [one, other];
+	// Over and under a chart that goes across, a name goes first where it stands whole. Beside one that goes down it is cut
+	// rather than put on the other side: there the names are read one below the other, as a list.
+	for (const whole of chart.down ? [false] : [true, false])
+		for (const side of sides)
+			for (const step of steps) {
+				if (names.some((name) => name.id === step.id)) continue;
+				const name = written(step, side, names.map((each) => each.box));
+				if (name && !(whole && name.lines.at(-1)!.endsWith("…"))) names.push(name);
+			}
+	return names.map(({ box: _, ...name }) => name);
+}
+
 // --- loops ---------------------------------------------------------------------------
 
 /**
@@ -481,6 +593,99 @@ export function edgeMidpoint(points: readonly Point[]): Point {
 		rem -= lengths[i]!;
 	}
 	return points[points.length - 1]!;
+}
+
+/** How far an end stands from what is beside it, a way from what it passes, and how long a way out is for its label at least. */
+const END_AWAY = 38;
+const WAY_AWAY = 14;
+const WAY_OUT = 70;
+
+/**
+ * Draws in the ends that a decision leads to. ELK keeps every way out clear of all that comes below it, so of six
+ * questions one below the other each "no" ended further out than the next, the first of them half a window from its
+ * question. An end nothing else leads to comes in along its own way as far as nothing is in between, and those that
+ * can stand in one column do. The boxes and routes given are left as they are; what moved is in the answer.
+ */
+export function endsDrawnIn<B extends Rect & { id: string }>(
+	boxes: readonly B[],
+	ways: readonly { from: string; to: string; points: readonly Point[] }[],
+	mayMove: (id: string) => boolean,
+	direction: LayoutDirection = "DOWN",
+): { boxes: B[]; routes: Point[][] } {
+	// One case instead of four: the chart is turned so that it runs down, and the end stands to the right.
+	const turned = direction === "RIGHT";
+	const point = (p: Point, side: number): Point => (turned ? { x: p.y * side, y: p.x } : { x: p.x * side, y: p.y });
+	const back = (p: Point, side: number): Point => (turned ? { x: p.y, y: p.x * side } : { x: p.x * side, y: p.y });
+	const rect = (b: Rect, side: number): Rect => {
+		const [from, to] = [point({ x: b.x, y: b.y }, side), point({ x: b.x + b.width, y: b.y + b.height }, side)];
+		return { x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), width: Math.abs(to.x - from.x), height: Math.abs(to.y - from.y) };
+	};
+	const placed = boxes.map((b) => ({ ...b }));
+	const routes = ways.map((way) => way.points.map((p) => ({ ...p })));
+	const intoIt = new Map<string, number[]>();
+	ways.forEach((way, i) => intoIt.set(way.to, [...(intoIt.get(way.to) ?? []), i]));
+	type Coming = { box: number; way: number; side: number; at: number };
+	const coming: Coming[] = [];
+	placed.forEach((box, i) => {
+		const only = intoIt.get(box.id);
+		if (!mayMove(box.id) || only?.length !== 1) return;
+		const points = routes[only[0]!]!;
+		if (points.length !== 3) return;
+		const side = Math.sign(point(points[1]!, 1).x - point(points[0]!, 1).x);
+		const [a, turn, end] = points.map((p) => point(p, side)) as [Point, Point, Point];
+		if (side && Math.abs(a.y - turn.y) < 1 && Math.abs(turn.x - end.x) < 1 && end.y > turn.y) coming.push({ box: i, way: only[0]!, side, at: turn.x });
+	});
+	/** Where the end's way comes down, as near to its question as `from` or the next place that is free. */
+	const nearest = ({ box, way, side, at }: Coming, from: number): number => {
+		const own = rect(placed[box]!, side);
+		const [start, , end] = routes[way]!.map((p) => point(p, side)) as [Point, Point, Point];
+		const before = at - own.x;
+		const taken: Rect[] = [];
+		placed.forEach((other, i) => {
+			if (i === box) return;
+			const o = rect(other, side);
+			// The stage the end stands in.
+			if (o.x <= own.x && o.y <= own.y && o.x + o.width >= own.x + own.width && o.y + o.height >= own.y + own.height) return;
+			// Beside the end, or beside the way that comes down to it.
+			if (o.y < own.y + own.height + WAY_AWAY && o.y + o.height > own.y - WAY_AWAY) taken.push({ ...o, x: o.x - (own.width - before) - END_AWAY, width: o.width + own.width + 2 * END_AWAY });
+			else if (o.y < end.y && o.y + o.height > start.y && other.id !== ways[way]!.from) taken.push({ ...o, x: o.x - WAY_AWAY, width: o.width + 2 * WAY_AWAY });
+		});
+		routes.forEach((route, i) => {
+			if (i === way) return;
+			for (let n = 1; n < route.length; n++) {
+				const [p, q] = [point(route[n - 1]!, side), point(route[n]!, side)];
+				const o = { x: Math.min(p.x, q.x), y: Math.min(p.y, q.y), width: Math.abs(p.x - q.x), height: Math.abs(p.y - q.y) };
+				if (o.y < own.y + own.height + WAY_AWAY && o.y + o.height > own.y - WAY_AWAY) taken.push({ ...o, x: o.x - (own.width - before) - WAY_AWAY, width: o.width + own.width + 2 * WAY_AWAY });
+				else if (o.y < end.y && o.y + o.height > start.y) taken.push({ ...o, x: o.x - WAY_AWAY, width: o.width + 2 * WAY_AWAY });
+			}
+		});
+		let x = Math.max(from, start.x + WAY_OUT);
+		for (const o of taken.sort((a, b) => a.x - b.x)) if (x > o.x && x < o.x + o.width) x = o.x + o.width;
+		return x;
+	};
+	const move = (each: Coming, to: number) => {
+		const own = rect(placed[each.box]!, each.side);
+		const corner = back({ x: own.x + to - each.at, y: own.y }, each.side);
+		const far = back({ x: own.x + to - each.at + own.width, y: own.y + own.height }, each.side);
+		Object.assign(placed[each.box]!, { x: Math.min(corner.x, far.x), y: Math.min(corner.y, far.y) });
+		routes[each.way] = routes[each.way]!.map((p, i) => (i ? back({ x: to, y: point(p, each.side).y }, each.side) : p));
+		each.at = to;
+	};
+	for (const side of [1, -1]) {
+		const here = coming.filter((each) => each.side === side);
+		for (const each of here) {
+			const x = nearest(each, -Infinity);
+			if (x < each.at - 1) move(each, x);
+		}
+		// One column where they can: each goes out again to the furthest of those that stand near it.
+		const order = [...here].sort((a, b) => b.at - a.at);
+		while (order.length) {
+			const column = order[0]!.at;
+			const next = order.findIndex((each) => each.at < column - END_AWAY * 2);
+			for (const each of order.splice(0, next < 0 ? order.length : next)) if (each.at < column - 1 && nearest(each, column) - column < 1) move(each, column);
+		}
+	}
+	return { boxes: placed, routes };
 }
 
 /**
@@ -1127,7 +1332,7 @@ export function leastHiding(places: readonly { left: number; top: number }[], ha
 
 export const KEYS: readonly (readonly [keys: string, what: string])[] = [
 	["Arrow keys", "Move between nodes"],
-	["Enter", "Add the next step; while connecting, connect to the selected node"],
+	["Enter", "Add the next step, or one on the selected way out; while connecting, connect to the selected node"],
 	["B", "Add a branch: another way out"],
 	["Shift+Enter", "Add an end after the selected step"],
 	["F2", "Edit the words of the node, or the label of the selected way out"],
