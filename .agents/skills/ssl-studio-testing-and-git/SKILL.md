@@ -25,6 +25,8 @@ GitHub, so ask first where that is not settled.
 
 When `test/breaks.test.ts` says that a break no longer fits, the code it was written for has changed: look at the entry in `test/breaks.ts` again, then run `bun scripts/breaks.ts --changed` (ADR 0061, `ssl-studio-qa`).
 
+What a person does with a component is tested in the running app (`test/running.*.test.ts`, ADR 0119): `inApp({ files }, async (app) => …)` from `test/runningApp.ts` starts it with its own home folder and project, and `app` presses keys, clicks by the words on a thing, reads the screen and the files. Do a piece of work in each test, compare the whole file, wait with `sees`, `saved` and `until` and never for a time, and see the test fail for two faults before you keep it. Do not build another stand-in for the page.
+
 When adding UI surfaces or tinted tokens, also write unit tests covering pure logic and WCAG AA contrast across all 27 built-in themes in `src/shared/themes.ts`.
 
 ## Source-Invariant Test Map

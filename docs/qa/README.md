@@ -106,6 +106,10 @@ word in brackets is its name in `test/breaks.ts`.
     fake one, ask for a change, review it, and accept it. What was accepted
     is what is in the file. Never use a paid model without asking.
 
+The tasks are also done by `test/running.*.test.ts`, in the app as it is built and
+in a real browser ([ADR 0119](../adr/0119-the-everyday-tasks-are-tested-in-the-running-app.md)).
+What a round finds in the app leaves a test there.
+
 Do the tasks at 1440×900, and at least one that needs the editor at 720×800,
 in the other theme. The question at the narrow size is whether the task can
 be done there. That nothing overflows does not answer it.
