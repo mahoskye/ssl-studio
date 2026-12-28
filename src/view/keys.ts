@@ -44,6 +44,8 @@ export function keyNames(e: KeyPress): string[] {
  *   - Bare physical `Ctrl+<letter>` (`ctrlKey && !metaKey && !altKey && !shiftKey && /^[a-z]$/i`)
  *     emits `[]` so native macOS Cocoa/Emacs cursor keys (`Ctrl+A/E/K/P/N/B/F/D/H/O/T/W`)
  *     are never hijacked by `Cmd`-intended shortcuts.
+ *   - Ctrl and Cmd held together emit `[]`: no command of the window has such a key, and read as `Ctrl` alone
+ *     Ctrl+Cmd+G ("select all occurrences" in the editor) opened "Go to line", which took what was typed next.
  *   - Other physical `Ctrl+...` chords (`Ctrl+-`, `Ctrl+Shift+-`, `Ctrl+Tab`, `Ctrl+PageUp`)
  *     emit `keyNames(e)` (`"ctrl+..."`).
  */
@@ -54,9 +56,7 @@ export function keyNamesForPlatform(e: KeyPress, mac: boolean): string[] {
 		const cmd = base.map((name) => name.replace(/^ctrl\+/, "cmd+"));
 		return [...cmd, ...base];
 	}
-	if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && /^[a-z]$/i.test(e.key)) {
-		return [];
-	}
+	if (e.ctrlKey && (e.metaKey || (!e.altKey && !e.shiftKey && /^[a-z]$/i.test(e.key)))) return [];
 	return keyNames(e);
 }
 

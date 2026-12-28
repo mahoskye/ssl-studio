@@ -23,7 +23,7 @@ import { size } from "../StatusBar";
 import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, mention, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, save, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { baseName, dirName, isInside, joinPath } from "../../shared/paths";
 import { symbols } from "./Objects";
-import { SeverityMark, SEVERITY } from "./Problems";
+import { ruleOf, SeverityMark, SEVERITY, showRuleInProblems } from "./Problems";
 import { focusRowsBelow, focusRowsOrPanelFallback, handleTablistKeyDown, IconButton, ReadOnlyLine, Row, Rows, type Point } from "./Rows";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
 import { Menu } from "../Menu";
@@ -749,7 +749,7 @@ export function Health() {
 		const map = new Map<string, { count: number; severity: 1 | 2 | 3 | 4 }>();
 		for (const d of list) {
 			const sev = normalizeSeverity(d.severity);
-			const key = d.code ?? "(no code)";
+			const key = ruleOf(d);
 			const entry = map.get(key) ?? { count: 0, severity: sev };
 			entry.count++;
 			entry.severity = Math.min(entry.severity, sev) as 1 | 2 | 3 | 4;
@@ -1811,12 +1811,7 @@ export function Health() {
 								key={rule}
 								label={rule}
 								title={`${rule}: ${count(entry.count, "finding")} (${SEVERITY[normalizeSeverity(entry.severity)]!.toLowerCase()}). Click, or press Enter, to see them in Problems.`}
-								onActivate={() =>
-									setState((s) => {
-										s.bottomView = "problems";
-										s.settings.layout.bottom = true;
-									})
-								}
+								onActivate={() => showRuleInProblems(rule)}
 							>
 								<SeverityMark severity={entry.severity} />
 								<span class="label">{rule}</span>
@@ -2189,7 +2184,7 @@ export function Health() {
 														</Show>
 													}
 												>
-													<button type="button" class="link" onClick={clearHealthFilters}>
+													<button type="button" class="link" data-clears-filter="" onClick={clearHealthFilters}>
 														Clear filter
 													</button>
 												</Show>
@@ -2255,7 +2250,7 @@ export function Health() {
 														: "All tables queried in this file match your documented schema."}
 												</p>
 												<Show when={isFiltering()}>
-													<button type="button" class="link" onClick={clearHealthFilters}>
+													<button type="button" class="link" data-clears-filter="" onClick={clearHealthFilters}>
 														Clear filter
 													</button>
 												</Show>
@@ -2312,7 +2307,7 @@ export function Health() {
 														: "No formatting or parsing issues detected in this file."}
 												</p>
 												<Show when={isFiltering()}>
-													<button type="button" class="link" onClick={clearHealthFilters}>
+													<button type="button" class="link" data-clears-filter="" onClick={clearHealthFilters}>
 														Clear filter
 													</button>
 												</Show>
@@ -2353,7 +2348,7 @@ export function Health() {
 														</button>
 													}
 												>
-													<button type="button" class="link" onClick={clearHealthFilters}>
+													<button type="button" class="link" data-clears-filter="" onClick={clearHealthFilters}>
 														Clear filter
 													</button>
 												</Show>
@@ -2761,7 +2756,7 @@ export function Health() {
 							<div class="health-clean-copy">
 								<strong>No matching project items</strong>
 								<p>No warnings, tasks, registries, or project files match the active filter.</p>
-								<button type="button" class="link" onClick={clearHealthFilters}>
+								<button type="button" class="link" data-clears-filter="" onClick={clearHealthFilters}>
 									Clear filter
 								</button>
 							</div>

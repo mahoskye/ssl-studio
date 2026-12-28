@@ -96,10 +96,11 @@ export function trackPlan(model: monaco.editor.ITextModel) {
 		const text = model.getValue();
 		const parsed = parsePlan(text);
 		if (parsed.error !== undefined) {
-			// Where the text stops being JSON, when that is what is wrong: the place itself is marked, not the first line.
+			// Where the text stops being JSON, or the line of the step that is wrong: "Fix it in the source" leads there too.
 			const json = jsonProblem(text);
-			const from = json ? model.getPositionAt(json.offset) : { lineNumber: 1, column: 1 };
-			const to = json ? model.getPositionAt(json.offset + json.length) : { lineNumber: 1, column: 2 };
+			const line = parsed.at?.line ?? 1;
+			const from = json ? model.getPositionAt(json.offset) : { lineNumber: line, column: 1 };
+			const to = json ? model.getPositionAt(json.offset + json.length) : { lineNumber: line, column: parsed.at ? model.getLineMaxColumn(line) : 2 };
 			publishFindings(model, OWNER, [{ line: from.lineNumber, column: from.column, endLine: to.lineNumber, endColumn: to.column, severity: 1, message: json ? `This plan cannot be read. ${json.message}` : parsed.error, code: "plan-unreadable", source: "plan" }]);
 			return;
 		}

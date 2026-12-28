@@ -1374,6 +1374,9 @@ async function revealFrameLocation(path?: string, line?: number) {
 	}
 }
 
+/** The page of the Debug Console that a run begins on: the grid for what can give rows, the console for a script. */
+const firstTab = (kind: DebugTargetKind | null): DebugConsoleTab => (kind === "datasource" || kind === "sql" ? "result" : "console");
+
 on("debug", (event: DebugEvent) => {
 	switch (event.type) {
 		case "state": {
@@ -1413,6 +1416,10 @@ on("debug", (event: DebugEvent) => {
 					s.dbDiff = null;
 					s.watchResults = {};
 				}
+				// What a run gave is in front when it is over: why it failed, or what it changed where it gave no rows. Whoever
+				// has gone to another page than the one it began on stays there, but for a failure.
+				if (next.phase === "failed" && prev.phase !== "failed") s.consoleTab = "console";
+				else if (prev.phase === "running" && (next.phase === "stopped" || next.phase === "replaying") && s.dbDiff?.changed && !s.result?.columns.length && s.consoleTab === firstTab(next.targetKind)) s.consoleTab = "diff";
 				if (clearInspection) {
 					s.activeFrameId = null;
 					s.scopes = [];
@@ -1995,7 +2002,7 @@ export async function launchDebug(opts: {
 			s.variables = {};
 			s.expandedRefs = {};
 			s.activeFrameId = null;
-			s.consoleTab = opts.targetKind === "datasource" || opts.targetKind === "sql" ? "result" : "console";
+			s.consoleTab = firstTab(opts.targetKind);
 		});
 		setState((s) => {
 			s.bottomView = "debug";

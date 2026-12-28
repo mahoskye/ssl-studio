@@ -63,7 +63,7 @@ test("a row of Problems leads to its place, and the list is narrowed by text and
 	// What is hidden is still counted: the file has its errors.
 	await app.sees("3 errors, 0 warnings. Show Problems.");
 	await app.keys("escape");
-	// The second Escape puts the box away. (While it stands empty with the keyboard, the first click on the filter below is lost: R17.)
+	// The second Escape puts the box away.
 	await app.keys("escape");
 	await app.seesNo("Filter problems by message");
 	await app.until("the notes are left again", async () => (await rows(app)).length === 2);

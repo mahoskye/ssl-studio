@@ -22,6 +22,7 @@ import {
 	writeUndoStep,
 	withImageWidth,
 } from "../src/shared/markdownEdit";
+import { growth, LINEAR } from "./growth";
 
 describe("Obsidian checkbox cycling (Ctrl+L)", () => {
 	test("cycles plain text -> unchecked -> checked -> unchecked and converts bullets", () => {
@@ -86,9 +87,9 @@ describe("what is no task in a document", () => {
 	test("a comment that code names opens none, one that nobody ends is words, and many lines with a bar take no time", () => {
 		expect(made("> ```html\n> <!-- x\n> ```\n\nTell the lab\n\n<!-- real -->\n\nCall them")).toEqual(["- [ ] Tell the lab", "- [ ] Call them"]);
 		expect(made("one\n\n<!-- begun\n\ntwo\n")).toEqual(["- [ ] one", "- [ ] <!-- begun", "- [ ] two"]);
-		const began = performance.now();
-		expect(made(Array.from({ length: 8000 }, (_, i) => `${i} this | that`).join("\n"))).toHaveLength(8000);
-		expect(performance.now() - began).toBeLessThan(2000);
+		const withBars = (lines: number) => Array.from({ length: lines }, (_, i) => `${i} this | that`).join("\n");
+		expect(made(withBars(8000))).toHaveLength(8000);
+		expect(growth((n) => withBars(n * 5), made, 4)).toBeLessThan(LINEAR);
 	});
 	test("code that begins on an item's own line ends where it ends, in a quote as well", () => {
 		expect(made("1. ```ssl\n   x := 1;\n   ```\n2. Run it\n\n- Tell the lab\n\nCall them")).toEqual(["2. [ ] Run it", "- [ ] Tell the lab", "- [ ] Call them"]);

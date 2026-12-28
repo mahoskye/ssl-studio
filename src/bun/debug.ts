@@ -98,7 +98,9 @@ function sanitizeDbDiff(raw: unknown): DebugDbDiff | null {
 				afterCount: typeof t.afterCount === "number" && Number.isFinite(t.afterCount) ? t.afterCount : 0,
 			};
 		});
-	return { changed: Boolean(raw.changed), tables };
+	const { partly } = raw;
+	const inPart = isPlainObject(partly) && Array.isArray(partly.tables) && partly.tables.length && Number.isFinite(partly.rows) ? { partly: { tables: partly.tables.map(String), rows: Number(partly.rows) } } : {};
+	return { changed: Boolean(raw.changed), tables, ...inPart };
 }
 
 export type DebugManagerConfig = {
@@ -1101,7 +1103,7 @@ export class DebugManager {
 				// Redact only cell data in inserted/deleted rows; preserve table and column schema identifiers intact.
 				const scrubbedDiff: DebugDbDiff = redactor
 					? {
-							changed: cleanDiff.changed,
+							...cleanDiff,
 							tables: cleanDiff.tables.map((t) => ({
 								...t,
 								inserted: redactSecretValueWith(t.inserted, redactor) as unknown[][],

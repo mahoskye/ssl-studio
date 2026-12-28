@@ -4,7 +4,6 @@ import { expect, test } from "bun:test";
 import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { inApp, RIGHT, type RunningApp } from "./runningApp";
-import { atRest } from "./runningGit";
 import { REPORT, WELLS } from "./runningProject";
 
 type Git = (...args: string[]) => string;
@@ -17,7 +16,6 @@ const commit = (folder: string, git: Git, words: string, files: Record<string, s
 };
 /** The number `look` gives a row of the graph. */
 const commitRow = async (app: RunningApp, words: string) => {
-	await atRest(app);
 	return app.in("[aria-label='Commit graph']", words);
 };
 
@@ -64,7 +62,7 @@ test("changes are put aside with the new file, are in the list again after they 
 	await app.open("Weekly.ssl");
 	await app.sees("/* Mine;", "main");
 	await app.keys("mod+alt+g");
-	await app.lists("Changes: Weekly.ssl src/Reports M, Größe v1.2.md docs U");
+	await app.lists("Changes: Größe v1.2.md docs U, Weekly.ssl src/Reports M");
 	await app.command("Git: Stash…");
 	await app.sees("Stash changes… 1 changed file. Größe v1.2.md, which is new, stays");
 	await app.click("Stash changes and new files… 1 changed file, 1 new");
@@ -74,7 +72,6 @@ test("changes are put aside with the new file, are in the list again after they 
 	await app.seesNo("/* Mine;", "main");
 	await app.click("1 stash Shut.");
 	expect([app.disk("src/Reports/Weekly.ssl"), app.there("docs/Größe v1.2.md"), app.git("stash", "list", "--format=%gs")]).toEqual([REPORT, false, "On main: Before the pumps"]);
-	await atRest(app);
 	await app.click("Before the pumps", RIGHT);
 	await app.click("Drop…");
 	await app.sees('Drop the stash "Before the pumps"? A change that is only in it goes with it.');
@@ -86,13 +83,13 @@ test("changes are put aside with the new file, are in the list again after they 
 	writeFileSync(app.path("src/Reports/Weekly.ssl"), `/* Other;\n${REPORT}`);
 	await app.lists("Changes: Weekly.ssl src/Reports M, 1 stash Open., Before the pumps");
 	await app.command("Git: Pop Latest Stash");
-	// git puts the new file back all the same. That is said, and it is not in the way of the next try.
+	// git has put the new file back all the same: that is said, and it is not in the way of the next try.
 	await app.sees('Of the stash "Before the pumps" only Größe v1.2.md is back. src/Reports/Weekly.ssl has changes that are not committed. Commit or stash them first.');
 	expect([app.disk("src/Reports/Weekly.ssl"), app.disk("docs/Größe v1.2.md"), app.git("stash", "list", "--format=%gs")]).toEqual([`/* Other;\n${REPORT}`, fresh, "On main: Before the pumps"]);
 	writeFileSync(app.path("src/Reports/Weekly.ssl"), REPORT);
 	await app.lists("Changes: Größe v1.2.md docs U, 1 stash Open., Before the pumps");
 	await app.command("Git: Pop Latest Stash");
-	await app.lists("Changes: Weekly.ssl src/Reports M, Größe v1.2.md docs U");
+	await app.lists("Changes: Größe v1.2.md docs U, Weekly.ssl src/Reports M");
 	await app.sees("/* Mine;", "main");
 	expect([app.disk("src/Reports/Weekly.ssl"), app.disk("docs/Größe v1.2.md"), app.git("stash", "list")]).toEqual([mine, fresh, ""]);
 }));

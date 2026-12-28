@@ -46,6 +46,7 @@ export class WorkspaceCollection {
 	private _rawPaths = new Map<string, string>();
 	private _watchCb?: (path: string) => void;
 	private _gitCb?: () => void;
+	private _unwatchedCb?: (folder: string, why: string) => void;
 	/** Per-instance async queue serializing folder/workspace mutations + persist + rollback atomically (C2-D8). */
 	private _mutationQueue: Promise<unknown> = Promise.resolve();
 
@@ -223,6 +224,7 @@ export class WorkspaceCollection {
 			name: workspaceDisplayName(folders, this._workspaceFile),
 			...(this._workspaceFile ? { workspaceFile: this._workspaceFile } : {}),
 			folders,
+			...(this.unwatched.length ? { unwatched: this.unwatched } : {}),
 		};
 	}
 
@@ -708,11 +710,25 @@ export class WorkspaceCollection {
 		return this.ownerOf(path).files.replaced(path, query, replacement, options);
 	}
 
-	/** Starts deduplicated recursive watchers across all folders (skipping roots covered by an ancestor root's watcher). */
-	watch(onChange: (path: string) => void, onGit?: () => void) {
+	/**
+	 * Starts deduplicated recursive watchers across all folders (skipping roots covered by an ancestor root's watcher).
+	 * `onUnwatched` hears of a folder of which the system does not tell every change, and why.
+	 */
+	watch(onChange: (path: string) => void, onGit?: () => void, onUnwatched?: (folder: string, why: string) => void) {
 		this._watchCb = onChange;
 		this._gitCb = onGit;
+		this._unwatchedCb = onUnwatched;
 		this.rewatch();
+	}
+
+	/** The folders of which the system does not tell every change. */
+	get unwatched(): string[] {
+		return this._folders.filter((folder) => folder.files.unwatched).map((folder) => folder.path);
+	}
+
+	/** Asks for them again, where one is not watched whole: watches may have come free since. */
+	watchAgain() {
+		if (this.unwatched.length) this.rewatch();
 	}
 
 	private rewatch() {
@@ -725,7 +741,7 @@ export class WorkspaceCollection {
 				(other) => other !== folder && isPathInsideRoot(other.realRoot, folder.realRoot, true),
 			);
 			if (coveredByAncestor) continue;
-			folder.files.watch(cb, this._gitCb);
+			folder.files.watch(cb, this._gitCb, (why) => this._unwatchedCb?.(folder.path, why));
 		}
 	}
 

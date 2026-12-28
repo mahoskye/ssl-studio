@@ -77,6 +77,7 @@ import {
 	edgeHandles,
 	floatBarHalfWidth,
 	leastHiding,
+	topOfBar,
 	edgeMidpoint,
 	endsDrawnIn,
 	FAR_LETTERS,
@@ -277,6 +278,8 @@ const textOf = (value: unknown): string => (typeof value === "string" ? value : 
 const finitePoint = (pt: Point): Point => ({ x: Number.isFinite(pt.x) ? pt.x : 0, y: Number.isFinite(pt.y) ? pt.y : 0 });
 const safeOffset = (offset: PlanOffset | undefined, dir: LayoutDirection): Point => finitePoint(offsetFor(offset, dir));
 const isGroupBox = (b: Box): boolean => !b.node && b.group !== undefined;
+/** Where the name of a stage is drawn on its box. */
+const stageName = (b: Box) => ({ x: b.x + 10, y: b.y + 8, width: b.pillWidth ?? 82, height: 22 });
 
 export type ElkBoxResolution =
 	| { kind: "node"; id: string; node: PlanNode }
@@ -3066,21 +3069,20 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const height = sz.height > 0 ? sz.height : rect.height;
 		if (width < 160) return null;
 		const v = view();
+		const onScreen = (r: { x: number; y: number; width: number; height: number }) => ({ x: r.x * v.scale + v.x, y: r.y * v.scale + v.y, width: r.width * v.scale, height: r.height * v.scale });
+		/** Over the middle of what is chosen, and clear of it and of the names of the stages it is in. */
+		const placeFor = (boxes: readonly Box[], half: number) => {
+			const [x, y] = [Math.min(...boxes.map((b) => b.x)), Math.min(...boxes.map((b) => b.y))];
+			const chosen = onScreen({ x, y, width: Math.max(...boxes.map((b) => b.x + b.width)) - x, height: Math.max(...boxes.map((b) => b.y + b.height)) - y });
+			const names = l.boxes.filter((b) => isGroupBox(b) && boxes.some((own) => own.node!.group === b.id)).map((b) => onScreen(stageName(b)));
+			const left = clampFloatBarLeft(chosen.x + chosen.width / 2, width, half);
+			return { left, top: topOfBar(chosen, names, left, half, height) };
+		};
 		const isCompact = compact() || tight();
 		const multi = selectedIds();
 		if (multi.size >= 2) {
 			const boxes = l.boxes.filter((x) => x.node && multi.has(x.id));
-			if (boxes.length >= 2) {
-				const half = floatBarHalfWidth("multi", isCompact);
-				const minX = Math.min(...boxes.map((x) => x.x));
-				const maxX = Math.max(...boxes.map((x) => x.x + x.width));
-				const minY = Math.min(...boxes.map((x) => x.y));
-				const maxY = Math.max(...boxes.map((x) => x.y + x.height));
-				const left = clampFloatBarLeft(((minX + maxX) / 2) * v.scale + v.x, width, half);
-				const rawTop = minY * v.scale + v.y - 42;
-				const top = rawTop < 10 ? maxY * v.scale + v.y + 14 : Math.min(height - 46, rawTop);
-				return { kind: "multi" as const, count: boxes.length, left, top };
-			}
+			if (boxes.length >= 2) return { kind: "multi" as const, count: boxes.length, ...placeFor(boxes, floatBarHalfWidth("multi", isCompact)) };
 		}
 		const chosenEdge = edge();
 		if (chosenEdge) {
@@ -3088,7 +3090,6 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			if (!line) return null;
 			const half = floatBarHalfWidth("edge", isCompact);
 			const at = { x: line.at.x * v.scale + v.x, y: line.at.y * v.scale + v.y };
-			const onScreen = (r: { x: number; y: number; width: number; height: number }) => ({ x: r.x * v.scale + v.x, y: r.y * v.scale + v.y, width: r.width * v.scale, height: r.height * v.scale });
 			// The steps, and what the arrows say: the words of the other way out are what a name is chosen by.
 			const words = l.lines.filter((x) => x.shown && x.labelWidth > 0).map((x) => ({ x: x.at.x - x.labelWidth / 2, y: x.at.y - 10.5, width: x.labelWidth, height: 21 }));
 			// And the other arrows: over one of those the bar reads as that one's, and the wrong way is changed.
@@ -3107,11 +3108,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!selId) return null;
 		const b = l.boxes.find((x) => x.id === selId && x.node);
 		if (!b?.node) return null;
-		const half = floatBarHalfWidth("node", isCompact);
-		const left = clampFloatBarLeft((b.x + b.width / 2) * v.scale + v.x, width, half);
-		const rawTop = b.y * v.scale + v.y - 42;
-		const top = rawTop < 10 ? (b.y + b.height) * v.scale + v.y + 14 : Math.min(height - 46, rawTop);
-		return { kind: "node" as const, node: b.node, left, top };
+		return { kind: "node" as const, node: b.node, ...placeFor([b], floatBarHalfWidth("node", isCompact)) };
 	});
 
 	// --- Plan & Node Field Mutators (shared with Palette via planBridge) -----
@@ -3496,7 +3493,16 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 					<div class="plan-error">
 						<p>This plan's text cannot be read as a chart.</p>
 						<p class="hint">{parsed().error}</p>
-						<button onClick={() => setPlanMode(props.path, "source", props.group)}>Fix it in the source</button>
+						<button
+							onClick={() => {
+								const at = parsed().at;
+								setPlanMode(props.path, "source", props.group);
+								// What is typed next mends it: the keyboard goes to the text, and to the place that the message names.
+								void openFile(props.path, { group: props.group, ...(at ? { reveal: at } : {}) });
+							}}
+						>
+							Fix it in the source
+						</button>
 					</div>
 				}
 			>
@@ -3740,7 +3746,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 							if (!p || (!procName && !shapeKind && !file)) return;
 							e.preventDefault();
 							const words = CODE_FILE.test(file) ? procName : shortProcedureName(procName);
-							if (!procName && !shapeKind) return notify(`Only a script or a data source can be a step of a chart, and ${baseName(file)} is neither.`);
+							// A query in a file of its own is what somebody expects to be a data source. SSL cannot call it.
+							if (!procName && !shapeKind) return notify(/\.sql$/i.test(file) ? `Only a script or a data source can be a step of a chart. A data source is a .ds file, also one written in SQL, and ${baseName(file)} is not.` : `Only a script or a data source can be a step of a chart, and ${baseName(file)} is neither.`);
 							if (isReadOnly()) {
 								notifyReadOnly();
 								return refocus();
@@ -4010,11 +4017,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 										{(gid) => {
 											const b = () => groupBoxById().get(gid);
 											const col = () => regionColor(b()?.group ?? "");
-											const pillW = () => {
-												const cur = b();
-												return cur ? (cur.pillWidth ?? Math.max(82, Math.min(cur.width - 20, ((cur.group || "(unnamed)").length) * 7 + 44))) : 82;
-											};
-											const pillY = () => (b()?.y ?? 0) + 8;
+											const pill = () => stageName(b() ?? { id: gid, x: 0, y: 0, width: 0, height: 0, lines: [] });
+											const pillW = () => pill().width;
+											const pillY = () => pill().y;
 											const pillCy = () => pillY() + 11;
 											return (
 												<Show when={(() => { const cur = b(); return cur && cur.group !== undefined ? cur : null; })()}>

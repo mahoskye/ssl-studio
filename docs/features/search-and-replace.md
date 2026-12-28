@@ -147,7 +147,7 @@ confirmed product decisions (`Q1`–`Q6`).
   `Preview changes…` when `>1` file; `Replace Preview` (`QuickPick`) likewise
   surfaces skipped read-only file counts upfront (`Q5`). Inline per-file and
   per-line Replace buttons/menu entries apply immediately without a modal (`Q1`)
-  and preserve remaining `dismissedFiles` and `dismissedLines` across the
+  and preserve remaining `dismissedFiles` and `dismissedMatches` across the
   post-replace refresh (`Q2`). Every open or disk file is guarded by
   `textMark()` (with `forPath()` normalizing relative slashes and realpath
   `fileKey` across Linux/macOS/Windows symlinked workspaces so partial
@@ -275,7 +275,7 @@ Lifecycle states (`STATE-*`) and error/recovery paths (`ERR-*`).
 | `ERR-02` | Match cap `>=2000` | Partial + block | Reports `"The first 2000 results"` / partial summary and refuses Replace (ADR 0021). |
 | `ERR-03` | Scan timeout `5s` | Partial + block | Stops cleanly within budget, reports partial/empty timeout message, refuses Replace (0021). |
 | `ERR-04` | Box/scope drifted | Refuse Replace | `searchBoxMoved` & scope-drift guard block Replace until search matches current inputs. |
-| `ERR-05` | File changed mid | Skip & name file | `textMark` / `versionId` mismatch skips file on disk & editor; notifies `changedSinceSearch`. |
+| `ERR-05` | File changed mid | Skip & name file | `textMark` mismatch skips a closed file; an open one is searched anew first (`changedSinceSearch`). |
 | `ERR-06` | History keep fail | Abort file edit | Refuses replace on open or closed file if `history.keep` fails; leaves file untouched (0009). |
 | `ERR-07` | Invalid plan JSON | Block plan write | Safe Docs leaves `.plan.json` untouched on disk/editor and notifies invalid JSON error. |
 | `ERR-08` | Read-only targets | Skip or refuse | Discloses RO skips upfront, skips RO files on multi-file Replace & blocks backend RO writes. |
@@ -315,6 +315,10 @@ Append-only log of changes from the initial living spec.
 | `2026-12-27` | Earlier searches | Began anew each time | `Up` and `Down` step through them one by one; the replacement has its own, both are kept. |
 | `2026-12-27` | Hit in front matter | Took the keyboard | One click shows it and leaves the keyboard on the hit, as with any other. |
 | `2026-12-27` | Front matter hits | Search went away | A look leaves the list in its place where there is no room beside it. |
+| `2026-12-28` | Results while typing | Old line numbers | An open file is searched anew after the last key; Replace, `F4` and a click wait (`REQ-10`). |
+| `2026-12-28` | Row taken off | Known by its line | It stays off wherever its text goes, after an undo or a replace too (`REQ-12`). |
+| `2026-12-28` | F4 after a deletion | Stepped over one | It goes on from where the match was, to the next one or the one before (`REQ-10`). |
+| `2026-12-28` | Order of files | Unsaved ones last | Files stand in the order of their paths, whether their text is saved or not (`REQ-08`). |
 
 ---
 

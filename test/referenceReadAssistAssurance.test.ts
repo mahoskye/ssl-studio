@@ -64,6 +64,7 @@ import {
 } from "../src/shared/referenceCatalog";
 import darkClassic from "../src/view/themes/studio-dark.json";
 import lightClassic from "../src/view/themes/studio-light.json";
+import { growth, LINEAR } from "./growth";
 
 const REPO_ROOT = join(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf8").replace(/\r\n/g, "\n");
@@ -571,11 +572,11 @@ describe("Code Tokens — language aliases, fences, Monaco HTML & B8/B9 [REQ-12]
 		expect(isFenceClose("        ```", "`", 3, 0, "    ")).toBe(false);
 
 		// ReDoS linearity check on 2500 nested blockquote markers
-		const t0 = performance.now();
 		const q = scanQuotePrefix(`${"> ".repeat(2500)}code`);
 		expect(q.depth).toBe(2500);
 		expect(parseFenceOpen(`${"> ".repeat(2500)}\`\`\`ssl`)?.lang).toBe("ssl");
-		expect(performance.now() - t0).toBeLessThan(200);
+		expect(growth((n) => `${"> ".repeat(n)}code`, (text) => scanQuotePrefix(text))).toBeLessThan(LINEAR);
+		expect(growth((n) => `${"> ".repeat(n)}\`\`\`ssl`, (text) => parseFenceOpen(text))).toBeLessThan(LINEAR);
 	});
 
 	test("seeded fuzz (100 cases): parseMonacoColorizedHtml produces sorted non-overlapping UTF-16 valid .mtk* spans [REQ-14] [ERR-07]", () => {

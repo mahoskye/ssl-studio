@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { appendFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CTRL, inApp, SHIFT } from "./runningApp";
-import { atRest, has, message, onRow, row } from "./runningGit";
+import { has, message, onRow, row } from "./runningGit";
 import { DEPTHS, REPORT, WELLS } from "./runningProject";
 
 const readings = (changed: Record<number, string> = {}) => Array.from({ length: 120 }, (_, at) => changed[at + 1] ?? `/* Reading ${at + 1};`).join("\r\n") + "\r\n";
@@ -89,7 +89,7 @@ test("files that are chosen together are staged as one, a renamed one goes back 
 	renameSync(join(folder, "docs/specs/weekly-list.md"), join(folder, "docs/specs/Größe v1.2.md"));
 	for (const path of ["AGENTS.md", "docs/AGENTS.md", "registry/wells.csv"]) appendFileSync(join(folder, path), "More\n");
 } }, async (app) => {
-	const ALL = "AGENTS.md M, AGENTS.md docs M, weekly-list.md docs/specs D, wells.csv registry M, seed.sql schema D, Größe v1.2.md docs/specs U";
+	const ALL = "AGENTS.md M, AGENTS.md docs M, Größe v1.2.md docs/specs U, weekly-list.md docs/specs D, wells.csv registry M, seed.sql schema D";
 	const before = app.git("status", "--porcelain");
 	await app.keys("mod+alt+g");
 	await app.lists(`Changes: ${ALL}`);
@@ -103,20 +103,17 @@ test("files that are chosen together are staged as one, a renamed one goes back 
 
 	// From the first to the third with Shift, then all, then none.
 	await app.click(await row(app, "Changes", "AGENTS.md M"), CTRL);
-	await app.click(await row(app, "Changes", "weekly-list.md"), SHIFT);
+	await app.click(await row(app, "Changes", "Größe v1.2.md"), SHIFT);
 	await app.click("Stage 3 files");
-	await app.lists("Staged Changes: AGENTS.md M, AGENTS.md docs M, weekly-list.md docs/specs D | Changes: wells.csv registry M, seed.sql schema D, Größe v1.2.md docs/specs U");
-	await atRest(app);
+	await app.lists("Staged Changes: AGENTS.md M, AGENTS.md docs M, Größe v1.2.md docs/specs A | Changes: weekly-list.md docs/specs D, wells.csv registry M, seed.sql schema D");
 	await app.hover("Changes");
 	await app.click("Stage All Changes");
 	await app.lists("Staged Changes: AGENTS.md M, AGENTS.md docs M, Größe v1.2.md docs/specs R, wells.csv registry M, seed.sql schema D");
-	await atRest(app);
 	await app.hover("Staged Changes");
 	await app.click("Unstage All Changes");
 	await app.lists(`Changes: ${ALL}`);
 	expect(app.git("status", "--porcelain")).toBe(before);
 
-	await atRest(app);
 	await app.click("View changes as tree");
 	await app.hover("docs 3");
 	await app.click("Stage changes in docs");
@@ -219,7 +216,7 @@ test("a file is let go of only after the question, with what was typed and not w
 	await app.toEnd();
 	await app.type("/* Typed;");
 	await app.keys("mod+alt+g");
-	const ALL = "Staged Changes: Depths.ssl src/Wells M | Changes: AGENTS.md M, wells.csv registry M, Depths.ssl src/Wells M, Notes v1.2.txt U";
+	const ALL = "Staged Changes: Depths.ssl src/Wells M | Changes: AGENTS.md M, Notes v1.2.txt U, wells.csv registry M, Depths.ssl src/Wells M";
 	await app.lists(ALL);
 	await onRow(app, "Changes", "Depths.ssl", "Discard the changes to Depths.ssl");
 	await app.sees("The file goes back to what git has of it, and the unsaved changes in the editor go with them.");
@@ -235,7 +232,6 @@ test("a file is let go of only after the question, with what was typed and not w
 	const [agents, wells] = [WELLS["AGENTS.md"]!, WELLS["registry/wells.csv"]!];
 	const texts = () => ["AGENTS.md", "registry/wells.csv", "Notes v1.2.txt", "src/Wells/Depths.ssl"].map((path) => app.disk(path));
 	const discardAll = async () => {
-		await atRest(app);
 		await app.hover("Changes");
 		await app.click("Discard All Changes…");
 		await app.sees("Discard unstaged changes? This will restore 2 modified files (each text file is kept in local history first). 1 untracked file is skipped");
@@ -243,7 +239,6 @@ test("a file is let go of only after the question, with what was typed and not w
 	};
 	await discardAll();
 	await app.keys("escape");
-	await atRest(app);
 	await app.lists(ALL.replace(", Depths.ssl src/Wells M", ""));
 	expect(texts()).toEqual([`${agents}/* On the disk;\n`, `${wells}/* On the disk;\n`, "Mine\n", DEEP]);
 	await discardAll();

@@ -11,6 +11,7 @@ import { jsonProblem } from "../shared/jsonCheck";
 import { parseJsonc } from "../shared/jsonc";
 import { collapsePath } from "../shared/paths";
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type SettingsScope, type ThemeFile } from "../shared/protocol";
+import { defaultValueForSetting, settingValueEqual } from "../shared/settingsSchema";
 import { HOUSE_STYLE } from "../shared/styleProfile";
 import { sameWorkspaceId } from "../shared/workspaceFile";
 import { isLocalModelRef } from "./agent";
@@ -612,7 +613,10 @@ export class SettingsStore {
 				for (const [key, value] of Object.entries(patch)) {
 					if (UNSAFE_KEYS.has(key) || value === undefined) continue;
 					if (scope !== "user" && USER_ONLY_SETTINGS.has(key)) continue;
-					if (value === null) delete next[key];
+					// One's own file has what differs from the default, and no more, as in VS Code. In a project's file a default
+					// stands: it holds for a colleague whose own setting is another one. Reset takes it out there.
+					const usual = scope === "user" && settingValueEqual(value, defaultValueForSetting(key as keyof Settings));
+					if (value === null || usual) delete next[key];
 					else next[key] = value;
 				}
 			}

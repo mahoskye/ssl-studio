@@ -43,6 +43,7 @@ import {
 } from "../src/shared/markdownTables";
 import { isInside, relativeTo } from "../src/shared/paths";
 import { toggled } from "./toggled";
+import { growth, LINEAR } from "./growth";
 
 describe("Round 4C — paths.ts containment & traversal hardening", () => {
 	test("isInside collapses . and .. segments so path traversal returns false", () => {
@@ -69,18 +70,13 @@ describe("Round 4C — htmlComments.ts linear scanner & prose protection", () =>
 	});
 
 	test("handles adversarial repeated comments in linear time (no ReDoS)", () => {
-		/** The quickest of five: what else the computer is at slows some of them, a slow scanner all. */
-		const quickest = (work: () => void) =>
-			Math.min(...Array.from({ length: 5 }, () => {
-				const t0 = performance.now();
-				work();
-				return performance.now() - t0;
-			}));
-		const payload = "<!---->".repeat(100) + "x";
-		expect(quickest(() => expect(isStandaloneHtmlComment(payload)).toBe(false))).toBeLessThan(5);
+		const payload = (n: number) => `${"<!---->".repeat(n)}x`;
+		expect(growth(payload, isStandaloneHtmlComment)).toBeLessThan(LINEAR);
+		expect(isStandaloneHtmlComment(payload(100))).toBe(false);
 
-		const unclosed = "<!--".repeat(2000);
-		expect(quickest(() => expect(closedHtmlCommentSpans(unclosed)).toEqual([]))).toBeLessThan(20);
+		const unclosed = (n: number) => "<!--".repeat(n);
+		expect(growth(unclosed, closedHtmlCommentSpans)).toBeLessThan(LINEAR);
+		expect(closedHtmlCommentSpans(unclosed(2000))).toEqual([]);
 	});
 });
 
@@ -237,6 +233,32 @@ describe("Round 4C — frontMatter.ts YAML round-trip, BOM/template insertion, u
 		expect(frontMatter(removed).values.specs).toBeUndefined();
 	});
 
+	test("the remark behind a value stays behind the new one, and a # of the value is no remark", () => {
+		const doc = (...lines: string[]) => `---\r\n${lines.join("\r\n")}\r\n---\r\n\r\n# The round\r\n`;
+		const set = (line: string, value: string) => withFrontMatter(doc("title: Wells", line, "owner: Sam"), "status", value)!.split("\r\n")[2];
+		expect(set("status: draft   # until the wells are read", "approved")).toBe("status: approved   # until the wells are read");
+		expect(set("status:  # not known yet", "draft")).toBe("status: draft  # not known yet");
+		expect(set('status: "well # 7"\t# the deep one', "well")).toBe("status: well\t# the deep one");
+		expect(set("status: 'Sam''s # 7' # his", "well")).toBe("status: well # his");
+		expect(set("status: it's read # by eye", "read")).toBe("status: read # by eye");
+		// No remark: within quotes, or with no blank before it.
+		expect(set('status: "well # 7"', "well")).toBe("status: well");
+		expect(set("status: well#7", "well")).toBe("status: well");
+		expect(set("status:#draft", "x")).toBe("status: x");
+		expect(set('status: "the \\"deep\\" # 7" # his', "well")).toBe("status: well # his");
+		expect(set('status: {well: "W # 7", dug: \'by # 2\'} # two', "well")).toBe("status: well # two");
+		expect(frontMatter(doc("a: well#7", "b: it's read # by eye", "c: 'Sam''s # 7' # his")).values).toEqual({ a: "well#7", b: "it's read", c: "Sam's # 7" });
+		expect(frontMatter(doc("a:#7 # by eye", "b:# 7", "c:", "  - # none yet", "  - #8", "  -\t9 # by eye")).values).toEqual({ a: "#7", b: "# 7", c: ["", "", "9"] });
+		// Everything but the value is as it was, and so are the lists.
+		expect(withFrontMatter(doc("title: Wells", "status: draft # a", "owner: Sam # b"), "status", "done")).toBe(doc("title: Wells", "status: done # a", "owner: Sam # b"));
+		const flow = doc('tags: [deep, "no # 7", dry] # of the wells', "owner: Sam");
+		expect(addToFrontMatterList(flow, "tags", "new")).toBe(doc('tags: [deep, "no # 7", dry, new] # of the wells', "owner: Sam"));
+		expect(removeFromFrontMatterList(flow, "tags", "deep")).toBe(doc('tags: ["no # 7", dry] # of the wells', "owner: Sam"));
+		expect(replaceInFrontMatterList(flow, "tags", "dry", "wet")).toBe(doc('tags: [deep, "no # 7", wet] # of the wells', "owner: Sam"));
+		expect(replaceInFrontMatterList(doc("tags:", "  - deep # over 30 m", "  - dry"), "tags", "deep", "low")).toBe(doc("tags:", "  - low # over 30 m", "  - dry"));
+		expect(replaceInFrontMatterList(doc("tags:", "  -  deep # over 30 m", "  - \tdry\t# in May"), "tags", "dry", "low")).toBe(doc("tags:", "  -  deep # over 30 m", "  - \tlow\t# in May"));
+	});
+
 	test("formatFrontMatterInnerReplacement preserves trailing newlines when pressing Enter in YAML editor", () => {
 		const lf = "---\nticket: DEMO-1\n---\n\n# Body\n";
 		const span = frontMatterInnerSpan(lf)!;
@@ -362,13 +384,13 @@ describe("Round 4C — docLinks.ts traversal, label safety, heading rewrites, co
 
 describe("Round 4C — listIndent.ts & markdownEdit.ts ReDoS, checkboxes, headings, TOC, wraps, images, and fences", () => {
 	test("linear blockquote scanning prevents ReDoS on 50 nested quotes", () => {
-		const evil = "> ".repeat(50) + "plain";
-		const t0 = performance.now();
+		const quoted = (n: number) => `${"> ".repeat(n)}plain`;
+		const evil = quoted(50);
+		for (const read of [parseListLine, toggleCheckboxLine, (line: string) => smartListIndent(line, "indent"), (line: string) => smartListBackspace(line, line.length)]) expect(growth<string>(quoted, read)).toBeLessThan(LINEAR);
 		expect(parseListLine(evil)).toBeNull();
 		expect(toggleCheckboxLine(evil)).toBe(`${"> ".repeat(50)}- [ ] plain`);
 		expect(smartListIndent(evil, "indent")).toBeNull();
 		expect(smartListBackspace(evil, evil.length)).toBeNull();
-		expect(performance.now() - t0).toBeLessThan(20);
 	});
 
 	test("- [x](url) is never misclassified or mutated as a task checkbox", () => {

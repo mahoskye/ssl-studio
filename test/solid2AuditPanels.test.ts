@@ -5,7 +5,6 @@ import { createEffect, createMemo, createRoot, createSignal, flush, onCleanup, o
 import { frontMatter, frontMatterInnerSpan } from "../src/shared/frontMatter";
 import { getPath, HOUSE_STYLE, SERVER_DEFAULTS, setPath } from "../src/shared/styleProfile";
 import { createAsyncQuery } from "../src/view/asyncQuery";
-import { defaultMarkdownPanelTab } from "../src/view/panels/markdownBridge";
 
 // Minimal headless browser & Monaco shims so view modules load cleanly under Bun.
 const storage = new Map<string, string>();
@@ -154,7 +153,7 @@ describe("Solid 2.0.3 Audit — Search.tsx HitRow reactivity & toggleQueryToken"
 		const runHead = src.slice(runStart, runStart + 500);
 		expect(runHead).toContain("setDocFilterNote(\"\");");
 		expect(runHead).toContain("if (!rawQuery) {");
-		expect(runHead).toContain("setHits([]);");
+		expect(runHead).toContain("listFound();");
 		expect(runHead).toContain("setAsked(\"\");");
 		expect(runHead).toContain("setEffectiveAsked(\"\");");
 		expect(runHead).toContain("setStatus(\"idle\");");
@@ -445,58 +444,102 @@ describe("Solid 2.0.3 Audit — Objects.tsx auto-default Markdown tab tracks doc
 		expect(applyPart).toContain("if (!info.loading) lastAutoDefaultMdPath = info.key;");
 	});
 
-	test("ticket Markdown tab without YAML frontmatter switches to Info once docsLoading finishes", () => {
-		let lastAutoDefaultMdPath = "";
-		const ctx = createRoot((dispose) => {
-			const [activePath, setActivePath] = createSignal<string | null>("/ws/docs/tickets/LIMS-42.md");
-			const [docsLoading, setDocsLoading] = createSignal(true);
-			const [docs, setDocs] = createSignal<{ group: string; ticket?: string; path: string }[]>([]);
-			const [activeTab, setActiveTab] = createSignal<"info" | "outline">("outline");
-
-			const mdAutoDefault = createMemo(
-				() => {
-					const p = activePath();
-					if (!p || !/\.md$/i.test(p)) return null;
-					const key = p.toLowerCase();
-					const loading = docsLoading();
-					const isTicketDoc = docs().some((f) => f.group === "tickets" && f.ticket && f.path.toLowerCase() === key);
-					return { key, loading, isTicketDoc };
-				},
-				{
-					equals: (a, b) =>
-						a === b ||
-						(Boolean(a && b) && a!.key === b!.key && a!.loading === b!.loading && a!.isTicketDoc === b!.isTicketDoc),
-				},
-			);
-
-			createEffect(mdAutoDefault, (info) => {
-				if (!info) return;
-				if (info.key === lastAutoDefaultMdPath) return;
-				setActiveTab(defaultMarkdownPanelTab(info.isTicketDoc, null));
-				if (!info.loading) lastAutoDefaultMdPath = info.key;
-			});
-			return { setActivePath, setDocsLoading, setDocs, activeTab, dispose };
-		});
+	test("ticket Markdown tab without YAML frontmatter switches to Info once docsLoading finishes", async () => {
+		// The app's own list of documents and its own panel, against a backend that answers when the test lets it.
+		const view = await import("./viewWithFakeServer");
+		const { docsLoading, useProject } = await import("../src/view/project");
+		const { Objects } = await import("../src/view/panels/Objects");
+		const { activeMarkdownTab, chooseMarkdownPanelTab, setActiveMarkdownTab } = await import("../src/view/panels/markdownBridge");
+		const { monaco } = await import("../src/view/editor/monaco");
+		const doc = (name: string, more: object) => ({ group: "tickets", name, path: `/ws/docs/tickets/${name}`, exists: true, title: name, ...more });
+		const listed = [doc("WL-7.md", { ticket: "WL-7" }), doc("reading-a-gauge.md", {})];
+		const waiting: (() => void)[] = [];
+		const answer = async () => {
+			await view.until(() => waiting.length > 0);
+			waiting.shift()!();
+			await view.until(() => (flush(), !docsLoading()));
+			flush();
+		};
+		const open = async (path: string) => {
+			await view.openFile(path, { keep: true });
+			flush();
+			return activeMarkdownTab();
+		};
+		await view.connectTestRpc();
+		const uriOf = monaco.Uri.file;
+		let dispose = () => {};
 		try {
-			// Initial flush while docs are still loading: tab is outline and path is NOT latched yet.
+			view.resetAll();
+			view.first.answers = (method) => (method === "docs" ? new Promise((done) => waiting.push(() => done(listed))) : undefined);
+			for (const [path, text] of [["tickets/WL-7.md", "# The list names every well\n"], ["tickets/reading-a-gauge.md", "# Reading a gauge\n"], ["levels.md", "# Levels\n"], ["rain.md", "---\nstatus: open\n---\n# Rain\n"]])
+				view.files.disk.set(`/ws/docs/${path}`, { text: text!, mtime: 1 });
+			setActiveMarkdownTab("outline");
+			createRoot((d) => ((dispose = d), useProject(), Objects()));
 			flush();
-			expect(ctx.activeTab()).toBe("outline");
-			expect(lastAutoDefaultMdPath).toBe("");
 
-			// Docs finish loading with LIMS-42 ticket entry: effect re-runs, switches to Info, and latches.
-			ctx.setDocs([{ group: "tickets", ticket: "LIMS-42", path: "/ws/docs/tickets/LIMS-42.md" }]);
-			ctx.setDocsLoading(false);
-			flush();
-			expect(ctx.activeTab()).toBe("info");
-			expect(lastAutoDefaultMdPath).toBe("/ws/docs/tickets/lims-42.md");
+			// Nobody knows yet that it is a ticket's.
+			expect([await open("/ws/docs/tickets/WL-7.md"), docsLoading()]).toEqual(["outline", true]);
+			await answer();
+			expect(activeMarkdownTab()).toBe("info");
 
-			// Switching to a plain non-ticket Markdown file updates to outline and latches.
-			ctx.setActivePath("/ws/docs/readme.md");
+			// One with properties has Info at once: that stands in the document itself, and nothing has to be listed for it.
+			setActiveMarkdownTab("outline");
+			setState((s) => void s.treeVersion++);
 			flush();
-			expect(ctx.activeTab()).toBe("outline");
-			expect(lastAutoDefaultMdPath).toBe("/ws/docs/readme.md");
+			expect([await open("/ws/docs/rain.md"), docsLoading()]).toEqual(["info", true]);
+			await answer();
+			expect(activeMarkdownTab()).toBe("info");
+			setActiveMarkdownTab("outline");
+			expect(await open("/ws/docs/tickets/WL-7.md")).toBe("info");
+
+			// It is said once: whoever looks at the outline since is not taken from it when the documents are listed again.
+			setActiveMarkdownTab("outline");
+			setState((s) => void s.treeVersion++);
+			flush();
+			await answer();
+			expect(activeMarkdownTab()).toBe("outline");
+
+			// A document that is given a ticket later stays as it was opened, though it was opened while they were listed.
+			setState((s) => void s.treeVersion++);
+			flush();
+			setActiveMarkdownTab("info");
+			expect([await open("/ws/docs/levels.md"), docsLoading()]).toEqual(["outline", true]);
+			await answer();
+			listed.push({ ...doc("WL-8", { ticket: "WL-8" }), path: "/ws/docs/levels.md" });
+			setState((s) => void s.treeVersion++);
+			flush();
+			await answer();
+			expect(activeMarkdownTab()).toBe("outline");
+			listed.pop();
+			setState((s) => void s.treeVersion++);
+			flush();
+			await answer();
+
+			// One with properties has Info, and any other its outline, one that lies among the tickets too.
+			expect(await open("/ws/docs/rain.md")).toBe("info");
+			expect(await open("/ws/docs/levels.md")).toBe("outline");
+			setActiveMarkdownTab("info");
+			expect(await open("/ws/docs/tickets/reading-a-gauge.md")).toBe("outline");
+			// On Windows a drive has two spellings, and the list need not have the one that the editor goes by.
+			const drive = (path: string) => path.replace(/^[A-Z](?=:)/, (letter) => letter.toLowerCase());
+			monaco.Uri.file = (path: string) => uriOf(drive(path));
+			listed.push({ ...doc("WL-9.md", { ticket: "WL-9" }), path: "C:/ws/docs/tickets/WL-9.md" });
+			for (const path of ["C:/ws/docs/tickets/WL-9.md", "c:/ws/docs/tickets/WL-9.md"]) view.files.disk.set(path, { text: "# The list names every gauge\n", mtime: 1 });
+			setState((s) => void s.treeVersion++);
+			flush();
+			await answer();
+			setActiveMarkdownTab("outline");
+			expect([await open("C:/ws/docs/tickets/WL-9.md"), view.state.groups[0]!.active]).toEqual(["info", "c:/ws/docs/tickets/WL-9.md"]);
+			monaco.Uri.file = uriOf;
+			// The one that somebody chose stays, whatever is opened. The app has no way back from that, and so nothing that asks
+			// for a tab chosen by itself can come after this in the file.
+			chooseMarkdownPanelTab("outline");
+			expect([await open("/ws/docs/tickets/WL-7.md"), await open("/ws/docs/rain.md")]).toEqual(["outline", "outline"]);
 		} finally {
-			ctx.dispose();
+			monaco.Uri.file = uriOf;
+			dispose();
+			view.resetAll();
+			await view.disconnectTestRpc();
 		}
 	});
 });

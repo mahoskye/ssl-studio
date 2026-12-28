@@ -878,12 +878,14 @@ describe("B3-8: a character typed with AltGr or Option starts an edit", () => {
 			}
 			// A control character is not typed (some engines name Backspace or Delete so).
 			for (const key of ["\b", "\t", "\r", "\u001b", "\u007f"]) expect(typedCharacter({ key }, os)).toBeNull();
-			// Alt+arrows move a row or a column; Ctrl+arrows and Alt+Shift+arrows are not the table's.
+			// Alt+arrows move a row or a column, Ctrl+arrows go to the edge of the filled cells; Alt+Shift+arrows are not the table's.
 			for (const key of ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]) {
 				expect(keyActsOnCell({ key }, os)).toBe(true);
 				expect(keyActsOnCell({ key, shiftKey: true }, os)).toBe(true);
 				expect(keyActsOnCell({ key, altKey: true }, os)).toBe(true);
-				expect(keyActsOnCell({ key, ctrlKey: true }, os)).toBe(false);
+				expect(keyActsOnCell({ key, ctrlKey: true }, os)).toBe(true);
+				expect(keyActsOnCell({ key, ctrlKey: true, shiftKey: true }, os)).toBe(true);
+				expect(keyActsOnCell({ key, ctrlKey: true, altKey: true }, os)).toBe(false);
 				expect(keyActsOnCell({ key, altKey: true, shiftKey: true }, os)).toBe(false);
 			}
 			for (const key of ["Enter", "F2", "ContextMenu"]) expect(keyActsOnCell({ key }, os)).toBe(true);

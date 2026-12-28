@@ -73,6 +73,7 @@ import { matchWords } from "./quickRank";
 import { AgentSettingsSection } from "./settings/AgentSettingsSection";
 import { DebugSettingsSection } from "./settings/DebugSettingsSection";
 import { clearSessionAuthSecret } from "./debug/store";
+import { jsonUnsavedIn, recallDrafts } from "./settings/drafts";
 import { SettingsJsonEditor } from "./settings/SettingsJsonEditor";
 import { StorageLimitsSection } from "./settings/StorageLimitsSection";
 import { session } from "./lsp/session";
@@ -1143,6 +1144,14 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 		);
 	};
 
+	// Text typed as JSON is not seen among the settings themselves, nor under another scope: its own says that there is some.
+	void recallDrafts();
+	const unsavedPill = () => (
+		<span class="settings-pill accent" title="Text in Settings (JSON) that is not saved">
+			Unsaved
+		</span>
+	);
+
 	const anySettingVisible = createMemo(() => SETTINGS_CATEGORIES.some((cat) => showCat(cat.id)));
 
 	return (
@@ -1169,6 +1178,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 							<button
 								type="button"
 								class="settings-search-clear"
+								data-clears-filter=""
 								title="Clear search"
 								aria-label="Clear search"
 								onClick={() => setSettingsQuery("")}
@@ -1248,6 +1258,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 						<Show when={userModCount() > 0}>
 							<span class="settings-tab-count">{userModCount()}</span>
 						</Show>
+						<Show when={jsonUnsavedIn("user", state.workspace)}>{unsavedPill()}</Show>
 					</button>
 					<button
 						type="button"
@@ -1265,6 +1276,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 						<Show when={wsModCount() > 0}>
 							<span class="settings-tab-count">{wsModCount()}</span>
 						</Show>
+						<Show when={jsonUnsavedIn("workspace", state.workspace)}>{unsavedPill()}</Show>
 					</button>
 					<Show when={isMultiRootWorkspace()}>
 						<button
@@ -1282,6 +1294,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 							<Show when={folderModCount() > 0}>
 								<span class="settings-tab-count">{folderModCount()}</span>
 							</Show>
+							<Show when={jsonUnsavedIn("folder", state.workspace)}>{unsavedPill()}</Show>
 						</button>
 						<Show when={activeScope() === "folder"}>
 							<select
@@ -2063,7 +2076,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 								No settings match{settingsQuery().trim() ? ` “${settingsQuery().trim()}”` : ""}.
 								<Show when={activeFilterChips().length > 0}>
 									{" "}
-									<button type="button" class="link" onClick={() => setSettingsQuery("")}>
+									<button type="button" class="link" data-clears-filter="" onClick={() => setSettingsQuery("")}>
 										Clear filters
 									</button>
 								</Show>

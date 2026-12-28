@@ -207,4 +207,5 @@ project's (`project.toml`), what the IDE saved for the workspace.
 - Fixtures are SSL written for this repository, plus examples from the public
   style guide and reference site. Never work code.
 - The round-trip property for blocks mode runs over every fixture.
-- UI checks with Playwright against the webview build where it can run.
+- What a person does is tested in the running app: the released page, the app's own
+  host and a headless Chromium ([ADR 0119](adr/0119-the-everyday-tasks-are-tested-in-the-running-app.md)).

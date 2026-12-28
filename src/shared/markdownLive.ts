@@ -374,6 +374,9 @@ function inline(line: string, from: number, to: number, n: number, out: LiveMark
 	const runs: Run[] = [];
 	/** Where "]]" was last looked for and not found: it is not there further on either. */
 	let noDouble = false;
+	/** Where the square and the round brackets of the rest of the stretch end, once one of them is come to. */
+	let square: Map<number, number> | undefined;
+	let round: Map<number, number> | undefined;
 	let i = from;
 	while (i < to) {
 		const ch = line[i]!;
@@ -444,8 +447,8 @@ function inline(line: string, from: number, to: number, n: number, out: LiveMark
 					continue;
 				}
 			}
-			const shut = bracketEnd(line, open, to);
-			const paren = shut > 0 && line[shut + 1] === "(" ? parenEnd(line, shut + 1, to) : -1;
+			const shut = (square ??= pairEnds(line, open, to, "[", "]")).get(open) ?? -1;
+			const paren = shut > 0 && line[shut + 1] === "(" ? ((round ??= pairEnds(line, open, to, "(", ")")).get(shut + 1) ?? -1) : -1;
 			// Round brackets after square ones are a link's only when an address could stand in them: one with no space.
 			if (paren > 0 && DESTINATION.test(line.slice(shut + 2, paren).trim())) {
 				// A link with no words (a picture with no description) stays as written: there would be nothing to see.
@@ -519,24 +522,18 @@ function pair(runs: Run[], push: (start: number, end: number, kind: LiveKind) =>
 	}
 }
 
-/** The "]" that closes the "[" at `open`, brackets inside it counted; -1 when it is not closed before `to`. */
-function bracketEnd(line: string, open: number, to: number): number {
-	let depth = 0;
-	for (let i = open; i < to; i++) {
+/**
+ * The ends of the pairs that begin with `first` between `from` and `to`, by where each begins: pairs inside a pair are
+ * counted, and what nothing closes is not in it. Gone through once for the whole stretch: a line of brackets that
+ * nothing closes was read to its end from each of them.
+ */
+function pairEnds(line: string, from: number, to: number, first: string, last: string): Map<number, number> {
+	const ends = new Map<number, number>();
+	const open: number[] = [];
+	for (let i = from; i < to; i++) {
 		if (line[i] === "\\") i++;
-		else if (line[i] === "[") depth++;
-		else if (line[i] === "]" && --depth === 0) return i;
+		else if (line[i] === first) open.push(i);
+		else if (line[i] === last && open.length) ends.set(open.pop()!, i);
 	}
-	return -1;
-}
-
-/** The ")" that closes the "(" at `open`, round brackets inside the address counted; -1 when it is not closed before `to`. */
-function parenEnd(line: string, open: number, to: number): number {
-	let depth = 0;
-	for (let i = open; i < to; i++) {
-		if (line[i] === "\\") i++;
-		else if (line[i] === "(") depth++;
-		else if (line[i] === ")" && --depth === 0) return i;
-	}
-	return -1;
+	return ends;
 }

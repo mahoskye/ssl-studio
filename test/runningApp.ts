@@ -101,6 +101,8 @@ async function named(half: string, page: string) {
 	}
 }
 async function build(): Promise<string> {
+	// Without it the page is built all the same, and stays empty.
+	if (!existsSync(join(ROOT, "src/view/public/onig.wasm"))) throw new Error("src/view/public/onig.wasm is missing. Run: bun scripts/assets.ts");
 	const hash = createHash("sha256");
 	for (const path of sources()) hash.update(path.slice(ROOT.length)).update("\0").update(readFileSync(path)).update("\0");
 	const name = `ssl-studio-page-${hash.digest("hex").slice(0, 16)}`;
@@ -363,7 +365,7 @@ export type SetUp = {
 	mac?: boolean;
 };
 
-type How = { button?: "left" | "right"; count?: number; modifiers?: number };
+type How = { button?: "left" | "right"; count?: number; modifiers?: number; pause?: number };
 export const RIGHT: How = { button: "right" };
 export const DOUBLE: How = { count: 2 };
 export const SHIFT: How = { modifiers: 8 };

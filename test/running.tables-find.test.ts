@@ -66,9 +66,9 @@ test("rows are sorted by two columns, numbers by their value, and the order is w
 	expect(await shown(app)).toBe("1 2 3 4 5 6");
 	await app.keys("mod+z");
 	await saves(app, GAUGES);
-	// A third click takes the sort away again.
+	// The empty one is last both ways, and a third click takes the sort away again.
 	await app.click("Gauge");
-	expect(await shown(app)).toBe("6 3 2 5 4 1");
+	expect(await shown(app)).toBe("3 2 5 4 1 6");
 	await app.click("Gauge");
 	expect(await shown(app)).toBe("1 4 2 5 3 6");
 	await app.click("Gauge");

@@ -96,7 +96,7 @@ test("a script with text that is not saved is dragged into the second folder: th
 	await app.sees("Move Depths.ssl into stations?");
 	expect(app.there("src/Wells/Depths.ssl")).toBe(true);
 	await app.keys("enter");
-	await app.sees("One place in docs/wells.md still says the old name, Depths.ssl.");
+	await app.sees("One link in docs/wells.md leads to Depths.ssl, which has moved.");
 	await app.click("Update it");
 	await app.saved("docs/wells.md", WELLS.replace("../src/Wells/Depths.ssl", "../../stations/Depths.ssl"));
 	expect(app.disk("../stations/Depths.ssl")).toBe("/* Depths;\r\n/* In May;\r\n");

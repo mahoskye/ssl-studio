@@ -2,6 +2,7 @@
 // as `design/<name>.plan.json` (ADR 0005). The chart is a view of this text;
 // every chart edit is a text edit, so one undo history serves both. No SSL is
 // read or written here (ADR 0003).
+import { jsonProblem } from "../../shared/jsonCheck";
 import { keepJson } from "../../shared/jsonKeep";
 
 export type NodeKind = "start" | "end" | "step" | "decision" | "call";
@@ -163,12 +164,18 @@ export function newPlan(title: string): Plan {
 	};
 }
 
-export function parsePlan(text: string): { plan: Plan; error?: undefined } | { plan?: undefined; error: string } {
+/** The plan of a text, or why there is none, with the place in the text that the reason names. */
+export function parsePlan(text: string): { plan: Plan; error?: undefined; at?: undefined } | { plan?: undefined; error: string; at?: { line: number; column: number } } {
 	let raw: unknown;
 	try {
 		raw = JSON.parse(text);
 	} catch (e: any) {
-		return { error: `Not valid JSON: ${e?.message ?? e}` };
+		// The words of the engine differ from one system to the next, and not all of them say where.
+		const found = jsonProblem(text);
+		if (!found) return { error: `Not valid JSON: ${e?.message ?? e}` };
+		const before = text.slice(0, found.offset).split("\n");
+		const at = { line: before.length, column: before.at(-1)!.length + 1 };
+		return { error: `Not valid JSON: line ${at.line}, column ${at.column}: ${found.message}`, at };
 	}
 	if (!isObject(raw)) return { error: "A plan is one JSON object." };
 	if (raw.version !== 1) return { error: `This plan is version ${JSON.stringify(raw.version)}; SSL Studio reads version 1.` };
@@ -177,7 +184,10 @@ export function parsePlan(text: string): { plan: Plan; error?: undefined } | { p
 	const nodes: PlanNode[] = [];
 	for (const n of raw.nodes) {
 		if (!isObject(n) || typeof n.id !== "string" || typeof n.text !== "string") return { error: 'Each node needs an "id" and a "text".' };
-		if (!KINDS.has(String(n.kind))) return { error: `Node ${n.id} has an unknown kind: ${JSON.stringify(n.kind)}.` };
+		if (!KINDS.has(String(n.kind))) {
+			const line = scanPlanJson(text).nodes.find((entry) => entry.id === n.id)?.idLine;
+			return { error: `Node ${n.id} has an unknown kind: ${JSON.stringify(n.kind)}.`, ...(line ? { at: { line, column: 1 } } : {}) };
+		}
 		nodes.push(sanitizeNode(n));
 	}
 	const edges: PlanEdge[] = [];

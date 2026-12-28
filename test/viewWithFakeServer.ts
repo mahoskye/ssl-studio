@@ -8,6 +8,7 @@ import { withBrowse } from "./browseStandIn";
 import { resolve } from "node:path";
 import { flush, snapshot } from "solid-js";
 import { DEFAULT_SETTINGS, type BackendEvents } from "../src/shared/protocol";
+import { whenDelivered } from "./late";
 import { withEdits } from "./withEdits";
 
 // --- Headless browser & Monaco shims (compatible superset of r2cEditorTabsState.test.ts / r8cStateKeysQuickPick.test.ts) ---
@@ -391,7 +392,7 @@ class TestRpcSocket extends EventTarget {
 					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id, error: String(err?.message ?? err) }) }));
 				},
 			)
-			.finally(() => asked.delete(id));
+			.finally(() => whenDelivered(() => asked.delete(id)));
 	}
 	close() {
 		this.readyState = 3;
@@ -473,11 +474,11 @@ export async function serverRuns(answers: (request: Sent) => unknown) {
 	await until(() => asked("initialize").length > 0);
 }
 
-/** What the work came to and how long it took; "still waiting" when it has not come back after two seconds. */
+/** What the work came to and how long it took; "still waiting" when it has not come back after ten seconds, longer than any wait the tests set. */
 export async function timed<T>(work: Promise<T>) {
 	const start = performance.now();
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	const result = await Promise.race([work, new Promise<"still waiting">((done) => (timer = setTimeout(() => done("still waiting"), 2000)))]);
+	const result = await Promise.race([work, new Promise<"still waiting">((done) => (timer = setTimeout(() => done("still waiting"), 10_000)))]);
 	clearTimeout(timer);
 	return { result, ms: performance.now() - start };
 }

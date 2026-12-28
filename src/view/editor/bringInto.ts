@@ -40,9 +40,5 @@ export function bringInto(page: Page, topOf: () => number, arrived: () => void) 
 		requestAnimationFrame(go);
 	};
 	go();
-	return {
-		stop,
-		/** Whether it is on its way there, or there and nobody has moved since. */
-		stays: () => !over || Math.abs(page.scrollTop - at) < PIXELS,
-	};
+	return { stop };
 }

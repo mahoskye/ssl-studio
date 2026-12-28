@@ -50,6 +50,17 @@ export function gitWorkspaceIdentity(): string {
 	return `${resetEpoch}\x1f${key}\x1f${canonical(ws.root)}\x1f${roots}`;
 }
 
+/**
+ * Says later whether the project of now was left for another one: from then on nobody is told what git answered. A folder
+ * that came to the project, or went from it, while git was at work is no other project. What git did is done, and what it
+ * said of it is said, the files it changed are read again, and the next step goes on.
+ */
+export function projectLeft(): () => boolean {
+	const epoch = resetEpoch;
+	const none = !snapshot(state).workspace;
+	return () => none || epoch !== resetEpoch;
+}
+
 function resetGitWorkspaceState() {
 	resetEpoch += 1;
 	asking += 1;
@@ -321,12 +332,12 @@ export async function stage(files: GitFile[]): Promise<boolean> {
 		notify("Cannot stage files in a read-only workspace folder.", "error");
 		return false;
 	}
-	const startId = gitWorkspaceIdentity();
+	const isStale = projectLeft();
 	return backend.gitStage(files.map((file) => file.path)).then(
 		async () => {
-			if (!startId || gitWorkspaceIdentity() !== startId) return false;
+			if (isStale()) return false;
 			await refreshGit();
-			if (gitWorkspaceIdentity() !== startId) return false;
+			if (isStale()) return false;
 			// git stages what is on disk: edits that are only in the editor are not in it, and that is said.
 			const curDirty = snapshot(state).dirty;
 			const unsaved = files.filter((file) => curDirty[canonical(file.path)]);
@@ -334,7 +345,7 @@ export async function stage(files: GitFile[]): Promise<boolean> {
 			return true;
 		},
 		(e) => {
-			if (startId && gitWorkspaceIdentity() === startId) failed("Not staged")(e);
+			if (!isStale()) failed("Not staged")(e);
 			return false;
 		},
 	);
@@ -361,16 +372,16 @@ export async function unstage(files: GitFile[], repoRoot?: string): Promise<void
 		notify("Cannot unstage files in a read-only workspace folder.", "error");
 		return;
 	}
-	const startId = gitWorkspaceIdentity();
+	const isStale = projectLeft();
 	const paths = unstagePaths(files, repoRoot ?? snapshot(state).workspace?.root);
 	if (!paths.length) return;
 	await backend.gitUnstage(paths).then(
 		async () => {
-			if (!startId || gitWorkspaceIdentity() !== startId) return;
+			if (isStale()) return;
 			await refreshGit();
 		},
 		(e) => {
-			if (!startId || gitWorkspaceIdentity() !== startId) return;
+			if (isStale()) return;
 			failed("Not unstaged")(e);
 		},
 	);
@@ -394,10 +405,10 @@ export function repoAt(repoRoot?: string) {
  * them is staged as well. Says whether to go on.
  */
 export async function savedForCommit(repoRoot?: string): Promise<boolean> {
-	const startId = gitWorkspaceIdentity();
+	const isStale = projectLeft();
 	// What was changed after the merge had staged it is asked about, also where that was a moment ago.
 	if (repoStatusFor(repoRoot)?.merging !== undefined) await refreshGit();
-	if (gitWorkspaceIdentity() !== startId) return false;
+	if (isStale()) return false;
 	const now = repoStatusFor(repoRoot);
 	if (!now) return true;
 	const roots = repoRootsFor(repoRoot);
@@ -416,9 +427,9 @@ export async function savedForCommit(repoRoot?: string): Promise<boolean> {
 	const SAVE = "Save and commit";
 	const WITHOUT = "Commit what is saved";
 	const answer = await choose(`${namesSaid(unsaved)} ${unsaved.length === 1 ? "has" : "have"} changes that are not saved.`, [SAVE, WITHOUT]);
-	if (!startId || gitWorkspaceIdentity() !== startId) return false;
+	if (isStale()) return false;
 	if (answer !== SAVE) return answer === WITHOUT;
-	for (const path of unsaved) if (!(await save(path)) || gitWorkspaceIdentity() !== startId) return false;
+	for (const path of unsaved) if (!(await save(path)) || isStale()) return false;
 	try {
 		if (staged.size) await backend.gitStage(unsaved);
 	} catch (e) {
@@ -426,7 +437,7 @@ export async function savedForCommit(repoRoot?: string): Promise<boolean> {
 		return false;
 	}
 	await refreshGit();
-	return gitWorkspaceIdentity() === startId;
+	return !isStale();
 }
 
 /** What git has of a file that is in conflict and holds no marks to settle it by; undefined for any other. */
@@ -443,9 +454,9 @@ export const isInConflict = (path: string): boolean => Boolean(repoForPath(path)
 export async function openConflict(path: string): Promise<void> {
 	const file = repoForPath(path)?.status?.files.find((each) => each.unstaged === "conflict" && canonical(each.path) === canonical(path));
 	if (file && !file.twoTexts && !isOwnRepository(file)) {
-		const startId = gitWorkspaceIdentity();
+		const isStale = projectLeft();
 		const inFolder = await backend.read(path).catch(() => null);
-		if (gitWorkspaceIdentity() !== startId) return;
+		if (isStale()) return;
 		return inFolder?.binary ? void (await openFile(path, { keep: true })) : chooseSide(file);
 	}
 	const open = documents.get(canonical(path));
@@ -456,7 +467,7 @@ export async function openConflict(path: string): Promise<void> {
 
 /** Asks which side a file is to be, where git could not put the two together. */
 async function chooseSide(file: GitFile): Promise<void> {
-	const startId = gitWorkspaceIdentity();
+	const isStale = projectLeft();
 	const OPEN = "Open the file";
 	const picked = await quickPick<string>({
 		title: baseName(file.path),
@@ -470,7 +481,7 @@ async function chooseSide(file: GitFile): Promise<void> {
 			{ label: OPEN, value: OPEN, description: "Settle it by hand, then stage it", icon: "go-to-file" as const },
 		].slice(0, file.gone === "both" ? 1 : undefined),
 	});
-	if (!picked || gitWorkspaceIdentity() !== startId) return;
+	if (!picked || isStale()) return;
 	if (picked === OPEN) return void (await openFile(file.path, { keep: true }));
 	if (picked === GIT_ACTIONS.incomingChanges || picked === GIT_ACTIONS.currentChanges) return showSide(file, picked === GIT_ACTIONS.currentChanges ? "current" : "incoming");
 	await takeSide(file, picked === GIT_ACTIONS.acceptCurrent ? "current" : "incoming");
@@ -478,10 +489,10 @@ async function chooseSide(file: GitFile): Promise<void> {
 
 /** What one side of a conflict changed in the text git compares both with, to be read beside the marks. Nothing here changes the file. */
 export async function showSide(file: GitFile, side: "current" | "incoming"): Promise<void> {
-	const startId = gitWorkspaceIdentity();
+	const isStale = projectLeft();
 	const name = baseName(file.path);
 	const [before, after] = await Promise.all([backend.gitBase(file.path, "before"), backend.gitBase(file.path, side === "current" ? "here" : "there")]).catch(() => [null, null] as const);
-	if (gitWorkspaceIdentity() !== startId) return;
+	if (isStale()) return;
 	if (after === null) return notify(`${name} is not text in git, or not in conflict any more: there is nothing of it to compare.`);
 	await openReview({
 		title: `${name}: ${side} changes`,
@@ -498,8 +509,7 @@ export async function showSide(file: GitFile, side: "current" | "incoming"): Pro
 
 /** Settles a file with one side of it, whole, and goes on to the next one in conflict. */
 export async function takeSide(file: GitFile, side: "current" | "incoming"): Promise<void> {
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const isStale = projectLeft();
 	if (isFileOrRepoReadOnly(file.path)) return notify("Cannot settle a conflict in a read-only workspace folder.", "error");
 	if (documents.get(canonical(file.path)) && snapshot(state).dirty[canonical(file.path)]) {
 		const TAKE = "Take it";
@@ -527,10 +537,10 @@ export async function takeSide(file: GitFile, side: "current" | "incoming"): Pro
 
 /** Takes a side in every place of a file that is in conflict. The rest stays as git put it together, and nothing is saved. */
 export async function takeEverywhere(path: string, side: Side): Promise<void> {
-	const startId = gitWorkspaceIdentity();
+	const isStale = projectLeft();
 	if (isFileOrRepoReadOnly(path)) return notify("Cannot settle a conflict in a read-only workspace folder.", "error");
 	await openConflict(path);
-	if (gitWorkspaceIdentity() !== startId) return;
+	if (isStale()) return;
 	const { takeAll, afterLastConflict } = await import("./editor/conflictMarks");
 	const model = documents.get(canonical(path))?.model;
 	if (!model || model.isDisposed()) return;
@@ -548,13 +558,13 @@ export async function openFirstConflict(repoRoot?: string): Promise<void> {
 
 /** Saves a file in which nothing is left to settle, stages it, and opens the next one that has something. */
 export async function stageSettled(path: string): Promise<void> {
-	const startId = gitWorkspaceIdentity();
+	const isStale = projectLeft();
 	// An undo since then may have brought a conflict back.
 	if (hasConflictMarks(documents.get(canonical(path))?.model.getValue() ?? "")) return openConflict(path);
 	if (snapshot(state).dirty[canonical(path)] && !(await save(canonical(path)))) return;
-	if (gitWorkspaceIdentity() !== startId) return;
+	if (isStale()) return;
 	await stage([{ path, staged: null, unstaged: "conflict", settled: true }]);
-	if (gitWorkspaceIdentity() !== startId) return;
+	if (isStale()) return;
 	const repo = repoForPath(path);
 	const status = repoStatusFor(repo?.root);
 	if (!repo || status?.files.some((each) => each.unstaged === "conflict" && !each.settled)) return openFirstConflict(repo?.root);
@@ -566,7 +576,7 @@ export async function stageSettled(path: string): Promise<void> {
 
 /** Commits what is staged. True when it was made. */
 export async function commit(message: string, repoRoot?: string, amend?: string): Promise<boolean> {
-	const startId = gitWorkspaceIdentity();
+	const isStale = projectLeft();
 	const primaryRoot = snapshot(state).workspace?.root ?? "";
 	const targetRoot = repoRoot ?? primaryRoot;
 	const targetCanon = targetRoot ? canonical(targetRoot) : "";
@@ -579,13 +589,13 @@ export async function commit(message: string, repoRoot?: string, amend?: string)
 	}
 	try {
 		const said = await (amend ? backend.gitAmend(message, amend, repoRoot) : backend.gitCommit(message, repoRoot));
-		if (!startId || gitWorkspaceIdentity() !== startId) return false;
+		if (isStale()) return false;
 		log(`git commit${amend ? " --amend" : ""}: ${said}`, "git", "info");
 		mention(`${amend ? "Changed the last commit" : "Committed"}: ${said}`);
 		await refreshGit();
 		return true;
 	} catch (e: any) {
-		if (!startId || gitWorkspaceIdentity() !== startId) return false;
+		if (isStale()) return false;
 		// git's own words: a check its repository runs may have refused the commit, and says why.
 		const msg = String(e?.message ?? e);
 		log(`git commit failed: ${msg}`, "git", "error");
@@ -597,8 +607,7 @@ export async function commit(message: string, repoRoot?: string, amend?: string)
 
 /** One step over the network, with the panel saying so meanwhile and what git said kept in Output. Null when the workspace went away. */
 export async function remoteStep(step: RemoteStep, repoRoot?: string, options?: RemoteOptions): Promise<GitRemoteResult | null> {
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const isStale = projectLeft();
 	const key = canonical(repoRoot ?? snapshot(state).workspace?.root ?? "");
 	setRemoteSteps((all) => ({ ...all, [key]: step }));
 	try {
@@ -614,6 +623,7 @@ export async function remoteStep(step: RemoteStep, repoRoot?: string, options?: 
 		await refreshGit();
 		return isStale() ? null : res;
 	} finally {
+		// In another project nothing is under way, or another step is.
 		if (!isStale())
 			setRemoteSteps((all) => {
 				const next = { ...all };
@@ -631,9 +641,7 @@ export async function discard(file: GitFile): Promise<void> {
 		notify("Cannot discard changes in a read-only workspace folder.", "error");
 		return;
 	}
-	const root = snapshot(state).workspace?.root;
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || snapshot(state).workspace?.root !== root || gitWorkspaceIdentity() !== startId;
+	const isStale = projectLeft();
 	const canon = canonical(file.path);
 	const name = baseName(file.path);
 	const untracked = file.unstaged === "untracked";
@@ -709,8 +717,7 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 		return;
 	}
 	if (eligible.length === 1 && !skippedUntracked.length) return discard(eligible[0]!);
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const isStale = projectLeft();
 	const untracked = eligible.filter((f) => f.unstaged === "untracked");
 	const tracked = eligible.filter((f) => f.unstaged !== "untracked");
 	const curDirty = snapshot(state).dirty;
@@ -799,8 +806,7 @@ export function repoRootsFor(repoRoot?: string): string[] {
  * while dirty tabs are flagged if changed on disk (ADR 0009). The caller gives the tree its new version afterwards, once.
  */
 export async function reconcileOpenTabsForRepo(repoRoot?: string): Promise<void> {
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const isStale = projectLeft();
 	const roots = repoRootsFor(repoRoot);
 	if (!roots.length) return;
 	const openPaths = [...documents.keys()].filter((p) => roots.some((r) => isInside(r, p)));
@@ -927,7 +933,7 @@ async function comparedNow(was: GitFile, staged: boolean): Promise<Compared | nu
 async function takeParts(path: string, unstage: boolean, changes: PartChange[], texts: { original: string; proposed: string }): Promise<boolean> {
 	const what = unstage ? "Not unstaged" : "Not staged";
 	if (isFileOrRepoReadOnly(path)) return notify(`${what}: the folder is open read-only.`, "error"), false;
-	const startId = gitWorkspaceIdentity();
+	const isStale = projectLeft();
 	// git takes what is on disk: lines that are only in the editor would be in the next commit and in no file.
 	if (!unstage && snapshot(state).dirty[canonical(path)]) {
 		notify(`${baseName(path)} has unsaved changes. Save it, then choose what to stage.`, "info", { label: "Save", run: () => void save(canonical(path)) });
@@ -937,12 +943,12 @@ async function takeParts(path: string, unstage: boolean, changes: PartChange[], 
 	try {
 		await backend.gitStageParts(path, { ...texts, changes, ...(unstage ? { unstage } : {}), ...(from ? { from } : {}) });
 	} catch (e: any) {
-		if (gitWorkspaceIdentity() !== startId) return false;
+		if (isStale()) return false;
 		notify(`${what}. ${String(e?.message ?? e)}`, "error");
 		await refreshGit();
 		return false;
 	}
-	if (gitWorkspaceIdentity() !== startId) return false;
+	if (isStale()) return false;
 	await refreshGit();
 	return true;
 }

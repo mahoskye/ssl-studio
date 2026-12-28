@@ -8,7 +8,7 @@ import { resolve } from "node:path";
 import { createEffect, createMemo, createRoot, createSignal, flush, snapshot } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
-import { DEFAULT_SETTINGS, type HistoryStats, type Settings, type SettingsScope, type Workspace } from "../src/shared/protocol";
+import { DEFAULT_SETTINGS, type HistoryStats, type KeptText, type Settings, type SettingsScope, type Workspace } from "../src/shared/protocol";
 import { type DialogOverlay, DialogQueue } from "../src/view/dialogQueue";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
@@ -253,6 +253,7 @@ const {
 	isFolderSettingsReadOnly,
 	isWorkspaceSettingsFile,
 	isWorkspaceSettingsReadOnly,
+	keepUnsavedOnLeave,
 	loadSettings,
 	save,
 	saveSetting,
@@ -701,7 +702,7 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 						expect(ctx.ctrl.draft()).toBe(userText);
 						expect(ctx.ctrl.externalChanged()).toBe(false);
 
-						// 2. Dirty scope switch: edit User draft -> switch to Workspace must load Workspace text, clear dirty/externalChanged, and keep loading()=false!
+						// 2. Dirty scope switch: edit User draft -> switch to Workspace must load Workspace text, unmarked, and keep loading()=false!
 						ctx.ctrl.updateDraft('{\n  "minimap": false,\n  "fontSize": 19\n}\n');
 						flush();
 						expect(ctx.ctrl.dirty()).toBe(true);
@@ -728,9 +729,15 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 						flush();
 						holdNextReload?.();
 						holdNextReload = null;
-						await until(() => !ctx.ctrl.loading() && ctx.ctrl.draft() === userText);
+						// What was typed for the User before is there again, and it is said that the file is another by now.
+						await until(() => !ctx.ctrl.loading() && ctx.ctrl.externalChanged());
 						expect(ctx.ctrl.loading()).toBe(false);
-						expect(ctx.ctrl.draft()).toBe(userText);
+						expect(ctx.ctrl.externalChanged()).toBe(true);
+						expect(ctx.ctrl.draft()).toBe('{\n  "minimap": false,\n  "fontSize": 19\n}\n');
+						expect(ctx.ctrl.dirty()).toBe(true);
+						ctx.ctrl.revertDraft();
+						flush();
+						await until(() => !ctx.ctrl.loading() && ctx.ctrl.draft() === userText);
 						expect(ctx.ctrl.externalChanged()).toBe(false);
 
 						// 4. External disk change while user has a dirty draft on the SAME scope flags externalChanged without clobbering user's edits!
@@ -761,6 +768,165 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 				});
 
 				expect(warnings).toEqual([]);
+			},
+		);
+	});
+
+	test("text typed as JSON goes to the store as it is typed, over a file that changed only when that is chosen, and is no longer kept once it is saved", async () => {
+		let onDisk = '{ "fontSize": 13 }\r\n';
+		let full = true;
+		const store = new Map<string, KeptText>();
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "settingsFile") return { path: "C:\\cfg\\settings.json", text: onDisk, exists: true, inWorkspace: false };
+				if (method === "saveSettingsFile") return (onDisk = String(args[1])), { effective: makeSettings({}), strippedUserOnly: [] };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: makeSettings({}) };
+				if (method === "unsavedKeep" && args[0] === "settings:") {
+					if (full) throw new Error("ENOSPC: no space left on device");
+					for (const each of args[1] as KeptText[]) store.set(each.path, each);
+					for (const path of args[2] as string[]) store.delete(path);
+				}
+				return null;
+			},
+			async () => {
+				const { leaveDraftsKept, unsavedDrafts } = await import("../src/view/settings/drafts");
+				const { ctrl, dispose } = createRoot((dispose) => ({ dispose, ctrl: useSettingsJsonState({ scope: "user", onSaved: () => {} }) }));
+				try {
+					// As a text box gives it back. The line ends that the file has are no change of it.
+					const AS_IT_IS = '{ "fontSize": 13 }\n';
+					await until(() => ctrl.draft() === AS_IT_IS);
+					for (const [text, unsaved] of [[`${AS_IT_IS} `, 1], [AS_IT_IS, 0], ['{ "fontSize": 21 }', 1], ['{ "fontSize": 22 }', 1]] as const) {
+						ctrl.updateDraft(text);
+						flush();
+						expect([ctrl.dirty(), unsavedDrafts()]).toEqual([unsaved === 1, unsaved]);
+					}
+					// It cannot be kept: closing would lose it, and asks, each time. Then it can, and nothing is asked.
+					for (let time = 0; time < 2; time++) {
+						const leaving = leaveDraftsKept();
+						await until(() => Boolean(currentDialogOverlay()));
+						finishDialogOverlay(currentDialogOverlay()!, null);
+						expect(await leaving).toBe(false);
+					}
+					full = false;
+					expect(await leaveDraftsKept()).toBe(true);
+					expect([...store.values()].map((each) => [each.text, each.saved?.text])).toEqual([['{ "fontSize": 22 }', AS_IT_IS]]);
+					// The file is another by now, which nobody told the editor.
+					onDisk = '{ "minimap": true }';
+					for (const answer of [null, "Overwrite what is on disk"]) {
+						const saving = ctrl.saveJson();
+						await until(() => Boolean(currentDialogOverlay()));
+						expect(onDisk).toBe('{ "minimap": true }');
+						finishDialogOverlay(currentDialogOverlay()!, answer && { button: answer, value: "" });
+						await saving;
+						flush();
+						expect(ctrl.draft()).toBe('{ "fontSize": 22 }');
+					}
+					expect(onDisk).toBe('{ "fontSize": 22 }');
+					await until(() => !store.size);
+					expect([ctrl.dirty(), unsavedDrafts(), store.size]).toEqual([false, 0, 0]);
+				} finally {
+					dispose();
+				}
+			},
+		);
+	});
+
+	test("the last of what is typed in Settings is sent as the page goes, though the store has not answered for what came before", async () => {
+		const sent: string[][] = [];
+		let answer = () => {};
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "settingsFile") return { path: "/cfg/settings.json", text: "{}", exists: true, inWorkspace: false };
+				if (method !== "unsavedKeep" || args[0] !== "settings:") return null;
+				sent.push((args[1] as KeptText[]).map((each) => each.text));
+				if (sent.length === 1) await new Promise<void>((done) => (answer = done));
+				return null;
+			},
+			async () => {
+				const { ctrl, dispose } = createRoot((dispose) => ({ dispose, ctrl: useSettingsJsonState({ scope: "user", onSaved: () => {} }) }));
+				try {
+					await until(() => ctrl.draft() === "{}");
+					for (const text of ["{ ", '{ "', '{ "z']) {
+						ctrl.updateDraft(text);
+						flush();
+					}
+					await until(() => sent.length > 0);
+					keepUnsavedOnLeave();
+					await until(() => sent.length > 1);
+					expect(sent).toEqual([["{ "], ['{ "z']]);
+				} finally {
+					ctrl.revertDraft();
+					flush();
+					answer();
+					await until(() => sent.length > 2);
+					dispose();
+				}
+			},
+		);
+	});
+
+	test("JSON that is not saved is marked under each scope that shows its file, which two scopes can share, and in no other project", async () => {
+		const wells: Workspace = { id: "/ws/wells", root: "/ws/wells", name: "wells", folders: [{ path: "/ws/wells", name: "wells", primary: true }, { path: "/ws/gauges", name: "gauges" }] };
+		const files: Record<string, string> = {};
+		const fileOf = ([scope, folder]: unknown[]) => (scope === "user" ? "/cfg/settings.json" : `${scope === "folder" ? folder : "/ws/wells"}/.ssl-studio/settings.json`);
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "settingsFile") return { path: fileOf(args), text: files[fileOf(args)] ?? "{}", exists: true, inWorkspace: true };
+				if (method === "saveSettingsFile") return (files[fileOf([args[0], args[2]])] = String(args[1])), { effective: makeSettings({}), strippedUserOnly: [] };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: makeSettings({}) };
+				return null;
+			},
+			async () => {
+				const { jsonUnsavedIn, unsavedIn } = await import("../src/view/settings/drafts");
+				setState((s) => {
+					s.workspace = structuredClone(wells);
+				});
+				flush();
+				const marked = () => (["user", "workspace", "folder"] as const).filter((scope) => jsonUnsavedIn(scope, wells));
+				const { at, setAt, ctrl, dispose } = createRoot((dispose) => {
+					const [at, setAt] = createSignal<[SettingsScope, string?]>(["workspace"]);
+					const scope = createMemo(() => at()[0]);
+					const folderRoot = createMemo(() => at()[1]);
+					return { dispose, at, setAt, ctrl: useSettingsJsonState({ get scope() { return scope(); }, get folderRoot() { return folderRoot(); }, onSaved: () => {} }) };
+				});
+				const shows = async (scope: SettingsScope, folder?: string) => {
+					setAt([scope, folder]);
+					flush();
+					await until(() => !ctrl.loading() && ctrl.filePath() === fileOf(at()));
+					return [ctrl.draft(), ctrl.dirty(), ctrl.externalChanged()];
+				};
+				const types = (text: string) => {
+					ctrl.updateDraft(text);
+					flush();
+				};
+				try {
+					await shows("workspace");
+					types('{ "wordWrap": true }');
+					expect(marked()).toEqual(["workspace", "folder"]);
+					// Another project has none of it, and neither has a folder whose name only begins alike.
+					expect([wells, { ...wells, root: "/ws/snow", folders: [] }, { ...wells, root: "/ws/well", folders: [] }, null].map((ws) => unsavedIn("settings", ws))).toEqual([true, false, false, false]);
+					// The first folder has its settings in the same file: it is the same text, and saved once it is saved for both.
+					expect(await shows("folder", "/ws/wells")).toEqual(['{ "wordWrap": true }', true, false]);
+					types('{ "minimap": false }');
+					await ctrl.saveJson();
+					flush();
+					expect([files, marked()]).toEqual([{ "/ws/wells/.ssl-studio/settings.json": '{ "minimap": false }' }, []]);
+					expect(await shows("workspace")).toEqual(['{ "minimap": false }', false, false]);
+					await shows("folder", "/ws/gauges");
+					types("{ ");
+					expect(marked()).toEqual(["folder"]);
+					expect((await shows("user"))[0]).toBe("{}");
+					types("{  }");
+					expect(marked()).toEqual(["user", "folder"]);
+				} finally {
+					for (const [scope, folder] of [["user"], ["folder", "/ws/gauges"]] as const) {
+						await shows(scope, folder);
+						ctrl.revertDraft();
+						flush();
+					}
+					expect(marked()).toEqual([]);
+					dispose();
+				}
 			},
 		);
 	});

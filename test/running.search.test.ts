@@ -154,7 +154,7 @@ test("a pattern is replaced as the preview shows it, in an open file only in the
 	await app.type('level\\("(.*?)", (\\d)\\)');
 	await app.click("Replace");
 	await app.type('Height($2, "$1")');
-	await finds(app, "4 results in 2 files", ["B.ssl src 2", "A.ssl src 2"]);
+	await finds(app, "4 results in 2 files", ["A.ssl src 2", "B.ssl src 2"]);
 	await app.sees('nB := Level("G-02", 1) becomes Height(1, "G-02") + level("", 2) becomes Height(2, "") ;');
 	await app.click("Replace all");
 	await app.click("Preview changes…");

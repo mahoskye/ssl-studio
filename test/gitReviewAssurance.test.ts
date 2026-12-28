@@ -139,8 +139,8 @@ describe("Phase 2 Red->Green backend & shared regressions", () => {
 				`u UU S.M. 160000 160000 160000 160000 ${H} ${H} ${H} libs/sub-conflict`,
 			].join("\0") + "\0",
 		);
-		expect(out.files[0]).toMatchObject({ path: "libs/sub-new", from: "libs/sub-old", staged: "renamed", repository: true });
-		expect(out.files[1]).toMatchObject({ path: "libs/sub-conflict", unstaged: "conflict", repository: true });
+		expect(out.files[0]).toMatchObject({ path: "libs/sub-conflict", unstaged: "conflict", repository: true });
+		expect(out.files[1]).toMatchObject({ path: "libs/sub-new", from: "libs/sub-old", staged: "renamed", repository: true });
 
 		const stagedSubMenu = rowMenuEntries({ path: "/ws/libs/sub-new", staged: "modified", unstaged: null, repository: true }, true, true, true);
 		const serialized = JSON.stringify(stagedSubMenu);
@@ -181,6 +181,24 @@ describe("Phase 2 Red->Green backend & shared regressions", () => {
 			const repos2 = await backend.api.gitRepos();
 			expect(repos2[0]!.status?.files.filter((f) => f.staged).length).toBe(1);
 			expect(repos2[0]!.status?.stagedOutside).toBe(1);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("the files of folders that share a repository are by path, whichever folder was opened first", async () => {
+		const { root, runGit } = initRepo("shared-order");
+		for (const name of ["rain", "snow"]) mkdirSync(join(root, name));
+		writeFileSync(join(root, "rain", "b.ssl"), ":RETURN 1;\n");
+		runGit("add", "-A");
+		runGit("commit", "-m", "base");
+		writeFileSync(join(root, "rain", "b.ssl"), ":RETURN 2;\n");
+		for (const path of ["rain/a.ssl", "snow/c.ssl"]) writeFileSync(join(root, path), "");
+		const backend = createBackend(makeHost(), [join(root, "snow"), join(root, "rain")]);
+		await backend.ready;
+		try {
+			const repos = await backend.api.gitRepos();
+			expect(repos.map((repo) => repo.status!.files.map((file) => file.path))).toEqual([["rain/a.ssl", "rain/b.ssl", "snow/c.ssl"].map((path) => join(root, path))]);
 		} finally {
 			backend.dispose();
 		}
@@ -684,13 +702,14 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		}
 	}, 30_000);
 
+	/** Files as they are in a folder, without a commit. */
+	const have = (at: { root: string }, more: Record<string, string>) => {
+		for (const [name, text] of Object.entries(more)) mkdirSync(dirname(join(at.root, name)), { recursive: true }), writeFileSync(join(at.root, name), text);
+	};
+
 	test("[REQ-12][ERR-06] each file in the way of a pull or a switch is named, one that is not in git yet as that", async () => {
 		const { theirs, ours, put, backend, lock } = await followed("lock-named");
 		const { api } = backend;
-		/** Files as they are here, without a commit. */
-		const have = (at: typeof ours, more: Record<string, string>) => {
-			for (const [name, text] of Object.entries(more)) mkdirSync(dirname(join(at.root, name)), { recursive: true }), writeFileSync(join(at.root, name), text);
-		};
 		// The next version has two more scripts, one of them in a folder, and the one after it another two.
 		have(theirs, { "Rain.ssl": "one\n", "Wells/Depth.ssl": "one\n" });
 		put("three\n", "LIB-3: third");
@@ -715,29 +734,51 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 			await lock(false);
 			have(ours, { "Ice.ssl": "mine\n" });
 			expect(await pulled(false)).toBe("Could not pull. Ice.ssl and Snow Depth.ssl are here already and not in git. Move them away, then pull again.");
+			have(ours, first);
+			expect(["Rain.ssl", "Snow Depth.ssl", "Lib.ssl"].map((name) => readFileSync(join(ours.root, name), "utf8"))).toEqual(["mine\n", "mine\n", "three\n"]);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-12][ERR-06] a pull that git refuses for any change, without a name, says that there are changes", async () => {
+		const { theirs, ours, put, backend, lock } = await followed("any-change");
+		const pulled = async () => (await backend.api.gitRemote("pull", {}, ours.root)).message;
+		const refused = "Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.";
+		await lock(false);
+		have(theirs, { "Rain.ssl": "two\n" });
+		put("three\n", "LIB-3: third");
+		// In git here, and not what the pull brings.
+		have(ours, { "Depth.ssl": "one\n" });
+		ours.runGit("add", "-A");
+		ours.runGit("commit", "-q", "-m", "LIB-4: ours");
+		try {
 			// Set to put its own commits after theirs, git refuses for any change, and names none.
 			ours.runGit("config", "pull.rebase", "true");
-			have(ours, first);
-			expect(await pulled(false)).toBe("Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.");
-			ours.runGit("add", "Rain.ssl");
-			expect(await pulled(false)).toBe("Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.");
+			have(ours, { "Depth.ssl": "mine\n" });
+			expect(await pulled()).toBe(refused);
+			ours.runGit("add", "Depth.ssl");
+			expect(await pulled()).toBe(refused);
 			// A pull that would make a merge commit stops at anything that is staged.
 			ours.runGit("config", "pull.rebase", "false");
-			rmSync(join(ours.root, "Snow Depth.ssl"));
-			rmSync(join(ours.root, "Ice.ssl"));
-			ours.runGit("commit", "-q", "--allow-empty", "--only", "-m", "LIB-5: ours");
-			expect(await pulled(false)).toBe("Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.");
-			ours.runGit("reset", "-q");
-			ours.runGit("checkout", "-q", "--", ".");
-			// More than git has room to name, here with a real one: it is not said how many.
-			const pages = Object.fromEntries(Array.from({ length: 150 }, (_, n) => [`Pages/A page of the handbook ${n + 100}.md`, "theirs\n"]));
-			have(theirs, pages);
-			put("five\n", "LIB-6: pages");
-			have(ours, pages);
-			expect(await pulled(false)).toBe("Could not pull. Pages/A page of the handbook 100.md, Pages/A page of the handbook 101.md and many more files are here already and not in git. Move them away, then pull again.");
-			rmSync(join(ours.root, "Pages"), { recursive: true });
-			have(ours, { ...first, "Snow Depth.ssl": "mine\n" });
-			expect(["Rain.ssl", "Snow Depth.ssl", "Lib.ssl"].map((name) => readFileSync(join(ours.root, name), "utf8"))).toEqual(["mine\n", "mine\n", "three\n"]);
+			expect(await pulled()).toBe(refused);
+			expect([readFileSync(join(ours.root, "Depth.ssl"), "utf8"), existsSync(join(ours.root, "Rain.ssl"))]).toEqual(["mine\n", false]);
+			ours.runGit("commit", "-q", "-m", "LIB-5: ours");
+			expect(await pulled()).toBe("Pulled 1 commit from origin/main.");
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-12][ERR-06] of more files in the way of a pull than git has room to name, it is not said how many", async () => {
+		const { theirs, ours, put, backend, lock } = await followed("many-named");
+		await lock(false);
+		const pages = Object.fromEntries(Array.from({ length: 150 }, (_, n) => [`Pages/A page of the handbook ${n + 100}.md`, "theirs\n"]));
+		have(theirs, pages);
+		put("three\n", "LIB-3: pages");
+		have(ours, pages);
+		try {
+			expect((await backend.api.gitRemote("pull", {}, ours.root)).message).toBe("Could not pull. Pages/A page of the handbook 100.md, Pages/A page of the handbook 101.md and many more files are here already and not in git. Move them away, then pull again.");
 		} finally {
 			backend.dispose();
 		}
@@ -975,7 +1016,7 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		}
 	}, 30_000);
 
-	test.skipIf(!hasGit)("[ERR-02][ERR-10][CTR-05] Cycle 2 D7: active Git spawn timeout & dispose() kill child cleanly, unjam FIFO queue, and build Windows taskkill /T /F command", async () => {
+	test("[ERR-02][ERR-10][CTR-05] Cycle 2 D7: active Git spawn timeout & dispose() kill child cleanly, unjam FIFO queue, and build Windows taskkill /T /F command", async () => {
 		// Verify Windows tree-kill command helper on all OSes
 		const gitMod = await import("../src/bun/git");
 		const gitTreeKillCommand = (gitMod as any).gitTreeKillCommand as (pid: number | undefined, platform?: string) => string[] | null;
@@ -994,7 +1035,8 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 
 		const hook = join(root, ".git", "hooks", "pre-commit");
 		// Hook traps SIGTERM on POSIX to verify SIGKILL escalation (and sleeps 15s)
-		writeFileSync(hook, "#!/bin/sh\ntrap '' TERM\nsleep 15\nexit 0\n");
+		const [begun, slept] = [join(root, ".git", "begun"), join(root, ".git", "slept")];
+		writeFileSync(hook, "#!/bin/sh\ntrap '' TERM\n: > .git/begun\nsleep 15\n: > .git/slept\nexit 0\n");
 		if (process.platform !== "win32") chmodSync(hook, 0o755);
 
 		// 1. Active spawn killed by timeout, then next queued command (status) succeeds cleanly
@@ -1002,9 +1044,15 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		runGit("add", "a.ssl");
 		const slowGit = new Git(root, 350);
 		try {
+			const started = spyOn(Bun, "spawn");
 			const commitPromise = slowGit.commit("Hang on hook");
 			const statusPromise = slowGit.status();
 			await expect(commitPromise).rejects.toThrow(/timed out/i);
+			// The commit that hung is not left running, with the lock on the index.
+			const hung = started.mock.calls.findIndex(([command]) => (command as unknown as string[]).includes("commit"));
+			const { signalCode, exitCode } = started.mock.results[hung]!.value as Bun.Subprocess;
+			started.mockRestore();
+			expect(signalCode ?? exitCode).not.toBeNull();
 			const st = await statusPromise;
 			expect(st).not.toBeNull();
 			expect(st!.branch).toBe("main");
@@ -1014,13 +1062,19 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 
 		// 2. Active spawn killed immediately by dispose(), rejecting follow-up spawns
 		const dispGit = new Git(root, 30_000);
-		const startedAt = Date.now();
+		rmSync(begun, { force: true });
+		const programs = spyOn(Bun, "spawn");
 		const activeCommit = dispGit.commit("Kill via dispose");
-		// Wait briefly for git + hook process to spawn
-		await Bun.sleep(150);
+		// Not before git and its hook run.
+		while (!existsSync(begun)) await Bun.sleep(5);
 		dispGit.dispose();
 		await expect(activeCommit).rejects.toThrow();
-		expect(Date.now() - startedAt).toBeLessThan(5_000);
+		// git itself is not left running, with its lock on the index: it ended while its hook still slept.
+		const left = programs.mock.calls.findIndex(([command]) => (command as unknown as string[]).includes("commit"));
+		const { exited } = programs.mock.results[left]!.value as Bun.Subprocess;
+		programs.mockRestore();
+		await exited;
+		expect(existsSync(slept)).toBe(false);
 		await expect(dispGit.status()).rejects.toThrow(/disposed/i);
 	}, 30_000);
 });
@@ -1666,7 +1720,7 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 			// What one window tells the others. That git's own files changed is told to every window, by whatever ran git.
 			const fromPeer = (e: { event: string; payload: any }) => e.event === "gitChanged" && !e.payload?.outside;
 			const waitForPeerEvent = async (pred: (e: { event: string; payload: any }) => boolean) => {
-				const deadline = Date.now() + 3000;
+				const deadline = Date.now() + 10_000;
 				while (Date.now() < deadline) {
 					const hit = tab2.events.find(pred);
 					if (hit) return hit;

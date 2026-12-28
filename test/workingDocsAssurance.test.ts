@@ -528,8 +528,26 @@ describe("4. Ticket Bundles, Work Tree, Active Ticket & Ticket Imports [REQ-05][
 		const byKey = workList(docs, "/ws", { sort: "key" });
 		expect(byKey.folded).toBe(0);
 
-		expect(ticketAtHand(docs, "/ws/docs/specs/due.md")).toBe("LIMS-10");
-		expect(ticketAtHand(docs, "/ws/src/due.ssl")).toBe("LIMS-10");
+		// The first that knows says which ticket it is: the open ticket itself, over what it is part of and the one that is under way,
+		const river: DocFile[] = [
+			...docs,
+			{ path: "/ws/docs/tickets/LIMS-12.md", name: "LIMS-12.md", group: "tickets", exists: true, ticket: "LIMS-12", title: "Gauge", status: "open", tickets: ["LIMS-10"] },
+			{ path: "/ws/docs/specs/gauge.md", name: "gauge.md", group: "specs", exists: true, title: "Gauge", tickets: ["LIMS-12", "LIMS-10"] },
+			{ path: "/ws/registry/wells.csv", name: "wells.csv", group: "registries", exists: true, title: "Wells", tickets: ["LIMS-12", "LIMS-11"] },
+			{ path: "/ws/docs/specs/gone.md", name: "gone.md", group: "specs", exists: false, title: "Gone", tickets: ["LIMS-12"] },
+		];
+		expect(ticketAtHand(river, "/ws/docs/tickets/LIMS-11.md")).toBe("LIMS-11");
+		expect(ticketAtHand(river, "/ws/docs/tickets/LIMS-12.md")).toBe("LIMS-12");
+		expect(ticketAtHand(river, "\\WS\\docs\\tickets\\LIMS-12.md")).toBe("LIMS-12");
+		// then the first that a document names,
+		expect(ticketAtHand(river, "/ws/docs/specs/due.md")).toBe("LIMS-10");
+		expect(ticketAtHand(river, "/ws/docs/specs/gauge.md")).toBe("LIMS-12");
+		// then the one that is under way: for code, for a table that names one in each row, for a file that is gone, and for none.
+		for (const path of ["/ws/src/due.ssl", "/ws/registry/wells.csv", "/ws/docs/specs/gone.md", null, undefined]) expect(ticketAtHand(river, path), String(path)).toBe("LIMS-10");
+		// Of two under way none is the one, and what is open still says its own.
+		const two = river.map((file) => (file.ticket === "LIMS-12" ? { ...file, status: "in progress" } : file));
+		expect([ticketAtHand(two, "/ws/src/due.ssl"), ticketAtHand(two), ticketAtHand(two, "/ws/docs/tickets/LIMS-11.md")]).toEqual(["", "", "LIMS-11"]);
+		expect(ticketAtHand(river.filter((file) => file.ticket !== "LIMS-10"), "/ws/src/due.ssl")).toBe("");
 	});
 
 	test("[REQ-09][STATE-08]: ticketsFromTable & ticketsFromJson parse Jira ADF/wiki, GitHub (skipping PRs), GitLab, Azure, Linear, Trello cleanly", () => {

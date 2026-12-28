@@ -145,7 +145,6 @@ test("two steps chosen together are put into a new stage, which is renamed on th
 		[`"text": "Write its line" }`, `"text": "Write its line", "group": "g2" }`],
 	];
 	await app.saved(PLAN, but(LEVELS, ...put));
-	// Without the steps chosen: their bar lies over the name (R40).
 	await app.keys("escape");
 	await app.click(await app.measure<{ x: number; y: number }>(`(() => { const name = [...document.querySelectorAll(".plan-group-header")].find((stage) => stage.textContent.includes("Reading, again")).getBoundingClientRect(); return { x: name.x + name.width / 2, y: name.y + name.height / 2 }; })()`), DOUBLE);
 	await app.sees("Rename stage");
@@ -177,8 +176,7 @@ test("the chart and the text of a plan stand at the same step, and a text that c
 	await app.click("Chart");
 	await app.sees(/This plan's text cannot be read as a chart\.\nNot valid JSON: /);
 	await app.click("Fix it in the source");
-	// The text should have the keyboard by itself, at the place that is meant (R32).
-	await app.click(".monaco-editor .view-line");
+	// At the place that is meant, and ready for the hand.
 	await app.until("the text has the keyboard", async () => (await app.keyboard()) === "the code editor");
 	await app.keys("mod+z");
 	await app.click("Chart");

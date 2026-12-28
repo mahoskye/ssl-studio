@@ -12,6 +12,7 @@ import { workList } from "../src/shared/workList";
 import { bindable, displayKey, effectiveKeys, keyNames, keyNamesForPlatform, rebind } from "../src/view/keys";
 import { CENTER_MIN, fitPanels, LEFT_MIN, RIGHT_MIN } from "../src/view/layout";
 import { fileTier } from "../src/view/quickRank";
+import { explodes } from "./growth";
 
 // --- Headless browser & Monaco shims (compatible superset of r2cEditorTabsState.test.ts) ---
 const storage = new Map<string, string>();
@@ -595,7 +596,7 @@ describe("R8C P0 — untitled save overwrite safety & in-flight save() race", ()
 	});
 
 	test("edits typed while save() is in flight keep state.dirty[path] true and preserve savedText", async () => {
-		let resolveWrite!: (v: { mtime: number }) => void;
+		let resolveWrite: ((v: { mtime: number }) => void) | undefined;
 		rpcHandler = (method) => {
 			if (method === "read") return { text: "v1", mtime: 10, encoding: "utf-8" };
 			if (method === "write") {
@@ -613,12 +614,12 @@ describe("R8C P0 — untitled save overwrite safety & in-flight save() race", ()
 		expect(state.dirty["/ws/race.ssl"]).toBe(true);
 
 		const saving = save("/ws/race.ssl", { format: false });
-		await new Promise((r) => setTimeout(r, 15));
+		for (let i = 0; i < 1000 && !resolveWrite; i++) await new Promise((r) => setTimeout(r, 5));
 
 		// User types "v3" while backend.write("v2") is still in flight!
 		doc.model.setValue("v3");
 
-		resolveWrite({ mtime: 20 });
+		resolveWrite!({ mtime: 20 });
 		expect(await saving).toBe(true);
 		flush();
 		expect(doc.savedText).toBe("v2");
@@ -1139,11 +1140,9 @@ describe("R8C P1 — quickRank memoization, quickPrefix 1-char prefix, layout sa
 	test("quickRank matchesWords memoizes failed states and avoids exponential blowup", () => {
 		const adversarial = `${"a_".repeat(30)}.ssl`;
 		const query = `${"a".repeat(20)}z`;
-		const t0 = performance.now();
+		// Tried one way after another it takes many seconds, and twice as many with every letter or two: seen at fewer.
+		expect(explodes((n) => n, (n) => fileTier(`${"a".repeat(n)}z`, `${"a_".repeat(n + 10)}.ssl`), 20)).toBe(false);
 		expect(fileTier(query, adversarial)).toBeNull();
-		const elapsed = performance.now() - t0;
-		// Tried one way after another it takes many seconds. A busy machine alone took 58 ms once.
-		expect(elapsed).toBeLessThan(1000);
 
 		// Valid camelCase/acronym matching still works
 		expect(fileTier("ssdd", "Scripts/SetSampleDueDates.ssl")).toBe(2);

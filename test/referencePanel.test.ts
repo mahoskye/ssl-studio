@@ -286,6 +286,22 @@ describe("what the pinned language server's reference has on a question", () => 
 		}
 	};
 
+	test("[REQ-21] of two entries with the same words of a question the one that has them in its name comes first, and one with more of them before both", () => {
+		const made = (label: string, doc: string) => buildReferenceEntries([{ label, kind: 3, detail: "", doc }])[0]!;
+		const inTheText = made("Gather", "Gives the rainfall of a station.");
+		const inTheName = made("RainfallStation", "Gives a number.");
+		const more = made("Collect", "Gives the rainfall of a station, by month.");
+		const others = ["Depth", "Level", "Gauge"].map((name) => made(name, "Gives a number."));
+		const order = (entries: ReturnType<typeof made>[], question: string) => nearestReferenceEntries(entries, question).near.map((entry) => entry.label);
+		for (const entries of [[inTheText, ...others, inTheName, more], [more, inTheName, ...others, inTheText]]) {
+			expect(order(entries, "rainfall at a station").slice(0, 1)).toEqual(["RainfallStation"]);
+			expect(order(entries, "rainfall at a station by month")).toEqual(["Collect", "RainfallStation", "Gather"]);
+		}
+		// The more of them its name has, the earlier it comes.
+		const [one, two] = [made("Station", "Gives the rainfall."), made("StationRainfall", "Gives a number.")];
+		for (const entries of [[inTheText, one, ...others, two], [two, ...others, one, inTheText]]) expect(order(entries, "rainfall at a station")).toEqual(["StationRainfall", "Station", "Gather"]);
+	});
+
 	test("[REQ-21] a question in words finds what it is about, and one on what the reference does not have finds little", async () => {
 		const entries = await answered();
 		const near = (question: string) => nearestReferenceEntries(entries, question);

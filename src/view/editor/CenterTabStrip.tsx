@@ -14,7 +14,7 @@ import { shellKeysLabel } from "../keys";
 import { chooseFromMenu } from "../panels/RowMenu";
 import { canonical, closeTab, displayName, isInsideWorkspace, isPathReadOnly, isUntitled, keepTab, newUntitled, notify, setState, state, togglePin, workspaceResetEpoch } from "../state";
 import { closeComparison, closeReplaceableReview, review } from "./Review";
-import { tabLabels } from "./tabs";
+import { tabLabels, tabSaid } from "./tabs";
 
 /** Computes the next tab index for roving-tabindex navigation inside a horizontal `role="tablist"`. */
 export function nextTabStripIndex(count: number, current: number, key: string): number | null {
@@ -52,12 +52,19 @@ export function attachTabStripResizeObserver(el: HTMLElement | undefined, onResi
 	return ro;
 }
 
-/** Keeps the tab in front in sight when what is in the strip changes: another tab beside it, or a longer name on it. */
-export function useFrontTabInSight(what: () => string, host: () => HTMLElement | undefined, after: () => void): void {
+/**
+ * What gives the tabs of a group their place and their width: their names, in their order, and the marks beside a name (a lock,
+ * a conflict, a pin, and the dot of a pinned one that is unsaved). The dot of the others stands in the cross's place.
+ */
+export const tabsDrawn = (group: { tabs: string[]; pinned?: string[] }, labels: Map<string, string>): string =>
+	group.tabs.map((path) => [labels.get(path), isPathReadOnly(path), Boolean(state.conflicts[path]), group.pinned?.includes(path) ? `pinned ${Boolean(state.dirty[path])}` : ""].join("\t")).join("\0");
+
+/** Keeps the tab in front in sight when what is in the strip changes: another tab beside it, a longer name, or a mark on one. */
+export function useFrontTabInSight(what: () => string, front: () => HTMLElement | null | undefined, after: () => void): void {
 	createEffect(what, () => {
 		// Once the tabs are drawn.
 		queueMicrotask(() => {
-			host()?.querySelector<HTMLElement>(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+			front()?.scrollIntoView({ block: "nearest", inline: "nearest" });
 			after();
 		});
 	});
@@ -74,6 +81,8 @@ export function CenterTabStrip(props: {
 	tooltip?: string;
 	icon: IconName;
 	chromeSurface?: boolean;
+	/** Whether text was typed in this view that is not saved. */
+	dirty?: boolean;
 	onClose: () => void;
 	children: JSX.Element;
 }) {
@@ -124,7 +133,7 @@ export function CenterTabStrip(props: {
 			middleClose.dispose();
 		};
 	});
-	useFrontTabInSight(() => [...labels().values(), props.title].join("\0"), () => tabsHost, updateTabOverflow);
+	useFrontTabInSight(() => [tabsDrawn(group(), labels()), props.title].join("\0"), () => tabsHost?.querySelector<HTMLElement>(".tab.active"), updateTabOverflow);
 
 	const reviewedTargetPath = (): string | null => reviewedTargetPathFor(review(), state.workspace?.root);
 
@@ -236,7 +245,7 @@ export function CenterTabStrip(props: {
 				</Show>
 				<div class={["tabs-scroll-wrap", { "can-left": canScrollLeft(), "can-right": canScrollRight() }]}>
 					<div
-						ref={tabsHost}
+						ref={(el) => (tabsHost = el)}
 						class="tabs"
 						role="tablist"
 						aria-label="Open files"
@@ -276,6 +285,7 @@ export function CenterTabStrip(props: {
 									aria-selected="false"
 									tabindex={activeFocusKey() === path ? 0 : -1}
 									title={shownPath(path)}
+									aria-label={tabSaid(labels().get(path) ?? displayName(path), { readOnly: isPathReadOnly(path), preview: group().preview === path, pinned: group().pinned?.includes(path), conflict: state.conflicts[path], dirty: state.dirty[path] })}
 									onFocus={() => setFocusedTab(path)}
 									onKeyDown={(e) => {
 										if (handleTabListKeyDown(e, path)) return;
@@ -360,9 +370,10 @@ export function CenterTabStrip(props: {
 							)}
 						</For>
 						<div
-							class="tab active virtual-tab"
+							class={["tab active virtual-tab", { dirty: Boolean(props.dirty) }]}
 							role="tab"
 							aria-selected="true"
+							aria-label={tabSaid(props.title, { dirty: props.dirty })}
 							tabindex={activeFocusKey() === "__virtual__" ? 0 : -1}
 							title={props.tooltip ?? props.title}
 							onFocus={() => setFocusedTab("__virtual__")}
@@ -411,6 +422,7 @@ export function CenterTabStrip(props: {
 								onMouseDown={(e) => e.button !== 1 && e.stopPropagation()}
 								onClick={() => props.onClose()}
 							>
+								<span class="dot" aria-hidden="true" />
 								<Icon name="close" class="x" />
 							</button>
 						</div>

@@ -47,12 +47,15 @@ import { boxHistory } from "./boxHistory";
 import { nodeLines, parsePlan } from "../plan/model";
 import { docs } from "../project";
 import { ticketAtHand } from "../projectDocs";
+import { followMatches, matchesDue, matchesNow, placeOfMatch, type ListedHit, type Search as Followed } from "../searchReplacePlaces";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
 import { focusRowsBelow, IconButton, Row, Rows, type Point } from "./Rows";
 import { showPanel } from "./registry";
 import {
 	buildSearchTree,
+	byFile,
 	byLine,
+	byParts,
 	canPreviewReplaceLine,
 	collectTreeFolderKeys,
 	formatPlaceTrail,
@@ -167,13 +170,13 @@ export function replaceInModel(model: monaco.editor.ITextModel, edits: readonly 
 /**
  * What a replace makes of one file's text, from the matches listed in it and under the Safe Docs guards: the
  * protected parts of a Markdown document are left and counted, and a `.plan.json` that would no longer be JSON is
- * left as it is. Null when the text is not the one that was searched (`replaceSearched`). Every replace worked
+ * left as it is. Null when the text is not the one that was searched last (`replaceSearched`). Every replace worked
  * out in the window comes through here: the preview, the check of a plan, and the replace in an open file.
  */
 let activePreserveCase: boolean | null = null;
-function replaceGuarded(path: string, text: string, mark: string | undefined, listed: readonly SearchHit[] | undefined, with_: string, regex: boolean, protect: boolean, maxSamples: number) {
+function replaceGuarded(path: string, text: string, listed: readonly SearchHit[] | undefined, with_: string, regex: boolean, protect: boolean, maxSamples: number) {
 	const spans = protect && /\.(md|markdown)$/i.test(path) ? protectedMarkdownSpans(text) : null;
-	return replaceSearched(text, mark, listed, with_, regex, {
+	return replaceSearched(text, untrack(marks)[path], listed, with_, regex, {
 		skip: spans ? (match) => overlapsProtectedSpan(match.column, match.length, spans.get(match.line)) : undefined,
 		json: protect && /\.plan\.json$/i.test(path),
 		maxSamples,
@@ -182,8 +185,8 @@ function replaceGuarded(path: string, text: string, mark: string | undefined, li
 }
 
 /** The hits of each file, by the path the search gave it. */
-function hitsByPath(hits: readonly SearchHit[]): Map<string, SearchHit[]> {
-	const map = new Map<string, SearchHit[]>();
+function hitsByPath(hits: readonly ListedHit[]): Map<string, ListedHit[]> {
+	const map = new Map<string, ListedHit[]>();
 	for (const hit of hits) {
 		const list = map.get(hit.path);
 		if (list) list.push(hit);
@@ -252,13 +255,45 @@ export function searchFor(query: string, options: Omit<Asked, "query"> = {}) {
 // What was searched for, how, and what was found: kept while the panel is away, with the replacement and the file
 // patterns, so that coming back to it is coming back to the same search.
 const [typed, setTyped] = createSignal("");
-const [hits, setHits] = createSignal<SearchHit[]>([]);
+const [hits, setHits] = createSignal<ListedHit[]>([]);
 /**
- * For each file with a hit, the mark of its text as it was searched (`textMark`). A replace is made in a file
- * only while its text still has that mark: the hits are places in the text that was searched, and so are the
- * rows that were dismissed.
+ * For each file with a hit, the mark of its text as it was searched (`textMark`). A replace is made in a file only
+ * while its text still has that mark: the hits are places in the text that was searched. An open file that was
+ * written in is searched again a moment later (`followMatches`).
  */
 const [marks, setMarks] = createSignal<Record<string, string>>({});
+/** Counts the searches made: what is worked out once for each of them goes by it. */
+const [listings, setListings] = createSignal(0);
+
+/** Files in the order of their paths, one folder of the workspace after the other. One without a file on disk comes last. */
+function inPathOrder<T extends { path: string }>(of: readonly T[]): T[] {
+	const ws = untrack(() => state.workspace);
+	const folders = workspaceFolders(ws).map((folder) => folder.path);
+	const parts = new Map<string, string[]>();
+	for (const { path } of of) {
+		if (parts.has(path)) continue;
+		const owner = folderForPath(path, ws);
+		parts.set(path, owner ? [String(folders.indexOf(owner.path)), ...relativeTo(owner.path, path).split(/[\\/]/)] : [String(folders.length), path]);
+	}
+	return [...of].sort((a, b) => byParts(parts.get(a.path)!, parts.get(b.path)!));
+}
+
+/** Lists what a search found, and no longer what the one before it did. */
+function listFound(found: SearchHit[] = [], by?: Followed) {
+	setHits(followMatches(found, by));
+	setMarks(by ? Object.fromEntries(found.map(({ path }) => [path, by.marks[path]!])) : {});
+	setListings((n) => n + 1);
+}
+
+/** An open file was written in and searched again: its matches stand where those before them stood in the list. */
+function listFoundIn(path: string, found: ListedHit[], mark: string | undefined) {
+	setMarks(({ [path]: _, ...others }) => (mark && found.length ? { ...others, [path]: mark } : others));
+	setHits((all) => {
+		const at = all.findIndex((hit) => hit.path === path);
+		const others = all.filter((hit) => hit.path !== path);
+		return (at < 0 ? inPathOrder([...others, ...found]) : others.toSpliced(at, 0, ...found)).slice(0, SEARCH_LIMIT);
+	});
+}
 const [regex, setRegex] = createSignal(false);
 const [caseSensitive, setCaseSensitive] = createSignal(false);
 const [wholeWord, setWholeWord] = createSignal(false);
@@ -287,13 +322,13 @@ const [replaceActive, setReplaceActive] = createSignal(false);
 let replaceBusy = false;
 /** Monotonic ownership token so an abandoned Replace/Preview promise's `finally` never unlocks a newer workspace's lock (C3-D1). */
 let replaceToken = 0;
-/** Per-file and per-line exclusions dismissed from the current result set before Replace All. */
+/** The files and the matches, by their numbers, that were taken off the current list before Replace All. */
 const [dismissedFiles, setDismissedFiles] = createSignal<Set<string>>(new Set());
-const [dismissedLines, setDismissedLines] = createSignal<Set<string>>(new Set());
+const [dismissedMatches, setDismissedMatches] = createSignal<ReadonlySet<number>>(new Set());
 /** Collapsed file and folder rows (`file:<path>`, `dir:<relDir>`) for the current search session. */
 const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set());
-/** Key (`path:line`) of the search result currently selected/navigated to. */
-const [activeHitKey, setActiveHitKey] = createSignal<string | null>(null);
+/** The number of the first match of the row that one is at. */
+const [activeMatch, setActiveMatch] = createSignal<number | null>(null);
 /** Optional single-file or single-line scope handed to `executeReplace` by inline row Replace buttons. */
 let pendingReplaceTarget: { path: string; line?: number } | null = null;
 /** Preserves remaining dismissed files/lines across the refresh right after an inline single-line/file replace (Q2). */
@@ -326,30 +361,30 @@ onWorkspaceFullReset(() => {
 
 /** Steps forward (F4) or backward (Shift+F4) through visible search results from anywhere in the IDE. */
 export function stepSearchResult(dir: 1 | -1): boolean {
+	if (matchesDue()) {
+		void matchesNow().then(() => stepSearchResult(dir) || notify("No search results to navigate."));
+		return true;
+	}
 	const ws = snapshot(state).workspace;
 	const keepPath = (p: string) => isUntitled(p) || isInsideWorkspace(p, ws);
 	const pruned = pruneSearchHitsToWorkspace(untrack(hits), untrack(marks), keepPath);
-	let currentActiveKey = untrack(activeHitKey);
 	if (pruned.pruned) {
 		setHits(pruned.hits);
 		setMarks(pruned.marks);
-		if (currentActiveKey) {
-			const colon = currentActiveKey.lastIndexOf(":");
-			const p = colon > 0 ? currentActiveKey.slice(0, colon) : currentActiveKey;
-			if (!keepPath(p)) {
-				currentActiveKey = null;
-				setActiveHitKey(null);
-			}
-		}
 	}
 	const skipFiles = untrack(dismissedFiles);
-	const skipLines = untrack(dismissedLines);
-	const active = pruned.hits.filter((h) => {
-		const canon = canonical(h.path);
-		return !skipFiles.has(canon) && !skipLines.has(`${canon}:${h.line}`);
-	});
-	const lines = byLine(active);
+	const skipMatches = untrack(dismissedMatches);
+	let lines = byLine(pruned.hits.filter((h) => !skipFiles.has(canonical(h.path)) && !skipMatches.has(h.id)));
 	if (!lines.length) return false;
+	const active = untrack(activeMatch);
+	let here = lines.find((l) => l.matches.some((match) => match.id === active));
+	const stood = active !== null && !here ? placeOfMatch(active) : undefined;
+	if (stood && keepPath(stood.path)) {
+		// The match that one is at is no longer listed: it is gone on from where it was.
+		here = { ...stood, text: "", matches: [] };
+		const next = lines.findIndex((l) => l.path === stood.path && (l.line > stood.line || (l.line === stood.line && l.matches[0]!.column >= stood.column)));
+		lines = inPathOrder(lines.toSpliced(next < 0 ? lines.length : next, 0, here));
+	}
 	let ordered: LineHit[];
 	if (untrack(treeView)) {
 		const byPath = new Map<string, LineHit[]>();
@@ -375,12 +410,11 @@ export function stepSearchResult(dir: 1 | -1): boolean {
 	} else {
 		ordered = lines;
 	}
-	const keys = ordered.map((l) => `${l.path}:${l.line}`);
-	const nextKey = stepResultKey(keys, currentActiveKey, dir);
-	if (!nextKey) return false;
-	const target = ordered.find((l) => `${l.path}:${l.line}` === nextKey);
-	if (!target) return false;
-	setActiveHitKey(nextKey);
+	const keyOf = (l: LineHit) => (l === here ? "here" : String(l.matches[0]!.id));
+	const nextKey = stepResultKey(ordered.map(keyOf), here ? "here" : null, dir);
+	const target = ordered.find((l) => keyOf(l) === nextKey)!;
+	const first = target.matches[0]!;
+	setActiveMatch(first.id!);
 	// Expand its file (and any ancestor folders in tree view) so the active row is visible in the panel.
 	setCollapsed((prev) => {
 		if (!prev.size) return prev;
@@ -395,7 +429,6 @@ export function stepSearchResult(dir: 1 | -1): boolean {
 		}
 		return next;
 	});
-	const first = target.matches[0]!;
 	void openFile(target.path, {
 		preview: true,
 		reveal: { line: target.line, column: first.column, endLine: target.line, endColumn: first.column + first.length },
@@ -422,8 +455,7 @@ export function resetSearchState() {
 	setFocusTick(0);
 	setScopeRunTick(0);
 	setReplaceActive(false);
-	setHits([]);
-	setMarks({});
+	listFound();
 	setStatus("idle");
 	setAsked("");
 	setEffectiveAsked("");
@@ -436,9 +468,9 @@ export function resetSearchState() {
 	setTimedOut(false);
 	setIgnoredFiles(0);
 	setDismissedFiles(new Set<string>());
-	setDismissedLines(new Set<string>());
+	setDismissedMatches(new Set<number>());
 	setCollapsed(new Set<string>());
-	setActiveHitKey(null);
+	setActiveMatch(null);
 	setTicketScopeKey(null);
 	setOpenEditorsOnly(false);
 	setUseExcludes(true);
@@ -752,12 +784,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			if (next.pruned) {
 				setHits(next.hits);
 				setMarks(next.marks);
-				setActiveHitKey((cur) => {
-					if (!cur) return null;
-					const colon = cur.lastIndexOf(":");
-					const p = colon > 0 ? cur.slice(0, colon) : cur;
-					return keepPath(p) ? cur : null;
-				});
 			}
 		},
 	);
@@ -867,19 +893,18 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		setTimedOut(false);
 		setIgnoredFiles(0);
 		if (!rawQuery) {
-			setHits([]);
+			listFound();
 			setAsked("");
 			setEffectiveAsked("");
 			setStatus("idle");
-			setMarks({});
 			setSearched({});
 			setSearchedDetails({ choosing: false, include: "", exclude: "" });
 			setFailure("");
 			setDismissedFiles(new Set<string>());
-			setDismissedLines(new Set<string>());
+			setDismissedMatches(new Set<number>());
 			keepDismissedOnNextRun = false;
 			setCollapsed(new Set<string>());
-			setActiveHitKey(null);
+			setActiveMatch(null);
 			keepFocusInSearch();
 			return;
 		}
@@ -891,11 +916,11 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		keepDismissedOnNextRun = false;
 		if (!keepDismissed) {
 			setDismissedFiles(new Set<string>());
-			setDismissedLines(new Set<string>());
+			setDismissedMatches(new Set<number>());
 		}
 		if (rawQuery !== prevAsked) {
 			setCollapsed(new Set<string>());
-			setActiveHitKey(null);
+			setActiveMatch(null);
 		}
 		clearTimeout(standing);
 		if (overrides.record !== false) (searches.leave(), searches.add(rawQuery));
@@ -1009,8 +1034,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			}
 			setDocFilterNote(`${filterNotes.join(" ")} (${matchedDocs.length} ${matchedDocs.length === 1 ? "doc" : "docs"})`);
 			if (!matchedDocs.length) {
-				setHits([]);
-				setMarks({});
+				listFound();
 				setTruncated(false);
 				setSearched({ regex: effectiveRegex, caseSensitive: effectiveCase, wholeWord: effectiveWhole, ...(syntheticQuery ? { syntheticQuery: true } : {}), ...(curOpenOnly ? { openEditorsOnly: true } : {}) });
 				setSearchedDetails({ choosing: curChoosing, include: curInclude, exclude: curExclude });
@@ -1060,8 +1084,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			effectiveInclude = "";
 			effectiveExclude = "";
 			if (!effectivePaths.length && !hasOpenUntitled) {
-				setHits([]);
-				setMarks({});
+				listFound();
 				setTruncated(false);
 				setSearched({ regex: effectiveRegex, caseSensitive: effectiveCase, wholeWord: effectiveWhole, paths: [], ...(syntheticQuery ? { syntheticQuery: true } : {}), openEditorsOnly: true });
 				setSearchedDetails({ choosing: curChoosing, include: curInclude, exclude: curExclude });
@@ -1085,6 +1108,43 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		setSearchedDetails({ choosing: curChoosing, include: curInclude, exclude: curExclude });
 		setEffectiveAsked(effectiveQuery);
 		setLineFiltered(hasHeadingFilter || hasTaskFilter);
+
+		/** Of what was found, the lines that `heading:` and `task:` ask for (only Markdown files have such lines). */
+		const onSuchLines = async (found: SearchHit[]): Promise<SearchHit[]> => {
+			if (!hasHeadingFilter && !hasTaskFilter) return found;
+			const texts = new Map<string, string[]>();
+			const filtered: SearchHit[] = [];
+			for (const h of found) {
+				if (!/\.(md|markdown)$/i.test(h.path)) continue;
+				let lineText = h.text;
+				if (h.textOffset) {
+					const canon = canonical(h.path);
+					const lines = texts.get(canon) ?? (await currentTextFor(h.path)).split(/\r?\n/);
+					texts.set(canon, lines);
+					lineText = lines[h.line - 1] ?? h.text;
+				}
+				if (hasHeadingFilter) {
+					const m = HEADING.exec(lineText);
+					if (!m) continue;
+					const headingPlain = plainMarkdown(m[2]!).toLowerCase();
+					if (!parsed.headings.every((wanted) => wanted === "*" || headingPlain.includes(wanted.toLowerCase()))) continue;
+				}
+				if (hasTaskFilter) {
+					const matchesTask = parsed.tasks.every((mode) =>
+						mode === "open" ? TASK_OPEN_RE.test(lineText) : mode === "done" ? TASK_DONE_RE.test(lineText) : TASK_ANY_RE.test(lineText),
+					);
+					if (!matchesTask) continue;
+				}
+				filtered.push(h);
+			}
+			return filtered;
+		};
+		/** The same search in one file as it is now, which was written in since. */
+		const look = async (path: string) => {
+			const text = await currentTextFor(path);
+			const scan = await backend.searchScan(effectiveQuery, { ...backendOptions, paths: [] }, openBatches([{ path, text }])[0]!);
+			return scan.timedOut ? null : { hits: await onSuchLines(scan.hits), mark: scan.marks?.[path] };
+		};
 
 		try {
 			// The open files with unsaved changes go with the search as they are in the editor, so that freshly edited
@@ -1128,40 +1188,8 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			}
 			const wasTruncated = merged.length >= SEARCH_LIMIT;
 
-			// Enforce heading:/task: line-level constraints (only Markdown files & matching heading/task lines).
-			if (hasHeadingFilter || hasTaskFilter) {
-				const fullLinesCache = new Map<string, string[]>();
-				const filtered: SearchHit[] = [];
-				for (const h of merged) {
-					if (!/\.(md|markdown)$/i.test(h.path)) continue;
-					let lineText = h.text;
-					if (h.textOffset) {
-						const canon = canonical(h.path);
-						let lines = fullLinesCache.get(canon);
-						if (!lines) {
-							const docText = await currentTextFor(h.path);
-							if (mine !== latest || !sameWorkspace()) return;
-							lines = docText.split(/\r?\n/);
-							fullLinesCache.set(canon, lines);
-						}
-						lineText = lines[h.line - 1] ?? h.text;
-					}
-					if (hasHeadingFilter) {
-						const m = HEADING.exec(lineText);
-						if (!m) continue;
-						const headingPlain = plainMarkdown(m[2]!).toLowerCase();
-						if (!parsed.headings.every((wanted) => wanted === "*" || headingPlain.includes(wanted.toLowerCase()))) continue;
-					}
-					if (hasTaskFilter) {
-						const matchesTask = parsed.tasks.every((mode) =>
-							mode === "open" ? TASK_OPEN_RE.test(lineText) : mode === "done" ? TASK_DONE_RE.test(lineText) : TASK_ANY_RE.test(lineText),
-						);
-						if (!matchesTask) continue;
-					}
-					filtered.push(h);
-				}
-				merged = filtered;
-			}
+			merged = await onSuchLines(merged);
+			if (mine !== latest || !sameWorkspace()) return;
 
 			// Drop any hits/marks from secondary folders removed while `searchScan` or post-filtering was in flight (C3-P2-D1).
 			const liveWsNow = snapshot(state).workspace;
@@ -1172,19 +1200,20 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 					if (!(key in prunedNow.marks)) delete found[key];
 				}
 			}
+			// The files with unsaved text come after those on disk, and each stands at its own place all the same.
+			merged = inPathOrder(merged);
 			if (merged.length > SEARCH_LIMIT) merged = merged.slice(0, SEARCH_LIMIT);
 			const prevDone = document.activeElement;
 			setTruncated(wasTruncated);
 			setTimedOut(ranOutOfTime);
 			setIgnoredFiles(ignored);
-			setMarks(found);
-			setHits(merged);
+			listFound(merged, { key: JSON.stringify([rawQuery, backendOptions, curOpenOnly]), marks: found, look, found: listFoundIn });
 			setStatus("done");
 			keepFocusInSearch(prevDone);
 		} catch (e: any) {
 			if (mine !== latest || !sameWorkspace()) return;
 			const prevFail = document.activeElement;
-			setHits([]);
+			listFound();
 			setTruncated(false);
 			setTimedOut(false);
 			setFailure(String(e?.message ?? e));
@@ -1320,12 +1349,9 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 
 	const visibleHits = createMemo(() => {
 		const skipFiles = dismissedFiles();
-		const skipLines = dismissedLines();
-		if (!skipFiles.size && !skipLines.size) return hits();
-		return hits().filter((h) => {
-			const canon = canonical(h.path);
-			return !skipFiles.has(canon) && !skipLines.has(`${canon}:${h.line}`);
-		});
+		const skipMatches = dismissedMatches();
+		if (!skipFiles.size && !skipMatches.size) return hits();
+		return hits().filter((h) => !skipFiles.has(canonical(h.path)) && !skipMatches.has(h.id));
 	});
 
 	const dismissedHitCount = createMemo(() => Math.max(0, hits().length - visibleHits().length));
@@ -1354,31 +1380,23 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		keepRowActionFocus(prev);
 	};
 
-	const dismissLine = (path: string, line: number) => {
+	const dismissLine = (line: LineHit) => {
 		const prev = document.activeElement;
-		setDismissedLines((prevSet) => {
-			const next = new Set(prevSet);
-			next.add(`${canonical(path)}:${line}`);
-			return next;
-		});
+		setDismissedMatches((prevSet) => new Set([...prevSet, ...line.matches.map((match) => match.id!)]));
 		keepRowActionFocus(prev);
 	};
 
 	const restoreDismissed = () => {
 		const prev = document.activeElement;
 		setDismissedFiles(new Set<string>());
-		setDismissedLines(new Set<string>());
+		setDismissedMatches(new Set<number>());
 		keepFocusInSearch(prev);
 	};
 
 	const rel = (path: string) => (isUntitled(path) ? displayName(path) : relativeInWorkspace(path));
 	const matchesIn = (list: readonly LineHit[]) => list.reduce((n, line) => n + line.matches.length, 0);
 
-	const groups = createMemo(() => {
-		const map = new Map<string, LineHit[]>();
-		for (const line of byLine(visibleHits())) map.set(line.path, [...(map.get(line.path) ?? []), line]);
-		return [...map];
-	});
+	const groups = createMemo<[string, LineHit[]][]>((before) => byFile(byLine(visibleHits()), before));
 
 	const fileGroups = createMemo<SearchFileGroup[]>(() =>
 		groups().map(([path, lines]) => ({
@@ -1426,32 +1444,32 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 
 	// Where each line sits: SSL region › procedure (from starlims-lsp via ephemeral scratchSymbols),
 	// Markdown # Heading (from shared/outline), or CSV/TSV Row Key · Column (from shared/csv).
-	// Keyed on raw `hits()` so dismissing rows never re-reads files, and cleans up on unmount.
+	// Asked for once for each search and, of a file that is written in after it, once for each time that is searched again.
+	let placed = { listing: -1, files: new Map<string, { mark: string | undefined; labels: Map<number, string> }>() };
 	let placesSeq = 0;
 	onCleanup(() => placesSeq++);
 	const [places] = createAsyncQuery(
-		() => ({ epoch: workspaceResetEpoch(), wsKey: workspaceKey() ?? "", root: state.workspace?.root ?? "", hits: hits() }),
-		async ({ epoch: startEpoch, wsKey: startWsKey, root: startRoot, hits: rawHits }) => {
+		() => ({ epoch: workspaceResetEpoch(), wsKey: workspaceKey() ?? "", root: state.workspace?.root ?? "", listing: listings(), marks: marks() }),
+		async ({ epoch: startEpoch, wsKey: startWsKey, root: startRoot, listing, marks: searchedAs }) => {
 			const mine = ++placesSeq;
-			const out = new Map<string, string>();
-			if (!rawHits.length) return out;
-			const list = new Map<string, LineHit[]>();
-			for (const line of byLine(rawHits)) {
-				const arr = list.get(line.path);
-				if (arr) arr.push(line);
-				else list.set(line.path, [line]);
-			}
+			const rawHits = untrack(hits);
+			const all = new Map<number, string>();
+			if (placed.listing !== listing) placed = { listing, files: new Map() };
+			if (!rawHits.length) return all;
 			let sslChecked = 0;
 			const sameWs = () => {
 				const ws = snapshot(state).workspace;
 				return workspaceResetEpoch() === startEpoch && (ws?.root ?? "") === startRoot && (workspaceKey(ws) ?? "") === startWsKey;
 			};
-			for (const [path, lines] of list) {
-				if (mine !== placesSeq || !sameWs()) return out;
-				if (!isUntitled(path) && !isInsideWorkspace(path, snapshot(state).workspace)) continue;
+			const labelsIn = async (path: string, lines: readonly LineHit[]): Promise<Map<number, string>> => {
+				const out = new Map<number, string>();
+				const say = (line: LineHit, label: string) => {
+					for (const match of line.matches) out.set(match.id!, label);
+				};
+				if (!isUntitled(path) && !isInsideWorkspace(path, snapshot(state).workspace)) return out;
 				if (/\.(md|markdown)$/i.test(path)) {
 					const text = await currentTextFor(path);
-					if (!text || mine !== placesSeq || !sameWs()) continue;
+					if (!text) return out;
 					const mdSymbols = outline("markdown", text);
 					for (const line of lines) {
 						const trail: string[] = [];
@@ -1466,24 +1484,24 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						};
 						walk(mdSymbols);
 						const label = formatPlaceTrail(trail, { dropRootTitle: true });
-						if (label) out.set(`${path}:${line.line}`, label);
+						if (label) say(line, label);
 					}
-					continue;
+					return out;
 				}
 				if (/\.(csv|tsv|tab)$/i.test(path)) {
 					const text = await currentTextFor(path);
-					if (!text || mine !== placesSeq || !sameWs()) continue;
+					if (!text) return out;
 					for (const line of lines) {
 						const crumb = csvBreadcrumbForLine(text, line.line, line.matches[0]?.column ?? 1, path);
-						if (crumb) out.set(`${path}:${line.line}`, crumb);
+						if (crumb) say(line, crumb);
 					}
-					continue;
+					return out;
 				}
 				if (/\.plan\.json$/i.test(path)) {
 					const text = await currentTextFor(path);
-					if (!text || mine !== placesSeq || !sameWs()) continue;
+					if (!text) return out;
 					const parsed = parsePlan(text);
-					if (!parsed.plan) continue;
+					if (!parsed.plan) return out;
 					const nLines = nodeLines(text, parsed.plan);
 					const groupById = new Map(parsed.plan.groups.map((g) => [g.id, g.name]));
 					const nodeById = new Map(parsed.plan.nodes.map((n) => [n.id, n]));
@@ -1499,35 +1517,44 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 									n.kind === "decision" ? "Decision" : n.kind === "call" ? "Call" : n.kind === "start" ? "Start" : n.kind === "end" ? "End" : "Step";
 								const cleanTxt = n.text.replace(/\s+/g, " ").trim() || directId;
 								const shortTxt = cleanTxt.length > 38 ? `${cleanTxt.slice(0, 37)}…` : cleanTxt;
-								out.set(`${path}:${line.line}`, `${stage || kindLabel} › ${shortTxt}`);
+								say(line, `${stage || kindLabel} › ${shortTxt}`);
 								continue;
 							}
 						}
 						const crumb = planLineBreadcrumb(text, line.line);
-						if (crumb) out.set(`${path}:${line.line}`, crumb);
+						if (crumb) say(line, crumb);
 					}
-					continue;
+					return out;
 				}
-				if (!/\.(ssl|srvscr|ds)$/i.test(path) || sslChecked >= 60) continue;
+				if (!/\.(ssl|srvscr|ds)$/i.test(path) || sslChecked >= 60) return out;
 				sslChecked++;
 				const text = await currentTextFor(path);
-				if (!text || mine !== placesSeq || !sameWs()) continue;
+				if (!text) return out;
 				const symbols = await session.scratchSymbols(text).catch(() => []);
-				if (mine !== placesSeq || !sameWs()) return out;
 				for (const line of lines) {
-					out.set(
-						`${path}:${line.line}`,
+					say(
+						line,
 						symbolPath(symbols, line.line)
 							.filter((s) => s.kind === monaco.languages.SymbolKind.Namespace || s.kind === monaco.languages.SymbolKind.Function || s.kind === monaco.languages.SymbolKind.Method)
 							.map((s) => s.name)
 							.join(" › "),
 					);
 				}
+				return out;
+			};
+			for (const [path, lines] of byFile(byLine(rawHits))) {
+				let known = placed.files.get(path);
+				if (!known || known.mark !== searchedAs[path]) {
+					known = { mark: searchedAs[path], labels: await labelsIn(path, lines) };
+					if (mine !== placesSeq || !sameWs()) return all;
+					placed.files.set(path, known);
+				}
+				for (const [id, label] of known.labels) all.set(id, label);
 			}
-			return out;
+			return all;
 		},
 	);
-	const place = (line: LineHit) => places()?.get(`${line.path}:${line.line}`) ?? "";
+	const place = (line: LineHit) => places()?.get(line.matches[0]!.id!) ?? "";
 	const byPlace = (list: LineHit[]) => {
 		const map = new Map<string, LineHit[]>();
 		for (const line of list) map.set(place(line), [...(map.get(place(line)) ?? []), line]);
@@ -1694,22 +1721,14 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 	// Document-level Safe Docs cache for Markdown protected spans & .plan.json validation during Replace preview.
 	let safeCacheSeq = 0;
 	onCleanup(() => safeCacheSeq++);
+	/** Asked for again after another search, and when one that is not open has another text: an open one is looked at as it is. */
+	const safeDocsFound = createMemo(() => JSON.stringify([listings(), ...Object.entries(marks()).filter(([path]) => /\.(md|markdown|plan\.json)$/i.test(path) && !documents.has(canonical(path)))]));
 	const [safeDocInfo] = createAsyncQuery(
 		() => {
 			if (!replacing() || !safeDocs() || searched().syntheticQuery) return null;
-			const list = hits();
-			if (!list.length) return null;
-			const uniquePaths: string[] = [];
-			const seen = new Set<string>();
-			for (const h of list) {
-				if (!/\.(md|markdown)$/i.test(h.path) && !/\.plan\.json$/i.test(h.path)) continue;
-				const canon = canonical(h.path);
-				if (seen.has(canon)) continue;
-				seen.add(canon);
-				uniquePaths.push(h.path);
-			}
+			const uniquePaths = Object.keys(untrack(marks)).filter((path) => /\.(md|markdown|plan\.json)$/i.test(path));
 			if (!uniquePaths.length) return null;
-			return { epoch: workspaceResetEpoch(), wsKey: workspaceKey() ?? "", root: state.workspace?.root ?? "", paths: uniquePaths };
+			return { epoch: workspaceResetEpoch(), wsKey: workspaceKey() ?? "", root: state.workspace?.root ?? "", found: safeDocsFound(), paths: uniquePaths };
 		},
 		async (req) => {
 			const mine = ++safeCacheSeq;
@@ -1748,10 +1767,9 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 	};
 
 	const allowedLinesFor = (path: string, fileLines: readonly LineHit[]): ReadonlySet<number> | undefined => {
-		const at = canonical(path);
-		const skipLines = dismissedLines();
-		const hasPartialLines = lineFiltered() || [...skipLines].some((k) => k.startsWith(`${at}:`));
-		return hasPartialLines ? new Set(fileLines.map((l) => l.line)) : undefined;
+		const skipMatches = dismissedMatches();
+		const off = new Set(hits().filter((hit) => hit.path === path && skipMatches.has(hit.id)).map((hit) => hit.line));
+		return lineFiltered() || off.size ? new Set(fileLines.map((l) => l.line).filter((line) => !off.has(line))) : undefined;
 	};
 
 	const invalidPlanPaths = createMemo(() => {
@@ -1765,7 +1783,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			const text = open && !open.binary ? open.model.getValue() : info?.planTexts.get(canon);
 			if (!text) continue;
 			// A plan changed since the search says nothing here: the replace itself leaves it as it is.
-			if (replaceGuarded(path, text, marks()[path], listedBy().get(path), replacement(), Boolean(searched().regex), true, 0)?.invalidJson) bad.add(canon);
+			if (replaceGuarded(path, text, listedBy().get(path), replacement(), Boolean(searched().regex), true, 0)?.invalidJson) bad.add(canon);
 		}
 		return bad;
 	});
@@ -1832,10 +1850,22 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		// A list cut short by the match limit or by the scan's time budget is not all there is to replace.
 		return shortfallBlocksReplace(shortfall(), SEARCH_LIMIT);
 	};
+	/** Waits until what was typed a moment ago is searched again, so that what is asked about is what is replaced. Says whether it still can be. */
+	const searchedAgain = async (): Promise<boolean> => {
+		const mine = ++replaceToken;
+		replaceBusy = true;
+		await matchesNow();
+		if (mine !== replaceToken) return false;
+		replaceBusy = false;
+		return !noReplace(true);
+	};
 	const executeReplace = async (skipConfirm: boolean) => {
 		const target = pendingReplaceTarget;
 		pendingReplaceTarget = null;
 		if (replaceBusy || noReplace(true)) return;
+		/** The matches of the row that is replaced in, where it is for one: it may stand on another line in a moment. */
+		const only = target?.line === undefined ? undefined : new Set(groups().find(([p]) => p === target.path)?.[1].find((l) => l.line === target.line)?.matches.map((match) => match.id));
+		if (matchesDue() && !(await searchedAgain())) return;
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey();
 		const startEpoch = workspaceResetEpoch();
@@ -1851,7 +1881,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		const matchedGroups = target
 			? rawGroups
 					.filter(([p]) => p === target.path)
-					.map(([p, lines]) => [p, target.line !== undefined ? lines.filter((l) => l.line === target.line) : lines] as [string, LineHit[]])
+					.map(([p, lines]) => [p, only ? lines.filter((l) => l.matches.some((match) => only.has(match.id))) : lines] as [string, LineHit[]])
 					.filter(([, lines]) => lines.length > 0)
 			: rawGroups;
 		if (!matchedGroups.length) return;
@@ -1865,11 +1895,10 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		const total = activeGroups.reduce((n, [, lines]) => n + matchesIn(lines), 0);
 		const protect = safeDocs();
 		const keepCase = preserveCase();
-		// What was listed and the texts it was found in, as they are now: asked for again after a wait, they could be another search's.
-		const listed = target?.line !== undefined
-			? hitsByPath(visibleHits().filter((h) => h.path === target.path && h.line === target.line))
-			: listedBy();
 		const searchedAs = marks();
+		/** What a replace makes of an open file as it is at this moment. Null when it was written in and not searched again. */
+		const worked = (path: string, text: string) =>
+			replaceGuarded(path, text, listedBy().get(path)?.filter((hit) => !only || only.has(hit.id)), with_, Boolean(options.regex), protect, 0);
 
 		const myReplaceToken = ++replaceToken;
 		replaceBusy = true;
@@ -1935,7 +1964,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						failed.push(`${baseName(path)}: its folder is no longer in the workspace`);
 						continue;
 					}
-					const allowedLines = target?.line !== undefined ? new Set([target.line]) : allowedLinesFor(path, fileLines);
+					const allowedLines = only ? new Set(fileLines.map((l) => l.line)) : allowedLinesFor(path, fileLines);
 					const mark = searchedAs[path];
 
 					const doc = documents.get(at);
@@ -1949,12 +1978,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						continue;
 					}
 
-					// An open file is replaced in only while its text is the one that was searched: the matches listed, and
-					// the rows dismissed, are places in that text. Typed into since, or changed on disk and loaded again,
-					// it has other lines under those numbers: a dismissed match was replaced and the ones kept were left.
-					const currentValue = doc.model.getValue();
-					const version = doc.model.getVersionId();
-					const sim = replaceGuarded(path, currentValue, mark, listed.get(path), with_, Boolean(options.regex), protect, 0);
+					let sim = worked(path, doc.model.getValue());
 					if (!sim) {
 						changed.push(path);
 						continue;
@@ -1965,8 +1989,8 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						continue;
 					}
 					if (!sim.count) continue;
-					const wasUnsaved = Boolean(state.dirty[at]) || isUntitled(at);
-					if (!wasUnsaved) {
+					const isUnsaved = () => Boolean(state.dirty[at]) || isUntitled(at);
+					if (!isUnsaved()) {
 						// The file as it was goes into local history first, as the question said it would. Where that copy
 						// could not be made the file is left and said so: the replace went on without it, and was then saved.
 						const notKept = await backend.historyKeep(at).then(
@@ -1988,12 +2012,16 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 							failed.push(`${baseName(path)}: its folder is no longer in the workspace`);
 							continue;
 						}
-						// Typed into, or closed, while its copy for local history was made: the edits are for the text before that.
-						if (doc.model.isDisposed() || doc.model.getVersionId() !== version) {
+						// It may have been typed into while its copy for local history was made. Closed, it is left.
+						await matchesNow();
+						if (!stillValid()) return;
+						sim = doc.model.isDisposed() ? null : worked(path, doc.model.getValue());
+						if (!sim) {
 							changed.push(path);
 							continue;
 						}
 					}
+					const wasUnsaved = isUnsaved();
 					const replaced = replaceInModel(doc.model, sim.edits);
 					if (!replaced) continue;
 					done += replaced;
@@ -2087,6 +2115,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 	const replaceAll = () => executeReplace(false);
 	const previewReplace = async () => {
 		if (replaceBusy || noReplace(true)) return;
+		if (matchesDue() && !(await searchedAgain())) return;
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey();
 		const startEpoch = workspaceResetEpoch();
@@ -2105,8 +2134,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			return;
 		}
 		const protect = safeDocs();
-		const listed = listedBy();
-		const searchedAs = marks();
 
 		type PreviewRow = {
 			path: string;
@@ -2141,7 +2168,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 				if (!isUntitled(path) && !isInsideWorkspace(path, liveWs)) continue;
 				const text = await currentTextFor(path);
 				if (!stillValid()) return;
-				const res = replaceGuarded(path, text, searchedAs[path], listed.get(path), with_, Boolean(options.regex), protect, 1);
+				const res = replaceGuarded(path, text, listedBy().get(path), with_, Boolean(options.regex), protect, 1);
 				// A file that is not the text that was searched any more (or cannot be read now) is shown as that: the
 				// replace leaves it as it is, and what it would have become cannot be told from another text.
 				if (!res) {
@@ -2286,9 +2313,17 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		keepRowActionFocus(prev);
 	};
 
-	const openMatch = (line: LineHit, keep: boolean) => {
+	const openMatch = (line: LineHit, keep: boolean): void => {
+		// What was typed a moment ago is searched again first: the row may stand on another line, or be gone.
+		if (matchesDue()) {
+			void matchesNow().then(() => {
+				const now = groups().find(([path]) => path === line.path)?.[1].find((each) => each.matches[0]!.id === line.matches[0]!.id);
+				if (now) openMatch(now, keep);
+			});
+			return;
+		}
 		const first = line.matches[0]!;
-		setActiveHitKey(`${line.path}:${line.line}`);
+		setActiveMatch(first.id!);
 		searches.add(asked());
 		void openFile(line.path, {
 			...(keep ? { keep: true } : { preview: true }),
@@ -2303,7 +2338,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey();
 		const first = line.matches[0]!;
-		setActiveHitKey(`${line.path}:${line.line}`);
+		setActiveMatch(first.id!);
 		searches.add(asked());
 		await openToSide(line.path);
 		if (workspaceResetEpoch() !== startEpoch || state.workspace?.root !== startRoot || workspaceKey() !== startWsKey) return;
@@ -2347,7 +2382,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		} else if (picked === "copy-path") void copyTextLocal(`${line.path}:${line.line}`, `Copied ${baseName(line.path)}:${line.line}`);
 		else if (picked === "copy-rel") void copyTextLocal(`${rel(line.path)}:${line.line}`, `Copied ${rel(line.path)}:${line.line}`);
 		else if (picked === "replace") replaceInLine(line.path, line.line);
-		else if (picked === "dismiss") dismissLine(line.path, line.line);
+		else if (picked === "dismiss") dismissLine(line);
 	};
 
 	const openFileMenu = async (path: string, lines: readonly LineHit[], at: Point) => {
@@ -2464,6 +2499,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 
 	const HitRow = (props: { line: LineHit; depth: number }) => {
 		const rowKey = () => `${props.line.path}:${props.line.line}`;
+		const isActive = () => props.line.matches.some((match) => match.id === activeMatch());
 		/** The line's parts, each marked match with the column it starts at. */
 		const parts = () => {
 			const columns = markedColumns(props.line);
@@ -2487,10 +2523,10 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		return (
 			<Row
 				class="tree-row hit"
-				classList={{ selected: activeHitKey() === rowKey() }}
+				classList={{ selected: isActive() }}
 				role="treeitem"
 				level={props.depth + 1}
-				selected={activeHitKey() === rowKey()}
+				selected={isActive()}
 				key={rowKey()}
 				style={{ "padding-left": `${8 + props.depth * 14}px` }}
 				label={props.line.text.trim()}
@@ -2500,7 +2536,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 				onActivate={() => openMatch(props.line, false)}
 				onKey={(e) => {
 					if (e.key === "Delete") {
-						dismissLine(props.line.path, props.line.line);
+						dismissLine(props.line);
 						return true;
 					}
 				}}
@@ -2552,7 +2588,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						onMouseDown={(e) => e.preventDefault()}
 						onClick={(e) => {
 							e.stopPropagation();
-							dismissLine(props.line.path, props.line.line);
+							dismissLine(props.line);
 						}}
 					>
 						<Icon name="close" />
@@ -2573,7 +2609,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						<Show
 							when={where()}
 							fallback={
-								<For each={lines()} keyed={(line) => `${line.path}:${line.line}`}>
+								<For each={lines()} keyed={(line) => line.matches[0]!.id}>
 									{(line) => <HitRow line={line()} depth={props.depth} />}
 								</For>
 							}
@@ -2582,7 +2618,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 								<IndentGuides depth={props.depth} />
 								<span class="label">{where()}</span>
 							</div>
-							<For each={lines()} keyed={(line) => `${line.path}:${line.line}`}>
+							<For each={lines()} keyed={(line) => line.matches[0]!.id}>
 								{(line) => <HitRow line={line()} depth={props.depth} />}
 							</For>
 						</Show>

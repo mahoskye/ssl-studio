@@ -62,6 +62,8 @@ import { moveIndex, treeStep, typeAhead } from "../src/view/panels/rowMoves";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
 import { withEdits } from "./withEdits";
+import { allAnswered } from "./late";
+import { longestWait } from "./growth";
 
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
 
@@ -554,6 +556,11 @@ beforeEach(() => {
 	rpcHandlers = {};
 });
 
+const until = async (ok: () => boolean) => {
+	for (let i = 0; i < 5000 && !ok(); i++) await Bun.sleep(1);
+	expect(ok()).toBe(true);
+};
+
 describe("Q1 [REQ-04] — Command Palette & File menu split New file… and New folder…", () => {
 	test("commands.ts registers separate New file…, New folder…, and Reveal in File Manager", () => {
 		const cmdSrc = readSrc("src/view/commands.ts");
@@ -678,7 +685,7 @@ describe("D1-D4 & Pass 1 Ratchets [REQ-04][REQ-06][REQ-12][REQ-13][REQ-15][REQ-1
 
 			// B7: When Explorer is scoped to a subfolder, explorerNewFile() creates inside the scope
 			const origQS = document.querySelector;
-			document.querySelector = (() => ({}) as any) as any;
+			document.querySelector = (() => ({ querySelector: () => null })) as any;
 			try {
 				browseFolderInExplorer("/w/app/docs", "Docs");
 				flush();
@@ -798,7 +805,7 @@ describe("D1-D4 & Pass 1 Ratchets [REQ-04][REQ-06][REQ-12][REQ-13][REQ-15][REQ-1
 
 	test("[REQ-13] showInExplorer switches sidebar to explorer, opens & persists Workspace, clears unrelated scope, and expands all ancestor dirs", () => {
 		const origQS = document.querySelector;
-		document.querySelector = (() => ({}) as any) as any;
+		document.querySelector = (() => ({ querySelector: () => null })) as any;
 		try {
 			setState((s) => {
 				s.workspace = {
@@ -842,7 +849,7 @@ describe("D1-D4 & Pass 1 Ratchets [REQ-04][REQ-06][REQ-12][REQ-13][REQ-15][REQ-1
 
 	test("[REQ-12] browseFolderInExplorer sets scope and retargetScopedFolder tracks renames (incl. trailing slash B6) and clears on trash", () => {
 		const origQS = document.querySelector;
-		document.querySelector = (() => ({}) as any) as any;
+		document.querySelector = (() => ({ querySelector: () => null })) as any;
 		try {
 			setState((s) => {
 				s.workspace = { root: "/w/app", name: "app", folders: [{ path: "/w/app", name: "app", primary: true }] };
@@ -1165,12 +1172,12 @@ describe("B4, B10 & Visual/A11y Invariants [REQ-03][REQ-11][REQ-14][KNOB-03][KNO
 			// Switch to empty folder before /ws/slow resolves; late /ws/slow response must be ignored (stale guard)
 			setKey(["/ws/empty", 1]);
 			flush();
-			await Bun.sleep(20);
+			await allAnswered();
 			expect(snapshot(listing).path).toBe("/ws/empty");
 			expect(snapshot(listing).entries).toEqual([]);
 			expect(snapshot(listing).error).toBe("");
 			pending.resolve?.([{ name: "Stale.ssl", path: "/ws/slow/Stale.ssl", kind: "file" }]);
-			await Bun.sleep(20);
+			await allAnswered();
 			expect(snapshot(listing).path).toBe("/ws/empty");
 			expect(snapshot(listing).entries).toEqual([]);
 
@@ -1180,25 +1187,24 @@ describe("B4, B10 & Visual/A11y Invariants [REQ-03][REQ-11][REQ-14][KNOB-03][KNO
 				setKey(["/ws/empty", v]);
 				flush();
 			}
-			await Bun.sleep(10);
 			expect(calls.length).toBe(beforeBurst); // debounced, not immediate
-			await Bun.sleep(LISTING_REFRESH_DEBOUNCE_MS + 40);
-			expect(calls.length - beforeBurst).toBe(1);
+			await until(() => calls.length > beforeBurst);
+			await allAnswered();
 
 			// STATE-03: Unreadable folder sets error and recovers cleanly on retry
 			failAccess = true;
 			setKey(["/ws/denied", 1]);
 			flush();
-			await Bun.sleep(20);
-			expect(snapshot(listing).path).toBe("/ws/denied");
+			await until(() => snapshot(listing).path === "/ws/denied");
+			// One question for each of the five would have come before this folder's.
+			expect(calls.slice(beforeBurst)).toEqual(["/ws/empty", "/ws/denied"]);
 			expect(snapshot(listing).error).toContain("EACCES");
 			expect(snapshot(listing).entries).toEqual([]);
 
 			failAccess = false;
 			setKey(["/ws/denied", 2]);
 			flush();
-			await Bun.sleep(LISTING_REFRESH_DEBOUNCE_MS + 40);
-			expect(snapshot(listing).error).toBe("");
+			await until(() => snapshot(listing).error === "");
 			expect(snapshot(listing).entries.map((e) => e.name)).toEqual(["Recovered.ssl"]);
 		} finally {
 			dispose();
@@ -1290,16 +1296,24 @@ describe("[REQ-10][REQ-18][STATE-07][STATE-08][STATE-09] — copyPath, live file
 
 		// B11: Burst of 5 watcher events with deferTree coalesces into ONE treeVersion increment
 		const vBefore = snapshot(state).treeVersion;
-		await Promise.all([
-			fileChangedOnDisk("/ws/x1.txt", { deferTree: true }),
-			fileChangedOnDisk("/ws/x2.txt", { deferTree: true }),
-			fileChangedOnDisk("/ws/x3.txt", { deferTree: true }),
-			fileChangedOnDisk("/ws/x4.txt", { deferTree: true }),
-			fileChangedOnDisk("/ws/x5.txt", { deferTree: true }),
-		]);
-		expect(snapshot(state).treeVersion).toBe(vBefore);
-		await Bun.sleep(90);
+		const waited = await longestWait(async () => {
+			await Promise.all([
+				fileChangedOnDisk("/ws/x1.txt", { deferTree: true }),
+				fileChangedOnDisk("/ws/x2.txt", { deferTree: true }),
+				fileChangedOnDisk("/ws/x3.txt", { deferTree: true }),
+				fileChangedOnDisk("/ws/x4.txt", { deferTree: true }),
+				fileChangedOnDisk("/ws/x5.txt", { deferTree: true }),
+			]);
+			expect(snapshot(state).treeVersion).toBe(vBefore);
+			await until(() => snapshot(state).treeVersion > vBefore);
+		});
+		// A file that a program made is in the Explorer before one looks for it.
+		expect(waited).toBeLessThanOrEqual(250);
+		// One more, later: with each of the five counted, theirs would all be there before it.
+		void fileChangedOnDisk("/ws/x6.txt", { deferTree: true });
 		expect(snapshot(state).treeVersion).toBe(vBefore + 1);
+		await until(() => snapshot(state).treeVersion > vBefore + 1);
+		expect(snapshot(state).treeVersion).toBe(vBefore + 2);
 
 		// Clean tab reloads in place
 		await fileChangedOnDisk(cleanPath);
@@ -1929,7 +1943,7 @@ describe("Cycle 2 Pass 1 Ratchets [REQ-04][REQ-05][REQ-07][REQ-11][REQ-12][REQ-1
 
 	test("C2-D4 [REQ-04][REQ-12][STATE-05][STATE-06] unmounted Explorer clears stale scopedFolder/clip/expanded on workspace switch so explorerNewFile cannot escape", async () => {
 		const origQS = document.querySelector;
-		document.querySelector = (() => ({}) as any) as any;
+		document.querySelector = (() => ({ querySelector: () => null })) as any;
 		const origAsk = explorerPrompts.ask;
 		const created: string[] = [];
 		rpcHandlers.create = (p: string) => {

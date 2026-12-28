@@ -6,7 +6,8 @@ import { activeDoc, state } from "../state";
 
 export type BlocksBridgeHandle = {
 	readonly path: string;
-	insertText(text: string): boolean;
+	/** Puts text in at the chosen block. A procedure goes behind the whole of what holds that block. */
+	insertText(text: string, asProcedure?: boolean): boolean;
 	openFilter?: () => boolean;
 	/** Gives the view the keyboard: at once, or when its structure has been read. */
 	takeKeyboard?: () => void;

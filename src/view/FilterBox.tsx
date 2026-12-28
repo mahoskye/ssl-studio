@@ -6,6 +6,7 @@
 import { createSignal, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { displayKeyForPlatform, isMacPlatform } from "./keys";
+import { afterPress } from "./keyboardHome";
 import type { MenuItem } from "./Menu";
 
 export type FilterToggle = {
@@ -140,7 +141,11 @@ export function FilterBox(props: {
 				value={props.value}
 				style={props.style}
 				onInput={(e) => props.onInput(e.currentTarget.value)}
-				onBlur={() => props.toggle.settle()}
+				// Not under the press that took the keyboard: what stands beside the box moved, and the click hit nothing.
+				onBlur={(e) => {
+					const box = e.currentTarget;
+					afterPress(() => box !== document.activeElement && props.toggle.settle());
+				}}
 				onKeyDown={(e) => handleFilterBoxKeyDown(e, props)}
 			/>
 		</Show>

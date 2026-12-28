@@ -171,6 +171,9 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Large schema folder | 700 files: too long | 1,000 files take about 0.2 s. A file over 4 MB is named as not read (ERR-07). |
 | `2026-12-27` | BEGIN TRANSACTION | Hid the next table | Without a semicolon after it, too, it is a statement of its own. |
 | `2026-12-27` | SQL Fixtures | Listed every file | With a debug adapter only those it is given. Two of one name show where they lie (REQ-16). |
+| `2026-12-28` | What is in front | An empty grid | DB Diff after a run that only writes, the console after one that fails (`REQ-18`). |
+| `2026-12-28` | Empty grid | Changed nothing | It names SQL Trace where a statement counted rows and DB Diff shows none (`REQ-18`). |
+| `2026-12-28` | DB Diff, big table | Nothing changed | It says of which tables only the first 5,000 rows are compared (`REQ-18`). |
 
 ---
 

@@ -31,8 +31,8 @@ const PLAN = "design/Levels.plan.json";
 /** The plan with something put in behind its arrows. */
 const and = (more: string) => LEVELS.replace(/\n}\n$/, () => `,\n${more}\n}\n`);
 const chosen = (app: RunningApp, words: string) => app.sees(words, ".plan-live");
-/** The day it is. The app writes that of Greenwich, and should write that of this computer (R41): then the first one goes. */
-const today = () => [new Date().toISOString().slice(0, 10), new Date().toLocaleDateString("sv")];
+/** The day it is on this computer. */
+const today = () => new Date().toLocaleDateString("sv");
 
 test("a test case written beside the chart is kept with its lines, and a run that failed stands with it until the chart is another", inApp({ files: { [PLAN]: LEVELS }, size: { width: 1440, height: 1300 } }, async (app) => {
 	await app.chart(PLAN);
@@ -55,9 +55,9 @@ test("a test case written beside the chart is kept with its lines, and a run tha
 	await app.click("[placeholder^='Optional STARLIMS run note']");
 	await app.type("W-03 used");
 	// It may be another day when it is pressed than when that is looked at.
-	const days = today();
+	const days = [today()];
 	await app.click("Failed");
-	days.push(...today());
+	days.push(today());
 	await app.keys("mod+s");
 	const run = (day: string) => `"lastRun": {"at":"${day}","result":"failed","note":"W-03 used","planHash":"${planHash(parsePlan(LEVELS).plan!)}"}`;
 	await app.saved(PLAN, (text) => days.some((day) => text === and(`  "tests": [\n    ${written.replace(/ }$/, `, ${run(day)} }`)}\n  ]`)));

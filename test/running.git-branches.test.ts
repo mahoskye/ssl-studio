@@ -11,14 +11,10 @@ const RAIN = "src/v1.2/Rain.ssl";
 const readings = (changed: Record<number, string> = {}) => Array.from({ length: 40 }, (_, at) => changed[at + 1] ?? `/* Reading ${at + 1};`).join("\r\n") + "\r\n";
 /** Which panel is at the side, by its title. */
 const panel = async (app: RunningApp) => (await app.look("aside")).split("\n")[1];
-/**
- * Presses the words over the conflict that has a line, once: the lines are then as they are to be. The conflicts of a file are
- * settled from the last one up, since for half a second the words over those below do nothing after their lines have moved (R43).
- */
+/** Presses the words over the conflict that has a line, once and as soon as they are seen: the lines are then as they are to be. */
 const take = async (app: RunningApp, words: string, line: string, then: RegExp) => {
 	let at = { x: 0, y: 0 };
-	await app.until(`"${words}" stands over the conflict with ${line}, and stays there`, async () => {
-		const was = JSON.stringify(at);
+	await app.until(`"${words}" stands over the conflict with ${line}`, async () => {
 		at = (await app.measure<typeof at | null>(`(() => {
 			const top = (each) => each.getBoundingClientRect().top;
 			const lines = [...document.querySelectorAll(".view-lines .view-line")].sort((a, b) => top(a) - top(b)).map((each) => [each.textContent.replace(/\\u00a0/g, " "), top(each)]);
@@ -26,7 +22,7 @@ const take = async (app: RunningApp, words: string, line: string, then: RegExp) 
 			const said = from && [...document.querySelectorAll(".codelens-decoration a")].find((a) => a.textContent === ${JSON.stringify(words)} && getComputedStyle(a).visibility !== "hidden" && Math.abs(top(a) + a.offsetHeight - from[1]) < 12)?.getBoundingClientRect();
 			return said ? { x: said.left + said.width / 2, y: said.top + said.height / 2 } : null;
 		})()`)) ?? { x: 0, y: 0 };
-		return at.y > 0 && JSON.stringify(at) === was;
+		return at.y > 0;
 	});
 	await app.click(at);
 	await app.sees(then, ".monaco-editor");

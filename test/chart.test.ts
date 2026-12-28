@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { estimateWidth } from "../src/view/graph/canvas";
 import { alignPlanNodes, batchOffsetPlanNodes } from "../src/view/plan/assist";
-import { alongLine, applyRouteOffsets, backEdges, besideLine, chartGraph, codeIndicator, compactRoutes, cycleEdge, describeEdge, describeNode, edgeHandles, edgeMidpoint, endsDrawnIn, FAR_LETTERS, fitRegionBounds, KEYS, labelPoint, leastHiding, LINE, namesBeside, NO_WORDS, offsetFor, onDiamond, orthogonalRoute, placeEdgeLabel, REGION_PADDING, rerouteMovedEdge, routeOf, sizeNode, standsOff, statusMark, statusWords, wordsFromAfar, wrapText } from "../src/view/plan/chart";
+import { alongLine, applyRouteOffsets, backEdges, besideLine, chartGraph, codeIndicator, compactRoutes, cycleEdge, describeEdge, describeNode, edgeHandles, edgeMidpoint, endsDrawnIn, FAR_LETTERS, fitRegionBounds, KEYS, labelPoint, leastHiding, LINE, namesBeside, NO_WORDS, offsetFor, onDiamond, orthogonalRoute, placeEdgeLabel, REGION_PADDING, rerouteMovedEdge, routeOf, sizeNode, standsOff, statusMark, statusWords, topOfBar, wordsFromAfar, wrapText } from "../src/view/plan/chart";
 import { parsePlan, type NodeKind, type Plan } from "../src/view/plan/model";
 
 const read = (path: string) => parsePlan(readFileSync(join(import.meta.dir, "..", path), "utf8")).plan!;
@@ -535,6 +535,26 @@ describe("loop route compaction and manual wire segment handles", () => {
 		const beside = alongLine([{ x: 20, y: 0 }, { x: 20, y: 28 }, { x: 180, y: 28 }], 8);
 		expect(beside).toEqual([{ x: 16, y: -4, width: 8, height: 36 }, { x: 16, y: 24, width: 168, height: 8 }]);
 		expect(leastHiding(places, 50, beside)).toBe(places[1]);
+	});
+
+	test("the bar of chosen steps is over them, else over the name of their stage, else under them, and in the window", () => {
+		const steps = { x: 100, y: 200, width: 160, height: 90 };
+		const name = { x: 90, y: 170, width: 84, height: 22 };
+		const top = (names: { x: number; y: number; width: number; height: number }[], chosen = steps, left = 180, height = 600) => topOfBar(chosen, names, left, 80, height);
+		expect(top([])).toBe(158);
+		expect(top([name])).toBe(128);
+		// A name that is no wider than up to where the bar begins is not in its way, and neither is one further up.
+		expect([top([{ ...name, width: 10 }]), top([{ ...name, width: 11 }]), top([{ ...name, y: 136 }]), top([{ ...name, y: 137 }])]).toEqual([158, 128, 158, 95]);
+		// Two stages: over the upper name, when it stands where the bar would be over the lower.
+		expect(top([name, { ...name, y: 120 }])).toBe(78);
+		// And over the lower where there is room between them, in whichever order the stages come: next to the steps.
+		const upper = { ...name, x: 200, y: 100 };
+		expect([top([name, upper]), top([upper, name])]).toEqual([128, 128]);
+		// No room above: under the steps, and with none there either it covers the steps and not the name.
+		const high = { ...steps, y: 62 };
+		expect([top([{ ...name, y: 32 }], high), top([], { ...steps, y: 51 }), top([], { ...steps, y: 52 })]).toEqual([166, 155, 10]);
+		expect(top([], { ...steps, y: 20, height: 580 })).toBe(10);
+		expect([top([], { ...steps, y: 700 }), top([], { ...steps, y: 596 }), top([], { ...steps, y: 597 })]).toEqual([554, 554, 554]);
 	});
 
 	test("offsetFor respects layout orientation and rerouteMovedEdge translates rigid moves vs re-routing moved endpoints", () => {

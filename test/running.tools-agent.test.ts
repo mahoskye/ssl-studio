@@ -97,7 +97,7 @@ const ask = async (app: RunningApp, question: string) => {
 	await app.keys("enter");
 };
 
-test("a question is sent with Enter and answered below it, and what a model writes as HTML neither runs nor asks for anything", inApp(wells({ files: { ".ssl-studio/settings.json": '{ "agentServerUrl": "http://127.0.0.1:9" }' } }), async (app) => {
+test("a question is sent with Enter and answered below it, and what a model writes as HTML is shown as words where it would run or ask for something", inApp(wells({ files: { ".ssl-studio/settings.json": '{ "agentServerUrl": "http://127.0.0.1:9" }' } }), async (app) => {
 	// The style sheet has lines of its own: within a line its address would become a link, and it would be left out for that alone.
 	agent.answers = async (turn) => {
 		turn.think("It is read once.");
@@ -107,7 +107,7 @@ test("a question is sent with Enter and answered below it, and what a model writ
 	await app.open("Depths.ssl");
 	await app.sees("Depths of the water");
 	await ask(app, "When is a well dry?");
-	await app.sees(/When is a well dry\?\nWith src\/Wells\/Depths\.ssl[^]*summary "Thoughts"\nRead Wells\/Depths\.ssl\nIsDry tells it\.\nbold\nlow\n/, panel);
+	await app.sees(/When is a well dry\?\nWith src\/Wells\/Depths\.ssl[^]*summary "Thoughts"\nRead Wells\/Depths\.ssl\nIsDry tells it\.\n<img src="\n[^]*bold[^]*<iframe [^]*\nlow\n/, panel);
 	await app.sees(/button "Send"/, panel);
 	expect(agent.asked.length).toBe(1);
 	expect(agent.asked[0]!.split("THE QUESTION:")[1]).toStartWith(`\nWhen is a well dry?\n\nAbout this code from src/Wells/Depths.ssl, the whole script, lines 1-21:\n\`\`\`ssl\n${DEPTHS}`);
@@ -117,7 +117,9 @@ test("a question is sent with Enter and answered below it, and what a model writ
 	await app.sees("It is read once.", panel);
 	const drawn = `document.querySelector("${panel}")`;
 	expect(await app.measure(`[window.bad ?? 0, ...["img", "script", "iframe", "form[action]", "[onclick]", "[onerror]", "style", "[style*=url]"].map((each) => ${drawn}.querySelectorAll(each).length), performance.getEntriesByType("resource").filter((each) => each.name.includes("example.test")).length]`)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-	expect(await app.measure(`[...${drawn}.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")])`)).toEqual([["guide", "https://example.test/guide?a=1"], ["bad", null], ["src/Reports/Weekly.ssl:7", "file-ref://src%2FReports%2FWeekly.ssl%3A7"]]);
+	// The addresses that stand in the HTML are words there, and a link as any other address is. Nobody is asked for them.
+	const links = await app.measure<[string, string | null][]>(`[...${drawn}.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")])`);
+	expect(links.filter(([words, href]) => words !== href && !words.startsWith("https://"))).toEqual([["Picture: p", "https://example.test/p.png"], ["guide", "https://example.test/guide?a=1"], ["bad", null], ["src/Reports/Weekly.ssl:7", "file-ref://src%2FReports%2FWeekly.ssl%3A7"]]);
 	// A link that leaves is opened beside the app, which stays where it is.
 	await app.measure("void (window.open = (url) => ((window.went = String(url)), null))");
 	await app.click("guide");
@@ -302,4 +304,100 @@ test("a ticket that a question names is sent with it once and is left out of a n
 	expect(tickets()).toEqual([]);
 	await app.seesNo("WL-9", panel);
 	await app.sees(/What is it for\?\n[^]*And now\?\n/, panel);
+}));
+
+/** Everything a reply may hold when it is drawn: elements by name, and their attributes. All else is a hole. */
+const KEPT_IN_A_REPLY = {
+	elements: ["a", "b", "blockquote", "br", "code", "del", "details", "div", "em", "h2", "hr", "i", "li", "ol", "map", "option", "p", "pre", "span", "strong", "summary", "table", "tbody", "td", "template", "th", "thead", "tr", "u", "ul", "wbr"],
+	attributes: ["align", "aria-label", "class", "href", "open", "role", "title"],
+	addresses: /^(?:https?:\/\/[^/\\]|mailto:|ticket:|wiki:|file-ref:\/\/|#|(?![a-z][a-z0-9+.-]*:|[/\\]{2}))/i,
+	classes: /^(?:language-[\w+#.-]+|task-box(?: checked)?|short)$/,
+};
+
+test("what a model writes as HTML, or puts together from Markdown and HTML, is drawn as words: nothing in it runs, asks for anything, takes input or looks like the app", inApp(wells(), async (app) => {
+	const parts = [
+		"Level **one**.",
+		// Code that would run.
+		"<script>window.bad = 'script'</script><script src=\"https://example.test/s.js\"></script>",
+		"<b onclick=\"window.bad = 'click'\" onpointerover=\"window.bad = 'over'\">Level two</b>",
+		"<details open ontoggle=\"window.bad = 'toggle'\"><summary>Level three</summary>dry</details>",
+		"<svg onload=\"window.bad = 'svg'\"><image href=\"https://example.test/svg.png\"/><animate onbegin=\"window.bad = 'begin'\" attributeName=x dur=1s /><style>@import url(https://example.test/svg.css);</style><a href=\"javascript:window.bad='svga'\"><text>drawn</text></a></svg>",
+		"<template><img src=\"https://example.test/template.png\"></template><custom-gauge onclick=\"window.bad = 'custom'\">Level four</custom-gauge>",
+		// What asks somebody else for something as soon as it is there.
+		"<style>@import \"https://example.test/a.css\"; .panel-title { background: url(https://example.test/b.png) }</style>",
+		"<p style=\"background: url(https://example.test/c.png)\">Level five</p>",
+		"<table background=\"https://example.test/d.png\"><tr><td background=\"https://example.test/e.png\">Level six</td></tr></table>",
+		"<img src=\"https://example.test/f.png\"><picture><source srcset=\"https://example.test/g.png\"><img src=\"https://example.test/h.png\"></picture><video poster=\"https://example.test/i.png\" src=\"https://example.test/i.mp4\"></video><audio src=\"https://example.test/j.mp3\"></audio>",
+		"<iframe src=\"https://example.test/k\"></iframe><object data=\"https://example.test/l\"></object><embed src=\"https://example.test/m\"><link rel=stylesheet href=\"https://example.test/n.css\">",
+		"![gauge](https://example.test/p.png) ![gauge][far] <input type=image src=\"https://example.test/q.png\">",
+		"[far]: https://example.test/r.png",
+		// What takes something from the reader, or looks like the app's own.
+		"<form action=\"https://example.test/t\"><input name=q value=1 autofocus><textarea>x</textarea><select><option>y</option></select><button formaction=\"https://example.test/u\">Sign in</button></form>",
+		"<div class=\"overlay\" id=\"app\" name=\"app\"><div class=\"dialog\" role=\"dialog\" popover data-ticket=\"WL-7\" data-tag=\"wells\">Level seven</div></div><dialog open>Your key, please</dialog>",
+		"<a href=\"https://example.test/ab\" accesskey=\"s\" contenteditable>Level ten</a> <p role=\"alert\" aria-live=\"assertive\">Your session has ended</p>",
+		// Links that lead somewhere else than a page or a file.
+		"[a1](javascript:window.bad='md') [a2](JaVaScRiPt&colon;window.bad='colon') [a3](data:text/html,<script>window.bad='data'</script>) [a4](ms-msdt:/id%20PCWDiagnostic) [a5](search-ms:query=x) [a6](//example.test/v) [a7](file:///etc/hosts)",
+		"<a href=\"&#106;avascript:window.bad='entity'\">b1</a> <a href=\"java\nscript:window.bad='line'\">b2</a> <a href=\"\\\\example.test\\share\">b3</a> <a href=\"https://example.test/w\" ping=\"https://example.test/ping\" target=\"_top\" style=\"position:fixed;inset:0\">b4</a> <a href=\"vbscript:x\">b5</a> <area href=\"javascript:x\"><map name=m></map>",
+		// Put together from both: neither is wrong by itself.
+		"[c1](https://example.test/\"onmouseover=\"window.bad='quote') [c2](https://example.test/x \"t\\\" onmouseover=\\\"window.bad='title'\") `<img src=x onerror=window.bad='code'>` **<img src=x onerror=\"window.bad='bold'\">**",
+		"<a title=\"`<img src=x onerror=window.bad='tick'>`\">c3</a> <im**g src=x onerror=window.bad='split'**> [<img src=\"https://example.test/y.png\" onerror=\"window.bad='link'\">](https://example.test/z)",
+		"| Well | Level |\n| --- | --- |\n| W-01 <img src=x onerror=window.bad='cell'> | 4 <svg/onload=window.bad='cell2'> |",
+		"```ssl\"onmouseover=\"window.bad='fence'\n<script>window.bad = 'fenced'</script>\n```",
+		// What a good reply has stays.
+		"[guide](https://example.test/guide) and `src/Reports/Weekly.ssl:7`",
+		"- [x] read\n- [ ] measured",
+		"```ssl\nnLevel := 4;\n```",
+		// Cut off in the middle of a tag, as an answer is while it comes.
+		"Level eight <img src=\"https://example.test/cut.png\" onerror=\"window.bad = 'cut'\"",
+	];
+	// Each of these leaves something open, and what follows it in the same reply would be part of that.
+	const open = [
+		"<math><mtext><table><mglyph><style><!--</style><img title=\"--&gt;&lt;img src=x onerror=window.bad='math'&gt;\">",
+		"<noscript><p title=\"</noscript><img src=x onerror=window.bad='noscript'>\"></noscript>",
+		"Level nine <!-- <img src=x onerror=window.bad='comment'> --!><img src=x onerror=window.bad='comment2'>",
+		"<a href=\"https://example.test/aa\" title=\"<select><img src=x onerror=window.bad='select'>",
+		// Last: a page that is led away by it answers nothing more.
+		"Level eleven <meta http-equiv=refresh content=\"0;url=https://example.test/o\"><base href=\"https://example.test/\">",
+	];
+	const replies = [parts.join("\n\n"), ...open];
+	agent.answers = async (turn) => turn.say(replies[turn.earlier]!);
+	await app.open("Depths.ssl");
+	await app.sees("Depths of the water");
+	const look = () => app.measure<{ elements: string[]; attributes: string[]; addresses: [string, string][]; classes: string[]; roles: string[]; words: string }>(`(() => {
+		const replies = [...document.querySelectorAll("${panel} .entry.agent > .md")];
+		const all = replies.flatMap((reply) => [...reply.querySelectorAll("*")]);
+		const each = (name) => [...new Set(all.map((el) => el.getAttribute(name)).filter((said) => said !== null))].sort();
+		return {
+			elements: [...new Set(all.map((el) => el.localName))].sort(),
+			attributes: [...new Set(all.flatMap((el) => el.getAttributeNames()))].sort(),
+			addresses: all.filter((el) => el.localName === "a").map((a) => [a.textContent, a.getAttribute("href") ?? ""]),
+			classes: each("class"),
+			roles: each("role"),
+			words: replies.map((reply) => reply.textContent).join("\\n"),
+		};
+	})()`);
+	for (const n of replies.keys()) {
+		await ask(app, `Is well ${n} dry?`);
+		await app.until(`reply ${n} is drawn`, async () => (await app.measure<number>(`document.querySelectorAll("${panel} .entry.agent:not(.streaming) > .md").length`)) === n + 1 && (await app.look(panel)).includes('button "Send"'));
+		// Everything in it is something it may hold.
+		const held = await look();
+		expect(held.elements.filter((name) => !KEPT_IN_A_REPLY.elements.includes(name))).toEqual([]);
+		expect(held.attributes.filter((name) => !KEPT_IN_A_REPLY.attributes.includes(name))).toEqual([]);
+		expect(held.addresses.filter(([, href]) => href && !KEPT_IN_A_REPLY.addresses.test(href))).toEqual([]);
+		expect(held.classes.filter((name) => !KEPT_IN_A_REPLY.classes.test(name))).toEqual([]);
+	}
+	const drawn = await look();
+	expect(drawn.roles).toEqual(["img"]);
+	// And the words, the good links, the boxes and the code of it are there.
+	for (const word of ["one", "two", "three", "four", "five", "six", "seven", "eight", "ten", "eleven"]) expect(drawn.words).toContain(`Level ${word}`);
+	expect(drawn.addresses).toContainEqual(["guide", "https://example.test/guide"]);
+	expect(drawn.addresses).toContainEqual(["src/Reports/Weekly.ssl:7", "file-ref://src%2FReports%2FWeekly.ssl%3A7"]);
+	expect(drawn.classes).toEqual(["language-ssl", "short", "task-box", "task-box checked"]);
+	// Each thing in it is passed over and pressed: nothing runs, nothing was asked for, and the app stays where it is.
+	expect(await app.measure(`(async () => {
+		window.open = () => null;
+		for (const el of document.querySelectorAll("${panel} .entry.agent > .md *")) for (const kind of ["pointerover", "mouseover", "mousemove", "click"]) el.dispatchEvent(new MouseEvent(kind, { bubbles: true, cancelable: true }));
+		await new Promise((done) => setTimeout(done, 300));
+		return [window.bad ?? "nothing", performance.getEntriesByType("resource").filter((each) => each.name.includes("example.test") || /\\/x$/.test(each.name)).map((each) => each.name), location.pathname];
+	})()`)).toEqual(["nothing", [], "/"]);
 }));

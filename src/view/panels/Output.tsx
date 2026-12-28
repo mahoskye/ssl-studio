@@ -326,7 +326,7 @@ export function Output() {
 													No entries in <strong>{meta().label}</strong> yet. {meta().description}
 												</span>
 												<Show when={state.outputEntries.length > 0}>
-													<button type="button" class="link output-empty-link" onClick={() => setSelectedChannel("all")}>
+													<button type="button" class="link output-empty-link" data-clears-filter="" onClick={() => setSelectedChannel("all")}>
 														Show All Channels ({state.outputEntries.length})
 													</button>
 												</Show>
@@ -336,7 +336,7 @@ export function Output() {
 								}
 							>
 								<span class="output-empty">No output lines match the current filter.</span>
-								<button type="button" class="link output-empty-link" onClick={clearOutputFilters}>
+								<button type="button" class="link output-empty-link" data-clears-filter="" onClick={clearOutputFilters}>
 									Clear filter
 								</button>
 							</Show>

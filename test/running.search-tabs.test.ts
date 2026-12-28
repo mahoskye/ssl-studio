@@ -68,12 +68,9 @@ test("a file opened for a look gives its tab to the next, one that is kept or wr
 	await shows(app, "two.ssl, four.ssl, opened for a look (selected)");
 	await app.click(".monaco-editor .view-lines");
 	await app.type("/* More;");
-	// Looked at first: the row that a new file gets under Open Editors moves the tree, and the second click of two would then
-	// meet the file above it (R8).
 	let kept = "two.ssl, four.ssl, unsaved changes";
 	for (const name of ["v1.2 five.ssl", "one.ssl"]) {
-		await app.click(await row(name));
-		await shows(app, `${kept}, ${name}, opened for a look (selected)`);
+		// The first click of the two gives the file a row under Open Editors: the second one still meets the same file.
 		await app.click(await row(name), DOUBLE);
 		await shows(app, `${(kept += `, ${name}`)} (selected)`);
 	}

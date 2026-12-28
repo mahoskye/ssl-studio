@@ -425,12 +425,13 @@ describe("R3A graph/model — scriptOf(), and visible()", () => {
 		expect([...aroundScriptB.nodes].sort()).toEqual(["/w/A.ssl#Main", "/w/B.ssl#", "/w/B.ssl#Unrelated", "/w/Base.ssl#", "/w/C.ssl#Orphan"]);
 
 		// Huge / infinite / negative / NaN depths must not hang or blow up.
-		const t0 = performance.now();
-		const huge = visible(graph, { mode: "around", focus: "/w/A.ssl#Main", depth: 1e9 });
+		let looks = 0;
+		const huge = visible({ ...graph, get edges() { return looks++, graph.edges; } }, { mode: "around", focus: "/w/A.ssl#Main", depth: 1e9 });
+		// The calls are gone through once a step outwards, two here, once more where nothing new comes, and once at the end.
+		expect(looks).toBeLessThanOrEqual(4);
 		const inf = visible(graph, { mode: "around", focus: "/w/A.ssl#Main", depth: Number.POSITIVE_INFINITY });
 		const neg = visible(graph, { mode: "around", focus: "/w/A.ssl#Main", depth: -5 });
 		const nan = visible(graph, { mode: "around", focus: "/w/A.ssl#Main", depth: Number.NaN });
-		expect(performance.now() - t0).toBeLessThan(200);
 
 		expect([...huge.nodes].sort()).toEqual(["/w/A.ssl#Main", "/w/B.ssl#", "/w/Base.ssl#"]);
 		expect([...inf.nodes].sort()).toEqual(["/w/A.ssl#Main", "/w/B.ssl#", "/w/Base.ssl#"]);

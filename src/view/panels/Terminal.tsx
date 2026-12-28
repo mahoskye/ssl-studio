@@ -39,6 +39,7 @@ import {
 	workspaceKey,
 } from "../state";
 import { themeVersion } from "../themes/themes";
+import { hideBottom } from "./registry";
 import { registerTerminalBridge } from "./terminalBridge";
 
 type TerminalRuntime = {
@@ -502,9 +503,17 @@ export async function killTerminal(id: string) {
 	await backend.terminalKill(id).catch(() => {});
 }
 
+/** Killed by hand. With none left the panel has nothing to show and goes, as in VS Code; opened again it starts a new one. */
+export function closeTerminal(id: string) {
+	const lastOne = terminals().length === 1 && terminals()[0]!.id === id;
+	void killTerminal(id);
+	if (lastOne && state.bottomView === "terminal") hideBottom();
+}
+
 export function killActiveTerminal() {
 	const id = activeTerminalId();
-	if (id) void killTerminal(id);
+	if (!id) return;
+	closeTerminal(id);
 }
 
 export function clearActiveTerminal() {
@@ -774,7 +783,7 @@ export function handleTerminalTabRowKeyDown(
 	}
 	if (e.key === "Delete") {
 		e.preventDefault();
-		void killTerminal(item.id);
+		closeTerminal(item.id);
 		return true;
 	}
 	return false;
@@ -1194,7 +1203,7 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initi
 			liveRt.term.focus();
 		} else if (choice === "new" && state.workspace) void createTerminal();
 		else if (choice === "restart" && id && liveInfo) void restartTerminal(id);
-		else if (choice === "kill" && id && liveInfo) void killTerminal(id);
+		else if (choice === "kill" && id && liveInfo) closeTerminal(id);
 	};
 
 	const openTabContextMenu = async (info: TerminalInfo, e: MouseEvent) => {
@@ -1215,7 +1224,7 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initi
 		if (!terminals().some((t) => t.id === info.id)) return;
 		if (choice === "rename") void renameTerminal(info.id);
 		else if (choice === "restart") void restartTerminal(info.id);
-		else if (choice === "kill") void killTerminal(info.id);
+		else if (choice === "kill") closeTerminal(info.id);
 	};
 
 	return (
@@ -1366,7 +1375,7 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initi
 												aria-label={`Kill ${item().title}`}
 												onClick={(e) => {
 													e.stopPropagation();
-													void killTerminal(item().id);
+													closeTerminal(item().id);
 												}}
 											>
 												<Icon name="trash" />

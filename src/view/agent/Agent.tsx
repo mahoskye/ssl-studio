@@ -2560,7 +2560,7 @@ function EntryView(props: { entry: Entry }) {
 		const locked = (is: boolean) => ({ disabled: is, why: roTipFor(is, "") });
 		const promote = (area: "decisions" | "questions" | "reference", what: string) => () => void safely(`Could not save ${what}`, () => promoteToKnowledge(area, { body: text, ticket: ticketKey, codePath: entryCode() }));
 		return [
-			...(ticketKey ? [{ label: `Note on ${ticketKey}`, ...locked(ticketTargetLocked(ticketKey)), run: () => void safely("Could not append note to ticket", () => appendNoteToTicket(ticketKey, text)) }] : []),
+			...(ticketKey ? [{ label: `Note on ${ticketKey}`, ...locked(ticketTargetLocked(ticketKey)), run: () => void safely("Could not append note to ticket", () => appendNoteToTicket(ticketKey, "Agent note", text)) }] : []),
 			...(openQuestionsForTicket().length ? [{ label: "Answer to an open question…", ...locked(questionsLocked()), run: () => void safely("Could not record answer", () => answerOpenQuestion()) }] : []),
 			{ label: "Spec…", ...locked(areaLocked("specs")), run: () => void safely("Could not save spec", () => saveReplyAsSpec(text, ticketKey)) },
 			{ label: "Decision", ...locked(areaLocked("decisions")), run: promote("decisions", "decision") },
@@ -3491,7 +3491,7 @@ export function AgentPanel() {
 			if (curTicketDoc ? isPathReadOnly(curTicketDoc.path, wsNow) : isDocAreaReadOnly("tickets", wsNow)) {
 				return notify(`Cannot append to ${key} because its ticket folder is read-only.`, "error");
 			}
-			await appendNoteToTicket(key, md);
+			await appendNoteToTicket(key, "Conversation with the agent", md);
 		}
 	};
 	const loadKeptPrompt = (file: DocFile) => {

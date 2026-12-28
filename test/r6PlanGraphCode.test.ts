@@ -11,6 +11,8 @@ import {
 	findMatchingPlanNodeLine,
 	marqueeNodeIds,
 	mermaidToPlan,
+	readMermaid,
+	unreadLinesSaid,
 	pastePlanSelection,
 	planToMermaid,
 	type NodeRect,
@@ -104,6 +106,110 @@ describe("Round 6 — mermaidToPlan", () => {
 		const reparsed = parsePlan(printPlan(plan!));
 		expect(reparsed.error).toBeUndefined();
 		expect(reparsed.plan?.nodes.length).toBe(6);
+	});
+
+	test("a semicolon in a shape or in a label is one of its words, and one between two statements ends the first", () => {
+		const { plan, unread } = readMermaid(
+			[
+				"flowchart TD;",
+				"  a([Start]) --> b(Wait; look again); b -->|low; or dry| c{Above 3 m; or 4?};",
+				'  subgraph s1 [Wells; deep]',
+				'    d[["Wells.Depths; \\"W-02\\""]]; e[Two (2; 3)]',
+				"  end;",
+				"  c -- yes --> d & e",
+			].join("\n"),
+		)!;
+		expect(plan.nodes.map((n) => [n.id, n.kind, n.text, n.group ?? ""])).toEqual([
+			["a", "start", "Start", ""],
+			["b", "step", "Wait; look again", ""],
+			["c", "decision", "Above 3 m; or 4?", ""],
+			["d", "call", 'Wells.Depths; "W-02"', "s1"],
+			["e", "step", "Two (2; 3)", "s1"],
+		]);
+		expect(plan.edges).toEqual([{ from: "a", to: "b" }, { from: "b", to: "c", label: "low; or dry" }, { from: "c", to: "d", label: "yes" }, { from: "c", to: "e", label: "yes" }]);
+		expect([plan.groups, unread]).toEqual([[{ id: "s1", name: "Wells; deep" }], []]);
+	});
+
+	test("the words between the two halves of an arrow are its label, with a semicolon and a sign of the arrow alone among them", () => {
+		const { plan, unread } = readMermaid(
+			[
+				"flowchart TD",
+				"  gauge -- yes; now --> tell[Tell]; tell -- re-read; depth > 5 --- ask",
+				"  ask -. 3.5 m; dry .-> gauge; ask == level=4; wet ==> mark",
+				'  mark -->|high; low| ask; mark -- "no; not yet" --> gauge',
+				"  tell -- > mark",
+			].join("\n"),
+		)!;
+		expect(plan.edges).toEqual([
+			{ from: "gauge", to: "tell", label: "yes; now" },
+			{ from: "tell", to: "ask", label: "re-read; depth > 5" },
+			{ from: "ask", to: "gauge", label: "3.5 m; dry" },
+			{ from: "ask", to: "mark", label: "level=4; wet" },
+			{ from: "mark", to: "ask", label: "high; low" },
+			{ from: "mark", to: "gauge", label: "no; not yet" },
+		]);
+		expect([plan.nodes.map((n) => n.text), unread]).toEqual([["gauge", "Tell", "ask", "mark"], [{ line: 5, text: "tell -- > mark" }]]);
+	});
+
+	test("a shape left open takes no other step into its words, and one with brackets among its words is whole", () => {
+		const { plan, unread } = readMermaid(
+			[
+				"flowchart TD",
+				"  read[Read the gauge; dry --> note[Note]",
+				"  read --> dry{Dry?; dry --> wet{Wet?}",
+				"  dry --> list([Levels [m]; of (all)]); list --> deep((Depth (m)))",
+				"  note[Write it down --> tell[Tell]",
+			].join("\n"),
+		)!;
+		expect(plan.nodes.map((n) => [n.id, n.text])).toEqual([["read", "read"], ["dry", "dry"], ["note", "Note"], ["wet", "Wet?"], ["list", "Levels [m]; of (all)"], ["deep", "Depth (m)"]]);
+		expect(plan.edges.map((e) => `${e.from}>${e.to}`)).toEqual(["dry>note", "read>dry", "dry>wet", "dry>list", "list>deep"]);
+		expect(unread.map((each) => each.line)).toEqual([2, 3, 5]);
+	});
+
+	test("a line that says more than the plan has is given back with its number, and what was understood of it stays", () => {
+		const lines = [
+			"# The gauges",
+			"",
+			"```mermaid",
+			"flowchart TD",
+			"  accDescr {",
+			"    The gauge, and what is written",
+			"  }",
+			"  gauge[Read the gauge] --> dry{Dry?}",
+			"  call --> lvl{Level above 3 m?}",
+			"  classDef wet fill:#8cf",
+			"  class gauge,dry wet",
+			"  style[Choose a colour] --> dry",
+			"",
+			"  dry -->|yes| mark --> call lvl %% to the office",
+			"  dry -->|no| mark",
+			"  mark --> mark",
+			"  lvl>A flag] --> gauge",
+			"  dry -->|yes| mark",
+			"  lvl --> gauge",
+			"```",
+			"",
+		];
+		const { plan, unread } = readMermaid(lines.join("\r\n"))!;
+		expect(unread).toEqual([9, 14, 15, 16, 17].map((line) => ({ line, text: lines[line - 1]!.trim() })));
+		expect(plan.edges).toEqual([
+			{ from: "gauge", to: "dry" },
+			{ from: "style", to: "dry" },
+			{ from: "dry", to: "mark", label: "yes" },
+			{ from: "lvl", to: "gauge" },
+		]);
+		expect(plan.nodes.map((n) => n.text)).toEqual(["Read the gauge", "Dry?", "Choose a colour", "mark", "lvl"]);
+	});
+
+	test("the notice names one line, two, six, and of more the first five", () => {
+		const said = (...lines: number[]) => unreadLinesSaid(lines.map((line) => ({ line, text: "x" })));
+		expect([said(), said(4), said(4, 7), said(4, 7, 9, 10, 12, 31), said(4, 7, 9, 10, 12, 31, 40)]).toEqual([
+			"",
+			" Line 4 was not understood.",
+			" Lines 4 and 7 were not understood.",
+			" Lines 4, 7, 9, 10, 12 and 31 were not understood.",
+			" Lines 4, 7, 9, 10, 12 and 2 more were not understood.",
+		]);
 	});
 
 	test("supports graph LR, inline declarations, chained edges, and & fan-out", () => {

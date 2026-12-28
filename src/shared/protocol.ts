@@ -76,6 +76,8 @@ export type Workspace = {
 	workspaceFile?: string;
 	/** Ordered list of open folders (always non-empty on live workspaces; exactly one `primary: true`). */
 	folders?: WorkspaceFolder[];
+	/** The folders of which the system does not tell every change another program makes: it takes no more files to watch, or none there. */
+	unwatched?: string[];
 };
 
 export type WorkspaceGitRepo = {
@@ -292,12 +294,15 @@ export type HistoryStats = {
 	dbBytes: number;
 };
 
+/** What text typed in Settings or Customizations is called by, before its place there: `settings:user:json:/…/settings.json`. */
+export const IN_SETTINGS = "settings:";
+
 /**
  * A document's text that is not on disk, as the app keeps it while its folder is not open (ADR 0042), so that
  * closing the window loses nothing and asks nothing.
  */
 export type KeptText = {
-	/** The file, or `untitled:Name` for a document that has no file yet. */
+	/** The file, `untitled:Name` for a document that has no file yet, or `settings:…` for what is typed in Settings. */
 	path: string;
 	/** The document's text. */
 	text: string;
@@ -593,6 +598,8 @@ export interface BackendApi {
 	files(): Promise<string[]>;
 	/** Sizes in bytes of workspace files (missing ones are left out). */
 	sizes(paths: string[]): Promise<Record<string, number>>;
+	/** Asks the system once more to be told of the changes in the folders that are not watched whole. Where it does not, `unwatched` says so again. */
+	watchAgain(): Promise<void>;
 	read(path: string): Promise<FileText>;
 	/**
 	 * Writes a file's text, in the encoding it has. Text is not written over a file that is not text, unless
@@ -773,11 +780,12 @@ export interface BackendApi {
 	 * Keeps the text of documents that is not on disk, and forgets what was kept for the paths in `drop`: those
 	 * saved since, discarded, or closed (ADR 0042). `root` is the folder the documents belong to: the open one, or
 	 * one that was open in this run, since what is typed while another folder is being opened still belongs to the
-	 * folder being left. Done when all of it is written; fails when a text could not be.
+	 * folder being left. Done when all of it is written; fails when a text could not be. With `IN_SETTINGS` as `root`
+	 * it is what is typed in Settings and Customizations, which belongs to no folder and is kept with none open too.
 	 */
 	unsavedKeep(root: string, keep: KeptText[], drop: string[]): Promise<void>;
-	/** The unsaved text kept for the open folder, to be shown again as it was left. */
-	unsavedKept(): Promise<KeptText[]>;
+	/** The unsaved text kept for the open folder, to be shown again as it was left; with `IN_SETTINGS`, what was typed there. */
+	unsavedKept(from?: typeof IN_SETTINGS): Promise<KeptText[]>;
 	/** README.md, AGENTS.md and project.toml, then the Markdown and plans in the project's docs and plans folders. */
 	docs(options?: { templatesFolder?: string }): Promise<DocFile[]>;
 	/** Folders whose doc listing exceeded the deterministic cap, with exact total file counts. */
@@ -961,6 +969,8 @@ export type BackendEvents = {
 	lsp: string;
 	lspState: LspState;
 	fileChanged: { path: string };
+	/** Of these folders the system does not tell every change (`Workspace.unwatched`): of none, once they are watched again. */
+	unwatched: { folders: string[] };
 	agent: { type: string; data: unknown };
 	/**
 	 * The window was asked to close while files had unsaved edits, or while a view may hold text still being typed:

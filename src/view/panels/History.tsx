@@ -12,7 +12,7 @@ import { closeReview, currentReviewSync, openComparison, openReview, review, typ
 import { gitStatus, gitVersion, refreshGit, repoForPath } from "../git";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
-import { activeDoc, activePath, applyText, canonical, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, relativeInWorkspace, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 import {
 	createHistoryReviewTracker,
 	filterHistoryTimeline,
@@ -102,6 +102,8 @@ export type HistoryController = {
 	deleteSnapshot: (snap: Loaded<Snapshot>) => Promise<void>;
 	clearFileHistory: (keepPinned: boolean) => Promise<void>;
 	clearWorkspaceHistory: () => Promise<void>;
+	openSnapshotMenu: (snap: Loaded<Snapshot>, at: Point) => Promise<void>;
+	openCommitMenu: (commit: Loaded<GitCommit>, at: Point) => Promise<void>;
 	refreshAll: () => void;
 };
 
@@ -356,7 +358,9 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	/** The file a row acts on: the one it was loaded for. A row of another file's history does nothing but say so. */
 	const fileOf = (row: { forPath: string }): string | null => {
 		if (stillFor(row.forPath, activePath())) return row.forPath;
-		notify(`That entry is from the history of ${baseName(row.forPath)}, which is not the file that is open now.`);
+		// The one that is open can have the same name, in another folder: then each is named with its place.
+		const alike = baseName(row.forPath) === baseName(activePath() ?? "");
+		notify(`That entry is from the history of ${alike ? relativeInWorkspace(row.forPath) : baseName(row.forPath)}, which is not the file that is open now.`);
 		return null;
 	};
 
@@ -439,8 +443,13 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		target?.scrollIntoView({ block: "nearest" });
 	};
 
-	const openHistoryComparison = (input: ComparisonInput): Promise<boolean> =>
-		reviewTracker.open(() => openComparison(input), currentReviewSync);
+	const openOwn = async (open: () => Promise<boolean>): Promise<boolean> => {
+		const opened = await reviewTracker.open(open, currentReviewSync);
+		// Not opened, and what was in front may have given way to another panel's meanwhile.
+		if (!opened && !disposed && reviewTracker.syncExternalReview(currentReviewSync())) setScrubKey(null);
+		return opened;
+	};
+	const openHistoryComparison = (input: ComparisonInput): Promise<boolean> => openOwn(() => openComparison(input));
 
 	const openRestoreReview = (opts: {
 		title: string;
@@ -496,7 +505,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 				}
 			},
 		};
-		return reviewTracker.open(() => openReview(nextReview), currentReviewSync);
+		return openOwn(() => openReview(nextReview));
 	};
 
 	/** Compares an older local snapshot (left) against the current editor buffer (right), with one-click Restore. */
@@ -678,8 +687,12 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		// Rightmost position (`Current`)
 		if (clamped >= list.length) {
 			if (mode === "current") {
-				setScrubKey(null);
 				closeOwnHistoryReview();
+				// "Newer" is greyed out only once the comparison is gone. Both at once, the script had the keyboard, and the
+				// next press of the blank was typed into it.
+				await Promise.resolve();
+				if (disposed || seq !== scrubSeq) return false;
+				setScrubKey(null);
 				return true;
 			}
 			// Step mode at `Current`: diff latest revision -> Current buffer.
@@ -1219,6 +1232,8 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		clearFileHistory,
 		clearWorkspaceHistory,
 		refreshAll,
+		openSnapshotMenu,
+		openCommitMenu,
 	});
 
 	return (

@@ -14,6 +14,7 @@ import { createBackend, type Host } from "../src/bun/backend";
 import { parseDocxToMarkdown } from "../src/bun/docx";
 import { adfToMarkdown } from "../src/shared/adf";
 import { htmlToMarkdown, looksLikeRichHtml } from "../src/shared/htmlToMarkdown";
+import { growth, growthOfWork, LINEAR } from "./growth";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-p4m-import-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -55,13 +56,6 @@ function readByLezer(md: string): { html: string[]; top: { name: string; text: s
 
 /** The HTML that either reader finds in the Markdown, a line break in a table cell apart. */
 const htmlIn = (md: string) => [...htmlOfMarked(marked.lexer(md, { gfm: true })), ...readByLezer(md).html].filter((piece) => piece.trim() !== "<br>");
-
-/** How long `work` takes, in milliseconds. */
-const timed = (work: () => unknown) => {
-	const from = performance.now();
-	work();
-	return performance.now() - from;
-};
 
 // ---- B11-8 ----
 
@@ -109,20 +103,17 @@ const FLOODS: [name: string, page: (size: number) => string][] = [
 ];
 
 describe("B11-8. a page is read in time that grows with its length and not with its square", () => {
+	/** Sixteen times the page takes sixteen times as long: up to 100 KB. */
+	const inLine = (page: (size: number) => string, read: (html: string) => unknown) => growth((n) => page((n * 125) / 2), read, 3) < LINEAR;
+
 	test("100 KB of one tag that is never closed, or of one character, is read in well under a second", () => {
 		// Before: 5.5 s for "<img ", 7.3 s for "<a ", 3.7 s for "<!--", 2.6 s for "<pre>"; now some ten milliseconds each.
-		for (const [name, page] of FLOODS) {
-			const html = page(100_000);
-			const ms = timed(() => htmlToMarkdown(html));
-			expect({ page: name, overASecond: ms > 1000 }).toEqual({ page: name, overASecond: false });
-		}
+		for (const [name, page] of FLOODS) expect({ page: name, inLine: inLine(page, htmlToMarkdown) }).toEqual({ page: name, inLine: true });
 	}, 300_000);
 
 	test("the check a paste makes of its HTML is as quick", () => {
 		for (const [name, page] of [...FLOODS, ["<a  no href", (size: number) => filled("<a  ", size)], ["<img  no src", (size: number) => filled("<img  ", size)], ["<meta", (size: number) => filled("<meta", size)]] as typeof FLOODS) {
-			const html = page(100_000);
-			const ms = timed(() => looksLikeRichHtml(html));
-			expect({ page: name, overASecond: ms > 1000 }).toEqual({ page: name, overASecond: false });
+			expect({ page: name, inLine: inLine(page, looksLikeRichHtml) }).toEqual({ page: name, inLine: true });
 		}
 		// And it answers as it did.
 		expect(looksLikeRichHtml('<div><span style="color:red">x</span></div>')).toBe(false);
@@ -162,7 +153,7 @@ describe("B11-8. a page is read in time that grows with its length and not with 
 		for (const [html, md] of pages) expect({ html, md: htmlToMarkdown(html) }).toEqual({ html, md });
 	});
 
-	test("an import of such a page does not hold up a save: the backend answers within the second", async () => {
+	test("an import of such a page does not hold up a save: the backend goes through it in the time its length takes", async () => {
 		const root = join(base, "ws-flood");
 		mkdirSync(join(root, "docs"), { recursive: true });
 		const source = join(base, "flood.html");
@@ -171,16 +162,21 @@ describe("B11-8. a page is read in time that grows with its length and not with 
 		const backend = createBackend(host, root);
 		try {
 			await backend.ready;
-			const from = performance.now();
 			// A save asked for while the import runs gets its turn when the import lets go of the one thread there is.
-			let savedAfter = 0;
-			const saved = new Promise<void>((done) => setTimeout(() => void backend.api.write(join(root, "a.ssl"), ":RETURN 1;\n").then(() => ((savedAfter = performance.now() - from), done())), 5));
+			const saved = new Promise<unknown>((done) => setTimeout(() => done(backend.api.write(join(root, "a.ssl"), ":RETURN 1;\n")), 5));
 			const imported = await backend.api.importDocFile({ sourcePath: source, destDir: join(root, "docs") });
 			await saved;
 			expect(imported?.kind).toBe("html");
 			expect(readFileSync(join(root, "a.ssl"), "utf8")).toBe(":RETURN 1;\n");
-			// Before: 12 s for these 200 KB, and the save waited for all of it.
-			expect(savedAfter).toBeLessThan(2000);
+			// How soon that is hangs on the whole of the import: the backend looks for the pictures of the page itself.
+			let made = 0;
+			const page = (n: number) => {
+				const [sourcePath, destDir] = [join(base, `flood-${++made}.html`), join(root, "docs", `${made}`)];
+				mkdirSync(destDir);
+				writeFileSync(sourcePath, filled("<img ", n * 50));
+				return { sourcePath, destDir };
+			};
+			expect(await growthOfWork(page, (each) => backend.api.importDocFile(each))).toBeLessThan(LINEAR);
 		} finally {
 			backend.dispose();
 		}
@@ -193,14 +189,15 @@ describe("B11-8. a page of things inside one another without end neither throws 
 	test("ten thousand quotations, details blocks or lists in one another are read in seconds", () => {
 		// Before: a RangeError for each of these (the stack used up), after 16 to 27 seconds.
 		for (const [name, html] of [
-			["quotations", nest(() => "<blockquote>", "</blockquote>", 10_000, "x")],
-			["details blocks", nest(() => "<details>", "</details>", 10_000, "x")],
-			["lists", nest(() => "<ul><li>", "</li></ul>", 10_000, "x")],
-			["all three", nest((level) => (level % 3 === 0 ? "<details><summary>s</summary>" : level % 3 === 1 ? "<blockquote>" : "<ol><li>"), "", 9_000, "x") + "</li></ol></blockquote></details>".repeat(3_000)],
+			["quotations", (deep: number) => nest(() => "<blockquote>", "</blockquote>", deep, "x")],
+			["details blocks", (deep: number) => nest(() => "<details>", "</details>", deep, "x")],
+			["lists", (deep: number) => nest(() => "<ul><li>", "</li></ul>", deep, "x")],
+			["all three", (deep: number) => nest((level) => (level % 3 === 0 ? "<details><summary>s</summary>" : level % 3 === 1 ? "<blockquote>" : "<ol><li>"), "", deep, "x") + "</li></ol></blockquote></details>".repeat(deep / 3)],
 		] as const) {
-			let md = "";
-			const ms = timed(() => (md = htmlToMarkdown(`${html}<p>after</p>`)));
-			expect({ name, read: md.includes("x") && md.endsWith("after"), slow: ms > 5000 }).toEqual({ name, read: true, slow: false });
+			const page = (deep: number) => `${html(deep)}<p>after</p>`;
+			const md = htmlToMarkdown(page(9_600));
+			const growsInLine = growth((n) => page(n * 6), htmlToMarkdown, 2) < LINEAR;
+			expect({ name, read: md.includes("x") && md.endsWith("after"), growsInLine }).toEqual({ name, read: true, growsInLine: true });
 		}
 	}, 300_000);
 

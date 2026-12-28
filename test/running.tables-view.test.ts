@@ -53,10 +53,9 @@ test("a table one comes back to has the sort, the filter, the hidden column and 
 	await app.click(cell(1, 3));
 	await app.open("AGENTS.md");
 	await app.sees("Gauges");
-	// Not with Ctrl+P: that chooses the first cell (R59).
-	await app.click('[role=tab][title*="gauges.csv"]');
+	await app.open("gauges.csv");
 	await app.sees("2 of 4 rows");
-	expect(await rows(app)).toEqual(["G-1|Alder|", "G-10|Alder|120"]);
+	expect(await rows(app)).toEqual(["G-10|Alder|120", "G-1|Alder|"]);
 	expect(await chosen(app)).toBe("1 3");
 	await app.type("121");
 	await app.keys("enter", "mod+s");
@@ -64,8 +63,9 @@ test("a table one comes back to has the sort, the filter, the hidden column and 
 	await app.click(cell(1, 2));
 	await app.again();
 	await app.until("its cell is chosen", async () => (await chosen(app)) === "1 2");
-	expect(await rows(app)).toEqual(["G-1|Alder|", "G-3|Mill | upper|7", "G-2|Brook|95", "G-10|Alder|121"]);
-	// The cell should have the keyboard as well (R2).
+	expect(await rows(app)).toEqual(["G-3|Mill | upper|7", "G-2|Brook|95", "G-10|Alder|121", "G-1|Alder|"]);
+	await app.keys("right");
+	await app.until("the keys go on from it", async () => (await chosen(app)) === "1 3");
 	await app.click("1 hidden");
 	await app.click("Seen by");
 	await app.sees("Hall, Dale");

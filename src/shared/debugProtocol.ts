@@ -100,6 +100,8 @@ export type DebugTableDiff = {
 export type DebugDbDiff = {
 	changed: boolean;
 	tables: DebugTableDiff[];
+	/** The tables of which only the first rows were compared, and how many. */
+	partly?: { tables: string[]; rows: number };
 };
 
 export type DebugTraceFrame = {

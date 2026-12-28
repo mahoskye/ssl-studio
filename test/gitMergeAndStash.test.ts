@@ -204,7 +204,7 @@ describe("what is in git's way is said as it is", () => {
 			const below = new Git(join(root, "src"));
 			try {
 				put("src/Due.ssl", ":RETURN 3;\n");
-				const names = linked ? "pits.md, link.md and 3 more files" : "pits.md, new.md and rain.md";
+				const names = linked ? "pits.md, link.md and 3 more files" : "pits.md, new.md and 1 more file";
 				expect((await below.stash("pop", "stash@{1}")).message).toBe(`Of the stash "wells" only ${names} are back. src/Due.ssl has changes that are not committed. Commit or stash them first.`);
 				// One that cannot be read is not known to be back, and says nothing about the others.
 				if (linked && process.getuid?.() !== 0) {

@@ -103,12 +103,11 @@ test("a statement and a whole procedure are moved past what is beside them, noth
 	await app.saved(FILE, `${head}${snow}\n${wet.trimEnd()}\n`);
 	await chosen(app, "IsWet");
 	await app.keys("mod+z");
-	// The keys go by the blocks as they were until the text is read again (R39).
-	await app.sees('button "4" {Line 4 ');
+	// The keys go by the blocks as they are now, however soon they are pressed.
 	await app.keys("down", "down", "down", "down");
 	await chosen(app, "8 nSum := 0;");
 	await app.keys("delete");
-	await app.sees("Delete lines 8-8? Undo brings it back.");
+	await app.sees("Delete line 8, “nSum := 0;”? Undo brings it back.");
 	await app.keys("escape", "delete");
 	await app.click("Delete");
 	await chosen(app, "8 :FOR");
@@ -127,7 +126,7 @@ test("a statement and a whole procedure are moved past what is beside them, noth
 	await app.saved(FILE, but(WET, ["\t:RETURN   .F.;\n", ""]));
 }));
 
-test("a template of the Palette goes in behind the chosen block, as deep as that stands, and is filled in there and in the text", inApp({ files: { [FILE]: WET.slice(0, -1) } }, async (app) => {
+test("a template of the Palette goes in behind the chosen block, as deep as that stands, and is filled in there and in the text", inApp({ files: { [FILE]: WET } }, async (app) => {
 	await blocks(app);
 	await app.keys("down", "down", "down", "down", "down", "down");
 	await chosen(app, "10 nSum += nRain;");
@@ -135,8 +134,7 @@ test("a template of the Palette goes in behind the chosen block, as deep as that
 	await app.click(":IF … :ELSE");
 	await chosen(app, "11 :IF condition ;");
 	await app.keys("mod+s");
-	// The last line has no end here: where it has one, a new region takes it away (R38).
-	const put = (condition: string, then = "") => but(WET.slice(0, -1), ["\t\tnSum += nRain;\n", `\t\tnSum += nRain;\n\t\t:IF ${condition};\n${then}\n\t\t:ELSE;\n\n\t\t:ENDIF;\n`]);
+	const put = (condition: string, then = "") => but(WET, ["\t\tnSum += nRain;\n", `\t\tnSum += nRain;\n\t\t:IF ${condition};\n${then}\n\t\t:ELSE;\n\n\t\t:ENDIF;\n`]);
 	await app.saved(FILE, put("condition"));
 	await app.click(".selected .b-cond", DOUBLE);
 	await app.sees('textbox "Condition in line 11" (= "condition", HAS THE KEYBOARD)');
@@ -157,7 +155,7 @@ test("a template of the Palette goes in behind the chosen block, as deep as that
 	await app.type("Wind");
 	await app.keys("enter");
 	await app.keys("mod+s");
-	await app.saved(FILE, `${put("nRain > 9", "\t\t\tnSum += 1;")}\n\n/* region Wind;\n\n/* endregion;`);
+	await app.saved(FILE, `${put("nRain > 9", "\t\t\tnSum += 1;")}\n/* region Wind;\n\n/* endregion;\n`);
 }));
 
 const TOLD = but(WET, [":PROCEDURE IsWet;", "/* It is wet from 3 mm\n   in three days;\n:PROCEDURE IsWet;"]);
