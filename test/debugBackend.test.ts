@@ -26,6 +26,7 @@ import {
 	type DebugEvent,
 } from "../src/shared/debugProtocol";
 import { removeFolder } from "./removeFolder";
+import { withoutTimeouts } from "./growth";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-studio-debug-test-"));
 const servers: { stop: (close?: boolean) => void }[] = [];
@@ -772,7 +773,7 @@ CREATE TRIGGER TRG_T AFTER INSERT ON T BEGIN INSERT INTO AUDIT VALUES (NEW.LABEL
 			const resEv = events.find((e) => e.type === "result");
 			expect(resEv && resEv.type === "result" ? resEv.result.rowCount : -1).toBe(0);
 
-			// DAP stop() completes quickly after pause.
+			// DAP stop() completes after a pause as soon as the adapter has gone.
 			const fakeAdapter = resolve(import.meta.dir, "fake-dap-adapter.ts");
 			mgr.configure({ adapterCommand: process.execPath, adapterArgs: [fakeAdapter] });
 			await mgr.setBreakpoints(scriptFile, [{ id: "bp8", path: scriptFile, line: 8, enabled: true }]);
@@ -782,10 +783,8 @@ CREATE TRIGGER TRG_T AFTER INSERT ON T BEGIN INSERT INTO AUDIT VALUES (NEW.LABEL
 				path: scriptFile,
 				parameters: [],
 			});
-			const t0 = performance.now();
-			await mgr.stop();
-			const elapsed = performance.now() - t0;
-			expect(elapsed).toBeLessThan(800);
+			// By the adapter's own answer: the app's time-out for it (1.2 s) never comes here.
+			await withoutTimeouts(500, () => mgr.stop());
 			expect(mgr.currentState().phase).toBe("idle");
 		} finally {
 			wsFiles.close();
@@ -1029,8 +1028,8 @@ CREATE TRIGGER TRG_T AFTER INSERT ON T BEGIN INSERT INTO AUDIT VALUES (NEW.LABEL
 		expect(tempShadow.dbDiff.changed).toBe(false);
 		expect(tempShadow.dbDiff.tables).toEqual([]);
 
-		// 2. Duplicate-column infinite recursive CTE must stream and terminate in milliseconds at maxRows!
-		const t0 = performance.now();
+		// 2. Duplicate-column infinite recursive CTE must stream and terminate at maxRows: read to its end it has none, and
+		// would be stopped as one that takes too long, with no rows.
 		const dupRec = await runLocalSqlDataSourceAsync(
 			{
 				sqlText: "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r) SELECT n, n FROM r",
@@ -1039,9 +1038,8 @@ CREATE TRIGGER TRG_T AFTER INSERT ON T BEGIN INSERT INTO AUDIT VALUES (NEW.LABEL
 				fixturePaths: [],
 				maxRows: 10,
 			},
-			3000,
+			20_000,
 		);
-		expect(performance.now() - t0).toBeLessThan(2000);
 		expect(dupRec.result.rowCount).toBe(10);
 		expect(dupRec.result.truncated).toBe(true);
 		expect(dupRec.result.columns).toHaveLength(2);
@@ -1535,7 +1533,7 @@ CREATE TRIGGER TRG_T AFTER INSERT ON T BEGIN INSERT INTO AUDIT VALUES (NEW.LABEL
 			});
 
 			// Wait until session reaches "stopped" and adapter process actually exits on the OS level.
-			const deadline0 = Date.now() + 3000;
+			const deadline0 = Date.now() + 10_000;
 			let pid0 = 0;
 			while (Date.now() < deadline0) {
 				if (!pid0) {
@@ -1581,7 +1579,7 @@ CREATE TRIGGER TRG_T AFTER INSERT ON T BEGIN INSERT INTO AUDIT VALUES (NEW.LABEL
 				stopOnEntry: false,
 			});
 
-			const deadline2 = Date.now() + 3000;
+			const deadline2 = Date.now() + 10_000;
 			let pid2 = 0;
 			while (Date.now() < deadline2) {
 				if (!pid2) {
@@ -1767,7 +1765,7 @@ process.stdin.on("end", () => process.exit(0));
 			await launchProm;
 
 			// Wait for initial entry stop at line 1.
-			const dl1 = Date.now() + 2000;
+			const dl1 = Date.now() + 10_000;
 			while (Date.now() < dl1 && mgrRace.currentState().phase !== "paused") await Bun.sleep(15);
 			expect(mgrRace.currentState().phase).toBe("paused");
 			expect(mgrRace.currentState().frames[0]?.line).toBe(1);
@@ -1785,7 +1783,7 @@ process.stdin.on("end", () => process.exit(0));
 			expect(mgrRace.currentState().phase).toBe("running");
 			await mgrRace.stepBack();
 			await mgrRace.stepOver();
-			const dl2 = Date.now() + 2000;
+			const dl2 = Date.now() + 10_000;
 			while (Date.now() < dl2 && mgrRace.currentState().phase !== "paused") await Bun.sleep(15);
 			expect(mgrRace.currentState().phase).toBe("paused");
 			expect(mgrRace.currentState().frames[0]?.line).toBe(2);
@@ -1845,10 +1843,10 @@ process.stdin.on("end", () => process.exit(0));
 				mgr.configure({ adapterCommand: process.execPath, adapterArgs: [exitedFirstAdapter, `--code=${code}`] });
 				await mgr.launch({ backend: "dap-stdio", targetKind: "script", path: fileA, parameters: [] });
 				const expectedPhase = code === 0 ? "stopped" : "failed";
-				const dl = Date.now() + 2500;
+				const dl = Date.now() + 10_000;
 				while (Date.now() < dl && mgr.currentState().phase !== expectedPhase) await Bun.sleep(15);
 				const pid = Number.parseInt(readFileSync(pidExitedFile, "utf8").trim(), 10);
-				const dlPid = Date.now() + 2000;
+				const dlPid = Date.now() + 10_000;
 				while (Date.now() < dlPid) {
 					try {
 						process.kill(pid, 0);
@@ -1901,11 +1899,10 @@ process.stdin.on("end", () => process.exit(0));
 			);
 			mgrFail.configure({ adapterCommand: process.execPath, adapterArgs: [failLaunchAdapter] });
 			await mgrFail.setBreakpoints(fileA, [{ id: "fa1", path: fileA, line: 1, enabled: true }]);
-			const tStartFail = Date.now();
-			await expect(
-				mgrFail.launch({ backend: "dap-stdio", targetKind: "script", path: fileA, parameters: [] }),
-			).rejects.toThrow(/Target script not found/i);
-			expect(Date.now() - tStartFail).toBeLessThan(2000);
+			// At once, and not when the wait for `initialized` (1.5 s) or for an answer (30 s) is up: neither comes here.
+			await withoutTimeouts(500, async () => {
+				await expect(mgrFail.launch({ backend: "dap-stdio", targetKind: "script", path: fileA, parameters: [] })).rejects.toThrow(/Target script not found/i);
+			});
 
 			// 7. P1-B2 (Adapter crash after exited(0) without terminated): must surface `phase: "failed"`, NOT `"stopped"`!
 			const crashAfterExitedAdapter = join(ws, "crash-after-exited-dap.ts");
@@ -1938,7 +1935,7 @@ process.stdin.on("data", (c: Buffer) => reader(c));
 			);
 			mgrCrash.configure({ adapterCommand: process.execPath, adapterArgs: [crashAfterExitedAdapter] });
 			await mgrCrash.launch({ backend: "dap-stdio", targetKind: "script", path: fileA, parameters: [] });
-			const dlCrash = Date.now() + 2000;
+			const dlCrash = Date.now() + 10_000;
 			while (Date.now() < dlCrash && mgrCrash.currentState().phase !== "failed") await Bun.sleep(15);
 			expect(mgrCrash.currentState().phase).toBe("failed");
 			expect(mgrCrash.currentState().error).toContain("adapter exited unexpectedly with code 1");
@@ -2022,11 +2019,9 @@ process.stdin.on("end", () => process.exit(0));
 			);
 			mgrInitFail.configure({ adapterCommand: process.execPath, adapterArgs: [initThenFailAdapter] });
 			await mgrInitFail.setBreakpoints(fileA, [{ id: "if1", path: fileA, line: 1, enabled: true }]);
-			const tInitFail = Date.now();
-			await expect(
-				mgrInitFail.launch({ backend: "dap-stdio", targetKind: "script", path: fileA, parameters: [] }),
-			).rejects.toThrow(/Procedure not found/i);
-			expect(Date.now() - tInitFail).toBeLessThan(2000);
+			await withoutTimeouts(500, async () => {
+				await expect(mgrInitFail.launch({ backend: "dap-stdio", targetKind: "script", path: fileA, parameters: [] })).rejects.toThrow(/Procedure not found/i);
+			});
 
 			// 10. P2-B3 (Stale breakpoint message cleared across DAP sessions):
 			const bpMsgAdapter = join(ws, "bp-msg-dap.ts");
@@ -2225,7 +2220,7 @@ process.stdin.on("end", () => process.exit(0));
 						path: sslFile,
 						parameters: [],
 					});
-					const dlPause = Date.now() + 2000;
+					const dlPause = Date.now() + 10_000;
 					while (Date.now() < dlPause && (await be.api.debugState()).phase !== "paused") await Bun.sleep(15);
 					const pausedSt = await be.api.debugState();
 					expect(pausedSt.phase).toBe("paused");
@@ -2234,7 +2229,7 @@ process.stdin.on("end", () => process.exit(0));
 					expect(pausedSt.frames).toEqual([]);
 					// Resume must still work cleanly after failed stackTrace, and zero premature commands were sent!
 					await be.api.debugContinue();
-					const dlStop = Date.now() + 2000;
+					const dlStop = Date.now() + 10_000;
 					while (Date.now() < dlStop && (await be.api.debugState()).phase !== "stopped") await Bun.sleep(15);
 					expect((await be.api.debugState()).phase).toBe("stopped");
 					expect(

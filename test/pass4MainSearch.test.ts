@@ -38,6 +38,7 @@ import {
 	type SearchOptions,
 } from "../src/shared/searchPattern";
 import { searchShortfall, shortfallBlocksReplace } from "../src/view/panels/searchLines";
+import { matchesBegun } from "./growth";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-p4m-search-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -596,8 +597,6 @@ describe("P7: an open file's unsaved text is searched by the backend's scan, and
 
 describe("P7: a regular expression that takes long over a line does not hold the search past its budget", () => {
 	const BUDGET = 300;
-	/** As long as one match may run on before the budget is looked at again: the engine's own limit to one match, with room for a slow machine. */
-	const ONE_MATCH = 4000;
 	const withBudget = async <T>(ms: number, work: () => Promise<T>): Promise<T> => {
 		const before = WorkspaceFiles.searchTimeoutMs;
 		WorkspaceFiles.searchTimeoutMs = ms;
@@ -622,11 +621,11 @@ describe("P7: a regular expression that takes long over a line does not hold the
 			const backend = createBackend(host, root);
 			try {
 				await backend.ready;
-				const started = performance.now();
-				const scan = await withBudget(BUDGET, () => backend.api.searchScan(expression, { regex: true }, [{ path: join(root, "open.ssl"), text }]));
-				const took = performance.now() - started;
+				const search = () => withBudget(BUDGET, () => backend.api.searchScan(expression, { regex: true }, [{ path: join(root, "open.ssl"), text }]));
+				const scan = await search();
 				expect(scan.timedOut).toBe(true);
-				expect(took).toBeLessThan(BUDGET + ONE_MATCH);
+				// One match cannot be cut short. When the time is up while one runs, no other is begun.
+				expect(await matchesBegun(expression, search)).toBe(1);
 				// Nothing is listed as if it were all there is: the panel refuses to replace from a list like this one.
 				const shortfall = searchShortfall({ hits: scan.hits.length, limit: SEARCH_LIMIT, truncated: false, timedOut: scan.timedOut });
 				expect(shortfallBlocksReplace(shortfall, SEARCH_LIMIT)).toContain("The search ran out of time");

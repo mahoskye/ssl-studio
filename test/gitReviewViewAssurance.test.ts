@@ -1185,7 +1185,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				const dropped = snapshot(state).notices.at(-1)!;
 				expect(dropped.action?.label).toBe("Undo");
 				dropped.action!.run();
-				for (let tries = 0; tries < 100 && stashCalls().length < before + 2; tries++) await Bun.sleep(1);
+				for (let tries = 0; tries < 5000 && stashCalls().length < before + 2; tries++) await Bun.sleep(1);
 				expect(stashCalls().at(-1)).toEqual(["store", "WIP on main: older", "b".repeat(40)]);
 
 				// ERR-06: Read-only repo hides Apply/Pop in stash entry follow-up menu (only Copy summary offered)

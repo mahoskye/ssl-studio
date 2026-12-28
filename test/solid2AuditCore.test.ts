@@ -8,6 +8,7 @@ import { planHash } from "../src/view/plan/assist";
 import type { BuildRun } from "../src/view/plan/build";
 import { builtOf, nodePrints } from "../src/view/plan/built";
 import { printPlan, type Plan } from "../src/view/plan/model";
+import { allAnswered } from "./late";
 
 // --- Headless browser & Monaco shims (compatible superset of r2cEditorTabsState.test.ts / r8cStateKeysQuickPick.test.ts) ---
 const storage = new Map<string, string>();
@@ -656,7 +657,7 @@ describe("SolidJS 2.0.3 audit — plan/buildRun.ts", () => {
 			expect(midBuilt?.nodes.n4).toBeUndefined();
 
 			// Wait for recursive reviewBuild to open script 2 (and NOT loop back onto src/A.ssl!)
-			await new Promise((r) => setTimeout(r, 25));
+			await allAnswered();
 			flush();
 			const r2 = review();
 			expect(r2).not.toBeNull();
@@ -668,7 +669,8 @@ describe("SolidJS 2.0.3 audit — plan/buildRun.ts", () => {
 			flush();
 			await r2!.onAccept(r2!.proposed);
 
-			await new Promise((r) => setTimeout(r, 25));
+			// What would open a third review has been asked and answered by then.
+			await allAnswered();
 			flush();
 
 			// No 3rd review opened (non-looping!)
@@ -1795,7 +1797,7 @@ describe("SolidJS 2.0.3 audit — state.ts & recentTabs.ts", () => {
 		chooseHandler = () => "Discard changes";
 		const edit = (text: string) => (documents.get(file)!.model as any).pushEditOperations([], [{ range: new FakeRange(1, 1, 1, 1), text }], () => null);
 		const until = async (ok: () => boolean) => {
-			for (let i = 0; i < 500 && !ok(); i++) await new Promise((resolve) => setTimeout(resolve, 1));
+			for (let i = 0; i < 5000 && !ok(); i++) await new Promise((resolve) => setTimeout(resolve, 1));
 			expect(ok()).toBe(true);
 		};
 

@@ -599,45 +599,42 @@ describe("Round 4A — liveBridge identity-checked unregistration", () => {
 
 describe("Round 4A — markdownFoldService 3,000-line performance & block widget prefix anchoring", () => {
 	test("markdownFoldService evaluates all 3,000 lines cleanly without O(N^2) slowdown", () => {
-		const lines: string[] = [];
-		for (let i = 0; i < 60; i++) {
-			lines.push(`## Section ${i + 1}`);
-			lines.push("- Parent item");
-			lines.push("  - Nested child item");
-			lines.push("```bash");
-			lines.push("# comment inside fence must not fold or break heading");
-			lines.push("echo ok");
-			lines.push("```");
-			for (let j = 0; j < 43; j++) {
-				lines.push(`Plain prose line ${i}-${j} discussing STARLIMS lab workflow details.`);
+		/** A note of so many sections, of fifty lines each. */
+		const note = (sections: number) => {
+			const lines: string[] = [];
+			for (let i = 0; i < sections; i++) {
+				lines.push(`## Section ${i + 1}`);
+				lines.push("- Parent item");
+				lines.push("  - Nested child item");
+				lines.push("```bash");
+				lines.push("# comment inside fence must not fold or break heading");
+				lines.push("echo ok");
+				lines.push("```");
+				for (let j = 0; j < 43; j++) {
+					lines.push(`Plain prose line ${i}-${j} discussing STARLIMS lab workflow details.`);
+				}
 			}
-		}
-		expect(lines.length).toBe(3000);
+			return EditorState.create({ doc: lines.join("\n"), extensions: [markdownFoldService] });
+		};
+		const st = note(60);
+		expect(st.doc.lines).toBe(3000);
 
-		const st = EditorState.create({
-			doc: lines.join("\n"),
-			extensions: [markdownFoldService],
-		});
-
-		const t0 = performance.now();
-		let headingFolds = 0;
-		let listFolds = 0;
-		for (let n = 1; n <= st.doc.lines; n++) {
-			const ln = st.doc.line(n);
-			const range = foldable(st, ln.from, ln.to);
-			if (range) {
-				if (ln.text.startsWith("## ")) headingFolds++;
-				else if (ln.text.startsWith("- ")) listFolds++;
+		const folds = (state: EditorState) => {
+			let [headings, lists] = [0, 0];
+			for (let n = 1; n <= state.doc.lines; n++) {
+				const ln = state.doc.line(n);
+				if (!foldable(state, ln.from, ln.to)) continue;
+				if (ln.text.startsWith("## ")) headings++;
+				else if (ln.text.startsWith("- ")) lists++;
 			}
-		}
-		const elapsed = performance.now() - t0;
-
-		expect(headingFolds).toBe(60);
-		expect(listFolds).toBe(60);
+			return { headings, lists };
+		};
+		expect(folds(st)).toEqual({ headings: 60, lists: 60 });
 		// Comment `# ...` on line 5 inside the bash fence must not produce a fold.
 		const commentLine = st.doc.line(5);
 		expect(foldable(st, commentLine.from, commentLine.to)).toBeNull();
-		expect(elapsed).toBeLessThan(250);
+		// A line's fold ends where the next heading stands, and is found without a look at the whole note for each line.
+		expect(growth((n) => note(Math.ceil(n / 25)), folds, 4)).toBeLessThan(LINEAR);
 	});
 
 	test("indented tables & callouts anchor widget replacement to startLine.from and skip list-marker tables", () => {

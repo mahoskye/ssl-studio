@@ -16,7 +16,9 @@ import { Git, unquoteGitPath } from "../src/bun/git";
 import { LspProcess } from "../src/bun/lsp";
 import { explorerSelectArgument, revealFileCommand } from "../src/bun/system";
 import { agentEventSession, createLspRoutes, createOutbox, startWebHost } from "../src/bun/web";
+import type { AgentReply } from "../src/shared/protocol";
 import { createAsyncQuery } from "../src/view/asyncQuery";
+import { growth, LINEAR, longestWait } from "./growth";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-p3l-proc-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -551,7 +553,6 @@ describe("the LSP frame reader after a bad header", () => {
 
 	test("megabytes that are no frame are neither kept nor looped over, and the frame after them is read", () => {
 		const noise = "x".repeat(1024 * 1024);
-		const started = Date.now();
 		// With no end of headers in it, with one after more than headers may be, and with many.
 		expect(ids(read([noise, noise, noise, message(1)]))).toEqual([1]);
 		expect(ids(read([noise + "\r\n\r\n" + message(1) + message(2)]))).toEqual([1, 2]);
@@ -560,7 +561,15 @@ describe("the LSP frame reader after a bad header", () => {
 		// Headers longer than headers may be, ending in a frame's own: the frame is read.
 		expect(ids(read(["X-Junk: " + "a".repeat(MAX_HEADER_BYTES + 100) + "\r\n\r\n" + message(1)]))).toEqual([1]);
 		expect(ids(read(["a".repeat(MAX_HEADER_BYTES + 100) + message(1) + message(2)]))).toEqual([1, 2]);
-		expect(Date.now() - started).toBeLessThan(5000);
+		for (const [name, chunks] of [
+			["noise", (n: number) => ["x".repeat(n * 400), message(1)]],
+			["noise in many pieces", (n: number) => Array.from({ length: n }, () => "x".repeat(4096))],
+			["ends of headers", (n: number) => ["junk\r\n\r\n".repeat(n * 20)]],
+			["bad lengths", (n: number) => ["Content-Length: x\r\n\r\n".repeat(n * 10)]],
+		] as [string, (n: number) => string[]][]) {
+			const bytes = (n: number) => chunks(n).map((chunk) => enc.encode(chunk));
+			expect(growth(bytes, (given) => read(given), 6), name).toBeLessThan(LINEAR);
+		}
 	});
 });
 
@@ -795,12 +804,19 @@ describe("an agent turn while the event stream is down", () => {
 		try {
 			agent.configure({ serverUrl: fake.url, reconnectDelayMs: 400 });
 			await agent.call("start", []);
-			fake.drop();
-			// The adapter has seen the stream end, and comes back for it in 400 ms. The turn is asked for now.
-			await Bun.sleep(100);
-			const from = Date.now();
-			const reply = await agent.ask({ text: "during the gap", timeoutMs });
-			return { reply, took: Date.now() - from, subscriptions: fake.subscriptions() };
+			let reply!: AgentReply;
+			let took = 0;
+			const waited = await longestWait(async () => {
+				fake.drop();
+				// The adapter has seen the stream end, and comes back for it in 400 ms. The turn is asked for now.
+				await Bun.sleep(100);
+				const from = Date.now();
+				reply = await agent.ask({ text: "during the gap", timeoutMs });
+				took = Date.now() - from;
+			});
+			// Nothing was waited for but the stream that comes back and the turn itself.
+			expect(waited).toBeLessThanOrEqual(Math.max(400, turn.ms));
+			return { reply, took, subscriptions: fake.subscriptions() };
 		} finally {
 			agent.dispose();
 			fake.stop();
@@ -808,29 +824,28 @@ describe("an agent turn while the event stream is down", () => {
 	};
 
 	test("a turn that ended in the gap is seen as ended when the stream is back, not when its time runs out", async () => {
-		const { reply, took, subscriptions } = await asked({ ms: 40 }, 3500);
-		// Before: "timeout" after the whole 3.5 s (fifteen minutes in the app), with the answer long since there.
+		// The turn's own time is longer than this test has. Before, it was waited for (fifteen minutes in the app), with
+		// the answer long since there.
+		const { reply, subscriptions } = await asked({ ms: 40 }, 600_000);
 		expect(reply.outcome).toBe("succeeded");
 		expect(reply.text).toBe("answer to: during the gap");
 		expect(reply.tokens).toEqual({ input: 3, output: 2, cached: 0 });
-		expect(took).toBeLessThan(2500);
 		expect(subscriptions).toBe(2);
-	}, 15_000);
+	}, 30_000);
 
 	test("a turn that failed in the gap says how it failed", async () => {
-		const { reply, took } = await asked({ ms: 40, outcome: "failed" }, 3500);
+		const { reply } = await asked({ ms: 40, outcome: "failed" }, 600_000);
 		expect(reply.outcome).toBe("failed");
 		expect(reply.error).toMatch(/The provider did not answer/);
-		expect(took).toBeLessThan(2500);
-	}, 15_000);
+	}, 30_000);
 
 	test("a turn still running when the stream is back ends by its event, as ever", async () => {
-		const { reply, took } = await asked({ ms: 900 }, 3500);
+		const { reply, took } = await asked({ ms: 900 }, 600_000);
 		expect(reply.outcome).toBe("succeeded");
 		expect(reply.text).toBe("answer to: during the gap");
 		// Not before the turn was over: asking the server did not end it early.
 		expect(took).toBeGreaterThanOrEqual(850);
-	}, 15_000);
+	}, 30_000);
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1346,13 +1361,18 @@ describe("the History panel's rows", () => {
 			// With another in front none does a thing to either, and says why.
 			panel.setBaseRev(null);
 			await open(rain);
-			const why = ["That entry is from the history of Depth.ssl, which is not the file that is open now."];
+			// The one that is open has the same name: the notice says which of the two it means.
+			const why = ["That entry is from the history of Wells/Depth.ssl, which is not the file that is open now."];
 			for (const [name, act] of [...acts, ...inMenus]) expect([name, await does(act), rowMenuOpen()]).toEqual([name, { asked: [], reviewed: null, notices: why }, false]);
 			// A version of each file is no pair.
 			const mixed = await does(() => panel.compareTwoRevs(panel.snapToRev(panel.snapshots()[0]!), panel.snapToRev(version!)));
 			expect(mixed).toEqual({ asked: [], reviewed: null, notices: ["Choose a revision of the same file to compare with."] });
 			// The file in front has rows of its own, and they are about it.
 			expect((await does(() => panel.showSnapshot(panel.snapshots()[0]!))).asked).toEqual([["snapshot", rain, "3000-0"]]);
+			// Over a file of another name the name alone says it.
+			view.files.disk.set("/ws/Rain/Snow.ssl", { text: "", mtime: 1 });
+			await open("/ws/Rain/Snow.ssl");
+			expect((await does(acts[0]![1])).notices).toEqual(["That entry is from the history of Depth.ssl, which is not the file that is open now."]);
 		} finally {
 			closeReview();
 			dispose();

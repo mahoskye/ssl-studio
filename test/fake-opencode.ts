@@ -127,7 +127,14 @@ function tidyReply(text: string) {
 
 // Heartbeats as SSE comments, as opencode sends them.
 setInterval(() => {
-	for (const s of streams) s.enqueue(new TextEncoder().encode(": heartbeat\n\n"));
+	for (const s of streams) {
+		try {
+			s.enqueue(new TextEncoder().encode(": heartbeat\n\n"));
+		} catch (e) {
+			// The app is gone from the stream. FAKE_STAYS: it goes on all the same, until somebody ends it.
+			if (!process.env.FAKE_STAYS) throw e;
+		}
+	}
 }, 3000);
 
 const toolServers = new Map<string, unknown>();

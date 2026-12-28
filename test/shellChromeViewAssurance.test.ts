@@ -1462,7 +1462,8 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 			for (const { props } of tabs) {
 				const name = wordsOf(elementsOf(props.children).find((each) => each.props.class === "name"));
 				const tab = host.appendChild(new MockElement("div", [props.class].flat()[0]));
-				tab.clientWidth = 30 + 7 * name.length;
+				const marks = elementsOf(props.children).filter((each) => ["tab-lock", "conflict-mark", "pinned-dot", "pin"].includes(each.props.class)).length;
+				tab.clientWidth = 30 + 7 * name.length + 16 * marks;
 				tab.scrollIntoView = (how?: any) => {
 					// Anything but "nearest" would move a tab that is in sight, or the whole window.
 					expect(how).toEqual({ block: "nearest", inline: "nearest" });
@@ -1510,12 +1511,17 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 				["none beside it", tabs()],
 				["many", tabs("Wells/Depth.ssl", "Rain.ssl", "Snow.ssl", "Level.ssl", "Gauge.ssl", "Station.ssl")],
 				["its own name is short again", () => setTitle("Settings")],
+				["a lock on each beside it", () => setState((s) => { s.workspace!.folders![0]!.readOnly = true; })],
+				["no lock any more", () => setState((s) => { s.workspace!.folders![0]!.readOnly = false; })],
+				["one of them changed on disk", () => setState((s) => { s.conflicts["/ws/Snow.ssl"] = "changed" as any; })],
+				["one is pinned", () => setState((s) => { s.groups[0]!.pinned = ["/ws/Rain.ssl"]; })],
+				["the pinned one has something unsaved", () => setState((s) => { s.dirty["/ws/Rain.ssl"] = true; })],
 			] as const) {
 				expect([why, await change(what)]).toEqual([why, { brought: [title()], inSight: true, looked: true }]);
 			}
 		} finally {
 			dispose();
-			setState((s) => { s.groups = groups; s.workspace = workspace; });
+			setState((s) => { s.groups = groups; s.workspace = workspace; delete s.conflicts["/ws/Snow.ssl"]; delete s.dirty["/ws/Rain.ssl"]; });
 			flush();
 		}
 	});
@@ -2012,7 +2018,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 
 					// Start goAlong(-1), which awaits backend.read("/ws/B/old.ssl") inside openFile
 					const navPromise = goAlong(-1);
-					for (let i = 0; i < 20 && !resolveRead; i++) await new Promise((r) => setTimeout(r, 5));
+					for (let i = 0; i < 1000 && !resolveRead; i++) await new Promise((r) => setTimeout(r, 5));
 					expect(resolveRead).toBeDefined();
 
 					// Trigger same-Primary workspace reset ([A, B] -> [A, C], workspaceKey() stays "/ws/A")
@@ -2125,7 +2131,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 						return d;
 					});
 					try {
-						for (let i = 0; i < 20 && !rejectFiles; i++) await new Promise((r) => setTimeout(r, 5));
+						for (let i = 0; i < 1000 && !rejectFiles; i++) await new Promise((r) => setTimeout(r, 5));
 						expect(rejectFiles).toBeDefined();
 						await handleRemoteWorkspaceChange(structuredClone(wsAB), "reset");
 						flush();
@@ -2341,7 +2347,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 					expect(openMenu(0)).toBe(true);
 					expect(anyMenuOpen()).toBe(true);
 					const openMenuP = menuCtrl.open();
-					for (let i = 0; i < 20 && (!resolveRecent || !resolveMenuItems); i++) await new Promise((r) => setTimeout(r, 5));
+					for (let i = 0; i < 1000 && (!resolveRecent || !resolveMenuItems); i++) await new Promise((r) => setTimeout(r, 5));
 
 					// Trigger same-Primary workspace reset while both are open / pending
 					await handleRemoteWorkspaceChange(structuredClone(wsA), "reset");
@@ -2783,7 +2789,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 				const closeP = closeTab("/ws/A/shared.ssl", 0, {
 					prompt: () => new Promise<string | null>((res) => { resolveChoose = res; }),
 				});
-				for (let i = 0; i < 20 && !resolveChoose; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !resolveChoose; i++) await new Promise((r) => setTimeout(r, 5));
 
 				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
 				setState((s) => {
@@ -2797,7 +2803,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 				// 2. reopenClosedTab interrupted by same-Primary reset while loadDoc is pending never opens stale tab
 				await closeTab("/ws/A/shared.ssl", 0, { discard: true });
 				const reopenP = reopenClosedTab();
-				for (let i = 0; i < 20 && !resolveRead; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !resolveRead; i++) await new Promise((r) => setTimeout(r, 5));
 				expect(readCalled).toBe(1);
 				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
 				resolveRead({ text: "x := 1;", encoding: "utf-8", eol: "\n", binary: false });
@@ -2815,7 +2821,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 					capturedItems = opts.items;
 					return new Promise((res) => { resolvePick = res; });
 				});
-				for (let i = 0; i < 20 && !resolvePick; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !resolvePick; i++) await new Promise((r) => setTimeout(r, 5));
 				const fileItem = capturedItems.find((i) => i.value?.kind === "file");
 				expect(fileItem).toBeDefined();
 				expect(fileItem.detail).toBe("B/scripts/Calc.ssl");
@@ -3309,7 +3315,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 				const allP = closeAllTabs(undefined, {
 					prompt: () => new Promise<string | null>((res) => { resolvePrompt = res; }),
 				});
-				for (let i = 0; i < 20 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
 				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
 				setState((s) => {
 					s.groups = [{ tabs: ["/ws/A/new-g0.ssl"], active: "/ws/A/new-g0.ssl", mode: "text" } as any];
@@ -3332,7 +3338,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 				const othersP = closeOtherTabs("/ws/A/keep.ssl", 0, {
 					prompt: () => new Promise<string | null>((res) => { resolvePrompt = res; }),
 				});
-				for (let i = 0; i < 20 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
 				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
 				setState((s) => {
 					s.groups = [{ tabs: ["/ws/A/c2.ssl"], active: "/ws/A/c2.ssl", mode: "text" } as any];
@@ -3355,7 +3361,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 				const rightP = closeTabsToRight("/ws/A/keep.ssl", 0, {
 					prompt: () => new Promise<string | null>((res) => { resolvePrompt = res; }),
 				});
-				for (let i = 0; i < 20 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
 				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
 				setState((s) => {
 					s.groups = [{ tabs: ["/ws/A/r2.ssl"], active: "/ws/A/r2.ssl", mode: "text" } as any];

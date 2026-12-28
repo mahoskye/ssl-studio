@@ -26,6 +26,7 @@ import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
 import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import { draw, elementsOf } from "./drawnTree";
+import { allAnswered } from "./late";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(resolve(REPO_ROOT, rel), "utf8");
@@ -419,7 +420,7 @@ function finishDialogOverlayForTest(value: unknown): boolean {
 	testDialogQueue.finishOverlay(cur, value);
 	return true;
 }
-async function waitForDialog(timeoutMs = 1000): Promise<DialogOverlay | null> {
+async function waitForDialog(timeoutMs = 5000): Promise<DialogOverlay | null> {
 	const deadline = Date.now() + timeoutMs;
 	while (!activeTestOverlay && Date.now() < deadline) {
 		await new Promise((r) => setTimeout(r, 2));
@@ -1369,7 +1370,7 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 				part.update({ view, startState, state: tr.state, transactions: [tr], docChanged: tr.docChanged, selectionSet: Boolean(tr.selection) });
 			};
 			startCompletion(view);
-			for (let i = 0; i < 100 && completionStatus(view.state) !== "active"; i++) await new Promise((done) => setTimeout(done, 5));
+			for (let i = 0; i < 1000 && completionStatus(view.state) !== "active"; i++) await new Promise((done) => setTimeout(done, 5));
 			expect(completionStatus(view.state)).toBe("active");
 			// The list takes no key in the first moment after it came.
 			await new Promise((done) => setTimeout(done, 90));
@@ -2771,7 +2772,7 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 					MarkdownInspector();
 				});
 				flush();
-				await new Promise((r) => setTimeout(r, 40));
+				await allAnswered();
 				flush();
 			});
 			expect(diags).toEqual([]);
@@ -4323,7 +4324,7 @@ describe("Cycle 3 adversarial ratchets (MD-C3-D1..MD-C3-D9) [REQ-01][REQ-03][REQ
 			const imgPromise = loadImageUrl("./pic.png", docPath);
 			await new Promise((r) => setTimeout(r, 10));
 			resolveFiles([docPath, imgPath]);
-			await new Promise((r) => setTimeout(r, 10));
+			for (let i = 0; i < 1000 && !resolveImg; i++) await new Promise((r) => setTimeout(r, 5));
 			const epochBefore = workspaceResetEpoch();
 			handleRemoteWorkspaceChange(structuredClone(sameWs), "reset");
 			flush();
@@ -6841,7 +6842,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			menu.remove();
 			it.card().focus();
 			expect(runCmAction(it.view, "editor.action.clipboardCopyAction")).toBe(true);
-			for (let i = 0; i < 100 && !copied.length; i++) await new Promise((done) => setTimeout(done, 5));
+			for (let i = 0; i < 1000 && !copied.length; i++) await new Promise((done) => setTimeout(done, 5));
 			await new Promise((done) => setTimeout(done, 5));
 			flush();
 			expect([copied, snapshot(state).messages]).toEqual([["A\ndue"], []]);
@@ -6882,7 +6883,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			return { it, key, marks: () => it.card().dataset.hasRange };
 		};
 		const empty = whole.replace("| two |", "|  |").replace("| red |", "|  |");
-		const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise((next) => setTimeout(next, 5)); };
+		const until = async (done: () => boolean) => { for (let i = 0; i < 1000 && !done(); i++) await new Promise((next) => setTimeout(next, 5)); };
 		try {
 			// Escape gives them up, and the keyboard is in the first of them: on the table itself no key does anything.
 			const given = await marked();
@@ -6970,7 +6971,7 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		(document as any).execCommand = (_name: string, _ui: boolean, text: string) => (written.push(text), true);
 		let holds = "10\t20\n30\t40";
 		Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: async () => holds } });
-		const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise((next) => setTimeout(next, 5)); };
+		const until = async (done: () => boolean) => { for (let i = 0; i < 1000 && !done(); i++) await new Promise((next) => setTimeout(next, 5)); };
 		try {
 			const whole = `${T1}\n\nafter`;
 			const it = await page(whole);

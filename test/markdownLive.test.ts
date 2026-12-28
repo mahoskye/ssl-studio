@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { HEADING_SIZES, headingStep, liveMarks, LONGEST_LEXED, LONGEST_LINE, type LiveMark } from "../src/shared/markdownLive";
+import { growth, LINEAR } from "./growth";
 
 /** A text's marks as "kind line:start-end what", `what` being the characters marked. */
 const said = (text: string) => {
@@ -286,11 +287,13 @@ describe("whatever the text", () => {
 
 	test("a very long line is drawn plain, and one full of marks that open nothing does not hold things up", () => {
 		expect(kinds(`${"*a* ".repeat(LONGEST_LINE / 4 + 1)}`)).toEqual([]);
-		const started = performance.now();
-		for (const piece of [" *a", " **a", " _a", "~~a ", "[[a ", "[a "]) liveMarks(piece.repeat(Math.floor(LONGEST_LINE / piece.length) - 1));
-		liveMarks(`# a${" ".repeat(200_000)}`);
-		liveMarks(Array.from({ length: 20_000 }, (_, i) => `line ${i} with **strong** and *em* and \`code\``).join("\n"));
-		expect(performance.now() - started).toBeLessThan(2000);
+		// To the longest line that is drawn at all, and a longer text of short ones.
+		for (const piece of [" *a", " **a", " _a", "~~a ", "[[a ", "[a ", "[a]( "]) expect(growth((n) => piece.repeat(Math.floor(((LONGEST_LINE / piece.length - 1) * n) / 1600)), liveMarks, 6), piece).toBeLessThan(LINEAR);
+		expect(growth((n) => `# a${" ".repeat(n * 125)}`, liveMarks)).toBeLessThan(LINEAR);
+		const lines = (n: number) => Array.from({ length: (n * 3) / 4 }, (_, i) => `line ${i} with **strong** and *em* and \`code\``).join("\n\n");
+		// The renderer reads it too, up to a length: past that this would be the time of something else.
+		expect(lines(1600).length).toBeLessThan(LONGEST_LEXED);
+		expect(growth(lines, liveMarks, 6)).toBeLessThan(LINEAR);
 	});
 });
 

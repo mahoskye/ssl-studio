@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { answersComeLate, programsStartLate } from "./late";
 
 // The app's own files (settings, recent folders, local history) go to a folder made for this run and removed
 // after it. They are found from these variables when src/bun/paths.ts is first imported, so they are set here,
@@ -19,6 +20,10 @@ process.env.XDG_DATA_HOME = join(appState, "data");
 process.env.XDG_STATE_HOME = join(appState, "state");
 // Once, after the last test file (a hook in a preload is the run's; the process's own "exit" is not raised here).
 afterAll(() => rmSync(appState, { recursive: true, force: true }));
+
+// Late answers and late programs, where a run asks for them (test/late.ts): they find the tests that go by the clock.
+answersComeLate();
+programsStartLate();
 
 // The words and keys of the app are the platform's (src/shared/osWords.ts, src/view/keys.ts). A test says which it
 // means by setting this; one that does not is about Linux's, on whatever system the suite runs.

@@ -1640,7 +1640,7 @@ describe("Cycle 3 Adversarial QA Backend Ratchets (C3-01..C3-04, C3-06..C3-09, C
 		try {
 			await agent.call("start", []);
 			const pending = agent.skills(["ssl-tidy-context"]).catch(() => null);
-			for (let i = 0; i < 30 && skillHits < 1; i++) await new Promise((r) => setTimeout(r, 10));
+			for (let i = 0; i < 500 && skillHits < 1; i++) await new Promise((r) => setTimeout(r, 10));
 			expect(skillHits).toBeGreaterThanOrEqual(1);
 			disposed = true;
 			agent.dispose();

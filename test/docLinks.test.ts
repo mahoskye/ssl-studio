@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { marked } from "marked";
 import { linksTo, listDocs, readProject } from "../src/bun/project";
 import { WorkspaceFiles } from "../src/bun/workspace";
 import { docChecks } from "../src/shared/docChecks";
@@ -513,12 +514,19 @@ describe("a link's place is where a target is written, and nowhere a word is", (
 		// Its place is where it is defined, or it has none: never the line in the block.
 		expect(links[0]!.line === 7 || links[0]!.line === 0).toBe(true);
 	});
-	test("a target that is a word written thousands of times on one line is still quick to place", () => {
+	test("a target that is a word written thousands of times on one line is placed without a look at each of them", () => {
 		const text = `[a](x) ${"x ".repeat(32_000)}\n`;
-		const began = performance.now();
-		expect(fileLinks(text)).toEqual([{ href: "x", file: "x", line: 1, column: 4 }]);
-		// It was 4 s when every such word was looked at.
-		expect(performance.now() - began).toBeLessThan(3000);
+		const read = spyOn(marked, "lexer");
+		try {
+			expect(fileLinks(text)).toEqual([{ href: "x", file: "x", line: 1, column: 4 }]);
+			// Read as it is, then twice with the one place of the link written over. It was 4 s when every such word was
+			// taken for a place: 32,000 names of twenty letters were written over them and read.
+			const handed = read.mock.calls.map(([given]) => given.length);
+			expect(handed).toHaveLength(3);
+			for (const length of handed) expect(length).toBeLessThan(text.length + 100);
+		} finally {
+			read.mockRestore();
+		}
 	});
 });
 

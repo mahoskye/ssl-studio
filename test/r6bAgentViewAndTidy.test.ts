@@ -263,14 +263,14 @@ describe("R6B — markdown.ts exfiltration/spoofing hardening & inline backtick 
 			const own = "../src/view/agent/markdown?withRecorder";
 			const { renderReply } = (await import(own)) as typeof import("../src/view/agent/markdown");
 			// Whatever is in it: Markdown makes elements of its own, with no tag in the reply, and a picture's address is asked for at once.
-			const replies = ["Level **one** <img src=x onerror=alert(1)>", "Well two", "![gauge](https://example.test/a.png)", "[level](JavaScript:alert(1))", "![gauge][1]\n\n[1]: https://example.test/a.png", "<https://example.test/wells>", "https://example.test/wells", "- [x] Read", "```ssl\nnLevel := 4;\n```", "| Well |\n|---|\n| 7 |", "# Wells", "&lt;b&gt;", ""];
+			const replies = ["Level **one** <b onclick=alert(1)>low</b>", "Well two", "![gauge](https://example.test/a.png)", "[level](JavaScript:alert(1))", "![gauge][1]\n\n[1]: https://example.test/a.png", "<https://example.test/wells>", "https://example.test/wells", "- [x] Read", "```ssl\nnLevel := 4;\n```", "| Well |\n|---|\n| 7 |", "# Wells", "&lt;b&gt;", ""];
 			// It is given the whole reply, HTML and all, and only once it is HTML: cleaned before that, Markdown could put new HTML together.
 			for (const [i, reply] of replies.entries()) {
 				expect(renderReply(reply, index), reply).toBe(`<p>Cleaned ${i + 1}</p>`);
 				expect(given[i]!.html, reply).toBe(replyMarkup(reply));
 				expect(given[i]!.config).toEqual(REPLY_PURIFY_CONFIG);
 			}
-			expect(given[0]!.html).toContain("<strong>one</strong> <img src=x onerror=alert(1)>");
+			expect(given[0]!.html).toContain("<strong>one</strong> <b onclick=alert(1)>low</b>");
 			expect(given[2]!.html).toContain('<img src="https://example.test/a.png"');
 			expect(kept).toEqual([true, false, false, true, false]);
 		} finally {
