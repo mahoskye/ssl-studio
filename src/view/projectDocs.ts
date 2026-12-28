@@ -153,7 +153,7 @@ import {
 import { documentMarkdown, finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, READ_ONLY_HERE, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, READ_ONLY_HERE, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { sayCallsLeft, sayClassLeft } from "./renames";
 
 const today = () => localDay();
@@ -6767,11 +6767,6 @@ export async function setActiveTicket(key: string | null): Promise<void> {
 	const saved = await saveSetting({ activeTicket: clean }, "workspace");
 	if (!saved || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	mention(clean ? `Active ticket set to ${clean} (Agent, Git, Search & Graph follow it).` : "Cleared active ticket focus.");
-	// Without tickets here the pin goes once nothing is active, and the keyboard that was on it goes to the editor.
-	setTimeout(() => {
-		const has = typeof document === "undefined" ? null : document.activeElement;
-		if (typeof document !== "undefined" && (!has || has === document.body || !has.isConnected)) focusEditor();
-	}, 0);
 }
 
 /** Interactive StatusBar / Command Palette switcher for the active working ticket. */

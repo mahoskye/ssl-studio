@@ -42,7 +42,7 @@ const drawn = <T>(look: (all: (type: string) => any[], within: (node: any, type:
 	g.__sslCaptureJsx = true;
 	try {
 		return createRoot((end) => {
-			const page: any = ChangedFiles({ leave: () => {} });
+			const page: any = ChangedFiles();
 			const all = (node: any, type: string): any[] => (Array.isArray(node) ? node.flatMap((one) => all(one, type)) : !node?.props ? [] : node.type === type ? [node] : node.type?.name === "Counts" ? all(node.type(node.props), type) : Array.isArray(node.props.each) ? node.props.each.flatMap((item: unknown) => all(node.props.children(item, () => 0), type)) : "when" in node.props && !node.props.when ? [] : typeof node.props.children === "function" ? [] : all(node.props.children, type));
 			const found = look((type) => all(page, type), all);
 			end();
@@ -108,17 +108,10 @@ describe("the list of what the agent changed", () => {
 		read.length = looked.length = 0;
 		await refreshGit();
 	};
-	/** Presses the button for all, as somebody whose keyboard is elsewhere. */
+	/** Presses the button for all. */
 	const forAll = async (title: string, done: () => boolean) => {
-		const g = globalThis as any;
-		const page = g.document;
-		g.document = { activeElement: {} };
-		try {
-			drawn((all) => all("button").find((button) => button.props.title === title)!).props.onClick();
-			await until(() => (flush(), done()));
-		} finally {
-			g.document = page;
-		}
+		drawn((all) => all("button").find((button) => button.props.title === title)!).props.onClick();
+		await until(() => (flush(), done()));
 	};
 
 	test("a file the agent made and somebody threw away is not in it, nor asked for again, and stands there when it comes back", async () => {
@@ -456,4 +449,27 @@ describe("the list of what the agent changed", () => {
 		await until(() => (flush(), looked.includes(last)));
 		expect(named()).toEqual(["notes.md docs", "b.ssl snowline"]);
 	});
+});
+
+test("a button is at its work until what it asked for is answered, be it with a refusal, and not for what was asked before", async () => {
+	const { askedSince, backend } = await import("../src/view/backend");
+	const answer = new Map<string, () => void>();
+	const answers = first.answers;
+	first.answers = (method, args) =>
+		method === "read" ? new Promise((done, refuse) => answer.set(String(args[0]), () => (args[0] === "/ws/snowline/b.ssl" ? refuse(new Error("It is locked.")) : done({ text: "x", mtime: 1 })))) : answers(method, args);
+	try {
+		const before = backend.read("/ws/snowline/a.ssl");
+		const isAtWork = askedSince();
+		expect(isAtWork()).toBe(false);
+		const mine = backend.read("/ws/snowline/b.ssl").catch((e) => e.message);
+		await until(() => answer.size === 2);
+		answer.get("/ws/snowline/a.ssl")!();
+		await before;
+		expect(isAtWork()).toBe(true);
+		answer.get("/ws/snowline/b.ssl")!();
+		expect(await mine).toBe("It is locked.");
+		expect(isAtWork()).toBe(false);
+	} finally {
+		first.answers = answers;
+	}
 });

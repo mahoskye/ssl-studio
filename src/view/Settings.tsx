@@ -900,7 +900,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 	);
 
 	const resetAllShortcuts = async () => {
-		const picked = await choose("Reset all customized Global, Code Editor, and Markdown shortcuts back to defaults?", ["Reset shortcuts"]);
+		const picked = await choose("Reset all customized Global, Code Editor, and Markdown shortcuts back to defaults?", ["Reset shortcuts"], { danger: "Reset shortcuts" });
 		if (picked !== "Reset shortcuts") return;
 		await saveSetting({ keys: null, editorKeys: null, markdownKeys: null });
 		await refreshLayers();
@@ -1508,13 +1508,13 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 								<SettingRow setting="uiScale">
 									{(ids) => (
 										<div class="settings-stepper" role="group" aria-labelledby={ids.label} aria-describedby={ids.hint}>
-											<button type="button" aria-label="Smaller" disabled={ids.disabled || scale() <= UI_SCALE.min} onClick={() => void save("uiScale", stepScale(scale(), -1))}>
+											<button type="button" data-steps="" aria-label="Smaller" disabled={ids.disabled || scale() <= UI_SCALE.min} onClick={() => void save("uiScale", stepScale(scale(), -1))}>
 												<Icon name="remove" />
 											</button>
 											<output id={ids.control} aria-live="polite">
 												{Math.round(scale() * 100)}%
 											</output>
-											<button type="button" aria-label="Larger" disabled={ids.disabled || scale() >= UI_SCALE.max} onClick={() => void save("uiScale", stepScale(scale(), 1))}>
+											<button type="button" data-steps="" aria-label="Larger" disabled={ids.disabled || scale() >= UI_SCALE.max} onClick={() => void save("uiScale", stepScale(scale(), 1))}>
 												<Icon name="add" />
 											</button>
 											<button type="button" disabled={ids.disabled || scale() === UI_SCALE.normal} onClick={() => void save("uiScale", UI_SCALE.normal)}>

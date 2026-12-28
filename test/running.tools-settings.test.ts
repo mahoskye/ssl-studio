@@ -163,7 +163,7 @@ test("a shortcut that is set works at once and the next morning, says whose it w
 	await app.keys("mod+,");
 	await search(app, "toggle line comment");
 	await app.click("Reset All Defaults");
-	await app.keys("enter");
+	await app.click("Reset shortcuts");
 	await app.until("no shortcut is one's own", () => !/"(editorKeys|keys|markdownKeys)": \{\s*"/.test(says(own(app))));
 	await keyed("mod+/");
 	await app.saved("src/Wells/Depths.ssl", comment);

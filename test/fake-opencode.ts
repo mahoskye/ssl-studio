@@ -18,7 +18,7 @@ const send = (type: string, data: unknown) => {
 function run(sessionID: string, text: string) {
 	const messageID = `msg_${++n}`;
 	const answer = process.env.FAKE_MODE === "tidy" ? tidyReply(text) : process.env.FAKE_MODE === "plan" ? planReply(text) : reply.replace("{prompt}", text);
-	setTimeout(() => {
+	setTimeout(async () => {
 		send("session.execution.started", { sessionID });
 		if (process.env.FAKE_MODE === "wait") {
 			// A model thinking before its first token: nothing more arrives until the turn is interrupted.
@@ -56,6 +56,15 @@ function run(sessionID: string, text: string) {
 			send("session.reasoning.started", { sessionID, assistantMessageID: messageID, ordinal: 0 });
 			send("session.reasoning.delta", { sessionID, assistantMessageID: messageID, ordinal: 0, delta: thought });
 			send("session.reasoning.ended", { sessionID, assistantMessageID: messageID, ordinal: 0, text: thought });
+		}
+		// FAKE_EDITS: what the model changes with the tool that the app gives it, as a list of what the tool is asked.
+		for (const args of JSON.parse(process.env.FAKE_EDITS ?? "[]")) {
+			const id = `call_${++n}`;
+			const { url, headers } = toolServers.get("editor") as { url: string; headers: Record<string, string> };
+			send("session.tool.input.started", { sessionID, assistantMessageID: messageID, id, name: "editor_edit" });
+			send("session.tool.called", { sessionID, assistantMessageID: messageID, id, input: args });
+			await fetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "edit", arguments: args } }) });
+			send("session.tool.success", { sessionID, assistantMessageID: messageID, id });
 		}
 		for (const delta of answer.match(/.{1,20}/gs) ?? []) send("session.text.delta", { sessionID, assistantMessageID: messageID, ordinal: 0, delta });
 		send("session.text.ended", { sessionID, assistantMessageID: messageID, ordinal: 0, text: answer });

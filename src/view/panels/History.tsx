@@ -967,7 +967,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		const startEpoch = workspaceResetEpoch();
 		const startWsKey = currentWsKey();
 		if (isReadOnlyNow(path)) return notify("Cannot delete snapshots in a read-only workspace folder.", "error");
-		const picked = await choose(`Delete snapshot "${sourceTitle(snap)}" (${when(snap.time)})? This cannot be undone.`, ["Delete snapshot"]);
+		const picked = await choose(`Delete snapshot "${sourceTitle(snap)}" (${when(snap.time)})? This cannot be undone.`, ["Delete snapshot"], { danger: "Delete snapshot" });
 		if (picked !== "Delete snapshot" || disposed) return;
 		if (workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey) return void notify("Workspace changed — snapshot deletion cancelled.");
 		if (isReadOnlyNow(path)) return void notify("Cannot delete snapshots in a read-only workspace folder.", "error");
@@ -1001,7 +1001,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 			? `Clear unpinned local snapshots for ${baseName(path)}? Pinned checkpoints will be kept.`
 			: `Clear ALL local snapshots (including pinned checkpoints) for ${baseName(path)}? This cannot be undone.`;
 		const button = keepPinned ? "Clear unpinned" : "Clear all";
-		const picked = await choose(prompt, [button]);
+		const picked = await choose(prompt, [button], { danger: button });
 		if (picked !== button || disposed) return;
 		if (workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey) return void notify("Workspace changed — file history clear cancelled.");
 		if (isReadOnlyNow(path)) return void notify("Cannot clear history for files in a read-only workspace folder.", "error");
@@ -1029,6 +1029,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		const picked = await choose(
 			"Clear unpinned local snapshots across writable workspace folders? Pinned checkpoints will be kept.",
 			["Clear workspace history"],
+			{ danger: "Clear workspace history" },
 		);
 		if (picked !== "Clear workspace history" || disposed) return;
 		if (workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey || currentFolderSig() !== startFolderSig) {
@@ -1343,6 +1344,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 									<button
 										type="button"
 										class="history-step-btn"
+										data-steps=""
 										title="Step backward to older revision"
 										aria-label="Older revision"
 										disabled={scrubberIndex() <= 0}
@@ -1365,6 +1367,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 									<button
 										type="button"
 										class="history-step-btn"
+										data-steps=""
 										title="Step forward to newer revision"
 										aria-label="Newer revision"
 										disabled={scrubberIndex() >= chronological().length}

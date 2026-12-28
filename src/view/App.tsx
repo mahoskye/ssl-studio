@@ -6,7 +6,7 @@ import { docChecks } from "../shared/docChecks";
 import { folderParts } from "../shared/docSections";
 import { CATALOG_AREAS } from "../shared/projectDocs";
 import { badgeText } from "../shared/statusBar";
-import { backend, inApp } from "./backend";
+import { askedSince, backend, inApp } from "./backend";
 import { docAuditData } from "./docAudit";
 import { Dialogs } from "./dialogs";
 import { chooseFromMenu, RowMenu } from "./panels/RowMenu";
@@ -53,7 +53,7 @@ import { Notices } from "./Notices";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
 import { activeDoc, activePath, dismiss, displayName, effectiveSettingsForPath, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, outlived, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
-import { focusPanel, getOutlineMemory, getPlanPaletteMemory, hideBottom, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, paletteOpensHere, paletteWaits, panelTurnedAway, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, toEditor, togglePanel } from "./panels/registry";
+import { focusPanel, getOutlineMemory, getPlanPaletteMemory, hideBottom, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, paletteOpensHere, paletteWaits, panelTurnedAway, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
 import { Welcome } from "./Welcome";
 import { ACTIVITY, BOTTOM_MIN, canFitBothPanels, CENTER_MIN, crowdedSides, dragBottomPanel, EDITOR_MIN_HEIGHT, fitPanels, formatWindowTitle, horizontalChrome, LEFT_MIN, READ_MIN, RIGHT_MIN } from "./layout";
@@ -653,7 +653,7 @@ export function App() {
 		if (!centerEl) return;
 		setCenterH(centerEl.clientHeight);
 	};
-	onSettled(keepKeyboard);
+	onSettled(() => keepKeyboard(focusEditor, askedSince));
 	onSettled(() => {
 		measureCenter();
 		if (!centerEl || typeof ResizeObserver === "undefined") return;
@@ -713,7 +713,6 @@ export function App() {
 					s.settings.layout.right = false;
 				});
 			}
-			queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && focusEditor());
 		},
 		commitHideBottom: (restoreHeight) => {
 			setState((s) => {
@@ -721,7 +720,6 @@ export function App() {
 				s.settings.layout.bottomHeight = restoreHeight;
 				s.settings.layout.bottom = false;
 			});
-			queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && focusEditor());
 		},
 		commitBottomMaximized: (maximized, restoreHeight) => {
 			setState((s) => {
@@ -879,7 +877,7 @@ export function App() {
 				<aside class={["sidebar", { "snap-hidden": snapHide() === "left" }]} aria-label="Side panel">
 					<Show when={narrowPanels() && narrowHosted()}>
 						{(hostedId) => (
-							<div class="narrow-dock-bar">
+							<div class="narrow-dock-bar" data-surface="">
 								<span class="narrow-dock-pill" title="Normally docked in the right panel; shown here while the window is narrow.">
 									Right
 								</span>
@@ -887,7 +885,7 @@ export function App() {
 								<button
 									class="link narrow-dock-back"
 									title="Back to left panel"
-									onClick={() => (setNarrowHosted(null), toEditor())}
+									onClick={() => setNarrowHosted(null)}
 								>
 									Back
 								</button>

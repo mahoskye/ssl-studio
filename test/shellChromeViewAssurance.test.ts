@@ -354,7 +354,6 @@ const {
 	closeTabsToRight,
 	dismiss,
 	documents,
-	focusRequest,
 	handleRemoteWorkspaceChange,
 	mentionDone,
 	notify,
@@ -366,7 +365,7 @@ const {
 	state,
 	workspaceKey,
 } = await import("../src/view/state");
-const { rememberKeyboard } = await import("../src/view/keyboardHome");
+const { keepKeyboard, rememberKeyboard } = await import("../src/view/keyboardHome");
 const { commands, defaultKeysForPlatform, installKeys, keysFor, keysShownFor, moveActiveSidePanel, onOpenMenu, openMenu, openRecentCommand, resolveCommandKey, runCommand } = await import("../src/view/commands");
 const { effectiveKeys } = await import("../src/view/keys");
 const { activeLiveEditor, registerLiveEditor } = await import("../src/view/editor/liveBridge");
@@ -797,47 +796,31 @@ describe("Cycle 2 Solid 2.0.3 Live Mounts & Reactivity Audit [T-01][D-01][D-02][
 		);
 	});
 
-	test("[REQ-06][KNOB-05][CTR-08] D-03: hiding MenuBar via toggle-menu-bar flushes unmount and fires focusEditor so focus never drops to document.body", async () => {
-		let editorFocusCalls = 0;
-		const stopListen = focusRequest.listen((target) => {
-			if (target === "editor") editorFocusCalls++;
-		});
-		try {
-			let savedMenuBar = false;
-			await withMockBackendWs(
-				(method, args) => {
-					if (method === "saveSettings") {
-						savedMenuBar = true;
-						const patch = (args[1] ?? {}) as Record<string, unknown>;
-						return { ...structuredClone(DEFAULT_SETTINGS), ...patch };
-					}
-					if (method === "settings") return { user: { menuBar: false }, workspace: {}, effective: { ...structuredClone(DEFAULT_SETTINGS), menuBar: false } };
-					return null;
-				},
-				async () => {
-					// Simulate focus sitting on the Layout button inside `.menubar` right as Menu.tsx closes
-					const menubar = new MockElement("div", "menubar");
-					const layoutBtn = new MockElement("button", "layout-btn");
-					menubar.appendChild(layoutBtn);
-					layoutBtn.focus();
-					expect((globalThis as any).document.activeElement).toBe(layoutBtn);
+	test("[REQ-06][KNOB-05][CTR-08] D-03: the command that hides the menu bar saves that, and says how it is brought back", async () => {
+		let savedMenuBar = false;
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "saveSettings") {
+					savedMenuBar = true;
+					const patch = (args[1] ?? {}) as Record<string, unknown>;
+					return { ...structuredClone(DEFAULT_SETTINGS), ...patch };
+				}
+				if (method === "settings") return { user: { menuBar: false }, workspace: {}, effective: { ...structuredClone(DEFAULT_SETTINGS), menuBar: false } };
+				return null;
+			},
+			async () => {
+				setState((s) => { s.settings.menuBar = true; });
+				flush();
 
-					setState((s) => { s.settings.menuBar = true; });
-					flush();
-
-					runCommand("toggle-menu-bar");
-					for (let i = 0; i < 20 && (!savedMenuBar || editorFocusCalls === 0); i++) {
-						await new Promise((r) => setTimeout(r, 10));
-					}
-					expect(savedMenuBar).toBe(true);
-					expect(snapshot(state).settings.menuBar).toBe(false);
-					expect(editorFocusCalls).toBeGreaterThanOrEqual(1);
-					expect(snapshot(state).messages.some((m) => m.text.includes("menu bar is hidden"))).toBe(true);
-				},
-			);
-		} finally {
-			stopListen();
-		}
+				runCommand("toggle-menu-bar");
+				for (let i = 0; i < 20 && !snapshot(state).messages.some((m) => m.text.includes("menu bar is hidden")); i++) {
+					await new Promise((r) => setTimeout(r, 10));
+				}
+				expect(savedMenuBar).toBe(true);
+				expect(snapshot(state).settings.menuBar).toBe(false);
+				expect(snapshot(state).messages.some((m) => m.text.includes("menu bar is hidden"))).toBe(true);
+			},
+		);
 	});
 
 	test("[REQ-06][ERR-03][CTR-08] D-04: MenuBar async refreshRecentFolders updates recent list cleanly without tearing down depth-0 triggers or leaking rejections", async () => {
@@ -1618,11 +1601,14 @@ describe("The list of notices", () => {
 			// What it does may open a dialog, which gives the keyboard back to what has it then: the editor, and not a button
 			// that is gone.
 			const button = new MockElement("section", "toasts").appendChild(new MockElement("button"));
+			const { MutationObserver: observer } = g;
+			g.MutationObserver = class { observe() {} disconnect() {} };
+			let before = -1;
+			const stop = keepKeyboard(() => void (before = ran));
+			g.MutationObserver = observer;
 			rememberKeyboard(button as any);
 			const had = g.document.activeElement;
 			g.document.activeElement = button;
-			let before = -1;
-			const stop = focusRequest.listen(() => void (before = ran));
 			press();
 			stop();
 			g.document.activeElement = had;
@@ -2935,87 +2921,6 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 			if (had) Object.defineProperty(page, "activeElement", had);
 			else delete page.activeElement;
 			setState((s) => { s.groups = was.groups; s.activeGroup = was.activeGroup; });
-			flush();
-		}
-	});
-
-	test("[REQ-03] the panel below that is put away by its key gives the editor the keyboard that was in it, and no other", async () => {
-		const { focusRequest } = await import("../src/view/state");
-		const page = (globalThis as any).document;
-		const had = Object.getOwnPropertyDescriptor(page, "activeElement");
-		const was = snapshot(state);
-		const asked: string[] = [];
-		const stop = focusRequest.listen((target) => asked.push(target));
-		/** What has the keyboard once the panel is drawn no more. */
-		const hide = async (left: unknown) => {
-			Object.defineProperty(page, "activeElement", { configurable: true, writable: true, value: left });
-			setState((s) => {
-				s.workspace = { root: "/ws/A", name: "A", folders: [{ path: "/ws/A", name: "A", primary: true }] } as any;
-				s.settings.layout.bottom = true;
-			});
-			flush();
-			asked.length = 0;
-			runCommand("toggle-panel");
-			flush();
-			await new Promise((r) => setTimeout(r, 1));
-			return [snapshot(state).settings.layout.bottom, ...asked];
-		};
-		try {
-			expect(await hide(page.body)).toEqual([false, "editor"]);
-			expect(await hide({ isConnected: true })).toEqual([false]);
-			// And the key brings it back, with the keyboard where it is.
-			runCommand("toggle-panel");
-			flush();
-			expect([snapshot(state).settings.layout.bottom, ...asked]).toEqual([true]);
-		} finally {
-			stop();
-			if (had) Object.defineProperty(page, "activeElement", had);
-			else delete page.activeElement;
-			setState((s) => { s.workspace = was.workspace; s.settings.layout.bottom = was.settings.layout.bottom; });
-			flush();
-		}
-	});
-
-	test("[REQ-03] a panel that a narrow window shows at the side gives the editor its keyboard when its key puts it away, and a button that is only greyed out does not", async () => {
-		const { toEditor } = await import("../src/view/panels/registry");
-		const page = (globalThis as any).document;
-		const had = Object.getOwnPropertyDescriptor(page, "activeElement");
-		const was = snapshot(state);
-		const asked: string[] = [];
-		const stop = focusRequest.listen((target) => asked.push(target));
-		const later = async () => {
-			flush();
-			await new Promise((r) => setTimeout(r, 1));
-			return asked.splice(0);
-		};
-		/** What had it: gone from the page, or there and greyed out. */
-		const button = (drawn: boolean) => Object.assign(new MockElement("button"), { isConnected: drawn, matches: (selector: string) => selector.startsWith(":disabled"), getClientRects: () => (drawn ? [{}] : []) });
-		try {
-			Object.defineProperty(page, "activeElement", { configurable: true, writable: true, value: page.body });
-			setState((s) => {
-				s.workspace = { root: "/ws/A", name: "A", folders: [{ path: "/ws/A", name: "A", primary: true }] } as any;
-				s.settings.layout.left = true;
-			});
-			setNarrowPanels(true);
-			setNarrowHosted("agent");
-			await later();
-			rememberKeyboard(button(false) as any);
-			runCommand("toggle-sidebar");
-			expect([await later(), narrowHosted(), snapshot(state).settings.layout.left]).toEqual([["editor"], null, true]);
-
-			rememberKeyboard(button(true) as any);
-			toEditor();
-			expect(await later()).toEqual([]);
-			rememberKeyboard(button(false) as any);
-			toEditor();
-			expect(await later()).toEqual(["editor"]);
-		} finally {
-			stop();
-			setNarrowPanels(false);
-			setNarrowHosted(null);
-			if (had) Object.defineProperty(page, "activeElement", had);
-			else delete page.activeElement;
-			setState((s) => { s.workspace = was.workspace; s.settings.layout.left = was.settings.layout.left; });
 			flush();
 		}
 	});

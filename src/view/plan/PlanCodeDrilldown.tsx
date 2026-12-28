@@ -8,7 +8,7 @@ import { baseName, dirName } from "../../shared/paths";
 import { monaco } from "../editor/monaco";
 import { Icon } from "../Icon";
 import { IconButton } from "../panels/Rows";
-import { holdsPendingEdit, scriptsChanged, workspaceKey, workspaceResetEpoch } from "../state";
+import { focusEditor, holdsPendingEdit, scriptsChanged, workspaceKey, workspaceResetEpoch } from "../state";
 import { planTargetsOf } from "./assist";
 import { nodeCodeDetails, type BuiltUnit } from "./built";
 import { readProcedurePreview, workspaceResetTick, type ProcedurePreview } from "./drift";
@@ -483,7 +483,7 @@ export function PlanImplementation(props: {
 									const val = scripts.revert();
 									el.value = val;
 									props.fitTextarea(el);
-									el.blur();
+									focusEditor();
 									return;
 								}
 								props.onCommitOnEnter(e);

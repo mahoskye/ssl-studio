@@ -747,7 +747,7 @@ describe("R10B #7 — Stale lastMarkdownPath cleared on workspace switch/close &
 describe("R10B #8 — Redundant no-op buttons dropped beside Dialog's automatic Cancel", () => {
 	test("Agent.tsx and commands.ts omit redundant 'Keep current' and 'Done' choices", () => {
 		const agentSrc = readSrc("src/view/agent/Agent.tsx");
-		expect(agentSrc).toContain('await choose("Replace your current Agent draft?", [REPLACE])');
+		expect(agentSrc).toContain('await choose("Replace your current Agent draft?", [REPLACE], { danger: REPLACE })');
 		expect(agentSrc).not.toContain('[REPLACE, "Keep current"]');
 
 		const cmdSrc = readSrc("src/view/commands.ts");

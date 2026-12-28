@@ -160,6 +160,7 @@ export function useStorageLimitsState() {
 				? "Clear unpinned local history snapshots in writable workspace folders? Pinned checkpoints and read-only folders will be preserved."
 				: "Clear all unpinned local history snapshots for this workspace? Pinned checkpoints will be preserved.",
 			["Clear unpinned"],
+			{ danger: "Clear unpinned" },
 		);
 		if (picked !== "Clear unpinned" || disposed) return;
 		const liveWs = snapshot(state).workspace;

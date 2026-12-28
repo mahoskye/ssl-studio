@@ -974,8 +974,6 @@ export function EditorGroup(props: { index: number }) {
 			await openToSide(path);
 			setMarkdownMode(path, "read", otherGroup);
 		}
-		// The tab the menu was opened on may be gone, and the keyboard with it: it goes to what is showing now.
-		if (picked === CLOSE || picked === OTHERS || picked === RIGHT || picked === ALL) queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && focusRequest.fire("editor"));
 	};
 	const onStripKey = (e: KeyboardEvent) => {
 		if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
@@ -1232,6 +1230,7 @@ export function EditorGroup(props: { index: number }) {
 					<Show when={canScrollLeft() || canScrollRight()}>
 						<button
 							class="tabs-scroll-btn"
+							data-steps=""
 							disabled={!canScrollLeft()}
 							title="Scroll tabs left"
 							aria-label="Scroll tabs left"
@@ -1396,6 +1395,7 @@ export function EditorGroup(props: { index: number }) {
 					<Show when={canScrollLeft() || canScrollRight()}>
 						<button
 							class="tabs-scroll-btn"
+							data-steps=""
 							disabled={!canScrollRight()}
 							title="Scroll tabs right"
 							aria-label="Scroll tabs right"

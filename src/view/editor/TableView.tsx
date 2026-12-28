@@ -7238,7 +7238,7 @@ export function TableView(props: { path: string; group?: number }) {
 					}}
 				</For>
 				<Show when={activeFilterCols().length > 1 || (activeFilterCols().length > 0 && Boolean(filter().trim())) || ((onlyDupes() || onlyIssues()) && (activeFilterCols().length > 0 || Boolean(filter().trim()) || onlyMissing() || onlyTicket() !== null))}>
-					<button type="button" class="link table-clear-all" onClick={clearAllFilters}>
+					<button type="button" class="link table-clear-all" data-clears-filter="" onClick={clearAllFilters}>
 						Clear filters
 					</button>
 				</Show>
@@ -8621,7 +8621,7 @@ export function TableView(props: { path: string; group?: number }) {
 				<Show when={table().rows.length > 0 && rows().length === 0}>
 					<p class="hint">
 						No rows match the active filters.{" "}
-						<button type="button" class="link" onClick={clearAllFilters}>
+						<button type="button" class="link" data-clears-filter="" onClick={clearAllFilters}>
 							Clear filters
 						</button>
 					</p>
@@ -9004,7 +9004,7 @@ export function TableView(props: { path: string; group?: number }) {
 									</button>
 									<span class="spacer" />
 									<Show when={isColFiltered(col())}>
-										<button type="button" class="link table-filter-clear" onClick={() => setColumnFilter(col(), undefined)}>
+										<button type="button" class="link table-filter-clear" data-clears-filter="" onClick={() => setColumnFilter(col(), undefined)}>
 											Clear filter
 										</button>
 									</Show>

@@ -1115,6 +1115,7 @@ export function Reference() {
 							<button
 								type="button"
 								class="link"
+								data-clears-filter=""
 								onClick={() => {
 									setFilter("");
 									setSectionFilter("all");

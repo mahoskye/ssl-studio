@@ -1866,22 +1866,18 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		expect(openedUrls).toEqual([{ url: "https://example.com/docs", target: "_blank", features: "noopener,noreferrer" }]);
 	});
 
-	test("[REQ-04] with the last terminal that is killed its panel goes and leaves the keyboard to the editor, and one of two leaves both alone", async () => {
+	// That what is typed next goes into the script is asked in the running app (running.come-back.test.ts).
+	test("[REQ-04] with the last terminal that is killed its panel goes, and it stays with one of two and with the problems in front", async () => {
 		setWorkspace(WS_PRIMARY);
 		installDefaultBackend();
 		termMod.resetAllTerminalViews();
 		await termMod.createTerminal("bash", "gauges");
 		await termMod.createTerminal("bash", "wells");
 		flush();
-		const doc = document as any;
-		const was = Object.getOwnPropertyDescriptor(doc, "activeElement")!;
-		const asked: string[] = [];
-		const stop = stateMod.focusRequest.listen((target) => asked.push(target));
-		const kill = async () => {
+		const kill = () => {
 			termMod.killActiveTerminal();
 			flush();
-			await Bun.sleep(1);
-			return [termMod.terminalCount(), stateMod.state.settings.layout.bottom, ...asked];
+			return [termMod.terminalCount(), stateMod.state.settings.layout.bottom];
 		};
 		const opened = (view: "terminal" | "problems") => {
 			stateMod.setState((s: any) => {
@@ -1890,21 +1886,14 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 			});
 			flush();
 		};
-		try {
-			opened("terminal");
-			// The button that was pressed has it, until it goes with the panel.
-			Object.defineProperty(doc, "activeElement", { configurable: true, get: () => (termMod.terminalCount() ? makeEl("button") : bodyEl) });
-			expect(await kill()).toEqual([1, true]);
-			expect(await kill()).toEqual([0, false, "editor"]);
-			expect(await kill()).toEqual([0, false, "editor"]);
-			// Killed by its command while the problems are in front: they stay.
-			await termMod.createTerminal("bash", "gauges");
-			opened("problems");
-			expect(await kill()).toEqual([0, true, "editor"]);
-		} finally {
-			stop();
-			Object.defineProperty(doc, "activeElement", was);
-		}
+		opened("terminal");
+		expect(kill()).toEqual([1, true]);
+		expect(kill()).toEqual([0, false]);
+		expect(kill()).toEqual([0, false]);
+		// Killed by its command while the problems are in front: they stay.
+		await termMod.createTerminal("bash", "gauges");
+		opened("problems");
+		expect(kill()).toEqual([0, true]);
 	});
 
 	test("[REQ-06][REQ-08][KNOB-06][REQ-18] C3-D7 & C3-D8: IME composition guards across xterm/tabs/Find and live Alt+C / Alt+R Find match toggles", async () => {

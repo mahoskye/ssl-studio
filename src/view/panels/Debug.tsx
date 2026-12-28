@@ -990,7 +990,7 @@ export function DebugPanel() {
 			</div>
 
 			<Show when={active()}>
-				<div class="debug-toolbar" role="toolbar" aria-label="Debug session controls">
+				<div class="debug-toolbar" data-keyboard-home=".debug-run-btn" role="toolbar" aria-label="Debug session controls">
 					<Show when={isPausedOrReplaying()}>
 						<button type="button" class="debug-tb-btn primary" title="Continue (F5)" aria-label="Continue" onClick={() => void continueDebug()}>
 							<Icon name="debug-continue" />

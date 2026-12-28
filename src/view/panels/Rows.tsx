@@ -102,8 +102,8 @@ export function Rows(props: {
 }) {
 	let el!: HTMLDivElement;
 	let stopKey: string | null = null;
-	/** Where the keyboard last was in this list. */
-	let last: { row: HTMLElement; key: string; index: number } | null = null;
+	/** Where the keyboard last was in this list, and the keys of all its rows then. */
+	let last: { row: HTMLElement; key: string; before: string[] } | null = null;
 	/** The keyboard is in the list: on `last.row`, or on a row that was redrawn from under it. */
 	let held = false;
 	let wanted: { key: string; until: number } | null = null;
@@ -128,7 +128,7 @@ export function Rows(props: {
 		row.scrollIntoView({ block: "nearest" });
 	};
 	const restore = (list: HTMLElement[]) => {
-		if (list.length) focusRow(list[last ? restoreIndex(list.map(keyOf), last.key, last.index) : Math.max(0, list.findIndex((r) => r.tabIndex === 0))], list);
+		if (list.length) focusRow(list[last ? restoreIndex(list.map(keyOf), last.key, last.before) : Math.max(0, list.findIndex((r) => r.tabIndex === 0))], list);
 		else if (el.isConnected) {
 			held = false;
 			el.focus();
@@ -181,7 +181,7 @@ export function Rows(props: {
 		pointed = false;
 		const list = rowsIn(el);
 		stopOn(row, list);
-		last = { row, key: keyOf(row), index: list.indexOf(row) };
+		last = { row, key: keyOf(row), before: list.map(keyOf) };
 		held = true;
 		wanted = null;
 	};

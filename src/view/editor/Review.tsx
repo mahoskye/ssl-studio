@@ -671,12 +671,13 @@ export function ReviewView() {
 			// The texts follow git, and the changes follow the texts: the button is back when both have.
 			else if (mountedAlive) await untilWorkedOut();
 		} finally {
-			if (mountedAlive) {
-				setTaking(false);
-				// The button that was pressed took the keyboard along when it went dim: it goes to the change that is next.
-				if (!document.activeElement || document.activeElement === document.body) editor?.getModifiedEditor().focus();
-			}
+			if (mountedAlive) setTaking(false);
 		}
+	};
+	/** By the button: the text has the keyboard then, where the change that is next is gone to. A second press takes no other one. */
+	const pressPart = () => {
+		void takePart(partsChosen());
+		if (isCodeDiff()) editor?.getModifiedEditor().focus();
 	};
 	const step = r.parts && { unstage: r.parts.unstage, take: () => void takePart(partsChosen()) };
 	if (step) takingPart = step;
@@ -1140,7 +1141,7 @@ export function ReviewView() {
 							fallback={
 								<>
 									<Show when={r.parts}>
-										<button type="button" disabled={isCodeDiff() && (!partHere() || taking())} title={!isCodeDiff() ? "Shows the two side by side, where the change or its lines are chosen" : r.parts?.unstage ? "Take the change the cursor is in, or the lines selected, out of the next commit" : "Put the change the cursor is in, or the lines selected, into the next commit"} onClick={() => void takePart(partsChosen())}>
+										<button type="button" disabled={isCodeDiff() && (!partHere() || taking())} title={!isCodeDiff() ? "Shows the two side by side, where the change or its lines are chosen" : r.parts?.unstage ? "Take the change the cursor is in, or the lines selected, out of the next commit" : "Put the change the cursor is in, or the lines selected, into the next commit"} onClick={pressPart}>
 											{r.parts?.unstage ? "Unstage change" : "Stage change"}
 										</button>
 									</Show>

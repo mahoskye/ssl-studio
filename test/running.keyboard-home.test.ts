@@ -1,7 +1,8 @@
-// The keyboard after what goes away under it (ADR 0098), in the running app: a notice, a cross, a button at the end of
-// its steps. What is typed next is written where one was, or goes on where one is.
+// The keyboard after what goes away under it (ADR 0121), in the running app: a notice, a panel, a cross, a button at the
+// end of its steps. What is typed next is written where one was, or goes on where one is.
 import { expect, test } from "bun:test";
 import { inApp, type RunningApp } from "./runningApp";
+import { pressAt } from "./runningKeyboard";
 import { REPORT, WELLS } from "./runningProject";
 
 /** What has the keyboard, by the name a screen reader says. */
@@ -55,6 +56,9 @@ test("after a notice, the list of notices or the panel below is put away, what i
 	await goOn(app, '[aria-label="Clear this notification"]');
 	await app.keys("enter");
 	await app.seesNo("No search results to navigate.");
+	// The row that is next has it, where a key pressed too often clears and hides nothing.
+	await app.keys("enter", "enter");
+	await app.sees('dialog "Notifications"');
 	await app.keys("tab");
 	await has(app, 'button "Clear this notification"');
 	await app.click(".status-bell");
@@ -79,7 +83,55 @@ test("after a notice, the list of notices or the panel below is put away, what i
 	await saveAs(app, "src/Reports/Weekly.ssl", REPORT.replace("\taAdd(aLines", "abcde\taAdd(aLines"));
 }));
 
-test("in History the steps go on under the keys: at each end the other button has the keyboard, and in between it stays", inApp({ files: WELLS }, async (app) => {
+test("a part of the window that is put away with the keyboard in it gives it back to where it was before that, at once", inApp({ files: WELLS }, async (app) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	await goTo(app, 8, 1);
+	const inPanelBelow = async () => {
+		if (!(await app.look()).includes("Close the bottom panel")) await app.command("View: Toggle Panel Visibility");
+		await app.click(".bottom-tabs [role=tab]");
+		await app.until("the keyboard is in the panel", async () => /^tab "PROBLEMS/.test(await app.keyboard()));
+	};
+	await inPanelBelow();
+	await app.keys("mod+j");
+	await has(app, "the code editor");
+	await app.type("a");
+	// One was in the list of files before, and not in the script.
+	const folder = '[data-panel="explorer"] [data-row$="docs"]';
+	await app.click(folder);
+	await has(app, 'treeitem "docs"');
+	await inPanelBelow();
+	await app.keys("mod+j");
+	await has(app, 'treeitem "docs"');
+	// The list goes too, and with it the way back to it.
+	await app.keys("mod+b");
+	await has(app, "the code editor");
+	await app.type("b");
+	await app.keys("mod+shift+e");
+	await inPanelBelow();
+	await app.command("View: Toggle Primary Side Bar Visibility");
+	await app.seesNo("EXPLORER");
+	await press(app, "Close the bottom panel");
+	await has(app, "the code editor");
+	await app.type("c");
+
+	// The menu that hides the menu bar goes with it.
+	await app.click(".layout-menu > button");
+	await app.click("Hide the menu bar");
+	await app.sees("The menu bar is hidden");
+	await has(app, "the code editor");
+	await app.type("d");
+	// In a narrow window the agent stands in the side panel, and the key of that panel puts it away.
+	await app.size(600, 700);
+	await app.click("[aria-label=Agent]");
+	await has(app, 'textbox "Question for the agent"');
+	await app.keys("mod+b");
+	await has(app, "the code editor");
+	await app.type("e");
+	await saveAs(app, "src/Reports/Weekly.ssl", REPORT.replace("\taAdd(aLines", "abcde\taAdd(aLines"));
+}));
+
+test("in History the steps go on under the keys: at each end the other button has the keyboard, and goes back with the press after the next", inApp({ files: WELLS }, async (app) => {
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
 	let text = REPORT;
@@ -97,12 +149,16 @@ test("in History the steps go on under the keys: at each end the other button ha
 	};
 	await app.click("[aria-label='Older revision']");
 	await at("2 / 2", "Older");
-	await app.keys("space");
-	// The first one: "Older" is greyed out.
+	let pressed = await pressAt(app, " ");
+	// The first one: "Older" is greyed out, and whoever presses it once more is not led back.
+	await at("1 / 2", "Newer");
+	await pressAt(app, " ", pressed + 200);
 	await at("1 / 2", "Newer");
 	await app.keys("enter");
 	await at("2 / 2", "Newer");
-	await app.keys("space");
+	pressed = await pressAt(app, " ");
+	await at("Current (2/2)", "Older");
+	await pressAt(app, " ", pressed + 200);
 	await at("Current (2/2)", "Older");
 	await app.keys("space");
 	await at("2 / 2", "Older");
@@ -198,13 +254,12 @@ test("after a button that is greyed out by its own press, a key too many opens, 
 
 	await app.keys("mod+,");
 	await app.type("interface size");
-	const size = async (is: string, keyboard: string) => {
-		await app.sees(is, ".settings-stepper");
-		await has(app, keyboard);
-	};
-	await press(app, "Reset");
-	await size("100%", "nothing");
-	await app.keys("space");
-	await size("100%", "nothing");
+	await goOn(app, "Reset");
+	const pressed = await pressAt(app, "Enter");
+	await app.sees("100%", ".settings-stepper");
+	// The button beside it has the keyboard, and the press that was meant for "Reset" makes nothing larger.
+	await has(app, 'button "Larger"');
+	await pressAt(app, "Enter", pressed + 200);
+	await app.sees("100%", ".settings-stepper");
 	expect(app.disk("src/Snow/Stations.ssl")).toBe(CLOSED);
 }));

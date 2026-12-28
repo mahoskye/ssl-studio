@@ -209,6 +209,15 @@ async function connectSocket(): Promise<Caller> {
 		});
 }
 
+let calls = 0;
+/** What was asked of the app's process and has not been answered. */
+const unanswered = new Set<number>();
+/** Asked at a press: gives what says whether something is still to be answered that was asked for since. */
+export function askedSince(): () => boolean {
+	const before = calls;
+	return () => [...unanswered].some((call) => call > before);
+}
+
 let caller: Caller | undefined;
 let electrobunConnecting: Promise<void> | null = null;
 let connectSeq = 0;
@@ -291,6 +300,10 @@ export const backend = new Proxy({} as BackendApi, {
 			let end = args.length;
 			while (end > 0 && args[end - 1] === undefined) end--;
 			const asked = caller(method, end === args.length ? args : args.slice(0, end));
+			const call = ++calls;
+			unanswered.add(call);
+			const answered = () => void unanswered.delete(call);
+			asked.then(answered, answered);
 			const makes = MAKES[method as keyof BackendApi];
 			if (!makes) return asked;
 			return asked.then((answer) => {

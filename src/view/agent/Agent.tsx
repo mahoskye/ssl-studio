@@ -3,7 +3,6 @@
 import { appMade } from "../editor/appMade";
 import { Icon, type IconName } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
-import { keyboardIsLost } from "../keyboardHome";
 import { showPanel } from "../panels/registry";
 import { createEffect, createMemo, createSignal, createStore, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
@@ -2832,7 +2831,7 @@ export function AgentPanel() {
 				if (existing && existing !== handed.text.trim()) {
 					const REPLACE = "Replace draft";
 					awaitingConfirm = true;
-					const picked = await choose("Replace your current Agent draft?", [REPLACE]);
+					const picked = await choose("Replace your current Agent draft?", [REPLACE], { danger: REPLACE });
 					awaitingConfirm = false;
 					if (cancelled) return;
 					if (picked !== REPLACE || !stillOriginWs()) {
@@ -3245,14 +3244,6 @@ export function AgentPanel() {
 		return () => observer.disconnect();
 	});
 	createEffect(draft, (text) => contextBack(text));
-	// "Stop" goes away with the reply, and the keyboard was on it: what follows is mostly another question.
-	createEffect(
-		() => agent.busy,
-		(busy, was) => {
-			// With something written in it, a second Enter that was meant for the button would send that.
-			if (was && !busy) setTimeout(() => keyboardIsLost() && !untrack(draft).trim() && box?.focus());
-		},
-	);
 	const send = () => {
 		const result = composerSend(untrack(draft), snapshot(agent).busy || jobIsOut() || preparingLock);
 		setDraft(result.draft);
@@ -4514,8 +4505,8 @@ export function AgentPanel() {
 					</p>
 				</Show>
 			</div>
-			<ChangedFiles leave={() => box?.focus()} />
-			<form class="composer" onSubmit={(e) => (e.preventDefault(), send())}>
+			<ChangedFiles />
+			<form class="composer" data-keyboard-home="textarea" onSubmit={(e) => (e.preventDefault(), send())}>
 				<Show when={parsedSlash() && slashMatches().length > 0}>
 					<div class="agent-slash-menu" role="listbox" aria-label="Slash commands">
 						<For each={slashMatches()}>
@@ -4645,7 +4636,7 @@ export function AgentPanel() {
 					<Show
 						when={usable().length}
 						fallback={
-							<button type="button" class="agent-model-name" disabled={agent.status.state === "starting"} title="Start opencode to choose another model" onClick={() => void start()}>
+							<button type="button" class="agent-model-name" data-keyboard-home="[aria-label=Model]" disabled={agent.status.state === "starting"} title="Start opencode to choose another model" onClick={() => void start()}>
 								{state.settings.agentModel?.split("/").at(-1) || "Choose a model"}
 							</button>
 						}

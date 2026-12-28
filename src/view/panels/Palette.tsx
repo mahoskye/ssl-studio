@@ -44,7 +44,7 @@ import "../plan/planExtra.css";
 import { NodeTests, PlanTests } from "../plan/PlanTests";
 import { assistOf, planAgentHandoffOptions, savePlan } from "../plan/run";
 import { docs, isMarkdown } from "../project";
-import { activeDoc, activePath, holdsPendingEdit, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, planMode, setMarkdownMode, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, focusEditor, holdsPendingEdit, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, planMode, setMarkdownMode, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, loadMarkdownTemplates, manageTemplates, newNoteFromTemplate } from "../templater";
 import { FoldAll, IconButton, Row, RowGroup, Rows } from "./Rows";
 import { SectionSplitter } from "./SectionSplitter";
@@ -634,7 +634,9 @@ export function Palette() {
 		// to the composition, and committing on it cut the word short.
 		if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
 			e.preventDefault();
-			(e.currentTarget as HTMLElement).blur();
+			// Back on the chart, as after words that are written in it: the box hands its text over then, and the chart's
+			// Ctrl+Z takes it back. In the box Ctrl+Z took the words back there, and the chart kept them.
+			focusEditor();
 		}
 	};
 	const fitTextarea = (el: HTMLTextAreaElement) => {
@@ -712,7 +714,7 @@ export function Palette() {
 						reverted = true;
 						const el = e.currentTarget;
 						el.value = field.revert();
-						el.blur();
+						focusEditor();
 						return;
 					}
 					props.onKeyDown?.(e);
@@ -773,7 +775,7 @@ export function Palette() {
 						const el = e.currentTarget;
 						el.value = field.revert();
 						fitTextarea(el);
-						el.blur();
+						focusEditor();
 					}
 				}}
 				onInput={(e) => {
@@ -1412,6 +1414,7 @@ export function Palette() {
 																	<button
 																		type="button"
 																		class="plan-shapes-collapse"
+																		data-keyboard-home=".plan-rail-toggle"
 																		onClick={collapseToRail}
 																		title="Collapse process shapes to top rail"
 																		aria-label="Collapse process shapes to top rail"
@@ -1564,6 +1567,7 @@ export function Palette() {
 																				<button
 																					type="button"
 																					class="plan-assist-jump"
+																					data-keyboard-home=".plan-palette-tabs [aria-selected=true]"
 																					title="Open the Assistant tab"
 																					onClick={() => setPlanTab("assistant")}
 																				>

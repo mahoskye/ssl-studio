@@ -1965,24 +1965,6 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 				expect([chosen(), focused()]).toEqual(["RainSum", 1]);
 			});
 		});
-		test("a button that goes away with its card gives the keyboard to the cards, and one elsewhere does not", async () => {
-			const { rememberKeyboard } = await import("../src/view/keyboardHome");
-			await mounted(async ({ key, scroller, focused }) => {
-				const button = (parentElement: any) => Object.assign(Object.create((globalThis as any).HTMLElement.prototype), { isConnected: true, parentElement, children: [], matches: () => false, getClientRects: () => [1] });
-				const other = button(Object.assign(Object.create((globalThis as any).HTMLElement.prototype), { children: [], parentElement: null, isConnected: true }));
-				rememberKeyboard(other);
-				other.isConnected = false;
-				await key("ArrowDown", { altKey: true });
-				expect(focused()).toBe(0);
-				const moveDown = button(scroller);
-				rememberKeyboard(moveDown);
-				await key("ArrowDown", { altKey: true });
-				expect(focused()).toBe(0);
-				moveDown.isConnected = false;
-				await key("ArrowUp", { altKey: true });
-				expect(focused()).toBe(1);
-			});
-		});
 	});
 
 	test("[D10][REQ-06][ERR-04] wrap() and addNewRegion() check name !== null so empty OK triggers ERR-04 blank-name refusal instead of silently aborting", () => {

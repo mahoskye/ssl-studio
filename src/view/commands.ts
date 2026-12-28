@@ -55,7 +55,6 @@ import { byName } from "../shared/nameOrder";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { installRecentTabs, stepRecent } from "./recentTabs";
 import { goAlong } from "./navigation";
-import { bringKeyboardBack } from "./keyboardHome";
 import { isPlanPath, newPlan, printPlan, type Plan } from "./plan/model";
 import { docs, isMarkdown, isTable, newCodeFile, newDoc, setUpProject, undoSetUp, statusesFor } from "./project";
 import {
@@ -1297,19 +1296,6 @@ async function toggleMenuBar() {
 	const done = await switchSetting("menuBar", !hide, (settings) => settings.menuBar !== false);
 	// What was hidden says how it is brought back: the menu that hid it is gone with it.
 	if (hide && done) notify(MENU_HIDDEN);
-	// And so is whatever in the bar had the keyboard: flush the MenuBar unmount first so focus
-	// moves cleanly to the editor/center surface instead of dropping to document.body (D-03).
-	if (hide && done) {
-		const restore = () => {
-			const active = document.activeElement;
-			if (!active || active === document.body || !active.isConnected || active.closest?.(".menubar")) {
-				focusEditor();
-			}
-		};
-		flush();
-		restore();
-		queueMicrotask(restore);
-	}
 }
 
 /** Puts the selected lines inside a new comment region (a frame in blocks mode). */
@@ -3638,8 +3624,6 @@ export async function gitRemoteForRepo(step: RemoteStep, explicitRepoRoot?: stri
 			if ((await choose(`${of(res.message)} Pull them first?`, ["Pull"])) !== "Pull" || isStale()) return;
 			return gitRemoteForRepo("pull", target.root);
 		} else {
-			// "Push" is gone when there is nothing left to push.
-			setTimeout(bringKeyboardBack);
 			return res.idle || res.unseen ? notify(of(res.message)) : mentionDone(res.ok, of(res.message));
 		}
 		if (isStale()) return;
