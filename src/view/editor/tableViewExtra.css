@@ -461,6 +461,25 @@
 	color: var(--strong-fg);
 }
 
+/* Cells that Ctrl+X has marked: a dashed frame around them, over the active cell's own frame too, which is why its gaps are drawn. */
+.table-view tbody td[data-cut]:not(.col-frozen) {
+	position: relative;
+}
+.table-view tbody td[data-cut]::after {
+	--across: repeating-linear-gradient(90deg, var(--accent) 0 5px, var(--bg) 5px 9px);
+	--down: repeating-linear-gradient(var(--accent) 0 5px, var(--bg) 5px 9px);
+	content: "";
+	position: absolute;
+	inset: 0;
+	z-index: 3;
+	pointer-events: none;
+	background: var(--cut-top, none) top / 100% 2px no-repeat, var(--cut-right, none) right / 2px 100% no-repeat, var(--cut-bottom, none) bottom / 100% 2px no-repeat, var(--cut-left, none) left / 2px 100% no-repeat;
+}
+.table-view tbody td[data-cut~="top"]::after { --cut-top: var(--across); }
+.table-view tbody td[data-cut~="right"]::after { --cut-right: var(--down); }
+.table-view tbody td[data-cut~="bottom"]::after { --cut-bottom: var(--across); }
+.table-view tbody td[data-cut~="left"]::after { --cut-left: var(--down); }
+
 .table-view tbody tr td.cell-has-fill-handle:not(.col-frozen) {
 	position: relative;
 	z-index: 1;

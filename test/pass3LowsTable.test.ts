@@ -19,6 +19,7 @@ import {
 	cellSortNumber,
 	compareRowsBySorts,
 	compareSortValues,
+	edgeOfFilled,
 	fillNotice,
 	focusAfterRowsDrawn,
 	generateFillSeries,
@@ -89,19 +90,22 @@ describe("sorting a column that holds numbers", () => {
 	});
 
 	test("a column of text is ordered as it was", () => {
-		const text = ["Object_10", "Object_2", "object_2", "", " ", "a", "A", "á", "Z", "ticket-12", "ticket-3", "in progress", "found", "_under", "#hash", "x\ny", "v1.2.3", "10%", "2026-11-23", "TC-001"];
+		const text = ["Object_10", "Object_2", "object_2", "a", "A", "á", "Z", "ticket-12", "ticket-3", "in progress", "found", "_under", "#hash", "x\ny", "v1.2.3", "10%", "2026-11-23", "TC-001"];
 		expect(up(text)).toEqual([...text].sort(compareCellText));
 		for (const a of text) for (const b of text) expect([a, b, Math.sign(compareSortValues(a, b))]).toEqual([a, b, Math.sign(compareCellText(a, b))]);
 	});
 
-	test("a mixed column: empty cells, then numbers by value, then text; going down is the same turned round", () => {
+	test("a mixed column: numbers by value, then text, going down turned round; empty cells are last both ways", () => {
 		const mixed = ["n/a", "12", "", "-3", "pending", "1,200", " ", "7", "TBD", "2.5"];
-		const sorted = up(mixed);
-		expect(sorted).toEqual(["", " ", "-3", "2.5", "7", "12", "1,200", "n/a", "pending", "TBD"]);
+		expect(up(mixed)).toEqual(["-3", "2.5", "7", "12", "1,200", "n/a", "pending", "TBD", "", " "]);
 		const rows = mixed.map((v) => [v]);
 		const down = [...rows].sort((a, b) => compareRowsBySorts(a, b, [{ column: 0, down: true }], cell)).map((r) => r[0]);
-		expect(down).toEqual([...sorted].reverse());
-		expect(down).toEqual(["TBD", "pending", "n/a", "1,200", "12", "7", "2.5", "-3", " ", ""]);
+		expect(down).toEqual(["TBD", "pending", "n/a", "1,200", "12", "7", "2.5", "-3", "", " "]);
+		// A row that ends before the column has nothing in it either, and the next column decides between two such.
+		const gauges = [["G-01"], ["G-02", "3.2"], ["G-03", " "], ["G-04", "-1"]];
+		const by = (...sorts: { column: number; down: boolean }[]) => [...gauges].sort((a, b) => compareRowsBySorts(a, b, sorts, cell)).map((r) => r[0]);
+		expect(by({ column: 1, down: true }, { column: 0, down: true })).toEqual(["G-02", "G-04", "G-03", "G-01"]);
+		expect(by({ column: 1, down: false }, { column: 0, down: true })).toEqual(["G-04", "G-02", "G-03", "G-01"]);
 	});
 
 	test("the order agrees with itself for any three cells of a mixed column", () => {
@@ -146,6 +150,23 @@ describe("keys and the focus when the active cell's row is not drawn", () => {
 		expect(key("F10", { shift: true })).toBe(true);
 	});
 
+	test("Ctrl with an arrow goes to the edge of the filled cells, and to the end of the table where no more come", () => {
+		// One cell each: "x" is filled, "." is empty.
+		const from = (line: string, at: number) => ([-1, 1] as const).map((step) => edgeOfFilled(at, step, line.length, (i) => line[i] === "x"));
+		const line = "xxx..x.xx..";
+		expect([...line].map((_, at) => from(line, at))).toEqual([
+			// Within three that stand together, to the last of them, and from there to the next filled one.
+			[0, 2], [0, 2], [0, 5],
+			// From an empty one to the next filled one on either side.
+			[2, 5], [2, 5],
+			// One that stands alone.
+			[2, 7], [5, 7],
+			// No filled one comes after the last two.
+			[5, 8], [7, 10], [8, 10], [8, 10],
+		]);
+		expect([from("x", 0), from(".", 0), from("..", 0), from("..", 1)]).toEqual([[0, 0], [0, 0], [0, 1], [0, 1]]);
+	});
+
 	test("a key the cell does not answer is left to whoever else does", () => {
 		for (const k of ["Shift", "Control", "Alt", "Meta", "Escape", "Tab", "F8", "F10", "F5", "CapsLock", "Dead", "Process", "Unidentified"]) {
 			expect([k, key(k)]).toEqual([k, false]);
@@ -153,7 +174,7 @@ describe("keys and the focus when the active cell's row is not drawn", () => {
 		// Undo, copy, find, fill down: the table's own shortcuts, not the cell's.
 		for (const k of ["z", "y", "c", "v", "x", "f", "h", "d", "r", "a"]) expect([k, key(k, { ctrl: true })]).toEqual([k, false]);
 		expect(key("c", { meta: true })).toBe(false);
-		expect(key("ArrowDown", { ctrl: true })).toBe(false);
+		expect(key("ArrowDown", { ctrl: true, alt: true })).toBe(false);
 		expect(key("ArrowDown", { alt: true, shift: true })).toBe(false);
 		expect(key("Delete", { ctrl: true })).toBe(false);
 		expect(key("Backspace", { alt: true })).toBe(false);
