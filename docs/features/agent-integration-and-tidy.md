@@ -255,6 +255,8 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-28` | File thrown away | Listed, read again | One the agent made that is gone is not listed; a stash that brings it back does (`REQ-21`). |
 | `2026-12-28` | Made by hand again | Listed as agent's | A new file or document made here where the agent's was thrown away is not listed (`REQ-21`). |
 | `2026-12-28` | Rewritten, stashed | Dropped from it | What a stash brings back is listed again, whatever its text is by now (`REQ-21`). |
+| `2026-12-28` | Every way to make it | Two of them counted | Saved under a name, from a link, a template or an import: it is the person's own (`REQ-21`). |
+| `2026-12-28` | Colleague's file | Listed as agent's | What a branch or a pull puts where the agent's was is not listed, nor undone (`REQ-21`). |
 
 ## 6. Verification & Traceability
 

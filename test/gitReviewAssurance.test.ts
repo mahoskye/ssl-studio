@@ -663,6 +663,27 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		}
 	}, 30_000);
 
+	test("[REQ-31][REQ-32] a commit whose subject reads like git's own words does not change what is said of a conflict", async () => {
+		const { ours, lib, backend, lock } = await followed("lock-subject");
+		const { api } = backend;
+		const commit = (text: string, message: string) => (writeFileSync(lib, text), ours.runGit("commit", "-qam", message), ours.runGit("rev-parse", "HEAD").trim());
+		try {
+			await lock(false);
+			ours.runGit("switch", "-qc", "side");
+			const subject = "Rain data would be overwritten by an import";
+			const theirs = commit("side\n", subject);
+			ours.runGit("switch", "-q", "main");
+			const mine = commit("mine\n", subject);
+			const [picked, undone] = [await api.gitCherryPick(theirs, ours.root), (ours.runGit("cherry-pick", "--abort"), commit("later\n", "Later"), await api.gitRevert(mine, ours.root))];
+			expect([picked, undone].map(({ ok, conflict, message }) => [ok, conflict, message.replace(/^(What )?[0-9a-f]{7,} /, "$1")])).toEqual([
+				[false, true, `"${subject}" is not yet brought over to main: Lib.ssl is in conflict. Settle it, then commit.`],
+				[false, true, `What "${subject}" did is not yet taken back: Lib.ssl is in conflict. Settle it, then commit.`],
+			]);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
 	test("[REQ-12][ERR-06] each file in the way of a pull or a switch is named, one that is not in git yet as that", async () => {
 		const { theirs, ours, put, backend, lock } = await followed("lock-named");
 		const { api } = backend;
@@ -1799,8 +1820,8 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 
 		// 2. Deterministic timeout during repository() (C3-P2-2): a git that answers late guarantees rev-parse times out & does NOT cache null
 		{
-			// Windows takes 60 ms to start git, and longer beside other tests.
-			const brief = windows ? 2500 : 40;
+			// Windows takes 60 ms to start git, and any machine longer beside other tests: the second half has to be in time.
+			const brief = windows ? 2500 : 600;
 			const gTimeout = new Git(root, brief);
 			const atSpeed = slowGit(brief * 6, () => true, true);
 			try {

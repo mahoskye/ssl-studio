@@ -17,7 +17,6 @@ import {
 	canonical,
 	closeAllTabs,
 	closeTab,
-	fileMade,
 	fileRemoved,
 	fileRenamed,
 	focusEditor,
@@ -845,7 +844,6 @@ async function create(parent: string, kind: "file" | "dir"): Promise<string | nu
 	if (await heldFromBefore(path)) return null;
 	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(path) || isPathReadOnly(path)) return null;
 	await backend.create(path, kind);
-	fileMade.fire(path);
 	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(path)) return null;
 	setWorkspaceSectionOpen(true);
 	expandAncestorsOf(path, parent);

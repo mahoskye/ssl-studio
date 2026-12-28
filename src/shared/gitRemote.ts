@@ -1,6 +1,6 @@
 // Fetch, pull and push, and the last commit while it is still only here (ADR 0022): what each can come to, and
 // what git's own words mean for whoever has to do something about them. No process: text in, words out.
-import { branchLabel, branchName, listSaid, type GitStatus } from "./gitStatus";
+import { branchLabel, branchName, listSaid, namesSaid, type GitStatus } from "./gitStatus";
 
 export type RemoteStep = "fetch" | "pull" | "push";
 
@@ -95,27 +95,43 @@ const STOPPED_BY = [
 	["unknown", /untracked working tree files would be/i],
 	["folders", /directories would lose untracked files/i],
 ] as const;
+/** Where nothing is committed yet it names the first one alone, in the line itself. */
+const STOPPED_BY_ONE = [
+	["changed", /^(?:error: )?Entry '(.+)' (?:not uptodate|would be (?:overwritten|removed) by)/i],
+	["unknown", /^(?:error: )?Untracked working tree file '(.+)' would be (?:overwritten|removed) by/i],
+] as const;
 /** Git cuts what it says at 4,096 bytes, in the middle of a name: a list that is nearly as long is not the whole of it. */
 const CUT_AT = 3_800;
+
+/** Of the files that git names, those that are above the folder that is open: neither Source control nor a stash has them. */
+export function aboveSaid(paths: readonly string[], prefix: string): string {
+	const above = paths.filter((path) => !path.startsWith(prefix));
+	return above.length ? ` ${namesSaid(above)} ${above.length === 1 ? "is" : "are"} above the folder that is open: open the whole repository for ${above.length === 1 ? "it" : "them"}.` : "";
+}
 
 /**
  * Where git stopped because it would write over what is here: which files those are, and what to do about them. "" where it
  * stopped for something else. `lead` says what did not happen, and `then` ends the advice. A locked folder takes no commit,
- * no stash and no moving of files, so it is unlocked before (ADR 0117).
+ * no stash and no moving of files, so it is unlocked before (ADR 0117). `prefix` is where the open folder lies in the repository.
+ *
+ * Only for git's own words: in a sentence of the app the subject of a commit could be taken for them.
  */
-export function inTheWay(lead: string, said: string, then: string, locked = false): string {
-	if (!/would be (?:overwritten|removed) by|would lose untracked files|cannot pull with rebase/i.test(said)) return "";
-	const found = { changed: new Set<string>(), unknown: new Set<string>(), folders: new Set<string>() };
-	let under: Set<string> | undefined;
+export function inTheWay(lead: string, said: string, then: string, { locked = false, prefix = "" } = {}): string {
+	if (!/would be (?:overwritten|removed) by|would lose untracked files|cannot pull with rebase|^(?:error: )?Entry '.+' not uptodate/im.test(said)) return "";
+	const found: Record<(typeof STOPPED_BY)[number][0], string[]> = { changed: [], unknown: [], folders: [] };
+	let under: string[] | undefined;
 	for (const line of said.split(/\r?\n/)) {
-		// It names a path once for each file that would come into it.
-		if (line.startsWith("\t")) under?.add(line.slice(1));
+		if (line.startsWith("\t")) under?.push(line.slice(1));
 		else under = found[STOPPED_BY.find(([, words]) => words.test(line))?.[0] as keyof typeof found];
+		for (const [kind, words] of STOPPED_BY_ONE) if (words.test(line)) found[kind].push(words.exec(line)![1]!);
 	}
-	const named = (paths: Set<string>) => {
-		const all = [...paths];
-		const cut = new TextEncoder().encode(all.join("\n\t")).length > CUT_AT;
-		return { said: listSaid(cut ? all.slice(0, -1) : all, cut), one: all.length === 1 };
+	const above: string[] = [];
+	const named = (lines: string[]) => {
+		// Measured as git wrote it. It names a path once for each file that would come into it.
+		const cut = new TextEncoder().encode(lines.join("\n\t")).length > CUT_AT;
+		const all = [...new Set(cut ? lines.slice(0, -1) : lines)];
+		above.push(...all.filter((path) => !path.startsWith(prefix)));
+		return { said: listSaid(all, cut && all.length > 1), one: all.length === 1 };
 	};
 	const [changed, unknown, folders] = [named(found.changed), named(found.unknown), named(found.folders)];
 	const facts = [
@@ -126,14 +142,11 @@ export function inTheWay(lead: string, said: string, then: string, locked = fals
 	// Before a rebase, or for something that is staged, it says that there are changes and does not name them all.
 	const settle = [...(changed.said || !facts.length ? [facts.length > 1 ? "commit or stash the changes" : "commit or stash them"] : []), ...(unknown.said || folders.said ? [facts.length > 1 ? "move away what is not in git" : unknown.one ? "move it away" : "move them away"] : [])];
 	const todo = `${locked ? "unlock the folder first, " : ""}${settle.join(", ")}${then}.`;
-	return `${lead} ${facts.join(", and ") || "There are changes here that are not committed"}. ${todo[0]!.toUpperCase()}${todo.slice(1)}`;
+	return `${lead} ${facts.join(", and ") || "There are changes here that are not committed"}. ${todo[0]!.toUpperCase()}${todo.slice(1)}${aboveSaid(above, prefix)}`;
 }
 
-/** Why a branch, a tag or a commit was not switched to. */
-export const switchTrouble = (said: string, locked: boolean): string => inTheWay("Could not switch.", said, ", then switch again", locked) || said;
-
 /** What to do about a step that failed, in plain words, with git's own where they are not known here. */
-export function remoteTrouble(step: RemoteStep, said: string, locked = false): string {
+export function remoteTrouble(step: RemoteStep, said: string, where: { locked?: boolean; prefix?: string } = {}): string {
 	const clean = withoutSecrets(said).trim();
 	const host = /(?:for|access) '?[a-z+]+:\/\/([^/'\s]+)/i.exec(clean)?.[1] ?? /(?:connect to host|resolve hostname|resolve host:?) ([^\s:]+)/i.exec(clean)?.[1];
 	const there = host ? ` ${host}` : " the remote";
@@ -144,7 +157,7 @@ export function remoteTrouble(step: RemoteStep, said: string, locked = false): s
 	if (/Could not resolve host|Could not resolve hostname|Failed to connect|Connection (refused|timed out|reset)|Network is unreachable|unable to access .*timed out/i.test(clean))
 		return `${lead}${there === " the remote" ? " The remote" : ` ${host}`} did not answer. Check the network or VPN, then try again.`;
 	if (/timed out after/i.test(clean)) return `${lead} Git gave no answer in time. It may be waiting for a sign-in: try git ${step} in the terminal.`;
-	return inTheWay(lead, clean, `, then ${step} again`, locked) || `${lead} Git said: ${clean || "nothing"}`;
+	return inTheWay(lead, clean, `, then ${step} again`, where) || `${lead} Git said: ${clean || "nothing"}`;
 }
 
 /** Why the last commit cannot be changed or undone from here; "" when it can. */

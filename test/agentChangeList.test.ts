@@ -3,10 +3,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createRoot, flush, snapshot } from "solid-js";
 import type { AgentChange } from "../src/view/agent/editorTools";
-import { answered, connectTestRpc, disconnectTestRpc, files, first, making, openFile, resetAll, setState, state, until } from "./viewWithFakeServer";
+import { answered, connectTestRpc, dialogs, disconnectTestRpc, documents, files, first, making, openFile, resetAll, save, setState, state, typeInto, until } from "./viewWithFakeServer";
 
 const { ChangedFiles } = await import("../src/view/agent/ChangedFiles");
-const { changes, setChanges } = await import("../src/view/agent/editorTools");
+const { changes, setChanges, undoChanges } = await import("../src/view/agent/editorTools");
 const { useAgentOutOfSight } = await import("../src/view/agent/outOfSight");
 const { agent, setAgent } = await import("../src/view/agent/store");
 const { refreshGit } = await import("../src/view/git");
@@ -235,11 +235,152 @@ describe("the list of what the agent changed", () => {
 			explorerPrompts.ask = ask;
 		}
 		expect(listed()).toEqual([there, last]);
-		// The agent's is there: another program would have to make this one, and what the agent did is still to be decided.
-		await createFileWithText(there, "# Pits\n");
+		// Where the agent's is there none can be made, and what the agent did is still to be decided.
+		await expect(createFileWithText(there, "# Pits\n")).rejects.toThrow("already exists");
 		await look(last);
 		// Nothing was decided about the agent's change, so it leaves no version.
 		expect([named(), listed(), versions]).toEqual([["pits.md docs", "b.ssl snowline"], [there, last], []]);
+	});
+
+	test("whichever way the person makes a file, it is their own: saved under the name, from a link, imported, or before git was asked", async () => {
+		const last = "/ws/snowline/b.ssl";
+		const { newUntitled } = await import("../src/view/state");
+		const { createWithText } = await import("../src/view/templater");
+		const { createFileWithText } = await import("../src/view/project");
+		const { backend } = await import("../src/view/backend");
+		/** The agent's file is thrown away, and one of its name made: what the list holds then, and what an Undo of all does to the disk. */
+		const after = async (make: () => Promise<unknown>, { seen = true, busy = false } = {}) => {
+			dispose();
+			put(made, last);
+			await watch(change(made, null), change(last));
+			await look(last);
+			if (busy) setAgent((s) => void (s.busy = true)), flush();
+			files.disk.delete(made);
+			if (seen && !busy) await look(last), expect(named()).toEqual(["b.ssl snowline"]);
+			await make();
+			if (busy) setAgent((s) => void (s.busy = false)), flush();
+			await look(last);
+			await undoChanges([made]);
+			return [named(), listed(), files.disk.get(made)?.text];
+		};
+		const own = (text: string) => [["b.ssl snowline"], [last], text];
+		const link = () => createWithText(backend, made, "# From a link\n");
+		expect(await after(async () => {
+			const path = newUntitled(0, "markdown");
+			typeInto(path, "# Saved\n");
+			dialogs.ask = () => made;
+			expect(await save(path, { format: false })).toBe(true);
+		})).toEqual(own("# Saved\n"));
+		for (const path of [...documents.keys()]) documents.delete(path);
+		expect(await after(link)).toEqual(own("# From a link\n"));
+		// Made at once, or while the agent is at work, when nobody has looked whether the old one is gone.
+		expect(await after(link, { seen: false })).toEqual(own("# From a link\n"));
+		expect(await after(() => createFileWithText(made, "# At work\n"), { busy: true })).toEqual(own("# At work\n"));
+		const answers = first.answers;
+		for (const [method, more] of [["importDocFile", {}], ["importDocxBytes", {}], ["importDocFile", { conflict: true }]] as const) {
+			first.answers = (asked, args) => (asked === method ? (files.disk.set(made, { text: "# Imported\n", mtime: 7 }), { path: made, images: [], ...more }) : answers(asked, args));
+			if (!("conflict" in more)) expect(await after(() => (backend[method] as any)({}))).toEqual(own("# Imported\n"));
+			// One that asks first has made nothing yet.
+			else {
+				dialogs.choose = () => null;
+				expect((await after(() => (backend[method] as any)({}))).slice(0, 2)).toEqual([["notes.md docs", "b.ssl snowline"], [made, last]]);
+			}
+		}
+		// A file that is there and is written to is not a new one: a link in it was mended by the app, say.
+		first.answers = answers;
+		expect((await after(() => backend.write(made, "x\ny\nz"), { seen: false })).slice(0, 2)).toEqual([["b.ssl snowline"], [last]]);
+		put(made);
+		await watch(change(made, null), change(last));
+		await backend.write(made, "x\ny\nz");
+		expect(listed()).toEqual([made, last]);
+		// Nor is one that the agent only changed forgotten, when it is thrown away and made again.
+		await watch(change(made), change(last));
+		files.disk.delete(made);
+		await link();
+		await look(last);
+		expect(listed()).toEqual([made, last]);
+		// Refused by the disk, nothing was made: a stash may still bring the agent's back.
+		first.answers = (asked, args) => {
+			if (asked === "create") throw new Error("no space left on device");
+			return answers(asked, args);
+		};
+		let held: string[] = [];
+		await after(async () => {
+			await expect(createFileWithText(made, "# Mine\n")).rejects.toThrow("no space left");
+			held = listed();
+		});
+		expect(held).toEqual([made, last]);
+	});
+
+	test("one that is open still and is saved again is the file it was", async () => {
+		const last = "/ws/snowline/b.ssl";
+		put(made, last);
+		await openFile(made, { keep: true });
+		await watch(change(made, null), change(last));
+		await look(last);
+		typeInto(made, "And a line of mine.\n");
+		files.disk.delete(made);
+		expect(await save(made, { format: false })).toBe(true);
+		await look(last);
+		expect([named(), files.disk.has(made)]).toEqual([["notes.md docs", "b.ssl snowline"], true]);
+	});
+
+	test("a file of a colleague that another branch or a pull puts where the agent's was thrown away is not the agent's, and an undo leaves it", async () => {
+		const last = "/ws/snowline/b.ssl";
+		const theirs = "# The wells of the upper valley\n\nMeasured since 1974.\n";
+		const answers = first.answers;
+		const agents = { ...change(made, null), saved: true as const };
+		/** Git has a text of the file now, on this branch, and the disk has one. */
+		const git = (text: string | null, onDisk: string, branch = "main") => {
+			files.disk.set(made, { text: onDisk, mtime: 9 });
+			first.answers = (method, args) => {
+				if (method === "gitBase" && args[0] === made) return looked.push(made), text;
+				const said = answers(method, args) as any;
+				return method === "gitRepos" ? said.map((repo: any) => ({ ...repo, status: { ...repo.status, branch } })) : said;
+			};
+		};
+		for (const { branch, seen } of [{ branch: "side", seen: true }, { branch: "main", seen: true }, { branch: "side", seen: false }]) {
+			dispose();
+			first.answers = answers;
+			put(made, last);
+			// Not seen: the app was closed meanwhile, and what git had of the file before is not known.
+			if (seen) {
+				await watch(agents, change(last));
+				await look(last);
+				files.disk.delete(made);
+				await look(last);
+				git(theirs, theirs, branch);
+				await look(last);
+			} else {
+				git(theirs, theirs, branch);
+				await watch(agents, change(last));
+				await look(last);
+			}
+			expect([named(), listed(), versions]).toEqual([["b.ssl snowline"], [last], []]);
+			await undoChanges([made]);
+			expect(files.disk.get(made)?.text).toBe(theirs);
+		}
+		// The agent's own text back from a stash, over what git has: that is not in git yet.
+		dispose();
+		first.answers = answers;
+		put(made, last);
+		await watch(change(made, null), change(last));
+		await look(last);
+		git(theirs, "x\ny");
+		await look(last);
+		expect(named()).toEqual(["notes.md docs", "b.ssl snowline"]);
+	});
+
+	test("of two new files one goes as the other comes back, and the list has the one that is there", async () => {
+		const [other, last] = ["/ws/snowline/docs/pits.md", "/ws/snowline/b.ssl"];
+		put(made, last);
+		await watch(change(made, null), change(other, null), change(last));
+		await look(last);
+		expect(named()).toEqual(["notes.md docs", "b.ssl snowline"]);
+		files.disk.delete(made);
+		put(other);
+		await look(last);
+		expect(named()).toEqual(["pits.md docs", "b.ssl snowline"]);
 	});
 
 	test("a file the agent begins to write anew where its own was thrown away stays its own", async () => {
@@ -255,6 +396,8 @@ describe("the list of what the agent changed", () => {
 		const answers = first.answers;
 		first.answers = (method, args) => {
 			if (method === "read" && args[0] === made) setAgent((s) => void (s.busy = true));
+			// Git has a file of that name with just this text: what stands there for a moment decides nothing.
+			if (method === "gitBase" && args[0] === made) return looked.push(made), "z";
 			return answers(method, args);
 		};
 		read.length = 0;

@@ -136,6 +136,123 @@ describe("a stash takes what is meant", () => {
 	});
 });
 
+describe("what is in git's way is said as it is", () => {
+	test("[REQ-09] a stash that changed files are in the way of says that its new files are back, and is back whole the next time", async () => {
+		await repository(async ({ root, git, sh, put, read }) => {
+			put("src/Due.ssl", ":RETURN 2;\n");
+			for (const name of ["Rain", "Snow"]) put(`docs/${name} notes.md`, `${name}\r\n`);
+			await git.stash("push", "wells", undefined, { untracked: true });
+			put("src/Due.ssl", ":RETURN 3;\n");
+			const refused = 'Of the stash "wells" only Rain notes.md and Snow notes.md are back. src/Due.ssl has changes that are not committed. Commit or stash them first.';
+			expect(await git.stash("pop")).toEqual({ ok: false, message: refused });
+			expect([read("src/Due.ssl"), read("docs/Rain notes.md"), read("docs/Snow notes.md")]).toEqual([":RETURN 3;\n", "Rain\r\n", "Snow\r\n"]);
+			// One of them written anew meanwhile is not the stash's.
+			put("docs/Snow notes.md", "mine\n");
+			expect((await git.stash("pop")).message).toBe('Of the stash "wells" only Rain notes.md is back. src/Due.ssl has changes that are not committed. Commit or stash them first.');
+			sh("checkout", "-q", "--", "src/Due.ssl");
+			expect((await git.stash("pop")).message).toBe('The stash "wells" is back, but not Snow notes.md: a file of that name is here already. The stash is kept, with what it has of it.');
+			sh("checkout", "-q", "--", "src/Due.ssl");
+			put("docs/Snow notes.md", "Snow\r\n");
+			expect(await git.stash("pop")).toEqual({ ok: true, message: 'The stash "wells" is back in the files, and kept in the list too.' });
+			expect([read("src/Due.ssl"), (await git.stash("list")).entries!.length]).toEqual([":RETURN 2;\n", 1]);
+			// A folder in the place of the first of them keeps nobody from seeing that the other is back.
+			put("src/Due.ssl", ":RETURN 4;\n");
+			rmSync(join(root, "docs/Rain notes.md"));
+			mkdirSync(join(root, "docs/Rain notes.md"));
+			expect((await git.stash("pop")).message).toStartWith('Of the stash "wells" only Snow notes.md is back.');
+			sh("checkout", "-q", "--", "src/Due.ssl");
+			// Without new files there is nothing of it here.
+			sh("stash", "drop");
+			sh("clean", "-fdq");
+			put("src/Due.ssl", ":RETURN 2;\n");
+			await git.stash("push", "no new ones");
+			put("src/Due.ssl", ":RETURN 3;\n");
+			expect((await git.stash("pop")).message).toStartWith('The stash "no new ones" was not put back.');
+		});
+	});
+
+	test("[REQ-09] with a changed and a new file of the stash in the way, it is not said to be back", async () => {
+		await repository(async ({ git, put, read }) => {
+			put("src/Due.ssl", ":RETURN 2;\n");
+			put("docs/new.md", "new\n");
+			await git.stash("push", "wells", undefined, { untracked: true });
+			put("src/Due.ssl", ":RETURN 3;\n");
+			put("docs/new.md", "mine\n");
+			expect((await git.stash("pop")).message).toBe('The stash "wells" was not put back. src/Due.ssl has changes that are not committed. Commit or stash them first.');
+			expect([read("src/Due.ssl"), read("docs/new.md")]).toEqual([":RETURN 3;\n", "mine\n"]);
+		});
+	});
+
+	test("[REQ-25] a file in the way of a folder with hundreds of files is named, and no other", async () => {
+		await repository(async ({ git, sh, put }) => {
+			sh("switch", "-qc", "side");
+			for (let i = 0; i < 700; i++) put(`Wells/${i}.ssl`, "1\n");
+			sh("add", "-A");
+			sh("commit", "-qm", "wells");
+			sh("switch", "-q", "main");
+			put("Wells", "a list of them\n");
+			expect((await git.checkout("side")).message).toBe("Could not switch. Wells is here already and not in git. Move it away, then switch again.");
+			expect((await git.merge("side", undefined, "commit")).message).toBe("side was not merged. Wells is here already and not in git. Move it away first.");
+		});
+	});
+
+	test("[REQ-25] in a folder with no commit yet, a merge names the file in its way", async () => {
+		await repository(async ({ root, git, sh, put, read }) => {
+			sh("switch", "-q", "--orphan", "fresh");
+			put("src/Due.ssl", "mine\n");
+			expect(await git.merge("main")).toEqual({ ok: false, message: "main was not merged. src/Due.ssl is here already and not in git. Move it away first." });
+			expect(read("src/Due.ssl")).toBe("mine\n");
+			rmSync(join(root, "src/Due.ssl"));
+			expect((await git.merge("main")).ok).toBe(true);
+			expect(read("src/Due.ssl")).toBe(":RETURN 1;\n");
+		});
+	});
+
+	test("[REQ-30] a new branch that a changed file stops is said not to be made", async () => {
+		await repository(async ({ git, sh, put }) => {
+			sh("tag", "v1");
+			put("src/Due.ssl", ":RETURN 2;\n");
+			sh("commit", "-qam", "two");
+			put("src/Due.ssl", ":RETURN 3;\n");
+			expect(await git.createBranch("gauges", undefined, "refs/tags/v1")).toEqual({ ok: false, message: "The branch gauges was not made. src/Due.ssl has changes that are not committed. Commit or stash them first." });
+			expect(sh("branch", "--list", "gauges")).toBe("");
+		});
+	});
+
+	test("[REQ-25], [REQ-31], [REQ-32] a file above the open folder that stops a step is said to be there", async () => {
+		await repository(async ({ root, git, sh, put }) => {
+			await git.createBranch("side");
+			put("docs/a.md", "b\n");
+			sh("commit", "-qam", "theirs");
+			const theirs = sh("rev-parse", "HEAD").trim();
+			sh("switch", "-q", "main");
+			const other = "docs/a.md has changes that are not committed. Commit or stash them";
+			const above = "a.md is above the folder that is open: open the whole repository for it.";
+			const below = new Git(join(root, "src"));
+			try {
+				put("docs/a.md", "mine\n");
+				expect((await below.merge("side", undefined, "commit")).message).toBe(`side was not merged. ${other} first. ${above}`);
+				expect((await below.checkout("side")).message).toBe(`Could not switch. ${other}, then switch again. ${above}`);
+				expect((await below.checkoutAt(theirs)).message).toBe(`Could not switch. ${other}, then switch again. ${above}`);
+				sh("remote", "add", "origin", root);
+				sh("update-ref", "refs/remotes/origin/far", theirs);
+				expect((await below.checkout("far", undefined, "origin")).message).toBe(`Could not switch. ${other}, then switch again. ${above}`);
+				expect((await below.createBranch("next", undefined, theirs)).message).toBe(`The branch next was not made. ${other} first. ${above}`);
+				expect((await below.cherryPick(theirs)).message).toEndWith(`"theirs" was not brought over. ${other} first. ${above}`);
+				await git.stash("push", "mine");
+				put("docs/a.md", "mine again\n");
+				expect((await below.stash("pop")).message).toBe(`The stash "mine" was not put back. ${other} first. ${above}`);
+				sh("checkout", "-q", "--", "docs/a.md");
+				sh("switch", "-q", "side");
+				put("docs/a.md", "mine\n");
+				expect((await below.revert(theirs)).message).toEndWith(`"theirs" was not reverted. ${other} first. ${above}`);
+			} finally {
+				below.dispose();
+			}
+		});
+	});
+});
+
 describe("nothing of somebody's work goes with a merge or a stash", () => {
 	/** main and pipettes both changed `name`; the merge has stopped at it. */
 	const stopped = async (at: { git: Git; sh: (...args: string[]) => string; put: (name: string, text: string) => void }, name = "src/Due.ssl", texts: [string, string, string] = [":RETURN 1;\n", ":RETURN 2;\n", ":RETURN 3;\n"]) => {

@@ -8,7 +8,6 @@ import type { BackendApi, BackendEvents, GitActionResult, HistoryStats, Info, Ke
 import { linkFile, linkWritten, ownLinkEdits, withLinkFiles } from "../shared/docLinks";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
 import { isWorkspaceFilePath, sameWorkspaceId } from "../shared/workspaceFile";
-import { switchTrouble } from "../shared/gitRemote";
 import { hasControlChars, hasDotGitSegment, hasScratchSegment, isInside } from "../shared/paths";
 import { redactSecrets } from "../shared/redact";
 import { renameReplacing } from "./atomic";
@@ -644,7 +643,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		try {
 			const res = await step(git, () => (locked ? assertRepoOpenSync(ws, folder) : assertRepoMutableSync(ws, git, folder, what)));
 			if (res.ok || res.conflict) emitPeerGitChanged(ws, { repoRoot: folder.path, diskChanged: true });
-			return res.ok ? res : { ...res, message: switchTrouble(res.message, Boolean(locked)) };
+			return res;
 		} catch (e: any) {
 			if (e instanceof GitMutationGuardError) return { ok: false, message: e.message } as GitActionResult & Partial<R>;
 			throw e;
@@ -1844,8 +1843,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.branches();
 		},
-		gitCheckout: (branch, repoRoot, remote, locked) => changeBranches(repoRoot, "switch Git branches", (git, guard) => git.checkout(branch, guard, remote), locked),
-		gitCheckoutAt: (place, repoRoot, locked) => changeBranches(repoRoot, "switch to a Git commit", (git, guard) => git.checkoutAt(place, guard), locked),
+		gitCheckout: (branch, repoRoot, remote, locked) => changeBranches(repoRoot, "switch Git branches", (git, guard) => git.checkout(branch, guard, remote, locked), locked),
+		gitCheckoutAt: (place, repoRoot, locked) => changeBranches(repoRoot, "switch to a Git commit", (git, guard) => git.checkoutAt(place, guard, locked), locked),
 		gitCreateBranch: (branch, repoRoot, from) => changeBranches(repoRoot, "make a Git branch", (git, guard) => git.createBranch(branch, guard, from)),
 		gitMerge: (branch, repoRoot, how) => changeBranches(repoRoot, "merge a Git branch", (git, guard) => git.merge(branch, guard, how)),
 		gitCommitMessage: async (sha, repoRoot) => (await resolveRepoTarget(repoRoot)).git.messageOf(sha),

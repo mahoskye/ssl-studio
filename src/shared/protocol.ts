@@ -602,7 +602,8 @@ export interface BackendApi {
 	 * `passing` is for one of many writes that follow each other: it makes no version in local history. Who writes so
 	 * keeps one before and after (`historyKeep`).
 	 */
-	write(path: string, text: string, asText?: boolean, encoding?: string, passing?: boolean): Promise<{ mtime: number; encoding?: string }>;
+	/** `made`: nothing was there before. */
+	write(path: string, text: string, asText?: boolean, encoding?: string, passing?: boolean): Promise<{ mtime: number; encoding?: string; made?: true }>;
 	create(path: string, kind: "file" | "dir"): Promise<void>;
 	rename(from: string, to: string): Promise<void>;
 	/** Keeps a file (from disk, or explicit `text`) in its local history with `source` (default `"replace"`), bypassing the 2 MiB save cap. */
