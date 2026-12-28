@@ -22235,6 +22235,17 @@ export const breaks: readonly Break[] = [
 		test: "test/pass4MainLowsAgent.test.ts",
 		name: "a picture that a reply writes is a link to it with what the reply calls it, and nothing loads by itself",
 	},
+	{
+		task: "find",
+		what: "On a Mac “select all occurrences” opens Go to line, and what is typed next goes there",
+		spec: "shell-chrome-menus-and-navigation",
+		id: "REQ-13",
+		file: "src/view/keys.ts",
+		find: "if (e.ctrlKey && (e.metaKey || (!e.altKey",
+		replace: "if (e.ctrlKey && (!e.metaKey && (!e.altKey",
+		test: "test/shellChromeAssurance.test.ts",
+		name: "[REQ-13] on a Mac a press with Ctrl and Cmd held together is the editor's or the system's, never the window's",
+	},
 ];
 
 /** A file's text with the break in it. */
