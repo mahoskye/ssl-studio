@@ -3142,6 +3142,10 @@
 	flex: 1;
 	min-width: 0;
 }
+/* The words stand over the numbers of their column, and the arrow for a sort before them. */
+th[style*="right"] > .cm-tbl-th-inner {
+	flex-direction: row-reverse;
+}
 
 .cm-tbl-th-sort {
 	display: inline-flex;

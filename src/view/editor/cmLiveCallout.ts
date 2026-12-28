@@ -612,6 +612,8 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 						type: preset.type,
 						title: wasDefaultTitle ? spec.label : ctrl.parsed.title,
 					});
+					// The pressed button is gone with the list.
+					typeBtn.focus();
 				});
 				pickerEl.appendChild(btn);
 			}
@@ -932,7 +934,13 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 			typeBtn.setAttribute("aria-expanded", !ctrl.readMode && ctrl.pickerOpen ? "true" : "false");
 
 			titleSpan.hidden = !ctrl.readMode;
-			titleSpan.textContent = ctrl.parsed.title;
+			if (ctrl.readMode) {
+				appMade(titleSpan).innerHTML = renderInlineHtml(ctrl.parsed.title, ctrl.filePath, true);
+				hydrateImagesInElement(titleSpan, ctrl.filePath);
+				hydrateMathInElement(titleSpan);
+				for (const link of titleSpan.querySelectorAll("a")) link.classList.add("cm-md-link");
+				for (const code of titleSpan.querySelectorAll("code")) code.classList.add("cm-md-code");
+			}
 
 			titleInput.hidden = ctrl.readMode;
 			if (!ctrl.selfDispatching && titleInput.value !== ctrl.parsed.title) {
@@ -1204,7 +1212,11 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 			})();
 		});
 
-		bodyEl.addEventListener("mousedown", (e) => {
+		/** The title is a box in Live. In Read it has links, tags and pictures as the text below it has. */
+		const onWords = (kind: "mousedown" | "click" | "mouseover" | "mouseout", told: (e: MouseEvent) => void) => {
+			for (const words of [titleSpan, bodyEl]) words.addEventListener(kind, told);
+		};
+		onWords("mousedown", (e) => {
 			if (e.button !== 0) return;
 			const target = e.target as HTMLElement | null;
 			if (target?.closest("input[type='checkbox'], .cm-callout-body-input, summary")) {
@@ -1241,7 +1253,7 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 			openedByPress(ctrl.bodyTextarea, place, e);
 		});
 
-		bodyEl.addEventListener("click", (e) => {
+		onWords("click", (e) => {
 			const anchor = (e.target instanceof Element ? e.target : null)?.closest<HTMLAnchorElement>("a[href]");
 			if (!anchor) return;
 			e.preventDefault();
@@ -1251,11 +1263,11 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 			}
 		});
 
-		bodyEl.addEventListener("mouseover", (e) => {
+		onWords("mouseover", (e) => {
 			const anchor = (e.target as HTMLElement | null)?.closest<HTMLAnchorElement>("a[href]");
 			if (anchor) ctrl.view.state.facet(liveCallbacksFacet)?.onHoverLink(hoverTargetForAnchor(anchor));
 		});
-		bodyEl.addEventListener("mouseout", (e) => {
+		onWords("mouseout", (e) => {
 			const anchor = (e.target as HTMLElement | null)?.closest<HTMLAnchorElement>("a[href]");
 			if (anchor) ctrl.view.state.facet(liveCallbacksFacet)?.onHoverLeave();
 		});

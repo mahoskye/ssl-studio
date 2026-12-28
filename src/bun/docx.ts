@@ -541,6 +541,8 @@ type DocxContext = {
 	footnoteOrder: string[];
 	/** The numbered lists of the document, in the order they are written: for each, the number every depth it uses begins with. A list's place here, from 1, is its `w:numId`. */
 	orderedLists: Map<number, number>[];
+	/** The styles of the app's own boxes that the document uses, by name. */
+	boxStyles: Set<string>;
 	addRel(type: string, target: string, external?: boolean): string;
 	addHyperlink(url: string): string;
 	refFootnote(id: string): number;
@@ -605,6 +607,7 @@ function createDocxContext(
 		footnotes,
 		footnoteOrder: [],
 		orderedLists: [],
+		boxStyles: new Set(),
 
 		addRel(type: string, target: string, external = false): string {
 			const id = `rId${ctx.nextRelNum++}`;
@@ -1212,6 +1215,17 @@ function paragraph(runs: string, style?: string, extraPPr = ""): string {
 	return `<w:p>${pPr}${runs}</w:p>`;
 }
 
+/**
+ * What a box the app writes is, in the name of the style of its first paragraph: `SSL Studio Code sql`, `SSL Studio Callout
+ * warning`. Word keeps such a name, and by it the reader here knows the box again from a table of one cell.
+ */
+const BOX_STYLE = /^SSL Studio (Code|Callout)(?: ([\w+-]+))?$/;
+const boxStyle = (ctx: DocxContext, box: "Code" | "Callout", of: string) => {
+	const name = `SSL Studio ${box} ${of.toLowerCase()}`.trim();
+	ctx.boxStyles.add(name);
+	return name.replaceAll(" ", "");
+};
+
 function calloutBox(kind: string, title: string, bodyLines: string[], ctx: DocxContext): string {
 	const k = kind.toLowerCase();
 	let border = "2563EB";
@@ -1224,33 +1238,33 @@ function calloutBox(kind: string, title: string, bodyLines: string[], ctx: DocxC
 
 	const titleP = paragraph(
 		`<w:r><w:rPr><w:b/><w:color w:val="${border}"/></w:rPr><w:t xml:space="preserve">${xmlEsc(title || kind.toUpperCase())}</w:t></w:r>`,
-		undefined,
+		boxStyle(ctx, "Callout", kind),
 		`<w:spacing w:before="60" w:after="60"/>`,
 	);
-	const bodyXml = renderMarkdownBlocks(bodyLines, ctx, { compact: true, numbersAsText: true }).join("");
+	const bodyXml = renderMarkdownBlocks(bodyLines, ctx, { compact: true }).join("");
 	return `<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:color="CBD5E1"/><w:bottom w:val="single" w:sz="4" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:color="CBD5E1"/><w:left w:val="single" w:sz="24" w:color="${border}"/></w:tblBorders><w:tblCellMar><w:top w:w="100" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:left w:w="160" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="9360"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="${fill}"/></w:tcPr>${titleP}${bodyXml || paragraph("")}</w:tc></w:tr></w:tbl>${paragraph("", undefined, `<w:spacing w:before="0" w:after="80"/>`)}`;
 }
 
 /** Ordinary `> blockquote`: clean left-bordered muted paragraphs (never a blue "Note" callout). */
-function blockquoteXml(bodyLines: string[], ctx: DocxContext, numbersAsText = false): string {
+function blockquoteXml(bodyLines: string[], ctx: DocxContext): string {
 	const quotePPr = `<w:pBdr><w:left w:val="single" w:sz="18" w:space="12" w:color="94A3B8"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="F8FAFC"/><w:ind w:left="360" w:right="180"/>`;
 	const inner = renderMarkdownBlocks(bodyLines, ctx, {
 		compact: true,
 		quotePPr,
 		baseStyle: { color: "475569" },
-		numbersAsText,
 	});
 	return `${inner.join("\n")}\n${paragraph("", undefined, `<w:spacing w:before="0" w:after="80"/>`)}`;
 }
 
-function codeBox(codeLines: string[], widthDxa = 9360): string {
-	const ps = codeLines
+function codeBox(codeLines: string[], ctx: DocxContext, lang: string, widthDxa = 9360): string {
+	const style = boxStyle(ctx, "Code", lang);
+	const ps = (codeLines.length ? codeLines : [""])
 		.map(
 			(l) =>
-				`<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">${xmlEsc(l || " ")}</w:t></w:r></w:p>`,
+				`<w:p><w:pPr><w:pStyle w:val="${style}"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">${xmlEsc(l || " ")}</w:t></w:r></w:p>`,
 		)
 		.join("");
-	return `<w:tbl><w:tblPr><w:tblW w:w="${widthDxa}" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:color="E2E8F0"/><w:bottom w:val="single" w:sz="4" w:color="E2E8F0"/><w:left w:val="single" w:sz="4" w:color="E2E8F0"/><w:right w:val="single" w:sz="4" w:color="E2E8F0"/></w:tblBorders><w:tblCellMar><w:top w:w="90" w:type="dxa"/><w:bottom w:w="90" w:type="dxa"/><w:left w:w="140" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="${widthDxa}"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="F8FAFC"/></w:tcPr>${ps || paragraph("")}</w:tc></w:tr></w:tbl>${paragraph("", undefined, `<w:spacing w:before="0" w:after="80"/>`)}`;
+	return `<w:tbl><w:tblPr><w:tblW w:w="${widthDxa}" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:color="E2E8F0"/><w:bottom w:val="single" w:sz="4" w:color="E2E8F0"/><w:left w:val="single" w:sz="4" w:color="E2E8F0"/><w:right w:val="single" w:sz="4" w:color="E2E8F0"/></w:tblBorders><w:tblCellMar><w:top w:w="90" w:type="dxa"/><w:bottom w:w="90" w:type="dxa"/><w:left w:w="140" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="${widthDxa}"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="F8FAFC"/></w:tcPr>${ps}</w:tc></w:tr></w:tbl>${paragraph("", undefined, `<w:spacing w:before="0" w:after="80"/>`)}`;
 }
 
 /** Splits a GFM pipe table row on unescaped `|` outside backtick code spans of any run length. */
@@ -1318,7 +1332,7 @@ function unrasterizedImageBox(label: string, rawRef: string): string {
 	return `<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:color="CBD5E1"/><w:bottom w:val="single" w:sz="4" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:color="CBD5E1"/><w:left w:val="single" w:sz="18" w:color="64748B"/></w:tblBorders><w:tblCellMar><w:top w:w="90" w:type="dxa"/><w:bottom w:w="90" w:type="dxa"/><w:left w:w="150" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="9360"/></w:tblGrid><w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="F8FAFC"/></w:tcPr>${titleP}${noteP}</w:tc></w:tr></w:tbl>${paragraph("", undefined, `<w:spacing w:before="0" w:after="80"/>`)}`;
 }
 
-function tableXml(headers: string[], rows: string[][], ctx: DocxContext, compactMeta = false): string {
+function tableXml(headers: string[], rows: string[][], ctx: DocxContext, compactMeta = false, dashes: string[] = []): string {
 	const cols = Math.max(1, headers.length);
 	const colW = compactMeta && cols === 2 ? [2400, 6960] : Array.from({ length: cols }, () => Math.floor(9360 / cols));
 	const tblGrid = `<w:tblGrid>${colW.map((w) => `<w:gridCol w:w="${w}"/>`).join("")}</w:tblGrid>`;
@@ -1330,7 +1344,7 @@ function tableXml(headers: string[], rows: string[][], ctx: DocxContext, compact
 					? textRun(text, { bold: true, color: "3F3F46" })
 					: inlineRuns(text, ctx),
 			undefined,
-			`<w:spacing w:before="40" w:after="40"/>`,
+			`<w:spacing w:before="40" w:after="40"/>${/^:-+:$/.test(dashes[colIdx] ?? "") ? '<w:jc w:val="center"/>' : /-:$/.test(dashes[colIdx] ?? "") ? '<w:jc w:val="right"/>' : ""}`,
 		)}</w:tc>`;
 
 	const headerTr = compactMeta
@@ -1385,8 +1399,6 @@ type RenderBlockOptions = {
 	compact?: boolean;
 	quotePPr?: string;
 	baseStyle?: RunStyle;
-	/** The blocks go into a table cell (a callout), where the reader here takes a paragraph for its text alone: the number of a list item is written as text there. */
-	numbersAsText?: boolean;
 };
 
 /** The largest number a list of Word starts at. */
@@ -1506,7 +1518,7 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 					continue;
 				}
 			}
-			blocks.push(codeBox(code, opts.compact ? 8800 : 9360));
+			blocks.push(codeBox(code, ctx, lang, opts.compact ? 8800 : 9360));
 			continue;
 		}
 		// Callout block `> [!type] Title`
@@ -1531,19 +1543,20 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 				body.push(lines[i]!.replace(/^[ \t]{0,3}>[ \t]?/, ""));
 				i++;
 			}
-			blocks.push(blockquoteXml(body, ctx, opts.numbersAsText));
+			blocks.push(blockquoteXml(body, ctx));
 			continue;
 		}
 		// Pipe table
 		if (line.includes("|") && i + 1 < lines.length && /^[ \t]*\|?[ \t:|-]+\|[ \t:|-]*$/.test(lines[i + 1]!)) {
 			const headers = splitPipeRow(line);
+			const dashes = splitPipeRow(lines[i + 1]!);
 			i += 2;
 			const rows: string[][] = [];
 			while (i < lines.length && lines[i]!.includes("|") && lines[i]!.trim()) {
 				rows.push(splitPipeRow(lines[i]!));
 				i++;
 			}
-			blocks.push(tableXml(headers, rows, ctx));
+			blocks.push(tableXml(headers, rows, ctx, false, dashes));
 			continue;
 		}
 		// Heading
@@ -1618,7 +1631,7 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 			// that such a list never had, and shows the item as one more.
 			const next = list ? (list.counts[level] !== undefined ? list.counts[level]! + 1 : list.starts.get(level)) : undefined;
 			const begins = !list || level < list.top || (next !== undefined && next !== number);
-			if (opts.numbersAsText || number > MAX_LIST_START || `${number}.` !== ordered[2] || (begins && ctx.orderedLists.length >= MAX_ORDERED_LISTS)) {
+			if (number > MAX_LIST_START || `${number}.` !== ordered[2] || (begins && ctx.orderedLists.length >= MAX_ORDERED_LISTS)) {
 				blocks.push(paragraph(inlineRuns(`${ordered[2]!} ${ordered[3]!}`, ctx, baseStyle), undefined, layout));
 				i++;
 				continue;
@@ -1969,7 +1982,7 @@ ${blocks.join("\n")}
 <w:style w:type="paragraph" w:styleId="Heading4"><w:name w:val="heading 4"/><w:pPr><w:keepNext/><w:outlineLvl w:val="3"/><w:spacing w:before="140" w:after="40"/></w:pPr><w:rPr><w:b/><w:sz w:val="21"/><w:color w:val="3F3F46"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="Heading5"><w:name w:val="heading 5"/><w:pPr><w:keepNext/><w:outlineLvl w:val="4"/><w:spacing w:before="120" w:after="40"/></w:pPr><w:rPr><w:b/><w:sz w:val="20"/><w:color w:val="52525B"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="Heading6"><w:name w:val="heading 6"/><w:pPr><w:keepNext/><w:outlineLvl w:val="5"/><w:spacing w:before="100" w:after="40"/></w:pPr><w:rPr><w:b/><w:i/><w:sz w:val="20"/><w:color w:val="52525B"/></w:rPr></w:style>
-</w:styles>`;
+${[...ctx.boxStyles].map((name) => `<w:style w:type="paragraph" w:customStyle="1" w:styleId="${name.replaceAll(" ", "")}"><w:name w:val="${name}"/></w:style>\n`).join("")}</w:styles>`;
 
 	const usedImageExts = [...new Set(ctx.mediaEntries.map((m) => m.ext))].sort();
 	const imageDefaults = usedImageExts
@@ -2899,6 +2912,8 @@ const INLINE_ELEMENTS: ReadonlySet<string> = new Set(["w:r", "w:hyperlink", "w:i
 
 /** How deep links and tracked changes may stand in one another before a file is refused. */
 const MAX_INLINE_DEPTH = 100;
+/** How deep callouts are read in one another. What lies deeper is read as a table. */
+const MAX_BOX_DEPTH = 8;
 
 /** The whole number that the first tag that starts as `opener` says holds, or undefined. */
 function wholeIn(xml: string, opener: RegExp): number | undefined {
@@ -3316,6 +3331,14 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 		const segs = parseInlineChildren(cleanInner, activeRels, false, { emitRefs: false });
 		return escapeLineStarts(formatSegments(segs, false).trim());
 	};
+	/** A note's words on one line: a note in Markdown ends at an empty one. */
+	const noteText = (inner: string, activeRels: Map<string, ParsedRel>): string =>
+		extractDirectElements(inner, ["w:p"])
+			.map((p) => parseSimpleParagraphText(p.inner, activeRels))
+			.filter(Boolean)
+			.join(" ")
+			.replace(/\s*\n\s*/g, " ")
+			.trim();
 
 	const footnotesEntry = byLower.get("word/footnotes.xml");
 	if (footnotesEntry) {
@@ -3327,10 +3350,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 			if (fnType === "separator" || fnType === "continuationseparator" || fnType === "continuationnotice") continue;
 			const id = noteId(fnEl.openTag);
 			if (!id) continue;
-			const ps = extractDirectElements(fnEl.inner, ["w:p"])
-				.map((p) => parseSimpleParagraphText(p.inner, fnRels))
-				.filter(Boolean);
-			const text = ps.join(" ").trim();
+			const text = noteText(fnEl.inner, fnRels);
 			if (text) footnoteDefs.set(id, text);
 		}
 	}
@@ -3346,10 +3366,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 			const author = xmlAttr(cmEl.openTag, "w:author").trim();
 			const rawDate = xmlAttr(cmEl.openTag, "w:date").trim();
 			const shortDate = /^\d{4}-\d{2}-\d{2}/.exec(rawDate)?.[0] ?? rawDate;
-			const ps = extractDirectElements(cmEl.inner, ["w:p"])
-				.map((p) => parseSimpleParagraphText(p.inner, cmRels))
-				.filter(Boolean);
-			const body = ps.join(" ").trim();
+			const body = noteText(cmEl.inner, cmRels);
 			if (!body) continue;
 			const who = escapeMarkdownText([author, shortDate].filter(Boolean).join(", ").replace(/\s+/g, " "));
 			commentDefs.set(id, `[QA Comment${who ? ` — ${who}` : ""}]: ${body}`);
@@ -3461,8 +3478,51 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 			.replace(/\\[\s\S]|\|/g, (found) => (found === "|" ? "\\|" : found))
 			.trim();
 
-	const parseTable = (tblInner: string): string => {
+	/** What stands in a paragraph as it stands there, for text that is no Markdown. */
+	const plainText = (pInner: string) =>
+		runTokens(stripDirectElement(pInner, "w:pPr"))
+			.map((token) => (token.kind === "text" ? xmlUnesc(token.text) : token.kind === "tab" ? "\t" : token.kind === "break" ? "\n" : ""))
+			.join("");
+	/** What stands in such a paragraph and is no text: its pictures, and the signs of its comments and notes. */
+	const besideText = (pInner: string) =>
+		parseInlineChildren(stripDirectElement(pInner, "w:pPr"), docRels, false)
+			.filter((seg) => seg.raw && /^(?:\{\{DOCX_IMG:.*\}\}|\[\^[\w-]+\])$/.test(seg.text))
+			.map((seg) => seg.text)
+			.join(" ");
+
+	/** A box that the app wrote, as it was in the Markdown. Null for any other cell, and for a box with changes that nobody has accepted: in a table those are marked. */
+	const parseBox = (cell: string, depth: number): string | null => {
+		const blocks = extractDirectElements(cell, ["w:p", "w:tbl"]);
+		const style = blocks[0]?.tag === "w:p" ? firstTag(blocks[0].inner, /<w:pStyle\b/i) : "";
+		const [, box, of = ""] = BOX_STYLE.exec((style && stylesMap.get(xmlAttr(style, "w:val").toLowerCase())?.name) || "") ?? [];
+		if (!box || depth >= MAX_BOX_DEPTH || /<w:(?:ins|del|moveFrom|moveTo)\b/i.test(cell)) return null;
+		if (box === "Code") {
+			if (blocks.some((block) => block.tag !== "w:p")) return null;
+			const lines: string[] = [];
+			const beside: string[] = [];
+			for (const { inner } of blocks) {
+				// An empty line is written as one blank, which gives it its height in Word.
+				const text = plainText(inner).replace(/^ $/, "");
+				const other = besideText(inner);
+				// A picture in a paragraph of its own is no line of the code.
+				if (text || !other) lines.push(...text.split("\n"));
+				// Code can hold none of it, so it goes right behind, with the line that it was at.
+				if (other) beside.push(text ? `Line ${lines.length}: ${other}` : other);
+			}
+			const code = lines.join("\n");
+			const fence = "`".repeat(1 + (code.match(/`+/g) ?? []).reduce((most, run) => Math.max(most, run.length), 2));
+			return [`${fence}${of}\n${code}\n${fence}`, ...beside].join("\n\n");
+		}
+		const title = plainText(blocks[0]!.inner).replace(/\s+/g, " ").trim();
+		const body = [besideText(blocks[0]!.inner), blocksWritten(blocks.slice(1), depth + 1).join("\n")].filter(Boolean).join("\n\n");
+		return `${`[!${of || "note"}] ${title.toLowerCase() === of ? "" : title}`.trimEnd()}${body && `\n${body}`}`.replace(/^(?=.)/gm, "> ").replace(/^$/gm, ">");
+	};
+
+	const parseTable = (tblInner: string, depth: number): string => {
 		const trs = extractDirectElements(tblInner, ["w:tr"]);
+		const only = trs.length === 1 ? extractDirectElements(trs[0]!.inner, ["w:tc"]) : [];
+		const box = only.length === 1 ? parseBox(only[0]!.inner, depth) : null;
+		if (box !== null) return box;
 		const rows: string[][] = [];
 		trs.forEach((tr, rowIdx) => {
 			const isHeaderRow = rowIdx === 0 || /<w:tblHeader\b/i.test(tr.inner);
@@ -3491,59 +3551,66 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 		return [header, sep, ...body].join("\n");
 	};
 
-	const topBlocks = extractDirectElements(bodyXml, ["w:p", "w:tbl"]);
-
-	const parts = topBlocks.map((block): Part => (block.tag === "w:tbl" ? { text: parseTable(block.inner) } : parseParagraph(block.inner))).filter((part) => part.text);
-	// Where the list of each item has its last one before the next heading.
-	const lastOf = new Map<string, number>();
-	for (let at = parts.length - 1; at >= 0; at--) {
-		const { item, heading } = parts[at]!;
-		if (heading) lastOf.clear();
-		if (item?.list === undefined) continue;
-		if (!lastOf.has(item.list)) lastOf.set(item.list, at);
-		item.last = lastOf.get(item.list);
-	}
-
-	// The items of a list that are open, the outermost first, and the column their words begin at. An item is under the
-	// one above it when it is deeper: by its level where one list counts both, otherwise by how far in they stand. Word's
-	// "List Bullet 2" is a list of its own, and all that puts it under a "List Number" is that it stands further in.
-	// What says nothing of it stands at the margin; where neither does, their levels say it, and a sign has none.
-	type OpenItem = ListItem & { content: number };
-	const openItems: OpenItem[] = [];
-	const isUnder = (item: ListItem, above: OpenItem) => {
-		if ((item.list === undefined || item.list !== above.list) && (item.left ?? above.left) !== undefined) return (item.left ?? 0) - (above.left ?? 0) >= LEAST_STEP_IN;
-		return item.level !== undefined && above.level !== undefined && item.level > above.level;
-	};
-	const mdLines: string[] = [];
-	// What stands after an item: more of that item, or of the one around it, where the list goes on under it, and else
-	// the end of the list.
-	let between: string[] = [];
-	const putBetween = (indent: number) => {
-		for (const text of between) mdLines.push(...(mdLines.length ? [""] : []), indent ? text.replace(/^(?=.)/gm, " ".repeat(indent)) : text);
-		between = [];
-	};
-	parts.forEach(({ text, item, heading }, at) => {
-		if (!item) {
-			between.push(text);
-			if (!heading) return;
-			putBetween(0);
-			openItems.length = 0;
-			return;
+	/** Paragraphs and tables as lines of Markdown: those of the document, or those in a callout. */
+	function blocksWritten(blocks: readonly { tag: string; inner: string }[], depth = 0): string[] {
+		const parts = blocks.map((block): Part => {
+			if (block.tag === "w:tbl") return { text: parseTable(block.inner, depth) };
+			const part = parseParagraph(block.inner);
+			return { ...part, text: part.text.replace(/\n{3,}/g, "\n\n") };
+		}).filter((part) => part.text);
+		// Where the list of each item has its last one before the next heading.
+		const lastOf = new Map<string, number>();
+		for (let at = parts.length - 1; at >= 0; at--) {
+			const { item, heading } = parts[at]!;
+			if (heading) lastOf.clear();
+			if (item?.list === undefined) continue;
+			if (!lastOf.has(item.list)) lastOf.set(item.list, at);
+			item.last = lastOf.get(item.list);
 		}
-		const follows = !between.length && openItems.length > 0;
-		if (between.length && !openItems.some((each) => each.last !== undefined && each.last >= at)) openItems.length = 0;
-		let beside: OpenItem | undefined;
-		while (openItems.length && (openItems.length > MAX_LIST_LEVEL || !isUnder(item, openItems[openItems.length - 1]!))) beside = openItems.pop();
-		// Set in as far as the words of the item it is under: what stands further out is no part of that item in Markdown.
-		const indent = openItems[openItems.length - 1]?.content ?? 0;
-		putBetween(indent);
-		// A list that begins with another number than one is read as words of the line above it, unless a line is left between.
-		const alone = item.marker !== "- " && item.marker !== "1. " && (beside?.marker ?? "- ") === "- ";
-		if (mdLines.length && (!follows || alone)) mdLines.push("");
-		mdLines.push(`${" ".repeat(indent)}${item.marker}${text}`);
-		openItems.push({ ...item, content: indent + item.marker.length });
-	});
-	putBetween(0);
+
+		// The items of a list that are open, the outermost first, and the column their words begin at. An item is under the
+		// one above it when it is deeper: by its level where one list counts both, otherwise by how far in they stand. Word's
+		// "List Bullet 2" is a list of its own, and all that puts it under a "List Number" is that it stands further in.
+		// What says nothing of it stands at the margin; where neither does, their levels say it, and a sign has none.
+		type OpenItem = ListItem & { content: number };
+		const openItems: OpenItem[] = [];
+		const isUnder = (item: ListItem, above: OpenItem) => {
+			if ((item.list === undefined || item.list !== above.list) && (item.left ?? above.left) !== undefined) return (item.left ?? 0) - (above.left ?? 0) >= LEAST_STEP_IN;
+			return item.level !== undefined && above.level !== undefined && item.level > above.level;
+		};
+		const mdLines: string[] = [];
+		// What stands after an item: more of that item, or of the one around it, where the list goes on under it, and else
+		// the end of the list.
+		let between: string[] = [];
+		const putBetween = (indent: number) => {
+			for (const text of between) mdLines.push(...(mdLines.length ? [""] : []), indent ? text.replace(/^(?=.)/gm, " ".repeat(indent)) : text);
+			between = [];
+		};
+		parts.forEach(({ text, item, heading }, at) => {
+			if (!item) {
+				between.push(text);
+				if (!heading) return;
+				putBetween(0);
+				openItems.length = 0;
+				return;
+			}
+			const follows = !between.length && openItems.length > 0;
+			if (between.length && !openItems.some((each) => each.last !== undefined && each.last >= at)) openItems.length = 0;
+			let beside: OpenItem | undefined;
+			while (openItems.length && (openItems.length > MAX_LIST_LEVEL || !isUnder(item, openItems[openItems.length - 1]!))) beside = openItems.pop();
+			// Set in as far as the words of the item it is under: what stands further out is no part of that item in Markdown.
+			const indent = openItems[openItems.length - 1]?.content ?? 0;
+			putBetween(indent);
+			// A list that begins with another number than one is read as words of the line above it, unless a line is left between.
+			const alone = item.marker !== "- " && item.marker !== "1. " && (beside?.marker ?? "- ") === "- ";
+			if (mdLines.length && (!follows || alone)) mdLines.push("");
+			mdLines.push(`${" ".repeat(indent)}${item.marker}${text}`);
+			openItems.push({ ...item, content: indent + item.marker.length });
+		});
+		putBetween(0);
+		return mdLines;
+	}
+	const mdLines = blocksWritten(extractDirectElements(bodyXml, ["w:p", "w:tbl"]));
 
 	// Append footnote definitions (from `word/footnotes.xml`) and QA review comment footnotes (from `word/comments.xml`).
 	for (const id of footnoteDefs.keys()) referencedFootnotes.add(id);
@@ -3580,7 +3647,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 
 	const images = [...extractedImages.entries()].map(([name, imgBytes]) => ({ name, bytes: imgBytes }));
 	return {
-		markdown: mdLines.join("\n").replace(/\n{3,}/g, "\n\n").trim(),
+		markdown: mdLines.join("\n").trim(),
 		images,
 		...(warnings.length ? { warnings } : {}),
 	};

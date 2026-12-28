@@ -345,10 +345,6 @@ describe("B11-11 Word export: a numbered list is a numbered list of Word, and co
 	});
 
 	test("where Word or the reader cannot keep a number it stays text, as it was", () => {
-		// In a callout, which is a table cell in Word: the reader takes a paragraph in a cell for its text alone.
-		const callout = "> [!note] Steps\n> 1. first in the callout\n> 2. second in the callout";
-		expect(unzip(markdownToDocx({ title: "Method sheet", markdown: callout, headerFooter: false })).get("word/document.xml")).toContain(`<w:t xml:space="preserve">1. first in the callout</w:t>`);
-		expect(roundTrip(callout)).toBe("| Steps<br>1. first in the callout<br>2. second in the callout |\n| --- |");
 		// A number Word does not write so, and one it cannot start a list at.
 		const odd = unzip(markdownToDocx({ title: "Method sheet", markdown: "007. an agent\n\n40000. a large number", headerFooter: false }));
 		expect(odd.has("word/numbering.xml")).toBe(false);
@@ -361,6 +357,80 @@ describe("B11-11 Word export: a numbered list is a numbered list of Word, and co
 		expect(many.get("word/document.xml")!.match(/<w:numPr>/g)).toHaveLength(2000);
 		expect(many.get("word/document.xml")).toContain(`<w:t xml:space="preserve">step 2000</w:t>`);
 		expect(many.get("word/document.xml")).toContain(`<w:t xml:space="preserve">1. step 2001</w:t>`);
+	});
+
+	test("code and callouts that the app wrote come back as they were, and a table of one cell is a table", () => {
+		const code = ["```sql", "SELECT WELL,", "\tDEPTH", "", "", "  FROM WELLS -- <all> `x` | *y* ", "```"];
+		const callout = ["> [!warning] Mind the *step* of W_01", "> 1. Read the gauge", "> 2. Write it **down**", ">    - in ink", ">", "> ```", "> a  b", ">", ">   c", "> ```", ">", "> | Well | Depth |", "> | --- | --- |", "> | W-01 | 12.5 |", ">", "> > [!tip]", "> > Within it."];
+		const all = ["Before.", "", ...code, "", ...callout, "", "> [!note]", "> No title.", "", "````md", "```", "x", "```", "````", "", "```", "", "```", "", "After."].join("\n");
+		expect(roundTrip(all).split("\n")).toEqual(all.split("\n"));
+		// Word gives the lines of one paragraph when a person writes on in it, and keeps the style on the first of them.
+		const box = (name: string, paragraphs: string) => {
+			const styles = `<w:styles ${W}><w:style w:type="paragraph" w:customStyle="1" w:styleId="a1"><w:name w:val="${name}"/></w:style></w:styles>`;
+			return parseDocxToMarkdown(zip([{ name: "word/document.xml", data: documentXml(`<w:tbl><w:tr><w:tc>${paragraphs}</w:tc></w:tr></w:tbl>`) }, { name: "word/styles.xml", data: styles }]), "round.docx").markdown;
+		};
+		const styled = `<w:pStyle w:val="a1"/>`;
+		expect(box("SSL Studio Code ssl", para(run("  nDepth := 12;"), styled) + para(run("nNext := 7;")))).toBe("```ssl\n  nDepth := 12;\nnNext := 7;\n```");
+		// Any other style, and words that somebody has struck out in it, make it the table that it is in Word.
+		expect(box("Code sheet", para(run("  nDepth := 12;"), styled))).toBe("| nDepth := 12; |\n| --- |");
+		const struck = `<w:del><w:r><w:delText>old</w:delText></w:r></w:del>`;
+		const added = `<w:ins>${run("  RETURN")}</w:ins>`;
+		expect(box("SSL Studio Code ssl", para(`${run("new")}${struck}`, styled))).toBe("| new~~old~~ |\n| --- |");
+		expect(box("SSL Studio Code ssl", para(run("nDepth := 12;"), styled) + para(added))).toBe("| nDepth := 12;<br>==RETURN== |\n| --- |");
+		// So does a table that somebody has put into the code.
+		expect(box("SSL Studio Code ssl", para(run("nDepth := 12;"), styled) + `<w:tbl><w:tr><w:tc>${para(run("W-01"))}</w:tc></w:tr></w:tbl>` + para(run("nNext := 7;")))).toBe("| nDepth := 12;<br>W-01<br>nNext := 7; |\n| --- |");
+		// Lines that are ended with Shift+Enter are lines, one of nothing but blanks keeps them, and a tab is one.
+		expect(box("SSL Studio Code", para(`${run("IF")}<w:r><w:br/><w:tab/></w:r>${run("x")}`, styled) + para(run("   ")) + para(run(" ")) + para(run("ENDIF")))).toBe("```\nIF\n\tx\n   \n\nENDIF\n```");
+	});
+
+	test("a callout comes back with the kind it was written with, and with no title that it had not", () => {
+		expect(roundTrip("> [!WARNING]\n> The bank is wet.")).toBe("> [!warning]\n> The bank is wet.");
+		expect(roundTrip("> [!Tip] Warning\n> The bank is wet.")).toBe("> [!tip] Warning\n> The bank is wet.");
+	});
+
+	test("a picture and a comment that somebody has put into code or into the title of a callout in Word stand right behind it", () => {
+		const files = unzip(markdownToDocx({ title: "Method sheet", markdown: "```sql\nSELECT WELL\nFROM WELLS\nORDER BY 1\n```\n\n> [!note] High water\n> Read it *twice*.", headerFooter: false }));
+		const drawing = `<w:r><w:drawing><a:blip r:embed="rIdP"/></w:drawing></w:r>`;
+		const comment = (id: number) => `<w:commentRangeEnd w:id="${id}"/><w:r><w:commentReference w:id="${id}"/></w:r>`;
+		const put = (name: string, ...changes: [string, string][]) => {
+			let data = files.get(name)!;
+			for (const [was, now] of changes) {
+				expect(data.split(was)).toHaveLength(2);
+				data = data.replace(was, () => now);
+			}
+			files.set(name, data);
+		};
+		const line = (text: string) => `${text}</w:t></w:r>`;
+		put(
+			"word/document.xml",
+			// The first line is two now, so what was the second is the third.
+			[line("SELECT WELL"), `${line("SELECT WELL,")}<w:r><w:br/></w:r>${run("  DEPTH")}`],
+			[`${line("FROM WELLS")}</w:p>`, `${line("FROM WELLS")}${comment(0)}</w:p>${para(drawing)}`],
+			[line("ORDER BY 1"), `${line("ORDER BY 1")}<w:r><w:footnoteReference w:id="7"/></w:r>`],
+			[line("High water"), `${line("High water")}${comment(1)}${drawing}`],
+		);
+		put("word/_rels/document.xml.rels", ["</Relationships>", `<Relationship Id="rIdP" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/gauge.png"/></Relationships>`]);
+		files.set("word/media/gauge.png", "a picture");
+		files.set("word/comments.xml", `<w:comments ${W}>${["Also the dry ones?", "How high?"].map((text, id) => `<w:comment w:id="${id}" w:author="Sam">${para(run(text))}</w:comment>`).join("")}</w:comments>`);
+		files.set("word/footnotes.xml", `<w:footnotes ${W}><w:footnote w:id="7">${para(run("By number,"))}${para("")}${para(`<w:r>${"<w:br/>".repeat(3)}</w:r>${run("not by depth.")}`)}${para(`${run("Always")}<w:r>${"<w:br/>".repeat(3)}</w:r>${run("so.")}`)}</w:footnote></w:footnotes>`);
+		const { markdown, images } = parseDocxToMarkdown(zip([...files].map(([name, data]) => ({ name, data }))), "round.docx");
+		expect(images.map(({ name }) => name)).toEqual(["gauge.png"]);
+		expect(markdown.split("\n")).toEqual([
+			...["```sql", "SELECT WELL,", "  DEPTH", "FROM WELLS", "ORDER BY 1", "```", ""],
+			...["Line 3: [^comment-0]", "", "{{DOCX_IMG:gauge.png}}", "", "Line 4: [^7]", ""],
+			...["> [!note] High water", "> [^comment-1] {{DOCX_IMG:gauge.png}}", ">", "> Read it *twice*.", ""],
+			...["[^7]: By number, not by depth. Always so.", "[^comment-0]: [QA Comment — Sam]: Also the dry ones?", "[^comment-1]: [QA Comment — Sam]: How high?"],
+		]);
+	});
+
+	test("a column that is aligned right or centred is so in Word, its head as well", () => {
+		const sides = (markdown: string) => {
+			const body = unzip(markdownToDocx({ title: "Method sheet", markdown, headerFooter: false })).get("word/document.xml")!;
+			return [...body.matchAll(/<w:tc>.*?<\/w:tc>/gs)].map(([cell]) => `${/<w:t(?: [^>]*)?>([^<]*)/.exec(cell)?.[1]}:${[...cell.matchAll(/<w:jc w:val="(\w+)"\/>/g)].map(([, side]) => side)}`);
+		};
+		expect(sides("| Well | Name | Depth | Dug |\n| :--- | --- | ---: | :-: |\n| W-01 | Mill Lane | 12.5 | yes |\n| W-02 | Quarry | 8 | no |")).toEqual(["Well:", "Name:", "Depth:right", "Dug:center", "W-01:", "Mill Lane:", "12.5:right", "yes:center", "W-02:", "Quarry:", "8:right", "no:center"]);
+		// With no bars at the ends of a row, and set in.
+		expect(sides("  Well | Depth\n  --- | -:\n  W-01 | 12.5")).toEqual(["Well:", "Depth:right", "W-01:", "12.5:right"]);
 	});
 
 	// The other half of the rule, which the fix must not weaken: what someone typed in Word is text.

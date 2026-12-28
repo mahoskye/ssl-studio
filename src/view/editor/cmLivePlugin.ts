@@ -40,6 +40,7 @@ import {
 	deduplicatedHeadingAnchorsByLine,
 	headingWikiLinkForDoc,
 	hydrateMathInElement,
+	isSentence,
 	renderKatexHtml,
 	renderKatexSync,
 } from "./markdownHtml";
@@ -322,6 +323,8 @@ export class ImageWidget extends WidgetType {
 		private readonly filePath: string,
 		private readonly readMode: boolean,
 		private readonly inline = false,
+		/** It is the words of a link: pressed, it leads there. */
+		private readonly inLink = false,
 	) {
 		super();
 		this.again = pictureDrawnAgain(spec.src, filePath);
@@ -344,6 +347,7 @@ export class ImageWidget extends WidgetType {
 			other.filePath === this.filePath &&
 			other.readMode === this.readMode &&
 			other.inline === this.inline &&
+			other.inLink === this.inLink &&
 			other.again === this.again
 		);
 	}
@@ -364,7 +368,9 @@ export class ImageWidget extends WidgetType {
 		const img = document.createElement("img");
 		img.alt = this.spec.alt || this.spec.src;
 		img.loading = "lazy";
-		if (this.inline) {
+		if (this.inLink) {
+			img.style.cursor = "pointer";
+		} else if (this.inline) {
 			img.title = isRead ? "Click to view full size" : "Click to view full size · Alt+Click to edit Markdown";
 		}
 		if (this.spec.width) img.style.width = `${this.spec.width}px`;
@@ -517,6 +523,7 @@ export class ImageWidget extends WidgetType {
 
 		(wrap as HTMLElement).addEventListener("mousedown", (e) => {
 			if ((e.target as HTMLElement | null)?.closest(".cm-md-image-tools, .cm-md-image-resize-handle")) return;
+			if (this.inLink && !e.altKey) return;
 			e.preventDefault();
 			if (isRead || (this.inline && !e.altKey)) {
 				if (resolvedUrl) cb?.onOpenImageLightbox({ src: resolvedUrl, alt: this.spec.alt || this.spec.src, filePath: resolvedPath });
@@ -530,8 +537,9 @@ export class ImageWidget extends WidgetType {
 	destroy(dom: HTMLElement) {
 		activeImageResizeCleanup.get(dom)?.();
 	}
+	/** What a mouse does to the picture of a link it does to the link. */
 	ignoreEvent() {
-		return true;
+		return !this.inLink;
 	}
 }
 
@@ -2050,10 +2058,22 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 	const isBlockSkipped = (from: number, to: number) => blockSkipRanges.some(([a, b]) => from < b && to > a);
 	const isSkipped = (from: number, to: number) =>
 		isBlockSkipped(from, to) || inlineSkipRanges.some(([a, b]) => from < b && to > a);
+	// The words of a link are words like any others, but they already lead somewhere: no tag, ticket or formula is made of them.
+	const linkRanges: [number, number][] = [];
+	const isTaken = (from: number, to: number) => isSkipped(from, to) || linkRanges.some(([a, b]) => from < b && to > a);
+	/** Whether a mark is shown as it is written: with the cursor at it, or in the link that it is in, which is written there as a whole. */
+	const asWritten = (from: number, to: number) =>
+		selectionTouches(state, from, to) || linkRanges.some(([a, b]) => a <= from && to <= b && selectionTouches(state, a, b));
+
+	/** What stands in a formula is no Markdown, such as the backslash of `\,` or the stars of `a*b*c`. */
+	const inFormula = (at: number) => {
+		const line = state.doc.lineAt(at);
+		return findInlineMathSpans(line.text).some((span) => line.from + span.from < at && at < line.from + span.to && !isSentence(line.text.slice(span.from, span.to)));
+	};
 
 	const syntaxMark = Decoration.mark({ class: "cm-md-syntax" });
 	const hideOrDim = (from: number, to: number, revealed: boolean) => {
-		if (from >= to) return;
+		if (from >= to || inFormula(from)) return;
 		if (revealed) {
 			decos.push(syntaxMark.range(from, to));
 			return;
@@ -2187,7 +2207,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 
 				if (node.name === "InlineCode") {
 					inlineSkipRanges.push([node.from, node.to]);
-					const revealed = selectionTouches(state, node.from, node.to);
+					const revealed = asWritten(node.from, node.to);
 					const marks: [number, number][] = [];
 					for (let child = node.node.firstChild; child; child = child.nextSibling) {
 						if (child.name === "CodeMark") marks.push([child.from, child.to]);
@@ -2207,7 +2227,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 				// as text, where `\|` beside the cell's own pipes has to be seen for what it is.
 				if (node.name === "Escape") {
 					for (let up = node.node.parent; up; up = up.parent) if (up.name === "Table") return false;
-					if (!isSkipped(node.from, node.to)) hideOrDim(node.from, node.from + 1, selectionTouches(state, node.from, node.to));
+					if (!isSkipped(node.from, node.to)) hideOrDim(node.from, node.from + 1, asWritten(node.from, node.to));
 					return false;
 				}
 
@@ -2250,7 +2270,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 
 				// **Strong**
 				if (node.name === "StrongEmphasis") {
-					const revealed = selectionTouches(state, node.from, node.to);
+					const revealed = asWritten(node.from, node.to);
 					const marks: [number, number][] = [];
 					for (let child = node.node.firstChild; child; child = child.nextSibling) {
 						if (child.name === "EmphasisMark") marks.push([child.from, child.to]);
@@ -2264,7 +2284,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 
 				// *Italic*
 				if (node.name === "Emphasis") {
-					const revealed = selectionTouches(state, node.from, node.to);
+					const revealed = asWritten(node.from, node.to);
 					const marks: [number, number][] = [];
 					for (let child = node.node.firstChild; child; child = child.nextSibling) {
 						if (child.name === "EmphasisMark") marks.push([child.from, child.to]);
@@ -2278,7 +2298,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 
 				// ~~Strikethrough~~
 				if (node.name === "Strikethrough") {
-					const revealed = selectionTouches(state, node.from, node.to);
+					const revealed = asWritten(node.from, node.to);
 					const marks: [number, number][] = [];
 					for (let child = node.node.firstChild; child; child = child.nextSibling) {
 						if (child.name === "StrikethroughMark") marks.push([child.from, child.to]);
@@ -2301,7 +2321,8 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 					const openBracket = marks.find((m) => m.text === "[");
 					const closeBracket = marks.find((m) => m.text === "]");
 					if (!openBracket || !closeBracket || !urlNode) return;
-					inlineSkipRanges.push([node.from, node.to]);
+					inlineSkipRanges.push([node.from, openBracket.to], [closeBracket.from, node.to]);
+					linkRanges.push([node.from, node.to]);
 					const href = hrefWritten(state.sliceDoc(urlNode.from, urlNode.to));
 					const file = linkFile(href);
 					const isBroken = Boolean(file) && brokenFiles.has(file);
@@ -2321,6 +2342,8 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 					if (labelFrom < labelTo) {
 						decos.push(
 							Decoration.mark({
+								// Around a picture too that is all of its words.
+								inclusive: true,
 								class: isBroken ? "cm-md-link-broken" : "cm-md-link",
 								attributes: {
 									"data-md-href": href,
@@ -2332,7 +2355,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 					}
 					hideOrDim(openBracket.from, openBracket.to, revealed);
 					hideOrDim(closeBracket.from, node.to, revealed);
-					return false;
+					return;
 				}
 			},
 		});
@@ -2434,10 +2457,10 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 					if (parsed.kind === "wiki" && !IMAGE_FILE_RE.test(parsed.src)) continue;
 					lineSkips.push([mFrom, mTo]);
 					const cleanSpec: ParsedImageSpec = parsed.kind === "md" ? { ...parsed, src: hrefWritten(parsed.src) } : parsed;
-					if (!selectionTouches(state, mFrom, mTo) && guard.canAdd(mFrom, mTo)) {
+					if (!asWritten(mFrom, mTo) && guard.canAdd(mFrom, mTo)) {
 						decos.push(
 							Decoration.replace({
-								widget: new ImageWidget(cleanSpec, mTo - mFrom, filePath, state.facet(readOnlyModeFacet), true),
+								widget: new ImageWidget(cleanSpec, mTo - mFrom, filePath, state.facet(readOnlyModeFacet), true, isTaken(mFrom, mTo)),
 							}).range(mFrom, mTo),
 						);
 					}
@@ -2450,7 +2473,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 				for (const span of findInlineMathSpans(text)) {
 					const mFrom = line.from + span.from;
 					const mTo = line.from + span.to;
-					if (isSkipped(mFrom, mTo) || lineSkips.some(([a, b]) => mFrom < b && mTo > a)) continue;
+					if (isTaken(mFrom, mTo) || lineSkips.some(([a, b]) => mFrom < b && mTo > a)) continue;
 					lineSkips.push([mFrom, mTo]);
 					if (!selectionTouches(state, mFrom, mTo) && guard.canAdd(mFrom, mTo)) {
 						decos.push(
@@ -2468,7 +2491,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 					const mFrom = line.from + m.index;
 					const mTo = mFrom + m[0].length;
 					if (isSkipped(mFrom, mTo)) continue;
-					const revealed = selectionTouches(state, mFrom, mTo);
+					const revealed = asWritten(mFrom, mTo);
 					decos.push(Decoration.mark({ class: "cm-md-highlight" }).range(mFrom + 2, mTo - 2));
 					hideOrDim(mFrom, mFrom + 2, revealed);
 					hideOrDim(mTo - 2, mTo, revealed);
@@ -2569,7 +2592,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 					if (isLikelyHexColorTag(tag.slice(1))) continue;
 					const tFrom = line.from + m.index + leadLen;
 					const tTo = tFrom + tag.length;
-					if (isSkipped(tFrom, tTo) || lineSkips.some(([a, b]) => tFrom < b && tTo > a)) continue;
+					if (isTaken(tFrom, tTo) || lineSkips.some(([a, b]) => tFrom < b && tTo > a)) continue;
 					lineSkips.push([tFrom, tTo]);
 					decos.push(
 						Decoration.mark({
@@ -2585,7 +2608,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 				for (const hit of matchTickets(text)) {
 					const kFrom = line.from + hit.from;
 					const kTo = line.from + hit.to;
-					if (isSkipped(kFrom, kTo) || lineSkips.some(([a, b]) => kFrom < b && kTo > a)) continue;
+					if (isTaken(kFrom, kTo) || lineSkips.some(([a, b]) => kFrom < b && kTo > a)) continue;
 					const info = ticketMap.get(hit.key);
 					if (!info) continue;
 					decos.push(

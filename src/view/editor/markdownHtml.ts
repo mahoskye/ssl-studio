@@ -27,6 +27,43 @@ const taskBox = (checked: boolean) => `<span class="task-box${checked ? " checke
 /** The renderer of text that is only looked at (a reply, a comparison): the one every other view uses, but for the box of a task. */
 export const drawnMarkdown = new Marked({ renderer: { checkbox: ({ checked }) => taskBox(Boolean(checked)) } });
 
+/** With code, a link or a tag between the two dollars it is a stretch of a sentence, and no formula. */
+export const isSentence = (between: string) => /`|\]\(|<\/?[a-z][^<>]*>/i.test(between);
+
+/**
+ * The renderer of a document's own text. A formula goes through it as it is written, for `renderMath` to find it in the
+ * page: Markdown read it as its own, and made one row of the `\\\\` of a matrix and a comma of `\\,`.
+ */
+export const documentMarkdown = new Marked({
+	extensions: [
+		{
+			name: "formulaBlock",
+			level: "block",
+			// As far as the paragraph goes that a formula may stand right under.
+			start: (src) => src.split("\n\n", 1)[0]!.search(/\n {0,3}\$\$[ \t]*(?:\n|$)/) + 1 || undefined,
+			tokenizer(src) {
+				const raw = /^ {0,3}\$\$[ \t]*\n(?:[^\n]*\n)*? {0,3}\$\$[ \t]*(?:\n|$)/.exec(src)?.[0];
+				return raw && /[^\s$]/.test(raw) ? { type: "formulaBlock", raw, text: raw.trim() } : undefined;
+			},
+			renderer: ({ text }) => `<div>${escHtmlText(text)}</div>\n`,
+		},
+		{
+			name: "formula",
+			level: "inline",
+			start: (src) => src.indexOf("$"),
+			tokenizer(src, tokens) {
+				if (src[0] !== "$") return;
+				const before = /\d$/.exec(tokens.at(-1)?.raw ?? "")?.[0] ?? "";
+				const span = findInlineMathSpans(before + src)[0];
+				if (span?.from !== before.length) return;
+				const raw = src.slice(0, span.to - span.from);
+				return isSentence(raw) ? undefined : { type: "formula", raw, text: raw };
+			},
+			renderer: ({ text }) => escHtmlText(text),
+		},
+	],
+});
+
 type KatexModule = typeof import("katex").default;
 
 let katexMod: KatexModule | null = null;
