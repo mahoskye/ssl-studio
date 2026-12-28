@@ -344,7 +344,7 @@ export const focusEditor = () => focusRequest.fire("editor");
 /** Shows a group's scripts as text or as blocks. The keyboard goes along: what is pressed next is for what is seen. */
 export function setEditorMode(group: number, mode: "text" | "blocks") {
 	const path = snapshot(state).groups[group]?.active;
-	if (path) viewChosen(path);
+	if (path) viewChosen(path, group);
 	setState((s) => {
 		const g = s.groups[group];
 		if (g) g.mode = mode;
@@ -538,6 +538,10 @@ function tellHolding() {
 			holding = true;
 		}
 		if (holding) break;
+	}
+	if (turnsLater && ![...pendingEdits.values()].some((typed) => typed?.())) {
+		turnsLater = false;
+		queueMicrotask(() => setConflictedPaths(inConflict));
 	}
 	if (holding === holdingTold) return;
 	holdingTold = holding;
@@ -2331,11 +2335,11 @@ export const displayName = (path: string) => (isUntitled(path) ? path.slice("unt
 
 /** Plan view mode by file type per group (Source | Text | Chart). Defaults to Chart. */
 export function planMode(path: string, group?: number): PlanViewMode {
-	return shownAsText(path) ? "source" : groupPlanMode(group ?? state.activeGroup);
+	return shownAsText(path, group) ? "source" : groupPlanMode(group ?? state.activeGroup);
 }
 
 export function setPlanMode(path: string, mode: PlanViewMode, group?: number) {
-	viewChosen(path);
+	viewChosen(path, group);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
 		// The view set here is the one that plans open in from then on. The other half of a split, which may never have been
@@ -2350,21 +2354,49 @@ export function setPlanMode(path: string, mode: PlanViewMode, group?: number) {
 }
 
 /**
- * Files in conflict, as git last said. They open as text whatever the group shows others as: git's marks for the two
- * sides are lines, which a table took for rows and Live view for a quote. One the user turns to another view stays there.
+ * Files in conflict. They open as text whatever a half shows others as: git's marks for the two sides are lines, which a
+ * table took for rows and Live view for a quote. With each the halves in which the user turned it to another view: there
+ * it stays so.
  */
-const [conflicted, setConflicted] = createSignal<ReadonlyMap<string, "text" | "chosen">>(new Map());
-/** Says which files are in conflict now. One that no longer is has the view of its group again, where it was read as text. */
+const [conflicted, setConflicted] = createSignal<ReadonlyMap<string, ReadonlySet<number>>>(new Map());
+/** The files in conflict as git last said. One that is not saved yet leaves the list above later than this one. */
+let inConflict: readonly string[] = [];
+/** A file was to turn to its text while a box in its view held words that its document would not take. */
+let turnsLater = false;
+/** Whether the open text of a file is not settled, or not saved: git goes by the file alone. */
+const unsettled = (path: string) => untrack(() => Boolean(state.dirty[path])) || hasConflictMarks(documents.get(path)?.model.getValue() ?? "");
+/**
+ * Says which files are in conflict now. One that no longer is has the view of its half again, where it was read as text,
+ * once nothing of it is unsaved: whoever types on after a save would type into a table.
+ */
 export function setConflictedPaths(paths: readonly string[]) {
+	inConflict = paths;
 	const before = untrack(conflicted);
-	const turned = placesShown().filter(({ path, group }) => before.get(path) === "text" && !paths.includes(path) && untrack(() => !ownViewIsText(path, group)));
+	const left = [...before.keys()].filter((path) => !paths.includes(path) && unsettled(path));
+	const turnsBetween = (from: ReadonlyMap<string, ReadonlySet<number>>, to: ReadonlyMap<string, ReadonlySet<number>>) =>
+		untrack(() => state.groups.flatMap(({ active: path }, group) => (path && asTextBy(from, path, group) !== asTextBy(to, path, group) && !ownViewIsText(path, group) ? [{ path, group }] : [])));
+	let now = new Map([...paths, ...left].map((path) => [path, before.get(path) ?? new Set<number>()] as const));
+	const entering = turnsBetween(before, now).filter(({ path }) => !before.has(path));
+	turnsLater = false;
+	if (entering.length) {
+		// The view goes, and a box that is open in it.
+		commitPendingEdits();
+		if ([...pendingEdits.values()].some((typed) => typed?.())) {
+			turnsLater = true;
+			now = new Map([...now].filter(([path]) => !entering.some((each) => each.path === path)));
+		}
+	}
+	const turned = turnsBetween(before, now);
 	const root = workspaceKey(snapshot(state).workspace);
-	for (const { path, group, place } of turned) if (root) placesOf(root).set(inHalf(path, group), place);
-	// The text goes out of sight with the keyboard in it, and what is typed next would go nowhere.
-	const typing = turned.some(({ path }) => path === untrack(activePath)) && Boolean(document.activeElement?.closest?.(".monaco-editor"));
-	setConflicted((prev) => (paths.length === prev.size && paths.every((path) => prev.has(path)) ? prev : new Map(paths.map((path) => [path, prev.get(path) ?? "text"] as const))));
+	if (root) for (const { path, group, place } of placesShown()) if (before.has(path) && turned.some((each) => each.path === path && each.group === group)) placesOf(root).set(inHalf(path, group), place);
+	// The view goes out of sight with the keyboard in it, and what is typed next would go nowhere.
+	const typing = turned.some(({ group }) => group === untrack(() => state.activeGroup)) && Boolean(document.activeElement?.closest?.(".editor-sheet"));
+	setConflicted((prev) => (now.size === prev.size && [...now].every(([path, chosen]) => prev.get(path) === chosen) ? prev : now));
 	if (typing) queueMicrotask(focusEditor);
 }
+/** The files that are in conflict, or wait to be saved before they have their view back, each with whether it is unsaved. */
+export const conflictsUnsaved = () => [...conflicted().keys()].map((path) => `${path}\t${Boolean(state.dirty[path])}`).join("\n");
+const asTextBy = (map: ReadonlyMap<string, ReadonlySet<number>>, path: string, group: number) => map.has(path) && !map.get(path)!.has(group);
 /** Whether the group shows a file as its text without a conflict too. */
 const ownViewIsText = (path: string, group: number) => {
 	const kind = shownAs(path);
@@ -2376,23 +2408,24 @@ const groupPlanMode = (group: number) => resolvePlanMode(state.groups[group]?.pl
 const inBlocks = (path: string, group: number) => state.groups[group]?.mode === "blocks" && documents.get(path)?.model.getLanguageId() === "ssl";
 const groupMarkdownMode = (group: number) => resolveMarkdownMode(state.groups[group]?.mdMode, state.mdViewMode, state.settings.livePreview);
 const groupTableText = (group: number) => resolveTableTextMode(state.groups[group]?.tableText, state.tableTextDefault);
-/** Whether a file is shown as its text because it is in conflict, whatever its half shows others as. */
-export const shownAsText = (path: string) => conflicted().get(path) === "text";
-const viewChosen = (path: string) => {
-	if (untrack(conflicted).has(path)) setConflicted((prev) => new Map(prev).set(path, "chosen"));
+/** Whether a half shows a file as its text because it is in conflict, whatever it shows others as. */
+export const shownAsText = (path: string, group = state.activeGroup) => asTextBy(conflicted(), path, group);
+const viewChosen = (path: string, group = untrack(() => state.activeGroup)) => {
+	const chosen = untrack(conflicted).get(path);
+	if (chosen && !chosen.has(group)) setConflicted((prev) => new Map(prev).set(path, new Set([...chosen, group])));
 };
 
 /** Whether a half shows a script as blocks or as its text. */
 export function editorMode(path: string | null | undefined, group: number): "text" | "blocks" {
-	return path && shownAsText(path) ? "text" : (state.groups[group]?.mode ?? "text");
+	return path && shownAsText(path, group) ? "text" : (state.groups[group]?.mode ?? "text");
 }
 
 /** Obsidian-style Markdown mode by file type per group (Source | Live | Read). Allows Live + Read split side-by-side while keeping mode across documents. */
 export function markdownMode(path: string, group?: number): MarkdownViewMode {
-	return shownAsText(path) ? "source" : groupMarkdownMode(group ?? state.activeGroup);
+	return shownAsText(path, group) ? "source" : groupMarkdownMode(group ?? state.activeGroup);
 }
 export function setMarkdownMode(path: string, mode: MarkdownViewMode, group?: number) {
-	viewChosen(path);
+	viewChosen(path, group);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
 		// As with plans: Ctrl+E in one half of a split turned both.
@@ -2422,11 +2455,11 @@ export function syncLivePreviewMode(enabled: boolean) {
 
 /** Table/CSV view mode by file type per group (`true` = plain text, `false` = interactive table). */
 export function tableTextMode(path: string, group?: number): boolean {
-	return shownAsText(path) || groupTableText(group ?? state.activeGroup);
+	return shownAsText(path, group) || groupTableText(group ?? state.activeGroup);
 }
 
 export function setTableTextMode(path: string, text: boolean, group?: number) {
-	viewChosen(path);
+	viewChosen(path, group);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
 		for (const each of s.groups) each.tableText ??= resolveTableTextMode(undefined, s.tableTextDefault);

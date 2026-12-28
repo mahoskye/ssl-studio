@@ -14,7 +14,7 @@ import { backend, inApp, on } from "./backend";
 import { choose, quickPick } from "./dialogs";
 import { currentReviewSync, followComparison, openReview, partStep, type Compared } from "./editor/Review";
 import { languageFor } from "./editor/languages";
-import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, log, mention, notify, onWorkspaceFullReset, openFile, revert, save, setConflictedPaths, setState, state, workspaceKey } from "./state";
+import { activePath, canonical, changingOnDisk, conflictsUnsaved, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, log, mention, notify, onWorkspaceFullReset, openFile, revert, save, setConflictedPaths, setState, state, workspaceKey } from "./state";
 
 /** True when OS trash is available (desktop app host; browser host cannot move files to trash). */
 export const canTrashInHost = (): boolean => inApp || snapshot(state).info?.host === "app";
@@ -249,6 +249,9 @@ export function useGit() {
 		},
 		{ defer: true },
 	);
+	// What was typed into a file in conflict is saved or given up: it may have its view back. Not at once, as somebody who
+	// saves in the middle of a line types on.
+	createEffect(conflictsUnsaved, () => refreshGitSoon(), { defer: true });
 	// A save, a new file, a rename, a change on disk: each moves the tree's version.
 	createEffect(
 		() => state.treeVersion,

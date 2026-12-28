@@ -34,6 +34,9 @@ export const paletteOpensHere = (): boolean => {
  */
 export const paletteWaits = (open: boolean, view: PanelId): boolean => open && view === "git";
 
+/** Whether somebody turned a panel away: its side was open with it, and is not now. To go from another panel to a third says nothing of it. */
+export const panelTurnedAway = (id: PanelId, before: readonly [open: boolean, view: PanelId] | undefined, now: readonly [open: boolean, view: PanelId]): boolean => Boolean(before?.[0] && before[1] === id) && !(now[0] && now[1] === id);
+
 export type Side = "left" | "right";
 export const PANELS: { id: PanelId; icon: string; title: string; home: Side; when?: () => boolean; needs?: string }[] = [
 	// Every icon is a named Codicon from ICON (checked against Monaco's codiconsLibrary.js).

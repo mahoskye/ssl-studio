@@ -1317,6 +1317,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 		listening.dispose();
 
 		// Turned to Live by hand it stays so, through whatever git says next. A merge given up and made again shows the text.
+		model.setValue("ours\n");
 		setConflictedPaths(["/ws/words.md"]);
 		flush();
 		expect(markdownMode("/ws/words.md")).toBe("source");
@@ -1392,7 +1393,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 					expect(views()).toEqual(["source", true]);
 
 					// The last mark is gone and the file is saved. The keyboard was in the text, and goes along.
-					(document as any).activeElement = { closest: (what: string) => what === ".monaco-editor" };
+					(document as any).activeElement = { closest: (what: string) => what === ".editor-sheet" };
 					answers([conflict("/gauges/readings.md", true), conflict("/gauges/stations.csv")]);
 					await refreshGit();
 					expect(views()).toEqual(["live", true]);
@@ -1410,7 +1411,8 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 					expect(views()).toEqual(["source", false]);
 					expect(takePlaceInHalf("/gauges/readings.md", 0)).toBeUndefined();
 					await Bun.sleep(1);
-					expect(asked).toBe(1);
+					// Once more for the text it was turned to when the conflict came back, and not since.
+					expect(asked).toBe(2);
 
 					// A flow chart and a script shown as blocks are read as text in a conflict too. Git's marks make neither.
 					const others = () => (flush(), [planMode("/gauges/alarm.plan.json", 0), editorMode("/gauges/Levels.ssl", 0), editorMode("/gauges/Rain.ssl", 0)]);

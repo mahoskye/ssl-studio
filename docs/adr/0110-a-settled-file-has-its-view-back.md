@@ -23,12 +23,17 @@ view while it is open."
 - **A file in conflict is shown as text for as long as it has something to
   settle:** documents, tables, flow charts, and scripts shown as blocks.
 - **Settled and saved, it has the view back** that its half of the window shows
-  such files in, with the cursor and the lines in sight where they were.
-- **A view chosen by hand meanwhile stays.**
+  such files in, with the cursor and the lines in sight where they were. While
+  something of it is unsaved again, or its open text still has marks, it stays
+  text: whoever types on after a save would type into a table.
+- **A view chosen by hand meanwhile stays,** in the half it was chosen in.
+- **A box that is open in the view hands its words over first.** Where the
+  document does not take them, the view stays until the box is shut.
 - **Where git cannot answer for a moment, nothing turns.** A lock file is no
   word on a conflict.
 
 ## Consequences
 
 - A second conflict in the same file shows it as text once more.
-- The keyboard goes along if it was in that text, and stays where it is if not.
+- The keyboard goes along, to the text and back, if it was in that file, and
+  stays where it is if not.

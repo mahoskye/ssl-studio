@@ -38,7 +38,7 @@ function isPlanChartActiveIn(src: typeof state): boolean {
 	if (src.centerView !== "editors") return false;
 	const group = src.groups[src.activeGroup];
 	const path = group?.active ?? null;
-	if (!path || !isPlanPath(path) || shownAsText(path)) return false;
+	if (!path || !isPlanPath(path) || shownAsText(path, src.activeGroup)) return false;
 	if (resolvePlanMode(group?.planMode, src.planViewMode) === "source") return false;
 	const doc = documents.get(path);
 	return Boolean(doc && !doc.binary);
@@ -48,7 +48,7 @@ function isBlocksActiveIn(src: typeof state): boolean {
 	if (src.centerView !== "editors") return false;
 	const group = src.groups[src.activeGroup];
 	const path = group?.active ?? null;
-	if (!path || group?.mode !== "blocks" || shownAsText(path)) return false;
+	if (!path || group?.mode !== "blocks" || shownAsText(path, src.activeGroup)) return false;
 	const doc = documents.get(path);
 	return Boolean(doc && !doc.binary && doc.model.getLanguageId() === "ssl");
 }
@@ -57,7 +57,10 @@ function isBlocksActiveIn(src: typeof state): boolean {
 function viewKeyFrom(src: typeof state): string {
 	// The graph and what it is narrowed to are one place: Back came to the graph as it was last, and not as it was left.
 	const focused = src.centerView === "graph" ? graphFocusId() : null;
-	const center = isBlocksActiveIn(src) ? "editors@blocks" : `${src.centerView}${focused ? `#${encodeURIComponent(focused)}` : ""}`;
+	const { mode, active } = src.groups[src.activeGroup] ?? {};
+	// A script that is text for as long as it is in conflict says nothing of how its half shows others.
+	const forNow = src.centerView === "editors" && mode === "blocks" && active && shownAsText(active, src.activeGroup);
+	const center = isBlocksActiveIn(src) ? "editors@blocks" : forNow ? "editors@any" : `${src.centerView}${focused ? `#${encodeURIComponent(focused)}` : ""}`;
 	const rightId = narrowPanels()
 		? (src.settings.layout.left && narrowHosted() ? narrowHosted()! : "")
 		: (src.settings.layout.right ? src.rightView : "");
@@ -101,7 +104,7 @@ export function parseViewKey(view?: string): {
 	) {
 		return null;
 	}
-	const editorMode: "blocks" | "text" | null = centerRaw === "editors" ? (modeRaw === "blocks" ? "blocks" : "text") : null;
+	const editorMode: "blocks" | "text" | null = centerRaw === "editors" && modeRaw !== "any" ? (modeRaw === "blocks" ? "blocks" : "text") : null;
 	const [rightIdRaw, tabRaw] = rightRaw.split(":");
 	const rightId = (rightIdRaw || "") as PanelId | "";
 	const planTab = tabRaw === "design" || tabRaw === "assistant" ? tabRaw : null;
