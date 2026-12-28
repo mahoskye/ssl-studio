@@ -184,6 +184,7 @@ Append-only chronological log of changes from the initial brownfield specificati
 | `2026-12-27` | Calls to nothing | "Here it is X" | "There is a X here": a cover for a vendor's script looks the same. |
 | `2026-12-27` | Difference in front | File behind it | Problems takes the file that is seen for the current one (`REQ-09`). |
 | `2026-12-27` | A column not there | No problems | A column that its described table does not have is a warning (ADR 0114, `REQ-08`). |
+| `2026-12-27` | “Focus on Problems” | Only showed it | The list has the keyboard; so do Output and the Debug Console. Asked for within, the panel goes. |
 
 ## 6. Verification & Traceability
 

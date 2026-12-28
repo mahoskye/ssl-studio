@@ -275,6 +275,22 @@ const showBottom = (view: "problems" | "output" | "terminal" | "debug", opts?: {
 		void import("./panels/Terminal").then((t) => queueMicrotask(() => t.focusActiveTerminal()));
 	}
 };
+/** What has the keyboard in a panel below: the row chosen in the list, the log, the line that is evaluated. */
+const BELOW = { problems: ['[data-rows] [data-row][tabindex="0"]', "[data-rows] [data-row]", "[data-rows]"], output: [".output"], debug: [".debug-repl-input", '[role="tab"][aria-selected="true"]'] } as const;
+/** Asked for by a command, a panel below has the keyboard; asked for from within it, it goes. Both as in VS Code. */
+const goToBelow = (view: keyof typeof BELOW) => {
+	const cur = snapshot(state);
+	if (cur.workspace && cur.settings.layout.bottom && cur.bottomView === view && document.activeElement?.closest?.("section.bottom")) {
+		setState((s) => { s.settings.layout.bottom = false; });
+		return queueMicrotask(() => focusEditor());
+	}
+	showBottom(view);
+	// Once it is drawn.
+	if (cur.workspace) setTimeout(() => {
+		const panel = document.querySelector("section.bottom > :last-child");
+		BELOW[view].map((part) => panel?.querySelector<HTMLElement>(part)).find(Boolean)?.focus();
+	}, 0);
+};
 /** A shell that starts in a folder, from the Explorer's menu. */
 export async function openTerminalIn(folder: string) {
 	const t = await import("./panels/Terminal");
@@ -838,9 +854,9 @@ export const commands: Command[] = [
 	{ id: "history", label: "View: Show History", detail: "Local snapshots on save and Git commit history", names: ["Explorer: Focus on Timeline View"], run: () => showWorkspacePanel("history") },
 	{ id: "health", label: "View: Show Health", detail: "The script against the house style, calls to what is missing, broken links", run: () => showWorkspacePanel("health") },
 	{ id: "agent", label: "View: Show Agent", names: ["Chat: Open Chat"], run: () => showWorkspacePanel("agent") },
-	{ id: "problems", label: "View: Show Problems", names: ["View: Toggle Problems", "Problems: Focus on Problems View"], run: () => showBottom("problems") },
-	{ id: "output", label: "View: Show Output", names: ["View: Toggle Output", "Output: Focus on Output View"], run: () => showBottom("output") },
-	{ id: "debug-console", label: "View: Show Debug Console", detail: "REPL, Data Source Result Grid, SQL Trace and DB Diff", names: ["Debug: Focus on Debug Console View"], run: () => showBottom("debug") },
+	{ id: "problems", label: "View: Show Problems", names: ["View: Toggle Problems", "Problems: Focus on Problems View"], run: () => goToBelow("problems") },
+	{ id: "output", label: "View: Show Output", names: ["View: Toggle Output", "Output: Focus on Output View"], run: () => goToBelow("output") },
+	{ id: "debug-console", label: "View: Show Debug Console", detail: "REPL, Data Source Result Grid, SQL Trace and DB Diff", names: ["Debug: Focus on Debug Console View"], run: () => goToBelow("debug") },
 	{ id: "debug-run", label: "Debug: Run / Debug current file", detail: "Run the active SSL script, Data Source (.ds), or SQL file", names: ["Debug: Start Debugging", "Debug: Start Without Debugging"], run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		void Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {

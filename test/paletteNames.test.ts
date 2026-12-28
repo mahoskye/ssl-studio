@@ -2,12 +2,12 @@
 // called and whatever was used before it.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createRoot, flush } from "solid-js";
-import { connectTestRpc, disconnectTestRpc } from "./viewWithFakeServer";
+import { connectTestRpc, disconnectTestRpc, setState, state } from "./viewWithFakeServer";
 import type { Command } from "../src/view/commands";
 import { filterCommands, orderCommands } from "../src/view/quickRank";
 import { EDITOR_COMMANDS } from "../src/shared/editorKeymap";
 
-const { commands } = await import("../src/view/commands");
+const { commands, runCommand } = await import("../src/view/commands");
 const { createPickerState } = await import("../src/view/QuickPick");
 
 beforeAll(() => connectTestRpc());
@@ -218,6 +218,42 @@ test("the row says which other name was found, and only when its own name does n
 		expect(firstFor("save all files")).toEqual({ label: "File: Save All", note: "File: Save All Files" });
 	} finally {
 		dispose();
+	}
+});
+
+test("a panel below that is asked for has the keyboard, and goes when it is asked for from within", async () => {
+	const doc = document as any;
+	const before = [doc.querySelector, Object.getOwnPropertyDescriptor(doc, "activeElement")] as const;
+	let has = "the text";
+	const part = (name: string) => ({ focus: () => void (has = name), closest: (place: string) => place === "section.bottom" });
+	const parts: Record<string, any> = { problems: { '[data-rows] [data-row][tabindex="0"]': part("the chosen problem"), "[data-rows]": part("the list") }, output: { ".output": part("the log") }, debug: { '[role="tab"][aria-selected="true"]': part("the grid's tab") } };
+	doc.querySelector = (what: string) => (what === "section.bottom > :last-child" ? { querySelector: (each: string) => parts[state.bottomView]?.[each] ?? null } : null);
+	Object.defineProperty(doc, "activeElement", { configurable: true, get: () => ({ closest: (place: string) => (has !== "the text" && place === "section.bottom" ? {} : null) }) });
+	const asked = async (id: string) => {
+		runCommand(id);
+		await Bun.sleep(1);
+		flush();
+		return [state.settings.layout.bottom && state.bottomView, has];
+	};
+	setState((s) => {
+		s.workspace = { root: "/lab", folders: [{ path: "/lab", name: "lab" }] } as any;
+		s.settings.layout.bottom = false;
+	});
+	flush();
+	try {
+		expect(await asked("problems")).toEqual(["problems", "the chosen problem"]);
+		expect(await asked("output")).toEqual(["output", "the log"]);
+		expect(await asked("debug-console")).toEqual(["debug", "the grid's tab"]);
+		expect((await asked("debug-console"))[0]).toBe(false);
+		has = "the text";
+		// In sight, but typed in elsewhere: it is gone to, not put away.
+		await asked("problems");
+		has = "the text";
+		expect(await asked("problems")).toEqual(["problems", "the chosen problem"]);
+	} finally {
+		doc.querySelector = before[0];
+		if (before[1]) Object.defineProperty(doc, "activeElement", before[1]);
+		else delete doc.activeElement;
 	}
 });
 

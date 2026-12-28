@@ -13292,6 +13292,28 @@ export const breaks: readonly Break[] = [
 		test: "test/plan.test.ts",
 		name: "a new step has a number that no code and no test of a step that is gone still goes by",
 	},
+	{
+		task: "find",
+		what: "The list of problems is shown, and the keyboard stays in the text",
+		spec: "health-problems-and-output",
+		id: "REQ-08",
+		file: "src/view/commands.ts",
+		find: "BELOW[view].map((part) => panel?.querySelector<HTMLElement>(part)).find(Boolean)?.focus();",
+		replace: "",
+		test: "test/paletteNames.test.ts",
+		name: "a panel below that is asked for has the keyboard, and goes when it is asked for from within",
+	},
+	{
+		task: "find",
+		what: "The list of problems, asked for from within, stays",
+		spec: "health-problems-and-output",
+		id: "REQ-08",
+		file: "src/view/commands.ts",
+		find: "cur.bottomView === view && document.activeElement?.closest?.(\"section.bottom\")) {",
+		replace: "cur.bottomView === view && false) {",
+		test: "test/paletteNames.test.ts",
+		name: "a panel below that is asked for has the keyboard, and goes when it is asked for from within",
+	},
 ];
 
 /** A file's text with the break in it. */

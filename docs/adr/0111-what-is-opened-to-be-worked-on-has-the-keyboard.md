@@ -26,6 +26,9 @@ has the keyboard."
   application opens by itself.
 - **A button that turns a file to another view gives the keyboard to that
   view.**
+- **So does a panel below that is asked for by a command or a key:** the list of
+  problems, Output, the Debug Console. Asked for from within, it goes, as the
+  terminal does and as in VS Code.
 
 ## Consequences
 
