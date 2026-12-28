@@ -382,6 +382,7 @@ and crash recovery.
 | `2026-12-27` | Changed on disk | Card until closed | The notice goes in time, as others do; the tab and the line over the text say it (`REQ-16`). |
 | `2026-12-27` | Place of a notice | Over the Stop button | Notices stand beside the panel at the right, and never lie over it (`REQ-16`). |
 | `2026-12-27` | Save, nothing typed | Asked which to keep | Changed on the disk only, the file is read anew and nothing is asked (`REQ-16`). |
+| `2026-12-28` | Names of tabs | Silent in Settings | They say "unsaved changes" as long as the dot is there, whatever is in front (`REQ-12`). |
 
 ---
 

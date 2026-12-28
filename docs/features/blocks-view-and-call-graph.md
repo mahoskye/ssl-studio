@@ -164,6 +164,13 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Words with no place | Gone with the box | A notice says so, with the words and “Copy it”. |
 | `2026-12-27` | Undo in Blocks | To an earlier card | Undoing an edit chooses the card it was made on, not one that was moved before. |
 | `2026-12-27` | Open box | Shut by a change | A file that changes on the disk is read once the box somebody types in is left (`REQ-05`). |
+| `2026-12-28` | New procedure | In another's middle | It stands behind the whole procedure or main code, an empty line apart (`REQ-07`). |
+| `2026-12-28` | Folded region | Any place opened it | It opens when a new procedure goes into it, and stays folded otherwise (`REQ-07`). |
+| `2026-12-28` | End of a file | Line end was lost | What is added, moved or deleted there leaves the end as it was (`REQ-07`). |
+| `2026-12-28` | Keys after an undo | Went by old lines | They wait until the blocks are read again, and then go in their order (`REQ-08`). |
+| `2026-12-28` | Deletion question | Line numbers only | It has the first words of what is deleted (`REQ-06`). |
+| `2026-12-28` | Impact report | File names alone | Each file has its path in the project; the heading is `Impact of <procedure>` (`CTR-10`). |
+| `2026-12-28` | Impact, long path | Its end only | A path too long for the table keeps its first folder and as much of its end as fits (`CTR-10`). |
 
 ## 6. Verification & Traceability
 
