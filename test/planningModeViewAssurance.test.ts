@@ -1754,14 +1754,14 @@ describe("Planning Mode — Bridge, Runtime Automation, Hygiene & Source Contrac
 				document: { name: "intake.md", text: md, selection: validMmd, cursorLine: 3 },
 				clipboard: validMmd,
 			},
-			(src) => /flowchart\s+(TD|LR)/i.test(src),
+			(src) => /flowchart\s+(TD|LR)/i.exec(src)?.[0] ?? null,
 		);
 		expect(rows.some((r) => r.value.from === "text")).toBe(true);
 		expect(rows.some((r) => r.value.from === "clipboard")).toBe(true);
 		expect(rows.some((r) => r.value.from === "file")).toBe(true);
 
 		// Clipboard refused & empty Markdown document rows
-		const refusedRows = flowchartSourceRows({ document: { name: "empty.md", text: "# No chart", selection: "", cursorLine: 1 }, clipboard: null }, () => false);
+		const refusedRows = flowchartSourceRows({ document: { name: "empty.md", text: "# No chart", selection: "", cursorLine: 1 }, clipboard: null }, () => null);
 		expect(refusedRows.some((r) => r.value.from === "nothing")).toBe(true);
 		expect(refusedRows.some((r) => r.value.from === "clipboard" && /not allowed/i.test(r.description ?? ""))).toBe(true);
 

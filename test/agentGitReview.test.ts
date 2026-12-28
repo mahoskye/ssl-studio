@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { diffInlineWords, diffMarkdownBlocks, draftCommitMessage, formatTicketChangelog, segmentMarkdownBlocks } from "../src/shared/markdownDiff";
 import type { TicketGitCommit } from "../src/shared/protocol";
+import { drawnMarkdown } from "../src/view/editor/markdownHtml";
 
 describe("diffMarkdownBlocks", () => {
 	test("handles empty inputs cleanly", () => {
@@ -154,6 +155,39 @@ describe("diffMarkdownBlocks", () => {
 		const d = diffInlineWords("Call `OldProc` here.", "Call `NewProc` here.");
 		expect(d.before).toBe('Call <del class="md-diff-del">`OldProc`</del> here.');
 		expect(d.after).toBe('Call <ins class="md-diff-ins">`NewProc`</ins> here.');
+	});
+
+	test("a formula is one word in a comparison, and two prices are none", () => {
+		const { before, after } = diffInlineWords(String.raw`At noon $q = v A$ holds, and it costs $5 or $6 a day.`, String.raw`At noon $q = \frac{v}{A}$ holds, and it costs $5 or $7 a day.`);
+		expect(before).toBe('At noon <del class="md-diff-del">$q = v A$</del> holds, and it costs $5 or $<del class="md-diff-del">6</del> a day.');
+		expect(after).toBe(String.raw`At noon <ins class="md-diff-ins">$q = \frac{v}{A}$</ins> holds, and it costs $5 or $<ins class="md-diff-ins">7</ins> a day.`);
+		// Between two dollars that stand in code or before a name there is none either.
+		const names = diffInlineWords("Set $WELLS to `$LEVELS` now.", "Set $WELLS to `$DEPTHS` now.");
+		expect([names.before, names.after]).toEqual(['Set $WELLS to <del class="md-diff-del">`$LEVELS`</del> now.', 'Set $WELLS to <ins class="md-diff-ins">`$DEPTHS`</ins> now.']);
+	});
+
+	test("a formula of several lines stays whole in a comparison, with an empty line in it and one that begins with a plus", () => {
+		const sheet = (v: string) =>
+			[
+				...["The flow at the weir:", "$$", `q = ${v} A`, "+ b", "", "- c", "$$", "at noon.", ""],
+				...["- [ ] Work out", "  $$", `  h = ${v}`, "", "  + 2 \\% \\\\% by eye", "  + 1", "  $$", "  by noon", "- Read", "$$", "+ a", "$$", ""],
+				...["> [!note] Ice", "> $$", `> d = ${v}`, ">", "> - 1", "> $$", "> so.", ""],
+				// None of these is one: code, nothing between the two signs, and one that has no end.
+				...["```", "$$", "+ x", "```", "", "$$", "$$", "", "$$", "+ y"],
+			].join("\n");
+		const { rows, stats } = diffMarkdownBlocks(sheet("v"), sheet("w"));
+		expect(stats).toEqual({ same: 8, added: 0, removed: 0, modified: 3 });
+		expect(rows.map((row) => `${row.kind} ${row.blockKind}`)).toEqual(["same paragraph", "modified formula", "same paragraph", "modified list-item", "same list-item", "same formula", "modified callout", "same code", "same paragraph", "same paragraph", "same list-item"]);
+		// As the comparison draws them: what stands between the signs is found there as it is, and marked from end to end.
+		const drawn = (source?: string) => drawnMarkdown.parse(source!, { async: false }) as string;
+		const changed = rows.filter((row) => row.kind === "modified");
+		expect(changed.map((row) => drawn(row.beforeHighlighted))).toEqual([
+			'<del class="md-diff-del"><div>$$\nq = v A\n+ b\n\n- c\n$$</div>\n</del>',
+			'<ul>\n<li><span class="task-box" role="img" aria-label="Not done"></span> Work out\n<del class="md-diff-del">$$ h = v + 2 \\% \\\\ + 1 $$</del>\nby noon</li>\n</ul>\n',
+			'<blockquote>\n<p>[!note] Ice\n<del class="md-diff-del">$$ d = v - 1 $$</del>\nso.</p>\n</blockquote>\n',
+		]);
+		expect(changed.map((row) => drawn(row.afterHighlighted))).toEqual(changed.map((row) => drawn(row.beforeHighlighted).replaceAll("del", "ins").replace("= v", "= w")));
+		expect(drawn(rows[5]!.after)).toBe("<div>$$\n+ a\n$$</div>\n");
 	});
 });
 

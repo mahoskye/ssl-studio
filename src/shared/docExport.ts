@@ -9,6 +9,7 @@ import { localDay } from "./dates";
 import { cellText, headingAnchor, shownLength } from "./docTables";
 import { frontMatter, one, quoteYamlText } from "./frontMatter";
 import { documentHeadings } from "./markdownEdit";
+import { exportedFence } from "./markdownFences";
 import { byName } from "./nameOrder";
 import { isBlocked, isCatalog, registryTitle, toneOf } from "./projectDocs";
 import type { DocFile } from "./protocol";
@@ -268,12 +269,10 @@ function markdownToJiraInternal(markdown: string, stripFrontMatter = true): stri
 		}
 
 		// Fenced code blocks (supports info-string args like ```sql title="x") -> {code:lang}...{code}
-		const fence = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)(?:[ \t]+.*)?$/.exec(line);
-		if (fence && !(fence[1]![0] === "`" && line.slice(line.indexOf(fence[1]!) + fence[1]!.length).includes("`"))) {
+		const fence = exportedFence(line);
+		if (fence) {
 			listStack.length = 0;
-			const delim = fence[1]![0]!;
-			const len = fence[1]!.length;
-			const lang = fence[2]!.toLowerCase();
+			const { delim, len, lang } = fence;
 			const jiraLang =
 				lang === "ssl" || lang === "srvscr" || lang === "ds" || lang === "mermaid" || lang === "mmd"
 					? "none"

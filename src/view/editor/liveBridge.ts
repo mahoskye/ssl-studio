@@ -1,7 +1,9 @@
 // Active CodeMirror 6 Live Preview handle registry: lets the menu bar, command
 // palette, status bar, navigation history, Agent panel, and working-doc actions
 // talk to the Markdown Live view with the exact same ergonomics as Monaco.
+import type { monaco } from "./monaco";
 import { keptByTab } from "./places";
+import { topOfSource, type PageTop } from "./topOfPage";
 import { createSignal } from "solid-js";
 import { whyNoTableStep } from "../../shared/markdownTables";
 import { notify, onWorkspaceFullReset, state } from "../state";
@@ -44,8 +46,8 @@ const readFinders: Record<number, (() => void) | undefined> = {};
 const tableFinders: Record<number, ((replace?: boolean) => void) | undefined> = {};
 const tableColumnJumpers: Record<number, ((colIndex: number) => void) | undefined> = {};
 
-/** Where one was in a document: the cursor, whether it was in sight, the first line in sight, and whether the Live view left it. */
-type Place = { line: number; column: number; topLine?: number; seen?: boolean; live?: boolean };
+/** Where one was in a document: the cursor, whether it was in sight, what was at the top of the page, and whether the Live view left it. */
+export type Place = { line: number; column: number; seen?: boolean; live?: boolean } & Partial<PageTop>;
 export type MarkdownSyncAnchor = Place & { at: number };
 const syncAnchors = keptByTab(new Map<string, MarkdownSyncAnchor>());
 onWorkspaceFullReset(() => {
@@ -53,14 +55,14 @@ onWorkspaceFullReset(() => {
 });
 
 /** What of the Source view's editor tells the other views where one is. */
-type SourceEditor = { getPosition(): { lineNumber: number; column: number } | null; getVisibleRanges(): readonly { startLineNumber: number; endLineNumber: number }[] };
+type SourceEditor = Pick<monaco.editor.ICodeEditor, "getPosition" | "getVisibleRanges" | "getScrollTop" | "getTopForLineNumber" | "getBottomForLineNumber">;
 /** Where one is in the Source view. */
 export function placeInSource(editor: SourceEditor, top?: number): Place {
 	const [at, visible] = [editor.getPosition() ?? { lineNumber: 1, column: 1 }, editor.getVisibleRanges()];
 	return {
 		line: at.lineNumber,
 		column: at.column,
-		topLine: visible[0]?.startLineNumber ?? top ?? at.lineNumber,
+		...(topOfSource(editor) ?? { topLine: top ?? at.lineNumber }),
 		seen: visible.some(({ startLineNumber, endLineNumber }) => startLineNumber <= at.lineNumber && at.lineNumber <= endLineNumber),
 	};
 }

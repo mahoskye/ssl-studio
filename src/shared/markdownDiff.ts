@@ -3,10 +3,11 @@
 // Kept free of DOM, SolidJS, and Monaco so tests run directly under Bun.
 
 import { localDay } from "./dates";
+import { findInlineMathSpans, isSentence } from "./markdownText";
 import { baseName, relativeTo } from "./paths";
 import type { TicketGitCommit } from "./protocol";
 
-export type MarkdownBlockKind = "heading" | "paragraph" | "list-item" | "table" | "code" | "callout" | "blockquote" | "hr";
+export type MarkdownBlockKind = "heading" | "paragraph" | "list-item" | "table" | "code" | "formula" | "callout" | "blockquote" | "hr";
 export type MarkdownDiffKind = "same" | "added" | "removed" | "modified";
 
 export type MarkdownBlock = {
@@ -41,6 +42,17 @@ const LIST_ITEM_RE = /^([ \t]*)([-*+]|\d+[.)])[ \t]+/;
 const BLOCKQUOTE_RE = /^[ \t]{0,3}>/;
 const CALLOUT_HEAD_RE = /^([ \t]{0,3}>[ \t]*\[![A-Za-z0-9_-]+\][+-]?[ \t]*)(.*)$/;
 const TABLE_SEP_RE = /^[ \t]{0,3}\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)*\|?[ \t]*$/;
+
+/** The line that ends the formula which begins at a line with nothing but `$$`, whatever stands between, or -1. */
+const formulaEnd = (lines: readonly string[], i: number): number => {
+	const isSign = (line: string) => /^[ \t]*\$\$[ \t]*$/.test(line);
+	if (!isSign(lines[i]!)) return -1;
+	let end = i + 1;
+	while (end < lines.length && !isSign(lines[end]!)) end++;
+	return end < lines.length && lines.slice(i + 1, end).some((line) => line.trim()) ? end : -1;
+};
+/** The same formula on one line, for a place where each line has its own meaning. To TeX a line is none, but for a comment that it ends. */
+const onOneLine = (formula: string) => formula.replace(/(?<!\\)((?:\\\\)*)%.*/g, "$1").replace(/\s*\n\s*/g, " ");
 
 const normalizeBlock = (raw: string) =>
 	raw
@@ -106,6 +118,14 @@ export function segmentMarkdownBlocks(md: string): MarkdownBlock[] {
 			continue;
 		}
 
+		// A formula, in which a line may be empty or begin as an item of a list does.
+		const ends = formulaEnd(lines, i);
+		if (ends > 0) {
+			push("formula", lines.slice(i, ends + 1));
+			i = ends + 1;
+			continue;
+		}
+
 		// 2. ATX heading
 		if (ATX_HEADING_RE.test(line)) {
 			push("heading", [line]);
@@ -157,11 +177,12 @@ export function segmentMarkdownBlocks(md: string): MarkdownBlock[] {
 				const nextList = LIST_ITEM_RE.exec(next);
 				const nextIndent = (next.match(/^[ \t]*/)![0] ?? "").replace(/\t/g, "    ").length;
 				if (nextList && nextIndent <= baseIndent) break;
-				if (!nextList && nextIndent <= baseIndent && (isFenceOpen(next) || ATX_HEADING_RE.test(next) || BLOCKQUOTE_RE.test(next) || HR_RE.test(next) || isTableStart(lines, i))) {
+				const last = Math.max(i, formulaEnd(lines, i));
+				if (!nextList && nextIndent <= baseIndent && (isFenceOpen(next) || ATX_HEADING_RE.test(next) || BLOCKQUOTE_RE.test(next) || HR_RE.test(next) || last > i || isTableStart(lines, i))) {
 					break;
 				}
-				buf.push(next);
-				i++;
+				buf.push(...lines.slice(i, last + 1));
+				i = last + 1;
 			}
 			push("list-item", buf);
 			continue;
@@ -180,7 +201,7 @@ export function segmentMarkdownBlocks(md: string): MarkdownBlock[] {
 		while (i < lines.length) {
 			const next = lines[i]!;
 			if (!next.trim()) break;
-			if (isFenceOpen(next) || ATX_HEADING_RE.test(next) || BLOCKQUOTE_RE.test(next) || HR_RE.test(next) || LIST_ITEM_RE.test(next) || isTableStart(lines, i)) {
+			if (isFenceOpen(next) || ATX_HEADING_RE.test(next) || BLOCKQUOTE_RE.test(next) || HR_RE.test(next) || LIST_ITEM_RE.test(next) || formulaEnd(lines, i) > 0 || isTableStart(lines, i)) {
 				break;
 			}
 			buf.push(next);
@@ -405,8 +426,19 @@ function escapeHtml(text: string): string {
 const WORD_TOKEN_RE =
 	/(`+)(?!`)(?:(?!(?<!`)\1(?!`))[^\n])+?(?<!`)\1(?!`)|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|!?\[[^\]]*\]\([^)]*\)|\*\*|__|~~|\s+|[A-Za-z0-9_'-]+|[^\sA-Za-z0-9_'-]/g;
 
+/** The words of a text and what is between them. A formula is one of them, as code is: with marks inside it could not be drawn. */
 function tokenizeInline(text: string): string[] {
-	return text.match(WORD_TOKEN_RE) ?? [];
+	const words = (part: string): string[] => part.match(WORD_TOKEN_RE) ?? [];
+	const out: string[] = [];
+	let at = 0;
+	for (const { from, to } of findInlineMathSpans(text)) {
+		const formula = text.slice(from, to);
+		if (isSentence(formula)) continue;
+		out.push(...words(text.slice(at, from)), onOneLine(formula));
+		at = to;
+	}
+	out.push(...words(text.slice(at)));
+	return out;
 }
 
 function wordSet(text: string): Set<string> {
@@ -499,16 +531,26 @@ function diffListItem(beforeRaw: string, afterRaw: string): { before: string; af
 }
 
 function diffQuoteLines(beforeRaw: string, afterRaw: string): { before: string; after: string } {
-	const aLines = beforeRaw.split("\n");
-	const bLines = afterRaw.split("\n");
 	const stripQuote = (l: string) => {
 		const call = CALLOUT_HEAD_RE.exec(l);
 		if (call) return { prefix: call[1]!, body: call[2]! };
 		const m = /^([ \t]{0,3}>[ \t]?)(.*)$/.exec(l);
 		return m ? { prefix: m[1]!, body: m[2]! } : { prefix: "", body: l };
 	};
-	const aParts = aLines.map(stripQuote);
-	const bParts = bLines.map(stripQuote);
+	/** The lines without the sign of the quote, a formula of several as one. */
+	const partsOf = (raw: string) => {
+		const parts = raw.split("\n").map(stripQuote);
+		const bodies = parts.map((part) => part.body);
+		const all: typeof parts = [];
+		for (let i = 0; i < parts.length; i++) {
+			const last = Math.max(i, formulaEnd(bodies, i));
+			all.push(last > i ? { prefix: parts[i]!.prefix, body: onOneLine(bodies.slice(i, last + 1).join("\n")) } : parts[i]!);
+			i = last;
+		}
+		return all;
+	};
+	const aParts = partsOf(beforeRaw);
+	const bParts = partsOf(afterRaw);
 	const max = Math.max(aParts.length, bParts.length);
 	const outA: string[] = [];
 	const outB: string[] = [];
@@ -810,6 +852,10 @@ function highlightModifiedBlock(before: MarkdownBlock, after: MarkdownBlock): Pi
 	if (before.kind === "table" && after.kind === "table") {
 		const d = diffTable(before.raw, after.raw);
 		return { beforeHighlighted: d.before, afterHighlighted: d.after };
+	}
+	if (before.kind === "formula" && after.kind === "formula") {
+		// Marked as a whole, and with lines of its own between the marks: only there is it read as one.
+		return { beforeHighlighted: `<del class="md-diff-del">\n\n${before.raw}\n\n</del>`, afterHighlighted: `<ins class="md-diff-ins">\n\n${after.raw}\n\n</ins>` };
 	}
 	const d = diffInlineWords(before.raw, after.raw);
 	return { beforeHighlighted: d.before, afterHighlighted: d.after };

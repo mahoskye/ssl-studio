@@ -837,7 +837,7 @@ describe("P6 and P7: how the panel is wired to this (source only: it needs a DOM
 		expect(run).toContain("const scan = await backend.searchScan(effectiveQuery, index ? { ...backendOptions, paths: [] } : backendOptions, batch);");
 		expect(run).toContain("Object.assign(found, scan.marks);");
 		expect(run).toContain("if (ranOutOfTime) break;");
-		expect(run).toContain("listFound(merged, { key: JSON.stringify([rawQuery, backendOptions, curOpenOnly]), marks: found, look, found: listFoundIn });");
+		expect(run).toContain("listFound(merged, { key: JSON.stringify([rawQuery, backendOptions, curOpenOnly]), marks: found, look, open: versions, pathOf, found: listFoundIn });");
 		expect(between(src, "function resetSearchState() {", "// --- Search query history")).toContain("listFound();");
 	});
 

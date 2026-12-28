@@ -352,6 +352,7 @@ const { resetTidy, runStep, sameNote, startTidy, tidy } = await import("../src/v
 const { agent, setAgent } = await import("../src/view/agent/store");
 const { nameBreaks, REPLY_PURIFY_CONFIG, replyKeepsAttribute, replyMarkup } = await import("../src/view/agent/markdown");
 const { flowchartSourceRows, runCommand } = await import("../src/view/commands");
+const { readMermaid } = await import("../src/view/plan/assist");
 
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 const until = async (ok: () => boolean) => {
@@ -1265,8 +1266,8 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 	});
 
 	test("the rows of the list: what holds a flowchart first, what holds none said as that, a file always", () => {
-		const holds = (source: string) => /^\s*(flowchart|graph)\b/.test(source);
-		const rows = (at: Parameters<typeof flowchartSourceRows>[0]) => flowchartSourceRows(at, holds).map((row) => [row.label, row.value.from, row.description ?? ""]);
+		const begins = (source: string) => readMermaid(source)?.begins ?? null;
+		const rows = (at: Parameters<typeof flowchartSourceRows>[0]) => flowchartSourceRows(at, begins).map((row) => [row.label, row.value.from, row.description ?? ""]);
 		// Nothing open, nothing copied.
 		expect(rows({ clipboard: "" })).toEqual([
 			["Clipboard", "clipboard", "The clipboard holds no flowchart"],
@@ -1289,8 +1290,14 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 		expect(rows({ document: { name: "Demo.ssl", text: ":PROCEDURE Demo;\n:ENDPROC;\n", selection: ":PROCEDURE Demo;", cursorLine: 1 }, clipboard: "x" }).map((r) => r[0])).toEqual(["Clipboard", "Choose a file…"]);
 		expect(rows({ document: { name: "Demo.ssl", text: `/* ${FLOW} */`, selection: FLOW, cursorLine: 1 }, clipboard: "x" }).map((r) => r[0])).toEqual(["Selected text in Demo.ssl", "Clipboard", "Choose a file…"]);
 		// Only the last row is set apart, and it is the last whatever else there is.
-		const all = flowchartSourceRows({ document: { name: "flow.md", text: "```mermaid\n" + FLOW + "\n```\n", selection: FLOW, cursorLine: 2 }, clipboard: FLOW }, holds);
+		const all = flowchartSourceRows({ document: { name: "flow.md", text: "```mermaid\n" + FLOW + "\n```\n", selection: FLOW, cursorLine: 2 }, clipboard: FLOW }, begins);
 		expect(all.map((row) => Boolean(row.divide))).toEqual([false, false, false, true]);
 		expect(all.at(-1)!.label).toBe("Choose a file…");
+		// Each is shown by the line that its chart begins with, not by the front matter above it.
+		const curved = "---\nconfig:\n  flowchart:\n    curve: linear\n---\n%% by hand\n  flowchart LR\n  gauge --> mark\n";
+		const beginnings = flowchartSourceRows({ document: { name: "flow.mmd", text: "---\ntitle: graph of the round\n---\ngraph TD; gauge --> mark\n", selection: curved, cursorLine: 2 }, clipboard: `\`\`\`mermaid\n${FLOW}\n\`\`\`\n` }, begins);
+		expect(beginnings.map((row) => row.detail)).toEqual(["flowchart LR", "graph TD; gauge --> mark", FLOW.split("\n")[0]!, "A .mmd or .md file of the workspace"]);
+		const inDocument = flowchartSourceRows({ document: { name: "flow.md", text: `\`\`\`mermaid\n${curved}\`\`\`\n`, selection: "", cursorLine: 1 }, clipboard: "" }, begins);
+		expect([inDocument[0]!.label, inDocument[0]!.detail]).toEqual(["Flowchart in flow.md, lines 1–10", "flowchart LR"]);
 	});
 });

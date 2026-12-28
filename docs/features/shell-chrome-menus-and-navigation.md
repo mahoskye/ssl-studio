@@ -392,6 +392,7 @@ and crash recovery.
 | `2026-12-28` | Empty filter box | Took the first click | It goes away after the click that left it, so what was pressed is hit (`REQ-15`). |
 | `2026-12-28` | Tab in front | Pushed out of sight | It stays in sight when a lock, a mark or a pin makes one beside it wider (`REQ-12`). |
 | `2026-12-28` | Ctrl+Cmd+G on a Mac | Opened Go to line | It selects all occurrences: the window takes no key with both held (`REQ-13`). |
+| `2026-12-28` | Table in two halves | Both at one cell | Each half has its own cell after a restart (`REQ-12`). |
 
 ---
 

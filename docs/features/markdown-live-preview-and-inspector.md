@@ -327,6 +327,10 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-28` | Head at the right | Left of its numbers | The words over a column that is aligned to the right stand over its numbers (`REQ-03`). |
 | `2026-12-28` | Uses, filter's cross | Keyboard on nothing | The box of the filter keeps it (`REQ-12`). |
 | `2026-12-28` | Line of brackets | Late at each letter | Pairs are found in one pass, so a long line of open ones holds nothing up (`REQ-02`). |
+| `2026-12-28` | Source and back | Half a page off | The line at the top stays there, however often, and the cursor stays in sight (`REQ-18`). |
+| `2026-12-28` | Formula in a card | Matrix in one row | The card over a link or a footnote draws formulas as the page does (`REQ-07`). |
+| `2026-12-28` | Highlighted link | Signs stayed | A highlight goes round a link, an address, bold words and code, in each view (`REQ-02`). |
+| `2026-12-28` | Broken links | List at Backlinks | It goes to Outgoing, until a part is chosen or the keyboard is in a row (`REQ-13`). |
 
 ---
 

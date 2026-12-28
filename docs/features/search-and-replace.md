@@ -319,6 +319,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-28` | Row taken off | Known by its line | It stays off wherever its text goes, after an undo or a replace too (`REQ-12`). |
 | `2026-12-28` | F4 after a deletion | Stepped over one | It goes on from where the match was, to the next one or the one before (`REQ-10`). |
 | `2026-12-28` | Order of files | Unsaved ones last | Files stand in the order of their paths, whether their text is saved or not (`REQ-08`). |
+| `2026-12-28` | First match typed | Not listed | An open file that belongs to what was searched is looked through after the last key (`REQ-10`). |
 
 ---
 

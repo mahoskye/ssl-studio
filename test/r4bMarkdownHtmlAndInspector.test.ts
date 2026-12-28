@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { marked } from "marked";
 import {
 	documentMarkdown,
+	drawnMarkdown,
 	expandTransclusionsMarkdown,
 	extractFootnoteDefinition,
 	finishMarkdown,
@@ -721,6 +722,35 @@ describe("Round 4B — Math, highlight, tag, form-element exclusions & KaTeX ret
 	test("two highlights of one letter in a line are two, and what is between them is none", () => {
 		const root = assertNoLiveXss(withDom(() => finishMarkdown("<p>Doses ==1== and ==2== of ==three==.</p>")));
 		expect(root.querySelectorAll("mark").map((m) => m.textContent)).toEqual(["1", "2", "three"]);
+	});
+
+	test("a highlight goes round a whole link, bold words and code, and does not begin in one of them and end behind it", () => {
+		const drawn = (html: string) => withDom(() => finishMarkdown(html));
+		const mark = (words: string) => `<mark class="md-highlight">${words}</mark>`;
+		expect(
+			[
+				'<p>Now ==see <a href="b.md">a</a>== and ==<strong>b</strong>==, ==so <code>c == d</code> it is==, and on.</p>',
+				'<p>=<a href="b.md">a ==b</a> c== or <em>==d</em>== or ==e<br>f==.</p>',
+				'<ul><li>==<a href="b.md">one ==two== three</a>==\n<ul><li>four==</li></ul></li></ul>',
+			].map(drawn),
+		).toEqual([
+			`<p>Now ${mark('see <a href="b.md">a</a>')} and ${mark("<strong>b</strong>")}, ${mark("so <code>c == d</code> it is")}, and on.</p>`,
+			'<p>=<a href="b.md">a ==b</a> c== or <em>==d</em>== or ==e<br>f==.</p>',
+			`<ul><li>${mark(`<a href="b.md">one ${mark("two")} three</a>`)}\n<ul><li>four==</li></ul></li></ul>`,
+		]);
+	});
+
+	test("an address in a highlight ends before the sign that ends the highlight, and any other keeps its equals signs", () => {
+		const drawn = (md: string) => withDom(() => finishMarkdown(documentMarkdown.parse(md, { async: false, gfm: true }) as string)).trim();
+		const link = (to: string) => `<a href="https://example.org/${to}">https://example.org/${to}</a>`;
+		const mark = (words: string) => `<mark class="md-highlight">${words}</mark>`;
+		expect(["==https://example.org/a==", "So ==see https://example.org/a==, **==https://example.org/b==** and `==` https://example.org/c==.", "==a== https://example.org/?q=1== and ==b=="].map(drawn)).toEqual([
+			`<p>${mark(link("a"))}</p>`,
+			`<p>So ${mark(`see ${link("a")}`)}, <strong>${mark(link("b"))}</strong> and <code>==</code> ${link("c==")}.</p>`,
+			`<p>${mark("a")} ${link("?q=1==")} and ${mark("b")}</p>`,
+		]);
+		// The same in a comparison.
+		expect(drawnMarkdown.parse("==https://example.org/a==, https://example.org/?q==1==", { async: false })).toBe(`<p>==${link("a")}==, ${link("?q==1==")}</p>\n`);
 	});
 
 	test("math nodes ($a == b == c$ and $x #foo$) are never rewritten by renderHighlights or renderTags", () => {

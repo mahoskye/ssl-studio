@@ -257,6 +257,10 @@ function createFakeEditor(initialOptions: Record<string, any> = {}) {
 		getVisibleRanges: () => [new FakeRange(1, 1, 20, 1)],
 		getScrollTop: () => 0,
 		getScrollHeight: () => 600,
+		getTopForLineNumber: (line: number) => (line - 1) * 20,
+		getBottomForLineNumber: (line: number) => line * 20,
+		getTopForPosition: (line: number) => (line - 1) * 20,
+		setScrollTop: () => {},
 		getDomNode: () => makeDummyEl("div"),
 		getContainerDomNode: () => makeDummyEl("div"),
 		_standaloneKeybindingService: {

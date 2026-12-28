@@ -201,6 +201,53 @@ describe("Round 6 — mermaidToPlan", () => {
 		expect(plan.nodes.map((n) => n.text)).toEqual(["Read the gauge", "Dry?", "Choose a colour", "mark", "lvl"]);
 	});
 
+	/** The steps, the arrows, and the numbers of the lines that were not understood. */
+	const read = (...lines: string[]) => {
+		const chart = readMermaid(lines.join("\n"));
+		return chart && [chart.plan.nodes.map((n) => `${n.id}: ${n.text}`), chart.plan.edges.map((e) => [e.from, e.to, ...(e.label ? [e.label] : [])].join(">")), chart.unread.map((each) => each.line)];
+	};
+
+	test("a flowchart may have its first steps on the line that it begins with, and front matter above that", () => {
+		expect(read("graph TD; gauge[Read; twice] --> dry{Dry?}; dry -->|no| mark", "  mark --> gauge")).toEqual([["gauge: Read; twice", "dry: Dry?", "mark: mark"], ["gauge>dry", "dry>mark>no", "mark>gauge"], []]);
+		expect(read("", "---", "title: graph of the round", "config:", "  look: handDrawn", "---", "", "%% by hand", "flowchart LR", "  gauge --> mark", "  mark --> to the office")).toEqual([["gauge: gauge", "mark: mark", "to: to"], ["gauge>mark", "mark>to"], [11]]);
+		// What stands behind the kind and is no way to go is no flowchart, and front matter that does not end is none either.
+		expect([read("graph of the round; gauge --> mark"), read("---", "title: The round", "flowchart LR", "  gauge --> mark"), read("---", "title: The round", "---", "pie", '  "Dry" : 3')]).toEqual([null, null, null]);
+	});
+
+	test("an arrow at a subgraph is one at the only step it begins or ends with, and its line is not understood where there is none or more than one", () => {
+		const round = [
+			"flowchart TD",
+			"  start --> office",
+			"  start -->|by car| Wells & levels",
+			"  subgraph office [In the office; before nine]",
+			"    subgraph Wells",
+			"      list --> read --> mark",
+			"    end",
+			"    keys --> Wells",
+			"  end",
+			"  subgraph levels",
+			"    upper --> lower --> upper",
+			"  end",
+			"  office --> levels",
+			"  office --> mark",
+			"  office -->|done| home",
+			"  home[Levels] --> levels",
+		];
+		expect(read(...round)).toEqual([
+			["start: start", "list: list", "read: read", "mark: mark", "keys: keys", "upper: upper", "lower: lower", "home: Levels"],
+			["start>keys", "start>list>by car", "list>read", "read>mark", "keys>list", "upper>lower", "lower>upper", "mark>home>done"],
+			[3, 13, 14, 16],
+		]);
+		// Two steps that a subgraph begins with, and one that it ends with.
+		expect(read("flowchart TD", "  start --> snow", "  snow --> home", "  subgraph snow", "    stake & pillow --> sum", "  end")).toEqual([["start: start", "home: home", "stake: stake", "pillow: pillow", "sum: sum"], ["sum>home", "stake>sum", "pillow>sum"], [2]]);
+		// An arrow that is there already is not there twice, and one that says something else than that one is not understood.
+		const beside = (...arrows: string[]) => read("flowchart TD", "  subgraph snow", "    stake --> sum", "  end", ...arrows)!.slice(1);
+		expect(beside("  gauge -->|wet| stake", "  gauge -->|wet| snow", "  gauge -->|dry| snow", "  sum --> home", "  snow --> home")).toEqual([["stake>sum", "gauge>stake>wet", "sum>home"], [7]]);
+		expect(beside("  gauge --> snow", "  gauge -->|dry| stake", "  snow -->|dry| home", "  snow -->|dry| home")).toEqual([["stake>sum", "gauge>stake>dry", "sum>home>dry"], [5]]);
+		// A step with a shape of its own is a step, whatever a subgraph is called.
+		expect(read("flowchart TD", "  start --> dry{Dry?}", "  subgraph dry", "    a --> b", "  end")).toEqual([["start: start", "dry: Dry?", "a: a", "b: b"], ["start>dry", "a>b"], []]);
+	});
+
 	test("the notice names one line, two, six, and of more the first five", () => {
 		const said = (...lines: number[]) => unreadLinesSaid(lines.map((line) => ({ line, text: "x" })));
 		expect([said(), said(4), said(4, 7), said(4, 7, 9, 10, 12, 31), said(4, 7, 9, 10, 12, 31, 40)]).toEqual([

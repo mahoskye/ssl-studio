@@ -798,6 +798,25 @@ test("two highlights in a line are two, however short their words are", async ()
 	expect(highlighted("a == b and c ==\n\nend")).toEqual([]);
 });
 
+test("a highlight goes round a whole link and a piece of code, and none of its signs is shown", async () => {
+	const { liveInlinePlugin } = await import("../src/view/editor/cmLivePlugin");
+	/** What is highlighted, and the line as it is shown with the cursor at the end of the text. */
+	const drawn = (line: string) => {
+		const doc = `${line}\n\nend`;
+		const view: any = Object.assign(headless(liveState(doc, doc.length)), { visibleRanges: [{ from: 0, to: doc.length }] });
+		const [lit, gone]: [string[], number[]] = [[], []];
+		(liveInlinePlugin as any).create(view).decorations.between(0, doc.length, (from: number, to: number, deco: any) => {
+			if (/\bcm-md-highlight\b/.test(deco.spec.class ?? "")) lit.push(doc.slice(from, to));
+			else if (deco.point && from < to) for (let at = from; at < to; at++) gone.push(at);
+		});
+		return [lit, [...line].filter((_, at) => !gone.includes(at)).join("")];
+	};
+	expect(drawn("Now ==see [a](b.md)== and ==[c](d.md)==.")).toEqual([["see [a](b.md)", "[c](d.md)"], "Now see a and c."]);
+	// Two equals signs in code or in an address are no sign of it, and one in the words of a link is for these alone.
+	expect(drawn("==so `c == d` it [is](e.md?q==1) now== or not")).toEqual([["so `c == d` it [is](e.md?q==1) now"], "so c == d it is now or not"]);
+	expect(drawn("In [one ==two== three](a.md) and [a ==b](c.md) d==")).toEqual([["two"], "In one two three and a ==b d=="]);
+});
+
 describe("P3: actions that write the table again keep the cells beyond the header's columns", () => {
 	const table = () => parseTableRaw(OPERATORS)!;
 	const read = (edit: { text: string } | null) => rowsWithExtra(parseTableRaw(edit!.text)!);

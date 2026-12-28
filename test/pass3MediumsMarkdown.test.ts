@@ -139,7 +139,8 @@ describe("rendered Markdown: what its HTML may bring into the window", () => {
 		expect(hover).not.toContain("DOMPurify");
 		expect(shared).toContain("const raw = sanitizeRendered(parsed);");
 		expect(shared).toContain("sanitizer().sanitize(html, RENDERED_PURIFY_CONFIG)");
-		expect(hover.match(/sanitizeRendered\(marked\.parse\(/g)?.length).toBe(2);
+		expect(hover.match(/sanitizeRendered\(documentMarkdown\.parse\(/g)?.length).toBe(2);
+		expect(hover.match(/\.parse\([^)]*gfm/g)?.length).toBe(2);
 		// The checkbox rule is a hook, so it is on a sanitiser of its own and never on the one every other caller shares.
 		expect(shared).toContain("DOMPurify(window)");
 		expect(shared).not.toContain("DOMPurify.addHook(");

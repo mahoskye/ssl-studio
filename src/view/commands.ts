@@ -14,7 +14,7 @@ import { pickLanguageMode } from "./editor/languagePicker";
 import { displayEditorKey, editorKeysOf, editorTakesKey, liveTakesKey, markdownKeysNow } from "./editor/editorKeys";
 import { installEditorEnterGuard } from "./editor/enterGuard";
 import { editorCommandLabel, isEditorCommand, LIVE_EDITOR_COMMANDS, sentenceCase } from "../shared/editorKeymap";
-import { activeLiveEditor, isInMarkdownTextEditor, markdownBoxTakes, placeInSource, saveMarkdownSyncAnchor, whyNotFromABox } from "./editor/liveBridge";
+import { activeLiveEditor, isInMarkdownTextEditor, markdownBoxTakes, whyNotFromABox } from "./editor/liveBridge";
 import { linkWritten } from "../shared/docLinks";
 import { folderParts } from "../shared/docSections";
 import { canFormatNonSsl } from "../shared/format";
@@ -414,10 +414,6 @@ function toggleMarkdownMode() {
 	if (!path || !isMarkdown(path)) return;
 	const currentMode = untrack(() => markdownMode(path, g));
 	const next = currentMode === "read" ? (cur.settings.livePreview === false ? "source" : "live") : "read";
-	if (currentMode === "source" && next !== "source") {
-		const editor = activeEditor();
-		if (editor?.getModel()) saveMarkdownSyncAnchor(g, path, placeInSource(editor));
-	}
 	setMarkdownMode(path, next, g);
 	queueMicrotask(focusEditor);
 }
@@ -2515,6 +2511,14 @@ function findMermaidBlocks(markdown: string): { code: string; startLine: number;
 	return out;
 }
 
+/** The line that the flowchart in a text begins with, by which it is known in a list, or null where the parser finds none. */
+type FlowchartBegins = (source: string) => string | null;
+const flowchartsIn = (markdown: string, begins: FlowchartBegins) =>
+	findMermaidBlocks(markdown).flatMap((block) => {
+		const start = begins(block.code);
+		return start === null ? [] : [{ ...block, start }];
+	});
+
 /** One row of the list "Import Mermaid flowchart as Plan…" opens: where the flowchart is taken from. */
 export type FlowchartPick =
 	| { from: "text"; source: string; name: string; /** The line of the document it begins on. */ firstLine: number }
@@ -2532,38 +2536,38 @@ export type FlowchartSources = {
 	clipboard: string | null | undefined;
 };
 
-const flowchartStart = (source: string) => (source.trim().split(/\r?\n/)[0] ?? "").trim().slice(0, 48);
-
 /**
  * The rows of that list. The flowchart used to be asked for in the one-line prompt, with the clipboard's text or
  * an example as its value: a one-line box drops the line breaks, the parser wants `flowchart TD` on a line of its
  * own, and so nothing typed or pasted there was ever imported. A flowchart has several lines and is not typed into
  * a prompt: it is taken from where it already is. The places that hold one come first, the one the cursor is in
  * before the others; the open document and the clipboard are listed when they hold none too, and say so, so that
- * it is plain why they are not the answer; a file of the workspace can always be chosen. `holds` is the parser's
- * own word on whether a text is a flowchart.
+ * it is plain why they are not the answer; a file of the workspace can always be chosen.
  */
-export function flowchartSourceRows(at: FlowchartSources, holds: (source: string) => boolean): QuickPickOption<FlowchartPick>[] {
+export function flowchartSourceRows(at: FlowchartSources, begins: FlowchartBegins): QuickPickOption<FlowchartPick>[] {
 	const found: QuickPickOption<FlowchartPick>[] = [];
 	const without: QuickPickOption<FlowchartPick>[] = [];
 	const doc = at.document;
 	if (doc) {
 		const name = doc.name.replace(/\.[^.]+$/, "") || doc.name;
-		if (doc.selection.trim() && holds(doc.selection)) found.push({ label: `Selected text in ${doc.name}`, value: { from: "text", source: doc.selection, name, firstLine: doc.selectionLine ?? 1 }, detail: flowchartStart(doc.selection), icon: "edit" });
+		const selected = doc.selection.trim() ? begins(doc.selection) : null;
+		if (selected !== null) found.push({ label: `Selected text in ${doc.name}`, value: { from: "text", source: doc.selection, name, firstLine: doc.selectionLine ?? 1 }, detail: selected, icon: "edit" });
 		if (isMarkdown(doc.name)) {
-			const blocks = findMermaidBlocks(doc.text).filter((b) => holds(b.code));
+			const blocks = flowchartsIn(doc.text, begins);
 			const atCursor = (b: { startLine: number; endLine: number }) => doc.cursorLine >= b.startLine && doc.cursorLine <= b.endLine;
 			for (const b of [...blocks.filter(atCursor), ...blocks.filter((b) => !atCursor(b))])
-				found.push({ label: `Flowchart in ${doc.name}, lines ${b.startLine}–${b.endLine}`, value: { from: "text", source: b.code, name, firstLine: b.firstLine }, detail: flowchartStart(b.code), icon: "graph" });
+				found.push({ label: `Flowchart in ${doc.name}, lines ${b.startLine}–${b.endLine}`, value: { from: "text", source: b.code, name, firstLine: b.firstLine }, detail: b.start, icon: "graph" });
 			if (!blocks.length) without.push({ label: doc.name, value: { from: "nothing", why: `${doc.name} holds no Mermaid flowchart block.` }, description: "Holds no Mermaid flowchart block", icon: "file" });
 		} else if (/\.(mmd|mermaid)$/i.test(doc.name)) {
-			if (holds(doc.text)) found.push({ label: `The whole of ${doc.name}`, value: { from: "text", source: doc.text, name, firstLine: 1 }, detail: flowchartStart(doc.text), icon: "graph" });
+			const whole = begins(doc.text);
+			if (whole !== null) found.push({ label: `The whole of ${doc.name}`, value: { from: "text", source: doc.text, name, firstLine: 1 }, detail: whole, icon: "graph" });
 			else without.push({ label: doc.name, value: { from: "nothing", why: `${doc.name} holds no Mermaid flowchart.` }, description: "Holds no flowchart", icon: "file" });
 		}
 	}
+	const copied = at.clipboard ? begins(at.clipboard) : null;
 	if (at.clipboard === undefined) without.push({ label: "Clipboard", value: { from: "clipboard" }, description: "Not read yet: waiting for permission", icon: "copy" });
 	else if (at.clipboard === null) without.push({ label: "Clipboard", value: { from: "clipboard" }, description: "This window was not allowed to read the clipboard", icon: "copy" });
-	else if (holds(at.clipboard)) found.push({ label: "Clipboard", value: { from: "clipboard" }, detail: flowchartStart(at.clipboard), icon: "copy" });
+	else if (copied !== null) found.push({ label: "Clipboard", value: { from: "clipboard" }, detail: copied, icon: "copy" });
 	else without.push({ label: "Clipboard", value: { from: "clipboard" }, description: "The clipboard holds no flowchart", icon: "copy" });
 	return [...found, ...without, { label: "Choose a file…", value: { from: "file" }, detail: "A .mmd or .md file of the workspace", icon: "folder", divide: true }];
 }
@@ -2624,8 +2628,9 @@ export async function importMermaidPlanCommand() {
 					: null;
 		return plan && Array.isArray(plan.nodes) && plan.nodes.length ? plan : null;
 	};
-	const holds = (source: string) => planOf(source) !== null;
 	const { readMermaid, unreadLinesSaid } = await import("./plan/assist");
+	const begins: FlowchartBegins = (source) => readMermaid(source)?.begins.slice(0, 48) ?? null;
+	const holds = (source: string) => begins(source) !== null;
 
 	const p = activePath();
 	const doc = activeDoc();
@@ -2644,7 +2649,7 @@ export async function importMermaidPlanCommand() {
 	const clipboard = await answeredSoon(clipboardRead);
 	if (elsewhere()) return;
 
-	const rows = flowchartSourceRows({ ...(p && doc && !doc.binary && !doc.model.isDisposed() ? { document: { name: displayName(p), text: doc.model.getValue(), selection, selectionLine, cursorLine } } : {}), clipboard }, holds);
+	const rows = flowchartSourceRows({ ...(p && doc && !doc.binary && !doc.model.isDisposed() ? { document: { name: displayName(p), text: doc.model.getValue(), selection, selectionLine, cursorLine } } : {}), clipboard }, begins);
 	const anyHolds = rows.some((row) => row.value.from === "text" || (row.value.from === "clipboard" && !row.description));
 	const picked = await quickPick<FlowchartPick>({
 		title: "Import Mermaid flowchart as Plan",
@@ -2692,14 +2697,14 @@ export async function importMermaidPlanCommand() {
 		if (elsewhere()) return;
 		if ("why" in got) return notify(unreadFilesSaid([{ file: rel, why: got.why }]), "error");
 		if (isMarkdown(chosen.path)) {
-			const blocks = findMermaidBlocks(got.text).filter((b) => holds(b.code));
+			const blocks = flowchartsIn(got.text, begins);
 			if (!blocks.length) return notify(`${rel} holds no Mermaid flowchart block.`);
 			let block: (typeof blocks)[number] | null = blocks[0]!;
 			if (blocks.length > 1) {
 				block = await quickPick({
 					title: `Import Mermaid flowchart from ${baseName(chosen.path)}`,
 					placeholder: "Choose a flowchart…",
-					items: blocks.map((b) => ({ label: `Flowchart at lines ${b.startLine}–${b.endLine}`, value: b, detail: flowchartStart(b.code), icon: "graph" as const })),
+					items: blocks.map((b) => ({ label: `Flowchart at lines ${b.startLine}–${b.endLine}`, value: b, detail: b.start, icon: "graph" as const })),
 				});
 				if (!block || elsewhere()) return;
 			}

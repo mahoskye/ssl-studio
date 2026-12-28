@@ -62,6 +62,26 @@ test("a document is exported to Word whole, with its formula and its picture, an
 	expect(app.disk("docs/round.md")).toBe(ROUND);
 }));
 
+const STAFF = '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="30"><rect width="60" height="30" fill="#69c"/></svg>';
+const CODED = lf("# The levels", "", "```c#", "var level = 12; // ![no](mill.png)", "```", "", "```mermaid", "flowchart LR", "  weir[Weir] --> mill[Mill]", "```", "", "~~~.net", "stage", "~~~", "", "![Staff](staff.svg)", "", "Done.");
+
+test("a chart and a drawn picture that stand below code in c# and .net are pictures in Word, and the code is code", inApp({ ...setUp, files: { "docs/levels.md": CODED, "docs/staff.svg": STAFF } }, async (app) => {
+	await app.open("levels.md");
+	await app.command("Export as Word");
+	await app.sees('combobox "File name" (expanded, = "levels.docx"');
+	await app.keys("enter");
+	await app.until("it is written", async () => (await app.front()).notices.join() === "Saved Word document to docs/exports/levels.docx.");
+	const word = unpacked(app.path("docs/exports/levels.docx"));
+	const body = word.get("word/document.xml")!.toString();
+	expect(paragraphs(body).filter((each) => !/Exported/.test(each))).toEqual(["The levels", "var level = 12; // ![no](mill.png)", "stage", "Done."]);
+	// How wide and high each is: the chart is wider than it is high, and the picture is drawn twice as large as it is.
+	const sizes = [...word].filter(([name]) => name.startsWith("word/media/")).map(([, png]) => [png.readUInt32BE(16), png.readUInt32BE(20)]);
+	expect(sizes).toHaveLength(2);
+	expect(sizes.filter(([wide, high]) => wide === 120 && high === 60)).toHaveLength(1);
+	expect(body.match(/<w:drawing>/g)).toHaveLength(2);
+	expect(app.disk("docs/levels.md")).toBe(CODED);
+}));
+
 test("a document is exported as one page that needs nothing beside it, and its text is copied as the wiki has it", inApp({ ...setUp, files: { ...setUp.files, "docs/round.md": ROUND.replace("After.", "```mermaid\nflowchart TD\n  A[Read] --> B[Write]\n```\n\n<script>alert(1)</script>\n\n<b>After</b> it.") } }, async (app) => {
 	const round = app.disk("docs/round.md");
 	await app.open("round.md");

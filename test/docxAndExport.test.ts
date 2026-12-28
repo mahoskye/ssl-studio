@@ -447,6 +447,10 @@ describe("docExport — KaTeX HTML, Jira fixes, Governance/Test Readiness, Relea
 		expect(jira).not.toContain("{code:mermaid}");
 	});
 
+	test("code in c# and .net is one block of code in Jira, and what stands below it is none", () => {
+		expect(markdownToJira("```c#\nvar level = 12;\n```\n\nThe **weir**.\n\n~~~ .NET\nstage\n~~~\n\n- The mill\n").trim()).toBe("{code:c#}\nvar level = 12;\n{code}\n\nThe *weir*.\n\n{code:.net}\nstage\n{code}\n\n* The mill");
+	});
+
 	test("evaluateTicketReadiness checks controlled approvals & test coverage, and manifest CSV stamps owning sub-tickets", () => {
 		const docs: DocFile[] = [
 			{
