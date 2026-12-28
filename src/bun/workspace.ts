@@ -529,6 +529,7 @@ export class WorkspaceFiles {
 	readonly root: string;
 	readonly realRoot: string;
 	private watcher?: FSWatcher;
+	private _unwatched = false;
 	private gitWatcher?: FSWatcher;
 	private gitTimer?: ReturnType<typeof setTimeout>;
 	private watchTimer?: ReturnType<typeof setTimeout>;
@@ -542,6 +543,8 @@ export class WorkspaceFiles {
 	static watchCoalesceMs = 30;
 	/** How long after an event for a file that was just saved it is looked at once more, in milliseconds. */
 	static askAgainMs = 200;
+	/** How the system is asked to tell of changes. Here so that a test can have it refuse, as Linux does with no watch left. */
+	static watchWith: typeof watch = watch;
 	/** How a folder is moved: the system's rename, once. Here so that a test can make it fail as Windows does. */
 	static moveFolder: (from: string, to: string) => void = renameSync;
 
@@ -1414,9 +1417,23 @@ export class WorkspaceFiles {
 		return done.count ? { before: file.text, after: done.text, count: done.count } : null;
 	}
 
-	/** Tells of each file that changes, and with `onGit` that git has something else to tell, whoever ran it. */
-	watch(onChange: (path: string) => void, onGit?: () => void) {
+	/** Whether the system does not tell of every change in this folder (`onUnwatched` of `watch`). */
+	get unwatched(): boolean {
+		return this._unwatched;
+	}
+
+	/**
+	 * Tells of each file that changes, and with `onGit` that git has something else to tell, whoever ran it. `onUnwatched`
+	 * hears, with the system's reason, that not every change will be told of. Linux gives out a limited number of watches,
+	 * one for each folder within: with too few left some folders are watched, and of the others nothing is heard.
+	 */
+	watch(onChange: (path: string) => void, onGit?: () => void, onUnwatched?: (why: string) => void) {
 		this.close();
+		const notWhole = (e: unknown) => {
+			if (this._unwatched) return;
+			this._unwatched = true;
+			onUnwatched?.(String((e as Error)?.message ?? e));
+		};
 		// One command of git's touches several of its files.
 		const gitSoon = () => {
 			clearTimeout(this.gitTimer);
@@ -1443,7 +1460,7 @@ export class WorkspaceFiles {
 			return true;
 		};
 		try {
-			const watcher = watch(this.root, { recursive: true }, (event, name) => {
+			const watcher = WorkspaceFiles.watchWith(this.root, { recursive: true }, (event, name) => {
 				if (this.watcher !== watcher) return;
 				if (!name) return;
 				const rel = String(name);
@@ -1472,12 +1489,13 @@ export class WorkspaceFiles {
 					}
 				}, delay);
 			});
-			watcher.on("error", () => {
-				// Async watcher errors must never crash the host process.
+			// What is watched of it goes on being told of.
+			watcher.on("error", (e) => {
+				if (this.watcher === watcher) notWhole(e);
 			});
 			this.watcher = watcher;
-		} catch {
-			// No recursive watch here: external changes show on the next open.
+		} catch (e) {
+			notWhole(e);
 		}
 	}
 
@@ -1508,5 +1526,6 @@ export class WorkspaceFiles {
 		this.askedAgain.clear();
 		this.watcher?.close();
 		this.watcher = undefined;
+		this._unwatched = false;
 	}
 }

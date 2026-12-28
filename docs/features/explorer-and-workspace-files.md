@@ -83,6 +83,7 @@ Observable, testable requirements backed by ADRs `0009`, `0021`, `0050`, `0051`,
 - For `REQ-16` and `REQ-22`, `imageType()` recognizes `png`, `jpg`, `jpeg`, `gif`, `webp`, `bmp`, `ico`, and `avif` (SVG is text). `looksBinary()` treats NUL bytes within `SNIFF_BYTES` (`8000`) as binary while allowing UTF-16 with BOM (except UTF-32 BOMs, UTF-16 NUL code units `00 00`, or truncated odd-length UTF-16) and unmarked ASCII-heavy UTF-16 (`>=4` bytes, NULs on one side only, `>=40%` NULs). `WorkspaceFiles.write()` refuses image paths unconditionally and refuses binary bytes unless `asText === true` (ADR 0021). `fileIcon.ts` maps `.ddl`, `.pks`, `.pkb`, `.pls`, `.pgsql`, and `.mysql` to `"data"` alongside `.sql`/`.ds`/`.ds.txt`/`.csv`/`.tsv`/`.tab` (Q6; Wave 3 `.tab`).
 - For `REQ-17` in the shared web host, every RPC file mutation (`write`, `create`, `rename`, `copy`, `writeImage`, `trash`, `gitDiscard`, imports, exports) emits `fileChanged` to the other browser tabs only through the explicit `Host.emitPeer` channel (the calling socket is skipped, so no self-echo, C3-3). Watcher-driven `fileChanged` always goes through plain `emit` to every tab, including the tab whose `openFolder`/`addWorkspaceFolder` RPC created the watcher (C3-3b).
 - For `REQ-17`, `WorkspaceFiles.watch()` guards callbacks against stale/disposed watcher handles (`this.watcher !== watcher`, B5), coalesces rapid same-path OS duplicates (`30ms` batch cleared on `close()`), skips `UNLISTED`/`*.ssl-studio-tmp` (except `.git` rename) and own writes (`1.5s`, covering `write`, `writeBytes`, `writeImage`, `create`, `rename`, and `copy`, B5), and delivers `fileChanged` to `fileChangedOnDisk()`, which coalesces `treeVersion` bumps across bursts (`60ms`, B11) while reconciling open tabs and LSP immediately.
+- For `REQ-17`, Linux gives one user a limited number of watches, one for each folder. With none left `WorkspaceFiles.unwatched` says so (also where only a part is watched), `Workspace.unwatched` names the folders, the window says it once for each project, and `src/view/unwatched.ts` compares the open files and reads the lists again whenever the window gets the focus, after it has asked the system once more. A script that is not open is told to the language server only when the folder is watched. Saving read the file before it wrote it all along, so nothing was overwritten unasked.
 
 ---
 
@@ -160,7 +161,7 @@ Lifecycle states (`STATE-*`) and failure/recovery paths (`ERR-*`).
 | `ERR-09` | Binary overwrite | Refuse text write | `write` blocks images & binaries (`!asText`); OS drop rejects non-image/non-`.docx` binaries. |
 | `ERR-10` | Browser host trash | Guard & refuse | Omits menu trash in `!inApp`; `Delete`/cmd notifies desktop-only pre-modal; `web.ts` throws. |
 | `ERR-11` | Missing/partial cp | No orphan files | Checks `source` before `mkdirSync`; cleans partial copy; failed untitled save leaves no 0-byte file. |
-| `ERR-12` | Watcher error | Non-fatal fallback | Drops stale callbacks post-`close()`; catches watcher errors; manual Refresh still works. |
+| `ERR-12` | Watcher error | Said, looked for | Drops stale callbacks after `close()`; an error is said once, and the window's focus looks again. |
 
 ---
 
@@ -212,6 +213,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-27` | Saving on Windows | Told as a change | The file that Windows makes while another is replaced is not told of. |
 | `2026-12-27` | Category renamed | Whole names only | Also says where a text ends behind the old name, `"Meters."`, and shows those places. |
 | `2026-12-28` | Double click | Shut the tree | The second click is for the file of the first, though the tree went down meanwhile (`REQ-02`). |
+| `2026-12-28` | No watch left | Changes not seen | It is said once, and looked for each time the window is come back to (`REQ-17`). |
 
 ---
 
@@ -239,7 +241,7 @@ unit/contract/state-machine suites, live Bun security/TOCTOU probes, and headles
 | `REQ-14` | `PASS` | `unit` | `test/explorerFilesViewAssurance.test.ts` (accordion localStorage persistence & height clamps) |
 | `REQ-15` | `PASS` | `pairwise, live-ui` | `test/explorerFilesViewAssurance.test.ts` (pairwise menu, Q2/Q3/Q6; C3-9 aborts) |
 | `REQ-16` | `PASS` | `unit, contract` | `test/explorerFilesAssurance.test.ts`, `test/fileKind.test.ts` (binary/image detection & 20 MiB) |
-| `REQ-17` | `PASS` | `unit, state-machine` | `test/explorerFilesAssurance.test.ts` (B5/B11; C3-3 peer tabs; C3-3b opener tab) |
+| `REQ-17` | `PASS` | `unit, state-machine` | `test/unwatched.test.ts`, `test/explorerFilesAssurance.test.ts` (B5/B11; C3-3; C3-3b) |
 | `REQ-18` | `PASS` | `unit, state-machine` | `test/explorerFilesViewAssurance.test.ts` (B11 fileChangedOnDisk burst debounce & live sync) |
 | `REQ-19` | `PASS` | `unit, contract` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (Q3 system/reveal) |
 | `REQ-20` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts`, `test/paths.test.ts`, `test/fileGlob.test.ts` |
