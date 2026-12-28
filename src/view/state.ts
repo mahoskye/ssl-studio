@@ -1761,8 +1761,10 @@ export async function restoreTabs() {
 		const saved = root && !skipTabs ? unpackTabs(recall(tabsKey(root))) : null;
 		if (root && !saved && !skipTabs) await openKeptPending(root, isCurrent);
 		if (!root || !saved || !isCurrent()) return;
-		for (const [index, group] of saved.groups.entries()) {
+		const read: string[][] = [];
+		for (const group of saved.groups) {
 			const tabs: string[] = [];
+			read.push(tabs);
 			for (const path of group.tabs) {
 				if (!isCurrent()) return;
 				// A document with no file yet comes back where it was, if it was left with text.
@@ -1793,40 +1795,31 @@ export async function restoreTabs() {
 					// Gone, or not readable any more.
 				}
 			}
-			// The folder may have been changed for another while these were read.
-			if (!isCurrent()) return;
-			// And a file may have gone while the others were read: it is no longer there to have a tab.
-			for (const path of [...tabs]) if (!docs.has(path)) tabs.splice(tabs.indexOf(path), 1);
-			if (!tabs.length && index > 0) continue;
-			const active = group.active && tabs.includes(canonical(group.active)) ? canonical(group.active) : (tabs[tabs.length - 1] ?? null);
-			setState((s) => {
-				while (s.groups.length <= index) s.groups.push({ tabs: [], active: null });
-				const pinned = (group.pinned ?? []).map(canonical).filter((path) => tabs.includes(path));
-				// The pinned stand first, also before a tab that was opened while these were being read.
-				const curGroup = s.groups[index]!;
-				const all = [...new Set([...curGroup.tabs, ...tabs])];
-				s.groups[index] = {
-					...curGroup,
-					tabs: [...pinned, ...all.filter((tab) => !pinned.includes(tab))],
-					active: curGroup.active ?? active,
-					...(pinned.length ? { pinned } : {}),
-				};
-			});
 		}
+		// The folder may have been changed for another while these were read.
 		if (!isCurrent()) return;
-		// Drop empty leading groups if Group 0's files were all deleted while a later group still has tabs.
+		// All sides at once, with the one in use: an editor takes the keyboard as it comes up when it is that one. Side by
+		// side, one after another, the first had it for good, and what was typed there was not what a save wrote.
 		setState((s) => {
-			if (s.groups.length > 1 && s.groups.some((g) => !g.tabs.length) && s.groups.some((g) => g.tabs.length > 0)) {
-				const keptIndices: number[] = [];
-				s.groups.forEach((g, i) => {
-					if (g.tabs.length > 0) keptIndices.push(i);
-				});
-				const mappedActive = keptIndices.indexOf(saved.activeGroup);
-				s.groups = s.groups.filter((g) => g.tabs.length > 0);
-				s.activeGroup = mappedActive >= 0 ? mappedActive : 0;
-			} else {
-				s.activeGroup = Math.min(saved.activeGroup, s.groups.length - 1);
+			// A tab may have been opened meanwhile: then that is where the person is.
+			const opened = Boolean(s.groups[s.activeGroup]?.active);
+			const groups = s.groups.map((group) => ({ ...group }));
+			for (const [index, group] of saved.groups.entries()) {
+				// A file may have gone while the others were read: it is no longer there to have a tab.
+				const tabs = read[index]!.filter((path) => docs.has(path));
+				while (groups.length <= index) groups.push({ tabs: [], active: null });
+				const cur = groups[index]!;
+				const pinned = (group.pinned ?? []).map(canonical).filter((path) => tabs.includes(path));
+				const last = group.active && tabs.includes(canonical(group.active)) ? canonical(group.active) : (tabs.at(-1) ?? null);
+				// The pinned stand first, also before a tab that was opened while these were being read.
+				const all = [...new Set([...pinned, ...cur.tabs, ...tabs])];
+				groups[index] = { ...cur, tabs: all, active: cur.active ?? last, ...(pinned.length ? { pinned } : {}) };
 			}
+			// A side none of whose files is there any more goes, but for the only one.
+			const used = groups.filter((group) => group.tabs.length);
+			const inUse = groups[opened ? s.activeGroup : saved.activeGroup];
+			s.groups = used.length ? used : groups.slice(0, 1);
+			s.activeGroup = Math.max(0, used.findIndex((group) => group === inUse));
 		});
 		// Unsaved text of a file that had no tab among those (the tabs are remembered by the window, the text by the
 		// app: one may be there without the other) gets a tab of its own.
