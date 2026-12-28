@@ -1,6 +1,8 @@
 # ADR 0026: The schema folder is kept by kind, and prompts are kept
 
-**Status:** Accepted
+**Status:** Accepted; extended by
+[ADR 0114](0114-a-column-that-its-table-does-not-have-is-noted.md) (a query is
+held against the described tables)
 **Date:** 2026-11-20
 **Decided by:** the user: "the schema directory would need to be split
 into multiple subdirectories", the database's schema "has to be its own

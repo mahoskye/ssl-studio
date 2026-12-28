@@ -470,9 +470,10 @@ export function formatDiagnosticsForPrompt(
 	if (!actionable.length) return "";
 	const errors = actionable.filter((d) => d.severity === 1).length;
 	const warnings = actionable.length - errors;
+	// A column that a table does not have is the app's own finding, and the server has not said it.
 	const isSslLsp =
-		/\.(ssl|srvscr|ds)$/i.test(fileLabel) ||
-		actionable.every((d) => d.source === "ssl-lsp" || d.source === "starlims-lsp");
+		!actionable.some((d) => d.source === "schema") &&
+		(/\.(ssl|srvscr|ds)$/i.test(fileLabel) || actionable.every((d) => d.source === "ssl-lsp" || d.source === "starlims-lsp"));
 	const labelPrefix = isSslLsp ? "LIVE STARLIMS-LSP DIAGNOSTICS" : "LIVE DIAGNOSTICS";
 	const header = `${labelPrefix} FOR ${fileLabel} (${errors} error${errors === 1 ? "" : "s"}, ${warnings} warning${warnings === 1 ? "" : "s"}):`;
 	const lines: string[] = [header];

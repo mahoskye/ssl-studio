@@ -57,6 +57,7 @@ import { lineEnds } from "../shared/fileKind";
 import { isTablePath, tableTextToWrite } from "../shared/csv";
 import { isPlanPath } from "./plan/model";
 import { recheckPlans, trackPlan } from "./plan/check";
+import { trackColumns } from "./columnCheck";
 import { trackDoc, trackJson, trackToml, trackXml } from "./docCheck";
 import { recall, remember } from "./graph/canvas";
 import { packPlaces, packTabs, packViews, placesKey, tabsKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
@@ -342,6 +343,8 @@ export const focusRequest = (() => {
 export const focusEditor = () => focusRequest.fire("editor");
 /** Shows a group's scripts as text or as blocks. The keyboard goes along: what is pressed next is for what is seen. */
 export function setEditorMode(group: number, mode: "text" | "blocks") {
+	const path = snapshot(state).groups[group]?.active;
+	if (path) viewChosen(path);
 	setState((s) => {
 		const g = s.groups[group];
 		if (g) g.mode = mode;
@@ -1508,14 +1511,13 @@ export async function closeWorkspace(): Promise<boolean> {
 	}
 }
 
-/** Opens a new independent Electrobun window (or a new browser tab in browser host). */
+/**
+ * Opens another window of the app. In the browser there is none to open: a second tab has the same folder, and what is
+ * unsaved in the one is kept in the place of what is unsaved in the other (ADR 0072).
+ */
 export async function openNewWindow(target?: string): Promise<void> {
-	const opened = await guarded(() => backend.newWindow(target));
-	if (opened) return;
-	if (typeof window !== "undefined" && typeof window.open === "function") {
-		const win = window.open(window.location?.href ?? "", "_blank", "noopener");
-		if (!win) notify("Pop-up blocked — allow pop-ups or open this URL in a new browser tab.");
-	}
+	if (await guarded(() => backend.newWindow(target))) return;
+	if (!inApp) notify("In the browser SSL Studio has one window. The app opens more.");
 }
 
 /** Restarts the language server (re-resolving `lspPath`) and refreshes `state.info` so Settings and StatusBar stay current. */
@@ -2328,12 +2330,12 @@ export const isUntitled = (path: string | null | undefined): path is string => B
 export const displayName = (path: string) => (isUntitled(path) ? path.slice("untitled:".length) : baseName(path));
 
 /** Plan view mode by file type per group (Source | Text | Chart). Defaults to Chart. */
-export function planMode(_path: string, group?: number): PlanViewMode {
-	const g = group ?? state.activeGroup;
-	return resolvePlanMode(state.groups[g]?.planMode, state.planViewMode);
+export function planMode(path: string, group?: number): PlanViewMode {
+	return shownAsText(path) ? "source" : groupPlanMode(group ?? state.activeGroup);
 }
 
-export function setPlanMode(_path: string, mode: PlanViewMode, group?: number) {
+export function setPlanMode(path: string, mode: PlanViewMode, group?: number) {
+	viewChosen(path);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
 		// The view set here is the one that plans open in from then on. The other half of a split, which may never have been
@@ -2352,28 +2354,42 @@ export function setPlanMode(_path: string, mode: PlanViewMode, group?: number) {
  * sides are lines, which a table took for rows and Live view for a quote. One the user turns to another view stays there.
  */
 const [conflicted, setConflicted] = createSignal<ReadonlyMap<string, "text" | "chosen">>(new Map());
-let inConflict: ReadonlySet<string> = new Set();
+/** Says which files are in conflict now. One that no longer is has the view of its group again, where it was read as text. */
 export function setConflictedPaths(paths: readonly string[]) {
-	// In conflict once more (the merge was given up, and made again): the view chosen the last time says nothing of this one.
-	const again = paths.filter((path) => !inConflict.has(path));
-	inConflict = new Set(paths);
-	if (again.some((path) => untrack(conflicted).get(path) === "chosen")) setConflicted((prev) => new Map([...prev, ...again.map((path) => [path, "text"] as const)]));
-	setConflicted((prev) => {
-		// One that is settled keeps its view while it is open: a save is no reason to turn the page under the hand.
-		const all = [...new Set([...paths, ...[...prev.keys()].filter((path) => docs.has(path))])];
-		return all.length === prev.size && all.every((path) => prev.has(path)) ? prev : new Map(all.map((path) => [path, prev.get(path) ?? "text"] as const));
-	});
+	const before = untrack(conflicted);
+	const turned = placesShown().filter(({ path, group }) => before.get(path) === "text" && !paths.includes(path) && untrack(() => !ownViewIsText(path, group)));
+	const root = workspaceKey(snapshot(state).workspace);
+	for (const { path, group, place } of turned) if (root) placesOf(root).set(inHalf(path, group), place);
+	// The text goes out of sight with the keyboard in it, and what is typed next would go nowhere.
+	const typing = turned.some(({ path }) => path === untrack(activePath)) && Boolean(document.activeElement?.closest?.(".monaco-editor"));
+	setConflicted((prev) => (paths.length === prev.size && paths.every((path) => prev.has(path)) ? prev : new Map(paths.map((path) => [path, prev.get(path) ?? "text"] as const))));
+	if (typing) queueMicrotask(focusEditor);
 }
-const shownAsText = (path: string) => conflicted().get(path) === "text";
+/** Whether the group shows a file as its text without a conflict too. */
+const ownViewIsText = (path: string, group: number) => {
+	const kind = shownAs(path);
+	if (kind === "table") return groupTableText(group);
+	if (kind === "chart") return groupPlanMode(group) === "source";
+	return kind === "document" ? groupMarkdownMode(group) === "source" : !inBlocks(path, group);
+};
+const groupPlanMode = (group: number) => resolvePlanMode(state.groups[group]?.planMode, state.planViewMode);
+const inBlocks = (path: string, group: number) => state.groups[group]?.mode === "blocks" && documents.get(path)?.model.getLanguageId() === "ssl";
+const groupMarkdownMode = (group: number) => resolveMarkdownMode(state.groups[group]?.mdMode, state.mdViewMode, state.settings.livePreview);
+const groupTableText = (group: number) => resolveTableTextMode(state.groups[group]?.tableText, state.tableTextDefault);
+/** Whether a file is shown as its text because it is in conflict, whatever its half shows others as. */
+export const shownAsText = (path: string) => conflicted().get(path) === "text";
 const viewChosen = (path: string) => {
 	if (untrack(conflicted).has(path)) setConflicted((prev) => new Map(prev).set(path, "chosen"));
 };
 
+/** Whether a half shows a script as blocks or as its text. */
+export function editorMode(path: string | null | undefined, group: number): "text" | "blocks" {
+	return path && shownAsText(path) ? "text" : (state.groups[group]?.mode ?? "text");
+}
+
 /** Obsidian-style Markdown mode by file type per group (Source | Live | Read). Allows Live + Read split side-by-side while keeping mode across documents. */
 export function markdownMode(path: string, group?: number): MarkdownViewMode {
-	if (shownAsText(path)) return "source";
-	const g = group ?? state.activeGroup;
-	return resolveMarkdownMode(state.groups[g]?.mdMode, state.mdViewMode, state.settings.livePreview);
+	return shownAsText(path) ? "source" : groupMarkdownMode(group ?? state.activeGroup);
 }
 export function setMarkdownMode(path: string, mode: MarkdownViewMode, group?: number) {
 	viewChosen(path);
@@ -2406,9 +2422,7 @@ export function syncLivePreviewMode(enabled: boolean) {
 
 /** Table/CSV view mode by file type per group (`true` = plain text, `false` = interactive table). */
 export function tableTextMode(path: string, group?: number): boolean {
-	if (shownAsText(path)) return true;
-	const g = group ?? state.activeGroup;
-	return resolveTableTextMode(state.groups[g]?.tableText, state.tableTextDefault);
+	return shownAsText(path) || groupTableText(group ?? state.activeGroup);
 }
 
 export function setTableTextMode(path: string, text: boolean, group?: number) {
@@ -2574,7 +2588,7 @@ function disposeDoc(doc: Doc) {
 }
 
 /**
- * Attaches the non-SSL document validator matching `languageId` (or plan path) using a scoped model
+ * Attaches the IDE's own check matching `languageId` (or plan path) using a scoped model
  * proxy so switching language mode cleanly stops timers, listeners, and markers without disposing the model.
  */
 function attachValidator(model: monaco.editor.ITextModel, path: string, languageId: string): (() => void) | undefined {
@@ -2586,7 +2600,8 @@ function attachValidator(model: monaco.editor.ITextModel, path: string, language
 	const wantsJson = languageId === "json" && !wantsPlan && !isJsoncPath(path);
 	const wantsToml = languageId === "toml";
 	const wantsXml = languageId === "xml";
-	if (!wantsPlan && !wantsDoc && !wantsJson && !wantsToml && !wantsXml) return undefined;
+	const wantsColumns = languageId === "ssl" || languageId === "sql";
+	if (!wantsPlan && !wantsDoc && !wantsJson && !wantsToml && !wantsXml && !wantsColumns) return undefined;
 
 	let stopped = false;
 	let cleaning = false;
@@ -2631,6 +2646,7 @@ function attachValidator(model: monaco.editor.ITextModel, path: string, language
 	else if (wantsJson) raw = trackJson(scoped);
 	else if (wantsToml) raw = trackToml(scoped);
 	else if (wantsXml) raw = trackXml(scoped);
+	else if (wantsColumns) raw = trackColumns(scoped, path);
 	if (typeof raw === "function") returnedDispose = raw as () => void;
 	else if (raw && typeof (raw as monaco.IDisposable).dispose === "function") returnedDispose = () => (raw as monaco.IDisposable).dispose();
 	if (!cleanups.length && !returnedDispose) {
@@ -3114,9 +3130,10 @@ export async function openFile(path: string, options: { group?: number; reveal?:
 		const cur = snapshot(state);
 		if (cur.centerView !== "editors" || cur.groups[cur.activeGroup]?.active !== path) return;
 		revealSignal.fire(path);
-		// Opened to stay (a double click, Enter in a list of files): the keyboard goes to it, also when it was already
-		// showing for a look and the editor had no change of file to hear of.
-		if (options.keep && !wasLook && !options.quiet) focusEditor();
+		// Opened to be worked on (a double click, Enter in a list of files, a plan or a document just made): the keyboard
+		// goes to it, also when it was already showing for a look and the editor had no change of file to hear of. From
+		// the palette it went back to where it had been before: what was typed for a new chart went to the agent.
+		if (!options.preview && !wasLook && !options.quiet && !options.duringReview && !options.reveal?.preserveFocus) focusEditor();
 	});
 }
 

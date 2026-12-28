@@ -20,6 +20,7 @@ import { formatJson, jsonOpenedOut } from "../../shared/jsonFormat";
 import { LANGUAGES, languageFor, languageName, type LanguageDef } from "../../shared/languages";
 import { isDataSourceName } from "../../shared/lexicalTokens";
 import { splitAtLine } from "../../shared/sqlDataSource";
+import { SQL_GRAMMAR } from "./sqlGrammar";
 import { baseName } from "../../shared/paths";
 import { backend } from "../backend";
 import { selectedLines } from "../lsp/edits";
@@ -178,6 +179,8 @@ for (const [id, grammar, configuration] of [
 	monaco.languages.setMonarchTokensProvider(id, grammar);
 	monaco.languages.setLanguageConfiguration(id, configuration as monaco.languages.LanguageConfiguration);
 }
+
+monaco.languages.setMonarchTokensProvider("sql", SQL_GRAMMAR);
 
 /** What each grammar puts after its tokens' names: "string.sql", "key.toml". */
 export const DOCUMENT_POSTFIXES: readonly string[] = [
