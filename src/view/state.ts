@@ -516,8 +516,16 @@ export const snapshotUnsavedPaths = () => {
 	return Object.keys(dirty).filter((path) => dirty[path]);
 };
 
+/**
+ * The file the typed text belongs to (a view that names none is asked for every file), and whether it finds its place
+ * again by a name, as the step of a chart does: an edit elsewhere in the file then leaves its box alone.
+ */
+export type TypedFor = { of?: () => string | null | undefined; stays?: boolean };
 /** The views that keep typed text outside the document, each by how it puts that text in, with how it says whether it has any (where it can). */
-const pendingEdits = new Map<() => void, (() => boolean) | undefined>();
+const pendingEdits = new Map<() => void, TypedFor & { typed?: () => boolean }>();
+const isFor = (each: TypedFor, path?: string) => path === undefined || (each.of?.() ?? path) === path;
+/** Whether something is typed and in no document yet, in a box of this file where one is named. */
+const typedSomewhere = (path?: string) => [...pendingEdits.values()].some((each) => isFor(each, path) && each.typed?.());
 /** Whether the backend was last told that such a view may have text now. */
 let holdingTold = false;
 
@@ -531,7 +539,7 @@ let holdingTold = false;
  */
 function tellHolding() {
 	let holding = false;
-	for (const typed of pendingEdits.values()) {
+	for (const { typed } of pendingEdits.values()) {
 		try {
 			if (!typed || typed()) holding = true;
 		} catch {
@@ -539,7 +547,7 @@ function tellHolding() {
 		}
 		if (holding) break;
 	}
-	if (turnsLater && ![...pendingEdits.values()].some((typed) => typed?.())) {
+	if (turnsLater && !typedSomewhere()) {
 		turnsLater = false;
 		queueMicrotask(() => setConflictedPaths(inConflict));
 	}
@@ -551,9 +559,11 @@ function tellHolding() {
 // A view that says whether it has typed text is asked again after what can change the answer: a key, text put in a
 // field, a field left. A moment after, when the view has heard of it too.
 let holdingAsked = false;
+/** When something was last typed in a field, by `performance.now()`. */
+let typedAt = -Infinity;
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
 	const askAgain = () => {
-		if (holdingAsked || ![...pendingEdits.values()].some(Boolean)) return;
+		if (holdingAsked || ![...pendingEdits.values()].some((each) => each.typed)) return;
 		holdingAsked = true;
 		setTimeout(() => {
 			holdingAsked = false;
@@ -561,15 +571,16 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 		}, 0);
 	};
 	for (const type of ["keydown", "input", "focusout"]) window.addEventListener(type, askAgain, true);
+	window.addEventListener("input", () => void (typedAt = performance.now()), true);
 }
 
 /**
  * A view that keeps what is being typed outside the document until it is committed (a table's open cell) says
- * here how to put it in, and with `typed`, where it can, whether it has any such text now. Returns how to take that
- * back, for when the view goes.
+ * here how to put it in, and with `typed`, where it can, whether it has any such text now, and what file it is for.
+ * Returns how to take that back, for when the view goes.
  */
-export function holdsPendingEdit(commit: () => void, typed?: () => boolean): () => void {
-	pendingEdits.set(commit, typed);
+export function holdsPendingEdit(commit: () => void, typed?: () => boolean, what: TypedFor = {}): () => void {
+	pendingEdits.set(commit, { ...what, typed });
 	tellHolding();
 	return () => {
 		pendingEdits.delete(commit);
@@ -580,11 +591,16 @@ export function holdsPendingEdit(commit: () => void, typed?: () => boolean): () 
 /**
  * Puts what is still being typed in such a view into its document. Before a save, a close of a tab, and the
  * question about unsaved changes: the document does not have the text until then, so a save wrote the file
- * without it, and a close found nothing unsaved, asked nothing, and dropped it.
+ * without it, and a close found nothing unsaved, asked nothing, and dropped it. With a `path`, only what is for that file.
  */
-export function commitPendingEdits() {
-	for (const commit of [...pendingEdits.keys()]) {
+export function commitPendingEdits(path?: string) {
+	putIn((each) => isFor(each, path));
+}
+
+function putIn(which: (each: TypedFor) => boolean) {
+	for (const [commit, each] of [...pendingEdits]) {
 		try {
+			if (!which(each)) continue;
 			commit();
 		} catch (e) {
 			log(`what was being typed could not be put in the document: ${e instanceof Error ? e.message : String(e)}`);
@@ -592,6 +608,22 @@ export function commitPendingEdits() {
 	}
 	// What was typed is in its document now: a view that says so is no longer one the window waits for.
 	tellHolding();
+}
+
+/** How long nothing is typed before a word is taken to be at its end, and how long that is waited for, in milliseconds. */
+const WORD_ENDS = 1200;
+const WORD_WAITS = 10_000;
+
+/**
+ * Before somebody else's change is put into an open file (the agent's, or one made on the disk): what is typed in a box
+ * for a place in that file, a line or a cell, goes in first, since the place may be another's after it. Not in the middle
+ * of a word, as the box is gone then and the rest is typed into nothing. A box that finds its place by name stays open.
+ */
+export async function settleTyping(path: string, sinceTyped = () => performance.now() - typedAt) {
+	const placed = (each: TypedFor) => !each.stays && each.of?.() === path;
+	const until = performance.now() + WORD_WAITS;
+	while (performance.now() < until && sinceTyped() < WORD_ENDS && [...pendingEdits.values()].some((each) => placed(each) && each.typed?.())) await new Promise((done) => setTimeout(done, 100));
+	putIn(placed);
 }
 
 /** What each group shows: its tab, and the view that tab is in. When it changes, the view that was there is taken away. */
@@ -2380,8 +2412,8 @@ export function setConflictedPaths(paths: readonly string[]) {
 	turnsLater = false;
 	if (entering.length) {
 		// The view goes, and a box that is open in it.
-		commitPendingEdits();
-		if ([...pendingEdits.values()].some((typed) => typed?.())) {
+		for (const { path } of entering) commitPendingEdits(path);
+		if (entering.some(({ path }) => typedSomewhere(path))) {
 			turnsLater = true;
 			now = new Map([...now].filter(([path]) => !entering.some((each) => each.path === path)));
 		}
@@ -4694,13 +4726,17 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 		}
 		return;
 	}
-	if (cur.dirty[path]) {
-		const known = cur.conflicts[path] === true;
+	// A line or a cell that is being typed in is an unsaved change like any other. Its box was taken away as the file was
+	// read anew, with what stood in it.
+	await settleTyping(path);
+	if (workspaceResetEpoch() !== startEpoch || docs.get(path) !== doc || doc.model.isDisposed()) return;
+	if (cur.dirty[path] || isUnsaved(path)) {
+		const known = snapshot(state).conflicts[path] === true;
 		setState((s) => {
 			s.conflicts[path] = true;
 		});
 		if (!known) notifyMarked("changed", [path], `${baseName(path)} changed on disk while you have unsaved edits. Saving will ask which to keep.`);
-	} else if (!cur.dirty[path] && cur.workspace && isInsideWorkspace(path, cur.workspace)) {
+	} else if (cur.workspace && isInsideWorkspace(path, cur.workspace)) {
 		applyFileToDoc(path, doc, file);
 		log(`reloaded ${path} after an external change`);
 	}

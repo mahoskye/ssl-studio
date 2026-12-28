@@ -10,7 +10,7 @@ import type { DocFile } from "../../shared/protocol";
 import { tablesSaid } from "../../shared/schemaIndex";
 import { codeMatchesRef } from "../../shared/workContext";
 import type { Drift, Reading } from "./built";
-import { offsetFor, type LayoutDirection } from "./chart";
+import { offsetFor, standsOff, type LayoutDirection } from "./chart";
 import { nextNodeId, nodeDocsOf, nodeLines, parsePlan, planTestsOf, setNodeOffset, type Finding, type NodeKind, type Plan, type PlanEdge, type PlanGroup, type PlanNode, type PlanOffset } from "./model";
 
 // --- reply blocks ----------------------------------------------------------------
@@ -1450,7 +1450,7 @@ export function mermaidToPlan(mermaidSource: string, title?: string): Plan | nul
 
 // --- pure Plan multi-select, align, distribute & copy/paste helpers (Wave 4.4) ---
 
-export type NodeRect = { id: string; x: number; y: number; width: number; height: number };
+export type NodeRect = { id: string; x: number; y: number; width: number; height: number; drawn?: { x: number; y: number } };
 export type AlignAction = "left" | "center" | "top" | "distribute-h" | "distribute-v";
 export type PlanClipboard = {
 	nodes: PlanNode[];
@@ -1512,12 +1512,13 @@ export function batchOffsetPlanNodes(
 	dx: number,
 	dy: number,
 	dir: LayoutDirection = "DOWN",
+	drawn?: (id: string) => { x: number; y: number } | undefined,
 ): Plan {
 	if (!ids.size || (Math.abs(dx) < 1 && Math.abs(dy) < 1)) return plan;
 	let next = plan;
 	for (const node of plan.nodes) {
 		if (!ids.has(node.id)) continue;
-		const cur = offsetFor(node.offset, dir);
+		const cur = standsOff(node.offset, dir, drawn?.(node.id));
 		const offset: PlanOffset = {
 			x: Math.round(cur.x + dx),
 			y: Math.round(cur.y + dy),
@@ -1604,7 +1605,7 @@ export function alignPlanNodes(
 		if (Math.abs(d.dx) < 0.5 && Math.abs(d.dy) < 0.5) continue;
 		const node = plan.nodes.find((n) => n.id === id);
 		if (!node) continue;
-		const cur = offsetFor(node.offset, dir);
+		const cur = standsOff(node.offset, dir, boxes.find((b) => b.id === id)?.drawn);
 		const offset: PlanOffset = {
 			x: Math.round(cur.x + d.dx),
 			y: Math.round(cur.y + d.dy),
@@ -1666,16 +1667,19 @@ export function pastePlanSelection(
 	let alreadyHasStart = plan.nodes.some((n) => n.kind === "start");
 	let working: Plan = { ...plan, nodes: [...plan.nodes], edges: [...plan.edges] };
 	const pastedIds: string[] = [];
+	// Beside the originals, where any of them is still there to be covered.
+	const beside = clip.nodes.some((src) => plan.nodes.some((n) => n.id === src.id)) ? shift : 0;
 
 	for (const src of clip.nodes) {
-		const freshId = nextNodeId(working);
+		// What was cut is put back as what it was: its code, its tests and its documents go by its number.
+		const freshId = samePlan && ![...working.nodes, ...working.groups].some((each) => each.id === src.id) ? src.id : nextNodeId(working);
 		idMap.set(src.id, freshId);
 		pastedIds.push(freshId);
 		const curOff = offsetFor(src.offset, dir);
-		const nextOffset: PlanOffset | null = samePlan
+		const nextOffset: PlanOffset | null = samePlan && (curOff.x + beside || curOff.y + beside)
 			? {
-					x: Math.round(curOff.x + shift),
-					y: Math.round(curOff.y + shift),
+					x: Math.round(curOff.x + beside),
+					y: Math.round(curOff.y + beside),
 					...(dir === "RIGHT" ? { dir: "RIGHT" } : {}),
 				}
 			: null;
@@ -1693,6 +1697,12 @@ export function pastePlanSelection(
 				resolvedGroup = src.group;
 			} else if (copiedName) {
 				resolvedGroup = groupByName.get(copiedName.trim().toLowerCase());
+				// The stage went with the last step that was cut out of it, and comes back with the first.
+				if (!resolvedGroup && freshId === src.id && !working.groups.some((g) => g.id === src.group)) {
+					working = { ...working, groups: [...working.groups, { id: src.group, name: copiedName }] };
+					stageNames.set(src.group, copiedName);
+					resolvedGroup = src.group;
+				}
 			}
 		}
 

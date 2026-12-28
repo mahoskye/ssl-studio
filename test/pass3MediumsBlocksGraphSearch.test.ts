@@ -369,15 +369,15 @@ describe("Blocks — a change that cannot be made says why (finding 3)", () => {
 		// An inline edit checks the tree before it closes the editor, and says why when it stays open.
 		const edit = between(src, "const commitEdit = (n: Node, text: string, leaving = false) => {", "const drop = (e: DragEvent, line: number) => {");
 		expect(edit.indexOf("if (!placeKnown(model) || !within(n)) {")).toBeGreaterThan(0);
-		expect(edit.indexOf("if (!placeKnown(model) || !within(n)) {")).toBeLessThan(edit.indexOf("\n\t\tsetEditing(null);"));
-		expect(edit).toContain('notify(staleNotice(staleReason(state.lsp.state, session.answering), "edit"))');
+		expect(edit.indexOf("if (!placeKnown(model) || !within(n)) {")).toBeLessThan(edit.indexOf("\n\t\tshutBox();"));
+		expect(edit).toContain('keepOpen(staleNotice(staleReason(state.lsp.state, session.answering), "edit"))');
 		const condition = between(src, "const commitCondition = (n: Node, value: string, leaving = false) => {", "const commitEdit = (n: Node, text: string, leaving = false) => {");
-		expect(condition.indexOf("if (!placeKnown(model))")).toBeLessThan(condition.indexOf("\n\t\tsetEditing(null);"));
-		expect(condition).toContain('notify(staleNotice(staleReason(state.lsp.state, session.answering), "edit"))');
+		expect(condition.indexOf("if (!placeKnown(model))")).toBeLessThan(condition.indexOf("\n\t\tshutBox();"));
+		expect(condition).toContain('keepOpen(staleNotice(staleReason(state.lsp.state, session.answering), "edit"))');
 		// An edit kept open is not closed by opening another, and Escape drops it from anywhere in the view.
 		expect(src).toContain('if (open && open !== key) return notify("Another edit is still open here. Confirm it, or press Escape to drop it, first.");');
 		expect(src).not.toContain("onDblClick={() => setEditing(p.node.key)}");
-		expect(src).toContain('if (editing() && e.key === "Escape") return e.preventDefault(), e.stopPropagation(), void setEditing(null);');
+		expect(src).toContain('if (editing() && e.key === "Escape") return e.preventDefault(), e.stopPropagation(), shutBox();');
 		// Move, wrap, delete and drop go through the check that says why.
 		expect(src).toContain('if (open) notify(staleNotice(staleReason(state.lsp.state, session.answering), "change"));');
 		for (const [from, to] of [

@@ -277,6 +277,8 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Settled conflict | Stayed raw text | A document, table, chart or script has the view back that it had (ADR 0110, `REQ-26`). |
 | `2026-12-27` | Fetch, other branch | Nothing new | It says which branches and tags came, also when none is for the current one (`REQ-21`). |
 | `2026-12-27` | Stashes | In the palette only | A row under the changes says how many; it opens to their messages (`REQ-09`). |
+| `2026-12-27` | Typing after a save | Into a table's cell | A settled file has its view back once nothing of it is unsaved and no mark is left (`REQ-26`). |
+| `2026-12-27` | Conflict in Blocks | Open box taken away | What is typed in a box is handed over before the view turns to text (`REQ-26`). |
 
 ## 6. Verification & Traceability
 

@@ -1708,6 +1708,7 @@ const META_FRONTMATTER_FIELDS: readonly [string, string][] = [
 	["status", "Status"],
 	["type", "Type"],
 	["priority", "Priority"],
+	["due", "Due"],
 	["release", "Release"],
 	["version", "Version"],
 	["owner", "Owner"],

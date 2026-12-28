@@ -238,6 +238,7 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-27` | Jira table, no head | Lines with bars | Its first row is the heading, as with a table from a page (`REQ-09`). |
 | `2026-12-27` | List under a step | A list of its own | Word files and pages keep it under the step, and the numbers go on (`REQ-22`). |
 | `2026-12-27` | Import a document | Browsed each time | The project's Word files and pages are offered first, the newest on top (`REQ-22`). |
+| `2026-12-27` | A ticket's due date | Not in the export | `due` stands in the head of the Word export and is offered as a property (`REQ-20`). |
 
 ## 6. Verification & Traceability
 

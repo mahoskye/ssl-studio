@@ -768,6 +768,7 @@ const YAML_KEY_SUGGESTIONS: readonly [string, string][] = [
 	["reviewer", "Document reviewer"],
 	["release", "Target release / sprint"],
 	["priority", "Priority level"],
+	["due", "Day the ticket is due (YYYY-MM-DD)"],
 ];
 
 /** Pure completion resolver for Table cells, Callout bodies, and inline YAML `<textarea>` editors. */

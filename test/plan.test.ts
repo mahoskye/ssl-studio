@@ -9,6 +9,13 @@ const codes = (plan: Plan) => checkPlan(plan).map((f) => f.code);
 const flow = (plan: Plan) => plan.edges.map((e) => `${e.from}>${e.to}${e.label ? `:${e.label}` : ""}`);
 
 describe("reading and printing a plan", () => {
+	test("a new step has a number that no code and no test of a step that is gone still goes by", () => {
+		const step = addAfter(newPlan("Levels"), "n1", "step", "Read the gauge");
+		const built = { ...step.plan, built: { units: [{ name: "ReadGauge", nodes: [step.select] }] }, tests: [{ id: "t1", title: "At noon", node: "n7" }] } as unknown as Plan;
+		const without = removeNode(built, step.select!)!.plan;
+		expect(addAfter({ ...without, tests: undefined } as unknown as Plan, "n1").select).toBe("n4");
+		expect(addAfter({ ...without, tests: built.tests } as Plan, "n1").select).toBe("n8");
+	});
 	test("names a plan by its file", () => {
 		expect(isPlanPath("design/Release.plan.json")).toBe(true);
 		expect(isPlanPath("settings.json")).toBe(false);

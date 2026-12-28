@@ -1472,12 +1472,13 @@ describe("Planning Mode — Bridge, Runtime Automation, Hygiene & Source Contrac
 
 	test("[REQ-24][CTR-06][ERR-09] P2-2 (Pass 1 QA ratchet): RO chart context menus & more() disable mutating actions, apply() returns boolean, and reverseSelectedEdge/createDocForStep check it", () => {
 		const planViewSrc = readSrc("src/view/plan/PlanView.tsx");
-		const applyFn = between(planViewSrc, "const apply = (next: Plan, selectId?: string | null)", "const applyEdit =");
+		const applyFn = between(planViewSrc, "const apply = (next: Plan, selectId?: string | null, way", "const applyEdit =");
 		expect(applyFn).toContain("notifyReadOnly()");
 		expect(applyFn).toContain("if (!applyText(props.path, printed)) return false");
 
 		const revFn = between(planViewSrc, "const reverseSelectedEdge =", "const resetEdgeRoute =");
-		expect(revFn).toContain("if (!apply(reverseEdge(p, e.from, e.to))) return");
+		// The arrow that is chosen then goes with the edit: one that was refused chooses nothing.
+		expect(revFn).toContain("apply(reverseEdge(p, e.from, e.to), undefined, { from: e.to, to: e.from });");
 
 		const createDocFn = between(planViewSrc, "const createDocForStep = async (", "const runAlign =");
 		expect(createDocFn).toContain("if (!latest || !apply(addNodeDoc(latest, node.id, rel))) return");
@@ -2311,7 +2312,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		let buttons: { x: number; y: number; width: number; height: number } | null = null;
 		const buttonsAt = (place: typeof buttons) => void (buttons = place);
 		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step; what is given a function is what the last step is made of), leaves the tab. Says where the chart stood then. */
-		const shown = async (size: { width: number; height: number }, ...keys: (string | ((part: (is: (props: any) => boolean) => any) => void))[]) => {
+		const shown = async (size: { width: number; height: number }, ...keys: (string | ((part: (is: (props: any) => boolean) => any, wordsBox: () => { value: string; press: (key: string) => void }) => void))[]) => {
 			let page: any;
 			const drawn = <T,>(draw: () => T): T => {
 				g.__sslCaptureJsx = true;
@@ -2337,12 +2338,21 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				await new Promise((next) => setTimeout(next, 5));
 				flush();
 				const event = { preventDefault() {}, stopPropagation() {}, target: el, currentTarget: el };
+				/** The box that the words of a step are typed in, as it is drawn once it is open. */
+				const wordsBox = () => {
+					const open = part((props) => props.keyed && Boolean(props.when?.node) && typeof props.children === "function");
+					const input = runWithOwner(owner, () => drawn(() => open.children(open.when).props));
+					const box = { value: "", isConnected: true, focus() {}, select() {}, press: (key: string) => input.onKeyDown({ ...event, key, currentTarget: box }) };
+					input.ref(box);
+					flush();
+					return box;
+				};
 				for (const key of keys) {
 					if (typeof key === "function" || key === "click" || key === "dblclick") {
 						const all = part((props) => typeof props.children === "function" && Array.isArray(props.each) && props.each.includes("n3"));
 						const one = runWithOwner(owner, () => drawn(() => all.children("n3").props));
 						const step = runWithOwner(owner, () => drawn(() => one.children(() => one.when).props));
-						if (typeof key === "function") key((is) => find(step.children, is));
+						if (typeof key === "function") key((is) => find(step.children, is), wordsBox);
 						else if (key === "click") heard.click?.(), step.onClick(event);
 						else step.onDblClick(event);
 					} else canvas.onKeyDown({ ...event, key: key.replace("ctrl+", ""), ctrlKey: key.startsWith("ctrl+") });
@@ -2447,6 +2457,14 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 			// Several: all of them are chosen again, so a second Delete takes the same ones.
 			await shown(wide, "ctrl+a", "Delete", () => expect(plan().nodes).toEqual([]), "ctrl+z", () => expect(plan().nodes).toHaveLength(ids.length), "Delete", () => expect(plan().nodes).toEqual([]), "ctrl+z");
 			expect(plan().nodes.map((n: any) => n.id)).toEqual(ids);
+			// A step made while an arrow was chosen is what is chosen when it is made again, and not the arrow.
+			choose("n2");
+			await shown(wide, "e", "b", (_, wordsBox) => wordsBox().press("Escape"), "ctrl+z", "ctrl+y", () => expect(plan().nodes).toHaveLength(ids.length + 1), "Delete", () => expect(plan().nodes.map((n: any) => n.id)).toEqual(ids), "ctrl+z", "ctrl+z");
+			// And an arrow that was deleted is chosen again by the undo: a second Delete takes the same one.
+			const [first] = plan().edges;
+			choose(first.from);
+			await shown(wide, "e", "Delete", () => expect(plan().edges).toHaveLength(ids.length - 2), "ctrl+z", "ctrl+y", "ctrl+z", () => expect(plan().edges).toHaveLength(ids.length - 1), "Delete", () => expect(plan().edges).toHaveLength(ids.length - 2), "ctrl+z");
+			expect(plan().nodes.map((n: any) => n.id)).toEqual(ids);
 		} finally {
 			done();
 		}
@@ -2513,6 +2531,53 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 			// Nothing is chosen: nothing is cut.
 			setState((s) => void (s.cursor = { ...s.cursor, line: 1 }));
 			await shown({ width: 1200, height: 800 }, "Escape", "ctrl+x", () => expect(texts()).toEqual(before));
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-06] Ctrl+X with an arrow chosen takes nothing away and says so, and what is cut comes back as the same step", async () => {
+		const { path, shown, done } = drawnChart();
+		const now = () => JSON.parse(documents.get(path)!.model.getValue());
+		const choose = (id: string) => (setState((s) => void (s.cursor = { ...s.cursor, line: 1 + documents.get(path)!.model.getValue().split("\n").findIndex((line) => line.includes(`"id": "${id}"`)) })), flush());
+		const [nodes, edges] = [now().nodes, now().edges];
+		try {
+			choose("n2");
+			await shown({ width: 1200, height: 800 }, "e", "ctrl+x", () => expect([now().nodes, now().edges]).toEqual([nodes, edges]));
+			expect(snapshot(state).messages.at(-1)?.text).toContain("An arrow cannot be cut");
+			choose("n2");
+			await shown({ width: 1200, height: 800 }, "ctrl+x", () => expect(now().nodes.map((n: any) => n.id)).not.toContain("n2"), "ctrl+v");
+			// Its code and its tests go by its number; and it stands where it stood, as nothing is left there to cover.
+			expect(now().nodes.find((n: any) => n.id === "n2")).toEqual(nodes.find((n: any) => n.id === "n2"));
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-04] the words of a step are left as they became meanwhile where nothing was typed, and given back where the step is gone", async () => {
+		const { path, shown, done } = drawnChart();
+		const model = documents.get(path)!.model;
+		const plan = () => JSON.parse(model.getValue());
+		const { printPlan } = await import("../src/view/plan/model");
+		const change = (to: (plan: any) => void) => {
+			const next = plan();
+			to(next);
+			model.setValue(printPlan(next));
+			flush();
+		};
+		const words = () => plan().nodes.find((n: any) => n.id === "n2")?.text;
+		const wide = { width: 1200, height: 800 };
+		setState((s) => void (s.cursor = { ...s.cursor, line: 1 + model.getValue().split("\n").findIndex((line: string) => line.includes('"id": "n2"')) }));
+		flush();
+		let box: { value: string; press: (key: string) => void };
+		try {
+			await shown(wide, "F2", (_, wordsBox) => void (box = wordsBox()), () => change((p) => void (p.nodes.find((n: any) => n.id === "n2").text = "Read the gauge")), () => box.press("Enter"));
+			expect(words()).toBe("Read the gauge");
+			await shown(wide, "F2", (_, wordsBox) => void ((box = wordsBox()).value = "Read the gauge twice"), () => box.press("Enter"));
+			expect(words()).toBe("Read the gauge twice");
+			await shown(wide, "F2", (_, wordsBox) => void ((box = wordsBox()).value = "Read it at noon"), () => change((p) => void ((p.nodes = p.nodes.filter((n: any) => n.id !== "n2")), (p.edges = []))), () => box.press("Enter"));
+			expect(words()).toBeUndefined();
+			expect(snapshot(state).messages.at(-1)).toMatchObject({ text: expect.stringContaining("“Read it at noon”"), action: { label: "Copy it" } });
 		} finally {
 			done();
 		}

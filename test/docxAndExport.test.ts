@@ -76,6 +76,7 @@ describe("DOCX writer fidelity (images, Mermaid PNGs, hyperlinks, footnotes, met
 				"---",
 				"ticket: LIMS-204",
 				"status: approved",
+				"due: 2027-01-21",
 				"version: 1.2",
 				"owner: Lab Ops",
 				"approved-by: QA Lead",
@@ -178,6 +179,7 @@ describe("DOCX writer fidelity (images, Mermaid PNGs, hyperlinks, footnotes, met
 
 			// Metadata table + footnotes
 			expect(docXml).toContain("Approved by");
+			expect(docXml).toMatch(/>Due<[\s\S]{0,600}>2027-01-21</);
 			expect(docXml).toContain("QA Lead");
 			expect(docXml).toContain("v2.4");
 			expect(docXml).toContain('<w:vertAlign w:val="superscript"/>');

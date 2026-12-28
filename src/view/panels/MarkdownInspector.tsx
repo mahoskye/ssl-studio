@@ -1722,10 +1722,12 @@ export function MarkdownInspector() {
 		const openedOn = untrack(() => activeMdDoc());
 		const commit = (typed: string) => {
 			cancelled = true;
+			box.done();
 			const cur = editingProp();
 			if (cur) commitInlinePropertyEdit(cur.key, cur.value, typed, cur.isDate, openedOn);
 		};
-		const box = typedBox(holdsPendingEdit);
+		// The property is found again by its name.
+		const box = typedBox(holdsPendingEdit, { of: () => openedOn?.path, stays: true });
 		onCleanup(box.release);
 		return (
 			<input
@@ -2031,6 +2033,7 @@ export function MarkdownInspector() {
 								},
 								// Only while the box has text the document does not: an open box with nothing held keeps no window open.
 								() => Boolean(box && box.value !== yamlBoxWritten),
+								{ of: () => yamlBoxDoc?.path },
 							);
 							// And when the box itself is taken away. A microtask later, because that is inside an update; and
 							// for the document the box was open on, which may not be the one shown by then.

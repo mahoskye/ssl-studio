@@ -31,10 +31,11 @@ flow chart goes by Excalidraw and Miro. The layout itself stays ELK's.
   cut, or left out, before it does.
 - **Under 27 % the names of the stages stand for the steps in them,** and only
   steps in no stage keep names of their own.
-- **What somebody has moved by hand keeps the distance it was given.**
+- **What somebody has moved by hand stays where it was put.** Its distance in
+  the plan counts from the layout's own place, as before; only an end without
+  one is drawn in.
 
 ## Consequences
 
-- An end that was moved by hand before this shifts once with its new place.
 - The words from afar are for finding a place. To read or write a step one goes
   nearer, as before.

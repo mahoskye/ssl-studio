@@ -1795,6 +1795,22 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 				expect([names(model)[1], chosen()]).toEqual(["GaugeLevel;~", "GaugeLevel"]);
 			});
 		});
+		test("undo of an edit made elsewhere since does not go to the card that was moved before it", async () => {
+			await mounted(async ({ model, key, chosen, settle }) => {
+				await key("ArrowDown", { altKey: true });
+				await key("ArrowDown");
+				expect(chosen()).toBe("RainSum");
+				const moved = model.getValue();
+				model.pushStackElement();
+				model.pushEditOperations([], [{ range: { startLineNumber: 10, startColumn: 1, endLineNumber: 10, endColumn: 12 }, text: "\t:RETURN 4;" }]);
+				model.pushStackElement();
+				await settle();
+				await key("z", { ctrlKey: true });
+				expect([model.getValue(), chosen()]).toEqual([moved, "RainSum"]);
+				await key("z", { ctrlKey: true });
+				expect(chosen()).toBe("GaugeLevel");
+			});
+		});
 		test("the card that comes up is chosen after one is deleted, and the deleted one after an undo", async () => {
 			await mounted(async ({ model, key, chosen }) => {
 				const { currentDialogOverlay, finishDialogOverlay } = await import("../src/view/dialogs");

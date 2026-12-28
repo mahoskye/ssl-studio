@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { estimateWidth } from "../src/view/graph/canvas";
-import { applyRouteOffsets, backEdges, besideLine, chartGraph, codeIndicator, compactRoutes, cycleEdge, describeEdge, describeNode, edgeHandles, edgeMidpoint, endsDrawnIn, FAR_LETTERS, fitRegionBounds, KEYS, labelPoint, leastHiding, LINE, namesBeside, NO_WORDS, offsetFor, onDiamond, orthogonalRoute, placeEdgeLabel, REGION_PADDING, rerouteMovedEdge, routeOf, sizeNode, statusMark, statusWords, wordsFromAfar, wrapText } from "../src/view/plan/chart";
+import { alignPlanNodes, batchOffsetPlanNodes } from "../src/view/plan/assist";
+import { applyRouteOffsets, backEdges, besideLine, chartGraph, codeIndicator, compactRoutes, cycleEdge, describeEdge, describeNode, edgeHandles, edgeMidpoint, endsDrawnIn, FAR_LETTERS, fitRegionBounds, KEYS, labelPoint, leastHiding, LINE, namesBeside, NO_WORDS, offsetFor, onDiamond, orthogonalRoute, placeEdgeLabel, REGION_PADDING, rerouteMovedEdge, routeOf, sizeNode, standsOff, statusMark, statusWords, wordsFromAfar, wrapText } from "../src/view/plan/chart";
 import { parsePlan, type NodeKind, type Plan } from "../src/view/plan/model";
 
 const read = (path: string) => parsePlan(readFileSync(join(import.meta.dir, "..", path), "utf8")).plan!;
@@ -775,5 +776,22 @@ describe("the ends of a chart as ELK placed them", () => {
 		const turned = <B extends { x: number; y: number; width: number; height: number }>(b: B) => ({ ...b, x: b.y, y: b.x, width: b.height, height: b.width });
 		const down = endsDrawnIn([...steps, ...ends].map(turned), ways.map((w) => ({ ...w, points: w.points.map((p) => ({ x: p.y, y: p.x })) })), isEnd, "RIGHT");
 		expect(down.boxes.filter((b) => isEnd(b.id)).map((b) => b.y)).toEqual([268, 268, 268, 268]);
+	});
+});
+
+describe("the place of an end", () => {
+	test("[REQ-05] is where it was put by hand, and beside its question otherwise; a key moves it on from where it is seen", () => {
+		const drawn = { x: -89, y: 0 };
+		// Moved before ends were drawn in at all: what is in the plan is its distance from the layout's own place.
+		expect(standsOff({ x: -80, y: 12 }, "DOWN", drawn)).toEqual({ x: -80, y: 12 });
+		expect(standsOff(undefined, "DOWN", drawn)).toEqual(drawn);
+		// Moved in the chart that goes across: in this one it was not.
+		expect(standsOff({ x: 40, y: 0, dir: "RIGHT" }, "DOWN", drawn)).toEqual(drawn);
+		expect(standsOff(undefined, "DOWN")).toEqual({ x: 0, y: 0 });
+		const plan = { process: "Levels", groups: [], nodes: ["n1", "n2"].map((id) => ({ id, kind: "end" as const, text: id })), edges: [] };
+		const places = (moved: any) => moved.nodes.map((n: any) => n.offset);
+		expect(places(batchOffsetPlanNodes(plan as any, new Set(["n1", "n2"]), 12, 0, "DOWN", (id) => (id === "n1" ? drawn : undefined)))).toEqual([{ x: -77, y: 0 }, { x: 12, y: 0 }]);
+		const boxes = [{ id: "n1", x: 100, y: 0, width: 80, height: 30, drawn }, { id: "n2", x: 60, y: 90, width: 80, height: 30 }];
+		expect(places(alignPlanNodes(plan as any, new Set(["n1", "n2"]), boxes, "left", "DOWN"))).toEqual([{ x: -129, y: 0 }, undefined]);
 	});
 });

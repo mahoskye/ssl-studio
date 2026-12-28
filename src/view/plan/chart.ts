@@ -943,6 +943,15 @@ export function offsetFor(offset: PlanOffset | undefined, dir: LayoutDirection):
 	return { x: offset.x, y: offset.y };
 }
 
+/**
+ * How far a step stands from where ELK put it: as it was moved by hand, or else as far as it was drawn in to its
+ * question (`drawn`, of `endsDrawnIn`). An end moved by hand before there was any drawing in stays where it was put.
+ */
+export function standsOff(offset: PlanOffset | undefined, dir: LayoutDirection, drawn?: Point): Point {
+	const own = offsetFor(offset, dir);
+	return own.x || own.y ? own : (drawn ?? own);
+}
+
 function boxAnchor(box: Rect, side: Side): Point {
 	const cx = box.x + box.width / 2;
 	const cy = box.y + box.height / 2;

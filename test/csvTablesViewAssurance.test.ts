@@ -2314,12 +2314,14 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				});
 				expect(await waitForDialog()).toBeTruthy();
 				const epochBefore = stateMod.workspaceResetEpoch();
-				pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
+				const changed = stateMod.handleRemoteWorkspaceChange(wsAC, "reset");
 				await until(() => stateMod.workspaceResetEpoch() > epochBefore);
 				expect(stateMod.workspaceResetEpoch()).toBeGreaterThan(epochBefore);
 				finishDialog("docs/registries/leaked-epoch.csv");
 				expect(await expP).toBe(false);
 				expect(writes).toHaveLength(0);
+				// The rest of the change reads the settings too: on a busy machine it took the answer that is held back below.
+				await changed;
 
 				// 2. disableColumnBadgeSetting suspended mid-backend.settings() aborts when workspaceResetEpoch() bumps
 				stateMod.setState((s) => { s.workspace = wsAB; s.messages = []; });
@@ -2328,12 +2330,13 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				const badgeP = tableMod.disableColumnBadgeSetting("status", DEFAULT_CSV_TABLE_CONFIG, () => false);
 				await until(() => settingsDeferred !== null);
 				const badgeEpoch = stateMod.workspaceResetEpoch();
-				pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
+				const changedAgain = stateMod.handleRemoteWorkspaceChange(wsAC, "reset");
 				await until(() => stateMod.workspaceResetEpoch() > badgeEpoch);
 				settingsDeferred?.resolve({ user: {}, workspace: { csvTable: DEFAULT_CSV_TABLE_CONFIG }, effective: structuredClone(DEFAULT_SETTINGS) });
 				settingsDeferred = null;
 				expect(await badgeP).toBe(false);
 				expect(saveCalls).toHaveLength(0);
+				await changedAgain;
 
 				// 3. saveCsvFormatConfig suspended mid-saveSetting aborts without false success toast or closing dialog on epoch bump
 				const saveFmt = (fmtDialogMod as any).saveCsvFormatConfig as

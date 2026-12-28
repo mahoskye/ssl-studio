@@ -27,8 +27,11 @@ view while it is open."
   something of it is unsaved again, or its open text still has marks, it stays
   text: whoever types on after a save would type into a table.
 - **A view chosen by hand meanwhile stays,** in the half it was chosen in.
-- **A box that is open in the view hands its words over first.** Where the
-  document does not take them, the view stays until the box is shut.
+- **A box that is open in the view hands its words over first,** as an unsaved
+  change like any other: before the view turns, and before a file that changed
+  on the disk is read anew. Where the document does not take them, the view
+  stays until the box is shut. Words that have no place any more are given back
+  in a notice, to copy.
 - **Where git cannot answer for a moment, nothing turns.** A lock file is no
   word on a conflict.
 

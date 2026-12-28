@@ -61,12 +61,39 @@ describe("what is typed in a box is handed over before a save", () => {
 		expect(holding()).toBe(false);
 	});
 
+	test("words that no document takes are not dropped: they are given back when the box goes", () => {
+		const given: string[] = [];
+		const { hold, save } = app();
+		const box = typedBox(hold, { lost: (typed) => void given.push(typed) });
+		const refused = () => {};
+		const line = { value: "", isConnected: true };
+		box.show(line, "nLevel := 1;", refused);
+		line.value = "nLevel := 2;";
+		save();
+		box.look();
+		expect(given).toEqual([]);
+		// The view was drawn again without it.
+		line.isConnected = false;
+		box.look();
+		box.look();
+		expect(given).toEqual(["nLevel := 2;"]);
+		// The view goes with it, and one that was shut by whoever typed in it has nothing to give.
+		const [second, third] = [{ value: "", isConnected: true }, { value: "", isConnected: true }];
+		box.show(second, "", refused);
+		second.value = "RainSum();";
+		box.done();
+		box.show(third, "", refused);
+		third.value = "WellDepth();";
+		box.release();
+		expect(given).toEqual(["nLevel := 2;", "WellDepth();"]);
+	});
+
 	test("every view with a box that is written when it is left takes part", () => {
 		const files = (dir: string): string[] => readdirSync(join(VIEW, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)) : e.name.endsWith(".tsx") ? [join(dir, e.name).replace(/\\/g, "/")] : []));
 		// Boxes whose text is in no document: how far the graph goes, what is looked for, a filter.
 		const noDocument = ["FilterBox.tsx", "graph/Finder.tsx", "graph/GraphView.tsx", "panels/Search.tsx"];
 		const boxes = files("").filter((file) => /\bonBlur=/.test(read(file)) && !noDocument.includes(file));
-		expect(boxes.filter((file) => !/typedBox\(holdsPendingEdit\)|holdsPendingEdit\(|hold: holdsPendingEdit/.test(read(file)))).toEqual([]);
+		expect(boxes.filter((file) => !/typedBox\(holdsPendingEdit,|holdsPendingEdit\(|hold: holdsPendingEdit/.test(read(file)))).toEqual([]);
 		expect(boxes).toContain("plan/PlanView.tsx");
 	});
 
@@ -77,6 +104,6 @@ describe("what is typed in a box is handed over before a save", () => {
 		expect(inspector).toContain('box.show(el, untrack(() => editingProp()?.draft ?? ""), commit);');
 		// To the document the box was opened on: by the time a change of tab asks, another one may be in front.
 		expect(inspector).toContain("if (cur) commitInlinePropertyEdit(cur.key, cur.value, typed, cur.isDate, openedOn);");
-		expect(read("plan/PlanView.tsx")).toContain("typed.show(el, initial, (text) => {\n\t\t\t\t\t\t\t\t\t\t\t\tsettled = true;\n\t\t\t\t\t\t\t\t\t\t\t\tcommitEdit(text);");
+		expect(read("plan/PlanView.tsx")).toContain("typed.show(el, initial, take);");
 	});
 });

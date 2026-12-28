@@ -242,6 +242,7 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | A correction | With another ticket | It goes with the ticket its question was made for, until another is made active (`REQ-06`). |
 | `2026-12-27` | Two browser tabs | Each kept its list | What is kept or undone in one is so in the other (`REQ-21`). |
 | `2026-12-27` | The agent's check | The server's alone | It also names columns that the project's tables do not have (ADR 0114, `REQ-21`). |
+| `2026-12-27` | Typing beside it | Every box was shut | Its edit asks only for a line or cell of the file it changes, and waits for the end of a word. |
 
 ## 6. Verification & Traceability
 

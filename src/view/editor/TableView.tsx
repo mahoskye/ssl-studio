@@ -1524,6 +1524,7 @@ export function TableView(props: { path: string; group?: number }) {
 			},
 			// Only an open cell holds text: a table that is merely shown does not keep the window from closing at once.
 			() => Boolean(untrack(editing)),
+			{ of: () => untrack(() => props.path) },
 		),
 	);
 

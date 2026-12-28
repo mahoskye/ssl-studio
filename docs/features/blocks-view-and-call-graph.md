@@ -160,6 +160,9 @@ Append-only log of changes from the initial design.
 
 ---
 | `2026-12-27` | Hidden call graph | Worked at each save | Out of sight it goes through no script; what changed is looked at when it is shown again. |
+| `2026-12-27` | Line being typed in | Lost with the file | The file changes on disk or by the agent: the line goes in first, as an unsaved change. |
+| `2026-12-27` | Words with no place | Gone with the box | A notice says so, with the words and “Copy it”. |
+| `2026-12-27` | Undo in Blocks | To an earlier card | Undoing an edit chooses the card it was made on, not one that was moved before. |
 
 ## 6. Verification & Traceability
 

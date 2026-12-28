@@ -7502,7 +7502,7 @@ describe("the agent's changes beside the person's, step after step (ADR 0106, AD
 				if (!open) return;
 				open = false;
 				typed("r.csv", now("r.csv")!.split("\n").with(2, "B,99").join("\n"));
-			});
+			}, undefined, { of: () => at("r.csv") });
 			try {
 				const { text } = await call("create", { path: "r.csv", text: "Name,Limit\nNew,0\nA,1\nB,2" });
 				// It is another text than the one that was read, and what the person typed stands in it.

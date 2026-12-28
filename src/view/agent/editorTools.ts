@@ -19,7 +19,7 @@ import { analyzeStrictly } from "../lsp/strict";
 import { isAllowedContextPath } from "../plan/assist";
 import { referenceSaid } from "../panels/Reference";
 import { createFileWithText } from "../project";
-import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemoved, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openAtName, openFile, pathChanges, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, snapshotUnsavedPaths, state, workspaceKey } from "../state";
+import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemoved, folderForPath, historyChanged, settleTyping, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openAtName, openFile, pathChanges, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, snapshotUnsavedPaths, state, workspaceKey } from "../state";
 import { CHANGED_BACK } from "./feed";
 import { passageReplaced } from "./logic";
 import { listener } from "./listener";
@@ -508,7 +508,7 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 	const path = await spelled(file.path);
 	const rel = relativeInWorkspace(path).replace(/\\/g, "/");
 	// A cell of a table that is being typed in belongs to the row it is in now.
-	if ((name === "edit" || name === "create") && documents.has(path)) commitPendingEdits();
+	if ((name === "edit" || name === "create") && documents.has(path)) await settleTyping(path);
 	if (name === "create") {
 		if (typeof args.text !== "string" || !args.text.trim()) return failed("Give the whole text of the file.");
 		if (isPathReadOnly(path)) return failed(`${rel} is in a folder that is read-only here.`);
@@ -711,7 +711,7 @@ export async function undoChanges(paths = snapshot(changes).list.map((c) => c.pa
 		await saving.get(path)?.catch(() => {});
 		const change = snapshot(changes).list.find((c) => c.path === path);
 		if (!change) return;
-		if (documents.has(path)) commitPendingEdits();
+		if (documents.has(path)) commitPendingEdits(path);
 		const now = await textOf(path);
 		if (now === null) {
 			notify(`${baseName(path)} is not there any more, so there is nothing to undo.`);

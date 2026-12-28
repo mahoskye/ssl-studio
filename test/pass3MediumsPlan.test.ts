@@ -312,7 +312,7 @@ describe("PlanView's handlers use them (read from the source: they cannot be run
 	test("every edit made from the chart goes through the one place that puts the cursor back", () => {
 		// `apply` and the paste, which selects what it pasted.
 		expect(source.match(/applyText\(props\.path,/g)?.length).toBe(2);
-		const apply = between("const apply = (next: Plan, selectId?: string | null) => {", "const applyEdit = ");
+		const apply = between("const apply = (next: Plan, selectId?: string | null, way", "const applyEdit = ");
 		expect(apply).toContain("const lead = selected();");
 		expect(apply).toContain("lineToKeep(printed, next, lead)");
 		expect(apply).toContain("if (multi.size > 1) setSelectedIds(multi);");

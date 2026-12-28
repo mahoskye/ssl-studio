@@ -11,6 +11,7 @@ import { isCatalog, registryTitle, ticketKey, toneOf } from "../../shared/projec
 import type { DocFile } from "../../shared/protocol";
 import { backend, fileExists } from "../backend";
 import { chosenAt } from "../chosenAt";
+import { sayNotPutIn } from "../notPutIn";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { editors } from "../editor/EditorGroup";
 import { monaco } from "../editor/monaco";
@@ -83,6 +84,7 @@ import {
 	MARK_WORDS,
 	nodeUnder,
 	offsetFor,
+	standsOff,
 	placeEdgeLabel,
 	planKeysForPlatform,
 	rerouteMovedEdge,
@@ -152,7 +154,7 @@ import "./planCanvas.css";
 import { assistOf, createSpecState, planAgentHandoffOptions, specPath, specState } from "./run";
 import { updateAffectedTests, writeTests } from "./testScript";
 
-type Box = { id: string; x: number; y: number; width: number; height: number; node?: PlanNode; lines: string[]; group?: string; memberCount?: number; pillWidth?: number };
+type Box = { id: string; x: number; y: number; width: number; height: number; /** How far it was drawn in. */ drawn?: Point; node?: PlanNode; lines: string[]; group?: string; memberCount?: number; pillWidth?: number };
 type Line = {
 	id: string;
 	from: string;
@@ -410,7 +412,7 @@ async function layoutWith(
 		direction,
 	);
 	const moved = drawn.boxes.some((b, i) => b.x !== boxes[i]!.x || b.y !== boxes[i]!.y);
-	boxes.splice(0, boxes.length, ...drawn.boxes);
+	boxes.splice(0, boxes.length, ...drawn.boxes.map((b, i) => (b.x === boxes[i]!.x && b.y === boxes[i]!.y ? b : { ...b, drawn: { x: b.x - boxes[i]!.x, y: b.y - boxes[i]!.y } })));
 	const obstacles = labelObstaclesOf(boxes);
 	const compacted = compactRoutes(
 		rawEdges.map((r, i) => ({ to: r.edge.to, points: drawn.routes[i]! })),
@@ -876,15 +878,17 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			if (drag?.kind === "group" && drag.id === gid && drag.moved) return finitePoint(drag.curOffset);
 			return safeOffset(groupMap.get(gid)?.offset, dir);
 		};
+		const drawnBy = new Map(base.boxes.map((b) => [b.id, b.drawn]));
+		/** From where the layout shows it, which for an end that was drawn in is not where ELK put it. */
 		const nodeOwnDeltaOf = (nid: string): Point => {
+			const drawn = drawnBy.get(nid);
+			const { x, y } = finitePoint(standsOff(nodeMap.get(nid)?.offset, dir, drawn));
+			const shown = (p: Point) => finitePoint({ x: p.x - (drawn?.x ?? 0), y: p.y - (drawn?.y ?? 0) });
 			if (drag?.kind === "node" && drag.moved) {
-				if (drag.id === nid) return finitePoint(drag.curOffset);
-				if (drag.multiIds?.includes(nid) && drag.delta) {
-					const saved = safeOffset(nodeMap.get(nid)?.offset, dir);
-					return finitePoint({ x: saved.x + drag.delta.x, y: saved.y + drag.delta.y });
-				}
+				if (drag.id === nid) return shown(drag.curOffset);
+				if (drag.multiIds?.includes(nid) && drag.delta) return shown({ x: x + drag.delta.x, y: y + drag.delta.y });
 			}
-			return safeOffset(nodeMap.get(nid)?.offset, dir);
+			return shown({ x, y });
 		};
 
 		const nodeBoxes = new Map<string, Box>();
@@ -1884,6 +1888,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	};
 	const cutSelection = () => {
 		if (isReadOnly()) return notifyReadOnly();
+		if (edge()) return notify("An arrow cannot be cut. Press Delete to remove it, or choose the step.");
 		if (copySelection("Cut")) remove();
 	};
 	/** Every node that is in the plan. A suggested one is taken or left in the Assistant. */
@@ -1906,14 +1911,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const res = pasteSteps(p, props.path, direction());
 		if (!res?.pastedIds.length) return;
 		const printed = printPlan(res.plan);
-		noteChosen();
+		editBegins();
 		if (!applyText(props.path, printed)) return;
 		setSelectedIds(new Set(res.pastedIds));
 		if (res.pastedIds[0]) {
 			const line = nodeLines(printed, res.plan).get(res.pastedIds[0]);
 			moveCursor(line ?? 1);
 		}
-		noteChosen(res.pastedIds[0], res.pastedIds);
+		editEnds(res.pastedIds[0] ?? null, res.pastedIds, null);
 		refocus();
 	};
 	const highlightNodeTestPath = (nodeId: string) => {
@@ -1935,7 +1940,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 
 	// --- Plan Mutations (each is one undoable text edit on doc.model) ---------
 
-	const apply = (next: Plan, selectId?: string | null) => {
+	/** `selectId`: the step to choose then, where it is another. `way`: the arrow that is chosen after it. */
+	const apply = (next: Plan, selectId?: string | null, way: { from: string; to: string } | null = selectId === undefined ? edge() : null) => {
 		if (unmounted) return false;
 		if (isReadOnly()) {
 			notifyReadOnly();
@@ -1944,22 +1950,24 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const lead = selected();
 		const multi = selectedIds();
 		const printed = printPlan(next);
-		noteChosen(lead);
+		editBegins(lead);
 		if (!applyText(props.path, printed)) return false;
 		if (selectId !== undefined) {
 			select(selectId, false, { text: printed, plan: next });
-			noteChosen(selectId, selectId ? [selectId] : []);
+			setEdge(way);
+			editEnds(selectId, selectId ? [selectId] : [], way);
 			return true;
 		}
+		setEdge(way);
 		// The selection is the node on the text cursor's line, and the cursor does not hold its line through an edit
 		// of several lines: after an auto-layout or a nudge of several nodes it sat on another node's line, so
 		// another node was selected and a selection of several fell back to that one. The cursor goes back to the
 		// node it was on, by id, and a selection of several stands.
 		const line = lineToKeep(printed, next, lead);
+		editEnds(lead, multi.size > 1 ? multi : lead ? [lead] : [], way);
 		if (line === null) return true;
 		moveCursor(line);
 		if (multi.size > 1) setSelectedIds(multi);
-		noteChosen(lead, multi.size > 1 ? multi : lead ? [lead] : []);
 		return true;
 	};
 	const applyEdit = (result: Edit | null, edit = false) => {
@@ -2062,8 +2070,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const e = edge();
 		if (!p) return;
 		if (e) {
-			if (!apply(removeEdge(p, e.from, e.to))) return;
-			return setEdge(null);
+			return void apply(removeEdge(p, e.from, e.to), undefined, null);
 		}
 		const multi = selectedIds();
 		if (multi.size > 1) {
@@ -2086,8 +2093,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const p = plan();
 		const e = target ?? edge();
 		if (!p || !e) return;
-		if (!apply(reverseEdge(p, e.from, e.to))) return;
-		setEdge({ from: e.to, to: e.from });
+		apply(reverseEdge(p, e.from, e.to), undefined, { from: e.to, to: e.from });
 	};
 	const resetEdgeRoute = (target?: { from: string; to: string }, onlyKey?: string) => {
 		const p = plan();
@@ -2137,12 +2143,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		apply(resetPlanLayout(p));
 		refocus();
 	};
+	/** How far the layout drew an end in to its question. */
+	const drawnOf = (id: string) => baseLayout()?.boxes.find((b) => b.id === id)?.drawn;
 	const nudgeNode = (dx: number, dy: number) => {
 		const p = plan();
 		const target = selectedNode();
 		if (!p || !target) return;
 		const dir = direction();
-		const cur = safeOffset(target.offset, dir);
+		const cur = finitePoint(standsOff(target.offset, dir, drawnOf(target.id)));
 		const nextOffset: PlanOffset = { x: cur.x + dx, y: cur.y + dy, ...(dir === "RIGHT" ? { dir: "RIGHT" } : {}) };
 		apply(setNodeOffset(p, target.id, nextOffset), target.id);
 	};
@@ -2177,8 +2185,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!from || !p || !id) return;
 		setLinking(null);
 		if (from === id) return notify("A node cannot lead to itself.");
-		apply(connect(p, from, id), from);
-		setEdge({ from, to: id });
+		apply(connect(p, from, id), from, { from, to: id });
 	};
 	const nextEdge = (step: 1 | -1) => {
 		const p = plan();
@@ -2198,9 +2205,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (isReadOnly()) return notifyReadOnly();
 		const model = doc()?.model;
 		if (!model || model.isDisposed()) return;
-		if (action === "undo") model.undo();
-		else model.redo();
-		const at = chosenSteps.of(model);
+		const at = chosenSteps.step(model, () => (action === "undo" ? model.undo() : model.redo()));
 		const now = at && parsePlan(model.getValue()).plan;
 		if (!at || !now) return;
 		select(at.lead, true, { text: model.getValue(), plan: now });
@@ -2208,8 +2213,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		// An arrow that was deleted is not there for a redo to choose.
 		if (now.edges.some((e) => e.from === at.edge?.from && e.to === at.edge.to)) setEdge(at.edge);
 	};
-	/** What is chosen now, for the text as it is now: undo and redo come back to it. */
-	const noteChosen = (lead = selected(), ids: Iterable<string> = activeSelectedIds()) => chosenSteps.note(doc()?.model, { lead, ids: [...ids], edge: edge() });
+	/** What an edit is made on, and what is chosen after it: undo and redo come back to them. */
+	const editBegins = (lead = selected()) => chosenSteps.before(doc()?.model, { lead, ids: [...activeSelectedIds()], edge: edge() });
+	const editEnds = (lead: string | null, ids: Iterable<string>, way: { from: string; to: string } | null) => chosenSteps.after(doc()?.model, { lead, ids: [...ids], edge: way });
 
 	const step = (dx: number, dy: number) => {
 		const l = layout();
@@ -2281,7 +2287,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 					const stepPx = 12;
 					const dx = key === "ArrowLeft" ? -stepPx : key === "ArrowRight" ? stepPx : 0;
 					const dy = key === "ArrowUp" ? -stepPx : key === "ArrowDown" ? stepPx : 0;
-					apply(batchOffsetPlanNodes(p, selectedIds(), dx, dy, direction()));
+					apply(batchOffsetPlanNodes(p, selectedIds(), dx, dy, direction(), drawnOf));
 					return;
 				}
 			}
@@ -2512,7 +2518,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		e.stopPropagation();
 		cancelActiveDrag?.();
 		const dir = direction();
-		const startOffset = safeOffset(n.offset, dir);
+		const home = drawnOf(n.id) ?? { x: 0, y: 0 };
+		const startOffset = finitePoint(standsOff(n.offset, dir, home));
 		const multiSet = selectedIds();
 		const isBatch = multiSet.size > 1 && multiSet.has(n.id);
 		const multiIds = isBatch ? [...multiSet] : undefined;
@@ -2573,8 +2580,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 						}
 					}
 				}
-				if (Math.abs(ox) <= 4) ox = 0;
-				if (Math.abs(oy) <= 4) oy = 0;
+				if (Math.abs(ox - home.x) <= 4) ox = home.x;
+				if (Math.abs(oy - home.y) <= 4) oy = home.y;
 			} else {
 				ox = Math.round(ox);
 				oy = Math.round(oy);
@@ -2597,10 +2604,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			const p = plan();
 			if (!p) return;
 			if (cur.multiIds && cur.multiIds.length > 1 && cur.delta) {
-				apply(batchOffsetPlanNodes(p, new Set(cur.multiIds), cur.delta.x, cur.delta.y, dir));
+				apply(batchOffsetPlanNodes(p, new Set(cur.multiIds), cur.delta.x, cur.delta.y, dir, drawnOf));
 			} else {
 				const nextOffset: PlanOffset = { x: cur.curOffset.x, y: cur.curOffset.y, ...(dir === "RIGHT" ? { dir: "RIGHT" } : {}) };
-				apply(setNodeOffset(p, cur.id, nextOffset), cur.id);
+				apply(setNodeOffset(p, cur.id, nextOffset.x === home.x && nextOffset.y === home.y ? null : nextOffset), cur.id);
 			}
 			refocus();
 		};
@@ -2996,12 +3003,15 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if ("node" in target) return p.nodes.find((n) => n.id === target.node)?.text ?? "";
 		return textOf(p.edges.find((e) => e.from === target.from && e.to === target.to)?.label);
 	};
-	const commitEdit = (value: string, back = true) => {
+	const stands = (p: Plan, target: NonNullable<ReturnType<typeof editing>>) => ("node" in target ? p.nodes.some((n) => n.id === target.node) : p.edges.some((e) => e.from === target.from && e.to === target.to));
+	const commitEdit = (value: string, opened: string, back = true) => {
 		const target = editing();
 		const p = plan();
 		setEditing(null);
 		if (back) refocus();
-		if (!target || !p) return;
+		// Nothing typed: the words may have been changed meanwhile, by the agent say, and those stay.
+		if (!target || value === opened) return;
+		if (!p || !stands(p, target)) return sayNotPutIn(`The ${"node" in target ? "step" : "way out"} you were editing is not in the chart any more.`, value);
 		if ("node" in target) {
 			if (value.trim() && value !== p.nodes.find((n) => n.id === target.node)?.text) apply(setText(p, target.node, value.trim()));
 		} else if (value !== textOf(p.edges.find((e) => e.from === target.from && e.to === target.to)?.label)) {
@@ -4629,8 +4639,22 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 								const hasBox = createMemo(() => Boolean(box()));
 								let inputEl: HTMLInputElement | undefined;
 								let settled = false;
-								const typed = typedBox(holdsPendingEdit);
+								// A step is found again by its number, so an edit of the agent's elsewhere in the chart leaves the box open.
+								const typed = typedBox(holdsPendingEdit, { of: () => untrack(() => props.path), stays: true });
 								onCleanup(typed.release);
+								const take = (value: string, back?: boolean) => {
+									settled = true;
+									typed.done();
+									commitEdit(value, initial, back);
+								};
+								// The agent, or an undo, has taken the step away. The rest of a word that is being typed is no key of the chart's.
+								createEffect(
+									() => {
+										const p = plan();
+										return !p || stands(p, target);
+									},
+									(there) => void (there || queueMicrotask(() => settled || take(inputEl?.value ?? initial, false))),
+								);
 								createEffect(
 									() => hasBox(),
 									(ready) => {
@@ -4656,31 +4680,23 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 										}
 										ref={(el) => {
 											inputEl = el;
-											typed.show(el, initial, (text) => {
-												settled = true;
-												commitEdit(text);
-											});
+											typed.show(el, initial, take);
 										}}
 										onMouseDown={(e) => e.stopPropagation()}
 										onClick={(e) => e.stopPropagation()}
 										onKeyDown={(e) => {
 											e.stopPropagation();
 											if (e.isComposing || e.keyCode === 229) return;
-											if (e.key === "Enter") {
-												settled = true;
-												commitEdit(e.currentTarget.value);
-											}
+											if (e.key === "Enter") take(e.currentTarget.value);
 											if (e.key === "Escape") {
 												settled = true;
+												typed.done();
 												setEditing(null);
 												refocus();
 											}
 										}}
 										onBlur={(e) => {
-											if (!settled && editing() === target) {
-												settled = true;
-												commitEdit(e.currentTarget.value, false);
-											}
+											if (!settled && editing() === target) take(e.currentTarget.value, false);
 										}}
 									/>
 								);

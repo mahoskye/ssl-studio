@@ -183,6 +183,11 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | Ends of a chart | Far off, in a slope | They stand beside their questions, in one column (ADR 0112, `REQ-05`). |
 | `2026-12-27` | Overview of a chart | Boxes without words | Names in the boxes, and under 36 % beside them (ADR 0112, `REQ-07`). |
 | `2026-12-27` | No paper yet | Asked at each change | It is looked for once, and again when it is written (`REQ-24`). |
+| `2026-12-27` | `Ctrl+X` on an arrow | Deleted the arrow | Says that an arrow cannot be cut, and takes nothing away. |
+| `2026-12-27` | Cut and pasted step | Another number | It keeps its number, code, tests and stage, and stands where it stood. |
+| `2026-12-27` | End moved by hand | Moved once more | It stands where it was put. Only ends that nobody moved are drawn in to their question. |
+| `2026-12-27` | Step being named | Closed by the agent | The box stays open while the chart changes elsewhere. If the step is gone, the words are given back. |
+| `2026-12-27` | Redo on the chart | Chose the old arrow | What was chosen after the edit is chosen again. |
 
 ## 6. Verification & Traceability
 
