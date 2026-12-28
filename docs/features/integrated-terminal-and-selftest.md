@@ -153,6 +153,7 @@ Append-only chronological log of changes from the initial brownfield specificati
 
 ---
 | `2026-12-27` | App keys in a shell | Eight did nothing | The active ticket, settings, the right panel, save all and four more open from the terminal. |
+| `2026-12-28` | Last one killed | Empty panel stayed | The panel goes, the editor has the keyboard, and the key starts a new one (`REQ-04`). |
 
 ## 6. Verification & Traceability
 

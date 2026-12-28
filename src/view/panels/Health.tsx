@@ -2184,7 +2184,7 @@ export function Health() {
 														</Show>
 													}
 												>
-													<button type="button" class="link" onClick={clearHealthFilters}>
+													<button type="button" class="link" data-clears-filter="" onClick={clearHealthFilters}>
 														Clear filter
 													</button>
 												</Show>
@@ -2250,7 +2250,7 @@ export function Health() {
 														: "All tables queried in this file match your documented schema."}
 												</p>
 												<Show when={isFiltering()}>
-													<button type="button" class="link" onClick={clearHealthFilters}>
+													<button type="button" class="link" data-clears-filter="" onClick={clearHealthFilters}>
 														Clear filter
 													</button>
 												</Show>
@@ -2307,7 +2307,7 @@ export function Health() {
 														: "No formatting or parsing issues detected in this file."}
 												</p>
 												<Show when={isFiltering()}>
-													<button type="button" class="link" onClick={clearHealthFilters}>
+													<button type="button" class="link" data-clears-filter="" onClick={clearHealthFilters}>
 														Clear filter
 													</button>
 												</Show>
@@ -2348,7 +2348,7 @@ export function Health() {
 														</button>
 													}
 												>
-													<button type="button" class="link" onClick={clearHealthFilters}>
+													<button type="button" class="link" data-clears-filter="" onClick={clearHealthFilters}>
 														Clear filter
 													</button>
 												</Show>
@@ -2756,7 +2756,7 @@ export function Health() {
 							<div class="health-clean-copy">
 								<strong>No matching project items</strong>
 								<p>No warnings, tasks, registries, or project files match the active filter.</p>
-								<button type="button" class="link" onClick={clearHealthFilters}>
+								<button type="button" class="link" data-clears-filter="" onClick={clearHealthFilters}>
 									Clear filter
 								</button>
 							</div>

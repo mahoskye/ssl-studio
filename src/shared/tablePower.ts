@@ -74,10 +74,11 @@ export function cellSortNumber(raw: string): number | null {
 }
 
 /**
- * Orders two cell texts for sorting rows. Going up: empty cells, then numbers by their value, then text as
- * `compareCellText` orders it (digits inside text by their number, case and accents aside); going down is the same
- * turned round. Whether a cell is a number is asked of the cell, not of its column, so a column of numbers with a
- * few words in it (`n/a`) still has its numbers in order, and the order of any three cells agrees with itself.
+ * Orders two cell texts for sorting rows. Going up: numbers by their value, then text as `compareCellText` orders it
+ * (digits inside text by their number, case and accents aside), then empty cells; going down is the same turned
+ * round, but for the empty cells, which stay last (`compareRowsBySorts`). Whether a cell is a number is asked of the
+ * cell, not of its column, so a column of numbers with a few words in it (`n/a`) still has its numbers in order, and
+ * the order of any three cells agrees with itself.
  * Numbers were ordered as text is: `-5` came after `-3`, `1.25` after `1.5`, and `1,200` before `300`.
  */
 export function compareSortValues(a: string, b: string): number {
@@ -85,14 +86,18 @@ export function compareSortValues(a: string, b: string): number {
 	const tb = b.trim();
 	const na = trimmedSortNumber(ta);
 	const nb = trimmedSortNumber(tb);
-	const kindA = na !== null ? 1 : ta === "" ? 0 : 2;
-	const kindB = nb !== null ? 1 : tb === "" ? 0 : 2;
+	const kindA = na !== null ? 0 : ta === "" ? 2 : 1;
+	const kindB = nb !== null ? 0 : tb === "" ? 2 : 1;
 	if (kindA !== kindB) return kindA - kindB;
+	if (kindA === 2) return 0;
 	if (na !== null && nb !== null) return na < nb ? -1 : na > nb ? 1 : 0;
 	return compareCellText(a, b);
 }
 
-/** Compares two rows across all active `SortSpec` entries, each column's cells as `compareSortValues` orders them. */
+/**
+ * Compares two rows across all active `SortSpec` entries, each column's cells as `compareSortValues` orders them. Rows
+ * with nothing in the column stand last in both directions, as in Excel and Sheets: what is looked for is at the top.
+ */
 export function compareRowsBySorts<T>(
 	a: T,
 	b: T,
@@ -103,7 +108,7 @@ export function compareRowsBySorts<T>(
 		const va = getCellText(a, spec.column);
 		const vb = getCellText(b, spec.column);
 		const cmp = compareSortValues(va, vb);
-		if (cmp !== 0) return spec.down ? -cmp : cmp;
+		if (cmp !== 0) return spec.down && va.trim() && vb.trim() ? -cmp : cmp;
 	}
 	return 0;
 }
@@ -1578,8 +1583,21 @@ export function typedCharacter(e: TypedKey, os: KeyOs = "other"): string | null 
 }
 
 /**
+ * Where Ctrl with an arrow leads along a row or a column of `count` cells, as in Excel: to the last of the filled
+ * cells that stand together, over empty ones to the next filled cell, and to the end of the table where none comes.
+ */
+export function edgeOfFilled(from: number, step: 1 | -1, count: number, filled: (at: number) => boolean): number {
+	const end = step > 0 ? count - 1 : 0;
+	if ((end - from) * step <= 0) return from;
+	let to = from + step;
+	if (filled(from) && filled(to)) while (to !== end && filled(to + step)) to += step;
+	else while (to !== end && !filled(to)) to += step;
+	return to;
+}
+
+/**
  * Whether a key is one the table answers on a cell (the keys of the view's `onCellKey`; keep the two together):
- * typing (`typedCharacter`), Enter and F2, Delete and Backspace, the arrows with or without Shift, Alt+arrows,
+ * typing (`typedCharacter`), Enter and F2, Delete and Backspace, the arrows with or without Shift and Ctrl, Alt+arrows,
  * Page Up and Down, Home and End, and the menu key. A key pressed while the table itself has the focus is asked
  * this, and one that passes goes to the active cell; any other (a modifier alone, Ctrl+C, Escape, Tab, F8) is left
  * to whoever else answers it.
@@ -1591,7 +1609,7 @@ export function keyActsOnCell(e: TypedKey & { shiftKey?: boolean }, os: KeyOs = 
 	const key = e.key;
 	if (key === "ContextMenu" || (shift && key === "F10")) return true;
 	if (key === "Enter" || key === "F2") return true;
-	if (key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown") return !ctrl && !(alt && shift);
+	if (key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown") return !(alt && (ctrl || shift));
 	if (key === "PageUp" || key === "PageDown" || key === "Delete" || key === "Backspace") return !ctrl && !alt;
 	if (key === "Home" || key === "End") return !alt;
 	return typedCharacter(e, os) !== null;

@@ -55,7 +55,7 @@ import { keepDraftsOnLeave, leaveDraftsKept } from "./settings/drafts";
 import { hasConflictMarks } from "../shared/gitStatus";
 import { baseName, dirName, isInside, plainFileError } from "../shared/paths";
 import { lineEnds } from "../shared/fileKind";
-import { isTablePath, tableTextToWrite } from "../shared/csv";
+import { csvDelimiterForPath, isTablePath, tableTextToWrite } from "../shared/csv";
 import { isPlanPath } from "./plan/model";
 import { recheckPlans, trackPlan } from "./plan/check";
 import { trackColumns } from "./columnCheck";
@@ -1763,8 +1763,10 @@ export async function restoreTabs() {
 		const saved = root && !skipTabs ? unpackTabs(recall(tabsKey(root))) : null;
 		if (root && !saved && !skipTabs) await openKeptPending(root, isCurrent);
 		if (!root || !saved || !isCurrent()) return;
-		for (const [index, group] of saved.groups.entries()) {
+		const read: string[][] = [];
+		for (const group of saved.groups) {
 			const tabs: string[] = [];
+			read.push(tabs);
 			for (const path of group.tabs) {
 				if (!isCurrent()) return;
 				// A document with no file yet comes back where it was, if it was left with text.
@@ -1795,40 +1797,31 @@ export async function restoreTabs() {
 					// Gone, or not readable any more.
 				}
 			}
-			// The folder may have been changed for another while these were read.
-			if (!isCurrent()) return;
-			// And a file may have gone while the others were read: it is no longer there to have a tab.
-			for (const path of [...tabs]) if (!docs.has(path)) tabs.splice(tabs.indexOf(path), 1);
-			if (!tabs.length && index > 0) continue;
-			const active = group.active && tabs.includes(canonical(group.active)) ? canonical(group.active) : (tabs[tabs.length - 1] ?? null);
-			setState((s) => {
-				while (s.groups.length <= index) s.groups.push({ tabs: [], active: null });
-				const pinned = (group.pinned ?? []).map(canonical).filter((path) => tabs.includes(path));
-				// The pinned stand first, also before a tab that was opened while these were being read.
-				const curGroup = s.groups[index]!;
-				const all = [...new Set([...curGroup.tabs, ...tabs])];
-				s.groups[index] = {
-					...curGroup,
-					tabs: [...pinned, ...all.filter((tab) => !pinned.includes(tab))],
-					active: curGroup.active ?? active,
-					...(pinned.length ? { pinned } : {}),
-				};
-			});
 		}
+		// The folder may have been changed for another while these were read.
 		if (!isCurrent()) return;
-		// Drop empty leading groups if Group 0's files were all deleted while a later group still has tabs.
+		// All sides at once, with the one in use: an editor takes the keyboard as it comes up when it is that one. Side by
+		// side, one after another, the first had it for good, and what was typed there was not what a save wrote.
 		setState((s) => {
-			if (s.groups.length > 1 && s.groups.some((g) => !g.tabs.length) && s.groups.some((g) => g.tabs.length > 0)) {
-				const keptIndices: number[] = [];
-				s.groups.forEach((g, i) => {
-					if (g.tabs.length > 0) keptIndices.push(i);
-				});
-				const mappedActive = keptIndices.indexOf(saved.activeGroup);
-				s.groups = s.groups.filter((g) => g.tabs.length > 0);
-				s.activeGroup = mappedActive >= 0 ? mappedActive : 0;
-			} else {
-				s.activeGroup = Math.min(saved.activeGroup, s.groups.length - 1);
+			// A tab may have been opened meanwhile: then that is where the person is.
+			const opened = Boolean(s.groups[s.activeGroup]?.active);
+			const groups = s.groups.map((group) => ({ ...group }));
+			for (const [index, group] of saved.groups.entries()) {
+				// A file may have gone while the others were read: it is no longer there to have a tab.
+				const tabs = read[index]!.filter((path) => docs.has(path));
+				while (groups.length <= index) groups.push({ tabs: [], active: null });
+				const cur = groups[index]!;
+				const pinned = (group.pinned ?? []).map(canonical).filter((path) => tabs.includes(path));
+				const last = group.active && tabs.includes(canonical(group.active)) ? canonical(group.active) : (tabs.at(-1) ?? null);
+				// The pinned stand first, also before a tab that was opened while these were being read.
+				const all = [...new Set([...pinned, ...cur.tabs, ...tabs])];
+				groups[index] = { ...cur, tabs: all, active: cur.active ?? last, ...(pinned.length ? { pinned } : {}) };
 			}
+			// A side none of whose files is there any more goes, but for the only one.
+			const used = groups.filter((group) => group.tabs.length);
+			const inUse = groups[opened ? s.activeGroup : saved.activeGroup];
+			s.groups = used.length ? used : groups.slice(0, 1);
+			s.activeGroup = Math.max(0, used.findIndex((group) => group === inUse));
 		});
 		// Unsaved text of a file that had no tab among those (the tabs are remembered by the window, the text by the
 		// app: one may be there without the other) gets a tab of its own.
@@ -2514,8 +2507,11 @@ export const canonical = (path: string) => (isUntitled(path) ? path : monaco.Uri
  * indented with four spaces under a house style of tabs, and the formatter then rewrote every line typed.
  */
 function setHouseIndent(model: monaco.editor.ITextModel) {
-	if (model.isDisposed() || model.getLanguageId() !== "ssl") return;
+	if (model.isDisposed()) return;
 	const filePath = model.uri.scheme === "file" ? canonical(model.uri.fsPath) : null;
+	// In a tab-separated file a tab is what ends a cell: Tab writes one, whatever is set, and nothing is guessed at.
+	if (filePath && csvDelimiterForPath(filePath) === "\t") return model.updateOptions({ insertSpaces: false });
+	if (model.getLanguageId() !== "ssl") return;
 	const ssl = resolveEffectiveSettingsForPath(filePath, snapshot(state).workspace).ssl;
 	const size = Number(getPath(ssl, "format.indentSize") ?? SERVER_DEFAULTS.format.indentSize);
 	const spaces = (getPath(ssl, "format.indentStyle") ?? SERVER_DEFAULTS.format.indentStyle) === "space";
@@ -3373,6 +3369,8 @@ export async function clearRecentHistory(): Promise<void> {
 	setRecentVersionSig((n) => n + 1);
 }
 
+const askAboutUnsaved = (path: string, prompt = choose) => prompt(`${displayName(path)} has unsaved changes.`, ["Save", "Discard changes"], { danger: "Discard changes" });
+
 /** Says whether the tab closed: a refused or failed save keeps it open. */
 export async function closeTab(
 	path: string,
@@ -3392,8 +3390,7 @@ export async function closeTab(
 	const startEpoch = workspaceResetEpoch();
 	const lastView = curBefore.groups.filter((g) => g.tabs.includes(path)).length === 1;
 	if (curBefore.dirty[path] && lastView && !options.discard) {
-		const askUser = options.prompt ?? choose;
-		const answer = await askUser(`${displayName(path)} has unsaved changes.`, ["Save", "Discard changes"], { danger: "Discard changes" });
+		const answer = await askAboutUnsaved(path, options.prompt);
 		if (!answer || workspaceResetEpoch() !== startEpoch) return false;
 		// A save that failed has already said why: the tab stays, with the edits in it.
 		if (answer === "Save") {
@@ -3492,48 +3489,52 @@ function stepTab(by: number) {
 export const nextTab = () => stepTab(1);
 export const previousTab = () => stepTab(-1);
 
-/** Closes every tab of a group but one and the pinned. */
-export async function closeOtherTabs(keep?: string | null, group?: number, options?: { prompt?: typeof choose }) {
+/**
+ * Closes several tabs, or none of them: what has unsaved changes is asked about first, one file after the other, and
+ * saved where that was the answer. A question left without one, or a save that fails, and every tab is still there.
+ */
+async function closeTabs(tabs: { path: string; group: number }[], prompt?: typeof choose) {
+	commitPendingEdits();
 	const startEpoch = workspaceResetEpoch();
-	const cur = snapshot(state);
-	const targetGroup = group ?? cur.activeGroup;
-	const g = cur.groups[targetGroup];
-	const targetKeep = keep !== undefined ? keep : (g?.active ?? null);
-	for (const path of othersOf(g?.tabs ?? [], g?.pinned ?? [], targetKeep)) {
-		if (workspaceResetEpoch() !== startEpoch) return;
-		if (!(await closeTab(path, targetGroup, options))) return;
-		if (workspaceResetEpoch() !== startEpoch) return;
+	const { dirty, groups } = snapshot(state);
+	const goes = (path: string, group: number) => tabs.some((tab) => tab.path === path && tab.group === group);
+	const answers = new Map<string, string>();
+	for (const path of new Set(tabs.map((tab) => tab.path))) {
+		// One that stays open in the other half of a split is not closed, and nothing in it is lost.
+		if (!dirty[path] || groups.some((group, i) => group.tabs.includes(path) && !goes(path, i))) continue;
+		const answer = await askAboutUnsaved(path, prompt);
+		if (!answer || workspaceResetEpoch() !== startEpoch) return;
+		answers.set(path, answer);
+	}
+	const savedAs = new Map<string, string>();
+	for (const [path, answer] of answers) {
+		if (answer !== "Save") continue;
+		if (!(await save(path, { onPromoted: (target) => savedAs.set(path, target) })) || workspaceResetEpoch() !== startEpoch) return;
+	}
+	for (const { path, group } of tabs) {
+		if (!(await closeTab(savedAs.get(path) ?? path, group, { prompt, discard: answers.get(path) === "Discard changes" })) || workspaceResetEpoch() !== startEpoch) return;
 	}
 }
 
+/** Closes every tab of a group but one and the pinned. */
+export async function closeOtherTabs(keep?: string | null, group = snapshot(state).activeGroup, options?: { prompt?: typeof choose }) {
+	const g = snapshot(state).groups[group];
+	const others = othersOf(g?.tabs ?? [], g?.pinned ?? [], keep !== undefined ? keep : (g?.active ?? null));
+	await closeTabs(others.map((path) => ({ path, group })), options?.prompt);
+}
+
 /** Closes the tabs after one in its row, the pinned left alone. */
-export async function closeTabsToRight(path?: string | null, group?: number, options?: { prompt?: typeof choose }) {
-	const startEpoch = workspaceResetEpoch();
-	const cur = snapshot(state);
-	const targetGroup = group ?? cur.activeGroup;
-	const g = cur.groups[targetGroup];
-	const targetPath = path !== undefined ? path : (g?.active ?? null);
-	if (!targetPath || !g) return;
-	for (const other of rightOf(g.tabs, g.pinned ?? [], targetPath)) {
-		if (workspaceResetEpoch() !== startEpoch) return;
-		if (!(await closeTab(other, targetGroup, options))) return;
-		if (workspaceResetEpoch() !== startEpoch) return;
-	}
+export async function closeTabsToRight(path?: string | null, group = snapshot(state).activeGroup, options?: { prompt?: typeof choose }) {
+	const g = snapshot(state).groups[group];
+	const from = path !== undefined ? path : (g?.active ?? null);
+	if (from && g) await closeTabs(rightOf(g.tabs, g.pinned ?? [], from).map((path) => ({ path, group })), options?.prompt);
 }
 
 /** Closes every tab that is not pinned: of one group, or of them all. */
 export async function closeAllTabs(only?: number, options?: { prompt?: typeof choose }) {
-	const startEpoch = workspaceResetEpoch();
-	const cur = snapshot(state);
-	for (let group = only ?? cur.groups.length - 1; group >= (only ?? 0); group--) {
-		if (workspaceResetEpoch() !== startEpoch) return;
-		const g = snapshot(state).groups[group];
-		for (const path of othersOf(g?.tabs ?? [], g?.pinned ?? [], null)) {
-			if (workspaceResetEpoch() !== startEpoch) return;
-			if (!(await closeTab(path, group, options))) return;
-			if (workspaceResetEpoch() !== startEpoch) return;
-		}
-	}
+	// The last group first: one that is left empty goes, and those after it move up.
+	const all = snapshot(state).groups.flatMap((g, group) => (only === undefined || only === group ? othersOf(g.tabs, g.pinned ?? [], null).map((path) => ({ path, group })) : []));
+	await closeTabs(all.sort((a, b) => b.group - a.group), options?.prompt);
 }
 
 /** Moves the open tab to the other group, making one when there is only one. The keyboard's way to do what a drag does. */

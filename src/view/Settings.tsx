@@ -1178,6 +1178,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 							<button
 								type="button"
 								class="settings-search-clear"
+								data-clears-filter=""
 								title="Clear search"
 								aria-label="Clear search"
 								onClick={() => setSettingsQuery("")}
@@ -2075,7 +2076,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 								No settings match{settingsQuery().trim() ? ` “${settingsQuery().trim()}”` : ""}.
 								<Show when={activeFilterChips().length > 0}>
 									{" "}
-									<button type="button" class="link" onClick={() => setSettingsQuery("")}>
+									<button type="button" class="link" data-clears-filter="" onClick={() => setSettingsQuery("")}>
 										Clear filters
 									</button>
 								</Show>

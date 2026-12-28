@@ -262,6 +262,12 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-28` | Included procedure | Told as not here | A call that the server resolved is right where its script is here (`REQ-18`). |
 | `2026-12-28` | Category lost a dot | No hint | An `:INCLUDE` by the old name has the script that is here; a call may be a procedure (`REQ-18`). |
 | `2026-12-28` | Anchors on a page | Two were the same | A heading that says what the title says has the anchor that a link leads to (`REQ-20`). |
+| `2026-12-28` | Formulas exported | In pieces, one row | The page has them as MathML, a matrix and `\,` as well, and the browser draws it (`REQ-20`). |
+| `2026-12-28` | Aligned columns | All on the left | A side given to a column holds in the page, in rich copies and in Word, heads too (`REQ-20`). |
+| `2026-12-28` | Links copied | To this computer | A rich copy has only whole addresses as links; any other link is its words (`REQ-20`). |
+| `2026-12-28` | Pictures from Word | In the first folder | They go to the attachments of the folder that the document goes to (`REQ-22`). |
+| `2026-12-28` | Code back from Word | Table of one cell | It and callouts come back as such; a picture or remark put in stands behind it (`REQ-22`). |
+| `2026-12-28` | Question of a move | Named the first file | It names the file that a link leads to, and says that it has moved (`REQ-17`). |
 
 ## 6. Verification & Traceability
 

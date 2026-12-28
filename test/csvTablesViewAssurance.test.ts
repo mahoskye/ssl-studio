@@ -167,7 +167,7 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 			"const pasteGridAt = async (",
 		];
 		for (const sig of asyncMutators) {
-			const body = extractFnBody(tvSrc, sig, 2400);
+			const body = extractFnBody(tvSrc, sig, 2700);
 			expect(body, `${sig} must guard disposed/model.isDisposed() after await`).toMatch(/disposed\s*\|\|\s*!model\s*\|\|\s*model\.isDisposed\(\)|isModelGone\(\)/);
 		}
 	});
@@ -1665,6 +1665,8 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				const el = {};
 				before(root);
 				flush();
+				// It is as it was left by then; what comes sooner is asked in the running app (running.come-back).
+				await Promise.resolve();
 				await reach(root, el);
 				flush();
 				// Taken by a cell it is in the text in a while; with none chosen nobody takes it.

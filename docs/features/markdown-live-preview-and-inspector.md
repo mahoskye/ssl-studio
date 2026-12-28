@@ -316,6 +316,16 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-27` | Uneven table | Not found as one | Lines set in by up to three blanks more or less are of one table (`REQ-03`). |
 | `2026-12-27` | Shown for reading | Nothing, no word | A command that would change a document in Read, or a CSV file, says why not (`REQ-03`). |
 | `2026-12-28` | Typing in Read | No letter, no word | It says that nothing was written, and `Write in it` turns the document (`REQ-01`). |
+| `2026-12-28` | Back from Source | An empty page | Text stands all over the page wherever it was, however long the document is (`REQ-18`). |
+| `2026-12-28` | Marks in a link | Shown as signs | The words of a link have no signs of marks until the cursor is in the link (`REQ-02`). |
+| `2026-12-28` | Picture as a link | Raw text | It is drawn in Live and Read, and a press goes where the link leads (`REQ-07`). |
+| `2026-12-28` | Callout's title | Raw marks in Read | Links, marks and formulas in it are drawn in Read, and its links are followed (`REQ-04`). |
+| `2026-12-28` | Formulas | Read as Markdown | What stands in one is no Markdown: one with `\,` is drawn in Live and Read (`REQ-06`). |
+| `2026-12-28` | Heading gone to | Another was marked | It stays marked after another tab or view, until somebody scrolls or moves on (`REQ-14`). |
+| `2026-12-28` | Property's remark | Dropped | A new value leaves it; a # without a blank before it is part of the value (`REQ-11`). |
+| `2026-12-28` | Fix, Link, callouts | No keyboard | It goes to the next link of the list, and to the callout whose kind was changed (`REQ-13`). |
+| `2026-12-28` | Head at the right | Left of its numbers | The words over a column that is aligned to the right stand over its numbers (`REQ-03`). |
+| `2026-12-28` | Uses, filter's cross | Keyboard on nothing | The box of the filter keeps it (`REQ-12`). |
 
 ---
 

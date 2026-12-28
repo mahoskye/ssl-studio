@@ -331,18 +331,21 @@ export function reconcileBaseRev<
 export function createHistoryReviewTracker<R>() {
 	let own: R | null = null;
 	let seq = 0;
+	/** One is being put in the place of another: that is no going away, and the slider stays where it is. */
+	let opening = 0;
 
 	return {
 		async open(openFn: () => Promise<boolean>, getCurrent: () => R | null): Promise<boolean> {
 			const req = ++seq;
-			const opened = await openFn();
+			opening++;
+			const opened = await openFn().finally(() => opening--);
 			if (!opened || req !== seq) return false;
 			own = getCurrent();
 			return true;
 		},
 		/** Clears ownership if another panel closed or replaced History's review; returns true when cleared. */
 		syncExternalReview(current: R | null): boolean {
-			if (own !== null && current !== own) {
+			if (own !== null && current !== own && !opening) {
 				own = null;
 				return true;
 			}
@@ -361,7 +364,7 @@ export function createHistoryReviewTracker<R>() {
 		},
 		/** Marks ownership cleared without calling close (e.g. when ReviewView itself closed via onReject). */
 		clearIfOwned(target: R): boolean {
-			if (own === target) {
+			if (own === target && !opening) {
 				own = null;
 				return true;
 			}

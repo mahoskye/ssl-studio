@@ -5,6 +5,7 @@ import { createSignal, snapshot } from "solid-js";
 import { hasOutline } from "../../shared/outline";
 import { recall, remember } from "../graph/canvas";
 import { ICON } from "../icons";
+import { keyboardIsGreyed } from "../keyboardHome";
 import { dockedView } from "../layout";
 import { isPlanPath } from "../plan/model";
 import { activeDoc, activePath, focusEditor, onWorkspaceFullReset, planMode, setState, state, workspaceKey, type PanelId } from "../state";
@@ -243,6 +244,17 @@ export const panelOn = (side: Side): PanelId | null =>
 		PANELS.filter((panel) => sideOf(panel.id) === side && isPanelAvailable(panel.id)).map((panel) => panel.id),
 	);
 
+/** Something was put away: a keyboard that was in it goes to the editor. Not that of a button which is there still, and only greyed out. */
+export const toEditor = () => queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && !keyboardIsGreyed() && focusEditor());
+
+/** Puts the bottom panel away, by its cross, by its key or by the menu. */
+export function hideBottom() {
+	setState((s) => {
+		s.settings.layout.bottom = false;
+	});
+	toEditor();
+}
+
 /**
  * Shows or hides a side as a part of the window. The keyboard stays where it is, unless it was in the side that
  * went: then it goes to the editor. A side that is open but has no room is brought back, not shut.
@@ -255,7 +267,7 @@ export function toggleSide(side: Side) {
 			setState((s) => {
 				s.settings.layout.left = false;
 			});
-			queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && focusEditor());
+			toEditor();
 			return;
 		}
 		const target = panelOn("right");
@@ -264,13 +276,14 @@ export function toggleSide(side: Side) {
 	}
 	if (side === "left" && narrowPanels() && narrowHosted() && cur.settings.layout.left && !crowdedOut("left")) {
 		setNarrowHosted(null);
+		toEditor();
 		return;
 	}
 	if (cur.settings.layout[side] && !crowdedOut(side)) {
 		setState((s) => {
 			s.settings.layout[side] = false;
 		});
-		queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && focusEditor());
+		toEditor();
 		return;
 	}
 	setLastShown(side);

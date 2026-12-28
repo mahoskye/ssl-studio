@@ -383,6 +383,13 @@ and crash recovery.
 | `2026-12-27` | Place of a notice | Over the Stop button | Notices stand beside the panel at the right, and never lie over it (`REQ-16`). |
 | `2026-12-27` | Save, nothing typed | Asked which to keep | Changed on the disk only, the file is read anew and nothing is asked (`REQ-16`). |
 | `2026-12-28` | Names of tabs | Silent in Settings | They say "unsaved changes" as long as the dot is there, whatever is in front (`REQ-12`). |
+| `2026-12-28` | Two sides, restart | Keyboard elsewhere | The side in use has the keyboard, and what is typed there is what a save writes (`REQ-12`). |
+| `2026-12-28` | After a notice | Next letters lost | The keyboard goes back to where it was before the notice or the bell had it (`REQ-16`). |
+| `2026-12-28` | Panel below closed | First letter lost | By its cross or by `Ctrl+J`, a keyboard that was in it goes to the editor (`REQ-03`). |
+| `2026-12-28` | Button greyed out | Keyboard on nothing | A press too many waits for it; only a real pair, as Older and Newer, hands over (`CTR-08`). |
+| `2026-12-28` | Enter held down | Went on elsewhere | It goes on only for the button it was pressed on (`CTR-08`). |
+| `2026-12-28` | Clear filter | Keyboard on nothing | The box of the filter has it, or the list where no box is in sight (`REQ-15`). |
+| `2026-12-28` | Empty filter box | Took the first click | It goes away after the click that left it, so what was pressed is hit (`REQ-15`). |
 
 ---
 

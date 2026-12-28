@@ -154,7 +154,7 @@ describe("Solid 2.0.3 Audit — Search.tsx HitRow reactivity & toggleQueryToken"
 		const runHead = src.slice(runStart, runStart + 500);
 		expect(runHead).toContain("setDocFilterNote(\"\");");
 		expect(runHead).toContain("if (!rawQuery) {");
-		expect(runHead).toContain("setHits([]);");
+		expect(runHead).toContain("listFound();");
 		expect(runHead).toContain("setAsked(\"\");");
 		expect(runHead).toContain("setEffectiveAsked(\"\");");
 		expect(runHead).toContain("setStatus(\"idle\");");

@@ -18,6 +18,7 @@ import {
 	buildRtmRows,
 	evaluateTicketReadiness,
 	extractExportMeta,
+	inlineExportStyles,
 	markdownToJira,
 	renderFrontMatterSummaryHtml,
 } from "../src/shared/docExport";
@@ -402,19 +403,26 @@ describe("docExport — KaTeX HTML, Jira fixes, Governance/Test Readiness, Relea
 		expect(said("Peaks of [[SN-407]]", "Peaks of [[SN-406]]")).toEqual(["Peaks of [[SN-407]]", true]);
 	});
 
-	test("buildPrintableHtml embeds KaTeX print CSS and frontmatter metadata summary card", () => {
+	test("buildPrintableHtml carries no styles of KaTeX, and the summary card of the front matter", () => {
 		const meta = extractExportMeta("---\nticket: LIMS-101\nstatus: approved\napproved-by: QA Lead\napproved-date: 2026-11-23\nrelease: v2.4\n---\n\n# Body\n");
 		expect(meta).toMatchObject({ Ticket: "LIMS-101", Status: "approved", "Approved by": "QA Lead", Release: "v2.4" });
 		const metaHtml = renderFrontMatterSummaryHtml(meta);
 		expect(metaHtml).toContain("doc-meta-card");
 		expect(metaHtml).toContain("QA Lead");
 
-		const html = buildPrintableHtml("Formula Spec", '<span class="katex"><span class="katex-mathml">x</span><span class="katex-html">x</span></span>', "Lab", metaHtml);
-		expect(html).toContain(".katex .katex-mathml");
-		expect(html).toContain("clip: rect(1px, 1px, 1px, 1px)");
-		expect(html).toContain(".katex .mfrac .frac-line");
+		// A formula is the browser's to draw (MathML): a copy of KaTeX's rules went out of date with its next version.
+		const html = buildPrintableHtml("Formula Spec", '<span class="md-math"><math><mi>x</mi></math></span>', "Lab", metaHtml);
+		expect(html).toContain('<span class="md-math"><math><mi>x</mi></math></span>');
+		expect(html).not.toMatch(/katex/i);
 		expect(html).toContain(".doc-meta-card");
 		expect(html).toContain("QA Lead");
+	});
+
+	test("a cell that is copied stands where its column is aligned to, whatever else is said of it", () => {
+		const styles = (html: string) => [...inlineExportStyles(html).matchAll(/<t[hd] style="([^"]*)"/g)].map(([, style]) => /text-align:([^;]*)/.exec(style!)?.[1]);
+		expect(styles('<table><tr><th>Well</th><th align="right" class="short">Depth</th><th class="short" align="center">Dug</th></tr><tr><td align="left">W-01</td><td align="right">12.5</td><td align="center">yes</td></tr></table>')).toEqual(["left", "right", "center", "left", "right", "center"]);
+		// A word that is no side is none.
+		expect(styles('<td align="char">8</td>')).toEqual(["left"]);
 	});
 
 	test("markdownToJira strips folder paths from attachments, formats [[Target#Heading]], and maps mermaid to {code:none}", () => {

@@ -4,10 +4,10 @@ import { byName } from "../../shared/nameOrder";
 import type { SearchHit } from "../../shared/protocol";
 import { tagSearchPattern } from "../../shared/tags";
 
-export type LineHit = { path: string; line: number; text: string; textOffset?: number; matches: { column: number; length: number }[] };
+export type LineHit = { path: string; line: number; text: string; textOffset?: number; matches: { column: number; length: number; /** The match's own number (searchReplacePlaces.ts). */ id?: number }[] };
 
 /** One entry for each line, in the order the hits came, with that line's matches from left to right. */
-export function byLine(hits: SearchHit[]): LineHit[] {
+export function byLine(hits: readonly (SearchHit & { id?: number })[]): LineHit[] {
 	const lines = new Map<string, LineHit>();
 	for (const hit of hits) {
 		const key = `${hit.path}\n${hit.line}`;
@@ -27,10 +27,28 @@ export function byLine(hits: SearchHit[]): LineHit[] {
 			if (hit.textOffset) line.textOffset = hit.textOffset;
 			else delete line.textOffset;
 		}
-		line.matches.push({ column: hit.column, length: hit.length });
+		line.matches.push({ column: hit.column, length: hit.length, ...(hit.id ? { id: hit.id } : {}) });
 	}
 	for (const line of lines.values()) line.matches.sort((a, b) => a.column - b.column);
 	return [...lines.values()];
+}
+
+/** The lines of each file. What says the same as before is given as it was then: a row that did not change is not drawn again. */
+export function byFile(lines: readonly LineHit[], before: readonly [string, LineHit[]][] = []): [string, LineHit[]][] {
+	const says = ({ path, line, text, textOffset = 0, matches }: LineHit) => [path, line, textOffset, ...matches.flatMap((match) => [match.id, match.column, match.length]), text].join("\n");
+	const was = new Map(before.flatMap(([, list]) => list.map((line) => [says(line), line] as const)));
+	const files = new Map<string, LineHit[]>();
+	for (const line of lines) {
+		const same = was.get(says(line)) ?? line;
+		const list = files.get(line.path);
+		if (list) list.push(same);
+		else files.set(line.path, [same]);
+	}
+	const listed = new Map(before);
+	return [...files].map(([path, list]) => {
+		const old = listed.get(path);
+		return [path, old?.length === list.length && old.every((line, i) => line === list[i]) ? old : list];
+	});
 }
 
 export type Segment = { text: string; match: boolean };
@@ -458,6 +476,15 @@ export const timedOutEmpty = (asked: string, where = "") =>
 
 // --- VS Code-style result presentation: filename-first split, trail formatting, compacted folder tree, F4 stepping ---
 
+/** Orders two paths, each as its folders and its name, as a search walks them: name by name from the top. */
+export function byParts(a: readonly string[], b: readonly string[]): number {
+	for (let i = 0; i < a.length && i < b.length; i++) {
+		const order = byName(a[i]!, b[i]!);
+		if (order) return order;
+	}
+	return 0;
+}
+
 /** Splits a workspace-relative path into its filename (shown first) and quiet parent directory. */
 export function splitResultPath(relPath: string): { name: string; dir: string } {
 	const norm = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
@@ -700,11 +727,11 @@ export function formatReadOnlySkipNote(skippedReadOnly: number, style: "sentence
  * Prunes Search hits and marks to paths still belonging to the open workspace
  * (used when a secondary folder is removed in place in a multi-root workspace, B9).
  */
-export function pruneSearchHitsToWorkspace(
-	hits: readonly SearchHit[],
+export function pruneSearchHitsToWorkspace<T extends SearchHit>(
+	hits: readonly T[],
 	marks: Readonly<Record<string, string>>,
 	keepPath: (path: string) => boolean,
-): { hits: SearchHit[]; marks: Record<string, string>; pruned: boolean } {
+): { hits: T[]; marks: Record<string, string>; pruned: boolean } {
 	const nextHits = hits.filter((h) => keepPath(h.path));
 	const nextMarks: Record<string, string> = {};
 	let markPruned = false;

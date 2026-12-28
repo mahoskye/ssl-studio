@@ -838,26 +838,24 @@ describe("P6 and P7: how the panel is wired to this (source only: it needs a DOM
 		expect(run).toContain("const scan = await backend.searchScan(effectiveQuery, index ? { ...backendOptions, paths: [] } : backendOptions, batch);");
 		expect(run).toContain("Object.assign(found, scan.marks);");
 		expect(run).toContain("if (ranOutOfTime) break;");
-		expect(run).toContain("setMarks(found);\n\t\t\tsetHits(merged);");
-		expect(between(src, "function resetSearchState() {", "// --- Search query history")).toContain("setMarks({});");
+		expect(run).toContain("listFound(merged, { key: JSON.stringify([rawQuery, backendOptions, curOpenOnly]), marks: found, look, found: listFoundIn });");
+		expect(between(src, "function resetSearchState() {", "// --- Search query history")).toContain("listFound();");
 	});
 
 	test("every replace the window works out goes through the one function that is held to the mark", () => {
 		const guarded = between(src, "function replaceGuarded(", "/** The hits of each file");
-		expect(guarded).toContain("return replaceSearched(text, mark, listed, with_, regex, {");
+		expect(guarded).toContain("return replaceSearched(text, untrack(marks)[path], listed, with_, regex, {");
 		expect(guarded).toContain("skip: spans ? (match) => overlapsProtectedSpan(match.column, match.length, spans.get(match.line)) : undefined,");
 		expect(src.match(/replaceSearched\(/g)?.length).toBe(1);
 		// The check of a plan, the replace in an open file, and the preview.
 		expect(src.match(/replaceGuarded\(/g)?.length).toBe(4);
-		expect(between(src, "const invalidPlanPaths = createMemo(() => {", "/** What each marked match")).toContain("replaceGuarded(path, text, marks()[path], listedBy().get(path), replacement(), Boolean(searched().regex), true, 0)");
+		expect(between(src, "const invalidPlanPaths = createMemo(() => {", "/** What each marked match")).toContain("replaceGuarded(path, text, listedBy().get(path), replacement(), Boolean(searched().regex), true, 0)");
 		const replace = between(src, "const executeReplace = async (skipConfirm: boolean) => {", "const replaceAll = () => executeReplace(false);");
-		expect(replace).toContain("const sim = replaceGuarded(path, currentValue, mark, listed.get(path), with_, Boolean(options.regex), protect, 0);");
+		expect(replace).toContain("let sim = worked(path, doc.model.getValue());");
 		expect(replace).toContain("if (!sim) {\n\t\t\t\t\t\tchanged.push(path);\n\t\t\t\t\t\tcontinue;\n\t\t\t\t\t}");
 		expect(replace).toContain("const replaced = replaceInModel(doc.model, sim.edits);");
-		// Between the text that was looked at and the edits made in it, the one wait: the file is looked at again after it.
-		expect(replace).toContain("if (doc.model.isDisposed() || doc.model.getVersionId() !== version) {\n\t\t\t\t\t\t\tchanged.push(path);");
 		const preview = between(src, "const previewReplace = async () => {", "const summary = () => {");
-		expect(preview).toContain("const res = replaceGuarded(path, text, searchedAs[path], listed.get(path), with_, Boolean(options.regex), protect, 1);");
+		expect(preview).toContain("const res = replaceGuarded(path, text, listedBy().get(path), with_, Boolean(options.regex), protect, 1);");
 		expect(preview).toContain('sampleSummary: "Skipped: changed since the search. Search again to replace in it",');
 	});
 

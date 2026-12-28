@@ -5,8 +5,9 @@
 // state-machine, 27-theme WCAG AA contrast sweep, CTR-02/CTR-10/CTR-11/CTR-12 contracts.
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { withBrowse } from "./browseStandIn";
-import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 import { createEffect, createRoot, createSignal, flush, snapshot, untrack } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { createMultiRootFileFilter } from "../src/shared/fileGlob";
@@ -52,6 +53,7 @@ import * as rowMoves from "../src/view/panels/rowMoves";
 import * as searchLinesMod from "../src/view/panels/searchLines";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
+import { realModels } from "./realEditor";
 
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
 
@@ -163,82 +165,20 @@ const makeUri = (scheme: string, fsPath: string) => {
 	return { scheme, fsPath, path: normalized, toString: () => raw };
 };
 
+const realTexts = await realModels();
 const fakeModels = new Map<string, any>();
+const modelsMade = new Set<(model: any) => void>();
+/** Monaco's own text of a file, that says what was edited in it: it keeps the places of the matches. */
 function createFakeModel(value: string, language = "ssl", uri = makeUri("file", "/ws/a.ssl")) {
-	let text = value;
-	let eol = value.includes("\r\n") ? "\r\n" : "\n";
-	let altVersion = 1;
-	let disposed = false;
-	const stackMarks: number[] = [];
-	const pushedOps: { range: FakeRange; text: string }[][] = [];
-	const changeListeners = new Set<(e: any) => void>();
-	const disposeListeners = new Set<() => void>();
-	const key = uri.toString();
-	const model: any = {
-		uri,
-		stackMarks,
-		pushedOps,
-		getLanguageId: () => language,
-		getValue: () => text,
-		setValue(next: string) {
-			text = next;
-			altVersion++;
-			for (const cb of [...changeListeners]) cb({});
-		},
-		getEOL: () => eol,
-		setEOL(seq: number) {
-			eol = seq === 1 ? "\r\n" : "\n";
-			text = text.replace(/\r?\n/g, eol);
-			altVersion++;
-			for (const cb of [...changeListeners]) cb({});
-		},
-		getLineCount: () => text.split(/\r?\n/).length,
-		getLineContent: (n: number) => text.split(/\r?\n/)[n - 1] ?? "",
-		getFullModelRange: () => {
-			const ls = text.split(/\r?\n/);
-			return new FakeRange(1, 1, ls.length, (ls[ls.length - 1]?.length ?? 0) + 1);
-		},
-		getAlternativeVersionId: () => altVersion,
-		getVersionId: () => altVersion,
-		isDisposed: () => disposed,
-		detectIndentation() {},
-		updateOptions() {},
-		pushStackElement() {
-			stackMarks.push(pushedOps.length);
-		},
-		pushEditOperations(_b: any[], edits: { range: FakeRange; text: string }[]) {
-			pushedOps.push(edits);
-			// Apply line/column range replacements bottom-to-top to simulate Monaco edits faithfully
-			const lines = text.split(eol);
-			const sorted = [...edits].sort((a, b) =>
-				b.range.startLineNumber - a.range.startLineNumber || b.range.startColumn - a.range.startColumn,
-			);
-			for (const ed of sorted) {
-				const li = ed.range.startLineNumber - 1;
-				const line = lines[li] ?? "";
-				lines[li] = line.slice(0, ed.range.startColumn - 1) + ed.text + line.slice(ed.range.endColumn - 1);
-			}
-			text = lines.join(eol);
-			altVersion++;
-			for (const cb of [...changeListeners]) cb({});
-			return null;
-		},
-		onDidChangeContent(cb: (e: any) => void) {
-			changeListeners.add(cb);
-			return { dispose: () => void changeListeners.delete(cb) };
-		},
-		onWillDispose(cb: () => void) {
-			disposeListeners.add(cb);
-			return { dispose: () => void disposeListeners.delete(cb) };
-		},
-		dispose() {
-			if (disposed) return;
-			for (const cb of [...disposeListeners]) cb();
-			disposed = true;
-			fakeModels.delete(key);
-		},
-	};
-	fakeModels.set(key, model);
+	const model = realTexts(value, language, uri);
+	const [push, stop] = [model.pushEditOperations.bind(model), model.pushStackElement.bind(model)];
+	model.stackMarks = [] as number[];
+	model.pushedOps = [] as { range: FakeRange; text: string }[][];
+	model.pushStackElement = () => (model.stackMarks.push(model.pushedOps.length), stop());
+	model.pushEditOperations = (before: any, edits: any[], after: any) => (model.pushedOps.push(edits), push(before, edits, after));
+	model.onWillDispose(() => fakeModels.delete(uri.toString()));
+	fakeModels.set(uri.toString(), model);
+	for (const told of [...modelsMade]) told(model);
 	return model;
 }
 
@@ -290,12 +230,13 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 	}),
 	editor: noopProxy({
 		EndOfLineSequence: { LF: 0, CRLF: 1 },
+		TrackedRangeStickiness: { NeverGrowsWhenTypingAtEdges: 1 },
 		ScrollType: { Immediate: 1 },
 		getEditors: () => [],
 		getModels: () => [...fakeModels.values()],
 		getModel: (uri: any) => fakeModels.get(uri?.toString?.() ?? "") ?? null,
 		createModel: (val: string, lang?: string, uri?: any) => createFakeModel(val, lang ?? "ssl", uri ?? makeUri("file", "/ws/new.ssl")),
-		onDidCreateModel: () => ({ dispose() {} }),
+		onDidCreateModel: (told: (model: any) => void) => (modelsMade.add(told), { dispose: () => void modelsMade.delete(told) }),
 		setModelMarkers() {},
 		getModelMarkers: () => [],
 		registerEditorOpener: () => ({ dispose() {} }),
@@ -2813,5 +2754,515 @@ describe("Cycle 3 Adversarial QA View Ratchets [REQ-03][REQ-06][REQ-15][REQ-16][
 		expect(block).toContain("import(\"./Explorer\").then(");
 		expect(block).toContain("workspaceResetEpoch() !== startEpoch");
 		expect(block).toContain("isInsideWorkspace(path");
+	});
+
+	// What is found is kept by its places in the text, and an open file is written in after that. The search, the files and the
+	// text of an open file are the app's own here.
+	describe("the list of matches while the files are written in", () => {
+		const range = (line: number, column: number, endLine: number, endColumn: number) => ({ startLineNumber: line, startColumn: column, endLineNumber: endLine, endColumn });
+		type Edit = [at: ReturnType<typeof range>, text: string];
+		type Bench = {
+			at: (name: string) => string;
+			open: (name: string) => Promise<any>;
+			/** Closes a file, its changes saved or given up. */
+			close: (name: string, saved?: boolean) => Promise<void>;
+			/** Writes in a text as somebody does who can undo it: each call is a step. */
+			type: (model: any, ...edits: Edit[]) => void;
+			undo: (model: any, times?: number) => void;
+			search: (query: string, options?: object) => Promise<void>;
+			/** The rows there are to see, as "file:line text". */
+			rows: () => string[];
+			/** Waits for these rows. */
+			lists: (...rows: string[]) => Promise<void>;
+			/** Presses Delete on the row of this text, which takes it off the list. */
+			takeOff: (text: string) => void;
+			/** Where F4 goes. */
+			step: (dir?: 1 | -1) => Promise<string>;
+			/** Where a click on the row of this text goes. */
+			click: (text: string) => Promise<string>;
+			/** Presses "Preview", and gives the first lines of the list there is then. */
+			preview: (text: string) => Promise<string[]>;
+			/** Says yes, and gives what was asked. */
+			replace: (what: (hooks: any) => Promise<void> | void, text: string) => Promise<string>;
+			disk: (name: string) => string;
+			said: () => string[];
+			/** Each search that was made, and the files it was made in where it was not in all of them. */
+			searches: string[];
+			/** What somebody does while the app waits: for the search, or for the copy in local history. */
+			meanwhile: { searched?: () => void; kept?: () => void };
+		};
+		/** The files of one folder. Those of "../rivers/" are in a second folder of the workspace. */
+		const bench = async (texts: Record<string, string>, run: (bench: Bench) => Promise<void>) => {
+			const { WorkspaceCollection } = await import("../src/bun/workspaceCollection");
+			const { closeTab, openFile, save, takeReveal } = await import("../src/view/state");
+			const base = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-places-")));
+			const root = join(base, "gauges");
+			const at = (name: string) => (name.startsWith("untitled:") ? name : join(root, ...name.split("/")));
+			const nameOf = (path: string) => (path.startsWith("untitled:") ? path : relative(root, path).replace(/\\/g, "/"));
+			for (const [name, text] of Object.entries(texts)) {
+				mkdirSync(dirname(at(name)), { recursive: true });
+				writeFileSync(at(name), text);
+			}
+			const folders = ["gauges", "rivers"].map((name, i) => ({ path: join(base, name), name, primary: !i })).filter((folder) => existsSync(folder.path));
+			const files = WorkspaceCollection.fromFolders(folders);
+			const searches: string[] = [];
+			const meanwhile: Bench["meanwhile"] = {};
+			const settle = async () => (flush(), await Bun.sleep(20), flush());
+			const until = async (holds: () => boolean) => {
+				for (const end = Date.now() + 5000; !holds() && Date.now() < end; ) await settle();
+			};
+			const quiet = () => until(() => searchExtras.peekSearchStateForTest().status !== "busy");
+			await withMockBackendWs(
+				async (method, args: any[]) => {
+					if (method === "searchScan") {
+						searches.push(args[0] + (args[1].paths?.length === 0 ? ` in ${args[2].map((each: any) => nameOf(each.path))}` : ""));
+						const scan = await files.searchScan(args[0], args[1], args[2]);
+						const { searched } = meanwhile;
+						meanwhile.searched = undefined;
+						searched?.();
+						return scan;
+					}
+					if (method === "read") return files.read(args[0]);
+					if (method === "write") return files.write(args[0], args[1]);
+					if (method === "files") return Object.keys(texts).map(at);
+					if (method === "historyKeep") meanwhile.kept?.();
+					if (method === "replace")
+						return Promise.all(
+							args[3].map(async (path: string) => {
+								const made = await files.replaced(path, args[0], args[1], args[2]);
+								if (made?.count) await files.write(path, made.after);
+								return { path, count: made?.count ?? 0, ...(made?.changed ? { changed: true } : {}) };
+							}),
+						);
+					return null;
+				},
+				async () => {
+					resetSearchState();
+					setState((s) => {
+						s.workspace = { id: root, root, name: "gauges", folders };
+						s.groups = [{ tabs: [], active: null }];
+						s.activeGroup = 0;
+						s.dirty = {};
+						s.messages = [];
+					});
+					flush();
+					let hooks: any;
+					let dispose: (() => void) | undefined;
+					/** Drawn again: what is found is kept outside the panel, and is in it as soon as it is drawn. */
+					const draw = () => {
+						dispose?.();
+						let tree: unknown;
+						createRoot((d) => ((dispose = d), (tree = (Search as any)({ initialInputEl: makeFakeInput(untrack(() => searchExtras.peekSearchStateForTest().typed)), onTestHooks: (h: any) => (hooks = h) }))));
+						flush();
+						return tree;
+					};
+					(globalThis as any).__sslCaptureJsx = true;
+					draw();
+					await settle();
+					const drawn = () => drawnWith(draw(), (props) => /^tree-row (file-head|hit)$/.test(props.class));
+					const rows = () => {
+						let file = "";
+						return drawn().flatMap(({ class: kind, title, label }) => (kind.endsWith("hit") ? [`${file}:${/^Line (\d+)/.exec(title)![1]} ${label}`] : ((file = nameOf(title)), [])));
+					};
+					const opened: string[] = [];
+					const goesTo = async () => {
+						let to: any;
+						await until(() => Boolean(state.groups[0]!.active && (to = takeReveal(state.groups[0]!.active))));
+						await settle();
+						return `${nameOf(state.groups[0]!.active!)}:${to.line}:${to.column}-${to.endColumn}`;
+					};
+					try {
+						await run({
+							at,
+							open: async (name) => {
+								await openFile(at(name), { keep: true });
+								await settle();
+								opened.push(at(name));
+								return documents.get(at(name))!.model;
+							},
+							close: async (name, saved = false) => {
+								if (saved) await save(at(name));
+								await closeTab(at(name), 0, { discard: true });
+								await settle();
+							},
+							type: (model, ...edits) => {
+								model.pushStackElement();
+								model.pushEditOperations([], edits.map(([where, text]) => ({ range: where, text })), () => null);
+								model.pushStackElement();
+								flush();
+							},
+							undo: (model, times = 1) => {
+								for (let i = 0; i < times; i++) model.undo();
+								flush();
+							},
+							search: async (query, options = {}) => (searchFor(query, options), await settle(), await quiet()),
+							rows,
+							lists: async (...expected) => {
+								await until(() => rows().join("\n") === expected.join("\n"));
+								expect(rows()).toEqual(expected);
+							},
+							takeOff: (text) => (drawn().find((props) => props.label === text)!.onKey({ key: "Delete" }), flush()),
+							step: async (dir = 1) => {
+								expect(stepSearchResult(dir)).toBe(true);
+								return goesTo();
+							},
+							click: (text) => {
+								drawn().find((props) => props.label === text)!.onActivate();
+								return goesTo();
+							},
+							preview: async (text) => {
+								hooks.setReplacement(text);
+								flush();
+								const done = hooks.previewReplace();
+								await until(() => Boolean(currentDialogOverlay()));
+								const list: any = currentDialogOverlay();
+								finishDialogOverlay(list, null);
+								await done;
+								return list.items.map((item: any) => [item.label, item.description].filter(Boolean).join(": "));
+							},
+							replace: async (what, text) => {
+								hooks.setReplacement(text);
+								setState((s) => void (s.messages = []));
+								flush();
+								const done = what(hooks);
+								let title = "";
+								await until(() => {
+									const dialog: any = currentDialogOverlay();
+									if (dialog) finishDialogOverlay(dialog, { button: dialog.buttons[0], value: ((title = dialog.title), "") });
+									return snapshot(state).messages.length > 0;
+								});
+								await done;
+								await quiet();
+								return title;
+							},
+							disk: (name) => readFileSync(at(name), "utf8"),
+							said: () => snapshot(state).messages.map((m) => m.text),
+							searches,
+							meanwhile,
+						});
+					} finally {
+						for (const path of new Set([...opened, ...snapshot(state).groups[0]!.tabs])) await closeTab(path, 0, { discard: true });
+						delete (globalThis as any).__sslCaptureJsx;
+						dispose!();
+						resetSearchState();
+						await settle();
+					}
+				},
+			);
+			files.close();
+			rmSync(base, { recursive: true, force: true });
+		};
+
+		const gauge = "nLevel := 1;\n:DECLARE nLevel, nFlow;\nnFlow := nLevel * nLevel;\n:RETURN nLevel;\n";
+		/** Five lines with a match each, two of them the same. */
+		const five = "/* level one;\n/* level;\n/* level three;\n/* level;\n/* level five;\n";
+
+		test("the list follows an open file: what has moved, what is gone, what is typed anew, and what an undo brings back", async () => {
+			await bench({ "gauge.ssl": gauge, "well.ssl": "nLevel := 7;\n" }, async ({ open, close, type, undo, search, rows, lists, searches }) => {
+				const model = await open("gauge.ssl");
+				await search("nLevel");
+				const found = ["gauge.ssl:1 nLevel := 1;", "gauge.ssl:2 :DECLARE nLevel, nFlow;", "gauge.ssl:3 nFlow := nLevel * nLevel;", "gauge.ssl:4 :RETURN nLevel;", "well.ssl:1 nLevel := 7;"];
+				expect(rows()).toEqual(found);
+				expect(searches).toEqual(["nLevel"]);
+				// One is written in, one line is deleted, of the two on a line the second goes to one of its own, and there is a new one.
+				for (const edit of [[range(1, 1, 1, 1), "/* River;\n\n"], [range(3, 4, 3, 4), "w"], [range(4, 1, 5, 1), ""], [range(4, 17, 4, 17), "\n\t"], [range(7, 1, 7, 1), "NLEVEL"]] satisfies Edit[]) {
+					type(model, edit);
+					await Bun.sleep(1);
+				}
+				await lists("gauge.ssl:4 nFlow := nLevel", "gauge.ssl:5 * nLevel;", "gauge.ssl:6 :RETURN nLevel;", "gauge.ssl:7 NLEVEL", "well.ssl:1 nLevel := 7;");
+				expect(searchExtras.peekSearchStateForTest().hits.map((hit: any) => hit.column)).toEqual([10, 4, 9, 1, 1]);
+				// Looked for once after all that, and only in this file.
+				expect(searches).toEqual(["nLevel", "nLevel in gauge.ssl"]);
+				// Of five steps three are taken back: the line that was deleted is there again, and what was typed before it stays.
+				undo(model, 3);
+				await lists("gauge.ssl:4 :DECLARE nLevel, nFlow;", "gauge.ssl:5 nFlow := nLevel * nLevel;", "gauge.ssl:6 :RETURN nLevel;", "well.ssl:1 nLevel := 7;");
+				// With nothing left in it the file goes from the list, and comes back to its place.
+				type(model, [model.getFullModelRange(), ""]);
+				await lists("well.ssl:1 nLevel := 7;");
+				await close("gauge.ssl");
+				await lists(...found);
+			});
+			// With the switches of the search, and what is found by one that asks for lines of a kind.
+			await bench({ "docs/rounds.md": "- [ ] Level of the Wye\n- [x] Level of the Ouse\n" }, async ({ open, type, search, lists }) => {
+				const model = await open("docs/rounds.md");
+				await search("task:open Level", { caseSensitive: true });
+				type(model, [range(1, 1, 1, 1), "Level\n- [ ] Levels\n- [ ] level\n"]);
+				await lists("docs/rounds.md:2 - [ ] Levels", "docs/rounds.md:4 - [ ] Level of the Wye");
+				await search("Level", { wholeWord: true });
+				await lists("docs/rounds.md:1 Level", "docs/rounds.md:3 - [ ] level", "docs/rounds.md:4 - [ ] Level of the Wye", "docs/rounds.md:5 - [x] Level of the Ouse");
+				type(model, [range(1, 6, 1, 6), "s"], [range(2, 12, 2, 13), ""]);
+				await lists("docs/rounds.md:2 - [ ] Level", "docs/rounds.md:3 - [ ] level", "docs/rounds.md:4 - [ ] Level of the Wye", "docs/rounds.md:5 - [x] Level of the Ouse");
+			});
+		});
+
+		test("Replace all takes every match that stands in the text, also after one undo of several, a line that was moved and one commented out and in", async () => {
+			const cases: [does: (model: any, bench: Bench) => void, after: string][] = [
+				[(model, { type, undo }) => (type(model, [range(1, 1, 1, 1), "/* River;\n"]), type(model, [range(3, 1, 4, 1), ""]), undo(model)), `/* River;\n${five}`],
+				// As Alt+Down does it: the line below is written anew above.
+				[(model, { type }) => type(model, [range(1, 1, 1, 1), "/* level;\n"], [range(1, 14, 2, 10), ""]), "/* level;\n/* level one;\n/* level three;\n/* level;\n/* level five;\n"],
+				[(model, { type }) => (type(model, [range(3, 1, 3, 16), "/* /* level three;"]), type(model, [range(3, 1, 3, 19), "/* level three;"])), five],
+				// Written in once more while it is searched again.
+				[(model, { type, meanwhile }) => {
+					type(model, [range(1, 1, 1, 1), "\n"]);
+					meanwhile.searched = () => type(model, [range(1, 1, 1, 1), "\n"]);
+				}, `\n\n${five}`],
+			];
+			for (const [does, after] of cases)
+				await bench({ "gauge.ssl": five, "well.ssl": "/* level;\n" }, async (on) => {
+					const model = await on.open("gauge.ssl");
+					await on.search("level");
+					does(model, on);
+					// Pressed at once, while the last of it has not been searched yet.
+					expect(await on.replace((hooks) => hooks.replaceAll(), "stage")).toStartWith("Replace 6 matches of “level” in 2 files");
+					expect(model.getValue()).toBe(after.replaceAll("level", "stage"));
+					expect(on.disk("well.ssl")).toBe("/* stage;\n");
+					expect(on.said()[0]).toStartWith("Replaced 6 matches in 2 files.");
+				});
+		});
+
+		test("F4 goes to the match after the one that it is at, also where that was written over or its line was deleted, and Shift+F4 to the one before", async () => {
+			await bench({ "gauge.ssl": gauge, "well.ssl": "nLevel := 7;\n" }, async ({ type, undo, search, step, at }) => {
+				await search("nLevel");
+				expect([await step(), await step()]).toEqual(["gauge.ssl:1:1-7", "gauge.ssl:2:10-16"]);
+				// Opened by F4, after the search. F4 is pressed each time before the text has been searched again.
+				const model = documents.get(at("gauge.ssl"))!.model;
+				type(model, [range(1, 1, 1, 1), "\n\n"]);
+				expect(await step()).toBe("gauge.ssl:5:10-16");
+				type(model, [range(5, 10, 5, 25), "2"]);
+				expect([await step(), await step()]).toEqual(["gauge.ssl:6:9-15", "well.ssl:1:1-7"]);
+				await step(-1);
+				type(model, [range(6, 9, 6, 15), "0"]);
+				expect(await step(-1)).toBe("gauge.ssl:4:10-16");
+				undo(model);
+				expect(await step()).toBe("gauge.ssl:6:9-15");
+			});
+			await bench({ "gauge.ssl": five, "well.ssl": "/* level;\n" }, async ({ type, search, step, at }) => {
+				await search("level");
+				expect([await step(), await step()]).toEqual(["gauge.ssl:1:4-9", "gauge.ssl:2:4-9"]);
+				const model = documents.get(at("gauge.ssl"))!.model;
+				// "Three" comes to stand on the line where the one was that is deleted.
+				type(model, [range(2, 1, 3, 1), ""]);
+				expect(await step()).toBe("gauge.ssl:2:4-9");
+				type(model, [range(2, 1, 3, 1), ""]);
+				expect(await step(-1)).toBe("gauge.ssl:1:4-9");
+				// The last of the file, and then all of the first line but its end.
+				expect([await step(-1), await step(-1)]).toEqual(["well.ssl:1:4-9", "gauge.ssl:3:4-9"]);
+				type(model, [range(2, 10, 3, 15), ""]);
+				expect(await step()).toBe("well.ssl:1:4-9");
+				expect(await step()).toBe("gauge.ssl:1:4-9");
+				type(model, [range(1, 1, 1, 14), ""]);
+				expect(await step()).toBe("gauge.ssl:2:4-9");
+			});
+			// The next match comes to stand at the very place of the one that is deleted.
+			await bench({ "gauge.ssl": "nLevel := 1;\nnLevel := 2;\nnLevel := 3;\nnLevel := 4;\n" }, async ({ type, search, takeOff, step, at }) => {
+				await search("nLevel");
+				await step();
+				type(documents.get(at("gauge.ssl"))!.model, [range(1, 1, 2, 1), ""]);
+				expect(await step()).toBe("gauge.ssl:1:1-7");
+				// It goes by what is taken off the list.
+				takeOff("nLevel := 3;");
+				expect(await step()).toBe("gauge.ssl:3:1-7");
+			});
+		});
+
+		test("a click on a row and the preview of a replace go by the text as it is at that moment", async () => {
+			await bench({ "gauge.ssl": five, "well.ssl": "/* level;\n" }, async ({ open, type, search, click, preview }) => {
+				const model = await open("gauge.ssl");
+				await search("level");
+				type(model, [range(1, 1, 1, 1), "/* River;\n"]);
+				expect(await click("/* level three;")).toBe("gauge.ssl:4:4-9");
+				type(model, [range(1, 1, 3, 1), ""]);
+				expect(await preview("stage")).toEqual([
+					"Apply replace (5 matches in 2 files)",
+					"gauge.ssl (4 changes): L1: /* level; -> /* stage;",
+					"well.ssl (1 change): L1: /* level; -> /* stage;",
+				]);
+			});
+		});
+
+		test("a row that is taken off the list stays off wherever its line goes, takes no other with it, and is not replaced", async () => {
+			const cases: [does: (model: any, bench: Bench) => Promise<void> | void, listed: string[], after: string][] = [
+				// Its line is deleted: the one below comes to stand there and is listed. Then that is undone.
+				[async (model, { type, lists, undo }) => {
+					type(model, [range(2, 1, 3, 1), ""]);
+					await lists("gauge.ssl:1 /* level one;", "gauge.ssl:2 /* level three;", "gauge.ssl:3 /* level;", "gauge.ssl:4 /* level five;", "well.ssl:1 /* The level;");
+					undo(model);
+				}, ["1 /* level one;", "3 /* level three;", "4 /* level;", "5 /* level five;"], "/* stage one;\n/* level;\n/* stage three;\n/* stage;\n/* stage five;\n"],
+				// It is deleted, and stays so.
+				[(model, { type }) => type(model, [range(2, 1, 3, 1), ""]), ["1 /* level one;", "2 /* level three;", "3 /* level;", "4 /* level five;"], "/* stage one;\n/* stage three;\n/* stage;\n/* stage five;\n"],
+				// Joined with the line above, which has a match of its own.
+				[(model, { type }) => type(model, [range(1, 14, 2, 1), " "]), ["1 /* level one; /* level;", "2 /* level three;", "3 /* level;", "4 /* level five;"], "/* stage one; /* level;\n/* stage three;\n/* stage;\n/* stage five;\n"],
+				// Typed right before it, and lines above.
+				[(model, { type }) => (type(model, [range(2, 4, 2, 4), "low"]), type(model, [range(1, 1, 1, 1), "\n\n"])), ["3 /* level one;", "5 /* level three;", "6 /* level;", "7 /* level five;"], "\n\n/* stage one;\n/* lowlevel;\n/* stage three;\n/* stage;\n/* stage five;\n"],
+				// The line above is moved down past it.
+				[(model, { type }) => type(model, [range(1, 1, 1, 1), "/* level;\n"], [range(1, 14, 2, 10), ""]), ["2 /* level one;", "3 /* level three;", "4 /* level;", "5 /* level five;"], "/* level;\n/* stage one;\n/* stage three;\n/* stage;\n/* stage five;\n"],
+			];
+			for (const [does, listed, after] of cases)
+				await bench({ "gauge.ssl": five, "well.ssl": "/* The level;\n" }, async (on) => {
+					const model = await on.open("gauge.ssl");
+					await on.search("level");
+					on.takeOff("/* level;");
+					await does(model, on);
+					await on.lists(...listed.map((row) => `gauge.ssl:${row}`), "well.ssl:1 /* The level;");
+					const unsaved = model.getValue() !== five;
+					await on.replace((hooks) => hooks.replaceAll(), "stage");
+					expect(model.getValue()).toBe(after);
+					expect(on.disk("well.ssl")).toBe("/* The stage;\n");
+					// One with unsaved changes is not saved for the replace.
+					expect(on.disk("gauge.ssl")).toBe(unsaved ? five : after);
+				});
+			// Where its line is deleted, the next match comes to stand at the very place.
+			await bench({ "gauge.ssl": "nLevel := 1;\nnLevel := 2;\nnLevel := 3;\n" }, async ({ open, type, search, takeOff, lists }) => {
+				const model = await open("gauge.ssl");
+				await search("nLevel");
+				takeOff("nLevel := 2;");
+				type(model, [range(2, 1, 3, 1), ""]);
+				await lists("gauge.ssl:1 nLevel := 1;", "gauge.ssl:2 nLevel := 3;");
+			});
+		});
+
+		test("a row that is taken off stays off when its file is closed or another program writes to it, and is not replaced on the disk", async () => {
+			// It is on one line with another match since: in a closed file a line is replaced in whole or not at all.
+			await bench({ "gauge.ssl": five }, async ({ open, close, type, search, takeOff, replace, disk }) => {
+				const model = await open("gauge.ssl");
+				await search("level");
+				takeOff("/* level;");
+				type(model, [range(1, 14, 2, 1), " "]);
+				await close("gauge.ssl", true);
+				await replace((hooks) => hooks.replaceAll(), "stage");
+				expect(disk("gauge.ssl")).toBe("/* level one; /* level;\n/* stage three;\n/* stage;\n/* stage five;\n");
+			});
+			// Another program wrote to it: the line is known by what it says.
+			await bench({ "gauge.ssl": five, "well.ssl": "/* The level;\n" }, async ({ at, search, takeOff, replace, lists }) => {
+				await search("level");
+				takeOff("/* level three;");
+				writeFileSync(at("gauge.ssl"), `/* River;\n${five}`);
+				await replace((hooks) => hooks.replaceInLine(at("well.ssl"), 1), "stage");
+				await lists("gauge.ssl:2 /* level one;", "gauge.ssl:3 /* level;", "gauge.ssl:5 /* level;", "gauge.ssl:6 /* level five;");
+			});
+		});
+
+		test("the match that one row was replaced in is back in the list when that is undone, and what was taken off is still off", async () => {
+			await bench({ "gauge.ssl": five }, async ({ open, type, undo, search, takeOff, replace, lists, disk }) => {
+				const model = await open("gauge.ssl");
+				await search("level");
+				takeOff("/* level three;");
+				await replace((hooks) => hooks.replaceInLine(model.uri.fsPath, 2), "stage");
+				await lists("gauge.ssl:1 /* level one;", "gauge.ssl:4 /* level;", "gauge.ssl:5 /* level five;");
+				expect(disk("gauge.ssl")).toBe(five.replace("/* level;", "/* stage;"));
+				undo(model);
+				const all = ["gauge.ssl:1 /* level one;", "gauge.ssl:2 /* level;", "gauge.ssl:4 /* level;", "gauge.ssl:5 /* level five;"];
+				await lists(...all);
+				// Also when the line that was taken off is not there at the time of the replace.
+				type(model, [range(3, 1, 4, 1), ""]);
+				await replace((hooks) => hooks.replaceInLine(model.uri.fsPath, 5), "stage");
+				await lists("gauge.ssl:1 /* level one;", "gauge.ssl:2 /* level;", "gauge.ssl:3 /* level;");
+				undo(model, 2);
+				await lists(...all);
+			});
+		});
+
+		test("what is typed while a replace keeps the file in local history is there afterwards, and the match is replaced where it has gone", async () => {
+			await bench({ "gauge.ssl": gauge }, async ({ open, type, search, replace, disk, meanwhile }) => {
+				const model = await open("gauge.ssl");
+				await search("nLevel");
+				meanwhile.kept = () => type(model, [range(1, 1, 1, 1), "nLevel := 0;\n"]);
+				await replace((hooks) => hooks.replaceInLine(model.uri.fsPath, 4), "nStage");
+				expect(model.getValue()).toBe(`nLevel := 0;\n${gauge.replace(":RETURN nLevel", ":RETURN nStage")}`);
+				// It had no changes when it was asked for, and has some now that are not the replace's.
+				expect(disk("gauge.ssl")).toBe(gauge);
+			});
+		});
+
+		test("the parts of what an expression found, by number and by name, are those of the line as it is now", async () => {
+			await bench({ "gauge.ssl": 'x := 1; Read("Wye", 12);\nRead("Severn", 7);\n' }, async ({ open, type, search, lists, replace }) => {
+				const model = await open("gauge.ssl");
+				await search('Read\\("(?<river>\\w+)", (?=(\\d+))', { regex: true });
+				type(model, [range(1, 1, 1, 9), "\t"]);
+				await replace((hooks) => hooks.replaceAll(), "Level($2, $<river>, ");
+				expect(model.getValue()).toBe("\tLevel(12, Wye, 12);\nLevel(7, Severn, 7);\n");
+				while (model.canUndo()) model.undo();
+				await search('Read\\("(\\w+)", (?=(\\d+))', { regex: true });
+				// The number it looked ahead to is no part of the match, and is what would be written.
+				type(model, [range(1, 21, 1, 23), "n"]);
+				await lists('gauge.ssl:2 Read("Severn", 7);');
+			});
+		});
+
+		test("a file with another text than the one that was searched is searched again when it is opened, and one with the same text is not", async () => {
+			await bench({ "gauge.ssl": gauge, "well.ssl": "nLevel := 7;\n" }, async ({ at, open, type, search, searches, lists, meanwhile }) => {
+				await search("nLevel");
+				const model = await open("gauge.ssl");
+				// It was written to by another program before it was opened.
+				writeFileSync(at("well.ssl"), "\n\n\tnLevel := 8;\n");
+				await open("well.ssl");
+				await lists("gauge.ssl:1 nLevel := 1;", "gauge.ssl:2 :DECLARE nLevel, nFlow;", "gauge.ssl:3 nFlow := nLevel * nLevel;", "gauge.ssl:4 :RETURN nLevel;", "well.ssl:3 nLevel := 8;");
+				expect(searches).toEqual(["nLevel", "nLevel in well.ssl"]);
+				let kept = 5;
+				const { deltaDecorations } = model;
+				model.deltaDecorations = (old: string[], now: unknown[], ...rest: unknown[]) => ((kept += now.length - old.length), deltaDecorations.call(model, old, now, ...rest));
+				// It is typed in while the search goes on.
+				meanwhile.searched = () => type(model, [range(1, 1, 1, 1), "\n"]);
+				await search("nLevel :=");
+				await lists("gauge.ssl:2 nLevel := 1;", "well.ssl:3 nLevel := 8;");
+				expect(searches.slice(2)).toEqual(["nLevel :=", "nLevel := in gauge.ssl"]);
+				// Of the search before it the text keeps no places.
+				expect(kept).toBe(1);
+			});
+		});
+
+		test("while a file that was written in cannot be searched its rows stay in the list, and a replace leaves it as it is", async () => {
+			await bench({ "gauge.ssl": five, "well.ssl": "/* level;\n" }, async ({ open, type, search, replace, lists, disk, said, meanwhile }) => {
+				const model = await open("gauge.ssl");
+				await search("level");
+				type(model, [range(1, 1, 3, 1), ""]);
+				meanwhile.searched = () => {
+					throw new Error("the search ran out of time");
+				};
+				await replace((hooks) => hooks.replaceAll(), "stage");
+				expect([model.getValue(), disk("well.ssl")]).toEqual(["/* level three;\n/* level;\n/* level five;\n", "/* stage;\n"]);
+				expect(said().join()).toContain("gauge.ssl");
+				// Searched again after the replace.
+				await lists("gauge.ssl:1 /* level three;", "gauge.ssl:2 /* level;", "gauge.ssl:3 /* level five;");
+			});
+		});
+
+		test("files are listed by folder of the workspace and by path, those with unsaved text among the others and new texts last", async () => {
+			// A number is read as a number, small and capital letters count alike, and a folder stands by its name.
+			const names = ["9.ssl", "10.ssl", "rivers/ouse.ssl", "rivers/wye/low.ssl", "rivers.ssl", "Snow.ssl", "../rivers/9.ssl", "../rivers/severn.ssl"];
+			await bench(Object.fromEntries(names.map((name) => [name, "nLevel := 1;\n"])), async ({ open, type, search, rows, step }) => {
+				const files = () => rows().map((row) => row.slice(0, row.lastIndexOf(":", row.indexOf(" "))));
+				const { newUntitled } = await import("../src/view/state");
+				const untitled = newUntitled();
+				type(documents.get(untitled)!.model, [range(1, 1, 1, 1), "nLevel "]);
+				const all = [...names, untitled];
+				await search("nLevel");
+				expect(files()).toEqual(all);
+				for (const name of ["../rivers/9.ssl", "rivers/ouse.ssl", "9.ssl"]) type(await open(name), [range(1, 12, 1, 12), "0"]);
+				await search("nLevel ");
+				expect(files()).toEqual(all);
+				expect([await step(), await step()]).toEqual(["9.ssl:1:1-8", "10.ssl:1:1-8"]);
+				// All of a file goes and comes: it is where it was.
+				type(documents.get(untitled)!.model, [range(1, 1, 1, 8), ""]);
+				expect(await step(-1)).toBe("9.ssl:1:1-8");
+				expect(files()).toEqual(names);
+			});
+		});
+
+		test("of more matches than are listed the first by path are listed, unsaved or not", async () => {
+			await bench({ "creek.ssl": "nLevel := 1;\n", "gauge.ssl": "nLevel := 1;\n".repeat(SEARCH_LIMIT - 2), "well.ssl": "nLevel := 7;\n" }, async ({ at, open, type, search, step }) => {
+				const counted = () => {
+					const { hits } = searchExtras.peekSearchStateForTest();
+					return ["creek.ssl", "gauge.ssl", "well.ssl"].map((name) => hits.filter((hit: any) => hit.path === at(name)).length);
+				};
+				const creek = await open("creek.ssl");
+				type(creek, [range(2, 1, 2, 1), "nLevel := 2;\n"]);
+				await search("nLevel");
+				expect(counted()).toEqual([2, SEARCH_LIMIT - 2, 0]);
+				type(creek, [range(3, 1, 3, 1), "nLevel := 3;\n"]);
+				expect(await step(-1)).toBe(`gauge.ssl:${SEARCH_LIMIT - 3}:1-7`);
+				expect(counted()).toEqual([3, SEARCH_LIMIT - 3, 0]);
+			});
+		});
 	});
 });

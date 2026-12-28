@@ -194,10 +194,10 @@ describe("1. front matter: a value laid out over several lines is edited whole o
 	});
 
 	test("values on one line are written as they always were", () => {
-		expect(withFrontMatter("---\nstatus: draft # waiting\ntitle: [WIP fix\n---\n", "status", "open")).toBe("---\nstatus: open\ntitle: [WIP fix\n---\n");
+		expect(withFrontMatter("---\nstatus: draft # waiting\ntitle: [WIP fix\n---\n", "status", "open")).toBe("---\nstatus: open # waiting\ntitle: [WIP fix\n---\n");
 		// An unquoted value that opens with a bracket it never closes is one line, not a list that runs to the block's end.
 		expect(withFrontMatter("---\ntitle: [WIP fix\nstatus: open\n---\n", "title", "Done")).toBe("---\ntitle: Done\nstatus: open\n---\n");
-		expect(addToFrontMatterList("---\ntags: [a, 'b c'] # keep\n---\n", "tags", "z")).toBe("---\ntags: [a, b c, z]\n---\n");
+		expect(addToFrontMatterList("---\ntags: [a, 'b c'] # keep\n---\n", "tags", "z")).toBe("---\ntags: [a, b c, z] # keep\n---\n");
 		expect(removeFrontMatterKey("---\nstatus: open\n  # an indented comment\ntitle: T\n---\n", "status")).toBe("---\n  # an indented comment\ntitle: T\n---\n");
 		expect(withFrontMatter("---\nrelated: [[Note A, part 2]]\n---\n", "related", "x")).toBe("---\nrelated: x\n---\n");
 	});

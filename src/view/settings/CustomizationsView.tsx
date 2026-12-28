@@ -1192,7 +1192,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 						onInput={(e) => setQuery(e.currentTarget.value)}
 					/>
 					<Show when={query()}>
-						<button type="button" class="settings-search-clear" title="Clear filter" aria-label="Clear filter" onClick={() => setQuery("")}>
+						<button type="button" class="settings-search-clear" data-clears-filter="" title="Clear filter" aria-label="Clear filter" onClick={() => setQuery("")}>
 							<Icon name="close" />
 						</button>
 					</Show>

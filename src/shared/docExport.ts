@@ -570,43 +570,14 @@ export function buildPrintableHtml(
   mark, .md-highlight { background: #fef08a; color: #18181b; padding: 0.05em 0.25em; border-radius: 3px; }
   .md-tag { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 0.84em; background: #f4f4f5; color: #3f3f46; border: 1px solid #e4e4e7; }
   .md-mermaid-export { text-align: center; padding: 12px; border: 1px solid #e4e4e7; border-radius: 6px; background: #ffffff; break-inside: avoid; page-break-inside: avoid; }
-  /* Compact KaTeX standalone HTML / Print layout CSS */
-  .md-math-display, .katex-display { display: block; margin: 1em 0; text-align: center; overflow-x: auto; overflow-y: hidden; }
-  .katex { font: normal 1.08em/1.2 KaTeX_Main, "Cambria Math", "STIX Two Math", "Times New Roman", Georgia, serif; text-indent: 0; text-rendering: auto; }
-  .katex .katex-mathml { position: absolute; clip: rect(1px, 1px, 1px, 1px); padding: 0; border: 0; height: 1px; width: 1px; overflow: hidden; }
-  .katex .katex-html { display: inline-block; }
-  .katex .base { position: relative; display: inline-block; white-space: nowrap; width: min-content; }
-  .katex .strut { display: inline-block; }
-  .katex .mathnormal, .katex .mathit { font-style: italic; }
-  .katex .mathbf, .katex .textbf { font-weight: 700; }
-  .katex .mathrm, .katex .textrm { font-style: normal; }
-  .katex .mathtt, .katex .texttt { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .katex .mbin { margin: 0 0.22em; }
-  .katex .mrel { margin: 0 0.28em; }
-  .katex .mpunct { margin-right: 0.16em; }
-  .katex .mfrac { display: inline-flex; flex-direction: column; align-items: center; vertical-align: middle; margin: 0 0.12em; }
-  .katex .mfrac .frac-line { display: inline-block; width: 100%; border-bottom: 0.06em solid currentColor; }
-  .katex .msupsub { text-align: left; }
-  .katex .vlist-t { display: inline-table; table-layout: fixed; border-collapse: collapse; }
-  .katex .vlist-t2 { margin-right: -2px; }
-  .katex .vlist-r { display: table-row; }
-  .katex .vlist { display: table-cell; vertical-align: bottom; position: relative; }
-  .katex .vlist > span { display: block; height: 0; position: relative; }
-  .katex .vlist > span > span { display: inline-block; }
-  .katex .pstrut { overflow: hidden; width: 0; display: inline-block; }
-  .katex .vlist-s { display: table-cell; vertical-align: bottom; font-size: 1px; width: 2px; min-width: 2px; }
-  .katex .sizing.reset-size6.size3, .katex .fontsize-ensurer.reset-size6.size3 { font-size: 0.7em; }
-  .katex .sizing.reset-size6.size1, .katex .fontsize-ensurer.reset-size6.size1 { font-size: 0.5em; }
-  .katex .sqrt > .root { margin-left: 0.28em; margin-right: -0.55em; }
-  .katex .delimsizing, .katex .nulldelimiter { display: inline-block; }
-  .katex .mspace { display: inline-block; }
-  .katex .overline .overline-line { border-bottom: 0.04em solid currentColor; display: inline-block; width: 100%; }
-  .katex .underline .underline-line { border-bottom: 0.04em solid currentColor; display: inline-block; width: 100%; }
+  .md-math-display { display: block; margin: 1em 0; overflow-x: auto; overflow-y: hidden; }
   table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
   thead { display: table-header-group; }
   tr { break-inside: avoid; page-break-inside: avoid; }
-  th, td { border: 1px solid #e4e4e7; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th, td { border: 1px solid #e4e4e7; padding: 6px 10px; vertical-align: top; }
   th { background: #f4f4f5; font-weight: 600; }
+  /* A rule outweighs the align a column was given. */
+  th:not([align]) { text-align: left; }
   hr { border: 0; border-top: 1px solid #e4e4e7; margin: 24px 0; }
   img, svg { max-width: 100%; height: auto; break-inside: avoid; page-break-inside: avoid; }
   @page {
@@ -2002,7 +1973,9 @@ function isAsciiAlpha(code: number): boolean {
 
 function defaultStyleForExportTag(lowerTag: string, attrs: readonly ParsedHtmlAttr[]): string | null {
 	const direct = INLINE_EXPORT_TAG_STYLES[lowerTag];
-	if (direct) return direct;
+	// A style outweighs the align a column was given.
+	const align = attrs.find((a) => a.lower === "align")?.value.trim().toLowerCase();
+	if (direct) return align === "right" || align === "center" ? direct.replace("text-align:left", `text-align:${align}`) : direct;
 	if (lowerTag !== "div") return null;
 	const classAttr = attrs.find((a) => a.lower === "class");
 	if (!classAttr) return null;

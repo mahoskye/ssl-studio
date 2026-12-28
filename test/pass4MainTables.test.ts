@@ -353,8 +353,11 @@ describe("P9: no edit of a table changes what its file is read with", () => {
 		// A refusal says why and offers the convert that makes the edit possible.
 		expect(count(tv, "sayNotDone(readWith);")).toBe(1);
 		expect(tv).toContain('notify(firstRowRefusal(readWith), "info", { label: "Convert…", run: () => void (disposed || convertDelimiterInteractive()) });');
-		// Twelve places write the model's text. Nine ask themselves; `applyTextEdit`, `applyTextEdits` and `applyFullText` are asked for by their callers.
-		expect(count(tv, "model.pushEditOperations(")).toBe(12);
+		// Nine places write the model's text themselves, and three by `writeAsOneStep`, the tenth. Nine ask; `applyTextEdit`, `applyTextEdits`
+		// and `applyFullText` are asked for by their callers. The file that cut cells are taken from is asked about where that is worked out.
+		expect(count(tv, "model.pushEditOperations(")).toBe(10);
+		expect(count(tv, "writeAsOneStep(")).toBe(4);
+		expect(tv).toContain("csvEditsKeepingDelimiter(cut.model.getValue(), ");
 		for (const asked of [
 			"keptEdits(coalesceZeroWidthEdits(cellEdits))", // fill, clear, replace, Ctrl+Enter over a selection; and paste
 			"keptEdits([written])", // one cell
