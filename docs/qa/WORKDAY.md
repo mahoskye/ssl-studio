@@ -60,6 +60,7 @@ It compares two builds of the application, two models or two settings.
 1. **What holds.** The judge runs the scripts against checks that the developer never
    sees, one for each thing the tickets ask. Each check is proven: a reference solution
    passes it, a fault put into that solution fails it, and so does an empty project.
+   That is not enough by itself ([below](#what-a-check-must-stand)).
 2. **What happened.** The browser, the calls of the application and the requests to the
    model are recorded: steps, steps that hit nothing, text typed into code by hand,
    turns of the agent and their length, notices, errors.
@@ -67,6 +68,30 @@ It compares two builds of the application, two models or two settings.
 
 The three are held against each other. A developer who reports success the judge does not
 see was misled by something. A long wait nobody wrote down was still a wait.
+
+## What a check must stand
+
+On 28 December 2026 somebody who had not written the checks of a finished day planted
+100 faults that its papers forbid. The checks, all proven as above, let 37 of them pass
+(ADR 0118). They held where they ran something or compared rows. They failed where they
+read a text, and most where the way counts and not the evening: what was in which commit,
+and what had been pushed when. Hence:
+
+1. **Every rule of the house gets a check, asked both ways.** Go through the conventions
+   sentence by sentence. Ask whether all is there, and whether there is anything more.
+2. **Write the wrong sentence with the same words, and see it refused.** A check that
+   looks for words passes the opposite too. Hold a number together with what it belongs to.
+3. **Judge the way.** Where the papers say how the work is done, take every commit and
+   every state of the remote, and run the tests on each.
+4. **For "as before", take the questions out of the old code:** each branch, both sides of
+   each limit, nothing instead of a value, the same thing twice.
+5. **A check does not tidy up what it judges.** Before it puts rows back, takes out comments
+   or joins two parts, it looks at what that would hide.
+
+The expected value comes from the paper and never from the reference: a reference with two
+rows in the wrong order refused everybody who had followed the paper. Then somebody else
+plants faults, and writes right solutions that look different. How many of each come out
+wrong is what a set of checks is worth.
 
 ## From a day to a change
 
