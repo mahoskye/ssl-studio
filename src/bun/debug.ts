@@ -680,7 +680,7 @@ export class DebugManager {
 				production: false,
 				message: fixtures.length
 					? `Ready (${fixtures.length} workspace SQL fixture${fixtures.length === 1 ? "" : "s"} found).`
-					: "Ready (no schema/database/*.sql fixtures found yet; standalone queries still run).",
+					: "Ready (no .sql files in the schema folder yet; standalone queries still run).",
 				capabilities: { runDataSource: true, rollback: true },
 			};
 		}
@@ -872,10 +872,10 @@ export class DebugManager {
 			if (st.size > MAX_LOCAL_SQL_TARGET_BYTES) throw new Error("Target SQL file exceeds the 4 MB local runner limit.");
 			sqlText = readFileSync(safeTarget, "utf8");
 		}
-		const fixtures =
-			explicitFixtures !== undefined
-				? explicitFixtures
-				: discoverWorkspaceSqlFixtures(ws.roots?.length ? ws.roots : ws.root, ws.schemaFolder, ws.root);
+		// A file of the schema folder that is run itself is not loaded before it as well: it would be run twice.
+		const fixtures = (explicitFixtures ?? discoverWorkspaceSqlFixtures(ws.roots?.length ? ws.roots : ws.root, ws.schemaFolder, ws.root)).filter(
+			(path) => fileKey(path) !== fileKey(safeTarget),
+		);
 		this.setState({ ...this.state, phase: "running" });
 		this.emitOutput(
 			"console",
@@ -901,6 +901,7 @@ export class DebugManager {
 					sqlStartLine: safeSqlStartLine,
 					parameters: req.parameters ?? [],
 					fixturePaths: fixtures,
+					fixturesChosen: explicitFixtures !== undefined,
 					workspaceRoot: ws.root,
 					workspaceRoots: ws.roots ?? [ws.root],
 					rollback: req.rollback,
@@ -911,6 +912,7 @@ export class DebugManager {
 			);
 		} catch (err) {
 			if (err instanceof LocalSqlExecutionError && !this.disposed && epoch === this.sessionEpoch) {
+				if (err.note) this.emitOutput("console", err.note, safeTarget);
 				for (const ev of err.sqlEvents) this.emit({ type: "sql", event: ev });
 			}
 			throw err;
@@ -919,6 +921,7 @@ export class DebugManager {
 		}
 		if (this.disposed || epoch !== this.sessionEpoch) return this.currentState();
 
+		if (run.note) this.emitOutput("console", run.note, safeTarget);
 		for (const w of run.warnings) this.emitOutput("important", w, safeTarget);
 		for (const ev of run.sqlEvents) this.emit({ type: "sql", event: ev });
 		this.emit({ type: "result", result: run.result });
@@ -1321,7 +1324,7 @@ export class DebugManager {
 		const fixtures =
 			explicitFixtures !== undefined
 				? explicitFixtures
-				: discoverWorkspaceSqlFixtures(ws.roots?.length ? ws.roots : ws.root, ws.schemaFolder, ws.root);
+				: discoverWorkspaceSqlFixtures(ws.roots?.length ? ws.roots : ws.root, ws.schemaFolder, ws.root, { madeForRuns: true });
 
 		const argv = [cmd, ...(this.config.adapterArgs ?? [])];
 		this.dapCommand = cmd;

@@ -1,7 +1,7 @@
 // Reactive Solid 2.0 store for the Pluggable Debugger & Data Source Runner (ADR 0055).
 // Runtime credentials (bearer/header/basic tokens) live strictly in memory here, bound to
 // `(normalizedUrl, authMode)`, and are NEVER written to settings, workspace files, or SQLite.
-import { createSignal, createStore, snapshot } from "solid-js";
+import { createEffect, createSignal, createStore, snapshot } from "solid-js";
 import {
 	isDebugBackendCompatible,
 	isLoopbackDebugHost,
@@ -19,6 +19,7 @@ import {
 	type DebugPersistedState,
 	type DebugScope,
 	type DebugServerAuthMode,
+	type DebugSessionPhase,
 	type DebugSessionState,
 	type DebugSqlEvent,
 	type DebugTargetKind,
@@ -317,6 +318,36 @@ export function isDebugActiveReactive(): boolean {
 	return phase === "launching" || phase === "running" || phase === "paused" || phase === "replaying";
 }
 
+/** The failed run whose end somebody has seen. */
+const [seenRun, setSeenRun] = createSignal<string | null>(null);
+/** The failed run nobody has seen the end of yet. */
+const unseenRun = () => (debug.session.phase === "failed" && debug.session.sessionId !== seenRun() ? debug.session.sessionId : null);
+
+/**
+ * What the status bar says of a run: its state all the time it is under way or stopped at a breakpoint, and that it
+ * failed until somebody has seen it. The panel and the console keep what was said.
+ */
+export const debugToShow = (): DebugSessionPhase | null => (isDebugActiveReactive() || unseenRun() ? debug.session.phase : null);
+
+/**
+ * The end of a failed run is seen when somebody goes on working: with the first key or click after it. One within
+ * `after` milliseconds was on its way already. The status bar calls this once.
+ */
+export function watchForSeenRuns(after = 1500) {
+	createEffect(unseenRun, (run) => {
+		if (!run) return;
+		const since = performance.now();
+		// Not before the click is through: it can be on the entry that goes away.
+		const goesOn = () => void (performance.now() - since >= after && setTimeout(() => setSeenRun(run)));
+		window.addEventListener("keydown", goesOn, true);
+		window.addEventListener("click", goesOn, true);
+		return () => {
+			window.removeEventListener("keydown", goesOn, true);
+			window.removeEventListener("click", goesOn, true);
+		};
+	});
+}
+
 /** True when `path` is a `.sql` file or an LSP/Monaco-identified SQL-mode `.ds` Data Source (cached across tab close). */
 export function isSqlDataSourcePath(path: string | null): boolean {
 	// Track kindVersion reactively so async SQL-vs-SSL `.ds` detection updates callers immediately!
@@ -452,7 +483,7 @@ export function flushDebugPersistedState(sync = false): Promise<void> {
 	return inFlightPersist;
 }
 
-/** Returns deduplicated `<schema>/database` directories across all open workspace folders (C2-D4 / C2-D1). */
+/** The schema folders of all open folders, where the files lie that a local run takes its tables from (C2-D4 / C2-D1). */
 export function workspaceFixtureDirs(ws: Workspace | null | undefined, schemaDir = "schema"): string[] {
 	if (!ws) return [];
 	const folders = workspaceFolders(ws);
@@ -463,7 +494,7 @@ export function workspaceFixtureDirs(ws: Workspace | null | undefined, schemaDir
 		const isPrimary = Boolean(f.primary) || canonical(f.path) === primaryKey;
 		const schemaDirs = isPrimary || schemaDir === "schema" ? [schemaDir] : [schemaDir, "schema"];
 		for (const sd of schemaDirs) {
-			const full = resolvePath(f.path, `${sd}/database`);
+			const full = resolvePath(f.path, sd);
 			const key = canonical(full);
 			if (!seen.has(key)) {
 				seen.add(key);
@@ -474,29 +505,28 @@ export function workspaceFixtureDirs(ws: Workspace | null | undefined, schemaDir
 	return dirs;
 }
 
-/** Discovers live `.sql` fixture files across all open workspace roots, deduplicated and ordered DDL-before-seed. */
+/** By name, the files that make tables before those that fill them. A run goes by what is in them. */
+const byFixtureName = (a: string, b: string) => {
+	const fills = (path: string) => Number(/seed|fixture|data/i.test(baseName(path)));
+	return fills(a) - fills(b) || baseName(a).localeCompare(baseName(b)) || a.localeCompare(b);
+};
+
+/** The most files listed: as many as a run looks at. */
+const MAX_FIXTURES = 2000;
+
+/** The `.sql` files a local run takes its tables from: those of every open folder's schema folder, and of the folders in it. */
 export async function discoverLiveWorkspaceFixtures(ws: Workspace | null | undefined, schemaDir = "schema"): Promise<string[]> {
-	const dirs = workspaceFixtureDirs(ws, schemaDir);
-	if (dirs.length === 0) return [];
-	const listings = await Promise.all(dirs.map((d) => backend.list(d).catch(() => [])));
-	const seen = new Set<string>();
-	const found: string[] = [];
-	for (const entries of listings) {
-		for (const e of entries) {
-			if (e.kind !== "file" || !/\.sql$/i.test(e.name)) continue;
-			const key = canonical(e.path);
-			if (seen.has(key)) continue;
-			seen.add(key);
-			found.push(e.path);
-		}
+	const found = new Map<string, string>();
+	const walked = new Set<string>();
+	let dirs = workspaceFixtureDirs(ws, schemaDir);
+	// Not deeper than anybody keeps files: a link to a folder above it would lead round for ever.
+	for (let depth = 0; depth < 12 && dirs.length && found.size < MAX_FIXTURES; depth++) {
+		for (const dir of dirs) walked.add(canonical(dir));
+		const entries = (await Promise.all(dirs.map((dir) => backend.list(dir).catch(() => [])))).flat();
+		for (const e of entries) if (e.kind === "file" && /\.sql$/i.test(e.name) && !found.has(canonical(e.path))) found.set(canonical(e.path), e.path);
+		dirs = entries.filter((e) => e.kind === "dir" && !e.name.startsWith(".") && e.name !== "node_modules" && !walked.has(canonical(e.path))).map((e) => e.path);
 	}
-	return found.sort((a, b) => {
-		const baseA = baseName(a);
-		const baseB = baseName(b);
-		const aSeed = /seed|fixture|data/i.test(baseA) ? 1 : 0;
-		const bSeed = /seed|fixture|data/i.test(baseB) ? 1 : 0;
-		return aSeed - bSeed || baseA.localeCompare(baseB) || a.localeCompare(b);
-	});
+	return [...found.values()].sort(byFixtureName);
 }
 
 /** Filters an explicit fixture selection against live `.sql` files across all open roots, ordered DDL-before-seed. */
@@ -516,13 +546,7 @@ export async function resolveLiveWorkspaceFixtures(selectedFixtures: readonly st
 				seen.add(k);
 				return true;
 			})
-			.sort((a, b) => {
-				const baseA = baseName(a);
-				const baseB = baseName(b);
-				const aSeed = /seed|fixture|data/i.test(baseA) ? 1 : 0;
-				const bSeed = /seed|fixture|data/i.test(baseB) ? 1 : 0;
-				return aSeed - bSeed || baseA.localeCompare(baseB) || a.localeCompare(b);
-			});
+			.sort(byFixtureName);
 	} catch {
 		return [];
 	}

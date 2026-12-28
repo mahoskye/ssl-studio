@@ -1,6 +1,6 @@
 # ADR 0055: Pluggable debugger and data source runner
 
-**Status:** Accepted  
+**Status:** Accepted; where a local run takes its tables from is extended by [ADR 0113](0113-a-local-run-takes-its-tables-from-the-schema-folder.md)  
 **Date:** 2026-11-29  
 **Decided by:** the user (extending [ADR 0003](0003-the-language-server-owns-ssl.md), [ADR 0032](0032-design-precedents-and-interaction-standards.md), [ADR 0034](0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0038](0038-an-sql-data-source-is-shown-and-formatted-as-sql.md), [ADR 0052](0052-workspace-sqlite-storage-and-local-history.md), and [ADR 0053](0053-settings-editor-and-agent-customizations.md)).
 

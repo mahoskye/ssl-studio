@@ -21,7 +21,7 @@ import {
 import { countHistoryEntries, type SizeReport } from "../shared/houseStyle";
 import { encodingName, eolName } from "../shared/fileKind";
 import { agent } from "./agent/store";
-import { debug, isDebugActiveReactive } from "./debug/store";
+import { debug, debugToShow, watchForSeenRuns } from "./debug/store";
 import { useDocAudit } from "./docAudit";
 import { pickLanguageMode } from "./editor/languagePicker";
 import { languageName } from "./editor/languages";
@@ -39,7 +39,7 @@ import { isPlanPath } from "./plan/model";
 import { isMarkdown, isTable } from "./project";
 import { choose } from "./dialogs";
 import { shellKeysLabel } from "./keys";
-import { activeDoc, activePath, canonical, displayName, folderForPath, isPathReadOnly, markdownMode, notify, openLinePicker, planMode, readOnlyFolderForPath, restartLsp, setFolderReadOnly, setState, state, tableTextMode, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, canonical, displayName, editorMode, folderForPath, isPathReadOnly, markdownMode, notify, openLinePicker, planMode, readOnlyFolderForPath, restartLsp, setFolderReadOnly, setState, state, tableTextMode, workspaceResetEpoch } from "./state";
 
 const [size, setSize] = createSignal<SizeReport | null>(null);
 export { size };
@@ -240,6 +240,7 @@ export function StatusBar() {
 	useLineEnds();
 	useIndentation();
 	useDocAudit();
+	watchForSeenRuns();
 
 	// Loaded dynamically to avoid a static import cycle (commands -> EditorGroup -> StatusBar -> commands).
 	const [cmds] = createAsyncQuery(() => import("./commands").catch(() => null));
@@ -252,7 +253,6 @@ export function StatusBar() {
 		void state.kindVersion;
 		const p = activePath();
 		const doc = activeDoc();
-		const group = state.groups[state.activeGroup];
 		const rev = review();
 		return resolveStatusSurface({
 			centerView: state.centerView,
@@ -267,7 +267,7 @@ export function StatusBar() {
 			mdMode: p ? markdownMode(p, state.activeGroup) : "live",
 			isTable: Boolean(p && isTable(p)),
 			tableText: p ? tableTextMode(p, state.activeGroup) : false,
-			groupMode: group?.mode,
+			groupMode: editorMode(p, state.activeGroup),
 		});
 	});
 
@@ -450,7 +450,7 @@ export function StatusBar() {
 					<Icon name="error" /> {counts().errors} <Icon name="warning" /> {counts().warnings}
 				</span>
 			</button>
-			<Show when={isDebugActiveReactive() || debug.session.phase === "failed"}>
+			<Show when={debugToShow()}>
 				<button
 					class={[
 						"item",

@@ -1327,7 +1327,7 @@ export function DebugPanel() {
 							<div class="debug-sec-body">
 								<Show
 									when={availableFixtures().length > 0}
-									fallback={<p class="debug-empty">Place DDL &amp; seed .sql files in schema/database/ to seed ephemeral local runs.</p>}
+									fallback={<p class="debug-empty">Put .sql files with tables and rows into the schema folder: a local run takes its tables from them.</p>}
 								>
 									<For each={availableFixtures()}>
 										{(f) => {

@@ -2,7 +2,7 @@
 // Operates strictly on SQL text and SQL-mode data source directives — contains no SSL parser.
 import { Database } from "bun:sqlite";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	coerceDebugParamValue,
@@ -13,6 +13,7 @@ import {
 	type DebugTableDiff,
 } from "../shared/debugProtocol";
 import { splitAtLine } from "../shared/sqlDataSource";
+import { decode } from "./encoding";
 import { fileKey, isPathInsideRoot } from "./workspace";
 
 const DEFAULT_MAX_ROWS = 1000;
@@ -31,6 +32,8 @@ export type LocalSqlRunOptions = {
 	sqlStartLine?: number | null;
 	parameters: DebugParamInput[];
 	fixturePaths: string[];
+	/** The files were ticked by hand, not found: what a missing table's message says to do about it. */
+	fixturesChosen?: boolean;
 	/** Optional workspace root used to re-verify fixture confinement inside worker/direct calls. */
 	workspaceRoot?: string;
 	/** Optional list of workspace roots for multi-root workspaces. */
@@ -45,6 +48,8 @@ export type LocalSqlRunOutput = {
 	dbDiff: DebugDbDiff;
 	elapsedMs: number;
 	warnings: string[];
+	/** Which of the files the tables come from were not run, or not in full, and why. One line, or none. */
+	note?: string;
 };
 
 /** Thrown when a target SQL statement fails after partial SQL trace events have been recorded. */
@@ -53,6 +58,7 @@ export class LocalSqlExecutionError extends Error {
 		message: string,
 		readonly sqlEvents: DebugSqlEvent[],
 		readonly elapsedMs: number,
+		readonly note?: string,
 	) {
 		super(message);
 		this.name = "LocalSqlExecutionError";
@@ -772,60 +778,68 @@ function diffDatabaseSnapshots(before: Map<string, TableSnapshot>, after: Map<st
 	return { changed, tables };
 }
 
+/** The most files looked at in the schema folders. */
+const MAX_SQL_FILES = 2000;
+
+/** Whether a file lies in the `database` folder, whose files are there for these runs. */
+const isMadeForRuns = (path: string) => basename(dirname(path)).toLowerCase() === "database";
+
+/** Adds the .sql files of a folder and of those below it. Hidden folders, and links that lead out of `root`, are not followed. */
+function addSqlFiles(root: string, dir: string, found: Map<string, string>, walked: Set<string>): void {
+	const key = fileKey(dir);
+	if (walked.has(key) || !isPathInsideRoot(root, dir, true)) return;
+	walked.add(key);
+	let names: string[];
+	try {
+		names = readdirSync(dir).sort((a, b) => a.localeCompare(b));
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		if (found.size >= MAX_SQL_FILES) return;
+		if (name.startsWith(".") || name === "node_modules") continue;
+		const full = join(dir, name);
+		try {
+			const st = statSync(full);
+			if (st.isDirectory()) addSqlFiles(root, full, found, walked);
+			else if (st.isFile() && /\.sql$/i.test(name) && isPathInsideRoot(root, full, true) && !found.has(fileKey(full))) found.set(fileKey(full), full);
+		} catch {
+			// Gone, or a link to nothing.
+		}
+	}
+}
+
 /**
- * Discovers default SQL fixture files in `<root>/<schemaFolder>/database/*.sql` across one or all workspace roots,
- * ordered DDL before seeds and deduplicated by canonical fileKey.
- * Strictly verifies every directory and file resolves inside its owning workspace root (no symlink escapes).
+ * The .sql files that the tables of a local run come from: all of the schema folder, of each open folder. A library's
+ * come before the project's own, which may build on them. By name, those that fill tables come last; what a run goes
+ * by is what is in them (`seedDatabase`). Every file once, and none from outside its folder.
+ *
+ * `madeForRuns` gives those of `<schema folder>/database` alone, which is what a DAP adapter is promised.
  */
 export function discoverWorkspaceSqlFixtures(
 	workspaceRoot: string | readonly string[],
 	schemaFolder = "schema",
 	primaryRoot?: string,
+	{ madeForRuns = false } = {},
 ): string[] {
 	const roots = Array.isArray(workspaceRoot) ? workspaceRoot : [workspaceRoot];
 	if (roots.length === 0) return [];
 	const primaryKey = fileKey(primaryRoot ?? roots[0]!);
-	const seen = new Set<string>();
-	const found: string[] = [];
-	for (let i = 0; i < roots.length; i++) {
-		const root = roots[i]!;
-		const isPrimary = fileKey(root) === primaryKey;
-		const schemaDirs = isPrimary || schemaFolder === "schema" ? [schemaFolder] : [schemaFolder, "schema"];
-		for (const sd of schemaDirs) {
-			const dir = join(root, sd, "database");
-			if (!existsSync(dir)) continue;
-			if (!isPathInsideRoot(root, dir, true)) continue;
-			let names: string[];
-			try {
-				if (!statSync(dir).isDirectory()) continue;
-				names = readdirSync(dir)
-					.filter((name) => /\.sql$/i.test(name))
-					.sort((a, b) => a.localeCompare(b));
-			} catch {
-				continue;
-			}
-			for (const name of names) {
-				const full = join(dir, name);
-				try {
-					if (!isPathInsideRoot(root, full, true)) continue;
-					if (!statSync(full).isFile()) continue;
-				} catch {
-					continue;
-				}
-				const key = fileKey(full);
-				if (seen.has(key)) continue;
-				seen.add(key);
-				found.push(full);
-			}
-		}
+	const libraries = new Map<string, string>();
+	const own = new Map<string, string>();
+	const walked = new Set<string>();
+	const isOwn = (root: string) => fileKey(root) === primaryKey;
+	for (const root of [...roots].sort((a, b) => Number(isOwn(a)) - Number(isOwn(b)))) {
+		const schemaDirs = isOwn(root) || schemaFolder === "schema" ? [schemaFolder] : [schemaFolder, "schema"];
+		for (const dir of schemaDirs) addSqlFiles(root, join(root, dir), isOwn(root) ? own : libraries, walked);
 	}
-	return found.sort((a, b) => {
-		const baseA = basename(a);
-		const baseB = basename(b);
-		const aSeed = /seed|fixture|data/i.test(baseA) ? 1 : 0;
-		const bSeed = /seed|fixture|data/i.test(baseB) ? 1 : 0;
-		return aSeed - bSeed || baseA.localeCompare(baseB) || a.localeCompare(b);
-	});
+	return [...libraries.values(), ...[...own].filter(([key]) => !libraries.has(key)).map(([, path]) => path)]
+		.filter((path) => !madeForRuns || isMadeForRuns(path))
+		.sort((a, b) => {
+			const fills = (path: string) => Number(/seed|fixture|data/i.test(basename(path)));
+			const ownFile = (path: string) => Number(!libraries.has(fileKey(path)));
+			return fills(a) - fills(b) || ownFile(a) - ownFile(b) || basename(a).localeCompare(basename(b)) || a.localeCompare(b);
+		});
 }
 
 function dbChangeSignature(db: Database): { totalChanges: number; schemaVersion: number } {
@@ -846,19 +860,169 @@ function assertOnlyMainDatabase(db: Database): void {
 	}
 }
 
-function readBoundedSqlFile(filePath: string, workspaceRoot?: string, workspaceRoots?: readonly string[]): string {
-	const roots = workspaceRoots?.length ? workspaceRoots : workspaceRoot ? [workspaceRoot] : [];
-	if (roots.length && !roots.some((r) => isPathInsideRoot(r, filePath, true))) {
-		throw new Error(`SQL fixture path is outside the workspace: ${filePath}`);
+type SqlFile = { path: string; name: string; statements: string[] };
+/** The files a database was made from, and those that were not run, or not in full. */
+type Seeded = { files: string[]; notRun: { name: string; why: string; names: (table: string) => boolean }[] };
+
+/** Words that open, close or undo a transaction. A file is run in one of the runner's own. */
+const TRANSACTION_WORDS = new Set(["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"]);
+const TAKES_AWAY_RE = /\b(?:DROP|DELETE|RENAME)\b/i;
+/** The table that a statement writes rows to, as SQLite names it in "table … already exists". */
+const ROWS_OF_RE = /^(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+("[^"]+"|\[[^\]]+\]|`[^`]+`|[\w$#]+)/i;
+const plainName = (name: string) => name.replace(/^["'`[]|["'`\]]$/g, "").toLowerCase();
+
+/** Some names and how many more there are: "a.sql, b.sql and 4 more". */
+function someOf(names: readonly string[], most: number): string {
+	const shown = names.length > most ? [...names.slice(0, most), `${names.length - most} more`] : [...names];
+	return shown.length < 2 ? shown.join("") : `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}`;
+}
+
+/** What the database holds: its tables and views, with their columns and how many rows there are. */
+function contentsOf(db: Database): Map<string, { columns: string[]; rows: number }> {
+	const all = db.query("SELECT name, type FROM main.sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'").all() as { name: string; type: string }[];
+	return new Map(
+		all.map(({ name, type }) => {
+			if (type === "view") return [name, { columns: [], rows: 0 }];
+			const columns = (db.query(`PRAGMA main.table_xinfo(${quoteSqliteIdent(name)})`).all() as { name: string }[]).map((c) => c.name);
+			const { c: rows } = db.query(`SELECT COUNT(*) AS c FROM main.${quoteSqliteIdent(name)}`).get() as { c: number };
+			return [name, { columns, rows: Number(rows) }];
+		}),
+	);
+}
+
+/** The first thing that was there before and is not any more. */
+function takenAway(before: ReturnType<typeof contentsOf>, after: ReturnType<typeof contentsOf>): string | undefined {
+	for (const [name, was] of before) {
+		const is = after.get(name);
+		if (!is) return name;
+		const column = was.columns.find((c) => !is.columns.includes(c));
+		if (column) return `${name}.${column}`;
+		if (is.rows < was.rows) return `rows of ${name}`;
 	}
-	const st = statSync(filePath);
-	if (!st.isFile()) {
-		throw new Error(`SQL fixture is not a regular file: ${filePath}`);
+	return undefined;
+}
+
+/**
+ * Runs one file, all of it or, when it has to wait for a table another file may still make, none of it. `absent` are
+ * the tables no file makes. A statement that fails does not stop the file: it can be written for another database.
+ */
+function runSqlFile(db: Database, { path, statements }: SqlFile, absent: ReadonlySet<string>): { waitsFor?: string; why?: string } {
+	const before = !isMadeForRuns(path) && statements.some((stmt) => TAKES_AWAY_RE.test(stmt)) ? contentsOf(db) : null;
+	const there = new Set((db.query("SELECT name FROM main.sqlite_master").all() as { name: string }[]).map((t) => t.name.toLowerCase()));
+	const madeElsewhere = new Set<string>();
+	let why: string | undefined;
+	const undo = () => {
+		if (db.inTransaction) db.exec("ROLLBACK TO sql_file; RELEASE sql_file;");
+	};
+	db.exec("SAVEPOINT sql_file;");
+	for (const stmt of statements) {
+		const word = leadingSqlKeyword(stmt);
+		// A question puts nothing into the database, and a file's own transaction would end the one it is run in.
+		if (word === "SELECT" || TRANSACTION_WORDS.has(word)) continue;
+		const rowsOf = ROWS_OF_RE.exec(stripLeadingSqlNoise(stmt))?.[1];
+		// Its table is another file's, with that file's rows: these would be there a second time.
+		if (rowsOf && madeElsewhere.has(plainName(rowsOf))) continue;
+		try {
+			assertSafeLocalSqlStatement(stmt, true);
+			const q = db.query(stmt);
+			try {
+				q.run();
+			} finally {
+				q.finalize();
+			}
+		} catch (e: any) {
+			const message = String(e?.message ?? e);
+			const missing = /^no such table: (.+)$/.exec(message)?.[1];
+			// To drop what is not there is to start afresh.
+			if (word === "DROP" && /^no such /.test(message)) continue;
+			if (missing && !absent.has(missing.toLowerCase())) {
+				undo();
+				return { waitsFor: missing.toLowerCase() };
+			}
+			const twice = /^table (.+) already exists$/.exec(message)?.[1];
+			if (twice && there.has(plainName(twice))) madeElsewhere.add(plainName(twice));
+			why ??= message;
+		}
 	}
-	if (st.size > MAX_SQL_FILE_BYTES) {
-		throw new Error(`SQL fixture "${basename(filePath)}" exceeds the 4 MB size limit.`);
+	const lost = before && takenAway(before, contentsOf(db));
+	if (lost) {
+		undo();
+		return { why: `it takes away ${lost}, which another file made` };
 	}
-	return readFileSync(filePath, "utf8");
+	if (db.inTransaction) db.exec("RELEASE sql_file;");
+	return { why };
+}
+
+/**
+ * Makes the tables of a run from the project's .sql files. What is in them decides their order, not their names:
+ * first those that make a table, then the others, and one that needs a table another makes after that one. The files
+ * are the project's, not written for this: what SQLite does not take, or what would take away what another file made,
+ * is left out, and the run goes on.
+ */
+function seedDatabase(db: Database, options: LocalSqlRunOptions): Seeded {
+	const roots = options.workspaceRoots?.length ? options.workspaceRoots : options.workspaceRoot ? [options.workspaceRoot] : [];
+	const notRun: Seeded["notRun"] = [];
+	const files: SqlFile[] = [];
+	const seen = new Set<string>();
+	let total = 0;
+	for (const path of options.fixturePaths) {
+		// By the file's real name, so that two links to one file are that file once (C3-D6).
+		const key = fileKey(path);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const root = roots.filter((r) => isPathInsideRoot(r, path, true)).sort((a, b) => b.length - a.length)[0];
+		if (roots.length && !root) throw new Error(`SQL fixture path is outside the workspace: ${path}`);
+		const inRoot = root ? relative(root, path).replaceAll("\\", "/") : basename(path);
+		const name = root && roots.length > 1 ? `${basename(root)}/${inRoot}` : inRoot;
+		const leftOut = (why: string) => notRun.push({ name, why, names: () => false });
+		try {
+			const { size } = statSync(path);
+			if (size > MAX_SQL_FILE_BYTES) leftOut("it is over 4 MB");
+			else if (total + size > MAX_TOTAL_FIXTURE_BYTES) leftOut("with it the files are over 16 MB");
+			else {
+				files.push({ path, name, statements: splitSqlStatements(decode(readFileSync(path)).text) });
+				total += size;
+			}
+		} catch {
+			leftOut("it could not be read");
+		}
+	}
+	// Were the files that make no table to wait their turn, a later change to a table would come before its rows.
+	const makesTable = (file: SqlFile) => file.statements.some((stmt) => /^CREATE\s+(?:\w+\s+)*?TABLE\b/i.test(stripLeadingSqlNoise(stmt)));
+	const inOrder = [...files.filter(makesTable), ...files.filter((file) => !makesTable(file))];
+	let waiting = inOrder;
+	const absent = new Set<string>();
+	while (waiting.length) {
+		const still: SqlFile[] = [];
+		let first = "";
+		for (const file of waiting) {
+			const { waitsFor, why } = runSqlFile(db, file, absent);
+			if (waitsFor) {
+				still.push(file);
+				first ||= waitsFor;
+			} else if (why) {
+				notRun.push({ name: file.name, why, names: (table) => file.statements.some((stmt) => wordsOf(stmt).has(table.toLowerCase())) });
+			}
+		}
+		// All that is left waits, so no file makes that table: the first goes on without it, and may make what the next waits for.
+		if (still.length === waiting.length) absent.add(first);
+		waiting = still;
+	}
+	return { files: inOrder.map((file) => file.name), notRun };
+}
+
+const wordsOf = (sql: string) => new Set(sql.toLowerCase().match(/[\p{L}\p{N}_$#]+/gu) ?? []);
+
+/** The one line about the files that were not run, or not in full. */
+const noteOf = ({ notRun }: Seeded) => (notRun.length ? `Not run in full: ${someOf(notRun.map(({ name, why }) => `${name} (${why})`), 3)}.` : undefined);
+
+/** What is said when a table is missing in the end: what the run was made of, and what to do. */
+function missingTable(table: string, { files, notRun }: Seeded, chosen: boolean): string {
+	const none = `There is no table ${table} in this run`;
+	const named = notRun.find((each) => each.names(plainName(table.split(".").at(-1)!)));
+	if (named) return `${none}. ${named.name} names it, but was not run in full: ${named.why}. The run was made of ${someOf(files, 6)}.`;
+	if (!files.length) return chosen ? `${none}: no file is ticked under SQL Fixtures.` : `${none}: the schema folder has no .sql file. Put its CREATE TABLE into one there.`;
+	return `${none}, which was made of ${someOf(files, 6)}. Put its CREATE TABLE into a .sql file of the schema folder${chosen ? ", or tick the file that has it under SQL Fixtures" : ""}.`;
 }
 
 const SSL_DS_ERROR =
@@ -941,44 +1105,9 @@ export function runLocalSqlDataSource(options: LocalSqlRunOptions): LocalSqlRunO
 		// Harden in-memory SQLite against schema triggers, disk temp files, and memory bombs.
 		db.exec("PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY; PRAGMA max_page_count = 16384;");
 
-		// Load DDL before seed scripts (deduplicating repeated paths & matching basename so `schema/database/` never skews ordering).
 		db.exec("PRAGMA foreign_keys = OFF;");
-		const seenFixtures = new Set<string>();
-		const uniqueFixtures: string[] = [];
-		for (const fp of options.fixturePaths) {
-			// Use fileKey() so macOS case variants and symlink aliases deduplicate identically to discovery (C3-D6).
-			const norm = fileKey(fp);
-			if (seenFixtures.has(norm)) continue;
-			seenFixtures.add(norm);
-			uniqueFixtures.push(fp);
-		}
-		const orderedFixtures = uniqueFixtures.sort((a, b) => {
-			const baseA = basename(a);
-			const baseB = basename(b);
-			const aSeed = /seed|fixture|data/i.test(baseA) ? 1 : 0;
-			const bSeed = /seed|fixture|data/i.test(baseB) ? 1 : 0;
-			return aSeed - bSeed || baseA.localeCompare(baseB) || a.localeCompare(b);
-		});
-		let totalFixtureBytes = 0;
-		for (const fixturePath of orderedFixtures) {
-			const fixtureSql = readBoundedSqlFile(fixturePath, options.workspaceRoot, options.workspaceRoots);
-			totalFixtureBytes += Buffer.byteLength(fixtureSql, "utf8");
-			if (totalFixtureBytes > MAX_TOTAL_FIXTURE_BYTES) {
-				throw new Error("Total SQL fixture size exceeds the 16 MB local runner limit.");
-			}
-			const fixtureStmts = splitSqlStatements(fixtureSql);
-			for (const stmt of fixtureStmts) {
-				assertSafeLocalSqlStatement(stmt, true);
-				const q = db.query(stmt);
-				try {
-					q.run();
-				} catch (e: any) {
-					throw new Error(`Fixture ${basename(fixturePath)}: ${String(e?.message ?? e)}`);
-				} finally {
-					q.finalize();
-				}
-			}
-		}
+		const seeded = seedDatabase(db, options);
+		const note = noteOf(seeded);
 		assertOnlyMainDatabase(db);
 		db.exec("PRAGMA foreign_keys = ON;");
 
@@ -1133,7 +1262,13 @@ export function runLocalSqlDataSource(options: LocalSqlRunOptions): LocalSqlRunO
 						error: msg,
 						timestamp: Date.now(),
 					});
-					throw new LocalSqlExecutionError(msg, sqlEvents, Math.round((performance.now() - startedAt) * 100) / 100);
+					const missing = /^no such table: (.+)$/.exec(msg)?.[1];
+					throw new LocalSqlExecutionError(
+						missing ? missingTable(missing, seeded, Boolean(options.fixturesChosen)) : msg,
+						sqlEvents,
+						Math.round((performance.now() - startedAt) * 100) / 100,
+						note,
+					);
 				}
 			}
 
@@ -1163,6 +1298,7 @@ export function runLocalSqlDataSource(options: LocalSqlRunOptions): LocalSqlRunO
 			dbDiff,
 			elapsedMs,
 			warnings,
+			...(note ? { note } : {}),
 		};
 	} finally {
 		db.close();
@@ -1304,10 +1440,10 @@ export async function runLocalSqlDataSourceAsync(
 		}
 		const msg = JSON.parse(stdoutText) as
 			| { ok: true; output: LocalSqlRunOutput }
-			| { ok: false; message: string; sqlEvents?: DebugSqlEvent[]; elapsedMs?: number };
+			| { ok: false; message: string; sqlEvents?: DebugSqlEvent[]; elapsedMs?: number; note?: string };
 		if (msg.ok) return msg.output;
 		if (msg.sqlEvents) {
-			throw new LocalSqlExecutionError(msg.message || "Local SQL execution failed.", msg.sqlEvents, msg.elapsedMs ?? 0);
+			throw new LocalSqlExecutionError(msg.message || "Local SQL execution failed.", msg.sqlEvents, msg.elapsedMs ?? 0, msg.note);
 		}
 		throw new Error(msg.message || "Local SQL execution failed.");
 	} finally {
