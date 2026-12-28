@@ -4,10 +4,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { createRoot, flush, snapshot, untrack } from "solid-js";
 import { stashName } from "../src/shared/gitStatus";
 import { DEFAULT_SETTINGS, type GitBranchesResult } from "../src/shared/protocol";
-import { connectTestRpc, dialogs, disconnectTestRpc, documents, files, first, openFile, resetAll, setState, state, textOf } from "./viewWithFakeServer";
+import { connectTestRpc, dialogs, disconnectTestRpc, documents, files, first, openFile, resetAll, setState, state, textOf, until } from "./viewWithFakeServer";
 
 const { gitCheckoutAtForRepo, gitCreateBranchForRepo, gitMergeBranchForRepo, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
-const { openConflict, refreshGit, showSide } = await import("../src/view/git");
+const { gitRepos, openConflict, refreshGit, showSide } = await import("../src/view/git");
 const { wrapsLines } = await import("../src/view/project");
 const { closeReview, currentReviewSync, openReview } = await import("../src/view/editor/Review");
 const { explorerMove, explorerPrompts } = await import("../src/view/panels/Explorer");
@@ -140,22 +140,24 @@ describe("branches", () => {
 		const lists: string[] = [];
 		const rows: string[] = [];
 		dialogs.quickPick = ({ title, items }: any) => (lists.push(title!), rows.push(...items.map((each: any) => each.detail ?? each.label)), null);
-		await refreshGit();
-		flush();
-		const pop = async () => (runCommand("git-stash-pop"), await new Promise((done) => setTimeout(done, 30)));
-		await pop();
+		/** The window has heard of these stashes. A look at git that another one overtakes brings nothing. */
+		const heard = async () => (await refreshGit(), await until(() => (flush(), gitRepos()?.filter((each) => each.status?.stashes).map((each) => each.root).join() === stashed.join())));
+		const popped = () => called("gitStash").filter(([what]) => what === "pop").length;
+		await heard();
+		runCommand("git-stash-pop");
+		await until(() => popped() > 0);
 		expect([lists, called("gitStash").filter(([what]) => what === "pop")]).toEqual([[], [["pop", "stash@{0}", "/wells", { id: "b".repeat(40) }]]]);
 		// Of two that have one it is asked which.
 		stashed = ["/ws", "/wells"];
-		await refreshGit();
-		flush();
-		await pop();
+		await heard();
+		runCommand("git-stash-pop");
+		await until(() => lists.length > 0);
 		expect(lists).toEqual(["Select repository — Pop Latest Stash"]);
 		// With none there is nothing to choose a repository for.
 		stashed = [];
-		await refreshGit();
-		flush();
-		await pop();
+		await heard();
+		runCommand("git-stash-pop");
+		await until(() => said().at(-1) === "Nothing is stashed.");
 		expect([lists.length, said().at(-1)]).toEqual([1, "Nothing is stashed."]);
 		// Text that is not saved yet can be put aside: whether to save it is asked on the way.
 		calls.length = rows.length = 0;
@@ -164,7 +166,7 @@ describe("branches", () => {
 		setState((s) => void (s.dirty["/wells/src/Dip.ssl"] = true));
 		flush();
 		runCommand("git-stash");
-		await new Promise((done) => setTimeout(done, 30));
+		await until(() => rows.length > 0);
 		expect([said().filter((text) => text.includes("Nothing has changed")), called("gitStash").map(([, , root]) => root)]).toEqual([[], ["/wells"]]);
 		expect(rows).toEqual(["Not saved yet: Dip.ssl"]);
 		documents.delete("/wells/src/Dip.ssl");
@@ -173,7 +175,8 @@ describe("branches", () => {
 		// Something was put aside in a terminal, and the window has not heard of it: git is asked before that is said.
 		stashed = ["/ws"];
 		calls.length = 0;
-		await pop();
+		runCommand("git-stash-pop");
+		await until(() => popped() > 0);
 		expect([lists.length, called("gitStash").filter(([what]) => what === "pop").map(([, , root]) => root)]).toEqual([1, ["/ws"]]);
 	});
 
