@@ -574,6 +574,43 @@ export function serializeCellInRow(value: string, cellCount: number, delimiter: 
 }
 
 /**
+ * What is pasted into an empty table, as the text of its file. Where the first line says what separates its cells, it is
+ * that text already. From a spreadsheet come tabs, or nothing at all between the cells of a single column: those are
+ * written with `separator`, which the file's name or the view asks for, and with a comma where neither does.
+ */
+export function pastedAsFile(raw: string, separator: CsvDelimiter | undefined, eol: string): string {
+	const from = csvDelimiterOf(raw, "\t");
+	const written = parseCsv(raw, { delimiter: from, hasHeader: false }).rows;
+	const separated = from !== "\t" && (written[0]?.length ?? 0) > 1;
+	if (separated && (separator ?? from) === from) return raw.replace(/\r\n|\r|\n/g, eol);
+	const rows = separated ? written.map((row) => row.map((cell) => cell.text)) : parseClipboardGrid(raw).filter((row) => row.length > 1 || row[0]!.trim());
+	const to = separator ?? ",";
+	return rows.map((row, at) => (at ? csvRow(row, to) : row.map((value) => csvFirstRecordCell(value, to)).join(to)) + eol).join("");
+}
+
+/**
+ * A value as its cell draws it: its words, and the blanks before and after them, which are drawn as signs of their own:
+ * two values may differ in nothing else. `spaced` says that several blanks stand together between the words, and are to
+ * keep their width. Lines are drawn as one.
+ */
+export function valueDrawn(value: string): { before: string; words: string; after: string; spaced: boolean } {
+	const words = value.trim();
+	const from = value.length - value.trimStart().length;
+	const spaced = /[^\S\r\n]{2}|\t/.test(words);
+	return { before: value.slice(0, from), words: spaced ? inOneLine(words) : words, after: value.slice(from + words.length), spaced };
+}
+const inOneLine = (words: string) => words.replace(/\r\n|\r|\n/g, " ");
+
+/** More blanks than these at an end of a value need no more room to be seen. */
+const BLANKS_SHOWN = 24;
+
+/** The blanks at an end of a value: a dot for each, as the code editor draws the ones that are selected. No text, so that none is taken for one. */
+function EndBlanks(props: { blanks: string; at: "Begins" | "Ends" }) {
+	const said = () => `${props.at} with ${/[\r\n]/.test(props.blanks) ? "a line break" : props.blanks.length === 1 ? "a blank" : `${props.blanks.length} blanks`}`;
+	return <span class="table-blanks" role="img" aria-label={said()} title={said()} style={{ width: `${Math.min(props.blanks.length, BLANKS_SHOWN)}ch` }} />;
+}
+
+/**
  * Merges zero-width insertions (`start === end`) that target the same offset
  * in insertion order so Monaco never receives colliding zero-width ranges
  * (e.g. an empty trailing cell + ragged-row padding + EOF appended rows).
@@ -2878,8 +2915,11 @@ export function TableView(props: { path: string; group?: number }) {
 		() => {
 			drawnEntryIds();
 			const ac = activeCell();
-			// Asked here, before the rows are drawn again: whether the focus is in them.
-			return { wasInRows: Boolean(body?.contains(document.activeElement)), cell: ac && !ac.ghost ? ac : null };
+			// Asked here, before the rows are drawn again: whether the focus is in them. The blank last row goes as well when
+			// the first text of an empty file is taken back.
+			const emptied = !table().header.length;
+			const focused = document.activeElement;
+			return { wasInRows: Boolean(body?.contains(focused) || (emptied && foot?.contains(focused))), cell: ac && !ac.ghost ? ac : null };
 		},
 		({ wasInRows, cell }) => {
 			const focused = document.activeElement;
@@ -4338,6 +4378,32 @@ export function TableView(props: { path: string; group?: number }) {
 		const renamed = renameCsvColumnEdits(parseCurrentCsv(model.getValue()), col, nextName);
 		const edits = renamed ? keptEdits(renamed) : null;
 		if (edits) applyTextEdits(edits, `Renamed column to “${nextName}”.`);
+	};
+
+	/** No cell is there to paste onto or to type into. */
+	const nothingYet = () => !table().header.length;
+	/** What the first text of an empty file is to separate its values with, where the view or the file's name says so. */
+	const separatorAsked = () => {
+		const chosen = delimiterOverride();
+		return chosen === "auto" ? csvDelimiterForPath(props.path) : chosen;
+	};
+	/** Writes the first text of an empty file, as one step to undo, and goes to the first cell under the names of its columns. */
+	const beginWith = (content: string) => {
+		if (!content || isModelGone() || !model) return;
+		applyTextEdits([{ start: 0, end: model.getValue().length, text: content }]);
+		flush();
+		const column = visibleColumns()[0];
+		const first = displayRows()[0];
+		if (column === undefined) return;
+		if (first) focusCell(first.index, column);
+		else focusGhostCell(column);
+	};
+	const nameColumnsInteractive = async () => {
+		if (!guardWritable()) return;
+		const names = (await ask("Names of the columns, with commas between them"))?.split(",").map((name) => name.trim()).filter(Boolean);
+		if (!names?.length || isModelGone() || !model || !nothingYet()) return;
+		const separator = separatorAsked() ?? ",";
+		beginWith(names.map((name) => csvFirstRecordCell(name, separator)).join(separator) + model.getEOL());
 	};
 
 	const deleteColumnInteractive = async (col: number) => {
@@ -6840,9 +6906,14 @@ export function TableView(props: { path: string; group?: number }) {
 				const target = e.target as HTMLElement | null;
 				// What is pasted while the find bar has the keyboard, on a button of it too, is not meant for a cell.
 				if (target?.closest("input, textarea, .table-find-bar")) return;
-				if (!activeCell()) return;
+				if (!activeCell() && !nothingYet()) return;
 				const raw = e.clipboardData?.getData("text/plain");
 				if (!raw) return;
+				if (nothingYet()) {
+					const content = pastedAsFile(raw, separatorAsked(), model?.getEOL() ?? "\n");
+					if (content) e.preventDefault();
+					return beginWith(content);
+				}
 				e.preventDefault();
 				void pasteGridAt(raw);
 			}}
@@ -7463,7 +7534,7 @@ export function TableView(props: { path: string; group?: number }) {
 				</div>
 			</Show>
 
-			<Show when={table().problems.length || duplicateKeyWarning()}>
+			<Show when={!nothingYet() && (table().problems.length || duplicateKeyWarning())}>
 				<p class="hint warn table-problems" role="status">
 					{[...table().problems, ...(duplicateKeyWarning() ? [duplicateKeyWarning()] : [])].join(" ")} The Text view shows the file as written.{" "}
 					<Show when={nextUneven() !== undefined}>
@@ -7539,6 +7610,7 @@ export function TableView(props: { path: string; group?: number }) {
 								{(colAcc, visIdx) => {
 									const col = () => colAcc();
 									const name = () => headerName(col());
+									const heading = () => valueDrawn(table().header[col()]?.text ?? "");
 									const filtered = () => isColFiltered(col());
 									const isFrozen = () => visIdx < visibleFrozenCount();
 									const isLastFrozen = () => isFrozen() && visIdx === visibleFrozenCount() - 1;
@@ -7631,7 +7703,11 @@ export function TableView(props: { path: string; group?: number }) {
 														}
 													}}
 												>
-													<span class="table-th-label">{name() || "(no name)"}</span>
+													<span class={["table-th-label", { "cell-spaced": heading().spaced }]}>
+														{heading().before ? <EndBlanks blanks={heading().before} at="Begins" /> : null}
+														{heading().words || "(no name)"}
+														{heading().after ? <EndBlanks blanks={heading().after} at="Ends" /> : null}
+													</span>
 													<Show when={sortEntry()}>
 														{(entry) => (
 															<span class="table-sort-indicator">
@@ -7810,6 +7886,8 @@ export function TableView(props: { path: string; group?: number }) {
 											{(colAcc, visIdx) => {
 												const col = () => colAcc();
 												const value = () => cells()[col()]?.text ?? "";
+												const drawn = () => valueDrawn(value());
+												const blanksAfter = () => (drawn().after ? <EndBlanks blanks={drawn().after} at="Ends" /> : null);
 												const openEdit = () => {
 													const ed = editing();
 													return ed && !ed.ghost && ed.row === index() && ed.column === col() ? ed : null;
@@ -7859,6 +7937,7 @@ export function TableView(props: { path: string; group?: number }) {
 														style={cellStyle(col(), visIdx)}
 														class={{
 															number: /^-?\d[\d.,]*$/.test(value().trim()),
+															"cell-spaced": drawn().spaced,
 															"col-frozen": isFrozen(),
 															"col-frozen-last": isLastFrozen(),
 															"cell-selected": isCellSelected(index(), col()),
@@ -7887,6 +7966,7 @@ export function TableView(props: { path: string; group?: number }) {
 														onKeyDown={(e) => onCellKey(e, index(), col())}
 														onContextMenu={(e) => void onCellContextMenu(e, index(), col())}
 													>
+														{!open() && drawn().before ? <EndBlanks blanks={drawn().before} at="Begins" /> : null}
 														<Show
 															when={openEdit()}
 															keyed
@@ -7913,8 +7993,8 @@ export function TableView(props: { path: string; group?: number }) {
 																													<Show
 																														when={unrecognizedBadge()}
 																														fallback={
-																															<Show when={badgeTone()} fallback={richTextCell(value(), cellTabIndex)}>
-																																{(tone) => <span class={`doc-status tone-${tone()}`}>{value()}</span>}
+																															<Show when={badgeTone()} fallback={richTextCell(drawn().words, cellTabIndex)}>
+																																{(tone) => <span class={`doc-status tone-${tone()}`}>{drawn().words}</span>}
 																															</Show>
 																														}
 																													>
@@ -7922,8 +8002,8 @@ export function TableView(props: { path: string; group?: number }) {
 																															class="table-badge-warn"
 																															title={`Unrecognized value “${value().trim()}” for ${headerName(col()) || `Column ${col() + 1}`}`}
 																														>
-																															<Show when={badgeTone()} fallback={<span class="table-val-warn">{value()}</span>}>
-																																{(tone) => <span class={`doc-status tone-${tone()}`}>{value()}</span>}
+																															<Show when={badgeTone()} fallback={<span class="table-val-warn">{drawn().words}</span>}>
+																																{(tone) => <span class={`doc-status tone-${tone()}`}>{drawn().words}</span>}
 																															</Show>
 																															<span class="table-badge-warn-icon" aria-hidden="true">
 																																<Icon name="warning" />
@@ -7939,7 +8019,7 @@ export function TableView(props: { path: string; group?: number }) {
 																										}
 																									>
 																										<span class="table-val-warn" title="Path looks malformed or points outside the workspace">
-																											{value()}
+																											{drawn().words}
 																										</span>
 																									</Show>
 																								}
@@ -7957,7 +8037,7 @@ export function TableView(props: { path: string; group?: number }) {
 																										onClick={(e) => (e.stopPropagation(), void openFile(fl().path))}
 																										onDblClick={(e) => e.stopPropagation()}
 																									>
-																										{value()}
+																										{drawn().words}
 																									</button>
 																								)}
 																							</Show>
@@ -7972,14 +8052,15 @@ export function TableView(props: { path: string; group?: number }) {
 																								onClick={(e) => (e.stopPropagation(), void openFile(doc().path))}
 																								onDblClick={(e) => e.stopPropagation()}
 																							>
-																								{value()}
+																								{drawn().words}
 																							</button>
 																						)}
 																					</Show>
 																				}
 																			>
-																				{ticketCell(value(), cellTabIndex)}
+																				{ticketCell(drawn().words, cellTabIndex)}
 																			</Show>
+																			{blanksAfter()}
 																			<Show when={checkedHere()}>
 																				{(chk) => (
 																					<>
@@ -7995,13 +8076,13 @@ export function TableView(props: { path: string; group?: number }) {
 																	}
 																>
 																	{/* Split comma/semicolon list cell with per-term code check counts */}
-																	<For each={value().split(/([,;\r\n]+\s*)/)}>
+																	<For each={value().trim().split(/([,;\r\n]+\s*)/)}>
 																		{(part) => {
 																			const trimmed = part.trim();
-																			if (!trimmed || /^[,;\r\n]+$/.test(trimmed)) return part;
+																			if (!trimmed || /^[,;\r\n]+$/.test(trimmed)) return inOneLine(part);
 																			return (
 																				<>
-																					{part}
+																					{inOneLine(part)}
 																					{() => {
 																						const chk = checkedHere();
 																						if (!chk) return null;
@@ -8011,6 +8092,7 @@ export function TableView(props: { path: string; group?: number }) {
 																			);
 																		}}
 																	</For>
+																	{blanksAfter()}
 																</Show>
 															}
 														>
@@ -8372,6 +8454,18 @@ export function TableView(props: { path: string; group?: number }) {
 					</Show>
 				</table>
 
+				<Show when={nothingYet()}>
+					<p class="hint table-nothing">
+						Nothing is in this file yet.
+						<Show when={!isReadOnly()}>
+							{" "}
+							Paste a table, or{" "}
+							<button type="button" class="link" onClick={() => void nameColumnsInteractive()}>
+								name its columns…
+							</button>
+						</Show>
+					</p>
+				</Show>
 				<Show when={table().rows.length > 0 && rows().length === 0}>
 					<p class="hint">
 						No rows match the active filters.{" "}

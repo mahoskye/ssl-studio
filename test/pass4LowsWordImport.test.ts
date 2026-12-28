@@ -6,7 +6,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
-import { marked } from "marked";
+import { GFM, parser } from "@lezer/markdown";
+import { marked, type Token, type Tokens } from "marked";
 import { markdownToDocx, parseDocxToMarkdown } from "../src/bun/docx";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-p4l1-"));
@@ -301,10 +302,11 @@ describe("B11-11 Word export: a numbered list is a numbered list of Word, and co
 		expect(roundTrip("1. one\n2. two\n4. four\n5. five")).toBe("1. one\n2. two\n4. four\n5. five");
 		expect(roundTrip("0. nought\n1. one")).toBe("0. nought\n1. one");
 		// A list under an item, begun where the file begins it, and begun again under the next item.
-		expect(roundTrip("1. first\n   1. under it\n   2. under it too\n2. second\n   1. under the second")).toBe("1. first\n  1. under it\n  2. under it too\n2. second\n  1. under the second");
-		expect(roundTrip("1. first\n   3. from three\n   4. four\n2. second")).toBe("1. first\n  3. from three\n  4. four\n2. second");
+		expect(roundTrip("1. first\n   1. under it\n   2. under it too\n2. second\n   1. under the second")).toBe("1. first\n   1. under it\n   2. under it too\n2. second\n   1. under the second");
+		// From three it is a list only after an empty line: without one, a page reads it as words of the line above.
+		expect(roundTrip("1. first\n\n   3. from three\n   4. four\n2. second")).toBe("1. first\n\n   3. from three\n   4. four\n2. second");
 		// A bullet between two items does not send the count back to one.
-		expect(roundTrip("1. first\n   - a bullet\n2. second")).toBe("1. first\n- a bullet\n2. second");
+		expect(roundTrip("1. first\n   - a bullet\n2. second")).toBe("1. first\n   - a bullet\n2. second");
 		// The text of an item is text still: what looks like a list in it is not one.
 		expect(roundTrip("1. 2. not an inner list\n2. a * b and **bold**")).toBe("1. 2\\. not an inner list\n2. a \\* b and **bold**");
 		// A quote keeps its numbers too.
@@ -376,5 +378,120 @@ describe("B11-11 Word export: a numbered list is a numbered list of Word, and co
 			"Sample.docx",
 		).markdown;
 		expect(both).toBe("1. first\n2. second\n\n3\\. typed by hand\n\n\\#typed");
+	});
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lists: what stands under an item is under it for whoever reads the Markdown, too
+// ---------------------------------------------------------------------------------------------------------------
+
+/** The lists of a text as a page reads them: "1 Gauge (- Staff, - Time), 2 Well" has two points under its first step. */
+function onPage(text: string): string {
+	const lists = (tokens: readonly Token[]): string =>
+		tokens
+			.filter((token): token is Tokens.List => token.type === "list")
+			.map((list) =>
+				list.items
+					.map((item, at) => {
+						const words = item.tokens.find((each) => each.type === "text" || each.type === "paragraph")?.raw.trim() ?? "";
+						const under = lists(item.tokens);
+						return `${list.ordered ? Number(list.start) + at : "-"} ${words}${under ? ` (${under})` : ""}`;
+					})
+					.join(", "),
+			)
+			.join(" | ");
+	return lists(marked.lexer(text));
+}
+
+/** The items of a text as the editor reads them, each with its depth. */
+function inEditor(text: string): string[] {
+	const found: string[] = [];
+	let depth = -1;
+	parser.configure(GFM).parse(text).iterate({
+		enter: (node) => {
+			if (node.name === "ListItem") found.push(`${++depth} ${text.slice(node.from, node.to).split("\n")[0]!.replace(/^(?:[-*+]|\d+\.)\s+/, "")}`);
+		},
+		leave: (node) => {
+			if (node.name === "ListItem") depth--;
+		},
+	});
+	return found;
+}
+
+describe("Word import: what stands under a step is under it", () => {
+	/** A Word file of these items. Its first numbering has steps, points under them and steps under those; its second has points, and under them steps from three. */
+	const wordFile = (items: readonly (readonly [level: number, words: string, numbering?: number])[], start = 1): string => {
+		const level = (at: number, format: string, from = 1) => `<w:lvl w:ilvl="${at}"><w:start w:val="${from}"/><w:numFmt w:val="${format}"/></w:lvl>`;
+		const kinds = [level(0, "decimal", start) + level(1, "bullet") + level(2, "decimal"), level(0, "bullet") + level(1, "decimal", 3)];
+		const numbering = `<w:numbering ${W}>${kinds.map((levels, at) => `<w:abstractNum w:abstractNumId="${at}">${levels}</w:abstractNum>`).join("")}${kinds.map((_, at) => `<w:num w:numId="${at + 1}"><w:abstractNumId w:val="${at}"/></w:num>`).join("")}</w:numbering>`;
+		const body = items.map(([at, words, list = 1]) => para(run(words), `<w:numPr><w:ilvl w:val="${at}"/><w:numId w:val="${list}"/></w:numPr>`)).join("");
+		return parseDocxToMarkdown(zip([{ name: "word/document.xml", data: documentXml(body) }, { name: "word/numbering.xml", data: numbering }]), "Rounds.docx").markdown;
+	};
+
+	test("points under a numbered step are its own, and the steps stay one list", () => {
+		const text = wordFile([
+			[0, "Gauge"],
+			[1, "Staff"],
+			[1, "Time"],
+			[0, "Well"],
+			[1, "Tape"],
+			[2, "Wet the end"],
+			[2, "Read it at the rim"],
+			[0, "Home"],
+		]);
+		expect(text).toBe("1. Gauge\n   - Staff\n   - Time\n2. Well\n   - Tape\n     1. Wet the end\n     2. Read it at the rim\n3. Home");
+		expect(onPage(text)).toBe("1 Gauge (- Staff, - Time), 2 Well (- Tape (1 Wet the end, 2 Read it at the rim)), 3 Home");
+		expect(inEditor(text)).toEqual(["0 Gauge", "1 Staff", "1 Time", "0 Well", "1 Tape", "2 Wet the end", "2 Read it at the rim", "0 Home"]);
+	});
+
+	test("under a step of two digits they are a blank further in", () => {
+		const text = wordFile([[0, "Rain station"], [1, "Empty it"], [0, "Snow course"], [1, "Weigh the core"]], 9);
+		expect(text).toBe("9. Rain station\n   - Empty it\n10. Snow course\n    - Weigh the core");
+		expect(onPage(text)).toBe("9 Rain station (- Empty it), 10 Snow course (- Weigh the core)");
+	});
+
+	test("a depth with nothing above it is no code, and steps from three are no words of the item above", () => {
+		// In Word an item may stand two depths under the one above it, and the first one at any depth.
+		expect(wordFile([[2, "Deep at once"], [0, "Gauge"], [2, "Two under it"]])).toBe("1. Deep at once\n1. Gauge\n   1. Two under it");
+		const text = wordFile([[0, "Wells", 2], [1, "The third", 2], [1, "The fourth", 2]]);
+		expect(onPage(text)).toBe("- Wells (3 The third, 4 The fourth)");
+		expect(inEditor(text)).toEqual(["0 Wells", "1 The third", "1 The fourth"]);
+	});
+});
+
+describe("Word export: a list is as deep as it is written", () => {
+	const body = (markdown: string) => unzip(markdownToDocx({ title: "Rounds", markdown, headerFooter: false })).get("word/document.xml")!;
+	/** The depth of each item, by how far in its paragraph stands. */
+	const depths = (markdown: string) => [...body(markdown).matchAll(/<w:ind w:left="(\d+)" w:hanging="2[48]0"\/>/g)].map((found) => Number(found[1]) / 360 - 1);
+
+	test("two, three or four blanks a depth, a tab, and numbers and points under each other", () => {
+		for (const blanks of ["  ", "   ", "    ", "\t"]) {
+			const text = [0, 1, 2, 3, 1, 0].map((depth) => `${blanks.repeat(depth)}- gauge`).join("\n");
+			expect({ blanks, depths: depths(text) }).toEqual({ blanks, depths: [0, 1, 2, 3, 1, 0] });
+		}
+		expect(depths("- a\n  1. b\n     - c\n     - [ ] d\n  2. e\n- f")).toEqual([0, 1, 2, 2, 1, 0]);
+		expect(depths("9. a\n   - b\n10. c\n    - d\n      - e")).toEqual([0, 1, 0, 1, 2]);
+	});
+
+	test("words set in under an item leave it open, words beside it end it", () => {
+		expect(depths("- a\n\n  More of a.\n\n  - b")).toEqual([0, 1]);
+		expect(depths("- a\nmore of a\n  - b")).toEqual([0, 1]);
+		// The blanks here stand before a list of its own.
+		expect(depths("- a\n\nBetween.\n\n  - b\n  - c")).toEqual([0, 0, 0]);
+	});
+
+	test("a document that goes out and comes in again has the same lists", () => {
+		for (const text of [
+			"1. Gauge\n   - Staff\n   - Time\n2. Well\n   - Tape\n3. Home",
+			"- Gauge\n  1. Staff\n     - Upper mark\n     - Lower mark\n  2. Time\n- Well",
+			"9. Rain\n   - Empty it\n10. Snow\n    - Core\n      1. Weigh it\n      2. Note it\n11. Home",
+			"- [ ] Gauge\n  - [x] Staff\n    - Upper mark\n- [ ] Well",
+			"1. Gauge\n   1. Staff\n   2. Time\n2. Well\n   1. Tape",
+		])
+			expect(roundTrip(text)).toBe(text);
+		// Written with four blanks it comes back with as many as it needs.
+		const wide = "- Gauge\n    - Staff\n        1. Upper mark\n- Well";
+		expect(roundTrip(wide)).toBe("- Gauge\n  - Staff\n    1. Upper mark\n- Well");
+		expect(onPage(roundTrip(wide))).toBe(onPage(wide));
 	});
 });

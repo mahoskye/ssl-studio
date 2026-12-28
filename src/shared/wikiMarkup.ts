@@ -124,8 +124,13 @@ function itemMark(marks: string, open: OpenItems): string {
 	return `${" ".repeat(indent)}${numbered ? `${last + 1}.` : "-"} `;
 }
 
-/** One line that is not code, its marks turned into Markdown's. `top` is the largest heading the text uses. */
-function line(text: string, top: number, open: OpenItems): string {
+/** The cells of a table's row as Markdown has them, and under the first row of a table the rule that makes it one there. */
+const tableRow = (cells: readonly string[], first: boolean) => [cells, ...(first ? [cells.map(() => "---")] : [])].map((each) => `| ${each.join(" | ")} |`).join("\n");
+/** The last line written is a row of a table: the next one goes on with it. */
+const IN_TABLE = /(?:^|\n)(?:> )?\| .* \|$/;
+
+/** One line that is not code, its marks turned into Markdown's. `top` is the largest heading the text uses, `above` what was written last. */
+function line(text: string, top: number, open: OpenItems, above = ""): string {
 	const heading = /^h([1-6])\.\s+(.*)$/.exec(text);
 	// Under a ticket's own headings: the largest heading a description uses is the document's third level, and the
 	// others keep their distance from it.
@@ -140,9 +145,19 @@ function line(text: string, top: number, open: OpenItems): string {
 	if (quoted) return `> ${inline(quoted[1]!)}`;
 	// A table's heading row: "||a||b||" is "| a | b |" with the rule Markdown wants under it.
 	const head = /^\|\|(.+?)\|\|\s*$/.exec(text);
-	if (head) {
-		const cells = head[1]!.split("||").map((cell) => inline(cell.trim()));
-		return `| ${cells.join(" | ")} |\n| ${cells.map(() => "---").join(" | ")} |`;
+	if (head) return tableRow(head[1]!.split("||").map((cell) => inline(cell.trim())), true);
+	// Any other row, "|a|b|", or "||a|b|" with a heading at its side. A bar in a link, in code or behind a backslash is no
+	// end of a cell. A table there may have no heading row; Markdown knows none without, and as with a table from a page
+	// the first row is taken for it.
+	const row = /^(\|\|?)(?!\|)(.*\|)\s*$/.exec(text);
+	if (row) {
+		const bare = row[2]!;
+		const cells = bare.match(/(?:\\.|\{\{[^{}\n]+\}\}|`[^`\n]+`|\[[^[\]\n]*\]|[^|\\])*\|/g);
+		if (cells && cells.join("") === bare) {
+			const said = cells.map((cell) => inline(cell.slice(0, -1).trim()));
+			if (row[1] === "||" && said[0] && !said[0].startsWith("**")) said[0] = `**${said[0]}**`;
+			return tableRow(said, !IN_TABLE.test(above));
+		}
 	}
 	return inline(text);
 }
@@ -176,7 +191,7 @@ export function wikiToMarkdown(text: string): string {
 			pieces.forEach((piece, index) => {
 				if (index > 0) quoting = !quoting;
 				if (pieces.length > 1 && !piece.trim()) return;
-				const said = line(piece, top, open);
+				const said = line(piece, top, open, out[out.length - 1]);
 				put(
 					quoting
 						? said

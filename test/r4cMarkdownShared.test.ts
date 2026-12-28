@@ -111,7 +111,7 @@ describe("Round 4C — htmlToMarkdown.ts safety, nesting, and single-pass decodi
 	test("preserves nested lists, blockquotes, and details via balanced tag matching", () => {
 		expect(htmlToMarkdown("<ul><li>A<ul><li>B</li></ul></li><li>C</li></ul>")).toBe("- A\n  - B\n- C");
 		expect(htmlToMarkdown("<ol><li>First<ol><li>Sub 1</li><li>Sub 2</li></ol></li><li>Second</li></ol>")).toBe(
-			"1. First\n  1. Sub 1\n  2. Sub 2\n2. Second",
+			"1. First\n   1. Sub 1\n   2. Sub 2\n2. Second",
 		);
 		expect(htmlToMarkdown("<ul><li>A<ul><li>B<ul><li>C</li></ul></li><li>D</li></ul></li><li>E</li></ul>")).toBe(
 			"- A\n  - B\n    - C\n  - D\n- E",

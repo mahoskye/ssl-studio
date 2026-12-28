@@ -95,6 +95,43 @@ describe("in the view", () => {
 		expect(imports.map((each) => [each.sourcePath, each.destDir])).toEqual([["/ws/docs/interfaces/rider.docx", "/ws/docs/interfaces"]]);
 	});
 
+	test("The Word files and pages of the project are offered first, the one that came last on top, and what was exported is not", async () => {
+		const came: Record<string, number> = { "/ws/_inbox/rounds.docx": 90, "/ws/docs/interfaces/rider.docx": 10, "/ws/docs/interfaces/station.html": 50, "/ws/docs/exports/GN-1.docx": 99, "/ws/docs/rules.md": 99 };
+		const { answers } = first;
+		first.answers = (method, args) => {
+			if (method === "files") return Object.keys(came);
+			if (method === "read" && String(args[0]) in came) return { path: args[0], text: "", mtime: came[String(args[0])]! * 60_000, binary: { size: 1 } };
+			return answers!(method, args);
+		};
+		const browsed: string[] = [];
+		dialogs.ask = (title) => (browsed.push(title), null);
+		dialogs.quickPick = ({ title, items }) => {
+			asked.push({ title: title ?? "", labels: items.map((each) => each.label) });
+			return asked.length === 1 ? items[0]!.value : (items.find((each) => each.label === "Docs")?.value ?? null);
+		};
+		await importLegacyDoc();
+		expect(asked[0]).toEqual({ title: "Import a document", labels: ["rounds.docx", "station.html", "rider.docx", "Another file…"] });
+		expect(imports.map((each) => each.sourcePath)).toEqual(["/ws/_inbox/rounds.docx"]);
+		expect(browsed).toEqual([]);
+
+		// Any other file is browsed for, and so it is at once where there is none to offer.
+		taking("Another file…");
+		await importLegacyDoc();
+		expect(browsed).toEqual(["Import a document"]);
+		asked.length = 0;
+		delete came["/ws/_inbox/rounds.docx"];
+		delete came["/ws/docs/interfaces/rider.docx"];
+		delete came["/ws/docs/interfaces/station.html"];
+		await importLegacyDoc();
+		expect(asked).toEqual([]);
+		expect(browsed).toEqual(["Import a document", "Import a document"]);
+		// Closed is closed: nothing else is asked.
+		came["/ws/_inbox/rounds.docx"] = 1;
+		taking(null);
+		await importLegacyDoc();
+		expect(browsed).toHaveLength(2);
+	});
+
 	test("A file from outside the project has no beside", async () => {
 		taking(null);
 		await importLegacyDoc(undefined, "/elsewhere/rider.docx");

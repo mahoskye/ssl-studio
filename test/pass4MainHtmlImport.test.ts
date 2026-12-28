@@ -187,14 +187,15 @@ describe("P4. a code block inside a list item, a quotation or a link is a fenced
 describe("what was right before is written as it was", () => {
 	test("pages with no code block inside another thing give the Markdown they always gave, byte for byte", () => {
 		// Each second text is what the converter of 6bf5b41 gives for the first: the common shapes, pinned. (The wide
-		// comparison, old converter against new over generated pages, was run once when this was fixed.)
+		// comparison, old converter against new over generated pages, was run once when this was fixed.) Only what stands
+		// under a numbered item is a blank further in since: with two it was no list of that item.
 		const pages: [string, string][] = [
 			['<pre><code class="language-sql">SELECT 1;</code></pre>', "```sql\nSELECT 1;\n```"],
 			["<p>Before</p><pre>a ``` b\n````\nc</pre><p>After</p>", "Before\n\n`````\na ``` b\n````\nc\n`````\n\nAfter"],
 			['<div class="highlight"><pre>x &lt;y&gt;\n\n\n\nz  </pre></div><p>After</p>', "```\nx <y>\n\nz\n```\n\nAfter"],
 			["<pre>x&#13;y</pre>", "```\nx\ry\n```"],
 			["<ul><li>A<ul><li>B</li></ul></li><li>C</li></ul>", "- A\n  - B\n- C"],
-			["<ol><li>First<ol><li>Sub 1</li><li>Sub 2</li></ol></li><li>Second</li></ol>", "1. First\n  1. Sub 1\n  2. Sub 2\n2. Second"],
+			["<ol><li>First<ol><li>Sub 1</li><li>Sub 2</li></ol></li><li>Second</li></ol>", "1. First\n   1. Sub 1\n   2. Sub 2\n2. Second"],
 			["<blockquote><p>q</p><blockquote><p>inner</p></blockquote></blockquote>", "> q\n>\n> > inner"],
 			["<details><summary>S <b>b</b></summary><p>x</p><pre>y</pre></details>", "<details>\n<summary>S b</summary>\n\nx\n\n```\ny\n```\n\n</details>"],
 			["<table><tr><th>K</th><th>V</th></tr><tr><td>a | b</td><td><code>3 | 5</code></td></tr></table>", "| K | V |\n| --- | --- |\n| a \\| b | `3 \\| 5` |"],

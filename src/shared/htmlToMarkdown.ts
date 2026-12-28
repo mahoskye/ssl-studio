@@ -1035,13 +1035,13 @@ function convertInline(html: string): string {
  * first for a list with code only. Without code, a details block was still written in the middle of its item's
  * line, and its "</details>" took the items below for HTML: inline code in them that showed "<script>" as code was
  * a script tag in the file.) Such a list is written so that every block of an item is read as a block of that item,
- * where a list of words alone is written as it always was:
- * - every block set aside in an item is a block of the item, not only those that stand apart. One left in the
- *   middle of the item's line (a details block, a table) is read with the lines under it as one HTML block or one
- *   paragraph, and the items below with them;
- * - a nested list is indented as far as its item's text is, not by two spaces whatever the marker: under "1. " two
- *   spaces make the nested items items of the outer list, and what is nested deeper still text of theirs. A code
- *   block there stood four spaces in under nothing and was shown as code with its fences in it.
+ * where a list of words alone has each item on one line: every block set aside in an item is a block of the item, not
+ * only those that stand apart. One left in the middle of the item's line (a details block, a table) is read with the
+ * lines under it as one HTML block or one paragraph, and the items below with them.
+ *
+ * A nested list is indented as far as its item's text is, not by two spaces whatever the marker, in a list of words
+ * too: under "1. " two spaces make the nested items a list of their own, and the numbers begin again after them. A
+ * code block there stood four spaces in under nothing and was shown as code with its fences in it.
  */
 function convertList(listHtml: string, ordered: boolean, indent = "", blocks = false, depth = 1): string {
 	const out: string[] = [];
@@ -1110,7 +1110,7 @@ function convertList(listHtml: string, ordered: boolean, indent = "", blocks = f
 			lead = pad;
 		}
 		// An item that wrote no line of its own has no text for its lists to stand under: they take its place.
-		const under = !blocks ? `${indent}  ` : lead === pad ? pad : indent;
+		const under = lead === pad ? pad : indent;
 		for (const list of nested) {
 			const nb = convertList(list.html, list.ordered, under, blocks, depth + 1);
 			if (nb.trim()) put(nb);

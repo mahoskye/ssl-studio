@@ -12,7 +12,7 @@ export { htmlToMarkdown };
 // Tickets as a ticket system gives them out: a table exported from it (Jira's
 // CSV, a work-item list), or the JSON its API returns. Read here into what a
 // ticket file holds (ADR 0012): the key, the title, the state, what kind of
-// ticket it is, release/priority/tags metadata, the tickets it is tied to, and
+// ticket it is, release/priority/due/tags metadata, the tickets it is tied to, and
 // what was asked. People are left out on purpose: who reported a ticket and who
 // it is assigned to are not what the work is, and a project's folder is often
 // shared more widely than the ticket system.
@@ -135,6 +135,8 @@ export type ImportedTicket = {
 	release?: string;
 	/** Priority or severity level from the tracker. */
 	priority?: string;
+	/** The day it is due: "2026-12-21", or as the export writes it where that can be read two ways. */
+	due?: string;
 	/** Labels, tags, and components carried across as YAML tags. */
 	tags?: string[];
 	/** A link to the ticket, when the export has one. */
@@ -394,6 +396,28 @@ function commentTime(raw: string): string | undefined {
 	return `${jira[3]!.length === 2 ? `20${jira[3]}` : jira[3]}-${two(month)}-${two(jira[1]!)} ${two(hour)}:${jira[5]}`;
 }
 
+/**
+ * The day a ticket is due as "2026-12-21" where what the export says can only be that one; otherwise as it was written:
+ * "03/04/2026" is a day in March or in April.
+ */
+function dueDay(raw: string): string | undefined {
+	const said = clean(raw).replace(/\s+/g, " ");
+	const [, day = "", time, zone] = /^(.+?)(?:[T ](\d{1,2}:\d{2})(?::\d{2}(?:\.\d+)?)?(?: ?[ap]m)?(?: ?(Z|[+-]\d{2}:?\d{2}))?)?$/i.exec(said) ?? [];
+	// An hour somewhere else may be another day here.
+	if (zone && time !== "00:00") return said;
+	const [a = "", b = "", c = "", ...more] = day.split(/[-/. ,]+/);
+	const read = (year: string, month: string, date: string) => {
+		const at = /^\d{1,2}$/.test(month) ? Number(month) : /^[a-z]{3,}$/i.test(month) ? MONTHS.indexOf(month.slice(0, 3).toLowerCase()) + 1 : 0;
+		if (!at || at > 12 || !/^(?:\d{2}|\d{4})$/.test(year) || !/^\d{1,2}$/.test(date)) return "";
+		const found = new Date(Date.UTC(Number(year.length === 2 ? `20${year}` : year), at - 1, Number(date)));
+		return found.getUTCDate() === Number(date) ? found.toISOString().slice(0, 10) : "";
+	};
+	const dayFirst = read(c, b, a);
+	const readings = /^\d{4}$/.test(a) ? [read(a, b, c)] : /^\D/.test(a) ? [read(c, a, b)] : /^\D/.test(b) || day.includes(".") ? [dayFirst] : [dayFirst, read(c, a, b)];
+	const days = [...new Set(readings.filter(Boolean))];
+	return (days.length === 1 && !more.length ? days[0] : said) || undefined;
+}
+
 /** A day as any export writes it: "21/Dec/26", "2026-12-21", "12/21/26", "21.12.2026", "Dec 21, 2026". */
 const DAY = /^\s*(?:\d{1,4}([-/. ])(?:\d{1,2}|\p{L}{3,}\.?)\1\d{1,4}|\p{L}{3,}\.? \d{1,2},? \d{4})\b/u;
 
@@ -416,7 +440,7 @@ function commentInCell(cell: string, names: boolean): TicketComment | null {
  * only counts there. Any other one that holds something and is not read is named after the import.
  */
 const LEFT_OUT =
-	/^(assignee|assigned to|reporter|creator|created by|changed by|author|watchers?|votes?|owner|team|project( .*)?|area( .*)?|.*\bids?|rank|created|updated|created date|changed date|resolved|closed|due date|last viewed|resolution|resolution date|status category.*|state reason|reason|time spent|work ratio|original estimate|remaining estimate|.*progress.*|.*Σ.*|attachments?|rev|comment count|number|security level|custom field \(\[?chart.*)$/i;
+	/^(assignee|assigned to|reporter|creator|created by|changed by|author|watchers?|votes?|owner|team|project( .*)?|area( .*)?|.*\bids?|rank|created|updated|created date|changed date|resolved|closed|last viewed|resolution|resolution date|status category.*|state reason|reason|time spent|work ratio|original estimate|remaining estimate|.*progress.*|.*Σ.*|attachments?|rev|comment count|number|security level|custom field \(\[?chart.*)$/i;
 
 /** A name as it is written beside a comment's time: on one line, and with nothing in it that Markdown reads. */
 const writtenBy = (raw: unknown): { who?: string } => {
@@ -453,6 +477,7 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 	const status = column(table, ["status", "state"]);
 	const type = column(table, ["issue type", "work item type", "type"]);
 	const priorityCol = column(table, ["priority", "severity"]);
+	const dueCol = column(table, ["due date", "duedate", "due"]);
 	// Release precedence: Fix Version/s -> Release / Milestone -> Sprint -> Iteration Path (multiple Jira columns supported).
 	const releaseGroups = [
 		allColumns(table, ["fix version/s", "fix versions", "fix version"]),
@@ -480,7 +505,7 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 	const keyed = (own: string, keys: string[]) => likeOwn(own, keys.map((found) => (/^\d+$/.test(found) && !/^\d+$/.test(own) ? (byNumber.get(found) ?? found) : found)));
 	// Its descriptions are in that system's wiki markup.
 	const wiki = column(table, ["issue key"]) >= 0;
-	const readIn = new Set([key, title, status, type, priorityCol, ...releaseGroups.flat(), ...tagCols, description, acceptance, ...commentCols, source, ...parents, ...links, number]);
+	const readIn = new Set([key, title, status, type, priorityCol, dueCol, ...releaseGroups.flat(), ...tagCols, description, acceptance, ...commentCols, source, ...parents, ...links, number]);
 	const unread = [
 		...new Set(
 			table.header.flatMap(({ text }, at) => {
@@ -506,6 +531,7 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 		const ac = described(at(acceptance), wiki, !wiki);
 		const release = releaseIn(releaseGroups.map((cols) => cols.map((ci) => cleanReleaseValue(at(ci)))));
 		const priority = at(priorityCol).replace(/\s+/g, " ") || undefined;
+		const due = dueDay(at(dueCol));
 		const tags = normalizeImportTags(tagCols.map((ci) => at(ci)).filter(Boolean));
 		const comments = commentCols.flatMap((ci) => commentInCell(at(ci), names) ?? []);
 		asTheyStand += comments.filter((comment) => !comment.when).length;
@@ -516,6 +542,7 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 			type: at(type) || undefined,
 			...(release ? { release } : {}),
 			...(priority ? { priority } : {}),
+			...(due ? { due } : {}),
 			...(tags.length ? { tags } : {}),
 			source: cleanSourceUrl(at(source)),
 			parent: above && above.toLowerCase() !== own.toLowerCase() ? above : undefined,
@@ -653,6 +680,7 @@ export function ticketsFromJson(value: unknown, { names = false }: ImportOptions
 		]);
 
 		const priority = clean(named(fields.priority ?? fields.severity)) || undefined;
+		const due = dueDay(named(fields.duedate ?? fields.dueDate ?? fields.due_date ?? fields.due ?? fields["Microsoft.VSTS.Scheduling.DueDate"]));
 
 		const collectTagStrings = (v: unknown): string[] => {
 			if (typeof v === "string") return [v];
@@ -674,6 +702,7 @@ export function ticketsFromJson(value: unknown, { names = false }: ImportOptions
 			type: named(fields.issuetype ?? fields.type) || undefined,
 			...(release ? { release } : {}),
 			...(priority ? { priority } : {}),
+			...(due ? { due } : {}),
 			...(tags.length ? { tags } : {}),
 			source: pageOf(issue) ?? browseLink(issue.self, own),
 			parent: above && above.toLowerCase() !== own.toLowerCase() ? above : undefined,

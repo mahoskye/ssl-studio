@@ -1644,6 +1644,168 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		expect(await pasted("a\nb", 1, 1, "done")).toEqual(["asked", "open,AB", "a,CD", "open,EF", "b,GH", "done,IJ"]);
 	});
 
+	test("[REQ-01] blanks in a cell are seen: several keep their width, and the ones at an end of a value are dots and no text", () => {
+		const g = globalThis as any;
+		const path = join("/ws", "blanks.csv");
+		const rows = ["G-1,Slate Bend,open", "G-2,Slate  Bend, open", 'G-3,"  Slate\tBend ",', 'G-4,"Slate\nBend",  ', 'G-5,"Slate\n  Bend\n",open'];
+		const model = makeFakeModel(`id, site ,state\n${rows.join("\n")}\n`, "csv");
+		stateMod.documents.set(stateMod.canonical(path), { path, model, mtime: 1, savedVersion: 1, binary: false } as any);
+		/** What a cell draws, in one string: what stands in brackets is said of a sign, and is no text. */
+		const drawn = (node: any): string => {
+			if (Array.isArray(node)) return node.map(drawn).join("");
+			if (typeof node === "string") return node;
+			if (!node?.props) return "";
+			const { when, fallback, children, each } = node.props;
+			if (each) return each.map((item: unknown) => drawn(children(item, () => 0))).join("");
+			if ("when" in node.props) return drawn(when ? (typeof children === "function" ? children(() => when) : children) : fallback);
+			if (typeof node.type === "function" && "blanks" in node.props) {
+				const sign = node.type(node.props);
+				expect([sign.props.class, sign.props.children, sign.props.title]).toEqual(["table-blanks", undefined, sign.props["aria-label"]]);
+				return `[${sign.props["aria-label"]}, ${sign.props.style.width}]`;
+			}
+			return drawn(children);
+		};
+		/** The cells of an element that is made of others, with the lists in it gone through. */
+		const cells = (node: any, type: string): any[] => {
+			if (Array.isArray(node)) return node.flatMap((one) => cells(one, type));
+			if (!node?.props) return [];
+			if (node.type === type && "data-col" in node.props) return [node];
+			const { when, fallback, children, each, keyed } = node.props;
+			if (each) return each.flatMap((item: unknown, at: number) => cells(keyed === false ? children(() => item, at) : children(item, () => at), type));
+			if ("when" in node.props) return cells(when ? (typeof children === "function" ? children(() => when) : children) : fallback, type);
+			return typeof children === "function" ? [] : cells(children, type);
+		};
+		g.__sslCaptureJsx = true;
+		const { value: root, dispose } = trackRoot(() => tableMod.TableView({ path, group: 0 }) as any);
+		try {
+			flush();
+			expect(cells(root, "th").map(drawn).slice(0, 3).map((said) => said.replace(/^\s+|\s+$/g, ""))).toEqual(["id", "[Begins with a blank, 1ch]site[Ends with a blank, 1ch]", "state"]);
+			const body = cells(root, "td").slice(0, 15);
+			expect(body.map(drawn)).toEqual([
+				...["G-1", "Slate Bend", "open"],
+				...["G-2", "Slate  Bend", "[Begins with a blank, 1ch]open"],
+				...["G-3", "[Begins with 2 blanks, 2ch]Slate\tBend[Ends with a blank, 1ch]", ""],
+				...["G-4", "Slate\nBend", "[Begins with 2 blanks, 2ch]"],
+				...["G-5", "Slate   Bend[Ends with a line break, 1ch]", "open"],
+			]);
+			// Only where there are any: in all the others a line break is a blank, as it was.
+			expect(body.flatMap((cell, at) => (cell.props.class["cell-spaced"] ? [at] : []))).toEqual([4, 7, 13]);
+		} finally {
+			delete g.__sslCaptureJsx;
+			dispose();
+			forgetPlaces(path);
+		}
+		expect(readSrc("src/view/editor/tableViewExtra.css")).toMatch(/\.cell-spaced[^{]*\{[^}]*white-space: pre;/);
+		// However many there are, they take no more room than can be seen, and no time.
+		const many = " ".repeat(200_000);
+		const from = performance.now();
+		expect(tableMod.valueDrawn(`${many}Slate${many}Bend${many}`)).toMatchObject({ before: many, words: `Slate${many}Bend`, after: many, spaced: true });
+		expect(performance.now() - from).toBeLessThan(100);
+	});
+
+	describe("an empty table", () => {
+		/** An empty file in its table: what is done to it, the elements it is made of, and the text it has after. */
+		const inEmpty = async (work: (at: { root: any; model: any; find: (is: (node: any) => boolean) => any; steps: string[] }) => unknown, name = "stations.csv", text = "") => {
+			const g = globalThis as any;
+			const path = join("/ws", name);
+			const model = makeFakeModel(text, "csv");
+			const steps: string[] = [];
+			const push = model.pushEditOperations;
+			model.pushStackElement = () => void steps.push("stop");
+			model.pushEditOperations = (...edit: unknown[]) => (steps.push("edit"), push(...edit));
+			model.undo = () => (steps.push("undo"), model.setValue(text));
+			stateMod.documents.set(stateMod.canonical(path), { path, model, mtime: 1, savedVersion: 1, binary: false } as any);
+			g.__sslCaptureJsx = true;
+			const { value: root, dispose } = trackRoot(() => tableMod.TableView({ path, group: 0 }) as any);
+			/** The first element that is drawn and is the one: what a condition leaves out is not. */
+			const within = (node: any, is: (node: any) => boolean): any => {
+				if (Array.isArray(node)) return node.map((one) => within(one, is)).find(Boolean);
+				if (!node?.props) return undefined;
+				if (is(node)) return node;
+				const { when, fallback, children } = node.props;
+				if ("when" in node.props) return when ? within(typeof children === "function" ? children(() => when) : children, is) : within(fallback, is);
+				return typeof children === "function" ? undefined : within(children, is);
+			};
+			try {
+				flush();
+				await work({ root, model, steps, find: (is) => within(root, is) });
+				await new Promise((next) => setTimeout(next, 5));
+				flush();
+				return model.getValue();
+			} finally {
+				delete g.__sslCaptureJsx;
+				dispose();
+				forgetPlaces(path);
+			}
+		};
+		const paste = (root: any, raw: string) => {
+			let taken = false;
+			root.props.onPaste({ target: null, clipboardData: { getData: () => raw }, preventDefault: () => (taken = true) });
+			return taken;
+		};
+
+		test("[REQ-07] what is pasted into it becomes the file, with the separator that the file has or brings, and one undo takes it back", async () => {
+			const pasted = (raw: string, name?: string, text?: string) => inEmpty(({ root }) => paste(root, raw), name, text);
+			// From a spreadsheet: tabs in between, and a line end after every row.
+			expect(await pasted("id\tsite\nG-1\tSlate, lower Bend\nG-2\t\n")).toBe('id,site\nG-1,"Slate, lower Bend"\nG-2,\n');
+			expect(await pasted("id\tsite\r\nG-1\tSlate Bend\r\n", "stations.tsv")).toBe("id\tsite\nG-1\tSlate Bend\n");
+			// One column has nothing between its cells: a comma in one is a word's.
+			expect(await pasted("site\nBend, lower\n")).toBe('site\n"Bend, lower"\n');
+			// What is separated already goes in as it is, but for a file whose name says what separates its values.
+			expect(await pasted('id,site\nG-1,"Slate, lower"\n')).toBe('id,site\nG-1,"Slate, lower"\n');
+			expect(await pasted("id;site\r\nG-1; Slate, lower\r\n")).toBe("id;site\nG-1; Slate, lower\n");
+			expect(await pasted("id;site\nG-1;Slate\n", "stations.tsv")).toBe("id\tsite\nG-1\tSlate\n");
+			// Empty lines alone are an empty table too, and a file with other line ends keeps them.
+			expect(await pasted("id\tsite\nG-1\tSlate", undefined, "\r\n")).toBe("id,site\r\nG-1,Slate\r\n");
+			expect(await inEmpty(({ root }) => expect(paste(root, "\n")).toBe(false))).toBe("");
+			await inEmpty(({ root, model, steps }) => {
+				expect(paste(root, "id\tsite\nG-1\tSlate\n")).toBe(true);
+				flush();
+				expect(steps).toEqual(["stop", "edit", "stop"]);
+				root.props.onKeyDown({ key: "z", ctrlKey: true, target: {}, currentTarget: {}, preventDefault() {}, stopPropagation() {} });
+				expect([steps.at(-1), model.getValue()]).toEqual(["undo", ""]);
+				flush();
+				// The table is as empty as it was, and takes the next one.
+				expect(paste(root, "id\tstage\n")).toBe(true);
+				expect(model.getValue()).toBe("id,stage\n");
+			});
+		});
+
+		test("[REQ-07] it says that nothing is there and offers to name its columns, and neither once there is something", async () => {
+			const words = (node: any): string => (Array.isArray(node) ? node.map(words).join("") : typeof node === "function" ? words(node()) : node?.props ? words(node.props.children) : typeof node === "string" ? node : "");
+			const line = (node: any) => node.props.class === "hint table-nothing";
+			const problems = (node: any) => node.props.class === "hint warn table-problems";
+			const named = async (answer: string | null) =>
+				inEmpty(async ({ find }) => {
+					expect(find(problems)).toBeUndefined();
+					expect(words(find(line))).toBe("Nothing is in this file yet. Paste a table, or name its columns…");
+					find((node) => node.type === "button" && words(node) === "name its columns…").props.onClick();
+					await new Promise((next) => setTimeout(next, 5));
+					finishDialog(answer);
+					await new Promise((next) => setTimeout(next, 5));
+				});
+			expect(await named("id")).toBe("id\n");
+			expect(await named(" id, site ,, reads; daily")).toBe('id,site,"reads; daily"\n');
+			for (const nothing of [null, "", " , "]) expect(await named(nothing)).toBe("");
+			await inEmpty(({ find }) => expect(find(line)).toBeUndefined(), "stations.csv", "id,site\n");
+		});
+
+		test("[REQ-18] in a read-only folder it takes nothing and offers nothing", async () => {
+			stateMod.setState((s) => {
+				s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: true }] } as any;
+			});
+			flush();
+			expect(
+				await inEmpty(({ root, find }) => {
+					expect(find((node) => node.props.class === "hint table-nothing")).toBeDefined();
+					expect(find((node) => node.type === "button" && node.props.class === "link" && node.props.children === "name its columns…")).toBeUndefined();
+					paste(root, "id\tsite\n");
+				}),
+			).toBe("");
+			expect(snapshot(stateMod.state).messages.map((m) => m.text).join()).toContain("read-only");
+		});
+	});
+
 	test("[REQ-14] the line over a table goes to the row that has a cell too many", async () => {
 		const g = globalThis as any;
 		const path = join("/ws", "uneven.csv");

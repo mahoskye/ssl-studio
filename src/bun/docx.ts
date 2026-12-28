@@ -1409,6 +1409,16 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 	// was written. Anything written after the item ends the list, as it does for the reader here, which counts from
 	// the start again.
 	let list: { numId: number; top: number; starts: Map<number, number>; counts: number[]; blocks: number } | null = null;
+	// The column that each open item of a list begins at, the outermost first. How many blanks a depth takes is the
+	// writer's choice, and under "10." it is four: what is set in further than an item, by two or more, is under it.
+	const items: number[] = [];
+	const depthAt = (space: string) => {
+		let column = 0;
+		for (const sign of space) column = sign === "\t" ? column + 4 - (column % 4) : column + 1;
+		while (items.length && column < items[items.length - 1]! + 2) items.pop();
+		items.push(column);
+		return items.length - 1;
+	};
 	let i = 0;
 
 	while (i < lines.length) {
@@ -1416,6 +1426,11 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 		if (!line.trim()) {
 			i++;
 			continue;
+		}
+		// What follows an empty line and is not set in ends the items above it. Straight under an item it is more of its words.
+		if (i > 0 && !lines[i - 1]!.trim() && !/^[ \t]*(?:[-*+]|\d+\.)[ \t]/.test(line)) {
+			depthAt(/^[ \t]*/.exec(line)![0]);
+			items.pop();
 		}
 		// Strip HTML comments (preserving any trailing prose after closed `-->` on the same line)
 		if (/^[ \t]*<!--/.test(line)) {
@@ -1555,7 +1570,7 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 		const task = /^([ \t]*)[-*+][ \t]+\[([ xX])\][ \t]+(.*)$/.exec(line);
 		if (task) {
 			const baseIndent = opts.quotePPr ? 540 : 360;
-			const indent = Math.floor(task[1]!.length / 2) * 360 + baseIndent;
+			const indent = depthAt(task[1]!) * 360 + baseIndent;
 			const mark = task[2]!.toLowerCase() === "x" ? "☑ " : "☐ ";
 			blocks.push(
 				paragraph(
@@ -1571,7 +1586,7 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 		const bullet = /^([ \t]*)[-*+][ \t]+(.*)$/.exec(line);
 		if (bullet) {
 			const baseIndent = opts.quotePPr ? 540 : 360;
-			const indent = Math.floor(bullet[1]!.length / 2) * 360 + baseIndent;
+			const indent = depthAt(bullet[1]!) * 360 + baseIndent;
 			blocks.push(
 				paragraph(
 					inlineRuns(`• ${bullet[2]!}`, ctx, baseStyle),
@@ -1586,7 +1601,7 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 		const ordered = /^([ \t]*)(\d+\.)[ \t]+(.*)$/.exec(line);
 		if (ordered) {
 			const baseIndent = opts.quotePPr ? 540 : 360;
-			const depth = Math.floor(ordered[1]!.length / 2);
+			const depth = depthAt(ordered[1]!);
 			const indent = depth * 360 + baseIndent;
 			const layout = `${quotePPrNoInd}<w:ind w:left="${indent}"${quoteRightAttr} w:hanging="280"/><w:spacing w:before="20" w:after="40"/>`;
 			const number = Number(ordered[2]!.slice(0, -1));
@@ -3339,11 +3354,31 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 		lastListNumId = null;
 	};
 
+	// The items of a list that are open, the outermost first. An item is under the one above it when it is deeper: by
+	// its level where both are items of Word, otherwise by how far in they stand (a point that is written as a sign,
+	// as this app writes it, has no level). Where one of the two does not say how far in it is, it is not under the other.
+	type OpenItem = { level?: number; left: number; ordered: boolean; content: number };
+	const openItems: OpenItem[] = [];
+	const isUnder = (item: Omit<OpenItem, "content">, above: OpenItem) => (item.level !== undefined && above.level !== undefined ? item.level > above.level : item.left > above.left);
+	/** A line of a list, set in as far as the words of the item it is under: what stands further out is no part of that item in Markdown. */
+	const listItem = (pPr: string, level: number | undefined, marker: string, text: string): { text: string; isList: true; apart?: boolean } => {
+		const indTag = firstTag(pPr, /<w:ind\b/i);
+		const left = indTag ? xmlAttr(indTag, "w:left") || xmlAttr(indTag, "w:start") : "";
+		const ordered = marker !== "- ";
+		const item = { level, left: left ? Number(left) : Number.NaN, ordered };
+		let beside: OpenItem | undefined;
+		while (openItems.length && (openItems.length > MAX_LIST_LEVEL || !isUnder(item, openItems[openItems.length - 1]!))) beside = openItems.pop();
+		const indent = openItems[openItems.length - 1]?.content ?? 0;
+		openItems.push({ ...item, content: indent + marker.length });
+		// A list that begins with another number than one is read as words of the line above it, unless a line is left between.
+		return { text: `${" ".repeat(indent)}${marker}${text}`, isList: true, apart: ordered && marker !== "1. " && !beside?.ordered };
+	};
+
 	const parseParagraph = (
 		pInner: string,
 		inTableCell = false,
 		suppressBoldCell = false,
-	): { text: string; isList: boolean } => {
+	): { text: string; isList: boolean; apart?: boolean } => {
 		const pPr = extractDirectElements(pInner, ["w:pPr"])[0]?.inner ?? "";
 		const directOutlineTag = firstTag(pPr, /<w:outlineLvl\b/i);
 		const directOutlineRaw = directOutlineTag ? xmlAttr(directOutlineTag, "w:val") : "";
@@ -3399,20 +3434,20 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 				const counters = orderedCounters[ilvl]!;
 				const nextNum = counters.has(numId) ? counters.get(numId)! + 1 : lvlDef.start;
 				counters.set(numId, nextNum);
-				return { text: `${"  ".repeat(ilvl)}${nextNum}. ${text}`, isList: true };
+				return listItem(pPr, ilvl, `${nextNum}. `, text);
 			}
 			if (ilvl === 0) {
 				resetOrderedCounters();
 			} else {
 				dropOrderedCounters(ilvl);
 			}
-			return { text: `${"  ".repeat(ilvl)}- ${text}`, isList: true };
+			return listItem(pPr, ilvl, "- ", text);
 		}
 		if (!inTableCell) {
 			resetOrderedCounters();
-			if (text.startsWith("• ")) return { text: `- ${escapeLineStarts(text.slice(2))}`, isList: true };
-			if (text.startsWith("☑ ")) return { text: `- [x] ${text.slice(2)}`, isList: true };
-			if (text.startsWith("☐ ")) return { text: `- [ ] ${text.slice(2)}`, isList: true };
+			if (text.startsWith("• ")) return listItem(pPr, undefined, "- ", escapeLineStarts(text.slice(2)));
+			if (text.startsWith("☑ ")) return listItem(pPr, undefined, "- ", `[x] ${text.slice(2)}`);
+			if (text.startsWith("☐ ")) return listItem(pPr, undefined, "- ", `[ ] ${text.slice(2)}`);
 		}
 		return { text, isList: false };
 	};
@@ -3467,6 +3502,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 			resetOrderedCounters();
 			const tblMd = parseTable(block.inner);
 			if (tblMd) {
+				openItems.length = 0;
 				if (mdLines.length) mdLines.push("");
 				mdLines.push(tblMd);
 				prevWasList = false;
@@ -3475,7 +3511,8 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 		}
 		const parsed = parseParagraph(block.inner, false);
 		if (!parsed.text) continue;
-		if (mdLines.length && !(prevWasList && parsed.isList)) mdLines.push("");
+		if (!parsed.isList) openItems.length = 0;
+		if (mdLines.length && (!(prevWasList && parsed.isList) || parsed.apart)) mdLines.push("");
 		mdLines.push(parsed.text);
 		prevWasList = parsed.isList;
 	}
