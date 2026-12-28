@@ -111,11 +111,25 @@ function linePrefix(line: string): string {
 	return line.slice(0, end);
 }
 
+/** A line of a table may be set in by up to three blanks more or less than the others. */
 function looksLikeTableLine(line: string, prefix: string): boolean {
-	const stripped = prefix ? (line.startsWith(prefix) ? line.slice(prefix.length) : null) : line;
-	if (stripped === null) return false;
-	const t = stripped.trim();
-	return Boolean(t) && t.includes("|");
+	const own = linePrefix(line);
+	const uneven = own.trimEnd() === prefix.trimEnd() && !`${own}${prefix}`.includes("\t") && Math.abs(own.length - prefix.length) < 4;
+	return (line.startsWith(prefix) || uneven) && line.slice(Math.min(own.length, prefix.length)).includes("|");
+}
+
+/** How far the words of the list item are set in that a line stands in; 0 in none. A line that is less so is not in it. */
+function itemIndent(lines: readonly string[], at: number): number {
+	const own = linePrefix(lines[at]!).length;
+	for (let i = at - 1; own && i >= 0; i--) {
+		const line = lines[i]!;
+		const lead = linePrefix(line);
+		if (lead.length === line.length) continue;
+		const words = lead.length + (/^(?:[-*+]|\d+[.)])\s+/.exec(line.slice(lead.length))?.[0].length ?? 0);
+		if (words > lead.length && words <= own) return words;
+		if (!/\s/.test(lead)) return 0;
+	}
+	return 0;
 }
 
 /**
@@ -125,7 +139,7 @@ function looksLikeTableLine(line: string, prefix: string): boolean {
 export function parseMarkdownTable(lines: readonly string[], cursorLine: number): MarkdownTable | null {
 	if (cursorLine < 0 || cursorLine >= lines.length) return null;
 	const curText = lines[cursorLine]!;
-	const prefix = linePrefix(curText);
+	let prefix = linePrefix(curText);
 	if (!looksLikeTableLine(curText, prefix)) return null;
 
 	// Walk upwards to find the top contiguous pipe-containing line with the same prefix.
@@ -141,7 +155,7 @@ export function parseMarkdownTable(lines: readonly string[], cursorLine: number)
 	let headerIdx = -1;
 	let aligns: TableAlign[] | null = null;
 	for (let i = start + 1; i <= end; i++) {
-		const parsed = parseDelimiterRow(lines[i]!, prefix);
+		const parsed = parseDelimiterRow(lines[i]!, lines[i]!.startsWith(prefix) ? prefix : linePrefix(lines[i]!));
 		if (parsed) {
 			headerIdx = i - 1;
 			aligns = parsed;
@@ -151,6 +165,12 @@ export function parseMarkdownTable(lines: readonly string[], cursorLine: number)
 	if (headerIdx < 0 || !aligns) return null;
 	if (cursorLine < headerIdx) return null;
 	start = headerIdx;
+	const least = itemIndent(lines, start);
+	const outside = lines.findIndex((line, i) => i > start && i <= end && linePrefix(line).length < least);
+	if (outside > 0) end = outside - 1;
+	if (end === start) return null;
+	// That of the line that is set in the least: all of them begin with it.
+	for (const own of lines.slice(start, end + 1).map(linePrefix)) if (prefix.startsWith(own)) prefix = own;
 
 	const headerCells = splitTableRow(lines[start]!, prefix);
 	if (!headerCells || headerCells.length === 0) return null;
@@ -816,12 +836,12 @@ function placesOf(step: string, { minRow, maxRow, minCol, maxCol }: TableCellRan
 
 /** Does such a step for all rows or columns that are marked, as one change. Null where it cannot be done for all of them. */
 export function tableStepOn(step: string, table: MarkdownTable, cells: TableCellRange): TableEdit | null {
-	let latest = table;
+	let latest: MarkdownTable | null = table;
 	let edit: TableEdit | null = null;
 	for (const [row, col] of placesOf(step, cells)) {
-		edit = TABLE_STEPS[step]?.(latest, row, col) ?? null;
+		edit = latest && (TABLE_STEPS[step]?.(latest, row, col) ?? null);
 		if (!edit) return null;
-		latest = parseTableRaw(edit.text) ?? latest;
+		latest = parseTableRaw(edit.text);
 	}
 	return edit && { ...edit, startLine: table.startLine, endLine: table.endLine };
 }
@@ -831,6 +851,21 @@ export function markedAfter(step: string, cells: TableCellRange): TableCellRange
 	const [down, right] = [{ up: -1, down: 1 }[/-row-(up|down)$/.exec(step)?.[1] ?? ""] ?? 0, { left: -1, right: 1 }[/-move-(left|right)$/.exec(step)?.[1] ?? ""] ?? 0];
 	if (!down && !right && !step.startsWith("md-table-align-")) return null;
 	return { minRow: cells.minRow + down, maxRow: cells.maxRow + down, minCol: cells.minCol + right, maxCol: cells.maxCol + right };
+}
+
+/** What is chosen of an edit's text after such a step: the cells that were chosen before, where they stay so, or the one it was done to. */
+export function chosenAfter(step: string, edit: TableEdit, cells: TableCellRange, prefix: string): { from: number; to: number } {
+	const stay = cells.maxRow > cells.minRow || cells.maxCol > cells.minCol ? markedAfter(step, cells) : null;
+	if (!stay) return focusRangeInTableEdit(edit, prefix);
+	const cellAt = (row: number, col: number) => {
+		const line = row <= 0 ? 0 : row + 1;
+		const start = edit.lines.slice(0, line).reduce((all, each) => all + each.length + 1, 0);
+		const { from, to } = cellRangeInLine(edit.lines[line]!, col, prefix);
+		return { from: start + from, to: start + to, end: start + edit.lines[line]!.length };
+	};
+	// Of several rows whole lines are chosen, from the cell in the first one on.
+	const last = cellAt(stay.maxRow, stay.maxCol);
+	return { from: cellAt(stay.minRow, stay.minCol).from, to: stay.maxRow > stay.minRow ? last.end : last.to };
 }
 
 /** The table at a place of a text, by its line and what stands before it there, both from 0, and the cell. None in a block of code. */

@@ -4963,7 +4963,10 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 			/** Puts the keyboard in the box that holds a place of the text, with what is there chosen. */
 			async open(from: number, to = from) {
 				const { focusLiveWidgetAt } = await import("../src/view/editor/cmLiveShared");
-				expect(focusLiveWidgetAt(view, from, { to })).toBe(true);
+				// It is drawn once the text has been read, for which the editor takes only so long at a time.
+				let open = focusLiveWidgetAt(view, from, { to });
+				for (let i = 0; i < 400 && !open; i++) await new Promise((next) => setTimeout(next, 5)), (open = focusLiveWidgetAt(view, from, { to }));
+				expect(open).toBe(true);
 				await settled();
 			},
 			/** A key as the page hears it: the editor has it before a box does; in the text and the find bar it is a command. */
@@ -5423,6 +5426,25 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		expect(await from("one", "md-table-row-down", lower)).toMatchObject({ done: false, rows: rows(doc), at: [2, 3, 0, 1] });
 		expect((await from("one", "md-table-col-right", upper)).rows[0]).toBe("|A|B|Column|");
 		expect(await from("one", "md-table-align-center", upper)).toMatchObject({ rows: [head, "|:---:|:---:|", one, two, six], at: [1, 2, 0, 1] });
+		// A menu's step is for the cells it was opened on, and no others.
+		const menu = await page(doc);
+		await menu.open(doc.indexOf("one"));
+		menu.card().__tableCtrl.selectedRange = upper;
+		menu.card().__liveTable("md-table-row-del", { minRow: 3, maxRow: 3, minCol: 1, maxCol: 1 });
+		expect(rows(menu.text())).toEqual([head!, bars!, one!, two!]);
+		// Lined up or in that order already, there is no step for Undo, and the next letter goes into the cell it is typed in.
+		const sorted = doc.replace("| --- |", "| :--- |").replace("one", "a").replace("two", "b").replace("six", "c");
+		for (const step of ["md-table-sort-asc", "md-table-align-left"]) {
+			const it = await page(sorted);
+			await it.open(sorted.indexOf("c |"));
+			const steps = it.steps.length;
+			expect(runCmAction(it.view, step)).toBe(true);
+			await settled();
+			expect([step, it.steps.slice(steps).filter((tr: any) => tr.docChanged).length]).toEqual([step, 0]);
+			await it.open(sorted.indexOf("a |") + 1);
+			await it.type("XY");
+			expect([step, it.text()]).toEqual([step, sorted.replace("| a |", "| aXY |")]);
+		}
 		// The heading stays, and one column does. At the edge there is nothing to say.
 		for (const step of ["md-table-row-del", "md-table-row-down"]) expect(await from("A |", step)).toMatchObject({ done: false, rows: rows(doc), said: "A table keeps its heading row." });
 		expect(await from("one", "md-table-col-del", { minRow: 0, maxRow: 3, minCol: 0, maxCol: 1 })).toMatchObject({ done: false, rows: rows(doc), said: "A table keeps at least one column." });
@@ -5445,6 +5467,28 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		expect(runCmAction(beside.view, "md-table-row-below")).toBe(false);
 		flush();
 		expect([beside.text(), app.notices.at(-1)!.text]).toEqual([doc, "Put the cursor in a table first."]);
+	});
+
+	test("the right button in a table is for all rows and columns that are marked, where one of them is clicked", async () => {
+		const { tableMenu } = await import("../src/view/editor/tableMenu");
+		const { parseTableRaw } = await import("../src/shared/markdownTables");
+		const table = parseTableRaw("| A | B | C |\n| - | - | - |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |")!;
+		const said = (row: number, col: number, marked: any, readOnly = false) => {
+			const { entries, cells } = tableMenu(table, row, col, marked, readOnly);
+			const all = entries.flatMap((each: any) => (each.children ? [each, ...each.children] : [each])).filter((each: any) => each.label);
+			return { cells, labels: all.map((each: any) => each.label), off: all.filter((each: any) => each.disabled).map((each: any) => each.label) };
+		};
+		const marked = { minRow: 1, maxRow: 2, minCol: 0, maxCol: 1 };
+		const on = said(2, 1, marked);
+		expect([on.cells, on.off]).toEqual([marked, ["Move 2 rows up", "Move 2 columns left"]]);
+		for (const label of ["Move 2 rows down", "Align 2 columns", "Delete 2 rows", "Delete 2 columns", "Clear selected cells", "Copy selection as TSV"]) expect(on.labels).toContain(label);
+		// Beside what is marked it is the one that was clicked.
+		const beside = said(3, 2, marked);
+		expect([beside.cells, beside.off]).toEqual([{ minRow: 3, maxRow: 3, minCol: 2, maxCol: 2 }, ["Move row down", "Move column right"]]);
+		expect(beside.labels).toContain("Delete row");
+		// The heading stays, and one column does.
+		expect(said(0, 0, { minRow: 0, maxRow: 1, minCol: 0, maxCol: 2 }).off).toEqual(["Move 2 rows up", "Move 2 rows down", "Move 3 columns left", "Move 3 columns right", "Delete 2 rows", "Delete 3 columns"]);
+		expect(said(1, 0, null, true).labels).toEqual(["Copy table as TSV", "Copy table as CSV", "Export .csv…"]);
 	});
 
 	test("a row or a column that comes from elsewhere leaves the letters in the cell they are typed in", async () => {

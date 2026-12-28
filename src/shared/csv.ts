@@ -888,24 +888,19 @@ export function csvKeyIsPair(table: Table): boolean {
 /** The first column says that it names a row by itself. */
 const namesByItself = (table: Table) => /(?:^|[ _.-])(?:id|key|code|nr|no|number)\.?$/i.test((table.header[0]?.text ?? "").trim());
 
+/** What a column is called that says for whom, or where, its row holds. */
+const HOLDS_FOR = /^(?:for|scope|areas?|regions?|districts?|zones?|sites?|stations?|locations?|places?|plants?|branch|office|department|laborator(?:y|ies)|labs?|teams?|roles?|users?|clients?|customers?|tenants?|projects?|environment|env|hosts?|servers?|instruments?|devices?|catchments?|basins?|countr(?:y|ies)|languages?|locale)$/i;
+
 /**
- * True where a row is named by the first two columns and a third that is filled in only where those are not enough: a
- * setting for one area beside the general one, which has none. A value that two rows of one name differ in is no name.
- * Nor is a remark, or the number of what came after: those stand beside any row, and in words. Taken for one, it hides
- * the two rows of one name that somebody looks for.
+ * True where a row is named by the first two columns and a third that says where it holds: a setting for one area beside
+ * the general one. What stands in that column does not tell, only what it is called. A value, a remark or the number of
+ * what came after may stand beside one row of two as well, and taken for a name it hides the two that are looked for.
  */
 function csvKeyIsTriple(table: Table): boolean {
-	const pairs = csvDuplicateKeys(table, 0, 1);
-	const third = (row: number) => (table.rows[row]?.[2]?.text ?? "").trim();
-	const count = (entries: readonly { rows: number[] }[]) => entries.reduce((sum, { rows }) => sum + rows.length, 0);
-	if (table.header.length < 4 || !pairs.length || pairs.some(({ rows }) => rows.at(-1)! - rows[0]! !== rows.length - 1)) return false;
-	if (namesByItself(table) || count(csvDuplicateKeys(table, 0)) * 2 < table.rows.length) return false;
-	const special = table.rows.flatMap((_, r) => (third(r) ? [r] : []));
-	if (special.some((r) => /\s/.test(third(r)))) return false;
-	// Each stands beside its general one, and there are several of them.
-	const beside = pairs.filter(({ rows }) => rows.some((r) => !third(r))).flatMap(({ rows }) => rows.filter((r) => third(r)));
-	if (beside.length * 2 < special.length || new Set(beside.map(third)).size < 2) return false;
-	return count(csvDuplicateKeys(table, 0, 2)) * 2 < count(pairs);
+	const called = (table.header[2]?.text ?? "").replace(/(\p{Ll})(?=\p{Lu})/gu, "$1 ").split(/[^\p{L}]+/u);
+	if (table.header.length < 4 || !called.some((word) => HOLDS_FOR.test(word)) || namesByItself(table)) return false;
+	const inSections = csvDuplicateKeys(table, 0).reduce((sum, { rows }) => sum + rows.length, 0) * 2 >= table.rows.length;
+	return inSections && csvDuplicateKeys(table, 0, 1).length > 0;
 }
 
 /**

@@ -100,13 +100,34 @@ const CRITERIA = "(?:acceptance criteria|definition of done|done when)";
 const CRITERIA_LINE = new RegExp(`^\\s*(?:#{1,6}\\s+)?[*_]{0,3}${CRITERIA}[*_]{0,3}\\s*:?\\s*[*_]{0,3}\\s*$`, "i");
 /** What a heading says, or a line that is bold from end to end. */
 const TITLE = /^\s*(?:#{1,6}\s+(.*?)|(?:\*\*|__)((?:(?!\*\*|__).)*)(?:\*\*|__)\s*:?)\s*$/;
+/** When they came, and the which it is: "on 22 December 2026", "since Monday", "no. 2", "part 3". */
+const MONTH = "(?:jan|feb|mar|apr|may|june?|july?|aug|sept?|oct|nov|dec)[a-z]*\\.?";
+const WHEN = new RegExp(`\\b(?:(?:on|of|from|since)\\s+)?(?:the\\s+)?(?:\\d{1,2}(?:st|nd|rd|th|\\.)?\\s+(?:of\\s+)?${MONTH}(?:\\s+\\d{4})?|${MONTH}\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+\\d{4})?|\\d{4}-\\d\\d-\\d\\d|\\d{1,2}[./]\\d{1,2}[./](?:\\d{2,4})?|(?:mon|tues|wednes|thurs|fri|satur|sun)day)`, "gi");
+const WHICH = /(?:\b(?:no|nr|number|part|round|version|release|sprint|phase|v)\.?\s*#?|\b)\d+(?:\.\d+)*\b\.?/gi;
+/** Words that may stand beside "acceptance criteria" in a title that is only that: they say that there are more of them. */
+const MORE = /^(?:new|newly|more|further|additional|additionally|added|extra|also|and|plus|second|third|fourth|other|changed|updated|revised|continued|cont|again|reopened|it|is|the|a|these|this|ac|dod)$/i;
+/** What they are for, or where they come from, in a title that goes on after them. Not that they hold no more. */
+const FOR = /^(?:for|from|by|of|after|since|at|during)(?:\s+|$)(?!.*\b(?:not|never|no|none|without|old|outdated|obsolete|former|superseded|rejected|withdrawn|dropped|cancell?ed|removed|replaced|later|is|are|was|were)\b)/i;
+
 /**
- * One that says more than that: "New on 22 December, and also done when", "Further acceptance criteria", "Acceptance
- * criteria (added on Monday)". Not one that is about them ("Notes on the new acceptance criteria", "Acceptance
- * criteria - open questions") or says that there are none, or none any more.
+ * True for a title that says more than that they are the criteria: "New on 22 December, and also done when", "Further
+ * acceptance criteria", "Acceptance criteria (added on Monday)", "Acceptance criteria no. 2". Every word of it has to be
+ * known. Any other is about them, or says that they hold no longer, and there are too many ways to say that: "Notes on
+ * the acceptance criteria", "Acceptance criteria - open questions", "Acceptance criteria (superseded)".
  */
-const NO_CRITERIA = new RegExp(`\\b(?:not|never|no|none|without|out of scope|old|outdated|obsolete|former|questions?|open points?)\\b|\\b(?:on|about|to|of|for|regarding|concerning)\\s+(?:(?:the|new|more|further|additional|added|changed|other)\\s+)*${CRITERIA}`, "i");
-const MORE_CRITERIA = new RegExp(`^(?:${CRITERIA}\\s*[(,:–—-].*|.*\\bdone when|(?:.*\\b)?(?:new|more|further|additional|added|changed|other)\\s+(?:acceptance criteria|definition of done))\\s*:?$`, "i");
+function titlesCriteria(said: string): boolean {
+	const parts = said.split(new RegExp(`\\b${CRITERIA}\\b`, "i"));
+	if (parts.length < 2) return false;
+	return parts.every((part, i) =>
+		part.replace(WHEN, " ").replace(WHICH, " ").split(/[,;:()[\]/|&–—]|\s-+(?=\s|$)/).every((piece, at, all) => {
+			// Right before them, "for" and "of" make them what something else is about.
+			const free = i > 0 || at < all.length - 1;
+			const words = piece.trim().split(/\s+/);
+			while (words.length && (!/[\p{L}\p{N}]/u.test(words[0]!) || MORE.test(words[0]!.replace(/[^\p{L}\p{N}]/gu, "")))) words.shift();
+			return !words.length || (free && FOR.test(words.join(" ")));
+		}),
+	);
+}
 
 /**
  * What a description lists under "Acceptance criteria", "Definition of done" or "Done when", as a list to tick; nothing where it has no such list. What
@@ -125,7 +146,7 @@ export function acceptanceIn(description: string): string {
 		if (CRITERIA_LINE.test(lines[at]!)) return "";
 		const [, heading, bold] = TITLE.exec(lines[at]!) ?? [];
 		const said = (heading ?? bold ?? "").replace(/[*_]{2,3}/g, "").trim();
-		return MORE_CRITERIA.test(said) && !NO_CRITERIA.test(said) ? said.replace(/\s*:$/, "") : null;
+		return titlesCriteria(said) ? said.replace(/\s*:$/, "") : null;
 	};
 	for (let head = 0; head < lines.length; head++) {
 		const said = headAt(head);

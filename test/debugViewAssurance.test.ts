@@ -3224,7 +3224,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 
 				const oldCanon = stateMod.canonical(oldFile);
 				for (const fn of stateMod.pathChanges.renamed) fn((p) => (p === oldCanon ? newFile : p));
-				await Bun.sleep(10);
+				await until(() => bpCalls.length > 0);
 				expect(bpCalls).toEqual([{ path: oldFile, lines: [] }]);
 
 				// Switch to wsB while oldFile clear is still in flight
@@ -3247,10 +3247,11 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 
 				const old2Canon = stateMod.canonical(oldFile2);
 				for (const fn of stateMod.pathChanges.renamed) fn((p) => (p === old2Canon ? newFile2 : p));
-				await Bun.sleep(10);
+				await until(() => bpCalls.length > 0);
 				// User toggles line 12 on newFile2 while oldFile2 clear is still in flight
 				await debugStoreMod.toggleBreakpoint(newFile2, 12);
 				releaseClear();
+				await until(() => bpCalls.some((c) => c.path === newFile2));
 				await Bun.sleep(20);
 				expect(snapshot(debugStoreMod.debug).breakpoints.filter((b) => b.path === newFile2).map((b) => b.line)).toEqual([6, 12]);
 				expect(bpCalls.filter((c) => c.path === newFile2).map((c) => c.lines)).toEqual([[6, 12]]);
@@ -3259,8 +3260,9 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				await debugStoreMod.toggleBreakpoint(oldFile3, 4);
 				launchOrder.length = 0;
 				const old3Canon = stateMod.canonical(oldFile3);
+				bpCalls.length = 0;
 				for (const fn of stateMod.pathChanges.renamed) fn((p) => (p === old3Canon ? newFile3 : p));
-				await Bun.sleep(10);
+				await until(() => bpCalls.length > 0);
 				const launchPromise = debugStoreMod.launchDebug({
 					path: newFile3,
 					targetKind: "sql",

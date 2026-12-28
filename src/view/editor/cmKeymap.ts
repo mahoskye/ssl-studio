@@ -66,6 +66,7 @@ import { toggleMarks } from "../../shared/markdownMarks";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import {
 	cellsChosen,
+	chosenAfter,
 	createEmptyTable,
 	enterTableRow,
 	focusRangeInTableEdit,
@@ -453,12 +454,12 @@ function chosenCells(view: EditorView) {
 	return besideTheCursor(view.state) ? null : cellsChosen(view.state.doc.toString(), place(from), place(to));
 }
 
-function dispatchTableEdit(view: EditorView, edit: TableEdit | null, prefix: string): boolean {
+function dispatchTableEdit(view: EditorView, edit: TableEdit | null, prefix: string, chosen?: { from: number; to: number }): boolean {
 	if (!edit) return false;
 	const from = view.state.doc.line(edit.startLine + 1).from;
 	const to = view.state.doc.line(edit.endLine + 1).to;
 	if (view.state.sliceDoc(from, to) === edit.text) return true;
-	const rel = focusRangeInTableEdit(edit, prefix);
+	const rel = chosen ?? focusRangeInTableEdit(edit, prefix);
 	view.dispatch({
 		changes: { from, to, insert: edit.text },
 		selection: EditorSelection.range(from + rel.from, from + rel.to),
@@ -524,7 +525,7 @@ export function runTableAction(view: EditorView, action: string): boolean {
 	if (action === "md-table-insert") return cmInsertTable(view);
 	const at = chosenCells(view);
 	const edit = at && tableStepOn(action, at.table, at.cells);
-	return edit ? dispatchTableEdit(view, edit, at.table.prefix) : false;
+	return edit ? dispatchTableEdit(view, edit, at.table.prefix, chosenAfter(action, edit, at.cells, at.table.prefix)) : false;
 }
 
 /** `Shift+Enter` inside a Markdown table inserts a clean `<br>` line break inside the cell. */

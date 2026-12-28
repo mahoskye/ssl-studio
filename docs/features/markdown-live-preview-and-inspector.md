@@ -312,7 +312,8 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-27` | A property is asked | `REQ-11` | A save, a close or a change of tab takes a property still being typed, to its own document. |
 | `2026-12-27` | End and Home | Stopped in the link | They go past marks that are not drawn, and so does a click beside a line (`REQ-01`). |
 | `2026-12-27` | Rows and columns | Mouse only | 15 commands “Table: …” insert, move, delete, align and sort, in the text too (`REQ-03`). |
-| `2026-12-27` | Marked rows | One was meant | A table command is for all marked rows or columns; moved, they stay marked (`REQ-03`). |
+| `2026-12-27` | Marked rows | One was meant | Commands and the menu of a table are for all that is marked; moved, it stays so (`REQ-03`). |
+| `2026-12-27` | Uneven table | Not found as one | Lines set in by up to three blanks more or less are of one table (`REQ-03`). |
 | `2026-12-27` | Shown for reading | Nothing, no word | A command that would change a document in Read, or a CSV file, says why not (`REQ-03`). |
 
 ---

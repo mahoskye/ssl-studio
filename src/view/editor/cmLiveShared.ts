@@ -129,7 +129,7 @@ export type TableWidgetHost = HTMLDivElement & BoxOwner & {
 	/** Pastes onto them, from the first one on. */
 	__livePaste?: () => boolean;
 	/** Does what a command for tables does, at the open cell or the marked ones. False when that changed nothing. */
-	__liveTable?: (step: string) => boolean;
+	__liveTable?: (step: string, on?: TableCellRange) => boolean;
 };
 
 /** What of the state decides whether a table or a callout is drawn, beside the document, the selection and the search. */

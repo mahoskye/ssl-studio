@@ -1940,7 +1940,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					// Run an active search and confirm hits are populated.
 					searchMod.searchFor("BenchUnit");
 					flush();
-					await Bun.sleep(60);
+					for (const end = Date.now() + 5000; !searchMod.stepSearchResult(1) && Date.now() < end; ) await Bun.sleep(5);
 					expect(searchMod.stepSearchResult(1)).toBe(true);
 
 					// Simulate Save Workspace As… transitioning workspace.id from rootA -> savedFile (same live folders!).

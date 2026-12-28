@@ -617,9 +617,10 @@ describe("Store & Streaming Ratchets (B2, B3, Q1, Q4, Q5, REQ-04/05/13/18)", () 
 					push("session.retry.scheduled", { attempt: 2, error: "" });
 					then();
 				});
-				return new Promise<AgentReply>((res) => setTimeout(() => res({ sessionID: "s-away", text: error ? "" : "There.", outcome: error ? "failed" : "succeeded", error }), 15));
+				return new Promise<AgentReply>((res) => setTimeout(async () => (await until(over), res({ sessionID: "s-away", text: error ? "" : "There.", outcome: error ? "failed" : "succeeded", error })), 15));
 			};
 		};
+		let over = () => true;
 		turn(() => {}, away);
 		await ask("Which stations lack a datum?", { keep: true });
 		// It stands there while the next try is under way too, and is gone when the turn is over.
@@ -640,6 +641,7 @@ describe("Store & Streaming Ratchets (B2, B3, Q1, Q4, Q5, REQ-04/05/13/18)", () 
 		const wait = patience.reached;
 		patience.reached = 2;
 		let later = "not looked";
+		over = () => later !== "not looked";
 		turn(() => (push("session.step.started"), setTimeout(() => (flush(), (later = snapshot(agent).trouble)), 10)));
 		await ask("Which stations lack a datum?", { keep: true });
 		patience.reached = wait;

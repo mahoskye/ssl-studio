@@ -419,6 +419,11 @@ const MULTI_WS: Workspace = {
 	],
 };
 
+/** Waits for what the view does with an answer. How long that takes is the machine's affair, and no test's. */
+const until = async (holds: () => boolean) => {
+	for (const end = Date.now() + 5000; !holds() && Date.now() < end; flush()) await new Promise((r) => setTimeout(r, 5));
+};
+
 describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][DEF-7][REQ-02][REQ-06][REQ-11][REQ-12][REQ-13][REQ-16][STATE-01][STATE-02][STATE-06][STATE-07]", () => {
 	test("[DEF-4][DEF-7][REQ-02][REQ-11][REQ-12][REQ-13][REQ-16][STATE-01][STATE-02] real createRoot mounts of all 6 Settings/StyleProfile/Customizations components + App sync effects emit zero TDZ errors and zero [STRICT_READ_UNTRACKED] warnings", async () => {
 		const rpcCalls: { method: string; args: unknown[] }[] = [];
@@ -681,7 +686,7 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 
 					try {
 						flush();
-						await new Promise((r) => setTimeout(r, 25));
+						await until(() => !ctx.ctrl.loading() && ctx.ctrl.filePath() === "/ws/bench.ssl-workspace");
 						expect(ctx.ctrl.loading()).toBe(false);
 						expect(ctx.ctrl.filePath()).toBe("/ws/bench.ssl-workspace");
 						expect(ctx.ctrl.draft()).toBe(wsText);
@@ -690,7 +695,7 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 						// 1. Clean scope switch: Workspace -> User -> Workspace must NEVER strand loading()=true!
 						ctx.setScope("user");
 						flush();
-						await new Promise((r) => setTimeout(r, 25));
+						await until(() => !ctx.ctrl.loading() && ctx.ctrl.filePath() === "/cfg/settings.json");
 						expect(ctx.ctrl.loading()).toBe(false);
 						expect(ctx.ctrl.filePath()).toBe("/cfg/settings.json");
 						expect(ctx.ctrl.draft()).toBe(userText);
@@ -703,7 +708,7 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 
 						ctx.setScope("workspace");
 						flush();
-						await new Promise((r) => setTimeout(r, 25));
+						await until(() => !ctx.ctrl.loading() && ctx.ctrl.filePath() === "/ws/bench.ssl-workspace");
 						expect(ctx.ctrl.loading()).toBe(false);
 						expect(ctx.ctrl.filePath()).toBe("/ws/bench.ssl-workspace");
 						expect(ctx.ctrl.draft()).toBe(wsText);
@@ -714,7 +719,7 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 						pauseNext = true;
 						ctx.setScope("user");
 						flush();
-						await new Promise((r) => setTimeout(r, 15));
+						await until(() => Boolean(holdNextReload));
 						expect(ctx.ctrl.loading()).toBe(true);
 						userText = '{\n  "minimap": true,\n  "fontSize": 24\n}\n';
 						setState((s) => {
@@ -723,7 +728,7 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 						flush();
 						holdNextReload?.();
 						holdNextReload = null;
-						await new Promise((r) => setTimeout(r, 40));
+						await until(() => !ctx.ctrl.loading() && ctx.ctrl.draft() === userText);
 						expect(ctx.ctrl.loading()).toBe(false);
 						expect(ctx.ctrl.draft()).toBe(userText);
 						expect(ctx.ctrl.externalChanged()).toBe(false);
@@ -736,7 +741,7 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 							s.settings.fontSize = 30;
 						});
 						flush();
-						await new Promise((r) => setTimeout(r, 30));
+						await until(() => ctx.ctrl.externalChanged());
 						expect(ctx.ctrl.loading()).toBe(false);
 						expect(ctx.ctrl.draft()).toBe('{\n  "minimap": true,\n  "fontSize": 27\n}\n');
 						expect(ctx.ctrl.externalChanged()).toBe(true);
@@ -744,7 +749,7 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 						// 5. N-5: Calling revertDraft() while externalChanged() is true reloads the LATEST on-disk text (fontSize: 30) instead of stale originalText!
 						ctx.ctrl.revertDraft();
 						flush();
-						await new Promise((r) => setTimeout(r, 30));
+						await until(() => !ctx.ctrl.loading() && !ctx.ctrl.dirty());
 						expect(ctx.ctrl.loading()).toBe(false);
 						expect(ctx.ctrl.draft()).toBe('{\n  "minimap": true,\n  "fontSize": 30\n}\n');
 						expect(ctx.ctrl.originalText()).toBe('{\n  "minimap": true,\n  "fontSize": 30\n}\n');

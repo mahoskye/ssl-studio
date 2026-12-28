@@ -18,7 +18,7 @@ import {
 import { toggleMarks } from "../../shared/markdownMarks";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import { closingMarksBelow, markdownEnters } from "../../shared/markdownEnter";
-import { cellsChosen, focusRangeInTableEdit, TABLE_STEPS, tableStepOn } from "../../shared/markdownTables";
+import { cellsChosen, chosenAfter, TABLE_STEPS, tableStepOn } from "../../shared/markdownTables";
 import { canonical, isPathReadOnly, notify } from "../state";
 import { sayNoStep } from "./liveBridge";
 import { monaco, onTyped } from "./monaco";
@@ -155,7 +155,7 @@ function tableStep(editor: monaco.editor.IStandaloneCodeEditor, model: monaco.ed
 	const text = edit.lines.join(model.getEOL());
 	// Lined up already: a change that nobody sees would be one that Undo takes back in vain.
 	if (model.getValueInRange(over) === text) return editor.focus(), true;
-	const chosen = focusRangeInTableEdit(edit, at.table.prefix);
+	const chosen = chosenAfter(id, edit, at.cells, at.table.prefix);
 	const placeOf = (offset: number) => {
 		const above = edit.text.slice(0, offset).split("\n");
 		return [first + above.length - 1, above.at(-1)!.length + 1] as const;

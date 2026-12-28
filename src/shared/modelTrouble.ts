@@ -2,7 +2,7 @@
 // two, and each wraps the words of the next: "litellm.InternalServerError: InternalServerError: Hosted_vllmException -
 // Cannot connect to host …". What the server itself has said is kept in Output.
 
-const NOT_REACHED = /cannot connect|can't connect|unable to connect|could not connect|failed to connect|connection (?:refused|error|reset|aborted|timed out)|\b(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)\b|fetch failed|getaddrinfo|socket hang up/i;
+const NOT_REACHED = /cannot connect|can't connect|unable to connect|could not connect|failed to connect|connection (?:refused|error|reset|aborted)|\b(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)\b|fetch failed|getaddrinfo|socket hang up/i;
 
 /** What could not be reached is not the model there, or it was and something else was in the way. */
 const ANOTHER_CAUSE = /certificate|\bCERT_|\bMCP\b|\btools?\b/i;

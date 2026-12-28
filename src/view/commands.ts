@@ -3282,15 +3282,19 @@ export async function gitCheckoutAtForRepo(explicitRepoRoot?: string, place?: Gi
 	mentionDone(res.ok, res.message);
 }
 
-/** Makes a branch where the folder stands, or at another place, for a name that is typed. What is not committed comes along, as with git itself. */
-/** Makes a branch and switches to it. True when it is there. */
-export async function gitCreateBranchForRepo(explicitRepoRoot?: string, from?: GitPlace): Promise<boolean> {
+/**
+ * Makes a branch where the folder stands, or at another place, for a name that is typed, and switches to it. What is not
+ * committed comes along, as with git itself. True when it is there.
+ */
+export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: GitPlace): Promise<boolean> {
 	const { gitWorkspaceIdentity } = await import("./git");
 	const startId = gitWorkspaceIdentity();
 	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
 	const target = await resolveGitCommandRepo("Create Branch", explicitRepoRoot, false);
 	if (!target || isStale()) return false;
-	// Where the folder stands, a new branch takes along what is on none.
+	// Where the folder stands, a new branch takes along what is on none, and no file changes.
+	const from = at && at.ref !== (await backend.gitHeadSha(target.root).catch(() => null)) ? at : undefined;
+	if (isStale()) return false;
 	if (from && (!(await leavesCommitsAlone(target.root)) || isStale())) return false;
 	const typed = await ask(from ? `Name of the new branch, from ${from.name}` : "Name of the new branch", ticketAtHand() && !from ? `${ticketAtHand()}-` : "");
 	if (!typed?.trim() || isStale()) return false;

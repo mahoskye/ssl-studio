@@ -260,6 +260,14 @@ describe("Round 5B: csvFormat case deduplication and manifest/schema statuses", 
 		expect(said("ID,Name,Superseded by,Status\nW-1,a,,Open\nW-2,b,,Open\nW-3,c,,Open\nW-4,d,,Open\nW-4,d,W-9,Open\nW-5,e,,Open\n")).toEqual(["W-4"]);
 		expect(said("Ticket,Name,After,Status\nW-1,a,,Open\nW-2,b,,Open\nW-2,b,W-7,Open\nW-3,c,,Open\nW-4,d,,Open\nW-4,d,W-9,Open\nW-5,e,,Open\nW-6,f,,Open\nW-7,g,,Open\n")).toEqual(["W-2", "W-4"]);
 		expect(said("ID,Name,After,Status\nW-1,a,,Open\nW-1,a,W-7,Open\nW-2,b,,Open\nW-2,b,W-9,Open\n")).toEqual(["W-1", "W-2"]);
+		// One word or a number is no better, and with what beside it a row has none.
+		for (const [name, one, other] of [["State", "corrected", "estimated"], ["ReplacedBy", "W-7", "W-9"]])
+			expect([name, said(`Section,Name,${name},SetTo\nDIP,JUMP,,1\nDIP,JUMP,${one},2\nDIP,WARN,,1\nDIP,LOW,,1\nDIP,HIGH,,1\nGAP,DAYS,,1\nGAP,HOURS,,1\nGAP,HOURS,${other},2\nGAP,LEAST,,1\n`)]).toEqual([name, ["DIP, JUMP", "GAP, HOURS"]]);
+		// Beside a column that names a row by itself, or names that mostly come once, an area is one more fact about the row.
+		expect(said("ID,Name,Area,Status\nW-1,a,,Open\nW-1,a,OST,Open\nW-2,b,,Open\nW-2,b,VAN,Open\n")).toEqual(["W-1", "W-2"]);
+		expect(said("Gauge,Kind,Area,Level\nFord,float,OST,1\nMill,float,OST,2\nMill,float,VAN,3\nWeir,radar,VAN,4\nLock,radar,KEL,5\nBridge,float,KEL,6\n")).toEqual(["Mill"]);
+		// What the column is called says where the row holds, however that is written, and wherever the general one stands.
+		for (const name of ["Area", "SiteCode", "for_region", "Valid for", "LAB"]) expect([name, said(`Section,Name,${name},SetTo\nDIP,JUMP,OST,2\nDIP,WARN,VAN north,1\nDIP,JUMP,,1\nDIP,WARN,,1\nDIP,WARN,VAN north,3\n`)]).toEqual([name, ["DIP, WARN, VAN north"]]);
 		const days = (...remarks: string[]) => said(`Well,Date,Remark,Level\n${["G-1", "G-2", "G-3"].flatMap((well, n) => ["01", "02", "03", "04"].map((day) => `${well},2026-01-${day},,3.4\n${day === "02" && remarks[n] ? `${well},2026-01-02,${remarks[n]},3.5\n` : ""}`)).join("")}`);
 		expect([days("", "read again"), days("again", "again"), days("read again", "after rain")]).toEqual([["G-2, 2026-01-02"], ["G-1, 2026-01-02", "G-2, 2026-01-02"], ["G-1, 2026-01-02", "G-2, 2026-01-02"]]);
 	});

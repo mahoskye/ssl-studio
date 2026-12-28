@@ -38,6 +38,7 @@ beforeEach(() => {
 	first.answers = (method, args) => {
 		calls.push({ method, args });
 		if (method === "gitBranches") return branches;
+		if (method === "gitHeadSha") return "b".repeat(40);
 		if (method === "docs") return [];
 		if (method === "gitCheckout") return { ok: true, message: `Switched to ${args[0]}` };
 		return undefined;
@@ -115,6 +116,11 @@ describe("branches", () => {
 		expect(called("gitCreateBranch")).toEqual([]);
 		await gitCreateBranchForRepo("/ws");
 		expect(called("gitCreateBranch").length).toBe(1);
+		// Chosen in the graph, the commit one stands on is here as well: one question, which is for the name.
+		calls.length = 0;
+		asked.length = 0;
+		await gitCreateBranchForRepo("/ws", { ref: "b".repeat(40), name: "bbbbbbb" });
+		expect([asked, called("gitCreateBranch").map(([name, , ref]) => [name, ref])]).toEqual([[], [["kept", undefined]]]);
 	});
 
 	test("[REQ-09] the latest stash is popped with one command, and only a repository that has one is meant", async () => {

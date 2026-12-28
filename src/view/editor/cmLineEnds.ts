@@ -5,6 +5,7 @@
 import { cursorLineBoundaryBackward, cursorLineBoundaryForward, cursorLineBoundaryLeft, cursorLineBoundaryRight } from "@codemirror/commands";
 import { EditorSelection, type Extension, type SelectionRange } from "@codemirror/state";
 import { Direction, EditorView, type Command, type KeyBinding } from "@codemirror/view";
+import { isStill } from "./cmDoubleClick";
 
 type Seen = Pick<EditorView, "state" | "moveToLineBoundary" | "lineBlockAt">;
 
@@ -87,22 +88,28 @@ export function overHiddenMarks(binding: KeyBinding): KeyBinding {
 export const clickBesideGoesToTheEnd = (): Extension =>
 	EditorView.mouseSelectionStyle.of((view, press) => {
 		if (press.button !== 0 || press.detail !== 1 || press.altKey || press.ctrlKey || press.metaKey) return null;
+		// Where the words of a line ended when the pointer first was beside them: with the cursor there its marks are
+		// drawn, and under a pointer that moves on by a pixel is a part of them.
+		const seen = new Map<number, { right: number; top: number }>();
 		const placeOf = ({ clientX: x, clientY: y }: MouseEvent) => {
 			const { pos, assoc } = view.posAndSideAtCoords({ x, y }, false);
-			const end = endFrom(view, pos);
-			const seen = end === null ? null : view.coordsAtPos(pos, -1);
-			return end !== null && seen && x > seen.right ? { pos: end, assoc: -1 as const } : { pos, assoc };
+			const line = view.state.doc.lineAt(pos);
+			const words = seen.get(line.from) ?? (endFrom(view, pos) === null ? null : view.coordsAtPos(pos, -1));
+			if (!words || x <= words.right || y < words.top) return { pos, assoc };
+			seen.set(line.from, words);
+			return { pos: line.to, assoc: -1 as const };
 		};
 		let start = placeOf(press);
 		let before = view.state.selection;
 		return {
 			update({ docChanged, changes }) {
 				if (!docChanged) return;
+				seen.clear();
 				start = { ...start, pos: changes.mapPos(start.pos) };
 				before = before.map(changes);
 			},
 			get(event, extend) {
-				const { pos, assoc } = placeOf(event);
+				const { pos, assoc } = isStill(event, press) ? start : placeOf(event);
 				if (extend) return before.replaceRange(before.main.extend(pos, pos, assoc));
 				return EditorSelection.create([start.pos === pos ? EditorSelection.cursor(pos, assoc) : EditorSelection.range(start.pos, pos, undefined, undefined, assoc)]);
 			},

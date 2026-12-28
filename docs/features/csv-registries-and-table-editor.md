@@ -173,7 +173,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-27 | An empty file | A pasted table becomes the file, or its columns are named; one undo takes it back (`REQ-07`). |
 | 2026-12-27 | Blanks in a cell | Several keep their width; at the ends of a value each is a dot (`REQ-03`). |
 | 2026-12-27 | Tab while typing | It chooses the next cell, and typing replaces what that holds, as in Excel (`REQ-04`). |
-| 2026-12-27 | Setting of an area | An area in the third column, empty for the general one, is part of the key (`REQ-14`). |
+| 2026-12-27 | Setting of an area | A third column called Area, Site or the like is part of the key; a remark is not (`REQ-14`). |
 | 2026-12-27 | Old tickets | One older than the oldest in the project, or a word without a number, is not (`REQ-14`). |
 
 ---

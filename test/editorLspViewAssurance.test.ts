@@ -2088,7 +2088,7 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 			const { monaco } = await import("../src/view/editor/monaco");
 			const { createModel } = monaco.editor;
 			const page = new EventTarget();
-			const paste = async (text: string, copied: string | null, options: Options & { language?: string; lineOf?: string } = {}) => {
+			const paste = async (text: string, copied: string | null, options: Options & { language?: string; lineOf?: string; twice?: boolean } = {}) => {
 				const [a, b = a] = [...text.matchAll(/¦/g)].map((mark, i) => {
 					const above = text.slice(0, mark.index).replaceAll("¦", "").split("\n");
 					return i < 2 ? { line: above.length, column: above.at(-1)!.length + 1 } : null!;
@@ -2106,11 +2106,11 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 					getContainerDomNode: () => ({ ownerDocument: page }),
 					hasTextFocus: () => true,
 					getOption: () => options.locked ?? false,
-					getSelections: () => [held ? new FakeSelection(2, 2, 2, 2) : new FakeSelection(a!.line, a!.column, b!.line, b!.column)],
+					getSelections: () => [held ? new FakeSelection(2, 2, 2, 2) : new FakeSelection(a!.line, a!.column, b!.line, b!.column), ...(options.twice && !held ? [new FakeSelection(1, 1, 1, 1)] : [])],
 					getPosition: () => ({ lineNumber: 1, column: 1 }),
 					pushUndoStop() {},
 					revealPositionInCenterIfOutsideViewport() {},
-					trigger: (_: string, how: string, { text: put }: any) => void (plain = `${how} ${put}`),
+					trigger: (_: string, how: string, { text: put, pasteOnNewLine }: any) => void (plain = `${how}${pasteOnNewLine ? " above" : ""} ${put}`),
 					executeEdits: (_: string, [{ range, text: put }]: any[]) => {
 						const now = model.getLinesContent();
 						model.setValue([...now.slice(0, range.startLineNumber - 1), now[range.startLineNumber - 1].slice(0, range.startColumn - 1) + put + now[range.endLineNumber - 1].slice(range.endColumn - 1), ...now.slice(range.endLineNumber)].join("\n"));
@@ -2140,6 +2140,8 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 				expect(await paste(":IF a;\n¦\t\n:ENDIF;", "y := 1;")).toBe(":IF a;\n\ty := 1;\n:ENDIF;");
 				// Whole lines in front of code leave that code in its place.
 				expect(await paste("\tx := 1;\n\t¦z := 1;", "a := 1;\r\nb := 1;\r\n")).toBe("\tx := 1;\n\ta := 1;\n\tb := 1;\n\tz := 1;");
+				// Over whole lines, up to the beginning of the next one or into its blanks: that one keeps its own.
+				for (const end of ["¦\t", "\t¦"]) expect(await paste(`:IF a;\n\t¦x := 1;\n${end}z := 1;`, "a := 1;\n")).toBe(":IF a;\n\ta := 1;\n\tz := 1;");
 				// The end of a block goes to its beginning, wherever the cursor stands.
 				expect(await paste(":IF a;\n\tx := 1;\n\t¦", ":ELSE;\n\ty := 1;")).toBe(":IF a;\n\tx := 1;\n:ELSE;\n\ty := 1;");
 				expect(await paste("  :IF a;\n¦", "\ty := 1;\n\t\tz := 1;", { spaces: 2 })).toBe("  :IF a;\n    y := 1;\n      z := 1;");
@@ -2148,6 +2150,9 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 				// What a string says stays: only the code around it moves. SQL that was laid out with the code moves with it.
 				const letter = 'sText := "Dear reader,\nthe gauge at the ford\n   \n  Level: 3 cm";';
 				expect(await paste(":IF a;\n\t:IF b;\n\t\t¦", `${letter}\nx := 1;`)).toBe(`:IF a;\n\t:IF b;\n\t\t${letter}\n\t\tx := 1;`);
+				// It stays too where it is set in like code, by a blank or by tabs: only SQL is laid out with the code.
+				for (const said of ['sText := "Level of the well\n\t\tis high";', 'sText := "Level\n is high";', 'sText := "Select a well\n\t\tfrom the list";']) expect(await paste(":IF a;\n\t:IF b;\n\t\t¦", said)).toBe(`:IF a;\n\t:IF b;\n\t\t${said}`);
+				expect(await paste(":IF a;\n\t:IF b;\n\t\t¦", 'sSql := "select LEVEL\n\t\tfrom LEVELS";')).toBe(':IF a;\n\t:IF b;\n\t\tsSql := "select LEVEL\n\t\t\tfrom LEVELS";');
 				expect(await paste(":IF a;\n\t¦", 'sSql := "\n\t\t\tSELECT A\n\n\t\t\t\tFROM B\n\t\t";\n\t\tx := 1;')).toBe(':IF a;\n\tsSql := "\n\t\tSELECT A\n\n\t\t\tFROM B\n\t";\n\tx := 1;');
 				expect(await paste(":IF a;\n\t¦", "\u00a0x := 1;\n\u00a0y := 1;")).toBe(":IF a;\n\t\u00a0x := 1;\n\t\u00a0y := 1;");
 				// Into a string it goes by its lines: SQL has no ";" at their ends.
@@ -2163,6 +2168,8 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 				// A line that was copied with nothing chosen goes above the one with the cursor, as with Ctrl+V, and tears none.
 				expect(await paste(":IF a;\n\tnTwo := ¦1;", "nOne := 1;\r\n", { lineOf: ":IF b;\nnOne := 1;" })).toBe(":IF a;\n\tnOne := 1;\n\tnTwo := 1;");
 				expect(await paste("nTwo := ¦1;", "nOne := 1;\n", { lineOf: "x := 1;\ny := 1;" })).toBe("paste nOne := 1;\n");
+				// With several cursors the plain paste does it, which puts such a line above each.
+				expect(await paste("nTwo := ¦1;", "nOne := 1;\n", { lineOf: ":IF b;\nnOne := 1;", twice: true })).toBe("paste above nOne := 1;\n");
 				// Behind text it goes in as it is, and in a file that is locked not at all.
 				expect(await paste("x := ¦", block)).toBe(`paste ${block}`);
 				expect(await paste("\t¦", block, { locked: true })).toBe("\t");

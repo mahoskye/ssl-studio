@@ -90,7 +90,7 @@ describe("the ends of a line whose marks are not drawn", () => {
 	test("[REQ-01] a click to the right of a line's words puts the cursor behind the marks that end it, and one into the words does not", () => {
 		const styleOf = (clickBesideGoesToTheEnd() as any).value as (view: any, press: any) => any;
 		/** Presses so far to the right in the first line, drags to each of `to`, and gives what is marked at the end. */
-		const click = (drawn: string, x: number, { to = [] as number[], ...more } = {} as Record<string, any>) => {
+		const click = (drawn: string, x: number, { to = [] as number[], shown = "", ...more } = {} as Record<string, any>) => {
 			const { view, doc } = laidOut(drawn);
 			const last = view.state.doc.line(1).to;
 			// The editor's own: the first place that is seen nearest to there.
@@ -99,7 +99,11 @@ describe("the ends of a line whose marks are not drawn", () => {
 			const press: Record<string, any> = { button: 0, detail: 1, clientX: x, clientY: 25, ...more };
 			const style = styleOf(view, press);
 			if (!style) return null;
-			const { from, to: end } = [x, ...to].map((clientX) => style.get({ ...press, clientX }, Boolean(press.shiftKey), false)).at(-1).main;
+			const { from, to: end } = [x, ...to].map((clientX, i) => {
+				// With the cursor in the line its marks are drawn, and the pointer is over another place of it.
+				if (i === 1 && shown) Object.assign(view, { ...laidOut(shown).view, posAndSideAtCoords: view.posAndSideAtCoords });
+				return style.get({ ...press, clientX }, Boolean(press.shiftKey), false);
+			}).at(-1).main;
 			return from === end ? `${doc.slice(0, from)}¦${doc.slice(from)}` : `${doc.slice(0, from)}¦${doc.slice(from, end)}¦${doc.slice(end)}`;
 		};
 		expect(click("see ‹[›plan‹](p.md)›\nend", 300)).toBe("see [plan](p.md)¦\nend");
@@ -114,6 +118,9 @@ describe("the ends of a line whose marks are not drawn", () => {
 		expect(click("¦see ‹[›plan‹](p.md)›", 300, { shiftKey: true })).toBe("¦see [plan](p.md)¦");
 		expect(click("see ‹[›plan‹](p.md)›", 300, { to: [60, 20] })).toBe("se¦e [plan](p.md)¦");
 		expect(click("see ‹[›plan‹](p.md)›", 20, { to: [60, 300] })).toBe("se¦e [plan](p.md)¦");
+		// The hand is not quite still, and may go on along the line: the marks that are drawn now are no part of what it marks.
+		for (const [x, to] of [[85, [86]], [85, [84, 87]], [83, [80]], [150, [149]], [150, [156, 120]]] as const) expect([x, to, click("see ‹[›plan‹](p.md)›", x, { to: [...to], shown: "see [plan](p.md)" })]).toEqual([x, to, "see [plan](p.md)¦"]);
+		expect(click("see ‹[›plan‹](p.md)›", 150, { to: [140, 40], shown: "see [plan](p.md)" })).toBe("see ¦[plan](p.md)¦");
 		// With Alt it is another cursor, and with the second press of a double click a word: both stay the editor's.
 		expect([click("see ‹[›plan‹](p.md)›", 300, { altKey: true }), click("see ‹[›plan‹](p.md)›", 300, { detail: 2 }), click("see ‹[›plan‹](p.md)›", 300, { button: 2 })]).toEqual([null, null, null]);
 	});

@@ -1137,6 +1137,17 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		expect(rows("md-table-row-del", "| ---", "\nafter")).toBe("|A|B| |---|---|");
 		expect(rows("md-table-row-below", "| one", "\nafter")).toBe("|A|B| |---|---| |one|1| |two|2| |||");
 		expect(rows("md-table-align-center", "ne |", " |\n| two")).toBe("|A|B| |:---:|:---:| |one|1| |two|2|");
+		// Moved once they are chosen still, and a second step moves them on together.
+		const three = doc.replace("| two | 2 |", "| two | 2 |\n| six | 3 |\n| ten | 4 |");
+		const view = headless(EditorState.create({ doc: three, selection: { anchor: three.indexOf("| one"), head: three.indexOf("| six") }, extensions: [markdown({ base: markdownLanguage })] }));
+		for (const words of ["one | 1 |\n| two | 2 |", "one | 1 |\n| two | 2 |"]) {
+			const { from, to } = view.state.selection.main;
+			const now = inSource(text(view), [[from, to]], "\r\n", "", "md-table-row-down");
+			expect(runTableAction(view, "md-table-row-down")).toBe(true);
+			const { main } = view.state.selection;
+			expect([text(view).slice(main.from, main.to), now.text, now.all]).toEqual([words, text(view), [[main.from, main.to]]]);
+		}
+		expect(text(view)).toBe(three.replace("| one | 1 |\n| two | 2 |\n| six | 3 |\n| ten | 4 |", "| six | 3 |\n| ten | 4 |\n| one | 1 |\n| two | 2 |"));
 		// Nothing is written where nothing changes, so that Undo does not take back what nobody saw.
 		const lined = "| A   | B   |\n| --- | --- |\n| one | 1   |";
 		for (const [step, changes] of [["md-table-format", 0], ["md-table-align-left", 1], ["md-table-row-below", 1]] as const) {

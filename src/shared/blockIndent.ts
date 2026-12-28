@@ -279,10 +279,15 @@ function lostWidth(lines: readonly string[], filled: readonly number[], tabSize:
 	return Math.max(0, width(next) - (roles(end).in || (out && roles(end).begins) ? tabSize : 0) + (out ? tabSize : 0));
 }
 
+/** The words that lines of SQL begin with. In small letters "select" or "from" is English as well, so both ends of it have to be there. */
+const SQL_IN_CAPITALS = /(?:^|["'[])\s*\(*(?:SELECT|INSERT|UPDATE|DELETE|MERGE|FROM|WHERE|(?:(?:INNER|LEFT|RIGHT|FULL|CROSS) )?(?:OUTER )?JOIN|(?:ORDER|GROUP) BY|HAVING|UNION|AND|OR)\b/m;
+const SQL_BEGINS = /(?:^|["'[])\s*(?:select|insert into|update|delete from|merge)\b/m;
+const SQL_GOES_ON = /^\s*(?:from|set|values|where|(?:order|group) by|(?:(?:inner|left|right|full|cross) )?(?:outer )?join|using)\b/m;
+
 /**
- * The lines of a string that runs over several which a move leaves alone: their blanks are part of what it says. Set in
- * from the line it begins on, as SQL is, it was laid out with the code and moves with it. `from` is how far in line
- * `first` stood; `within` says of a line that it begins inside a string.
+ * The lines of a string that runs over several which a move leaves alone: their blanks are part of what it says. Only
+ * SQL that is set in from the line it begins on was laid out with the code, and moves with it. `from` is how far in
+ * line `first` stood; `within` says of a line that it begins inside a string.
  */
 function saidAsItIs(lines: readonly string[], within: (line: number) => boolean, first: number, from: number, tabSize: number): boolean[] {
 	const stays = lines.map((line, i) => !line.trim() && within(i));
@@ -292,7 +297,9 @@ function saidAsItIs(lines: readonly string[], within: (line: number) => boolean,
 		while (end + 1 < lines.length && within(end + 1)) end++;
 		const begins = i - 1 === first ? from : widthOf(indentOf(lines[i - 1]!), tabSize);
 		// The quote that ends it may stand level with that line.
-		const laidOut = lines.slice(i, end + 1).every((line, n, all) => !line.trim() || (n === all.length - 1 && /^\s*["'\]]/.test(line)) || widthOf(indentOf(line), tabSize) > begins);
+		const said = lines.slice(i - 1, end + 1).join("\n");
+		const sql = SQL_IN_CAPITALS.test(said) || (SQL_BEGINS.test(said) && SQL_GOES_ON.test(said));
+		const laidOut = sql && lines.slice(i, end + 1).every((line, n, all) => !line.trim() || (n === all.length - 1 && /^\s*["'\]]/.test(line)) || widthOf(indentOf(line), tabSize) > begins);
 		if (!laidOut) stays.fill(true, i, end + 1);
 	}
 	return stays;

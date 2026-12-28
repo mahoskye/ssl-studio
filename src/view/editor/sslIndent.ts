@@ -190,11 +190,12 @@ export function pasteIndented(editor: monaco.editor.IStandaloneCodeEditor, copie
 	const model = editor.getModel();
 	const [selection, ...others] = editor.getSelections() ?? [];
 	if (!model || !selection || isEditorOrModelReadOnly(editor, model)) return;
-	const above = selection.isEmpty() && lineCopied !== null && unbroken(copied) === lineCopied;
+	const wholeLine = lineCopied !== null && unbroken(copied) === lineCopied;
+	const above = selection.isEmpty() && wholeLine;
 	const { startLineNumber: line, endLineNumber } = selection;
 	const [startColumn, endColumn] = above ? [1, 1] : [selection.startColumn, selection.endColumn];
 	const before = model.getLineContent(line).slice(0, startColumn - 1);
-	const asItIs = () => editor.trigger("keyboard", "paste", { text: copied, pasteOnNewLine: false });
+	const asItIs = () => editor.trigger("keyboard", "paste", { text: copied, pasteOnNewLine: wholeLine });
 	if (others.length || before.trim()) return asItIs();
 	const { insertSpaces, indentSize, tabSize } = model.getOptions();
 	const level = insertSpaces ? " ".repeat(indentSize ?? tabSize) : "\t";
@@ -228,8 +229,9 @@ export function pasteIndented(editor: monaco.editor.IStandaloneCodeEditor, copie
 	const there = placed ?? (textAt(line).trim() ? indentOf(textAt(line)) : indentWithin(line, textAt, (n) => codeAt(model, n), level));
 	const moved = blockAt(copied, there, { insertSpaces, tabSize: indentSize ?? tabSize }, isSsl ? (i) => roles[i]! : undefined, (i) => within[i] ?? false);
 	if (moved === null) return asItIs();
-	// Whole lines pasted in front of code: that code keeps the place it has.
-	const text = moved + (moved.endsWith("\n") && rest.trim() ? before : "");
+	// Whole lines pasted in front of code: that code keeps the place it has. On a line further down it has its own.
+	const left = endLineNumber > line ? textAt(endLineNumber).slice(0, endColumn - 1) : before;
+	const text = moved + (moved.endsWith("\n") && rest.trim() ? (left.trim() ? before : left) : "");
 	editor.pushUndoStop();
 	// Blanks alone behind the cursor were the indentation of the line, which it has now.
 	const upTo = rest.trim() ? endColumn : model.getLineMaxColumn(endLineNumber);
