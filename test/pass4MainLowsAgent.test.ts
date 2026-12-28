@@ -811,6 +811,19 @@ describe("B8-8: a reply's task list shows its boxes, drawn, and no input of any 
 		for (const many of ["<svg> level\n\n", "<!-- level\n\n", "<style>\n\nlevel\n\n", '<b title="level\n\n', "<b a\n\n"]) expect([many, growth((n) => many.repeat(n), replyMarkup) < LINEAR]).toEqual([many, true]);
 	});
 
+	test("a picture that a reply writes is a link to it with what the reply calls it, and nothing loads by itself", () => {
+		for (const [text, html] of [
+			["The curve: ![Depth of \"G-7\" & co](docs/img/depth.png)", '<p>The curve: <a href="docs/img/depth.png">Picture: Depth of &quot;G-7&quot; &amp; co</a></p>\n'],
+			// One that is called nothing goes by its file.
+			["![](docs/img/depth.png)", '<p><a href="docs/img/depth.png">Picture: depth.png</a></p>\n'],
+			["![ ][curve]\n\n[curve]: https://example.org/a/curve.png", '<p><a href="https://example.org/a/curve.png">Picture: curve.png</a></p>\n'],
+			// In a link it is the words of that link.
+			["[![Depth](depth.png)](docs/wells.md)", '<p><a href="docs/wells.md">Picture: Depth</a></p>\n'],
+			["`![Depth](depth.png)`", "<p><code>![Depth](depth.png)</code></p>\n"],
+		]) expect([text, replyMarkup(text!)]).toEqual([text, html]);
+		expect(REPLY_PURIFY_CONFIG.FORBID_TAGS).toContain("img");
+	});
+
 	test("the one class a span keeps is the box's, spelled as the renderer writes it; nothing rides in on it", () => {
 		expect(replyKeepsAttribute("span", "class", "task-box")).toBe(true);
 		expect(replyKeepsAttribute("SPAN", "class", "task-box checked")).toBe(true);

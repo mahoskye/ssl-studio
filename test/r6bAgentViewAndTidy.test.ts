@@ -271,7 +271,7 @@ describe("R6B — markdown.ts exfiltration/spoofing hardening & inline backtick 
 				expect(given[i]!.config).toEqual(REPLY_PURIFY_CONFIG);
 			}
 			expect(given[0]!.html).toContain("<strong>one</strong> <b onclick=alert(1)>low</b>");
-			expect(given[2]!.html).toContain('<img src="https://example.test/a.png"');
+			expect(given[2]!.html).toContain('<a href="https://example.test/a.png">Picture: gauge</a>');
 			expect(kept).toEqual([true, false, false, true, false]);
 		} finally {
 			mock.module("dompurify", () => ({ default: real }));

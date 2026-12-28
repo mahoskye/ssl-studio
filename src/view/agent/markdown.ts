@@ -3,12 +3,13 @@
 // same step (editor/markdownHtml.ts), plus clickable [[wikilinks]], ticket keys,
 // and file#L12 / file#heading anchors.
 import DOMPurify from "dompurify";
-import { Marked } from "marked";
+import { Marked, type Tokens } from "marked";
 import { snapshot } from "solid-js";
+import { escapeHtml } from "../../shared/docExport";
 import { findHeadingLine } from "../../shared/markdownEdit";
 import { isFenceClose, matchFenceOpen } from "../../shared/markdownFences";
 import { docByName, namedLink } from "../../shared/namedLinks";
-import { isInside, relativeTo, resolvePath } from "../../shared/paths";
+import { baseName, isInside, relativeTo, resolvePath } from "../../shared/paths";
 import type { DocFile, Workspace } from "../../shared/protocol";
 import { parseSafeHttpUrl } from "../../shared/safeUrl";
 import { backend } from "../backend";
@@ -105,8 +106,17 @@ const replyMarkdown = new Marked(DRAWN, {
 		html: (text) => (isReplyHtml(text, /^ */.exec(text)![0].length) ? false : undefined),
 		tag: (text) => (isReplyHtml(text, 0) ? false : undefined),
 	},
+	// A picture that stands for the words of a link is those words: a link in a link is none.
+	walkTokens: (token) => {
+		if (token.type === "link") for (const inside of token.tokens ?? []) if (inside.type === "image") Object.assign(inside, { inLink: true });
+	},
 	renderer: {
 		html: ({ text }) => othersAsWords(text),
+		// Nothing in a reply loads by itself (`FORBIDDEN`): a picture is a link to it, with what the reply calls it.
+		image: ({ href, text, inLink }: Tokens.Image & { inLink?: boolean }) => {
+			const said = escapeHtml(`Picture: ${text.trim() || baseName(href)}`);
+			return inLink ? said : `<a href="${escapeHtml(href)}">${said}</a>`;
+		},
 		// The words in a `<code>` or a `<pre>` that the reply wrote come here as they were written.
 		text: (token) => ("escaped" in token && token.escaped ? othersAsWords(token.text) : false),
 	},
