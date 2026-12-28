@@ -2882,7 +2882,11 @@ async function resolveGitCommandRepo(
 	const { branchLabel } = await import("../shared/gitStatus");
 	const startId = gitWorkspaceIdentity();
 	const allRepos = gitRepos() ?? [];
-	const withGit = allRepos.filter((r) => r.status !== null);
+	const locked = (r: (typeof allRepos)[number]) => Boolean(r.readOnly || isPathReadOnly(r.root) || r.folderRoots?.some((fr) => isPathReadOnly(fr)));
+	const all = allRepos.filter((r) => r.status !== null);
+	// One where it cannot be done is not offered.
+	const open = allowReadOnly ? all : all.filter((r) => !locked(r));
+	const withGit = open.length ? open : all.slice(0, 1);
 
 	if (explicitRepoRoot) {
 		const explicitCanon = canonical(explicitRepoRoot);
@@ -2914,32 +2918,19 @@ async function resolveGitCommandRepo(
 			items: ordered.map((r) => ({
 				label: r.name,
 				value: r.root,
-				icon: r.readOnly ? "lock" : "repo",
+				icon: locked(r) ? "lock" : "repo",
 				description: r.status ? branchLabel(r.status) : undefined,
-				detail: r.readOnly ? "Read-only folder" : r.root,
+				detail: locked(r) ? "Read-only folder" : r.root,
 			})),
 		});
 		if (!chosen || gitWorkspaceIdentity() !== startId) return null;
 		const hit = ordered.find((r) => canonical(r.root) === canonical(chosen));
-		const readOnly = Boolean(
-			hit?.readOnly ||
-			isPathReadOnly(chosen) ||
-			hit?.folderRoots?.some((fr) => isPathReadOnly(fr)),
-		);
-		if (!allowReadOnly && readOnly) {
-			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
-			return null;
-		}
-		return { root: chosen, name: hit?.name, readOnly };
+		return { root: chosen, name: hit?.name, readOnly: Boolean(hit && locked(hit)) };
 	}
 
 	const sole = withGit[0];
 	if (sole) {
-		const readOnly = Boolean(
-			sole.readOnly ||
-			isPathReadOnly(sole.root) ||
-			sole.folderRoots?.some((fr) => isPathReadOnly(fr)),
-		);
+		const readOnly = locked(sole);
 		if (!allowReadOnly && readOnly) {
 			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
 			return null;
@@ -3657,25 +3648,25 @@ export async function gitStashChoose(entry: StashEntry, repoRoot: string | undef
 	const summary = `${ref}: ${entry.message}`;
 	const inMenu = () => [...(readOnly ? [] : [{ label: "Apply", value: "apply" }, { label: "Pop", value: "pop" }, { label: "Drop…", value: "drop" }, "separator" as const]), { label: "Copy stash summary", value: "copy" }];
 	const step = at ? ((await (await import("./panels/RowMenu")).chooseFromMenu(stashName(entry.message), inMenu(), at)) as "apply" | "pop" | "drop" | "copy" | null) : await quickPick<"apply" | "pop" | "drop" | "copy">({
-		title: `${prefix}${ref}`,
-		placeholder: entry.message || "Choose an action for this stash entry…",
+		title: `${prefix}${stashName(entry.message)}`,
+		placeholder: `What to do with this stash (${ref})`,
 		items: [
 			...(!readOnly
 				? [
 						{
-							label: `Apply ${ref}`,
+							label: "Apply",
 							value: "apply" as const,
 							detail: "Restore this stash into the working tree and keep it in the stash list",
 							icon: "layers" as const,
 						},
 						{
-							label: `Pop ${ref}`,
+							label: "Pop",
 							value: "pop" as const,
 							detail: "Restore this stash into the working tree and drop it if clean",
 							icon: "discard" as const,
 						},
 						{
-							label: `Drop ${ref}…`,
+							label: "Drop…",
 							value: "drop" as const,
 							detail: "Throw this stash away without bringing it back",
 							icon: "trash" as const,

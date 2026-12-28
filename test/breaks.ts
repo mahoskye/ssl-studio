@@ -13314,6 +13314,28 @@ export const breaks: readonly Break[] = [
 		test: "test/paletteNames.test.ts",
 		name: "a panel below that is asked for has the keyboard, and goes when it is asked for from within",
 	},
+	{
+		task: "commit",
+		what: "A read-only repository is offered for a fetch",
+		spec: "source-control-and-review",
+		id: "REQ-12",
+		file: "src/view/commands.ts",
+		find: "const open = allowReadOnly ? all : all.filter((r) => !locked(r));",
+		replace: "const open = all;",
+		test: "test/gitReviewViewAssurance.test.ts",
+		name: "[REQ-12] a repository that is read-only is not offered for what cannot be done in it",
+	},
+	{
+		task: "commit",
+		what: "What is asked about a stash names it by its number alone",
+		spec: "source-control-and-review",
+		id: "REQ-09",
+		file: "src/view/commands.ts",
+		find: "title: `${prefix}${stashName(entry.message)}`,",
+		replace: "title: `${prefix}${ref}`,",
+		test: "test/gitReviewViewAssurance.test.ts",
+		name: "[REQ-08][REQ-09][ERR-06] branch switch & stash confirm dirty files, support stash@{n} Apply/Pop, and reconcile clean tabs (Q1, Q3, B12)",
+	},
 ];
 
 /** A file's text with the break in it. */

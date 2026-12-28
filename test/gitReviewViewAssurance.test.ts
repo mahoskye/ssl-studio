@@ -1147,8 +1147,11 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				// Q3: List stashes -> pick stash@{1} -> pick Apply stash@{1}
 				const pickQueue = ["list", "stash@{1}", "apply"];
 				let actions: any;
-				quickPickHandler = async (opts) => ((actions ??= opts), pickQueue.shift() ?? null);
+				const asked: string[] = [];
+				quickPickHandler = async (opts) => ((actions ??= opts), asked.push(opts.title), pickQueue.shift() ?? null);
 				await gitStashForRepo("/ws");
+				// One stash goes by its name, as its row does.
+				expect(asked.at(-1)).toMatch(/older$/);
 				// "pop", as git and the command call it, finds it: the list said "Nothing is stashed." to that.
 				expect(actions.items.filter((item: any) => /pop/.test(item.keywords ?? "")).map((item: any) => item.value)).toEqual(["pop", "list"]);
 				expect(actions.empty).toBe("No matching action.");
@@ -3912,6 +3915,42 @@ describe("tags, single commits and the graph", () => {
 				} finally {
 					quickPickHandler = () => null;
 				}
+			},
+		);
+	});
+
+	test("[REQ-12] a repository that is read-only is not offered for what cannot be done in it", async () => {
+		const at = { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+		const repo = (name: string, readOnly = false) => ({ root: `/${name}`, name, readOnly, status: at });
+		let repos = [repo("tags"), repo("lib"), repo("old", true)];
+		const calls: any[][] = [];
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitRepos") return repos;
+				if (method === "gitRemote") return calls.push([method, ...args]), { ok: true, message: "Fetched." };
+				if (method === "gitRecentLog" || method === "gitTicketLog" || method === "files" || method === "unsavedKept" || method === "docs") return [];
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return null;
+			},
+			async () => {
+				resetViewTestState();
+				const offered: string[][] = [];
+				quickPickHandler = async (opts) => (offered.push(opts.items.map((item: any) => item.label)), null);
+				const fetchIn = async () => {
+					setState((s) => void (s.workspace = { id: "ws-old", root: "/tags", name: "two", folders: repos.map((r, i) => ({ path: r.root, name: r.name, primary: !i })) } as any));
+					flush();
+					await refreshGit();
+					runCommand("git-fetch");
+					for (let tries = 0; tries < 40; tries++) await Bun.sleep(1), flush();
+				};
+				await fetchIn();
+				expect(offered).toEqual([["tags", "lib"]]);
+				expect(calls).toHaveLength(0);
+				// With one left there is nothing to ask.
+				repos = [repo("tags"), repo("old", true)];
+				await fetchIn();
+				expect(offered).toHaveLength(1);
+				expect(calls.map((c) => c.includes("/tags"))).toEqual([true]);
 			},
 		);
 	});
