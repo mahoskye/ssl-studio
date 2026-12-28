@@ -2705,8 +2705,8 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		/** Where the zoom buttons lie over the chart; null when nothing says so. */
 		let buttons: { x: number; y: number; width: number; height: number } | null = null;
 		const buttonsAt = (place: typeof buttons) => void (buttons = place);
-		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step; what is given a function is what the last step is made of), leaves the tab. Says where the chart stood then. */
-		const shown = async (size: { width: number; height: number }, ...keys: (string | ((part: (is: (props: any) => boolean) => any, wordsBox: () => { value: string; press: (key: string) => void }, chart: { part: (is: (props: any) => boolean) => any; press: (key: string) => void; way: (from: string, to: string) => any; point: (at: string | null) => void; step: (id: string) => any }) => void))[]) => {
+		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step; what is given a function is what the last step is made of), leaves the tab. Says where the chart stood then. `early` are keys that are pressed before it is laid out. */
+		const shown = async ({ early = [], ...size }: { width: number; height: number; early?: string[] }, ...keys: (string | ((part: (is: (props: any) => boolean) => any, wordsBox: () => { value: string; press: (key: string) => void }, chart: { part: (is: (props: any) => boolean) => any; press: (key: string) => void; way: (from: string, to: string) => any; point: (at: string | null) => void; step: (id: string) => any }) => void))[]) => {
 			let page: any;
 			const drawn = <T,>(draw: () => T): T => {
 				g.__sslCaptureJsx = true;
@@ -2727,6 +2727,8 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				const el = { getBoundingClientRect: () => ({ left: 0, top: 0, ...size }), focus() {}, closest: () => null, addEventListener: (type: string, told: () => void) => (heard[type] = told) };
 				canvas.ref(el);
 				if (buttons) part((props) => props["aria-label"] === "Canvas controls").ref({ getBoundingClientRect: () => ({ left: buttons!.x, top: buttons!.y, width: buttons!.width, height: buttons!.height }) });
+				const press = (key: string) => canvas.onKeyDown({ preventDefault() {}, stopPropagation() {}, target: el, currentTarget: el, key: key.replace("ctrl+", ""), ctrlKey: key.startsWith("ctrl+") });
+				for (const key of early) (press(key), flush());
 				const at = () => part((props) => Boolean(props.when) && /^translate\(.*scale/.test(props.children?.props?.transform ?? ""))?.children.props.transform as string | undefined;
 				for (let tries = 0; tries < 1000 && !at(); tries++) (await new Promise((next) => setTimeout(next, 5)), flush());
 				await new Promise((next) => setTimeout(next, 5));
@@ -2766,7 +2768,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 							});
 						else if (key === "click") heard.click?.(), step.onClick(event);
 						else step.onDblClick(event);
-					} else canvas.onKeyDown({ ...event, key: key.replace("ctrl+", ""), ctrlKey: key.startsWith("ctrl+") });
+					} else press(key);
 					flush();
 				}
 				return at()!;
@@ -2845,6 +2847,25 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				await shown(low, ...key);
 				expect(await shown(lower)).toBe(as);
 			}
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-07] arrow keys that are pressed before the chart is laid out go to the same step as after that", async () => {
+		const { shown, done } = drawnChart();
+		const window = { width: 1200, height: 800 };
+		try {
+			const went: number[] = [];
+			for (const [early, late] of [[[], []], [[], ["ArrowDown", "ArrowDown"]], [["ArrowDown", "ArrowDown"], []], [["ArrowDown"], ["ArrowDown"]]]) {
+				forgetPlaces();
+				setState((s) => void (s.cursor = { ...s.cursor, line: 1 }));
+				await shown({ ...window, early }, ...late!);
+				went.push(state.cursor.line);
+			}
+			expect(went[0]).toBe(1);
+			expect(went[1]).toBeGreaterThan(1);
+			expect(went.slice(2)).toEqual([went[1]!, went[1]!]);
 		} finally {
 			done();
 		}

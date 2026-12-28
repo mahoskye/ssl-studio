@@ -26316,6 +26316,17 @@ export const breaks: readonly Break[] = [
 		test: "test/running.git-branches.test.ts",
 		name: "a conflict in a file with CRLF, of which git has LF as on Windows, is settled and committed with the ends that each of the two has",
 	},
+	{
+		task: "plan",
+		what: "An arrow key pressed before the chart is laid out goes nowhere",
+		spec: "planning-mode-and-flowcharts",
+		id: "REQ-07",
+		file: "src/view/plan/PlanView.tsx",
+		find: "if (!l) return void early.push([dx, dy]);",
+		replace: "if (!l) return;",
+		test: "test/planningModeViewAssurance.test.ts",
+		name: "[REQ-07] arrow keys that are pressed before the chart is laid out go to the same step as after that",
+	},
 ];
 
 /** A file's text with the break in it. */

@@ -836,6 +836,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 
 	let layoutRun = 0;
 	onCleanup(() => ++layoutRun);
+	/** The arrow keys that were pressed before the chart was laid out for the first time: they are taken once it is. */
+	const early: [number, number][] = [];
 	createEffect(
 		() => layoutInput(),
 		({ key, plan: p, suggestions, dir }) => {
@@ -854,6 +856,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 						if (fitAgain()) fitted = true;
 					} else if (seen !== null && suggestions.length !== seen) fit();
 					seen = suggestions.length;
+					for (const [dx, dy] of early.splice(0)) (step(dx, dy), flush());
 				} catch (e: any) {
 					if (run !== layoutRun) return;
 					notify(`Could not lay out the chart: ${e?.message ?? e}`, "error");
@@ -2251,7 +2254,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 
 	const step = (dx: number, dy: number) => {
 		const l = layout();
-		if (!l) return;
+		if (!l) return void early.push([dx, dy]);
 		const nodes = l.boxes.filter((b) => b.node);
 		const here = nodes.find((b) => b.id === selected());
 		if (!here) return select(nodes[0]?.id);

@@ -89,6 +89,10 @@ None open.
   a tab copied by hand is one: of a file that is unsaved in both, the text of the tab that was
   typed in last is there after a restart.
   *Seen by: app, 2026-12-27.*
+- **The names of procedures push search results down.** They come a quarter of a second
+  after the results, one row above the lines of each, and move what is below them by 36
+  pixels. Somebody who clicks in that moment folds the file above the one that was meant.
+  *Seen by: test in the app, 2026-12-28.*
 - **A stash dropped in a terminal shows late in a worktree or a folder below the
   repository's top.** Git's own files lie outside the open folder there, so the row of
   stashes is right again when the window has the focus back.
