@@ -6326,11 +6326,12 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 
 	test("the Source view says whether its cursor is in sight, so that the other view shows it in a block higher than the page", async () => {
 		const { placeInSource } = await import("../src/view/editor/liveBridge");
-		const at = (lineNumber: number, ...visible: [number, number][]) => placeInSource({ getPosition: () => ({ lineNumber, column: 4 }), getVisibleRanges: () => visible.map(([startLineNumber, endLineNumber]) => ({ startLineNumber, endLineNumber })) }, 9);
+		const at = (lineNumber: number, ...visible: [number, number][]) => placeInSource({ getPosition: () => ({ lineNumber, column: 4 }), getVisibleRanges: () => visible.map(([startLineNumber, endLineNumber]) => ({ startLineNumber, endLineNumber })), getScrollTop: () => ((visible[0]?.[0] ?? 1) - 1) * 20 + 5, getTopForLineNumber: (line: number) => (line - 1) * 20, getBottomForLineNumber: (line: number) => line * 20 } as any, 9);
 		expect([at(44, [26, 60]), at(44, [26, 43]), at(44, [3, 5], [40, 44]), at(44)]).toEqual([
-			{ line: 44, column: 4, topLine: 26, seen: true },
-			{ line: 44, column: 4, topLine: 26, seen: false },
-			{ line: 44, column: 4, topLine: 3, seen: true },
+			// A quarter of the line at the top is above the edge.
+			{ line: 44, column: 4, topLine: 26, into: 0.25, seen: true },
+			{ line: 44, column: 4, topLine: 26, into: 0.25, seen: false },
+			{ line: 44, column: 4, topLine: 3, into: 0.25, seen: true },
 			{ line: 44, column: 4, topLine: 9, seen: false },
 		]);
 	});

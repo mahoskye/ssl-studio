@@ -7,7 +7,8 @@ import { createMiddleCloseTracker } from "../../shared/middleClickGuard";
 import { bringFindBarBack } from "./findBar";
 import { continueLists } from "./markdownKeys";
 import { listsWhileTyping } from "./markdownLinks";
-import { emitSplitScrollSync, liveEditorAt, placeInSource, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor } from "./liveBridge";
+import { bringInto, stillAt, type Page } from "./bringInto";
+import { emitSplitScrollSync, liveEditorAt, placeInSource, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor, type Place } from "./liveBridge";
 import { keyboardToReader, MarkdownLiveEditor } from "./MarkdownLiveEditor";
 import { Icon } from "../Icon";
 import { RegionBoundary } from "../RegionBoundary";
@@ -38,6 +39,7 @@ import { DRAG_TYPE, dragEffect, dropEffectFor, droppedFileNote, droppedInComment
 import { sslCommentSpans } from "./textmate";
 import { tabsDrawn, useFrontTabInSight } from "./CenterTabStrip";
 import { tabLabels, tabSaid } from "./tabs";
+import { pageOfSource, scrollToSource, withInSight } from "./topOfPage";
 import { Menu, type MenuItem } from "../Menu";
 import { shellKeysLabel } from "../keys";
 import { linksTo } from "../linksTo";
@@ -368,12 +370,16 @@ export function EditorGroup(props: { index: number }) {
 	let lastSavedSourceAnchorAt = 0;
 	let disposed = false;
 	let anchorRaf: number | undefined;
+	let onTheWay: ReturnType<typeof bringInto> | undefined;
 	const cancelAnchorRaf = () => {
+		onTheWay?.stop();
 		if (anchorRaf !== undefined) {
 			cancelAnimationFrame(anchorRaf);
 			anchorRaf = undefined;
 		}
 	};
+	/** Where a drawn view left the document, and how the source shows it. As long as nobody goes elsewhere here, it goes back to just there. */
+	let came: { place: Place; path: string; line: number; column: number; version: number; page: Page; topOf(): number } | undefined;
 	onCleanup(() => {
 		disposed = true;
 		cancelAnchorRaf();
@@ -382,7 +388,9 @@ export function EditorGroup(props: { index: number }) {
 	function saveSourceAnchor(path: string) {
 		if (disposed || !state.groups[props.index] || !editor || shown !== path) return;
 		lastSavedSourceAnchorAt = Date.now();
-		saveMarkdownSyncAnchor(props.index, path, placeInSource(editor, lastSourceTopLine));
+		const [at, version] = [editor.getPosition(), editor.getModel()?.getAlternativeVersionId()];
+		const same = came?.path === path && came.version === version && came.line === at?.lineNumber && came.column === at.column;
+		saveMarkdownSyncAnchor(props.index, path, same ? { ...came!.place, live: false } : placeInSource(editor, lastSourceTopLine));
 	}
 
 	function applySourceAnchor(path: string): boolean {
@@ -396,20 +404,18 @@ export function EditorGroup(props: { index: number }) {
 		editor.layout();
 		editor.setPosition({ lineNumber: line, column });
 		if (anchor.topLine && anchor.topLine >= 1) {
-			const top = Math.min(anchor.topLine, model.getLineCount());
-			lastSourceTopLine = top;
-			editor.revealLineNearTop(top, monaco.editor.ScrollType.Immediate);
-			// A drawn block is one line for the top of the page, however long: the cursor in it was far below. The lines are
-			// wrapped only by the next frame, and are more then.
-			if (anchor.seen) {
-				const seen = () => editor?.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Immediate);
-				seen();
-				cancelAnchorRaf();
-				anchorRaf = requestAnimationFrame(() => {
-					anchorRaf = undefined;
-					if (!disposed && shown === path && editor?.getPosition()?.lineNumber === line) seen();
-				});
-			}
+			const top = { topLine: Math.min(anchor.topLine, model.getLineCount()), into: anchor.into };
+			lastSourceTopLine = top.topLine;
+			const page = pageOfSource(editor, () => !disposed && shown === path && untrack(isMonacoVisible));
+			// Drawn, the lines are higher or lower than here, and the cursor that was in sight there may be below the page.
+			const topOf = () => {
+				const at = editor.getTopForPosition(line, column);
+				return withInSight(scrollToSource(editor, top), page.clientHeight, anchor.seen ? { top: at, bottom: at + editor.getOption(monaco.editor.EditorOption.lineHeight) } : null);
+			};
+			came = { place: anchor, path, line, column, version: model.getAlternativeVersionId(), page, topOf };
+			// The lines are wrapped only by the next frame, and are more then.
+			cancelAnchorRaf();
+			onTheWay = bringInto(page, topOf, () => {}, false);
 		} else {
 			editor.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Immediate);
 		}
@@ -587,6 +593,7 @@ export function EditorGroup(props: { index: number }) {
 		editor.onDidScrollChange((e) => {
 			if (!e.scrollTopChanged) return;
 			notePlace();
+			if (came && shown === came.path && isMonacoVisible() && !stillAt(came.page, came.topOf())) came = undefined;
 			if (e.scrollTop > 22 && !scrolled()) setScrolled(true);
 			else if (e.scrollTop < 6 && scrolled()) setScrolled(false);
 			if (shown && isMonacoVisible()) {
@@ -615,6 +622,7 @@ export function EditorGroup(props: { index: number }) {
 				});
 		});
 		editor.onDidChangeCursorPosition((e) => {
+			onTheWay?.stop();
 			notePlace();
 			// A click into the other group gives this editor the keyboard and moves its cursor in one task, and the
 			// store's `activeGroup` (set on focus, just above) still reads as the old group until the next flush. The
@@ -692,6 +700,7 @@ export function EditorGroup(props: { index: number }) {
 	function reveal(path: string): ReturnType<typeof takeReveal> {
 		const r = takeReveal(path);
 		if (!r) return undefined;
+		onTheWay?.stop();
 		const model = editor.getModel();
 		const endLine = r.endLine ?? r.line;
 		const endCol =
@@ -780,7 +789,8 @@ export function EditorGroup(props: { index: number }) {
 				shown = doc ? path : null;
 				if (doc && monacoShown) bringFindBarBack(ed);
 				if (doc) {
-					const half = takePlaceInHalf(path!, index);
+					// It counts once. A drawn document has taken it by now, and a table takes it as soon as it has read its rows.
+					const half = untrack(showTable) ? undefined : takePlaceInHalf(path!, index);
 					const view = half ? undefined : codePlaces.of(path!, index);
 					if (view) ed.restoreViewState(view);
 					else if (monacoShown) {

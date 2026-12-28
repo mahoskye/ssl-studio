@@ -989,6 +989,21 @@ export function MarkdownInspector() {
 		if (next < 0) rowsFrom = from;
 	});
 
+	/** Somebody chose which of the links are listed. Until then those that lead nowhere come first. */
+	let partChosen = false;
+	const choosePart = (tab: MarkdownLinksTab) => {
+		partChosen = true;
+		setLinksTab(tab);
+	};
+	// Which links are broken is known only when the files have been looked for: the list that is open by then goes to them,
+	// but not when the keyboard is in one of its rows, or waits for that while they are read again.
+	createEffect(
+		() => ({ of: path(), broken: linksOpen() && brokenOutgoingCount() > 0 }),
+		({ of, broken }) => {
+			if (broken && !partChosen && rowsFrom?.of !== of) setLinksTab("outgoing");
+		},
+	);
+
 	const totalLinksCount = createMemo(
 		() => currentBacklinks().length + outgoingLinks().length + currentUnlinked().length,
 	);
@@ -1042,6 +1057,7 @@ export function MarkdownInspector() {
 					requestAnimationFrame(() => workSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
 				} else if (target === "links") {
 					setLinksOpen(true);
+					partChosen = false;
 					const key = linksResourceKey();
 					setLinksTab(
 						chooseDefaultLinksTab({
@@ -2994,7 +3010,7 @@ export function MarkdownInspector() {
 							title={`${brokenOutgoingCount()} broken outgoing ${brokenOutgoingCount() === 1 ? "link" : "links"}`}
 							onClick={() => {
 								setLinksOpen(true);
-								setLinksTab("outgoing");
+								choosePart("outgoing");
 							}}
 						>
 							<Icon name="warning" />
@@ -3010,7 +3026,7 @@ export function MarkdownInspector() {
 							role="tab"
 							class={{ active: linksTab() === "backlinks" }}
 							aria-selected={linksTab() === "backlinks" ? "true" : "false"}
-							onClick={() => setLinksTab("backlinks")}
+							onClick={() => choosePart("backlinks")}
 						>
 							<span>Backlinks ({currentBacklinks().length})</span>
 						</button>
@@ -3019,7 +3035,7 @@ export function MarkdownInspector() {
 							role="tab"
 							class={{ active: linksTab() === "outgoing" }}
 							aria-selected={linksTab() === "outgoing" ? "true" : "false"}
-							onClick={() => setLinksTab("outgoing")}
+							onClick={() => choosePart("outgoing")}
 						>
 							<span>Outgoing ({outgoingLinks().length})</span>
 							<Show when={brokenOutgoingCount() > 0}>
@@ -3034,7 +3050,7 @@ export function MarkdownInspector() {
 							role="tab"
 							class={{ active: linksTab() === "unlinked" }}
 							aria-selected={linksTab() === "unlinked" ? "true" : "false"}
-							onClick={() => setLinksTab("unlinked")}
+							onClick={() => choosePart("unlinked")}
 						>
 							<span>
 								Unlinked ({currentUnlinked().length}

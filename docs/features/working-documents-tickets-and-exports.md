@@ -268,6 +268,10 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-28` | Pictures from Word | In the first folder | They go to the attachments of the folder that the document goes to (`REQ-22`). |
 | `2026-12-28` | Code back from Word | Table of one cell | It and callouts come back as such; a picture or remark put in stands behind it (`REQ-22`). |
 | `2026-12-28` | Question of a move | Named the first file | It names the file that a link leads to, and says that it has moved (`REQ-17`). |
+| `2026-12-28` | Word and back | Folds, sides lost | A callout's fold sign and a column's side come back, and code in c# and .net (`REQ-22`). |
+| `2026-12-28` | Below code in c# | Taken for code | The block ends where it does in the document, and a chart below it is drawn (`REQ-20`). |
+| `2026-12-28` | Links on paper | Led to the app | A link with no whole address is only its words; those to the page's headings stay (`REQ-20`). |
+| `2026-12-28` | Formula of two lines | One line on paper | Each line stands by itself, with its colour and size (`REQ-20`). |
 
 ## 6. Verification & Traceability
 

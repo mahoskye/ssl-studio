@@ -1,7 +1,7 @@
 // Where the matches of a search stand in the files that are written in after it. A moment after the last key such a file is
-// searched again, by itself and with the same search. Until then its text keeps the places, as marks that are not drawn: by
-// them a match that is found again is known for the one it was, so that a row taken off the list stays off, and F4 goes on
-// from the row it is at.
+// searched again, by itself and with the same search, and so is an open one that nothing was found in. Until then its text
+// keeps the places, as marks that are not drawn: by them a match that is found again is known for the one it was, so that a
+// row taken off the list stays off, and F4 goes on from the row it is at.
 import type { SearchHit } from "../shared/protocol";
 import { textMark } from "../shared/searchPattern";
 import { monaco } from "./editor/monaco";
@@ -17,6 +17,10 @@ export type Search = {
 	marks: Readonly<Record<string, string>>;
 	/** Makes the same search in the text that one file has now. Null when it cannot be made. */
 	look: (path: string) => Promise<{ hits: SearchHit[]; mark?: string } | null>;
+	/** The open files that were searched, and the version of the text each had. */
+	open: ReadonlyMap<monaco.editor.ITextModel, number>;
+	/** The path of the open file with this text, if the search is for it, whether or not it was open then. */
+	pathOf: (model: monaco.editor.ITextModel) => string | undefined;
 	/** Told what is in a file that was written in: all its matches, in their order. */
 	found: (path: string, hits: ListedHit[], mark: string | undefined) => void;
 };
@@ -43,6 +47,8 @@ const PAUSE = 250;
 let files = new Map<string, File>();
 let search: Search | undefined;
 let made: monaco.IDisposable | undefined;
+/** Waits in each open file that nothing was found in for something to be typed there. */
+let waiting: monaco.IDisposable[] = [];
 let lastId = 0;
 
 const uriOf = (path: string) => (path.startsWith("untitled:") ? monaco.Uri.parse(path) : monaco.Uri.file(path));
@@ -100,10 +106,12 @@ const lookIn = (file: File) =>
 		if (file.model !== model || model?.getVersionId() !== version) return writtenIn(file);
 		file.due = false;
 		if (!now) return;
+		const listed = file.known.some((each) => each.stands);
 		file.known = sameAgain(knownNow(file, now.mark), now.hits);
 		file.mark = now.mark;
 		markPlaces(file);
-		asked!.found(file.path, listedOf(file), now.mark);
+		// With nothing found before or now the list is as it was: a long one is not made again for each word typed elsewhere.
+		if (listed || now.hits.length) asked!.found(file.path, listedOf(file), now.mark);
 	})());
 
 /** The file is open: its text keeps the places. */
@@ -128,6 +136,21 @@ function opened(file: File, model: monaco.editor.ITextModel) {
 	if (textMark(model.getValue()) !== file.mark) writtenIn(file);
 }
 
+/** Nothing was found in an open file: it is searched again, as the others are, once it is written in, or if it was meanwhile. */
+function waitFor(model: monaco.editor.ITextModel, searched = model.getVersionId()) {
+	const typedIn = () => {
+		const path = search!.pathOf(model);
+		if (path === undefined) return;
+		typed.dispose();
+		const file: File = { path, known: [], marked: [], due: false };
+		files.set(model.uri.toString(), file);
+		opened(file, model);
+	};
+	const typed = model.onDidChangeContent(typedIn);
+	waiting.push(typed);
+	if (model.getVersionId() !== searched) typedIn();
+}
+
 /** Follows what a search found in the files that are open, and in those that are opened later. Says what is to be listed. */
 export function followMatches(found: readonly SearchHit[], by?: Search): ListedHit[] {
 	const before = files;
@@ -140,7 +163,7 @@ export function followMatches(found: readonly SearchHit[], by?: Search): ListedH
 		files.set(uri, { path: hits[0]!.path, mark, known: same ? known : known.filter((each) => each.stands), marked: [], due: false });
 	}
 	for (const [uri, was] of before) {
-		if (same && !files.has(uri)) files.set(uri, { path: was.path, known: sameAgain(knownNow(was), []), marked: [], due: false });
+		if (same && was.known.length && !files.has(uri)) files.set(uri, { path: was.path, known: sameAgain(knownNow(was), []), marked: [], due: false });
 		clearTimeout(was.timer);
 		was.letGo?.();
 	}
@@ -149,12 +172,16 @@ export function followMatches(found: readonly SearchHit[], by?: Search): ListedH
 	made = by && monaco.editor.onDidCreateModel((model) => {
 		const file = files.get(model.uri.toString());
 		if (file) opened(file, model);
+		else waitFor(model);
 	});
 	const listed = [...files.values()].flatMap(listedOf);
 	for (const file of files.values()) {
 		const model = monaco.editor.getModel(uriOf(file.path));
 		if (model) opened(file, model);
 	}
+	for (const typed of waiting) typed.dispose();
+	waiting = [];
+	if (by) for (const model of monaco.editor.getModels()) if (!files.has(model.uri.toString())) waitFor(model, by.open.get(model));
 	return listed;
 }
 

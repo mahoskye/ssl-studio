@@ -293,6 +293,7 @@ let searchFor!: typeof import("../src/view/panels/Search").searchFor;
 let showReplace!: typeof import("../src/view/panels/Search").showReplace;
 let stepSearchResult!: typeof import("../src/view/panels/Search").stepSearchResult;
 let searchExtras!: Record<string, any>;
+let searchPlaces!: typeof import("../src/view/searchReplacePlaces");
 let COMMANDS!: typeof import("../src/view/commands").commands;
 let DEFAULT_KEYS!: typeof import("../src/view/commands").DEFAULT_KEYS;
 let installKeys!: typeof import("../src/view/commands").installKeys;
@@ -333,6 +334,7 @@ beforeAll(async () => {
 	showReplace = searchMod.showReplace;
 	stepSearchResult = searchMod.stepSearchResult;
 	searchExtras = searchMod as Record<string, any>;
+	searchPlaces = await import("../src/view/searchReplacePlaces");
 	const commandsMod = await import("../src/view/commands");
 	COMMANDS = commandsMod.commands;
 	DEFAULT_KEYS = commandsMod.DEFAULT_KEYS;
@@ -2788,6 +2790,8 @@ describe("Cycle 3 Adversarial QA View Ratchets [REQ-03][REQ-06][REQ-15][REQ-16][
 			said: () => string[];
 			/** Each search that was made, and the files it was made in where it was not in all of them. */
 			searches: string[];
+			until: (holds: () => boolean) => Promise<void>;
+			settle: () => Promise<void>;
 			/** What somebody does while the app waits: for the search, or for the copy in local history. */
 			meanwhile: { searched?: () => void; kept?: () => void };
 		};
@@ -2938,6 +2942,8 @@ describe("Cycle 3 Adversarial QA View Ratchets [REQ-03][REQ-06][REQ-15][REQ-16][
 							disk: (name) => readFileSync(at(name), "utf8"),
 							said: () => snapshot(state).messages.map((m) => m.text),
 							searches,
+							until,
+							settle,
 							meanwhile,
 						});
 					} finally {
@@ -2992,6 +2998,44 @@ describe("Cycle 3 Adversarial QA View Ratchets [REQ-03][REQ-06][REQ-15][REQ-16][
 				await lists("docs/rounds.md:1 Level", "docs/rounds.md:3 - [ ] level", "docs/rounds.md:4 - [ ] Level of the Wye", "docs/rounds.md:5 - [x] Level of the Ouse");
 				type(model, [range(1, 6, 1, 6), "s"], [range(2, 12, 2, 13), ""]);
 				await lists("docs/rounds.md:2 - [ ] Level", "docs/rounds.md:3 - [ ] level", "docs/rounds.md:4 - [ ] Level of the Wye", "docs/rounds.md:5 - [x] Level of the Ouse");
+			});
+		});
+
+		test("a first match that is typed into an open file is listed, if the file is one of those that were searched, and nothing is searched or listed for any other word", async () => {
+			await bench({ "gauge.ssl": "nLevel := 1;\n", "old/gauge.ssl": "nFlow := 2;\n", "well.ssl": "nDepth := 7;\n", "weir.ssl": "nWidth := 3;\n", "rain.sql": "SELECT 1\n" }, async ({ open, type, undo, search, rows, lists, searches, until, settle, meanwhile, at }) => {
+				const [well, weir, old, rain] = [await open("well.ssl"), await open("weir.ssl"), await open("old/gauge.ssl"), await open("rain.sql")];
+				// One is written in while the search is made: the text that it had is what was searched.
+				meanwhile.searched = () => type(weir, [range(2, 1, 2, 1), "nLevel := 4;\n"]);
+				await search("nLevel", { include: "*.ssl", exclude: "old/**" });
+				const GAUGE = "gauge.ssl:1 nLevel := 1;";
+				await lists(GAUGE, "weir.ssl:2 nLevel := 4;");
+				expect(searches.splice(0)).toEqual(["nLevel", "nLevel in weir.ssl"]);
+				// Other words: the list is not made again for them.
+				const before = searchExtras.peekSearchStateForTest().hits;
+				type(old, [range(1, 1, 1, 1), "nLevel := 5;\n"]);
+				type(rain, [range(1, 1, 1, 1), "-- nLevel\n"]);
+				type(well, [range(1, 1, 1, 1), "nHead := 8;\n"]);
+				await until(() => searches.length > 0);
+				await settle();
+				expect(searches.splice(0)).toEqual(["nLevel in well.ssl"]);
+				expect(searchExtras.peekSearchStateForTest().hits).toBe(before);
+				// Made once more, the search has read the open files as they are: one with nothing in it is not searched again by itself.
+				await search("nLevel", { include: "*.ssl", exclude: "old/**" });
+				await until(() => !searchPlaces.matchesDue());
+				expect(searches.splice(0)).toEqual(["nLevel"]);
+				type(well, [range(1, 1, 1, 6), "nLevel"]);
+				await lists(GAUGE, "weir.ssl:2 nLevel := 4;", "well.ssl:1 nLevel := 8;");
+				undo(well);
+				await lists(GAUGE, "weir.ssl:2 nLevel := 4;");
+				expect(searches.splice(0)).toEqual(["nLevel in well.ssl", "nLevel in well.ssl"]);
+				// The one that is opened after the search is one of those that were searched as well.
+				await search("nWidth", { include: "*.ssl" });
+				await lists("weir.ssl:1 nWidth := 3;");
+				const gauge = await open("gauge.ssl");
+				type(gauge, [range(1, 1, 1, 7), "nWidth"]);
+				await lists("gauge.ssl:1 nWidth := 1;", "weir.ssl:1 nWidth := 3;");
+				expect([rows().length, searches]).toEqual([2, ["nWidth", "nWidth in gauge.ssl"]]);
+				expect(readFileSync(at("gauge.ssl"), "utf8")).toBe("nLevel := 1;\n");
 			});
 		});
 

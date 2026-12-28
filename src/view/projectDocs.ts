@@ -134,6 +134,7 @@ import { exportPlace, placeSaid } from "./exportPlace";
 import { recall, remember } from "./graph/canvas";
 import { tasks, taskTally, toggleTask } from "../shared/tasks";
 import type { LinkMend } from "../shared/docChecks";
+import { exportedFence } from "../shared/markdownFences";
 import { bareNameTarget, isPictureName, linkFile, linkWritten, ownLinkEdits, rewriteHeadingReferences, withLinkFiles, type LinkEdit } from "../shared/docLinks";
 import { byName } from "../shared/nameOrder";
 import { parsePlan, printPlan, isPlanPath } from "./plan/model";
@@ -4905,11 +4906,9 @@ async function rasterizeMermaidPngsForDocx(markdown: string): Promise<Record<str
 			if (new RegExp(`^[ \\t]{0,3}${outerFence.ch}{${outerFence.len},}[ \\t]*$`).test(line)) outerFence = null;
 			continue;
 		}
-		const fenceOpen = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)(?:[ \t]+.*)?$/.exec(line);
-		if (fenceOpen && !(fenceOpen[1]![0] === "`" && line.slice(line.indexOf(fenceOpen[1]!) + fenceOpen[1]!.length).includes("`"))) {
-			const delim = fenceOpen[1]![0]!;
-			const len = fenceOpen[1]!.length;
-			const lang = fenceOpen[2]!.toLowerCase();
+		const fenceOpen = exportedFence(line);
+		if (fenceOpen) {
+			const { delim, len, lang } = fenceOpen;
 			if (lang === "mermaid" || lang === "mmd") {
 				const closeRe = new RegExp(`^[ \\t]{0,3}${delim}{${len},}[ \\t]*$`);
 				const block: string[] = [];
@@ -4953,10 +4952,51 @@ async function rasterizeMermaidPngsForDocx(markdown: string): Promise<Record<str
 	return out;
 }
 
+/**
+ * A formula in MathML with the lines that `\\` ends in it. MathML has a sign for the end of a line that no browser knows,
+ * and all stood in one. A table is drawn: each line is a row of it.
+ */
+function inLines(math: Element | null): Element | null {
+	// One with a number beside it is in a table already.
+	const words = math?.querySelector(":scope > semantics > mrow, :scope > semantics > mtable[width='100%'] > mtr > mtd > mrow");
+	if (!math || !words) return math;
+	/** The parts of each line. A colour, a size or a style goes on to the end of what it is written in: each line has it again. */
+	const linesOf = (box: Element) => {
+		const lines: Element[][] = [[]];
+		for (const part of [...box.children]) {
+			if (part.localName === "mspace" && part.getAttribute("linebreak") === "newline") lines.push([]);
+			else if (part.localName !== "mstyle") lines.at(-1)!.push(part);
+			else
+				for (const [nth, inner] of linesOf(part).entries()) {
+					if (nth) lines.push([]);
+					const style = part.cloneNode() as Element;
+					style.append(...inner);
+					if (inner.length) lines.at(-1)!.push(style);
+				}
+		}
+		return lines;
+	};
+	const lines = linesOf(words).filter((line) => line.length);
+	if (lines.length < 2) {
+		words.replaceChildren(...lines.flat());
+		return math;
+	}
+	const made = (name: string, ...parts: Element[]) => {
+		const element = document.createElementNS("http://www.w3.org/1998/Math/MathML", name);
+		element.append(...parts);
+		return element;
+	};
+	const table = made("mtable", ...lines.map((line) => made("mtr", made("mtd", ...line))));
+	// What stands in a table is drawn small, as it is in a line of text, unless the table says otherwise.
+	if (math.getAttribute("display") === "block") table.setAttribute("displaystyle", "true");
+	words.replaceChildren(table);
+	return math;
+}
+
 export async function renderCleanHtmlForExport(
 	markdown: string,
 	docPath: string,
-	options?: { bundledAnchors?: ReadonlyMap<string, string>; exportDestPath?: string; copied?: boolean },
+	options?: { bundledAnchors?: ReadonlyMap<string, string>; exportDestPath?: string; copied?: boolean; printed?: boolean },
 ): Promise<string> {
 	const expanded = await expandTransclusionsForExport(markdown, docPath);
 	const rawBody = transformMarkdownFootnotes(frontMatter(expanded).body.replace(/\r\n/g, "\n"), "html");
@@ -4979,11 +5019,9 @@ export async function renderCleanHtmlForExport(
 			rebuilt.push(line);
 			continue;
 		}
-		const fenceOpen = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)(?:[ \t]+.*)?$/.exec(line);
-		if (fenceOpen && !(fenceOpen[1]![0] === "`" && line.slice(line.indexOf(fenceOpen[1]!) + fenceOpen[1]!.length).includes("`"))) {
-			const delim = fenceOpen[1]![0]!;
-			const len = fenceOpen[1]!.length;
-			const lang = fenceOpen[2]!.toLowerCase();
+		const fenceOpen = exportedFence(line);
+		if (fenceOpen) {
+			const { delim, len, lang } = fenceOpen;
 			if (lang === "mermaid" || lang === "mmd") {
 				const closeRe = new RegExp(`^[ \\t]{0,3}${delim}{${len},}[ \\t]*$`);
 				const block: string[] = [];
@@ -5054,7 +5092,7 @@ export async function renderCleanHtmlForExport(
 	// KaTeX draws a formula with its own styles and letters, which the page has not. Beside that it writes the formula as
 	// MathML, which a browser draws by itself.
 	for (const formula of box.querySelectorAll(".md-math")) {
-		const math = formula.querySelector(".katex-mathml > math");
+		const math = inLines(formula.querySelector(".katex-mathml > math"));
 		if (math) formula.replaceChildren(math);
 	}
 
@@ -5096,10 +5134,23 @@ export async function renderCleanHtmlForExport(
 		}
 	}
 
+	/** The file that a link leads to. */
+	const fileOf = (href: string) => {
+		const file = linkFile(href);
+		return file.startsWith("/") && wsRoot ? resolvePath(wsRoot, file.slice(1)) : resolvePath(dirName(docPath), file);
+	};
+
 	// What is pasted elsewhere has no document beside it and no headings of its own: only a whole address leads somewhere from there.
-	if (options?.copied) {
+	// What is printed has its headings, but no document beside it either: in a PDF such a link led to the app's own address.
+	if (options?.copied || options?.printed) {
 		for (const link of box.querySelectorAll("a[href]")) {
 			const to = link.getAttribute("href")!.trim();
+			if (options.printed && to.startsWith("#")) continue;
+			const heading = to.indexOf("#");
+			if (options.printed && heading > 0 && linkFile(to) && canonical(fileOf(to)) === canonical(docPath)) {
+				link.setAttribute("href", to.slice(heading));
+				continue;
+			}
 			// The way back from a footnote has no words, only an arrow.
 			if (to.startsWith("#fnref-")) link.remove();
 			else if (!/^(?:[a-z][a-z\d+.-]+:|\/\/)/i.test(to)) link.replaceWith(...link.childNodes);
@@ -5109,7 +5160,6 @@ export async function renderCleanHtmlForExport(
 	// Rewrite intra-packet doc links to `#section-slug` anchors and rebase relative workspace `.md`/file links when exported to another folder.
 	if (options?.bundledAnchors?.size || options?.exportDestPath) {
 		const existingIds = new Set(Array.from(box.querySelectorAll<HTMLElement>("[id]")).map((el) => el.id));
-		const srcDir = dirName(docPath);
 		const destDir = options.exportDestPath ? dirName(options.exportDestPath) : "";
 		for (const anchor of box.querySelectorAll<HTMLAnchorElement>("a[href]")) {
 			const rawHref = anchor.getAttribute("href")?.trim() ?? "";
@@ -5118,10 +5168,8 @@ export async function renderCleanHtmlForExport(
 			const filePart = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
 			const fragPart = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : "";
 			if (!filePart) continue;
-			const decoded = linkFile(filePart);
-			const resolved = decoded.startsWith("/") && wsRoot ? resolvePath(wsRoot, decoded.slice(1)) : resolvePath(srcDir, decoded);
-			const targetCanon = canonical(resolved);
-			const bundledSlug = options.bundledAnchors?.get(targetCanon);
+			const resolved = fileOf(filePart);
+			const bundledSlug = options.bundledAnchors?.get(canonical(resolved));
 			if (bundledSlug) {
 				const targetFrag = fragPart && existingIds.has(fragPart) ? fragPart : bundledSlug;
 				anchor.setAttribute("href", `#${targetFrag}`);
@@ -5286,9 +5334,9 @@ async function rasterizeVectorAndWebpImagesForDocx(markdown: string, baseDocPath
 			if (new RegExp(`^[ \\t]{0,3}${outerFence.ch}{${outerFence.len},}[ \\t]*$`).test(line)) outerFence = null;
 			continue;
 		}
-		const fenceOpen = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)(?:[ \t]+.*)?$/.exec(line);
-		if (fenceOpen && !(fenceOpen[1]![0] === "`" && line.slice(line.indexOf(fenceOpen[1]!) + fenceOpen[1]!.length).includes("`"))) {
-			outerFence = { ch: fenceOpen[1]![0]!, len: fenceOpen[1]!.length };
+		const fenceOpen = exportedFence(line);
+		if (fenceOpen) {
+			outerFence = { ch: fenceOpen.delim, len: fenceOpen.len };
 			continue;
 		}
 		for (const m of line.matchAll(/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
@@ -5675,7 +5723,7 @@ export async function exportDocAs(
 		return;
 	}
 
-	const bodyHtml = await renderCleanHtmlForExport(text, path, { copied });
+	const bodyHtml = await renderCleanHtmlForExport(text, path, { copied, printed: !copied });
 	if (!stillSame()) return;
 
 	if (format === "html-copy") {

@@ -677,6 +677,12 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			if (now) keepDraft(now.of, now.text, now.saved);
 		},
 	);
+	/** Said of a list with nothing in it, but not under an open text of that kind: that one is there, though its file is gone. */
+	const emptyList = (busy: string, none: string) => (
+		<Show when={loading() || !(activeTab() === "mcp" ? mcpForm() : drawer()?.kind === KIND_OF_TAB[activeTab()])}>
+			<p class="settings-empty">{loading() ? busy : none}</p>
+		</Show>
+	);
 	const unsavedPill = () => <span class="settings-pill accent">Unsaved</span>;
 	/** Whether a file has text here that is not saved. */
 	const unsaved = (what: CustomizationKind, item: { scope: CustomizationScope; path: string }) => Boolean(draftOf({ scope: item.scope, what, path: item.path }));
@@ -1842,11 +1848,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 						<div class="cust-list">
 							<For
 								each={instructions()}
-								fallback={
-									<p class="settings-empty">
-										{loading() ? "Scanning instructions…" : "No instruction files found yet. Add AGENTS.md or create a scoped rule under .opencode/rules/."}
-									</p>
-								}
+								fallback={emptyList("Scanning instructions…", "No instruction files found yet. Add AGENTS.md or create a scoped rule under .opencode/rules/.")}
 							>
 								{(item) => {
 									const locked = () => isItemLocked(item.path, item.scope, state.workspace, Boolean(item.readonly));
@@ -1931,11 +1933,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 						<div class="cust-list">
 							<For
 								each={skills()}
-								fallback={
-									<p class="settings-empty">
-										{loading() ? "Scanning skills…" : "No Agent Skills (SKILL.md) found yet. Create one in .opencode/skills/ to standardize recurring STARLIMS workflows."}
-									</p>
-								}
+								fallback={emptyList("Scanning skills…", "No Agent Skills (SKILL.md) found yet. Create one in .opencode/skills/ to standardize recurring STARLIMS workflows.")}
 							>
 								{(skill) => {
 									const locked = () => isItemLocked(skill.path, skill.scope, state.workspace, Boolean(skill.readonly));
@@ -2049,11 +2047,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 						<div class="cust-list">
 							<For
 								each={agents()}
-								fallback={
-									<p class="settings-empty">
-										{loading() ? "Scanning custom agents…" : "No Custom Agents defined yet. Create an opencode-compatible specialist persona under .opencode/agents/."}
-									</p>
-								}
+								fallback={emptyList("Scanning custom agents…", "No Custom Agents defined yet. Create an opencode-compatible specialist persona under .opencode/agents/.")}
 							>
 								{(agent) => {
 									const locked = () => isItemLocked(agent.path, agent.scope, state.workspace, Boolean(agent.readonly));
@@ -2165,11 +2159,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 						<div class="cust-list">
 							<For
 								each={prompts()}
-								fallback={
-									<p class="settings-empty">
-										{loading() ? "Scanning prompt files…" : "No prompt commands found. Create reusable /slash commands under .opencode/commands/ or docs/knowledge/prompts/."}
-									</p>
-								}
+								fallback={emptyList("Scanning prompt files…", "No prompt commands found. Create reusable /slash commands under .opencode/commands/ or docs/knowledge/prompts/.")}
 							>
 								{(prompt) => {
 									const locked = () => isItemLocked(prompt.path, prompt.scope, state.workspace, Boolean(prompt.readonly));
@@ -2373,11 +2363,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 						<div class="cust-list">
 							<For
 								each={mcpServers()}
-								fallback={
-									<p class="settings-empty">
-										{loading() ? "Loading MCP servers…" : "No MCP servers configured yet. Click “Add MCP Server…” to connect local tools or documentation resources."}
-									</p>
-								}
+								fallback={emptyList("Loading MCP servers…", "No MCP servers configured yet. Click “Add MCP Server…” to connect local tools or documentation resources.")}
 							>
 								{(entry) => (
 									<div class={["cust-card", "cust-mcp-card", { untrusted: !entry.trusted, disabled: entry.disabled }]}>
