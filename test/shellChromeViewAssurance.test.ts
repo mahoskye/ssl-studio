@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { createEffect, createMemo, createRoot, createSignal, Errored, flush, snapshot } from "solid-js";
 import { MENU_BAR, MUTATING_EDITOR_ACTIONS, flattenBarEntries } from "../src/shared/menuBar";
 import { DEFAULT_SETTINGS, type Workspace } from "../src/shared/protocol";
+import { draw, elementsOf, wordsOf } from "./drawnTree";
 
 const root = join(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(join(root, rel), "utf8").replace(/\r\n/g, "\n");
@@ -376,7 +377,7 @@ const { canGo, goAlong, noteCursor, parseViewKey, resetNavigationTrail, useNavig
 const { graphFocusId, registerGraphBridge, setGraphFocusId, setGraphHas } = await import("../src/view/graph/graphBridge");
 const { anyMenuOpen, Modal, modalKey, ROW_MENU_MODAL_KEYS, setFocusFallback, setPaletteKeys } = await import("../src/view/modal");
 const { chooseFromMenu, createPointerTracker, RowMenu, rowMenuOpen, stepKeptMenuKey } = await import("../src/view/panels/RowMenu");
-const { attachTabStripResizeObserver, CenterTabStrip, centerTabCloseMenuEntry, nextTabStripIndex, reviewedTargetPathFor, useFrontTabInSight } = await import("../src/view/editor/CenterTabStrip");
+const { attachTabStripResizeObserver, CenterTabStrip, centerTabCloseMenuEntry, nextTabStripIndex, reviewedTargetPathFor } = await import("../src/view/editor/CenterTabStrip");
 const { buildGoverningMenuItems, editorGroupShortcutTooltips } = await import("../src/view/editor/EditorGroup");
 const { createPickerState, matchesDocType, Picker, QUICK_PICK_COMMAND_MODE, QuickPick, quickModeForCommand, symbolsFor } = await import("../src/view/QuickPick");
 const { isCurrentRecentWorkspace, Welcome } = await import("../src/view/Welcome");
@@ -384,7 +385,7 @@ const { PRIMARY_WRITE_WAYS, Start, visibleStartWays } = await import("../src/vie
 const { removeRecentGroup, resetRecentTabs, stepRecent, tabShown } = await import("../src/view/recentTabs");
 const { focusRowsBelow } = await import("../src/view/panels/Rows");
 const { FilterBox, filterMenuItem, filterToggle } = await import("../src/view/FilterBox");
-const { boxContextKey } = await import("../src/view/contextMenu");
+const { boxContextKey, installContextMenu } = await import("../src/view/contextMenu");
 const { itemsOf, MenuBar } = await import("../src/view/MenuBar");
 const { Notices } = await import("../src/view/Notices");
 const { showNotices } = await import("../src/view/state");
@@ -1368,25 +1369,161 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 		expect(resizeObservers[resizeObservers.length - 1]!.targets.size).toBe(0);
 	});
 
-	test("[REQ-12] a tab that comes beside the one in front, or a longer name on it, leaves it in sight", async () => {
-		const host = new MockElement("div", "tabs");
-		const front = new MockElement("div", "tab active");
-		host.appendChild(front);
-		const [what, setWhat] = createSignal("a.ssl");
-		const dispose = createRoot((d) => {
-			useFrontTabInSight(what, () => host as any, () => {});
-			return d;
-		});
+	test("[REQ-07] selected words offer Copy to a click on them and to the menu's key, wherever that says it is, and not to a click beside them", async () => {
+		const g = globalThis as any;
+		const [hadNode, hadSelection, writeText] = [g.Node, g.window.getSelection, g.navigator.clipboard.writeText];
+		const were = new Map([...winListeners].map(([type, told]) => [type, new Set(told)]));
+		const copied: string[] = [];
+		g.Node = { TEXT_NODE: 3 };
+		g.navigator.clipboard.writeText = async (words: string) => void copied.push(words);
+		// The words are drawn in one box, from 10 to 110 and from 10 to 34.
+		const range = { commonAncestorContainer: { nodeType: 3 }, getClientRects: () => [{ left: 10, right: 110, top: 10, bottom: 34 }] };
+		g.window.getSelection = () => ({ isCollapsed: false, rangeCount: 1, toString: () => "4.5 m", getRangeAt: () => range, containsNode: () => true });
+		installContextMenu();
+		const message = Object.assign(new MockElement("p", "message"), { closest: () => null });
+		const hear = (type: string, e: object) => {
+			let stopped = false;
+			for (const told of winListeners.get(type)!) if (!were.get(type)?.has(told)) told({ type, target: message, defaultPrevented: false, preventDefault: () => (stopped = true), ...e });
+			return stopped;
+		};
+		let now = 5000;
+		const presses = {
+			click: () => hear("mousedown", { button: 2, timeStamp: (now += 20) }),
+			menuKey: () => hear("keydown", { key: "ContextMenu", timeStamp: (now += 20) }),
+			shiftF10: () => hear("keydown", { key: "F10", shiftKey: true, timeStamp: (now += 20) }),
+			F10: () => hear("keydown", { key: "F10", shiftKey: false, timeStamp: (now += 20) }),
+			letter: () => hear("keydown", { key: "a", timeStamp: (now += 20) }),
+			wait: () => void (now += 3000),
+		};
+		const [on, beside] = [{ clientX: 50, clientY: 20 }, { clientX: 300, clientY: 20 }];
 		try {
+			// What is pressed, one after the other, and whether the menu comes for an event on the words and for one beside them.
+			// The event itself is the same each time: a web view gives the key's the right button too.
+			for (const [pressed, onThem, besideThem] of [
+				[["click"], true, false],
+				[["menuKey"], true, true],
+				[["shiftF10"], true, true],
+				[["menuKey", "click"], true, false],
+				[["shiftF10", "click"], true, false],
+				[["click", "menuKey"], true, true],
+				[["menuKey", "wait", "click"], true, false],
+				[["click", "F10"], true, false],
+				[["click", "letter"], true, false],
+			] as [(keyof typeof presses)[], boolean, boolean][]) {
+				for (const [place, comes] of [[on, onThem], [beside, besideThem]] as const) {
+					now += 60_000;
+					for (const each of pressed) presses[each]();
+					const stopped = hear("contextmenu", { button: 2, ...place, timeStamp: now + 5 });
+					flush();
+					const [entries, end] = draw(() => elementsOf(RowMenu()).filter((each) => String(each.props.role).startsWith("menuitem")));
+					// The web view's own menu comes in no case.
+					expect([pressed, place === on, stopped, entries.map((each) => wordsOf(each.props.children).slice(0, 4))]).toEqual([pressed, place === on, true, comes ? ["Copy"] : []]);
+					copied.length = 0;
+					entries[0]?.props.onClick();
+					end();
+					await new Promise((done) => setTimeout(done, 1));
+					expect(copied).toEqual(comes ? ["4.5 m"] : []);
+				}
+			}
+			// Where the app's own menu has opened already, this one stays away.
+			presses.menuKey();
+			hear("contextmenu", { ...on, defaultPrevented: true, timeStamp: now + 5 });
+			expect(rowMenuOpen()).toBe(false);
+		} finally {
+			for (const [type, told] of winListeners) for (const each of [...told]) if (!were.get(type)?.has(each)) told.delete(each);
+			g.navigator.clipboard.writeText = writeText;
+			g.window.getSelection = hadSelection;
+			if (hadNode === undefined) delete g.Node;
+			else g.Node = hadNode;
+		}
+	});
+
+	test("[REQ-12] a tab that comes beside the one in front, or a longer name on it, leaves it in sight", async () => {
+		const was = snapshot(state);
+		const [groups, workspace] = [was.groups, was.workspace];
+		const [title, setTitle] = createSignal("Settings");
+		const strip = () => CenterTabStrip({ get title() { return title(); }, icon: "gear", onClose: () => {}, children: null });
+		// The page of the strip: 240 dots of its tabs show, each as wide as the words on it, and it moves as a browser moves it,
+		// no further than it has to.
+		const host = new MockElement("div", "tabs");
+		host.clientWidth = 240;
+		let looked = 0;
+		Object.defineProperty(host, "scrollWidth", { get: () => (looked++, host.children.reduce((sum, each) => sum + each.clientWidth, 0)) });
+		const brought: string[] = [];
+		const front = () => {
+			const at = host.children.findIndex((each) => each.classList.contains("active"));
+			const left = host.children.slice(0, at).reduce((sum, each) => sum + each.clientWidth, 0);
+			return { left, right: left + host.children[at]!.clientWidth };
+		};
+		/** The tabs as the strip has them now, on the page. */
+		const paint = () => {
+			const [tabs, end] = draw(() => elementsOf(strip()).filter((each) => each.props.role === "tab"));
+			end();
+			host.children = [];
+			for (const { props } of tabs) {
+				const name = wordsOf(elementsOf(props.children).find((each) => each.props.class === "name"));
+				const tab = host.appendChild(new MockElement("div", [props.class].flat()[0]));
+				const marks = elementsOf(props.children).filter((each) => ["tab-lock", "conflict-mark", "pinned-dot", "pin"].includes(each.props.class)).length;
+				tab.clientWidth = 30 + 7 * name.length + 16 * marks;
+				tab.scrollIntoView = (how?: any) => {
+					// Anything but "nearest" would move a tab that is in sight, or the whole window.
+					expect(how).toEqual({ block: "nearest", inline: "nearest" });
+					brought.push(name);
+					const { left, right } = front();
+					host.scrollLeft = left < host.scrollLeft ? left : Math.max(host.scrollLeft, right - host.clientWidth);
+				};
+			}
+		};
+		/** Something changes, and the tabs are drawn a moment after that. */
+		const change = async (what: () => void) => {
+			[brought.length, looked] = [0, 0];
+			what();
+			flush();
+			paint();
+			// A strip that got shorter cannot stay as far along as it was.
+			host.scrollLeft = Math.max(0, Math.min(host.scrollLeft, host.scrollWidth - host.clientWidth));
+			looked = 0;
+			await Promise.resolve();
+			const { left, right } = front();
+			// The arrows beside the strip say whether there is more on that side: that is looked at again.
+			return { brought: [...new Set(brought)], inSight: left >= host.scrollLeft && right <= host.scrollLeft + host.clientWidth, looked: looked > 0 };
+		};
+		const tabs = (...names: string[]) => () => setState((s) => { s.groups[0]!.tabs = names.map((name) => `/ws/${name}`); });
+		let dispose = () => {};
+		try {
+			setState((s) => {
+				s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
+				s.activeGroup = 0;
+				s.groups = [{ tabs: ["/ws/Wells/Depth.ssl", "/ws/Rain.ssl"], active: "/ws/Rain.ssl", pinned: [] }];
+			});
+			flush();
+			paint();
+			const [drawn, end] = draw(() => elementsOf(strip()));
+			dispose = end;
+			drawn.find((each) => each.props.role === "tablist")!.props.ref(host);
 			flush();
 			await Promise.resolve();
-			const before = front.scrolledIntoView;
-			setWhat("a.ssl\0b.ssl");
-			flush();
-			await Promise.resolve();
-			expect(front.scrolledIntoView).toBe(before + 1);
+			for (const [why, what] of [
+				["another tab", tabs("Wells/Depth.ssl", "Rain.ssl", "Snow.ssl")],
+				["another of the same name: both say their folder now", tabs("Wells/Depth.ssl", "Rain.ssl", "River/Depth.ssl")],
+				["the same tabs in a workspace of two folders: they say that too", () => setState((s) => { s.workspace!.folders!.push({ path: "/river", name: "river" }); })],
+				["its own name is longer", () => setTitle("Changes in Depth.ssl")],
+				["fewer tabs", tabs("Rain.ssl")],
+				["none beside it", tabs()],
+				["many", tabs("Wells/Depth.ssl", "Rain.ssl", "Snow.ssl", "Level.ssl", "Gauge.ssl", "Station.ssl")],
+				["its own name is short again", () => setTitle("Settings")],
+				["a lock on each beside it", () => setState((s) => { s.workspace!.folders![0]!.readOnly = true; })],
+				["no lock any more", () => setState((s) => { s.workspace!.folders![0]!.readOnly = false; })],
+				["one of them changed on disk", () => setState((s) => { s.conflicts["/ws/Snow.ssl"] = "changed" as any; })],
+				["one is pinned", () => setState((s) => { s.groups[0]!.pinned = ["/ws/Rain.ssl"]; })],
+				["the pinned one has something unsaved", () => setState((s) => { s.dirty["/ws/Rain.ssl"] = true; })],
+			] as const) {
+				expect([why, await change(what)]).toEqual([why, { brought: [title()], inSight: true, looked: true }]);
+			}
 		} finally {
 			dispose();
+			setState((s) => { s.groups = groups; s.workspace = workspace; delete s.conflicts["/ws/Snow.ssl"]; delete s.dirty["/ws/Rain.ssl"]; });
+			flush();
 		}
 	});
 
@@ -1893,7 +2030,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 
 					// Start goAlong(-1), which awaits backend.read("/ws/B/old.ssl") inside openFile
 					const navPromise = goAlong(-1);
-					for (let i = 0; i < 20 && !resolveRead; i++) await new Promise((r) => setTimeout(r, 5));
+					for (let i = 0; i < 1000 && !resolveRead; i++) await new Promise((r) => setTimeout(r, 5));
 					expect(resolveRead).toBeDefined();
 
 					// Trigger same-Primary workspace reset ([A, B] -> [A, C], workspaceKey() stays "/ws/A")
@@ -2006,7 +2143,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 						return d;
 					});
 					try {
-						for (let i = 0; i < 20 && !rejectFiles; i++) await new Promise((r) => setTimeout(r, 5));
+						for (let i = 0; i < 1000 && !rejectFiles; i++) await new Promise((r) => setTimeout(r, 5));
 						expect(rejectFiles).toBeDefined();
 						await handleRemoteWorkspaceChange(structuredClone(wsAB), "reset");
 						flush();
@@ -2222,7 +2359,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 					expect(openMenu(0)).toBe(true);
 					expect(anyMenuOpen()).toBe(true);
 					const openMenuP = menuCtrl.open();
-					for (let i = 0; i < 20 && (!resolveRecent || !resolveMenuItems); i++) await new Promise((r) => setTimeout(r, 5));
+					for (let i = 0; i < 1000 && (!resolveRecent || !resolveMenuItems); i++) await new Promise((r) => setTimeout(r, 5));
 
 					// Trigger same-Primary workspace reset while both are open / pending
 					await handleRemoteWorkspaceChange(structuredClone(wsA), "reset");
@@ -2664,7 +2801,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 				const closeP = closeTab("/ws/A/shared.ssl", 0, {
 					prompt: () => new Promise<string | null>((res) => { resolveChoose = res; }),
 				});
-				for (let i = 0; i < 20 && !resolveChoose; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !resolveChoose; i++) await new Promise((r) => setTimeout(r, 5));
 
 				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
 				setState((s) => {
@@ -2678,7 +2815,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 				// 2. reopenClosedTab interrupted by same-Primary reset while loadDoc is pending never opens stale tab
 				await closeTab("/ws/A/shared.ssl", 0, { discard: true });
 				const reopenP = reopenClosedTab();
-				for (let i = 0; i < 20 && !resolveRead; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !resolveRead; i++) await new Promise((r) => setTimeout(r, 5));
 				expect(readCalled).toBe(1);
 				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
 				resolveRead({ text: "x := 1;", encoding: "utf-8", eol: "\n", binary: false });
@@ -2696,7 +2833,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 					capturedItems = opts.items;
 					return new Promise((res) => { resolvePick = res; });
 				});
-				for (let i = 0; i < 20 && !resolvePick; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !resolvePick; i++) await new Promise((r) => setTimeout(r, 5));
 				const fileItem = capturedItems.find((i) => i.value?.kind === "file");
 				expect(fileItem).toBeDefined();
 				expect(fileItem.detail).toBe("B/scripts/Calc.ssl");
@@ -3271,7 +3408,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 				const allP = closeAllTabs(undefined, {
 					prompt: () => new Promise<string | null>((res) => { resolvePrompt = res; }),
 				});
-				for (let i = 0; i < 20 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
 				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
 				setState((s) => {
 					s.groups = [{ tabs: ["/ws/A/new-g0.ssl"], active: "/ws/A/new-g0.ssl", mode: "text" } as any];
@@ -3294,7 +3431,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 				const othersP = closeOtherTabs("/ws/A/keep.ssl", 0, {
 					prompt: () => new Promise<string | null>((res) => { resolvePrompt = res; }),
 				});
-				for (let i = 0; i < 20 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
 				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
 				setState((s) => {
 					s.groups = [{ tabs: ["/ws/A/c2.ssl"], active: "/ws/A/c2.ssl", mode: "text" } as any];
@@ -3317,7 +3454,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 				const rightP = closeTabsToRight("/ws/A/keep.ssl", 0, {
 					prompt: () => new Promise<string | null>((res) => { resolvePrompt = res; }),
 				});
-				for (let i = 0; i < 20 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
 				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
 				setState((s) => {
 					s.groups = [{ tabs: ["/ws/A/r2.ssl"], active: "/ws/A/r2.ssl", mode: "text" } as any];

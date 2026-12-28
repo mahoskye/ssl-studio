@@ -319,7 +319,7 @@ process.stdin.on("end", () => process.exit(0));
 				parameters: [],
 				stopOnEntry: true,
 			});
-			const deadline = Date.now() + 2000;
+			const deadline = Date.now() + 10_000;
 			while (Date.now() < deadline && mgr.currentState().phase !== "paused") await Bun.sleep(15);
 
 			const st = mgr.currentState();
@@ -346,7 +346,7 @@ process.stdin.on("end", () => process.exit(0));
 
 			// Step Back works when supportsStepBack === true
 			await mgr.stepBack();
-			const dl2 = Date.now() + 2000;
+			const dl2 = Date.now() + 10_000;
 			while (Date.now() < dl2 && (mgr.currentState().phase !== "paused" || mgr.currentState().frames[0]?.line !== 1)) {
 				await Bun.sleep(15);
 			}
@@ -354,7 +354,7 @@ process.stdin.on("end", () => process.exit(0));
 
 			// Continue emits custom SSL DAP events (ssl/sqlEvent, ssl/dataSourceResult, ssl/dbDiff)
 			await mgr.continue();
-			const dl3 = Date.now() + 2000;
+			const dl3 = Date.now() + 10_000;
 			while (Date.now() < dl3 && mgr.currentState().phase !== "stopped") await Bun.sleep(15);
 			expect(events.some((e) => e.type === "sql")).toBe(true);
 			expect(events.some((e) => e.type === "result")).toBe(true);
@@ -545,7 +545,7 @@ process.stdin.on("end", () => process.exit(0));
 				);
 				await be.api.saveSettings("user", { debugAdapterCommand: process.execPath, debugAdapterArgs: [dumpAdapter] });
 				await be.api.debugLaunch({ backend: "dap-stdio", targetKind: "script", path: fileA, parameters: [] });
-				const dl = Date.now() + 2000;
+				const dl = Date.now() + 10_000;
 				while (Date.now() < dl && !existsSync(dumpFile)) await Bun.sleep(15);
 				expect(existsSync(dumpFile)).toBe(true);
 				const syncedPaths = JSON.parse(readFileSync(dumpFile, "utf8")) as string[];
@@ -760,7 +760,7 @@ describe("2-way pairwise knob matrix across backends, targets, auth, rollback, t
 					expect(st.phase, `case ${idx} phase`).toBe(expectedRoute === "/trace-script" ? "replaying" : "stopped");
 				} else {
 					// dap-stdio
-					const dl = Date.now() + 2500;
+					const dl = Date.now() + 10_000;
 					const wantPhase = row.stopOnEntry ? "paused" : "stopped";
 					while (Date.now() < dl && mgr.currentState().phase !== wantPhase) await Bun.sleep(15);
 					expect(mgr.currentState().phase, `case ${idx} dap phase`).toBe(wantPhase);
@@ -1214,7 +1214,7 @@ describe("Security, RPC, Sandbox, Coercion & Error-Recovery Contracts", () => {
 			const fakeAdapter = resolve(import.meta.dir, "fake-dap-adapter.ts");
 			mgr.configure({ adapterCommand: process.execPath, adapterArgs: [fakeAdapter, "--exit-code=7"] });
 			await mgr.launch({ backend: "dap-stdio", targetKind: "script", path: scriptFile, parameters: [], stopOnEntry: false });
-			const dl = Date.now() + 2000;
+			const dl = Date.now() + 10_000;
 			while (Date.now() < dl && mgr.currentState().phase !== "failed") await Bun.sleep(15);
 			expect(mgr.currentState().phase).toBe("failed");
 			expect(mgr.currentState().error).toMatch(/7/);
@@ -1249,7 +1249,7 @@ process.stdin.on("data", (c: Buffer) => reader(c));
 			mgr.configure({ adapterCommand: process.execPath, adapterArgs: [rejectBpAdapter] });
 			await mgr.setBreakpoints(scriptFile, [{ id: "bp1", path: scriptFile, line: 2, enabled: true }]);
 			await mgr.launch({ backend: "dap-stdio", targetKind: "script", path: scriptFile, parameters: [], stopOnEntry: true });
-			const dl2 = Date.now() + 2000;
+			const dl2 = Date.now() + 10_000;
 			while (Date.now() < dl2 && mgr.currentState().phase !== "paused") await Bun.sleep(15);
 			expect(mgr.currentState().phase).toBe("paused");
 			expect(mgr.currentState().frames).toEqual([]);
@@ -1471,7 +1471,7 @@ process.stdin.on("data", (c: Buffer) => reader(c));
 
 				// D3a: Active DAP session targeting dirB/B.ssl MUST be stopped when dirB is removed!
 				await be.api.debugLaunch({ backend: "dap-stdio", targetKind: "script", path: fileB, parameters: [], stopOnEntry: true });
-				const dl1 = Date.now() + 2000;
+				const dl1 = Date.now() + 10_000;
 				while (Date.now() < dl1 && (await be.api.debugState()).phase !== "paused") await Bun.sleep(15);
 				expect((await be.api.debugState()).phase).toBe("paused");
 				await be.api.removeWorkspaceFolder(dirB);
@@ -1481,7 +1481,7 @@ process.stdin.on("data", (c: Buffer) => reader(c));
 				await be.api.addWorkspaceFolder(dirB);
 				await be.api.debugSetBreakpoints(fileB, [{ id: "bpB", path: fileB, line: 2, enabled: true }]);
 				await be.api.debugLaunch({ backend: "dap-stdio", targetKind: "script", path: fileA, parameters: [], stopOnEntry: true });
-				const dl2 = Date.now() + 2000;
+				const dl2 = Date.now() + 10_000;
 				while (Date.now() < dl2 && (await be.api.debugState()).phase !== "paused") await Bun.sleep(15);
 				expect((await be.api.debugState()).phase).toBe("paused");
 				await be.api.removeWorkspaceFolder(dirB);

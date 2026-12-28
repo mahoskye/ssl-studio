@@ -13,7 +13,7 @@ import {
 	syncPlanMermaidInMarkdown,
 } from "../src/view/plan/assist";
 import { assembleScript, bannerFor, judgeUnit, runFileName, scriptOf, type BuildUnit, type Judged } from "../src/view/plan/build";
-import { builtOf, planPaths, type Reading } from "../src/view/plan/built";
+import { builtOf, MAX_PATH_STEPS, planPaths, type Reading } from "../src/view/plan/built";
 import { chartGraph, offsetFor, sizeNode } from "../src/view/plan/chart";
 import {
 	addAfter,
@@ -264,8 +264,16 @@ describe("R3B — model.ts validation, serialization, graph edits, and JSON scan
 	});
 });
 
+/** What the walk comes to, and how many steps it takes: it reads the words of a step once each time it comes to it. */
+function walked(plan: Plan, walk: (plan: Plan) => ReturnType<typeof planPaths>) {
+	let steps = 0;
+	const nodes = plan.nodes.map((node) => ({ ...node, get text() { return steps++, node.text; } }));
+	const result = walk({ ...plan, nodes });
+	return { result, steps };
+}
+
 describe("R3B — built.ts planPaths budget & builtOf validation", () => {
-	test("planPaths completes in <50ms on a 20-decision chain ending in a dangling edge", () => {
+	test("planPaths keeps to its steps on a 20-decision chain ending in a dangling edge", () => {
 		const nodes: Plan["nodes"] = [{ id: "s", kind: "start", text: "Start" }];
 		const edges: Plan["edges"] = [];
 		let prev = "s";
@@ -293,13 +301,14 @@ describe("R3B — built.ts planPaths budget & builtOf validation", () => {
 		edges.push({ from: prev, to: "ghost-missing-node" });
 
 		const plan: Plan = { version: 1, title: "Dense Dangling", groups: [], nodes, edges };
-		const t0 = performance.now();
-		const result = planPaths(plan);
-		const elapsed = performance.now() - t0;
+		const { result, steps } = walked(plan, (given) => planPaths(given));
 
-		expect(elapsed).toBeLessThan(50);
+		expect(steps).toBeLessThanOrEqual(MAX_PATH_STEPS);
 		expect(result.paths.length).toBe(24);
 		expect(result.truncated).toBe(true);
+		// And with no end to the ways that may be listed, it is the steps that end the walk, and not the chart's million ways.
+		const short = walked(plan, (given) => planPaths(given, Number.POSITIVE_INFINITY, 500));
+		expect({ steps: short.steps, truncated: short.result.truncated }).toEqual({ steps: 500, truncated: true });
 	});
 
 	test("planPaths enforces hard step budget on dense cyclic graphs", () => {
@@ -313,11 +322,9 @@ describe("R3B — built.ts planPaths budget & builtOf validation", () => {
 			}
 		}
 		const plan: Plan = { version: 1, title: "Clique", groups: [], nodes, edges };
-		const t0 = performance.now();
-		const result = planPaths(plan, 24, 5000);
-		const elapsed = performance.now() - t0;
+		const { result, steps } = walked(plan, (given) => planPaths(given, 24, 5000));
 
-		expect(elapsed).toBeLessThan(100);
+		expect(steps).toBeLessThanOrEqual(5000);
 		expect(result.truncated).toBe(true);
 	});
 

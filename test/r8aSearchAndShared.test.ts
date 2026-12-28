@@ -20,25 +20,23 @@ import {
 import { dirName, isInside, relativePath, relativeTo } from "../src/shared/paths";
 import { excerptForMatch, SEARCH_LINE_WINDOW, searchPattern } from "../src/shared/searchPattern";
 import { byLine, markedColumns, parseDocFilterTokens, resolveSearchQuery, segments, stripTokenSpans } from "../src/view/panels/searchLines";
+import { growth, LINEAR, matchesBegun } from "./growth";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "ssl-studio-r8a-"));
 afterAll(() => rmSync(tmpRoot, { recursive: true, force: true }));
 
 describe("R8A Defect 1 — fileGlob ReDoS, nested braces, leading slashes & workspace path allowlist", () => {
 	test("collapses consecutive stars and repeated **/ runs without exponential backtracking", () => {
-		const evilGlob = `${"**/".repeat(30)}target.ssl`;
-		const matcher = globMatcher(evilGlob);
-		const deepPath = `${"a/".repeat(40)}miss.ssl`;
-		const t0 = performance.now();
-		expect(matcher(deepPath)).toBe(false);
+		// Longer and longer paths first: one way after another would not come to an end with the forty below.
+		const matcher = globMatcher(`${"**/".repeat(30)}target.ssl`);
+		expect(growth((n) => `${"a/".repeat(n)}miss.ssl`, matcher)).toBeLessThan(LINEAR);
+		expect(matcher(`${"a/".repeat(40)}miss.ssl`)).toBe(false);
 		expect(matcher(`${"a/".repeat(40)}target.ssl`)).toBe(true);
-		expect(performance.now() - t0).toBeLessThan(200);
 
 		const stars = globMatcher(`${"*".repeat(40)}needle`);
-		const t1 = performance.now();
+		expect(growth((n) => `${"x".repeat(n)}miss`, stars)).toBeLessThan(LINEAR);
 		expect(stars(`${"x".repeat(80)}miss`)).toBe(false);
 		expect(stars(`${"x".repeat(80)}needle`)).toBe(true);
-		expect(performance.now() - t1).toBeLessThan(200);
 	});
 
 	test("parses nested braces with balanced depth", () => {
@@ -110,16 +108,8 @@ describe("R8A Defect 1 — fileGlob ReDoS, nested braces, leading slashes & work
 		expect(litHits).toHaveLength(1);
 		expect(litHits[0]!.column).toBe(30_001);
 
-		// Safety time budget stops catastrophic regex promptly.
-		const origTimeout = WorkspaceFiles.searchTimeoutMs;
-		WorkspaceFiles.searchTimeoutMs = 80;
-		try {
-			const t0 = performance.now();
-			await ws.search("(a+)+$", { regex: true, paths: ["slow.txt"] });
-			expect(performance.now() - t0).toBeLessThan(4000);
-		} finally {
-			WorkspaceFiles.searchTimeoutMs = origTimeout;
-		}
+		// Safety time budget stops a catastrophic regex: with the time up after its first line, the other 120 are not begun.
+		expect(await matchesBegun("(a+)+$", () => ws.search("(a+)+$", { regex: true, paths: ["slow.txt"] }))).toBe(1);
 	});
 });
 

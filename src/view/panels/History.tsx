@@ -12,7 +12,7 @@ import { closeReview, currentReviewSync, openComparison, openReview, review, typ
 import { gitStatus, gitVersion, refreshGit, repoForPath } from "../git";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
-import { activeDoc, activePath, applyText, canonical, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, relativeInWorkspace, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 import {
 	createHistoryReviewTracker,
 	filterHistoryTimeline,
@@ -102,6 +102,8 @@ export type HistoryController = {
 	deleteSnapshot: (snap: Loaded<Snapshot>) => Promise<void>;
 	clearFileHistory: (keepPinned: boolean) => Promise<void>;
 	clearWorkspaceHistory: () => Promise<void>;
+	openSnapshotMenu: (snap: Loaded<Snapshot>, at: Point) => Promise<void>;
+	openCommitMenu: (commit: Loaded<GitCommit>, at: Point) => Promise<void>;
 	refreshAll: () => void;
 };
 
@@ -356,7 +358,9 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	/** The file a row acts on: the one it was loaded for. A row of another file's history does nothing but say so. */
 	const fileOf = (row: { forPath: string }): string | null => {
 		if (stillFor(row.forPath, activePath())) return row.forPath;
-		notify(`That entry is from the history of ${baseName(row.forPath)}, which is not the file that is open now.`);
+		// The one that is open can have the same name, in another folder: then each is named with its place.
+		const alike = baseName(row.forPath) === baseName(activePath() ?? "");
+		notify(`That entry is from the history of ${alike ? relativeInWorkspace(row.forPath) : baseName(row.forPath)}, which is not the file that is open now.`);
 		return null;
 	};
 
@@ -1228,6 +1232,8 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		clearFileHistory,
 		clearWorkspaceHistory,
 		refreshAll,
+		openSnapshotMenu,
+		openCommitMenu,
 	});
 
 	return (

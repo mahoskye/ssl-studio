@@ -14,6 +14,7 @@ import { compareVersions } from "../src/bun/tools";
 import { fitWindow } from "../src/bun/window";
 import { HOUSE_STYLE } from "../src/shared/styleProfile";
 import { unreadable as closeToAll } from "./machine";
+import { withoutTimeouts } from "./growth";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-studio-r1b-"));
 afterAll(() => rmSync(rootTmp, { recursive: true, force: true }));
@@ -539,15 +540,21 @@ describe("version comparison and Agent startup / synchronous dispose", () => {
 
 	test("Agent.dispose() kills its subprocess synchronously without waiting for a 3s timer", async () => {
 		process.env.FAKE_VERSION = "2.2.5";
+		// The stand-in does not end by itself when nobody listens to it any more.
+		process.env.FAKE_STAYS = "1";
 		activeAgent = new Agent(() => {}, () => rootTmp, fakeOpencode);
 		await activeAgent.call("start", []);
 		const proc = (activeAgent as any).proc;
 		expect(proc).toBeDefined();
-		const startedAt = Date.now();
-		activeAgent.dispose();
-		activeAgent = undefined;
-		await Promise.race([proc.exited, new Promise((_, rej) => setTimeout(() => rej(new Error("child process was not killed synchronously")), 1000))]);
-		expect(Date.now() - startedAt).toBeLessThan(1000);
+		// No timer of the app's runs after this: what has not been told to end by the time dispose() is back never is.
+		try {
+			await withoutTimeouts(0, async () => activeAgent!.dispose());
+			activeAgent = undefined;
+			expect(await Promise.race([proc.exited.then(() => "ended"), Bun.sleep(10_000)])).toBe("ended");
+		} finally {
+			delete process.env.FAKE_STAYS;
+			proc.kill(9);
+		}
 	});
 });
 

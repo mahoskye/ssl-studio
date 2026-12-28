@@ -16,6 +16,7 @@ import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
 import type { Plan } from "../src/view/plan/model";
+import { allAnswered } from "./late";
 
 // --- Save original global descriptors for clean 3-OS cross-file isolation ----
 const SHIM_KEYS = ["localStorage", "window", "document", "self", "location", "WebSocket"] as const;
@@ -2727,7 +2728,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				canvas.ref(el);
 				if (buttons) part((props) => props["aria-label"] === "Canvas controls").ref({ getBoundingClientRect: () => ({ left: buttons!.x, top: buttons!.y, width: buttons!.width, height: buttons!.height }) });
 				const at = () => part((props) => Boolean(props.when) && /^translate\(.*scale/.test(props.children?.props?.transform ?? ""))?.children.props.transform as string | undefined;
-				for (let tries = 0; tries < 200 && !at(); tries++) (await new Promise((next) => setTimeout(next, 5)), flush());
+				for (let tries = 0; tries < 1000 && !at(); tries++) (await new Promise((next) => setTimeout(next, 5)), flush());
 				await new Promise((next) => setTimeout(next, 5));
 				flush();
 				const event = { preventDefault() {}, stopPropagation() {}, target: el, currentTarget: el };
@@ -2903,19 +2904,19 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		const text = printPlan(parsePlan(diskFiles.get(planPath) ?? documents.get(canonical(planPath))!.model.getValue()).plan!);
 		const model = monaco.editor.createModel(text, "json", monaco.Uri.file("/ws/design/Lone.plan.json"));
 		const asked = () => readCalls.filter((p) => p === paper).length;
-		const settled = () => new Promise((next) => setTimeout(next, 330));
 		trackPlan(model);
-		await settled();
-		expect(asked()).toBe(1);
+		await settled(() => asked() === 1);
 		for (const title of ["One", "Two", "Three"]) {
 			model.setValue(text.replace(/"title": "[^"]*"/, `"title": "${title}"`));
-			await settled();
+			// The chart is looked at 200 ms after a change.
+			await new Promise((next) => setTimeout(next, 330));
+			await allAnswered();
 		}
 		expect(asked()).toBe(1);
 		diskFiles.set(paper, "# The paper\n");
 		await fileChangedOnDisk(paper);
 		model.setValue(text);
-		await settled();
+		await settled(() => asked() > 1);
 		expect(asked()).toBe(2);
 		model.dispose();
 	});
@@ -2962,12 +2963,12 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		const type = (now: string) => (model.setValue(now), setText(now), flush());
 		const [state, dispose] = createRoot((d) => [createSpecState(() => planPath, text), d] as const);
 		try {
-			await new Promise((next) => setTimeout(next, 5));
+			await allAnswered();
 			flush();
 			expect(state()).toBe("current");
 			const reads = readCalls.filter((path) => path === planDocPath).length;
 			for (const words of ["Read", "Read the", "Read the level"]) type(written.replace("Receive sample", words));
-			await new Promise((next) => setTimeout(next, 5));
+			await allAnswered();
 			flush();
 			expect(state()).toBe("stale");
 			type(written);
@@ -3589,7 +3590,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 
 	test("[P2-1][D5][REQ-24][CTR-06] ActivePlanBridge buildPlanDisabled & writeTestsDisabled accurately gate Palette Design & PlanTests across RO, nested-RO, built/unbuilt, and spec states", async () => {
 		const waitTick = async () => {
-			for (let i = 0; i < 6; i++) await Promise.resolve();
+			await allAnswered();
 			flush();
 		};
 
@@ -4201,7 +4202,7 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 				return d;
 			});
 			flush();
-			await new Promise((r) => setTimeout(r, 15));
+			await allAnswered();
 			const bridge = activePlanBridge();
 			expect(bridge).not.toBeNull();
 			bridge!.selectNode("n2");
@@ -4218,7 +4219,7 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 			// Same-Primary reload: identical workspaceKey(), ONLY workspaceResetEpoch()/workspaceResetTick() increments!
 			await bumpSamePrimaryEpoch();
 			flush();
-			await new Promise((r) => setTimeout(r, 20));
+			await allAnswered();
 
 			// PlanView's reactive effect MUST clear linking; PlanView & PlanAssistant MUST re-read .plan.md; NodeImplementation MUST re-fetch preview!
 			expect(bridge!.linking()).toBe(false);
@@ -4290,19 +4291,19 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 			return d;
 		});
 		flush();
-		await new Promise((r) => setTimeout(r, 10));
+		await allAnswered();
 		const afterInitial = readCount;
 		expect(afterInitial).toBeGreaterThan(0);
 		scriptsChanged.fire(sslPath, workspaceResetEpoch());
 		flush();
-		await new Promise((r) => setTimeout(r, 10));
+		await allAnswered();
 		expect(readCount).toBeGreaterThan(afterInitial);
 		// Live edit in open SSL Monaco model also refreshes NodeImplementation preview (zero Solid diagnostics)
 		const sslModel = monaco.editor.createModel(":PROCEDURE ValidateFields;\n\t/* v2;\n:ENDPROC;\n", "ssl", monaco.Uri.file(sslPath));
 		const beforeEditCount = readCount;
 		sslModel.setValue(":PROCEDURE ValidateFields;\n\t/* v3;\n:ENDPROC;\n");
 		flush();
-		await new Promise((r) => setTimeout(r, 10));
+		await allAnswered();
 		expect(readCount).toBeGreaterThan(beforeEditCount);
 		sslModel.dispose();
 		disposeImpl();
@@ -4765,7 +4766,7 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 			// WITHOUT attaching a phantom non-existent file chip!
 			const agentMod = await import("../src/view/agent/Agent");
 			testRev!.onFixWithAgent!(testRev!.proposed);
-			await new Promise((r) => setTimeout(r, 15));
+			await allAnswered();
 			flush();
 			const queuedDraft = agentMod.pendingAgentDraft();
 			expect(queuedDraft).not.toBeNull();

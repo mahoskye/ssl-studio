@@ -315,6 +315,7 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Order of changes | New files at the end | By path, folder by folder, new ones among the rest, as in VS Code (`REQ-01`). |
 | `2026-12-28` | Rows of the list | Made anew each time | A row stays the same while its file is listed; a press on it is not lost (`REQ-04`). |
 | `2026-12-28` | After Stage change | Keyboard on nothing | The comparison has the keyboard again, and a press too many opens nothing (`REQ-15`). |
+| `2026-12-28` | Folder while pulling | Pulling, for ever | The step ends with what git said when a folder comes to the project meanwhile (`REQ-21`). |
 
 ## 6. Verification & Traceability
 

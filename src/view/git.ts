@@ -597,8 +597,9 @@ export async function commit(message: string, repoRoot?: string, amend?: string)
 
 /** One step over the network, with the panel saying so meanwhile and what git said kept in Output. Null when the workspace went away. */
 export async function remoteStep(step: RemoteStep, repoRoot?: string, options?: RemoteOptions): Promise<GitRemoteResult | null> {
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const epoch = resetEpoch;
+	// A folder that came to the project meanwhile takes nothing from the answer: only another project does.
+	const isStale = () => epoch !== resetEpoch;
 	const key = canonical(repoRoot ?? snapshot(state).workspace?.root ?? "");
 	setRemoteSteps((all) => ({ ...all, [key]: step }));
 	try {
@@ -614,6 +615,7 @@ export async function remoteStep(step: RemoteStep, repoRoot?: string, options?: 
 		await refreshGit();
 		return isStale() ? null : res;
 	} finally {
+		// In another project nothing is under way, or another step is.
 		if (!isStale())
 			setRemoteSteps((all) => {
 				const next = { ...all };

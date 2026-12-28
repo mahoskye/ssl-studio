@@ -326,6 +326,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-28` | Fix, Link, callouts | No keyboard | It goes to the next link of the list, and to the callout whose kind was changed (`REQ-13`). |
 | `2026-12-28` | Head at the right | Left of its numbers | The words over a column that is aligned to the right stand over its numbers (`REQ-03`). |
 | `2026-12-28` | Uses, filter's cross | Keyboard on nothing | The box of the filter keeps it (`REQ-12`). |
+| `2026-12-28` | Line of brackets | Late at each letter | Pairs are found in one pass, so a long line of open ones holds nothing up (`REQ-02`). |
 
 ---
 

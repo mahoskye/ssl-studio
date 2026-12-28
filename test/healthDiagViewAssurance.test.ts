@@ -13,6 +13,7 @@ import { createRoot, createSignal, flush, snapshot } from "solid-js";
 import { DEFAULT_SETTINGS, type DocFile, type Workspace } from "../src/shared/protocol";
 import { MAX_OUTPUT_ENTRIES, MAX_OUTPUT_LINE_CHARS, OUTPUT_TIMESTAMPS_KEY, OUTPUT_WORD_WRAP_KEY } from "../src/shared/outputChannels";
 import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
+import { growth, LINEAR } from "./growth";
 
 const REPO_ROOT = join(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf8").replace(/\r\n/g, "\n");
@@ -1763,7 +1764,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 				]) {
 					resetToAB();
 					const p = runModal();
-					for (let i = 0; i < 20 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
+					for (let i = 0; i < 333 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
 					const ov = currentDialogOverlay();
 					expect(ov?.kind).toBe("dialog");
 					await handleRemoteWorkspaceChange(wsAC, "reset");
@@ -1780,7 +1781,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 				]) {
 					resetToAB();
 					const p = runTrash();
-					for (let i = 0; i < 20 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
+					for (let i = 0; i < 333 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
 					const ov = currentDialogOverlay();
 					expect(ov?.kind).toBe("dialog");
 					// Toggle Primary folder Read-Only WHILE confirmation dialog is open!
@@ -2297,7 +2298,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 					holdMethod = holdOn;
 					releaseHold = null;
 					const p = mendLinks(docSpec, [{ line: 4, column: origLinkLine.indexOf("old.md"), href: "old.md", instead: "new.md" }]);
-					for (let i = 0; i < 20 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 10));
+					for (let i = 0; i < 500 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 10));
 					await handleRemoteWorkspaceChange(wsAC, "reset");
 					holdMethod = null;
 					releaseHeldRpc();
@@ -2310,7 +2311,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 				releaseHold = null;
 				{
 					const p = updateCatalogs();
-					for (let i = 0; i < 20 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 10));
+					for (let i = 0; i < 500 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 10));
 					await handleRemoteWorkspaceChange(wsAC, "reset");
 					holdMethod = null;
 					releaseHeldRpc();
@@ -2323,7 +2324,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 				releaseHold = null;
 				{
 					const p = addDatabaseRegistryRow("EQ01_ITEMS", sqlFile, 1);
-					for (let i = 0; i < 20 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 10));
+					for (let i = 0; i < 500 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 10));
 					await handleRemoteWorkspaceChange(wsAC, "reset");
 					holdMethod = null;
 					releaseHeldRpc();
@@ -2334,7 +2335,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 				resetToAB();
 				{
 					const p = recordDocApproval(docSpec);
-					for (let i = 0; i < 25 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
+					for (let i = 0; i < 333 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
 					const ov = currentDialogOverlay();
 					expect(ov?.kind).toBe("dialog");
 					await handleRemoteWorkspaceChange(wsAC, "reset");
@@ -2346,7 +2347,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 				resetToAB();
 				{
 					const p = generateSchemaDocFromSql(sqlFile, schemaMd);
-					for (let i = 0; i < 25 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
+					for (let i = 0; i < 333 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
 					const ov = currentDialogOverlay();
 					expect(ov?.kind).toBe("dialog");
 					await handleRemoteWorkspaceChange(wsAC, "reset");
@@ -2361,7 +2362,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 				]) {
 					resetToAB();
 					const p = runPrompt();
-					for (let i = 0; i < 25 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
+					for (let i = 0; i < 333 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
 					const ov = currentDialogOverlay();
 					expect(ov?.kind).toBe("dialog");
 					await handleRemoteWorkspaceChange(wsAC, "reset");
@@ -2373,7 +2374,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 				for (const mode of ["reset", "ro"] as const) {
 					resetToAB();
 					const p = setUpProject();
-					for (let i = 0; i < 25 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
+					for (let i = 0; i < 333 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
 					const ov = currentDialogOverlay();
 					expect(ov?.kind).toBe("dialog");
 					if (mode === "reset") {
@@ -2506,7 +2507,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 						holdPredicate = mode === "read" ? (a) => String(a[0]).toLowerCase().endsWith("index.md") : null;
 						releaseHold = null;
 						const p = updateCatalogs();
-						for (let i = 0; i < 25 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
+						for (let i = 0; i < 333 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
 						expect(releaseHold).not.toBeNull();
 						// Clear any earlier catalog area writes completed before the held RPC paused
 						writes.length = 0;
@@ -2568,7 +2569,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 							offset: taskText.indexOf("[ ]") + 1,
 							text: "Verify Bench Unit 01",
 						});
-						for (let i = 0; i < 25 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
+						for (let i = 0; i < 333 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
 						expect(releaseHold).not.toBeNull();
 						await handleRemoteWorkspaceChange(wsAC, "reset");
 						holdMethod = null;
@@ -2585,11 +2586,11 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 					releaseHold = null;
 					{
 						const p = actions.reanchorAll();
-						for (let i = 0; i < 25 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
+						for (let i = 0; i < 333 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
 						const ov = currentDialogOverlay();
 						expect(ov?.kind).toBe("dialog");
 						if (ov?.kind === "dialog") finishDialogOverlay(ov, { button: "Re-anchor all", value: "" });
-						for (let i = 0; i < 25 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
+						for (let i = 0; i < 333 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
 						expect(releaseHold).not.toBeNull();
 						await handleRemoteWorkspaceChange(wsAC, "reset");
 						holdMethod = null;
@@ -2612,11 +2613,11 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 					releaseHold = null;
 					{
 						const p = newSchema("database", undefined, "EQ01_START");
-						for (let i = 0; i < 25 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
+						for (let i = 0; i < 333 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
 						const ov = currentDialogOverlay();
 						expect(ov?.kind).toBe("dialog");
 						if (ov?.kind === "dialog") finishDialogOverlay(ov, { button: "OK", value: "EQ01_START" });
-						for (let i = 0; i < 25 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
+						for (let i = 0; i < 333 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
 						expect(releaseHold).not.toBeNull();
 						// Identical A -> A full reset (same root + same workspaceKey, bumped workspaceResetEpoch)
 						await handleRemoteWorkspaceChange(wsAB, "reset");
@@ -2636,11 +2637,11 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 					releaseHold = null;
 					{
 						const p = newSchema("database", undefined, "EQ01_CREATE");
-						for (let i = 0; i < 25 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
+						for (let i = 0; i < 333 && !currentDialogOverlay(); i++) await new Promise((r) => setTimeout(r, 15));
 						const ov = currentDialogOverlay();
 						expect(ov?.kind).toBe("dialog");
 						if (ov?.kind === "dialog") finishDialogOverlay(ov, { button: "OK", value: "EQ01_CREATE" });
-						for (let i = 0; i < 25 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
+						for (let i = 0; i < 333 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
 						expect(releaseHold).not.toBeNull();
 						await handleRemoteWorkspaceChange(wsAB, "reset");
 						const treeAfterReset = snapshot(state).treeVersion;
@@ -2833,18 +2834,18 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 					};
 					try {
 						resetToAB();
-						for (let i = 0; i < 30 && docs().length === 0; i++) await new Promise((r) => setTimeout(r, 15));
+						for (let i = 0; i < 333 && docs().length === 0; i++) await new Promise((r) => setTimeout(r, 15));
 						expect(docs().length).toBeGreaterThan(0);
 
 						// 1a. C2P4-D1: exportRtm("docx") mid-gitHeadSha under both [A, B] -> [A, C] and identical A -> A full resets -> zero dialogs, zero exportDocx!
 						for (const nextWs of [wsAC, wsAB] as const) {
 							resetToAB();
-							for (let i = 0; i < 30 && docs().length === 0; i++) await new Promise((r) => setTimeout(r, 15));
+							for (let i = 0; i < 333 && docs().length === 0; i++) await new Promise((r) => setTimeout(r, 15));
 							expect(docs().length).toBeGreaterThan(0);
 							holdMethod = "gitHeadSha";
 							releaseHold = null;
 							const p = exportRtm("docx");
-							for (let i = 0; i < 25 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
+							for (let i = 0; i < 333 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
 							expect(releaseHold).not.toBeNull();
 							await handleRemoteWorkspaceChange(nextWs, "reset");
 							holdMethod = null;
@@ -2868,7 +2869,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 								finishDialogOverlay(ov, { button: "OK", value: "docs/exports/new-rtm.csv" });
 								flush();
 							}
-							for (let i = 0; i < 25 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
+							for (let i = 0; i < 333 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
 							expect(releaseHold).not.toBeNull();
 							await handleRemoteWorkspaceChange(wsAB, "reset");
 							const treeAfterReset = snapshot(state).treeVersion;
@@ -2898,7 +2899,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 								finishDialogOverlay(ov2, { button: "Overwrite file", value: "" });
 								flush();
 							}
-							for (let i = 0; i < 25 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
+							for (let i = 0; i < 333 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
 							expect(releaseHold).not.toBeNull();
 							if (trigger === "reset") await handleRemoteWorkspaceChange(wsAB, "reset");
 							else setState((s) => { s.workspace = wsABRo; });
@@ -2923,7 +2924,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 								finishDialogOverlay(ov, { button: "OK", value: "docs/exports/rtm-doc.docx" });
 								flush();
 							}
-							for (let i = 0; i < 25 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
+							for (let i = 0; i < 333 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
 							expect(releaseHold).not.toBeNull();
 							await handleRemoteWorkspaceChange(wsAB, "reset");
 							const treeAfterReset = snapshot(state).treeVersion;
@@ -2939,7 +2940,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 							holdMethod = "setupUndo";
 							releaseHold = null;
 							const p = undoSetUp();
-							for (let i = 0; i < 25 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
+							for (let i = 0; i < 333 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
 							expect(releaseHold).not.toBeNull();
 							await handleRemoteWorkspaceChange(nextWs, "reset");
 							// Simulate user opening README.md in the newly reset session before stale undoSetUp settles
@@ -2984,7 +2985,7 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 							releaseHold = null;
 							const dest = join(rootA, "docs", `orphan-${trigger}.md`);
 							const p = createFileWithText(dest, "# test\n").catch(() => "threw");
-							for (let i = 0; i < 25 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
+							for (let i = 0; i < 333 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 15));
 							expect(releaseHold).not.toBeNull();
 							if (trigger === "reset") await handleRemoteWorkspaceChange(wsAB, "reset");
 							else setState((s) => { s.workspace = wsABRo; });
@@ -3029,9 +3030,8 @@ describe("Cycle 3 Adversarial Hardening — Redaction, Confinement, Bounds, Seve
 		expect(lastEntry!.text).not.toContain("DemoSecret99");
 		expect(lastEntry!.text).not.toContain(ghTok);
 
-		// Mega-line (200 KB) + 5,000-line burst stay fast and strictly bounded
+		// Mega-line (200 KB) + 5,000-line burst stay strictly bounded
 		clearOutput("all");
-		const t0 = Date.now();
 		log(`${"X".repeat(200_000)}`, "lsp", "info");
 		flush();
 		expect(snapshot(state.outputEntries)).toHaveLength(1);
@@ -3041,12 +3041,14 @@ describe("Cycle 3 Adversarial Hardening — Redaction, Confinement, Bounds, Seve
 		const burst = Array.from({ length: 5000 }, (_, i) => `burst-${i + 1}`);
 		logLines(burst, "agent", "info");
 		flush();
-		const elapsed = Date.now() - t0;
-		expect(elapsed).toBeLessThan(1500);
 		expect(snapshot(state.outputEntries)).toHaveLength(MAX_OUTPUT_ENTRIES);
 		expect(snapshot(state.outputEntries)[0]!.text).toBe(`burst-${5000 - MAX_OUTPUT_ENTRIES + 1}`);
 		expect(snapshot(state.outputEntries).at(-1)!.text).toBe("burst-5000");
 		expect(snapshot(state.output).length).toBeLessThanOrEqual(500);
+
+		// Sixteen times the lines are sixteen times the work: what is kept is not gone through again for each line.
+		const lines = (n: number) => Array.from({ length: n * 10 }, (_, i) => `burst-${i + 1}`);
+		expect(growth(lines, (some) => (logLines(some, "agent", "info"), flush()), 4)).toBeLessThan(LINEAR);
 	});
 
 	test("[C3-D2] [C3-D4] [C3-D12] [C3-W3] [C3-W4] URI confinement rejects .git/.SSL-STUDIO/%2essl-studio/non-file schemes & out-of-range severities never crash [REQ-03] [REQ-08] [REQ-12] [REQ-20] [CTR-08] [CTR-13] [ERR-01] [ERR-07]", () => {

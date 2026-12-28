@@ -16,20 +16,18 @@ import { jsonProblem } from "../src/shared/jsonCheck";
 import { formatJson } from "../src/shared/jsonFormat";
 import { getPath, HOUSE_STYLE, setPath } from "../src/shared/styleProfile";
 import { xmlProblem } from "../src/shared/xmlCheck";
+import { growth, LINEAR } from "./growth";
 
 describe("R2B: codeTokens & fencedFormat (ReDoS and CommonMark accuracy)", () => {
 	test("parseFenceOpen runs in linear time on 1000+ leading quote markers", () => {
-		const nonFence = `${"> ".repeat(2000)}not a fence`;
-		const quotedFence = `${"> ".repeat(1500)}\`\`\`js`;
-		const start = performance.now();
-		expect(parseFenceOpen(nonFence)).toBeNull();
-		const parsed = parseFenceOpen(quotedFence);
-		const elapsedMs = performance.now() - start;
-
-		expect(parsed).not.toBeNull();
-		expect(parsed?.lang).toBe("js");
-		expect(scanQuotePrefix(parsed!.quotePrefix).depth).toBe(1500);
-		expect(elapsedMs).toBeLessThan(200);
+		const quotes = "> ".repeat(1500);
+		expect(parseFenceOpen(`${quotes}\`\`\`js`)).toEqual({ quotePrefix: quotes, fence: "```", fenceChar: "`", fenceLen: 3, lang: "js" });
+		expect(scanQuotePrefix(quotes)).toEqual({ prefix: quotes, depth: 1500, offset: 3000 });
+		expect(parseFenceOpen(`${quotes}not a fence`)).toBeNull();
+		// Sixteen times the marks is sixteen times the work, not 256 times.
+		for (const [mark, end] of [["> ", "not a fence"], [">", "not a fence"], [">\t", "```js"], ["> ", "``"], [">   ", "x"]] as const) {
+			expect(growth((n) => mark.repeat(n) + end, parseFenceOpen), JSON.stringify(mark + end)).toBeLessThan(LINEAR);
+		}
 	});
 
 	test("captures full info-string token and rejects backticks only on backtick fences", () => {

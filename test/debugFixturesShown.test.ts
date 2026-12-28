@@ -2,7 +2,8 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { createRoot, flush, snapshot } from "solid-js";
 import type { DebugBackendKind, DebugLaunchRequest } from "../src/shared/debugProtocol";
-import { connectTestRpc, disconnectTestRpc, first, resetAll, setState, sleep, state } from "./viewWithFakeServer";
+import { connectTestRpc, disconnectTestRpc, first, resetAll, setState, state, until } from "./viewWithFakeServer";
+import { allAnswered } from "./late";
 
 const store = await import("../src/view/debug/store");
 const { DebugPanel } = await import("../src/view/panels/Debug");
@@ -46,7 +47,7 @@ async function panelFor(backend: DebugBackendKind) {
 	let panel: any;
 	stop = createRoot((dispose) => ((panel = DebugPanel()), dispose));
 	flush();
-	await sleep(40);
+	await allAnswered();
 	flush();
 	const row = (file: string, is: (props: any) => boolean) => {
 		// The list was empty when the panel was drawn here, so its row is asked for by the file.
@@ -61,7 +62,9 @@ async function panelFor(backend: DebugBackendKind) {
 		tick: (file: string) => (box(file).onChange(), flush()),
 		run: async () => {
 			find(panel, (props) => props.class === "debug-run-btn").onClick();
-			for (let i = 0; i < 100 && !launched.length; i++) await sleep(5);
+			await until(() => launched.length > 0);
+			// Until the panel has its answer the run is under way, and another one is not begun.
+			await allAnswered();
 			// Without a word about files the backend takes its own: of a debug adapter those of `database`, of a local run all.
 			return launched.at(-1)!.fixtures;
 		},

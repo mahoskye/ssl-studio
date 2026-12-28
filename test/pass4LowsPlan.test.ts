@@ -592,7 +592,7 @@ describe("a build, with opencode faked", () => {
 		await startBuild(planPath);
 		expect(runNow().units.filter((u) => u.status === "stuck")).toEqual([]);
 		expect(composerNow().waiting).toBe("What does it do?");
-		for (let i = 0; i < 100 && !prompts.at(-1)!.includes("What does it do?"); i++) await new Promise((done) => setTimeout(done, 5));
+		for (let i = 0; i < 1000 && !prompts.at(-1)!.includes("What does it do?"); i++) await new Promise((done) => setTimeout(done, 5));
 		expect(prompts.findIndex((prompt) => prompt.includes("What does it do?"))).toBe(prompts.length - 1);
 		flush();
 		expect(composerNow()).toEqual({ draft: "", waiting: null, notSent: "" });

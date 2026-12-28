@@ -3,6 +3,7 @@
 // same step (editor/markdownHtml.ts), plus clickable [[wikilinks]], ticket keys,
 // and file#L12 / file#heading anchors.
 import DOMPurify from "dompurify";
+import { Marked } from "marked";
 import { snapshot } from "solid-js";
 import { findHeadingLine } from "../../shared/markdownEdit";
 import { isFenceClose, matchFenceOpen } from "../../shared/markdownFences";
@@ -11,7 +12,7 @@ import { isInside, relativeTo, resolvePath } from "../../shared/paths";
 import type { DocFile, Workspace } from "../../shared/protocol";
 import { parseSafeHttpUrl } from "../../shared/safeUrl";
 import { backend } from "../backend";
-import { drawnMarkdown, finishMarkdown, type NameResolver, type TicketRef } from "../editor/markdownHtml";
+import { DRAWN, finishMarkdown, type NameResolver, type TicketRef } from "../editor/markdownHtml";
 import { searchFor } from "../panels/Search";
 import { isAllowedContextPath } from "../plan/assist";
 import { docs } from "../project";
@@ -30,7 +31,7 @@ const FORBIDDEN = [
 const FORBIDDEN_ATTRS = [
 	"style", "background", "poster", "src", "srcset", "ping",
 	"action", "formaction", "popover", "popovertarget", "command", "commandfor",
-	"target",
+	"target", "hidden", "bgcolor",
 	// How the window's own styles and scripts find things (see replyKeepsAttribute).
 	"id", "name",
 ];
@@ -50,7 +51,7 @@ export const REPLY_PURIFY_CONFIG = {
  * styles are given, and a reply is not the window: `<div class="overlay"><div class="dialog">…` drew itself over
  * the whole window as one of the app's dialogs, with a live link in it, and came back with the saved conversation.
  * The classes kept are the two the Markdown renderer writes itself: a code block's language, which the highlighter
- * reads, and the drawn box of a task (`drawnMarkdown`), on a span and spelled exactly as it is written there.
+ * reads, and the drawn box of a task (`DRAWN`), on a span and spelled exactly as it is written there.
  */
 export function replyKeepsAttribute(tag: string, name: string, value: string): boolean {
 	const attr = name.toLowerCase();
@@ -62,16 +63,59 @@ export function replyKeepsAttribute(tag: string, name: string, value: string): b
 		if (/^https?:/i.test(trimmed)) return parseSafeHttpUrl(trimmed) !== null;
 		return true;
 	}
+	const element = tag.toLowerCase();
+	// Only the drawn box of a task says what it is, in the words it is written with: a paragraph with a role of its own is a
+	// dialog or an alert to a screen reader, and a label of its own is read out in place of what stands there.
+	if (attr === "role" || attr.startsWith("aria-")) return element === "span" && (attr === "role" ? value === "img" : attr === "aria-label" && /^(?:Done|Not done)$/.test(value));
 	if (attr === "class") {
-		const element = tag.toLowerCase();
 		return (element === "code" && /^language-[\w+#.-]+$/.test(value)) || (element === "span" && /^task-box(?: checked)?$/.test(value));
 	}
 	return true;
 }
 
+/** The elements that a reply may write as HTML: they lay words out, and show every word that stands in them. */
+const LAYS_OUT = "a|abbr|b|blockquote|br|caption|center|code|dd|del|details|div|dl|dt|em|figcaption|figure|h[1-6]|hr|i|ins|kbd|li|mark|ol|p|pre|s|samp|small|span|strike|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|tr|tt|u|ul|wbr";
+/** A comment with its end. */
+const NOTE = "<!--(?:(?!<!--)[^])*?-->";
+/** One whole tag of these with its attributes, or a comment. Neither goes on past the next one, so many that are left open are read once. */
+const REPLY_HTML = new RegExp(`${NOTE}|</?(${LAYS_OUT})(?:\\s+[a-z_:][\\w.:-]*(?:\\s*=\\s*(?:"[^"<]*"|'[^'<]*'|[^\\s"'=<>\`]+))?)*\\s*/?>`, "iy");
+/** The elements that the reply at hand also ends somewhere, by their names, and those that have no end. */
+let ended = new Set<string>();
+
+/** Whether HTML that a reply may write begins at `at`. Any other "<" is a sign like the rest of the words. */
+function isReplyHtml(text: string, at: number): boolean {
+	REPLY_HTML.lastIndex = at;
+	const tag = REPLY_HTML.exec(text);
+	return tag !== null && (tag[1] === undefined || ended.has(tag[1].toLowerCase()));
+}
+/** Such HTML without its comments: the sanitiser takes a whole paragraph out that has a comment and a "<" of its words in it. */
+const othersAsWords = (written: string) => {
+	const html = written.replace(new RegExp(NOTE, "g"), "");
+	return html.replace(/</g, (sign, at: number) => (isReplyHtml(html, at) ? sign : "&lt;"));
+};
+
+/**
+ * Nothing that a reply says is lost without a word. A name in angle brackets (`<gauge>`), a tag that is cut short or that
+ * nothing ends, and an element that hides or loads something are shown as the words they are, and what comes after them
+ * is laid out like the rest: the sanitiser took such a tag out, and often all that followed it.
+ */
+const replyMarkdown = new Marked(DRAWN, {
+	tokenizer: {
+		// False is "as ever", and undefined "no HTML here": the text goes on to the paragraphs, the links and the words.
+		html: (text) => (isReplyHtml(text, /^ */.exec(text)![0].length) ? false : undefined),
+		tag: (text) => (isReplyHtml(text, 0) ? false : undefined),
+	},
+	renderer: {
+		html: ({ text }) => othersAsWords(text),
+		// The words in a `<code>` or a `<pre>` that the reply wrote come here as they were written.
+		text: (token) => ("escaped" in token && token.escaped ? othersAsWords(token.text) : false),
+	},
+});
+
 /** A reply's Markdown as HTML, before it is cleaned: what the sanitiser is given. */
 export function replyMarkup(text: string): string {
-	return drawnMarkdown.parse(rewriteFileLinksBeforeParse(text), { async: false, gfm: true }) as string;
+	ended = new Set(["br", "hr", "wbr", ...Array.from(text.matchAll(/<\/([a-z][a-z0-9]*)\s*>/gi), (end) => end[1]!.toLowerCase())]);
+	return replyMarkdown.parse(rewriteFileLinksBeforeParse(text), { async: false, gfm: true }) as string;
 }
 
 let replySanitizer: typeof DOMPurify | undefined;

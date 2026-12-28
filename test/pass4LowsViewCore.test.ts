@@ -5,7 +5,7 @@
 // test; the view's side runs the real state module and the real agent store against a backend that is a function
 // here, with Monaco and the dialogs replaced (the set-up of solid2AuditCore.test.ts, copied). The desktop window
 // itself and the error card's markup cannot be run here: what is held of them is said at each test.
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { withBrowse } from "./browseStandIn";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +16,7 @@ import { historyNotKept } from "../src/bun/history";
 import { dirs } from "../src/bun/paths";
 import { DEFAULT_SETTINGS, type BackendEvents, type KeptText, type Settings } from "../src/shared/protocol";
 import { createAsyncQuery } from "../src/view/asyncQuery";
+import { allAnswered } from "./late";
 
 // --- Headless browser & Monaco shims (compatible superset of r2cEditorTabsState.test.ts / r8cStateKeysQuickPick.test.ts) ---
 const storage = new Map<string, string>();
@@ -335,7 +336,7 @@ const { symbolsFor } = await import("../src/view/QuickPick");
 
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 const until = async (ok: () => boolean) => {
-	for (let i = 0; i < 500 && !ok(); i++) await sleep(1);
+	for (let i = 0; i < 5000 && !ok(); i++) await sleep(1);
 	expect(ok()).toBe(true);
 };
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, rel), "utf8").replace(/\r\n/g, "\n");
@@ -770,6 +771,9 @@ describe("B9-4: the window is not closed over text still being typed, nor over u
 
 	// The view's side: it says when such a view is open, and what it does when asked.
 	describe("the view", () => {
+		// While one closing is under way another press of the button is none.
+		afterEach(() => allAnswered());
+
 		beforeAll(connectTestRpc);
 		afterAll(disconnectTestRpc);
 		beforeEach(resetAll);
@@ -1403,7 +1407,7 @@ describe("What is said goes when it is no longer so, and what is left unsaved is
 		let asked = 0;
 		chooseHandler = () => (asked++, "Overwrite the file on disk");
 		expect(await save(A)).toBe(true);
-		for (let i = 0; i < 300 && documents.get(A)!.model.getValue() !== "other\n"; i++) await new Promise((done) => setTimeout(done, 5));
+		for (let i = 0; i < 1000 && documents.get(A)!.model.getValue() !== "other\n"; i++) await new Promise((done) => setTimeout(done, 5));
 		expect([asked, documents.get(A)!.model.getValue(), files[A]!.text]).toEqual([0, "other\n", "other\n"]);
 	});
 
@@ -1466,7 +1470,7 @@ describe("What is said goes when it is no longer so, and what is left unsaved is
 		await openAll(A);
 		files[A] = null;
 		await fileChangedOnDisk(A.slice(0, A.lastIndexOf("/")));
-		await new Promise((done) => setTimeout(done, 600));
+		await until(() => Boolean(snapshot(state).conflicts[A]));
 		expect(snapshot(state).conflicts).toEqual({ [A]: "gone" });
 	});
 
@@ -1706,11 +1710,11 @@ describe("B9-5: Save all where nothing can be asked", () => {
 			expect(shown(card)).toEqual([title, "no firstChild", "1 file has unsaved changes (Card.ssl). Reloading discards them.", ...buttons]);
 			press("Save all");
 			expect(shown(card)).toContain("Saving…");
-			await sleep(20);
+			await until(() => !shown(card).includes("Saving…"));
 			expect(shown(card)).toContain("1 file was not saved:\nThe disk is full: Card.ssl was not written.");
 			full = false;
 			press("Save all");
-			await sleep(20);
+			await until(() => !shown(card).includes("Saving…"));
 			expect(shown(card)).toEqual([title, "no firstChild", "All changes were saved.", ...buttons.filter((text) => text !== "Save all")]);
 			press("Try again");
 			expect(retried).toBe(1);

@@ -373,9 +373,22 @@ describe("Blocks Model — Projection, Coverage, Raw Spans & Cards", () => {
 		expect(dedentForDisplay("\t\ta;\n\t\t\tb;")).toBe("a;\n\tb;");
 
 		// openingFolds threshold (<=300 keeps procedures open, >300 auto-folds procedures once)
-		const smallFolds = blocksOpeningFolds(root, 120);
+		const smallFolds = blocksOpeningFolds(root, 300);
 		const bigFolds = blocksOpeningFolds(root, 301);
-		expect(bigFolds.length).toBeGreaterThan(smallFolds.length);
+		// Up to 300 lines the banner alone. In a longer file each procedure, and each comment that stands beside them.
+		expect([smallFolds, blocksOpeningFolds(root, 1)]).toEqual([["comment"], ["comment"]]);
+		expect(bigFolds).toEqual(["comment", "doc:procedure:ValidateBatch", "region:Intake/comment", "procedure:ValidateBatch", "procedure:NormalizeCode", "procedure:FormatLabel"]);
+		// The banner is the comment on the first line and no other: one further down is about what stands under it. What is
+		// in a folded procedure is not folded once more, so that it is all there when the procedure is unfolded.
+		const wells = treeFromSyntax([":DECLARE nLevel;", "/* The level of a well;", ":PROCEDURE ReadLevel;", "/* In metres;", "nLevel := 4;", ":ENDPROC;"], [
+			{ kind: "statement", keyword: "DECLARE", range: range1(1, 1) },
+			{ kind: "comment", range: range1(2, 2) },
+			{ kind: "procedure", name: "ReadLevel", range: range1(3, 6), children: [{ kind: "comment", range: range1(4, 4) }, { kind: "statement", range: range1(5, 5) }] },
+		]);
+		const inside = wells.children.find((c) => c.kind === "procedure")!.children;
+		expect(inside.filter((c) => c.kind === "comment" && c.fold)).toHaveLength(1);
+		const shown = (lineCount: number) => blocksOpeningFolds(wells, lineCount);
+		expect([shown(6), shown(301)]).toEqual([[], ["comment", "procedure:ReadLevel"]]);
 
 		const mem: FoldMemory = new Map();
 		expect(openFolds(mem, "/a.ssl", root, 350)).toBe(true);

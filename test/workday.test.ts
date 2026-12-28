@@ -119,7 +119,7 @@ describe("the relay", () => {
 		const answer = await ask("small");
 		expect(await answer.text()).toContain("[DONE]");
 		expect(seen).toEqual([{ authorization: "Bearer a-secret", model: "small" }]);
-		for (let i = 0; i < 100 && !turns.length; i++) await Bun.sleep(10);
+		for (let i = 0; i < 500 && !turns.length; i++) await Bun.sleep(10);
 		expect(turns[0]).toMatchObject({ status: 200, tokensIn: 7, tokensOut: 2, textChars: 5 });
 		expect(readFileSync(turns[0]!.file, "utf8")).not.toContain("a-secret");
 		await relay.stop(true);

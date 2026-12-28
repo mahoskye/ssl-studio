@@ -4,9 +4,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createRoot, flush, snapshot, untrack } from "solid-js";
 import { connectTestRpc, dialogs, dirty, disconnectTestRpc, files, first, openFile, resetAll, setState, state, textOf, typeInto, until } from "./viewWithFakeServer";
+import { allAnswered } from "./late";
 
 const { gitAbortMergeForRepo, gitCheckoutAtForRepo, gitCherryPickForRepo, gitCreateBranchForRepo, gitCreateTagForRepo, gitDeleteTagForRepo, gitMergeBranchForRepo, gitPushTagForRepo, gitRemoteForRepo, gitRevertForRepo, gitStashChoose, gitStashFiles, gitStashForRepo, gitSwitchBranchForRepo } = await import("../src/view/commands");
-const { refreshGit } = await import("../src/view/git");
+const { refreshGit, remoteStep, remoteStepOf, repoStatusFor } = await import("../src/view/git");
 const { GitPanel, gitPanelStateForTest } = await import("../src/view/panels/Git");
 const { RowMenu } = await import("../src/view/panels/RowMenu");
 
@@ -53,6 +54,8 @@ afterEach(() => {
 
 /** These repositories are open, the first of them as the project's own. */
 const open = async (...these: typeof repos) => {
+	// What the test before began, or this one of other repositories, has come to its end.
+	await allAnswered();
 	repos = these;
 	setState((s) => void ((s.workspace = { root: these[0]!.root, name: "two", folders: these.map((r, i) => ({ path: r.root, name: r.name, primary: !i, readOnly: r.readOnly })) } as any), (s.notices = [])));
 	flush();
@@ -177,7 +180,7 @@ describe("a repository in a locked folder", () => {
 		press("Fetch");
 		workIn("ours");
 		press("Fetch");
-		await until(() => done.some((each) => each.at(-1) === "/ours"));
+		await until(() => (flush(), snapshot(state).mentioned === "ours: Done."));
 		expect([asked, done]).toEqual([[], [["gitRemote", "fetch", {}, "/base"], ["gitRemote", "fetch", {}, "/ours"]]]);
 		// Once it has answered it can be asked again.
 		answer();
@@ -396,4 +399,53 @@ test("[REQ-12] the repository that was chosen in the panel stands first where on
 	await open(repo("ours", false), repo("rain", false));
 	expect(await offered()).toEqual(["rain", "ours"]);
 	expect(done).toEqual([]);
+});
+
+// The button of a repository says "Pulling…" and takes no press until git has answered. A folder that came to the project
+// meanwhile makes another project of it, and the answer was then put away with nobody told: the button said "Pulling…"
+// until the project was opened again.
+test("[REQ-21] a pull that is under way when a folder comes to the project is over when git has answered", async () => {
+	const ours = repo("ours", false, { behind: 3 });
+	await open(ours);
+	const inner = first.answers;
+	let answer: (() => void) | undefined;
+	first.answers = (method, args) => (method === "gitRemote" ? new Promise((done) => (answer = () => done({ ok: true, message: "Done." }))) : inner(method, args));
+	const button = () => drawn(GitPanel, (page) => all(page, isA("button", "git-remote-btn")).map(words));
+	const pulled = remoteStep("pull", "/ours");
+	flush();
+	expect(button()).toEqual(["Pulling…"]);
+	await until(() => Boolean(answer));
+	setState((s) => void (s.workspace = { ...s.workspace!, folders: [...s.workspace!.folders!, { path: "/more", name: "more", primary: false, readOnly: false }] } as any));
+	flush();
+	answer!();
+	await pulled;
+	flush();
+	expect(remoteStepOf("/ours")).toBeUndefined();
+	expect(button()).toEqual(["Pull 3"]);
+});
+
+// Such an answer was put away: a pull that git refused said nothing, and after one that went well the open files stood
+// there as they were before it.
+test("[REQ-21] what git answers is said, and what it brought is shown, also when a folder came to the project meanwhile", async () => {
+	const [ours, path] = [repo("ours", false, { behind: 3 }), "/ours/Depth.ssl"];
+	const inner = first.answers;
+	for (const res of [{ ok: false, message: "The remote cannot be reached." }, { ok: true, message: "Three commits came." }]) {
+		first.answers = inner;
+		files.disk.set(path, { text: ":RETURN 1;\n", mtime: 1 });
+		await open(ours);
+		await openFile(path, { keep: true });
+		let answer: (() => void) | undefined;
+		first.answers = (method, args) => (method === "gitRemote" ? new Promise((then) => (answer = () => then(res))) : method === "sizes" ? { [path]: 11 } : inner(method, args));
+		const pulled = gitRemoteForRepo("pull", "/ours");
+		await until(() => Boolean(answer));
+		setState((s) => void (s.workspace = { ...s.workspace!, folders: [...s.workspace!.folders!, { path: "/more", name: "more", primary: false, readOnly: false }] } as any));
+		flush();
+		files.disk.set(path, { text: ":RETURN 2;\n", mtime: 2 });
+		repos = [repo("ours", false)];
+		answer!();
+		await pulled;
+		flush();
+		const { messages, mentioned } = snapshot(state);
+		expect([res.ok ? mentioned : messages.at(-1)?.text, textOf(path), repoStatusFor("/ours")?.behind]).toEqual([res.message, ":RETURN 2;\n", 0]);
+	}
 });

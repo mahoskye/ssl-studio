@@ -36,6 +36,7 @@ import { folderParts } from "../../shared/docSections";
 import { linkWritten } from "../../shared/docLinks";
 import { DRAG_TYPE, dragEffect, dropEffectFor, droppedFileNote, droppedInComment, droppedNoteLanguage, effectAllowedFor, extractCommentSpans } from "../../shared/editorDocHelpers";
 import { sslCommentSpans } from "./textmate";
+import { tabsDrawn, useFrontTabInSight } from "./CenterTabStrip";
 import { tabLabels, tabSaid } from "./tabs";
 import { Menu, type MenuItem } from "../Menu";
 import { shellKeysLabel } from "../keys";
@@ -326,16 +327,6 @@ export function EditorGroup(props: { index: number }) {
 				ro?.disconnect();
 				if (tabsHost === el) tabsHost = undefined;
 			};
-		},
-	);
-	createEffect(
-		() => ({ active: active(), len: groupTabs().length }),
-		({ active: activeFile }) => {
-			// Re-check overflow & keep the active tab scrolled into view whenever tabs or selection change.
-			queueMicrotask(() => {
-				if (activeFile) tabs.get(activeFile)?.scrollIntoView({ inline: "nearest", block: "nearest" });
-				updateTabOverflow();
-			});
 		},
 	);
 
@@ -859,19 +850,14 @@ export function EditorGroup(props: { index: number }) {
 	/** Closes tabs on middle-button release (`auxclick`/macrotask fallback) instead of mousedown so Linux primary-selection paste cannot leak into the revealed editor. */
 	const middleClose = createMiddleCloseTracker();
 	onCleanup(() => middleClose.dispose());
-	createEffect(
-		() => {
-			const path = active();
-			// Where it stands in the row matters too: a tab that is pinned moves to the front, and one that gets a lock is wider
-			// and moves those behind it along.
-			const at = path ? groupTabs().indexOf(path) : -1;
-			return { path, at, locks: groupTabs().filter((each) => isPathReadOnly(each)).length };
-		},
-		({ path, at }) => {
-			if (path && at >= 0) queueMicrotask(() => tabs.get(path)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
-		},
-	);
 	const labels = createMemo(() => tabLabels(groupTabs(), state.workspace));
+	// Where it stands in the row matters too: a tab that is pinned moves to the front, and one that gets a lock is wider and
+	// moves those behind it along.
+	useFrontTabInSight(
+		() => [active(), tabsDrawn({ tabs: groupTabs(), pinned: groupPinned() }, labels())].join("\0"),
+		() => tabs.get(snapshot(state).groups[props.index]?.active ?? ""),
+		updateTabOverflow,
+	);
 	const activate = (path: string, focus = false) => {
 		if (focus) {
 			frontTab(path, props.index);

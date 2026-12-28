@@ -3608,7 +3608,7 @@ async function gitSwitchBranchCommand() {
 export async function gitRemoteForRepo(step: RemoteStep, explicitRepoRoot?: string, options: RemoteOptions = {}): Promise<void> {
 	const { gitWorkspaceIdentity, remoteStep } = await import("./git");
 	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	let isStale = () => !startId || gitWorkspaceIdentity() !== startId;
 	const label = { fetch: "Fetch", pull: "Pull", push: "Push" }[step];
 	const target = await resolveGitCommandRepo(label, explicitRepoRoot, step !== "push");
 	if (!target || isStale()) return;
@@ -3621,6 +3621,10 @@ export async function gitRemoteForRepo(step: RemoteStep, explicitRepoRoot?: stri
 	if (isStale()) return;
 	if (step === "push" && (await isGitRepoReadOnlyNow(target.root))) return notify("Cannot push in a read-only workspace folder.", "error");
 	const of = await saidOf(target);
+	if (isStale()) return;
+	// From here on it is said what git answered, also when a folder comes to the project meanwhile (see remoteStep).
+	const epoch = workspaceResetEpoch();
+	isStale = () => workspaceResetEpoch() !== epoch;
 	for (;;) {
 		const res = await remoteStep(step, target.root, options);
 		if (!res || isStale()) return;

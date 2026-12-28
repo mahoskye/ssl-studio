@@ -2438,7 +2438,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 
 				{/* Unified CodeMirror 6 surface (powers both Live Preview and Read mode). */}
 				<div
-					ref={cmMountEl}
+					ref={(el) => (cmMountEl = el)}
 					class="cm-md-editor-wrap"
 					onMouseDown={(e) => {
 						if (e.button === 0 && !isRead()) pointerSelectingInCm = true;

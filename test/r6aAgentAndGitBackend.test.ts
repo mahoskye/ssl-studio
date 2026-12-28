@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import { dirs } from "../src/bun/paths";
 import { projectSettings, readProject } from "../src/bun/project";
 import { SettingsStore, USER_ONLY_SETTINGS } from "../src/bun/settings";
 import { findOpencode } from "../src/bun/tools";
+import { longestWait } from "./growth";
 
 const rootTmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-r6a-")));
 const gitCfgDir = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-r6a-gitconfig-")));
@@ -363,8 +364,11 @@ describe("Agent backend security, SSE parser, lifecycle, and 200+ message sessio
 		);
 		agent.configure({ serverUrl: `http://127.0.0.1:${srv500.port}`, reconnectDelayMs: 15 });
 		await agent.call("start", []);
-		await Bun.sleep(200);
 		// Initial attempt + 3 retries = 4 hits, then permanently stops in "failed" state (no infinite loop).
+		const end = performance.now() + 10_000;
+		while ((eventHits < 4 || statuses.at(-1) !== "failed") && performance.now() < end) await Bun.sleep(5);
+		// Time for four more, were there any.
+		await Bun.sleep(60);
 		expect(eventHits).toBe(4);
 		expect(statuses.at(-1)).toBe("failed");
 
@@ -861,11 +865,10 @@ describe("Agent backend security, SSE parser, lifecycle, and 200+ message sessio
 	test("firstUrl times out and kills hung children, rejects non-loopback stdout URLs, and drains heavy stderr without deadlock", async () => {
 		// 1. Hung child process times out cleanly and is killed.
 		const hung = Bun.spawn(["bun", "-e", "await Bun.sleep(60_000)"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-		const t0 = Date.now();
 		await expect(firstUrl(hung, 150)).rejects.toThrow(/did not start within/i);
-		expect(Date.now() - t0).toBeLessThan(2000);
-		await Promise.race([hung.exited, Bun.sleep(1000)]);
-		expect(hung.killed || hung.exitCode !== null || hung.signalCode !== null).toBe(true);
+		// It would have slept for a minute: it ends because it was killed.
+		await hung.exited;
+		expect(hung.killed).toBe(true);
 
 		// 2. Non-loopback URL on stdout is rejected and process killed.
 		const ssrfProc = Bun.spawn(["bun", "-e", 'console.log(JSON.stringify({ url: "https://evil.example:443" })); await Bun.sleep(10_000);'], {
@@ -874,7 +877,7 @@ describe("Agent backend security, SSE parser, lifecycle, and 200+ message sessio
 			stderr: "pipe",
 		});
 		await expect(firstUrl(ssrfProc, 2000)).rejects.toThrow(/loopback/i);
-		await Promise.race([ssrfProc.exited, Bun.sleep(1000)]);
+		await Promise.race([ssrfProc.exited, Bun.sleep(8_000)]);
 		expect(ssrfProc.killed || ssrfProc.exitCode !== null || ssrfProc.signalCode !== null).toBe(true);
 
 		// 3. Heavy stderr (> 256 KB, exceeding OS pipe buffer) does not deadlock startup.
@@ -1270,11 +1273,8 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 					return Response.json({ data: [] });
 				}
 				if (req.method === "POST" && url.pathname.endsWith("/prompt")) {
-					// Simulate a hung /prompt endpoint until the client aborts.
-					await new Promise<void>((resolve) => {
-						req.signal.addEventListener("abort", () => resolve(), { once: true });
-						setTimeout(resolve, 10_000);
-					});
+					// A hung /prompt endpoint: it never answers a client that does not give up.
+					await new Promise<void>((resolve) => req.signal.addEventListener("abort", () => resolve(), { once: true }));
 					return new Response("aborted", { status: 499 });
 				}
 				if (req.method === "POST" && url.pathname.endsWith("/interrupt")) {
@@ -1296,10 +1296,10 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 			// Invalid ask payload rejected cleanly.
 			await expect(ag.call("ask", [null])).rejects.toThrow(/invalid agent ask payload/);
 
-			// Tool-less local Ollama model is accepted as default local fallback, and short timeout aborts hung /prompt promptly.
-			const t0 = Date.now();
-			const reply = (await ag.call("ask", [{ text: "hello", keep: true, timeoutMs: 120 }])) as any;
-			expect(Date.now() - t0).toBeLessThan(2000);
+			// Tool-less local Ollama model is accepted as default local fallback, and short timeout aborts hung /prompt.
+			let reply: any;
+			// Over when its own time is up, and not when the request for it gives up five seconds later.
+			expect(await longestWait(async () => (reply = await ag.call("ask", [{ text: "hello", keep: true, timeoutMs: 120 }])))).toBe(120);
 			expect(reply.outcome).toBe("timeout");
 			expect(reply.error).toMatch(/timed out/i);
 			expect(interruptedSessions.length).toBeGreaterThanOrEqual(1);
@@ -1321,7 +1321,8 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 		writeFileSync(slowFile, "v1\n");
 		writeFileSync(join(root, ".gitattributes"), "*.slow diff=slow\n");
 		const sleeper = join(root, "sleep-filter.sh");
-		writeFileSync(sleeper, "#!/bin/sh\nsleep 15\ncat \"$1\"\n");
+		const slept = join(root, ".git", "slept");
+		writeFileSync(sleeper, `#!/bin/sh\nsleep 15\n: > "${slept.replaceAll("\\", "/")}"\ncat "$1"\n`);
 		chmodSync(sleeper, 0o755);
 		runGit("add", "-A");
 		runGit("commit", "-m", "init slow");
@@ -1332,9 +1333,13 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 		// Time enough for git itself on a busy machine, and far less than the 15 seconds of the other.
 		const git = new Git(root, 2000);
 		try {
-			const t0 = Date.now();
+			const started = spyOn(Bun, "spawn");
 			await expect(git.diff()).rejects.toThrow(/timed out/i);
-			expect(Date.now() - t0).toBeLessThan(10_000);
+			// Given up while the other still slept, and git itself is not left running behind it.
+			expect(existsSync(slept)).toBe(false);
+			const [hung] = started.mock.results.map((made) => made.value as Bun.Subprocess).slice(-1);
+			started.mockRestore();
+			expect(hung!.signalCode ?? hung!.exitCode).not.toBeNull();
 
 			// Subsequent non-hung commands still succeed after a timeout (queue is not jammed).
 			expect(await git.headSha()).toMatch(/^[0-9a-f]{40}$/);

@@ -518,8 +518,8 @@ describe("WorkspaceFiles security & filesystem hardening", () => {
 			// Write inside workspace's own `node_modules` and temp file MUST be ignored
 			writeFileSync(join(wsDir, "node_modules", "ignored.js"), "x");
 			writeFileSync(join(wsDir, ".x.ssl-studio-tmp"), "tmp");
-			// Wait up to 800ms for watcher delivery
-			const deadline = Date.now() + 800;
+			// Until the watcher has told of it
+			const deadline = Date.now() + 10_000;
 			while (!seen.includes(join(wsDir, "hello.ssl")) && Date.now() < deadline) {
 				await new Promise((r) => setTimeout(r, 30));
 			}

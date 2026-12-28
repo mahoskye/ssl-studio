@@ -5,6 +5,7 @@ import { createRoot, flush, snapshot, untrack } from "solid-js";
 import { stashName } from "../src/shared/gitStatus";
 import { DEFAULT_SETTINGS, type GitBranchesResult } from "../src/shared/protocol";
 import { connectTestRpc, dialogs, disconnectTestRpc, documents, files, first, openFile, resetAll, setState, state, textOf, until } from "./viewWithFakeServer";
+import { allAnswered } from "./late";
 
 const { gitCheckoutAtForRepo, gitCreateBranchForRepo, gitMergeBranchForRepo, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { gitRepos, openConflict, refreshGit, showSide } = await import("../src/view/git");
@@ -286,8 +287,8 @@ test("[REQ-09] A repository with stashes has one row that says how many, and ope
 		walk(props.children);
 	};
 	const settle = async () => {
-		for (let i = 0; i < 6; i++) {
-			await new Promise((done) => setTimeout(done, 2));
+		for (let i = 0; i < 3; i++) {
+			await allAnswered();
 			flush();
 		}
 	};
@@ -367,7 +368,8 @@ test("Whether lines are wrapped is asked of what is in front: a comparison of a 
 	await openReview({ title: "a.ssl", path: "/ws/a.ssl", original: "one\n", proposed: "two\n" } as any);
 	flush();
 	await wrap.run();
-	await new Promise((done) => setTimeout(done, 5));
+	await until(() => called("saveSettings").length > 0);
+	await allAnswered();
 	expect(called("saveSettings").length).toBe(1);
 	expect(said().filter((words) => words.includes("always wrapped")).length).toBe(1);
 });

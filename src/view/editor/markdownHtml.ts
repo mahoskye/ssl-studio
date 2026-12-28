@@ -1,6 +1,6 @@
 // What is done to Markdown's HTML after it is cleaned, wherever it is shown:
 // a document in the reading view, a reply in the Agent panel.
-import { Marked } from "marked";
+import { Marked, type MarkedExtension } from "marked";
 import { appMade } from "./appMade";
 import DOMPurify from "dompurify";
 import { csvRow } from "../../shared/csv";
@@ -24,8 +24,9 @@ import { ticketMatcher } from "../../shared/ticketRefs";
  */
 const taskBox = (checked: boolean) => `<span class="task-box${checked ? " checked" : ""}" role="img" aria-label="${checked ? "Done" : "Not done"}"></span> `;
 
-/** The renderer of text that is only looked at (a reply, a comparison): the one every other view uses, but for the box of a task. */
-export const drawnMarkdown = new Marked({ renderer: { checkbox: ({ checked }) => taskBox(Boolean(checked)) } });
+/** What draws text that is only looked at (a reply, a comparison): as every other view does it, but for the box of a task. */
+export const DRAWN: MarkedExtension = { renderer: { checkbox: ({ checked }) => taskBox(Boolean(checked)) } };
+export const drawnMarkdown = new Marked(DRAWN);
 
 /** With code, a link or a tag between the two dollars it is a stretch of a sentence, and no formula. */
 export const isSentence = (between: string) => /`|\]\(|<\/?[a-z][^<>]*>/i.test(between);

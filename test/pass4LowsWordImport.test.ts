@@ -9,6 +9,7 @@ import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { GFM, parser } from "@lezer/markdown";
 import { marked, type Token, type Tokens } from "marked";
 import { markdownToDocx, parseDocxToMarkdown } from "../src/bun/docx";
+import { growth, LINEAR } from "./growth";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-p4l1-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -274,13 +275,10 @@ console.log(JSON.stringify({ file: bytes.length, length: markdown.length, first:
 	});
 
 	test("a text of signs is read in the time of a text, not of each sign", () => {
-		const started = performance.now();
 		const markdown = readText("*_`[".repeat(250_000));
-		const took = performance.now() - started;
 		expect(markdown.length).toBe(2_000_000);
 		expect(markdown.startsWith("\\*\\_\\`\\[\\*")).toBe(true);
-		// Tens of milliseconds; the limit is for a slow machine.
-		expect(took).toBeLessThan(3000);
+		expect(growth((n) => "*_`[".repeat(n * 40), readText, 4)).toBeLessThan(LINEAR);
 	});
 });
 

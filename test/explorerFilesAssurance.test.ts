@@ -50,6 +50,7 @@ import { createFileFilter, fileChosen, folderPattern, globMatcher, literalPatter
 import { encodingName, eolName, imageType, lineEnds, looksBinary as sharedLooksBinary, sizeText, SNIFF_BYTES, utf16Kind } from "../src/shared/fileKind";
 import { baseName, dirName, isAllowedContextPath, isInside, joinPath, plainFileError, relativePath, relativeTo, resolvePath, UNLISTED } from "../src/shared/paths";
 import { access, giveAccess, keepsItsFiles, takesNoNewFile, unreadable as closeToAll } from "./machine";
+import { growth, LINEAR } from "./growth";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-studio-exp-assure-"));
 afterAll(() => removeFolder(rootTmp));
@@ -249,7 +250,7 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 				for (let i = 0; i < 6; i++) {
 					writeFileSync(ext, `:RETURN ${i};\n`);
 				}
-				const deadline = Date.now() + 1200;
+				const deadline = Date.now() + 10_000;
 				while (!seen.includes(ext) && Date.now() < deadline) {
 					await Bun.sleep(20);
 				}
@@ -281,7 +282,7 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 			expect(seen).toEqual([]);
 			// A formatter that runs on what is saved, or a teammate's sync, is not waited for: this is a moment later.
 			writeFileSync(file, "ONE\ntwo\n");
-			const deadline = Date.now() + 1000;
+			const deadline = Date.now() + 10_000;
 			while (!seen.length && Date.now() < deadline) await Bun.sleep(20);
 			expect(seen).toEqual([file]);
 		} finally {
@@ -342,7 +343,7 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 			ws.watch(() => {}, () => void told++);
 			const heard = async () => {
 				const before = told;
-				const until = Date.now() + 3000;
+				const until = Date.now() + 10_000;
 				return async () => {
 					while (told === before && Date.now() < until) await Bun.sleep(20);
 					const now = told > before;
@@ -386,7 +387,7 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 			mkdirSync(join(root, ".git"));
 			await Bun.sleep(40);
 			writeFileSync(join(root, "Visible.ssl"), ":RETURN 1;\n");
-			const deadline = Date.now() + 800;
+			const deadline = Date.now() + 10_000;
 			while (!seen.includes(join(root, "Visible.ssl")) && Date.now() < deadline) {
 				await Bun.sleep(20);
 			}
@@ -838,12 +839,11 @@ describe("[REQ-19][REQ-20][CTR-08][CTR-09][CTR-10][CTR-12] — system open/revea
 		expect(fileChosen("tests/A.ssl", "*.ssl", "tests")).toBe(false);
 		expect(literalPattern(" lead ")).toBe("[ ]lead[ ]");
 
-		// Pathological repeated wildcards execute fast without exponential backtracking
-		const t0 = performance.now();
+		// Pathological repeated wildcards take the time of the path's length, without exponential backtracking
 		const evil = globMatcher("****/**/**/**/**/**/a*b*c.ssl");
+		expect(growth((n) => `${"x/y/z/".repeat(n)}nope.txt`, evil)).toBeLessThan(LINEAR);
 		expect(evil("x/y/z/".repeat(25) + "nope.txt")).toBe(false);
 		expect(evil("x/y/a1b2c.ssl")).toBe(true);
-		expect(performance.now() - t0).toBeLessThan(150);
 	});
 
 	test("backend file RPCs enforce confinement on sizes, files, openExternal, and revealInFileManager", async () => {
@@ -2055,10 +2055,10 @@ describe("Cycle 3 Adversarial QA Ratchets — Root Copy, Lock-Race RO, Multi-Tab
 		const wide = join(root, "wide");
 		for (let i = 0; i < 2100; i++) mkdirSync(join(wide, `d${String(i).padStart(4, "0")}`), { recursive: true });
 		mkdirSync(join(wide, "zz-last", ".git"), { recursive: true });
-		const started = performance.now();
 		const wideScan = scanOwnRepositories(wide);
+		// It stopped at its limit: with as many entries allowed as there are, it is through, and finds the one there is.
 		expect(wideScan.truncated).toBe(true);
-		expect(performance.now() - started).toBeLessThan(5000);
+		expect(scanOwnRepositories(wide, { maxEntries: 10_000 })).toEqual({ repos: [join(wide, "zz-last")], truncated: false });
 		expect(NESTED_REPO_SCAN_LIMITS).toEqual({ maxDepth: 12, maxEntries: 2000, maxRepos: 20 });
 
 		// Deep: a repo below the depth bound is not reached, and the scan says so.

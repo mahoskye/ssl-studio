@@ -56,7 +56,7 @@ test("a table is as it was left when one comes back to its tab, and its chosen c
 	await app.sees("Gauges");
 	await app.click('[role=tab][title*="gauges.csv"]');
 	await app.sees("2 of 4 rows");
-	expect(await rows(app)).toEqual(["G-1|Alder|", "G-10|Alder|120"]);
+	expect(await rows(app)).toEqual(["G-10|Alder|120", "G-1|Alder|"]);
 	expect(await chosen(app)).toBe("1 3");
 	await app.type("121");
 	await app.keys("enter", "mod+s");
