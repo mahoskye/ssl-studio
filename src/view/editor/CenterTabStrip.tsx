@@ -52,12 +52,19 @@ export function attachTabStripResizeObserver(el: HTMLElement | undefined, onResi
 	return ro;
 }
 
-/** Keeps the tab in front in sight when what is in the strip changes: another tab beside it, or a longer name on it. */
-export function useFrontTabInSight(what: () => string, host: () => HTMLElement | undefined, after: () => void): void {
+/**
+ * What gives the tabs of a group their place and their width: their names, in their order, and the marks beside a name (a lock,
+ * a conflict, a pin, and the dot of a pinned one that is unsaved). The dot of the others stands in the cross's place.
+ */
+export const tabsDrawn = (group: { tabs: string[]; pinned?: string[] }, labels: Map<string, string>): string =>
+	group.tabs.map((path) => [labels.get(path), isPathReadOnly(path), Boolean(state.conflicts[path]), group.pinned?.includes(path) ? `pinned ${Boolean(state.dirty[path])}` : ""].join("\t")).join("\0");
+
+/** Keeps the tab in front in sight when what is in the strip changes: another tab beside it, a longer name, or a mark on one. */
+export function useFrontTabInSight(what: () => string, front: () => HTMLElement | null | undefined, after: () => void): void {
 	createEffect(what, () => {
 		// Once the tabs are drawn.
 		queueMicrotask(() => {
-			host()?.querySelector<HTMLElement>(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+			front()?.scrollIntoView({ block: "nearest", inline: "nearest" });
 			after();
 		});
 	});
@@ -124,7 +131,7 @@ export function CenterTabStrip(props: {
 			middleClose.dispose();
 		};
 	});
-	useFrontTabInSight(() => [...labels().values(), props.title].join("\0"), () => tabsHost, updateTabOverflow);
+	useFrontTabInSight(() => [tabsDrawn(group(), labels()), props.title].join("\0"), () => tabsHost?.querySelector<HTMLElement>(".tab.active"), updateTabOverflow);
 
 	const reviewedTargetPath = (): string | null => reviewedTargetPathFor(review(), state.workspace?.root);
 
