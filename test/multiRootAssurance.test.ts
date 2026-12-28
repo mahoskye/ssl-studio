@@ -1382,9 +1382,9 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — Backend (D1, D3, D4, D8, D10)"
 			const queryDs = join(primary, "check_calib.sql");
 			writeFileSync(queryDs, "SELECT UNIT_ID, RESULT FROM CALIB_LOGS WHERE UNIT_ID = 'EQ-01';\n");
 
-			// Direct multi-root discovery returns DDL before seed across all roots with deduplication.
+			// Tables before rows across all roots, a library's tables before the project's own, and each file once.
 			const discovered = discoverWorkspaceSqlFixtures([primary, secondary, secondary], "schema");
-			expect(discovered).toEqual([primaryDdl, secondaryDdl, secondarySeed]);
+			expect(discovered).toEqual([secondaryDdl, primaryDdl, secondarySeed]);
 
 			const { host, events } = makeTestHost();
 			const backend = createBackend(host);

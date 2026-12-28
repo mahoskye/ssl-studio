@@ -9,12 +9,12 @@ import { Menu, type MenuItem } from "../Menu";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { branchBeside, canFetch, lastCommitProblem, remoteDue } from "../../shared/gitRemote";
-import { amendProblem, branchLabel, changeLetter, changeWord, chosenSaid, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED, SETTLED_NOT_STAGED, stagedOf, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
+import { amendProblem, branchLabel, changeLetter, changeWord, chosenSaid, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED, SETTLED_NOT_STAGED, stagedOf, stashName, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch, ticketsOfBranch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { baseName, relativeTo } from "../../shared/paths";
-import type { DocFile, GitGraphCommit, GitOwnChanges, TicketGitCommit, WorkspaceGitRepo } from "../../shared/protocol";
+import type { DocFile, GitGraphCommit, GitOwnChanges, GitStashResult, TicketGitCommit, WorkspaceGitRepo } from "../../shared/protocol";
 import { codeMatchesRef, docsToLookAt, ticketsForFile, ticketsNotOver, ticketsToOffer, ticketWork } from "../../shared/workContext";
 import { backend } from "../backend";
 import { docAuditData } from "../docAudit";
@@ -80,6 +80,10 @@ const [graphHeight, setGraphHeight] = createSignal(graphHeightFrom(recall(GRAPH_
 const [reposOpen, setReposOpen] = createSignal(recall(REPOS_OPEN_KEY) !== "false");
 /** The last commit a repository's box is changing instead of making a new one, by canonical repo root. */
 const [amending, setAmending] = createSignal<Record<string, { sha: string; message: string }>>({});
+/** The repositories whose stashes are listed, by canonical root. Shut until asked: only then does git say which they are. */
+const [stashesOpen, setStashesOpen] = createSignal<ReadonlySet<string>>(new Set());
+/** What git last said of them, by the same root: there at once when the panel is shown again. */
+const [stashesOf, setStashesOf] = createSignal<Readonly<Record<string, GitStashResult>>>({});
 let messageRoot: string | undefined;
 let commitDiffReq = 0;
 
@@ -95,6 +99,56 @@ const GitRepoContext = createContext<{
 	folderRoots: () => readonly string[] | undefined;
 	readOnly: () => boolean;
 } | null>(null);
+
+/** One quiet row that says how many stashes a repository has. It opens to them, each with what can be done with it. */
+export const StashRows = (props: { root: string; count: number; readOnly: boolean }) => {
+	const open = () => stashesOpen().has(canonical(props.root));
+	const toggle = () =>
+		setStashesOpen((was) => {
+			const next = new Set(was);
+			if (!next.delete(canonical(props.root))) next.add(canonical(props.root));
+			return next;
+		});
+	createEffect(
+		() => (open() ? { root: props.root, v: gitVersion() } : null),
+		(asked) => {
+			if (!asked) return;
+			let over = false;
+			void backend
+				.gitStash("list", undefined, asked.root)
+				.catch((e: any): GitStashResult => ({ ok: false, message: String(e?.message ?? e) }))
+				.then((found) => over || setStashesOf((was) => ({ ...was, [canonical(asked.root)]: found })));
+			return () => void (over = true);
+		},
+	);
+	const listed = () => stashesOf()[canonical(props.root)];
+	const role = () => (treeView() ? "treeitem" : "option");
+	const said = () => `${props.count} ${props.count === 1 ? "stash" : "stashes"}`;
+	const choose = async (entry: NonNullable<GitStashResult["entries"]>[number], at?: Point) => (await import("../commands")).gitStashChoose(entry, props.root, props.readOnly, { at });
+	return (
+		<>
+			<Row class="tree-row git-stashes" role={role()} level={treeView() ? 1 : undefined} expanded={open()} key={`stashes:${props.root}`} label={said()} title={open() ? "Hide them" : "Show what is put aside"} onActivate={toggle} onToggle={toggle}>
+				<Icon name={open() ? "chevron-down" : "chevron-right"} class="twisty" />
+				<span class="label">{said()}</span>
+				<Show when={!treeView()}>
+					<span class="visually-hidden">{open() ? "Open." : "Shut."}</span>
+				</Show>
+			</Row>
+			<Show when={open()}>
+				<For each={listed()?.entries ?? []} keyed={(entry) => entry.id ?? entry.ref}>
+					{(entry) => (
+						<Row class="tree-row git-stash" role={role()} level={treeView() ? 2 : undefined} key={`stash:${props.root}:${entry().id ?? entry().ref}`} label={stashName(entry().message)} title={`${entry().ref}: ${entry().message}. Enter asks what to do with it, and so does the menu key.`} onActivate={() => void choose(entry())} onMenu={(at) => void choose(entry(), at)}>
+							<span class="label">{stashName(entry().message)}</span>
+						</Row>
+					)}
+				</For>
+				<Show when={listed()?.ok === false}>
+					<p class="hint git-more">The stashes could not be read. git said: {listed()?.message}</p>
+				</Show>
+			</Show>
+		</>
+	);
+};
 
 /** As many files as a list shows: a folder of thousands that git was never told to ignore must not become thousands of rows. */
 const ROWS_SHOWN = 500;
@@ -652,6 +706,7 @@ export function GitPanel() {
 	const toggleCollapseAll = () => {
 		const keys = allCollapsibleKeys();
 		if (!keys.length) return;
+		if (!allCollapsed()) setStashesOpen(new Set<string>());
 		setCollapsed(allCollapsed() ? new Set<string>() : new Set(keys));
 	};
 
@@ -2287,8 +2342,8 @@ export function GitPanel() {
 								<Show when={!(st()?.files.length ?? 0)}>
 									<p class="hint git-clean-hint">No changes detected.</p>
 								</Show>
-								<Show when={st()?.files.length ?? 0}>
-									<Rows label={`Changed files in ${props.repo.name}`} multi api={(rows) => void lists.set(props.repo.root, rows)} role={treeView() ? "tree" : "group"} class="tree git-changes-tree">
+								<Show when={st()?.files.length || st()?.stashes}>
+									<Rows label={`${st()?.files.length ? "Changed files" : "Stashes"} in ${props.repo.name}`} multi api={(rows) => void lists.set(props.repo.root, rows)} role={treeView() ? "tree" : "group"} class="tree git-changes-tree">
 										<Show when={rConflicts().length > 0}>
 											<SectionHeader foldKey={`${foldKey()}:merge`} title="Merge Changes" count={rConflicts().length} tone="merge" />
 											<Show when={!isCollapsed(`${foldKey()}:merge`)}>
@@ -2369,6 +2424,7 @@ export function GitPanel() {
 												<More count={rOrdinary().length - ROWS_SHOWN} />
 											</Show>
 										</Show>
+										<Show when={st()?.stashes}>{(count) => <StashRows root={props.repo.root} count={count()} readOnly={isRo()} />}</Show>
 									</Rows>
 								</Show>
 							</Show>
@@ -2626,8 +2682,8 @@ export function GitPanel() {
 					<Show when={!(currentStatus()?.files.length ?? 0)}>
 						<p class="hint git-clean-hint">No changes detected.</p>
 					</Show>
-					<Show when={currentStatus()?.files.length ?? 0}>
-						<Rows label="Changed files" multi api={(rows) => void lists.set("", rows)} role={treeView() ? "tree" : "group"} class="tree git-changes-tree">
+					<Show when={currentStatus()?.files.length || currentStatus()?.stashes}>
+						<Rows label={currentStatus()?.files.length ? "Changed files" : "Stashes"} multi api={(rows) => void lists.set("", rows)} role={treeView() ? "tree" : "group"} class="tree git-changes-tree">
 							<Show when={conflicts().length > 0}>
 								<SectionHeader foldKey="sec:merge" title="Merge Changes" count={conflicts().length} tone="merge" />
 								<Show when={!isCollapsed("sec:merge")}>
@@ -2698,6 +2754,7 @@ export function GitPanel() {
 									<More count={ordinaryChanges().length - ROWS_SHOWN} />
 								</Show>
 							</Show>
+							<Show when={currentStatus()?.stashes}>{(count) => <StashRows root={currentRepoRoot()} count={count()} readOnly={repoReadOnly()} />}</Show>
 						</Rows>
 					</Show>
 				</div>

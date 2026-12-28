@@ -2099,7 +2099,7 @@ process.stdin.on("end", () => process.exit(0));
 				await be.ready;
 				try {
 					const hBefore = await be.api.debugHealth("local-sql");
-					expect(hBefore.message).toContain("no schema/database/*.sql fixtures found");
+					expect(hBefore.message).toContain("no .sql files in the schema folder");
 
 					mkdirSync(join(customWs, ".ssl-studio"), { recursive: true });
 					writeFileSync(join(customWs, ".ssl-studio", "project.toml"), '[folders]\nschema = "custom"\n');

@@ -210,7 +210,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-27` | Order of names | `10` before `2` | One order for every list of files, scripts and procedures (`nameOrder.ts`), as one counts. |
 | `2026-12-27` | Open editors, narrow | Folder over name | The folder gives way before a letter of the file’s name does. |
 | `2026-12-27` | Saving on Windows | Told as a change | The file that Windows makes while another is replaced is not told of. |
-| `2026-12-27` | Category renamed | Whole names only | Also says where a text ends behind the old name, `"Germs."`, and shows those places. |
+| `2026-12-27` | Category renamed | Whole names only | Also says where a text ends behind the old name, `"Meters."`, and shows those places. |
 
 ---
 

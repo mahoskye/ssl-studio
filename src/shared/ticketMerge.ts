@@ -21,8 +21,28 @@ export type TicketMerge = {
 };
 
 const squeezed = (text: string) => text.replace(/\s+/g, " ").trim();
+/**
+ * A text with no blanks beside the bars of a table's rows: "|a|b|" and "| a | b |" are the same row, and a table may be
+ * set out in columns here. Its rule has no words, however long it is drawn. A bar in code or behind a backslash ends no
+ * cell, and the blanks within one are its words.
+ */
+function withBareBars(text: string): string {
+	if (!/^[ \t>]*\|/m.test(text)) return text;
+	const inCode = closedFences(text);
+	let at = 0;
+	return text
+		.split("\n")
+		.map((line) => {
+			const start = at;
+			at += line.length + 1;
+			if (!/^[ \t]*(?:>[ \t]*)*\|.*\|\s*$/.test(line) || inCode.some(([a, b]) => start >= a && start < b)) return line;
+			if (/^[ \t>]*\|(?:[ \t]*:?-+:?[ \t]*\|)+\s*$/.test(line)) return "";
+			return line.replace(/(?<!`)(`+)(?!`).*?[^`]\1(?!`)|\\.|[ \t]*\|[ \t]*|[ \t]{2,}/g, (found) => (found.trim() === "|" ? "|" : found.replace(/[ \t]{2,}/g, (blanks) => "\uE000".repeat(blanks.length))));
+		})
+		.join("\n");
+}
 /** The words of a description. The number of a list's item is not one: it was "1." for every item once. */
-const asWords = (text: string) => squeezed(text.replace(/^([ \t]*)\d+\. /gm, (_, indent: string) => `${indent}1. `));
+const asWords = (text: string) => squeezed(withBareBars(text).replace(/^([ \t]*)\d+\. /gm, (_, indent: string) => `${indent}1. `));
 const ASKED = /^## What is asked[ \t]*$/;
 const DONE = /^## What done looks like[ \t]*$/;
 /** The template's own line, which nobody asked for. */
@@ -79,7 +99,7 @@ function newComments(text: string, comments: readonly TicketComment[]): TicketCo
 	// What stands under each time, and before the first; its paragraphs, for a comment that has no time.
 	const times = new Set(comments.map((comment) => comment.when));
 	const there: { when: string; parts: string[] }[] = [{ when: "", parts: [] }];
-	for (const part of text.slice(held.from, held.to).split(/\r?\n[ \t]*\r?\n/)) {
+	for (const part of withBareBars(text.slice(held.from, held.to)).split(/\r?\n[ \t]*\r?\n/)) {
 		const lines = part.trim().split(/\r?\n/);
 		const bold = /^\*\*(.+)\*\*$/.exec(lines[0]!.trim())?.[1];
 		// The time alone: who wrote it stands after it where names came in, and says nothing of which comment it is.
@@ -89,8 +109,9 @@ function newComments(text: string, comments: readonly TicketComment[]): TicketCo
 		const words = squeezed(lines.slice(when ? 1 : 0).join("\n"));
 		if (words) there.at(-1)!.parts.push(words);
 	}
-	const fresh = new Set(comments);
-	const words = (comment: TicketComment) => squeezed(comment.text);
+	const words = (comment: TicketComment) => squeezed(withBareBars(comment.text));
+	// One that is nothing but dashes between bars has no words to be found by.
+	const fresh = new Set(comments.filter(words));
 	const take = (comment: TicketComment, at: number, lines = Infinity) => {
 		if (at < 0) return;
 		// What stands under its last word may be a comment that has no time: that one is looked for below.
@@ -236,7 +257,7 @@ export function mergedTicket(was: string, ticket: ImportedTicket): TicketMerge {
 			changes.push(change);
 		}
 	};
-	for (const field of ["status", "title", "type", "release", "priority", "parent", "source"] as const) {
+	for (const field of ["status", "title", "type", "release", "priority", "due", "parent", "source"] as const) {
 		const value = ticket[field];
 		const old = one(values[field]);
 		if (!value || old.toLowerCase() === value.toLowerCase()) continue;
@@ -298,7 +319,7 @@ export function signOf(text: string): string {
 	return (a >>> 0).toString(36) + (b >>> 0).toString(36);
 }
 
-const PARTS = ["title", "status", "type", "release", "priority", "tags", "source", "parent", "related", "blocks", "blockedBy", "description", "acceptanceCriteria", "comments"] as const;
+const PARTS = ["title", "status", "type", "release", "priority", "due", "tags", "source", "parent", "related", "blocks", "blockedBy", "description", "acceptanceCriteria", "comments"] as const;
 
 /** The signs of what an export said of a ticket, part by part, to be kept until the next one is read. */
 /** `before`: the sign of the whole ticket as it was here before the export was taken into it. */

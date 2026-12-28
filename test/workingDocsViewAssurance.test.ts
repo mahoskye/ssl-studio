@@ -1321,7 +1321,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 	});
 
 	test("[REQ-09] of several exports the one that has just come is offered first, and of those of one checkout the later name", async () => {
-		const came: Record<string, number> = { "_inbox/jira-export.csv": 10, "_inbox/jira-export-0608.csv": 10, "_inbox/jira-export-0610.csv": 90, "notes/prices.csv": 99 };
+		const came: Record<string, number> = { "_inbox/~$jira-export.csv": 95, "_inbox/jira-export.csv": 10, "_inbox/jira-export-0608.csv": 10, "_inbox/jira-export-0610.csv": 90, "notes/prices.csv": 99 };
 		let offered: string[] = [];
 		quickPickHandler = (options: any) => ((offered = options.items.map((item: any) => item.label)), null);
 		await withMockBackend(
@@ -1360,6 +1360,26 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		expect(text("EPIC-1")).toContain("## What done looks like\n\n## Notes");
 		expect(text("EPIC-1")).not.toContain("- [ ]");
 		expect(text("EPIC-2")).toContain("## What done looks like\n\n- [ ] It is there\n\n## Notes");
+	});
+
+	test("[REQ-09] the day an imported ticket is due stands in its front matter", async () => {
+		const files: Record<string, string> = { "export.csv": "Issue key,Summary,Status,Priority,Due date\nGN-1,Read the gauge,To Do,High,21/Dec/26 12:00 AM\nGN-2,Read the well,To Do,High,\n" };
+		askHandler = async () => `${ROOT}/export.csv`;
+		chooseHandler = async (_message, choices) => choices![0];
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0]).replace(`${ROOT}/`, "");
+				if (method === "docs") return [];
+				if (method === "read" && path in files) return { binary: false, text: files[path] };
+				if (method === "write") return ((files[path] = String(args[1])), { mtime: 1 });
+				return null;
+			},
+			() => viewDocs.importTickets(),
+		);
+		const text = (key: string) => Object.entries(files).find(([path]) => path.endsWith(`${key}.md`))![1];
+		expect(text("GN-1")).toContain("\npriority: High\ndue: 2026-12-21\n");
+		expect(text("GN-2")).not.toContain("due:");
+		expect(state.messages.at(-1)?.text).not.toContain("Not taken in");
 	});
 
 	test("[REQ-09] a ticket that is here is not changed by an import until its difference was shown and taken", async () => {

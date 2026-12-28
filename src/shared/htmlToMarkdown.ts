@@ -832,7 +832,10 @@ function convertTable(tableHtml: string): { md: string; outside: string[]; code:
 			inCell = true;
 			let inner: string;
 			try {
-				inner = convertInline(cell);
+				// Its paragraphs are lines of the cell: with nothing for their tags, their words ran into each other.
+				inner = convertInline(replaceOpenTags(cell, CELL_LINE_RE, () => "\n"))
+					.replace(/\s+/g, (run) => (run.includes("\n") ? "\n" : run))
+					.trim();
 			} finally {
 				inCell = false;
 			}
@@ -1035,17 +1038,19 @@ function convertInline(html: string): string {
  * first for a list with code only. Without code, a details block was still written in the middle of its item's
  * line, and its "</details>" took the items below for HTML: inline code in them that showed "<script>" as code was
  * a script tag in the file.) Such a list is written so that every block of an item is read as a block of that item,
- * where a list of words alone is written as it always was:
- * - every block set aside in an item is a block of the item, not only those that stand apart. One left in the
- *   middle of the item's line (a details block, a table) is read with the lines under it as one HTML block or one
- *   paragraph, and the items below with them;
- * - a nested list is indented as far as its item's text is, not by two spaces whatever the marker: under "1. " two
- *   spaces make the nested items items of the outer list, and what is nested deeper still text of theirs. A code
- *   block there stood four spaces in under nothing and was shown as code with its fences in it.
+ * where a list of words alone has each paragraph on one line: every block set aside in an item is a block of the item, not
+ * only those that stand apart. One left in the middle of the item's line (a details block, a table) is read with the
+ * lines under it as one HTML block or one paragraph, and the items below with them.
+ *
+ * A nested list is indented as far as its item's text is, not by two spaces whatever the marker, in a list of words
+ * too: under "1. " two spaces make the nested items a list of their own, and the numbers begin again after them. A
+ * code block there stood four spaces in under nothing and was shown as code with its fences in it.
+ *
+ * `from` is the number of the first item, or null for a list of points.
  */
-function convertList(listHtml: string, ordered: boolean, indent = "", blocks = false, depth = 1): string {
+function convertList(listHtml: string, from: number | null, indent = "", blocks = false, depth = 1): string {
 	const out: string[] = [];
-	let itemIdx = 1;
+	let itemIdx = from ?? 1;
 	// An empty line is due before what the list writes next: a block of an item stands above.
 	let gap = false;
 	const put = (lines: string) => {
@@ -1077,25 +1082,27 @@ function convertList(listHtml: string, ordered: boolean, indent = "", blocks = f
 		return true;
 	};
 
-	const emitItem = (rawItem: string) => {
-		const nested: { html: string; ordered: boolean }[] = [];
+	/** `loose`: what stands in the list itself, in none of its items, and is only the lists in it. */
+	const emitItem = (rawItem: string, loose = false) => {
+		const nested: { html: string; from: number | null }[] = [];
 		// At the deepest level that is written (`DEEPEST`), the lists of an item are no lists of their own: their
 		// items are words of this item, each parted from the next.
 		const strippedItem =
 			depth >= DEEPEST
 				? replaceOpenTags(rawItem, /<\/?(?:ul|ol|li)(?=[\s>/])/gi, () => "\n")
-				: replaceBalancedTags(rawItem, ["ul", "ol"], (tag, _attrs, inner) => {
-						nested.push({ html: inner, ordered: tag === "ol" });
-						return "";
+				: replaceBalancedTags(rawItem, ["ul", "ol"], (tag, attrs, inner) => {
+						nested.push({ html: inner, from: tag === "ol" ? firstNumber(attrs) : null });
+						return PARAGRAPH;
 					});
 		// A run of space with a line end in it, or of two and more, is one space. (As two patterns, `\s*\n\s*` and then
 		// `\s{2,}`, the first read a long run with no line end in it once for each of its characters.)
 		const oneLine = (text: string) => text.replace(/\s+/g, (run) => (run.length > 1 || run === "\n" ? " " : run)).trim();
-		// The item's words are one line. A code block in the item is a block of the item: on lines of its own under
+		// Each paragraph of the item is one line. A code block in the item is a block of the item: on lines of its own under
 		// the words, indented as far as the item's text is, so that it stays in the item and the list goes on after
 		// it. Its fence used to follow the words on their line ("1. Run the query: ```"), where it is no fence.
-		const parts = apartParts(convertInline(strippedItem), blocks ? "" : null);
-		const marker = ordered ? `${itemIdx++}. ` : "- ";
+		const paragraphs = replaceOpenTags(strippedItem, PARAGRAPH_RE, () => PARAGRAPH).split(PARAGRAPH);
+		const parts = loose ? [] : paragraphs.flatMap((paragraph) => apartParts(convertInline(paragraph), blocks ? "" : null));
+		const marker = from === null ? "- " : loose ? "" : `${itemIdx++}. `;
 		// What the item's next line begins with: its marker, once, and after that the indent of its text.
 		let lead = `${indent}${marker}`;
 		const pad = " ".repeat(lead.length);
@@ -1106,13 +1113,22 @@ function convertList(listHtml: string, ordered: boolean, indent = "", blocks = f
 			}
 			const text = oneLine(part);
 			if (!text) continue;
+			// The box to tick stands before the item's words, though a page has them in a paragraph after it.
+			if (/^\[[ x]\]$/.test(text)) {
+				lead += `${text} `;
+				continue;
+			}
+			// A second paragraph is one of its own: written on, its first word ran into the last of the one before.
+			if (lead === pad) gap = true;
 			put(`${lead}${plainLine(text)}`);
 			lead = pad;
 		}
 		// An item that wrote no line of its own has no text for its lists to stand under: they take its place.
-		const under = !blocks ? `${indent}  ` : lead === pad ? pad : indent;
+		const under = lead === pad ? pad : indent;
 		for (const list of nested) {
-			const nb = convertList(list.html, list.ordered, under, blocks, depth + 1);
+			const nb = convertList(list.html, list.from, under, blocks, depth + 1);
+			// A list that begins with another number than one is read as words of the line above it, unless a line is left between.
+			if (/^ *(?!1\.)\d+\. /.test(nb) && out.length) gap = true;
 			if (nb.trim()) put(nb);
 		}
 	};
@@ -1125,43 +1141,80 @@ function convertList(listHtml: string, ordered: boolean, indent = "", blocks = f
 		}
 	};
 
-	// Match top-level <li> elements inside this list by tracking nested <li> depth.
-	const liRe = /<(\/?)li(?=[\s>/])/gi;
-	let nest = 0;
+	// The list's own items: what is in a list inside it is not. A list may stand right in this one, between two items
+	// (as Google Docs and Word write it): a page shows it under the item above it, and so it is of that item. An item ends
+	// with the next one where nothing closes it, and what is left open at the end is closed there.
+	const tagRe = /<(\/?)(li|ul|ol)(?=[\s>/])/gi;
+	const inside: string[] = [];
+	const closed = (html: string) => html + inside.toReversed().map((name) => `</${name}>`).join("");
+	let item: string | null = null;
 	let itemStart = -1;
 	let itemEnd = 0;
+	let listStart = 0;
 	let at = 0;
+	const endItem = (to: number, next: number) => {
+		item = closed(listHtml.slice(itemStart, to));
+		itemStart = -1;
+		itemEnd = next;
+	};
+	const endList = (to: number) => {
+		if (item === null) {
+			between(itemEnd, listStart);
+			emitItem(closed(listHtml.slice(listStart, to)), true);
+		} else item += closed(listHtml.slice(itemEnd, to));
+		itemEnd = to;
+	};
+	const write = () => {
+		if (item !== null) emitItem(item);
+		item = null;
+	};
 	for (;;) {
 		// Set each time round: an item's own lists are read with a pattern of their own, but nothing is left to chance.
-		liRe.lastIndex = at;
-		const m = liRe.exec(listHtml);
+		tagRe.lastIndex = at;
+		const m = tagRe.exec(listHtml);
 		if (!m) break;
 		const gt = listHtml.indexOf(">", m.index + m[0].length);
 		if (gt < 0) break;
 		at = gt + 1;
 		const isClose = m[1] === "/";
-		if (!isClose) {
-			if (nest === 0) {
-				between(itemEnd, m.index);
-				itemStart = at;
+		const name = m[2]!.toLowerCase();
+		if (name !== "li") {
+			if (!isClose) {
+				if (listHtml[gt - 1] === "/") continue;
+				if (!inside.length) listStart = m.index;
+				inside.push(name);
+				continue;
 			}
-			nest++;
-		} else if (nest > 0) {
-			nest--;
-			if (nest === 0 && itemStart >= 0) {
-				emitItem(listHtml.slice(itemStart, m.index));
-				itemStart = -1;
-				itemEnd = at;
-			}
+			const opened = inside.lastIndexOf(name);
+			if (opened < 0) continue;
+			inside.length = opened;
+			if (!opened && itemStart < 0) endList(at);
+		} else if (!inside.length) {
+			if (itemStart >= 0) endItem(m.index, at);
+			if (isClose) continue;
+			write();
+			between(itemEnd, m.index);
+			itemStart = at;
 		}
 	}
-	if (nest > 0 && itemStart >= 0) {
-		emitItem(listHtml.slice(itemStart));
-	} else {
-		between(itemEnd, listHtml.length);
-	}
+	if (itemStart >= 0) endItem(listHtml.length, listHtml.length);
+	else if (inside.length) endList(listHtml.length);
+	write();
+	between(itemEnd, listHtml.length);
 	return out.join("\n");
 }
+
+/** The number a list begins with: what its tag says, where Markdown can write it. */
+function firstNumber(attrs: string): number {
+	const said = attrOf(`<ol ${attrs}>`, "start");
+	return /^\d{1,9}$/.test(said) ? Number(said) : 1;
+}
+
+/** The tags that begin and end a paragraph, up to their ">"; what stands in for one of them until the item is cut there. */
+const PARAGRAPH_RE = /<\/?(?:p|div|section|article|header|footer|aside|main|h[1-6])(?=[\s>/])/gi;
+const PARAGRAPH = "\x00P";
+/** In a cell of a table the items of a list are lines too. */
+const CELL_LINE_RE = /<\/?(?:p|div|section|article|header|footer|aside|main|h[1-6]|li|ul|ol)(?=[\s>/])/gi;
 
 let blockSlotSeq = 0;
 
@@ -1355,9 +1408,9 @@ function htmlToMarkdownInner(html: string, top = false, depth = 0): string {
 	});
 
 	// Lists (outermost ul/ol with balanced tag matching so nested lists keep every item)
-	s = deep ? s : replaceBalancedTags(s, ["ul", "ol"], (tag, _attrs, inner) => {
+	s = deep ? s : replaceBalancedTags(s, ["ul", "ol"], (tag, attrs, inner) => {
 		const before = apartPut;
-		const rendered = restore(convertList(inner, tag === "ol", "", inner.includes(HELD_START), depth + 1));
+		const rendered = restore(convertList(inner, tag === "ol" ? firstNumber(attrs) : null, "", inner.includes(HELD_START), depth + 1));
 		return rendered ? stash(rendered, apartPut !== before) : "";
 	});
 

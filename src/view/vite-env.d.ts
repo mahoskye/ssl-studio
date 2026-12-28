@@ -5,3 +5,8 @@ declare module "*?worker" {
 }
 
 declare module "*.css";
+// Parts of Monaco that come without their types.
+declare module "monaco-editor/languages/definitions/sql/sql" {
+	export const language: import("monaco-editor/editor/editor.api").languages.IMonarchLanguage;
+}
+declare module "monaco-editor/editor/standalone/common/monarch/*";

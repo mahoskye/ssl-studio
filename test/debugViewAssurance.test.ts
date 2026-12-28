@@ -1355,12 +1355,12 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 		};
 		const dirsOut = debugStoreMod.workspaceFixtureDirs(wsReordered, "custom");
 		const canonDirs = dirsOut.map((d) => stateMod.canonical(d));
-		// Secondary at index 0 MUST include both `custom/database` and fallback `schema/database`
-		expect(canonDirs).toContain(stateMod.canonical(join(secDir, "custom", "database")));
-		expect(canonDirs).toContain(stateMod.canonical(join(secDir, "schema", "database")));
-		// Primary at index 1 MUST include `custom/database` and MUST NOT scan stale `schema/database`
-		expect(canonDirs).toContain(stateMod.canonical(join(primDir, "custom", "database")));
-		expect(canonDirs).not.toContain(stateMod.canonical(join(primDir, "schema", "database")));
+		// Secondary at index 0 MUST include both `custom` and fallback `schema`
+		expect(canonDirs).toContain(stateMod.canonical(join(secDir, "custom")));
+		expect(canonDirs).toContain(stateMod.canonical(join(secDir, "schema")));
+		// Primary at index 1 MUST include `custom` and MUST NOT scan stale `schema`
+		expect(canonDirs).toContain(stateMod.canonical(join(primDir, "custom")));
+		expect(canonDirs).not.toContain(stateMod.canonical(join(primDir, "schema")));
 	});
 
 	test("[REQ-16] [REQ-17] [REQ-18] [REQ-22] [REQ-24] [CTR-01] [CTR-13] [C2-D5] [C2-D6] [C2-D11] [C2-D12] real Solid 2.0.3 createRoot mounts of DebugPanel, DebugConsole, and DebugSettingsSection emit zero TDZ/STRICT_READ_UNTRACKED warnings and disambiguate multi-root labels", async () => {

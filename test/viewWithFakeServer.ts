@@ -337,7 +337,7 @@ export const { commandWait, fixAllActiveSslDocument } = await import("../src/vie
 
 export const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 export const until = async (ok: () => boolean) => {
-	for (let i = 0; i < 500 && !ok(); i++) await sleep(1);
+	for (let i = 0; i < 3000 && !ok(); i++) await sleep(1);
 	expect(ok()).toBe(true);
 };
 

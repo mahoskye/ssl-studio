@@ -3,7 +3,8 @@
 // is not touched here. As in the tidy steps, the agent has no file tools: what it
 // needs arrives in the prompt, and what it returns is applied after you agree.
 import { fallbackSkillPrompt } from "../../shared/sslStarterPack";
-import { createEffect, createSignal, createStore, snapshot, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createStore, snapshot, untrack } from "solid-js";
+import { createAsyncQuery } from "../asyncQuery";
 import { backend, fileExists } from "../backend";
 import { ask, agent, budgetNow, currentModelNow, inOneJob, interrupt, start } from "../agent/store";
 import { choose } from "../dialogs";
@@ -22,7 +23,7 @@ import { describedTables } from "../../shared/schemaIndex";
 import { addQuestions, answerQuestion, applySuggestion, formatSurvey, isAllowedContextPath, looksCut, nounsOf, openQuestions, overLimit, parseContext, parseQuestions, parseSpec, parseSuggestions, planHash, planHashMatches, planTargetsOf, printSpec, readBlocks, refinePrompt, specHash, askedOf, assumedIn, withoutAssumed, inPlannedScripts, printAssumed, stillToRead, withAnswers, specPrompt, unaccounted, type ContextRequest, type Suggestion, type Survey } from "./assist";
 import { modelIsLocal, procedureSpans, procedureText, sameText, type BuildRun, type ProcedureSpan } from "./build";
 import { builtOf, revisionText, settledNodes } from "./built";
-import { resolvePlanScriptPath } from "./drift";
+import { resolvePlanScriptPath, workspaceResetTick } from "./drift";
 import { parsePlan, printPlan, type Plan } from "./model";
 
 export { isAllowedContextPath };
@@ -862,12 +863,26 @@ export function answer(path: string, question: string, text: string) {
 	if (plan) savePlan(path, answerQuestion(plan, question, text));
 }
 
+type SpecState = "none" | "current" | "stale";
+/** Which chart the spec beside a plan was written for: "" where it does not say, null where there is no spec. */
+const specWrittenFor = (path: string) => readPlanDoc(specPath(path)).then((text) => (text === null ? null : (specHash(text) ?? "")));
+const specStateOf = (writtenFor: string | null, plan: Plan | undefined): SpecState => (writtenFor === null ? "none" : plan && planHashMatches(writtenFor, plan) ? "current" : "stale");
+
 /** Whether a spec exists, and whether the plan has moved on from it. */
-export async function specState(path: string): Promise<"none" | "current" | "stale"> {
-	const text = await readPlanDoc(specPath(path));
-	if (text === null) return "none";
-	const plan = planOf(path);
-	return plan && planHashMatches(specHash(text), plan) ? "current" : "stale";
+export const specState = async (path: string): Promise<SpecState> => specStateOf(await specWrittenFor(path), planOf(path));
+
+/** The same while the plan is worked on. The spec is read when something is told of it, and not with each change of the chart. */
+export function createSpecState(path: () => string, text: () => string): () => SpecState | undefined {
+	const told = createPlanDocTicker(path);
+	const [writtenFor] = createAsyncQuery(
+		() => [path(), assistOf(path()).specVersion, told(), workspaceKey(), workspaceResetTick()] as const,
+		([at]) => specWrittenFor(at),
+	);
+	return createMemo(() => {
+		text();
+		const found = writtenFor();
+		return found === undefined ? undefined : specStateOf(found, planOf(path()));
+	});
 }
 
 /**

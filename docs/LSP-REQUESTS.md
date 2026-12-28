@@ -673,3 +673,22 @@ mahoskye/starlims-lsp#410, L27 as #411.
   into another script, and every check said that all is well.
 - **Wanted:** a finding for a local variable that is read, and that nothing in its procedure
   assigns, takes as a parameter or hands on by reference.
+
+### L31: where a string goes (found on 2026-12-27, not filed yet)
+
+- **Now:** `ssl/lexicalTokens` says where the strings of a script are, and `ssl/syntaxTree` goes
+  down to whole statements. Whether a string is an argument, and of which call, or is given to
+  a variable, joined with `+` or put into a list, no request says. The app looks at the brackets
+  and names around a string by itself to tell whether an SQL statement in it is whole (ADR 0114).
+- **Wanted:** for each string, or for those asked about, what it stands in: the call and the
+  number of the argument, the variable it is given to, or the operator it is joined with. And
+  for a variable, the places in its procedure where it is written and read.
+
+### L32: a SQL data source under a header alone (found on 2026-12-27, not filed yet)
+
+- **Now:** a `.ds` that opens with `/* Readings;` and goes on with `SELECT …` on the next line is
+  checked as SSL: `comment_text_after_terminator` on line 1, and an error for each `T.COLUMN`.
+  With a `:PARAMETERS` line between the two, or with the comment closed by `*/`, it is SQL and
+  nothing is reported.
+- **Wanted:** that it is read as SQL there too, or, if STARLIMS does not take such a file, one
+  finding that says what the header lacks.

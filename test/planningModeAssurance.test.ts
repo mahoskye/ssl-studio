@@ -1378,8 +1378,8 @@ describe("Cycle 3 Adversarial Ratchets — Prototype Keys, Mermaid Injection & P
 		expect(pasted.plan.nodes.find((n) => n.text === "Format value")?.group).toBe("g2");
 		expect(pasted.plan.nodes.find((n) => n.text === "Needs review?")?.group).toBe("g3");
 		expect(pasted.plan.nodes.find((n) => n.text === "Compute score")?.group).toBe("g4");
-		// Pasting a node whose group ID isn't in clip.groupNames must NEVER read Object.prototype.toString
-		const clipMissingGroup = { ...clip, groupNames: {} };
+		// Pasting a node whose stage isn't in clip.groups must NEVER read Object.prototype.toString
+		const clipMissingGroup = { ...clip, groups: [] };
 		const pastedNoCrash = pastePlanSelection(targetPlan, clipMissingGroup, "DOWN", 36, "/ws/B.plan.json");
 		expect(pastedNoCrash.pastedIds).toHaveLength(4);
 
@@ -1457,6 +1457,7 @@ describe("Cycle 3 Adversarial Ratchets — Prototype Keys, Mermaid Injection & P
 		const winKeys = planKeysForPlatform(false);
 		expect(macKeys.some(([k]) => k === "Cmd+Z, Cmd+Y")).toBe(true);
 		expect(macKeys.some(([k]) => /\bCtrl\+/i.test(k))).toBe(false);
+		expect([macKeys, winKeys].map((keys) => keys.some(([k]) => /^(Cmd|Ctrl)\+C, \1\+X, \1\+V$/.test(k)))).toEqual([true, true]);
 		expect(winKeys.some(([k]) => k === "Ctrl+Z, Ctrl+Y")).toBe(true);
 		expect(macKeys.some(([k]) => /\btab\b/i.test(k))).toBe(false);
 		expect(winKeys.some(([k]) => /\btab\b/i.test(k))).toBe(false);

@@ -1,11 +1,11 @@
 // What goes on with the agent while its panel is not on the screen (ADR 0088). Called once, from the window.
-import { createEffect, createSignal, snapshot } from "solid-js";
+import { createEffect, createSignal, onSettled, snapshot } from "solid-js";
 import { sameLines } from "../../shared/stageParts";
 import { backend } from "../backend";
 import { gitRepos, repoForPath } from "../git";
 import { isShown } from "../panels/registry";
 import { canonical, state, workspaceKey } from "../state";
-import { changes, keepChanges, restoreChanges, stillHas, textOf } from "./editorTools";
+import { changes, followStoredChanges, keepChanges, restoreChanges, stillHas, textOf } from "./editorTools";
 import { agent } from "./store";
 
 /** An answer has come while the panel was covered or closed. The panel's button says so until the panel is shown. */
@@ -50,6 +50,7 @@ async function keepWhatIsInGit(unstaged: ReadonlySet<string>) {
 }
 
 export function useAgentOutOfSight() {
+	onSettled(followStoredChanges);
 	createEffect(
 		() => agent.busy && !agent.elsewhere,
 		(asked, wasAsked) => {

@@ -125,7 +125,7 @@ import {
 	type KnowledgeKind,
 	type SchemaKind,
 } from "../shared/projectDocs";
-import { folderParts, isImportable, typedParts } from "../shared/docSections";
+import { folderParts, isImportable, isLockFile, typedParts } from "../shared/docSections";
 import type { DocFile, LinkTo, NameIn, TicketGitCommit } from "../shared/protocol";
 import { backend, fileExists, inApp } from "./backend";
 import { ask, browsePath, browseWorkspaceFile, choose, quickPick, quickPickMany, type QuickPickOption } from "./dialogs";
@@ -605,6 +605,36 @@ export async function newTicketFile(ticketFolder: string, key: string) {
 	await start(target, initial);
 }
 
+/** A file of the project as a list names it: from the project's folder, or by its whole path in another open folder. */
+const fromRoot = (path: string) => (isInside(root(), path) ? relativeTo(root(), path) : path).split("\\").join("/");
+const wholePath = (path: string) => (/^([a-z]:|\/)/i.test(path) ? path : joinPath(root(), path));
+
+/**
+ * How an import begins: with the files of the project that may be meant, to choose from, and "Another file…" under them.
+ * Those that `likely` gives most come first, and of what is likely the one that has just come: what came before it is
+ * most likely in already. "" for another file, null where the list was closed.
+ */
+async function chooseFound(title: string, placeholder: string, found: readonly string[], likely: (path: string) => number, still: () => boolean): Promise<string | null> {
+	const bare = (path: string) => path.replace(/\.[^./]+$/, "");
+	// Files of one checkout are as old as each other, and there the later name is the later file. The dates of a few are enough.
+	const named = found.filter((path) => likely(path) === 1).sort((a, b) => byName(bare(b), bare(a)));
+	const came = new Map(await Promise.all(named.slice(0, 20).map(async (path) => [path, (await backend.read(wholePath(path)).catch(() => null))?.mtime ?? 0] as const)));
+	if (!still()) return null;
+	const minute = (path: string) => Math.round((came.get(path) ?? 0) / 60_000);
+	const later = (a: string, b: string) => minute(b) - minute(a) || named.indexOf(a) - named.indexOf(b);
+	const files = [...found].sort((a, b) => likely(b) - likely(a) || (likely(a) === 1 ? later(a, b) : byName(a, b)));
+	const ELSEWHERE = "\0elsewhere";
+	const chosen = await quickPick<string>({
+		title,
+		placeholder,
+		items: [
+			...files.map((path) => ({ label: baseName(path), value: path, description: dirName(path) === "." ? "" : dirName(path), icon: "file" as const })),
+			{ label: "Another file…", value: ELSEWHERE, icon: "folder" as const, divide: true },
+		],
+	});
+	return !chosen || !still() ? null : chosen === ELSEWHERE ? "" : chosen;
+}
+
 /**
  * Tickets from an export of a ticket system: a table (CSV) or what its API
  * returns (JSON). A ticket not here yet gets its file; one already here has
@@ -628,35 +658,17 @@ export async function importTickets(given?: string) {
 	// The files here that may be one, to choose from; the export that is open first, then those that are called one.
 	const mayBe = (await backend.files().catch(() => null)) ?? [];
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-	// One of another open folder is named by its whole path.
-	const whereIs = (path: string) => (/^([a-z]:|\/)/i.test(path) ? path : joinPath(startRoot, path));
 	const inProject = mayBe
-		.map((path) => (isInside(startRoot, path) ? relativeTo(startRoot, path) : path).split("\\").join("/"))
-		.filter((path) => exported.test(path) && notProjectJson(whereIs(path)) && !canonical(whereIs(path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|registries|schema)\//.test(path));
+		.map(fromRoot)
+		.filter((path) => exported.test(path) && !isLockFile(path) && notProjectJson(wholePath(path)) && !canonical(wholePath(path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|registries|schema)\//.test(path));
 	const called = (path: string) => (path === inFolder ? 2 : /jira|export|ticket|issue|backlog/i.test(baseName(path)) ? 1 : 0);
-	const all = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])];
-	// The one that has just come first: what came before it is most likely in already. Files of one checkout are as old as
-	// each other, and there the later name is the later export. The dates of a few are enough.
-	const exports = all.filter((path) => called(path) === 1).sort((a, b) => byName(b.replace(exported, ""), a.replace(exported, "")));
-	const came = new Map(await Promise.all(exports.slice(0, 20).map(async (path) => [path, given ? 0 : ((await backend.read(whereIs(path)).catch(() => null))?.mtime ?? 0)] as const)));
-	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-	const minute = (path: string) => Math.round((came.get(path) ?? 0) / 60_000);
-	const later = (a: string, b: string) => minute(b) - minute(a) || exports.indexOf(a) - exports.indexOf(b);
-	const files = [...all].sort((a, b) => called(b) - called(a) || (called(a) === 1 ? later(a, b) : byName(a, b)));
+	const files = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])];
 	if (given && isInside(startRoot, given)) typed = relativeTo(startRoot, given).split("\\").join("/");
 	// With none that looks like one, the app's own dialog is the shorter way.
 	else if (files.some(called) || (files.length && state.info?.host !== "app")) {
-		const ELSEWHERE = "\0elsewhere";
-		const chosen = await quickPick<string>({
-			title: "Import tickets",
-			placeholder: "Which export? CSV, or the JSON of a ticket system's API",
-			items: [
-				...files.map((path) => ({ label: baseName(path), value: path, description: dirName(path) === "." ? "" : dirName(path), icon: "file" as const })),
-				{ label: "Another file…", value: ELSEWHERE, icon: "folder" as const, divide: true },
-			],
-		});
-		if (!chosen || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-		if (chosen !== ELSEWHERE) typed = chosen;
+		const chosen = await chooseFound("Import tickets", "Which export? CSV, or the JSON of a ticket system's API", files, called, () => sameWorkspace(startRoot, startWsKey, startEpoch));
+		if (chosen === null) return;
+		typed = chosen;
 	}
 	// In the app, the system's own dialog finds any other file: a download is not in the project.
 	if (!typed && state.info?.host === "app") {
@@ -763,6 +775,7 @@ export async function importTickets(given?: string) {
 				let fresh = ticketTemplate(ticket);
 				if (ticket.release) fresh = withFrontMatter(fresh, "release", ticket.release) ?? fresh;
 				if (ticket.priority) fresh = withFrontMatter(fresh, "priority", ticket.priority) ?? fresh;
+				if (ticket.due) fresh = withFrontMatter(fresh, "due", ticket.due) ?? fresh;
 				for (const tag of ticket.tags ?? []) fresh = addToFrontMatterList(fresh, "tags", tag) ?? fresh;
 				// The developer ticks these as the work is done, so they are made into the list that is ticked. Those from
 				// the description stay in it as well; a column of them is written nowhere else, and comes in whole.
@@ -7606,6 +7619,14 @@ export async function importLegacyDoc(
 	// What is open and cannot be read as text is what is meant. Else it is asked for first: where it goes may be beside it.
 	const open = activePath();
 	let sourcePath = explicitSourcePath?.trim() || (open && !targetGroup && isImportable(open) ? open : undefined);
+	if (!sourcePath) {
+		// What the app exported itself is no original.
+		const found = ((await backend.files().catch(() => null)) ?? []).map(fromRoot).filter((path) => isImportable(path) && !/(?:^|\/)exports\//.test(path));
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+		const chosen = found.length ? await chooseFound("Import a document", "Which Word file or page?", found, () => 1, () => sameWorkspace(startRoot, startWsKey, startEpoch)) : "";
+		if (chosen === null) return;
+		if (chosen) sourcePath = wholePath(chosen);
+	}
 	if (!sourcePath && state.info?.host === "app") {
 		sourcePath = (await backend.pickDocToImport()) ?? undefined;
 		if (!sourcePath || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;

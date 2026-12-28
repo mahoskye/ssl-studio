@@ -20,6 +20,9 @@ export function rememberKeyboard(element: EventTarget | null) {
 /** Whether what had the keyboard is gone. A click beside everything is no loss: it leaves its element there, and in use. */
 export const keyboardIsLost = () => onNothing() && last !== null && !(last.element.isConnected && seen(last.element));
 
+/** The same, for something that stood in `place`: a view with keys of its own takes the keyboard back itself, for shortcuts too. */
+export const keyboardIsLostIn = (place: Element) => keyboardIsLost() && last!.around.some(({ part }) => part === place);
+
 const takes = (element: Element): HTMLElement[] => [...(element.matches(CAN_TAKE) ? [element as HTMLElement] : []), ...element.querySelectorAll<HTMLElement>(CAN_TAKE)].filter((each) => each.tabIndex >= 0 && seen(each));
 
 /** Gives the keyboard to what stands next to the place it was lost at: behind it, or before it where nothing is or `back` is asked for. */

@@ -76,6 +76,55 @@ describe("what an export would change in a ticket that is here", () => {
 		expect(mergedTicket(was, ticket({ description: "1. a\n2. c\n   1. under b" })).changes).toEqual(["description"]);
 	});
 
+	describe("a table of a ticket that came in before its rows had blanks", () => {
+		const read = (row: string, more = "") => ticketsFromTable(parseCsv(`Issue key,Summary,Status,Description,Comment\nGN-1,Sort the scripts,To Do,"||Station||Reach||\n${row}\n\nThen go on.","${more}"\n`)).tickets[0]!;
+		/** The file as it was written then. */
+		const before = (of: ImportedTicket) => file(of).replace("| Slate Bend | upper |", "|Slate Bend|upper|").replace("| 3 | cm |", "|3|cm|");
+
+		test("is no difference to a later export, in the description or in a comment", () => {
+			const now = read("|Slate Bend|upper|", "The staff:\n\n||Mark||Unit||\n|3|cm|");
+			expect(before(now)).toContain("|Slate Bend|upper|\n\nThen go on.");
+			expect(before(now)).toContain("|3|cm|");
+			expect(mergedTicket(before(now), now)).toMatchObject({ text: before(now), changes: [] });
+			// Nor is one without a heading row, which had no rule under its first row then.
+			const bare = ticketsFromTable(parseCsv(`Issue key,Summary,Status,Description\nGN-1,Sort the scripts,To Do,"|Slate Bend|upper|\n|Mill|lower|"\n`)).tickets[0]!;
+			const was = file(bare).replace("| Slate Bend | upper |\n| --- | --- |\n| Mill | lower |", "|Slate Bend|upper|\n|Mill|lower|");
+			expect(was).toContain("|Slate Bend|upper|\n|Mill|lower|");
+			expect(mergedTicket(was, bare)).toMatchObject({ text: was, changes: [] });
+			// Nor is a table that was set out in columns here.
+			expect(mergedTicket(file(now).replace("| Slate Bend | upper |", "| Slate Bend | upper   |"), now).changes).toEqual([]);
+			expect(mergedTicket(file(now).replace("| --- | --- |", "|------------|-------|").replace("| Slate Bend | upper |", "|Slate Bend  |upper  |"), now).changes).toEqual([]);
+		});
+
+		test("is one where a cell says something else, a blank in it included", () => {
+			const was = before(read("|Slate Bend|upper|"));
+			for (const row of ["|Slate Bend|lower|", "|SlateBend|upper|", "|Slate  Bend|upper|", "|Slate Bend||upper|", "|Slate|Bend upper|"]) expect({ row, changes: mergedTicket(was, read(row)).changes }).toEqual({ row, changes: ["description"] });
+		});
+
+		test("is one where a bar is in code or behind a backslash, and a blank beside it goes", () => {
+			for (const [here, there] of [
+				["| `a | b` | c |", "| `a|b` | c |"],
+				["| a \\| b | c |", "| a\\|b | c |"],
+				["```\n| a | b |\n```", "```\n|a|b|\n```"],
+				["a | b", "a|b"],
+			] as const)
+				expect({ here, changes: mergedTicket(file(ticket({ description: here })), ticket({ description: there })).changes }).toEqual({ here, changes: ["description"] });
+		});
+	});
+
+	test("a day it is due is named once, and again when it is moved", () => {
+		const was = file(first);
+		const dated = { ...first, due: "2026-12-21" };
+		// Taken in before the day was read: the first export after that names it.
+		const { due: _, ...older } = signsOf(first);
+		const merge = mergedTicket(was, changedSince(dated, older));
+		expect(merge.changes).toEqual(["due: none \u2192 2026-12-21"]);
+		expect(merge.fieldsOnly).toBe(true);
+		expect(merge.text).toContain("\ndue: 2026-12-21\n");
+		expect(mergedTicket(merge.text, changedSince(dated, signsOf(dated))).changes).toEqual([]);
+		expect(mergedTicket(merge.text, changedSince({ ...dated, due: "2027-01-15" }, signsOf(dated))).changes).toEqual(["due: 2026-12-21 \u2192 2027-01-15"]);
+	});
+
 	test("a description that leaves a code fence open, or has a # line in its HTML, takes nothing of what was written below it", () => {
 		for (const description of ["Do this:\n\n```\n:RETURN 1;", "<div>\n# of lots\n## twice\n</div>\n\nThe rest.", "<!-- never closed\n\nThe rest."]) {
 			const [read] = ticketsFromJson([{ number: 1, title: "Check lots", body: description }]).tickets;

@@ -290,7 +290,7 @@ describe("PlanView.tsx — pure helpers & layout invariants", () => {
 		for (const fn of ["addStageGroupAsk", "renameStageAsk", "addCallAsk"]) {
 			const start = src.indexOf(`const ${fn} =`);
 			expect(start).toBeGreaterThan(-1);
-			const slice = src.slice(start, start + 600);
+			const slice = src.slice(start, src.indexOf("\n\t};", start));
 			const askIdx = slice.indexOf("await ask(");
 			const latestIdx = slice.indexOf("const latest = plan();");
 			expect(askIdx).toBeGreaterThan(-1);

@@ -184,7 +184,7 @@ describe("wiki markup as Markdown", () => {
 	test("links, quotations, a table's heading row and colour", () => {
 		expect(wikiToMarkdown("[the spec|https://example.test/spec|a tip] and [https://example.test]")).toBe("[the spec](https://example.test/spec) and <https://example.test>");
 		expect(wikiToMarkdown("bq. one line\n{quote}\nsaid\nmore\n{quote}\nafter")).toBe("> one line\n> said\n> more\n\nafter");
-		expect(wikiToMarkdown("||name||value||\n|a|1|")).toBe("| name | value |\n| --- | --- |\n|a|1|");
+		expect(wikiToMarkdown("||name||value||\n|a|1|")).toBe("| name | value |\n| --- | --- |\n| a | 1 |");
 		expect(wikiToMarkdown("{color:red}urgent{color} words")).toBe("urgent words");
 	});
 	test("what it does not know, and every word, is left as it was", () => {
@@ -210,6 +210,65 @@ describe("wiki markup as Markdown", () => {
 	test("a block's title is kept, and every blank line of its code", () => {
 		expect(wikiToMarkdown("{code:title=Foo.java}\nclass A {}\n\n\nclass B {}\n{code}")).toBe("**Foo.java**\n\n```\nclass A {}\n\n\nclass B {}\n```");
 		expect(wikiToMarkdown("{code:java|title=Foo.java}\nx\n{code}")).toBe("**Foo.java**\n\n```java\nx\n```");
+	});
+});
+
+describe("a table in a wiki description", () => {
+	test("its rows are written as its heading row is, with a blank on both sides of a cell", () => {
+		const text = wikiToMarkdown("||Script||Category||\n|RatingLib|Rating|\n| WellStation |Wells | \n|SnowStation||");
+		expect(text).toBe("| Script | Category |\n| --- | --- |\n| RatingLib | Rating |\n| WellStation | Wells |\n| SnowStation |  |");
+	});
+	test("a bar in a link, in code or behind a backslash is no end of a cell, and words between bars are words", () => {
+		expect(wikiToMarkdown(String.raw`|[the map|https://example.test/map]|{{a|b}}|x\|y|`)).toBe("| [the map](https://example.test/map) | `a\\|b` | x\\|y |\n| --- | --- | --- |");
+		expect(wikiToMarkdown("|depth| of the well")).toBe("|depth| of the well");
+		// Code is as it was written.
+		expect(wikiToMarkdown("{code}\n|a|b|\n{code}")).toBe("```\n|a|b|\n```");
+	});
+	test("a bar in code or in an address is part of its cell for a page too, in the heading row and in any other", () => {
+		const text = wikiToMarkdown("||{{near|far}}||Page||\n|`up|down`|[https://example.test/a?q=1]|\n|{{a\\|b}}|[the map|https://example.test/map]|");
+		expect(text).toBe("| `near\\|far` | Page |\n| --- | --- |\n| `up\\|down` | <https://example.test/a?q=1> |\n| `a\\|b` | [the map](https://example.test/map) |");
+		expect((marked.parse(text, { async: false }) as string).match(/<code>[^<]*<\/code>/g)).toEqual(["<code>near|far</code>", "<code>up|down</code>", "<code>a|b</code>"]);
+		// Outside a table nothing takes the backslash away again.
+		expect(wikiToMarkdown("Set {{near|far}}.")).toBe("Set `near|far`.");
+	});
+	test("a cell may hold line breaks, and the rows after it are of the same table", () => {
+		expect(wikiToMarkdown("||Gauge||Notes||Year||\n|G-1|dry in June\nand in July|2024|\n|G-2|-|2025|")).toBe("| Gauge | Notes | Year |\n| --- | --- | --- |\n| G-1 | dry in June<br>and in July | 2024 |\n| G-2 | - | 2025 |");
+		expect(wikiToMarkdown("||Gauge||Notes\nof the round||\n|G-1|* read it\n* empty it|\n|G-2|# lid\n# lock|")).toBe("| Gauge | Notes<br>of the round |\n| --- | --- |\n| G-1 | - read it<br>- empty it |\n| G-2 | 1. lid<br>2. lock |");
+		// A cell ends with its paragraph, and before a heading: what no bar closes there are words.
+		expect(wikiToMarkdown("|depth| of the well\nin June\n\nand in July|")).toBe("|depth| of the well\nin June\n\nand in July|");
+		expect(wikiToMarkdown("|depth| of the well\nh3. Next\nof all|")).toBe("|depth| of the well\n### Next\nof all|");
+	});
+	test("a row without its last bar is a row beside another, and words alone", () => {
+		expect(wikiToMarkdown("||Gauge||Year||\n|G-1|2024\n|G-2|2025|")).toBe("| Gauge | Year |\n| --- | --- |\n| G-1 | 2024 |\n| G-2 | 2025 |");
+		expect(wikiToMarkdown("||Gauge||Year\n|G-1|2024|")).toBe("| Gauge | Year |\n| --- | --- |\n| G-1 | 2024 |");
+		expect(wikiToMarkdown("|depth| of the well")).toBe("|depth| of the well");
+	});
+	test("its first row is the heading where it has none, as with a page's, and a heading at the side is bold", () => {
+		expect(wikiToMarkdown("The stake:\n|DEPTH_CM|the depth|\n|READ_BY|who read it|\n\n|S1|Pass|")).toBe("The stake:\n| DEPTH_CM | the depth |\n| --- | --- |\n| READ_BY | who read it |\n\n| S1 | Pass |\n| --- | --- |");
+		expect(wikiToMarkdown("||Field||Meaning||\n||Depth|in cm|\n||*Hour*|of the day|")).toBe("| Field | Meaning |\n| --- | --- |\n| **Depth** | in cm |\n| **Hour** | of the day |");
+		expect(wikiToMarkdown("{quote}\n|S1|Pass|\n|S2|Col|\n{quote}")).toBe("> | S1 | Pass |\n> | --- | --- |\n> | S2 | Col |");
+	});
+});
+
+describe("the day a ticket is due", () => {
+	const due = (said: string) => ticketsFromTable(parseCsv(`Issue key,Summary,Due Date,Created,Resolved\nGN-1,Read the gauge,"${said}",2026-12-01,2026-12-02\n`));
+
+	test("comes in as a day, whatever form the export has, where it can only be read one way", () => {
+		for (const said of ["2026-12-21", "21/Dec/26 12:00 AM", "21/Dec/2026", "Dec 21, 2026", "21 December 2026", "21.12.2026", "12/21/2026", "12/21/26 12:00:00 AM", "21-12-2026", "2026-12-21T00:00:00.000+0000", "2026-12-21 00:00"])
+			expect({ said, due: due(said).tickets[0]!.due }).toEqual({ said, due: "2026-12-21" });
+		// The one day that is the same both ways.
+		expect(due("5/5/2026").tickets[0]!.due).toBe("2026-05-05");
+	});
+	test("stays as it stands where nobody can tell which day it is", () => {
+		for (const said of ["03/04/2026", "03-04-26", "26-12-21", "21-12-26", "31/Feb/26", "13/13/2026", "end of the year", "2026-12-20T23:00:00Z"]) expect(due(said).tickets[0]!.due).toBe(said);
+		expect(due("").tickets[0]).not.toHaveProperty("due");
+	});
+	test("comes from an API too, and the days that only the system counts stay out", () => {
+		expect(ticketsFromJson({ key: "GN-1", fields: { summary: "Read the gauge", duedate: "2026-12-21", created: "2026-12-01", resolutiondate: "2026-12-02" } }).tickets[0]!.due).toBe("2026-12-21");
+		expect(ticketsFromJson([{ id: 7, fields: { summary: "Read the gauge", "Microsoft.VSTS.Scheduling.DueDate": "2026-12-21T00:00:00Z" } }]).tickets[0]!.due).toBe("2026-12-21");
+		const read = due("21/Dec/26");
+		expect(read.unread).toBeUndefined();
+		expect(JSON.stringify(read)).not.toMatch(/2026-12-0/);
 	});
 });
 

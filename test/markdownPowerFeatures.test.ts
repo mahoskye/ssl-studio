@@ -315,6 +315,8 @@ describe("Widget & inline YAML textarea completions", () => {
 			listedDoc: SAMPLE_DOCS[0],
 		});
 		expect(key?.items[0]?.insert).toBe("status: ");
+		const due = computeTextareaCompletions({ mode: "yaml", value: "du", caret: 2, filePath: `${ROOT}/docs/tickets/DEMO-101.md`, docs: SAMPLE_DOCS, root: ROOT, listedDoc: SAMPLE_DOCS[0] });
+		expect(due?.items.map((i) => i.insert)).toEqual(["due: "]);
 
 		const status = computeTextareaCompletions({
 			mode: "yaml",

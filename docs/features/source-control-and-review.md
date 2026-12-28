@@ -274,6 +274,13 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Pull, follows none | Named an empty way | "Merge Branch…" is named only when the remote's one has something new. |
 | `2026-12-27` | Publish | "Not on a remote" | Where the remote has one of that name it says so, and "Pull" goes on from there. |
 | `2026-12-27` | Open row of the graph | Folded when redrawn | It stays open or closed as it was left. |
+| `2026-12-27` | Settled conflict | Stayed raw text | A document, table, chart or script has the view back that it had (ADR 0110, `REQ-26`). |
+| `2026-12-27` | Fetch, other branch | Nothing new | It says which branches and tags came, also when none is for the current one (`REQ-21`). |
+| `2026-12-27` | Stashes | In the palette only | A row under the changes says how many; it opens to their messages (`REQ-09`). |
+| `2026-12-27` | Typing after a save | Into a table's cell | A settled file has its view back once nothing of it is unsaved and no mark is left (`REQ-26`). |
+| `2026-12-27` | Conflict in Blocks | Open box taken away | The view turns to text once the box that somebody types in is left (`REQ-26`). |
+| `2026-12-27` | Which repository | All were offered | A read-only one is left out where nothing can be done in it. With one left there is no question. |
+| `2026-12-27` | Asked about a stash | “stash@{0}” | The question has the stash's name, as its row has. |
 
 ## 6. Verification & Traceability
 

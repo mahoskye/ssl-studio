@@ -73,7 +73,7 @@ Feature-owned knobs (`KNOB-*`) and contracts (`CTR-*`). Cross-cutting contracts 
 | `KNOB-05` | Settings scope tab | `user` def, `ws`/`dir` | `Folder` tab, `@folder` filter, and folder selector appear in multi-root. |
 | `KNOB-06` | Git repo filter | `all` def, subset | Click filters 1 repo; Ctrl/Cmd+Click multi-selects; resets to all. |
 | `KNOB-07` | `git.reposOpen` | `true` def, `false` | Persists Source Control Repositories accordion state in storage. |
-| `KNOB-08` | `new-window` key | `ctrl+shift+n` def | Bound in `commands.ts`; User `keys` overrideable; opens window/tab. |
+| `KNOB-08` | `new-window` key | `ctrl+shift+n` def | Bound in `commands.ts`; User `keys` overrideable; the app only, a browser says so. |
 | `CTR-01` | Workspace JSONC | `.ssl`/`.code-ws` | Object with `folders[]`, optional `settings`; preserves extras; strips proto. |
 | `CTR-02` | Path routing | Longest prefix | Nested roots route to most specific root; `holdsRoot` protects all roots. |
 | `CTR-03` | Fail-closed RO | Any RO ancestor | Realpath check denies writes if ANY enclosing root is read-only. |
@@ -143,6 +143,7 @@ Append-only log of changes from the initial design.
 | `2026-12-26` | Folder not reached | Forgotten | It is kept until it is back; saving a workspace file forgets only what the file has. |
 | `2026-12-27` | Read-only panels | A box in five panels | One line with a lock, and what is off there as its hint (ADR 0102). |
 | `2026-12-27` | Lock, alone | Gone when closed | A folder by itself is locked, and has its name, when it is opened again (ADR 0105). |
+| `2026-12-27` | New window, browser | A second tab | The browser has one window, and it says so. The app opens more. |
 
 ---
 

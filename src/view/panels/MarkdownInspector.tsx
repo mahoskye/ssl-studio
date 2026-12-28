@@ -96,6 +96,7 @@ import {
 	withTitleFrontMatter,
 } from "../projectDocs";
 import { activePath, canonical, documents, folderForPath, historyChanged, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, save, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { typedBox } from "../typedBox";
 import { createWithText } from "../templater";
 import {
 	chooseDefaultLinksTab,
@@ -1370,15 +1371,16 @@ export function MarkdownInspector() {
 	const sayNotEditedHere = (key: string) =>
 		notify(`"${key}" is written over several lines and was not changed - click YAML to edit its raw block.`, "error");
 
-	const commitInlinePropertyEdit = (key: string, origVal: string, nextRaw: string, isDate: boolean) => {
+	/** `d`: the document the box was opened on, which may not be the one shown by the time it is left. */
+	const commitInlinePropertyEdit = (key: string, origVal: string, nextRaw: string, isDate: boolean, d = activeMdDoc()) => {
 		const trimmed = nextRaw.trim();
 		setEditingProp(null);
 		if (isRead() || !trimmed || trimmed === origVal) return;
 		if (isDate && !isValidIsoDate(trimmed)) return;
-		const cur = activeMdDoc()?.model.getValue() ?? text();
+		const cur = d?.model.getValue() ?? text();
 		const next = withFrontMatter(cur, key, trimmed);
 		if (next === null) sayNotEditedHere(key);
-		else if (next !== cur) applyDocTextUpdate(next);
+		else if (next !== cur) applyDocTextUpdate(next, false, d);
 	};
 
 	const startInlinePropertyEdit = (key: string, currentVal: string) => {
@@ -1717,9 +1719,19 @@ export function MarkdownInspector() {
 	const InlinePropInput = (inputProps: { propKey: string }) => {
 		let cancelled = false;
 		const isDate = untrack(() => Boolean(editingProp()?.isDate));
+		const openedOn = untrack(() => activeMdDoc());
+		const commit = (typed: string) => {
+			cancelled = true;
+			box.done();
+			const cur = editingProp();
+			if (cur) commitInlinePropertyEdit(cur.key, cur.value, typed, cur.isDate, openedOn);
+		};
+		const box = typedBox(holdsPendingEdit, { of: () => openedOn?.path });
+		onCleanup(box.release);
 		return (
 			<input
 				ref={(el) => {
+					box.show(el, untrack(() => editingProp()?.draft ?? ""), commit);
 					queueMicrotask(() => {
 						if (!el.isConnected) return;
 						el.focus();
@@ -1742,17 +1754,13 @@ export function MarkdownInspector() {
 						e.stopPropagation();
 						setEditingProp(null);
 					} else if (e.key === "Enter") {
-						cancelled = true;
 						e.preventDefault();
 						e.stopPropagation();
-						const cur = editingProp();
-						if (cur) commitInlinePropertyEdit(cur.key, cur.value, e.currentTarget.value, cur.isDate);
+						commit(e.currentTarget.value);
 					}
 				}}
 				onBlur={(e) => {
-					if (cancelled) return;
-					const cur = editingProp();
-					if (cur) commitInlinePropertyEdit(cur.key, cur.value, e.currentTarget.value, cur.isDate);
+					if (!cancelled) commit(e.currentTarget.value);
 				}}
 			/>
 		);
@@ -2024,6 +2032,7 @@ export function MarkdownInspector() {
 								},
 								// Only while the box has text the document does not: an open box with nothing held keeps no window open.
 								() => Boolean(box && box.value !== yamlBoxWritten),
+								{ of: () => yamlBoxDoc?.path, open: () => Boolean(box) && document.activeElement === box && document.hasFocus() },
 							);
 							// And when the box itself is taken away. A microtask later, because that is inside an update; and
 							// for the document the box was open on, which may not be the one shown by then.

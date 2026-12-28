@@ -124,8 +124,60 @@ function itemMark(marks: string, open: OpenItems): string {
 	return `${" ".repeat(indent)}${numbered ? `${last + 1}.` : "-"} `;
 }
 
-/** One line that is not code, its marks turned into Markdown's. `top` is the largest heading the text uses. */
-function line(text: string, top: number, open: OpenItems): string {
+const ITEM = /^([*#]+|-{2,})\s+(.*)$/;
+/** The bar that ends a row, which has no backslash before it; and what no cell goes on over: a blank line, another row, a heading, a quotation, a rule. */
+const LAST_BAR = /(?<!(?<!\\)\\(?:\\\\)*)\|\s*$/;
+const ENDS_ROW = /^\s*$|^\||^h[1-6]\.\s|^bq\.\s|^-{4,}\s*$|\{quote\}/i;
+
+/**
+ * The lines of a text, with each row of a table as one of them: a cell there may hold line breaks ("|G-1|dry in June",
+ * and under it "and in July|2024|"), and a row right above or below another may be without its last bar.
+ */
+function withWholeRows(lines: readonly string[]): string[] {
+	const whole: string[] = [];
+	const isRow = (line = "") => /^\|./.test(line) && LAST_BAR.test(line);
+	for (let at = 0; at < lines.length; at++) {
+		const row = lines[at]!;
+		if (!/^\|\|?[^|]/.test(row) || isRow(row) || /\{quote\}/i.test(row)) {
+			whole.push(row);
+			continue;
+		}
+		let to = at + 1;
+		while (to < lines.length && !ENDS_ROW.test(lines[to]!) && !LAST_BAR.test(lines[to]!)) to++;
+		if (to < lines.length && !ENDS_ROW.test(lines[to]!)) {
+			whole.push(lines.slice(at, to + 1).join("\n"));
+			at = to;
+		} else if (isRow(whole.at(-1)) || isRow(lines[at + 1])) whole.push(`${row.trimEnd()}${/^(?:\|\|[^|]+)+$/.test(row) ? "||" : "|"}`);
+		else whole.push(row);
+	}
+	return whole;
+}
+
+/** Code within a line, or an address: a bar in either ends the cell in Markdown, unless a backslash stands before it. */
+const HOLDS_BARS = /(?<!`)(`+)(?!`).*?[^`]\1(?!`)|<[a-z][^<>\s]*>/gi;
+/** What a cell says, on one line as a row is in Markdown: its own lines are parted by "<br>", the items of a list in it with their marks. */
+function cellOf(text: string): string {
+	const open: OpenItems = [];
+	const lines = text
+		.split("\n")
+		.map((each) => each.trim())
+		.filter(Boolean);
+	return lines
+		.map((each) => {
+			const item = lines.length > 1 ? ITEM.exec(each) : null;
+			return item ? `${itemMark(item[1]!, open).trimStart()}${inline(item[2]!)}` : inline(each);
+		})
+		.join("<br>")
+		.replace(HOLDS_BARS, (found) => found.replace(/\\[\s\S]|\|/g, (bar) => (bar === "|" ? "\\|" : bar)));
+}
+
+/** The cells of a table's row as Markdown has them, and under the first row of a table the rule that makes it one there. */
+const tableRow = (cells: readonly string[], first: boolean) => [cells, ...(first ? [cells.map(() => "---")] : [])].map((each) => `| ${each.join(" | ")} |`).join("\n");
+/** The last line written is a row of a table: the next one goes on with it. */
+const IN_TABLE = /(?:^|\n)(?:> )?\| .* \|$/;
+
+/** One line that is not code, its marks turned into Markdown's. `top` is the largest heading the text uses, `above` what was written last. */
+function line(text: string, top: number, open: OpenItems, above: string): string {
 	const heading = /^h([1-6])\.\s+(.*)$/.exec(text);
 	// Under a ticket's own headings: the largest heading a description uses is the document's third level, and the
 	// others keep their distance from it.
@@ -139,15 +191,23 @@ function line(text: string, top: number, open: OpenItems): string {
 	const quoted = /^bq\.\s+(.*)$/.exec(text);
 	if (quoted) return `> ${inline(quoted[1]!)}`;
 	// A table's heading row: "||a||b||" is "| a | b |" with the rule Markdown wants under it.
-	const head = /^\|\|(.+?)\|\|\s*$/.exec(text);
-	if (head) {
-		const cells = head[1]!.split("||").map((cell) => inline(cell.trim()));
-		return `| ${cells.join(" | ")} |\n| ${cells.map(() => "---").join(" | ")} |`;
+	const head = /^\|\|([\s\S]+?)\|\|\s*$/.exec(text);
+	if (head) return tableRow(head[1]!.split("||").map(cellOf), true);
+	// Any other row, "|a|b|", or "||a|b|" with a heading at its side. A bar in a link, in code or behind a backslash is no
+	// end of a cell. A table there may have no heading row; Markdown knows none without, and as with a table from a page
+	// the first row is taken for it.
+	const row = !LAST_BAR.test(text) ? null : /^(\|\|?)(?!\|)([\s\S]*\|)\s*$/.exec(text);
+	if (row) {
+		const bare = row[2]!;
+		const cells = bare.match(/(?:\\[\s\S]|\{\{[^{}\n]+\}\}|`[^`\n]+`|\[[^[\]\n]*\]|[^|\\])*\|/g);
+		if (cells && cells.join("") === bare) {
+			const said = cells.map((cell) => cellOf(cell.slice(0, -1)));
+			if (row[1] === "||" && said[0] && !said[0].startsWith("**")) said[0] = `**${said[0]}**`;
+			return tableRow(said, !IN_TABLE.test(above));
+		}
 	}
 	return inline(text);
 }
-
-const ITEM = /^([*#]+|-{2,})\s+(.*)$/;
 
 /** A text in wiki markup as Markdown: its blocks of code fenced and left as written, its other lines' marks changed. */
 export function wikiToMarkdown(text: string): string {
@@ -166,7 +226,7 @@ export function wikiToMarkdown(text: string): string {
 	const open: OpenItems = [];
 	let blank = false;
 	const plain = (part: string) => {
-		for (const raw of part.split("\n")) {
+		for (const raw of withWholeRows(part.split("\n"))) {
 			// Words after a blank line, and a heading, end a list. A line of words straight under an item is of the item.
 			const words = raw.trim() !== "" && !ITEM.test(raw);
 			if (words && (blank || /^h[1-6]\.\s/.test(raw))) open.length = 0;
@@ -176,7 +236,7 @@ export function wikiToMarkdown(text: string): string {
 			pieces.forEach((piece, index) => {
 				if (index > 0) quoting = !quoting;
 				if (pieces.length > 1 && !piece.trim()) return;
-				const said = line(piece, top, open);
+				const said = line(piece, top, open, out[out.length - 1] ?? "");
 				put(
 					quoting
 						? said

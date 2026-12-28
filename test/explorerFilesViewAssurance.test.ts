@@ -557,8 +557,8 @@ beforeEach(() => {
 describe("Q1 [REQ-04] — Command Palette & File menu split New file… and New folder…", () => {
 	test("commands.ts registers separate New file…, New folder…, and Reveal in File Manager", () => {
 		const cmdSrc = readSrc("src/view/commands.ts");
-		expect(cmdSrc).toContain('id: "new-file", label: "New file…"');
-		expect(cmdSrc).toContain('id: "new-folder", label: "New folder…"');
+		expect(cmdSrc).toContain('id: "new-file", label: "File: New File…"');
+		expect(cmdSrc).toContain('id: "new-folder", label: "File: New Folder…"');
 		expect(cmdSrc).toContain('id: "reveal-in-file-manager", label: `Reveal in ${OS.fileManager}`');
 		expect(cmdSrc).not.toContain('label: "New file or folder…"');
 	});

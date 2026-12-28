@@ -478,6 +478,7 @@ export function PlanImplementation(props: {
 								}
 								props.onCommitOnEnter(e);
 							}}
+							onFocus={() => scripts.at(true)}
 							onInput={(e) => {
 								scripts.type(e.currentTarget.value);
 								props.fitTextarea(e.currentTarget);
@@ -488,6 +489,7 @@ export function PlanImplementation(props: {
 								resyncScripts(el);
 							}}
 							onBlur={(e) => {
+								scripts.at(false);
 								// Left with no change event: the text is what it was when the field was entered, though a
 								// save since then has put other text in the plan. What was typed still goes to the plan,
 								// before the field shows the plan's text again. After a change event nothing is pending.

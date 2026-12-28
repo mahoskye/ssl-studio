@@ -345,7 +345,8 @@ describe("R9C strict Z-index hierarchy across all stylesheets, cmTheme.ts & cmCo
 
 	test(".toasts positions above the scaled status bar using the bar's own height", () => {
 		const toasts = blockOf(styleCss, /\.toasts\s*\{/);
-		// Higher where the box a question to the agent is written in is under them (Agent.tsx).
+		// Beside the panel at the right: a note that stays lay over the agent's Stop. Never past the left edge of a narrow window.
+		expect(toasts).toContain("right: max(var(--space-4), min(calc(var(--right, 0px) + var(--space-4)), calc(100vw - 450px - var(--space-4))));");
 		expect(toasts).toContain("bottom: calc(var(--status-height) + var(--space-3));");
 		expect(toasts).not.toContain("bottom: 36px");
 	});

@@ -6,7 +6,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpat
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Subprocess } from "bun";
 import { hasConflictMarks, namesSaid, parseStatus, stashName, type GitFile, type GitStatus, type GitStep } from "../shared/gitStatus";
-import { commits, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RemoteOptions } from "../shared/gitRemote";
+import { cameIn, commits, fetchSaid, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RefsSeen, type RemoteOptions } from "../shared/gitRemote";
 import type { GitActionResult, GitBaseOf, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeHow, GitMergeResult, GitOwnChanges, GitSides, GitStashAction, GitStashOptions, GitStashResult, StageParts, TicketGitCommit } from "../shared/protocol";
 import { takesBack, type FilesSince } from "../shared/filesSince";
 import { sameLines, turned, withChanges } from "../shared/stageParts";
@@ -136,7 +136,8 @@ const AS_ASKED = ["-c", "log.showSignature=false", "-c", "diff.relative=false"];
 
 const SKIP_NESTED_GIT_SCAN = new Set(["node_modules", ".ssl-studio", ".hutch"]);
 
-const DROP_MOVED = "The list of stashes has changed since it was shown. Nothing was dropped.";
+const STASHES_MOVED = "The list of stashes has changed since it was shown.";
+const DROP_MOVED = `${STASHES_MOVED} Nothing was dropped.`;
 
 /** Default bounds for the nested-repository scan (F-12): folder depth, directory entries read, repositories reported. */
 export const NESTED_REPO_SCAN_LIMITS: Readonly<NestedRepoScanLimits> = { maxDepth: 12, maxEntries: 2000, maxRepos: 20 };
@@ -820,7 +821,7 @@ export class Git {
 		if (this.disposed) throw new Error("git helper has been disposed.");
 		const top = await this.repository(true);
 		if (!top) return null;
-		const ran = await this.run(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--", "."]);
+		const ran = await this.run(["status", "--porcelain=v2", "--branch", "--show-stash", "-z", "--untracked-files=all", "--", "."]);
 		if (ran.truncated) throw new Error("git status output exceeded size limit.");
 		if (ran.code !== 0) throw new Error(ran.err.trim() || "git status failed");
 		const status = parseStatus(text(ran.out));
@@ -2035,6 +2036,8 @@ export class Git {
 				return { ok: false, message: `Invalid stash reference: ${message}` };
 			}
 			const ref = rawRef || "stash@{0}";
+			// Of one that was chosen from a list: the same name is another stash as soon as somebody stashes something.
+			if (options.id && text((await this.run(["rev-parse", "--verify", "--quiet", ref])).out).trim() !== options.id) return { ok: false, message: `${STASHES_MOVED} Nothing was put back.` };
 			const listed = await this.run(["log", "-g", "-1", "--format=%gs", ref]);
 			const name = listed.code === 0 ? stashName(text(listed.out).trim()) : "";
 			const ran = await this.run(rawRef ? ["stash", action, rawRef] : ["stash", action], { guard });
@@ -2132,15 +2135,33 @@ export class Git {
 		return { ok: false, message: remoteTrouble(step, ran.err.trim() || said), said: withoutSecrets(said) };
 	}
 
-	/** Asks the remote what is new, and changes nothing in the folder. */
+	/** What this machine has of the remotes' branches, and the tags. Null where git does not say. */
+	private async refsSeen(): Promise<RefsSeen | null> {
+		const ran = await this.run(["for-each-ref", "--sort=-creatordate", "--format=%(refname)%1f%(objectname)%1f%(symref)", "refs/remotes", "refs/tags"]);
+		if (ran.code !== 0 || ran.truncated) return null;
+		return new Map(text(ran.out).split(/\r?\n/).filter(Boolean).map((line) => {
+			const [ref = "", at = "", points] = line.split("\x1f");
+			return [ref, { at, ...(points ? { points } : {}) }] as const;
+		}));
+	}
+
+	/**
+	 * Asks the remote what is new, and changes nothing in the folder. What came is told from what was there before and
+	 * after: a colleague's new branch is often what is fetched for, and is nothing to the branch that is checked out.
+	 */
 	async fetch(guard?: () => void): Promise<GitRemoteResult> {
 		return this.withRemote(async () => {
 			const branch = await this.branchHere();
 			const remote = branch?.remote && branch.remote !== "." ? branch.remote : "";
+			const before = await this.refsSeen();
 			const ran = await this.aside(remote ? ["fetch", "--end-of-options", remote] : ["fetch"], { guard });
 			if (ran.code !== 0) return this.failed("fetch", ran);
 			const waiting = branch?.merge ? await this.missing("HEAD", "@{upstream}") : 0;
-			return { ok: true, ...(waiting ? { message: `Fetched. ${commits(waiting)} to pull.` } : { message: "Fetched. Nothing new for this branch.", idle: true as const }), said: withoutSecrets(ran.err) };
+			const after = before && (await this.refsSeen());
+			const followed = branch?.merge ? text((await this.run(["rev-parse", "--symbolic-full-name", "@{upstream}"])).out).trim() : "";
+			const came = cameIn(before ?? new Map(), after ?? new Map(), followed);
+			const others = Object.values(came).some((names) => names.length);
+			return { ok: true, message: fetchSaid(waiting, came), ...(others ? { unseen: true as const } : waiting ? {} : { idle: true as const }), said: withoutSecrets(ran.err) };
 		});
 	}
 

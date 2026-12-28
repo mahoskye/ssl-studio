@@ -172,6 +172,13 @@ describe("an agent that is done and goes on asking", () => {
 		call(other(3), { text: "news" });
 		expect(ended).toHaveLength(1);
 	});
+	test("asks for a change once more that only came at a wrong moment, and is not told to say that it is done", () => {
+		const { ended, call } = turn();
+		const wait = { text: "NOT CHANGED: the person is typing in it.", failed: true, later: true };
+		for (let i = 0; i < 9; i++) expect(call(edit, wait)).toEqual(wait);
+		expect(ended).toEqual([]);
+	});
+
 	test("a change starts the count anew, and another answer is news", () => {
 		const { ended, call } = turn();
 		for (let i = 0; i < 40; i++) {
@@ -225,6 +232,11 @@ describe("an agent that is done and goes on asking", () => {
 test("a question is shown as it was typed, and what went with it apart", () => {
 	expect(questionParts("Write it (all of it).  (with BIL-41, 1 table)  (no code goes with this question)")).toEqual({ asked: "Write it (all of it).", withIt: "With BIL-41, 1 table; no code goes with this question" });
 	expect(questionParts("Why (here)?")).toEqual({ asked: "Why (here)?", withIt: "" });
+	// What goes along with a second question says of itself that it has changed since, in brackets of its own.
+	expect(questionParts("And the wells?  (with diagnostics (1); GN-106, 1 plan, 3 related tickets (updated); 12 script names (updated))  (no code goes with this question)")).toEqual({
+		asked: "And the wells?",
+		withIt: "With diagnostics (1); GN-106, 1 plan, 3 related tickets (updated); 12 script names (updated); no code goes with this question",
+	});
 });
 
 test("a file that is new takes no line away", () => {

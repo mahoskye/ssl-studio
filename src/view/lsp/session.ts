@@ -672,6 +672,8 @@ export class LspSession {
 
 	private scratchWaiters = new Map<string, (diagnostics: any[] | null) => void>();
 	private scratchCount = 0;
+	/** How long the server has to say something of a text, in milliseconds. */
+	private answersWithin = 8000;
 
 	/**
 	 * Diagnostics and symbols for text that is not in any editor (a proposed change).
@@ -687,7 +689,7 @@ export class LspSession {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const published = new Promise<any[] | null>((resolve) => {
 			this.scratchWaiters.set(uri, resolve);
-			timer = setTimeout(() => resolve(null), 8000);
+			timer = setTimeout(() => resolve(null), this.answersWithin);
 		});
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
 		try {
@@ -696,7 +698,8 @@ export class LspSession {
 			if (this.epoch !== myEpoch || !this.readyFlag) {
 				return { diagnostics: [], symbols: [], timedOut: true };
 			}
-			const raw = answer ?? [];
+			// One that has said nothing until now is not asked for more: without an answer to that the whole would never end.
+			if (!answer) return { diagnostics: [], symbols: [], timedOut: true };
 			const symbols = ((await this.client.request("textDocument/documentSymbol", { textDocument: { uri } })) ?? []).map(function convert(s: any): monaco.languages.DocumentSymbol {
 				return { name: s.name, detail: s.detail ?? "", kind: s.kind - 1, tags: [], range: toRange(s.range ?? s.location.range), selectionRange: toRange(s.selectionRange ?? s.range ?? s.location.range), children: (s.children ?? []).map(convert) };
 			});
@@ -704,9 +707,9 @@ export class LspSession {
 				return { diagnostics: [], symbols: [], timedOut: true };
 			}
 			return {
-				diagnostics: raw.map((d) => ({ code: d.code == null ? undefined : String(typeof d.code === "object" ? d.code.value : d.code), severity: d.severity ?? 1, message: d.message, line: d.range.start.line + 1 })),
+				diagnostics: answer.map((d) => ({ code: d.code == null ? undefined : String(typeof d.code === "object" ? d.code.value : d.code), severity: d.severity ?? 1, message: d.message, line: d.range.start.line + 1 })),
 				symbols,
-				timedOut: answer === null,
+				timedOut: false,
 			};
 		} finally {
 			clearTimeout(timer);
@@ -1520,6 +1523,25 @@ export function pickSourceFixAllResult(raw: unknown, targetUri: string): { edits
 	return { edits, fixedCount };
 }
 
+/** The editor's command behind “Fix all in this file” in the list of fixes. commands.ts says what it runs. */
+export const FIX_ALL_IN_FILE = "ssl-studio.fixAllInFile";
+
+/** Monaco's number for a list the editor asks for by itself, for the light bulb: nobody pressed or clicked anything. */
+const ASKED_BY_ITSELF = 2;
+
+/**
+ * The last row of the list of fixes: all the fixes the server calls safe, when the file has more than one. The server
+ * answers them with those of the place asked about, so nothing is asked for it. But it answers them as a "source"
+ * action, and the editor keeps that kind out of this list. The light bulb does not come for this row alone: it would
+ * stand on every line.
+ */
+export function fixAllRow(raw: unknown, uri: string, atPlace: number, trigger?: number): monaco.languages.CodeAction[] {
+	const { fixedCount } = pickSourceFixAllResult(raw, uri);
+	if (fixedCount < 2 || (trigger === ASKED_BY_ITSELF && !atPlace)) return [];
+	const title = `Fix all in this file (${fixedCount})`;
+	return [{ title, kind: "quickfix", command: { id: FIX_ALL_IN_FILE, title, arguments: [uri] } }];
+}
+
 /** Converts an LSP CodeAction list into Monaco CodeActions, restricting edits strictly to the open model with RO/URI/disabled/atomicity guards. */
 export function translateLspCodeActions(
 	raw: unknown,
@@ -1921,6 +1943,8 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 					offered.set(action, { model, version, edit });
 					return action;
 				});
+				const atPlace = actions.filter((action) => action.kind?.startsWith("quickfix")).length;
+				if (!context?.only) actions.push(...fixAllRow(raw, model.uri.toString(), atPlace, context?.trigger));
 				return { actions, dispose() {} };
 			},
 		},

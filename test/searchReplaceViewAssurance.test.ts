@@ -2720,11 +2720,11 @@ describe("Cycle 3 Adversarial QA View Ratchets [REQ-03][REQ-06][REQ-15][REQ-16][
 			expect(await search.key("ArrowUp")).toBe("fourth");
 
 			const replace = box((props) => "data-replace-input" in props);
-			for (const text of ["Germ", "Organism", ""]) (await replace.type(text), replace.leave());
-			expect([await replace.key("ArrowUp"), await replace.key("ArrowUp"), await replace.key("ArrowDown"), await replace.key("ArrowDown")]).toEqual(["Organism", "Germ", "Organism", ""]);
+			for (const text of ["Gauge", "Station", ""]) (await replace.type(text), replace.leave());
+			expect([await replace.key("ArrowUp"), await replace.key("ArrowUp"), await replace.key("ArrowDown"), await replace.key("ArrowDown")]).toEqual(["Station", "Gauge", "Station", ""]);
 		});
 		// Kept for the next time the app is opened.
-		expect(boxHistory("search.replacements").older("")).toBe("Organism");
+		expect(boxHistory("search.replacements").older("")).toBe("Station");
 	}, 15_000);
 
 	test("C3-P2-D1 [REQ-18][STATE-05][STATE-08] in-flight Search run() prunes hits & marks from a secondary folder removed before searchScan resolves", async () => {

@@ -1175,6 +1175,25 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 		}
 	});
 
+	test("[REQ-22] a line is brought into sight by the size the editor has now, not by the one it had behind another view", async () => {
+		rpcHandler = (method) => (method === "read" ? { text: "a\nb\nc\n", mtime: 1, encoding: "utf-8" } : method === "settings" ? mockSettingsReply() : null);
+		await openFile("/ws/Marks.ssl", { keep: true });
+		let dispose = () => {};
+		try {
+			createRoot((d) => ((dispose = d), EditorGroup({ index: 0 })));
+			flush();
+			const editor = createdEditors.at(-1)!;
+			const did: string[] = [];
+			editor.layout = () => void did.push("measured");
+			editor.revealRangeInCenterIfOutsideViewport = () => void did.push("brought into sight");
+			await openFile("/ws/Marks.ssl", { keep: true, reveal: { line: 3 } });
+			flush();
+			expect(did).toEqual(["measured", "brought into sight"]);
+		} finally {
+			dispose();
+		}
+	});
+
 	test("[REQ-12] the tab of the open file stays in sight when the ones before it get a lock", async () => {
 		rpcHandler = (method) => (method === "read" ? { text: "a\n", mtime: 1, encoding: "utf-8" } : method === "settings" ? mockSettingsReply() : null);
 		const was = snapshot(state).workspace;
@@ -1245,6 +1264,83 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 			delete g.__sslCaptureJsx;
 			stop();
 			dispose();
+		}
+	});
+
+	test("[REQ-12] a button that turns a file to another view gives the keyboard to that view, for scripts, plans, tables and documents alike", async () => {
+		const { focusRequest, markdownMode, planMode, tableTextMode } = await import("../src/view/state");
+		const { runCommand } = await import("../src/view/commands");
+		const plan = JSON.stringify({ version: 1, title: "Read the gauges", nodes: [], edges: [] });
+		rpcHandler = (method, args) => (method === "read" ? { text: String(args[0]).endsWith(".json") ? plan : "a\n", mtime: 1, encoding: "utf-8" } : method === "settings" ? mockSettingsReply() : null);
+		const g = globalThis as any;
+		/** Who got the keyboard: the code editor, a document's page, or whichever other view stands there. */
+		const got: string[] = [];
+		const page = (css: string) => ({ dataset: {}, addEventListener() {}, focus: () => got.push(css === ".cm-md-host" ? "page" : css.includes(".table-view") && css.includes(".plan [tabindex]") ? "view" : css) });
+		/** What is not there yet takes it once it is, and is asked for here. */
+		const stop = focusRequest.listen((target) => got.push(target));
+		/** The buttons beside the tabs, with what their file is shown as after each, and who got the keyboard then. */
+		const pressed = async (path: string, shown: () => unknown) => {
+			await openFile(path, { keep: true });
+			flush();
+			let dispose = () => {};
+			g.__sslCaptureJsx = true;
+			try {
+				const buttons: any[] = [];
+				const walk = (node: any, inSwitch = false): void => {
+					if (Array.isArray(node)) return node.forEach((one) => walk(one, inSwitch));
+					if (!node?.props || ("when" in node.props && !node.props.when)) return;
+					if (inSwitch && node.type === "button") return void buttons.push(node);
+					walk(node.props.children, inSwitch || node.props.class === "mode-switch");
+				};
+				const pane: any = createRoot((d) => ((dispose = d), EditorGroup({ index: 0 })));
+				pane.props.ref({ ...makeDummyEl("section"), addEventListener() {}, querySelector: page });
+				walk(pane);
+				flush();
+				createdEditors.at(-1)!.focus = () => void got.push("text");
+				const after: unknown[] = [];
+				// And the shortcut for it, which takes the view away that the keyboard is in.
+				const ways = [...buttons.map((button) => [button.props.children, button.props.onClick] as const), ["Ctrl+B", () => runCommand("blocks")] as const];
+				for (const [name, turn] of ways) {
+					await new Promise((r) => setTimeout(r, 5));
+					got.length = 0;
+					turn();
+					await new Promise((r) => setTimeout(r, 5));
+					flush();
+					after.push([name, shown(), [...new Set(got)].sort().join()]);
+				}
+				return after;
+			} finally {
+				delete g.__sslCaptureJsx;
+				dispose();
+			}
+		};
+		try {
+			expect(await pressed("/ws/Stage.ssl", () => state.groups[0]!.mode ?? "text")).toEqual([["Text", "text", "editor,text"], ["Blocks", "blocks", "editor"], ["Ctrl+B", "text", "editor,text"]]);
+			expect(await pressed("/ws/Gauge.plan.json", () => planMode("/ws/Gauge.plan.json", 0))).toEqual([["Source", "source", "editor,text"], ["Text", "text", "editor,view"], ["Chart", "chart", "editor,view"], ["Ctrl+B", "text", "editor,view"]]);
+			expect(await pressed("/ws/Stations.csv", () => tableTextMode("/ws/Stations.csv", 0))).toEqual([["Text", true, "editor,text"], ["Table", false, "editor,view"], ["Ctrl+B", true, "editor,text"]]);
+			expect(await pressed("/ws/Levels.md", () => markdownMode("/ws/Levels.md", 0))).toEqual([["Source", "source", "editor,text"], ["Live", "live", "editor,page"], ["Read", "read", "editor,page"], ["Ctrl+B", "live", "editor,page"]]);
+		} finally {
+			stop();
+			setState((s) => { s.groups[0]!.mode = "text"; });
+			flush();
+		}
+	});
+
+	test("[REQ-12] what is opened to be worked on gets the keyboard; a look at a file from a list leaves it in the list", async () => {
+		const { focusRequest } = await import("../src/view/state");
+		rpcHandler = (method) => (method === "read" ? { text: "a\n", mtime: 1, encoding: "utf-8" } : method === "settings" ? mockSettingsReply() : null);
+		const asked: string[] = [];
+		const stop = focusRequest.listen((target) => asked.push(target));
+		const after = async (opening: Promise<unknown>) => (await opening, flush(), asked.splice(0).length > 0);
+		try {
+			expect(await after(openFile("/ws/Levels.ssl", { keep: true }))).toBe(true);
+			// It was open already, with the keyboard somewhere else: asked for by name, it gets it all the same.
+			expect(await after(openFile("/ws/Levels.ssl", { keep: true }))).toBe(true);
+			expect(await after(openFile("/ws/Rain.ssl", { preview: true }))).toBe(false);
+			expect(await after(openFile("/ws/Snow.ssl", { quiet: true }))).toBe(false);
+			expect(await after(openFile("/ws/Wells.ssl", { keep: true, reveal: { line: 1, column: 1, preserveFocus: true } }))).toBe(false);
+		} finally {
+			stop();
 		}
 	});
 

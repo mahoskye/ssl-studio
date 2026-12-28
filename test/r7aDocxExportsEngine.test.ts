@@ -322,12 +322,11 @@ describe("R7A.1 — DOCX security, crash resistance, XML 1.0 validity & fidelity
 		expect(parsed.markdown).toContain("AfterEmpty &\\#x110000; &\\#xD800; A");
 		expect(parsed.markdown).not.toContain("<w:br/>");
 
-		// w:ilvl clamped to 8 (16 spaces)
-		expect(parsed.markdown).toContain(`${"  ".repeat(8)}- Deep clamped`);
-		expect(parsed.markdown).toContain(`${"  ".repeat(8)}- Style clamped`);
+		// w:ilvl clamped to 8: as deep as each other, and with nothing above them no further in than that
+		expect(parsed.markdown).toContain("\n\n- Deep clamped\n- Style clamped\n");
 
 		// Outer ordered counter intact across nested bullet sub-list!
-		expect(parsed.markdown).toContain("1. First step\n  - Nested bullet\n2. Second step");
+		expect(parsed.markdown).toContain("1. First step\n   - Nested bullet\n2. Second step");
 
 		// Unsafe link protocols rejected; safe link percent-encoded
 		expect(parsed.markdown).not.toContain("javascript:");

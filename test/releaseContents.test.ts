@@ -273,22 +273,22 @@ describe("[REQ-21] what a release calls and does not hold", () => {
 	});
 
 	test("a call by the name that a category had before leads nowhere, though the server finds the script, and is told what it is called now", () => {
-		const files = ["src/Organisms/GermLib.ssl", "src/Organisms/GermGroup.ssl", "src/Common/Utils.ssl", "src/Desk/Slips.ssl", "src/Lots/Due.ssl"];
-		const right = [call("src/Lots/Due.ssl", "src/Organisms/GermLib.ssl", "Organisms.GermLib.NameOf"), call("src/Lots/Due.ssl", "src/Common/Utils.ssl", "Common.Utils.Trim")];
+		const files = ["src/Gauges/GaugeLib.ssl", "src/Gauges/GaugeGroup.ssl", "src/Common/Utils.ssl", "src/Desk/Slips.ssl", "src/Lots/Due.ssl"];
+		const right = [call("src/Lots/Due.ssl", "src/Gauges/GaugeLib.ssl", "Gauges.GaugeLib.NameOf"), call("src/Lots/Due.ssl", "src/Common/Utils.ssl", "Common.Utils.Trim")];
 		const lost = (...calls: ReturnType<typeof call>[]) => callsToNothing([...right, ...calls], files, "src").map(({ name, now }) => `${name} > ${now ?? ""}`);
 		// By the name of its procedure the server finds the script in its new folder; one that is called as a whole it does not.
-		expect(lost(call("src/Lots/Due.ssl", "src/Organisms/GermLib.ssl", "Germs.GermLib.NameOf"))).toEqual(["Germs.GermLib > Organisms.GermLib"]);
-		expect(lost(call("src/Lots/Due.ssl", null, "Germs.GermGroup"), call("src/Lots/Due.ssl", null, "germs.germlib.Gone"))).toEqual(["Germs.GermGroup > Organisms.GermGroup", "germs.germlib > Organisms.GermLib"]);
+		expect(lost(call("src/Lots/Due.ssl", "src/Gauges/GaugeLib.ssl", "Meters.GaugeLib.NameOf"))).toEqual(["Meters.GaugeLib > Gauges.GaugeLib"]);
+		expect(lost(call("src/Lots/Due.ssl", null, "Meters.GaugeGroup"), call("src/Lots/Due.ssl", null, "meters.gaugelib.Gone"))).toEqual(["Meters.GaugeGroup > Gauges.GaugeGroup", "meters.gaugelib > Gauges.GaugeLib"]);
 		// A script that moved to another category, while others stayed.
-		expect(lost(call("src/Lots/Due.ssl", "src/Organisms/GermLib.ssl", "Common.GermLib.NameOf"))).toEqual(["Common.GermLib > Organisms.GermLib"]);
+		expect(lost(call("src/Lots/Due.ssl", "src/Gauges/GaugeLib.ssl", "Common.GaugeLib.NameOf"))).toEqual(["Common.GaugeLib > Gauges.GaugeLib"]);
 		// What the system brings along is not ours, though one of its scripts is named as one of ours.
 		expect(lost(call("src/Lots/Due.ssl", null, "System.Utils.Now"), call("src/Lots/Due.ssl", null, "System.Mail.Send"))).toEqual([]);
 		// Nor is it where the one of ours covers that one: the advice would have it call itself.
 		const cover = [call("src/Lots/Due.ssl", "src/Common/Utils.ssl", "Common.Utils.Now"), call("src/Common/Utils.ssl", null, "Vendor_Time.Utils.Now")];
 		expect(lost(...cover, call("src/Lots/Due.ssl", null, "Vendor_Time.Utils.Now"))).toEqual([]);
 		// A script that still calls itself by the old name is no cover, where others that are called there have none.
-		const itself = [call("src/Organisms/GermLib.ssl", "src/Organisms/GermLib.ssl", "Germs.GermLib.NameOf"), call("src/Organisms/GermLib.ssl", null, "Germs.GermLib.Gone")];
-		for (const own of itself) expect(lost(own, call("src/Lots/Due.ssl", null, "Germs.GermLib"), call("src/Lots/Due.ssl", null, "Germs.GermGroup"))).toEqual(["Germs.GermGroup > Organisms.GermGroup", "Germs.GermLib > Organisms.GermLib"]);
+		const itself = [call("src/Gauges/GaugeLib.ssl", "src/Gauges/GaugeLib.ssl", "Meters.GaugeLib.NameOf"), call("src/Gauges/GaugeLib.ssl", null, "Meters.GaugeLib.Gone")];
+		for (const own of itself) expect(lost(own, call("src/Lots/Due.ssl", null, "Meters.GaugeLib"), call("src/Lots/Due.ssl", null, "Meters.GaugeGroup"))).toEqual(["Meters.GaugeGroup > Gauges.GaugeGroup", "Meters.GaugeLib > Gauges.GaugeLib"]);
 		// The cover is not told to call itself either where the server takes it for the script it covers.
 		expect(lost(call("src/Lots/Due.ssl", "src/Common/Utils.ssl", "Common.Utils.Now"), call("src/Common/Utils.ssl", "src/Common/Utils.ssl", "Vendor_Time.Utils.Now"))).toEqual([]);
 		// A folder that nobody calls by its name is named as the project likes.

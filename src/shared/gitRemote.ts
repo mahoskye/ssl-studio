@@ -20,6 +20,8 @@ export type GitRemoteResult = {
 	there?: string;
 	/** There was nothing to bring or to send, which nothing in the window shows. */
 	idle?: true;
+	/** Something came that is not of the branch checked out, which nothing in the window shows either. */
+	unseen?: true;
 	/** git's own words, for Output. */
 	said?: string;
 };
@@ -44,6 +46,43 @@ export type LastCommit = {
 };
 
 export const commits = (n: number) => `${n} ${n === 1 ? "commit" : "commits"}`;
+
+/** The branches of the remotes and the tags as this machine has them, by git's whole names, the newest first: where each is at. */
+export type RefsSeen = ReadonlyMap<string, { at: string; /** For the name of a remote's main branch: that branch. */ points?: string }>;
+
+/** What a fetch brought besides the commits of the branch that is followed, as people name it. The main branch of a remote is named first. */
+export function cameIn(before: RefsSeen, after: RefsSeen, followed = ""): { branches: string[]; goneOn: string[]; tags: string[] } {
+	const mains = new Set([...after.values()].flatMap(({ points }) => points ?? []));
+	const own = [...after].filter(([ref, { points }]) => !points && ref !== followed);
+	const fresh = own.filter(([ref]) => !before.has(ref)).map(([ref]) => ref);
+	const goneOn = own.flatMap(([ref, { at }]) => (ref.startsWith("refs/remotes/") && before.has(ref) && before.get(ref)!.at !== at ? [ref] : []));
+	const named = (refs: string[], where: string) => refs.filter((ref) => ref.startsWith(where)).map((ref) => ref.slice(where.length));
+	return {
+		branches: named(fresh, "refs/remotes/"),
+		goneOn: named([...goneOn.filter((ref) => mains.has(ref)), ...goneOn.filter((ref) => !mains.has(ref))], "refs/remotes/"),
+		tags: named(fresh, "refs/tags/"),
+	};
+}
+
+/** As many names as a sentence has room for; of more it says how many. */
+const NAMED = 3;
+const someOf = (names: readonly string[]) => {
+	const [said, more] = [names.slice(0, NAMED), names.length - NAMED];
+	const last = more > 0 ? `${more} more` : said.length > 1 ? said.pop()! : "";
+	return `${said.join(", ")}${last ? ` and ${last}` : ""}`;
+};
+
+/** What a fetch came to, in a sentence: what waits for the branch that is checked out, then what came for others. */
+export function fetchSaid(waiting: number, { branches, goneOn, tags }: ReturnType<typeof cameIn>): string {
+	const parts = [
+		...(waiting ? [`${commits(waiting)} to pull`] : []),
+		...(branches.length ? [`new ${branches.length === 1 ? "branch" : "branches"} ${someOf(branches)}`] : []),
+		...(goneOn.length ? [`new commits on ${someOf(goneOn)}`] : []),
+		...(tags.length ? [`new ${tags.length === 1 ? "tag" : "tags"} ${someOf(tags)}`] : []),
+	];
+	const said = parts.join("; ") || "nothing new";
+	return `Fetched. ${said[0]!.toUpperCase()}${said.slice(1)}.`;
+}
 
 /** An address without the name and password someone may have written into it. */
 export const withoutSecrets = (said: string) => said.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1");

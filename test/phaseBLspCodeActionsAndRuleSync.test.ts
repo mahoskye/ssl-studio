@@ -137,6 +137,7 @@ class FakeUri {
 }
 
 const registeredProviders: Record<string, any> = {};
+const registeredCommands: Record<string, (accessor: unknown, ...args: any[]) => void> = {};
 const createdModels = new Map<string, any>();
 let nextSynthModelId = 0;
 let lastDiffModels: { original: any; modified: any } | null = null;
@@ -356,6 +357,10 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 				dispose: () => {},
 			};
 		},
+		registerCommand: (id: string, run: (accessor: unknown, ...args: any[]) => void) => {
+			registeredCommands[id] = run;
+			return { dispose() {} };
+		},
 		getModels: () => [...createdModels.values()],
 		getModel: (uri: FakeUri) => createdModels.get(uri.toString()) ?? null,
 		setModelMarkers: () => {},
@@ -369,6 +374,7 @@ mock.module("../src/view/editor/markdownLive.worker.ts?worker", () => ({ default
 
 const sessionMod = await import("../src/view/lsp/session");
 const {
+	FIX_ALL_IN_FILE,
 	LspSession,
 	flattenLspSelectionRange,
 	hasCodeActionCapability,
@@ -391,7 +397,7 @@ const {
 	refreshSslProposalChecks,
 } = await import("../src/view/editor/Review");
 const { canonical, documents, setState, state } = await import("../src/view/state");
-const { commands, fixAllActiveSslDocument } = await import("../src/view/commands");
+const { commands, fixAllActiveSslDocument, installKeys } = await import("../src/view/commands");
 
 function fakeModel(uriStr: string, text: string, versionId = 1): any {
 	return createFakeModel(text, "ssl", FakeUri.parse(uriStr), versionId);
@@ -992,6 +998,64 @@ describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll 
 	});
 });
 
+describe("the list of fixes ends with all of the file's (B24)", () => {
+	/** An answer as the server gives it: the fixes of the place, and all it calls safe in one "source" action. */
+	const answer = (uri: string, atPlace: boolean, all: number) => {
+		const change = (line: number) => ({ range: { start: { line, character: 0 }, end: { line, character: 3 } }, newText: ":IF" });
+		const found = (line: number) => ({ range: change(line).range, severity: 2, code: "keyword_uppercase", message: "Keyword" });
+		return [
+			...(atPlace
+				? [
+						{ title: "Change keyword to ':IF'", kind: "quickfix", isPreferred: true, diagnostics: [found(0)], edit: { changes: { [uri]: [change(0)] } } },
+						{ title: "Suppress 'keyword_uppercase' on this line", kind: "quickfix", diagnostics: [found(0)], edit: { changes: { [uri]: [change(0)] } } },
+					]
+				: []),
+			...(all ? [{ title: `Fix all auto-fixable SSL issues (${all})`, kind: "source.fixAll", diagnostics: Array.from({ length: all }, (_, i) => found(i)), edit: { changes: { [uri]: Array.from({ length: all }, (_, i) => change(i)) } } }] : []),
+		];
+	};
+	/** The titles in the menu: the editor leaves out of it what is of a "source" kind. */
+	const INVOKED = 1;
+	const BY_ITSELF = 2;
+
+	test("“Fix all in this file” is its last row when the server has more than one safe fix, and asks the server nothing more", async () => {
+		registerProviders();
+		const uri = "file:///ws/Level.ssl";
+		const model = fakeModel(uri, ":if a;\n:if b;\n:if c;\n");
+		const origReq = session.request.bind(session);
+		const asked: any[] = [];
+		let next: unknown = [];
+		(session as any).request = async (_method: string, params: any) => (asked.push(params), next);
+		session.capabilities = { codeActionProvider: { codeActionKinds: ["quickfix", "source.fixAll"] } };
+		const menu = async (raw: unknown, context: object = { trigger: INVOKED }) => {
+			next = raw;
+			asked.length = 0;
+			const { actions } = await registeredProviders.codeAction.provider.provideCodeActions(model, new FakeRange(1, 1, 1, 1), context);
+			expect(asked.length).toBe(1);
+			return actions.filter((a: any) => !a.kind.startsWith("source"));
+		};
+		const titles = async (...args: Parameters<typeof menu>) => (await menu(...args)).map((a: any) => a.title);
+		try {
+			const rows = await menu(answer(uri, true, 3));
+			expect(rows.map((a: any) => a.title)).toEqual(["Change keyword to ':IF'", "Suppress 'keyword_uppercase' on this line", "Fix all in this file (3)"]);
+			// It runs the command, and is not what "Auto fix" takes.
+			expect(rows.at(-1).command).toEqual({ id: FIX_ALL_IN_FILE, title: "Fix all in this file (3)", arguments: [uri] });
+			expect(rows.at(-1).isPreferred).toBeUndefined();
+			// One fix is the row above it.
+			expect(await titles(answer(uri, true, 1))).toEqual(["Change keyword to ':IF'", "Suppress 'keyword_uppercase' on this line"]);
+			expect(await titles(answer(uri, false, 0))).toEqual([]);
+			// Asked for with the key, it is there on any line. The light bulb does not come for it alone.
+			expect(await titles(answer(uri, false, 2))).toEqual(["Fix all in this file (2)"]);
+			expect(await titles(answer(uri, false, 2), { trigger: BY_ITSELF })).toEqual([]);
+			expect(await titles(answer(uri, true, 2), { trigger: BY_ITSELF })).toContain("Fix all in this file (2)");
+			// The editor's own "Fix all" asks for that kind alone.
+			expect(await titles(answer(uri, false, 2), { trigger: INVOKED, only: "source.fixAll" })).toEqual([]);
+		} finally {
+			(session as any).request = origReq;
+			session.capabilities = {};
+		}
+	});
+});
+
 describe("ADR 0059: ReviewView Quick Fix behavioral mount, check refresh, Command Palette & 27-theme WCAG AA contrast", () => {
 	test("[P1-1] refreshSslProposalChecks matches real Agent/Plan check shapes, warning tolerance, cleared notes, and timeout fallback", () => {
 		// Real Agent check shape ("No SSL errors"): fixing errors with 1 warning left passes ok:true!
@@ -1267,6 +1331,18 @@ describe("ADR 0059: ReviewView Quick Fix behavioral mount, check refresh, Comman
 			flush();
 			expect(lastNotice()).toBe("No auto-fixable SSL issues found in demo.ssl.");
 
+			// The last row of the list of fixes runs the same command, on the file in front and on no other.
+			installKeys();
+			let fixes = 0;
+			(session as any).fixAllEdits = async () => (fixes++, { edits: [], fixedCount: 0, cancelled: true });
+			registeredCommands[FIX_ALL_IN_FILE]!(null, sslModel.uri.toString());
+			await Promise.resolve();
+			expect(fixes).toBe(1);
+			registeredCommands[FIX_ALL_IN_FILE]!(null, "file:///ws/Other.ssl");
+			flush();
+			expect(fixes).toBe(1);
+			expect(lastNotice()).toBe("Open the file itself to fix all of it.");
+
 			// 2. Cancelled mid-flight (edit or restart) exits silently with ZERO false "No auto-fixable SSL issues found" notice!
 			const beforeCount = snapshot(state).messages.length;
 			(session as any).fixAllEdits = async () => ({ edits: [], fixedCount: 0, cancelled: true });
@@ -1478,6 +1554,9 @@ describe(`ADR 0059: live JSON-RPC integration with starlims-lsp ${LSP_PIN}`, () 
 			context: { diagnostics: [], only: ["source.fixAll"] },
 		});
 		const picked = pickSourceFixAllResult(fixAllRaw, uri);
+		// The list of fixes for one place has them all as well: "Fix all in this file" is made of that answer.
+		const atPlace = await rpc("textDocument/codeAction", { textDocument: { uri }, range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, context: { diagnostics: [] } });
+		expect(pickSourceFixAllResult(atPlace, uri).fixedCount).toBe(picked.fixedCount);
 		expect(picked.edits.length).toBeGreaterThanOrEqual(4);
 		const repaired = applyTextEdits(broken, picked.edits);
 		expect(repaired).toContain(":IF bOk .AND. sCode != \"ZZ\";");

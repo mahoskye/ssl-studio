@@ -29,7 +29,7 @@ export type Moved = { from: string; to: string };
 const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
- * The search for texts that end behind one of these categories, `"Germs."`: the rest of the name is put to it when the
+ * The search for texts that end behind one of these categories, `"Meters."`: the rest of the name is put to it when the
  * script runs, or it is no name at all. Which of the two only a reader can say, so nothing is put in its place.
  */
 export const begunNames = (categories: readonly string[]) => `\\b${categories.length === 1 ? literal(categories[0]!) : `(${categories.map(literal).join("|")})`}\\.["'\\]]`;

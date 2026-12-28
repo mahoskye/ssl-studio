@@ -92,8 +92,8 @@ describe("a table of values", () => {
 		expect(parseCsv("").problems).toEqual(["It has no first row to name its columns."]);
 		const table = parseCsv("a,,a\n1,2\n1,2,3,4\n1,2,3\n");
 		expect(table.problems).toEqual(["1 column has no name.", "More than one column is named a.", "Row 2 has more cells than there are columns.", "Row 1 has fewer cells than there are columns."]);
-		// The limits of a germ, n samples of which c may lie between m and M: two names.
-		expect(parseCsv("Germ,n,c,m,M\nE. coli,5,2,10,100\n").problems).toEqual([]);
+		// The levels of a gauge, n readings of which c may lie between m and M: two names.
+		expect(parseCsv("Gauge,n,c,m,M\nMill weir,5,2,10,100\n").problems).toEqual([]);
 		const said = (lengths: number[]) => parseCsv(["a,b", ...lengths.map((many) => Array(many).fill("1").join(","))].join("\n")).problems;
 		expect(said([2, 3, 2, 3])).toEqual(["Rows 2 and 4 have more cells than there are columns."]);
 		expect(said([1, 1, 1, 1, 1])).toEqual(["Rows 1, 2, 3, 4 and 5 have fewer cells than there are columns."]);

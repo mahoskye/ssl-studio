@@ -7,6 +7,7 @@ import { constants } from "node:fs";
 import { access, chmod, mkdir, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
+import { isLockFile } from "../shared/docSections";
 import type { Browsed, BrowseEntry, BrowsePlace } from "../shared/protocol";
 import { heldElsewhere, heldError, heldNote, saveReplacing } from "./atomic";
 
@@ -22,9 +23,9 @@ const isFolder = (path: string) =>
 /** False when the disk has not said within `ms`: a drive that is away is not waited for. */
 const within = (answer: Promise<boolean>, ms: number) => Promise.race([answer, new Promise<boolean>((done) => setTimeout(() => done(false), ms).unref?.())]);
 
-/** What the system itself does not show: dot files, and what Windows keeps for itself at the top of a drive or a home. */
+/** What the system itself does not show: dot files, what Office keeps beside an open document, and what Windows keeps for itself at the top of a drive or a home. */
 export const isHiddenName = (name: string, platform: NodeJS.Platform = process.platform): boolean =>
-	name.startsWith(".") || (platform === "win32" && /^(?:\$|ntuser\.|desktop\.ini$|thumbs\.db$|system volume information$|recovery$|dumpstack\.log|pagefile\.sys$|hiberfil\.sys$|swapfile\.sys$)/i.test(name));
+	name.startsWith(".") || isLockFile(name) || (platform === "win32" && /^(?:\$|ntuser\.|desktop\.ini$|thumbs\.db$|system volume information$|recovery$|dumpstack\.log|pagefile\.sys$|hiberfil\.sys$|swapfile\.sys$)/i.test(name));
 
 /** A path as a person writes one: in quotes when it was copied, from "~" for their own folder. */
 export function pathAsTyped(said: string, home = homedir()): string {

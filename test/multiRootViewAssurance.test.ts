@@ -709,11 +709,13 @@ describe("View State: Folder Settings Activation, Local Layout Fallback, Dirty L
 					expect(snapshot(st.state).workspace).toBeNull();
 					expect(snapshot(st.state).messages.some((m) => /closed in another tab/i.test(m.text))).toBe(true);
 
-					// REQ-18 / ERR-08: Browser host openNewWindow notifies clearly when pop-up is blocked.
-					(globalThis as any).window.open = () => null;
+					// REQ-18 / ERR-08: in the browser no second tab is opened on the folder that this one has (ADR 0072), and that is said.
+					let tabs = 0;
+					(globalThis as any).window.open = () => ++tabs;
 					await st.openNewWindow();
 					flush();
-					expect(snapshot(st.state).messages.some((m) => /Pop-up blocked/i.test(m.text))).toBe(true);
+					expect(tabs).toBe(0);
+					expect(snapshot(st.state).messages.some((m) => /In the browser SSL Studio has one window/.test(m.text))).toBe(true);
 				} finally {
 					askHandler = () => null;
 					chooseHandler = () => null;
@@ -1844,6 +1846,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 			(method, args) => {
 				if (method === "list") {
 					const dir = String(args[0]);
+					if (dir === `${rootA}/schema` || dir === `${rootB}/schema`) return [{ path: `${dir}/database`, name: "database", kind: "dir" }, { path: `${dir}/tables.sql`, name: "tables.sql", kind: "file" }, { path: `${dir}/notes.md`, name: "notes.md", kind: "file" }];
 					if (dir === `${rootA}/schema/database`) return [{ path: fixA, name: "01_primary.sql", kind: "file" }];
 					if (dir === `${rootB}/schema/database`) return [{ path: fixB, name: "02_secondary_seed.sql", kind: "file" }];
 					return [];
@@ -1870,6 +1873,8 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 
 					const resolved = await dbg.resolveLiveWorkspaceFixtures([fixB, fixA]);
 					expect(resolved).toEqual([fixA, fixB]);
+					// The panel lists what a run takes: every .sql file of the schema folders, not those of `database` alone.
+					expect(await dbg.discoverLiveWorkspaceFixtures(st.state.workspace, "schema")).toEqual([fixA, `${rootA}/schema/tables.sql`, `${rootB}/schema/tables.sql`, fixB]);
 				} finally {
 					st.setState((s) => {
 						s.workspace = null;

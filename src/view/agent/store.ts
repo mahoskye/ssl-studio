@@ -17,7 +17,7 @@ import { backend, on } from "../backend";
 import { canonical, log, notify, onWorkspaceFullReset, saveSetting, state, workspaceKey } from "../state";
 import { choose } from "../dialogs";
 import { looksCut } from "../plan/assist";
-import { isWork, TURN_ENDED, type StepKind } from "./feed";
+import { isWork, questionParts, TURN_ENDED, type StepKind } from "./feed";
 import { attempt, CLOSING_WORDS, cutNote, decideModel, errorText, turnNote, Turns } from "./logic";
 
 export type EntryMeta = {
@@ -270,7 +270,7 @@ export function writeSavedThreads(
 function deriveThreadTitle(entries: readonly Entry[]): string {
 	const firstUser = entries.find((e) => e.role === "user" && e.text.trim());
 	if (!firstUser) return "Agent conversation";
-	const clean = firstUser.text.replace(/\s{2}\(with [^)]+\)\s*$/, "").replace(/\s+/g, " ").trim();
+	const clean = questionParts(firstUser.text).asked.replace(/\s+/g, " ").trim();
 	return clean.length > 64 ? `${clean.slice(0, 63)}…` : clean || "Agent conversation";
 }
 
@@ -1333,6 +1333,17 @@ const toolNames = new Map<string, string>();
 /** What is said while the agent writes a call out, which for a new file takes a while. */
 const DOING: Record<string, string> = { editor_edit: "Writing a change…", editor_create: "Writing a new file…" };
 
+/** The same for what the app does for it, as long as that takes. */
+export const doingNow = (what: string) =>
+	setAgent((s) => {
+		if (s.busy) s.doing = what;
+	});
+
+/** The files that the turn could not change, as the person was typing in them. */
+const left = new Set<string>();
+/** Notes a file as that, or that it was changed after all. */
+export const notMade = (rel: string, isLeft = true) => void (isLeft ? left.add(rel) : left.delete(rel));
+
 /** Whether a question of the conversation is out: only then does the agent work in the editors. */
 const chatIsOut = () => activeTurn !== null && activeTurn.channel !== "automation" && activeTurn.epoch === turnEpoch;
 
@@ -1815,6 +1826,7 @@ export async function ask(
 		s.doing = "";
 	});
 	toolNames.clear();
+	left.clear();
 	activeTurn = turnState;
 	turns.begin(options.sessionID);
 	if (channel === "chat") {
@@ -1889,6 +1901,8 @@ export async function ask(
 			// A local model's context drops what does not fit without a word: the reply then answers a question it only half saw.
 			const cut = cutNote(looksCut(text.length, (reply.tokens?.input ?? 0) + (reply.tokens?.cached ?? 0)), Boolean(options.sessionID));
 			if (cut) addEntry({ role: "note", text: cut });
+			// Said by the app, and below the answer: a small model that was told so still wrote that it had made the change.
+			if (left.size && !stopped) addEntry({ role: "note", text: `Not changed, as you were typing in ${left.size === 1 ? "it" : "them"}: ${[...left].join(", ")}. Ask for it again when you are done there.` });
 		} else {
 			log(
 				`${options.show ?? options.title ?? "Automated agent turn"}: ${[outcome === "succeeded" ? "done" : "", turnNote(outcome, reply)].filter(Boolean).join(" · ").replaceAll("\n", " · ")}`,

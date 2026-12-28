@@ -630,18 +630,32 @@ onWorkspaceFullReset(() => {
 /** How long the panel waits after a key or a cursor move before it works out its context again. */
 const CONTEXT_SETTLE_MS = 250;
 
-/** The ticket this conversation was last asked about by name, and the conversation. A follow-up seldom names it again. */
-const [askedTicket, setAskedTicket] = createSignal<{ ticket: string; epoch: number } | null>(null);
-const talkedTicket = (question: string, files: readonly DocFile[]): string => {
+/**
+ * The ticket this conversation was last asked about, by its name or by a draft that was made for it, with the
+ * conversation and the active ticket of that time. A follow-up seldom names it again. Another ticket made the active one
+ * since is the person's later word, and goes before it.
+ */
+const [askedTicket, setAskedTicket] = createSignal<{ ticket: string; epoch: number; active: string } | null>(null);
+const talkedTicket = (question: string, files: readonly DocFile[], active: string): string => {
 	const named = ticketNamedIn(question, files);
 	if (named) return named;
 	const asked = askedTicket();
-	return asked && asked.epoch === chatSessionEpoch() ? asked.ticket : "";
+	return asked && asked.epoch === chatSessionEpoch() && asked.active === active ? asked.ticket : "";
 };
+
+/** Makes a ticket the one that goes along, as a draft handed over for it asks. */
+export function goesWithTicket(ticket: string) {
+	setAgentCtx((s) => {
+		s.pickedTicket = ticket;
+	});
+	setWithWork(true);
+	remember("agent.withWork", "yes");
+}
 
 /** Auto-detected ticket (reactive): the one the question or its conversation names > explicit workspace activeTicket > file-specific ticket > single in-progress ticket. */
 function resolvedAutoTicket(): string {
-	return talkedTicket(draft(), docs()) || state.settings.activeTicket?.trim() || ticketForFile(docs(), activePath(), state.workspace?.root) || ticketAtHand();
+	const active = state.settings.activeTicket?.trim() ?? "";
+	return talkedTicket(draft(), docs(), active) || active || ticketForFile(docs(), activePath(), state.workspace?.root) || ticketAtHand();
 }
 
 /** Auto-detected ticket (imperative): reads unflushed `snapshot(state)` so workspace/tab/setting switches are seen immediately. */
@@ -651,9 +665,9 @@ function resolvedAutoTicketNow(question = untrack(draft)): string {
 	const curPath = cur.groups[cur.activeGroup]?.active ?? null;
 	const allDocs = untrack(docs);
 	const scopedDocs = root ? allDocs.filter((d) => isInside(root, d.path)) : allDocs;
-	const talked = untrack(() => talkedTicket(question, scopedDocs));
+	const explicit = cur.settings.activeTicket?.trim() ?? "";
+	const talked = untrack(() => talkedTicket(question, scopedDocs, explicit));
 	if (talked) return talked;
-	const explicit = cur.settings.activeTicket?.trim();
 	if (explicit) return explicit;
 	const byFile = ticketForFile(scopedDocs, curPath, root);
 	if (byFile) return byFile;
@@ -1388,7 +1402,9 @@ async function runAskAbout(
 	newTurn();
 	const file = path ? (wsNow ? relativeInWorkspace(path, wsNow).replace(/\\/g, "/") : relativeTo(root, path)) : "";
 	const named = ctx.pickedTicket === null ? ticketNamedIn(question, untrack(docs)) : "";
-	if (named) setAskedTicket({ ticket: named, epoch: chatSessionEpoch() });
+	// A draft made for a ticket gives back what goes along once it is sent, and what follows is still about that ticket.
+	const madeFor = named || (lent ? (ctx.pickedTicket ?? "") : "");
+	if (madeFor) setAskedTicket({ ticket: madeFor, epoch: chatSessionEpoch(), active: curState.settings.activeTicket?.trim() ?? "" });
 	const ticket = includeWork ? named || (extra?.ticket ?? resolvedAutoTicketNow(question)) : "";
 	const workOpts = extra?.workOptions ?? {};
 
@@ -2931,13 +2947,7 @@ export function AgentPanel() {
 						});
 					}
 					const handoffTicket = handed.ticket?.trim();
-					if (handoffTicket) {
-						setAgentCtx((s) => {
-							s.pickedTicket = handoffTicket;
-						});
-						setWithWork(true);
-						remember("agent.withWork", "yes");
-					}
+					if (handoffTicket) goesWithTicket(handoffTicket);
 					if (handed.withGoverningDocs) {
 						setAgentCtx((s) => {
 							s.withGoverningDocs = true;

@@ -1,7 +1,8 @@
 // What the view asks and shows of branches, conflicts, files that move and changes of the agent that are taken back,
 // against a backend that is a function here.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { flush, snapshot } from "solid-js";
+import { createRoot, flush, snapshot, untrack } from "solid-js";
+import { stashName } from "../src/shared/gitStatus";
 import { DEFAULT_SETTINGS, type GitBranchesResult } from "../src/shared/protocol";
 import { connectTestRpc, dialogs, disconnectTestRpc, documents, files, first, openFile, resetAll, setState, state, textOf } from "./viewWithFakeServer";
 
@@ -137,6 +138,96 @@ test("Before a stash is dropped it is said what is lost with it, and not that it
 	dialogs.choose = (question) => (questions.push(question), null);
 	await gitStashForRepo("/ws");
 	expect(questions).toEqual(['Drop the stash "words"? A change that is only in it goes with it.']);
+});
+
+test("[REQ-09] A repository with stashes has one row that says how many, and opens to them, each with what can be done with it", async () => {
+	const { GitPanel, StashRows } = await import("../src/view/panels/Git");
+	const before = first.answers;
+	let entries = [{ ref: "stash@{0}", message: "On main: rain", id: "b".repeat(40) }, { ref: "stash@{1}", message: "WIP on main: 1a2b3c4 Gauges", id: "a".repeat(40) }];
+	const status = () => ({ branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [], ...(entries.length ? { stashes: entries.length } : {}) });
+	first.answers = (method, args) => {
+		if (method === "gitStatus") return calls.push({ method, args }), status();
+		if (method === "gitRepos") return [{ root: "/ws", name: "ws", folderRoots: ["/ws"], status: status() }, { root: "/wells", name: "wells", folderRoots: ["/wells"], status: { ...status(), stashes: undefined } }];
+		if (method !== "gitStash") return before(method, args);
+		calls.push({ method, args });
+		if (args[0] === "drop") entries = entries.filter((entry) => entry.id !== (args[3] as any).id);
+		return { ok: true, message: "Done.", entries };
+	};
+	const g = globalThis as any;
+	const drawn: any[] = [];
+	/** What of a component is on the page: its rows, and where the row of the stashes stands. */
+	const walk = (node: any): void => {
+		if (Array.isArray(node)) return node.forEach(walk);
+		const props = node?.props;
+		if (!props) return;
+		if (node.type === StashRows || String(props.class).startsWith("tree-row")) drawn.push(node.type === StashRows ? { stashes: props } : props);
+		if ("when" in props) return void (props.when && walk(typeof props.children === "function" ? props.children(() => props.when) : props.children));
+		if ("each" in props) return (props.each ?? []).forEach((item: any) => walk(props.children(props.keyed ? () => item : item, () => 0)));
+		if (node.type?.name === "RepoChangesSection") return walk(node.type(props));
+		walk(props.children);
+	};
+	const settle = async () => {
+		for (let i = 0; i < 6; i++) {
+			await new Promise((done) => setTimeout(done, 2));
+			flush();
+		}
+	};
+	let dispose = () => {};
+	const draw = async (what: () => unknown) => {
+		dispose();
+		// Drawn once for what it asks, and again for what it then shows.
+		createRoot((d) => ((dispose = d), what()));
+		await settle();
+		drawn.length = 0;
+		untrack(() => createRoot(() => walk(what())));
+		return drawn;
+	};
+	const listAsked = () => called("gitStash").filter(([what]) => what === "list").length;
+	g.__sslCaptureJsx = true;
+	try {
+		// In the panel it stands where nothing has changed either, once, and with no stash there is nothing in its place.
+		const inPanel = async () => {
+			await refreshGit();
+			flush();
+			return (await draw(() => GitPanel())).flatMap((each) => (each.stashes ? [[each.stashes.root, each.stashes.count]] : []));
+		};
+		expect(await inPanel()).toEqual([["/ws", 2]]);
+		setState((s) => void s.workspace!.folders!.push({ path: "/wells", name: "wells", primary: false }));
+		flush();
+		expect(await inPanel()).toEqual([["/ws", 2]]);
+		setState((s) => void s.workspace!.folders!.pop());
+		flush();
+
+		const rows = () => draw(() => StashRows({ root: "/ws", count: entries.length, readOnly: false }));
+		const [head, ...none] = await rows();
+		expect([head.label, none.length, head.expanded, listAsked()]).toEqual(["2 stashes", 0, false, 0]);
+		head.onToggle();
+		flush();
+		const open = await rows();
+		expect(open.map((row) => row.label)).toEqual(["2 stashes", "rain", stashName("WIP on main: 1a2b3c4 Gauges")]);
+		expect(listAsked()).toBeGreaterThan(0);
+
+		// Enter asks as the command does, and what is chosen is done to that stash, by its commit as well as its place.
+		dialogs.quickPick = () => "drop";
+		dialogs.choose = (_, options) => options![0]!;
+		const seen = called("gitStatus").length;
+		open[2].onActivate();
+		await settle();
+		expect(called("gitStash").filter(([what]) => what === "drop")).toEqual([["drop", "stash@{1}", "/ws", { id: "a".repeat(40) }]]);
+		expect(called("gitStatus").length).toBeGreaterThan(seen);
+		const left = await rows();
+		expect(left.map((row) => row.label)).toEqual(["1 stash", "rain"]);
+
+		// The menu key has the same in a menu at the row.
+		const { rowMenuOpen } = await import("../src/view/panels/RowMenu");
+		left[1].onMenu({ x: 1, y: 1 });
+		await settle();
+		expect(rowMenuOpen()).toBe(true);
+	} finally {
+		delete g.__sslCaptureJsx;
+		dispose();
+		resetAll();
+	}
 });
 
 test("The lines of a document are wrapped, whatever is set for code", () => {

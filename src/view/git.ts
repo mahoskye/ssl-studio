@@ -14,7 +14,7 @@ import { backend, inApp, on } from "./backend";
 import { choose, quickPick } from "./dialogs";
 import { currentReviewSync, followComparison, openReview, partStep, type Compared } from "./editor/Review";
 import { languageFor } from "./editor/languages";
-import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, log, mention, notify, onWorkspaceFullReset, openFile, revert, save, setConflictedPaths, setState, state, workspaceKey } from "./state";
+import { activePath, canonical, changingOnDisk, conflictsUnsaved, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, log, mention, notify, onWorkspaceFullReset, openFile, revert, save, setConflictedPaths, setState, state, workspaceKey } from "./state";
 
 /** True when OS trash is available (desktop app host; browser host cannot move files to trash). */
 export const canTrashInHost = (): boolean => inApp || snapshot(state).info?.host === "app";
@@ -134,7 +134,7 @@ export async function refreshGit(): Promise<void> {
 		setFailure("");
 		setStatus(undefined);
 		setRepos(undefined);
-		setConflictedPaths([]);
+		setConflictedPaths((conflicts = []));
 		return;
 	}
 	if (statusRoot !== root) {
@@ -176,7 +176,12 @@ export async function refreshGit(): Promise<void> {
 		setStatus(primaryStatus);
 		setRepos(nextRepos);
 		answered = nextRepos;
-		setConflictedPaths(nextRepos.flatMap((repo) => repo.status?.files ?? []).filter((file) => file.unstaged === "conflict" && !file.settled).map((file) => canonical(file.path)));
+		conflicts = [
+			...nextRepos.flatMap((repo) => repo.status?.files ?? []).filter((file) => file.unstaged === "conflict" && !file.settled).map((file) => canonical(file.path)),
+			// What git could not say this time, over a lock file for one, is as it said last: a page is not turned over that.
+			...conflicts.filter((path) => repoAmong(nextRepos, path)?.error),
+		];
+		setConflictedPaths(conflicts);
 		if (firstForRoot && primaryStatus) {
 			log(`Repository ready on ${branchLabel(primaryStatus)} (${primaryStatus.files.length} changed ${primaryStatus.files.length === 1 ? "file" : "files"}).`, "git", "info");
 		}
@@ -194,6 +199,8 @@ export async function refreshGit(): Promise<void> {
 
 /** What git answered last, there at once: the signals above say it only when the next drawing begins. */
 let answered: readonly WorkspaceGitRepo[] = [];
+/** The files in conflict that are not settled yet, as git last said of each repository. */
+let conflicts: string[] = [];
 /** What git answered last of one file; undefined where it lists none of that name. */
 const listedNow = (path: string): GitFile | undefined => repoAmong(answered, path)?.status?.files.find((each) => canonical(each.path) === canonical(path));
 
@@ -242,6 +249,9 @@ export function useGit() {
 		},
 		{ defer: true },
 	);
+	// What was typed into a file in conflict is saved or given up: it may have its view back. Not at once, as somebody who
+	// saves in the middle of a line types on.
+	createEffect(conflictsUnsaved, () => refreshGitSoon(), { defer: true });
 	// A save, a new file, a rename, a change on disk: each moves the tree's version.
 	createEffect(
 		() => state.treeVersion,

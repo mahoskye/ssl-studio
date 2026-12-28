@@ -135,7 +135,8 @@ export function rankFiles<T>(query: string, items: T[], pathOf: (item: T) => str
 
 // --- commands ----------------------------------------------------------------
 
-export type Listed = { id: string; label: string; detail?: string };
+/** `names` are other names it is looked for under. They are found as its label is, and shown when only they answer. */
+export type Listed = { id: string; label: string; detail?: string; names?: string[] };
 
 /** The last commands run from the list, newest first, without repeats. */
 export const noteUsed = (recent: string[], id: string, keep = 10): string[] => [id, ...recent.filter((r) => r !== id)].slice(0, keep);
@@ -168,27 +169,56 @@ export function matchWords(query: string, label: string, detail = ""): number {
 	return total;
 }
 
+/** What was typed or written, without the dots that say a command asks for more. VS Code writes them as three. */
+const undotted = (text: string) => text.replace(/\s*(?:…|\.{3})\s*$/, "");
+
 /**
- * How much of a label was typed: all of it (3), its start (2), some words of it as they stand there (1), or neither. The
- * dots of a label are not typed, nor is its colon, nor always the group before that: "git push" is all of "Git: Push",
- * and "add folder" begins "Workspaces: Add Folder to…".
+ * How much of a name was typed: all of it (4), all but its group (3), its start (2), some words of it as they stand
+ * there (1), or neither. The dots of a name are not typed, nor is its colon, nor always the group before that: "git
+ * push" is all of "Git: Push", and "add folder" begins "Workspaces: Add Folder to…".
  */
-const typedOf = (query: string, label: string) => {
+const typedOf = (query: string, name: string) => {
 	const said = query.trim().toLowerCase().replace(/\s+/g, " ");
-	const whole = label.toLowerCase().replace(/…$/, "");
+	const whole = undotted(name.toLowerCase());
 	const names = [whole, whole.replace(": ", " "), whole.replace(/^[^:]+: /, "")];
-	return names.includes(said) ? 3 : names.some((name) => name.startsWith(said)) ? 2 : whole.includes(` ${said}`) ? 1 : 0;
+	const at = names.indexOf(said);
+	return at >= 0 ? (at < 2 ? 4 : 3) : names.some((name) => name.startsWith(said)) ? 2 : whole.includes(` ${said}`) ? 1 : 0;
 };
+
+type Rate = { typed: number; score: number };
+/** The better of two answers first: the one more of whose name was typed, then the one that has more of the words. */
+const byRate = (a: Rate, b: Rate) => b.typed - a.typed || b.score - a.score;
+
+/** How well a command answers a query: by its label, or by the best of its other names. */
+function rateOf(query: string, { label, detail = "", names = [] }: Listed): Rate {
+	let best = { typed: typedOf(query, label), score: matchWords(query, label, [detail, ...names].join(" ")) };
+	for (const name of names) {
+		const each = { typed: typedOf(query, name), score: matchWords(query, name, `${label} ${detail}`) };
+		if (each.score > 0 && byRate(each, best) < 0) best = each;
+	}
+	return best;
+}
 
 /**
  * The commands that answer a query, best first: the one whose name was typed out, then those that begin with it;
  * equal matches keep the order they came in.
  */
 export function filterCommands<T extends Listed>(query: string, ordered: T[]): T[] {
-	if (!query.trim()) return ordered;
+	const typed = undotted(query);
+	if (!typed.trim()) return ordered;
 	return ordered
-		.map((item) => ({ item, score: matchWords(query, item.label, item.detail), typed: typedOf(query, item.label) }))
+		.map((item) => ({ item, ...rateOf(typed, item) }))
 		.filter((x) => x.score > 0)
-		.sort((a, b) => b.typed - a.typed || b.score - a.score)
+		.sort(byRate)
 		.map((x) => x.item);
+}
+
+/** The other name a command was found by, when what its row says does not answer: without it nobody would see why it is there. */
+export function otherNameFound(query: string, { label, detail = "", names = [] }: Listed): string | undefined {
+	const typed = undotted(query);
+	if (!typed.trim() || matchWords(typed, label, detail) > 0) return undefined;
+	return names
+		.map((name) => ({ name, typed: typedOf(typed, name), score: matchWords(typed, name, `${label} ${detail}`) }))
+		.filter((x) => x.score > 0)
+		.sort(byRate)[0]?.name;
 }

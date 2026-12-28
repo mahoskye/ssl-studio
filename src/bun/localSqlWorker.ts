@@ -17,6 +17,7 @@ export async function runLocalSqlWorkerFromStdin(): Promise<void> {
 				message: err.message,
 				sqlEvents: err.sqlEvents,
 				elapsedMs: err.elapsedMs,
+				note: err.note,
 			});
 		} else {
 			payload = JSON.stringify({ ok: false, message: String(err?.message ?? err) });

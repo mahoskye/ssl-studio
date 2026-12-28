@@ -139,8 +139,22 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 			let disposed = false;
 			const changeListeners = new Set<() => void>();
 			const disposeListeners = new Set<() => void>();
+			// As Monaco has it: each edit makes a state with a number of its own, and undo and redo come back to that number.
+			let [state, states] = [1, 1];
+			const [done, undone]: { value: string; state: number }[][] = [[], []];
+			const back = (from: { value: string; state: number }[], to: { value: string; state: number }[]) => {
+				const there = from.pop();
+				if (!there) return;
+				to.push({ value, state });
+				[value, state] = [there.value, there.state];
+				version++;
+				for (const cb of [...changeListeners]) cb();
+			};
 			const model = {
 				uri,
+				getAlternativeVersionId: () => state,
+				undo: () => back(done, undone),
+				redo: () => back(undone, done),
 				getLanguageId: () => lang,
 				getValue: () => value,
 				getVersionId: () => version,
@@ -172,6 +186,9 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 					return off + Math.max(0, pos.column - 1);
 				},
 				pushEditOperations(_s: any, edits: { range: any; text: string }[]) {
+					done.push({ value, state });
+					undone.length = 0;
+					state = ++states;
 					for (const ed of edits) {
 						const lines = value.split("\n");
 						const startOff = (() => {
@@ -1455,12 +1472,13 @@ describe("Planning Mode — Bridge, Runtime Automation, Hygiene & Source Contrac
 
 	test("[REQ-24][CTR-06][ERR-09] P2-2 (Pass 1 QA ratchet): RO chart context menus & more() disable mutating actions, apply() returns boolean, and reverseSelectedEdge/createDocForStep check it", () => {
 		const planViewSrc = readSrc("src/view/plan/PlanView.tsx");
-		const applyFn = between(planViewSrc, "const apply = (next: Plan, selectId?: string | null)", "const applyEdit =");
+		const applyFn = between(planViewSrc, "const apply = (next: Plan, selectId?: string | null, way", "const applyEdit =");
 		expect(applyFn).toContain("notifyReadOnly()");
 		expect(applyFn).toContain("if (!applyText(props.path, printed)) return false");
 
 		const revFn = between(planViewSrc, "const reverseSelectedEdge =", "const resetEdgeRoute =");
-		expect(revFn).toContain("if (!apply(reverseEdge(p, e.from, e.to))) return");
+		// The arrow that is chosen then goes with the edit: one that was refused chooses nothing.
+		expect(revFn).toContain("apply(reverseEdge(p, e.from, e.to), undefined, { from: e.to, to: e.from });");
 
 		const createDocFn = between(planViewSrc, "const createDocForStep = async (", "const runAlign =");
 		expect(createDocFn).toContain("if (!latest || !apply(addNodeDoc(latest, node.id, rel))) return");
@@ -2284,13 +2302,17 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		expect(textViewSrc).toContain('if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f")');
 	});
 
-	test("[REQ-07] a chart shows the part that was looked at when one comes back to its tab, and is fitted again the way it was", async () => {
+	/** The chart of a plan, drawn without a page: see `shown`. `done` puts the window back as it was. */
+	const drawnChart = () => {
 		const { planPath } = setupPlanWorkspace();
 		const g = globalThis as any;
 		const path = canonical(planPath);
 		forgetPlaces();
-		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step), leaves the tab. Says where the chart stood then. */
-		const shown = async (size: { width: number; height: number }, ...keys: string[]) => {
+		/** Where the zoom buttons lie over the chart; null when nothing says so. */
+		let buttons: { x: number; y: number; width: number; height: number } | null = null;
+		const buttonsAt = (place: typeof buttons) => void (buttons = place);
+		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step; what is given a function is what the last step is made of), leaves the tab. Says where the chart stood then. */
+		const shown = async (size: { width: number; height: number }, ...keys: (string | ((part: (is: (props: any) => boolean) => any, wordsBox: () => { value: string; press: (key: string) => void }) => void))[]) => {
 			let page: any;
 			const drawn = <T,>(draw: () => T): T => {
 				g.__sslCaptureJsx = true;
@@ -2310,19 +2332,30 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				const heard: Record<string, () => void> = {};
 				const el = { getBoundingClientRect: () => ({ left: 0, top: 0, ...size }), focus() {}, closest: () => null, addEventListener: (type: string, told: () => void) => (heard[type] = told) };
 				canvas.ref(el);
+				if (buttons) part((props) => props["aria-label"] === "Canvas controls").ref({ getBoundingClientRect: () => ({ left: buttons!.x, top: buttons!.y, width: buttons!.width, height: buttons!.height }) });
 				const at = () => part((props) => Boolean(props.when) && /^translate\(.*scale/.test(props.children?.props?.transform ?? ""))?.children.props.transform as string | undefined;
 				for (let tries = 0; tries < 200 && !at(); tries++) (await new Promise((next) => setTimeout(next, 5)), flush());
 				await new Promise((next) => setTimeout(next, 5));
 				flush();
 				const event = { preventDefault() {}, stopPropagation() {}, target: el, currentTarget: el };
+				/** The box that the words of a step are typed in, as it is drawn once it is open. */
+				const wordsBox = () => {
+					const open = part((props) => props.keyed && Boolean(props.when?.node) && typeof props.children === "function");
+					const input = runWithOwner(owner, () => drawn(() => open.children(open.when).props));
+					const box = { value: "", isConnected: true, focus() {}, select() {}, press: (key: string) => input.onKeyDown({ ...event, key, currentTarget: box }) };
+					input.ref(box);
+					flush();
+					return box;
+				};
 				for (const key of keys) {
-					if (key === "click" || key === "dblclick") {
+					if (typeof key === "function" || key === "click" || key === "dblclick") {
 						const all = part((props) => typeof props.children === "function" && Array.isArray(props.each) && props.each.includes("n3"));
 						const one = runWithOwner(owner, () => drawn(() => all.children("n3").props));
 						const step = runWithOwner(owner, () => drawn(() => one.children(() => one.when).props));
-						if (key === "click") heard.click?.(), step.onClick(event);
+						if (typeof key === "function") key((is) => find(step.children, is), wordsBox);
+						else if (key === "click") heard.click?.(), step.onClick(event);
 						else step.onDblClick(event);
-					} else canvas.onKeyDown({ ...event, key });
+					} else canvas.onKeyDown({ ...event, key: key.replace("ctrl+", ""), ctrlKey: key.startsWith("ctrl+") });
 					flush();
 				}
 				return at()!;
@@ -2336,6 +2369,40 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		for (const [name, own] of lent) g.window[name] = own;
 		const frame = g.requestAnimationFrame;
 		g.requestAnimationFrame = (draw: () => void) => setTimeout(draw);
+		const done = () => {
+			for (const [name] of lent) delete g.window[name];
+			if (frame) g.requestAnimationFrame = frame;
+			else delete g.requestAnimationFrame;
+			forgetPlaces();
+		};
+		return { path, shown, done, buttonsAt };
+	};
+
+	test("[REQ-07] a chosen step is not left under the zoom buttons that lie over the chart", async () => {
+		const { path, shown, done, buttonsAt } = drawnChart();
+		const window = { width: 720, height: 420 };
+		// The first step is chosen, and the chart is as far in that it stands clear of the window's edge.
+		setState((s) => void (s.cursor = { ...s.cursor, line: 1 + documents.get(path)!.model.getValue().split("\n").findIndex((line) => line.includes("Receive sample")) }));
+		flush();
+		const y = (at: string) => Number(/translate\([-\d.]+[ ,]+([-\d.]+)/.exec(at)![1]);
+		try {
+			const free = await shown(window, "0");
+			forgetPlaces();
+			// Far from it they change nothing.
+			buttonsAt({ x: 700, y: 400, width: 20, height: 20 });
+			expect(await shown(window, "0", "ArrowDown", "ArrowUp")).toBe(free);
+			forgetPlaces();
+			// Along the whole lower half, where the step would be under them: it is moved up, out from under.
+			buttonsAt({ x: 0, y: y(free) + 40, width: 720, height: 60 });
+			const moved = await shown(window, "0", "ArrowDown", "ArrowUp");
+			expect(moved).not.toBe(free);
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-07] a chart shows the part that was looked at when one comes back to its tab, and is fitted again the way it was", async () => {
+		const { path, shown, done } = drawnChart();
 		const [wide, low, lower] = [{ width: 1200, height: 800 }, { width: 300, height: 90 }, { width: 280, height: 70 }];
 		try {
 			const [first, left] = [await shown(wide), await shown(wide, "-", "-")];
@@ -2368,10 +2435,231 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				expect(await shown(lower)).toBe(as);
 			}
 		} finally {
-			for (const [name] of lent) delete g.window[name];
-			if (frame) g.requestAnimationFrame = frame;
-			else delete g.requestAnimationFrame;
-			forgetPlaces();
+			done();
+		}
+	});
+
+	test("[REQ-06] undo and redo choose what the step was made on: one step, several, or an arrow", async () => {
+		const { path, shown, done } = drawnChart();
+		const model = documents.get(path)!.model;
+		const plan = () => JSON.parse(model.getValue());
+		const lineOf = (id: string) => 1 + model.getValue().split("\n").findIndex((line: string) => line.includes(`"id": "${id}"`));
+		const choose = (id: string) => (setState((s) => void (s.cursor = { ...s.cursor, line: lineOf(id) })), flush());
+		const wide = { width: 1200, height: 800 };
+		try {
+			const ids = plan().nodes.map((n: any) => n.id);
+			choose("n2");
+			await shown(wide, "Delete", () => expect(plan().nodes.map((n: any) => n.id)).not.toContain("n2"), "ctrl+z", () => {
+				expect(plan().nodes.map((n: any) => n.id)).toEqual(ids);
+				expect(state.cursor.line).toBe(lineOf("n2"));
+			}, "ctrl+y", "ctrl+z", "Delete", () => expect(plan().nodes.map((n: any) => n.id)).not.toContain("n2"), "ctrl+z");
+			expect(plan().nodes).toHaveLength(ids.length);
+			// Several: all of them are chosen again, so a second Delete takes the same ones.
+			await shown(wide, "ctrl+a", "Delete", () => expect(plan().nodes).toEqual([]), "ctrl+z", () => expect(plan().nodes).toHaveLength(ids.length), "Delete", () => expect(plan().nodes).toEqual([]), "ctrl+z");
+			expect(plan().nodes.map((n: any) => n.id)).toEqual(ids);
+			// A step made while an arrow was chosen is what is chosen when it is made again, and not the arrow.
+			choose("n2");
+			await shown(wide, "e", "b", (_, wordsBox) => wordsBox().press("Escape"), "ctrl+z", "ctrl+y", () => expect(plan().nodes).toHaveLength(ids.length + 1), "Delete", () => expect(plan().nodes.map((n: any) => n.id)).toEqual(ids), "ctrl+z", "ctrl+z");
+			// And an arrow that was deleted is chosen again by the undo: a second Delete takes the same one.
+			const [first] = plan().edges;
+			choose(first.from);
+			await shown(wide, "e", "Delete", () => expect(plan().edges).toHaveLength(ids.length - 2), "ctrl+z", "ctrl+y", "ctrl+z", () => expect(plan().edges).toHaveLength(ids.length - 1), "Delete", () => expect(plan().edges).toHaveLength(ids.length - 2), "ctrl+z");
+			expect(plan().nodes.map((n: any) => n.id)).toEqual(ids);
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-24] the paper beside a plan is read once, and compared with the chart as it changes", async () => {
+		const { createSpecState } = await import("../src/view/plan/run");
+		const { planHash } = await import("../src/view/plan/assist");
+		const { planPath, planDocPath } = setupPlanWorkspace();
+		const model = documents.get(canonical(planPath))!.model;
+		const written = model.getValue();
+		diskFiles.set(planDocPath, `# Paper\n\n<!-- plan ${planHash(JSON.parse(written))} -->\n`);
+		const [text, setText] = createSignal(written);
+		const type = (now: string) => (model.setValue(now), setText(now), flush());
+		const [state, dispose] = createRoot((d) => [createSpecState(() => planPath, text), d] as const);
+		try {
+			await new Promise((next) => setTimeout(next, 5));
+			flush();
+			expect(state()).toBe("current");
+			const reads = readCalls.filter((path) => path === planDocPath).length;
+			for (const words of ["Read", "Read the", "Read the level"]) type(written.replace("Receive sample", words));
+			await new Promise((next) => setTimeout(next, 5));
+			flush();
+			expect(state()).toBe("stale");
+			type(written);
+			expect(state()).toBe("current");
+			expect(readCalls.filter((path) => path === planDocPath)).toHaveLength(reads);
+		} finally {
+			dispose();
+			flush();
+		}
+	});
+
+	test("[REQ-04] Enter on a chosen way out puts a step on it, and opens no other", async () => {
+		const { path, shown, done } = drawnChart();
+		const plan = () => JSON.parse(documents.get(path)!.model.getValue());
+		const drawn = plan();
+		const question = { ...drawn, nodes: drawn.nodes.map((n: any) => (n.id === "n2" ? { ...n, kind: "decision" } : n)), edges: drawn.edges.map((e: any) => (e.from === "n2" ? { ...e, label: "Yes" } : e)) };
+		documents.get(path)!.model.setValue(JSON.stringify(question, null, 2));
+		const before = plan();
+		const way = before.edges.find((e: any) => e.from === "n2");
+		setState((s) => void (s.cursor = { ...s.cursor, line: 1 + documents.get(path)!.model.getValue().split("\n").findIndex((line: string) => line.includes('"id": "n2"')) }));
+		flush();
+		try {
+			await shown({ width: 1200, height: 800 }, "e", "Enter", () => {
+				const made = plan().nodes.find((n: any) => !before.nodes.some((old: any) => old.id === n.id));
+				expect(plan().nodes).toHaveLength(before.nodes.length + 1);
+				// Out of the step it goes as before, by the same label, and from the new one to where that way led.
+				expect(plan().edges.filter((e: any) => e.from === "n2")).toHaveLength(before.edges.filter((e: any) => e.from === "n2").length);
+				expect(plan().edges).toContainEqual({ ...way, to: made.id });
+				expect(plan().edges).toContainEqual({ from: made.id, to: way.to });
+			});
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-06] Ctrl+A chooses every step, and Ctrl+X takes the chosen ones to where they are pasted", async () => {
+		const { path, shown, done } = drawnChart();
+		const texts = () => JSON.parse(documents.get(path)!.model.getValue()).nodes.map((n: any) => n.text);
+		const before = texts();
+		try {
+			await shown({ width: 1200, height: 800 }, "ctrl+a", "ctrl+x", () => expect(texts()).toEqual([]), "ctrl+v", () => expect(texts()).toEqual(before));
+			// Nothing is chosen: nothing is cut.
+			setState((s) => void (s.cursor = { ...s.cursor, line: 1 }));
+			await shown({ width: 1200, height: 800 }, "Escape", "ctrl+x", () => expect(texts()).toEqual(before));
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-06] Ctrl+X with an arrow chosen takes nothing away and says so, and what is cut comes back as the same step", async () => {
+		const { path, shown, done } = drawnChart();
+		const now = () => JSON.parse(documents.get(path)!.model.getValue());
+		const choose = (id: string) => (setState((s) => void (s.cursor = { ...s.cursor, line: 1 + documents.get(path)!.model.getValue().split("\n").findIndex((line) => line.includes(`"id": "${id}"`)) })), flush());
+		const [nodes, edges] = [now().nodes, now().edges];
+		try {
+			choose("n2");
+			await shown({ width: 1200, height: 800 }, "e", "ctrl+x", () => expect([now().nodes, now().edges]).toEqual([nodes, edges]));
+			expect(snapshot(state).messages.at(-1)?.text).toContain("An arrow cannot be cut");
+			choose("n2");
+			await shown({ width: 1200, height: 800 }, "ctrl+x", () => expect(now().nodes.map((n: any) => n.id)).not.toContain("n2"), "ctrl+v");
+			// Its code and its tests go by its number; and it stands where it stood, as nothing is left there to cover.
+			expect(now().nodes.find((n: any) => n.id === "n2")).toEqual(nodes.find((n: any) => n.id === "n2"));
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-04] the words of a step are left as they became meanwhile where nothing was typed, and given back where the step is gone", async () => {
+		const { path, shown, done } = drawnChart();
+		const model = documents.get(path)!.model;
+		const plan = () => JSON.parse(model.getValue());
+		const { printPlan } = await import("../src/view/plan/model");
+		const change = (to: (plan: any) => void) => {
+			const next = plan();
+			to(next);
+			model.setValue(printPlan(next));
+			flush();
+		};
+		const words = () => plan().nodes.find((n: any) => n.id === "n2")?.text;
+		const wide = { width: 1200, height: 800 };
+		setState((s) => void (s.cursor = { ...s.cursor, line: 1 + model.getValue().split("\n").findIndex((line: string) => line.includes('"id": "n2"')) }));
+		flush();
+		let box: { value: string; press: (key: string) => void };
+		try {
+			await shown(wide, "F2", (_, wordsBox) => void (box = wordsBox()), () => change((p) => void (p.nodes.find((n: any) => n.id === "n2").text = "Read the gauge")), () => box.press("Enter"));
+			expect(words()).toBe("Read the gauge");
+			await shown(wide, "F2", (_, wordsBox) => void ((box = wordsBox()).value = "Read the gauge twice"), () => box.press("Enter"));
+			expect(words()).toBe("Read the gauge twice");
+			await shown(wide, "F2", (_, wordsBox) => void ((box = wordsBox()).value = "Read it at noon"), () => change((p) => void ((p.nodes = p.nodes.filter((n: any) => n.id !== "n2")), (p.edges = []))), () => box.press("Enter"));
+			expect(words()).toBeUndefined();
+			expect(snapshot(state).messages.at(-1)).toMatchObject({ text: expect.stringContaining("“Read it at noon”"), action: { label: "Copy it" } });
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-06] with the chosen step taken out by somebody else nothing is chosen, and Delete takes no neighbour", async () => {
+		const { path, shown, done } = drawnChart();
+		const model = documents.get(path)!.model;
+		const { printPlan } = await import("../src/view/plan/model");
+		const ids = () => JSON.parse(model.getValue()).nodes.map((n: any) => n.id);
+		const before = ids();
+		setState((s) => void (s.cursor = { ...s.cursor, line: 1 + model.getValue().split("\n").findIndex((line: string) => line.includes('"id": "n2"')) }));
+		flush();
+		try {
+			const left = before.filter((id: string) => id !== "n2");
+			// Its stage is still named above, so that another step is on its line now.
+			const without = () => {
+				const plan = JSON.parse(model.getValue());
+				model.setValue(printPlan({ ...plan, nodes: plan.nodes.filter((n: any) => n.id !== "n2"), edges: [] }));
+				flush();
+			};
+			await shown({ width: 1200, height: 800 }, without, () => expect(ids()).toEqual(left), "Delete", () => expect(ids()).toEqual(left));
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-04] a chart whose nodes are all gone begins again with a start and what was asked for", async () => {
+		const { path, shown, done } = drawnChart();
+		const kinds = () => JSON.parse(documents.get(path)!.model.getValue()).nodes.map((n: any) => n.kind);
+		try {
+			await shown({ width: 1200, height: 800 }, "ctrl+a", "Delete", () => expect(kinds()).toEqual([]), "Enter", () => expect(kinds()).toEqual(["start", "step"]));
+			expect(JSON.parse(documents.get(path)!.model.getValue()).edges).toHaveLength(1);
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-08] several chosen steps go into a stage together, and the panel says that its fields are those of one", async () => {
+		const { addAfter, newPlan, setGroup } = await import("../src/view/plan/model");
+		const plan = newPlan("Levels");
+		const two = addAfter(addAfter(plan, "n1", "step", "Read the gauge").plan, "n3", "step", "Write the level").plan;
+		const staged = setGroup(two, new Set(["n3", "n4"]), "Reading");
+		expect(staged.nodes.map((n) => [n.id, n.group])).toEqual([["n1", undefined], ["n2", undefined], ["n3", "g1"], ["n4", "g1"]]);
+		expect(staged.groups).toEqual([{ id: "g1", name: "Reading" }]);
+		expect(readSrc("src/view/plan/PlanView.tsx")).toContain("if (name && several) apply(setGroup(latest, several, name));");
+		expect(readSrc("src/view/panels/Palette.tsx")).toContain("one of {several()}");
+	});
+
+	test("[REQ-04] a double click on a step's plus adds one step, and the plus takes no press in the step's words", async () => {
+		const { path, shown, done } = drawnChart();
+		const heard = new Map<string, (e: any) => void>();
+		const { addEventListener, removeEventListener } = window;
+		Object.assign(window, { addEventListener: (type: string, told: any) => void heard.set(type, told), removeEventListener: (type: string) => void heard.delete(type) });
+		const steps = () => JSON.parse(documents.get(path)!.model.getValue()).nodes.length;
+		try {
+			const before = steps();
+			let reach: any;
+			await shown({ width: 1200, height: 800 }, (part) => {
+				const plus = part((props) => props.class === "plan-port");
+				reach = find(plus, "plan-port-hit");
+				const press = (detail: number) => {
+					const at = { button: 0, buttons: 1, detail, clientX: 0, clientY: 0, preventDefault() {}, stopPropagation() {} };
+					plus.onMouseDown(at);
+					heard.get("mouseup")?.({ ...at, buttons: 0 });
+				};
+				press(1);
+				flush();
+				expect(steps()).toBe(before + 1);
+				press(2);
+				flush();
+				expect(steps()).toBe(before + 1);
+			});
+			// What is seen of it reaches 9.5 into the step, and so does what takes a press, in the way the chart goes.
+			expect(reach.r - Math.max(reach.cx, reach.cy)).toBe(9.5);
+			expect(readSrc("src/view/plan/PlanView.tsx")).toContain("if (l && !(e.detail > 1)) insertBetween(l.from, l.to);");
+		} finally {
+			Object.assign(window, { addEventListener, removeEventListener });
+			done();
+		}
+		function find(node: any, name: string): any {
+			return Array.isArray(node) ? node.map((each) => find(each, name)).find(Boolean) : node?.class === name ? node : node && (find(node.children, name) ?? (node.props && find(node.props, name)));
 		}
 	});
 
@@ -2566,7 +2854,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 
 		// 2. P3-1 + C3-4/C3-6: PlanAssistant tracks companionVersion(), workspaceKey() & reactive workspaceResetTick() and guards unmounted across async handlers
 		const assistantSrc = readSrc("src/view/plan/PlanAssistant.tsx");
-		expect(assistantSrc).toContain("() => [props.path, props.text, a().specVersion, companionVersion(), workspaceKey(), workspaceResetTick()] as const");
+		expect(assistantSrc).toContain("const spec = createSpecState(() => props.path, () => props.text);");
 		expect(assistantSrc).toContain("let unmounted = false;");
 		expect(assistantSrc).toContain("if (!unmounted && ans === DISCARD");
 		expect(assistantSrc).toContain("if (unmounted || !opts ||");
@@ -3165,6 +3453,7 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 		const [ansVal, setAnsVal] = createSignal("Old answer");
 		const [ansKey, setAnsKey] = createSignal("/ws/design/PlanA.plan.json#0");
 		const ansCommits: string[] = [];
+		const { activePath, boxOpen } = await import("../src/view/state");
 		let ctl!: ReturnType<typeof createDraftAnswer>;
 		const ansDiags = await captureSolidDiagnostics(() => {
 			const disposeAns = createRoot((d) => {
@@ -3191,6 +3480,16 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 			expect(ctl.shown()).toBe("User typing");
 			expect(ctl.isDirty()).toBe(true);
 			expect(ansCommits).toEqual([]);
+
+			// With the caret in it somebody is at it, before anything is typed.
+			const openIn = () => boxOpen(activePath()!);
+			ctl.handleEscape();
+			expect(openIn()).toBe(false);
+			ctl.handleFocus();
+			expect(openIn()).toBe(true);
+			ctl.handleBlur({ value: "Old answer", isConnected: true });
+			expect(openIn()).toBe(false);
+			ctl.handleInput("User typing");
 
 			// (b) User edits back to "Old answer" and blurs (browser skips onChange) -> handleBlur commits and clears dirtyDraft!
 			ctl.handleInput("Old answer");

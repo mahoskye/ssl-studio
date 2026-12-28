@@ -273,7 +273,10 @@ export const nextNodeId = (plan: Plan) => nextId(plan);
 
 function nextId(plan: Plan, prefix = "n") {
 	const pattern = new RegExp(`^${prefix}(\\d+)$`);
-	const used = [...plan.nodes, ...plan.groups].map((x) => pattern.exec(x.id)?.[1]).filter(Boolean).map(Number);
+	// Also those that code, a build and tests still go by: a new step with the number of one that is gone had that one's code.
+	const built = isObject(plan.built) ? plan.built : {};
+	const named = [...(Array.isArray(built.units) ? built.units : []).flatMap((u: any) => (Array.isArray(u?.nodes) ? u.nodes : [])), ...(isObject(built.nodes) ? Object.keys(built.nodes) : []), ...planTestsOf(plan).map((t) => t.node)];
+	const used = [...plan.nodes.map((x) => x.id), ...plan.groups.map((x) => x.id), ...named].map((id) => pattern.exec(String(id))?.[1]).filter(Boolean).map(Number);
 	return `${prefix}${Math.max(0, ...used) + 1}`;
 }
 
@@ -297,6 +300,13 @@ function nextLabel(plan: Plan, id: string) {
 
 function make(plan: Plan, kind: NodeKind, text: string, near?: PlanNode, ref?: string): PlanNode {
 	return { id: nextId(plan), kind, text, ...(ref ? { ref } : {}), ...(near?.group ? { group: near.group } : {}) };
+}
+
+/** A plan with no nodes begins again as a new one does, at its start: what comes first can be added after it. */
+export function begun(plan: Plan): { plan: Plan; start: string } | null {
+	if (plan.nodes.length) return null;
+	const start = make(plan, "start", "Start");
+	return { plan: { ...plan, nodes: [start] }, start: start.id };
 }
 
 /** The next step: takes over the selected node's way out, or comes before an end. */
@@ -356,12 +366,10 @@ export function addBranch(plan: Plan, id: string, kind: NodeKind = "step", text?
 	if (!at || (at.kind !== "step" && at.kind !== "decision")) return null;
 	const label = text ?? (kind === "end" ? "End" : "New step");
 	const node = make(plan, kind, label, at, ref);
-	// What already leaves a step is its first branch.
-	let edges = plan.edges;
-	if (at.kind === "step") {
-		let labelled = false;
-		edges = edges.map((e) => (e.from === id && !e.label && !labelled ? ((labelled = true), { ...e, label: "yes" }) : e));
-	}
+	// What already leaves it is its first branch: also when it was made a decision first, and has said nothing of its way yet.
+	const outs = outOf(plan, id);
+	const first = at.kind === "step" || !outs.some((e) => e.label) ? outs.find((e) => !e.label) : undefined;
+	const edges = plan.edges.map((e) => (e === first ? { ...e, label: "yes" } : e));
 	const nodes = plan.nodes.map((n) => (n.id === id ? { ...n, kind: "decision" as const } : n));
 	const after = { ...plan, nodes, edges };
 	const end = plan.nodes.find((n) => n.kind === "end");
@@ -769,12 +777,12 @@ export function hasManualLayout(plan: Plan, dir: "DOWN" | "RIGHT" = "DOWN"): boo
 const pruneGroups = (plan: Plan): Plan => ({ ...plan, groups: plan.groups.filter((g) => plan.nodes.some((n) => n.group === g.id)) });
 
 /** Puts a node in the named group (a region in the code), or takes it out with an empty name. */
-export function setGroup(plan: Plan, id: string, name: string): Plan {
+export function setGroup(plan: Plan, id: string | ReadonlySet<string>, name: string): Plan {
 	const wanted = name.trim();
 	const existing = plan.groups.find((g) => g.name.toLowerCase() === wanted.toLowerCase());
 	const group = !wanted ? undefined : (existing ?? { id: nextId(plan, "g"), name: wanted });
 	const nodes = plan.nodes.map((n) => {
-		if (n.id !== id) return n;
+		if (typeof id === "string" ? n.id !== id : !id.has(n.id)) return n;
 		const { group: _old, ...rest } = n;
 		return (group ? { ...rest, group: group.id } : rest) as PlanNode;
 	});

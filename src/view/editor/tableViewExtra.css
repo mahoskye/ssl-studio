@@ -18,6 +18,19 @@
 	text-underline-offset: 2px;
 }
 
+/* Two values may differ in their blanks alone: several keep their width, and the ones at an end are dots, drawn and not
+   written, as the code editor has them. */
+.table-view :is(td, .table-th-label).cell-spaced {
+	white-space: pre;
+	tab-size: 4;
+}
+.table-view .table-blanks {
+	display: inline-block;
+	height: 1em;
+	vertical-align: -0.15em;
+	background: radial-gradient(circle, var(--muted) 0.08em, transparent 0.12em) 0 0 / 1ch 100% repeat-x;
+}
+
 /* Inline validation warning highlights (unknown ticket keys, missing/malformed file paths). */
 .table-view td .table-val-warn {
 	text-decoration: underline dotted var(--warning);

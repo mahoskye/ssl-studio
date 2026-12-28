@@ -16,6 +16,8 @@ import { isCatalog } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import { codeMatchesRef, docsGoverningFile } from "../../shared/workContext";
 import { backend } from "../backend";
+import { chosenAt } from "../chosenAt";
+import { sayNotPutIn } from "../notPutIn";
 import { docAuditData } from "../docAudit";
 import { monaco } from "../editor/monaco";
 import { editors } from "../editor/EditorGroup";
@@ -25,8 +27,10 @@ import { lspAnswering, session } from "../lsp/session";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { noteCursor } from "../navigation";
 import { docs, isMarkdown } from "../project";
-import { canonical, documents, effectiveSettingsForPath, folderForPath, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, readOnlyFolderForPath, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { canonical, dismiss, documents, folderForPath, holdsPendingEdit, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, readOnlyFolderForPath, relativeInWorkspace, resolveLiveSettingsForPath, setState, saidNow, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
+import { keyboardIsLostIn } from "../keyboardHome";
+import { typedBox } from "../typedBox";
 import { keyboardIsFree, registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
 import {
 	baseIndentOf,
@@ -115,6 +119,7 @@ let collapsedRoot: string | undefined;
 const [blocksResetEpoch, setBlocksResetEpoch] = createSignal(0);
 
 /** Clears module-level Blocks session caches on full workspace switch/close, even when BlocksView is unmounted. */
+const chosenCards = chosenAt<Span>();
 const linesText = (n: number) => `${n} ${n === 1 ? "line" : "lines"}`;
 
 export function resetBlocksSessionCache(): void {
@@ -713,6 +718,17 @@ export function BlocksView(props: { path: string; group: number }) {
 		ownEditVersion = doc()?.model.getVersionId() ?? -1;
 		ownEditAt = performance.now();
 	};
+	/** The card an edit is made on, and the one that is chosen after it: undo and redo come back to them. */
+	const editBegins = (span: Span) => chosenCards.before(doc()?.model, { start: span.start, end: span.end });
+	const editEnds = (span: Span) => chosenCards.after(doc()?.model, { start: span.start, end: span.end });
+	/** One step of the text's own history, and the card the step was made on. */
+	const step = (which: "undo" | "redo") => {
+		const editor = editors[props.group];
+		const model = doc()?.model;
+		if (!model || model.isDisposed()) return;
+		const at = chosenCards.step(model, () => (editor ? editor.trigger("blocks", which, null) : which === "redo" ? model.redo() : model.undo()));
+		if (at) select(at);
+	};
 	/** Reads the tree again after an edit made here. */
 	const editedHere = () => {
 		noteOwnEdit();
@@ -771,6 +787,8 @@ export function BlocksView(props: { path: string; group: number }) {
 				if (edits.length && formatStaysWithin(before, linesWithEdits(before, edits), run)) kept.push(...edits);
 			}
 			if (kept.length && !blocksDisposed && props.path === startPath && workspaceResetEpoch() === startEpoch && !model.isDisposed() && doc()?.model === model && !isPathReadOnly(startPath)) {
+				// A click on another card has put the text's cursor there meanwhile, and that ends a step (undoStops.ts).
+				model.popStackElement();
 				model.pushEditOperations([], kept, () => null);
 			}
 		} catch {
@@ -800,25 +818,28 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (!canChange(model) || !within(n)) return;
 		// The card as it is drawn moves past the card next to it: a procedure with its doc block, not past it.
 		const parent = parentOf(n);
-		const step = parent && cardMove(parent, n, direction);
-		if (!step || !within(step.a) || !within(step.b)) return;
+		const way = parent && cardMove(parent, n, direction);
+		if (!way || !within(way.a) || !within(way.b)) return;
 		const height = n.end - n.start;
-		const linesBefore = model.getLineCount();
-		const swapped = swapLines(model.getLinesContent(), step.a, step.b);
-		// Code the server could not read moves as it is written, and is not formatted where it lands.
-		const raw = rawSpans(tree.root, swapped).map((span) => spanAfterSwap(span, step.a, step.b));
+		const swapped = swapLines(model.getLinesContent(), way.a, way.b);
+		// Only the card that was moved is formatted, as with a card that is dragged: the one it passes was not touched,
+		// and its long lines came out wrapped anew in the difference. Code the server could not read moves as it is written.
+		const autoFormat = Boolean(resolveLiveSettingsForPath(props.path).formatOnSave);
+		const own = spanAfterSwap(direction < 0 ? way.b : way.a, way.a, way.b);
+		const raw = rawSpans(tree.root, swapped).map((span) => spanAfterSwap(span, way.a, way.b));
 		const startPath = props.path;
 		const startEpoch = workspaceResetEpoch();
-		replaceLines(swapped.start, swapped.end, swapped.lines.join("\n"), false);
+		editBegins(n);
+		replaceLines(swapped.start, swapped.end, swapped.lines.join("\n"), !autoFormat);
 		noteOwnEdit();
-		await formatLines(swapped.start, swapped.end, raw);
+		if (autoFormat) await formatLines(own.start, own.end, raw);
 		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
 		// The block that was moved stays the selected one. The selected block is the one the text cursor is in,
 		// and the one edit that swaps the two left the cursor where the block used to be, inside its neighbour:
-		// a second Alt+Up or Alt+Down then moved the neighbour, which put the first block back. Moved down, the
-		// block ends where the swapped lines end, so lines the format added or took above it move it with them.
-		const line = step.line + (direction > 0 ? model.getLineCount() - linesBefore : 0);
-		select({ start: line, end: line + height });
+		// a second Alt+Up or Alt+Down then moved the neighbour, which put the first block back.
+		const there = { start: way.line, end: way.line + height };
+		select(there);
+		editEnds(there);
 		editedHere();
 	};
 	const wrap = async (n: Node) => {
@@ -850,11 +871,13 @@ export function BlocksView(props: { path: string; group: number }) {
 		}
 		if (model.getVersionId() !== beforeVer || !within(card)) return notify("The text changed while the name was asked for. Nothing was wrapped: try again.");
 		const body = lines(card);
-		// What the server could not read in the card is a line further down under the region's first line.
-		const raw = rawSpans(tree.root, card).map((span) => ({ start: span.start + 1, end: span.end + 1 }));
-		replaceLines(card.start, card.end, `/* region ${name};\n${body}\n/* endregion;`, false);
-		await formatLines(card.start, card.end + 2, raw);
+		// The region's own two lines are formatted, and stand as deep as what they enclose: that stays as it is written.
+		const depth = /^[ \t]*/.exec(body)![0];
+		editBegins(n);
+		replaceLines(card.start, card.end, `${depth}/* region ${name};\n${body}\n${depth}/* endregion;`, false);
+		await formatLines(card.start, card.end + 2, [{ start: card.start + 1, end: card.end + 1 }]);
 		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
+		editEnds({ start: state.cursor.line, end: state.cursor.line });
 		editedHere();
 	};
 	const remove = async (n: Node) => {
@@ -881,16 +904,61 @@ export function BlocksView(props: { path: string; group: number }) {
 			...rawSpans(tree.root, { start: card.start - 1, end: card.start - 1 }),
 			...rawSpans(tree.root, { start: card.end + 1, end: card.end + 1 }).map(() => ({ start: card.start, end: card.start })),
 		];
+		// The card that comes up in its place is the chosen one, or the one before it at the end: on nothing, the
+		// text's cursor chose what holds them all, and the arrow keys began again at the first.
+		const after = parent && cardMove(parent, n, 1)?.b.start;
+		const line = after ? after - (card.end - card.start + 1) : parent && cardMove(parent, n, -1)?.a.start;
+		editBegins(n);
 		replaceLines(card.start, card.end, null, false);
+		if (line) select({ start: line, end: line });
 		await formatEdited(editedLines(card.start, null, model.getLineCount()), raw);
+		editEnds({ start: line || state.cursor.line, end: line || state.cursor.line });
 	};
 	/**
 	 * An in-place editor's text, set once as it opens: bound reactively, a tree
 	 * refresh while it is open would write the old text over what is typed.
 	 */
-	const opened = (el: HTMLInputElement | HTMLTextAreaElement, text: string, select = false) => {
-		el.value = text;
+	const opened = (el: HTMLInputElement | HTMLTextAreaElement, text: string, take: (typed: string) => void, select = false) => {
+		box.show(el, text, take);
 		queueMicrotask(() => (el.focus(), select && el.select(), el instanceof HTMLTextAreaElement && fitEdit(el)));
+	};
+	const CHANGED = "The text changed while you were editing this block. Copy your text or press Escape to drop it.";
+	/** The notice that says why the box is still open. */
+	let keptOpen: number | null = null;
+	const keepOpen = (why: string) => {
+		notify(why);
+		keptOpen = saidNow();
+	};
+	const box = typedBox(holdsPendingEdit, {
+		of: () => untrack(() => props.path),
+		lost: (typed) => {
+			const told = keptOpen;
+			keptOpen = null;
+			queueMicrotask(() => {
+				if (told !== null) dismiss(told);
+				sayNotPutIn("The line you were editing could not be changed.", typed);
+			});
+		},
+	});
+	onCleanup(box.release);
+	/** The box is shut: what was in it is in the text, or was given up. */
+	const shutBox = () => {
+		box.done();
+		keptOpen = null;
+		setEditing(null);
+	};
+	// The tree read anew may have no place for the box: the line it stood on is gone, or another.
+	createEffect(
+		() => [read(), editing()] as const,
+		() => queueMicrotask(box.look),
+	);
+	/** Whether the box was opened on blocks that were the text's as it stood then. */
+	let editStartKnown = false;
+	/** The lines a block names are still its own: as read now, or as the box was opened and the text has stood since. */
+	const placeKnown = (model: monaco.editor.ITextModel | undefined): model is monaco.editor.ITextModel => {
+		if (!model || model.isDisposed()) return false;
+		const now = model.getVersionId();
+		return now === treeVersionId || (editStartKnown && now === editStartVersion && !hasInlineEditDrifted(editStartVersion, now, editStartEpoch, workspaceResetEpoch()));
 	};
 	/**
 	 * Lets the box a block is edited in grow with its text, as it opens and as it is typed in (`editBoxHeight`,
@@ -935,10 +1003,11 @@ export function BlocksView(props: { path: string; group: number }) {
 		const model = doc()?.model;
 		editStartVersion = model && !model.isDisposed() ? model.getVersionId() : -1;
 		editStartEpoch = workspaceResetEpoch();
+		editStartKnown = isTreeFresh(model);
 		setEditing(key);
 	};
 	/** Replaces only the condition, then formats the statement's own line: one undo takes back both. */
-	const commitCondition = (n: Node, value: string) => {
+	const commitCondition = (n: Node, value: string, leaving = false) => {
 		if (editing() !== conditionKey(n)) return;
 		if (isPathReadOnly(props.path)) {
 			setEditing(null);
@@ -950,22 +1019,25 @@ export function BlocksView(props: { path: string; group: number }) {
 		// as it was, what was typed was gone without a word whenever the language server was stopped or restarting.
 		// A field nothing was changed in has nothing to keep, and closes; so does one whose file has been closed.
 		const gone = !model || model.isDisposed();
-		if (!isTreeFresh(model)) return void (gone || value.trim() === headerParts(n)?.condition ? setEditing(null) : notify(staleNotice(staleReason(state.lsp.state, session.answering), "edit")));
+		if (!placeKnown(model)) return void (gone ? setEditing(null) : value.trim() === headerParts(n)?.condition ? shutBox() : keepOpen(staleNotice(staleReason(state.lsp.state, session.answering), "edit")));
 		if (hasInlineEditDrifted(editStartVersion, model.getVersionId(), editStartEpoch, workspaceResetEpoch())) {
-			return void (value.trim() === headerParts(n)?.condition ? setEditing(null) : notify("The text changed while you were editing this block. Copy your text or press Escape to drop it."));
+			return void (value.trim() === headerParts(n)?.condition ? shutBox() : keepOpen(CHANGED));
 		}
-		setEditing(null);
 		const parts = headerParts(n);
+		if (!parts) return void setEditing(null);
+		shutBox();
 		const condition = value.trim();
-		if (!parts || condition === parts.condition) return;
+		if (condition === parts.condition) return;
 		if (!condition) return notify("A condition cannot be empty; edit the statement in text to remove it.");
 		const h = n.header!;
 		const from = h.startColumn + parts.before.length;
 		model.pushStackElement();
 		model.pushEditOperations([], [{ range: new monaco.Range(h.line, from, h.line, from + parts.condition.length), text: condition }], () => null);
+		if (leaving) return model.pushStackElement(), editedHere();
 		void formatEdited({ start: h.line, end: h.line });
 	};
-	const commitEdit = (n: Node, text: string) => {
+	/** `leaving`: asked for by a save or a close. No format follows: it would come once the file is written, and change it again. */
+	const commitEdit = (n: Node, text: string, leaving = false) => {
 		if (editing() !== n.key) return;
 		if (isPathReadOnly(props.path)) {
 			setEditing(null);
@@ -975,15 +1047,15 @@ export function BlocksView(props: { path: string; group: number }) {
 		const model = doc()?.model;
 		// As for a condition: the editor stays open with what was typed, and says why the edit is not made yet.
 		const gone = !model || model.isDisposed();
-		if (!isTreeFresh(model) || !within(n)) {
+		if (!placeKnown(model) || !within(n)) {
 			const unchanged = within(n) && text === lines(n).replace(/\r\n/g, "\n");
-			return void (gone || unchanged ? setEditing(null) : notify(staleNotice(staleReason(state.lsp.state, session.answering), "edit")));
+			return void (gone ? setEditing(null) : unchanged ? shutBox() : keepOpen(staleNotice(staleReason(state.lsp.state, session.answering), "edit")));
 		}
 		if (hasInlineEditDrifted(editStartVersion, model.getVersionId(), editStartEpoch, workspaceResetEpoch())) {
 			const unchanged = text === lines(n).replace(/\r\n/g, "\n");
-			return void (unchanged ? setEditing(null) : notify("The text changed while you were editing this block. Copy your text or press Escape to drop it."));
+			return void (unchanged ? shutBox() : keepOpen(CHANGED));
 		}
-		setEditing(null);
+		shutBox();
 		const was = lines(n).replace(/\r\n/g, "\n");
 		if (text === was) return;
 		// Code the language server could not read is kept exactly as it is typed: no format follows it.
@@ -994,7 +1066,8 @@ export function BlocksView(props: { path: string; group: number }) {
 		// A statement typed anew without its indentation stays at the depth it stood at (`keepDepth`).
 		const put = keepDepth(was, text);
 		if (put === was) return;
-		replaceLines(n.start, n.end, put, false);
+		replaceLines(n.start, n.end, put, leaving);
+		if (leaving) return editedHere();
 		void formatEdited(editedLines(n.start, put, model.getLineCount()));
 	};
 	const drop = (e: DragEvent, line: number) => {
@@ -1034,6 +1107,8 @@ export function BlocksView(props: { path: string; group: number }) {
 		const indentUnit = opts.insertSpaces ? " ".repeat(opts.tabSize) : "\t";
 		const eol = model.getEOL();
 		const inserted = indentForDrop(model.getLinesContent(), targetLine, text, tree.root, indentUnit).replace(/\n?$/, "\n");
+		const chosen = selectedNode();
+		if (chosen) editBegins(chosen);
 		model.pushStackElement();
 		if (append) {
 			const lastCol = model.getLineMaxColumn(lineCount);
@@ -1043,8 +1118,9 @@ export function BlocksView(props: { path: string; group: number }) {
 		} else {
 			model.pushEditOperations([], [{ range: new monaco.Range(targetLine, 1, targetLine, 1), text: inserted.replace(/\n/g, eol) }], () => null);
 		}
-		select(editedLines(targetLine, inserted, model.getLineCount()));
-		void formatEdited(editedLines(targetLine, inserted, model.getLineCount()));
+		const span = editedLines(targetLine, inserted, model.getLineCount());
+		select(span);
+		void formatEdited(span).then(() => editEnds(span));
 	};
 	/**
 	 * What makes a block a place to drop on. The drop goes in above the block, and above the whole card when the
@@ -1091,15 +1167,19 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (!moved) return;
 		const startPath = props.path;
 		const startEpoch = workspaceResetEpoch();
-		const autoFormat = Boolean(effectiveSettingsForPath(props.path).formatOnSave);
+		const autoFormat = Boolean(resolveLiveSettingsForPath(props.path).formatOnSave);
 		const raw = autoFormat ? rawSpans(tree.root, { start: moved.start, end: moved.end }).map(moved.mapSpan) : [];
+		editBegins({ start: payload.focusStart, end: card.end });
 		replaceLines(moved.start, moved.end, moved.lines.join("\n"), !autoFormat);
 		noteOwnEdit();
-		if (autoFormat) await formatLines(moved.start, moved.start + moved.lines.length - 1, raw);
+		// The card that was dragged, and none of those it was dragged past.
+		if (autoFormat) await formatLines(moved.newStart, moved.newStart + card.end - card.start, raw);
 		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
 		const focusOffset = Math.max(0, payload.focusStart - card.start);
 		const height = Math.max(0, card.end - payload.focusStart);
-		select({ start: moved.newStart + focusOffset, end: moved.newStart + focusOffset + height });
+		const there = { start: moved.newStart + focusOffset, end: moved.newStart + focusOffset + height };
+		select(there);
+		editEnds(there);
 		editedHere();
 	};
 	const insertRawAt = (line: number, text: string): boolean => {
@@ -1113,6 +1193,8 @@ export function BlocksView(props: { path: string; group: number }) {
 		const indentUnit = opts.insertSpaces ? " ".repeat(opts.tabSize) : "\t";
 		const eol = model.getEOL();
 		const inserted = indentForDrop(model.getLinesContent(), targetLine, text, tree.root, indentUnit).replace(/\n?$/, "\n");
+		const chosen = selectedNode();
+		if (chosen) editBegins(chosen);
 		model.pushStackElement();
 		if (append) {
 			const lastCol = model.getLineMaxColumn(lineCount);
@@ -1124,7 +1206,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		}
 		const span = editedLines(targetLine, inserted, model.getLineCount());
 		select(span);
-		void formatEdited(span);
+		void formatEdited(span).then(() => editEnds(span));
 		return true;
 	};
 	const dropSnippetFile = async (snippetPath: string, line: number) => {
@@ -1648,12 +1730,11 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (e.isComposing || e.keyCode === 229) return;
 		// An edit kept open because it could not be made yet is dropped with Escape from anywhere in the view, as
 		// its notice says: the editor's own Escape only hears the key while the keyboard is in it.
-		if (editing() && e.key === "Escape") return e.preventDefault(), e.stopPropagation(), void setEditing(null);
+		if (editing() && e.key === "Escape") return e.preventDefault(), e.stopPropagation(), shutBox();
 		const target = e.target as HTMLElement | null;
 		const inTextControl = Boolean(target?.closest("input, textarea"));
 		const mod = e.ctrlKey || e.metaKey;
 		const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-		const editor = editors[props.group];
 		const done = () => (e.preventDefault(), e.stopPropagation());
 		// Ctrl+F opens/focuses the workbench filter from anywhere inside Blocks (including toolbar & card buttons).
 		if (!editing() && mod && !e.shiftKey && !e.altKey && key === "f") return done(), openWorkbenchFilter();
@@ -1663,20 +1744,14 @@ export function BlocksView(props: { path: string; group: number }) {
 				done(),
 				void (isPathReadOnly(props.path)
 					? notify(`“${(readOnlyFolderForPath(props.path) ?? folderForPath(props.path))?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`)
-					: editor
-						? editor.trigger("blocks", e.shiftKey ? "redo" : "undo", null)
-						: e.shiftKey
-							? doc()?.model.redo()
-							: doc()?.model.undo())
+					: step(e.shiftKey ? "redo" : "undo"))
 			);
 		if (!editing() && !inTextControl && mod && !e.shiftKey && !e.altKey && key === "y")
 			return (
 				done(),
 				void (isPathReadOnly(props.path)
 					? notify(`“${(readOnlyFolderForPath(props.path) ?? folderForPath(props.path))?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`)
-					: editor
-						? editor.trigger("blocks", "redo", null)
-						: doc()?.model.redo())
+					: step("redo"))
 			);
 		// An open editor has its own keys; interactive badges & buttons handle their own Enter/Space/Arrows.
 		if (editing() || target?.closest("input, textarea, button, a")) return;
@@ -1764,6 +1839,13 @@ export function BlocksView(props: { path: string; group: number }) {
 			if (key) queueMicrotask(() => scroller?.querySelector(".selected")?.scrollIntoView({ block: "nearest" }));
 		},
 	);
+	// A button of a card is drawn anew with the card, and the keyboard was on it: after "Move down" or "Wrap in a
+	// region…" it was on nothing, and Ctrl+Z took nothing back.
+	createEffect(
+		() => read(),
+		() => queueMicrotask(() => scroller?.isConnected && keyboardIsLostIn(scroller) && scroller.focus({ preventScroll: true })),
+		{ defer: true },
+	);
 	// Leaving an edit gives the keys back to the view and clears the edit start version anchor.
 	createEffect(
 		() => editing(),
@@ -1793,7 +1875,8 @@ export function BlocksView(props: { path: string; group: number }) {
 					>
 						<input
 							class="b-cond-edit"
-							ref={(el) => opened(el, untrack(() => parts().condition), true)}
+							ref={(el) => opened(el, untrack(() => parts().condition), (typed) => commitCondition(props.node, typed, true), true)}
+							aria-label={`Condition in line ${props.node.header?.line ?? props.node.start}`}
 							size={Math.max(8, parts().condition.length + 2)}
 							onClick={(e) => e.stopPropagation()}
 							onDblClick={(e) => e.stopPropagation()}
@@ -1802,7 +1885,7 @@ export function BlocksView(props: { path: string; group: number }) {
 								if (e.key === "Escape") {
 									e.preventDefault();
 									e.stopPropagation();
-									setEditing(null);
+									shutBox();
 								}
 								if (e.key === "Enter") {
 									e.preventDefault();
@@ -1987,7 +2070,8 @@ export function BlocksView(props: { path: string; group: number }) {
 						<Show when={editing() === p.node.key} fallback={<Code text={dedentForDisplay(lines(p.node), p.baseIndent)} />}>
 							<textarea
 								class="b-edit"
-								ref={(el) => opened(el, untrack(() => lines(p.node)))}
+								ref={(el) => opened(el, untrack(() => lines(p.node)), (typed) => commitEdit(p.node, typed, true))}
+									aria-label={p.node.end > p.node.start ? `Lines ${p.node.start} to ${p.node.end}` : `Line ${p.node.start}`}
 								rows={p.node.end - p.node.start + 1}
 								onInput={(e) => fitEdit(e.currentTarget)}
 								onKeyDown={(e) => {
@@ -1995,7 +2079,7 @@ export function BlocksView(props: { path: string; group: number }) {
 									if (e.key === "Escape") {
 										e.preventDefault();
 										e.stopPropagation();
-										setEditing(null);
+										shutBox();
 									}
 									if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
 										e.preventDefault();
@@ -2035,7 +2119,8 @@ export function BlocksView(props: { path: string; group: number }) {
 							<Show when={editing() === p.node.key} fallback={<Code text={dedentForDisplay(lines(p.node), p.baseIndent)} />}>
 								<textarea
 									class="b-edit"
-									ref={(el) => opened(el, untrack(() => lines(p.node)))}
+									ref={(el) => opened(el, untrack(() => lines(p.node)), (typed) => commitEdit(p.node, typed, true))}
+									aria-label={p.node.end > p.node.start ? `Lines ${p.node.start} to ${p.node.end}` : `Line ${p.node.start}`}
 									rows={p.node.end - p.node.start + 1}
 									onInput={(e) => fitEdit(e.currentTarget)}
 									onKeyDown={(e) => {
@@ -2043,7 +2128,7 @@ export function BlocksView(props: { path: string; group: number }) {
 										if (e.key === "Escape") {
 											e.preventDefault();
 											e.stopPropagation();
-											setEditing(null);
+											shutBox();
 										}
 										if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
 											e.preventDefault();
@@ -3348,6 +3433,14 @@ export function BlocksView(props: { path: string; group: number }) {
 											scroller?.focus({ preventScroll: true });
 										}
 									}
+									// Down goes from a filter into its list, as in the other panels: here to the first card that fits.
+									const first = visible().find((n) => n.kind === "procedure") ?? visible()[0];
+									if ((e.key === "ArrowDown" || e.key === "Enter") && first) {
+										e.preventDefault();
+										e.stopPropagation();
+										select(first);
+										scroller?.focus({ preventScroll: true });
+									}
 								}}
 								onBlur={() => {
 									if (!filterText().trim()) setFilterOpen(false);
@@ -3417,7 +3510,7 @@ export function BlocksView(props: { path: string; group: number }) {
 			>
 				<div
 					class="blocks-scroll"
-					ref={scroller}
+					ref={(el) => (scroller = el)}
 					tabindex={0}
 					role="group"
 					aria-label="Script and procedure workbench. Arrow keys move between cards."

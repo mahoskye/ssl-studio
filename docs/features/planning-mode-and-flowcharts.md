@@ -40,7 +40,7 @@ Observable, testable requirements backed by ADRs `0002`–`0011`, `0013`, `0027`
 | `REQ-03` | ELK chart layout | Open / edit chart | Runs multi-pass ELK (`DOWN`/`RIGHT`), diamond tip ports, `compactRoutes`, `fitRegionBounds`. |
 | `REQ-04` | Direct editing | Ports / drag / drop | Adds step/decision/branch/call, inserts on wire, drags wires, drops shapes & procedures. |
 | `REQ-05` | Manual layout | Drag / nudge / align | Moves nodes/stages (`12px`+guides) & wire segments (`4px`); aligns/distributes & resets. |
-| `REQ-06` | Select & clipboard | Shift-drag / `Ctrl+C` | Supports marquee & multi-select, `Ctrl+C`/`Ctrl+V` steps, `Shift+2` zoom & float bar. |
+| `REQ-06` | Select & clipboard | Shift-drag / `Ctrl+C` | Marquee & multi-select, `Ctrl+A`, `Ctrl+C`/`X`/`V` steps, `Shift+2` zoom & float bar. |
 | `REQ-07` | Canvas nav & keys | Wheel / keys / `?` | Zooms/pans, Fit/Whole (`0`), Minimap, `FAR_UNDER` labels, `Finder`, `Keys`, no `Tab` bind. |
 | `REQ-08` | Stages & doc links | Stage / doc badge | Adds/renames stages (`regionColor`), links/creates step docs, jumps to code & Call Graph. |
 | `REQ-09` | Text & Focus view | Switch to `Text` | Shows structured outline, Focus view, click-branch Test Builder, doc chips & `Ctrl+Z/Y`. |
@@ -163,6 +163,12 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-26` | Bar of an arrow | Over the question | It hides no step and no name. A short arrow with a name has no grip: `Shift` and an arrow key. |
 | `2026-12-27` | Place in a chart | Fitted each time | Coming back to the tab shows the part that was looked at (ADR 0104, `REQ-07`). |
 | `2026-12-27` | Click on a step | Moved the chart | The chart stays under the pointer. A step opened for writing is brought into sight. |
+| `2026-12-27` | A box is asked | A save without it | A save, a close and the agent take the words of a step that are still being typed. |
+| `2026-12-27` | One plus, one step | Two, unasked | The plus takes no press in the step's words, and a double click on it adds one step. |
+| `2026-12-27` | Undo keeps choice | The neighbour | Undo and redo choose the steps or the arrow they were made on, as in Blocks. |
+| `2026-12-27` | `Ctrl+A`, `Ctrl+X` | Nothing happened | All nodes are chosen; the chosen ones are cut, to be pasted here or into another plan. |
+| `2026-12-27` | An empty chart | A dead end | What is added to a chart with no nodes comes after a new start. |
+| `2026-12-27` | A stage for several | One of them | All chosen steps go into the stage, and the panel says "one of 3" over the fields of one. |
 
 ---
 | `2026-12-27` | Palette of a chart | Came with each look | Comes when a chart is opened to stay; one click in a list leaves the list where it is. |
@@ -171,6 +177,21 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | New plan | A name alone | The browse dialog, from the plans folder on (0092). |
 | `2026-12-27` | Convert to End | Old end stayed | The end behind the step goes, where nothing else leads there. |
 | `2026-12-27` | New plan | Any folder offered | Only the first folder of a workspace: plans are kept there. |
+| `2026-12-27` | A second way out | The first had no Yes | The way that was there gets its label when a step begins to branch (`REQ-04`). |
+| `2026-12-27` | Enter on a way | A third way out | It puts a step on that way (`REQ-04`). |
+| `2026-12-27` | A chosen step | Under the buttons | It is brought clear of the zoom buttons as well (`REQ-07`). |
+| `2026-12-27` | Ends of a chart | Far off, in a slope | They stand beside their questions, in one column (ADR 0112, `REQ-05`). |
+| `2026-12-27` | Overview of a chart | Boxes without words | Names in the boxes, and under 36 % beside them (ADR 0112, `REQ-07`). |
+| `2026-12-27` | No paper yet | Asked at each change | It is looked for once, and again when it is written (`REQ-24`). |
+| `2026-12-27` | `Ctrl+X` on an arrow | Deleted the arrow | Says that an arrow cannot be cut, and takes nothing away. |
+| `2026-12-27` | Cut and pasted step | Another number | It keeps its number, code, tests and stage, and stands where it stood. |
+| `2026-12-27` | End moved by hand | Moved once more | It stands where it was put. Only ends that nobody moved are drawn in to their question. |
+| `2026-12-27` | Step being named | Closed by the agent | The box stays open while the chart changes elsewhere. If the step is gone, the words are given back. |
+| `2026-12-27` | Redo on the chart | Chose the old arrow | What was chosen after the edit is chosen again. |
+| `2026-12-27` | Cut and paste again | Test link was lost | A step that is put back has its tests and its stage's place again (`REQ-06`). |
+| `2026-12-27` | Step taken outside | Neighbour was chosen | Nothing is chosen when somebody else takes the chosen step out (`REQ-06`). |
+| `2026-12-27` | Number of a new step | Took a built end's | No step gets the number of a start or an end that was built (`REQ-04`). |
+| `2026-12-27` | Caret in a field | Keys went to title | The plan is read anew once the field with the caret is left, typed in or not (`REQ-24`). |
 
 ## 6. Verification & Traceability
 

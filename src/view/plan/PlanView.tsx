@@ -9,8 +9,9 @@ import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onC
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { isCatalog, registryTitle, ticketKey, toneOf } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
-import { createAsyncQuery } from "../asyncQuery";
 import { backend, fileExists } from "../backend";
+import { chosenAt } from "../chosenAt";
+import { sayNotPutIn } from "../notPutIn";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { editors } from "../editor/EditorGroup";
 import { monaco } from "../editor/monaco";
@@ -27,7 +28,8 @@ import { Menu, type MenuItem } from "../Menu";
 import { showPanel } from "../panels/registry";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { docs, isMarkdown } from "../project";
-import { activePath, applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, mention, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, revealSignal, setFolderReadOnly, setPlanMode, setState, state, takeReveal, workspaceKey, workspaceResetEpoch } from "../state";
+import { activePath, applyText, canonical, documents, folderForPath, historyChanged, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, mention, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, revealSignal, setFolderReadOnly, setPlanMode, setState, state, takeReveal, workspaceKey, workspaceResetEpoch } from "../state";
+import { typedBox } from "../typedBox";
 import { PlanTextView } from "./PlanTextView";
 import {
 	alignPlanNodes,
@@ -73,12 +75,16 @@ import {
 	floatBarHalfWidth,
 	leastHiding,
 	edgeMidpoint,
+	endsDrawnIn,
+	FAR_LETTERS,
+	NAMES_OVER, namesBeside, wordsFromAfar,
 	fitRegionBounds,
 	labelPoint,
 	LINE,
 	MARK_WORDS,
 	nodeUnder,
 	offsetFor,
+	standsOff,
 	placeEdgeLabel,
 	planKeysForPlatform,
 	rerouteMovedEdge,
@@ -99,6 +105,7 @@ import { recheckPlan } from "./check";
 import { driftFor, movedScriptOf, openProcedure, openReference, openScript, resolveLinkedDocPath, resolvePlanScriptPath, resolveReference, workspaceResetTick } from "./drift";
 import {
 	addAfter,
+	begun,
 	addBranch,
 	addCall,
 	addEnd,
@@ -144,10 +151,10 @@ import {
 } from "./model";
 import { builderRequests, registerPlanBridge, requestPlanPaletteTab, type ScheduledBuildScope } from "./planBridge";
 import "./planCanvas.css";
-import { assistOf, createPlanDocTicker, planAgentHandoffOptions, specPath, specState } from "./run";
+import { assistOf, createSpecState, planAgentHandoffOptions, specPath, specState } from "./run";
 import { updateAffectedTests, writeTests } from "./testScript";
 
-type Box = { id: string; x: number; y: number; width: number; height: number; node?: PlanNode; lines: string[]; group?: string; memberCount?: number; pillWidth?: number };
+type Box = { id: string; x: number; y: number; width: number; height: number; /** How far it was drawn in. */ drawn?: Point; node?: PlanNode; lines: string[]; group?: string; memberCount?: number; pillWidth?: number };
 type Line = {
 	id: string;
 	from: string;
@@ -218,13 +225,21 @@ export function focusActivePlanFinder(): boolean {
 }
 
 
+const chosenSteps = chosenAt<{ lead: string | null; ids: string[]; edge: { from: string; to: string } | null }>();
 const NODE_FONT_PX = 13;
 const LABEL_FONT_PX = 12;
+/** The plus that adds a step: the radius of what is seen, and of what takes a press. */
+const PORT_SEEN = 9.5;
+const PORT_HIT = 14;
 const FIT_FLOOR = legibleScale(NODE_FONT_PX);
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 2.5;
 const FAR_UNDER = 0.56;
 const FAR_NAME_PX = 11;
+/** From here on a step has room for some of its words in the overview. Under it they stand beside the step. */
+const FAR_WORDS_FROM = 0.36;
+/** Under this a stage's name has no room over its steps: it is written across them, and only the steps in no stage have one. */
+const FAR_STAGES_ONLY = 0.27;
 const DIRECTION_KEY = "plan.direction";
 
 const shortly = (text: string, most = 30) =>
@@ -314,12 +329,12 @@ export function syncSelectedIds(prev: ReadonlySet<string>, sel: string | null): 
 async function layoutPlan(plan: Plan, measure: { node: Measure; label: Measure; stage: Measure }, direction: LayoutDirection): Promise<Layout> {
 	const sized = new Map<string, Sized>();
 	for (const n of plan.nodes) if (!sized.has(n.id)) sized.set(n.id, sizeNode(n.kind, n.text, measure.node));
-	const first = await layoutWith(chartGraph(plan, sized, "EAST", "NORTH", direction), sized, measure);
+	const first = await layoutWith(chartGraph(plan, sized, "EAST", "NORTH", direction), sized, measure, direction);
 	let best = first;
 	for (const loopTip of first.sided ? (["EAST", "WEST"] as const) : (["EAST"] as const))
 		for (const returnsAt of first.returning ? (["NORTH", "WEST"] as const) : (["NORTH"] as const)) {
 			if (loopTip === "EAST" && returnsAt === "NORTH") continue;
-			const next = await layoutWith(chartGraph(plan, sized, loopTip, returnsAt, direction), sized, measure);
+			const next = await layoutWith(chartGraph(plan, sized, loopTip, returnsAt, direction), sized, measure, direction);
 			if (next.crossings < best.crossings || (next.crossings === best.crossings && next.length < best.length)) best = next;
 		}
 	return best.layout;
@@ -329,6 +344,7 @@ async function layoutWith(
 	{ graph, nodes, edges, groups, reversed, sided, returning, groupElkIds }: ChartGraphWithGroups,
 	sized: ReadonlyMap<string, Sized>,
 	measure: { node: Measure; label: Measure; stage: Measure },
+	direction: LayoutDirection,
 ): Promise<{ layout: Layout; crossings: number; length: number; sided: boolean; returning: boolean }> {
 	const result: any = await elk.layout(graph as any);
 	const boxes: Box[] = [];
@@ -373,7 +389,6 @@ async function layoutWith(
 	};
 	walk(result, 0, 0);
 	const diamond = (id: string) => boxes.find((b) => b.id === id && b.node?.kind === "decision");
-	const obstacles = labelObstaclesOf(boxes);
 	const placedLabels: { x: number; y: number; width: number; height: number }[] = [];
 	const rawEdges: { e: any; index: number; edge: Plan["edges"][number]; points: Point[] }[] = (result.edges ?? []).map((e: any) => {
 		const index = Number(String(e.id).slice(1));
@@ -387,8 +402,20 @@ async function layoutWith(
 		);
 		return { e, index, edge, points };
 	});
+	const stageOf = new Map(nodes.map((n) => [n.id, n.group]));
+	const cameFrom = new Map(edges.map((e) => [e.to, e.from]));
+	const drawn = endsDrawnIn(
+		boxes,
+		rawEdges.map((r) => ({ from: r.edge.from, to: r.edge.to, points: r.points })),
+		// Out of its stage it does not come: the frame is drawn round where it stood.
+		(id) => boxes.some((b) => b.id === id && b.node?.kind === "end") && stageOf.get(cameFrom.get(id) ?? "") === stageOf.get(id),
+		direction,
+	);
+	const moved = drawn.boxes.some((b, i) => b.x !== boxes[i]!.x || b.y !== boxes[i]!.y);
+	boxes.splice(0, boxes.length, ...drawn.boxes.map((b, i) => (b.x === boxes[i]!.x && b.y === boxes[i]!.y ? b : { ...b, drawn: { x: b.x - boxes[i]!.x, y: b.y - boxes[i]!.y } })));
+	const obstacles = labelObstaclesOf(boxes);
 	const compacted = compactRoutes(
-		rawEdges.map((r) => ({ to: r.edge.to, points: r.points })),
+		rawEdges.map((r, i) => ({ to: r.edge.to, points: drawn.routes[i]! })),
 		boxes,
 	);
 	const lines: Line[] = rawEdges.map(({ e, index, edge }, ri) => {
@@ -431,8 +458,10 @@ async function layoutWith(
 		const next = fitRegionBounds(members, contained, { minWidth: (b.pillWidth ?? 90) + 20, floor: b });
 		return next ? { ...b, ...next } : b;
 	});
-	const maxX = fittedBoxes.reduce((m, b) => Math.max(m, b.x + b.width), result.width);
-	const maxY = fittedBoxes.reduce((m, b) => Math.max(m, b.y + b.height), result.height);
+	// What ELK left free round the chart is still free when the ends have come in, and no more than that.
+	const reach = (from: "x" | "y", size: "width" | "height") =>
+		(moved ? 12 : 0) + Math.max(0, ...fittedBoxes.map((b) => b[from] + b[size]), ...(moved ? lines.flatMap((l) => [...l.basePoints.map((p) => p[from]), l.at[from] + (from === "x" ? l.labelWidth / 2 : 11)]) : [result[size] as number]));
+	const [maxX, maxY] = [reach("x", "width"), reach("y", "height")];
 	return { layout: { boxes: fittedBoxes, lines, width: maxX, height: maxY }, crossings: crossings(lines.map((l) => l.basePoints)), length: routeLength(lines.map((l) => l.basePoints)), sided, returning };
 }
 
@@ -638,6 +667,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	const toggleDirection = () => setDirection(direction() === "DOWN" ? "RIGHT" : "DOWN");
 
 	let canvas!: HTMLDivElement;
+	/** The zoom buttons, which lie over the chart's lower left corner. */
+	let controls: HTMLDivElement | undefined;
 	let nodeProbe: SVGTextElement | undefined;
 	let labelProbe: SVGTextElement | undefined;
 	let stageProbe: SVGTextElement | undefined;
@@ -847,15 +878,17 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			if (drag?.kind === "group" && drag.id === gid && drag.moved) return finitePoint(drag.curOffset);
 			return safeOffset(groupMap.get(gid)?.offset, dir);
 		};
+		const drawnBy = new Map(base.boxes.map((b) => [b.id, b.drawn]));
+		/** From where the layout shows it, which for an end that was drawn in is not where ELK put it. */
 		const nodeOwnDeltaOf = (nid: string): Point => {
+			const drawn = drawnBy.get(nid);
+			const { x, y } = finitePoint(standsOff(nodeMap.get(nid)?.offset, dir, drawn));
+			const shown = (p: Point) => finitePoint({ x: p.x - (drawn?.x ?? 0), y: p.y - (drawn?.y ?? 0) });
 			if (drag?.kind === "node" && drag.moved) {
-				if (drag.id === nid) return finitePoint(drag.curOffset);
-				if (drag.multiIds?.includes(nid) && drag.delta) {
-					const saved = safeOffset(nodeMap.get(nid)?.offset, dir);
-					return finitePoint({ x: saved.x + drag.delta.x, y: saved.y + drag.delta.y });
-				}
+				if (drag.id === nid) return shown(drag.curOffset);
+				if (drag.multiIds?.includes(nid) && drag.delta) return shown({ x: x + drag.delta.x, y: y + drag.delta.y });
 			}
-			return safeOffset(nodeMap.get(nid)?.offset, dir);
+			return shown({ x, y });
 		};
 
 		const nodeBoxes = new Map<string, Box>();
@@ -969,7 +1002,21 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		},
 	);
 	const selectedNode = () => plan()?.nodes.find((n) => n.id === selected());
+	/** How often something was chosen here, and the step that was chosen when that was last looked at. */
+	let choices = 0;
+	let was: { id: string | null; choices: number } = { id: null, choices };
+	// With a chosen step that somebody else takes out, nothing is chosen. The cursor stays on its line, which is a
+	// neighbour's then, and Delete took that one.
+	createEffect(
+		() => [selected(), validNodeIds()] as const,
+		([id, valid]) => {
+			const lost = was.id !== null && !valid.has(was.id) && was.choices === choices;
+			was = { id, choices };
+			if (lost && id && untrack(() => state.activeGroup) === props.group) select(null);
+		},
+	);
 	const moveCursor = (line: number) => {
+		choices++;
 		editors[props.group]?.setSelection(new monaco.Range(line, 1, line, 1));
 		setState((s) => {
 			s.activeGroup = props.group;
@@ -1046,7 +1093,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!l || !canvas) return false;
 		const box = canvas.getBoundingClientRect();
 		if (box.width < 10 || box.height < 10) return false;
-		fittedView = fitView(l, box, { floor: MIN_ZOOM });
+		const all = fitView(l, box, { floor: MIN_ZOOM });
+		// The names over a chart that goes across have their place above it.
+		const under = box.height - all.y - l.height * all.scale;
+		const over = untrack(direction) === "RIGHT" && all.scale < FAR_WORDS_FROM ? Math.max(0, Math.min(NAMES_OVER, under - all.y)) : 0;
+		fittedView = over ? { ...all, y: all.y + over } : all;
 		fittedWhole = true;
 		setView(fittedView);
 		return true;
@@ -1078,17 +1129,55 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const size = FAR_NAME_PX / scale;
 		return clearLabels(
 			l.boxes
-				.filter((b) => isGroupBox(b) || b.node?.kind === "start" || b.node?.kind === "end")
+				.filter((b) => scale < FAR_STAGES_ONLY && isGroupBox(b))
 				.map((b) => {
-					const stage = isGroupBox(b);
-					const words = stage ? b.group || "(unnamed)" : shortly(b.node!.text.trim());
+					const words = b.group || "(unnamed)";
 					const width = measureName(words) / scale;
 					const x = Math.max(0, Math.min(b.x + b.width / 2 - width / 2, l.width - width));
 					const y = Math.max(0, Math.min(b.y + b.height / 2 - size * 0.6, l.height - size * 1.2));
-					return { item: { words, stage }, x, y, width, height: size * 1.2, weight: (stage ? 1e15 : 0) + b.width * b.height };
+					return { item: words, x, y, width, height: size * 1.2, weight: b.width * b.height };
 				}),
 			size * 0.3,
 		).map((name) => ({ ...name, size }));
+	});
+	/** What the steps, the ways and the stages say in the overview, each in its own place. The whole of it is one look away. */
+	const farWords = createMemo(() => {
+		const scale = farScale();
+		const l = layout();
+		if (!scale || !l) return [];
+		const wide = (t: string) => (measureName(t) / FAR_NAME_PX) * FAR_LETTERS;
+		const size = FAR_LETTERS / scale;
+		const said: { x: number; y: number; size: number; lines: string[]; of: "step" | "way" | "stage"; at?: "start" | "end" }[] = [];
+		const margin = Math.max(0, ((canvas?.getBoundingClientRect().width ?? 0) / scale - l.width) / 2 - 8 / scale);
+		const stages = l.boxes.filter(isGroupBox);
+		const across = scale < FAR_STAGES_ONLY && stages.length > 0;
+		const heading = (b: Box) => ({ x: b.x + 12, y: b.y + 19 });
+		const boxes = across ? l.boxes.filter((b) => b.node && !b.node.group) : l.boxes;
+		// A step's name keeps off the stage's name, and where that goes across the steps, off the whole of the stage.
+		const kept = stages.map((b): Point[] => (across ? [{ x: b.x, y: b.y }, { x: b.x + b.width, y: b.y }, { x: b.x + b.width, y: b.y + b.height }, { x: b.x, y: b.y + b.height }, { x: b.x, y: b.y }] : [heading(b), { x: heading(b).x + Math.min(b.width - 24, wide(b.group ?? "") / scale), y: heading(b).y }]));
+		const beside = new Map(scale < FAR_WORDS_FROM ? namesBeside(boxes.filter((b) => b.node).map((b) => ({ ...b, text: b.node!.text })), [...l.lines.map((line) => line.points), ...kept], { width: l.width, margin, down: direction() === "DOWN" }, scale, wide).map((name) => [name.id, name] as const) : []);
+		for (const b of boxes) {
+			if (isGroupBox(b)) {
+				const lines = wordsFromAfar("step", b.group || "(unnamed)", { width: b.width - 16, height: 43 }, scale, wide);
+				if (lines) said.push({ ...heading(b), size, lines, of: "stage", at: "start" });
+				continue;
+			}
+			const name = beside.get(b.id);
+			if (name) {
+				said.push({ x: name.x, y: name.y, size, lines: name.lines, of: "step", at: name.side === "left" ? "end" : name.side === "right" ? "start" : undefined });
+				continue;
+			}
+			const lines = wordsFromAfar(b.node!.kind, b.node!.text, b, scale, wide);
+			if (lines) said.push({ x: b.x + b.width / 2, y: b.y + b.height / 2, size, lines, of: "step" });
+		}
+		const ways = l.lines.filter((line) => line.shown && scale >= FAR_WORDS_FROM).map((line) => {
+			const text = shortly(line.shown, 12);
+			const width = wide(text) / scale;
+			return { item: { text, at: line.at }, x: line.at.x - width / 2, y: line.at.y - size * 0.6, width, height: size * 1.2, weight: 0 };
+		});
+		const clear = (way: Rect) => l.boxes.every((b) => isGroupBox(b) || b.x > way.x + way.width || b.x + b.width < way.x || b.y > way.y + way.height || b.y + b.height < way.y);
+		for (const way of clearLabels(ways.filter(clear))) said.push({ ...way.item.at, size, lines: [way.item.text], of: "way" });
+		return said;
 	});
 	const comeIn = (at: Point) => {
 		const l = layout();
@@ -1107,7 +1196,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		setView((v) => zoomAt(v, at ?? { x: box.width / 2, y: box.height / 2 }, factor, MIN_ZOOM, MAX_ZOOM));
 	};
 
-	/** Moves the chart as little as it takes to have a step, or an arrow's words, in sight and clear of the map in the corner. */
+	/** The view moved as little as it takes to have a part of the chart in sight, and clear of the map and the zoom buttons that lie over it. */
+	const inSight = (v: { x: number; y: number; scale: number }, l: Layout, part: Rect, size: DOMRect) => {
+		const shown = reveal(v, part, size);
+		const clear = outOfSight(l, shown, size) ? clearOf(shown, part, mapArea(l, size)) : shown;
+		const buttons = controls?.getBoundingClientRect();
+		return buttons ? clearOf(clear, part, { x: buttons.left - size.left, y: buttons.top - size.top, width: buttons.width, height: buttons.height }) : clear;
+	};
+	/** Has a step, or an arrow's words, in sight. */
 	const bringIntoSight = (l: Layout, id: string | null | undefined, chosen: { from: string; to: string } | null) => {
 		if (!canvas) return;
 		const size = canvas.getBoundingClientRect();
@@ -1115,10 +1211,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const line = chosen && l.lines.find((x) => x.from === chosen.from && x.to === chosen.to);
 		const box = line ? { x: line.at.x - 30, y: line.at.y - 12, width: 60, height: 24 } : l.boxes.find((b) => b.node && b.id === id);
 		if (!box) return;
-		setView((v) => {
-			const shown = reveal(v, box, size);
-			return outOfSight(l, shown, size) ? clearOf(shown, box, mapArea(l, size)) : shown;
-		});
+		setView((v) => inSight(v, l, box, size));
 	};
 	/** What was chosen when one left the chart is where it was then, in sight or not. */
 	let asLeft = Boolean(left && !left.fitted);
@@ -1205,10 +1298,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			if (peekTimer) clearTimeout(peekTimer);
 			setPeeked({ id, pinned: true });
 			if (!isTextMode()) {
-				const box = layout()?.boxes.find((b) => b.node && b.id === id);
-				if (box && canvas) {
+				const l = layout();
+				const box = l?.boxes.find((b) => b.node && b.id === id);
+				if (l && box && canvas) {
 					const size = canvas.getBoundingClientRect();
-					setView((v) => reveal(v, box, size));
+					setView((v) => inSight(v, l, box, size));
 				}
 			}
 			peekTimer = setTimeout(() => {
@@ -1378,11 +1472,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const dir = kind === "specs" ? joinPath(root, ...docsParts, "specs") : joinPath(root, ...docsParts, "knowledge", kind);
 		return isPathReadOnly(dir);
 	};
-	const companionVersion = createPlanDocTicker(() => props.path);
-	const [planSpecState] = createAsyncQuery(
-		() => [props.path, text(), assistOf(props.path).specVersion, companionVersion(), workspaceKey(), workspaceResetTick()] as const,
-		([path]) => specState(path),
-	);
+	const planSpecState = createSpecState(() => props.path, text);
 	createEffect(
 		() => workspaceResetTick(),
 		() => {
@@ -1797,16 +1887,32 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			refocus();
 		}
 	};
-	const copySelection = () => {
+	/** Says whether there was something to copy. */
+	const copySelection = (done = "Copied") => {
 		const p = plan();
 		const ids = activeSelectedIds();
-		if (!p || !ids.size) return;
+		if (!p || !ids.size) return false;
 		const clip = copySteps(p, ids, props.path);
 		if (!clip) {
 			notify("Select one or more steps to copy.");
-			return;
+			return false;
 		}
-		mention(`Copied ${clip.nodes.length} ${clip.nodes.length === 1 ? "step" : "steps"}.`);
+		mention(`${done} ${clip.nodes.length} ${clip.nodes.length === 1 ? "step" : "steps"}.`);
+		return true;
+	};
+	const cutSelection = () => {
+		if (isReadOnly()) return notifyReadOnly();
+		if (edge()) return notify("An arrow cannot be cut. Press Delete to remove it, or choose the step.");
+		if (copySelection("Cut")) remove();
+	};
+	/** Every node that is in the plan. A suggested one is taken or left in the Assistant. */
+	const selectAll = () => {
+		const p = plan();
+		const ids = (p?.nodes ?? []).filter((n) => !n.pending).map((n) => n.id);
+		if (!p || !ids.length) return;
+		setEdge(null);
+		if (!selected()) moveCursor(nodeLines(text(), p).get(ids[0]!) ?? 1);
+		setSelectedIds(new Set(ids));
 	};
 	const pasteSelection = () => {
 		if (unmounted) return;
@@ -1819,12 +1925,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const res = pasteSteps(p, props.path, direction());
 		if (!res?.pastedIds.length) return;
 		const printed = printPlan(res.plan);
+		editBegins();
 		if (!applyText(props.path, printed)) return;
 		setSelectedIds(new Set(res.pastedIds));
 		if (res.pastedIds[0]) {
 			const line = nodeLines(printed, res.plan).get(res.pastedIds[0]);
 			moveCursor(line ?? 1);
 		}
+		editEnds(res.pastedIds[0] ?? null, res.pastedIds, null);
 		refocus();
 	};
 	const highlightNodeTestPath = (nodeId: string) => {
@@ -1846,7 +1954,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 
 	// --- Plan Mutations (each is one undoable text edit on doc.model) ---------
 
-	const apply = (next: Plan, selectId?: string | null) => {
+	/** `selectId`: the step to choose then, where it is another. `way`: the arrow that is chosen after it. */
+	const apply = (next: Plan, selectId?: string | null, way: { from: string; to: string } | null = selectId === undefined ? edge() : null) => {
 		if (unmounted) return false;
 		if (isReadOnly()) {
 			notifyReadOnly();
@@ -1855,16 +1964,21 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const lead = selected();
 		const multi = selectedIds();
 		const printed = printPlan(next);
+		editBegins(lead);
 		if (!applyText(props.path, printed)) return false;
 		if (selectId !== undefined) {
 			select(selectId, false, { text: printed, plan: next });
+			setEdge(way);
+			editEnds(selectId, selectId ? [selectId] : [], way);
 			return true;
 		}
+		setEdge(way);
 		// The selection is the node on the text cursor's line, and the cursor does not hold its line through an edit
 		// of several lines: after an auto-layout or a nudge of several nodes it sat on another node's line, so
 		// another node was selected and a selection of several fell back to that one. The cursor goes back to the
 		// node it was on, by id, and a selection of several stands.
 		const line = lineToKeep(printed, next, lead);
+		editEnds(lead, multi.size > 1 ? multi : lead ? [lead] : [], way);
 		if (line === null) return true;
 		moveCursor(line);
 		if (multi.size > 1) setSelectedIds(multi);
@@ -1881,9 +1995,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	};
 
 	const addNextFrom = (id?: string | null, kind: NodeKind = "step", label?: string, ref?: string) => {
-		const p = plan();
-		const at = id ?? selected() ?? p?.nodes.find((n) => n.kind === "start")?.id;
-		if (!p) return;
+		const now = plan();
+		if (!now) return;
+		const first = begun(now);
+		const p = first?.plan ?? now;
+		const at = first?.start ?? id ?? selected() ?? p.nodes.find((n) => n.kind === "start")?.id;
 		if (!at) return notify("Select a node to add after it.");
 		const defaultText = label ?? defaultNodeLabel(kind, ref);
 		const added = kind === "end" ? addEnd(p, at, defaultText) : addAfter(p, at, kind, defaultText, ref);
@@ -1938,11 +2054,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!p || !at) return notify("Select a step to place into a stage group.");
 		const startWs = workspaceKey();
 		const startEpoch = untrack(workspaceResetEpoch);
-		const name = (await ask("Stage group name (e.g. Validation, Approval)"))?.trim();
+		// Several that are chosen go into the stage together, when it was asked for on one of them.
+		const several = selectedIds().size > 1 && selectedIds().has(at) ? new Set(selectedIds()) : null;
+		const name = (await ask(several ? `Stage for these ${several.size} steps (e.g. Validation, Approval)` : "Stage group name (e.g. Validation, Approval)"))?.trim();
 		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch || isReadOnly()) return;
 		const latest = plan();
 		if (!latest) return;
-		if (name && latest.nodes.some((n) => n.id === at)) apply(setGroup(latest, at, name), at);
+		if (name && several) apply(setGroup(latest, several, name));
+		else if (name && latest.nodes.some((n) => n.id === at)) apply(setGroup(latest, at, name), at);
 		refocus();
 	};
 	const renameStageAsk = async (groupId: string) => {
@@ -1965,8 +2084,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const e = edge();
 		if (!p) return;
 		if (e) {
-			if (!apply(removeEdge(p, e.from, e.to))) return;
-			return setEdge(null);
+			return void apply(removeEdge(p, e.from, e.to), undefined, null);
 		}
 		const multi = selectedIds();
 		if (multi.size > 1) {
@@ -1989,8 +2107,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const p = plan();
 		const e = target ?? edge();
 		if (!p || !e) return;
-		if (!apply(reverseEdge(p, e.from, e.to))) return;
-		setEdge({ from: e.to, to: e.from });
+		apply(reverseEdge(p, e.from, e.to), undefined, { from: e.to, to: e.from });
 	};
 	const resetEdgeRoute = (target?: { from: string; to: string }, onlyKey?: string) => {
 		const p = plan();
@@ -2040,12 +2157,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		apply(resetPlanLayout(p));
 		refocus();
 	};
+	/** How far the layout drew an end in to its question. */
+	const drawnOf = (id: string) => baseLayout()?.boxes.find((b) => b.id === id)?.drawn;
 	const nudgeNode = (dx: number, dy: number) => {
 		const p = plan();
 		const target = selectedNode();
 		if (!p || !target) return;
 		const dir = direction();
-		const cur = safeOffset(target.offset, dir);
+		const cur = finitePoint(standsOff(target.offset, dir, drawnOf(target.id)));
 		const nextOffset: PlanOffset = { x: cur.x + dx, y: cur.y + dy, ...(dir === "RIGHT" ? { dir: "RIGHT" } : {}) };
 		apply(setNodeOffset(p, target.id, nextOffset), target.id);
 	};
@@ -2080,8 +2199,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!from || !p || !id) return;
 		setLinking(null);
 		if (from === id) return notify("A node cannot lead to itself.");
-		apply(connect(p, from, id), from);
-		setEdge({ from, to: id });
+		apply(connect(p, from, id), from, { from, to: id });
 	};
 	const nextEdge = (step: 1 | -1) => {
 		const p = plan();
@@ -2101,9 +2219,17 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (isReadOnly()) return notifyReadOnly();
 		const model = doc()?.model;
 		if (!model || model.isDisposed()) return;
-		if (action === "undo") model.undo();
-		else model.redo();
+		const at = chosenSteps.step(model, () => (action === "undo" ? model.undo() : model.redo()));
+		const now = at && parsePlan(model.getValue()).plan;
+		if (!at || !now) return;
+		select(at.lead, true, { text: model.getValue(), plan: now });
+		setSelectedIds(new Set(at.ids));
+		// An arrow that was deleted is not there for a redo to choose.
+		if (now.edges.some((e) => e.from === at.edge?.from && e.to === at.edge.to)) setEdge(at.edge);
 	};
+	/** What an edit is made on, and what is chosen after it: undo and redo come back to them. */
+	const editBegins = (lead = selected()) => chosenSteps.before(doc()?.model, { lead, ids: [...activeSelectedIds()], edge: edge() });
+	const editEnds = (lead: string | null, ids: Iterable<string>, way: { from: string; to: string } | null) => chosenSteps.after(doc()?.model, { lead, ids: [...ids], edge: way });
 
 	const step = (dx: number, dy: number) => {
 		const l = layout();
@@ -2130,6 +2256,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			e.preventDefault();
 			copySelection();
 			return;
+		}
+		if (mod && !e.shiftKey && !e.altKey && key === "x") {
+			e.preventDefault();
+			return cutSelection();
+		}
+		if (mod && !e.shiftKey && !e.altKey && key === "a") {
+			e.preventDefault();
+			return selectAll();
 		}
 		if (mod && !e.shiftKey && !e.altKey && key === "v") {
 			e.preventDefault();
@@ -2167,7 +2301,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 					const stepPx = 12;
 					const dx = key === "ArrowLeft" ? -stepPx : key === "ArrowRight" ? stepPx : 0;
 					const dy = key === "ArrowUp" ? -stepPx : key === "ArrowDown" ? stepPx : 0;
-					apply(batchOffsetPlanNodes(p, selectedIds(), dx, dy, direction()));
+					apply(batchOffsetPlanNodes(p, selectedIds(), dx, dy, direction(), drawnOf));
 					return;
 				}
 			}
@@ -2182,7 +2316,13 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			}
 		}
 		const actions: Record<string, () => void> = {
-			Enter: () => (linking() ? linkTo(selected()) : e.shiftKey ? addNextFrom(selected(), "end") : addNext()),
+			Enter: () => {
+				const way = edge();
+				if (linking()) linkTo(selected());
+				else if (e.shiftKey) addNextFrom(selected(), "end");
+				else if (way) insertBetween(way.from, way.to);
+				else addNext();
+			},
 			b: () => addBranchFrom(selected()),
 			F2: editSelection,
 			Delete: remove,
@@ -2257,6 +2397,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		}
 		e.preventDefault();
 		e.stopPropagation();
+		// The second press of a double click: the first has added its step.
+		if (e.detail > 1) return;
 		cancelActiveDrag?.();
 		let cur: WireDrag = {
 			fromId,
@@ -2390,7 +2532,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		e.stopPropagation();
 		cancelActiveDrag?.();
 		const dir = direction();
-		const startOffset = safeOffset(n.offset, dir);
+		const home = drawnOf(n.id) ?? { x: 0, y: 0 };
+		const startOffset = finitePoint(standsOff(n.offset, dir, home));
 		const multiSet = selectedIds();
 		const isBatch = multiSet.size > 1 && multiSet.has(n.id);
 		const multiIds = isBatch ? [...multiSet] : undefined;
@@ -2451,8 +2594,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 						}
 					}
 				}
-				if (Math.abs(ox) <= 4) ox = 0;
-				if (Math.abs(oy) <= 4) oy = 0;
+				if (Math.abs(ox - home.x) <= 4) ox = home.x;
+				if (Math.abs(oy - home.y) <= 4) oy = home.y;
 			} else {
 				ox = Math.round(ox);
 				oy = Math.round(oy);
@@ -2475,10 +2618,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			const p = plan();
 			if (!p) return;
 			if (cur.multiIds && cur.multiIds.length > 1 && cur.delta) {
-				apply(batchOffsetPlanNodes(p, new Set(cur.multiIds), cur.delta.x, cur.delta.y, dir));
+				apply(batchOffsetPlanNodes(p, new Set(cur.multiIds), cur.delta.x, cur.delta.y, dir, drawnOf));
 			} else {
 				const nextOffset: PlanOffset = { x: cur.curOffset.x, y: cur.curOffset.y, ...(dir === "RIGHT" ? { dir: "RIGHT" } : {}) };
-				apply(setNodeOffset(p, cur.id, nextOffset), cur.id);
+				apply(setNodeOffset(p, cur.id, nextOffset.x === home.x && nextOffset.y === home.y ? null : nextOffset), cur.id);
 			}
 			refocus();
 		};
@@ -2596,6 +2739,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const STAGE = "Set stage group…";
 		const DUP = "Duplicate";
 		const COPY = "Copy selection";
+		const CUT = "Cut selection";
 		const RESET_POS = "Reset position";
 		const CODE = "Inspect code";
 		const CALL_GRAPH = "Show in Call Graph";
@@ -2626,7 +2770,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			...(n.kind !== "decision" && canDup ? [{ label: TO_DECISION, value: TO_DECISION, disabled: ro }] : []),
 			...(canEnd(plan()!, n.id) ? [{ label: TO_END, value: TO_END, disabled: ro }] : []),
 			{ label: STAGE, value: STAGE, disabled: ro },
-			...(canDup ? [{ label: DUP, value: DUP, disabled: ro }, { label: COPY, value: COPY, keys: displayKeyForPlatform("ctrl+c", isMacPlatform()) }] : []),
+			...(canDup ? [{ label: DUP, value: DUP, disabled: ro }, { label: CUT, value: CUT, keys: displayKeyForPlatform("ctrl+x", isMacPlatform()), disabled: ro }, { label: COPY, value: COPY, keys: displayKeyForPlatform("ctrl+c", isMacPlatform()) }] : []),
 			...alignGroup,
 			...(hasOffset ? [{ label: RESET_POS, value: RESET_POS, keys: "R", disabled: ro }] : []),
 		];
@@ -2686,6 +2830,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		else if (picked === STAGE) void addStageGroupAsk(n.id);
 		else if (picked === DUP) duplicateById(n.id);
 		else if (picked === COPY) copySelection();
+		else if (picked === CUT) cutSelection();
 		else if (picked === RESET_POS) resetNodePos(n.id);
 		else if (picked === CODE) openCode(n.id);
 		else if (picked === CALL_GRAPH) void showStepInGraph(n);
@@ -2872,12 +3017,15 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if ("node" in target) return p.nodes.find((n) => n.id === target.node)?.text ?? "";
 		return textOf(p.edges.find((e) => e.from === target.from && e.to === target.to)?.label);
 	};
-	const commitEdit = (value: string, back = true) => {
+	const stands = (p: Plan, target: NonNullable<ReturnType<typeof editing>>) => ("node" in target ? p.nodes.some((n) => n.id === target.node) : p.edges.some((e) => e.from === target.from && e.to === target.to));
+	const commitEdit = (value: string, opened: string, back = true) => {
 		const target = editing();
 		const p = plan();
 		setEditing(null);
 		if (back) refocus();
-		if (!target || !p) return;
+		// Nothing typed: the words may have been changed meanwhile, by the agent say, and those stay.
+		if (!target || value === opened) return;
+		if (!p || !stands(p, target)) return sayNotPutIn(`The ${"node" in target ? "step" : "way out"} you were editing is not in the chart any more.`, value);
 		if ("node" in target) {
 			if (value.trim() && value !== p.nodes.find((n) => n.id === target.node)?.text) apply(setText(p, target.node, value.trim()));
 		} else if (value !== textOf(p.edges.find((e) => e.from === target.from && e.to === target.to)?.label)) {
@@ -3007,6 +3155,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				text,
 				selectedId: selected,
 				selectedNode,
+				selectedCount: () => selectedIds().size,
 				selectedLinks: () => linksOf(selected()),
 				builtUnits: () => {
 					const cur = plan();
@@ -3750,12 +3899,12 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 																	onClick={(e) => {
 																		e.stopPropagation();
 																		const l = line();
-																		if (l) insertBetween(l.from, l.to);
+																		if (l && !(e.detail > 1)) insertBetween(l.from, l.to);
 																	}}
 																>
 																	<title>Insert a step on this connection</title>
-																	<circle class="plan-port-hit" r="14" />
-																	<circle class="plan-port-bg" r="9.5" />
+																	<circle class="plan-port-hit" r={PORT_HIT} />
+																	<circle class="plan-port-bg" r={PORT_SEEN} />
 																	<path class="plan-port-plus" d="M-4,0 L4,0 M0,-4 L0,4" />
 																</g>
 															</Show>
@@ -3963,6 +4112,12 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 												if (!cur) return { x: 0, y: 0 };
 												return direction() === "RIGHT" ? { x: cx(), y: cur.y + cur.height } : { x: cur.x + cur.width, y: cy() };
 											};
+											// More room to press than the plus that is seen, but outward only: it reached into the lower
+											// third of the step's words, and a double click there, meant for them, added steps.
+											const portHit = (kind: "primary" | "branch") => {
+												const out = PORT_HIT - PORT_SEEN;
+												return (kind === "primary") === (direction() === "RIGHT") ? { r: PORT_HIT, cx: out, cy: 0 } : { r: PORT_HIT, cx: 0, cy: out };
+											};
 											const canBranch = () => n()?.kind === "step" || n()?.kind === "call" || n()?.kind === "decision";
 											const visualKind = () => (n()?.kind === "call" ? "step" : (n()?.kind ?? "step"));
 											const shapeRx = () => {
@@ -4141,10 +4296,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 																		transform={`translate(${primaryPort().x},${primaryPort().y})`}
 																		onMouseDown={(e) => startPortDrag(e, nid, primaryPort(), "primary")}
 																		onClick={(e) => e.stopPropagation()}
+																		onDblClick={(e) => e.stopPropagation()}
 																	>
 																		<title>Click to add the next step; drag to another node to connect</title>
-																		<circle class="plan-port-hit" r="14" />
-																		<circle class="plan-port-bg" r="9.5" />
+																		<circle class="plan-port-hit" {...portHit("primary")} />
+																		<circle class="plan-port-bg" r={PORT_SEEN} />
 																		<path class="plan-port-plus" d="M-4,0 L4,0 M0,-4 L0,4" />
 																	</g>
 																</Show>
@@ -4154,10 +4310,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 																		transform={`translate(${branchPort().x},${branchPort().y})`}
 																		onMouseDown={(e) => startPortDrag(e, nid, branchPort(), "branch")}
 																		onClick={(e) => e.stopPropagation()}
+																		onDblClick={(e) => e.stopPropagation()}
 																	>
 																		<title>Click to add a branch; drag to another node to connect</title>
-																		<circle class="plan-port-hit" r="14" />
-																		<circle class="plan-port-bg" r="9.5" />
+																		<circle class="plan-port-hit" {...portHit("branch")} />
+																		<circle class="plan-port-bg" r={PORT_SEEN} />
 																		<path class="plan-port-plus" d="M-4,0 L4,0 M0,-4 L0,4" />
 																	</g>
 																</Show>
@@ -4274,13 +4431,25 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 											<For each={farNames()}>
 												{(name) => (
 													<text
-														class={{ folder: !name.item.stage }}
 														x={name.x + name.width / 2}
 														y={name.y + name.size * 0.95}
 														text-anchor="middle"
 														style={{ "font-size": `${name.size}px`, "stroke-width": `${name.size * 0.28}px` }}
 													>
-														{name.item.words}
+														{name.item}
+													</text>
+												)}
+											</For>
+											<For each={farWords()}>
+												{(said) => (
+													<text class={said.of} x={said.x} y={said.y} text-anchor={said.at ?? "middle"} style={{ "font-size": `${said.size}px`, "stroke-width": `${said.of === "way" ? said.size * 0.4 : 0}px` }}>
+														<For each={said.lines}>
+															{(line, i) => (
+																<tspan x={said.x} y={said.y + (i() - (said.lines.length - 1) / 2) * said.size * 1.2 + said.size * 0.35}>
+																	{line}
+																</tspan>
+															)}
+														</For>
 													</text>
 												)}
 											</For>
@@ -4428,7 +4597,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 						</Show>
 
 						{/* Floating bottom-left zoom, fit, and keyboard shortcuts pill. */}
-						<div class="plan-float-controls" role="group" aria-label="Canvas controls" onMouseDown={(e) => e.stopPropagation()}>
+						<div ref={(el) => (controls = el)} class="plan-float-controls" role="group" aria-label="Canvas controls" onMouseDown={(e) => e.stopPropagation()}>
 							<button type="button" title="Zoom out (−)" aria-label="Zoom out" onClick={(e) => (zoomBy(1 / 1.2), after(e))}>
 								<Icon name="remove" />
 							</button>
@@ -4484,6 +4653,22 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 								const hasBox = createMemo(() => Boolean(box()));
 								let inputEl: HTMLInputElement | undefined;
 								let settled = false;
+								// A step is found again by its number, so an edit of the agent's elsewhere in the chart leaves the box open.
+								const typed = typedBox(holdsPendingEdit, { of: () => untrack(() => props.path) });
+								onCleanup(typed.release);
+								const take = (value: string, back?: boolean) => {
+									settled = true;
+									typed.done();
+									commitEdit(value, initial, back);
+								};
+								// The agent, or an undo, has taken the step away. The rest of a word that is being typed is no key of the chart's.
+								createEffect(
+									() => {
+										const p = plan();
+										return !p || stands(p, target);
+									},
+									(there) => void (there || queueMicrotask(() => settled || take(inputEl?.value ?? initial, false))),
+								);
 								createEffect(
 									() => hasBox(),
 									(ready) => {
@@ -4509,27 +4694,23 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 										}
 										ref={(el) => {
 											inputEl = el;
+											typed.show(el, initial, take);
 										}}
 										onMouseDown={(e) => e.stopPropagation()}
 										onClick={(e) => e.stopPropagation()}
 										onKeyDown={(e) => {
 											e.stopPropagation();
 											if (e.isComposing || e.keyCode === 229) return;
-											if (e.key === "Enter") {
-												settled = true;
-												commitEdit(e.currentTarget.value);
-											}
+											if (e.key === "Enter") take(e.currentTarget.value);
 											if (e.key === "Escape") {
 												settled = true;
+												typed.done();
 												setEditing(null);
 												refocus();
 											}
 										}}
 										onBlur={(e) => {
-											if (!settled && editing() === target) {
-												settled = true;
-												commitEdit(e.currentTarget.value, false);
-											}
+											if (!settled && editing() === target) take(e.currentTarget.value, false);
 										}}
 									/>
 								);

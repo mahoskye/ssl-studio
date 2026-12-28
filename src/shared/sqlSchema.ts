@@ -94,6 +94,19 @@ function matchPgDollarTag(src: string, pos: number): string | null {
 	return null;
 }
 
+const REMARK = /(?:PROMPT|REM|REMARK)\b.*/iy;
+/**
+ * Where a line ends that is said to whoever runs a script and is no SQL (SQL*Plus: PROMPT, REM). An apostrophe in it opens
+ * no string, which took everything below it for one. Null where the word may be a column's name: in the middle of a
+ * statement, with the quotes of its line in pairs. `begins` says that no statement is open there.
+ */
+export function remarkEnd(sql: string, at: number, begins: () => boolean): number | null {
+	REMARK.lastIndex = at;
+	const line = REMARK.exec(sql)?.[0];
+	if (!line || sql.slice(sql.lastIndexOf("\n", at - 1) + 1, at).trim()) return null;
+	return line.split("'").length % 2 === 0 || begins() ? at + line.length : null;
+}
+
 /**
  * Strips `--` line comments and nested `/* ... *\/` block comments while preserving SQL
  * single-quoted strings (`'-- keep --'`, `'it''s'`), Oracle Q-quoted strings (`q'[...]'`),
@@ -180,6 +193,11 @@ function sanitizeSql(sql: string, maskStrings = false, said?: (text: string, fro
 				}
 				out += sql[i++];
 			}
+			continue;
+		}
+		const remark = /[pr]/i.test(ch) ? remarkEnd(sql, i, () => /(?:^|[;/])\s*$/.test(out.slice(-400))) : null;
+		if (remark !== null) {
+			i = remark;
 			continue;
 		}
 		// Line comment `-- ...`

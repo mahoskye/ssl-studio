@@ -151,7 +151,8 @@ describe("B11-8. a page is read in time that grows with its length and not with 
 			["<script</script>a<style>b</style >c<svg>d", "acd"],
 			["<table><tr><td>a</td><td>b</td ></tr><tr><th>c</tr></table>", "| a |\n| --- |"],
 			["<h2>a</h2 ><h3>b</h2></h3>", "## a\n\n### b"],
-			["<ul><li>a<li>b</li></li><li/>c</ul>", "- ab\n- c"],
+			// Not what it gave: an item that nothing closes ends where the next begins, as on a page.
+			["<ul><li>a<li>b</li></li><li/>c</ul>", "- a\n- b\n- c"],
 			["<details><summary>s</summary >d</details ><hr/><hr x>", "<details>\n<summary>s</summary>\n\nd\n\n</details>\n\n---\n\n---"],
 			["<p>a</p ><div x>b</div><br/><br >c<br\n>d", "a\n\nb\n\nc\nd"],
 			["<body><p>in</p></body >out<body>", "in"],
@@ -266,8 +267,12 @@ describe("inline code is code wherever it stands, and never HTML", () => {
 		expect(render(table)).toBe("<ol><li><p>a</p><table><thead><tr><th>t</th><th>u</th></tr></thead></table><p>b</p><ol><li>c</li></ol></li><li><p>d</p><blockquote><p>q</p></blockquote></li></ol>");
 		// A table without rows writes nothing, and does not take the item's marker with it.
 		expect(htmlToMarkdown("<ul><li><table></table>text</li><li>next</li></ul>")).toBe("- text\n- next");
-		// A list of words alone is written as it always was, under a numbered item too.
-		expect(htmlToMarkdown("<ol><li>First<ol><li>Sub 1</li></ol></li><li>Second</li></ol>")).toBe("1. First\n  1. Sub 1\n2. Second");
+	});
+
+	test("what stands under a step in a list of words alone is under it for a page, too", () => {
+		const text = htmlToMarkdown("<ol><li>Gauge<ul><li>Staff<ol><li>Upper mark</li></ol></li><li>Time</li></ul></li><li>Well</li></ol>");
+		expect(text).toBe("1. Gauge\n   - Staff\n     1. Upper mark\n   - Time\n2. Well");
+		expect(render(text)).toBe("<ol><li>Gauge<ul><li>Staff<ol><li>Upper mark</li></ol></li><li>Time</li></ul></li><li>Well</li></ol>");
 	});
 
 	test("a details block stands on lines of its own inside a link, bold text and a heading, and between two items", () => {

@@ -4,7 +4,6 @@
 // text edits on the plan (ADR 0002).
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { createDraft } from "../draft";
-import { createAsyncQuery } from "../asyncQuery";
 import { Icon } from "../Icon";
 import { agent, currentModel, resume } from "../agent/store";
 import { Waited } from "../agent/Waited";
@@ -23,7 +22,7 @@ import { driftFor, openProcedure, openScript, resolvePlanScriptPath, workspaceRe
 import { TestCaseList, type TestCaseDraft } from "./PlanTests";
 import { updateAffectedTests, writeTests } from "./testScript";
 import { answerUnit, discardRun, loadRun, retryUnit, reviewBuild, reworkable, reworkByOpinion, runFile, scriptsToReview, startBuild, stopBuild } from "./buildRun";
-import { acceptAll, acceptSuggestion, answer, assistOf, createPlanDocTicker, declineSuggestion, dismissWarning, planAgentHandoffOptions, refine, specPath, specState, stopAssist, writeSpec } from "./run";
+import { acceptAll, acceptSuggestion, answer, assistOf, createSpecState, declineSuggestion, dismissWarning, planAgentHandoffOptions, refine, specPath, stopAssist, writeSpec } from "./run";
 
 const CODE_ORDER: readonly CodeIndicator[] = ["green", "yellow", "red", "blue", "grey"];
 
@@ -89,6 +88,7 @@ export function createDraftAnswer(props: { value: string; resetKey?: string; dis
 	const [dirtyDraft, setDirtyDraft] = createSignal<string | null>(null);
 	let dirty = false;
 	let latestText = "";
+	let caret = false;
 	let activeKey = untrack(() => props.resetKey ?? "");
 	createEffect(
 		() => [props.resetKey ?? "", props.value] as const,
@@ -136,9 +136,11 @@ export function createDraftAnswer(props: { value: string; resetKey?: string; dis
 				props.onCommit(latestText);
 			},
 			() => dirty,
+			{ open: () => caret || dirty },
 		),
 	);
 	return {
+		handleFocus: () => void (caret = true),
 		shown: () => dirtyDraft() ?? draft(),
 		isDirty: () => dirty,
 		handleInput(text: string) {
@@ -161,6 +163,7 @@ export function createDraftAnswer(props: { value: string; resetKey?: string; dis
 			commit(el);
 		},
 		handleBlur(el: { value: string; isConnected: boolean }) {
+			caret = false;
 			if (!dirty) return;
 			commit(el);
 		},
@@ -176,6 +179,7 @@ export function DraftAnswerInput(props: { value: string; resetKey?: string; aria
 			aria-label={props.ariaLabel}
 			disabled={Boolean(props.disabled)}
 			readonly={Boolean(props.disabled)}
+			onFocus={ctl.handleFocus}
 			onInput={(e) => ctl.handleInput(e.currentTarget.value)}
 			onKeyDown={(e) => {
 				if (e.isComposing || e.keyCode === 229) return;
@@ -375,11 +379,7 @@ export function PlanAssistant(props: {
 		},
 	);
 
-	const companionVersion = createPlanDocTicker(() => props.path);
-	const [spec] = createAsyncQuery(
-		() => [props.path, props.text, a().specVersion, companionVersion(), workspaceKey(), workspaceResetTick()] as const,
-		([path]) => specState(path),
-	);
+	const spec = createSpecState(() => props.path, () => props.text);
 
 	const DISCARD = "Discard the build";
 	/** A build is paid for in tokens, and discarding it cannot be undone: ask first, say what goes, and let Enter mean Cancel (ADR 0009). */

@@ -182,6 +182,14 @@ Append-only chronological log of changes from the initial brownfield specificati
 | `2026-12-27` | Calls to nothing | "Call yourself" | A script that covers one of a vendor's by the same name is no renamed category. |
 | `2026-12-27` | Renamed category | One cover hid it | It is told unless every script that is called has a cover. |
 | `2026-12-27` | Calls to nothing | "Here it is X" | "There is a X here": a cover for a vendor's script looks the same. |
+| `2026-12-27` | Difference in front | File behind it | Problems takes the file that is seen for the current one (`REQ-09`). |
+| `2026-12-27` | A column not there | No problems | A column that its described table does not have is a warning (ADR 0114, `REQ-08`). |
+| `2026-12-27` | “Focus on Problems” | Only showed it | The list has the keyboard; so do Output and the Debug Console. Asked for within, the panel goes. |
+| `2026-12-27` | Notes on columns | On `?Val(sId)?` too | What stands between two question marks is the script's, and no column (ADR 0114). |
+| `2026-12-27` | Statement passed on | Taken for the whole | Nothing is said of one that another procedure gets, or that more is added to. |
+| `2026-12-27` | Table with “… more” | Taken for the whole | A comment that says there are more columns keeps the notes away, as in a document. |
+| `2026-12-27` | A table changed | Only if understood | A change of it that is found and cannot be read keeps the notes away. |
+| `2026-12-27` | Beside a query | Not looked at | `ISNULL((SELECT …), QTYY)` is read through. |
 
 ## 6. Verification & Traceability
 

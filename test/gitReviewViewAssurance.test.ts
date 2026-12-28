@@ -512,6 +512,14 @@ async function captureSolidDiagnostics(fn: () => Promise<void> | void): Promise<
 	return found;
 }
 
+/** How many turns of the loop have gone since the view last asked its backend something or was answered. */
+let quiet = 0;
+/** Waits, and then for as long as questions and answers still go to and fro: on a busy computer a time alone is too short. */
+async function rest(ms: number) {
+	await Bun.sleep(ms);
+	for (quiet = 0; quiet < 4; quiet++) await Bun.sleep(1);
+}
+
 async function withMockBackendWs<T>(
 	handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
 	fn: (ctx: { push: <K extends keyof BackendEvents>(event: K, payload: BackendEvents[K]) => void }) => Promise<T>,
@@ -532,8 +540,10 @@ async function withMockBackendWs<T>(
 			},
 			async message(ws, raw) {
 				const call = JSON.parse(String(raw)) as { id: number; method: string; args: unknown[] };
+				quiet = 0;
 				try {
 					const result = await handler(call.method, call.args);
+					quiet = 0;
 					ws.send(JSON.stringify({ id: call.id, result }));
 				} catch (err: any) {
 					ws.send(JSON.stringify({ id: call.id, error: String(err?.message ?? err) }));
@@ -1028,7 +1038,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				(document as any).querySelectorAll = (selector: string) => (selector.includes("data-message-for") ? [area] : []);
 				try {
 					await startAmend("/ws");
-					await Bun.sleep(60);
+					await rest(60);
 				} finally {
 					(document as any).querySelectorAll = query;
 				}
@@ -1147,8 +1157,11 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				// Q3: List stashes -> pick stash@{1} -> pick Apply stash@{1}
 				const pickQueue = ["list", "stash@{1}", "apply"];
 				let actions: any;
-				quickPickHandler = async (opts) => ((actions ??= opts), pickQueue.shift() ?? null);
+				const asked: string[] = [];
+				quickPickHandler = async (opts) => ((actions ??= opts), asked.push(opts.title), pickQueue.shift() ?? null);
 				await gitStashForRepo("/ws");
+				// One stash goes by its name, as its row does.
+				expect(asked.at(-1)).toMatch(/older$/);
 				// "pop", as git and the command call it, finds it: the list said "Nothing is stashed." to that.
 				expect(actions.items.filter((item: any) => /pop/.test(item.keywords ?? "")).map((item: any) => item.value)).toEqual(["pop", "list"]);
 				expect(actions.empty).toBe("No matching action.");
@@ -1205,7 +1218,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 	});
 
 	test("[REQ-21] a commit, a push and a fetch that brings something show by themselves, and only what came to nothing has a notice", async () => {
-		let answer: { ok: boolean; message: string; idle?: true } = { ok: true, message: "" };
+		let answer: { ok: boolean; message: string; idle?: true; unseen?: true } = { ok: true, message: "" };
 		await withMockBackendWs(
 			async (method) => {
 				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, upstream: "origin/main", ahead: 1, behind: 0, files: [] };
@@ -1233,9 +1246,9 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 					return [messages.map((m) => m.text), mentioned];
 				};
 				expect(await said(() => commit("Due days", "/ws"))).toEqual([[], "Committed: [main 1a2b3c4] Due days"]);
-				for (const [step, message, more] of [["push", "Pushed 1 commit to origin/main.", {}], ["fetch", "Fetched. 2 commits to pull.", {}], ["push", "Nothing to push: origin/main has everything.", { idle: true }], ["pull", "The remote did not answer.", { ok: false }]] as const) {
+				for (const [step, message, more] of [["push", "Pushed 1 commit to origin/main.", {}], ["fetch", "Fetched. 2 commits to pull.", {}], ["push", "Nothing to push: origin/main has everything.", { idle: true }], ["fetch", "Fetched. New branch origin/GN-97-snow.", { unseen: true }], ["pull", "The remote did not answer.", { ok: false }]] as const) {
 					answer = { ok: true, message, ...more };
-					expect(await said(() => gitRemoteForRepo(step, "/ws"))).toEqual("idle" in more || "ok" in more ? [[message], ""] : [[], message]);
+					expect(await said(() => gitRemoteForRepo(step, "/ws"))).toEqual(Object.keys(more).length ? [[message], ""] : [[], message]);
 				}
 			},
 		);
@@ -1303,20 +1316,21 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 		const listening = provider.onDidChange(() => asked++);
 		// Without a conflict there is nothing to ask for.
 		left();
-		await Bun.sleep(5);
+		await rest(5);
 		expect(asked).toBe(0);
 		model.setValue("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n");
 		left();
-		await Bun.sleep(5);
+		await rest(5);
 		expect(asked).toBe(1);
 		expect(provider.provideCodeLenses(model).lenses.map((each: any) => each.command.title)).toEqual(["Accept current", "Accept incoming", "Accept both"]);
 		stop();
 		left();
-		await Bun.sleep(5);
+		await rest(5);
 		expect(asked).toBe(1);
 		listening.dispose();
 
 		// Turned to Live by hand it stays so, through whatever git says next. A merge given up and made again shows the text.
+		model.setValue("ours\n");
 		setConflictedPaths(["/ws/words.md"]);
 		flush();
 		expect(markdownMode("/ws/words.md")).toBe("source");
@@ -1347,6 +1361,98 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 					s.workspace = null;
 				});
 				flush();
+			},
+		);
+	});
+
+	test("[REQ-26] settled and saved, a document has the view back that it had, where it was read, and one turned by hand stays", async () => {
+		const { editorMode, focusRequest, markdownMode, planMode, setConflictedPaths, setMarkdownMode, setPlanMode, setTableTextMode, tableTextMode, takePlaceInHalf } = await import("../src/view/state");
+		const { refreshGit } = await import("../src/view/git");
+		const { whileShown } = await import("../src/view/editor/places");
+		const folder = (path: string, primary = false) => ({ path, name: path.slice(1), primary });
+		const conflict = (path: string, settled = false) => ({ path, staged: null, unstaged: "conflict", twoTexts: true, settled });
+		let gauges: object = {};
+		const wells = { status: { branch: "main", files: [] } };
+		const answers = (files: object[]) => void (gauges = { status: { branch: "main", files } });
+		const views = () => {
+			flush();
+			return [markdownMode("/gauges/readings.md", 0), tableTextMode("/gauges/stations.csv", 0)];
+		};
+		const has = document.activeElement;
+		await withMockBackendWs(
+			(method) => (method === "gitRepos" ? [{ root: "/gauges", name: "gauges", folderRoots: ["/gauges"], ...gauges }, { root: "/wells", name: "wells", folderRoots: ["/wells"], ...wells }] : method === "read" ? { text: "text\n", encoding: "utf8", binary: false, size: 5, mtime: 1 } : null),
+			async () => {
+				setState((s) => {
+					s.workspace = { root: "/gauges", name: "water", folders: [folder("/gauges", true), folder("/wells")] };
+				});
+				flush();
+				await openFile("/gauges/readings.md", { keep: true });
+				flush();
+				setMarkdownMode("/gauges/readings.md", "live", 0);
+				setTableTextMode("/gauges/stations.csv", false, 0);
+				await Bun.sleep(1);
+				expect(views()).toEqual(["live", false]);
+				const stop = whileShown(() => "/gauges/readings.md", () => 0, () => {}, () => ({ line: 41, column: 7, top: 30 }));
+				let asked = 0;
+				const listening = focusRequest.listen(() => void asked++);
+				try {
+					answers([conflict("/gauges/readings.md"), conflict("/gauges/stations.csv")]);
+					await refreshGit();
+					expect(views()).toEqual(["source", true]);
+					// What git could not say this time is as it said last: no page turns over a lock file.
+					gauges = { status: null, error: "index.lock is there" };
+					await refreshGit();
+					await refreshGit();
+					expect(views()).toEqual(["source", true]);
+
+					// The last mark is gone and the file is saved. The keyboard was in the text, and goes along.
+					(document as any).activeElement = { closest: (what: string) => what === ".editor-sheet" };
+					answers([conflict("/gauges/readings.md", true), conflict("/gauges/stations.csv")]);
+					await refreshGit();
+					expect(views()).toEqual(["live", true]);
+					expect(takePlaceInHalf("/gauges/readings.md", 0)).toEqual({ line: 41, column: 7, top: 30 });
+					await Bun.sleep(1);
+					expect(asked).toBe(1);
+
+					// Turned to its text by hand meanwhile, a document stays so, and nothing takes the keyboard from where it is.
+					answers([conflict("/gauges/readings.md")]);
+					await refreshGit();
+					expect(views()).toEqual(["source", false]);
+					setMarkdownMode("/gauges/readings.md", "source", 0);
+					answers([]);
+					await refreshGit();
+					expect(views()).toEqual(["source", false]);
+					expect(takePlaceInHalf("/gauges/readings.md", 0)).toBeUndefined();
+					await Bun.sleep(1);
+					// Once more for the text it was turned to when the conflict came back, and not since.
+					expect(asked).toBe(2);
+
+					// A flow chart and a script shown as blocks are read as text in a conflict too. Git's marks make neither.
+					const others = () => (flush(), [planMode("/gauges/alarm.plan.json", 0), editorMode("/gauges/Levels.ssl", 0), editorMode("/gauges/Rain.ssl", 0)]);
+					setPlanMode("/gauges/alarm.plan.json", "chart", 0);
+					setState((s) => void (s.groups[0]!.mode = "blocks"));
+					expect(others()).toEqual(["chart", "blocks", "blocks"]);
+					answers([conflict("/gauges/alarm.plan.json"), conflict("/gauges/Levels.ssl")]);
+					await refreshGit();
+					expect(others()).toEqual(["source", "text", "blocks"]);
+					setPlanMode("/gauges/alarm.plan.json", "chart", 0);
+					expect(others()).toEqual(["chart", "text", "blocks"]);
+					answers([]);
+					await refreshGit();
+					expect(others()).toEqual(["chart", "blocks", "blocks"]);
+					setState((s) => void (s.groups[0]!.mode = "text"));
+				} finally {
+					stop();
+					listening();
+					(document as any).activeElement = has;
+					setConflictedPaths([]);
+					setMarkdownMode("/gauges/readings.md", "live", 0);
+					closeTab("/gauges/readings.md");
+					setState((s) => {
+						s.workspace = null;
+					});
+					flush();
+				}
 			},
 		);
 	});
@@ -1445,15 +1551,15 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				(document as any).querySelectorAll = (selector: string) => (selector.includes("data-message-for") ? [{ dataset: { messageFor: "/ws" }, value: "Merge", focus: () => reached.push("message"), setSelectionRange: () => {} }] : []);
 				try {
 					await stageSettled("/ws/settings.csv");
-					await Bun.sleep(60);
+					await rest(60);
 				} finally {
 					document.querySelectorAll = query;
 				}
 				flush();
 				expect([staged, reached.at(-1)]).toEqual([true, "message"]);
 				expect(notice.now!()).toBeNull();
-				// Settled, and still in front: the page is not turned under the hand.
-				expect(tableTextMode("/ws/settings.csv")).toBe(true);
+				// Settled and staged, it is a table again, as it was before the merge.
+				expect(tableTextMode("/ws/settings.csv")).toBe(false);
 				expect(typeof takeSide).toBe("function");
 
 				// A branch named in words gets hyphens.
@@ -1508,7 +1614,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				// Cursor at line 4 while saved disk file only has 2 lines -> warns about past saved disk EOF
 				blameResult = null;
 				runCommand("git-blame-line");
-				await Bun.sleep(40);
+				await rest(40);
 				flush();
 				expect(snapshot(state).messages.some((m) => /past the end of the saved file|unsaved/i.test(m.text))).toBe(true);
 
@@ -1524,7 +1630,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 					return null;
 				};
 				runCommand("git-blame-line");
-				await Bun.sleep(40);
+				await rest(40);
 				flush();
 				expect(seenBlameTitle).toMatch(/unsaved edits.*saved disk line/i);
 
@@ -1594,7 +1700,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 					return d;
 				});
 				flush();
-				await Bun.sleep(20);
+				await rest(20);
 				// Non-Git secondary folder must NOT call gitBase by falling back to Primary!
 				expect(baseCalls).toEqual([]);
 				expect(modelChangeCb).not.toBeNull();
@@ -1602,7 +1708,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				// Switch to a tracked file in RepoA while editor still holds plainModel (mismatched model!) -> marks MUST clear, not draw onto wrong model!
 				setActiveMarkPath("/repoA/tracked.ssl");
 				flush();
-				await Bun.sleep(20);
+				await rest(20);
 				expect(baseCalls).toContain("/repoA/tracked.ssl");
 				expect(applied.at(-1)).toEqual([]);
 
@@ -1828,7 +1934,7 @@ describe("27-theme WCAG AA contrast sweep, XSS guard & panel/StatusBar contracts
 				});
 				flush();
 				runCommand("git-blame-line");
-				await Bun.sleep(40);
+				await rest(40);
 				flush();
 				const msgs = snapshot(state).messages.map((m) => m.text);
 				expect(msgs.some((t) => /past the end of the saved file on disk \(2 lines\)/i.test(t))).toBe(true);
@@ -1843,7 +1949,7 @@ describe("27-theme WCAG AA contrast sweep, XSS guard & panel/StatusBar contracts
 				});
 				flush();
 				runCommand("git-blame-line");
-				await Bun.sleep(40);
+				await rest(40);
 				flush();
 				expect(baseCalls).toEqual([]);
 				expect(snapshot(state).messages.some((m) => /outside Git or untracked/i.test(m.text))).toBe(true);
@@ -2230,7 +2336,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 					return "diff";
 				};
 				runCommand("git-blame-line");
-				await Bun.sleep(40);
+				await rest(40);
 				flush();
 				expect(calls.some((c) => c.startsWith("gitCommitFile:"))).toBe(false);
 				expect(review()).toBeNull();
@@ -2287,7 +2393,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				expect(documents.has("/wsA/keep.ssl")).toBe(true);
 				releaseSizes = () => {};
 				const recPromise = reconcileOpenTabsForRepo("/wsA");
-				await Bun.sleep(15);
+				await rest(15);
 				setState((s) => {
 					s.workspace = structuredClone(wsOther);
 				});
@@ -2400,7 +2506,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 							s.workspace = structuredClone(wsA);
 						});
 						flush();
-						await Bun.sleep(25);
+						await rest(25);
 						await refreshGit();
 						flush();
 
@@ -2427,7 +2533,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 						const callsBeforeReset = repoCallCount;
 						await handleRemoteWorkspaceChange(structuredClone(wsA), "reset");
 						flush();
-						await Bun.sleep(25);
+						await rest(25);
 
 						// Even while GitPanel was unmounted, full reset wiped module-level drafts/filter/focus AND re-polled useGit!
 						expect(ps.drafts()).toEqual({});
@@ -2648,7 +2754,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 					Start();
 				});
 				flush();
-				await Bun.sleep(25);
+				await rest(25);
 				d1?.();
 				d1 = undefined;
 				createRoot((d) => {
@@ -2829,7 +2935,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 						s.workspace = structuredClone(ws);
 					});
 					flush();
-					await Bun.sleep(25);
+					await rest(25);
 					await openFile("/peer/a.ssl", { keep: true });
 					expect(gitStatus()?.files[0]?.staged).toBeNull();
 					const verBefore = gitVersion();
@@ -2837,7 +2943,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 					// 1. Peer stage notification updates gitStatus and bumps gitVersion (for gitMarks / Graph)
 					stagedNow = true;
 					push("gitChanged", { repoRoot: "/peer" });
-					await Bun.sleep(30);
+					await rest(30);
 					expect(gitStatus()?.files[0]?.staged).toBe("modified");
 					expect(gitVersion()).toBeGreaterThan(verBefore);
 
@@ -2845,7 +2951,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 					diskText = ":RETURN 99;\n";
 					const sizesBefore = sizesCalls;
 					push("gitChanged", { repoRoot: "/peer", diskChanged: true });
-					await Bun.sleep(40);
+					await rest(40);
 					expect(sizesCalls).toBeGreaterThan(sizesBefore);
 					expect(documents.get("/peer/a.ssl")?.model.getValue()).toBe(":RETURN 99;\n");
 				} finally {
@@ -2923,7 +3029,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 					language: "ssl",
 					onAccept: () => {},
 				});
-				await Bun.sleep(10);
+				await rest(10);
 
 				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
 				flush();
@@ -3164,7 +3270,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 						s.messages = [];
 					});
 					const staleInit = mounted.initRepoFor("/c38", false);
-					await Bun.sleep(10);
+					await rest(10);
 					expect(ps.initializing()).toBe(true);
 
 					// Reset workspace and start a brand-new init in the new workspace
@@ -3172,7 +3278,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 					flush();
 					expect(ps.initializing()).toBe(false);
 					const freshInit = mounted.initRepoFor("/c38", false);
-					await Bun.sleep(10);
+					await rest(10);
 					expect(ps.initializing()).toBe(true);
 
 					// Now resolve the STALE first init -> must NOT notify or clear freshInit's initializing() flag!
@@ -3196,7 +3302,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 						s.messages = [];
 					});
 					const staleStageAll = mounted.stageAll();
-					await Bun.sleep(10);
+					await rest(10);
 					await handleRemoteWorkspaceChange(structuredClone(wsA2), "reset");
 					flush();
 					setState((s) => {
@@ -3274,7 +3380,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 				});
 				try {
 					flush();
-					await Bun.sleep(25);
+					await rest(25);
 					expect(baseCalls).toEqual(["/repoA/tracked.ssl"]);
 					expect(applied.at(-1)?.length).toBeGreaterThan(0);
 
@@ -3292,7 +3398,7 @@ describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC
 					baseCalls.length = 0;
 					setActiveMarkPath("/newPlainC/plain.ssl");
 					flush();
-					await Bun.sleep(25);
+					await rest(25);
 					expect(baseCalls).toEqual([]);
 				} finally {
 					dispose();
@@ -3350,12 +3456,12 @@ describe("a change that is shown follows what git has of the file", () => {
 			// A part of it is staged elsewhere: the left side is what is staged.
 			Object.assign(at, { index: "a2\n", staged: "modified" });
 			await refreshGit();
-			await Bun.sleep(20);
+			await rest(20);
 			flush();
 			expect(reviewNow()).toMatchObject({ original: "a2\n", proposed: "b\n", compare: { left: "As it is staged" } });
 			Object.assign(at, { head: "b\n", index: "b\n", staged: null, unstaged: null });
 			await refreshGit();
-			await Bun.sleep(20);
+			await rest(20);
 			flush();
 			expect(reviewNow()).toMatchObject({ original: "b\n", proposed: "b\n", same: "Nothing differs any more: a.ssl is as the last commit has it." });
 		});
@@ -3404,35 +3510,35 @@ describe("a change that is shown follows what git has of the file", () => {
 				for (const told of shownDiff.told) told();
 				shownDiff.line = 3;
 				partStep()!.take();
-				await Bun.sleep(20);
+				await rest(20);
 				flush();
 				expect(calls).toHaveLength(1);
 				expect(calls[0]![1]).toMatchObject({ original: "a\nb\nc\n", changes: [{ from: 3, fromEnd: 4, to: 3, toEnd: 5 }] });
 				// The texts are new and the changes are still those of before: pressing again does nothing.
 				expect(reviewNow()!.original).toBe(at.disk);
 				partStep()!.take();
-				await Bun.sleep(20);
+				await rest(20);
 				expect(calls).toHaveLength(1);
 				shownDiff.changes = [];
 				for (const told of shownDiff.told) told();
-				await Bun.sleep(5);
+				await rest(5);
 				flush();
 				// The next comparison has its own changes again, and they are staged.
 				Object.assign(at, { index: "a\nb\nC\nD\n", unstaged: "modified" });
 				await refreshGit();
-				await Bun.sleep(20);
+				await rest(20);
 				flush();
 				// Still those of a text before: refused with a word.
 				shownDiff.changes = [line(3)];
 				shownDiff.line = 3;
 				partStep()!.take();
-				await Bun.sleep(20);
+				await rest(20);
 				expect(calls).toHaveLength(1);
 				shownDiff.changes = [line(1)];
 				shownDiff.line = 1;
 				for (const told of shownDiff.told) told();
 				partStep()!.take();
-				await Bun.sleep(20);
+				await rest(20);
 				expect(calls).toHaveLength(2);
 				expect(calls[1]![1]).toMatchObject({ original: "a\nb\nC\nD\n", changes: [{ from: 1, fromEnd: 2, to: 1, toEnd: 2 }] });
 			} finally {
@@ -3472,7 +3578,7 @@ describe("a change that is shown follows what git has of the file", () => {
 				setState((s) => void (s.cursor = { line, column: 1 }));
 				flush();
 				runCommand(id);
-				await Bun.sleep(30);
+				await rest(30);
 				flush();
 				return takeReveal("/follow/a.ssl")?.line;
 			};
@@ -3486,7 +3592,7 @@ describe("a change that is shown follows what git has of the file", () => {
 			for (const lands of [3, 3, 15, 20]) {
 				steps.push(await from(1, "next-change"));
 				there = lands;
-				await Bun.sleep(5);
+				await rest(5);
 			}
 			gone();
 			// Then somebody went to line 15.
@@ -3514,7 +3620,7 @@ describe("a change that is shown follows what git has of the file", () => {
 			flush();
 			failing = true;
 			await refreshGit();
-			await Bun.sleep(20);
+			await rest(20);
 			flush();
 			expect(reviewNow()).toMatchObject({ original: "a\n", proposed: "b\n" });
 			expect(reviewNow()!.same).toBeUndefined();
@@ -3726,7 +3832,7 @@ describe("tags, single commits and the graph", () => {
 				};
 				pick("origin/PLR-760");
 				runCommand("git-merge-branch");
-				await Bun.sleep(30);
+				await rest(30);
 				// What the branch one is on has not from its remote is a pull, and not among them.
 				expect(offered).toEqual(["labels (Labels)", "old", "sheets", "origin/labels (1 commit that labels here does not have)", "origin/PLR-760 (Confirm)"]);
 				expect(calls).toEqual([["refs/remotes/origin/PLR-760", "/tags"]]);
@@ -3740,7 +3846,7 @@ describe("tags, single commits and the graph", () => {
 					flush();
 					const panel = gitPanelStateForTest().mounted()!;
 					const brought = async () => {
-						await Bun.sleep(40);
+						await rest(40);
 						flush();
 						return panel.graph().brought;
 					};
@@ -3776,7 +3882,7 @@ describe("tags, single commits and the graph", () => {
 							GitPanel();
 						});
 						flush();
-						await Bun.sleep(40);
+						await rest(40);
 						flush();
 						const again = gitPanelStateForTest().mounted()!;
 						return [again.graph().brought[0], again.expandedCommit()];
@@ -3813,12 +3919,48 @@ describe("tags, single commits and the graph", () => {
 					for (const [follows, there] of [[undefined, ["main", "origin/pear"]], ["origin/pear", ["main"]]] as const) {
 						upstream = follows;
 						runCommand("git-merge-branch");
-						await Bun.sleep(30);
+						await rest(30);
 						expect(offered).toEqual([...there]);
 					}
 				} finally {
 					quickPickHandler = () => null;
 				}
+			},
+		);
+	});
+
+	test("[REQ-12] a repository that is read-only is not offered for what cannot be done in it", async () => {
+		const at = { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+		const repo = (name: string, readOnly = false) => ({ root: `/${name}`, name, readOnly, status: at });
+		let repos = [repo("tags"), repo("lib"), repo("old", true)];
+		const calls: any[][] = [];
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitRepos") return repos;
+				if (method === "gitRemote") return calls.push([method, ...args]), { ok: true, message: "Fetched." };
+				if (method === "gitRecentLog" || method === "gitTicketLog" || method === "files" || method === "unsavedKept" || method === "docs") return [];
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return null;
+			},
+			async () => {
+				resetViewTestState();
+				const offered: string[][] = [];
+				quickPickHandler = async (opts) => (offered.push(opts.items.map((item: any) => item.label)), null);
+				const fetchIn = async () => {
+					setState((s) => void (s.workspace = { id: "ws-old", root: "/tags", name: "two", folders: repos.map((r, i) => ({ path: r.root, name: r.name, primary: !i })) } as any));
+					flush();
+					await refreshGit();
+					runCommand("git-fetch");
+					for (let tries = 0; tries < 40; tries++) await Bun.sleep(1), flush();
+				};
+				await fetchIn();
+				expect(offered).toEqual([["tags", "lib"]]);
+				expect(calls).toHaveLength(0);
+				// With one left there is nothing to ask.
+				repos = [repo("tags"), repo("old", true)];
+				await fetchIn();
+				expect(offered).toHaveLength(1);
+				expect(calls.map((c) => c.includes("/tags"))).toEqual([true]);
 			},
 		);
 	});
@@ -3853,9 +3995,9 @@ describe("tags, single commits and the graph", () => {
 					});
 					flush();
 					runCommand("git-review-branch");
-					await Bun.sleep(60);
+					await rest(60);
 					flush();
-					await Bun.sleep(20);
+					await rest(20);
 					flush();
 					expect(titles).toEqual(["Select repository — Review Branch", "lib — Review a branch"]);
 					expect(gitPanelStateForTest().focusedRepo()).toBe("/lib");
@@ -3864,7 +4006,7 @@ describe("tags, single commits and the graph", () => {
 					flush();
 					const said = state.messages.length;
 					runCommand("git-stage-all");
-					await Bun.sleep(60);
+					await rest(60);
 					expect(snapshot(state).messages.slice(said).map((one) => one.text)).toEqual(["Everything that is changed is staged already."]);
 				} finally {
 					dispose();
@@ -3908,7 +4050,7 @@ describe("tags, single commits and the graph", () => {
 				let dispose = () => {};
 				const run = async (id: string) => {
 					runCommand(id);
-					await Bun.sleep(80);
+					await rest(80);
 					flush();
 					return calls.splice(0);
 				};
@@ -4023,7 +4165,7 @@ describe("tags, single commits and the graph", () => {
 					const panel = gitPanelStateForTest().mounted()!;
 					const settled = async (done: () => boolean) => {
 						for (let n = 0; n < 100 && !done(); n++) {
-							await Bun.sleep(5);
+							await rest(5);
 							flush();
 						}
 					};

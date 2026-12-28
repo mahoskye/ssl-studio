@@ -57,6 +57,7 @@ import { lineEnds } from "../shared/fileKind";
 import { isTablePath, tableTextToWrite } from "../shared/csv";
 import { isPlanPath } from "./plan/model";
 import { recheckPlans, trackPlan } from "./plan/check";
+import { trackColumns } from "./columnCheck";
 import { trackDoc, trackJson, trackToml, trackXml } from "./docCheck";
 import { recall, remember } from "./graph/canvas";
 import { packPlaces, packTabs, packViews, placesKey, tabsKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
@@ -221,7 +222,11 @@ export function notify(text: string, kind: Message["kind"] = "info", action?: Me
 		s.messages = [...s.messages.filter((m) => !again(m)).slice(-4), message];
 		s.notices = [...s.notices.filter((m) => m.text !== shown).slice(1 - MAX_NOTICES), message];
 	});
-	if (now || (kind === "error" && action)) return;
+	if (!now && !(kind === "error" && action)) leavesInTime(id);
+}
+
+/** Takes a notice off the screen once there was time to read it. */
+function leavesInTime(id: number) {
 	const leave = () => {
 		if (noticesSeenNow()) return tuckAway([id]);
 		setTimeout(leave, NOTICE_MS / 2);
@@ -269,9 +274,14 @@ export const clearNotices = () =>
 /** The notices that are no longer so: to be taken away. Reads the state, for the effect in the shell that does it. */
 export const outlived = (): number[] => [...new Set([...state.messages, ...state.notices].filter((m) => m.now && m.now() === null).map((m) => m.id))];
 
-/** A notice that files changed on disk, or are gone: so for as long as one of them is marked as that, and not as the other. */
-const notifyMarked = (as: "changed" | "gone", paths: readonly string[], text: string) =>
+/**
+ * A notice that files changed on disk, or are gone: so for as long as one of them is marked as that, and not as the other.
+ * That one changed is on its tab and over its text too, and a save asks, so it does not stay over the work.
+ */
+function notifyMarked(as: "changed" | "gone", paths: readonly string[], text: string) {
 	notify(text, "error", undefined, () => (paths.some((path) => state.conflicts[path] === (as === "gone" ? "gone" : true)) ? text : null));
+	if (as === "changed") leavesInTime(nextMessage - 1);
+}
 
 /** For a notice that the language server is not running: so until it runs. */
 export function notifyServerDown(text: string) {
@@ -342,6 +352,8 @@ export const focusRequest = (() => {
 export const focusEditor = () => focusRequest.fire("editor");
 /** Shows a group's scripts as text or as blocks. The keyboard goes along: what is pressed next is for what is seen. */
 export function setEditorMode(group: number, mode: "text" | "blocks") {
+	const path = snapshot(state).groups[group]?.active;
+	if (path) viewChosen(path, group);
 	setState((s) => {
 		const g = s.groups[group];
 		if (g) g.mode = mode;
@@ -513,8 +525,14 @@ export const snapshotUnsavedPaths = () => {
 	return Object.keys(dirty).filter((path) => dirty[path]);
 };
 
+/**
+ * The file the typed text belongs to (a view that names none is asked for every file, and is at the one in front), and
+ * whether somebody is at the box, typed in or not. Without that it is open while it has text.
+ */
+export type TypedFor = { of?: () => string | null | undefined; open?: () => boolean };
 /** The views that keep typed text outside the document, each by how it puts that text in, with how it says whether it has any (where it can). */
-const pendingEdits = new Map<() => void, (() => boolean) | undefined>();
+const pendingEdits = new Map<() => void, TypedFor & { typed?: () => boolean }>();
+const isFor = (each: TypedFor, path?: string) => path === undefined || (each.of?.() ?? path) === path;
 /** Whether the backend was last told that such a view may have text now. */
 let holdingTold = false;
 
@@ -528,7 +546,7 @@ let holdingTold = false;
  */
 function tellHolding() {
 	let holding = false;
-	for (const typed of pendingEdits.values()) {
+	for (const { typed } of pendingEdits.values()) {
 		try {
 			if (!typed || typed()) holding = true;
 		} catch {
@@ -546,7 +564,7 @@ function tellHolding() {
 let holdingAsked = false;
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
 	const askAgain = () => {
-		if (holdingAsked || ![...pendingEdits.values()].some(Boolean)) return;
+		if (holdingAsked || ![...pendingEdits.values()].some((each) => each.typed)) return;
 		holdingAsked = true;
 		setTimeout(() => {
 			holdingAsked = false;
@@ -558,11 +576,11 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 
 /**
  * A view that keeps what is being typed outside the document until it is committed (a table's open cell) says
- * here how to put it in, and with `typed`, where it can, whether it has any such text now. Returns how to take that
- * back, for when the view goes.
+ * here how to put it in, and with `typed`, where it can, whether it has any such text now, and what file it is for.
+ * Returns how to take that back, for when the view goes.
  */
-export function holdsPendingEdit(commit: () => void, typed?: () => boolean): () => void {
-	pendingEdits.set(commit, typed);
+export function holdsPendingEdit(commit: () => void, typed?: () => boolean, what: TypedFor = {}): () => void {
+	pendingEdits.set(commit, { ...what, typed });
 	tellHolding();
 	return () => {
 		pendingEdits.delete(commit);
@@ -573,11 +591,12 @@ export function holdsPendingEdit(commit: () => void, typed?: () => boolean): () 
 /**
  * Puts what is still being typed in such a view into its document. Before a save, a close of a tab, and the
  * question about unsaved changes: the document does not have the text until then, so a save wrote the file
- * without it, and a close found nothing unsaved, asked nothing, and dropped it.
+ * without it, and a close found nothing unsaved, asked nothing, and dropped it. With a `path`, only what is for that file.
  */
-export function commitPendingEdits() {
-	for (const commit of [...pendingEdits.keys()]) {
+export function commitPendingEdits(path?: string) {
+	for (const [commit, each] of [...pendingEdits]) {
 		try {
+			if (!isFor(each, path)) continue;
 			commit();
 		} catch (e) {
 			log(`what was being typed could not be put in the document: ${e instanceof Error ? e.message : String(e)}`);
@@ -585,6 +604,26 @@ export function commitPendingEdits() {
 	}
 	// What was typed is in its document now: a view that says so is no longer one the window waits for.
 	tellHolding();
+}
+
+/** For how long no box is to be open before somebody is taken to be done: of a table one cell is typed after another. */
+const BOX_LEFT = 1000;
+
+/** Whether somebody is at a box for this file: a line, a cell, a property, the words of a step. */
+export const boxOpen = (path: string) => [...pendingEdits.values()].some((each) => (each.of ? each.of() : untrack(activePath)) === path && (each.open ?? each.typed)?.());
+
+/**
+ * Waits until nobody is at a box for this file any more. Whoever changes an open file unasked, the disk, a merge or the
+ * agent, waits for this: a box that was shut under somebody's hands, wherever a word seemed to end, sent the rest of what
+ * they typed into a list, another cell or the code. Waits as long as `goesOn` says; false when somebody is still at one then.
+ */
+export async function boxLeft(path: string, goesOn: () => boolean = () => true): Promise<boolean> {
+	for (let last = -Infinity; ; await new Promise((done) => setTimeout(done, 100))) {
+		const now = performance.now();
+		if (boxOpen(path)) last = now;
+		if (now - last >= BOX_LEFT) return true;
+		if (!goesOn()) return now !== last;
+	}
 }
 
 /** What each group shows: its tab, and the view that tab is in. When it changes, the view that was there is taken away. */
@@ -1508,14 +1547,13 @@ export async function closeWorkspace(): Promise<boolean> {
 	}
 }
 
-/** Opens a new independent Electrobun window (or a new browser tab in browser host). */
+/**
+ * Opens another window of the app. In the browser there is none to open: a second tab has the same folder, and what is
+ * unsaved in the one is kept in the place of what is unsaved in the other (ADR 0072).
+ */
 export async function openNewWindow(target?: string): Promise<void> {
-	const opened = await guarded(() => backend.newWindow(target));
-	if (opened) return;
-	if (typeof window !== "undefined" && typeof window.open === "function") {
-		const win = window.open(window.location?.href ?? "", "_blank", "noopener");
-		if (!win) notify("Pop-up blocked — allow pop-ups or open this URL in a new browser tab.");
-	}
+	if (await guarded(() => backend.newWindow(target))) return;
+	if (!inApp) notify("In the browser SSL Studio has one window. The app opens more.");
 }
 
 /** Restarts the language server (re-resolving `lspPath`) and refreshes `state.info` so Settings and StatusBar stay current. */
@@ -2328,12 +2366,12 @@ export const isUntitled = (path: string | null | undefined): path is string => B
 export const displayName = (path: string) => (isUntitled(path) ? path.slice("untitled:".length) : baseName(path));
 
 /** Plan view mode by file type per group (Source | Text | Chart). Defaults to Chart. */
-export function planMode(_path: string, group?: number): PlanViewMode {
-	const g = group ?? state.activeGroup;
-	return resolvePlanMode(state.groups[g]?.planMode, state.planViewMode);
+export function planMode(path: string, group?: number): PlanViewMode {
+	return shownAsText(path, group) ? "source" : groupPlanMode(group ?? state.activeGroup);
 }
 
-export function setPlanMode(_path: string, mode: PlanViewMode, group?: number) {
+export function setPlanMode(path: string, mode: PlanViewMode, group?: number) {
+	viewChosen(path, group);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
 		// The view set here is the one that plans open in from then on. The other half of a split, which may never have been
@@ -2348,35 +2386,78 @@ export function setPlanMode(_path: string, mode: PlanViewMode, group?: number) {
 }
 
 /**
- * Files in conflict, as git last said. They open as text whatever the group shows others as: git's marks for the two
- * sides are lines, which a table took for rows and Live view for a quote. One the user turns to another view stays there.
+ * Files in conflict. They open as text whatever a half shows others as: git's marks for the two sides are lines, which a
+ * table took for rows and Live view for a quote. With each the halves in which the user turned it to another view: there
+ * it stays so.
  */
-const [conflicted, setConflicted] = createSignal<ReadonlyMap<string, "text" | "chosen">>(new Map());
-let inConflict: ReadonlySet<string> = new Set();
+const [conflicted, setConflicted] = createSignal<ReadonlyMap<string, ReadonlySet<number>>>(new Map());
+/** The files in conflict as git last said. One that is not saved yet leaves the list above later than this one. */
+let inConflict: readonly string[] = [];
+/** A file is to turn to its text once the box that is open in its view is left. */
+let turnsLater = false;
+/** Whether the open text of a file is not settled, or not saved: git goes by the file alone. */
+const unsettled = (path: string) => untrack(() => Boolean(state.dirty[path])) || hasConflictMarks(documents.get(path)?.model.getValue() ?? "");
+/**
+ * Says which files are in conflict now. One that no longer is has the view of its half again, where it was read as text,
+ * once nothing of it is unsaved: whoever types on after a save would type into a table.
+ */
 export function setConflictedPaths(paths: readonly string[]) {
-	// In conflict once more (the merge was given up, and made again): the view chosen the last time says nothing of this one.
-	const again = paths.filter((path) => !inConflict.has(path));
-	inConflict = new Set(paths);
-	if (again.some((path) => untrack(conflicted).get(path) === "chosen")) setConflicted((prev) => new Map([...prev, ...again.map((path) => [path, "text"] as const)]));
-	setConflicted((prev) => {
-		// One that is settled keeps its view while it is open: a save is no reason to turn the page under the hand.
-		const all = [...new Set([...paths, ...[...prev.keys()].filter((path) => docs.has(path))])];
-		return all.length === prev.size && all.every((path) => prev.has(path)) ? prev : new Map(all.map((path) => [path, prev.get(path) ?? "text"] as const));
-	});
+	inConflict = paths;
+	const before = untrack(conflicted);
+	const left = [...before.keys()].filter((path) => !paths.includes(path) && unsettled(path));
+	const turnsBetween = (from: ReadonlyMap<string, ReadonlySet<number>>, to: ReadonlyMap<string, ReadonlySet<number>>) =>
+		untrack(() => state.groups.flatMap(({ active: path }, group) => (path && asTextBy(from, path, group) !== asTextBy(to, path, group) && !ownViewIsText(path, group) ? [{ path, group }] : [])));
+	let now = new Map([...paths, ...left].map((path) => [path, before.get(path) ?? new Set<number>()] as const));
+	const entering = turnsBetween(before, now).filter(({ path }) => !before.has(path));
+	// The view would go with the box that somebody is typing in, and the rest of it into the text.
+	const waits = entering.find(({ path }) => boxOpen(path))?.path;
+	if (waits) {
+		now = new Map([...now].filter(([path]) => before.has(path) || !boxOpen(path)));
+		if (!turnsLater) {
+			turnsLater = true;
+			void boxLeft(waits).then(() => ((turnsLater = false), setConflictedPaths(inConflict)));
+		}
+	}
+	const turned = turnsBetween(before, now);
+	const root = workspaceKey(snapshot(state).workspace);
+	if (root) for (const { path, group, place } of placesShown()) if (before.has(path) && turned.some((each) => each.path === path && each.group === group)) placesOf(root).set(inHalf(path, group), place);
+	// The view goes out of sight with the keyboard in it, and what is typed next would go nowhere.
+	const typing = turned.some(({ group }) => group === untrack(() => state.activeGroup)) && Boolean(document.activeElement?.closest?.(".editor-sheet"));
+	setConflicted((prev) => (now.size === prev.size && [...now].every(([path, chosen]) => prev.get(path) === chosen) ? prev : now));
+	if (typing) queueMicrotask(focusEditor);
 }
-const shownAsText = (path: string) => conflicted().get(path) === "text";
-const viewChosen = (path: string) => {
-	if (untrack(conflicted).has(path)) setConflicted((prev) => new Map(prev).set(path, "chosen"));
+/** The files that are in conflict, or wait to be saved before they have their view back, each with whether it is unsaved. */
+export const conflictsUnsaved = () => [...conflicted().keys()].map((path) => `${path}\t${Boolean(state.dirty[path])}`).join("\n");
+const asTextBy = (map: ReadonlyMap<string, ReadonlySet<number>>, path: string, group: number) => map.has(path) && !map.get(path)!.has(group);
+/** Whether the group shows a file as its text without a conflict too. */
+const ownViewIsText = (path: string, group: number) => {
+	const kind = shownAs(path);
+	if (kind === "table") return groupTableText(group);
+	if (kind === "chart") return groupPlanMode(group) === "source";
+	return kind === "document" ? groupMarkdownMode(group) === "source" : !inBlocks(path, group);
 };
+const groupPlanMode = (group: number) => resolvePlanMode(state.groups[group]?.planMode, state.planViewMode);
+const inBlocks = (path: string, group: number) => state.groups[group]?.mode === "blocks" && documents.get(path)?.model.getLanguageId() === "ssl";
+const groupMarkdownMode = (group: number) => resolveMarkdownMode(state.groups[group]?.mdMode, state.mdViewMode, state.settings.livePreview);
+const groupTableText = (group: number) => resolveTableTextMode(state.groups[group]?.tableText, state.tableTextDefault);
+/** Whether a half shows a file as its text because it is in conflict, whatever it shows others as. */
+export const shownAsText = (path: string, group = state.activeGroup) => asTextBy(conflicted(), path, group);
+const viewChosen = (path: string, group = untrack(() => state.activeGroup)) => {
+	const chosen = untrack(conflicted).get(path);
+	if (chosen && !chosen.has(group)) setConflicted((prev) => new Map(prev).set(path, new Set([...chosen, group])));
+};
+
+/** Whether a half shows a script as blocks or as its text. */
+export function editorMode(path: string | null | undefined, group: number): "text" | "blocks" {
+	return path && shownAsText(path, group) ? "text" : (state.groups[group]?.mode ?? "text");
+}
 
 /** Obsidian-style Markdown mode by file type per group (Source | Live | Read). Allows Live + Read split side-by-side while keeping mode across documents. */
 export function markdownMode(path: string, group?: number): MarkdownViewMode {
-	if (shownAsText(path)) return "source";
-	const g = group ?? state.activeGroup;
-	return resolveMarkdownMode(state.groups[g]?.mdMode, state.mdViewMode, state.settings.livePreview);
+	return shownAsText(path, group) ? "source" : groupMarkdownMode(group ?? state.activeGroup);
 }
 export function setMarkdownMode(path: string, mode: MarkdownViewMode, group?: number) {
-	viewChosen(path);
+	viewChosen(path, group);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
 		// As with plans: Ctrl+E in one half of a split turned both.
@@ -2406,13 +2487,11 @@ export function syncLivePreviewMode(enabled: boolean) {
 
 /** Table/CSV view mode by file type per group (`true` = plain text, `false` = interactive table). */
 export function tableTextMode(path: string, group?: number): boolean {
-	if (shownAsText(path)) return true;
-	const g = group ?? state.activeGroup;
-	return resolveTableTextMode(state.groups[g]?.tableText, state.tableTextDefault);
+	return shownAsText(path, group) || groupTableText(group ?? state.activeGroup);
 }
 
 export function setTableTextMode(path: string, text: boolean, group?: number) {
-	viewChosen(path);
+	viewChosen(path, group);
 	setState((s) => {
 		const g = group ?? s.activeGroup;
 		for (const each of s.groups) each.tableText ??= resolveTableTextMode(undefined, s.tableTextDefault);
@@ -2574,7 +2653,7 @@ function disposeDoc(doc: Doc) {
 }
 
 /**
- * Attaches the non-SSL document validator matching `languageId` (or plan path) using a scoped model
+ * Attaches the IDE's own check matching `languageId` (or plan path) using a scoped model
  * proxy so switching language mode cleanly stops timers, listeners, and markers without disposing the model.
  */
 function attachValidator(model: monaco.editor.ITextModel, path: string, languageId: string): (() => void) | undefined {
@@ -2586,7 +2665,8 @@ function attachValidator(model: monaco.editor.ITextModel, path: string, language
 	const wantsJson = languageId === "json" && !wantsPlan && !isJsoncPath(path);
 	const wantsToml = languageId === "toml";
 	const wantsXml = languageId === "xml";
-	if (!wantsPlan && !wantsDoc && !wantsJson && !wantsToml && !wantsXml) return undefined;
+	const wantsColumns = languageId === "ssl" || languageId === "sql";
+	if (!wantsPlan && !wantsDoc && !wantsJson && !wantsToml && !wantsXml && !wantsColumns) return undefined;
 
 	let stopped = false;
 	let cleaning = false;
@@ -2631,6 +2711,7 @@ function attachValidator(model: monaco.editor.ITextModel, path: string, language
 	else if (wantsJson) raw = trackJson(scoped);
 	else if (wantsToml) raw = trackToml(scoped);
 	else if (wantsXml) raw = trackXml(scoped);
+	else if (wantsColumns) raw = trackColumns(scoped, path);
 	if (typeof raw === "function") returnedDispose = raw as () => void;
 	else if (raw && typeof (raw as monaco.IDisposable).dispose === "function") returnedDispose = () => (raw as monaco.IDisposable).dispose();
 	if (!cleanups.length && !returnedDispose) {
@@ -3114,9 +3195,10 @@ export async function openFile(path: string, options: { group?: number; reveal?:
 		const cur = snapshot(state);
 		if (cur.centerView !== "editors" || cur.groups[cur.activeGroup]?.active !== path) return;
 		revealSignal.fire(path);
-		// Opened to stay (a double click, Enter in a list of files): the keyboard goes to it, also when it was already
-		// showing for a look and the editor had no change of file to hear of.
-		if (options.keep && !wasLook && !options.quiet) focusEditor();
+		// Opened to be worked on (a double click, Enter in a list of files, a plan or a document just made): the keyboard
+		// goes to it, also when it was already showing for a look and the editor had no change of file to hear of. From
+		// the palette it went back to where it had been before: what was typed for a new chart went to the agent.
+		if (!options.preview && !wasLook && !options.quiet && !options.duringReview && !options.reveal?.preserveFocus) focusEditor();
 	});
 }
 
@@ -3821,9 +3903,10 @@ export function split() {
 
 /**
  * The file on disk is not the one these edits started from. Nothing is written
- * until the user has chosen; says whether to go on and write.
+ * until the user has chosen; says whether to go on and write. Without an edit
+ * there is nothing to choose between: the disk has the text ("theirs").
  */
-async function settleConflict(doc: Doc, unasked?: (why: string, asks?: boolean) => void): Promise<boolean> {
+async function settleConflict(doc: Doc, unasked?: (why: string, asks?: boolean) => void): Promise<boolean | "theirs"> {
 	let disk;
 	try {
 		disk = await backend.read(doc.path);
@@ -3835,6 +3918,7 @@ async function settleConflict(doc: Doc, unasked?: (why: string, asks?: boolean) 
 	// Bytes where there was text have no text to compare: they are a change, whatever the empty text of them equals.
 	const turnedBytes = Boolean(disk.binary) && !doc.binary;
 	if (!turnedBytes && (disk.text === doc.savedText || disk.text === doc.model.getValue())) return true;
+	if (!snapshot(state).dirty[doc.path]) return "theirs";
 	// Where nothing can be asked (see `saveAllUnasked`) the file on disk stays as it is, and that is the answer.
 	if (unasked) return unasked("it changed on disk after it was opened, and which of the two to keep cannot be asked here", true), false;
 	const name = baseName(doc.path);
@@ -4099,7 +4183,9 @@ export async function save(
 		return false;
 	}
 	let asItWas = doc.model.getAlternativeVersionId();
-	if (!(await settleConflict(doc, options.unasked))) return false;
+	const goes = await settleConflict(doc, options.unasked);
+	if (goes === "theirs") return void fileChangedOnDisk(path, { deferTree: true }), true;
+	if (!goes) return false;
 	if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
 	if (isPathReadOnly(path, snapshot(state).workspace)) {
 		const folder = readOnlyFolderForPath(path, snapshot(state).workspace) ?? folderForPath(path, snapshot(state).workspace);
@@ -4527,6 +4613,9 @@ export async function changingOnDisk<T>(path: string, change: () => Promise<T>):
 /** How long a file must be away before it is said to be gone, in milliseconds. */
 const GONE_AFTER = 400;
 
+/** Files that changed on the disk while somebody was at a box for them. */
+const readLater = new Set<string>();
+
 /**
  * A file was changed on disk by something other than a save here: the tree, the language server and an open copy follow.
  * With each new version of the tree the documents are read through for their links, so many files in a row are one: the
@@ -4644,13 +4733,18 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 		}
 		return;
 	}
-	if (cur.dirty[path]) {
-		const known = cur.conflicts[path] === true;
+	if (cur.dirty[path] || isUnsaved(path)) {
+		const known = snapshot(state).conflicts[path] === true;
 		setState((s) => {
 			s.conflicts[path] = true;
 		});
 		if (!known) notifyMarked("changed", [path], `${baseName(path)} changed on disk while you have unsaved edits. Saving will ask which to keep.`);
-	} else if (!cur.dirty[path] && cur.workspace && isInsideWorkspace(path, cur.workspace)) {
+	} else if (boxOpen(path)) {
+		// Looked at once more when the box is left. What was typed in it is an unsaved change by then, like any other.
+		if (readLater.has(path)) return;
+		readLater.add(path);
+		void boxLeft(path).then(() => (readLater.delete(path), fileChangedOnDisk(path, { deferTree: true })));
+	} else if (cur.workspace && isInsideWorkspace(path, cur.workspace)) {
 		applyFileToDoc(path, doc, file);
 		log(`reloaded ${path} after an external change`);
 	}

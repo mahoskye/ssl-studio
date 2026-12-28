@@ -699,7 +699,9 @@ export function Palette() {
 				disabled={Boolean(props.readOnly)}
 				onFocus={() => {
 					reverted = false;
+					field.at(true);
 				}}
+				onBlur={() => field.at(false)}
 				onKeyDown={(e) => {
 					if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
 						e.preventDefault();
@@ -757,7 +759,9 @@ export function Palette() {
 				disabled={Boolean(props.readOnly)}
 				onFocus={() => {
 					reverted = false;
+					field.at(true);
 				}}
+				onBlur={() => field.at(false)}
 				onKeyDown={(e) => {
 					if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
 						e.preventDefault();
@@ -1607,6 +1611,7 @@ export function Palette() {
 															{(node) => {
 																const displayKind = () => (node().kind === "call" ? "step" : node().kind);
 																const heading = () => `Selected ${displayKind()}`;
+																const several = () => plan.selectedCount?.() ?? 0;
 																const iconName = (): IconName =>
 																	displayKind() === "decision"
 																		? "git-branch"
@@ -1707,6 +1712,11 @@ export function Palette() {
 																			<div class="plan-step-head">
 																				<Icon name={iconName()} class={`plan-sel-icon ${displayKind()}`} />
 																				<span class="plan-prop-title">{heading()}</span>
+																				<Show when={several() > 1}>
+																					<span class="hint" title="The fields here are those of this one. Delete, the arrow keys with Shift and “Set stage group…” go for all that are selected.">
+																						one of {several()}
+																					</span>
+																				</Show>
 																				<span class="spacer" />
 																				<IconButton label={`Close ${heading().toLowerCase()}`} title="Back to plan details (Esc)" icon="close" onClick={() => plan.clearSelection()} />
 																			</div>

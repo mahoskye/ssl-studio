@@ -170,6 +170,8 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-27 | Column names | `m` and `M` are two columns, each with its own badge rule. |
 | 2026-12-27 | Uneven rows | Named by their numbers, gone to, and what stands after the last column is shown. |
 | 2026-12-27 | Table in a split | A jump goes to the half that is worked in, not to the first one that shows the table. |
+| 2026-12-27 | An empty file | A pasted table becomes the file, or its columns are named; one undo takes it back (`REQ-07`). |
+| 2026-12-27 | Blanks in a cell | Several keep their width; at the ends of a value each is a dot (`REQ-03`). |
 
 ---
 

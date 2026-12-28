@@ -52,7 +52,7 @@ import { Notices } from "./Notices";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
 import { activeDoc, activePath, dismiss, displayName, effectiveSettingsForPath, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, outlived, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
-import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, paletteOpensHere, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, togglePanel } from "./panels/registry";
+import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, paletteOpensHere, paletteWaits, panelTurnedAway, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
 import { Welcome } from "./Welcome";
 import { ACTIVITY, BOTTOM_MIN, canFitBothPanels, CENTER_MIN, crowdedSides, dragBottomPanel, EDITOR_MIN_HEIGHT, fitPanels, formatWindowTitle, horizontalChrome, LEFT_MIN, READ_MIN, RIGHT_MIN } from "./layout";
@@ -349,6 +349,7 @@ export function App() {
 		() => paletteAvailKey(),
 		([root, ready, inPlan, side, narrow, , avail, resetTick], prev) => {
 			if (root !== prev?.[0] || resetTick !== prev?.[7]) loadPlanPaletteMemory(root);
+			if (inPlan && !prev?.[2] && untrack(() => paletteWaits(state.settings.layout[side], state[side === "left" ? "leftView" : "rightView"]))) return;
 			const res = untrack(() => {
 				if (!root || !ready || state.info?.selftest) return null;
 				// If Palette is legitimately available outside a plan chart (Markdown, SSL, Call Graph)
@@ -428,6 +429,7 @@ export function App() {
 			);
 			if (!canRecord) return;
 			const nowActive = open && view === "palette";
+			if (!nowActive && !panelTurnedAway("palette", prev, [open, view])) return;
 			const prevSnap = prev && prev[1] !== "palette" ? { open: prev[0], view: prev[1] } : undefined;
 			recordPlanPaletteActive(nowActive, nowActive ? prevSnap : null);
 		},

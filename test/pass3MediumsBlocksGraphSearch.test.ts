@@ -367,17 +367,17 @@ describe("Blocks — a change that cannot be made says why (finding 3)", () => {
 	test("BlocksView is wired to it (source only: the view needs a DOM and Monaco to run)", () => {
 		const src = readSrc("src/view/blocks/BlocksView.tsx");
 		// An inline edit checks the tree before it closes the editor, and says why when it stays open.
-		const edit = between(src, "const commitEdit = (n: Node, text: string) => {", "const drop = (e: DragEvent, line: number) => {");
-		expect(edit.indexOf("if (!isTreeFresh(model) || !within(n)) {")).toBeGreaterThan(0);
-		expect(edit.indexOf("if (!isTreeFresh(model) || !within(n)) {")).toBeLessThan(edit.indexOf("\n\t\tsetEditing(null);"));
-		expect(edit).toContain('notify(staleNotice(staleReason(state.lsp.state, session.answering), "edit"))');
-		const condition = between(src, "const commitCondition = (n: Node, value: string) => {", "const commitEdit = (n: Node, text: string) => {");
-		expect(condition.indexOf("if (!isTreeFresh(model))")).toBeLessThan(condition.indexOf("\n\t\tsetEditing(null);"));
-		expect(condition).toContain('notify(staleNotice(staleReason(state.lsp.state, session.answering), "edit"))');
+		const edit = between(src, "const commitEdit = (n: Node, text: string, leaving = false) => {", "const drop = (e: DragEvent, line: number) => {");
+		expect(edit.indexOf("if (!placeKnown(model) || !within(n)) {")).toBeGreaterThan(0);
+		expect(edit.indexOf("if (!placeKnown(model) || !within(n)) {")).toBeLessThan(edit.indexOf("\n\t\tshutBox();"));
+		expect(edit).toContain('keepOpen(staleNotice(staleReason(state.lsp.state, session.answering), "edit"))');
+		const condition = between(src, "const commitCondition = (n: Node, value: string, leaving = false) => {", "const commitEdit = (n: Node, text: string, leaving = false) => {");
+		expect(condition.indexOf("if (!placeKnown(model))")).toBeLessThan(condition.indexOf("\n\t\tshutBox();"));
+		expect(condition).toContain('keepOpen(staleNotice(staleReason(state.lsp.state, session.answering), "edit"))');
 		// An edit kept open is not closed by opening another, and Escape drops it from anywhere in the view.
 		expect(src).toContain('if (open && open !== key) return notify("Another edit is still open here. Confirm it, or press Escape to drop it, first.");');
 		expect(src).not.toContain("onDblClick={() => setEditing(p.node.key)}");
-		expect(src).toContain('if (editing() && e.key === "Escape") return e.preventDefault(), e.stopPropagation(), void setEditing(null);');
+		expect(src).toContain('if (editing() && e.key === "Escape") return e.preventDefault(), e.stopPropagation(), shutBox();');
 		// Move, wrap, delete and drop go through the check that says why.
 		expect(src).toContain('if (open) notify(staleNotice(staleReason(state.lsp.state, session.answering), "change"));');
 		for (const [from, to] of [
@@ -394,16 +394,16 @@ describe("Blocks — a change that cannot be made says why (finding 3)", () => {
 		const src = readSrc("src/view/blocks/BlocksView.tsx");
 		const move = between(src, "const move = async (n: Node, direction: -1 | 1) => {", "const wrap = async (n: Node) => {");
 		expect(move).toContain("cardMove(parent, n, direction)");
-		expect(move).toContain("swapLines(model.getLinesContent(), step.a, step.b)");
+		expect(move).toContain("swapLines(model.getLinesContent(), way.a, way.b)");
 		// The cursor is put on the moved block after the replace and its range format, before the tree is read again.
-		const [format, select, reread] = [move.indexOf("await formatLines(swapped.start, swapped.end, raw);"), move.indexOf("select({ start: line, end: line + height });"), move.indexOf("editedHere();")];
+		const [format, select, reread] = [move.indexOf("await formatLines(own.start, own.end, raw);"), move.indexOf("select(there);"), move.indexOf("editedHere();")];
 		expect(format).toBeGreaterThan(0);
 		expect(select).toBeGreaterThan(format);
 		expect(reread).toBeGreaterThan(select);
-		expect(move).toContain("const line = step.line + (direction > 0 ? model.getLineCount() - linesBefore : 0);");
+		expect(move).toContain("const there = { start: way.line, end: way.line + height };");
 		const wrap = between(src, "const wrap = async (n: Node) => {", "const remove = async (n: Node) => {");
 		expect(wrap).toContain("cardOf(parent, n)");
-		expect(wrap).toContain("replaceLines(card.start, card.end, `/* region ${name};\\n${body}\\n/* endregion;`, false);");
+		expect(wrap).toContain("replaceLines(card.start, card.end, `${depth}/* region ${name};\\n${body}\\n${depth}/* endregion;`, false);");
 		const remove = between(src, "const remove = async (n: Node) => {", "const opened = (");
 		expect(remove).toContain('n.kind === "procedure" && parent ? cardOf(parent, n)');
 		expect(remove).toContain("replaceLines(card.start, card.end, null, false);");

@@ -85,7 +85,7 @@ describe("what git says of the files", () => {
 	});
 
 	test("what is ignored, and lines of a kind not known here, are passed over", () => {
-		expect(parseStatus(said("# stash 3", "! build/out.txt", "x something new", "")).files).toEqual([]);
+		expect(parseStatus(said("# stash 3", "! build/out.txt", "x something new", ""))).toMatchObject({ files: [], stashes: 3 });
 		expect(parseStatus("").files).toEqual([]);
 	});
 
