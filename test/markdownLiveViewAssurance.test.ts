@@ -2157,7 +2157,7 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 		} finally {
 			page.activeElement = had;
 		}
-		expect(readSrc("src/view/editor/MarkdownLiveEditor.tsx")).toMatch(/if \(isReadOnlyFile\(\) && props\.mode !== "read" && state\.activeGroup === props\.group && state\.centerView === "editors" && typedInVain\(e, hostEl\)\) \{[\s\S]{0,200}is marked read-only\. Unlock the folder to edit this document\./);
+		expect(readSrc("src/view/editor/MarkdownLiveEditor.tsx")).toContain('if (isRead() && state.activeGroup === props.group && state.centerView === "editors" && typedInVain(e, hostEl)) sayWhyNotWritten(props.path);');
 	});
 
 	test("[REQ-01] a document that is only read has the keyboard once it is opened, clicked, locked or gone back to, without a frame around it", () => {

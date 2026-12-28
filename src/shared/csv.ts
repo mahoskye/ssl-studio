@@ -902,10 +902,15 @@ const TOLD_OF_IT = /\b(?:by|of|after|before|since|last|first|next|previous|old|n
 function csvKeyIsTriple(table: Table): boolean {
 	const pairs = csvDuplicateKeys(table, 0, 1);
 	const count = (entries: readonly { rows: number[] }[]) => entries.reduce((sum, { rows }) => sum + rows.length, 0);
-	if (table.header.length < 4 || !pairs.length || namesByItself(table) || count(csvDuplicateKeys(table, 0)) * 2 < table.rows.length) return false;
+	if (table.header.length < 4 || !pairs.length || namesByItself(table)) return false;
 	const called = (table.header[2]?.text ?? "").replace(/\([^)]*\)/g, " ").replace(/(\p{Ll})(?=\p{Lu})/gu, "$1 ").replace(/[^\p{L}]+/gu, " ").trim();
-	if (TOLD_OF_IT.test(called) || HOLDS_FOR.test(called)) return !TOLD_OF_IT.test(called);
 	const third = (row: number) => (table.rows[row]?.[2]?.text ?? "").trim();
+	const says = !TOLD_OF_IT.test(called) && HOLDS_FOR.test(called);
+	// Five settings, one of them once for all and once for a district: too few to tell a section by how often it comes, but
+	// the column says what it is, and the two rows stand there as the general one and the special one.
+	if (says && pairs.some(({ rows }) => rows.some((row) => !third(row)) && rows.some(third))) return true;
+	if (count(csvDuplicateKeys(table, 0)) * 2 < table.rows.length) return false;
+	if (TOLD_OF_IT.test(called) || says) return says;
 	const special = table.rows.flatMap((_, row) => (third(row) ? [third(row)] : []));
 	const beside = pairs.filter(({ rows }) => rows.some((row) => !third(row))).flatMap(({ rows }) => rows.map(third).filter(Boolean));
 	return !special.some((said) => /\s/.test(said)) && beside.length * 2 >= special.length && new Set(beside).size > 1;

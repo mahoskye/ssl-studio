@@ -175,6 +175,8 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-27 | Tab while typing | It chooses the next cell, and typing replaces what that holds, as in Excel (`REQ-04`). |
 | 2026-12-27 | Setting of an area | A third column called Area, Site or the like is part of the key; a remark is not (`REQ-14`). |
 | 2026-12-27 | Old tickets | One older than the oldest in the project, or a word without a number, is not (`REQ-14`). |
+| 2026-12-28 | Opened table | The first cell is chosen, so a paste or an arrow has a place (`REQ-04`). |
+| 2026-12-28 | Short settings list | One value for a district beside the general one is no duplicate (`REQ-14`). |
 
 ---
 

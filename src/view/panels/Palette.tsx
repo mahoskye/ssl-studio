@@ -1977,6 +1977,7 @@ export function Palette() {
 																							onOpenUnit={(unit) => plan.openCodeUnit(unit)}
 																							onOpenRef={(ref) => plan.openReference(ref)}
 																							onOpenScript={(script, line) => plan.openScript(script, line)}
+																							onLinkCode={plan.readOnly() ? undefined : () => plan.linkCode(node().id)}
 																						/>
 																					</>
 																				)}

@@ -246,6 +246,8 @@ describe("Round 5B: csvFormat case deduplication and manifest/schema statuses", 
 		expect(csvKeyColumns(parseCsv("Section,Name,Area,SetTo\nDIP,JUMP,,1\nDIP,JUMP,OST,2\nDIP,JUMP,VAN,3\nDIP,WARN,,1\nDIP,WARN,OST,2\nDIP,WARN,VAN,3\n"))).toBe(3);
 		// Beside many settings that have one row each too, where the first two would nearly do.
 		expect(csvKeyColumns(read(...rows, ..."ABCDEFGHIJKLMNOPQRSTUVWX".split("").map((n) => `Z,${n},,1,W-4`)))).toBe(3);
+		// In a short list too: one setting of five has a value of its own for a district.
+		expect(csvKeyColumns(parseCsv("Part,Name,District,SetTo,Unit,Ticket\nDAY,MAX_GAP_H,,3,h,SN-1\nDAY,MAX_GAP_H,NOR,5,h,SN-2\nLOGGER,STEP,,10,min,SN-1\nMONTH,LEAST,,25,days,SN-1\nWARN,RAIN,,40,mm,SN-1\n"))).toBe(3);
 		// The same area twice is a slip, and is said with all three.
 		const slip = read(...rows.slice(0, 4), "DIP,JUMP,OST,1.6,W-9", ...rows.slice(4));
 		expect([csvKeyColumns(slip), csvDuplicateKeys(slip, 0, 2)]).toEqual([3, [{ key: "DIP, JUMP, OST", rows: [3, 4] }]]);

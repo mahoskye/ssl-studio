@@ -3,6 +3,7 @@
 // the drift report, and knowing what a changed chart needs rebuilt. Once built the code is
 // the source of truth (ADR 0005): differences are reported, never repaired. Pure, and
 // nothing here reads SSL (ADR 0003): procedures and calls are the server's.
+import { isNamed } from "../../shared/callPath";
 import { hashText, planHashMatches, testsHash, type SpecUnit } from "./assist";
 import { lastPart, requiredCalls, scriptOf, type BuildRun, type BuildUnit } from "./build";
 import { planTestsOf, type Finding, type Plan, type PlanNode, type PlanTestCase } from "./model";
@@ -207,17 +208,19 @@ export type NodeCodeDetails = {
 export function nodeCodeDetails(plan: Plan, node: PlanNode): NodeCodeDetails {
 	const units = unitsOfNode(plan, node.id);
 	const scripts = [...new Set(units.map((u) => u.script).filter(Boolean))];
-	const unitNames = new Set(units.map((u) => lastPart(u.name).toLowerCase()));
+	/** Whether a call means one of the step's own procedures: the same name, and no other script is named with it. */
+	const own = (name: string) => {
+		const script = name.includes(".") ? name.slice(0, name.lastIndexOf(".")) : "";
+		return units.some((u) => lastPart(u.name).toLowerCase() === lastPart(name).toLowerCase() && (!script || !u.script || isNamed(u.script, script)));
+	};
 	const rawRef = typeof node.ref === "string" ? node.ref.trim() : "";
-	const primaryRef = rawRef && !unitNames.has(lastPart(rawRef).toLowerCase()) ? rawRef : null;
+	const primaryRef = rawRef && !own(rawRef) ? rawRef : null;
 	const calls: string[] = [];
-	const seen = new Set<string>();
 	const addCall = (target: string) => {
 		const trimmed = target.trim();
-		if (!trimmed) return;
-		const key = lastPart(trimmed).toLowerCase();
-		if (seen.has(key) || unitNames.has(key)) return;
-		seen.add(key);
+		const low = `.${trimmed.toLowerCase()}`;
+		// Two scripts may each have an `Of`: one name is the other only where it is the end of it.
+		if (!trimmed || own(trimmed) || calls.some((call) => low.endsWith(`.${call.toLowerCase()}`) || `.${call.toLowerCase()}`.endsWith(low))) return;
 		calls.push(trimmed);
 	};
 	if (primaryRef) addCall(primaryRef);

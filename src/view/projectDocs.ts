@@ -47,6 +47,7 @@ import {
 	type ReleaseBundleTicket,
 	type TestRunPhase,
 	type TestRunSummary,
+	titledOnce,
 } from "../shared/docExport";
 import { languageFor } from "../shared/languages";
 import { changedSince, mergedTicket, signOf, signsOf, withComments, type TicketMerge, type TicketSigns } from "../shared/ticketMerge";
@@ -153,7 +154,7 @@ import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
 import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, READ_ONLY_HERE, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
-import { sayCallsLeft } from "./renames";
+import { sayCallsLeft, sayClassLeft } from "./renames";
 
 const today = () => localDay();
 const root = () => state.workspace?.root ?? "";
@@ -2287,6 +2288,7 @@ export async function followRename(from: string, to: string, beforeDocs?: DocFil
 	await followCodeCommentLinks(allPairs, codeHits);
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	await sayCallsLeft(allPairs);
+	await sayClassLeft(allPairs);
 }
 
 /**
@@ -5568,11 +5570,13 @@ export async function exportDocAs(
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
 	const stillSame = () => (!startRoot ? workspaceResetEpoch() === startEpoch : sameWorkspace(startRoot, startWsKey, startEpoch));
-	const text = await current(path);
+	const whole = await current(path);
 	if (!stillSame()) return;
-	if (text === null) return notify("Could not read the document.", "error");
+	if (whole === null) return notify("Could not read the document.", "error");
+	// The page that is printed or saved has its title at the top. What is copied goes into another page, and stays as it is.
+	const copied = format === "html-copy" || format === "jira-copy";
+	const { title, text } = copied ? { title: "", text: whole } : titledOnce(whole, baseName(path).replace(/\.(md|markdown)$/i, ""));
 	const fm = frontMatter(text);
-	const title = one(fm.values.title) || baseName(path).replace(/\.(md|markdown)$/i, "");
 	const stem = baseName(path).replace(/\.(md|markdown)$/i, "");
 	const subtitle = state.project?.name ? `${state.project.name} · Exported ${today()}` : `Exported ${today()}`;
 	const meta = extractExportMeta(text);

@@ -378,6 +378,9 @@ describe("Wave 1.5 — Plan docs, targets, refs, and lightweight drift validatio
 			"plan-unknown-ticket",
 		]);
 		expect(findings.find((f) => f.code === "plan-missing-doc")?.node).toBe("n2");
+		// A ticket from before the first that is kept here is not missing; one among them is.
+		const unknown = (key: string) => checkPlanDocs({ ...plan, ticket: key }, { tickets: [{ ticket: "DEMO-101" }, { ticket: "DEMO-104" }] }).some((f) => f.code === "plan-unknown-ticket");
+		expect(["DEMO-99", "demo-7", "DEMO-101", "DEMO-102", "DEMO-105", "OTHER-1"].map(unknown)).toEqual([false, false, false, true, true, true]);
 		expect(findings.find((f) => f.code === "plan-missing-doc")?.message).toContain("missing-q.md");
 		expect(findings.find((f) => f.code === "plan-missing-target")?.field).toBe("targets");
 		expect(findings.find((f) => f.code === "plan-missing-target")?.message).toContain("MissingTarget.ssl");

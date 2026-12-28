@@ -546,6 +546,50 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		}
 	}, 30_000);
 
+	test("[REQ-12][ERR-06] a locked folder is moved on to what others have made and to another place, and nothing of one's own is written", async () => {
+		const theirs = initRepo("lock-theirs");
+		const put = (text: string, subject: string) => (writeFileSync(join(theirs.root, "Lib.ssl"), text), theirs.runGit("add", "-A"), theirs.runGit("commit", "-q", "-m", subject));
+		put("one\n", "LIB-1: first");
+		theirs.runGit("tag", "v1");
+		const ours = initRepo("lock-ours");
+		ours.runGit("remote", "add", "origin", theirs.root);
+		ours.runGit("fetch", "-q", "origin");
+		ours.runGit("checkout", "-q", "-B", "main", "--track", "origin/main");
+		put("two\n", "LIB-2: second");
+		const here = () => readFileSync(join(ours.root, "Lib.ssl"), "utf8");
+		const backend = createBackend(makeHost(), [ours.root]);
+		await backend.ready;
+		await backend.api.setWorkspaceFolderOptions(ours.root, { readOnly: true });
+		try {
+			// Asking what there is changes no file.
+			expect((await backend.api.gitRemote("fetch", {}, ours.root)).ok).toBe(true);
+			expect((await backend.api.gitStatus(ours.root))!.behind).toBe(1);
+			// Without a word for it the folder stays as it is, and with it a push still goes nowhere.
+			expect((await backend.api.gitRemote("pull", {}, ours.root)).message).toMatch(/read-only/i);
+			expect((await backend.api.gitRemote("push", { locked: true }, ours.root)).message).toMatch(/read-only/i);
+			expect(here()).toBe("one\n");
+			expect((await backend.api.gitRemote("pull", { locked: true }, ours.root)).ok).toBe(true);
+			expect(here()).toBe("two\n");
+			expect((await backend.api.gitCheckoutAt("refs/tags/v1", ours.root)).message).toMatch(/read-only/i);
+			expect((await backend.api.gitCheckoutAt("refs/tags/v1", ours.root, true)).ok).toBe(true);
+			expect(here()).toBe("one\n");
+			expect((await backend.api.gitCheckout("main", ours.root, undefined, true)).ok).toBe(true);
+			expect(here()).toBe("two\n");
+			// A commit of one's own from before it was locked: the two are not merged there, and it says what to do.
+			ours.runGit("commit", "-q", "--allow-empty", "-m", "OUR-1: ours");
+			put("three\n", "LIB-3: third");
+			const apart = await backend.api.gitRemote("pull", { locked: true }, ours.root);
+			expect(apart.ok).toBe(false);
+			expect(apart.message).toContain("unlock the folder first");
+			expect([here(), ours.runGit("log", "--format=%s", "-1").trim()]).toEqual(["two\n", "OUR-1: ours"]);
+			// The lock is as it was.
+			await expect(backend.api.gitCommit("no", ours.root)).rejects.toThrow(/read-only/i);
+			await expect(backend.api.write(join(ours.root, "Lib.ssl"), "mine\n")).rejects.toThrow(/read-only/i);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
 	test.skipIf(!hasGit)("[REQ-08][REQ-09][REQ-10][REQ-20][CTR-09][ERR-05][ERR-06] branches, blame (valid/past-EOF/untracked), read-only Git APIs, binary refusal & read-only RPC lock", async () => {
 		const { root, runGit } = initRepo("apis-and-ro");
 		const f = join(root, "calc.ssl");

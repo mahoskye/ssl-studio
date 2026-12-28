@@ -4,7 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { flush } from "solid-js";
 import { begunNames, callsLeft } from "../src/shared/callPath";
 import { replaceIn, SEARCH_LIMIT, searchPattern } from "../src/shared/searchPattern";
-import { connectTestRpc, disconnectTestRpc, first, openChanged, resetAll, setState, state, typeInto } from "./viewWithFakeServer";
+import { connectTestRpc, disconnectTestRpc, documents, files, first, openChanged, resetAll, session, setState, state, textOf, typeInto, until } from "./viewWithFakeServer";
 
 const { followRename } = await import("../src/view/projectDocs");
 
@@ -124,6 +124,39 @@ describe("after a rename in the Explorer", () => {
 		found();
 		await followRename("/ws/src/Invoices/PriceCalc.ssl", "/ws/src/Pricing/PriceRule.ssl", []);
 		expect(said().filter((text) => text.includes("still written"))).toHaveLength(1);
+	});
+
+	test("a class whose file got another name is named after it when that is asked for, and only where it had the file's name", async () => {
+		const text = "/* PillowSheet reads a sheet;\n:CLASS PillowSheet;\n:DECLARE sPillowSheet;\n";
+		const tree = session.scratchTree;
+		// What the server says of such a text; of one without the statement it names none.
+		session.scratchTree = async (read) => {
+			const line = read.split("\n").findIndex((one) => one.startsWith(":CLASS"));
+			return line < 0 ? [{ kind: "statement", keyword: "RETURN" }] : [{ kind: "banner" }, { kind: "statement", keyword: "CLASS", range: { start: { line, character: 0 }, end: { line, character: read.split("\n")[line]!.length } } }];
+		};
+		try {
+			const renamed = async (now: string, to = "/ws/src/Snow.Pillows/SnowSheet.ssl") => {
+				resetAll();
+				setState((s) => void ((s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] }), (s.project = { code: "src" } as any), (s.notices = []), (s.messages = [])));
+				flush();
+				files.disk.set(to, { text: now, mtime: 1 });
+				found();
+				await followRename("/ws/src/Snow.Pillows/PillowSheet.ssl", to, []);
+				return said();
+			};
+			expect(await renamed(text)).toEqual(["The class in SnowSheet.ssl is still named “PillowSheet”."]);
+			expect(state.notices[0]!.action?.label).toBe("Rename it too");
+			state.notices[0]!.action!.run();
+			await until(() => documents.has("/ws/src/Snow.Pillows/SnowSheet.ssl") && textOf("/ws/src/Snow.Pillows/SnowSheet.ssl") !== text);
+			// The statement alone: the words beside it are somebody's.
+			expect(textOf("/ws/src/Snow.Pillows/SnowSheet.ssl")).toBe(text.replace(":CLASS PillowSheet", ":CLASS SnowSheet"));
+			// Another name than its file's was chosen, it is no class, or only the folder changed.
+			expect(await renamed(text.replace(":CLASS PillowSheet", ":CLASS Sheet"))).toEqual([]);
+			expect(await renamed("/* PillowSheet;\n:RETURN 1;\n")).toEqual([]);
+			expect(await renamed(text, "/ws/src/Snow/PillowSheet.ssl")).toEqual([]);
+		} finally {
+			session.scratchTree = tree;
+		}
 	});
 
 	test("nothing is said where nothing has the old name, nor of a document", async () => {

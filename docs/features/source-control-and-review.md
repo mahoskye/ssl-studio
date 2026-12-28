@@ -288,6 +288,9 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | On no branch | Called a branch | Source control and the status bar say “On no branch”, with “Create branch…” (`REQ-34`). |
 | `2026-12-27` | Unstage all | Under the pointer | It is a command as well, and is about the repository with staged files (`REQ-04`). |
 | `2026-12-27` | Latest stash | In a list of steps | “Git: Pop Latest Stash” brings it back at once, from the repository that has one (`REQ-09`). |
+| `2026-12-28` | Locked folder | No fetch, no pull | Fetch works; pull and switch ask first, and only move it on (`REQ-12`, ADR 0117). |
+| `2026-12-28` | Several repositories | First, or in front | The one chosen in the panel stands first, and what is said begins with its name (`REQ-12`). |
+| `2026-12-28` | Stage and commit? | Names some files | The question also names the changed files that stay out (`REQ-08`). |
 
 ## 6. Verification & Traceability
 

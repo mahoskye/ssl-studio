@@ -3,10 +3,12 @@
 // no model. Replies use marker lines rather than fences, since a spec holds
 // fences of its own, and parsing is lenient, because models close markers the
 // wrong way (docs/spikes/planning-mode.md).
+import { isNamed } from "../../shared/callPath";
 import { room, type ContextBudget } from "../../shared/contextBudget";
 import { scanFencedBlocks } from "../../shared/markdownFences";
 import { baseName, isAllowedContextPath, relativeTo } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
+import { fromBefore } from "../../shared/registryTickets";
 import { tablesSaid } from "../../shared/schemaIndex";
 import { codeMatchesRef } from "../../shared/workContext";
 import type { Drift, Reading } from "./built";
@@ -760,32 +762,22 @@ export function refMatchesWorkspace(
 	const parts = raw.split(".").filter(Boolean);
 	if (!parts.length) return false;
 	const last = parts.at(-1)!.toLowerCase();
-	const qualifiers = parts.slice(0, -1).map((p) => p.toLowerCase());
-	const qualPath = qualifiers.join("/");
+	const script = parts.slice(0, -1).join(".");
 
 	// 1. Match workspace symbols (verifying script/category qualifiers when qualified).
 	for (const sym of symbols) {
 		const symRel = relOf(sym.path);
 		if (symRel.startsWith(".ssl-studio/") || symRel.includes("/.ssl-studio/")) continue;
 		if (sym.name.toLowerCase() !== last) continue;
-		if (qualifiers.length === 0) return true;
-		const symNoExt = stripCodeExt(symRel);
-		if (symNoExt === qualPath || symNoExt.endsWith(`/${qualPath}`)) return true;
-		if (sym.containerName) {
-			const container = sym.containerName.trim().replace(/\\/g, "/").replace(/\./g, "/").toLowerCase();
-			if (container === qualPath || container.endsWith(`/${qualPath}`)) return true;
-		}
+		if (!script || isNamed(symRel, script)) return true;
+		if (sym.containerName && `.${sym.containerName.trim().replace(/[\\/]/g, ".")}`.toLowerCase().endsWith(`.${script.toLowerCase()}`)) return true;
 	}
 
 	// 2. Match script or data source files (e.g. `DueDates.Holidays` -> `src/DueDates/Holidays.ds` or `Orders.GetOpen.ds`).
-	const dottedPath = parts.map((p) => p.toLowerCase()).join("/");
-	const rawLower = raw.toLowerCase();
 	for (const f of codeFiles) {
 		const fRel = relOf(f);
 		if (fRel.startsWith(".ssl-studio/") || fRel.includes("/.ssl-studio/")) continue;
-		const fNoExt = stripCodeExt(fRel);
-		if (fNoExt === dottedPath || fNoExt.endsWith(`/${dottedPath}`)) return true;
-		if (fNoExt === rawLower || fNoExt.endsWith(`/${rawLower}`)) return true;
+		if (isNamed(fRel, raw)) return true;
 	}
 
 	return false;
@@ -816,7 +808,8 @@ export function checkPlanDocs(plan: Plan, options: PlanDocCheckOptions): Finding
 	const out: Finding[] = [];
 	const ticket = typeof plan.ticket === "string" ? plan.ticket.trim() : "";
 	const tickets = (options.tickets ?? []).filter((t) => Boolean(t.ticket?.trim()));
-	if (ticket && tickets.length > 0 && !tickets.some((t) => t.ticket!.trim().toLowerCase() === ticket.toLowerCase())) {
+	// One from before those that are kept here was not mislaid: the project began to keep them later.
+	if (ticket && tickets.length > 0 && !tickets.some((t) => t.ticket!.trim().toLowerCase() === ticket.toLowerCase()) && !fromBefore(ticket, tickets.map((t) => t.ticket!))) {
 		out.push({
 			severity: "warning",
 			code: "plan-unknown-ticket",
@@ -1808,7 +1801,7 @@ export function findMatchingPlanNodeLine(
 		if (tail !== procLower && trimmed.toLowerCase() !== procLower) return false;
 		const parts = trimmed.split(".").filter(Boolean);
 		if (parts.length <= 1) return true;
-		const scriptPart = parts.slice(0, -1).join("/");
+		const scriptPart = parts.slice(0, -1).join(".");
 		return codeMatchesRef(scriptPath, scriptPart, root, displayPath) || parts.slice(0, -1).some((p) => p.toLowerCase() === scriptStem);
 	};
 

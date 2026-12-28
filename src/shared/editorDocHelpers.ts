@@ -187,7 +187,7 @@ export function droppedFileNote(rel: string, lang: "ssl" | "sql", insideComment:
 /** Something dragged: a row of the Explorer, a row of the Docs panel, an editor tab, or files from outside the app. */
 export type DragSource = "explorer-row" | "docs-row" | "tab" | "os-files";
 /** Somewhere it is let go: a folder of the Explorer, the text of a code editor or of a Markdown editor, a row of tabs. */
-export type DropTarget = "explorer-folder" | "code-editor" | "markdown-editor" | "tab-strip";
+export type DropTarget = "chart" | "explorer-folder" | "code-editor" | "markdown-editor" | "tab-strip";
 /** What the drop does: `move` moves the thing itself; `copy` leaves it where it is (a reference to it is written, or it is brought in). */
 export type DragEffect = "copy" | "move";
 
@@ -215,6 +215,8 @@ export const DRAG_PAIRS: readonly (readonly [from: DragSource, onto: DropTarget,
 	// A note of the file, or a link to it, is written into the text. The file stays where it is.
 	["explorer-row", "code-editor", "copy"],
 	["explorer-row", "markdown-editor", "copy"],
+	// A step that calls the script is put into the flow chart.
+	["explorer-row", "chart", "copy"],
 	["docs-row", "code-editor", "copy"],
 	["docs-row", "markdown-editor", "copy"],
 	// The tab goes to another place in its row, or to another group's row.

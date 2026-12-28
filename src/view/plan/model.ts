@@ -396,9 +396,10 @@ export function addBranch(plan: Plan, id: string, kind: NodeKind = "step", text?
 	};
 }
 
-export function addCall(plan: Plan, ref: string, after?: string): Edit {
-	if (after && nodeOf(plan, after)) return addAfter(plan, after, "call", ref, ref);
-	const node = make(plan, "call", ref, undefined, ref);
+/** A step that calls `ref`. `text` is what stands on it, the name itself where it is left out. */
+export function addCall(plan: Plan, ref: string, after?: string, text = ref): Edit {
+	if (after && nodeOf(plan, after)) return addAfter(plan, after, "call", text, ref);
+	const node = make(plan, "call", text, undefined, ref);
 	return { plan: { ...plan, nodes: [...plan.nodes, node] }, select: node.id };
 }
 

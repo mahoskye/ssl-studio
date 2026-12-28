@@ -1167,6 +1167,24 @@ describe("The code editor's everyday editing: completion ranges, format on save,
 			}
 			expect(told).toEqual([]);
 
+			// The server gives no name to change on a class's own: its file is what it is called by, and that is asked for.
+			const scratchTree = shared.scratchTree;
+			const onClassRename = shared.onClassRename;
+			const asked: string[] = [];
+			shared.onClassRename = (path) => void asked.push(path);
+			shared.scratchTree = async () => [{ kind: "banner" }, { kind: "statement", keyword: "CLASS", range: { start: { line: 1, character: 0 }, end: { line: 1, character: 19 } } }];
+			answer = () => null;
+			const sheet = makeFakeModel("/* A sheet;\n:CLASS PillowSheet;\n:DECLARE sName;", "file:///ws/PillowSheet.ssl");
+			expect((await provider.resolveRenameLocation(sheet, { lineNumber: 2, column: 10 })).rejectReason).toContain("by the name of its file");
+			expect(asked).toEqual([sheet.uri.fsPath]);
+			// Anywhere else there is nothing to rename, as before, and nothing is asked for.
+			expect((await provider.resolveRenameLocation(sheet, { lineNumber: 3, column: 10 })).rejectReason).toBe("Nothing to rename here.");
+			shared.scratchTree = async () => [{ kind: "statement", keyword: "DECLARE", range: { start: { line: 1, character: 0 }, end: { line: 1, character: 19 } } }];
+			expect((await provider.resolveRenameLocation(sheet, { lineNumber: 2, column: 10 })).rejectReason).toBe("Nothing to rename here.");
+			expect(asked).toHaveLength(1);
+			sheet.dispose();
+			Object.assign(shared, { scratchTree, onClassRename });
+
 			// A model that is no document of the user's has nothing to rename, and that is said too.
 			const preview = makeFakeModel("x := 1;", "inmemory://model/7");
 			expect((await provider.provideRenameEdits(preview, at, "y")).rejectReason).toBe("Nothing to rename here.");

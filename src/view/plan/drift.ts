@@ -7,6 +7,7 @@ import { monaco } from "../editor/monaco";
 import { flatRegions } from "../editor/regions";
 import { session } from "../lsp/session";
 import { canonical, documents, notify, onWorkspaceFullReset, openFile, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
+import { isNamed } from "../../shared/callPath";
 import { baseName, hasControlChars, hasDotGitSegment, isInside, relativeTo, resolvePath } from "../../shared/paths";
 import { manualPlanDrift, planTargetsOf, stageRegionDrift } from "./assist";
 import { lastPart, procedureBodySpan, scriptEntrySpan } from "./build";
@@ -333,7 +334,7 @@ export async function resolveReference(ref: string): Promise<ResolvedRef | null>
 	if (!parts.length) return null;
 	const shortName = parts.at(-1)!;
 	const qualifiers = parts.slice(0, -1).map((p) => p.toLowerCase());
-	const qualPath = qualifiers.join("/");
+	const qualified = parts.slice(0, -1).join(".");
 	const symbols = await withTimeout(session.workspaceSymbols(shortName).catch(() => []), 4000, []);
 	if (!isWsCurrent(root, wsKey, epoch, resetEpoch)) return null;
 	const matches = symbols
@@ -341,13 +342,8 @@ export async function resolveReference(ref: string): Promise<ResolvedRef | null>
 		.map((s) => {
 			const rel = relativeTo(root, monaco.Uri.parse(s.location.uri).fsPath).replace(/\\/g, "/");
 			const lower = rel.toLowerCase();
-			const noExt = lower.replace(/\.(ssl|srvscr|ds)$/i, "");
-			const container = (s.containerName ?? "").trim().replace(/\\/g, "/").replace(/\./g, "/").toLowerCase();
-			const exactQual =
-				qualifiers.length === 0 ||
-				noExt === qualPath ||
-				noExt.endsWith(`/${qualPath}`) ||
-				(Boolean(container) && (container === qualPath || container.endsWith(`/${qualPath}`)));
+			const container = (s.containerName ?? "").trim().replace(/[\\/]/g, ".").toLowerCase();
+			const exactQual = !qualified || isNamed(rel, qualified) || (Boolean(container) && `.${container}`.endsWith(`.${qualified.toLowerCase()}`));
 			const isProc = s.kind === 6 || s.kind === 12 ? 10 : 0;
 			const qualScore = qualifiers.reduce((acc, q) => acc + (lower.includes(q) ? 5 : 0), 0);
 			return { s, rel, exactQual, score: isProc + qualScore };
@@ -366,22 +362,12 @@ export async function resolveReference(ref: string): Promise<ResolvedRef | null>
 	// Dotted script, data source, or qualified procedure path (e.g. DueDates.Holidays, DueDates.SaveDueDates, DueDates.DueRules.RuleFor).
 	const files = await backend.files().catch(() => [] as string[]);
 	if (!isWsCurrent(root, wsKey, epoch, resetEpoch)) return null;
-	const candidates = [parts.join("/"), stripped, ...(parts.length >= 3 ? [parts.slice(0, -1).join("/")] : [])];
-	for (const base of candidates) {
-		const lowerBase = base.replace(/\\/g, "/").toLowerCase();
+	for (const name of [parts.join("."), ...(parts.length >= 3 ? [qualified] : [])]) {
 		const targetFile = files.find((f) => {
 			if (isHiddenWorkspaceMeta(f)) return false;
 			const rel = relativeTo(root, f).replace(/\\/g, "/").toLowerCase();
 			if (isHiddenWorkspaceMeta(rel)) return false;
-			const norm = f.replace(/\\/g, "/").toLowerCase();
-			return (
-				norm.endsWith(`/${lowerBase}.ssl`) ||
-				norm === `${lowerBase}.ssl` ||
-				norm.endsWith(`/${lowerBase}.srvscr`) ||
-				norm === `${lowerBase}.srvscr` ||
-				norm.endsWith(`/${lowerBase}.ds`) ||
-				norm === `${lowerBase}.ds`
-			);
+			return /\.(ssl|srvscr|ds)$/i.test(f) && isNamed(f, name);
 		});
 		if (targetFile) {
 			return { name: shortName, script: relativeTo(root, targetFile).replace(/\\/g, "/"), line: 1, endLine: 40 };

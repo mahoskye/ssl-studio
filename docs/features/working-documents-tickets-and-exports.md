@@ -246,6 +246,10 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-27` | Due “26-12-21” | 2021-12-26 | Left as it is written: it may be a day in 2026 or in 2021. |
 | `2026-12-27` | Paragraphs in a list | Words ran together | Each paragraph of a point is one, and in a cell a line of its own. |
 | `2026-12-27` | Ticket opened again | New criteria lost | A second list of criteria comes into the checklist, unticked; a withdrawn one does not (`REQ-09`). |
+| `2026-12-28` | Older tickets | A note for each | Keys below all that are kept here are one line in Health (`REQ-09`). |
+| `2026-12-28` | Finished ticket | New words unsaid | Where the export asks for something else, the import says so by name (`REQ-09`). |
+| `2026-12-28` | Exported page | Two titles | The heading that a document opens with is the page's title; the file's name is not added (`REQ-20`). |
+| `2026-12-28` | Turnover, a dot | Script not here | Calls into a category with a dot in its name are found (`REQ-20`). |
 
 ## 6. Verification & Traceability
 

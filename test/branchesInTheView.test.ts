@@ -52,14 +52,14 @@ describe("branches", () => {
 		dialogs.quickPick = ({ items }) => (offered.push(...items.map((item) => item.label)), items.find((item) => item.label === "origin/feature/b")!.value);
 		await gitSwitchBranchForRepo("/ws");
 		expect(offered).toContain("feature/a");
-		expect(called("gitCheckout")).toEqual([["feature/b", "/ws", "origin"]]);
+		expect(called("gitCheckout")).toEqual([["feature/b", "/ws", "origin", false]]);
 	});
 
 	test("In a repository without a commit the branch of the same name on the remote can be gone to", async () => {
 		branches = { current: "main", branches: [], remote: [{ remote: "origin", name: "main", lastSubject: "A-1 First" }], further: [] } as any;
 		dialogs.quickPick = ({ items }) => items.find((item) => item.label === "origin/main")!.value;
 		await gitSwitchBranchForRepo("/ws");
-		expect(called("gitCheckout")).toEqual([["main", "/ws", "origin"]]);
+		expect(called("gitCheckout")).toEqual([["main", "/ws", "origin", false]]);
 	});
 
 	test("[REQ-34] a tag is checked out from the list of branches, and commits that are on no branch are asked about before", async () => {
@@ -77,11 +77,11 @@ describe("branches", () => {
 		const named = (label: string) => (items: any[]) => items.find((item) => item.label === label)!.value;
 		picks.push(named("Switch to a tag or commit…"), named("v2.4.0"));
 		await gitSwitchBranchForRepo("/ws");
-		expect(called("gitCheckoutAt")).toEqual([["refs/tags/v2.4.0", "/ws"]]);
+		expect(called("gitCheckoutAt")).toEqual([["refs/tags/v2.4.0", "/ws", false]]);
 		// A commit is found by as much of its id as somebody has, and the one that the folder is at is not offered.
 		picks.push((items) => (expect(items.some((item) => item.label === "Now")).toBe(false), items.find((item) => item.keywords?.includes("3292043970"))!.value));
 		await gitCheckoutAtForRepo("/ws");
-		expect(called("gitCheckoutAt")[1]).toEqual(["3292043970".padEnd(40, "0"), "/ws"]);
+		expect(called("gitCheckoutAt")[1]).toEqual(["3292043970".padEnd(40, "0"), "/ws", false]);
 
 		// Two commits are on no branch: to stay, to make a branch for them, or to leave them.
 		branches = { ...branches, current: "bbbbbbb", alone: 2 };

@@ -1,6 +1,6 @@
 # ADR 0056: Multi-root workspaces, read-only folders, and primary root
 
-**Status:** Accepted  
+**Status:** Accepted; what it says on Git pull and checkout in a read-only folder is superseded by [ADR 0117](0117-a-locked-folder-takes-in-what-others-have-made.md)  
 **Date:** 2026-12-01  
 **Decided by:** the user (extending [ADR 0002](0002-text-is-the-source-of-truth.md), [ADR 0003](0003-the-language-server-owns-ssl.md), [ADR 0009](0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0032](0032-design-precedents-and-interaction-standards.md), [ADR 0052](0052-workspace-sqlite-storage-and-local-history.md), and [ADR 0053](0053-settings-editor-and-agent-customizations.md)).
 

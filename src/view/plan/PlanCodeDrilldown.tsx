@@ -24,6 +24,8 @@ export function samePreviewTarget(a: PreviewTarget | null | undefined, b: Previe
 	return a.name === b.name && a.script === b.script && a.hintScript === b.hintScript && a.label === b.label;
 }
 
+const textOfRef = (node: PlanNode) => (typeof node.ref === "string" ? node.ref.trim() : "");
+
 export const sigOf = (u: Pick<BuiltUnit, "name" | "parameters">) =>
 	`${u.name}(${(Array.isArray(u.parameters) ? u.parameters.filter((p): p is string => typeof p === "string") : []).join(", ")})`;
 
@@ -36,6 +38,8 @@ export function NodeImplementation(props: {
 	onOpenUnit: (unit: BuiltUnit) => void;
 	onOpenRef: (ref: string) => void;
 	onOpenScript: (script: string, line?: number) => void;
+	/** Picks the code behind the step; left out where the chart cannot be changed. */
+	onLinkCode?: () => void;
 }) {
 	const details = createMemo(() => nodeCodeDetails(props.plan, props.node));
 
@@ -165,7 +169,7 @@ export function NodeImplementation(props: {
 						when={details().units.length > 0}
 						fallback={
 							<Show when={!details().primaryRef}>
-								<p class="plan-impl-empty">No code is linked to this step yet. Use the Assistant tab to generate a plan doc and build.</p>
+								<p class="plan-impl-empty">No code is linked to this step yet. Link what is there, or have it built from the Assistant tab.</p>
 							</Show>
 						}
 					>
@@ -242,6 +246,12 @@ export function NodeImplementation(props: {
 								</For>
 							</div>
 						</div>
+					</Show>
+
+					<Show when={props.onLinkCode}>
+						<button type="button" class="link plan-impl-link" onClick={() => props.onLinkCode?.()}>
+							{textOfRef(props.node) ? "Link to other code…" : "Link to code…"}
+						</button>
 					</Show>
 
 					<Show when={activeTarget()} keyed>

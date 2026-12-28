@@ -47,6 +47,10 @@ export type QuickPickQueueOptions<T = string> = {
 	items: QuickPickItemData<T>[];
 	empty?: string;
 	searchable?: boolean;
+	/** More that fits what is typed, where `items` is not all there is. */
+	find?: (text: string) => Promise<QuickPickItemData<T>[]>;
+	/** What is typed as a row of its own, below the others, where it may be taken as it is. */
+	typed?: (text: string) => QuickPickItemData<T> | null;
 };
 
 export type QuickPickRequest<T = any> = {
@@ -56,6 +60,8 @@ export type QuickPickRequest<T = any> = {
 	items: QuickPickItemData<T>[];
 	empty: string;
 	searchable: boolean;
+	find?: (text: string) => Promise<QuickPickItemData<T>[]>;
+	typed?: (text: string) => QuickPickItemData<T> | null;
 	resolve: (value: T | null) => void;
 };
 
@@ -252,6 +258,8 @@ export class DialogQueue {
 				items: options.items,
 				empty: options.empty ?? "No matching items.",
 				searchable: options.searchable ?? true,
+				...(options.find ? { find: options.find } : {}),
+				...(options.typed ? { typed: options.typed } : {}),
 				resolve,
 			}),
 		);

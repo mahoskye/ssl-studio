@@ -1,16 +1,23 @@
 // What goes on with the agent while its panel is not on the screen (ADR 0088). Called once, from the window.
 import { createEffect, createSignal, onSettled, snapshot } from "solid-js";
 import { sameLines } from "../../shared/stageParts";
-import { backend } from "../backend";
+import { backend, fileExists } from "../backend";
 import { gitRepos, repoForPath } from "../git";
 import { isShown } from "../panels/registry";
-import { canonical, state, workspaceKey } from "../state";
+import { canonical, documents, state, workspaceKey } from "../state";
 import { changes, followStoredChanges, keepChanges, restoreChanges, stillHas, textOf } from "./editorTools";
 import { agent } from "./store";
 
 /** An answer has come while the panel was covered or closed. The panel's button says so until the panel is shown. */
 const [answerUnseen, setAnswerUnseen] = createSignal(false);
 export { answerUnseen };
+
+/**
+ * The files the agent made that are not there: thrown away by hand, or put aside with a stash. They stay in the list that is
+ * kept (ADR 0088), for a stash brings them back, and are not shown nor read for as long.
+ */
+const [goneNow, setGoneNow] = createSignal<ReadonlySet<string>>(new Set());
+export const isGone = (path: string) => goneNow().has(canonical(path));
 
 /** What git had of a file when the agent's change in it was first looked at, by path. Null for one that is new. */
 const firstInGit = new Map<string, { branch: string; text: string | null; out?: true }>();
@@ -31,8 +38,15 @@ async function keepWhatIsInGit(unstaged: ReadonlySet<string>) {
 	restoreChanges();
 	const listed = new Set(snapshot(changes).list.map((change) => canonical(change.path)));
 	for (const path of firstInGit.keys()) if (!listed.has(path)) firstInGit.delete(path);
+	const absent = new Set<string>();
+	for (const change of snapshot(changes).list) {
+		if (change.before === null && !documents.has(canonical(change.path)) && !(await fileExists(change.path))) absent.add(canonical(change.path));
+	}
+	if (workspaceKey(snapshot(state).workspace) !== workspace) return;
+	if ([...absent].join("\0") !== [...goneNow()].join("\0")) setGoneNow(absent);
 	for (const change of snapshot(changes).list) {
 		const path = canonical(change.path);
+		if (absent.has(path)) continue;
 		const open = unstaged.has(path) || snapshot(state).dirty[path];
 		const first = firstInGit.get(path);
 		if (open && first) continue;

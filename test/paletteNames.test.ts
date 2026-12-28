@@ -198,6 +198,12 @@ test("the names the commands had before are still found, each before all others"
 	expect(before.filter(([name, id]) => found(name)[0] !== id).map(([name, id]) => `${name}: ${found(name)[0]}, not ${id}`)).toEqual([]);
 });
 
+test("a document is saved as a Word file by the words that somebody else's program has for it", () => {
+	for (const typed of ["export to word", "Save as Word", "export as word"]) expect([typed, found(typed)[0]]).toEqual([typed, "export-docx"]);
+	// Its words are not in the way of those for saving.
+	expect(found("save as")[0]).toBe("save-as");
+});
+
 test("what was used last is still first where the name was not typed out", () => {
 	expect(found("git: st")[0]).toBe("git-stage-all");
 	for (const last of ["git-stash", "git-stage-selected"]) {

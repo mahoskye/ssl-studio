@@ -2205,7 +2205,11 @@ export class Git {
 			const from = upstream.replace(/^refs\/(remotes|heads)\//, "");
 			const waiting = await this.missing("HEAD", upstream);
 			if (!waiting) return { ok: true, message: `Nothing to pull: ${from} has nothing new.`, idle: true };
-			const ran = await this.run(["pull", "--no-edit", ...(options.merge ? ["--no-rebase"] : []), ".", upstream], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
+			if (options.locked) {
+				const own = await this.missing(upstream, "HEAD");
+				if (own) return { ok: false, message: `${from} has ${commits(waiting)} you don't have, and this folder has ${commits(own)} it doesn't have. To bring the two together, unlock the folder first.` };
+			}
+			const ran = await this.run(["pull", "--no-edit", ...(options.locked ? ["--ff-only"] : options.merge ? ["--no-rebase"] : []), ".", upstream], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
 			if (ran.code === 0) return { ok: true, message: `Pulled ${commits(waiting)} from ${from}.`, said: text(ran.out).trim() };
 			const said = `${text(ran.out)}\n${ran.err}`.trim();
 			if (/^CONFLICT /m.test(said)) {

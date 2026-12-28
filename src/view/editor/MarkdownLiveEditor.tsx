@@ -48,8 +48,10 @@ import { searchFor } from "../panels/Search";
 import { docs } from "../project";
 import { exportDocAs, recordDocApproval } from "../projectDocs";
 import {
+	activePath,
 	canonical,
 	documents,
+	focusEditor,
 	folderForPath,
 	isInsideWorkspace,
 	isPathReadOnly,
@@ -151,6 +153,20 @@ export const wouldWrite = (e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" 
 export function typedInVain(e: KeyboardEvent, host: HTMLElement | undefined): boolean {
 	const has = document.activeElement;
 	return !e.defaultPrevented && wouldWrite(e) && Boolean(has && host?.contains(has) && !has.closest("input, textarea, select, .cm-panel"));
+}
+/** Why nothing was written: the folder is locked, or the document stands open to be read, which it does for the next one too. */
+export function sayWhyNotWritten(path: string) {
+	if (isPathReadOnly(path)) {
+		const folder = readOnlyFolderForPath(path) ?? folderForPath(path);
+		return notify(`“${folder?.name ?? baseName(path)}” is marked read-only. Unlock the folder to edit this document.`);
+	}
+	const write = async () => {
+		await openFile(path);
+		if (activePath() !== path) return;
+		setMarkdownMode(path, state.settings.livePreview === false ? "source" : "live");
+		queueMicrotask(focusEditor);
+	};
+	notify(`${baseName(path)} is shown for reading, so nothing was written.`, "info", { label: "Write in it", run: () => void write() });
 }
 
 function safeDecodeFragment(raw: string): string {
@@ -1961,10 +1977,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		const onKeyDownGlobal = (e: KeyboardEvent) => {
 			if (e.isComposing || e.keyCode === 229) return;
 			if (modalOpen()) return;
-			if (isReadOnlyFile() && props.mode !== "read" && state.activeGroup === props.group && state.centerView === "editors" && typedInVain(e, hostEl)) {
-				const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
-				notify(`“${folder?.name ?? baseName(props.path)}” is marked read-only. Unlock the folder to edit this document.`);
-			}
+			if (isRead() && state.activeGroup === props.group && state.centerView === "editors" && typedInVain(e, hostEl)) sayWhyNotWritten(props.path);
 			if (e.key === "Escape" && selBubble()) {
 				setSelBubble(null);
 			}

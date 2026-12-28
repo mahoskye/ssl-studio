@@ -647,9 +647,10 @@ export interface BackendApi {
 	gitBranches(repoRoot?: string): Promise<GitBranchesResult | null>;
 	/** Switches to an existing local Git branch. */
 	/** `remote`: the branch is only on that remote. It is made here too, and follows it. */
-	gitCheckout(branch: string, repoRoot?: string, remote?: string): Promise<GitActionResult>;
+	/** `locked`: the folder is marked read-only, and it was said that it may be switched (ADR 0117). */
+	gitCheckout(branch: string, repoRoot?: string, remote?: string, locked?: boolean): Promise<GitActionResult>;
 	/** Checks out a tag, a commit or where a branch stands (`refs/…`, or a commit's id), on no branch. */
-	gitCheckoutAt(place: string, repoRoot?: string): Promise<GitActionResult>;
+	gitCheckoutAt(place: string, repoRoot?: string, locked?: boolean): Promise<GitActionResult>;
 	/** Pushes, pops, applies (optionally by validated `stash@{n}` ref in `message`), or lists local Git stash entries. */
 	gitStash(action: GitStashAction, message?: string, repoRoot?: string, options?: GitStashOptions): Promise<GitStashResult>;
 	/** Makes a branch where the folder stands, or at a tag, a branch or a commit, and switches to it. */

@@ -262,6 +262,8 @@ export class LspSession {
 	ensureModel: (uri: string) => Promise<monaco.editor.ITextModel | null> = async () => null;
 	/** Told of a rename once its edits are in. */
 	onRenamed: (rename: Renamed) => void = () => {};
+	/** A new name is asked for a class: it is called by the name of its file, so that is what is renamed. */
+	onClassRename: (path: string) => void = () => {};
 	/** Optional sink for LSP lifecycle & `window/logMessage` entries routed to the Output panel. */
 	onLog: (line: string, level?: "info" | "warn" | "error") => void = () => {};
 	/** Optional batched sink for multi-line LSP messages so bursts commit in a single store update. */
@@ -775,6 +777,12 @@ export class LspSession {
 		} finally {
 			if (this.epoch === myEpoch && this.readyFlag) this.client.notify("textDocument/didClose", { textDocument: { uri } });
 		}
+	}
+
+	/** Where the statement stands that makes a script a class and names it. Null for any other script. */
+	async classStatement(text: string): Promise<{ start: { line: number; character: number }; end: { line: number; character: number } } | null> {
+		const nodes = await this.scratchTree(text);
+		return nodes.find((node) => node.kind === "statement" && String(node.keyword).toUpperCase() === "CLASS")?.range ?? null;
 	}
 
 	/** Standard LSP document symbols for text not in any editor, without waiting for diagnostics. */
@@ -1789,6 +1797,15 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 				result = await session.request("textDocument/prepareRename", { ...doc(model), position: toPosition(position) });
 			} catch (err: any) {
 				return { range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column), text: "", rejectReason: String(err?.message ?? "Nothing to rename here.") };
+			}
+			if (!result && model.uri.scheme === "file" && !model.isDisposed()) {
+				const named = await session.classStatement(model.getValue()).catch(() => null);
+				const { line, character } = toPosition(position);
+				const behind = (from: { line: number; character: number }) => line > from.line || (line === from.line && character >= from.character);
+				if (named && !model.isDisposed() && session.currentEpoch === startEpoch && behind(named.start) && !behind(named.end)) {
+					session.onClassRename(model.uri.fsPath);
+					return { range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column), text: "", rejectReason: "A class is called by the name of its file: that is what is renamed." };
+				}
 			}
 			if (!result || model.isDisposed() || session.currentEpoch !== startEpoch) {
 				return { range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column), text: "", rejectReason: "Nothing to rename here." };

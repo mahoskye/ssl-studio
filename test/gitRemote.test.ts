@@ -307,6 +307,10 @@ describe("in words", () => {
 		// The button has one way: with both due the branch has both, and otherwise it need not say what the button does.
 		const beside = (more: object) => branchBeside({ branch: "main", files: [], ...status, ...more } as any);
 		expect([beside({ ahead: 2 }), beside({ behind: 1 }), beside({ ahead: 2, behind: 1 }), beside({})]).toEqual(["main", "main", "main ↑2 ↓1", "main"]);
+		// A locked folder has no button for what is not pushed, so the branch goes on saying it.
+		expect([{}, { ahead: 2 }, { behind: 1 }, { ahead: 2, behind: 1 }, { upstream: undefined, remotes: 1 }].map((more) => remoteDue({ ...status, ...more }, true))).toEqual(["", "", "pull", "pull", ""]);
+		const locked = (more: object) => branchBeside({ branch: "main", files: [], ...status, ...more } as any, true);
+		expect([locked({ ahead: 2 }), locked({ behind: 1 }), locked({ ahead: 2, behind: 1 })]).toEqual(["main ↑2", "main", "main ↑2 ↓1"]);
 		expect(remoteDue({ ...status, upstream: undefined, remotes: 0 })).toBe("");
 		expect(lastCommitProblem({ sha: "a", message: "", parents: 2 }, "undo")).toContain("a merge");
 		expect(lastCommitProblem({ sha: "a", message: "", parents: 2 }, "amend")).toBe("");

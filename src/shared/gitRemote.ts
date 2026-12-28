@@ -34,6 +34,8 @@ export type RemoteOptions = {
 	remote?: string;
 	/** Pull: bring the two sides together with a merge. */
 	merge?: boolean;
+	/** Pull: the folder is marked read-only, and it was said that it may take in what is new. It goes on to that, and nothing is merged (ADR 0117). */
+	locked?: boolean;
 };
 
 export type LastCommit = {
@@ -112,16 +114,20 @@ export function lastCommitProblem(last: LastCommit | null, step: "amend" | "undo
 	return "";
 }
 
-/** What the branch bar offers beside the branch: one step, the one that is due. "" when there is none. */
-export function remoteDue(status: { initial: boolean; detached: boolean; upstream?: string; ahead: number; behind: number; remotes?: number; merging?: string }): "" | "publish" | "pull" | "push" {
+/**
+ * What the branch bar offers beside the branch: one step, the one that is due. "" when there is none. A locked folder
+ * takes in what others have made, and sends nothing (ADR 0117).
+ */
+export function remoteDue(status: { initial: boolean; detached: boolean; upstream?: string; ahead: number; behind: number; remotes?: number; merging?: string }, locked = false): "" | "publish" | "pull" | "push" {
 	// What was pulled counts as behind until the merge is committed, and a second pull would be refused.
 	if (status.initial || status.detached || status.merging !== undefined) return "";
-	if (!status.upstream) return status.remotes ? "publish" : "";
-	return status.behind ? "pull" : status.ahead ? "push" : "";
+	if (status.upstream && status.behind) return "pull";
+	if (locked) return "";
+	return !status.upstream ? (status.remotes ? "publish" : "") : status.ahead ? "push" : "";
 }
 
 /** The branch beside a button that says what is due does not say it again. With both ways due the button has one of them. */
-export const branchBeside = (status: GitStatus): string => (remoteDue(status) && !(status.ahead && status.behind) ? branchName(status) : branchLabel(status));
+export const branchBeside = (status: GitStatus, locked = false): string => (remoteDue(status, locked) && !(status.ahead && status.behind) ? branchName(status) : branchLabel(status));
 
 /** Whether there is a colleague's work to ask for: also when nothing is due, which is when nobody knows of it. */
 export const canFetch = (status: { upstream?: string } | null | undefined, readOnly: boolean) => Boolean(status?.upstream) && !readOnly;

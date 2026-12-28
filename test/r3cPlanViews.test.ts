@@ -287,11 +287,11 @@ describe("PlanView.tsx — pure helpers & layout invariants", () => {
 		expect(src).toContain("baseLayout()?.boxes.filter(isGroupBox)");
 
 		// Re-reads latest plan() after await ask(...) in addStageGroupAsk, renameStageAsk, addCallAsk.
-		for (const fn of ["addStageGroupAsk", "renameStageAsk", "addCallAsk"]) {
+		for (const [fn, asks] of [["addStageGroupAsk", "await ask("], ["renameStageAsk", "await ask("], ["addCallAsk", "await pickCode("]] as const) {
 			const start = src.indexOf(`const ${fn} =`);
 			expect(start).toBeGreaterThan(-1);
 			const slice = src.slice(start, src.indexOf("\n\t};", start));
-			const askIdx = slice.indexOf("await ask(");
+			const askIdx = slice.indexOf(asks);
 			const latestIdx = slice.indexOf("const latest = plan();");
 			expect(askIdx).toBeGreaterThan(-1);
 			expect(latestIdx).toBeGreaterThan(askIdx);

@@ -14,6 +14,7 @@ import {
 	assembleRtmMarkdown,
 	assembleTicketPacketMarkdown,
 	buildPrintableHtml,
+	titledOnce,
 	buildRtmRows,
 	evaluateTicketReadiness,
 	extractExportMeta,
@@ -344,6 +345,21 @@ describe("htmlToMarkdown and tsvToMarkdownTable", () => {
 });
 
 describe("docExport — KaTeX HTML, Jira fixes, Governance/Test Readiness, Release Bundles, & RTM", () => {
+	test("a page has one title: the heading it opens with, and the file's name only where there is none", () => {
+		const of = (text: string) => titledOnce(text, "rain-intensity");
+		expect(of("# Rain by the *hour*\n\n## How\n\n# Rain by the hour\n")).toEqual({ title: "Rain by the hour", text: "\n## How\n\n# Rain by the hour\n" });
+		expect(of("---\nticket: SN-406\n---\n\n# Peaks #\nText")).toEqual({ title: "Peaks", text: "---\nticket: SN-406\n---\n\nText" });
+		// Said twice it is one title; a title property that says something else stands above the heading, as it did.
+		expect(of("---\ntitle: peaks\n---\n# Peaks\nText")).toEqual({ title: "Peaks", text: "---\ntitle: peaks\n---\nText" });
+		const apart = "---\ntitle: For the office\n---\n# Peaks\nText";
+		expect(of(apart)).toEqual({ title: "For the office", text: apart });
+		// No heading at the top is a title: words before it, a smaller one, or one in a block of code.
+		for (const text of ["Words first.\n\n# Peaks\n", "## Peaks\n", "```\n# Peaks\n```\n", ""]) expect(of(text)).toEqual({ title: "rain-intensity", text });
+		const xml = new TextDecoder().decode(unpackZip(markdownToDocx({ ...of("# Peaks\n\nText\n"), markdown: of("# Peaks\n\nText\n").text, subtitle: "Rain · 2026-12-28" })).get("word/document.xml")!);
+		expect(xml.match(/Peaks/g)).toHaveLength(1);
+		expect(xml).not.toContain("rain-intensity");
+	});
+
 	test("buildPrintableHtml embeds KaTeX print CSS and frontmatter metadata summary card", () => {
 		const meta = extractExportMeta("---\nticket: LIMS-101\nstatus: approved\napproved-by: QA Lead\napproved-date: 2026-11-23\nrelease: v2.4\n---\n\n# Body\n");
 		expect(meta).toMatchObject({ Ticket: "LIMS-101", Status: "approved", "Approved by": "QA Lead", Release: "v2.4" });

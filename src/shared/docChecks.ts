@@ -6,6 +6,7 @@ import { documentHeadings } from "./markdownEdit";
 import { dirName, resolvePath } from "./paths";
 import { CATALOG_AREAS, DOC_FOLDERS, isCatalog, isFileArea, registryTitle, toneOf, type CatalogArea } from "./projectDocs";
 import type { DocFile } from "./protocol";
+import { fromBefore } from "./registryTickets";
 import { pathMatchesRef } from "./workContext";
 
 // What the documents of the work need from someone (ADR 0012): a catalog
@@ -271,6 +272,16 @@ export function docChecks(
 	for (const file of files) {
 		if (!file.exists || isCatalog(file) || !["tickets", "specs", "knowledge", "plans", "registries"].includes(file.group)) continue;
 		for (const key of file.tickets ?? []) if (!here(key) && ![...named.keys()].some((seen) => same(seen, key))) named.set(key, file);
+	}
+	// Several from before the first that is kept here are one line: each by itself, they stood over what is really missing.
+	const kept = tickets.flatMap((ticket) => ticket.ticket ?? []);
+	const before = [...named.keys()].filter((key) => fromBefore(key, kept));
+	if (before.length > 1) {
+		for (const key of before.slice(1)) named.delete(key);
+		const by = named.get(before[0]!)!;
+		named.delete(before[0]!);
+		const [first, second, ...more] = before;
+		checks.push({ level: "note", text: `${count(before.length, "older ticket")} are named and not kept here: ${more.length ? `${first}, ${second} and ${more.length} more` : `${first} and ${second}`}.`, path: by.path });
 	}
 	for (const [key, by] of named) checks.push({ level: "note", text: `${key} is not among the tickets; ${called(by)} names it.`, path: by.path, fix: { kind: "ticket", key, ...(by.ticket ? { related: by.ticket } : {}) } });
 

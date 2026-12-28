@@ -251,6 +251,8 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | Server is away | “Can take a while” | The panel says that it cannot be reached, and how often it was tried (`REQ-04`). |
 | `2026-12-27` | No answer at all | “Continue” | Where the agent had not begun the button is “Ask again” (`REQ-04`). |
 | `2026-12-27` | Command, no answer | Asked as words | “Ask again” runs the command once more, with its script (`REQ-04`). |
+| `2026-12-28` | Files of one name | README.md, twice | Each row of changed files has its folder, and its buttons say it (`REQ-21`). |
+| `2026-12-28` | File thrown away | Listed, read again | One the agent made that is gone is not listed; a stash that brings it back does (`REQ-21`). |
 
 ## 6. Verification & Traceability
 

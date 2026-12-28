@@ -196,6 +196,10 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | Legend, Escape | Stayed open | It closes with `Escape`, also right after its button opened it (`REQ-07`). |
 | `2026-12-27` | A chosen arrow | Looked like others | It alone is drawn strong, and its bar stands beside it and on no other arrow (`REQ-07`). |
 | `2026-12-27` | Paper not there | Asked for each time | The paper beside a chart is looked for once, and again when files change (`REQ-13`). |
+| `2026-12-28` | Code for a step | Typed by heart | `Link to code…` picks a procedure, a script or a data source; the step keeps its words (`REQ-08`). |
+| `2026-12-28` | Dragged code | Its own name only | A procedure from Objects, or a file from the Explorer, is a step with its full name (`REQ-08`). |
+| `2026-12-28` | Category with a dot | Said to be missing | `Rain.Days.DaySum.Of` is found: a category is all before the script (`REQ-13`). |
+| `2026-12-28` | Older ticket | Warned of | A plan's ticket from before the first that is kept here is no warning. |
 
 ## 6. Verification & Traceability
 

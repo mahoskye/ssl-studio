@@ -56,6 +56,10 @@ export type QuickPickSingleOptions<T = string> = {
 	empty?: string;
 	searchable?: boolean;
 	canPickMany?: false;
+	/** More that fits what is typed, where `items` is not all there is. */
+	find?: (text: string) => Promise<QuickPickOption<T>[]>;
+	/** What is typed as a row of its own, below the others, where it may be taken as it is. */
+	typed?: (text: string) => QuickPickOption<T> | null;
 };
 
 export type QuickPickManyOptions<T = string> = {
@@ -155,10 +159,23 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 	const [selected, setSelected] = createSignal(Math.max(0, req.items.findIndex((item) => item.checked)));
 	let listEl: HTMLDivElement | undefined;
 
+	const [found, setFound] = createSignal<QuickPickItemData<any>[]>([]);
+	let asked = 0;
+	createEffect(
+		() => query().trim(),
+		(q) => {
+			const mine = ++asked;
+			if (!q || !req.find) return;
+			void req.find(q).then((more) => mine === asked && setFound(more), () => {});
+		},
+	);
+
 	const filtered = createMemo(() => {
 		const q = query().trim();
 		if (!q) return req.items;
-		return req.items
+		const listed = new Set(req.items.map((item) => item.value));
+		const typed = req.typed?.(q);
+		const fits = [...req.items, ...found().filter((item) => !listed.has(item.value))]
 			.map((item) => {
 				const secondary = `${item.detail ?? ""} ${item.description ?? ""} ${item.badge?.text ?? ""} ${item.keywords ?? ""}`;
 				return { item, score: matchWords(q, item.label, secondary) };
@@ -166,6 +183,7 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 			.filter((x) => x.score > 0)
 			.sort((a, b) => b.score - a.score)
 			.map((x) => x.item);
+		return typed && !fits.some((item) => item.value === typed.value) ? [...fits, typed] : fits;
 	});
 
 	createEffect(

@@ -246,6 +246,9 @@ export function calledOutside(scripts: readonly ReleaseScript[], calls: readonly
 	return { unchanged: sorted(found.unchanged), missing: sorted(found.missing) };
 }
 
+/** The folder of a script's name and its own name; without a folder it has only the first, as `split` gave it. */
+const folderAndName = (name: string) => (name.includes(".") ? [name.slice(0, name.lastIndexOf(".")), name.slice(name.lastIndexOf(".") + 1)] : [name]);
+
 /**
  * The scripts and procedures that are called and are not in the folder, though others of their category are: one was
  * renamed, moved or not brought along. Of a category with nothing here nothing can be said, unless its scripts are here in
@@ -258,7 +261,22 @@ export function calledOutside(scripts: readonly ReleaseScript[], calls: readonly
  */
 export function callsToNothing(calls: readonly ReleaseCall[], files: readonly string[], codeFolder = ""): (CalledOutside & { now?: string; at?: ReleaseCall["at"] })[] {
 	const here = new Map(files.filter((path) => CODE_FILE.test(path)).map((path) => scriptCallName(path, codeFolder)).map((name) => [name.toLowerCase(), name]));
-	const categories = new Set([...here.keys()].filter((name) => name.includes(".")).map((name) => name.split(".")[0]!));
+	const categories = new Set([...here.keys()].filter((name) => name.includes(".")).map((name) => name.slice(0, name.lastIndexOf("."))));
+	const dots = new Set([...categories].map((category) => category.split(".").length));
+	/**
+	 * A name taken apart: its category, its script, and what is left. A category may have dots of its own, "Rain.Days", so
+	 * what is here says where it ends: the script, or else the category. Of one that is not here at all, the others are the measure.
+	 */
+	const apart = (name: string): [category: string, script: string | undefined, ...rest: string[]] => {
+		const parts = name.split(".");
+		const upTo = (n: number) => parts.slice(0, n).join(".").toLowerCase();
+		const lengths = parts.map((_, i) => parts.length - i);
+		const n =
+			(lengths.find((n) => n > 1 && here.has(upTo(n))) ?? 1) - 1 ||
+			lengths.find((n) => n < parts.length && categories.has(upTo(n))) ||
+			(dots.size === 1 && parts.length > [...dots][0]! ? [...dots][0]! : Math.max(1, parts.length - 2));
+		return [parts.slice(0, n).join("."), ...parts.slice(n)] as [string, string | undefined, ...string[]];
+	};
 	/** Of each category that is called, its scripts that are; and the categories that a call names as their folder is named. */
 	const calledOf = new Map<string, Set<string>>();
 	const known = new Set<string>();
@@ -269,12 +287,12 @@ export function callsToNothing(calls: readonly ReleaseCall[], files: readonly st
 		return by !== undefined && [...calledOf.get(category)!].every((script) => by.has(script));
 	};
 	for (const { from, name } of calls) {
-		const [category, script] = name.toLowerCase().split(".");
+		const [category, script] = apart(name.toLowerCase());
 		if (!script) continue;
-		const [folder, caller] = scriptCallName(from, codeFolder).toLowerCase().split(".");
+		const [folder, caller] = folderAndName(scriptCallName(from, codeFolder).toLowerCase());
 		if (caller === script && folder !== category) covers.set(`${category} ${folder}`, (covers.get(`${category} ${folder}`) ?? new Set()).add(script));
-		calledOf.set(category!, (calledOf.get(category!) ?? new Set()).add(script));
-		if (here.has(`${category}.${script}`)) known.add(category!);
+		calledOf.set(category, (calledOf.get(category) ?? new Set()).add(script));
+		if (here.has(`${category}.${script}`)) known.add(category);
 	}
 	/** The one category that has every script that is called as one of `category`, which has none itself. */
 	const renamed = (category: string): string | undefined => {
@@ -287,16 +305,16 @@ export function callsToNothing(calls: readonly ReleaseCall[], files: readonly st
 	const nowIn = (category: string) => (renames.has(category) ? renames.get(category) : (renames.set(category, renamed(category)), renames.get(category)));
 	const lost = new Map<string, CalledOutside & { now?: string; at?: ReleaseCall["at"] }>();
 	for (const { from, to, name, at } of calls) {
-		const [category, script, ...rest] = name.split(".");
+		const [category, script, ...rest] = apart(name);
 		if (!script || rest.length > 1) continue;
 		const whole = `${category}.${script}`;
 		if (to !== null && here.has(whole.toLowerCase())) continue;
 		const own = to === null ? "" : scriptCallName(to, codeFolder);
-		const [folder, file] = own.toLowerCase().split(".");
+		const [folder, file] = folderAndName(own.toLowerCase());
 		const sameScript = own !== "" && `.${own}`.toLowerCase().endsWith(`.${script.toLowerCase()}`);
 		// Found under the script's own name, in a folder that goes by another: that one's name, or the project's own way.
-		const now = sameScript && file && known.has(folder!) && !covered(category!.toLowerCase(), folder!) ? own : here.get(`${nowIn(category!.toLowerCase())}.${script.toLowerCase()}`);
-		if (!now && (sameScript || !categories.has(category!.toLowerCase()))) continue;
+		const now = sameScript && file && known.has(folder!) && !covered(category.toLowerCase(), folder!) ? own : here.get(`${nowIn(category.toLowerCase())}.${script.toLowerCase()}`);
+		if (!now && (sameScript || !categories.has(category.toLowerCase()))) continue;
 		const said = here.has(whole.toLowerCase()) ? name : whole;
 		const one = lost.get(said.toLowerCase()) ?? { name: said, by: [], ...(now ? { now } : {}), ...(at ? { at } : {}) };
 		if (!one.by.includes(from)) one.by.push(from);

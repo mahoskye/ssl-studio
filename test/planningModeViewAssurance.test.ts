@@ -2356,7 +2356,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 						};
 						const step = stepOf("n3");
 						if (typeof key === "function")
-							key((is) => find(step.children, is), wordsBox, {
+							await key((is) => find(step.children, is), wordsBox, {
 								part,
 								// A key that a button beside the chart has, and not the chart itself.
 								press: (pressed) => (page.props.onKeyDown({ ...event, key: pressed, target: {}, currentTarget: {} }), flush()),
@@ -2618,6 +2618,35 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 			setState((s) => void (s.cursor = { ...s.cursor, line: 1 }));
 			await shown({ width: 1200, height: 800 }, "Escape", "ctrl+x", () => expect(texts()).toEqual(before));
 		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-08] a step that is there is linked to code of the project from the list, and a start is not", async () => {
+		const { path, shown, done } = drawnChart();
+		const now = (id: string) => JSON.parse(documents.get(path)!.model.getValue()).nodes.find((n: any) => n.id === id);
+		const choose = (id: string) => (setState((s) => void (s.cursor = { ...s.cursor, line: 1 + documents.get(path)!.model.getValue().split("\n").findIndex((line) => line.includes(`"id": "${id}"`)) })), flush());
+		const { linkStepToCode } = await import("../src/view/plan/planBridge");
+		const titles: string[] = [];
+		quickPickHandler = async (opts) => (titles.push(opts.title), "Snow.Pillows.PillowLib.ChangeOf");
+		const link = async () => (expect(linkStepToCode()).toBe(true), await new Promise((next) => setTimeout(next, 20)), flush());
+		try {
+			const was = now("n2");
+			choose("n2");
+			await shown({ width: 1200, height: 800 }, async () => {
+				await link();
+				for (let tries = 0; tries < 200 && !now("n2").ref?.startsWith("Snow"); tries++) await new Promise((next) => setTimeout(next, 5));
+			});
+			// The link alone: its words stay as they are.
+			expect(now("n2")).toEqual({ ...was, ref: "Snow.Pillows.PillowLib.ChangeOf" });
+			expect(titles).toEqual([`Code behind "${was.text}"`]);
+			choose("n1");
+			await shown({ width: 1200, height: 800 }, link);
+			expect(titles).toHaveLength(1);
+			expect([now("n1").kind, now("n1").ref]).toEqual(["start", undefined]);
+			expect(snapshot(state).messages.at(-1)?.text).toBe("Select the step that the code belongs to.");
+		} finally {
+			quickPickHandler = null;
 			done();
 		}
 	});

@@ -5,7 +5,7 @@ import { Icon, type IconName } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
 import { keyboardIsLost } from "../keyboardHome";
 import { showPanel } from "../panels/registry";
-import { createEffect, createMemo, createSignal, createStore, For, onCleanup, flush, onSettled, Show, snapshot, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createStore, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { activeEditor, editorsFiled } from "../editor/EditorGroup";
 import { activeLiveEditor, liveSelectionVersion } from "../editor/liveBridge";
@@ -16,7 +16,7 @@ import { diagnostics as lspDiagnostics, session as lspSession } from "../lsp/ses
 import { analyzeStrictly } from "../lsp/strict";
 import { mend } from "./mend";
 import { runDataSource, scriptCallName } from "../../shared/callPath";
-import { changes, keep, mark, newProblems, newTurn, restoreChanges, see, seeProblem, takenBackIn, undo, wentAlong, type AgentChange } from "./editorTools";
+import { newTurn, takenBackIn, wentAlong } from "./editorTools";
 import { review, openReview, problemsOf, refreshSslProposalChecks, type Check, type Problem } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import {
@@ -100,6 +100,7 @@ import { contextSaid, room, type ContextBudget } from "../../shared/contextBudge
 import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { checkTables } from "../../shared/docTables";
 import { frontMatter, many, withFrontMatter } from "../../shared/frontMatter";
+import { ChangedFiles } from "./ChangedFiles";
 import { ChangedLine, LookedLine, ThoughtLine } from "./FoldedLines";
 import { askedNext, feedOf, GO_ON, questionParts, TURN_ENDED, type FeedRow } from "./feed";
 import { Waited } from "./Waited";
@@ -2600,90 +2601,6 @@ function EntryView(props: { entry: Entry }) {
 				</Show>
 			</Show>
 		</div>
-	);
-}
-
-/** The files the agent changed, until they are kept or undone: as VS Code has them, over the question box. */
-function ChangedFiles(props: { leave: () => void }) {
-	const list = () => changes.list;
-	const total = () => list().reduce((sum, c) => ({ added: sum.added + c.added, removed: sum.removed + c.removed }), { added: 0, removed: 0 });
-	const isBusy = () => agent.busy && !agent.elsewhere;
-	// The button that was pressed goes with its file: the keyboard goes on to the next one, or to the question. Several
-	// files go one after another, and each is saved: that is looked at once the last of them is done.
-	let section: HTMLElement | undefined;
-	const press = (act: () => Promise<unknown>) => () =>
-		void act().then(() => {
-			flush();
-			if (document.activeElement && document.activeElement !== document.body) return;
-			const next = snapshot(changes).list.length ? section?.querySelector<HTMLElement>("button.primary") : null;
-			if (next) next.focus();
-			else props.leave();
-		});
-	createEffect(() => workspaceKey(), () => restoreChanges());
-	// A file that is opened again has its marks again.
-	createEffect(
-		() => [activePath(), activeDoc()?.model, list().find((c) => c.path === activePath())?.after] as const,
-		([path, model, after]) => {
-			if (path && model && after !== undefined) mark(path, snapshot(changes).list.find((c) => c.path === path));
-		},
-	);
-	const name = (path: string) => (list().filter((c) => baseName(c.path) === baseName(path)).length > 1 ? relativeInWorkspace(path) : baseName(path));
-	return (
-		<Show when={list().length}>
-			<section ref={section} class="agent-changes" aria-label="Files the agent changed">
-				<Show when={list().length > 1}>
-					<div class="agent-change">
-						<strong>{list().length} files changed</strong>
-						<Counts of={total()} />
-						<NewProblems of={list()} />
-						<button type="button" class="primary" disabled={isBusy()} title="Keep every change" onClick={press(() => keep())}>Keep</button>
-						<button type="button" disabled={isBusy()} title="Put every file back as it was" onClick={press(() => undo())}>Undo</button>
-					</div>
-				</Show>
-				<ul>
-					<For each={list()}>
-						{(change) => (
-							<li class="agent-change">
-								<button type="button" class="link agent-change-name" title={`See what changed in ${relativeInWorkspace(change.path)}`} onClick={() => see(change.path)}>{name(change.path)}</button>
-								<Show when={change.before === null}><span class="agent-change-new">new</span></Show>
-								<Counts of={change} />
-								<NewProblems of={[change]} />
-								<button type="button" class={{ primary: list().length === 1 }} disabled={isBusy()} aria-label={`Keep the change in ${baseName(change.path)}`} onClick={press(() => keep([change.path]))}>Keep</button>
-								<button type="button" disabled={isBusy()} aria-label={`Undo the change in ${baseName(change.path)}`} onClick={press(() => undo([change.path]))}>Undo</button>
-							</li>
-						)}
-					</For>
-				</ul>
-			</section>
-		</Show>
-	);
-}
-
-/** How many problems the language server finds in these files that were not there before the agent, and the way to the first. */
-function NewProblems(props: { of: readonly AgentChange[] }) {
-	const withSome = createMemo(() => props.of.map((change) => ({ change, found: newProblems(change) })).filter((each) => each.found.length));
-	const many = () => withSome().reduce((sum, each) => sum + each.found.length, 0);
-	const words = () => `${many()} new ${many() === 1 ? "problem" : "problems"}`;
-	return (
-		<Show when={many()}>
-			<button
-				type="button"
-				class={["link agent-change-problems", { error: withSome().some((each) => each.found[0]!.severity === 1) }]}
-				aria-label={props.of.length === 1 ? `${words()} in ${baseName(props.of[0]!.path)}` : `${words()} in the changed files`}
-				title={`${words()} since the agent's change:\n${withSome().flatMap((each) => each.found.map((d) => `${baseName(each.change.path)}:${d.line} ${d.message}`)).slice(0, 5).join("\n")}`}
-				onClick={() => void seeProblem(withSome()[0]!.change)}
-			>
-				<Icon name={withSome().some((each) => each.found[0]!.severity === 1) ? "error" : "warning"} /> {many()}
-			</button>
-		</Show>
-	);
-}
-
-function Counts(props: { of: { added: number; removed: number } }) {
-	return (
-		<span class="agent-change-counts" aria-label={`${props.of.added} lines added, ${props.of.removed} removed`}>
-			<span class="added">+{props.of.added}</span> <span class="removed">−{props.of.removed}</span>
-		</span>
 	);
 }
 

@@ -6202,6 +6202,7 @@ export function TableView(props: { path: string; group?: number }) {
 	 * table has the focus while the active cell's row is scrolled too far away to be drawn (see `focusHeld`). As in
 	 * Sheets, an arrow or typing then first brings the active cell back into view, and acts on it as it would have.
 	 */
+	let pressedHere = false;
 	const keyToActiveCell = (e: KeyboardEvent): boolean => {
 		const keyOs = currentKeyOs();
 		if (isImeComposing(e) || editing() || modalOpen() || !keyActsOnCell(e, keyOs)) return false;
@@ -6827,6 +6828,17 @@ export function TableView(props: { path: string; group?: number }) {
 			ref={rootEl}
 			tabindex={-1}
 			class="table-view"
+			onPointerDown={() => (pressedHere = true)}
+			onFocus={(e) => {
+				const pressed = pressedHere;
+				pressedHere = false;
+				// Opened, or come back to: the first cell is the one at hand, as in a sheet. With none the first arrow only
+				// chose it, and what was pasted went nowhere. A press beside the cells chooses none, and one further down in
+				// the rows is not taken to their top.
+				if (e.target !== e.currentTarget || pressed || activeCell() || editing() || modalOpen() || scrollEl?.scrollTop) return;
+				const [row, column] = [displayRows()[0]?.index, visibleColumns()[0]];
+				if (row !== undefined && column !== undefined) focusCell(row, column);
+			}}
 			onPaste={(e) => {
 				if (editing()) return;
 				const target = e.target as HTMLElement | null;

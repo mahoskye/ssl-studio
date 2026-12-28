@@ -1644,6 +1644,42 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		expect(await pasted("a\nb", 1, 1, "done")).toEqual(["asked", "open,AB", "a,CD", "open,EF", "b,GH", "done,IJ"]);
 	});
 
+	test("[REQ-04] a table that is opened has its first cell at hand, and a press beside the cells chooses none", async () => {
+		const g = globalThis as any;
+		/** The first two rows after the table got the keyboard that way, and after a value was pasted. */
+		const pastedAfter = async (reach: (root: any, el: object) => void, text = "id,state\n1,open\n2,done\n") => {
+			const path = join("/ws", "opened.csv");
+			const model = makeFakeModel(text, "csv");
+			stateMod.documents.set(stateMod.canonical(path), { path, model, mtime: 1, savedVersion: 1, binary: false } as any);
+			g.__sslCaptureJsx = true;
+			const { value: root, dispose } = trackRoot(() => tableMod.TableView({ path, group: 0 }) as any);
+			try {
+				flush();
+				const el = {};
+				reach(root, el);
+				flush();
+				root.props.onPaste({ target: null, clipboardData: { getData: () => "X" }, preventDefault() {} });
+				await new Promise((next) => setTimeout(next, 5));
+				flush();
+				return model.getValue().split("\n").slice(1, 3);
+			} finally {
+				delete g.__sslCaptureJsx;
+				dispose();
+				forgetPlaces(path);
+			}
+		};
+		const focused = (root: any, el: object) => root.props.onFocus({ target: el, currentTarget: el });
+		const down = (root: any, el: object) => (flush(), root.props.onKeyDown({ key: "ArrowDown", target: el, currentTarget: el, preventDefault() {}, stopPropagation() {} }));
+		expect(await pastedAfter(focused)).toEqual(["X,open", "2,done"]);
+		// The first arrow goes on from there.
+		expect(await pastedAfter((root, el) => (focused(root, el), down(root, el)))).toEqual(["1,open", "X,done"]);
+		// Pressed beside the cells, or a cell or a box in the table has the keyboard: none is chosen by that.
+		expect(await pastedAfter((root, el) => (root.props.onPointerDown(), focused(root, el)))).toEqual(["1,open", "2,done"]);
+		expect(await pastedAfter((root) => root.props.onFocus({ target: {}, currentTarget: {} }))).toEqual(["1,open", "2,done"]);
+		// What was chosen stays: coming back to the table does not lead to its top.
+		expect(await pastedAfter((root, el) => (focused(root, el), down(root, el), focused(root, el)))).toEqual(["1,open", "X,done"]);
+	});
+
 	test("[REQ-01] blanks in a cell are seen: several keep their width, and the ones at an end of a value are dots and no text", () => {
 		const g = globalThis as any;
 		const path = join("/ws", "blanks.csv");

@@ -569,10 +569,10 @@ describe("Planning Mode — ELK Geometry, Direct Editing, Layout & Selection", (
 		expect(docFindings).toHaveLength(0);
 		const missingDocFindings = checkPlanDocs(plan, {
 			root: "/ws",
-			tickets: [{ ticket: "LIMS-999" }],
+			tickets: [{ ticket: "LIMS-7" }],
 			docs: [],
 		});
-		expect(missingDocFindings.length).toBeGreaterThanOrEqual(2);
+		expect(missingDocFindings.map((f) => f.code).sort()).toEqual(["plan-missing-doc", "plan-unknown-ticket"]);
 	});
 });
 

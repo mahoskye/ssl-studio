@@ -6,8 +6,9 @@
 import { csvRow } from "./csv";
 import { isForRelease } from "./releases";
 import { localDay } from "./dates";
-import { cellText, shownLength } from "./docTables";
-import { frontMatter, one, quoteYamlText } from "./frontMatter";
+import { cellText, headingAnchor, shownLength } from "./docTables";
+import { frontMatter, one, plainMarkdown, quoteYamlText } from "./frontMatter";
+import { documentHeadings } from "./markdownEdit";
 import { byName } from "./nameOrder";
 import { isBlocked, isCatalog, registryTitle, toneOf } from "./projectDocs";
 import type { DocFile } from "./protocol";
@@ -643,7 +644,7 @@ export function buildPrintableHtml(
 </head>
 <body>
 <main>
-${subtitle ? `<header class="doc-banner"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(subtitle)}</p></header>` : ""}
+${subtitle ? `<header class="doc-banner"><h1 id="${escapeHtml(headingAnchor(title))}">${escapeHtml(title)}</h1><p>${escapeHtml(subtitle)}</p></header>` : ""}
 ${metaHtml ?? ""}
 ${bodyHtml}
 </main>
@@ -1487,6 +1488,21 @@ export type TicketPacketInput = {
 	testRuns?: readonly TestRunSummary[];
 	currentGitSha?: string;
 };
+
+/**
+ * A document's title for a page that stands by itself, and the text under it. A document that opens with a heading of its
+ * own has said its title: with the file's name above that it had two. A title property that says something else stays above it.
+ */
+export function titledOnce(text: string, fileName: string): { title: string; text: string } {
+	const own = one(frontMatter(text).values.title)?.trim() ?? "";
+	const [first] = documentHeadings(text);
+	const lines = text.split("\n");
+	const opens = first?.level === 1 && !lines.slice(frontMatter(text).lines, first.line - 1).some((line) => line.trim());
+	const said = opens ? plainMarkdown(first.text).trim() : "";
+	if (!said || (own && own.toLowerCase() !== said.toLowerCase())) return { title: own || fileName, text };
+	lines.splice(first!.line - 1, 1);
+	return { title: said, text: lines.join("\n") };
+}
 
 /** Demotes ATX headings inside an embedded Markdown body so its highest heading starts at `minLevel` (respecting fenced code blocks). */
 export function demoteMarkdownHeadings(markdown: string, minLevel: number): string {

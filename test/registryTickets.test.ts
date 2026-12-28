@@ -44,6 +44,21 @@ describe("a ticket and what it has to carry across", () => {
 		const check = docChecks([ticket, registry]).find((c) => c.text.includes("T-9"));
 		expect(check).toMatchObject({ level: "note", text: "T-9 is not among the tickets; Application settings names it.", path: registry.path, fix: { kind: "ticket", key: "T-9" } });
 	});
+	test("tickets from before the first that is kept here are one line, and one that is missing among them has its own", () => {
+		const at = (key: string): DocFile => ({ ...ticket, path: `/p/docs/tickets/${key}.md`, name: `${key}.md`, ticket: key });
+		const said = (kept: string[], named: string[]) => docChecks([...kept.map(at), { ...registry, tickets: named, forTickets: [] }]).filter((c) => /named|among/.test(c.text)).map((c) => [c.text, c.fix?.kind]);
+		expect(said(["SN-401", "SN-402"], ["SN-311", "SN-98", "sn-322", "SN-405", "WB-7"])).toEqual([
+			["3 older tickets are named and not kept here: SN-311, SN-98 and 1 more.", undefined],
+			["SN-405 is not among the tickets; Application settings names it.", "ticket"],
+			["WB-7 is not among the tickets; Application settings names it.", "ticket"],
+		]);
+		expect(said(["SN-401"], ["SN-311", "SN-322"])).toEqual([["2 older tickets are named and not kept here: SN-311 and SN-322.", undefined]]);
+		// Between two that are here nothing is old.
+		expect(said(["SN-401", "SN-404"], ["SN-402", "SN-403"]).map(([, fix]) => fix)).toEqual(["ticket", "ticket"]);
+		// One alone may as well be a slip, and says where it stands.
+		expect(said(["SN-401"], ["SN-40"])).toEqual([["SN-40 is not among the tickets; Application settings names it.", "ticket"]]);
+		expect(said([], ["SN-311", "SN-322"])).toHaveLength(2);
+	});
 	test("a registry is not about the first ticket it names", () => {
 		const second: DocFile = { ...ticket, path: "/p/docs/tickets/T-2.md", name: "T-2.md", ticket: "T-2" };
 		expect(ticketAtHand([ticket, second, registry], registry.path)).toBe("");
