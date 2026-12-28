@@ -16,6 +16,7 @@ import {
 	addWorkspaceFolder,
 	canonical,
 	closeAllTabs,
+	closeOtherTabs,
 	closeTab,
 	fileMade,
 	fileRemoved,
@@ -592,6 +593,25 @@ const allWorkspaceRoots = () => workspaceFolders().map((f) => f.path);
 /** Track workspace folder roots that have already been auto-expanded in multi-root mode. */
 const seenMultiRoots = new Set<string>();
 
+/**
+ * The file whose row was clicked. It opens at once and has a row under Open editors then, which pushes the tree down: the
+ * second click of a double click comes down on what stood above that row, and is for this file all the same.
+ */
+let clickedFile: string | null = null;
+const secondClick = (e: MouseEvent) => {
+	if (e.detail < 2) return void (e.type === "mousedown" && (clickedFile = null));
+	const path = clickedFile;
+	const row = (e.target as Element).closest(".explorer-workspace [data-row]");
+	if (!path || e.button || row?.getAttribute("data-row") === explorerPathKey(path)) return;
+	e.preventDefault();
+	e.stopPropagation();
+	if (e.type === "dblclick") void openFile(path, { keep: true });
+};
+/** Asked before any row is: what the click came down on must not hear of it. */
+const hearSecondClicks = (panel: HTMLElement) => {
+	for (const type of ["mousedown", "click", "dblclick"] as const) panel.addEventListener(type, secondClick, true);
+};
+
 function EntryRow(props: { entry: Entry; depth: number }) {
 	const isDir = () => props.entry.kind === "dir";
 	const rowKey = () => explorerPathKey(props.entry.path);
@@ -657,7 +677,10 @@ function EntryRow(props: { entry: Entry; depth: number }) {
 					void act(action, entry(), { home: props.entry.path, follow: true });
 					return true;
 				}}
-				onClick={(e) => pick.click(rowKey(), e)}
+				onClick={(e) => {
+					if (pick.click(rowKey(), e)) return true;
+					clickedFile = isDir() ? null : props.entry.path;
+				}}
 				onStep={(to, extend) => pick.step(rowKey(), to, extend)}
 				// One click opens a file for a look: the next file clicked takes its tab. A double click keeps it.
 				onActivate={() => (isDir() ? toggle(props.entry.path) : void openFile(props.entry.path, { preview: true }))}
@@ -2144,10 +2167,8 @@ export function Explorer() {
 			at,
 		);
 		if (picked === CLOSE) await closeTab(path, groupIndex);
-		else if (picked === OTHERS) {
-			// One that asks and is told to stay stops the rest, as in the tab's own menu.
-			for (const each of others) if (!(await closeTab(each, groupIndex))) return;
-		} else if (picked === ALL) await closeAllTabs();
+		else if (picked === OTHERS) await closeOtherTabs(path, groupIndex);
+		else if (picked === ALL) await closeAllTabs();
 		else if (picked) await act(picked, { name: baseName(path), path, kind: "file", size: 0 }, { follow: false });
 	};
 	const anyDirty = () => Object.values(state.dirty).some(Boolean);
@@ -2201,6 +2222,7 @@ export function Explorer() {
 		<div
 			class={["panel-body explorer", { "drop-root": !multiRoot() && dropInto() !== null && Boolean(activeRootPath()) && sameExplorerPath(dropInto()!, activeRootPath()) }]}
 			data-panel="explorer"
+			ref={hearSecondClicks}
 			// Below the rows, or between them: the active root folder (workspace or scoped ticket folder).
 			onDragOver={(e) => !multiRoot() && activeRootPath() && dragOver(e, activeRootPath())}
 			onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setDropInto(null)}

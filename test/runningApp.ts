@@ -102,7 +102,7 @@ export type SetUp = {
 	env?: Record<string, string>;
 };
 
-type How = { button?: "left" | "right"; count?: number; modifiers?: number };
+type How = { button?: "left" | "right"; count?: number; modifiers?: number; pause?: number };
 export const RIGHT: How = { button: "right" };
 export const DOUBLE: How = { count: 2 };
 export const SHIFT: How = { modifiers: 8 };

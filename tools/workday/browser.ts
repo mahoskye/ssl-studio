@@ -165,10 +165,12 @@ export class Browser {
 		this.mouse = to;
 		await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...to });
 	}
-	async click(at: Point, how: { button?: "left" | "right"; count?: number; modifiers?: number } = {}) {
-		const { button = "left", count = 1, modifiers = 0 } = how;
+	/** `pause` is the time between the clicks of a double click: a hand takes about 200 ms, and the page may move in it. */
+	async click(at: Point, how: { button?: "left" | "right"; count?: number; modifiers?: number; pause?: number } = {}) {
+		const { button = "left", count = 1, modifiers = 0, pause = 0 } = how;
 		await this.move(at);
 		for (let n = 1; n <= count; n++) {
+			if (n > 1 && pause) await sleep(pause);
 			await this.send("Input.dispatchMouseEvent", { type: "mousePressed", ...at, button, clickCount: n, modifiers });
 			await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at, button, clickCount: n, modifiers });
 		}
