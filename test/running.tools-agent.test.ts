@@ -1,0 +1,292 @@
+// The agent panel in the running app, with a stand-in for the agent's server: what is asked and how the answer is drawn, the
+// files the agent changes with what one makes of it, a stop, and a server that says no. No model is asked anything.
+import { afterAll, expect, test } from "bun:test";
+import { inApp, type RunningApp, type SetUp } from "./runningApp";
+import { DEPTHS, REPORT, WELLS } from "./runningProject";
+
+/** What the app asked in one turn, and what the stand-in may do in it: each as opencode's server says it to the app. */
+/** `earlier` is how many questions the model has before this one. */
+type Turn = { text: string; earlier: number; say(words: string): void; think(words: string): void; use(name: string, args: Record<string, string>): Promise<string>; stopped: Promise<void> };
+/** A stand-in for opencode's server, in this process: what it answers to a question is said by the test. No model is asked. */
+const agent = {
+	password: "of-the-stand-in",
+	answers: async (_turn: Turn): Promise<{ error?: string } | void> => {},
+	asked: [] as string[],
+	url: "",
+};
+{
+	let n = 0;
+	let editor: { url: string; headers: Record<string, string> } | null = null;
+	const streams = new Set<ReadableStreamDefaultController>();
+	const sessions = new Map<string, { messages: object[]; stop: () => void }>();
+	const send = (type: string, data: object) => {
+		for (const stream of streams) stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ id: `evt_${++n}`, type, created: Date.now(), data })}\n\n`));
+	};
+	const turn = async (sessionID: string, text: string) => {
+		const session = sessions.get(sessionID)!;
+		const [assistantMessageID, content] = [`msg_${++n}`, [] as { type: string; text: string }[]];
+		let halted = false;
+		const stopped = new Promise<void>((done) => (session.stop = () => ((halted = true), done())));
+		const part = (type: "text" | "reasoning") => (words: string) => {
+			const ordinal = content.push({ type, text: words }) - 1;
+			for (const delta of words.match(/.{1,9}/gs)!) send(`session.${type}.delta`, { sessionID, assistantMessageID, ordinal, delta });
+			send(`session.${type}.ended`, { sessionID, assistantMessageID, ordinal, text: words });
+		};
+		const use = async (name: string, args: Record<string, string>) => {
+			const id = `call_${++n}`;
+			send("session.tool.input.started", { sessionID, assistantMessageID, id, name: `editor_${name}` });
+			send("session.tool.called", { sessionID, assistantMessageID, id, input: args });
+			const res = await fetch(editor!.url, { method: "POST", headers: { ...editor!.headers, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }) });
+			const { result } = (await res.json()) as { result: { content: { text: string }[]; isError?: boolean } };
+			send(`session.tool.${result.isError ? "failed" : "success"}`, { sessionID, assistantMessageID, id });
+			return result.content.map((each) => each.text).join("\n");
+		};
+		send("session.execution.started", { sessionID });
+		send("session.step.started", { sessionID, assistantMessageID, started: Date.now() });
+		const end = await agent.answers({ text, earlier: session.messages.length / 2, say: part("text"), think: part("reasoning"), use, stopped });
+		const of = { sessionID, ...(end?.error ? { error: { type: "provider.internal", message: end.error } } : {}) };
+		session.messages.push({ id: `msg_${++n}`, type: "user", text }, { id: assistantMessageID, type: "assistant", content, tokens: { input: Math.ceil(text.length / 3), output: 20, cache: { read: 0, write: 0 } }, cost: 0 });
+		send(`session.execution.${end?.error ? "failed" : halted ? "interrupted" : "succeeded"}`, of);
+	};
+	const data = (value: unknown) => Response.json({ data: value });
+	const model = { id: "ollama/qwen3:14b", modelID: "qwen3:14b", providerID: "ollama", name: "Qwen3 14B", capabilities: { tools: true }, variants: [] };
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		idleTimeout: 0,
+		async fetch(req) {
+			const { pathname } = new URL(req.url);
+			if (req.headers.get("authorization") !== `Basic ${btoa(`opencode:${agent.password}`)}`) return new Response("unauthorized", { status: 401 });
+			if (pathname === "/api/info") return data({ version: "2.6.7" });
+			if (pathname === "/api/model") return data([model]);
+			if (pathname === "/api/skill" || pathname === "/api/command") return data([]);
+			if (pathname === "/api/agent") return data([{ id: "build", name: "Build", mode: "primary", hidden: false }]);
+			if (pathname === "/api/mcp") return data(editor ? [{ name: "editor", status: { status: "connected" } }] : []);
+			if (pathname.startsWith("/api/experimental/mcp/") && req.method === "PUT") return (editor = ((await req.json()) as any).config), data(null);
+			if (pathname === "/api/location/reload") return new Response(null, { status: 204 });
+			if (pathname === "/api/event") {
+				let mine: ReadableStreamDefaultController;
+				const body = new ReadableStream({ start: (stream) => (streams.add((mine = stream)), stream.enqueue(new TextEncoder().encode('data: {"id":"evt_0","type":"server.connected","data":{}}\n\n'))), cancel: () => void streams.delete(mine) });
+				return new Response(body, { headers: { "content-type": "text/event-stream" } });
+			}
+			if (pathname === "/api/session") return sessions.set(`ses_${++n}`, { messages: [], stop() {} }), data({ id: `ses_${n}` });
+			const [, id, what] = /^\/api\/session\/([^/]+)\/?(\w*)/.exec(pathname) ?? [];
+			const session = sessions.get(id ?? "");
+			if (!session) return new Response("not found", { status: 404 });
+			if (what === "message") return data(session.messages.toReversed());
+			if (what === "interrupt") return session.stop(), Response.json({ interrupted: true });
+			if (what !== "prompt") return new Response(null, { status: 204 });
+			const { text } = (await req.json()) as { text: string };
+			agent.asked.push(text);
+			setTimeout(() => void turn(id!, text), 10);
+			return data({ id: `inb_${++n}`, sessionID: id, type: "user", payload: { text }, delivery: "queue" });
+		},
+	});
+	agent.url = `http://127.0.0.1:${server.port}`;
+	afterAll(() => server.stop(true));
+}
+
+/** The wells with the stand-in as the agent's server, and its one model, which runs on this computer. */
+const wells = (more: SetUp = {}): SetUp => ({ git: true, ...more, files: { ...WELLS, ...more.files }, settings: { agentServerUrl: agent.url, agentModel: "ollama/qwen3:14b", ...more.settings }, env: { OPENCODE_SERVER_PASSWORD: agent.password } });
+const panel = "aside[aria-label='Right panel']";
+const ask = async (app: RunningApp, question: string) => {
+	agent.asked.length = 0;
+	if (!(await app.look()).includes('"Question for the agent"')) await app.click("Agent");
+	await app.click("Question for the agent");
+	await app.type(question);
+	await app.keys("enter");
+};
+
+test("a question is sent with Enter and answered below it, and what a model writes as HTML neither runs nor asks for anything", inApp(wells({ files: { ".ssl-studio/settings.json": '{ "agentServerUrl": "http://127.0.0.1:9" }' } }), async (app) => {
+	agent.answers = async (turn) => {
+		turn.think("It is read once.");
+		await turn.use("read", { path: "src/Wells/Depths.ssl" });
+		turn.say('**IsDry** tells it.\n\n<img src="https://example.test/a.png" onerror="window.bad = 1"><b onclick="window.bad = 2">bold</b><script>window.bad = 3</script><iframe src="https://example.test"></iframe><form action="https://example.test"><input name="q"></form>\n\n![p](https://example.test/p.png) [guide](https://example.test/guide?a=1), [bad](javascript:window.bad=4), `src/Reports/Weekly.ssl:7`\n');
+	};
+	await app.open("Depths.ssl");
+	await app.sees("Depths of the water");
+	await ask(app, "When is a well dry?");
+	await app.sees(/When is a well dry\?\nWith src\/Wells\/Depths\.ssl[^]*summary "Thoughts"\nRead Wells\/Depths\.ssl\nIsDry tells it\.\nbold\n/, panel);
+	await app.sees(/button "Send"/, panel);
+	expect(agent.asked.length).toBe(1);
+	expect(agent.asked[0]!.split("THE QUESTION:")[1]).toStartWith(`\nWhen is a well dry?\n\nAbout this code from src/Wells/Depths.ssl, the whole script, lines 1-21:\n\`\`\`ssl\n${DEPTHS}`);
+	expect(await app.keyboard()).toBe('textbox "Question for the agent"');
+	await app.seesNo("It is read once.", panel);
+	await app.click("Thoughts");
+	await app.sees("It is read once.", panel);
+	const drawn = `document.querySelector("${panel}")`;
+	expect(await app.measure(`[window.bad ?? 0, ...["img", "script", "iframe", "form[action]", "[onclick]", "[onerror]"].map((each) => ${drawn}.querySelectorAll(each).length), performance.getEntriesByType("resource").filter((each) => each.name.includes("example.test")).length]`)).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+	expect(await app.measure(`[...${drawn}.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")])`)).toEqual([["guide", "https://example.test/guide?a=1"], ["bad", null], ["src/Reports/Weekly.ssl:7", "file-ref://src%2FReports%2FWeekly.ssl%3A7"]]);
+	// A link that leaves is opened beside the app, which stays where it is.
+	await app.measure("void (window.open = (url) => ((window.went = String(url)), null))");
+	await app.click("guide");
+	await app.click("src/Reports/Weekly.ssl:7");
+	await app.sees(/tab "Weekly.ssl".*selected/);
+	await app.sees("Line 7, column 1");
+	expect(await app.measure("[window.bad ?? 0, window.went, location.pathname]")).toEqual([0, "https://example.test/guide?a=1", "/"]);
+	expect(app.git("status", "--porcelain")).toBe("");
+}));
+
+test("what the agent changes is marked in the file, Undo takes back that alone and leaves what one typed, and Keep leaves it", inApp(wells(), async (app) => {
+	agent.answers = async (turn) => {
+		await turn.use("edit", { path: "src/Wells/Depths.ssl", old_text: ':DEFAULT sWell, "";', new_text: ':DEFAULT sWell, "W-01";\n:DEFAULT nOld, 0;' });
+		await turn.use("edit", { path: "src/Reports/Weekly.ssl", old_text: "\taLines := {};", new_text: "\taLines := {};\n\t/* One line for each well;" });
+		await turn.use("create", { path: "src/Rivers/Gauge.ssl", text: ":RETURN 1;\n" });
+		turn.say("The wells have a default now.");
+	};
+	await app.open("Depths.ssl");
+	await app.sees("Depths of the water");
+	await app.keys("mod+end");
+	await app.type("/* Read in May;");
+	await ask(app, "Give it a default");
+	await app.sees("The wells have a default now.", panel);
+	await app.sees(/Changed Wells\/Depths\.ssl \+2 −1\nChanged Reports\/Weekly\.ssl \+1 −0\nCreated Rivers\/Gauge\.ssl \+1\n[^]*3 files changed\n\+4 −1\n/, panel);
+	await app.sees(/tab "Gauge.ssl".*selected/);
+	const listed = REPORT.replace("aLines := {};\n", "aLines := {};\n\t/* One line for each well;\n");
+	expect([app.disk("src/Wells/Depths.ssl"), app.disk("src/Reports/Weekly.ssl"), app.disk("src/Rivers/Gauge.ssl")]).toEqual([DEPTHS, listed, ":RETURN 1;\n"]);
+	await app.open("Depths.ssl");
+	await app.sees(/8 \| :DEFAULT sWell, "W-01";\n *9 \| :DEFAULT nOld, 0;/);
+	expect(await app.measure("document.querySelectorAll('.agent-changed-line').length")).toBe(2);
+	await app.click(".monaco-editor .view-lines");
+	await app.keys("mod+end");
+	await app.type("\n/* And in June;");
+	await app.click("Undo the change in src/Wells/Depths.ssl");
+	await app.seesNo("nOld", ".monaco-editor");
+	expect(await app.measure("document.querySelectorAll('.agent-changed-line').length")).toBe(0);
+	await app.sees(/tab "Depths.ssl, unsaved changes"/);
+	await app.sees("The agent's change is out of Depths.ssl, and what you typed there stays.");
+	await app.click("Keep the change in src/Reports/Weekly.ssl");
+	await app.click("Keep the change in src/Rivers/Gauge.ssl");
+	await app.seesNo("Files the agent changed");
+	await app.click(".monaco-editor .view-lines");
+	await app.keys("mod+s");
+	await app.saved("src/Wells/Depths.ssl", `${DEPTHS}/* Read in May;\n/* And in June;`);
+	expect(app.git("status", "--porcelain", "-uall")).toBe(" M src/Reports/Weekly.ssl\n M src/Wells/Depths.ssl\n?? src/Rivers/Gauge.ssl");
+	expect([app.disk("src/Reports/Weekly.ssl"), app.disk("src/Rivers/Gauge.ssl")]).toEqual([listed, ":RETURN 1;\n"]);
+}));
+
+const LEVEL = ":PROCEDURE Level;\n:PARAMETERS nLevel, nZero;\n\n:IF nLevel < 0;\n\tnLevel := 0;\n:ENDIF;\n\nnZero := 2;\nnLevel := nLevel - nZero;\nnLevel := nLevel * 10;\n\n:RETURN nLevel;\n:ENDPROC;\n";
+
+test("a line that one types while the agent works is not taken away by it, though it reads as one that was there, and it may change the rest", inApp(wells({ files: { "src/Rivers/Level.ssl": LEVEL } }), async (app) => {
+	let typed = () => {};
+	const waits = new Promise<void>((done) => (typed = done));
+	const answers: string[] = [];
+	agent.answers = async (turn) => {
+		await turn.use("read", { path: "src/Rivers/Level.ssl" });
+		turn.say("I have read it.");
+		await waits;
+		answers.push(await turn.use("edit", { path: "src/Rivers/Level.ssl", old_text: ":ENDIF;\n", new_text: "" }));
+		answers.push(await turn.use("edit", { path: "src/Rivers/Level.ssl", old_text: "nZero := 2;", new_text: "nZero := 3;" }));
+		turn.say("The zero is 3 now.");
+	};
+	await app.open("Level.ssl");
+	await app.sees("PROCEDURE Level");
+	await ask(app, "The zero of the gauge is 3");
+	await app.sees("I have read it.", panel);
+	await app.click(".monaco-editor .view-lines");
+	const at = (line: string) => app.keys("mod+g").then(() => app.type(line)).then(() => app.keys("enter"));
+	await at("4");
+	await app.keys("shift+down", "shift+down", "shift+down", "shift+down", "delete");
+	await at("6");
+	await app.keys("end", "enter");
+	await app.type(":IF nLevel > 9;\n:RETURN 9;\n:ENDIF;");
+	typed();
+	await app.sees("The zero is 3 now.", panel);
+	expect(answers[0]).toStartWith("Not changed: the user has been at these lines while you work, and they stay as the user has them.\nYour edit takes away what the user wrote:\n  :ENDIF;\n");
+	expect(answers[1]).toStartWith("Changed src/Rivers/Level.ssl.");
+	await app.click(".monaco-editor .view-lines");
+	await app.keys("mod+s");
+	await app.saved("src/Rivers/Level.ssl", ":PROCEDURE Level;\n:PARAMETERS nLevel, nZero;\n\nnZero := 3;\nnLevel := nLevel - nZero;\nnLevel := nLevel * 10;\n:IF nLevel > 9;\n\t:RETURN 9;\n:ENDIF;\n\n:RETURN nLevel;\n:ENDPROC;\n");
+}));
+
+test("Stop ends the answer at once and what waited to be asked is back in the box, and a server that is away is said so without the key in its words", inApp(wells(), async (app) => {
+	agent.answers = async (turn) => {
+		turn.say("Let me look at every script.");
+		await turn.stopped;
+	};
+	await app.open("Depths.ssl");
+	await app.sees("Depths of the water");
+	await ask(app, "Is it right?");
+	await app.sees("Let me look at every script.", panel);
+	await app.type("And the gauges?");
+	await app.keys("enter");
+	await app.sees("Next: And the gauges?", panel);
+	await app.click("Stop");
+	await app.sees(/Stopped by you[^]*textbox "Question for the agent" \(= "And the gauges\?"[^]*Not sent, because the reply before it was stopped or failed\.[^]*button "Send"/, panel);
+	expect(agent.asked.length).toBe(1);
+
+	agent.answers = async () => ({ error: "Cannot connect to host models.example.test:8006, key sk-1234567890abcdefghijklmnop" });
+	await app.click("Send");
+	await app.sees(/And the gauges\?\n[^]*The agent could not answer\nThe model's server cannot be reached\. Start it, or choose another model; what was said is in Output\.\n/, panel);
+	await app.click("OUTPUT");
+	await app.sees("Cannot connect to host models.example.test:8006", "section[aria-label='Bottom panel']");
+	await app.seesNo("sk-1234567890");
+
+	agent.answers = async (turn) => turn.say("Both are right.");
+	await ask(app, "Once more?");
+	await app.sees(/Once more\?\n[^]*Both are right\.\n/, panel);
+	expect(agent.asked.length).toBe(1);
+	expect(app.git("status", "--porcelain")).toBe("");
+}));
+
+test("an agent that goes round in circles is ended by the app and asked for its closing words, and the button is Stop again while it says them", inApp(wells(), async (app) => {
+	let said = () => {};
+	const enough = new Promise<void>((done) => (said = done));
+	agent.answers = async (turn) => {
+		if (agent.asked.length > 1) {
+			turn.say("The wells are read in ");
+			await enough;
+			return turn.say("one script.");
+		}
+		let ended = false;
+		void turn.stopped.then(() => (ended = true));
+		for (let i = 0; i < 40 && !ended; i++) await turn.use("search", { text: "WELLS" });
+		expect(ended).toBe(true);
+	};
+	await app.open("Depths.ssl");
+	await app.sees("Depths of the water");
+	await ask(app, "Where are the wells read?");
+	await app.sees(/Where are the wells read\?\n[^]*summary "Searched \d+ times"\nThe wells are read in\n[^]*button "Stop"/, panel);
+	await app.seesNo("Stopping…", panel);
+	said();
+	await app.sees(/The wells are read in one script\.\n[^]*button "Send"/, panel);
+	expect(agent.asked.length).toBe(2);
+	expect(app.git("status", "--porcelain")).toBe("");
+}));
+
+test("a ticket that a question names is sent with it once and is left out of a new conversation, and the next morning both conversations are there", inApp(wells({ files: { "docs/tickets/WL-9.md": WELLS["docs/tickets/WL-7.md"]!.replaceAll("WL-7", "WL-9").replaceAll("The weekly list names every well", "The gauges have a list") } }), async (app) => {
+	agent.answers = async (turn) => turn.say(`Earlier questions: ${turn.earlier}.`);
+	const tickets = () => [...agent.asked.at(-1)!.matchAll(/^TICKET (\S+: .+)$/gm)].map((each) => each[1]);
+	/** Asks, and sees that the model has so many earlier questions with it. */
+	const asks = async (question: string, earlier: number) => {
+		await ask(app, question);
+		await app.sees(new RegExp(`${question.replace("?", "\\?")}\\n[^]*Earlier questions: ${earlier}\\.\\n[^]*button "Send"`), panel);
+	};
+	await app.open("Depths.ssl");
+	await app.sees("Depths of the water");
+	await asks("What is open in WL-9?", 0);
+	expect(tickets()).toEqual(["WL-9: The gauges have a list (in progress)"]);
+	await asks("And after that?", 1);
+	// The conversation has it already.
+	expect(tickets()).toEqual([]);
+	await app.sees('button "Leave out WL-9"', panel);
+	await app.click("New conversation");
+	await app.seesNo("WL-9", panel);
+	await asks("What is it for?", 0);
+	expect(tickets()).toEqual([]);
+
+	await app.again();
+	await app.click("Agent");
+	await app.click("Conversation history");
+	await app.click(/\[(\d+)\] option "What is open in WL-9\?/.exec(await app.look())![1]!);
+	await app.sees(/What is open in WL-9\?\n[^]*And after that\?\n[^]*A new session starts here/, panel);
+	await app.seesNo("What is it for?", panel);
+	await asks("Is WL-9 done?", 0);
+	expect(tickets()).toEqual(["WL-9: The gauges have a list (in progress)"]);
+	await app.click("Conversation history");
+	await app.click(/\[(\d+)\] option "What is it for\?/.exec(await app.look())![1]!);
+	await asks("And now?", 0);
+	expect(tickets()).toEqual([]);
+	await app.seesNo("WL-9", panel);
+	await app.sees(/What is it for\?\n[^]*And now\?\n/, panel);
+}));
