@@ -154,7 +154,9 @@ async function freePort(): Promise<number> {
 async function host(folder: string) {
 	const day = JSON.parse(readFileSync(join(folder, "log/day.json"), "utf8"));
 	const info = projectInfo(day.project);
-	const began = Date.now();
+	// A host that is started again in the middle of a day goes on where the day was.
+	const began = Date.parse(day.begun);
+	const before = existsSync(join(folder, "log/record.jsonl")) ? readFileSync(join(folder, "log/record.jsonl"), "utf8").split("\n").filter((line) => line.includes('"kind":"event"')).map((line) => JSON.parse(line).n as number) : [];
 	const log = (kind: string, more: Record<string, unknown> = {}) => appendFileSync(join(folder, "log/record.jsonl"), `${JSON.stringify({ t: Date.now() - began, kind, ...more })}\n`);
 
 	const relay = startRelay(connectionFor(day.model), join(folder, "log/model"), (turn: ModelTurn) => log("model", { ...turn, at: turn.at - began }));
@@ -241,8 +243,8 @@ async function host(folder: string) {
 	};
 	log("begin", { project: day.project, by: day.by, version: day.version, drawnMs: await untilDrawn() });
 
-	let events = 0;
-	let shots = 0;
+	let events = Math.max(0, ...before);
+	let shots = readdirSync(join(folder, "log/shots")).filter((name) => /^\d+\.png$/.test(name)).length;
 	let seen = new Set<string>();
 	const point = async (what: string): Promise<{ x: number; y: number; says: string }> => {
 		const at = /^(\d+),(\d+)$/.exec(what);

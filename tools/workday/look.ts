@@ -67,7 +67,8 @@ function inPage() {
 
 	const look = (within?: string) => {
 		const out: string[] = [];
-		const root = within ? document.querySelector(within) : document.body;
+		// A closed find bar stays on the page as a hidden dialog.
+		const root = within ? [...document.querySelectorAll(within)].find((e) => !e.closest("[aria-hidden=true]")) : document.body;
 		if (!root) return `Nothing on the page fits ${within}.`;
 		let line = "";
 		const flush = () => {
@@ -180,7 +181,7 @@ function inPage() {
 	const front = () => {
 		const at = document.activeElement;
 		const inside = at?.closest(".monaco-editor") ? "the code editor" : at?.closest(".cm-editor") ? "the document editor" : at?.closest(".xterm") ? "the terminal" : !at || at === document.body ? "nothing" : `${roleOf(at)} "${cut(nameOf(at), 60)}"`;
-		const dialogs = [...document.querySelectorAll("[role=dialog],[role=alertdialog],[role=menu]")].filter((d) => onScreen(box(d))).map((d) => cut(clean(d.getAttribute("aria-label") || (d as HTMLElement).innerText), 120));
+		const dialogs = [...document.querySelectorAll("[role=dialog],[role=alertdialog],[role=menu]")].filter((d) => !d.closest("[aria-hidden=true]") && onScreen(box(d))).map((d) => cut(clean(d.getAttribute("aria-label") || (d as HTMLElement).innerText), 120));
 		const notices = [...document.querySelectorAll<HTMLElement>(".toast")].filter((t) => onScreen(box(t))).map((t) => `${t.classList.contains("error") ? "ERROR " : ""}${cut(clean(t.querySelector<HTMLElement>(".toast-text")?.innerText ?? t.innerText), 300)}`);
 		const editors = [...document.querySelectorAll(".monaco-editor,.cm-editor")].filter((e) => onScreen(box(e)) && box(e).height > 60).length;
 		return { keyboard: inside, dialogs, notices, editors, stood: stood.splice(0) };
