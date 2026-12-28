@@ -916,7 +916,7 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 		const ws = workspaceOf({ "/ws/docs/notes.md": `Some words.\n\n${FLOW}\n\nMore words.\n` });
 		await openFile("/ws/docs/notes.md");
 		flush();
-		registerLiveEditor(0, { path: "/ws/docs/notes.md", getPosition: () => ({ lineNumber: 3, column: 1 }), getSelectedText: () => FLOW } as any);
+		registerLiveEditor(0, { path: "/ws/docs/notes.md", getPosition: () => ({ lineNumber: 3, column: 1 }), getSelection: () => ({ startLineNumber: 3 }), getSelectedText: () => FLOW } as any);
 		clipboardIs(async () => "not a flowchart");
 		pickRow("Selected text in notes.md");
 		runCommand("import-mermaid-plan");
@@ -931,6 +931,46 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 			["Choose a file…", "A .mmd or .md file of the workspace"],
 		]);
 		expect(texts(ws.writes[0]![1])).toEqual(["Start", "Check the sample", "End"]);
+	});
+
+	test("the lines that were not understood are named by their place in the document, and are in the Output", async () => {
+		const broken = "flowchart TD\n  a[Read the gauge] --> b{Dry?}\n  call --> c{Level above 3 m?}";
+		const document = `# Wells\n\nFirst this.\n\n\`\`\`mermaid\n${FLOW}\n\`\`\`\n\n\`\`\`mermaid\n\n${broken}\n  b --> call a\n\`\`\`\n`;
+		const line = (text: string) => document.split("\n").findIndex((each) => each.includes(text)) + 1;
+		const output = () => snapshot(state).outputEntries.map((e) => [e.level, e.text]);
+		const [first, second] = [line("call -->"), line("--> call a")];
+		const both = [
+			["info", `Imported Mermaid flowchart to design/Sample check.plan.json (2 nodes). Lines ${first} and ${second} were not understood.`],
+			["warn", `Line ${first}: call --> c{Level above 3 m?}`],
+			["warn", `Line ${second}: b --> call a`],
+		];
+		const files = { "/ws/docs/wells.md": document, "/ws/docs/gauge.mmd": `${broken}\n` };
+		const imported = async (row: string | RegExp, before: () => void = () => {}) => {
+			resetAll();
+			const ws = workspaceOf(files);
+			askHandler = () => "Sample check";
+			await openFile("/ws/docs/wells.md");
+			flush();
+			before();
+			pickRow(row);
+			runCommand("import-mermaid-plan");
+			await until(() => ws.writes.length > 0);
+			await until(() => notices().length > 0);
+			expect(texts(ws.writes[0]![1])).toEqual(["Read the gauge", "Dry?"]);
+			return output();
+		};
+		// From the document at hand, by its block and by what is selected in it, and from a file that is chosen.
+		expect(await imported(`Flowchart in wells.md, lines ${line(broken.split("\n")[1]!) - 3}–${second + 1}`)).toEqual(both);
+		const selection = { startLineNumber: first - 2 };
+		expect(await imported("Selected text in wells.md", () => registerLiveEditor(0, { path: "/ws/docs/wells.md", getPosition: () => ({ lineNumber: 3, column: 1 }), getSelection: () => selection, getSelectedText: () => broken } as any))).toEqual([
+			["info", `Imported Mermaid flowchart to design/Sample check.plan.json (2 nodes). Line ${first} was not understood.`],
+			both[1]!,
+		]);
+		expect(await imported(/^Choose a file|^Flowchart at lines 1\d/, () => (browseHandler = () => ({ path: "/ws/docs/wells.md", rel: "docs/wells.md" })))).toEqual(both);
+		expect(await imported("Choose a file…", () => (browseHandler = () => ({ path: "/ws/docs/gauge.mmd", rel: "docs/gauge.mmd" })))).toEqual([
+			["info", "Imported Mermaid flowchart to design/Sample check.plan.json (2 nodes). Line 3 was not understood."],
+			["warn", "Line 3: call --> c{Level above 3 m?}"],
+		]);
 	});
 
 	test("a clipboard this window may not read: the row says so, and picking it says so plainly; nothing is asked or written", async () => {

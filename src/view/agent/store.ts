@@ -1,5 +1,5 @@
 // The Agent panel's state: opencode's status, models, the conversation.
-import { createStore, snapshot } from "solid-js";
+import { createSignal, createStore, snapshot } from "solid-js";
 import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
 import { contextBudget, SMALL_BUDGET, type ContextBudget } from "../../shared/contextBudget";
 import type {
@@ -317,7 +317,9 @@ export const [agent, setAgent] = createStore({
  * just changed away from). The panel compares this count from before the turn with the one after.
  */
 let chatEpoch = 0;
-export const chatSessionEpoch = () => chatEpoch;
+const [ended, setEnded] = createSignal(0);
+/** Read where something is drawn, it is read again when the session ends: what goes along with a question is drawn from it. */
+export const chatSessionEpoch = () => (ended(), chatEpoch);
 
 /**
  * What the transcript says where a session ended: a note of its own, drawn as a line across the thread (Agent.tsx).
@@ -353,7 +355,7 @@ function dropChatSession(
 	s.chatSession = null;
 	s.pendingPermissions = [];
 	s.pendingForms = [];
-	chatEpoch++;
+	setEnded(++chatEpoch);
 	if (closeRemote && prevSession) {
 		void backend.agent("closeSession", [prevSession]).catch(() => {});
 	}

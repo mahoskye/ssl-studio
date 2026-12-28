@@ -292,12 +292,15 @@ export type HistoryStats = {
 	dbBytes: number;
 };
 
+/** What text typed in Settings or Customizations is called by, before its place there: `settings:user:json:/…/settings.json`. */
+export const IN_SETTINGS = "settings:";
+
 /**
  * A document's text that is not on disk, as the app keeps it while its folder is not open (ADR 0042), so that
  * closing the window loses nothing and asks nothing.
  */
 export type KeptText = {
-	/** The file, or `untitled:Name` for a document that has no file yet. */
+	/** The file, `untitled:Name` for a document that has no file yet, or `settings:…` for what is typed in Settings. */
 	path: string;
 	/** The document's text. */
 	text: string;
@@ -773,11 +776,12 @@ export interface BackendApi {
 	 * Keeps the text of documents that is not on disk, and forgets what was kept for the paths in `drop`: those
 	 * saved since, discarded, or closed (ADR 0042). `root` is the folder the documents belong to: the open one, or
 	 * one that was open in this run, since what is typed while another folder is being opened still belongs to the
-	 * folder being left. Done when all of it is written; fails when a text could not be.
+	 * folder being left. Done when all of it is written; fails when a text could not be. With `IN_SETTINGS` as `root`
+	 * it is what is typed in Settings and Customizations, which belongs to no folder and is kept with none open too.
 	 */
 	unsavedKeep(root: string, keep: KeptText[], drop: string[]): Promise<void>;
-	/** The unsaved text kept for the open folder, to be shown again as it was left. */
-	unsavedKept(): Promise<KeptText[]>;
+	/** The unsaved text kept for the open folder, to be shown again as it was left; with `IN_SETTINGS`, what was typed there. */
+	unsavedKept(from?: typeof IN_SETTINGS): Promise<KeptText[]>;
 	/** README.md, AGENTS.md and project.toml, then the Markdown and plans in the project's docs and plans folders. */
 	docs(options?: { templatesFolder?: string }): Promise<DocFile[]>;
 	/** Folders whose doc listing exceeded the deterministic cap, with exact total file counts. */

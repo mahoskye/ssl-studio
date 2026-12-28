@@ -41,6 +41,9 @@ test("Health counts what is wrong in the script in front, leads to its procedure
 	await app.sees("Line 3, column 1");
 	expect(await app.keyboard()).toBe("the code editor");
 	await app.click("hungarian_notation 1");
+	await app.sees(/tab "PROBLEMS 2"[^]*Variable 'level'/, bottom);
+	await app.seesNo("Unclosed '('", bottom);
+	await app.click("hungarian_notation only");
 	await app.sees(/tab "PROBLEMS 2"[^]*Unclosed '\('[^]*Variable 'level'/, bottom);
 	await press(app, bottom, /Variable 'level'/);
 	// The name is chosen there, so what is typed takes its place.

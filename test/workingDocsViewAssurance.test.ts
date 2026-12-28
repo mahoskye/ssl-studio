@@ -3674,7 +3674,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 				try {
 					flush();
 					await new Promise((r) => setTimeout(r, 220));
-					await viewDocs.appendNoteToTicket("LIMS-77", "Agent summary");
+					await viewDocs.appendNoteToTicket("LIMS-77", "Agent note", "Agent summary");
 				} finally {
 					stop?.();
 				}

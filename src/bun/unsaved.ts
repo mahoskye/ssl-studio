@@ -4,7 +4,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { KeptText } from "../shared/protocol";
+import { IN_SETTINGS, type KeptText } from "../shared/protocol";
 import { renameReplacing } from "./atomic";
 import { isEncoding } from "./encoding";
 import { historyKey } from "./history";
@@ -31,7 +31,9 @@ export class UnsavedPathError extends Error {
 
 /** What a document with no file yet is called: `untitled:Untitled-1`. */
 const UNTITLED = /^untitled:[^/\\\0]{1,200}$/;
-const KEPT_FILE = /^[fu]-[0-9a-f]{16}\.json$/;
+/** What is typed in Settings or in Customizations. Its file may be outside every folder: it is a name here, and nothing is read or written there. */
+const isInSettings = (path: string) => path.startsWith(IN_SETTINGS) && path.length > IN_SETTINGS.length;
+const KEPT_FILE = /^[fsu]-[0-9a-f]{16}\.json$/;
 
 const hash = (text: string) => createHash("sha1").update(text).digest("hex").slice(0, 16);
 
@@ -39,7 +41,7 @@ const hash = (text: string) => createHash("sha1").update(text).digest("hex").sli
 const stores = new Serial();
 
 /** What one kept file holds. `path` is the file's place in its folder, as it is written there. */
-type Stored = { v: 1; path?: string; untitled?: string; text: string; saved?: { text: string; mtime: number }; language?: string; encoding?: string };
+type Stored = { v: 1; path?: string; untitled?: string; settings?: string; text: string; saved?: { text: string; mtime: number }; language?: string; encoding?: string };
 
 async function atomicWrite(path: string, content: string): Promise<void> {
 	mkdirSync(dirname(path), { recursive: true });
@@ -99,9 +101,10 @@ export class Unsaved {
 	}
 
 	/** Where a document's text is kept, and the name it is known by there. A path that is neither in the folder nor a document without a file has no place. */
-	private place(root: string, path: string): { file: string; name: { path: string } | { untitled: string } } {
+	private place(root: string, path: string): { file: string; name: { path: string } | { untitled: string } | { settings: string } } {
 		if (typeof path !== "string" || !path) throw new UnsavedPathError("unsaved text was given no document to be kept for");
 		if (UNTITLED.test(path)) return { file: join(this.dir(root), `u-${hash(path)}.json`), name: { untitled: path } };
+		if (isInSettings(path)) return { file: join(this.dir(root), `s-${hash(path)}.json`), name: { settings: path } };
 		const lexInside = isPathInsideRoot(root, path, true);
 		const realRoot = realOrResolved(root);
 		const realPath = realOrResolved(path);
@@ -126,7 +129,7 @@ export class Unsaved {
 					// Not given this time: the one given before, from here or, after a restart, from the kept file.
 					let existing: Stored | undefined;
 					const readPrev = async () => (existing ??= await readStored(file));
-					const saved = "path" in name ? (savedOf(doc) ?? this.bases.get(file) ?? savedOf(await readPrev())) : undefined;
+					const saved = !("untitled" in name) ? (savedOf(doc) ?? this.bases.get(file) ?? savedOf(await readPrev())) : undefined;
 					if (saved) this.bases.set(file, saved);
 					const encoding =
 						"path" in name
@@ -179,8 +182,9 @@ export class Unsaved {
 				const stored = await readStored(join(dir, name));
 				if (!stored) continue;
 				const untitled = name.startsWith("u-");
-				const path = untitled ? stored.untitled : typeof stored.path === "string" && stored.path ? join(resolve(root), stored.path) : undefined;
-				if (!path || (untitled ? !UNTITLED.test(path) : !isPathInsideRoot(root, path, true))) continue;
+				const settings = name.startsWith("s-");
+				const path = untitled ? stored.untitled : settings ? stored.settings : typeof stored.path === "string" && stored.path ? join(resolve(root), stored.path) : undefined;
+				if (!path || (untitled ? !UNTITLED.test(path) : settings ? !isInSettings(path) : !isPathInsideRoot(root, path, true))) continue;
 				const saved = untitled ? undefined : savedOf(stored);
 				const encoding = untitled ? undefined : encodingOfStored(stored);
 				kept.push({

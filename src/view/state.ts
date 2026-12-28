@@ -51,6 +51,7 @@ import { carryUndo, dropUndo } from "./editor/carryUndo";
 import { clearEditorViewStates } from "./editor/EditorGroup";
 import { forgetPath, keepPlaces, placesGoAlong, placesShown } from "./editor/places";
 import { invalidateImageCache } from "./editor/imageResolve";
+import { keepDraftsOnLeave, leaveDraftsKept } from "./settings/drafts";
 import { hasConflictMarks } from "../shared/gitStatus";
 import { baseName, dirName, isInside, plainFileError } from "../shared/paths";
 import { lineEnds } from "../shared/fileKind";
@@ -805,6 +806,7 @@ export function keepUnsavedSoon(after = KEEP_AFTER) {
  */
 export function keepUnsavedOnLeave() {
 	commitPendingEdits();
+	keepDraftsOnLeave();
 	const todo = unsavedToKeep();
 	if (todo) void backend.unsavedKeep(todo.root, todo.keep, todo.drop).catch(() => undefined);
 }
@@ -5033,6 +5035,7 @@ on("closeRequested", async () => {
 	closePromptOpen = true;
 	try {
 		await flushDebugPersistedState();
+		if (!(await leaveDraftsKept())) return;
 		if (await leaveUnsavedKept("Closing the window would lose them.")) await backend.closeWindow();
 	} finally {
 		closePromptOpen = false;

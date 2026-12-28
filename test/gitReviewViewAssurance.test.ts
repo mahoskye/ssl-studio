@@ -327,6 +327,7 @@ function createMockModel(text: string, language: string, uri?: MockUri) {
 		onDidChangeOptions: () => ({ dispose: () => {} }),
 		onWillDispose: () => ({ dispose: () => {} }),
 		detectIndentation: () => {},
+		deltaDecorations: (_gone: string[], drawn: unknown[]) => drawn.map((_, at) => `place ${at}`),
 		isDisposed: () => disposed,
 		dispose: () => {
 			disposed = true;
@@ -1304,6 +1305,25 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 		);
 	});
 
+	test("no words stand over a conflict in a folder that is read-only, where nothing could be taken", async () => {
+		const { useConflictMarks } = await import("../src/view/editor/conflictMarks");
+		createRoot((dispose) => (useConflictMarks(noopProxy({ getModel: () => null, createDecorationsCollection: () => ({ set() {}, clear() {} }) }) as any), dispose))();
+		const provider = lensProviders.find(([language]) => language === "*")![1];
+		const words = (path: string) => (provider.provideCodeLenses(createMockModel("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n", "ssl", MockUri.file(path)))?.lenses ?? []).length;
+		setState((s) => {
+			s.workspace = { id: "ws-words", root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }, { path: "/rain", name: "rain", readOnly: true }] };
+		});
+		flush();
+		expect(["/ws/Due.ssl", "/rain/Due.ssl", "/rainy/Due.ssl"].map(words)).toEqual([3, 0, 3]);
+		setState((s) => void (s.workspace!.folders![1]!.readOnly = false));
+		flush();
+		expect(words("/rain/Due.ssl")).toBe(3);
+		setState((s) => {
+			s.workspace = null;
+		});
+		flush();
+	});
+
 	test("[REQ-26] the words over a conflict are asked for again when the keyboard leaves the editor, and a second conflict is shown as text again", async () => {
 		const { useConflictMarks } = await import("../src/view/editor/conflictMarks");
 		const { markdownMode, setConflictedPaths, setMarkdownMode } = await import("../src/view/state");
@@ -1482,7 +1502,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 			async () => {
 				const { gitCreateBranchForRepo } = await import("../src/view/commands");
 				const { refreshGit, savedForCommit, stageSettled } = await import("../src/view/git");
-				const { afterLastConflict, takeSide } = await import("../src/view/editor/conflictMarks");
+				const { afterLastConflict } = await import("../src/view/editor/conflictMarks");
 				const { markdownMode, setTableTextMode, tableTextMode } = await import("../src/view/state");
 				setState((s) => {
 					s.workspace = ws;
@@ -1560,7 +1580,6 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				expect(notice.now!()).toBeNull();
 				// Settled and staged, it is a table again, as it was before the merge.
 				expect(tableTextMode("/ws/settings.csv")).toBe(false);
-				expect(typeof takeSide).toBe("function");
 
 				// A branch named in words gets hyphens.
 				askHandler = async () => "MET-103 reminders";

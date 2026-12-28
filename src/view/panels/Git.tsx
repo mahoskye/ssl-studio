@@ -1509,7 +1509,7 @@ export function GitPanel() {
 	const appendTicketChangelog = async (key: string) => {
 		const md = buildTicketChangelog(key);
 		if (!md) return notify(`No local commits mentioning ${key} to append.`);
-		await appendNoteToTicket(key, md);
+		await appendNoteToTicket(key, "Commits", md);
 	};
 	const moreMenuItems = (): MenuItem[] => {
 		const ro = repoReadOnly();
@@ -1784,6 +1784,12 @@ export function GitPanel() {
 			</Row>
 		);
 	};
+	/** The files of a part. A row is the same element for as long as its file is in the part: a press on it holds while git is looked at again. */
+	const FileRows = (props: { files: GitFile[]; staged: boolean }) => (
+		<For each={props.files.slice(0, ROWS_SHOWN)} keyed={(file) => file.path}>
+			{(file) => <FileRow file={file()} staged={props.staged} />}
+		</For>
+	);
 	const GitTreeNodeView = (props: { node: GitTreeNode; staged: boolean; depth: number; isMerge?: boolean }) => {
 		const repoCtx = useContext(GitRepoContext);
 		const nodeRoot = () => repoCtx?.root() ?? (currentRepoRoot() || undefined);
@@ -2370,7 +2376,7 @@ export function GitPanel() {
 											<Show when={!isCollapsed(`${foldKey()}:merge`)}>
 												<Show
 													when={treeView()}
-													fallback={<For each={rConflicts().slice(0, ROWS_SHOWN)}>{(file) => <FileRow file={file} staged={false} />}</For>}
+													fallback={<FileRows files={rConflicts()} staged={false} />}
 												>
 													<For each={rConflictTree()} keyed={(node) => node.key}>
 														{(node) => <GitTreeNodeView node={node()} staged={false} depth={0} isMerge={true} />}
@@ -2398,7 +2404,7 @@ export function GitPanel() {
 											<Show when={!isCollapsed(`${foldKey()}:staged`)}>
 												<Show
 													when={treeView()}
-													fallback={<For each={rStaged().slice(0, ROWS_SHOWN)}>{(file) => <FileRow file={file} staged={true} />}</For>}
+													fallback={<FileRows files={rStaged()} staged={true} />}
 												>
 													<For each={rStagedTree()} keyed={(node) => node.key}>
 														{(node) => <GitTreeNodeView node={node()} staged={true} depth={0} />}
@@ -2436,7 +2442,7 @@ export function GitPanel() {
 											<Show when={!isCollapsed(`${foldKey()}:changes`)}>
 												<Show
 													when={treeView()}
-													fallback={<For each={rOrdinary().slice(0, ROWS_SHOWN)}>{(file) => <FileRow file={file} staged={false} />}</For>}
+													fallback={<FileRows files={rOrdinary()} staged={false} />}
 												>
 													<For each={rChangesTree()} keyed={(node) => node.key}>
 														{(node) => <GitTreeNodeView node={node()} staged={false} depth={0} />}
@@ -2706,7 +2712,7 @@ export function GitPanel() {
 								<Show when={!isCollapsed("sec:merge")}>
 									<Show
 										when={treeView()}
-										fallback={<For each={conflicts().slice(0, ROWS_SHOWN)}>{(file) => <FileRow file={file} staged={false} />}</For>}
+										fallback={<FileRows files={conflicts()} staged={false} />}
 									>
 										<For each={conflictTree()} keyed={(node) => node.key}>
 											{(node) => <GitTreeNodeView node={node()} staged={false} depth={0} isMerge={true} />}
@@ -2729,7 +2735,7 @@ export function GitPanel() {
 								<Show when={!isCollapsed("sec:staged")}>
 									<Show
 										when={treeView()}
-										fallback={<For each={staged().slice(0, ROWS_SHOWN)}>{(file) => <FileRow file={file} staged={true} />}</For>}
+										fallback={<FileRows files={staged()} staged={true} />}
 									>
 										<For each={stagedTree()} keyed={(node) => node.key}>
 											{(node) => <GitTreeNodeView node={node()} staged={true} depth={0} />}
@@ -2762,7 +2768,7 @@ export function GitPanel() {
 								<Show when={!isCollapsed("sec:changes")}>
 									<Show
 										when={treeView()}
-										fallback={<For each={ordinaryChanges().slice(0, ROWS_SHOWN)}>{(file) => <FileRow file={file} staged={false} />}</For>}
+										fallback={<FileRows files={ordinaryChanges()} staged={false} />}
 									>
 										<For each={changesTree()} keyed={(node) => node.key}>
 											{(node) => <GitTreeNodeView node={node()} staged={false} depth={0} />}

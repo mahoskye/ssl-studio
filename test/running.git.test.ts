@@ -74,7 +74,7 @@ test("files that are chosen together are staged as one, a renamed one goes back 
 	renameSync(join(folder, "docs/specs/weekly-list.md"), join(folder, "docs/specs/Größe v1.2.md"));
 	for (const path of ["AGENTS.md", "docs/AGENTS.md", "registry/wells.csv"]) appendFileSync(join(folder, path), "More\n");
 } }, async (app) => {
-	const ALL = "AGENTS.md M, AGENTS.md docs M, weekly-list.md docs/specs D, wells.csv registry M, seed.sql schema D, Größe v1.2.md docs/specs U";
+	const ALL = "AGENTS.md M, AGENTS.md docs M, Größe v1.2.md docs/specs U, weekly-list.md docs/specs D, wells.csv registry M, seed.sql schema D";
 	const before = app.git("status", "--porcelain");
 	await app.keys("mod+alt+g");
 	await lists(app, `Changes: ${ALL}`);
@@ -89,9 +89,9 @@ test("files that are chosen together are staged as one, a renamed one goes back 
 
 	// From the first to the third with Shift, then all, then none.
 	await app.click(await row(app, "Changes", "AGENTS.md M"), CTRL);
-	await app.click(await row(app, "Changes", "weekly-list.md"), SHIFT);
+	await app.click(await row(app, "Changes", "Größe v1.2.md"), SHIFT);
 	await app.click("Stage 3 files");
-	await lists(app, "Staged Changes: AGENTS.md M, AGENTS.md docs M, weekly-list.md docs/specs D | Changes: wells.csv registry M, seed.sql schema D, Größe v1.2.md docs/specs U");
+	await lists(app, "Staged Changes: AGENTS.md M, AGENTS.md docs M, Größe v1.2.md docs/specs A | Changes: weekly-list.md docs/specs D, wells.csv registry M, seed.sql schema D");
 	await app.hover("Changes");
 	await app.click("Stage All Changes");
 	await lists(app, "Staged Changes: AGENTS.md M, AGENTS.md docs M, Größe v1.2.md docs/specs R, wells.csv registry M, seed.sql schema D");
@@ -204,7 +204,7 @@ test("a file is let go of only after the question, with what was typed and not w
 	await app.keys("mod+end");
 	await app.type("/* Typed;");
 	await app.keys("mod+alt+g");
-	const ALL = "Staged Changes: Depths.ssl src/Wells M | Changes: AGENTS.md M, wells.csv registry M, Depths.ssl src/Wells M, Notes v1.2.txt U";
+	const ALL = "Staged Changes: Depths.ssl src/Wells M | Changes: AGENTS.md M, Notes v1.2.txt U, wells.csv registry M, Depths.ssl src/Wells M";
 	await lists(app, ALL);
 	await app.hover(await row(app, "Changes", "Depths.ssl"));
 	await app.click("Discard the changes to Depths.ssl");

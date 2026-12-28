@@ -86,10 +86,10 @@ test("a script that writes shows the rows it would change, and the next run find
 	expect(await grid(app, ".debug-diff-list")).toBe(CHANGED);
 	await app.click("Run and Debug");
 	await app.click("Rollback writes");
+	await app.click("#debug-subtab-console");
 	await app.click("Run SQL");
-	// A run begins at the grid.
-	await app.sees(/tab "Result Grid" \(selected/);
-	await app.click("DB Diff 2");
+	// A run that gives no rows has what it changed in front.
+	await app.sees(/tab "DB Diff 2" \(selected/);
 	expect(await grid(app, ".debug-diff-list")).toBe(CHANGED);
 	// Without the readings of the sample there is nothing in them to change, and the wells are left out as well.
 	await app.click("SQL FIXTURES 4/4");
