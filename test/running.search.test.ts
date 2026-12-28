@@ -28,6 +28,8 @@ const finds = async (app: RunningApp, says: string, list: string[]) => {
 		return (now = `${status}: ${(await files(app)).join(", ")}`) === wanted;
 	});
 };
+/** Until the results stand under the names of their procedures. Those come after the results, and move them down under the pointer. */
+const placed = (app: RunningApp, name: string) => app.sees(new RegExp(`^${name}$`, "m"), "[aria-label='Search results']");
 
 test("a search takes the case, whole words, a pattern and the files that are named into account, each by itself and together", inApp({ files: STATIONS }, async (app) => {
 	await app.keys("mod+shift+f");
@@ -54,6 +56,14 @@ test("a search takes the case, whole words, a pattern and the files that are nam
 	await app.keys("alt+r", "mod+a");
 	await app.type("n\\w+fall|S-0[12],$");
 	await finds(app, "2 results in 2 files", ["stations.csv registry 1", "Totals.ssl src/Rain 1"]);
+	// The three switches together: the pattern, then in just this case, then as whole words too.
+	await app.keys("mod+a");
+	await app.type("R\\w+f|s-0[12],$");
+	await finds(app, "3 results in 2 files", ["stations.csv registry 1", "Totals.ssl src/Rain 2"]);
+	await app.keys("alt+c");
+	await finds(app, "2 results in 1 file", ["Totals.ssl src/Rain 2"]);
+	await app.keys("alt+w");
+	await finds(app, "1 result in 1 file", ["Totals.ssl src/Rain 1"]);
 	await app.keys("mod+a");
 	await app.type("n(rain");
 	await app.sees(/== alert/);
@@ -64,6 +74,7 @@ test("a file of the results is folded and opened, F4 goes through the matches, a
 	await app.keys("mod+shift+f");
 	await app.type("rain");
 	await app.sees("11 results in 5 files");
+	await placed(app, "RainOf");
 	const all = await rows(app);
 	expect(all).toHaveLength(15);
 	await app.click("Totals.ssl src/Rain");
@@ -108,6 +119,7 @@ test("a word is replaced in one file and then in all others of two folders, but 
 	await app.click("Replace");
 	await app.type("sluice");
 	await finds(app, "14 results in 6 files", ["gauges.md wells/docs 6", "gauges.csv wells/registry 1", "Levels.ssl wells/src/Rivers 2", "v1.2 old.ssl wells/src/Rivers 3", "Levels.ssl stations 1", "rain.md stations 1"]);
+	await placed(app, "Old");
 	await app.hover("2 /* weir becomes sluice two;");
 	await app.click("Dismiss match on line 2");
 	await app.sees("13 results in 6 files");
@@ -136,7 +148,7 @@ test("a pattern is replaced as the preview shows it, in an open file only in the
 	const [a, b, c] = ["src/A.ssl", "src/B.ssl", "src/C.txt"].map((path) => app.disk(path)) as [string, string, string];
 	await app.open("A.ssl");
 	await app.sees("1 | /* A;");
-	await app.keys("mod+end");
+	await app.toEnd();
 	await app.type('/* Level("G-03", 1);');
 	await app.keys("mod+shift+h", "alt+r");
 	await app.type('level\\("(.*?)", (\\d)\\)');
@@ -176,22 +188,22 @@ test("the word chosen in the editor is what is searched for, in the folder that 
 	await app.keys("mod+shift+f");
 	await app.sees('textbox "Search" (= "gauge", HAS THE KEYBOARD)');
 	await finds(app, "7 results in 6 files", ["list.md wells/docs 1", "gauge.ssl wells/src 1", "Depths.ssl wells/src/Wells 2", "Depths.ssl wells/src/Wells Old 1", "gauges.md stations 1", "Depths.ssl stations/src 1"]);
-	const inFolder = async (name: string) => {
+	const inFolder = async (name: string, which?: number) => {
 		await app.keys("mod+shift+e");
-		const at = (await app.look("[data-panel=explorer]")).match(new RegExp(`\\[(\\d+)\\] treeitem "${name}`))![1]!;
-		await app.click(at, RIGHT);
+		await app.click(await app.in("[data-panel=explorer]", name, which), RIGHT);
 		await app.click("Find in folder…");
 	};
 	// Two folders of the workspace have a src: the one that was pressed is meant.
 	await inFolder("stations");
 	await finds(app, "2 results in 2 files · filtered", ["gauges.md stations 1", "Depths.ssl stations/src 1"]);
-	await inFolder("src");
+	await inFolder("src", 1);
 	await finds(app, "4 results in 3 files · filtered", ["gauge.ssl wells/src 1", "Depths.ssl wells/src/Wells 2", "Depths.ssl wells/src/Wells Old 1"]);
 	await app.click("Search only in Open Editors");
 	await finds(app, "1 result in 1 file · open editors", ["gauge.ssl wells/src 1"]);
 	// A click shows the place and leaves the keyboard in the list, so that the arrows go on.
 	await app.click("Search only in Open Editors");
 	await finds(app, "4 results in 3 files · filtered", ["gauge.ssl wells/src 1", "Depths.ssl wells/src/Wells 2", "Depths.ssl wells/src/Wells Old 1"]);
+	await placed(app, "DepthOf");
 	await app.click('3 :RETURN "gauge";');
 	await app.sees('3 | :RETURN "gauge";');
 	await app.sees(/tab "Depths\.ssl, opened for a look/);

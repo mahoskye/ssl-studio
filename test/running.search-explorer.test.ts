@@ -1,7 +1,7 @@
 // The Explorer, in the running app: what it lists, and files that are made, moved, copied and dragged in it. What is
 // dragged of the tabs is here too.
 import { expect, test } from "bun:test";
-import type { Browser, Point } from "../tools/workday/browser";
+import type { Point } from "../tools/workday/browser";
 import { CTRL, inApp, type RunningApp, SHIFT } from "./runningApp";
 
 /** The tree as it stands, a row after the other: a folder with whether it is open, and what else is said of a row. */
@@ -11,37 +11,15 @@ const stands = (app: RunningApp, wanted: string[]) => {
 	let now: string[] = [];
 	return app.until(() => `the tree is\n${wanted.join("\n")}\nIt is\n${now.join("\n")}`, async () => (now = await tree(app)).join("\n") === wanted.join("\n"));
 };
-/** The number `look` gives a row, by its name and which of them it is when there are two: a tab may have the name as well. */
-const row = async (app: RunningApp, name: string, which = 0) => {
-	let at: string | undefined;
-	await app.until(`a row ${name}`, async () => Boolean((at = [...(await app.look("[data-panel=explorer]")).matchAll(/^\[(\d+)\] treeitem "(.*?)"/gm)].filter((found) => found[2] === name)[which]?.[1])));
-	return at!;
-};
-/**
- * Drags, and lets go only when the place shows that it takes what is held (`shown`). `RunningApp.drag` lets go at once, which
- * is before the browser has asked the place: nothing was ever dropped.
- */
-const carry = async (app: RunningApp, from: string, to: string | Point, shown: string) => {
-	const { browser, at } = app as unknown as { browser: Browser; at(what: string | Point): Promise<Point> };
-	const start = await at.call(app, from);
-	const end = await at.call(app, to);
-	const mouse = (type: string, place: Point, more = {}) => browser.send("Input.dispatchMouseEvent", { type, ...place, button: "left", ...more });
-	await browser.move(start);
-	await mouse("mousePressed", start, { clickCount: 1 });
-	for (let step = 1; step <= 4; step++) await mouse("mouseMoved", { x: start.x + ((end.x - start.x) * step) / 4, y: start.y + ((end.y - start.y) * step) / 4 }, { buttons: 1 });
-	await app.until(`${shown} is there`, async () => {
-		for (const x of [end.x + 1, end.x]) await mouse("mouseMoved", { ...end, x }, { buttons: 1 });
-		return app.measure<boolean>(`Boolean(document.querySelector(${JSON.stringify(shown)}))`);
-	});
-	await mouse("mouseReleased", end, { clickCount: 1 });
-};
+/** The rows of the Explorer: a tab may have the same name. */
+const TREE = "[data-panel=explorer]";
 
 test("the tree leaves out what a build makes, and a file or folder is made by a path, but not over one that is there", inApp({
 	files: { "src/Wells/Dry.ssl": "/* Dry;\n", ".vscode/settings.json": "{}\n", ".gitignore": "logs/\n", "logs/a.txt": "a\n", "node_modules/m/x.js": "x", "dist/x.js": "x", "docs/list.csv": "a\n" },
 	git: true,
 }, async (app) => {
 	await stands(app, [".vscode (closed)", "docs (closed)", "logs (closed)", "src (closed)", ".gitignore"]);
-	await app.click(await row(app, "src"));
+	await app.click(await app.in(TREE, "src"));
 	await app.click("New file");
 	await app.sees("New file in src");
 	await app.type("Wells/Dry.ssl");
@@ -51,13 +29,13 @@ test("the tree leaves out what a build makes, and a file or folder is made by a 
 	await app.type("Wells/North/v1.2 Levels.ssl");
 	await app.keys("enter");
 	await app.until("the file is open", async () => (await app.keyboard()) === "the code editor");
-	await stands(app, [".vscode (closed)", "docs (closed)", "logs (closed)", "src (expanded)", "Wells (expanded)", "North (expanded)", "v1.2 Levels.ssl (selected)", "Dry.ssl", ".gitignore"]);
+	await stands(app, [".vscode (closed)", "docs (closed)", "logs (closed)", "src (expanded)", "Wells (expanded)", "North (expanded)", "v1.2 Levels.ssl U (selected)", "Dry.ssl", ".gitignore"]);
 	expect(app.disk("src/Wells/North/v1.2 Levels.ssl")).toBe("");
 	await app.type("/* Levels;");
 	await app.keys("mod+s");
 	await app.saved("src/Wells/North/v1.2 Levels.ssl", "/* Levels;");
 	// A folder is where one goes on: the keyboard is on it. Escape makes nothing.
-	await app.click(await row(app, "docs"));
+	await app.click(await app.in(TREE, "docs"));
 	await app.click("New folder");
 	await app.type("maps/old");
 	await app.keys("enter");
@@ -76,27 +54,27 @@ const WELLS = "# Wells\n\n[Depths](../src/Wells/Depths.ssl), [dry](../src/Wells/
 test("several files are chosen and copied beside one of the same name, then cut and pasted, and one whose name is taken stays where it was", inApp({
 	files: { "src/Wells/Depths.ssl": "/* Depths;\r\n", "src/Wells/Dry.ssl": "/* Dry;\n", "src/Wells/v1.2 Old.ssl": "/* Old;\n", "src/Reports/Dry.ssl": "/* Other;\n", "docs/wells.md": WELLS, "docs/maps/north.md": "# North\n" },
 }, async (app) => {
-	for (const name of ["src", "Wells"]) await app.click(await row(app, name));
-	await app.click(await row(app, "Depths.ssl"));
-	await app.click(await row(app, "v1.2 Old.ssl"), SHIFT);
+	for (const name of ["src", "Wells"]) await app.click(await app.in(TREE, name));
+	await app.click(await app.in(TREE, "Depths.ssl"));
+	await app.click(await app.in(TREE, "v1.2 Old.ssl", 1), SHIFT);
 	await app.keys("mod+c");
-	await app.click(await row(app, "Reports"));
+	await app.click(await app.in(TREE, "Reports"));
 	await app.keys("mod+v");
 	await stands(app, ["docs (closed)", "src (expanded)", "Reports (expanded)", "Depths.ssl", "Dry copy.ssl", "Dry.ssl", "v1.2 Old.ssl (here)", "Wells (expanded)", "Depths.ssl (selected)", "Dry.ssl", "v1.2 Old.ssl"]);
 	expect(["Depths", "Dry copy", "Dry", "v1.2 Old"].map((name) => app.disk(`src/Reports/${name}.ssl`))).toEqual(["/* Depths;\r\n", "/* Dry;\n", "/* Other;\n", "/* Old;\n"]);
 	// Two that do not stand together, cut: they are where they were until they are pasted.
-	await app.click(await row(app, "Dry copy.ssl"));
-	await app.click(await row(app, "v1.2 Old.ssl"), CTRL);
+	await app.click(await app.in(TREE, "Dry copy.ssl"));
+	await app.click(await app.in(TREE, "v1.2 Old.ssl", 1), CTRL);
 	await app.keys("mod+x");
 	await app.sees('"Dry copy.ssl (cut, waiting to be pasted)"');
 	expect(app.there("src/Reports/Dry copy.ssl")).toBe(true);
-	await app.click(await row(app, "docs"));
+	await app.click(await app.in(TREE, "docs"));
 	await app.keys("mod+v");
 	await app.until("both are moved", () => app.there("docs/Dry copy.ssl") && app.there("docs/v1.2 Old.ssl") && !app.there("src/Reports/Dry copy.ssl") && !app.there("src/Reports/v1.2 Old.ssl"));
 	await app.seesNo("waiting to be pasted");
-	await app.click(await row(app, "Depths.ssl"));
+	await app.click(await app.in(TREE, "Depths.ssl", 1));
 	await app.keys("mod+x");
-	await app.click(await row(app, "Wells"));
+	await app.click(await app.in(TREE, "Wells"));
 	await app.keys("mod+v");
 	await app.sees("already exists: src/Wells/Depths.ssl");
 	expect(app.there("src/Reports/Depths.ssl")).toBe(true);
@@ -109,12 +87,12 @@ test("a script with text that is not saved is dragged into the second folder: th
 }, async (app) => {
 	await app.open("Depths.ssl");
 	await app.sees("1 | /* Depths;");
-	await app.keys("mod+end");
+	await app.toEnd();
 	await app.type("/* In May;\n");
 	await app.keys("mod+s");
 	await app.saved("src/Wells/Depths.ssl", "/* Depths;\r\n/* In May;\r\n");
 	await app.type("/* Not saved;");
-	await carry(app, await row(app, "Depths.ssl"), await row(app, "stations"), ".drop-into");
+	await app.drag(await app.in(TREE, "Depths.ssl"), await app.in(TREE, "stations"), ".drop-into");
 	await app.sees("Move Depths.ssl into stations?");
 	expect(app.there("src/Wells/Depths.ssl")).toBe(true);
 	await app.keys("enter");
@@ -131,11 +109,11 @@ test("a script with text that is not saved is dragged into the second folder: th
 	await app.until("the version from before the move and the one from after it", async () => (await app.look("[data-panel=history] [role=listbox]")).match(/option "File Saved/g)?.length === 2);
 	await app.keys("mod+shift+e");
 	// A document takes its own links along. A drop that is thought better of leaves all as it is.
-	for (const name of ["docs", "maps"]) await app.click(await row(app, name));
-	await carry(app, await row(app, "north.md"), await row(app, "src"), ".drop-into");
+	for (const name of ["docs", "maps"]) await app.click(await app.in(TREE, name));
+	await app.drag(await app.in(TREE, "north.md"), await app.in(TREE, "src"), ".drop-into");
 	await app.click("Cancel");
 	expect(app.there("docs/maps/north.md")).toBe(true);
-	await carry(app, await row(app, "north.md"), await row(app, "src"), ".drop-into");
+	await app.drag(await app.in(TREE, "north.md"), await app.in(TREE, "src"), ".drop-into");
 	await app.click("Move");
 	await app.click("Update them");
 	await app.saved("src/north.md", "# North\n\nBack to [the wells](../docs/wells.md#wells).\n");
@@ -154,13 +132,13 @@ test("a tab is dragged behind those of the other group and goes on with its text
 	await app.sees("1 | /* one;");
 	await app.type("/* First;\n");
 	const behind = await app.measure<Point>("(() => { const row = [...document.querySelectorAll('[role=tablist][aria-label=\"Open files\"]')][1].getBoundingClientRect(); return { x: row.right - 12, y: row.top + row.height / 2 }; })()");
-	await carry(app, await tab("one", 0), behind, ".drop-end");
+	await app.drag(await tab("one", 0), behind, ".drop-end");
 	await app.until("it is in the second group", async () => (await tabs()).join(" | ") === "two.ssl,three.ssl | three.ssl,four.ssl,one.ssl, unsaved changes");
 	// It is in front there and has the keyboard.
 	await app.keys("mod+s");
 	await app.saved("one.ssl", "/* First;\n/* one;\n");
 	// In its own row it only changes its place.
-	await carry(app, await tab("three", 0), await tab("two", 0), ".tab.drop-before");
+	await app.drag(await tab("three", 0), await tab("two", 0), ".tab.drop-before");
 	await app.until("the order is changed", async () => (await tabs()).join(" | ") === "three.ssl,two.ssl | three.ssl,four.ssl,one.ssl");
 	expect(app.disk("four.ssl")).toBe("/* four;\n");
 }));

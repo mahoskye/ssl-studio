@@ -1,23 +1,11 @@
 // The everyday task `commit` (docs/qa/README.md) with what was done before, in the running app: a commit taken back or
 // brought over, changes put aside, the files changed since a delivery, a comparison, who wrote a line, a ticket's commits.
 import { expect, test } from "bun:test";
-import { appendFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { inApp, RIGHT, type RunningApp } from "./runningApp";
+import { atRest } from "./runningGit";
 import { REPORT, WELLS } from "./runningProject";
-
-/** Until Source control lists just this, as `Staged Changes: a.md M | Changes: b.md U`. */
-const lists = (app: RunningApp, wanted: string) => {
-	let now = "";
-	return app.until(() => `Source control lists ${wanted || "nothing"}. It lists ${now}`, async () => {
-		const sections: string[] = [];
-		for (const [, head, row] of (await app.look("[data-panel=git]")).matchAll(/^\[\d+\] (?:button "(Merge Changes|Staged Changes|Changes)"|option "([^"]*)")/gm)) {
-			if (head) sections.push(`${head}: `);
-			else sections.push(`${sections.pop() ?? ""}${row}, `);
-		}
-		return (now = sections.map((each) => each.replace(/, $/, "")).join(" | ")) === wanted;
-	});
-};
 
 type Git = (...args: string[]) => string;
 const SEED = WELLS["schema/seed.sql"]!;
@@ -28,7 +16,10 @@ const commit = (folder: string, git: Git, words: string, files: Record<string, s
 	git("commit", "-q", "-m", words, ...more);
 };
 /** The number `look` gives a row of the graph. */
-const commitRow = async (app: RunningApp, words: string) => new RegExp(`^\\[(\\d+)\\] button "${words}`, "m").exec(await app.look("[aria-label='Commit graph']"))?.[1] ?? "no such commit";
+const commitRow = async (app: RunningApp, words: string) => {
+	await atRest(app);
+	return app.in("[aria-label='Commit graph']", words);
+};
 
 test("a commit is taken back from the graph into the staged changes and given up again, and one of another branch comes over with its author", inApp({ files: WELLS, git: true, before: (folder, git) => {
 	git("switch", "-q", "-c", "maintenance/5.1");
@@ -45,13 +36,13 @@ test("a commit is taken back from the graph into the staged changes and given up
 	await app.sees("WL-7 All wells");
 	await app.click(await commitRow(app, "WL-7 All wells"), RIGHT);
 	await app.click("Revert Commit…");
-	await lists(app, "Staged Changes: new v2.md docs D, Weekly.ssl src/Reports M");
+	await app.lists("Staged Changes: new v2.md docs D, Weekly.ssl src/Reports M");
 	await app.seesNo("/* All;", "main");
 	expect([app.git("rev-parse", "HEAD"), app.disk("src/Reports/Weekly.ssl"), app.there("docs/new v2.md"), app.disk("registry/wells.csv")]).toEqual([tip, REPORT, false, "Well\r\nW-01\r\n"]);
 	await app.sees('"Commit message" (= "WL-7 Revert "All wells" This reverts commit');
 	await app.command("Git: Abort Merge");
 	await app.click("Give up the revert");
-	await lists(app, "");
+	await app.lists("");
 	await app.sees("/* All;", "main");
 	expect([app.disk("docs/new v2.md"), app.git("status", "--porcelain")]).toEqual(["# New\n", ""]);
 
@@ -66,14 +57,14 @@ test("a commit is taken back from the graph into the staged changes and given up
 	expect([app.disk("schema/seed.sql"), app.disk("AGENTS.md")]).toEqual([SEED.replace("8.1", "8.3"), WELLS["AGENTS.md"]!]);
 }));
 
-test("changes are put aside with the new file, come back after they were dropped by mistake, and stay aside while they do not fit", inApp({ files: WELLS, git: true }, async (app) => {
+test("changes are put aside with the new file, are in the list again after they were dropped by mistake, and stay there while they do not fit, with what is back of them said", inApp({ files: WELLS, git: true }, async (app) => {
 	const [mine, fresh] = [`${REPORT}/* Mine;\n`, "# Größe\r\n"];
 	writeFileSync(app.path("src/Reports/Weekly.ssl"), mine);
 	writeFileSync(app.path("docs/Größe v1.2.md"), fresh);
 	await app.open("Weekly.ssl");
 	await app.sees("/* Mine;", "main");
 	await app.keys("mod+alt+g");
-	await lists(app, "Changes: Weekly.ssl src/Reports M, Größe v1.2.md docs U");
+	await app.lists("Changes: Weekly.ssl src/Reports M, Größe v1.2.md docs U");
 	await app.command("Git: Stash…");
 	await app.sees("Stash changes… 1 changed file. Größe v1.2.md, which is new, stays");
 	await app.click("Stash changes and new files… 1 changed file, 1 new");
@@ -83,6 +74,7 @@ test("changes are put aside with the new file, come back after they were dropped
 	await app.seesNo("/* Mine;", "main");
 	await app.click("1 stash Shut.");
 	expect([app.disk("src/Reports/Weekly.ssl"), app.there("docs/Größe v1.2.md"), app.git("stash", "list", "--format=%gs")]).toEqual([REPORT, false, "On main: Before the pumps"]);
+	await atRest(app);
 	await app.click("Before the pumps", RIGHT);
 	await app.click("Drop…");
 	await app.sees('Drop the stash "Before the pumps"? A change that is only in it goes with it.');
@@ -92,16 +84,15 @@ test("changes are put aside with the new file, come back after they were dropped
 	await app.until("it is in the list again", () => app.git("stash", "list", "--format=%gs") === "On main: Before the pumps");
 
 	writeFileSync(app.path("src/Reports/Weekly.ssl"), `/* Other;\n${REPORT}`);
-	await lists(app, "Changes: Weekly.ssl src/Reports M, 1 stash Open., Before the pumps");
+	await app.lists("Changes: Weekly.ssl src/Reports M, 1 stash Open., Before the pumps");
 	await app.command("Git: Pop Latest Stash");
-	await app.sees('The stash "Before the pumps" was not put back: it changes files that have changes here not committed yet. Commit or stash them first.');
-	expect([app.disk("src/Reports/Weekly.ssl"), app.git("stash", "list", "--format=%gs")]).toEqual([`/* Other;\n${REPORT}`, "On main: Before the pumps"]);
-	// git has put the new file back all the same, and the notice does not say so: then it is in the way of the next try.
-	rmSync(app.path("docs/Größe v1.2.md"), { force: true });
+	// git puts the new file back all the same. That is said, and it is not in the way of the next try.
+	await app.sees('Of the stash "Before the pumps" only Größe v1.2.md is back. src/Reports/Weekly.ssl has changes that are not committed. Commit or stash them first.');
+	expect([app.disk("src/Reports/Weekly.ssl"), app.disk("docs/Größe v1.2.md"), app.git("stash", "list", "--format=%gs")]).toEqual([`/* Other;\n${REPORT}`, fresh, "On main: Before the pumps"]);
 	writeFileSync(app.path("src/Reports/Weekly.ssl"), REPORT);
-	await app.sees("No changes detected.");
+	await app.lists("Changes: Größe v1.2.md docs U, 1 stash Open., Before the pumps");
 	await app.command("Git: Pop Latest Stash");
-	await lists(app, "Changes: Weekly.ssl src/Reports M, Größe v1.2.md docs U");
+	await app.lists("Changes: Weekly.ssl src/Reports M, Größe v1.2.md docs U");
 	await app.sees("/* Mine;", "main");
 	expect([app.disk("src/Reports/Weekly.ssl"), app.disk("docs/Größe v1.2.md"), app.git("stash", "list")]).toEqual([mine, fresh, ""]);
 }));
@@ -163,12 +154,15 @@ test("a comparison steps from change to change in both layouts, the file opens a
 	expect([await app.keyboard(), app.disk("src/v1.2/Rain.ssl") === text, app.git("diff", "--cached", "--name-only")]).toEqual(['option "AGENTS.md M"', true, ""]);
 }));
 
+const LATER = REPORT.replace("The weekly list", "The dry wells").replace("aLines := {};", 'aLines := {"Dry"};');
 test("who wrote a line is told for a file that was renamed since, with what that commit did there and its ticket", inApp({ files: WELLS, git: true, before: (folder, git) => {
 	commit(folder, git, "wl-7 The dry wells too", { "src/Reports/Weekly.ssl": REPORT.replace("The weekly list", "The dry wells") }, "--author", "Kim Holt <kim@example.test>", "--date", "2025-03-01T10:00:00Z");
 	git("mv", "src/Reports/Weekly.ssl", "src/Reports/Weekly v1.2.ssl");
 	git("commit", "-q", "-m", "Renamed");
+	// What was done to another line since is none of what that commit did.
+	commit(folder, git, "Not empty", { "src/Reports/Weekly v1.2.ssl": LATER });
 } }, async (app) => {
-	const sha = app.git("rev-parse", "--short=7", "HEAD~1");
+	const sha = app.git("rev-parse", "--short=7", "HEAD~2");
 	await app.open("Weekly v1.2.ssl");
 	await app.sees("The dry wells", "main");
 	await app.command("Git: Show Line Commit & Ticket");
@@ -177,18 +171,20 @@ test("who wrote a line is told for a file that was renamed since, with what that
 	await app.sees(`${sha} (Kim Holt, 2025-03-01) — wl-7 The dry wells too. Nothing here changes the file.`);
 	await app.sees("1 line added or changed, 1 line removed or changed");
 	await app.sees("1 | /* The weekly list of the wells;", "main");
+	await app.sees("aLines := {};", "main");
+	await app.seesNo('"Dry"', "main");
 	await app.keys("escape");
 	await app.seesNo("(diff)");
 	await app.until("the script has the keyboard", async () => (await app.keyboard()) === "the code editor");
 
 	// A line that is in no commit yet says so.
-	await app.keys("mod+end");
+	await app.toEnd();
 	await app.type("/* Mine;");
 	await app.keys("mod+s");
-	await app.saved("src/Reports/Weekly v1.2.ssl", `${REPORT.replace("The weekly list", "The dry wells")}/* Mine;`);
+	await app.saved("src/Reports/Weekly v1.2.ssl", `${LATER}/* Mine;`);
 	await app.command("Git: Show Line Commit & Ticket");
 	await app.sees("Line 12 of Weekly v1.2.ssl has uncommitted local changes.");
-	await app.keys("mod+home");
+	await app.toStart();
 	await app.command("Git: Show Line Commit & Ticket");
 	await app.click("Open ticket wl-7 The weekly list names every well");
 	await app.sees("It has one well only.", "main");

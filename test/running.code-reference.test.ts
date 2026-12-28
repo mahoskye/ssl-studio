@@ -13,10 +13,7 @@ test("a name found in the Reference by a part of it is read and written at the c
 	const before = app.disk("src/Reports/Weekly.ssl");
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
-	await app.keys("ctrl+g");
-	await app.type("8:1");
-	await app.keys("enter");
-	await app.sees("Line 8, column 1.");
+	await app.goTo(8);
 	await app.click("Reference");
 	await app.sees("Filter the reference");
 	await app.type("limsstr");

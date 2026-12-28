@@ -1,7 +1,7 @@
 // The everyday task `registry` (docs/qa/README.md), in the running app: a table sorted, filtered, grouped and searched,
 // and what is written into it while it shows its rows in another way than the file has them.
 import { expect, test } from "bun:test";
-import { inApp, SHIFT, type RunningApp } from "./runningApp";
+import { cell, inApp, type RunningApp, SHIFT } from "./runningApp";
 
 // A gauge that stands twice, a row without its gauge, a level with a thousands comma, one missing, and a blank line.
 const [HEAD, G10, G2, G1, G3, TWICE, NONE] = ["Gauge,River,Level,Seen by", "G-10,Alder,120,Reed", "G-2,Brook,95,Reed", 'G-1,Alder,"1,200",', 'G-3,"Mill, upper",,reed; Hall', "G-2,brook,7,Hall", ",Alder,30,Hall"] as [string, string, string, string, string, string, string];
@@ -9,7 +9,6 @@ const file = (...lines: string[]) => `${lines.join("\n")}\n`;
 const GAUGES = file(HEAD, G10, G2, "", G1, G3, TWICE, NONE);
 const FILES = { "registry/gauges.csv": GAUGES };
 
-const cell = (row: number, column: number) => `[data-row="${row - 1}"] > [data-col="${column - 1}"]`;
 /** The numbers of the rows that are shown, from top to bottom. */
 const shown = (app: RunningApp) => app.measure<string>(`[...document.querySelectorAll(".table-view .table-row-num")].map((number) => number.innerText).join(" ")`);
 /** The row and the column of the chosen cell, as they are counted on the screen. */
@@ -150,7 +149,12 @@ test("a row that stands twice and one without its key are gone to with F8, and o
 	expect(await chosen(app)).toBe("2 1");
 	await app.keys("f8", "f8");
 	expect(await chosen(app)).toBe("6 1");
-	await app.keys("f8", "shift+f8");
+	await app.keys("shift+f8");
+	expect(await chosen(app)).toBe("5 1");
+	// After the last comes the first, and the other way round.
+	await app.keys("f8", "f8");
+	expect(await chosen(app)).toBe("2 1");
+	await app.keys("shift+f8");
 	expect(await chosen(app)).toBe("6 1");
 	await app.click("3 issues");
 	expect(await shown(app)).toBe("2 5 6");

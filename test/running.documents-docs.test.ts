@@ -7,7 +7,7 @@ import { WELLS } from "./runningProject";
 const lf = (...lines: string[]) => lines.map((line) => `${line}\n`).join("");
 const PANEL = "aside[aria-label='Side panel']";
 const ticket = (key: string, title: string, status: string, ...body: string[]) => lf("---", `ticket: ${key}`, `title: ${title}`, `status: ${status}`, "---", "", `# ${key}: ${title}`, "", ...body);
-const EIGHT = ticket("WL-8", "The quarry well is read by hand", "done", "- [x] A form is there.", "- [ ] The form is printed.");
+const EIGHT = ticket("WL-8", "The quarry well is read by hand", "done", "- [x] A form is there.", "- [ ] The form is printed.", "- [ ] It hangs in the hut.");
 const NINE = ticket("WL-9", "Rain beside the depth", "open", "No list yet.");
 const PROJECT = { ...WELLS, "docs/tickets/WL-8.md": EIGHT, "docs/tickets/WL-9.md": NINE };
 const docs = async (app: RunningApp) => {
@@ -16,30 +16,37 @@ const docs = async (app: RunningApp) => {
 };
 /** What a row says when the mouse rests on how much of its tasks is done. */
 const tasks = (app: RunningApp, key: string) => app.measure<string>(`[...document.querySelectorAll("[role=option]")].find((row) => row.textContent.includes("${key}"))?.querySelector(".doc-tasks")?.title ?? "none"`);
-/** In the end the keyboard is there, nothing stands in front, and these notices came and no other. */
-const comesTo = (app: RunningApp, keyboard: string, ...notices: string[]) =>
-	app.until(`the keyboard on ${keyboard}, and said: ${notices.join(" ") || "nothing"}`, async () => {
-		const now = await app.front();
-		return now.keyboard === keyboard && !now.dialogs.length && now.notices.sort().join("\n") === notices.sort().join("\n");
-	});
 
 test("the list says of each ticket how far it is, and a status that is set there changes that line of its file alone", inApp({ files: PROJECT }, async (app) => {
 	await docs(app);
 	await app.sees(/option ".*WL-7 The weekly list names every well 0\/2 in progress"/, PANEL);
-	await app.sees('option "WL-8 The quarry well is read by hand 1 open done"', PANEL);
-	expect(await Promise.all(["WL-7", "WL-8", "WL-9"].map((key) => tasks(app, key)))).toEqual(["0 of 2 items ticked", "done, with something open: 1 of 2 items ticked", "none"]);
+	await app.sees('option "WL-8 The quarry well is read by hand 2 open done"', PANEL);
+	expect(await Promise.all(["WL-7", "WL-8", "WL-9"].map((key) => tasks(app, key)))).toEqual(["0 of 2 items ticked", "done, with something open: 1 of 3 items ticked", "none"]);
 	await app.click("WL-8 The quarry well", RIGHT);
 	await app.click("Set status");
 	await app.sees(/menuitemcheckbox "done".*checked/i);
 	await app.click("in progress");
 	await app.saved("docs/tickets/WL-8.md", EIGHT.replace("status: done", "status: in progress"));
-	await app.sees('option "WL-8 The quarry well is read by hand 1/2 in progress"', PANEL);
-	await app.until("nothing is open any more", async () => (await tasks(app, "WL-8")) === "1 of 2 items ticked");
+	await app.sees('option "WL-8 The quarry well is read by hand 1/3 in progress"', PANEL);
+	await app.until("nothing is open any more", async () => (await tasks(app, "WL-8")) === "1 of 3 items ticked");
 	// What is ticked in the document is counted in the list once it is saved.
 	await app.click("WL-8 The quarry well");
 	await app.click(".cm-content input[aria-label='Mark task complete']");
 	await app.keys("mod+s");
-	await app.sees('option "WL-8 The quarry well is read by hand 2/2 in progress"', PANEL);
+	await app.sees('option "WL-8 The quarry well is read by hand 2/3 in progress"', PANEL);
+	// In a ticket with text that is not saved the status is set in that text, and saved with it.
+	await app.click(await app.written("It hangs in the hut."));
+	await app.keys("end");
+	await app.type(" By May.");
+	await app.click("WL-8 The quarry well", RIGHT);
+	await app.click("Set status");
+	await app.click("done");
+	await app.sees("Status: done. Change it");
+	const ticked = EIGHT.replace("status: done", "status: in progress").replace("[ ] The form", "[x] The form");
+	expect(app.disk("docs/tickets/WL-8.md")).toBe(ticked);
+	await app.keys("mod+s");
+	await app.saved("docs/tickets/WL-8.md", ticked.replace("status: in progress", "status: done").replace("hut.", "hut. By May."));
+	await app.sees('option "WL-8 The quarry well is read by hand 1 open done"', PANEL);
 	expect((await app.front()).notices).toEqual([]);
 }));
 
@@ -48,7 +55,8 @@ test("a document still has its template's text until somebody writes in it, and 
 	await app.sees('option "Drain the shaft template"', PANEL);
 	await app.sees('option "Dry wells"', PANEL);
 	await app.open("drain.md");
-	await app.keys("mod+end", "up", "end", "shift+home");
+	await app.toEnd();
+	await app.keys("up", "end", "shift+home");
 	await app.type("Pump it dry.");
 	await app.keys("mod+s");
 	await app.saved("docs/drain.md", lf("# Drain the shaft", "", "Pump it dry."));
@@ -60,7 +68,7 @@ test("a document still has its template's text until somebody writes in it, and 
 	await app.keys("enter");
 	await app.sees('option "Read the gauge at 12:00, not later? template proposed" (selected)', PANEL);
 	expect(readdirSync(app.path("docs/knowledge/decisions")).sort()).toEqual(["0007-metres.md", "0008-read-the-gauge-at-12-00-not-later.md"]);
-	await comesTo(app, "the document editor");
+	await app.comesTo("the document editor");
 }));
 
 test("tickets that are read in from a list bring what is new, and one that was changed meanwhile is left alone and named", inApp({ files: { ...PROJECT, "incoming/tickets.csv": lf("Issue key,Summary,Status,Issue Type", "WL-8,The quarry well is read by hand,Waiting,Task", '"WL-9","Rain, beside the depth",open,Task', "WL-10,Snow on the gauge,open,Bug") } }, async (app) => {
@@ -89,7 +97,7 @@ test("the tags of the documents are listed without what only looks like one, and
 	expect(rows).toEqual(['option "Code"', 'option "Ice"']);
 }));
 
-test("a document that is made from a template of the project asks for what the template asks for, in an empty box", inApp({ files: { ...PROJECT, "docs/templates/Visit.md": '# <% tp.system.prompt("Which well", null, true) %>\n\nRead by <% tp.system.prompt("By whom", "hand") %>.\n' }, settings: { templatesFolder: "docs/templates" } }, async (app) => {
+test("a document that is made from a template of the project asks for what the template asks for, in a box with no more in it than the template suggests", inApp({ files: { ...PROJECT, "docs/templates/Visit.md": '# <% tp.system.prompt("Which well", null, true) %>\n\nRead by <% tp.system.prompt("By whom", "hand") %>.\n' }, settings: { templatesFolder: "docs/templates" } }, async (app) => {
 	await docs(app);
 	await app.click("New document");
 	await app.click("From template");
@@ -105,5 +113,5 @@ test("a document that is made from a template of the project asks for what the t
 	await app.sees('textbox "By whom" (= "hand", HAS THE KEYBOARD)');
 	await app.keys("enter", "mod+s");
 	await app.saved("docs/Mill-visit.md", "# W-01\n\nRead by hand.\n");
-	await comesTo(app, "the document editor");
+	await app.comesTo("the document editor");
 }));

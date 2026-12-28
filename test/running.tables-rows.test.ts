@@ -1,6 +1,6 @@
 // The everyday task `registry` (docs/qa/README.md), in the running app: rows and columns added, moved and deleted.
 import { expect, test } from "bun:test";
-import { inApp, RIGHT, SHIFT, type RunningApp } from "./runningApp";
+import { cell, inApp, RIGHT, type RunningApp, SHIFT } from "./runningApp";
 
 // The second row is short, a blank line stands under it, and the last line has no end.
 const LINES = ["Well,Name,Depth,Remark", 'W-01,"Mill Lane, north",12.50,"deep, slow"', "W-02,Quarry", "", 'W-03,"Upper ""old"" shaft",31.00,capped', "W-04,Ferry,4.2,"];
@@ -8,9 +8,10 @@ const file = (lines: string[]) => lines.join("\r\n");
 const [HEAD, W1, W2, , W3, W4] = LINES as [string, string, string, string, string, string];
 const FILES = { "registry/wells.csv": file(LINES) };
 
-const cell = (row: number, column: number) => `[data-row="${row - 1}"] > [data-col="${column - 1}"]`;
 /** The rows as they stand on the screen from top to bottom, by their first cell. */
 const shown = (app: RunningApp) => app.measure<string>(`[...document.querySelectorAll(".table-view tbody tr[data-row] > td[data-col]:nth-child(2)")].map((cell) => cell.innerText.trim()).join(" ")`);
+/** The row that has the keyboard, as it is counted on the screen, and what its cell says. */
+const at = (app: RunningApp) => app.measure<string>(`(() => { const cell = document.activeElement?.closest(".table-view td[data-col]"); return cell ? Number(cell.parentElement.dataset.row) + 1 + " " + cell.innerText.trim() : "none"; })()`);
 const columns = (app: RunningApp) => app.measure<string>(`[...document.querySelectorAll(".table-view .table-th-label")].map((label) => label.innerText.trim()).join(" ")`);
 const begin = async (app: RunningApp) => {
 	await app.open("wells.csv");
@@ -33,23 +34,31 @@ test("rows inserted, doubled, moved and deleted from a cell's menu change their 
 	const inserted = [HEAD, W1, W2, "W-02b,,,", "", W3, W4];
 	await saves(app, inserted);
 	await fromMenu(app, cell(1, 1), "Row", "Duplicate row");
-	expect(await app.keyboard()).toBe('td "W-01"');
+	// The copy is the one gone on with.
+	expect(await at(app)).toBe("2 W-01");
 	const doubled = [HEAD, W1, W1, W2, "W-02b,,,", "", W3, W4];
 	await saves(app, doubled);
-	// The last line has no end: with the one above it, it changes places and still has none.
-	await app.click(cell(6, 1));
-	await app.keys("alt+up", "alt+up", "alt+down");
-	expect(await app.keyboard()).toBe('td "W-04"');
+	// The last line has no end: with the one above it, it changes places and still has none. Once with the keys too.
+	await fromMenu(app, cell(6, 1), "Row", "Move row up");
+	expect(await at(app)).toBe("5 W-04");
+	await app.keys("alt+up");
+	await fromMenu(app, cell(4, 1), "Row", "Move row down");
+	expect(await at(app)).toBe("5 W-04");
 	const moved = [HEAD, W1, W1, W2, "W-02b,,,", "", W4, W3];
 	expect(await shown(app)).toBe("W-01 W-01 W-02 W-02b W-04 W-03");
 	await saves(app, moved);
 	await fromMenu(app, cell(6, 3), "Delete row");
-	expect(await app.keyboard()).toBe('td "4.2"');
+	expect(await at(app)).toBe("5 4.2");
 	await saves(app, moved.slice(0, -1));
-	for (const before of [moved, [HEAD, W1, W1, W2, W4, "", "W-02b,,,", W3]]) {
+	const before = [HEAD, W1, W1, W2, W4, "", "W-02b,,,", W3];
+	for (const lines of [moved, before]) {
 		await app.keys("mod+z");
-		await saves(app, before);
+		await saves(app, lines);
 	}
+	await fromMenu(app, cell(4, 2), "Row", "Insert row above");
+	await app.type("W-03b");
+	await app.keys("enter");
+	await saves(app, before.toSpliced(4, 0, "W-03b,,,"));
 }));
 
 test("a column is added, renamed and deleted in every row, and the view's sort stays on its own column", inApp({ files: FILES }, async (app) => {
@@ -84,6 +93,12 @@ test("a column is added, renamed and deleted in every row, and the view's sort s
 	await app.keys("mod+z");
 	await saves(app, renamed);
 	expect(await sorted()).toBe("Depth");
+	// The first one goes with the comma behind it, not with the one before.
+	await fromMenu(app, "Well", "Delete “Well”…");
+	await app.click("Delete column");
+	await app.until("the column is gone", async () => (await columns(app)) === "Name Depth Remark Seen, by whom");
+	expect(await sorted()).toBe("Depth");
+	await saves(app, ['Name,Depth,Remark,"Seen, by whom"', '"Mill Lane, north",12.50,"deep, slow","May, June"', 'Quarry,,,"May, June"', "", '"Upper ""old"" shaft",31.00,capped,"May, June"', 'Ferry,4.2,,"May, June"']);
 }));
 
 test("a column dragged elsewhere is moved in the view only, until its order is written to the file", inApp({ files: FILES }, async (app) => {
@@ -95,7 +110,7 @@ test("a column dragged elsewhere is moved in the view only, until its order is w
 	await app.click(cell(4, 3));
 	await app.type("4.4");
 	await app.keys("tab");
-	expect(await app.keyboard()).toBe('td "Ferry"');
+	expect(await at(app)).toBe("4 Ferry");
 	await saves(app, [HEAD, W1, W2, "", W3, "W-04,Ferry,4.4,"]);
 	await app.click("Apply to file");
 	await saves(app, ["Well,Depth,Name,Remark", 'W-01,12.50,"Mill Lane, north","deep, slow"', "W-02,,Quarry", "", 'W-03,31.00,"Upper ""old"" shaft",capped', "W-04,4.4,Ferry,"]);

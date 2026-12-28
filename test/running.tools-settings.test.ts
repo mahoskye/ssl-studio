@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { inApp, type RunningApp } from "./runningApp";
+import { inApp, MAC, type RunningApp } from "./runningApp";
 import { DEPTHS, WELLS } from "./runningProject";
 
 const LONG = `/* ${"The level of the river at the gauge. ".repeat(12)};\n:PROCEDURE Level;\n:RETURN 1;\n:ENDPROC;\n`;
@@ -14,11 +14,6 @@ const says = (file: string) => (existsSync(file) ? readFileSync(file, "utf8") : 
 const written = (app: RunningApp, file: string, text: string) => {
 	let now = "";
 	return app.until(() => `the settings are\n${text}\nThey are\n${now}`, () => (now = says(file)) === text);
-};
-/** Takes one from a list that drops down, which the system draws and no mouse of a page reaches. Only the first words of its name are asked for. */
-const choose = async (app: RunningApp, list: string, item: string) => {
-	const number = new RegExp(`\\[(\\d+)\\] select "${list}`).exec(await app.look())?.[1];
-	expect(await app.measure(`window.__workday.choose(${JSON.stringify(number ?? list)}, ${JSON.stringify(item)}).error ?? ""`)).toBe("");
 };
 const search = async (app: RunningApp, words: string) => {
 	await app.click("Search settings");
@@ -44,7 +39,7 @@ test("a setting that is searched for is changed for oneself, for one folder alon
 	await app.sees('tab "User 2" (selected)');
 
 	await app.click("Folder");
-	await choose(app, "Target workspace folder", "gauges");
+	await app.choose("Target workspace folder", "gauges");
 	await search(app, "word wrap");
 	await app.click("Word wrap");
 	await written(app, ofFolder(app, "gauges"), '{\n  "wordWrap": true\n}\n');
@@ -88,7 +83,7 @@ test("settings written as JSON are kept back while they are broken, and a progra
 	expect(says(own(app))).toBe('{\n  "wordWrap": true,\n  "fontSize": 17\n}\n');
 
 	await app.click("Folder");
-	await choose(app, "Target workspace folder", "gauges");
+	await app.choose("Target workspace folder", "gauges");
 	await app.sees("gauges");
 	await app.click("Folder settings.json");
 	await app.keys("mod+a");
@@ -128,15 +123,16 @@ test("a theme that is chosen colours the window and the editor at once and the n
 	await is("both went dark with the system", (window, editor) => window < 60 && editor < 60);
 }));
 
+/** Presses the keys on the last line of the first procedure, and saves. */
+const keyed = async (app: RunningApp, keys: string) => {
+	await app.open("Depths.ssl");
+	await app.sees("Depths of the water");
+	await app.goTo(11);
+	await app.keys(keys, "mod+s");
+};
+const COMMENTED = DEPTHS.replace(":ENDPROC;\n\n:PROCEDURE IsDry", "/* :ENDPROC;\n\n:PROCEDURE IsDry");
+
 test("a shortcut that is set works at once and the next morning, says whose it was, and the one before it is let go", inApp({ files: WELLS }, async (app) => {
-	const comment = DEPTHS.replace(":ENDPROC;\n\n:PROCEDURE IsDry", "/* :ENDPROC;\n\n:PROCEDURE IsDry");
-	const keyed = async (keys: string) => {
-		await app.open("Depths.ssl");
-		await app.sees("Depths of the water");
-		await app.keys("mod+g");
-		await app.type("11");
-		await app.keys("enter", keys, "mod+s");
-	};
 	await app.keys("mod+,");
 	await search(app, "toggle line comment");
 	await app.click("Set shortcut for Toggle line comment");
@@ -147,35 +143,68 @@ test("a shortcut that is set works at once and the next morning, says whose it w
 	await app.click("Set shortcut for Toggle line comment");
 	await app.keys("mod+b", "enter");
 	await app.sees(/Code Editor\nUser\n/);
-	await keyed("mod+b");
-	await app.saved("src/Wells/Depths.ssl", comment);
+	await keyed(app, "mod+b");
+	await app.saved("src/Wells/Depths.ssl", COMMENTED);
 	// Where no text is edited it goes on as the side panel's.
 	await app.click("Explorer");
 	await app.sees('button "Side panel" {Show');
 	await app.keys("mod+b");
 	await app.sees('button "Side panel" {Hide');
 	await app.again();
-	await keyed("mod+/");
-	expect(app.disk("src/Wells/Depths.ssl")).toBe(comment);
+	await keyed(app, "mod+/");
+	expect(app.disk("src/Wells/Depths.ssl")).toBe(COMMENTED);
 	await app.keys("mod+b", "mod+s");
 	await app.saved("src/Wells/Depths.ssl", DEPTHS);
+}));
 
+test("a key that another command of the same kind has is taken from it only after a question that names both", inApp({ files: WELLS }, async (app) => {
+	const asks = async (command: string, key: string, question: RegExp) => {
+		await search(app, command);
+		await app.click(`Set shortcut for ${command}`);
+		await app.keys(key);
+		await app.sees(question, "[role=dialog]");
+	};
+	await app.keys("mod+,");
+	// Two of the window, and two of the code editor.
+	const history = ["View: Show History", "mod+shift+e", /is the shortcut for “View: Show Explorer”\. Use it for “View: Show History” instead\?/] as const;
+	await asks(...history);
+	await app.keys("escape");
+	expect(existsSync(own(app))).toBe(false);
+	await asks("Toggle line comment", "alt+down", /is the editor's key for “Move line down”\. Use it for “Toggle line comment” instead\?/);
+	await app.keys("escape");
+	expect(existsSync(own(app))).toBe(false);
+	await asks(...history);
+	await app.keys("enter");
+	await written(app, own(app), '{\n  "keys": {\n    "ctrl+shift+e": "history"\n  }\n}\n');
+	await app.keys("mod+shift+e");
+	await app.sees('button "History" {History: local snapshots and Git commits (');
+	await app.sees(/button "Explorer"$/m);
+}));
+
+const MOD = MAC ? "meta" : "ctrl";
+const OWN_KEYS = { fontSize: 15, editorKeys: { [`${MOD}+/`]: "", [`${MOD}+b`]: "editor.action.commentLine" }, keys: { [`${MOD}+shift+e`]: "" }, markdownKeys: { [`${MOD}+i`]: "" } };
+
+test("Reset All Defaults gives the shortcuts back after a question, and leaves the other settings", inApp({ files: WELLS, settings: OWN_KEYS }, async (app) => {
 	await app.keys("mod+,");
 	await search(app, "toggle line comment");
 	await app.click("Reset All Defaults");
+	await app.keys("escape");
+	expect(JSON.parse(says(own(app)))).toEqual(OWN_KEYS);
+	await app.click("Reset All Defaults");
+	await app.sees("Reset all customized Global, Code Editor, and Markdown shortcuts back to defaults?");
 	await app.keys("enter");
-	await app.until("no shortcut is one's own", () => !/"(editorKeys|keys|markdownKeys)": \{\s*"/.test(says(own(app))));
-	await keyed("mod+/");
-	await app.saved("src/Wells/Depths.ssl", comment);
+	await written(app, own(app), '{\n  "fontSize": 15\n}\n');
+	await keyed(app, "mod+/");
+	await app.saved("src/Wells/Depths.ssl", COMMENTED);
 }));
 
 test("a style profile that is set for the project alone is what Format does there, and one's own stays as it was", inApp({ ...TWO, settings: { ssl: { format: { indentSize: 8 } } } }, async (app) => {
 	await app.keys("mod+,");
 	await app.click("Style Profile");
-	await choose(app, "Whose profile this is", "For a folder");
+	await app.choose("Whose profile this is", "For a folder");
 	await app.sees("gauges", "[role=dialog]");
-	await choose(app, "Target workspace folder", "gauges");
-	await choose(app, "Indent with", "space");
+	await app.choose("Target workspace folder", "gauges");
+	await app.choose("Indent with", "space");
 	await app.click("Indent size (spaces)");
 	await app.keys("mod+a");
 	await app.type("3");
@@ -196,9 +225,9 @@ test("a style profile that is set for the project alone is what Format does ther
 
 	await app.keys("mod+,");
 	await app.click("Style Profile");
-	await choose(app, "Whose profile this is", "For a folder");
-	await choose(app, "Target workspace folder", "gauges");
-	await app.click(/\[(\d+)\] button "Clear [^"]*overrides"/.exec(await app.look("[role=dialog]"))![1]!);
+	await app.choose("Whose profile this is", "For a folder");
+	await app.choose("Target workspace folder", "gauges");
+	await app.click("Clear gauges's overrides");
 	await app.sees("this cannot be undone");
 	await app.click("Clear overrides");
 	await app.until("the folder has none any more", () => !says(ofFolder(app, "gauges")).includes("format"));

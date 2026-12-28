@@ -1,35 +1,11 @@
 // The everyday task `commit` (docs/qa/README.md), in the running app: what is staged, by file, change and line, what a
 // commit takes, the last commit changed and undone, and changes let go.
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { appendFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { CTRL, inApp, SHIFT, type RunningApp } from "./runningApp";
+import { CTRL, inApp, SHIFT } from "./runningApp";
+import { atRest, has, message, onRow, row } from "./runningGit";
 import { DEPTHS, REPORT, WELLS } from "./runningProject";
-
-/** What Source control lists, as `Staged Changes: a.md M | Changes: b.md U`, and the number `look` gives each row. */
-async function listed(app: RunningApp): Promise<{ says: string; at: (section: string, name: string) => string }> {
-	const sections: { name: string; rows: { at: string; says: string }[] }[] = [];
-	for (const line of (await app.look("[data-panel=git]")).split("\n")) {
-		const head = /^\[\d+\] button "(Merge Changes|Staged Changes|Changes)"/.exec(line)?.[1];
-		if (head) sections.push({ name: head, rows: [] });
-		const row = /^\[(\d+)\] option "([^"]*)"/.exec(line);
-		if (row) sections.at(-1)?.rows.push({ at: row[1]!, says: row[2]! });
-	}
-	return {
-		says: sections.map(({ name, rows }) => `${name}: ${rows.map((row) => row.says).join(", ")}`).join(" | "),
-		at: (section, name) => sections.find((each) => each.name === section)?.rows.find((row) => row.says.startsWith(name))?.at ?? `${name} under ${section}`,
-	};
-}
-const lists = (app: RunningApp, wanted: string) => {
-	let now = "";
-	return app.until(() => `Source control lists ${wanted || "nothing"}. It lists ${now}`, async () => (now = (await listed(app)).says) === wanted);
-};
-const row = async (app: RunningApp, section: string, name: string) => (await listed(app)).at(section, name);
-const message = async (app: RunningApp) => (await app.look(".git-commit")).match(/textbox "Commit message"(?: \((?:= "(.*?)")?(?:, )?(?:HAS THE KEYBOARD)?\))?$/m)?.[1] ?? "";
-
-/** Whether git has exactly this at a place: `:a.md` is what is staged of it, `HEAD:a.md` what is committed. To the byte, line ends and all. */
-const has = (app: RunningApp, place: string, text: string) => app.git("rev-parse", place) === createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0${text}`).digest("hex");
 
 const readings = (changed: Record<number, string> = {}) => Array.from({ length: 120 }, (_, at) => changed[at + 1] ?? `/* Reading ${at + 1};`).join("\r\n") + "\r\n";
 const RAIN = "src/v1.2/Rain.ssl";
@@ -38,12 +14,12 @@ test("one change of three and one line of another are staged, a line is taken ou
 	const now = app.disk(RAIN);
 	const stagedIs = (changed: Record<number, string>) => app.until(() => `staged is ${JSON.stringify(changed)}, not:\n${app.git("diff", "--cached", "-U0")}`, () => has(app, `:${RAIN}`, readings(changed)));
 	await app.keys("mod+alt+g");
-	await app.click("Rain.ssl src/v1.2 M");
+	await app.click(await row(app, "Changes", "Rain.ssl"));
 	await app.sees("/* And a half;");
 	await app.keys("alt+f5");
 	await app.click("Stage change");
 	await stagedIs({ 60: "/* Sixty;", 61: "/* Sixty-one;", 62: "/* Sixty-two;" });
-	await lists(app, "Staged Changes: Rain.ssl src/v1.2 M | Changes: Rain.ssl src/v1.2 M");
+	await app.lists("Staged Changes: Rain.ssl src/v1.2 M | Changes: Rain.ssl src/v1.2 M");
 	// The keyboard went on to the change after it. The one before is two lines for one, of which the first is chosen.
 	await app.sees("/* Last;", ".diff");
 	await app.keys("alt+shift+f5", "home", "shift+end");
@@ -63,9 +39,48 @@ test("one change of three and one line of another are staged, a line is taken ou
 	await app.type("WL-7 The readings are named");
 	await app.keys("mod+enter");
 	await app.sees("Nothing of Rain.ssl is staged any more.");
-	await lists(app, "Changes: Rain.ssl src/v1.2 M");
+	await app.lists("Changes: Rain.ssl src/v1.2 M");
 	expect(has(app, `HEAD:${RAIN}`, readings({ 5: "/* Five;", 61: "/* Sixty-one;", 62: "/* Sixty-two;" }))).toBe(true);
 	expect([app.git("log", "--format=%s"), await message(app), app.disk(RAIN) === now]).toEqual(["WL-7 The readings are named\nFirst", "", true]);
+	expect((await app.front()).notices).toEqual([]);
+}));
+
+test("with CRLF in the files and LF in git, as on Windows, a change is staged and committed as git has it, and one let go of leaves the file its own ends", inApp({ files: { [RAIN]: readings(), "registry/wells.csv": WELLS["registry/wells.csv"]!, "AGENTS.md": "# Wells\n" }, git: true, autocrlf: true, before: (folder) => {
+	writeFileSync(join(folder, RAIN), readings({ 5: "/* Five;", 60: "/* Sixty;\r\n/* And a half;", 110: "/* Last;" }));
+	appendFileSync(join(folder, "registry/wells.csv"), "W-04,Weir,2.00,\r\n");
+} }, async (app) => {
+	const inGit = (place: string, text: string) => has(app, place, text.replaceAll("\r\n", "\n"));
+	const ALL = "Changes: wells.csv registry M, Rain.ssl src/v1.2 M";
+	await app.keys("mod+alt+g");
+	await app.lists(ALL);
+	await app.click(await row(app, "Changes", "Rain.ssl"));
+	await app.sees("/* Five;");
+	await app.keys("alt+f5");
+	await app.click("Stage change");
+	const staged = readings({ 60: "/* Sixty;\r\n/* And a half;" });
+	await app.until("the second change is staged", () => inGit(`:${RAIN}`, staged));
+	await onRow(app, "Changes", "wells.csv", "Stage wells.csv");
+	await app.lists("Staged Changes: wells.csv registry M, Rain.ssl src/v1.2 M | Changes: Rain.ssl src/v1.2 M");
+	await app.click("Commit message");
+	await app.type("WL-7 The weir");
+	await app.keys("mod+enter");
+	await app.lists("Changes: Rain.ssl src/v1.2 M");
+	const table = `${WELLS["registry/wells.csv"]}W-04,Weir,2.00,\r\n`;
+	expect([inGit(`HEAD:${RAIN}`, staged), inGit("HEAD:registry/wells.csv", table), app.git("show", "--name-only", "--format=%s", "HEAD")]).toEqual([true, true, `WL-7 The weir\n\nregistry/wells.csv\n${RAIN}`]);
+	expect([app.disk(RAIN), app.disk("registry/wells.csv")]).toEqual([readings({ 5: "/* Five;", 60: "/* Sixty;\r\n/* And a half;", 110: "/* Last;" }), table]);
+
+	await onRow(app, "Changes", "Rain.ssl", "Discard the changes to Rain.ssl");
+	await app.click("Discard changes");
+	await app.lists("");
+	await app.saved(RAIN, staged);
+	// What is written in the app then is a change of one line, and no other file has one.
+	await app.open("Rain.ssl");
+	await app.goTo(2, 4);
+	await app.type("My ");
+	await app.keys("mod+s");
+	await app.lists("Changes: Rain.ssl src/v1.2 M");
+	await app.saved(RAIN, staged.replace("/* Reading 2;", "/* My Reading 2;"));
+	expect(app.git("diff", "--numstat")).toBe(`1\t1\t${RAIN}`);
 	expect((await app.front()).notices).toEqual([]);
 }));
 
@@ -77,29 +92,31 @@ test("files that are chosen together are staged as one, a renamed one goes back 
 	const ALL = "AGENTS.md M, AGENTS.md docs M, weekly-list.md docs/specs D, wells.csv registry M, seed.sql schema D, Größe v1.2.md docs/specs U";
 	const before = app.git("status", "--porcelain");
 	await app.keys("mod+alt+g");
-	await lists(app, `Changes: ${ALL}`);
+	await app.lists(`Changes: ${ALL}`);
 	await app.click(await row(app, "Changes", "weekly-list.md"), CTRL);
 	await app.click(await row(app, "Changes", "Größe v1.2.md"), CTRL);
 	await app.click("Stage 2 files");
-	await lists(app, "Staged Changes: Größe v1.2.md docs/specs R | Changes: AGENTS.md M, AGENTS.md docs M, wells.csv registry M, seed.sql schema D");
-	await app.hover(await row(app, "Staged Changes", "Größe v1.2.md"));
-	await app.click("Unstage Größe v1.2.md");
-	await lists(app, `Changes: ${ALL}`);
+	await app.lists("Staged Changes: Größe v1.2.md docs/specs R | Changes: AGENTS.md M, AGENTS.md docs M, wells.csv registry M, seed.sql schema D");
+	await onRow(app, "Staged Changes", "Größe v1.2.md", "Unstage Größe v1.2.md");
+	await app.lists(`Changes: ${ALL}`);
 	expect(app.git("status", "--porcelain")).toBe(before);
 
 	// From the first to the third with Shift, then all, then none.
 	await app.click(await row(app, "Changes", "AGENTS.md M"), CTRL);
 	await app.click(await row(app, "Changes", "weekly-list.md"), SHIFT);
 	await app.click("Stage 3 files");
-	await lists(app, "Staged Changes: AGENTS.md M, AGENTS.md docs M, weekly-list.md docs/specs D | Changes: wells.csv registry M, seed.sql schema D, Größe v1.2.md docs/specs U");
+	await app.lists("Staged Changes: AGENTS.md M, AGENTS.md docs M, weekly-list.md docs/specs D | Changes: wells.csv registry M, seed.sql schema D, Größe v1.2.md docs/specs U");
+	await atRest(app);
 	await app.hover("Changes");
 	await app.click("Stage All Changes");
-	await lists(app, "Staged Changes: AGENTS.md M, AGENTS.md docs M, Größe v1.2.md docs/specs R, wells.csv registry M, seed.sql schema D");
+	await app.lists("Staged Changes: AGENTS.md M, AGENTS.md docs M, Größe v1.2.md docs/specs R, wells.csv registry M, seed.sql schema D");
+	await atRest(app);
 	await app.hover("Staged Changes");
 	await app.click("Unstage All Changes");
-	await lists(app, `Changes: ${ALL}`);
+	await app.lists(`Changes: ${ALL}`);
 	expect(app.git("status", "--porcelain")).toBe(before);
 
+	await atRest(app);
 	await app.click("View changes as tree");
 	await app.hover("docs 3");
 	await app.click("Stage changes in docs");
@@ -113,15 +130,14 @@ test("a commit asks about what is not saved and not staged, keeps its words when
 } }, async (app) => {
 	await app.open("Weekly.ssl");
 	await app.sees("The weekly list of the wells");
-	await app.keys("mod+end");
+	await app.toEnd();
 	await app.type("/* All wells;\n");
 	await app.keys("mod+alt+g");
-	await lists(app, "Changes: AGENTS.md M");
-	await app.hover("AGENTS.md M");
-	await app.click("Stage AGENTS.md");
-	await lists(app, "Staged Changes: AGENTS.md M");
+	await app.lists("Changes: AGENTS.md M");
+	await onRow(app, "Changes", "AGENTS.md", "Stage AGENTS.md");
+	await app.lists("Staged Changes: AGENTS.md M");
 	await app.command("Git: Unstage All Changes");
-	await lists(app, "Changes: AGENTS.md M");
+	await app.lists("Changes: AGENTS.md M");
 
 	await app.click("Commit message");
 	await app.type("All wells are on the list");
@@ -133,10 +149,9 @@ test("a commit asks about what is not saved and not staged, keeps its words when
 	await app.click("Save and commit");
 	await app.sees("Nothing is staged. Commit all 2 changed files?");
 	await app.keys("escape");
-	await lists(app, "Changes: AGENTS.md M, Weekly.ssl src/Reports M");
-	await app.hover("Weekly.ssl src/Reports M");
-	await app.click("Stage Weekly.ssl");
-	await lists(app, "Staged Changes: Weekly.ssl src/Reports M | Changes: AGENTS.md M");
+	await app.lists("Changes: AGENTS.md M, Weekly.ssl src/Reports M");
+	await onRow(app, "Changes", "Weekly.ssl", "Stage Weekly.ssl");
+	await app.lists("Staged Changes: Weekly.ssl src/Reports M | Changes: AGENTS.md M");
 	await app.click("Commit (1)");
 	await app.until("the refusal is said", async () => (await app.front()).notices.length > 0);
 	expect((await app.front()).notices).toEqual(["ERROR Not committed. git said: Begin with the key of a ticket"]);
@@ -147,7 +162,7 @@ test("a commit asks about what is not saved and not staged, keeps its words when
 	await app.type(" now");
 	await app.keys("mod+enter");
 	await app.until("the commit is there", () => app.git("log", "-1", "--format=%B") === "WL-7: All wells are on the list now");
-	await lists(app, "Changes: AGENTS.md M");
+	await app.lists("Changes: AGENTS.md M");
 	expect([await message(app), has(app, "HEAD:src/Reports/Weekly.ssl", `${REPORT}/* All wells;\n`), app.git("show", "--name-only", "--format=", "HEAD")]).toEqual(["", true, "src/Reports/Weekly.ssl"]);
 }));
 
@@ -164,20 +179,20 @@ test("the last commit takes what is staged and other words, and is undone with i
 	await app.sees("Changing the last commit: WL-7 Mroe");
 	expect(await app.keyboard()).toBe('textbox "Commit message"');
 	// "Mroe" is put right, and the paragraph under it stays.
-	await app.keys("mod+home", "end", "backspace", "backspace", "backspace");
+	await app.toStart();
+	await app.keys("end", "backspace", "backspace", "backspace");
 	await app.type("ore");
-	await app.hover("seed.sql schema M");
-	await app.click("Stage seed.sql");
-	await lists(app, "Staged Changes: seed.sql schema M");
+	await onRow(app, "Changes", "seed.sql", "Stage seed.sql");
+	await app.lists("Staged Changes: seed.sql schema M");
 	await app.click("Amend");
-	await lists(app, "");
+	await app.lists("");
 	expect([app.git("rev-parse", "HEAD~1"), app.git("log", "-1", "--format=%B"), app.git("show", "--name-only", "--format=", "HEAD"), await message(app)]).toEqual([first, "WL-7 More\n\nThe second paragraph.", "AGENTS.md\nschema/seed.sql", ""]);
 
 	await app.command("Git: Undo Last Commit");
-	await lists(app, "Staged Changes: AGENTS.md M, seed.sql schema M");
+	await app.lists("Staged Changes: AGENTS.md M, seed.sql schema M");
 	expect([app.git("rev-parse", "HEAD"), await message(app), await app.keyboard()]).toEqual([first, "WL-7 More The second paragraph.", 'textbox "Commit message"']);
 	await app.keys("mod+enter");
-	await lists(app, "");
+	await app.lists("");
 	const last = app.git("rev-parse", "HEAD");
 	expect(app.git("log", "-1", "--format=%B")).toBe("WL-7 More\n\nThe second paragraph.");
 
@@ -192,7 +207,7 @@ test("the last commit takes what is staged and other words, and is undone with i
 	expect([app.git("rev-parse", "HEAD"), await message(app)]).toEqual([last, ""]);
 }));
 
-test("a file is let go of only after the question, with what was typed and not what was staged, and the text that went is in its history", inApp({ files: WELLS, git: true, before: (folder, git) => {
+test("a file is let go of only after the question, with what was typed and not what was staged, and what the file had is in its history", inApp({ files: WELLS, git: true, before: (folder, git) => {
 	appendFileSync(join(folder, "src/Wells/Depths.ssl"), "/* Staged;\n");
 	git("add", "-A");
 	for (const path of ["src/Wells/Depths.ssl", "AGENTS.md", "registry/wells.csv"]) appendFileSync(join(folder, path), "/* On the disk;\n");
@@ -201,30 +216,42 @@ test("a file is let go of only after the question, with what was typed and not w
 	const DEEP = `${DEPTHS}/* Staged;\n`;
 	await app.open("Depths.ssl");
 	await app.sees("Depths of the water");
-	await app.keys("mod+end");
+	await app.toEnd();
 	await app.type("/* Typed;");
 	await app.keys("mod+alt+g");
 	const ALL = "Staged Changes: Depths.ssl src/Wells M | Changes: AGENTS.md M, wells.csv registry M, Depths.ssl src/Wells M, Notes v1.2.txt U";
-	await lists(app, ALL);
-	await app.hover(await row(app, "Changes", "Depths.ssl"));
-	await app.click("Discard the changes to Depths.ssl");
+	await app.lists(ALL);
+	await onRow(app, "Changes", "Depths.ssl", "Discard the changes to Depths.ssl");
 	await app.sees("The file goes back to what git has of it, and the unsaved changes in the editor go with them.");
 	expect(await app.keyboard()).toBe('button "Cancel"');
 	await app.keys("escape");
-	await lists(app, ALL);
-	await app.hover(await row(app, "Changes", "Depths.ssl"));
-	await app.click("Discard the changes to Depths.ssl");
+	await app.lists(ALL);
+	await app.sees("/* Typed;", "main");
+	await onRow(app, "Changes", "Depths.ssl", "Discard the changes to Depths.ssl");
 	await app.click("Discard changes");
-	await lists(app, ALL.replace(", Depths.ssl src/Wells M", ""));
+	await app.lists(ALL.replace(", Depths.ssl src/Wells M", ""));
 	await app.seesNo("/* Typed;", "main");
 	expect(app.disk("src/Wells/Depths.ssl")).toBe(DEEP);
-	await app.hover("Changes");
-	await app.click("Discard All Changes…");
-	await app.sees("Discard unstaged changes? This will restore 2 modified files (each text file is kept in local history first). 1 untracked file is skipped");
+	const [agents, wells] = [WELLS["AGENTS.md"]!, WELLS["registry/wells.csv"]!];
+	const texts = () => ["AGENTS.md", "registry/wells.csv", "Notes v1.2.txt", "src/Wells/Depths.ssl"].map((path) => app.disk(path));
+	const discardAll = async () => {
+		await atRest(app);
+		await app.hover("Changes");
+		await app.click("Discard All Changes…");
+		await app.sees("Discard unstaged changes? This will restore 2 modified files (each text file is kept in local history first). 1 untracked file is skipped");
+		expect(await app.keyboard()).toBe('button "Cancel"');
+	};
+	await discardAll();
+	await app.keys("escape");
+	await atRest(app);
+	await app.lists(ALL.replace(", Depths.ssl src/Wells M", ""));
+	expect(texts()).toEqual([`${agents}/* On the disk;\n`, `${wells}/* On the disk;\n`, "Mine\n", DEEP]);
+	await discardAll();
 	await app.click("Discard 2 files");
-	await lists(app, "Staged Changes: Depths.ssl src/Wells M | Changes: Notes v1.2.txt U");
-	expect([app.disk("AGENTS.md"), app.disk("registry/wells.csv"), app.disk("Notes v1.2.txt")]).toEqual([WELLS["AGENTS.md"]!, WELLS["registry/wells.csv"]!, "Mine\n"]);
+	await app.lists("Staged Changes: Depths.ssl src/Wells M | Changes: Notes v1.2.txt U");
+	expect(texts()).toEqual([agents, wells, "Mine\n", DEEP]);
+	// Of the script that is open, and what stood in the file: what was only typed is gone.
 	await app.command("View: Show History");
 	await app.click("Before Discard");
-	await app.sees("/* On the disk;", ".diff");
+	await app.sees(/21 \| \/\* Staged;\n +22 \| \/\* On the disk;\n +23 \| \n/, "main");
 }));

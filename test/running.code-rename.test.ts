@@ -3,13 +3,6 @@ import { expect, test } from "bun:test";
 import { inApp, type RunningApp } from "./runningApp";
 import { DEPTHS, REPORT, WELLS } from "./runningProject";
 
-/** The cursor at a line and column, as with Ctrl+G. */
-const goTo = async (app: RunningApp, line: number, column: number) => {
-	await app.keys("ctrl+g");
-	await app.type(`${line}:${column}`);
-	await app.keys("enter");
-	await app.sees(`Line ${line}, column ${column}.`);
-};
 /** Another name for what the cursor is on, with F2 and its box. */
 const rename = async (app: RunningApp, from: string, to: string) => {
 	await app.keys("f2");
@@ -28,7 +21,7 @@ const FILES = { ...WELLS, "src/Old/Depths.ssl": OLD, "src/Reports/Dry.ssl": DRY 
 test("a procedure renamed at one of its calls has the new name at all of them, in closed scripts too, and one of the same name elsewhere keeps its own", inApp({ files: FILES }, async (app) => {
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
-	await goTo(app, 7, 42);
+	await app.goTo(7, 42);
 	await rename(app, "DepthOf", "DepthBelow");
 	await app.sees("Renamed “DepthOf” to “DepthBelow” in 3 files, which are not saved yet.");
 	// The comment over the procedure is nobody's to change but the developer's.
@@ -48,7 +41,7 @@ test("a procedure renamed at one of its calls has the new name at all of them, i
 test("undoing a rename asks for the other files: Cancel calls it off, one file alone is said to differ, and the rest follow or come again", inApp({ files: FILES }, async (app) => {
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
-	await goTo(app, 7, 42);
+	await app.goTo(7, 42);
 	await rename(app, "DepthOf", "DepthBelow");
 	await app.sees("Renamed “DepthOf” to “DepthBelow” in 3 files");
 	await app.keys("mod+z");
@@ -78,13 +71,13 @@ test("undoing a rename asks for the other files: Cancel calls it off, one file a
 test("a name that cannot be is refused with its reason, and a parameter is renamed in its own procedure only", inApp({ files: WELLS }, async (app) => {
 	await app.open("Depths.ssl");
 	await app.sees("PROCEDURE IsDry");
-	await goTo(app, 13, 14);
+	await app.goTo(13, 14);
 	await rename(app, "IsDry", "DepthOf");
 	await app.sees("Cannot rename: 'DepthOf' is already used where this symbol is.");
 	await rename(app, "IsDry", "Is Dry");
 	await app.sees("Cannot rename: 'Is Dry' is not a name rename gives");
 	await app.sees(/tab "Depths\.ssl" .*selected/);
-	await goTo(app, 17, 33);
+	await app.goTo(17, 33);
 	await rename(app, "sWell", "sKey");
 	await app.sees(/tab "Depths\.ssl, unsaved changes"/);
 	await app.keys("mod+s");
@@ -103,7 +96,7 @@ test("the pointer marks one of the ways to undo a rename in a script with a long
 	const script = "src/Reports/WeeklyListOfObservationWells.ssl";
 	await app.open("WeeklyListOfObservationWells.ssl");
 	await app.sees("PROCEDURE Weekly");
-	await goTo(app, 7, 42);
+	await app.goTo(7, 42);
 	await rename(app, "DepthOf", "Depth");
 	await app.sees("Renamed “DepthOf” to “Depth” in 3 files");
 	await app.keys("mod+z");

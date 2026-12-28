@@ -25,16 +25,23 @@ function unpacked(file: string): Map<string, Buffer> {
 	}
 	return found;
 }
+/** The day it is here, as the app writes it. A test may begin on one and end on the next. */
+const day = () => new Date().toLocaleDateString("sv");
 const paragraphs = (xml: string) => [...xml.matchAll(/<w:p[ >].*?<\/w:p>/gs)].map(([one]) => [...one.matchAll(/<w:t[^>]*>([^<]*)<|<w:br\/>/g)].map((each) => each[1] ?? "\n").join("")).filter((each) => each.trim());
 
 test("a document is exported to Word whole, with its formula and its picture, and comes back as a copy beside the first", inApp(setUp, async (app) => {
+	const days = [day()];
 	await app.open("round.md");
 	await app.command("Export as Word");
 	await app.sees('combobox "File name" (expanded, = "round.docx"');
 	await app.keys("enter");
 	await app.until("it is written", async () => (await app.front()).notices.join() === "Saved Word document to docs/exports/round.docx.");
+	days.push(day());
 	const word = unpacked(app.path("docs/exports/round.docx"));
-	expect(paragraphs(word.get("word/document.xml")!.toString())).toEqual(["The round", expect.stringMatching(/^wells · Exported \d{4}-\d\d-\d\d$/), "Status", "draft", "Before it and the list.", "q = v A", "• one", expect.stringMatching(/deep$/), "Well", "Depth", "W-01", "12.5", "W-02", "SELECT 1", "  FROM WELLS -- &lt;all&gt;", "After."]);
+	const said = paragraphs(word.get("word/document.xml")!.toString());
+	const exported = said[1]!;
+	expect(days.map((one) => `wells · Exported ${one}`)).toContain(exported);
+	expect(said).toEqual(["The round", exported, "Status", "draft", "Before it and the list.", "q = v A", "• one", "deep", "Well", "Depth", "W-01", "12.5", "W-02", "SELECT 1", "  FROM WELLS -- &lt;all&gt;", "After."]);
 	expect(word.get("word/media/image1.png")!.equals(MILL)).toBe(true);
 	await app.command("Import Word");
 	await app.sees("Import a document");
@@ -46,7 +53,10 @@ test("a document is exported to Word whole, with its formula and its picture, an
 	await app.click("Save as copy");
 	await app.sees(/tab "round-2\.md".*\(selected\)/);
 	await app.until("it says so", async () => (await app.front()).notices.includes("Imported docs/round-2.md from DOCX (1 image extracted)."));
-	expect(app.disk("docs/round-2.md")).toContain(lf("", "Before **it** and the list.", "", "`q = v A`", "", "- one", "  1. deep", "", "| Well | Depth |", "| --- | --- |", "| W-01 | 12.5 |", "| W-02 |  |", "", "![[round-image1.png]]"));
+	// What stands between, the code, comes back as a table of one cell (R28).
+	const back = app.disk("docs/round-2.md");
+	expect(back).toStartWith(lf("# The round", "", exported, "", "| Status | draft |", "| --- | --- |", "", "Before **it** and the list.", "", "`q = v A`", "", "- one", "  1. deep", "", "| Well | Depth |", "| --- | --- |", "| W-01 | 12.5 |", "| W-02 |  |", "", "![[round-image1.png]]", ""));
+	expect(back).toEndWith("\n\nAfter.\n");
 	expect(readFileSync(app.path("docs/attachments/round-image1.png")).equals(MILL)).toBe(true);
 	await app.until("the picture is drawn", async () => app.measure<boolean>("[...document.querySelectorAll('.cm-content img')].some((each) => each.naturalWidth === 40)"));
 	expect(app.disk("docs/round.md")).toBe(ROUND);
@@ -57,11 +67,16 @@ test("a document is exported as one page that needs nothing beside it, and its t
 	await app.open("round.md");
 	await app.command("Export standalone HTML");
 	await app.until("it says so", async () => (await app.front()).notices.join() === "Exported round.html to this browser's downloads.");
-	const page = readFileSync(join(app.base, "downloads", "round.html"), "utf8");
+	const file = join(app.base, "downloads", "round.html");
+	await app.until("the browser has written it", () => existsSync(file));
+	const page = readFileSync(file, "utf8");
 	const text = page.slice(page.indexOf("<body>"));
 	for (const piece of ['<h1 id="the-round">The round</h1>', '<p>Before <strong>it</strong> and <a href="../tickets/WL-7.md">the list</a>.</p>', '<annotation encoding="application/x-tex">q = v A</annotation>', '<td class="short">W-02</td>\n<td class="short"></td>', `<img src="data:image/png;base64,${MILL.toString("base64")}" alt="Mill">`, '<pre><code class="language-sql">SELECT 1\n  FROM WELLS -- &lt;all&gt;\n</code></pre>', "<p><b>After</b> it.</p>"]) expect(text).toContain(piece);
 	expect(text.match(/<svg[^>]*flowchart/g)).toHaveLength(1);
 	expect(text).not.toMatch(/<script|https?:\/\/(?!www\.w3\.org)/);
+	// Whatever a page can ask for, its head too: the link alone leads out of it.
+	const asked = [...page.matchAll(/\b(?:src|href)="([^"]*)"|url\(["']?([^)]*)\)|<link|<script|@import/g)].map(([whole, at, url]) => at ?? url ?? whole);
+	expect(asked.filter((it) => !/^(data:|#)/.test(it))).toEqual(["../tickets/WL-7.md"]);
 	await app.click("[title^='Open Document Info panel']");
 	await app.click("Copy or export this document");
 	await app.click("Copy as Jira / Confluence markup");

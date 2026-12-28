@@ -2,9 +2,8 @@
 // text, a change of it from outside, a long one and an empty one.
 import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
-import { inApp, type RunningApp } from "./runningApp";
+import { cell, inApp, type RunningApp } from "./runningApp";
 
-const cell = (row: number, column: number) => `[data-row="${row - 1}"] > [data-col="${column - 1}"]`;
 /** The rows on the screen from top to bottom, each as its cells with a stroke between. */
 const rows = (app: RunningApp) => app.measure<string[]>(`[...document.querySelectorAll(".table-view tbody tr[data-row]")].map((row) => [...row.querySelectorAll("td[data-col]")].map((cell) => cell.innerText.trim()).join("|"))`);
 /** The row and the column that have the keyboard, as they are counted on the screen. */
@@ -53,7 +52,8 @@ test("the table and its text are one: what is changed in the one is in the other
 	await app.sees("code editor");
 	expect((await app.look(".monaco-editor")).split("\n").slice(1, 4).map((line) => line.replace(/^ *\d+ \| /, "").replace(/\s+/g, " "))).toEqual(["Well Name, long Depth", "W-01 Mill Lane 12.5", 'W-02 "Pit ""B""" 8.1']);
 	await app.click(".monaco-editor .view-lines");
-	await app.keys("mod+end");
+	await app.toEnd();
+	// Pasted, for the Tab key writes blanks here (R1).
 	await app.paste("W-03\tShaft\t31\n");
 	await app.click("Table");
 	await app.sees("3 rows");

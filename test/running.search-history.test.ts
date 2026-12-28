@@ -9,7 +9,7 @@ const entries = async (app: RunningApp) => [...(await app.look("[data-panel=hist
 test("of three saved versions the first is compared and restored, and undo brings back what was typed since and not saved", inApp({ files: { "src/Rivers/Levels.ssl": LEVELS, "src/Rivers/Levels.old.ssl": "/* old;\n" } }, async (app) => {
 	await app.open("Levels.ssl");
 	await app.sees("Levels of the river");
-	await app.keys("mod+end");
+	await app.toEnd();
 	const saved = [LEVELS];
 	for (const line of ["/* The first;", "/* The second;", "/* The third;"]) {
 		await app.type(`${line}\n`);
@@ -56,7 +56,7 @@ test("History has commits and saved versions of the open file: any two are compa
 }, async (app) => {
 	await app.open("G-01.md");
 	await app.sees("Zero is at 4.25 m.");
-	await app.keys("mod+end");
+	await app.toEnd();
 	await app.type("Read each hour.");
 	await app.keys("mod+s");
 	await app.click("History");

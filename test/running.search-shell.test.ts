@@ -25,7 +25,8 @@ test("the menu bar is gone through by the keyboard, its Edit menu is for the box
 	expect(await app.clipboard()).toBe("rain gauge");
 	// From the script: around the end of a menu, into a menu of it and out again.
 	await app.click(".monaco-editor .view-lines");
-	await app.keys("mod+home", "down", "down", "f10");
+	await app.toStart();
+	await app.keys("down", "down", "f10");
 	await at(app, "Edit");
 	await app.keys("left", "right", "up");
 	await at(app, "Markdown");
@@ -53,11 +54,6 @@ test("the menu bar is gone through by the keyboard, its Edit menu is for the box
 	expect(await app.keyboard()).toBe("the code editor");
 }));
 
-/** `again` gives the app another address, and a browser keeps what a window remembers by address: with this it stays the same. */
-const atOneAddress = (app: RunningApp) => {
-	const port = (app as unknown as { port: number }).port;
-	Object.defineProperty(app, "port", { get: () => port, set() {} });
-};
 /** Which panels are there, and how much of the window's width and height the editor has. */
 const layout = (app: RunningApp) =>
 	app.measure<string>(`(() => {
@@ -72,7 +68,6 @@ const stands = (app: RunningApp, panels: string) => {
 };
 
 test("the layout buttons show and hide the three panels, the editor takes the room, and it is so the next time until it is reset", inApp({ files: { "one.ssl": ONE } }, async (app) => {
-	atOneAddress(app);
 	await app.open("one.ssl");
 	await stands(app, "side,bottom");
 	await app.click("Side panel");

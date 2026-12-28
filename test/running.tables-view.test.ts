@@ -1,9 +1,8 @@
 // The everyday task `registry` (docs/qa/README.md), in the running app: a table that shows less than its file, or in another
 // order: wide ones, groups, hidden and held columns, what is copied out of them, and where one was in it.
 import { expect, test } from "bun:test";
-import { DOUBLE, inApp, RIGHT, type RunningApp } from "./runningApp";
+import { cell, DOUBLE, inApp, RIGHT, type RunningApp } from "./runningApp";
 
-const cell = (row: number, column: number) => `[data-row="${row - 1}"] > [data-col="${column - 1}"]`;
 /** The rows on the screen from top to bottom, each as its cells with a stroke between; a group as its name and count. */
 const rows = (app: RunningApp) => app.measure<string[]>(`[...document.querySelectorAll(".table-view tbody tr:not(.table-virt-spacer)")].map((row) => row.dataset.row === undefined ? row.innerText.replace(/[\\ue000-\\uf8ff\\s]+/g, " ").trim() : [...row.querySelectorAll("td[data-col]")].map((cell) => cell.innerText.trim()).join("|"))`);
 /** The row and the column of the chosen cell, as they are counted on the screen. */
@@ -41,7 +40,7 @@ test("in a table wider than the window the chosen cell comes into sight, beside 
 	await app.saved("registry/days.csv", (text) => text.split("\n")[1]!.endsWith(",38,400") && text.split("\n")[2]!.split(",")[15] === "1500" && text.split("\n")[2]!.endsWith(",76,78"));
 }));
 
-test("a table is as it was left when one comes back to its tab, and its chosen cell is there after a restart too", inApp({ files: { "registry/gauges.csv": GAUGES, "AGENTS.md": "# Gauges\n" } }, async (app) => {
+test("a table one comes back to has the sort, the filter, the hidden column and the chosen cell it was left with, and all but the filter after a restart", inApp({ files: { "registry/gauges.csv": GAUGES, "AGENTS.md": "# Gauges\n" } }, async (app) => {
 	await app.open("gauges.csv");
 	await app.sees("Alder");
 	await app.click("Level");
@@ -54,6 +53,7 @@ test("a table is as it was left when one comes back to its tab, and its chosen c
 	await app.click(cell(1, 3));
 	await app.open("AGENTS.md");
 	await app.sees("Gauges");
+	// Not with Ctrl+P: that chooses the first cell (R59).
 	await app.click('[role=tab][title*="gauges.csv"]');
 	await app.sees("2 of 4 rows");
 	expect(await rows(app)).toEqual(["G-1|Alder|", "G-10|Alder|120"]);
@@ -62,9 +62,10 @@ test("a table is as it was left when one comes back to its tab, and its chosen c
 	await app.keys("enter", "mod+s");
 	await app.saved("registry/gauges.csv", GAUGES.replace("120", "121"));
 	await app.click(cell(1, 2));
-	await app.measure("void setTimeout(() => location.reload())");
-	await app.until("the table is there again", async () => (await app.look().catch(() => "")).includes("4 rows"));
+	await app.again();
 	await app.until("its cell is chosen", async () => (await chosen(app)) === "1 2");
+	expect(await rows(app)).toEqual(["G-1|Alder|", "G-3|Mill | upper|7", "G-2|Brook|95", "G-10|Alder|121"]);
+	// The cell should have the keyboard as well (R2).
 	await app.click("1 hidden");
 	await app.click("Seen by");
 	await app.sees("Hall, Dale");
