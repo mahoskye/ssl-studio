@@ -95,31 +95,61 @@ export function asChecklist(text: string): string {
 	return out.join("\n");
 }
 
+const CRITERIA = "(?:acceptance criteria|definition of done|done when)";
+/** A line that is only that, however it is set off. */
+const CRITERIA_LINE = new RegExp(`^\\s*(?:#{1,6}\\s+)?[*_]{0,3}${CRITERIA}[*_]{0,3}\\s*:?\\s*[*_]{0,3}\\s*$`, "i");
+/** What a heading says, or a line that is bold from end to end. */
+const TITLE = /^\s*(?:#{1,6}\s+(.*?)|(?:\*\*|__)((?:(?!\*\*|__).)*)(?:\*\*|__)\s*:?)\s*$/;
+/**
+ * One that says more than that: "New on 22 December, and also done when", "Further acceptance criteria", "Acceptance
+ * criteria (added on Monday)". Not one that is about them ("Notes on the new acceptance criteria", "Acceptance
+ * criteria - open questions") or says that there are none, or none any more.
+ */
+const NO_CRITERIA = new RegExp(`\\b(?:not|never|no|none|without|out of scope|old|outdated|obsolete|former|questions?|open points?)\\b|\\b(?:on|about|to|of|for|regarding|concerning)\\s+(?:(?:the|new|more|further|additional|added|changed|other)\\s+)*${CRITERIA}`, "i");
+const MORE_CRITERIA = new RegExp(`^(?:${CRITERIA}\\s*[(,:–—-].*|.*\\bdone when|(?:.*\\b)?(?:new|more|further|additional|added|changed|other)\\s+(?:acceptance criteria|definition of done))\\s*:?$`, "i");
+
 /**
  * What a description lists under "Acceptance criteria", "Definition of done" or "Done when", as a list to tick; nothing where it has no such list. What
- * introduces the list comes with it, and under a heading so do the lists under the headings below that one.
+ * introduces the list comes with it, and under a heading so do the lists under the headings below that one. A ticket that
+ * is opened again has a second list of them under a heading of its own, which is kept with it.
  */
 export function acceptanceIn(description: string): string {
 	const lines = description.split(/\r?\n/);
 	const code = fencedLines(lines);
 	const rankOf = (at: number) => (code[at] ? 0 : (HEADING.exec(lines[at] ?? "")?.[1]?.length ?? 0));
-	const head = lines.findIndex((line, i) => !code[i] && /^\s*(?:#{1,6}\s+)?[*_]{0,3}(?:acceptance criteria|definition of done|done when)[*_]{0,3}\s*:?\s*[*_]{0,3}\s*$/i.test(line));
-	if (head < 0) return "";
-	const rank = rankOf(head);
-	/** The last line of the last item so far. */
-	let last = 0;
-	for (let at = head + 1; at < lines.length; at++) {
-		const line = lines[at]!;
-		if (!code[at] && !line.trim()) continue;
-		const heading = rankOf(at);
-		if (heading && !(rank && heading > rank)) break;
-		const item = !code[at] && LIST_ITEM.test(line);
-		const goesOn = last > 0 && (code[at] === "in" || /^\s/.test(line) || (last === at - 1 && !heading));
-		if (item || goesOn) last = at;
-		// Text after the list ends it, but for what introduces the next one.
-		else if (last && !heading && !/:\s*[*_]*\s*$/.test(line)) break;
+	const lists: string[] = [];
+	/** "" for a line that only says what is meant, and the words of a title that says more. */
+	const headAt = (at: number): string | null => {
+		// Set in, it belongs to a point of a list. Only the first of all may be: a whole description can be.
+		if (code[at] || (lists.length && /^\s/.test(lines[at]!))) return null;
+		if (CRITERIA_LINE.test(lines[at]!)) return "";
+		const [, heading, bold] = TITLE.exec(lines[at]!) ?? [];
+		const said = (heading ?? bold ?? "").replace(/[*_]{2,3}/g, "").trim();
+		return MORE_CRITERIA.test(said) && !NO_CRITERIA.test(said) ? said.replace(/\s*:$/, "") : null;
+	};
+	for (let head = 0; head < lines.length; head++) {
+		const said = headAt(head);
+		if (said === null) continue;
+		const rank = rankOf(head);
+		/** The last line of the last item so far. */
+		let last = 0;
+		for (let at = head + 1; at < lines.length; at++) {
+			const line = lines[at]!;
+			if (!code[at] && !line.trim()) continue;
+			const heading = rankOf(at);
+			if (heading && !(rank && heading > rank)) break;
+			const item = !code[at] && LIST_ITEM.test(line);
+			const goesOn = last > 0 && (code[at] === "in" || /^\s/.test(line) || (last === at - 1 && !heading));
+			if (item || goesOn) last = at;
+			// Text after the list ends it, but for what introduces the next one.
+			else if (last && !heading && !/:\s*[*_]*\s*$/.test(line)) break;
+		}
+		if (!last) continue;
+		const list = asChecklist(lines.slice(head + 1, last + 1).join("\n"));
+		lists.push(lists.length && said ? `### ${said}\n\n${list}` : list);
+		head = last;
 	}
-	return last ? asChecklist(lines.slice(head + 1, last + 1).join("\n")) : "";
+	return lists.join("\n\n");
 }
 
 /** What a ticket of an export lists as done, as a list to tick: its own column of it, or else what its description says. */

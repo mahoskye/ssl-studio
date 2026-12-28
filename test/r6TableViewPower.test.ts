@@ -25,6 +25,7 @@ import {
 	setColumnSortDirection,
 	splitCellUrls,
 	summarizeTableIssues,
+	ticketIsMissing,
 	TABLE_VIEW_STATE_MAX_FILES,
 	tableViewFileKey,
 	tableViewStateStorageKey,
@@ -379,6 +380,16 @@ describe("URL, multi-column ticket, schema column & unified inline issue helpers
 
 		const known = new Set(["demo-101"]);
 		expect(findUnknownTicketTokens("DEMO-101, DEMO-999, N/A, https://example.org/x", known)).toEqual(["DEMO-999"]);
+	});
+
+	test("a ticket older than all that are kept, and a word that is no number, are not missed", () => {
+		const known = new Set(["wb-201", "wb-202", "wb-215", "notes"]);
+		const missed = (cell: string) => findUnknownTicketTokens(cell, known);
+		expect(missed("WB-012, WB-104/WB-202")).toEqual([]);
+		expect(missed("release")).toEqual([]);
+		// One between those that are there, one after them and one of another series are.
+		expect(missed("WB-209 WB-251 OPS-7")).toEqual(["WB-209", "WB-251", "OPS-7"]);
+		expect([ticketIsMissing("WB-200", known), ticketIsMissing("WB-203", known), ticketIsMissing("WB-201", known), ticketIsMissing("tbd", known)]).toEqual([false, true, false, false]);
 	});
 
 	test("summarizeTableIssues and nextTableIssueIndex navigate forward/backward with wraparound", () => {

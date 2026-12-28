@@ -124,6 +124,19 @@ test("a turn that fails without a reason still says what to try", async () => {
 	expect(reply.error).toMatch(/opencode gave no reason.*choose another model/);
 });
 
+test("while a server is tried again it is told why, without a key and without the event's other parts", async () => {
+	const { agent, events } = make({ FAKE_VERSION: "2.2.5", FAKE_MODE: "away" });
+	const reply = await agent.ask({ text: "hello" });
+	process.env.FAKE_MODE = "";
+	const told = events.filter((e) => e.type === "session.retry.scheduled").map((e) => e.data);
+	expect(told.map((d) => [Object.keys(d).sort().join(), d.attempt])).toEqual([["attempt,error,sessionID", 1], ["attempt,error,sessionID", 2]]);
+	for (const said of [told[0].error, reply.error]) {
+		expect(said).toContain("Cannot connect to host");
+		expect(said).not.toContain("sk-1234567890");
+	}
+	expect(reply.outcome).toBe("failed");
+});
+
 test("a failure's reason is short text, never the event's whole object", () => {
 	expect(failureText({ error: { message: "model not found" } })).toBe("model not found");
 	expect(failureText({ error: "connection refused" })).toBe("connection refused");

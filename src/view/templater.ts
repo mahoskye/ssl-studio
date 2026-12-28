@@ -39,6 +39,19 @@ function ensureEditableMarkdown(path: string, group?: number) {
 	}
 }
 
+/** Turns a document that is shown for reading to its text, for what is put into it. False where it is not `there` any more. */
+async function toItsText(path: string, there: () => boolean): Promise<boolean> {
+	const shown = () => activeLiveEditor() || activeEditor()?.getDomNode()?.offsetParent;
+	if (shown()) return true;
+	ensureEditableMarkdown(path, state.activeGroup);
+	for (let i = 0; i < 12 && !shown(); i++) {
+		await new Promise((r) => requestAnimationFrame(r));
+		if (!there()) return false;
+	}
+	activeLiveEditor()?.leaveBox?.();
+	return true;
+}
+
 /**
  * Makes a new file with `text` in it, and refuses as `create` does when something is there already. Making the
  * file and writing it are two calls to the backend: when the write failed after the file was made, the empty file
@@ -308,13 +321,7 @@ export async function insertMarkdownTemplate(explicit?: MarkdownTemplate): Promi
 	if (renderedRaw.cancelled || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch || isPathReadOnly(path)) return;
 	if (!activeDocIfCurrent(startRoot, canonPath, startEpoch)) return;
 
-	if (!activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent) {
-		ensureEditableMarkdown(path, state.activeGroup);
-		for (let i = 0; i < 12 && !activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent; i++) {
-			await new Promise((r) => requestAnimationFrame(r));
-			if (!activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
-		}
-	}
+	if (!(await toItsText(path, () => Boolean(activeDocIfCurrent(startRoot, canonPath, startEpoch)) && workspaceKey() === startWs && !isPathReadOnly(path)))) return;
 	const docObj = activeDocIfCurrent(startRoot, canonPath, startEpoch);
 	if (!docObj || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 
@@ -721,13 +728,7 @@ export async function insertCalloutInteractive(presetType?: string): Promise<voi
 		type = picked;
 	}
 
-	if (!activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent) {
-		ensureEditableMarkdown(path);
-		for (let i = 0; i < 12 && !activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent; i++) {
-			await new Promise((r) => requestAnimationFrame(r));
-			if (!activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
-		}
-	}
+	if (!(await toItsText(path, () => Boolean(activeDocIfCurrent(startRoot, canonPath, startEpoch)) && workspaceKey() === startWs && !isPathReadOnly(path)))) return;
 	if (!activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 
 	const selected = activeSelectionText();
@@ -826,13 +827,7 @@ export async function insertImageInteractive(): Promise<void> {
 	const alt = await ask("Optional caption / alt text (add |400 to set width, e.g. Architecture|400)", defaultAlt);
 	if (alt === null || !activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 
-	if (!activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent) {
-		ensureEditableMarkdown(path);
-		for (let i = 0; i < 12 && !activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent; i++) {
-			await new Promise((r) => requestAnimationFrame(r));
-			if (!activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
-		}
-	}
+	if (!(await toItsText(path, () => Boolean(activeDocIfCurrent(startRoot, canonPath, startEpoch)) && workspaceKey() === startWs && !isPathReadOnly(path)))) return;
 	if (!activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 
 	const snippet = `![${alt.trim()}](${targetSrc})`;

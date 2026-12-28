@@ -4,6 +4,7 @@
 import { appMade } from "./appMade";
 import { bringInto } from "./bringInto";
 import { doubleClickKeepsItsWord } from "./cmDoubleClick";
+import { clickBesideGoesToTheEnd } from "./cmLineEnds";
 import { boxState, byUndo, chosenAgain, fromOutside } from "./cmBoxState";
 import { alongWithTheBox } from "./cmFollowBoxes";
 import { history } from "@codemirror/commands";
@@ -83,6 +84,7 @@ import {
 	cmSmartPasteExtension,
 	historyFallbackFacet,
 	keptInABox,
+	leaveTheBox,
 	liveKeymap,
 	runCmAction,
 	runTableAction,
@@ -1573,6 +1575,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			else followTicket(found.key);
 			return true;
 		},
+		leaveBox: () => leaveTheBox(view),
 		insertText: (str, cursorOffset, opts) => {
 			if (keptInABox(view)) return false;
 			const r = view.state.selection.main;
@@ -1799,6 +1802,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				liveCodeHighlightPlugin,
 				mermaidLivePreviewTheme,
 				doubleClickKeepsItsWord(),
+				clickBesideGoesToTheEnd(),
 				liveInteractionExtension,
 				markdownFoldService,
 				cmMarkdownCompletion(() => props.path),

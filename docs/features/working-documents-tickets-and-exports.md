@@ -245,6 +245,7 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-27` | Word's `~$` files | Offered, on top | Not offered, neither for documents nor for tickets. |
 | `2026-12-27` | Due “26-12-21” | 2021-12-26 | Left as it is written: it may be a day in 2026 or in 2021. |
 | `2026-12-27` | Paragraphs in a list | Words ran together | Each paragraph of a point is one, and in a cell a line of its own. |
+| `2026-12-27` | Ticket opened again | New criteria lost | A second list of criteria comes into the checklist, unticked (`REQ-09`). |
 
 ## 6. Verification & Traceability
 

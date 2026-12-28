@@ -1307,7 +1307,7 @@ export function describeEdge(plan: Pick<Plan, "nodes" | "edges">, edge: EdgeRef)
 /** The chart's keys, as its Keys help lists them. Tab is not one: it moves on to the next control. */
 /** Safe half-width estimate for each floating action bar kind so clamping never clips left or right edges. */
 export function floatBarHalfWidth(kind: "node" | "edge" | "multi", compact: boolean): number {
-	if (kind === "edge") return compact ? 96 : 160;
+	if (kind === "edge") return compact ? 68 : 120;
 	if (kind === "multi") return compact ? 116 : 184;
 	return compact ? 136 : 196;
 }
@@ -1321,6 +1321,14 @@ export function clampFloatBarLeft(targetX: number, canvasWidth: number, halfWidt
 
 /** How much of the picture the bar of a chosen arrow takes up, from top to bottom. */
 export const FLOAT_BAR_HEIGHT = 36;
+
+/** The room an arrow takes on the canvas, a strip for each stretch of it. */
+export function alongLine(points: readonly Point[], width: number): Rect[] {
+	return points.slice(1).map((to, i) => {
+		const from = points[i]!;
+		return { x: Math.min(from.x, to.x) - width / 2, y: Math.min(from.y, to.y) - width / 2, width: Math.abs(from.x - to.x) + width, height: Math.abs(from.y - to.y) + width };
+	});
+}
 
 /**
  * Where a bar goes: the first of the places at which it hides nothing, or else the one where it hides least. The bar

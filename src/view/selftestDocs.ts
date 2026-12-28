@@ -287,10 +287,11 @@ export function selftestWork(): Promise<Steps> {
 		const indent = (r: HTMLElement | undefined) => Number.parseFloat(r?.style.paddingLeft ?? "0");
 		await step("workListed", () => until(() => keyed("SELF-1") && keyed("SELF-2")));
 		// A ticket that is part of another is under it; with something under way beneath it, the parent comes first.
-		await step("partUnderParent", async () => rows().indexOf(keyed("SELF-1")!) < rows().indexOf(keyed("SELF-2")!) && indent(keyed("SELF-2")) > indent(keyed("SELF-1")));
-		await step("specUnderTicket", async () => named("Self spec") && indent(named("Self spec")) > indent(keyed("SELF-1")));
-		await step("knowledgeListed", async () => named("Is it read?"));
-		await step("registryProgress", async () => named("Application settings")?.textContent?.includes("1 of 2 done"));
+		// On a busy machine the documents come into the list one after the other.
+		await step("partUnderParent", () => until(() => rows().indexOf(keyed("SELF-1")!) < rows().indexOf(keyed("SELF-2")!) && indent(keyed("SELF-2")) > indent(keyed("SELF-1"))));
+		await step("specUnderTicket", () => until(() => named("Self spec") && indent(named("Self spec")) > indent(keyed("SELF-1"))));
+		await step("knowledgeListed", () => until(() => named("Is it read?")));
+		await step("registryProgress", () => until(() => named("Application settings")?.textContent?.includes("1 of 2 done")));
 
 		// The catalogs are written from the documents, and then say what the folders hold.
 		await step("catalogsWritten", async () => {

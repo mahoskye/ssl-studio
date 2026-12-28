@@ -1841,6 +1841,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			return git.branches();
 		},
 		gitCheckout: (branch, repoRoot, remote) => changeBranches(repoRoot, "switch Git branches", (git, guard) => git.checkout(branch, guard, remote)),
+		gitCheckoutAt: (place, repoRoot) => changeBranches(repoRoot, "switch to a Git commit", (git, guard) => git.checkoutAt(place, guard)),
 		gitCreateBranch: (branch, repoRoot, from) => changeBranches(repoRoot, "make a Git branch", (git, guard) => git.createBranch(branch, guard, from)),
 		gitMerge: (branch, repoRoot, how) => changeBranches(repoRoot, "merge a Git branch", (git, guard) => git.merge(branch, guard, how)),
 		gitCommitMessage: async (sha, repoRoot) => (await resolveRepoTarget(repoRoot)).git.messageOf(sha),

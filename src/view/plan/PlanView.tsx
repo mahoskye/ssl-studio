@@ -60,6 +60,7 @@ import { nodeStatuses } from "./build";
 import { hasScopedSpecUnits, startBuild, startScopedBuild } from "./buildRun";
 import { builtOf, chartChanges, pathsForNode, pathSummary, planPaths, unitsOfNode } from "./built";
 import {
+	alongLine,
 	applyRouteOffsets,
 	besideLine,
 	chartGraph,
@@ -122,7 +123,6 @@ import {
 	nodeDocsOf,
 	nodeLines,
 	parsePlan,
-	printPlan,
 	PROCEDURE_DRAG,
 	toEnd,
 	removeEdge,
@@ -151,7 +151,7 @@ import {
 } from "./model";
 import { builderRequests, registerPlanBridge, requestPlanPaletteTab, type ScheduledBuildScope } from "./planBridge";
 import "./planCanvas.css";
-import { assistOf, createSpecState, planAgentHandoffOptions, specPath, specState } from "./run";
+import { assistOf, createSpecState, planAgentHandoffOptions, planText, specPath, specState } from "./run";
 import { updateAffectedTests, writeTests } from "./testScript";
 
 type Box = { id: string; x: number; y: number; width: number; height: number; /** How far it was drawn in. */ drawn?: Point; node?: PlanNode; lines: string[]; group?: string; memberCount?: number; pillWidth?: number };
@@ -1924,7 +1924,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!p) return;
 		const res = pasteSteps(p, props.path, direction());
 		if (!res?.pastedIds.length) return;
-		const printed = printPlan(res.plan);
+		const printed = planText(props.path, res.plan);
 		editBegins();
 		if (!applyText(props.path, printed)) return;
 		setSelectedIds(new Set(res.pastedIds));
@@ -1963,7 +1963,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		}
 		const lead = selected();
 		const multi = selectedIds();
-		const printed = printPlan(next);
+		const printed = planText(props.path, next);
 		editBegins(lead);
 		if (!applyText(props.path, printed)) return false;
 		if (selectId !== undefined) {
@@ -3070,7 +3070,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			const onScreen = (r: { x: number; y: number; width: number; height: number }) => ({ x: r.x * v.scale + v.x, y: r.y * v.scale + v.y, width: r.width * v.scale, height: r.height * v.scale });
 			// The steps, and what the arrows say: the words of the other way out are what a name is chosen by.
 			const words = l.lines.filter((x) => x.shown && x.labelWidth > 0).map((x) => ({ x: x.at.x - x.labelWidth / 2, y: x.at.y - 10.5, width: x.labelWidth, height: 21 }));
-			const shown = [...l.boxes.filter((b) => b.node), ...words].map(onScreen);
+			// And the other arrows: over one of those the bar reads as that one's, and the wrong way is changed.
+			const others = l.lines.filter((x) => x !== line).flatMap((x) => alongLine(x.points, 8 / v.scale));
+			const shown = [...l.boxes.filter((b) => b.node), ...words, ...others].map(onScreen);
 			const beside = half + 24 + (line.shown ? (line.labelWidth / 2) * v.scale : 0);
 			// Over the arrow and under it, then beside it, each a little further off: the nearest that hides nothing.
 			const places = [0, 48, 96]
@@ -3458,6 +3460,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 					e.preventDefault();
 					e.stopPropagation();
 					focusFinder?.();
+				} else if (e.key === "Escape" && !e.defaultPrevented && keysOpen()) {
+					// The button that opened the legend has the keyboard then, not the chart.
+					e.preventDefault();
+					setKeysOpen(false);
+					refocus();
 				}
 			}}
 		>
@@ -3842,7 +3849,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 											};
 											const near = () => {
 												const l = line();
-												const at = pointed() ?? selected();
+												// While one way out is chosen, the step's others are not drawn as strong as it, though the pointer
+												// that clicked the step is on it still.
+												const [way, over] = [edge(), pointed()];
+												const at = !way ? (over ?? selected()) : over === way.from || over === way.to ? null : over;
 												return Boolean(l && at !== null && (l.from === at || l.to === at));
 											};
 											const isDrop = () => dropEdgeKey() === ek;
@@ -4622,7 +4632,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 								aria-pressed={keysOpen() ? "true" : "false"}
 								title="Keyboard shortcuts & shape legend (?)"
 								aria-label="Keyboard shortcuts and legend"
-								onClick={() => setKeysOpen((open) => !open)}
+								onClick={(e) => (setKeysOpen((open) => !open), after(e))}
 							>
 								<Icon name="info" />
 							</button>

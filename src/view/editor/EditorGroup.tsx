@@ -49,7 +49,8 @@ import { useDebugMarks } from "./debugMarks";
 import { useConflictMarks } from "./conflictMarks";
 import { useGitMarks } from "./gitMarks";
 import { installCommentCommands } from "./sslComments";
-import { installFormatterIndent } from "./sslIndent";
+import { installMenuOnHints } from "./hintMenu";
+import { installFormatterIndent, installPasteAndIndent } from "./sslIndent";
 import { installUndoStops } from "./undoStops";
 import { observeMarkerHoverSeverity } from "./hoverSeverity";
 import { Start } from "../Start";
@@ -573,6 +574,8 @@ export function EditorGroup(props: { index: number }) {
 		const commentCommands = installCommentCommands(editor);
 		// A new line, and a statement as it is ended, indented as the formatter indents them.
 		const formatterIndent = installFormatterIndent(editor);
+		const pasteIndent = installPasteAndIndent(editor);
+		const hintMenu = installMenuOnHints(editor);
 		const undoStops = installUndoStops(editor, () => Boolean(shown && snapshot(state).dirty[shown]));
 		const stopHoverSeverity = observeMarkerHoverSeverity(editor);
 		setRoomy(editor.getLayoutInfo().width >= MINIMAP_FROM);
@@ -668,6 +671,8 @@ export function EditorGroup(props: { index: number }) {
 			lists.dispose();
 			commentCommands.dispose();
 			formatterIndent.dispose();
+			pasteIndent.dispose();
+			hintMenu.dispose();
 			undoStops.dispose();
 			stopHoverSeverity();
 			disposeGitMarks?.();

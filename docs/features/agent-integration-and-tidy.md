@@ -248,6 +248,9 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | Two browser tabs | A long list was lost | A list too long to be stored stays, and the marks go with what the other tab kept. |
 | `2026-12-27` | Waits for you | “Writing a change…” | The panel says that it waits until the line or cell you type in is left (`REQ-21`). |
 | `2026-12-27` | Change not made | Claimed as made | A line of the app's own below the answer names what was not changed, and why (`REQ-21`). |
+| `2026-12-27` | Server is away | “Can take a while” | The panel says that it cannot be reached, and how often it was tried (`REQ-04`). |
+| `2026-12-27` | No answer at all | “Continue” | Where the agent had not begun the button is “Ask again” (`REQ-04`). |
+| `2026-12-27` | Command, no answer | Asked as words | “Ask again” runs the command once more, with its script (`REQ-04`). |
 
 ## 6. Verification & Traceability
 

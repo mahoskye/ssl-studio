@@ -3,14 +3,14 @@
 // answers whether a call node's target exists; if it cannot be asked, that one
 // check waits rather than reporting everything as missing. Once built, the drift
 // between chart and code is reported the same way, and re-read as scripts change.
-import { createEffect, createRoot, runWithOwner } from "solid-js";
+import { createEffect, createRoot, runWithOwner, untrack } from "solid-js";
 import { jsonProblem } from "../../shared/jsonCheck";
 import { baseName } from "../../shared/paths";
 import { backend } from "../backend";
 import { monaco } from "../editor/monaco";
 import { publishFindings, session } from "../lsp/session";
 import { docs } from "../project";
-import { bumpPlanDocVersion, canonical, documents, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { bumpPlanDocVersion, canonical, documents, planDocVersion, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { checkPlanDocs, checkPlanRefs, planTargetsOf, refMatchesWorkspace, type PlanDocCheckOptions, type WorkspaceSymbolHit } from "./assist";
 import { builtOf, driftFindings } from "./built";
 import { clearDrift, driftFor, readDrift } from "./drift";
@@ -78,6 +78,8 @@ export function trackPlan(model: monaco.editor.ITextModel) {
 	const planPath = model.uri.scheme === "file" ? model.uri.fsPath : "";
 	const companionSpec = planPath ? planDocPath(planPath) : "";
 	const companionCanon = companionSpec && companionSpec !== planPath ? canonical(companionSpec) : "";
+	/** The paper on disk as it was last read, and by which word of a change to it. A chart without one asks once. */
+	let paper: { told: string; text: string | null } | undefined;
 	const readSpec = async (): Promise<string | null> => {
 		if (!companionCanon) return null;
 		const open = documents.get(companionCanon) ?? documents.get(companionSpec);
@@ -85,10 +87,14 @@ export function trackPlan(model: monaco.editor.ITextModel) {
 			if (open.binary || open.model.isDisposed()) return null;
 			return open.model.getValue();
 		}
-		return backend.read(companionSpec).then(
+		const told = untrack(() => `${planDocVersion()} ${workspaceKey()} ${workspaceResetEpoch()}`);
+		if (paper?.told === told) return paper.text;
+		const text = await backend.read(companionSpec).then(
 			(f) => (f && typeof f.text === "string" ? f.text : null),
 			() => null,
 		);
+		paper = { told, text };
+		return text;
 	};
 	const run = async () => {
 		const seq = ++runSeq;

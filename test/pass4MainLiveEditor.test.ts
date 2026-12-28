@@ -146,6 +146,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 	}),
 	editor: noopProxy({
 		EndOfLineSequence: { LF: 0, CRLF: 1 },
+		EndOfLinePreference: { LF: 1 },
 		ScrollType: { Immediate: 1 },
 		getEditors: () => [],
 		getModels: () => [],
@@ -184,6 +185,7 @@ const {
 	sortTableByColumn,
 	splitTableRow,
 	stepTableCell,
+	TABLE_STEPS,
 	tableCellTextEdit,
 	updateTableCell,
 } = await import("../src/shared/markdownTables");
@@ -1062,6 +1064,7 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 
 	/** Enter in the Source view: what it leaves in the text, and the cursor, both as if lines ended in \n. */
 	/** The Source view's own editor, with the cursor at a place of the document, and what is done there: Enter, or letters. */
+	let written = 0;
 	const inSource = (doc: string, at: number | readonly (readonly [number, number])[], eol: string, keys = "", command = "") => {
 		let text = doc.replaceAll("\n", eol);
 		const offsetAt = (p: { lineNumber: number; column: number }) => text.split(eol).slice(0, p.lineNumber - 1).reduce((sum, line) => sum + line.length + eol.length, 0) + p.column - 1;
@@ -1077,7 +1080,7 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		const editor: any = {
 			addAction: (action: any) => (actions.push(action), { dispose() {} }),
 			onDidType: (hear: (typed: string) => void) => (hearing.push(hear), { dispose() {} }),
-			getModel: () => ({ uri: { scheme: "untitled" }, getLineContent: (n: number) => text.split(eol)[n - 1]!, getLanguageId: () => "markdown", getValue: () => text, getEOL: () => eol, getOffsetAt: offsetAt, getPositionAt: positionAt }),
+			getModel: () => ({ uri: { scheme: "untitled" }, getLineContent: (n: number) => text.split(eol)[n - 1]!, getLanguageId: () => "markdown", getValue: (as?: number) => (as === 1 ? text.replaceAll(eol, "\n") : text), getLineMaxColumn: (n: number) => text.split(eol)[n - 1]!.length + 1, getValueInRange: (range: any) => text.slice(offsetAt({ lineNumber: range.startLineNumber, column: range.startColumn }), offsetAt({ lineNumber: range.endLineNumber, column: range.endColumn })), getEOL: () => eol, getOffsetAt: offsetAt, getPositionAt: positionAt }),
 			getSelections: () => cursors.map(selection),
 			getSelection: () => selection(cursors[0]),
 			getPosition: () => cursor,
@@ -1085,8 +1088,9 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 				cursors = all.map((to) => ({ from: { lineNumber: to.selectionStartLineNumber, column: to.selectionStartColumn }, to: { lineNumber: to.positionLineNumber, column: to.positionColumn } }));
 				cursor = cursors[0]!.to;
 			},
+			setSelection: (one: any) => editor.setSelections([one]),
 			// All of them are said of the text as it was.
-			executeEdits: (_source: string, edits: any[]) => edits.toSorted((a, b) => b.range.startLineNumber - a.range.startLineNumber || b.range.startColumn - a.range.startColumn).forEach(({ range, text: words }) => put(offsetAt({ lineNumber: range.startLineNumber, column: range.startColumn }), offsetAt({ lineNumber: range.endLineNumber, column: range.endColumn }), words)),
+			executeEdits: (_source: string, edits: any[]) => (written++, edits).toSorted((a, b) => b.range.startLineNumber - a.range.startLineNumber || b.range.startColumn - a.range.startColumn).forEach(({ range, text: words }) => put(offsetAt({ lineNumber: range.startLineNumber, column: range.startColumn }), offsetAt({ lineNumber: range.endLineNumber, column: range.endColumn }), words)),
 			trigger: (_source: string, _what: string, { text: words }: { text: string }) => {
 				const from = offsetAt(cursor);
 				put(from, from, words);
@@ -1108,6 +1112,42 @@ describe("the Live editor's keys come from the editor's list of keys", () => {
 		const offset = (of: { lineNumber: number; column: number }) => text.slice(0, offsetAt(of)).replaceAll(eol, "\n").length;
 		return { text: text.replaceAll(eol, "\n"), at: offset(cursor), all: cursors.map(({ from, to }) => [offset(from), offset(to)]) };
 	};
+
+	test("the commands for tables do in the plain source what they do in the drawn text", () => {
+		const doc = "before\n\n| A | B |\n| --- | --- |\n| one | 1 |\n| two | 2 |\n\nafter";
+		const at = doc.indexOf("one") + 1;
+		for (const step of Object.keys(TABLE_STEPS)) {
+			const view = headless(EditorState.create({ doc, selection: { anchor: at }, extensions: [markdown({ base: markdownLanguage })] }));
+			runTableAction(view, step);
+			const { from, to } = view.state.selection.main;
+			for (const eol of ["\n", "\r\n"]) expect([step, eol, inSource(doc, at, eol, "", step)]).toEqual([step, eol, { text: text(view), at: to, all: [[from, to]] }]);
+		}
+		expect(inSource(doc, at, "\r\n", "", "md-table-row-below").text).toContain("| one | 1 |\n|  |  |\n| two | 2 |");
+		// What is chosen counts, and not the line below, where the cursor stands after it: whole rows, or cells of one.
+		const rows = (step: string, from: string, to: string, more = 0) => {
+			const chosen = [[doc.indexOf(from), doc.indexOf(to) + more]] as [number, number][];
+			const view = headless(EditorState.create({ doc, selection: { anchor: chosen[0]![0], head: chosen[0]![1] }, extensions: [markdown({ base: markdownLanguage })] }));
+			runTableAction(view, step);
+			const now = inSource(doc, chosen, "\r\n", "", step).text;
+			expect(text(view)).toBe(now);
+			return now.split("\n").filter((line) => line.startsWith("|")).map((line) => line.replace(/\s+/g, "")).join(" ");
+		};
+		expect(rows("md-table-row-del", "| one", "| two")).toBe("|A|B| |---|---| |two|2|");
+		expect(rows("md-table-row-del", "| one", "| two", 1)).toBe("|A|B| |---|---|");
+		expect(rows("md-table-row-del", "| ---", "\nafter")).toBe("|A|B| |---|---|");
+		expect(rows("md-table-row-below", "| one", "\nafter")).toBe("|A|B| |---|---| |one|1| |two|2| |||");
+		expect(rows("md-table-align-center", "ne |", " |\n| two")).toBe("|A|B| |:---:|:---:| |one|1| |two|2|");
+		// Nothing is written where nothing changes, so that Undo does not take back what nobody saw.
+		const lined = "| A   | B   |\n| --- | --- |\n| one | 1   |";
+		for (const [step, changes] of [["md-table-format", 0], ["md-table-align-left", 1], ["md-table-row-below", 1]] as const) {
+			written = 0;
+			const view = headless(EditorState.create({ doc: lined, selection: { anchor: 3 }, extensions: [markdown({ base: markdownLanguage })] }));
+			const was = view.state;
+			expect([step, runTableAction(view, step), Number(!view.state.doc.eq(was.doc) || view.state !== was), (inSource(lined, 3, "\n", "", step), written)]).toEqual([step, true, changes, changes]);
+		}
+		// Outside a table, and in a table that is only shown as code, nothing is written.
+		for (const [other, place] of [[doc, 2], [`\`\`\`\n${doc}\n\`\`\``, at + 4]] as const) expect(inSource(other, place, "\n", "", "md-table-row-below").text).toBe(other);
+	});
 
 	test("with several cursors Enter goes on with each list and quote, and marks are put around each word, in both views", () => {
 		const both = (doc: string, places: [number, number][], command = "") => {

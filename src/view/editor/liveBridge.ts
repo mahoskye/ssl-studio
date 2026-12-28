@@ -3,7 +3,8 @@
 // talk to the Markdown Live view with the exact same ergonomics as Monaco.
 import { keptByTab } from "./places";
 import { createSignal } from "solid-js";
-import { onWorkspaceFullReset, state } from "../state";
+import { whyNoTableStep } from "../../shared/markdownTables";
+import { notify, onWorkspaceFullReset, state } from "../state";
 
 const [liveSelectionVersion, setLiveSelectionVersion] = createSignal(0);
 /** Reactive counter bumped when a mounted CM6 Live Preview selection changes. */
@@ -29,6 +30,8 @@ export type LiveEditorHandle = {
 	reveal(range: { line: number; column?: number; endLine?: number; endColumn?: number }): void;
 	runAction(id: string): boolean;
 	openLinkAtCursor(): boolean;
+	/** Leaves the table or callout that has the keyboard, for the text below it. */
+	leaveBox?(): void;
 	/** Puts text where the cursor is. False, and said, while the keyboard is in a table or a callout: the cursor is not there. */
 	insertText(text: string, cursorOffset?: number, opts?: { asBlock?: boolean }): boolean;
 	getTopLine?(): number;
@@ -190,6 +193,12 @@ const FROM_A_PAGE_BOX = new Set([
 	"editor.unfoldAll",
 ]);
 export const worksFromAPageBox = (command: string) => FROM_A_PAGE_BOX.has(command);
+
+/** Says why a command for tables changed nothing, where that is not plain to see. */
+export function sayNoStep(step: string, at: { row: number } | null): void {
+	const why = whyNoTableStep(step, at);
+	if (why) notify(why);
+}
 
 /** Commands of the app's own list that write where the text's cursor is. */
 const AT_THE_CURSOR = new Set(["md-insert-template", "md-insert-callout", "md-insert-table", "md-insert-image", "md-insert-footnote", "md-format-code-block"]);

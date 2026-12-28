@@ -32,11 +32,12 @@ import {
 	undoDepth,
 	undoSelection,
 } from "@codemirror/commands";
-import { foldAll, foldCode, foldKeymap, unfoldAll, unfoldCode } from "@codemirror/language";
+import { foldAll, foldCode, foldKeymap, syntaxTree, unfoldAll, unfoldCode } from "@codemirror/language";
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, SearchCursor, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
 import { alongWithTheBox, apartFromTheBox, besideTheCursor, boxesFollowed, boxesWhole, boxNotNibbled, boxOver, staysAsText, writesBeside } from "./cmFollowBoxes";
 import { fromOutside, inTheBoxField, inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
 import { cmFindPanel, isForTheBar, openFind } from "./cmFindPanel";
+import { overHiddenMarks } from "./cmLineEnds";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, ViewPlugin, type Command, type KeyBinding } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
@@ -64,22 +65,14 @@ import {
 import { toggleMarks } from "../../shared/markdownMarks";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import {
+	cellsChosen,
 	createEmptyTable,
-	deleteTableColumn,
-	deleteTableRow,
-	docLineToTableRow,
 	enterTableRow,
 	focusRangeInTableEdit,
-	formatTable,
-	insertTableColumn,
-	insertTableRow,
-	locateTableCell,
-	moveTableColumn,
-	moveTableRow,
-	parseMarkdownTable,
-	setTableAlignment,
-	sortTableByColumn,
 	stepTableCell,
+	TABLE_STEPS,
+	tableAt,
+	tableStepOn,
 	type MarkdownTable,
 	type TableEdit,
 } from "../../shared/markdownTables";
@@ -90,7 +83,7 @@ import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { showPanel } from "../panels/registry";
 import { canonical, folderForPath, notify, openLinePicker, state as appState, workspaceResetEpoch } from "../state";
-import { CARDS, NOT_FROM_A_BOX, PAGE_BOXES, worksFromAPageBox } from "./liveBridge";
+import { CARDS, NOT_FROM_A_BOX, PAGE_BOXES, sayNoStep, worksFromAPageBox } from "./liveBridge";
 import { aboutToWrite } from "./undoCursors";
 import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type BoxHeld, type CalloutWidgetHost, type HistoryFallback, type TableWidgetHost } from "./cmLiveShared";
 import { IMAGE_FILE_RE, saveImageAttachment } from "./imageResolve";
@@ -185,6 +178,24 @@ export function keptInABox(view: EditorView): boolean {
 	if (!cardOf(view)) return false;
 	notify(NOT_FROM_A_BOX);
 	return true;
+}
+/**
+ * Leaves such a box for the text below it, on an empty line, which is made if there is none. For what is put into a
+ * document that was shown for reading: the cell that was written in last is open again then, and nobody chose it.
+ */
+export function leaveTheBox(view: EditorView): void {
+	const card = cardOf(view);
+	if (!card) return;
+	const { doc } = view.state;
+	const at = view.posAtDOM(card);
+	let block: ReturnType<typeof syntaxTree>["topNode"] | null = syntaxTree(view.state).resolveInner(at, 1);
+	while (block && !/^(?:Table|Blockquote)$/.test(block.name)) block = block.parent;
+	const last = doc.lineAt(block?.to ?? at);
+	const next = last.number < doc.lines ? doc.line(last.number + 1) : null;
+	const place = next?.from ?? doc.length;
+	const line = !next || next.text.trim() ? "\n" : "";
+	view.dispatch({ changes: { from: place, insert: line }, selection: EditorSelection.cursor(next ? place : place + 1), userEvent: "input" });
+	view.focus();
 }
 /** The name of the keys that work in such a box. */
 const IN_A_BOX = "box";
@@ -430,23 +441,23 @@ export const cmToggleCheckbox: Command = (view) => {
 
 /** Active Markdown pipe table at the main cursor, or null if outside a table or inside a fenced code block. */
 export function activeTableAtCursor(view: EditorView): { table: MarkdownTable; row: number; col: number } | null {
-	const main = view.state.selection.main;
-	const docText = view.state.doc.toString();
-	if (besideTheCursor(view.state) || fenced(docText).some(([from, to]) => main.head >= from && main.head <= to)) return null;
-	const lines = docText.split("\n");
-	const line = view.state.doc.lineAt(main.head);
-	const lineIdx = line.number - 1;
-	const table = parseMarkdownTable(lines, lineIdx);
-	if (!table) return null;
-	const row = docLineToTableRow(table, lineIdx);
-	const col = locateTableCell(line.text, main.head - line.from, table.alignments.length, table.prefix);
-	return { table, row, col };
+	const { head } = view.state.selection.main;
+	const line = view.state.doc.lineAt(head);
+	return besideTheCursor(view.state) ? null : tableAt(view.state.doc.toString(), line.number - 1, head - line.from);
+}
+
+/** The cells of it that are chosen in the text (`cellsChosen`). */
+function chosenCells(view: EditorView) {
+	const { from, to } = view.state.selection.main;
+	const place = (at: number) => ((line) => ({ line: line.number - 1, before: at - line.from }))(view.state.doc.lineAt(at));
+	return besideTheCursor(view.state) ? null : cellsChosen(view.state.doc.toString(), place(from), place(to));
 }
 
 function dispatchTableEdit(view: EditorView, edit: TableEdit | null, prefix: string): boolean {
 	if (!edit) return false;
 	const from = view.state.doc.line(edit.startLine + 1).from;
 	const to = view.state.doc.line(edit.endLine + 1).to;
+	if (view.state.sliceDoc(from, to) === edit.text) return true;
 	const rel = focusRangeInTableEdit(edit, prefix);
 	view.dispatch({
 		changes: { from, to, insert: edit.text },
@@ -484,7 +495,9 @@ export const cmInsertFootnote: Command = (view) => {
 export const cmInsertTable: Command = (view) => {
 	if (view.state.readOnly) return false;
 	const main = view.state.selection.main;
-	const line = view.state.doc.lineAt(main.head);
+	// Below a table that the cursor is in, and not between its rows.
+	const over = tableAt(view.state.doc.toString(), view.state.doc.lineAt(main.head).number - 1, 0)?.table;
+	const line = over ? view.state.doc.line(over.endLine + 1) : view.state.doc.lineAt(main.head);
 	const lead = line.text.trim() ? "\n\n" : "";
 	const { text, cursorOffset } = createEmptyTable(3, 2);
 	const insert = `${lead}${text}\n`;
@@ -509,45 +522,9 @@ export const cmInsertTable: Command = (view) => {
 export function runTableAction(view: EditorView, action: string): boolean {
 	if (view.state.readOnly) return false;
 	if (action === "md-table-insert") return cmInsertTable(view);
-	const ctx = activeTableAtCursor(view);
-	if (!ctx) return false;
-	const { table, row, col } = ctx;
-	switch (action) {
-		case "md-table-format":
-			return dispatchTableEdit(view, formatTable(table, row, col), table.prefix);
-		case "md-table-row-above":
-			return dispatchTableEdit(view, insertTableRow(table, row, "above"), table.prefix);
-		case "md-table-row-below":
-			return dispatchTableEdit(view, insertTableRow(table, row, "below"), table.prefix);
-		case "md-table-row-del":
-			return dispatchTableEdit(view, deleteTableRow(table, row, col), table.prefix);
-		case "md-table-row-up":
-			return dispatchTableEdit(view, moveTableRow(table, row, col, -1), table.prefix);
-		case "md-table-row-down":
-			return dispatchTableEdit(view, moveTableRow(table, row, col, 1), table.prefix);
-		case "md-table-col-left":
-			return dispatchTableEdit(view, insertTableColumn(table, row, col, "left"), table.prefix);
-		case "md-table-col-right":
-			return dispatchTableEdit(view, insertTableColumn(table, row, col, "right"), table.prefix);
-		case "md-table-col-del":
-			return dispatchTableEdit(view, deleteTableColumn(table, row, col), table.prefix);
-		case "md-table-col-move-left":
-			return dispatchTableEdit(view, moveTableColumn(table, row, col, -1), table.prefix);
-		case "md-table-col-move-right":
-			return dispatchTableEdit(view, moveTableColumn(table, row, col, 1), table.prefix);
-		case "md-table-align-left":
-			return dispatchTableEdit(view, setTableAlignment(table, row, col, "left"), table.prefix);
-		case "md-table-align-center":
-			return dispatchTableEdit(view, setTableAlignment(table, row, col, "center"), table.prefix);
-		case "md-table-align-right":
-			return dispatchTableEdit(view, setTableAlignment(table, row, col, "right"), table.prefix);
-		case "md-table-sort-asc":
-			return dispatchTableEdit(view, sortTableByColumn(table, row, col, "asc"), table.prefix);
-		case "md-table-sort-desc":
-			return dispatchTableEdit(view, sortTableByColumn(table, row, col, "desc"), table.prefix);
-		default:
-			return false;
-	}
+	const at = chosenCells(view);
+	const edit = at && tableStepOn(action, at.table, at.cells);
+	return edit ? dispatchTableEdit(view, edit, at.table.prefix) : false;
 }
 
 /** `Shift+Enter` inside a Markdown table inserts a clean `<br>` line break inside the cell. */
@@ -1505,7 +1482,7 @@ const IN_THE_FIND_BOX = new Set<unknown>([openSearchPanel, findNext]);
  */
 export const cmOwnKeys: readonly KeyBinding[] = [...searchKeymap, ...historyKeymap.filter((b) => b.run !== undo && b.run !== redo), ...foldKeymap, ...defaultKeymap].flatMap((binding) => {
 	if (FROM_THE_LIST.has(binding.run) || binding.run === toggleTabFocusMode) return [];
-	return IN_THE_FIND_BOX.has(binding.run) ? [{ ...binding, scope: "search-panel" }] : [binding];
+	return IN_THE_FIND_BOX.has(binding.run) ? [{ ...binding, scope: "search-panel" }] : [overHiddenMarks(binding)];
 });
 
 /** The commands whose keys do the same while the keyboard is in the find box, as in the code editor. */
@@ -1561,7 +1538,7 @@ export function runCmAction(view: EditorView, id: string): boolean {
 		if (id === "editor.action.clipboardCutAction" && card.__liveCut?.()) return true;
 		if (id === "editor.action.clipboardPasteAction" && card.__livePaste?.()) return true;
 		if (id === "editor.action.selectAll" && !boxInUse()) return chooseAroundTheTable(view);
-		if (id === "md-table-format" && card.__liveFormat?.()) return true;
+		if (id in TABLE_STEPS && card.__liveTable) return card.__liveTable(id);
 		return !keptInABox(view);
 	}
 	if (!card) view.focus();
@@ -1616,7 +1593,7 @@ export function runCmAction(view: EditorView, id: string): boolean {
 		case "md-insert-footnote":
 			return cmInsertFootnote(view);
 		default:
-			if (id.startsWith("md-table-")) return runTableAction(view, id);
-			return false;
+			if (id === "md-table-insert") return cmInsertTable(view);
+			return id in TABLE_STEPS && (runTableAction(view, id) || (sayNoStep(id, ((at) => at && { row: at.cells.minRow })(chosenCells(view))), false));
 	}
 }

@@ -1233,7 +1233,8 @@ export class Agent implements AgentRuntime {
 			if (formID) this.pendingForms.get(sessionID)?.delete(formID);
 		}
 
-		this.emit(event.type, event.data);
+		// Why it tries again is a provider's text, and is kept as short and as clean as the reason of a failure.
+		this.emit(event.type, event.type === "session.retry.scheduled" ? { sessionID, attempt: event.data?.attempt, error: failureText(event.data, this.activeSecrets) ?? "" } : event.data);
 		this.guard(sessionID, event);
 		const end = /^session\.execution\.(succeeded|failed|interrupted)$/.exec(event.type);
 		if (end) {

@@ -2,6 +2,7 @@
 // as `design/<name>.plan.json` (ADR 0005). The chart is a view of this text;
 // every chart edit is a text edit, so one undo history serves both. No SSL is
 // read or written here (ADR 0003).
+import { keepJson } from "../../shared/jsonKeep";
 
 export type NodeKind = "start" | "end" | "step" | "decision" | "call";
 export type PlanOffset = { x: number; y: number; dir?: "DOWN" | "RIGHT" };
@@ -242,8 +243,16 @@ function printBuilt(built: Record<string, unknown>) {
 	return inner.length ? `  "built": {\n${inner.join(",\n")}\n  }` : `  "built": {}`;
 }
 
-/** One node or edge a line, in a stable order, so a change shows as a small diff. */
-export function printPlan(plan: Plan): string {
+/**
+ * One node or edge a line, in a stable order, so a change shows as a small diff. `was` is the text the plan has
+ * now: what the change leaves alone keeps its text there, also in a file that another program has spaced.
+ */
+export function printPlan(plan: Plan, was?: string): string {
+	const printed = inRows(plan);
+	return was === undefined ? printed : keepJson(was.replace(/\r\n/g, "\n"), printed);
+}
+
+function inRows(plan: Plan): string {
 	const { version, title, goal, ticket, targets, groups, nodes, edges, tests, built, ...rest } = plan;
 	const head = { version, title, goal, ticket, targets };
 	const cleanTests = Array.isArray(tests) ? tests.filter(isObject) : [];

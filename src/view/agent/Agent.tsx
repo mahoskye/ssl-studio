@@ -101,7 +101,7 @@ import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { checkTables } from "../../shared/docTables";
 import { frontMatter, many, withFrontMatter } from "../../shared/frontMatter";
 import { ChangedLine, LookedLine, ThoughtLine } from "./FoldedLines";
-import { feedOf, GO_ON, lastAsked, questionParts, TURN_ENDED, type FeedRow } from "./feed";
+import { askedNext, feedOf, GO_ON, questionParts, TURN_ENDED, type FeedRow } from "./feed";
 import { Waited } from "./Waited";
 import { wrapInCodeFence } from "../../shared/markdownFences";
 import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdownReviewExtraction, type ExtractedPlanTestCase } from "../../shared/menuBar";
@@ -2206,12 +2206,18 @@ function SessionBreakLine(props: { text: string }) {
 
 const STOPPED_BY_YOU = turnNote("stopped by you", {});
 
+/**
+ * What the button under a turn without an answer does. To go on needs no more than those words. A question that is asked
+ * again goes the way of any other: a command is one, and the script and the ticket go with it.
+ */
+export const askOn = (next: string) => (next === GO_ON || !askFromPanel ? void safely("The question was not sent", () => askAbout(next, false)) : askFromPanel(writtenNow(next)));
+
 /** A turn that ended without its answer: that it did, why, what it took, and the way to go on. */
 function TurnEnded(props: { entry: Entry }) {
 	const lines = () => props.entry.text.split("\n");
 	const last = () => !agent.busy && !preparing() && agent.entries.findLast((e) => !isSessionBreak(e))?.id === props.entry.id;
-	/** What to ask to have it done after all: to go on, or the same again where the session it was asked in has ended. */
-	const next = () => (agent.chatSession ? GO_ON : lastAsked(agent.entries));
+	const next = () => askedNext(agent.entries, Boolean(agent.chatSession));
+	const goesOn = () => next() === GO_ON;
 	return (
 		<div class={["entry agent-ended", { mine: lines()[0] === STOPPED_BY_YOU }]} role="status">
 			<Show when={lines()[0] !== STOPPED_BY_YOU}><Icon name="warning" /></Show>
@@ -2222,10 +2228,10 @@ function TurnEnded(props: { entry: Entry }) {
 			<Show when={last() && next()}>
 				<button
 					type="button"
-					title={agent.chatSession ? `Asks the agent: ${GO_ON}` : "Asks the same again, in a new session. What the agent has changed until then stays."}
-					onClick={() => (agent.chatSession || !askFromPanel ? void safely("The question was not sent", () => askAbout(next(), false)) : askFromPanel(writtenNow(next())))}
+					title={goesOn() ? `Asks the agent: ${GO_ON}` : agent.chatSession ? "Asks the same again." : "Asks the same again, in a new session. What the agent has changed until then stays."}
+					onClick={() => askOn(next())}
 				>
-					{agent.chatSession ? "Continue" : "Ask again"}
+					{goesOn() ? "Continue" : "Ask again"}
 				</button>
 			</Show>
 		</div>
@@ -2398,7 +2404,7 @@ function EntryView(props: { entry: Entry }) {
 		if (!added) {
 			return notify(`All selected test cases are already present in ${baseName(pickedPlan.path)}.`);
 		}
-		const printed = printPlan(updated);
+		const printed = printPlan(updated, raw);
 		const written = await writeCheckedDocUpdate({
 			path: pickedPlan.path,
 			expectedText: raw,
@@ -4585,8 +4591,8 @@ export function AgentPanel() {
 							: agent.stopping
 								? "Stopping…"
 								: agent.elsewhere
-									? "The agent is working on a plan, a tidy or a review. Its answer appears there, not in this conversation."
-									: agent.doing || (agent.entries.at(-1)?.role === "user" ? "Waiting for the agent. A local model can take a while, and what it writes into a file shows when all of it is there." : "Working…")}
+									? `The agent is working on a plan, a tidy or a review. Its answer appears there, not in this conversation.${agent.trouble ? ` ${agent.trouble}` : ""}`
+									: agent.trouble || agent.doing || (agent.entries.at(-1)?.role === "user" ? "Waiting for the agent. A local model can take a while, and what it writes into a file shows when all of it is there." : "Working…")}
 						<Show when={agent.busy && !agent.stopping}> <Waited /></Show>
 					</p>
 				</Show>

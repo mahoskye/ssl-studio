@@ -98,7 +98,6 @@ import { modalOpen } from "../modal";
 import { placeAnchoredMenu, submenuOrInline } from "../../shared/contextMenu";
 import {
 	AUTOFIT_SAMPLE_LIMIT,
-	cellBeforeInTabOrder,
 	cellEditGuard,
 	cellsToMarkdownTable,
 	checkedUse,
@@ -114,6 +113,7 @@ import {
 	extractFirstHttpUrl,
 	fillNotice,
 	findUnknownTicketTokens,
+	ticketIsMissing,
 	firstRowRefusal,
 	focusAfterRowsDrawn,
 	generateFillSeries,
@@ -2109,7 +2109,7 @@ export function TableView(props: { path: string; group?: number }) {
 																</button>
 															);
 														}
-														if (hasTickets() && !TICKET_PLACEHOLDER_RE.test(trimmed)) {
+														if (hasTickets() && ticketIsMissing(trimmed, known())) {
 															return (
 																<span class="table-val-warn" title={`Ticket “${trimmed}” not found in workspace docs`}>
 																	{part}
@@ -2224,10 +2224,13 @@ export function TableView(props: { path: string; group?: number }) {
 		if (columnRule(0)) return false;
 		return csvKeyColumns(table()) > 0;
 	});
-	/** What names a row: the first column, or the first two together. */
-	const keyIsPair = createMemo(() => isCol0KeyLike() && csvKeyColumns(table()) === 2);
-	const duplicateEntries = createMemo(() => (isCol0KeyLike() ? csvDuplicateKeys(table(), 0, keyIsPair() ? 1 : 0) : []));
-	const keyColumnsSaid = () => (keyIsPair() ? `“${headerName(0)}” and “${headerName(1) || "column 2"}”` : `“${headerName(0) || "Column 1"}”`);
+	/** What names a row: the first column, or the first two or three together. */
+	const keyColumns = createMemo(() => (isCol0KeyLike() ? csvKeyColumns(table()) : 0));
+	const duplicateEntries = createMemo(() => (keyColumns() ? csvDuplicateKeys(table(), 0, keyColumns() - 1) : []));
+	const keyColumnsSaid = () => {
+		const names = Array.from({ length: keyColumns() }, (_, c) => `“${headerName(c) || `Column ${c + 1}`}”`);
+		return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : (names[0] ?? "");
+	};
 	const duplicateRowSet = createMemo(() => {
 		const set = new Set<number>();
 		for (const d of duplicateEntries()) {
@@ -2285,7 +2288,7 @@ export function TableView(props: { path: string; group?: number }) {
 							row: r,
 							column: 0,
 							kind: "duplicate-key",
-							message: `Duplicate key “${trimmed}${keyIsPair() ? `, ${cells[1]?.text.trim() ?? ""}` : ""}” in ${keyColumnsSaid()}`,
+							message: `Duplicate key “${cells.slice(0, keyColumns()).map((cell) => cell.text.trim()).filter(Boolean).join(", ")}” in ${keyColumnsSaid()}`,
 						});
 					}
 				}
@@ -3060,11 +3063,11 @@ export function TableView(props: { path: string; group?: number }) {
 		return true;
 	};
 
-	/** Moves selection/focus (or editing) to visual row `targetVis` in `displayRows()` cleanly across virtualized windows. */
+	/** Moves selection and focus to visual row `targetVis` in `displayRows()` cleanly across virtualized windows. */
 	const navigateToVisRow = (
 		targetVis: number,
 		column: number,
-		opts?: { edit?: boolean; align?: "nearest" | "center"; keepAnchor?: boolean },
+		opts?: { align?: "nearest" | "center"; keepAnchor?: boolean },
 	) => {
 		const list = displayRows();
 		const target = list[targetVis];
@@ -3075,11 +3078,7 @@ export function TableView(props: { path: string; group?: number }) {
 		const entryIdx = visEntryIdxForRow(nextRow);
 		ensureVisRowInWindow(entryIdx >= 0 ? entryIdx : targetVis, opts?.align ?? "nearest");
 		setActiveCell({ ghost: false, row: nextRow, column });
-		if (opts?.edit) {
-			setEditing({ ghost: false, row: nextRow, column });
-		} else {
-			focusCell(nextRow, column, { keepAnchor: opts?.keepAnchor, align: opts?.align });
-		}
+		focusCell(nextRow, column, { keepAnchor: opts?.keepAnchor, align: opts?.align });
 	};
 
 	/** Applies multiple `(row, col, value)` updates in a SINGLE Monaco undo step, preserving untouched quoting and padding short rows (ADR 0002). */
@@ -3653,51 +3652,11 @@ export function TableView(props: { path: string; group?: number }) {
 		}
 		changeCell(row, column, value);
 		flush();
-		const cols = visibleColumns();
-		const visCol = cols.indexOf(column);
-		if (move === "next") {
-			if (visCol >= 0 && visCol + 1 < cols.length) {
-				const nextCol = cols[visCol + 1]!;
-				tabbed(row, column, nextCol);
-				setCellAnchor(null);
-				setActiveCell({ ghost: false, row, column: nextCol });
-				setEditing({ ghost: false, row, column: nextCol });
-				return;
-			}
-			const list = displayRows();
-			const vis = list.findIndex((r) => r.index === row);
-			const firstCol = cols[0] ?? 0;
-			if (vis >= 0 && vis + 1 < list.length) {
-				navigateToVisRow(vis + 1, firstCol, { edit: true });
-			} else if (!isReadOnly()) {
-				setCellAnchor(null);
-				setActiveCell({ ghost: true, column: firstCol });
-				setEditing({ ghost: true, column: firstCol });
-				queueMicrotask(() => foot?.scrollIntoView({ block: "nearest" }));
-			} else {
-				setEditing(null);
-				focusCell(row, column);
-			}
-			return;
-		}
-		if (move === "prev") {
-			const vis = displayRows().findIndex((r) => r.index === row);
-			const before = cellBeforeInTabOrder(vis, visCol, cols.length);
-			if (before.visRow !== vis) {
-				navigateToVisRow(before.visRow, cols[before.visCol] ?? 0, { edit: true });
-				return;
-			}
-			if (before.visCol !== visCol) {
-				const prevCol = cols[before.visCol]!;
-				setCellAnchor(null);
-				setActiveCell({ ghost: false, row, column: prevCol });
-				setEditing({ ghost: false, row, column: prevCol });
-				return;
-			}
-			// Shift+Tab in the first cell has nowhere to go and stays there, as in Excel and Sheets. The editor
-			// closed and nothing was given the focus: it fell to the page, and the next key went nowhere.
+		if (move === "next" || move === "prev") {
+			// As in Excel and Sheets the next cell is chosen and not opened: what is typed there replaces what it held,
+			// where it was added to the end of it. At the table's end the cell keeps the keyboard.
 			setEditing(null);
-			focusCell(row, column);
+			if (!tabToCell(row, column, move === "prev")) focusCell(row, column);
 			return;
 		}
 		if (move === "down") {
@@ -3732,32 +3691,10 @@ export function TableView(props: { path: string; group?: number }) {
 			return;
 		}
 		if (value === "") {
-			if (move === "next" && visCol >= 0 && visCol + 1 < cols.length) {
-				const nextCol = cols[visCol + 1]!;
-				tabbed(null, column, nextCol);
-				setCellAnchor(null);
-				setActiveCell({ ghost: true, column: nextCol });
-				setEditing({ ghost: true, column: nextCol });
-				return;
-			}
-			if (move === "prev") {
-				if (visCol > 0) {
-					const prevCol = cols[visCol - 1]!;
-					setCellAnchor(null);
-					setActiveCell({ ghost: true, column: prevCol });
-					setEditing({ ghost: true, column: prevCol });
-					return;
-				}
-				const list = displayRows();
-				if (list.length > 0) {
-					navigateToVisRow(list.length - 1, cols[cols.length - 1] ?? 0, { edit: true });
-					return;
-				}
-			}
 			setEditing(null);
 			// Tab in the blank row's last cell, and Shift+Tab in its first with no row above, have nowhere to go and
 			// stay there: the editor closed with the focus given to nothing. Only a click away ("none") leaves it.
-			if (move !== "none") focusGhostCell(column);
+			if (move !== "none" && !((move === "next" || move === "prev") && tabToCell(null, column, move === "prev"))) focusGhostCell(column);
 			return;
 		}
 
@@ -3779,27 +3716,15 @@ export function TableView(props: { path: string; group?: number }) {
 		pinRowIfFiltered(newRow);
 		setCurrent(newRow);
 
-		if (move === "next") {
-			if (visCol >= 0 && visCol + 1 < cols.length) {
-				const nextCol = cols[visCol + 1]!;
-				tabbed(newRow, tabbedFrom(null, column), nextCol);
-				setActiveCell({ ghost: false, row: newRow, column: nextCol });
-				setEditing({ ghost: false, row: newRow, column: nextCol });
-			} else {
-				const firstCol = cols[0] ?? 0;
-				setActiveCell({ ghost: true, column: firstCol });
-				setEditing({ ghost: true, column: firstCol });
-			}
-			return;
-		}
-		if (move === "prev" && visCol > 0) {
-			const prevCol = cols[visCol - 1]!;
-			setActiveCell({ ghost: false, row: newRow, column: prevCol });
-			setEditing({ ghost: false, row: newRow, column: prevCol });
-			return;
-		}
 		setEditing(null);
-		if (move === "down") focusGhostCell(tabbedFrom(null, column));
+		// The row that was blank is the table's last one now, and the cell beside is one of it.
+		const beside = move === "next" ? cols[visCol + 1] : move === "prev" ? cols[visCol - 1] : undefined;
+		if (beside !== undefined) {
+			setActiveCell({ ghost: false, row: newRow, column: beside });
+			if (move === "next") tabbed(newRow, tabbedFrom(null, column), beside);
+			queueMicrotask(() => focusCell(newRow, beside));
+		} else if (move === "next") focusGhostCell(cols[0] ?? 0);
+		else if (move === "down") focusGhostCell(tabbedFrom(null, column));
 		// Shift+Tab from the first cell of the row just added stays on that cell.
 		else if (move === "stay" || move === "prev") queueMicrotask(() => focusCell(newRow, column));
 	};

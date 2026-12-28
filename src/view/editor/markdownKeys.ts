@@ -18,7 +18,9 @@ import {
 import { toggleMarks } from "../../shared/markdownMarks";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import { closingMarksBelow, markdownEnters } from "../../shared/markdownEnter";
+import { cellsChosen, focusRangeInTableEdit, TABLE_STEPS, tableStepOn } from "../../shared/markdownTables";
 import { canonical, isPathReadOnly, notify } from "../state";
+import { sayNoStep } from "./liveBridge";
 import { monaco, onTyped } from "./monaco";
 
 /**
@@ -136,8 +138,34 @@ export function runMonacoMarkdownAction(editor: monaco.editor.IStandaloneCodeEdi
 			return true;
 		}
 		default:
-			return false;
+			return tableStep(editor, model, id);
 	}
+}
+
+/** Runs one of the commands for tables on the table at the cursor of the plain source, or on its rows that are chosen. */
+function tableStep(editor: monaco.editor.IStandaloneCodeEditor, model: monaco.editor.ITextModel, id: string): boolean {
+	const selection = editor.getSelection();
+	if (!(id in TABLE_STEPS) || !selection) return false;
+	const place = ({ lineNumber, column }: monaco.IPosition) => ({ line: lineNumber - 1, before: column - 1 });
+	const at = cellsChosen(model.getValue(monaco.editor.EndOfLinePreference.LF), place(selection.getStartPosition()), place(selection.getEndPosition()));
+	const edit = at && tableStepOn(id, at.table, at.cells);
+	if (!edit) return sayNoStep(id, at && { row: at.cells.minRow }), false;
+	const [first, last] = [edit.startLine + 1, edit.endLine + 1];
+	const over = new monaco.Range(first, 1, last, model.getLineMaxColumn(last));
+	const text = edit.lines.join(model.getEOL());
+	// Lined up already: a change that nobody sees would be one that Undo takes back in vain.
+	if (model.getValueInRange(over) === text) return editor.focus(), true;
+	const chosen = focusRangeInTableEdit(edit, at.table.prefix);
+	const placeOf = (offset: number) => {
+		const above = edit.text.slice(0, offset).split("\n");
+		return [first + above.length - 1, above.at(-1)!.length + 1] as const;
+	};
+	editor.pushUndoStop();
+	editor.executeEdits(id, [{ range: over, text }]);
+	editor.setSelection(new monaco.Selection(...placeOf(chosen.from), ...placeOf(chosen.to)));
+	editor.pushUndoStop();
+	editor.focus();
+	return true;
 }
 
 /**

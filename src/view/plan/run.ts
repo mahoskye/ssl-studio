@@ -2,6 +2,7 @@
 // workspace, the agent asks and suggests, then writes a spec for review. The code
 // is not touched here. As in the tidy steps, the agent has no file tools: what it
 // needs arrives in the prompt, and what it returns is applied after you agree.
+import { whyFailed } from "../../shared/modelTrouble";
 import { fallbackSkillPrompt } from "../../shared/sslStarterPack";
 import { createEffect, createMemo, createSignal, createStore, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
@@ -280,7 +281,12 @@ export const planOf = (path: string): Plan | undefined => {
 	const doc = documents.get(canonical(path)) ?? documents.get(path);
 	return doc && !doc.binary && !doc.model.isDisposed() ? parsePlan(doc.model.getValue()).plan : undefined;
 };
-export const savePlan = (path: string, plan: Plan) => applyText(path, printPlan(plan));
+/** The text a plan is to have, with what has not changed left as it stands in the open document. */
+export const planText = (path: string, plan: Plan) => {
+	const doc = documents.get(canonical(path)) ?? documents.get(path);
+	return printPlan(plan, doc && !doc.binary && !doc.model.isDisposed() ? doc.model.getValue() : undefined);
+};
+export const savePlan = (path: string, plan: Plan) => applyText(path, planText(path, plan));
 const rel = (path: string, root = snapshot(state).workspace?.root) => relativeTo(root, path);
 const METHOD = 6;
 const PROCEDURES = new Set([METHOD, 12]); // LSP SymbolKind: Method, Function.
@@ -589,7 +595,7 @@ export async function askAgent(path: string, stage: string, text: string, skills
 	});
 	if (stopped.has(path)) throw new Stopped();
 	if (reply.outcome !== "succeeded") {
-		notify(`The agent did not finish: ${reply.error ?? reply.outcome}`, "error");
+		notify(`The agent did not finish: ${reply.error ? whyFailed(reply.error) : reply.outcome}`, "error");
 		return null;
 	}
 	if (looksCut(text.length, input + (reply.tokens?.cached ?? 0))) warn(path, CUT);

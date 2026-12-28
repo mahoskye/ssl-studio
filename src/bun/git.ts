@@ -384,6 +384,9 @@ function isSafeBranchName(clean: string): boolean {
 	return !clean.split("/").some((seg) => !seg || seg.startsWith(".") || seg.endsWith(".") || seg.endsWith(".lock"));
 }
 
+/** A place in the history as the app names it to git: a commit by its id, or a tag or a branch by its whole name. */
+const isPlace = (at: string) => /^[0-9a-f]{7,40}$/i.test(at) || (/^refs\/(?:tags|heads|remotes)\//.test(at) && isSafeBranchName(at.replace(/^refs\/[a-z]+\//, "")));
+
 /** Parses `git ... --name-status -z` output cleanly without `.trim()` mangling filenames. */
 function parseNameStatusZ(raw: string): { status: string; path: string; oldPath?: string }[] {
 	const tokens = raw.split("\0");
@@ -1634,11 +1637,14 @@ export class Git {
 		}
 		list.sort((a, b) => Number(b.current) - Number(a.current));
 		let current = list.find((b) => b.current)?.name ?? "";
+		let alone = 0;
 		if (!current) {
 			current = await this.headName();
 			if (!current) {
 				const det = await this.run(["rev-parse", "--short", "HEAD"]);
 				if (det.code === 0) current = text(det.out).trim();
+				const lone = await this.run(["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes"]);
+				alone = lone.code === 0 ? Number(text(lone.out)) || 0 : 0;
 			}
 		}
 		const all = await this.branchesElsewhere();
@@ -1650,7 +1656,7 @@ export class Git {
 			const behind = counts[at]!.code === 0 ? Number(text(counts[at]!.out)) : 0;
 			if (behind) further.push({ name: `${each.remote}/${each.name}`, of: each.name, behind });
 		});
-		return { current, branches: list, remote: all.filter((each) => !here.has(each.name)), further };
+		return { current, branches: list, remote: all.filter((each) => !here.has(each.name)), further, ...(alone ? { alone } : {}) };
 	}
 
 	/**
@@ -1710,6 +1716,18 @@ export class Git {
 		return { ok: true, message: msg || `Switched to branch '${clean}'.` };
 	}
 
+	/** Checks out a tag, a commit or where a branch stands, by itself and on no branch. What is not committed comes along, or git refuses. */
+	async checkoutAt(place: string, guard?: () => void): Promise<GitActionResult> {
+		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
+		const at = place.trim();
+		const said = at.replace(/^refs\/(?:tags|heads|remotes)\//, "");
+		if (!isPlace(at) || (await this.run(["rev-parse", "--verify", "--quiet", `${at}^{commit}`])).code !== 0) return { ok: false, message: `There is no ${said} here.` };
+		const ran = await this.run(["switch", "--detach", at], { guard });
+		if (ran.code !== 0) return { ok: false, message: ran.err.trim() || `Could not switch to ${said}.` };
+		const id = text((await this.run(["rev-parse", "--short", "HEAD"])).out).trim();
+		return { ok: true, message: `Switched to ${at.startsWith("refs/") ? `${said}, commit ${id}` : id}, on no branch.` };
+	}
+
 	/** Makes a branch where the folder stands now, or at a tag, a branch or a commit, and goes to it. What is not committed comes along. */
 	async createBranch(branch: string, guard?: () => void, from?: string): Promise<GitActionResult> {
 		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
@@ -1717,7 +1735,7 @@ export class Git {
 		if (!isSafeBranchName(clean)) return { ok: false, message: `${branch || "That"} cannot be a branch's name.` };
 		if ((await this.run(["show-ref", "--verify", "--quiet", `refs/heads/${clean}`])).code === 0) return { ok: false, message: `There is a branch ${clean} already.` };
 		const start = from?.trim();
-		if (start && !/^[0-9a-f]{7,40}$/i.test(start) && !(/^refs\/(?:tags|heads|remotes)\//.test(start) && isSafeBranchName(start.replace(/^refs\/[a-z]+\//, "")))) return { ok: false, message: `There is no ${from} here.` };
+		if (start && !isPlace(start)) return { ok: false, message: `There is no ${from} here.` };
 		const ran = await this.run(["switch", "--no-track", "-c", clean, ...(start ? [start] : [])], { guard });
 		if (ran.code !== 0) return { ok: false, message: ran.err.trim() || `The branch ${clean} could not be made.` };
 		return { ok: true, message: `Made the branch ${clean} and switched to it.` };

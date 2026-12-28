@@ -567,10 +567,15 @@
 	stroke-width: 2.2px;
 }
 
-.plan-edge.on .g-edge,
 .plan-edge.on-path .g-edge {
 	stroke: var(--accent);
 	stroke-width: 2.5px;
+}
+
+/* The one that is chosen, that F2 and Delete are for: stronger than one the pointer is at. */
+.plan-edge.on .g-edge {
+	stroke: var(--accent);
+	stroke-width: 3.2px;
 }
 
 .plan-edge.drop-target .g-edge {
@@ -652,6 +657,11 @@
 .plan-label.missing rect {
 	stroke: var(--warning);
 	stroke-dasharray: 3 2;
+}
+
+.plan-label.on rect {
+	stroke: var(--accent);
+	stroke-width: 2;
 }
 
 .plan-label text {

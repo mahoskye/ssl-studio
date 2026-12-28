@@ -36,6 +36,8 @@ import {
 	sortTableByColumn,
 	stepTableCell,
 	emptyCellsEdits,
+	markedAfter,
+	tableStepOn,
 	tableCellTextEdit,
 	updateTableCell,
 	type MarkdownTable,
@@ -52,6 +54,7 @@ import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, setSt
 import { byTheBox, keepDrawn } from "./cmBoxState";
 import { boxesFollowed, goesOnIn, placeUnder, type BoxWidget } from "./cmFollowBoxes";
 import { createWithText } from "../templater";
+import { sayNoStep } from "./liveBridge";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
 import {
 	followRenderedAnchor,
@@ -524,9 +527,11 @@ export class TableWidget extends WidgetType implements BoxWidget {
 
 		const dispatchEdit = (edit: TableEdit | null, nextFocus?: { row: number; col: number; select?: boolean } | null) => {
 			if (!edit) return;
-			if (nextFocus !== undefined) ctrl.pendingFocus = nextFocus;
 			const curFrom = Math.min(ctrl.from, ctrl.view.state.doc.length);
 			const curTo = Math.min(ctrl.to, ctrl.view.state.doc.length);
+			// Lined up already: Undo would take back what nobody saw.
+			if (nextFocus === null && ctrl.view.state.sliceDoc(curFrom, curTo) === edit.text) return;
+			if (nextFocus !== undefined) ctrl.pendingFocus = nextFocus;
 			ctrl.selfDispatching = true;
 			try {
 				ctrl.view.dispatch({
@@ -1517,10 +1522,25 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			findCellEl(row, col)?.scrollIntoView({ block: "nearest", inline: "nearest" });
 		};
 
-		root.__liveFormat = () => {
+		root.__liveTable = (step) => {
 			const latest = latestTable();
 			if (!latest || ctrl.readMode) return false;
-			dispatchEdit(formatTable(latest, 0, 0), null);
+			const cells = ctrl.selectedRange;
+			const { row, col } = cells ? { row: cells.minRow, col: cells.minCol } : (ctrl.activeCell ?? { row: 0, col: 0 });
+			const several = cells && (cells.maxRow > row || cells.maxCol > col);
+			if (step === "md-table-format") return dispatchEdit(formatTable(latest, row, col), null), true;
+			if (step === "md-table-sort-asc" || step === "md-table-sort-desc") return sortByColumnInPlace(col, step === "md-table-sort-asc" ? "asc" : "desc"), true;
+			const edit = tableStepOn(step, latest, cells ?? { minRow: row, maxRow: row, minCol: col, maxCol: col });
+			if (!edit) return sayNoStep(step, { row }), false;
+			const stay = several ? markedAfter(step, cells) : null;
+			ctrl.selectedRange = stay;
+			dispatchEdit(edit, stay ? null : { row: edit.focusRow, col: edit.focusCol, select: Boolean(edit.selectCell) });
+			if (stay) {
+				ctrl.selectedRange = stay;
+				ctrl.rangeAnchor = { row: stay.minRow, col: stay.minCol };
+				applyRangeClasses();
+				root.focus({ preventScroll: true });
+			}
 			return true;
 		};
 

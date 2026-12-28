@@ -742,6 +742,20 @@ describe("tickets from a ticket system's export", () => {
 		expect(acceptanceIn("Make it so.\n\nDone when\n- One\n- Two")).toBe("- [ ] One\n- [ ] Two");
 		expect(acceptanceIn("It is done when\n- One")).toBe("");
 		expect(acceptanceIn("**Acceptance criteria:**\n* One\n  * and under it\n* Two")).toBe("- [ ] One\n  - and under it\n- [ ] Two");
+		// A ticket that was opened again has a second list, under a heading that says when it came.
+		const twice = "It refuses a good dip.\n\n### Done when\n- One\n- Two\n\n### New on 22 December, and also done when\n- Three\n\n  More of three.\n\n### Notes\n- no";
+		expect(acceptanceIn(twice)).toBe("- [ ] One\n- [ ] Two\n\n### New on 22 December, and also done when\n\n- [ ] Three\n\n  More of three.");
+		expect(acceptanceIn("## Acceptance criteria\n- One\n\n## Acceptance criteria\n- Two")).toBe("- [ ] One\n\n- [ ] Two");
+		// It is found by itself too, also below another heading, and as a bold line.
+		for (const title of ["## Further acceptance criteria", "**New acceptance criteria:**", "#### Acceptance criteria (added on Monday)", "**Done when, for the second release:**", "### And it is __done when__"]) expect(acceptanceIn(`${title}\n- One\n\nBye.`)).toBe("- [ ] One");
+		expect(acceptanceIn("## Acceptance criteria\n- One\n\n### More acceptance criteria\n- Two")).toBe("- [ ] One\n\n### More acceptance criteria\n\n- [ ] Two");
+		for (const other of ["## Notes on the acceptance criteria", "## It is not done when", "## Not part of the definition of done", "New on Monday, and also done when", "- **Done when, and why**", "## No new acceptance criteria", "## There are no further acceptance criteria", "## Notes on the new acceptance criteria", "## Questions about the additional acceptance criteria", "## Acceptance criteria - open questions", "## Acceptance criteria - not part of this ticket", "## Acceptance criteria (no longer valid)", "**Done when:** the page is **quick**"]) expect(acceptanceIn(`${other}\n- One`)).toBe("");
+		expect(acceptanceIn("```\n## Done when\n- One\n```")).toBe("");
+		// What stands under a heading of its own below them is theirs too, also after one that speaks of criteria itself.
+		expect(acceptanceIn("### Acceptance criteria\n- One\n#### New acceptance criteria\n- Two\n#### Report\n- Three")).toBe("- [ ] One\n\n#### New acceptance criteria\n\n- [ ] Two\n\n#### Report\n\n- [ ] Three");
+		expect(acceptanceIn("### Done when\n- One\n  **Done when:**\n  - in metres\n- Two")).toBe("- [ ] One\n  **Done when:**\n  - in metres\n- [ ] Two");
+		// Nor is what a step says of itself, further down, one more list for the whole ticket.
+		expect(acceptanceIn("### Done when\n- One\n\n### Steps\n- Store it\n  **Done when:**\n  - in metres")).toBe("- [ ] One");
 		// Nothing is made of words that only mention it, nor of a heading with no list.
 		expect(acceptanceIn("The acceptance criteria are:\n- One")).toBe("");
 		expect(acceptanceIn("## Acceptance criteria\n\nTo be written.")).toBe("");

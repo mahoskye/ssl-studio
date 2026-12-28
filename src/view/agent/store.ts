@@ -13,6 +13,7 @@ import type {
 	AgentThreadSummary,
 } from "../../shared/protocol";
 import { isEditorTool } from "../../shared/editorTools";
+import { triesAgain, whyFailed } from "../../shared/modelTrouble";
 import { backend, on } from "../backend";
 import { canonical, log, notify, onWorkspaceFullReset, saveSetting, state, workspaceKey } from "../state";
 import { choose } from "../dialogs";
@@ -293,6 +294,8 @@ export const [agent, setAgent] = createStore({
 	askedAt: 0,
 	/** What the agent is writing for the editor just now, if anything. */
 	doing: "",
+	/** Why the turn that is out gets no answer just now, while the agent's program tries again by itself. */
+	trouble: "",
 	/** The turn that is out is a plan's, a tidy's or a review's, whose words do not come into this conversation. */
 	elsewhere: false,
 	/** Work of several turns is under way, such as a build: between two of them nothing else is asked. */
@@ -1341,6 +1344,9 @@ export const doingNow = (what: string) =>
 
 /** The files that the turn could not change, as the person was typing in them. */
 const left = new Set<string>();
+/** How long after a new try a model's server that says nothing is taken to have the question. A test makes it short. */
+export const patience = { reached: 10_000 };
+let reachedAfter: ReturnType<typeof setTimeout> | undefined;
 /** Notes a file as that, or that it was changed after all. */
 export const notMade = (rel: string, isLeft = true) => void (isLeft ? left.add(rel) : left.delete(rel));
 
@@ -1419,6 +1425,25 @@ on("agent", ({ type, data }) => {
 	// Drop pre-session late events from an earlier session before the active turn receives its own `session` event.
 	if (eventSid && activeTurn && !activeTurn.sessionID) return;
 	turns.event(type, d);
+	// Of any turn: a plan's or a review's waits for the same server.
+	if (type === "session.retry.scheduled") {
+		const said = typeof d?.error === "string" ? d.error : "";
+		log(`the model did not answer (attempt ${d?.attempt ?? 1}): ${said || "no reason given"}`, "agent", "error");
+		clearTimeout(reachedAfter);
+		setAgent((s) => {
+			s.trouble = triesAgain(said, d?.attempt);
+		});
+		return;
+	}
+	if (agent.trouble) {
+		const answers = () => setAgent((s) => void (s.trouble = ""));
+		if (/^session\.(?:reasoning|text|tool)\./.test(type)) answers();
+		else if (type === "session.step.started") {
+			// A server that is away says so within seconds. One that has taken the question reads it first, for minutes maybe.
+			clearTimeout(reachedAfter);
+			reachedAfter = setTimeout(answers, patience.reached);
+		}
+	}
 	// Automated workflow turns (Tidy, Plan stages) stay isolated from the user's interactive Agent Chat thread.
 	if (activeTurn?.channel === "automation") {
 		if (type === "guard") {
@@ -1819,11 +1844,13 @@ export async function ask(
 		streamedEntryId: null,
 	};
 	const stillCurrent = () => turnEpoch === myEpoch && activeWorkspaceKey === turnState.workspaceKey;
+	clearTimeout(reachedAfter);
 	setAgent((s) => {
 		s.busy = true;
 		s.elsewhere = channel === "automation";
 		s.askedAt = Date.now();
 		s.doing = "";
+		s.trouble = "";
 	});
 	toolNames.clear();
 	left.clear();
@@ -1896,7 +1923,7 @@ export async function ask(
 				});
 			}
 			// An answer is its own sign that all went well. What it took is in Output, and here when it cost something.
-			if (outcome !== "succeeded" || reply.cost || reply.error) addEntry({ role: "note", ...(outcome !== "succeeded" ? { meta: TURN_ENDED } : {}), text: turnNote(outcome, reply) });
+			if (outcome !== "succeeded" || reply.cost || reply.error) addEntry({ role: "note", ...(outcome !== "succeeded" ? { meta: TURN_ENDED } : {}), text: turnNote(outcome, { ...reply, error: reply.error && whyFailed(reply.error) }) });
 			else log([circled ? "agent turn ended by the app, which asked it for its closing words" : "agent turn done", turnNote(outcome, reply)].filter(Boolean).join(": "), "agent", "info");
 			// A local model's context drops what does not fit without a word: the reply then answers a question it only half saw.
 			const cut = cutNote(looksCut(text.length, (reply.tokens?.input ?? 0) + (reply.tokens?.cached ?? 0)), Boolean(options.sessionID));
@@ -1951,6 +1978,7 @@ export async function ask(
 			setAgent((s) => {
 				s.busy = false;
 				s.stopping = false;
+				s.trouble = "";
 				s.pendingPermissions = [];
 				s.pendingForms = [];
 			});

@@ -1041,6 +1041,24 @@ export function tokenizeCellLinks(value: string, knownTickets: ReadonlySet<strin
 
 const TICKET_PLACEHOLDER_RE = /^(?:[-—–]+|n\/a|none|tbd|todo)$/i;
 
+/**
+ * Whether a word of a ticket column is looked for among the project's tickets and missed there. A word without a
+ * number ("release") names none, and one older than the oldest that is kept was put away with its time: in a register
+ * of a project that keeps its last fifteen tickets every row was marked.
+ */
+export function ticketIsMissing(word: string, known: ReadonlySet<string>): boolean {
+	const key = keyOf(word, known) || word;
+	if (known.has(key.toLowerCase()) || TICKET_PLACEHOLDER_RE.test(word) || !/\d/.test(word)) return false;
+	const [, series, number] = /^(.*?)(\d+)$/.exec(key.toLowerCase()) ?? [];
+	if (number === undefined) return true;
+	let oldest = Infinity;
+	for (const ticket of known) {
+		const [, of, n] = /^(.*?)(\d+)$/.exec(ticket) ?? [];
+		if (of === series) oldest = Math.min(oldest, Number(n));
+	}
+	return oldest === Infinity || Number(number) > oldest;
+}
+
 /** Returns unrecognized non-placeholder tokens from a dedicated ticket column cell (skipping URLs). */
 export function findUnknownTicketTokens(cellValue: string, knownTickets: ReadonlySet<string>): string[] {
 	if (knownTickets.size === 0 || !cellValue.trim()) return [];
@@ -1053,9 +1071,7 @@ export function findUnknownTicketTokens(cellValue: string, knownTickets: Readonl
 			for (const part of trimmedChunk.split("/")) {
 				const trimmed = part.trim();
 				if (!trimmed || TICKET_PLACEHOLDER_RE.test(trimmed)) continue;
-				const matched = keyOf(trimmed, knownTickets);
-				if (matched && knownTickets.has(matched.toLowerCase())) continue;
-				unknown.push(trimmed);
+				if (ticketIsMissing(trimmed, knownTickets)) unknown.push(trimmed);
 			}
 		}
 	}
@@ -1604,17 +1620,6 @@ export function focusAfterRowsDrawn(s: {
 	if (!take && !(s.held && s.onTable)) return { focus: null, held: false };
 	if (s.cellDrawn) return { focus: "cell", held: false };
 	return { focus: take ? "table" : null, held: true };
-}
-
-/**
- * Where Shift+Tab goes from a cell, among the rows and columns as they are shown: the cell before it, and from a
- * row's first cell the last cell of the row above. From the first cell of all there is nowhere to go, and it
- * stays where it is, as in Excel and Sheets; the editor closed there with the focus given to nothing.
- */
-export function cellBeforeInTabOrder(visRow: number, visCol: number, colCount: number): { visRow: number; visCol: number } {
-	if (visCol > 0) return { visRow, visCol: visCol - 1 };
-	if (visRow > 0 && colCount > 0) return { visRow: visRow - 1, visCol: colCount - 1 };
-	return { visRow, visCol };
 }
 
 // --- Files That Are There and Could Not Be Read (Schema Sync, ER Diagram) ----

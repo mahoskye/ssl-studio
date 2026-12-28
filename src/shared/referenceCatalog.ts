@@ -1204,8 +1204,31 @@ function sortEntriesInGroup(section: ReferenceSectionId, list: ReferenceEntry[])
 	});
 }
 
-/** Organizes filtered Reference entries into the canonical collapsible Section -> Category -> Subcategory tree. */
-export function groupReferenceTree(entries: readonly ReferenceEntry[]): ReferenceSectionNode[] {
+/**
+ * How well an entry's name answers a filter: it is that name (3), begins with it (2), has all of its words (1), or only
+ * the text about the entry has them (0).
+ */
+function nameFit(label: string, query: string): number {
+	const [name, sought] = [label.toLowerCase(), query.trim().toLowerCase()];
+	// The dots of `.AND.` are how an operator is written; the function `_AND` is another name.
+	const bare = (text: string) => text.replace(/^[^\p{L}\p{N}_]+|[^\p{L}\p{N}_]+$/gu, "");
+	if (name === sought || (bare(sought) && bare(name) === bare(sought))) return 3;
+	if (bare(sought) && bare(name).startsWith(bare(sought))) return 2;
+	return sought.split(/\s+/).every((word) => name.includes(word)) ? 1 : 0;
+}
+
+/**
+ * Organizes filtered Reference entries into the canonical collapsible Section -> Category -> Subcategory tree. Under a
+ * filter what goes by that name comes first, in each group and the groups themselves: `.AND.` stood below 147 functions
+ * that have the word "and" in their description.
+ */
+export function groupReferenceTree(entries: readonly ReferenceEntry[], query = ""): ReferenceSectionNode[] {
+	const fits = new Map(query.trim() ? entries.map((e) => [e, nameFit(e.label, query)]) : []);
+	const byName = <T>(list: T[], of: (each: T) => readonly ReferenceEntry[]): T[] => {
+		if (!fits.size) return list;
+		const best = new Map(list.map((each) => [each, Math.max(0, ...of(each).map((e) => fits.get(e) ?? 0))]));
+		return list.toSorted((a, b) => best.get(b)! - best.get(a)!);
+	};
 	const bySection = new Map<ReferenceSectionId, ReferenceEntry[]>();
 	for (const e of entries) {
 		const list = bySection.get(e.section);
@@ -1214,9 +1237,8 @@ export function groupReferenceTree(entries: readonly ReferenceEntry[]): Referenc
 	}
 
 	const sections: ReferenceSectionNode[] = [];
-	for (const meta of REFERENCE_SECTIONS) {
-		const secEntries = bySection.get(meta.id);
-		if (!secEntries?.length) continue;
+	for (const meta of byName(REFERENCE_SECTIONS.filter(({ id }) => bySection.get(id)?.length), ({ id }) => bySection.get(id)!)) {
+		const secEntries = bySection.get(meta.id)!;
 
 		const byCat = new Map<string, ReferenceEntry[]>();
 		for (const e of secEntries) {
@@ -1231,14 +1253,14 @@ export function groupReferenceTree(entries: readonly ReferenceEntry[]): Referenc
 		];
 
 		const categories: ReferenceCategoryNode[] = [];
-		for (const catName of orderedCatNames) {
+		for (const catName of byName(orderedCatNames, (name) => byCat.get(name)!)) {
 			const catEntries = byCat.get(catName)!;
 			const hasSub = catEntries.some((e) => Boolean(e.subcategory));
 			if (!hasSub) {
 				categories.push({
 					key: `${meta.id}:${catName}`,
 					label: catName,
-					entries: sortEntriesInGroup(meta.id, catEntries),
+					entries: byName(sortEntriesInGroup(meta.id, catEntries), (e) => [e]),
 					subcategories: [],
 					total: catEntries.length,
 				});
@@ -1251,14 +1273,14 @@ export function groupReferenceTree(entries: readonly ReferenceEntry[]): Referenc
 					else bySub.set(sub, [e]);
 				}
 				const subOrder = SUBCATEGORY_ORDER.get(catName) ?? [];
-				const orderedSubs = [
+				const orderedSubs = byName([
 					...subOrder.filter((s) => bySub.has(s)),
 					...[...bySub.keys()].filter((s) => !subOrder.includes(s)).sort(),
-				];
+				], (name) => bySub.get(name)!);
 				const subcategories: ReferenceSubcategoryNode[] = orderedSubs.map((subName) => ({
 					key: `${meta.id}:${catName}:${subName}`,
 					label: subName,
-					entries: sortEntriesInGroup(meta.id, bySub.get(subName)!),
+					entries: byName(sortEntriesInGroup(meta.id, bySub.get(subName)!), (e) => [e]),
 				}));
 				categories.push({
 					key: `${meta.id}:${catName}`,

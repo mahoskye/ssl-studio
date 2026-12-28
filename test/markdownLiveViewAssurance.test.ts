@@ -5388,6 +5388,65 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 		expect([it.text(), it.box()]).toEqual(["| A   | Bee |\n| --- | --- |\n| one | two |\n\nafter", box]);
 	});
 
+	test("a command for tables works on the open cell, on all rows that are marked, and on the text around a table it says what it needs", async () => {
+		const { leaveTheBox, runCmAction } = await import("../src/view/editor/cmKeymap");
+		const { flush } = await import("solid-js");
+		const { state: app } = await import("../src/view/state");
+		const doc = "| A | B |\n| --- | --- |\n| one | 3 |\n| two | 1 |\n| six | 2 |\n\nafter";
+		const rows = (text: string) => text.split("\n").filter((line) => line.startsWith("|")).map((line) => line.replace(/\s+/g, ""));
+		/** Runs the command from the cell with these words, and gives the rows, the cell that is open then, and what was said. */
+		const from = async (words: string, step: string, marked: object | null = null) => {
+			const it = await page(doc);
+			await it.open(doc.indexOf(words));
+			// Marked with the pointer or with Shift, no cell is open any more.
+			if (marked) it.card().__tableCtrl.closeActiveCell(false), it.card().focus(), (it.card().__tableCtrl.selectedRange = marked);
+			const had = app.notices.at(-1)?.id;
+			const done = runCmAction(it.view, step);
+			await settled();
+			flush();
+			const { activeCell: cell, selectedRange: marks } = it.card().__tableCtrl;
+			return { done, rows: rows(it.text()), at: marks ? [marks.minRow, marks.maxRow, marks.minCol, marks.maxCol] : cell && [cell.row, cell.col], said: app.notices.at(-1)?.id === had ? "" : app.notices.at(-1)!.text };
+		};
+		const [head, bars, one, two, six] = rows(doc);
+		expect(await from("two", "md-table-row-below")).toEqual({ done: true, rows: [head!, bars!, one!, two!, "|||", six!], at: [3, 0], said: "" });
+		expect(await from("two", "md-table-row-above")).toMatchObject({ rows: [head, bars, one, "|||", two, six], at: [2, 0] });
+		expect(await from("two", "md-table-row-up")).toMatchObject({ rows: [head, bars, two, one, six], at: [1, 0] });
+		expect(await from("two", "md-table-row-del")).toMatchObject({ rows: [head, bars, one, six], at: [2, 0] });
+		expect((await from("two", "md-table-col-right")).rows).toEqual(["|A|Column|B|", "|---|---|---|", "|one||3|", "|two||1|", "|six||2|"]);
+		expect((await from("1 |", "md-table-sort-desc")).rows).toEqual([head!, bars!, one!, six!, two!]);
+		expect((await from("one", "md-table-row-del", { minRow: 1, maxRow: 2, minCol: 0, maxCol: 1 })).rows).toEqual([head!, bars!, six!]);
+		// All that is marked is meant by the others too: below and right of the last, moved as one block and marked still.
+		const [upper, lower] = [{ minRow: 1, maxRow: 2, minCol: 0, maxCol: 1 }, { minRow: 2, maxRow: 3, minCol: 0, maxCol: 1 }];
+		expect((await from("one", "md-table-row-below", upper)).rows).toEqual([head!, bars!, one!, two!, "|||", six!]);
+		expect(await from("one", "md-table-row-down", upper)).toMatchObject({ rows: [head, bars, six, one, two], at: [2, 3, 0, 1] });
+		expect(await from("one", "md-table-row-up", lower)).toMatchObject({ rows: [head, bars, two, six, one], at: [1, 2, 0, 1] });
+		expect(await from("one", "md-table-row-down", lower)).toMatchObject({ done: false, rows: rows(doc), at: [2, 3, 0, 1] });
+		expect((await from("one", "md-table-col-right", upper)).rows[0]).toBe("|A|B|Column|");
+		expect(await from("one", "md-table-align-center", upper)).toMatchObject({ rows: [head, "|:---:|:---:|", one, two, six], at: [1, 2, 0, 1] });
+		// The heading stays, and one column does. At the edge there is nothing to say.
+		for (const step of ["md-table-row-del", "md-table-row-down"]) expect(await from("A |", step)).toMatchObject({ done: false, rows: rows(doc), said: "A table keeps its heading row." });
+		expect(await from("one", "md-table-col-del", { minRow: 0, maxRow: 3, minCol: 0, maxCol: 1 })).toMatchObject({ done: false, rows: rows(doc), said: "A table keeps at least one column." });
+		expect(await from("one", "md-table-row-up")).toMatchObject({ done: false, rows: rows(doc), said: "" });
+		// A new table goes below the one with the cursor, and not between its rows.
+		const inIt = await page(doc);
+		inIt.view.dispatch({ selection: { anchor: doc.indexOf("two") } });
+		expect(runCmAction(inIt.view, "md-table-insert")).toBe(true);
+		expect(inIt.text()).toStartWith(`${doc.split("\n\nafter")[0]}\n\n| Column 1`);
+		// Put into a document that was shown for reading, it goes below the table whose cell is open again.
+		for (const [text, below] of [[doc, "\n\nafter"], [doc.split("\n\nafter")[0]!, "\n"], [doc.replace("\n\nafter", "\n## After"), "\n\n## After"]] as const) {
+			const it = await page(text);
+			await it.open(text.indexOf("two"));
+			leaveTheBox(it.view);
+			const { head } = it.view.state.selection.main;
+			expect([it.text().split("| six | 2 |")[1], it.view.state.doc.lineAt(head).text, it.text().slice(0, head).endsWith("| six | 2 |\n"), it.where()]).toEqual([below, "", true, `text ${head}: `]);
+		}
+		const beside = await page(doc);
+		beside.view.dispatch({ selection: { anchor: doc.length } });
+		expect(runCmAction(beside.view, "md-table-row-below")).toBe(false);
+		flush();
+		expect([beside.text(), app.notices.at(-1)!.text]).toEqual([doc, "Put the cursor in a table first."]);
+	});
+
 	test("a row or a column that comes from elsewhere leaves the letters in the cell they are typed in", async () => {
 		const { cellAfterChange, parseTableRaw } = await import("../src/shared/markdownTables");
 		for (const [from, to] of [

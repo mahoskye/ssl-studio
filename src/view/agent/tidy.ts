@@ -21,6 +21,7 @@ import { isAllowedContextPath } from "../plan/assist";
 import { procedureSpans } from "../plan/build";
 import { createPaidTurnGuard } from "../plan/run";
 import { agent, ask, budgetNow, checkedTurnLevel, inOneJob, interrupt, safely } from "./store";
+import { whyFailed } from "../../shared/modelTrouble";
 import { buildTidyPrompt, changedLines, editsIn, procedureOutline, type StepState } from "./logic";
 import { baseName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import type { Workspace } from "../../shared/protocol";
@@ -700,7 +701,8 @@ export async function runStep(index: number) {
 			if (!replied || !wanted()) return;
 			const { reply, edited } = replied;
 			if (!reply) return mark("failed", "The request did not go through: see Output → Agent for details.");
-			if (reply.outcome !== "succeeded") return mark("failed", reply.outcome === "interrupted" ? `Stopped before it finished${reply.error ? `: ${reply.error}` : "."}` : `The reply ${reply.outcome === "timeout" ? "timed out" : "failed"}${reply.error ? `: ${reply.error}` : "."}`);
+			const why = reply.error ? `: ${whyFailed(reply.error)}` : ".";
+			if (reply.outcome !== "succeeded") return mark("failed", reply.outcome === "interrupted" ? `Stopped before it finished${why}` : `The reply ${reply.outcome === "timeout" ? "timed out" : "failed"}${why}`);
 			const markdown = fenced(reply.text, "markdown").join("\n\n") || (step.kind === "code" ? "" : reply.text.trim());
 
 			if (step.kind === "note" || step.kind === "report") {

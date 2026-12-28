@@ -204,6 +204,9 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | A line behind a view | Scrolled off | Turned to text, a file is scrolled by the size its editor has now (`REQ-22`). |
 | `2026-12-27` | Header of a `.ds` | All drawn as comment | SQL's colours begin again where the directives do (`REQ-16`). |
 | `2026-12-27` | Header of a `.ds` | `:word` ended it | Only a data source's own directives do, or the SQL under a header of one line (`REQ-16`). |
+| `2026-12-27` | Paste a block | Set in by hand | `Ctrl+Shift+V` pastes it at the level of the place, as in Sublime Text (`REQ-10`). |
+| `2026-12-27` | Grey names | No menu | The right button on a parameter's grey name opens the editor's menu (`REQ-04`). |
+| `2026-12-27` | A letter in a string | Set in with the rest | Pasted with its level, a string keeps its lines as written; SQL moves with its code (`REQ-10`). |
 
 ---
 

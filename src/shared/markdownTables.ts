@@ -1,6 +1,7 @@
 // Pure GFM Markdown pipe-table engine (Obsidian Advanced Tables parity).
 // Zero DOM or editor dependencies — every operation is a deterministic transformation
 // of plain Markdown lines so every edit remains undoable plain text (ADR 0002).
+import { fenced } from "./catalog";
 import { scanQuotePrefix } from "./codeTokens";
 import { alignLines, LINE_CAME, LINE_GONE } from "./lineDiff";
 
@@ -769,4 +770,102 @@ export function createEmptyTable(cols = 3, bodyRows = 2): { text: string; cursor
 	const text = lines.join("\n");
 	const first = cellRangeInLine(lines[0]!, 0);
 	return { text, cursorOffset: first.from };
+}
+
+/** What the commands for a table do to the row or the column of a cell: in a drawn table, in the text of one and in the plain source. */
+export const TABLE_STEPS: Readonly<Partial<Record<string, (table: MarkdownTable, row: number, col: number) => TableEdit | null>>> = {
+	"md-table-format": formatTable,
+	"md-table-row-above": (table, row) => insertTableRow(table, row, "above"),
+	"md-table-row-below": (table, row) => insertTableRow(table, row, "below"),
+	"md-table-row-del": deleteTableRow,
+	"md-table-row-up": (table, row, col) => moveTableRow(table, row, col, -1),
+	"md-table-row-down": (table, row, col) => moveTableRow(table, row, col, 1),
+	"md-table-col-left": (table, row, col) => insertTableColumn(table, row, col, "left"),
+	"md-table-col-right": (table, row, col) => insertTableColumn(table, row, col, "right"),
+	"md-table-col-del": deleteTableColumn,
+	"md-table-col-move-left": (table, row, col) => moveTableColumn(table, row, col, -1),
+	"md-table-col-move-right": (table, row, col) => moveTableColumn(table, row, col, 1),
+	"md-table-align-left": (table, row, col) => setTableAlignment(table, row, col, "left"),
+	"md-table-align-center": (table, row, col) => setTableAlignment(table, row, col, "center"),
+	"md-table-align-right": (table, row, col) => setTableAlignment(table, row, col, "right"),
+	"md-table-sort-asc": (table, row, col) => sortTableByColumn(table, row, col, "asc"),
+	"md-table-sort-desc": (table, row, col) => sortTableByColumn(table, row, col, "desc"),
+};
+
+/** Where such a step is done for the cells that are marked, one after the other. */
+function placesOf(step: string, { minRow, maxRow, minCol, maxCol }: TableCellRange): [row: number, col: number][] {
+	const each = (count: number, at: (i: number) => [number, number]) => Array.from({ length: count + 1 }, (_, i) => at(i));
+	const [rows, cols] = [maxRow - minRow, maxCol - minCol];
+	switch (step) {
+		// The next one is in its place then.
+		case "md-table-row-del": return each(rows, () => [minRow, minCol]);
+		case "md-table-col-del": return each(cols, () => [minRow, minCol]);
+		case "md-table-row-below": return [[maxRow, minCol]];
+		case "md-table-col-right": return [[minRow, maxCol]];
+		// The foremost one first, so that the row beside them ends up behind them all.
+		case "md-table-row-up": return each(rows, (i) => [minRow + i, minCol]);
+		case "md-table-row-down": return each(rows, (i) => [maxRow - i, minCol]);
+		case "md-table-col-move-left": return each(cols, (i) => [minRow, minCol + i]);
+		case "md-table-col-move-right": return each(cols, (i) => [minRow, maxCol - i]);
+		case "md-table-align-left":
+		case "md-table-align-center":
+		case "md-table-align-right": return each(cols, (i) => [minRow, minCol + i]);
+		default: return [[minRow, minCol]];
+	}
+}
+
+/** Does such a step for all rows or columns that are marked, as one change. Null where it cannot be done for all of them. */
+export function tableStepOn(step: string, table: MarkdownTable, cells: TableCellRange): TableEdit | null {
+	let latest = table;
+	let edit: TableEdit | null = null;
+	for (const [row, col] of placesOf(step, cells)) {
+		edit = TABLE_STEPS[step]?.(latest, row, col) ?? null;
+		if (!edit) return null;
+		latest = parseTableRaw(edit.text) ?? latest;
+	}
+	return edit && { ...edit, startLine: table.startLine, endLine: table.endLine };
+}
+
+/** Where cells that are marked are after such a step, if they are to stay so: moved once, they can be moved on. */
+export function markedAfter(step: string, cells: TableCellRange): TableCellRange | null {
+	const [down, right] = [{ up: -1, down: 1 }[/-row-(up|down)$/.exec(step)?.[1] ?? ""] ?? 0, { left: -1, right: 1 }[/-move-(left|right)$/.exec(step)?.[1] ?? ""] ?? 0];
+	if (!down && !right && !step.startsWith("md-table-align-")) return null;
+	return { minRow: cells.minRow + down, maxRow: cells.maxRow + down, minCol: cells.minCol + right, maxCol: cells.maxCol + right };
+}
+
+/** The table at a place of a text, by its line and what stands before it there, both from 0, and the cell. None in a block of code. */
+export function tableAt(text: string, line: number, before: number): { table: MarkdownTable; row: number; col: number } | null {
+	const lines = text.split("\n");
+	const at = lines.slice(0, line).reduce((all, each) => all + each.length + 1, before);
+	if (fenced(text).some(([from, to]) => at >= from && at <= to)) return null;
+	const table = parseMarkdownTable(lines, line);
+	return table && { table, row: docLineToTableRow(table, line), col: locateTableCell(lines[line]!, before, table.alignments.length, table.prefix) };
+}
+
+/**
+ * The table in what is chosen of a text, and which of its cells: whole rows where it goes over several lines, and the
+ * cells it touches where it stays in one. A line of which nothing is chosen but its beginning does not count.
+ */
+export function cellsChosen(text: string, from: { line: number; before: number }, to: { line: number; before: number }): { table: MarkdownTable; cells: TableCellRange } | null {
+	const last = to.line > from.line && !to.before ? to.line - 1 : to.line;
+	const lines = text.split("\n", last + 1);
+	let first = from.line;
+	while (first < last && !lines[first]!.includes("|")) first++;
+	const at = tableAt(text, first, first === from.line ? from.before : 0);
+	if (!at) return null;
+	const { table, row, col } = at;
+	if (last === from.line) {
+		const end = to.line > from.line ? col : locateTableCell(lines[first]!, to.before, table.alignments.length, table.prefix);
+		return { table, cells: { minRow: row, maxRow: row, minCol: Math.min(col, end), maxCol: Math.max(col, end) } };
+	}
+	const end = docLineToTableRow(table, Math.min(last, table.endLine));
+	// The line under the heading is no row: those below it are.
+	return { table, cells: { minRow: row < 0 && end > 0 ? 1 : row, maxRow: Math.max(row, end), minCol: col, maxCol: col } };
+}
+
+/** What to say when such a step was asked for and changed nothing. A row at the top that cannot go further up needs no word. */
+export function whyNoTableStep(step: string, at: { row: number } | null): string {
+	if (!at) return "Put the cursor in a table first.";
+	if (/-row-(?:del|up|down)$/.test(step) && at.row <= 0) return "A table keeps its heading row.";
+	return step === "md-table-col-del" ? "A table keeps at least one column." : "";
 }

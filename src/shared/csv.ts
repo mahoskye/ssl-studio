@@ -885,18 +885,42 @@ export function csvKeyIsPair(table: Table): boolean {
 	return count(csvDuplicateKeys(table, 0, 1)) * 2 < count(repeated);
 }
 
+/** The first column says that it names a row by itself. */
+const namesByItself = (table: Table) => /(?:^|[ _.-])(?:id|key|code|nr|no|number)\.?$/i.test((table.header[0]?.text ?? "").trim());
+
 /**
- * How many of the first columns name a row: one, two together, or none. A few names that stand over many rows each are
+ * True where a row is named by the first two columns and a third that is filled in only where those are not enough: a
+ * setting for one area beside the general one, which has none. A value that two rows of one name differ in is no name.
+ * Nor is a remark, or the number of what came after: those stand beside any row, and in words. Taken for one, it hides
+ * the two rows of one name that somebody looks for.
+ */
+function csvKeyIsTriple(table: Table): boolean {
+	const pairs = csvDuplicateKeys(table, 0, 1);
+	const third = (row: number) => (table.rows[row]?.[2]?.text ?? "").trim();
+	const count = (entries: readonly { rows: number[] }[]) => entries.reduce((sum, { rows }) => sum + rows.length, 0);
+	if (table.header.length < 4 || !pairs.length || pairs.some(({ rows }) => rows.at(-1)! - rows[0]! !== rows.length - 1)) return false;
+	if (namesByItself(table) || count(csvDuplicateKeys(table, 0)) * 2 < table.rows.length) return false;
+	const special = table.rows.flatMap((_, r) => (third(r) ? [r] : []));
+	if (special.some((r) => /\s/.test(third(r)))) return false;
+	// Each stands beside its general one, and there are several of them.
+	const beside = pairs.filter(({ rows }) => rows.some((r) => !third(r))).flatMap(({ rows }) => rows.filter((r) => third(r)));
+	if (beside.length * 2 < special.length || new Set(beside.map(third)).size < 2) return false;
+	return count(csvDuplicateKeys(table, 0, 2)) * 2 < count(pairs);
+}
+
+/**
+ * How many of the first columns name a row: one, two or three together, or none. A few names that stand over many rows each are
  * what the rows belong to, as the list of a price is: all 1052 rows of a price list were said to be duplicates. Nor is
  * it a name that many rows go without: in "Sent, Read, Result" one side is empty where only the other has something. A few
  * without one are what the check is for, and any number where the column is called an ID.
  */
-export function csvKeyColumns(table: Table): 0 | 1 | 2 {
+export function csvKeyColumns(table: Table): 0 | 1 | 2 | 3 {
+	if (csvKeyIsTriple(table)) return 3;
 	if (csvKeyIsPair(table)) return 2;
 	const filled = table.rows.filter((row) => row.some((cell) => cell.text.trim()));
 	const names = filled.map((row) => (row[0]?.text ?? "").trim().toLowerCase()).filter(Boolean);
 	const without = filled.length - names.length;
-	if (without > 2 && without * 5 > filled.length && !/(?:^|[ _.-])(?:id|key|code|nr|no|number)\.?$/i.test((table.header[0]?.text ?? "").trim())) return 0;
+	if (without > 2 && without * 5 > filled.length && !namesByItself(table)) return 0;
 	return new Set(names).size * 4 <= names.length ? 0 : 1;
 }
 

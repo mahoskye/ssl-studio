@@ -239,8 +239,11 @@ export async function selftest() {
 			const editor = await until(() => activeEditor()?.getModel() && activeEditor());
 			if (!doc || !editor) throw new Error("editor did not open for SSL selftest file");
 			editor.revealLineInCenter(doc.model.getLineCount());
+			// The colours come when the machine has time for them.
+			const colours = () => new Set([...document.querySelectorAll(".view-lines span span[class*='mtk']")].map((e) => e.className)).size;
 			await wait(800);
-			report.tokenClasses = new Set([...document.querySelectorAll(".view-lines span span[class*='mtk']")].map((e) => e.className)).size;
+			await until(() => colours() > 1);
+			report.tokenClasses = colours();
 			report.symbols = (await timed("documentSymbols", () => session.documentSymbols(doc!.model))).length;
 			report.diagnosticsArrived = Boolean(await until(() => diagnostics[doc!.model.uri.toString()]));
 			const hover = await timed("hover", () =>

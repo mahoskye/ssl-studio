@@ -475,6 +475,25 @@ describe("Tab on a selected cell", () => {
 	});
 });
 
+describe("Tab out of a cell that is being typed in", () => {
+	const src = readSrc("../src/view/editor/TableView.tsx");
+	const put = (name: string, next: string) => src.slice(src.indexOf(`const ${name} = (`), src.indexOf(next, src.indexOf(`const ${name} = (`)));
+
+	test("chooses the next cell and opens none, so that what is typed there replaces what it held", () => {
+		const [cell, blank] = [put("commitCell", "const commitGhost = ("), put("commitGhost", "const applyTextEdit = (")];
+		expect(cell.length).toBeGreaterThan(500);
+		expect(blank.length).toBeGreaterThan(500);
+		// Each of them closes the box, and none opens another: typing went to the end of what the next cell held.
+		for (const code of [cell, blank]) {
+			expect(code).toContain("setEditing(null)");
+			expect(code).not.toMatch(/setEditing\(\{/);
+		}
+		// It goes where Tab goes from a cell that is only chosen, and keeps the keyboard where there is no further cell.
+		expect(cell).toMatch(/if \(!tabToCell\(row, column, move === "prev"\)\) focusCell\(row, column\);/);
+		expect(blank).toMatch(/tabToCell\(null, column, move === "prev"\)\)\) focusGhostCell\(column\);/);
+	});
+});
+
 describe("Alt+Enter in a cell's box of several lines", () => {
 	const box = (value: string, from: number, to = from) => ({
 		value,

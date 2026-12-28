@@ -238,6 +238,32 @@ describe("Round 5B: csvFormat case deduplication and manifest/schema statuses", 
 		expect(csvKeyIsPair(parseCsv("Id,Name\nA-1,x\nA-1,x\nA-2,z\nA-2,z\n"))).toBe(false);
 	});
 
+	test("a setting for one area stands beside the general one, and the area is part of its name", () => {
+		const rows = ["APP,VERSION,,2,release", "DIP,JUMP,,0.8,W-1", "DIP,JUMP,VAN,1.2,W-1", "DIP,JUMP,OST,1.5,W-1", "DIP,WARN,,0.4,W-2", "GAP,HOURS,,18,W-2", "GAP,HOURS,KEL,8,W-2", "PAGE,WIDTH,,72,W-3"];
+		const read = (...more: string[]) => parseCsv(["Section,Name,Area,SetTo,Ticket", ...more].join("\n") + "\n");
+		expect(csvKeyColumns(read(...rows))).toBe(3);
+		// Each has a general one and two areas: more rows have an area than have none.
+		expect(csvKeyColumns(parseCsv("Section,Name,Area,SetTo\nDIP,JUMP,,1\nDIP,JUMP,OST,2\nDIP,JUMP,VAN,3\nDIP,WARN,,1\nDIP,WARN,OST,2\nDIP,WARN,VAN,3\n"))).toBe(3);
+		// Beside many settings that have one row each too, where the first two would nearly do.
+		expect(csvKeyColumns(read(...rows, ..."ABCDEFGHIJKLMNOPQRSTUVWX".split("").map((n) => `Z,${n},,1,W-4`)))).toBe(3);
+		// The same area twice is a slip, and is said with all three.
+		const slip = read(...rows.slice(0, 4), "DIP,JUMP,OST,1.6,W-9", ...rows.slice(4));
+		expect([csvKeyColumns(slip), csvDuplicateKeys(slip, 0, 2)]).toEqual([3, [{ key: "DIP, JUMP, OST", rows: [3, 4] }]]);
+		// Two values for one name are a slip as well, and the value is no part of the name: there is none without one.
+		const values = parseCsv("Section,Name,SetTo,Unit\nDIP,JUMP,1,m\nDIP,JUMP,2,m\nDIP,WARN,3,m\nGAP,A,4,h\nGAP,B,5,h\nGAP,C,6,h\n");
+		expect([csvKeyColumns(values), csvDuplicateKeys(values, 0, 1).map((d) => d.key)]).toEqual([2, ["DIP, JUMP"]]);
+		// Nor is it one because it was left out once: most have one.
+		const leftOut = parseCsv("Section,Name,SetTo,Unit\nDIP,JUMP,,m\nDIP,JUMP,2,m\nDIP,WARN,3,m\nGAP,A,4,h\nGAP,B,5,h\nGAP,C,6,h\n");
+		expect([csvKeyColumns(leftOut), csvDuplicateKeys(leftOut, 0, 1).map((d) => d.key)]).toEqual([2, ["DIP, JUMP"]]);
+		// A remark, or the number of what came after, is no part of a name: the row that is there twice is what is looked for.
+		const said = (text: string) => ((table) => csvDuplicateKeys(table, 0, csvKeyColumns(table) - 1).map((d) => d.key))(parseCsv(text));
+		expect(said("ID,Name,Superseded by,Status\nW-1,a,,Open\nW-2,b,,Open\nW-3,c,,Open\nW-4,d,,Open\nW-4,d,W-9,Open\nW-5,e,,Open\n")).toEqual(["W-4"]);
+		expect(said("Ticket,Name,After,Status\nW-1,a,,Open\nW-2,b,,Open\nW-2,b,W-7,Open\nW-3,c,,Open\nW-4,d,,Open\nW-4,d,W-9,Open\nW-5,e,,Open\nW-6,f,,Open\nW-7,g,,Open\n")).toEqual(["W-2", "W-4"]);
+		expect(said("ID,Name,After,Status\nW-1,a,,Open\nW-1,a,W-7,Open\nW-2,b,,Open\nW-2,b,W-9,Open\n")).toEqual(["W-1", "W-2"]);
+		const days = (...remarks: string[]) => said(`Well,Date,Remark,Level\n${["G-1", "G-2", "G-3"].flatMap((well, n) => ["01", "02", "03", "04"].map((day) => `${well},2026-01-${day},,3.4\n${day === "02" && remarks[n] ? `${well},2026-01-02,${remarks[n]},3.5\n` : ""}`)).join("")}`);
+		expect([days("", "read again"), days("again", "again"), days("read again", "after rain")]).toEqual([["G-2, 2026-01-02"], ["G-1, 2026-01-02", "G-2, 2026-01-02"], ["G-1, 2026-01-02", "G-2, 2026-01-02"]]);
+	});
+
 	test("a few names over many rows each are what the rows belong to, and no key of theirs", () => {
 		const prices = `List,Item,Price\n${["STD", "R01", "R02"].flatMap((list) => Array.from({ length: 40 }, (_, n) => `${list},T-${n % 8},${n}\n`)).join("")}`;
 		expect(csvKeyColumns(parseCsv(prices))).toBe(0);
