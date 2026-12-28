@@ -247,6 +247,22 @@ describe("formatTicketChangelog", () => {
 		expect(md).toContain("+1 more");
 	});
 
+	test("a commit of the evening or of the early morning has the day of this computer, not the day in UTC", () => {
+		const day = (zone: string, at: string) => {
+			const own = process.env.TZ;
+			process.env.TZ = zone;
+			try {
+				return /\((.*?)\)/.exec(formatTicketChangelog("DEMO-103", [{ ...commits[1]!, time: Date.parse(at) }]))![1];
+			} finally {
+				if (own === undefined) delete process.env.TZ;
+				else process.env.TZ = own;
+			}
+		};
+		// Half past five in the evening of the 24th, and nine in the morning of the 25th.
+		expect(day("America/Los_Angeles", "2026-11-25T01:30:00Z")).toBe("2026-11-24");
+		expect(day("Pacific/Auckland", "2026-11-24T20:00:00Z")).toBe("2026-11-25");
+	});
+
 	test("falls back to default heading when ticket title is omitted", () => {
 		const md = formatTicketChangelog("DEMO-103", [commits[0]!]);
 		expect(md.startsWith("### DEMO-103 Changelog\n\n")).toBe(true);

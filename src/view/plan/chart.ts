@@ -1319,7 +1319,7 @@ export function clampFloatBarLeft(targetX: number, canvasWidth: number, halfWidt
 	return Math.max(minLeft, Math.min(maxLeft, targetX));
 }
 
-/** How much of the picture the bar of a chosen arrow takes up, from top to bottom. */
+/** How much of the picture the bar of what is chosen takes up, from top to bottom. */
 export const FLOAT_BAR_HEIGHT = 36;
 
 /** The room an arrow takes on the canvas, a strip for each stretch of it. */
@@ -1345,6 +1345,18 @@ export function leastHiding(places: readonly { left: number; top: number }[], ha
 		if (!area) break;
 	}
 	return best;
+}
+
+/**
+ * How high the bar of the chosen steps stands: over them, else over the name of the stage that holds them, else under
+ * them. The first of these that is in the window and lies on neither. A double click on the name of a stage just made
+ * hit "Align left" on the bar, and moved the steps.
+ */
+export function topOfBar(chosen: Rect, names: readonly Rect[], left: number, halfWidth: number, height: number): number {
+	const over = (what: Rect) => what.y - FLOAT_BAR_HEIGHT - 6;
+	const tops = [over(chosen), ...names.map(over).sort((a, b) => b - a), chosen.y + chosen.height + 14];
+	const places = tops.filter((top) => top >= 10 && top <= height - 46).map((top) => ({ left, top }));
+	return leastHiding(places, halfWidth, [chosen, ...names])?.top ?? Math.max(10, Math.min(height - 46, over(chosen)));
 }
 
 export const KEYS: readonly (readonly [keys: string, what: string])[] = [

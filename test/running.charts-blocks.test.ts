@@ -118,7 +118,7 @@ test("a statement and a whole procedure are moved past what is beside them, noth
 	await app.keys("down", "down", "down", "down");
 	await chosen(app, "8 nSum := 0;");
 	await app.keys("delete");
-	await app.sees("Delete lines 8-8? Undo brings it back.");
+	await app.sees("Delete line 8, “nSum := 0;”? Undo brings it back.");
 	await app.keys("escape", "delete");
 	await app.click("Delete");
 	await chosen(app, "8 :FOR");
@@ -158,9 +158,7 @@ test("a template of the Palette goes in behind the chosen block, as deep as that
 	await app.type("Wind");
 	await app.keys("enter");
 	await app.keys("mod+s");
-	// The line end of the last line is left open: the region now takes it away, and should leave one.
-	const wanted = `${put("nRain > 9", "\t\t\tnSum += 1;")}\n/* region Wind;\n\n/* endregion;`;
-	await app.saved(FILE, (text) => text.trimEnd() === wanted);
+	await app.saved(FILE, `${put("nRain > 9", "\t\t\tnSum += 1;")}\n/* region Wind;\n\n/* endregion;\n`);
 }));
 
 test("a procedure is put into a region of its own, and one dragged above it comes with its comment and out of the region it was in", inApp({ files: { [FILE]: WET } }, async (app) => {

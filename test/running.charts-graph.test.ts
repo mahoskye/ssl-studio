@@ -92,10 +92,9 @@ test("the impact of a procedure names all that come to it, near and far, and is 
 	await app.sees("Appended note to WL-7.");
 	await app.until("the ticket has the keyboard", async () => (await app.keyboard()) === "the document editor");
 	const row = (hop: number, role: string, name: string, file: string) => `| ${hop} | ${role} | \`${name}\` (${file}) |\n`;
-	// The place of the table is not compared: it is written as this computer has it, which says nothing to anybody else.
-	expect(app.disk(ticket).replace(/\(.*schema.tables\.sql\)/, "(schema/tables.sql)").replace(/\d{4}-\d\d-\d\d/, "DAY")).toBe(
-		`${FILES[ticket]}\n## Agent note (DAY)\n\n## Impact Analysis: DepthOf\n\n- **Target**: DepthOf (1 node across 1 script)\n- **Blast radius**: 3 upstream callers (2 entry points), 0 downstream callees, 0 data sources (max 4 hops)\n- **Affected scripts**: 3\n\n` +
-			`### Upstream Callers\n\n| Hop | Role | Caller |\n| --- | --- | --- |\n${row(1, "Caller", "Weekly", "Weekly.ssl")}${row(1, "Entry point", "IsDry", "Depths.ssl")}${row(2, "Entry point", "Rain", "Weekly.ssl")}\n` +
+	expect(app.disk(ticket).replace(/\d{4}-\d\d-\d\d/, "DAY")).toBe(
+		`${FILES[ticket]}\n## Impact of DepthOf (DAY)\n\n- **Target**: DepthOf (src/Wells/Depths.ssl), 1 node across 1 script\n- **Blast radius**: 3 upstream callers (2 entry points), 0 downstream callees, 0 data sources (max 4 hops)\n- **Affected scripts**: 3\n\n` +
+			`### Upstream Callers\n\n| Hop | Role | Caller |\n| --- | --- | --- |\n${row(1, "Caller", "Weekly", "src/Reports/Weekly.ssl")}${row(1, "Entry point", "IsDry", "src/Wells/Depths.ssl")}${row(2, "Entry point", "Rain", "src/Rain/Weekly.ssl")}\n` +
 			`### Downstream Callees & Data Sources\n\nNone found in the call graph.\n\n### Schema Tables\n\n- \`tables\` (schema/tables.sql)\n\n` +
 			`### Governing Docs & Tickets\n\n| Kind | Document |\n| --- | --- |\n| Ticket | WL-7: The weekly list names every well (mentions script) |\n\n### Test Scripts\n\nNone linked.\n`,
 	);

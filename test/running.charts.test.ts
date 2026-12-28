@@ -147,7 +147,6 @@ test("two steps chosen together are put into a new stage, which is renamed on th
 		[`"text": "Write its line" }`, `"text": "Write its line", "group": "g2" }`],
 	];
 	await app.saved(PLAN, but(LEVELS, ...put));
-	// Without the steps chosen: their bar lies over the name.
 	await app.keys("escape");
 	await app.click(await app.measure<{ x: number; y: number }>(`(() => { const name = [...document.querySelectorAll(".plan-group-header")].find((stage) => stage.textContent.includes("Reading, again")).getBoundingClientRect(); return { x: name.x + name.width / 2, y: name.y + name.height / 2 }; })()`), DOUBLE);
 	await app.sees("Rename stage");
