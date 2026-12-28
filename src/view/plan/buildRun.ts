@@ -23,7 +23,7 @@ import { builtInLine, hashText, planHash, planHashMatches, specHash, USUAL_BUILT
 import { describeElement } from "../panels/Reference";
 import { assembleScript, bannerFor, cutShort, DEFAULT_TOKEN_BUDGET, givenFromAccepted, giveTo, isGiven, judgeUnit, MAX_ATTEMPTS, mendRun, modelIsLocal, namedByOpinion, newRun, nextCostBudget, nextStep, opinionIn, overBudget, patternsFrom, procedureSpans, procedureText, questionIn, raiseBudget, readCostBudget, readSpecFile, requeueRunning, requiredCalls, retryPrompt, reviewPrompt, reviewStale, runFileName, sameText, scopeRunUnits, scriptOf, scriptProblem, sendBackWith, settleAccepted, shownOf, spentUp, stillShown, takeBack, takenBack, textPrint, unbudgeted, unbuiltNodes, unitPrompt, unitsToReview, unwritableUnit, type BuildRun, type BuildScope, type BuildUnit, type Edge } from "./build";
 import { builtOf, changeText, classifyUnits, nodePrints, recordBuilt, settleBuilt } from "./built";
-import { driftFor, resolvePlanScriptPath } from "./drift";
+import { driftFor, readingOf, resolvePlanScriptPath, withTimeout } from "./drift";
 import type { Plan } from "./model";
 import { askAgent, begin, currentAssistEpoch, latestAssistOf, planOf, procedureCalled, readOnlyPlanMessage, readPlanDoc, savePlan, specPath, survey, updateAssist } from "./run";
 import { callFrom } from "../../shared/callPath";
@@ -391,7 +391,7 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 			symbols: withUnit?.symbols ?? [],
 			edges: withUnit?.edges ?? [],
 			planned: units.map((u) => u.name),
-			mustCall: session.supports("ssl/callGraph") ? requiredCalls(unit, plan, units).filter((c) => c.toLowerCase() !== unit.name.toLowerCase()) : [],
+			mustCall: session.supports("ssl/callGraph") ? requiredCalls(unit, plan, units) : [],
 			size: withUnit?.size ?? was.size,
 			limits: snapshot(state).settings.limits,
 		});
@@ -914,9 +914,6 @@ export async function reviewBuild(path: string) {
 			// The plan records this, so it must be open; the script is what you see afterwards.
 			if (!planOf(path)) await openFile(path);
 			if (!active()) return;
-			// What the accepted text calls, which is not what was proposed when lines were edited in the review.
-			const made = sameText(final, proposed) ? reading.edges : await session.scratchCalls(final).catch(() => reading.edges);
-			if (!active()) return;
 			// One question, asked here and not when the review opened: is what the review shows still what accepting
 			// would act on? The run it was opened from, the target script, and then the script's text. Where it is
 			// not, nothing is written and nothing is recorded: the error leaves the review open and says why.
@@ -964,8 +961,12 @@ export async function reviewBuild(path: string) {
 				was = [...new Set([before, doc.savedText].map(textPrint))].filter((print) => print !== textPrint(final));
 			}
 			if (!active()) return;
+			// What the accepted text calls: not what was proposed, when lines were edited in the review. The script itself is asked,
+			// as it is when the chart is compared with the code (`driftFor`): so the same call has the same name in both.
+			const given = await withTimeout(readingOf(script, root), 4000, null);
+			if (!active()) return;
 			const after = mutate(path, (r) => giveTo(r, shown, planNow, was));
-			recordAccepted(path, script, after, made);
+			recordAccepted(path, script, after, given?.procedures.length ? given.edges : reading.edges);
 			notify(now === null ? `Created ${script}.` : `Applied to ${script}. Review and save it; undo reverts it.`);
 			const latestPlan = planOf(path) ?? planNow;
 			if (after && scriptsToReview(after, latestPlan).length) void reviewBuild(path);

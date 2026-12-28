@@ -75,7 +75,14 @@ describe("the judge, on what went wrong in the spike", () => {
 	});
 	test("a call the spec promises must be there, written whole or not", () => {
 		expect(judgeUnit(judged({ mustCall: ["IsUsableId"] }))[0]).toContain("says it calls IsUsableId");
-		expect(judgeUnit(judged({ mustCall: ["IsUsableId"], edges: [{ from: "Release", target: "Regions.IsUsableId", resolved: true }] }))).toEqual([]);
+		const edges = [{ from: "Release", target: "Regions.IsUsableId", resolved: true }];
+		expect(judgeUnit(judged({ mustCall: ["IsUsableId"], edges }))).toEqual([]);
+		// The spec may have the script of it wrong: no code could do what that says, so its own name is enough here.
+		expect(judgeUnit(judged({ mustCall: ["Region.IsUsableId"], edges }))).toEqual([]);
+		// So is that of its script, where the step is linked to a whole script. The category alone is not.
+		const inScript = [{ from: "Release", target: "Rain.Regions.IsUsableId", resolved: true }];
+		for (const name of ["Regions", "regions", "Rain.Regions", "src/Rain/Regions.ssl"]) expect([name, judgeUnit(judged({ mustCall: [name], edges: inScript }))]).toEqual([name, []]);
+		for (const name of ["Rain", "Region", "Usable"]) expect(judgeUnit(judged({ mustCall: [name], edges: inScript }))).toEqual([`The plan doc says it calls ${name}, and it does not.`]);
 	});
 	test("only new findings count, by kind", () => {
 		const old = { code: "a", severity: 2, message: "old", line: 1 };

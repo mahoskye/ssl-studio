@@ -131,7 +131,9 @@ export async function readingOf(script: string, root = untrack(() => state.works
 	if (!root) return null;
 	const uri = scriptUri(script, root);
 	if (!uri) return null;
-	return session.scriptCalls(uri).catch(() => null);
+	const calls = await session.scriptCalls(uri).catch(() => null);
+	// By their paths in the project: the plan keeps the names that are made of them, and the folder is another one elsewhere.
+	return calls && { ...calls, edges: calls.edges.map((e) => (e.to ? { ...e, to: { ...e.to, script: relativeTo(root, e.to.script) } } : e)) };
 }
 
 /** A script, also as it is handed out: `DaySum.ssl.txt`. */
@@ -290,7 +292,7 @@ export async function openScript(script: string, line?: number) {
 	await openFile(full, line ? { reveal: { line } } : undefined);
 }
 
-const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+export const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
 	new Promise((resolve) => {
 		const timer = setTimeout(() => resolve(fallback), ms);
 		promise.then(

@@ -814,8 +814,12 @@ export class LspSession {
 		}
 	}
 
-	/** One script's procedures and the calls they make: from its buffer if it is open, else the index. Null while it cannot be known. */
-	async scriptCalls(uri: string): Promise<{ name: string; procedures: { name: string; line: number }[]; edges: { from: string; target: string; resolved: boolean }[] } | null> {
+	/**
+	 * One script's procedures and the calls they make: from its buffer if it is open, else the index. Null while it cannot be known.
+	 * `to` is where a call goes that the server has found: `oGauge:Read` does not say whose `Read` it is. It finds classes and data
+	 * sources by the last name alone: where two categories have one of that name, there is an edge to each of them.
+	 */
+	async scriptCalls(uri: string): Promise<{ name: string; procedures: { name: string; line: number }[]; edges: { from: string; target: string; resolved: boolean; to?: { script: string; procedure?: string } }[] } | null> {
 		await this.ready();
 		if (!this.supports("ssl/callGraph")) return null;
 		const graph = await this.client.request("ssl/callGraph", { textDocument: { uri } });
@@ -824,10 +828,15 @@ export class LspSession {
 		const here = (other?: string) => Boolean(other) && monaco.Uri.parse(other!).fsPath === path;
 		const nodes: any[] = graph?.nodes ?? [];
 		const names = new Map<string, string>(nodes.map((n) => [n.id, n.name]));
+		/** `file:///ws/src/Snow/Gauge.ssl#read`, or a file alone. */
+		const placeOf = (id: string) => {
+			const [file, procedure] = id.split("#");
+			return { script: monaco.Uri.parse(file!).fsPath, ...(procedure ? { procedure: names.get(id) ?? procedure } : {}) };
+		};
 		return {
 			name: nodes.find((n) => n.kind === "script" && here(n.location?.uri))?.name ?? "",
 			procedures: nodes.filter((n) => n.kind === "procedure" && here(n.location?.uri)).map((n) => ({ name: n.name, line: n.location.range.start.line + 1 })),
-			edges: (graph?.edges ?? []).filter((e: any) => here(e.location?.uri)).map((e: any) => ({ from: names.get(e.from) ?? e.from, target: e.target, resolved: Boolean(e.resolved) })),
+			edges: (graph?.edges ?? []).filter((e: any) => here(e.location?.uri)).map((e: any) => ({ from: names.get(e.from) ?? e.from, target: e.target, resolved: Boolean(e.resolved), ...(e.resolved && e.to ? { to: placeOf(e.to) } : {}) })),
 		};
 	}
 

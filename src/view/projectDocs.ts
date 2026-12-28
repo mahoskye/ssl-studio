@@ -47,6 +47,7 @@ import {
 	type ReleaseBundleTicket,
 	type TestRunPhase,
 	type TestRunSummary,
+	anchoredUnder,
 	titledOnce,
 } from "../shared/docExport";
 import { languageFor } from "../shared/languages";
@@ -5581,6 +5582,7 @@ export async function exportDocAs(
 	const subtitle = state.project?.name ? `${state.project.name} · Exported ${today()}` : `Exported ${today()}`;
 	const meta = extractExportMeta(text);
 	const metaHtml = renderFrontMatterSummaryHtml(meta);
+	const page = (bodyHtml: string) => buildPrintableHtml(title, anchor ? anchoredUnder(anchor, bodyHtml) : bodyHtml, subtitle, metaHtml, undefined, anchor);
 
 	if (format === "jira-copy") {
 		const expanded = await expandTransclusionsForExport(text, path);
@@ -5611,8 +5613,7 @@ export async function exportDocAs(
 			`${docsRel}/exports/${stem}.html`,
 			`${stem}.html`,
 			async (destPath) => {
-				const bodyHtml = await renderCleanHtmlForExport(text, path, { exportDestPath: destPath });
-				return buildPrintableHtml(title, bodyHtml, subtitle, metaHtml, undefined, anchor);
+				return page(await renderCleanHtmlForExport(text, path, { exportDestPath: destPath }));
 			},
 			"text/html;charset=utf-8",
 		);
@@ -5645,8 +5646,7 @@ export async function exportDocAs(
 		return;
 	}
 
-	const fullHtml = buildPrintableHtml(title, bodyHtml, subtitle, metaHtml, undefined, anchor);
-	printHtmlDocument(fullHtml);
+	printHtmlDocument(page(bodyHtml));
 }
 
 /** Assembles and exports a complete Ticket Release Packet (HTML, Markdown, or Word .docx) rolling up recursive descendants, tests, governance metadata, & Readiness Gate. */
@@ -6082,7 +6082,7 @@ async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly 
 		);
 	}
 	const calls = withCalls && found.scripts.length ? await (withCalls.calls ??= callsBetween().catch(() => null)) : null;
-	const outside = calls && calledOutside(found.scripts, calls, files, folders.code);
+	const outside = calls && calledOutside(found.scripts, calls, files, folders.code, folders.docs);
 	if (outside?.missing.length)
 		contentNotes.push(
 			`> [!warning] ${outside.missing.length === 1 ? "One name that is called is" : `${outside.missing.length} names that are called are`} not in this folder\n> Make sure that the target has ${outside.missing.length === 1 ? "it" : "them"}: ${fewOf(outside.missing)}.`,
@@ -6143,7 +6143,7 @@ export async function openReleaseChecks(withCalls: boolean | { upTo: number } = 
 	if (typeof withCalls === "object" && (files ?? []).filter((path) => CODE_FILE.test(path)).length > withCalls.upTo) return { checks, known: true };
 	const calls = await (asked.calls ??= callsBetween().catch(() => null));
 	if (!calls) return { checks, known: false };
-	const lost = callsToNothing(calls, (files ?? []).map(labelled), state.project?.code ?? "").map((one): DocCheck => {
+	const lost = callsToNothing(calls, (files ?? []).map(labelled), state.project?.code ?? "", state.project?.docs).map((one): DocCheck => {
 		const by = one.by.map(baseName);
 		return {
 			level: "warn",

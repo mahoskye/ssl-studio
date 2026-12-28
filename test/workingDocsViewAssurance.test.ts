@@ -1874,10 +1874,11 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				const names = ["src/Rules.ssl", "src/Reagents/Lots.ssl"];
 				(session as any).request = async () => ({
 					indexing: false,
-					nodes: [...names.map((name) => ({ id: name, kind: "script", name, location: at(name) })), { id: "old", kind: "unresolved", name: "Chemicals.Lots" }],
+					nodes: names.map((name) => ({ id: name, kind: "script", name, location: at(name) })),
 					edges: [
 						{ from: names[0], to: names[1], kind: "ExecFunction", resolved: true, target: "Reagents.Lots", location: at(names[0]!) },
-						{ from: names[0], to: "old", kind: "ExecFunction", resolved: false, location: at(names[0]!) },
+						// By its old category; the server finds the script by its own name.
+						{ from: names[0], to: names[1], kind: "ExecFunction", resolved: true, target: "Chemicals.Lots.Of", location: at(names[0]!) },
 					],
 				});
 				await refreshReleaseChecks(true);

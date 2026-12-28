@@ -6,7 +6,6 @@
 import { createEffect, createRoot, runWithOwner, untrack } from "solid-js";
 import { CODE_FILE } from "../../shared/callPath";
 import { jsonProblem } from "../../shared/jsonCheck";
-import { baseName } from "../../shared/paths";
 import { backend } from "../backend";
 import { monaco } from "../editor/monaco";
 import { publishFindings, session } from "../lsp/session";
@@ -44,12 +43,9 @@ async function knownRefs(
 	try {
 		for (const ref of refs) {
 			if (state.workspace?.root !== root || workspaceKey() !== wsKey || workspaceResetEpoch() !== wsEpoch) return null;
-			const queryName =
-				ref.includes("/") || ref.includes("\\") || CODE_FILE.test(ref)
-					? baseName(ref).replace(CODE_FILE, "")
-					: (ref.split(".").filter(Boolean).at(-1) ?? "");
-			if (!queryName) continue;
-			const found = await session.workspaceSymbols(queryName);
+			// A path is looked for among the files, and only a name among the procedures.
+			const name = /[\\/]/.test(ref) || CODE_FILE.test(ref) ? "" : ref.split(".").filter(Boolean).at(-1);
+			const found = name ? await session.workspaceSymbols(name) : [];
 			if (state.workspace?.root !== root || workspaceKey() !== wsKey || workspaceResetEpoch() !== wsEpoch) return null;
 			const hits: WorkspaceSymbolHit[] = found.map((s) => ({
 				name: s.name,

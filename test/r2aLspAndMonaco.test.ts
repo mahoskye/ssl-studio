@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { flush } from "solid-js";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as oniguruma from "vscode-oniguruma";
 import { Registry } from "vscode-textmate";
@@ -1669,6 +1669,92 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 			for (const each of models) each.dispose();
 			rmSync(folder, { recursive: true, force: true });
 		}
+	});
+
+	/** What `scriptCalls` says of the first of these files, by the real server over a project that has them all. */
+	const callsOfFirst = async (texts: Record<string, string>) => {
+		const { session: shared } = await import("../src/view/lsp/session");
+		const root = mkdtempSync(join(tmpdir(), "ssl-calls-"));
+		for (const [name, text] of Object.entries(texts)) {
+			mkdirSync(join(root, dirname(name)), { recursive: true });
+			writeFileSync(join(root, name), text);
+		}
+		const own = formatter(pinned!, {}, pathToFileURL(root).href);
+		const { ready, client } = shared as any;
+		try {
+			while ((await own.ask("ssl/callGraph", {})).indexing) await Bun.sleep(10);
+			Object.assign(shared, { ready: async () => {}, client: { request: own.ask } });
+			const [first, text] = Object.entries(texts)[0]!;
+			const uri = pathToFileURL(join(root, first)).href;
+			await own.open(uri, text);
+			const { procedures, edges } = (await shared.scriptCalls(uri))!;
+			return { procedures, edges, places: edges.map((e) => [`${e.from}: ${e.target}`, [e.resolved, ...(e.to ? [e.to.script.split("/").slice(-2).join("/"), ...("procedure" in e.to ? [e.to.procedure] : [])] : [])]] as const) };
+		} finally {
+			Object.assign(shared, { ready, client });
+			own.stop();
+			rmSync(root, { recursive: true, force: true });
+		}
+	};
+	const readIt = ":PROCEDURE Read;\n	:RETURN 1;\n:ENDPROC;\n";
+	test("each call of a script has the file that it goes to, and the procedure there, whatever the code writes", async () => {
+		const { procedures, places } = await callsOfFirst({
+			"Snow/Melt.ssl": [
+				":PROCEDURE Report;",
+				"	:DECLARE oGauge, nSum;",
+				'	oGauge := CreateUdObject("Rain.Days.Gauge");',
+				"	nSum := oGauge:Read() + oGauge:Base();",
+				'	nSum := nSum + DoProc("OF") + ExecFunction("Höhe.Pillow.read") + ExecFunction("Höhe.Pillow");',
+				'	:RETURN nSum + ExecFunction("Höhe.Pillow.Late");',
+				":ENDPROC;",
+				"",
+				":PROCEDURE Of;",
+				'	:RETURN RunDS("Snow.DayList");',
+				":ENDPROC;",
+				"",
+			].join("\n"),
+			"Snow/DayList.ds": "SELECT DAY FROM SNOW_DAY\n",
+			"Rain.Days/Gauge.ssl": `:CLASS Gauge;\n:INHERIT Snow.Device;\n\n${readIt}`,
+			"Snow/Device.ssl": `:CLASS Device;\n\n${readIt.replace("Read", "Base")}`,
+			"Höhe/Pillow.ssl": readIt,
+		});
+		expect(procedures).toEqual([{ name: "Report", line: 1 }, { name: "Of", line: 9 }]);
+		expect(places).toHaveLength(8);
+		expect(Object.fromEntries(places)).toEqual({
+			"Report: Rain.Days.Gauge": [true, "Rain.Days/Gauge.ssl"],
+			"Report: oGauge:Read": [true, "Rain.Days/Gauge.ssl", "Read"],
+			"Report: oGauge:Base": [true, "Snow/Device.ssl", "Base"],
+			"Report: OF": [true, "Snow/Melt.ssl", "Of"],
+			"Report: Höhe.Pillow.read": [true, "Höhe/Pillow.ssl", "Read"],
+			"Report: Höhe.Pillow": [true, "Höhe/Pillow.ssl"],
+			"Report: Höhe.Pillow.Late": [false],
+			"Of: Snow.DayList": [true, "Snow/DayList.ds"],
+		});
+	});
+	test("of a data source and a class that two categories have, a call names the one that the code writes", async () => {
+		const { callsIn } = await import("../src/view/plan/assist");
+		const gauge = `:CLASS Gauge;\n\n${readIt}`;
+		const { edges, places } = await callsOfFirst({
+			"Rivers/Report.ssl": [":PROCEDURE SumUp;", "	:DECLARE oGauge;", '	oGauge := CreateUdObject("Snow.Gauge");', '	:RETURN oGauge:Read() + RunDS("Wells.DayList") + ExecFunction("Snow.Depth.Read");', ":ENDPROC;", ""].join("\n"),
+			"Rain/DayList.ds": "SELECT DAY FROM RAIN_DAY\n",
+			"Wells/DayList.ds": "SELECT DAY FROM WELL_DAY\n",
+			"Rain/Gauge.ssl": gauge,
+			"Snow/Gauge.ssl": gauge,
+			"Rain/Depth.ssl": readIt,
+			"Snow/Depth.ssl": readIt,
+		});
+		// The server looks for both by the last name alone, and gives a call for each that it finds. A procedure it finds by its whole name.
+		const found = places.map(([call, [, ...place]]) => `${call} -> ${place.join("#")}`).sort();
+		expect(found).toEqual([
+			"SumUp: Snow.Depth.Read -> Snow/Depth.ssl#Read",
+			"SumUp: Snow.Gauge -> Rain/Gauge.ssl",
+			"SumUp: Snow.Gauge -> Snow/Gauge.ssl",
+			"SumUp: Wells.DayList -> Rain/DayList.ds",
+			"SumUp: Wells.DayList -> Wells/DayList.ds",
+			"SumUp: oGauge:Read -> Rain/Gauge.ssl#Read",
+			"SumUp: oGauge:Read -> Snow/Gauge.ssl#Read",
+		]);
+		// Whose method it is the server cannot say: it is one of these two.
+		expect([...new Set(callsIn(edges).map((e) => e.called))].sort()).toEqual(["Rain.Gauge.Read", "Snow.Depth.Read", "Snow.Gauge", "Snow.Gauge.Read", "Wells.DayList"]);
 	});
 
 	test("each procedure folds", async () => {

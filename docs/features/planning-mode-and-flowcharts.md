@@ -207,6 +207,13 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-28` | Same name elsewhere | Counted as the code | A script's call to its own `Of` is no call to the `Of` that a step is linked to (`REQ-13`). |
 | `2026-12-28` | Files with .txt | Link not recognised | A link to a `.ssl.txt`, `.srvscr.txt` or `.ds.txt` file is known and compared (`REQ-13`). |
 | `2026-12-28` | Code of other steps | Built again for it | A procedure that calls code another step is linked to is kept (`REQ-21`). |
+| `2026-12-28` | Whose method it is | By its last name | The server says where a call goes: a `Read` of another class is not the linked one (`REQ-13`). |
+| `2026-12-28` | Same name, new call | Not told | A new call to another script's `Mean` is told, also beside the linked `Mean` (`REQ-13`). |
+| `2026-12-28` | Script's own name | Any call counted | In `GaugeLoad`, a call to `DropOld` is no call to its procedure `GaugeLoad` (`REQ-13`). |
+| `2026-12-28` | Helper of that name | Procedure was kept | A procedure that is to call other code is built again, also with such a helper (`REQ-21`). |
+| `2026-12-28` | Code in the survey | Cut at 1,800 | The code of linked steps is cut only where the whole survey would be too long (`REQ-18`). |
+| `2026-12-28` | Search by letters | Typed name taken | Small letters look for a name; only one with its capitals is first as a new one (`REQ-08`). |
+| `2026-12-28` | Ends like another | The longer was taken | `Rivers.Gauge` is new beside `OldRivers.Gauge`, and is the first in the list (`REQ-08`). |
 
 ## 6. Verification & Traceability
 

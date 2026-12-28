@@ -49,7 +49,7 @@ describe("a category with dots of its own", () => {
 		const plain = ["src/Rain/DaySum.ssl", "src/Main/Desk.ssl", "src/Main/Open.ssl"];
 		const calls = [{ from: plain[1]!, to: plain[0]!, name: "Rain.DaySum" }, { from: plain[0]!, to: null, name: "Main.Desk" }];
 		const other = (name: string, whole?: boolean) => callsToNothing([...calls, { from: plain[1]!, to: null, name, ...(whole ? { whole } : {}) }], plain, "src").map(({ name, now }) => `${name} > ${now ?? ""}`);
-		expect(["Days.DaySum.Gone", "Post.Mail.Open", "Vendor.Time.DaySum.Of"].map((name) => other(name))).toEqual([["Days.DaySum > Rain.DaySum"], [], []]);
+		expect(["Days.DaySum.Gone", "Post.Mail.Open", "Vendor.Time.DaySum.Of"].map((name) => other(name))).toEqual([[], [], []]);
 		expect(other("Rain.Days.DaySum", true)).toEqual(["Rain.Days.DaySum > Rain.DaySum"]);
 		// A category of somebody else's that begins as one of ours is not ours: what is made of it says so, also of what is run.
 		const beside = [...FILES, "src/Rain/Gauge.ssl"];
@@ -71,8 +71,8 @@ describe("a category with dots of its own", () => {
 		expect(said(files, { name: "Vendor.Tools.Sheet", whole: true }, { name: "Rain.Gauge.Load" })).toEqual(["Rain.Gauge > "]);
 		// A second name that the other category has too is no chance any more: this one was renamed.
 		expect(said(dotted, { name: "Rain.Packs.Open" }, { name: "rain.packs.PEAK" })).toEqual(["Rain.Packs.Open > Snow.Pillows.Open", "rain.packs.PEAK > Snow.Pillows.Peak"]);
-		// Nothing is here of either: one name is enough where the dots are as many, and only there.
-		expect(["Ice.Packs.Peak", "Ice.Packs.Load"].map((name) => said(dotted, { name }))).toEqual([["Ice.Packs.Peak > Snow.Pillows.Peak"], []]);
+		// Nothing is here of either: one name that ours has too says nothing, with as many dots or with fewer.
+		expect(["Ice.Packs.Peak", "Ice.Packs.Load"].map((name) => said(dotted, { name }))).toEqual([[], []]);
 		// A category that is known from a call alone goes before a guess as well, and nothing is known of its scripts.
 		expect(said(dotted, { name: "Post.Mail", whole: true }, { name: "Post.Mail.Open" })).toEqual([]);
 		// A script that is gone may be called as another category is: it is one all the same.
@@ -120,6 +120,144 @@ describe("a category with dots of its own", () => {
 		// A copy beside a ticket is not what runs, and a data source of the same name is none that is run as a script.
 		const more = ["docs/tickets/SN-9/Rain.Days/DaySum.ssl", "src/Rain.Days/DaySum.ds", ...files];
 		expect(calledOutside([script("src/Main/Desk.ssl"), script("src/Rain.Days/DaySum.ds")], [call("Rain.Days.DaySum")], more, "src")).toEqual(unchanged);
+	});
+
+	const DESK = "src/Main/Desk.ssl";
+	/** What Health says of these calls of Desk.ssl: each name that leads nowhere, and what is here instead. */
+	const lostOf = (files: string[], ...calls: Partial<ReleaseCall>[]) => callsToNothing(calls.map((one) => ({ from: DESK, to: null, name: "", ...one })), files, "src", "docs").map(({ name, now }) => `${name} > ${now ?? ""}`);
+
+	test("one script of a category that is not here is a vendor's, though ours has one of that name, unless the server led the call to ours", () => {
+		const files = ["src/Rain/Load.ssl", "src/Rain.Days/Peak.ssl", DESK];
+		const right = [{ name: "Rain.Load.Of", to: files[0]! }, { name: "Rain.Days.Peak.Of", to: files[1]! }];
+		for (const name of ["Vendor.Load", "Vendor.Load.Send", "Vendor.Tools.Load", "Vendor.Tools.Peak"]) expect([name, lostOf(files, ...right, { name }, { name, whole: true })]).toEqual([name, []]);
+		expect(lostOf(files, ...right, { name: "Vendor.Load.Of", to: files[0]! })).toEqual(["Vendor.Load > Rain.Load"]);
+		// Two of them are no chance any more, and with two categories that both have them there is none to offer.
+		const both = [...files, "src/Rain/Peak.ssl"];
+		const two = [{ name: "Gauges.Load" }, { name: "gauges.PEAK" }];
+		expect(lostOf(both, ...right, ...two)).toEqual(["Gauges.Load > Rain.Load", "gauges.PEAK > Rain.Peak"]);
+		// One that nothing calls by its folder's name has them as well, and the one that is called is meant.
+		expect(lostOf([...both, "src/Snow/Load.ssl", "src/Snow/Peak.ssl"], ...right, ...two)).toEqual(["Gauges.Load > Rain.Load", "gauges.PEAK > Rain.Peak"]);
+		// Those that call each other by the old name cover nothing.
+		expect(lostOf(both, ...right, { ...two[0], from: both[3]! }, { ...two[1], from: both[0]! })).toEqual(["Gauges.Load > Rain.Load", "gauges.PEAK > Rain.Peak"]);
+		// A category that is here was not renamed, though another one has all that is called in it.
+		expect(lostOf(["src/Snow/Load.ssl", ...both], ...right, { name: "Snow.Load.Of", to: "src/Snow/Load.ssl" }, { name: "Snow.Peak" })).toEqual(["Snow.Peak > "]);
+		expect(lostOf([...both, "src/Snow/Load.ssl", "src/Snow/Peak.ssl"], ...right, { name: "Snow.Load.Of", to: "src/Snow/Load.ssl" }, { name: "Gauges.Load" }, { name: "Gauges.Peak" })).toEqual([]);
+	});
+
+	test("scripts of ours that each cover one of a vendor's by the same name are no new category of it", () => {
+		const files = ["src/Common/Clock.ssl", "src/Common/Mail.ssl", DESK];
+		const calls = [{ name: "Common.Clock.Now", to: files[0]! }, { name: "Vendor_Tools.Mail.Send" }, { name: "Vendor_Tools.Clock.Now" }];
+		const covers = files.slice(0, 2).map((from) => ({ from, name: `Vendor_Tools.${from.includes("Clock") ? "Clock.Now" : "Mail.Send"}` }));
+		expect(lostOf(files, ...calls, ...covers)).toEqual([]);
+		// Where one of the two covers nothing, that is no reason any more.
+		expect(lostOf(files, ...calls, covers[0]!)).toEqual(["Vendor_Tools.Clock > Common.Clock", "Vendor_Tools.Mail > Common.Mail"]);
+	});
+
+	test("a category that was renamed with every call left behind is told, where the others go by their folders' names", () => {
+		const files = ["src/Rainfall/DaySum.ssl", "src/Rainfall/Peak.ssl", "src/Snow/Lib.ssl", "src/Wells/Dip.ssl", DESK];
+		const old = [{ name: "Rain.DaySum.Of", to: files[0]! }, { name: "Rain.Peak" }];
+		const snow = { name: "Snow.Lib.Of", to: files[2]! };
+		const told = ["Rain.DaySum > Rainfall.DaySum", "Rain.Peak > Rainfall.Peak"];
+		expect(lostOf(files, ...old, snow)).toEqual(told);
+		// A vendor's category beside them changes nothing.
+		expect(lostOf(files, ...old, snow, { name: "Vendor.Tools.Send" })).toEqual(told);
+		// One script is too few, one that the category does not have makes it another one, and where nothing goes by its folder it is the project's way.
+		expect(lostOf(files, old[0]!, snow)).toEqual([]);
+		expect(lostOf(files, ...old, snow, { name: "Rain.Gone" })).toEqual([]);
+		expect(lostOf(files, ...old)).toEqual([]);
+		// So it is where another category is called by a name of its own.
+		expect(lostOf(files, ...old, snow, { name: "Levels.Dip.Of", to: files[3]! })).toEqual([]);
+		expect(lostOf([...files, "src/Snow/Dip.ssl"], ...old, snow, ...[files[3]!, "src/Snow/Dip.ssl"].map((to) => ({ name: "Levels.Dip.Of", to })))).toEqual(["Levels.Dip > Snow.Dip"]);
+		// The server gives both of the scripts of one name, and what the category is called now says which of them is meant.
+		const twice = ["src/Snow/Peak.ssl", files[1]!].map((to) => ({ name: "Rain.Peak.Of", to }));
+		expect(lostOf([...files, "src/Snow/Peak.ssl"], old[0]!, ...twice, snow)).toEqual(told);
+		// One that is called by its folder's name too was renamed itself, and is none.
+		expect(lostOf(files, ...old, snow, { name: "Levels.Dip.Of", to: files[3]! }, { name: "Wells.Dip.Of", to: files[3]! })).toEqual(["Levels.Dip > Wells.Dip", ...told]);
+		// Two categories that have both scripts: nobody can say which.
+		expect(lostOf([...files, "src/Melt/DaySum.ssl", "src/Melt/Peak.ssl"], ...old, snow)).toEqual([]);
+	});
+
+	test("a vendor's scripts are not told as those of a category that only forms and the scheduler start, unless the server led one there", () => {
+		const files = ["src/Rain/DaySum.ssl", "src/Main/Night.ssl", "src/Screens/Load.ssl", "src/Screens/Save.ssl", DESK];
+		const right = [{ name: "Rain.DaySum.Of", to: files[0]! }, { name: "Main.Night.Of", to: files[1]! }];
+		for (const start of ["", ".Start"]) expect([start, lostOf(files, ...right, { name: `Framework.Load${start}` }, { name: `Framework.Save${start}` })]).toEqual([start, []]);
+		// Led to a script of that name elsewhere, it is no better.
+		const elsewhere = [...files, "src/Rain/Load.ssl"];
+		expect(lostOf(elsewhere, ...right, { name: "Framework.Load.Of", to: elsewhere[5]! }, { name: "Framework.Save.Start" })).toEqual(["Framework.Load > Rain.Load"]);
+		// One call that it led to the category is enough, whichever of the two scripts of that name it gives last.
+		const both = [files[2]!, elsewhere[5]!].map((to) => ({ name: "Screen.Load.Of", to }));
+		for (const led of [both, both.toReversed()]) expect(lostOf(elsewhere, ...right, ...led, { name: "Screen.Save" })).toEqual(["Screen.Load > Screens.Load", "Screen.Save > Screens.Save"]);
+	});
+
+	test("the last call by the name with a dot that a category has lost, or without the one it got, is told whole", () => {
+		const files = ["src/Snow/Load.ssl", "src/Snow/Export.ssl", "src/Rain.Days/Peak.ssl", "src/Rain.Days/DaySum.ssl", DESK];
+		const right = [{ name: "Snow.Load.Of", to: files[0]! }, { name: "Rain.Days.Peak.Of", to: files[2]! }];
+		// What is included is a script by the whole of its name, and so is what a procedure stands behind.
+		expect(lostOf(files, ...right, { name: "Snow.Pillows.Export", whole: true })).toEqual(["Snow.Pillows.Export > Snow.Export"]);
+		for (const to of [files[1]!, null]) expect(lostOf(files, ...right, { name: "Snow.Pillows.Export.Of", to })).toEqual(["Snow.Pillows.Export > Snow.Export"]);
+		expect(lostOf(files, ...right, { name: "Rain.DaySum" })).toEqual(["Rain.DaySum > Rain.Days.DaySum"]);
+		expect(lostOf(files, ...right, { name: "Rain.DaySum.Gone" })).toEqual(["Rain.DaySum > Rain.Days.DaySum"]);
+		// What is run may be a procedure as well, of a script that is gone: no other one is offered for it.
+		expect(lostOf(files, ...right, { name: "Snow.Pillows.Export" })).toEqual(["Snow.Pillows > "]);
+		// Without a script of that name the middle one is what is gone.
+		expect(lostOf(files, ...right, { name: "Snow.Pillows.Melt" })).toEqual(["Snow.Pillows > "]);
+		// Nor is it the same category because it begins with the same letters.
+		expect(lostOf(files, ...right, { name: "Snowfall.Export" }, { name: "Rain.Daylight.Peak" })).toEqual([]);
+	});
+
+	test("a call that the server resolved leads somewhere where its script is here, whatever goes by the name of the procedure", () => {
+		const files = ["src/Rain/Check.ssl", "src/Rain/Peak.ssl", DESK];
+		const call = { name: "Rain.Check.Peak", to: "src/Rain/Peak.ssl" };
+		// Check.ssl includes Peak.ssl, whose procedure goes by its own name.
+		expect(lostOf(files, call, { name: "rain.peak", to: files[1]! })).toEqual([]);
+		// Without Check.ssl it is that one that is gone, and no category "Rain.Check".
+		for (const other of ["src/Snow/Lib.ssl", "src/Snow.Pillows/Lib.ssl"]) expect([other, lostOf([other, ...files.slice(1)], call, { name: "Rain.Peak.Peak", to: files[1]! })]).toEqual([other, ["Rain.Check > "]]);
+		// Another call includes a script of "Rain.Check", so that is a category, and this one lost its new name as well.
+		const renamed = [{ name: "Rain.Check.Sheet", to: "src/Snow/Sheet.ssl", whole: true }, { name: "Rain.Check.Peak", to: "src/Snow/Peak.ssl" }, { name: "Snow.Peak.Of", to: "src/Snow/Peak.ssl" }];
+		expect(lostOf(["src/Rain/List.ds", "src/Snow/Sheet.ssl", "src/Snow/Peak.ssl", DESK], ...renamed)).toEqual(["Rain.Check.Peak > Snow.Peak", "Rain.Check.Sheet > Snow.Sheet"]);
+		// Not resolved, the procedure is what is not there.
+		expect(lostOf(files, { ...call, to: null })).toEqual(["Rain.Check.Peak > "]);
+	});
+
+	test("a release names the script that is called, and none that only has its name or its procedure's", () => {
+		const script = (ref: string) => ({ ref, kind: "SSL Script", ticket: "SN-1" });
+		const files = ["src/Rain/List.ds", "src/Snow/List.ds", "src/Rain.Days/Load.ssl", "src/Rain.Days/Check.ssl", "src/Snow/Check.ssl", "src/Rain/Days.ssl", DESK];
+		const outside = (held: string[], name: string, whole: boolean, ...to: string[]) => {
+			const { unchanged, missing } = calledOutside([DESK, ...held].map(script), to.map((path) => ({ from: DESK, to: path, name, ...(whole ? { whole } : {}) })), files, "src", "docs");
+			return [unchanged.map((one) => one.name), missing.map((one) => one.name)];
+		};
+		// The server gives every script of the name, in all categories.
+		expect(outside([files[0]!], "Rain.List", true, files[1]!, files[0]!)).toEqual([[], []]);
+		expect(outside([], "rain.LIST", true, files[1]!, files[0]!)).toEqual([[files[0]!], []]);
+		expect(outside([], "Rain.Days.Check.Of", false, files[4]!, files[3]!)).toEqual([[files[3]!], []]);
+		// Run by its name alone, it is not the script with a procedure of that name.
+		expect(outside([files[3]!], "Rain.Days.Load", false, files[3]!)).toEqual([[files[2]!], []]);
+		// Two files of one name: the server's word says which, and without one the script in the code folder.
+		const twins = (to: string | null, ...there: string[]) => calledOutside([script(DESK)], [{ from: DESK, to, name: "Rain.List" }], [DESK, ...there], "src", "docs").unchanged.map((one) => one.name);
+		const [data, code, shared] = ["src/Rain/List.ds", "src/Rain/List.ssl", "Shared/src/Rain/List.ssl"] as const;
+		expect([twins(data, code, data), twins(shared, code, shared), twins(null, data, shared, code)]).toEqual([[data], [shared], [code]]);
+		// What is included has no procedure in its name, so "Rain.Days" is no script here. Of what is not here the server's word counts.
+		expect(outside([], "Rain.Days.List", true, files[1]!)).toEqual([[files[1]!], []]);
+	});
+
+	test("a copy that is kept beside a ticket is no script: the call to it leads nowhere, and what it calls itself is nobody's call", () => {
+		const copy = "docs/tickets/SN-9/Rain.Days/DaySum.ssl";
+		const files = [copy, "src/Rain.Days/Peak.ssl", DESK];
+		const right = { name: "Rain.Days.Peak.Of", to: files[1]! };
+		const outside = (there: string[], ...calls: Partial<ReleaseCall>[]) => calledOutside([{ ref: DESK, kind: "SSL Script", ticket: "SN-1" }], calls.map((one) => ({ from: DESK, to: null, name: "", ...one })), there, "src", "docs");
+		// The server reads the copy as well, and leads the call to it.
+		for (const call of [{ name: "Rain.Days.DaySum" }, { name: "Rain.Days.DaySum", to: copy }, { name: "Rain.Days.DaySum", to: copy, whole: true }]) {
+			expect(lostOf(files, right, call)).toEqual(["Rain.Days.DaySum > "]);
+			expect(outside(files, call)).toEqual({ unchanged: [], missing: [{ name: "Rain.Days.DaySum", by: [DESK] }] });
+			// With the script itself in its place both are right.
+			const there = [...files, "src/Rain.Days/DaySum.ssl"];
+			expect(lostOf(there, right, call)).toEqual([]);
+			expect(outside(there, call)).toEqual({ unchanged: [{ name: "src/Rain.Days/DaySum.ssl", by: [DESK] }], missing: [] });
+		}
+		expect(lostOf(files, right, { name: "Rain.Days.DaySum.Of", to: copy })).toEqual(["Rain.Days.DaySum > "]);
+		expect(lostOf(files, right, { from: copy, name: "Rain.Days.Gone" })).toEqual([]);
+		// A folder of that name inside the code is a category.
+		expect(lostOf(["src/docs/Page.ssl", DESK], { name: "docs.Gone" })).toEqual(["docs.Gone > "]);
 	});
 
 	test("a call into it is no call to nothing, and one to a script that is gone from it is, by its whole name", () => {
@@ -196,6 +334,38 @@ describe("a category with dots, with the calls as the language server gives them
 		}
 	};
 
+	/** What Health says of a project: `scripts` are its files, and one ticket of the release R1 changed `changed`. */
+	const healthOf = async (scripts: Record<string, string>, changed: string[], folders: Record<string, string>) => {
+		const graph = await graphOf(scripts);
+		resetAll();
+		const ticket = { path: "/ws/docs/tickets/SN-1.md", name: "SN-1.md", group: "tickets", exists: true, ticket: "SN-1", title: "Peaks", status: "in-progress", release: "R1" };
+		first.answers = (method) => {
+			if (method === "docs") return [ticket];
+			if (method === "files") return Object.keys(scripts).map((path) => `/ws/${path}`);
+			if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+			if (method === "gitTicketLog") return [{ sha: "a", shortSha: "a", time: 1, author: "", subject: "SN-1", files: changed.map((path) => ({ status: "M", path, inWorkspace: true })) }];
+			return undefined;
+		};
+		const { docs, useProject } = await import("../src/view/project");
+		const { refreshReleaseChecks, releaseChecks } = await import("../src/view/releaseChecks");
+		const stop = createRoot((dispose) => (useProject(), dispose));
+		try {
+			setState((s) => {
+				s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
+				s.project = folders as any;
+			});
+			flush();
+			await until(() => docs().length > 0);
+			await serverRuns((request) => (request.method === "initialize" ? { ...handshake, capabilities: { experimental: { ssl: { callGraph: 1 } } } } : request.method === "ssl/callGraph" ? graph : SILENT));
+			expect(await refreshReleaseChecks(true)).toBe(true);
+			flush();
+			return releaseChecks().map((check) => [check.level, check.path, check.line, check.text]);
+		} finally {
+			stop();
+			resetAll();
+		}
+	};
+
 	test("Health and a release tell only of what is not here, by the name it is called and the one it has now", async () => {
 		const run = ":PROCEDURE Of;\n:RETURN 1;\n:ENDPROC;\n:RETURN Of();\n";
 		const scripts = {
@@ -227,44 +397,48 @@ describe("a category with dots, with the calls as the language server gives them
 			"src/Main/Night.ssl": ':DECLARE x;\nx := ExecFunction("Rain.Nights.NightSum", {});\n:INCLUDE Rain.Nights.NightSum;\n:RETURN x;\n',
 			"src/Main/Board.ssl": ":CLASS Board;\n:INHERIT Rain.Years.YearSheet;\n:PROCEDURE Draw;\n:RETURN 1;\n:ENDPROC;\n",
 		};
-		const graph = await graphOf(scripts);
-		resetAll();
-		const ticket = { path: "/ws/docs/tickets/SN-1.md", name: "SN-1.md", group: "tickets", exists: true, ticket: "SN-1", title: "Peaks", status: "in-progress", release: "R1" };
-		first.answers = (method) => {
-			if (method === "docs") return [ticket];
-			if (method === "files") return Object.keys(scripts).map((path) => `/ws/${path}`);
-			if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
-			if (method === "gitTicketLog") return [{ sha: "a", shortSha: "a", time: 1, author: "", subject: "SN-1", files: ["src/Main/Desk.ssl", "src/Snow.Pillows/PillowLib.ssl"].map((path) => ({ status: "M", path, inWorkspace: true })) }];
-			return undefined;
+		// What is included, read, made or inherited from says of each vendor's category that it is none of the scripts of "Rain".
+		expect(await healthOf(scripts, ["src/Main/Desk.ssl", "src/Snow.Pillows/PillowLib.ssl"], { code: "src" })).toEqual([
+			["warn", "/ws/src/Main/Desk.ssl", 12, "Main.Late.Gone is not here, and Desk.ssl calls it."],
+			["warn", "/ws/src/Main/Late.ssl", 1, "Rain.Daily.DaySum is not here, and Late.ssl calls it. There is a Rain.Days.DaySum here."],
+			["warn", "/ws/docs/tickets/SN-1.md", undefined, `Release R1 calls what is not in this folder: ${["Main.Late.Gone", "Rain.Hours.HourSheet", "Rain.Hours.HourSum", "Rain.Months.MonthList", "Rain.Weeks.WeekLib"].map((name) => `${name} (called by src/Main/Desk.ssl)`).join(", ")}. Make sure that the target has it.`],
+			[
+				"note",
+				"/ws/docs/tickets/SN-1.md",
+				undefined,
+				`Release R1 calls scripts that are not in it, and the target has to have them: ${["Loose.ssl", "Rain.Days/DayList.ds", "Rain.Days/DayPeak.ssl", "Rain.Days/DaySum.ssl", "Rain.Days/Sheet.ssl", "Rain/Gauge.ssl"].map((path) => `src/${path} (called by src/Main/Desk.ssl)`).join(", ")}.`,
+			],
+		]);
+	});
+
+	test("of scripts that share a name Health and a release tell of the one that is called, and a copy beside a ticket is none", async () => {
+		const has = (...procedures: string[]) => `:DECLARE x;\n${procedures.map((name) => `:PROCEDURE ${name};\n:RETURN 1;\n:ENDPROC;\n`).join("")}:RETURN 1;\n`;
+		const scripts = {
+			"src/Rain/List.ds": "SELECT DAY FROM RAIN\n",
+			"src/Snow/List.ds": "SELECT DAY FROM SNOW\n",
+			"src/Rain/Lib.ssl": has("Of"),
+			"src/Snow/Lib.ssl": has("Of"),
+			// The procedure that is called in Check.ssl comes from Peak.ssl, and goes by the name of that one.
+			"src/Rain/Check.ssl": `:INCLUDE Rain.Peak;\n${has("Of")}`,
+			"src/Rain/Peak.ssl": has("Peak"),
+			"src/Rain.Days/Load.ssl": has("Of"),
+			"src/Rain.Days/Check.ssl": has("Load"),
+			"src/Main/Desk.ssl": [
+				":INCLUDE Rain.Lib;",
+				":DECLARE x;",
+				'x := RunDS("Rain.List");',
+				'x := ExecFunction("Rain.Check.Peak", {});',
+				'x := ExecFunction("Rain.Days.Load", {});',
+				'x := ExecFunction("Rain.Days.Sum.Of", {});',
+				":RETURN x;\n",
+			].join("\n"),
+			"papers/tickets/SN-9/Rain.Days/Sum.ssl": `${has("Of")}:DECLARE y;\ny := ExecFunction("Rain.Days.Gone", {});\n`,
 		};
-		const { docs, useProject } = await import("../src/view/project");
-		const { refreshReleaseChecks, releaseChecks } = await import("../src/view/releaseChecks");
-		const stop = createRoot((dispose) => (useProject(), dispose));
-		try {
-			setState((s) => {
-				s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
-				s.project = { code: "src" } as any;
-			});
-			flush();
-			await until(() => docs().length > 0);
-			await serverRuns((request) => (request.method === "initialize" ? { ...handshake, capabilities: { experimental: { ssl: { callGraph: 1 } } } } : request.method === "ssl/callGraph" ? graph : SILENT));
-			expect(await refreshReleaseChecks(true)).toBe(true);
-			flush();
-			// What is included, read, made or inherited from says of each vendor's category that it is none of the scripts of "Rain".
-			expect(releaseChecks().map((check) => [check.level, check.path, check.line, check.text])).toEqual([
-				["warn", "/ws/src/Main/Desk.ssl", 12, "Main.Late.Gone is not here, and Desk.ssl calls it."],
-				["warn", "/ws/src/Main/Late.ssl", 1, "Rain.Daily.DaySum is not here, and Late.ssl calls it. There is a Rain.Days.DaySum here."],
-				["warn", ticket.path, undefined, `Release R1 calls what is not in this folder: ${["Main.Late.Gone", "Rain.Hours.HourSheet", "Rain.Hours.HourSum", "Rain.Months.MonthList", "Rain.Weeks.WeekLib"].map((name) => `${name} (called by src/Main/Desk.ssl)`).join(", ")}. Make sure that the target has it.`],
-				[
-					"note",
-					ticket.path,
-					undefined,
-					`Release R1 calls scripts that are not in it, and the target has to have them: ${["Loose.ssl", "Rain.Days/DayList.ds", "Rain.Days/DayPeak.ssl", "Rain.Days/DaySum.ssl", "Rain.Days/Sheet.ssl", "Rain/Gauge.ssl"].map((path) => `src/${path} (called by src/Main/Desk.ssl)`).join(", ")}.`,
-				],
-			]);
-		} finally {
-			stop();
-			resetAll();
-		}
+		const by = (path: string) => `${path} (called by src/Main/Desk.ssl)`;
+		expect(await healthOf(scripts, ["src/Main/Desk.ssl", "src/Rain/List.ds"], { code: "src", docs: "papers" })).toEqual([
+			["warn", "/ws/src/Main/Desk.ssl", 6, "Rain.Days.Sum is not here, and Desk.ssl calls it."],
+			["warn", "/ws/docs/tickets/SN-1.md", undefined, `Release R1 calls what is not in this folder: ${by("Rain.Days.Sum.Of")}. Make sure that the target has it.`],
+			["note", "/ws/docs/tickets/SN-1.md", undefined, `Release R1 calls scripts that are not in it, and the target has to have them: ${["Rain.Days/Load", "Rain/Check", "Rain/Lib"].map((name) => by(`src/${name}.ssl`)).join(", ")}.`],
+		]);
 	});
 });

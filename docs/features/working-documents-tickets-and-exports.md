@@ -255,6 +255,13 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-28` | Vendor's category | Told as ours, gone | `Rain.Hours` beside an own `Rain` is not ours once a call shows it is a category (`REQ-18`). |
 | `2026-12-28` | Exported title | Marks of Markdown | Words only, and a link in the page that leads to the title still does (`REQ-20`). |
 | `2026-12-28` | Name still written | Told as not here | A name that ends in a dot is on its way, and is not told (`REQ-18`). |
+| `2026-12-28` | Release's calls | All of that name | Only the script that is called by its whole name; one among the documents is none (`REQ-21`). |
+| `2026-12-28` | Copy by a ticket | Taken for a script | Nothing among the documents is a script, so one that is gone is told (`REQ-18`). |
+| `2026-12-28` | Vendor's script | Told as ours, gone | One name that ours has too says nothing, unless the server led the call to ours (`REQ-18`). |
+| `2026-12-28` | Renamed category | Not told | Told with every call left behind, once the server led one of them to a script there (`REQ-18`). |
+| `2026-12-28` | Included procedure | Told as not here | A call that the server resolved is right where its script is here (`REQ-18`). |
+| `2026-12-28` | Category lost a dot | No hint | An `:INCLUDE` by the old name has the script that is here; a call may be a procedure (`REQ-18`). |
+| `2026-12-28` | Anchors on a page | Two were the same | A heading that says what the title says has the anchor that a link leads to (`REQ-20`). |
 
 ## 6. Verification & Traceability
 

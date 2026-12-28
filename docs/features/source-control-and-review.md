@@ -303,6 +303,12 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Above the folder | Commit it, it said | It says that such a file is not in this folder, and to open the repository (`ERR-06`). |
 | `2026-12-28` | Folder of hundreds | A name made up | Git names the file in its way once for each of them, and cuts the last (`ERR-06`). |
 | `2026-12-28` | Commit's subject | Read as git's words | A conflict is told as one, also where the subject speaks of overwriting (`REQ-31`). |
+| `2026-12-28` | Old rebase | Pull named its end | A pull that is refused says nothing of a rebase that was left lying before it (`REQ-21`). |
+| `2026-12-28` | Pull, not committed | Could not pull | A merge that a hook did not let be committed is told as staged (`REQ-21`). |
+| `2026-12-28` | Put aside by git | Told as done | Changes that git put aside and that met others when they came back are told (`REQ-21`, `REQ-25`). |
+| `2026-12-28` | Empty clone | Nothing new, it said | A fetch says what is to be pulled, and the button offers it (`REQ-21`). |
+| `2026-12-28` | Staged, no commit | Commit it, it said | Unstage it and move it away: a commit of one's own would be a second history (`ERR-11`). |
+| `2026-12-28` | Stash, subfolder | New files not seen | Git tells which are back, also links and files with other line ends (`REQ-09`). |
 
 ## 6. Verification & Traceability
 

@@ -3,14 +3,14 @@
 // the drift report, and knowing what a changed chart needs rebuilt. Once built the code is
 // the source of truth (ADR 0005): differences are reported, never repaired. Pure, and
 // nothing here reads SSL (ADR 0003): procedures and calls are the server's.
-import { callsIn, hashText, isCallTo, isOwn, planHashMatches, testsHash, type SpecUnit } from "./assist";
-import { lastPart, requiredCalls, scriptOf, type BuildRun, type BuildUnit } from "./build";
+import { callsIn, hashText, isCallTo, nameIn, planHashMatches, testsHash, type SpecUnit } from "./assist";
+import { lastPart, requiredCalls, scriptOf, type BuildRun, type BuildUnit, type Edge } from "./build";
 import { codeOf, planTestsOf, type Finding, type Plan, type PlanNode, type PlanTestCase } from "./model";
 import { SSL_ESSENTIALS_GUARDRAIL, TEST_WITH_ROWS } from "../../shared/sslStarterPack";
 
 /**
  * `also`: what else its code called when it was accepted, or was to call: code that other steps are linked to. You saw
- * those calls in the review, so they are no difference, and nothing new that a later spec asks for.
+ * those calls in the review, so they are no difference, and nothing new that a later spec asks for. By whole names.
  */
 export type BuiltUnit = { name: string; script: string; parameters?: string[]; nodes: string[]; calls: string[]; also?: string[] };
 /** Kept in the plan's text under "built". Not part of `planHash`: recording a build does not make its spec stale. */
@@ -103,6 +103,22 @@ export function settledNodes(plan: Plan): string[] {
 
 const refsIn = (plan: Plan, nodes: string[]) => plan.nodes.filter((n) => nodes.includes(n.id)).map(codeOf).filter(Boolean);
 
+/** The script a built procedure stands in now. */
+const scriptNow = (u: BuiltUnit, moved: Record<string, string>) => ownString(moved, u.name) ?? u.script;
+const placedNow = (units: BuiltUnit[], moved: Record<string, string>) => units.map((u) => ({ ...u, script: scriptNow(u, moved) }));
+
+/**
+ * What a plan doc means where it says that something is called: the procedure of that name that is built with the others,
+ * by its whole name. Where the doc has another script for it, either may be meant.
+ */
+const meant = (name: string, units: { name: string; script: string }[]): string[] => {
+	const built = units.filter((u) => lastPart(u.name) === lastPart(name)).map((u) => nameIn(u.script, u.name));
+	return built.some((one) => isCallTo(one, name)) ? built : [name, ...built];
+};
+
+/** What a built procedure is known to call, by whole names. */
+const knownCalls = (unit: BuiltUnit, units: BuiltUnit[], moved: Record<string, string>): string[] => [...unit.calls.flatMap((c) => meant(c, placedNow(units, moved))), ...(unit.also ?? [])];
+
 /**
  * Sorts a new run against what is built, so only what the chart changed is rebuilt. SSL Studio
  * decides this, not the agent: a unit whose steps are untouched is kept, listed in the spec or not.
@@ -112,20 +128,20 @@ export function classifyUnits(run: BuildRun, plan: Plan, moved: Record<string, s
 	if (!built) return;
 	const changes = changesSince(plan);
 	const touched = new Set([...changes.changed, ...changes.added, ...changes.removed]);
+	const now = placedNow(built.units, moved);
+	const all = [...now, ...run.units.filter((u) => !now.some((each) => same(each.name, u.name))).map((u) => ({ ...u, script: scriptOf(u, plan) }))];
 	for (const unit of run.units) {
 		const prior = built.units.find((u) => same(u.name, unit.name));
 		if (!prior) continue;
-		unit.script = ownString(moved, prior.name) ?? prior.script;
+		unit.script = scriptNow(prior, moved);
 		const nodes = [...new Set([...prior.nodes, ...(unit.nodes ?? [])])];
-		const units = new Set(prior.calls.map(lastPart));
-		const code = [...refsIn(plan, prior.nodes), ...(prior.also ?? [])];
-		const isKnown = (called: string) => units.has(lastPart(called)) || code.some((one) => isCallTo(one, called));
-		const wants = requiredCalls(unit, plan, [...run.units, ...built.units]).filter((c) => !same(lastPart(c), unit.name));
+		const known = [...refsIn(plan, prior.nodes), ...knownCalls(prior, built.units, moved)];
+		const isKnown = (called: string) => known.some((one) => isCallTo(one, meant(called, all)[0]!));
 		const parameters = (list?: string[]) => (list ?? []).join(",").toLowerCase();
-		if (nodes.some((n) => touched.has(n)) || (unit.parameters && parameters(unit.parameters) !== parameters(prior.parameters)) || !wants.every(isKnown)) unit.change = true;
+		if (nodes.some((n) => touched.has(n)) || (unit.parameters && parameters(unit.parameters) !== parameters(prior.parameters)) || !requiredCalls(unit, plan, all).every(isKnown)) unit.change = true;
 		else unit.status = "kept";
 	}
-	for (const prior of built.units) if (!run.units.some((u) => same(u.name, prior.name))) run.units.push({ ...prior, script: ownString(moved, prior.name) ?? prior.script, status: "kept", attempts: 0 });
+	for (const prior of now) if (!run.units.some((u) => same(u.name, prior.name))) run.units.push({ ...prior, status: "kept", attempts: 0 });
 	// What was settled before, a start or an end with no unit of its own, is still accounted for.
 	for (const node of settledNodes(plan)) if (!run.map.some((m) => m.node === node)) run.map.push({ node, becomes: "built earlier, and untouched" });
 }
@@ -136,21 +152,25 @@ export function classifyUnits(run: BuildRun, plan: Plan, moved: Record<string, s
  * recorded in. A node `from` does not hold was not on the chart that was built, and is not recorded; one the chart
  * has lost since is recorded, and so shows as removed since it was built.
  */
-export function recordBuilt(plan: Plan, accepted: BuildUnit[], all: SpecUnit[], from: Record<string, string> = nodePrints(plan), made: Reading["edges"] = []): Plan {
+export function recordBuilt(plan: Plan, accepted: BuildUnit[], all: SpecUnit[], from: Record<string, string> = nodePrints(plan), made: Edge[] = []): Plan {
 	const built = builtOf(plan) ?? { units: [], nodes: safeStringMap() };
 	const claimed = new Set(accepted.flatMap((u) => u.nodes ?? []));
 	const units: BuiltUnit[] = built.units.map((u) => ({ ...u, nodes: u.nodes.filter((n) => !claimed.has(n)) }));
 	const names = new Set(all.map((u) => lastPart(u.name)));
+	const placed = all.map((u) => ({ name: u.name, script: scriptOf(u, plan) }));
 	for (const unit of accepted) {
-		const wanted = requiredCalls(unit, plan, all).filter((c) => !same(lastPart(c), unit.name));
+		const script = scriptOf(unit, plan);
+		const wanted = requiredCalls(unit, plan, all);
 		const calls = wanted.filter((c) => names.has(lastPart(c)));
-		const also = [...new Set(made.filter((e) => e.resolved && same(e.from, unit.name) && !same(lastPart(e.target), unit.name) && !calls.some((c) => same(lastPart(c), lastPart(e.target)))).map((e) => e.target))];
+		const said = [nameIn(script, unit.name), ...calls.flatMap((c) => meant(c, placed))];
+		const code = callsIn(made.filter((e) => e.resolved && same(e.from, unit.name))).map((e) => e.called).filter((called) => !said.some((one) => isCallTo(called, one)));
 		// The steps of its own keep their code themselves.
-		const own = refsIn(plan, unit.nodes ?? []);
-		for (const c of wanted) if (!calls.includes(c) && ![...own, ...also].some((one) => isCallTo(one, c))) also.push(c);
+		const shown = [...refsIn(plan, unit.nodes ?? []), ...code];
+		const asked = wanted.filter((c) => !calls.includes(c) && !shown.some((one) => isCallTo(one, c)));
+		const also = [...new Set([...code, ...asked])];
 		const record: BuiltUnit = {
 			name: unit.name,
-			script: scriptOf(unit, plan),
+			script,
 			...(unit.parameters ? { parameters: unit.parameters } : {}),
 			nodes: unit.nodes ?? [],
 			calls,
@@ -215,7 +235,7 @@ export type NodeCodeDetails = {
 export function nodeCodeDetails(plan: Plan, node: PlanNode): NodeCodeDetails {
 	const units = unitsOfNode(plan, node.id);
 	const scripts = [...new Set(units.map((u) => u.script).filter(Boolean))];
-	const own = (name: string) => units.some((u) => isOwn(u, name));
+	const own = (name: string) => units.some((u) => isCallTo(nameIn(u.script, u.name), name));
 	const rawRef = typeof node.ref === "string" ? node.ref.trim() : "";
 	const primaryRef = rawRef && !own(rawRef) ? rawRef : null;
 	const calls: string[] = [];
@@ -236,7 +256,7 @@ export function nodeCodeDetails(plan: Plan, node: PlanNode): NodeCodeDetails {
 
 // --- drift: the chart against the code --------------------------------------------------
 
-export type Reading = { name: string; procedures: { name: string; line: number }[]; edges: { from: string; target: string; resolved: boolean }[] };
+export type Reading = { name: string; procedures: { name: string; line: number }[]; edges: Edge[] };
 export type Drift = { kind: "gone" | "moved" | "missing-call" | "extra-call" | "orphan"; unit: string; node?: string; message: string; severity: "warning" | "info" };
 
 /**
@@ -249,19 +269,15 @@ export function driftOf(plan: Plan, readings: Map<string, Reading | null>, moved
 	const ids = new Set(plan.nodes.map((n) => n.id));
 	const text = (id?: string) => plan.nodes.find((n) => n.id === id)?.text;
 	const units = builtOf(plan)?.units ?? [];
-	const scriptNow = (u: BuiltUnit) => ownString(moved, u.name) ?? u.script;
-	const callsOf = (u: BuiltUnit) => {
-		const reading = readings.get(scriptNow(u));
-		return reading ? callsIn(scriptNow(u), reading).filter((e) => same(e.from, u.name)) : [];
-	};
+	const callsOf = (u: BuiltUnit) => callsIn(readings.get(scriptNow(u, moved))?.edges ?? []).filter((e) => same(e.from, u.name));
 	/** Whether a step's code is where the chart says: it is a procedure that carries the step, or one of those calls it. */
 	const isThere = (id: string, code: string) =>
-		units.some((u) => u.nodes.includes(id) && ([u.script, scriptNow(u)].some((script) => isOwn({ name: u.name, script }, code)) || callsOf(u).some((e) => isCallTo(e.to, code))));
+		units.some((u) => u.nodes.includes(id) && ([u.script, scriptNow(u, moved)].some((script) => isCallTo(nameIn(script, u.name), code)) || callsOf(u).some((e) => isCallTo(e.called, code))));
 	for (const unit of units) {
 		const nodes = unit.nodes.filter((n) => ids.has(n));
 		const node = nodes[0];
 		const movedScript = ownString(moved, unit.name);
-		const script = scriptNow(unit);
+		const script = scriptNow(unit, moved);
 		const reading = readings.get(script);
 		const procedure = reading?.procedures.find((p) => same(p.name, unit.name));
 		if (!procedure) {
@@ -275,10 +291,15 @@ export function driftOf(plan: Plan, readings: Map<string, Reading | null>, moved
 		/** What the code does not call, and the step that says it does. */
 		const missing = new Map<string, string | undefined>();
 		for (const n of linked) if (!isThere(n.id, codeOf(n)) && !missing.has(codeOf(n))) missing.set(codeOf(n), n.id);
-		for (const target of unit.calls) if (!same(lastPart(target), unit.name) && !made.some((e) => same(lastPart(e.target), lastPart(target)) || isCallTo(e.target, target)) && ![...missing.keys()].some((code) => isCallTo(target, code))) missing.set(target, node);
+		// Of what the plan doc says is called the last name is enough: it may have the category wrong, or that has another name by now.
+		for (const target of unit.calls) if (!made.some((e) => lastPart(e.called) === lastPart(target) || isCallTo(e.called, target)) && ![...missing.keys()].some((code) => isCallTo(target, code))) missing.set(target, node);
 		for (const [target, at] of missing) out.push({ kind: "missing-call", unit: unit.name, node: at, severity: "warning", message: `The chart says ${unit.name} calls ${target}; the code does not.` });
-		const shown = [...linked.map(codeOf), ...unit.calls, ...(unit.also ?? [])];
-		const extras = new Set(made.filter((e) => e.resolved && !shown.some((code) => same(lastPart(e.target), lastPart(code)) || isCallTo(e.to, code)) && !same(lastPart(e.target), unit.name)).map((e) => e.target));
+		const shown = [nameIn(script, unit.name), ...linked.map(codeOf), ...knownCalls(unit, units, moved)];
+		// A call that was there and is not any more, where one with the same last name is: its script or its category has another name now.
+		const renamed = new Set((unit.also ?? []).filter((name) => !made.some((e) => isCallTo(e.called, name))).map(lastPart));
+		const isShown = (e: { called: string }) => renamed.has(lastPart(e.called)) || shown.some((code) => isCallTo(e.called, code));
+		// The server may give several places for one call, which is new where none of them is known.
+		const extras = new Set(made.filter((e) => e.resolved && !made.some((other) => other.target === e.target && isShown(other))).map((e) => e.target));
 		for (const target of extras) out.push({ kind: "extra-call", unit: unit.name, node, severity: "info", message: `${unit.name} also calls ${target}, which the chart does not show.` });
 	}
 	return out;
