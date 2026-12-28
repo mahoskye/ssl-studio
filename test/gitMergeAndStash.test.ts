@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Git } from "../src/bun/git";
@@ -183,6 +183,64 @@ describe("what is in git's way is said as it is", () => {
 		});
 	});
 
+	test("[REQ-09] which of a stash's new files are back is told by git: from a folder below the top, of the second stash, with links and other line ends", async () => {
+		await repository(async ({ root, git, sh, put, read }) => {
+			// As on Windows: git changes the line ends of what it takes in.
+			sh("config", "core.autocrlf", "true");
+			const linked = process.platform !== "win32";
+			put("src/Due.ssl", ":RETURN 2;\n");
+			put("src/new.md", "from the stash\r\n");
+			put("src/sub/rain.md", "rain\r\n");
+			put("docs/pits.md", "pits\r\n");
+			if (linked) {
+				symlinkSync("new.md", join(root, "src/link.md"));
+				put("src/two\nlines.md", "a\n");
+			}
+			await git.stash("push", "wells", undefined, { untracked: true });
+			put("docs/later.md", "later\n");
+			await git.stash("push", "later", undefined, { untracked: true });
+			// At the top one of the same name with another text, and one that has the stash's text under another name.
+			put("new.md", "another\n");
+			const below = new Git(join(root, "src"));
+			try {
+				put("src/Due.ssl", ":RETURN 3;\n");
+				const names = linked ? "pits.md, link.md and 3 more files" : "pits.md, new.md and rain.md";
+				expect((await below.stash("pop", "stash@{1}")).message).toBe(`Of the stash "wells" only ${names} are back. src/Due.ssl has changes that are not committed. Commit or stash them first.`);
+				// One that cannot be read is not known to be back, and says nothing about the others.
+				if (linked && process.getuid?.() !== 0) {
+					chmodSync(join(root, "src/new.md"), 0o000);
+					try {
+						expect((await below.stash("pop", "stash@{1}")).message).toContain("link.md");
+					} finally {
+						chmodSync(join(root, "src/new.md"), 0o644);
+					}
+				}
+				sh("checkout", "-q", "--", "src/Due.ssl");
+				expect(await below.stash("pop", "stash@{1}")).toEqual({ ok: true, message: 'The stash "wells" is back in the files.' });
+				expect([read("src/new.md"), read("new.md"), (await git.stash("list")).entries?.map(({ message }) => stashName(message))]).toEqual(["from the stash\r\n", "another\n", ["later"]]);
+			} finally {
+				below.dispose();
+			}
+		});
+	});
+
+	test("[REQ-09] a file in the place of a stash's folder, or the other way round, is told, and the stash is kept", async () => {
+		await repository(async ({ root, git, sh, put }) => {
+			put("src/Due.ssl", ":RETURN 2;\n");
+			put("wells/rain.md", "rain\n");
+			put("snow.md", "snow\n");
+			await git.stash("push", "wells", undefined, { untracked: true });
+			put("wells", "a list of them\n");
+			mkdirSync(join(root, "snow.md"));
+			put("snow.md/a.md", "a\n");
+			put("src/Due.ssl", ":RETURN 3;\n");
+			expect((await git.stash("pop")).message).toBe('The stash "wells" was not put back. src/Due.ssl has changes that are not committed. Commit or stash them first.');
+			sh("checkout", "-q", "--", "src/Due.ssl");
+			expect(await git.stash("pop")).toEqual({ ok: false, message: 'The stash "wells" is back, but not snow.md and rain.md: something else is in the way. The stash is kept, with what it has of them.' });
+			expect((await git.stash("list")).entries?.length).toBe(1);
+		});
+	});
+
 	test("[REQ-09] with a changed and a new file of the stash in the way, it is not said to be back", async () => {
 		await repository(async ({ git, put, read }) => {
 			put("src/Due.ssl", ":RETURN 2;\n");
@@ -221,13 +279,18 @@ describe("what is in git's way is said as it is", () => {
 	});
 
 	test("[REQ-30] a new branch that a changed file stops is said not to be made", async () => {
-		await repository(async ({ git, sh, put }) => {
+		await repository(async ({ root, git, sh, put }) => {
 			sh("tag", "v1");
 			put("src/Due.ssl", ":RETURN 2;\n");
 			sh("commit", "-qam", "two");
 			put("src/Due.ssl", ":RETURN 3;\n");
 			expect(await git.createBranch("gauges", undefined, "refs/tags/v1")).toEqual({ ok: false, message: "The branch gauges was not made. src/Due.ssl has changes that are not committed. Commit or stash them first." });
 			expect(sh("branch", "--list", "gauges")).toBe("");
+			// Stopped by something else, it says that in git's words.
+			sh("checkout", "-q", "--", "src/Due.ssl");
+			writeFileSync(join(root, ".git/index.lock"), "");
+			expect((await git.createBranch("gauges", undefined, "refs/tags/v1")).message).toContain("index.lock");
+			rmSync(join(root, ".git/index.lock"));
 		});
 	});
 
@@ -249,6 +312,7 @@ describe("what is in git's way is said as it is", () => {
 				sh("remote", "add", "origin", root);
 				sh("update-ref", "refs/remotes/origin/far", theirs);
 				expect((await below.checkout("far", undefined, "origin")).message).toBe(`Could not switch. ${other}, then switch again. ${above}`);
+				expect((await git.checkout("far", undefined, "origin", true)).message).toBe("Could not switch. docs/a.md has changes that are not committed. Unlock the folder first, commit or stash them, then switch again.");
 				expect((await below.createBranch("next", undefined, theirs)).message).toBe(`The branch next was not made. ${other} first. ${above}`);
 				expect((await below.cherryPick(theirs)).message).toEndWith(`"theirs" was not brought over. ${other} first. ${above}`);
 				await git.stash("push", "mine");

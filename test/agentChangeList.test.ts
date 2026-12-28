@@ -286,6 +286,15 @@ describe("the list of what the agent changed", () => {
 				expect((await after(() => (backend[method] as any)({}))).slice(0, 2)).toEqual([["notes.md docs", "b.ssl snowline"], [made, last]]);
 			}
 		}
+		// The set-up of a project says what it made by the paths from the project's folder.
+		first.answers = (asked, args) => (asked === "setupProject" ? (files.disk.set(made, { text: "# Set up\n", mtime: 7 }), ["README.md", "docs/notes.md"]) : answers(asked, args));
+		expect(await after(() => backend.setupProject())).toEqual(own("# Set up\n"));
+		// On Windows the same path is written with a large letter for the drive as well.
+		const { fileMade } = await import("../src/view/backend");
+		setChanges((s) => void (s.list = [change("c:/ws/snowline/docs/notes.md", null), change("d:/ws/snowline/docs/notes.md", null)]));
+		flush();
+		fileMade.fire("C:/ws/snowline/docs/notes.md");
+		expect((flush(), listed())).toEqual(["d:/ws/snowline/docs/notes.md"]);
 		// A file that is there and is written to is not a new one: a link in it was mended by the app, say.
 		first.answers = answers;
 		expect((await after(() => backend.write(made, "x\ny\nz"), { seen: false })).slice(0, 2)).toEqual([["b.ssl snowline"], [last]]);
@@ -369,6 +378,39 @@ describe("the list of what the agent changed", () => {
 		git(theirs, "x\ny");
 		await look(last);
 		expect(named()).toEqual(["notes.md docs", "b.ssl snowline"]);
+	});
+
+	test("nothing is decided of a new file that is staged and was changed further, nor of one that the agent goes on with while git is asked", async () => {
+		const last = "/ws/snowline/b.ssl";
+		const answers = first.answers;
+		/** Git has this text of the file, and tells of these files; what else happens while it is asked. */
+		const git = (text: string, files: object[] = [], meanwhile = () => {}) => {
+			first.answers = (method, args) => {
+				if (method === "gitBase" && args[0] === made) return looked.push(made), meanwhile(), text;
+				const said = answers(method, args) as any;
+				return method === "gitRepos" ? said.map((repo: any) => ({ ...repo, status: { ...repo.status, files } })) : said;
+			};
+		};
+		put(made, last);
+		git("x", [{ path: made, staged: "added", unstaged: "modified" }]);
+		await watch(change(made, null), change(last));
+		await look(last);
+		expect([named(), listed()]).toEqual([["notes.md docs", "b.ssl snowline"], [made, last]]);
+		// The disk still has what git has, and the agent's next version is on its way to it.
+		dispose();
+		git("x");
+		await watch(change(made, null), change(last));
+		await look(last);
+		git("x\ny", [], () => setChanges((s) => void (s.list = s.list.map((one) => (one.path === made ? { ...one, after: "x\ny\nz" } : one)))));
+		await look(last);
+		expect([named(), listed(), versions]).toEqual([["notes.md docs", "b.ssl snowline"], [made, last], []]);
+		// And once it is as git has it, it is decided.
+		dispose();
+		git("x\ny");
+		await watch(change(made, null), change(last));
+		await look(last);
+		await until(() => listed().length === 1);
+		expect(listed()).toEqual([last]);
 	});
 
 	test("of two new files one goes as the other comes back, and the list has the one that is there", async () => {

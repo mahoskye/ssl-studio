@@ -89,48 +89,60 @@ export function fetchSaid(waiting: number, { branches, goneOn, tags }: ReturnTyp
 /** An address without the name and password someone may have written into it. */
 export const withoutSecrets = (said: string) => said.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1");
 
-/** What git says before it names files that stop it, and what that comes to. It names each after a tab, from the top of the repository. */
+/**
+ * What git says of files that stop it, and what that comes to: the lines that begin so, for in the middle of one the subject
+ * of a commit may stand. The names come after it, each after a tab, from the top of the repository. Where nothing is
+ * committed yet the first one stands alone, in the line itself; before a rebase, and beside something staged, none is named.
+ */
 const STOPPED_BY = [
-	["changed", /local changes to the following files would be/i],
-	["unknown", /untracked working tree files would be/i],
-	["folders", /directories would lose untracked files/i],
-] as const;
-/** Where nothing is committed yet it names the first one alone, in the line itself. */
-const STOPPED_BY_ONE = [
+	["changed", /^(?:error: )?your local changes (?:to the following files )?would be /i],
+	["changed", /^(?:error: )?cannot (?:pull with )?rebase: /i],
 	["changed", /^(?:error: )?Entry '(.+)' (?:not uptodate|would be (?:overwritten|removed) by)/i],
+	["unknown", /^(?:error: )?The following untracked working tree files would be /i],
 	["unknown", /^(?:error: )?Untracked working tree file '(.+)' would be (?:overwritten|removed) by/i],
+	["folders", /^(?:error: )?Updating the following directories would lose untracked files/i],
 ] as const;
 /** Git cuts what it says at 4,096 bytes, in the middle of a name: a list that is nearly as long is not the whole of it. */
 const CUT_AT = 3_800;
 
 /** Of the files that git names, those that are above the folder that is open: neither Source control nor a stash has them. */
 export function aboveSaid(paths: readonly string[], prefix: string): string {
-	const above = paths.filter((path) => !path.startsWith(prefix));
+	// The open folder itself, or one that it lies in, is no file beside it.
+	const above = paths.filter((path) => !path.startsWith(prefix) && !prefix.startsWith(`${path}/`));
 	return above.length ? ` ${namesSaid(above)} ${above.length === 1 ? "is" : "are"} above the folder that is open: open the whole repository for ${above.length === 1 ? "it" : "them"}.` : "";
 }
 
 /**
  * Where git stopped because it would write over what is here: which files those are, and what to do about them. "" where it
  * stopped for something else. `lead` says what did not happen, and `then` ends the advice. A locked folder takes no commit,
- * no stash and no moving of files, so it is unlocked before (ADR 0117). `prefix` is where the open folder lies in the repository.
- *
- * Only for git's own words: in a sentence of the app the subject of a commit could be taken for them.
+ * no stash and no moving of files, so it is unlocked before (ADR 0117). `prefix` is where the open folder lies in the
+ * repository. With no commit yet (`fresh`) nothing can be stashed, and a first commit of one's own would have no history in
+ * common with what is to come.
  */
-export function inTheWay(lead: string, said: string, then: string, { locked = false, prefix = "" } = {}): string {
-	if (!/would be (?:overwritten|removed) by|would lose untracked files|cannot pull with rebase|^(?:error: )?Entry '.+' not uptodate/im.test(said)) return "";
+export function inTheWay(lead: string, said: string, then: string, { locked = false, prefix = "", fresh = false } = {}): string {
 	const found: Record<(typeof STOPPED_BY)[number][0], string[]> = { changed: [], unknown: [], folders: [] };
 	let under: string[] | undefined;
-	for (const line of said.split(/\r?\n/)) {
-		if (line.startsWith("\t")) under?.push(line.slice(1));
-		else under = found[STOPPED_BY.find(([, words]) => words.test(line))?.[0] as keyof typeof found];
-		for (const [kind, words] of STOPPED_BY_ONE) if (words.test(line)) found[kind].push(words.exec(line)![1]!);
+	let stopped = false;
+	// How far it is stands before the words, in the same line, and is written over.
+	for (const line of said.split(/[\r\n]+/)) {
+		if (line.startsWith("\t")) {
+			under?.push(line.slice(1));
+			continue;
+		}
+		const [kind, words] = STOPPED_BY.find(([, words]) => words.test(line)) ?? [];
+		under = kind && found[kind];
+		if (!words) continue;
+		stopped = true;
+		const alone = words.exec(line)?.[1];
+		if (alone) under!.push(alone);
 	}
+	if (!stopped) return "";
 	const above: string[] = [];
 	const named = (lines: string[]) => {
 		// Measured as git wrote it. It names a path once for each file that would come into it.
 		const cut = new TextEncoder().encode(lines.join("\n\t")).length > CUT_AT;
 		const all = [...new Set(cut ? lines.slice(0, -1) : lines)];
-		above.push(...all.filter((path) => !path.startsWith(prefix)));
+		above.push(...all);
 		return { said: listSaid(all, cut && all.length > 1), one: all.length === 1 };
 	};
 	const [changed, unknown, folders] = [named(found.changed), named(found.unknown), named(found.folders)];
@@ -140,13 +152,13 @@ export function inTheWay(lead: string, said: string, then: string, { locked = fa
 		...(folders.said ? [`${folders.said} ${folders.one ? "is a folder with files" : "are folders with files"} that are not in git`] : []),
 	];
 	// Before a rebase, or for something that is staged, it says that there are changes and does not name them all.
-	const settle = [...(changed.said || !facts.length ? [facts.length > 1 ? "commit or stash the changes" : "commit or stash them"] : []), ...(unknown.said || folders.said ? [facts.length > 1 ? "move away what is not in git" : unknown.one ? "move it away" : "move them away"] : [])];
+	const settle = [...(changed.said || !facts.length ? [fresh ? (changed.one ? "unstage it and move it away" : "unstage them and move them away") : facts.length > 1 ? "commit or stash the changes" : "commit or stash them"] : []), ...(unknown.said || folders.said ? [facts.length > 1 ? "move away what is not in git" : unknown.one ? "move it away" : "move them away"] : [])];
 	const todo = `${locked ? "unlock the folder first, " : ""}${settle.join(", ")}${then}.`;
 	return `${lead} ${facts.join(", and ") || "There are changes here that are not committed"}. ${todo[0]!.toUpperCase()}${todo.slice(1)}${aboveSaid(above, prefix)}`;
 }
 
 /** What to do about a step that failed, in plain words, with git's own where they are not known here. */
-export function remoteTrouble(step: RemoteStep, said: string, where: { locked?: boolean; prefix?: string } = {}): string {
+export function remoteTrouble(step: RemoteStep, said: string, where: { locked?: boolean; prefix?: string; fresh?: boolean } = {}): string {
 	const clean = withoutSecrets(said).trim();
 	const host = /(?:for|access) '?[a-z+]+:\/\/([^/'\s]+)/i.exec(clean)?.[1] ?? /(?:connect to host|resolve hostname|resolve host:?) ([^\s:]+)/i.exec(clean)?.[1];
 	const there = host ? ` ${host}` : " the remote";
@@ -174,9 +186,9 @@ export function lastCommitProblem(last: LastCommit | null, step: "amend" | "undo
  */
 export function remoteDue(status: { initial: boolean; detached: boolean; upstream?: string; ahead: number; behind: number; remotes?: number; merging?: string }, locked = false): "" | "publish" | "pull" | "push" {
 	// What was pulled counts as behind until the merge is committed, and a second pull would be refused.
-	if (status.initial || status.detached || status.merging !== undefined) return "";
+	if (status.detached || status.merging !== undefined) return "";
 	if (status.upstream && status.behind) return "pull";
-	if (locked) return "";
+	if (locked || status.initial) return "";
 	return !status.upstream ? (status.remotes ? "publish" : "") : status.ahead ? "push" : "";
 }
 

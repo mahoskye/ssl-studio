@@ -2,7 +2,8 @@
 // changed, a file as it was, the steps of making a commit, and fetch, pull
 // and push when they are asked for (ADR 0022). A commit that is on a remote
 // is never rewritten, and nothing is ever forced.
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Subprocess } from "bun";
 import { hasConflictMarks, namesSaid, parseStatus, stashName, type GitFile, type GitStatus, type GitStep } from "../shared/gitStatus";
@@ -15,7 +16,7 @@ import { decode, encode, encodingOf, looksBinary, type Encoding } from "./encodi
 /** Given no keyboard; now and then a text to read. */
 type GitProc = Subprocess<"ignore" | Uint8Array, "pipe", "pipe">;
 type Ran = { code: number; out: Uint8Array; err: string; truncated?: boolean };
-type RunOptions = { stdin?: Uint8Array; timeoutMs?: number; maxStdoutBytes?: number; cwd?: string; guard?: () => void };
+type RunOptions = { stdin?: Uint8Array; timeoutMs?: number; maxStdoutBytes?: number; cwd?: string; /** An index of its own, in place of the repository's. */ index?: string; guard?: () => void };
 
 /** As many paths as one git command is given. */
 const BATCH = 100;
@@ -579,7 +580,7 @@ export class Git {
 			stdin: options?.stdin ?? "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
-			env: gitEnv(),
+			env: options?.index ? { ...gitEnv(), GIT_INDEX_FILE: options.index } : gitEnv(),
 		});
 		this.active.add(proc);
 		void proc.exited.finally(() => {
@@ -844,6 +845,8 @@ export class Git {
 			}
 		}
 		const remotes = status.upstream || status.detached || status.initial ? undefined : (await this.remotes()).length;
+		// With no commit here git does not count: all that the followed branch has is to come.
+		if (status.initial && status.upstream) status.behind = await this.missing("", "@{upstream}");
 		const merging = this.merging();
 		const conflicts = await this.conflictsOf(status.files, whole, top);
 		return {
@@ -1771,6 +1774,8 @@ export class Git {
 		const ran = await this.run(["merge", ...(how && onward ? [how === "commit" ? "--no-ff" : "--ff"] : []), "--no-edit", "-m", words, taken ? ref : clean], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
 		if (ran.code === 0) {
 			const moved = onward && (await this.run(["rev-parse", "HEAD"])).out.toString() === (await this.run(["rev-parse", ref])).out.toString();
+			const met = this.putBackSaid(ran);
+			if (met) return { ok: false, conflict: true, message: `Merged ${clean} into ${here}. ${met}` };
 			return { ok: true, message: moved ? `${here} was moved on to ${clean}: ${commits(waiting)}, and no merge commit.` : `Merged ${clean} into ${here}${waiting ? `: ${commits(waiting)}` : ""}.` };
 		}
 		const said = `${text(ran.out)}\n${ran.err}`.trim();
@@ -1780,7 +1785,7 @@ export class Git {
 		}
 		// A hook or a key to sign with can stop the commit alone: the merge is here by then.
 		if (this.merging()) return { ok: false, staged: true, message: `${clean} is merged and staged, but git did not commit it. Commit it, or give the merge up. git said: ${said}` };
-		return { ok: false, message: inTheWay(`${clean} was not merged.`, said, " first", { prefix: this.prefix }) || `${clean} was not merged. git said: ${said}` };
+		return { ok: false, message: inTheWay(`${clean} was not merged.`, said, " first", { prefix: this.prefix, fresh: !(await this.hasCommit()) }) || `${clean} was not merged. git said: ${said}` };
 	}
 
 	/**
@@ -2069,19 +2074,20 @@ export class Git {
 				const said = `${text(ran.out)}\n${ran.err}`.trim();
 				if (/^CONFLICT /m.test(said)) return { ok: false, message: `${which} is back, and in some files it met other changes: settle those. The stash is kept until you drop it.` };
 				// Its new files git puts back also where a changed one is in the way of the rest.
-				const back = await this.newFilesBack(ref);
+				const { back, missing } = await this.newFilesOf(ref);
 				const barred = inTheWay(back.length ? `Of ${which[0]!.toLowerCase()}${which.slice(1)} only ${namesSaid(back)} ${back.length === 1 ? "is" : "are"} back.` : `${which} was not put back.`, said, " first", { prefix: this.prefix });
 				if (barred) return { ok: false, message: barred };
 				if (/could not restore untracked files/i.test(said)) {
-					// Git puts all the others back and names these in between, among a whole status. One that is as the stash has it came back before.
-					const inTheirPlace = [...said.matchAll(/^(.+) already exists, no checkout$/gm)].map(([, path]) => path!);
-					const there = inTheirPlace.filter((path) => !back.includes(path));
-					if (inTheirPlace.length && !there.length) {
+					// One that is here as the stash has it came back before.
+					if (back.length && !missing.length) {
 						// All of it is back, so a pop takes it off the list, as git would have if it knew.
 						const gone = action === "pop" && (await this.stash("drop", ref, guard, { id })).ok;
 						return { ok: true, message: `${which} is back in the files${gone ? "" : ", and kept in the list too"}.` };
 					}
-					return { ok: false, message: `${which} is back, but not ${there.length ? namesSaid(there) : "all of its new files"}: ${there.length === 1 ? "a file of that name is" : "files of those names are"} here already. The stash is kept, with what it has of ${there.length === 1 ? "it" : "them"}.` };
+					// Git names those in between, among a whole status. A folder in the place of a file, or a file in that of a folder, it does not.
+					const named = new Set([...said.matchAll(/^(.+) already exists, no checkout$/gm)].map(([, path]) => path));
+					const isHere = missing.length > 0 && missing.every((path) => named.has(path));
+					return { ok: false, message: `${which} is back, but not ${missing.length ? namesSaid(missing) : "all of its new files"}: ${isHere ? (missing.length === 1 ? "a file of that name is here already" : "files of those names are here already") : "something else is in the way"}. The stash is kept, with what it has of ${missing.length === 1 ? "it" : "them"}.` };
 				}
 				if (/No stash entries found/i.test(said)) return { ok: false, message: "Nothing is stashed." };
 				return { ok: false, message: said || `git stash ${action} failed.` };
@@ -2111,21 +2117,28 @@ export class Git {
 		return { ok: false, message: `Unsupported stash action: ${String(action)}` };
 	}
 
-	/** The new files of a stash that are here as it has them. */
-	private async newFilesBack(stash: string): Promise<string[]> {
+	/** The new files of a stash: those that are here as it has them, and the others. Git tells that itself, with an index of the stash's own: links, line ends and filters are its business. */
+	private async newFilesOf(stash: string): Promise<{ back: string[]; missing: string[] }> {
 		const top = await this.repository();
-		const held = await this.run(["ls-tree", "-r", "-z", `${stash}^3`]);
-		if (!top || held.code !== 0) return [];
-		// One name that cannot be read, and git reads none of those after it.
-		const isFile = (path: string) => statSync(join(top, ...path.split("/")), { throwIfNoEntry: false })?.isFile();
-		const files = text(held.out).split("\0").flatMap((entry) => {
-			const [, id, path] = /^\d+ blob ([0-9a-f]+)\t([^]+)$/.exec(entry) ?? [];
-			return id && path && !/[\r\n]/.test(path) && isFile(path) ? [{ id, path }] : [];
-		});
-		if (!files.length) return [];
-		const here = await this.run(["hash-object", "--stdin-paths"], { cwd: top, stdin: new TextEncoder().encode(files.map(({ path }) => `${path}\n`).join("")) });
-		const ids = text(here.out).split(/\r?\n/);
-		return files.filter(({ id }, at) => ids[at] === id).map(({ path }) => path);
+		const none = { back: [], missing: [] };
+		if (!top) return none;
+		const beside = mkdtempSync(join(tmpdir(), "ssl-studio-stash-"));
+		const at = { cwd: top, index: join(beside, "index") };
+		try {
+			if ((await this.run(["read-tree", `${stash}^3`], at)).code !== 0) return none;
+			await this.run(["update-index", "-q", "--refresh"], at);
+			const [held, other] = [await this.run(["ls-files", "-z"], at), await this.run(["diff-files", "--name-only", "-z"], at)];
+			if (held.code !== 0 || other.code !== 0) return none;
+			const missing = new Set(text(other.out).split("\0").filter(Boolean));
+			return { back: text(held.out).split("\0").filter((path) => path && !missing.has(path)), missing: [...missing] };
+		} finally {
+			rmSync(beside, { recursive: true, force: true });
+		}
+	}
+
+	/** A rebase that has begun and not ended, by where git keeps it; also one that was left lying. A `git am` that waits looks the same. */
+	private rebasing(): "rebase-merge" | "rebase-apply" | undefined {
+		return (["rebase-merge", "rebase-apply"] as const).find((name) => this.gitDir && existsSync(join(this.gitDir, name)));
 	}
 
 	/** One value of git's configuration; "" when it is not set. */
@@ -2179,9 +2192,14 @@ export class Git {
 		}
 	}
 
-	private failed(step: "fetch" | "pull" | "push", ran: Ran, locked = false): GitRemoteResult {
+	/** Of changes that git put aside before a step and back after it (its autostash): that they met others. "" where they did not. */
+	private putBackSaid(ran: Ran): string {
+		return /^Applying autostash resulted in conflicts/im.test(`${text(ran.out)}\n${ran.err}`) ? "What was not committed here met other changes: settle those. All of it is kept as a stash, too." : "";
+	}
+
+	private failed(step: "fetch" | "pull" | "push", ran: Ran, locked = false, fresh = false): GitRemoteResult {
 		const said = [text(ran.out), ran.err].map((part) => part.trim()).filter(Boolean).join("\n");
-		return { ok: false, message: remoteTrouble(step, ran.err.trim() || said, { locked, prefix: this.prefix }), said: withoutSecrets(said) };
+		return { ok: false, message: remoteTrouble(step, ran.err.trim() || said, { locked, prefix: this.prefix, fresh }), said: withoutSecrets(said) };
 	}
 
 	/** What this machine has of the remotes' branches, and the tags. Null where git does not say. */
@@ -2205,7 +2223,7 @@ export class Git {
 			const before = await this.refsSeen();
 			const ran = await this.aside(remote ? ["fetch", "--end-of-options", remote] : ["fetch"], { guard });
 			if (ran.code !== 0) return this.failed("fetch", ran);
-			const waiting = branch?.merge ? await this.missing("HEAD", "@{upstream}") : 0;
+			const waiting = branch?.merge ? await this.missing((await this.hasCommit()) ? "HEAD" : "", "@{upstream}") : 0;
 			const after = before && (await this.refsSeen());
 			const followed = branch?.merge ? text((await this.run(["rev-parse", "--symbolic-full-name", "@{upstream}"])).out).trim() : "";
 			const came = cameIn(before ?? new Map(), after ?? new Map(), followed);
@@ -2232,18 +2250,21 @@ export class Git {
 			}
 			const named = await this.run(["rev-parse", "--symbolic-full-name", "@{upstream}"]);
 			const upstream = text(named.out).trim();
-			if (named.code !== 0 || !upstream.startsWith("refs/")) return { ok: false, message: `${branch.remote} no longer has the branch ${branch.merge}.` };
+			if (named.code !== 0 || !upstream.startsWith("refs/")) return { ok: false, message: `${branch.remote} has no branch ${branch.merge}, as last fetched.` };
 			const from = upstream.replace(/^refs\/(remotes|heads)\//, "");
 			// Cloned while the other side was empty, the folder has no commit to compare with.
-			const waiting = await this.missing((await this.hasCommit()) ? "HEAD" : "", upstream);
+			const born = await this.hasCommit();
+			const waiting = await this.missing(born ? "HEAD" : "", upstream);
 			if (!waiting) return { ok: true, message: `Nothing to pull: ${from} has nothing new.`, idle: true };
 			if (options.locked) {
 				const own = await this.missing(upstream, "HEAD");
 				if (own) return { ok: false, message: `${from} has ${commits(waiting)} you don't have, and this folder has ${commits(own)} it doesn't have. To bring the two together, unlock the folder first.` };
 			}
+			const [rebase, merge] = [this.rebasing(), this.merging()];
 			const ran = await this.run(["pull", "--no-edit", ...(options.locked ? ["--ff-only"] : options.merge ? ["--no-rebase"] : []), ".", upstream], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
-			if (ran.code === 0) return { ok: true, message: `Pulled ${commits(waiting)} from ${from}.`, said: text(ran.out).trim() };
-			const said = `${text(ran.out)}\n${ran.err}`.trim();
+			const said = withoutSecrets(`${text(ran.out)}\n${ran.err}`.trim());
+			const met = this.putBackSaid(ran);
+			if (ran.code === 0) return met ? { ok: false, stop: "conflict", message: `Pulled ${commits(waiting)} from ${from}. ${met}`, said } : { ok: true, message: `Pulled ${commits(waiting)} from ${from}.`, said: text(ran.out).trim() };
 			if (/^CONFLICT /m.test(said)) {
 				const next = /rebase --continue/.test(said) ? "stage them, then run git rebase --continue in the terminal" : "stage them and commit";
 				return { ok: false, stop: "conflict", message: `Pulled ${commits(waiting)} from ${from}, and some files are in conflict. Settle them, ${next}.`, said };
@@ -2252,12 +2273,19 @@ export class Git {
 				const here = await this.missing(upstream, "HEAD");
 				return { ok: false, stop: "diverged", message: `${from} has ${commits(waiting)} you don't have, and you have ${commits(here)} it doesn't have.`, said };
 			}
-			// Told to rebase, git may stop with some of the commits on their new place: to pull again is no way on.
-			if (this.gitDir && ["rebase-merge", "rebase-apply"].some((name) => existsSync(join(this.gitDir!, name)))) {
-				const next = "run git rebase --continue in the terminal, or git rebase --abort to go back";
-				return { ok: false, message: inTheWay("The pull stopped halfway.", said, `, then ${next}`, { prefix: this.prefix }) || `The pull stopped halfway. To go on, ${next}. Git said: ${withoutSecrets(said)}`, said };
+			// Told to rebase, git may stop with some of the commits on their new place: to pull again is no way on. Not so for a
+			// rebase that was there before, which going back would end together with what is not committed here.
+			const halfway = rebase ? undefined : this.rebasing();
+			if (halfway) {
+				const lead = "The pull stopped halfway.";
+				const on = "run git rebase --continue in the terminal, or git rebase --abort to go back";
+				// The older way of it takes no such step again: it asks for a change to be added.
+				const barred = halfway === "rebase-merge" ? inTheWay(lead, said, `, then ${on}`, { prefix: this.prefix }) : inTheWay(`${lead} Run git rebase --abort in the terminal to go back.`, said, ", then pull again", { prefix: this.prefix });
+				return { ok: false, message: barred || `${lead} To go on, ${on}. Git said: ${said}`, said };
 			}
-			return this.failed("pull", ran, options.locked);
+			// A hook or a key to sign with can stop the commit alone: the merge is here by then.
+			if (!merge && this.merging()) return { ok: false, message: `What ${from} has is merged and staged, but git did not commit it. Commit it, or give the merge up. Git said: ${said}`, said };
+			return this.failed("pull", ran, options.locked, !born);
 		});
 	}
 

@@ -261,8 +261,9 @@ export function existsBy(sizes: (paths: string[]) => Promise<Record<string, numb
 export const fileExists = (path: string): Promise<boolean> => existsBy(backend.sizes, backend.read, path);
 
 /**
- * Says that the person has made a new file or folder here, by its path. Of files that come from git or another program
- * nothing is said. It is told by the calls that make one, whatever in the app asked for it.
+ * Says that the person has made a new file or folder here, by its path (from the project's folder, where it is not whole).
+ * Of files that come from git or another program nothing is said. It is told by the calls that make one, whatever in the
+ * app asked for it.
  */
 export const fileMade = (() => {
 	const listeners = new Set<(path: string) => void>();
@@ -271,12 +272,14 @@ export const fileMade = (() => {
 		listen: (l: (path: string) => void) => (listeners.add(l), () => void listeners.delete(l)),
 	};
 })();
-/** What a call has made, "" for nothing: a write makes the file when none was there, and an import says where it put its own. */
-const MAKES: Partial<Record<keyof BackendApi, (path: unknown, answer: any) => string>> = {
-	create: (path) => String(path),
-	write: (path, answer) => (answer?.made ? String(path) : ""),
-	importDocFile: (_, answer) => (answer?.conflict ? "" : (answer?.path ?? "")),
-	importDocxBytes: (_, answer) => (answer?.conflict ? "" : (answer?.path ?? "")),
+/** What a call has made: a write makes the file when none was there, and an import and the set-up of a project say what they put here. */
+const imported = (_: unknown, answer: any): string[] => (answer?.path && !answer.conflict ? [answer.path] : []);
+const MAKES: Partial<Record<keyof BackendApi, (path: unknown, answer: any) => string[]>> = {
+	create: (path) => [String(path)],
+	write: (path, answer) => (answer?.made ? [String(path)] : []),
+	importDocFile: imported,
+	importDocxBytes: imported,
+	setupProject: (_, answer) => answer ?? [],
 };
 
 /** `backend.read(path)` and so on: every BackendApi method, called remotely. */
@@ -291,8 +294,7 @@ export const backend = new Proxy({} as BackendApi, {
 			const makes = MAKES[method as keyof BackendApi];
 			if (!makes) return asked;
 			return asked.then((answer) => {
-				const path = makes(args[0], answer);
-				if (path) fileMade.fire(path);
+				makes(args[0], answer).forEach(fileMade.fire);
 				return answer;
 			});
 		};
