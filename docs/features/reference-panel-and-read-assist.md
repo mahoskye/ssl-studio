@@ -144,6 +144,7 @@ Append-only chronological log of changes from the initial brownfield specificati
 | `2026-12-14` | Cycle 3 P2 ratchet | `P2-1`–`P2-4` | LspClient send redact, nested/mutated `tokenAt`, `NameToken` guards, DOM `href` filter. |
 | `2026-12-14` | Cycle 3 P3 ratchet | `P3-1`–`P3-2` | Block mixed `/\` & `\/` protocol-relative `href`s; safe null-proto error coercion in LSP. |
 | `2026-12-27` | Names stand first | By section alone | What goes by the name that is typed, as `.AND.`, stood below 147 others (`REQ-03`). |
+| `2026-12-28` | Clear filter | Keyboard on nothing | The lookup box has the keyboard, with its text selected (`REQ-04`). |
 
 ---
 

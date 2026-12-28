@@ -211,6 +211,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-27` | Open editors, narrow | Folder over name | The folder gives way before a letter of the file’s name does. |
 | `2026-12-27` | Saving on Windows | Told as a change | The file that Windows makes while another is replaced is not told of. |
 | `2026-12-27` | Category renamed | Whole names only | Also says where a text ends behind the old name, `"Meters."`, and shows those places. |
+| `2026-12-28` | Double click | Shut the tree | The second click is for the file of the first, though the tree went down meanwhile (`REQ-02`). |
 
 ---
 

@@ -255,6 +255,12 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-28` | Vendor's category | Told as ours, gone | `Rain.Hours` beside an own `Rain` is not ours once a call shows it is a category (`REQ-18`). |
 | `2026-12-28` | Exported title | Marks of Markdown | Words only, and a link in the page that leads to the title still does (`REQ-20`). |
 | `2026-12-28` | Name still written | Told as not here | A name that ends in a dot is on its way, and is not told (`REQ-18`). |
+| `2026-12-28` | Formulas exported | In pieces, one row | The page has them as MathML, a matrix and `\,` as well, and the browser draws it (`REQ-20`). |
+| `2026-12-28` | Aligned columns | All on the left | A side given to a column holds in the page, in rich copies and in Word, heads too (`REQ-20`). |
+| `2026-12-28` | Links copied | To this computer | A rich copy has only whole addresses as links; any other link is its words (`REQ-20`). |
+| `2026-12-28` | Pictures from Word | In the first folder | They go to the attachments of the folder that the document goes to (`REQ-22`). |
+| `2026-12-28` | Code back from Word | Table of one cell | It and callouts come back as such; a picture or remark put in stands behind it (`REQ-22`). |
+| `2026-12-28` | Question of a move | Named the first file | It names the file that a link leads to, and says that it has moved (`REQ-17`). |
 
 ## 6. Verification & Traceability
 
