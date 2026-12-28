@@ -692,3 +692,12 @@ mahoskye/starlims-lsp#410, L27 as #411.
   nothing is reported.
 - **Wanted:** that it is read as SQL there too, or, if STARLIMS does not take such a file, one
   finding that says what the header lacks.
+
+### L33: a class or a data source is found by its last name alone (found on 2026-12-28, not filed yet)
+
+- **Now:** with `Rain/Gauge.ssl` and `Snow/Gauge.ssl` in a project, `ssl/callGraph` gives for
+  `CreateUdObject("Snow.Gauge")` an edge to each of the two, both resolved and with the same
+  `target`. `oGauge:Read()` then goes to the `Read` of both. A data source called by `RunDS` is
+  the same. So a flow chart cannot tell that its code reads the wrong gauge.
+- **Wanted:** one edge, to the file of the category that is written. Where that one does not
+  exist, `resolved: false`, as asked for in L29.

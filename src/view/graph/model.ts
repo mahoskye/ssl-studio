@@ -11,8 +11,11 @@ export type ScriptIn = { path: string; bytes: number; procedures: ProcIn[]; /** 
 
 export type GraphNodeKind = "procedure" | "datasource" | "unresolved";
 export type GraphNode = { id: string; name: string; path: string; region?: string; line: number; kind?: GraphNodeKind };
-/** `as` is what stands in the call, "Orders.Desk.Open": the server also finds a procedure by its name alone, in a script of another name. */
-export type CallSite = { path: string; line: number; as?: string };
+/**
+ * `as` is what stands in the call, "Orders.Desk.Open": the server also finds a procedure by its name alone, in a script of
+ * another name. `kind` is there where this one is made another way than the edge says: a script may include and run the same.
+ */
+export type CallSite = { path: string; line: number; as?: string; kind?: string };
 export type GraphEdge = { from: string; to: string; crossScript: boolean; sites: CallSite[]; kind?: string; resolved?: boolean };
 export type Graph = { scripts: ScriptIn[]; nodes: GraphNode[]; edges: GraphEdge[]; topLevel: string[] };
 
@@ -255,7 +258,7 @@ export function fromCallGraph(input: CallGraphIn, toPath: (uri: string) => strin
 		// A call and a class relation between the same two are two edges: they say different things.
 		const key = `${from}→${to}→${relationOf(e.kind)}`;
 		const edge = edges.get(key) ?? { from, to, crossScript: scriptOf(from) !== scriptOf(to), sites: [], kind: e.kind, resolved: e.resolved };
-		if (e.location) edge.sites.push({ path: toPath(e.location.uri), line: e.location.range.start.line, ...(e.target ? { as: e.target } : {}) });
+		if (e.location) edge.sites.push({ path: toPath(e.location.uri), line: e.location.range.start.line, ...(e.target ? { as: e.target } : {}), ...(e.kind !== edge.kind ? { kind: e.kind } : {}) });
 		edges.set(key, edge);
 	}
 	// A target that is not in the project stands there for the calls to it: with the last of them left out it goes too.

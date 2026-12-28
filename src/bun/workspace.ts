@@ -895,7 +895,7 @@ export class WorkspaceFiles {
 			throw new Error(`${relative(this.root, full)}: ${e?.message ?? e}`);
 		}
 		await this.atomicWriteFile(full, bytes, prevMode, check);
-		return { mtime: statSync(full).mtimeMs, encoding };
+		return { mtime: statSync(full).mtimeMs, encoding, ...(bytesNow ? {} : { made: true as const }) };
 	}
 
 	async create(path: string, kind: "file" | "dir", check?: () => void) {

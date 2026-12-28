@@ -861,7 +861,7 @@ export function csvDuplicateKeys(table: Table, colIdx = 0, lastCol = colIdx): { 
 	for (let r = 0; r < table.rows.length; r++) {
 		const parts = Array.from({ length: lastCol - colIdx + 1 }, (_, at) => (table.rows[r]?.[colIdx + at]?.text ?? "").trim());
 		if (!parts[0]) continue;
-		const raw = parts.join(", ");
+		const raw = parts.filter(Boolean).join(", ");
 		const k = parts.join("\0").toLowerCase();
 		const entry = byKey.get(k);
 		if (entry) entry.rows.push(r);
@@ -872,64 +872,52 @@ export function csvDuplicateKeys(table: Table, colIdx = 0, lastCol = colIdx): { 
 		.map((v) => ({ key: v.display, rows: v.rows }));
 }
 
-/**
- * True where the first two columns name a row together, as a section and a setting do: several names of the first column
- * come more than once, each time in rows that stand together, and with the second column most of those are different.
- * One name that is there twice is a slip, and so is one that comes again further down, and a few among many that come once.
- */
-export function csvKeyIsPair(table: Table): boolean {
-	const repeated = csvDuplicateKeys(table, 0);
-	if (table.header.length < 2 || repeated.length < 2 || repeated.some(({ rows }) => rows.at(-1)! - rows[0]! !== rows.length - 1)) return false;
-	const count = (entries: readonly { rows: number[] }[]) => entries.reduce((sum, { rows }) => sum + rows.length, 0);
-	if (count(repeated) * 2 < table.rows.length) return false;
-	return count(csvDuplicateKeys(table, 0, 1)) * 2 < count(repeated);
-}
+/** What a column is called, in words: "SiteCode" and "site_code (if any)" are "Site Code" and "site code". */
+const spoken = (table: Table, col: number) => (table.header[col]?.text ?? "").replace(/\([^)]*\)/g, " ").replace(/(\p{Ll})(?=\p{Lu})/gu, "$1 ").replace(/[^\p{L}]+/gu, " ").trim();
 
 /** The first column says that it names a row by itself. */
-const namesByItself = (table: Table) => /(?:^|[ _.-])(?:id|key|code|nr|no|number)\.?$/i.test((table.header[0]?.text ?? "").trim());
-
-/** What a column is called that says for whom, or where, its row holds: "Site", "LabCode", "Valid for". */
-const HOLDS_FOR = /^(?:.* )?(?:scope|areas?|regions?|districts?|divisions?|zones?|sites?|stations?|facilit(?:y|ies)|buildings?|locations?|places?|plants?|compan(?:y|ies)|branch|office|department|laborator(?:y|ies)|labs?|teams?|roles?|users?|clients?|customers?|tenants?|projects?|environment|env|platforms?|hosts?|servers?|instruments?|devices?|wellfields?|aquifers?|catchments?|basins?|countr(?:y|ies)|languages?|locale)(?: (?:code|id|name|key|nr|no))?$|^(?:(?:valid|applies|holds|only) )?for$|^(?:valid|applies|holds|only) (?:in|to|at)$/i;
-/** Words for what is told of a row, alone or beside one of those: "Changed by user", "Reason for change", "Location of file". */
-const TOLD_OF_IT = /\b(?:by|of|after|before|since|last|first|next|previous|old|new|see|used|waiting|asked|added|changed?|created|corrected|checked|replaced|replaces|superseded|successor|state|status|reason|remarks?|notes?|comments?|description|text|title|values?|default|units?|type|kind|dates?|day|time|version|tickets?|refs?|references?|source)\b/i;
-
-/**
- * True where a row is named by the first two columns and a third that says where it holds: a setting for one area beside
- * the general one. A value, a remark or the number of what came after may stand beside one row of two as well, and taken
- * for a name it hides the two that are looked for. So what the column is called tells first, and where that says neither,
- * what stands in it: single words, several of them, and mostly beside a row that has none.
- */
-function csvKeyIsTriple(table: Table): boolean {
-	const pairs = csvDuplicateKeys(table, 0, 1);
-	const count = (entries: readonly { rows: number[] }[]) => entries.reduce((sum, { rows }) => sum + rows.length, 0);
-	if (table.header.length < 4 || !pairs.length || namesByItself(table)) return false;
-	const called = (table.header[2]?.text ?? "").replace(/\([^)]*\)/g, " ").replace(/(\p{Ll})(?=\p{Lu})/gu, "$1 ").replace(/[^\p{L}]+/gu, " ").trim();
-	const third = (row: number) => (table.rows[row]?.[2]?.text ?? "").trim();
-	const says = !TOLD_OF_IT.test(called) && HOLDS_FOR.test(called);
-	// Five settings, one of them once for all and once for a district: too few to tell a section by how often it comes, but
-	// the column says what it is, and the two rows stand there as the general one and the special one.
-	if (says && pairs.some(({ rows }) => rows.some((row) => !third(row)) && rows.some(third))) return true;
-	if (count(csvDuplicateKeys(table, 0)) * 2 < table.rows.length) return false;
-	if (TOLD_OF_IT.test(called) || says) return says;
-	const special = table.rows.flatMap((_, row) => (third(row) ? [third(row)] : []));
-	const beside = pairs.filter(({ rows }) => rows.some((row) => !third(row))).flatMap(({ rows }) => rows.map(third).filter(Boolean));
-	return !special.some((said) => /\s/.test(said)) && beside.length * 2 >= special.length && new Set(beside).size > 1;
-}
+const NAMES_ITSELF = /(?:^| )(?:id|key|code|nr|no|number)$/i;
+/** A list with such a column is one of settings, or of what was read: what stands before it names what is set, or what was read. */
+const IS_SET = /^(?:.* )?value$|^set to$/i;
+/** Words for what is told of a row, alone or beside others: "Changed by user", "Reason for change", "Location of file". */
+const TOLD_OF_IT = /\b(?:by|of|after|before|since|last|first|next|previous|old|new|see|used|waiting|asked|added|changed?|created|corrected|checked|replaced|replaces|superseded|successor|state|status|reason|remarks?|notes?|comments?|description|meaning|owner|text|title|values?|default|units?|type|kind|dates?|day|time|version|tickets?|refs?|references?|source)\b/i;
 
 /**
- * How many of the first columns name a row: one, two or three together, or none. A few names that stand over many rows each are
- * what the rows belong to, as the list of a price is: all 1052 rows of a price list were said to be duplicates. Nor is
- * it a name that many rows go without: in "Sent, Read, Result" one side is empty where only the other has something. A few
- * without one are what the check is for, and any number where the column is called an ID.
+ * How many of the first columns name a row: one, two or three together, or none. It is the fewest with which a name comes
+ * again only so often as slips do: a gauge that is there twice is a slip, and a gauge with a row for each day it was read
+ * is not. Slips grow slower than a list does, so they are one of five rows, three of twenty and ten of two hundred. Where
+ * even three columns leave more than that, nothing is said: rows called double that are none are worse than a double unsaid.
+ *
+ * A short list of settings has too few rows to count, so its column for the value says what the name is. What was read has
+ * such a column as well, and there the name comes again with each day or depth: far more often than settings have slips.
  */
 export function csvKeyColumns(table: Table): 0 | 1 | 2 | 3 {
-	if (csvKeyIsTriple(table)) return 3;
-	if (csvKeyIsPair(table)) return 2;
 	const filled = table.rows.filter((row) => row.some((cell) => cell.text.trim()));
-	const names = filled.map((row) => (row[0]?.text ?? "").trim().toLowerCase()).filter(Boolean);
-	const without = filled.length - names.length;
-	if (without > 2 && without * 5 > filled.length && !namesByItself(table)) return 0;
-	return new Set(names).size * 4 <= names.length ? 0 : 1;
+	const named = filled.filter((row) => row[0]?.text.trim()).length;
+	const without = filled.length - named;
+	// In "Sent, Read, Result" one side is empty where only the other has something, and that is no name. A few rows without
+	// one are what the check is for, and any number where the column is called an ID.
+	if (without > 2 && without * 5 > filled.length && !NAMES_ITSELF.test(spoken(table, 0))) return 0;
+	const told = (col: number) => TOLD_OF_IT.test(spoken(table, col));
+	/** The rows whose name in the first `n` columns stands further up already. */
+	const again = (n: number) => csvDuplicateKeys(table, 0, n - 1).reduce((sum, { rows }) => sum + rows.length - 1, 0);
+	const few = (rows: number) => rows ** 2 * 2 <= named;
+	const value = table.header.findIndex((_, col) => col > 1 && IS_SET.test(spoken(table, col)));
+	const isSet = value > 0 && !told(1) && !NAMES_ITSELF.test(spoken(table, 0));
+	// In a shorter list a section of two settings looks like a slip, so the column for the value is asked first.
+	if (named >= 20 && few(again(1))) return 1;
+	// Rows that are the same in every column are doubles whatever names them, as where a list was pasted a second time.
+	const same = again(table.header.length);
+	if (isSet) {
+		const n = value > 2 && !told(2) ? 3 : 2;
+		const names = named - again(n);
+		if ((again(n) - same) ** 2 < names * 2) return n;
+	}
+	if (few(again(1) - same)) return 1;
+	if (few(again(2) - same)) return 2;
+	// A number in the third column is what was read or paid, and comes again by chance.
+	const isNumber = table.rows.some((row) => /^[-+]?\d+(?:[.,]\d+)?$/.test((row[2]?.text ?? "").trim()));
+	return !told(2) && !isNumber && few(again(3) - same) ? 3 : 0;
 }
 
 /**

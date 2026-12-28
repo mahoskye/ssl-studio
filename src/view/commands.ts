@@ -2998,7 +2998,8 @@ async function resolveGitCommandRepo(
 
 /**
  * Confirms what to do with open dirty files in the target repository before switching branches or mutating stash (Q1, ADR 0009).
- * Returns false if the user cancels, if the workspace switches mid-dialog, or if saving a dirty file fails.
+ * Returns false if the user cancels, if the workspace switches mid-dialog, or if saving a dirty file fails. What is
+ * in a locked folder cannot be saved, so that is not offered: it stays in the editor as it is typed.
  */
 async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot?: string, expectedWsId?: string, only?: readonly string[]): Promise<boolean> {
 	const { gitWorkspaceIdentity, repoRootsFor } = await import("./git");
@@ -3014,13 +3015,14 @@ async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot
 	const extra = dirtyPaths.length > 4 ? ` and ${dirtyPaths.length - 4} more` : "";
 	const SAVE_AND_GO = "Save all & continue";
 	const CONTINUE = "Continue without saving";
+	const free = dirtyPaths.filter((p) => !isPathReadOnly(p));
 	const answer = await choose(
-		`${dirtyPaths.length === 1 ? `${shown} has` : `${shown}${extra} have`} unsaved changes before ${actionDescription}. Save first?`,
-		[SAVE_AND_GO, CONTINUE],
+		`${dirtyPaths.length === 1 ? `${shown} has` : `${shown}${extra} have`} unsaved changes before ${actionDescription}. ${free.length ? "Save first?" : "They cannot be saved in a read-only folder, and stay in the editor."}`,
+		free.length ? [SAVE_AND_GO, CONTINUE] : [CONTINUE],
 	);
 	if (isStale()) return false;
 	if (answer === SAVE_AND_GO) {
-		for (const dp of dirtyPaths) {
+		for (const dp of free) {
 			if (isStale()) return false;
 			if (!(await save(dp))) return false;
 			if (isStale()) return false;
@@ -3126,10 +3128,10 @@ async function gitCommandAt(label: string, explicitRepoRoot?: string, concern?: 
 }
 
 /** With several repositories open it is said of which: "Nothing to pull" for one was read as said of another. */
-async function saidOf(target: { name?: string }): Promise<(message: string) => string> {
-	const { gitRepos } = await import("./git");
-	const several = (gitRepos() ?? []).length > 1;
-	return (message) => (several && target.name ? `${target.name}: ${message}` : message);
+async function saidOf({ root }: { root?: string }): Promise<(message: string) => string> {
+	const { gitRepos, repoAt } = await import("./git");
+	const name = (gitRepos() ?? []).length > 1 ? repoAt(root)?.name : undefined;
+	return (message) => (name ? `${name}: ${message}` : message);
 }
 
 /**
@@ -3156,10 +3158,11 @@ export async function gitCreateTagForRepo(explicitRepoRoot?: string, at?: GitPla
 	if (message === null || git.isStale()) return;
 	const res = await backend.gitCreateTag(tag, at?.ref, git.root, message.trim()).catch(gitFailed);
 	if (git.isStale()) return;
-	if (!res.ok) return notify(res.message, "error");
+	const of = await saidOf(git);
+	if (!res.ok) return notify(of(res.message), "error");
 	const remotes = await backend.gitRemotes(git.root).catch(() => []);
 	if (git.isStale()) return;
-	notify(res.message, "info", remotes.length ? { label: "Push tag", run: () => void gitPushTagForRepo(git.root, tag) } : undefined);
+	notify(of(res.message), "info", remotes.length ? { label: "Push tag", run: () => void gitPushTagForRepo(git.root, tag) } : undefined);
 	await (await import("./git")).refreshGit();
 }
 
@@ -3178,7 +3181,7 @@ export async function gitDeleteTagForRepo(explicitRepoRoot?: string) {
 	if ((await choose(`Delete the tag ${tag}? Its commit stays. A remote that has the tag keeps it.`, [DELETE], { danger: DELETE })) !== DELETE || git.isStale()) return;
 	const res = await backend.gitDeleteTag(tag, git.root).catch(gitFailed);
 	if (git.isStale()) return;
-	notify(res.message, res.ok ? "info" : "error");
+	notify((await saidOf(git))(res.message), res.ok ? "info" : "error");
 	if (res.ok) await (await import("./git")).refreshGit();
 }
 
@@ -3192,7 +3195,7 @@ export async function gitPushTagForRepo(explicitRepoRoot?: string, named?: strin
 	for (;;) {
 		const res: GitRemoteResult = await backend.gitPushTag(tag, remote, git.root).catch(gitFailed);
 		if (git.isStale()) return;
-		if (res.stop !== "choose" || remote) return notify(res.message, res.ok ? "info" : "error");
+		if (res.stop !== "choose" || remote) return notify((await saidOf(git))(res.message), res.ok ? "info" : "error");
 		const to = await quickPick<string>({ title: `Push the tag ${tag} to`, placeholder: "Choose a remote…", items: (res.remotes ?? []).map((name) => ({ label: name, value: name, icon: "repo" as const })) });
 		if (!to || git.isStale()) return;
 		remote = to;
@@ -3229,7 +3232,7 @@ export async function gitCherryPickForRepo(explicitRepoRoot?: string) {
 	if (git.isStale()) return;
 	if (res.ok || res.conflict || res.staged) await afterGitChanged(git.root, git.isStale);
 	if (git.isStale()) return;
-	notify(res.message, res.ok || res.conflict ? "info" : "error");
+	notify((await saidOf(git))(res.message), res.ok || res.conflict ? "info" : "error");
 	if (res.conflict) {
 		showWorkspacePanel("git");
 		await (await import("./git")).openFirstConflict(git.root);
@@ -3258,7 +3261,7 @@ export async function gitRevertForRepo(explicitRepoRoot?: string, commit?: strin
 	if (git.isStale()) return;
 	if (res.ok || res.conflict) await afterGitChanged(git.root, git.isStale);
 	if (git.isStale()) return;
-	notify(res.message, res.ok || res.conflict ? "info" : "error");
+	notify((await saidOf(git))(res.message), res.ok || res.conflict ? "info" : "error");
 	if (res.ok || res.conflict) showWorkspacePanel("git");
 	if (res.conflict) await (await import("./git")).openFirstConflict(git.root);
 }
@@ -3325,7 +3328,7 @@ export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: Git
 	const res = await backend.gitCreateBranch(asRefName(typed), target.root, from?.ref).catch(gitFailed);
 	if (isStale()) return false;
 	if (res.ok) await afterGitChanged(target.root, isStale);
-	mentionDone(res.ok, res.message);
+	mentionDone(res.ok, (await saidOf(target))(res.message));
 	return res.ok;
 }
 
@@ -3364,7 +3367,7 @@ export async function gitMergeBranchForRepo(explicitRepoRoot?: string) {
 	}
 	if (res.ok || res.conflict || res.staged) await afterGitChanged(target.root, isStale);
 	if (isStale()) return;
-	notify(res.message, res.ok || res.conflict ? "info" : "error");
+	notify((await saidOf(target))(res.message), res.ok || res.conflict ? "info" : "error");
 	if (res.staged) showWorkspacePanel("git");
 	if (res.conflict) {
 		showWorkspacePanel("git");
@@ -3456,7 +3459,7 @@ export async function gitAbortMergeForRepo(explicitRepoRoot?: string) {
 	const res = await backend.gitMergeAbort(target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 	if (isStale()) return;
 	if (res.ok) await afterGitChanged(target.root, isStale);
-	notify(res.message, res.ok ? "info" : "error");
+	notify((await saidOf(target))(res.message), res.ok ? "info" : "error");
 }
 
 async function stagePartCommand(unstage: boolean) {
@@ -3518,7 +3521,7 @@ export async function gitStashFiles(paths: string[], repoRoot?: string) {
 	const res = await backend.gitStash("push", stashMessage(msg), repoRoot, { paths, untracked: true }).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 	if (isStale()) return;
 	if (res.ok) await afterGitChanged(repoRoot, isStale);
-	mentionDone(res.ok, res.message);
+	mentionDone(res.ok, (await saidOf({ root: repoRoot }))(res.message));
 }
 
 /** What a stash is called, when something was said: a ticket's key that was left standing as it was put there is that alone. */
@@ -3716,7 +3719,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 		if (isStale()) return;
 		bumpTreeWithoutDoubleGitPoll();
 		await refreshGit();
-		mentionDone(res.ok, res.message || (res.ok ? "Stashed working changes." : "Could not stash changes."));
+		mentionDone(res.ok, (await saidOf(target))(res.message || (res.ok ? "Stashed working changes." : "Could not stash changes.")));
 		return;
 	}
 	if (action === "pop") return gitStashStep("pop", entries[0]!, target.root);
@@ -3802,8 +3805,9 @@ async function gitStashStep(step: "apply" | "pop" | "drop", { ref, message, id }
 		if (answer !== DROP || isStale()) return;
 		const res = await change("drop", ref);
 		if (isStale()) return;
-		const undo = { label: "Undo", run: () => void change("store", message).then((back) => (notify(back.message, back.ok ? "info" : "error"), refreshGit())) };
-		notify(res.message, res.ok ? "info" : "error", res.ok ? undo : undefined);
+		const of = await saidOf({ root: repoRoot });
+		const undo = { label: "Undo", run: () => void change("store", message).then((back) => (notify(of(back.message), back.ok ? "info" : "error"), refreshGit())) };
+		notify(of(res.message), res.ok ? "info" : "error", res.ok ? undo : undefined);
 		return refreshGit();
 	}
 	const READ_ONLY = "Cannot modify the Git stash in a read-only workspace folder.";
@@ -3815,7 +3819,7 @@ async function gitStashStep(step: "apply" | "pop" | "drop", { ref, message, id }
 	const res = await change(step, ref);
 	if (isStale()) return;
 	await afterGitChanged(repoRoot, isStale);
-	mentionDone(res.ok, res.message || (res.ok ? `${step === "apply" ? "Applied" : "Popped"} ${ref}.` : `Could not ${step} ${ref}.`));
+	mentionDone(res.ok, (await saidOf({ root: repoRoot }))(res.message || (res.ok ? `${step === "apply" ? "Applied" : "Popped"} ${ref}.` : `Could not ${step} ${ref}.`)));
 }
 
 /** Brings back what was put aside last. Of several repositories only those that have a stash are asked about. */

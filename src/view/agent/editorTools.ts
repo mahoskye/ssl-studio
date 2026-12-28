@@ -713,7 +713,8 @@ export async function agentDoneWith(files: readonly string[]): Promise<boolean> 
 /** The file as it is gets its version in local history. */
 const versionKept = (path: string) => void backend.historyKeep(path, undefined, "save").then(() => historyChanged.fire(path), () => {});
 
-const letGo = (path: string) => {
+/** The change is not in the list any more, whatever became of it. */
+export const letGo = (path: string) => {
 	// There is nothing left to compare.
 	if (currentReviewSync()?.title === comparison(path)) closeReview();
 	lastWritten.delete(path);

@@ -3949,23 +3949,26 @@ describe("tags, single commits and the graph", () => {
 				resetViewTestState();
 				const offered: string[][] = [];
 				quickPickHandler = async (opts) => (offered.push(opts.items.map((item: any) => item.label)), null);
-				const run = async (command: string) => {
+				/** Runs it, and waits until it asks for a repository, or for something of git, as it is expected to. */
+				const run = async (command: string, comes: unknown[]) => {
 					setState((s) => void (s.workspace = { id: "ws-old", root: "/tags", name: "two", folders: repos.map((r, i) => ({ path: r.root, name: r.name, primary: !i })) } as any));
 					flush();
 					await refreshGit();
+					const many = comes.length;
 					runCommand(command);
-					for (let tries = 0; tries < 40; tries++) await Bun.sleep(1), flush();
+					for (const until = Date.now() + 5000; comes.length === many && Date.now() < until; ) await Bun.sleep(1), flush();
+					await rest(0);
 				};
-				await run("git-push");
+				await run("git-push", offered);
 				expect(offered).toEqual([["tags", "lib"]]);
 				expect(calls).toHaveLength(0);
 				// With one left there is nothing to ask.
 				repos = [repo("tags"), repo("old", true)];
-				await run("git-push");
+				await run("git-push", calls);
 				expect(offered).toHaveLength(1);
 				expect(calls.map((c) => c.includes("/tags"))).toEqual([true]);
 				// What others have made can be asked for there too (ADR 0117).
-				await run("git-fetch");
+				await run("git-fetch", offered);
 				expect(offered.slice(1)).toEqual([["tags", "old"]]);
 			},
 		);
@@ -4162,8 +4165,15 @@ describe("tags, single commits and the graph", () => {
 					answer = "Stage and commit";
 					expect(await run("git-commit")).toEqual([["stage", "Desk.ssl", "Number.ssl"], ["commit", "Merge labels"]]);
 					expect(asked.at(-1)).not.toContain("out:");
+					// A folder with a repository of its own is not staged from here: there is nothing to say about it.
+					const library = { path: "/tags/library", staged: null, unstaged: "modified", repository: true };
+					files = [...merged(), library];
+					await refreshGit();
+					write("Merge labels");
+					expect(await run("git-commit")).toEqual([["stage", "Desk.ssl", "Number.ssl"], ["commit", "Merge labels"]]);
+					expect(asked.at(-1)).not.toContain("out:");
 					// What else is changed is not in it, and that is said with its name.
-					files = [...merged(), { path: "/tags/Notes.ssl", staged: null, unstaged: "modified" }, { path: "/tags/More.ssl", staged: null, unstaged: "untracked" }];
+					files = [...merged(), { path: "/tags/Notes.ssl", staged: null, unstaged: "modified" }, library, { path: "/tags/More.ssl", staged: null, unstaged: "untracked" }];
 					await refreshGit();
 					write("Merge labels");
 					expect(await run("git-commit")).toEqual([["stage", "Desk.ssl", "Number.ssl"], ["commit", "Merge labels"]]);

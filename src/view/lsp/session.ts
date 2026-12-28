@@ -227,6 +227,12 @@ export function publishFindings(model: monaco.editor.ITextModel, owner: string, 
 	}
 }
 
+/** Where a call goes, from the graph's id of it: `file:///ws/src/Snow/Gauge.ssl#read`, or a file alone. */
+const callPlace = (id: string, names: ReadonlyMap<string, string>): { script: string; procedure?: string } => {
+	const [file, procedure] = id.split("#");
+	return { script: monaco.Uri.parse(file!).fsPath, ...(procedure ? { procedure: names.get(id) ?? procedure } : {}) };
+};
+
 /** A rename that was made: the documents it changed, the one it was asked in among them, each with the version of its text before. */
 export type Renamed = {
 	files: readonly { model: monaco.editor.ITextModel; was: number }[];
@@ -737,8 +743,11 @@ export class LspSession {
 		return answered ? [...(diagnosticsByOwner.get(uri)?.get(LSP_MARKER_OWNER) ?? [])] : null;
 	}
 
-	/** Calls in text not in any editor, named by the procedure that makes them. The server reads an open document from its buffer. */
-	async scratchCalls(text: string): Promise<{ from: string; target: string; resolved: boolean; line?: number }[]> {
+	/**
+	 * Calls in text not in any editor, named by the procedure that makes them. The server reads an open document from its buffer.
+	 * `file` is the script that the text is meant for: with it each call says where it goes, as `scriptCalls` will say of that script.
+	 */
+	async scratchCalls(text: string, file?: string): Promise<{ from: string; target: string; resolved: boolean; line?: number; to?: { script: string; procedure?: string } }[]> {
 		await this.ready();
 		if (!this.supports("ssl/callGraph")) return [];
 		const myEpoch = this.epoch;
@@ -754,7 +763,14 @@ export class LspSession {
 				const parsed = monaco.Uri.parse(other);
 				return parsed.toString() === uri || parsed.fsPath === fsPath;
 			};
-			return (graph?.edges ?? []).filter((e: any) => matchesUri(e.location?.uri)).map((e: any) => ({ from: names.get(e.from) ?? e.from, target: e.target, resolved: Boolean(e.resolved), line: e.location.range.start.line + 1 }));
+			/** What goes to the text itself goes to the script that it is meant for. */
+			const placeOf = (id: string) => {
+				const place = callPlace(id, names);
+				return place.script === fsPath ? { ...place, script: file! } : place;
+			};
+			return (graph?.edges ?? [])
+				.filter((e: any) => matchesUri(e.location?.uri))
+				.map((e: any) => ({ from: names.get(e.from) ?? e.from, target: e.target, resolved: Boolean(e.resolved), line: e.location.range.start.line + 1, ...(file && e.resolved && e.to ? { to: placeOf(e.to) } : {}) }));
 		} finally {
 			if (this.epoch === myEpoch && this.readyFlag) this.client.notify("textDocument/didClose", { textDocument: { uri } });
 		}
@@ -779,10 +795,17 @@ export class LspSession {
 		}
 	}
 
-	/** Where the statement stands that makes a script a class and names it. Null for any other script. */
+	/** Where the statement stands that makes a script a class and names it. Null for any other script. A region holds what stands in it. */
 	async classStatement(text: string): Promise<{ start: { line: number; character: number }; end: { line: number; character: number } } | null> {
-		const nodes = await this.scratchTree(text);
-		return nodes.find((node) => node.kind === "statement" && String(node.keyword).toUpperCase() === "CLASS")?.range ?? null;
+		const among = (nodes: readonly any[]): any => {
+			for (const node of nodes) {
+				if (node.kind === "statement" && String(node.keyword).toUpperCase() === "CLASS") return node.range;
+				const inside = among(node.children ?? []);
+				if (inside) return inside;
+			}
+			return null;
+		};
+		return among(await this.scratchTree(text));
 	}
 
 	/** Standard LSP document symbols for text not in any editor, without waiting for diagnostics. */
@@ -807,8 +830,12 @@ export class LspSession {
 		}
 	}
 
-	/** One script's procedures and the calls they make: from its buffer if it is open, else the index. Null while it cannot be known. */
-	async scriptCalls(uri: string): Promise<{ name: string; procedures: { name: string; line: number }[]; edges: { from: string; target: string; resolved: boolean }[] } | null> {
+	/**
+	 * One script's procedures and the calls they make: from its buffer if it is open, else the index. Null while it cannot be known.
+	 * `to` is where a call goes that the server has found: `oGauge:Read` does not say whose `Read` it is. It finds classes and data
+	 * sources by the last name alone: where two categories have one of that name, there is an edge to each of them.
+	 */
+	async scriptCalls(uri: string): Promise<{ name: string; procedures: { name: string; line: number }[]; edges: { from: string; target: string; resolved: boolean; to?: { script: string; procedure?: string } }[] } | null> {
 		await this.ready();
 		if (!this.supports("ssl/callGraph")) return null;
 		const graph = await this.client.request("ssl/callGraph", { textDocument: { uri } });
@@ -820,7 +847,7 @@ export class LspSession {
 		return {
 			name: nodes.find((n) => n.kind === "script" && here(n.location?.uri))?.name ?? "",
 			procedures: nodes.filter((n) => n.kind === "procedure" && here(n.location?.uri)).map((n) => ({ name: n.name, line: n.location.range.start.line + 1 })),
-			edges: (graph?.edges ?? []).filter((e: any) => here(e.location?.uri)).map((e: any) => ({ from: names.get(e.from) ?? e.from, target: e.target, resolved: Boolean(e.resolved) })),
+			edges: (graph?.edges ?? []).filter((e: any) => here(e.location?.uri)).map((e: any) => ({ from: names.get(e.from) ?? e.from, target: e.target, resolved: Boolean(e.resolved), ...(e.resolved && e.to ? { to: callPlace(e.to, names) } : {}) })),
 		};
 	}
 

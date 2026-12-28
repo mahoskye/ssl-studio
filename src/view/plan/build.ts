@@ -4,8 +4,8 @@
 // no code, comments in place of a step, calls to procedures that do not exist. Nothing
 // here parses SSL (ADR 0003): findings, symbols and calls all come from the server.
 import { bannerTemplate } from "../../shared/houseStyle";
-import { decisionsOf, hashText, planTargetsOf, readBlocks, type NodeMap, type SpecUnit } from "./assist";
-import { nodeDocsOf, type Plan } from "./model";
+import { callsIn, decisionsOf, hashText, isCallTo, nameIn, planTargetsOf, readBlocks, type NodeMap, type SpecUnit } from "./assist";
+import { codeOf, nodeDocsOf, type Plan } from "./model";
 import { isLocalModelRef } from "../../shared/agentModels";
 import { languageFor } from "../../shared/languages";
 import { documentHeadings } from "../../shared/markdownEdit";
@@ -331,7 +331,8 @@ export function placeholderIn(code: string): string | null {
 }
 
 export type Finding = { code?: string; severity: number; message: string; line: number };
-export type Edge = { from: string; target: string; resolved: boolean };
+/** A call: `target` is what the code says, `to` the file that the server found it in, and the procedure there. */
+export type Edge = { from: string; target: string; resolved: boolean; to?: { script: string; procedure?: string } };
 export type Judged = {
 	unit: Pick<SpecUnit, "name" | "parameters" | "calls">;
 	code: string | null;
@@ -388,18 +389,20 @@ export function judgeUnit(j: Judged): string[] {
 	const placeholder = placeholderIn(j.code);
 	if (placeholder) problems.push(`This is a placeholder, not the step itself: ${placeholder}`);
 	const planned = new Set(j.planned.map((p) => lastPart(p)));
-	const mine = j.edges.filter((e) => e.from.toLowerCase() === name);
+	const mine = callsIn(j.edges).filter((e) => e.from.toLowerCase() === name);
 	for (const e of mine) if (!e.resolved && !planned.has(lastPart(e.target))) problems.push(`It calls ${e.target}, which does not exist in the workspace.`);
-	for (const required of j.mustCall) if (!mine.some((e) => lastPart(e.target) === lastPart(required))) problems.push(`The plan doc says it calls ${required}, and it does not.`);
+	// Its last name is enough, and it may be that of the script: the plan doc may have the category wrong, or leave it out, and no code could do what that says.
+	for (const required of j.mustCall) if (!mine.some((e) => e.called.toLowerCase().split(".").slice(-2).includes(lastPart(nameIn(required))))) problems.push(`The plan doc says it calls ${required}, and it does not.`);
 	if (j.limits.bytes > 0 && j.size.bytes > j.limits.bytes) problems.push(`The script is now ${Math.round(j.size.bytes / 1024)} KB, over the ${Math.round(j.limits.bytes / 1024)} KB limit.`);
 	if (j.limits.codeLines > 0 && j.size.codeLines > j.limits.codeLines) problems.push(`The script is now ${j.size.codeLines} code lines, over the ${j.limits.codeLines} limit.`);
 	return problems;
 }
 
-/** What must show as a call: units and chart call nodes the unit is said to call, not built-ins. */
+/** What must show as a call: units and the code of the chart's steps that the unit is said to call, not built-ins and not itself. */
 export function requiredCalls(unit: SpecUnit, plan: Plan, units: SpecUnit[]): string[] {
-	const known = new Set([...units.map((u) => lastPart(u.name)), ...plan.nodes.filter((n) => n.kind === "call" && n.ref).map((n) => lastPart(n.ref!))]);
-	return namesOf(unit.calls).filter((c) => known.has(lastPart(c)));
+	const own = nameIn(scriptOf(unit, plan), unit.name);
+	const known = new Set([...units.map((u) => lastPart(u.name)), ...plan.nodes.map(codeOf).filter(Boolean).map(lastPart)]);
+	return namesOf(unit.calls).filter((c) => known.has(lastPart(c)) && !(lastPart(c) === lastPart(unit.name) && isCallTo(own, c)));
 }
 
 /** Each node's state for the chart: the worst of the units that build it. */

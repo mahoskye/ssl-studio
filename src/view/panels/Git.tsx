@@ -404,6 +404,8 @@ type MountedGitPanelForTest = {
 	moreMenuItems: () => MenuItem[];
 	graph: () => { commits: string[]; older: boolean; brought: string[] };
 	showOlderCommits: () => void;
+	/** The menu of a commit of the graph, as a right-click on its row opens it. */
+	commitMenu: (shortSha: string) => void;
 	ticketChips: () => string[];
 };
 let mountedPanelForTest: MountedGitPanelForTest | null = null;
@@ -1469,7 +1471,7 @@ export function GitPanel() {
 			<MoreFiles commit={at.commit} shown={12} />
 		</>
 	);
-	/** What can be done with a commit of the graph. Where the folder is read-only it can still be named and compared with. */
+	/** What can be done with a commit of the graph. Where the folder is read-only it can still be named, compared with and gone to (ADR 0117). */
 	const commitMenu = async (commitItem: GitGraphCommit, at: Point) => {
 		const startId = gitWorkspaceIdentity();
 		const root = currentRepoRoot() || undefined;
@@ -1482,7 +1484,7 @@ export function GitPanel() {
 		const SINCE = "Files Changed Since…";
 		const REVERT = "Revert Commit…";
 		const isLast = recentCommits()?.[0]?.sha === commitItem.sha;
-		const action = await chooseFromMenu(`${commitItem.shortSha} ${commitItem.subject}`, [...(repoReadOnly() ? [] : [...(isLast ? [] : [CHECKOUT]), TAG, BRANCH, REVERT]), ...(isLast ? [] : [SINCE]), ID, MESSAGE], at);
+		const action = await chooseFromMenu(`${commitItem.shortSha} ${commitItem.subject}`, [...(isLast ? [] : [CHECKOUT]), ...(repoReadOnly() ? [] : [TAG, BRANCH, REVERT]), ...(isLast ? [] : [SINCE]), ID, MESSAGE], at);
 		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
 		const { copyText, gitCheckoutAtForRepo, gitCreateBranchForRepo, gitCreateTagForRepo, gitFilesSinceCommand, gitRevertForRepo } = await import("../commands");
 		if (action === ID) await copyText(commitItem.sha, `Copied the ID of ${commitItem.shortSha}.`);
@@ -1667,6 +1669,7 @@ export function GitPanel() {
 		moreMenuItems,
 		graph: () => ({ commits: (recentCommits() ?? []).map((c) => c.shortSha), older: olderCommits(), brought: [reviewedChanges(), ownChanges()].flatMap((own) => (own ? [`${own.shortSha} against ${own.since.name}: ${own.many}, ${own.files.length}`] : [])) }),
 		showOlderCommits,
+		commitMenu: (shortSha) => void commitMenu(recentCommits()!.find((c) => c.shortSha === shortSha)!, { x: 1, y: 1 }),
 		ticketChips: visibleTicketChips,
 	};
 	mountedPanelForTest = testHandle;
@@ -2800,7 +2803,7 @@ export function GitPanel() {
 							</Show>
 						</button>
 						{/* The way to a colleague's work, in sight also when nothing is due beside the branch. */}
-						<Show when={canFetch(currentStatus(), repoReadOnly())}>
+						<Show when={canFetch(currentStatus())}>
 							<IconButton label="Fetch" title={`Fetch: ask ${currentStatus()?.upstream} what is new, without changing any file`} icon="repo-fetch" onClick={() => !remoteStepOf(currentRepoRoot()) && void runGitRemote("fetch", currentRepoRoot())} />
 						</Show>
 					</div>

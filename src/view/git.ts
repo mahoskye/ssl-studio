@@ -378,9 +378,14 @@ export async function unstage(files: GitFile[], repoRoot?: string): Promise<void
 
 /** What git says of the repository at `repoRoot`, or of the first folder's. */
 export function repoStatusFor(repoRoot?: string): GitStatus | null {
-	const key = canonical(repoRoot ?? snapshot(state).workspace?.root ?? "");
-	const hit = repos()?.find((r) => canonical(r.root) === key || Boolean(r.folderRoots?.some((fr) => canonical(fr) === key)));
+	const hit = repoAt(repoRoot);
 	return (hit ? hit.status : status()) ?? null;
+}
+
+/** The repository of a folder that is open, the project's own where none is said. */
+export function repoAt(repoRoot?: string) {
+	const key = canonical(repoRoot ?? snapshot(state).workspace?.root ?? "");
+	return repos()?.find((r) => canonical(r.root) === key || Boolean(r.folderRoots?.some((fr) => canonical(fr) === key)));
 }
 
 /**
@@ -600,7 +605,8 @@ export async function remoteStep(step: RemoteStep, repoRoot?: string, options?: 
 		const res = await backend.gitRemote(step, options, repoRoot).catch((e: any): GitRemoteResult => ({ ok: false, message: String(e?.message ?? e) }));
 		if (isStale()) return null;
 		log(`git ${step}: ${res.message}${res.said ? `\n${res.said}` : ""}`, "git", res.ok || res.stop ? "info" : "error");
-		if (step === "pull" && (res.ok || res.stop === "conflict")) {
+		// Also one that stopped halfway has changed files.
+		if (step === "pull") {
 			await reconcileOpenTabsForRepo(repoRoot);
 			if (isStale()) return null;
 			bumpTreeWithoutDoubleGitPoll();

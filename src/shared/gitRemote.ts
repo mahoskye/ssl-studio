@@ -1,6 +1,6 @@
 // Fetch, pull and push, and the last commit while it is still only here (ADR 0022): what each can come to, and
 // what git's own words mean for whoever has to do something about them. No process: text in, words out.
-import { branchLabel, branchName, type GitStatus } from "./gitStatus";
+import { branchLabel, branchName, listSaid, namesSaid, type GitStatus } from "./gitStatus";
 
 export type RemoteStep = "fetch" | "pull" | "push";
 
@@ -89,8 +89,76 @@ export function fetchSaid(waiting: number, { branches, goneOn, tags }: ReturnTyp
 /** An address without the name and password someone may have written into it. */
 export const withoutSecrets = (said: string) => said.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1");
 
+/**
+ * What git says of files that stop it, and what that comes to: the lines that begin so, for in the middle of one the subject
+ * of a commit may stand. The names come after it, each after a tab, from the top of the repository. Where nothing is
+ * committed yet the first one stands alone, in the line itself; before a rebase, and beside something staged, none is named.
+ */
+const STOPPED_BY = [
+	["changed", /^(?:error: )?your local changes (?:to the following files )?would be /i],
+	["changed", /^(?:error: )?cannot (?:pull with )?rebase: /i],
+	["changed", /^(?:error: )?Entry '(.+)' (?:not uptodate|would be (?:overwritten|removed) by)/i],
+	["unknown", /^(?:error: )?The following untracked working tree files would be /i],
+	["unknown", /^(?:error: )?Untracked working tree file '(.+)' would be (?:overwritten|removed) by/i],
+	["folders", /^(?:error: )?Updating the following directories would lose untracked files/i],
+] as const;
+/** Git cuts what it says at 4,096 bytes, in the middle of a name: a list that is nearly as long is not the whole of it. */
+const CUT_AT = 3_800;
+
+/** Of the files that git names, those that are above the folder that is open: neither Source control nor a stash has them. */
+export function aboveSaid(paths: readonly string[], prefix: string): string {
+	// The open folder itself, or one that it lies in, is no file beside it.
+	const above = paths.filter((path) => !path.startsWith(prefix) && !prefix.startsWith(`${path}/`));
+	return above.length ? ` ${namesSaid(above)} ${above.length === 1 ? "is" : "are"} above the folder that is open: open the whole repository for ${above.length === 1 ? "it" : "them"}.` : "";
+}
+
+/**
+ * Where git stopped because it would write over what is here: which files those are, and what to do about them. "" where it
+ * stopped for something else. `lead` says what did not happen, and `then` ends the advice. A locked folder takes no commit,
+ * no stash and no moving of files, so it is unlocked before (ADR 0117). `prefix` is where the open folder lies in the
+ * repository. With no commit yet (`fresh`) nothing can be stashed, and a first commit of one's own would have no history in
+ * common with what is to come.
+ */
+export function inTheWay(lead: string, said: string, then: string, { locked = false, prefix = "", fresh = false } = {}): string {
+	const found: Record<(typeof STOPPED_BY)[number][0], string[]> = { changed: [], unknown: [], folders: [] };
+	let under: string[] | undefined;
+	let stopped = false;
+	// How far it is stands before the words, in the same line, and is written over.
+	for (const line of said.split(/[\r\n]+/)) {
+		if (line.startsWith("\t")) {
+			under?.push(line.slice(1));
+			continue;
+		}
+		const [kind, words] = STOPPED_BY.find(([, words]) => words.test(line)) ?? [];
+		under = kind && found[kind];
+		if (!words) continue;
+		stopped = true;
+		const alone = words.exec(line)?.[1];
+		if (alone) under!.push(alone);
+	}
+	if (!stopped) return "";
+	const above: string[] = [];
+	const named = (lines: string[]) => {
+		// Measured as git wrote it. It names a path once for each file that would come into it.
+		const cut = new TextEncoder().encode(lines.join("\n\t")).length > CUT_AT;
+		const all = [...new Set(cut ? lines.slice(0, -1) : lines)];
+		above.push(...all);
+		return { said: listSaid(all, cut && all.length > 1), one: all.length === 1 };
+	};
+	const [changed, unknown, folders] = [named(found.changed), named(found.unknown), named(found.folders)];
+	const facts = [
+		...(changed.said ? [`${changed.said} ${changed.one ? "has" : "have"} changes that are not committed`] : []),
+		...(unknown.said ? [`${unknown.said} ${unknown.one ? "is" : "are"} here already and not in git`] : []),
+		...(folders.said ? [`${folders.said} ${folders.one ? "is a folder with files" : "are folders with files"} that are not in git`] : []),
+	];
+	// Before a rebase, or for something that is staged, it says that there are changes and does not name them all.
+	const settle = [...(changed.said || !facts.length ? [fresh ? (changed.one ? "unstage it and move it away" : "unstage them and move them away") : facts.length > 1 ? "commit or stash the changes" : "commit or stash them"] : []), ...(unknown.said || folders.said ? [facts.length > 1 ? "move away what is not in git" : unknown.one ? "move it away" : "move them away"] : [])];
+	const todo = `${locked ? "unlock the folder first, " : ""}${settle.join(", ")}${then}.`;
+	return `${lead} ${facts.join(", and ") || "There are changes here that are not committed"}. ${todo[0]!.toUpperCase()}${todo.slice(1)}${aboveSaid(above, prefix)}`;
+}
+
 /** What to do about a step that failed, in plain words, with git's own where they are not known here. */
-export function remoteTrouble(step: RemoteStep, said: string): string {
+export function remoteTrouble(step: RemoteStep, said: string, where: { locked?: boolean; prefix?: string; fresh?: boolean } = {}): string {
 	const clean = withoutSecrets(said).trim();
 	const host = /(?:for|access) '?[a-z+]+:\/\/([^/'\s]+)/i.exec(clean)?.[1] ?? /(?:connect to host|resolve hostname|resolve host:?) ([^\s:]+)/i.exec(clean)?.[1];
 	const there = host ? ` ${host}` : " the remote";
@@ -101,9 +169,7 @@ export function remoteTrouble(step: RemoteStep, said: string): string {
 	if (/Could not resolve host|Could not resolve hostname|Failed to connect|Connection (refused|timed out|reset)|Network is unreachable|unable to access .*timed out/i.test(clean))
 		return `${lead}${there === " the remote" ? " The remote" : ` ${host}`} did not answer. Check the network or VPN, then try again.`;
 	if (/timed out after/i.test(clean)) return `${lead} Git gave no answer in time. It may be waiting for a sign-in: try git ${step} in the terminal.`;
-	if (/would be overwritten by (merge|checkout)|cannot pull with rebase|You have unstaged changes|index contains uncommitted changes/i.test(clean))
-		return `${lead} It would change files you have uncommitted changes in. Commit or stash them, then pull again.`;
-	return `${lead} Git said: ${clean || "nothing"}`;
+	return inTheWay(lead, clean, `, then ${step} again`, where) || `${lead} Git said: ${clean || "nothing"}`;
 }
 
 /** Why the last commit cannot be changed or undone from here; "" when it can. */
@@ -120,14 +186,14 @@ export function lastCommitProblem(last: LastCommit | null, step: "amend" | "undo
  */
 export function remoteDue(status: { initial: boolean; detached: boolean; upstream?: string; ahead: number; behind: number; remotes?: number; merging?: string }, locked = false): "" | "publish" | "pull" | "push" {
 	// What was pulled counts as behind until the merge is committed, and a second pull would be refused.
-	if (status.initial || status.detached || status.merging !== undefined) return "";
+	if (status.detached || status.merging !== undefined) return "";
 	if (status.upstream && status.behind) return "pull";
-	if (locked) return "";
+	if (locked || status.initial) return "";
 	return !status.upstream ? (status.remotes ? "publish" : "") : status.ahead ? "push" : "";
 }
 
 /** The branch beside a button that says what is due does not say it again. With both ways due the button has one of them. */
 export const branchBeside = (status: GitStatus, locked = false): string => (remoteDue(status, locked) && !(status.ahead && status.behind) ? branchName(status) : branchLabel(status));
 
-/** Whether there is a colleague's work to ask for: also when nothing is due, which is when nobody knows of it. */
-export const canFetch = (status: { upstream?: string } | null | undefined, readOnly: boolean) => Boolean(status?.upstream) && !readOnly;
+/** Whether there is a colleague's work to ask for: also when nothing is due, which is when nobody knows of it. To ask changes no file, so a locked folder has it as well (ADR 0117). */
+export const canFetch = (status: { upstream?: string } | null | undefined) => Boolean(status?.upstream);

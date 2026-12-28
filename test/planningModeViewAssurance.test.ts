@@ -165,6 +165,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 					for (const cb of [...changeListeners]) cb();
 				},
 				getEOL: () => "\n",
+				detectIndentation() {},
 				isDisposed: () => disposed,
 				dispose: () => {
 					if (disposed) return;
@@ -227,6 +228,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 		setModelMarkers() {},
 		getModelMarkers: () => [],
 		getModels: () => [...activeMockModels],
+		getModel: (uri: any) => [...activeMockModels].find((m) => String(m.uri) === String(uri)) ?? null,
 		defineTheme() {},
 		setTheme() {},
 	}),
@@ -313,7 +315,7 @@ const {
 	workspaceResetEpoch,
 } = await import("../src/view/state");
 const { monaco } = await import("../src/view/editor/monaco");
-const { session } = await import("../src/view/lsp/session");
+const { diagnostics, session } = await import("../src/view/lsp/session");
 
 const savedWorkspace = structuredClone(snapshot(state.workspace));
 const savedSettings = structuredClone(snapshot(state.settings));
@@ -454,7 +456,7 @@ const { answerUnit, discardRun, hasScopedSpecUnits, loadRun, readScript, resetBu
 const { updateAffectedTests, writeTests } = await import("../src/view/plan/testScript");
 const { driftFor, openProcedure, openScript, readDrift, readProcedurePreview, resolveLinkedDocPath, resolvePlanScriptPath, resolveReference, scriptUri } = await import("../src/view/plan/drift") as any;
 const { trackPlan } = await import("../src/view/plan/check");
-const { edgeAtLine, nodeLines, parsePlan, printPlan } = await import("../src/view/plan/model");
+const { edgeAtLine, nodeLines, parsePlan, printPlan, PROCEDURE_DRAG, SHAPE_DRAG } = await import("../src/view/plan/model");
 const { addQuestions, planHash, printSpec } = await import("../src/view/plan/assist");
 const { nodePrints, recordBuilt } = await import("../src/view/plan/built");
 const { forgetPlaces, placesGoAlong } = await import("../src/view/editor/places");
@@ -465,6 +467,8 @@ const { createDraftAnswer, DraftAnswerInput, PlanAssistant, StuckUnitAnswerInput
 const { NodeImplementation, PlanImplementation, targetsField } = await import("../src/view/plan/PlanCodeDrilldown");
 const { NodeTests, PlanTests, TestCaseList, testEmptyCopy } = await import("../src/view/plan/PlanTests");
 const { Palette } = await import("../src/view/panels/Palette");
+const { RowMenu } = await import("../src/view/panels/RowMenu");
+const { DRAG_TYPE } = await import("../src/shared/editorDocHelpers");
 const { recall } = await import("../src/view/graph/canvas");
 const { savePicture } = await import("../src/view/graph/picture");
 const { flowchartSourceRows, importMermaidPlanCommand, newPlanCommand, sanitizePlanStem } = await import("../src/view/commands");
@@ -670,6 +674,12 @@ function mixSrgb(a: string, pctA: number, b: string): string {
 	return "#" + [Math.round(r1 * t + r2 * (1 - t)), Math.round(g1 * t + g2 * (1 - t)), Math.round(b1 * t + b2 * (1 - t))].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
+/** Waits until it is so, for a while. */
+const settled = async (ok: () => boolean) => {
+	for (let tries = 0; tries < 3000 && !(flush(), ok()); tries++) await new Promise((next) => setTimeout(next, 1));
+	expect(ok()).toBe(true);
+};
+
 // =============================================================================
 // 1. RED -> GREEN DEFECT RATCHETS (B1-B8 + Q1-Q6 + 27-THEME CONTRAST)
 // =============================================================================
@@ -692,6 +702,273 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		const out = await survey({ ...planObj, goal: "Leave out the days of DueDates.Holidays" });
 		expect(out).toContain("SELECT DAY FROM HOLIDAYS");
 		expect(await readContext([{ procedure: "DueDates.SaveDueDates" }])).toContain('ExecFunction("DueDates.SaveDueDates", {...})');
+	});
+
+	/**
+	 * Scripts of a project on rain and snow, with the procedures in them that the server finds by name. What begins with a
+	 * colon is a statement of the script's own: with `:CLASS Gauge` it is a class, and its procedures are methods.
+	 */
+	/** Two local models to ask, of which one holds much. */
+	const smallAndLarge = () => {
+		const { models } = snapshot(agent);
+		const { agentModel } = snapshot(state).settings;
+		const of = (id: string, context?: number) => ({ providerID: "ollama", id, name: id, local: true, tools: true, variants: [], context }) as any;
+		const set = (list: any[], model?: string) => {
+			setAgent((s) => { s.models = list; });
+			setState((s) => { s.settings.agentModel = model!; });
+			flush();
+		};
+		return { use: (id: "small" | "large") => set([of("small"), of("large", 512_000)], `ollama/${id}`), leave: () => set(models, agentModel) };
+	};
+
+	const rainAndSnow = (scripts: Record<string, string[]>) => {
+		for (const [file, names] of Object.entries(scripts)) diskFiles.set(`/ws/${file}`, names.map((name, i) => (name.startsWith(":") ? `${name};` : `:PROCEDURE ${name};\n:RETURN "${file} ${i}";\n:ENDPROC;`)).join("\n"));
+		const lineOf = (names: string[], i: number) => names.slice(0, i).reduce((line, name) => line + (name.startsWith(":") ? 1 : 3), 0);
+		const { workspaceSymbols, scratchTree, supports, request } = session as any;
+		const asked: [string, string][] = [];
+		Object.assign(session, {
+			workspaceSymbols: async (query: string) =>
+				Object.entries(scripts).flatMap(([file, names]) => names.flatMap((name, i) => (!name.startsWith(":") && name.toLowerCase().includes(query.toLowerCase()) ? [{ name, kind: names[0]!.startsWith(":CLASS") ? 6 : 12, location: { uri: `file:///ws/${file}`, range: { start: { line: lineOf(names, i), character: 0 }, end: { line: lineOf(names, i) + 2, character: 9 } } } }] : []))),
+			scratchTree: async (text: string) => {
+				const lines = text.split("\n");
+				return lines.flatMap((line, at) => {
+					const [, word, name] = /^:(CLASS|PROCEDURE|RETURN) (\w+);/.exec(line) ?? [];
+					const range = { start: { line: at }, end: { line: word === "PROCEDURE" ? lines.indexOf(":ENDPROC;", at) : at } };
+					return word ? [{ kind: word === "PROCEDURE" ? "procedure" : "statement", keyword: word, name, range }] : [];
+				});
+			},
+			supports: (what: string) => what === "ssl/callGraph",
+			request: async (method: string, params: any) => {
+				if (method !== "ssl/callGraph") throw new Error(`Not asked for here: ${method}`);
+				asked.push([params.textDocument.uri, params.procedure]);
+				return { nodes: [{ id: "a", name: params.procedure }], edges: [{ from: "a", target: "Rain.Days.DayList", resolved: true }] };
+			},
+		});
+		return { asked, restore: () => Object.assign(session, { workspaceSymbols, scratchTree, supports, request }) };
+	};
+
+	test("[REQ-18] the survey has the code that a step or a decision is linked to, from the script the name says, once for each", async () => {
+		const { planObj } = setupPlanWorkspace();
+		const { asked, restore } = rainAndSnow({ "src/Snow/Melt.ssl": ["Of"], "src/Rain.Days/DaySum.ssl": ["Before", "Of"], "src/Rain.Levels/Marks.ssl": ["Highest"], "src/Snow/Marks.ssl": ["Marks"] });
+		diskFiles.set("/ws/src/Rain.Days/DayList.ds", "SELECT DAY, RAIN FROM RAIN_DAY\n");
+		const step = (id: string, kind: string, ref: string) => ({ id, kind, text: `Step ${id}`, ref });
+		const nodes = [step("s0", "start", "Snow.Melt.Of"), step("s1", "step", "Rain.Days.DaySum.Of"), step("s2", "decision", "Rain.Levels.Marks"), step("s3", "call", "rain.days.daylist"), step("s4", "step", "Rain.Days.DaySum.Of"), step("s5", "step", "Rain.Weeks.WeekSum.Of")];
+		try {
+			const out = await survey({ ...planObj, nodes, edges: [] } as any);
+			const called = out.slice(out.indexOf("WHAT THE CHART CALLS:"), out.indexOf("DATA SOURCES."));
+			expect(called).toBe(
+				[
+					"WHAT THE CHART CALLS:",
+					`Rain.Days.DaySum.Of, called from another script as ExecFunction("Rain.Days.DaySum.Of", {...}):`,
+					`:PROCEDURE Of;\n:RETURN "src/Rain.Days/DaySum.ssl 1";\n:ENDPROC;`,
+					`Rain.Levels.Marks, called from another script as ExecFunction("Rain.Levels.Marks", {...}):`,
+					`:PROCEDURE Highest;\n:RETURN "src/Rain.Levels/Marks.ssl 0";\n:ENDPROC;`,
+					"",
+				].join("\n"),
+			);
+			// What is still to be written is not taken for another of its name, which the agent is told of when it asks.
+			expect(await readContext([{ procedure: "Rain.Weeks.WeekSum.Of" }])).toContain('ExecFunction("Snow.Melt.Of", {...})');
+			// The data source stands among the data sources, and only there.
+			expect(out.split("SELECT DAY, RAIN FROM RAIN_DAY")).toHaveLength(2);
+			expect(asked).toEqual([["file:///ws/src/Rain.Days/DaySum.ssl", "Of"]]);
+			expect(out).toContain("THEIR CALLERS AND CALLEES:\nOf calls Rain.Days.DayList");
+		} finally {
+			restore();
+		}
+	});
+
+	test("[REQ-18] linked code is given with the call that another script makes to it: a class, a method, a name alone, a procedure", async () => {
+		const { planObj } = setupPlanWorkspace();
+		const { restore } = rainAndSnow({ "src/Snow/Gauge.ssl": [":CLASS Gauge", "Read"], "src/Snow/Melt.ssl": ["Of", "Days"], "src/Rain/Days.ssl": ["Sum"] });
+		diskFiles.set("/ws/src/Rain/Hours.ds.txt", "SELECT HOUR, RAIN FROM RAIN_HOUR\n");
+		const { classStatement } = session as any;
+		const calls = async (...refs: string[]) => {
+			const out = await survey({ ...planObj, title: "x", goal: "", nodes: refs.map((ref, i) => ({ id: `s${i}`, kind: "step", text: "x", ref })), edges: [] } as any);
+			expect(out).not.toContain("(cut");
+			return out.split("\n").filter((line) => /^(Snow|Rain|Of|RunDS\().*:$/.test(line));
+		};
+		try {
+			expect(await calls("Snow.Gauge", "Snow.Gauge.Read", "Of", "Rain.Days", "Snow.Melt.Days", "Rain.Hours")).toEqual([
+				`Snow.Gauge, called from another script as CreateUdObject("Snow.Gauge", {...}):`,
+				`Snow.Gauge.Read, called from another script as CreateUdObject("Snow.Gauge", {...}):Read(...):`,
+				`Of, called from another script as ExecFunction("Snow.Melt.Of", {...}):`,
+				`Rain.Days, called from another script as ExecFunction("Rain.Days", {...}):`,
+				`Snow.Melt.Days, called from another script as ExecFunction("Snow.Melt.Days", {...}):`,
+				// A data source stands among the data sources, and only there.
+				`RunDS("Rain.Hours") runs src/Rain/Hours.ds.txt:`,
+			]);
+			// The agent asks for a script by its whole name, and another has a procedure of that last name.
+			expect((await readContext([{ procedure: "Rain.Days" }])).split("\n").slice(1, 3)).toEqual([`PROCEDURE Rain.Days, in src/Rain/Days.ssl, called from another script as ExecFunction("Rain.Days", {...}):`, ":PROCEDURE Sum;"]);
+			expect(await readContext([{ procedure: "Snow.Gauge" }])).toContain(`PROCEDURE Snow.Gauge, in src/Snow/Gauge.ssl, called from another script as CreateUdObject("Snow.Gauge", {...}):\n:CLASS Gauge;`);
+			// Where the server does not say what the script is, nothing is said of how it is called.
+			Object.assign(session, { classStatement: async () => Promise.reject(new Error("The server is gone.")) });
+			expect(await calls("Snow.Gauge")).toEqual(["Snow.Gauge:"]);
+			expect(await readContext([{ procedure: "Snow.Gauge" }])).toContain("PROCEDURE Snow.Gauge, in src/Snow/Gauge.ssl:\n:CLASS Gauge;");
+		} finally {
+			Object.assign(session, { classStatement });
+			restore();
+		}
+	});
+
+	test("[REQ-20] the build of a procedure is told how to call the class and the script that it is to call", async () => {
+		const units = [{ name: "ValidateFields", script: "src/SampleFlow.ssl", nodes: ["n2"], calls: ["Snow.Gauge", "Snow.Melt.Of", "Len"] }];
+		const chart = setupPlanWorkspace().planObj;
+		const { planPath } = setupPlanWorkspace({ planDoc: printSpec("# Plan Doc\n## Prior art\nNone.", units, chart.nodes.map((n) => ({ node: n.id, becomes: "ValidateFields" })), planHash(chart)) });
+		const { restore } = rainAndSnow({ "src/Snow/Gauge.ssl": [":CLASS Gauge", "Read"], "src/Snow/Melt.ssl": ["Of"] });
+		const { classStatement } = session as any;
+		const told: string[] = [];
+		onAgentAskHook = (input: any) => void told.push(String(input?.text ?? ""));
+		agentReplyText = "```ssl\n:PROCEDURE ValidateFields;\n:ENDPROC;\n```";
+		const calls = async () => {
+			told.length = 0;
+			updateAssist(planPath, { run: undefined });
+			resetBuildRuns();
+			await startBuild(planPath);
+			const [prompt] = told.filter((text) => text.startsWith("PLAN STAGE: build\n"));
+			return prompt!.split("\n").filter((line) => /^Snow\.\w+(\.\w+)?(, called here as .*)?:$/.test(line));
+		};
+		try {
+			const of = `Snow.Melt.Of, called here as ExecFunction("Snow.Melt.Of", {...}):`;
+			expect(await calls()).toEqual([`Snow.Gauge, called here as CreateUdObject("Snow.Gauge", {...}):`, of]);
+			Object.assign(session, { classStatement: async () => Promise.reject(new Error("The server is gone.")) });
+			expect(await calls()).toEqual(["Snow.Gauge:", of]);
+		} finally {
+			Object.assign(session, { classStatement });
+			closeReview();
+			restore();
+		}
+	});
+
+	test("[REQ-18] the code of the linked steps is whole while the survey has room for it, and otherwise cut to equal shares of what the data sources leave", async () => {
+		const { planObj } = setupPlanWorkspace();
+		const long = ["OfDay", "OfWeek", "OfMonth", "OfSeason", "OfYear", "OfDecade"];
+		const { restore } = rainAndSnow({ "src/Rain/Sums.ssl": [...long, "Brief", "Longest"] });
+		const { use, leave } = smallAndLarge();
+		const texts = [...long.map((name) => `:PROCEDURE ${name};\n${`nRain := nRain + 1; /* ${name};\n`.repeat(50)}:ENDPROC;`), ":PROCEDURE Brief;\n:RETURN 1;\n:ENDPROC;", `:PROCEDURE Longest;\n${"nRain := nRain + 1;\n".repeat(1000)}:ENDPROC;`];
+		diskFiles.set("/ws/src/Rain/Sums.ssl", texts.join("\n"));
+		diskFiles.set("/ws/src/Rain/DayList.ds", "SELECT DAY, RAIN FROM RAIN_DAY\n");
+		const lists = [1, 2, 3, 4, 5].map((n) => `HourList${n}`);
+		for (const name of lists) diskFiles.set(`/ws/src/Rain/${name}.ds`, "SELECT HOUR, RAIN FROM RAIN_HOUR\n".repeat(420));
+		const surveyOf = (...names: string[]) => survey({ ...planObj, title: "x", goal: "", nodes: [...names, "DayList"].map((name, i) => ({ id: `s${i}`, kind: "step", text: "x", ref: name.includes("List") ? `Rain.${name}` : `Rain.Sums.${name}` })), edges: [] } as any);
+		/** How much of the code of each is in it. */
+		const given = (out: string) => out.slice(0, out.indexOf("DATA SOURCES")).split(/^Rain\.Sums\.\w+, called from another script as ExecFunction\("Rain\.Sums\.\w+", \{\.\.\.\}\):\n/m).slice(1).map((code) => code.trimEnd().replace(/ … \(cut short\)$/, "").length);
+		try {
+			use("small");
+			const lengths = [...long, "Brief"].map((_, i) => texts[i]!.length);
+			// Three of some 1,500 characters and the short one fit: nothing is cut.
+			const some = await surveyOf(...long.slice(0, 3), "Brief");
+			expect([given(some), some.includes("(cut")]).toEqual([[...lengths.slice(0, 3), lengths[6]!], false]);
+			// Six do not. The short one is whole still, the others are cut at the same place, to a word, and together they fill the survey.
+			const all = await surveyOf(...long, "Brief");
+			expect(all).toContain('RunDS("Rain.DayList") runs src/Rain/DayList.ds:\nSELECT DAY, RAIN FROM RAIN_DAY');
+			expect(all).not.toContain("(cut here");
+			const shares = given(all);
+			expect([shares.length, shares[6], Math.max(...shares.slice(0, 6)) - Math.min(...shares.slice(0, 6)) < 30]).toEqual([7, lengths[6]!, true]);
+			expect([all.length > 5900, all.length <= 6000]).toEqual([true, true]);
+			// Much else to say leaves them a part of their own.
+			const crowded = given(await surveyOf(...long, "Brief", ...lists)).reduce((sum, share) => sum + share, 0);
+			expect([crowded > 1600, crowded <= 1800]).toEqual([true, true]);
+			// A large model has room for all of it and for longer ones, and for more beside much else.
+			use("large");
+			expect(given(await surveyOf(...long, "Brief", "Longest"))).toEqual([...lengths, texts[7]!.length]);
+			expect(given(await surveyOf(...long, "Brief", ...lists))).toEqual(lengths);
+		} finally {
+			leave();
+			restore();
+		}
+	});
+
+	test("[REQ-13] the check of a chart says which linked code is not there, of a step and a decision as of a call", async () => {
+		setupPlanWorkspace();
+		const { restore } = rainAndSnow({ "src/Snow/Melt.ssl": ["Of"], "src/Rain/Days.ssl.txt": ["Sum"] });
+		const { workspaceSymbols } = session;
+		const asked = new Set<string>();
+		session.workspaceSymbols = async (name) => (asked.add(name), workspaceSymbols(name));
+		const refs = ["Snow.Melt.Of", "Rain.Days", "src/Rain/Days.ssl.txt", "Snow.Melt.Late", "Rain.Days.Sum", "Rain.Weeks", "Rain.Days.Of"];
+		const step = (at: number) => ({ id: `s${at + 1}`, kind: ["step", "decision", "call"][at % 3], text: `Step ${at + 1}`, ref: refs[at] });
+		const ends = [{ id: "s0", kind: "start", text: "A day", ref: "Nowhere.At.All" }, { id: "s8", kind: "end", text: "Done", ref: "Nowhere.At.All" }];
+		const nodes = [ends[0], ...refs.map((_, at) => step(at)), ends[1]];
+		const text = printPlan({ version: 1, title: "The melt of a day", groups: [], nodes, edges: nodes.slice(1).map((n, i) => ({ from: nodes[i]!.id, to: n!.id })) } as any);
+		const model = monaco.editor.createModel(text, "json", monaco.Uri.file("/ws/design/Melt.plan.json"));
+		const said = () => (snapshot(diagnostics)[model.uri.toString()] ?? []).filter((d: any) => d.code === "plan-unresolved-ref").map((d: any) => [text.split("\n")[d.line - 1]!.match(/"id": "(\w+)"/)?.[1], d.message]);
+		try {
+			trackPlan(model);
+			await settled(() => said().length > 0);
+			expect(said()).toEqual([["s4", "Snow.Melt.Late"], ["s6", "Rain.Weeks"], ["s7", "Rain.Days.Of"]].map(([id, ref]) => [id, `Nothing in the workspace is called ${ref}.`]));
+			// A path is looked for among the files: the server is asked for names only.
+			expect([...asked]).toEqual(["Of", "Days", "Late", "Sum", "Weeks"]);
+		} finally {
+			model.dispose();
+			restore();
+		}
+	});
+
+	test("[REQ-13] a chart drawn by hand is compared with its script and the stages with its regions, whichever ending a script has", async () => {
+		const { planPath, planObj } = setupPlanWorkspace();
+		const { scriptCalls, scratchSymbols } = session as any;
+		const nodes = [{ id: "s1", kind: "step", text: "Add up the rain", ref: "Rain.Days.DaySum" }, { id: "s2", kind: "decision", text: "Above the mark?", ref: "Rain.Levels.IsAbove" }];
+		Object.assign(session, {
+			scriptCalls: async (uri: string) => (/\/Melt\.(ssl|srvscr)(\.txt)?$/.test(uri) ? { name: "Snow.Melt", procedures: [{ name: "Report", line: 1 }], edges: [{ from: "Report", target: "Rain.Days.DaySum.Of", resolved: true, to: { script: "/ws/src/Rain.Days/DaySum.ssl", procedure: "Of" } }] } : null),
+			scratchSymbols: async (text: string) => [...text.matchAll(/region (\w+);/g)].map(([, name]) => ({ name, kind: monaco.languages.SymbolKind.Namespace, children: [] })),
+		});
+		const groups = [{ id: "g1", name: "Adding" }, { id: "g2", name: "Judging" }];
+		const staged = nodes.map((n, i) => ({ ...n, group: groups[i]!.id }));
+		try {
+			for (const target of ["src/Snow/Melt.ssl", "src/Snow/Melt.ssl.txt", "src/Snow/Melt.srvscr", "src/Snow/Melt.srvscr.txt"]) {
+				diskFiles.set(`/ws/${target}`, "/* region Adding;\n:PROCEDURE Report;\n:ENDPROC;\n/* endregion;\n");
+				const items = await readDrift(monaco.Uri.file(planPath).toString(), { ...planObj, groups, nodes: staged, edges: [], targets: [target] } as any);
+				expect(items.map((d: any) => [d.kind, d.node, d.unit])).toEqual([["orphan", "s2", "Judging"], ["missing-call", "s2", target]]);
+			}
+		} finally {
+			Object.assign(session, { scriptCalls, scratchSymbols });
+		}
+	});
+
+	test("[REQ-13] the name of a script leads to it and to its own statements, also with .txt behind its ending", async () => {
+		setupPlanWorkspace();
+		const scripts = ["DaySum.ssl", "DayTotal.ssl.txt", "DayLog.srvscr", "DayMark.srvscr.txt"];
+		// Another script has procedures that are called as these scripts are.
+		const { restore } = rainAndSnow({ "src/Snow/Sums.ssl": scripts.map((file) => file.split(".")[0]!), ...Object.fromEntries(scripts.map((file, i) => [`src/Rain.Days/${file}`, [`:RETURN ${i}`, "Whole"]])) });
+		try {
+			for (const [i, file] of scripts.entries()) {
+				const [name, script] = [file.split(".")[0]!, `src/Rain.Days/${file}`];
+				for (const ref of [`Rain.Days.${name}`, script, file, script.replaceAll("/", "\\")]) {
+					expect([ref, await resolveReference(ref)]).toMatchObject([ref, { name, script, line: 1 }]);
+					expect([ref, await readProcedurePreview(undefined, { name: ref })]).toEqual([ref, { name, script, line: 1, endLine: 1, code: `:RETURN ${i};` }]);
+				}
+				expect(await readProcedurePreview(undefined, { name: `Rain.Days.${name}.Whole` })).toMatchObject({ name: "Whole", script, line: 2, endLine: 4 });
+			}
+			expect(await resolveReference("DaySum")).toMatchObject({ name: "DaySum", script: "src/Snow/Sums.ssl", line: 1 });
+			expect(await resolveReference("Day.ssl.txt")).toBeNull();
+		} finally {
+			restore();
+		}
+	});
+
+	test("[REQ-13] a name with dots leads to the script it says, and to none where that one is not there", async () => {
+		setupPlanWorkspace();
+		const { restore } = rainAndSnow({ "src/Snow/Melt.ssl": ["Of", "Late"], "src/Rain.Days/DaySum.ssl": ["Before", "Of"], "src/Rain/DaySum.ssl": ["Of"], "src/Rain.Days/DayTotal.ssl.txt": ["Whole"] });
+		for (const file of ["Snow/DayList.ds", "Rain.Days/DayListOld.ds", "Rain.Days/DayList.ds", "Rain.Days/Levels.ds.txt"]) diskFiles.set(`/ws/src/${file}`, `SELECT 1 FROM ${file.split("/")[0]}\n`);
+		const found = async (ref: string) => {
+			const at = await resolveReference(ref);
+			return at && [at.script, at.line];
+		};
+		try {
+			expect(await found("Rain.Days.DaySum.Of")).toEqual(["src/Rain.Days/DaySum.ssl", 4]);
+			expect(await found("rain.daysum.of")).toEqual(["src/Rain/DaySum.ssl", 1]);
+			expect(await found("Rain.Days.DayList")).toEqual(["src/Rain.Days/DayList.ds", 1]);
+			// Others have a procedure or a file of that last name.
+			expect([await found("Rain.Weeks.WeekSum.Of"), await found("Snow.Days.DayList"), await found("Rain.Days.Day")]).toEqual([null, null, null]);
+			// A procedure that is not in its script yet leads to the script.
+			expect(await found("Rain.Days.DaySum.ToCome")).toEqual(["src/Rain.Days/DaySum.ssl", 1]);
+			// Files as they are handed out, with .txt behind their own ending.
+			expect(await found("Rain.Days.DayTotal")).toEqual(["src/Rain.Days/DayTotal.ssl.txt", 1]);
+			expect(await found("Rain.Days.DayTotal.Whole")).toEqual(["src/Rain.Days/DayTotal.ssl.txt", 1]);
+			expect(await resolveReference("src\\Rain.Days\\DayTotal.ssl.txt")).toMatchObject({ name: "DayTotal", script: "src/Rain.Days/DayTotal.ssl.txt" });
+			expect(await readProcedurePreview(undefined, { name: "Rain.Days.Levels" })).toMatchObject({ name: "Levels", script: "src/Rain.Days/Levels.ds.txt", code: "SELECT 1 FROM Rain.Days" });
+		} finally {
+			restore();
+		}
 	});
 
 	test("[REQ-18][REQ-19][REQ-20][REQ-23][REQ-24][CTR-06][ERR-09] B2: RO workspace blocks refine, writeSpec, answer, startBuild, discardRun & writeTests BEFORE spending LLM turns or writing", async () => {
@@ -738,10 +1015,9 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		}
 	});
 
-	test("[REQ-13] accepting a build records what its code calls, so that those calls are no difference", async () => {
+	test("[REQ-13] a build can be accepted when the tab of its plan was closed while it was reviewed", async () => {
 		const { planPath, planObj } = setupPlanWorkspace({ readOnly: false, built: true });
-		const calls = (session as any).scratchCalls;
-		(session as any).scratchCalls = async () => [{ from: "ValidateFields", target: "Lots.Lot.IsOpen", resolved: true }, { from: "ValidateFields", target: "Lots.Lot.Gone", resolved: false }];
+		diskFiles.delete("/ws/src/NewTarget.ssl");
 		updateAssist(planPath, {
 			run: {
 				planHash: planHash(planObj), prints: nodePrints(planObj), model: "ollama/qwen3", started: "2026-12-05T00:00:00Z", status: "done", tokens: 1, cost: 0, budget: { tokens: 400000 },
@@ -750,15 +1026,115 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 			} as any,
 		});
 		flush();
+		await reviewBuild(planPath);
+		flush();
+		diskFiles.set(planPath, documents.get(planPath)!.model.getValue());
+		documents.get(planPath)!.model.dispose();
+		documents.delete(planPath);
+		setState((s) => {
+			for (const g of s.groups) g.tabs = g.tabs.filter((tab) => tab !== planPath);
+			s.messages = [];
+		});
+		flush();
 		try {
-			await reviewBuild(planPath);
-			flush();
 			await review()!.onAccept(review()!.proposed);
 			flush();
-			const built = JSON.parse(documents.get(planPath)!.model.getValue()).built;
-			expect(built.units.find((u: any) => u.name === "ValidateFields").also).toEqual(["Lots.Lot.IsOpen"]);
+			expect(diskFiles.get("/ws/src/NewTarget.ssl")).toContain(":PROCEDURE ValidateFields;");
+			// Recorded in the plan, which is open again for it.
+			expect(JSON.parse(documents.get(planPath)!.model.getValue()).built.units.map((u: any) => u.name)).toContain("ValidateFields");
+			expect(snapshot(state).messages.map((m) => m.text)).toEqual(["Created src/NewTarget.ssl."]);
 		} finally {
-			(session as any).scratchCalls = calls;
+			closeReview();
+			flush();
+		}
+	});
+
+	test("[REQ-13] accepting a build records what its code calls, so that those calls are no difference", async () => {
+		const { scriptCalls, scratchCalls, scratchTree } = session as any;
+		const call = (target: string, script?: string, procedure?: string) => ({ from: "ValidateFields", target, resolved: Boolean(script), ...(script ? { to: { script: `/ws/${script}`, procedure } } : {}) });
+		const later = globalThis.setTimeout;
+		const inScript = [call("Lots.Lot.IsOpen", "src/Lots/Lot.ssl", "IsOpen"), call("Lots.Lot.Gone"), call("oGauge:Read", "src/Rain/Gauge.ssl", "Read"), call("Mean", "src/NewTarget.ssl", "Mean"), call("Days.Of", "Days.ssl", "Of")];
+		let edges = inScript;
+		const isWritten = () => diskFiles.has("/ws/src/NewTarget.ssl");
+		/** What the server says of a text that is meant for the script. Without one it does not say where the calls go. */
+		const plain = () => [{ from: "ValidateFields", target: "Lots.Lot.IsOpen", resolved: true }];
+		let answer: (text: string) => Promise<unknown> | unknown = () => edges;
+		/** Each text that was asked about, and whether the script had been written by then. */
+		let asked: { text: string; written: boolean }[] = [];
+		Object.assign(session, {
+			scriptCalls: async (uri: string) => (uri === "file:///ws/src/NewTarget.ssl" && isWritten() ? { name: "NewTarget", procedures: [{ name: "ValidateFields", line: 1 }], edges } : null),
+			scratchCalls: async (text: string, file?: string) => {
+				asked.push({ text, written: isWritten() });
+				return file === "/ws/src/NewTarget.ssl" ? answer(text) : plain();
+			},
+		});
+		/** What is recorded for the procedure when its build is accepted, and the plan with it. */
+		const accept = async (edited = (text: string) => text) => {
+			const { planPath, planObj } = setupPlanWorkspace({ readOnly: false, built: true });
+			diskFiles.delete("/ws/src/NewTarget.ssl");
+			asked = [];
+			updateAssist(planPath, {
+				run: {
+					planHash: planHash(planObj), prints: nodePrints(planObj), model: "ollama/qwen3", started: "2026-12-05T00:00:00Z", status: "done", tokens: 1, cost: 0, budget: { tokens: 400000 },
+					map: [{ node: "n2", unit: "ValidateFields" }], accepted: [],
+					units: [{ name: "ValidateFields", script: "src/NewTarget.ssl", signature: ":PROCEDURE ValidateFields;", nodes: ["n2"], status: "passed", attempts: 1, code: ":PROCEDURE ValidateFields;\n\t:RETURN .T.;\n:ENDPROC;" }],
+				} as any,
+			});
+			flush();
+			await reviewBuild(planPath);
+			flush();
+			await review()!.onAccept(edited(review()!.proposed));
+			flush();
+			// While it is accepted no other file can be opened: once the script is there, nothing is waited for.
+			expect(asked.filter((each) => each.written)).toEqual([]);
+			const plan = JSON.parse(documents.get(planPath)!.model.getValue());
+			return { also: plan.built.units.find((u: any) => u.name === "ValidateFields").also, told: async () => (await readDrift(monaco.Uri.file(planPath).toString(), plan)).filter((d: any) => d.unit === "ValidateFields").map((d: any) => d.message) };
+		};
+		try {
+			const { also, told } = await accept();
+			// By whole names, however the code writes them.
+			expect(also).toEqual(["Lots.Lot.IsOpen", "Rain.Gauge.Read", "src.NewTarget.Mean", "Days.Of"]);
+			expect(await told()).toEqual([]);
+			edges = [...inScript, call("oPillow:Read", "src/Snow/Pillow.ssl", "Read")];
+			expect(await told()).toEqual(["ValidateFields also calls oPillow:Read, which the chart does not show."]);
+			edges = inScript;
+			// Its own procedure by the whole name: the server looks for a file, which is not there yet.
+			(session as any).scratchTree = async () => ["ValidateFields", "Mean"].map((name, i) => ({ kind: "procedure", name, range: { start: { line: i * 4 }, end: { line: i * 4 + 2 } } }));
+			answer = () => [call("SRC.newtarget.mean")];
+			expect((await accept()).also).toEqual(["src.NewTarget.Mean"]);
+			// Another script's `Mean`, and the script itself, are not.
+			answer = () => [call("Other.NewTarget.Mean"), call("src.NewTarget")];
+			expect((await accept()).also).toBeUndefined();
+			(session as any).scratchTree = scratchTree;
+			// The last call was taken out in the review, where the proposed text has it still.
+			const taken = (text: string) => `${text}/* Checked by hand;\n`;
+			answer = (text) => (text.includes("by hand") ? [] : edges);
+			expect((await accept(taken)).also).toBeUndefined();
+			expect((await accept()).also).toHaveLength(4);
+			// A server that fails, or never answers, leaves the calls of the proposed text. Its four seconds are short ones here.
+			globalThis.setTimeout = ((run: () => void, ms = 0, ...more: unknown[]) => later(run, ms / 100, ...more)) as typeof setTimeout;
+			const silent = () => new Promise(() => {});
+			for (const fails of [silent, () => Promise.reject(new Error("gone"))]) {
+				answer = fails;
+				expect((await accept()).also).toEqual(["Lots.Lot.IsOpen"]);
+				answer = (text) => (text.includes("by hand") ? fails() : edges);
+				expect((await accept(taken)).also).toHaveLength(4);
+			}
+			globalThis.setTimeout = later;
+			// Where another project is opened meanwhile, nothing is written or recorded, and that one is told nothing.
+			answer = (text) => {
+				if (!text.includes("by hand")) return edges;
+				setState((s) => {
+					s.workspace = { root: "/other", name: "Other", folders: [{ path: "/other", name: "Other", primary: true, readOnly: false }] };
+					s.messages = [];
+				});
+				flush();
+				return edges;
+			};
+			expect([(await accept(taken)).also, isWritten(), snapshot(state).messages]).toEqual([undefined, false, []]);
+		} finally {
+			globalThis.setTimeout = later;
+			Object.assign(session, { scriptCalls, scratchCalls, scratchTree });
 			closeReview();
 			flush();
 		}
@@ -820,14 +1196,7 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		const { planObj } = setupPlanWorkspace({ readOnly: false });
 		diskFiles.set("/ws/src/Helper.ssl", ":PROCEDURE ValidateIt;\n:RETURN 1;\n:ENDPROC;\n:PROCEDURE Beside;\n:RETURN 2;\n:ENDPROC;\n");
 		const { workspaceSymbols, scratchTree } = session as any;
-		const { models } = snapshot(agent);
-		const { agentModel } = snapshot(state).settings;
-		const of = (id: string, context?: number) => ({ providerID: "ollama", id, name: id, local: true, tools: true, variants: [], context }) as any;
-		const use = (id: string) => {
-			setAgent((s) => { s.models = [of("small"), of("large", 512_000)]; });
-			setState((s) => { s.settings.agentModel = `ollama/${id}`; });
-			flush();
-		};
+		const { use, leave } = smallAndLarge();
 		(session as any).workspaceSymbols = async () => [{ name: "ValidateIt", kind: 12, location: { uri: "file:///ws/src/Helper.ssl", range: { start: { line: 0 }, end: { line: 0 } } } }];
 		(session as any).scratchTree = async () => ["ValidateIt", "Beside"].map((name, i) => ({ kind: "procedure", name, range: { start: { line: i * 3 }, end: { line: i * 3 + 2 } } }));
 		searchScanHits.push({ path: "/ws/src/Helper.ssl", line: 1, text: ":PROCEDURE ValidateIt;" });
@@ -844,9 +1213,7 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 			expect(small).not.toContain(":RETURN 1;");
 		} finally {
 			Object.assign(session, { workspaceSymbols, scratchTree });
-			setAgent((s) => { s.models = models; });
-			setState((s) => { s.settings.agentModel = agentModel; });
-			flush();
+			leave();
 		}
 	});
 
@@ -2312,7 +2679,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		let buttons: { x: number; y: number; width: number; height: number } | null = null;
 		const buttonsAt = (place: typeof buttons) => void (buttons = place);
 		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step; what is given a function is what the last step is made of), leaves the tab. Says where the chart stood then. */
-		const shown = async (size: { width: number; height: number }, ...keys: (string | ((part: (is: (props: any) => boolean) => any, wordsBox: () => { value: string; press: (key: string) => void }, chart: { part: (is: (props: any) => boolean) => any; press: (key: string) => void; way: (from: string, to: string) => any; point: (at: string | null) => void }) => void))[]) => {
+		const shown = async (size: { width: number; height: number }, ...keys: (string | ((part: (is: (props: any) => boolean) => any, wordsBox: () => { value: string; press: (key: string) => void }, chart: { part: (is: (props: any) => boolean) => any; press: (key: string) => void; way: (from: string, to: string) => any; point: (at: string | null) => void; step: (id: string) => any }) => void))[]) => {
 			let page: any;
 			const drawn = <T,>(draw: () => T): T => {
 				g.__sslCaptureJsx = true;
@@ -2349,8 +2716,8 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				};
 				for (const key of keys) {
 					if (typeof key === "function" || key === "click" || key === "dblclick") {
-						const all = part((props) => typeof props.children === "function" && Array.isArray(props.each) && props.each.includes("n3"));
 						const stepOf = (id: string) => {
+							const all = part((props) => typeof props.children === "function" && Array.isArray(props.each) && props.each.includes(id));
 							const one = runWithOwner(owner, () => drawn(() => all.children(id).props));
 							return runWithOwner(owner, () => drawn(() => one.children(() => one.when).props));
 						};
@@ -2362,6 +2729,8 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 								press: (pressed) => (page.props.onKeyDown({ ...event, key: pressed, target: {}, currentTarget: {} }), flush()),
 								/** The pointer comes over a step, or leaves the one it was at. */
 								point: (at) => (at ? stepOf(at).onMouseEnter() : step.onMouseLeave(), flush()),
+								/** What a step is made of, or the frame of a stage. */
+								step: stepOf,
 								way: (from, to) => {
 									const ways = part((props) => typeof props.children === "function" && Array.isArray(props.each) && props.each.some((k: unknown) => typeof k === "string" && k.includes(from) && k.includes(to)));
 									const way = runWithOwner(owner, () => drawn(() => ways.children(ways.each.find((k: string) => k.startsWith(from) && k.endsWith(to))).props));
@@ -2629,24 +2998,371 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		const { linkStepToCode } = await import("../src/view/plan/planBridge");
 		const titles: string[] = [];
 		quickPickHandler = async (opts) => (titles.push(opts.title), "Snow.Pillows.PillowLib.ChangeOf");
-		const link = async () => (expect(linkStepToCode()).toBe(true), await new Promise((next) => setTimeout(next, 20)), flush());
 		try {
 			const was = now("n2");
 			choose("n2");
 			await shown({ width: 1200, height: 800 }, async () => {
-				await link();
-				for (let tries = 0; tries < 200 && !now("n2").ref?.startsWith("Snow"); tries++) await new Promise((next) => setTimeout(next, 5));
+				expect(linkStepToCode()).toBe(true);
+				await settled(() => now("n2").ref?.startsWith("Snow"));
 			});
 			// The link alone: its words stay as they are.
 			expect(now("n2")).toEqual({ ...was, ref: "Snow.Pillows.PillowLib.ChangeOf" });
 			expect(titles).toEqual([`Code behind "${was.text}"`]);
-			choose("n1");
-			await shown({ width: 1200, height: 800 }, link);
-			expect(titles).toHaveLength(1);
-			expect([now("n1").kind, now("n1").ref]).toEqual(["start", undefined]);
-			expect(snapshot(state).messages.at(-1)?.text).toBe("Select the step that the code belongs to.");
+			for (const [id, kind] of [["n1", "start"], ["n3", "end"]] as const) {
+				choose(id);
+				setState((s) => void (s.messages = []));
+				await shown({ width: 1200, height: 800 }, async () => {
+					expect(linkStepToCode()).toBe(true);
+					await settled(() => snapshot(state).messages.length > 0 || titles.length > 1);
+				});
+				expect(snapshot(state).messages.map((m) => m.text)).toEqual(["Select the step that the code belongs to."]);
+				expect(titles).toHaveLength(1);
+				expect([now(id).kind, now(id).ref]).toEqual([kind, undefined]);
+			}
 		} finally {
 			quickPickHandler = null;
+			done();
+		}
+	});
+
+	/**
+	 * Draws a part of the window and looks through its elements: in a Show what it shows, in a For each of its rows.
+	 * `act` does something with what was found, before it is put away.
+	 */
+	const drawnIn = <T,>(what: () => unknown, look: (all: (is: (node: any) => boolean, within?: any) => any[]) => T, act: (found: T) => void = () => {}): T => {
+		const g = globalThis as any;
+		g.__sslCaptureJsx = true;
+		let end = () => {};
+		const inside = (node: any): any[] => {
+			if (Array.isArray(node)) return node.flatMap(inside);
+			const props = node?.props;
+			if (!props) return [];
+			if ("when" in props) return props.when ? inside(typeof props.children === "function" ? props.children(props.keyed ? props.when : () => props.when) : props.children) : inside(props.fallback);
+			if ("each" in props) return (props.each ?? []).flatMap((item: any, at: number) => inside(props.children(props.keyed === undefined ? item : () => item, () => at)));
+			return [node, ...(typeof props.children === "function" ? [] : inside(props.children))];
+		};
+		try {
+			const found = createRoot((dispose) => {
+				end = dispose;
+				const page = what();
+				return look((is, within = page) => inside(within).filter(is));
+			});
+			act(found);
+			return found;
+		} finally {
+			end();
+			delete g.__sslCaptureJsx;
+		}
+	};
+	const said = (node: any): string => (Array.isArray(node) ? node.map(said).join("") : typeof node === "string" || typeof node === "number" ? String(node) : node?.props && !("when" in node.props && !node.props.when) ? said(node.props.children) : "");
+	const pointer = { preventDefault() {}, stopPropagation() {}, clientX: 5, clientY: 5 };
+	/** What the menu of a step has, by a click with the right button; the first that answers to `take` is clicked. */
+	const menuOf = (step: { onContextMenu: (e: unknown) => void }, take?: RegExp) => {
+		const g = globalThis as any;
+		const own = g.HTMLElement;
+		g.HTMLElement ??= class {};
+		try {
+			step.onContextMenu(pointer);
+			flush();
+			return drawnIn(
+				RowMenu,
+				(all) => all((node) => node.type === "button" && node.props.role === "menuitem").map((item) => ({ name: said(all((node) => node.props.class === "menu-label", item)), press: item.props.onClick })),
+				(items) => take && items.find((item) => take.test(item.name))!.press(),
+			).map((item) => item.name);
+		} finally {
+			g.HTMLElement = own;
+		}
+	};
+
+	/** The chart with the steps of a survey of the snow, one of them with a note and code; and its steps as they are now. */
+	const snowChart = () => {
+		const chart = drawnChart();
+		const model = documents.get(chart.path)!.model;
+		const plan = () => JSON.parse(model.getValue());
+		const drawn = plan();
+		const at = drawn.nodes.findIndex((n: any) => n.id === "n2");
+		drawn.nodes[at] = { ...drawn.nodes[at], notes: "Only the courses above the lake.", ref: "Snow.Course.CourseLib.Depth" };
+		drawn.nodes.splice(at + 1, 0, { id: "n4", kind: "step", text: "Read the pillows" });
+		drawn.edges = [{ from: "n1", to: "n2" }, { from: "n2", to: "n4" }, { from: "n4", to: "n3" }];
+		model.setValue(JSON.stringify(drawn, null, 2));
+		flush();
+		/** Reads and changes the chart as another window or the agent does. */
+		const change = (to: (plan: any) => void) => {
+			const next = plan();
+			to(next);
+			model.setValue(printPlan(next));
+			flush();
+		};
+		const lock = (readOnly: boolean) => (setState((s) => void (s.workspace!.folders![0]!.readOnly = readOnly)), flush());
+		return { ...chart, plan, change, lock, step: (id: string) => plan().nodes.find((n: any) => n.id === id), wide: { width: 1200, height: 800 } };
+	};
+
+	/** The code of that project: two scripts with a procedure each, which the server finds by name. */
+	const snowCode = () => {
+		const code = { "/ws/src/Snow.Course/CourseLib.ssl": "Depth", "/ws/src/Snow.Pillows/PillowLib.ssl": "Weight" };
+		for (const [file, name] of Object.entries(code)) diskFiles.set(file, `:PROCEDURE ${name};\n:ENDPROC;\n`);
+		const { workspaceSymbols } = session as any;
+		const range = { start: { line: 0, character: 0 }, end: { line: 1, character: 9 } };
+		(session as any).workspaceSymbols = async (query: string) => Object.entries(code).flatMap(([file, name]) => (name.toLowerCase().includes(query.toLowerCase()) ? [{ name, kind: 12, location: { uri: `file://${file}`, range } }] : []));
+		setState((s) => void (s.project = { code: "src" } as any));
+		flush();
+		return () => {
+			(session as any).workspaceSymbols = workspaceSymbols;
+			setState((s) => void (s.project = null));
+			flush();
+		};
+	};
+
+	test("[REQ-08] the menu of a step links that step to code and takes the link away, and nothing else of the chart changes", async () => {
+		const { plan, step, shown, done, wide } = snowChart();
+		const codeGone = snowCode();
+		const before = plan();
+		const asked: string[] = [];
+		/** The rows with a check: the list opens on the first of them, and Enter takes it. */
+		let checked: string[] = [];
+		quickPickHandler = async (opts) => (asked.push(opts.title), (checked = opts.items.filter((item: any) => item.checked).map((item: any) => item.value)), "Snow.Pillows.PillowLib.Weight");
+		const links = (names: string[]) => names.filter((name) => /link to/i.test(name));
+		try {
+			await shown(wide, async (_, __, chart) => {
+				expect([links(menuOf(chart.step("n1"))), links(menuOf(chart.step("n3")))]).toEqual([[], []]);
+				expect(links(menuOf(chart.step("n4"), /^Link to/))).toEqual(["Link to code…"]);
+				await settled(() => Boolean(step("n4").ref));
+				expect([asked, checked]).toEqual([[`Code behind "Read the pillows"`], []]);
+				expect(plan()).toEqual({ ...before, nodes: before.nodes.map((n: any) => (n.id === "n4" ? { ...n, ref: "Snow.Pillows.PillowLib.Weight" } : n)) });
+				expect(links(menuOf(chart.step("n2"), /^Remove link/))).toEqual(["Link to other code…", "Remove link to code"]);
+				await settled(() => !step("n2").ref);
+				const { ref: gone, ...rest } = before.nodes.find((n: any) => n.id === "n2");
+				expect([gone, step("n2")]).toEqual(["Snow.Course.CourseLib.Depth", rest]);
+				expect(step("n4").ref).toBe("Snow.Pillows.PillowLib.Weight");
+				menuOf(chart.step("n4"), /^Link to other/);
+				await settled(() => asked.length === 2);
+				expect(checked).toEqual(["Snow.Pillows.PillowLib.Weight"]);
+			});
+		} finally {
+			codeGone();
+			quickPickHandler = null;
+			done();
+		}
+	});
+
+	test("[REQ-08] the code goes to the step it was asked for, whichever is chosen by then, and not into a chart that was locked", async () => {
+		const { plan, step, shown, done, wide, lock } = snowChart();
+		let meanwhile = () => {};
+		let left = 0;
+		quickPickHandler = async () => (meanwhile(), left++, "Snow.Pillows.PillowLib.Weight");
+		const before = plan();
+		try {
+			await shown(wide, async (_, __, chart) => {
+				meanwhile = () => lock(true);
+				menuOf(chart.step("n4"), /^Link to/);
+				await settled(() => left === 1);
+				lock(false);
+				expect(plan()).toEqual(before);
+				meanwhile = () => (chart.step("n4").onClick(pointer), flush());
+				menuOf(chart.step("n2"), /^Link to/);
+				await settled(() => step("n2").ref === "Snow.Pillows.PillowLib.Weight");
+				expect(step("n4")).toEqual(before.nodes.find((n: any) => n.id === "n4"));
+			});
+		} finally {
+			lock(false);
+			quickPickHandler = null;
+			done();
+		}
+	});
+
+	test("[REQ-04] a stage, its new name and a call are put into the chart as it has become while they were asked for", async () => {
+		const { plan, step, change, shown, done, wide } = snowChart();
+		let round = 0;
+		/** Somebody else writes in the chart while the question is open. */
+		const meanwhile = () => change((p) => void (p.nodes.find((n: any) => n.id === "n2").text = `Read the courses, round ${++round}`));
+		const words = () => step("n2").text;
+		askHandler = async (_, was) => (meanwhile(), was ? "Survey" : "Pillows");
+		quickPickHandler = async () => (meanwhile(), "Snow.Pillows.PillowLib.Weight");
+		try {
+			await shown(wide, async (_, __, chart) => {
+				menuOf(chart.step("n4"), /^Set stage group/);
+				await settled(() => Boolean(step("n4").group));
+				expect([words(), plan().groups.map((g: any) => g.name)]).toEqual(["Read the courses, round 1", ["Intake", "Pillows"]]);
+				expect(plan().groups.find((g: any) => g.id === step("n4").group).name).toBe("Pillows");
+				menuOf(chart.step("g1"), /^Rename stage/);
+				await settled(() => plan().groups.some((g: any) => g.name === "Survey"));
+				expect([words(), plan().groups.map((g: any) => g.name)]).toEqual(["Read the courses, round 2", ["Survey", "Pillows"]]);
+				activePlanBridge()!.addCall();
+				await settled(() => plan().nodes.length === 5);
+				expect([words(), plan().nodes.find((n: any) => n.kind === "call")?.ref]).toEqual(["Read the courses, round 3", "Snow.Pillows.PillowLib.Weight"]);
+			});
+		} finally {
+			askHandler = null;
+			quickPickHandler = null;
+			done();
+		}
+	});
+
+	test("[REQ-08] a stage whose new name is left empty is taken apart, and one whose box is left with Escape stays as it is", async () => {
+		const { plan, shown, done, wide } = snowChart();
+		const before = plan();
+		let answer: string | null = null;
+		const asked: unknown[] = [];
+		askHandler = async (title, was) => (asked.push([title, was]), answer);
+		try {
+			await shown(wide, async (_, __, chart) => {
+				menuOf(chart.step("g1"), /^Rename stage/);
+				await settled(() => asked.length === 1);
+				await Promise.resolve();
+				expect([plan(), asked]).toEqual([before, [["Rename stage (leave empty to ungroup)", "Intake"]]]);
+				answer = "";
+				menuOf(chart.step("g1"), /^Rename stage/);
+				await settled(() => !plan().groups?.length);
+				expect(plan()).toEqual({ ...before, groups: [], nodes: before.nodes.map(({ group: _, ...node }: any) => node) });
+			});
+		} finally {
+			askHandler = null;
+			done();
+		}
+	});
+
+	test("[REQ-04] a call goes behind the step it is dropped on or into the arrow, else behind the chosen step, by its whole name", async () => {
+		const { path, plan, change, shown, done, wide } = snowChart();
+		const codeGone = snowCode();
+		const before = plan();
+		const choose = (id: string) => (setState((s) => void (s.cursor = { ...s.cursor, line: 1 + documents.get(path)!.model.getValue().split("\n").findIndex((line) => line.includes(`"id": "${id}"`)) })), flush());
+		quickPickHandler = async (opts) => (await opts.find("Weight"), "Snow.Pillows.PillowLib.Weight");
+		type Chart = { part: (is: (props: any) => boolean) => any; step: (id: string) => any; way: (from: string, to: string) => any };
+		const made = (node: any, is: (props: any) => boolean): any => (Array.isArray(node) ? node.map((one) => made(one, is)).find(Boolean) : !node?.props ? undefined : is(node.props) ? node.props : (made(node.props.children, is) ?? made(node.props.fallback, is)));
+		/** Drags something over a step, or over the middle of the arrow between two, and lets go of it there. */
+		const drop = (chart: Chart, data: Record<string, string>, id: string, to?: string) => {
+			const [, x, y, scale] = /translate\(([-\d.]+),([-\d.]+)\) scale\(([-\d.]+)\)/.exec(chart.part((props) => Boolean(props.when) && /^translate\(.*scale/.test(props.children?.props?.transform ?? "")).children.props.transform)!.map(Number);
+			const box = made(chart.step(id).children, (props) => props.class === "node-shape" && "width" in props);
+			const ends = to && made(chart.way(id, to).children, (props) => props.class === "g-edge").d.match(/-?[\d.]+/g).map(Number);
+			const at = ends ? [(ends[0] + ends[2]) / 2, (ends[1] + ends[3]) / 2] : [box.x + box.width / 2, box.y + box.height / 2];
+			const event = { ...pointer, clientX: at[0]! * scale! + x!, clientY: at[1]! * scale! + y!, dataTransfer: { getData: (type: string) => data[type] ?? "", types: Object.keys(data) } };
+			const canvas = chart.part((props) => Boolean(props.onDrop));
+			canvas.onDragOver(event);
+			flush();
+			canvas.onDrop(event);
+			flush();
+		};
+		const weight = { [PROCEDURE_DRAG]: "Snow.Pillows.PillowLib.Weight" };
+		const ways = (...ids: string[]) => ids.slice(1).map((id, i) => `${ids[i]}>${id}`).sort();
+		try {
+			for (const [chosen, act, now] of [
+				["n4", (chart) => drop(chart, weight, "n2"), ways("n1", "n2", "new", "n4", "n3")],
+				["n4", (chart) => drop(chart, weight, "n1", "n2"), ways("n1", "new", "n2", "n4", "n3")],
+				["n4", (chart) => drop(chart, { [SHAPE_DRAG]: "call" }, "n2"), ways("n1", "n2", "new", "n4", "n3")],
+				["n2", () => activePlanBridge()!.addCall(), ways("n1", "n2", "new", "n4", "n3")],
+			] as [string, (chart: Chart) => void, string[]][]) {
+				change((p) => void Object.assign(p, structuredClone(before)));
+				choose(chosen);
+				await shown(wide, async (_, __, chart) => {
+					act(chart);
+					await settled(() => plan().nodes.length === before.nodes.length + 1);
+				});
+				const added = plan().nodes.find((n: any) => !before.nodes.some((was: any) => was.id === n.id));
+				expect([added.kind, added.text, added.ref]).toEqual(["call", "PillowLib.Weight", "Snow.Pillows.PillowLib.Weight"]);
+				expect(plan().edges.map((e: any) => [e.from, e.to].map((id) => (id === added.id ? "new" : id)).join(">")).sort()).toEqual(now);
+				expect(plan().nodes.filter((n: any) => n.id !== added.id)).toEqual(before.nodes);
+			}
+		} finally {
+			codeGone();
+			quickPickHandler = null;
+			done();
+		}
+	});
+
+	test("[REQ-08] the Palette offers a link to code for a step, and nothing of the kind for the start, the end or a locked chart", async () => {
+		const { path, step, change, lock, shown, done, wide } = snowChart();
+		const { NodeImplementation } = await import("../src/view/plan/PlanCodeDrilldown");
+		quickPickHandler = async () => "Snow.Pillows.PillowLib.Weight";
+		const choose = (id: string) => (setState((s) => void (s.cursor = { ...s.cursor, line: 1 + documents.get(path)!.model.getValue().split("\n").findIndex((line) => line.includes(`"id": "${id}"`)) })), flush());
+		/** The part about the code of the step that is chosen, as the Palette draws it: its button, what it says where there is no code, and the procedures. */
+		const offered = (press = false) => {
+			const { click, ...part } = drawnIn(
+				Palette,
+				(all) => {
+					const kind = said(all((node) => /^Selected \w+$/.test(said(node))).at(-1));
+					const [code] = all((node) => node.type === NodeImplementation);
+					if (!code) return { kind, id: null };
+					const drawn = code.type({ ...code.props, open: true });
+					const [button] = all((node) => node.type === "button" && /link to/i.test(said(node)), drawn);
+					const texts = (name: string) => all((node) => node.props.class === name, drawn).map(said);
+					return { kind, id: code.props.node.id, button: button ? said(button) : null, empty: texts("plan-impl-empty"), built: texts("plan-impl-fn"), click: button?.props.onClick };
+				},
+				(part) => press && part.click(),
+			);
+			return part;
+		};
+		const none = "No code is linked to this step yet.";
+		const look = async (id: string, part: ReturnType<typeof offered>) => (choose(id), await shown(wide, () => expect(offered()).toEqual(part)));
+		try {
+			const linked = { kind: "Selected step", id: "n2", button: "Link to other code…", empty: [], built: [] };
+			await look("n1", { kind: "Selected start", id: null });
+			await look("n3", { kind: "Selected end", id: null });
+			await look("n2", linked);
+			await look("n4", { ...linked, id: "n4", button: "Link to code…", empty: [`${none} Link what is there, or have it built from the Assistant tab.`] });
+			lock(true);
+			await look("n4", { ...linked, id: "n4", button: null, empty: [none] });
+			await look("n2", { ...linked, button: null });
+			lock(false);
+			// What was built for the end is shown, and not another link.
+			change((p) => void (p.built = { nodes: {}, units: [{ name: "Finish", script: "src/Snow/Survey.ssl", nodes: ["n3"], calls: [] }] }));
+			await look("n3", { kind: "Selected end", id: "n3", button: null, empty: [], built: ["Finish()"] });
+			await look("n1", { kind: "Selected start", id: null });
+			choose("n4");
+			await shown(wide, async () => {
+				offered(true);
+				await settled(() => step("n4").ref === "Snow.Pillows.PillowLib.Weight");
+			});
+		} finally {
+			lock(false);
+			quickPickHandler = null;
+			done();
+		}
+	});
+
+	test("[REQ-08] a script from the Explorer and a procedure from the list of them are put on the chart by the whole name they are called by", async () => {
+		const { plan, shown, done, wide } = snowChart();
+		const { groupWorkspaceProcedures, Objects } = await import("../src/view/panels/Objects");
+		const before = plan().nodes.map((n: any) => n.id);
+		const added = () => plan().nodes.filter((n: any) => !before.includes(n.id)).map((n: any) => [n.kind, n.text, n.ref]);
+		setState((s) => void (s.project = { code: "src" } as any));
+		flush();
+		/** What is made of a part, shown or not: a list that is empty while it is made still says how a row of it is. */
+		const made = (node: any, is: (node: any) => boolean): any => (Array.isArray(node) ? node.map((one) => made(one, is)).find(Boolean) : !node?.props ? undefined : is(node) ? node : (made(node.props.children, is) ?? made(node.props.fallback, is)));
+		const rowsOf = (node: any) => made(node, ({ props }) => "each" in props && typeof props.children === "function").props;
+		/** What a procedure of the list has with it when it is dragged. */
+		const dragged = (name: string, uri: string) => {
+			const data: Record<string, string> = {};
+			const symbol = { name, kind: 12, location: { uri, range: { start: { line: 0, character: 0 }, end: { line: 3, character: 0 } } } } as any;
+			const [script] = groupWorkspaceProcedures([symbol], { filter: "", limit: 9, canonicalize: canonical, relativePath: (path: string) => path.replace("/ws/", ""), isInsideWorkspace: () => true });
+			drawnIn(
+				() => {
+					const list = made(Objects(), (node) => node.type?.name === "Procedures");
+					const group = rowsOf(list.type(list.props)).children(() => script);
+					return rowsOf(group).children(() => script!.items[0]);
+				},
+				(all) => all((node) => Boolean(node.props.onDragStart))[0],
+				(row) => row.props.onDragStart({ dataTransfer: { setData: (type: string, value: string) => (data[type] = value) } }),
+			);
+			return data;
+		};
+		const drop = (chart: { part: (is: (props: any) => boolean) => any }, data: Record<string, string>) => {
+			chart.part((props) => Boolean(props.onDrop)).onDrop({ ...pointer, dataTransfer: { getData: (type: string) => data[type] ?? "", types: Object.keys(data) } });
+			flush();
+		};
+		try {
+			await shown(wide, (_, __, chart) => {
+				drop(chart, { [DRAG_TYPE["explorer-row"]]: "/ws/src/Snow.Pillows/PillowLib.ssl" });
+				expect(added()).toEqual([["call", "Snow.Pillows.PillowLib", "Snow.Pillows.PillowLib"]]);
+				drop(chart, dragged("Weight", "file:///ws/src/Snow.Pillows/PillowLib.ssl"));
+				expect(added()).toContainEqual(["call", "PillowLib.Weight", "Snow.Pillows.PillowLib.Weight"]);
+				expect(added()).toHaveLength(2);
+				// What is no code is no step, and that is said.
+				drop(chart, { [DRAG_TYPE["explorer-row"]]: "/ws/docs/Pillows.md" });
+				expect(added()).toHaveLength(2);
+				expect(snapshot(state).messages.at(-1)?.text).toBe("Only a script or a data source can be a step of a chart, and Pillows.md is neither.");
+			});
+		} finally {
+			setState((s) => void (s.project = null));
 			done();
 		}
 	});

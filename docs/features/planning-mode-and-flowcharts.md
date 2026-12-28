@@ -200,6 +200,21 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-28` | Dragged code | Its own name only | A procedure from Objects, or a file from the Explorer, is a step with its full name (`REQ-08`). |
 | `2026-12-28` | Category with a dot | Said to be missing | `Rain.Days.DaySum.Of` is found: a category is all before the script (`REQ-13`). |
 | `2026-12-28` | Older ticket | Warned of | A plan's ticket from before the first that is kept here is no warning. |
+| `2026-12-28` | Nothing fits | No code yet, it said | It says that nothing fits, and that a name like Category.Script.Procedure can be typed (`REQ-08`). |
+| `2026-12-28` | Name to be written | Last in the list | First in the list, but last while it is on the way to a name that is there (`REQ-08`). |
+| `2026-12-28` | Start and end | Asked for a link | The Palette offers a link only for a step that can have code, in a chart not locked (`REQ-08`). |
+| `2026-12-28` | Linked step | Compared if a call | Whatever its kind, its code is looked for, read aloud and told to the agent (`REQ-13`, `REQ-18`). |
+| `2026-12-28` | Same name elsewhere | Counted as the code | A script's call to its own `Of` is no call to the `Of` that a step is linked to (`REQ-13`). |
+| `2026-12-28` | Files with .txt | Link not recognised | A link to a `.ssl.txt`, `.srvscr.txt` or `.ds.txt` file is known and compared (`REQ-13`). |
+| `2026-12-28` | Code of other steps | Built again for it | A procedure that calls code another step is linked to is kept (`REQ-21`). |
+| `2026-12-28` | Whose method it is | By its last name | The server says where a call goes: a `Read` of another class is not the linked one (`REQ-13`). |
+| `2026-12-28` | Same name, new call | Not told | A new call to another script's `Mean` is told, also beside the linked `Mean` (`REQ-13`). |
+| `2026-12-28` | Script's own name | Any call counted | In `GaugeLoad`, a call to `DropOld` is no call to its procedure `GaugeLoad` (`REQ-13`). |
+| `2026-12-28` | Helper of that name | Procedure was kept | A procedure that is to call other code is built again, also with such a helper (`REQ-21`). |
+| `2026-12-28` | Code in the survey | Cut at 1,800 | The code of linked steps is cut only where the whole survey would be too long (`REQ-18`). |
+| `2026-12-28` | Search by letters | Typed name taken | Small letters look for a name; only one with its capitals is first as a new one (`REQ-08`). |
+| `2026-12-28` | Ends like another | The longer was taken | `Rivers.Gauge` is new beside `OldRivers.Gauge`, and is the first in the list (`REQ-08`). |
+| `2026-12-28` | Chart closed | Accepting refused | A build is accepted also when the tab of its chart was closed during the review (`REQ-13`). |
 
 ## 6. Verification & Traceability
 

@@ -7,7 +7,7 @@ import { csvRow } from "./csv";
 import { isForRelease } from "./releases";
 import { localDay } from "./dates";
 import { cellText, headingAnchor, shownLength } from "./docTables";
-import { frontMatter, one, plainMarkdown, quoteYamlText } from "./frontMatter";
+import { frontMatter, one, quoteYamlText } from "./frontMatter";
 import { documentHeadings } from "./markdownEdit";
 import { byName } from "./nameOrder";
 import { isBlocked, isCatalog, registryTitle, toneOf } from "./projectDocs";
@@ -471,7 +471,7 @@ function lookupMetaField(meta: Record<string, string> | undefined, ...keys: stri
 
 /**
  * Wraps sanitized rendered HTML in a clean standalone print-ready HTML document
- * suitable for saving, emailing, or Print -> Save as PDF.
+ * suitable for saving, emailing, or Print -> Save as PDF. `anchor` is where a link to its title leads.
  */
 export function buildPrintableHtml(
 	title: string,
@@ -479,6 +479,7 @@ export function buildPrintableHtml(
 	subtitle?: string,
 	metaHtml?: string,
 	meta?: Record<string, string>,
+	anchor = headingAnchor(title),
 ): string {
 	const pageTitle = lookupMetaField(meta, "title") || title;
 	const version = lookupMetaField(meta, "version");
@@ -644,7 +645,7 @@ export function buildPrintableHtml(
 </head>
 <body>
 <main>
-${subtitle ? `<header class="doc-banner"><h1 id="${escapeHtml(headingAnchor(title))}">${escapeHtml(title)}</h1><p>${escapeHtml(subtitle)}</p></header>` : ""}
+${subtitle ? `<header class="doc-banner"><h1 id="${escapeHtml(anchor)}">${escapeHtml(title)}</h1><p>${escapeHtml(subtitle)}</p></header>` : ""}
 ${metaHtml ?? ""}
 ${bodyHtml}
 </main>
@@ -1490,18 +1491,46 @@ export type TicketPacketInput = {
 };
 
 /**
+ * What a heading says, for a place that shows no Markdown: a link by name is written as it is read, and the number of a
+ * footnote stays out of it. A tag is a mark where it is closed again or needs no closing. One that stands alone is a word
+ * of the author's, as in "<station>.csv", and so is a character by a name that nothing here knows.
+ */
+function saidPlainly(heading: string, isNote: (id: string) => boolean): string {
+	const isMark = (closes: string, name: string) => /^(?:br|wbr|img)$/i.test(name) || new RegExp(`<${closes ? "" : "/"}${name}(?=[\\s/>])`, "i").test(heading);
+	return cellText(
+		replaceOutsideInlineCode(heading, (words) =>
+			words
+				.replace(/(?<!\\)\[\^([^\]\s]+)\]/g, (mark, id: string) => (isNote(id) ? "" : mark))
+				.replace(/(?<!\\)<(\/?)([a-z][\w-]*)(?=[\s/>])/gi, (tag, closes: string, name: string) => (isMark(closes, name) ? tag : `&lt;${closes}${name}`))
+				.replace(/(?<!\\)&([a-z]\w*;)/gi, (entity, name: string) => (cellText(entity) === "\ufffd" ? `&amp;${name}` : entity)),
+		),
+	);
+}
+
+/**
  * A document's title for a page that stands by itself, and the text under it. A document that opens with a heading of its
  * own has said its title: with the file's name above that it had two. A title property that says something else stays above it.
+ * `anchor` is where a link to that heading leads, as the app writes one.
  */
-export function titledOnce(text: string, fileName: string): { title: string; text: string } {
+export function titledOnce(text: string, fileName: string): { title: string; text: string; anchor?: string } {
 	const own = one(frontMatter(text).values.title)?.trim() ?? "";
 	const [first] = documentHeadings(text);
 	const lines = text.split("\n");
 	const opens = first?.level === 1 && !lines.slice(frontMatter(text).lines, first.line - 1).some((line) => line.trim());
-	const said = opens ? plainMarkdown(first.text).trim() : "";
-	if (!said || (own && own.toLowerCase() !== said.toLowerCase())) return { title: own || fileName, text };
+	const isNote = (id: string) => lines.some((line) => line.startsWith(`[^${id}]:`));
+	const said = opens ? saidPlainly(first.text, isNote) : "";
+	if (!said || (own && saidPlainly(own, isNote).toLowerCase() !== said.toLowerCase())) return { title: own || fileName, text };
 	lines.splice(first!.line - 1, 1);
-	return { title: said, text: lines.join("\n") };
+	return { title: said, text: lines.join("\n"), anchor: first!.anchor };
+}
+
+/**
+ * The page under a title that was the document's first heading. The headings there were counted without it, and one that
+ * says the same as the title had the title's anchor too: a link to "#rain-1" led nowhere.
+ */
+export function anchoredUnder(anchor: string, html: string): string {
+	let count = 0;
+	return html.replace(/(<h[1-6]\b[^>]* id=")([^"]*)(?=")/g, (whole, tag: string, id: string) => (id === (count ? `${anchor}-${count}` : anchor) ? `${tag}${anchor}-${++count}` : whole));
 }
 
 /** Demotes ATX headings inside an embedded Markdown body so its highest heading starts at `minLevel` (respecting fenced code blocks). */

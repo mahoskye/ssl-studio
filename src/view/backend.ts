@@ -260,6 +260,28 @@ export function existsBy(sizes: (paths: string[]) => Promise<Record<string, numb
 /** Whether a workspace file is there (`existsBy`, asked of the backend). */
 export const fileExists = (path: string): Promise<boolean> => existsBy(backend.sizes, backend.read, path);
 
+/**
+ * Says that the person has made a new file or folder here, by its path (from the project's folder, where it is not whole).
+ * Of files that come from git or another program nothing is said. It is told by the calls that make one, whatever in the
+ * app asked for it.
+ */
+export const fileMade = (() => {
+	const listeners = new Set<(path: string) => void>();
+	return {
+		fire: (path: string) => listeners.forEach((l) => l(path)),
+		listen: (l: (path: string) => void) => (listeners.add(l), () => void listeners.delete(l)),
+	};
+})();
+/** What a call has made: a write makes the file when none was there, and an import and the set-up of a project say what they put here. */
+const imported = (_: unknown, answer: any): string[] => (answer?.path && !answer.conflict ? [answer.path] : []);
+const MAKES: Partial<Record<keyof BackendApi, (path: unknown, answer: any) => string[]>> = {
+	create: (path) => [String(path)],
+	write: (path, answer) => (answer?.made ? [String(path)] : []),
+	importDocFile: imported,
+	importDocxBytes: imported,
+	setupProject: (_, answer) => answer ?? [],
+};
+
 /** `backend.read(path)` and so on: every BackendApi method, called remotely. */
 export const backend = new Proxy({} as BackendApi, {
 	get: (_target, method) => {
@@ -268,7 +290,13 @@ export const backend = new Proxy({} as BackendApi, {
 			if (!caller) return Promise.reject(new Error("backend not connected"));
 			let end = args.length;
 			while (end > 0 && args[end - 1] === undefined) end--;
-			return caller(method, end === args.length ? args : args.slice(0, end));
+			const asked = caller(method, end === args.length ? args : args.slice(0, end));
+			const makes = MAKES[method as keyof BackendApi];
+			if (!makes) return asked;
+			return asked.then((answer) => {
+				makes(args[0], answer).forEach(fileMade.fire);
+				return answer;
+			});
 		};
 	},
 });
