@@ -165,6 +165,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 					for (const cb of [...changeListeners]) cb();
 				},
 				getEOL: () => "\n",
+				detectIndentation() {},
 				isDisposed: () => disposed,
 				dispose: () => {
 					if (disposed) return;
@@ -227,6 +228,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 		setModelMarkers() {},
 		getModelMarkers: () => [],
 		getModels: () => [...activeMockModels],
+		getModel: (uri: any) => [...activeMockModels].find((m) => String(m.uri) === String(uri)) ?? null,
 		defineTheme() {},
 		setTheme() {},
 	}),
@@ -1008,6 +1010,40 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		} finally {
 			(session as any).analyze = analyzed;
 			onAgentAskHook = null;
+			closeReview();
+			flush();
+		}
+	});
+
+	test("[REQ-13] a build can be accepted when the tab of its plan was closed while it was reviewed", async () => {
+		const { planPath, planObj } = setupPlanWorkspace({ readOnly: false, built: true });
+		diskFiles.delete("/ws/src/NewTarget.ssl");
+		updateAssist(planPath, {
+			run: {
+				planHash: planHash(planObj), prints: nodePrints(planObj), model: "ollama/qwen3", started: "2026-12-05T00:00:00Z", status: "done", tokens: 1, cost: 0, budget: { tokens: 400000 },
+				map: [{ node: "n2", unit: "ValidateFields" }], accepted: [],
+				units: [{ name: "ValidateFields", script: "src/NewTarget.ssl", signature: ":PROCEDURE ValidateFields;", nodes: ["n2"], status: "passed", attempts: 1, code: ":PROCEDURE ValidateFields;\n\t:RETURN .T.;\n:ENDPROC;" }],
+			} as any,
+		});
+		flush();
+		await reviewBuild(planPath);
+		flush();
+		diskFiles.set(planPath, documents.get(planPath)!.model.getValue());
+		documents.get(planPath)!.model.dispose();
+		documents.delete(planPath);
+		setState((s) => {
+			for (const g of s.groups) g.tabs = g.tabs.filter((tab) => tab !== planPath);
+			s.messages = [];
+		});
+		flush();
+		try {
+			await review()!.onAccept(review()!.proposed);
+			flush();
+			expect(diskFiles.get("/ws/src/NewTarget.ssl")).toContain(":PROCEDURE ValidateFields;");
+			// Recorded in the plan, which is open again for it.
+			expect(JSON.parse(documents.get(planPath)!.model.getValue()).built.units.map((u: any) => u.name)).toContain("ValidateFields");
+			expect(snapshot(state).messages.map((m) => m.text)).toEqual(["Created src/NewTarget.ssl."]);
+		} finally {
 			closeReview();
 			flush();
 		}

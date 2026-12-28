@@ -919,7 +919,7 @@ export async function reviewBuild(path: string) {
 				throw new Error(readOnlyPlanMessage(path, `write ${script}`, full) ?? `${script} is in a read-only workspace folder.`);
 			}
 			// The plan records this, so it must be open; the script is what you see afterwards.
-			if (!planOf(path)) await openFile(path);
+			if (!planOf(path)) await openFile(path, { duringReview: true });
 			if (!active()) return;
 			// Asked while nothing is written yet, of the text that was changed in the review. Until this function ends no
 			// other file can be opened: with the script there already, the app seemed to stand still for as long as the server took.

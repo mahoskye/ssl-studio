@@ -214,6 +214,7 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-28` | Code in the survey | Cut at 1,800 | The code of linked steps is cut only where the whole survey would be too long (`REQ-18`). |
 | `2026-12-28` | Search by letters | Typed name taken | Small letters look for a name; only one with its capitals is first as a new one (`REQ-08`). |
 | `2026-12-28` | Ends like another | The longer was taken | `Rivers.Gauge` is new beside `OldRivers.Gauge`, and is the first in the list (`REQ-08`). |
+| `2026-12-28` | Chart closed | Accepting refused | A build is accepted also when the tab of its chart was closed during the review (`REQ-13`). |
 
 ## 6. Verification & Traceability
 

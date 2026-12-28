@@ -18693,6 +18693,17 @@ export const breaks: readonly Break[] = [
 		test: "test/r2aLspAndMonaco.test.ts",
 		name: "each call of a script has the file that it goes to, and the procedure there, whatever the code writes",
 	},
+	{
+		task: "plan",
+		what: "The tab of a chart is closed while its build is reviewed, and the build cannot be accepted any more",
+		spec: "planning-mode-and-flowcharts",
+		id: "REQ-13",
+		file: "src/view/plan/buildRun.ts",
+		find: "if (!planOf(path)) await openFile(path, { duringReview: true });",
+		replace: "if (!planOf(path)) await openFile(path);",
+		test: "test/planningModeViewAssurance.test.ts",
+		name: "[REQ-13] a build can be accepted when the tab of its plan was closed while it was reviewed",
+	},
 ];
 
 /** A file's text with the break in it. */
