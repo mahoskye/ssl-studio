@@ -328,6 +328,7 @@ and interactive controls live in the History panel UI.
 | `2026-12-13` | Cycle 3 QA PASS | — | Fresh Pass 4 qa-evaluator PASS (55/55) on Bun 1.4.4, 18-file CI sweep & live Chromium. |
 | `2026-12-16` | ADR 0060 | Old snapshot files | `.txt` snapshots and databases under a symlink's path are no longer read. |
 | `2026-12-26` | Click on a commit | Against the file now | It shows what the commit changed. A mode that was pressed goes for every row. |
+| `2026-12-28` | Another file's entry | The bare name | The notice gives the path in the project when the open file has the same name (`REQ-12`). |
 
 ---
 

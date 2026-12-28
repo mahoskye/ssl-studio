@@ -309,6 +309,7 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Empty clone | Nothing new, it said | A fetch says what is to be pulled, and the button offers it (`REQ-21`). |
 | `2026-12-28` | Staged, no commit | Commit it, it said | Unstage it and move it away: a commit of one's own would be a second history (`ERR-11`). |
 | `2026-12-28` | Stash, subfolder | New files not seen | Git tells which are back, also links and files with other line ends (`REQ-09`). |
+| `2026-12-28` | Folder while pulling | Pulling, for ever | The step ends with what git said when a folder comes to the project meanwhile (`REQ-21`). |
 
 ## 6. Verification & Traceability
 

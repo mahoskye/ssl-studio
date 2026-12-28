@@ -316,6 +316,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-27` | Uneven table | Not found as one | Lines set in by up to three blanks more or less are of one table (`REQ-03`). |
 | `2026-12-27` | Shown for reading | Nothing, no word | A command that would change a document in Read, or a CSV file, says why not (`REQ-03`). |
 | `2026-12-28` | Typing in Read | No letter, no word | It says that nothing was written, and `Write in it` turns the document (`REQ-01`). |
+| `2026-12-28` | Line of brackets | Late at each letter | Pairs are found in one pass, so a long line of open ones holds nothing up (`REQ-02`). |
 
 ---
 
