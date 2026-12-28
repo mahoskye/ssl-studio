@@ -1,6 +1,6 @@
 // Fetch, pull and push, and the last commit while it is still only here (ADR 0022): what each can come to, and
 // what git's own words mean for whoever has to do something about them. No process: text in, words out.
-import { branchLabel, branchName, namesSaid, type GitStatus } from "./gitStatus";
+import { branchLabel, branchName, listSaid, type GitStatus } from "./gitStatus";
 
 export type RemoteStep = "fetch" | "pull" | "push";
 
@@ -89,28 +89,48 @@ export function fetchSaid(waiting: number, { branches, goneOn, tags }: ReturnTyp
 /** An address without the name and password someone may have written into it. */
 export const withoutSecrets = (said: string) => said.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1");
 
+/** What git says before it names files that stop it, and what that comes to. It names each after a tab, from the top of the repository. */
+const STOPPED_BY = [
+	["changed", /local changes to the following files would be/i],
+	["unknown", /untracked working tree files would be/i],
+	["folders", /directories would lose untracked files/i],
+] as const;
+/** Git cuts what it says at 4,096 bytes, in the middle of a name: a list that is nearly as long is not the whole of it. */
+const CUT_AT = 3_800;
+
 /**
  * Where git stopped because it would write over what is here: which files those are, and what to do about them. "" where it
- * stopped for something else. Git names them, each after a tab, under a line that says whether it knows them; before a
- * rebase it names none. A locked folder takes no commit, no stash and no moving of files, so it is unlocked before (ADR 0117).
+ * stopped for something else. `lead` says what did not happen, and `then` ends the advice. A locked folder takes no commit,
+ * no stash and no moving of files, so it is unlocked before (ADR 0117).
  */
-function inTheWay(step: RemoteStep | "switch", said: string, locked: boolean): string {
-	if (!/would be overwritten by (merge|checkout)|cannot pull with rebase/i.test(said)) return "";
-	const [changed, unknown]: [string[], string[]] = [[], []];
-	let under = changed;
+export function inTheWay(lead: string, said: string, then: string, locked = false): string {
+	if (!/would be (?:overwritten|removed) by|would lose untracked files|cannot pull with rebase/i.test(said)) return "";
+	const found = { changed: new Set<string>(), unknown: new Set<string>(), folders: new Set<string>() };
+	let under: Set<string> | undefined;
 	for (const line of said.split(/\r?\n/)) {
-		if (line.startsWith("\t")) under.push(line.slice(1));
-		else under = /untracked/i.test(line) ? unknown : changed;
+		// It names a path once for each file that would come into it.
+		if (line.startsWith("\t")) under?.add(line.slice(1));
+		else under = found[STOPPED_BY.find(([, words]) => words.test(line))?.[0] as keyof typeof found];
 	}
-	const [has, is] = [changed.length === 1 ? "has" : "have", unknown.length === 1 ? "is" : "are"];
-	const facts = [...(changed.length ? [`${namesSaid(changed)} ${has} changes that are not committed`] : []), ...(unknown.length ? [`${namesSaid(unknown)} ${is} here already and not in git`] : [])];
-	const settle = !unknown.length ? "commit or stash them" : changed.length ? `commit or stash the changes, move ${namesSaid(unknown)} away` : `move ${unknown.length === 1 ? "it" : "them"} away`;
-	const todo = `${locked ? "unlock the folder first, " : ""}${settle}, then ${step} again.`;
-	return `Could not ${step}. ${facts.join(", and ") || "It would change files you have uncommitted changes in"}. ${todo[0]!.toUpperCase()}${todo.slice(1)}`;
+	const named = (paths: Set<string>) => {
+		const all = [...paths];
+		const cut = new TextEncoder().encode(all.join("\n\t")).length > CUT_AT;
+		return { said: listSaid(cut ? all.slice(0, -1) : all, cut), one: all.length === 1 };
+	};
+	const [changed, unknown, folders] = [named(found.changed), named(found.unknown), named(found.folders)];
+	const facts = [
+		...(changed.said ? [`${changed.said} ${changed.one ? "has" : "have"} changes that are not committed`] : []),
+		...(unknown.said ? [`${unknown.said} ${unknown.one ? "is" : "are"} here already and not in git`] : []),
+		...(folders.said ? [`${folders.said} ${folders.one ? "is a folder with files" : "are folders with files"} that are not in git`] : []),
+	];
+	// Before a rebase, or for something that is staged, it says that there are changes and does not name them all.
+	const settle = [...(changed.said || !facts.length ? [facts.length > 1 ? "commit or stash the changes" : "commit or stash them"] : []), ...(unknown.said || folders.said ? [facts.length > 1 ? "move away what is not in git" : unknown.one ? "move it away" : "move them away"] : [])];
+	const todo = `${locked ? "unlock the folder first, " : ""}${settle.join(", ")}${then}.`;
+	return `${lead} ${facts.join(", and ") || "There are changes here that are not committed"}. ${todo[0]!.toUpperCase()}${todo.slice(1)}`;
 }
 
-/** Why a locked folder was not switched. Git's own words say to commit or to stash, and the lock refuses both. */
-export const lockedSwitchTrouble = (said: string): string => inTheWay("switch", said, true) || said;
+/** Why a branch, a tag or a commit was not switched to. */
+export const switchTrouble = (said: string, locked: boolean): string => inTheWay("Could not switch.", said, ", then switch again", locked) || said;
 
 /** What to do about a step that failed, in plain words, with git's own where they are not known here. */
 export function remoteTrouble(step: RemoteStep, said: string, locked = false): string {
@@ -124,7 +144,7 @@ export function remoteTrouble(step: RemoteStep, said: string, locked = false): s
 	if (/Could not resolve host|Could not resolve hostname|Failed to connect|Connection (refused|timed out|reset)|Network is unreachable|unable to access .*timed out/i.test(clean))
 		return `${lead}${there === " the remote" ? " The remote" : ` ${host}`} did not answer. Check the network or VPN, then try again.`;
 	if (/timed out after/i.test(clean)) return `${lead} Git gave no answer in time. It may be waiting for a sign-in: try git ${step} in the terminal.`;
-	return inTheWay(step, clean, locked) || `${lead} Git said: ${clean || "nothing"}`;
+	return inTheWay(lead, clean, `, then ${step} again`, locked) || `${lead} Git said: ${clean || "nothing"}`;
 }
 
 /** Why the last commit cannot be changed or undone from here; "" when it can. */

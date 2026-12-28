@@ -189,7 +189,7 @@ describe("a repository in a locked folder", () => {
 		answer();
 	});
 
-	test("[REQ-12] that was locked with something unsaved in it asks about that text before a pull, and leaves it", async () => {
+	test("[REQ-12] that was locked with something unsaved in it asks about that text before a pull or a switch, offers no saving, and leaves it", async () => {
 		await open(repo("ours", false), repo("base", false, { behind: 1 }));
 		const lib = "/base/Lib.ssl";
 		files.disk.set(lib, { text: ":RETURN 1;\n", mtime: 1 });
@@ -198,14 +198,41 @@ describe("a repository in a locked folder", () => {
 		flush();
 		setState((s) => void (s.workspace!.folders![1]!.readOnly = true));
 		flush();
-		const unsaved = ["Lib.ssl has unsaved changes before pulling. Save first?", ["Save all & continue", "Continue without saving"]];
-		answers = { Pull: "yes" };
+		const [GO, SAVE] = ["Continue without saving", "Save all & continue"];
+		const place = { ref: "refs/tags/v1", name: "v1" };
+		const steps = [
+			{ go: () => gitRemoteForRepo("pull", "/base"), first: [pull("base"), ["Pull"]], what: "pulling", does: ["gitRemote", "pull", { locked: true }, "/base"] },
+			{ go: () => gitCheckoutAtForRepo("/base", place), first: [goTo("base", "v1"), ["Switch"]], what: "switching to v1", does: ["gitCheckoutAt", place.ref, "/base", true] },
+		];
+		for (const { go, first: before, what, does } of steps) {
+			asked.length = done.length = 0;
+			answers = { Pull: "yes", Switch: "yes" };
+			await go();
+			expect([asked, done]).toEqual([[before, [`Lib.ssl has unsaved changes before ${what}. They cannot be saved in a read-only folder, and stay in the editor.`, [GO]]], []]);
+			answers[GO] = "yes";
+			await go();
+			expect(done).toEqual([does]);
+			expect([textOf(lib), dirty(lib), files.written]).toEqual(["/* Mine;\n:RETURN 1;\n", true, []]);
+		}
+		// Of two in one repository, one in a locked folder and one beside it, what can be saved is.
+		const beside = "/base/src/Rain.ssl";
+		files.disk.set(beside, { text: ":RETURN 2;\n", mtime: 1 });
+		setState((s) => {
+			s.workspace!.folders![1]!.path = "/base/lib";
+			s.workspace!.folders!.push({ path: "/base", name: "base", primary: false, readOnly: false } as any);
+		});
+		flush();
+		const locked = "/base/lib/Snow.ssl";
+		files.disk.set(locked, { text: ":RETURN 3;\n", mtime: 1 });
+		setState((s) => void (s.workspace!.folders![1]!.readOnly = false));
+		for (const path of [beside, locked]) await openFile(path, { keep: true }), typeInto(path, "/* Mine;\n");
+		setState((s) => void (s.workspace!.folders![1]!.readOnly = true));
+		flush();
+		asked.length = done.length = 0;
+		answers = { Pull: "yes", [SAVE]: "yes" };
 		await gitRemoteForRepo("pull", "/base");
-		expect([asked, done]).toEqual([[[pull("base"), ["Pull"]], unsaved], []]);
-		answers["Continue without saving"] = "yes";
-		await gitRemoteForRepo("pull", "/base");
-		expect(done).toEqual([["gitRemote", "pull", { locked: true }, "/base"]]);
-		expect([textOf(lib), dirty(lib), files.written]).toEqual(["/* Mine;\n:RETURN 1;\n", true, []]);
+		expect([asked.at(-1), done.length]).toEqual([["Lib.ssl, Rain.ssl, Snow.ssl have unsaved changes before pulling. Save first?", [SAVE, GO]], 1]);
+		expect([files.written.map(({ path }) => path), dirty(locked)]).toEqual([[lib, beside], true]);
 	});
 
 	test("[REQ-22] that was locked a moment ago, itself or a folder in it, is not offered to push to, and is marked where one to fetch is asked for", async () => {

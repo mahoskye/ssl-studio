@@ -293,6 +293,9 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Stage and commit? | Names some files | The question also names the changed files that stay out (`REQ-08`). |
 | `2026-12-28` | Locked folder, graph | No Fetch, no switch | Fetch stands at its head, and an older commit's menu switches to it (`REQ-12`, ADR 0117). |
 | `2026-12-28` | Changes in the way | Commit or stash them | A locked folder says which files, and to unlock it first (`ERR-06`, ADR 0117). |
+| `2026-12-28` | Files in the way | Told four ways | Switch, pull, merge, cherry-pick, revert and stash name them, with their folders (`ERR-06`). |
+| `2026-12-28` | Very many in the way | A wrong number | Git names only some of them, so it says "and many more files" (`ERR-06`). |
+| `2026-12-28` | Unsaved, but locked | Saving was offered | It says that the text cannot be saved there and stays in the editor (`REQ-12`). |
 
 ## 6. Verification & Traceability
 

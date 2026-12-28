@@ -57,7 +57,7 @@ describe("branches are made and merged here", () => {
 			put("src/Due.ssl", ":RETURN 3;\n");
 			put("src/Sheet.ssl", ":RETURN 3;\n");
 			// What is not committed yet stands in the way: said, and nothing touched.
-			expect((await git.merge("pipettes", undefined, "commit")).message).toContain("Commit or stash them first");
+			expect((await git.merge("pipettes", undefined, "commit")).message).toBe("pipettes was not merged. src/Due.ssl and src/Sheet.ssl have changes that are not committed. Commit or stash them first.");
 			sh("commit", "-qam", "three");
 
 			expect(await git.merge("pipettes")).toMatchObject({ ok: false, conflict: true });
@@ -129,7 +129,7 @@ describe("a stash takes what is meant", () => {
 			put("src/Due.ssl", ":RETURN 2;\n");
 			await git.stash("push", "mine");
 			put("src/Due.ssl", ":RETURN 3;\n");
-			expect((await git.stash("pop")).message).toBe('The stash "mine" was not put back: it changes files that have changes here not committed yet. Commit or stash them first.');
+			expect((await git.stash("pop")).message).toBe('The stash "mine" was not put back. src/Due.ssl has changes that are not committed. Commit or stash them first.');
 			sh("commit", "-qam", "three");
 			expect((await git.stash("pop")).message).toBe('The stash "mine" is back, and in some files it met other changes: settle those. The stash is kept until you drop it.');
 		});
@@ -898,7 +898,12 @@ describe("one commit is brought over, and a release has its tag", () => {
 			await mended(at, ":RETURN 3;\n");
 			at.put("src/Due.ssl", ":RETURN 4;\n");
 			at.sh("commit", "-qam", "DEMO-4 Four");
-			const stop = await at.git.revert(at.sh("rev-parse", "HEAD~1").trim());
+			const before = at.sh("rev-parse", "HEAD~1").trim();
+			at.put("src/Due.ssl", ":RETURN 5;\n");
+			const barred = await at.git.revert(before);
+			expect([barred.ok, barred.conflict, barred.message.slice(barred.message.indexOf(" was not"))]).toEqual([false, undefined, " was not reverted. src/Due.ssl has changes that are not committed. Commit or stash them first."]);
+			at.sh("checkout", "--", "src/Due.ssl");
+			const stop = await at.git.revert(before);
 			expect([stop.ok, stop.conflict]).toEqual([false, true]);
 			expect(stop.message).toContain("Due.ssl is in conflict. Settle it, then commit.");
 			expect((await at.git.status())!.step).toBe("revert");
@@ -914,7 +919,10 @@ describe("one commit is brought over, and a release has its tag", () => {
 			await mended(at, ":RETURN 3;\n");
 			const [mend] = await at.git.commitsToPick("maint");
 			at.put("src/Due.ssl", ":RETURN 4;\n");
-			expect((await at.git.cherryPick(mend!.sha)).message).toContain("Commit or stash them first");
+			expect((await at.git.cherryPick(mend!.sha)).message).toBe(`${mend!.shortSha} "DEMO-2 The due day is right" was not brought over. src/Due.ssl has changes that are not committed. Commit or stash them first.`);
+			at.sh("add", "src/Due.ssl");
+			expect((await at.git.cherryPick(mend!.sha)).message).toBe(`${mend!.shortSha} "DEMO-2 The due day is right" was not brought over. There are changes here that are not committed. Commit or stash them first.`);
+			at.sh("reset", "-q");
 			at.sh("checkout", "--", "src/Due.ssl");
 
 			const stop = await at.git.cherryPick(mend!.sha);

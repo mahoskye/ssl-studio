@@ -2998,7 +2998,8 @@ async function resolveGitCommandRepo(
 
 /**
  * Confirms what to do with open dirty files in the target repository before switching branches or mutating stash (Q1, ADR 0009).
- * Returns false if the user cancels, if the workspace switches mid-dialog, or if saving a dirty file fails.
+ * Returns false if the user cancels, if the workspace switches mid-dialog, or if saving a dirty file fails. What is
+ * in a locked folder cannot be saved, so that is not offered: it stays in the editor as it is typed.
  */
 async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot?: string, expectedWsId?: string, only?: readonly string[]): Promise<boolean> {
 	const { gitWorkspaceIdentity, repoRootsFor } = await import("./git");
@@ -3014,13 +3015,14 @@ async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot
 	const extra = dirtyPaths.length > 4 ? ` and ${dirtyPaths.length - 4} more` : "";
 	const SAVE_AND_GO = "Save all & continue";
 	const CONTINUE = "Continue without saving";
+	const free = dirtyPaths.filter((p) => !isPathReadOnly(p));
 	const answer = await choose(
-		`${dirtyPaths.length === 1 ? `${shown} has` : `${shown}${extra} have`} unsaved changes before ${actionDescription}. Save first?`,
-		[SAVE_AND_GO, CONTINUE],
+		`${dirtyPaths.length === 1 ? `${shown} has` : `${shown}${extra} have`} unsaved changes before ${actionDescription}. ${free.length ? "Save first?" : "They cannot be saved in a read-only folder, and stay in the editor."}`,
+		free.length ? [SAVE_AND_GO, CONTINUE] : [CONTINUE],
 	);
 	if (isStale()) return false;
 	if (answer === SAVE_AND_GO) {
-		for (const dp of dirtyPaths) {
+		for (const dp of free) {
 			if (isStale()) return false;
 			if (!(await save(dp))) return false;
 			if (isStale()) return false;

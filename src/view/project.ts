@@ -14,7 +14,7 @@ import { isTestScriptInWorkspace } from "./graph/model";
 import { backend } from "./backend";
 import { ask, browsePath, choose } from "./dialogs";
 import { showPanel } from "./panels/registry";
-import { activePath, canonical, fileRemoved, foldersToBrowse, heldFromBefore, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, onWorkspaceFullReset, openFile, READ_ONLY_HERE, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activePath, canonical, fileMade, fileRemoved, foldersToBrowse, heldFromBefore, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, onWorkspaceFullReset, openFile, READ_ONLY_HERE, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 
 /**
  * Creates a brand-new file with `text`, removes any 0-byte orphan if writing fails,
@@ -48,6 +48,7 @@ export async function createFileWithText(dest: string, text: string): Promise<bo
 	}
 	if (!sameWs()) return false;
 	historyChanged.fire(canonical(dest));
+	fileMade.fire(dest);
 	return true;
 }
 

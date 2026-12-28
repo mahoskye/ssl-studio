@@ -657,7 +657,7 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 			await lock(false);
 			const [open, ...others] = await said(false);
 			expect(open).toBe("Could not pull. Lib.ssl has changes that are not committed. Commit or stash them, then pull again.");
-			for (const other of others) expect(other).toMatch(/^(?!.*unlock).*Lib\.ssl/is);
+			expect(others).toEqual(Array(2).fill("Could not switch. Lib.ssl has changes that are not committed. Commit or stash them, then switch again."));
 		} finally {
 			backend.dispose();
 		}
@@ -684,11 +684,11 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		try {
 			const [first, wells] = [{ "Rain.ssl": "mine\n" }, { "Wells/Depth.ssl": "mine\n" }];
 			have(ours, { ...first, ...wells });
-			expect([await switched(), await pulled()]).toEqual(["switch", "pull"].map((step) => `Could not ${step}. Rain.ssl and Depth.ssl have changes that are not committed. Unlock the folder first, commit or stash them, then ${step} again.`));
+			expect([await switched(), await pulled()]).toEqual(["switch", "pull"].map((step) => `Could not ${step}. Rain.ssl and Wells/Depth.ssl have changes that are not committed. Unlock the folder first, commit or stash them, then ${step} again.`));
 			// One that is new here, beside a changed one, and then by itself.
 			have(ours, { "Snow Depth.ssl": "mine\n" });
 			ours.runGit("checkout", "-q", "--", "Wells");
-			expect([await switched(), await pulled()]).toEqual(["switch", "pull"].map((step) => `Could not ${step}. Rain.ssl has changes that are not committed, and Snow Depth.ssl is here already and not in git. Unlock the folder first, commit or stash the changes, move Snow Depth.ssl away, then ${step} again.`));
+			expect([await switched(), await pulled()]).toEqual(["switch", "pull"].map((step) => `Could not ${step}. Rain.ssl has changes that are not committed, and Snow Depth.ssl is here already and not in git. Unlock the folder first, commit or stash the changes, move away what is not in git, then ${step} again.`));
 			ours.runGit("checkout", "-q", "--", ".");
 			expect([await switched(), await pulled()]).toEqual(["switch", "pull"].map((step) => `Could not ${step}. Snow Depth.ssl is here already and not in git. Unlock the folder first, move it away, then ${step} again.`));
 			await lock(false);
@@ -697,9 +697,25 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 			// Set to put its own commits after theirs, git refuses for any change, and names none.
 			ours.runGit("config", "pull.rebase", "true");
 			have(ours, first);
-			expect(await pulled(false)).toBe("Could not pull. It would change files you have uncommitted changes in. Commit or stash them, then pull again.");
+			expect(await pulled(false)).toBe("Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.");
 			ours.runGit("add", "Rain.ssl");
-			expect(await pulled(false)).toBe("Could not pull. It would change files you have uncommitted changes in. Commit or stash them, then pull again.");
+			expect(await pulled(false)).toBe("Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.");
+			// A pull that would make a merge commit stops at anything that is staged.
+			ours.runGit("config", "pull.rebase", "false");
+			rmSync(join(ours.root, "Snow Depth.ssl"));
+			rmSync(join(ours.root, "Ice.ssl"));
+			ours.runGit("commit", "-q", "--allow-empty", "--only", "-m", "LIB-5: ours");
+			expect(await pulled(false)).toBe("Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.");
+			ours.runGit("reset", "-q");
+			ours.runGit("checkout", "-q", "--", ".");
+			// More than git has room to name, here with a real one: it is not said how many.
+			const pages = Object.fromEntries(Array.from({ length: 150 }, (_, n) => [`Pages/A page of the handbook ${n + 100}.md`, "theirs\n"]));
+			have(theirs, pages);
+			put("five\n", "LIB-6: pages");
+			have(ours, pages);
+			expect(await pulled(false)).toBe("Could not pull. Pages/A page of the handbook 100.md, Pages/A page of the handbook 101.md and many more files are here already and not in git. Move them away, then pull again.");
+			rmSync(join(ours.root, "Pages"), { recursive: true });
+			have(ours, { ...first, "Snow Depth.ssl": "mine\n" });
 			expect(["Rain.ssl", "Snow Depth.ssl", "Lib.ssl"].map((name) => readFileSync(join(ours.root, name), "utf8"))).toEqual(["mine\n", "mine\n", "three\n"]);
 		} finally {
 			backend.dispose();

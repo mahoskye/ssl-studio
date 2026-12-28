@@ -6,7 +6,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpat
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Subprocess } from "bun";
 import { hasConflictMarks, namesSaid, parseStatus, stashName, type GitFile, type GitStatus, type GitStep } from "../shared/gitStatus";
-import { cameIn, commits, fetchSaid, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RefsSeen, type RemoteOptions } from "../shared/gitRemote";
+import { cameIn, commits, fetchSaid, inTheWay, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RefsSeen, type RemoteOptions } from "../shared/gitRemote";
 import type { GitActionResult, GitBaseOf, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeHow, GitMergeResult, GitOwnChanges, GitSides, GitStashAction, GitStashOptions, GitStashResult, StageParts, TicketGitCommit } from "../shared/protocol";
 import { takesBack, type FilesSince } from "../shared/filesSince";
 import { sameLines, turned, withChanges } from "../shared/stageParts";
@@ -1774,7 +1774,7 @@ export class Git {
 		}
 		// A hook or a key to sign with can stop the commit alone: the merge is here by then.
 		if (this.merging()) return { ok: false, staged: true, message: `${clean} is merged and staged, but git did not commit it. Commit it, or give the merge up. git said: ${said}` };
-		return { ok: false, message: /would be overwritten by merge/.test(said) ? `${clean} was not merged: it changes files that have changes here not committed yet. Commit or stash them first.` : `${clean} was not merged. git said: ${said}` };
+		return { ok: false, message: inTheWay(`${clean} was not merged.`, said, " first") || `${clean} was not merged. git said: ${said}` };
 	}
 
 	/**
@@ -1828,7 +1828,7 @@ export class Git {
 			await this.done(["cherry-pick", "--skip"], { guard });
 			return { ok: true, message: `${here} has what ${name} changes already.` };
 		}
-		return { ok: false, message: /would be overwritten/.test(said) ? `${name} was not brought over: there are changes here that are not committed yet. Commit or stash them first.` : `${name} was not brought over. git said: ${said}` };
+		return { ok: false, message: inTheWay(`${name} was not brought over.`, said, " first") || `${name} was not brought over. git said: ${said}` };
 	}
 
 	/**
@@ -1851,7 +1851,7 @@ export class Git {
 		const said = `${text(ran.out)}\n${ran.err}`.trim();
 		const open = [...new Set(await this.pathsSaid(["diff", "--name-only", "--diff-filter=U", "-z"]))];
 		if (open.length && this.merging()) return { ok: false, conflict: true, message: `What ${name} did is not yet taken back: ${this.conflictsSaid(open)}` };
-		if (ran.code !== 0) return { ok: false, message: /would be overwritten/.test(said) ? `${name} was not reverted: it changes files that have changes here not committed yet. Commit or stash them first.` : `${name} was not reverted. git said: ${said}` };
+		if (ran.code !== 0) return { ok: false, message: inTheWay(`${name} was not reverted.`, said, " first") || `${name} was not reverted. git said: ${said}` };
 		if (!(await this.pathsSaid(["diff", "--cached", "--name-only", "-z"])).length) {
 			await this.done(["revert", "--abort"], { guard });
 			return { ok: false, message: `Nothing of what ${name} did is here any more.` };
@@ -2063,7 +2063,8 @@ export class Git {
 			if (ran.code !== 0) {
 				const said = `${text(ran.out)}\n${ran.err}`.trim();
 				if (/^CONFLICT /m.test(said)) return { ok: false, message: `${which} is back, and in some files it met other changes: settle those. The stash is kept until you drop it.` };
-				if (/would be overwritten by merge/.test(said)) return { ok: false, message: `${which} was not put back: it changes files that have changes here not committed yet. Commit or stash them first.` };
+				const barred = inTheWay(`${which} was not put back.`, said, " first");
+				if (barred) return { ok: false, message: barred };
 				if (/could not restore untracked files/i.test(said)) {
 					// Git puts all the others back and names these in between, among a whole status.
 					const there = [...said.matchAll(/^(.+) already exists, no checkout$/gm)].map(([, path]) => path!);
