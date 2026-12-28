@@ -73,7 +73,7 @@ see was misled by something. A long wait nobody wrote down was still a wait.
 
 On 28 December 2026 somebody who had not written the checks of a finished day planted
 100 faults that its papers forbid. The checks, all proven as above, let 37 of them pass
-(ADR 0118). They held where they ran something or compared rows. They failed where they
+([ADR 0118](../adr/0118-what-checks-the-app-is-itself-attacked.md)). They held where they ran something or compared rows. They failed where they
 read a text, and most where the way counts and not the evening: what was in which commit,
 and what had been pushed when. Hence:
 
