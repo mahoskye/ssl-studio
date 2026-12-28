@@ -42,3 +42,7 @@ export function tabLabels(tabs: string[], rootOrWorkspace?: string | Workspace |
 	}
 	return labels;
 }
+
+/** What a tab is called for who does not see its marks: the same in every strip, whatever is in front, and a word for each mark. */
+export const tabSaid = (name: string, is: { readOnly?: boolean; preview?: boolean; pinned?: boolean; conflict?: boolean | "gone"; dirty?: boolean }): string =>
+	[name, is.readOnly && "read-only", is.preview && "opened for a look", is.pinned && "pinned", is.conflict && (is.conflict === "gone" ? "no longer on disk" : "changed on disk"), is.dirty && "unsaved changes"].filter(Boolean).join(", ");

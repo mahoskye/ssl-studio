@@ -10,12 +10,16 @@ import {
 	dedentForDisplay,
 	extractScriptCalls,
 	indentForDrop,
+	insertionAt,
 	insertionLineFor,
+	linesToDelete,
+	newProcedureAt,
 	parseBannerSummary,
 	parseClassSummary,
 	parseDocBlockSummary,
 	parseParamDefaults,
 	parseVisibilityAnnotation,
+	pathTo,
 	relocateCard,
 	resolveRelocateTarget,
 	summarizeEntryNodes,
@@ -199,6 +203,95 @@ describe("Blocks builder — insertionLineFor (Palette click-to-insert)", () => 
 		expect(insertionLineFor(root, null, lineCount)).toBe(lineCount + 1);
 		// Empty file -> line 1.
 		expect(insertionLineFor(root, null, 0)).toBe(1);
+	});
+});
+
+describe("Blocks builder: what is added and what is taken out", () => {
+	const WELL = ":PROCEDURE Well;\n:ENDPROC;\n";
+	/** The lines with a text put in above one of them, as the view does it. */
+	const put = (lines: string[], { line, text }: { line: number; text: string }) => {
+		const { start, edit } = insertionAt(lines, line, text);
+		const { startLineNumber: at, startColumn: column } = edit.range;
+		const now = [...lines.slice(0, at - 1), `${lines[at - 1]!.slice(0, column - 1)}${edit.text}${lines[at - 1]!.slice(column - 1)}`, ...lines.slice(at)].join("\n").split("\n");
+		return { now, start };
+	};
+
+	test("a new procedure stands behind the whole of what holds the chosen line, an empty line from what is beside it", () => {
+		const lines = ["/* Rain of a day;", "nRain := 0;", "", "nRain += 1;", "/* region Wells;", "/* How deep;", ":PROCEDURE Depth;", "\t:IF .T.;", "\t\t:RETURN 1;", "\t:ENDIF;", ":ENDPROC;", ":PROCEDURE Level;", ":ENDPROC;", "/* endregion;", "nRain := 9;"];
+		const root = treeFromSyntax(lines, [
+			{ kind: "banner", range: span(1, 1) },
+			{ kind: "statement", range: span(2, 2) },
+			{ kind: "statement", range: span(4, 4) },
+			{ kind: "region", name: "Wells", range: span(5, 14), closerRange: span(14, 14), children: [
+				{ kind: "docBlock", range: span(6, 6) },
+				{ kind: "procedure", name: "Depth", range: span(7, 11), closerRange: span(11, 11), children: [
+					{ kind: "if", keyword: "IF", range: span(8, 10), headerRange: span(8, 8, 9), closerRange: span(10, 10), children: [{ kind: "statement", keyword: "RETURN", range: span(9, 9) }] },
+				] },
+				{ kind: "procedure", name: "Level", range: span(12, 13), closerRange: span(13, 13), children: [] },
+			] },
+			{ kind: "statement", range: span(15, 15) },
+		], () => []);
+		/** The lines before and after the new procedure, with the empty ones, when what stands on `line` is chosen. */
+		const around = (line: number, whole = false) => {
+			const chosen = whole ? pathTo(root, line)[0]! : pathTo(root, line).at(-1)!;
+			const { now } = put(lines, newProcedureAt(root, chosen, lines, WELL));
+			expect(now.filter((l) => l.trim() && !WELL.includes(l))).toEqual(lines.filter((l) => l.trim() && !WELL.includes(l)));
+			const at = now.indexOf(":PROCEDURE Well;");
+			return [now.slice(at - 2, at), now.slice(at + 2, at + 4)];
+		};
+		const behindDepth = [[":ENDPROC;", ""], ["", ":PROCEDURE Level;"]];
+		for (const line of [6, 7, 8, 9, 10, 11]) expect([line, around(line)]).toEqual([line, behindDepth]);
+		for (const line of [12, 13, 14]) expect([line, around(line)]).toEqual([line, [[":ENDPROC;", ""], ["/* endregion;", "nRain := 9;"]]]);
+		expect(around(5, true)).toEqual([[":ENDPROC;", ""], ["/* endregion;", "nRain := 9;"]]);
+		for (const line of [1, 2, 4]) expect([line, around(line)]).toEqual([line, [["nRain += 1;", ""], ["", "/* region Wells;"]]]);
+		expect(around(15)).toEqual([["nRain := 9;", ""], []]);
+		const { now } = put(lines, newProcedureAt(root, null, lines, WELL));
+		expect(now.slice(-4)).toEqual(["nRain := 9;", "", ":PROCEDURE Well;", ":ENDPROC;"]);
+	});
+
+	test("a region with statements and no procedure is a part of the main code, and a new procedure stands behind all of that", () => {
+		const lines = ["nDepth := 1;", "/* region Setup;", "nMelt := 2;", "/* endregion;", "nDepth += nMelt;", "/* region Later;", "", "/* endregion;", ":PROCEDURE Melt;", ":ENDPROC;", "nDepth := 3;", "/* region Rivers;", "/* region Upper;", ":PROCEDURE Level;", ":ENDPROC;", "/* endregion;", "/* endregion;"];
+		const region = (name: string, from: number, to: number, children: Parameters<typeof treeFromSyntax>[1]) => ({ kind: "region", name, range: span(from, to), closerRange: span(to, to), children });
+		const root = treeFromSyntax(lines, [
+			{ kind: "statement", range: span(1, 1) },
+			region("Setup", 2, 4, [{ kind: "statement", range: span(3, 3) }]),
+			{ kind: "statement", range: span(5, 5) },
+			region("Later", 6, 8, []),
+			{ kind: "procedure", name: "Melt", range: span(9, 10), closerRange: span(10, 10), children: [] },
+			{ kind: "statement", range: span(11, 11) },
+			region("Rivers", 12, 17, [region("Upper", 13, 16, [{ kind: "procedure", name: "Level", range: span(14, 15), closerRange: span(15, 15), children: [] }])]),
+		], () => []);
+		/** The line that a new procedure stands behind when the region or the statement on `line` is chosen. */
+		const behind = (line: number) => {
+			const { now, start } = put(lines, newProcedureAt(root, pathTo(root, line).find((n) => n.start === line)!, lines, WELL));
+			const at = now.findIndex((l, i) => i >= start - 1 && l === ":PROCEDURE Well;");
+			expect(now.toSpliced(at, 2).filter(Boolean)).toEqual(lines.filter(Boolean));
+			expect([now[at - 1], now[at + 2] || ""]).toEqual(["", ""]);
+			return lines.indexOf(now.slice(0, at).findLast(Boolean)!) + 1;
+		};
+		// The main code goes on behind the region Setup. The one that is empty is there for something to be put in.
+		expect([1, 2, 3, 5].map(behind)).toEqual([5, 5, 5, 5]);
+		expect([6, 9, 11].map(behind)).toEqual([6, 10, 11]);
+		expect([12, 13, 14].map((line) => newProcedureAt(root, pathTo(root, line).find((n) => n.start === line)!, lines, WELL).line)).toEqual([17, 16, 16]);
+	});
+
+	test("the end of a file stays as it was when something is put in there, is taken out, or is moved there", () => {
+		const script = [":PROCEDURE Rain;", ":ENDPROC;", "", ":PROCEDURE Snow;", ":ENDPROC;"];
+		for (const end of [[], [""], ["", "", ""]]) {
+			const lines = [...script, ...end];
+			const { now, start } = put(lines, newProcedureAt(null, null, lines, WELL));
+			expect(now).toEqual([...script, "", ":PROCEDURE Well;", ":ENDPROC;", ...end]);
+			expect(now[start]).toBe(":PROCEDURE Well;");
+			expect(linesToDelete(lines, { start: 4, end: 5 })).toEqual({ start: 3, end: 5 });
+			expect(linesToDelete([...lines, ...lines], { start: 4, end: 5 })).toEqual({ start: 4, end: 5 });
+		}
+		for (const end of [[], [""]]) {
+			const lines = [...script, ...end];
+			expect(put(lines, { line: lines.length + 1, text: "nRain := 1;" }).now).toEqual([...script, "nRain := 1;", ...end]);
+			const moved = relocateCard(lines, { start: 1, end: 2 }, lines.length + 1)!;
+			expect([...lines.slice(0, moved.start - 1), ...moved.lines, ...lines.slice(moved.end)]).toEqual([":PROCEDURE Snow;", ":ENDPROC;", "", ":PROCEDURE Rain;", ":ENDPROC;", ...end]);
+		}
+		expect(put([""], newProcedureAt(null, null, [""], WELL)).now).toEqual([":PROCEDURE Well;", ":ENDPROC;", ""]);
 	});
 });
 

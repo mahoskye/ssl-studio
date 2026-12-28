@@ -2,6 +2,7 @@
 // highlighting) and deterministic Git commit-message / ticket-changelog helpers.
 // Kept free of DOM, SolidJS, and Monaco so tests run directly under Bun.
 
+import { localDay } from "./dates";
 import { baseName, relativeTo } from "./paths";
 import type { TicketGitCommit } from "./protocol";
 
@@ -1062,7 +1063,7 @@ export function formatTicketChangelog(
 	const heading = options?.title?.trim() ? `### ${key} — ${options.title.trim()}` : `### ${key} Changelog`;
 	const maxFiles = Math.max(1, options?.maxFilesPerCommit ?? 4);
 	const bullets = commits.map((c) => {
-		const date = c.time > 0 && !Number.isNaN(new Date(c.time).getTime()) ? new Date(c.time).toISOString().slice(0, 10) : "";
+		const date = c.time > 0 && !Number.isNaN(new Date(c.time).getTime()) ? localDay(new Date(c.time)) : "";
 		const datePart = date ? ` (${date})` : "";
 		const shownFiles = c.files.slice(0, maxFiles).map((f) => `\`${f.path}\``);
 		const extra = c.files.length > maxFiles ? ` +${c.files.length - maxFiles} more` : "";

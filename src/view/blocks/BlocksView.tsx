@@ -7,7 +7,7 @@
 import { appMade } from "../editor/appMade";
 import { Icon, type IconName } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
-import { createEffect, createMemo, createSignal, createStore, For, Match, onCleanup, reconcile, Show, Switch, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createStore, flush, For, Match, onCleanup, reconcile, Show, Switch, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { findCodeCitations } from "../../shared/codeCitations";
 import { snippetAsText, TEMPLATES } from "../../shared/houseStyle";
@@ -49,8 +49,10 @@ import {
 	formatStaysWithin,
 	hasInlineEditDrifted,
 	indentForDrop,
+	insertionAt,
 	insertionLineFor,
 	keepDepth,
+	linesToDelete,
 	linesWithEdits,
 	openFolds,
 	parseBannerSummary,
@@ -58,6 +60,7 @@ import {
 	parseDocBlockSummary,
 	parseParamDefaults,
 	parseVisibilityAnnotation,
+	newProcedureAt,
 	nodePlaces,
 	procedureGroups,
 	rawSpans,
@@ -66,6 +69,7 @@ import {
 	resolveBlockKeyAction,
 	resolveRelocateTarget,
 	resolveVisibleSelectionKey,
+	shownLine,
 	spanAfterSwap,
 	splitHeader,
 	staleNotice,
@@ -222,6 +226,8 @@ export function BlocksView(props: { path: string; group: number }) {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let reqSeq = 0;
 	let treeVersionId = -1;
+	/** When the text was last changed, here or elsewhere. */
+	let changedAt = 0;
 	const refreshNow = () => {
 		clearTimeout(timer);
 		timer = undefined;
@@ -286,6 +292,7 @@ export function BlocksView(props: { path: string; group: number }) {
 			const model = documents.get(path)?.model;
 			if (!model || model.isDisposed()) return;
 			const sub = model.onDidChangeContent(() => {
+				changedAt = performance.now();
 				clearTimeout(timer);
 				timer = setTimeout(() => setVersion((v) => v + 1), 300);
 			});
@@ -728,6 +735,8 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (!model || model.isDisposed()) return;
 		const at = chosenCards.step(model, () => (editor ? editor.trigger("blocks", which, null) : which === "redo" ? model.redo() : model.undo()));
 		if (at) select(at);
+		// Read at once: the keys that follow go by the blocks of the text as it is now.
+		if (!isTreeFresh(model)) editedHere();
 	};
 	/** Reads the tree again after an edit made here. */
 	const editedHere = () => {
@@ -889,8 +898,11 @@ export function BlocksView(props: { path: string; group: number }) {
 		// A procedure goes with the doc block and the annotation drawn as part of its card: left behind, they
 		// stood above whatever came next. A doc block or an annotation asked to go on its own goes alone.
 		const parent = parentOf(n);
-		const card = n.kind === "procedure" && parent ? cardOf(parent, n) : { start: n.start, end: n.end };
-		const what = n.name ? `${n.name}${card.start < n.start ? " and its doc block" : ""}` : `lines ${n.start}-${n.end}`;
+		const own = n.kind === "procedure" && parent ? cardOf(parent, n) : { start: n.start, end: n.end };
+		const card = linesToDelete(model.getLinesContent(), own);
+		// Without a name it is known by its first words: a number says nothing to somebody who looks at cards.
+		const words = shownLine(model.getLinesContent().slice(n.start - 1, n.end).find((l) => /[\p{L}\p{N}]/u.test(l)) ?? firstLine(n));
+		const what = n.name ? `${n.name}${own.start < n.start ? " and its doc block" : ""}` : n.start === n.end ? `line ${n.start}, “${words}”` : `lines ${n.start}-${n.end}, “${words}” and what follows it`;
 		if ((await choose(`Delete ${what}? Undo brings it back.`, ["Delete"], { danger: "Delete" })) !== "Delete") return;
 		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
 		if (isPathReadOnly(props.path)) {
@@ -1099,28 +1111,7 @@ export function BlocksView(props: { path: string; group: number }) {
 			if (snippetPath) void dropSnippetFile(snippetPath, line);
 			return;
 		}
-		const lineCount = model.getLineCount();
-		const append = line > lineCount;
-		const lastLineEmpty = model.getLineContent(lineCount).length === 0;
-		const targetLine = append ? (lastLineEmpty ? lineCount : lineCount + 1) : Math.max(1, Math.min(line, lineCount));
-		const opts = model.getOptions();
-		const indentUnit = opts.insertSpaces ? " ".repeat(opts.tabSize) : "\t";
-		const eol = model.getEOL();
-		const inserted = indentForDrop(model.getLinesContent(), targetLine, text, tree.root, indentUnit).replace(/\n?$/, "\n");
-		const chosen = selectedNode();
-		if (chosen) editBegins(chosen);
-		model.pushStackElement();
-		if (append) {
-			const lastCol = model.getLineMaxColumn(lineCount);
-			const prefix = lastLineEmpty ? "" : eol;
-			const body = inserted.replace(/\n$/, "");
-			model.pushEditOperations([], [{ range: new monaco.Range(lineCount, lastCol, lineCount, lastCol), text: `${prefix}${body.replace(/\n/g, eol)}` }], () => null);
-		} else {
-			model.pushEditOperations([], [{ range: new monaco.Range(targetLine, 1, targetLine, 1), text: inserted.replace(/\n/g, eol) }], () => null);
-		}
-		const span = editedLines(targetLine, inserted, model.getLineCount());
-		select(span);
-		void formatEdited(span).then(() => editEnds(span));
+		insertRawAt(line, text);
 	};
 	/**
 	 * What makes a block a place to drop on. The drop goes in above the block, and above the whole card when the
@@ -1185,28 +1176,21 @@ export function BlocksView(props: { path: string; group: number }) {
 	const insertRawAt = (line: number, text: string): boolean => {
 		const model = doc()?.model;
 		if (!canChange(model) || !text) return false;
-		const lineCount = model.getLineCount();
-		const append = line > lineCount;
-		const lastLineEmpty = model.getLineContent(lineCount).length === 0;
-		const targetLine = append ? (lastLineEmpty ? lineCount : lineCount + 1) : Math.max(1, Math.min(line, lineCount));
+		const content = model.getLinesContent();
 		const opts = model.getOptions();
 		const indentUnit = opts.insertSpaces ? " ".repeat(opts.tabSize) : "\t";
+		const inserted = indentForDrop(content, insertionAt(content, line, text).start, text, tree.root, indentUnit);
+		const { start, edit } = insertionAt(content, line, inserted);
 		const eol = model.getEOL();
-		const inserted = indentForDrop(model.getLinesContent(), targetLine, text, tree.root, indentUnit).replace(/\n?$/, "\n");
 		const chosen = selectedNode();
 		if (chosen) editBegins(chosen);
 		model.pushStackElement();
-		if (append) {
-			const lastCol = model.getLineMaxColumn(lineCount);
-			const prefix = lastLineEmpty ? "" : eol;
-			const body = inserted.replace(/\n$/, "");
-			model.pushEditOperations([], [{ range: new monaco.Range(lineCount, lastCol, lineCount, lastCol), text: `${prefix}${body.replace(/\n/g, eol)}` }], () => null);
-		} else {
-			model.pushEditOperations([], [{ range: new monaco.Range(targetLine, 1, targetLine, 1), text: inserted.replace(/\n/g, eol) }], () => null);
-		}
-		const span = editedLines(targetLine, inserted, model.getLineCount());
-		select(span);
-		void formatEdited(span).then(() => editEnds(span));
+		model.pushEditOperations([], [{ ...edit, text: edit.text!.replace(/\n/g, eol) }], () => null);
+		const span = editedLines(start, inserted, model.getLineCount());
+		// The first of its lines that says something is the chosen one: an empty line above it is no card.
+		const own = { start: span.start + Math.max(0, inserted.split("\n").findIndex((l) => l.trim())), end: span.end };
+		select(own);
+		void formatEdited(span).then(() => editEnds(own));
 		return true;
 	};
 	const dropSnippetFile = async (snippetPath: string, line: number) => {
@@ -1306,13 +1290,19 @@ export function BlocksView(props: { path: string; group: number }) {
 				: next,
 		);
 	};
+	/** Puts a new procedure where one can stand (`newProcedureAt`). A folded region it goes into is opened: it would not be seen. */
+	const insertProcedure = (model: monaco.editor.ITextModel, body: string) => {
+		const chosen = selectedNode();
+		const { line, text } = newProcedureAt(tree.root, chosen, model.getLinesContent(), body);
+		if (chosen?.kind === "region" && line <= chosen.end && isCollapsed(chosen)) toggle(chosen);
+		return insertRawAt(line, text);
+	};
 	const addNewProcedure = () => {
 		const tpl = TEMPLATES.find((t) => t.id === "procedure");
 		if (!tpl) return;
 		const model = doc()?.model;
 		if (!canChange(model)) return;
-		const target = insertionLineFor(tree.root, selectedNode(), model.getLineCount(), isCollapsed);
-		insertRawAt(target, `\n${snippetAsText(tpl.body())}`);
+		insertProcedure(model, snippetAsText(tpl.body()));
 	};
 	const addNewRegion = async () => {
 		const model = doc()?.model;
@@ -1335,7 +1325,8 @@ export function BlocksView(props: { path: string; group: number }) {
 			const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
 			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit blocks.`);
 		}
-		insertRawAt(endLine(), `\n/* region ${name};\n\n/* endregion;\n`);
+		const { line, text } = newProcedureAt(null, null, model.getLinesContent(), `/* region ${name};\n\n/* endregion;\n`);
+		insertRawAt(line, text);
 	};
 	const scrollToLocalProcedure = (procName: string, fromLine?: number) => {
 		const target = findProcedureByName(tree.root, procName);
@@ -1701,9 +1692,10 @@ export function BlocksView(props: { path: string; group: number }) {
 		({ group, path }) => {
 			const handle: BlocksBridgeHandle = {
 				path,
-				insertText: (text: string) => {
+				insertText: (text, asProcedure) => {
 					const model = doc()?.model;
 					if (!canChange(model)) return false;
+					if (asProcedure) return insertProcedure(model, text);
 					const target = insertionLineFor(tree.root, selectedNode(), model.getLineCount(), isCollapsed);
 					return insertRawAt(target, text);
 				},
@@ -1744,23 +1736,66 @@ export function BlocksView(props: { path: string; group: number }) {
 				done(),
 				void (isPathReadOnly(props.path)
 					? notify(`“${(readOnlyFolderForPath(props.path) ?? folderForPath(props.path))?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`)
-					: step(e.shiftKey ? "redo" : "undo"))
+					: inTurn(() => step(e.shiftKey ? "redo" : "undo")))
 			);
 		if (!editing() && !inTextControl && mod && !e.shiftKey && !e.altKey && key === "y")
 			return (
 				done(),
 				void (isPathReadOnly(props.path)
 					? notify(`“${(readOnlyFolderForPath(props.path) ?? folderForPath(props.path))?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`)
-					: step("redo"))
+					: inTurn(() => step("redo")))
 			);
 		// An open editor has its own keys; interactive badges & buttons handle their own Enter/Space/Arrows.
 		if (editing() || target?.closest("input, textarea, button, a")) return;
 		if (mod) return;
+		if (!behind() && !waiting.length) return onBlockKey(key, e.altKey, done);
+		if (!BLOCK_KEYS.has(key)) return;
+		done();
+		// Held down, Alt with an arrow moves the block as fast as its lines are read, and no further once it is let go.
+		if (e.altKey && e.repeat) return;
+		waiting.push(() => onBlockKey(key, e.altKey, () => {}));
+		if (waiting.length === 1) waitingEnds = setTimeout(takeWaiting, READ_WITHIN_MS);
+	};
+	/** The keys that go by the blocks (`onBlockKey`, and `resolveBlockKeyAction` in model.ts). */
+	const BLOCK_KEYS = new Set(["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End", "Enter", " ", "F2", "Delete"]);
+	/**
+	 * Whether the blocks are those of the text before its last change, and the new ones are on their way. Down, pressed
+	 * right after an undo, went by the old ones and chose a line that was another by then.
+	 */
+	const behind = () => {
+		const model = doc()?.model;
+		return Boolean(model && !model.isDisposed() && tree.root && !isTreeFresh(model) && state.lsp.state === "running" && performance.now() - changedAt < READ_WITHIN_MS);
+	};
+	/** What the keys asked for that were pressed meanwhile, in their order. */
+	let waiting: (() => void)[] = [];
+	let waitingEnds: ReturnType<typeof setTimeout> | undefined;
+	const forgetWaiting = () => (clearTimeout(waitingEnds), void (waiting = []));
+	const inTurn = (act: () => void) => (waiting.length ? void waiting.push(act) : act());
+	const takeWaiting = () => {
+		if (blocksDisposed) return;
+		while (waiting.length && !behind()) {
+			const act = waiting.shift()!;
+			act();
+			flush();
+		}
+		clearTimeout(waitingEnds);
+		if (waiting.length) waitingEnds = setTimeout(takeWaiting, READ_WITHIN_MS);
+	};
+	createEffect(
+		() => read(),
+		() => queueMicrotask(takeWaiting),
+		{ defer: true },
+	);
+	createEffect(
+		() => props.path,
+		() => forgetWaiting,
+	);
+	const onBlockKey = (key: string, alt: boolean, done: () => void) => {
 		const list = visible();
 		const node = selectedNode();
 		const at = node ? list.indexOf(node) : -1;
-		if (e.altKey && node && (key === "ArrowUp" || key === "ArrowDown")) return done(), void move(node, key === "ArrowUp" ? -1 : 1);
-		if (e.altKey) return;
+		if (alt && node && (key === "ArrowUp" || key === "ArrowDown")) return done(), void move(node, key === "ArrowUp" ? -1 : 1);
+		if (alt) return;
 		const go = (to: Node | undefined) => to && select(to);
 		if (key === "ArrowDown") return done(), go(list[Math.min(at + 1, list.length - 1)]);
 		if (key === "ArrowUp") return done(), go(list[Math.max(at - 1, 0)]);
@@ -1778,6 +1813,8 @@ export function BlocksView(props: { path: string; group: number }) {
 		});
 		if (action.type === "none") return;
 		done();
+		// What comes up has the keyboard: a key meant for it is not one for the blocks under it.
+		if (action.type === "open-text" || action.type === "edit-node" || action.type === "edit-cond" || action.type === "delete") forgetWaiting();
 		if (action.type === "toggle-proc") return toggleCodeOpen(procCodeKey(node));
 		if (action.type === "toggle-class") return toggleCodeOpen(`class:${node.start}`);
 		if (action.type === "toggle-entry" && entry) return toggleEntryCodeOpen(entry.key, entry.defaultOpen);

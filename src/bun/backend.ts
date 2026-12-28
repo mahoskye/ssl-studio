@@ -4,10 +4,11 @@ import { openInSystemApp, revealPathInFileManager, systemPrefersDark } from "./s
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { existsSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
-import type { BackendApi, BackendEvents, GitActionResult, HistoryStats, Info, KeptText, LinkTo, LspState, NameIn, SnapshotSource, Workspace, WorkspaceGitRepo } from "../shared/protocol";
+import { IN_SETTINGS, type BackendApi, type BackendEvents, type GitActionResult, type HistoryStats, type Info, type KeptText, type LinkTo, type LspState, type NameIn, type SnapshotSource, type Workspace, type WorkspaceGitRepo } from "../shared/protocol";
 import { linkFile, linkWritten, ownLinkEdits, withLinkFiles } from "../shared/docLinks";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
 import { isWorkspaceFilePath, sameWorkspaceId } from "../shared/workspaceFile";
+import { byPath } from "../shared/gitStatus";
 import { hasControlChars, hasDotGitSegment, hasScratchSegment, isInside } from "../shared/paths";
 import { redactSecrets } from "../shared/redact";
 import { renameReplacing } from "./atomic";
@@ -1665,6 +1666,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 										existing.status.files.push(file);
 									}
 								}
+								existing.status.files.sort((a, b) => byPath(a.path, b.path));
 								// Recompute stagedOutside against all merged workspace folders so sibling folders are never double-counted.
 								const totalStaged = totalStagedByTop.get(topKey) ?? 0;
 								const mergedStaged = existing.status.files.filter((f) => Boolean(f.staged)).length;
@@ -2280,9 +2282,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			// The view is there, and at work on what was asked of it.
 			askedToClose = 0;
 			const allowed =
-				typeof root === "string" && root
-					? (wasOpenRoots.get(root) ?? wasOpenRoots.get(fileKey(root)) ?? wasOpenRoots.get(fileKey(realOrResolved(root))))
-					: undefined;
+				root === IN_SETTINGS
+					? { primary: dirs.config, roots: [dirs.config] }
+					: typeof root === "string" && root
+						? (wasOpenRoots.get(root) ?? wasOpenRoots.get(fileKey(root)) ?? wasOpenRoots.get(fileKey(realOrResolved(root))))
+						: undefined;
 			if (!allowed?.roots.length) {
 				throw new Error(`unsaved text is kept only for a folder that was opened here: ${String(root)}`);
 			}
@@ -2377,7 +2381,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				throw e;
 			}
 		},
-		unsavedKept: async () => {
+		unsavedKept: async (from) => {
+			if (from === IN_SETTINGS) return (await kept.list(dirs.config)).filter((item) => item.path.startsWith(IN_SETTINGS));
 			const ws = need();
 			const out: KeptText[] = [];
 			const seen = new Set<string>();

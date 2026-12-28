@@ -7,7 +7,13 @@ import type { SettingsScope } from "../../shared/protocol";
 import { backend } from "../backend";
 import { Icon } from "../Icon";
 import { session } from "../lsp/session";
+import { asTyped, draftOf, type DraftOf, keepDraft, overWhatIsThere, recallDrafts } from "./drafts";
 import { canonical, folderSettingsNonce, loadSettings, notify, onWorkspaceFullReset, openFile, setHouseIndentEverywhere, state, syncLivePreviewMode, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
+
+const settingsFile = async (scope: SettingsScope, folderRoot?: string) => {
+	const res = await backend.settingsFile(scope, folderRoot);
+	return res && { ...res, text: asTyped(res.text) };
+};
 
 export function useSettingsJsonState(props: {
 	scope: SettingsScope;
@@ -17,6 +23,8 @@ export function useSettingsJsonState(props: {
 	onSaved: (scope: SettingsScope, prevEffectiveModel?: string) => Promise<void> | void;
 }) {
 	const [filePath, setFilePath] = createSignal("");
+	/** What the text on the screen is of, once it has been read: what it is held by while it is not saved. */
+	const [shown, setShown] = createSignal<DraftOf | null>(null);
 	const [exists, setExists] = createSignal(false);
 	const [inWorkspace, setInWorkspace] = createSignal(false);
 	const [fileReadOnly, setFileReadOnly] = createSignal(false);
@@ -51,7 +59,8 @@ export function useSettingsJsonState(props: {
 
 	const effectiveReadOnly = () => Boolean(props.readOnly || fileReadOnly());
 
-	const reload = async (scope: SettingsScope, folderRoot?: string, preserveDraftAfterEditSeq?: number) => {
+	/** Reads the file anew. `asLeft` is for when the editor comes to it: text typed there before and not saved is shown again. */
+	const reload = async (scope: SettingsScope, folderRoot?: string, preserveDraftAfterEditSeq?: number, asLeft = false) => {
 		const seq = ++reqSeq;
 		syncSeq++;
 		pendingExternalSync = false;
@@ -60,16 +69,24 @@ export function useSettingsJsonState(props: {
 		if (preserveDraftAfterEditSeq === undefined) setLoading(true);
 		setError("");
 		try {
-			const res = await backend.settingsFile(scope, folderRoot);
+			const [res] = await Promise.all([settingsFile(scope, folderRoot), asLeft ? recallDrafts() : undefined]);
 			if (disposed || seq !== reqSeq) return;
 			if (scope !== "user" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
+			const of: DraftOf = { scope: scope === "user" ? "user" : "workspace", what: "json", path: res.path };
+			const left = asLeft && !untrack(() => props.readOnly) && !res.readOnly ? untrack(() => draftOf(of)) : undefined;
+			setShown(of);
 			setFilePath(res.path);
 			setExists(res.exists);
 			setInWorkspace(res.inWorkspace);
 			setFileReadOnly(Boolean(res.readOnly));
-			setOriginalText(res.text);
-			setExternalChanged(false);
-			if (preserveDraftAfterEditSeq === undefined || editSeq === preserveDraftAfterEditSeq) {
+			// Over a file that changed meanwhile, the text stays marked as typed over the file as it was then.
+			const overtaken = left !== undefined && left.saved !== res.text && left.text !== res.text;
+			setOriginalText(overtaken ? left.saved : res.text);
+			setExternalChanged(overtaken);
+			if (left) {
+				editSeq++;
+				setDraft(left.text);
+			} else if (preserveDraftAfterEditSeq === undefined || editSeq === preserveDraftAfterEditSeq) {
 				editSeq++;
 				setDraft(res.text);
 			}
@@ -101,7 +118,7 @@ export function useSettingsJsonState(props: {
 		const startWsKey = workspaceKey(snapshot(state).workspace);
 		const snapEditSeq = editSeq;
 		try {
-			const res = await backend.settingsFile(scope, folderRoot);
+			const res = await settingsFile(scope, folderRoot);
 			if (disposed || inOwnSave || myReloadSeq !== reqSeq || mySyncSeq !== syncSeq) return;
 			if (scope !== "user" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			if (activeScopeVal !== scope || activeFolderRootVal !== folderRoot) return;
@@ -129,7 +146,7 @@ export function useSettingsJsonState(props: {
 		([scope, folderRoot]) => {
 			activeScopeVal = scope;
 			activeFolderRootVal = folderRoot || undefined;
-			void reload(scope, folderRoot || undefined);
+			void reload(scope, folderRoot || undefined, undefined, true);
 		},
 	);
 
@@ -144,6 +161,17 @@ export function useSettingsJsonState(props: {
 	);
 
 	const dirty = createMemo(() => draft() !== originalText());
+	// What is typed is held from the first key on, whichever way the editor is left: by another tab, the settings' own
+	// page, another scope or folder, or the end of the app.
+	createEffect(
+		() => {
+			const of = shown();
+			return of && !effectiveReadOnly() ? { of, text: draft(), saved: originalText() } : null;
+		},
+		(now) => {
+			if (now) keepDraft(now.of, now.text, now.saved);
+		},
+	);
 
 	const liveProblem = createMemo(() => {
 		const text = draft();
@@ -201,6 +229,7 @@ export function useSettingsJsonState(props: {
 		const prevEffectiveModel = snapshot(state).settings.agentModel;
 		const prevLivePreview = snapshot(state).settings.livePreview !== false;
 		const textToSave = draft();
+		const typedOver = originalText();
 		const isSameWsScope = () => {
 			if (savedScope === "user") return true;
 			const liveWs = snapshot(state).workspace;
@@ -220,6 +249,13 @@ export function useSettingsJsonState(props: {
 		setError("");
 		const scopeLabel = savedScope === "folder" ? "Folder" : savedScope === "workspace" ? "Workspace" : "User";
 		try {
+			// Whatever this editor was told of the file: what stands there is not written over without a word.
+			const there = await settingsFile(savedScope, savedFolderRoot);
+			if (!isStillShowing()) return;
+			const how = await overWhatIsThere(`${scopeLabel} settings.json`, there?.text, typedOver, textToSave);
+			if (!isStillShowing()) return;
+			if (how === "reload") await reload(savedScope, savedFolderRoot);
+			if (how !== "write") return;
 			props.onBeforeSave?.(savedScope);
 			const res = await backend.saveSettingsFile(savedScope, textToSave, savedFolderRoot);
 			if (!isSameWsScope()) return;
@@ -324,9 +360,6 @@ export function SettingsJsonEditor(props: {
 					</Show>
 					<Show when={!exists() && !effectiveReadOnly()}>
 						<span class="settings-pill muted">New file on save</span>
-					</Show>
-					<Show when={dirty()}>
-						<span class="settings-pill accent">Modified</span>
 					</Show>
 				</div>
 				<div class="settings-json-acts">

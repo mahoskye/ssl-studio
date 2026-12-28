@@ -159,7 +159,7 @@ export function insertTemplate(template: Template) {
 	}
 	const blocks = activeBlocksView();
 	if (blocks) {
-		blocks.insertText(snippetAsText(template.body()));
+		blocks.insertText(snippetAsText(template.body()), template.id === "procedure");
 		return;
 	}
 	const target = visibleMonacoEditor();

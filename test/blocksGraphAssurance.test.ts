@@ -1256,7 +1256,7 @@ describe("Call Graph — Loading, Pre-Layout Pairwise, Unfold Gate, Canvas & Imp
 			testScripts: ["Lib/tests/HelpersTest.ssl"],
 			governingDocs: [{ label: "TKT-201: Sample Intake", group: "tickets", path: "/primary/docs/tickets/TKT-201.md", reason: "Referenced in ticket", ticket: "TKT-201" }],
 			schemaTables: [{ name: "SAMPLE_BATCH", path: "/primary/docs/schema/SAMPLE_BATCH.md" }],
-		});
+		}, (path) => path);
 		expect(md).toContain("## Impact Analysis");
 		expect(checkTables(md)).toEqual([]);
 
@@ -1317,7 +1317,7 @@ describe("Cycle 3 Adversarial Pure-Model Ratchets (C3-BG-04, C3-BG-05, C3-BG-08,
 				{ label: "Proto Doc", group: "constructor", path: "/ws/docs/proto.md", reason: "proto" },
 				{ label: "Own Doc", group: "toString", path: "/ws/docs/own.md", reason: "own" },
 			],
-		});
+		}, (path) => path);
 		expect(md).toContain("| 1 | Procedure |");
 		expect(md).toContain("| constructor | Proto Doc (proto) |");
 		expect(md).toContain("| toString | Own Doc (own) |");
@@ -1386,7 +1386,7 @@ describe("Cycle 3 Adversarial Pure-Model Ratchets (C3-BG-04, C3-BG-05, C3-BG-08,
 			targetLabel: "MyTarget\n## Injected Heading\n- spoofed bullet",
 			schemaTables: [{ name: "TBL`ONE\n## FakeTable", path: "docs/schema/T.md\n## EvilPath" }],
 			testScripts: ["tests/Test`One.ssl\n- spoofed test"],
-		});
+		}, (path) => path);
 		const lines = md.split("\n");
 		expect(lines[0]).toBe("## Impact Analysis: MyTarget ## Injected Heading - spoofed bullet");
 		expect(lines.some((l) => l.startsWith("## Injected") || l.startsWith("## FakeTable") || l.startsWith("## EvilPath"))).toBe(false);

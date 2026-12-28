@@ -1,0 +1,65 @@
+// The terminal in the running app: a command and its answer, what it does to the project, put away and there again,
+// a second one beside it, and a shell that has ended. The commands are ones that every shell knows.
+import { expect, test } from "bun:test";
+import { inApp, type RunningApp } from "./runningApp";
+import { DEPTHS, WELLS } from "./runningProject";
+
+const panel = "section[aria-label='Bottom panel']";
+/** Waits for the shell to be there to be typed to: it has the keyboard and has written its first line. */
+const ready = async (app: RunningApp) => {
+	await app.until("the terminal has the keyboard", async () => (await app.keyboard()) === "the terminal");
+	await app.sees(/wells[^\n]*[$>%#] *$/m, panel);
+};
+
+test("a command in the terminal is answered there and what it did shows in the app, and put away and opened again it is as it was", inApp({ files: WELLS, git: true }, async (app) => {
+	await app.open("Depths.ssl");
+	await app.sees("Depths of the water");
+	await app.keys("ctrl+`");
+	await ready(app);
+	await app.type("git log --oneline\n");
+	await app.sees(/\$ [\da-f]{7,} (\(.*\) )?First\n/, panel);
+	await app.type("git switch -c river-gauges\n");
+	await app.sees("Branch river-gauges, nothing has changed");
+	await app.type("git config -f wells.ini mill.depth 12\n");
+	await app.sees("Branch river-gauges, 1 file has changed");
+	await app.sees(/treeitem "wells.ini/);
+	expect(app.disk("wells.ini")).toBe("[mill]\n\tdepth = 12\n");
+	await app.keys("ctrl+`");
+	await app.until("the keyboard is in the code again", async () => (await app.keyboard()) === "the code editor");
+	await app.seesNo("terminal (");
+	await app.type("/* Read in May;\n");
+	await app.keys("ctrl+`");
+	await app.sees(/First\n[^]*git config -f wells\.ini mill\.depth 12/, panel);
+	await app.type("git status --short\n");
+	await app.sees(/\$ \?\? wells\.ini\n/, panel);
+	await app.keys("ctrl+`", "mod+s");
+	await app.saved("src/Wells/Depths.ssl", `/* Read in May;\n${DEPTHS}`);
+}));
+
+test("a second terminal is one of its own, killing it leaves the first, and a shell that has ended starts again at Enter", inApp({ files: WELLS, git: true }, async (app) => {
+	await app.keys("ctrl+`");
+	await ready(app);
+	await app.type("echo the first one\n");
+	await app.sees(/\n[^\n]*\$ the first one\n/, panel);
+	await app.keys("ctrl+shift+`");
+	await app.sees(/listbox "Open terminals"/, panel);
+	await app.seesNo("the first one", panel);
+	await ready(app);
+	await app.type("echo the second one\n");
+	await app.sees(/\n[^\n]*\$ the second one\n/, panel);
+	await app.type("exit\n");
+	await app.sees(/Process exited with code 0 — press Enter to restart/, panel);
+	await app.keys("enter");
+	await app.seesNo("the second one", panel);
+	await ready(app);
+	await app.type("git branch --show-current\n");
+	await app.sees(/\n[^\n]*\$ main\n/, panel);
+	await app.click("Kill active terminal");
+	await app.seesNo("Open terminals", panel);
+	await app.sees(/\n[^\n]*\$ the first one\n/, panel);
+	await app.click(".xterm");
+	await app.type("git rev-parse --is-inside-work-tree\n");
+	await app.sees(/\n[^\n]*\$ true\n/, panel);
+	await app.sees(/tab "TERMINAL" /, panel);
+	expect((await app.front()).notices).toEqual([]);
+}));

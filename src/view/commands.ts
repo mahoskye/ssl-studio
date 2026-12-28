@@ -130,6 +130,7 @@ import {
 	isWorkspaceSettingsReadOnly,
 	keepTab,
 	liveSettingsForPath,
+	logLines,
 	markdownMode,
 	nextTab,
 	mentionDone,
@@ -2477,9 +2478,9 @@ async function runProjectDocAction(name: keyof R6ProjectDocsApi) {
 }
 
 /** Extracts fenced Mermaid flowchart blocks from Markdown text with 1-based start/end lines. */
-function findMermaidBlocks(markdown: string): { code: string; startLine: number; endLine: number }[] {
+function findMermaidBlocks(markdown: string): { code: string; startLine: number; /** The line its code begins on. */ firstLine: number; endLine: number }[] {
 	const lines = markdown.split(/\r?\n/);
-	const out: { code: string; startLine: number; endLine: number }[] = [];
+	const out: ReturnType<typeof findMermaidBlocks> = [];
 	let i = 0;
 	while (i < lines.length) {
 		const open = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(lines[i]!);
@@ -2506,7 +2507,7 @@ function findMermaidBlocks(markdown: string): { code: string; startLine: number;
 		if (closeIdx < 0) break;
 		if (lang === "mermaid" || lang === "mmd") {
 			const code = lines.slice(i + 1, closeIdx).join("\n").trim();
-			if (code) out.push({ code, startLine: i + 1, endLine: closeIdx + 1 });
+			if (code) out.push({ code, startLine: i + 1, firstLine: lines.findIndex((line, at) => at > i && line.trim() !== "") + 1, endLine: closeIdx + 1 });
 		}
 		i = closeIdx + 1;
 	}
@@ -2515,7 +2516,7 @@ function findMermaidBlocks(markdown: string): { code: string; startLine: number;
 
 /** One row of the list "Import Mermaid flowchart as Plan…" opens: where the flowchart is taken from. */
 export type FlowchartPick =
-	| { from: "text"; source: string; name: string }
+	| { from: "text"; source: string; name: string; /** The line of the document it begins on. */ firstLine: number }
 	| { from: "clipboard" }
 	| { from: "file" }
 	/** A place that was looked in and holds no flowchart: picking it says so. */
@@ -2526,7 +2527,7 @@ export type FlowchartPick =
  * null is a read that was refused and undefined one that has no answer yet (`answeredSoon`).
  */
 export type FlowchartSources = {
-	document?: { name: string; text: string; selection: string; cursorLine: number };
+	document?: { name: string; text: string; selection: string; selectionLine?: number; cursorLine: number };
 	clipboard: string | null | undefined;
 };
 
@@ -2547,15 +2548,15 @@ export function flowchartSourceRows(at: FlowchartSources, holds: (source: string
 	const doc = at.document;
 	if (doc) {
 		const name = doc.name.replace(/\.[^.]+$/, "") || doc.name;
-		if (doc.selection.trim() && holds(doc.selection)) found.push({ label: `Selected text in ${doc.name}`, value: { from: "text", source: doc.selection, name }, detail: flowchartStart(doc.selection), icon: "edit" });
+		if (doc.selection.trim() && holds(doc.selection)) found.push({ label: `Selected text in ${doc.name}`, value: { from: "text", source: doc.selection, name, firstLine: doc.selectionLine ?? 1 }, detail: flowchartStart(doc.selection), icon: "edit" });
 		if (isMarkdown(doc.name)) {
 			const blocks = findMermaidBlocks(doc.text).filter((b) => holds(b.code));
 			const atCursor = (b: { startLine: number; endLine: number }) => doc.cursorLine >= b.startLine && doc.cursorLine <= b.endLine;
 			for (const b of [...blocks.filter(atCursor), ...blocks.filter((b) => !atCursor(b))])
-				found.push({ label: `Flowchart in ${doc.name}, lines ${b.startLine}–${b.endLine}`, value: { from: "text", source: b.code, name }, detail: flowchartStart(b.code), icon: "graph" });
+				found.push({ label: `Flowchart in ${doc.name}, lines ${b.startLine}–${b.endLine}`, value: { from: "text", source: b.code, name, firstLine: b.firstLine }, detail: flowchartStart(b.code), icon: "graph" });
 			if (!blocks.length) without.push({ label: doc.name, value: { from: "nothing", why: `${doc.name} holds no Mermaid flowchart block.` }, description: "Holds no Mermaid flowchart block", icon: "file" });
 		} else if (/\.(mmd|mermaid)$/i.test(doc.name)) {
-			if (holds(doc.text)) found.push({ label: `The whole of ${doc.name}`, value: { from: "text", source: doc.text, name }, detail: flowchartStart(doc.text), icon: "graph" });
+			if (holds(doc.text)) found.push({ label: `The whole of ${doc.name}`, value: { from: "text", source: doc.text, name, firstLine: 1 }, detail: flowchartStart(doc.text), icon: "graph" });
 			else without.push({ label: doc.name, value: { from: "nothing", why: `${doc.name} holds no Mermaid flowchart.` }, description: "Holds no flowchart", icon: "file" });
 		}
 	}
@@ -2623,24 +2624,26 @@ export async function importMermaidPlanCommand() {
 		return plan && Array.isArray(plan.nodes) && plan.nodes.length ? plan : null;
 	};
 	const holds = (source: string) => planOf(source) !== null;
+	const { readMermaid, unreadLinesSaid } = await import("./plan/assist");
 
 	const p = activePath();
 	const doc = activeDoc();
 	const live = activeLiveEditor();
 	const editor = activeEditor();
 	let selection = "";
+	let selectionLine = 1;
 	if (p && doc && !doc.binary && !doc.model.isDisposed()) {
-		if (live && live.path === p) selection = live.getSelectedText();
+		if (live && live.path === p) (selection = live.getSelectedText()), (selectionLine = live.getSelection().startLineNumber);
 		else if (editor && editor.getModel() === doc.model) {
 			const range = editor.getSelection();
-			if (range && !range.isEmpty()) selection = doc.model.getValueInRange(range);
+			if (range && !range.isEmpty()) (selection = doc.model.getValueInRange(range)), (selectionLine = range.startLineNumber);
 		}
 	}
 	const cursorLine = live?.getPosition().lineNumber ?? editor?.getPosition()?.lineNumber ?? state.cursor.line ?? 1;
 	const clipboard = await answeredSoon(clipboardRead);
 	if (elsewhere()) return;
 
-	const rows = flowchartSourceRows({ ...(p && doc && !doc.binary && !doc.model.isDisposed() ? { document: { name: displayName(p), text: doc.model.getValue(), selection, cursorLine } } : {}), clipboard }, holds);
+	const rows = flowchartSourceRows({ ...(p && doc && !doc.binary && !doc.model.isDisposed() ? { document: { name: displayName(p), text: doc.model.getValue(), selection, selectionLine, cursorLine } } : {}), clipboard }, holds);
 	const anyHolds = rows.some((row) => row.value.from === "text" || (row.value.from === "clipboard" && !row.description));
 	const picked = await quickPick<FlowchartPick>({
 		title: "Import Mermaid flowchart as Plan",
@@ -2650,10 +2653,12 @@ export async function importMermaidPlanCommand() {
 	if (!picked || elsewhere()) return;
 
 	let mermaidSource = "";
+	let firstLine = 1;
 	let defaultTitle = "Imported Plan";
 	if (picked.from === "nothing") return notify(picked.why);
 	if (picked.from === "text") {
 		mermaidSource = picked.source;
+		firstLine = picked.firstLine;
 		defaultTitle = picked.name;
 	} else if (picked.from === "clipboard") {
 		// Read again when the first read gave nothing to import: picking the row is the user's own act, which a web
@@ -2688,16 +2693,17 @@ export async function importMermaidPlanCommand() {
 		if (isMarkdown(chosen.path)) {
 			const blocks = findMermaidBlocks(got.text).filter((b) => holds(b.code));
 			if (!blocks.length) return notify(`${rel} holds no Mermaid flowchart block.`);
-			mermaidSource = blocks[0]!.code;
+			let block: (typeof blocks)[number] | null = blocks[0]!;
 			if (blocks.length > 1) {
-				const block = await quickPick<string>({
+				block = await quickPick({
 					title: `Import Mermaid flowchart from ${baseName(chosen.path)}`,
 					placeholder: "Choose a flowchart…",
-					items: blocks.map((b) => ({ label: `Flowchart at lines ${b.startLine}–${b.endLine}`, value: b.code, detail: flowchartStart(b.code), icon: "graph" as const })),
+					items: blocks.map((b) => ({ label: `Flowchart at lines ${b.startLine}–${b.endLine}`, value: b, detail: flowchartStart(b.code), icon: "graph" as const })),
 				});
 				if (!block || elsewhere()) return;
-				mermaidSource = block;
 			}
+			mermaidSource = block.code;
+			firstLine = block.firstLine;
 		} else {
 			if (!holds(got.text)) return notify(`${rel} holds no Mermaid flowchart.`);
 			mermaidSource = got.text;
@@ -2773,7 +2779,9 @@ export async function importMermaidPlanCommand() {
 	setState((s) => { s.treeVersion += 1; });
 	await openFile(dest, { keep: true });
 	if (elsewhere()) return;
-	notify(`Imported Mermaid flowchart to ${destRel} (${finalPlan.nodes.length} nodes).${saved ? "" : " It is open with the plan in it, and not saved yet."}`);
+	const unread = (readMermaid(mermaidSource)?.unread ?? []).map((each) => ({ ...each, line: each.line + firstLine - 1 }));
+	notify(`Imported Mermaid flowchart to ${destRel} (${finalPlan.nodes.length} nodes).${unreadLinesSaid(unread)}${saved ? "" : " It is open with the plan in it, and not saved yet."}`);
+	logLines(unread.map((each) => `Line ${each.line}: ${each.text}`), "studio", "warn");
 }
 
 async function gitBlameLineCommand() {

@@ -9,7 +9,7 @@
 // Works in copies of the project in the system's temporary folder: a break is never made in the files you work on. As
 // many copies as the machine has processors, four at most, each with one break at a time.
 // Each test is run unbroken first. Exits 1 unless every break is noticed, and 2 when there was nothing to run.
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { breaks, broken, type Break } from "../test/breaks";
@@ -70,10 +70,17 @@ function newCopy(name: string): string {
 	return copy;
 }
 
+/** Where the tests in the running app put the page they build (test/runningApp.ts): 20 MB for each state of the source. */
+const pagesOf = (copy: string) => {
+	const pages = `${copy}-pages`;
+	mkdirSync(pages, { recursive: true });
+	return pages;
+};
+
 type Outcome = { failed: boolean; passed: number; skipped: boolean; ended: boolean; memory: number };
 async function run(copy: string, test: string, name: string): Promise<Outcome> {
 	const pattern = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	const run = Bun.spawn([process.execPath, "test", test, "-t", pattern], { cwd: copy, stdout: "pipe", stderr: "pipe" });
+	const run = Bun.spawn([process.execPath, "test", test, "-t", pattern], { cwd: copy, env: { ...process.env, SSL_STUDIO_PAGES: pagesOf(copy) }, stdout: "pipe", stderr: "pipe" });
 	let ended = true;
 	const stop = setTimeout(() => {
 		ended = false;
@@ -103,9 +110,11 @@ async function tryOut(each: Break, copy: string) {
 	else {
 		const path = join(copy, each.file);
 		const whole = readFileSync(path, "utf8");
+		const kept = new Set(readdirSync(pagesOf(copy)));
 		writeFileSync(path, broken(whole, each));
 		const after = await run(copy, each.test, each.name);
 		writeFileSync(path, whole);
+		for (const page of readdirSync(pagesOf(copy))) if (!kept.has(page)) rmSync(join(pagesOf(copy), page), { recursive: true, force: true });
 		if (!after.ended) why = "the test never ended";
 		else if (after.memory > LARGEST) why = `the test took ${(after.memory / 1024 ** 3).toFixed(1)} GB to say it: let it compare words and numbers, not elements of the page`;
 		else if (!after.failed) why = after.passed ? "the test still passes" : "the code no longer loads, which shows nothing";

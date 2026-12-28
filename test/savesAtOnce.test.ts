@@ -454,9 +454,9 @@ describe("settings saved at once", () => {
 		try {
 			const store = new SettingsStore(() => root);
 			for (let round = 0; round < 40; round++) {
-				await Promise.all([store.save("workspace", { fontSize: 10 + round }), store.save("workspace", { theme: `theme-${round}` }), store.save("workspace", { menuBar: round % 2 === 0 })]);
+				await Promise.all([store.save("workspace", { fontSize: 20 + round }), store.save("workspace", { theme: `theme-${round}` }), store.save("workspace", { attachmentsFolder: `pictures-${round}` })]);
 				const kept = JSON.parse(readFileSync(join(root, ".ssl-studio", "settings.json"), "utf8"));
-				expect(kept).toEqual({ fontSize: 10 + round, theme: `theme-${round}`, menuBar: round % 2 === 0 });
+				expect(kept).toEqual({ fontSize: 20 + round, theme: `theme-${round}`, attachmentsFolder: `pictures-${round}` });
 			}
 		} finally {
 			rmSync(root, { recursive: true, force: true });
@@ -522,17 +522,17 @@ describe("settings saved at once", () => {
 			mkdirSync(join(root, ".ssl-studio"));
 			const byHand = '{\n  // my own note\n  "fontSize": 14,\n  "theme": "dark"\n}\n';
 			writeFileSync(file, byHand);
-			await expect(store.save("workspace", { menuBar: true })).rejects.toThrow("does not read as settings");
-			await expect(store.save("workspace", { menuBar: true })).rejects.toThrow(file);
+			await expect(store.save("workspace", { menuBar: false })).rejects.toThrow("does not read as settings");
+			await expect(store.save("workspace", { menuBar: false })).rejects.toThrow(file);
 			expect(readFileSync(file, "utf8")).toBe(byHand);
 			// A list, or a word, is not settings either.
 			writeFileSync(file, "[1, 2]\n");
-			await expect(store.save("workspace", { menuBar: true })).rejects.toThrow("does not hold settings");
+			await expect(store.save("workspace", { menuBar: false })).rejects.toThrow("does not hold settings");
 			expect(readFileSync(file, "utf8")).toBe("[1, 2]\n");
 			// The save after a refused one still lands, once the file is mended.
 			writeFileSync(file, '{ "fontSize": 14 }\n');
-			await store.save("workspace", { menuBar: true });
-			expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ fontSize: 14, menuBar: true });
+			await store.save("workspace", { menuBar: false });
+			expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ fontSize: 14, menuBar: false });
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

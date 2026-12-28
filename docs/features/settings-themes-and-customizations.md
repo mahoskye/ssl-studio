@@ -159,6 +159,12 @@ Append-only log of changes from the initial design.
 | `2026-12-25` | Active ticket | In the project | Kept on this computer; it goes from a settings file that is written (ADR 0087). |
 | `2026-12-26` | Paths in settings | Typed only | Both project folders and the language server have a "Browse…" button (ADR 0092). |
 | `2026-12-26` | Settings opened | No keyboard | Its search box has the keyboard, as in VS Code; so has that of Customizations. |
+| `2026-12-28` | Unsaved JSON | Lost on leaving | Kept as typed, after a restart too, and its scope says so; one text for one file (`REQ-06`). |
+| `2026-12-28` | Unsaved skills, MCP | Lost on leaving | Kept as unsaved files are, with a sign on tab, section and card (`REQ-17`, `REQ-18`). |
+| `2026-12-28` | Changed meanwhile | Written over | JSON, skills and servers ask the same: overwrite, reload, or cancel (`REQ-06`, `REQ-17`). |
+| `2026-12-28` | Windows line ends | Unsaved for good | Text that is taken back is clean, and a skill is saved with its own line ends (`REQ-17`). |
+| `2026-12-28` | Gone file, Revert | Save was off | Save stays on and puts the file back, as the notice says (`REQ-17`). |
+| `2026-12-28` | Back to the default | Stayed in the file | Taken out of one's own file; in a project's it stands until it is reset (`REQ-01`). |
 
 ---
 

@@ -4091,8 +4091,8 @@ export async function promoteQuestionToDecision(questionPath: string): Promise<v
 	if (toneOf(doc?.status ?? fm.values.status?.toString()) === "waiting" && !isPathReadOnly(questionPath)) await setStatus(questionPath, "answered");
 }
 
-/** Appends a dated note (e.g. an Agent reply) to a ticket's Markdown document. */
-export async function appendNoteToTicket(key: string, noteMarkdown: string): Promise<void> {
+/** Puts a note at the end of a ticket's document, under a heading that says what it is and of which day: "Agent note" is what the agent wrote. */
+export async function appendNoteToTicket(key: string, what: string, noteMarkdown: string): Promise<void> {
 	if (!ready()) return;
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
@@ -4103,7 +4103,7 @@ export async function appendNoteToTicket(key: string, noteMarkdown: string): Pro
 	const before = await current(target.path);
 	if (before === null || !sameWorkspace(startRoot, startWsKey, startEpoch) || isPrimaryReadOnly() || isPathReadOnly(target.path)) return;
 	const sep = before.endsWith("\n") ? "\n" : "\n\n";
-	const next = `${before}${sep}## Agent note (${today()})\n\n${noteMarkdown.trim()}\n`;
+	const next = `${before}${sep}## ${what} (${today()})\n\n${noteMarkdown.trim()}\n`;
 	try {
 		await put(target.path, next, true);
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;

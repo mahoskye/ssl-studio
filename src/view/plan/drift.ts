@@ -8,6 +8,7 @@ import { flatRegions } from "../editor/regions";
 import { session } from "../lsp/session";
 import { canonical, documents, notify, onWorkspaceFullReset, openFile, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 import { CODE_FILE, isNamed } from "../../shared/callPath";
+import { isDataSourceName } from "../../shared/lexicalTokens";
 import { baseName, hasControlChars, hasDotGitSegment, isInside, relativeTo, resolvePath } from "../../shared/paths";
 import { manualPlanDrift, planTargetsOf, stageRegionDrift } from "./assist";
 import { lastPart, procedureBodySpan, scriptEntrySpan } from "./build";
@@ -506,12 +507,12 @@ export async function readProcedurePreview(
 	if (!isWsCurrent(root, wsKey, epoch, resetEpoch) || text === null) return null;
 
 	// Data-source `.ds` files hold SQL/query definitions directly (not SSL `:PROCEDURE` blocks).
-	if (/\.ds(\.txt)?$/i.test(script)) {
+	if (isDataSourceName(script)) {
 		const lines = text.split(/\r?\n/);
 		const previewLines = lines.slice(0, 60);
 		while (previewLines.length > 1 && !previewLines.at(-1)!.trim()) previewLines.pop();
 		return {
-			name: baseName(script).replace(/\.ds(\.txt)?$/i, ""),
+			name: baseName(script).replace(CODE_FILE, ""),
 			script,
 			line: 1,
 			endLine: Math.max(1, previewLines.length),

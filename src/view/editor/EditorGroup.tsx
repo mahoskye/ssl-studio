@@ -36,7 +36,7 @@ import { folderParts } from "../../shared/docSections";
 import { linkWritten } from "../../shared/docLinks";
 import { DRAG_TYPE, dragEffect, dropEffectFor, droppedFileNote, droppedInComment, droppedNoteLanguage, effectAllowedFor, extractCommentSpans } from "../../shared/editorDocHelpers";
 import { sslCommentSpans } from "./textmate";
-import { tabLabels } from "./tabs";
+import { tabLabels, tabSaid } from "./tabs";
 import { Menu, type MenuItem } from "../Menu";
 import { shellKeysLabel } from "../keys";
 import { linksTo } from "../linksTo";
@@ -1315,7 +1315,7 @@ export function EditorGroup(props: { index: number }) {
 								}}
 								title={`${isUntitled(path) ? `${base(path)} (unsaved buffer)` : shownPath(path)}${isPathReadOnly(path) ? "\nRead-only workspace folder" : ""}${state.conflicts[path] === "gone" ? "\nNo longer on disk: saving puts it back" : state.conflicts[path] ? "\nChanged on disk since you opened it" : state.dirty[path] ? "\nUnsaved changes" : ""}${groupPreview() === path ? "\nOpened for a look: the next file clicked takes this tab. Double-click the tab, or press Enter on it, to keep it." : ""}`}
 								tabindex={active() === path ? 0 : -1}
-								aria-label={`${labels().get(path) ?? base(path)}${isPathReadOnly(path) ? ", read-only" : ""}${groupPreview() === path ? ", opened for a look" : ""}${groupPinned().includes(path) ? ", pinned" : ""}${state.conflicts[path] === "gone" ? ", no longer on disk" : state.conflicts[path] ? ", changed on disk" : state.dirty[path] ? ", unsaved changes" : ""}`}
+								aria-label={tabSaid(labels().get(path) ?? base(path), { readOnly: isPathReadOnly(path), preview: groupPreview() === path, pinned: groupPinned().includes(path), conflict: state.conflicts[path], dirty: state.dirty[path] })}
 								aria-selected={active() === path ? "true" : "false"}
 								aria-haspopup="menu"
 								onKeyDown={(e) => e.target === e.currentTarget && onTabKey(e, path)}

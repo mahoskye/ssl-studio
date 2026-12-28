@@ -14,7 +14,7 @@ import { shellKeysLabel } from "../keys";
 import { chooseFromMenu } from "../panels/RowMenu";
 import { canonical, closeTab, displayName, isInsideWorkspace, isPathReadOnly, isUntitled, keepTab, newUntitled, notify, setState, state, togglePin, workspaceResetEpoch } from "../state";
 import { closeComparison, closeReplaceableReview, review } from "./Review";
-import { tabLabels } from "./tabs";
+import { tabLabels, tabSaid } from "./tabs";
 
 /** Computes the next tab index for roving-tabindex navigation inside a horizontal `role="tablist"`. */
 export function nextTabStripIndex(count: number, current: number, key: string): number | null {
@@ -74,6 +74,8 @@ export function CenterTabStrip(props: {
 	tooltip?: string;
 	icon: IconName;
 	chromeSurface?: boolean;
+	/** Whether text was typed in this view that is not saved. */
+	dirty?: boolean;
 	onClose: () => void;
 	children: JSX.Element;
 }) {
@@ -276,6 +278,7 @@ export function CenterTabStrip(props: {
 									aria-selected="false"
 									tabindex={activeFocusKey() === path ? 0 : -1}
 									title={shownPath(path)}
+									aria-label={tabSaid(labels().get(path) ?? displayName(path), { readOnly: isPathReadOnly(path), preview: group().preview === path, pinned: group().pinned?.includes(path), conflict: state.conflicts[path], dirty: state.dirty[path] })}
 									onFocus={() => setFocusedTab(path)}
 									onKeyDown={(e) => {
 										if (handleTabListKeyDown(e, path)) return;
@@ -360,9 +363,10 @@ export function CenterTabStrip(props: {
 							)}
 						</For>
 						<div
-							class="tab active virtual-tab"
+							class={["tab active virtual-tab", { dirty: Boolean(props.dirty) }]}
 							role="tab"
 							aria-selected="true"
+							aria-label={tabSaid(props.title, { dirty: props.dirty })}
 							tabindex={activeFocusKey() === "__virtual__" ? 0 : -1}
 							title={props.tooltip ?? props.title}
 							onFocus={() => setFocusedTab("__virtual__")}
@@ -411,6 +415,7 @@ export function CenterTabStrip(props: {
 								onMouseDown={(e) => e.button !== 1 && e.stopPropagation()}
 								onClick={() => props.onClose()}
 							>
+								<span class="dot" aria-hidden="true" />
 								<Icon name="close" class="x" />
 							</button>
 						</div>

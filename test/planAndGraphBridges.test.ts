@@ -277,7 +277,7 @@ describe("Wave 4.1 — Call Graph Impact Analysis, Markdown Formatting & Ticket 
 		];
 		report.testScripts = ["tests/TestDueDates.ssl"];
 
-		const md = formatImpactMarkdown(report);
+		const md = formatImpactMarkdown(report, (path) => path.replace("/w/", ""));
 		expect(md).toContain("## Impact Analysis: DEMO-101 (Due Dates)");
 		expect(md).toContain("### Upstream Callers");
 		expect(md).toContain("### Downstream Callees & Data Sources");
@@ -291,6 +291,54 @@ describe("Wave 4.1 — Call Graph Impact Analysis, Markdown Formatting & Ticket 
 
 		// Strict ADR 0008 table verification (<= 4 cols, <= 16 heading, <= 20 short cols, <= 100 last col)
 		expect(checkTables(md)).toEqual([]);
+	});
+
+	test("the impact report names every file as the project does, and what is too long for a table keeps the end of its path", () => {
+		const at = (path: string) => `C:\\Wells\\${path.replaceAll("/", "\\")}`;
+		const deep = "src/Stations of the upper valley and of its side valleys/Rain gauges with a heater/Weekly.ssl";
+		const report = computeImpactAnalysis(buildWorkspaceGraph(), ["/w/src/DueDates/SetSampleDueDates.ssl#Calculate"], 4);
+		const node = (name: string, path: string) => ({ ...report.downstream[0]!, name, path: at(path), hop: 1 });
+		const md = formatImpactMarkdown(
+			{
+				...report,
+				targetLabel: "DepthOf (src/Wells/Depths.ssl)",
+				upstream: [node("Weekly", "src/Reports/Weekly.ssl"), node("Rain", "src/Rain/Weekly.ssl"), node("RainOfTheWeekAtEveryStation", deep), node("Weekly.ssl", "src/Snow/Weekly.ssl")],
+				downstream: [],
+				dataSources: [{ ...node("Wells.Deep|Wells", "src/Wells/Deep|Wells.ds"), kind: "datasource" }],
+				schemaTables: [{ name: "WELLS", path: at("schema/tables.sql") }],
+			},
+			(path) => path.slice(at("").length).replaceAll("\\", "/"),
+		);
+		expect(md.split("\n").filter((line) => /^- \*\*Target|^\| 1 |^- `/.test(line))).toEqual([
+			"- **Target**: DepthOf (src/Wells/Depths.ssl), 1 node across 1 script",
+			"| 1 | Caller | `Weekly` (src/Reports/Weekly.ssl) |",
+			"| 1 | Caller | `Rain` (src/Rain/Weekly.ssl) |",
+			"| 1 | Caller | `RainOfTheWeekAtEveryStation` (src/…/Rain gauges with a heater/Weekly.ssl) |",
+			"| 1 | Caller | `src/Snow/Weekly.ssl` |",
+			"| 1 | Data source | `Wells.Deep\\|Wells` (src/Wells/Deep\\|Wells.ds) |",
+			"- `WELLS` (schema/tables.sql)",
+		]);
+		expect(checkTables(md)).toEqual([]);
+	});
+
+	test("a path that is too long for a table keeps its first folder and as much of its end as there is room for", () => {
+		const report = computeImpactAnalysis(buildWorkspaceGraph(), ["/w/src/DueDates/SetSampleDueDates.ssl#Calculate"], 4);
+		const cells = (name: string, ...paths: string[]) => {
+			const md = formatImpactMarkdown({ ...report, upstream: paths.map((path) => ({ ...report.downstream[0]!, name, path, hop: 1 })) }, (path) => path);
+			expect(checkTables(md)).toEqual([]);
+			return md.split("\n").filter((line) => line.startsWith("| 1 | Caller |")).map((line) => line.slice(15, -2));
+		};
+		// Of two folders of a workspace, one with the code of the other.
+		const upper = "src/Reports of the stations on the upper river/Daily and weekly sums/Weekly.ssl";
+		expect(cells("WeeklySumOfAllStations", `dev/${upper}`, `live/${upper}`)).toEqual(["dev", "live"].map((folder) => `\`WeeklySumOfAllStations\` (${folder}/…/Daily and weekly sums/Weekly.ssl)`));
+		// The longest that has room stays whole, and with one letter more the folders in the middle go, no more of them than must.
+		const deep = (letters: number) => `src/${"a".repeat(letters)}/Snow courses of the northern slope/Wells in the gravel/Weekly.ssl`;
+		const whole = 96 - deep(0).length;
+		expect(cells("Weekly.ssl", deep(whole), deep(whole + 1))).toEqual([`\`${deep(whole)}\``, "`src/…/Snow courses of the northern slope/Wells in the gravel/Weekly.ssl`"]);
+		// A name that is cut leaves its file 43 letters.
+		const valley = (letters: number) => `src/${"a".repeat(letters)}/Upper valley/Weekly.ssl`;
+		const fits = 43 - valley(0).length;
+		expect(cells("DepthOfTheWaterBelowTheMeasuringPointOfEveryWellInTheUpperValley", valley(fits), valley(fits + 1))).toEqual([valley(fits), "src/…/Upper valley/Weekly.ssl"].map((path) => `\`DepthOfTheWaterBelowTheMeasuringPointOfEveryWellI…\` (${path})`));
 	});
 
 	test("ticketSubgraphFilter isolates ticket scripts with or without 1-hop neighbors", () => {

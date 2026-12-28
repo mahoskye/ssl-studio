@@ -139,8 +139,8 @@ describe("Phase 2 Red->Green backend & shared regressions", () => {
 				`u UU S.M. 160000 160000 160000 160000 ${H} ${H} ${H} libs/sub-conflict`,
 			].join("\0") + "\0",
 		);
-		expect(out.files[0]).toMatchObject({ path: "libs/sub-new", from: "libs/sub-old", staged: "renamed", repository: true });
-		expect(out.files[1]).toMatchObject({ path: "libs/sub-conflict", unstaged: "conflict", repository: true });
+		expect(out.files[0]).toMatchObject({ path: "libs/sub-conflict", unstaged: "conflict", repository: true });
+		expect(out.files[1]).toMatchObject({ path: "libs/sub-new", from: "libs/sub-old", staged: "renamed", repository: true });
 
 		const stagedSubMenu = rowMenuEntries({ path: "/ws/libs/sub-new", staged: "modified", unstaged: null, repository: true }, true, true, true);
 		const serialized = JSON.stringify(stagedSubMenu);
@@ -181,6 +181,24 @@ describe("Phase 2 Red->Green backend & shared regressions", () => {
 			const repos2 = await backend.api.gitRepos();
 			expect(repos2[0]!.status?.files.filter((f) => f.staged).length).toBe(1);
 			expect(repos2[0]!.status?.stagedOutside).toBe(1);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("the files of folders that share a repository are by path, whichever folder was opened first", async () => {
+		const { root, runGit } = initRepo("shared-order");
+		for (const name of ["rain", "snow"]) mkdirSync(join(root, name));
+		writeFileSync(join(root, "rain", "b.ssl"), ":RETURN 1;\n");
+		runGit("add", "-A");
+		runGit("commit", "-m", "base");
+		writeFileSync(join(root, "rain", "b.ssl"), ":RETURN 2;\n");
+		for (const path of ["rain/a.ssl", "snow/c.ssl"]) writeFileSync(join(root, path), "");
+		const backend = createBackend(makeHost(), [join(root, "snow"), join(root, "rain")]);
+		await backend.ready;
+		try {
+			const repos = await backend.api.gitRepos();
+			expect(repos.map((repo) => repo.status!.files.map((file) => file.path))).toEqual([["rain/a.ssl", "rain/b.ssl", "snow/c.ssl"].map((path) => join(root, path))]);
 		} finally {
 			backend.dispose();
 		}

@@ -8,7 +8,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "b
 import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { flush, snapshot } from "solid-js";
+import { createMemo, createRoot, flush, snapshot } from "solid-js";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import { editedLines, treeFromSyntax, type Node, type SyntaxNodeIn } from "../src/view/blocks/model";
 import { secondClick, wheelZoom, zoomAt } from "../src/view/graph/canvas";
@@ -608,8 +608,10 @@ describe("Blocks — the lines an edit leaves to be formatted (finding 5b)", () 
 		// Code the server could not read is written as typed and no format follows it.
 		expect(edit).toContain('if (n.kind === "raw") {\n\t\t\treplaceLines(n.start, n.end, text, true);\n\t\t\treturn editedHere();');
 		const drop = between(src, "const drop = (e: DragEvent, line: number) => {", "const dropZone = ");
-		expect(drop).toContain("const span = editedLines(targetLine, inserted, model.getLineCount());");
-		expect(drop).toContain("void formatEdited(span)");
+		expect(drop).toContain("insertRawAt(line, text);");
+		const insert = between(src, "const insertRawAt = (line: number, text: string): boolean => {", "const dropSnippetFile = ");
+		expect(insert).toContain("const span = editedLines(start, inserted, model.getLineCount());");
+		expect(insert).toContain("void formatEdited(span)");
 		// The only format the view asks for is of line ranges, and it never sets a file's whole text.
 		expect(src.match(/session\.format\w+\(/g)).toEqual(["session.formatRanges("]);
 		expect(src).not.toContain(".setValue(");
@@ -920,6 +922,28 @@ describe("Agent — a thread carried on in a new session says where the new sess
 		startNewThread();
 		flush();
 		expect(said()).toEqual([]);
+	});
+
+	test("what is drawn from the session of a conversation is drawn anew when an earlier one is opened, and when a new one begins", () => {
+		localStorage.setItem(
+			key("/lows-drawn"),
+			JSON.stringify([thread("thr_new", 5, [{ role: "user", text: "Only asked" }]), thread("thr_old", 1, [{ role: "user", text: "Earlier" }, { role: "agent", text: "Earlier answer" }])]),
+		);
+		syncWorkspaceThreads("/lows-drawn");
+		flush();
+		// The ticket under the question is that of a conversation for as long as this number is the same.
+		const [drawn, dispose] = createRoot((end) => [createMemo(() => chatSessionEpoch()), end] as const);
+		const seen = [drawn()];
+		switchThread("thr_old");
+		// Who asks in between has the new number at once.
+		expect(chatSessionEpoch()).toBeGreaterThan(seen[0]!);
+		flush();
+		seen.push(drawn());
+		startNewThread();
+		flush();
+		seen.push(drawn());
+		dispose();
+		expect(new Set(seen).size).toBe(3);
 	});
 
 	test("opencode stopped under a conversation marks it off once, however often it is said to be off", async () => {

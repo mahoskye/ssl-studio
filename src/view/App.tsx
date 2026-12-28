@@ -45,6 +45,7 @@ import { session } from "./lsp/session";
 import { QuickPick } from "./QuickPick";
 import { SettingsDialog, SettingsView } from "./Settings";
 import { CustomizationsHost, CustomizationsView } from "./settings/CustomizationsView";
+import { unsavedDrafts, unsavedIn } from "./settings/drafts";
 import { MenuBar } from "./MenuBar";
 import { keepKeyboard } from "./keyboardHome";
 import { useNavigation } from "./navigation";
@@ -488,7 +489,7 @@ export function App() {
 		},
 	);
 	// The app is told how much is unsaved, so that it does not close its window before that text has been kept.
-	const unsavedCount = createMemo(() => unsavedPaths().length);
+	const unsavedCount = createMemo(() => unsavedPaths().length + unsavedDrafts());
 	createEffect(
 		() => unsavedCount(),
 		(count) => {
@@ -942,14 +943,14 @@ export function App() {
 							</CenterTabStrip>
 						</Show>
 						<Show when={state.centerView === "settings"}>
-							<CenterTabStrip chromeSurface title="Settings" tooltip={`User and Workspace Settings${shortcut("settings")}`} icon="gear" onClose={() => setState((s) => { s.centerView = "editors"; })}>
+							<CenterTabStrip chromeSurface title="Settings" dirty={unsavedIn("settings", state.workspace)} tooltip={`User and Workspace Settings${shortcut("settings")}`} icon="gear" onClose={() => setState((s) => { s.centerView = "editors"; })}>
 								<RegionBoundary what="Settings">
 									<SettingsView />
 								</RegionBoundary>
 							</CenterTabStrip>
 						</Show>
 						<Show when={state.centerView === "customizations"}>
-							<CenterTabStrip chromeSurface title="Agent Customizations" tooltip="Instructions, Skills, Custom Agents, Prompts, and MCP Servers" icon="sparkle" onClose={() => setState((s) => { s.centerView = "editors"; })}>
+							<CenterTabStrip chromeSurface title="Agent Customizations" dirty={unsavedIn("customizations", state.workspace)} tooltip="Instructions, Skills, Custom Agents, Prompts, and MCP Servers" icon="sparkle" onClose={() => setState((s) => { s.centerView = "editors"; })}>
 								<RegionBoundary what="Agent Customizations">
 									<CustomizationsView />
 								</RegionBoundary>
