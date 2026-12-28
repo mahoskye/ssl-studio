@@ -2836,6 +2836,40 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		}
 	});
 
+	test("[REQ-06] a correction goes with the ticket its question was made for, until another ticket is made the active one", async () => {
+		const { askAbout, lendContext, contextBack, goesWithTicket, currentAgentContext } = await import("../src/view/agent/Agent");
+		const goes = () => (flush(), currentAgentContext().ticket);
+		const active = (ticket?: string) => { setState((s) => { s.settings.activeTicket = ticket; }); flush(); };
+		const before = rpcHandler;
+		rpcHandler = (method, args) =>
+			method === "agent" && args[0] === "ask" ? { sessionID: "s-made-for", text: "ok", outcome: "succeeded" } : method === "agentThreadsList" ? [] : null;
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-made-for" }); s.settings.activeTicket = "GN-108"; });
+			setAgent((s) => { s.status = { state: "ready", version: "2.3.1" }; s.chatSession = "s-made-for"; s.entries = []; });
+			flush();
+			expect(goes()).toBe("GN-108");
+			const build = async (ticket: string) => {
+				lendContext(`Build ${ticket} as its chart says.`, () => goesWithTicket(ticket));
+				await askAbout(`Build ${ticket} as its chart says.`, false, true, { ticket });
+				contextBack();
+			};
+			// Built from the chart of GN-109: the correction after it is about GN-109, not about the ticket the list has in front.
+			await build("GN-109");
+			expect(goes()).toBe("GN-109");
+			// Somebody goes on to the next ticket. That is a later word than a question asked before it.
+			active("GN-110");
+			expect(goes()).toBe("GN-110");
+			await build("GN-109");
+			expect(goes()).toBe("GN-109");
+			// Nobody says which ticket is next: the old one is not taken for it.
+			active(undefined);
+			expect(goes()).toBe("");
+		} finally {
+			rpcHandler = before;
+			active(undefined);
+		}
+	});
+
 	test("[REQ-06] a draft of the app's own takes the ticket and the problems off for itself, not for what is asked next", async () => {
 		const { lendContext, contextBack, currentAgentContext, attachFileToAgent } = await import("../src/view/agent/Agent");
 		const goes = () => (flush(), currentAgentContext());
@@ -3150,6 +3184,39 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			session.analyze = analyze;
 			session.findingsNow = findingsNow;
 			await closeTab(path);
+			setState((s) => { s.workspace = null; });
+			flush();
+		}
+	});
+
+	test("[REQ-21] what is kept or undone in another tab of the browser is so in this one too", async () => {
+		const { changes, followStoredChanges, setChanges } = await import("../src/view/agent/editorTools");
+		const { workspaceKey } = await import("../src/view/state");
+		const { addEventListener, removeEventListener } = window;
+		let told: ((e: any) => void) | null = null;
+		Object.assign(window, { addEventListener: (type: string, hears: any) => void (type === "storage" && (told = hears)), removeEventListener: () => void (told = null) });
+		const one = (name: string) => ({ path: `/ws-tabs/src/${name}.ssl`, before: "a := 1;\n", after: "a := 2;\n", by: "s-other", saved: true });
+		const list = () => (flush(), changes.list.map((c) => c.path));
+		let stop = () => {};
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-tabs" }); });
+			flush();
+			setChanges((s) => { s.list = [one("Levels"), one("Rain")].map((c) => ({ ...c, added: 1, removed: 1, saved: true as const })); });
+			stop = followStoredChanges();
+			const key = `agent.changes.v1:${workspaceKey(snapshot(state).workspace)}`;
+			// The other tab has committed one of them, and kept it by that.
+			told!({ key, newValue: JSON.stringify([one("Rain")]) });
+			expect(list()).toEqual(["/ws-tabs/src/Rain.ssl"]);
+			expect(snapshot(changes).list[0]).toMatchObject({ by: "s-other", added: 1, removed: 1 });
+			told!({ key: `${key}-another`, newValue: null });
+			expect(list()).toHaveLength(1);
+			told!({ key, newValue: null });
+			expect(list()).toEqual([]);
+		} finally {
+			stop();
+			expect(told).toBeNull();
+			Object.assign(window, { addEventListener, removeEventListener });
+			setChanges((s) => { s.list = []; });
 			setState((s) => { s.workspace = null; });
 			flush();
 		}

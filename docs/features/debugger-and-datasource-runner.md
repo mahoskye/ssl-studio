@@ -30,7 +30,7 @@ Observable, testable behaviors backed by ADR 0055, ADR 0038, [DEBUGGER-PROTOCOL.
 | `REQ-02` | SQL `.ds` detection | Open / edit `.ds` | `sqlBodyStart` uses LSP lexical tokens (or line-1 SQL) to switch `.ds` to SQL mode (ADR 0038). |
 | `REQ-03` | SQL `.ds` format | Format document | Formats SQL below directives while leaving leading SSL directives untouched (ADR 0038). |
 | `REQ-04` | Local SQL runner | Run SQL / SQL `.ds` | Executes in ephemeral `:memory:` `bun:sqlite` honoring `sqlStartLine` and workspace fixtures. |
-| `REQ-05` | Fixture discovery | Auto or explicit | Auto-discovers `<schema>/database/*.sql` across open roots (DDL first); explicit `[]` runs none. |
+| `REQ-05` | Fixture discovery | Auto or explicit | Takes every `.sql` of the open roots' schema folders, DDL first; explicit `[]` runs none (ADR 0113). |
 | `REQ-06` | SQL param binding | `?p?` / `@p` SQL | Binds `?param?` and `@param` (excl. `@@sys`) outside strings/comments/idents as positional `?`. |
 | `REQ-07` | `:NULLASBLANK` | Leading `.ds` hdr | Strips `.ds` directives; renders `NULL` as `""` while preserving `nullCells` badges. |
 | `REQ-08` | Local DB diff | DML / DDL run | Snapshots `main` tables pre/post run (before rollback) and reports row/schema diffs. |
@@ -54,7 +54,7 @@ Observable, testable behaviors backed by ADR 0055, ADR 0038, [DEBUGGER-PROTOCOL.
 **Behavioral details:**
 - For `REQ-02` and `REQ-03`, a language mode chosen manually in the picker stays until `Auto Detect` is chosen; format-on-save does not format SQL data sources or `.sql` files (ADR 0038).
 - For `REQ-04`, `REQ-07`, and `REQ-08`, `local-sql` supports `CREATE TEMP TABLE` without shadowing `main` tables in DB Diff, tracks `GENERATED ALWAYS` virtual/stored columns via `PRAGMA main.table_xinfo`, hashes `BLOB` values >64 bytes via SHA-256 for diff accuracy, and wraps duplicate-column `SELECT`/`WITH`/`VALUES` queries in a bounded subquery (`LIMIT maxRows + 1`) to preserve streaming caps. `DebugLaunchRequest.sqlStartLine` passes `doc.sqlBodyLine` from `sqlDataSource.ts` so SQL `.ds` files with SSL comment banners (`/* ...;`) and header directives (`:PARAMETERS`, `:DEFAULT`, `:NULLASBLANK := true;`, plus `:DECLARE`/`:INCLUDE` when LSP supplies `sqlStartLine`) parse cleanly while offline SSL-mode `.ds` files fail closed.
-- For `REQ-05`, fixture auto-discovery scans `<primaryRoot>/<project.schema || "schema">/database/*.sql` on the true Primary folder (resolved by `primary` / `ws.root`, independent of Explorer display order) plus `<project.schema>` and `"schema"` fallback across secondary roots on each `debugHealth`/`debugLaunch`, deduplicated by `fileKey` and ordered DDL-before-seed (matching `multi-root-workspaces.md` `REQ-16`). Explicit `fixtures` may point into any open workspace root.
+- For `REQ-05`, fixture auto-discovery takes every `.sql` below `<primaryRoot>/<project.schema || "schema">/` on the true Primary folder (resolved by `primary` / `ws.root`, independent of Explorer display order) plus `<project.schema>` and `"schema"` fallback across secondary roots on each `debugHealth`/`debugLaunch`, deduplicated by `fileKey`, a library's before the project's, and ordered by what the files make and need (ADR 0113). A debug adapter is given those of `database/` alone. Explicit `fixtures` may point into any open workspace root.
 - For `REQ-06` and `REQ-17`, `extractSqlPlaceholders` and `bindStarlimsSqlParams` discover and bind both `?param?` and `@param` (case-insensitively deduplicated, excluding `@@system` variables, string literals, quoted/bracketed/backtick identifiers, and comments), slicing at `doc.sqlBodyLine` when present.
 - For `REQ-11`, Trace Replay expression evaluation (`TraceVariableStore.evaluateInFrame`) performs safe case-insensitive variable/field/index lookup (`Locals → Me → Publics → Session`, `.` or `:`, 1-based SSL array indexing including `aGrid[1, 2]`) with no SSL expression evaluator. `Step Over`, `Step Into`, and `Step Out` advance flatly by `+1` trace step for v1; logpoints emit `[Logpoint] <message>` to Debug Console without pausing, while normal and conditional breakpoints pause.
 - For `REQ-12`, `DebugManager` persists DAP `initialize` capabilities (`supportsStepBack`, etc.) onto `DebugSessionState.capabilities`; the Debug toolbar and `Run → Step Back` enable Step Back during paused `dap-stdio` sessions whenever `supportsStepBack === true`. Same-line snapped DAP breakpoints are deduplicated cleanly in `syncDapBreakpointsForFile`.
@@ -133,7 +133,7 @@ Lifecycle states (`STATE-*`) and error/recovery paths (`ERR-*`).
 | `ERR-04` | Bad target/backend | Reject clearly | Blocks `.ssl`/SSL-mode `.ds` on `local-sql`, `.sql` on bridge, binaries, and outside-root paths. |
 | `ERR-05` | Unsafe local SQL | Sandbox block | Rejects `ATTACH`, `DETACH`, `VACUUM`, `EXPLAIN <blocked>`, unsafe `PRAGMA`, `load_extension`. |
 | `ERR-06` | SQL runtime error | Emit partial SQL | Emits recorded `sqlEvents`, rolls back txn, sets `failed`; warns on unbound `?p?`/`@p` (`NULL`). |
-| `ERR-07` | Size / row limit | Reject or truncate | Rejects >4 MB SQL file, >16 MB fixtures/body, >256 KB health; caps rows with `truncated: true`. |
+| `ERR-07` | Size / row limit | Reject or truncate | Leaves out fixtures >4 MB, or >16 MB in all; rejects >16 MB body; caps rows (`truncated: true`). |
 | `ERR-08` | Timeout / cancel | Kill & abort | SIGKILLs runaway SQL worker & aborts HTTP fetch on timeout/Stop; returns cleanly without hang. |
 | `ERR-09` | DAP launch reject | Fail fast & kill | Races init/BP sync against `launch` rejection; kills spawned adapter within seconds. |
 | `ERR-10` | DAP crash / exit!=0 | Transition `failed` | Promotes non-zero target `exitCode` or unexpected adapter exit to `failed` and reaps PID. |
@@ -163,6 +163,9 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Closed unsaved | Lines went with it | Breakpoints are at the lines of the file again. |
 | `2026-12-27` | Breakpoints | By place | A line is known by what it says when lines change place (`REQ-14`). |
 | `2026-12-27` | Rename, then Undo | One line off | Breakpoints are with their lines, those of deleted lines too. |
+| `2026-12-27` | Tables of a run | `database/` only | Every `.sql` of the schema folders; what they make decides the order (ADR 0113, `REQ-05`). |
+| `2026-12-27` | SQL not for SQLite | Ended the run | It is left out, and one line in the console names the file and why. |
+| `2026-12-27` | A failed run | In the bar all day | "Failed" goes from the status bar when somebody goes on working (`REQ-21`). |
 
 ---
 

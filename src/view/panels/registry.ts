@@ -28,6 +28,12 @@ export const paletteOpensHere = (): boolean => {
 	return isPlanChartActive() && !(group?.active && group.preview === group.active);
 };
 
+/**
+ * Whether the palette stays away though a chart came to the front. It does where Source control is shown: the chart was
+ * opened from its list, or a conflict in it was settled and it is a chart again, and what comes next is the commit.
+ */
+export const paletteWaits = (open: boolean, view: PanelId): boolean => open && view === "git";
+
 export type Side = "left" | "right";
 export const PANELS: { id: PanelId; icon: string; title: string; home: Side; when?: () => boolean; needs?: string }[] = [
 	// Every icon is a named Codicon from ICON (checked against Monaco's codiconsLibrary.js).

@@ -472,11 +472,16 @@ type ShortcutRow = {
 	rowId: string;
 	commandId: string;
 	label: string;
+	/** Other names it is looked for under, VS Code's among them. */
+	names?: string[];
 	context: "Global" | "Code Editor" | "Markdown";
 	contextKey: "global" | "editor" | "markdown";
 	keysText: string;
 	modified: boolean;
 };
+/** Whether a row of the keyboard shortcuts answers what is looked for: by the command's names, its keys, or where they hold. */
+export const shortcutAnswers = (row: Pick<ShortcutRow, "label" | "names" | "context" | "keysText">, looked: string) =>
+	matchWords(looked, `keyboard shortcuts ${row.context} ${row.label} ${row.names?.join(" ") ?? ""} ${row.keysText}`) > 0;
 
 /** Full VS Code-style Settings Editor body (hosted inside CenterTabStrip when a workspace is open, or inside Modal on Welcome). */
 export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
@@ -829,6 +834,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 				rowId: c.id,
 				commandId: c.id,
 				label: c.label,
+				names: c.names,
 				context: "Global",
 				contextKey: "global",
 				keysText: allKeysFor(c.id),
@@ -869,9 +875,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 			if (pq.scopeFilter === "workspace" || pq.scopeFilter === "folder") return false;
 			if ((pq.modifiedOnly || ctx === "modified") && !row.modified) return false;
 			if (ctx !== "all" && ctx !== "modified" && row.contextKey !== ctx) return false;
-			if (!pq.text) return true;
-			const hay = `keyboard shortcuts ${row.context} ${row.label} ${row.keysText}`;
-			return matchWords(pq.text, hay) > 0;
+			return !pq.text || shortcutAnswers(row, pq.text);
 		});
 	});
 

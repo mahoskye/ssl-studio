@@ -14,7 +14,7 @@ import { modalOpen } from "./modal";
 import { narrowHosted, narrowPanels, showPanel } from "./panels/registry";
 import { isPlanPath } from "./plan/model";
 import { activePlanTab, requestPlanPaletteTab } from "./plan/planBridge";
-import { activePath, canonical, documents, isInsideWorkspace, isUntitled, notify, onWorkspaceFullReset, openFile, pathChanges, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch, type PanelId } from "./state";
+import { activePath, canonical, documents, isInsideWorkspace, isUntitled, notify, onWorkspaceFullReset, openFile, pathChanges, setState, shownAsText, state, workspaceFolders, workspaceKey, workspaceResetEpoch, type PanelId } from "./state";
 
 let trail: Trail = NO_TRAIL;
 const [trailTick, setTrailTick] = createSignal(0);
@@ -38,7 +38,7 @@ function isPlanChartActiveIn(src: typeof state): boolean {
 	if (src.centerView !== "editors") return false;
 	const group = src.groups[src.activeGroup];
 	const path = group?.active ?? null;
-	if (!path || !isPlanPath(path)) return false;
+	if (!path || !isPlanPath(path) || shownAsText(path)) return false;
 	if (resolvePlanMode(group?.planMode, src.planViewMode) === "source") return false;
 	const doc = documents.get(path);
 	return Boolean(doc && !doc.binary);
@@ -48,7 +48,7 @@ function isBlocksActiveIn(src: typeof state): boolean {
 	if (src.centerView !== "editors") return false;
 	const group = src.groups[src.activeGroup];
 	const path = group?.active ?? null;
-	if (!path || group?.mode !== "blocks") return false;
+	if (!path || group?.mode !== "blocks" || shownAsText(path)) return false;
 	const doc = documents.get(path);
 	return Boolean(doc && !doc.binary && doc.model.getLanguageId() === "ssl");
 }

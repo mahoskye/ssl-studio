@@ -6,7 +6,7 @@ import { createEffect, createMemo, createRoot, createSignal, For, runWithOwner, 
 import { monaco } from "../editor/monaco";
 import { docAuditData } from "../docAudit";
 import { diagnostics, isSafeDiagnosticUri, normalizeSeverity, type Diagnostic } from "../lsp/session";
-import { activePath, canonical, displayName, isInsideWorkspace, isUntitled, onWorkspaceFullReset, openFile, relativeInWorkspace, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { canonical, displayName, isInsideWorkspace, isUntitled, onWorkspaceFullReset, openFile, relativeInWorkspace, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { docIssueCode } from "../../shared/contextMenu";
 import { baseName, dirName, hasControlChars, hasDotGitSegment, hasScratchSegment } from "../../shared/paths";
 import { FilterBox, filterKey, filterMenuItem, filterShortcutLabel, filterToggle } from "../FilterBox";
@@ -15,6 +15,7 @@ import { Menu } from "../Menu";
 import { focusRowsBelow, Row, Rows, type Point } from "./Rows";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
 import { frontUnchecked, serverDown, serverSilent } from "./server";
+import { fileInFront } from "../editor/Review";
 import { FileMark } from "../FileMark";
 import {
 	buildProblemTableRows,
@@ -150,7 +151,7 @@ export const counts = () => {
 
 /** Independent problem counts split between the currently active file and all other project files. */
 export const scopedCounts = (): { active: ProblemTally; project: ProblemTally; total: ProblemTally; activeLabel: string | null } => {
-	const current = activePath();
+	const current = fileInFront();
 	const activeCanon = current ? canonical(current) : null;
 	let activeList: Diagnostic[] = [];
 	const projectList: Diagnostic[] = [];
@@ -303,7 +304,7 @@ export function ProblemsHeaderActions() {
 				title={problemsFilterButtonTitle()}
 				items={() => [
 					filterMenuItem(problemsFilterBox, undefined, "Filter by Text…"),
-					...(activePath()
+					...(fileInFront()
 						? [
 								"separator" as const,
 								{ label: "Show Active File Only", checked: activeFileOnly(), run: () => setActiveFileOnly((v) => !v) },
@@ -429,14 +430,14 @@ export function Problems() {
 		},
 	);
 	createEffect(
-		() => !activePath() && activeFileOnly(),
+		() => !fileInFront() && activeFileOnly(),
 		(shouldReset) => {
 			if (shouldReset) setActiveFileOnly(false);
 		},
 	);
 	// When switching to a different active file, expand its group so its diagnostics are immediately visible;
 	// remounting Problems on the same active file (e.g. Problems -> Output -> Problems) preserves collapsed state (C2P2-D2).
-	createEffect(activePath, (path) => {
+	createEffect(fileInFront, (path) => {
 		if (path !== lastProblemsActivePath) {
 			const hadPrev = lastProblemsActivePath !== undefined;
 			lastProblemsActivePath = path;
@@ -467,7 +468,7 @@ export function Problems() {
 		const scope = problemsScope();
 		const sev = severityFilter();
 		const q = problemsQuery();
-		const cur = activePath();
+		const cur = fileInFront();
 		const filteredEntries = mergedFiles()
 			.map((entry) => {
 				const displayPath = rel(entry.uri);
@@ -510,7 +511,7 @@ export function Problems() {
 	);
 
 	const activeFileDisplay = createMemo(() => {
-		const path = activePath();
+		const path = fileInFront();
 		if (!path) return null;
 		const name = isUntitled(path) ? displayName(path) : baseName(path);
 		let dir = "";

@@ -198,6 +198,11 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Others write | Taken for Enter | An empty line or a `;` that another program writes indents nothing at the cursor. |
 | `2026-12-27` | Undo after a save | Went past it | Undo stops at the saved text, as in VS Code. |
 | `2026-12-27` | Script too large | Said in two places | In the status bar, with its number; no longer in the breadcrumb. |
+| `2026-12-27` | What is opened | Keyboard stayed away | It has the keyboard; a look from a list leaves it in the list (ADR 0111, `REQ-22`). |
+| `2026-12-27` | Text, Blocks, Table | Keyboard on button | The view that was asked for has the keyboard (ADR 0111, `REQ-23`). |
+| `2026-12-27` | `Ctrl+.` on a note | One fix, or suppress | The last row fixes all in the file where there are two or more (`REQ-04`). |
+| `2026-12-27` | A line behind a view | Scrolled off | Turned to text, a file is scrolled by the size its editor has now (`REQ-22`). |
+| `2026-12-27` | Header of a `.ds` | All drawn as comment | SQL's colours begin again where the directives do (`REQ-16`). |
 
 ---
 

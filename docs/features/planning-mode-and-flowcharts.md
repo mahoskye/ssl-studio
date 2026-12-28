@@ -177,6 +177,12 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | New plan | A name alone | The browse dialog, from the plans folder on (0092). |
 | `2026-12-27` | Convert to End | Old end stayed | The end behind the step goes, where nothing else leads there. |
 | `2026-12-27` | New plan | Any folder offered | Only the first folder of a workspace: plans are kept there. |
+| `2026-12-27` | A second way out | The first had no Yes | The way that was there gets its label when a step begins to branch (`REQ-04`). |
+| `2026-12-27` | Enter on a way | A third way out | It puts a step on that way (`REQ-04`). |
+| `2026-12-27` | A chosen step | Under the buttons | It is brought clear of the zoom buttons as well (`REQ-07`). |
+| `2026-12-27` | Ends of a chart | Far off, in a slope | They stand beside their questions, in one column (ADR 0112, `REQ-05`). |
+| `2026-12-27` | Overview of a chart | Boxes without words | Names in the boxes, and under 36 % beside them (ADR 0112, `REQ-07`). |
+| `2026-12-27` | No paper yet | Asked at each change | It is looked for once, and again when it is written (`REQ-24`). |
 
 ## 6. Verification & Traceability
 

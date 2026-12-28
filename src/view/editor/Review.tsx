@@ -271,6 +271,8 @@ export function otherFileInFront(): string | null {
 	const path = resolveReviewTargetPath(r?.path, state.workspace?.root, isInsideWorkspace, canonical);
 	return path && path !== activePath() ? path : null;
 }
+/** The file that is in front: the one a difference is of, or else the open one. */
+export const fileInFront = (): string | null => otherFileInFront() ?? activePath();
 
 /**
  * Opens a review. When another one is open the user is asked first: replacing

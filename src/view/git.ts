@@ -134,7 +134,7 @@ export async function refreshGit(): Promise<void> {
 		setFailure("");
 		setStatus(undefined);
 		setRepos(undefined);
-		setConflictedPaths([]);
+		setConflictedPaths((conflicts = []));
 		return;
 	}
 	if (statusRoot !== root) {
@@ -176,7 +176,12 @@ export async function refreshGit(): Promise<void> {
 		setStatus(primaryStatus);
 		setRepos(nextRepos);
 		answered = nextRepos;
-		setConflictedPaths(nextRepos.flatMap((repo) => repo.status?.files ?? []).filter((file) => file.unstaged === "conflict" && !file.settled).map((file) => canonical(file.path)));
+		conflicts = [
+			...nextRepos.flatMap((repo) => repo.status?.files ?? []).filter((file) => file.unstaged === "conflict" && !file.settled).map((file) => canonical(file.path)),
+			// What git could not say this time, over a lock file for one, is as it said last: a page is not turned over that.
+			...conflicts.filter((path) => repoAmong(nextRepos, path)?.error),
+		];
+		setConflictedPaths(conflicts);
 		if (firstForRoot && primaryStatus) {
 			log(`Repository ready on ${branchLabel(primaryStatus)} (${primaryStatus.files.length} changed ${primaryStatus.files.length === 1 ? "file" : "files"}).`, "git", "info");
 		}
@@ -194,6 +199,8 @@ export async function refreshGit(): Promise<void> {
 
 /** What git answered last, there at once: the signals above say it only when the next drawing begins. */
 let answered: readonly WorkspaceGitRepo[] = [];
+/** The files in conflict that are not settled yet, as git last said of each repository. */
+let conflicts: string[] = [];
 /** What git answered last of one file; undefined where it lists none of that name. */
 const listedNow = (path: string): GitFile | undefined => repoAmong(answered, path)?.status?.files.find((each) => canonical(each.path) === canonical(path));
 

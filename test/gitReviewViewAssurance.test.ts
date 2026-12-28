@@ -1205,7 +1205,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 	});
 
 	test("[REQ-21] a commit, a push and a fetch that brings something show by themselves, and only what came to nothing has a notice", async () => {
-		let answer: { ok: boolean; message: string; idle?: true } = { ok: true, message: "" };
+		let answer: { ok: boolean; message: string; idle?: true; unseen?: true } = { ok: true, message: "" };
 		await withMockBackendWs(
 			async (method) => {
 				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, upstream: "origin/main", ahead: 1, behind: 0, files: [] };
@@ -1233,9 +1233,9 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 					return [messages.map((m) => m.text), mentioned];
 				};
 				expect(await said(() => commit("Due days", "/ws"))).toEqual([[], "Committed: [main 1a2b3c4] Due days"]);
-				for (const [step, message, more] of [["push", "Pushed 1 commit to origin/main.", {}], ["fetch", "Fetched. 2 commits to pull.", {}], ["push", "Nothing to push: origin/main has everything.", { idle: true }], ["pull", "The remote did not answer.", { ok: false }]] as const) {
+				for (const [step, message, more] of [["push", "Pushed 1 commit to origin/main.", {}], ["fetch", "Fetched. 2 commits to pull.", {}], ["push", "Nothing to push: origin/main has everything.", { idle: true }], ["fetch", "Fetched. New branch origin/GN-97-snow.", { unseen: true }], ["pull", "The remote did not answer.", { ok: false }]] as const) {
 					answer = { ok: true, message, ...more };
-					expect(await said(() => gitRemoteForRepo(step, "/ws"))).toEqual("idle" in more || "ok" in more ? [[message], ""] : [[], message]);
+					expect(await said(() => gitRemoteForRepo(step, "/ws"))).toEqual(Object.keys(more).length ? [[message], ""] : [[], message]);
 				}
 			},
 		);
@@ -1351,6 +1351,97 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 		);
 	});
 
+	test("[REQ-26] settled and saved, a document has the view back that it had, where it was read, and one turned by hand stays", async () => {
+		const { editorMode, focusRequest, markdownMode, planMode, setConflictedPaths, setMarkdownMode, setPlanMode, setTableTextMode, tableTextMode, takePlaceInHalf } = await import("../src/view/state");
+		const { refreshGit } = await import("../src/view/git");
+		const { whileShown } = await import("../src/view/editor/places");
+		const folder = (path: string, primary = false) => ({ path, name: path.slice(1), primary });
+		const conflict = (path: string, settled = false) => ({ path, staged: null, unstaged: "conflict", twoTexts: true, settled });
+		let gauges: object = {};
+		const wells = { status: { branch: "main", files: [] } };
+		const answers = (files: object[]) => void (gauges = { status: { branch: "main", files } });
+		const views = () => {
+			flush();
+			return [markdownMode("/gauges/readings.md", 0), tableTextMode("/gauges/stations.csv", 0)];
+		};
+		const has = document.activeElement;
+		await withMockBackendWs(
+			(method) => (method === "gitRepos" ? [{ root: "/gauges", name: "gauges", folderRoots: ["/gauges"], ...gauges }, { root: "/wells", name: "wells", folderRoots: ["/wells"], ...wells }] : method === "read" ? { text: "text\n", encoding: "utf8", binary: false, size: 5, mtime: 1 } : null),
+			async () => {
+				setState((s) => {
+					s.workspace = { root: "/gauges", name: "water", folders: [folder("/gauges", true), folder("/wells")] };
+				});
+				flush();
+				await openFile("/gauges/readings.md", { keep: true });
+				flush();
+				setMarkdownMode("/gauges/readings.md", "live", 0);
+				setTableTextMode("/gauges/stations.csv", false, 0);
+				await Bun.sleep(1);
+				expect(views()).toEqual(["live", false]);
+				const stop = whileShown(() => "/gauges/readings.md", () => 0, () => {}, () => ({ line: 41, column: 7, top: 30 }));
+				let asked = 0;
+				const listening = focusRequest.listen(() => void asked++);
+				try {
+					answers([conflict("/gauges/readings.md"), conflict("/gauges/stations.csv")]);
+					await refreshGit();
+					expect(views()).toEqual(["source", true]);
+					// What git could not say this time is as it said last: no page turns over a lock file.
+					gauges = { status: null, error: "index.lock is there" };
+					await refreshGit();
+					await refreshGit();
+					expect(views()).toEqual(["source", true]);
+
+					// The last mark is gone and the file is saved. The keyboard was in the text, and goes along.
+					(document as any).activeElement = { closest: (what: string) => what === ".monaco-editor" };
+					answers([conflict("/gauges/readings.md", true), conflict("/gauges/stations.csv")]);
+					await refreshGit();
+					expect(views()).toEqual(["live", true]);
+					expect(takePlaceInHalf("/gauges/readings.md", 0)).toEqual({ line: 41, column: 7, top: 30 });
+					await Bun.sleep(1);
+					expect(asked).toBe(1);
+
+					// Turned to its text by hand meanwhile, a document stays so, and nothing takes the keyboard from where it is.
+					answers([conflict("/gauges/readings.md")]);
+					await refreshGit();
+					expect(views()).toEqual(["source", false]);
+					setMarkdownMode("/gauges/readings.md", "source", 0);
+					answers([]);
+					await refreshGit();
+					expect(views()).toEqual(["source", false]);
+					expect(takePlaceInHalf("/gauges/readings.md", 0)).toBeUndefined();
+					await Bun.sleep(1);
+					expect(asked).toBe(1);
+
+					// A flow chart and a script shown as blocks are read as text in a conflict too. Git's marks make neither.
+					const others = () => (flush(), [planMode("/gauges/alarm.plan.json", 0), editorMode("/gauges/Levels.ssl", 0), editorMode("/gauges/Rain.ssl", 0)]);
+					setPlanMode("/gauges/alarm.plan.json", "chart", 0);
+					setState((s) => void (s.groups[0]!.mode = "blocks"));
+					expect(others()).toEqual(["chart", "blocks", "blocks"]);
+					answers([conflict("/gauges/alarm.plan.json"), conflict("/gauges/Levels.ssl")]);
+					await refreshGit();
+					expect(others()).toEqual(["source", "text", "blocks"]);
+					setPlanMode("/gauges/alarm.plan.json", "chart", 0);
+					expect(others()).toEqual(["chart", "text", "blocks"]);
+					answers([]);
+					await refreshGit();
+					expect(others()).toEqual(["chart", "blocks", "blocks"]);
+					setState((s) => void (s.groups[0]!.mode = "text"));
+				} finally {
+					stop();
+					listening();
+					(document as any).activeElement = has;
+					setConflictedPaths([]);
+					setMarkdownMode("/gauges/readings.md", "live", 0);
+					closeTab("/gauges/readings.md");
+					setState((s) => {
+						s.workspace = null;
+					});
+					flush();
+				}
+			},
+		);
+	});
+
 	test("[REQ-25], [REQ-26] a merge that stops at a conflict opens it, keeps it as text, and its last side leads to staging and the commit", async () => {
 		const both = "head\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> pipettes\n";
 		let disk = "head\nours\n";
@@ -1452,8 +1543,8 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				flush();
 				expect([staged, reached.at(-1)]).toEqual([true, "message"]);
 				expect(notice.now!()).toBeNull();
-				// Settled, and still in front: the page is not turned under the hand.
-				expect(tableTextMode("/ws/settings.csv")).toBe(true);
+				// Settled and staged, it is a table again, as it was before the merge.
+				expect(tableTextMode("/ws/settings.csv")).toBe(false);
 				expect(typeof takeSide).toBe("function");
 
 				// A branch named in words gets hyphens.

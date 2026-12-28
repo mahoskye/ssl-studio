@@ -238,6 +238,10 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | Typing meanwhile | Saved along | What is typed while the agent's change is being saved is neither saved nor counted as its own. |
 | `2026-12-27` | What the disk has | Not always so | After Undo it is said where the file on the disk still has the agent's change, and only there. |
 | `2026-12-27` | Keep while saving | The save undid it | Undo waits for a save that is under way, and what was kept is not asked about again. |
+| `2026-12-27` | A question's words | Its brackets cut off | It is shown as typed, and what went with it stands apart. |
+| `2026-12-27` | A correction | With another ticket | It goes with the ticket its question was made for, until another is made active (`REQ-06`). |
+| `2026-12-27` | Two browser tabs | Each kept its list | What is kept or undone in one is so in the other (`REQ-21`). |
+| `2026-12-27` | The agent's check | The server's alone | It also names columns that the project's tables do not have (ADR 0114, `REQ-21`). |
 
 ## 6. Verification & Traceability
 

@@ -84,3 +84,12 @@ None open.
   vendor's script of its name, and a wrong hint is worse than none. As soon as another script
   of that category is called by the old name, both are listed.
   *Seen by: report, 2026-12-27.*
+- **Two tabs of a browser that show the same project share one place for unsaved text.**
+  The application opens no second one itself (it says that the browser has one window), but
+  a tab copied by hand is one: of a file that is unsaved in both, the text of the tab that was
+  typed in last is there after a restart.
+  *Seen by: app, 2026-12-27.*
+- **A stash dropped in a terminal shows late in a worktree or a folder below the
+  repository's top.** Git's own files lie outside the open folder there, so the row of
+  stashes is right again when the window has the focus back.
+  *Seen by: the code, 2026-12-27.*

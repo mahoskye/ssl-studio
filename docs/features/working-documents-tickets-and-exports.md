@@ -233,6 +233,11 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-27` | New document | Folder was typed | The browse dialog, from the docs folder on; a new file of a ticket too (0092). |
 | `2026-12-27` | Release with a comma | Cut in two | A field is more than one release only where all its parts are numbered alike. |
 | `2026-12-27` | Two named releases | Read as one | Names that a comma does not tell apart have a semicolon: "Spring 2026; Summer 2026". |
+| `2026-12-27` | Due date | Dropped | It is the property `due`: a day where only one can be meant, else as written (`REQ-09`). |
+| `2026-12-27` | Jira's tables | Rows without blanks | Rows are written as the heading is; earlier imports show no difference (`REQ-09`). |
+| `2026-12-27` | Jira table, no head | Lines with bars | Its first row is the heading, as with a table from a page (`REQ-09`). |
+| `2026-12-27` | List under a step | A list of its own | Word files and pages keep it under the step, and the numbers go on (`REQ-22`). |
+| `2026-12-27` | Import a document | Browsed each time | The project's Word files and pages are offered first, the newest on top (`REQ-22`). |
 
 ## 6. Verification & Traceability
 

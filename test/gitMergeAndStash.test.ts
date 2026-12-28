@@ -587,6 +587,34 @@ describe("nothing of somebody's work goes with a merge or a stash", () => {
 		});
 	});
 
+	test("[REQ-09] the status counts the stashes of the repository, the same below its top and in a worktree of it, and one that has moved is not put back", async () => {
+		await repository(async ({ root, git, sh, put, read }) => {
+			const wells = mkdtempSync(join(tmpdir(), "ssl-wells-"));
+			sh("worktree", "add", "-q", "-b", "wells", join(wells, "wells"));
+			const all = [git, new Git(join(root, "src")), new Git(join(wells, "wells"))];
+			const counts = () => Promise.all(all.map(async (each) => (await each.status())!.stashes));
+			try {
+				expect(await counts()).toEqual([undefined, undefined, undefined]);
+				for (const name of ["gauges", "snow"]) {
+					put("src/Due.ssl", `:RETURN "${name}";\n`);
+					await git.stash("push", name);
+				}
+				expect(await counts()).toEqual([2, 2, 2]);
+				const [snow] = (await git.stash("list")).entries!;
+				// Stashed in a terminal since the row was drawn: its place is another one's now.
+				put("src/Due.ssl", ":RETURN 3;\n");
+				sh("stash", "push", "-q", "-m", "rain");
+				for (const how of ["apply", "pop"] as const) expect(await git.stash(how, snow!.ref, undefined, { id: snow!.id })).toEqual({ ok: false, message: "The list of stashes has changed since it was shown. Nothing was put back." });
+				expect(read("src/Due.ssl")).toBe(":RETURN 1;\n");
+				expect((await git.stash("pop", "stash@{1}", undefined, { id: snow!.id })).message).toBe('The stash "snow" is back in the files.');
+				expect(await counts()).toEqual([2, 2, 2]);
+			} finally {
+				for (const each of all.slice(1)) each.dispose();
+				rmSync(wells, { recursive: true, force: true });
+			}
+		});
+	});
+
 	test("[REQ-09] a stash made while another one is being dropped is not the one that goes", async () => {
 		await repository(async ({ git, put }) => {
 			put("src/Due.ssl", ":RETURN 2;\n");

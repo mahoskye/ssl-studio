@@ -15,7 +15,7 @@ import { tabShown } from "../recentTabs";
 import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, mention, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tableTextMode, takePlaceInHalf, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
+import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, editorMode, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, mention, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tableTextMode, takePlaceInHalf, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
 import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
@@ -222,7 +222,7 @@ export function EditorGroup(props: { index: number }) {
 	const active = () => group()?.active ?? null;
 	const groupTabs = () => group()?.tabs ?? [];
 	const groupPinned = () => group()?.pinned ?? [];
-	const groupMode = () => group()?.mode ?? "text";
+	const groupMode = () => editorMode(active(), props.index);
 	const groupPreview = () => group()?.preview ?? null;
 	const activeSettings = () => liveSettingsForPath(active(), state.workspace);
 	let shown: string | null = null;
@@ -655,6 +655,7 @@ export function EditorGroup(props: { index: number }) {
 			}
 			if (isMonacoVisible()) return editor.focus();
 			if (showBlocks()) return focusBlocks(props.index);
+			if (showRendered()) return keyboardToReader(section.querySelector<HTMLElement>(".cm-md-host"));
 			section.querySelector<HTMLElement>(".blocks-scroll, .plan [tabindex], .cm-md-host, .md-view, .table-view td.cell-selected, .table-view, .file-view")?.focus();
 		});
 		setMountedEditor(editor);
@@ -703,6 +704,9 @@ export function EditorGroup(props: { index: number }) {
 				? model.getLineMaxColumn(Math.min(endLine, model.getLineCount()))
 				: r.column ?? 1);
 		const range = new monaco.Range(r.line, r.column ?? 1, endLine, endCol);
+		// It may just have come in the place of a chart or a table, and still have the size it had hidden: what is in sight
+		// is reckoned by that.
+		editor.layout();
 		editor.setSelection(range);
 		editor.revealRangeInCenterIfOutsideViewport(range, monaco.editor.ScrollType.Immediate);
 		if (!r.preserveFocus) editor.focus();
@@ -986,6 +990,17 @@ export function EditorGroup(props: { index: number }) {
 	const inAnotherPane = () => {
 		const pane = document.activeElement?.closest("section.group");
 		return Boolean(pane && pane !== section);
+	};
+	/**
+	 * Turns the file to another of its views, for the buttons beside the tabs. The keyboard goes to the view that was asked
+	 * for, by a click and by Enter alike, as with the buttons in this place in VS Code: what is typed or pasted next is for
+	 * what is seen, and on the button it went nowhere.
+	 */
+	const turnTo = (turn: (path: string) => void) => {
+		const path = active();
+		if (!path) return;
+		turn(path);
+		queueMicrotask(() => focusRequest.fire("editor"));
 	};
 	/** Where the dragged tab would land in this group if it were let go over `before`. */
 	const markDrop = (index: number, before: string | null) => {
@@ -1394,14 +1409,14 @@ export function EditorGroup(props: { index: number }) {
 						<button
 							class={{ on: groupMode() !== "blocks" }}
 							aria-pressed={groupMode() !== "blocks" ? "true" : "false"}
-							onClick={() => setEditorMode(props.index, "text")}
+							onClick={() => turnTo(() => setEditorMode(props.index, "text"))}
 						>
 							Text
 						</button>
 						<button
 							class={{ on: groupMode() === "blocks" }}
 							aria-pressed={groupMode() === "blocks" ? "true" : "false"}
-							onClick={() => setEditorMode(props.index, "blocks")}
+							onClick={() => turnTo(() => setEditorMode(props.index, "blocks"))}
 						>
 							Blocks
 						</button>
@@ -1413,12 +1428,7 @@ export function EditorGroup(props: { index: number }) {
 							class={{ on: planViewMode() === "source" }}
 							aria-pressed={planViewMode() === "source" ? "true" : "false"}
 							title="Raw JSON source of this plan"
-							onClick={() => {
-								const p = active();
-								if (!p) return;
-								setPlanMode(p, "source", props.index);
-								queueMicrotask(() => focusRequest.fire("editor"));
-							}}
+							onClick={() => turnTo((path) => setPlanMode(path, "source", props.index))}
 						>
 							Source
 						</button>
@@ -1426,10 +1436,7 @@ export function EditorGroup(props: { index: number }) {
 							class={{ on: planViewMode() === "text" }}
 							aria-pressed={planViewMode() === "text" ? "true" : "false"}
 							title="Readable structured list and Focus view of the process"
-							onClick={() => {
-								const p = active();
-								if (p) setPlanMode(p, "text", props.index);
-							}}
+							onClick={() => turnTo((path) => setPlanMode(path, "text", props.index))}
 						>
 							Text
 						</button>
@@ -1437,10 +1444,7 @@ export function EditorGroup(props: { index: number }) {
 							class={{ on: planViewMode() === "chart" }}
 							aria-pressed={planViewMode() === "chart" ? "true" : "false"}
 							title="Visual interactive flowchart"
-							onClick={() => {
-								const p = active();
-								if (p) setPlanMode(p, "chart", props.index);
-							}}
+							onClick={() => turnTo((path) => setPlanMode(path, "chart", props.index))}
 						>
 							Chart
 						</button>
@@ -1448,10 +1452,10 @@ export function EditorGroup(props: { index: number }) {
 				</Show>
 				<Show when={isTabular()}>
 					<div class="mode-switch" role="group" aria-label="View of this table">
-						<button class={{ on: !showTable() }} aria-pressed={!showTable() ? "true" : "false"} onClick={() => { const p = active(); if (p) setTableTextMode(p, true, props.index); }}>
+						<button class={{ on: !showTable() }} aria-pressed={!showTable() ? "true" : "false"} onClick={() => turnTo((path) => setTableTextMode(path, true, props.index))}>
 							Text
 						</button>
-						<button class={{ on: showTable() }} aria-pressed={showTable() ? "true" : "false"} onClick={() => { const p = active(); if (p) setTableTextMode(p, false, props.index); }}>
+						<button class={{ on: showTable() }} aria-pressed={showTable() ? "true" : "false"} onClick={() => turnTo((path) => setTableTextMode(path, false, props.index))}>
 							Table
 						</button>
 					</div>
@@ -1462,12 +1466,7 @@ export function EditorGroup(props: { index: number }) {
 							class={{ on: mdViewMode() === "source" }}
 							aria-pressed={mdViewMode() === "source" ? "true" : "false"}
 							title="Raw unformatted Markdown text"
-							onClick={() => {
-								const p = active();
-								if (!p) return;
-								setMarkdownMode(p, "source", props.index);
-								queueMicrotask(() => focusRequest.fire("editor"));
-							}}
+							onClick={() => turnTo((path) => setMarkdownMode(path, "source", props.index))}
 						>
 							Source
 						</button>
@@ -1475,13 +1474,12 @@ export function EditorGroup(props: { index: number }) {
 							class={{ on: mdViewMode() === "live" }}
 							aria-pressed={mdViewMode() === "live" ? "true" : "false"}
 							title={editorGroupShortcutTooltips(state.settings.keys).liveTitle}
-							onClick={() => {
-								const p = active();
-								if (!p) return;
-								if (mdViewMode() === "source") saveSourceAnchor(p);
-								setMarkdownMode(p, "live", props.index);
-								queueMicrotask(() => focusRequest.fire("editor"));
-							}}
+							onClick={() =>
+								turnTo((path) => {
+									if (mdViewMode() === "source") saveSourceAnchor(path);
+									setMarkdownMode(path, "live", props.index);
+								})
+							}
 						>
 							Live
 						</button>
@@ -1489,12 +1487,12 @@ export function EditorGroup(props: { index: number }) {
 							class={{ on: mdViewMode() === "read" }}
 							aria-pressed={mdViewMode() === "read" ? "true" : "false"}
 							title={editorGroupShortcutTooltips(state.settings.keys).readTitle}
-							onClick={() => {
-								const p = active();
-								if (!p) return;
-								if (mdViewMode() === "source") saveSourceAnchor(p);
-								setMarkdownMode(p, "read", props.index);
-							}}
+							onClick={() =>
+								turnTo((path) => {
+									if (mdViewMode() === "source") saveSourceAnchor(path);
+									setMarkdownMode(path, "read", props.index);
+								})
+							}
 						>
 							Read
 						</button>

@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Git } from "../src/bun/git";
-import { branchBeside, canFetch, lastCommitProblem, remoteDue, remoteTrouble, withoutSecrets } from "../src/shared/gitRemote";
+import { branchBeside, canFetch, fetchSaid, lastCommitProblem, remoteDue, remoteTrouble, withoutSecrets } from "../src/shared/gitRemote";
 import { removeFolder } from "./removeFolder";
 
 const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-git-remote-")));
@@ -54,7 +54,7 @@ describe("fetch and pull", () => {
 	test("[REQ-21] a fetch says what is waiting and leaves the folder alone; a pull brings it in", async () => {
 		const p = project();
 		// Nothing in the window shows that it was asked: `idle` has it said.
-		expect(await p.git.fetch()).toMatchObject({ message: "Fetched. Nothing new for this branch.", idle: true });
+		expect(await p.git.fetch()).toMatchObject({ message: "Fetched. Nothing new.", idle: true });
 		p.theirCommit("B.ssl", "two\n");
 		const fetched = await p.git.fetch();
 		expect(fetched).toMatchObject({ ok: true, message: "Fetched. 1 commit to pull." });
@@ -64,6 +64,26 @@ describe("fetch and pull", () => {
 		expect(await p.git.pull()).toMatchObject({ ok: true, message: "Pulled 1 commit from origin/main." });
 		expect(readFileSync(join(p.mine, "B.ssl"), "utf8")).toBe("two\n");
 		expect(await p.git.pull()).toMatchObject({ message: "Nothing to pull: origin/main has nothing new.", idle: true });
+	}, 30_000);
+
+	test("[REQ-21] a fetch says what came for other branches than the one checked out: new ones by name, and that main has gone on", async () => {
+		const p = project();
+		at(p.mine)("switch", "-q", "-c", "GN-90-gauges");
+		at(p.mine)("push", "-q", "-u", "origin", "GN-90-gauges");
+		p.theirCommit("B.ssl", "two\n");
+		p.theirCommit("C.ssl", "three\n");
+		at(p.theirs)("push", "-q", "origin", "HEAD:GN-97-snow");
+		const fetched = await p.git.fetch();
+		expect(fetched).toMatchObject({ ok: true, message: "Fetched. New branch origin/GN-97-snow; new commits on origin/main.", unseen: true });
+		expect(fetched.idle).toBeUndefined();
+		expect(await p.git.fetch()).toMatchObject({ message: "Fetched. Nothing new.", idle: true });
+
+		// What waits for this branch is said first, and the branch itself is not named a second time.
+		at(p.theirs)("push", "-q", "origin", "HEAD:GN-90-gauges");
+		at(p.theirs)("tag", "v2.1");
+		at(p.theirs)("push", "-q", "origin", "v2.1");
+		expect((await p.git.fetch()).message).toBe("Fetched. 2 commits to pull; new tag v2.1.");
+		expect(fetchSaid(0, { branches: ["o/a", "o/b", "o/c", "o/d", "o/e"], goneOn: ["o/main", "o/f"], tags: [] })).toBe("Fetched. New branches o/a, o/b, o/c and 2 more; new commits on o/main and o/f.");
 	}, 30_000);
 
 	test("[REQ-21] where both sides went on, a pull changes nothing until it is told to merge", async () => {

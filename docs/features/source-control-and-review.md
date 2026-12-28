@@ -274,6 +274,9 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Pull, follows none | Named an empty way | "Merge Branch…" is named only when the remote's one has something new. |
 | `2026-12-27` | Publish | "Not on a remote" | Where the remote has one of that name it says so, and "Pull" goes on from there. |
 | `2026-12-27` | Open row of the graph | Folded when redrawn | It stays open or closed as it was left. |
+| `2026-12-27` | Settled conflict | Stayed raw text | A document, table, chart or script has the view back that it had (ADR 0110, `REQ-26`). |
+| `2026-12-27` | Fetch, other branch | Nothing new | It says which branches and tags came, also when none is for the current one (`REQ-21`). |
+| `2026-12-27` | Stashes | In the palette only | A row under the changes says how many; it opens to their messages (`REQ-09`). |
 
 ## 6. Verification & Traceability
 

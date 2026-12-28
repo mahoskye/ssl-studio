@@ -1,5 +1,5 @@
 // What git says has changed, read from its own machine-readable answer
-// (`git status --porcelain=v2 --branch -z`): the branch, and each file that
+// (`git status --porcelain=v2 --branch --show-stash -z`): the branch, and each file that
 // differs, with what is staged for the next commit and what is not. No
 // process and no file system: git's text in, a list out.
 import { OS } from "./osWords";
@@ -43,6 +43,8 @@ export type GitStatus = {
 	behind: number;
 	/** How many remotes there are; said only for a branch that follows none, which could be published. */
 	remotes?: number;
+	/** How many stashes the repository has, whichever branch or worktree they were made on; left out where it has none. */
+	stashes?: number;
 	files: GitFile[];
 	/** Files staged above the workspace's folder, which are not listed here: a commit takes them too. */
 	stagedOutside?: number;
@@ -95,7 +97,8 @@ export function parseStatus(text: string): GitStatus {
 			const found = /\+(\d+) -(\d+)/.exec(entry);
 			status.ahead = Number(found?.[1] ?? 0);
 			status.behind = Number(found?.[2] ?? 0);
-		} else if (entry.startsWith("1 ")) {
+		} else if (entry.startsWith("# stash ")) status.stashes = Number(entry.slice(8));
+		else if (entry.startsWith("1 ")) {
 			// 1 XY sub mH mI mW hH hI path: the path is the rest, spaces and all.
 			const parts = entry.split(" ");
 			const submodule = parts[2]?.startsWith("S");

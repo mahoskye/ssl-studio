@@ -14,7 +14,7 @@ import { monaco } from "./editor/monaco";
 import { session } from "./lsp/session";
 import { Modal } from "./modal";
 import { isPlanPath } from "./plan/model";
-import { fileTier, filterCommands, isScript, matchWords, orderCommands, rankSymbols } from "./quickRank";
+import { fileTier, filterCommands, isScript, matchWords, orderCommands, otherNameFound, rankSymbols } from "./quickRank";
 import { csvColumns, mdSections, planStages, symbols as fileSymbols } from "./panels/Objects";
 import { activeDoc, activePath, canonical, documents, focusEditor, isInsideWorkspace, isPathReadOnly, markdownMode, onWorkspaceFullReset, openAtName, openFile, relativeInWorkspace, revealInFront, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { docs, isMarkdown, isTable } from "./project";
@@ -534,7 +534,8 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 			return filterCommands(query(), list).map((c, i) => ({
 				label: c.label,
 				detail: keysShownFor(c.id),
-				note: c.detail,
+				// A command found by another of its names says which: its own does not have what was typed.
+				note: [otherNameFound(query(), c), c.detail].filter(Boolean).join(" · "),
 				divide: !searching && recent > 0 && i === recent,
 				run: () => runCommand(c.id, { remember: true }),
 			}));

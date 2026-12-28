@@ -370,7 +370,7 @@ const { commands, defaultKeysForPlatform, installKeys, keysFor, keysShownFor, mo
 const { effectiveKeys } = await import("../src/view/keys");
 const { activeLiveEditor, registerLiveEditor } = await import("../src/view/editor/liveBridge");
 const { markdownKeysLabel } = await import("../src/view/editor/editorKeys");
-const { getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, layoutResets, paletteOpensHere, loadOutlineMemory, narrowHosted, outlineOpensHere, panelOn, PANELS, railPanels, resetOutlineActive, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setTight, sideOf, toggleSide } = await import("../src/view/panels/registry");
+const { getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, layoutResets, paletteOpensHere, paletteWaits, loadOutlineMemory, narrowHosted, outlineOpensHere, panelOn, PANELS, railPanels, resetOutlineActive, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setTight, sideOf, toggleSide } = await import("../src/view/panels/registry");
 const { canGo, goAlong, noteCursor, parseViewKey, resetNavigationTrail, useNavigation } = await import("../src/view/navigation");
 const { graphFocusId, registerGraphBridge, setGraphFocusId, setGraphHas } = await import("../src/view/graph/graphBridge");
 const { anyMenuOpen, Modal, modalKey, ROW_MENU_MODAL_KEYS, setFocusFallback, setPaletteKeys } = await import("../src/view/modal");
@@ -2843,6 +2843,12 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 		documents.delete(path);
 		setState((s) => { s.workspace = was.workspace; s.groups = was.groups; s.activeGroup = was.activeGroup; s.centerView = was.centerView; });
 		flush();
+	});
+
+	test("[REQ-03] a chart that is a chart again once its conflict is settled leaves Source control where it is", () => {
+		// Not where that side is shut, nor for what stands beside a chart any day.
+		expect([paletteWaits(true, "git"), paletteWaits(false, "git"), paletteWaits(true, "explorer"), paletteWaits(true, "palette")]).toEqual([true, false, false, false]);
+		expect(readSrc("src/view/App.tsx")).toContain("if (inPlan && !prev?.[2] && untrack(() => paletteWaits(");
 	});
 
 	test("[REQ-12] Close tab closes the call graph in front, and leaves the file behind it open", async () => {

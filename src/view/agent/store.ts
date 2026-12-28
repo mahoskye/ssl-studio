@@ -17,7 +17,7 @@ import { backend, on } from "../backend";
 import { canonical, log, notify, onWorkspaceFullReset, saveSetting, state, workspaceKey } from "../state";
 import { choose } from "../dialogs";
 import { looksCut } from "../plan/assist";
-import { isWork, TURN_ENDED, type StepKind } from "./feed";
+import { isWork, questionParts, TURN_ENDED, type StepKind } from "./feed";
 import { attempt, CLOSING_WORDS, cutNote, decideModel, errorText, turnNote, Turns } from "./logic";
 
 export type EntryMeta = {
@@ -270,7 +270,7 @@ export function writeSavedThreads(
 function deriveThreadTitle(entries: readonly Entry[]): string {
 	const firstUser = entries.find((e) => e.role === "user" && e.text.trim());
 	if (!firstUser) return "Agent conversation";
-	const clean = firstUser.text.replace(/\s{2}\(with [^)]+\)\s*$/, "").replace(/\s+/g, " ").trim();
+	const clean = questionParts(firstUser.text).asked.replace(/\s+/g, " ").trim();
 	return clean.length > 64 ? `${clean.slice(0, 63)}…` : clean || "Agent conversation";
 }
 

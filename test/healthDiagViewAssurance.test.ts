@@ -344,7 +344,7 @@ const {
 	setState,
 	state,
 } = await import("../src/view/state");
-const { closeReview } = await import("../src/view/editor/Review");
+const { closeReview, openComparison } = await import("../src/view/editor/Review");
 const { docAuditData, resetDocAuditForTest, useDocAudit } = await import("../src/view/docAudit");
 const { createFileWithText, docs, setUpProject, undoSetUp, useProject } = await import("../src/view/project");
 const { addDatabaseRegistryRow, exportRtm, generateSchemaDocFromSql, mendLinks, newSchema, newTicket, recordDocApproval, saveDocxExport, saveExportFile, updateCatalogs } = await import("../src/view/projectDocs");
@@ -820,7 +820,7 @@ describe("Health safe repair helpers, Problems scopedCounts/dedup, Outline colla
 		expect(bulk.byPath.get(canonical("/ws/docs/SPEC.md"))?.mends).toHaveLength(1); // only moved, never guessed!
 	});
 
-	test("Problems problemPath, problemDedupKey, problemRowKey, counts & scopedCounts preserve untitled URIs and track active vs project [REQ-08] [REQ-09] [REQ-12] [CTR-08]", () => {
+	test("Problems problemPath, problemDedupKey, problemRowKey, counts & scopedCounts preserve untitled URIs and track active vs project [REQ-08] [REQ-09] [REQ-12] [CTR-08]", async () => {
 		expect(problemPath("untitled:Untitled-1")).toBe("untitled:Untitled-1");
 		expect(problemPath("file:///ws/scripts/EQ01.ssl")).toContain("EQ01.ssl");
 
@@ -854,6 +854,14 @@ describe("Health safe repair helpers, Problems scopedCounts/dedup, Outline colla
 		expect(scoped.active.errors).toBe(1);
 		expect(scoped.project.warnings).toBe(1);
 		expect(scoped.total.total).toBe(2);
+		// The change of another file in front of it: that one is what is looked at.
+		setState((s) => void (s.centerView = "editors"));
+		await openComparison({ title: "What the agent changed: EQ02.ssl", path: "/ws/scripts/EQ02.ssl", before: "x", after: "y", language: "ssl", beforeLabel: "Before", afterLabel: "Now" });
+		flush();
+		expect(scopedCounts()).toMatchObject({ activeLabel: "EQ02.ssl", active: { warnings: 1 }, project: { errors: 1 } });
+		closeReview();
+		flush();
+		expect(scopedCounts().activeLabel).toBe("EQ01.ssl");
 		// Every number and label asks for them: they are gathered once for a change, not once for each.
 		const gathered = collectMergedProblems();
 		expect(collectMergedProblems()).toBe(gathered);

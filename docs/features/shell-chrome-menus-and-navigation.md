@@ -137,7 +137,7 @@ and crash recovery.
   (`scope: "any"`), `<MenuBar />` unmounts completely, `toggleMenuBar()`
   flushes unmount before restoring focus off `.menubar`/`document.body`, `F10`
   / `Focus the menu bar` notifies `MENU_HIDDEN`, `Alt+<letter>` is inactive,
-  and `Toggle menu bar` restores the bar. Hover intent timers (`95ms` open /
+  and `View: Toggle Menu Bar` restores the bar. Hover intent timers (`95ms` open /
   `55ms` or `45ms` switch / `160ms` close) and `createPointerTracker` prevent
   synthetic hover jumps. Global capture-phase keydown yields `Alt+C/W/R/P` to
   Search, Monaco `.find-widget`, and Terminal `.term-find-bar` (`C3-8`), and
@@ -377,6 +377,8 @@ and crash recovery.
 | `2026-12-27` | Split over a restart | Both at one place | Each half is where it was, and a new file is in both. |
 | `2026-12-27` | Notifications list | Stayed open | Closes with Escape from anywhere, and when something in it is pressed. |
 | `2026-12-27` | Narrow, on the right | It took the keyboard | A panel that is only shown leaves it where it is. |
+| `2026-12-27` | Command list | Our names only | VS Code's names find the commands too, and a name typed out comes first (`REQ-08`). |
+| `2026-12-27` | Chart beside commits | Palette in its place | Source control stays in the side panel when a chart comes to the front (`REQ-03`). |
 
 ---
 

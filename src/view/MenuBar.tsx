@@ -42,7 +42,7 @@ import { isPlanPath } from "./plan/model";
 import { docs, isMarkdown, isTable } from "./project";
 import { canExportDocx, pickActiveTicket, ticketAtHand } from "./projectDocs";
 import { pasteIntoBox } from "./clipboard";
-import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, openFolder, openWorkspaceFile, planMode, readOnlyFolderForPath, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode, workspaceFolders, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, canonical, documents, editorMode, focusEditor, hasClosedTabs, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, openFolder, openWorkspaceFile, planMode, readOnlyFolderForPath, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode, workspaceFolders, workspaceResetEpoch } from "./state";
 
 /** A file is in front, not the call graph or a review of changes. */
 const inFront = () => state.centerView === "editors" && !review();
@@ -50,7 +50,6 @@ const inFront = () => state.centerView === "editors" && !review();
 /** What the window has now, for the entries that need something before they can run. */
 function has(): Has {
 	const path = activePath();
-	const group = state.groups[state.activeGroup];
 	// A plan opens as its chart, a read-only document as its page, a script perhaps as blocks: none of them is editable text.
 	const asText = (file: string) =>
 		isPlanPath(file)
@@ -59,7 +58,7 @@ function has(): Has {
 				? markdownMode(file, state.activeGroup) !== "read"
 				: isTable(file)
 					? tableTextMode(file, state.activeGroup)
-					: !(group?.mode === "blocks" && documents.get(file)?.model.getLanguageId() === "ssl");
+					: !(editorMode(file, state.activeGroup) === "blocks" && documents.get(file)?.model.getLanguageId() === "ssl");
 	// A picture, or other bytes, has no text at all.
 	return { folder: Boolean(state.workspace), file: Boolean(path), text: Boolean(path) && inFront() && !documents.get(path!)?.binary && asText(path!) };
 }

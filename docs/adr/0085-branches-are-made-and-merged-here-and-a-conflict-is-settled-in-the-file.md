@@ -1,6 +1,7 @@
 # ADR 0085: Branches are made and merged here, and a conflict is settled in the file
 
-**Status:** Accepted
+**Status:** Accepted; how long a file in conflict is shown as text is superseded
+by [ADR 0110](0110-a-settled-file-has-its-view-back.md)
 **Date:** 2026-12-25
 **Decided by:** the agent, in a working day (delegated by the user's request to
 mend what the day turns up and to add what is missing). VS Code is the

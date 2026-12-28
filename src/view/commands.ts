@@ -5,7 +5,7 @@ import type { Side } from "../shared/conflicts";
 import { stashName } from "../shared/gitStatus";
 import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
 import { OS, shownPath } from "../shared/osWords";
-import { flush, snapshot } from "solid-js";
+import { flush, snapshot, untrack } from "solid-js";
 import { DEFAULT_MATERIAL, isThemeMaterial, oklchThemeId, parseOklchThemeId, TONE_INFO, TONES } from "../shared/oklchTheme";
 import { ask, browsePath, browseWorkspaceFile, choose, quickPick, type QuickPickOption } from "./dialogs";
 import { activeEditor, lastActiveMarkdownPath } from "./editor/EditorGroup";
@@ -30,7 +30,7 @@ import { backend, fileExists } from "./backend";
 import { linksTo } from "./linksTo";
 import { monaco } from "./editor/monaco";
 import { applyTextEdits } from "./lsp/edits";
-import { lspAnswering, session, sslFormatFailure } from "./lsp/session";
+import { FIX_ALL_IN_FILE, lspAnswering, session, sslFormatFailure } from "./lsp/session";
 import { symbols } from "./panels/Objects";
 import { symbolPath } from "./editor/regions";
 import { placesShown } from "./editor/places";
@@ -48,11 +48,10 @@ import { isDebugSessionActive, isDebugSteppingActive } from "./debug/store";
 import { lineChanges } from "../shared/lineDiff";
 import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
-import { defaultLayout, type DocFile, type GitBranchesResult, type GitMergeHow, type GitMergeResult, type Settings, type SettingsPatch } from "../shared/protocol";
+import { defaultLayout, type DocFile, type GitBranchesResult, type GitMergeHow, type GitMergeResult, type GitStashResult, type Settings, type SettingsPatch } from "../shared/protocol";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, ON_THE_TEXT, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { byName } from "../shared/nameOrder";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
-import { resolveMarkdownMode, resolvePlanMode, resolveTableTextMode } from "../shared/viewModes";
 import { installRecentTabs, stepRecent } from "./recentTabs";
 import { goAlong } from "./navigation";
 import { bringKeyboardBack } from "./keyboardHome";
@@ -114,6 +113,7 @@ import {
 	closeWorkspace,
 	displayName,
 	documents,
+	editorMode,
 	folderForPath,
 	newUntitled,
 	focusEditor,
@@ -129,6 +129,7 @@ import {
 	isWorkspaceSettingsReadOnly,
 	keepTab,
 	liveSettingsForPath,
+	markdownMode,
 	nextTab,
 	mentionDone,
 	notify,
@@ -141,6 +142,7 @@ import {
 	openToSide,
 	openWorkspaceFile,
 	openWorkspaceFileAsked,
+	planMode,
 	previousTab,
 	primaryFolder,
 	READ_ONLY_HERE,
@@ -172,6 +174,7 @@ import {
 	split,
 	state,
 	syncLivePreviewMode,
+	tableTextMode,
 	togglePin,
 	historyChanged,
 	workspaceKey,
@@ -185,8 +188,12 @@ const activePathNow = () => {
 	return cur.groups[cur.activeGroup]?.active ?? null;
 };
 
-/** `label` is a verb phrase; `detail` is the quieter second line that explains it. */
-export type Command = { id: string; label: string; detail?: string; run: () => void };
+/**
+ * `label` is VS Code's own name for it where the command does what VS Code's does, and else a verb phrase; `detail` is
+ * the quieter second line that explains it. `names` are other names it is looked for under: VS Code's, where ours is
+ * called something else, and the one it had here before. The command list finds it by them.
+ */
+export type Command = { id: string; label: string; detail?: string; names?: string[]; run: () => void };
 
 const toggle = (key: "bottom") => {
 	const cur = snapshot(state);
@@ -365,14 +372,14 @@ function toggleMarkdownMode() {
 	const g = cur.activeGroup;
 	const path = cur.groups[g]?.active ?? null;
 	if (!path || !isMarkdown(path)) return;
-	const currentMode = resolveMarkdownMode(cur.groups[g]?.mdMode, cur.mdViewMode, cur.settings.livePreview);
+	const currentMode = untrack(() => markdownMode(path, g));
 	const next = currentMode === "read" ? (cur.settings.livePreview === false ? "source" : "live") : "read";
 	if (currentMode === "source" && next !== "source") {
 		const editor = activeEditor();
 		if (editor?.getModel()) saveMarkdownSyncAnchor(g, path, placeInSource(editor));
 	}
 	setMarkdownMode(path, next, g);
-	if (next !== "read") queueMicrotask(focusEditor);
+	queueMicrotask(focusEditor);
 }
 
 function foldMarkdownHeadings(fold: boolean) {
@@ -531,61 +538,61 @@ const newCode = async (kind: Parameters<typeof newCodeFile>[0]) => {
 export const commands: Command[] = [
 	// Files and tabs
 	{ id: "new-window", label: "File: New Window", detail: "Open a new SSL Studio window", run: () => void openNewWindow() },
-	{ id: "open-folder", label: "Open folder…", run: () => void openFolderAsked() },
+	{ id: "open-folder", label: "File: Open Folder…", run: () => void openFolderAsked() },
 	{ id: "open-workspace", label: "File: Open Workspace from File…", detail: "Open a .ssl-workspace or .code-workspace file", run: () => void openWorkspaceFileAsked() },
 	{ id: "add-workspace-folder", label: "Workspaces: Add Folder to Workspace…", detail: "Add another folder to the current workspace", run: () => void addWorkspaceFolderCommand() },
 	{ id: "remove-workspace-folder", label: "Workspaces: Remove Folder from Workspace…", detail: "Remove a folder from the current workspace without deleting files on disk", run: () => void removeWorkspaceFolderCommand() },
 	{ id: "save-workspace-as", label: "Workspaces: Save Workspace As…", detail: "Save the open folders, Primary/Read-Only flags, and workspace settings to a .ssl-workspace file", run: () => void saveWorkspaceAsCommand() },
 	{ id: "manage-workspace-folders", label: "Workspaces: Manage Workspace Folders…", detail: "Set Primary folder, toggle Read-Only, rename labels, reorder, or remove folders", run: () => void manageWorkspaceFoldersCommand() },
 	{ id: "toggle-primary-readonly", label: "Workspaces: Toggle Primary Folder Read-Only", detail: "Lock or unlock edits in the Primary workspace folder", run: () => void togglePrimaryReadOnlyCommand() },
-	{ id: "close-workspace", label: "File: Close Workspace", detail: "Close the current folder or multi-root workspace and return to Welcome", run: () => void closeWorkspace() },
+	{ id: "close-workspace", label: "Workspaces: Close Workspace", detail: "Close the current folder or multi-root workspace and return to Welcome", names: ["File: Close Workspace", "File: Close Folder"], run: () => void closeWorkspace() },
 	{ id: "open-recent", label: "File: Open Recent…", detail: "Switch to a recently opened folder, workspace, or recent file", run: () => void openRecentCommand() },
 	{ id: "clear-recent", label: "File: Clear Recently Opened…", detail: "Clear recently opened folders, recent workspace files, and closed-tab history", run: () => void clearRecentCommand() },
-	{ id: "quick-open", label: "Go to file…", run: () => setState((s) => { s.quickPick = "files"; }) },
-	{ id: "quick-outline", label: "Go to symbol in file…", detail: "Procedures, regions, headings, or sections in the active file", run: () => (activePathNow() ? setState((s) => { s.quickPick = "outline"; }) : notify("Open a file first.")) },
-	{ id: "symbols", label: "Go to symbol…", detail: "Anywhere in the workspace", run: () => setState((s) => { s.quickPick = "symbols"; }) },
+	{ id: "quick-open", label: "Go to file…", names: ["File: Open File…"], run: () => setState((s) => { s.quickPick = "files"; }) },
+	{ id: "quick-outline", label: "Go to Symbol in Editor…", detail: "Procedures, regions, headings, or sections in the active file", names: ["Go to symbol in file…"], run: () => (activePathNow() ? setState((s) => { s.quickPick = "outline"; }) : notify("Open a file first.")) },
+	{ id: "symbols", label: "Go to Symbol in Workspace…", detail: "Anywhere in the workspace", names: ["Go to symbol…"], run: () => setState((s) => { s.quickPick = "symbols"; }) },
 	{ id: "command-palette", label: "Show all commands", detail: "The app's, and the open text editor's", run: () => setState((s) => { s.quickPick = "commands"; }) },
-	{ id: "go-to-line", label: "Go to line…", detail: "In the open file", run: () => openLinePicker() },
-	{ id: "show-notifications", label: "Show notifications", detail: "Notifications you have not cleared", run: () => showNotices(true) },
-	{ id: "new-untitled", label: "New untitled file", detail: "A floating buffer that stays in memory until saved", run: () => void newUntitled() },
-	{ id: "new-file", label: "New file…", detail: "In the Explorer's folder, or beside the open file", run: () => void explorerNewFile() },
+	{ id: "go-to-line", label: "Go to Line/Column…", detail: "In the open file", names: ["Go to line…"], run: () => openLinePicker() },
+	{ id: "show-notifications", label: "Notifications: Show Notifications", detail: "Notifications you have not cleared", run: () => showNotices(true) },
+	{ id: "new-untitled", label: "File: New Untitled Text File", detail: "A floating buffer that stays in memory until saved", names: ["New untitled file"], run: () => void newUntitled() },
+	{ id: "new-file", label: "File: New File…", detail: "In the Explorer's folder, or beside the open file", names: ["Create: New File…"], run: () => void explorerNewFile() },
 	{ id: "new-script", label: "New script…", detail: "With the house banner, beside the open script or in the code folder", run: () => void newCode("script") },
 	{ id: "new-data-source", label: "New data source…", detail: "With the house template, beside the open script or in the code folder", run: () => void newCode("datasource") },
 	{ id: "new-class", label: "New class…", detail: "With the house template, beside the open script or in the code folder", run: () => void newCode("class") },
-	{ id: "new-folder", label: "New folder…", detail: "In the Explorer's folder, or beside the open file", run: () => void explorerNewFolder() },
+	{ id: "new-folder", label: "File: New Folder…", detail: "In the Explorer's folder, or beside the open file", run: () => void explorerNewFolder() },
 	{ id: "rename-file", label: "Rename…", detail: "The Explorer's file, or the open one", run: () => void explorerRename() },
 	{ id: "move-file", label: "Move file to folder…", detail: "The Explorer's file or folder, or the open file", run: () => void explorerMove() },
-	{ id: "trash-file", label: `${OS.moveToBin}…`, detail: "The Explorer's file, or the open one", run: () => void explorerDelete() },
-	{ id: "reveal-in-file-manager", label: `Reveal in ${OS.fileManager}`, detail: "Highlight the Explorer's entry or active file in the system file manager", run: () => void explorerRevealInFileManager() },
-	{ id: "save", label: "Save", run: () => void save() },
-	{ id: "save-as", label: "Save as…", detail: "The open text under another name, or in another folder. The file it came from stays as it was saved last", run: () => void save(undefined, { as: true }) },
-	{ id: "save-all", label: "Save all", run: () => void saveAll() },
-	{ id: "revert", label: "Revert file", detail: "Back to what is on disk", run: () => { const p = activePathNow(); if (p) void revert(p); } },
-	{ id: "close", label: "Close tab", detail: "What is in front: the file, or the call graph or Settings before it", run: closeFront },
-	{ id: "close-others", label: "Close other tabs", detail: "The pinned ones stay", run: () => void closeOtherTabs() },
-	{ id: "close-right", label: "Close tabs to the right", run: () => void closeTabsToRight() },
-	{ id: "close-all", label: "Close all tabs", detail: "The pinned ones stay", run: () => void closeAllTabs() },
-	{ id: "keep-tab", label: "Keep tab open", detail: "A tab opened for a look by one click, in italics: it stays when the next file is clicked", run: () => { const cur = snapshot(state); const p = cur.groups[cur.activeGroup]?.active; if (p) keepTab(p, cur.activeGroup); } },
-	{ id: "pin-tab", label: "Pin or unpin tab", detail: "A pinned tab stays first, and is not closed with the others", run: () => togglePin() },
-	{ id: "reopen-tab", label: "Reopen closed tab", run: () => void reopenClosedTab() },
-	{ id: "recent-tab", label: "Go to the tab used before", detail: "And with Ctrl held, on through the ones before that", run: () => stepRecent(1) },
-	{ id: "recent-tab-back", label: "Go back through the tabs used", run: () => stepRecent(-1) },
+	{ id: "trash-file", label: `${OS.moveToBin}…`, detail: "The Explorer's file, or the open one", names: ["File: Delete File…"], run: () => void explorerDelete() },
+	{ id: "reveal-in-file-manager", label: `Reveal in ${OS.fileManager}`, detail: "Highlight the Explorer's entry or active file in the system file manager", names: ["File: Open Containing Folder"], run: () => void explorerRevealInFileManager() },
+	{ id: "save", label: "File: Save", run: () => void save() },
+	{ id: "save-as", label: "File: Save As…", detail: "The open text under another name, or in another folder. The file it came from stays as it was saved last", run: () => void save(undefined, { as: true }) },
+	{ id: "save-all", label: "File: Save All", names: ["File: Save All Files"], run: () => void saveAll() },
+	{ id: "revert", label: "File: Revert File", detail: "Back to what is on disk", run: () => { const p = activePathNow(); if (p) void revert(p); } },
+	{ id: "close", label: "View: Close Editor", detail: "What is in front: the file, or the call graph or Settings before it", names: ["Close tab"], run: closeFront },
+	{ id: "close-others", label: "View: Close Other Editors in Group", detail: "The pinned ones stay", names: ["Close other tabs"], run: () => void closeOtherTabs() },
+	{ id: "close-right", label: "View: Close Editors to the Right in Group", names: ["Close tabs to the right"], run: () => void closeTabsToRight() },
+	{ id: "close-all", label: "View: Close All Editors", detail: "The pinned ones stay", names: ["Close all tabs"], run: () => void closeAllTabs() },
+	{ id: "keep-tab", label: "View: Keep Editor", detail: "A tab opened for a look by one click, in italics: it stays when the next file is clicked", names: ["Keep tab open"], run: () => { const cur = snapshot(state); const p = cur.groups[cur.activeGroup]?.active; if (p) keepTab(p, cur.activeGroup); } },
+	{ id: "pin-tab", label: "Pin or unpin tab", detail: "A pinned tab stays first, and is not closed with the others", names: ["View: Pin Editor", "View: Unpin Editor"], run: () => togglePin() },
+	{ id: "reopen-tab", label: "View: Reopen Closed Editor", names: ["Reopen closed tab"], run: () => void reopenClosedTab() },
+	{ id: "recent-tab", label: "View: Open Previous Recently Used Editor", detail: "And with Ctrl held, on through the ones before that", names: ["Go to the tab used before"], run: () => stepRecent(1) },
+	{ id: "recent-tab-back", label: "View: Open Next Recently Used Editor", names: ["Go back through the tabs used"], run: () => stepRecent(-1) },
 	{ id: "go-back", label: "Go back", detail: "To where the cursor was before: another file, or far off in this one", run: () => void goAlong(-1) },
 	{ id: "go-forward", label: "Go forward", detail: "Again to where “Go back” came from", run: () => void goAlong(1) },
-	{ id: "next-tab", label: "Next tab", run: nextTab },
-	{ id: "previous-tab", label: "Previous tab", run: previousTab },
-	{ id: "move-tab-left", label: "Move tab left", detail: "One place along its row; the pinned stay first", run: () => shiftTab(-1) },
-	{ id: "move-tab-right", label: "Move tab right", run: () => shiftTab(1) },
-	{ id: "move-tab-across", label: "Move tab to the other group", detail: "Out of this group and into the one beside it, which is made if there is none", run: sendTabAcross },
-	{ id: "split", label: "Split editor", run: split },
-	{ id: "copy-path", label: "Copy path", detail: "The open file's whole path", run: () => void copyPath("whole") },
-	{ id: "copy-relative-path", label: "Copy path in the project", detail: "The open file's relative path, from the project's folder", run: () => void copyPath("relative") },
+	{ id: "next-tab", label: "View: Open Next Editor", names: ["Next tab"], run: nextTab },
+	{ id: "previous-tab", label: "View: Open Previous Editor", names: ["Previous tab"], run: previousTab },
+	{ id: "move-tab-left", label: "View: Move Editor Left", detail: "One place along its row; the pinned stay first", names: ["Move tab left"], run: () => shiftTab(-1) },
+	{ id: "move-tab-right", label: "View: Move Editor Right", names: ["Move tab right"], run: () => shiftTab(1) },
+	{ id: "move-tab-across", label: "Move tab to the other group", detail: "Out of this group and into the one beside it, which is made if there is none", names: ["View: Move Editor into Next Group", "View: Move Editor into Previous Group"], run: sendTabAcross },
+	{ id: "split", label: "View: Split Editor", run: split },
+	{ id: "copy-path", label: "File: Copy Path of Active File", detail: "The open file's whole path", names: ["Copy path"], run: () => void copyPath("whole") },
+	{ id: "copy-relative-path", label: "File: Copy Relative Path of Active File", detail: "The open file's relative path, from the project's folder", names: ["Copy path in the project"], run: () => void copyPath("relative") },
 	{ id: "copy-file-name", label: "Copy file name", detail: "The open file's name, without its folder", run: () => void copyPath("name") },
-	{ id: "word-wrap", label: "Toggle word wrap", detail: "Long lines wrapped at the editor's edge, or not", run: () => (isMarkdown(otherFileInFront() ?? activePath()) ? notify("The lines of a document are always wrapped.") : void switchSetting("wordWrap", !state.settings.wordWrap, (settings) => Boolean(settings.wordWrap))) },
+	{ id: "word-wrap", label: "View: Toggle Word Wrap", detail: "Long lines wrapped at the editor's edge, or not", run: () => (isMarkdown(otherFileInFront() ?? activePath()) ? notify("The lines of a document are always wrapped.") : void switchSetting("wordWrap", !state.settings.wordWrap, (settings) => Boolean(settings.wordWrap))) },
 	{ id: "live-preview", label: "Toggle Markdown live preview", detail: "A document drawn as it is written, or as its plain text", run: () => { const next = snapshot(state).settings.livePreview === false; syncLivePreviewMode(next); void switchSetting("livePreview", next, (settings) => settings.livePreview !== false).then((ok) => { if (!ok) syncLivePreviewMode(snapshot(state).settings.livePreview !== false); }); } },
 	{ id: "toggle-markdown-reading-highlight", label: "Toggle Markdown reading highlight", detail: "Subtly dim lines below the active cursor or mouse pointer in Markdown Live and Read views", run: () => void switchSetting("markdownReadingHighlight", state.settings.markdownReadingHighlight === false, (settings) => settings.markdownReadingHighlight !== false) },
-	{ id: "toggle-markdown-mode", label: "Toggle Markdown Live / Read view", detail: "Switch a Markdown note between Live Preview editing and Reading view", run: toggleMarkdownMode },
-	{ id: "split-markdown-read", label: "Markdown: Split Read preview to side", detail: "Keep editing in this group while previewing Read view side-by-side", run: () => void splitMarkdownRead() },
+	{ id: "toggle-markdown-mode", label: "Toggle Markdown Live / Read view", detail: "Switch a Markdown note between Live Preview editing and Reading view", names: ["Markdown: Open Preview", "Markdown: Toggle Preview"], run: toggleMarkdownMode },
+	{ id: "split-markdown-read", label: "Markdown: Split Read preview to side", detail: "Keep editing in this group while previewing Read view side-by-side", names: ["Markdown: Open Preview to the Side"], run: () => void splitMarkdownRead() },
 	{ id: "md-insert-footnote", label: "Markdown: Insert footnote", detail: "Insert the next numbered [^N] footnote reference and definition", run: () => runMarkdownEdit("md-insert-footnote") },
 	{ id: "md-bold", label: "Markdown: Toggle bold", detail: "Wrap or unwrap selection with **", run: () => runMarkdownEdit("md-bold") },
 	{ id: "md-italic", label: "Markdown: Toggle italic", detail: "Wrap or unwrap selection with *", run: () => runMarkdownEdit("md-italic") },
@@ -608,17 +615,17 @@ export const commands: Command[] = [
 	{ id: "md-copy-heading-link", label: "Markdown: Copy link to current heading", detail: "Copy a [[doc#Heading]] wikilink for the heading at or above the cursor", run: () => void copyCurrentHeadingLink() },
 	{ id: "rename-heading", label: "Markdown: Rename heading across workspace…", detail: "Rename a heading and rewrite #anchor / [[Doc#Heading]] links across the project", run: () => void renameHeadingAcrossWorkspace() },
 	{ id: "open-link", label: "Open the link at the cursor", detail: "In a document's text: the file, heading or page its link leads to", run: openLinkAtCursor },
-	{ id: "focus-editor", label: "Focus editor", run: focusEditor },
-	{ id: "focus-side-panel", label: "Focus side panel", run: focusSidePanel },
+	{ id: "focus-editor", label: "View: Focus Active Editor Group", names: ["Focus editor"], run: focusEditor },
+	{ id: "focus-side-panel", label: "View: Focus into Primary Side Bar", names: ["Focus side panel"], run: focusSidePanel },
 	// The code
 	{ id: "blocks", label: "Toggle blocks view", detail: "A plan shows its chart; Markdown shows rendered", run: toggleVisual },
 	{ id: "change-language-mode", label: "Change Language Mode…", detail: "Select syntax highlighting and language mode for the active code editor", run: () => void pickLanguageMode() },
 	// The status bar has these too, but a narrow window leaves its items out. Loaded when asked for: the status bar loads this file.
-	{ id: "change-indentation", label: "Change Indentation…", detail: "Tabs or spaces, the tab size, converting the file's indentation, or detecting it from the content", run: () => void import("./StatusBar").then((m) => m.chooseIndentation()) },
+	{ id: "change-indentation", label: "Change Indentation…", detail: "Tabs or spaces, the tab size, converting the file's indentation, or detecting it from the content", names: ["Select Indentation"], run: () => void import("./StatusBar").then((m) => m.chooseIndentation()) },
 	{ id: "change-line-ends", label: "Change End of Line Sequence…", detail: "LF or CRLF for every line of the active file", run: () => void import("./StatusBar").then((m) => m.chooseLineEnds()) },
 	{ id: "format-modified", label: "Format modified lines", detail: "Only those that differ from what git has of the file", run: () => void formatModifiedLines() },
 	{ id: "format", label: "Format document", detail: "SSL via language server; SQL, JS/TS, XML/XFD, HTML, CSS, JSON, YAML & Markdown", run: () => void formatActiveDocument() },
-	{ id: "ssl-fix-all", label: "SSL: Fix All Auto-Fixable Issues", detail: "Apply all safe preferred starlims-lsp quick fixes in the active SSL file", run: () => void fixAllActiveSslDocument() },
+	{ id: "ssl-fix-all", label: "SSL: Fix All Auto-Fixable Issues", detail: "Apply all safe preferred starlims-lsp quick fixes in the active SSL file", names: ["Fix All"], run: () => void fixAllActiveSslDocument() },
 	{ id: "copy-designer", label: "Copy for Designer", detail: "Selection, procedure or file, formatted", run: () => void copyForDesigner() },
 	{ id: "copy-code-citation", label: "Copy Markdown code citation", detail: "Copy a [file#L10-L25](path#L10-L25) link for the active file and selection", run: () => void copyCodeCitation(false) },
 	{ id: "copy-code-citation-excerpt", label: "Copy Markdown code citation + excerpt", detail: "Copy a Markdown code citation followed by a fenced excerpt of the selected lines", run: () => void copyCodeCitation(true) },
@@ -692,35 +699,35 @@ export const commands: Command[] = [
 	{ id: "split-ticket", label: "Ticket: Split Checklist into Sub-Ticket…", detail: "Extract checked or selected checklist items from a ticket into a linked child sub-ticket", run: () => void runProjectDocAction("splitTicketSubticket") },
 	{ id: "import-mermaid-plan", label: "Plan: Import Mermaid Flowchart as Plan…", detail: "Convert a Mermaid flowchart from the open document, the clipboard or a file into a .plan.json chart", run: () => void importMermaidPlanCommand() },
 	{ id: "git-blame-line", label: "Git: Show Line Commit & Ticket (Blame)", detail: "Show the commit, author, date, and ticket that last modified the current line", run: () => void gitBlameLineCommand() },
-	{ id: "git-switch-branch", label: "Git: Switch Branch…", detail: "Switch to another local Git branch", run: () => void gitSwitchBranchCommand() },
+	{ id: "git-switch-branch", label: "Git: Switch Branch…", detail: "Switch to another local Git branch", names: ["Git: Checkout to…"], run: () => void gitSwitchBranchCommand() },
 	{ id: "git-create-branch", label: "Git: Create Branch…", detail: "Make a branch where the folder stands now, and switch to it", run: () => void gitCreateBranchForRepo() },
 	{ id: "git-create-branch-from", label: "Git: Create Branch From…", detail: "Make a branch at a tag, another branch or a commit: the maintenance branch of a release begins at its tag", run: () => void gitCreateBranchFromForRepo() },
-	{ id: "git-cherry-pick", label: "Git: Cherry-Pick…", detail: "Bring one commit of another branch over to this one, such as a bug mended in a maintenance branch", run: () => void gitCherryPickForRepo() },
+	{ id: "git-cherry-pick", label: "Git: Cherry-Pick…", detail: "Bring one commit of another branch over to this one, such as a bug mended in a maintenance branch", names: ["Git: Cherry Pick…"], run: () => void gitCherryPickForRepo() },
 	{ id: "git-revert", label: "Git: Revert Commit…", detail: "Take back what one commit did, with a commit of its own: the history stays as it is", run: () => void gitRevertForRepo() },
 	{ id: "git-create-tag", label: "Git: Create Tag…", detail: "Name the last commit, such as release-5.1.1", run: () => void gitCreateTagForRepo() },
 	{ id: "git-delete-tag", label: "Git: Delete Tag…", detail: "Take a tag away on this machine", run: () => void gitDeleteTagForRepo() },
-	{ id: "git-push-tag", label: "Git: Push Tag…", detail: "Send a tag to the remote: a push of the branch does not take it along", run: () => void gitPushTagForRepo() },
+	{ id: "git-push-tag", label: "Git: Push Tag…", detail: "Send a tag to the remote: a push of the branch does not take it along", names: ["Git: Push Tags"], run: () => void gitPushTagForRepo() },
 	{ id: "git-review-branch", label: "Git: Review Branch…", detail: "Show all that a branch brings, a colleague's too, file by file and without going to it", run: () => void gitReviewBranchForRepo() },
-	{ id: "git-merge-branch", label: "Git: Merge Branch…", detail: "Bring another branch into this one, one of here or one of the remote's", run: () => void gitMergeBranchForRepo() },
+	{ id: "git-merge-branch", label: "Git: Merge Branch…", detail: "Bring another branch into this one, one of here or one of the remote's", names: ["Git: Merge…"], run: () => void gitMergeBranchForRepo() },
 	{ id: "git-files-since", label: "Git: Files Changed Since…", detail: "List what changed since a tag, branch or commit, with the tickets of its commits: to compare, for a turnover or a changelog", run: () => void gitFilesSinceCommand() },
-	{ id: "git-abort-merge", label: "Git: Abort Merge, Cherry-Pick or Revert…", detail: "Give up a merge, or a commit that is being brought over or taken back, before it is committed, and put the files back", run: () => void gitAbortMergeForRepo() },
-	{ id: "git-commit", label: "Git: Commit", detail: "Commit what is staged with the message in Source control, or go there to write it", run: () => void gitPanelCommand("commit") },
+	{ id: "git-abort-merge", label: "Git: Abort Merge, Cherry-Pick or Revert…", detail: "Give up a merge, or a commit that is being brought over or taken back, before it is committed, and put the files back", names: ["Git: Abort Cherry Pick"], run: () => void gitAbortMergeForRepo() },
+	{ id: "git-commit", label: "Git: Commit", detail: "Commit what is staged with the message in Source control, or go there to write it", names: ["Git: Commit Staged"], run: () => void gitPanelCommand("commit") },
 	{ id: "git-stage-all", label: "Git: Stage All Changes", detail: "Put every changed file into the next commit", run: () => void gitPanelCommand("stage-all") },
 	{ id: "git-stage-selected", label: "Git: Stage Selected Ranges", detail: "Put the selected lines, or the change the cursor is in, into the next commit", run: () => void stagePartCommand(false) },
 	{ id: "git-unstage-selected", label: "Git: Unstage Selected Ranges", detail: "Take the selected lines of a staged change, or the one the cursor is in, out of the next commit", run: () => void stagePartCommand(true) },
 	{ id: "next-change", label: "Go to Next Change", detail: "In a comparison, or in this file: the next lines that differ from what git has", run: () => void goToChangeCommand() },
 	{ id: "previous-change", label: "Go to Previous Change", detail: "Go to the one before", run: () => void goToChangeCommand(true) },
-	{ id: "git-next-conflict", label: "Git: Next Conflict", detail: "Go to the next place in this file where a merge left both sides", run: () => void goToConflictCommand() },
-	{ id: "git-previous-conflict", label: "Git: Previous Conflict", detail: "Go to the one before", run: () => void goToConflictCommand(true) },
-	{ id: "git-accept-all-current", label: "Git: Accept All Current", detail: "In every conflict of this file, keep what is here", run: () => void acceptAllCommand("current") },
-	{ id: "git-accept-all-incoming", label: "Git: Accept All Incoming", detail: "In every conflict of this file, take what comes in", run: () => void acceptAllCommand("incoming") },
-	{ id: "git-accept-all-both", label: "Git: Accept All Both", detail: "In every conflict of this file, keep both, what is here first", run: () => void acceptAllCommand("both") },
+	{ id: "git-next-conflict", label: "Merge Conflict: Next Conflict", detail: "Go to the next place in this file where a merge left both sides", names: ["Git: Next Conflict"], run: () => void goToConflictCommand() },
+	{ id: "git-previous-conflict", label: "Merge Conflict: Previous Conflict", detail: "Go to the one before", names: ["Git: Previous Conflict"], run: () => void goToConflictCommand(true) },
+	{ id: "git-accept-all-current", label: "Merge Conflict: Accept All Current", detail: "In every conflict of this file, keep what is here", names: ["Git: Accept All Current"], run: () => void acceptAllCommand("current") },
+	{ id: "git-accept-all-incoming", label: "Merge Conflict: Accept All Incoming", detail: "In every conflict of this file, take what comes in", names: ["Git: Accept All Incoming"], run: () => void acceptAllCommand("incoming") },
+	{ id: "git-accept-all-both", label: "Merge Conflict: Accept All Both", detail: "In every conflict of this file, keep both, what is here first", names: ["Git: Accept All Both"], run: () => void acceptAllCommand("both") },
 	{ id: "git-fetch", label: "Git: Fetch", detail: "Ask the remote what is new, without changing any file", run: () => void gitRemoteForRepo("fetch") },
 	{ id: "git-pull", label: "Git: Pull", detail: "Bring in what the branch on the remote has", run: () => void gitRemoteForRepo("pull") },
-	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote, or publish a branch that is new", run: () => void gitRemoteForRepo("push") },
-	{ id: "git-amend", label: "Git: Amend Last Commit…", detail: "Add what is staged to the last commit, or change its message, while no remote has it", run: () => void gitLastCommitCommand("amend") },
+	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote, or publish a branch that is new", names: ["Git: Publish Branch…"], run: () => void gitRemoteForRepo("push") },
+	{ id: "git-amend", label: "Git: Amend Last Commit…", detail: "Add what is staged to the last commit, or change its message, while no remote has it", names: ["Git: Commit (Amend)", "Git: Commit Staged (Amend)"], run: () => void gitLastCommitCommand("amend") },
 	{ id: "git-undo-commit", label: "Git: Undo Last Commit", detail: "Take the last commit back and leave its changes staged, while no remote has it", run: () => void gitLastCommitCommand("undo") },
-	{ id: "git-stash", label: "Git: Stash Changes / Pop Stash…", detail: "Stash working tree changes, pop the latest stash, or inspect saved stashes", run: () => void gitStashCommand() },
+	{ id: "git-stash", label: "Git: Stash Changes / Pop Stash…", detail: "Stash working tree changes, pop the latest stash, or inspect saved stashes", names: ["Git: Stash", "Git: Pop Latest Stash", "Git: Apply Stash…", "Git: Drop Stash…", "Git: View Stash…"], run: () => void gitStashCommand() },
 	{ id: "project-state", label: "Project state…", detail: "Where the project stands, in plain words", run: () => void newState() },
 	{ id: "update-catalogs", label: "Update catalogs", detail: "Write each INDEX.md's list afresh", run: () => void updateCatalogs() },
 	{ id: "start-catalogs", label: "Start folder catalogs", detail: "An INDEX.md for the docs, code and tests folders, where one has none", run: () => void startFolderCatalogs() },
@@ -779,12 +786,12 @@ export const commands: Command[] = [
 		void closeoutTicket(ticketDoc.path, key);
 	} },
 	// Panels: one form, "Show" and the panel's name
-	{ id: "explorer", label: "Show Explorer", run: () => (snapshot(state).workspace ? showExplorerAtOpenFile() : notify("Open a folder first.")) },
-	{ id: "docs", label: "Show Docs", run: () => showWorkspacePanel("docs") },
-	{ id: "objects", label: "Show Document outline", detail: "Headings, regions and procedures of the open file", run: () => showWorkspacePanel("objects") },
-	{ id: "palette", label: "Show Palette", detail: "Templates, process shapes and graph controls", run: () => showWorkspacePanel("palette") },
-	{ id: "reference", label: "Show Reference", detail: "Built-in functions, classes and keywords", run: () => showWorkspacePanel("reference") },
-	{ id: "search", label: "Show Search", run: () => {
+	{ id: "explorer", label: "View: Show Explorer", run: () => (snapshot(state).workspace ? showExplorerAtOpenFile() : notify("Open a folder first.")) },
+	{ id: "docs", label: "View: Show Docs", run: () => showWorkspacePanel("docs") },
+	{ id: "objects", label: "View: Show Document outline", detail: "Headings, regions and procedures of the open file", names: ["Explorer: Focus on Outline View"], run: () => showWorkspacePanel("objects") },
+	{ id: "palette", label: "View: Show Palette", detail: "Templates, process shapes and graph controls", run: () => showWorkspacePanel("palette") },
+	{ id: "reference", label: "View: Show Reference", detail: "Built-in functions, classes and keywords", run: () => showWorkspacePanel("reference") },
+	{ id: "search", label: "View: Show Search", names: ["Search: Find in Files"], run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		const startEpoch = workspaceResetEpoch();
 		const startWs = workspaceKey(snapshot(state).workspace);
@@ -795,7 +802,7 @@ export const commands: Command[] = [
 			search.focusSearch(seed);
 		});
 	} },
-	{ id: "replace-in-files", label: "Replace in files…", detail: "In Search: what would change is shown first, and nothing is written until it is confirmed", run: () => {
+	{ id: "replace-in-files", label: "Search: Replace in Files", detail: "In Search: what would change is shown first, and nothing is written until it is confirmed", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		const startEpoch = workspaceResetEpoch();
 		const startWs = workspaceKey(snapshot(state).workspace);
@@ -826,15 +833,15 @@ export const commands: Command[] = [
 			if (!search.stepSearchResult(-1)) notify("No search results to navigate.");
 		});
 	} },
-	{ id: "git", label: "Show Source control", detail: "What has changed since the last commit, and the next commit", run: () => showWorkspacePanel("git") },
-	{ id: "debug-panel", label: "Show Run and Debug", detail: "Scripts, data sources, breakpoints, variables and watches", run: () => showWorkspacePanel("debug") },
-	{ id: "history", label: "Show History", detail: "Local snapshots on save and Git commit history", run: () => showWorkspacePanel("history") },
-	{ id: "health", label: "Show Health", detail: "The script against the house style, calls to what is missing, broken links", run: () => showWorkspacePanel("health") },
-	{ id: "agent", label: "Show Agent", run: () => showWorkspacePanel("agent") },
-	{ id: "problems", label: "Show Problems", run: () => showBottom("problems") },
-	{ id: "output", label: "Show Output", run: () => showBottom("output") },
-	{ id: "debug-console", label: "Show Debug Console", detail: "REPL, Data Source Result Grid, SQL Trace and DB Diff", run: () => showBottom("debug") },
-	{ id: "debug-run", label: "Debug: Run / Debug current file", detail: "Run the active SSL script, Data Source (.ds), or SQL file", run: () => {
+	{ id: "git", label: "View: Show Source Control", detail: "What has changed since the last commit, and the next commit", run: () => showWorkspacePanel("git") },
+	{ id: "debug-panel", label: "View: Show Run and Debug", detail: "Scripts, data sources, breakpoints, variables and watches", run: () => showWorkspacePanel("debug") },
+	{ id: "history", label: "View: Show History", detail: "Local snapshots on save and Git commit history", names: ["Explorer: Focus on Timeline View"], run: () => showWorkspacePanel("history") },
+	{ id: "health", label: "View: Show Health", detail: "The script against the house style, calls to what is missing, broken links", run: () => showWorkspacePanel("health") },
+	{ id: "agent", label: "View: Show Agent", names: ["Chat: Open Chat"], run: () => showWorkspacePanel("agent") },
+	{ id: "problems", label: "View: Show Problems", names: ["View: Toggle Problems", "Problems: Focus on Problems View"], run: () => showBottom("problems") },
+	{ id: "output", label: "View: Show Output", names: ["View: Toggle Output", "Output: Focus on Output View"], run: () => showBottom("output") },
+	{ id: "debug-console", label: "View: Show Debug Console", detail: "REPL, Data Source Result Grid, SQL Trace and DB Diff", names: ["Debug: Focus on Debug Console View"], run: () => showBottom("debug") },
+	{ id: "debug-run", label: "Debug: Run / Debug current file", detail: "Run the active SSL script, Data Source (.ds), or SQL file", names: ["Debug: Start Debugging", "Debug: Start Without Debugging"], run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		void Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
 			marks.flushActiveDebugMarks();
@@ -885,7 +892,7 @@ export const commands: Command[] = [
 	{ id: "debug-step-out", label: "Debug: Step Out", detail: "Step out of the current frame", run: () => void import("./debug/store").then((m) => m.stepOutDebug()) },
 	{ id: "debug-step-back", label: "Debug: Step Back", detail: "Step backward in Trace Replay or a capable DAP session", run: () => void import("./debug/store").then((m) => m.stepBackDebug()) },
 	{ id: "debug-pause", label: "Debug: Pause", detail: "Pause a running DAP session", run: () => void import("./debug/store").then((m) => m.pauseDebug()) },
-	{ id: "debug-stop", label: "Debug: Stop", detail: "Stop the active debug session", run: () => void import("./debug/store").then((m) => m.stopDebug()) },
+	{ id: "debug-stop", label: "Debug: Stop", detail: "Stop the active debug session", names: ["Debug: Stop Debugging"], run: () => void import("./debug/store").then((m) => m.stopDebug()) },
 	{ id: "terminal", label: "View: Toggle Terminal", detail: "Open the terminal in the bottom panel or go to it, and hide it from there", run: toggleTerminal },
 	{ id: "terminal-new", label: "Terminal: Create New Terminal", detail: "Spawn a new interactive shell session in the workspace folder", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
@@ -904,46 +911,46 @@ export const commands: Command[] = [
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		void import("./panels/Terminal").then((t) => t.killActiveTerminal());
 	} },
-	{ id: "terminal-find", label: "Terminal: Find", detail: "Search inside the active terminal output", run: () => {
+	{ id: "terminal-find", label: "Terminal: Find", detail: "Search inside the active terminal output", names: ["Terminal: Focus Find"], run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		requestTerminalFind();
 		showBottom("terminal", { focus: false });
 		void import("./panels/Terminal").then((t) => t.openTerminalFind());
 	} },
-	{ id: "graph", label: "Show Call graph", detail: "Again to go back to the editors", run: () => {
+	{ id: "graph", label: "View: Show Call graph", detail: "Again to go back to the editors", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		setState((s) => { s.centerView = s.centerView === "graph" ? "editors" : "graph"; });
 		// The keyboard goes along: what had it is not on screen any more.
 		queueMicrotask(() => focusEditor());
 	} },
-	{ id: "projects", label: "Show Projects", detail: "Switch to another recent folder, or go back to the editors", run: () => snapshot(state).workspace && setState((s) => { s.centerView = s.centerView === "welcome" ? "editors" : "welcome"; }) },
-	{ id: "toggle-sidebar", label: "Toggle side bar", run: () => toggleSideOf("left") },
-	{ id: "toggle-panel", label: "Toggle bottom panel", run: () => toggle("bottom") },
-	{ id: "toggle-panel-maximize", label: "Toggle maximized panel", detail: "Expand the bottom panel to fill the center pane, or restore its size", run: toggleMaximizeBottom },
-	{ id: "toggle-right-panel", label: "Toggle right panel", detail: "The panel docked on the right: the Agent, unless another was moved there", run: () => toggleSideOf("right") },
-	{ id: "reset-layout", label: "Reset the layout", detail: "Every panel back on its own side and at its first size", run: resetLayout },
-	{ id: "menu-bar", label: "Focus the menu bar", detail: "Then the arrow keys. Alt and a menu's first letter opens that menu", run: () => void (openMenu() || notify(MENU_HIDDEN)) },
-	{ id: "toggle-menu-bar", label: "Toggle menu bar", detail: "File, Edit, Selection, View, Go, Run and Help across the top of the window", run: () => void toggleMenuBar() },
+	{ id: "projects", label: "View: Show Projects", detail: "Switch to another recent folder, or go back to the editors", run: () => snapshot(state).workspace && setState((s) => { s.centerView = s.centerView === "welcome" ? "editors" : "welcome"; }) },
+	{ id: "toggle-sidebar", label: "View: Toggle Primary Side Bar Visibility", names: ["Toggle side bar"], run: () => toggleSideOf("left") },
+	{ id: "toggle-panel", label: "View: Toggle Panel Visibility", names: ["Toggle bottom panel"], run: () => toggle("bottom") },
+	{ id: "toggle-panel-maximize", label: "View: Toggle Maximized Panel", detail: "Expand the bottom panel to fill the center pane, or restore its size", run: toggleMaximizeBottom },
+	{ id: "toggle-right-panel", label: "View: Toggle Secondary Side Bar Visibility", detail: "The panel docked on the right: the Agent, unless another was moved there", names: ["Toggle right panel"], run: () => toggleSideOf("right") },
+	{ id: "reset-layout", label: "Reset the layout", detail: "Every panel back on its own side and at its first size", names: ["View: Reset View Locations"], run: resetLayout },
+	{ id: "menu-bar", label: "Focus the menu bar", detail: "Then the arrow keys. Alt and a menu's first letter opens that menu", names: ["Focus Application Menu"], run: () => void (openMenu() || notify(MENU_HIDDEN)) },
+	{ id: "toggle-menu-bar", label: "View: Toggle Menu Bar", detail: "File, Edit, Selection, View, Go, Run and Help across the top of the window", run: () => void toggleMenuBar() },
 	{ id: "move-panel", label: "Move left panel to the right", detail: "The one that is open", run: () => moveActiveSidePanel("left") },
 	{ id: "move-panel-back", label: "Move right panel to the left", detail: "The one that is open", run: () => moveActiveSidePanel("right") },
 	// The agent
 	{ id: "agent-ask", label: "Ask the agent…", detail: "About the selection, or the procedure the cursor is in", run: () => void askCommand() },
-	{ id: "attach-file-to-agent", label: "Agent: Attach active file to Agent", detail: "Attach the open workspace file to the next Agent turn context", run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); attachFileToAgent(p); } },
-	{ id: "show-in-explorer", label: "Explorer: Reveal active file in Explorer", detail: "Highlight and scroll to the open file in the Explorer tree", run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); showInExplorer(p); } },
+	{ id: "attach-file-to-agent", label: "Agent: Attach active file to Agent", detail: "Attach the open workspace file to the next Agent turn context", names: ["Chat: Add File to Chat"], run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); attachFileToAgent(p); } },
+	{ id: "show-in-explorer", label: "File: Reveal Active File in Explorer View", detail: "Highlight and scroll to the open file in the Explorer tree", names: ["Explorer: Reveal active file in Explorer"], run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); showInExplorer(p); } },
 	{ id: "tidy", label: "Tidy file with the agent", run: () => (!snapshot(state).workspace ? notify("Open a folder first.") : (startTidy(), showPanel("agent"))) },
 	// The IDE
 	{ id: "style-profile", label: "Edit style profile…", detail: "How the language server formats and checks", run: () => openStyleProfile() },
 	{ id: "lsp-restart", label: "Restart language server", run: () => (!snapshot(state).workspace ? notify("Open a folder first.") : void restartLsp()) },
-	{ id: "zoom-in", label: "Zoom in", detail: "A larger interface", run: () => zoom(1) },
-	{ id: "zoom-out", label: "Zoom out", detail: "A smaller interface", run: () => zoom(-1) },
-	{ id: "zoom-reset", label: "Reset zoom", run: () => zoom(0) },
-	{ id: "settings", label: "Open settings…", run: () => openSettings() },
-	{ id: "settings-json", label: "Preferences: Open Settings (JSON)", detail: "Edit raw User or Workspace settings.json", run: () => openSettings("__json__") },
+	{ id: "zoom-in", label: "View: Zoom In", detail: "A larger interface", run: () => zoom(1) },
+	{ id: "zoom-out", label: "View: Zoom Out", detail: "A smaller interface", run: () => zoom(-1) },
+	{ id: "zoom-reset", label: "View: Reset Zoom", run: () => zoom(0) },
+	{ id: "settings", label: "Preferences: Open Settings (UI)", names: ["Open settings…", "Preferences: Open User Settings", "Preferences: Open Workspace Settings"], run: () => openSettings() },
+	{ id: "settings-json", label: "Preferences: Open Settings (JSON)", detail: "Edit raw User or Workspace settings.json", names: ["Preferences: Open User Settings (JSON)", "Preferences: Open Workspace Settings (JSON)"], run: () => openSettings("__json__") },
 	{ id: "agent-customizations", label: "Agent: Configure Customizations", detail: "Manage Instructions, Skills, Custom Agents, Prompts, and MCP Servers", run: () => openCustomizations() },
-	{ id: "agent-mcp", label: "Agent: Manage MCP Servers", detail: "Configure and trust local stdio or remote MCP servers", run: () => openCustomizations("mcp") },
+	{ id: "agent-mcp", label: "Agent: Manage MCP Servers", detail: "Configure and trust local stdio or remote MCP servers", names: ["MCP: List Servers"], run: () => openCustomizations("mcp") },
 	{ id: "color-theme", label: "Preferences: Color Theme…", detail: "Choose light, dark or another theme for the window and the code", run: () => void chooseThemeCommand() },
-	{ id: "keyboard-shortcuts", label: "Show keyboard shortcuts…", detail: "Every command's keys, to look up and to change", run: () => openSettings("keyboard") },
-	{ id: "about", label: "About SSL Studio", detail: "Its version, and the language server's and the agent's", run: about },
+	{ id: "keyboard-shortcuts", label: "Preferences: Open Keyboard Shortcuts", detail: "Every command's keys, to look up and to change", names: ["Show keyboard shortcuts…"], run: () => openSettings("keyboard") },
+	{ id: "about", label: "About SSL Studio", detail: "Its version, and the language server's and the agent's", names: ["Help: About"], run: about },
 ];
 
 /** Moves the currently visible side panel on `side` to the opposite side, matching narrow-hosted & crowding guards in MenuBar. */
@@ -1224,7 +1231,7 @@ export const onOpenCustomizations = (open: (tab?: CustomizationsTab) => void) =>
 /** Opens the Agent Customizations hub (Instructions, Skills, Custom Agents, Prompts, MCP Servers). */
 export const openCustomizations = (tab?: CustomizationsTab) => customizationsOpener(tab);
 
-const MENU_HIDDEN = "The menu bar is hidden. “Toggle menu bar” in the command list brings it back.";
+const MENU_HIDDEN = "The menu bar is hidden. “Toggle Menu Bar” in the command list brings it back.";
 let menuOpener: ((index?: number) => void) | null = null;
 /** The menu bar says how it is given the keyboard; null when it is taken off the window. */
 export const onOpenMenu = (open: ((index?: number) => void) | null) => (menuOpener = open);
@@ -1301,16 +1308,16 @@ function toggleVisual() {
 	if (!cur.workspace || !path) return;
 	const g = cur.activeGroup;
 	if (isPlanPath(path)) {
-		const curPlanMode = resolvePlanMode(cur.groups[g]?.planMode, cur.planViewMode);
-		setPlanMode(path, curPlanMode === "chart" ? "text" : "chart", g);
+		setPlanMode(path, untrack(() => planMode(path, g)) === "chart" ? "text" : "chart", g);
 	} else if (isMarkdown(path)) {
 		toggleMarkdownMode();
 	} else if (isTable(path)) {
-		const curTableText = resolveTableTextMode(cur.groups[g]?.tableText, cur.tableTextDefault);
-		setTableTextMode(path, !curTableText, g);
+		setTableTextMode(path, !untrack(() => tableTextMode(path, g)), g);
 	} else {
-		setEditorMode(g, cur.groups[g]?.mode === "blocks" ? "text" : "blocks");
+		setEditorMode(g, untrack(() => editorMode(path, g)) === "blocks" ? "text" : "blocks");
 	}
+	// The keyboard was in the view that is gone now.
+	queueMicrotask(focusEditor);
 }
 
 async function openProjectSettings() {
@@ -3498,7 +3505,7 @@ export async function gitRemoteForRepo(step: RemoteStep, explicitRepoRoot?: stri
 		} else {
 			// "Push" is gone when there is nothing left to push.
 			setTimeout(bringKeyboardBack);
-			return res.idle ? notify(res.message) : mentionDone(res.ok, res.message);
+			return res.idle || res.unseen ? notify(res.message) : mentionDone(res.ok, res.message);
 		}
 		if (isStale()) return;
 	}
@@ -3621,27 +3628,38 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	const roForFollowup = targetReadOnly || (await isGitRepoReadOnlyNow(target.root));
 	if (isStale()) return;
 	const entry = entries.find((e) => e.ref === pickedRef);
-	const summary = entry ? `${entry.ref}: ${entry.message}` : pickedRef;
-	const subAction = await quickPick<"apply" | "pop" | "drop" | "copy">({
-		title: `${prefix}${pickedRef}`,
-		placeholder: entry?.message || "Choose an action for this stash entry…",
+	if (entry) await gitStashChoose(entry, target.root, roForFollowup, { prefix });
+}
+
+type StashEntry = NonNullable<GitStashResult["entries"]>[number];
+
+/** Asks what to do with one stash, and does it: from the list of them, and from its row in Source control, there in a menu at the row. */
+export async function gitStashChoose(entry: StashEntry, repoRoot: string | undefined, readOnly: boolean, { prefix = "", at }: { prefix?: string; at?: { x: number; y: number } } = {}): Promise<void> {
+	const { gitWorkspaceIdentity } = await import("./git");
+	const startId = gitWorkspaceIdentity();
+	const { ref } = entry;
+	const summary = `${ref}: ${entry.message}`;
+	const inMenu = () => [...(readOnly ? [] : [{ label: "Apply", value: "apply" }, { label: "Pop", value: "pop" }, { label: "Drop…", value: "drop" }, "separator" as const]), { label: "Copy stash summary", value: "copy" }];
+	const step = at ? ((await (await import("./panels/RowMenu")).chooseFromMenu(stashName(entry.message), inMenu(), at)) as "apply" | "pop" | "drop" | "copy" | null) : await quickPick<"apply" | "pop" | "drop" | "copy">({
+		title: `${prefix}${ref}`,
+		placeholder: entry.message || "Choose an action for this stash entry…",
 		items: [
-			...(!roForFollowup
+			...(!readOnly
 				? [
 						{
-							label: `Apply ${pickedRef}`,
+							label: `Apply ${ref}`,
 							value: "apply" as const,
 							detail: "Restore this stash into the working tree and keep it in the stash list",
 							icon: "layers" as const,
 						},
 						{
-							label: `Pop ${pickedRef}`,
+							label: `Pop ${ref}`,
 							value: "pop" as const,
 							detail: "Restore this stash into the working tree and drop it if clean",
 							icon: "discard" as const,
 						},
 						{
-							label: `Drop ${pickedRef}…`,
+							label: `Drop ${ref}…`,
 							value: "drop" as const,
 							detail: "Throw this stash away without bringing it back",
 							icon: "trash" as const,
@@ -3651,39 +3669,43 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 			{
 				label: "Copy stash summary",
 				value: "copy" as const,
-				detail: roForFollowup ? `${summary} (read-only folder — apply/pop disabled)` : summary,
+				detail: readOnly ? `${summary} (read-only folder — apply/pop disabled)` : summary,
 				icon: "copy" as const,
 			},
 		],
 	});
-	if (!subAction || isStale()) return;
-	if (subAction === "copy") {
-		await copyText(summary, `Copied ${pickedRef}.`);
-		return;
-	}
-	if (subAction === "drop") {
+	if (!step || !startId || gitWorkspaceIdentity() !== startId) return;
+	if (step === "copy") return void (await copyText(summary, `Copied ${ref}.`));
+	await gitStashStep(step, entry, repoRoot);
+}
+
+/** Puts one stash back in the files, or throws it away after a question. */
+async function gitStashStep(step: "apply" | "pop" | "drop", { ref, message, id }: StashEntry, repoRoot: string | undefined): Promise<void> {
+	const { gitWorkspaceIdentity, refreshGit } = await import("./git");
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	// By its commit as well as its place: the list moves on when something is stashed in a terminal meanwhile.
+	const change = (what: "apply" | "pop" | "drop" | "store", said: string) => backend.gitStash(what, said, repoRoot, { id }).catch(gitFailed);
+	if (step === "drop") {
 		const DROP = "Drop it";
-		const answer = await choose(`Drop the stash "${stashName(entry?.message ?? "")}"? A change that is only in it goes with it.`, [DROP], { danger: DROP });
+		const answer = await choose(`Drop the stash "${stashName(message)}"? A change that is only in it goes with it.`, [DROP], { danger: DROP });
 		if (answer !== DROP || isStale()) return;
-		const change = (what: "drop" | "store", said: string) =>
-			backend.gitStash(what, said, target.root, { id: entry?.id }).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
-		const res = await change("drop", pickedRef);
+		const res = await change("drop", ref);
 		if (isStale()) return;
-		const undo = { label: "Undo", run: () => void change("store", entry!.message).then((back) => notify(back.message, back.ok ? "info" : "error")) };
-		return notify(res.message, res.ok ? "info" : "error", res.ok ? undo : undefined);
+		const undo = { label: "Undo", run: () => void change("store", message).then((back) => (notify(back.message, back.ok ? "info" : "error"), refreshGit())) };
+		notify(res.message, res.ok ? "info" : "error", res.ok ? undo : undefined);
+		return refreshGit();
 	}
-	if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot modify the Git stash in a read-only workspace folder.", "error");
+	const READ_ONLY = "Cannot modify the Git stash in a read-only workspace folder.";
+	if (await isGitRepoReadOnlyNow(repoRoot)) return notify(READ_ONLY, "error");
 	if (isStale()) return;
-	if (!(await confirmDirtyFilesForGitAction(`${subAction === "apply" ? "applying" : "popping"} ${pickedRef}`, target.root, startId))) return;
+	if (!(await confirmDirtyFilesForGitAction(`${step === "apply" ? "applying" : "popping"} ${ref}`, repoRoot, startId))) return;
 	if (isStale()) return;
-	if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot modify the Git stash in a read-only workspace folder.", "error");
-	const res = await backend.gitStash(subAction, pickedRef, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+	if (await isGitRepoReadOnlyNow(repoRoot)) return notify(READ_ONLY, "error");
+	const res = await change(step, ref);
 	if (isStale()) return;
-	await reconcileOpenTabsForRepo(target.root);
-	if (isStale()) return;
-	bumpTreeWithoutDoubleGitPoll();
-	await refreshGit();
-	mentionDone(res.ok, res.message || (res.ok ? `${subAction === "apply" ? "Applied" : "Popped"} ${pickedRef}.` : `Could not ${subAction} ${pickedRef}.`));
+	await afterGitChanged(repoRoot, isStale);
+	mentionDone(res.ok, res.message || (res.ok ? `${step === "apply" ? "Applied" : "Popped"} ${ref}.` : `Could not ${step} ${ref}.`));
 }
 
 async function gitStashCommand() {
@@ -3785,6 +3807,11 @@ export function installKeys() {
 	// editor's keys too, as in VS Code (ADR 0044). A command registered again under its id is the one the editor runs.
 	monaco.editor.addCommand({ id: "editor.action.quickCommand", run: () => runCommand("command-palette") });
 	monaco.editor.addCommand({ id: "editor.action.gotoLine", run: () => runCommand("go-to-line") });
+	// The last row of the list of fixes. The list can be of a file that is shown inside another, in a peek.
+	monaco.editor.registerCommand(FIX_ALL_IN_FILE, (_accessor, uri?: string) => {
+		if (activeDoc()?.model.uri.toString() === uri) runCommand("ssl-fix-all");
+		else notify("Open the file itself to fix all of it.");
+	});
 	installRecentTabs();
 	window.addEventListener(
 		"keydown",

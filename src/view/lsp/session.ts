@@ -1520,6 +1520,25 @@ export function pickSourceFixAllResult(raw: unknown, targetUri: string): { edits
 	return { edits, fixedCount };
 }
 
+/** The editor's command behind “Fix all in this file” in the list of fixes. commands.ts says what it runs. */
+export const FIX_ALL_IN_FILE = "ssl-studio.fixAllInFile";
+
+/** Monaco's number for a list the editor asks for by itself, for the light bulb: nobody pressed or clicked anything. */
+const ASKED_BY_ITSELF = 2;
+
+/**
+ * The last row of the list of fixes: all the fixes the server calls safe, when the file has more than one. The server
+ * answers them with those of the place asked about, so nothing is asked for it. But it answers them as a "source"
+ * action, and the editor keeps that kind out of this list. The light bulb does not come for this row alone: it would
+ * stand on every line.
+ */
+export function fixAllRow(raw: unknown, uri: string, atPlace: number, trigger?: number): monaco.languages.CodeAction[] {
+	const { fixedCount } = pickSourceFixAllResult(raw, uri);
+	if (fixedCount < 2 || (trigger === ASKED_BY_ITSELF && !atPlace)) return [];
+	const title = `Fix all in this file (${fixedCount})`;
+	return [{ title, kind: "quickfix", command: { id: FIX_ALL_IN_FILE, title, arguments: [uri] } }];
+}
+
 /** Converts an LSP CodeAction list into Monaco CodeActions, restricting edits strictly to the open model with RO/URI/disabled/atomicity guards. */
 export function translateLspCodeActions(
 	raw: unknown,
@@ -1921,6 +1940,8 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 					offered.set(action, { model, version, edit });
 					return action;
 				});
+				const atPlace = actions.filter((action) => action.kind?.startsWith("quickfix")).length;
+				if (!context?.only) actions.push(...fixAllRow(raw, model.uri.toString(), atPlace, context?.trigger));
 				return { actions, dispose() {} };
 			},
 		},

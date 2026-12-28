@@ -97,12 +97,31 @@ export function feedOf(entries: readonly Entry[], busy: boolean): FeedRow[] {
 	return rows;
 }
 
+/** Where the bracket closes that opens at `at`, or -1. What went along has brackets of its own: "GN-108 (updated)". */
+function closesAt(text: string, at: number): number {
+	let depth = 0;
+	for (let i = at; i < text.length; i++) {
+		if (text[i] === "(") depth++;
+		else if (text[i] === ")" && --depth === 0) return i;
+	}
+	return -1;
+}
+
 /** A question as it was typed, and what went with it, which the conversation keeps in brackets behind it. */
 export function questionParts(text: string): { asked: string; withIt: string } {
-	const found = /(?:\s{2}\([^)]*\))+\s*$/.exec(text);
-	if (!found) return { asked: text, withIt: "" };
-	const withIt = found[0].trim().replace(/^\(|\)$/g, "").replace(/\)\s{2}\(/g, "; ");
-	return { asked: text.slice(0, found.index), withIt: withIt.charAt(0).toUpperCase() + withIt.slice(1) };
+	let asked = text.trimEnd();
+	const went: string[] = [];
+	while (asked.endsWith(")")) {
+		// The bracket that ends the text: of those with two blanks in front, the last one that closes there.
+		let at = asked.lastIndexOf("  (");
+		while (at >= 0 && closesAt(asked, at + 2) !== asked.length - 1) at = at > 0 ? asked.lastIndexOf("  (", at - 1) : -1;
+		if (at < 0) break;
+		went.unshift(asked.slice(at + 3, -1));
+		asked = asked.slice(0, at).trimEnd();
+	}
+	if (!went.length) return { asked: text, withIt: "" };
+	const withIt = went.join("; ");
+	return { asked, withIt: withIt.charAt(0).toUpperCase() + withIt.slice(1) };
 }
 
 /** What a turn that was broken off is asked to go on with: the conversation has the rest. */
